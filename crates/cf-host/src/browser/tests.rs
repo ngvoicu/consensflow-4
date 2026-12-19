@@ -62,7 +62,6 @@ fn test_worker(id: i64, project_id: i64, name: &str, scope: Option<i64>) -> Call
         model_name: None,
         scope,
         roles: vec![MemberRole::Worker],
-        backup_of: None,
         left: false,
     })
 }
@@ -83,7 +82,6 @@ fn test_counsel(id: i64, project_id: i64) -> Caller {
         model_name: None,
         scope: None,
         roles: vec![MemberRole::Counsel],
-        backup_of: None,
         left: false,
     })
 }
@@ -12781,7 +12779,6 @@ mod login_handover_tests {
                                 pass: &format!("legacy-{project_id}-{name}"),
                                 tier: (role == MemberRole::Worker).then_some(cf_proto::Tier::Standard),
                                 roles: &[],
-                                backup_of: None,
                             },
                             1000,
                         )

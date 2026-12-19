@@ -147,7 +147,7 @@ impl MemberRole {
         self.takes_tasks() && !matches!(self, Self::Designer)
     }
 
-    /// Maximum active primary instances per slot (`(role, tier)` for tiered roles; whole project for
+    /// Maximum independent members per slot (`(role, tier)` for tiered roles; whole project for
     /// tier-less roles).
     pub const fn slot_cap(self) -> usize {
         match self {
@@ -177,13 +177,8 @@ impl MemberRole {
         }
     }
 
-    /// Whether a primary member in this role may have an optional backup (`backup_of`).
-    pub const fn allows_backup(self) -> bool {
-        self.has_tier() || matches!(self, Self::Lead)
-    }
-
-    /// Whether a primary member in this role can hold assigned work (features for Leads, tasks for
-    /// taking roles).
+    /// Whether a member in this role can hold assigned work (features for Leads, tasks for taking
+    /// roles).
     pub const fn holds_work(self) -> bool {
         matches!(self, Self::Lead) || self.takes_tasks()
     }
@@ -222,9 +217,10 @@ impl MemberRole {
 }
 
 /// A work tier: which members of a role a task is for, the most critical first. The person
-/// gives each member that takes tasks its tier; a role and tier holds one team member. A
-/// coordinator names the role and tier of a task, and the board gives it to that slot's member,
-/// or it waits for one. An allocation, not a rank of models.
+/// gives each member that takes tasks its tier; a role and tier holds up to
+/// [`MemberRole::slot_cap`] independent members. A coordinator names the role and tier of a task,
+/// and the board gives it to the first eligible member there, in a stable order, or it waits for
+/// one. An allocation, not a rank of models.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default, Serialize, Deserialize, TS)]
 #[serde(rename_all = "lowercase")]
 #[ts(export)]
@@ -516,10 +512,6 @@ pub struct MemberSpec {
     /// a lead have none.
     #[serde(default)]
     pub tier: Option<Tier>,
-    /// A backup, of the member of this name earlier in the list: it holds no slot, and takes
-    /// that member's tasks only when they are moved to it. Its name is its own.
-    #[serde(default)]
-    pub backup_of: Option<String>,
 }
 
 /// Auth/login readiness of a harness on this host, probed without reading credentials (`RM-08`).
@@ -579,9 +571,6 @@ pub struct MemberView {
     pub stored_role: Option<MemberRole>,
     /// A member that takes tasks: its work tier. A Chief and a lead have none.
     pub tier: Option<Tier>,
-    /// A backup: the name of the member whose tasks it takes when they are moved to it.
-    #[serde(default)]
-    pub backup_of: Option<String>,
     pub harness: String,
     pub model: Option<String>,
     /// The effort it runs at; the harness's own when none.
@@ -647,15 +636,11 @@ pub struct MemberView {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub off: Option<Off>,
-    /// Why new routed tasks are currently bypassing this member for its backup (quota, credits,
-    /// or an unavailable model), cleared on expiry, model change, or "Try again now" (`TEAM-34`).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
-    pub cooldown_reason: Option<String>,
-    /// Milliseconds since epoch when the active cooldown expires (`TEAM-34`).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[ts(optional, type = "number")]
-    pub cooldown_until_ms: Option<u64>,
+    /// Whether it can be given work now: the host's one decision, which its scheduler routes by
+    /// and every view shows (`QM-15`). The same for every reader but its `actions`, and never the
+    /// provider's words. A compact view shows it in place of `off` whenever it is not
+    /// [`Availability::Available`]; `held` never says it again.
+    pub availability: Availability,
     /// Its terminals' board links that have something to say, one entry for each (`BC-12`): a
     /// task's whether or not it has unread messages, a pane now, or is the oldest. `None`, and
     /// left off the wire, when none has; an older host never sends it. For clients that do not
@@ -663,9 +648,9 @@ pub struct MemberView {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub board_links: Option<Vec<BoardLinkView>>,
-    /// Its own limit, as the host knows it (`QM-07`). `None`, and left off the wire, when it has
-    /// none; an older host never sends it, and is read by `cooldown_reason` and
-    /// `cooldown_until_ms`, which are still sent.
+    /// The technical details of its own limit, for the drawer (`QM-07`): the person's alone, never
+    /// an agent's. `None`, and left off the wire, when it has none or the reader is not the
+    /// person. A compact view reads `availability` and never needs this.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub limit: Option<LimitView>,
@@ -738,8 +723,6 @@ pub struct PendingSwitchView {
     pub to: String,
     /// Whether the Switch skips writing a hand-over (`Start fresh`).
     pub skip_history: bool,
-    /// Whether this pending Switch is a Lead's backup swap rather than a person's Switch.
-    pub swap: bool,
     /// Why the terminal is not yet at rest, when it is waiting on something.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
@@ -795,11 +778,6 @@ pub struct TerminalView {
     pub status: Option<Osc7501Record>,
     /// Why it is not getting on, when it is not: as `MemberView::held` says it of a member.
     pub held: Option<String>,
-    /// The member a move of its task waits for its turn to end to go to: a worker task's
-    /// pending "After turn" move, as the host keeps it (`QM-07`). An older host never sends it.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
-    pub moving_to: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
@@ -842,8 +820,9 @@ pub struct TaskView {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub continue_from: Option<String>,
-    /// Why a `Lined` task has not started yet (busy holder, stopped holder, or empty slot), so
-    /// standalone `task_show` / `task_new` match `board_show` accurately without the full team list.
+    /// Why a `Lined` task has not started yet (busy, stopped, resting or blocked holders, or an
+    /// empty slot), so standalone `task_show` / `task_new` match `board_show` accurately without
+    /// the full team list.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub slot_wait: Option<SlotWait>,
@@ -852,8 +831,8 @@ pub struct TaskView {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     #[ts(as = "Option<bool>", optional)]
     pub answer_queued: bool,
-    /// The refused attempt this task carries (`QM-07`): its current assignee's own, or else the
-    /// one it was moved away from onto that assignee. An older host never sends it.
+    /// The refused attempt this task carries (`QM-07`): its current assignee's own, held with
+    /// it, or else the one it was reassigned away from onto that assignee.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub refusal: Option<TaskRefusalView>,
@@ -894,8 +873,9 @@ pub struct TaskView {
 }
 
 /// What a member's limit is (`QM-07`): `usage` and `credit` from an attempt of its own that its
-/// provider refused; `rate` from its task terminal's live rate-limit error; `model`, `errors`
-/// and `legacy` (a hold the board does not recognise) from a board pause.
+/// provider refused, confirmed exhausted; `rate` from its task terminal's live rate-limit error;
+/// `model`, `errors` and `legacy` (a hold the board does not recognise) from a board pause after
+/// an error that is not a usage or credit exhaustion.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "lowercase")]
 #[ts(export)]
@@ -908,10 +888,119 @@ pub enum LimitKind {
     Legacy,
 }
 
-/// Why a member is limited, as the host knows it (`QM-07`). Only on the member whose own attempt
-/// was refused, whose task terminal is rate limited now, or that holds a model, repeated-errors or
-/// unrecognised hold; never on a sibling, nor on a backup for taking a moved task over. A window
-/// words it, and works nothing out from it.
+/// Whether a member can be given work now (`QM-15`): the host's one decision, which its scheduler
+/// routes by (new work goes only to an `available` member) and every client shows as it is. Where
+/// several apply, it is the first of `stopped`, `paused`, `blocked`, `stopping`, `resting`; it is
+/// `available` only when none does. The same for every reader but a block's `actions`; it carries
+/// no provider text. A live rate limit or an ordinary harness error is its terminal's, not this.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(tag = "state", rename_all = "camelCase", rename_all_fields = "camelCase")]
+#[ts(export)]
+pub enum Availability {
+    /// It may be given new work.
+    Available,
+    /// The person stopped it: nothing starts it until the person does.
+    Stopped,
+    /// Its project is closed or archived: nothing of it starts until the project is resumed.
+    Paused,
+    /// A confirmed usage or credit exhaustion of its own (`kind`) blocks it until an attempt the
+    /// person authorized succeeds (`QM-02`, `QM-13`): new work, messages and time never clear it.
+    /// The work its refused attempt was on stays with it, held, until it is reassigned.
+    Blocked {
+        /// [`LimitKind::Usage`] or [`LimitKind::Credit`].
+        kind: LimitKind,
+        /// Its current incident and retry opportunity, which the person's retry calls name.
+        key: RetryKey,
+        /// The task its refused attempt was on (`T-<n>`), held with it. None for a standing
+        /// seat's own terminal, and once that task was reassigned away: the block stays.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        task: Option<String>,
+        /// Milliseconds since epoch when the exhaustion was confirmed.
+        #[ts(type = "number")]
+        since_ms: u64,
+        /// Milliseconds since epoch when its one scheduled retry is due: a reliable provider
+        /// reset or a time the person chose. None while no retry is scheduled; never made up.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional, type = "number")]
+        retry_at_ms: Option<u64>,
+        /// An authorized attempt on this incident is under way. Not a recovery: the block stays
+        /// until that attempt succeeds.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        #[ts(as = "Option<bool>", optional)]
+        retrying: bool,
+        /// What this reader may do about it now, as the host allows it. Left out when nothing.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        #[ts(as = "Option<Vec<BlockAction>>", optional)]
+        actions: Vec<BlockAction>,
+    },
+    /// A protected stop, or a transfer of its work, is not settled (`QM-11`, `QM-14`, `TEAM-7`):
+    /// nothing starts on it until the old run's end is proven and the transfer is made or given
+    /// up. An end that cannot be confirmed waits for the person.
+    Stopping {
+        /// The task whose run's end it waits for (`T-<n>`); none for a standing seat's own.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        task: Option<String>,
+        /// The member that task is being reassigned to, while that transfer waits.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        to: Option<String>,
+    },
+    /// A board pause after an error that is not a usage or credit exhaustion (`kind`: a model
+    /// unavailable, repeated harness errors, or a hold the board does not recognise). It ends by
+    /// itself at `until_ms`.
+    Resting {
+        /// [`LimitKind::Model`], [`LimitKind::Errors`] or [`LimitKind::Legacy`].
+        kind: LimitKind,
+        #[ts(type = "number")]
+        until_ms: u64,
+    },
+}
+
+/// The key of a blocked member's current retry opportunity (`QM-06`, `QM-07`, `QM-11`): its
+/// incident, and the version the ledger keeps for that opportunity, which changes whenever it does
+/// (an attempt claimed or ended, a schedule set, replaced or cancelled). The person's
+/// [`BoardCall::MemberRetry`], [`BoardCall::MemberVerifyAccess`], [`BoardCall::MemberRetrySchedule`] and
+/// [`BoardCall::MemberRetryCancel`] carry the key their view showed, and one that is not the
+/// current key is refused with nothing done: a stale window cannot cancel or overwrite a newer
+/// schedule, nor start another attempt after one failed. A call sent again with its `op_id` is
+/// answered by its receipt, never checked anew.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct RetryKey {
+    #[ts(type = "number")]
+    pub incident: u64,
+    #[ts(type = "number")]
+    pub version: u64,
+}
+
+/// What a reader may do about a member's block (`QM-05`, `QM-06`, `QM-09`, `QM-14`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub enum BlockAction {
+    /// The person's [`BoardCall::MemberRetry`]: one protected attempt now.
+    TryAgain,
+    /// The person's [`BoardCall::MemberVerifyAccess`] when there is no task to retry.
+    VerifyAccess,
+    /// The person's [`BoardCall::MemberRetrySchedule`]: set, or replace, its one scheduled retry.
+    ScheduleRetry,
+    /// The person's [`BoardCall::MemberRetryCancel`]: its scheduled retry is dropped.
+    CancelRetry,
+    /// The person's change of what it runs on: [`BoardCall::MemberSwitch`] for a standing seat,
+    /// [`BoardCall::MemberChange`] for a member that takes tasks.
+    Switch,
+    /// [`BoardCall::TaskAssign`] of its held task, while it holds one: by role and tier for the
+    /// task's owner, and by name too for the person.
+    Reassign,
+}
+
+/// The technical details of a member's own limit, for the drawer (`QM-07`): the person's alone,
+/// never an agent's. Only on the member whose own attempt was refused, whose task terminal is rate
+/// limited now, or that holds a model, repeated-errors or unrecognised pause; never on a sibling.
+/// A window words it, and works nothing out from it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
 #[ts(export)]
@@ -929,107 +1018,54 @@ pub struct LimitView {
     #[ts(optional)]
     pub task: Option<String>,
     /// Milliseconds since epoch when the provider said it resets: only where its record, status
-    /// line or usage command stated it. No time is made up for it.
+    /// line or usage command stated it reliably. No time is made up for it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional, type = "number")]
     pub provider_reset_ms: Option<u64>,
-    /// Milliseconds since epoch when a model, repeated-errors or unrecognised hold ends.
+    /// Milliseconds since epoch when a model, repeated-errors or unrecognised pause ends.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional, type = "number")]
     pub pause_until_ms: Option<u64>,
-    /// What the host did with the refused attempt, as it recorded it: `usage` and `credit` only.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
-    pub coverage: Option<Coverage>,
-    /// What its slot does with its next new task, from the board's slot rule.
-    pub next: NextTry,
 }
 
-/// What the host did with a refused attempt (`QM-07`), as it recorded it.
+/// Where a task whose attempt was refused stands (`QM-03`, `QM-14`), as the host recorded it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
-#[serde(tag = "state", rename_all = "camelCase")]
+#[serde(tag = "state", rename_all = "camelCase", rename_all_fields = "camelCase")]
 #[ts(export)]
 pub enum Coverage {
-    /// The task stays with this member, not running.
-    Held { why: HeldWhy },
-    /// Staged: the move to `to` waits for the outgoing terminal's confirmed stop.
+    /// The task stays with the refused member, not running, until it recovers or the task is
+    /// reassigned.
+    Held {
+        /// A reassignment to this member whose stop was confirmed and that a pause, a Stop or the
+        /// host closing kept from being made: nothing moved.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        not_moved_to: Option<String>,
+    },
+    /// Its reassignment to `to` waits for the outgoing terminal's confirmed stop.
     Moving { to: String },
     /// The outgoing terminal did not confirm its stop: nothing moved to `to`.
     Blocked { to: String },
-    /// The move to `to` is done. `by` names who asked for it (`you` for the person); none when
-    /// the board moved it.
+    /// Reassigned to `to`. `by` names who asked for it (`you` for the person); none in a record
+    /// from before alpha.39, where the board moved it.
     Moved {
         to: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         #[ts(optional)]
         by: Option<String>,
     },
-    /// A lead's seat runs its backup's runs now; the refused runs are on `runsOn`.
-    Swapped {
-        #[serde(rename = "runsOn")]
-        runs_on: String,
-    },
 }
 
-/// Why a refused task is held with its member (`QM-07`).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
-#[serde(tag = "reason", rename_all = "camelCase")]
-#[ts(export)]
-pub enum HeldWhy {
-    NoBackup,
-    BackupLeft,
-    BackupStopped,
-    /// The backup holds `task` (`T-<n>`).
-    BackupBusy {
-        task: String,
-    },
-    /// The backup's own hold, by its kind only: its stored text is never shown.
-    BackupHeld {
-        hold: BackupHold,
-    },
-    AlreadyMoved,
-    AlreadySwapped,
-    /// Its stop was confirmed, and a pause, a Stop or the host closing kept the move to `to`
-    /// from being completed.
-    MoveNotCommitted {
-        to: String,
-    },
-}
-
-/// The kind of a backup's own hold that keeps a task from moving to it (`QM-07`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
-#[serde(rename_all = "lowercase")]
-#[ts(export)]
-pub enum BackupHold {
-    Model,
-    Errors,
-    Other,
-}
-
-/// What a member's slot does with its next new task (`QM-07`), from the board's slot rule.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
-#[serde(tag = "kind", rename_all = "camelCase")]
-#[ts(export)]
-pub enum NextTry {
-    /// Its next new task tries this member first.
-    TriesFirst,
-    /// New tasks wait until `on` finishes `task`.
-    AfterTask { task: String, on: String },
-    /// New tasks wait until the held `task` is reassigned, resumed or cancelled.
-    AfterHeld { task: String },
-    /// It takes no new task now: stopped, left, its project paused, or its slot runs another.
-    NotRunning,
-}
-
-/// The refused attempt a task carries (`QM-07`): on a moved task, its origin; on a held one,
-/// what marks it as one that can be given to another member.
+/// The refused attempt a task carries (`QM-07`): on a held task, its blocked member's; on a
+/// reassigned one, where it came from.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
 #[ts(export)]
 pub struct TaskRefusalView {
     /// The member whose attempt was refused.
     pub member: String,
-    /// The host's fixed words, as in [`LimitView::heading`].
+    /// The host's fixed words, as in [`LimitView::heading`], to the person; "On hold" to every
+    /// other reader.
     pub heading: String,
     /// Milliseconds since epoch when that attempt was refused.
     #[ts(type = "number")]
@@ -1037,54 +1073,30 @@ pub struct TaskRefusalView {
     pub coverage: Coverage,
 }
 
-/// What came of moving one task to a backup (`QM-07`). `to` is the member it was asked to go to;
-/// `assignee` is who holds it as the ledger says when the reply is made. They differ while it
-/// waits, is blocked or is not eligible; neither is worked out from the other.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
-#[serde(rename_all = "camelCase")]
-#[ts(export)]
-pub struct MoveView {
-    pub task: String,
-    pub to: String,
-    pub assignee: String,
-    pub outcome: MoveOutcome,
-    /// Why it did not move, in the host's words.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
-    pub why: Option<String>,
-}
-
-/// What came of one task's move (`QM-07`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
-#[serde(rename_all = "camelCase")]
-#[ts(export)]
-pub enum MoveOutcome {
-    Moved,
-    AfterTurn,
-    Blocked,
-    NotEligible,
-}
-
-/// Why a `Lined` task waiting on a role/tier slot (or assigned member) has not started yet.
+/// Why a `Lined` task waiting on a role/tier slot (or its assigned member) has not started yet.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(tag = "reason", rename_all = "camelCase")]
 #[ts(export)]
 pub enum SlotWait {
-    /// No active primary team member holds the slot.
+    /// No team member holds the slot.
     Empty,
-    /// The slot's member is stopped/paused by the person.
+    /// The slot's members are stopped by the person.
     Stopped { member: String },
-    /// The slot's member is actively busy holding one or more in-hand tasks.
+    /// The slot's members are busy holding one or more in-hand tasks.
     Busy { member: String, holding: Vec<String> },
-    /// The slot's eligible member(s) are resting on an active cooldown.
+    /// The slot's members are resting on a board pause ([`Availability::Resting`]).
     Resting {
         member: String,
-        /// Milliseconds since epoch when the earliest of those cooldowns (the one that frees
-        /// the slot next) expires.
+        /// Milliseconds since epoch when the earliest of those pauses (the one that frees the slot
+        /// next) ends.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         #[ts(optional, type = "number")]
         until_ms: Option<u64>,
     },
+    /// The slot's members are blocked by a confirmed usage or credit exhaustion
+    /// ([`Availability::Blocked`]): it waits for a recovery, or for another eligible member. A
+    /// tier is never relaxed for it.
+    Blocked { member: String },
 }
 
 /// The role and tier a task was given by.
@@ -1319,13 +1331,40 @@ pub enum BoardCall {
     MemberSwitchNow {
         name: String,
     },
-    /// Moves a team member to its configured backup: a Lead's row and its backup's row exchange
-    /// what they run on; a taking member rests and its active task moves to its backup.
-    MemberToBackup {
+    /// Try again (`QM-05`): at most one protected attempt now on a blocked member's current
+    /// incident ([`Availability::Blocked`]) and the work it holds, its inbox woken where that is
+    /// allowed. Its block stays until that attempt succeeds. Refused, with nothing done, when
+    /// `key` is not its current [`RetryKey`] (an attempt under way or ended since included). The
+    /// person's alone.
+    MemberRetry {
         name: String,
-        /// At once, cutting off a turn under way; else after its turn.
-        #[serde(default)]
-        now: bool,
+        key: RetryKey,
+    },
+    /// The person may check access once for a blocked task-taking member with no retry target.
+    /// This uses the current retry key and a fresh run without a task, inbox or previous session.
+    /// Only confirmed success can clear the block. Neither a schedule nor Retry all can request it.
+    MemberVerifyAccess {
+        name: String,
+        key: RetryKey,
+    },
+    /// Schedules the one retry of a blocked member's current incident (`QM-06`, `QM-07`): at
+    /// `at_ms`, the time the person chose, or with none at the provider's reliable reset, refused
+    /// where none is known. A schedule already set is replaced. When due it is one attempt, as
+    /// [`BoardCall::MemberRetry`] makes one. Refused, with nothing done, when `key` is not its
+    /// current [`RetryKey`]. The person's alone.
+    MemberRetrySchedule {
+        name: String,
+        key: RetryKey,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional, type = "number")]
+        at_ms: Option<u64>,
+    },
+    /// Cancels the scheduled retry of a blocked member's current incident (`QM-07`): its block
+    /// stays, with no retry scheduled. Refused, with nothing done, when `key` is not its current
+    /// [`RetryKey`]. The person's alone.
+    MemberRetryCancel {
+        name: String,
+        key: RetryKey,
     },
     /// A Chief's or a lead's conversations, the earlier ones (each ended by a Switch) and the one
     /// it is in: what the person and it said, from the board's copy of each harness's own record,
@@ -1364,33 +1403,16 @@ pub enum BoardCall {
         #[ts(as = "Option<bool>", optional)]
         dialogue: bool,
     },
-    /// A member's work tier, changed at once: what it is given from now. Refused where another
-    /// member holds one of its roles at that tier (`slot-taken`). The person's alone.
+    /// A member's work tier, changed at once: what it is given from now. Refused where that
+    /// tier of one of its roles already holds [`MemberRole::slot_cap`] members (`slot-taken`).
+    /// The person's alone.
     MemberTier {
         name: String,
         tier: Tier,
     },
-    /// A backup for a member that takes tasks: a member of its own, on any harness and model,
-    /// that holds no slot and takes the member's tasks only when the board moves one to it,
-    /// because the member cannot run it. Named `<member>-backup` unless `name` says. Changed
-    /// with `MemberChange`, taken off with `MemberRemove`. The person's alone.
-    MemberBackup {
-        of: String,
-        #[serde(default)]
-        name: Option<String>,
-        harness: String,
-        model: Option<String>,
-        #[serde(default)]
-        effort: Option<String>,
-        /// The read of the harness's models the model was picked from.
-        #[serde(default)]
-        read: Option<String>,
-        #[serde(default)]
-        args: Vec<String>,
-    },
-    /// Takes a member off the team (a taking member with its backup, a backup alone, or a
-    /// coordinator with explicit `handover_to` whenever it holds open work or unread messages,
-    /// provided another active coordinator remains, `LEAD-15`). The person's alone.
+    /// Takes a member off the team (a coordinator with explicit `handover_to` whenever it holds
+    /// open work or unread messages, provided another active coordinator remains, `LEAD-15`).
+    /// The person's alone.
     MemberRemove {
         name: String,
         /// Active coordinator that inherits open features, owned tasks, and pending messages
@@ -1405,7 +1427,9 @@ pub enum BoardCall {
         name: String,
     },
     /// Lets a stopped member be started again, and starts its terminal now when it has
-    /// somewhere to work: the Chief always, a worker that holds a task. The person's alone.
+    /// somewhere to work: the Chief always, a worker that holds a task. A terminal left in an
+    /// ordinary error is started again once. It never retries a usage or credit block: that is
+    /// [`BoardCall::MemberRetry`]. The person's alone.
     MemberStart {
         name: String,
     },
@@ -1423,8 +1447,9 @@ pub enum BoardCall {
         #[ts(optional)]
         task_id: Option<String>,
     },
-    /// A task written, and given: to the member named (`assignee`), or to the member of the
-    /// slot named, a role (a worker when none is named) and tier, or it waits for one there.
+    /// A task written, and given: to the member named (`assignee`, the person's alone), or by
+    /// the role (a worker when none is named) and tier named to the first available member
+    /// there in a stable order, or it waits for one there.
     TaskNew {
         title: String,
         brief: String,
@@ -1439,7 +1464,8 @@ pub enum BoardCall {
         #[ts(optional)]
         needs: Option<Vec<String>>,
         /// Optional earlier task (`T-<n>`) whose active taking member and archived conversation this
-        /// task continues (`A2-04`).
+        /// task continues (`A2-04`): bound to that member, never another, and waiting while it is
+        /// not available.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         #[ts(optional)]
         after: Option<String>,
@@ -1458,9 +1484,21 @@ pub enum BoardCall {
         #[ts(as = "Option<bool>", optional)]
         blind: bool,
     },
+    /// Gives a task to another member (`TEAM-4`, `QM-14`): to the member named (`member`, the
+    /// person's alone), or else by `role` and `tier` to the first available member there in a
+    /// stable order, the task's own route's when neither is named. A task held for its member's
+    /// block moves only once its run's end is proven.
     TaskAssign {
         task_id: String,
-        member: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        member: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        role: Option<MemberRole>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        tier: Option<Tier>,
     },
     /// Corrects a task's brief, its needs, its check references, or any combination, in one
     /// change, before it is given out: in the backlog or in line, by its owner or the person
@@ -1872,7 +1910,9 @@ pub enum BoardCall {
         slug: String,
         handle: String,
     },
-    /// Try eligible usage and credit holds in this project once. Owner only.
+    /// Retry all (`QM-10`): one attempt, as [`BoardCall::MemberRetry`] makes one, on each current
+    /// usage or credit block in this project that may be tried now. Skips everything else. The
+    /// person's alone.
     ProjectRetryQuota,
 }
 
@@ -1898,9 +1938,11 @@ impl BoardCall {
             | Self::MemberAdd { .. }
             | Self::MemberChange { .. }
             | Self::MemberSwitch { .. }
-            | Self::MemberToBackup { .. }
+            | Self::MemberRetry { .. }
+            | Self::MemberVerifyAccess { .. }
+            | Self::MemberRetrySchedule { .. }
+            | Self::MemberRetryCancel { .. }
             | Self::MemberTier { .. }
-            | Self::MemberBackup { .. }
             | Self::MemberRemove { .. }
             | Self::TaskNew { .. }
             | Self::TaskAssign { .. }
@@ -2015,9 +2057,11 @@ impl BoardCall {
             | Self::MemberChange { .. }
             | Self::MemberSwitch { .. }
             | Self::MemberSwitchNow { .. }
-            | Self::MemberToBackup { .. }
+            | Self::MemberRetry { .. }
+            | Self::MemberVerifyAccess { .. }
+            | Self::MemberRetrySchedule { .. }
+            | Self::MemberRetryCancel { .. }
             | Self::MemberTier { .. }
-            | Self::MemberBackup { .. }
             | Self::MemberRemove { .. }
             | Self::MemberStop { .. }
             | Self::MemberStart { .. }
@@ -2061,20 +2105,6 @@ impl BoardCall {
 
 fn default_one_page() -> u32 {
     1
-}
-
-/// Whether a note or answer written about a task on hold triggered a retry on its holder
-/// (`m-4492`). Left off the wire (`None`) for every message that is not about a task with a
-/// hold. Never carries provider, quota, credit, or harness diagnostics — only plain task/seat
-/// state.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
-#[serde(tag = "state", rename_all = "camelCase")]
-#[ts(export)]
-pub enum HeldRetry {
-    /// The message qualified and the host scheduled one fresh launch attempt for the held task.
-    Taken,
-    /// The message was saved, and no retry was started: `why` names the plain board state.
-    NotTaken { why: String },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
@@ -2124,14 +2154,8 @@ pub enum BoardReply {
     /// for its turn to end (`member.switching_to` says to what).
     MemberSwitched {
         member: MemberView,
-        /// What came of each of a worker's tasks its backup was asked to take (`QM-07`), as the
-        /// host did it. Empty, and left off the wire, for a Lead's swap and for a switch of what
-        /// a member runs on; an older host never sends it.
-        #[serde(default, skip_serializing_if = "Vec::is_empty")]
-        #[ts(as = "Option<Vec<MoveView>>", optional)]
-        moves: Vec<MoveView>,
         /// What became of starting the member's new terminal after a standing seat's Switch
-        /// (`SW-04`). Left off the wire for worker backup moves and older hosts.
+        /// (`SW-04`).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         #[ts(optional)]
         start: Option<SwitchStart>,
@@ -2192,11 +2216,9 @@ pub enum BoardReply {
         /// could not be ended, or the board could not tell.
         all_ended: bool,
     },
-    /// A team member taken off the team, its backup that went with it, and any coordinator
-    /// handover summary (`LEAD-15`).
+    /// A team member taken off the team, and any coordinator handover summary (`LEAD-15`).
     MemberRemoved {
         name: String,
-        backup: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         #[ts(optional)]
         handed_over_to: Option<String>,
@@ -2224,11 +2246,6 @@ pub enum BoardReply {
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         #[ts(as = "Option<bool>", optional)]
         queued_while_working: bool,
-        /// Outcome of retrying a held task when this message targets one (`m-4492`).
-        /// Left off the wire when the message is not about a held task.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        #[ts(optional)]
-        held_retry: Option<HeldRetry>,
     },
     /// What [`BoardCall::ForYou`] lists.
     ForYou {
@@ -2392,7 +2409,8 @@ pub enum BoardReply {
     NativeSpecExport {
         bundle: SpecExportBundle,
     },
-    /// Number of eligible retries requested, before the provider responds.
+    /// What [`BoardCall::ProjectRetryQuota`] did: the number of blocks it started one attempt on,
+    /// before any of them succeeded or failed.
     QuotaRetries {
         requested: u32,
     },
@@ -2448,14 +2466,13 @@ mod tests {
                 .find(|line| line.starts_with(&prefix))
                 .unwrap_or_else(|| panic!("missing role {:?} in {path}", role.word()));
             let expected = format!(
-                "  {}: {{ coordinates: {}, outlivesTasks: {}, takesTasks: {}, hasTier: {}, slotCap: {}, allowsBackup: {}, holdsWork: {} }},",
+                "  {}: {{ coordinates: {}, outlivesTasks: {}, takesTasks: {}, hasTier: {}, slotCap: {}, holdsWork: {} }},",
                 role.word(),
                 role.coordinates(),
                 role.outlives_tasks(),
                 role.takes_tasks(),
                 role.has_tier(),
                 role.slot_cap(),
-                role.allows_backup(),
                 role.holds_work(),
             );
             assert_eq!(line, expected, "capability mismatch for role {} in {path}", role.word());
@@ -2545,7 +2562,10 @@ mod tests {
                 skip_history: false,
             },
             BoardCall::MemberSwitchNow { name: s() },
-            BoardCall::MemberToBackup { name: s(), now: false },
+            BoardCall::MemberRetry { name: s(), key: RetryKey { incident: 1, version: 1 } },
+            BoardCall::MemberVerifyAccess { name: s(), key: RetryKey { incident: 1, version: 1 } },
+            BoardCall::MemberRetrySchedule { name: s(), key: RetryKey { incident: 1, version: 1 }, at_ms: None },
+            BoardCall::MemberRetryCancel { name: s(), key: RetryKey { incident: 1, version: 1 } },
             BoardCall::History {
                 message_id: None,
                 of: None,
@@ -2558,15 +2578,6 @@ mod tests {
                 dialogue: false,
             },
             BoardCall::MemberTier { name: s(), tier: Tier::Standard },
-            BoardCall::MemberBackup {
-                of: s(),
-                name: None,
-                harness: s(),
-                model: None,
-                effort: None,
-                read: None,
-                args: Vec::new(),
-            },
             BoardCall::MemberRemove { name: s(), handover_to: None },
             BoardCall::MemberStop { name: s() },
             BoardCall::MemberStart { name: s() },
@@ -2584,7 +2595,7 @@ mod tests {
                 checks: None,
                 blind: false,
             },
-            BoardCall::TaskAssign { task_id: s(), member: s() },
+            BoardCall::TaskAssign { task_id: s(), member: None, role: None, tier: None },
             BoardCall::TaskEdit { task_id: s(), brief: None, needs: None, checks: None },
             BoardCall::TaskShow { task_id: None },
             BoardCall::TaskAccept { task_id: s(), outcome: None },
@@ -3096,11 +3107,11 @@ mod tests {
         }
         assert!(serde_json::from_value::<BoardLinkAction>(serde_json::json!("None")).is_err());
 
-        // A view from an older host: no `boardLinks`, or `null`.
+        // A view with no links: no `boardLinks`, or `null`.
         let legacy = serde_json::json!({
             "name": "w3", "role": "worker", "tier": "standard", "harness": "codex", "model": null,
             "args": [], "paneId": null, "running": false, "status": null, "unread": 0, "held": null,
-            "stopped": false
+            "stopped": false, "availability": {"state": "available"}
         });
         let old: MemberView = serde_json::from_value(legacy.clone()).unwrap();
         assert_eq!(old.board_links, None);
@@ -3153,46 +3164,95 @@ mod tests {
         .is_err());
     }
 
-    /// `QM-07`: a member's limit, a task's refusal and a terminal's "After turn" move are
-    /// additive: left off the wire when there are none, and read as none from an older host. Every
-    /// kind, coverage, held reason, next try and move outcome goes both ways in the words its
-    /// TypeScript names, with times past 2^32; unknown words are refused, not guessed.
+    /// `QM-15`, `TEAM-9`: a member's availability is the host's one decision, required on every
+    /// member: each state in its exact words, a block with its retry key, task, schedule, attempt
+    /// and actions, a protected stop or transfer that bars a launch, times past 2^32, and nothing
+    /// of the removed backup or cooldown fields. Unknown states, a block without its whole key and
+    /// an action not listed are refused, not guessed.
     #[test]
-    fn quota_facts_are_additive_and_every_shape_round_trips() {
+    fn availability_is_one_required_decision_in_its_exact_words() {
         use serde_json::{from_value, json, to_value};
         let words = |ts: String| -> Vec<String> { ts.split('"').skip(1).step_by(2).map(str::to_owned).collect() };
         let config = ts_rs::Config::new();
 
-        // Views from an older host: none of the three fields, or `null`.
-        let member = json!({
-            "name": "w3", "role": "worker", "tier": "standard", "harness": "codex", "model": null,
-            "args": [], "paneId": null, "running": false, "status": null, "unread": 0, "held": null,
-            "stopped": false, "cooldownReason": "quota reached", "cooldownUntilMs": 1_765_500_000_000_u64
-        });
-        let terminal = json!({"task": "T-9", "paneId": "pane-9", "running": true, "status": null, "held": null});
-        let task = json!({
-            "id": "T-9", "title": "Build", "state": "working", "assignee": "w3", "result": null,
-            "changedAtMs": 1, "checked": null, "routed": null
-        });
-        let old: MemberView = from_value(member.clone()).unwrap();
-        let old_terminal: TerminalView = from_value(terminal.clone()).unwrap();
-        let old_task: TaskView = from_value(task.clone()).unwrap();
-        assert_eq!((&old.limit, &old_terminal.moving_to, &old_task.refusal), (&None, &None, &None));
-        assert_eq!(old.cooldown_reason.as_deref(), Some("quota reached"));
-        assert!(to_value(&old).unwrap().get("limit").is_none());
-        assert!(to_value(&old_terminal).unwrap().get("movingTo").is_none());
-        assert!(to_value(&old_task).unwrap().get("refusal").is_none());
-        let mut null = member;
-        null["limit"] = serde_json::Value::Null;
-        assert_eq!(from_value::<MemberView>(null).unwrap().limit, None);
-        let mut null = terminal;
-        null["movingTo"] = serde_json::Value::Null;
-        assert_eq!(from_value::<TerminalView>(null).unwrap().moving_to, None);
-        let mut null = task;
-        null["refusal"] = serde_json::Value::Null;
-        assert_eq!(from_value::<TaskView>(null).unwrap().refusal, None);
+        let blocked = Availability::Blocked {
+            kind: LimitKind::Usage,
+            key: RetryKey { incident: 7, version: 3 },
+            task: Some("T-21".to_owned()),
+            since_ms: 1_765_500_000_000,
+            retry_at_ms: Some(1_765_512_000_000),
+            retrying: true,
+            actions: vec![BlockAction::TryAgain, BlockAction::CancelRetry, BlockAction::Reassign],
+        };
+        let states = [
+            (Availability::Available, json!({"state": "available"})),
+            (Availability::Stopped, json!({"state": "stopped"})),
+            (Availability::Paused, json!({"state": "paused"})),
+            (
+                blocked,
+                json!({
+                    "state": "blocked", "kind": "usage", "key": {"incident": 7, "version": 3}, "task": "T-21",
+                    "sinceMs": 1_765_500_000_000_u64, "retryAtMs": 1_765_512_000_000_u64, "retrying": true,
+                    "actions": ["tryAgain", "cancelRetry", "reassign"]
+                }),
+            ),
+            // A standing seat's own block, or a worker's whose task was reassigned away, seen by an
+            // agent: no task, no schedule, no attempt and nothing it may do, each left off the wire.
+            (
+                Availability::Blocked {
+                    kind: LimitKind::Credit,
+                    key: RetryKey { incident: u64::from(u32::MAX) + 1, version: u64::from(u32::MAX) + 2 },
+                    task: None,
+                    since_ms: 1_765_500_000_000,
+                    retry_at_ms: None,
+                    retrying: false,
+                    actions: Vec::new(),
+                },
+                json!({
+                    "state": "blocked", "kind": "credit",
+                    "key": {"incident": 4_294_967_296_u64, "version": 4_294_967_297_u64},
+                    "sinceMs": 1_765_500_000_000_u64
+                }),
+            ),
+            // A protected stop, alone or under a transfer of its task, bars a launch: never `available`.
+            (Availability::Stopping { task: None, to: None }, json!({"state": "stopping"})),
+            (
+                Availability::Stopping { task: Some("T-5".to_owned()), to: Some("w2".to_owned()) },
+                json!({"state": "stopping", "task": "T-5", "to": "w2"}),
+            ),
+            (
+                Availability::Resting { kind: LimitKind::Model, until_ms: 1_765_586_400_000 },
+                json!({"state": "resting", "kind": "model", "untilMs": 1_765_586_400_000_u64}),
+            ),
+        ];
+        for (availability, value) in &states {
+            assert_eq!(&to_value(availability).unwrap(), value);
+            assert_eq!(&from_value::<Availability>(value.clone()).unwrap(), availability);
+        }
+        let ts = Availability::decl(&config);
+        for state in ["available", "stopped", "paused", "blocked", "stopping", "resting"] {
+            assert!(ts.contains(&format!("\"state\": \"{state}\"")), "{ts}");
+        }
+        assert!(ts.contains("key: RetryKey") && ts.contains("retryAtMs?: number"), "{ts}");
+        let key_ts = RetryKey::decl(&config);
+        assert!(key_ts.contains("incident: number") && key_ts.contains("version: number"), "{key_ts}");
+        assert!(ts.contains("actions?: Array<BlockAction>") && ts.contains("retrying?: boolean"), "{ts}");
 
-        // The unit words, each both ways, and as its TypeScript names them.
+        let actions = [
+            (BlockAction::TryAgain, "tryAgain"),
+            (BlockAction::VerifyAccess, "verifyAccess"),
+            (BlockAction::ScheduleRetry, "scheduleRetry"),
+            (BlockAction::CancelRetry, "cancelRetry"),
+            (BlockAction::Switch, "switch"),
+            (BlockAction::Reassign, "reassign"),
+        ];
+        for (action, word) in actions {
+            assert_eq!(
+                (to_value(action).unwrap(), from_value::<BlockAction>(json!(word)).unwrap()),
+                (json!(word), action)
+            );
+        }
+        assert_eq!(words(BlockAction::inline(&config)), actions.map(|(_, word)| word));
         let kinds = [
             (LimitKind::Usage, "usage"),
             (LimitKind::Credit, "credit"),
@@ -3201,265 +3261,364 @@ mod tests {
             (LimitKind::Errors, "errors"),
             (LimitKind::Legacy, "legacy"),
         ];
-        let holds = [(BackupHold::Model, "model"), (BackupHold::Errors, "errors"), (BackupHold::Other, "other")];
-        let outcomes = [
-            (MoveOutcome::Moved, "moved"),
-            (MoveOutcome::AfterTurn, "afterTurn"),
-            (MoveOutcome::Blocked, "blocked"),
-            (MoveOutcome::NotEligible, "notEligible"),
-        ];
         for (kind, word) in kinds {
             assert_eq!((to_value(kind).unwrap(), from_value::<LimitKind>(json!(word)).unwrap()), (json!(word), kind));
         }
-        for (hold, word) in holds {
-            assert_eq!((to_value(hold).unwrap(), from_value::<BackupHold>(json!(word)).unwrap()), (json!(word), hold));
-        }
-        for (outcome, word) in outcomes {
-            assert_eq!(to_value(outcome).unwrap(), json!(word));
-            assert_eq!(from_value::<MoveOutcome>(json!(word)).unwrap(), outcome);
-        }
         assert_eq!(words(LimitKind::inline(&config)), kinds.map(|(_, word)| word));
-        assert_eq!(words(BackupHold::inline(&config)), holds.map(|(_, word)| word));
-        assert_eq!(words(MoveOutcome::inline(&config)), outcomes.map(|(_, word)| word));
-        for unknown in ["Usage", "quota", "", "after_turn"] {
-            assert!(from_value::<LimitKind>(json!(unknown)).is_err(), "{unknown}");
-            assert!(from_value::<MoveOutcome>(json!(unknown)).is_err(), "{unknown}");
+
+        for refused in [
+            json!({"state": "Available"}),
+            json!({"state": "cooldown"}),
+            json!({"state": "ready"}),
+            json!({"state": "blocked", "kind": "usage", "sinceMs": 1}),
+            json!({"state": "blocked", "kind": "usage", "incident": 1, "sinceMs": 1}),
+            json!({"state": "blocked", "kind": "usage", "key": {"incident": 1}, "sinceMs": 1}),
+            json!({"state": "blocked", "kind": "usage", "key": {"version": 1}, "sinceMs": 1}),
+            json!({"state": "blocked", "kind": "usage", "key": {"incident": -1, "version": 1}, "sinceMs": 1}),
+            json!({
+                "state": "blocked", "kind": "usage", "key": {"incident": 1, "version": 1}, "sinceMs": 1,
+                "actions": ["useBackup"]
+            }),
+            json!({"state": "moving", "task": "T-5", "to": "w2"}),
+            json!({"state": "resting", "kind": "model"}),
+        ] {
+            assert!(from_value::<Availability>(refused.clone()).is_err(), "{refused}");
+        }
+        for unknown in ["useBackup", "start", "TryAgain", ""] {
+            assert!(from_value::<BlockAction>(json!(unknown)).is_err(), "{unknown}");
         }
 
-        // Each coverage, with each held reason, and each next try: exactly these objects.
-        let held = |why: HeldWhy| Coverage::Held { why };
+        // Required on every member: a view without it is refused, and it is always sent.
+        let member = json!({
+            "name": "w3", "role": "worker", "tier": "standard", "harness": "codex", "model": null,
+            "args": [], "paneId": null, "running": false, "status": null, "unread": 0, "held": null,
+            "stopped": false
+        });
+        assert!(from_value::<MemberView>(member.clone()).is_err());
+        let mut shown = member;
+        shown["availability"] = json!({"state": "stopped"});
+        let view: MemberView = from_value(shown.clone()).unwrap();
+        assert_eq!(view.availability, Availability::Stopped);
+        let value = to_value(&view).unwrap();
+        assert_eq!(value["availability"], json!({"state": "stopped"}));
+        for gone in ["backupOf", "cooldownReason", "cooldownUntilMs", "limit"] {
+            assert!(value.get(gone).is_none(), "{gone}: {value}");
+        }
+        let member_ts = MemberView::decl(&config);
+        assert!(member_ts.contains("availability: Availability,"), "{member_ts}");
+        assert!(member_ts.contains("limit?: LimitView"), "{member_ts}");
+        for gone in ["backupOf", "cooldownReason", "cooldownUntilMs"] {
+            assert!(!member_ts.contains(gone), "{gone}: {member_ts}");
+        }
+    }
+
+    /// `QM-07`: the owner's details of a limit, a held task's refusal and a slot that waits for a
+    /// blocked member, each in its exact words, with no backup coverage, next try or "After turn"
+    /// move left anywhere on the wire.
+    #[test]
+    fn limit_details_refusals_and_slot_waits_carry_no_backup() {
+        use serde_json::{from_value, json, to_value};
+        let config = ts_rs::Config::new();
+
+        // The person's details: a refused attempt with its stated reset, a live rate limit, a pause.
+        let details = [
+            (
+                LimitView {
+                    kind: LimitKind::Usage,
+                    heading: "Fable limit reached".to_owned(),
+                    at_ms: Some(1_765_500_000_000),
+                    task: Some("T-21".to_owned()),
+                    provider_reset_ms: Some(1_765_512_000_000),
+                    pause_until_ms: None,
+                },
+                json!({
+                    "kind": "usage", "heading": "Fable limit reached", "atMs": 1_765_500_000_000_u64,
+                    "task": "T-21", "providerResetMs": 1_765_512_000_000_u64
+                }),
+            ),
+            (
+                LimitView {
+                    kind: LimitKind::Rate,
+                    heading: "Rate limited by provider".to_owned(),
+                    at_ms: None,
+                    task: Some("T-9".to_owned()),
+                    provider_reset_ms: None,
+                    pause_until_ms: None,
+                },
+                json!({"kind": "rate", "heading": "Rate limited by provider", "task": "T-9"}),
+            ),
+            (
+                LimitView {
+                    kind: LimitKind::Model,
+                    heading: "Model unavailable".to_owned(),
+                    at_ms: None,
+                    task: None,
+                    provider_reset_ms: None,
+                    pause_until_ms: Some(1_765_586_400_000),
+                },
+                json!({"kind": "model", "heading": "Model unavailable", "pauseUntilMs": 1_765_586_400_000_u64}),
+            ),
+        ];
+        for (limit, value) in &details {
+            assert_eq!(&to_value(limit).unwrap(), value);
+            assert_eq!(&from_value::<LimitView>(value.clone()).unwrap(), limit);
+        }
+        assert!(from_value::<LimitView>(json!({"heading": "Rate limited by provider"})).is_err());
+        let limit_ts = LimitView::decl(&config);
+        assert!(!limit_ts.contains("coverage") && !limit_ts.contains("next"), "{limit_ts}");
+
+        // Held with its blocked member, a reassignment's stages, and its provenance once made.
         let coverages = [
-            (held(HeldWhy::NoBackup), json!({"state": "held", "why": {"reason": "noBackup"}})),
-            (held(HeldWhy::BackupLeft), json!({"state": "held", "why": {"reason": "backupLeft"}})),
-            (held(HeldWhy::BackupStopped), json!({"state": "held", "why": {"reason": "backupStopped"}})),
-            (
-                held(HeldWhy::BackupBusy { task: "T-11".to_owned() }),
-                json!({"state": "held", "why": {"reason": "backupBusy", "task": "T-11"}}),
-            ),
-            (
-                held(HeldWhy::BackupHeld { hold: BackupHold::Errors }),
-                json!({"state": "held", "why": {"reason": "backupHeld", "hold": "errors"}}),
-            ),
-            (held(HeldWhy::AlreadyMoved), json!({"state": "held", "why": {"reason": "alreadyMoved"}})),
-            (held(HeldWhy::AlreadySwapped), json!({"state": "held", "why": {"reason": "alreadySwapped"}})),
-            (
-                held(HeldWhy::MoveNotCommitted { to: "w1-b".to_owned() }),
-                json!({"state": "held", "why": {"reason": "moveNotCommitted", "to": "w1-b"}}),
-            ),
-            (Coverage::Moving { to: "w1-b".to_owned() }, json!({"state": "moving", "to": "w1-b"})),
-            (Coverage::Blocked { to: "w1-b".to_owned() }, json!({"state": "blocked", "to": "w1-b"})),
-            (Coverage::Moved { to: "fe2-b".to_owned(), by: None }, json!({"state": "moved", "to": "fe2-b"})),
+            (Coverage::Held { not_moved_to: None }, json!({"state": "held"})),
+            (Coverage::Held { not_moved_to: Some("w2".to_owned()) }, json!({"state": "held", "notMovedTo": "w2"})),
+            (Coverage::Moving { to: "w2".to_owned() }, json!({"state": "moving", "to": "w2"})),
+            (Coverage::Blocked { to: "w2".to_owned() }, json!({"state": "blocked", "to": "w2"})),
             (
                 Coverage::Moved { to: "w4".to_owned(), by: Some("chief".to_owned()) },
                 json!({"state": "moved", "to": "w4", "by": "chief"}),
             ),
-            (Coverage::Swapped { runs_on: "lead1-b".to_owned() }, json!({"state": "swapped", "runsOn": "lead1-b"})),
+            (Coverage::Moved { to: "fe2".to_owned(), by: None }, json!({"state": "moved", "to": "fe2"})),
         ];
         for (coverage, value) in &coverages {
             assert_eq!(&to_value(coverage).unwrap(), value);
             assert_eq!(&from_value::<Coverage>(value.clone()).unwrap(), coverage);
         }
-        let nexts = [
-            (NextTry::TriesFirst, json!({"kind": "triesFirst"})),
-            (
-                NextTry::AfterTask { task: "T-21".to_owned(), on: "fe2-b".to_owned() },
-                json!({"kind": "afterTask", "task": "T-21", "on": "fe2-b"}),
-            ),
-            (NextTry::AfterHeld { task: "T-9".to_owned() }, json!({"kind": "afterHeld", "task": "T-9"})),
-            (NextTry::NotRunning, json!({"kind": "notRunning"})),
-        ];
-        for (next, value) in &nexts {
-            assert_eq!(&to_value(next).unwrap(), value);
-            assert_eq!(&from_value::<NextTry>(value.clone()).unwrap(), next);
-        }
-        for refused in [
-            json!({"state": "Held", "why": {"reason": "noBackup"}}),
-            json!({"state": "moved"}),
-            json!({"state": "swapped", "runs_on": "lead1-b"}),
-            json!({"state": "held", "why": {"reason": "backupHeld", "hold": "usage"}}),
-        ] {
+        for refused in
+            [json!({"state": "swapped", "runsOn": "lead1-b"}), json!({"state": "moved"}), json!({"state": "Held"})]
+        {
             assert!(from_value::<Coverage>(refused.clone()).is_err(), "{refused}");
         }
-        assert!(from_value::<NextTry>(json!({"kind": "afterTask", "task": "T-1"})).is_err());
-
-        // The automatic move's snapshot on its member: a usage refusal with its stated reset.
-        let moved = LimitView {
-            kind: LimitKind::Usage,
-            heading: "Fable limit reached".to_owned(),
-            at_ms: Some(1_765_500_000_000),
-            task: Some("T-21".to_owned()),
-            provider_reset_ms: Some(1_765_512_000_000),
-            pause_until_ms: None,
-            coverage: Some(Coverage::Moved { to: "fe2-b".to_owned(), by: None }),
-            next: NextTry::AfterTask { task: "T-21".to_owned(), on: "fe2-b".to_owned() },
-        };
-        let limited = MemberView { limit: Some(moved), ..old };
-        let value = to_value(&limited).unwrap();
-        assert_eq!(
-            value["limit"],
-            json!({
-                "kind": "usage", "heading": "Fable limit reached", "atMs": 1_765_500_000_000_u64, "task": "T-21",
-                "providerResetMs": 1_765_512_000_000_u64,
-                "coverage": {"state": "moved", "to": "fe2-b"},
-                "next": {"kind": "afterTask", "task": "T-21", "on": "fe2-b"}
-            })
-        );
-        assert_eq!(value["cooldownReason"], json!("quota reached"), "the legacy fields are still sent");
-        assert_eq!(from_value::<MemberView>(value).unwrap(), limited);
-
-        // A live rate limit: its task alone, no coverage and no time. A pause: its end alone.
-        let rate = LimitView {
-            kind: LimitKind::Rate,
-            heading: "Rate limited by provider".to_owned(),
-            at_ms: None,
-            task: Some("T-9".to_owned()),
-            provider_reset_ms: None,
-            pause_until_ms: None,
-            coverage: None,
-            next: NextTry::AfterTask { task: "T-9".to_owned(), on: "w3".to_owned() },
-        };
-        let rate_value = json!({
-            "kind": "rate", "heading": "Rate limited by provider", "task": "T-9",
-            "next": {"kind": "afterTask", "task": "T-9", "on": "w3"}
+        let task = json!({
+            "id": "T-21", "title": "Build", "state": "working", "assignee": "w1", "result": null,
+            "changedAtMs": 1, "checked": null, "routed": null
         });
-        let pause = LimitView {
-            kind: LimitKind::Model,
-            heading: "Model unavailable".to_owned(),
-            at_ms: None,
-            task: None,
-            provider_reset_ms: None,
-            pause_until_ms: Some(1_765_586_400_000),
-            coverage: None,
-            next: NextTry::NotRunning,
+        let plain: TaskView = from_value(task).unwrap();
+        assert!(to_value(&plain).unwrap().get("refusal").is_none());
+        let held = TaskView {
+            refusal: Some(TaskRefusalView {
+                member: "w1".to_owned(),
+                heading: "On hold".to_owned(),
+                at_ms: 1_765_500_000_000,
+                coverage: Coverage::Held { not_moved_to: None },
+            }),
+            ..plain
         };
-        let pause_value = json!({
-            "kind": "model", "heading": "Model unavailable", "pauseUntilMs": 1_765_586_400_000_u64,
-            "next": {"kind": "notRunning"}
-        });
-        for (limit, value) in [(rate, rate_value), (pause, pause_value)] {
-            assert_eq!(to_value(&limit).unwrap(), value);
-            assert_eq!(from_value::<LimitView>(value).unwrap(), limit);
-        }
-        assert!(from_value::<LimitView>(json!({"kind": "rate", "heading": "Rate limited by provider"})).is_err());
-
-        // A task's refusal, a terminal's "After turn" move and a move's reply.
-        let refusal = TaskRefusalView {
-            member: "fe2".to_owned(),
-            heading: "Fable limit reached".to_owned(),
-            at_ms: 1_765_500_000_000,
-            coverage: Coverage::Moved { to: "fe2-b".to_owned(), by: None },
-        };
-        let carried = TaskView { refusal: Some(refusal), ..old_task };
-        let value = to_value(&carried).unwrap();
+        let value = to_value(&held).unwrap();
         assert_eq!(
             value["refusal"],
-            json!({
-                "member": "fe2", "heading": "Fable limit reached", "atMs": 1_765_500_000_000_u64,
-                "coverage": {"state": "moved", "to": "fe2-b"}
-            })
+            json!({"member": "w1", "heading": "On hold", "atMs": 1_765_500_000_000_u64, "coverage": {"state": "held"}})
         );
-        assert_eq!(from_value::<TaskView>(value).unwrap(), carried);
-        let waiting = TerminalView { moving_to: Some("w1-b".to_owned()), ..old_terminal };
-        let value = to_value(&waiting).unwrap();
-        assert_eq!(value["movingTo"], json!("w1-b"));
-        assert_eq!(from_value::<TerminalView>(value).unwrap(), waiting);
-        let reply = MoveView {
-            task: "T-9".to_owned(),
-            to: "w1-b".to_owned(),
-            assignee: "w1".to_owned(),
-            outcome: MoveOutcome::Blocked,
-            why: Some("its terminal did not confirm its stop".to_owned()),
+        assert_eq!(from_value::<TaskView>(value).unwrap(), held);
+
+        // A task in line for a slot whose members are blocked, beside the other waits.
+        let waits = [
+            (SlotWait::Empty, json!({"reason": "empty"})),
+            (SlotWait::Stopped { member: "w1".to_owned() }, json!({"reason": "stopped", "member": "w1"})),
+            (
+                SlotWait::Busy { member: "w1".to_owned(), holding: vec!["T-3".to_owned()] },
+                json!({"reason": "busy", "member": "w1", "holding": ["T-3"]}),
+            ),
+            (
+                SlotWait::Resting { member: "w1".to_owned(), until_ms: Some(1_765_586_400_000) },
+                json!({"reason": "resting", "member": "w1", "until_ms": 1_765_586_400_000_u64}),
+            ),
+            (SlotWait::Blocked { member: "w1, w2".to_owned() }, json!({"reason": "blocked", "member": "w1, w2"})),
+        ];
+        for (wait, value) in &waits {
+            assert_eq!(&to_value(wait).unwrap(), value);
+            assert_eq!(&from_value::<SlotWait>(value.clone()).unwrap(), wait);
+        }
+        assert!(from_value::<SlotWait>(json!({"reason": "blocked"})).is_err());
+
+        // A terminal and a pending Switch say nothing of a backup's move or swap.
+        let terminal = TerminalView {
+            task: Some("T-9".to_owned()),
+            pane_id: "pane-9".to_owned(),
+            running: true,
+            status: None,
+            held: None,
         };
-        let value = to_value(&reply).unwrap();
         assert_eq!(
-            value,
-            json!({
-                "task": "T-9", "to": "w1-b", "assignee": "w1", "outcome": "blocked",
-                "why": "its terminal did not confirm its stop"
-            })
+            to_value(&terminal).unwrap(),
+            json!({"task": "T-9", "paneId": "pane-9", "running": true, "status": null, "held": null})
         );
-        assert_eq!(from_value::<MoveView>(value).unwrap(), reply);
-        let pending = json!({"task": "T-9", "to": "w1-b", "assignee": "w1", "outcome": "afterTurn"});
-        let read: MoveView = from_value(pending.clone()).unwrap();
-        assert_eq!((read.why.as_deref(), to_value(&read).unwrap()), (None, pending));
+        assert!(!TerminalView::decl(&config).contains("movingTo"));
+        assert!(!PendingSwitchView::decl(&config).contains("swap"));
     }
 
-    /// `QM-07`, `QM-A19`: a switch reply carries each move as the host sent it, the backup asked
-    /// for apart from the assignee recorded. A reply with none, a Lead's swap or an older host's,
-    /// is on the wire exactly as before, and reads as none.
+    /// `QM-05`..`QM-07`, `QM-10`, `QM-11`: the person's Try again, Verify access, Schedule retry (at a chosen
+    /// time or the provider's reliable reset), reschedule and cancel each carry the whole
+    /// [`RetryKey`] their view showed, copied as it is, and change the board with a receipt, as
+    /// Retry all does. A call without its whole key is refused before it reaches the board; one
+    /// whose key a replacement schedule or an attempt has since moved on is the host's to refuse,
+    /// by this one comparison. The backup calls and a retry from a message are gone.
     #[test]
-    fn a_switch_reply_carries_each_move_and_an_older_one_reads_as_none() {
+    fn owner_recovery_calls_carry_their_retry_key_and_keep_receipts() {
         use serde_json::{from_value, json, to_value};
-        let member = json!({
+        let config = ts_rs::Config::new();
+        let name = || "w1".to_owned();
+        let key = RetryKey { incident: 7, version: 3 };
+        let far = RetryKey { incident: u64::from(u32::MAX) + 1, version: u64::from(u32::MAX) + 2 };
+        let calls = [
+            (
+                BoardCall::MemberRetry { name: name(), key },
+                json!({"call": "memberRetry", "name": "w1", "key": {"incident": 7, "version": 3}}),
+            ),
+            (
+                BoardCall::MemberVerifyAccess { name: name(), key },
+                json!({"call": "memberVerifyAccess", "name": "w1", "key": {"incident": 7, "version": 3}}),
+            ),
+            (
+                BoardCall::MemberRetrySchedule { name: name(), key, at_ms: None },
+                json!({"call": "memberRetrySchedule", "name": "w1", "key": {"incident": 7, "version": 3}}),
+            ),
+            (
+                BoardCall::MemberRetrySchedule { name: name(), key, at_ms: Some(1_765_512_000_000) },
+                json!({
+                    "call": "memberRetrySchedule", "name": "w1", "key": {"incident": 7, "version": 3},
+                    "at_ms": 1_765_512_000_000_u64
+                }),
+            ),
+            (
+                BoardCall::MemberRetryCancel { name: name(), key: far },
+                json!({
+                    "call": "memberRetryCancel", "name": "w1",
+                    "key": {"incident": 4_294_967_296_u64, "version": 4_294_967_297_u64}
+                }),
+            ),
+            (BoardCall::ProjectRetryQuota, json!({"call": "projectRetryQuota"})),
+        ];
+        for (call, wire) in &calls {
+            assert_eq!(&to_value(call).unwrap(), wire);
+            assert_eq!(&from_value::<BoardCall>(wire.clone()).unwrap(), call);
+            assert!(call.is_durable_mutation() && !call.is_read_only(), "{call:?}");
+        }
+        for refused in [
+            json!({"call": "memberRetry", "name": "w1"}),
+            json!({"call": "memberRetry", "name": "w1", "incident": 7}),
+            json!({"call": "memberRetry", "name": "w1", "key": {"incident": 7}}),
+            json!({"call": "memberVerifyAccess", "name": "w1"}),
+            json!({"call": "memberVerifyAccess", "name": "w1", "key": {"version": 3}}),
+            json!({"call": "memberVerifyAccess", "name": "w1", "key": {"incident": 7}}),
+            json!({"call": "memberRetrySchedule", "name": "w1", "key": {"version": 3}, "at_ms": 1}),
+            json!({"call": "memberRetryCancel", "name": "w1", "key": {"incident": 7, "version": -1}}),
+            json!({"call": "memberRetryCancel", "key": {"incident": 7, "version": 3}}),
+            json!({"call": "memberToBackup", "name": "w1", "now": false}),
+            json!({"call": "memberBackup", "of": "w1", "harness": "codex", "model": null}),
+        ] {
+            assert!(from_value::<BoardCall>(refused.clone()).is_err(), "{refused}");
+        }
+        let call_ts = BoardCall::decl(&config);
+        for tag in
+            ["memberRetry", "memberVerifyAccess", "memberRetrySchedule", "memberRetryCancel", "projectRetryQuota"]
+        {
+            assert!(call_ts.contains(&format!("\"call\": \"{tag}\"")), "{tag}: {call_ts}");
+        }
+        for gone in ["memberToBackup", "memberBackup", "backup_of"] {
+            assert!(!call_ts.contains(gone), "{gone}: {call_ts}");
+        }
+        assert!(call_ts.contains("key: RetryKey") && call_ts.contains("at_ms?: number"), "{call_ts}");
+
+        // The key a window sends is the one its view showed. Once another window replaced the
+        // schedule, or an attempt was claimed or failed, the current key has moved on: the stale
+        // window's call no longer matches it, and the host refuses it with nothing done. A replay
+        // with the same `op_id` is answered by its receipt instead.
+        let view: Availability = from_value(json!({
+            "state": "blocked", "kind": "usage", "key": {"incident": 7, "version": 3}, "sinceMs": 1,
+            "retryAtMs": 2, "actions": ["tryAgain", "scheduleRetry", "cancelRetry"]
+        }))
+        .unwrap();
+        let Availability::Blocked { key: shown, .. } = view else { panic!("{view:?}") };
+        let cancel = BoardCall::MemberRetryCancel { name: name(), key: shown };
+        let BoardCall::MemberRetryCancel { key: sent, .. } = from_value(to_value(&cancel).unwrap()).unwrap() else {
+            panic!("{cancel:?}")
+        };
+        assert_eq!(sent, key, "the current key matches");
+        for moved_on in [RetryKey { version: 4, ..key }, RetryKey { incident: 8, version: 1 }] {
+            assert_ne!(sent, moved_on, "a replacement schedule, an attempt or a new incident moves the key on");
+        }
+
+        // Each answers with the member as it stands, its availability with it; Retry all with its count.
+        let member: MemberView = from_value(json!({
             "name": "w1", "role": "worker", "tier": "standard", "harness": "codex", "model": null,
             "args": [], "paneId": null, "running": false, "status": null, "unread": 0, "held": null,
-            "stopped": false, "cooldownReason": null, "cooldownUntilMs": null
-        });
-        let view: MemberView = from_value(member.clone()).unwrap();
-        let shown = to_value(&view).unwrap();
+            "stopped": false,
+            "availability": {
+                "state": "blocked", "kind": "usage", "key": {"incident": 7, "version": 4}, "sinceMs": 1,
+                "retrying": true
+            }
+        }))
+        .unwrap();
+        let reply = BoardReply::Member { member };
+        let value = to_value(&reply).unwrap();
+        assert_eq!(value["member"]["availability"]["retrying"], json!(true));
+        assert_eq!(value["member"]["availability"]["key"], json!({"incident": 7, "version": 4}));
+        assert_eq!(from_value::<BoardReply>(value).unwrap(), reply);
+        let retried = BoardReply::QuotaRetries { requested: 2 };
+        assert_eq!(to_value(&retried).unwrap(), json!({"reply": "quotaRetries", "requested": 2}));
 
-        // An older host's reply, and a Lead's swap from this one: no `moves` or `start`, either way.
-        let older = json!({"reply": "memberSwitched", "member": member});
-        let read: BoardReply = from_value(older).unwrap();
-        assert_eq!(read, BoardReply::MemberSwitched { member: view.clone(), moves: Vec::new(), start: None });
-        assert_eq!(to_value(&read).unwrap(), json!({"reply": "memberSwitched", "member": shown}));
-        let empty = json!({"reply": "memberSwitched", "member": shown, "moves": []});
-        assert_eq!(from_value::<BoardReply>(empty).unwrap(), read);
+        // No retry from a message, nor a backup on a removed member.
+        let reply_ts = BoardReply::decl(&config);
+        for gone in ["held_retry", "HeldRetry", "moves?:", "MoveView", "backup:"] {
+            assert!(!reply_ts.contains(gone), "{gone}: {reply_ts}");
+        }
+        let removed = BoardReply::MemberRemoved {
+            name: name(),
+            handed_over_to: None,
+            handed_over_tasks: 0,
+            handed_over_messages: 0,
+        };
+        let value = to_value(&removed).unwrap();
+        assert_eq!(
+            value,
+            json!({"reply": "memberRemoved", "name": "w1", "handed_over_tasks": 0, "handed_over_messages": 0})
+        );
+        assert_eq!(from_value::<BoardReply>(value).unwrap(), removed);
+    }
 
-        // Each outcome: the target is the backup asked for, the assignee whoever the ledger said.
-        let moves = vec![
-            MoveView {
-                task: "T-1".to_owned(),
-                to: "w1-b".to_owned(),
-                assignee: "w1-b".to_owned(),
-                outcome: MoveOutcome::Moved,
-                why: None,
-            },
-            MoveView {
-                task: "T-2".to_owned(),
-                to: "w1-b".to_owned(),
-                assignee: "w1".to_owned(),
-                outcome: MoveOutcome::AfterTurn,
-                why: None,
-            },
-            MoveView {
-                task: "T-3".to_owned(),
-                to: "w1-b".to_owned(),
-                assignee: "w1".to_owned(),
-                outcome: MoveOutcome::Blocked,
-                why: Some("its terminal could not be confirmed stopped".to_owned()),
-            },
-            MoveView {
-                task: "T-4".to_owned(),
-                to: "w1-b".to_owned(),
-                assignee: "w1".to_owned(),
-                outcome: MoveOutcome::NotEligible,
-                why: None,
-            },
-        ];
-        let reply = BoardReply::MemberSwitched { member: view, moves, start: None };
-        let wire = json!({
-            "reply": "memberSwitched",
-            "member": shown,
-            "moves": [
-                {"task": "T-1", "to": "w1-b", "assignee": "w1-b", "outcome": "moved"},
-                {"task": "T-2", "to": "w1-b", "assignee": "w1", "outcome": "afterTurn"},
-                {
-                    "task": "T-3", "to": "w1-b", "assignee": "w1", "outcome": "blocked",
-                    "why": "its terminal could not be confirmed stopped"
-                },
-                {"task": "T-4", "to": "w1-b", "assignee": "w1", "outcome": "notEligible"}
-            ]
-        });
-        assert_eq!(to_value(&reply).unwrap(), wire);
-        assert_eq!(from_value::<BoardReply>(wire).unwrap(), reply);
+    /// `TEAM-4`, `TEAM-5`: a task is given on by role and tier, its own route's when neither is
+    /// named, or to a member the person names; a task, and a project's staff, name no backup.
+    #[test]
+    fn task_assign_routes_by_role_and_tier_or_names_a_member() {
+        use serde_json::{from_value, json, to_value};
+        let assign = |member: Option<&str>, role: Option<MemberRole>, tier: Option<Tier>| BoardCall::TaskAssign {
+            task_id: "T-5".to_owned(),
+            member: member.map(str::to_owned),
+            role,
+            tier,
+        };
+        for (call, wire) in [
+            (assign(Some("w2"), None, None), json!({"call": "taskAssign", "task_id": "T-5", "member": "w2"})),
+            (
+                assign(None, Some(MemberRole::Worker), Some(Tier::Complex)),
+                json!({"call": "taskAssign", "task_id": "T-5", "role": "worker", "tier": "complex"}),
+            ),
+            (
+                assign(None, Some(MemberRole::Lead), None),
+                json!({"call": "taskAssign", "task_id": "T-5", "role": "lead"}),
+            ),
+            (assign(None, None, None), json!({"call": "taskAssign", "task_id": "T-5"})),
+        ] {
+            assert_eq!(to_value(&call).unwrap(), wire);
+            assert_eq!(from_value::<BoardCall>(wire).unwrap(), call);
+            assert!(call.is_durable_mutation() && !call.is_read_only());
+        }
+        assert!(from_value::<BoardCall>(json!({"call": "taskAssign", "task_id": "T-5", "tier": "top"})).is_err());
 
-        // Its TypeScript: both `moves` and `start` are optional, since older hosts leave them off.
-        let ts = BoardReply::decl(&ts_rs::Config::new());
-        let (_, switched) = ts.split_once(r#"{ "reply": "memberSwitched", member: MemberView, "#).unwrap();
-        let (switched, _) = switched.split_once(r#" } | { "reply": "memberChanged""#).unwrap();
-        assert!(switched.contains("\nmoves?: Array<MoveView>,"), "{switched}");
-        assert!(switched.ends_with("\nstart?: SwitchStart,"), "{switched}");
+        let spec = MemberSpec {
+            name: "w2".to_owned(),
+            role: MemberRole::Worker,
+            harness: "codex".to_owned(),
+            model: None,
+            effort: None,
+            read: None,
+            args: Vec::new(),
+            tier: Some(Tier::Complex),
+        };
+        let value = to_value(&spec).unwrap();
+        assert!(value.get("backupOf").is_none(), "{value}");
+        assert_eq!(from_value::<MemberSpec>(value).unwrap(), spec);
+        assert!(!MemberSpec::decl(&ts_rs::Config::new()).contains("backupOf"));
     }
 
     /// Protocol 22 switch readiness/rest/outcomes: `Off::Starting`, `PendingSwitchView`,
@@ -3494,20 +3653,17 @@ mod tests {
         assert!(!call.is_durable_mutation() && !call.is_read_only());
 
         // `PendingSwitchView` omits `waitingOn` when `None` and round-trips when populated.
-        let bare = PendingSwitchView {
-            to: "pi (openai/gpt-5.6-luna · low)".to_owned(),
-            skip_history: true,
-            swap: false,
-            waiting_on: None,
-        };
-        let bare_wire = json!({"to": "pi (openai/gpt-5.6-luna · low)", "skipHistory": true, "swap": false});
+        let bare =
+            PendingSwitchView {
+                to: "pi (openai/gpt-5.6-luna · low)".to_owned(), skip_history: true, waiting_on: None
+            };
+        let bare_wire = json!({"to": "pi (openai/gpt-5.6-luna · low)", "skipHistory": true});
         assert_eq!(to_value(&bare).unwrap(), bare_wire);
         assert_eq!(from_value::<PendingSwitchView>(bare_wire).unwrap(), bare);
         let waiting = PendingSwitchView { waiting_on: Some("working".to_owned()), ..bare.clone() };
         let waiting_wire = json!({
             "to": "pi (openai/gpt-5.6-luna · low)",
             "skipHistory": true,
-            "swap": false,
             "waitingOn": "working"
         });
         assert_eq!(to_value(&waiting).unwrap(), waiting_wire);
@@ -3516,11 +3672,11 @@ mod tests {
         assert!(pending_ts.contains("skipHistory: boolean"), "{pending_ts}");
         assert!(pending_ts.contains("waitingOn?: string"), "{pending_ts}");
 
-        // Older `MemberView` payload without `atRest` or `pendingSwitch` defaults cleanly.
+        // A `MemberView` payload without `atRest` or `pendingSwitch` defaults cleanly.
         let legacy = json!({
             "name": "chief", "role": "chief", "tier": null, "harness": "claude", "model": null,
             "args": [], "paneId": "pane-1", "running": true, "status": null, "unread": 0, "held": null,
-            "stopped": false
+            "stopped": false, "availability": {"state": "available"}
         });
         let old: MemberView = from_value(legacy).unwrap();
         assert!(!old.at_rest);
@@ -3550,8 +3706,7 @@ mod tests {
         for (start, expected) in &starts {
             assert_eq!(&to_value(start).unwrap(), expected);
             assert_eq!(&from_value::<SwitchStart>(expected.clone()).unwrap(), start);
-            let reply =
-                BoardReply::MemberSwitched { member: populated.clone(), moves: Vec::new(), start: Some(start.clone()) };
+            let reply = BoardReply::MemberSwitched { member: populated.clone(), start: Some(start.clone()) };
             let wire = to_value(&reply).unwrap();
             assert_eq!(&wire["start"], expected);
             assert_eq!(from_value::<BoardReply>(wire).unwrap(), reply);
@@ -3673,35 +3828,14 @@ mod tests {
 
         let legacy_reply = json!({"reply": "message", "message": legacy_msg});
         let reply: BoardReply = from_value(legacy_reply).unwrap();
-        assert_eq!(reply, BoardReply::Message { message: view.clone(), queued_while_working: false, held_retry: None });
+        assert_eq!(reply, BoardReply::Message { message: view.clone(), queued_while_working: false });
         let reply_wire = to_value(&reply).unwrap();
         assert!(reply_wire.get("queued_while_working").is_none(), "{reply_wire}");
-        assert!(reply_wire.get("held_retry").is_none(), "{reply_wire}");
         assert_eq!(reply_wire, json!({"reply": "message", "message": to_value(&view).unwrap()}));
-        let queued_reply = BoardReply::Message { message: view.clone(), queued_while_working: true, held_retry: None };
+        let queued_reply = BoardReply::Message { message: view, queued_while_working: true };
         let queued_wire = to_value(&queued_reply).unwrap();
         assert_eq!(queued_wire["queued_while_working"], json!(true));
-        assert!(queued_wire.get("held_retry").is_none(), "{queued_wire}");
         assert_eq!(from_value::<BoardReply>(queued_wire).unwrap(), queued_reply);
-
-        // `BoardReply::Message.held_retry`: additive Protocol 22 field, omitted when None.
-        let taken_reply = BoardReply::Message {
-            message: view.clone(),
-            queued_while_working: false,
-            held_retry: Some(HeldRetry::Taken),
-        };
-        let taken_wire = to_value(&taken_reply).unwrap();
-        assert_eq!(taken_wire["held_retry"], json!({"state": "taken"}));
-        assert_eq!(from_value::<BoardReply>(taken_wire).unwrap(), taken_reply);
-
-        let not_taken_reply = BoardReply::Message {
-            message: view,
-            queued_while_working: false,
-            held_retry: Some(HeldRetry::NotTaken { why: "its stop is not confirmed yet".to_owned() }),
-        };
-        let not_taken_wire = to_value(&not_taken_reply).unwrap();
-        assert_eq!(not_taken_wire["held_retry"], json!({"state": "notTaken", "why": "its stop is not confirmed yet"}));
-        assert_eq!(from_value::<BoardReply>(not_taken_wire).unwrap(), not_taken_reply);
 
         // TS declarations expose the new optional fields cleanly.
         let call_ts = BoardCall::decl(&config);
@@ -3711,10 +3845,6 @@ mod tests {
         assert!(msg_ts.contains("truncated?: boolean"), "{msg_ts}");
         let reply_ts = BoardReply::decl(&config);
         assert!(reply_ts.contains("queued_while_working?: boolean"), "{reply_ts}");
-        assert!(reply_ts.contains("held_retry?: HeldRetry"), "{reply_ts}");
-        let retry_ts = HeldRetry::decl(&config);
-        assert!(retry_ts.contains("\"state\": \"taken\""), "{retry_ts}");
-        assert!(retry_ts.contains("\"state\": \"notTaken\""), "{retry_ts}");
     }
 
     #[test]

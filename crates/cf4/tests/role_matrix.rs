@@ -323,7 +323,7 @@ fn standin_board_lifecycle_exercises_all_8_roles_fifo_after_ask_rework_and_worke
     assert!(designer_err.contains("Codex or Antigravity"), "{designer_err}");
 
     // Assign feature T-1 to lead1 so it moves to Working when lead1 reads its inbox.
-    scene.cf4_as_chief(&["task", "new", "Ship Alpha 2", "--brief", "Coordinate all roles.", "--to", "lead1"]);
+    scene.cf4_as_chief(&["task", "new", "Ship Alpha 2", "--brief", "Coordinate all roles.", "--role", "lead"]);
     scene.wait_task("T-1", TaskState::Working);
 
     // 2. 1-session-per-slot FIFO: two routed tasks to standard worker -> T-2 active, T-3 Lined!

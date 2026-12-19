@@ -546,7 +546,7 @@ fn memory_search_same_folder_isolation_diacritic_partial_ranking_and_history_fil
 }
 
 #[test]
-fn non_blocking_checks_and_persisted_blind_isolation_across_dispatch_failover_and_reassignment() {
+fn non_blocking_checks_and_persisted_blind_isolation_across_dispatch_and_reassignment() {
     let clock = Arc::new(ManualClock::at(1_000));
     let board = Board::new(Ledger::in_memory().unwrap(), clock);
     let you = Caller::Person;
@@ -561,16 +561,6 @@ fn non_blocking_checks_and_persisted_blind_isolation_across_dispatch_failover_an
         .unwrap();
     board
         .member_add_tiered(&you, &project, "r2", MemberRole::Reviewer, Some(Tier::Complex), "pi", None, &[], "pass-r2")
-        .unwrap();
-    board
-        .member_backup(
-            &you,
-            &project,
-            "r1",
-            Some("r1-backup"),
-            &Runs { harness: "pi", model: None, effort: None, model_name: None, args: &[] },
-            "pass-r1-b",
-        )
         .unwrap();
     let chief = board.caller(Some("pass-chief")).unwrap();
     let other_chief = board.caller(Some("pass-other-chief")).unwrap();
@@ -825,23 +815,21 @@ fn non_blocking_checks_and_persisted_blind_isolation_across_dispatch_failover_an
     assert!(!st.contains("PRIOR_WORKER_QUESTION_SENTINEL"), "standing_task leaked question: {st}");
     assert!(!st.contains("PRIOR_ANSWER_SENTINEL"), "standing_task leaked answer: {st}");
 
-    // Move blind task to backup `r1-backup`: `moved_brief` emits ONLY neutral brief!
-    let r1_id = member_of(&r1_scoped).id;
-    let moved_to = board
-        .moved_to_backup_with(r1_id, blind.id, &Cause::Board("quota"), true, None)
-        .unwrap()
-        .expect("backup took blind task");
-    assert_eq!(moved_to.name, "r1-backup");
-    let backup_msgs = board.ledger().unread_for_member(moved_to.id).unwrap();
-    assert_eq!(backup_msgs.len(), 1);
-    assert_eq!(backup_msgs[0].body, expected_neutral, "moved_brief on blind task must emit ONLY neutral brief");
+    // A confirmed handoff must carry only the neutral blind brief.
+    let moved_to = board.ledger().member_by_name(project.id, "r2").unwrap().unwrap();
+    let run = blocks::run_of(&board, member_of(&r1_scoped).id, blind.id, "review");
+    let stage = blocks::held_and_staged(&board, &run, moved_to.id, Party::Person);
+    board.move_held_task(&you, &project, &run, moved_to.id, stage, None).unwrap();
+    let moved_msgs = board.ledger().unread_for_member(moved_to.id).unwrap();
+    assert_eq!(moved_msgs.len(), 1);
+    assert_eq!(moved_msgs[0].body, expected_neutral, "moved_brief on blind task must emit ONLY neutral brief");
 
     // Once finished, `rework` on a blind task MUST be refused (open a separate informed task instead).
-    let backup_scoped = board.caller(Some(&format!("{}/{}", moved_to.pass, blind.id))).unwrap();
-    let inbox_first = board.inbox(&backup_scoped, &project).unwrap();
+    let recipient = board.caller(Some(&format!("{}/{}", moved_to.pass, blind.id))).unwrap();
+    let inbox_first = board.inbox(&recipient, &project).unwrap();
     assert_eq!(inbox_first.len(), 1);
     assert_eq!(inbox_first[0].body, expected_neutral);
-    board.task_finish(&backup_scoped, None, "PRIOR_REPORT_SENTINEL").unwrap();
+    board.task_finish(&recipient, None, "PRIOR_REPORT_SENTINEL").unwrap();
     let rework_err = board.rework(&chief, &project, blind.id, "PRIOR_REWORK_NOTE_SENTINEL").unwrap_err();
     assert!(
         matches!(&rework_err, BoardError::Refused(why) if why.contains("blind task") && why.contains("separate informed task")),
@@ -1336,7 +1324,6 @@ fn oe11_m5044_unified_permission_matrix_for_supersede_and_withdraw_across_all_ro
                 effort: None,
                 args: &[],
                 pass: "pass-adv1",
-                backup_of: None,
             },
             1_000,
         )

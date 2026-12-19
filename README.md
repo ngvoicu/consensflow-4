@@ -19,15 +19,21 @@ Orchestrate a team of AI coding agents inside their real terminals. ConsensFlow 
 From left to right, the resizable, collapsible workspace contains:
 **Projects sidebar** | **Counsel (`0–3`, hidden when `0`)** | **Chief** | **Board** | **Terminals (opens on demand)**
 
-| Role | Count | Tiered | Backup | Notes |
-|---|---|---|---|---|
-| **Chief** | `1` (required) | No | No | Standing main coordinator. Owns delivery end to end; works directly, delegates, or combines both as appropriate. |
-| **Counsel** | `0–3` (optional) | No | No | Isolated, standing, read-only private advisor on the left. Cannot message another Counsel or a Lead; draft `say` messages go strictly to the Chief and wait for your approval. |
-| **Lead** | `0–5` (optional) | No | Yes | Long-lived, on-demand feature coordinator fed from a shared FIFO `--role lead` queue. Spawns lazily and stays open; delivers assigned features directly or delegates tasks to taking roles; backup swaps in place. |
-| **Tiered taking roles (5)** — `worker`, `frontend` designer, `architect` (**Architect / Advisor**), `reviewer`, `tester` | `1×–5×` per `(role, tier)` | Yes (`critical`, `complex`, `standard`, `light`) | Yes | Task-scoped concurrent terminals across any supported harness/model; with the image `designer` below, 6 roles take tasks. The Architect / Advisor researches, compares options, and recommends a design — keeping research, analysis, and advice read-only by default, while able to write design documents, schemas, contracts, and module skeletons on architectural or system design work unless restricted (Worker or Frontend handle implementation). Missing tiers fall back via nearest non-`critical` tier first (`critical` only as a last resort). |
-| **Image designer (`designer`)** | `0–1` | No | No | Codex or Antigravity image generation role (no tier, model, or effort picker). |
+| Role | Count | Tiered | Responsibilities |
+|---|---|---|---|
+| **Chief** | 1 | No | Coordinates delivery, works directly and delegates tasks or features. |
+| **Counsel** | 0–3 | No | Advises you privately. Messages to the Chief wait for your approval. |
+| **Lead** | 0–5 | No | Takes features from the shared FIFO queue with `--role lead`, starts on demand and stays open. Can deliver a feature directly or delegate tasks. |
+| **Worker, Frontend, Architect / Advisor, Reviewer, Tester** | Up to 5 new members per role and tier | Yes | Each runs a task in its own terminal. Architect / Advisor research and advice are read-only by default. Design work can include documents, schemas, contracts and module skeletons. |
+| **Image designer** | 0–1 | No | Generates images with Codex or Antigravity. |
 
-**Backups and failover:** Each new routed task tries its taking role's primary first (a manually stopped primary holds its slot offline for new routed tasks; an unavailable-model or repeated-error cooldown rests that member alone until it clears). On a classified quota or credit refusal, the board makes one move attempt to an eligible configured backup (or holds the task for manual handling if none is eligible). Operators can also run manual `cf4 team use-backup` handover for in-flight work, preserving chronological notes and answers (except for `--blind` tasks, which stay isolated without inheriting prior notes or conversation history); Leads swap in place.
+### Routing and recovery
+
+Each member works independently. The Chief and Leads route work by role and, where applicable, tier (`critical`, `complex`, `standard` or `light`). Only the project owner can choose a member by name or switch a harness or model. The board picks the first eligible member in a configured group. If everyone in the group is busy or unavailable, work waits in line. If the requested tier is missing, the board chooses the nearest configured non-critical tier, using `critical` only as a last resort.
+
+A confirmed usage or credit limit blocks that member across restarts. The interrupted task and its dependents wait while other eligible members continue working. A message does not restart the task. Select **Blocked** in the board header to filter the team, then open a task for details. Once the previous terminal has stopped, you can reassign held work without changing its ID, history or dependencies. Blind reviews retain their isolation.
+
+Use **Try again** for a single attempt or **Schedule retry** for one attempt at a reported reset or a time you choose. You can change or cancel the schedule. **Retry all** covers eligible interrupted work in the project. Switching configurations alone leaves the warning in place until the host confirms recovery. For a blocked task-taking member with no work to retry, **Verify access** is available on supported configurations. It sends one short, isolated request that may consume quota. Only the owner can start this check.
 
 ## Requirements & Downloads
 

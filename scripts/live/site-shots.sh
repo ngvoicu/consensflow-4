@@ -14,7 +14,7 @@
 #   specs-history.png        the Specs viewer on the project's spec
 #   remote-machines.png      the machine switcher: this computer and saved SSH machines
 #   switch-harness.png       Switch a lead to another harness and model
-#   team-setup.png           Project settings: roles, tiers, harnesses, models and backups
+#   team-setup.png           Project settings: roles, tiers, harnesses, models and effort
 # and, for the Microsoft Store listing (launch-readiness REL-22), four at exactly 1920x1080, from
 # a window of the same width at 16:9 (scaled down, never up):
 #   store-01-team.png  store-02-board.png  store-03-specs-history.png  store-04-<remote|switch>.png
@@ -41,12 +41,11 @@
 #   WORK=0          no brief, no work: only the views over the team at rest (to try the scenes)
 #   HERO_LEAST=<n>  members at work, each terminal clean, for a team picture (default 3); it is
 #                   taken again with more, up to HERO_GOOD (5), HERO_MORE s (300) past the views
-#   TEAM=<lines>    another team, a line each: name|harness|role|tier|model|effort, and for a
-#                   backup |harness|model|effort
+#   TEAM=<lines>    another team, a line each: name|harness|role|tier|model|effort
 #   PANORAMA=1      with ONLY=hero-team: hero-team.png is the panorama (see panorama() below),
 #                   PANO_W points wide (default: the Retina screen's width, 1920 at the most);
 #                   its team is TEAM_PANORAMA (no agy, no Pi; a frontend designer and two
-#                   Architect / Advisors beside a worker and its backup), and DEMO_PROJECTS are
+#                   Architect / Advisors beside a worker), and DEMO_PROJECTS are
 #                   added beside pantry
 #   PANO_COUNSEL=<n>, PANO_CHIEF=<n>   in the panorama, the Counsel and the Chief n splitter
 #                   steps (32 points each) wider than their least, taken from the board (0 and 0:
@@ -90,21 +89,21 @@ MASTER_H=1000
 STORE_H=900
 TEAM_DEFAULT="chief|claude|chief||claude-sonnet-5-5|low
 counsel|codex|counsel||gpt-6.2-sol|low
-lead1|codex|lead||gpt-6.2-sol|low|claude|claude-haiku-5-5|low
+lead1|codex|lead||gpt-6.2-sol|low
 lead2|pi|lead||openai/gpt-5.6-luna|low
-w1|devin|worker|standard|swe-2-1-lightning|low|codex|gpt-6.1-terra|low
+w1|devin|worker|standard|swe-2-1-lightning|low
 w2|claude|worker|standard|claude-haiku-5-5|low
 w3|agy|tester|standard|gemini-4-neon-low|
 w4|codex|reviewer|standard|gpt-6.1-terra|low"
 # The panorama's team: a band for each role the board shows, every member on a direct harness,
-# one worker (and its backup) so that every band's head fits under the leads and the workers. No
+# one worker so that every band's head fits under the leads and the workers. No
 # Pi: as it starts, Pi fetches the model catalogs of every provider it has set up, whatever model
 # it runs, and one of those may be a local proxy on port 8317 (the run's port look saw it so).
 TEAM_PANORAMA="chief|claude|chief||claude-sonnet-5-5|low
 counsel|codex|counsel||gpt-6.2-sol|low
 lead1|codex|lead||gpt-6.2-sol|low
 lead2|claude|lead||claude-sonnet-5-5|low
-w1|devin|worker|standard|swe-2-1-lightning|low|codex|gpt-6.1-terra|low
+w1|devin|worker|standard|swe-2-1-lightning|low
 fe1|claude|frontend|standard|claude-haiku-5-5|low
 arch1|codex|architect|standard|gpt-6.1-terra|low
 adv1|claude|architect|standard|claude-haiku-5-5|low
@@ -955,19 +954,6 @@ clean_terminals() {
   done
 }
 
-# The backups TEAM names, added once the work is pictured, as you would in Project settings
-# later: on the board they are a row each, which the board's picture has no room for.
-add_backups() {
-  printf '%s\n' "$TEAM" | while IFS='|' read -r name _ _ _ _ _ bh bm be; do
-    [ -n "$bh" ] || continue
-    set -- team backup "$name" --harness "$bh"
-    [ -z "$bm" ] || set -- "$@" --model "$bm"
-    [ -z "$be" ] || set -- "$@" --effort "$be"
-    cf "$@" >> "$OUT/team.txt" 2>&1 || echo "FAIL backup of $name" >> "$OUT/team.txt"
-  done
-  ! grep -q '^FAIL backup' "$OUT/team.txt" || fail "a backup could not be added: $(grep '^FAIL backup' "$OUT/team.txt" | tr '\n' ' ')"
-}
-
 # The board from its table's head (what waits for you is said in the bar above), its first row
 # just under the head, which stays.
 BOARD_TOP="const t = document.querySelector('table.kanban'); if (!t) return 0; t.scrollIntoView({ block: 'start' }); const th = t.querySelector('thead th'), row = t.tBodies[0] && t.tBodies[0].rows[0]; let c = t.parentElement; while (c && c.scrollHeight <= c.clientHeight) c = c.parentElement; if (c && th && row) c.scrollTop += row.getBoundingClientRect().top - th.getBoundingClientRect().bottom; return 1"
@@ -981,11 +967,10 @@ BOARD_TOP="const t = document.querySelector('table.kanban'); if (!t) return 0; t
 # wider, so the board keeps its table of six columns. While the table is taller than the board,
 # role bands are folded, the lowest first (a folded band still says how many of it are at work):
 # those with no card, then those with finished ones only, then any; never the leads' nor the
-# first under them (the workers', with their backups). The backups TEAM names are added first.
+# first under them (the workers).
 # The layout it changes (cf4.layout.*, in the test window's own storage, which other test runs
 # share) is put back after. 1 (not now) while the Chief's or the Counsel's screen holds what the
 # gate refuses, or tells of trouble.
-PANO_BACKUPS=
 PANO_FOLDED=
 PANO_FIT=
 role_member() { printf '%s\n' "$TEAM" | awk -F'|' -v r="$1" '$3 == r {print $1; exit}'; }
@@ -1070,7 +1055,6 @@ pano_restore() {
 panorama() {
   chief=$(role_member chief)
   counsel=$(role_member counsel)
-  if [ -z "$PANO_BACKUPS" ]; then add_backups; PANO_BACKUPS=1; sleep 3; fi
   for name in $chief $counsel; do screen_clean "$name" && pano_calm "$name" || return 1; done
   read_inbox
   close_dialogs
@@ -1205,8 +1189,7 @@ if [ -n "${PANORAMA:-}" ]; then
   done
   ! grep -q '^FAIL project' "$OUT/project.txt" || fail "a demo project could not be added: $(grep '^FAIL project' "$OUT/project.txt" | tr '\n' ' ')"
 fi
-# shellcheck disable=SC2034 # the backup's fields are read by add_backups
-printf '%s\n' "$TEAM" | while IFS='|' read -r name harness role tier model effort bh bm be; do
+printf '%s\n' "$TEAM" | while IFS='|' read -r name harness role tier model effort; do
   [ "$role" = chief ] && continue
   set -- team add "$name" --harness "$harness" --role "$role"
   [ -z "$tier" ] || set -- "$@" --tier "$tier"
@@ -1249,9 +1232,9 @@ until holds "all(st(M(n)) in ('idle', 'done') for n in $COORDS_PY)"; do
   sleep 3
 done
 log "the no-sleep rule typed to $LEADS"
-BRIEF="Please build the use-by alerts in .specs/use-by-alerts/SPEC.md. Do not ask me anything: decide yourself. With cf4 task new, give lead1 Phase 1 (useBy on items, validated on add, and Pantry.expiring(days, today)) and lead2 Phase 2 (the pantry expiring command in src/cli.ts and the README section), both at once: lead2 codes against the API the spec gives, without waiting for lead1. In each lead's brief, ask it to split its feature into three small tasks for the team, by role and tier: the code to a standard worker; then, each with --needs on that code task, its tests to a standard tester and a review of the change to a standard reviewer. Never run shell sleep or a polling loop to wait: end your turn, and the board brings you every result; put the same rule in each lead's brief. Use only this folder and the board. When both features are finished and you have run npm test yourself, tell me with cf4 say you."
+BRIEF="Please build the use-by alerts in .specs/use-by-alerts/SPEC.md. Do not ask me anything: decide yourself. Use cf4 task new --role lead for each phase. Route Phase 1 (useBy on items, validated on add, and Pantry.expiring(days, today)) and Phase 2 (the pantry expiring command in src/cli.ts and the README section), both at once. Phase 2 can use the API from the spec immediately. In each lead's brief, ask it to split its feature into three small tasks for the team, by role and tier: the code to a standard worker; then, each with --needs on that code task, its tests to a standard tester and a review of the change to a standard reviewer. Never run shell sleep or a polling loop to wait: end your turn, and the board brings you every result; put the same rule in each lead's brief. Use only this folder and the board. When both features are finished and you have run npm test yourself, tell me with cf4 say you."
 # The panorama's brief: the same work, with a task for each role on its board.
-[ -z "${PANORAMA:-}" ] || BRIEF="Please build the use-by alerts in .specs/use-by-alerts/SPEC.md. Do not ask me anything: decide yourself. With cf4 task new, give lead1 Phase 1 (useBy on items, validated on add, and Pantry.expiring(days, today)) and lead2 Phase 2 (the pantry expiring command in src/cli.ts and the README section), both at once: lead2 codes against the API the spec gives, without waiting for lead1. In each lead's brief, ask it to split its feature into small tasks for the team with cf4 task new, by role and tier. lead1: a short read-only check of the date API to a standard architect; the code to a standard worker; then, each with --needs on that code task, its tests to a standard tester and a review of the change to a standard reviewer. lead2: the expiring command's output (columns, soonest first, expired flagged) to a standard frontend designer; the README section to a standard worker, with --needs on that output task; a short read-only note on the --days default to a standard architect. Never run shell sleep or a polling loop to wait: end your turn, and the board brings you every result; put the same rule in each lead's brief. Use only this folder and the board. When both features are finished and you have run npm test yourself, tell me with cf4 say you."
+[ -z "${PANORAMA:-}" ] || BRIEF="Please build the use-by alerts in .specs/use-by-alerts/SPEC.md. Do not ask me anything: decide yourself. Use cf4 task new --role lead for each phase. Route Phase 1 (useBy on items, validated on add, and Pantry.expiring(days, today)) and Phase 2 (the pantry expiring command in src/cli.ts and the README section), both at once. Phase 2 can use the API from the spec immediately. In each lead's brief, ask it to split its feature into small tasks for the team with cf4 task new, by role and tier. Phase 1: a short read-only check of the date API to a standard architect; the code to a standard worker; then, each with --needs on that code task, its tests to a standard tester and a review of the change to a standard reviewer. Phase 2: the expiring command's output (columns, soonest first, expired flagged) to a standard frontend designer; the README section to a standard worker, with --needs on that output task; a short read-only note on the --days default to a standard architect. Never run shell sleep or a polling loop to wait: end your turn, and the board brings you every result; put the same rule in each lead's brief. Use only this folder and the board. When both features are finished and you have run npm test yourself, tell me with cf4 say you."
 printf '%s\n' "$BRIEF" > "$OUT/brief.txt"
 type_to chief "$(json "$BRIEF")" > /dev/null || fail "the Chief's terminal could not be typed in"
 sleep 1
@@ -1447,8 +1430,6 @@ if [ "${WORK:-1}" != 0 ]; then
   done
   pass "the team picture: $HERO_BEST at work ($HERO); $PORT_LOOKS looks at ports 8317 and 8787, none reached"
 fi
-add_backups
-sleep 2
 read_inbox
 door "window.__t.btn('Project settings'); return 1" > /dev/null || fail "no Project settings"
 sleep 3

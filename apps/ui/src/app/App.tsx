@@ -78,7 +78,8 @@ type WindowDialog =
   | { kind: "machineSettings" }
   | { kind: "updates" }
   | { kind: "teamInbox"; taskId?: string | undefined }
-  | { kind: "rename" | "describe" | "settings" | "remove"; slug: string; fromMenu: boolean };
+  | { kind: "settings"; slug: string; fromMenu: boolean; editMember?: string }
+  | { kind: "rename" | "describe" | "remove"; slug: string; fromMenu: boolean };
 
 /**
  * Whether a dialog is about the project `slug` while it is the one shown: its stack, specs,
@@ -490,6 +491,13 @@ export function App({
   const { board: loadedBoard, problem: boardProblem, refresh } = useBoard(link, project, since, sessionScope);
   // A project selection renders once before the previous watch is cleared.
   const board = loadedBoard?.project.slug === project ? loadedBoard : null;
+  const [blockedFilter, setBlockedFilter] = useState<string | null>(null);
+  const blockedCount = board?.members.filter((member) => member.availability.state === "blocked").length ?? 0;
+  const filterScope = `${sessionScope}:${project}`;
+  const blockedOnly = blockedCount > 0 && blockedFilter === filterScope;
+  useEffect(() => {
+    if (!blockedCount || blockedFilter !== filterScope) setBlockedFilter(null);
+  }, [blockedCount, blockedFilter, filterScope]);
   const approvals = useApprovalReviews(link, sessionScope, state, board, leavingMachine || boardProblem !== null);
   // Shown worker terminals per project: persists across project switching.
   const [shownIn, setShownIn] = useState<Record<string, string[]>>({});
@@ -759,13 +767,13 @@ export function App({
     }
   }, [projects, project]);
 
-  const chief = useMemo(() => board?.members.find((m) => m.role === "chief" && m.backupOf === null) ?? null, [board]);
+  const chief = useMemo(() => board?.members.find((m) => m.role === "chief") ?? null, [board]);
   const counsels = useMemo(
-    () => board?.members.filter((m) => m.role === "counsel" && m.backupOf === null) ?? [],
+    () => board?.members.filter((m) => m.role === "counsel") ?? [],
     [board],
   );
   const standingLeads = useMemo(
-    () => board?.members.filter((m) => m.role === "lead" && m.backupOf === null) ?? [],
+    () => board?.members.filter((m) => m.role === "lead") ?? [],
     [board],
   );
   const shown = (project && shownIn[project]) || [];
@@ -882,7 +890,7 @@ export function App({
     } else if (role === "counsel") {
       unfoldColumn("counsel");
       setLit(member);
-    } else if (role === "lead" && found?.backupOf === null) {
+    } else if (role === "lead") {
       if (!shown.includes(member)) {
         setShownIn((was) => ({ ...was, [board.project.slug]: [...(was[board.project.slug] ?? []), member] }));
       }
@@ -1228,6 +1236,12 @@ export function App({
                 >
                   <div className="panel-head col-head">
                     <h2 className="col-title">Board</h2>
+                    {blockedCount > 0 ? (
+                      <button type="button" className="quiet-button blocked-filter" aria-pressed={blockedOnly}
+                        onClick={() => setBlockedFilter(blockedOnly ? null : filterScope)}>
+                        Blocked {blockedCount}
+                      </button>
+                    ) : null}
                     {present.length > 1 && boardCol ? (
                       <FoldButton pressed={!boardCol.collapsed} what="Board" to={foldsTo(resolved, "board")} onClick={() => toggleWorkspaceColumn(boardCol)} />
                     ) : null}
@@ -1259,7 +1273,8 @@ export function App({
                           onSaid: setSaid,
                           approvals,
                           projectActs,
-                          canRetryQuota: hostCanNow("project-retry-quota"),
+                          blockedOnly,
+                          onTeamSettings: (editMember) => setDialog({ kind: "settings", slug: board.project.slug, fromMenu: false, editMember }),
                           logins: {
                             pending: browserAuth?.pendingLoginRequests ?? [],
                             hostLabel: activeMachineLabel,
@@ -1335,6 +1350,7 @@ export function App({
       {dialog?.kind === "describe" && ofDialog ? <DescribeDialog bridge={link} project={ofDialog} onSaid={setSaid} onClose={closeDialog} /> : null}
       {dialog?.kind === "settings" && board && board.project.slug === dialog.slug ? (
         <ProjectSettingsDialog
+          initialMember={dialog.editMember}
           bridge={link}
           board={board}
           projects={projects ?? []}

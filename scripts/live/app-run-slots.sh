@@ -5,17 +5,10 @@
 #   S1  in the New project form, verify Leadership + slot grid have no Suggest a team or Give-to;
 #   S2  in Project settings, hire a light tester from its empty slot (locked Role/Tier badge),
 #       verify the board and grid show it;
-#   S3  "Add backup" for w1 on the run's harness, change its model/effort, and fire the backup;
+#   S3  hire a peer in the same slot as w1, change its model or effort and fire it;
 #   S4  edit w1's tier to light, and fire the hired light tester with inline confirmation.
 
-role_words() {
-  case "$1" in
-    frontend) echo "frontend designer" ;;
-    designer) echo "image designer" ;;
-    *) echo "$1" ;;
-  esac
-}
-OWN_ROLE=$(role_words "$ROLE")
+OWN_ROLE=${OWN_SLOT#standard }
 GRID_JS="const cells = {}; for (const td of document.querySelectorAll('dialog[open] table.slots td[aria-label]')) { cells[td.getAttribute('aria-label')] = [...td.querySelectorAll('.slot-card')].map((card) => ({ name: card.dataset.member, meta: [...card.querySelectorAll('.member-meta')].map((m) => m.textContent.trim()) })); } return cells;"
 card_of() { printf 'dialog[open] td[aria-label=\\"the %s slot\\"] .slot-card[data-member=\\"%s\\"]' "$2" "$1"; }
 value() {
@@ -61,30 +54,32 @@ slots_on_the_board() {
   until_page "the grid to show $TNAME in light tester" "return document.querySelectorAll('$(card_of "$TNAME" "light tester")').length === 1"
   pass "S2 hired $TNAME into light tester with locked Role & Tier badge"
 
-  # S3. A backup for w1: added, changed, fired.
+  # S3. Add, edit and remove a second member without changing w1.
   OWN_CARD=$(card_of w1 "standard $OWN_ROLE")
-  door "window.__t.btn('Add backup', '$OWN_CARD'); return 1" > /dev/null || fail "no Add backup on w1's card"
+  door "document.querySelector('dialog[open] button[aria-label=\"Hire another standard $OWN_ROLE\"]').click(); return 1" > /dev/null || fail "cannot hire a second standard $ROLE"
   sleep 0.5
-  door "window.__t.set('select[aria-label=\"Harness for the backup of w1\"]', '$HARNESS'); return 1" > /dev/null || fail "the backup's harness could not be chosen"
-  until_model "the backup of w1"
-  BNAME=$(value "return document.querySelector('input[aria-label=\"Name of the backup of w1\"]').value") || fail "the backup's name could not be read"
-  BMODEL=$(value "return document.querySelector('select[aria-label=\"Model for the backup of w1\"]').value") || fail "the backup's model could not be read"
-  door "window.__t.btn('Hire', 'dialog[open] .slot-open-row'); return 1" > /dev/null || fail "the backup's Hire was not pressed"
-  wait_for 30 "$BNAME to be w1's backup" "M('$BNAME') is not None and M('$BNAME')['backupOf']=='w1' and M('$BNAME')['harness']=='$HARNESS' and '$BMODEL' in (M('$BNAME')['model'], M('$BNAME')['modelName'])"
-  until_page "w1's card to say backup @$BNAME" "return window.__t.text('$OWN_CARD .member-meta').includes('backup @$BNAME')"
-  door "window.__t.btn('Change backup', '$OWN_CARD'); return 1" > /dev/null || fail "no Change backup on w1's card"
+  door "window.__t.set('select[aria-label=\"Harness for the new team member\"]', '$HARNESS'); return 1" > /dev/null || fail "peer harness could not be chosen"
+  until_model "the new team member"
+  BNAME=$(value "return document.querySelector('input[aria-label=\"Name of the team member\"]').value") || fail "no peer name"
+  BMODEL=$(value "return document.querySelector('select[aria-label=\"Model for the new team member\"]').value") || fail "no peer model"
+  door "window.__t.btn('Hire', 'dialog[open] .slot-open-row'); return 1" > /dev/null || fail "cannot hire peer"
+  wait_for 30 "$BNAME and w1 in one slot" "M('w1') and M('$BNAME') and '$BNAME'!='w1' and M('$BNAME')['role']=='$ROLE' and M('$BNAME')['tier']=='standard' and M('$BNAME')['harness']=='$HARNESS' and '$BMODEL' in (M('$BNAME')['model'], M('$BNAME')['modelName'])"
+  PEER_CARD=$(card_of "$BNAME" "standard $OWN_ROLE")
+  until_page "separate member cards" "return document.querySelectorAll('$PEER_CARD, $OWN_CARD').length === 2"
+  door "window.__t.btn('Edit', '$PEER_CARD'); return 1" > /dev/null || fail "cannot edit $BNAME"
   sleep 0.5
   CHANGED=$(value "const t = window.__t; const m = document.querySelector('select[aria-label=\"Model for $BNAME\"]'); const other = [...m.options].find((o) => o.value !== '' && o.value !== m.value && !o.disabled && !/contributor|not run/.test(o.textContent)); if (other) { t.set('select[aria-label=\"Model for $BNAME\"]', other.value); return 'model ' + other.value; } const e = document.querySelector('select[aria-label=\"Effort for $BNAME\"]'); const effort = e && [...e.options].find((o) => o.value !== '' && o.value !== e.value); if (effort) { t.set('select[aria-label=\"Effort for $BNAME\"]', effort.value); return 'effort ' + effort.value; } throw new Error('its list has no other model or effort');") \
     || fail "$BNAME could not be changed to another model or effort of its list"
-  door "window.__t.btn('Save', 'dialog[open] .slot-open-row'); return 1" > /dev/null || fail "the backup's Save was not pressed"
+  door "window.__t.btn('Save', 'dialog[open] .slot-open-row'); return 1" > /dev/null || fail "the peer's Save was not pressed"
   case "$CHANGED" in
     model\ *) wait_for 30 "$BNAME to run on ${CHANGED#model }" "'${CHANGED#model }' in (M('$BNAME')['model'], M('$BNAME')['modelName'])" ;;
     *) wait_for 30 "$BNAME to run at ${CHANGED#effort }" "M('$BNAME')['effort']=='${CHANGED#effort }'" ;;
   esac
-  door "window.__t.btn('Fire backup', '$OWN_CARD'); return 1" > /dev/null || fail "no Fire backup on w1's card"
-  wait_for 30 "$BNAME to be fired" "M('$BNAME') is None and M('w1') is not None"
-  until_page "w1's card to say no backup" "return !window.__t.text('$OWN_CARD .member-meta').some((m) => m.startsWith('backup @'))"
-  pass "S3 w1's backup $BNAME added on $HARNESS at $BMODEL, changed to $CHANGED, and fired"
+  door "window.__t.btn('Fire', '$PEER_CARD'); return 1" > /dev/null || fail "cannot fire $BNAME"
+  door "window.__t.btn('Yes, fire', '$PEER_CARD'); return 1" > /dev/null || fail "cannot confirm firing $BNAME"
+  wait_for 30 "$BNAME to be fired" "M('$BNAME') is None and M('w1')['tier']=='standard'"
+  until_page "only w1 remains in its slot" "return document.querySelector('$PEER_CARD') === null && document.querySelector('$OWN_CARD') !== null"
+  pass "S3 added $BNAME alongside w1 at $BMODEL on $HARNESS, changed to $CHANGED, then fired it"
 
   # S4. Edit w1 to light tier and fire the hired light tester with inline confirmation.
   door "window.__t.btn('Edit', '$OWN_CARD'); return 1" > /dev/null || fail "no Edit on w1's card"

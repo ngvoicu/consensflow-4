@@ -13,6 +13,7 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+mod access;
 pub mod agy;
 pub mod capabilities;
 pub mod claude;
@@ -26,6 +27,7 @@ pub mod record;
 pub mod scan;
 pub mod session_role;
 
+pub use access::{AccessProbe, AccessRequest};
 pub use agy::Agy;
 pub use claude::Claude;
 pub use codex::Codex;
@@ -707,6 +709,15 @@ pub trait Harness: Send + Sync {
     /// the turn ended well, or this adapter reads none.
     fn record_turn_error(&self, _text: &str) -> Option<record::TurnError> {
         None
+    }
+    /// Eligibility only. Reading a board must never initiate an access check.
+    fn supports_access_probe(&self, request: &AccessRequest<'_>) -> bool {
+        access::mode(self.id(), request).is_some()
+    }
+    /// One fresh request with no tools or previous conversation. Decline configurations
+    /// that cannot be isolated without changing the model or provider being verified.
+    fn access_probe(&self, request: &AccessRequest<'_>) -> Option<AccessProbe> {
+        access::probe(self.id(), self.program(), request)
     }
     /// How the host asks the harness when its spent quota resets, where its record of a quota
     /// refusal does not say. None where the adapter knows no way.

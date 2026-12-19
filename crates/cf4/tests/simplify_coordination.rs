@@ -283,7 +283,7 @@ fn direct_and_mixed_team_execution_chief_alone_counsel_reviewer_lead_zero_worker
             .to_owned(),
         // Turn 4 (after Reviewer joins): implement directly and assign targeted review to rev1.
         "cf4 inbox > /dev/null && printf 'review-target\\n' > reviewed.txt && \
-         cf4 task new 'Review reviewed.txt' --brief 'Check reviewed.txt.' --to rev1 > /dev/null"
+         cf4 task new 'Review reviewed.txt' --brief 'Check reviewed.txt.' --role reviewer --tier standard > /dev/null"
             .to_owned(),
         // Turn 5: accept rev1's review and tell person.
         "cf4 inbox > /dev/null && cf4 task accept T-1 > /dev/null && cf4 say person 'Review accepted'".to_owned(),
@@ -342,7 +342,7 @@ fn direct_and_mixed_team_execution_chief_alone_counsel_reviewer_lead_zero_worker
     lead_scene.start_chief(&[
         &format!(
             "cf4 role > {chief_with_lead_role} && cf4 inbox > /dev/null && \
-             cf4 task new 'Feature Alpha' --brief 'Write feature.txt with v1 and v2.' --to lead1 > /dev/null"
+             cf4 task new 'Feature Alpha' --brief 'Write feature.txt with v1 and v2.' --role lead > /dev/null"
         ),
         "cf4 inbox > /dev/null && cf4 task rework T-1 'Please include v2 as well.' > /dev/null",
         "cf4 inbox > /dev/null && cf4 task check T-1 'verified v1 and v2' > /dev/null && cf4 say person 'Feature Alpha checked'",
@@ -393,7 +393,7 @@ fn direct_and_mixed_team_execution_chief_alone_counsel_reviewer_lead_zero_worker
         (cf4 task check T-1 'verified Feature One' > /dev/null 2>&1 || true)";
     par.start_chief(&[
         "cf4 inbox > /dev/null && \
-         cf4 task new 'Feature One' --brief 'Deliver part1.txt via w1.' --to lead1 > /dev/null && \
+         cf4 task new 'Feature One' --brief 'Deliver part1.txt via w1.' --role lead > /dev/null && \
          cf4 task new 'Parallel Task' --brief 'Write part2.txt.' --tier complex --role worker > /dev/null",
         par_done_script,
         par_done_script,
@@ -565,15 +565,15 @@ fn mid_session_staffing_team_news_and_grouped_coordinator_reads() {
 
     grp.start_chief(&[
         "cf4 inbox > /dev/null && \
-         cf4 task new 'Direct worker task' --brief 'Send notes and finish.' --to w1 > /dev/null && \
-         cf4 task new 'Lead feature' --brief 'Delegate to w2.' --to lead1 > /dev/null",
+         cf4 task new 'Direct worker task' --brief 'Send notes and finish.' --tier standard > /dev/null && \
+         cf4 task new 'Lead feature' --brief 'Delegate to w2.' --role lead > /dev/null",
         &format!("{} && cf4 inbox > {chief_grouped}", chief_gate.wait_cmd()),
     ]);
     grp.member(
         "lead1",
         "lead",
         &[
-            "cf4 inbox > /dev/null && cf4 task new 'Child task' --brief 'Send notes and finish.' --to w2 > /dev/null",
+            "cf4 inbox > /dev/null && cf4 task new 'Child task' --brief 'Send notes and finish.' --tier complex > /dev/null",
             &format!("{} && cf4 inbox > {lead_grouped}", lead_gate.wait_cmd()),
         ],
     );

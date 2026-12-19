@@ -453,7 +453,6 @@ impl Ledger {
             )?
             .execute([id])?;
             conn.prepare_cached("DELETE FROM tasks WHERE project_id = ?1")?.execute([id])?;
-            conn.prepare_cached("UPDATE members SET backup_of = NULL WHERE project_id = ?1")?.execute([id])?;
             conn.prepare_cached("DELETE FROM members WHERE project_id = ?1")?.execute([id])?;
             conn.prepare_cached("DELETE FROM projects WHERE id = ?1")?.execute([id])?;
             Ok(())

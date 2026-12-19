@@ -43,11 +43,11 @@ async fn notify_driven_delivery_sleeps_indefinitely_when_idle_and_computes_exact
 
 /// `SW-02` Gap 5: a live pane whose board link holds ordinary delivery (`MayStep::Hold`) still
 /// needs its rest-transition deadlines (`settle_ms`, `PERSON_QUIET_MS`, `early_read.deliver_at`)
-/// whenever a pending `switches` row, `slot.change_at_rest`, or `after_turn` worker backup move
+/// whenever a pending `switches` row or `slot.change_at_rest`
 /// waits for the terminal to come to rest. File-door polling stays gated behind `!held`, and a
 /// genuinely idle or non-waiting held pane returns `None`.
 #[tokio::test]
-async fn sw02_held_pane_keeps_rest_deadlines_for_switch_change_and_after_turn_move() {
+async fn sw02_held_pane_keeps_rest_deadlines_only_for_switch_and_change() {
     use crate::board::member_link::LinkState;
 
     let tmp = tempfile::tempdir().unwrap();
@@ -55,9 +55,9 @@ async fn sw02_held_pane_keeps_rest_deadlines_for_switch_change_and_after_turn_mo
     let mut rt = make_runtime(tmp.path(), Arc::clone(&clock));
     Arc::get_mut(&mut rt).unwrap().began = Instant::now() - Duration::from_secs(60);
     let p = project_of(&rt, tmp.path(), "p");
-    let chief = member_on(&rt, &p, "chief", MemberRole::Chief, "mock", None, None);
-    let w1 = member_on(&rt, &p, "w1", MemberRole::Worker, "mock", None, None);
-    let w1_b = member_on(&rt, &p, "w1-b", MemberRole::Worker, "mock", None, Some(w1.id));
+    let chief = member_on(&rt, &p, "chief", MemberRole::Chief, "mock", None);
+    let w1 = member_on(&rt, &p, "w1", MemberRole::Worker, "mock", None);
+    let w1_b = member_on(&rt, &p, "w1-b", MemberRole::Worker, "mock", None);
     let w1_key = routed_task_on(&rt, &p, &w1);
     let chief_key = PaneKey::own(chief.id);
     let ledger = rt.board.ledger();
@@ -94,8 +94,7 @@ async fn sw02_held_pane_keeps_rest_deadlines_for_switch_change_and_after_turn_mo
                 effort: None,
                 model_name: None,
                 asked_at_ms: 10_000,
-                swap: false,
-                why: None,
+
                 skip_history: false,
             },
         )
@@ -208,7 +207,7 @@ async fn sw02_held_pane_keeps_rest_deadlines_for_switch_change_and_after_turn_mo
     );
     rt.slots().remove(&chief_key);
 
-    // 3. Worker `pending_handoff` (`after_turn && !blocked`) on a held pane keeps rest deadlines.
+    // 3. A preserved legacy stage has no authority to move this worker when it comes to rest.
     let run = cf_ledger::StopRun {
         member_id: w1.id,
         task_id: w1_key.task,
@@ -222,7 +221,7 @@ async fn sw02_held_pane_keeps_rest_deadlines_for_switch_change_and_after_turn_mo
                 task_id: w1_key.task.unwrap(),
                 from_member: w1.id,
                 to_member: w1_b.id,
-                why: "switched to backup by the user",
+                why: "reassigned by the user",
                 asked_by: Party::Person,
                 run: cf_ledger::HandoffRun::AwaitTurn(&run),
                 reservation: None,
@@ -244,19 +243,14 @@ async fn sw02_held_pane_keeps_rest_deadlines_for_switch_change_and_after_turn_mo
             },
         );
     }
-    assert_eq!(
-        rt.next_delivery_deadline(UptimeMs::from_raw(30_200), base),
-        Some(base + Duration::from_millis(300)),
-        "after_turn worker backup move on held pane must keep settle_ms deadline"
-    );
-    assert_eq!(
-        rt.next_delivery_deadline(UptimeMs::from_raw(30_500), base),
-        Some(base + Duration::from_millis(30_100 + cf_engine::telling::PERSON_QUIET_MS - 30_500)),
-        "after_turn worker backup move on held pane must keep PERSON_QUIET_MS deadline"
-    );
-    assert_eq!(rt.next_delivery_deadline(UptimeMs::from_raw(30_100 + cf_engine::telling::PERSON_QUIET_MS), base), None);
-
-    // Once blocked, the handoff is no longer rest-gated and the held pane sleeps indefinitely.
+    for at in [30_200, 30_500, 30_100 + cf_engine::telling::PERSON_QUIET_MS] {
+        assert_eq!(rt.next_delivery_deadline(UptimeMs::from_raw(at), base), None);
+    }
+    rt.deliver();
+    let task = w1_key.task.unwrap();
+    assert_eq!(ledger.task(task).unwrap().unwrap().assignee, Some(w1.id));
+    assert_eq!(ledger.pending_handoff_get(task).unwrap().unwrap().stage_id, stage);
+    assert!(!rt.slots().contains_key(&PaneKey { member: w1_b.id, task: Some(task) }));
     ledger.pending_after_turn_block(w1_key.task.unwrap(), stage).unwrap();
     assert_eq!(rt.next_delivery_deadline(UptimeMs::from_raw(30_200), base), None);
 }
@@ -271,8 +265,8 @@ async fn a2_no_abba_deadlock_between_task_new_and_pane_status_reports() {
     let tmp = tempfile::tempdir().unwrap();
     let rt = make_runtime(tmp.path(), Arc::new(ManualClock::at(10_000)));
     let p = project_of(&rt, tmp.path(), "p");
-    let chief = member_on(&rt, &p, "chief", MemberRole::Chief, "mock", None, None);
-    let w1 = member_on(&rt, &p, "w1", MemberRole::Worker, "mock", None, None);
+    let chief = member_on(&rt, &p, "chief", MemberRole::Chief, "mock", None);
+    let w1 = member_on(&rt, &p, "w1", MemberRole::Worker, "mock", None);
     rt.handle(
         None,
         Some("p"),
@@ -469,8 +463,8 @@ async fn a11_06_a_rest_holding_work_back_wakes_delivery_when_it_ends_and_the_wor
     assert_eq!(rt.next_delivery_deadline(rt.uptime_ms(), Instant::now()), None);
 
     let project = project_of(&rt, tmp.path(), "rest");
-    let chief = member_on(&rt, &project, "chief", MemberRole::Chief, "mock", None, None);
-    let lead = member_on(&rt, &project, "lead1", MemberRole::Lead, "mock", None, None);
+    let chief = member_on(&rt, &project, "chief", MemberRole::Chief, "mock", None);
+    let lead = member_on(&rt, &project, "lead1", MemberRole::Lead, "mock", None);
     rt.board.record_cooldown(lead.id, 70_000, "quota").unwrap();
     let feature = rt
         .board
@@ -501,8 +495,8 @@ async fn no_stopped_retrying_note_is_written_while_a_first_turn_may_still_begin(
     let tmp = tempfile::tempdir().unwrap();
     let rt = make_runtime(tmp.path(), Arc::new(ManualClock::at(NOW)));
     let p = project_of(&rt, tmp.path(), "p");
-    let chief = member_on(&rt, &p, "chief", MemberRole::Chief, "mock", None, None);
-    let w1 = member_on(&rt, &p, "w1", MemberRole::Worker, "mock", None, None);
+    let chief = member_on(&rt, &p, "chief", MemberRole::Chief, "mock", None);
+    let w1 = member_on(&rt, &p, "w1", MemberRole::Worker, "mock", None);
     let key = routed_task_on(&rt, &p, &w1);
     // Its brief waits for it.
     rt.board
@@ -575,7 +569,7 @@ async fn an_early_read_does_not_cancel_an_owed_enter() {
     let tmp = tempfile::tempdir().unwrap();
     let rt = make_runtime(tmp.path(), Arc::new(ManualClock::at(10_000)));
     let p = project_of(&rt, tmp.path(), "p");
-    let chief = member_on(&rt, &p, "chief", MemberRole::Chief, "mock", None, None);
+    let chief = member_on(&rt, &p, "chief", MemberRole::Chief, "mock", None);
     let key = PaneKey::own(chief.id);
     rt.board.ledger().run_grant_issue("rg-1", chief.id, None, 1, 10_000).unwrap();
     for body in ["first", "second"] {
@@ -601,7 +595,7 @@ async fn sibling_conflict_leaves_an_enter_owed_before_the_hold() {
     let tmp = tempfile::tempdir().unwrap();
     let rt = make_runtime(tmp.path(), Arc::new(ManualClock::at(10_000)));
     let p = project_with_chief(&rt, tmp.path(), "p");
-    let worker = member_on(&rt, &p, "w1", MemberRole::Worker, "mock", None, None);
+    let worker = member_on(&rt, &p, "w1", MemberRole::Worker, "mock", None);
     let (a, b) = (routed_task_on(&rt, &p, &worker), routed_task_on(&rt, &p, &worker));
     let ledger = rt.board.ledger();
     let answer = ledger
@@ -1013,10 +1007,10 @@ mod links {
             Arc::get_mut(&mut rt).unwrap().began = Instant::now() - Duration::from_secs(300);
             let team = fixture::Team::with_runtime(tmp.path(), rt.clone());
             let project = rt.board.ledger().project(1).unwrap().unwrap();
-            let owner = member_on(&rt, &project, "owner", MemberRole::Lead, "mock", None, None).id;
+            let owner = member_on(&rt, &project, "owner", MemberRole::Lead, "mock", None).id;
             let member = match role {
                 MemberRole::Chief => rt.board.ledger().chief(project.id).unwrap().unwrap(),
-                _ => member_on(&rt, &project, "seat", role, "mock", None, None),
+                _ => member_on(&rt, &project, "seat", role, "mock", None),
             };
             let key = if member.standing() {
                 PaneKey::own(member.id)
@@ -1337,9 +1331,9 @@ mod links {
             ledger.member_set_stopped(r.key.member, true).unwrap();
             r.step(at);
             ledger.member_set_stopped(r.key.member, false).unwrap();
-            ledger.pending_handoff_seed_legacy(r.key.task.unwrap(), r.key.member, r.owner, "held", 1).unwrap();
+            stage_handoff(ledger, r.key.task.unwrap(), r.key.member, r.owner);
             r.step(at);
-            ledger.pending_handoff_clear(r.key.task.unwrap()).unwrap();
+            discard_handoff(ledger, r.key.task.unwrap());
             r.rt.closing.store(true, std::sync::atomic::Ordering::SeqCst);
             r.step(at);
             r.rt.closing.store(false, std::sync::atomic::Ordering::SeqCst);
@@ -1673,9 +1667,9 @@ mod links {
         ledger.task_set_assignee(r.key.task.unwrap(), None, 2).unwrap();
         r.step(at);
         ledger.task_set_assignee(r.key.task.unwrap(), Some(r.key.member), 3).unwrap();
-        ledger.pending_handoff_seed_legacy(r.key.task.unwrap(), r.key.member, r.owner, "held", 1).unwrap();
+        stage_handoff(ledger, r.key.task.unwrap(), r.key.member, r.owner);
         r.step(at);
-        ledger.pending_handoff_clear(r.key.task.unwrap()).unwrap();
+        discard_handoff(ledger, r.key.task.unwrap());
         r.keys(1, b"draft");
         r.step(at);
         r.rt.links_due(UptimeMs(at));
@@ -2313,7 +2307,7 @@ mod links {
                     "read" => assert_eq!(r.read(&conn.0, "read", false).id, format!("m-{head}")),
                     "turn" => r.status(Working),
                     "reassigned" => {
-                        let to = member_on(&r.rt, &r.project, "w2", MemberRole::Worker, "mock", None, None);
+                        let to = member_on(&r.rt, &r.project, "w2", MemberRole::Worker, "mock", None);
                         ledger.message_set_withheld(head, Some(cf_proto::Withheld::Replaced)).unwrap();
                         ledger.task_set_assignee(task, Some(to.id), 5).unwrap();
                     }
@@ -3320,7 +3314,7 @@ mod links {
                     r.rt.slots().get_mut(&r.key).unwrap().stop_guard =
                         Some(StopGuard { pane_id: "prior".into(), run_gen: 6, state: StopState::Ending });
                 }
-                "handoff" => ledger.pending_handoff_seed_legacy(task, r.key.member, r.owner, "held", 1).unwrap(),
+                "handoff" => stage_handoff(ledger, task, r.key.member, r.owner),
                 "unassigned" => ledger.task_set_assignee(task, None, 2).unwrap(),
                 _ => r.keys(1, b"draft"),
             }
@@ -3330,7 +3324,7 @@ mod links {
             assert!(r.incident().is_none());
             match hold {
                 "stop" => r.rt.slots().get_mut(&r.key).unwrap().stop_guard = None,
-                "handoff" => ledger.pending_handoff_clear(task).unwrap(),
+                "handoff" => discard_handoff(ledger, task),
                 "unassigned" => ledger.task_set_assignee(task, Some(r.key.member), 3).unwrap(),
                 _ => {
                     r.keys(200_000, b"\x15");
@@ -3480,7 +3474,7 @@ mod links {
             assert_eq!((slot.told_unread, slot.told_kind, slot.newest_seen), (false, None, self.ids.last().copied()));
             assert_eq!(slot.link_incident.map(|incident| incident.noticed), noticed);
             assert!(slot.link_incident.is_none_or(|incident| !incident.relaunched));
-            assert!(!slot.moving && slot.move_to_backup_at_rest.is_none());
+            assert!(slot.retry_attempt.is_none() && slot.stop_guard.is_none());
         }
 
         fn notify(&self, at: u64) {
@@ -3772,10 +3766,10 @@ mod links {
                     assert_eq!(r.owner_inbox().len(), 1);
                     let owner_body = &r.owner_inbox()[0].body;
                     assert!(owner_body.contains("on hold") && !owner_body.contains("provider refused"), "{owner_body}");
-                    // No rest (`QM-11`): with no backup, the refused task is held.
+                    // No rest (`QM-11`): the refused task is held.
                     assert!(r.rt.board.active_cooldown(r.key.member).unwrap().is_none());
-                    let fact = r.rt.board.ledger().refusal(r.key.member, r.key.task).unwrap().unwrap();
-                    assert_eq!(fact.coverage, cf_ledger::RefusalCoverage::Held(cf_ledger::HeldWhy::NoBackup));
+                    let fact = r.rt.board.ledger().member_block(r.key.member).unwrap().unwrap();
+                    assert_eq!(fact.task_id, r.key.task);
                     assert!(!owner_body.contains(&fact.heading), "{owner_body}");
                     let person_notes = r.rt.board.ledger().unread_for_person(r.project.id).unwrap();
                     assert!(person_notes.iter().any(|m| m.body.contains(&fact.heading)), "{person_notes:?}");
@@ -4074,7 +4068,7 @@ mod links {
         }
 
         /// What else holds a first attempt, and how that is let go.
-        const HOLDS: [(&str, Act, Act); 13] = [
+        const HOLDS: [(&str, Act, Act); 11] = [
             ("paused", |r| r.rt.set_paused(r.project.id, true), |r| r.rt.set_paused(r.project.id, false)),
             (
                 "stopped",
@@ -4085,9 +4079,9 @@ mod links {
                 "handed over",
                 |r| {
                     let ledger = r.rt.board.ledger();
-                    ledger.pending_handoff_seed_legacy(r.key.task.unwrap(), r.key.member, r.owner, "held", 1).unwrap();
+                    stage_handoff(ledger, r.key.task.unwrap(), r.key.member, r.owner);
                 },
-                |r| r.rt.board.ledger().pending_handoff_clear(r.key.task.unwrap()).unwrap(),
+                |r| discard_handoff(r.rt.board.ledger(), r.key.task.unwrap()),
             ),
             (
                 "switching",
@@ -4098,8 +4092,7 @@ mod links {
                         effort: None,
                         model_name: None,
                         asked_at_ms: 1,
-                        swap: false,
-                        why: None,
+
                         skip_history: false,
                     };
                     r.rt.board.ledger().switch_set(r.key.member, &switch).unwrap();
@@ -4133,12 +4126,6 @@ mod links {
                     });
                 },
                 |r| slot(r, |slot| slot.stop_guard = None),
-            ),
-            ("moving", |r| slot(r, |slot| slot.moving = true), |r| slot(r, |slot| slot.moving = false)),
-            (
-                "to move at rest",
-                |r| slot(r, |slot| slot.move_to_backup_at_rest = Some("asked".into())),
-                |r| slot(r, |slot| slot.move_to_backup_at_rest = None),
             ),
             (
                 "to start as new",
@@ -4436,7 +4423,7 @@ mod links {
         let tmp = tempfile::tempdir().unwrap();
         let (rt, db) = file_runtime(tmp.path());
         let project = project_of(&rt, tmp.path(), "p");
-        let chief = member_on(&rt, &project, "chief", MemberRole::Chief, "mock", None, None);
+        let chief = member_on(&rt, &project, "chief", MemberRole::Chief, "mock", None);
         let key = PaneKey::own(chief.id);
         let head = rt
             .board
@@ -4777,7 +4764,7 @@ mod links {
             let sent = |from, body| (r.note(r.key, from, body), body);
             let mut queue = vec![(r.unread()[0], "m1")];
             for (name, body) in [("lead2", "m2"), ("lead3", "m3"), ("lead4", "m4")] {
-                let lead = member_on(&r.rt, &r.project, name, MemberRole::Lead, "mock", None, None);
+                let lead = member_on(&r.rt, &r.project, name, MemberRole::Lead, "mock", None);
                 queue.push(sent(Party::Member(lead.id), body));
             }
             // The person's goes ahead of what the team wrote before it.
@@ -4805,7 +4792,7 @@ mod links {
             let unread = || r.rt.board.waiting_for(r.key.member, None).unwrap();
             let mut ids = Vec::new();
             for name in ["w1", "w2"] {
-                let worker = member_on(&r.rt, &r.project, name, MemberRole::Worker, "mock", None, None);
+                let worker = member_on(&r.rt, &r.project, name, MemberRole::Worker, "mock", None);
                 let about = routed_task_on(&r.rt, &r.project, &worker).task;
                 for kind in [MessageKind::Note, MessageKind::Result] {
                     ids.push(add(r, Party::Member(worker.id), about, kind, name));
@@ -5056,8 +5043,8 @@ async fn cid09_views_shows_see_terminal_guidance_for_all_four_new_holds() {
     let mut rt = make_runtime(tmp.path(), Arc::new(ManualClock::at(10_000)));
     Arc::get_mut(&mut rt).unwrap().began = Instant::now() - Duration::from_secs(60);
     let project = project_of(&rt, tmp.path(), "p");
-    let chief = member_on(&rt, &project, "chief", MemberRole::Chief, "mock", None, None);
-    let lead = member_on(&rt, &project, "lead", MemberRole::Lead, "mock", None, None);
+    let chief = member_on(&rt, &project, "chief", MemberRole::Chief, "mock", None);
+    let lead = member_on(&rt, &project, "lead", MemberRole::Lead, "mock", None);
     let key = PaneKey::own(chief.id);
     rt.start_pane(&chief, key);
     let real_pane_id = rt.slots()[&key].live.as_ref().expect("started mock pane").pane_id.clone();

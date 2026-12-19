@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from "react";
+import type { BoardCall } from "../../bindings/BoardCall";
 import type { BoardView } from "../../bindings/BoardView";
 import type { MemberRole } from "../../bindings/MemberRole";
 import type { MemberView } from "../../bindings/MemberView";
@@ -7,8 +8,6 @@ import type { TaskView } from "../../bindings/TaskView";
 import type { Tier } from "../../bindings/Tier";
 import { ask } from "../../host/board";
 import type { Bridge } from "../../host/bridge";
-import { Cooldowns, LimitLines, TryAgain } from "../Cooldowns";
-import { useCooldownNow } from "../hooks";
 import { type Own, pickWaits, useModels } from "../models";
 import { Dialog } from "../parts";
 import {
@@ -38,12 +37,10 @@ import {
   takesTasks,
   TIERS,
 } from "../projectForms";
-import { effectiveRole } from "../roles";
 import { InstanceCount, type SlotCard, SlotGrid, slotWords } from "../SlotGrid";
-import { harnessName, limitWords, type MoveWords, movesWords, restartPending, seatSwitchWords, stoppedOrStartedBut, triedAgainWords } from "../words";
+import { recoveryStatus, harnessName, type MoveWords, restartPending, stoppedOrStartedBut, tryAgainWords } from "../words";
 import { emptyDraft, MemberFields, RoleAndTier, useHarnesses } from "./MemberFields";
-import { SwitchDialog } from "./SwitchDialog";
-
+import { canSwitchMember, SwitchDialog } from "./SwitchDialog";
 
 const runsOnLine = (member: MemberView) => {
   const model = member.modelName ?? member.model;
@@ -58,56 +55,48 @@ const runsOnLine = (member: MemberView) => {
   ].join("");
 };
 
-function takingFireRefusal(board: BoardView, member: MemberView, backup: MemberView | null): string | null {
-  const checked = backup ? [member, backup] : [member];
-  for (const who of checked) {
-    const held = board.tasks.find(
-      (t) =>
-        t.assignee === who.name &&
-        (t.state === "queued" || t.state === "working" || t.state === "waiting" || t.state === "lined" || t.state === "done"),
-    );
-    if (held) {
-      return `${who.name} still holds ${held.id}: accept or cancel it before firing`;
-    }
+/** The host also checks work outside the current view, including unanswered questions. */
+function fireRefusal(board: BoardView, member: MemberView): string | null {
+  const active = (task: TaskView) =>
+    task.state !== "backlog" && task.state !== "finished" && task.state !== "checked" && task.state !== "cancelled";
+  const own = board.tasks.filter((task) => task.assignee === member.name);
+  const held = own.find(active);
+  if (member.role !== "lead") {
+    return held ? `${member.name} still holds ${held.id}: accept or cancel it before firing` : null;
   }
-  return null;
+  if (held) return `${member.name} holds ${held.id} still: a Lead is fired once it holds no active or queued work`;
+  const features = new Set(own.map((task) => task.id));
+  const delegated = board.tasks.find((task) =>
+    task.parentFeatureId !== undefined && features.has(task.parentFeatureId) && active(task),
+  );
+  return delegated ? `${member.name} owns ${delegated.id} still: a Lead is fired once its delegated tasks are finished or cancelled` : null;
 }
 
-/** A task that still holds its Lead: given, under way, in line, reported or reopened. */
-const holdsItsLead = (task: TaskView) =>
-  task.state !== "backlog" && task.state !== "finished" && task.state !== "checked" && task.state !== "cancelled";
-
-/**
- * Why a Lead cannot be fired, as far as the board view shows: the first of `checked` that is
- * assigned a task that holds it, or that has one open under any feature of its own, however that
- * feature ended. The host decides: what is not shown here (a task given while the Lead held no
- * feature, a question waiting on it) is refused on the click, in the host's words.
- */
-function leadFireRefusal(board: BoardView, checked: readonly MemberView[]): string | null {
-  for (const who of checked) {
-    const own = board.tasks.filter((t) => t.assignee === who.name);
-    const held = own.find(holdsItsLead);
-    if (held) {
-      return `${who.name} holds ${held.id} still: a Lead is fired once it holds no active or queued work`;
-    }
-    const features = new Set(own.map((t) => t.id));
-    const delegated = board.tasks.find(
-      (t) => t.parentFeatureId !== undefined && features.has(t.parentFeatureId) && holdsItsLead(t),
-    );
-    if (delegated) {
-      return `${who.name} owns ${delegated.id} still: a Lead is fired once its delegated tasks are finished or cancelled`;
-    }
+function teamStatus(member: MemberView, tasks: TaskView[]): string {
+  const status = member.availability;
+  const recovery = recoveryStatus(status, Date.now());
+  if (recovery) return recovery;
+  if (status.state === "paused" || status.state === "stopped") return status.state;
+  if (member.limit?.kind === "rate") {
+    return ["Rate limited", member.limit.task].filter(Boolean).join(" · ");
   }
-  return null;
+  const task = tasks.find((t) => t.assignee === member.name &&
+    (t.state === "working" || t.state === "queued" || t.state === "waiting" || t.state === "done"));
+  if (task) return `busy on ${task.id}${member.held ? ` (${member.held})` : ""}`;
+  if (member.running) return "running";
+  if (member.off === "starting") return "starting";
+  if (member.role === "lead") return "ready on demand";
+  return takesTasks(member.role) ? "ready" : "not started";
 }
 
 /**
  * Project settings dialog: Leadership (mandatory Chief + up to `COUNSEL_CAP` Counsels) and Team slots
- * (`1×–5×` tier-less Leads with backups first, then task-taking roles).
+ * (`1×–5×` tier-less Leads first, then task-taking roles).
  */
 export function ProjectSettingsDialog({
   bridge,
   board,
+  initialMember,
   projects = [],
   onChanged,
   onRemove,
@@ -116,6 +105,7 @@ export function ProjectSettingsDialog({
 }: {
   bridge: Bridge;
   board: BoardView;
+  initialMember?: string | undefined;
   /** Every project listed: those in this one's folder are named. */
   projects?: readonly ProjectView[] | undefined;
   onChanged: () => void;
@@ -127,12 +117,6 @@ export function ProjectSettingsDialog({
   const models = useModels(bridge, harnesses);
   const project = board.project;
   const sameFolderPeers = projectsInFolder(projects, project.dir, project.slug);
-  // Clock times, so nothing counts down: drawn again once, as a board pause of a member or a slot ends.
-  const nowMs = useCooldownNow(board.members, board.tasks);
-  // Try again from the host's facts, while the member can be started at all: not in a paused
-  // project, not after the person's Stop, and not while a stop of its terminal is unconfirmed.
-  const retryOf = (who: MemberView | null) =>
-    who && !project.paused && !who.stopped && who.off !== "starting" && !restartPending(who) ? (limitWords(who, nowMs)?.retry ?? null) : null;
   const order = (member: MemberView) =>
     member.role === "chief"
       ? 0
@@ -140,87 +124,38 @@ export function ProjectSettingsDialog({
         ? 1
         : 2 + SLOT_ROLES.findIndex((one) => one.role === slotRoleOf(member.role)) * 4 + TIERS.indexOf(member.tier ?? "standard");
   const members = [...board.members].sort((a, b) => order(a) - order(b));
-  const chief = members.find((member) => member.role === "chief" && member.backupOf === null) ?? null;
-  const counsels = members.filter((member) => member.role === "counsel" && member.backupOf === null);
+  const chief = members.find((member) => member.role === "chief") ?? null;
+  const counsels = members.filter((member) => member.role === "counsel");
   const [confirmFireCounsel, setConfirmFireCounsel] = useState<string | null>(null);
-  const backupOf = (name: string) => board.members.find((member) => member.backupOf === name) ?? null;
 
-  /** The primaries in a slot: one pool for a role, whatever word the ledger keeps for each of them. */
-  const primariesIn = (role: SlotRole, tier: Tier | null) =>
-    board.members.filter((member) => member.backupOf === null && slotRoleOf(member.role) === role && (!hasTier(role) || member.tier === tier));
+  const membersIn = (role: SlotRole, tier: Tier | null) =>
+    members.filter((member) => slotRoleOf(member.role) === role && (!hasTier(role) || member.tier === tier));
 
-  const cards: SlotCard[] = members.flatMap((member) => {
-      const role = member.backupOf === null ? slotRoleOf(member.role) : null;
-      if (role === null) {
-        return [];
-      }
-      const backup = backupOf(member.name);
-      // A member leaves with its backup, so either's work holds it; a backup fired alone, only its own.
-      const fireRefusal = (who: MemberView, itsBackup: MemberView | null) =>
-        role === "lead" ? leadFireRefusal(board, itsBackup ? [who, itsBackup] : [who]) : takingFireRefusal(board, who, itsBackup);
-      const limit = limitWords(member, nowMs);
-      const activeTask = board.tasks.find(
-        (t) =>
-          t.assignee === member.name &&
-          t.state !== "backlog" &&
-          t.state !== "lined" &&
-          t.state !== "finished" &&
-          t.state !== "checked" &&
-          t.state !== "reopened" &&
-          t.state !== "cancelled",
-      );
-      const state = activeTask
-        ? limit?.onHold && limit.task === activeTask.id
-          ? `has ${activeTask.id}`
-          : member.held
-            ? `busy on ${activeTask.id} (${member.held})`
-            : `busy on ${activeTask.id}`
-        : member.stopped
-          ? "stopped"
-          : member.running
-            ? "running"
-            : member.off === "starting"
-              ? "starting"
-              : limit
-                ? "" // Its limit's own lines say what it is and what its slot does next.
-                : role === "lead"
-                  ? "ready on demand"
-                  : "ready";
-      // What a move to its backup would take: its tasks under way, as the board lists them.
-      const moves = board.tasks
-        .filter((t) => t.assignee === member.name && (t.state === "queued" || t.state === "working" || t.state === "waiting"))
-        .map((t) => t.id);
-      return {
-        name: member.name,
-        role,
-        tier: hasTier(role) ? member.tier : null,
-        runsOn: runsOnLine(member),
-        state,
-        hiredAs: hiredAs(member),
-        backup: backup?.name ?? null,
-        backupLimit: backup && limitWords(backup, nowMs),
-        running: member.running,
-        limit,
-        retry: retryOf(member),
-        // A lead's backup row is its seat's other runs: it is never started by itself.
-        backupRetry: role === "lead" ? null : retryOf(backup),
-        ...(role === "lead" ? {} : { moves }),
-        fireDisabledReason: fireRefusal(member, backup),
-        backupFireDisabledReason: backup && fireRefusal(backup, null),
-      };
-  });
+  const slotEditor = (name: string) => {
+    const member = members.find((one) => one.name === name);
+    const slotRole = member && slotRoleOf(member.role);
+    if (!member || !slotRole) return null;
+    const draft = draftOf(member);
+    return {
+      member: name, draft, role: slotRole, slotRole, slotTier: member.tier,
+      initialRuns: { harness: draft.harness, model: draft.model, effort: draft.effort },
+    };
+  };
 
   const [open, setOpen] = useState<{
     member: string | null;
     draft: MemberDraft;
     role: MemberRole;
-    backupOf?: string;
     slotRole?: SlotRole;
     slotTier?: Tier | null;
     count?: number;
     nameTouched?: boolean;
     initialRuns?: { harness: string; model: string; effort: string };
-  } | null>(null);
+  } | null>(() => initialMember ? slotEditor(initialMember) : null);
+  const editorForm = useRef<HTMLFormElement>(null);
+  useEffect(() => {
+    if (open?.member) editorForm.current?.scrollIntoView?.({ block: "nearest" });
+  }, [open?.member]);
   const [busy, setBusy] = useState(false);
   const [refusal, setRefusal] = useState<string | null>(null);
   // A refusal in Team slots lands below the whole grid, far from the card that was pressed, and
@@ -229,8 +164,7 @@ export function ProjectSettingsDialog({
   useEffect(() => {
     slotsRefusal.current?.scrollIntoView?.({ block: "center" });
   }, [refusal]);
-  // What was done, in one line; or, for a move or a retry, a line for each outcome as the host gave it.
-  const [said, setSaid] = useState<{ where: "leadership" | "slots"; text: string; lines?: MoveWords[] } | null>(null);
+  const [said, setSaid] = useState<{ where: "leadership" | "slots"; text: string; tone?: MoveWords["tone"] } | null>(null);
   const teamMutated = useRef(false);
   const flushRef = useRef({ bridge, slug: project.slug });
   flushRef.current = { bridge, slug: project.slug };
@@ -247,21 +181,73 @@ export function ProjectSettingsDialog({
   };
   useEffect(() => () => flushTeamNotice(), []);
 
+  const [pendingRetry, setPendingRetry] = useState<string | null>(null);
+  const retryFor = (member: MemberView, where: "leadership" | "slots") => {
+    if (project.paused || member.stopped || member.off === "starting" || restartPending(member)) return null;
+    const { availability, name } = member;
+    let call: Extract<BoardCall, { call: "memberRetry" | "memberStart" }>;
+    if (availability.state === "blocked" && !availability.retrying && availability.actions?.includes("tryAgain")) {
+      call = { call: "memberRetry", name, key: availability.key };
+    } else if (availability.state === "resting" || (availability.state === "available" && member.limit?.kind === "rate" && member.limit.task)) {
+      call = { call: "memberStart", name };
+    } else {
+      return null;
+    }
+    const retry = async () => {
+      setPendingRetry(name);
+      setRefusal(null);
+      setSaid(null);
+      try {
+        const answer = await ask(bridge, project.slug, call);
+        if (!answer.ok) {
+          setSaid({ where, text: answer.why, tone: "bad" });
+        } else {
+          const failure = stoppedOrStartedBut(answer.reply);
+          setSaid(failure
+            ? { where, text: `@${name} ${failure}`, tone: "bad" }
+            : { where, text: `Retry requested for @${name}.` });
+        }
+        onChanged();
+      } finally {
+        setPendingRetry(null);
+      }
+    };
+    return (
+      <button
+        type="button"
+        className="quiet-button"
+        aria-label={tryAgainWords(name)}
+        disabled={pendingRetry !== null}
+        onClick={() => void retry()}
+      >
+        {pendingRetry === name ? "Requesting…" : "Try again"}
+      </button>
+    );
+  };
+
+  const cards: SlotCard[] = members.flatMap((member) => {
+    const role = slotRoleOf(member.role);
+    if (role === null) return [];
+    return {
+      name: member.name,
+      role,
+      tier: hasTier(role) ? member.tier : null,
+      runsOn: runsOnLine(member),
+      state: teamStatus(member, board.tasks),
+      hiredAs: hiredAs(member),
+      fireDisabledReason: fireRefusal(board, member),
+      canSwitch: role === "lead" && canSwitchMember(member),
+      retry: retryFor(member, "slots"),
+    };
+  });
+
   const [switching, setSwitching] = useState<string | null>(null);
   const switchingMember = board.members.find((member) => member.name === switching);
 
   const openForm = (next: typeof open) => {
     setRefusal(null);
     setSaid(null);
-    setOpen(
-      next
-        ? {
-            ...next,
-            nameTouched: false,
-            initialRuns: { harness: next.draft.harness, model: next.draft.model, effort: next.draft.effort },
-          }
-        : null,
-    );
+    setOpen(next);
   };
 
   const setDraft = (draft: MemberDraft) =>
@@ -269,13 +255,10 @@ export function ProjectSettingsDialog({
       if (!was) {
         return null;
       }
-      const editingBackup = board.members.some((member) => member.name === was.member && member.backupOf !== null);
-      // An image designer draws with its harness's own image model: its name is never a model
-      // name to follow (as "Use model name" is not offered it), only a backup's is.
-      const editingTaking = was.member !== null && ((takesTasks(was.role) && was.role !== "designer") || editingBackup);
+      const editingTaking = was.member !== null && takesTasks(was.role) && was.role !== "designer";
       const runsChanged =
         draft.harness !== was.draft.harness || draft.model !== was.draft.model || draft.effort !== was.draft.effort;
-      const baseRuns = was.initialRuns ?? { harness: was.draft.harness, model: was.draft.model, effort: was.draft.effort };
+      const baseRuns = was.initialRuns ?? was.draft;
       if (
         editingTaking &&
         !was.nameTouched &&
@@ -283,7 +266,7 @@ export function ProjectSettingsDialog({
         looksModelDerivedName(was.draft.name, baseRuns.harness, baseRuns.model, baseRuns.effort)
       ) {
         const otherTaken = board.members.filter((member) => member.name !== was.member).map((member) => member.name);
-        const autoName = suggestedModelName(draft.harness, draft.model, draft.effort, otherTaken, { backup: editingBackup });
+        const autoName = suggestedModelName(draft.harness, draft.model, draft.effort, otherTaken);
         if (autoName) {
           return { ...was, draft: { ...draft, name: autoName } };
         }
@@ -291,35 +274,30 @@ export function ProjectSettingsDialog({
       return { ...was, draft };
     });
 
-  const ownOf = (name: string | null): Own => {
-    const member = board.members.find((one) => one.name === name);
-    return member
-      ? { harness: member.harness, model: member.modelName ?? member.model ?? "", effort: member.effort ?? "", read: null }
-      : null;
-  };
-  const waits =
-    open && !(takesTasks(open.role) && open.draft.role === "designer")
-      ? pickWaits(open.draft, models.reads[open.draft.harness], ownOf(open.member))
+  const edited = board.members.find((member) => member.name === open?.member);
+  const own: Own = edited
+    ? { harness: edited.harness, model: edited.modelName ?? edited.model ?? "", effort: edited.effort ?? "", read: null }
+    : null;
+  const isStandingEdit = open !== null && open.member !== null && outlivesTasks(open.role);
+  const hiring = open?.member === null ? open.slotRole : undefined;
+  const existingInOpenSlot = hiring ? membersIn(hiring, open?.slotTier ?? null).length : 0;
+  const isHiringMultiSlot = hiring !== undefined && slotCap(hiring) > 1;
+  const waits = hiring && existingInOpenSlot >= slotCap(hiring)
+    ? "This slot is full. Close the form and choose another slot."
+    : open && open.draft.role !== "designer"
+      ? pickWaits(open.draft, models.reads[open.draft.harness], own)
       : null;
 
-  const isBackup =
-    open !== null &&
-    (open.backupOf !== undefined || board.members.some((member) => member.name === open.member && member.backupOf !== null));
-  const isStandingEdit = open !== null && open.member !== null && outlivesTasks(open.role) && !isBackup;
-  const isHiringMultiSlot =
-    open !== null && open.member === null && open.backupOf === undefined && open.slotRole !== undefined && slotCap(open.slotRole) > 1;
-  const existingInOpenSlot = isHiringMultiSlot && open.slotRole ? primariesIn(open.slotRole, open.slotTier ?? null).length : 0;
-  // The tiers of its role with no room for one more: a member is moved only to one that has room.
-  const editedPrimary = open !== null && !isBackup ? board.members.find((member) => member.name === open.member) : undefined;
-  const editedRole = editedPrimary && slotRoleOf(editedPrimary.role);
+  // Keep the current tier available even if a converted slot exceeds its hiring limit.
+  const editedRole = edited && slotRoleOf(edited.role);
   const fullTiers =
-    editedPrimary && editedRole && hasTier(editedRole)
-      ? TIERS.filter((tier) => tier !== editedPrimary.tier && primariesIn(editedRole, tier).length >= slotCap(editedRole))
+    edited && editedRole && hasTier(editedRole)
+      ? TIERS.filter((tier) => tier !== edited.tier && membersIn(editedRole, tier).length >= slotCap(editedRole))
       : [];
   const { count: hireCount, most: maxHireCount } =
-    isHiringMultiSlot && open.slotRole ? hireCountFor(open.slotRole, open.count, existingInOpenSlot) : { count: 1, most: 1 };
+    isHiringMultiSlot ? hireCountFor(hiring, open?.count, existingInOpenSlot) : { count: 1, most: 1 };
   const hirePreviewNames =
-    isHiringMultiSlot && hireCount > 1
+    open && isHiringMultiSlot && hireCount > 1
       ? expandInstanceNames(open.draft.name, hireCount, board.members.map((member) => member.name))
       : [];
 
@@ -341,21 +319,10 @@ export function ProjectSettingsDialog({
             : "lead",
       designerHarness(harnesses),
     );
-    if (open.member === null && open.backupOf === undefined && hireCount > 1) {
-      const targetNames = expandInstanceNames(spec.name, hireCount, board.members.map((member) => member.name));
+    if (open.member === null && hireCount > 1) {
       const hired: string[] = [];
-      for (const targetName of targetNames) {
-        const step = await ask(bridge, project.slug, {
-          call: "memberAdd",
-          name: targetName,
-          role: spec.role,
-          tier: spec.tier,
-          harness: spec.harness,
-          model: spec.model,
-          effort: spec.effort,
-          read: spec.read,
-          args: spec.args,
-        });
+      for (const targetName of hirePreviewNames) {
+        const step = await ask(bridge, project.slug, { call: "memberAdd", ...spec, name: targetName });
         if (!step.ok) {
           setBusy(false);
           if (hired.length > 0) {
@@ -380,46 +347,25 @@ export function ProjectSettingsDialog({
       return;
     }
     const answer =
-      open.backupOf !== undefined
-        ? await ask(bridge, project.slug, {
-            call: "memberBackup",
-            of: open.backupOf,
-            name: spec.name,
+      open.member === null
+        ? await ask(bridge, project.slug, { call: "memberAdd", ...spec })
+        : await ask(bridge, project.slug, {
+            call: "memberChange",
+            name: open.member,
+            ...(spec.name !== "" && spec.name !== open.member ? { new_name: spec.name } : {}),
             harness: spec.harness,
             model: spec.model,
             effort: spec.effort,
             read: spec.read,
             args: spec.args,
-          })
-        : open.member === null
-          ? await ask(bridge, project.slug, {
-              call: "memberAdd",
-              name: spec.name,
-              role: spec.role,
-              tier: spec.tier,
-              harness: spec.harness,
-              model: spec.model,
-              effort: spec.effort,
-              read: spec.read,
-              args: spec.args,
-            })
-          : await ask(bridge, project.slug, {
-              call: "memberChange",
-              name: open.member,
-              ...(spec.name !== "" && spec.name !== open.member ? { new_name: spec.name } : {}),
-              harness: spec.harness,
-              model: spec.model,
-              effort: spec.effort,
-              read: spec.read,
-              args: spec.args,
-            });
+          });
     if (!answer.ok) {
       setBusy(false);
       setRefusal(answer.why);
       return;
     }
     const where: "leadership" | "slots" = open.slotRole ? "slots" : "leadership";
-    const was = board.members.find((member) => member.name === open.member);
+    const was = edited;
     const effectiveName =
       open.member !== null && answer.reply.reply === "memberChanged" ? answer.reply.member.name : open.member;
     const renamedFrom = open.member !== null && effectiveName !== null && effectiveName !== open.member ? open.member : null;
@@ -428,7 +374,6 @@ export function ProjectSettingsDialog({
       teamMutated.current = true;
     }
     if (
-      open.backupOf !== undefined ||
       open.member === null ||
       (was !== undefined &&
         (was.harness !== spec.harness ||
@@ -437,7 +382,7 @@ export function ProjectSettingsDialog({
     ) {
       teamMutated.current = true;
     }
-    if (effectiveName !== null && was?.backupOf === null && spec.tier !== null && spec.tier !== (was.tier ?? null)) {
+    if (effectiveName !== null && was !== undefined && spec.tier !== null && spec.tier !== (was.tier ?? null)) {
       const tier = await ask(bridge, project.slug, { call: "memberTier", name: effectiveName, tier: spec.tier });
       if (!tier.ok) {
         setBusy(false);
@@ -462,129 +407,37 @@ export function ProjectSettingsDialog({
       const now = answer.reply.member;
       setSaid({
         where,
-        text: now.backupOf
-          ? `Added @${now.name} as backup for @${now.backupOf}.`
-          : `Hired @${now.name}.`,
+        text: `Hired @${now.name}.`,
       });
     }
     setOpen(null);
     onChanged();
   };
 
-  const actOn = async (
-    call: Parameters<typeof ask>[2],
-    done: string,
-    where: "leadership" | "slots" = "slots",
-  ) => {
+  const removeMember = async (name: string, where: "leadership" | "slots") => {
     setRefusal(null);
     setSaid(null);
-    const answer = await ask(bridge, project.slug, call);
-    if (!answer.ok) {
-      setRefusal(answer.why);
-      return;
-    }
-    if (call.call === "memberRemove" || call.call === "memberToBackup") {
-      teamMutated.current = true;
-    }
-    // A start that failed, or a stop that could not end everything, is never told as done.
-    const but = stoppedOrStartedBut(answer.reply);
-    if (but && (answer.reply.reply === "memberStarted" || answer.reply.reply === "memberStopped")) {
-      setSaid({ where, text: "", lines: [{ tone: "bad", text: `@${answer.reply.member.name} ${but}` }] });
-    } else {
-      setSaid({ where, text: done });
-    }
-    onChanged();
-  };
-
-  // Try again reports what the host did, from the member as it was when pressed against the
-  // member in the reply: what was cleared, apart from what was restarted (a new running terminal,
-  // never a running flag alone), apart from a failed start with the host's own task and reason.
-  // A refusal changes nothing, and says why.
-  const tryAgain = async (name: string, where: "leadership" | "slots") => {
-    const before = board.members.find((one) => one.name === name) ?? null;
-    setRefusal(null);
-    setSaid(null);
-    const answer = await ask(bridge, project.slug, { call: "memberStart", name });
-    if (!answer.ok) {
-      // Shown where it was pressed, in the host's words: nothing was changed.
-      setSaid({ where, text: "", lines: [{ tone: "bad", text: answer.why }] });
-      return;
-    }
-    if (answer.reply.reply === "memberStarted") {
-      setSaid({ where, text: "", lines: triedAgainWords(before, answer.reply, Date.now()) });
-    }
-    onChanged();
-  };
-
-  const fireFromSlot = (card: SlotCard) => {
-    void actOn({ call: "memberRemove", name: card.name }, `Removed @${card.name}.`, "slots");
-  };
-
-  const editFromSlot = (name: string) => {
-    const member = board.members.find((one) => one.name === name);
-    const slotRole = member && slotRoleOf(member.role);
-    if (member && slotRole) {
-      openForm({ member: name, draft: draftOf(member), role: slotRole, slotRole, slotTier: member.tier });
-    }
-  };
-
-  const backupFromSlot = (name: string, what: "add" | "change" | "remove") => {
-    const member = board.members.find((one) => one.name === name);
-    const backup = backupOf(name);
-    const slotRole = member && slotRoleOf(member.role);
-    if (!member || !slotRole) {
-      return;
-    }
-    if (what === "add") {
-      openForm({
-        member: null,
-        draft: { ...emptyDraft(`${name}-backup`.slice(0, 32)), role: slotRole },
-        role: slotRole,
-        backupOf: name,
-        slotRole,
-        slotTier: member.tier,
-      });
-    } else if (backup && what === "change") {
-      openForm({ member: backup.name, draft: draftOf(backup), role: effectiveRole(backup.role), slotRole, slotTier: member.tier });
-    } else if (backup) {
-      void actOn({ call: "memberRemove", name: backup.name }, `Removed backup @${backup.name}.`, "slots");
-    }
-  };
-
-  const useBackupFromSlot = async (name: string, now: boolean) => {
-    // What is said comes from the host's reply alone. `now` is only what was asked: the host can
-    // act at once where "after turn" was asked, and nothing here promises what it did not report.
-    setRefusal(null);
-    setSaid(null);
-    const answer = await ask(bridge, project.slug, { call: "memberToBackup", name, now });
+    const answer = await ask(bridge, project.slug, { call: "memberRemove", name });
     if (!answer.ok) {
       setRefusal(answer.why);
       return;
     }
     teamMutated.current = true;
-    if (answer.reply.reply === "memberSwitched") {
-      const { member, moves } = answer.reply;
-      // A Lead swaps its seat in place and the host lists no moves: waiting or done, as the member
-      // it replied with shows. A worker's tasks under way: one line for each, from the host's own
-      // outcome, with the backup it was asked to go to and who has it each from its own field.
-      setSaid({ where: "slots", text: "", lines: member.role === "lead" ? [seatSwitchWords(member)] : movesWords(member, moves) });
-    }
+    setSaid({ where, text: `Removed @${name}${where === "leadership" ? " (Counsel)" : ""}.` });
     onChanged();
   };
 
-  const about =
-    open === null
-      ? ""
-      : open.backupOf !== undefined
-        ? `the backup of ${open.backupOf}`
-        : (open.member ?? "the new team member");
+  const editFromSlot = (name: string) => openForm(slotEditor(name));
+
+  const about = open?.member ?? "the new team member";
   const openSlotLabel =
-    open !== null && open.slotRole && !isBackup
+    open !== null && open.slotRole
       ? slotWords(open.slotRole, !hasTier(open.slotRole) || open.draft.tier === "" ? null : (open.draft.tier as Tier))
       : null;
 
   const form = open ? (
     <form
+      ref={editorForm}
       className="staff-add"
       onSubmit={(event) => {
         event.preventDefault();
@@ -593,16 +446,12 @@ export function ProjectSettingsDialog({
     >
       <div className="staff-add-head">
         <span className="staff-add-title">
-          {open.backupOf !== undefined
-            ? `Backup for @${open.backupOf}`
-            : open.member === null
-              ? open.role === "counsel"
-                ? "Hire Counsel"
-                : `Hire ${openSlotLabel ?? roleName(open.draft.role)}`
-              : `Edit @${open.member}`}
+          {open.member === null
+            ? open.role === "counsel" ? "Hire Counsel" : `Hire ${openSlotLabel ?? roleName(open.draft.role)}`
+            : `Edit @${open.member}`}
         </span>
         {open.member === null && openSlotLabel ? <span className="slot-badge">Slot: {openSlotLabel}</span> : null}
-        {open.member !== null && open.slotRole && !isBackup ? (
+        {open.member !== null && open.slotRole ? (
           <span className="slot-badge">Role: {roleName(open.slotRole)}</span>
         ) : null}
         <button
@@ -623,7 +472,7 @@ export function ProjectSettingsDialog({
           <label>
             Name
             <input
-              aria-label={open.backupOf !== undefined ? `Name of the backup of ${open.backupOf}` : "Name of the team member"}
+              aria-label="Name of the team member"
               value={open.draft.name}
               onChange={(event) =>
                 setOpen((was) => (was ? { ...was, nameTouched: true, draft: { ...was.draft, name: event.target.value } } : null))
@@ -646,11 +495,7 @@ export function ProjectSettingsDialog({
           const otherTaken = board.members.filter((member) => member.name !== open.member).map((member) => member.name);
           // An image designer draws with its harness's own image model: no model name to take.
           const modelSuggestion =
-            open.role === "designer" && !isBackup
-              ? ""
-              : suggestedModelName(open.draft.harness, open.draft.model, open.draft.effort, otherTaken, {
-                  backup: isBackup,
-                });
+            open.role === "designer" ? "" : suggestedModelName(open.draft.harness, open.draft.model, open.draft.effort, otherTaken);
           return (
             <label>
               Name
@@ -682,7 +527,7 @@ export function ProjectSettingsDialog({
           );
         })()
       ) : null}
-      {open.member !== null && hasTier(open.role) && !isBackup ? (
+      {open.member !== null && hasTier(open.role) ? (
         <RoleAndTier draft={open.draft} onChange={setDraft} about={about} tierOnly fullTiers={fullTiers} />
       ) : null}
       <MemberFields
@@ -693,13 +538,16 @@ export function ProjectSettingsDialog({
         about={about}
         fresh={open.member === null}
         harnessLocked={isStandingEdit}
-        designer={open.role === "designer" && !isBackup}
-        key={open.member ?? open.backupOf ?? `${open.role}:${open.slotTier ?? ""}`}
+        designer={open.role === "designer"}
+        key={open.member ?? `${open.role}:${open.slotTier ?? ""}`}
       />
       {hirePreviewNames.length > 1 ? (
         <p className="dialog-note slot-names-preview">Creates: {hirePreviewNames.map((n) => `@${n}`).join(", ")}</p>
       ) : null}
-      {isStandingEdit ? (
+      {edited?.availability.state === "blocked" && !isStandingEdit ? (
+        <p className="dialog-note">Changing the harness or model keeps @{edited.name} blocked until recovery is confirmed.</p>
+      ) : null}
+      {isStandingEdit && edited && canSwitchMember(edited) ? (
         <p className="dialog-note">
           Changing model within the same harness restarts the session after the current turn. To change harness, use{" "}
           <button type="button" className="quiet-button" onClick={() => setSwitching(open.member)}>
@@ -739,39 +587,12 @@ export function ProjectSettingsDialog({
     </form>
   ) : null;
 
-  const coordStatus = (member: MemberView) => {
-    const limit = limitWords(member, nowMs);
-    return (
-      <>
-        <span className="member-meta">
-          {member.running ? "running" : member.stopped ? "stopped" : member.off === "starting" ? "starting" : "not started"}
-        </span>
-        {limit ? <LimitLines words={limit} className="member-cooldown" /> : null}
-      </>
-    );
-  };
-  // A standing seat's own retry, by its name alone: it has no task.
-  const coordRetry = (member: MemberView) => {
-    const retry = retryOf(member);
-    return retry ? <TryAgain member={member.name} name={retry} onClick={() => void tryAgain(member.name, "leadership")} /> : null;
-  };
+  const coordStatus = (member: MemberView) => <span className="member-meta">{teamStatus(member, board.tasks)}</span>;
   const saidAt = (where: "leadership" | "slots") =>
-    said?.where !== where ? null : said.lines ? (
-      said.lines.map((line) =>
-        line.tone === "bad" ? (
-          <p key={line.text} className="dialog-refusal" role="alert">
-            {line.text}
-          </p>
-        ) : (
-          <p key={line.text} className="dialog-note" role="status" data-tone={line.tone}>
-            {line.text}
-          </p>
-        ),
-      )
+    said?.where !== where ? null : said.tone === "bad" ? (
+      <p className="dialog-refusal" role="alert">{said.text}</p>
     ) : (
-      <p className="dialog-note" role="status">
-        {said.text}
-      </p>
+      <p className="dialog-note" role="status" data-tone={said.tone}>{said.text}</p>
     );
 
   const slotForms: Partial<Record<SlotRole, { content: React.ReactNode; tier?: Tier | null }>> = {};
@@ -795,7 +616,6 @@ export function ProjectSettingsDialog({
             </p>
           ) : null}
         </div>
-        <Cooldowns board={board} nowMs={nowMs} />
         <fieldset className="project-section">
           <legend>Leadership</legend>
           <p className="dialog-help">
@@ -814,7 +634,7 @@ export function ProjectSettingsDialog({
                 <span className="member-meta">{runsOnLine(chief)}</span>
                 {coordStatus(chief)}
                 <span className="slot-tools">
-                  {coordRetry(chief)}
+                  {retryFor(chief, "leadership")}
                   <button
                     type="button"
                     className="quiet-button"
@@ -823,9 +643,11 @@ export function ProjectSettingsDialog({
                   >
                     Edit
                   </button>
-                  <button type="button" className="quiet-button" aria-label={`Switch ${chief.name}`} onClick={() => setSwitching(chief.name)}>
-                    Switch
-                  </button>
+                  {canSwitchMember(chief) ? (
+                    <button type="button" className="quiet-button" aria-label={`Switch ${chief.name}`} onClick={() => setSwitching(chief.name)}>
+                      Switch
+                    </button>
+                  ) : null}
                 </span>
               </div>
             ) : null}
@@ -859,11 +681,7 @@ export function ProjectSettingsDialog({
                         aria-label={`Confirm fire ${counsel.name}`}
                         onClick={() => {
                           setConfirmFireCounsel(null);
-                          void actOn(
-                            { call: "memberRemove", name: counsel.name },
-                            `Removed @${counsel.name} (Counsel).`,
-                            "leadership",
-                          );
+                          void removeMember(counsel.name, "leadership");
                         }}
                       >
                         Yes, fire
@@ -874,7 +692,7 @@ export function ProjectSettingsDialog({
                     </div>
                   ) : (
                     <span className="slot-tools">
-                      {coordRetry(counsel)}
+                      {retryFor(counsel, "leadership")}
                       <button
                         type="button"
                         className="quiet-button"
@@ -883,9 +701,11 @@ export function ProjectSettingsDialog({
                       >
                         Edit
                       </button>
-                      <button type="button" className="quiet-button" aria-label={`Switch ${counsel.name}`} onClick={() => setSwitching(counsel.name)}>
-                        Switch
-                      </button>
+                      {canSwitchMember(counsel) ? (
+                        <button type="button" className="quiet-button" aria-label={`Switch ${counsel.name}`} onClick={() => setSwitching(counsel.name)}>
+                          Switch
+                        </button>
+                      ) : null}
                     </span>
                   )}
                 </div>
@@ -916,7 +736,7 @@ export function ProjectSettingsDialog({
         <fieldset className="project-section">
           <legend>Team slots</legend>
           <p className="dialog-help">
-            Each multi-instance slot holds up to {SLOT_INSTANCES_MOST} instances (1 for image designer). Leads are long-lived coordinators (on demand, shared FIFO feature queue) with optional backups; taking roles open one terminal per task.
+            Each multi-instance slot holds up to {SLOT_INSTANCES_MOST} instances (1 for image designer). Leads start on demand and share one feature queue. Each assigned task opens its own terminal.
           </p>
           <SlotGrid
             cards={cards}
@@ -936,12 +756,9 @@ export function ProjectSettingsDialog({
                 count: 1,
               })
             }
-            onFire={fireFromSlot}
+            onFire={(card) => void removeMember(card.name, "slots")}
             onEdit={editFromSlot}
             onSwitch={(name) => setSwitching(name)}
-            onBackup={backupFromSlot}
-            onUseBackup={(name, now) => void useBackupFromSlot(name, now)}
-            onTryAgain={(name) => void tryAgain(name, "slots")}
           />
           {saidAt("slots")}
           {refusal && !open ? (
@@ -981,8 +798,8 @@ export function ProjectSettingsDialog({
           onSaid={(words, tone) => {
             setSaid({
               where: switchingMember.role === "lead" ? "slots" : "leadership",
-              text: "",
-              lines: [{ tone: tone ?? "ok", text: words }],
+              text: words,
+              tone: tone ?? "ok",
             });
             setOpen(null);
             onChanged();

@@ -6,7 +6,6 @@
 
 use super::*;
 use cf_engine::telling::{ENTER_AGAIN, PERSON_QUIET_MS, TOLD_AGAIN, TYPED_GRACE_MS};
-use cf_ledger::{HeldWhy, Refusal, RefusalCoverage, RefusalKind};
 use cf_proto::{MessageKind, TaskState, Withheld};
 use member_link::{LinkLoss, LinkState};
 use teardown::{inject_unconfirmed, with_delayed_result, ControlledPane, Ends, PATIENCE};
@@ -42,8 +41,8 @@ impl Scene {
                 1,
             )
             .unwrap();
-        let w2 = member_on(&ends.rt, &ends.project, "w2", MemberRole::Worker, "stand", None, None);
-        let w3 = member_on(&ends.rt, &ends.project, "w3", MemberRole::Worker, "stand", None, None);
+        let w2 = member_on(&ends.rt, &ends.project, "w2", MemberRole::Worker, "stand", None);
+        let w3 = member_on(&ends.rt, &ends.project, "w3", MemberRole::Worker, "stand", None);
         // Live grant for the owning lead (`owner`), matching its dummy live pane.
         let owner_pass = format!("{GRANT_PREFIX}owner-{}", Uuid::new_v4());
         ledger.run_grant_issue(&owner_pass, ends.owner, None, 1, NOW).unwrap();
@@ -144,7 +143,7 @@ impl Scene {
             Some("p"),
             None,
             op_id,
-            BoardCall::TaskAssign { task_id: self.label(), member: to.to_owned() },
+            if pass.is_some() { assign_worker(self.label()) } else { assign_to(self.label(), to) },
         )
     }
 
@@ -332,25 +331,9 @@ async fn bcc_host_refuses_ordinary_working_waiting_quota_stopped_active_protecte
         let s = Scene::new();
         let pane = s.plain_pane();
         s.exhaust_stuck();
-        s.ends
-            .rt
-            .board
-            .ledger()
-            .refusal_record(&Refusal {
-                member_id: s.ends.seat,
-                task_id: Some(s.task_id),
-                kind: RefusalKind::Usage,
-                heading: "quota reached".to_owned(),
-                at_ms: NOW,
-                provider_reset_ms: None,
-                coverage: RefusalCoverage::Held(HeldWhy::NoBackup),
-                to_member_id: None,
-                told: false,
-                stage_id: None,
-            })
-            .unwrap();
+        block_on(s.ends.rt.board.ledger(), s.key());
         let err = s.assign(Some(&s.owner_pass), None, "w2").unwrap_err();
-        assert!(err.to_string().contains("did not confirm its stop"), "expected QM-05 assign_held path: {err}");
+        assert!(err.to_string().contains("terminal is running"), "expected QM-05 assign_held path: {err}");
         pane.assert_runs();
         assert!(s.deliveries_to(s.w2.id).is_empty());
     }
@@ -491,13 +474,7 @@ async fn bcc_host_receipt_race_before_and_after_detach_protected() {
         let assign_thread = std::thread::spawn(move || {
             let mut reply = None;
             with_delayed_result(paused_tx, release_rx, || {
-                reply = Some(rt.handle(
-                    Some(&owner_pass),
-                    Some("p"),
-                    None,
-                    Some("op-race"),
-                    BoardCall::TaskAssign { task_id: label, member: "w2".to_owned() },
-                ));
+                reply = Some(rt.handle(Some(&owner_pass), Some("p"), None, Some("op-race"), assign_worker(label)));
             });
             reply.unwrap()
         });
@@ -651,8 +628,12 @@ async fn bcc_host_op_id_replay_returns_cached_reply_with_zero_second_delivery() 
     assert_eq!(serde_json::to_value(&replayed).unwrap(), serde_json::to_value(&first).unwrap());
     assert_eq!(s.deliveries_to(s.w2.id).len(), 1);
 
-    // Same op_id with a different target member -> refused as different request!
-    let mismatch = s.assign(Some(&s.owner_pass), Some("op-bcc-replay"), &s.w3.name).unwrap_err();
+    // A different route cannot reuse the same receipt.
+    let mut other = assign_worker(s.label());
+    if let BoardCall::TaskAssign { tier, .. } = &mut other {
+        *tier = Some(Tier::Complex);
+    }
+    let mismatch = s.ends.rt.handle(Some(&s.owner_pass), Some("p"), None, Some("op-bcc-replay"), other).unwrap_err();
     assert!(mismatch.to_string().contains("already used for a different request"), "{mismatch}");
     assert!(s.deliveries_to(s.w3.id).is_empty());
 }

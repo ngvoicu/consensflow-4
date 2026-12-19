@@ -35,7 +35,7 @@ const member = (name: string, over: Partial<MemberView> = {}): MemberView => ({
   status: null,
   unread: 0,
   held: null,
-  stopped: false, startedOn: null, restartsAtRest: false, switchingTo: null, atRest: false, note: null, backupOf: null, terminals: [],
+  stopped: false, startedOn: null, restartsAtRest: false, switchingTo: null, atRest: false, note: null, availability: { state: "available" as const }, terminals: [],
   tier: over.role === "chief" || over.role === "lead" ? null : "standard",
   ...over,
 });
@@ -93,16 +93,16 @@ describe("the board", () => {
     const team = [
       member("d1", { role: "designer", tier: null }),
       member("w-light", { role: "worker", tier: "light" }),
-      member("w-crit-bk", { role: "worker", tier: "critical", backupOf: "w-crit" }),
+      member("w-crit-bk", { role: "worker", tier: "critical"}),
       member("w-crit", { role: "worker", tier: "critical" }),
       member("lead1", { role: "lead", tier: null }),
       member("r1", { role: "reviewer", tier: "complex" }),
     ];
     const page = drawn(<BoardPage bridge={bridge} board={board([chief(), ...team])} actions={actions()} />);
     expect(texts(page, ".group-name")).toEqual(["Leads", "Workers", "Reviewers", "Image designers"]);
-    // Workers ordered critical, then its backup paired right under it, then light.
-    expect(texts(page, "tbody[data-group='worker'] tr[data-member] .row-name")).toEqual(["@w-crit", "@w-crit-bk", "@w-light"]);
-    expect(text(page.querySelector("tr[data-member='w-crit-bk'] .row-meta"))).toContain("backup of @w-crit");
+    // Within a tier workers retain board order.
+    expect(texts(page, "tbody[data-group='worker'] tr[data-member] .row-name")).toEqual(["@w-crit-bk", "@w-crit", "@w-light"]);
+    expect(text(page.querySelector("tr[data-member='w-crit-bk'] .row-meta"))).toContain("critical worker");
     expect(page.querySelector("tr[data-member='lead1']")?.getAttribute("data-lead-index")).toBeNull();
     // Folding only the Workers band keeps Leads/Reviewers/Image designers open.
     localStorage.setItem("cf4.layout.board.groups.p", JSON.stringify(["worker"]));

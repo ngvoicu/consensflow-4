@@ -126,7 +126,7 @@ const chiefOf = (project: ProjectView): MemberView => {
     switchingTo: null,
     atRest: false,
     note: null,
-    backupOf: null,
+    availability: { state: "available" as const },
     tier: null,
     terminals: [{ task: null, paneId, running: true, status: { state: "idle" }, held: null }],
   };

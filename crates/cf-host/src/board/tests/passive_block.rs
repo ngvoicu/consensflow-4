@@ -62,7 +62,7 @@ impl Terminal {
         let tmp = tempfile::tempdir().unwrap();
         let rt = make_runtime(tmp.path(), Arc::new(ManualClock::at(10_000)));
         let p = project_with_chief(&rt, tmp.path(), "p");
-        let worker = member_on(&rt, &p, "w1", MemberRole::Worker, "mock", None, None);
+        let worker = member_on(&rt, &p, "w1", MemberRole::Worker, "mock", None);
         let key = routed_task_on(&rt, &p, &worker);
         let note = cf_ledger::NewMessage {
             project_id: p.id,

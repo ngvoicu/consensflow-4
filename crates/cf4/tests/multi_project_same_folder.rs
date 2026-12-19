@@ -273,7 +273,7 @@ async fn two_projects_in_one_folder_with_the_same_team_never_reach_each_other() 
 
     // Alpha's Chief on the command line, from the shared folder, even naming beta: what it writes
     // lands on alpha (beta's one task is its own Chief's, below), and the board it reads is alpha's.
-    let new = ["--project", "beta", "task", "new", "Alpha work", "--brief", "Alpha only.", "--to", "w1"];
+    let new = ["--project", "beta", "task", "new", "Alpha work", "--brief", "Alpha only.", "--tier", "standard"];
     let (code, _, err) = shared.cf4_with(dir, &alpha_chief, &new, "").await;
     assert_eq!(code, 0, "{err}");
     let (code, out, err) = shared.cf4_with(dir, &alpha_chief, &["--json", "board"], "").await;
@@ -290,7 +290,7 @@ async fn two_projects_in_one_folder_with_the_same_team_never_reach_each_other() 
         .mcp(
             &beta_chief,
             &[
-                ("task_new", json!({"title": "Beta work", "brief": "Beta only.", "to": "w1"})),
+                ("task_new", json!({"title": "Beta work", "brief": "Beta only.", "tier": "standard"})),
                 ("board_show", json!({})),
             ],
         )

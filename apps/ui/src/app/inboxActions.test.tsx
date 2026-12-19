@@ -45,7 +45,7 @@ const makeMember = (name: string, over: Partial<MemberView> = {}): MemberView =>
   switchingTo: null,
   atRest: false,
   note: null,
-  backupOf: null,
+  availability: { state: "available" as const },
   terminals: [],
   tier: over.role === "chief" || over.role === "lead" ? null : "standard",
   ...over,

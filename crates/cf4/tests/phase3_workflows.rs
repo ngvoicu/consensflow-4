@@ -60,36 +60,20 @@ async fn wait_file_contains(file: &Path, needle: &str) -> String {
 /// `ARCH-19` (`say --task` targeting & ambiguity refusal, `person`/`you`/`human` aliases,
 /// `--file` & `-` stdin across commands, MCP-aware `Inbox Pointer`), and `ARCH-21` (`task cancel`
 /// revoking grants & freeing Lead slot, `parent_feature_id`, `--to <name> --role <role>`,
-/// `--needs` DAG release, cooldown routing + early clear).
+/// `--needs` DAG release, routing past a resting member to an independent sibling + early clear).
 #[tokio::test]
 async fn phase3_cli_mcp_and_workflow_features_end_to_end() {
     let host = MiniHost::start().await;
     let (client, _) = HostClient::connect(&host.socket, "person").await.unwrap();
 
     // Create project and add Chief (`mcp-idle`), Lead (`cli-idle`), multi-role Worker+Reviewer w1
-    // (`mcp-idle`), and backup w1-backup (`cli-idle`).
+    // (`mcp-idle`), and an independent standard worker w2 (`cli-idle`) sharing w1's role and tier.
     let members = [
         ("chief", MemberRole::Chief, None, "mcp-idle"),
         ("lead1", MemberRole::Lead, None, "cli-idle"),
         ("w1", MemberRole::Worker, Some(Tier::Standard), "mcp-idle"),
     ];
     let slug = start_project(&client, &host.project_dir, "P3", &members).await;
-    let _ = board_call(
-        &client,
-        None,
-        Some(&slug),
-        BoardCall::MemberBackup {
-            of: "w1".to_owned(),
-            name: Some("w1-backup".to_owned()),
-            harness: "cli-idle".to_owned(),
-            model: None,
-            effort: None,
-            read: None,
-            args: Vec::new(),
-        },
-    )
-    .await;
-
     // Start Chief and Lead terminals so they receive live grants and we can verify MCP-aware pointers!
     let _ = board_call(&client, None, Some(&slug), BoardCall::MemberStart { name: "chief".to_owned() }).await;
     let _ = board_call(&client, None, Some(&slug), BoardCall::MemberStart { name: "lead1".to_owned() }).await;
@@ -131,7 +115,7 @@ async fn phase3_cli_mcp_and_workflow_features_end_to_end() {
     std::fs::write(&feature_file, "Full feature spec with \"quotes\" and $vars\nLine 2").unwrap();
     let (code, out, err) = host
         .run_cf4(
-            &["task", "new", "Auth feature", "--file", "feature-brief.txt", "--to", "lead1"],
+            &["task", "new", "Auth feature", "--file", "feature-brief.txt", "--role", "lead"],
             &[("CF4_MEMBER", &chief_grant), ("CF4_ROLE", "chief")],
             "",
         )
@@ -141,21 +125,21 @@ async fn phase3_cli_mcp_and_workflow_features_end_to_end() {
     let _ = host.run_cf4(&["inbox"], &[("CF4_MEMBER", &lead_grant)], "").await;
     let _ = host.run_cf4(&["inbox"], &[("CF4_MEMBER", &lead_grant)], "").await;
 
-    // Passing a mismatched `--role` for w1 is cleanly refused (`A2-12`).
+    // A lead cannot assign a task to w1 by name.
     let (code, _, err) = host
         .run_cf4(
-            &["task", "new", "Wrong role", "--brief", "nope", "--to", "w1", "--role", "reviewer"],
+            &["task", "new", "Wrong role", "--brief", "nope", "--to", "w1"],
             &[("CF4_MEMBER", &lead_grant), ("CF4_ROLE", "lead")],
             "",
         )
         .await;
     assert_ne!(code, 0);
-    assert!(err.contains("does not hold the reviewer role"), "{err}");
+    assert!(err.contains("only the user gives a task to a member"), "{err}");
 
     // Lead creates T-2 assigned to w1 explicitly as `worker` via stdin `--brief -`!
     let (code, out, err) = host
         .run_cf4(
-            &["task", "new", "Review auth", "--brief", "-", "--to", "w1", "--role", "worker"],
+            &["task", "new", "Review auth", "--brief", "-", "--tier", "standard", "--role", "worker"],
             &[("CF4_MEMBER", &lead_grant), ("CF4_ROLE", "lead")],
             "Check every edge case with `backticks`.",
         )
@@ -174,7 +158,7 @@ async fn phase3_cli_mcp_and_workflow_features_end_to_end() {
     //    revokes `w1_t2_grant` and auto-dispatches T-3 to w1!
     let (code, out, err) = host
         .run_cf4(
-            &["task", "new", "Build login", "--brief", "Write login.", "--to", "w1"],
+            &["task", "new", "Build login", "--brief", "Write login.", "--tier", "standard"],
             &[("CF4_MEMBER", &lead_grant), ("CF4_ROLE", "lead")],
             "",
         )
@@ -211,7 +195,7 @@ async fn phase3_cli_mcp_and_workflow_features_end_to_end() {
     // 3. `--needs` DAG holding dependent task T-4 in `lined`, plus missing-dep rejection!
     let (code, out, err) = host
         .run_cf4(
-            &["task", "new", "Deploy login", "--brief", "Ship after T-3.", "--to", "w1", "--needs", "T-3"],
+            &["task", "new", "Deploy login", "--brief", "Ship after T-3.", "--tier", "standard", "--needs", "T-3"],
             &[("CF4_MEMBER", &lead_grant)],
             "",
         )
@@ -256,14 +240,14 @@ async fn phase3_cli_mcp_and_workflow_features_end_to_end() {
 
     // 4. Cancelling feature T-1 frees Lead's feature slot so Chief can assign a new feature, and
     //    cancels its unfinished subtask T-4 with it (freeing the standard worker slot for the
-    //    cooldown routing check below); accepted T-3 stays finished.
+    //    resting-member routing check below); accepted T-3 stays finished.
     let (code, out, err) =
         host.run_cf4(&["task", "cancel", "T-1", "Scope changed"], &[("CF4_MEMBER", &chief_grant)], "").await;
     assert_eq!(code, 0, "stderr: {err}");
     assert_eq!(out, "T-1 is cancelled (along with subtasks: T-4).\n");
     let (code, out, err) = host
         .run_cf4(
-            &["task", "new", "Second feature", "--brief", "New scope", "--to", "lead1"],
+            &["task", "new", "Second feature", "--brief", "New scope", "--role", "lead"],
             &[("CF4_MEMBER", &chief_grant)],
             "",
         )
@@ -293,38 +277,61 @@ async fn phase3_cli_mcp_and_workflow_features_end_to_end() {
     assert_eq!(replies[3]["result"]["isError"], false);
     assert!(replies[3]["result"]["content"][0]["text"].as_str().unwrap().contains("T-5 is cancelled"));
 
-    // 6. Quota cooldown routes a new standard worker task straight to w1-backup when the slot is free;
-    //    once w1-backup's task clears, manual `team start w1` clears cooldown so tasks return to w1!
+    let _ = board_call(
+        &client,
+        None,
+        Some(&slug),
+        BoardCall::MemberAdd {
+            name: "w2".to_owned(),
+            role: MemberRole::Worker,
+            tier: Some(Tier::Standard),
+            harness: "cli-idle".to_owned(),
+            model: None,
+            effort: None,
+            read: None,
+            args: Vec::new(),
+        },
+    )
+    .await;
+
+    // 6. A resting w1 (a timed board pause, not a quota block) is not available: a new standard
+    //    worker task goes straight to its independent sibling w2 (`TEAM-5`). Once w1's pause is over
+    //    and w2's work is gone, tasks go to w1 again, first in the stable order.
     {
         let ledger = Ledger::open_beside_its_host(&host.ledger_path).unwrap();
         let proj = ledger.project_by_slug(&slug).unwrap().unwrap();
         let w1 = ledger.member_by_name(proj.id, "w1").unwrap().unwrap();
-        ledger.member_cooldown_set(w1.id, u64::MAX / 2, "quota exhausted").unwrap();
+        ledger.member_cooldown_set(w1.id, u64::MAX / 2, "repeated harness errors").unwrap();
     }
     let (code, out, err) = host
         .run_cf4(
-            &["task", "new", "During cooldown", "--brief", "Do it.", "--tier", "standard"],
+            &["task", "new", "While w1 rests", "--brief", "Do it.", "--tier", "standard"],
             &[("CF4_MEMBER", &chief_grant)],
             "",
         )
         .await;
     assert_eq!(code, 0, "stderr: {err}");
-    assert!(out.contains("w1-backup"), "expected backup during cooldown, got: {out}");
+    assert!(out.contains("  w2  "), "expected the available sibling while w1 rests, got: {out}");
 
-    // While w1-backup holds T-6, the slot is busy so another standard task lines up rather than launching concurrently!
+    // While w2 holds T-6 and w1 rests, no member of the slot is available: another standard task
+    // lines up rather than launching on a resting member, and no tier is relaxed for it.
     let (code, out_lined, err) = host
         .run_cf4(
-            &["task", "new", "Queued while backup works", "--brief", "Wait.", "--tier", "standard"],
+            &["task", "new", "Queued while w2 works", "--brief", "Wait.", "--tier", "standard"],
             &[("CF4_MEMBER", &chief_grant)],
             "",
         )
         .await;
     assert_eq!(code, 0, "stderr: {err}");
-    assert!(out_lined.contains("in line"), "expected lined while backup holds slot, got: {out_lined}");
+    assert!(out_lined.contains("in line"), "expected lined while no member is available, got: {out_lined}");
 
-    // Clear w1's cooldown, then cancel T-6 and T-7 so the slot is free for a fresh task routed to w1.
-    let (code, _, err) = host.run_cf4(&["team", "start", "w1"], &[], "").await;
-    assert_eq!(code, 0, "stderr: {err}");
+    // End w1's pause, then cancel T-6 and T-7 so the slot is free for a fresh task routed to w1.
+    {
+        let ledger = Ledger::open_beside_its_host(&host.ledger_path).unwrap();
+        let proj = ledger.project_by_slug(&slug).unwrap().unwrap();
+        let w1 = ledger.member_by_name(proj.id, "w1").unwrap().unwrap();
+        ledger.member_cooldown_clear(w1.id).unwrap();
+    }
     let (code, _, err) = host.run_cf4(&["task", "cancel", "T-7", "Cleanup"], &[("CF4_MEMBER", &chief_grant)], "").await;
     assert_eq!(code, 0, "stderr: {err}");
     let (code, _, err) = host.run_cf4(&["task", "cancel", "T-6", "Done"], &[("CF4_MEMBER", &chief_grant)], "").await;
@@ -338,7 +345,7 @@ async fn phase3_cli_mcp_and_workflow_features_end_to_end() {
         )
         .await;
     assert_eq!(code, 0, "stderr: {err}");
-    assert!(out.contains("  w1  ") && !out.contains("w1-backup"), "expected primary after cooldown clear: {out}");
+    assert!(out.contains("  w1  ") && !out.contains("  w2  "), "expected w1 once its pause ended: {out}");
 
     host.stop().await;
 }
@@ -354,7 +361,6 @@ fn started(board: &cf_engine::Board, dir: &str) -> (cf_ledger::Project, cf_ledge
         effort: None,
         read: None,
         args: Vec::new(),
-        backup_of: None,
     };
     let (project, mut members) =
         board.project_start(&cf_engine::Caller::Person, dir, None, &[chief], &["p-c".to_owned()]).unwrap();
@@ -398,11 +404,7 @@ fn a_note_before_the_answer_leaves_the_worker_waiting_for_its_question() {
     let ask = BoardCall::Ask { question: question.body.clone(), task_id: None };
     for text in render(
         ask,
-        BoardReply::Message {
-            message: board.message_view(&question).unwrap(),
-            queued_while_working: false,
-            held_retry: None,
-        },
+        BoardReply::Message { message: board.message_view(&question).unwrap(), queued_while_working: false },
     ) {
         assert!(text.contains(&format!("`{marker}`")), "{text}");
     }
@@ -458,7 +460,6 @@ fn dag_cycle_detection_and_coordinator_attention_work() {
                 kind: cf_engine::RefusalCause::Usage,
                 detail: "quota ran out",
                 said: Some("429 rate limit"),
-                backup_why: None,
             },
         )
         .unwrap());
@@ -512,7 +513,7 @@ async fn coordinator_removal_guard_and_offline_chief_recovery_over_real_host() {
     // Chief assigns feature T-1 to lead1, then stops so feature finishes queue offline.
     let (code, _, err) = host
         .run_cf4(
-            &["task", "new", "Auth", "--brief", "Implement auth", "--to", "lead1"],
+            &["task", "new", "Auth", "--brief", "Implement auth", "--role", "lead"],
             &[("CF4_MEMBER", &chief_grant), ("CF4_ROLE", "chief")],
             "",
         )

@@ -538,10 +538,6 @@ dialog.dialog-wide .project-section { padding: 14px 18px 16px; gap: 12px; }
 }
 .slot-tools { display: flex; flex-wrap: wrap; gap: 5px; margin-top: 4px; }
 .slot-tools .quiet-button, .slot-empty .quiet-button, .slot-fire-confirm .quiet-button, .slot-fire-confirm .danger-button { padding: 3px 9px; font-size: 11px; }
-/* A move names its tasks and its backup: in a narrow card it wraps inside the card, not past it. */
-.slot-tools .quiet-button[data-move] { white-space: normal; text-align: start; overflow-wrap: anywhere; }
-/* A member's own limit on its card, a line each: neutral, and amber only while its task or its
-   seat is on hold. A backup's own stands under the backup's name. */
 .member-cooldown {
   display: grid;
   gap: 1px;

@@ -130,7 +130,7 @@ fn worker_in(
     pane_id: &str,
     launch_dir: &Path,
 ) -> (PaneKey, Arc<std::sync::atomic::AtomicBool>) {
-    let member = member_on(rt, p, name, MemberRole::Worker, harness, None, None);
+    let member = member_on(rt, p, name, MemberRole::Worker, harness, None);
     let key = routed_task_on(rt, p, &member);
     let mut live =
         dummy_live_pane(pane_id, &format!("rg-{name}"), Telling::new(Way::Typed { enter_after_ms: 0 }, 0, 0));

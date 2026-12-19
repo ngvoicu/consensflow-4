@@ -929,7 +929,7 @@ mod tests {
         let mut rt = make_runtime_with(tmp.path(), clock, Vec::new());
         let rt = Arc::get_mut(&mut rt).unwrap();
         let project = project_of(rt, tmp.path(), "p");
-        let member = member_on(rt, &project, "seat", MemberRole::Worker, "stand", None, None).id;
+        let member = member_on(rt, &project, "seat", MemberRole::Worker, "stand", None).id;
         rt.identities = Some(Identities { boot: "test".into(), me: 4, signals: true });
         let live = [identity(1, 1), identity(2, 1), identity(3, 1), identity(4, 1)];
         for (its, terminal, closed) in [

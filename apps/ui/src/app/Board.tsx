@@ -1,3 +1,4 @@
+import { RecoveryActions } from "./RecoveryActions";
 import { Fragment, useEffect, useId, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import type { BoardView } from "../bindings/BoardView";
 import type { BrowserAuthState } from "../bindings/BrowserAuthState";
@@ -11,7 +12,7 @@ import { ask } from "../host/board";
 import type { Bridge } from "../host/bridge";
 import type { Link, LinkState } from "../host/link";
 import { displaySafePath } from "./browser";
-import { Cooldowns, LimitLines, TryAgain, Words } from "./Cooldowns";
+import { LimitLines, TryAgain, Words } from "./Cooldowns";
 import { useHiddenNotices } from "./hiddenNotices";
 import { useCardsNow, useStopStart } from "./hooks";
 import {
@@ -26,7 +27,7 @@ import { PROJECT_ACTS, type ProjectAct, type ProjectActs, useProjectActs } from 
 import { effectiveRole, outlivesTasks } from "./roles";
 import {
   asTerminal, boardLinkLabels, cardNeeds, columnOf, COLUMNS, heldBesideLink, heldOnResume, inHand, limitPlain, limitWords, linkNeedsAttention,
-  memberLine, memberNow, movingWords, restartPending, restingCardWords, runsNow, satisfiesNeed, shortfall, stateWords, taskAge, taskRefusalWords,
+  memberLine, memberNow, restartPending, restingCardWords, runsNow, satisfiesNeed, shortfall, stateWords, taskAge, taskRefusalWords,
   taskTerminals, taskTerminalSlots, type TerminalSlot, terminalTitle, unsaid,
 } from "./words";
 import { HIRED_AS_ADVISOR_TIP, hiredAs, roleName } from "./projectForms";
@@ -46,7 +47,8 @@ export interface BoardActions {
   approvals?: ApprovalReviews | undefined;
   /** The acts on projects that the window runs, shared with the cards on its left. The board's own where it is drawn alone. */
   projectActs?: ProjectActs | undefined;
-  canRetryQuota?: boolean;
+  blockedOnly?: boolean;
+  onTeamSettings?: (member: string) => void;
   logins?: LoginRequests | undefined;
 }
 
@@ -727,7 +729,7 @@ function LimitMarks({ limits }: { limits: Array<{ name: string; words: NonNullab
   const others = limits.filter(({ words }) => !words.onHold);
   return (
     <>
-      {mark(holds, "hold", `${holds.length} on hold`)}
+      {mark(holds, "hold", `Blocked ${holds.length}`)}
       {mark(others, "limit", `${others.length} ${others.length === 1 ? "limit" : "limits"}`)}
     </>
   );
@@ -814,7 +816,7 @@ function RetryQuota({ bridge, slug, actions }: { bridge: Bridge; slug: string; a
   return (
     <div className="quota-retry">
       <button className="quiet-button" type="button" disabled={busy} onClick={() => void retry()}>
-        {busy ? "Requesting retries…" : "Try all quota holds again"}
+        {busy ? "Requesting retries…" : "Retry all"}
       </button>
       {problem ? <span role="alert">{problem}</span> : null}
     </div>
@@ -824,7 +826,11 @@ function RetryQuota({ bridge, slug, actions }: { bridge: Bridge; slug: string; a
 function Kanban({ bridge, board, actions }: { bridge: Bridge; board: BoardView; actions: BoardActions }) {
   const byId = useMemo(() => new Map(board.tasks.map((task) => [task.id, task])), [board.tasks]);
   const lanes = lanesOf(board);
-  const groups = laneGroupsOf(lanes.workers, lanes.queues);
+  const only = actions.blockedOnly;
+  const groups = only
+    ? laneGroupsOf(lanes.workers.filter(({ member }) => member.availability.state === "blocked"), [])
+    : laneGroupsOf(lanes.workers, lanes.queues);
+  const counsels = board.members.filter((member) => member.role === "counsel" && member.availability.state === "blocked");
   const roleKeys = groups.map((group) => group.role);
   // Folded role groups kept per project in this browser. Open at first so work stays in view;
   // each role band folds independently and shows live state marks when folded (CF3 style).
@@ -848,10 +854,8 @@ function Kanban({ bridge, board, actions }: { bridge: Bridge; board: BoardView; 
   };
   return (
     <>
-      <Cooldowns board={board} nowMs={nowMs} announce />
-      {actions.canRetryQuota && !board.project.paused && !board.project.archived && board.members.some(({ limit, stopped }) =>
-        !stopped && (limit?.kind === "usage" || limit?.kind === "credit") && limit.coverage?.state === "held" &&
-        limit.coverage.why.reason !== "moveNotCommitted"
+      {!board.project.paused && !board.project.archived && board.members.some(({ availability }) =>
+        availability.state === "blocked" && !availability.retrying && availability.actions?.includes("tryAgain")
       ) ? <RetryQuota key={board.project.slug} bridge={bridge} slug={board.project.slug} actions={actions} /> : null}
       <table className="kanban">
         <thead>
@@ -862,7 +866,7 @@ function Kanban({ bridge, board, actions }: { bridge: Bridge; board: BoardView; 
             {COLUMNS.map((column) => (
               <th key={column.state} scope="col" data-state={column.state}>
                 {column.title}
-                {column.state === "finished" && finished.length > 0 ? (
+                {!only && column.state === "finished" && finished.length > 0 ? (
                   <IconButton
                     className="delete-finished"
                     paths={ICONS.remove}
@@ -875,15 +879,27 @@ function Kanban({ bridge, board, actions }: { bridge: Bridge; board: BoardView; 
             ))}
           </tr>
         </thead>
-      {lanes.chief ? (
+      {lanes.chief && (!only || lanes.chief.member.availability.state === "blocked") ? (
         <tbody>
-          <ChiefRow lane={lanes.chief} cards={cards} actions={actions} />
+          <ChiefRow bridge={bridge} board={board} lane={lanes.chief} cards={cards} actions={actions} />
         </tbody>
       ) : null}
+      {counsels.map((member) => (
+        <tbody key={member.name}>
+          <tr data-member={member.name} data-role="counsel">
+            <th className="row-head" scope="row">
+              <span className="row-name">@{member.name}</span>
+              <span className="row-status" data-state="cooldown">{memberNow(member, nowMs).text}</span>
+              <RecoveryActions {...{ member, board, bridge, actions }} />
+            </th>
+            <td colSpan={COLUMNS.length} />
+          </tr>
+        </tbody>
+      ))}
       {groups.map((group) => {
-        const isFolded = folded.has(group.role);
+        const isFolded = !only && folded.has(group.role);
         const marks = isFolded ? groupMarks(board, group.lanes) : [];
-        // A folded band keeps a count of its members' limits. Their words are in the list above the table.
+        // A folded band keeps a count of its members' limits. Their names are in the count's tooltip.
         const limits = isFolded ? group.lanes.flatMap(({ member }) => {
           const words = limitWords(member, nowMs);
           return words ? [{ name: member.name, words }] : [];
@@ -894,7 +910,7 @@ function Kanban({ bridge, board, actions }: { bridge: Bridge; board: BoardView; 
             <tr className="group-head">
               <th colSpan={COLUMNS.length + 1} scope="rowgroup">
                 <div className="group-line">
-                  <button type="button" className="fold-group" aria-expanded={!isFolded} onClick={() => toggleGroup(group.role)}>
+                  <button type="button" className="fold-group" disabled={only} aria-expanded={!isFolded} onClick={() => toggleGroup(group.role)}>
                     <Icon paths={ICONS.fold} />
                     <span className="group-name">{group.label}</span>
                     <span className="group-count">
@@ -1054,7 +1070,7 @@ function DeleteFinishedDialog({
 }
 
 /** Permanent top Chief lane: the Chief's state, and the tasks that are on no other member's row. */
-function ChiefRow({ lane, cards, actions }: { lane: ChiefLane; cards: CardData; actions: BoardActions }) {
+function ChiefRow({ bridge, board, lane, cards, actions }: { bridge: Bridge; board: BoardView; lane: ChiefLane; cards: CardData; actions: BoardActions }) {
   const now = memberNow(lane.member, cards.nowMs);
   const limit = limitWords(lane.member, cards.nowMs);
   return (
@@ -1066,7 +1082,10 @@ function ChiefRow({ lane, cards, actions }: { lane: ChiefLane; cards: CardData; 
         </div>
         <span className="row-meta">Unassigned tasks</span>
         <BoardLinks links={now.links} />
-        {limit ? <LimitLines words={limit} className="row-limit" /> : null}
+        {limit?.kind === "rate" ? <LimitLines words={limit} className="row-limit" /> : lane.member.availability.state !== "available" ? (
+          <span className="row-status" data-state={now.lamp}>{now.text}</span>
+        ) : null}
+        <RecoveryActions member={lane.member} {...{ board, bridge, actions }} />
         {now.links ? <MemberHeld member={lane.member} /> : null}
         <MemberNote member={lane.member} />
       </th>
@@ -1119,35 +1138,29 @@ function WorkerRow({
   const now = memberNow(member, cards.nowMs);
   const terminals = rowTerminals(member);
   // The oldest task still owns the summary after its pane goes away. A sibling can still have a screen.
-  const missingSummary = !member.running && member.paneId === null && (member.off ?? "ended") === "ended" &&
+  const missingSummary = member.availability.state === "available" && !member.running && member.paneId === null && (member.off ?? "ended") === "ended" &&
     terminals.some((one) => one.paneId !== null);
   const summaryLinks = now.links?.filter((link) => !terminals.some((one) => one.task === link.task));
   const heldBelow = terminals.some((one) => one.paneId === member.paneId && one.held === member.held);
   const limit = limitWords(member, cards.nowMs);
-  // A move its terminal waits to make, where no list of terminals below says it.
-  const moving = terminals.length === 0 ? member.terminals.flatMap((one) => movingWords(one) ?? []) : [];
   const { problem, busy, stopOrStart } = useStopStart(bridge, board.project.slug, member.name, actions.onChanged);
   const isShown = actions.shown.includes(member.name);
-  const isBackup = member.backupOf !== null;
-  const isLeadBackup = member.role === "lead" && isBackup;
-  const standing = outlivesTasks(member.role) && !isBackup;
+  const standing = outlivesTasks(member.role);
   // Both Start and Try again ask the host to start the whole member.
-  const canRequestStart = !board.project.paused && !restartPending(member) && member.off !== "starting";
+  const canRequestStart = member.availability.state !== "blocked" && member.availability.state !== "stopping" && !board.project.paused && !restartPending(member) && member.off !== "starting";
   const startable =
     canRequestStart &&
     !member.running &&
-    !isLeadBackup &&
     (member.stopped || member.off === "ended" || (standing && member.off === "ready") || heldBesideLink(member) !== null);
   // From the host's facts: a held task, a refused seat, a live rate error, or the board's own
   // pause. After the person's Stop, Start is the one button.
-  const retry = canRequestStart && !member.stopped && !isLeadBackup ? (limit?.retry ?? null) : null;
+  const retry = canRequestStart && !member.stopped ? (limit?.retry ?? null) : null;
   const label = roleName(member.role);
   return (
     <tr
       data-shade={lane.shade}
       data-role={effectiveRole(member.role)}
       data-member={member.name}
-      data-backup={isBackup ? "true" : undefined}
     >
       <th className="row-head" scope="row">
         <div className="row-title">
@@ -1161,7 +1174,7 @@ function WorkerRow({
         </div>
         {/* The role it works as. What it was hired as, where that differs, is a tip: Project settings shows it. */}
         <span className="row-meta" title={hiredAs(member) ? HIRED_AS_ADVISOR_TIP : undefined}>
-          {isBackup ? `backup of @${member.backupOf}` : member.tier ? `${member.tier} ${label}` : label} · {memberLine(member)}
+          {member.tier ? `${member.tier} ${label}` : label} · {memberLine(member)}
         </span>
         {runsNow(member) ? <span className="row-runs">{runsNow(member)}</span> : null}
         {missingSummary ? null : (
@@ -1170,18 +1183,14 @@ function WorkerRow({
           </span>
         )}
         <BoardLinks links={summaryLinks} />
-        {limit ? <LimitLines words={limit} className="row-limit" /> : null}
-        {moving.map((words) => (
-          <span key={words} className="row-status" data-moving="true">
-            {words}
-          </span>
-        ))}
+        {limit?.kind === "rate" ? <LimitLines words={limit} className="row-limit" /> : null}
+        <RecoveryActions {...{ member, board, bridge, actions }} />
         {heldBelow ? null : <MemberHeld member={member} />}
         <MemberNote member={member} />
         <MemberTerminals member={member} terminals={terminals} onShow={(task) => actions.onShowTerminal(member.name, task)} />
         {unsaid(problem, member) ? <span className="row-refused">{unsaid(problem, member)}</span> : null}
         <div className="row-tools">
-          {isLeadBackup ? null : isShown ? (
+          {isShown ? (
             <IconButton paths={ICONS.hide} tip="Hide terminal" label={`Hide @${member.name}'s terminal`} onClick={() => actions.onHideTerminal(member.name)} />
           ) : (
             <IconButton paths={ICONS.show} tip="Show terminal" label={`Show @${member.name}'s terminal`} onClick={() => actions.onShowTerminal(member.name)} />
@@ -1225,7 +1234,6 @@ export function MemberTerminals({ member, terminals = rowTerminals(member), onSh
         const task = terminal.task ?? "";
         const shown = asTerminal(member, terminal);
         const now = memberNow(shown);
-        const moving = movingWords(terminal);
         return (
           <li key={task}>
             <button type="button" className="row-terminal" title={`Show ${task}'s terminal${shown.paneId ? "" : " status"}`} onClick={() => onShow(task)}>
@@ -1234,11 +1242,6 @@ export function MemberTerminals({ member, terminals = rowTerminals(member), onSh
               <span className="row-terminal-now">{now.text}</span>
             </button>
             <BoardLinks links={now.links} />
-            {moving ? (
-              <span className="row-status" data-moving="true">
-                {moving}
-              </span>
-            ) : null}
             <MemberHeld member={shown} whole={member} />
           </li>
         );

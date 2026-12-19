@@ -62,14 +62,12 @@ pub struct RecentTerminal<'a> {
     pub unanswered: bool,
 }
 
-/// Context handed to a Chief, lead, or Counsel on its fresh session after a switch or failover.
+/// Context handed to a Chief, lead, or Counsel on its fresh session after the user's Switch.
 pub struct Handover<'a> {
     pub role: MemberRole,
     pub name: &'a str,
     pub from: &'a str,
     pub to: &'a str,
-    /// Short clause describing a backup switch or failover; `None` for a plain switch by the user.
-    pub cause: Option<&'a str>,
     pub cut: Option<CutTurn<'a>>,
     pub last_words: Option<BoardWords<'a>>,
     pub recent_terminal: Option<RecentTerminal<'a>>,
@@ -82,18 +80,18 @@ pub struct Handover<'a> {
     pub outgoing_transcript_missing: bool,
 }
 
-/// First message of a Chief's, lead's, or Counsel's new session after a switch or backup exchange.
+/// First message of a Chief's, lead's, or Counsel's new session after the user's Switch.
 pub fn handover_body(h: &Handover<'_>) -> String {
     let (who, whose, earlier) = match h.role {
         MemberRole::Chief => ("the Chief".to_owned(), "this project's Chief".to_owned(), "the earlier Chief"),
         MemberRole::Counsel => (format!("Counsel @{}", h.name), format!("Counsel @{}", h.name), "the earlier Counsel"),
         _ => (format!("lead @{}", h.name), format!("lead @{}", h.name), "the earlier lead"),
     };
-    let action = match h.cause {
-        Some(why) => format!("{} was {why}, moving from {} to {}.", capitalised(&whose), h.from, h.to),
+    let action = if h.from == h.to {
         // A Switch onto what it runs on now: a new session on the same runs.
-        None if h.from == h.to => format!("The user started a new session for {whose} on {}.", h.to),
-        None => format!("The user switched {whose} from {} to you, {}.", h.from, h.to),
+        format!("The user started a new session for {whose} on {}.", h.to)
+    } else {
+        format!("The user switched {whose} from {} to you, {}.", h.from, h.to)
     };
     let mut out = format!(
         "You are {who} now. {action} You take over the same board, team, and work; your role instructions are loaded as usual.\n\n\

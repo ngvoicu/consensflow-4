@@ -207,11 +207,6 @@ impl BoardRuntime {
         for (member_id, _) in self.board.ledger().switches().unwrap_or_default() {
             pending_rest_keys.insert(PaneKey::own(member_id));
         }
-        for handoff in self.board.ledger().manual_moves_unsettled().unwrap_or_default() {
-            if handoff.after_turn && !handoff.blocked {
-                pending_rest_keys.insert(PaneKey { member: handoff.from_member, task: Some(handoff.task_id) });
-            }
-        }
         {
             let slots = self.slots();
             for (key, slot) in slots.iter() {
@@ -229,8 +224,7 @@ impl BoardRuntime {
                 }
                 let held = may_step(live) == MayStep::Hold;
                 // Nothing is told to one that is held, but one whose link is lost may be started
-                // again, and one waiting to come to rest (a pending switch, in-place change, or
-                // after-turn backup move) still needs its rest-transition deadlines (`SW-02`).
+                // again. Pending switches and in-place changes need rest-transition deadlines.
                 let may_restart = live.link.as_ref().is_some_and(|link| matches!(link.state, LinkState::Lost(_)))
                     && slot.link_incident.is_some_and(|incident| !incident.relaunched);
                 let wants_rest = slot.change_at_rest || may_restart || pending_rest_keys.contains(key);
@@ -282,11 +276,16 @@ impl BoardRuntime {
         }
         // Kept by the board's wall clock too. Each pass finds it anew ([`Self::lost_links_due`],
         // [`Self::step_at`]), so one in the past never wakes a pass again and again. One that
-        // ended since the pass that found it wakes one at once. No quota refusal sets a time
-        // here: nothing restarts refused work by a clock (`QM-11`).
+        // ended since the pass that found it wakes one at once.
         if let Some(until_ms) = link_rest_until {
             let wait_ms = until_ms.saturating_sub(self.wall_now());
             consider(Instant::now() + Duration::from_millis(wait_ms));
+        }
+        if let Some(at) = self.next_retry_at() {
+            if let Some(deadline) = pass_instant.checked_add(Duration::from_millis(at.saturating_sub(self.board.now())))
+            {
+                consider(deadline);
+            }
         }
         earliest
     }
@@ -462,198 +461,6 @@ impl BoardRuntime {
         self.stop_guard_end(taken.key, &taken.pane_id, taken.run_gen, gone);
     }
 
-    pub(super) fn fresh_for_seat(&self, key: PaneKey) -> bool {
-        let through = self.slots().get(&key).and_then(|s| s.refused_through);
-        through.is_none_or(|last| self.newest_for_retry(key).ok().flatten().is_some_and(|n| n > last))
-    }
-
-    /// The newest message waiting in `key`'s terminal, as a retry is measured: a seat's all, a
-    /// task's its own.
-    pub(super) fn newest_for_retry(&self, key: PaneKey) -> Result<Option<i64>, BoardError> {
-        match key.task {
-            None => Ok(self.board.ledger().newest_unread(key.member)?),
-            Some(_) => self.board.newest_unread(key.member, key.task),
-        }
-    }
-
-    /// The caller holds the turn. A new message may retry a standing seat
-    /// without ending its incident, or a worker's task in its live rate error
-    /// (`QM-06`): that terminal, `only`. The person's Start takes the first of the
-    /// member's that waits for one. Never consume a backlog as a new request.
-    pub(super) fn take_seat_retry(
-        &self,
-        member: &Member,
-        only: Option<PaneKey>,
-    ) -> Result<Option<cf_ledger::StopRun>, BoardError> {
-        let ledger = self.board.ledger();
-        let keys = only.map_or_else(|| self.keys_of(member), |key| vec![key]);
-        let (key, pane) = {
-            let slots = self.slots();
-            let found = keys.into_iter().find_map(|key| {
-                let slot = slots.get(&key).filter(|s| s.refused_through.is_some())?;
-                Some((key, slot.live.as_ref()?))
-            });
-            let Some((key, live)) = found else { return Ok(None) };
-            if live.telling.in_turn() || live.command_running() || live.refusal_check || live.error_check {
-                return Err(refused("the terminal is busy"));
-            }
-            (key, live.pane_id.clone())
-        };
-        let gate = self.input_owner.gate(&pane);
-        let _held = gate.try_lock().map_err(|_| refused("the terminal is receiving input"))?;
-        if member.left
-            || member.stopped
-            || self.is_paused(member.project_id)
-            || self.closing.load(std::sync::atomic::Ordering::SeqCst)
-            || ledger.switch_of(member.id)?.is_some()
-        {
-            return Err(refused("its terminal cannot be retried now"));
-        }
-        let newest = self.newest_for_retry(key)?.unwrap_or(0);
-        let (run, _) = self.detach_protected(key, &pane, |run| Ok(ledger.protect_stop(run)?))?;
-        self.slots().entry(key).or_default().refused_through = Some(newest);
-        Ok(Some(run))
-    }
-
-    /// The retry's run, ended off the turn, looked at with the turn again. Only its own confirmed
-    /// end, with the retry still eligible, lets it start ([`Self::start_retried`]). It keeps
-    /// waiting for a newer message (`refused_through`) until a start succeeds, so that nothing
-    /// tries it again by itself. Errors name the task of a task's terminal.
-    pub(super) fn finish_seat_retry(
-        &self,
-        member: &Member,
-        run: &cf_ledger::StopRun,
-        gone: bool,
-    ) -> Result<(), BoardError> {
-        let key = PaneKey { member: run.member_id, task: run.task_id };
-        let named = |why: &str| match key.task {
-            Some(task) => refused(format!("{}'s terminal: {why}", cf_proto::board::task_label(task))),
-            None => refused(why),
-        };
-        self.stop_guard_end(key, &run.pane_id, run.run_gen, gone);
-        if !gone || self.start_blocked(key).is_some() {
-            self.slots().entry(key).or_default().start_error = Some(lifecycle::STOP_NOT_CONFIRMED.into());
-            return Err(named(lifecycle::STOP_NOT_CONFIRMED));
-        }
-        // Its run in that error is over.
-        self.slots().entry(key).or_default().rate_limited = false;
-        let ledger = self.board.ledger();
-        if self.is_paused(member.project_id)
-            || self.closing.load(std::sync::atomic::Ordering::SeqCst)
-            || ledger.member(member.id)?.as_ref() != Some(member)
-            || ledger.switch_of(member.id)?.is_some()
-            || !ledger.latest_stop(member.id, key.task)?.is_some_and(|p| p.run == *run && p.proven_at_ms.is_some())
-            || self.slots().get(&key).is_none_or(|s| s.live.is_some() || s.refused_through.is_none())
-        {
-            return Err(named("its retry was superseded"));
-        }
-        Ok(())
-    }
-
-    /// After a retry's confirmed stop and its recheck ([`Self::finish_seat_retry`]): `key`'s
-    /// terminal started once, as any start, with a fresh grant. A worker's task begins its new
-    /// round ([`cf_engine::Board::started_again`]) only with a start that succeeded; one that
-    /// fails changes nothing more and is not tried again by itself. Says why it did not come up.
-    pub(super) fn start_retried(
-        self: &Arc<Self>,
-        member: &Member,
-        key: PaneKey,
-        pre_conv: lifecycle::ConvCheck,
-    ) -> Option<String> {
-        self.start_pane_with(member, key, None, pre_conv);
-        let failed = self
-            .slots()
-            .get(&key)
-            .filter(|slot| slot.live.is_none())
-            .map(|slot| slot.start_error.clone().unwrap_or_else(|| "terminal failed to start".to_owned()));
-        if failed.is_none() {
-            let notified = if member.standing() {
-                self.board.wake_retried_seat(member)
-            } else {
-                self.board.started_again(member.id, key.task)
-            };
-            warn_err("started_again", notified);
-        }
-        failed
-    }
-
-    /// Only a new arrival authorizes the retry. It is started once, here, after its run's
-    /// confirmed end and a recheck, including a Stop or Close.
-    pub(super) fn waiting_seat(self: &Arc<Self>, key: PaneKey) -> bool {
-        if self.slots().get(&key).is_none_or(|s| s.refused_through.is_none()) {
-            return false;
-        }
-        if !self.fresh_for_seat(key) {
-            return true;
-        }
-        let Ok(_turn) = self.turn.try_lock() else {
-            self.turn_contended.store(true, std::sync::atomic::Ordering::Release);
-            return true;
-        };
-        let Ok(Some(member)) = self.board.ledger().member(key.member) else { return true };
-        if !self.fresh_for_seat(key) || self.start_blocked(key).is_some() {
-            return true;
-        }
-        self.schedule_seat_retry(&member, key).unwrap_or(true)
-    }
-
-    /// A fresh message and the project action share the same one-shot
-    /// teardown. Pin the Lead's feature before the board turn is released.
-    pub(super) fn schedule_seat_retry(self: &Arc<Self>, member: &Member, key: PaneKey) -> Result<bool, BoardError> {
-        let feature =
-            if member.role == MemberRole::Lead { self.board.held_task(member)?.map(|task| task.id) } else { None };
-        let Some(run) = self.take_seat_retry(member, Some(key))? else { return Ok(false) };
-        let me = Arc::clone(self);
-        let member = member.clone();
-        self.rt.spawn_blocking(move || me.retry_taken_seat(&member, key, &run, feature));
-        Ok(true)
-    }
-
-    /// Off the turn, holding nothing: the run a retry took
-    /// ([`Self::take_seat_retry`]) ended, that run alone, and the retry finished with the turn
-    /// again ([`Self::finish_seat_retry`]).
-    pub(super) fn retry_taken_seat(
-        self: &Arc<Self>,
-        member: &Member,
-        key: PaneKey,
-        run: &cf_ledger::StopRun,
-        feature: Option<i64>,
-    ) {
-        let gone = self.end_protected_run(run);
-        let pre_conv = lifecycle::ConvCheck::from(gone.then(|| self.check_conversation_off_turn(key)).flatten());
-        let _turn = self.turn.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        let failed = match self.finish_seat_retry(member, run, gone) {
-            Err(why) => Some(why.to_string()),
-            Ok(())
-                if member.role == MemberRole::Lead
-                    && (!self.seat_work_current(member).unwrap_or(false)
-                        || !self.board.held_task(member).is_ok_and(|task| task.map(|t| t.id) == feature)) =>
-            {
-                Some("its feature changed during retry".into())
-            }
-            Ok(()) => {
-                // Explicit quota retry on a fresh message after a confirmed stop (`SPEC.md`
-                // Decisions #2): clear any standing reminder row so the restarted Codex terminal
-                // can be told cleanly.
-                let cleared = self.board.ledger().reminder_clear(key.member, key.task);
-                let cleared_ok = cleared.is_ok();
-                warn_err("reminder_clear_retry_taken_seat", cleared);
-                if cleared_ok {
-                    if let Some(live) = self.slots().get_mut(&key).and_then(|slot| slot.live.as_mut()) {
-                        live.telling.reminder_unresolved(false);
-                    }
-                }
-                self.start_retried(member, key, pre_conv)
-            }
-        };
-        if let Some(why) = failed {
-            // The message keeps its receipt and its place; its terminal shows why.
-            tracing::warn!(member_id = key.member, task_id = key.task, %why, "terminal retry failed");
-        }
-        self.announce(key.member);
-        self.wake.notify_one();
-    }
-
     /// The terminals left in their error that the person's Try again asked for, to be started
     /// again on their conversations now ([`Self::recover_after_quota_rest`]): each with something
     /// to read, or holding a task under way (a worker cut off in the middle of its turn, which is
@@ -689,7 +496,7 @@ impl BoardRuntime {
             let Ok(Some(member)) = self.board.ledger().member(key.member) else {
                 continue;
             };
-            if member.left || member.stopped || self.is_paused(member.project_id) {
+            if member.left || member.stopped || self.is_paused(member.project_id) || self.task_awaits_recovery(key) {
                 continue;
             }
             match self.board.active_cooldown(member.id) {
@@ -818,15 +625,11 @@ impl BoardRuntime {
         true
     }
 
-    /// The person's Try again (`MemberStart`) for `member`, its own hold just cleared: a terminal
-    /// of its left in its error, which is never started again by itself, is started again by the
-    /// next pass ([`Self::quota_recoveries_due`]), once. Its own terminals only: no sibling's
-    /// (`QM-11`). Not one that waits for its own retry (`refused_through`): a refused seat, or a
-    /// worker in its rate error, is retried only by its own Start or a new message
-    /// ([`Self::take_seat_retry`]).
+    /// MemberStart can restart a terminal left in a transient error. A durable block
+    /// requires its own explicit claim and never reaches this path.
     pub(super) fn quota_recovery_now(&self, member: i64) {
         let mut slots = self.slots();
-        let due = slots.iter_mut().filter(|(key, slot)| key.member == member && slot.refused_through.is_none());
+        let due = slots.iter_mut().filter(|(key, _)| key.member == member);
         for (key, slot) in due {
             if let Some(live) = slot.live.as_mut().filter(|live| live.telling.state() == Some(ProgramState::Error)) {
                 tracing::debug!(member_id = key.member, task_id = key.task, "quota recovery due now");
@@ -964,12 +767,23 @@ impl BoardRuntime {
     }
 
     pub(super) fn check_newest(&self, key: PaneKey, after_lookup: impl FnOnce()) {
+        // A rate error can prevent a checked link from ever reaching Ready.
+        // A new note can request a protected restart, never a write to that link.
+        let rate_error = |slot: &TerminalSlot| {
+            slot.rate_limited
+                && slot
+                    .live
+                    .as_ref()
+                    .is_some_and(|live| !live.error_check && live.telling.state() == Some(ProgramState::Error))
+        };
+        let waiting = |slot: &TerminalSlot| {
+            !rate_error(slot) && slot.live.as_ref().is_some_and(|live| may_step(live) != MayStep::Ordinary)
+        };
         let newest = self.newest_unread(key);
         let run = {
             let mut slots = self.slots();
             let slot = slots.entry(key).or_default();
-            if newest <= slot.newest_seen || slot.live.as_ref().is_some_and(|live| may_step(live) != MayStep::Ordinary)
-            {
+            if newest <= slot.newest_seen || waiting(slot) {
                 return;
             }
             slot.live.as_ref().map(|live| (live.pane_id.clone(), live.run_gen()))
@@ -989,7 +803,7 @@ impl BoardRuntime {
         if let Some(slot) = self.slots().get_mut(&key) {
             if newest <= slot.newest_seen
                 || slot.live.as_ref().map(|live| (live.pane_id.clone(), live.run_gen())) != run
-                || slot.live.as_ref().is_some_and(|live| may_step(live) != MayStep::Ordinary)
+                || waiting(slot)
             {
                 return;
             }
@@ -997,8 +811,14 @@ impl BoardRuntime {
             if !from_who_leads_it {
                 return;
             }
+            let retry = rate_error(slot);
             if let Some(live) = slot.live.as_mut() {
-                live.telling.more_arrived();
+                if retry {
+                    live.quota_recover_now = true;
+                    self.wake.notify_one();
+                } else {
+                    live.telling.more_arrived();
+                }
             }
             if slot.told_kind == Some(GaveUp::NotRead) {
                 slot.told_unread = false;
@@ -1009,6 +829,7 @@ impl BoardRuntime {
     /// One pass: every terminal that has something unread is started, told, or left as it
     /// is. What to do is the telling's to say; this only does it.
     pub(super) fn deliver(self: &Arc<Self>) {
+        self.run_due_retries();
         self.write_down_those_in_a_turn();
         let now = self.uptime_ms();
         self.links_due(now);
@@ -1069,9 +890,6 @@ impl BoardRuntime {
         for (member_id, _) in self.board.ledger().switches().unwrap_or_default() {
             self.switch_when_at_rest(member_id);
         }
-        // A manual worker backup move (`cf4 team use-backup` without `--now`) waiting for its
-        // terminal's turn, as the ledger keeps it: before any ordinary start of this pass.
-        self.after_turn_moves();
         // A Chief or a lead changed within its harness, once its terminal is at rest; and one
         // whose terminal that change ended, once that end is looked at.
         let changed: Vec<i64> = self
@@ -1093,11 +911,7 @@ impl BoardRuntime {
                 continue;
             };
             for key in self.keys_of(&member) {
-                if recovering.contains(&key)
-                    || self.next_unread(key).is_none()
-                    || self.task_awaits_recovery(key)
-                    || self.waiting_seat(key)
-                {
+                if recovering.contains(&key) || self.next_unread(key).is_none() || self.task_awaits_recovery(key) {
                     continue;
                 }
                 let has_pane = self.slots().get(&key).is_some_and(|slot| slot.live.is_some());
@@ -1117,9 +931,7 @@ impl BoardRuntime {
     /// came of it, or the terminal could not be started. Reasons that wait on the person, on
     /// work under way or on a moment passing are not this.
     pub(super) fn tell_of_what_did_not_arrive(&self, key: PaneKey) {
-        if self.task_awaits_recovery(key)
-            || self.slots().get(&key).is_some_and(|s| s.refused_through.is_some() || s.exchange.is_some())
-        {
+        if self.task_awaits_recovery(key) {
             return;
         }
         let newest = self.next_unread(key);
@@ -1156,8 +968,6 @@ impl BoardRuntime {
                     .held(self.uptime_ms().as_u64(), newest)
                     .and_then(|hold| Some((hold.reason().to_owned(), hold.gave_up()?))),
                 None if stopped => Some((String::new(), GaveUp::Stopped)),
-                // Its task is on its way to the backup, whose giver is told of that instead.
-                None if slot.moving => None,
                 None if slot.failed_starts >= START_TRIES => {
                     slot.start_error.clone().map(|why| (why, GaveUp::NotStarted))
                 }
@@ -1302,11 +1112,7 @@ impl BoardRuntime {
             let Some(live) = slots.get(&key).and_then(|slot| slot.live.as_ref()) else {
                 return;
             };
-            if slots.get(&key).is_some_and(|s| s.refused_through.is_some())
-                || live.command_running()
-                || live.refusal_check
-                || live.error_check
-            {
+            if live.command_running() || live.refusal_check || live.error_check {
                 return;
             }
             // Avoid even the contention timer for held runs. A stale line still
@@ -1349,6 +1155,9 @@ impl BoardRuntime {
             .as_ref()
             .filter(|_| first_candidate)
             .map(|(generation, role, grant)| self.first_launch(key, &pane_id, grant, *generation, *role));
+        if self.task_awaits_recovery(key) {
+            return;
+        }
         let sibling = self.sibling_owns_turn(key).unwrap_or(true);
         let newest = if sibling { None } else { self.next_unread(key) };
         let reminder_standing = match self.board.ledger().reminder_of(key.member, key.task) {
@@ -1363,8 +1172,7 @@ impl BoardRuntime {
             let mut slots = self.slots();
             let Some(slot) = slots.get_mut(&key) else { return };
             let Some(live) = slot.live.as_mut().filter(|live| live.pane_id == pane_id) else { return };
-            if slot.refused_through.is_some()
-                || live.run_gen() != run.as_ref().map(|(generation, ..)| *generation)
+            if live.run_gen() != run.as_ref().map(|(generation, ..)| *generation)
                 || run.as_ref().is_some_and(|(_, role, grant)| {
                     live.grant != *grant || live.link.as_ref().is_none_or(|link| link.role != *role)
                 })
@@ -1397,8 +1205,6 @@ impl BoardRuntime {
                     };
                     if self.closing.load(std::sync::atomic::Ordering::SeqCst)
                         || slot.stop_guard.is_some()
-                        || slot.moving
-                        || slot.move_to_backup_at_rest.is_some()
                         || slot.start_as_new
                         || slot.change_at_rest
                         || sibling
@@ -1562,9 +1368,6 @@ impl BoardRuntime {
             let committed = {
                 let mut slots = self.slots();
                 let valid = slots.get_mut(&key).and_then(|slot| {
-                    if slot.refused_through.is_some() {
-                        return None;
-                    }
                     let live = slot.live.as_mut().filter(|live| live.pane_id == pane_id)?;
                     if live.run_gen() != pending.run_gen
                         || run.as_ref().is_some_and(|(_, role, grant)| {
@@ -1586,8 +1389,6 @@ impl BoardRuntime {
                         if step_gate != MayStep::FirstOnly
                             || self.closing.load(std::sync::atomic::Ordering::SeqCst)
                             || slot.stop_guard.is_some()
-                            || slot.moving
-                            || slot.move_to_backup_at_rest.is_some()
                             || slot.start_as_new
                             || slot.change_at_rest
                             || !live.first_eligible(now, pending.upto)

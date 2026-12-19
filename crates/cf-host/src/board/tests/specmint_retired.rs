@@ -56,8 +56,8 @@ fn legacy_store_opened_again(dir: &Path, harness: &str, open: impl Fn() -> Arc<d
     rt.board.ledger().app_specs_set(&app).unwrap();
     let p = project_of(&rt, dir, "p");
     rt.board.ledger().project_specs_set(p.id, Some(true), Some(FOLDER), Some(SpecVariant::CoreHtml)).unwrap();
-    member_on(&rt, &p, "chief", MemberRole::Chief, harness, None, None);
-    member_on(&rt, &p, "lead1", MemberRole::Lead, harness, None, None);
+    member_on(&rt, &p, "chief", MemberRole::Chief, harness, None);
+    member_on(&rt, &p, "lead1", MemberRole::Lead, harness, None);
     drop(rt);
     disk_runtime_with(dir, 10_000, open())
 }
@@ -92,6 +92,7 @@ async fn no_harness_launch_is_given_specmint_with_legacy_specs_on() {
         let p = rt.board.ledger().projects().unwrap().remove(0);
         let app = rt.board.ledger().app_specs().unwrap();
         assert_eq!((p.effective_specs(&app).on, p.effective_specs(&app).folder.as_str()), (true, FOLDER), "{id}");
+        rt.set_paused(p.id, false);
         for name in ["chief", "lead1"] {
             let member = rt.board.ledger().member_by_name(p.id, name).unwrap().unwrap();
             rt.start_pane(&member, PaneKey::own(member.id));

@@ -10,7 +10,7 @@ import { Icon, ICONS, IconButton, Lamp } from "./parts";
 import { HistoryDialog, SwitchDialog } from "./ProjectDialogs";
 import { effectiveRole, outlivesTasks, takesTasks } from "./roles";
 import {
-  asTerminal, heldBesideLink, limitPlain, limitWords, linkNeedsAttention, memberLine, memberNow, type MoveWords, movingWords, notRunningWords,
+  asTerminal, heldBesideLink, limitPlain, limitWords, linkNeedsAttention, memberLine, memberNow, type MoveWords, notRunningWords,
   pendingSwitchWords, restartPending, runsNow, SWITCH_NOW_CONSEQUENCES, switchOutcomeWords, taskTerminalSlots, type TerminalSlot, terminalTitle, unsaid,
 } from "./words";
 
@@ -104,7 +104,7 @@ export function TerminalCard({
   const task = terminal?.task ?? null;
   const isChief = member.role === "chief";
   const isCounsel = member.role === "counsel";
-  const standing = outlivesTasks(member.role) && member.backupOf === null;
+  const standing = outlivesTasks(member.role);
   const [switching, setSwitching] = useState(false);
   const [switchSaid, setSwitchSaid] = useState<MoveWords | null>(null);
   const [confirmSwitchNow, setConfirmSwitchNow] = useState(false);
@@ -119,7 +119,7 @@ export function TerminalCard({
   const nowMs = useCooldownNow([member]);
   // This card's own limit: its task's, or the member's pause. Another task's is on that task's card.
   const limit = limitWords(member, nowMs);
-  const moving = movingWords(terminal);
+  const blocked = whole.availability.state === "blocked";
 
   const now = memberNow(member, nowMs, collapsed);
   const held = heldBesideLink(member, whole);
@@ -137,18 +137,16 @@ export function TerminalCard({
   // A card shows one task, but Start acts on all of the member's tasks.
   const [what, why] = notRunningWords(member, paused, whole, archived);
   const canStart =
-    !paused &&
+    !blocked && whole.availability.state !== "stopping" && !paused &&
     !member.running &&
     member.off !== "starting" &&
     !restartPending(whole) &&
     (member.stopped || member.off === "ended" || (member.role === "lead" && standing && member.off === "ready") || held !== null);
-  // Try again from the host's facts. After the person's Stop, Start is the one button; a lead's
-  // backup row is never started by itself.
-  const retry = !paused && !member.stopped && member.off !== "stopped" && member.off !== "starting" && !restartPending(whole) && !(member.role === "lead" && member.backupOf !== null)
+  const retry = !blocked && !paused && !member.stopped && member.off !== "stopped" && member.off !== "starting" && !restartPending(whole)
     ? (limit?.retry ?? null)
     : null;
   const pendingText = pendingSwitchWords(member);
-  const canSwitchNow = member.pendingSwitch !== undefined && !member.pendingSwitch.swap;
+  const canSwitchNow = member.pendingSwitch !== undefined;
   const runSwitchNow = async () => {
     if (!canSwitchNow || switchNowBusy) {
       return;
@@ -228,10 +226,10 @@ export function TerminalCard({
           </span>
         ) : null}
         {collapsed ? links : null}
-        {collapsed && limit ? (
+        {collapsed && limit?.kind === "rate" ? (
           // Folded to its head: the one fact, in amber only while on hold, with the rest in its tip.
           <span className={limit.onHold ? "terminal-note" : "terminal-meta"} data-limit={limit.kind} title={limitPlain(limit)}>
-            {limit.coverage ?? limit.heading}
+            {limit.heading}
           </span>
         ) : null}
         <span className="terminal-tools">
@@ -240,7 +238,7 @@ export function TerminalCard({
               {member.unread} unread
             </span>
           ) : null}
-          {standing ? (
+          {standing && (whole.availability.state !== "blocked" || whole.availability.actions?.includes("switch")) ? (
             <button
               type="button"
               className="quiet-button"
@@ -321,8 +319,7 @@ export function TerminalCard({
           <span className="terminal-meta">{runsNow(member) ?? memberLine(member)}</span>
           {runsNow(member) ? <span className="terminal-meta">{memberLine(member)}</span> : null}
           {collapsed ? null : links}
-          {limit ? <LimitLines words={limit} className="terminal-limit" next={false} /> : null}
-          {moving ? <span className="terminal-status" data-moving="true">{moving}</span> : null}
+          {limit?.kind === "rate" ? <LimitLines words={limit} className="terminal-limit" /> : null}
           {held && (member.running || (now.links && member.paneId)) ? <span className="terminal-note">Held: {held}</span> : null}
           <MemberNote member={member} />
           {notSentNow ? (

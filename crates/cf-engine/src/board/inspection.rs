@@ -65,14 +65,11 @@ pub fn compact_preview(body: &str, max_chars: usize) -> (String, bool) {
     (out, true)
 }
 
-/// Single audience predicate for provider/harness diagnostics (`m-4431`).
-///
-/// Returns `true` for the user (`None` / `Party::Person`) and for `MemberRole::Counsel`, and
-/// `false` for every operational role. Both host reply callers and notice recipients map through
-/// this one predicate; exhaustive matching ensures any future `MemberRole` must be classified.
+/// Only the person may read provider and harness diagnostics, including in replayed receipts.
 pub const fn reads_diagnostics(role: Option<MemberRole>) -> bool {
     match role {
-        None | Some(MemberRole::Counsel) => true,
+        None => true,
+        Some(MemberRole::Counsel) => false,
         Some(
             MemberRole::Chief
             | MemberRole::Lead
@@ -220,13 +217,14 @@ impl Board {
             .collect())
     }
 
-    /// Single source of truth for hiding sibling-Counsel traffic and unscoped legacy
+    /// Single source of truth for hiding sibling-Counsel traffic and private
     /// `Board -> Person` alerts from a Counsel caller (`T-1512`).
     ///
     /// Always `false` for `Caller::Person` and non-Counsel members. For a Counsel caller:
     /// - Hides any message to or from a sibling Counsel (`other_counsels`).
     /// - Hides any message whose `subject_member_id` names a sibling Counsel (active, renamed,
     ///   or former/removed).
+    /// - Board notes addressed to the person can include provider details, even for an identified subject.
     /// - Fails closed on legacy pre-45 unscoped `Board -> Person` alerts
     ///   (`subject_member_id.is_none()`) whose subject cannot be proven safe.
     pub(crate) fn hidden_from_counsel(caller: &Caller, msg: &Message, other_counsels: &[i64]) -> bool {
@@ -242,7 +240,9 @@ impl Board {
         if msg.subject_member_id.is_some_and(|sid| other_counsels.contains(&sid)) {
             return true;
         }
-        msg.from == Party::Board && msg.to == Party::Person && msg.subject_member_id.is_none()
+        msg.from == Party::Board
+            && msg.to == Party::Person
+            && (msg.kind == cf_proto::MessageKind::Note || msg.subject_member_id.is_none())
     }
 
     /// Whether `msg` is visible to `caller` in `project`'s message log given `other_counsels`

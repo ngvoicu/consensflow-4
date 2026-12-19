@@ -29,27 +29,12 @@ async fn project_remove_clears_all_rows_and_launches_without_touching_project_di
     let tmp = tempfile::tempdir().unwrap();
     let rt = make_runtime(tmp.path(), Arc::new(ManualClock::at(20_000)));
     let alpha = project_with_chief(&rt, tmp.path(), "alpha");
-    let w1 = member_on(&rt, &alpha, "w1", MemberRole::Worker, "mock", None, None);
+    let w1 = member_on(&rt, &alpha, "w1", MemberRole::Worker, "mock", None);
     project_with_chief(&rt, tmp.path(), "beta");
     let keep_file = Path::new(&alpha.dir).join("keep.txt");
     std::fs::write(&keep_file, "important code").unwrap();
 
-    rt.handle(
-        None,
-        Some("alpha"),
-        None,
-        None,
-        BoardCall::MemberBackup {
-            of: "w1".into(),
-            name: Some("w1-bak".into()),
-            harness: "mock".into(),
-            model: None,
-            effort: None,
-            read: None,
-            args: Vec::new(),
-        },
-    )
-    .unwrap();
+    rt.handle(None, Some("alpha"), None, None, hired("w2", MemberRole::Worker, "mock", &[])).unwrap();
     // Create T-1, archive conversation + said line, create continued T-2 (--after T-1), plus a threaded message.
     rt.handle(
         None,
@@ -314,16 +299,23 @@ struct Launched {
 
 /// The mock harness, keeping what each of its starts was given.
 #[derive(Default)]
-struct Starts(std::sync::Mutex<Vec<Launched>>);
+pub(super) struct Starts {
+    launches: std::sync::Mutex<Vec<Launched>>,
+    wait_for_input: bool,
+}
 
 impl Starts {
-    fn launch_dirs(&self) -> Vec<PathBuf> {
-        self.0.lock().unwrap().iter().map(|start| start.launch_dir.clone()).collect()
+    pub(super) fn interactive() -> Self {
+        Self { wait_for_input: true, ..Default::default() }
+    }
+
+    pub(super) fn launch_dirs(&self) -> Vec<PathBuf> {
+        self.launches.lock().unwrap().iter().map(|start| start.launch_dir.clone()).collect()
     }
 
     /// The start made in `launch_dir`.
     fn in_dir(&self, launch_dir: &Path) -> Launched {
-        let starts = self.0.lock().unwrap();
+        let starts = self.launches.lock().unwrap();
         starts.iter().find(|start| start.launch_dir == launch_dir).cloned().unwrap_or_else(|| panic!("{starts:?}"))
     }
 }
@@ -337,12 +329,20 @@ impl Harness for Starts {
     }
     fn launch(&self, member: &MemberLaunch<'_>) -> LaunchSpec {
         let grant = member.agent_env.iter().find(|(name, _)| name == "CF4_MEMBER").map(|(_, grant)| grant.clone());
-        self.0.lock().unwrap().push(Launched {
+        self.launches.lock().unwrap().push(Launched {
             cwd: member.cwd.to_owned(),
             launch_dir: member.launch_dir.to_owned(),
             grant: grant.unwrap_or_default(),
         });
-        MockHarness("mock").launch(member)
+        let mut spec = MockHarness("mock").launch(member);
+        if self.wait_for_input {
+            if cfg!(windows) {
+                spec.args = vec!["/D".into(), "/C".into(), "set /p read=".into()];
+            } else {
+                spec.program = "/bin/cat".to_owned();
+            }
+        }
+        spec
     }
 }
 
@@ -357,26 +357,33 @@ async fn reassigning_a_lined_task_starts_it_once_when_its_needs_are_met() {
         let rt = make_runtime_with(tmp.path(), Arc::new(ManualClock::at(NOW)), vec![starts.clone()]);
         let p = project_of(&rt, tmp.path(), "p");
         let ledger = rt.board.ledger();
-        let chief = member_on(&rt, &p, "chief", MemberRole::Chief, "mock", None, None);
-        let old = member_on(&rt, &p, "w1", MemberRole::Worker, "mock", None, None);
-        let new = member_on(&rt, &p, "w2", MemberRole::Worker, "mock", None, None);
+        let chief = member_on(&rt, &p, "chief", MemberRole::Chief, "mock", None);
+        let old = member_on(&rt, &p, "w1", MemberRole::Worker, "mock", None);
+        let new = member_on(&rt, &p, "w2", MemberRole::Worker, "mock", None);
         ledger.run_grant_issue("rg-chief", chief.id, None, 1, NOW).unwrap();
         let live = dummy_live_pane("chief-pane", "rg-chief", Telling::new(Way::Typed { enter_after_ms: 100 }, 0, 0));
         rt.slots().insert(PaneKey::own(chief.id), TerminalSlot { live: Some(live), ..Default::default() });
         let call = |op| rt.handle(Some("rg-chief"), Some("p"), None, None, op).unwrap();
         let create = |title: &str, needs| {
-            call(BoardCall::TaskNew {
-                title: title.into(),
-                brief: "Build it".into(),
-                assignee: Some("w1".into()),
-                tier: None,
-                role: None,
-                needs,
-                after: None,
-                for_feature: None,
-                checks: None,
-                blind: false,
-            })
+            rt.handle(
+                None,
+                Some("p"),
+                None,
+                None,
+                BoardCall::TaskNew {
+                    title: title.into(),
+                    brief: "Build it".into(),
+                    assignee: Some("w1".into()),
+                    tier: None,
+                    role: None,
+                    needs,
+                    after: None,
+                    for_feature: None,
+                    checks: None,
+                    blind: false,
+                },
+            )
+            .unwrap()
         };
         create("A", None);
         // Consume A's assignment so that delivery below can only start B.
@@ -393,7 +400,7 @@ async fn reassigning_a_lined_task_starts_it_once_when_its_needs_are_met() {
             rt.board.give_all_in_line().unwrap();
             rt.deliver();
         };
-        call(BoardCall::TaskAssign { task_id: "T-2".into(), member: "w2".into() });
+        rt.handle(None, Some("p"), None, None, assign_to("T-2", "w2")).unwrap();
         if needs_a {
             check(TaskState::Lined, new.id);
             pass();
@@ -402,13 +409,13 @@ async fn reassigning_a_lined_task_starts_it_once_when_its_needs_are_met() {
             let messages = ledger.messages_of(p.id).unwrap();
             assert_eq!(messages.len(), 1);
             assert_eq!((messages[0].kind, messages[0].task_id), (MessageKind::Task, Some(1)));
-            assert!(starts.0.lock().unwrap().is_empty());
+            assert!(starts.launches.lock().unwrap().is_empty());
             rt.board.task_finish(&Caller::Member(old.clone()), Some(1), "done").unwrap();
             rt.board.inbox(&Caller::Member(chief.clone()), &p).unwrap();
             pass();
             check(TaskState::Lined, new.id);
             assert_eq!(ledger.messages_of(p.id).unwrap().len(), 2, "only A's assignment and result");
-            assert!(starts.0.lock().unwrap().is_empty());
+            assert!(starts.launches.lock().unwrap().is_empty());
             call(BoardCall::TaskAccept { task_id: "T-1".into(), outcome: None });
             assert!(ledger.open_task_of(old.id).unwrap().is_none());
         }
@@ -435,7 +442,7 @@ async fn an_accept_retried_with_its_op_id_while_the_first_holds_the_turn_gets_th
     let tmp = tempfile::tempdir().unwrap();
     let rt = make_runtime(tmp.path(), Arc::new(ManualClock::at(10_000)));
     let p = project_with_chief(&rt, tmp.path(), "p");
-    let w = member_on(&rt, &p, "w1", MemberRole::Worker, "mock", None, None);
+    let w = member_on(&rt, &p, "w1", MemberRole::Worker, "mock", None);
     let task_new = BoardCall::TaskNew {
         title: "Build".into(),
         brief: "Go".into(),
@@ -510,9 +517,9 @@ async fn what_waits_for_the_person_in_a_project_is_shown_to_the_person_alone() {
     let tmp = tempfile::tempdir().unwrap();
     let rt = make_runtime(tmp.path(), Arc::new(ManualClock::at(NOW)));
     let p = project_of(&rt, tmp.path(), "p");
-    let chief = member_on(&rt, &p, "chief", MemberRole::Chief, "mock", None, None);
-    let counsel = member_on(&rt, &p, "counsel1", MemberRole::Counsel, "mock", None, None);
-    let w1 = member_on(&rt, &p, "w1", MemberRole::Worker, "mock", None, None);
+    let chief = member_on(&rt, &p, "chief", MemberRole::Chief, "mock", None);
+    let counsel = member_on(&rt, &p, "counsel1", MemberRole::Counsel, "mock", None);
+    let w1 = member_on(&rt, &p, "w1", MemberRole::Worker, "mock", None);
     let members = [&chief, &counsel, &w1].map(|member| Caller::Member(member.clone()));
     assert_eq!(rt.project_shown(&p, &Caller::Person).inbox_for_you, None);
 
@@ -534,7 +541,7 @@ async fn dismissing_one_question_refreshes_both_counts_and_replays_after_reopeni
     let tmp = tempfile::tempdir().unwrap();
     let (rt, db) = file_runtime(tmp.path());
     let p = project_of(&rt, tmp.path(), "p");
-    let chief = member_on(&rt, &p, "chief", MemberRole::Chief, "mock", None, None);
+    let chief = member_on(&rt, &p, "chief", MemberRole::Chief, "mock", None);
     let key = PaneKey::own(chief.id);
     rt.slots().entry(key).or_default().failed_starts = START_TRIES;
     let asker = Caller::Member(chief);
@@ -585,10 +592,10 @@ async fn reading_the_persons_inbox_leaves_failed_starts_alone() {
     let tmp = tempfile::tempdir().unwrap();
     let rt = make_runtime(tmp.path(), Arc::new(ManualClock::at(NOW)));
     let p = project_of(&rt, tmp.path(), "p");
-    let worker = member_on(&rt, &p, "w1", MemberRole::Worker, "mock", None, None);
+    let worker = member_on(&rt, &p, "w1", MemberRole::Worker, "mock", None);
     let key = PaneKey::own(worker.id);
     rt.slots().entry(key).or_default().failed_starts = START_TRIES;
-    let chief = member_on(&rt, &p, "chief", MemberRole::Chief, "mock", None, None);
+    let chief = member_on(&rt, &p, "chief", MemberRole::Chief, "mock", None);
     rt.board.ask(&Caller::Member(chief), None, "Need a start?").unwrap();
 
     // Passive inbox read by the person must not rearm failed starts.
@@ -607,7 +614,7 @@ async fn question_dismiss_refuses_members_wrong_projects_and_invalid_labels_with
     let rt = make_runtime(tmp.path(), Arc::new(ManualClock::at(NOW)));
     let p = project_of(&rt, tmp.path(), "p");
     let _other = project_of(&rt, tmp.path(), "other");
-    let chief = member_on(&rt, &p, "chief", MemberRole::Chief, "mock", None, None);
+    let chief = member_on(&rt, &p, "chief", MemberRole::Chief, "mock", None);
     let ledger = rt.board.ledger();
     ledger.run_grant_issue("rg-chief", chief.id, None, 1, NOW).unwrap();
     let question = rt.board.ask(&Caller::Member(chief), None, "Private?").unwrap();
@@ -639,8 +646,8 @@ async fn a_change_of_what_waits_for_the_person_is_one_the_list_of_projects_shows
     let tmp = tempfile::tempdir().unwrap();
     let rt = make_runtime(tmp.path(), Arc::new(ManualClock::at(NOW)));
     let p = project_of(&rt, tmp.path(), "p");
-    let _chief = member_on(&rt, &p, "chief", MemberRole::Chief, "mock", None, None);
-    let counsel = member_on(&rt, &p, "counsel1", MemberRole::Counsel, "mock", None, None);
+    let _chief = member_on(&rt, &p, "chief", MemberRole::Chief, "mock", None);
+    let counsel = member_on(&rt, &p, "counsel1", MemberRole::Counsel, "mock", None);
     let mut rx = rt.subscribe();
     let unchanged = |rx: &mut tokio::sync::broadcast::Receiver<(String, u64, bool)>| {
         rt.touched(&p);
@@ -708,7 +715,7 @@ async fn a_task_edit_retried_with_its_op_id_is_done_once_and_task_show_names_its
     let tmp = tempfile::tempdir().unwrap();
     let rt = make_runtime(tmp.path(), Arc::new(ManualClock::at(10_000)));
     let p = project_with_chief(&rt, tmp.path(), "p");
-    let w = member_on(&rt, &p, "w1", MemberRole::Worker, "mock", None, None);
+    let w = member_on(&rt, &p, "w1", MemberRole::Worker, "mock", None);
     let task_new = |title: &str, assignee: Option<&str>, needs: Option<Vec<String>>| BoardCall::TaskNew {
         title: title.into(),
         brief: "Go".into(),
@@ -769,7 +776,7 @@ async fn a_task_edit_retried_with_its_op_id_is_done_once_and_task_show_names_its
 }
 
 /// The team each board in a shared folder is started with: the same names on every board.
-const TEAM: [&str; 5] = ["chief", "lead1", "w1", "w1-backup", "counsel"];
+const TEAM: [&str; 5] = ["chief", "lead1", "w1", "w2", "counsel"];
 
 /// Starts a board named `slug` in `dir` with [`TEAM`] on the mock harness, as New Project does.
 fn start_board(
@@ -782,7 +789,7 @@ fn start_board(
         spec("chief", MemberRole::Chief, "mock"),
         spec("lead1", MemberRole::Lead, "mock"),
         spec("w1", MemberRole::Worker, "mock"),
-        cf_proto::board::MemberSpec { backup_of: Some("w1".into()), ..spec("w1-backup", MemberRole::Worker, "mock") },
+        spec("w2", MemberRole::Worker, "mock"),
         spec("counsel", MemberRole::Counsel, "mock"),
     ];
     let call =
@@ -805,13 +812,13 @@ fn number(label: &str) -> i64 {
     label.split_once('-').and_then(|(_, n)| n.parse().ok()).unwrap_or_else(|| panic!("{label}"))
 }
 
-fn task_for_w1(title: &str) -> BoardCall {
+fn project_task(title: &str, assignee: Option<&str>) -> BoardCall {
     BoardCall::TaskNew {
         title: title.into(),
         brief: "Build it.".into(),
-        assignee: Some("w1".into()),
-        tier: None,
-        role: None,
+        assignee: assignee.map(str::to_owned),
+        tier: assignee.is_none().then_some(Tier::Standard),
+        role: assignee.is_none().then_some(MemberRole::Worker),
         needs: None,
         after: None,
         for_feature: None,
@@ -854,7 +861,7 @@ fn said_in(ledger: &Ledger, member: &cf_ledger::Member, task: Option<i64>, name:
 }
 
 /// `MPSF-A2`, `MPSF-A3`: two boards started in one folder with the same team names share no
-/// member, launch folder, grant, task, message, question, Counsel draft, history or backup. A
+/// member, launch folder, grant, task, message, question, Counsel draft, history or assignment. A
 /// member's call is its own board's, whichever board it names. The person names a board by its
 /// short name; by the shared folder, or a folder inside it, neither is guessed and nothing is
 /// done, while a board in a folder deeper in is still found by it.
@@ -883,14 +890,19 @@ async fn two_boards_in_one_folder_with_the_same_team_names_share_nothing() {
         assert_eq!((a.project_id, b.project_id), (alpha.id, beta.id), "{name}");
         assert_ne!(a.id, b.id, "{name}");
     }
-    assert_eq!(of(&alpha, "w1-backup").backup_of, Some(of(&alpha, "w1").id));
-    assert_eq!(of(&beta, "w1-backup").backup_of, Some(of(&beta, "w1").id));
+    for p in [&alpha, &beta] {
+        assert_eq!(of(p, "w2").tier, of(p, "w1").tier);
+        assert_eq!(of(p, "w2").role, MemberRole::Worker);
+    }
     let launches = tmp.path().join("launches");
     let mut started = starts.launch_dirs();
     started.sort();
     assert_eq!(started, ["alpha/chief", "alpha/counsel", "beta/chief", "beta/counsel"].map(|d| launches.join(d)));
     assert!(started.iter().all(|d| d.is_dir()));
-    assert!(starts.0.lock().unwrap().iter().all(|start| start.cwd == folder), "every terminal runs in the folder");
+    assert!(
+        starts.launches.lock().unwrap().iter().all(|start| start.cwd == folder),
+        "every terminal runs in the folder"
+    );
     let grant_of = |p: &cf_ledger::Project, name: &str| starts.in_dir(&launches.join(&p.slug).join(name)).grant;
     let (chief_a, chief_b) = (grant_of(&alpha, "chief"), grant_of(&beta, "chief"));
     let (counsel_a, counsel_b) = (grant_of(&alpha, "counsel"), grant_of(&beta, "counsel"));
@@ -910,7 +922,7 @@ async fn two_boards_in_one_folder_with_the_same_team_names_share_nothing() {
 
     // Each Chief gives its own w1 a task while naming the other board: a member's call stays on
     // its own board.
-    let given = |grant: &str, title: &str| match call(Some(grant), Some("beta"), task_for_w1(title)).unwrap() {
+    let given = |grant: &str, title: &str| match call(Some(grant), Some("beta"), project_task(title, None)).unwrap() {
         BoardReply::Task { task } => number(&task.id),
         other => panic!("{other:?}"),
     };
@@ -1023,13 +1035,16 @@ async fn two_boards_in_one_folder_with_the_same_team_names_share_nothing() {
     }
     assert_eq!(task(task_a).state, state_a);
 
-    // Alpha's w1 is moved onto alpha's backup: beta's w1 keeps its task, beta's backup has none.
+    // An explicit move in alpha leaves both workers on beta alone.
     rt.slots().remove(&PaneKey { member: of(&alpha, "w1").id, task: Some(task_a) });
-    let moved = call(None, Some("alpha"), BoardCall::MemberToBackup { name: "w1".into(), now: true }).unwrap();
-    assert!(matches!(&moved, BoardReply::MemberSwitched { moves, .. } if moves.len() == 1), "{moved:?}");
-    assert_eq!(task(task_a).assignee, Some(of(&alpha, "w1-backup").id));
+    let held = PaneKey { member: of(&alpha, "w1").id, task: Some(task_a) };
+    block_on(ledger, held);
+    proven_stop(ledger, held);
+    let moved = call(None, Some("alpha"), assign_to(task_label(task_a), "w2")).unwrap();
+    assert!(matches!(&moved, BoardReply::Task { task } if task.assignee.as_deref() == Some("w2")), "{moved:?}");
+    assert_eq!(task(task_a).assignee, Some(of(&alpha, "w2").id));
     assert_eq!(task(task_b).assignee, Some(of(&beta, "w1").id));
-    assert!(ledger.open_task_of(of(&beta, "w1-backup").id).unwrap().is_none());
+    assert!(ledger.open_task_of(of(&beta, "w2").id).unwrap().is_none());
 
     // By short name, each board is found; a member's call names any folder and stays its own.
     let shown = |grant: Option<&str>, named: &str| match call(grant, Some(named), BoardCall::Show { tasks: None }) {
@@ -1048,8 +1063,10 @@ async fn two_boards_in_one_folder_with_the_same_team_names_share_nothing() {
     let before = tasks_now();
     for named in [dir.clone(), folder.clone(), dir.join("sub").join("deep")] {
         let named = named.to_string_lossy().into_owned();
-        for refused in [call(None, Some(&named), task_for_w1("Unsure")), shown(None, &named).map(|_| BoardReply::Heard)]
-        {
+        for refused in [
+            call(None, Some(&named), project_task("Unsure", Some("w1"))),
+            shown(None, &named).map(|_| BoardReply::Heard),
+        ] {
             assert!(
                 matches!(&refused, Err(BoardError::Refused(why)) if why.contains("alpha, beta") && why.contains("--project <slug>")),
                 "{named}: {refused:?}"
@@ -1086,7 +1103,7 @@ async fn an_unnamed_codex_terminal_never_claims_a_session_of_another_board_in_it
     // Each board's Chief, in a terminal of its own that has not named its session yet.
     let unnamed_chief_in = |slug: &str, dir: &Path| {
         let p = ledger.project_add(slug, slug, &dir.to_string_lossy(), 1).unwrap();
-        let chief = member_on(&rt, &p, "chief", MemberRole::Chief, "codex", None, None);
+        let chief = member_on(&rt, &p, "chief", MemberRole::Chief, "codex", None);
         let telling = Telling::new(Way::Typed { enter_after_ms: 100 }, 0, 0);
         let mut live = dummy_live_pane(&format!("pane-{slug}"), &format!("rg-{slug}"), telling);
         live.named_by_the_agent = Some((None, "codex".to_owned()));
@@ -1191,7 +1208,7 @@ async fn a_board_closed_resumed_reopened_and_removed_leaves_the_other_in_its_fol
     // Beta's terminal runs on, and beta goes on working: its Chief gives a task and reads.
     assert_eq!(chief_pane(&rt, &beta), Some(pane_b.clone()));
     assert!(alive(&pane_b));
-    rt.handle(Some(&grant_b), Some("alpha"), None, None, task_for_w1("Beta goes on")).unwrap();
+    rt.handle(Some(&grant_b), Some("alpha"), None, None, project_task("Beta goes on", None)).unwrap();
     assert!(matches!(rt.handle(Some(&grant_b), None, None, None, BoardCall::Inbox), Ok(BoardReply::Inbox { .. })));
 
     // Resuming alpha starts alpha's own terminals again; beta's is the one it was.
@@ -1202,7 +1219,7 @@ async fn a_board_closed_resumed_reopened_and_removed_leaves_the_other_in_its_fol
     assert!(chief_pane(&rt, &alpha).is_some_and(|pane| pane != pane_a));
     assert_eq!(chief_pane(&rt, &beta), Some(pane_b.clone()));
     assert!(alive(&pane_b));
-    rt.handle(None, Some("alpha"), None, None, task_for_w1("Alpha goes on")).unwrap();
+    rt.handle(None, Some("alpha"), None, None, project_task("Alpha goes on", Some("w1"))).unwrap();
     said_in(rt.board.ledger(), &of(&rt, &alpha, "chief"), None, "sess-alpha", "Alpha said this.");
     said_in(rt.board.ledger(), &of(&rt, &beta, "chief"), None, "sess-beta", "Beta said this.");
     let members_of =
@@ -1248,7 +1265,7 @@ async fn a_board_closed_resumed_reopened_and_removed_leaves_the_other_in_its_fol
     assert_eq!(members_of(&rt, &beta).count(), TEAM.len());
     assert_eq!(chief_pane(&rt, &beta), beta_pane);
     assert!(!rt.is_paused(beta.id));
-    rt.handle(None, Some(&dir.to_string_lossy()), None, None, task_for_w1("Beta after alpha")).unwrap();
+    rt.handle(None, Some(&dir.to_string_lossy()), None, None, project_task("Beta after alpha", Some("w1"))).unwrap();
     assert_eq!(titles(&beta), ["Beta goes on", "Beta after alpha"]);
 }
 
@@ -1338,7 +1355,7 @@ async fn the_latest_conversation_in_a_shared_folder_is_refused_and_one_named_by_
     assert!(ledger.project_by_slug("beta").unwrap().is_none());
     let beta = start_board(&rt, &dir, "beta", None);
 
-    // Wherever they are set on either board: a hire, a change, a backup, a Switch that reads the
+    // Wherever they are set on either board: a hire, a change, a Switch that reads the
     // arguments kept under the harness it goes to.
     refused(in_alpha(hired("lead9", MemberRole::Lead, "claude", &["-r"])), "beta", "--resume <id>");
     refused(in_alpha(hired("w9", MemberRole::Worker, "codex", &["resume", "--last"])), "beta", "resume <id>");
@@ -1355,16 +1372,8 @@ async fn the_latest_conversation_in_a_shared_folder_is_refused_and_one_named_by_
     };
     refused(in_alpha(change(&["--continue"])), "beta", "--resume <id>");
     assert_eq!(ledger.member_by_name(alpha.id, "w1").unwrap().unwrap().harness, "mock");
-    let backup = |args: &[&str]| BoardCall::MemberBackup {
-        of: "lead2".into(),
-        name: None,
-        harness: "codex".into(),
-        model: None,
-        effort: None,
-        read: None,
-        args: args_of(args),
-    };
-    refused(in_alpha(backup(&["-a", "never", "resume"])), "beta", "resume <id>");
+    let add_worker = |args: &[&str]| hired("w7", MemberRole::Worker, "codex", args);
+    refused(in_alpha(add_worker(&["-a", "never", "resume"])), "beta", "resume <id>");
     let switch = |name: &str| BoardCall::MemberSwitch {
         name: name.into(),
         harness: "claude".into(),
@@ -1388,7 +1397,7 @@ async fn the_latest_conversation_in_a_shared_folder_is_refused_and_one_named_by_
     in_alpha(hired("w8", MemberRole::Worker, "codex", &["-c", "model=\"o3\"", "resume", "4f1c2d3e"])).unwrap();
     in_alpha(change(&["--session-id", "4f1c2d3e"])).unwrap();
     assert_eq!(ledger.member_by_name(alpha.id, "w1").unwrap().unwrap().args, ["--session-id", "4f1c2d3e"]);
-    in_alpha(backup(&["resume", "4f1c2d3e"])).unwrap();
+    in_alpha(add_worker(&["resume", "4f1c2d3e"])).unwrap();
     in_alpha(hired("lead4", MemberRole::Lead, "claude", &["--no-session-persistence"])).unwrap();
 }
 
@@ -1425,11 +1434,14 @@ async fn a_terminal_set_to_take_up_the_latest_is_not_started_once_another_board_
     assert_eq!(started("lead4"), (true, None));
 }
 
-/// What `member` of `p`'s terminal is held for, as `caller` is shown it.
-fn held_of(rt: &BoardRuntime, p: &cf_ledger::Project, caller: &Caller, member: &str) -> Option<String> {
+/// Pausing or archiving supplies one status without a duplicate terminal reason.
+fn assert_paused(rt: &BoardRuntime, p: &cf_ledger::Project, caller: &Caller, archived: bool) {
     let p = rt.board.ledger().project(p.id).unwrap().unwrap();
     let board = rt.view(&p, caller).unwrap();
-    board.members.into_iter().find(|shown| shown.name == member).and_then(|shown| shown.held)
+    assert_eq!((board.project.paused, board.project.archived), (true, archived));
+    let chief = board.members.into_iter().find(|m| m.name == "chief").unwrap();
+    assert_eq!(chief.availability, cf_proto::Availability::Paused);
+    assert_eq!(chief.held, None);
 }
 
 /// `m-4335`: a project is archived only once closed, none of its terminals running. Archived, it
@@ -1444,9 +1456,9 @@ async fn a_closed_project_archived_is_kept_whole_over_a_restart_and_restored_clo
     let clock = Arc::new(ManualClock::at(NOW));
     let (rt, db) = file_runtime_at(tmp.path(), clock.clone());
     let p = project_with_chief(&rt, tmp.path(), "p");
-    let w1 = member_on(&rt, &p, "w1", MemberRole::Worker, "mock", None, None);
+    let w1 = member_on(&rt, &p, "w1", MemberRole::Worker, "mock", None);
     let chief = rt.board.ledger().chief(p.id).unwrap().unwrap();
-    rt.handle(None, Some("p"), None, None, task_for_w1("Kept")).unwrap();
+    rt.handle(None, Some("p"), None, None, project_task("Kept", Some("w1"))).unwrap();
     said_in(rt.board.ledger(), &chief, None, "sess-chief", "Chief said this.");
     let launched = tmp.path().join("launches").join("p").join("chief").join("role.md");
     std::fs::create_dir_all(launched.parent().unwrap()).unwrap();
@@ -1494,10 +1506,7 @@ async fn a_closed_project_archived_is_kept_whole_over_a_restart_and_restored_clo
         if project.archived && project.paused && ended.is_empty()),
         "{closed:?}"
     );
-    assert_eq!(
-        held_of(&rt, &p, &Caller::Person, "chief").as_deref(),
-        Some("project is archived; restore with: cf4 project restore")
-    );
+    assert_paused(&rt, &p, &Caller::Person, true);
     let team: Vec<i64> = rt.board.ledger().members(p.id).unwrap().into_iter().map(|m| m.id).collect();
     drop(rt);
 
@@ -1528,10 +1537,7 @@ async fn a_closed_project_archived_is_kept_whole_over_a_restart_and_restored_clo
     );
     assert_eq!(archived_at(), None);
     assert!(matches!(restore(&rt, None).unwrap(), BoardReply::ProjectRestored { project } if project.paused));
-    assert_eq!(
-        held_of(&rt, &p, &Caller::Person, "chief").as_deref(),
-        Some("project is paused; resume with: cf4 project resume")
-    );
+    assert_paused(&rt, &p, &Caller::Person, false);
 
     // The person resumes it; restoring a project that is not archived leaves it running.
     let resumed = rt.handle(None, Some("p"), None, None, BoardCall::ProjectResume).unwrap();
@@ -1551,9 +1557,9 @@ async fn only_the_person_archives_or_restores_and_no_member_of_an_archived_proje
     let rt = make_runtime(tmp.path(), Arc::new(ManualClock::at(NOW)));
     let p = project_with_chief(&rt, tmp.path(), "p");
     for (name, role) in [("lead1", MemberRole::Lead), ("counsel", MemberRole::Counsel), ("w1", MemberRole::Worker)] {
-        member_on(&rt, &p, name, role, "mock", None, None);
+        member_on(&rt, &p, name, role, "mock", None);
     }
-    rt.handle(None, Some("p"), None, None, task_for_w1("In hand")).unwrap();
+    rt.handle(None, Some("p"), None, None, project_task("In hand", Some("w1"))).unwrap();
     let chief = rt.board.ledger().chief(p.id).unwrap().unwrap();
     rt.board.ledger().run_grant_issue("rg-chief", chief.id, None, 1, NOW).unwrap();
     calls_from(&rt, PaneKey::own(chief.id), "rg-chief");
@@ -1574,10 +1580,7 @@ async fn only_the_person_archives_or_restores_and_no_member_of_an_archived_proje
     }
     assert!(rt.slots().values().all(|slot| slot.live.is_none()));
     assert!(rt.board.ledger().project(p.id).unwrap().unwrap().archived);
-    assert_eq!(
-        held_of(&rt, &p, &Caller::Member(chief), "chief").as_deref(),
-        Some("project is archived; only the user can restore it")
-    );
+    assert_paused(&rt, &p, &Caller::Member(chief), true);
 }
 
 /// `m-4335`, `MPSF`: archiving a board leaves another in its folder as it was, its terminal
@@ -1592,7 +1595,7 @@ async fn a_board_archived_leaves_the_other_in_its_folder_running_and_still_share
     std::fs::create_dir_all(&dir).unwrap();
     let board_in = |slug: &str| {
         let p = rt.board.ledger().project_add(slug, slug, &dir.to_string_lossy(), 1).unwrap();
-        let chief = member_on(&rt, &p, "chief", MemberRole::Chief, "mock", None, None);
+        let chief = member_on(&rt, &p, "chief", MemberRole::Chief, "mock", None);
         (p, chief)
     };
     let ((alpha, _), (beta, beta_chief)) = (board_in("alpha"), board_in("beta"));
@@ -1683,18 +1686,22 @@ async fn a_start_on_a_new_conversation_owed_to_an_archived_project_is_never_made
     assert!(matches!(&resumed, BoardReply::ProjectResumed { started, .. } if started == &["chief".to_owned()]));
     assert_eq!(grants_issued(&db), 1);
 
-    // In a closed project that is not archived, the start owed to a worker's task is made.
+    // A closed project also keeps the start owed to a worker until Resume.
     let q = project_with_chief(&rt, tmp.path(), "q");
-    let w1 = member_on(&rt, &q, "w1", MemberRole::Worker, "mock", None, None);
-    rt.handle(None, Some("q"), None, None, task_for_w1("Owed")).unwrap();
+    let w1 = member_on(&rt, &q, "w1", MemberRole::Worker, "mock", None);
+    rt.handle(None, Some("q"), None, None, project_task("Owed", Some("w1"))).unwrap();
     let task = rt.board.ledger().open_task_of(w1.id).unwrap().unwrap();
     let w1_task = PaneKey { member: w1.id, task: Some(task.id) };
     rt.handle(None, Some("q"), None, None, BoardCall::ProjectClose).unwrap();
     let before = grants_issued(&db);
     owe_a_new_start(w1_task);
     rt.deliver();
+    assert!(rt.slots()[&w1_task].live.is_none());
+    assert_eq!(grants_issued(&db), before);
+    rt.handle(None, Some("q"), None, None, BoardCall::ProjectResume).unwrap();
+    rt.deliver();
     assert!(rt.slots()[&w1_task].live.is_some() && !rt.slots()[&w1_task].start_as_new);
-    assert_eq!(grants_issued(&db), before + 1);
+    assert_eq!(grants_issued(&db), before + 2, "the Chief and the worker start once");
 }
 
 /// `T-1397` #2: archiving an active project, refused, and restoring one that is not archived
@@ -1789,8 +1796,8 @@ async fn count_only_badges_track_transitions_approval_display_and_delivery_after
     let tmp = tempfile::tempdir().unwrap();
     let rt = make_runtime(tmp.path(), Arc::new(ManualClock::at(NOW)));
     let p = project_of(&rt, tmp.path(), "p");
-    let chief = member_on(&rt, &p, "chief", MemberRole::Chief, "mock", None, None);
-    let counsel = member_on(&rt, &p, "counsel1", MemberRole::Counsel, "mock", None, None);
+    let chief = member_on(&rt, &p, "chief", MemberRole::Chief, "mock", None);
+    let counsel = member_on(&rt, &p, "counsel1", MemberRole::Counsel, "mock", None);
     let ledger = rt.board.ledger();
     ledger.run_grant_issue("rg-chief", chief.id, None, 1, NOW + 60_000).unwrap();
     ledger.run_grant_issue("rg-counsel", counsel.id, None, 1, NOW + 60_000).unwrap();

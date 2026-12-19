@@ -19,6 +19,7 @@ pub use specs::{project_spec_blind, NativeSpecCreateInput, NativeSpecUpdateInput
 mod tasks;
 pub use tasks::{ExhaustedDispatch, ExhaustedStage, TaskNewOptions};
 mod views;
+pub use views::retry_key_shown;
 
 #[cfg(test)]
 mod tests;
@@ -156,10 +157,16 @@ impl Caller {
 /// inside atomic board mutations and deferred slot dispatch, `B2` / T-1500).
 pub type NamesConversation = Arc<dyn Fn(&str, &[String]) -> bool + Send + Sync>;
 
+/// Host-supplied transient state of a member that the store does not hold (`QM-15`): `Paused` or
+/// `Stopping` while the host's own terminals say so, none otherwise. Read by
+/// [`Board::availability`]; it never reads the store.
+pub type RuntimeState = Arc<dyn Fn(&Member) -> Option<cf_proto::Availability> + Send + Sync>;
+
 pub struct Board {
     ledger: Ledger,
     clock: Arc<dyn Clock>,
     names_conversation: Option<NamesConversation>,
+    runtime_state: Option<RuntimeState>,
     #[cfg(any(test, feature = "fault-inject"))]
     stop: Option<StopAt>,
 }
@@ -191,19 +198,20 @@ impl RefusalCause {
         }
     }
 
-    /// Whether a fresh message retries a standing seat that hit this refusal (`T-1393 §4.2`).
-    pub const fn retries_standing_seat(self) -> bool {
-        matches!(self, Self::Usage | Self::Credit | Self::Rate)
+    /// Whether a confirmed refusal of this kind blocks its member (`QM-02`): a usage or credit
+    /// exhaustion, which only an attempt the person allowed ends. A message never retries it.
+    pub const fn blocks(self) -> bool {
+        matches!(self, Self::Usage | Self::Credit)
     }
 }
 
-/// Typed cause for provider refusals, harness errors, backup moves, blocked moves, and seat
-/// holds (`m-4431`).
+/// Typed cause for provider refusals, harness errors, terminal failures and the board's own
+/// operational reasons (`m-4431`).
 ///
 /// Diagnostic text (`detail`, `said`, cooldown info) travels strictly inside these variants and
-/// is worded per [`crate::text::Reader`] in `cf-engine/src/text/bodies.rs` through
-/// [`reads_diagnostics`]. Non-diagnostic readers never receive provider names, quota/credit
-/// headings, reset times, cooldown durations, or raw harness quotes.
+/// is worded per [`crate::text::Reader`] in `cf-engine/src/text/bodies.rs`: only the person reads
+/// it. Every other reader never receives provider names, quota/credit headings, reset times,
+/// cooldown durations, or raw harness quotes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Cause<'a> {
     /// Provider refused a turn (`usage`, `credit`, `rate`, or `model unavailable`).
@@ -215,9 +223,6 @@ pub enum Cause<'a> {
         detail: &'a str,
         /// What the harness/provider wrote, when available.
         said: Option<&'a str>,
-        /// For a standing seat held because its backup could not take over, the diagnostic backup
-        /// clause (e.g. `"backup stopped"`).
-        backup_why: Option<&'a str>,
     },
     /// Harness reported an error that is not a classified provider refusal.
     HarnessError {
@@ -230,21 +235,17 @@ pub enum Cause<'a> {
     SignIn,
     /// Terminal failed to start or exited before reading (`why` is host/OS error text).
     TerminalFailure { why: &'a str },
-    /// Fixed board-authored operational reason (e.g. manual `use-backup`, delivery exhaustion).
+    /// Fixed board-authored operational reason (e.g. delivery exhaustion).
     Board(&'a str),
 }
 
 impl Cause<'_> {
-    /// Diagnostic string stored in ledger columns (`pending_handoffs.why`, `member_cooldowns.reason`,
-    /// `switches.why`) — visible only to diagnostic readers (`Person` and `Counsel`) via host-exit
-    /// projection.
+    /// Diagnostic string stored in ledger columns (`pending_handoffs.why`, `member_cooldowns.reason`)
+    /// — visible only to diagnostic readers via host-exit projection.
     pub fn stored_reason(&self) -> String {
         match *self {
-            Cause::ProviderRefusal { detail, said, backup_why, .. } => {
-                let mut out = match backup_why.filter(|s| !s.is_empty()) {
-                    Some(backup) => format!("{detail}, {backup}"),
-                    None => detail.to_owned(),
-                };
+            Cause::ProviderRefusal { detail, said, .. } => {
+                let mut out = detail.to_owned();
                 if let Some(said) = said.map(str::trim).filter(|s| !s.is_empty() && *s != detail) {
                     out.push_str(": ");
                     out.push_str(said);
@@ -259,76 +260,6 @@ impl Cause<'_> {
             Cause::TerminalFailure { why } => why.to_owned(),
             Cause::Board(why) => why.to_owned(),
         }
-    }
-
-    /// Owned copy of this cause.
-    pub fn to_owned_cause(&self) -> OwnedCause {
-        match *self {
-            Cause::ProviderRefusal { kind, detail, said, backup_why } => OwnedCause::ProviderRefusal {
-                kind,
-                detail: detail.to_owned(),
-                said: said.map(str::to_owned),
-                backup_why: backup_why.map(str::to_owned),
-            },
-            Cause::HarnessError { said, rested_note } => {
-                OwnedCause::HarnessError { said: said.map(str::to_owned), rested_note: rested_note.map(str::to_owned) }
-            }
-            Cause::SignIn => OwnedCause::SignIn,
-            Cause::TerminalFailure { why } => OwnedCause::TerminalFailure { why: why.to_owned() },
-            Cause::Board(why) => OwnedCause::Board(why.to_owned()),
-        }
-    }
-}
-
-/// Owned counterpart of [`Cause`] for durable/cross-thread values such as [`SwitchCause::Failed`].
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum OwnedCause {
-    ProviderRefusal { kind: RefusalCause, detail: String, said: Option<String>, backup_why: Option<String> },
-    HarnessError { said: Option<String>, rested_note: Option<String> },
-    SignIn,
-    TerminalFailure { why: String },
-    Board(String),
-}
-
-impl OwnedCause {
-    /// Borrows this owned cause as a [`Cause`].
-    pub fn as_cause(&self) -> Cause<'_> {
-        match self {
-            OwnedCause::ProviderRefusal { kind, detail, said, backup_why } => {
-                Cause::ProviderRefusal { kind: *kind, detail, said: said.as_deref(), backup_why: backup_why.as_deref() }
-            }
-            OwnedCause::HarnessError { said, rested_note } => {
-                Cause::HarnessError { said: said.as_deref(), rested_note: rested_note.as_deref() }
-            }
-            OwnedCause::SignIn => Cause::SignIn,
-            OwnedCause::TerminalFailure { why } => Cause::TerminalFailure { why },
-            OwnedCause::Board(why) => Cause::Board(why),
-        }
-    }
-
-    /// Reconstructs a typed cause from the diagnostic `switches.why` string stored in SQLite
-    /// (schema 44 unchanged).
-    pub fn from_stored_switch_why(why: String) -> Self {
-        if why == "harness is waiting to be signed in" {
-            Self::SignIn
-        } else if let Some(said) = why.strip_prefix("harness reported an error: ") {
-            Self::HarnessError { said: Some(said.to_owned()), rested_note: None }
-        } else if why == "harness reported an error" {
-            Self::HarnessError { said: None, rested_note: None }
-        } else if why.starts_with("model unavailable or moved") {
-            let (detail, said) = match why.split_once(": ") {
-                Some((d, s)) => (d.to_owned(), Some(s.to_owned())),
-                None => (why, None),
-            };
-            Self::ProviderRefusal { kind: RefusalCause::ModelUnavailable, detail, said, backup_why: None }
-        } else {
-            Self::TerminalFailure { why }
-        }
-    }
-
-    /// Diagnostic reason string for ledger cooldown storage.
-    pub fn stored_reason(&self) -> String {
-        self.as_cause().stored_reason()
     }
 }
 
@@ -355,15 +286,15 @@ pub enum Trouble<'a> {
     /// the person, an error of the harness's own. Worded per reader from [`Cause`].
     HarnessError(Cause<'a>),
     /// Its provider refused its turn (quota, credit, rate, or model unavailable), worded per
-    /// reader from [`Cause`].
+    /// reader from [`Cause`]. A usage or credit refusal holds the task with its blocked member.
     Refused(Cause<'a>),
 }
 
 /// What a standing seat's attention alert says of it (`ARCH-21`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Attention<'a> {
-    /// It cannot go on by itself, and why: its provider refused it, its harness waits to be
-    /// signed in, or a hold no backup took. Worded per reader from [`Cause`].
+    /// It cannot go on by itself, and why: its provider refused it (a usage or credit refusal
+    /// blocks it), or its harness waits to be signed in. Worded per reader from [`Cause`].
     Blocked(Cause<'a>),
     /// A turn of its ended in a harness error that is no refusal: its work may be stalled until
     /// somebody has it continue. Worded per reader from [`Cause`].
@@ -476,23 +407,11 @@ pub fn is_person_target(name: &str) -> bool {
     name.eq_ignore_ascii_case(PERSON) || name.eq_ignore_ascii_case("person") || name.eq_ignore_ascii_case("human")
 }
 
-/// Why a standing seat starts a new conversation on other runs.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum SwitchCause {
-    /// Manual Switch by the person (`cf4 team switch`).
-    Person,
-    /// Moved to its configured backup by a caller (`cf4 team use-backup`).
-    ToBackup { by: Party },
-    /// Automatic failover triggered by the board; rests the failed runs until `cooldown_until_ms`.
-    Failed { cause: OwnedCause, cooldown_until_ms: u64 },
-}
-
-/// A Switch of a Chief, lead, or Counsel, as it is done: what it runs on next, and what is known
-/// of the conversation it leaves.
+/// The person's Switch of a Chief, lead, or Counsel, as it is done: what it runs on next, and what
+/// is known of the conversation it leaves.
 #[derive(Debug, Clone, Copy)]
 pub struct Switching<'a> {
-    /// What it runs on next. A plain Switch to another harness clears old arguments; a backup
-    /// exchange (`exchange_with.is_some()`) preserves each row's own arguments whole.
+    /// What it runs on next. A Switch to another harness clears the old harness's arguments.
     pub to: Runs<'a>,
     /// What it ran on, and what it runs on next, as the hand-over says them ("Pi · m · low").
     pub from_words: &'a str,
@@ -506,12 +425,8 @@ pub struct Switching<'a> {
     pub cut_began_ms: Option<u64>,
     pub cut_by: text::CutBy,
     pub read_in_cut_turn: Option<i64>,
-    /// Why this switch happened.
-    pub cause: &'a SwitchCause,
-    /// Backup row to exchange runs + arguments with atomically (`None` for a plain Switch).
-    pub exchange_with: Option<i64>,
     /// No hand-over is written (`cf4 team switch --fresh`): all else is done as for one that
-    /// writes it. Always `false` for a board-made switch (failover, `use-backup`).
+    /// writes it.
     pub skip_history: bool,
     /// Compact active-specs pointer/summary resolved off-turn by the host (`SW-03`), when specs
     /// are enabled and `<specs-folder>/registry.md` exists and is readable.
@@ -539,13 +454,22 @@ impl Board {
             ledger,
             clock,
             names_conversation: None,
+            runtime_state: None,
             #[cfg(any(test, feature = "fault-inject"))]
             stop: None,
         }
     }
 
+    /// Installs the host's transient member state ([`RuntimeState`]) that [`Board::availability`]
+    /// adds to what the store holds.
+    #[must_use]
+    pub fn with_runtime_state(mut self, state: RuntimeState) -> Self {
+        self.runtime_state = Some(state);
+        self
+    }
+
     /// Installs the host's harness-level conversation/resume flag predicate so atomic task
-    /// creation, assignment, handoff, failover, and deferred slot dispatch refuse or skip any
+    /// creation, assignment, handoff, and deferred slot dispatch refuse or skip any
     /// runner whose own harness arguments name/resume a conversation for a persisted `--blind`
     /// task (`B2` / T-1500).
     #[must_use]

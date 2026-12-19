@@ -34,6 +34,7 @@ pub struct Program {
     args: Vec<OsString>,
     cwd: Option<PathBuf>,
     env: Vec<(OsString, OsString)>,
+    inherit_env: bool,
     /// Variables of this program's own environment the started one is not given.
     without: Vec<OsString>,
 }
@@ -89,7 +90,35 @@ impl CommandOutcome {
 
 impl Program {
     pub fn new(program: impl Into<OsString>) -> Self {
-        Self { program: program.into(), args: Vec::new(), cwd: None, env: Vec::new(), without: Vec::new() }
+        Self {
+            program: program.into(),
+            args: Vec::new(),
+            cwd: None,
+            env: Vec::new(),
+            inherit_env: true,
+            without: Vec::new(),
+        }
+    }
+
+    /// Pass only explicitly supplied variables to the child.
+    pub fn clear_env(mut self) -> Self {
+        self.inherit_env = false;
+        self
+    }
+
+    fn configure(&self, command: &mut std::process::Command) {
+        if !self.inherit_env {
+            command.env_clear();
+        }
+        if let Some(dir) = &self.cwd {
+            command.current_dir(dir);
+        }
+        for name in &self.without {
+            command.env_remove(name);
+        }
+        for (name, value) in &self.env {
+            command.env(name, value);
+        }
     }
 
     /// Leaves one variable of this program's own environment out of the started one's.
@@ -131,15 +160,7 @@ impl Program {
     pub fn output_and_pid(&self) -> std::io::Result<(u32, Finished)> {
         let mut command = std::process::Command::new(&self.program);
         command.args(&self.args).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
-        if let Some(dir) = &self.cwd {
-            command.current_dir(dir);
-        }
-        for name in &self.without {
-            command.env_remove(name);
-        }
-        for (name, value) in &self.env {
-            command.env(name, value);
-        }
+        self.configure(&mut command);
         let child = while_starting(|| command.spawn())?;
         let pid = child.id();
         let out = child.wait_with_output()?;
@@ -153,15 +174,7 @@ impl Program {
     pub fn spawn_piped(&self) -> std::io::Result<std::process::Child> {
         let mut command = std::process::Command::new(&self.program);
         command.args(&self.args).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::inherit());
-        if let Some(dir) = &self.cwd {
-            command.current_dir(dir);
-        }
-        for name in &self.without {
-            command.env_remove(name);
-        }
-        for (name, value) in &self.env {
-            command.env(name, value);
-        }
+        self.configure(&mut command);
         while_starting(|| command.spawn())
     }
 
@@ -171,15 +184,7 @@ impl Program {
     pub fn spawn_piped_all(&self) -> std::io::Result<std::process::Child> {
         let mut command = std::process::Command::new(&self.program);
         command.args(&self.args).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
-        if let Some(dir) = &self.cwd {
-            command.current_dir(dir);
-        }
-        for name in &self.without {
-            command.env_remove(name);
-        }
-        for (name, value) in &self.env {
-            command.env(name, value);
-        }
+        self.configure(&mut command);
         #[cfg(windows)]
         {
             use std::os::windows::process::CommandExt as _;
@@ -202,15 +207,7 @@ impl Program {
         let (parent_stderr, child_stderr) = overlapped_pipe_pair(false)?;
         let mut command = std::process::Command::new(&self.program);
         command.args(&self.args).stdin(child_stdin).stdout(child_stdout).stderr(child_stderr);
-        if let Some(dir) = &self.cwd {
-            command.current_dir(dir);
-        }
-        for name in &self.without {
-            command.env_remove(name);
-        }
-        for (name, value) in &self.env {
-            command.env(name, value);
-        }
+        self.configure(&mut command);
         {
             use std::os::windows::process::CommandExt as _;
             command.creation_flags(windows_sys::Win32::System::Threading::CREATE_NO_WINDOW);
@@ -236,15 +233,7 @@ impl Program {
     pub fn outcome_within(&self, limit: std::time::Duration) -> CommandOutcome {
         let mut command = std::process::Command::new(&self.program);
         command.args(&self.args).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
-        if let Some(dir) = &self.cwd {
-            command.current_dir(dir);
-        }
-        for name in &self.without {
-            command.env_remove(name);
-        }
-        for (name, value) in &self.env {
-            command.env(name, value);
-        }
+        self.configure(&mut command);
         match while_starting(|| command.spawn()) {
             Ok(mut child) => CommandOutcome::of_started(&mut child, limit),
             Err(why) => CommandOutcome::NotStarted(why),
@@ -263,15 +252,7 @@ impl Program {
         use std::time::{Duration, Instant};
         let mut command = std::process::Command::new(&self.program);
         command.args(&self.args).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null());
-        if let Some(dir) = &self.cwd {
-            command.current_dir(dir);
-        }
-        for name in &self.without {
-            command.env_remove(name);
-        }
-        for (name, value) in &self.env {
-            command.env(name, value);
-        }
+        self.configure(&mut command);
         #[cfg(windows)]
         {
             use std::os::windows::process::CommandExt as _;
@@ -372,15 +353,7 @@ impl Program {
         use std::io::{BufRead as _, Read as _};
         let mut command = std::process::Command::new(&self.program);
         command.args(&self.args).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
-        if let Some(dir) = &self.cwd {
-            command.current_dir(dir);
-        }
-        for name in &self.without {
-            command.env_remove(name);
-        }
-        for (name, value) in &self.env {
-            command.env(name, value);
-        }
+        self.configure(&mut command);
         #[cfg(unix)]
         {
             use std::os::unix::process::CommandExt as _;
@@ -439,6 +412,17 @@ impl Program {
 }
 
 impl Conversation {
+    /// An owner can request the end of this exact process tree while another
+    /// thread waits for output. The conversation still reaps its child.
+    pub fn root(&self) -> Option<&tree::Root> {
+        self.root.as_ref()
+    }
+
+    /// The complete prompt was supplied as an argument. Never wait for more on stdin.
+    pub fn close_input(&mut self) {
+        self.input.take();
+    }
+
     /// Writes `line` and a line end to the program's input.
     ///
     /// # Errors
@@ -634,6 +618,13 @@ mod tests {
         let stuck = Program::new("/bin/sh").args(["-c", "sleep 30"]);
         assert_eq!(stuck.ended_within(Duration::from_millis(200)).unwrap(), None);
         assert!(began.elapsed() < Duration::from_secs(5), "it was waited for to its end");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_clean_environment_includes_only_what_the_caller_supplied() {
+        let done = Program::new("/usr/bin/env").clear_env().env("ONLY", "explicit").output().unwrap();
+        assert_eq!(done.stdout, b"ONLY=explicit\n");
     }
 
     #[test]

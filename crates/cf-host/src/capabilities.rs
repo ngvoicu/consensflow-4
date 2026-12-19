@@ -879,21 +879,21 @@ fn run_verify_probes(
     outcomes
 }
 
-/// RAII private temporary directory for zero-cost local `Verify` probes (`0700` on Unix via
+/// Private temporary directory for isolated probes (`0700` on Unix via
 /// [`crate::launch_files::make_folder`], automatically cleaned on drop).
-struct ProbeTempDir {
+pub(crate) struct ProbeTempDir {
     path: PathBuf,
 }
 
 impl ProbeTempDir {
-    fn new(prefix: &str) -> std::io::Result<Self> {
+    pub(crate) fn new(prefix: &str) -> std::io::Result<Self> {
         let dir =
             std::env::temp_dir().join(format!("cf4-{prefix}-{}-{}", std::process::id(), uuid::Uuid::new_v4().simple()));
         crate::launch_files::make_folder(&dir)?;
         Ok(Self { path: dir })
     }
 
-    fn path(&self) -> &Path {
+    pub(crate) fn path(&self) -> &Path {
         &self.path
     }
 }
@@ -2055,7 +2055,6 @@ exec /bin/sleep 60
                     pass: "pass-chief",
                     tier: None,
                     roles: &[],
-                    backup_of: None,
                 },
                 now_ms,
             )
@@ -2780,7 +2779,6 @@ args = ["-y", "@playwright/mcp"]
                     pass: "pass-chief",
                     tier: None,
                     roles: &[],
-                    backup_of: None,
                 },
                 now_ms,
             )

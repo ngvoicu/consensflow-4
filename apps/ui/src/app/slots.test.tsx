@@ -10,9 +10,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import type { BoardCall } from "../bindings/BoardCall";
 import type { BoardView } from "../bindings/BoardView";
 import type { HostResponse } from "../bindings/HostResponse";
-import type { LimitView } from "../bindings/LimitView";
 import type { MemberView } from "../bindings/MemberView";
-import type { MoveView } from "../bindings/MoveView";
 import type { TaskView } from "../bindings/TaskView";
 import type { Bridge } from "../host/bridge";
 import { NewProjectDialog, ProjectSettingsDialog } from "./ProjectDialogs";
@@ -69,50 +67,14 @@ const bridge: Bridge = {
         },
       };
     }
-    if (call.call === "memberAdd" || call.call === "memberBackup") {
-      return {
-        kind: "board",
-        reply: {
-          reply: "member",
-          member: {
-            name: call.call === "memberAdd" ? call.name : (call.name ?? `${call.of}-backup`),
-            role: call.call === "memberAdd" ? call.role : "worker",
-            harness: call.harness,
-            model: call.model,
-            effort: call.effort,
-            modelName: call.model,
-            args: call.args,
-            paneId: null,
-            running: false,
-            status: null,
-            unread: 0,
-            held: null,
-            stopped: false,
-            startedOn: null,
-            restartsAtRest: false,
-            switchingTo: null,
-            atRest: false,
-            note: null,
-            backupOf: call.call === "memberBackup" ? call.of : null,
-            terminals: [],
-            tier: call.call === "memberAdd" ? call.tier : "standard",
-          },
-        },
-      };
+    if (call.call === "memberAdd") {
+      const { name, role, harness, model, effort, args, tier } = call;
+      return { kind: "board", reply: {
+        reply: "member", member: member(name, { role, harness, model, effort, modelName: model, args, tier }),
+      } };
     }
     if (call.call === "memberChange") {
       return { kind: "board", reply: { reply: "memberChanged", member: { ...member(call.name), harness: call.harness, model: call.model, effort: call.effort } } };
-    }
-    if (call.call === "memberToBackup") {
-      // The member the host replies with has its own role: a Lead's swap, or a worker's move.
-      const swap = call.name.startsWith("lead");
-      return {
-        kind: "board",
-        reply: {
-          reply: "memberSwitched",
-          member: member(call.name, swap ? { role: "lead", tier: null } : {}),
-        },
-      };
     }
     if (call.call === "memberRemove") {
       return {
@@ -120,7 +82,6 @@ const bridge: Bridge = {
         reply: {
           reply: "memberRemoved",
           name: call.name,
-          backup: null,
           handed_over_tasks: 0,
           handed_over_messages: 0,
         },
@@ -149,7 +110,7 @@ const member = (name: string, over: Partial<MemberView> = {}): MemberView => ({
   switchingTo: null,
   atRest: false,
   note: null,
-  backupOf: null,
+  availability: { state: "available" },
   terminals: [],
   tier: "standard",
   ...over,
@@ -262,8 +223,7 @@ describe("Project settings: Leadership & team slots", () => {
   const team = [
     member("chief", { role: "chief", tier: null }),
     member("w1", { running: true }),
-    member("w1-backup", { backupOf: "w1" }),
-    member("w2", { stopped: true }),
+    member("w2", { stopped: true, availability: { state: "stopped" } }),
     member("r2", { role: "reviewer", tier: "complex" }),
     member("d1", { role: "designer", tier: null, harness: "codex", model: null, effort: null }),
   ];
@@ -286,12 +246,11 @@ describe("Project settings: Leadership & team slots", () => {
     expect(page.querySelector(".slot-give")).toBeNull();
   });
 
-  it("keeps two Leads in one section outside the tier table: one count, statuses, backups, and inline Hire, backup and Fire", async () => {
+  it("shows each Lead once above the table and keeps Hire and Fire in its section", async () => {
     const twoLeads = [
       member("chief", { role: "chief", tier: null }),
       member("lead1", { role: "lead", tier: null, running: true }),
-      member("lead1-backup", { role: "lead", tier: null, backupOf: "lead1" }),
-      member("lead2", { role: "lead", tier: null, stopped: true }),
+      member("lead2", { role: "lead", tier: null, stopped: true, availability: { state: "stopped" } }),
       member("w1", {}),
       member("d1", { role: "designer", tier: null, harness: "codex", model: null, effort: null }),
     ];
@@ -308,14 +267,12 @@ describe("Project settings: Leadership & team slots", () => {
     const leadCards = [...leads.querySelectorAll(".slot-band-cards > .slot-card")];
     expect(leadCards.map((one) => one.getAttribute("data-member"))).toEqual(["lead1", "lead2"]);
     expect(leadCards.every((one) => one.getAttribute("data-role") === "lead")).toBe(true);
-    // Status and backup of each, as on any card.
     expect(words(leadCards[0]!)).toContain("Pi · openai/luna · low");
     expect(words(leadCards[0]!)).toContain("running");
-    expect(words(leadCards[0]!)).toContain("backup @lead1-backup");
     expect(words(leadCards[1]!)).toContain("stopped");
     const tools = (card: Element) => [...card.querySelectorAll(".slot-tools button")].map((one) => one.getAttribute("aria-label"));
-    expect(tools(leadCards[0]!)).toEqual(["Edit lead1", "Switch lead1", "Switch lead1 to backup", "Change the backup of lead1", "Fire the backup of lead1"]);
-    expect(tools(leadCards[1]!)).toEqual(["Edit lead2", "Switch lead2", "Add a backup for lead2"]);
+    expect(tools(leadCards[0]!)).toEqual(["Edit lead1", "Switch lead1"]);
+    expect(tools(leadCards[1]!)).toEqual(["Edit lead2", "Switch lead2"]);
     expect(button(leadCards[0]!, "Fire lead1").disabled).toBe(false);
     // The next free place comes after the cards, said without a second count.
     const free = leads.querySelector(".slot-band-cards > .slot-empty:last-child")!;
@@ -345,23 +302,11 @@ describe("Project settings: Leadership & team slots", () => {
     await press(hireForm, "Hire");
     expect(calls.filter((call) => call.call === "memberAdd")).toMatchObject([{ name: "lead3", role: "lead", tier: null, harness: "pi" }]);
 
-    // A backup's form opens in the same place, for the Lead it was asked for.
-    await press(leads, "Add a backup for lead2");
-    const backupForm = leads.querySelector(":scope > .slot-open-row form")!;
-    expect(backupForm).not.toBeNull();
-    expect(table.querySelector(".slot-open-row")).toBeNull();
-    set(field(page, "Harness for the backup of lead2"), "pi");
-    await press(backupForm, "Hire");
-    expect(calls.filter((call) => call.call === "memberBackup")).toMatchObject([{ of: "lead2", name: "lead2-backup", harness: "pi" }]);
-
-    // Firing a Lead, or its backup, asks on its own card, as a worker's does: no handover opens.
     const asked = (card: Element) => words(card.querySelector(".slot-fire-confirm span"));
     await press(leads, "Fire lead2");
     expect(asked(leadCards[1]!)).toBe("Fire @lead2?");
-    await press(leads, "Fire the backup of lead1");
-    expect(asked(leadCards[0]!)).toBe("Fire @lead1-backup?");
     await press(leads, "Fire lead1");
-    expect(asked(leadCards[0]!)).toBe("Fire @lead1? Its backup @lead1-backup leaves with it.");
+    expect(asked(leadCards[0]!)).toBe("Fire @lead1?");
     // One question at a time, and nothing of the old handover anywhere.
     expect(page.querySelectorAll(".slot-fire-confirm")).toHaveLength(1);
     expect(page.querySelector(".staff-add-lead-fire, [aria-label^='Hand over work from']")).toBeNull();
@@ -386,7 +331,7 @@ describe("Project settings: Leadership & team slots", () => {
     expect(page.querySelector("table.slots .slot-open-row")).toBeNull();
   });
 
-  it("shows a raised holder card with top-right Fire, status, backup, and disables Fire with refusal reason when busy", async () => {
+  it("shows a raised holder card with top-right Fire, status, and disables Fire with refusal reason when busy", async () => {
     const busyTasks = [task("T-4", "w1", "working")];
     const page = await drawn(<ProjectSettingsDialog bridge={bridge} board={board(team, busyTasks)} onChanged={() => undefined} onClose={() => undefined} />);
     const worker = cell(page, "standard worker");
@@ -396,7 +341,7 @@ describe("Project settings: Leadership & team slots", () => {
     const w1 = worker.querySelector(".slot-holder");
     expect(words(w1)).toContain("Pi · openai/luna · low");
     expect(words(w1)).toContain("busy on T-4");
-    expect(words(w1)).toContain("backup @w1-backup");
+    expect(words(w1)).not.toMatch(/backup/i);
     // Fire on w1 is disabled with exact board refusal reason because it holds T-4.
     const fireW1 = button(w1!, "Fire w1");
     expect(fireW1.disabled).toBe(true);
@@ -427,21 +372,7 @@ describe("Project settings: Leadership & team slots", () => {
     await press(r2Card, "Fire r2");
     expect(calls.filter((call) => call.call === "memberRemove")).toEqual([]);
     await press(r2Card, "Confirm fire r2");
-    // Firing a backup asks first too.
-    await press(page, "Fire the backup of w1");
     expect(calls.filter((call) => call.call === "memberRemove")).toEqual([{ call: "memberRemove", name: "r2" }]);
-    expect(page.textContent).toContain("Fire @w1-backup?");
-    await press(page, "Confirm fire the backup of w1");
-    expect(calls.filter((call) => call.call === "memberRemove")).toEqual([
-      { call: "memberRemove", name: "r2" },
-      { call: "memberRemove", name: "w1-backup" },
-    ]);
-
-    await press(page, "Add a backup for r2");
-    expect(page.querySelector("tr[data-role='reviewer'] + tr.slot-open-row form")).not.toBeNull();
-    set(field(page, "Harness for the backup of r2"), "pi");
-    await press(page.querySelector("tr.slot-open-row form")!, "Hire");
-    expect(calls.filter((call) => call.call === "memberBackup")).toMatchObject([{ of: "r2", name: "r2-backup", harness: "pi", model: "openai/luna" }]);
 
     // Edit keeps Role locked as a badge and Tier editable.
     await press(page, "Edit w1");
@@ -454,44 +385,17 @@ describe("Project settings: Leadership & team slots", () => {
     expect(calls.filter((call) => call.call === "memberTier")).toEqual([{ call: "memberTier", name: "w1", tier: "complex" }]);
   });
 
-  it("hires tier-less Leads inside Team slots and supports Switch to backup", async () => {
+  it("hires tier-less Leads inside Team slots", async () => {
     const page = await drawn(<ProjectSettingsDialog bridge={bridge} board={board(team)} onChanged={() => undefined} onClose={() => undefined} />);
     await press(page, "Hire lead");
     set(field(page, "Harness for the new team member"), "pi");
     await press(page.querySelector("form.staff-add")!, "Hire");
     expect(calls.filter((call) => call.call === "memberAdd")).toMatchObject([{ role: "lead", tier: null }]);
-
-    // Running Lead with a backup exposes Switch to backup with After turn / Now confirmation.
-    const withLeadBackup = [
-      member("chief", { role: "chief", tier: null }),
-      member("lead1", { role: "lead", tier: null, running: true }),
-      member("lead1-backup", { role: "lead", tier: null, backupOf: "lead1" }),
-    ];
-    const page2 = await drawn(<ProjectSettingsDialog bridge={bridge} board={board(withLeadBackup)} onChanged={() => undefined} onClose={() => undefined} />);
-    const leadCard = cell(page2, "lead").querySelector(".slot-holder")!;
-    await press(leadCard, "Switch to backup");
-    await press(leadCard, "Now");
-    expect(calls.filter((call) => call.call === "memberToBackup")).toEqual([{ call: "memberToBackup", name: "lead1", now: true }]);
   });
 
-  // `QM-08`, `QM-09`, `QM-13`: Settings words every limit with the one formatter, offers Try
-  // again from the host's facts, and tells each outcome as the host replied. Times are local
-  // clock times, built from local parts: Wednesday 13 January 2027, 15:00.
   const clockAt = (hour: number, minute: number) => new Date(2027, 0, 13, hour, minute).getTime();
   const NOW = clockAt(15, 0);
   const atNow = () => vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"], now: NOW });
-  const heldLimit = (over: Partial<LimitView> = {}): LimitView => ({
-    kind: "usage", heading: "Usage limit reached", atMs: clockAt(14, 2), task: "T-9",
-    coverage: { state: "held", why: { reason: "noBackup" } }, next: { kind: "afterHeld", task: "T-9" }, ...over,
-  });
-  const seatLimit = (coverage: LimitView["coverage"]): LimitView => {
-    const seat = heldLimit({ next: { kind: "notRunning" } });
-    delete seat.task;
-    return coverage ? { ...seat, coverage } : seat;
-  };
-  const pause = (heading = "Model unavailable", untilMs = NOW + 30 * 60_000): LimitView => ({
-    kind: heading === "Model unavailable" ? "model" : "errors", heading, pauseUntilMs: untilMs, next: { kind: "notRunning" },
-  });
   const settings = (members: MemberView[], tasks: TaskView[] = [], paused = false) => (
     <ProjectSettingsDialog
       bridge={bridge} board={{ ...board(members, tasks), project: { ...board([]).project, paused } }}
@@ -501,541 +405,164 @@ describe("Project settings: Leadership & team slots", () => {
   const chief = () => member("chief", { role: "chief", tier: null });
   /** A member's own card: a slot's holder, or a Leadership card. */
   const slot = (page: HTMLElement, name: string) => page.querySelector<HTMLElement>(`:is(.slot-card, .leader-card)[data-member="${name}"]`)!;
-  const limits = (within: Element) => [...within.querySelectorAll(".member-cooldown")].map((one) => [one.getAttribute("data-tone"), words(one)]);
   const told = (page: HTMLElement) => ({
     done: [...page.querySelectorAll('.dialog-note[role="status"]')].map((one) => [one.getAttribute("data-tone"), words(one)]),
     failed: [...page.querySelectorAll('.dialog-refusal[role="alert"]')].map(words),
   });
   const started = (shown: MemberView, failed: string | null = null): HostResponse => ({ kind: "board", reply: { reply: "memberStarted", member: shown, failed } });
 
-  it("shows the board's pause on a slot card as a clock time, and says what Try again ended", async () => {
-    atNow();
-    // An older host: one stored sentence and an end. It becomes a heading and the pause, nothing else.
-    const older = member("w1", { cooldownReason: "its model is unavailable or has been moved", cooldownUntilMs: NOW + 30 * 60_000 });
-    const own = member("w2", { tier: "complex", limit: pause() });
-    answers.memberStart = () => started(member("w2", { tier: "complex" }));
-    const page = await drawn(settings([chief(), older, own]));
-    const card = cell(page, "standard worker").querySelector(".slot-card")!;
-    expect(limits(card)).toEqual([["neutral", "Model unavailable · Board pause ends 15:30"]]);
-    expect(card.querySelector(".member-cooldown time")?.getAttribute("datetime")).toBe(new Date(NOW + 30 * 60_000).toISOString());
-    expect(words(card)).not.toMatch(/Reported|its model is unavailable|cooldown|in ~/i);
-    // An older host's pause offers no retry (QM-A26). The pause a host of today sends as a fact does.
-    expect(card.querySelector('button[aria-label^="Try "]')).toBeNull();
-    await press(page, "Try @w2 again now: ends its board pause");
-    expect(calls.filter((call) => call.call === "memberStart")).toEqual([{ call: "memberStart", name: "w2" }]);
-    expect(told(page)).toEqual({ done: [["ok", "Board pause ended for @w2."]], failed: [] });
+  const blocked = (change: Partial<Extract<MemberView["availability"], { state: "blocked" }>> = {}): MemberView["availability"] => ({
+    state: "blocked", kind: "usage", key: { incident: 19, version: 7 }, sinceMs: NOW, actions: ["tryAgain"], ...change,
   });
 
-  it("words every limit from the host's facts on its own card, and offers Try again only where they do: Chief, Counsel, Lead and backups", async () => {
+  it("uses the current block once per card, with a local retry time and no technical detail", async () => {
     atNow();
-    const team = [
-      member("chief", { role: "chief", tier: null, harness: "codex", limit: seatLimit(undefined) }),
-      member("counsel", { role: "counsel", tier: null, harness: "muse", limit: pause("Paused after errors") }),
-      member("lead1", { role: "lead", tier: null, harness: "devin", limit: seatLimit({ state: "swapped", runsOn: "lead1-b" }) }),
-      member("lead1-b", { role: "lead", tier: null, backupOf: "lead1" }),
-      member("w1", {
-        running: true,
-        limit: heldLimit({ heading: "Fable limit reached", task: "T-21", providerResetMs: clockAt(16, 25), coverage: { state: "moved", to: "w1-backup" }, next: { kind: "afterTask", task: "T-21", on: "w1-backup" } }),
-      }),
-      member("w1-backup", { backupOf: "w1", harness: "agy", limit: pause() }),
-      member("fe2", { role: "frontend", harness: "claude", limit: heldLimit() }),
-      member("w4", { tier: "complex", running: true, limit: { kind: "rate", heading: "Rate limited by provider", task: "T-12", next: { kind: "afterTask", task: "T-12", on: "w4" } } }),
-      member("w5", { tier: "light" }),
-    ];
-    const tasks = [task("T-9", "fe2", "working"), task("T-21", "w1-backup", "working"), task("T-12", "w4", "working")];
-    const page = await drawn(settings(team, tasks));
-    // The list is a row for each member with a limit of its own, in the board's order.
-    expect([...page.querySelectorAll(".board-cooldowns > li")].map((one) => one.getAttribute("data-limit-member")))
-      .toEqual(["chief", "counsel", "lead1", "w1", "w1-backup", "fe2", "w4"]);
-    expect(page.querySelector(".board-cooldowns")?.getAttribute("aria-label")).toBe("Limits and holds");
-    // Settings repeats what the Board announces: it tells a screen reader of no hold itself.
-    expect(page.querySelector('.board-cooldowns [role="status"], .member-cooldown [role="status"]')).toBeNull();
-    expect(limits(slot(page, "chief"))).toEqual([["hold", "Usage limit reached · refused 14:02 · provider gave no reset time Its work on hold · no backup"]]);
-    expect(limits(slot(page, "counsel"))).toEqual([["neutral", "Paused after errors · Board pause ends 15:30"]]);
-    expect(limits(slot(page, "lead1"))).toEqual([[
-      "neutral", "Usage limit reached · refused 14:02 · provider gave no reset time Seat now runs its backup's model; the refused runs are on @lead1-b",
-    ]]);
-    // A primary's own limit, then its backup's own under the backup's name: a backup is not marked for taking a task over.
-    expect(limits(slot(page, "w1"))).toEqual([
-      ["neutral", "Fable limit reached · refused 14:02 on T-21 · provider resets 16:25 T-21 now with @w1-backup (backup) Takes new tasks once @w1-backup finishes T-21"],
-      ["neutral", "Model unavailable · Board pause ends 15:30"],
-    ]);
-    expect([...slot(page, "w1").querySelectorAll(".member-meta, .member-cooldown")].map(words).slice(-2)).toEqual([
-      "backup @w1-backup", "Model unavailable · Board pause ends 15:30",
-    ]);
-    expect(limits(slot(page, "fe2"))).toEqual([[
-      "hold", "Usage limit reached · refused 14:02 on T-9 · provider gave no reset time T-9 on hold · no backup New tasks wait until T-9 is reassigned, resumed or cancelled",
-    ]]);
-    expect(words(slot(page, "fe2"))).toContain("has T-9");
-    expect(limits(slot(page, "w4"))).toEqual([["neutral", "Rate limited by provider on T-12 Takes new tasks once @w4 finishes T-12"]]);
-    expect(limits(slot(page, "w5"))).toEqual([]);
-    // Try again where the facts offer it: a refused seat by its name alone, a held task and a live
-    // rate error by their task, a paused backup by its own name. None where the backup has the
-    // task, and none for a Lead whose swap is done.
-    expect([...page.querySelectorAll('button[aria-label^="Try "]')].map((el) => [el.closest("[data-member]")?.getAttribute("data-member"), words(el), el.getAttribute("aria-label")])).toEqual([
-      ["chief", "Try @chief again now", "Try @chief again now"],
-      ["counsel", "Try @counsel again now", "Try @counsel again now: ends its board pause"],
-      ["w4", "Try @w4 again now", "Try @w4 again now: resumes T-12"],
-      ["w1", "Try @w1-backup again now", "Try @w1-backup again now: ends its board pause"],
-      ["fe2", "Try @fe2 again now", "Try @fe2 again now: resumes T-9"],
-    ]);
-    expect(words(page)).not.toMatch(/Reported|cooldown|cooling|scope unknown|routing pause|in ~\d/i);
-    await press(page, "Try @w1-backup again now: ends its board pause");
-    await press(page, "Try @chief again now");
-    expect(calls.filter((call) => call.call === "memberStart")).toEqual([{ call: "memberStart", name: "w1-backup" }, { call: "memberStart", name: "chief" }]);
-  });
-
-  it("keeps the refusal on its member's card once its held task was given on, with no Try again, and marks neither the taker nor the backup (QM-A32)", async () => {
-    atNow();
-    // What the host sends after `task assign T-9 w4`: @w3's fact is `moved` with who moved it, and its slot is free again.
-    const team = (by: string) => [
+    const page = await drawn(settings([
       chief(),
-      member("w3", { limit: heldLimit({ coverage: { state: "moved", to: "w4", by }, next: { kind: "triesFirst" } }) }),
-      member("w3-b", { backupOf: "w3" }),
-      member("w4", { tier: "complex", harness: "pi", running: true }),
-    ];
-    const tasks = [task("T-9", "w4", "working")];
-    const FACT = "Usage limit reached · refused 14:02 on T-9 · provider gave no reset time";
-    const page = await drawn(settings(team("chief"), tasks));
-    // Neutral, on the refused member alone: its own card, and the one row of the list.
-    expect(limits(slot(page, "w3"))).toEqual([["neutral", `${FACT} T-9 moved to @w4 by @chief Its next new task tries @w3 first.`]]);
-    expect([...page.querySelectorAll(".board-cooldowns > li")].map((one) => [one.getAttribute("data-limit-member"), one.querySelector("[data-limit]")?.getAttribute("data-tone")])).toEqual([["w3", "neutral"]]);
-    // The member that has the task now is not marked for taking it, and the backup that never took it is not named as having it.
-    expect(limits(slot(page, "w4"))).toEqual([]);
-    expect(words(slot(page, "w4"))).toContain("busy on T-9");
-    expect(words(slot(page, "w3"))).not.toMatch(/(has|busy on) T-9/);
-    // Nothing is held, so nothing is offered to try, and no task of @w3's is under way to move.
-    expect(page.querySelector('button[aria-label^="Try "]')).toBeNull();
-    expect(slot(page, "w3").querySelector('[aria-label^="Move "]')).toBeNull();
-    // Given by the person: the same fact, with that said.
-    await act(async () => root?.render(settings(team("you"), tasks)));
-    expect(limits(slot(page, "w3"))).toEqual([["neutral", `${FACT} T-9 moved to @w4 by you Its next new task tries @w3 first.`]]);
-    expect(page.querySelector('button[aria-label^="Try "]')).toBeNull();
-    expect(words(page)).not.toMatch(/Reported|cooldown|cooling|scope unknown|routing pause|in ~\d|on hold/i);
-    expect(calls.some((call) => call.call === "memberStart" || call.call === "memberToBackup")).toBe(false);
+      member("w1", {
+        availability: blocked({ task: "T-9", retryAtMs: clockAt(15, 30) }),
+        limit: { kind: "usage", heading: "Technical provider diagnostic", atMs: NOW },
+      }),
+      member("w2", { availability: blocked({ kind: "credit", actions: ["verifyAccess"] }) }),
+      member("lead1", { role: "lead", tier: null, availability: blocked({ actions: ["switch"] }) }),
+    ], [task("T-9", "w1", "working")]));
+    expect(words(slot(page, "w1"))).toContain("Blocked · Usage limit reached · T-9 · Retry at 15:30");
+    expect(words(slot(page, "w1"))).not.toMatch(/busy|ready|running|technical/i);
+    expect(words(slot(page, "w2"))).toContain("Blocked · Credits exhausted");
+    expect(words(slot(page, "w2"))).not.toMatch(/Try again|Retry at|T-9/);
+    expect(words(slot(page, "lead1"))).not.toMatch(/ready|Try again/i);
+    expect(button(slot(page, "lead1"), "Switch lead1")).toBeTruthy();
+    expect(page.querySelector(".board-cooldowns")).toBeNull();
+    expect(page.querySelectorAll('[aria-label^="Try @"]')).toHaveLength(1);
   });
 
-  it("withholds Try again after the person's Stop, in a paused project, and while a stop is unconfirmed", async () => {
-    atNow();
-    const guarded = member("w3", { limit: heldLimit(), boardLinks: [{ task: "T-9", state: "endUnconfirmed", sinceMs: NOW, action: "personInspect" }] });
-    const page = await drawn(settings([member("w1", { stopped: true, limit: heldLimit() }), guarded, member("chief", { role: "chief", tier: null, stopped: true, limit: seatLimit(undefined) })]));
-    // Each still says what is recorded of it.
-    expect(page.querySelectorAll(".member-cooldown")).toHaveLength(3);
-    expect(page.querySelector('button[aria-label^="Try "]')).toBeNull();
-    act(() => root?.unmount());
-    document.body.replaceChildren();
-    const inPaused = await drawn(settings([member("w1", { limit: heldLimit() }), member("w2", { tier: "complex", limit: pause() })], [], true));
-    expect(inPaused.querySelectorAll(".member-cooldown")).toHaveLength(2);
-    expect(inPaused.querySelector('button[aria-label^="Try "]')).toBeNull();
+  it("sends the exact owner claim and never treats a receipt as verified access", async () => {
+    const who = member("w1", { availability: blocked({ task: "T-4" }) });
+    const retrying = member("w1", { availability: blocked({ task: "T-4", retrying: true }) });
+    answers.memberRetry = () => ({ kind: "board", reply: { reply: "member", member: retrying } });
+    const page = await drawn(settings([chief(), who]));
+    await press(slot(page, "w1"), "Try @w1 again now");
+    expect(calls.filter((c) => c.call === "memberRetry" || c.call === "memberStart")).toEqual([
+      { call: "memberRetry", name: "w1", key: { incident: 19, version: 7 } },
+    ]);
+    expect(told(page)).toEqual({ done: [[null, "Retry requested for @w1."]], failed: [] });
+    await act(async () => root?.render(settings([chief(), retrying])));
+    expect(words(slot(page, "w1"))).toContain("Blocked · Usage limit reached · T-4 · Retrying");
+    expect(words(slot(page, "w1"))).not.toMatch(/Try again|ready/i);
+    await act(async () => root?.render(settings([chief(), member("w1")])));
+    expect(words(slot(page, "w1"))).toContain("ready");
+    expect(words(slot(page, "w1"))).not.toContain("Blocked");
   });
 
-  it("offers no Try again in Settings while the project is paused, from the project's own state, and offers it again on Resume (QM-A28)", async () => {
-    atNow();
-    // What a host sends for a paused project: the same facts, with `notRunning`. No member says it is paused.
-    const notRunning = { next: { kind: "notRunning" } } as const;
+  it("keeps a stale retry refusal visible and uses the updated key on a new explicit click", async () => {
+    const owner = (version: number) => member("chief", { role: "chief", tier: null, availability: blocked({key: {incident: 5, version}}) });
+    const page = await drawn(settings([owner(1)]));
+    answers.memberRetry = () => ({ kind: "error", code: "refused", message: "Block changed." });
+    await press(page, "Try @chief again now");
+    expect(told(page)).toEqual({done: [], failed: ["Block changed."]});
+    await act(async () => root?.render(settings([owner(2)])));
+    expect(calls.filter((c) => c.call === "memberRetry")).toHaveLength(1);
+    await press(page, "Try @chief again now");
+    expect(calls.filter((c) => c.call === "memberRetry")).toEqual([
+      {call: "memberRetry", name: "chief", key: {incident: 5, version: 1}},
+      {call: "memberRetry", name: "chief", key: {incident: 5, version: 2}},
+    ]);
+  });
+
+  it("honors stopped, paused, stopping and unavailable actions, including in the standing seat editor", async () => {
     const team = [
-      member("chief", { role: "chief", tier: null, limit: seatLimit(undefined) }),
-      member("counsel", { role: "counsel", tier: null, limit: seatLimit(undefined) }),
-      member("lead1", { role: "lead", tier: null, limit: seatLimit({ state: "swapped", runsOn: "lead1-b" }) }),
-      member("lead1-b", { role: "lead", tier: null, backupOf: "lead1" }),
-      member("w3", { limit: heldLimit(notRunning) }),
-      member("w1", { tier: "complex" }), member("w1-backup", { tier: "complex", backupOf: "w1", limit: pause() }),
-      // The person's Stop, and a stop the board could not confirm: each keeps its own guard after Resume.
-      member("w8", { tier: "light", stopped: true, limit: heldLimit({ task: "T-30", ...notRunning }) }),
-      member("w9", { tier: "critical", limit: heldLimit({ task: "T-31", ...notRunning }), boardLinks: [{ task: "T-31", state: "endUnconfirmed", sinceMs: NOW, action: "personStopThenStart" }] }),
+      member("chief", { role: "chief", tier: null, availability: blocked({ actions: [] }) }),
+      member("lead1", { role: "lead", tier: null, availability: { state: "stopping", task: "T-2", to: "lead2" } }),
+      member("w1", { stopped: true, availability: { state: "stopped" } }),
+      member("w2", { availability: { state: "paused" } }),
+      member("w3", { availability: blocked({ actions: ["reassign"] }) }),
     ];
-    const tasks = [task("T-9", "w3", "working")];
-    const page = await drawn(settings(team, tasks, true));
-    const facts = () => [...page.querySelectorAll(".member-cooldown")].map((one) => [one.closest("[data-member]")?.getAttribute("data-member"), one.getAttribute("data-tone"), words(one)]);
-    const list = () => words(page.querySelector(".board-cooldowns"));
-    const retries = () => [...page.querySelectorAll('button[aria-label^="Try "]')].map((one) => one.getAttribute("aria-label")).sort();
-
-    // Paused: every recorded fact is on show, on its own card and in the list, and nothing offers a retry.
-    const whilePaused = facts();
-    const listPaused = list();
-    expect(whilePaused.map(([name, tone]) => [name, tone])).toEqual([
-      ["chief", "hold"], ["counsel", "hold"], ["lead1", "neutral"], ["w9", "hold"], ["w1", "neutral"], ["w3", "hold"], ["w8", "hold"],
-    ]);
-    expect(retries()).toEqual([]);
-    expect(words(page)).not.toMatch(/Try (@\S+ |backup )?again/);
-
-    // Resumed: the same facts, word for word, and Try again where the facts offer it. The stopped
-    // member and the one whose stop is unconfirmed still offer none.
-    await act(async () => root?.render(settings(team, tasks, false)));
-    expect(facts()).toEqual(whilePaused);
-    expect(list()).toBe(listPaused);
-    expect(retries()).toEqual([
-      "Try @chief again now", "Try @counsel again now", "Try @w1-backup again now: ends its board pause", "Try @w3 again now: resumes T-9",
-    ]);
-
-    // Paused again: the controls go, and not a word of the facts changes.
-    await act(async () => root?.render(settings(team, tasks, true)));
-    expect(facts()).toEqual(whilePaused);
-    expect(list()).toBe(listPaused);
-    expect(retries()).toEqual([]);
-    expect(calls.some((call) => call.call === "memberStart")).toBe(false);
-  });
-
-  it("shows a Lead's swapped seat as a fact with no Try again, running or not, and keeps the retry of a later hold already swapped", async () => {
-    atNow();
-    const team = (lead: Partial<MemberView>) => [
-      chief(), member("lead1", { role: "lead", tier: null, ...lead }), member("lead1-b", { role: "lead", tier: null, backupOf: "lead1" }),
-    ];
-    const swapped = seatLimit({ state: "swapped", runsOn: "lead1-b" });
-    const fact = "Usage limit reached · refused 14:02 · provider gave no reset time Seat now runs its backup's model; the refused runs are on @lead1-b";
-    const retries = (page: HTMLElement) => [...page.querySelectorAll('button[aria-label^="Try "]')].map((one) => one.getAttribute("aria-label"));
-    // The swap is done and its terminal runs: the fact is shown, in the list and on its card, and nothing is offered to try.
-    const page = await drawn(settings(team({ running: true, paneId: "pl", terminals: [{ paneId: "pl", task: null, held: null, status: null, running: true }], limit: swapped })));
-    expect(limits(slot(page, "lead1"))).toEqual([["neutral", fact]]);
-    expect([...page.querySelectorAll(".board-cooldowns > li")].map((one) => one.getAttribute("data-limit-member"))).toEqual(["lead1"]);
-    expect(retries(page)).toEqual([]);
-    expect(words(slot(page, "lead1"))).not.toMatch(/Try (@\S+ )?again/);
-    // Its other controls are as they were.
-    expect(button(slot(page, "lead1"), "Switch lead1 to backup")).toBeTruthy();
-    // The same with its terminal ended.
-    await act(async () => root?.render(settings(team({ off: "ended", limit: swapped }))));
-    expect(limits(slot(page, "lead1"))).toEqual([["neutral", fact]]);
-    expect(retries(page)).toEqual([]);
-    // A later refusal of the swapped seat is a hold of its own: that one is tried again.
-    await act(async () => root?.render(settings(team({ limit: seatLimit({ state: "held", why: { reason: "alreadySwapped" } }) }))));
-    expect(limits(slot(page, "lead1"))).toEqual([["hold", "Usage limit reached · refused 14:02 · provider gave no reset time Blocked · both routes tried"]]);
-    expect(retries(page)).toEqual(["Try @lead1 again now"]);
-    expect(calls.some((call) => call.call === "memberStart")).toBe(false);
-  });
-
-  describe("names and words that agree", () => {
-    it("shows on each Try again in Settings the words its name begins with, a backup's by the backup's own name", async () => {
-      atNow();
-      const team = [
-        member("chief", { role: "chief", tier: null, harness: "codex", limit: seatLimit(undefined) }),
-        member("counsel", { role: "counsel", tier: null, harness: "muse", limit: pause("Paused after errors") }),
-        member("lead1", { role: "lead", tier: null, limit: seatLimit({ state: "held", why: { reason: "alreadySwapped" } }) }),
-        member("lead1-b", { role: "lead", tier: null, backupOf: "lead1" }),
-        // A primary whose backup has its task: only the backup's own pause is tried.
-        member("w1", {
-          running: true,
-          limit: heldLimit({ heading: "Fable limit reached", task: "T-21", coverage: { state: "moved", to: "w1-backup" }, next: { kind: "afterTask", task: "T-21", on: "w1-backup" } }),
-        }),
-        member("w1-backup", { backupOf: "w1", harness: "agy", limit: pause() }),
-        // A primary and its backup, each refused in its own right: two buttons on one card.
-        member("w2", { tier: "complex", limit: heldLimit({ task: "T-30", coverage: { state: "held", why: { reason: "backupBusy", task: "T-31" } }, next: { kind: "afterHeld", task: "T-30" } }) }),
-        member("w2-b", { tier: "complex", backupOf: "w2", limit: heldLimit({ task: "T-31", coverage: { state: "held", why: { reason: "alreadyMoved" } }, next: { kind: "afterHeld", task: "T-31" } }) }),
-        member("fe2", { role: "frontend", harness: "claude", limit: heldLimit() }),
-        member("w4", { tier: "light", running: true, limit: { kind: "rate", heading: "Rate limited by provider", task: "T-12", next: { kind: "afterTask", task: "T-12", on: "w4" } } }),
-      ];
-      const tasks = [task("T-9", "fe2", "working"), task("T-21", "w1-backup", "working"), task("T-30", "w2", "working"), task("T-31", "w2-b", "working"), task("T-12", "w4", "working")];
-      const page = await drawn(settings(team, tasks));
-      const buttons = [...page.querySelectorAll<HTMLButtonElement>('button[aria-label^="Try "]')];
-      // By its name: the card it is on, and the words it shows.
-      expect(Object.fromEntries(buttons.map((one) => [one.getAttribute("aria-label"), [one.closest("[data-member]")?.getAttribute("data-member"), words(one)]]))).toEqual({
-        "Try @chief again now": ["chief", "Try @chief again now"],
-        "Try @counsel again now: ends its board pause": ["counsel", "Try @counsel again now"],
-        "Try @lead1 again now": ["lead1", "Try @lead1 again now"],
-        "Try @w1-backup again now: ends its board pause": ["w1", "Try @w1-backup again now"],
-        "Try @w2 again now: resumes T-30": ["w2", "Try @w2 again now"],
-        "Try @w2-b again now: resumes T-31": ["w2", "Try @w2-b again now"],
-        "Try @fe2 again now: resumes T-9": ["fe2", "Try @fe2 again now"],
-        "Try @w4 again now: resumes T-12": ["w4", "Try @w4 again now"],
-      });
-      // No two are named alike, and none shows only "Try again": a card's two say which member each starts.
-      expect(buttons).toHaveLength(8);
-      for (const one of buttons) {
-        const name = one.getAttribute("aria-label") ?? "";
-        // The words shown begin the name, in one piece and in order: saying them names this button, and this one alone.
-        expect(name.startsWith(words(one)), name).toBe(true);
-        expect(buttons.filter((other) => (other.getAttribute("aria-label") ?? "").includes(words(one))), name).toEqual([one]);
-        // The name is the one thing said of it. What it adds is in a tip on the words, for a pointer.
-        expect([one.getAttribute("title"), one.getAttribute("aria-describedby"), one.getAttribute("aria-description")], name).toEqual([null, null, null]);
-        expect(one.querySelector("[title]")?.getAttribute("title") ?? null, name).toBe(name === words(one) ? null : name);
-      }
-      // Each starts the member it names: the backup's its backup, the primary's its primary.
-      const onCard = (name: string) => [...slot(page, "w2").querySelectorAll<HTMLButtonElement>("button")].find((one) => words(one) === name)!;
-      await act(async () => onCard("Try @w2-b again now").click());
-      await act(async () => onCard("Try @w2 again now").click());
-      await press(page, "Try @w1-backup again now: ends its board pause");
-      expect(calls.filter((call) => call.call === "memberStart")).toEqual([
-        { call: "memberStart", name: "w2-b" }, { call: "memberStart", name: "w2" }, { call: "memberStart", name: "w1-backup" },
-      ]);
-    });
-  });
-
-  const pane = (paneId: string, taskId: string | null, running = true) => ({ paneId, task: taskId, held: null, status: null, running });
-  const without = ({ limit: _gone, ...rest }: MemberView): MemberView => rest;
-
-  it("tells what Try again cleared apart from what it restarted, and a failed start by the host's own task and reason (QM-A20)", async () => {
-    atNow();
-    // Its held task's terminal has ended: pane p9 keeps its last screen.
-    const w3 = member("w3", { limit: heldLimit(), paneId: "p9", terminals: [pane("p9", "T-9", false)] });
-    const page = await drawn(settings([chief(), w3], [task("T-9", "w3", "working")]));
-    const again = () => press(page, "Try @w3 again now: resumes T-9");
-    const STILL = "Still showing for @w3: Usage limit reached · refused 14:02 on T-9 · provider gave no reset time / T-9 on hold · no backup.";
-    const NOT_RUNNING = "The board's reply shows no terminal running for T-9 on @w3.";
-
-    // An unconfirmed stop: nothing was cleared, nothing restarted, and the reason is the host's.
-    answers.memberStart = () => started(w3, "T-9: its terminal did not confirm its stop");
-    await again();
-    expect(told(page)).toEqual({ done: [["pending", STILL]], failed: ["@w3 failed to start: T-9: its terminal did not confirm its stop"] });
-    // A confirmed stop, then a launch that failed: the launch's own reason. With `failed` set the
-    // task stays held, so the hold is neither dropped nor said as cleared.
-    answers.memberStart = () => started(w3, "T-9: no such folder");
-    await again();
-    expect(told(page)).toEqual({ done: [["pending", STILL]], failed: ["@w3 failed to start: T-9: no such folder"] });
-    // Cleared, with nothing shown running yet: said as cleared, and no restart is claimed.
-    answers.memberStart = () => started(without(w3));
-    await again();
-    expect(told(page)).toEqual({ done: [["ok", "Hold cleared: T-9."], ["pending", NOT_RUNNING]], failed: [] });
-    // Cleared and its task running in a new pane: each said on its own line.
-    answers.memberStart = () => started(member("w3", { running: true, paneId: "p10", terminals: [pane("p10", "T-9")] }));
-    await again();
-    expect(told(page)).toEqual({ done: [["ok", "Hold cleared: T-9."], ["ok", "T-9 restarted on @w3."]], failed: [] });
-    // Still recorded and not running: no success of any kind.
-    answers.memberStart = () => started(w3);
-    await again();
-    expect(told(page)).toEqual({ done: [["pending", NOT_RUNNING], ["pending", STILL]], failed: [] });
-    // A refusal changes nothing, and is said where it was pressed in the host's words.
-    answers.memberStart = () => ({ kind: "error", code: "refused", message: "w3: its terminal did not confirm its stop" });
-    await again();
-    expect(told(page)).toEqual({ done: [], failed: ["w3: its terminal did not confirm its stop"] });
-    expect(calls.filter((call) => call.call === "memberStart")).toHaveLength(6);
-  });
-
-  it("claims no restart for a terminal that was already running: a live rate error, a standing member, a cleared pause (QM-A20)", async () => {
-    atNow();
-    const rate: LimitView = { kind: "rate", heading: "Rate limited by provider", task: "T-12", next: { kind: "afterTask", task: "T-12", on: "w4" } };
-    const w4 = member("w4", { running: true, paneId: "p12", terminals: [pane("p12", "T-12")], limit: rate });
-    const refused = member("chief", { role: "chief", tier: null, running: true, paneId: "pc", terminals: [pane("pc", null)], limit: seatLimit(undefined) });
-    const w5 = member("w5", { tier: "complex", running: true, paneId: "p3", terminals: [pane("p3", "T-3")], limit: pause() });
-    const page = await drawn(settings([refused, w4, w5], [task("T-12", "w4", "working"), task("T-3", "w5", "working")]));
-    const rateAgain = () => press(page, "Try @w4 again now: resumes T-12");
-    const STILL_RATE = "Still showing for @w4: Rate limited by provider on T-12.";
-    const SAME = "T-12 was already running on @w4: the board's reply shows no new start.";
-
-    // The same pane and the same fact come back: nothing was cleared, and nothing restarted.
-    answers.memberStart = () => started(w4);
-    await rateAgain();
-    expect(told(page)).toEqual({ done: [["pending", SAME], ["pending", STILL_RATE]], failed: [] });
-    // The fact is gone and the pane is the same one: cleared, and still no restart.
-    answers.memberStart = () => started(without(w4));
-    await rateAgain();
-    expect(told(page)).toEqual({ done: [["ok", "Cleared for @w4: Rate limited by provider."], ["pending", SAME]], failed: [] });
-    // A new pane for that task is its restart, said apart from the fact the host still records.
-    answers.memberStart = () => started({ ...w4, paneId: "p13", terminals: [pane("p13", "T-12")] });
-    await rateAgain();
-    expect(told(page)).toEqual({ done: [["ok", "T-12 restarted on @w4."], ["pending", STILL_RATE]], failed: [] });
-    // Another task's new pane is not this task's restart.
-    answers.memberStart = () => started({ ...w4, terminals: [pane("p12", "T-12"), pane("p14", "T-13")] });
-    await rateAgain();
-    expect(told(page)).toEqual({ done: [["pending", SAME], ["pending", STILL_RATE]], failed: [] });
-    // Rejected: the host's words, and nothing else.
-    answers.memberStart = () => ({ kind: "error", code: "refused", message: "w4: the terminal is busy" });
-    await rateAgain();
-    expect(told(page)).toEqual({ done: [], failed: ["w4: the terminal is busy"] });
-
-    // A standing member's own terminal: the same pane with the same fact, then with its hold cleared, then a new pane.
-    const SAME_SEAT = "@chief was already running: the board's reply shows no new start.";
-    answers.memberStart = () => started(refused);
-    await press(page, "Try @chief again now");
-    expect(told(page)).toEqual({
-      done: [["pending", SAME_SEAT], ["pending", "Still showing for @chief: Usage limit reached · refused 14:02 · provider gave no reset time / Its work on hold · no backup."]],
-      failed: [],
-    });
-    answers.memberStart = () => started(without(refused));
-    await press(page, "Try @chief again now");
-    expect(told(page)).toEqual({ done: [["ok", "Hold cleared: @chief."], ["pending", SAME_SEAT]], failed: [] });
-    answers.memberStart = () => started({ ...without(refused), paneId: "pd", terminals: [pane("pd", null)] });
-    await press(page, "Try @chief again now");
-    expect(told(page)).toEqual({ done: [["ok", "Hold cleared: @chief."], ["ok", "@chief restarted."]], failed: [] });
-
-    // A pause that ended is only that: its task's terminal ran throughout.
-    answers.memberStart = () => started(without(w5));
-    await press(page, "Try @w5 again now: ends its board pause");
-    expect(told(page)).toEqual({ done: [["ok", "Board pause ended for @w5."]], failed: [] });
-    expect(words(page)).not.toMatch(/T-3 restarted|@w5 restarted/);
-  });
-
-  it("names a refused seat's retry by its seat, with no task, in Leadership (QM-A20)", async () => {
-    atNow();
-    const refused = member("chief", { role: "chief", tier: null, limit: seatLimit(undefined) });
-    const page = await drawn(settings([refused, member("w1")]));
-    answers.memberStart = () => started(refused, "its terminal did not confirm its stop");
-    await press(page, "Try @chief again now");
-    expect(told(page)).toEqual({
-      done: [["pending", "Still showing for @chief: Usage limit reached · refused 14:02 · provider gave no reset time / Its work on hold · no backup."]],
-      failed: ["@chief failed to start: its terminal did not confirm its stop"],
-    });
-    // It had no terminal, and the reply shows one running: that is its start.
-    answers.memberStart = () => started(member("chief", { role: "chief", tier: null, running: true, paneId: "pc", terminals: [pane("pc", null)] }));
-    await press(page, "Try @chief again now");
-    expect(told(page)).toEqual({ done: [["ok", "Hold cleared: @chief."], ["ok", "@chief restarted."]], failed: [] });
-    expect(words(page)).not.toMatch(/T-\d/);
-  });
-
-  it("tells a Lead's switch to backup from the host's reply, never from what was asked", async () => {
-    const lead = (over: Partial<MemberView> = {}) => member("lead1", { role: "lead", tier: null, running: true, harness: "pi", model: "luna", ...over });
-    const onBackups = { harness: "codex", model: "gpt-5.6", modelName: "GPT-5.6", effort: "high" } as const;
-    const team = [chief(), lead(), member("lead1-backup", { role: "lead", tier: null, backupOf: "lead1", ...onBackups })];
-    const switched = (shown: MemberView): HostResponse => ({ kind: "board", reply: { reply: "memberSwitched", member: shown } });
     const page = await drawn(settings(team));
-    const card = slot(page, "lead1");
-    const asked = () => calls.filter((call) => call.call === "memberToBackup");
-    const ask = async (when: "After turn" | "Now") => {
-      await press(card, "Switch lead1 to backup");
-      await press(card, when);
-    };
-
-    // Asked for after its turn, and the host did it at once (it had no turn to wait for): said as
-    // done, with what the reply shows the Lead on. Nothing is promised from the request.
-    answers.memberToBackup = () => switched(lead(onBackups));
-    await ask("After turn");
-    expect(asked()).toEqual([{ call: "memberToBackup", name: "lead1", now: false }]);
-    expect(told(page)).toEqual({ done: [["ok", "@lead1 is now on its backup's Codex · GPT-5.6 · high."]], failed: [] });
-    // Asked for now, and the host put it off to the turn's end: said as waiting, with the reply's own target.
-    answers.memberToBackup = () => switched(lead({ switchingTo: "codex (gpt-5.6 · high)" }));
-    await ask("Now");
-    expect(asked()[1]).toEqual({ call: "memberToBackup", name: "lead1", now: true });
-    expect(told(page)).toEqual({ done: [["pending", "@lead1 changes to its backup's codex (gpt-5.6 · high) after its current turn."]], failed: [] });
-    // Done, with its terminal still as it was started: said as set, and no launch is promised.
-    answers.memberToBackup = () => switched(lead({ ...onBackups, startedOn: "pi (luna)" }));
-    await ask("Now");
-    expect(told(page)).toEqual({ done: [["pending", "@lead1 is set to its backup's Codex · GPT-5.6 · high (from next start)."]], failed: [] });
-    // Refused: the host's words, and nothing said as done or waiting.
-    answers.memberToBackup = () => ({ kind: "error", code: "refused", message: "a backup exchange is already pending" });
-    await ask("Now");
-    expect(told(page)).toEqual({ done: [], failed: ["a backup exchange is already pending"] });
-    expect(asked()).toHaveLength(4);
-    expect(words(page)).not.toMatch(/switched/i);
-    // The control itself is kept.
-    expect(words(button(card, "Switch lead1 to backup"))).toBe("Switch to backup");
+    expect(words(slot(page, "w1"))).toContain("stopped");
+    expect(words(slot(page, "w2"))).toContain("paused");
+    expect(words(slot(page, "lead1"))).toContain("Stopping · T-2 · Moving to @lead2");
+    expect(page.querySelector('[aria-label^="Try @"], [aria-label^="Switch "]')).toBeNull();
+    await press(page, "Edit chief");
+    expect(page.querySelector(".staff-add")?.textContent).not.toContain("Switch");
+    await act(async () => root?.render(settings([member("w4", {availability: blocked()})], [], true)));
+    expect(page.querySelector('[aria-label^="Try @"]')).toBeNull();
   });
 
-  it("names a worker's move by its tasks under way, asks when, and words each outcome from the host's reply (QM-A19)", async () => {
-    const team = [chief(), member("w1", { running: true }), member("w1-backup", { backupOf: "w1" })];
-    const tasks = [task("T-9", "w1", "working"), task("T-12", "w1", "waiting"), task("T-14", "w1", "lined"), task("T-15", "w1", "done"), task("T-16", "w1-backup", "working")];
-    const move = (over: Partial<MoveView>): MoveView => ({ task: "T-9", to: "w1-backup", assignee: "w1", outcome: "blocked", ...over });
-    const switched = (moves: MoveView[] | undefined): HostResponse => ({ kind: "board", reply: { reply: "memberSwitched", member: member("w1"), ...(moves ? { moves } : {}) } });
-    const page = await drawn(settings(team, tasks));
-    const card = slot(page, "w1");
-    const label = "Move T-9 and T-12 to @w1-backup";
-    // The control names what it would move; a worker has no seat to switch.
-    expect(words(button(card, label))).toBe(label);
-    expect([...card.querySelectorAll("button")].map(words)).not.toContain("Switch to backup");
-
-    // After this turn: one waits, one was blocked. The asked-for backup and who has the task are each said.
-    answers.memberToBackup = () => switched([
-      move({ outcome: "afterTurn" }),
-      move({ task: "T-12", outcome: "blocked", why: "its terminal did not confirm its stop" }),
-    ]);
-    await press(card, label);
-    const asking = card.querySelector('[role="group"]')!;
-    expect([asking.getAttribute("aria-label"), words(asking.querySelector("span"))]).toEqual([label, `${label}?`]);
-    expect([...asking.querySelectorAll("button")].map(words)).toEqual(["After this turn", "Now", "Cancel"]);
-    await press(card, "After this turn");
-    expect(calls.filter((call) => call.call === "memberToBackup")).toEqual([{ call: "memberToBackup", name: "w1", now: false }]);
-    expect(told(page)).toEqual({
-      done: [["pending", "T-9 moves to @w1-backup after this turn; it is with @w1 until then."]],
-      failed: ["T-12 was not moved to @w1-backup (blocked) and is with @w1: its terminal did not confirm its stop."],
-    });
-
-    // Now: moved, and the other not eligible. Only the move the host made is told as done.
-    answers.memberToBackup = () => switched([
-      move({ outcome: "moved", assignee: "w1-backup" }),
-      move({ task: "T-12", outcome: "notEligible", why: "T-12 awaits your answer" }),
-    ]);
-    await press(card, label);
-    await press(card, "Now");
-    expect(calls.filter((call) => call.call === "memberToBackup")).toEqual([
-      { call: "memberToBackup", name: "w1", now: false }, { call: "memberToBackup", name: "w1", now: true },
-    ]);
-    expect(told(page)).toEqual({
-      done: [["ok", "Moved T-9 to @w1-backup."]],
-      failed: ["T-12 was not moved to @w1-backup (not eligible) and is with @w1: T-12 awaits your answer."],
-    });
-
-    // Reported moved while the board has it elsewhere: both are said, and it is not a success.
-    answers.memberToBackup = () => switched([move({ outcome: "moved", assignee: "w2" })]);
-    await press(card, label);
-    await press(card, "Now");
-    expect(told(page)).toEqual({ done: [], failed: ["T-9: its move to @w1-backup was reported done, and the board has it with @w2."] });
-
-    // No list at all: nothing was under way by the time the host looked. No move is made up.
-    answers.memberToBackup = () => switched(undefined);
-    await press(card, label);
-    await press(card, "Now");
-    expect(told(page)).toEqual({ done: [["pending", "@w1 has no current task to move."]], failed: [] });
-    expect(words(page)).not.toMatch(/switched|rests for a while|cooldown|\d+ ?min/i);
-  });
-
-  it("counts a long move's tasks on its button and keeps each of them in its name, its tip and its question", async () => {
-    const team = [chief(), member("w1", { running: true }), member("w1-backup", { backupOf: "w1" })];
-    const page = await drawn(settings(team, [task("T-9", "w1", "working"), task("T-12", "w1", "waiting"), task("T-13", "w1", "queued")]));
-    const full = "Move T-9, T-12 and T-13 to @w1-backup";
-    const move = button(slot(page, "w1"), full);
-    expect([words(move), move.getAttribute("aria-label"), move.title]).toEqual(["Move 3 tasks to @w1-backup", full, full]);
-    await press(slot(page, "w1"), full);
-    expect(words(slot(page, "w1").querySelector('[role="group"] span'))).toBe(`${full}?`);
-    expect(calls.filter((call) => call.call === "memberToBackup")).toEqual([]);
-  });
-
-  it("gives an idle worker no move control, moves a resting one at once, and keeps a Lead's Switch to backup", async () => {
-    const team = [
-      member("chief", { role: "chief", tier: null }),
-      member("lead1", { role: "lead", tier: null }),
-      member("lead1-backup", { role: "lead", tier: null, backupOf: "lead1" }),
-      member("w1"), member("w1-backup", { backupOf: "w1" }),
-      member("w2", { tier: "complex" }), member("w2-backup", { tier: "complex", backupOf: "w2" }),
-    ];
-    // @w1 has nothing under way: a finished task and one still in line are not current work.
-    const tasks = [task("T-1", "w1", "finished"), task("T-2", "w1", "lined"), task("T-3", "w2", "queued")];
-    const page = await drawn(settings(team, tasks));
-    expect(slot(page, "w1").querySelector('[aria-label^="Move "], [aria-label$="to backup"]')).toBeNull();
-    // Its terminal is at rest, so there is no turn to wait for: the one press asks for the move now.
-    answers.memberToBackup = () => ({
-      kind: "board",
-      reply: { reply: "memberSwitched", member: member("w2", { tier: "complex" }), moves: [{ task: "T-3", to: "w2-backup", assignee: "w2-backup", outcome: "moved" }] },
-    });
-    await press(slot(page, "w2"), "Move T-3 to @w2-backup");
-    expect(slot(page, "w2").querySelector('[role="group"]')).toBeNull();
-    expect(calls.filter((call) => call.call === "memberToBackup")).toEqual([{ call: "memberToBackup", name: "w2", now: true }]);
-    expect(told(page)).toEqual({ done: [["ok", "Moved T-3 to @w2-backup."]], failed: [] });
-    // A Lead swaps its seat in place and moves no task: its control is as it was, and its note is the host's reply.
-    answers.memberToBackup = () => ({ kind: "board", reply: { reply: "memberSwitched", member: member("lead1", { role: "lead", tier: null, harness: "codex", model: "gpt-5.6", modelName: null, effort: null }) } });
-    expect(slot(page, "lead1").querySelector('[aria-label^="Move "]')).toBeNull();
-    await press(slot(page, "lead1"), "Switch lead1 to backup");
-    expect(calls.filter((call) => call.call === "memberToBackup")).toContainEqual({ call: "memberToBackup", name: "lead1", now: true });
-    expect(told(page)).toEqual({ done: [["ok", "@lead1 is now on its backup's Codex · gpt-5.6."]], failed: [] });
-  });
-
-  it("draws Settings again once as a board pause ends, and drops a cleared limit on refresh", async () => {
+  it("keeps the existing temporary pause action distinct from a quota retry and reports a failed start", async () => {
     atNow();
-    const active = member("fe2", { role: "frontend", harness: "claude", model: "fable", modelName: "Fable", limit: pause("Model unavailable", NOW + 75_000) });
-    const page = await drawn(settings([chief(), active]));
-    const dialog = page.querySelector("dialog");
-    const card = page.querySelector('.slot-card[data-member="fe2"]')!;
-    expect(words(card)).toContain("Model unavailable · Board pause ends 15:01");
-    expect(words(page.querySelector(".board-cooldowns"))).toBe("@fe2 · Fable Model unavailable · Board pause ends 15:01");
-    // A clock time: half a minute on, not a word has changed.
-    act(() => void vi.advanceTimersByTime(30_000));
-    expect(words(card)).toContain("Model unavailable · Board pause ends 15:01");
-    act(() => void vi.advanceTimersByTime(45_000));
-    expect(page.querySelector(".board-cooldowns, .member-cooldown, [aria-label^='Try ']")).toBeNull();
-    expect(words(card)).toContain("ready");
-    await act(async () => root?.render(settings([chief(), { ...active, limit: pause("Model unavailable", NOW + 180_000) }])));
-    expect(words(card)).toContain("Model unavailable · Board pause ends 15:03");
-    await act(async () => root?.render(settings([chief(), member("fe2", { role: "frontend" })])));
-    expect(page.querySelector("dialog")).toBe(dialog);
-    expect(page.querySelector(".board-cooldowns, .member-cooldown, [aria-label^='Try ']")).toBeNull();
-    expect(words(page)).not.toMatch(/Model unavailable|Board pause/);
-    expect(calls.some((call) => call.call === "memberStart")).toBe(false);
-    expect(vi.getTimerCount()).toBe(0);
+    const seat = member("w1", { availability: { state: "resting", kind: "model", untilMs: clockAt(15, 32) } });
+    const page = await drawn(settings([chief(), seat]));
+    expect(words(slot(page, "w1"))).toContain("Model unavailable · Paused until 15:32");
+    answers.memberStart = () => started(seat, "no terminal");
+    await press(page, "Try @w1 again now");
+    expect(calls.filter((c) => c.call === "memberRetry" || c.call === "memberStart")).toEqual([{ call: "memberStart", name: "w1" }]);
+    expect(told(page)).toEqual({ done: [], failed: ["@w1 failed to start: no terminal"] });
   });
 
-  // `LFG-A5`, `LFG-A6`: a Lead is fired as a worker is. While it or its backup holds work its Fire
-  // is disabled, with the task that holds it named; free, it asks on its own card. The host decides:
-  // what the board view cannot show is refused on the click, in the host's words.
+  it("keeps live rate errors separate from durable blocks", async () => {
+    const rate = member("w3", { running: true, limit: { kind: "rate", task: "T-9", heading: "Provider detail" } });
+    const page = await drawn(settings([chief(), rate], [task("T-9", "w3", "working")]));
+    expect(words(slot(page, "w3"))).toContain("Rate limited · T-9");
+    expect(words(slot(page, "w3"))).not.toMatch(/Blocked|Provider detail|ready/i);
+    answers.memberStart = () => started(rate);
+    await press(page, "Try @w3 again now");
+    expect(calls.filter((c) => c.call === "memberRetry" || c.call === "memberStart")).toEqual([{ call: "memberStart", name: "w3" }]);
+    expect(words(page)).not.toMatch(/restarted|recovered/i);
+  });
+
+  it("prevents a second local retry while waiting for the host receipt", async () => {
+    const who = member("w1", { availability: blocked() });
+    let finish!: (answer: HostResponse) => void;
+    const pending = new Promise<HostResponse>((resolve) => { finish = resolve; });
+    const local: Bridge = {
+      ...bridge,
+      request: async (req) => {
+        if (req.op !== "board" || req.call.call !== "memberRetry") return bridge.request(req);
+        calls.push(req.call);
+        return pending;
+      },
+    };
+    const page = await drawn(<ProjectSettingsDialog bridge={local} board={board([chief(), who])} onChanged={() => undefined} onClose={() => undefined} />);
+    const retry = button(page, "Try @w1 again now");
+    await act(async () => retry.click());
+    expect(retry.disabled).toBe(true);
+    await act(async () => retry.click());
+    expect(calls.filter((c) => c.call === "memberRetry")).toHaveLength(1);
+    await act(async () => finish({ kind: "error", code: "refused", message: "Block changed." }));
+    expect(retry.disabled).toBe(false);
+    expect(words(page)).toContain("Block changed.");
+  });
+
+  it("prevents a stale open form hiring a sixth member after a board update", async () => {
+    const team = [chief(), ...["w1", "w2", "w3", "w4"].map((name) => member(name))];
+    const page = await drawn(settings(team));
+    await press(page, "Hire another standard worker");
+    set(field(page, "Harness for the new team member"), "pi");
+    await act(async () => root?.render(settings([...team, member("w5")])));
+    const form = page.querySelector<HTMLFormElement>("tr.slot-open-row form")!;
+    expect(words(form)).toContain("This slot is full");
+    expect(form.querySelector<HTMLButtonElement>('[type="submit"]')?.disabled).toBe(true);
+    await act(async () => { form.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true })); });
+    expect(calls.filter((c) => c.call === "memberAdd")).toHaveLength(0);
+  });
+
+  it("keeps converted names independent, including a member who holds work", async () => {
+    const team = [chief(), member("w1"), member("w1-backup", { harness: "codex" })];
+    const page = await drawn(settings(team, [task("T-52", "w1-backup", "working")]));
+    expect(words(cell(page, "standard worker").querySelector(".slot-count"))).toBe("2× 2/5");
+    expect(words(slot(page, "w1-backup"))).toContain("Codex");
+    expect(button(page, "Fire w1-backup").disabled).toBe(true);
+    expect(page.querySelector('[aria-label*="to backup"], [aria-label*="a backup"]')).toBeNull();
+    await press(page, "Fire w1");
+    expect(words(slot(page, "w1").querySelector(".slot-fire-confirm span"))).toBe("Fire @w1?");
+    await press(page, "Confirm fire w1");
+    expect(calls.filter((call) => call.call === "memberRemove")).toStrictEqual([{call: "memberRemove", name: "w1"}]);
+  });
+
   describe("lead-fire-guard", () => {
     const lead = (name: string, over: Partial<MemberView> = {}) => member(name, { role: "lead", tier: null, ...over });
     // A second standing Lead is always there: the old handover picker was offered only beside one.
-    const leads = [chief(), lead("lead1"), lead("lead1-backup", { backupOf: "lead1" }), lead("lead2"), member("w1")];
+    const leads = [chief(), lead("lead1"), lead("lead2"), member("w1")];
     /** A task given under a Lead's feature. */
     const under = (feature: string, id: string, assignee: string | null, state: TaskView["state"]): TaskView => ({
       ...task(id, assignee, state),
@@ -1043,7 +570,6 @@ describe("Project settings: Leadership & team slots", () => {
     });
     const show = (members: MemberView[], tasks: TaskView[]) => act(async () => root?.render(settings(members, tasks)));
     const fire = (page: HTMLElement, name: string) => button(slot(page, name), `Fire ${name}`);
-    const fireBackup = (page: HTMLElement, name: string) => button(slot(page, name), `Fire the backup of ${name}`);
     const removes = () => calls.filter((call) => call.call === "memberRemove");
     const teamSlots = (page: HTMLElement) => [...page.querySelectorAll<HTMLElement>("fieldset.project-section")][1]!;
     /** Nothing of the old handover: no panel, no picker, and no form or select in Team slots at all. */
@@ -1065,8 +591,7 @@ describe("Project settings: Leadership & team slots", () => {
         await press(slot(page, "lead1"), "Fire lead1");
         expect(page.querySelector(".slot-fire-confirm")).toBeNull();
         expectNoHandover(page);
-        // Its idle backup is still fired alone, and another Lead is not held by it.
-        expect([fireBackup(page, "lead1").disabled, fire(page, "lead2").disabled]).toEqual([false, false]);
+        expect(fire(page, "lead2").disabled).toBe(false);
       }
       // A feature not started, settled or cancelled holds no one.
       for (const state of ["backlog", "finished", "checked", "cancelled"] as const) {
@@ -1102,29 +627,13 @@ describe("Project settings: Leadership & team slots", () => {
       expect(removes()).toEqual([]);
     });
 
-    it("disables Fire and Fire backup while a Lead's backup holds work, and fires the idle backup of a busy Lead alone", async () => {
-      const page = await drawn(settings(leads, [task("T-5", "lead1-backup", "working")]));
-      const card = slot(page, "lead1");
-      const both = () => [fire(page, "lead1"), fireBackup(page, "lead1")].map((one) => [one.disabled, one.title]);
-      const held = `lead1-backup holds T-5 still: ${HOLDS}`;
-      expect(both()).toEqual([[true, held], [true, held]]);
-      await press(card, "Fire lead1");
-      await press(card, "Fire the backup of lead1");
-      expect(page.querySelector(".slot-fire-confirm")).toBeNull();
-      expectNoHandover(page);
-      // A task the backup gave, still open under its settled feature.
-      const owned = `lead1-backup owns T-6 still: ${OWNS}`;
-      await show(leads, [task("T-5", "lead1-backup", "finished"), under("T-5", "T-6", "w1", "done")]);
-      expect(both()).toEqual([[true, owned], [true, owned]]);
-      // The Lead is busy and its backup is not: the backup alone is fired, with its own question.
-      await show(leads, [task("T-4", "lead1", "working")]);
-      expect(both()).toEqual([[true, `lead1 holds T-4 still: ${HOLDS}`], [false, "Fire @lead1-backup"]]);
+    it("blocks confirmation if a Lead gets work while the question is open", async () => {
+      const page = await drawn(settings(leads));
+      await press(page, "Fire lead1");
+      await show(leads, [task("T-11", "lead1", "working")]);
+      expect(button(page, "Confirm fire lead1").disabled).toBe(true);
+      await press(page, "Confirm fire lead1");
       expect(removes()).toEqual([]);
-      await press(card, "Fire the backup of lead1");
-      expect(words(card.querySelector(".slot-fire-confirm span"))).toBe("Fire @lead1-backup?");
-      await press(card, "Confirm fire the backup of lead1");
-      expect(removes()).toStrictEqual([{ call: "memberRemove", name: "lead1-backup" }]);
-      expect(told(page)).toEqual({ done: [[null, "Removed backup @lead1-backup."]], failed: [] });
     });
 
     it("sends the fire of a Lead held by what the board view cannot show, and shows the host's refusal in Team slots", async () => {
@@ -1155,14 +664,14 @@ describe("Project settings: Leadership & team slots", () => {
       expectNoHandover(page);
     });
 
-    it("asks on the card before firing a free Lead, says its backup leaves with it, and sends one fire with no handover", async () => {
+    it("asks on the card before firing a free Lead and sends one fire with no handover", async () => {
       const page = await drawn(settings(leads));
       const card = slot(page, "lead1");
       expect([fire(page, "lead1").disabled, fire(page, "lead1").title]).toEqual([false, "Fire @lead1"]);
       await press(card, "Fire lead1");
       const asking = card.querySelector(".slot-fire-confirm")!;
       expect([asking.getAttribute("role"), asking.getAttribute("aria-label"), words(asking.querySelector("span"))]).toEqual([
-        "group", "Confirm firing lead1", "Fire @lead1? Its backup @lead1-backup leaves with it.",
+        "group", "Confirm firing lead1", "Fire @lead1?",
       ]);
       expect([...asking.querySelectorAll("button")].map((one) => [one.getAttribute("aria-label"), words(one)])).toEqual([
         ["Confirm fire lead1", "Yes, fire"], [null, "Cancel"],
@@ -1178,7 +687,7 @@ describe("Project settings: Leadership & team slots", () => {
       expectNoHandover(page);
     });
 
-    it("asks a free Lead without a backup the worker's own question, and fires it only on Yes", async () => {
+    it("fires only the selected Lead after explicit confirmation", async () => {
       const page = await drawn(settings(leads));
       const card = slot(page, "lead2");
       await press(card, "Fire lead2");
@@ -1194,25 +703,6 @@ describe("Project settings: Leadership & team slots", () => {
       expect(told(page)).toEqual({ done: [[null, "Removed @lead2."]], failed: [] });
     });
 
-    it("holds a worker's backup to the worker's rule on Fire backup, and says a worker's backup leaves with it", async () => {
-      const workers = [chief(), member("w1"), member("w1-backup", { backupOf: "w1" })];
-      const page = await drawn(settings(workers, [task("T-16", "w1-backup", "working")]));
-      const card = slot(page, "w1");
-      const both = () => [fire(page, "w1"), fireBackup(page, "w1")].map((one) => [one.disabled, one.title]);
-      const held = "w1-backup still holds T-16: accept or cancel it before firing";
-      expect(both()).toEqual([[true, held], [true, held]]);
-      await press(card, "Fire the backup of w1");
-      expect(card.querySelector(".slot-fire-confirm")).toBeNull();
-      // The worker is busy and its backup is not: the backup alone can be fired.
-      await show(workers, [task("T-4", "w1", "working")]);
-      expect(both()).toEqual([[true, "w1 still holds T-4: accept or cancel it before firing"], [false, "Fire @w1-backup"]]);
-      // Free, it asks as a Lead does.
-      await show(workers, []);
-      await press(card, "Fire w1");
-      expect(words(card.querySelector(".slot-fire-confirm span"))).toBe("Fire @w1? Its backup @w1-backup leaves with it.");
-      await press(card, "Confirm fire w1");
-      expect(removes()).toStrictEqual([{ call: "memberRemove", name: "w1" }]);
-    });
   });
 
   it("shows refusal inline inside the open Edit form and refreshes after partial save", async () => {
@@ -1264,7 +754,7 @@ describe("the dev window's made-up board", () => {
   it("holds each slot once", async () => {
     const { FIXTURE_BOARD } = await import("../host/fixture");
     const slots = FIXTURE_BOARD.members
-      .filter((one) => one.backupOf === null && takesTasks(one.role))
+      .filter((one) => takesTasks(one.role))
       .map((one) => `${one.role} ${one.role === "designer" ? "" : one.tier}`);
     expect(slots.length).toBeGreaterThan(1);
     expect(new Set(slots).size).toBe(slots.length);
@@ -1272,7 +762,7 @@ describe("the dev window's made-up board", () => {
 });
 
 describe("New project: the team's slots", () => {
-  it("hires a member into a locked slot and adds a backup after it", async () => {
+  it("hires two independent members in the same slot", async () => {
     const page = await drawn(<NewProjectDialog bridge={bridge} onStarted={() => undefined} onClose={() => undefined} />);
     set(page.querySelector<HTMLInputElement>("input[name='directory']")!, "/work/p");
     set(field(page, "Harness for the Chief"), "pi");
@@ -1280,16 +770,15 @@ describe("New project: the team's slots", () => {
     expect(page.querySelector("tr[data-role='reviewer'] + tr.slot-open-row fieldset")).not.toBeNull();
     expect(words(page.querySelector(".slot-open-row .slot-badge"))).toBe("Slot: complex reviewer");
     set(field(page, "Harness for worker 1"), "pi");
-    // Held now: a card, with a backup to add.
     expect(words(cell(page, "complex reviewer"))).toContain("@r1");
-    await press(page, "Add a backup for r1");
-    set(field(page, "Harness for the backup of r1"), "pi");
+    await press(page, "Hire another complex reviewer");
+    set(field(page, "Harness for worker 2"), "codex");
     await press(page, "Start project");
     const started = calls.find((call) => call.call === "projectStart");
-    expect(started && started.call === "projectStart" ? started.members.map((one) => [one.name, one.role, one.tier, one.backupOf]) : null).toEqual([
-      ["chief", "chief", null, null],
-      ["r1", "reviewer", "complex", null],
-      ["r1-backup", "reviewer", null, "r1"],
+    expect(started && started.call === "projectStart" ? started.members.map((one) => [one.name, one.role, one.tier]) : null).toEqual([
+      ["chief", "chief", null],
+      ["r1", "reviewer", "complex"],
+      ["r2", "reviewer", "complex"],
     ]);
   });
 
@@ -1303,7 +792,7 @@ describe("New project: the team's slots", () => {
     expect(page.querySelector(".slot-open-row")).toBeNull();
   });
 
-  it("drafts two Leads in one section outside the tier table, with one count and inline Hire and backup forms", async () => {
+  it("drafts independent Leads in one section outside the tier table with inline Hire", async () => {
     const page = await drawn(<NewProjectDialog bridge={bridge} onStarted={() => undefined} onClose={() => undefined} />);
     set(page.querySelector<HTMLInputElement>("input[name='directory']")!, "/work/p");
     set(field(page, "Harness for the Chief"), "pi");
@@ -1325,21 +814,12 @@ describe("New project: the team's slots", () => {
     expect(words(leads.querySelector(".slot-band-head")).match(/2\/5/g)).toHaveLength(1);
     expect(words(leads.querySelector(".slot-band-cards"))).not.toMatch(/2\/5|2×/);
     expect([...leads.querySelectorAll(".slot-band-cards > .slot-card .member-name")].map(words)).toEqual(["@lead1", "@lead2"]);
-    // Drafts are removed, not fired; each may take a backup; the next free place has no second count.
     expect([...leads.querySelectorAll(".slot-card .slot-fire")].map((one) => one.getAttribute("aria-label"))).toEqual(["Remove lead1", "Remove lead2"]);
     expect(words(button(leads, "Hire another lead"))).toBe("+ Hire");
     expect(leads.querySelector(".slot-band-cards > .slot-empty:last-child button[aria-label='Hire another lead']")).not.toBeNull();
     expect(page.querySelectorAll(".slot-open-row")).toHaveLength(1);
     expect(table.querySelector(".slot-open-row")).toBeNull();
     expect(heading(designer)).toBe("image designer 0/1");
-
-    // A backup for the second Lead opens in the Leads section too.
-    await press(leads, "Add a backup for lead2");
-    expect(leads.querySelector(":scope > .slot-open-row [aria-label='Harness for the backup of lead2']")).not.toBeNull();
-    expect(page.querySelectorAll(".slot-open-row")).toHaveLength(1);
-    expect(table.querySelector(".slot-open-row")).toBeNull();
-    set(field(page, "Harness for the backup of lead2"), "pi");
-    expect(words(leads.querySelector(".slot-card[data-member='lead2']"))).toContain("backup @lead2-backup");
 
     // The image designer is drafted in its own section below the table; a worker still opens under its row.
     await press(designer, "Hire image designer");
@@ -1355,13 +835,12 @@ describe("New project: the team's slots", () => {
     set(field(page, "Harness for worker 2"), "pi");
     await press(page, "Start project");
     const started = calls.find((call) => call.call === "projectStart");
-    expect(started && started.call === "projectStart" ? started.members.map((one) => [one.name, one.role, one.tier, one.backupOf]) : null).toEqual([
-      ["chief", "chief", null, null],
-      ["lead1", "lead", null, null],
-      ["lead2", "lead", null, null],
-      ["lead2-backup", "lead", null, "lead2"],
-      ["d1", "designer", null, null],
-      ["w1", "worker", "standard", null],
+    expect(started && started.call === "projectStart" ? started.members.map((one) => [one.name, one.role, one.tier]) : null).toEqual([
+      ["chief", "chief", null],
+      ["lead1", "lead", null],
+      ["lead2", "lead", null],
+      ["d1", "designer", null],
+      ["w1", "worker", "standard"],
     ]);
   });
 });
@@ -1438,18 +917,9 @@ describe("Architect / Advisor: one role, one row of slots", () => {
   });
 });
 
-describe("a backup and a member's slot, beyond the team's slots", () => {
-  const team = [
-    member("w1", {}),
-    member("w1-backup", { backupOf: "w1" }),
-    member("r2", { role: "reviewer", tier: "complex" }),
-  ];
-
-  it("say a backup is one, and a member's slot", () => {
-    expect(roleWords(team[0]!)).toBe("standard worker");
-    expect(roleWords(team[1]!)).toBe("backup of w1 (standard worker)");
-    expect(roleWords(team[2]!)).toBe("complex reviewer");
-  });
+it("describes a converted member by its own effective role and tier", () => {
+  expect(roleWords(member("w1-backup"))).toBe("standard worker");
+  expect(roleWords(member("r2", { role: "reviewer", tier: "complex" }))).toBe("complex reviewer");
 });
 
 describe("multi-instance role × tier slots (1×–5×)", () => {
@@ -1545,7 +1015,7 @@ describe("multi-instance role × tier slots (1×–5×)", () => {
     expect(words(slot.querySelector(".slot-count"))).toBe("7× 7/5");
     expect([...slot.querySelectorAll(".slot-holder")].map((card) => card.getAttribute("data-member"))).toEqual(names);
     expect(words(slot.querySelector(".slot-over[role='note']"))).toBe(
-      "7 here, over the limit of 5. All of them stay as they are; no more can be hired in this slot.",
+      "7 here, over the limit of 5. All members keep their places. Hiring resumes below the limit.",
     );
     expect(slot.querySelector("button[aria-label^='Hire']")).toBeNull();
     for (const name of names) {

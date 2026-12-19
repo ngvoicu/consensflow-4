@@ -88,9 +88,10 @@ nowhere_else() {
 window_up
 door "const t = window.__t; t.btn('New project'); return 1" > /dev/null || fail "no New project"
 sleep 0.8
-door "const t = window.__t; t.set('input[name=directory]', $(json "$PROJECT")); t.btn('Add a lead', 'dialog'); return 1" > /dev/null \
+door "const t = window.__t; t.set('input[name=directory]', $(json "$PROJECT")); return 1" > /dev/null \
   || fail "the form could not be filled"
 sleep 0.5
+open_hire lead
 for who in "the Chief" "lead 1"; do
   door "const t = window.__t; t.set('select[aria-label=\"Harness for $who\"]', '$HARNESS'); return 1" > /dev/null || fail "no harness $HARNESS for $who"
 done
@@ -103,7 +104,9 @@ done
 PICKED=$(door "const t = window.__t; const out = []; for (const who of ['the Chief', 'lead 1']) { const s = document.querySelector('select[aria-label=\"Model for ' + who + '\"]'); const listed = [...s.options].map((o) => o.value).filter((v) => v !== ''); const want = '$MODEL'; const model = want === '' ? null : listed.find((v) => v.includes(want)); if (want !== '' && !model) throw new Error('$HARNESS lists no model with ' + want); if (model) t.set('select[aria-label=\"Model for ' + who + '\"]', model); if ('$EFFORT') t.set('select[aria-label=\"Effort for ' + who + '\"]', '$EFFORT'); out.push(who + ': ' + s.value); } return out.join('; ')") \
   || fail "the models could not be picked: $PICKED"
 door "window.__t.btn('Start project', 'dialog'); return 1" > /dev/null || fail "Start project was not pressed"
-wait_for 180 "the Chief and lead1 to start" "M('chief') and M('lead1') and M('chief')['running'] and M('lead1')['running']"
+wait_for 180 "the Chief to start and lead1 to be hired" "M('chief') and M('lead1') and M('chief')['running']"
+cf team start lead1 > "$OUT/start-lead.txt" 2>&1 || fail "could not start lead1"
+wait_for 180 "lead1 to start" "M('lead1')['running']"
 holds "sorted((m['name'], m['harness'], m['role']) for m in b['members'])==[('chief', '$HARNESS', 'chief'), ('lead1', '$HARNESS', 'lead')]" \
   || fail "the team is not a Chief and one lead on $HARNESS: $(q "print([(m['name'], m['harness'], m['role']) for m in b['members']])")"
 pass "M1 a Chief and lead1 on $HARNESS from New project ($PICKED), no team member that takes tasks"

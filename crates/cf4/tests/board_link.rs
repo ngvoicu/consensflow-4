@@ -1000,7 +1000,12 @@ impl Scene {
         assert!(messages.iter().filter(|said| said.task_id == Some(id)).all(|said| said.kind != MessageKind::Nudge));
         let name = self.ledger.member(member).unwrap().unwrap().name;
         let shown = self.board().await.members.into_iter().find(|shown| shown.name == name).unwrap();
-        assert_eq!((shown.cooldown_reason, shown.stopped, shown.switching_to), (None, false, None));
+        assert!(!shown.stopped && shown.switching_to.is_none(), "{shown:?}");
+        match shown.availability {
+            cf_proto::Availability::Available => {}
+            cf_proto::Availability::Stopping { task: Some(stopping), to: None } => assert_eq!(stopping, task),
+            status => panic!("a lost board link must not cause a block, rest or transfer: {status:?}"),
+        }
     }
 
     /// The host ended, and with it everything that ran in its terminals. It started no terminal
@@ -1776,7 +1781,7 @@ async fn proven_chief() -> (Scene, i64, Pane, Child) {
 /// goes to the Chief.
 async fn worker_for(scene: &mut Scene, boss: &mut Pane, name: &str, task: &str) -> Pane {
     scene.member("plain", name, MemberRole::Worker, Some(Tier::Standard)).await;
-    boss.runs(scene, &["task", "new", "Paint it", "--brief", "Blue.", "--to", name]).await;
+    boss.runs(scene, &["task", "new", &format!("Paint {task}"), "--brief", "Blue.", "--tier", "standard"]).await;
     scene.launched(name, task).await
 }
 

@@ -209,38 +209,33 @@ team_wait_quiet() {
 window_up
 door "const t = window.__t; t.btn('New project'); return 1" > /dev/null || fail "no New project"
 sleep 0.8
-# A lead for each row of the team that is neither the Chief nor takes tasks; a worker for each
-# that does.
-ADDS=$(printf '%s\n' "$TEAM" | while IFS='|' read -r who name harness words effort slot; do
-  if [ -n "$slot" ]; then printf "t.btn('Add a worker', 'dialog'); "; elif [ "$name" != chief ]; then printf "t.btn('Add a lead', 'dialog'); "; fi
-done)
-door "const t = window.__t; t.set('input[name=directory]', $(json "$PROJECT")); $ADDS return 1" > /dev/null \
-  || fail "the form could not be filled"
+door "window.__t.set('input[name=directory]', $(json "$PROJECT")); return 1" > /dev/null || fail "cannot set project folder"
 sleep 0.5
+PICKED=
 while IFS='|' read -r who name harness words effort slot; do
-  door "const t = window.__t; t.set('select[aria-label=\"Harness for $who\"]', '$harness'); return 1" < /dev/null > /dev/null || fail "no harness $harness for $who"
-  if [ -n "$slot" ]; then
-    set -- $slot
-    door "const t = window.__t; t.set('select[aria-label=\"Role of $who\"]', '$1'); t.set('select[aria-label=\"Tier of $who\"]', '$2'); return 1" < /dev/null > /dev/null \
-      || fail "$who could not be made a $2 $1"
+  if [ "$name" != chief ]; then
+    if [ -n "$slot" ]; then
+      open_hire "$(role_slot_words "${slot% *}" "${slot#* }")"
+    else
+      open_hire lead
+    fi
+    door "window.__t.set('input[aria-label=\"Name of $who\"]', $(json "$name")); return 1" < /dev/null > /dev/null || fail "cannot name $who"
   fi
+  door "window.__t.set('select[aria-label=\"Harness for $who\"]', '$harness'); return 1" < /dev/null > /dev/null || fail "no harness $harness for $who"
+  n=0
+  until [ "$(door "const s = document.querySelector('select[aria-label=\"Model for $who\"]'); return !!s && s.value !== ''" < /dev/null)" = true ]; do
+    n=$((n + 1))
+    [ "$n" -le 120 ] || fail "no model for $who within 120 s"
+    sleep 1
+  done
+  selection=$(door < /dev/null "const t = window.__t; const s = document.querySelector('select[aria-label=\"Model for $who\"]'); const listed = [...s.options].map((o) => o.value).filter((v) => v !== ''); const model = listed.find((v) => v.includes('$words')); if (!model) throw new Error('$who: $harness lists no model with $words: ' + listed.join(', ')); t.set('select[aria-label=\"Model for $who\"]', model); if ('$effort') t.set('select[aria-label=\"Effort for $who\"]', '$effort'); return '$who: $harness ' + s.value + ' at ' + (document.querySelector('select[aria-label=\"Effort for $who\"]')?.value || 'its own effort')") || fail "no matching model for $who"
+  PICKED="$PICKED$selection;"
 done <<EOF
 $TEAM
 EOF
-n=0
-until [ "$(door "return [...document.querySelectorAll('dialog select[aria-label^=\"Model for \"]')].every((s) => s.value !== '')")" = true ]; do
-  n=$((n + 1))
-  [ "$n" -le 120 ] || fail "not every member had a model to pick within 120 s: $(door "return window.__t.text('dialog .model-read')")"
-  sleep 1
-done
-PICKED=$(printf '%s\n' "$TEAM" | while IFS='|' read -r who name harness words effort slot; do
-  door < /dev/null "const t = window.__t; const s = document.querySelector('select[aria-label=\"Model for $who\"]'); const listed = [...s.options].map((o) => o.value).filter((v) => v !== ''); const model = listed.find((v) => v.includes('$words')); if (!model) throw new Error('$who: $harness lists no model with $words: ' + listed.join(', ')); t.set('select[aria-label=\"Model for $who\"]', model); if ('$effort') t.set('select[aria-label=\"Effort for $who\"]', '$effort'); return '$who: $harness ' + s.value + ' at ' + (document.querySelector('select[aria-label=\"Effort for $who\"]').value || 'its own effort')" \
-    || echo "FAILED $who"
-done | tr '\n' ';')
-case "$PICKED" in *FAILED*|*Error*) fail "a model could not be picked: $PICKED" ;; esac
 log "picked: $PICKED"
 door "window.__t.btn('Start project', 'dialog'); return 1" > /dev/null || fail "Start project was not pressed"
-wait_for 180 "the Chief and the leads to start" "all(M(n) and M(n)['running'] for n in ['chief'] + $LEADS_PY)"
+wait_for 180 "the Chief to start and leads to be available on demand" "M('chief') and M('chief')['running'] and all(M(n) and not M(n)['running'] for n in $LEADS_PY)"
 holds "sorted((m['name'], m['harness'], m['role'], m['tier']) for m in b['members'])==sorted($TEAM_WANT)" \
   || fail "the team is not as made: $(q "print(sorted((m['name'], m['harness'], m['role'], m['tier']) for m in b['members']))")"
 holds "all(m['args']==[] for m in b['members'])" \
@@ -248,9 +243,9 @@ holds "all(m['args']==[] for m in b['members'])" \
 pass "W1 team from the New project form, each as made (name, harness, role, tier: $TEAM_WANT); models picked from each harness's list ($PICKED); no arguments"
 
 # W2. The brief, typed into the Chief's terminal as a person would; the Chief asks the name first.
-BRIEF="Please have a small Python package built in this folder, with the standard library only. Before anything else, ask me its name with cf4 ask, and wait for my answer. It has two features, one for each lead. Feature 1, for lead1: <name>/slug.py with slugify(text): lowercase it; each run of characters that are not a to z or 0 to 9 becomes one hyphen; no hyphen at either end. Feature 2, for lead2: <name>/roman.py with to_roman(n): the Roman numeral of n for 1 to 3999, raising ValueError for any other number. Each feature has its own unittest tests, in tests/test_slug.py and tests/test_roman.py, that pass with $PY -m unittest discover -s tests -t . run in this folder; <name>/__init__.py may be empty, and only one of the leads writes it. In each lead's brief, ask it to ask you one question about its feature with cf4 ask before it gives out any task, to give the code to a standard worker and the run of its tests to a standard tester, by role and tier, and to tell its worker to ask it one question with cf4 ask before writing. Answer the leads' questions yourself. Use only this folder and the board: no other tool, connector or site. When both features are finished and you have run their tests yourself, tell me so with cf4 say you."
+BRIEF="Please have a small Python package built in this folder, with the standard library only. Before anything else, ask me its name with cf4 ask, and wait for my answer. It has two features, one for each lead. Route each using cf4 task new --role lead. Feature 1: <name>/slug.py with slugify(text): lowercase it; each run of characters that are not a to z or 0 to 9 becomes one hyphen; no hyphen at either end. Feature 2: <name>/roman.py with to_roman(n): the Roman numeral of n for 1 to 3999, raising ValueError for any other number. Each feature has its own unittest tests, in tests/test_slug.py and tests/test_roman.py, that pass with $PY -m unittest discover -s tests -t . run in this folder; <name>/__init__.py may be empty, and only one of the leads writes it. In each lead's brief, ask it to ask you one question about its feature with cf4 ask before it gives out any task, to give the code to a standard worker and the run of its tests to a standard tester, by role and tier, and to tell its worker to ask it one question with cf4 ask before writing. Answer the leads' questions yourself. Use only this folder and the board: no other tool, connector or site. When both features are finished and you have run their tests yourself, tell me so with cf4 say you."
 if [ "${SCENARIO:-team}" = leads ]; then
-  BRIEF="Please have a small Python package built in this folder, with the standard library only. Before anything else, ask me its name with cf4 ask, and wait for my answer. It has three features, one for each lead. Feature 1, for lead1: <name>/slug.py with slugify(text): lowercase it; each run of characters that are not a to z or 0 to 9 becomes one hyphen; no hyphen at either end. Feature 2, for lead2: <name>/roman.py with to_roman(n): the Roman numeral of n for 1 to 3999, raising ValueError for any other number. Feature 3, for lead3: <name>/caesar.py with caesar(text, shift): each letter a to z and A to Z moved shift places along the alphabet, wrapping round and keeping its case, any other character unchanged, shift may be negative or larger than 26; and <name>/__init__.py, which only lead3 writes, holding __version__ set to the version I give you. Give lead1 and lead2 their features first. Then ask me with cf4 ask which version the package is, and give lead3 its feature only once I have answered, with that version in its brief. Each feature has its own unittest tests, in tests/test_slug.py, tests/test_roman.py and tests/test_caesar.py, that pass with $PY -m unittest discover -s tests -t . run in this folder. In lead1's and lead2's briefs, ask each to ask you one question about its feature with cf4 ask before it gives out any task, to give the code to a standard worker and the run of its tests to a standard tester, by role and tier, and to tell its worker to ask it one question with cf4 ask before writing. In lead3's brief, ask it to ask you one question about its feature with cf4 ask, then to write its code and its tests directly itself and to give out no task. Answer the leads' questions yourself. Use only this folder and the board: no other tool, connector or site. When all three features are finished and you have run their tests yourself, tell me so with cf4 say you."
+  BRIEF="Please have a small Python package built in this folder, with the standard library only. Before anything else, ask me its name with cf4 ask, and wait for my answer. It has three features, one for each lead. Route each using cf4 task new --role lead. Feature 1: <name>/slug.py with slugify(text): lowercase it; each run of characters that are not a to z or 0 to 9 becomes one hyphen; no hyphen at either end. Feature 2: <name>/roman.py with to_roman(n): the Roman numeral of n for 1 to 3999, raising ValueError for any other number. Feature 3: <name>/caesar.py with caesar(text, shift): each letter a to z and A to Z moved shift places along the alphabet, wrapping round and keeping its case, any other character unchanged, shift may be negative or larger than 26; and <name>/__init__.py, which only the third feature writes, holding __version__ set to the version I give you. Route the first two features together, in order. Then ask me with cf4 ask which version the package is, and route the third feature only once I have answered, with that version in its brief. Each feature has its own unittest tests, in tests/test_slug.py, tests/test_roman.py and tests/test_caesar.py, that pass with $PY -m unittest discover -s tests -t . run in this folder. In the first two briefs, ask each to ask you one question about its feature with cf4 ask before it gives out any task, to give the code to a standard worker and the run of its tests to a standard tester, by role and tier, and to tell its worker to ask it one question with cf4 ask before writing. In the third brief, ask it to ask you one question about its feature with cf4 ask, then to write its code and its tests directly itself and to give out no task. Answer the leads' questions yourself. Use only this folder and the board: no other tool, connector or site. When all three features are finished and you have run their tests yourself, tell me so with cf4 say you."
 fi
 printf '%s\n' "$BRIEF" > "$OUT/brief.txt"
 wait_for 120 "the Chief to be idle before it is typed to" "ready('chief')"
@@ -350,7 +345,7 @@ mholds "not any(m['kind']=='answer' and m['replyTo']=='$HELD_ID' for m in ms)" |
 STRIPS=$(door "return [...document.querySelectorAll('.foryou .strip[data-kind=question]')].map((s) => s.textContent.trim()).join(' | ')")
 log "the reopened window's question strips: $STRIPS"
 door "window.__t.btn('Resume'); return 1" > /dev/null || fail "Resume was not pressed"
-wait_for 180 "the Chief and the leads back" "all(M(n)['running'] for n in ['chief'] + $LEADS_PY)"
+wait_for 180 "the Chief and active leads back" "M('chief')['running'] and all(M(t['assignee'])['running'] for t in b['tasks'] if t['assignee'] in $LEADS_PY and t['state'] in ('working','waiting'))"
 HOLD_RELEASED=1
 answer_you
 ANSWERED=$(cf --json messages --all | python3 -c "import json,sys
@@ -404,8 +399,12 @@ pass "W6 the package does what was asked, as this run checks it ($NAME.slug.slug
 # W7. What reached whom.
 sleep 10
 save_board "end"
-python3 -I "$ROOT/scripts/live/team-checks.py" "$OUT/messages-end.json" "$OUT/board-end.json" $LEADS \
-  ${DIRECT_LEADS:+--direct $DIRECT_LEADS} $([ "${SCENARIO:-team}" = leads ] && echo --shared) > "$OUT/team-checks.txt" 2>&1 \
+set --
+for coordinator in $LEADS; do set -- "$@" "$coordinator"; done
+if [ "${SCENARIO:-team}" = leads ]; then
+  set -- "$@" --direct "$DIRECT_LEADS" --shared
+fi
+python3 -I "$ROOT/scripts/live/team-checks.py" "$OUT/messages-end.json" "$OUT/board-end.json" "$@" > "$OUT/team-checks.txt" 2>&1 \
   || fail "what reached whom: $(grep FAIL "$OUT/team-checks.txt")"
 pass "W7 what reached whom, over $(python3 -c "import json; print(len(json.load(open('$OUT/messages-end.json'))['messages']))") messages: $(sed 's/^PASS  //' "$OUT/team-checks.txt" | tr '\n' ';')"
 

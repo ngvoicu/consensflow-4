@@ -93,7 +93,7 @@ const chief: MemberView = {
   switchingTo: null,
   atRest: false,
   note: null,
-  backupOf: null,
+  availability: { state: "available" as const },
   tier: null,
   terminals: [],
 };

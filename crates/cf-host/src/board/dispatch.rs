@@ -16,6 +16,10 @@ fn is_pure_ledger_mutation(call: &BoardCall) -> bool {
         BoardCall::ProjectRename { .. }
             | BoardCall::ProjectDescribe { .. }
             | BoardCall::ProjectRetryQuota
+            | BoardCall::MemberRetry { .. }
+            | BoardCall::MemberRetrySchedule { .. }
+            | BoardCall::MemberRetryCancel { .. }
+            | BoardCall::MemberVerifyAccess { .. }
             | BoardCall::ProjectArchive
             | BoardCall::ProjectRestore
             | BoardCall::SpecsSet { .. }
@@ -23,7 +27,6 @@ fn is_pure_ledger_mutation(call: &BoardCall) -> bool {
             | BoardCall::GlobalRulesSet { .. }
             | BoardCall::MemberChange { .. }
             | BoardCall::MemberTier { .. }
-            | BoardCall::MemberBackup { .. }
             | BoardCall::MemberAdd { .. }
             | BoardCall::Say { .. }
             | BoardCall::TaskNew { .. }
@@ -59,6 +62,11 @@ fn is_incarnation_scoped_receipt(call: &BoardCall) -> bool {
     matches!(
         call,
         BoardCall::MemorySave { .. }
+            | BoardCall::ProjectRetryQuota
+            | BoardCall::MemberRetry { .. }
+            | BoardCall::MemberRetrySchedule { .. }
+            | BoardCall::MemberRetryCancel { .. }
+            | BoardCall::MemberVerifyAccess { .. }
             | BoardCall::MemoryWithdraw { .. }
             | BoardCall::NativeSpecCreate { .. }
             | BoardCall::NativeSpecUpdate { .. }
@@ -203,8 +211,7 @@ fn request_digest_with_incarnation(project: Option<&str>, incarnation: Option<(i
 }
 
 /// A call's `op_id` while the call is carried out (`ARCH-08`, T-943): from its look at its
-/// receipt under the turn, through every wait off the turn (the end of a terminal a manual move
-/// took, a Lead's exchange, a Stop's), until its reply is saved. Given up as it is dropped, on
+/// receipt under the turn, through every off-turn wait, until its reply is saved. Released on
 /// every return, before the turn is let go: a call that fails leaves nothing claimed.
 ///
 /// A host's alone, never saved. A host that ends while a call waits leaves no receipt of it, and
@@ -235,20 +242,13 @@ fn used_for_another(op_id: &str) -> BoardError {
 /// Changes published only after the ledger commits.
 #[derive(Default)]
 struct Changes {
-    exchange: Option<cf_ledger::StopRun>,
-    /// An immediate `!swap` person Switch (`MemberSwitch` / `MemberSwitchNow`) detached under the
+    /// An immediate person Switch (`MemberSwitch` / `MemberSwitchNow`) detached under the
     /// turn whose outgoing terminal is stopped and synced off-turn before committing (`SW-01`).
     person_switch: Option<Box<lifecycle::TakenPersonSwitch>>,
-    /// A pending `!swap` person Switch committed by `MemberStart` when `slot.live.is_none()`,
+    /// A pending person Switch committed by `MemberStart` when `slot.live.is_none()`,
     /// completed off the board turn.
     start_person_switch: Option<Box<lifecycle::TakenPersonSwitch>>,
-    /// A worker's `use-backup` whose terminals it took are ended off the turn (`QM-05`).
-    manual: Option<super::manual::ManualMoves>,
-    /// Runs that waiting manual moves are bound to, which a Stop, a removal or a Close took
-    /// under the turn: ended off it, each alone, and settled with the turn again (`QM-05`).
-    bound: super::manual::BoundEnds,
-    seat_retry: Option<(Member, cf_ledger::StopRun)>,
-    quota_retries: Vec<(Member, PaneKey)>,
+    quota_retries: Vec<cf_ledger::RetryAttempt>,
     /// A `task assign` of a task held for a usage or credit limit, given on through the hold's
     /// own stop (`QM-05`): one that waits for that stop is finished with the turn again.
     held: Option<super::held_assignment::HeldAsk>,
@@ -258,15 +258,6 @@ struct Changes {
     /// `EndUnconfirmed` protected runs (standing seats and blocked `BCC-01` stages) collected by
     /// `MemberStop` or `ProjectClose` to be re-probed off-turn (`BLKR-1`, `BCC-01`).
     unconfirmed_recheck: Option<lifecycle::UnconfirmedRecheck>,
-    /// A task held for a usage or credit limit that a fresh message, read with its hold in the
-    /// message's own transaction, starts again once that transaction is committed (`QM-06`).
-    held_wake: Option<super::held_recovery::HeldWake>,
-    /// A newly configured backup committed by `MemberBackup` that may trigger one-shot safe
-    /// failover for an open task on its primary held solely for lacking a backup (`m-6074`).
-    backup_added: Option<(Project, Member)>,
-    /// Runs a held task's start took back, its hold not ended with it: ended off the turn, each
-    /// alone, and settled with the turn again (`QM-06`).
-    held_taken: Vec<super::held_recovery::HeldTaken>,
     briefs: BriefChanges,
     /// The role brief this call answers was built without the global rules, which could not be
     /// read ([`LivePane::rules_owed`]).
@@ -500,6 +491,10 @@ impl BoardRuntime {
             | BoardCall::ProjectRemove
             | BoardCall::ProjectResume
             | BoardCall::ProjectRetryQuota
+            | BoardCall::MemberRetry { .. }
+            | BoardCall::MemberRetrySchedule { .. }
+            | BoardCall::MemberRetryCancel { .. }
+            | BoardCall::MemberVerifyAccess { .. }
             | BoardCall::ProjectClose
             | BoardCall::ProjectArchive
             | BoardCall::ProjectRestore
@@ -507,9 +502,7 @@ impl BoardRuntime {
             | BoardCall::MemberChange { .. }
             | BoardCall::MemberSwitch { .. }
             | BoardCall::MemberSwitchNow { .. }
-            | BoardCall::MemberToBackup { .. }
             | BoardCall::MemberTier { .. }
-            | BoardCall::MemberBackup { .. }
             | BoardCall::MemberRemove { .. }
             | BoardCall::MemberStop { .. }
             | BoardCall::MemberStart { .. }
@@ -879,6 +872,41 @@ impl BoardRuntime {
         // Persisted `--blind` (`B2`): authorize from the authenticated terminal's persisted task
         // BEFORE receipt lookup/replay, model/conversation prefetch, or any task/message lookup.
         let _ = self.authorize_blind_call(&caller, &call)?;
+        let recovery = matches!(
+            &call,
+            BoardCall::MemberRetry { .. }
+                | BoardCall::MemberRetrySchedule { .. }
+                | BoardCall::MemberRetryCancel { .. }
+                | BoardCall::MemberVerifyAccess { .. }
+                | BoardCall::ProjectRetryQuota
+        );
+        if caller != Caller::Person {
+            if matches!(
+                call,
+                BoardCall::TaskNew { assignee: Some(_), .. } | BoardCall::TaskAssign { member: Some(_), .. }
+            ) {
+                return Err(BoardError::NotAllowed(
+                    "only the person may assign a task by name. Use role and tier".into(),
+                ));
+            }
+            if recovery
+                || matches!(
+                    call,
+                    BoardCall::MemberSwitch { .. }
+                        | BoardCall::MemberSwitchNow { .. }
+                        | BoardCall::MemberChange { .. }
+                        | BoardCall::MemberAdd { .. }
+                        | BoardCall::ProjectStart { .. }
+                )
+            {
+                let reason = if matches!(call, BoardCall::ProjectStart { .. }) {
+                    "only the person may start a project"
+                } else {
+                    "only the person may change or retry a team member"
+                };
+                return Err(BoardError::NotAllowed(reason.into()));
+            }
+        }
         // A dismissal changes only the person's read receipt. Refuse a member before
         // recording a session and leave failed terminal starts alone.
         let dismissing = matches!(call, BoardCall::QuestionDismiss { .. });
@@ -1376,10 +1404,8 @@ impl BoardRuntime {
                     let starting = matches!(
                         other,
                         BoardCall::MemberStart { .. }
-                            | BoardCall::ProjectRetryQuota
                             | BoardCall::MemberSwitch { .. }
                             | BoardCall::MemberSwitchNow { .. }
-                            | BoardCall::MemberToBackup { .. }
                     );
                     // Archiving, restoring, or maintaining project memory starts nothing: none of
                     // them rearms failed terminal starts or wakes terminals/delivery.
@@ -1391,6 +1417,11 @@ impl BoardRuntime {
                         && !dismissing
                         && !starting
                         && !inbox
+                        && !recovery
+                        // A reassignment depends on the existing delivery or stop evidence.
+                        // Resetting it here would change a refusal and could restart the old holder.
+                        && !exhausted_ask
+                        && !held_ask
                         && !archiving
                         && !mutating_memory
                     {
@@ -1424,7 +1455,7 @@ impl BoardRuntime {
                     }
                     if in_the_list {
                         self.touched_in_the_list(&project);
-                    } else if dismissing || revising || guarded {
+                    } else if dismissing || revising || guarded || recovery {
                         // Publish the new unread count, or the draft's new text, only once its
                         // receipt is saved.
                         changes.touched_after_commit = Some(project);
@@ -1502,19 +1533,6 @@ impl BoardRuntime {
                 });
                 result = self.finish_exhausted_stop(stop, gone, now);
             }
-            if let Some(run) = changes.exchange.take() {
-                // Now: publish the request and revoke under the turn, then
-                // await just the detached tree (+ sync copy & specs) before issuing any receipt.
-                let (gone, synced_copy, active_specs) = self.off_turn(&mut _turn, || self.end_exchange_off_turn(&run));
-                let start = self.finish_exchange(&run, gone, synced_copy, active_specs.as_deref())?;
-                let member = self.board.ledger().member(run.member_id)?.ok_or_else(|| refused("Lead removed"))?;
-                // A Lead's swap moves no task (`QM-07`).
-                result = Ok(BoardReply::MemberSwitched {
-                    member: self.member_view(&member, Viewer::of(&caller, &member))?,
-                    moves: Vec::new(),
-                    start,
-                });
-            }
             if let Some(taken) = changes.person_switch.take() {
                 // Retire-before-replace off the turn (`SW-01`): stop outgoing terminal/leftovers,
                 // sync outgoing transcript & resolve specs off-turn, then commit only on proven stop.
@@ -1526,14 +1544,10 @@ impl BoardRuntime {
                     .ledger()
                     .member(member_id)?
                     .ok_or_else(|| BoardError::NotFound(format!("no team member {member_id}")))?;
-                result = Ok(BoardReply::MemberSwitched {
-                    member: self.member_view(&member, Viewer::Person)?,
-                    moves: Vec::new(),
-                    start,
-                });
+                result = Ok(BoardReply::MemberSwitched { member: self.member_view(&member, Viewer::Person)?, start });
             }
             if let Some(taken) = changes.start_person_switch.take() {
-                // `MemberStart` with a pending `!swap` Switch and `slot.live.is_none()` (`BLKR-2`):
+                // `MemberStart` with a pending Switch and `slot.live.is_none()` (`BLKR-2`):
                 // reap leftovers, sync transcript and specs off-turn, commit to the new harness,
                 // and start the new harness directly — never launching the old outgoing harness.
                 let member_id = taken.member_id;
@@ -1568,17 +1582,6 @@ impl BoardRuntime {
                     .ok_or_else(|| BoardError::NotFound(format!("no team member {member_id}")))?;
                 result = Ok(BoardReply::MemberStarted { member: self.member_view(&current, Viewer::Person)?, failed });
             }
-            if let Some(manual) = changes.manual.take() {
-                // Each run taken under the turn is ended off it, that run alone; the moves are
-                // finished, and the reply made, with the turn again.
-                let ends = self.off_turn(&mut _turn, || self.end_manual_runs(&manual));
-                result = self.finish_manual_moves(&caller, manual, &ends);
-            }
-            let taken = std::mem::take(&mut changes.bound);
-            if !taken.is_empty() {
-                let gone = self.off_turn(&mut _turn, || self.end_bound_runs(&taken));
-                self.finish_bound_ends(taken, &gone, result.as_mut().ok());
-            }
             if let Some(recheck) = changes.unconfirmed_recheck.take() {
                 let gone: Vec<bool> = self
                     .off_turn(&mut _turn, || recheck.runs.iter().map(|(_, run)| self.end_protected_run(run)).collect());
@@ -1597,37 +1600,6 @@ impl BoardRuntime {
                     ) = result.as_mut()
                     {
                         *all_ended = false;
-                    }
-                }
-            }
-            if let Some((member, run)) = changes.seat_retry.take() {
-                // Its outcome is the reply: a failed or unconfirmed stop starts nothing.
-                let key = PaneKey { member: run.member_id, task: run.task_id };
-                let gone = self.off_turn(&mut _turn, || self.end_protected_run(&run));
-                let failed = match self.finish_seat_retry(&member, &run, gone) {
-                    Err(why) => Some(why.to_string()),
-                    Ok(()) => self.start_by_the_person(
-                        &member,
-                        key,
-                        lifecycle::ConvCheck::from(pre_convs.get(&key).cloned()),
-                        lifecycle::StartRequest::MemberStart,
-                    )?,
-                };
-                let current = self.board.ledger().member(member.id)?.ok_or_else(|| refused("seat removed"))?;
-                result = Ok(BoardReply::MemberStarted { member: self.member_view(&current, Viewer::Person)?, failed });
-            }
-            let taken = std::mem::take(&mut changes.held_taken);
-            if !taken.is_empty() {
-                // Each run a held task's start took back is ended off the turn, that run alone;
-                // what came of it is settled, and said in the reply, with the turn again (`QM-06`).
-                let gone: Vec<bool> =
-                    self.off_turn(&mut _turn, || taken.iter().map(|run| self.end_held_taken(run)).collect());
-                for (run, gone) in taken.iter().zip(gone) {
-                    let said = self.held_taken_ended(run, gone);
-                    if let (Some((before, now)), Ok(BoardReply::MemberStarted { failed: Some(failed), .. })) =
-                        (said, result.as_mut())
-                    {
-                        *failed = failed.replacen(&before, &now, 1);
                     }
                 }
             }
@@ -1675,41 +1647,12 @@ impl BoardRuntime {
             self.touched(&project);
         }
         self.briefs_changed(changes.briefs);
-        // A held task the committed message woke starts again now, under the same turn and off
-        // the transaction; the reply stays the message's, saved with its receipt (`QM-06`).
-        if let Some(wake) = changes.held_wake {
-            if let Some(taken) = self.wake_held(wake) {
-                // Its run taken back, its hold not ended: ended off the turn, that run alone, and
-                // settled with the turn again. The reply stays the message's.
-                let gone = self.off_turn(&mut _turn, || self.end_held_taken(&taken));
-                self.held_taken_ended(&taken, gone);
-            }
-        }
-        // The receipt is saved. Take all selected terminals before releasing
-        // the turn, so another request cannot take the same run.
-        if !changes.quota_retries.is_empty() {
-            for (member, key) in changes.quota_retries {
-                let check = lifecycle::ConvCheck::from(pre_convs.get(&key).cloned());
-                if let Err(why) = self.retry_quota(&member, key, check) {
-                    tracing::warn!(member_id = key.member, task_id = key.task, %why, "quota retry failed");
-                    // Only a failed worker relaunch can have taken back its
-                    // new run. Standing stops belong to retry_taken_seat.
-                    if key.task.is_some() {
-                        changes.held_taken.extend(self.held_taken_back(key));
-                    }
-                }
-                self.announce(member.id);
-            }
-            self.wake.notify_one();
-            for taken in changes.held_taken {
-                let gone = self.off_turn(&mut _turn, || self.end_held_taken(&taken));
-                self.held_taken_ended(&taken, gone);
-            }
-        }
-        if let Some((proj, backup)) = changes.backup_added {
-            // One-shot safe transfer for open work held solely because the primary lacked a
-            // backup (`m-6074`): runs after the backup and its receipt commit, still under `_turn`.
-            self.recover_held_for_new_backup(&mut _turn, &proj, &backup);
+        // A process may only start after the entire claim and its receipt commit.
+        for attempt in changes.quota_retries {
+            // Standing Leads use their own pane even when a feature fences the claim.
+            let key = PaneKey { member: attempt.member_id, task: attempt.task_id };
+            let checked = pre_convs.get(&key).or_else(|| pre_convs.get(&PaneKey::own(key.member))).cloned();
+            self.launch_retry(attempt, checked);
         }
         if let Some((proj, coord_name)) = post_commit_start {
             // Start newly hired standing seats AFTER SQLite commit so no process spawn ever runs
@@ -1793,7 +1736,6 @@ impl BoardRuntime {
                     && slot.live.is_none()
                     && slot.stop_guard.is_none()
                     && slot.person_switch.as_ref().is_none_or(|ps| !ps.waiting)
-                    && slot.exchange.as_ref().is_none_or(|x| !x.waiting)
             })
         };
         match call {
@@ -1815,7 +1757,7 @@ impl BoardRuntime {
             BoardCall::MemberSwitchNow { name } => {
                 let Ok(in_project) = self.project_for(caller, project) else { return };
                 let Ok(member) = self.board.member_to_switch(caller, &in_project, name) else { return };
-                if self.board.ledger().switch_of(member.id).ok().flatten().is_none_or(|s| s.swap) {
+                if self.board.ledger().switch_of(member.id).ok().flatten().is_none() {
                     return;
                 }
                 let key = PaneKey::own(member.id);
@@ -1829,7 +1771,7 @@ impl BoardRuntime {
                 else {
                     return;
                 };
-                if in_project.archived || (self.is_paused(in_project.id) && member.standing()) {
+                if in_project.archived || self.is_paused(in_project.id) {
                     return;
                 }
                 if member.standing() {
@@ -1979,7 +1921,7 @@ impl BoardRuntime {
     ) -> Result<BoardReply, BoardError> {
         let board = &self.board;
         let message = |m| -> Result<BoardReply, BoardError> {
-            Ok(BoardReply::Message { message: board.message_view(&m)?, queued_while_working: false, held_retry: None })
+            Ok(BoardReply::Message { message: board.message_view(&m)?, queued_while_working: false })
         };
         let task = |t| -> Result<BoardReply, BoardError> {
             let mut view = board.task_view(&t)?;
@@ -2065,7 +2007,10 @@ impl BoardRuntime {
                     .map_err(|why| refused(format!("{name}: {why}")))?;
                 let was = board.ledger().member_by_name(project.id, &name)?;
                 if let Some(was) = &was {
-                    let seat = was.backup_of.unwrap_or(was.id);
+                    let seat = was.id;
+                    if board.ledger().member_block(seat)?.is_some() && self.member_start_blocked(was).is_some() {
+                        return Err(refused("wait for the previous terminal to stop before changing this member"));
+                    }
                     if was.role.outlives_tasks() {
                         let key = PaneKey::own(seat);
                         if let Some(why) = self.start_blocked(key) {
@@ -2085,7 +2030,7 @@ impl BoardRuntime {
                     Self::validate_member_runs(was.role, &harness, model.as_deref(), effort.as_deref())?;
                     // Persisted `--blind` (`B2` / T-1500): refuse adding conversation-naming/resume
                     // args onto a member if any open or lined blind task in the project targets
-                    // this member directly, its primary (when `was` is a backup), its slot via an
+                    // this member directly, its slot via an
                     // unassigned lined route, or a pending handoff targeting `was`.
                     if self.harness_names_a_conversation(&harness, &args) {
                         let mut targets_blind = false;
@@ -2103,7 +2048,6 @@ impl BoardRuntime {
                                 continue;
                             }
                             if t.assignee == Some(was.id)
-                                || was.backup_of.is_some_and(|primary_id| t.assignee == Some(primary_id))
                                 || board.ledger().pending_handoff_get(t.id)?.is_some_and(|h| h.to_member == was.id)
                             {
                                 targets_blind = true;
@@ -2159,27 +2103,11 @@ impl BoardRuntime {
                 // (`TEAM-34`).
                 let runs_changed = before != Some((member.harness.clone(), self.runs_on(&member)));
                 if runs_changed {
-                    if member.role.outlives_tasks()
-                        && was.as_ref().is_some_and(|old| old.model != member.model || old.harness != member.harness)
-                    {
-                        let seat = member.backup_of.unwrap_or(member.id);
-                        let fact = board.ledger().refusal(seat, None)?;
-                        if seat == member.id || fact.is_some_and(|f| f.to_member_id == Some(member.id)) {
-                            board.ledger().refusal_end(seat, None)?;
-                            if let Some(slot) = self.slots().get_mut(&PaneKey::own(seat)) {
-                                slot.refused_through = None;
-                            }
-                        }
-                    }
                     board.ledger().switch_clear(member.id)?;
                     if let Some(slot) = self.slots().get_mut(&PaneKey::own(member.id)) {
                         if slot.person_switch.as_ref().is_some_and(|ps| !ps.waiting) {
                             slot.person_switch = None;
                         }
-                    }
-                    let pending = self.slots().get(&PaneKey::own(member.id)).and_then(|s| s.exchange.clone());
-                    if let Some(x) = pending {
-                        self.cancel_proven_exchange(&x)?;
                     }
                     warn_err("clear_cooldown_change", board.clear_cooldown(member.id));
                     self.error_streaks.clear(member.id);
@@ -2450,12 +2378,10 @@ impl BoardRuntime {
                     effort,
                     model_name,
                     asked_at_ms: self.board.now(),
-                    swap: false,
-                    why: None,
                     skip_history,
                 };
                 // At rest as `switch_when_at_rest` sees it, which does the Switch otherwise:
-                // shared `slot_rest_blocker` checks stop guard, exchange, early read, command, and telling.
+                // shared `slot_rest_blocker` checks stop guard, early read, command, and telling.
                 let waits = self.slot_rest_blocker(key, self.uptime_ms()).is_some();
                 let start = if now || !waits {
                     let pre_conv = lifecycle::ConvCheck::from(pre_convs.get(&key).cloned());
@@ -2496,11 +2422,7 @@ impl BoardRuntime {
                     .member(member.id)?
                     .ok_or_else(|| BoardError::NotFound(format!("no team member is named {name}")))?;
                 // What it runs on changes; no task moves (`QM-07`).
-                Ok(BoardReply::MemberSwitched {
-                    member: self.member_view(&member, Viewer::Person)?,
-                    moves: Vec::new(),
-                    start,
-                })
+                Ok(BoardReply::MemberSwitched { member: self.member_view(&member, Viewer::Person)?, start })
             }
             BoardCall::MemberSwitchNow { name } => {
                 let member = board.member_to_switch(caller, project, &name)?;
@@ -2508,12 +2430,6 @@ impl BoardRuntime {
                     .ledger()
                     .switch_of(member.id)?
                     .ok_or_else(|| refused(format!("{} has no pending switch", member.name)))?;
-                if saved.swap {
-                    return Err(refused(format!(
-                        "{}'s pending switch is a backup exchange; use team use-backup --now",
-                        member.name
-                    )));
-                }
                 self.known_harness(&saved.harness)?;
                 let key = PaneKey::own(member.id);
                 if let Some(why) = self.start_blocked(key) {
@@ -2532,66 +2448,24 @@ impl BoardRuntime {
                 let members = board.ledger().members(project.id)?.iter().map(|one| one.id).collect();
                 self.rearm_failed_starts(&members);
                 changes.person_switch = Some(taken);
-                Ok(BoardReply::MemberSwitched {
-                    member: self.member_view(&member, Viewer::Person)?,
-                    moves: Vec::new(),
-                    start: None,
-                })
-            }
-            BoardCall::MemberToBackup { name, now } => {
-                self.member_to_backup_call(caller, project, &name, now, &mut changes.exchange, &mut changes.manual)
+                Ok(BoardReply::MemberSwitched { member: self.member_view(&member, Viewer::Person)?, start: None })
             }
             BoardCall::MemberTier { name, tier } => Ok(BoardReply::Member {
                 member: self.member_view(&board.member_tier(caller, project, &name, tier)?, Viewer::Person)?,
             }),
-            BoardCall::MemberBackup { of, name, harness, model, effort, read, args } => {
-                self.known_harness(&harness)?;
-                self.check_latest_in_shared_folder(&project.dir, Some(project.id), &harness, &args)
-                    .map_err(|why| refused(format!("{of}'s backup: {why}")))?;
-                let (model, effort, model_name) = self.checked(
-                    &harness,
-                    model.as_deref(),
-                    effort.as_deref(),
-                    read.as_deref(),
-                    None,
-                    prefetched.get(&harness),
-                )?;
-                let pass = format!("s-{}", Uuid::new_v4());
-                let runs = cf_engine::Runs {
-                    harness: &harness,
-                    model: model.as_deref(),
-                    effort: effort.as_deref(),
-                    model_name: model_name.as_deref(),
-                    args: &args,
-                };
-                let backup = board.member_backup(caller, project, &of, name.as_deref(), &runs, &pass)?;
-                changes.backup_added = Some((project.clone(), backup.clone()));
-                Ok(BoardReply::Member { member: self.member_view(&backup, Viewer::Person)? })
-            }
             BoardCall::MemberRemove { name, handover_to } => {
-                let backup = board
-                    .ledger()
-                    .member_by_name(project.id, &name)?
-                    .filter(|member| member.backup_of.is_none())
-                    .map(|member| board.ledger().backup_of(member.id))
-                    .transpose()?
-                    .flatten();
                 // A refusal (a member that holds work, or a handover named) returns here, before
                 // any grant, terminal or slot is touched.
                 let removal = board.member_remove_with(caller, project, &name, handover_to.as_deref())?;
                 // What its terminals left on the screen goes with it, and all grants are revoked.
                 let now = self.board.now();
-                for gone in std::iter::once(&removal.member).chain(backup.as_ref()) {
-                    changes.desktop_revocations.push(self.desktop.fence_member(gone.id, None, "member removed"));
-                    self.pin_bound_ends(&mut changes.bound, gone.id);
-                    warn_err("revoke_member_grants", board.ledger().run_grant_revoke_all_for_member(gone.id, now));
-                    self.end_panes_of(gone.id);
-                    self.forget_slots_of(gone.id);
-                }
-                // Nothing is handed over on a fire (`LFG-02`); old clients still read the fields.
+                let gone = &removal.member;
+                changes.desktop_revocations.push(self.desktop.fence_member(gone.id, None, "member removed"));
+                warn_err("revoke_member_grants", board.ledger().run_grant_revoke_all_for_member(gone.id, now));
+                self.end_panes_of(gone.id);
+                self.forget_slots_of(gone.id);
                 Ok(BoardReply::MemberRemoved {
                     name: removal.member.name,
-                    backup: backup.map(|backup| backup.name),
                     handed_over_to: None,
                     handed_over_tasks: 0,
                     handed_over_messages: 0,
@@ -2627,8 +2501,6 @@ impl BoardRuntime {
                 board.ledger().member_set_stopped(member.id, true)?;
                 // Requests then waiting to give on a task held from it are spent (`QM-05`).
                 self.held_joins_stopped(member.id);
-                // A run a waiting manual move is bound to is that move's stop (`QM-05`).
-                self.pin_bound_ends(&mut changes.bound, member.id);
                 changes.desktop_revocations.push(self.desktop.fence_member(member.id, None, "member stopped"));
                 warn_err(
                     "revoke_member_grants_stop",
@@ -2650,9 +2522,13 @@ impl BoardRuntime {
                 let member = board.member_to_stop_or_start(caller, project, &name, "stop a team member")?;
                 Ok(BoardReply::MemberStopped { member: self.member_view(&member, Viewer::Person)?, all_ended })
             }
+            op @ (BoardCall::MemberRetry { .. }
+            | BoardCall::MemberVerifyAccess { .. }
+            | BoardCall::MemberRetrySchedule { .. }
+            | BoardCall::MemberRetryCancel { .. }) => self.recovery_request(project, op, &mut changes.quota_retries),
             BoardCall::ProjectRetryQuota => {
                 Board::may_resume_or_close(caller, "retry quota holds")?;
-                changes.quota_retries = self.project_quota_retries(project)?;
+                changes.quota_retries = self.claim_project_retries(project)?;
                 let requested = u32::try_from(changes.quota_retries.len()).unwrap_or(u32::MAX);
                 Ok(BoardReply::QuotaRetries { requested })
             }
@@ -2667,8 +2543,11 @@ impl BoardRuntime {
                 }
                 // Routes freed while this project was closed (for instance after a cooldown
                 // expired) dispatch now so eligible slots start immediately on resume.
-                board.give_project_in_line(project.id)?;
                 self.set_paused(project.id, false);
+                if let Err(why) = board.give_project_in_line(project.id) {
+                    self.set_paused(project.id, true);
+                    return Err(why);
+                }
                 let mut members = board.ledger().members(project.id)?;
                 members.sort_by_key(|member| member.role != MemberRole::Chief);
                 let (mut started, mut not_started) = (Vec::new(), Vec::new());
@@ -2716,7 +2595,6 @@ impl BoardRuntime {
                 let (mut ended, mut all_ended) = (Vec::new(), true);
                 let mut recheck_runs = Vec::new();
                 for member in board.ledger().members(project.id)? {
-                    self.pin_bound_ends(&mut changes.bound, member.id);
                     warn_err(
                         "revoke_member_grants_close",
                         board.ledger().run_grant_revoke_all_for_member(member.id, now),
@@ -2785,7 +2663,7 @@ impl BoardRuntime {
                         project.name, member.name
                     )));
                 }
-                if self.is_paused(project.id) && member.standing() {
+                if self.is_paused(project.id) {
                     return Err(refused(format!(
                         "{} is paused; resume the project to start {} (cf4 project resume)",
                         project.name, member.name
@@ -2804,35 +2682,38 @@ impl BoardRuntime {
                 {
                     return Err(refused(format!("{}: {}", member.name, lifecycle::STILL_ENDING)));
                 }
-                // As for any other call of the person's: of this project's members alone.
+                if board.ledger().member_block(member.id)?.is_some() {
+                    if !member.stopped {
+                        return Err(refused("member is blocked. Use an explicit recovery action"));
+                    }
+                    board.ledger().member_set_stopped(member.id, false)?;
+                    let current = board.member_to_stop_or_start(caller, project, &name, "start a team member")?;
+                    return Ok(BoardReply::MemberStarted {
+                        member: self.member_view(&current, Viewer::Person)?,
+                        failed: None,
+                    });
+                }
+                // Retry ordinary startup errors only.
                 let members: HashSet<i64> = board.ledger().members(project.id)?.iter().map(|one| one.id).collect();
                 self.rearm_failed_starts(&members);
                 board.ledger().member_set_stopped(member.id, false)?;
-                // Manual start clears this member's own hold early (`ARCH-21`), and no other
-                // member's: each member's own attempt decides (`QM-11`).
-                let refused_seat = member.standing() && board.ledger().refusal(member.id, None)?.is_some();
                 board.clear_cooldown(member.id)?;
                 self.error_streaks.clear(member.id);
                 if let Some(slot) = self.slots().get_mut(&PaneKey::own(member.id)) {
                     slot.attention_until_ms = None;
                 }
-                // A terminal of its own left in its error, which a start here does not touch (its
-                // pane runs), is started again on its conversation by the next pass, once. A
-                // refused seat has its own protected retry below.
-                if !refused_seat {
-                    self.quota_recovery_now(member.id);
-                }
+                self.quota_recovery_now(member.id);
                 // It takes what waits in line for it: what was given by its tier while each of
                 // the tier was stopped.
                 board.member_started(member.id)?;
                 let member = board.member_to_stop_or_start(caller, project, &name, "start a team member")?;
                 let mut failures = Vec::new();
-                // Standing seat with a pending `!swap` Switch and no live terminal (`BLKR-2`):
+                // Standing seat with a pending Switch and no live terminal (`BLKR-2`):
                 // commit the Switch to the new harness off-turn — never launch the old harness.
                 let pending_switch = if member.standing()
                     && self.slots().get(&PaneKey::own(member.id)).is_none_or(|s| s.live.is_none())
                 {
-                    board.ledger().switch_of(member.id)?.filter(|s| !s.swap)
+                    board.ledger().switch_of(member.id)?
                 } else {
                     None
                 };
@@ -2854,22 +2735,15 @@ impl BoardRuntime {
                             Err(why) => failures.push(why.to_string()),
                         }
                     }
-                } else {
-                    // A refused seat, or a worker's task in its live rate error: its run taken for one
-                    // protected retry, ended and started again after this call commits (`QM-06`).
-                    changes.seat_retry = self.take_seat_retry(&member, None)?.map(|run| (member.clone(), run));
-                    if changes.seat_retry.is_none() && self.has_place(&member) {
-                        for key in self.keys_of(&member) {
-                            if let Some(why) = self.start_by_the_person(
-                                &member,
-                                key,
-                                lifecycle::ConvCheck::from(pre_convs.get(&key).cloned()),
-                                lifecycle::StartRequest::MemberStart,
-                            )? {
-                                failures.push(why);
-                                // A held task's run that started, its hold not ended: ended off the turn.
-                                changes.held_taken.extend(self.held_taken_back(key));
-                            }
+                } else if self.has_place(&member) {
+                    for key in self.keys_of(&member) {
+                        if let Some(why) = self.start_by_the_person(
+                            &member,
+                            key,
+                            lifecycle::ConvCheck::from(pre_convs.get(&key).cloned()),
+                            lifecycle::StartRequest::MemberStart,
+                        )? {
+                            failures.push(why);
                         }
                     }
                 }
@@ -2957,10 +2831,8 @@ impl BoardRuntime {
                 let tid = task_id.as_deref().map(Self::task_id).transpose()?;
                 match board.say_or_tell(caller, project, &to, &body, tid)? {
                     cf_engine::Said::Message(m) => {
-                        let (wake, held_retry) = self.held_wake_of(&m)?;
-                        changes.held_wake = wake;
                         let queued_while_working = self.recipient_is_working(&m);
-                        Ok(BoardReply::Message { message: board.message_view(&m)?, queued_while_working, held_retry })
+                        Ok(BoardReply::Message { message: board.message_view(&m)?, queued_while_working })
                     }
                     cf_engine::Said::Brief(t) => task(t),
                 }
@@ -3034,11 +2906,18 @@ impl BoardRuntime {
                     }
                 }
             }
-            BoardCall::TaskAssign { task_id, member } => match (changes.held.as_mut(), changes.exhausted.as_mut()) {
-                (Some(ask), _) => self.assign_held(caller, project, Self::task_id(&task_id)?, &member, ask),
-                (_, Some(ask)) => self.assign_exhausted(caller, project, Self::task_id(&task_id)?, &member, ask),
-                (None, None) => task(self.assign(caller, project, Self::task_id(&task_id)?, &member)?),
-            },
+            BoardCall::TaskAssign { task_id, member, role, tier } => {
+                let id = Self::task_id(&task_id)?;
+                if changes.held.is_none() && changes.exhausted.is_none() && member.is_none() {
+                    return task(board.assign_routed(caller, project, id, role, tier)?);
+                }
+                let target = board.assignment_target(caller, project, id, member.as_deref(), role, tier)?;
+                match (changes.held.as_mut(), changes.exhausted.as_mut()) {
+                    (Some(ask), _) => self.assign_held(caller, project, id, &target, ask),
+                    (_, Some(ask)) => self.assign_exhausted(caller, project, id, &target, ask),
+                    (None, None) => task(self.assign(caller, project, id, &target)?),
+                }
+            }
             BoardCall::TaskEdit { task_id, brief, needs, checks } => {
                 let need_ids = needs
                     .map(|needs| needs.iter().map(|t| Self::task_id(t)).collect::<Result<Vec<_>, _>>())
@@ -3439,13 +3318,7 @@ impl BoardRuntime {
                 let answer = board.answer(caller, project, id, &body)?;
                 // A fresh answer to the question of a member whose task is held wakes it as a
                 // note does, read as committed (`QM-06`).
-                let (wake, held_retry) = self.held_wake_of(&answer)?;
-                changes.held_wake = wake;
-                Ok(BoardReply::Message {
-                    message: board.message_view(&answer)?,
-                    queued_while_working: false,
-                    held_retry,
-                })
+                Ok(BoardReply::Message { message: board.message_view(&answer)?, queued_while_working: false })
             }
             BoardCall::QuestionDismiss { message_id } => {
                 let id = parse_label('m', &message_id)
@@ -3514,9 +3387,6 @@ impl BoardRuntime {
                     .ledger()
                     .member_by_name(project.id, &target_name)?
                     .ok_or_else(|| BoardError::NotFound(format!("no team member is named {target_name}")))?;
-                if target.role.outlives_tasks() && !target.standing() {
-                    return Err(refused(format!("{} is a backup and has no terminal of its own", target.name)));
-                }
                 let tid = task_id.as_deref().map(Self::task_id).transpose()?;
                 let key = match tid {
                     Some(id) if !target.standing() => PaneKey { member: target.id, task: Some(id) },
@@ -3575,10 +3445,8 @@ impl BoardRuntime {
             }
             BoardCall::CounselCopy { to, body, source } => {
                 let sent = board.counsel_copy(caller, project, &to, &body, source.as_deref())?;
-                let (wake, held_retry) = self.held_wake_of(&sent)?;
-                changes.held_wake = wake;
                 let queued_while_working = self.recipient_is_working(&sent);
-                Ok(BoardReply::Message { message: board.message_view(&sent)?, queued_while_working, held_retry })
+                Ok(BoardReply::Message { message: board.message_view(&sent)?, queued_while_working })
             }
             BoardCall::MemorySearch { query, task_id, kind, topic, handle, history, limit } => {
                 let task_id = task_id.as_deref().map(|raw| Self::task_id_no_echo(raw, "memory task id")).transpose()?;

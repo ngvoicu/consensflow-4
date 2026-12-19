@@ -1,5 +1,5 @@
 //! A harness's error that stood with nothing of it said: what its record says the turn ended in
-//! is told, its first turn too; and two such in a row of a member's that no backup took rest it.
+//! is told, its first turn too; and two in a row rest the affected member.
 
 use cf_harness::record::{RecordAt, RecordPlace, TurnError};
 
@@ -83,7 +83,7 @@ async fn an_error_on_a_first_turn_is_told_with_what_the_record_found_by_its_laun
     let tmp = tempfile::tempdir().unwrap();
     let rt = export_runtime(tmp.path());
     let p = project_with_chief(&rt, tmp.path(), "p");
-    let w1 = member_on(&rt, &p, "w1", MemberRole::Worker, "export", None, None);
+    let w1 = member_on(&rt, &p, "w1", MemberRole::Worker, "export", None);
     let key = routed_task_on(&rt, &p, &w1);
     in_error(&rt, key, "p1");
     rt.slots().get_mut(&key).unwrap().live.as_mut().unwrap().named_by_its_record =
@@ -137,9 +137,9 @@ async fn a_second_error_in_a_row_on_a_new_task_rests_the_member_alone_for_fiftee
     let tmp = tempfile::tempdir().unwrap();
     let rt = export_runtime(tmp.path());
     let p = project_with_chief(&rt, tmp.path(), "p");
-    let w1 = member_on(&rt, &p, "w1", MemberRole::Worker, "shared", None, None);
+    let w1 = member_on(&rt, &p, "w1", MemberRole::Worker, "shared", None);
     // On the same harness and quota bucket: a refusal would rest it too, its errors do not.
-    let w2 = member_on(&rt, &p, "w2", MemberRole::Worker, "shared", None, None);
+    let w2 = member_on(&rt, &p, "w2", MemberRole::Worker, "shared", None);
 
     let first = routed_task_on(&rt, &p, &w1);
     in_error(&rt, first, "p1");
@@ -202,7 +202,7 @@ async fn a_turn_that_ended_well_or_a_start_by_the_person_starts_the_count_again(
     let tmp = tempfile::tempdir().unwrap();
     let rt = export_runtime(tmp.path());
     let p = project_with_chief(&rt, tmp.path(), "p");
-    let w1 = member_on(&rt, &p, "w1", MemberRole::Worker, "shared", None, None);
+    let w1 = member_on(&rt, &p, "w1", MemberRole::Worker, "shared", None);
     let key = routed_task_on(&rt, &p, &w1);
     in_error(&rt, key, "p1");
     rt.error_stood(key, "p1", 0, None, (None, None));
@@ -237,7 +237,7 @@ async fn an_error_after_its_task_was_reported_done_counts_toward_no_rest() {
     let tmp = tempfile::tempdir().unwrap();
     let rt = export_runtime(tmp.path());
     let p = project_with_chief(&rt, tmp.path(), "p");
-    let w1 = member_on(&rt, &p, "w1", MemberRole::Worker, "shared", None, None);
+    let w1 = member_on(&rt, &p, "w1", MemberRole::Worker, "shared", None);
     let key = routed_task_on(&rt, &p, &w1);
     assert!(rt.board.work_under_way(w1.id, key.task).unwrap());
     rt.board.ledger().task_set_state(key.task.unwrap(), cf_proto::TaskState::Done, 4).unwrap();
@@ -255,7 +255,7 @@ async fn what_a_terminal_said_of_its_error_is_told_as_it_was_said() {
     let tmp = tempfile::tempdir().unwrap();
     let rt = export_runtime(tmp.path());
     let p = project_with_chief(&rt, tmp.path(), "p");
-    let w1 = member_on(&rt, &p, "w1", MemberRole::Worker, "shared", None, None);
+    let w1 = member_on(&rt, &p, "w1", MemberRole::Worker, "shared", None);
     let key = routed_task_on(&rt, &p, &w1);
     in_error(&rt, key, "p1");
     let said = "Bad key: api_key = sk-live-51HfFzKQ2vX9wT8pL3mN".to_owned();
@@ -274,8 +274,8 @@ async fn a_refusal_or_a_member_that_takes_no_tasks_is_no_error_in_a_row() {
     let tmp = tempfile::tempdir().unwrap();
     let rt = export_runtime(tmp.path());
     let p = project_with_chief(&rt, tmp.path(), "p");
-    let w1 = member_on(&rt, &p, "w1", MemberRole::Worker, "shared", None, None);
-    let lead = member_on(&rt, &p, "lead1", MemberRole::Lead, "shared", None, None);
+    let w1 = member_on(&rt, &p, "w1", MemberRole::Worker, "shared", None);
+    let lead = member_on(&rt, &p, "lead1", MemberRole::Lead, "shared", None);
     let key = routed_task_on(&rt, &p, &w1);
     in_error(&rt, key, "p1");
     // A provider's refusal rests by its own rule, and counts for nothing here.
@@ -323,13 +323,13 @@ async fn a_long_quota_reset_rests_no_one_and_keeps_the_worker_held_past_it() {
         e.rt.error_stood(e.key, &pane.id, 0, None, (Some(quota), None));
         pane.assert_ended();
         let ledger = e.rt.board.ledger();
-        assert_eq!(ledger.member_cooldown_raw(e.seat).unwrap(), None);
+        assert_eq!(ledger.member_cooldown_active(e.seat, 0).unwrap(), None);
         let task = e.key.task.unwrap();
-        assert_eq!(ledger.task_refusal(task).unwrap().unwrap().provider_reset_ms, Some(reset));
+        assert_eq!(ledger.member_block(e.seat).unwrap().unwrap().provider_reset_ms, Some(reset));
         e.queue(e.key, "pending");
         clock.advance(reset - NOW + 1);
         e.passes();
-        assert!(ledger.task_held(task).unwrap());
+        assert_eq!(ledger.member_block(e.seat).unwrap().unwrap().task_id, Some(task));
         assert!(e.launches().is_empty());
     }
 }
@@ -342,7 +342,7 @@ async fn an_error_on_a_first_turn_is_told_with_what_the_thread_found_among_its_s
     let tmp = tempfile::tempdir().unwrap();
     let rt = make_runtime_with(tmp.path(), Arc::new(ManualClock::at(NOW)), vec![Arc::new(cf_harness::Codex)]);
     let p = project_with_chief(&rt, tmp.path(), "p");
-    let w1 = member_on(&rt, &p, "w1", MemberRole::Worker, "codex", None, None);
+    let w1 = member_on(&rt, &p, "w1", MemberRole::Worker, "codex", None);
     let key = routed_task_on(&rt, &p, &w1);
     in_error(&rt, key, "p1");
     {
@@ -389,7 +389,7 @@ async fn a_second_error_on_the_same_task_in_the_same_round_rests_the_member_and_
     let tmp = tempfile::tempdir().unwrap();
     let rt = export_runtime(tmp.path());
     let p = project_with_chief(&rt, tmp.path(), "p");
-    let w1 = member_on(&rt, &p, "w1", MemberRole::Worker, "shared", None, None);
+    let w1 = member_on(&rt, &p, "w1", MemberRole::Worker, "shared", None);
     let key = routed_task_on(&rt, &p, &w1);
     for pane in ["p1", "p2"] {
         in_error(&rt, key, pane);
@@ -418,15 +418,15 @@ fn agy_quota_said() -> cf_harness::record::Refusal {
 }
 
 /// agy refuses a worker's turn for its spent quota and says so only in its terminal: there is
-/// no transcript, and the worker has no backup. What it said is the refusal: its task stays
+/// no transcript. What it said is the refusal: its task stays
 /// held, and no one rests, the worker and the members on agy's buckets alike (`QM-11`). Its
 /// owner hears of the refusal once.
 #[tokio::test]
-async fn agy_quota_reached_said_only_in_its_terminal_holds_a_worker_with_no_backup_and_rests_no_one() {
+async fn agy_quota_reached_said_only_in_its_terminal_holds_a_worker_and_rests_no_one() {
     let tmp = tempfile::tempdir().unwrap();
     let rt = named_runtime(tmp.path());
     let p = project_with_chief(&rt, tmp.path(), "p");
-    let w1 = member_on(&rt, &p, "w1", MemberRole::Worker, "agy", Some("gemini-3.1-pro-high"), None);
+    let w1 = member_on(&rt, &p, "w1", MemberRole::Worker, "agy", Some("gemini-3.1-pro-high"));
     let key = routed_task_on(&rt, &p, &w1);
     in_error(&rt, key, "p1");
     // No transcript: the board has not written its conversation down, nor can it find one.
@@ -441,19 +441,19 @@ async fn agy_quota_reached_said_only_in_its_terminal_holds_a_worker_with_no_back
         let (e, pane) = worker_fixture(MemberRole::Worker, Arc::new(cf_harness::Agy), Some("gemini-3.1-pro-high"));
         let (rt, p, key, w1) = (e.rt.clone(), e.project.clone(), e.key, e.member());
         rt.board.ledger().conversation_forget(e.seat, key.task).unwrap();
-        let lead2 = member_on(&rt, &p, "lead2", MemberRole::Lead, "agy", Some("gemini-3-flash"), None);
-        let on_claude = member_on(&rt, &p, "c1", MemberRole::Worker, "agy", Some("claude-opus-4-6"), None);
+        let lead2 = member_on(&rt, &p, "lead2", MemberRole::Lead, "agy", Some("gemini-3-flash"));
+        let on_claude = member_on(&rt, &p, "c1", MemberRole::Worker, "agy", Some("claude-opus-4-6"));
         rt.error_stood(key, &pane.id, 0, Some(AGY_QUOTA_SAID.to_owned()), failure);
         pane.assert_ended();
         for member in [&w1, &lead2, &on_claude] {
-            assert_eq!(rt.board.ledger().member_cooldown_raw(member.id).unwrap(), None, "{}", member.name);
+            assert_eq!(rt.board.ledger().member_cooldown_active(member.id, 0).unwrap(), None, "{}", member.name);
         }
-        let fact = rt.board.ledger().task_refusal(key.task.unwrap()).unwrap().unwrap();
+        let fact = rt.board.ledger().member_block(key.member).unwrap().unwrap();
         assert_eq!(fact.provider_reset_ms, Some(AGY_QUOTA_RESETS));
         assert_eq!(fact.heading, "quota reached");
         // A refusal is no error in a row.
         assert_eq!(rt.error_streaks.count(w1.id), 0);
-        // Still the worker's: no backup took it.
+        // The task stays assigned to the worker.
         assert_eq!(rt.board.ledger().task(key.task.unwrap()).unwrap().unwrap().assignee, Some(w1.id));
         let told: Vec<_> = rt
             .board
@@ -487,47 +487,40 @@ async fn agy_quota_reached_said_only_in_its_terminal_holds_a_worker_with_no_back
 }
 
 /// A standing refusal stays on its seat and tells its coordinator once.
+#[cfg(unix)]
 #[tokio::test]
 async fn agy_quota_reached_said_only_in_its_terminal_holds_only_the_lead() {
-    let tmp = tempfile::tempdir().unwrap();
-    let rt = named_runtime(tmp.path());
-    let p = project_with_chief(&rt, tmp.path(), "p");
-    let lead1 = member_on(&rt, &p, "lead1", MemberRole::Lead, "agy", Some("gemini-3.1-pro-high"), None);
-    let lead2 = member_on(&rt, &p, "lead2", MemberRole::Lead, "agy", Some("gemini-3-flash"), None);
-    let w1 = member_on(&rt, &p, "w1", MemberRole::Worker, "agy", Some("gemini-3-flash"), None);
-    let on_claude = member_on(&rt, &p, "c1", MemberRole::Worker, "agy", Some("claude-opus-4-6"), None);
-    let own = PaneKey::own(lead1.id);
-    in_error(&rt, own, "l1");
-    rt.board.ledger().run_grant_issue("rg-e", lead1.id, None, 1, NOW).unwrap();
-
+    let (e, pane) = worker_fixture(MemberRole::Lead, Arc::new(cf_harness::Agy), Some("gemini-3.1-pro-high"));
+    let (rt, p, own, lead1) = (e.rt.clone(), e.project.clone(), e.key, e.member());
+    rt.board.ledger().conversation_forget(e.seat, None).unwrap();
+    let lead2 = member_on(&rt, &p, "lead2", MemberRole::Lead, "agy", Some("gemini-3-flash"));
+    let w1 = member_on(&rt, &p, "w1", MemberRole::Worker, "agy", Some("gemini-3-flash"));
+    let on_claude = member_on(&rt, &p, "c1", MemberRole::Worker, "agy", Some("claude-opus-4-6"));
     let failure = rt.settled_failure_of(own, Some(NOW_EPOCH), Some(AGY_QUOTA_SAID)).unwrap();
     assert_eq!(failure, (Some(agy_quota_said()), None));
-    rt.error_stood(own, "l1", 0, Some(AGY_QUOTA_SAID.to_owned()), failure);
+    rt.error_stood(own, &pane.id, 0, Some(AGY_QUOTA_SAID.to_owned()), failure);
+    pane.assert_ended();
 
     for member in [&lead1, &lead2, &w1, &on_claude] {
         assert_eq!(rest_of(&rt, member.id), None, "{}", member.name);
     }
     let ledger = rt.board.ledger();
-    let fact = ledger.refusal(lead1.id, None).unwrap().unwrap();
+    let fact = ledger.member_block(lead1.id).unwrap().unwrap();
     assert!(fact.told);
     assert_eq!(fact.provider_reset_ms, Some(AGY_QUOTA_RESETS));
     assert_eq!(ledger.switch_of(lead1.id).unwrap(), None);
-    assert!(!rt.slots()[&own].live.as_ref().unwrap().quota_recover_now);
+    assert!(rt.slots()[&own].live.is_none());
     let notes = ledger.messages_of(p.id).unwrap();
     // Chief gets the sanitized Lead attention note (no quota/reset/provider detail); Person gets
     // the single technical diagnostic note (`m-4431`).
     assert_eq!(notes.len(), 2, "{notes:?}");
     let chief_note = notes.iter().find(|m| m.to != cf_ledger::Party::Person).unwrap();
     let person_note = notes.iter().find(|m| m.to == cf_ledger::Party::Person).unwrap();
-    let expected_cause = Cause::ProviderRefusal {
-        kind: RefusalCause::Usage,
-        detail: "quota reached",
-        said: Some(AGY_QUOTA_SAID),
-        backup_why: None,
-    };
+    let expected_cause =
+        Cause::ProviderRefusal { kind: RefusalCause::Usage, detail: "quota reached", said: Some(AGY_QUOTA_SAID) };
     assert_eq!(
         chief_note.body,
-        text::coordinator_attention_body(MemberRole::Lead, "lead1", &expected_cause, false, text::Reader::Chief)
+        text::coordinator_attention_body(MemberRole::Lead, &lead1.name, &expected_cause, text::Reader::Chief)
     );
     assert!(!chief_note.body.contains("quota") && !chief_note.body.contains(AGY_QUOTA_SAID), "{}", chief_note.body);
     assert!(
@@ -596,7 +589,7 @@ async fn a_quota_said_in_a_terminal_with_no_reset_asks_its_harnesss_own_command_
     let tmp = tempfile::tempdir().unwrap();
     let rt = make_runtime_with(tmp.path(), Arc::new(ManualClock::at(NOW)), vec![Arc::new(ProbedHarness)]);
     let p = project_with_chief(&rt, tmp.path(), "p");
-    let w1 = member_on(&rt, &p, "w1", MemberRole::Worker, "probed", Some("m1"), None);
+    let w1 = member_on(&rt, &p, "w1", MemberRole::Worker, "probed", Some("m1"));
     let key = routed_task_on(&rt, &p, &w1);
     in_error(&rt, key, "p1");
     // Found where programs are under the home.
@@ -643,7 +636,7 @@ async fn claude_status_only_limit_uses_the_named_family_keeps_the_provider_reset
     let tmp = tempfile::tempdir().unwrap();
     let rt = make_runtime(tmp.path(), Arc::new(ManualClock::at(NOW)));
     let p = project_with_chief(&rt, tmp.path(), "p");
-    let source = member_on(&rt, &p, "fe2", MemberRole::Frontend, "claude", None, None);
+    let source = member_on(&rt, &p, "fe2", MemberRole::Frontend, "claude", None);
     let key = routed_task_on(&rt, &p, &source);
     in_error(&rt, key, "p1");
     let said = "You've hit your Fable limit · resets in 68h · private details";
@@ -653,15 +646,15 @@ async fn claude_status_only_limit_uses_the_named_family_keeps_the_provider_reset
     {
         let (e, pane) = worker_fixture(MemberRole::Frontend, Arc::new(cf_harness::Claude), None);
         let (rt, p, key, source) = (e.rt.clone(), e.project.clone(), e.key, e.member());
-        let same = member_on(&rt, &p, "w2", MemberRole::Worker, "claude", Some("claude-fable-5-2"), None);
-        let free = member_on(&rt, &p, "w1", MemberRole::Worker, "claude", Some("claude-opus-5-5"), None);
+        let same = member_on(&rt, &p, "w2", MemberRole::Worker, "claude", Some("claude-fable-5-2"));
+        let free = member_on(&rt, &p, "w1", MemberRole::Worker, "claude", Some("claude-opus-5-5"));
         rt.error_stood(key, &pane.id, 0, Some(said.into()), failure);
         pane.assert_ended();
         // The same family's member and the other's alike: no one rests (`QM-11`).
         for member in [&source, &same, &free] {
-            assert_eq!(rt.board.ledger().member_cooldown_raw(member.id).unwrap(), None, "{}", member.name);
+            assert_eq!(rt.board.ledger().member_cooldown_active(member.id, 0).unwrap(), None, "{}", member.name);
         }
-        let fact = rt.board.ledger().task_refusal(key.task.unwrap()).unwrap().unwrap();
+        let fact = rt.board.ledger().member_block(key.member).unwrap().unwrap();
         assert_eq!(fact.provider_reset_ms, Some(NOW + 68 * HOUR_MS));
         assert!(fact.heading.contains("Fable limit"));
         let notes = notes_of(&rt, &p, key);
@@ -675,7 +668,7 @@ async fn claude_status_only_limit_uses_the_named_family_keeps_the_provider_reset
 
 #[tokio::test]
 async fn qm_rate_neither_moves_nor_counts_as_an_error() {
-    for (harness, backup) in [("claude", false), ("claude", true), ("devin", false), ("devin", true)] {
+    for (harness, sibling) in [("claude", false), ("claude", true), ("devin", false), ("devin", true)] {
         let tmp = tempfile::tempdir().unwrap();
         let rt = make_runtime_with(
             tmp.path(),
@@ -683,9 +676,9 @@ async fn qm_rate_neither_moves_nor_counts_as_an_error() {
             vec![Arc::new(MockHarness("mock")), Arc::new(cf_harness::Claude), Arc::new(cf_harness::Devin)],
         );
         let p = project_with_chief(&rt, tmp.path(), "p");
-        let w = member_on(&rt, &p, "w1", MemberRole::Worker, harness, Some("opus"), None);
-        if backup {
-            member_on(&rt, &p, "w1-b", MemberRole::Worker, "mock", None, Some(w.id));
+        let w = member_on(&rt, &p, "w1", MemberRole::Worker, harness, Some("opus"));
+        if sibling {
+            member_on(&rt, &p, "w2", MemberRole::Worker, "mock", None);
         }
         let key = routed_task_on(&rt, &p, &w);
         in_error(&rt, key, "p1");
@@ -695,7 +688,7 @@ async fn qm_rate_neither_moves_nor_counts_as_an_error() {
         rt.error_stood(key, "p1", 0, Some(said.into()), failure);
         assert_eq!(rest_of(&rt, w.id), None);
         // QM-11: no row at all, not even one read as history.
-        assert_eq!(rt.board.ledger().member_cooldown_raw(w.id).unwrap(), None);
+        assert_eq!(rt.board.ledger().member_cooldown_active(w.id, 0).unwrap(), None);
         assert_eq!(rt.board.ledger().task(key.task.unwrap()).unwrap().unwrap().assignee, Some(w.id));
         assert_eq!(rt.error_streaks.count(w.id), 0);
         let notes = notes_of(&rt, &p, key);
@@ -715,8 +708,8 @@ async fn qm_completed_turn_with_a_rate_refusal_stays_on_its_worker() {
         vec![Arc::new(MockHarness("mock")), Arc::new(cf_harness::Devin)],
     );
     let p = project_with_chief(&rt, tmp.path(), "p");
-    let worker = member_on(&rt, &p, "w1", MemberRole::Worker, "devin", None, None);
-    member_on(&rt, &p, "w1-b", MemberRole::Worker, "mock", None, Some(worker.id));
+    let worker = member_on(&rt, &p, "w1", MemberRole::Worker, "devin", None);
+    member_on(&rt, &p, "w2", MemberRole::Worker, "mock", None);
     let key = routed_task_on(&rt, &p, &worker);
     let mut telling = Telling::new(Way::Typed { enter_after_ms: 0 }, 0, 0);
     telling.status(0, Some(ProgramState::Idle));
@@ -741,7 +734,7 @@ async fn qm_pi_status_cannot_revive_a_discarded_attempt() {
     let tmp = tempfile::tempdir().unwrap();
     let rt = make_runtime_with(tmp.path(), Arc::new(ManualClock::at(NOW)), vec![Arc::new(cf_harness::Pi)]);
     let p = project_with_chief(&rt, tmp.path(), "p");
-    let w = member_on(&rt, &p, "w1", MemberRole::Worker, "pi", None, None);
+    let w = member_on(&rt, &p, "w1", MemberRole::Worker, "pi", None);
     let key = routed_task_on(&rt, &p, &w);
     let at = EpochMs::from_raw(1_796_140_800_000);
     let say = "429 Usage limit reached";
@@ -813,7 +806,7 @@ async fn qm_record_only_rate_never_falls_through_to_an_ordinary_error() {
         ("devin", r#"{"session_id":"s","steps":[{"source":"system","status_code":429,"message":""}]}"#),
         ("agy", r#"{"type":"ERROR_MESSAGE","code":"RESOURCE_EXHAUSTED"}"#),
     ] {
-        for backup in [false, true] {
+        for sibling in [false, true] {
             let tmp = tempfile::tempdir().unwrap();
             let rt = make_runtime_with(
                 tmp.path(),
@@ -821,9 +814,9 @@ async fn qm_record_only_rate_never_falls_through_to_an_ordinary_error() {
                 vec![Arc::new(MockHarness("mock")), Arc::new(cf_harness::Devin), Arc::new(cf_harness::Agy)],
             );
             let p = project_with_chief(&rt, tmp.path(), "p");
-            let worker = member_on(&rt, &p, "w1", MemberRole::Worker, id, None, None);
-            if backup {
-                member_on(&rt, &p, "w1-b", MemberRole::Worker, "mock", None, Some(worker.id));
+            let worker = member_on(&rt, &p, "w1", MemberRole::Worker, id, None);
+            if sibling {
+                member_on(&rt, &p, "w2", MemberRole::Worker, "mock", None);
             }
             let key = routed_task_on(&rt, &p, &worker);
             in_error(&rt, key, "p1");
@@ -890,7 +883,7 @@ async fn retry_pi(done: bool) {
     rt.clone().told_of_an_error_that_stands(key, pane.id.clone(), Some("429 Usage limit reached".into()), 0).await;
     assert!(!e.live(key, |live| live.error_check));
     let ledger = rt.board.ledger();
-    assert!(ledger.task_refusal(key.task.unwrap()).unwrap().is_none());
+    assert!(ledger.member_block(key.member).unwrap().is_none());
     assert!(notes_of(rt, &e.project, key).is_empty());
     pane.assert_runs();
     rt.record_report(key, &pane.id, Some((ProgramState::Working, None)));
@@ -900,14 +893,14 @@ async fn retry_pi(done: bool) {
     let state = if done { ProgramState::Done } else { ProgramState::Error };
     let end = rt.record_report(key, &pane.id, Some((state, None)));
     rt.error_stood(key, &pane.id, 0, None, (Some(final_refusal.clone()), None));
-    assert!(ledger.task_refusal(key.task.unwrap()).unwrap().is_none());
+    assert!(ledger.member_block(key.member).unwrap().is_none());
     if done {
         rt.turn_ended_as_known(end.unwrap(), Some(final_refusal), None, None);
     } else {
         let seq = e.live(key, |l| l.error_seq);
         rt.error_stood(key, &pane.id, seq, None, (Some(final_refusal), None));
     }
-    assert!(ledger.task_held(key.task.unwrap()).unwrap());
+    assert_eq!(ledger.member_block(key.member).unwrap().unwrap().task_id, key.task);
     assert_eq!(notes_of(rt, &e.project, key).len(), 1);
     pane.assert_ended();
 }
@@ -933,8 +926,7 @@ async fn qmfix_reset_metadata_does_not_choose_a_worker_observed() {
         for available in [true, false] {
             let (e, pane) = worker_fixture(MemberRole::Worker, Arc::new(ProbedHarness), Some("m1"));
             let (rt, key) = (&e.rt, e.key);
-            let spare =
-                available.then(|| member_on(rt, &e.project, "spare", MemberRole::Worker, "stand", None, Some(e.seat)));
+            let spare = available.then(|| member_on(rt, &e.project, "spare", MemberRole::Worker, "stand", None));
             let bin = Path::new(rt.cfg.env.os("HOME").unwrap()).join(".bun/bin");
             std::fs::create_dir_all(&bin).unwrap();
             let script = bin.join("cf4-test-probed");
@@ -957,20 +949,21 @@ async fn qmfix_reset_metadata_does_not_choose_a_worker_observed() {
             pane.assert_ended();
             let ledger = rt.board.ledger();
             let task = key.task.unwrap();
-            let fact = ledger.task_refusal(task).unwrap().unwrap();
+            let fact = ledger.member_block(e.seat).unwrap().unwrap();
             assert_eq!(fact.provider_reset_ms, (mode == "known").then_some(known));
             // A stated reset is information: no one rests until it (`QM-11`).
-            assert_eq!(ledger.member_cooldown_raw(e.seat).unwrap(), None);
-            assert_eq!(fact.to_member_id, spare.as_ref().map(|b| b.id));
-            assert_eq!(ledger.task_held(task).unwrap(), !available);
-            assert_eq!(rt.task_awaits_recovery(key), !available);
-            assert_eq!(ledger.task(task).unwrap().unwrap().assignee, Some(spare.map_or(e.seat, |m| m.id)));
+            assert_eq!(ledger.member_cooldown_active(e.seat, 0).unwrap(), None);
+            assert_eq!(fact.task_id, Some(task));
+            assert!(rt.task_awaits_recovery(key));
+            assert_eq!(ledger.task(task).unwrap().unwrap().assignee, Some(e.seat));
             assert_eq!(notes_of(rt, &e.project, key).len(), 1);
-            if !available {
-                e.queue(key, "still waiting");
-                e.passes();
-                assert!(e.slot(key, |slot| slot.live.is_none()));
+            if let Some(other) = spare {
+                assert!(ledger.member_block(other.id).unwrap().is_none());
+                assert!(ledger.unread_for_member(other.id).unwrap().is_empty());
             }
+            e.queue(key, "still waiting");
+            e.passes();
+            assert!(e.slot(key, |slot| slot.live.is_none()));
             assert!(e.launches().is_empty());
         }
     }

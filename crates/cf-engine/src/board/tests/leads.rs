@@ -625,10 +625,7 @@ fn a_failed_turn_alert_gets_its_later_turn_once_in_place_for_its_own_reader() {
             let id = l.board.alert_coordinator(who.id, Attention::TurnFailed(cause)).unwrap().unwrap();
             let sent = ledger.message(id).unwrap().unwrap();
             assert_eq!(sent.to, to);
-            assert_eq!(
-                sent.body,
-                text::coordinator_turn_failed_body(who.role, &who.name, &cause, false, expected_reader)
-            );
+            assert_eq!(sent.body, text::coordinator_turn_failed_body(who.role, &who.name, &cause, expected_reader));
             assert!(!sent.body.contains("cannot continue"), "{}", sent.body);
             if expected_reader.reads_diagnostics() {
                 assert!(sent.body.contains(&format!("> {said}")), "{}", sent.body);
@@ -662,13 +659,8 @@ fn a_failed_turn_alert_gets_its_later_turn_once_in_place_for_its_own_reader() {
 }
 
 #[test]
-fn coordinator_attention_for_a_lead_offers_a_backup_switch_only_with_an_active_backup() {
-    let usage = Cause::ProviderRefusal {
-        kind: RefusalCause::Usage,
-        detail: "quota reached",
-        said: Some("quota"),
-        backup_why: None,
-    };
+fn coordinator_attention_for_a_lead_keeps_quota_details_private() {
+    let usage = Cause::ProviderRefusal { kind: RefusalCause::Usage, detail: "quota reached", said: Some("quota") };
     // No backup at all: the backup CTA is omitted; Chief gets T-1393 §4.2 wording without quota.
     let l = leads();
     let lead_id = member_of(&l.lead).id;
@@ -676,39 +668,8 @@ fn coordinator_attention_for_a_lead_offers_a_backup_switch_only_with_an_active_b
     let told = l.unread_for(&l.chief);
     assert_eq!(told.len(), 1);
     assert!(!told[0].body.contains("switch @lead1 to its backup now"), "{}", told[0].body);
-    assert!(told[0].body.contains("Otherwise tell the user what you need."), "{}", told[0].body);
+    assert!(told[0].body.contains("only the user can try it again"), "{}", told[0].body);
     assert!(!told[0].body.contains("quota"), "{}", told[0].body);
-
-    // An active backup: the backup CTA is included.
-    let l = leads();
-    let lead_id = member_of(&l.lead).id;
-    l.board.member_backup(&Caller::Person, &l.project, "lead1", None, &runs_on("codex"), "p-b1").unwrap();
-    assert!(l.board.tell_coordinator_attention(lead_id, usage).unwrap());
-    let told = l.unread_for(&l.chief);
-    assert_eq!(told.len(), 1);
-    assert!(told[0].body.contains("You can also switch @lead1 to its backup now."), "{}", told[0].body);
-
-    // Only a stopped backup: the backup CTA is omitted again.
-    let l = leads();
-    let lead_id = member_of(&l.lead).id;
-    let backup = l.board.member_backup(&Caller::Person, &l.project, "lead1", None, &runs_on("codex"), "p-b1").unwrap();
-    l.board.ledger().member_set_stopped(backup.id, true).unwrap();
-    assert!(l.board.tell_coordinator_attention(lead_id, usage).unwrap());
-    let told = l.unread_for(&l.chief);
-    assert_eq!(told.len(), 1);
-    assert!(!told[0].body.contains("switch @lead1 to its backup now"), "{}", told[0].body);
-    assert!(told[0].body.contains("Otherwise tell the user what you need."), "{}", told[0].body);
-
-    // Only a removed backup: the backup CTA is omitted again.
-    let l = leads();
-    let lead_id = member_of(&l.lead).id;
-    l.board.member_backup(&Caller::Person, &l.project, "lead1", None, &runs_on("codex"), "p-b1").unwrap();
-    l.board.member_remove(&Caller::Person, &l.project, "lead1-backup").unwrap();
-    assert!(l.board.tell_coordinator_attention(lead_id, usage).unwrap());
-    let told = l.unread_for(&l.chief);
-    assert_eq!(told.len(), 1);
-    assert!(!told[0].body.contains("switch @lead1 to its backup now"), "{}", told[0].body);
-    assert!(told[0].body.contains("Otherwise tell the user what you need."), "{}", told[0].body);
 }
 
 /// One way a lead writes a task, for the feature it names (`None`: none).
@@ -1491,30 +1452,26 @@ fn a_lead_is_not_fired_while_a_task_it_gave_is_open_for_a_feature_or_for_none() 
 }
 
 #[test]
-fn a_lead_and_its_backup_alone_are_not_fired_while_the_backup_holds_or_gave_open_work() {
+fn only_the_lead_holding_or_owning_open_work_is_protected() {
     let l = leads();
     let you = Caller::Person;
-    let backup = l.board.member_backup(&you, &l.project, "lead1", None, &runs_on("codex"), "pass-lb").unwrap();
-    assert_eq!(backup.name, "lead1-backup");
+    let other =
+        l.board.member_add(&you, &l.project, "lead-b", MemberRole::Lead, "codex", None, &[], "pass-lb").unwrap();
     let feature = give_feature(&l.board, &l.chief, &l.project, &l.lead, "A", "Build A.");
     let task = l.board.task_new_given(&l.lead, &l.project, "A: the file", "Write it.", "w1").unwrap();
     // Its backup took both over (a takeover): the feature in its hand, the task given by it.
     let ledger = l.board.ledger();
-    ledger.task_set_assignee(feature.id, Some(backup.id), 1_000).unwrap();
-    ledger.task_set_given_by(task.id, Some(backup.id)).unwrap();
+    ledger.task_set_assignee(feature.id, Some(other.id), 1_000).unwrap();
+    ledger.task_set_given_by(task.id, Some(other.id)).unwrap();
     for state in [TaskState::Working, TaskState::Done] {
         ledger.task_set_state(feature.id, state, 1_000).unwrap();
-        for name in ["lead1", "lead1-backup"] {
-            assert_eq!(fire_refused(&l.board, &l.project, name), holds_still("lead1-backup", feature.id), "{state:?}");
-        }
+        assert_eq!(fire_refused(&l.board, &l.project, "lead-b"), holds_still("lead-b", feature.id), "{state:?}");
     }
     ledger.task_set_state(feature.id, TaskState::Finished, 1_000).unwrap();
-    for name in ["lead1", "lead1-backup"] {
-        assert_eq!(fire_refused(&l.board, &l.project, name), owns_still("lead1-backup", task.id));
-    }
-    // Its task accepted: the backup goes alone, and the lead stays.
+    assert_eq!(fire_refused(&l.board, &l.project, "lead-b"), owns_still("lead-b", task.id));
+    // After acceptance, removing one lead leaves the other in place.
     ledger.task_set_state(task.id, TaskState::Finished, 1_000).unwrap();
-    fired(&l.board, &l.project, "lead1-backup");
+    fired(&l.board, &l.project, "lead-b");
     assert!(ledger.member_by_name(l.project.id, "lead1").unwrap().is_some());
 }
 
@@ -1579,29 +1536,27 @@ fn a_free_lead_is_fired_with_its_history_kept_and_its_backlog_given_to_the_chief
 }
 
 #[test]
-fn a_free_lead_goes_with_its_backup_and_leaves_no_message_unread_on_either() {
+fn firing_a_free_lead_leaves_other_leads_and_their_unread_messages_alone() {
     let l = leads();
     let (lead, chief) = (member_of(&l.lead).id, member_of(&l.chief).id);
-    let backup =
-        l.board.member_backup(&Caller::Person, &l.project, "lead1", None, &runs_on("codex"), "pass-lb").unwrap();
+    let other = l
+        .board
+        .member_add(&Caller::Person, &l.project, "lead-b", MemberRole::Lead, "codex", None, &[], "pass-lb")
+        .unwrap();
     let to_lead = l.board.say(&l.chief, &l.project, "lead1", "Keep it simple.").unwrap();
-    let to_backup =
-        seeded(&l.board, &l.project, Party::Member(backup.id), Party::Member(chief), MessageKind::Note, "Stand by.");
+    let to_other =
+        seeded(&l.board, &l.project, Party::Member(other.id), Party::Member(chief), MessageKind::Note, "Stand by.");
 
     fired(&l.board, &l.project, "lead1");
-    for gone in [lead, backup.id] {
-        assert!(l.board.ledger().member(gone).unwrap().unwrap().left);
-        assert!(l.board.ledger().unread_for_member(gone).unwrap().is_empty());
-    }
+    assert!(l.board.ledger().member(lead).unwrap().unwrap().left);
+    assert!(l.board.ledger().unread_for_member(lead).unwrap().is_empty());
+    assert_eq!(l.board.ledger().unread_for_member(other.id).unwrap()[0].id, to_other.id);
     let told = l.unread_for(&l.chief);
-    for note in [&to_lead, &to_backup] {
-        assert!(told.iter().any(|m| m.id == note.id), "{told:?}");
-    }
-    let handovers: Vec<&Message> = told.iter().filter(|m| m.kind == MessageKind::Handover).collect();
-    assert_eq!(handovers.len(), 1, "{told:?}");
-    for note in [&to_lead, &to_backup] {
-        assert!(handovers[0].body.contains(&message_label(note.id)), "{}", handovers[0].body);
-    }
+    assert!(told.iter().any(|m| m.id == to_lead.id));
+    assert!(!told.iter().any(|m| m.id == to_other.id));
+    let handovers: Vec<_> = told.iter().filter(|m| m.kind == MessageKind::Handover).collect();
+    assert_eq!(handovers.len(), 1);
+    assert!(handovers[0].body.contains(&message_label(to_lead.id)));
 }
 
 #[test]
@@ -1627,12 +1582,11 @@ fn only_the_person_fires_a_lead_with_no_way_round_for_any_member() {
 fn a_handover_named_on_a_fire_is_refused_alike_for_every_role_and_changes_nothing() {
     let (board, project, _) = two_leads_three_workers();
     let you = Caller::Person;
-    board.member_backup(&you, &project, "lead2", None, &runs_on("codex"), "p-lead2-backup").unwrap();
     board.member_add(&you, &project, "counsel", MemberRole::Counsel, "pi", None, &[], "p-counsel").unwrap();
     board.member_add(&you, &project, "lead3", MemberRole::Lead, "pi", None, &[], "p-lead3").unwrap();
     assert!(NO_HANDOVER.contains("Switch") && NO_HANDOVER.contains("Vacation"), "{NO_HANDOVER}");
     // A busy lead, a free one, a lead's backup, a worker, the Chief, Counsel, and a name of nobody.
-    for name in ["lead1", "lead3", "lead2-backup", "w1", "chief", "counsel", "nobody"] {
+    for name in ["lead1", "lead3", "w1", "chief", "counsel", "nobody"] {
         for heir in ["lead2", "chief", "lead1", ""] {
             let before = board_state(&board, &project);
             let Err(BoardError::Refused(why)) = board.member_remove_with(&you, &project, name, Some(heir)) else {

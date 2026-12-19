@@ -423,7 +423,6 @@ fn a_projects_folder_is_never_read_from_where_the_host_runs() {
                 name: None,
                 members: vec![cf_proto::board::MemberSpec {
                     tier: None,
-                    backup_of: None,
                     name: "chief".to_owned(),
                     role: cf_proto::MemberRole::Chief,
                     harness: "scripted".to_owned(),
@@ -1111,13 +1110,12 @@ fn what_a_members_agent_reads_of_another_member_names_nothing_it_may_not_run() {
     let board = scene.o("chief-board.txt");
     // Each turn, the Chief looks at the board.
     let look = format!("cf4 inbox > /dev/null; cf4 board > {board}");
-    scene.start_chief(&[
-        "cf4 inbox > /dev/null; cf4 task new 'Say hi' --brief 'Write hi.' --to w1 > /dev/null",
-        &look,
-        &look,
-    ]);
+    scene.start_chief(&[&look]);
     scene.member("w1", "worker", &["cf4 inbox > /dev/null"]);
+    scene.cf4(&["task", "new", "Assigned", "--brief", "Check the team.", "--to", "w1"]);
+    scene.wait_task("T-1", TaskState::Working);
     scene.cf4(&["team", "stop", "w1"]);
+    scene.cf4(&["say", "w1", "Check again."]);
     scene.cf4(&["say", "chief", "Get hi written."]);
     wait(20, "the Chief to look at the board", || !scene.out("chief-board.txt").is_empty());
     let seen = scene.out("chief-board.txt");
@@ -1185,7 +1183,7 @@ fn a_lead_and_the_chief_each_decide_only_on_what_they_own() {
         "lead",
         &[
             &format!(
-                "cf4 inbox > /dev/null; cf4 task new 'Help' --to lead2 > {} 2>&1; cf4 task new 'Write hi' --to w1 > {} 2>&1",
+                "cf4 inbox > /dev/null; cf4 task new 'Help' --role lead > {} 2>&1; cf4 task new 'Write hi' --tier standard > {} 2>&1",
                 o("to-lead.txt"),
                 o("to-worker.txt")
             ),
@@ -1211,13 +1209,17 @@ fn a_lead_and_the_chief_each_decide_only_on_what_they_own() {
             o("worker-open.txt")
         )],
     );
-    // Person cannot assign features to a lead directly; Chief assigns T-1.
+    // Person cannot assign features to a lead directly; Chief assigns T-1 by role (`TEAM-4`), and
+    // a Chief that names its lead is refused before anything is sent.
     assert!(scene.cf4_fails(&["task", "new", "Say hi", "--to", "lead1"]).contains("Chief"));
-    let given = scene.cf4_as_chief(&["task", "new", "Say hi", "--to", "lead1"]);
+    let (ok, _, why) = scene.cf4_as_raw("chief", &["task", "new", "Say hi", "--to", "lead1"]);
+    assert!(!ok && why.contains("only the user gives a task to a member by name"), "{why}");
+    let given = scene.cf4_as_chief(&["task", "new", "Say hi", "--role", "lead"]);
     assert!(given.starts_with("T-1"), "{given}");
     scene.cf4(&["team", "stop", "chief"]);
     scene.wait_task("T-2", TaskState::Done);
-    for (file, says) in [("to-lead.txt", "a lead gives its tasks to workers"), ("worker-open.txt", "no command")] {
+    for (file, says) in [("to-lead.txt", "only the Chief gives features to a lead"), ("worker-open.txt", "no command")]
+    {
         wait(10, file, || scene.out(file).contains(says));
     }
     // `cf4 feature open` has been removed cleanly.
@@ -1231,9 +1233,9 @@ fn a_lead_and_the_chief_each_decide_only_on_what_they_own() {
         wait(20, file, || scene.out(file).contains("T-2 is lead1's to accept: its result goes to lead1"));
     }
     assert_eq!(scene.task_state("T-2"), Some(TaskState::Done));
-    // A second feature to busy lead1 lines up in FIFO order (cancelling after T-2 check).
-    let lined = scene.cf4_as_chief(&["task", "new", "Another", "--to", "lead1"]);
-    assert!(lined.contains("in line"), "{lined}");
+    // A second feature goes to the available lead2.
+    let next = scene.cf4_as_chief(&["task", "new", "Another", "--role", "lead"]);
+    assert!(next.contains("queued  lead2"), "{next}");
     // The lead accepts its worker's task; its own feature is the Chief's to accept.
     scene.cf4_as_chief(&["say", "lead1", "Go on."]);
     wait(20, "the lead's own accept", || scene.out("accept-own-feature.txt").contains("T-1 is chief's to accept"));

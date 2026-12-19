@@ -276,7 +276,6 @@ pub async fn start_project(client: &HostClient, dir: &Path, name: &str, members:
         effort: None,
         read: None,
         args: Vec::new(),
-        backup_of: None,
     });
     let call = BoardCall::ProjectStart {
         dir: dir.to_string_lossy().into_owned(),

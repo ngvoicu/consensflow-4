@@ -572,7 +572,6 @@ impl BrowserHost {
                 effort: None,
                 read: None,
                 args: Vec::new(),
-                backup_of: None,
             })
             .collect();
         let resp = client
@@ -938,7 +937,12 @@ async fn consensflow_non_counsel_runs_actions_and_diagnostics_end_to_end_via_mcp
     // Assign a task to `w1` so `w1` launches under ConsensFlow Browser Use too.
     let chief_env = [("CF4_MEMBER", chief.as_str()), ("CF4_ROLE", "chief")];
     let (code, _, err) = host
-        .run_cf4(&slug, &chief_env, &["task", "new", "Verify UI", "--brief", "Check login flow", "--to", "w1"], "")
+        .run_cf4(
+            &slug,
+            &chief_env,
+            &["task", "new", "Verify UI", "--brief", "Check login flow", "--tier", "standard"],
+            "",
+        )
         .await;
     assert_eq!(code, 0, "{err}");
     let worker = host.wait_pane_ready(&slug, "w1", Some(1)).await;
@@ -1678,8 +1682,19 @@ async fn request_login_returns_at_once_and_owner_sign_in_wakes_the_requester() {
     let chief = host.wait_pane_ready(&slug, "chief", None).await;
     let chief_env = [("CF4_MEMBER", chief.as_str()), ("CF4_ROLE", "chief")];
     for args in [
-        &["task", "new", "Check staging", "--brief", "Check the account page", "--to", "w1"][..],
-        &["task", "new", "Review staging", "--brief", "Neutral review", "--to", "r1", "--blind"],
+        &["task", "new", "Check staging", "--brief", "Check the account page", "--tier", "standard"][..],
+        &[
+            "task",
+            "new",
+            "Review staging",
+            "--brief",
+            "Neutral review",
+            "--role",
+            "reviewer",
+            "--tier",
+            "standard",
+            "--blind",
+        ],
     ] {
         let (code, _, err) = host.run_cf4(&slug, &chief_env, args, "").await;
         assert_eq!(code, 0, "{args:?}: {err}");

@@ -10,11 +10,11 @@ pub mod rules;
 pub mod specs;
 
 pub use board::{
-    BoardCall, BoardLinkAction, BoardLinkState, BoardLinkView, BoardReply, BoardTaskFilter, BoardView, CheckView,
-    Coverage, HarnessReadiness, HeldRetry, HistoryItemKind, HistoryItemMeta, HistoryItemView, KeptTask, LimitKind,
-    LimitView, MemberRole, MemberView, MessageKind, MessageView, MoveOutcome, MoveView, NextTry, Off, OutcomeNeed,
-    PendingSwitchView, ProjectView, RouteView, SlotWait, SwitchStart, TaskOutcome, TaskRefusalView, TaskState,
-    TaskView, TerminalView, Tier, Withheld,
+    Availability, BlockAction, BoardCall, BoardLinkAction, BoardLinkState, BoardLinkView, BoardReply, BoardTaskFilter,
+    BoardView, CheckView, Coverage, HarnessReadiness, HistoryItemKind, HistoryItemMeta, HistoryItemView, KeptTask,
+    LimitKind, LimitView, MemberRole, MemberView, MessageKind, MessageView, Off, OutcomeNeed, PendingSwitchView,
+    ProjectView, RetryKey, RouteView, SlotWait, SwitchStart, TaskOutcome, TaskRefusalView, TaskState, TaskView,
+    TerminalView, Tier, Withheld,
 };
 pub use capabilities::{
     BrowserAction, BrowserActionResult, BrowserAuthSessionView, BrowserAuthState, BrowserDiagnosticKind,

@@ -2,8 +2,8 @@
 import type { Coverage } from "./Coverage";
 
 /**
- * The refused attempt a task carries (`QM-07`): on a moved task, its origin; on a held one,
- * what marks it as one that can be given to another member.
+ * The refused attempt a task carries (`QM-07`): on a held task, its blocked member's; on a
+ * reassigned one, where it came from.
  */
 export type TaskRefusalView = { 
 /**
@@ -11,7 +11,8 @@ export type TaskRefusalView = {
  */
 member: string, 
 /**
- * The host's fixed words, as in [`LimitView::heading`].
+ * The host's fixed words, as in [`LimitView::heading`], to the person; "On hold" to every
+ * other reader.
  */
 heading: string, 
 /**

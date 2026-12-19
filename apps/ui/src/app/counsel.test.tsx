@@ -46,7 +46,7 @@ const makeMember = (name: string, role: MemberRole, extra: Partial<MemberView> =
   name,
   role,
   tier: role === "chief" || role === "lead" || role === "counsel" ? null : "standard",
-  backupOf: null,
+  availability: { state: "available" as const },
   harness: "claude",
   model: "opus",
   effort: null,
@@ -121,7 +121,6 @@ function makeHost() {
           reply: {
             reply: "memberRemoved",
             name: req.call.name,
-            backup: null,
             handed_over_tasks: 0,
             handed_over_messages: 0,
           },

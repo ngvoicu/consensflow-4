@@ -157,8 +157,6 @@ fn switch_paused_chief(demo: &Demo, to: &str, fresh: bool) {
                 cut_began_ms: cut.map(|(began, _, _)| began),
                 read_in_cut_turn: cut.and_then(|(_, read, _)| read),
                 cut_by: cut.map_or(text::CutBy::Host, |(_, _, by)| text::CutBy::from_code(by)),
-                cause: &SwitchCause::Person,
-                exchange_with: None,
                 skip_history: fresh,
                 active_specs: None,
                 had_outgoing_session: false,
@@ -1224,8 +1222,6 @@ fn switch_with_options(
                 cut_began_ms: None,
                 read_in_cut_turn: None,
                 cut_by: text::CutBy::Switch,
-                cause: &SwitchCause::Person,
-                exchange_with: None,
                 skip_history: false,
                 active_specs,
                 had_outgoing_session,
@@ -1741,10 +1737,7 @@ fn handover_summary_bounds_long_multiline_and_unicode_titles_while_preserving_fu
 /// already-moved refusal into `What is open on the board now:` as an ongoing exclusion.
 #[test]
 fn handover_preserves_quoted_past_reply_distinct_from_live_board_status() {
-    use cf_ledger::{
-        HandoffOutcome, HandoffRequest, HandoffRun, Refusal, RefusalCoverage, RefusalKind, SaidCopy, SaidLine, Sayer,
-        StopRun,
-    };
+    use cf_ledger::{HandoffOutcome, HandoffRequest, HandoffRun, RefusalKind, SaidCopy, SaidLine, Sayer, StopRun};
 
     let demo = demo();
     let chief_id = member_of(&demo.chief).id;
@@ -1786,18 +1779,16 @@ fn handover_preserves_quoted_past_reply_distinct_from_live_board_status() {
         host_open: ledger.host_open(),
     };
     ledger
-        .refusal_record(&Refusal {
-            member_id: fe2.id,
-            task_id: Some(t.id),
-            kind: RefusalKind::Usage,
-            heading: "Fable limit reached".to_owned(),
-            at_ms: 1_000,
-            provider_reset_ms: Some(2_000),
-            coverage: RefusalCoverage::Held(cf_ledger::HeldWhy::NoBackup),
-            to_member_id: None,
-            told: false,
-            stage_id: None,
-        })
+        .member_block_record(
+            fe2.id,
+            Some(t.id),
+            &cf_ledger::BlockEvidence {
+                kind: RefusalKind::Usage,
+                heading: "Fable limit reached",
+                at_ms: 1_000,
+                provider_reset_ms: Some(2_000),
+            },
+        )
         .unwrap();
     let stage = ledger
         .pending_handoff_stage(
@@ -1855,5 +1846,5 @@ fn handover_preserves_quoted_past_reply_distinct_from_live_board_status() {
     let open_section = handover.split("What is open on the board now:\n").nth(1).expect("open section");
     assert!(open_section.contains("Polish bar") && open_section.contains("@fe1's result waits"), "{open_section}");
     assert!(!open_section.contains("@fe2"), "no stale @fe2 exclusion in open board work: {open_section}");
-    assert_eq!(demo.board.member_limit(&fe2, None, false).unwrap(), None);
+    assert!(demo.board.member_limit(&fe2, None).unwrap().is_some());
 }

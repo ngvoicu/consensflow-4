@@ -559,34 +559,40 @@ mod tests {
     }
 
     #[test]
-    fn a_coordinator_is_told_a_task_by_role_and_tier_goes_to_its_slots_member_or_waits_for_it() {
+    fn a_coordinator_is_told_a_task_by_role_and_tier_goes_to_its_first_available_member_or_waits() {
         let tools = catalog::tools_for(MemberRole::Chief);
         let task_new = tools.as_array().unwrap().iter().find(|tool| tool["name"] == "task_new").unwrap();
         let told = task_new["description"].as_str().unwrap();
         assert!(told.contains("by `tier` and `role` (defaults to `worker`)"), "{told}");
-        for gone in ["fewest", "instances", "fan-out", "FIFO"] {
+        assert!(told.contains("to the first available member there, in a stable order"), "{told}");
+        assert!(told.contains("Only the user gives a task to a member by name."), "{told}");
+        for gone in ["fewest", "instances", "fan-out", "FIFO", "backup"] {
             assert!(!told.contains(gone), "{gone:?} explains the slots: {told}");
         }
         let usage = crate::args::USAGE;
         assert!(!usage.contains("fewest"), "the old rule: {usage}");
-        assert!(usage.contains("up to 5 instances"), "the multi-instance slot rule is not said: {usage}");
+        assert!(
+            usage.split_whitespace().collect::<Vec<_>>().join(" ").contains("up to 5 independent members"),
+            "the role and tier rule is not said: {usage}"
+        );
     }
 
-    /// QM-10 (m-2306): `task assign` and `team use-backup` say, in the CLI help and in the tools
-    /// each role is served, only what the board accepts. Any task in the backlog. A task's owner
-    /// (`owner_of`: its giver while that still coordinates, otherwise the Chief) or the user
-    /// reassigns one in line, or gives one under way that a quota or credit refusal holds or
-    /// whose stop was not confirmed. The configured backup only: a lead's seat by the Chief or
-    /// the user, and an owning lead only for its worker. A role the board would refuse is
-    /// offered neither.
+    /// `TEAM-4`, `QM-14` (m-6321): `task assign` says, in the CLI help and in the tools each role is
+    /// served, only what the board accepts: by role and tier (its own route when neither is named),
+    /// a member named by the user alone; reassigned by its owner (`owner_of`: its giver while that
+    /// still coordinates, otherwise the Chief) or the user in line, or under way while its member's
+    /// block holds it or its stop was not confirmed. A coordinator's MCP call by role and tier is the
+    /// CLI's call; one naming a member, to `task_assign` or `task_new`, is refused and reaches no
+    /// board. No backup move is served, nor any of the person's recovery calls, to anyone.
     #[test]
-    fn assignment_and_backup_help_say_what_the_board_accepts_on_cli_and_mcp() {
+    fn assignment_help_and_calls_say_what_the_board_accepts_on_cli_and_mcp() {
         let flat = |text: &str| text.split_whitespace().collect::<Vec<_>>().join(" ");
         // A command's help: its own line and the lines continuing it.
         let usage_of = |command: &str| {
             let mut lines = crate::args::USAGE.lines().skip_while(|line| !line.starts_with(&format!("  {command} ")));
             let first = lines.next().unwrap_or_default();
-            let rest = lines.take_while(|line| line.starts_with(&" ".repeat(38)));
+            let rest =
+                lines.take_while(|line| line.starts_with(&" ".repeat(38)) || line.starts_with("  cf4 task assign"));
             flat(&std::iter::once(first).chain(rest).collect::<Vec<_>>().join(" "))
         };
         let list = json!({"jsonrpc":"2.0","id":1,"method":"tools/list"});
@@ -597,12 +603,12 @@ mod tests {
         };
         let tool = |tools: &[Value], name: &str| tools.iter().find(|tool| tool["name"] == name).cloned();
         let said = |tool: &Value| flat(tool["description"].as_str().unwrap());
-        // Plain prose, no rest, cooldown, pause or preference, no bare "waiting task", and none
-        // of the old wording that tied ownership to the giver alone.
+        // Plain prose, no rest, cooldown, pause, preference or backup, no bare "waiting task", and
+        // none of the old wording that tied ownership to the giver alone.
         let promises_nothing_else = |text: &str| {
-            assert!(!text.contains(';') && !text.contains(':'), "{text}");
+            assert!(!text.contains(';'), "{text}");
             let lower = text.to_lowercase();
-            for old in ["waiting task", "whoever gave it,", "if you gave it", "you only"] {
+            for old in ["waiting task", "whoever gave it,", "if you gave it", "you only", "backup", "quota or credit"] {
                 assert!(!lower.contains(old), "{old:?}: {text}");
             }
             for word in lower.split(|c: char| !c.is_alphanumeric()) {
@@ -616,24 +622,19 @@ mod tests {
 
         let assign = usage_of("cf4 task assign");
         for says in [
-            "give a task in the backlog to a worker.",
+            "cf4 task assign <T-n> [--role <role>] [--tier <tier>]",
+            "give a task in the backlog to the first available member of a role and tier (its own route when neither is named)",
+            "Only the user names a member.",
             "The task's owner (whoever gave it if still a coordinator, otherwise the Chief) or the user may also reassign it while it is still in line (lined),",
-            "or give it to another worker while it is under way (queued, working or waiting) and a quota or credit refusal holds it (held) or its stop was not confirmed (blocked).",
+            "or while it is under way (queued, working or waiting) and its member's block holds it (held) or its stop was not confirmed (blocked)",
+            "it moves only once its run's end is proven, and its member stays blocked.",
             "A question asked or a rate limit alone never makes a task assignable",
         ] {
             assert!(assign.contains(says), "{says:?}: {assign}");
         }
-        let backup = usage_of("cf4 team use-backup");
-        for says in [
-            "move a taking worker's current tasks, or switch a lead's seat, to its configured backup only,",
-            "after the current turn or at once with --now.",
-            "Only the Chief or the user switches a lead's seat.",
-            "A lead may move a worker only while that worker holds a task the lead owns",
-        ] {
-            assert!(backup.contains(says), "{says:?}: {backup}");
-        }
-        for text in [&assign, &backup] {
-            promises_nothing_else(text);
+        promises_nothing_else(&assign);
+        for gone in ["cf4 team use-backup", "cf4 team backup"] {
+            assert!(!crate::args::USAGE.contains(gone), "{gone}");
         }
 
         let chief = served(MemberRole::Chief);
@@ -648,69 +649,59 @@ mod tests {
                 "As the owner of a task you gave, you may also"
             };
             for says in [
-                "Give a task in the backlog to a team member.",
+                "Give a task in the backlog to the first available member of a `role` and `tier`, in a stable order: its own route when neither is named.",
+                "Only the user gives a task to a member by name.",
                 owner,
                 "reassign it while it is still in line (`lined`),",
-                "or give it to another worker while it is under way (`queued`, `working` or `waiting`) and a quota or credit refusal holds it (`held`) or its stop was not confirmed (`blocked`).",
+                "or while it is under way (`queued`, `working` or `waiting`) and its member's block holds it (`held`) or its stop was not confirmed (`blocked`)",
                 "A question asked or a rate limit alone never makes a task assignable.",
             ] {
                 assert!(told.contains(says), "{role:?} {says:?}: {told}");
             }
             assert_eq!(told.contains("no current lead gave"), role == MemberRole::Chief, "{told}");
             promises_nothing_else(&told);
+            let roles = catalog::tools_for(role).as_array().unwrap().iter().find(|t| t["name"] == "task_new").unwrap()
+                ["inputSchema"]["properties"]["role"]["enum"]
+                .clone();
             assert_eq!(
                 assign["inputSchema"],
                 json!({
                     "type": "object",
                     "properties": {
                         "task_id": { "type": "string", "description": "The task (T-<n>)" },
-                        "member": { "type": "string", "description": "The team member's name" }
+                        "role": { "type": "string", "enum": roles, "description": "The role to give it to; its own route's when left out" },
+                        "tier": {
+                            "type": "string", "enum": ["critical", "complex", "standard", "light"],
+                            "description": "The work tier to give it to; its own route's when left out"
+                        }
                     },
-                    "required": ["task_id", "member"]
+                    "required": ["task_id"]
                 }),
                 "{role:?}"
             );
-            let backup = tool(tools, "team_use_backup").unwrap_or_else(|| panic!("{role:?} has no team_use_backup"));
-            let told = said(&backup);
-            assert!(told.contains("to its configured backup only,"), "{role:?}: {told}");
-            assert!(told.contains("after the current turn or immediately with `now`."), "{role:?}: {told}");
-            promises_nothing_else(&told);
-            // Only the Chief (or the user) switches a lead's seat; a lead only moves a worker of its own.
-            if role == MemberRole::Chief {
-                assert!(told.starts_with("Move a taking worker's current tasks, or switch a lead's seat,"), "{told}");
-                assert!(!told.contains("you own"), "{told}");
-            } else {
-                assert!(!told.contains("or switch a lead's seat"), "{told}");
-                assert!(
-                    told.starts_with("Move the current tasks of a taking worker that holds a task you own"),
-                    "{told}"
-                );
-                assert!(told.ends_with("Only the Chief or the user switches a lead's seat."), "{told}");
-            }
-            assert_eq!(
-                backup["inputSchema"],
-                json!({
-                    "type": "object",
-                    "properties": {
-                        "name": { "type": "string", "description": "The primary team member's name (not the backup's name)" },
-                        "now": { "type": "boolean", "description": "Switch immediately instead of waiting for the current turn to end" }
-                    },
-                    "required": ["name"]
-                }),
-                "{role:?}"
-            );
-            for told in [&assign, &backup] {
-                let whole = told.to_string();
-                assert!(!whole.contains("cf4 ") && !whole.contains("--"), "{role:?}: {whole}");
-            }
+            assert!(assign["inputSchema"]["properties"].get("member").is_none(), "{role:?}");
+            let task_new = tool(tools, "task_new").unwrap();
+            assert!(task_new["inputSchema"]["properties"].get("to").is_none(), "{role:?}: {task_new}");
+            let whole = assign.to_string();
+            assert!(!whole.contains("cf4 ") && !whole.contains("--"), "{role:?}: {whole}");
         }
 
-        // Both are served to a coordinator as the same calls the CLI makes ...
-        let assign_call = json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"task_assign","arguments":{"task_id":"T-9","member":"w4"}}});
-        let backup_call = json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"team_use_backup","arguments":{"name":"w3","now":true}}});
+        // By role and tier, served to a coordinator as the same call the CLI makes ...
+        let by_slot = json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"task_assign","arguments":{"task_id":"T-9","role":"reviewer","tier":"complex"}}});
+        let own_route = json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"task_assign","arguments":{"task_id":"T-9"}}});
+        let cli = |line: &[&str]| match crate::args::parse(
+            &line.iter().map(|word| (*word).to_owned()).collect::<Vec<_>>(),
+            std::path::Path::new("/work/demo"),
+        )
+        .unwrap()
+        .command
+        {
+            crate::args::Command::Call(call) => call,
+            other => panic!("{other:?}"),
+        };
         for role in [MemberRole::Chief, MemberRole::Lead] {
             let mut seen = Vec::new();
-            let answers = talk_as(role, &[assign_call.clone(), backup_call.clone()], &mut |call| {
+            let answers = talk_as(role, &[by_slot.clone(), own_route.clone()], &mut |call| {
                 seen.push(call);
                 Ok("done".to_owned())
             });
@@ -718,23 +709,105 @@ mod tests {
             assert_eq!(
                 seen,
                 vec![
-                    BoardCall::TaskAssign { task_id: "T-9".to_owned(), member: "w4".to_owned() },
-                    BoardCall::MemberToBackup { name: "w3".to_owned(), now: true }
+                    cli(&["task", "assign", "T-9", "--role", "reviewer", "--tier", "complex"]),
+                    cli(&["task", "assign", "T-9"]),
                 ],
                 "{role:?}"
             );
+            assert_eq!(
+                seen[0],
+                BoardCall::TaskAssign {
+                    task_id: "T-9".to_owned(),
+                    member: None,
+                    role: Some(MemberRole::Reviewer),
+                    tier: Some(cf_proto::Tier::Complex),
+                }
+            );
         }
-        // ... and to no other role: neither is listed, and a call reaches no board.
+
+        // ... a member named, or a backup asked for, by an agent reaches no board, whatever else
+        // the call says: it is never sent on by role and tier instead.
+        let refused_calls = [
+            json!({"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"task_assign","arguments":{"task_id":"T-9","member":"w4"}}}),
+            json!({"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"task_assign","arguments":{"task_id":"T-9","member":"w4","role":"worker"}}}),
+            json!({"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"task_new","arguments":{"title":"t","brief":"b","to":"w4"}}}),
+            json!({"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"task_new","arguments":{"title":"t","brief":"b","to":"w4","tier":"light"}}}),
+            json!({"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"name":"team_use_backup","arguments":{"name":"w3","now":true}}}),
+        ];
+        for role in [MemberRole::Chief, MemberRole::Lead] {
+            let mut asked = 0;
+            let answers = talk_as(role, &refused_calls, &mut |_| {
+                asked += 1;
+                Ok("done".to_owned())
+            });
+            assert_eq!(asked, 0, "{role:?}: {answers:?}");
+            for answer in &answers[..4] {
+                assert_eq!(answer["result"]["isError"], true, "{role:?}: {answer}");
+                assert_eq!(answer["result"]["_meta"]["errorCode"], CatalogError::INVALID_ARGUMENT, "{answer}");
+                let text = answer["result"]["content"][0]["text"].as_str().unwrap();
+                assert!(
+                    text.contains("only the user gives a task to a member by name")
+                        && text.contains("Nothing was done."),
+                    "{text}"
+                );
+            }
+            assert_eq!(answers[4]["result"]["_meta"]["errorCode"], CatalogError::UNKNOWN_TOOL, "{role:?}");
+        }
+        // ... and to no other role: task_assign is not listed, and a call reaches no board.
         for role in std::iter::once(MemberRole::Counsel).chain(MemberRole::TAKING.iter().copied()) {
             let tools = served(role);
-            assert!(tool(&tools, "task_assign").is_none() && tool(&tools, "team_use_backup").is_none(), "{role:?}");
+            assert!(tool(&tools, "task_assign").is_none(), "{role:?}");
             let mut asked = 0;
-            let answers = talk_as(role, &[assign_call.clone(), backup_call.clone()], &mut |_| {
+            let answers = talk_as(role, &[by_slot.clone(), refused_calls[0].clone()], &mut |_| {
                 asked += 1;
                 Ok("done".to_owned())
             });
             assert!(answers.iter().all(|answer| answer["result"]["isError"] == true), "{role:?}: {answers:?}");
             assert_eq!(asked, 0, "{role:?}");
+        }
+        // No role is served a backup move, nor any of the person's recovery calls (Try again, Verify
+        // access, Schedule retry, cancel, Retry all, Switch, Change).
+        let all_roles =
+            [MemberRole::Chief, MemberRole::Lead, MemberRole::Counsel].into_iter().chain(MemberRole::TAKING);
+        for role in all_roles {
+            for listed in catalog::tool_names_for_capabilities(role, true, true) {
+                for gone in ["backup", "retry", "verify", "switch", "team_"] {
+                    assert!(!listed.contains(gone), "{role:?}: {listed}");
+                }
+            }
+        }
+    }
+
+    /// `QM-05`..`QM-07`, `QM-10`, m-6485: every recovery call that carries its block's key, and Retry
+    /// all, is the person's on the command line alone. No team member's MCP server offers one, and
+    /// a call by any of their names reaches no board.
+    #[test]
+    fn the_persons_recovery_calls_are_served_to_no_team_member() {
+        let names = [
+            "team_retry",
+            "member_retry",
+            "team_verify_access",
+            "team_retry_schedule",
+            "team_retry_cancel",
+            "project_retry_all",
+        ];
+        let calls: Vec<Value> = names
+            .iter()
+            .enumerate()
+            .map(|(id, name)| {
+                json!({"jsonrpc":"2.0","id":id,"method":"tools/call","params":{"name":name,"arguments":{"name":"w1","key":{"incident":7,"version":3}}}})
+            })
+            .collect();
+        for role in [MemberRole::Chief, MemberRole::Lead, MemberRole::Counsel].into_iter().chain(MemberRole::TAKING) {
+            let mut asked = 0;
+            let answers = talk_as(role, &calls, &mut |_| {
+                asked += 1;
+                Ok("done".to_owned())
+            });
+            assert_eq!(asked, 0, "{role:?}");
+            for answer in &answers {
+                assert_eq!(answer["result"]["_meta"]["errorCode"], CatalogError::UNKNOWN_TOOL, "{role:?}: {answer}");
+            }
         }
     }
 
@@ -807,7 +880,6 @@ mod tests {
                 "task_rework",
                 "task_check",
                 "task_cancel",
-                "team_use_backup",
                 "answer",
                 "ask",
                 "say",
@@ -870,7 +942,6 @@ mod tests {
                 "task_accept",
                 "task_rework",
                 "task_cancel",
-                "team_use_backup",
                 "answer",
                 "ask",
                 "say",
@@ -1287,85 +1358,76 @@ mod tests {
         assert_eq!(answers[0]["result"]["content"][0]["text"], "[BOARD_REFUSED] this team member holds no such task");
     }
 
-    /// `QM-10`, `QM-A19`, `QM-A26`: over MCP a coordinator is given the very words the command line
+    /// `QM-15`, `QM-14`, `QM-A19`: over MCP a coordinator is given the very words the command line
     /// gives it for the same reply, read off the wire as a host sends it (`render::reply_for_call`,
-    /// as `cf4 mcp` and a member's own server make them), for four calls and the reply each gets:
-    /// `team_use_backup` with each move's outcome, the backup asked for and who the board has the
-    /// task with; `team_use_backup` from an older host, which lists no moves; `task_assign` whose
-    /// stop was not confirmed, as blocked and still with its member; `board_show` with a limit and
-    /// an older host's hold. None is a tool error, nor names `cf4`. A host's refusal of a
-    /// `team_use_backup` is one, with its words (`BOARD_REFUSED`), and says no move.
+    /// as `cf4 mcp` and a member's own server make them): `task_assign` by role and tier, moved and
+    /// its old member still blocked; `task_assign` whose stop was not confirmed, as blocked and still
+    /// with its member; `board_show` with a blocked member, its next retry and a held task. None is
+    /// a tool error, nor names `cf4`, a provider's words, a key or the person's commands. A host's
+    /// refusal of a `task_assign` is one, with its words (`BOARD_REFUSED`), and says no move.
     #[test]
-    fn a_use_backup_an_assign_and_the_board_over_mcp_say_what_the_command_line_says() {
+    fn an_assign_and_the_board_over_mcp_say_what_the_command_line_says() {
         use cf_engine::text::Channel;
         use cf_proto::BoardReply;
 
         let member = |name: &str, extra: Value| {
             let mut member = json!({
                 "name": name, "role": "worker", "tier": "standard", "harness": "pi", "model": null, "args": [],
-                "paneId": null, "running": true, "status": null, "unread": 0, "held": null, "stopped": false
+                "paneId": null, "running": true, "status": null, "unread": 0, "held": null, "stopped": false,
+                "availability": {"state": "available"}
             });
             member.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
             member
         };
         let reply = |wire: Value| serde_json::from_value::<BoardReply>(wire).unwrap();
-        let moves = reply(json!({
-            "reply": "memberSwitched",
-            "member": member("w1", json!({
-                "cooldownReason": "switched to backup by you", "cooldownUntilMs": 1_797_350_400_000_u64,
-                "limit": {"kind": "legacy", "heading": "On hold", "pauseUntilMs": 1_797_350_400_000_u64,
-                          "next": {"kind": "notRunning"}}
-            })),
-            "moves": [
-                {"task": "T-1", "to": "w1-b", "assignee": "w1-b", "outcome": "moved"},
-                {"task": "T-2", "to": "w1-b", "assignee": "w1", "outcome": "afterTurn"},
-                {"task": "T-3", "to": "w1-b", "assignee": "w1", "outcome": "blocked",
-                 "why": "its terminal could not be confirmed stopped"},
-                {"task": "T-4", "to": "w1-b", "assignee": "w1", "outcome": "notEligible"}
-            ]
-        }));
-        let older = reply(json!({
-            "reply": "memberSwitched",
-            "member": member("w1", json!({"cooldownReason": "switched to backup by you", "cooldownUntilMs": 1})),
-        }));
-        let blocked = reply(json!({
-            "reply": "task",
-            "task": {
-                "id": "T-9", "title": "Fix", "state": "queued", "assignee": "w3", "result": null,
-                "changedAtMs": 0, "checked": null, "routed": null,
-                "refusal": {"member": "w3", "heading": "Usage limit reached", "atMs": 1_797_343_320_000_u64,
-                            "coverage": {"state": "blocked", "to": "w4"}}
-            }
-        }));
+        let task = |assignee: &str, coverage: Value| {
+            reply(json!({
+                "reply": "task",
+                "task": {
+                    "id": "T-9", "title": "Fix", "state": "queued", "assignee": assignee, "result": null,
+                    "changedAtMs": 0, "checked": null, "routed": null,
+                    "refusal": {"member": "w3", "heading": "On hold", "atMs": 1_797_343_320_000_u64, "coverage": coverage}
+                }
+            }))
+        };
+        let moved = task("w4", json!({"state": "moved", "to": "w4", "by": "chief"}));
+        let blocked = task("w3", json!({"state": "blocked", "to": "w4"}));
+        // A host never sends an agent the person's actions or limit; were it to, nothing of them is said.
         let board = reply(json!({
             "reply": "board",
             "board": {
                 "project": {"slug": "demo", "name": "Demo", "dir": "/work/demo", "paused": false},
                 "members": [
-                    member("w3", json!({"limit": {
-                        "kind": "usage", "heading": "Usage limit reached", "atMs": 1_797_343_320_000_u64,
-                        "task": "T-9", "coverage": {"state": "held", "why": {"reason": "noBackup"}},
-                        "next": {"kind": "afterHeld", "task": "T-9"}
-                    }})),
-                    member("w4", json!({"cooldownReason": "quota exceeded for key sk-SECRET"}))
+                    member("w3", json!({"availability": {
+                        "state": "blocked", "kind": "usage", "key": {"incident": 7, "version": 3}, "task": "T-9",
+                        "sinceMs": 1_797_343_320_000_u64, "retryAtMs": 1_797_350_400_000_u64,
+                        "actions": ["tryAgain", "scheduleRetry"]
+                    }, "limit": {"kind": "usage", "heading": "quota exceeded for key sk-SECRET", "task": "T-9"}})),
+                    member("w4", json!({}))
                 ],
-                "tasks": [], "unreadForYou": 0, "change": 0
+                "tasks": [{
+                    "id": "T-9", "title": "Fix", "state": "queued", "assignee": "w3", "result": null,
+                    "changedAtMs": 0, "checked": null, "routed": null,
+                    "refusal": {"member": "w3", "heading": "On hold", "atMs": 1_797_343_320_000_u64,
+                                "coverage": {"state": "held"}}
+                }],
+                "unreadForYou": 0, "change": 0
             }
         }));
+        let assign = json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"task_assign","arguments":{"task_id":"T-9","role":"worker","tier":"standard"}}});
         let lines = [
-            json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"team_use_backup","arguments":{"name":"w1"}}}),
-            json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"team_use_backup","arguments":{"name":"w1","now":true}}}),
-            json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"task_assign","arguments":{"task_id":"T-9","member":"w4"}}}),
-            json!({"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"board_show","arguments":{}}}),
-            json!({"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"team_use_backup","arguments":{"name":"w1"}}}),
+            assign.clone(),
+            assign.clone(),
+            json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"board_show","arguments":{}}}),
+            assign,
         ];
-        let replies = [&moves, &older, &blocked, &board];
+        let replies = [&moved, &blocked, &board];
         let mut calls = Vec::new();
         let answers = talk_as(MemberRole::Chief, &lines, &mut |call| {
-            // The fifth: the host refuses it, as it does a worker whose task awaits recovery.
+            // The fourth: the host refuses it, as it does a task whose run's end is not proven.
             let Some(reply) = replies.get(calls.len()).map(|reply| (*reply).clone()) else {
                 calls.push(call);
-                return Err("task awaits recovery".to_owned());
+                return Err("its run's end is not proven".to_owned());
             };
             let text = crate::render::reply_for_call(Channel::Mcp, Some(MemberRole::Chief), &call, &reply);
             calls.push(call);
@@ -1375,79 +1437,94 @@ mod tests {
                 Ok(text)
             }
         });
-        assert_eq!(answers.len(), 5, "{answers:?}");
+        assert_eq!(answers.len(), 4, "{answers:?}");
         let said: Vec<String> = calls
             .iter()
             .zip(replies)
-            .map(|(call, reply)| crate::render::reply_for_call(Channel::Cli, Some(MemberRole::Chief), call, reply))
+            .map(|(call, reply)| crate::render::reply_for_call(Channel::Mcp, Some(MemberRole::Chief), call, reply))
             .collect();
-        for (answer, cli) in answers.iter().zip(&said).take(4) {
+        for (answer, rendered) in answers.iter().zip(&said).take(3) {
             assert_eq!(answer["result"]["isError"], false, "{answer}");
-            assert_eq!(answer["result"]["content"][0]["text"], cli.as_str(), "{answer}");
-            assert!(!cli.contains("cf4 ") && !cli.contains("sk-SECRET") && !cli.contains("rests"), "{cli}");
+            assert_eq!(answer["result"]["content"][0]["text"], rendered.as_str(), "{answer}");
+            for unsaid in ["cf4 ", "sk-SECRET", "quota exceeded", "--incident", "backup", "rests"] {
+                assert!(!rendered.contains(unsaid), "{unsaid}: {rendered}");
+            }
         }
+        assert!(said[0].starts_with("T-9  queued  w4  Fix  (moved from @w3 · moved by @chief)\n"), "{}", said[0]);
+        assert!(said[0].contains("@w3 stays blocked until the user retries it"), "{}", said[0]);
+        assert!(
+            said[1].contains("Move of T-9 to @w4 blocked: its terminal did not confirm its stop")
+                && !said[1].contains("moved to"),
+            "{}",
+            said[1]
+        );
+        assert!(
+            said[2].contains("  w3  standard worker  pi  blocked: usage limit · holds T-9 · retry ")
+                && said[2].contains("T-9 · on hold with @w3 (@w3 is blocked)")
+                && said[2].contains("  w4  standard worker  pi  available\n"),
+            "{}",
+            said[2]
+        );
+        assert_eq!(calls.len(), 4);
         assert_eq!(
-            said[0],
-            "Moved T-1 to @w1-b.\nT-2 moves to @w1-b after this turn; it is with @w1 until then.\nT-3 was not moved to \
-             @w1-b (blocked) and is with @w1: its terminal could not be confirmed stopped.\nT-4 was not moved to @w1-b \
-             (not eligible) and is with @w1.\n"
+            calls[3],
+            cf_proto::BoardCall::TaskAssign {
+                task_id: "T-9".to_owned(),
+                member: None,
+                role: Some(MemberRole::Worker),
+                tier: Some(cf_proto::Tier::Standard),
+            }
         );
-        assert!(said[1].ends_with("This host does not say how each move went.\n"), "{}", said[1]);
-        assert!(
-            said[2].contains("Move of T-9 to @w4 blocked: its terminal did not confirm its stop")
-                && !said[2].contains("Moved")
-        );
-        assert!(
-            said[3].contains("T-9 on hold · no backup") && said[3].contains("  w4  standard worker  pi  On hold\n")
-        );
-        assert_eq!(calls.len(), 5);
-        assert_eq!(calls[4], cf_proto::BoardCall::MemberToBackup { name: "w1".to_owned(), now: false });
-        let refused = &answers[4]["result"];
+        let refused = &answers[3]["result"];
         assert_eq!(refused["isError"], true, "{refused}");
         assert_eq!(refused["_meta"], json!({ "errorCode": CatalogError::BOARD_REFUSED }), "{refused}");
-        assert_eq!(refused["content"][0]["text"], "[BOARD_REFUSED] task awaits recovery", "{refused}");
+        assert_eq!(refused["content"][0]["text"], "[BOARD_REFUSED] its run's end is not proven", "{refused}");
     }
 
+    /// `QM-02`, `QM-13` (m-6321): a note to a blocked member is a note: its reply says it was sent,
+    /// and never that a retry was taken or scheduled, over MCP as on the command line.
     #[test]
-    fn mcp_say_renders_held_retry_feedback_without_cli_syntax() {
+    fn mcp_say_to_a_blocked_member_never_says_a_retry() {
         use cf_engine::text::Channel;
         use cf_proto::BoardReply;
 
-        let taken: BoardReply = serde_json::from_value(json!({
+        let sent: BoardReply = serde_json::from_value(json!({
             "reply": "message",
             "message": {
                 "id": "m-9", "from": "chief", "to": "w1", "kind": "note",
                 "body": "Retry please", "taskId": "T-7", "createdAtMs": 1_000, "read": false
-            },
+            }
+        }))
+        .unwrap();
+        // Retry feedback from a message is no field of protocol 27: were a host to send it, nothing of it is kept.
+        let older: BoardReply = serde_json::from_value(json!({
+            "reply": "message",
+            "message": {"id": "m-9", "from": "chief", "to": "w1", "kind": "note", "body": "Retry please",
+                        "taskId": "T-7", "createdAtMs": 1_000, "read": false},
             "held_retry": { "state": "taken" }
         }))
         .unwrap();
-        let not_taken: BoardReply = serde_json::from_value(json!({
-            "reply": "message",
-            "message": {
-                "id": "m-10", "from": "chief", "to": "w1", "kind": "note",
-                "body": "Retry again", "taskId": "T-7", "createdAtMs": 1_001, "read": false
-            },
-            "held_retry": { "state": "notTaken", "why": "its stop is not confirmed yet" }
-        }))
-        .unwrap();
+        assert_eq!(older, sent);
         let lines = [
             json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"say","arguments":{"to":"w1","task_id":"T-7","body":"Retry please"}}}),
-            json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"say","arguments":{"to":"w1","task_id":"T-7","body":"Retry again"}}}),
         ];
-        let replies = [&taken, &not_taken];
-        let mut idx = 0;
         let answers = talk_as(MemberRole::Chief, &lines, &mut |call| {
-            let reply = replies[idx];
-            idx += 1;
-            Ok(crate::render::reply_for_call(Channel::Mcp, Some(MemberRole::Chief), &call, reply))
+            Ok(crate::render::reply_for_call(Channel::Mcp, Some(MemberRole::Chief), &call, &sent))
         });
-        assert_eq!(answers.len(), 2);
-        let t0 = answers[0]["result"]["content"][0]["text"].as_str().unwrap();
-        let t1 = answers[1]["result"]["content"][0]["text"].as_str().unwrap();
-        assert_eq!(t0, "m-9 is sent to w1.\nRetry taken: one retry scheduled for @w1.\n");
-        assert_eq!(t1, "m-10 is sent to w1.\nRetry not taken: its stop is not confirmed yet.\n");
-        assert!(!t0.contains("cf4") && !t1.contains("cf4"));
+        let text = answers[0]["result"]["content"][0]["text"].as_str().unwrap();
+        assert_eq!(text, "m-9 is sent to w1.\n");
+        let cli = crate::render::reply_for_call(
+            Channel::Cli,
+            Some(MemberRole::Chief),
+            &cf_proto::BoardCall::Say {
+                to: "w1".to_owned(),
+                body: "Retry please".to_owned(),
+                task_id: Some("T-7".to_owned()),
+            },
+            &sent,
+        );
+        assert_eq!(cli, text);
+        assert!(!text.to_lowercase().contains("retry"), "{text}");
     }
 
     #[test]

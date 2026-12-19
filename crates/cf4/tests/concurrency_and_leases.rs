@@ -28,6 +28,7 @@ fn a_task_given_as_it_is_written_is_kept_whole_or_not_at_all_and_its_retry_makes
     assert!(board.tasks.is_empty(), "nothing of the interrupted call is kept: {:?}", board.tasks);
     assert_eq!(member_shown(&scene, "w1").unread, 0, "and nothing is in w1's inbox");
 
+    scene.cf4(&["project", "resume"]);
     scene.cf4(&["task", "new", "Say hi", "--brief", "Write hi.", "--to", "w1"]);
     let board = scene.board();
     assert_eq!(board.tasks.len(), 1, "{:?}", board.tasks);
@@ -119,7 +120,7 @@ fn a_leads_finish_and_its_result_are_kept_whole_or_not_at_all() {
             &format!("cf4 inbox > /dev/null; cf4 task finish 'hello.txt holds hi' > {again} 2>&1; cf4 task finish T-1 'again' >> {again} 2>&1"),
         ],
     );
-    scene.cf4_as_chief(&["task", "new", "Say hi", "--brief", "hello.txt holding hi", "--to", "lead1"]);
+    scene.cf4_as_chief(&["task", "new", "Say hi", "--brief", "hello.txt holding hi", "--role", "lead"]);
     scene.cf4(&["team", "stop", "chief"]);
     scene.host.wait_ended();
     scene.open_again(&Scripted { door: Door::TypedLine, start: Start::Normal, briefed: true, says: Says::Nothing });

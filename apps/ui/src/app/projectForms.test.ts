@@ -8,7 +8,7 @@ import {
 } from "./projectForms";
 
 describe("a member in a dialog", () => {
-  const member: MemberView = { name: "w1", role: "worker", harness: "codex", model: null, effort: null, modelName: null, args: ["-a", "never"], paneId: null, running: false, status: null, unread: 0, held: null, stopped: false, startedOn: null, restartsAtRest: false, switchingTo: null, atRest: false, note: null, backupOf: null, terminals: [], tier: "complex" };
+  const member: MemberView = { name: "w1", role: "worker", harness: "codex", model: null, effort: null, modelName: null, args: ["-a", "never"], paneId: null, running: false, status: null, unread: 0, held: null, stopped: false, startedOn: null, restartsAtRest: false, switchingTo: null, atRest: false, note: null, availability: { state: "available" }, terminals: [], tier: "complex" };
 
   it("is shown with what it runs on: its model as its list names it, its effort, and the arguments it was given before", () => {
     expect(draftOf(member)).toEqual({ name: "w1", harness: "codex", model: "", effort: "", read: null, args: ["-a", "never"], role: "worker", tier: "complex" });
@@ -18,7 +18,7 @@ describe("a member in a dialog", () => {
 
   it("is sent with its model, its effort, and the read the model was picked from", () => {
     const draft = { name: " w2 ", harness: "pi", model: "openai/gpt-5.6-luna", effort: "low", read: "abc.1", args: [], role: "reviewer" as const, tier: "light" as const };
-    expect(specOf(draft, "taking")).toEqual({ name: "w2", role: "reviewer", harness: "pi", model: "openai/gpt-5.6-luna", effort: "low", read: "abc.1", args: [], tier: "light", backupOf: null });
+    expect(specOf(draft, "taking")).toEqual({ name: "w2", role: "reviewer", harness: "pi", model: "openai/gpt-5.6-luna", effort: "low", read: "abc.1", args: [], tier: "light" });
     // No model picked: the harness's own, and so no effort.
     expect(specOf({ ...draft, model: "" }, "chief")).toMatchObject({ role: "chief", model: null, effort: null, tier: null });
     // The harness's own effort.
@@ -31,7 +31,7 @@ describe("a member in a dialog", () => {
 
   it("is sent, as an image designer, on the harness picked with no model, effort, read or tier", () => {
     const draft = { name: "d1", harness: "agy", model: "gemini-3", effort: "high", read: "abc.1", args: [], role: "designer" as const, tier: "light" as const };
-    expect(specOf(draft, "taking")).toEqual({ name: "d1", role: "designer", harness: "agy", model: null, effort: null, read: null, args: [], tier: null, backupOf: null });
+    expect(specOf(draft, "taking")).toEqual({ name: "d1", role: "designer", harness: "agy", model: null, effort: null, read: null, args: [], tier: null });
     expect(specOf({ ...draft, harness: "codex" }, "taking")).toMatchObject({ harness: "codex", model: null, effort: null, read: null, tier: null });
     // None picked yet: Codex.
     expect(specOf({ ...draft, harness: "" }, "taking")).toMatchObject({ harness: "codex", model: null, effort: null, read: null, tier: null });
@@ -241,7 +241,7 @@ describe("Architect / Advisor, one role under either word", () => {
     expect(slotRoleOf("architect")).toBe("architect");
     // Reviewer and Tester stay themselves; a Chief and a Counsel hold no slot.
     expect([slotRoleOf("reviewer"), slotRoleOf("tester"), slotRoleOf("chief"), slotRoleOf("counsel")]).toEqual(["reviewer", "tester", null, null]);
-    const advisor: MemberView = { name: "ad1", role: "advisor", harness: "codex", model: null, effort: null, modelName: null, args: [], paneId: null, running: false, status: null, unread: 0, held: null, stopped: false, startedOn: null, restartsAtRest: false, switchingTo: null, atRest: false, note: null, backupOf: null, terminals: [], tier: "complex" };
+    const advisor: MemberView = { name: "ad1", role: "advisor", harness: "codex", model: null, effort: null, modelName: null, args: [], paneId: null, running: false, status: null, unread: 0, held: null, stopped: false, startedOn: null, restartsAtRest: false, switchingTo: null, atRest: false, note: null, availability: { state: "available" }, terminals: [], tier: "complex" };
     expect(draftOf(advisor)).toMatchObject({ name: "ad1", role: "architect", tier: "complex" });
   });
 

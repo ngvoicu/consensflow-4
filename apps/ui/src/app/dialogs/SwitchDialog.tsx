@@ -8,6 +8,12 @@ import type { MemberDraft } from "../projectForms";
 import { type MoveWords, SWITCH_NOW_CONSEQUENCES, switchOutcomeWords } from "../words";
 import { emptyDraft, MemberFields, runsOnWords, useHarnesses } from "./MemberFields";
 
+export function canSwitchMember(member: MemberView): boolean {
+  const status = member.availability;
+  if (status.state === "blocked") return status.actions?.includes("switch") === true;
+  return status.state !== "stopping";
+}
+
 /**
  * Switch: the Chief, a lead or Counsel, to another harness or another model, or to a new session
  * on what it runs now, which is what the form opens on: sent as it is, whatever its list says now,
@@ -48,10 +54,15 @@ export function SwitchDialog({
   const who = member.role === "chief" ? "Chief of Staff" : `@${member.name}`;
   // The pick is what it runs on now: not a switch, a new session on the same harness, model and effort.
   const same = draft.harness === own.harness && draft.model === own.model && draft.effort === own.effort;
-  const waits = pickWaits(draft, models.reads[draft.harness], own);
+  const blocked = member.availability.state === "blocked";
+  const waits = !canSwitchMember(member)
+    ? "Switch is unavailable until the host confirms it is safe."
+    : blocked && same
+      ? "Pick a different harness or model to switch."
+      : pickWaits(draft, models.reads[draft.harness], own);
   // Gate timing choice on the host's rest signal, not merely whether a terminal is running (`SW-02`).
   const midTurn = !member.atRest;
-  const pending = member.pendingSwitch && !member.pendingSwitch.swap ? member.pendingSwitch : null;
+  const pending = member.pendingSwitch;
 
   const finishSwitched = (
     reply: Extract<Extract<Awaited<ReturnType<typeof ask>>, { ok: true }>["reply"], { reply: "memberSwitched" }>,
@@ -99,7 +110,7 @@ export function SwitchDialog({
   };
 
   const switchNow = async () => {
-    if (!pending) {
+    if (!pending || !canSwitchMember(member)) {
       return;
     }
     setBusy(true);
@@ -132,9 +143,12 @@ export function SwitchDialog({
       >
         <h2 id="switch-title">Switch {who}</h2>
         <p className="dialog-help">
-          @{member.name} currently runs {runsOnWords(member)}. Keep that for a new session on it, or pick another harness or model to switch. Either way it starts a fresh session, and earlier conversations stay in History.
+          @{member.name} currently runs {runsOnWords(member)}.{" "}
+          {blocked
+            ? "Switch changes the configuration. The member stays blocked until a retry succeeds. Earlier conversations stay in History."
+            : "Keep that for a new session on it, or pick another harness or model to switch. Either way it starts a fresh session, and earlier conversations stay in History."}
         </p>
-        {pending ? (
+        {pending && canSwitchMember(member) ? (
           <div className="switch-pending" role="group" aria-label={`Pending switch for ${member.name}`}>
             <p className="switch-pending-head">
               <strong>Pending switch:</strong> {pending.to}
@@ -227,7 +241,7 @@ export function SwitchDialog({
             Cancel
           </button>
           <button type="submit" className="primary-button" disabled={busy || waits !== null}>
-            {same ? "New session" : "Switch"}
+            {same && !blocked ? "New session" : "Switch"}
           </button>
         </div>
       </form>

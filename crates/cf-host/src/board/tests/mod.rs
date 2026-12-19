@@ -19,15 +19,16 @@ mod attention;
 mod auto_answer;
 #[cfg(unix)]
 mod bcc;
+mod blocks;
 mod counsel;
 mod delivery;
 mod diagnostics_scoping;
 mod error_streaks;
-mod failover;
 mod global_rules;
 mod held_assignment;
 mod history;
 mod inspection;
+mod member_retries;
 mod memory_checks_blind;
 mod move_receipts;
 mod own_args;
@@ -254,7 +255,7 @@ pub(super) fn project_of(rt: &BoardRuntime, tmp: &Path, slug: &str) -> cf_ledger
 /// terminal of its runs.
 pub(super) fn project_with_chief(rt: &BoardRuntime, tmp: &Path, slug: &str) -> cf_ledger::Project {
     let project = project_of(rt, tmp, slug);
-    member_on(rt, &project, "chief", MemberRole::Chief, "mock", None, None);
+    member_on(rt, &project, "chief", MemberRole::Chief, "mock", None);
     project
 }
 
@@ -269,7 +270,6 @@ fn spec(name: &str, role: MemberRole, harness: &str) -> cf_proto::board::MemberS
         read: None,
         args: Vec::new(),
         tier: None,
-        backup_of: None,
     }
 }
 
@@ -280,7 +280,6 @@ pub(super) fn member_on(
     role: MemberRole,
     harness: &str,
     model: Option<&str>,
-    backup_of: Option<i64>,
 ) -> cf_ledger::Member {
     let pass = format!("p-{}-{name}", project.slug);
     rt.board
@@ -298,7 +297,6 @@ pub(super) fn member_on(
                 effort: None,
                 args: &[],
                 pass: &pass,
-                backup_of,
             },
             1,
         )
@@ -324,4 +322,93 @@ pub(super) fn routed_task_on(rt: &BoardRuntime, p: &cf_ledger::Project, member: 
     ledger.task_set_assignee(task.id, Some(member.id), 3).unwrap();
     ledger.task_set_state(task.id, cf_proto::TaskState::Working, 3).unwrap();
     PaneKey { member: member.id, task: Some(task.id) }
+}
+
+fn assign_worker(task_id: impl Into<String>) -> BoardCall {
+    BoardCall::TaskAssign {
+        task_id: task_id.into(),
+        member: None,
+        role: Some(MemberRole::Worker),
+        tier: Some(Tier::Standard),
+    }
+}
+
+fn assign_to(task_id: impl Into<String>, member: &str) -> BoardCall {
+    BoardCall::TaskAssign { task_id: task_id.into(), member: Some(member.into()), role: None, tier: None }
+}
+
+pub(super) fn block_on(ledger: &Ledger, key: PaneKey) -> cf_ledger::MemberBlock {
+    ledger
+        .member_block_record(
+            key.member,
+            key.task,
+            &cf_ledger::BlockEvidence {
+                kind: cf_ledger::RefusalKind::Credit,
+                heading: "account out of credit",
+                at_ms: NOW,
+                provider_reset_ms: None,
+            },
+        )
+        .unwrap()
+        .0
+}
+
+fn retry_key(block: &cf_ledger::MemberBlock) -> cf_proto::RetryKey {
+    cf_proto::RetryKey { incident: block.incident.try_into().unwrap(), version: block.version.try_into().unwrap() }
+}
+
+fn retry_call(ledger: &Ledger, member: i64) -> BoardCall {
+    let block = ledger.member_block(member).unwrap().expect("blocked member");
+    let name = ledger.member(member).unwrap().unwrap().name;
+    BoardCall::MemberRetry { name, key: retry_key(&block) }
+}
+
+fn stage_handoff(ledger: &Ledger, task_id: i64, from_member: i64, to_member: i64) {
+    ledger
+        .pending_handoff_stage(
+            cf_ledger::HandoffRequest {
+                task_id,
+                from_member,
+                to_member,
+                why: "explicit reassignment",
+                asked_by: cf_ledger::Party::Person,
+                run: cf_ledger::HandoffRun::AfterTurn,
+                reservation: None,
+            },
+            None,
+            None,
+            NOW,
+        )
+        .unwrap();
+}
+
+fn discard_handoff(ledger: &Ledger, task_id: i64) {
+    let stage = ledger.pending_handoff_get(task_id).unwrap().unwrap().stage_id;
+    ledger.pending_handoff_discard(task_id, stage).unwrap();
+}
+
+pub(super) fn proven_stop(ledger: &Ledger, key: PaneKey) -> cf_ledger::StopRun {
+    let run = cf_ledger::StopRun {
+        member_id: key.member,
+        task_id: key.task,
+        pane_id: format!("stopped-{}-{:?}", key.member, key.task),
+        run_gen: 1,
+        host_open: ledger.host_open(),
+    };
+    ledger.protect_stop(&run).unwrap();
+    assert!(ledger.record_stop_proof(&run, NOW).unwrap());
+    run
+}
+
+fn attach_live_grant(rt: &BoardRuntime, member: &cf_ledger::Member, task_id: Option<i64>, grant: &str, tag: &str) {
+    let key = PaneKey { member: member.id, task: task_id };
+    let live = dummy_live_pane(&format!("pane-{tag}"), grant, Telling::new(Way::Typed { enter_after_ms: 250 }, 0, 0));
+    rt.slots().entry(key).or_default().live = Some(live);
+}
+
+fn issue_grant(rt: &BoardRuntime, member: &cf_ledger::Member, task_id: Option<i64>, tag: &str) -> String {
+    let grant = format!("{GRANT_PREFIX}{tag}-{}", Uuid::new_v4());
+    rt.board.ledger().run_grant_issue(&grant, member.id, task_id, 1, NOW).unwrap();
+    attach_live_grant(rt, member, task_id, &grant, tag);
+    grant
 }

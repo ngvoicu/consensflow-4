@@ -171,6 +171,13 @@ async fn rm15_mandatory_hello_gate_protocol_negotiation_and_persisted_host_id() 
     let err = HostSession::connect_local(&sock, bad_opts).await.err().unwrap();
     assert!(matches!(err, SessionError::Protocol(_)), "got {err:?}");
 
+    for mut opts in [HelloOptions::local("old"), HelloOptions::remote_desktop("old")] {
+        opts.min_protocol = 26;
+        opts.max_protocol = 26;
+        let error = HostSession::connect_local(&sock, opts).await.err().unwrap();
+        assert!(matches!(error, SessionError::Protocol(_)), "{error:?}");
+    }
+
     // 3. Overlapping range negotiates PROTOCOL_VERSION, returns persisted host_id + fresh boot_id.
     let overlap = HelloOptions {
         client_name: "range-client".into(),
@@ -204,6 +211,7 @@ async fn rm15_mandatory_hello_gate_protocol_negotiation_and_persisted_host_id() 
     ] {
         assert!(info1.capabilities.iter().any(|c| c == capability), "missing {capability} in {:?}", info1.capabilities);
     }
+    assert!(!info1.capabilities.iter().any(|c| c == "project-retry-quota"));
     assert!(!info1.host_id.is_empty());
     assert!(!info1.boot_id.is_empty());
     s1.close();
@@ -378,7 +386,6 @@ async fn rm15_durable_op_id_deduplicates_across_abrupt_transport_disconnect() {
                 read: None,
                 args: Vec::new(),
                 tier: None,
-                backup_of: None,
             }],
             specs: None,
         },
@@ -717,5 +724,146 @@ async fn rm16_pane_spawn_inherits_host_base_environment() {
     assert!(text.contains("HAS_PATH=yes"), "spawned pane lost base PATH from host env: {text:?}");
 
     session.close();
+    host.shutdown().await;
+}
+
+/// Two owner windows use the same host over its socket and a relay. A committed receipt
+/// survives a host restart, but its old key cannot cancel a later window's change.
+#[tokio::test]
+async fn remote_retry_receipts_and_replaced_deadlines_survive_reconnect() {
+    use cf_proto::{Availability, RetryKey};
+
+    const RESET: u64 = 4_000_000_000_000;
+    fn request(call: BoardCall, op: Option<&str>) -> HostRequest {
+        HostRequest::Board {
+            member: None,
+            project: Some("p".into()),
+            session: None,
+            op_id: op.map(str::to_owned),
+            call,
+        }
+    }
+    fn blocked(response: HostResponse, expected: Option<u64>) -> RetryKey {
+        let HostResponse::Board { reply } = response else { panic!("{response:?}") };
+        let member = match *reply {
+            BoardReply::Member { member } => member,
+            BoardReply::Board { board } => board.members.into_iter().find(|m| m.name == "chief").unwrap(),
+            other => panic!("{other:?}"),
+        };
+        let Availability::Blocked { key, retry_at_ms, retrying, .. } = member.availability else {
+            panic!("chief must remain blocked: {member:?}");
+        };
+        assert_eq!((retry_at_ms, retrying), (expected, false));
+        key
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path();
+    let cfg = test_board_config(home);
+    let sock = home.join("host.sock");
+    {
+        let ledger = cf_ledger::Ledger::open(&cfg.ledger_path).unwrap();
+        let p = ledger.project_add("p", "P", &home.to_string_lossy(), 1).unwrap();
+        let chief = ledger
+            .member_add(
+                &cf_ledger::NewMember {
+                    project_id: p.id,
+                    name: "chief",
+                    role: MemberRole::Chief,
+                    harness: "noop",
+                    roles: &[],
+                    tier: None,
+                    model: None,
+                    model_name: None,
+                    effort: None,
+                    args: &[],
+                    pass: "test",
+                },
+                1,
+            )
+            .unwrap();
+        let run = cf_ledger::StopRun {
+            member_id: chief.id,
+            task_id: None,
+            pane_id: "old".into(),
+            run_gen: 1,
+            host_open: ledger.host_open(),
+        };
+        ledger.protect_stop(&run).unwrap();
+        assert!(ledger.record_stop_proof(&run, 3).unwrap());
+        ledger
+            .member_block_record(
+                chief.id,
+                None,
+                &cf_ledger::BlockEvidence {
+                    kind: cf_ledger::RefusalKind::Usage,
+                    heading: "Provider limit",
+                    at_ms: 2,
+                    provider_reset_ms: Some(RESET),
+                },
+            )
+            .unwrap();
+    }
+    let host = RunningHost::start(sock.clone(), Some(cfg)).await;
+    let (local, info) = HostSession::connect_local(&sock, HelloOptions::local("owner")).await.unwrap();
+    let resume = request(BoardCall::ProjectResume, None);
+    let show = request(BoardCall::Show { tasks: None }, None);
+    assert!(matches!(local.request(resume.clone()).await.unwrap(), HostResponse::Board { .. }));
+    let initial = blocked(local.request(show.clone()).await.unwrap(), None);
+    let (client, relay) = tokio::io::duplex(64 * 1024);
+    let (r1, w1) = tokio::io::split(relay);
+    let (r2, w2) = tokio::io::split(wire::connect(&sock).await.unwrap());
+    let transport = tokio::spawn(splice(r1, w1, r2, w2));
+    let (remote, remote_info) = HostSession::from_stream(client, HelloOptions::remote_desktop("owner")).await.unwrap();
+    assert_eq!(remote_info.boot_id, info.boot_id);
+    let mut events = remote.subscribe();
+    let schedule =
+        |key, at_ms, op| request(BoardCall::MemberRetrySchedule { name: "chief".into(), key, at_ms }, Some(op));
+    let first = schedule(initial, None, "provider");
+    let reply = remote.request(first.clone()).await.unwrap();
+    let saved = serde_json::to_value(&reply).unwrap();
+    let old = blocked(reply, Some(RESET));
+    assert_ne!(initial, old);
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while let Ok(event) = events.recv().await {
+            if matches!(event, cf_proto::HostEvent::BoardChanged { project, .. } if project == "p") {
+                return;
+            }
+        }
+        panic!("lost event stream");
+    })
+    .await
+    .unwrap();
+    let replacement = schedule(old, Some(RESET + 1000), "replace");
+    let current = blocked(local.request(replacement).await.unwrap(), Some(RESET + 1000));
+    assert_ne!(current, old);
+    remote.close();
+    drop(remote);
+    tokio::time::timeout(Duration::from_secs(5), transport).await.unwrap().unwrap().unwrap();
+    local.close();
+    host.shutdown().await;
+
+    let host = RunningHost::start(sock.clone(), Some(test_board_config(home))).await;
+    let (again, restarted) =
+        HostSession::connect_local(&sock, HelloOptions::remote_desktop("reconnect")).await.unwrap();
+    assert_ne!(info.boot_id, restarted.boot_id);
+    assert!(matches!(again.request(resume).await.unwrap(), HostResponse::Board { .. }));
+    assert_eq!(serde_json::to_value(again.request(first).await.unwrap()).unwrap(), saved);
+    let cancel = |key, op| request(BoardCall::MemberRetryCancel { name: "chief".into(), key }, Some(op));
+    for stale in [
+        cancel(old, "stale-cancel"),
+        schedule(old, None, "stale-schedule"),
+        request(BoardCall::MemberRetry { name: "chief".into(), key: old }, Some("stale-retry")),
+    ] {
+        assert!(matches!(again.request(stale).await.unwrap(), HostResponse::Error { .. }));
+    }
+    assert_eq!(blocked(again.request(show.clone()).await.unwrap(), Some(RESET + 1000)), current);
+    let cancel = cancel(current, "cancel");
+    let cancelled = blocked(again.request(cancel.clone()).await.unwrap(), None);
+    assert_ne!(cancelled, current);
+    assert_eq!(blocked(again.request(cancel).await.unwrap(), None), cancelled);
+    assert_eq!(blocked(again.request(show).await.unwrap(), None), cancelled);
+    let HostResponse::PaneList { panes } = again.request(HostRequest::PaneList).await.unwrap() else { panic!() };
+    assert!(panes.is_empty());
+    again.close();
     host.shutdown().await;
 }

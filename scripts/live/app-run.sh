@@ -29,20 +29,14 @@
 #   BUILD=0         use what is already built
 #   ROLE=<role>     the second team member's role (worker by default; architect, …)
 #   SCENARIO=tasks  after the team, the two-task scenario instead (scripts/live/app-run-tasks.sh):
-#                   two tasks for one team member at once, a restart mid-work, each finished and
+#                   two tasks for independent members, a restart mid-work, each finished and
 #                   accepted apart
 #   BROWSER=1       with SCENARIO=tasks: the first task also reads a word from a page this run
 #                   serves, with the browser tool of the person's own Playwright plugin
-#   SCENARIO=slots  the team's slots instead (scripts/live/app-run-slots.sh): hire/fire/backup/edit-tier in the
-#                   New project form, checked against cf4 team suggested and on the board; in
-#                   Project settings a second role from the grid, a held slot refused, a backup
-#                   added, changed and removed, a role removed and a member edited. No task is
-#                   given: no model turn is spent
-#   SCENARIO=backup after the team, a task moved to w1's backup (scripts/live/app-run-backup.sh): a
-#                   task to w1's slot, done, sent back, and a question of w1's about it waiting;
-#                   w1 given an argument of its own its harness does not know; the task moves to
-#                   the backup with the note that sent it back; your answer goes there; you are
-#                   told once
+#   SCENARIO=slots  hire, edit and remove independent members, including two in one tier.
+#                   Uses the New project and Project settings forms without giving any tasks.
+#   SCENARIO=resume send back work, stop its member while a question waits, answer it and
+#                   explicitly resume the same member. A second member must not take it over.
 #   SCENARIO=team   a whole team instead (scripts/live/app-run-team.sh): a Chief on Claude Code, leads
 #                   on Codex and Pi, team members on Muse Code and Claude Code, building a small
 #                   package from one brief to the Chief, with a restart mid-work; run it with
@@ -93,6 +87,7 @@ echo "run: $RUN"
 settings_times() {
   for f in .claude/settings.json .claude.json .codex/config.toml .pi/agent/settings.json .config/muse/settings.json \
     .config/devin/config.json .gemini/antigravity-cli/settings.json; do
+    # shellcheck disable=SC2088 # Keep the home path out of the report.
     if [ -f "$HOME/$f" ]; then printf '~/%s  %s\n' "$f" "$(stat -f '%Sm' -t '%Y-%m-%d %H:%M:%S' "$HOME/$f")"; else printf '~/%s  (none)\n' "$f"; fi
   done
 }
@@ -426,6 +421,21 @@ make_project
 EFFORT=${EFFORT:-}
 ROLE=${ROLE:-worker}
 
+role_slot_words() {
+  case "$1" in
+    frontend) echo "${2:-standard} frontend designer" ;;
+    architect) echo "${2:-standard} architect / advisor" ;;
+    designer) echo "image designer" ;;
+    lead) echo "lead" ;;
+    *) echo "${2:-standard} $1" ;;
+  esac
+}
+# The grid opens one editor at a time. An occupied slot has a separate Hire another button.
+open_hire() {
+  door "const b = document.querySelector('dialog button[aria-label=\"Hire $1\"], dialog button[aria-label=\"Hire another $1\"]'); if (!b) throw new Error('Missing slot'); b.click(); return 1" < /dev/null > /dev/null || fail "could not hire $1"
+  sleep 0.5
+}
+
 # The whole team instead, or three leads: a scenario of its own from its own team, which ends the run.
 if [ "${SCENARIO:-}" = team ] || [ "${SCENARIO:-}" = leads ]; then
   . "$ROOT/scripts/live/app-run-team.sh"
@@ -438,13 +448,6 @@ fi
 # 1. The team, from the New project form.
 window_up
 door "window.__t.btn('New project'); return 1" > /dev/null || fail "no New project"
-role_slot_words() {
-  case "$1" in
-    frontend) echo "standard frontend designer" ;;
-    designer) echo "image designer" ;;
-    *) echo "standard $1" ;;
-  esac
-}
 pick_member_in_form() {
   who=$1
   door "window.__t.set('select[aria-label=\"Harness for $who\"]', '$HARNESS'); return 1" > /dev/null \
@@ -465,12 +468,10 @@ door "window.__t.set('input[name=directory]', $(printf '%s' "$PROJECT" | python3
   || fail "the project folder could not be set"
 sleep 0.5
 PICKED=$(pick_member_in_form "the Chief")
-door "window.__t.btn('Hire Lead', 'dialog'); return 1" > /dev/null || fail "Hire Lead could not be pressed"
-sleep 0.5
+open_hire lead
 pick_member_in_form "lead 1" > /dev/null
-door "document.querySelector('dialog button[aria-label=\"Hire $OWN_SLOT\"]').click(); return 1" > /dev/null \
-  || fail "Hire $OWN_SLOT could not be pressed"
-sleep 0.5
+open_hire "$OWN_SLOT"
+door "window.__t.set('input[aria-label=\"Name of worker 1\"]', 'w1'); return 1" > /dev/null || fail "could not name w1"
 if [ "$ROLE" != designer ]; then
   pick_member_in_form "worker 1" > /dev/null
 fi
@@ -526,8 +527,8 @@ fi
 if [ "${SCENARIO:-}" = tasks ]; then
   . "$ROOT/scripts/live/app-run-tasks.sh"
 fi
-if [ "${SCENARIO:-}" = backup ]; then
-  . "$ROOT/scripts/live/app-run-backup.sh"
+if [ "${SCENARIO:-}" = resume ]; then
+  . "$ROOT/scripts/live/app-run-resume.sh"
 fi
 if [ "${SCENARIO:-}" = slots ]; then
   slots_on_the_board

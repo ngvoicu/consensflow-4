@@ -15,8 +15,7 @@ use std::time::{Duration, Instant};
 use cf_base::env::Env;
 use cf_base::time::SystemClock;
 use cf_engine::{
-    text, Attention, Board, BoardError, Caller, Cause, GaveUp, Hold, OwnedCause, RefusalCause, Step, Telling, Trouble,
-    Way,
+    text, Attention, Board, BoardError, Caller, Cause, GaveUp, Hold, RefusalCause, Step, Telling, Trouble, Way,
 };
 use cf_harness::{Conversation, DeliveryDoor, Harness, McpServer, MemberLaunch, Named, QuotaScope};
 use cf_ledger::{Ledger, Member, Party, Project};
@@ -30,22 +29,21 @@ use crate::registry::PaneRegistry;
 use crate::said;
 
 mod auto_answer;
+mod blocks;
 mod conversations;
 mod delivery_loop;
 mod dispatch;
 mod error_streak;
-mod exchange;
 mod exhausted_assignment;
-mod failover;
 mod held_assignment;
 mod held_recovery;
 mod input_owner;
 mod lifecycle;
-mod manual;
 mod member_link;
 mod recovery;
 mod shared_folder;
 mod specs;
+mod verify_access;
 mod views;
 use views::{hidden_from, Viewer};
 mod watchers;
@@ -54,7 +52,6 @@ mod watchers;
 mod tests;
 
 use error_streak::{ErrorStreaks, CONSECUTIVE_ERROR_COOLDOWN_AFTER, REPEATED_ERRORS};
-use exchange::AutoExchange;
 use input_owner::PaneInputOwner;
 #[cfg(all(test, unix))]
 pub(crate) use member_link::fixture;
@@ -121,19 +118,6 @@ macro_rules! clock_ms {
 }
 clock_ms!(EpochMs);
 clock_ms!(UptimeMs);
-
-/// Outcome of a two-phase stop-confirmed backup failover attempt (`ARCH-03`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum FailoverOutcome {
-    /// Previous terminal was confirmed stopped and the task was assigned to the backup.
-    Moved,
-    /// Previous terminal could not be confirmed stopped; handoff kept pending and notice emitted.
-    Blocked,
-    /// Task/member is not eligible for backup failover (no backup, stopped, named task, etc.).
-    NotEligible,
-    /// Trigger referred to a pane that was already ended or swapped by another action.
-    Stale,
-}
 
 /// Logs a non-fatal board/ledger/filesystem side-effect error instead of swallowing it silently (`ARCH-10`).
 fn warn_err<T, E: std::fmt::Display>(op: &'static str, res: Result<T, E>) {
@@ -271,7 +255,7 @@ struct LivePane {
     /// newer turn's `refusal_check` flag (`ARCH-09`).
     refusal_seq: u64,
     /// Its harness just reported an error, and the host is waiting to see whether it stands
-    /// (`ERROR_STANDS`) and checking for a refusal or backup move: nothing is typed meanwhile.
+    /// (`ERROR_STANDS`) and checking for a refusal: nothing is typed meanwhile.
     error_check: bool,
     /// Counts each error spell on this pane so a standing-error check that wakes after the
     /// pane moved on (or after a newer error spell began) does nothing.
@@ -876,9 +860,7 @@ const REFUSAL_CLOCK_SLACK_MS: u64 = 2_000;
 
 /// The bound on a harness's own command asked when its spent quota resets (`A11-16`).
 const QUOTA_PROBE_BOUND: Duration = Duration::from_secs(5);
-/// The hold after harness errors (an automatic move's, a lead's exchange, errors in a row) and
-/// the window of a coordinator's attention note. Never a provider's usage or credit refusal,
-/// which rests no one (`QM-11`).
+/// The rest after repeated errors and the window of a coordinator attention note.
 const DEFAULT_QUOTA_COOLDOWN_MS: u64 = 15 * 60 * 1000;
 /// The hold for a moved or unavailable model, until the person acts (Try again, or changing
 /// the member's model) (`TEAM-34`). The model's only: no other refusal or move holds a member.
@@ -899,7 +881,7 @@ struct Refused {
 
 impl BoardRuntime {
     /// Why `key`'s terminal is not at rest right now, or `None` when it is at rest (including
-    /// when no terminal is running and no stop guard or exchange holds it). Single source of
+    /// when no terminal is running and no stop guard holds it). Single source of
     /// truth shared by `MemberView.at_rest`, `PendingSwitchView.waiting_on`, `MemberSwitch`,
     /// and `switch_when_at_rest`. Never holds `self.slots()` across a ledger read.
     fn slot_rest_blocker_for(&self, key: PaneKey, uptime: UptimeMs, for_the_person: bool) -> Option<String> {
@@ -913,9 +895,6 @@ impl BoardRuntime {
         }
         if slot.ends_unconfirmed {
             return Some(lifecycle::STOP_NOT_CONFIRMED.to_owned());
-        }
-        if slot.exchange.as_ref().is_some_and(|x| x.waiting) {
-            return Some("waiting for backup exchange to finish stopping".to_owned());
         }
         if slot.person_switch.as_ref().is_some_and(|ps| ps.waiting) {
             return Some("waiting for previous terminal to finish stopping".to_owned());
@@ -991,9 +970,7 @@ impl Refused {
         Self { kind: refusal.refused, reason, said, raw_said: refusal.said.clone(), until_ms, scope }
     }
 
-    /// Until when (epoch ms) routed tasks bypass this member for its backup: an unavailable
-    /// model's hold only. A usage, credit or rate refusal holds nothing (`QM-11`); a reset its
-    /// provider stated is information, never a time the board acts on.
+    /// Only model availability creates a rest here.
     fn cooldown_until(refusal: &cf_harness::record::Refusal, now: EpochMs) -> Option<EpochMs> {
         use cf_harness::record::Refused as R;
         (refusal.refused == R::ModelUnavailable).then(|| now.saturating_add_ms(MODEL_UNAVAILABLE_HOLD_MS))
@@ -1028,12 +1005,7 @@ impl Refused {
 
     /// Typed [`Cause`] for diagnostic/non-diagnostic notice wording (`m-4431`).
     fn as_cause(&self) -> Cause<'_> {
-        Cause::ProviderRefusal {
-            kind: self.refusal_cause(),
-            detail: &self.reason,
-            said: Some(&self.said),
-            backup_why: None,
-        }
+        Cause::ProviderRefusal { kind: self.refusal_cause(), detail: &self.reason, said: Some(&self.said) }
     }
 }
 
@@ -1189,10 +1161,7 @@ struct TerminalSlot {
     guarded_tree: Option<Arc<GuardedTree>>,
     /// The original execution, retained even if its task ends during teardown.
     protected_run: Option<cf_ledger::StopRun>,
-    /// The stage an automatic move took this terminal's run for, still its own to finish.
-    automatic_move: Option<i64>,
-    /// What took this terminal's run (an automatic move, a Lead's exchange, a change at rest)
-    /// was spent by a pause, the person's Stop, a removal or a Close since: it commits and
+    /// A pause, Stop, removal or Close invalidates an in-progress operation. Each
     /// starts nothing, even where Resume or Start comes before that end is looked at. Each
     /// protected stop begins unspent ([`BoardRuntime::detach_protected`]).
     op_spent: bool,
@@ -1242,14 +1211,7 @@ struct TerminalSlot {
     /// `start_error` says its harness got as far as its prompt and ended, time after time,
     /// without reading its inbox: its last screen says why (`A11-07`).
     ended_unread: bool,
-    /// Its member was given up on, and its task is being moved to the member's backup
-    /// ([`BoardRuntime::moved_to_backup`]): set before the lock that saw it is let go, so that
-    /// nobody is told meanwhile that the task has not reached the member. Cleared where it was
-    /// not moved.
-    moving: bool,
-    /// An automatic move of its task, with no terminal of its own running, could not confirm
-    /// that what its member's earlier terminals left is gone: the task awaits recovery
-    /// ([`BoardRuntime::task_awaits_recovery`]) until the person's Start sees all of it gone.
+    /// No new launch until the prior terminal's end is confirmed.
     ends_unconfirmed: bool,
     /// Somebody was told that what is unread did not get to this member: told once for each
     /// such spell, until the member reads, is being told again, or is started.
@@ -1277,19 +1239,10 @@ struct TerminalSlot {
     /// `launching_dir`, before its pane is in `live`): told to that pane, and written down, as
     /// it is put in its slot ([`BoardRuntime::start_pane_with`]). Cleared where the start fails.
     session_before: Option<String>,
-    /// Caller that requested a pending manual Lead backup exchange (`MemberToBackup { now: false }`).
-    swap_by: Option<Party>,
-    /// Original request, runs and tree while a Lead exchange waits for proof.
-    exchange: Option<exchange::Exchange>,
-    /// In-flight or unconfirmed `!swap` person Switch stop metadata (`SW-01`).
+    /// An owner Switch awaiting proof of teardown.
     person_switch: Option<lifecycle::PersonSwitch>,
-    /// Highest unread ID at refusal (or reopen). Only a newer arrival
-    /// retries this seat. The durable fact outlives that retry.
-    refused_through: Option<i64>,
-    /// Why a manual worker backup move (`MemberToBackup { now: false }`) waits for this
-    /// terminal's turn to end: what holds its other work back meanwhile. The ledger's request
-    /// (`pending_handoffs.after_turn`) alone decides the move (`QM-05`).
-    move_to_backup_at_rest: Option<String>,
+    /// Only the pane launched for this exact claim can settle the incident.
+    retry_attempt: Option<cf_ledger::RetryAttempt>,
     /// Earliest wall-clock timestamp (ms) when another coordinator attention note may be sent
     /// for this slot (rule B3: at most once per rest window).
     attention_until_ms: Option<EpochMs>,
@@ -1505,7 +1458,7 @@ pub struct BoardRuntime {
     /// Only outstanding copies own the standing conversation's retirement details.
     pending_copies: said::Copies,
     /// Each terminal, by whose it is.
-    terminals: Mutex<HashMap<PaneKey, TerminalSlot>>,
+    terminals: Arc<Mutex<HashMap<PaneKey, TerminalSlot>>>,
     /// Single per-pane ordered input gate serializing human input, resizes, and automated delivery (`ARCH-04`).
     input_owner: PaneInputOwner,
     /// Monotonic generation counter for per-run revocable grants (`ARCH-02`).
@@ -1544,6 +1497,9 @@ pub struct BoardRuntime {
     /// work back in line ends: the pass after it gives that work (`A11-06`). `Some(0)` at open,
     /// so a rest that ended while no host ran lets its work go on the first pass.
     rest_ends_at: Mutex<Option<EpochMs>>,
+    /// First future wall-clock deadline among resumed projects, rebuilt each pass.
+    retry_at: Mutex<Option<u64>>,
+    access_checks: Mutex<HashMap<i64, verify_access::ActiveCheck>>,
     /// What the telling of panes counts its time from.
     began: Instant,
     /// The host is ending, and its terminals with it: a terminal that ends now did not end
@@ -1570,7 +1526,7 @@ pub struct BoardRuntime {
     /// When (host uptime, [`BoardRuntime::uptime_ms`]) expired operation receipts were last
     /// deleted ([`BoardRuntime::prune_receipts_when_due`]); [`NEVER_PRUNED`] before the first.
     receipts_pruned_at: std::sync::atomic::AtomicU64,
-    /// By member: its harness's errors in a row that no backup took ([`ErrorStreaks`]). Held
+    /// By member: its harness's errors in a row ([`ErrorStreaks`]). Held
     /// alone: no other lock is taken while it is held.
     error_streaks: ErrorStreaks,
     /// By project: what waits for the person there (unread messages and Counsel drafts to
@@ -1809,9 +1765,32 @@ impl BoardRuntime {
                 board.ledger().member_processes_forget_other_runs(&identities.boot),
             );
         }
-        let board = Arc::new(board);
         let turn = Arc::new(Mutex::new(()));
         let paused = Arc::new(Mutex::new(paused));
+        let terminals = Arc::new(Mutex::new(HashMap::<PaneKey, TerminalSlot>::new()));
+        let runtime_paused = Arc::clone(&paused);
+        let runtime_terminals = Arc::downgrade(&terminals);
+        let board = Arc::new(board.with_runtime_state(Arc::new(move |member| {
+            if runtime_paused.lock().unwrap_or_else(std::sync::PoisonError::into_inner).contains(&member.project_id) {
+                return Some(cf_proto::Availability::Paused);
+            }
+            let terminals = runtime_terminals.upgrade()?;
+            let slots = terminals.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            slots
+                .iter()
+                .filter(|(key, slot)| {
+                    key.member == member.id
+                        && (slot.start_blocked().is_some()
+                            || slot.ends_unconfirmed
+                            || slot.person_switch.is_some()
+                            || slot.changing.is_some()
+                            || slot.manual_owner.is_some())
+                })
+                .map(|(key, _)| key.task)
+                .min()
+                .map(|task| cf_proto::Availability::Stopping { task: task.map(cf_proto::board::task_label), to: None })
+        })));
+
         let wake = Arc::new(Notify::new());
         let closing = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let changes = Arc::new(std::sync::atomic::AtomicU64::new(0));
@@ -1861,7 +1840,7 @@ impl BoardRuntime {
             desktop,
             harnesses,
             pending_copies: said::Copies::default(),
-            terminals: Mutex::new(HashMap::new()),
+            terminals,
             input_owner: PaneInputOwner::new(),
             run_gen: std::sync::atomic::AtomicI64::new(0),
             programs: Mutex::new(MemberPrograms::default()),
@@ -1876,6 +1855,8 @@ impl BoardRuntime {
             wake,
             turn_contended: std::sync::atomic::AtomicBool::new(false),
             rest_ends_at: Mutex::new(Some(EpochMs::from_raw(0))),
+            retry_at: Mutex::new(None),
+            access_checks: Mutex::new(HashMap::new()),
             began: Instant::now(),
             models: crate::models::ModelReads::new(),
             left_alone_said: Mutex::new(HashMap::new()),
@@ -1913,7 +1894,6 @@ impl BoardRuntime {
             }
             if let Err(why) = runtime.switch_member_prepared(
                 member_id,
-                None,
                 &lifecycle::ConvCheck::Unchecked,
                 lifecycle::SwitchPrep { already_ended: true, synced_copy, active_specs: active_specs.as_deref() },
             ) {
@@ -1930,12 +1910,6 @@ impl BoardRuntime {
         for project in runtime.board.ledger().projects()? {
             for member in runtime.board.ledger().members(project.id)? {
                 if member.standing() {
-                    if matches!(
-                        runtime.board.ledger().refusal(member.id, None)?.map(|f| f.coverage),
-                        Some(cf_ledger::RefusalCoverage::Held(_))
-                    ) {
-                        runtime.mark_standing_refusal(member.id)?;
-                    }
                     all.extend(runtime.said_conversations(member.id));
                 }
             }
@@ -2695,14 +2669,9 @@ impl BoardRuntime {
     /// of them live now is kept, for [`BoardRuntime::closed`].
     pub fn closing(&self) {
         self.closing.store(true, std::sync::atomic::Ordering::SeqCst);
+        self.end_access_checks();
         // Drain desktop admissions and active desktop workers BEFORE panes are killed (`BCU-09`).
         let _ = self.desktop.shutdown_drain_sync(Some(&self.rt));
-        // A run a waiting manual move is bound to: pinned before every terminal is ended, and its
-        // end proven by [`BoardRuntime::closed`]; the next host makes the move on it (`QM-05`).
-        drop({
-            let _turn = self.turn.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-            self.pin_bound_runs(None)
-        });
         *self.lived_at_closing.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = self.terminals_that_live();
         let _ = self.browser.stop_all_sessions();
     }
@@ -2901,7 +2870,6 @@ impl BoardRuntime {
             .members(project_id)
             .unwrap_or_default()
             .iter()
-            .filter(|member| member.backup_of.is_none())
             .map(|member| member.role.effective())
             .collect();
         held.sort_by_key(|role| role.word());
@@ -2910,11 +2878,9 @@ impl BoardRuntime {
     }
 
     /// A project's team as a standing seat, `viewer`, is told it, by name: each member it may see,
-    /// with its role, tier, backup and what it runs on, in one compact line (`BFR-08`).
+    /// with its role, tier and what it runs on, in one compact line (`BFR-08`).
     pub(super) fn roster_of(&self, project_id: i64, viewer: &Member) -> BTreeMap<String, String> {
         let members = self.board.ledger().members(project_id).unwrap_or_default();
-        let name_of =
-            |id: i64| members.iter().find(|m| m.id == id).map_or_else(|| format!("member-{id}"), |m| m.name.clone());
         members
             .iter()
             .filter(|member| !hidden_from(viewer, member))
@@ -2922,9 +2888,6 @@ impl BoardRuntime {
                 let mut line = member.role.effective().word().to_owned();
                 if let Some(tier) = member.tier {
                     line.push_str(&format!(" ({})", tier.word()));
-                }
-                if let Some(of) = member.backup_of {
-                    line.push_str(&format!(", backup of @{}", name_of(of)));
                 }
                 line.push_str(&format!(" on {}", self.runs_on(member).words(&member.harness)));
                 (member.name.clone(), line)
@@ -3269,16 +3232,13 @@ impl BoardRuntime {
         }
     }
 
-    /// The canonical effective role a terminal of `member`'s works in: a task's terminal uses the
-    /// effective role the task was given by when it matches `member.role.effective()` or when
-    /// `member` is a backup; else `member.role.effective()`. Used consistently for `CF4_ROLE`, MCP
-    /// env, brief, and strict link identity binding.
+    /// A task may only use an effective role that its member holds.
     fn role_in(&self, member: &Member, key: Option<PaneKey>) -> MemberRole {
         let member_eff = member.role.effective();
         key.and_then(|key| key.task)
             .and_then(|task| self.board.ledger().task(task).ok().flatten())
             .and_then(|task| task.route.map(|route| route.role.effective()))
-            .filter(|role| *role == member_eff || member.backup_of.is_some())
+            .filter(|role| member.roles.iter().any(|held| held.effective() == *role))
             .unwrap_or(member_eff)
     }
 
@@ -3433,11 +3393,6 @@ impl BoardRuntime {
             }
             BoardCall::MemberAdd { role, harness, model, read, .. }
                 if *role != MemberRole::Designer && needs_read(harness, model.as_deref(), read.as_deref()) =>
-            {
-                needed.push(harness.clone());
-            }
-            BoardCall::MemberBackup { harness, model, read, .. }
-                if needs_read(harness, model.as_deref(), read.as_deref()) =>
             {
                 needed.push(harness.clone());
             }
@@ -3725,7 +3680,7 @@ impl BoardRuntime {
     }
 
     /// A terminal of `member_id` seen ended while the board still settles what it ended on (its
-    /// exit held for a review, or a Lead's run taken for its exchange): shown to the board's
+    /// exit held for a review): shown to the board's
     /// watchers at once, as [`Self::announce`] would, but waking no delivery pass, which must not
     /// act on that end before it is settled.
     fn announce_ended(&self, member_id: i64) {

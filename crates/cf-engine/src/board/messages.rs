@@ -263,15 +263,6 @@ impl Board {
                 return refused("a team member does not write to itself");
             }
         }
-        // Refuse writing to a Lead's backup row: it is a set of runs, not a standing seat.
-        if let Party::Member(id) = to {
-            if let Some(reader) = self.ledger.member(id)?.filter(|m| !m.left) {
-                if let Some(of_id) = reader.backup_of.filter(|_| !reader.role.takes_tasks()) {
-                    let of = self.party_name(Party::Member(of_id))?;
-                    return refused(format!("{} is {of}'s backup: write to {of}", reader.name));
-                }
-            }
-        }
         // The human talks only to the Chief and Counsel on the board (Leads hear from the Chief).
         if matches!(caller, Caller::Person) {
             if let Party::Member(id) = to {
@@ -665,8 +656,7 @@ impl Board {
     /// Not after its task was deleted (the question closed with it), nor once the task is
     /// finished, checked or cancelled: its asker is done with it. A worker that no longer holds
     /// the task it asked about has no terminal of that task's to read the answer in: where the
-    /// task moved to the worker's backup, the answer goes there, as the answer to the worker's
-    /// question; where it was moved on by whoever asked, from a member that held it then, the
+    /// task was explicitly reassigned, the
     /// answer goes to whoever holds it by that move ([`Board::carried_to`]): while the task
     /// waits in that member's line, kept for the brief it is given with the task; otherwise none
     /// is sent, as it would be read at the head of other work. A worker
@@ -702,12 +692,8 @@ impl Board {
             if holds(asker.id) {
                 return Ok(Ok(AnswerRoute::Asker));
             }
-            // A blind task never forwards a prior worker's question/answer to a backup or
-            // reassigned worker (`B2`).
+            // Preserve a blind task's isolation after a transfer.
             if task.blind != Some(true) {
-                if let Some(backup) = self.ledger.backup_of(asker.id)?.filter(|backup| holds(backup.id)) {
-                    return Ok(Ok(AnswerRoute::Moved { to: backup.id, asker: asker.name, task: task.id }));
-                }
                 if let Some(holder) = self.carried_to(question, &task)? {
                     return Ok(Ok(if task.state == TaskState::Lined {
                         AnswerRoute::InLine { to: holder.id, asker: asker.name, task: task.id }

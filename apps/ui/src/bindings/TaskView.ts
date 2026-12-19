@@ -46,8 +46,9 @@ needs?: Array<string>,
  */
 continueFrom?: string, 
 /**
- * Why a `Lined` task has not started yet (busy holder, stopped holder, or empty slot), so
- * standalone `task_show` / `task_new` match `board_show` accurately without the full team list.
+ * Why a `Lined` task has not started yet (busy, stopped, resting or blocked holders, or an
+ * empty slot), so standalone `task_show` / `task_new` match `board_show` accurately without
+ * the full team list.
  */
 slotWait?: SlotWait, 
 /**
@@ -56,8 +57,8 @@ slotWait?: SlotWait,
  */
 answerQueued?: boolean, 
 /**
- * The refused attempt this task carries (`QM-07`): its current assignee's own, or else the
- * one it was moved away from onto that assignee. An older host never sends it.
+ * The refused attempt this task carries (`QM-07`): its current assignee's own, held with
+ * it, or else the one it was reassigned away from onto that assignee.
  */
 refusal?: TaskRefusalView, 
 /**

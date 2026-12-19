@@ -58,7 +58,7 @@ async fn claude_folder_trust_osc_notifies_person_once_without_screen_scraping() 
     let rt = make_runtime(tmp.path(), Arc::clone(&clock));
 
     let p = project_of(&rt, tmp.path(), "claude-proj");
-    let chief = member_on(&rt, &p, "chief", MemberRole::Chief, "mock", None, None);
+    let chief = member_on(&rt, &p, "chief", MemberRole::Chief, "mock", None);
     let key = PaneKey::own(chief.id);
     let mut live = dummy_live_pane("p-claude", "rg-claude", Telling::new(Way::Typed { enter_after_ms: 100 }, 0, 0));
     live.started_on.0 = "claude".to_owned();
@@ -124,9 +124,9 @@ async fn a_team_change_is_told_with_a_coordinators_next_read_and_writes_no_messa
     let tmp = tempfile::tempdir().unwrap();
     let rt = make_runtime(tmp.path(), Arc::new(ManualClock::at(10_000)));
     let p = project_of(&rt, tmp.path(), "p");
-    let chief = member_on(&rt, &p, "chief", MemberRole::Chief, "mock", None, None);
-    member_on(&rt, &p, "w1", MemberRole::Worker, "mock", None, None);
-    member_on(&rt, &p, "r1", MemberRole::Reviewer, "mock", None, None);
+    let chief = member_on(&rt, &p, "chief", MemberRole::Chief, "mock", None);
+    member_on(&rt, &p, "w1", MemberRole::Worker, "mock", None);
+    member_on(&rt, &p, "r1", MemberRole::Reviewer, "mock", None);
     rt.board.ledger().run_grant_issue("rg-chief", chief.id, None, 1, 10_000).unwrap();
     let brief = rt.role_brief_for(&chief, MemberRole::Chief, &rt.roles_held(p.id), text::Channel::Cli);
     let mut live = dummy_live_pane("p-chief", "rg-chief", Telling::new(Way::Typed { enter_after_ms: 100 }, 0, 0));
@@ -249,8 +249,8 @@ async fn a_counsel_is_told_nothing_of_a_sibling_counsel_when_the_team_changes() 
     let tmp = tempfile::tempdir().unwrap();
     let rt = make_runtime(tmp.path(), Arc::new(ManualClock::at(10_000)));
     let p = project_of(&rt, tmp.path(), "p");
-    let chief = member_on(&rt, &p, "chief", MemberRole::Chief, "mock", None, None);
-    let counsel1 = member_on(&rt, &p, "counsel1", MemberRole::Counsel, "mock", None, None);
+    let chief = member_on(&rt, &p, "chief", MemberRole::Chief, "mock", None);
+    let counsel1 = member_on(&rt, &p, "counsel1", MemberRole::Counsel, "mock", None);
     read_once(&rt, &p, &chief, "rg-chief");
     read_once(&rt, &p, &counsel1, "rg-counsel1");
     let counsel1_reads = || inbox_beside(&rt, &counsel1, "rg-counsel1").1;
@@ -301,8 +301,8 @@ async fn a_launch_brief_gone_stale_before_the_first_read_is_given_anew_with_it()
     let tmp = tempfile::tempdir().unwrap();
     let rt = make_runtime(tmp.path(), Arc::new(ManualClock::at(10_000)));
     let p = project_of(&rt, tmp.path(), "p");
-    let chief = member_on(&rt, &p, "chief", MemberRole::Chief, "mock", None, None);
-    member_on(&rt, &p, "w1", MemberRole::Worker, "mock", None, None);
+    let chief = member_on(&rt, &p, "chief", MemberRole::Chief, "mock", None);
+    member_on(&rt, &p, "w1", MemberRole::Worker, "mock", None);
     rt.board.ledger().run_grant_issue("rg-chief", chief.id, None, 1, 10_000).unwrap();
     let brief_now = || rt.role_brief_for(&chief, MemberRole::Chief, &rt.roles_held(p.id), text::Channel::Cli);
     // Launched briefed, not read yet.
@@ -451,12 +451,12 @@ async fn cancelling_a_feature_ends_its_tasks_terminals_and_gives_their_slots_wha
     let tmp = tempfile::tempdir().unwrap();
     let rt = make_runtime(tmp.path(), Arc::new(ManualClock::at(NOW)));
     let p = project_of(&rt, tmp.path(), "p");
-    let chief = Caller::Member(member_on(&rt, &p, "chief", MemberRole::Chief, "mock", None, None));
-    let lead1_m = member_on(&rt, &p, "lead1", MemberRole::Lead, "mock", None, None);
-    let lead2_m = member_on(&rt, &p, "lead2", MemberRole::Lead, "mock", None, None);
-    let w1 = member_on(&rt, &p, "w1", MemberRole::Worker, "mock", None, None);
-    let w2 = member_on(&rt, &p, "w2", MemberRole::Worker, "mock", None, None);
-    let w3 = member_on(&rt, &p, "w3", MemberRole::Worker, "mock", None, None);
+    let chief = Caller::Member(member_on(&rt, &p, "chief", MemberRole::Chief, "mock", None));
+    let lead1_m = member_on(&rt, &p, "lead1", MemberRole::Lead, "mock", None);
+    let lead2_m = member_on(&rt, &p, "lead2", MemberRole::Lead, "mock", None);
+    let w1 = member_on(&rt, &p, "w1", MemberRole::Worker, "mock", None);
+    let w2 = member_on(&rt, &p, "w2", MemberRole::Worker, "mock", None);
+    let w3 = member_on(&rt, &p, "w3", MemberRole::Worker, "mock", None);
     let (lead1, lead2) = (Caller::Member(lead1_m.clone()), Caller::Member(lead2_m.clone()));
     let board = &rt.board;
     let feature = |to: &Caller, title: &str| {
@@ -477,8 +477,8 @@ async fn cancelling_a_feature_ends_its_tasks_terminals_and_gives_their_slots_wha
         live.quota_recover_now = true;
         live.quota_recover_on_unread = true;
     }
-    board.ledger().member_cooldown_set(w2.id, NOW + 3_600_000, "quota").unwrap();
-    board.ledger().pending_handoff_seed_legacy(on_w2.id, w2.id, w1.id, "quota", NOW).unwrap();
+    let incident = block_on(board.ledger(), w2_key);
+    stage_handoff(board.ledger(), on_w2.id, w2.id, w1.id);
     // The other feature's task waits in w1's line; the leads' own terminals run.
     let waits = board.task_new_given(&lead2, &p, "Waits for w1", "Do.", "w1").unwrap();
     assert_eq!(waits.state, cf_proto::TaskState::Lined);
@@ -513,8 +513,11 @@ async fn cancelling_a_feature_ends_its_tasks_terminals_and_gives_their_slots_wha
         assert!(board.ledger().run_grant_lookup(grant).unwrap().unwrap().revoked_at_ms.is_some(), "{grant}");
     }
     assert!(board.ledger().pending_handoff_get(on_w2.id).unwrap().is_none());
-    // w2's account still rests; the leads' own terminals run on, their grants good.
-    assert!(board.ledger().member_cooldown_active(w2.id, NOW).unwrap().is_some());
+    // Cancelling the task removes its retry target, but keeps the member blocked.
+    let remaining = board.ledger().member_block(w2.id).unwrap().unwrap();
+    assert_eq!(remaining.incident, incident.incident);
+    assert!(remaining.tasks.is_empty() && remaining.task_id.is_none());
+    // The leads' terminals and grants are unaffected.
     for (lead, grant) in [(&lead1_m, "rg-lead1"), (&lead2_m, "rg-lead2")] {
         assert!(rt.slots().get(&PaneKey::own(lead.id)).is_some_and(|slot| slot.live.is_some()), "{}", lead.name);
         assert_eq!(board.ledger().run_grant_lookup(grant).unwrap().unwrap().revoked_at_ms, None, "{grant}");
@@ -702,9 +705,9 @@ async fn opted_in_launch_marks_member_mcp() {
         vec![Arc::new(kept("linked", true)), Arc::new(kept("plain", false))],
     );
     let p = project_of(&rt, tmp.path(), "p");
-    let w1 = member_on(&rt, &p, "w1", MemberRole::Worker, "linked", None, None);
-    let chief = member_on(&rt, &p, "chief", MemberRole::Chief, "linked", None, None);
-    let w2 = member_on(&rt, &p, "w2", MemberRole::Worker, "plain", None, None);
+    let w1 = member_on(&rt, &p, "w1", MemberRole::Worker, "linked", None);
+    let chief = member_on(&rt, &p, "chief", MemberRole::Chief, "linked", None);
+    let w2 = member_on(&rt, &p, "w2", MemberRole::Worker, "plain", None);
     let ledger = rt.board.ledger();
 
     // The same launch of a harness that does not opt in, for what a launch leaves of a run.
@@ -786,8 +789,8 @@ async fn not_opted_in_launch_is_unchanged() {
     let p = project_with_chief(&rt, tmp.path(), "p");
 
     for id in ids {
-        let worker = member_on(&rt, &p, &format!("w-{id}"), MemberRole::Worker, id, None, None);
-        let lead = member_on(&rt, &p, &format!("l-{id}"), MemberRole::Lead, id, None, None);
+        let worker = member_on(&rt, &p, &format!("w-{id}"), MemberRole::Worker, id, None);
+        let lead = member_on(&rt, &p, &format!("l-{id}"), MemberRole::Lead, id, None);
         for (member, key) in [(&worker, routed_task_on(&rt, &p, &worker)), (&lead, PaneKey::own(lead.id))] {
             let before = seen.lock().unwrap().len();
             let run = start(&rt, member, key);
@@ -891,7 +894,7 @@ async fn board_links_say_each_link_and_first_attempt() {
     let tmp = project_scratch();
     let rt = make_runtime(tmp.path(), Arc::new(ManualClock::at(NOW)));
     let p = project_with_chief(&rt, tmp.path(), "p");
-    let w1 = member_on(&rt, &p, "w1", MemberRole::Worker, "mock", None, None);
+    let w1 = member_on(&rt, &p, "w1", MemberRole::Worker, "mock", None);
     let key = routed_task_on(&rt, &p, &w1);
     let task = cf_proto::board::task_label(key.task.unwrap());
 
@@ -996,7 +999,7 @@ async fn a_given_up_first_line_stays_held_until_the_person_clears_it() {
     let tmp = project_scratch();
     let rt = make_runtime(tmp.path(), Arc::new(ManualClock::at(NOW)));
     let p = project_with_chief(&rt, tmp.path(), "p");
-    let w1 = member_on(&rt, &p, "w1", MemberRole::Worker, "mock", None, None);
+    let w1 = member_on(&rt, &p, "w1", MemberRole::Worker, "mock", None);
     // Beside it, and before it, a terminal of the same member that is well.
     let sibling = routed_task_on(&rt, &p, &w1);
     let key = routed_task_on(&rt, &p, &w1);
@@ -1066,9 +1069,9 @@ async fn board_links_cover_siblings_and_standing_seats() {
     let tmp = project_scratch();
     let rt = make_runtime(tmp.path(), Arc::new(ManualClock::at(NOW)));
     let p = project_of(&rt, tmp.path(), "p");
-    let w1 = member_on(&rt, &p, "w1", MemberRole::Worker, "mock", None, None);
-    let w2 = member_on(&rt, &p, "w2", MemberRole::Worker, "mock", None, None);
-    let chief = member_on(&rt, &p, "chief", MemberRole::Chief, "mock", None, None);
+    let w1 = member_on(&rt, &p, "w1", MemberRole::Worker, "mock", None);
+    let w2 = member_on(&rt, &p, "w2", MemberRole::Worker, "mock", None);
+    let chief = member_on(&rt, &p, "chief", MemberRole::Chief, "mock", None);
     let keys: Vec<PaneKey> = (0..5).map(|_| routed_task_on(&rt, &p, &w1)).collect();
     let other = routed_task_on(&rt, &p, &w2);
     let plain = |key: PaneKey| {
@@ -1172,7 +1175,7 @@ async fn a_running_terminal_with_nothing_unread_says_its_board_link() {
     let tmp = project_scratch();
     let rt = make_runtime(tmp.path(), Arc::new(ManualClock::at(NOW)));
     let p = project_with_chief(&rt, tmp.path(), "p");
-    let w1 = member_on(&rt, &p, "w1", MemberRole::Worker, "mock", None, None);
+    let w1 = member_on(&rt, &p, "w1", MemberRole::Worker, "mock", None);
     let key = routed_task_on(&rt, &p, &w1);
     // Runs until it is killed: it waits for a line nobody types.
     let mut cfg = PaneConfig::new("/bin/sh", p.dir.clone()).with_env(rt.env());
@@ -1223,8 +1226,8 @@ async fn board_links_cover_every_key() {
     let tmp = project_scratch();
     let rt = make_runtime(tmp.path(), Arc::new(ManualClock::at(NOW)));
     let p = project_with_chief(&rt, tmp.path(), "p");
-    let w1 = member_on(&rt, &p, "w1", MemberRole::Worker, "mock", None, None);
-    let w2 = member_on(&rt, &p, "w2", MemberRole::Worker, "mock", None, None);
+    let w1 = member_on(&rt, &p, "w1", MemberRole::Worker, "mock", None);
+    let w2 = member_on(&rt, &p, "w2", MemberRole::Worker, "mock", None);
     let retired = routed_task_on(&rt, &p, &w1);
     let keys: Vec<PaneKey> = (0..13).map(|_| routed_task_on(&rt, &p, &w1)).collect();
     rt.board.ledger().task_set_state(retired.task.unwrap(), cf_proto::TaskState::Finished, 4).unwrap();
@@ -1337,9 +1340,9 @@ async fn a_terminal_awaiting_its_end_says_so_in_held() {
         vec![Arc::new(kept("linked", true)), Arc::new(kept("plain", false))],
     );
     let p = project_of(&rt, tmp.path(), "p");
-    let w1 = member_on(&rt, &p, "w1", MemberRole::Worker, "linked", None, None);
-    let chief = member_on(&rt, &p, "chief", MemberRole::Chief, "linked", None, None);
-    let plain = member_on(&rt, &p, "w2", MemberRole::Worker, "plain", None, None);
+    let w1 = member_on(&rt, &p, "w1", MemberRole::Worker, "linked", None);
+    let chief = member_on(&rt, &p, "chief", MemberRole::Chief, "linked", None);
+    let plain = member_on(&rt, &p, "w2", MemberRole::Worker, "plain", None);
     let key = routed_task_on(&rt, &p, &w1);
     let other = routed_task_on(&rt, &p, &plain);
     let incident = Some(LinkIncident {
@@ -1422,13 +1425,20 @@ async fn a_terminal_awaiting_its_end_says_so_in_held() {
     let (links, held) = said(&w1, Viewer::Person);
     assert_eq!((links, held.as_deref()), (vec![], Some("stopped by you; start again with: cf4 team start w1")));
 
-    // The same wait of a terminal stopped for anything else is not its link's: nothing of its
-    // member's view changes except `atRest` (which reflects `start_blocked`), its own `held`
-    // reason least of all.
+    // An unrelated stop has no link. It changes rest and availability and suppresses Start advice.
     let shown = || {
         let view = rt.member_view(&plain, Viewer::Person).unwrap();
         assert!(view.held.is_some() && view.board_links.is_none(), "{view:?}");
         let mut json = serde_json::to_value(&view).unwrap();
+        let availability = json.as_object_mut().unwrap().remove("availability").unwrap();
+        assert_eq!(availability["state"], if view.at_rest { "available" } else { "stopping" });
+        let reason = view.held.unwrap();
+        if !view.at_rest {
+            assert!(!reason.contains("cf4 team start"), "{reason}");
+        }
+        let off = json.as_object_mut().unwrap().remove("off").unwrap();
+        assert_eq!(off, if view.at_rest && view.unread > 0 { "starting" } else { "ended" });
+        json["held"] = reason.trim_end_matches("; restart with: cf4 team start w2").into();
         json.as_object_mut().unwrap().remove("atRest");
         (view.at_rest, json)
     };
@@ -1459,7 +1469,7 @@ async fn no_bare_start_is_advised_while_an_end_is_awaited() {
     let linked = McpKept { id: "linked", opts_in: true, supports_mcp: true, seen: Arc::default() };
     let rt = make_runtime_with(tmp.path(), Arc::new(ManualClock::at(NOW)), vec![Arc::new(linked)]);
     let p = project_with_chief(&rt, tmp.path(), "p");
-    let w1 = member_on(&rt, &p, "w1", MemberRole::Worker, "linked", None, None);
+    let w1 = member_on(&rt, &p, "w1", MemberRole::Worker, "linked", None);
     let keys = [routed_task_on(&rt, &p, &w1), routed_task_on(&rt, &p, &w1), routed_task_on(&rt, &p, &w1)];
     let [retired, first, second] = keys;
     rt.board.ledger().task_set_state(retired.task.unwrap(), cf_proto::TaskState::Finished, 4).unwrap();
@@ -1589,13 +1599,13 @@ async fn public_switch_waits_for_confirmed_end() {
                 pane.assert_ended();
             }
             let before = Snapshot::of(rt, key);
-            let BoardReply::MemberSwitched { member, moves, start } = e.call(switch_seat(false, fresh)).unwrap() else {
+            let tasks = ledger.tasks(e.project.id).unwrap();
+            let BoardReply::MemberSwitched { member, start } = e.call(switch_seat(false, fresh)).unwrap() else {
                 panic!("expected Switch");
             };
             assert_eq!(start, Some(cf_proto::SwitchStart::Deferred));
             assert!(member.switching_to.is_some());
-            // A switch of what it runs on moves no task (`QM-07`).
-            assert!(moves.is_empty());
+            assert_eq!(ledger.tasks(e.project.id).unwrap(), tasks);
             assert_eq!(member.model, None);
             assert!(matches!(e.call(switch_seat(true, !fresh)), Err(BoardError::Refused(_))));
             e.passes();
@@ -1658,7 +1668,7 @@ async fn public_switch_now_refused_before_any_change() {
         assert_eq!(e.launches(), [teardown::Launched { task: None, takes_up: Some(e.conversation(key)) }]);
         let again = e.started(key);
         assert!(
-            matches!(e.call(switch_seat(true, true)), Ok(BoardReply::MemberSwitched { member, moves, .. }) if member.switching_to.is_none() && moves.is_empty())
+            matches!(e.call(switch_seat(true, true)), Ok(BoardReply::MemberSwitched { member, .. }) if member.switching_to.is_none())
         );
         again.assert_ended();
         e.passes();
@@ -1874,8 +1884,7 @@ async fn stop_guard_blocks_every_start() {
             effort: None,
             model_name: None,
             asked_at_ms: NOW,
-            swap: false,
-            why: None,
+
             skip_history: true,
         };
         rt.board.ledger().switch_set(e.seat, &to).unwrap();
@@ -2003,7 +2012,7 @@ async fn stop_guard_ignores_stale_and_sibling_ends_injected() {
 
 /// BC-10 (`.specs/board-connection`): an end that is not confirmed keeps all of the member's: its
 /// terminal's slot, a sibling's turn under way, what it is to read and in which order, its task
-/// and who holds it, its conversation. Nothing is moved to its backup, and nothing starts. The
+/// and who holds it, its conversation. Nothing is moved to a peer, and nothing starts. The
 /// child is ended for real; only the result is reported as not confirmed.
 #[cfg(unix)]
 #[tokio::test]
@@ -2011,7 +2020,7 @@ async fn stop_guard_keeps_slot_marker_order_injected() {
     use teardown::{assert_kept, Ends, Snapshot};
     let e = Ends::new(MemberRole::Worker);
     let (rt, key, sibling) = (&e.rt, e.key, e.task());
-    let spare = member_on(rt, &e.project, "spare", MemberRole::Worker, "stand", None, Some(e.seat));
+    let spare = member_on(rt, &e.project, "spare", MemberRole::Worker, "stand", None);
     let pane = e.pane(key);
     let other = e.pane(sibling);
     e.live(sibling, |live| {
@@ -2515,19 +2524,15 @@ async fn refused_or_half_open_keeps_current() {
     team.untouched(&pane);
 }
 
-// QM-A34 (QM-12): the quota facts' lifecycle snapshots on the wire, exactly as the window reads
-// them: the host's board view and the engine's single task view, serialized with serde_json,
-// each key and tag as the protocol spells it. No terminal is started and no stop is observed: a
-// staged move and its stop proof are seeded with the ledger's own operations; an unconfirmed
-// outcome, a held, swapped or live rate fact is injected; the commit, the held why and the
-// acceptance are the engine's own. So each name ends `_injected`.
+// The person's serialized board and task views must agree on who holds each
+// task, who moved it and which member is blocked. Rate errors stay local.
 
-const QM12_AT: u64 = 1_000_000;
-const QM12_RESET: u64 = QM12_AT + 12_000_000;
-const QM12_HEADING: &str = "Fable limit reached";
+const REFUSED_AT: u64 = 1_000_000;
+const PROVIDER_RESET: u64 = REFUSED_AT + 12_000_000;
+const USAGE_HEADING: &str = "Fable limit reached";
 
 /// At most 600 bytes of a wire value, for a failure's message.
-fn qm12_short(value: &serde_json::Value) -> String {
+fn wire_short(value: &serde_json::Value) -> String {
     let mut text = value.to_string();
     if text.len() > 600 {
         let mut end = 600;
@@ -2542,15 +2547,15 @@ fn qm12_short(value: &serde_json::Value) -> String {
 
 /// `key` of a wire object, spelled exactly as the protocol does: `Some(want)`, or `None` for a
 /// key the wire leaves off.
-fn qm12_eq(object: &serde_json::Value, key: &str, want: Option<serde_json::Value>, case: &str) {
-    assert_eq!(object.get(key), want.as_ref(), "QM-A34 {case}: `{key}` of {}", qm12_short(object));
+fn wire_eq(object: &serde_json::Value, key: &str, want: Option<serde_json::Value>, case: &str) {
+    assert_eq!(object.get(key), want.as_ref(), "{case}: `{key}` of {}", wire_short(object));
 }
 
-fn qm12_board(rt: &BoardRuntime, p: &cf_ledger::Project) -> serde_json::Value {
+fn wire_board(rt: &BoardRuntime, p: &cf_ledger::Project) -> serde_json::Value {
     serde_json::to_value(rt.view(p, &Caller::Person).unwrap()).unwrap()
 }
 
-fn qm12_member<'a>(board: &'a serde_json::Value, name: &str) -> &'a serde_json::Value {
+fn wire_member<'a>(board: &'a serde_json::Value, name: &str) -> &'a serde_json::Value {
     board["members"]
         .as_array()
         .unwrap()
@@ -2561,7 +2566,7 @@ fn qm12_member<'a>(board: &'a serde_json::Value, name: &str) -> &'a serde_json::
 
 /// A task as the board's batch view shows it, checked to agree with the single task view on
 /// its refusal and on who holds it.
-fn qm12_task(rt: &BoardRuntime, board: &serde_json::Value, task: i64) -> serde_json::Value {
+fn wire_task(rt: &BoardRuntime, board: &serde_json::Value, task: i64) -> serde_json::Value {
     let label = cf_proto::board::task_label(task);
     let batch = board["tasks"]
         .as_array()
@@ -2575,568 +2580,310 @@ fn qm12_task(rt: &BoardRuntime, board: &serde_json::Value, task: i64) -> serde_j
     assert_eq!(
         (single.get("refusal"), single.get("assignee")),
         (batch.get("refusal"), batch.get("assignee")),
-        "QM-A34: {label}'s single and batch views disagree"
+        "{label}'s single and batch views disagree"
     );
     batch
 }
 
-fn qm12_limit<'a>(member: &'a serde_json::Value, case: &str) -> &'a serde_json::Value {
+fn wire_limit<'a>(member: &'a serde_json::Value, case: &str) -> &'a serde_json::Value {
     member
         .get("limit")
         .filter(|limit| limit.is_object())
-        .unwrap_or_else(|| panic!("QM-A34 {case}: {} shows no limit: {}", member["name"], qm12_short(member)))
+        .unwrap_or_else(|| panic!("{case}: {} shows no limit: {}", member["name"], wire_short(member)))
 }
 
 /// No limit: the wire leaves the key off.
-fn qm12_no_limit(member: &serde_json::Value, case: &str) {
-    qm12_eq(member, "limit", None, case);
+fn wire_no_limit(member: &serde_json::Value, case: &str) {
+    wire_eq(member, "limit", None, case);
 }
 
-fn qm12_refusal<'a>(task: &'a serde_json::Value, case: &str) -> &'a serde_json::Value {
+fn wire_refusal<'a>(task: &'a serde_json::Value, case: &str) -> &'a serde_json::Value {
     task.get("refusal")
         .filter(|refusal| refusal.is_object())
-        .unwrap_or_else(|| panic!("QM-A34 {case}: {} shows no refusal: {}", task["id"], qm12_short(task)))
+        .unwrap_or_else(|| panic!("{case}: {} shows no refusal: {}", task["id"], wire_short(task)))
 }
 
 /// No refusal: the wire leaves the key off.
-fn qm12_no_refusal(task: &serde_json::Value, case: &str) {
-    qm12_eq(task, "refusal", None, case);
+fn wire_no_refusal(task: &serde_json::Value, case: &str) {
+    wire_eq(task, "refusal", None, case);
 }
 
-/// A project of standard workers and leads (named `lead…`), each `(name, true)` one given a
-/// backup `<name>-b`, by the person.
-fn qm12_project(tmp: &Path, members: &[(&str, bool)]) -> (Arc<BoardRuntime>, cf_ledger::Project) {
-    let rt = make_runtime(tmp, Arc::new(ManualClock::at(QM12_AT)));
-    let p = project_with_chief(&rt, tmp, "qm12");
-    for &(name, backed) in members {
-        let (role, tier) = if name.starts_with("lead") {
-            (MemberRole::Lead, None)
-        } else {
-            (MemberRole::Worker, Some(Tier::Standard))
-        };
-        rt.board
-            .member_add_tiered(&Caller::Person, &p, name, role, tier, "mock", None, &[], &format!("p-{name}"))
-            .unwrap();
-        if backed {
-            let runs = cf_engine::Runs { harness: "mock", model: None, effort: None, model_name: None, args: &[] };
-            let backup = format!("{name}-b");
-            rt.board.member_backup(&Caller::Person, &p, name, Some(&backup), &runs, &format!("p-{backup}")).unwrap();
-        }
+fn usage_on(l: &Ledger, key: PaneKey) {
+    let evidence = cf_ledger::BlockEvidence {
+        kind: cf_ledger::RefusalKind::Usage,
+        heading: USAGE_HEADING,
+        at_ms: REFUSED_AT,
+        provider_reset_ms: Some(PROVIDER_RESET),
+    };
+    l.member_block_record(key.member, key.task, &evidence).unwrap();
+}
+
+#[tokio::test]
+async fn reassignment_keeps_provenance_and_acceptance_frees_only_the_recipient() {
+    use serde_json::json;
+    let tmp = tempfile::tempdir().unwrap();
+    let rt = make_runtime(tmp.path(), Arc::new(ManualClock::at(REFUSED_AT + 50)));
+    let p = project_with_chief(&rt, tmp.path(), "p");
+    let l = rt.board.ledger();
+    let [source, peer, busy] =
+        ["fe2", "peer", "w9"].map(|name| member_on(&rt, &p, name, MemberRole::Worker, "mock", None));
+    let unrelated = routed_task_on(&rt, &p, &busy).task.unwrap();
+    let task = rt.board.task_new_given(&Caller::Person, &p, "Move", "Moved on.", &source.name).unwrap();
+    let key = PaneKey { member: source.id, task: Some(task.id) };
+    usage_on(l, key);
+    proven_stop(l, key);
+    let request = assign_to(cf_proto::board::task_label(task.id), &peer.name);
+    let moved = || rt.handle(None, Some("p"), None, Some("transfer"), request.clone()).unwrap();
+    let reply = moved();
+    assert_eq!(moved(), reply);
+    assert!(matches!(reply, BoardReply::Task { task } if task.assignee.as_deref() == Some("peer")));
+    let board = wire_board(&rt, &p);
+    let origin = wire_member(&board, "fe2");
+    assert_eq!(origin["availability"]["state"], "blocked");
+    wire_eq(&origin["availability"], "task", None, "moved");
+    wire_eq(wire_limit(origin, "moved"), "task", None, "moved");
+    for name in ["peer", "w9"] {
+        wire_no_limit(wire_member(&board, name), "moved");
     }
-    (rt, p)
+    let shown = wire_task(&rt, &board, task.id);
+    assert_eq!(shown["assignee"], "peer");
+    assert_eq!(
+        wire_refusal(&shown, "moved"),
+        &json!({
+            "member": "fe2", "heading": USAGE_HEADING, "atMs": REFUSED_AT,
+            "coverage": {"state":"moved", "to":"peer", "by":"you"}
+        })
+    );
+    wire_no_refusal(&wire_task(&rt, &board, unrelated), "unrelated");
+    let history = l.refusal_provenance_of_task(task.id).unwrap();
+    assert_eq!(history.len(), 1);
+    assert_eq!(
+        (history[0].by, history[0].at_ms, history[0].resolved_at_ms),
+        (Party::Person, REFUSED_AT, Some(REFUSED_AT + 50))
+    );
+    let runner = Caller::Member(peer.clone());
+    rt.board.inbox(&runner, &p).unwrap();
+    rt.board.task_finish(&runner, Some(task.id), "built on peer").unwrap();
+    rt.board.may_accept(&Caller::Person, &p, task.id).unwrap();
+    rt.board.accepted(task.id).unwrap();
+    let fresh =
+        rt.board.task_new_routed(&Caller::Person, &p, "Next", "Next.", MemberRole::Worker, Tier::Standard).unwrap();
+    assert_eq!(fresh.assignee, Some(peer.id));
+    assert_eq!(l.refusal_provenance_of_task(task.id).unwrap(), history);
+    let board = wire_board(&rt, &p);
+    assert_eq!(wire_member(&board, "fe2")["availability"]["state"], "blocked");
+    wire_no_limit(wire_member(&board, "peer"), "accepted");
+    for id in [fresh.id, unrelated] {
+        wire_no_refusal(&wire_task(&rt, &board, id), "unrelated");
+    }
 }
 
-fn qm12_named(rt: &BoardRuntime, p: &cf_ledger::Project, name: &str) -> cf_ledger::Member {
-    rt.board.ledger().member_by_name(p.id, name).unwrap().unwrap()
+#[tokio::test]
+async fn second_refusal_belongs_to_the_recipient_without_rewriting_the_first_move() {
+    use serde_json::json;
+    let tmp = tempfile::tempdir().unwrap();
+    let rt = make_runtime(tmp.path(), Arc::new(ManualClock::at(REFUSED_AT + 50)));
+    let p = project_with_chief(&rt, tmp.path(), "p");
+    let l = rt.board.ledger();
+    let first = member_on(&rt, &p, "first", MemberRole::Worker, "mock", None);
+    let peer = member_on(&rt, &p, "peer", MemberRole::Worker, "mock", None);
+    let key = routed_task_on(&rt, &p, &first);
+    let id = key.task.unwrap();
+    usage_on(l, key);
+    proven_stop(l, key);
+    let assign = assign_to(cf_proto::board::task_label(id), &peer.name);
+    rt.handle(None, Some("p"), None, Some("assign"), assign).unwrap();
+    let history = l.refusal_provenance_of_task(id).unwrap();
+    assert_eq!(history.len(), 1);
+    block_on(l, PaneKey { member: peer.id, task: key.task });
+    let board = wire_board(&rt, &p);
+    let old = wire_limit(wire_member(&board, "first"), "original");
+    assert_eq!(old["kind"], "usage");
+    assert_eq!(old["providerResetMs"], PROVIDER_RESET);
+    wire_eq(old, "task", None, "original");
+    let current = wire_limit(wire_member(&board, "peer"), "recipient");
+    assert_eq!(current["kind"], "credit");
+    assert_eq!(current["task"], cf_proto::board::task_label(id));
+    wire_eq(current, "providerResetMs", None, "recipient");
+    let shown = wire_task(&rt, &board, id);
+    assert_eq!(shown["assignee"], "peer");
+    assert_eq!(shown["refusal"]["member"], "peer");
+    assert_eq!(shown["refusal"]["coverage"], json!({"state":"held"}));
+    assert_eq!(l.refusal_provenance_of_task(id).unwrap(), history);
 }
 
-/// The board's own move of `task` from `from` to `to`, staged as the host stages it on a
-/// confirmed refusal: the stage begins the guard of the refused run, and the moving fact is
-/// written with it, with a stated provider reset. Seeded: no terminal ran.
-fn qm12_stage(
-    rt: &BoardRuntime,
-    from: &cf_ledger::Member,
-    to: &cf_ledger::Member,
-    task: i64,
-) -> (cf_ledger::StopRun, i64) {
+#[tokio::test]
+async fn requested_recipient_stays_distinct_from_the_assignee_until_stop_is_proven() {
+    use serde_json::json;
+    let tmp = tempfile::tempdir().unwrap();
+    let rt = make_runtime(tmp.path(), Arc::new(ManualClock::at(REFUSED_AT)));
+    let p = project_with_chief(&rt, tmp.path(), "p");
     let ledger = rt.board.ledger();
+    let source = member_on(&rt, &p, "source", MemberRole::Worker, "mock", None);
+    let peer = member_on(&rt, &p, "peer", MemberRole::Worker, "mock", None);
+    let key = routed_task_on(&rt, &p, &source);
+    let id = key.task.unwrap();
+    usage_on(ledger, key);
+    let check = |coverage| {
+        let board = wire_board(&rt, &p);
+        let source = wire_member(&board, "source");
+        let limit = wire_limit(source, "held");
+        assert_eq!(limit["kind"], "usage");
+        assert_eq!(limit["providerResetMs"], PROVIDER_RESET);
+        assert_eq!(limit["task"], cf_proto::board::task_label(id));
+        for obsolete in ["next", "coverage"] {
+            wire_eq(limit, obsolete, None, "held");
+        }
+        let shown = wire_task(&rt, &board, id);
+        assert_eq!(shown["assignee"], "source");
+        assert_eq!(shown["refusal"]["member"], "source");
+        assert_eq!(shown["refusal"]["coverage"], coverage);
+        wire_no_limit(wire_member(&board, "peer"), "target");
+        assert!(ledger.refusal_provenance_of_task(id).unwrap().is_empty());
+    };
+    check(json!({"state":"held"}));
     let run = cf_ledger::StopRun {
-        member_id: from.id,
-        task_id: Some(task),
-        pane_id: format!("qm12-{}", from.name),
+        member_id: source.id,
+        task_id: key.task,
+        pane_id: "outgoing".into(),
         run_gen: 1,
         host_open: ledger.host_open(),
     };
-    let stage = ledger
-        .atomic::<_, cf_ledger::LedgerError>(|| {
-            let stage = ledger.pending_handoff_stage(
-                cf_ledger::HandoffRequest {
-                    task_id: task,
-                    from_member: from.id,
-                    to_member: to.id,
-                    why: QM12_HEADING,
-                    asked_by: Party::Board,
-                    run: cf_ledger::HandoffRun::Begin(&run),
-                    reservation: None,
-                },
-                None,
-                None,
-                QM12_AT,
-            )?;
-            ledger.refusal_record(&cf_ledger::Refusal {
-                member_id: from.id,
-                task_id: Some(task),
-                kind: cf_ledger::RefusalKind::Usage,
-                heading: QM12_HEADING.to_owned(),
-                at_ms: QM12_AT,
-                provider_reset_ms: Some(QM12_RESET),
-                coverage: cf_ledger::RefusalCoverage::Moving,
-                to_member_id: Some(to.id),
-                told: false,
-                stage_id: Some(stage),
-            })?;
-            Ok(stage)
-        })
-        .unwrap();
-    (run, stage)
-}
-
-/// `task` moved by the board from `from` to `to`: staged, its stop proof seeded, and committed
-/// by the engine's own commit of a refused task.
-fn qm12_moved(rt: &BoardRuntime, from: &cf_ledger::Member, to: &cf_ledger::Member, task: i64) {
-    let (run, stage) = qm12_stage(rt, from, to, task);
-    assert!(rt.board.ledger().record_stop_proof(&run, QM12_AT).unwrap(), "the seeded stop proof is recorded");
-    let moved = rt.board.move_refused_task(task, stage).unwrap();
-    assert_eq!(moved.map(|backup| backup.id), Some(to.id), "the engine commits the move");
+    let request = cf_ledger::HandoffRequest {
+        task_id: id,
+        from_member: source.id,
+        to_member: peer.id,
+        why: USAGE_HEADING,
+        asked_by: Party::Person,
+        run: cf_ledger::HandoffRun::Begin(&run),
+        reservation: None,
+    };
+    let stage = ledger.pending_handoff_stage(request, None, None, REFUSED_AT).unwrap();
+    check(json!({"state":"moving","to":"peer"}));
+    ledger.pending_handoff_finish(id, stage, cf_ledger::HandoffOutcome::Blocked, None, REFUSED_AT).unwrap();
+    check(json!({"state":"blocked","to":"peer"}));
+    rt.deliver();
+    check(json!({"state":"blocked","to":"peer"}));
 }
 
 #[tokio::test]
-async fn qm12_a34_automatic_move_then_acceptance_wire_injected() {
-    use serde_json::json;
+async fn standing_lead_block_and_live_rate_are_independent_and_only_the_owner_sees_details() {
     let tmp = tempfile::tempdir().unwrap();
-    let (rt, p) = qm12_project(tmp.path(), &[("w9", false), ("fe2", true)]);
-    let (fe2, fe2b, w9) = (qm12_named(&rt, &p, "fe2"), qm12_named(&rt, &p, "fe2-b"), qm12_named(&rt, &p, "w9"));
-    // Unrelated work, under way throughout: no fact of the move may reach it.
-    let unrelated = routed_task_on(&rt, &p, &w9).task.unwrap();
-    let task = rt.board.task_new_routed(&Caller::Person, &p, "Move", "Moved on.", MemberRole::Worker, Tier::Standard);
-    let task = task.unwrap();
-    assert_eq!(task.assignee, Some(fe2.id), "the tier's only free holder is given it");
-    let t = cf_proto::board::task_label(task.id);
-    qm12_moved(&rt, &fe2, &fe2b, task.id);
-
-    let case = "automatic move";
-    let board = qm12_board(&rt, &p);
-    // `m-6074`: committed moves retire active member warnings immediately while keeping task
-    // provenance and real slot occupancy intact.
-    qm12_no_limit(qm12_member(&board, "fe2"), case);
-    assert_eq!(
-        rt.board.next_try(&fe2).unwrap(),
-        cf_proto::NextTry::AfterTask { task: t.clone(), on: "fe2-b".to_owned() }
-    );
-    qm12_no_limit(qm12_member(&board, "fe2-b"), case);
-    qm12_no_limit(qm12_member(&board, "w9"), case);
-    let shown = qm12_task(&rt, &board, task.id);
-    qm12_eq(&shown, "assignee", Some(json!("fe2-b")), case);
-    // The card on the backup reads from fe2.
-    let refusal = qm12_refusal(&shown, case);
-    for (key, want) in [
-        ("member", json!("fe2")),
-        ("heading", json!(QM12_HEADING)),
-        ("atMs", json!(QM12_AT)),
-        ("coverage", json!({"state": "moved", "to": "fe2-b"})),
-    ] {
-        qm12_eq(refusal, key, Some(want), case);
-    }
-    qm12_no_refusal(&qm12_task(&rt, &board, unrelated), case);
-
-    // The backup finishes it, and the person accepts it: the engine's own acceptance.
-    let runner = rt.board.caller(Some("p-fe2-b")).unwrap();
-    rt.board.inbox(&runner, &p).unwrap();
-    rt.board.task_finish(&runner, Some(task.id), "built on the backup").unwrap();
-    rt.board.may_accept(&Caller::Person, &p, task.id).unwrap();
-    rt.board.accepted(task.id).unwrap();
-    // The primary tries first again: its tier's next routed task is given to it.
-    let fresh = rt.board.task_new_routed(&Caller::Person, &p, "Next", "Next.", MemberRole::Worker, Tier::Standard);
-    assert_eq!(fresh.unwrap().assignee, Some(fe2.id), "after acceptance fe2 tries first");
-
-    let case = "after acceptance";
-    let board = qm12_board(&rt, &p);
-    for name in ["fe2", "fe2-b", "w9"] {
-        qm12_no_limit(qm12_member(&board, name), case);
-    }
-    for id in [task.id, unrelated] {
-        qm12_no_refusal(&qm12_task(&rt, &board, id), case);
-    }
-}
-
-#[tokio::test]
-async fn qm12_a34_backup_refused_too_keeps_the_origin_moved_wire_injected() {
-    use serde_json::json;
-    let tmp = tempfile::tempdir().unwrap();
-    let (rt, p) = qm12_project(tmp.path(), &[("fe2", true)]);
-    let (fe2, fe2b) = (qm12_named(&rt, &p, "fe2"), qm12_named(&rt, &p, "fe2-b"));
-    let task = rt.board.task_new_routed(&Caller::Person, &p, "Build", "Build it.", MemberRole::Worker, Tier::Standard);
-    let task = task.unwrap();
-    let t = cf_proto::board::task_label(task.id);
-    qm12_moved(&rt, &fe2, &fe2b, task.id);
-    // The backup's own attempt is refused too, with no reset stated: the engine says why the
-    // task stays, and the held fact is written with that why.
-    let why = rt.board.refusal_backup(&fe2b, task.id).unwrap().unwrap_err();
-    assert_eq!(why, cf_ledger::HeldWhy::AlreadyMoved);
-    let again = QM12_AT + 600_000;
-    rt.board
-        .ledger()
-        .refusal_record(&cf_ledger::Refusal {
-            member_id: fe2b.id,
-            task_id: Some(task.id),
-            kind: cf_ledger::RefusalKind::Usage,
-            heading: QM12_HEADING.to_owned(),
-            at_ms: again,
-            provider_reset_ms: None,
-            coverage: cf_ledger::RefusalCoverage::Held(why),
-            to_member_id: None,
-            told: false,
-            stage_id: None,
-        })
-        .unwrap();
-
-    let case = "backup refused too";
-    let board = qm12_board(&rt, &p);
-    let held = json!({"state": "held", "why": {"reason": "alreadyMoved"}});
-    // Primary and backup are one slot, and the task in it is held: both wait for it to be
-    // recovered, not for it to finish. The primary's committed move is retired from active
-    // member warnings (`m-6074`) while staying recorded in SQLite and keeping slot occupancy.
-    let after_held = json!({"kind": "afterHeld", "task": t});
-    qm12_no_limit(qm12_member(&board, "fe2"), case);
-    assert_eq!(rt.board.next_try(&fe2).unwrap(), cf_proto::NextTry::AfterHeld { task: t.clone() });
-    assert_eq!(
-        rt.board.ledger().refusal(fe2.id, Some(task.id)).unwrap().map(|f| (f.coverage, f.to_member_id)),
-        Some((cf_ledger::RefusalCoverage::Moved(Party::Board), Some(fe2b.id)))
-    );
-    let backup = qm12_limit(qm12_member(&board, "fe2-b"), case);
-    for (key, want) in [
-        ("kind", Some(json!("usage"))),
-        ("task", Some(json!(t))),
-        ("atMs", Some(json!(again))),
-        ("providerResetMs", None),
-        ("coverage", Some(held.clone())),
-        ("next", Some(after_held)),
-    ] {
-        qm12_eq(backup, key, want, case);
-    }
-    let shown = qm12_task(&rt, &board, task.id);
-    qm12_eq(&shown, "assignee", Some(json!("fe2-b")), case);
-    // Its assignee's own refusal first.
-    let refusal = qm12_refusal(&shown, case);
-    for (key, want) in [("member", json!("fe2-b")), ("atMs", json!(again)), ("coverage", held)] {
-        qm12_eq(refusal, key, Some(want), case);
-    }
-}
-
-#[tokio::test]
-async fn qm12_a34_held_and_blocked_keep_target_and_assignee_apart_wire_injected() {
-    use serde_json::json;
-    let tmp = tempfile::tempdir().unwrap();
-    let (rt, p) = qm12_project(tmp.path(), &[("w3", false), ("fe4", true)]);
-    let ledger = rt.board.ledger();
-    let (w3, fe4, fe4b) = (qm12_named(&rt, &p, "w3"), qm12_named(&rt, &p, "fe4"), qm12_named(&rt, &p, "fe4-b"));
-    let held = rt.board.task_new_given(&Caller::Person, &p, "Hold", "Held.", "w3").unwrap();
-    let blocked = rt.board.task_new_given(&Caller::Person, &p, "Block", "Blocked.", "fe4").unwrap();
-    let (h, b) = (cf_proto::board::task_label(held.id), cf_proto::board::task_label(blocked.id));
-    // No backup: the engine says why the task stays, and the held fact is written with it.
-    let why = rt.board.refusal_reserve(&w3).unwrap().unwrap_err();
-    assert_eq!(why, cf_ledger::HeldWhy::NoBackup);
-    ledger
-        .refusal_record(&cf_ledger::Refusal {
-            member_id: w3.id,
-            task_id: Some(held.id),
-            kind: cf_ledger::RefusalKind::Usage,
-            heading: QM12_HEADING.to_owned(),
-            at_ms: QM12_AT,
-            provider_reset_ms: Some(QM12_RESET),
-            coverage: cf_ledger::RefusalCoverage::Held(why),
-            to_member_id: None,
-            told: false,
-            stage_id: None,
-        })
-        .unwrap();
-    // A move staged to the backup whose stop is not confirmed: that outcome is injected.
-    let (_, stage) = qm12_stage(&rt, &fe4, &fe4b, blocked.id);
-    ledger.pending_handoff_finish(blocked.id, stage, cf_ledger::HandoffOutcome::Blocked, None, QM12_AT).unwrap();
-
-    let board = qm12_board(&rt, &p);
-    let case = "held";
-    let coverage = json!({"state": "held", "why": {"reason": "noBackup"}});
-    let limit = qm12_limit(qm12_member(&board, "w3"), case);
-    for (key, want) in [
-        ("kind", Some(json!("usage"))),
-        ("task", Some(json!(h))),
-        ("providerResetMs", Some(json!(QM12_RESET))),
-        ("coverage", Some(coverage.clone())),
-        ("next", Some(json!({"kind": "afterHeld", "task": h}))),
-    ] {
-        qm12_eq(limit, key, want, case);
-    }
-    let shown = qm12_task(&rt, &board, held.id);
-    qm12_eq(&shown, "assignee", Some(json!("w3")), case);
-    let refusal = qm12_refusal(&shown, case);
-    for (key, want) in [("member", json!("w3")), ("coverage", coverage)] {
-        qm12_eq(refusal, key, Some(want), case);
-    }
-
-    let case = "blocked stop";
-    // The target is the backup; the assignee is still the primary.
-    let coverage = json!({"state": "blocked", "to": "fe4-b"});
-    let limit = qm12_limit(qm12_member(&board, "fe4"), case);
-    for (key, want) in [
-        ("task", Some(json!(b))),
-        ("coverage", Some(coverage.clone())),
-        ("next", Some(json!({"kind": "afterHeld", "task": b}))),
-    ] {
-        qm12_eq(limit, key, want, case);
-    }
-    qm12_no_limit(qm12_member(&board, "fe4-b"), case);
-    let shown = qm12_task(&rt, &board, blocked.id);
-    qm12_eq(&shown, "assignee", Some(json!("fe4")), case);
-    let refusal = qm12_refusal(&shown, case);
-    for (key, want) in [("member", json!("fe4")), ("coverage", coverage)] {
-        qm12_eq(refusal, key, Some(want), case);
-    }
-}
-
-#[tokio::test]
-async fn qm12_a34_lead_swapped_and_live_rate_wire_injected() {
-    use serde_json::json;
-    let tmp = tempfile::tempdir().unwrap();
-    let (rt, p) = qm12_project(tmp.path(), &[("lead1", true), ("w5", false)]);
-    let (lead, lead_b, w5) = (qm12_named(&rt, &p, "lead1"), qm12_named(&rt, &p, "lead1-b"), qm12_named(&rt, &p, "w5"));
-    // The Lead's exchange is committed: its refused runs sit on its backup's row.
-    rt.board
-        .ledger()
-        .refusal_record(&cf_ledger::Refusal {
-            member_id: lead.id,
-            task_id: None,
-            kind: cf_ledger::RefusalKind::Usage,
-            heading: QM12_HEADING.to_owned(),
-            at_ms: QM12_AT,
-            provider_reset_ms: Some(QM12_RESET),
-            coverage: cf_ledger::RefusalCoverage::Swapped,
-            to_member_id: Some(lead_b.id),
-            told: false,
-            stage_id: None,
-        })
-        .unwrap();
-    // A worker's live rate error, as the host marks it on its task's terminal.
-    let key = routed_task_on(&rt, &p, &w5);
-    {
-        let mut slots = rt.slots();
-        let slot = slots.entry(key).or_default();
-        let telling = Telling::new(Way::Typed { enter_after_ms: 0 }, 0, 0);
-        slot.live = Some(dummy_live_pane("qm12-w5", "rg-qm12-w5", telling));
-        slot.rate_limited = true;
-    }
-
-    let board = qm12_board(&rt, &p);
-    let case = "lead swapped";
-    let limit = qm12_limit(qm12_member(&board, "lead1"), case);
-    // A standing seat's refusal names no task.
-    for (key, want) in [
-        ("kind", Some(json!("usage"))),
-        ("task", None),
-        ("coverage", Some(json!({"state": "swapped", "runsOn": "lead1-b"}))),
-    ] {
-        qm12_eq(limit, key, want, case);
-    }
-    qm12_no_limit(qm12_member(&board, "lead1-b"), case);
-
-    let case = "live rate";
-    let t = cf_proto::board::task_label(key.task.unwrap());
-    let limit = qm12_limit(qm12_member(&board, "w5"), case);
-    // A rate error has no coverage words.
-    for (key, want) in [("kind", Some(json!("rate"))), ("task", Some(json!(t))), ("coverage", None)] {
-        qm12_eq(limit, key, want, case);
-    }
-    qm12_no_refusal(&qm12_task(&rt, &board, key.task.unwrap()), case);
-}
-
-/// One task's move as a `use-backup` reply is expected to carry it (`QM-07`).
-fn qm07_move(
-    task: i64,
-    to: &str,
-    assignee: &str,
-    outcome: cf_proto::MoveOutcome,
-    why: Option<&str>,
-) -> cf_proto::MoveView {
-    cf_proto::MoveView {
-        task: cf_proto::board::task_label(task),
-        to: to.to_owned(),
-        assignee: assignee.to_owned(),
-        outcome,
-        why: why.map(str::to_owned),
-    }
-}
-
-/// The moves of a `use-backup` reply, and whom the reply is of.
-fn qm07_moves(reply: BoardReply, name: &str) -> Vec<cf_proto::MoveView> {
-    match reply {
-        BoardReply::MemberSwitched { member, moves, .. } => {
-            assert_eq!(member.name, name);
-            moves
+    let rt = make_runtime(tmp.path(), Arc::new(ManualClock::at(REFUSED_AT)));
+    let p = project_with_chief(&rt, tmp.path(), "p");
+    let lead = member_on(&rt, &p, "lead1", MemberRole::Lead, "mock", None);
+    let peer = member_on(&rt, &p, "peer", MemberRole::Lead, "mock", None);
+    let counsel = member_on(&rt, &p, "counsel", MemberRole::Counsel, "mock", None);
+    let worker = member_on(&rt, &p, "w5", MemberRole::Worker, "mock", None);
+    usage_on(rt.board.ledger(), PaneKey::own(lead.id));
+    let key = routed_task_on(&rt, &p, &worker);
+    let telling = Telling::new(Way::Typed { enter_after_ms: 0 }, 0, 0);
+    let live = dummy_live_pane("rate", "rg-rate", telling);
+    rt.slots().insert(key, TerminalSlot { live: Some(live), rate_limited: true, ..Default::default() });
+    let board = wire_board(&rt, &p);
+    let leader = wire_member(&board, "lead1");
+    assert_eq!(leader["availability"]["state"], "blocked");
+    let limit = wire_limit(leader, "lead");
+    assert_eq!(limit["kind"], "usage");
+    wire_eq(limit, "task", None, "lead");
+    wire_eq(limit, "coverage", None, "lead");
+    wire_no_limit(wire_member(&board, "peer"), "peer");
+    assert_eq!(wire_member(&board, "peer")["availability"]["state"], "available");
+    let rate = wire_member(&board, "w5");
+    assert_eq!(rate["availability"]["state"], "available");
+    let limit = wire_limit(rate, "rate");
+    assert_eq!(limit["kind"], "rate");
+    assert_eq!(limit["task"], cf_proto::board::task_label(key.task.unwrap()));
+    wire_eq(limit, "coverage", None, "rate");
+    wire_no_refusal(&wire_task(&rt, &board, key.task.unwrap()), "rate");
+    for caller in [peer, counsel] {
+        let view = serde_json::to_value(rt.view(&p, &Caller::Member(caller)).unwrap()).unwrap();
+        for name in ["lead1", "w5"] {
+            wire_no_limit(wire_member(&view, name), "agent");
         }
-        reply => panic!("{reply:?}"),
     }
 }
 
-/// `QM-07`, `QM-A19`: the person's `use-backup` replies with each task as the host left it: the
-/// backup it was asked to go to, and apart from it whoever the ledger says holds it once every
-/// move is made. Waiting for its terminal's turn, or not eligible, the worker still holds it;
-/// committed, its backup does, and a second task the now busy backup cannot take stays.
 #[tokio::test]
-async fn a_use_backup_reply_keeps_each_target_apart_from_the_assignee_read_back() {
-    use cf_proto::MoveOutcome::{AfterTurn, Moved, NotEligible};
+async fn a_busy_recipient_cannot_be_routed_a_second_held_task_or_consume_its_provenance() {
     let tmp = tempfile::tempdir().unwrap();
     let rt = make_runtime(tmp.path(), Arc::new(ManualClock::at(NOW)));
     let p = project_with_chief(&rt, tmp.path(), "p");
-    let pair = |name: &str| {
-        let worker = member_on(&rt, &p, name, MemberRole::Worker, "mock", None, None);
-        let backup = member_on(&rt, &p, &format!("{name}-b"), MemberRole::Worker, "mock", None, Some(worker.id));
-        (worker, backup)
-    };
-    let use_backup = |name: &str, now: bool| {
-        let call = BoardCall::MemberToBackup { name: name.to_owned(), now };
-        qm07_moves(rt.handle(None, Some("p"), None, None, call).unwrap(), name)
-    };
-    let held_by = |key: PaneKey| rt.board.ledger().task(key.task.unwrap()).unwrap().unwrap().assignee;
-    let id = |key: PaneKey| key.task.unwrap();
-
-    // Pending: its terminal is in a turn, so the move waits for its end.
-    let (w1, _) = pair("w1");
-    let waits = routed_task_on(&rt, &p, &w1);
-    let mut busy = dummy_live_pane("pane-w1", "grant-w1", Telling::new(Way::Typed { enter_after_ms: 250 }, 0, 0));
-    busy.set_command_running(true);
-    rt.slots().entry(waits).or_default().live = Some(busy);
-    // The run it waits for, under the grant issued for it: the request is bound to that run.
-    rt.board.ledger().run_grant_issue("grant-w1", w1.id, waits.task, 1, 1).unwrap();
-    assert_eq!(use_backup("w1", false), [qm07_move(id(waits), "w1-b", "w1", AfterTurn, None)]);
-    assert_eq!(held_by(waits), Some(w1.id));
-    assert!(rt.slots()[&waits].move_to_backup_at_rest.is_some());
-
-    // Not eligible: its backup has work of its own. Nothing moved.
-    let (w2, w2_b) = pair("w2");
-    let stays = routed_task_on(&rt, &p, &w2);
-    routed_task_on(&rt, &p, &w2_b);
-    assert_eq!(use_backup("w2", true), [qm07_move(id(stays), "w2-b", "w2", NotEligible, None)]);
-    assert_eq!(held_by(stays), Some(w2.id));
-
-    // Both in one reply: the first is committed and its backup holds it; the second's commit
-    // then finds that backup busy, and its worker holds it still (`A2-01`).
-    let (w3, w3_b) = pair("w3");
-    let [first, second] = [routed_task_on(&rt, &p, &w3), routed_task_on(&rt, &p, &w3)];
-    assert_eq!(
-        use_backup("w3", true),
-        [qm07_move(id(first), "w3-b", "w3-b", Moved, None), qm07_move(id(second), "w3-b", "w3", NotEligible, None),]
-    );
-    assert_eq!((held_by(first), held_by(second)), (Some(w3_b.id), Some(w3.id)));
+    let source = member_on(&rt, &p, "source", MemberRole::Worker, "mock", None);
+    let peer = member_on(&rt, &p, "peer", MemberRole::Worker, "mock", None);
+    let l = rt.board.ledger();
+    let [first, second] = [0, 1].map(|_| {
+        let key = routed_task_on(&rt, &p, &source);
+        block_on(l, key);
+        proven_stop(l, key);
+        key.task.unwrap()
+    });
+    let assign = |id| rt.handle(None, Some("p"), None, None, assign_worker(cf_proto::board::task_label(id)));
+    assign(first).unwrap();
+    assert!(matches!(assign(second), Err(BoardError::Refused(_))));
+    assert_eq!(l.task(first).unwrap().unwrap().assignee, Some(peer.id));
+    assert_eq!(l.task(second).unwrap().unwrap().assignee, Some(source.id));
+    assert_eq!(l.refusal_provenance_of_task(first).unwrap().len(), 1);
+    assert!(l.refusal_provenance_of_task(second).unwrap().is_empty());
+    assert_eq!(l.member_block(source.id).unwrap().unwrap().task_id, Some(second));
 }
 
-/// `QM-07`, `QM-A19`: the one projection each move's reply goes through. Its outcome is the
-/// host's own, its target the backup asked for, and its assignee read from the ledger, never
-/// taken from either: a blocked or stale move, and even one said to be moved, name the worker the
-/// ledger still has. The unconfirmed stop itself is injected end to end in
-/// `a_use_backup_whose_stop_is_not_confirmed_replies_blocked_with_the_worker_injected`.
-#[tokio::test]
-async fn each_moves_reply_reads_its_assignee_back_whatever_its_outcome() {
-    use cf_proto::MoveOutcome::{Blocked, Moved, NotEligible};
-    let tmp = tempfile::tempdir().unwrap();
-    let rt = make_runtime(tmp.path(), Arc::new(ManualClock::at(NOW)));
-    let p = project_with_chief(&rt, tmp.path(), "p");
-    let worker = member_on(&rt, &p, "w1", MemberRole::Worker, "mock", None, None);
-    let backup = member_on(&rt, &p, "w1-b", MemberRole::Worker, "mock", None, Some(worker.id));
-    let task = routed_task_on(&rt, &p, &worker).task.unwrap();
-    let reply = |outcome: FailoverOutcome| rt.move_reply(task, backup.id, outcome.as_move()).unwrap();
-    let why = Some("its terminal could not be confirmed stopped");
-    assert_eq!(reply(FailoverOutcome::Blocked), qm07_move(task, "w1-b", "w1", Blocked, why));
-    assert_eq!(reply(FailoverOutcome::NotEligible), qm07_move(task, "w1-b", "w1", NotEligible, None));
-    assert_eq!(reply(FailoverOutcome::Stale), qm07_move(task, "w1-b", "w1", NotEligible, None));
-    // Said to be moved while the ledger still has its worker: the assignee is the ledger's.
-    assert_eq!(reply(FailoverOutcome::Moved), qm07_move(task, "w1-b", "w1", Moved, None));
-    rt.board.ledger().task_set_assignee(task, Some(backup.id), NOW).unwrap();
-    assert_eq!(reply(FailoverOutcome::Moved), qm07_move(task, "w1-b", "w1-b", Moved, None));
-}
-
-/// `QM-A19`: after a confirmed stop the move is committed, and only then said to be: the target
-/// and the assignee read back are both the backup.
 #[cfg(unix)]
 #[tokio::test]
-async fn a_use_backup_after_a_confirmed_stop_replies_moved_to_the_backup_observed() {
-    let e = teardown::Ends::new(MemberRole::Worker);
-    let reserve = member_on(&e.rt, &e.project, "reserve", MemberRole::Worker, "stand", None, Some(e.seat)).id;
-    let pane = e.pane(e.key);
-    let moves = qm07_moves(e.call(BoardCall::MemberToBackup { name: "seat".to_owned(), now: true }).unwrap(), "seat");
-    pane.assert_ended();
-    assert!(e.launches().is_empty());
-    let task = e.key.task.unwrap();
-    assert_eq!(moves, [qm07_move(task, "reserve", "reserve", cf_proto::MoveOutcome::Moved, None)]);
-    let ledger = e.rt.board.ledger();
-    assert_eq!(ledger.task(task).unwrap().unwrap().assignee, Some(reserve));
-    assert!(ledger.pending_handoff_get(task).unwrap().is_none());
-}
-
-/// `QM-07`: a Lead's `use-backup` swaps its runs and moves no task, now or after its turn.
-#[cfg(unix)]
-#[tokio::test]
-async fn a_leads_use_backup_replies_with_no_moves_observed() {
-    for now in [false, true] {
-        let e = teardown::Ends::new(MemberRole::Lead);
-        member_on(&e.rt, &e.project, "reserve", MemberRole::Lead, "stand", Some("reserve-model"), Some(e.seat));
+async fn explicit_assignment_reports_the_actual_holder_after_a_confirmed_or_unconfirmed_stop() {
+    use cf_proto::board::{task_label, Coverage};
+    for confirmed in [true, false] {
+        let e = teardown::Ends::new(MemberRole::Worker);
+        let peer = member_on(&e.rt, &e.project, "peer", MemberRole::Worker, "stand", None);
+        let task = e.key.task.unwrap();
+        let unread = e.queue(e.key, "Pending.");
         let pane = e.pane(e.key);
-        let moves = qm07_moves(e.call(BoardCall::MemberToBackup { name: "seat".to_owned(), now }).unwrap(), "seat");
-        assert!(moves.is_empty(), "{now}: {moves:?}");
-        if now {
-            pane.assert_ended();
-            assert_eq!(e.member().model.as_deref(), Some("reserve-model"));
+        if !confirmed {
+            teardown::inject_unconfirmed(&e.rt, &pane.id, pane.run_gen);
+        }
+        recovery::fail_credit(&e, &pane);
+        pane.assert_ended();
+        let l = e.rt.board.ledger();
+        assert_eq!(l.stop_unproven(e.seat, Some(task)).unwrap(), !confirmed);
+        let BoardReply::Task { task: shown } = e.call(assign_to(task_label(task), "peer")).unwrap() else { panic!() };
+        e.passes();
+        let (holder, name, coverage) = if confirmed {
+            e.started(PaneKey { member: peer.id, task: Some(task) }).assert_runs();
+            (peer.id, "peer", Coverage::Moved { to: "peer".into(), by: Some("you".into()) })
         } else {
-            pane.assert_runs();
-            assert_eq!(e.member().model, None);
-            assert!(e.rt.board.ledger().switch_of(e.seat).unwrap().is_some());
-        }
+            assert!(l.open_tasks_of(peer.id).unwrap().is_empty());
+            assert!(l.unread_for_member(e.seat).unwrap().iter().any(|m| m.id == unread));
+            (e.seat, "seat", Coverage::Blocked { to: "peer".into() })
+        };
+        assert_eq!(l.task(task).unwrap().unwrap().assignee, Some(holder));
+        assert_eq!(shown.assignee.as_deref(), Some(name));
+        assert_eq!(shown.refusal.unwrap().coverage, coverage);
+        assert_eq!(e.launches().len(), usize::from(confirmed));
+        assert_eq!(l.refusal_provenance_of_task(task).unwrap().len(), usize::from(confirmed));
     }
 }
 
-/// `QM-05`, `QM-A19`: the injected counterpart of `..._moved_to_the_backup_observed`. The worker's
-/// child is ended and reaped for real, and that run's end alone is reported as not confirmed.
-/// Nothing is moved: the reply is blocked, with the backup asked for and the worker the ledger
-/// still has. Its task and its unread stay its own, and later delivery passes start and commit
-/// nothing.
-#[cfg(unix)]
-#[tokio::test]
-async fn a_use_backup_whose_stop_is_not_confirmed_replies_blocked_with_the_worker_injected() {
-    let e = teardown::Ends::new(MemberRole::Worker);
-    let reserve = member_on(&e.rt, &e.project, "reserve", MemberRole::Worker, "stand", None, Some(e.seat)).id;
-    let task = e.key.task.unwrap();
-    let unread = e.queue(e.key, "Pending.");
-    let pane = e.pane(e.key);
-    teardown::inject_unconfirmed(&e.rt, &pane.id, pane.run_gen);
-    let moves = qm07_moves(e.call(BoardCall::MemberToBackup { name: "seat".to_owned(), now: true }).unwrap(), "seat");
-    pane.assert_ended();
-    let taken = e.rt.unconfirmed_ends.lock().unwrap().is_empty();
-    let why = Some("its terminal could not be confirmed stopped");
-    let blocked = qm07_move(task, "reserve", "seat", cf_proto::MoveOutcome::Blocked, why);
-    assert_eq!(moves, [blocked], "injected end taken: {taken}");
-    let ledger = e.rt.board.ledger();
-    for passed in [false, true] {
-        if passed {
-            e.passes();
-        }
-        assert_eq!(ledger.task(task).unwrap().unwrap().assignee, Some(e.seat), "after passes: {passed}");
-        assert!(ledger.open_tasks_of(reserve).unwrap().is_empty(), "after passes: {passed}");
-        assert!(ledger.unread_for_member(e.seat).unwrap().iter().any(|m| m.id == unread), "after passes: {passed}");
-        assert!(e.launches().is_empty(), "after passes: {passed}");
-    }
-}
-
-// Firing a Lead over the host (`LFG-02`): refused while it, or its backup, holds work, with its
-// grants and terminals untouched; by the person alone; no handover for anyone; and once free, it
-// and its backup leave, their grants revoked and their terminals ended.
+// Only the person can remove a free Lead. Active assignments and delegated tasks
+// protect their own Lead. Every other member keeps its terminal and run grant.
 
 /// What an old app's `handover_to`, or `--handover`, is told, for every role.
 const NO_HANDOVER: &str = "handover on removal (--handover) is no longer supported: use Switch to change a Lead's \
                            model or harness, or Vacation to drain a Lead before firing it";
 
-/// A Chief, `lead1` with its backup `lead1-backup`, `lead2`, a worker `w1` (stopped, so that
+/// A Chief, three independent Leads, a worker `w1` (stopped, so that
 /// nothing given to it starts a terminal) and a Counsel: each at work in a terminal of its own,
 /// with its run grant `rg-<name>`.
 fn lead_fire_scene(tmp: &Path) -> (Arc<BoardRuntime>, cf_ledger::Project, Vec<cf_ledger::Member>) {
     let rt = make_runtime(tmp, Arc::new(ManualClock::at(NOW)));
     let p = project_of(&rt, tmp, "p");
-    let chief = member_on(&rt, &p, "chief", MemberRole::Chief, "mock", None, None);
-    let lead1 = member_on(&rt, &p, "lead1", MemberRole::Lead, "mock", None, None);
-    let backup = member_on(&rt, &p, "lead1-backup", MemberRole::Lead, "mock", None, Some(lead1.id));
-    let lead2 = member_on(&rt, &p, "lead2", MemberRole::Lead, "mock", None, None);
-    let w1 = member_on(&rt, &p, "w1", MemberRole::Worker, "mock", None, None);
-    let counsel = member_on(&rt, &p, "counsel", MemberRole::Counsel, "mock", None, None);
+    let chief = member_on(&rt, &p, "chief", MemberRole::Chief, "mock", None);
+    let lead1 = member_on(&rt, &p, "lead1", MemberRole::Lead, "mock", None);
+    let peer = member_on(&rt, &p, "peer", MemberRole::Lead, "mock", None);
+    let lead2 = member_on(&rt, &p, "lead2", MemberRole::Lead, "mock", None);
+    let w1 = member_on(&rt, &p, "w1", MemberRole::Worker, "mock", None);
+    let counsel = member_on(&rt, &p, "counsel", MemberRole::Counsel, "mock", None);
     rt.board.ledger().member_set_stopped(w1.id, true).unwrap();
-    let team = vec![chief, lead1, backup, lead2, w1, counsel];
+    let team = vec![chief, lead1, peer, lead2, w1, counsel];
     for member in &team {
         read_once(&rt, &p, member, &format!("rg-{}", member.name));
     }
@@ -3183,11 +2930,11 @@ fn fire_refused_over_host(
 }
 
 #[tokio::test]
-async fn a_busy_lead_or_its_busy_backup_is_refused_over_the_host_with_every_grant_and_terminal_kept() {
+async fn a_busy_lead_is_protected_until_its_own_work_and_delegations_move() {
     use cf_proto::board::task_label;
     let tmp = tempfile::tempdir().unwrap();
     let (rt, p, team) = lead_fire_scene(tmp.path());
-    let (chief, lead1, backup) = (Caller::Member(team[0].clone()), Caller::Member(team[1].clone()), &team[2]);
+    let (chief, lead1, peer) = (Caller::Member(team[0].clone()), Caller::Member(team[1].clone()), &team[2]);
     let refused = |name: &str| match fire_refused_over_host(&rt, &p, &team, None, fire_call(name, None)) {
         BoardError::Refused(why) => why,
         other => panic!("{name}: {other}"),
@@ -3204,47 +2951,44 @@ async fn a_busy_lead_or_its_busy_backup_is_refused_over_the_host_with_every_gran
     assert_eq!(rt.board.ledger().task(feature.id).unwrap().unwrap().state, cf_proto::TaskState::Working);
     assert_eq!(refused("lead1"), holds("lead1", feature.id));
 
-    // Its backup took the feature over, and a task given under it: firing the lead, or the
-    // backup alone, is refused, naming the backup.
+    // The feature and its delegated task now belong to another independent Lead.
     let task = rt.board.task_new_given(&lead1, &p, "A: the file", "Write it.", "w1").unwrap();
     let ledger = rt.board.ledger();
-    ledger.task_set_assignee(feature.id, Some(backup.id), NOW).unwrap();
-    ledger.task_set_given_by(task.id, Some(backup.id)).unwrap();
-    for name in ["lead1", "lead1-backup"] {
-        assert_eq!(refused(name), holds("lead1-backup", feature.id));
-    }
+    ledger.task_set_assignee(feature.id, Some(peer.id), NOW).unwrap();
+    ledger.task_set_given_by(task.id, Some(peer.id)).unwrap();
+    assert_eq!(refused("peer"), holds("peer", feature.id));
     ledger.task_set_state(feature.id, cf_proto::TaskState::Finished, NOW).unwrap();
     let owns = format!(
-        "lead1-backup owns {} still: a Lead is fired once its delegated tasks are finished or cancelled",
+        "peer owns {} still: a Lead is fired once its delegated tasks are finished or cancelled",
         task_label(task.id)
     );
-    for name in ["lead1", "lead1-backup"] {
-        assert_eq!(refused(name), owns);
-    }
+    assert_eq!(refused("peer"), owns);
+    // The former owner is now free, even while the recipient still owns delegated work.
+    rt.handle(None, Some("p"), None, None, fire_call("lead1", None)).unwrap();
+    assert!(!at_work(&rt, &team[1]));
+    assert!(at_work(&rt, &team[2]));
+    assert_eq!(ledger.task(task.id).unwrap().unwrap().given_by, Some(team[2].id));
 }
 
 #[tokio::test]
-async fn a_free_lead_is_fired_over_the_host_with_its_backup_their_grants_revoked_and_terminals_ended() {
+async fn firing_a_free_lead_revokes_only_its_grant_and_ends_only_its_terminal() {
     let tmp = tempfile::tempdir().unwrap();
     let (rt, _, team) = lead_fire_scene(tmp.path());
-    let (lead1, backup) = (&team[1], &team[2]);
+    let gone = &team[1];
     let reply = rt.handle(None, Some("p"), None, None, fire_call("lead1", None)).unwrap();
     assert_eq!(
         reply,
         BoardReply::MemberRemoved {
             name: "lead1".to_owned(),
-            backup: Some("lead1-backup".to_owned()),
             handed_over_to: None,
             handed_over_tasks: 0,
             handed_over_messages: 0,
         }
     );
-    for gone in [lead1, backup] {
-        assert!(rt.board.ledger().member(gone.id).unwrap().unwrap().left, "{}", gone.name);
-        assert!(!at_work(&rt, gone), "{}", gone.name);
-        assert!(!rt.slots().contains_key(&PaneKey::own(gone.id)), "{}", gone.name);
-    }
-    for stays in team.iter().filter(|member| ![lead1.id, backup.id].contains(&member.id)) {
+    assert!(rt.board.ledger().member(gone.id).unwrap().unwrap().left, "{}", gone.name);
+    assert!(!at_work(&rt, gone), "{}", gone.name);
+    assert!(!rt.slots().contains_key(&PaneKey::own(gone.id)), "{}", gone.name);
+    for stays in team.iter().filter(|member| member.id != gone.id) {
         assert!(at_work(&rt, stays), "{}", stays.name);
     }
 }
@@ -3257,9 +3001,9 @@ async fn a_leads_own_task_racing_its_fire_over_the_host_either_blocks_the_fire_o
     let new_task = || BoardCall::TaskNew {
         title: "Loose".to_owned(),
         brief: "Do.".to_owned(),
-        assignee: Some("w1".to_owned()),
-        tier: None,
-        role: None,
+        assignee: None,
+        tier: Some(Tier::Standard),
+        role: Some(MemberRole::Worker),
         needs: None,
         after: None,
         for_feature: None,
@@ -3301,7 +3045,7 @@ async fn only_the_person_fires_over_the_host_and_a_handover_is_refused_alike_for
         }
     }
     // The person naming a handover is refused alike, whoever is fired, with the same words.
-    for name in ["lead1", "lead1-backup", "lead2", "w1", "counsel", "chief"] {
+    for name in ["lead1", "peer", "lead2", "w1", "counsel", "chief"] {
         for heir in ["lead2", "chief"] {
             let refusal = fire_refused_over_host(&rt, &p, &team, None, fire_call(name, Some(heir)));
             let BoardError::Refused(why) = refusal else { panic!("{name} → {heir}: {refusal}") };
@@ -3358,8 +3102,8 @@ async fn end_what_is_held_no_more_handles_eight_slots_reassignment_recheck_and_s
     let tmp = tempfile::tempdir().unwrap();
     let (rt, db) = file_runtime(tmp.path());
     let p = project_with_chief(&rt, tmp.path(), "p");
-    let w1 = member_on(&rt, &p, "w1", MemberRole::Worker, "mock", None, None);
-    let w2 = member_on(&rt, &p, "w2", MemberRole::Worker, "mock", None, None);
+    let w1 = member_on(&rt, &p, "w1", MemberRole::Worker, "mock", None);
+    let w2 = member_on(&rt, &p, "w2", MemberRole::Worker, "mock", None);
     let ledger = rt.board.ledger();
 
     let insert_live = |key: PaneKey, tag: &str| {
@@ -3434,43 +3178,23 @@ async fn end_what_is_held_no_more_handles_eight_slots_reassignment_recheck_and_s
 }
 
 /// `T-1907` / `T-1903`: `member_view` builds each terminal queue once and reuses both count and
-/// next-unread head across empty standing seats, Lead backups, withheld/stale exclusions, and
+/// next-unread head across empty standing seats, peer Leads, withheld/stale exclusions, and
 /// multi-task worker partitions.
 #[tokio::test]
-async fn member_view_reuses_queue_across_empty_standing_lead_backup_and_partitioned_worker() {
+async fn member_view_reuses_queue_across_empty_standing_peer_and_partitioned_worker() {
     let tmp = tempfile::tempdir().unwrap();
     let rt = make_runtime(tmp.path(), Arc::new(ManualClock::at(10_000)));
     let p = project_of(&rt, tmp.path(), "p");
-    let chief = member_on(&rt, &p, "chief", MemberRole::Chief, "mock", None, None);
-    let lead = member_on(&rt, &p, "lead1", MemberRole::Lead, "mock", None, None);
-    let lead_backup = rt
-        .board
-        .ledger()
-        .member_add(
-            &cf_ledger::NewMember {
-                project_id: p.id,
-                name: "lead1-backup",
-                role: MemberRole::Lead,
-                tier: None,
-                harness: "mock",
-                model: None,
-                effort: None,
-                model_name: None,
-                args: &[],
-                pass: "pass-l1b",
-                roles: &[MemberRole::Lead],
-                backup_of: Some(lead.id),
-            },
-            10_000,
-        )
-        .unwrap();
-    let w1 = member_on(&rt, &p, "w1", MemberRole::Worker, "mock", None, None);
+    let chief = member_on(&rt, &p, "chief", MemberRole::Chief, "mock", None);
+    let lead = member_on(&rt, &p, "lead1", MemberRole::Lead, "mock", None);
+    let peer = member_on(&rt, &p, "peer", MemberRole::Lead, "mock", None);
+    let w1 = member_on(&rt, &p, "w1", MemberRole::Worker, "mock", None);
     let ledger = rt.board.ledger();
 
-    // Empty standing seats and Lead backup (empty `keys_of`) report unread == 0.
+    // Empty standing seats and a peer Lead report unread == 0.
     assert_eq!(rt.member_view(&chief, Viewer::Person).unwrap().unread, 0);
     assert_eq!(rt.member_view(&lead, Viewer::Person).unwrap().unread, 0);
-    assert_eq!(rt.member_view(&lead_backup, Viewer::Person).unwrap().unread, 0);
+    assert_eq!(rt.member_view(&peer, Viewer::Person).unwrap().unread, 0);
 
     // Closed task with stale unread message + 2 open tasks with partitioned messages + withheld draft.
     let closed = routed_task_on(&rt, &p, &w1);

@@ -237,99 +237,62 @@ pub fn lead_silent_escalation_body(lead: &str, features: &[String]) -> String {
     )
 }
 
-/// Shared opening of the board's own quota notices, for in-place updates.
+/// The opening of a Lead's attention alert for its own usage or credit block.
 const LEAD_HOLD: &str = "Lead on hold: ";
 
-/// Only used for board-authored notes scoped to this seat and interruption.
-/// Keep the previous release's wording updatable across an upgrade.
-pub(crate) fn is_lead_hold_note(body: &str) -> bool {
-    body.starts_with(LEAD_HOLD)
-        || (body.starts_with("Coordinator needs attention: @")
-            && body.contains("cannot continue now. It may be available again at any time:"))
-        || (body.starts_with("Coordinator needs attention: Lead ") && body.contains(" cannot continue ("))
-}
-
-pub(crate) fn lead_blocked_action(name: &str, owner: bool) -> String {
-    let next = if owner {
-        "Use Try again after recovery or change the harness or model."
-    } else {
-        "Send one message after recovery to retry the current route, or ask the user to change the harness or model."
-    };
-    format!("Blocked: @{name} could not continue on either route. {next}")
-}
-
-/// Durable attention alert when a standing seat is blocked and cannot go on by itself: an auth
-/// prompt, a provider's quota, credit or rate refusal, or a hold no backup took (`ARCH-21`).
+/// Durable attention alert when a standing seat cannot go on by itself (`ARCH-21`): its harness
+/// waits to be signed in, or its provider refused it. A usage or credit refusal blocks it until
+/// an attempt the person allows succeeds (`QM-02`, `QM-13`): no message retries it.
 ///
-/// Worded per `reader` through [`Reader::reads_diagnostics`]: non-diagnostic readers (the Chief
-/// reading about a Lead) never receive provider names, quota/credit headings, reset times,
-/// cooldown durations, or raw harness quotes (`m-4431`, `T-1393 §4.2`).
+/// Worded per `reader`: only the person receives provider names, quota/credit headings, reset
+/// times, cooldown durations, or raw harness quotes (`m-4431`, `QM-15`).
 pub fn coordinator_attention_body(
     role: MemberRole,
     name: &str,
     cause: &crate::board::Cause<'_>,
-    has_backup: bool,
     reader: Reader<'_>,
 ) -> String {
     use crate::board::Cause;
     let who = role_subject(role, name);
-    let prefix = if role == MemberRole::Lead
-        && matches!(
-            cause,
-            Cause::ProviderRefusal { kind: crate::board::RefusalCause::Usage | crate::board::RefusalCause::Credit, .. }
-        ) {
-        LEAD_HOLD
-    } else {
-        "Coordinator needs attention: "
-    };
+    let blocks = matches!(cause, Cause::ProviderRefusal { kind, .. } if kind.blocks());
+    let prefix = if role == MemberRole::Lead && blocks { LEAD_HOLD } else { "Coordinator needs attention: " };
     if reader.reads_diagnostics() {
         let (detail, said) = cause_diagnostic(cause);
         let head = format!("{prefix}{who} cannot continue ({detail}).");
-        let tail = format!(
-            "Inspect its terminal with: cf4 screen {name}, or switch its harness/model with: \
-             cf4 team switch {name} --harness <harness> --model <model>."
-        );
+        let switch = format!("cf4 team switch {name} --harness <harness> --model <model>");
+        let tail = if blocks {
+            format!(
+                "It stays blocked, and nothing retries it by itself, until an attempt you allow succeeds: Try again \
+                 or schedule a retry on the Board (cf4 team retry {name} or cf4 team retry-schedule {name}, with the \
+                 key cf4 board shows), or switch its harness/model with: {switch}."
+            )
+        } else {
+            format!("Inspect its terminal with: cf4 screen {name}, or switch its harness/model with: {switch}.")
+        };
         return attention_body(&head, said.as_deref(), &tail);
     }
     match cause {
         // Fixed board reason: only the user can sign in (`T-1393 §4.2`).
-        Cause::SignIn => {
-            let head =
-                format!("Coordinator needs attention: {who} cannot continue (harness is waiting to be signed in).");
-            let tail = if has_backup {
-                format!(
-                    "Switch @{name} to its backup now, or ask the user to inspect its terminal or switch its \
-                     harness or model."
-                )
-            } else {
-                format!("Ask the user to inspect @{name}'s terminal or switch its harness or model.")
-            };
-            format!("{head} {tail}")
-        }
-        // Usage, credit, or rate refusal on a Lead: a new message retries it once (`T-1393 §4.2`).
-        Cause::ProviderRefusal { kind, .. } if kind.retries_standing_seat() => {
-            let middle = if has_backup {
-                format!("You can also switch @{name} to its backup now.")
-            } else {
-                "Otherwise tell the user what you need.".to_owned()
-            };
-            format!(
-                "{prefix}@{name} cannot continue now. It may be available again at any time: \
-                 a new message to @{name} tries it again once. {middle} Keep assigning work by role and tier as usual."
-            )
-        }
+        Cause::SignIn => format!(
+            "Coordinator needs attention: {who} cannot continue (harness is waiting to be signed in). Ask the user to \
+             inspect @{name}'s terminal or switch its harness or model."
+        ),
+        Cause::ProviderRefusal { kind, .. } if kind.blocks() => format!(
+            "{prefix}@{name} is blocked and cannot continue. A message does not retry it: only the user can try it \
+             again or switch its harness or model, and its work stays with it until then. Keep assigning work by \
+             role and tier as usual."
+        ),
+        // A temporary rate limit: a new message tries it again once (`T-1393 §4.2`).
+        Cause::ProviderRefusal { kind: crate::board::RefusalCause::Rate, .. } => format!(
+            "Coordinator needs attention: @{name} cannot continue now. It may be available again at any time: a new \
+             message to @{name} tries it again once. Otherwise tell the user what you need. Keep assigning work by \
+             role and tier as usual."
+        ),
         // Any other cause (e.g. model unavailable): no cause, no quote, no retry sentence (`T-1393 §4.2`).
-        _ => {
-            let tail = if has_backup {
-                format!(
-                    "Switch @{name} to its backup now, or ask the user to inspect its terminal or switch its \
-                     harness or model."
-                )
-            } else {
-                format!("Ask the user to inspect @{name}'s terminal or switch its harness or model.")
-            };
-            format!("Coordinator needs attention: @{name} cannot continue now. {tail}")
-        }
+        _ => format!(
+            "Coordinator needs attention: @{name} cannot continue now. Ask the user to inspect its terminal or switch \
+             its harness or model."
+        ),
     }
 }
 
@@ -341,7 +304,6 @@ pub fn coordinator_turn_failed_body(
     role: MemberRole,
     name: &str,
     cause: &crate::board::Cause<'_>,
-    has_backup: bool,
     reader: Reader<'_>,
 ) -> String {
     let who = role_subject(role, name);
@@ -354,14 +316,9 @@ pub fn coordinator_turn_failed_body(
         );
         return attention_body(&head, said.as_deref(), &tail);
     }
-    let persists = if has_backup {
-        format!("switch @{name} to its backup, or ask the user to switch its harness or model")
-    } else {
-        "ask the user to switch its harness or model".to_owned()
-    };
     let tail = format!(
         "Write to @{name} on the board to have it continue or retry, or ask the user to inspect its \
-         terminal. If the error persists, {persists}."
+         terminal. If the error persists, ask the user to switch its harness or model."
     );
     format!("{head} {tail}")
 }
@@ -545,7 +502,8 @@ pub fn member_child_blocked_body(
     }
 }
 
-/// Answer forwarded to a backup worker when a question was answered after failover.
+/// Answer forwarded to the member a held task moved to, when a question an earlier holder asked on
+/// it was answered after the move.
 pub fn moved_question_answer(question: &str, asker: &str, task: &str, asked: &str, answer: &str) -> String {
     format!("The answer to {question}, which @{asker} asked on {task} before it moved to you (\"{asked}\"): {answer}")
 }
@@ -651,15 +609,10 @@ impl Reader<'_> {
         self == Reader::Person
     }
 
-    /// Whether this notice reader may receive provider/harness diagnostics
-    /// ([`crate::board::reads_diagnostics`]).
+    /// Whether this notice reader may receive provider/harness diagnostics: the person alone
+    /// (`QM-15`).
     pub fn reads_diagnostics(self) -> bool {
-        let role = match self {
-            Reader::Person => None,
-            Reader::Chief => Some(MemberRole::Chief),
-            Reader::Lead { .. } => Some(MemberRole::Lead),
-        };
-        crate::board::reads_diagnostics(role)
+        self.is_person()
     }
 
     /// Channel-neutral way for an agent reader to get what only the user can do.
@@ -685,49 +638,13 @@ fn capitalize(s: &str) -> String {
     }
 }
 
-/// Shared coordinator routing reminder `[R]` (`T-1393 §4.2`, `m-6074`).
-fn routing_reminder(worker: &str, task: &str) -> String {
+/// Shared coordinator routing reminder `[R]` (`T-1393 §4.2`, `TEAM-5`): new work goes to another
+/// available member, and work bound to this one waits for it.
+fn routing_reminder(worker: &str) -> String {
     format!(
-        "Keep assigning work by role and tier as usual. Work given to @{worker} by name waits while {task} is held."
+        "Keep assigning work by role and tier as usual: other available members take it, and work bound to \
+         @{worker} waits for it."
     )
-}
-
-/// Non-diagnostic backup clause `[B]` from a ledger [`cf_ledger::HeldWhy`] (`T-1393 §4.2`).
-pub fn held_backup_clause_ledger(why: cf_ledger::HeldWhy) -> String {
-    match why {
-        cf_ledger::HeldWhy::NoBackup => "it has no backup".to_owned(),
-        cf_ledger::HeldWhy::BackupLeft => "its backup left the team".to_owned(),
-        cf_ledger::HeldWhy::BackupStopped => "its backup is stopped".to_owned(),
-        cf_ledger::HeldWhy::BackupBusy(other) => {
-            format!("its backup is busy with {}", cf_proto::board::task_label(other))
-        }
-        cf_ledger::HeldWhy::BackupHeld(_) => "its backup cannot take it now".to_owned(),
-        cf_ledger::HeldWhy::AlreadyMoved | cf_ledger::HeldWhy::AlreadySwapped => {
-            "it already moved to a backup once".to_owned()
-        }
-        cf_ledger::HeldWhy::MoveNotCommitted => "its move was interrupted".to_owned(),
-    }
-}
-
-/// Full diagnostic backup reason sentence for `Party::Person`.
-fn person_held_backup_sentence(why: cf_ledger::HeldWhy) -> String {
-    match why {
-        cf_ledger::HeldWhy::NoBackup => "There is no backup.".to_owned(),
-        cf_ledger::HeldWhy::BackupLeft => "The backup left the team.".to_owned(),
-        cf_ledger::HeldWhy::BackupStopped => "The backup is stopped.".to_owned(),
-        cf_ledger::HeldWhy::BackupBusy(other) => {
-            format!("The backup is busy with {}.", cf_proto::board::task_label(other))
-        }
-        cf_ledger::HeldWhy::BackupHeld(hold) => match hold {
-            cf_ledger::BackupHold::Model => "The backup's model is unavailable.",
-            cf_ledger::BackupHold::Errors => "The backup is on hold after repeated harness errors.",
-            cf_ledger::BackupHold::Other => "The backup has an unrecognised hold.",
-        }
-        .to_owned(),
-        cf_ledger::HeldWhy::AlreadyMoved => "This task has already moved to its backup.".to_owned(),
-        cf_ledger::HeldWhy::AlreadySwapped => "This seat has already swapped with its backup.".to_owned(),
-        cf_ledger::HeldWhy::MoveNotCommitted => "Its move to the backup was not completed.".to_owned(),
-    }
 }
 
 /// Extracts `(detail, optional_quoted_text)` from a typed [`crate::board::Cause`] for diagnostic
@@ -735,13 +652,9 @@ fn person_held_backup_sentence(why: cf_ledger::HeldWhy) -> String {
 fn cause_diagnostic(cause: &crate::board::Cause<'_>) -> (String, Option<String>) {
     use crate::board::Cause;
     match *cause {
-        Cause::ProviderRefusal { detail, said, backup_why, .. } => {
-            let head = match backup_why.filter(|s| !s.is_empty()) {
-                Some(backup) => format!("{detail}, {backup}"),
-                None => detail.to_owned(),
-            };
+        Cause::ProviderRefusal { detail, said, .. } => {
             let quoted = said.map(str::trim).filter(|s| !s.is_empty() && *s != detail).map(str::to_owned);
-            (head, quoted)
+            (detail.to_owned(), quoted)
         }
         Cause::HarnessError { said, rested_note } => {
             let combined = match (
@@ -761,101 +674,43 @@ fn cause_diagnostic(cause: &crate::board::Cause<'_>) -> (String, Option<String>)
     }
 }
 
-/// Note body when a task is held after a provider refusal (`T-1393 §4.2` rows 1–2).
+/// Note body when a task is held by its member's usage or credit block (`QM-03`): the task, its
+/// progress and its instructions stay with the member, and nothing moves or retries it by itself.
+/// `not_moved_to`: a reassignment to that member was asked for and not made.
 pub fn task_held_body(
     task: &str,
     worker: &str,
-    why: cf_ledger::HeldWhy,
-    interrupted_to: Option<&str>,
+    not_moved_to: Option<&str>,
     cause: &crate::board::Cause<'_>,
     reader: Reader<'_>,
 ) -> String {
+    let not_moved = not_moved_to.map(|to| format!(" Its move to @{to} was not made.")).unwrap_or_default();
     if reader.reads_diagnostics() {
         let (detail, said) = cause_diagnostic(cause);
-        let reason = person_held_backup_sentence(why);
-        let head = format!("@{worker} holds {task} because its provider refused the turn ({detail}). {reason}");
+        let head = format!("@{worker} holds {task}: its provider refused the turn ({detail}).{not_moved}");
         let tail = format!(
-            "New tasks for this slot wait while {task} is held. Give {task} to another member with: cf4 task assign \
-             {task} <member>, or resume it on @{worker} with: cf4 team start {worker} (or write to it once it can \
-             run). Nothing will retry it on its own."
+            "@{worker} is blocked, and nothing retries {task} by itself, until an attempt you allow succeeds; a \
+             message does not retry it. Try again or schedule a retry on the Board (cf4 team retry {worker}, with \
+             the key cf4 board shows), switch its harness or model, or give {task} to another member with: cf4 \
+             task assign {task} [<name>]."
         );
         return match said {
             Some(said) => format!("{head}\nWhat its harness said (not a report):\n{}\n{tail}", quoted(&said)),
             None => format!("{head} {tail}"),
         };
     }
-    let r = routing_reminder(worker, task);
-    if why == cf_ledger::HeldWhy::MoveNotCommitted {
-        let target = interrupted_to.map(|to| format!(" to @{to}")).unwrap_or_default();
-        let ask_user = match reader {
-            Reader::Lead { chief } => {
-                let chief = chief.map_or_else(|| "the Chief".to_owned(), |name| format!("@{name}"));
-                format!("report it to {chief}")
-            }
-            Reader::Person | Reader::Chief => "tell the user".to_owned(),
-        };
-        return format!(
-            "{task} is on hold with @{worker}: its move{target} was interrupted. A note does not retry it. \
-             Reassign {task} to another worker, or {ask_user}: only the user can start it again on @{worker}. {r}"
-        );
-    }
-    let b = held_backup_clause_ledger(why);
-    format!(
-        "{task} is on hold with @{worker}: it could not run there, and {b}. @{worker} may recover at \
-         any time, and nothing retries {task} by itself. A new note from you to @{worker} about {task}, or your \
-         answer to a question @{worker} asked on it, tries it again once; the reply says whether it was taken. \
-         You can also reassign {task} to another worker, or cancel it. {r}"
-    )
-}
-
-/// Technical diagnostic note to `Party::Person` when an automatic Lead backup exchange could not
-/// proceed because the outgoing terminal's stop was not confirmed (`m-4431`).
-pub fn blocked_exchange_body(member: &str, cause: Option<&crate::board::Cause<'_>>) -> String {
-    let Some(cause) = cause else {
-        return format!(
-            "@{member} has not switched to its backup because its terminal did not confirm its stop. \
-             Stop the member again before starting it."
-        );
+    let ask = match reader {
+        Reader::Lead { chief } => {
+            let chief = chief.map_or_else(|| "the Chief".to_owned(), |name| format!("@{name}"));
+            format!("report it to {chief}")
+        }
+        Reader::Person | Reader::Chief => "tell the user".to_owned(),
     };
-    let (detail, said) = cause_diagnostic(cause);
-    let head =
-        format!("@{member} has not switched to its backup ({detail}) because its terminal did not confirm its stop.");
-    let tail = "Stop the member again before starting it.";
-    match said {
-        Some(said) => format!("{head}\nWhat its harness said (not a report):\n{}\n{tail}", quoted(&said)),
-        None => format!("{head} {tail}"),
-    }
-}
-
-/// Note body when moving a task to its backup was blocked because its stop was not confirmed
-/// (`T-1393 §4.2` row 3).
-pub fn failover_blocked_body(
-    task: &str,
-    holder: &str,
-    backup: &str,
-    cause: &crate::board::Cause<'_>,
-    reader: Reader<'_>,
-) -> String {
-    if reader.reads_diagnostics() {
-        let (detail, said) = cause_diagnostic(cause);
-        let head = format!(
-            "{task} was NOT moved to backup @{backup} ({detail}) because @{holder}'s previous terminal could not \
-             be confirmed stopped."
-        );
-        let tail = format!(
-            "Stop its remaining processes before handing {task} over so two agents do not write in the project \
-             folder at once."
-        );
-        return match said {
-            Some(said) => format!("{head}\nWhat its harness said (not a report):\n{}\n{tail}", quoted(&said)),
-            None => format!("{head} {tail}"),
-        };
-    }
-    let escalate = capitalize(&reader.escalate(Some(task)));
-    let r = routing_reminder(holder, task);
     format!(
-        "{task} was not moved to @{backup}: @{holder}'s terminal did not confirm its stop. Nothing can run {task} \
-         until the user stops @{holder} and the board confirms it. A note does not retry it. {escalate}. {r}"
+        "{task} is on hold with @{worker}: @{worker} cannot run now and is blocked until the user allows an attempt \
+         that succeeds.{not_moved} A note does not retry it. Reassign {task} by role and tier, keeping its progress, \
+         notes and questions, cancel it, or {ask} if it is needed sooner. {}",
+        routing_reminder(worker)
     )
 }
 
@@ -891,42 +746,11 @@ pub fn reassignment_blocked_body(
         );
     }
     let escalate = capitalize(&reader.escalate(Some(task)));
-    let r = routing_reminder(holder, task);
+    let r = routing_reminder(holder);
     format!(
         "{task} was not reassigned to @{target}: @{holder}'s terminal did not confirm its stop. Nothing can run \
          {task} until the user stops @{holder} and the board confirms it. A note does not retry it. {escalate}. {r}"
     )
-}
-
-/// Note body when a task moved to a backup (`T-1393 §4.2` row 4).
-pub fn moved_to_backup_body(
-    task: &str,
-    holder: &str,
-    backup: &str,
-    cause: &crate::board::Cause<'_>,
-    manual: bool,
-    reader: Reader<'_>,
-) -> String {
-    if reader.reads_diagnostics() {
-        let why = cause.stored_reason();
-        return if manual {
-            format!("{task} is moved to @{backup}, {holder}'s backup ({why}). It finishes there.")
-        } else {
-            format!(
-                "{task} is moved to @{backup}, {holder}'s backup: {holder} could not run it ({why}). It finishes there."
-            )
-        };
-    }
-    format!("{task} is moved to @{backup}, @{holder}'s backup. It finishes there.")
-}
-
-/// Lead handover cause line for automatic failover (`T-1393 §4.2` row 11).
-pub fn handover_failed_cause(cause: &crate::board::Cause<'_>, reads_diagnostics: bool) -> String {
-    if reads_diagnostics {
-        format!("automatically failed over to its backup ({})", cause.stored_reason())
-    } else {
-        "automatically moved to its backup".to_owned()
-    }
 }
 
 /// Context describing whose trouble a notice is about and who reads it.
@@ -1063,9 +887,13 @@ pub(crate) fn trouble_body_with_hold(
             if reader.reads_diagnostics() {
                 let (detail, said) = cause_diagnostic(cause);
                 let (look, reported) = (look_at(worker, role, task, with), reported(with));
-                let tail = format!(
-                    "{task} is still open: {reported}. {look} Once resolved, send a message to resume: {say_cmd}."
-                );
+                let next = match cause {
+                    crate::board::Cause::ProviderRefusal { kind, .. } if kind.blocks() => {
+                        "A message does not retry it: try it again from the Board.".to_owned()
+                    }
+                    _ => format!("Once resolved, send a message to resume: {say_cmd}."),
+                };
+                let tail = format!("{task} is still open: {reported}. {look} {next}");
                 return match said {
                     Some(said) => format!(
                         "{subj}'s provider refused its turn while holding {task}: {detail}.\n\

@@ -136,7 +136,7 @@ impl Board {
     }
 
     /// A member's work tier, changed by the person: what it is given from now. Each of its roles
-    /// at the new tier must be a slot nobody else holds. A task waiting for a slot it takes goes
+    /// at the new tier must have capacity. A task waiting for a slot it takes goes
     /// to it at once; one waiting for a slot it leaves waits there for a member added to it, or
     /// goes to the nearest held one.
     pub fn member_tier(
@@ -158,9 +158,6 @@ impl Board {
                     member.role.name(),
                     MemberRole::taking_words()
                 ));
-            }
-            if member.backup_of.is_some() {
-                return refused(format!("{name} is a backup: its tier is its member's"));
             }
             // Allow no-op tier saves on grandfathered over-cap slots; block increases into full slots.
             if member.tier.unwrap_or_default() != tier {
@@ -257,7 +254,6 @@ impl Board {
             pass,
             tier,
             roles: &roles,
-            backup_of: None,
         };
         self.ledger.atomic(|| {
             if self.ledger.member_by_name(project.id, name)?.is_some() {
@@ -271,7 +267,7 @@ impl Board {
         })
     }
 
-    /// Refuses reusing a departed Counsel's name for any non-Counsel primary or backup seat.
+    /// Refuses reusing a departed Counsel's name for any non-Counsel seat.
     /// `Ledger::member_add` revives a departed member row by `(project_id, name)` and rewrites its
     /// `role`, which would expose that former Counsel's private messages to sibling Counsels.
     fn forbid_former_counsel_reuse(&self, project_id: i64, name: &str, new_role: MemberRole) -> Result<(), BoardError> {
@@ -292,9 +288,7 @@ impl Board {
         Ok(())
     }
 
-    /// The members that hold `role` at `tier` (the image designer's slot at any), the earliest
-    /// added first: one by the slot rule; more only from a store of before it. A backup, and a
-    /// member that left, hold none.
+    /// Members holding the effective role and tier in stable creation order.
     pub(super) fn holders(
         &self,
         project_id: i64,
@@ -324,94 +318,7 @@ impl Board {
         Ok(())
     }
 
-    /// A backup for a member that takes tasks: a member of its own, on any harness and model,
-    /// that holds no slot and takes the member's tasks only when the board moves one to it
-    /// (its member cannot run it). Its role and tier are its member's. One a member; none for
-    /// a backup, the Chief, a lead or the image designer. Named `<member>-backup` when no name
-    /// is given. The person's alone.
-    pub fn member_backup(
-        &self,
-        caller: &Caller,
-        project: &Project,
-        of: &str,
-        name: Option<&str>,
-        runs: &Runs<'_>,
-        pass: &str,
-    ) -> Result<Member, BoardError> {
-        Self::person_only(caller, "give a team member a backup")?;
-        self.ledger.atomic(|| {
-            let member = self
-                .ledger
-                .member_by_name(project.id, of)?
-                .ok_or_else(|| BoardError::NotFound(format!("no team member is named {of}")))?;
-            if member.backup_of.is_some() {
-                return refused(format!("{of} is a backup: a backup has no backup of its own"));
-            }
-            if !member.role.allows_backup() {
-                return refused(format!(
-                    "a {} has no backup: only leads and tiered team members can have a backup",
-                    member.role.name(),
-                ));
-            }
-            if let Some(there) = self.ledger.backup_of(member.id)? {
-                return refused(format!(
-                    "{of} has a backup, @{}: change it (cf4 team change {}) or remove it (cf4 team remove {}) first",
-                    there.name, there.name, there.name
-                ));
-            }
-            let name = match name {
-                Some(name) => name.to_owned(),
-                None => {
-                    // "<member>-backup", within a name's 32 characters.
-                    let stem: String = of.chars().take(32 - "-backup".len()).collect();
-                    format!("{}-backup", stem.trim_end_matches('-'))
-                }
-            };
-            self.backup_added(project, &member, &name, runs, pass)
-        })
-    }
-
-    /// Adds `name` as `member`'s backup, its name checked as any member's.
-    fn backup_added(
-        &self,
-        project: &Project,
-        member: &Member,
-        name: &str,
-        runs: &Runs<'_>,
-        pass: &str,
-    ) -> Result<Member, BoardError> {
-        if !member_name_is_plain(name) {
-            return refused(format!(
-                "a team member's name is lowercase letters, digits and dashes, and not {PERSON:?} or {BOARD:?}: {name:?}"
-            ));
-        }
-        if self.ledger.member_by_name(project.id, name)?.is_some() {
-            return refused(format!("a team member named {name} is already on this board"));
-        }
-        let backup_role = member.role.effective();
-        self.forbid_former_counsel_reuse(project.id, name, backup_role)?;
-        let Runs { harness, model, effort, model_name, args } = *runs;
-        let new = NewMember {
-            project_id: project.id,
-            name,
-            // Newly added backups always receive the canonical effective role (`architect` for a
-            // legacy `advisor` primary) while keeping the actual `backup_of` primary ID.
-            role: backup_role,
-            harness,
-            model,
-            effort,
-            model_name,
-            args,
-            pass,
-            tier: member.tier,
-            roles: &[],
-            backup_of: Some(member.id),
-        };
-        Ok(self.ledger.member_add(&new, self.now())?)
-    }
-
-    /// Takes a member off the team: one that takes tasks or a free Lead, its backup with it; a
-    /// backup alone; or a Counsel. Never the Chief. The person's alone.
+    /// The person may remove one member once their active work is settled.
     pub fn member_remove(&self, caller: &Caller, project: &Project, name: &str) -> Result<Member, BoardError> {
         Ok(self.member_remove_with(caller, project, name, None)?.member)
     }
@@ -419,7 +326,7 @@ impl Board {
     /// As [`Board::member_remove`]. Nothing is handed over on a fire (`LFG-02`): `handover_to`,
     /// from an old app or `--handover`, is refused for every role, and a member that holds work
     /// is not taken off while it holds it. One that takes tasks goes once what it holds is
-    /// accepted; a Lead, or its backup, once neither holds active or queued work, owns an open
+    /// accepted; a Lead once it holds no active or queued work, owns an open
     /// task it gave, or has a question waiting on it. The person's alone.
     pub fn member_remove_with(
         &self,
@@ -440,43 +347,28 @@ impl Board {
                 .ledger
                 .member_by_name(project.id, name)?
                 .ok_or_else(|| BoardError::NotFound(format!("no team member is named {name}")))?;
-            if member.role == MemberRole::Chief && member.backup_of.is_none() {
+            if member.role == MemberRole::Chief {
                 return refused("a project keeps its Chief: change what it runs on with cf4 team switch");
             }
-            let backup = match member.backup_of {
-                Some(_) => None,
-                None => self.ledger.backup_of(member.id)?,
-            };
             if member.role == MemberRole::Lead {
-                return self.remove_free_lead(project, member, backup);
+                return self.remove_free_lead(project, member);
             }
-            let holding = |who: &Member| -> Result<Vec<i64>, BoardError> {
-                Ok(self
-                    .ledger
-                    .tasks(project.id)?
-                    .into_iter()
-                    .filter(|task| task.assignee == Some(who.id))
-                    .filter(|task| {
-                        matches!(
-                            task.state,
-                            TaskState::Queued
-                                | TaskState::Working
-                                | TaskState::Waiting
-                                | TaskState::Lined
-                                | TaskState::Done
-                        )
-                    })
-                    .map(|task| task.id)
-                    .collect())
-            };
-            for who in std::iter::once(&member).chain(backup.as_ref()) {
-                if let Some(&task) = holding(who)?.first() {
-                    return refused(format!(
-                        "{} holds {} still: a team member is taken off once what it holds is accepted",
-                        who.name,
-                        task_label(task)
-                    ));
-                }
+            if let Some(task) = self.ledger.tasks(project.id)?.into_iter().find(|task| {
+                task.assignee == Some(member.id)
+                    && matches!(
+                        task.state,
+                        TaskState::Queued
+                            | TaskState::Working
+                            | TaskState::Waiting
+                            | TaskState::Lined
+                            | TaskState::Done
+                    )
+            }) {
+                return refused(format!(
+                    "{} holds {} still: a team member is taken off once what it holds is accepted",
+                    member.name,
+                    task_label(task.id)
+                ));
             }
             if member.role.is_counsel() {
                 self.ledger.pending_messages_decline_from(member.id)?;
@@ -487,38 +379,21 @@ impl Board {
         })
     }
 
-    /// Fires a Lead, its backup with it, or a Lead's backup alone, once neither holds active or
-    /// queued work, owns an open task it gave, or has a question waiting on it (`LFG-02`); else
-    /// refused, naming the first thing that blocks, with nothing changed. What it leaves is not
-    /// work in hand: a task it wrote that waits in the backlog, and each message still unread
-    /// that waits, are the Chief's, who is told so in one note. A message that waits for nobody is
-    /// read where it is (`T-378`).
-    fn remove_free_lead(
-        &self,
-        project: &Project,
-        member: Member,
-        backup: Option<Member>,
-    ) -> Result<MemberRemoval, BoardError> {
-        let leaving: Vec<&Member> = std::iter::once(&member).chain(backup.as_ref()).collect();
+    /// Give the departing Lead's backlog and pending mail to the Chief.
+    fn remove_free_lead(&self, project: &Project, member: Member) -> Result<MemberRemoval, BoardError> {
         let tasks = self.ledger.tasks(project.id)?;
-        for who in &leaving {
-            self.refuse_while_busy(who, &tasks)?;
-        }
-        let backlog: Vec<&Task> = tasks
-            .iter()
-            .filter(|task| task.state == TaskState::Backlog && leaving.iter().any(|who| task.given_by == Some(who.id)))
-            .collect();
+        self.refuse_while_busy(&member, &tasks)?;
+        let backlog: Vec<&Task> =
+            tasks.iter().filter(|task| task.state == TaskState::Backlog && task.given_by == Some(member.id)).collect();
         let mut read_here = Vec::new();
         let mut waiting = Vec::new();
-        for who in &leaving {
-            for message in self.ledger.unread_for_member(who.id)? {
-                if !self.board_note_waits(&message)?
-                    || (message.kind == MessageKind::Question && !self.question_waits(&message)?)
-                {
-                    read_here.push(message.id);
-                } else {
-                    waiting.push(message);
-                }
+        for message in self.ledger.unread_for_member(member.id)? {
+            if !self.board_note_waits(&message)?
+                || (message.kind == MessageKind::Question && !self.question_waits(&message)?)
+            {
+                read_here.push(message.id);
+            } else {
+                waiting.push(message);
             }
         }
         waiting.sort_by_key(|message| message.id);
@@ -528,15 +403,13 @@ impl Board {
         if !backlog.is_empty() || !waiting.is_empty() {
             self.leave_to_chief(project, &member, &backlog, &waiting)?;
         }
-        for who in &leaving {
-            self.ledger.switch_clear(who.id)?;
-        }
+        self.ledger.switch_clear(member.id)?;
         self.ledger.member_leave(member.id, now)?;
         self.dispatch_all_free_slots(project.id)?;
         Ok(MemberRemoval { member, handed_over_to: None, handed_over_tasks: 0, handed_over_messages: 0 })
     }
 
-    /// Refuses a Lead's fire while `who`, the Lead or its backup, holds a task that is not
+    /// Refuses removal while the Lead holds a task that is not
     /// finished, owns an open task it gave, or has a question waiting on it: the first of them.
     fn refuse_while_busy(&self, who: &Member, tasks: &[Task]) -> Result<(), BoardError> {
         let holds = tasks.iter().find(|task| {
@@ -628,14 +501,13 @@ impl Board {
         Ok(())
     }
 
-    /// Records a quota-exhaustion cooldown for `member_id` until `until_ms` so routed tasks
-    /// fail over directly to its free backup until the quota window resets (`ARCH-21`).
+    /// A timed rest for model availability or repeated harness errors.
     pub fn record_cooldown(&self, member_id: i64, until_ms: u64, reason: &str) -> Result<(), BoardError> {
         self.ledger.member_cooldown_set(member_id, until_ms, reason)?;
         Ok(())
     }
 
-    /// Clears any active quota cooldown on `member_id` (e.g. on manual `cf4 team start`, a
+    /// Clears any active timed rest on `member_id` (e.g. on manual `cf4 team start`, a
     /// change, a Switch or a new session, `ARCH-21`), and gives each free slot of its project
     /// what waits in line: work held back while it rested goes now.
     pub fn clear_cooldown(&self, member_id: i64) -> Result<(), BoardError> {

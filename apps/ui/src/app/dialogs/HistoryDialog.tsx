@@ -232,7 +232,7 @@ export function HistoryDialog({
   const [copiedNotice, setCopiedNotice] = useState<string | null>(null);
 
   const eligibleCounsels = useMemo(
-    () => (counsels ?? []).filter((m) => m.role === "counsel" && m.backupOf === null && m.name !== member.name),
+    () => (counsels ?? []).filter((m) => m.role === "counsel" && m.name !== member.name),
     [counsels, member.name],
   );
   const canCopy = eligibleCounsels.length > 0;

@@ -23,7 +23,7 @@ HTMLDialogElement.prototype.showModal ??= function (this: HTMLDialogElement) {
 const member = (name: string, role: MemberView["role"]): MemberView => ({
   name, role, harness: "codex", model: "small", effort: null, modelName: null, args: [], paneId: null, running: false, status: null,
   unread: 0, held: null, stopped: false, startedOn: null, restartsAtRest: false, switchingTo: null, atRest: false, note: null,
-  backupOf: null, terminals: [], tier: role === "worker" ? "standard" : null, off: "ready",
+  availability: { state: "available" as const }, terminals: [], tier: role === "worker" ? "standard" : null, off: "ready",
 });
 const task = (n: number, state: TaskView["state"]): TaskView => ({
   id: `T-${n}`, title: `task ${n}`, brief: "", state, assignee: "w1", result: null, changedAtMs: 0, checked: null, routed: null,

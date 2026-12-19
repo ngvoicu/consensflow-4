@@ -20,9 +20,4 @@ status: Osc7501Record | null,
 /**
  * Why it is not getting on, when it is not: as `MemberView::held` says it of a member.
  */
-held: string | null, 
-/**
- * The member a move of its task waits for its turn to end to go to: a worker task's
- * pending "After turn" move, as the host keeps it (`QM-07`). An older host never sends it.
- */
-movingTo?: string, };
+held: string | null, };

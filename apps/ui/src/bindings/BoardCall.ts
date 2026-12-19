@@ -15,6 +15,7 @@ import type { MemoryTopic } from "./MemoryTopic";
 import type { MemoryVerdict } from "./MemoryVerdict";
 import type { NativeSpecPriority } from "./NativeSpecPriority";
 import type { NativeSpecStatus } from "./NativeSpecStatus";
+import type { RetryKey } from "./RetryKey";
 import type { RoleRules } from "./RoleRules";
 import type { SpecCriterionInput } from "./SpecCriterionInput";
 import type { SpecMilestoneView } from "./SpecMilestoneView";
@@ -64,11 +65,7 @@ now: boolean,
  * No hand-over is written: the earlier conversation is still kept for its history, and
  * the new one starts idle, waiting for the person's message (or one already waiting).
  */
-skip_history?: boolean, } | { "call": "memberSwitchNow", name: string, } | { "call": "memberToBackup", name: string, 
-/**
- * At once, cutting off a turn under way; else after its turn.
- */
-now: boolean, } | { "call": "history", 
+skip_history?: boolean, } | { "call": "memberSwitchNow", name: string, } | { "call": "memberRetry", name: string, key: RetryKey, } | { "call": "memberVerifyAccess", name: string, key: RetryKey, } | { "call": "memberRetrySchedule", name: string, key: RetryKey, at_ms?: number, } | { "call": "memberRetryCancel", name: string, key: RetryKey, } | { "call": "history", 
 /**
  * Read one board message in full, without search, tools or paging.
  */
@@ -96,11 +93,7 @@ participant?: string,
 /**
  * Restrict history to conversational dialogue without tool/thinking/compaction/notice noise (`ITCS-01`).
  */
-dialogue?: boolean, } | { "call": "memberTier", name: string, tier: Tier, } | { "call": "memberBackup", of: string, name: string | null, harness: string, model: string | null, effort: string | null, 
-/**
- * The read of the harness's models the model was picked from.
- */
-read: string | null, args: Array<string>, } | { "call": "memberRemove", name: string, 
+dialogue?: boolean, } | { "call": "memberTier", name: string, tier: Tier, } | { "call": "memberRemove", name: string, 
 /**
  * Active coordinator that inherits open features, owned tasks, and pending messages
  * when removing a Chief or a lead (`LEAD-15`).
@@ -118,7 +111,8 @@ task_id?: string, } | { "call": "taskNew", title: string, brief: string, assigne
 needs?: Array<string>, 
 /**
  * Optional earlier task (`T-<n>`) whose active taking member and archived conversation this
- * task continues (`A2-04`).
+ * task continues (`A2-04`): bound to that member, never another, and waiting while it is
+ * not available.
  */
 after?: string, 
 /**
@@ -134,7 +128,7 @@ checks?: Array<string>,
  * Persisted blind-review isolation (`tasks.blind = 1`): fresh session only, incompatible
  * with `--after` or standing seats (`B2`).
  */
-blind?: boolean, } | { "call": "taskAssign", task_id: string, member: string, } | { "call": "taskEdit", task_id: string, brief?: string, needs?: Array<string>, checks?: Array<string>, } | { "call": "taskShow", task_id: string | null, } | { "call": "taskAccept", task_id: string, 
+blind?: boolean, } | { "call": "taskAssign", task_id: string, member?: string, role?: MemberRole, tier?: Tier, } | { "call": "taskEdit", task_id: string, brief?: string, needs?: Array<string>, checks?: Array<string>, } | { "call": "taskShow", task_id: string | null, } | { "call": "taskAccept", task_id: string, 
 /**
  * Confirms or corrects how its work came out (`TO-01`); absent leaves it as it was said.
  */

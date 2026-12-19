@@ -196,7 +196,7 @@ export function TeamInboxDialog({
   const summary = useMemo(() => deliverySummary(all), [all]);
   const tasks = useMemo(() => new Map(board.tasks.map((task) => [task.id, task])), [board.tasks]);
   const counsels = useMemo(
-    () => board.members.filter((member) => member.role === "counsel" && member.backupOf === null),
+    () => board.members.filter((member) => member.role === "counsel"),
     [board.members],
   );
   const [copyMessage, setCopyMessage] = useState<MessageView | null>(null);

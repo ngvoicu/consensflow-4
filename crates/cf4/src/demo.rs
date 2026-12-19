@@ -288,7 +288,6 @@ mod tests {
     fn member(name: &str, role: MemberRole) -> MemberView {
         MemberView {
             tier: None,
-            backup_of: None,
             name: name.to_owned(),
             role,
             stored_role: None,
@@ -311,8 +310,7 @@ mod tests {
             pending_switch: None,
             note: None,
             terminals: Vec::new(),
-            cooldown_reason: None,
-            cooldown_until_ms: None,
+            availability: cf_proto::Availability::Available,
             board_links: None,
             limit: None,
         }

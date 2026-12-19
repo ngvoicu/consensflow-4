@@ -265,7 +265,6 @@ pub const OPERATIONS: &[Operation] = &[
     Operation { mcp_name: "task_rework", cli_verb: &["task", "rework"], visibility: Visibility::Coordinators },
     Operation { mcp_name: "task_check", cli_verb: &["task", "check"], visibility: Visibility::ChiefOnly },
     Operation { mcp_name: "task_cancel", cli_verb: &["task", "cancel"], visibility: Visibility::Coordinators },
-    Operation { mcp_name: "team_use_backup", cli_verb: &["team", "use-backup"], visibility: Visibility::Coordinators },
     Operation { mcp_name: "answer", cli_verb: &["answer"], visibility: Visibility::Coordinators },
     Operation { mcp_name: "ask", cli_verb: &["ask"], visibility: Visibility::NotCounsel },
     Operation { mcp_name: "say", cli_verb: &["say"], visibility: Visibility::All },
@@ -347,11 +346,16 @@ pub fn tool_names_for_capabilities(role: MemberRole, browser_use: bool, computer
     operations_for_capabilities(role, browser_use, computer_use).into_iter().map(|op| op.mcp_name).collect()
 }
 
-/// The roles `task_new` offers `role`, from the selectable ones that take tasks: the Chief
-/// also gives features to leads.
+/// The roles `task_new` and `task_assign` offer `role`, from the selectable ones that take tasks:
+/// the Chief also gives features to leads.
 fn task_role_words(role: MemberRole) -> Vec<&'static str> {
     let lead = (role == MemberRole::Chief).then_some(MemberRole::Lead);
     lead.into_iter().chain(MemberRole::TAKING).map(MemberRole::word).collect()
+}
+
+/// Every work tier's word, the most critical first.
+fn tier_words() -> Vec<&'static str> {
+    Tier::ALL.into_iter().map(Tier::word).collect()
 }
 
 /// Returns the JSON array of MCP tool definitions visible to `role` (excluding conditional
@@ -520,20 +524,19 @@ fn tool_schema(role: MemberRole, name: &str) -> Value {
         "task_new" => {
             // What goes with `after` (`T-415`): the feature a task is for only where it can be named.
             let after = format!(
-                "Optional earlier task (e.g. \"T-1\") whose active taking member and archived conversation this task continues. Cannot be combined with `to` or `tier`: use it alone, with only the optional `role` and `needs`{}",
+                "Optional earlier task (e.g. \"T-1\") whose taking member and archived conversation this task continues: it is bound to that member, never another, and waits while that member is not available. Cannot be combined with `tier`: use it alone, with only the optional `role` and `needs`{}",
                 if role == MemberRole::Lead { " (and `for_feature`)." } else { "." }
             );
             let mut schema = json!({
                 "name": "task_new",
-                "description": "Create and route a task: by `tier` and `role` (defaults to `worker`), as a tier-less feature to leads (`role: \"lead\"`, Chief only) or image designer (`role: \"designer\"`), or directly to one member with `to`. Use `needs` for blocking prerequisite tasks, `checks` for up to 8 non-blocking review/inspection target IDs, `blind` for CF4 host/board/memory isolation only (shared workspace files, external tools, and personal harness memory lie outside CF4's host boundary), and `after` to continue a worker's archived session. Members work in the project's folder.",
+                "description": "Create and route a task by `tier` and `role` (defaults to `worker`) to the first available member there, in a stable order (it waits in line while none is available), or as a tier-less feature to leads (`role: \"lead\"`, Chief only) or image designer (`role: \"designer\"`). Only the user gives a task to a member by name. Use `needs` for blocking prerequisite tasks, `checks` for up to 8 non-blocking review/inspection target IDs, `blind` for CF4 host/board/memory isolation only (shared workspace files, external tools, and personal harness memory lie outside CF4's host boundary), and `after` to continue a task's member and its archived session. Members work in the project's folder.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
                         "title": text_prop("A short title"),
                         "brief": text_prop("What to do, complete enough to be done alone"),
-                        "tier": { "type": "string", "enum": ["critical", "complex", "standard", "light"], "description": "The work tier it needs. Cannot be combined with `to` or `after`." },
+                        "tier": { "type": "string", "enum": tier_words(), "description": "The work tier it needs. Cannot be combined with `after`." },
                         "role": { "type": "string", "enum": task_role_words(role), "description": "Who does it: lead owns a feature end-to-end (Chief only, no tier); worker changes files; frontend builds UI; architect is the Architect / Advisor: research, option analysis, and advice are read-only by default; when assigned architectural or system design work, may write design documents, schemas, contracts, and module skeletons where useful; explicit task restrictions always win; Worker/Frontend handle implementation; reviewer reviews and reports; tester tests; designer generates images (no tier). Defaults to worker." },
-                        "to": text_prop("A member's name, to give it to that member instead. Cannot be combined with `tier` or `after`."),
                         "needs": { "type": "array", "items": { "type": "string" }, "description": "Optional prerequisite tasks (e.g. [\"T-12\", \"T-19\"]) that must finish before this task starts: IDs returned by the board, which are not consecutive; create prerequisite tasks in an earlier call" },
                         "checks": { "type": "array", "items": { "type": "string" }, "description": "Optional non-blocking review/inspection target task IDs (at most 8, e.g. [\"T-1\", \"T-2\"]); never holds dispatch" },
                         "blind": { "type": "boolean", "description": "Optional blind-task isolation (default false). Enforces CF4 host/board/memory isolation only; shared workspace files, external tools, and personal harness memory lie outside CF4's host boundary. Cannot be combined with `after` or standing roles." },
@@ -561,15 +564,16 @@ fn tool_schema(role: MemberRole, name: &str) -> Value {
             json!({
                 "name": "task_assign",
                 "description": format!(
-                    "Give a task in the backlog to a team member. As the owner of {owned}, you may also reassign it while it is still in line (`lined`), or give it to another worker while it is under way (`queued`, `working` or `waiting`) and a quota or credit refusal holds it (`held`) or its stop was not confirmed (`blocked`). You may also reassign an unread `queued` task to another eligible worker once automatic delivery is exhausted (quota or credit holds stay on their held-move rules, and stopped, in-progress, waiting, or protected-input tasks are refused). A question asked or a rate limit alone never makes a task assignable."
+                    "Give a task in the backlog to the first available member of a `role` and `tier`, in a stable order: its own route when neither is named. Only the user gives a task to a member by name. As the owner of {owned}, you may also reassign it while it is still in line (`lined`), or while it is under way (`queued`, `working` or `waiting`) and its member's block holds it (`held`) or its stop was not confirmed (`blocked`): it moves only once its run's end is proven, and its member stays blocked. You may also reassign an unread `queued` task once automatic delivery is exhausted (stopped, in-progress, waiting, or protected-input tasks are refused). A question asked or a rate limit alone never makes a task assignable."
                 ),
                 "inputSchema": {
                     "type": "object",
                     "properties": {
                         "task_id": text_prop("The task (T-<n>)"),
-                        "member": text_prop("The team member's name")
+                        "role": { "type": "string", "enum": task_role_words(role), "description": "The role to give it to; its own route's when left out" },
+                        "tier": { "type": "string", "enum": tier_words(), "description": "The work tier to give it to; its own route's when left out" }
                     },
-                    "required": ["task_id", "member"]
+                    "required": ["task_id"]
                 }
             })
         }
@@ -699,24 +703,6 @@ fn tool_schema(role: MemberRole, name: &str) -> Value {
                     "reason": text_prop("Optional reason for cancelling")
                 },
                 "required": ["task_id"]
-            }
-        }),
-        "team_use_backup" => json!({
-            "name": "team_use_backup",
-            // Only the Chief (or the user) switches a lead's seat; a lead moves only a worker
-            // holding a task it owns (`member_to_backup`).
-            "description": if role == MemberRole::Lead {
-                "Move the current tasks of a taking worker that holds a task you own to its configured backup only, after the current turn or immediately with `now`. Only the Chief or the user switches a lead's seat."
-            } else {
-                "Move a taking worker's current tasks, or switch a lead's seat, to its configured backup only, after the current turn or immediately with `now`."
-            },
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "name": text_prop("The primary team member's name (not the backup's name)"),
-                    "now": { "type": "boolean", "description": "Switch immediately instead of waiting for the current turn to end" }
-                },
-                "required": ["name"]
             }
         }),
         "answer" => json!({
@@ -1039,6 +1025,41 @@ pub fn call_for_capabilities(
         )),
     };
     let may_string_list = |key: &str| may_string_list_keep_empty(key).map(|list| list.filter(|ids| !ids.is_empty()));
+    // A tier and a role as a task is given by them (`task_new`, `task_assign`).
+    let may_tier = || {
+        may("tier")?
+            .map(|word| {
+                Tier::from_word(&word).ok_or_else(|| {
+                    CatalogError::new(
+                        CatalogError::INVALID_ARGUMENT,
+                        format!("a work tier is critical, complex, standard or light, not {word}"),
+                    )
+                })
+            })
+            .transpose()
+    };
+    let may_task_role = || {
+        may("role")?
+            .map(|word| {
+                let unknown = || format!("a task's role is lead, {}, not {word}", MemberRole::taking_words());
+                crate::args::selectable_role(&word, unknown)
+                    .and_then(|role| if role.holds_work() { Ok(role) } else { Err(unknown()) })
+                    .map_err(|why| CatalogError::new(CatalogError::INVALID_ARGUMENT, why))
+            })
+            .transpose()
+    };
+    // Only the person gives a task to a member by name (`TEAM-4`): an agent's call that names one
+    // is refused here, with nothing sent, never sent on by its role and tier instead.
+    let named_by_the_person_alone = |key: &str| match arguments.get(key) {
+        None | Some(Value::Null) => Ok(()),
+        Some(_) => Err(CatalogError::new(
+            CatalogError::INVALID_ARGUMENT,
+            format!(
+                "{name}'s {key}: only the user gives a task to a member by name. Give it by `role` and `tier`. \
+                 Nothing was done."
+            ),
+        )),
+    };
     let may_outcome = || {
         may("outcome")?
             .map(|word| {
@@ -1338,35 +1359,25 @@ pub fn call_for_capabilities(
             }
             BoardCall::LogPage { task_id, before_id, limit, find, compact, message_id }
         }
-        "task_new" => BoardCall::TaskNew {
-            title: need("title")?,
-            brief: need("brief")?,
-            assignee: may("to")?,
-            tier: may("tier")?
-                .map(|word| {
-                    Tier::from_word(&word).ok_or_else(|| {
-                        CatalogError::new(
-                            CatalogError::INVALID_ARGUMENT,
-                            format!("a work tier is critical, complex, standard or light, not {word}"),
-                        )
-                    })
-                })
-                .transpose()?,
-            role: may("role")?
-                .map(|word| {
-                    let unknown = || format!("a task's role is lead, {}, not {word}", MemberRole::taking_words());
-                    crate::args::selectable_role(&word, unknown)
-                        .and_then(|role| if role.holds_work() { Ok(role) } else { Err(unknown()) })
-                        .map_err(|why| CatalogError::new(CatalogError::INVALID_ARGUMENT, why))
-                })
-                .transpose()?,
-            needs: may_string_list("needs")?,
-            after: may("after")?,
-            for_feature: may("for_feature")?,
-            checks: may_string_list_no_echo("checks")?,
-            blind: may_bool_no_echo("blind")?,
-        },
-        "task_assign" => BoardCall::TaskAssign { task_id: need("task_id")?, member: need("member")? },
+        "task_new" => {
+            named_by_the_person_alone("to")?;
+            BoardCall::TaskNew {
+                title: need("title")?,
+                brief: need("brief")?,
+                assignee: None,
+                tier: may_tier()?,
+                role: may_task_role()?,
+                needs: may_string_list("needs")?,
+                after: may("after")?,
+                for_feature: may("for_feature")?,
+                checks: may_string_list_no_echo("checks")?,
+                blind: may_bool_no_echo("blind")?,
+            }
+        }
+        "task_assign" => {
+            named_by_the_person_alone("member")?;
+            BoardCall::TaskAssign { task_id: need("task_id")?, member: None, role: may_task_role()?, tier: may_tier()? }
+        }
         "task_edit" => {
             let (task_id, brief, needs, checks) = (
                 need("task_id")?,
@@ -1423,7 +1434,6 @@ pub fn call_for_capabilities(
             }
         }
         "task_cancel" => BoardCall::TaskCancel { task_id: need("task_id")?, reason: may("reason")? },
-        "team_use_backup" => BoardCall::MemberToBackup { name: need("name")?, now: may_bool("now")? },
         "answer" => BoardCall::Answer { message_id: need("message_id")?, body: need("body")? },
         "ask" => BoardCall::Ask { question: need("question")?, task_id: may("task_id")? },
         "say" => BoardCall::Say { to: need("to")?, body: need("body")?, task_id: may("task_id")? },
@@ -1549,15 +1559,16 @@ mod tests {
             (
                 "task_new",
                 MemberRole::Lead,
-                vec!["task", "new", "Fix", "--brief", "Do", "--to", "w1", "--for", "T-3"],
-                json!({ "title": "Fix", "brief": "Do", "to": "w1", "for_feature": "T-3" }),
+                vec!["task", "new", "Fix", "--brief", "Do", "--tier", "light", "--for", "T-3"],
+                json!({ "title": "Fix", "brief": "Do", "tier": "light", "for_feature": "T-3" }),
             ),
             (
                 "task_assign",
                 MemberRole::Chief,
-                vec!["task", "assign", "T-1", "w1"],
-                json!({ "task_id": "T-1", "member": "w1" }),
+                vec!["task", "assign", "T-1", "--role", "reviewer", "--tier", "complex"],
+                json!({ "task_id": "T-1", "role": "reviewer", "tier": "complex" }),
             ),
+            ("task_assign", MemberRole::Lead, vec!["task", "assign", "T-1"], json!({ "task_id": "T-1" })),
             (
                 "task_edit",
                 MemberRole::Chief,
@@ -1634,12 +1645,6 @@ mod tests {
                 MemberRole::Chief,
                 vec!["task", "cancel", "T-1", "Superseded"],
                 json!({ "task_id": "T-1", "reason": "Superseded" }),
-            ),
-            (
-                "team_use_backup",
-                MemberRole::Chief,
-                vec!["team", "use-backup", "w1", "--now"],
-                json!({ "name": "w1", "now": true }),
             ),
             (
                 "answer",
@@ -2331,7 +2336,7 @@ mod tests {
     #[test]
     fn task_cancel_help_tells_a_features_tasks_from_unrelated_dependents_on_both_channels() {
         let usage = crate::args::USAGE.split_whitespace().collect::<Vec<_>>().join(" ");
-        let cli = usage.split("cf4 task cancel").nth(1).unwrap().split("cf4 team use-backup").next().unwrap();
+        let cli = usage.split("cf4 task cancel").nth(1).unwrap().split("cf4 spec create").next().unwrap();
         for role in [MemberRole::Chief, MemberRole::Lead] {
             let tools = tools_for(role);
             let cancel = tools.as_array().unwrap().iter().find(|t| t["name"] == "task_cancel").unwrap();
@@ -2605,10 +2610,12 @@ mod tests {
             let schema = tool_schema(role, "task_new");
             let props = &schema["inputSchema"]["properties"];
             let said = |field: &str| props[field]["description"].as_str().unwrap().to_owned();
-            assert!(said("to").contains("Cannot be combined with `tier` or `after`."), "{}", said("to"));
-            assert!(said("tier").contains("Cannot be combined with `to` or `after`."), "{}", said("tier"));
+            // Only the person gives a task to a member by name (`TEAM-4`): no agent is offered `to`.
+            assert!(props.get("to").is_none(), "{role:?}: {schema}");
+            assert!(said("tier").contains("Cannot be combined with `after`."), "{}", said("tier"));
             let after = said("after");
-            assert!(after.contains("Cannot be combined with `to` or `tier`"), "{after}");
+            assert!(after.contains("Cannot be combined with `tier`"), "{after}");
+            assert!(after.contains("bound to that member, never another"), "{after}");
             assert!(after.contains("optional `role` and `needs`"), "{after}");
             let has_feature = props.get("for_feature").is_some();
             assert_eq!(has_feature, role == MemberRole::Lead);
@@ -2903,9 +2910,18 @@ mod tests {
             );
         }
         assert!(matches!(asked("architect"), Ok(BoardCall::TaskNew { role: Some(MemberRole::Architect), .. })));
-        // `@advisor` stays a name a task may be given to.
+        // `@advisor` stays a name the person may give a task to; an agent names nobody (`TEAM-4`).
         let named = call_for(MemberRole::Lead, "task_new", &json!({"title": "t", "brief": "b", "to": "advisor"}));
-        assert!(matches!(named, Ok(BoardCall::TaskNew { assignee: Some(ref to), role: None, .. }) if to == "advisor"));
+        assert_eq!(named.unwrap_err().code, CatalogError::INVALID_ARGUMENT);
+        assert!(matches!(
+            crate::args::parse(
+                &["task", "new", "t", "--to", "advisor"].map(str::to_owned),
+                std::path::Path::new("/work/demo")
+            )
+            .unwrap()
+            .command,
+            crate::args::Command::Call(BoardCall::TaskNew { assignee: Some(ref to), role: None, .. }) if to == "advisor"
+        ));
     }
 
     /// Blocker 5 & Polish 11 (`T-1500`): malformed MCP memory/summary payloads NEVER echo raw

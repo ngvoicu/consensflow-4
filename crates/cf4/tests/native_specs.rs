@@ -399,7 +399,14 @@ async fn the_spec_tools_over_a_real_mcp_server_are_each_roles_own() {
 
     // A worker reads specs and is offered nothing else of them: a write is refused unsent.
     let chief_env = [("CF4_MEMBER", chief.as_str()), ("CF4_ROLE", "chief")];
-    ok(&host, &slug, &chief_env, &["task", "new", "Read the spec", "--brief", "Read mcp-spec", "--to", "w1"], "").await;
+    ok(
+        &host,
+        &slug,
+        &chief_env,
+        &["task", "new", "Read the spec", "--brief", "Read mcp-spec", "--tier", "standard"],
+        "",
+    )
+    .await;
     let worker = host.live_grant(&slug, "w1", Some(1)).await;
     let answers = mcp(
         &host,
@@ -647,7 +654,7 @@ async fn a_spec_shows_its_linked_tasks_decisions_beside_what_is_linked_by_hand()
     let chief = host.live_grant(&slug, "chief", None).await;
     let chief_env = [("CF4_MEMBER", chief.as_str()), ("CF4_ROLE", "chief")];
     ok(&host, &slug, person, &["spec", "create", "evidence", "--title", "Evidence"], "").await;
-    ok(&host, &slug, &chief_env, &["task", "new", "Build", "--brief", "Build it", "--to", "w1"], "").await;
+    ok(&host, &slug, &chief_env, &["task", "new", "Build", "--brief", "Build it", "--tier", "standard"], "").await;
     let worker = host.live_grant(&slug, "w1", Some(1)).await;
     let worker_env = [("CF4_MEMBER", worker.as_str()), ("CF4_ROLE", "worker")];
     for (kind, summary) in [("decision", "Pick SQLite"), ("finding", "Disk is slow")] {
@@ -860,7 +867,18 @@ async fn ns06_lifecycle_restart_archive_restore_pause_resume_blind_and_shared_de
         &host,
         &proj_b,
         &chief_env,
-        &["task", "new", "Blind payments audit", "--brief", "Verify idempotency", "--to", "r1", "--blind"],
+        &[
+            "task",
+            "new",
+            "Blind payments audit",
+            "--brief",
+            "Verify idempotency",
+            "--role",
+            "reviewer",
+            "--tier",
+            "standard",
+            "--blind",
+        ],
         "",
     )
     .await;
@@ -903,11 +921,24 @@ async fn ns06_lifecycle_restart_archive_restore_pause_resume_blind_and_shared_de
     // Pause both `payments` and `webhooks`, create T-2 (linked to both) & T-3 (linked and cancelled).
     ok(&host, &proj_b, person, &["spec", "pause", "payments"], "").await;
     ok(&host, &proj_b, person, &["spec", "pause", "webhooks"], "").await;
-    ok(&host, &proj_b, &chief_env, &["task", "new", "Held work", "--brief", "Wait for resume", "--to", "w1"], "").await;
+    ok(
+        &host,
+        &proj_b,
+        &chief_env,
+        &["task", "new", "Held work", "--brief", "Wait for resume", "--tier", "standard"],
+        "",
+    )
+    .await;
     ok(&host, &proj_b, person, &["spec", "link-task", "payments", "T-2"], "").await;
     ok(&host, &proj_b, person, &["spec", "link-task", "webhooks", "T-2"], "").await;
-    ok(&host, &proj_b, &chief_env, &["task", "new", "Cancelled work", "--brief", "Will cancel", "--to", "w1"], "")
-        .await;
+    ok(
+        &host,
+        &proj_b,
+        &chief_env,
+        &["task", "new", "Cancelled work", "--brief", "Will cancel", "--tier", "standard"],
+        "",
+    )
+    .await;
     ok(&host, &proj_b, person, &["spec", "link-task", "payments", "T-3"], "").await;
     ok(&host, &proj_b, person, &["task", "cancel", "T-3", "obsolete"], "").await;
 

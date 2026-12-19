@@ -92,8 +92,8 @@ async fn with_no_global_rules_every_brief_is_byte_for_byte_as_before() {
     let rt = make_runtime(tmp.path(), Arc::new(ManualClock::at(10_000)));
     let p = project_of(&rt, tmp.path(), "p");
     rt.board.ledger().app_specs_set(&cf_proto::AppSpecs { on: true, folder: None, variant: None }).unwrap();
-    let chief = member_on(&rt, &p, "chief", MemberRole::Chief, "claude", None, None);
-    let w1 = member_on(&rt, &p, "w1", MemberRole::Worker, "mock", None, None);
+    let chief = member_on(&rt, &p, "chief", MemberRole::Chief, "claude", None);
+    let w1 = member_on(&rt, &p, "w1", MemberRole::Worker, "mock", None);
     let held = rt.roles_held(p.id);
     let check = |case: &str| {
         for role in MemberRole::ALL {
@@ -127,11 +127,11 @@ async fn saving_global_rules_tells_each_standing_seat_once_in_every_project() {
     let rt = make_runtime(tmp.path(), Arc::new(ManualClock::at(10_000)));
     let p = project_of(&rt, tmp.path(), "p");
     let q = project_of(&rt, tmp.path(), "q");
-    let chief = member_on(&rt, &p, "chief", MemberRole::Chief, "mock", None, None);
-    let lead = member_on(&rt, &p, "lead1", MemberRole::Lead, "mock", None, None);
-    let counsel = member_on(&rt, &p, "counsel", MemberRole::Counsel, "mock", None, None);
-    let w1 = member_on(&rt, &p, "w1", MemberRole::Worker, "mock", None, None);
-    let q_chief = member_on(&rt, &q, "chief", MemberRole::Chief, "mock", None, None);
+    let chief = member_on(&rt, &p, "chief", MemberRole::Chief, "mock", None);
+    let lead = member_on(&rt, &p, "lead1", MemberRole::Lead, "mock", None);
+    let counsel = member_on(&rt, &p, "counsel", MemberRole::Counsel, "mock", None);
+    let w1 = member_on(&rt, &p, "w1", MemberRole::Worker, "mock", None);
+    let q_chief = member_on(&rt, &q, "chief", MemberRole::Chief, "mock", None);
     seat(&rt, &p, &chief, "rg-chief", true);
     // Not read yet, but the person typed to it.
     seat(&rt, &p, &lead, "rg-lead", false);
@@ -188,7 +188,7 @@ async fn a_seat_that_has_not_read_yet_is_given_the_rules_with_its_first_read() {
     let tmp = tempfile::tempdir().unwrap();
     let rt = make_runtime(tmp.path(), Arc::new(ManualClock::at(10_000)));
     let p = project_of(&rt, tmp.path(), "p");
-    let chief = member_on(&rt, &p, "chief", MemberRole::Chief, "mock", None, None);
+    let chief = member_on(&rt, &p, "chief", MemberRole::Chief, "mock", None);
     seat(&rt, &p, &chief, "rg-chief", false);
 
     let (_, notified) = set_rules(&rt, None, None, &[(MemberRole::Chief, "Plan first.")]);
@@ -211,10 +211,10 @@ async fn a_save_tells_only_the_seats_whose_roles_rules_changed() {
     let tmp = tempfile::tempdir().unwrap();
     let rt = make_runtime(tmp.path(), Arc::new(ManualClock::at(10_000)));
     let p = project_of(&rt, tmp.path(), "p");
-    let chief = member_on(&rt, &p, "chief", MemberRole::Chief, "mock", None, None);
-    let lead = member_on(&rt, &p, "lead1", MemberRole::Lead, "mock", None, None);
-    let counsel = member_on(&rt, &p, "counsel", MemberRole::Counsel, "mock", None, None);
-    member_on(&rt, &p, "w1", MemberRole::Worker, "mock", None, None);
+    let chief = member_on(&rt, &p, "chief", MemberRole::Chief, "mock", None);
+    let lead = member_on(&rt, &p, "lead1", MemberRole::Lead, "mock", None);
+    let counsel = member_on(&rt, &p, "counsel", MemberRole::Counsel, "mock", None);
+    member_on(&rt, &p, "w1", MemberRole::Worker, "mock", None);
     for (member, grant) in [(&chief, "rg-chief"), (&lead, "rg-lead"), (&counsel, "rg-counsel")] {
         seat(&rt, &p, member, grant, true);
     }
@@ -286,7 +286,7 @@ async fn a_task_terminal_started_after_a_save_is_launched_with_the_rules() {
         vec![Arc::new(BriefSeen(Arc::clone(&seen))), Arc::new(MockHarness("mock"))],
     );
     let p = project_with_chief(&rt, tmp.path(), "p");
-    let w1 = member_on(&rt, &p, "w1", MemberRole::Worker, "rec", None, None);
+    let w1 = member_on(&rt, &p, "w1", MemberRole::Worker, "rec", None);
     set_rules(&rt, None, Some("Answer in English."), &[(MemberRole::Worker, "Run the tests.")]);
     let key = routed_task_on(&rt, &p, &w1);
     rt.start_pane(&w1, key);
@@ -310,7 +310,7 @@ async fn launches_require_board_questions_for_leads_and_task_takers_only() {
         make_runtime_with(tmp.path(), Arc::new(ManualClock::at(10_000)), vec![Arc::new(BriefSeen(Arc::clone(&seen)))]);
     let p = project_of(&rt, tmp.path(), "p");
     for role in MemberRole::ALL {
-        let member = member_on(&rt, &p, role.word(), role, "rec", None, None);
+        let member = member_on(&rt, &p, role.word(), role, "rec", None);
         let key = if role.takes_tasks() { routed_task_on(&rt, &p, &member) } else { PaneKey::own(member.id) };
         rt.start_pane(&member, key);
         let (brief, board_only_ask) = seen.lock().unwrap().pop().expect("harness launch");
@@ -327,10 +327,10 @@ async fn no_member_reads_or_changes_the_global_rules() {
     let tmp = tempfile::tempdir().unwrap();
     let rt = make_runtime(tmp.path(), Arc::new(ManualClock::at(10_000)));
     let p = project_of(&rt, tmp.path(), "p");
-    let chief = member_on(&rt, &p, "chief", MemberRole::Chief, "mock", None, None);
-    let lead = member_on(&rt, &p, "lead1", MemberRole::Lead, "mock", None, None);
-    let counsel = member_on(&rt, &p, "counsel", MemberRole::Counsel, "mock", None, None);
-    let w1 = member_on(&rt, &p, "w1", MemberRole::Worker, "mock", None, None);
+    let chief = member_on(&rt, &p, "chief", MemberRole::Chief, "mock", None);
+    let lead = member_on(&rt, &p, "lead1", MemberRole::Lead, "mock", None);
+    let counsel = member_on(&rt, &p, "counsel", MemberRole::Counsel, "mock", None);
+    let w1 = member_on(&rt, &p, "w1", MemberRole::Worker, "mock", None);
     for (member, grant) in [(&chief, "rg-chief"), (&lead, "rg-lead"), (&counsel, "rg-counsel")] {
         seat(&rt, &p, member, grant, true);
     }
@@ -398,7 +398,7 @@ async fn reading_the_global_rules_gives_the_built_in_prompts_for_every_role() {
     for (idx, role) in MemberRole::ALL.into_iter().enumerate() {
         let name = if role == MemberRole::Chief { "chief".to_owned() } else { format!("m{idx}") };
         let harness = if role == MemberRole::Designer { "agy" } else { "mock" };
-        let m = member_on(&rt, &p, &name, role, harness, None, None);
+        let m = member_on(&rt, &p, &name, role, harness, None);
         members.push(m);
     }
     for m in &members {
@@ -468,8 +468,8 @@ async fn a_new_session_in_a_terminal_briefed_at_launch_is_given_the_brief_as_it_
     let tmp = tempfile::tempdir().unwrap();
     let rt = make_runtime(tmp.path(), Arc::new(ManualClock::at(10_000)));
     let p = project_of(&rt, tmp.path(), "p");
-    let chief = member_on(&rt, &p, "chief", MemberRole::Chief, "mock", None, None);
-    let lead = member_on(&rt, &p, "lead1", MemberRole::Lead, "claude", None, None);
+    let chief = member_on(&rt, &p, "chief", MemberRole::Chief, "mock", None);
+    let lead = member_on(&rt, &p, "lead1", MemberRole::Lead, "claude", None);
     set_rules(&rt, None, Some("BLUE"), &[]);
     seat(&rt, &p, &chief, "rg-chief", true);
     seat(&rt, &p, &lead, "rg-lead", true);
@@ -516,7 +516,7 @@ async fn a_rules_save_that_fails_changes_no_terminal_and_its_retry_tells_them() 
     let tmp = tempfile::tempdir().unwrap();
     let (rt, db) = file_runtime(tmp.path());
     let p = project_of(&rt, tmp.path(), "p");
-    let chief = member_on(&rt, &p, "chief", MemberRole::Chief, "mock", None, None);
+    let chief = member_on(&rt, &p, "chief", MemberRole::Chief, "mock", None);
     seat(&rt, &p, &chief, "rg-chief", true);
     let key = PaneKey::own(chief.id);
     let launched = live(&rt, key, |pane| pane.brief_revision);
@@ -559,7 +559,7 @@ async fn a_message_typed_first_in_a_new_session_is_preceded_by_the_brief_to_read
         let tmp = tempfile::tempdir().unwrap();
         let rt = make_runtime_with(tmp.path(), Arc::new(ManualClock::at(10_000)), vec![harness]);
         let p = project_of(&rt, tmp.path(), "p");
-        let chief = member_on(&rt, &p, "chief", MemberRole::Chief, id, None, None);
+        let chief = member_on(&rt, &p, "chief", MemberRole::Chief, id, None);
         let key = PaneKey::own(chief.id);
         set_rules(&rt, None, Some("BLUE"), &[]);
         seat(&rt, &p, &chief, "rg-chief", true);
@@ -606,7 +606,7 @@ async fn a_message_typed_first_in_a_seat_that_has_not_read_is_preceded_by_the_br
     let tmp = tempfile::tempdir().unwrap();
     let rt = make_runtime(tmp.path(), Arc::new(ManualClock::at(10_000)));
     let p = project_of(&rt, tmp.path(), "p");
-    let chief = member_on(&rt, &p, "chief", MemberRole::Chief, "claude", None, None);
+    let chief = member_on(&rt, &p, "chief", MemberRole::Chief, "claude", None);
     seat(&rt, &p, &chief, "rg-chief", false);
     assert_eq!(turn_starts(&rt, "rg-chief"), None);
     set_rules(&rt, None, Some("GREEN"), &[]);
@@ -623,7 +623,7 @@ async fn a_brief_given_as_a_session_starts_is_not_given_again_with_its_first_rea
     let tmp = tempfile::tempdir().unwrap();
     let rt = make_runtime_with(tmp.path(), Arc::new(ManualClock::at(10_000)), vec![Arc::new(cf_harness::Muse)]);
     let p = project_of(&rt, tmp.path(), "p");
-    let chief = member_on(&rt, &p, "chief", MemberRole::Chief, "muse", None, None);
+    let chief = member_on(&rt, &p, "chief", MemberRole::Chief, "muse", None);
     let key = PaneKey::own(chief.id);
     set_rules(&rt, None, Some("BLUE"), &[]);
     seat(&rt, &p, &chief, "rg-chief", true);
@@ -654,7 +654,7 @@ async fn rules_that_cannot_be_read_are_never_said_to_be_gone() {
     let tmp = tempfile::tempdir().unwrap();
     let (rt, db) = file_runtime(tmp.path());
     let p = project_of(&rt, tmp.path(), "p");
-    let chief = member_on(&rt, &p, "chief", MemberRole::Chief, "mock", None, None);
+    let chief = member_on(&rt, &p, "chief", MemberRole::Chief, "mock", None);
     let key = PaneKey::own(chief.id);
     set_rules(&rt, None, Some("BLUE"), &[]);
     seat(&rt, &p, &chief, "rg-chief", true);
@@ -743,7 +743,7 @@ async fn a_conversation_taken_up_without_the_launchs_brief_is_given_it_with_its_
         let harness = TakesUp { kept: KeptHarness(Arc::default()), carries_role, keeps_first_role };
         let rt = make_runtime_with(tmp.path(), Arc::new(ManualClock::at(10_000)), vec![Arc::new(harness)]);
         let p = project_of(&rt, tmp.path(), "p");
-        let chief = member_on(&rt, &p, "chief", MemberRole::Chief, "kept", None, None);
+        let chief = member_on(&rt, &p, "chief", MemberRole::Chief, "kept", None);
         let key = PaneKey::own(chief.id);
         set_rules(&rt, None, Some("BLUE"), &[]);
         rt.board.ledger().conversation_set(chief.id, None, "kept", "thread-1", 100).unwrap();
@@ -784,7 +784,7 @@ async fn a_thread_taken_up_inside_a_terminal_is_given_the_brief_with_its_first_r
         let harness = TakesUp { kept: KeptHarness(Arc::default()), carries_role: true, keeps_first_role };
         let rt = make_runtime_with(tmp.path(), Arc::new(ManualClock::at(10_000)), vec![Arc::new(harness)]);
         let p = project_of(&rt, tmp.path(), "p");
-        let chief = member_on(&rt, &p, "chief", MemberRole::Chief, "kept", None, None);
+        let chief = member_on(&rt, &p, "chief", MemberRole::Chief, "kept", None);
         let key = PaneKey::own(chief.id);
         set_rules(&rt, None, Some("BLUE"), &[]);
         seat(&rt, &p, &chief, "rg-chief", true);
@@ -823,7 +823,7 @@ async fn a_brief_built_without_rules_that_could_not_be_read_is_given_anew_once_t
         let tmp = tempfile::tempdir().unwrap();
         let (rt, db) = file_runtime(tmp.path());
         let p = project_of(&rt, tmp.path(), "p");
-        let chief = member_on(&rt, &p, "chief", MemberRole::Chief, "mock", None, None);
+        let chief = member_on(&rt, &p, "chief", MemberRole::Chief, "mock", None);
         let key = PaneKey::own(chief.id);
         set_rules(&rt, None, Some("BLUE"), &[]);
         seat(&rt, &p, &chief, "rg-chief", true);
@@ -878,7 +878,7 @@ async fn a_brief_built_without_rules_that_could_not_be_read_is_given_anew_once_t
     let tmp = tempfile::tempdir().unwrap();
     let (rt, db) = file_runtime(tmp.path());
     let p = project_of(&rt, tmp.path(), "p");
-    let chief = member_on(&rt, &p, "chief", MemberRole::Chief, "mock", None, None);
+    let chief = member_on(&rt, &p, "chief", MemberRole::Chief, "mock", None);
     let key = PaneKey::own(chief.id);
     set_rules(&rt, None, Some("BLUE"), &[]);
     let with_rules = brief_now(&rt, &p, &chief);
@@ -909,11 +909,11 @@ async fn architect_advisor_unified_briefs_views_receipt_replay_and_transition() 
     let tmp = tempfile::tempdir().unwrap();
     let clock = Arc::new(ManualClock::at(10_000));
 
-    let (active_p_id, chief_id, ar1_id, ar1_backup_id, ad1_id, ad1_backup_id, active_wait_id) = {
+    let (active_p_id, chief_id, ar1_id, ar2_id, ad1_id, ad2_id, active_wait_id) = {
         let (rt, db) = file_runtime_at(tmp.path(), Arc::clone(&clock));
         let active_p = project_of(&rt, tmp.path(), "active");
-        let chief = member_on(&rt, &active_p, "chief", MemberRole::Chief, "mock", None, None);
-        let ar1 = member_on(&rt, &active_p, "ar1", MemberRole::Architect, "mock", None, None);
+        let chief = member_on(&rt, &active_p, "chief", MemberRole::Chief, "mock", None);
+        let ar1 = member_on(&rt, &active_p, "ar1", MemberRole::Architect, "mock", None);
         let ad1 = rt
             .board
             .ledger()
@@ -930,35 +930,12 @@ async fn architect_advisor_unified_briefs_views_receipt_replay_and_transition() 
                     pass: "p-ad1",
                     tier: Some(Tier::Standard),
                     roles: &[MemberRole::Advisor],
-                    backup_of: None,
                 },
                 10_000,
             )
             .unwrap();
-        let ad1_backup = rt
-            .board
-            .member_backup(
-                &cf_engine::Caller::Person,
-                &active_p,
-                "ad1",
-                Some("ad1-b"),
-                &cf_engine::Runs { harness: "mock", model: None, effort: None, model_name: None, args: &[] },
-                "p-ad1-b",
-            )
-            .unwrap();
-        assert_eq!(ad1_backup.role, MemberRole::Architect);
-        assert_eq!(ad1_backup.backup_of, Some(ad1.id));
-        let ar1_backup = rt
-            .board
-            .member_backup(
-                &cf_engine::Caller::Person,
-                &active_p,
-                "ar1",
-                Some("ar1-b"),
-                &cf_engine::Runs { harness: "mock", model: None, effort: None, model_name: None, args: &[] },
-                "p-ar1-b",
-            )
-            .unwrap();
+        let ad2 = member_on(&rt, &active_p, "ad1-b", MemberRole::Architect, "mock", None);
+        let ar2 = member_on(&rt, &active_p, "ar1-b", MemberRole::Architect, "mock", None);
 
         let active_wait = rt.board.ledger().task_add(active_p.id, "Active wait", "B", 10_000).unwrap();
         rt.board
@@ -978,7 +955,7 @@ async fn architect_advisor_unified_briefs_views_receipt_replay_and_transition() 
             [r#"{"v":1,"all":"Shared rule.","roles":{"architect":"OLD_ARCH_RULE","advisor":"OLD_ADV_RULE"}}"#],
         )
         .unwrap();
-        (active_p.id, chief.id, ar1.id, ar1_backup.id, ad1.id, ad1_backup.id, active_wait.id)
+        (active_p.id, chief.id, ar1.id, ar2.id, ad1.id, ad2.id, active_wait.id)
     };
 
     // Reopen -> one-time transition clears active architect & advisor, keeps archive & shared rule.
@@ -986,9 +963,9 @@ async fn architect_advisor_unified_briefs_views_receipt_replay_and_transition() 
     rt.board.ledger().run_grant_issue("rg-chief", chief_id, None, 2, 10_000).unwrap();
     let active_p = rt.board.ledger().project(active_p_id).unwrap().unwrap();
     let ar1 = rt.board.ledger().member(ar1_id).unwrap().unwrap();
-    let ar1_backup = rt.board.ledger().member(ar1_backup_id).unwrap().unwrap();
+    let ar2 = rt.board.ledger().member(ar2_id).unwrap().unwrap();
     let ad1 = rt.board.ledger().member(ad1_id).unwrap().unwrap();
-    let ad1_backup = rt.board.ledger().member(ad1_backup_id).unwrap().unwrap();
+    let ad2 = rt.board.ledger().member(ad2_id).unwrap().unwrap();
 
     // 1. Historical receipt with `MemberRole::Advisor` replays cleanly BEFORE retired-role rejection,
     //    while a fresh call with `MemberRole::Advisor` is refused!
@@ -1030,11 +1007,11 @@ async fn architect_advisor_unified_briefs_views_receipt_replay_and_transition() 
     assert_eq!(wait_view.routed.unwrap().role, MemberRole::Architect);
     assert_eq!(wait_view.routed.unwrap().stored_role, Some(MemberRole::Advisor));
 
-    // 3. Right after transition, BOTH `architect` and legacy `advisor` seats (and backups) receive
+    // 3. Right after transition, BOTH `architect` and legacy `advisor` seats receive
     //    the shared `all` rule and NO stale old role-specific block.
     let held = rt.roles_held(active_p.id);
     assert!(held.contains(&MemberRole::Architect) && !held.contains(&MemberRole::Advisor));
-    for member in [&ar1, &ar1_backup, &ad1, &ad1_backup] {
+    for member in [&ar1, &ar2, &ad1, &ad2] {
         let (brief, ok) = rt.role_brief_read(member, rt.role_in(member, None), &held, text::Channel::Cli);
         assert!(ok, "{}", member.name);
         assert!(brief.contains("Shared rule."), "{}", member.name);
@@ -1042,7 +1019,7 @@ async fn architect_advisor_unified_briefs_views_receipt_replay_and_transition() 
     }
 
     // 4. Once the person saves unified Architect / Advisor rules via `GlobalRulesSet`, BOTH
-    //    `architect` and legacy `advisor` seats (and backups) receive the exact same unified block!
+    //    `architect` and legacy `advisor` seats receive the exact same unified block!
     let BoardReply::GlobalRules { settings, .. } = rt
         .handle(
             None,
@@ -1060,13 +1037,14 @@ async fn architect_advisor_unified_briefs_views_receipt_replay_and_transition() 
     };
     assert_eq!(settings.rules.for_role(MemberRole::Architect), ("Shared rule.", "UNIFIED_ARCH_ADV_RULE"));
     assert!(settings.architect_archive.is_some());
-    for member in [&ar1, &ar1_backup, &ad1, &ad1_backup] {
+    for member in [&ar1, &ar2, &ad1, &ad2] {
         let (brief, ok) = rt.role_brief_read(member, rt.role_in(member, None), &held, text::Channel::Cli);
         assert!(ok, "{}", member.name);
         assert!(brief.contains("Shared rule.") && brief.contains("UNIFIED_ARCH_ADV_RULE"), "{}", member.name);
     }
 
     // Waiting legacy `advisor` route dispatches immediately to an available seat.
+    rt.set_paused(active_p.id, false);
     assert!(rt.board.give_project_in_line(active_p.id).unwrap());
     let active_after = rt.board.ledger().task(active_wait_id).unwrap().unwrap();
     assert_eq!(active_after.state, cf_proto::TaskState::Queued);
@@ -1090,10 +1068,10 @@ async fn closed_archived_resume_and_historical_global_rules_receipt() {
     let paused_p = project_of(&rt, tmp.path(), "paused");
     let archived_p = project_of(&rt, tmp.path(), "archived");
 
-    let _paused_chief = member_on(&rt, &paused_p, "chief", MemberRole::Chief, "mock", None, None);
-    let paused_ar = member_on(&rt, &paused_p, "ar-paused", MemberRole::Architect, "mock", None, None);
-    let _archived_chief = member_on(&rt, &archived_p, "chief", MemberRole::Chief, "mock", None, None);
-    let archived_ar = member_on(&rt, &archived_p, "ar-archived", MemberRole::Architect, "mock", None, None);
+    let _paused_chief = member_on(&rt, &paused_p, "chief", MemberRole::Chief, "mock", None);
+    let paused_ar = member_on(&rt, &paused_p, "ar-paused", MemberRole::Architect, "mock", None);
+    let _archived_chief = member_on(&rt, &archived_p, "chief", MemberRole::Chief, "mock", None);
+    let archived_ar = member_on(&rt, &archived_p, "ar-archived", MemberRole::Architect, "mock", None);
 
     // Put both projects closed (`paused`), and archive `archived_p`.
     rt.handle(None, Some("paused"), None, None, BoardCall::ProjectClose).unwrap();

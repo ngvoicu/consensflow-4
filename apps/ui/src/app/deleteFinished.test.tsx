@@ -26,7 +26,7 @@ const worker = (): MemberView => ({
   name: "w1",
   role: "worker",
   tier: "standard",
-  backupOf: null,
+  availability: { state: "available" as const },
   harness: "codex",
   model: "small",
   effort: null,

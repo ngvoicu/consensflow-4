@@ -13,10 +13,6 @@ to: string,
  */
 skipHistory: boolean, 
 /**
- * Whether this pending Switch is a Lead's backup swap rather than a person's Switch.
- */
-swap: boolean, 
-/**
  * Why the terminal is not yet at rest, when it is waiting on something.
  */
 waitingOn?: string, };

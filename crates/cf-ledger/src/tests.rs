@@ -2,6 +2,8 @@ use super::*;
 use crate::schema::{KEPT_FROM, UPGRADES};
 use rusqlite::Connection;
 
+mod independent;
+
 fn member<'a>(project_id: i64, name: &'a str, role: MemberRole, pass: &'a str) -> NewMember<'a> {
     NewMember {
         project_id,
@@ -15,7 +17,6 @@ fn member<'a>(project_id: i64, name: &'a str, role: MemberRole, pass: &'a str) -
         pass,
         tier: None,
         roles: &[],
-        backup_of: None,
     }
 }
 
@@ -292,7 +293,6 @@ fn the_store_itself_takes_a_second_open_task_of_a_worker_beside_the_first() {
                 pass: "pass-w1",
                 tier: None,
                 roles: &[],
-                backup_of: None,
             },
             1,
         )
@@ -355,7 +355,6 @@ fn a_member_that_is_changed_keeps_its_name_its_role_and_its_pass() {
                 pass: "s-1",
                 tier: None,
                 roles: &[],
-                backup_of: None,
             },
             1,
         )
@@ -482,15 +481,17 @@ fn seed_quota_holds(conn: &Connection) -> (QuotaHolds, QuotaHolds, QuotaHolds) {
     (group("keep_history", 26), group("keep_active", 62), group("delete_manual", 9))
 }
 
+/// Layout 39 removed the rests of a manual switch; layout 47 those a build before layout 38 wrote
+/// for a refusal, history that held nothing back since. Every other rest stays as it was.
 #[test]
-fn quota_holds_legacy_upgrade_removes_only_manual_switches_across_reopens() {
+fn quota_holds_legacy_upgrade_removes_manual_switches_and_refusal_history_across_reopens() {
     let tmp = tempfile::tempdir().unwrap();
     let path = tmp.path().join("board.sqlite3");
     a_store_of_layout(&path, 37);
     let conn = Connection::open(&path).unwrap();
     let (history, active, manual) = seed_quota_holds(&conn);
-    let kept: QuotaHolds = history.union(&active).cloned().collect();
-    let seeded: QuotaHolds = kept.union(&manual).cloned().collect();
+    let kept = active.clone();
+    let seeded: QuotaHolds = history.union(&active).chain(&manual).cloned().collect();
     assert_eq!(seeded.iter().map(|row| &row.2).collect::<std::collections::HashSet<_>>().len(), 97);
     assert_eq!(raw_quota_holds(&conn), seeded);
     drop(conn);
@@ -523,8 +524,8 @@ fn quota_holds_legacy_38_and_operative_reads_preserve_all_other_state() {
     a_store_of_layout(&path, 38);
     let conn = Connection::open(&path).unwrap();
     let (history, active, manual) = seed_quota_holds(&conn);
-    let kept: QuotaHolds = history.union(&active).cloned().collect();
-    assert_eq!(raw_quota_holds(&conn), kept.union(&manual).cloned().collect());
+    let kept = active.clone();
+    assert_eq!(raw_quota_holds(&conn), history.union(&active).chain(&manual).cloned().collect());
     conn.execute_batch(
         "UPDATE tasks SET lined_seq = 5 - id WHERE state = 'lined';
          INSERT INTO pending_handoffs VALUES (1, 1, 2, 'old stage', 12);
@@ -539,24 +540,20 @@ fn quota_holds_legacy_38_and_operative_reads_preserve_all_other_state() {
         assert_eq!(std::fs::metadata(&path).unwrap().permissions(), permissions);
         assert_eq!(raw_quota_holds(&store.conn()), kept);
         for (id, until, reason) in &kept {
-            let raw = store.member_cooldown_raw(*id).unwrap().unwrap();
-            assert_eq!(raw.reason, *reason);
-            assert_eq!(raw.until_ms, *until as u64);
-            let operative = active.contains(&(*id, *until, reason.clone()));
-            assert_eq!(store.member_cooldown_active(*id, 0).unwrap(), operative.then_some(raw), "{reason:?}");
+            let rest = store.member_cooldown_active(*id, 0).unwrap().unwrap();
+            assert_eq!((rest.reason.as_str(), rest.until_ms), (reason.as_str(), *until as u64));
         }
-        for (id, _, _) in &manual {
-            assert!(store.member_cooldown_raw(*id).unwrap().is_none());
+        for (id, _, _) in history.iter().chain(&manual) {
+            assert!(store.member_cooldown_active(*id, 0).unwrap().is_none());
         }
         let worker = store.member_by_pass("p-1").unwrap().unwrap();
         assert!(worker.stopped);
         assert_eq!(store.open_task_of(1).unwrap().unwrap().title, "In hand");
         assert_eq!(store.lined_for(1).unwrap().iter().map(|t| t.id).collect::<Vec<_>>(), [3, 2]);
         assert_eq!(store.unread_for_member(1).unwrap()[0].body, "T-1: In hand");
-        let h = store.pending_handoff_get(1).unwrap().unwrap();
-        assert_eq!((h.stage_id, h.from_member, h.to_member, h.created_at_ms), (1, 1, 2, 12));
-        assert_eq!(h.why, "old stage");
-        assert!(!h.after_turn && !h.blocked && h.asked_by == Party::Board);
+        // A stage written before stop protection was the board's own move: gone, its task kept.
+        assert!(store.pending_handoff_get(1).unwrap().is_none());
+        assert_eq!(store.task(1).unwrap().unwrap().assignee, Some(1));
         let receipt = store.operation_receipt_get("scope", "op").unwrap().unwrap();
         assert_eq!(receipt.request_digest, "digest");
         assert_eq!(receipt.reply_json, "old reply");
@@ -564,39 +561,41 @@ fn quota_holds_legacy_38_and_operative_reads_preserve_all_other_state() {
     }
 }
 
+/// Only the complete spellings of a refusal's rest are history; a rest for anything else holds its
+/// member out of new work until it ends, and the earliest one holding back lined work wakes it.
 #[test]
 fn quota_holds_mixed_wakes_expiry_and_exact_durations() {
+    for history in [
+        "quota reached: ",
+        "Fable limit reached · routing pause 60 min · provider reset about 68 h 0 min after refusal",
+        "account out of credit",
+    ] {
+        assert!(crate::migrate::quota_history(history), "{history:?}");
+    }
+    assert!(!crate::migrate::quota_history("Fable limit reached · routing pause 60 min"));
+    for duration in ["+1 h 0", "0 h +1", " 1 h 0", "1 h  0", "1 h 0 ", "0 h 01", "-1 h 2", "1 h 2\n"] {
+        let reason = format!("quota reached; resets in about {duration} min: provider");
+        assert!(!crate::migrate::quota_history(&reason), "{duration:?}");
+    }
     let store = Ledger::in_memory().unwrap();
     let project = store.project_add("one", "One", "/one", 0).unwrap();
     let other = store.project_add("two", "Two", "/two", 0).unwrap();
     let task = store.task_add(project.id, "lined", "", 0).unwrap();
     store.task_set_state(task.id, TaskState::Lined, 0).unwrap();
-    for (id, reason) in [
-        (1, "quota reached: "),
-        (2, "Fable limit reached · routing pause 60 min · provider reset about 68 h 0 min after refusal"),
-        (3, "account out of credit"),
-        (4, "Fable limit reached · routing pause 60 min"),
-        (5, "model unavailable or moved"),
-        (6, "repeated harness errors"),
-        (7, "unknown"),
-    ] {
+    for (id, reason) in [(5, "model unavailable or moved"), (6, "repeated harness errors"), (7, "unknown")] {
+        assert!(!crate::migrate::quota_history(reason));
         let name = format!("w{id}");
         let m = store.member_add(&member(project.id, &name, MemberRole::Worker, &name), 0).unwrap();
         store.member_cooldown_set(m.id, 100 + id, reason).unwrap();
     }
     let idle = store.member_add(&member(other.id, "idle", MemberRole::Worker, "idle"), 0).unwrap();
     store.member_cooldown_set(idle.id, 103, "unknown").unwrap();
-    // The earliest lined wake skips the stale history rows (101 to 103) for the operative 104.
-    for (now, next) in [(0, Some(104)), (104, Some(105)), (105, Some(106)), (106, Some(107)), (107, None)] {
+    // The project with no lined work wakes nothing.
+    for (now, next) in [(0, Some(105)), (105, Some(106)), (106, Some(107)), (107, None)] {
         assert_eq!(store.cooldown_holding_work_until(now).unwrap(), next);
     }
-    assert!(store.member_cooldown_active(4, 104).unwrap().is_none());
-    assert!(store.member_cooldown_raw(4).unwrap().is_some());
-    for duration in ["+1 h 0", "0 h +1", " 1 h 0", "1 h  0", "1 h 0 ", "0 h 01", "-1 h 2", "1 h 2\n"] {
-        let reason = format!("quota reached; resets in about {duration} min: provider");
-        store.member_cooldown_set(1, 99, &reason).unwrap();
-        assert!(store.member_cooldown_active(1, 0).unwrap().is_some(), "{duration:?}");
-    }
+    assert!(store.member_cooldown_active(1, 104).unwrap().is_some());
+    assert!(store.member_cooldown_active(1, 105).unwrap().is_none());
 }
 
 /// The tables, their columns and the indexes of a store, as SQLite describes them.
@@ -748,17 +747,15 @@ fn a_store_of_layout_28_brought_up_keeps_its_team_and_two_members_of_one_slot_as
     drop(old);
     let store = Ledger::open(&path).unwrap();
     let members = store.members(1).unwrap();
-    let shown: Vec<String> = members
-        .iter()
-        .map(|m| format!("{} {:?} {:?} {:?} {:?}", m.name, m.role, m.roles, m.tier, m.backup_of))
-        .collect();
+    let shown: Vec<String> =
+        members.iter().map(|m| format!("{} {:?} {:?} {:?}", m.name, m.role, m.roles, m.tier)).collect();
     assert_eq!(
         shown,
         [
-            "w1 Worker [Worker] Some(Standard) None",
-            "w2 Worker [Worker] Some(Standard) None",
-            "lead1 Lead [Lead] None None",
-            "r1 Reviewer [Reviewer] Some(Complex) None",
+            "w1 Worker [Worker] Some(Standard)",
+            "w2 Worker [Worker] Some(Standard)",
+            "lead1 Lead [Lead] None",
+            "r1 Reviewer [Reviewer] Some(Complex)",
         ]
     );
     assert!(members.iter().all(|m| !m.left), "nobody has left");
@@ -998,6 +995,181 @@ fn as_layout_46(
     rows
 }
 
+/// Rows of a store before layout 47, as that layout has them (`upgrades/47.sql`): a backup is a
+/// member of its own, with its member's roles and tier, and no member names another as its own;
+/// each member on the team whose exhaustion was unresolved is blocked as of its latest refusal
+/// (held, moving, blocked or moved on it; a seat exchange on the backup still that seat's), with
+/// its work still in hand; moves and exchanges are kept as provenance, and refusals are gone; the
+/// board's own stages are gone, their pending replies finished as interrupted; the person is told
+/// once of each exchange asked for and not made, and no exchange is kept; and a rest a build before
+/// layout 38 wrote for a refusal is gone.
+fn as_layout_47(
+    mut rows: Vec<(String, Vec<Vec<rusqlite::types::Value>>)>,
+) -> Vec<(String, Vec<Vec<rusqlite::types::Value>>)> {
+    use rusqlite::types::Value;
+    let table = |rows: &[(String, Vec<Vec<Value>>)], name: &str| -> Vec<Vec<Value>> {
+        rows.iter().find(|(table, _)| table == name).map(|(_, rows)| rows.clone()).unwrap_or_default()
+    };
+    let int = |value: &Value| match value {
+        Value::Integer(n) => Some(*n),
+        _ => None,
+    };
+    let text = |value: &Value| match value {
+        Value::Text(text) => text.clone(),
+        _ => String::new(),
+    };
+    // members: id 0, role 3, tier 10, roles 13, backup_of 14, left_at_ms 15. tasks: id 0, state 4,
+    // assignee 5. refusals: member_id 0, task_id 1, kind 2, heading 3, at_ms 4, provider_reset_ms 5,
+    // coverage 6, held_why 7, to_member_id 9, moved_by 10, told 11.
+    let members = table(&rows, "members");
+    let tasks = table(&rows, "tasks");
+    let mut refusals = table(&rows, "refusals");
+    refusals.sort_by_key(|r| (int(&r[4]), int(&r[0]), int(&r[1])));
+    let on_team = |member: i64| members.iter().any(|m| int(&m[0]) == Some(member) && m[15] == Value::Null);
+    let state_of = |task: &Value, member: i64| {
+        let held = tasks.iter().find(|t| t[0] == *task && int(&t[5]) == Some(member))?;
+        Some(text(&held[4]))
+    };
+    let coverage = |r: &Vec<Value>| text(&r[6]);
+    let active = |r: &Vec<Value>| ["held", "moving", "blocked"].contains(&coverage(r).as_str());
+    let provenance: Vec<Vec<Value>> = refusals
+        .iter()
+        .filter(|r| ["moved", "swapped"].contains(&coverage(r).as_str()))
+        .enumerate()
+        .map(|(at, r)| {
+            let mut row = vec![Value::Integer(at as i64 + 1)];
+            row.extend_from_slice(&r[0..6]);
+            row.extend([r[6].clone(), r[9].clone(), r[10].clone(), Value::Null]);
+            row
+        })
+        .collect();
+    // Each member's exhaustion: (member, at_ms, task_id, its refusal, told).
+    let mut exhaustion: Vec<(i64, Vec<Value>, Value)> = Vec::new();
+    for r in &refusals {
+        let member = match coverage(r).as_str() {
+            "swapped" => match members.iter().find(|b| b[0] == r[9] && b[14] == r[0]) {
+                Some(secondary) => int(&secondary[0]).unwrap(),
+                None => continue,
+            },
+            _ => int(&r[0]).unwrap(),
+        };
+        let told = if coverage(r) == "swapped" { Value::Integer(0) } else { r[11].clone() };
+        if on_team(member) {
+            exhaustion.push((member, r.clone(), told));
+        }
+    }
+    let mut blocked: Vec<i64> = exhaustion.iter().map(|(member, ..)| *member).collect();
+    blocked.sort_unstable();
+    blocked.dedup();
+    let mut blocks = Vec::new();
+    let mut held = Vec::new();
+    for (at, member) in blocked.iter().enumerate() {
+        let incident = at as i64 + 1;
+        let own: Vec<_> = exhaustion.iter().filter(|(m, ..)| m == member).collect();
+        let latest = own.iter().max_by_key(|(_, r, _)| (int(&r[4]), int(&r[1]))).unwrap();
+        let first = own.iter().filter_map(|(_, r, _)| int(&r[4])).min().unwrap();
+        let told = own.iter().filter_map(|(.., told)| int(told)).max().unwrap();
+        let mut work: Vec<(i64, i64, Value, bool)> = Vec::new();
+        for (_, r, _) in own.iter().filter(|(_, r, _)| active(r)) {
+            let Some(state) = state_of(&r[1], *member) else { continue };
+            if !["queued", "working", "waiting", "done"].contains(&state.as_str()) {
+                continue;
+            }
+            let unmade = text(&r[7]) == "move_not_committed" || coverage(r) != "held";
+            work.push((
+                int(&r[4]).unwrap(),
+                int(&r[1]).unwrap(),
+                if unmade { r[9].clone() } else { Value::Null },
+                state != "done",
+            ));
+        }
+        work.sort_by_key(|(at, task, ..)| (*at, *task));
+        let target =
+            work.iter().find(|(.., eligible)| *eligible).map_or(Value::Null, |(_, task, ..)| Value::Integer(*task));
+        let r = &latest.1;
+        blocks.push(vec![
+            Value::Integer(incident),
+            Value::Integer(*member),
+            r[2].clone(),
+            r[3].clone(),
+            Value::Integer(first),
+            r[4].clone(),
+            r[5].clone(),
+            Value::Integer(told),
+            target,
+            Value::Integer(0),
+            Value::Null,
+            Value::Null,
+            Value::Null,
+            Value::Null,
+            Value::Null,
+            Value::Null,
+            Value::Null,
+        ]);
+        for (at, task, unmade, _) in work {
+            held.push(vec![Value::Integer(incident), Value::Integer(task), Value::Integer(at), unmade]);
+        }
+    }
+    let stages = table(&rows, "pending_handoffs");
+    // stage_id 0, asked_by 7, guarded 9.
+    let boards: Vec<Value> =
+        stages.iter().filter(|h| h[7] == Value::Null || int(&h[9]) == Some(0)).map(|h| h[0].clone()).collect();
+    for (name, rows) in &mut rows {
+        match name.as_str() {
+            "members" => {
+                let primaries = rows.clone();
+                for member in rows.iter_mut() {
+                    if let Some(of) = primaries.iter().find(|m| m[0] == member[14]) {
+                        member[3] = of[3].clone();
+                        member[10] = of[10].clone();
+                        member[13] = of[13].clone();
+                    }
+                    member.remove(14);
+                }
+            }
+            "switches" => {
+                // swap 6, why 7: the fixtures hold no exchange asked for and not made.
+                assert!(rows.iter().all(|switch| int(&switch[6]) == Some(0) || switch[7] != Value::Null));
+                rows.retain(|switch| int(&switch[6]) == Some(0) && switch[7] == Value::Null);
+                rows.iter_mut().for_each(|switch| {
+                    switch.drain(6..8);
+                });
+            }
+            "pending_handoffs" => {
+                rows.retain(|h| !boards.contains(&h[0]));
+                rows.iter_mut().for_each(|h| {
+                    h.remove(9);
+                });
+            }
+            "operation_receipts" => {
+                // reply_json 3, interrupted_json 4, state 6, stage_id 7.
+                for receipt in rows.iter_mut().filter(|r| boards.contains(&r[7])) {
+                    receipt[3] = receipt[4].clone();
+                    receipt[4] = Value::Null;
+                    receipt[6] = Value::Text("final".to_owned());
+                    receipt[7] = Value::Null;
+                }
+            }
+            "member_cooldowns" => rows.retain(|rest| !crate::migrate::quota_history(&text(&rest[2]))),
+            // The upgrade's inserts count what they wrote, none too.
+            "sqlite_sequence" => {
+                rows.push(vec![Value::Text("refusal_provenance".to_owned()), Value::Integer(provenance.len() as i64)]);
+                rows.push(vec![Value::Text("member_blocks".to_owned()), Value::Integer(blocks.len() as i64)]);
+                if !rows.iter().any(|row| row[0] == Value::Text("messages".to_owned())) {
+                    rows.push(vec![Value::Text("messages".to_owned()), Value::Integer(0)]);
+                }
+            }
+            _ => {}
+        }
+    }
+    rows.retain(|(table, _)| table != "refusals");
+    rows.push(("member_blocks".to_owned(), blocks));
+    rows.push(("member_block_tasks".to_owned(), held));
+    rows.push(("refusal_provenance".to_owned(), provenance));
+    rows.sort_by(|(one, _), (other, _)| one.cmp(other));
+    rows
+}
+
 /// A store of layout 39 (alpha.30) with rows in every table, brought up: each row is there
 /// as it was, ids, keys and counters with it; every child still points at `projects`; and the
 /// folder of a project may hold another, while a short name stays its project's own (`MPSF-01`).
@@ -1018,7 +1190,7 @@ fn a_populated_store_of_layout_39_brought_up_keeps_every_row_and_lets_projects_s
         let conn = store.conn();
         let pragma = |name: &str| conn.query_row(&format!("PRAGMA {name}"), [], |row| row.get::<_, i64>(0)).unwrap();
         assert_eq!((pragma("user_version"), pragma("foreign_keys")), (SCHEMA_VERSION, 1));
-        assert_eq!(SCHEMA_VERSION, 46);
+        assert_eq!(SCHEMA_VERSION, 47);
         assert_eq!(conn.prepare("PRAGMA foreign_key_check").unwrap().query_map([], |_| Ok(())).unwrap().count(), 0);
         let integrity: String = conn.query_row("PRAGMA integrity_check", [], |row| row.get(0)).unwrap();
         assert_eq!(integrity, "ok");
@@ -1031,7 +1203,7 @@ fn a_populated_store_of_layout_39_brought_up_keeps_every_row_and_lets_projects_s
                 rows.iter_mut().for_each(|row| row.push(rusqlite::types::Value::Null));
             }
         }
-        kept = as_layout_46(as_layout_45(as_layout_44(as_layout_43(as_layout_42(kept)))));
+        kept = as_layout_47(as_layout_46(as_layout_45(as_layout_44(as_layout_43(as_layout_42(kept))))));
         // `reminders` came with layout 41: no reminder stood before it.
         kept.push(("reminders".to_owned(), Vec::new()));
         kept.sort_by(|(one, _), (other, _)| one.cmp(other));
@@ -1079,7 +1251,30 @@ fn a_populated_store_of_layout_39_brought_up_keeps_every_row_and_lets_projects_s
         store.members(1).unwrap().iter().map(|m| (m.id, m.name.as_str())).collect::<Vec<_>>(),
         [(1, "chief"), (2, "w1"), (3, "w1-backup"), (5, "counsel")]
     );
-    assert_eq!(store.member_by_pass("p-w1-backup").unwrap().unwrap().backup_of, Some(2));
+    // The backup is a member of its own now, a standard worker as its member is, on its own runs.
+    let former = store.member_by_pass("p-w1-backup").unwrap().unwrap();
+    assert_eq!(
+        (former.id, former.role, former.roles.as_slice(), former.tier, former.harness.as_str()),
+        (3, MemberRole::Worker, [MemberRole::Worker].as_slice(), Some(Tier::Standard), "codex")
+    );
+    // w1's refusal holding its work blocks it; its lined task is in no one's hand, so not held.
+    let block = store.member_block(2).unwrap().unwrap();
+    assert_eq!((block.incident, block.kind, block.heading.as_str()), (1, RefusalKind::Usage, "Limit reached"));
+    assert_eq!((block.task_id, block.provider_reset_ms, block.scheduled, block.attempt), (None, Some(90), None, None));
+    assert!(block.tasks.is_empty());
+    // w1's seat exchanged its exhausted runs with its backup: they are on the backup still, and
+    // block it; the exchange is kept as provenance.
+    let exchanged = store.member_block(3).unwrap().unwrap();
+    assert_eq!(
+        (exchanged.incident, exchanged.kind, exchanged.at_ms, exchanged.told),
+        (2, RefusalKind::Credit, 84, false)
+    );
+    let provenance = store.refusal_provenance_in_project(1).unwrap();
+    assert_eq!(provenance.len(), 1);
+    assert_eq!(
+        (provenance[0].member_id, provenance[0].resolution, provenance[0].to_member_id),
+        (2, Resolution::Swapped, Some(3))
+    );
     assert_eq!(store.tasks(1).unwrap().iter().map(|t| t.id).collect::<Vec<_>>(), [1, 2, 3]);
     let part_two = store.task(3).unwrap().unwrap();
     assert_eq!((part_two.parent_feature_id, part_two.continue_from_task_id), (Some(1), Some(2)));
@@ -1629,14 +1824,8 @@ fn layout_31_tables_and_pragmas_work() {
     let rec = store.operation_receipt_get("person", "op-1").unwrap().unwrap();
     assert_eq!(rec.request_digest, "sha256:abc");
 
-    // Pending handoffs
-    store.pending_handoff_seed_legacy(1, 1, 1, "quota", 100).unwrap();
-    assert_eq!(store.pending_handoff_get(1).unwrap().unwrap().why, "quota");
-    store.pending_handoff_clear(1).unwrap();
-    assert!(store.pending_handoff_get(1).unwrap().is_none());
-
     // Cooldowns
-    store.member_cooldown_set(1, 500, "quota").unwrap();
+    store.member_cooldown_set(1, 500, "repeated harness errors").unwrap();
     assert!(store.member_cooldown_active(1, 400).unwrap().is_some());
     assert!(store.member_cooldown_active(1, 500).unwrap().is_none());
     store.member_cooldown_clear(1).unwrap();
@@ -1691,9 +1880,10 @@ fn layout_31_upgrades_to_32_flattening_multi_role_members_and_archiving_task_con
     let t1 = store.task(1).unwrap().unwrap();
     assert_eq!(t1.assignee, Some(1));
     assert_eq!(t1.route.map(|r| r.role), Some(MemberRole::Reviewer));
+    // Its backup, a member of its own since layout 47, holds its member's role and tier.
     let backup = store.member(2).unwrap().unwrap();
-    assert!(backup.roles.is_empty(), "backup keeps empty roles");
-    assert!(backup.slots().is_empty());
+    assert_eq!(backup.roles, vec![MemberRole::Worker]);
+    assert_eq!(backup.slots(), vec![(MemberRole::Worker, Some(Tier::Standard))]);
 
     // Task conversation archiving & lookup for `--after` and Worker History (`A2-04`).
     store.conversation_set(1, Some(1), "codex", "sess-t1", 100).unwrap();
@@ -1755,7 +1945,9 @@ fn a_store_of_layout_33_upgrades_cleanly_to_34() {
     let lead1 = store.member(3).unwrap().unwrap();
     let lead1_bk = store.member(4).unwrap().unwrap();
     assert!(chief.standing() && lead1.standing());
-    assert!(!lead1_bk.standing(), "Lead backup is not a standing seat");
+    // Its former backup is a Lead of its own since layout 47: a standing seat, holding the lead role.
+    assert!(lead1_bk.standing(), "a former Lead backup is a Lead of its own");
+    assert_eq!((lead1_bk.roles.as_slice(), lead1_bk.tier), ([MemberRole::Lead].as_slice(), None));
     // Legacy tier-less route_role (named_role) cleared; tiered route preserved.
     assert_eq!(store.task(1).unwrap().unwrap().route, None);
     assert_eq!(
@@ -1774,26 +1966,18 @@ fn a_store_of_layout_33_upgrades_cleanly_to_34() {
     let solo_draft = store.message(20).unwrap().unwrap();
     assert_eq!(solo_draft.to, Party::Member(20));
     assert_eq!(solo_draft.withheld, Some(cf_proto::Withheld::Pending));
-    // switches.swap defaults to false and round-trips true + why.
-    let existing_sw = store.switch_of(2).unwrap().unwrap();
-    assert!(!existing_sw.swap && existing_sw.why.is_none());
-    store
-        .switch_set(
-            3,
-            &Switch {
-                harness: "codex".into(),
-                model: Some("gpt-5".into()),
-                effort: None,
-                model_name: None,
-                asked_at_ms: 99,
-                swap: true,
-                why: Some("quota exhausted".into()),
-                skip_history: false,
-            },
-        )
-        .unwrap();
-    let swapped = store.switch_of(3).unwrap().unwrap();
-    assert!(swapped.swap && swapped.why.as_deref() == Some("quota exhausted"));
+    // A person's waiting Switch is kept, and one set now round-trips whole.
+    assert!(store.switch_of(2).unwrap().is_some());
+    let switch = Switch {
+        harness: "codex".into(),
+        model: Some("gpt-5".into()),
+        effort: None,
+        model_name: None,
+        asked_at_ms: 99,
+        skip_history: false,
+    };
+    store.switch_set(3, &switch).unwrap();
+    assert_eq!(store.switch_of(3).unwrap(), Some(switch));
     // Tier-less route (Lead) round-trips and appears in waiting_for_a_slot.
     let feat = store.task_add(1, "Feature X", "Build X", 50).unwrap();
     store.task_set_route(feat.id, Some(Route { role: MemberRole::Lead, tier: None, asked: None })).unwrap();
@@ -1969,7 +2153,6 @@ fn removing_a_project_and_deleting_a_task_scan_no_table_and_build_no_autoindex()
         "DELETE FROM earlier_conversations WHERE member_id IN (SELECT id FROM members WHERE project_id = ?1)",
         "UPDATE tasks SET parent_feature_id = NULL, continue_from_task_id = NULL WHERE project_id = ?1",
         "DELETE FROM tasks WHERE project_id = ?1",
-        "UPDATE members SET backup_of = NULL WHERE project_id = ?1",
         "DELETE FROM members WHERE project_id = ?1",
         "DELETE FROM projects WHERE id = ?1",
         "DELETE FROM tasks WHERE id = ?1",
@@ -2075,8 +2258,6 @@ fn a_store_of_layout_36_upgrades_to_37_with_a_waiting_switch_writing_its_handove
             effort: Some("high".into()),
             model_name: Some("GPT-5".into()),
             asked_at_ms: 20,
-            swap: false,
-            why: None,
             skip_history: false,
         }
     );
@@ -2086,8 +2267,6 @@ fn a_store_of_layout_36_upgrades_to_37_with_a_waiting_switch_writing_its_handove
         effort: None,
         model_name: None,
         asked_at_ms: 30,
-        swap: false,
-        why: None,
         skip_history: true,
     };
     store.switch_set(3, &fresh).unwrap();
@@ -2246,7 +2425,7 @@ fn role_rules(role: MemberRole, text: &str) -> cf_proto::RoleRules {
 /// opened again, empty blocks left out of the row, and read back in canonical form.
 #[test]
 fn global_rules_read_empty_until_written_and_back_in_role_order() {
-    assert_eq!(crate::schema::SCHEMA_VERSION, 46);
+    assert_eq!(crate::schema::SCHEMA_VERSION, 47);
     let tmp = tempfile::tempdir().unwrap();
     let path = tmp.path().join("board.sqlite3");
     {
@@ -2440,19 +2619,9 @@ fn quota_work(ledger: &Ledger) -> StopRun {
     StopRun { member_id: 1, task_id: Some(1), pane_id: "pane".into(), run_gen: 7, host_open: ledger.host_open() }
 }
 
-fn quota_fact() -> Refusal {
-    Refusal {
-        member_id: 1,
-        task_id: Some(1),
-        kind: RefusalKind::Usage,
-        heading: "Fable limit reached".into(),
-        at_ms: 100,
-        provider_reset_ms: Some(500),
-        coverage: RefusalCoverage::Held(HeldWhy::NoBackup),
-        to_member_id: None,
-        told: false,
-        stage_id: None,
-    }
+/// A usage refusal as a harness's record confirmed it.
+fn usage_refused(at_ms: u64, provider_reset_ms: Option<u64>) -> BlockEvidence<'static> {
+    BlockEvidence { kind: RefusalKind::Usage, heading: "Fable limit reached", at_ms, provider_reset_ms }
 }
 
 fn quota_request(run: HandoffRun<'_>) -> HandoffRequest<'_> {
@@ -2461,7 +2630,7 @@ fn quota_request(run: HandoffRun<'_>) -> HandoffRequest<'_> {
         from_member: 1,
         to_member: 2,
         why: "move",
-        asked_by: Party::Board,
+        asked_by: Party::Person,
         run,
         reservation: None,
     }
@@ -2472,68 +2641,10 @@ fn quota_reservation(op_id: &str) -> Reservation<'_> {
 }
 
 #[test]
-fn quota_attempts_standing_uniqueness_notes_and_deletion() {
-    let ledger = Ledger::in_memory().unwrap();
-    quota_work(&ledger);
-    let mut seat = Refusal {
-        task_id: None,
-        kind: RefusalKind::Credit,
-        heading: "account out of credit".into(),
-        provider_reset_ms: None,
-        coverage: RefusalCoverage::Swapped,
-        to_member_id: Some(3),
-        ..quota_fact()
-    };
-    ledger.refusal_record(&quota_fact()).unwrap();
-    assert!(ledger.refusal_record(&quota_fact()).is_err());
-    ledger.refusal_record(&seat).unwrap();
-    assert!(ledger.refusal_record(&seat).is_err());
-    assert_eq!(ledger.member_refusals(1).unwrap().len(), 2);
-    ledger.exec("DELETE FROM members WHERE id = 3", []).unwrap();
-    seat.to_member_id = None;
-    assert_eq!(ledger.refusal(1, None).unwrap(), Some(seat.clone()));
-    ledger.refusal_end(1, None).unwrap();
-    seat.coverage = RefusalCoverage::Blocked;
-    seat.to_member_id = Some(2);
-    ledger.refusal_record(&seat).unwrap();
-    assert_eq!(ledger.refusal(1, None).unwrap(), Some(seat.clone()));
-    for why in [
-        HeldWhy::AlreadySwapped,
-        HeldWhy::BackupBusy(2),
-        HeldWhy::BackupLeft,
-        HeldWhy::BackupStopped,
-        HeldWhy::BackupHeld(BackupHold::Model),
-        HeldWhy::BackupHeld(BackupHold::Errors),
-        HeldWhy::BackupHeld(BackupHold::Other),
-    ] {
-        ledger.refusal_end(1, None).unwrap();
-        seat.coverage = RefusalCoverage::Held(why);
-        ledger.refusal_record(&seat).unwrap();
-        assert_eq!(ledger.refusal(1, None).unwrap(), Some(seat.clone()));
-        assert!(ledger.refusal_mark_told(1).unwrap());
-        assert!(!ledger.refusal_mark_told(1).unwrap());
-        assert!(ledger.refusal(1, None).unwrap().unwrap().told);
-    }
-    assert!(!ledger.task(1).unwrap().unwrap().told);
-    assert!(ledger.task_held(1).unwrap());
-    assert!(!ledger.task_held(2).unwrap());
-    ledger.task_delete(1, 150).unwrap();
-    assert_eq!(ledger.member_refusals(1).unwrap().len(), 1);
-    ledger.project_remove(1).unwrap();
-    assert!(ledger.member_refusals(1).unwrap().is_empty());
-}
-
-#[test]
-fn quota_ending_hold_replacement_and_receipts_are_one_atomic_change() {
+fn staged_move_replacement_and_receipts_are_one_atomic_change() {
     let ledger = Ledger::in_memory().unwrap();
     let run = quota_work(&ledger);
-    ledger
-        .atomic::<_, LedgerError>(|| {
-            ledger.refusal_record(&quota_fact())?;
-            ledger.protect_stop(&run)?;
-            Ok(())
-        })
-        .unwrap();
+    ledger.protect_stop(&run).unwrap();
     let x = HandoffRequest {
         asked_by: Party::Member(3),
         reservation: Some(quota_reservation("X")),
@@ -2582,19 +2693,14 @@ fn quota_ending_hold_replacement_and_receipts_are_one_atomic_change() {
     assert_eq!(receipt("X").reply_json, "superseded");
     assert_eq!(receipt("X").pending_stage, None);
     assert_eq!(receipt("Y").pending_stage, Some(second));
-    assert_eq!(ledger.task_refusal(1).unwrap(), Some(quota_fact()));
     assert_eq!(ledger.stop_protection(&run).unwrap().unwrap().stage_id, None);
     assert!(ledger.pending_handoff_discard(1, first).is_err());
-    ledger.pending_handoff_clear(1).unwrap();
-    ledger.pending_handoff_seed_legacy(1, 1, 3, "legacy", 102).unwrap();
-    assert_eq!(ledger.pending_handoff_get(1).unwrap().unwrap().stage_id, second);
     let finish = |id| ledger.pending_handoff_finish(1, id, HandoffOutcome::Moved, Some("moved"), 104);
     assert!(matches!(finish(second), Err(LedgerError::StopUnconfirmed)));
     assert!(ledger.record_stop_proof(&run, 103).unwrap());
     assert!(finish(first).is_err());
     assert!(ledger.pending_handoff_finish(1, first, HandoffOutcome::Blocked, Some("blocked"), 104).is_err());
     assert!(ledger.pending_handoff_finish(1, second, HandoffOutcome::Moved, None, 104).is_err());
-    assert_eq!(ledger.task_refusal(1).unwrap(), Some(quota_fact()));
     assert_eq!(receipt("Y").pending_stage, Some(second));
     ledger
         .atomic::<_, LedgerError>(|| {
@@ -2607,20 +2713,20 @@ fn quota_ending_hold_replacement_and_receipts_are_one_atomic_change() {
     assert!(matches!(ledger.pending_handoff_stage(y, None, None, 105), Err(LedgerError::ReceiptExists)));
     assert!(finish(second).is_err());
     assert!(ledger.pending_handoff_get(1).unwrap().is_none());
-    let origin = ledger.task_refusal(1).unwrap().unwrap();
-    assert_eq!(origin.member_id, 1);
-    assert_eq!(origin.coverage, RefusalCoverage::Moved(Party::Member(3)));
-    assert_eq!(origin.to_member_id, Some(2));
-    assert!(!ledger.task_held(1).unwrap());
-    assert!(ledger.member_refusals(2).unwrap().is_empty());
-    let backup = Refusal { member_id: 2, coverage: RefusalCoverage::Held(HeldWhy::AlreadyMoved), ..quota_fact() };
-    ledger.refusal_record(&backup).unwrap();
-    assert!(ledger.task_held(1).unwrap());
-    assert_eq!(ledger.task_refusal(1).unwrap().unwrap(), backup);
-    assert_eq!(ledger.refusal(1, Some(1)).unwrap().unwrap(), origin);
-    ledger.task_refusals_end(1).unwrap();
-    assert!(ledger.task_refusal(1).unwrap().is_none());
-    assert!(ledger.member_refusals(1).unwrap().is_empty());
+    assert_eq!(ledger.task(1).unwrap().unwrap().assignee, Some(2));
+}
+
+/// The board makes no move of its own: a stage asked by no one is refused and writes nothing.
+#[test]
+fn the_board_stages_no_move_of_its_own() {
+    let ledger = Ledger::in_memory().unwrap();
+    let run = quota_work(&ledger);
+    for asked in [HandoffRun::Begin(&run), HandoffRun::AfterTurn, HandoffRun::AwaitTurn(&run)] {
+        let board = HandoffRequest { asked_by: Party::Board, ..quota_request(asked) };
+        assert!(matches!(ledger.pending_handoff_stage(board, None, None, 100), Err(LedgerError::StaleHandoff)));
+        assert!(ledger.pending_handoff_get(1).unwrap().is_none());
+        assert!(ledger.stop_protection(&run).unwrap().is_none());
+    }
 }
 
 #[test]
@@ -2647,7 +2753,6 @@ fn quota_stop_proof_is_bound_to_the_run_and_retired_key_not_the_stage() {
     assert!(store.record_stop_proof(&seat, 2).unwrap());
     assert!(!store.record_stop_proof(&seat, 3).unwrap());
     assert!(!store.stop_unproven(1, None).unwrap());
-    assert!(store.member_refusals(1).unwrap().is_empty());
     drop(store);
     let store = Ledger::open(&path).unwrap();
     assert_eq!(store.host_open(), old.host_open + 1);
@@ -2676,13 +2781,9 @@ fn quota_interrupted_reservation_reopens_blocked_with_or_without_proof() {
         let path = tmp.path().join("board.sqlite3");
         let store = Ledger::open(&path).unwrap();
         let run = quota_work(&store);
-        store.refusal_record(&quota_fact()).unwrap();
         let protection = store.protect_stop(&run).unwrap();
-        let request = HandoffRequest {
-            asked_by: Party::Person,
-            reservation: Some(quota_reservation("X")),
-            ..quota_request(HandoffRun::Join(&run))
-        };
+        let request =
+            HandoffRequest { reservation: Some(quota_reservation("X")), ..quota_request(HandoffRun::Join(&run)) };
         let first = store.pending_handoff_stage(request, None, None, 100).unwrap();
         if proven {
             assert!(store.record_stop_proof(&run, 110).unwrap());
@@ -2698,8 +2799,6 @@ fn quota_interrupted_reservation_reopens_blocked_with_or_without_proof() {
             assert_eq!((h.stage_id, h.protection_id), (first, Some(protection)));
             assert_eq!(store.latest_stop(1, Some(1)).unwrap().unwrap().run, run);
             assert_eq!(store.task(1).unwrap().unwrap().assignee, Some(1));
-            assert_eq!(store.task_refusal(1).unwrap().unwrap().coverage, RefusalCoverage::Blocked);
-            assert!(store.task_held(1).unwrap());
             assert!(store.pending_handoff_finish(1, first, HandoffOutcome::Moved, None, 112).is_err());
             assert!(store.pending_handoff_stage(request, Some(first), None, 112).is_err());
             assert!(!store.record_stop_proof(&run, 113).unwrap());
@@ -2711,12 +2810,13 @@ fn quota_interrupted_reservation_reopens_blocked_with_or_without_proof() {
         let moved = store.pending_handoff_finish(1, next, HandoffOutcome::Moved, Some("moved"), 121);
         if proven {
             moved.unwrap();
-            assert_eq!(store.refusal(1, Some(1)).unwrap().unwrap().coverage, RefusalCoverage::Moved(Party::Person));
             assert!(!store.stop_unproven(1, Some(1)).unwrap());
+            assert!(store.pending_handoff_get(1).unwrap().is_none());
         } else {
             assert!(matches!(moved, Err(LedgerError::StopUnconfirmed)));
             store.pending_handoff_finish(1, next, HandoffOutcome::Blocked, Some("blocked"), 121).unwrap();
             assert!(store.stop_unproven(1, Some(1)).unwrap());
+            assert!(store.pending_handoff_get(1).unwrap().unwrap().blocked);
         }
         assert_eq!(store.operation_receipt_get("lead", "X").unwrap().unwrap().reply_json, "blocked");
         let y = store.operation_receipt_get("lead", "Y").unwrap().unwrap();
@@ -2726,23 +2826,20 @@ fn quota_interrupted_reservation_reopens_blocked_with_or_without_proof() {
 }
 
 /// A store opened beside its running host claims no generation and ends none of that host's
-/// waits: its protected stop, staged move and pending receipt stay as they were, and the host
-/// still proves its own stop. A host's own open after it claims the next generation and ends
-/// them as ever. A store of another layout, or none, is refused and left as it is.
+/// waits: its protected stop, staged move, pending receipt and claimed retry stay as they were,
+/// and the host still proves its own stop. A host's own open after it claims the next generation
+/// and ends them as ever. A store of another layout, or none, is refused and left as it is.
 #[test]
 fn a_store_opened_beside_its_host_claims_no_generation_and_leaves_its_waits() {
     let tmp = tempfile::tempdir().unwrap();
     let path = tmp.path().join("board.sqlite3");
     let host = Ledger::open(&path).unwrap();
     let run = quota_work(&host);
-    host.refusal_record(&quota_fact()).unwrap();
     let protection = host.protect_stop(&run).unwrap();
-    let request = HandoffRequest {
-        asked_by: Party::Person,
-        reservation: Some(quota_reservation("X")),
-        ..quota_request(HandoffRun::Join(&run))
-    };
+    let request = HandoffRequest { reservation: Some(quota_reservation("X")), ..quota_request(HandoffRun::Join(&run)) };
     let stage = host.pending_handoff_stage(request, None, None, 100).unwrap();
+    let (block, _) = host.member_block_record(1, Some(2), &usage_refused(100, None)).unwrap();
+    let attempt = host.member_retry_claim(block.key(), RetryTrigger::Manual, 100).unwrap();
     let generation = |store: &Ledger| {
         store.conn().query_row("SELECT host_open FROM host_generation", [], |row| row.get::<_, i64>(0)).unwrap()
     };
@@ -2753,7 +2850,7 @@ fn a_store_opened_beside_its_host_claims_no_generation_and_leaves_its_waits() {
         assert!(!h.blocked);
         assert_eq!((h.stage_id, h.protection_id), (stage, Some(protection)));
         assert_eq!(beside.operation_receipt_get("lead", "X").unwrap().unwrap().pending_stage, Some(stage));
-        assert_eq!(beside.task_refusal(1).unwrap().unwrap().coverage, host.task_refusal(1).unwrap().unwrap().coverage);
+        assert_eq!(beside.member_block(1).unwrap().unwrap().attempt, Some(attempt));
     }
     assert!(host.record_stop_proof(&run, 110).unwrap());
     drop(host);
@@ -2764,6 +2861,7 @@ fn a_store_opened_beside_its_host_claims_no_generation_and_leaves_its_waits() {
     assert!(next.pending_handoff_get(1).unwrap().unwrap().blocked);
     let receipt = next.operation_receipt_get("lead", "X").unwrap().unwrap();
     assert_eq!((receipt.pending_stage, receipt.reply_json.as_str()), (None, "blocked"));
+    assert_eq!(next.member_block(1).unwrap().unwrap().attempt, None);
     drop(next);
 
     let kept = tmp.path().join("kept.sqlite3");
@@ -2788,7 +2886,7 @@ fn a_store_opened_beside_its_host_claims_no_generation_and_leaves_its_waits() {
 fn manual_after_turn_request_is_bound_to_its_run() {
     let store = Ledger::in_memory().unwrap();
     let run = quota_work(&store);
-    let asked = |run| HandoffRequest { asked_by: Party::Person, ..quota_request(HandoffRun::AwaitTurn(run)) };
+    let asked = |run| quota_request(HandoffRun::AwaitTurn(run));
     let first = store.pending_handoff_stage(asked(&run), None, None, 100).unwrap();
     let bound = store.stop_protection(&run).unwrap().unwrap();
     assert_eq!(bound.stage_id, Some(first));
@@ -2838,8 +2936,7 @@ fn manual_after_turn_request_is_bound_to_its_run() {
 fn manual_after_turn_request_is_made_on_its_runs_proof_only() {
     let store = Ledger::in_memory().unwrap();
     let run = quota_work(&store);
-    let request = HandoffRequest { asked_by: Party::Person, ..quota_request(HandoffRun::AwaitTurn(&run)) };
-    let stage = store.pending_handoff_stage(request, None, None, 100).unwrap();
+    let stage = store.pending_handoff_stage(quota_request(HandoffRun::AwaitTurn(&run)), None, None, 100).unwrap();
     assert!(store.pending_after_turn_begin(1, stage).is_err());
     assert!(store.pending_handoff_finish(1, stage, HandoffOutcome::Moved, None, 101).is_err());
     assert!(store.record_stop_proof(&run, 102).unwrap());
@@ -2850,32 +2947,22 @@ fn manual_after_turn_request_is_made_on_its_runs_proof_only() {
     assert!(store.stop_protection(&run).unwrap().unwrap().proven_at_ms.is_some());
 }
 
+/// A stage taken over by another for the same run, then not committed: the task stays with its
+/// member, and only the current stage can say so.
 #[test]
 fn quota_staged_move_supersession_and_prevented_commit() {
     let ledger = Ledger::in_memory().unwrap();
     let run = quota_work(&ledger);
     let first = ledger.pending_handoff_stage(quota_request(HandoffRun::Begin(&run)), None, None, 100).unwrap();
-    let mut moving =
-        Refusal { stage_id: Some(first), coverage: RefusalCoverage::Moving, to_member_id: Some(2), ..quota_fact() };
-    ledger.refusal_record(&moving).unwrap();
     let second = ledger.pending_handoff_stage(quota_request(HandoffRun::Join(&run)), Some(first), None, 101).unwrap();
-    moving.stage_id = Some(second);
-    assert_eq!(ledger.task_refusal(1).unwrap(), Some(moving.clone()));
     assert_eq!(ledger.stop_protection(&run).unwrap().unwrap().stage_id, Some(first));
     assert!(ledger.record_stop_proof(&run, 103).unwrap());
     let finish = |stage| ledger.pending_handoff_finish(1, stage, HandoffOutcome::MoveNotCommitted, None, 104);
     assert!(finish(first).is_err());
-    assert_eq!(ledger.task_refusal(1).unwrap(), Some(moving));
+    assert_eq!(ledger.pending_handoff_get(1).unwrap().unwrap().stage_id, second);
     finish(second).unwrap();
     assert!(ledger.pending_handoff_get(1).unwrap().is_none());
-    let held = ledger.task_refusal(1).unwrap().unwrap();
-    assert_eq!(held.coverage, RefusalCoverage::Held(HeldWhy::MoveNotCommitted));
-    assert_eq!(held.stage_id, None);
-    assert_eq!(held.to_member_id, Some(2));
-    assert!(ledger.task_held(1).unwrap());
     assert_eq!(ledger.task(1).unwrap().unwrap().assignee, Some(1));
-    ledger.refusal_end(1, Some(1)).unwrap();
-    assert!(!ledger.task_held(1).unwrap());
 }
 
 #[test]
@@ -2884,8 +2971,7 @@ fn quota_after_turn_and_stage_cascades_do_not_grant_proof() {
     let path = tmp.path().join("board.sqlite3");
     let store = Ledger::open(&path).unwrap();
     let base = quota_work(&store);
-    let after = HandoffRequest { asked_by: Party::Person, ..quota_request(HandoffRun::AfterTurn) };
-    let id = store.pending_handoff_stage(after, None, None, 100).unwrap();
+    let id = store.pending_handoff_stage(quota_request(HandoffRun::AfterTurn), None, None, 100).unwrap();
     drop(store);
     let store = Ledger::open(&path).unwrap();
     let h = store.pending_handoff_get(1).unwrap().unwrap();
@@ -2898,25 +2984,17 @@ fn quota_after_turn_and_stage_cascades_do_not_grant_proof() {
         HandoffRequest { reservation: Some(quota_reservation("X")), ..quota_request(HandoffRun::Begin(&run)) };
     let next = store.pending_handoff_stage(request, None, None, 102).unwrap();
     assert!(next > id);
-    store
-        .refusal_record(&Refusal {
-            coverage: RefusalCoverage::Moving,
-            stage_id: Some(next),
-            to_member_id: Some(2),
-            ..quota_fact()
-        })
-        .unwrap();
+    // Its target deleted, the stage goes with its pending reply; the stop it began stays unproven.
     store.exec("DELETE FROM members WHERE id = 2", []).unwrap();
     assert!(store.pending_handoff_get(1).unwrap().is_none());
     assert!(store.operation_receipt_get("lead", "X").unwrap().is_none());
-    assert_eq!(store.task_refusal(1).unwrap().unwrap().coverage, RefusalCoverage::Held(HeldWhy::BackupLeft));
     assert!(store.stop_unproven(1, Some(1)).unwrap());
+    assert_eq!(store.task(1).unwrap().unwrap().assignee, Some(1));
     let replace = HandoffRequest { to_member: 3, run: HandoffRun::Join(&run), ..request };
     store.pending_handoff_stage(replace, None, None, 104).unwrap();
     store.task_delete(1, 105).unwrap();
     assert!(store.pending_handoff_get(1).unwrap().is_none());
     assert!(store.operation_receipt_get("lead", "X").unwrap().is_none());
-    assert!(store.refusal(1, Some(1)).unwrap().is_none());
     assert!(store.stop_unproven(1, Some(1)).unwrap());
 }
 
@@ -2925,21 +3003,13 @@ fn quota_late_proof_releases_the_key_but_cannot_complete_a_blocked_operation() {
     let store = Ledger::in_memory().unwrap();
     let run = quota_work(&store);
     let id = store.pending_handoff_stage(quota_request(HandoffRun::Begin(&run)), None, None, 100).unwrap();
-    store
-        .refusal_record(&Refusal {
-            stage_id: Some(id),
-            coverage: RefusalCoverage::Moving,
-            to_member_id: Some(2),
-            ..quota_fact()
-        })
-        .unwrap();
     store.pending_handoff_finish(1, id, HandoffOutcome::Blocked, None, 101).unwrap();
     assert!(store.stop_unproven(1, Some(1)).unwrap());
     assert!(store.pending_handoff_get(1).unwrap().unwrap().blocked);
     assert!(store.record_stop_proof(&run, 102).unwrap());
     assert!(!store.stop_unproven(1, Some(1)).unwrap());
     assert!(store.pending_handoff_finish(1, id, HandoffOutcome::Moved, None, 103).is_err());
-    assert!(store.task_held(1).unwrap());
+    assert!(store.pending_handoff_get(1).unwrap().unwrap().blocked);
     let fresh = store.pending_handoff_stage(quota_request(HandoffRun::Join(&run)), Some(id), None, 104).unwrap();
     store
         .atomic::<_, LedgerError>(|| {
@@ -2947,49 +3017,9 @@ fn quota_late_proof_releases_the_key_but_cannot_complete_a_blocked_operation() {
             store.task_set_assignee(1, Some(2), 105)
         })
         .unwrap();
-    assert_eq!(store.task_refusal(1).unwrap().unwrap().coverage, RefusalCoverage::Moved(Party::Board));
-    assert!(!store.task_held(1).unwrap());
+    assert!(store.pending_handoff_get(1).unwrap().is_none());
+    assert_eq!(store.task(1).unwrap().unwrap().assignee, Some(2));
     assert!(!store.stop_unproven(1, Some(2)).unwrap());
-}
-
-#[test]
-fn quota_automatic_move_interrupted_before_commit_never_moves_on_reopen() {
-    for proven in [false, true] {
-        let tmp = tempfile::tempdir().unwrap();
-        let path = tmp.path().join("board.sqlite3");
-        let store = Ledger::open(&path).unwrap();
-        let run = quota_work(&store);
-        let stage = store.pending_handoff_stage(quota_request(HandoffRun::Begin(&run)), None, None, 100).unwrap();
-        store
-            .refusal_record(&Refusal {
-                stage_id: Some(stage),
-                coverage: RefusalCoverage::Moving,
-                to_member_id: Some(2),
-                ..quota_fact()
-            })
-            .unwrap();
-        if proven {
-            assert!(store.record_stop_proof(&run, 101).unwrap());
-        }
-        drop(store);
-        for _ in 0..2 {
-            let store = Ledger::open(&path).unwrap();
-            let fact = store.task_refusal(1).unwrap().unwrap();
-            assert_eq!(fact.to_member_id, Some(2));
-            assert_eq!(store.task(1).unwrap().unwrap().assignee, Some(1));
-            assert!(store.task_held(1).unwrap());
-            assert!(store.pending_handoff_finish(1, stage, HandoffOutcome::Moved, None, 102).is_err());
-            if proven {
-                assert!(store.pending_handoff_get(1).unwrap().is_none());
-                assert_eq!(fact.coverage, RefusalCoverage::Held(HeldWhy::MoveNotCommitted));
-                assert_eq!(fact.stage_id, None);
-            } else {
-                assert!(store.pending_handoff_get(1).unwrap().unwrap().blocked);
-                assert_eq!(fact.coverage, RefusalCoverage::Blocked);
-                assert_eq!(fact.stage_id, Some(stage));
-            }
-        }
-    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -3012,23 +3042,15 @@ fn blocked_target_deleted(proof: StopProof) {
         }
         let store = Ledger::open(&path).unwrap();
         let run = quota_work(&store);
-        store.refusal_record(&quota_fact()).unwrap();
         let guard = store.protect_stop(&run).unwrap();
-        let x = HandoffRequest {
-            asked_by: Party::Person,
-            reservation: Some(quota_reservation("X")),
-            ..quota_request(HandoffRun::Join(&run))
-        };
+        let x = HandoffRequest { reservation: Some(quota_reservation("X")), ..quota_request(HandoffRun::Join(&run)) };
         let old = store.pending_handoff_stage(x, None, None, 100).unwrap();
         store.pending_handoff_finish(1, old, HandoffOutcome::Blocked, Some("blocked"), 101).unwrap();
-        let blocked =
-            Refusal { coverage: RefusalCoverage::Blocked, stage_id: Some(old), to_member_id: Some(2), ..quota_fact() };
         let receipt_x = store.operation_receipt_get("lead", "X").unwrap().unwrap();
         assert_eq!(receipt_x.reply_json, "blocked");
         assert!(receipt_x.pending_stage.is_none());
         store.member_leave(2, 102).unwrap();
         assert!(store.member(2).unwrap().is_some());
-        assert_eq!(store.task_refusal(1).unwrap(), Some(blocked.clone()));
         let stage = store.pending_handoff_get(1).unwrap().unwrap();
         assert!(stage.blocked);
         assert_eq!((stage.stage_id, stage.protection_id), (old, Some(guard)));
@@ -3037,22 +3059,16 @@ fn blocked_target_deleted(proof: StopProof) {
             assert!(store.record_stop_proof(&run, 103).unwrap());
         }
         store.exec("DELETE FROM members WHERE id = 2", []).unwrap();
-        let orphan = store.task_refusal(1).unwrap().unwrap();
-        assert_eq!(orphan.coverage, RefusalCoverage::Blocked);
-        assert_eq!(orphan.to_member_id, None);
         assert!(store.pending_handoff_get(1).unwrap().is_none());
         assert_eq!(store.stop_unproven(1, Some(1)).unwrap(), proof != StopProof::BeforeDeletion);
         if proof == StopProof::AfterDeletion {
             assert!(store.record_stop_proof(&run, 104).unwrap());
         }
-        assert!(store.task_held(1).unwrap());
         assert_eq!(store.task(1).unwrap().unwrap().assignee, Some(1));
         drop(store);
 
         let store = Ledger::open(&path).unwrap();
-        assert_eq!(store.task_refusal(1).unwrap().unwrap(), orphan);
         assert_eq!(store.task(1).unwrap().unwrap().assignee, Some(1));
-        assert!(store.task_held(1).unwrap());
         assert!(store.pending_handoff_get(1).unwrap().is_none());
         assert_eq!(store.stop_protection(&run).unwrap().unwrap().id, guard);
         assert_eq!(store.stop_unproven(1, Some(1)).unwrap(), proof == StopProof::Lost);
@@ -3060,11 +3076,6 @@ fn blocked_target_deleted(proof: StopProof) {
         assert_eq!(store.operation_receipt_get("lead", "X").unwrap().unwrap(), receipt_x);
 
         let y = HandoffRequest { to_member: 3, reservation: Some(quota_reservation("Y")), ..x };
-        let another = StopRun { host_open: store.host_open(), ..run.clone() };
-        let begin = HandoffRequest { run: HandoffRun::Begin(&another), ..y };
-        assert!(store.pending_handoff_stage(begin, None, None, 106).is_err());
-        assert!(store.stop_protection(&another).unwrap().is_none());
-        assert_eq!(store.task_refusal(1).unwrap().unwrap(), orphan);
         let fresh = store.pending_handoff_stage(y, None, None, 106).unwrap();
         assert!(fresh > old);
         assert!(store.pending_handoff_discard(1, old).is_err());
@@ -3075,27 +3086,23 @@ fn blocked_target_deleted(proof: StopProof) {
             store.task_set_assignee(1, Some(3), 108)?;
             store.pending_handoff_finish(1, fresh, HandoffOutcome::Moved, Some("moved"), 108)
         });
-        let (coverage, reply) = if proof == StopProof::Lost {
+        let reply = if proof == StopProof::Lost {
             assert!(matches!(moved, Err(LedgerError::StopUnconfirmed)));
             assert_eq!(store.task(1).unwrap().unwrap().assignee, Some(1));
             store.pending_handoff_finish(1, fresh, HandoffOutcome::Blocked, Some("blocked"), 109).unwrap();
             assert!(store.stop_unproven(1, Some(1)).unwrap());
-            (RefusalCoverage::Blocked, "blocked")
+            assert!(store.pending_handoff_get(1).unwrap().unwrap().blocked);
+            "blocked"
         } else {
             moved.unwrap();
             assert_eq!(store.task(1).unwrap().unwrap().assignee, Some(3));
             assert!(store.pending_handoff_get(1).unwrap().is_none());
-            (RefusalCoverage::Moved(Party::Person), "moved")
+            "moved"
         };
         let receipt_y = store.operation_receipt_get("lead", "Y").unwrap().unwrap();
         assert_eq!(receipt_y.reply_json, reply);
         assert!(receipt_y.pending_stage.is_none());
         assert_eq!(store.operation_receipt_get("lead", "X").unwrap().unwrap(), receipt_x);
-        let origin = Refusal { coverage, to_member_id: Some(3), stage_id: Some(fresh), ..blocked };
-        assert_eq!(store.refusal(1, Some(1)).unwrap(), Some(origin.clone()));
-        assert_eq!(store.task_refusal(1).unwrap(), Some(origin));
-        assert_eq!(store.task_held(1).unwrap(), proof == StopProof::Lost);
-        assert_eq!(orphan.stage_id, None);
     }
 }
 
@@ -3206,9 +3213,7 @@ fn member_leave_and_task_delete_clear_their_reminders_and_no_others() {
     let ledger = Ledger::in_memory().unwrap();
     let project = ledger.project_add("p", "P", "/work/p", 1).unwrap();
     let w1 = ledger.member_add(&member(project.id, "w1", MemberRole::Worker, "p-1"), 1).unwrap();
-    let mut b_spec = member(project.id, "b1", MemberRole::Worker, "p-b1");
-    b_spec.backup_of = Some(w1.id);
-    let b1 = ledger.member_add(&b_spec, 1).unwrap();
+    let b1 = ledger.member_add(&member(project.id, "b1", MemberRole::Worker, "p-b1"), 1).unwrap();
     let w2 = ledger.member_add(&member(project.id, "w2", MemberRole::Worker, "p-2"), 1).unwrap();
     let t1 = ledger.task_add(project.id, "One", "Do one", 1).unwrap();
     let t2 = ledger.task_add(project.id, "Two", "Do two", 1).unwrap();
@@ -3233,11 +3238,12 @@ fn member_leave_and_task_delete_clear_their_reminders_and_no_others() {
     assert!(ledger.reminder_of(w2.id, None).unwrap().is_some());
     assert!(ledger.reminder_of(w2.id, Some(t2.id)).unwrap().is_some());
 
-    // Soft-leaving a member removes its and its backup's reminders, leaving other members intact.
+    // Soft-leaving a member removes its own reminders alone: no other member leaves with it.
     assert_eq!(ledger.reminder_set(&reminder(b1.id, None, 99)).unwrap(), ReminderSet::Written);
     ledger.member_leave(w1.id, 3).unwrap();
     assert_eq!(ledger.reminder_of(w1.id, None).unwrap(), None);
-    assert_eq!(ledger.reminder_of(b1.id, None).unwrap(), None);
+    assert!(ledger.reminder_of(b1.id, None).unwrap().is_some());
+    assert!(!ledger.member(b1.id).unwrap().unwrap().left);
     assert!(ledger.reminder_of(w2.id, None).unwrap().is_some());
     assert!(ledger.reminder_of(w2.id, Some(t2.id)).unwrap().is_some());
 
@@ -3272,7 +3278,10 @@ fn a_populated_store_of_layout_41_brought_up_keeps_every_row_and_reads_finished_
     };
 
     let store = Ledger::open(&path).unwrap();
-    assert_eq!(rows_of(&store.conn()), as_layout_46(as_layout_45(as_layout_44(as_layout_43(as_layout_42(before))))));
+    assert_eq!(
+        rows_of(&store.conn()),
+        as_layout_47(as_layout_46(as_layout_45(as_layout_44(as_layout_43(as_layout_42(before))))))
+    );
     assert_eq!(store.conn().query_row("PRAGMA user_version", [], |row| row.get::<_, i64>(0)).unwrap(), SCHEMA_VERSION);
     for (id, satisfies) in [(11, true), (12, true), (13, false), (14, false)] {
         let task = store.task(id).unwrap().unwrap();
@@ -3386,7 +3395,7 @@ fn a_populated_store_of_layout_42_brought_up_loses_own_hands_alone() {
     let empty: Vec<&str> = before.iter().filter(|(_, rows)| rows.is_empty()).map(|(table, _)| table.as_str()).collect();
     assert!(empty.is_empty(), "every table holds a row before: {empty:?}");
 
-    let kept = as_layout_46(as_layout_45(as_layout_44(as_layout_43(before))));
+    let kept = as_layout_47(as_layout_46(as_layout_45(as_layout_44(as_layout_43(before)))));
     for _ in 0..2 {
         let store = Ledger::open(&path).unwrap();
         let conn = store.conn();
@@ -3395,22 +3404,23 @@ fn a_populated_store_of_layout_42_brought_up_loses_own_hands_alone() {
         assert_eq!(conn.prepare("PRAGMA foreign_key_check").unwrap().query_map([], |_| Ok(())).unwrap().count(), 0);
         drop(conn);
         // Who is who, read as this layout reads it: the Chief whose own hands were on and the one
-        // whose were off, the worker and its backup; the lead that left is on neither team.
-        let team = |project: i64| -> Vec<(i64, String, MemberRole, Option<i64>)> {
+        // whose were off, the worker and its former backup, each of its own now, a role each;
+        // the lead that left is on neither team.
+        let team = |project: i64| -> Vec<(i64, String, MemberRole, Vec<MemberRole>)> {
             let members = store.members(project).unwrap().into_iter();
-            members.map(|m| (m.id, m.name, m.role, m.backup_of)).collect()
+            members.map(|m| (m.id, m.name, m.role, m.roles)).collect()
         };
-        let one = |id, name: &str, role, backup_of| (id, name.to_owned(), role, backup_of);
+        let one = |id, name: &str, role| (id, name.to_owned(), role, vec![role]);
         assert_eq!(
             team(1),
             [
-                one(1, "chief", MemberRole::Chief, None),
-                one(2, "w1", MemberRole::Worker, None),
-                one(3, "w1-backup", MemberRole::Worker, Some(2)),
-                one(5, "counsel", MemberRole::Counsel, None),
+                one(1, "chief", MemberRole::Chief),
+                one(2, "w1", MemberRole::Worker),
+                one(3, "w1-backup", MemberRole::Worker),
+                one(5, "counsel", MemberRole::Counsel),
             ]
         );
-        assert_eq!(team(4), [one(6, "chief", MemberRole::Chief, None)]);
+        assert_eq!(team(4), [one(6, "chief", MemberRole::Chief)]);
         assert_eq!(store.chief(1).unwrap().unwrap().effort.as_deref(), Some("high"));
         assert_eq!(store.member(2).unwrap().unwrap().tier, Some(Tier::Standard));
         assert_eq!(store.global_rules().unwrap().all, "Be brief.");
@@ -3441,7 +3451,7 @@ fn a_populated_store_of_layout_43_brought_up_keeps_every_row_unarchived() {
     let empty: Vec<&str> = before.iter().filter(|(_, rows)| rows.is_empty()).map(|(table, _)| table.as_str()).collect();
     assert!(empty.is_empty(), "every table holds a row before: {empty:?}");
 
-    let kept = as_layout_46(as_layout_45(as_layout_44(before)));
+    let kept = as_layout_47(as_layout_46(as_layout_45(as_layout_44(before))));
     for _ in 0..2 {
         let store = Ledger::open(&path).unwrap();
         let conn = store.conn();
@@ -3559,9 +3569,9 @@ fn legacy_advisor_rows_reopen_without_rewrite_and_pool_in_slots_and_holds() {
     let path = tmp.path().join("board.sqlite3");
     {
         let store = Ledger::open(&path).unwrap();
-        assert_eq!(SCHEMA_VERSION, 46);
+        assert_eq!(SCHEMA_VERSION, 47);
         let project = store.project_add("demo", "Demo", "/demo", 1).unwrap();
-        let adv = store
+        store
             .member_add(
                 &NewMember {
                     project_id: project.id,
@@ -3575,12 +3585,11 @@ fn legacy_advisor_rows_reopen_without_rewrite_and_pool_in_slots_and_holds() {
                     pass: "p-ad1",
                     tier: Some(Tier::Standard),
                     roles: &[MemberRole::Advisor],
-                    backup_of: None,
                 },
                 1,
             )
             .unwrap();
-        let _adv_b = store
+        store
             .member_add(
                 &NewMember {
                     project_id: project.id,
@@ -3593,8 +3602,7 @@ fn legacy_advisor_rows_reopen_without_rewrite_and_pool_in_slots_and_holds() {
                     args: &[],
                     pass: "p-ad1-b",
                     tier: Some(Tier::Standard),
-                    roles: &[],
-                    backup_of: Some(adv.id),
+                    roles: &[MemberRole::Advisor],
                 },
                 2,
             )
@@ -3614,14 +3622,14 @@ fn legacy_advisor_rows_reopen_without_rewrite_and_pool_in_slots_and_holds() {
     assert_eq!(ad1.role, MemberRole::Advisor);
     assert_eq!(ad1.roles, vec![MemberRole::Advisor]);
     assert_eq!(ad1_b.role, MemberRole::Advisor);
-    assert_eq!(ad1_b.backup_of, Some(ad1.id));
-    // Runtime pooling via slots() / holds(): Advisor maps to Architect; backup holds nothing.
-    assert_eq!(ad1.slots(), vec![(MemberRole::Architect, Some(Tier::Standard))]);
-    assert!(ad1.holds(MemberRole::Architect, Some(Tier::Standard)));
-    assert!(ad1.holds(MemberRole::Advisor, Some(Tier::Standard)));
-    assert!(!ad1.holds(MemberRole::Architect, Some(Tier::Complex)));
-    assert!(ad1_b.slots().is_empty());
-    assert!(!ad1_b.holds(MemberRole::Architect, Some(Tier::Standard)));
+    // Runtime pooling via slots() / holds(): Advisor maps to Architect, for each of two
+    // independent members of one role and tier.
+    for advisor in [ad1, ad1_b] {
+        assert_eq!(advisor.slots(), vec![(MemberRole::Architect, Some(Tier::Standard))]);
+        assert!(advisor.holds(MemberRole::Architect, Some(Tier::Standard)));
+        assert!(advisor.holds(MemberRole::Advisor, Some(Tier::Standard)));
+        assert!(!advisor.holds(MemberRole::Architect, Some(Tier::Complex)));
+    }
 
     let tasks = store.tasks(project.id).unwrap();
     assert_eq!(tasks[0].route, Some(Route { role: MemberRole::Advisor, tier: Some(Tier::Standard), asked: None }));
@@ -4020,8 +4028,8 @@ fn global_rules_oe09_one_time_transition_archive_and_idempotent_reopen() {
     }
 }
 
-/// `T-1479` A1: a layout-44 store an earlier build left with both old roles mixed: six primaries
-/// in one tier (more than its five, one stopped), a backup of each kind, one that left, and
+/// `T-1479` A1: a layout-44 store an earlier build left with both old roles mixed: eight members
+/// in one tier (more than its five, one stopped), two of them alike but for their name, one that left, and
 /// `advisor` routes in every state, in line by role and by name. Reopened, every reader decodes
 /// each row as written, no raw word is rewritten, the over-full tier stays whole, a new route is
 /// written as `architect`, and a receipt holding the old word comes back as saved.
@@ -4034,7 +4042,7 @@ fn legacy_layout_44_mixed_store_reopens_every_row_and_state_as_written() {
     let (project_id, written) = {
         let store = Ledger::open(&path).unwrap();
         let project = store.project_add("demo", "Demo", "/demo", 1).unwrap();
-        let seat = |name: &str, role, backup_of: Option<i64>| {
+        let seat = |name: &str, role| {
             let roles = [role];
             store
                 .member_add(
@@ -4048,9 +4056,8 @@ fn legacy_layout_44_mixed_store_reopens_every_row_and_state_as_written() {
                         model_name: None,
                         args: &[],
                         pass: &format!("p-{name}"),
-                        tier: backup_of.is_none().then_some(Tier::Standard),
-                        roles: if backup_of.is_some() { &[] } else { &roles },
-                        backup_of,
+                        tier: Some(Tier::Standard),
+                        roles: &roles,
                     },
                     1,
                 )
@@ -4058,14 +4065,12 @@ fn legacy_layout_44_mixed_store_reopens_every_row_and_state_as_written() {
         };
         let primaries: Vec<_> = ["ad1", "ar1", "ad2", "ar2", "ad3", "ar3"]
             .iter()
-            .map(|name| {
-                seat(name, if name.starts_with("ad") { MemberRole::Advisor } else { MemberRole::Architect }, None)
-            })
+            .map(|name| seat(name, if name.starts_with("ad") { MemberRole::Advisor } else { MemberRole::Architect }))
             .collect();
         store.member_set_stopped(primaries[2].id, true).unwrap();
-        seat("ad1-b", MemberRole::Advisor, Some(primaries[0].id));
-        seat("ar1-b", MemberRole::Architect, Some(primaries[1].id));
-        let gone = seat("ad9", MemberRole::Advisor, None);
+        seat("ad1-b", MemberRole::Advisor);
+        seat("ar1-b", MemberRole::Architect);
+        let gone = seat("ad9", MemberRole::Advisor);
         store.member_leave(gone.id, 2).unwrap();
         for (title, state, assignee) in [
             ("queued", TaskState::Queued, Some(primaries[0].id)),
@@ -4101,7 +4106,7 @@ fn legacy_layout_44_mixed_store_reopens_every_row_and_state_as_written() {
     };
 
     let store = Ledger::open(&path).unwrap();
-    assert_eq!(SCHEMA_VERSION, 46);
+    assert_eq!(SCHEMA_VERSION, 47);
     let members = store.all_members_in_project(project_id).unwrap();
     assert_eq!(members, written.0);
     for member in &members {
@@ -4119,15 +4124,14 @@ fn legacy_layout_44_mixed_store_reopens_every_row_and_state_as_written() {
     let in_line: Vec<_> = store.waiting_for_a_slot(project_id).unwrap().into_iter().map(|t| t.title).collect();
     assert_eq!(in_line, ["lined by role", "twin", "twin"]);
 
-    // The tier holds all six standing primaries of the pooled role; the backups and the one that
-    // left hold nothing.
+    // The tier holds all eight members of the pooled role; the one that left holds nothing.
     let active = store.members(project_id).unwrap();
     let holding: Vec<_> = active
         .iter()
         .filter(|m| m.holds(MemberRole::Architect, Some(Tier::Standard)))
         .map(|m| m.name.as_str())
         .collect();
-    assert_eq!(holding, ["ad1", "ar1", "ad2", "ar2", "ad3", "ar3"]);
+    assert_eq!(holding, ["ad1", "ar1", "ad2", "ar2", "ad3", "ar3", "ad1-b", "ar1-b"]);
     assert!(active.iter().all(|m| m.name != "ad9"));
 
     // No word rewritten on reopen.
@@ -4274,7 +4278,7 @@ fn a_populated_store_of_layout_44_brought_up_to_45_keeps_blind_null_and_matches_
         assert_eq!(layout_of(&conn), layout_of(&frozen));
         rows_of(&conn)
     };
-    let kept = as_layout_46(as_layout_45(before));
+    let kept = as_layout_47(as_layout_46(as_layout_45(before)));
     for _ in 0..2 {
         let store = Ledger::open(&path).unwrap();
         let conn = store.conn();
@@ -4836,7 +4840,7 @@ fn a_populated_store_of_layout_45_brought_up_to_46_matches_fresh_and_reopens_twi
         .unwrap();
         rows_of(&conn)
     };
-    let kept = as_layout_46(before);
+    let kept = as_layout_47(as_layout_46(before));
     for _ in 0..2 {
         let store = Ledger::open(&path).unwrap();
         let conn = store.conn();
@@ -5833,7 +5837,6 @@ fn open_task_ids_of_matches_open_tasks_of_across_states_and_members() {
                 args: &[],
                 pass: "pass-w1",
                 roles: &[MemberRole::Worker],
-                backup_of: None,
             },
             1,
         )
@@ -5852,7 +5855,6 @@ fn open_task_ids_of_matches_open_tasks_of_across_states_and_members() {
                 args: &[],
                 pass: "pass-w2",
                 roles: &[MemberRole::Worker],
-                backup_of: None,
             },
             2,
         )
@@ -5871,7 +5873,6 @@ fn open_task_ids_of_matches_open_tasks_of_across_states_and_members() {
                 args: &[],
                 pass: "pass-w3",
                 roles: &[MemberRole::Worker],
-                backup_of: None,
             },
             3,
         )
@@ -5930,7 +5931,6 @@ fn count_only_badge_queries_match_full_reads_across_states_and_projects() {
                 args: &[],
                 pass: "pass-c1",
                 roles: &[MemberRole::Chief],
-                backup_of: None,
             },
             3,
         )
@@ -5949,7 +5949,6 @@ fn count_only_badge_queries_match_full_reads_across_states_and_projects() {
                 args: &[],
                 pass: "pass-co1",
                 roles: &[MemberRole::Counsel],
-                backup_of: None,
             },
             4,
         )

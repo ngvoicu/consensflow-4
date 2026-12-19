@@ -1,8 +1,5 @@
-//! Harness errors in a row of a team member's: an error of its harness's own that stood, was
-//! no provider's refusal, and that no backup took. [`CONSECUTIVE_ERROR_COOLDOWN_AFTER`] such in a
-//! row rest the member, as a refusal would, so that the board does not give it work to fail on
-//! again. Counted by member, not by terminal: a task's terminal is forgotten with its task, and
-//! the member's next task is the same member failing again.
+//! Consecutive harness errors rest the member across tasks. Provider refusals
+//! are handled separately and never count towards this threshold.
 
 use std::collections::HashMap;
 use std::sync::{Mutex, PoisonError};

@@ -19,7 +19,7 @@ export type Cells = Record<TaskState, TaskView[]>;
 export interface Lane {
   member: MemberView;
   cells: Cells;
-  /** Alternating zebra shade (backups inherit their primary's shade so pairs read together). */
+  /** Alternating zebra shade. */
   shade: "odd" | "even";
 }
 
@@ -39,7 +39,7 @@ export type GroupRole = SlotRole;
 export interface SharedQueue {
   role: GroupRole;
   tier: Tier | null;
-  /** The primary members that share it, in the board's order. */
+  /** The members that share it, in the board's order. */
   holders: string[];
   cells: Cells;
 }
@@ -70,11 +70,7 @@ export function queueLabel({ role, tier }: SharedQueue): string {
   return tier === null ? `${members} queue` : `${tier[0]?.toUpperCase() ?? ""}${tier.slice(1)} ${members.toLowerCase()} queue`;
 }
 
-/**
- * Groups non-Chief, non-Counsel board lanes by role in canonical order (Leads first, then
- * `TAKING_ROLES`), sorts primaries by tier (`critical` → `light`) with each backup immediately
- * under its primary sharing its shade (`CCB-22`). Each group takes its role's shared lines.
- */
+/** Stable tier order within each role, with the shared queue above the independent members. */
 export function laneGroupsOf(lanes: Lane[], queues: SharedQueue[] = []): LaneGroup[] {
   const byRole = new Map<GroupRole, Lane[]>();
   for (const lane of lanes) {
@@ -99,44 +95,9 @@ export function laneGroupsOf(lanes: Lane[], queues: SharedQueue[] = []): LaneGro
     if (!raw || raw.length === 0) {
       continue;
     }
-    const primaries = raw
-      .filter((lane) => lane.member.backupOf === null)
-      .map((lane, idx) => ({ lane, idx }))
-      .sort((a, b) => tierRank(a.lane.member.tier) - tierRank(b.lane.member.tier) || a.idx - b.idx)
-      .map((entry) => entry.lane);
-    const backupsByOwner = new Map<string, Lane[]>();
-    const orphanBackups: Lane[] = [];
-    const primaryNames = new Set(primaries.map((lane) => lane.member.name));
-    for (const lane of raw) {
-      if (lane.member.backupOf === null) {
-        continue;
-      }
-      if (primaryNames.has(lane.member.backupOf)) {
-        const list = backupsByOwner.get(lane.member.backupOf) ?? [];
-        list.push(lane);
-        backupsByOwner.set(lane.member.backupOf, list);
-      } else {
-        orphanBackups.push(lane);
-      }
-    }
-    const ordered: Lane[] = [];
-    let pairIndex = 0;
-    for (const primary of primaries) {
-      const shade: "odd" | "even" = pairIndex % 2 === 0 ? "odd" : "even";
-      pairIndex += 1;
-      ordered.push({ ...primary, shade });
-      const backups = backupsByOwner.get(primary.member.name);
-      if (backups) {
-        for (const bk of backups) {
-          ordered.push({ ...bk, shade });
-        }
-      }
-    }
-    for (const orphan of orphanBackups) {
-      const shade: "odd" | "even" = pairIndex % 2 === 0 ? "odd" : "even";
-      pairIndex += 1;
-      ordered.push({ ...orphan, shade });
-    }
+    const ordered = [...raw]
+      .sort((a, b) => tierRank(a.member.tier) - tierRank(b.member.tier))
+      .map((lane, index): Lane => ({ ...lane, shade: index % 2 === 0 ? "odd" : "even" }));
     const shared = queues.filter((queue) => queue.role === role).sort((a, b) => tierRank(a.tier) - tierRank(b.tier));
     groups.push({ role, label: groupLabel(role), queues: shared, lanes: ordered });
   }
@@ -162,7 +123,7 @@ export function lanesOf(board: BoardView): Lanes {
     .map((member, at) => ({ member, cells: empty(), shade: at % 2 === 0 ? "odd" : "even" }));
   const byName = new Map(workers.map((lane) => [lane.member.name, lane]));
   const queues = new Map<string, SharedQueue>();
-  // Where a task with no member yet waits, as the host lines it up: on the row of the one primary
+  // Where a task with no member yet waits, as the host lines it up: on the row of the one member
   // that holds its role and tier, stopped or not, or in the line that several of them share.
   const routedTo = (routed: NonNullable<TaskView["routed"]>): Cells | undefined => {
     const role = slotRoleOf(routed.role);
@@ -172,7 +133,7 @@ export function lanesOf(board: BoardView): Lanes {
     const { tier } = routed;
     // One pool for both words: a route kept as `advisor` waits for the same members as `architect`.
     const holders = workers.filter(
-      ({ member }) => member.backupOf === null && slotRoleOf(member.role) === role && (!hasTier(role) || member.tier === tier),
+      ({ member }) => slotRoleOf(member.role) === role && (!hasTier(role) || member.tier === tier),
     );
     if (holders.length < 2) {
       return holders[0]?.cells;

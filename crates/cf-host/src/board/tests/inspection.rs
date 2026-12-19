@@ -63,9 +63,9 @@ async fn log_page_compact_truncates_after_full_body_search_and_keeps_short_bodie
     let tmp = tempfile::tempdir().unwrap();
     let rt = make_runtime(tmp.path(), Arc::new(ManualClock::at(NOW)));
     let p = project_of(&rt, tmp.path(), "p");
-    let _chief = member_on(&rt, &p, "chief", MemberRole::Chief, "mock", None, None);
-    let counsel1 = member_on(&rt, &p, "counsel1", MemberRole::Counsel, "mock", None, None);
-    let _counsel2 = member_on(&rt, &p, "counsel2", MemberRole::Counsel, "mock", None, None);
+    let _chief = member_on(&rt, &p, "chief", MemberRole::Chief, "mock", None);
+    let counsel1 = member_on(&rt, &p, "counsel1", MemberRole::Counsel, "mock", None);
+    let _counsel2 = member_on(&rt, &p, "counsel2", MemberRole::Counsel, "mock", None);
     rt.board.ledger().run_grant_issue("rg-counsel1", counsel1.id, None, 1, NOW).unwrap();
 
     let short = rt.board.say(&Caller::Person, &p, "chief", "Short line one.\nShort line two.").unwrap();
@@ -135,11 +135,11 @@ async fn log_page_by_id_enforces_flag_conflicts_role_permissions_and_counsel_iso
     let tmp = tempfile::tempdir().unwrap();
     let rt = make_runtime(tmp.path(), Arc::new(ManualClock::at(NOW)));
     let p = project_of(&rt, tmp.path(), "p");
-    let chief = member_on(&rt, &p, "chief", MemberRole::Chief, "mock", None, None);
-    let lead = member_on(&rt, &p, "lead1", MemberRole::Lead, "mock", None, None);
-    let worker = member_on(&rt, &p, "w1", MemberRole::Worker, "mock", None, None);
-    let counsel1 = member_on(&rt, &p, "counsel1", MemberRole::Counsel, "mock", None, None);
-    let counsel2 = member_on(&rt, &p, "counsel2", MemberRole::Counsel, "mock", None, None);
+    let chief = member_on(&rt, &p, "chief", MemberRole::Chief, "mock", None);
+    let lead = member_on(&rt, &p, "lead1", MemberRole::Lead, "mock", None);
+    let worker = member_on(&rt, &p, "w1", MemberRole::Worker, "mock", None);
+    let counsel1 = member_on(&rt, &p, "counsel1", MemberRole::Counsel, "mock", None);
+    let counsel2 = member_on(&rt, &p, "counsel2", MemberRole::Counsel, "mock", None);
     let ledger = rt.board.ledger();
     for (m, grant) in
         [(&chief, "rg-chief"), (&lead, "rg-lead"), (&worker, "rg-w1"), (&counsel1, "rg-c1"), (&counsel2, "rg-c2")]
@@ -248,10 +248,10 @@ async fn history_by_id_allows_counsel_without_of_shows_read_status_and_keeps_iso
     let tmp = tempfile::tempdir().unwrap();
     let rt = make_runtime(tmp.path(), Arc::new(ManualClock::at(NOW)));
     let p = project_of(&rt, tmp.path(), "p");
-    let chief = member_on(&rt, &p, "chief", MemberRole::Chief, "mock", None, None);
-    let worker = member_on(&rt, &p, "w1", MemberRole::Worker, "mock", None, None);
-    let counsel1 = member_on(&rt, &p, "counsel1", MemberRole::Counsel, "mock", None, None);
-    let counsel2 = member_on(&rt, &p, "counsel2", MemberRole::Counsel, "mock", None, None);
+    let chief = member_on(&rt, &p, "chief", MemberRole::Chief, "mock", None);
+    let worker = member_on(&rt, &p, "w1", MemberRole::Worker, "mock", None);
+    let counsel1 = member_on(&rt, &p, "counsel1", MemberRole::Counsel, "mock", None);
+    let counsel2 = member_on(&rt, &p, "counsel2", MemberRole::Counsel, "mock", None);
     let ledger = rt.board.ledger();
     ledger.run_grant_issue("rg-chief", chief.id, None, 1, NOW).unwrap();
     ledger.run_grant_issue("rg-w1", worker.id, None, 1, NOW).unwrap();
@@ -380,10 +380,10 @@ async fn history_participant_dialogue_filters_counsel_isolation_and_empty_result
     let tmp = tempfile::tempdir().unwrap();
     let rt = make_runtime(tmp.path(), Arc::new(ManualClock::at(10_000)));
     let p = project_of(&rt, tmp.path(), "p");
-    let chief = member_on(&rt, &p, "chief", MemberRole::Chief, "mock", None, None);
-    let lead1 = member_on(&rt, &p, "lead1", MemberRole::Lead, "mock", None, None);
-    let counsel1 = member_on(&rt, &p, "counsel1", MemberRole::Counsel, "mock", None, None);
-    let counsel2 = member_on(&rt, &p, "counsel2", MemberRole::Counsel, "mock", None, None);
+    let chief = member_on(&rt, &p, "chief", MemberRole::Chief, "mock", None);
+    let lead1 = member_on(&rt, &p, "lead1", MemberRole::Lead, "mock", None);
+    let counsel1 = member_on(&rt, &p, "counsel1", MemberRole::Counsel, "mock", None);
+    let counsel2 = member_on(&rt, &p, "counsel2", MemberRole::Counsel, "mock", None);
     let ledger = rt.board.ledger();
     ledger.run_grant_issue("rg-c1", counsel1.id, None, 1, 10_000).unwrap();
 
@@ -819,9 +819,9 @@ async fn say_reports_queued_while_working_only_when_recipient_is_actively_mid_tu
     let tmp = tempfile::tempdir().unwrap();
     let rt = make_runtime(tmp.path(), Arc::new(ManualClock::at(NOW)));
     let p = project_of(&rt, tmp.path(), "p");
-    let chief = member_on(&rt, &p, "chief", MemberRole::Chief, "mock", None, None);
-    let worker = member_on(&rt, &p, "w1", MemberRole::Worker, "mock", None, None);
-    let counsel = member_on(&rt, &p, "counsel1", MemberRole::Counsel, "mock", None, None);
+    let chief = member_on(&rt, &p, "chief", MemberRole::Chief, "mock", None);
+    let worker = member_on(&rt, &p, "w1", MemberRole::Worker, "mock", None);
+    let counsel = member_on(&rt, &p, "counsel1", MemberRole::Counsel, "mock", None);
     let ledger = rt.board.ledger();
     ledger.run_grant_issue("rg-chief", chief.id, None, 1, NOW).unwrap();
     ledger.run_grant_issue("rg-counsel", counsel.id, None, 1, NOW).unwrap();
@@ -925,11 +925,11 @@ async fn counsel_copy_is_person_only_sets_queued_while_working_and_preserves_cou
     let tmp = tempfile::tempdir().unwrap();
     let rt = make_runtime(tmp.path(), Arc::new(ManualClock::at(NOW)));
     let p = project_of(&rt, tmp.path(), "p");
-    let chief = member_on(&rt, &p, "chief", MemberRole::Chief, "mock", None, None);
-    let lead = member_on(&rt, &p, "lead1", MemberRole::Lead, "mock", None, None);
-    let worker = member_on(&rt, &p, "w1", MemberRole::Worker, "mock", None, None);
-    let counsel1 = member_on(&rt, &p, "counsel1", MemberRole::Counsel, "mock", None, None);
-    let counsel2 = member_on(&rt, &p, "counsel2", MemberRole::Counsel, "mock", None, None);
+    let chief = member_on(&rt, &p, "chief", MemberRole::Chief, "mock", None);
+    let lead = member_on(&rt, &p, "lead1", MemberRole::Lead, "mock", None);
+    let worker = member_on(&rt, &p, "w1", MemberRole::Worker, "mock", None);
+    let counsel1 = member_on(&rt, &p, "counsel1", MemberRole::Counsel, "mock", None);
+    let counsel2 = member_on(&rt, &p, "counsel2", MemberRole::Counsel, "mock", None);
     let ledger = rt.board.ledger();
     for (m, grant) in
         [(&chief, "rg-chief"), (&lead, "rg-lead"), (&worker, "rg-w1"), (&counsel1, "rg-c1"), (&counsel2, "rg-c2")]
@@ -1065,10 +1065,10 @@ async fn non_counsel_self_history_hides_unread_incoming_notes_until_read() {
     let tmp = tempfile::tempdir().unwrap();
     let rt = make_runtime(tmp.path(), Arc::new(ManualClock::at(NOW)));
     let p = project_of(&rt, tmp.path(), "p");
-    let chief = member_on(&rt, &p, "chief", MemberRole::Chief, "mock", None, None);
-    let lead1 = member_on(&rt, &p, "lead1", MemberRole::Lead, "mock", None, None);
-    let w1 = member_on(&rt, &p, "w1", MemberRole::Worker, "mock", None, None);
-    let counsel1 = member_on(&rt, &p, "counsel1", MemberRole::Counsel, "mock", None, None);
+    let chief = member_on(&rt, &p, "chief", MemberRole::Chief, "mock", None);
+    let lead1 = member_on(&rt, &p, "lead1", MemberRole::Lead, "mock", None);
+    let w1 = member_on(&rt, &p, "w1", MemberRole::Worker, "mock", None);
+    let counsel1 = member_on(&rt, &p, "counsel1", MemberRole::Counsel, "mock", None);
     let ledger = rt.board.ledger();
     ledger.run_grant_issue("rg-chief", chief.id, None, 1, NOW).unwrap();
     ledger.run_grant_issue("rg-c1", counsel1.id, None, 1, NOW).unwrap();
@@ -1173,8 +1173,8 @@ async fn history_find_matches_board_messages_past_600_chars_in_text_items_and_cu
     let tmp = tempfile::tempdir().unwrap();
     let rt = make_runtime(tmp.path(), Arc::new(ManualClock::at(10_000)));
     let p = project_of(&rt, tmp.path(), "p");
-    let chief = member_on(&rt, &p, "chief", MemberRole::Chief, "mock", None, None);
-    let lead1 = member_on(&rt, &p, "lead1", MemberRole::Lead, "mock", None, None);
+    let chief = member_on(&rt, &p, "chief", MemberRole::Chief, "mock", None);
+    let lead1 = member_on(&rt, &p, "lead1", MemberRole::Lead, "mock", None);
     let ledger = rt.board.ledger();
     ledger.conversation_set(chief.id, None, "mock", "sess-1", 100).unwrap();
 
@@ -1315,10 +1315,10 @@ async fn history_participant_prefers_explicit_at_handle_member_over_user_alias()
     let tmp = tempfile::tempdir().unwrap();
     let rt = make_runtime(tmp.path(), Arc::new(ManualClock::at(10_000)));
     let p = project_of(&rt, tmp.path(), "p");
-    let chief = member_on(&rt, &p, "chief", MemberRole::Chief, "mock", None, None);
-    let user_member = member_on(&rt, &p, "user", MemberRole::Worker, "mock", None, None);
-    let counsel1 = member_on(&rt, &p, "counsel1", MemberRole::Counsel, "mock", None, None);
-    let counsel_user = member_on(&rt, &p, "person", MemberRole::Counsel, "mock", None, None);
+    let chief = member_on(&rt, &p, "chief", MemberRole::Chief, "mock", None);
+    let user_member = member_on(&rt, &p, "user", MemberRole::Worker, "mock", None);
+    let counsel1 = member_on(&rt, &p, "counsel1", MemberRole::Counsel, "mock", None);
+    let counsel_user = member_on(&rt, &p, "person", MemberRole::Counsel, "mock", None);
     let ledger = rt.board.ledger();
     ledger.run_grant_issue("rg-c1", counsel1.id, None, 1, 10_000).unwrap();
     ledger.conversation_set(chief.id, None, "mock", "sess-1", 100).unwrap();
@@ -1411,8 +1411,8 @@ async fn history_find_handles_greek_final_sigma_past_600_and_never_matches_synth
     let tmp = tempfile::tempdir().unwrap();
     let rt = make_runtime(tmp.path(), Arc::new(ManualClock::at(10_000)));
     let p = project_of(&rt, tmp.path(), "p");
-    let chief = member_on(&rt, &p, "chief", MemberRole::Chief, "mock", None, None);
-    let lead1 = member_on(&rt, &p, "lead1", MemberRole::Lead, "mock", None, None);
+    let chief = member_on(&rt, &p, "chief", MemberRole::Chief, "mock", None);
+    let lead1 = member_on(&rt, &p, "lead1", MemberRole::Lead, "mock", None);
     let ledger = rt.board.ledger();
     ledger.conversation_set(chief.id, None, "mock", "sess-1", 100).unwrap();
 

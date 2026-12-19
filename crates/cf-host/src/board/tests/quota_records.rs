@@ -17,7 +17,7 @@
 
 use super::*;
 use cf_harness::record::{Refusal as Observation, Refused as Kind};
-use cf_ledger::{HeldWhy, RefusalCoverage, RefusalKind};
+use cf_ledger::RefusalKind;
 use teardown::{ControlledPane, Ends, Stand};
 
 /// When each record says it was refused: 2026-12-01T16:00:00Z.
@@ -207,9 +207,9 @@ fn rest_of(e: &Ends, member: i64) -> Option<cf_ledger::MemberCooldown> {
     e.rt.board.active_cooldown(member).unwrap()
 }
 
-/// Whatever row is stored for `member`, history included (QM-11: none is written).
+/// Check even a rest that expired before the test clock.
 fn stored(e: &Ends, member: i64) -> Option<cf_ledger::MemberCooldown> {
-    e.rt.board.ledger().member_cooldown_raw(member).unwrap()
+    e.rt.board.ledger().member_cooldown_active(member, 0).unwrap()
 }
 
 /// The stop of `pane` was proven, for this terminal's own run.
@@ -221,60 +221,44 @@ fn assert_proven(e: &Ends, pane: &ControlledPane) {
 }
 
 #[tokio::test]
-async fn qm_a01_six_native_quota_records_move_the_task_to_an_eligible_backup_observed() {
+async fn six_native_quota_records_keep_work_and_route_new_tasks_to_an_independent_member() {
     for row in usage_rows() {
         let name = row.name();
         let e = seat_on(&row, &Arc::new(ManualClock::at(SETTLED)));
         let ledger = e.rt.board.ledger();
         let task = e.key.task.unwrap();
-        let backup = member_on(&e.rt, &e.project, "reserve", MemberRole::Worker, "stand", None, Some(e.seat));
+        let other = member_on(&e.rt, &e.project, "other", MemberRole::Worker, "stand", None);
         let pane = e.pane(e.key);
         let unread = e.queue(e.key, "keep this unread");
         settle(&e, &pane, row.read());
         pane.assert_ended();
         assert_proven(&e, &pane);
-        let moved = ledger.task(task).unwrap().unwrap();
-        assert_eq!((moved.assignee, moved.given_by), (Some(backup.id), Some(e.owner)), "{name}");
-        let fact = ledger.task_refusal(task).unwrap().unwrap();
-        assert_eq!(
-            (fact.kind, fact.heading.as_str(), fact.at_ms, fact.provider_reset_ms),
-            (RefusalKind::Usage, row.heading, SETTLED, row.reset),
-            "{name}"
-        );
-        assert_eq!((fact.coverage, fact.to_member_id), (RefusalCoverage::Moved(Party::Board), Some(backup.id)));
+        let held = ledger.task(task).unwrap().unwrap();
+        assert_eq!((held.assignee, held.given_by), (Some(e.seat), Some(e.owner)), "{name}");
+        let block = ledger.member_block(e.seat).unwrap().unwrap();
+        assert_eq!(block.task_id, Some(task));
         assert!(ledger.pending_handoff_get(task).unwrap().is_none());
-        // The primary's unread note of the task is no longer its own: the backup is handed it.
-        assert_eq!(ledger.message(unread).unwrap().unwrap().task_id, Some(task));
-        let handed = ledger.unread_for_member(backup.id).unwrap();
-        assert!(handed.iter().any(|m| m.task_id == Some(task) && m.body.contains("keep this unread")), "{name}");
-        row.assert_clean(&handed);
-        let notes = ledger.unread_for_member(e.owner).unwrap();
-        assert_eq!(notes.len(), 1, "{name}");
-        row.assert_clean(&notes);
-        assert!(ledger.unread_for_person(e.project.id).unwrap().is_empty());
-        assert!(e.launches().is_empty());
+        assert!(ledger.unread_for_member(e.seat).unwrap().iter().any(|m| m.id == unread && m.task_id == Some(task)));
+        assert!(ledger.unread_for_member(other.id).unwrap().is_empty());
+        e.queue(e.key, "a message does not authorize another attempt");
         e.passes();
-        assert_eq!(e.launches().len(), 1, "{name}");
-        assert_eq!(e.launches()[0].task, Some(task.to_string()));
-        e.started(PaneKey { member: backup.id, task: Some(task) }).assert_runs();
-        assert_eq!(ledger.unread_for_member(e.owner).unwrap(), notes);
-        assert_eq!(ledger.member_refusals(e.seat).unwrap(), [fact]);
-        // QM-11: no hold is stored on the original or its backup. Once the moved task leaves the
-        // slot, the next new task for it tries the primary at once, and its terminal starts.
-        assert!(stored(&e, e.seat).is_none() && stored(&e, backup.id).is_none(), "{name}");
+        assert!(e.launches().is_empty());
+        assert_eq!(ledger.member_block(e.seat).unwrap(), Some(block.clone()));
         let cancel = BoardCall::TaskCancel { task_id: cf_proto::board::task_label(task), reason: None };
         assert!(matches!(e.call(cancel).unwrap(), BoardReply::TaskCancelled { .. }), "{name}");
+        let current = ledger.member_block(e.seat).unwrap().unwrap();
+        assert_eq!(current.incident, block.incident);
+        assert!(current.tasks.is_empty() && current.task_id.is_none());
         let next =
             e.rt.board
                 .task_new_routed(&Caller::Person, &e.project, "Next", "Take this.", MemberRole::Worker, Tier::Standard)
                 .unwrap();
-        assert_eq!((next.assignee, next.state), (Some(e.seat), cf_proto::TaskState::Queued), "{name}");
+        assert_eq!((next.assignee, next.state), (Some(other.id), cf_proto::TaskState::Queued), "{name}");
         e.passes();
-        assert_eq!(e.launches().len(), 2, "{name}");
-        assert_eq!(e.launches()[1].task, Some(next.id.to_string()), "{name}");
-        let started = e.live(PaneKey { member: e.seat, task: Some(next.id) }, |live| live.pane_id.clone());
-        assert!(e.rt.panes.get(&started).unwrap().snapshot().alive, "{name}");
-        assert!(stored(&e, e.seat).is_none() && stored(&e, backup.id).is_none(), "{name}");
+        assert_eq!(e.launches().len(), 1, "{name}");
+        assert_eq!(e.launches()[0].task, Some(next.id.to_string()), "{name}");
+        e.started(PaneKey { member: other.id, task: Some(next.id) }).assert_runs();
+        assert!(stored(&e, e.seat).is_none() && stored(&e, other.id).is_none(), "{name}");
     }
 }
 
@@ -287,8 +271,8 @@ async fn qm_a03_a09_six_native_quota_records_hold_once_past_every_stated_reset_o
         let ledger = e.rt.board.ledger();
         let task = e.key.task.unwrap();
         // Two more members on the same adapter and model: one free, one on an unrecognised hold.
-        let free = member_on(&e.rt, &e.project, "w2", MemberRole::Worker, name, row.model, None);
-        let kept = member_on(&e.rt, &e.project, "w3", MemberRole::Worker, name, row.model, None);
+        let free = member_on(&e.rt, &e.project, "w2", MemberRole::Worker, name, row.model);
+        let kept = member_on(&e.rt, &e.project, "w3", MemberRole::Worker, name, row.model);
         let unknown = (SETTLED + 100 * 60 * MIN, "quota exceeded for key sk-SECRET".to_owned());
         ledger.member_cooldown_set(kept.id, unknown.0, &unknown.1).unwrap();
         let pane = e.pane(e.key);
@@ -298,30 +282,23 @@ async fn qm_a03_a09_six_native_quota_records_hold_once_past_every_stated_reset_o
         assert_proven(&e, &pane);
         // QM-11: the refusal stores no hold, on the refused member or its siblings.
         assert!(stored(&e, e.seat).is_none() && stored(&e, free.id).is_none(), "{name}");
-        assert!(ledger.task_held(task).unwrap(), "{name}");
+        assert!(ledger.member_block(e.seat).unwrap().is_some_and(|b| b.task_id == Some(task)), "{name}");
         let held = ledger.task(task).unwrap().unwrap();
         assert_eq!((held.assignee, held.given_by, held.told), (Some(e.seat), Some(e.owner), true), "{name}");
-        let fact = ledger.task_refusal(task).unwrap().unwrap();
+        let fact = ledger.member_block(e.seat).unwrap().unwrap();
         assert_eq!(
             (fact.kind, fact.heading.as_str(), fact.at_ms, fact.provider_reset_ms),
-            (RefusalKind::Usage, row.heading, SETTLED, row.reset),
+            (RefusalKind::Usage, row.heading, row.at, row.reset),
             "{name}"
         );
-        assert_eq!(fact.coverage, RefusalCoverage::Held(HeldWhy::NoBackup), "{name}");
+        assert!(fact.told && fact.attempt.is_none() && fact.scheduled.is_none(), "{name}");
         let notes = ledger.unread_for_member(e.owner).unwrap();
         assert_eq!(notes.len(), 1, "{name}");
         assert!(!notes[0].body.contains(row.heading), "{name}: owner must not see heading: {:?}", notes[0].body);
-        // T-1393 §4.2: the owner's held note says why it is held, how to retry/reassign/cancel,
-        // and to keep assigning by role/tier; Person gets ONE technical diagnostic note.
         let label = cf_proto::board::task_label(task);
-        let expected_owner = format!(
-            "{label} is on hold with @seat: it could not run there, and it has no backup. @seat may recover at \
-             any time, and nothing retries {label} by itself. A new note from you to @seat about {label}, \
-             or your answer to a question @seat asked on it, tries it again once; the reply says whether it was \
-             taken. You can also reassign {label} to another worker, or cancel it. Keep assigning work by role and \
-             tier as usual. Work given to @seat by name waits while {label} is held."
-        );
-        assert_eq!(notes[0].body, expected_owner, "{name}: {:?}", notes[0].body);
+        assert!(notes[0].body.contains(&format!("{label} is on hold with @seat")));
+        assert!(notes[0].body.contains("A note does not retry it."));
+        assert!(notes[0].body.contains(&format!("Reassign {label} by role and tier")));
         row.assert_clean(&notes);
         let person_notes = ledger.unread_for_person(e.project.id).unwrap();
         assert_eq!(person_notes.len(), 1, "{name}: {person_notes:?}");
@@ -336,16 +313,18 @@ async fn qm_a03_a09_six_native_quota_records_hold_once_past_every_stated_reset_o
         assert_eq!(teardown::Snapshot::of(&e.rt, e.key), stopped, "{name}");
         assert_eq!(ledger.latest_stop(e.seat, Some(task)).unwrap(), stop, "{name}");
         assert!(e.launches().is_empty(), "{name}");
-        assert!(ledger.task_held(task).unwrap());
+        assert!(ledger.member_block(e.seat).unwrap().is_some_and(|b| b.task_id == Some(task)));
         assert_eq!(ledger.task(task).unwrap().unwrap(), held);
-        assert_eq!(ledger.member_refusals(e.seat).unwrap(), [fact]);
+        assert_eq!(ledger.member_block(e.seat).unwrap().as_ref(), Some(&fact));
         assert_eq!(ledger.unread_for_member(e.owner).unwrap(), notes);
         assert_eq!(ledger.message(unread).unwrap().unwrap().read_at_ms, None);
         assert_eq!(ledger.unread_for_person(e.project.id).unwrap(), person_notes);
         // Try again is the member's own: the held task starts once, and the sibling's
         // unrecognised hold stays. No note is added.
-        let reply = e.call(BoardCall::MemberStart { name: "seat".to_owned() }).unwrap();
-        assert!(matches!(&reply, BoardReply::MemberStarted { failed: None, .. }), "{name}: {reply:?}");
+        let reply = e
+            .call(BoardCall::MemberRetry { name: "seat".to_owned(), key: cf_engine::board::retry_key_shown(&fact) })
+            .unwrap();
+        assert!(matches!(&reply, BoardReply::Member { .. }), "{name}: {reply:?}");
         let launches = e.launches();
         assert_eq!(launches.iter().map(|l| l.task.clone()).collect::<Vec<_>>(), [Some(task.to_string())], "{name}");
         let kept_hold = rest_of(&e, kept.id).map(|hold| (hold.until_ms, hold.reason));
@@ -366,13 +345,13 @@ async fn qm_a05_a06_native_fable_and_pi_records_leave_the_other_member_free_obse
         let name = row.name();
         let e = seat_on(&row, &Arc::new(ManualClock::at(SETTLED)));
         let ledger = e.rt.board.ledger();
-        let free = member_on(&e.rt, &e.project, "w1", MemberRole::Worker, name, other, None);
+        let free = member_on(&e.rt, &e.project, "w1", MemberRole::Worker, name, other);
         let pane = e.pane(e.key);
         settle(&e, &pane, row.read());
         pane.assert_ended();
-        assert!(ledger.task_held(e.key.task.unwrap()).unwrap(), "{name}");
-        assert_eq!(ledger.member_refusals(e.seat).unwrap().len(), 1, "{name}");
-        assert!(ledger.member_refusals(free.id).unwrap().is_empty(), "{name}");
+        assert!(ledger.member_block(e.seat).unwrap().unwrap().task_id == e.key.task, "{name}");
+        assert_eq!(ledger.member_blocks_in_project(e.project.id).unwrap().len(), 1, "{name}");
+        assert!(ledger.member_block(free.id).unwrap().is_none(), "{name}");
         assert!(rest_of(&e, free.id).is_none(), "{name}");
         let next =
             e.rt.board
@@ -384,13 +363,13 @@ async fn qm_a05_a06_native_fable_and_pi_records_leave_the_other_member_free_obse
         // Its own terminal, which the fixture ends as it is dropped.
         let started = e.live(PaneKey { member: free.id, task: Some(next.id) }, |live| live.pane_id.clone());
         assert!(e.rt.panes.get(&started).unwrap().snapshot().alive, "{name}");
-        assert!(ledger.member_refusals(free.id).unwrap().is_empty());
+        assert!(ledger.member_block(free.id).unwrap().is_none());
         assert_eq!(ledger.unread_for_member(e.owner).unwrap().len(), 1, "{name}");
     }
 }
 
 #[tokio::test]
-async fn qm_a07_native_devin_rate_record_without_a_backup_is_one_note_and_no_fact_observed() {
+async fn qm_a07_native_devin_rate_record_is_one_note_and_no_fact_observed() {
     let record = include_str!("../../../../cf-harness/tests/fixtures/records/quota/devin.json");
     let rate = cf_harness::Devin.record_refusal(record).unwrap();
     assert_eq!((rate.refused, rate.at_ms, rate.resets_at_ms), (Kind::Rate, Some(AT), None));
@@ -410,8 +389,8 @@ async fn qm_a07_native_devin_rate_record_without_a_backup_is_one_note_and_no_fac
     settle(&e, &pane, rate);
     pane.assert_runs();
     assert!(e.slot(e.key, |slot| slot.rate_limited));
-    assert!(ledger.member_refusals(e.seat).unwrap().is_empty());
-    assert!(!ledger.task_held(task).unwrap());
+    assert!(ledger.member_block(e.seat).unwrap().is_none());
+    assert!(ledger.member_block(e.seat).unwrap().is_none_or(|b| b.task_id != Some(task)));
     assert_eq!(ledger.task(task).unwrap().unwrap().assignee, Some(e.seat));
     assert!(rest_of(&e, e.seat).is_none());
     // QM-11: a rate refusal writes no row at all, not even one read as history.
@@ -432,6 +411,6 @@ async fn qm_a07_native_devin_rate_record_without_a_backup_is_one_note_and_no_fac
     assert!(e.launches().is_empty());
     pane.assert_runs();
     assert_eq!(ledger.unread_for_member(e.owner).unwrap(), notes);
-    assert!(ledger.member_refusals(e.seat).unwrap().is_empty());
+    assert!(ledger.member_block(e.seat).unwrap().is_none());
     assert!(stored(&e, e.seat).is_none());
 }

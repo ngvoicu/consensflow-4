@@ -18,7 +18,7 @@ const member = (name: string, role: MemberView["role"]): MemberView => ({
   status: null,
   unread: 0,
   held: null,
-  stopped: false, startedOn: null, restartsAtRest: false, switchingTo: null, atRest: false, note: null, backupOf: null, terminals: [],
+  stopped: false, startedOn: null, restartsAtRest: false, switchingTo: null, atRest: false, note: null, availability: { state: "available" as const }, terminals: [],
   tier: role === "chief" || role === "lead" ? null : "standard",
 });
 
@@ -262,16 +262,16 @@ describe("what a folded group says beside its name", () => {
     expect(marks(two)).toEqual([one("working", "1 working"), one("waiting", "2 waiting")]);
   });
 
-  it("omits Counsel from Kanban lanes and matches a backup's shade to its primary", () => {
+  it("omits Counsel from Kanban lanes and alternates independent member rows", () => {
     const view = board(
       [
         member("chief", "chief"),
         member("counsel1", "counsel"),
         member("lead1", "lead"),
-        { ...member("lead1-b", "lead"), backupOf: "lead1" },
+        { ...member("lead1-b", "lead")},
         member("lead2", "lead"),
         member("w1", "worker"),
-        { ...member("w1-b", "worker"), backupOf: "w1" },
+        { ...member("w1-b", "worker")},
       ],
       [],
     );
@@ -280,10 +280,10 @@ describe("what a folded group says beside its name", () => {
     const grouped = laneGroupsOf(rows.workers).flatMap((g) => g.lanes.map((l) => [l.member.name, l.shade]));
     expect(grouped).toEqual([
       ["lead1", "odd"],
-      ["lead1-b", "odd"],
-      ["lead2", "even"],
+      ["lead1-b", "even"],
+      ["lead2", "odd"],
       ["w1", "odd"],
-      ["w1-b", "odd"],
+      ["w1-b", "even"],
     ]);
   });
 
@@ -439,13 +439,13 @@ describe("a line that several members share (BUC-A2)", () => {
     expect(placed(board([...members].reverse(), tasks))).toEqual(where);
   });
 
-  it("counts a stopped primary among a line's members, and a backup with its primary as one", () => {
+  it("counts each independent member of a shared line including stopped members", () => {
     const tasks = [routed(1, "worker", "standard")];
-    const backup = tiered("w1-b", "standard", { backupOf: "w1" });
-    expect(placed(board([tiered("w1", "standard"), backup], tasks))).toEqual({ "T-1": "@w1" });
+    const peer = tiered("w1-b", "standard", {});
+    expect(placed(board([tiered("w1", "standard"), peer], tasks))).toEqual({ "T-1": "Standard workers queue" });
     const stopped = tiered("w2", "standard", { stopped: true, off: "stopped" });
-    expect(placed(board([tiered("w1", "standard"), backup, stopped], tasks))).toEqual({ "T-1": "Standard workers queue" });
-    expect(lanesOf(board([tiered("w1", "standard"), backup, stopped], tasks)).queues[0]?.holders).toEqual(["w1", "w2"]);
+    expect(placed(board([tiered("w1", "standard"), peer, stopped], tasks))).toEqual({ "T-1": "Standard workers queue" });
+    expect(lanesOf(board([tiered("w1", "standard"), peer, stopped], tasks)).queues[0]?.holders).toEqual(["w1", "w1-b", "w2"]);
   });
 
   it("gives each role's group its lines, the most critical tier first, and leaves the folded band's counts as they were", () => {

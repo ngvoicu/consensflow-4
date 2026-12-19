@@ -1,25 +1,31 @@
-//! `task assign` of a task held for a usage or credit limit (`QM-05`, `QM-A32`, `QM-A33`): given
-//! on to another member through the hold's own stop, never through a stop of its own. Under the
-//! board's turn the request is checked ([`cf_engine::Board::may_assign_held`]) and takes exactly
-//! one of three cases:
+//! `task assign` of a task held on a blocked member (quota-management criterion 14, Team
+//! criterion 7): an explicit, authorized reassignment, given on to another member through the
+//! hold's own stop, never through a stop of its own, and never while a run of it may still be
+//! under way (a retry attempt claimed on it, or its terminal running, starting or exiting). The
+//! member stays blocked: only its own successful retry ends that, and the move takes from its
+//! incident only the task moved (the ledger's own triggers). Under the board's turn the request
+//! is checked ([`cf_engine::Board::may_assign_held`], which the caller has resolved by role,
+//! tier or the person's name) and takes exactly one of three cases:
 //!
 //! 1. The hold's run is still `Ending`, its original wait under way in this host. The request is
 //!    staged (`HandoffRun::Join` of that run), its reply reserved when it came with an `op_id`,
-//!    in one transaction. The task's fact stays `held`. Off the turn, holding nothing, the request
-//!    waits for the word of that wait's owner, given once it has recorded the run's proof or its
-//!    end as not confirmed ([`BoardRuntime::held_stop_told`]). Back under the turn it is checked
+//!    in one transaction. The task stays held. Off the turn, holding nothing, the request waits
+//!    for the word of that wait's owner, given once it has recorded the run's proof or its end
+//!    as not confirmed ([`BoardRuntime::held_stop_told`]). Back under the turn it is checked
 //!    again as things are now, and only the task's current stage commits or blocks, with its
 //!    receipt, in one transaction ([`BoardRuntime::finish_held_join`]).
 //! 2. The run's end is already proven: one transaction stages it and commits, with the receipt.
 //! 3. Otherwise (its end not confirmed, or its proof lost with no wait to join): one transaction
 //!    stages it and blocks it, with the receipt.
 //!
-//! Every outcome answers with the task as the store records it ([`BoardReply::Task`]).
+//! Every outcome answers with the task as the store records it ([`BoardReply::Task`]). The
+//! ledger writes where the work came from in the commit itself, and who it was not moved to
+//! where a confirmed move was kept from being made.
 
 use std::sync::Condvar;
 
 use super::*;
-use cf_ledger::{HandoffOutcome, HandoffRequest, HandoffRun, LedgerError, RefusalCoverage, Reservation, StopRun};
+use cf_ledger::{HandoffOutcome, HandoffRequest, HandoffRun, LedgerError, MemberBlock, Reservation, StopRun};
 use cf_proto::TaskState;
 
 /// A caller's `op_id` receipt key: its scope, the `op_id` and its request's digest.
@@ -98,12 +104,13 @@ pub(super) struct Joined {
     reserved: bool,
     reads_diagnostics: bool,
     project: i64,
-    /// Spent by a pause or a close of its project while it waits, even if resumed since.
+    /// Spent by a pause or a close of its project, or the person's Stop of the held member, while
+    /// it waits, even if resumed or started since.
     authorized: bool,
 }
 
 /// What the ledger would write is read in a savepoint that is then rolled back: the reply a
-/// request's reservation keeps for a host that does not finish it, the outcome it would have.
+/// request's reservation keeps for a host that does not finish it.
 enum Trial {
     Said(String),
     Failed(BoardError),
@@ -129,11 +136,15 @@ fn reply_of(said: &str) -> Result<BoardReply, BoardError> {
     serde_json::from_str(said).map_err(|e| BoardError::Refused(format!("corrupt held assignment reply: {e}")))
 }
 
+fn no_longer(label: &str) -> BoardError {
+    refused(format!("{label}'s move is no longer the one asked for: nothing was done"))
+}
+
 impl BoardRuntime {
-    /// Whether this `task assign` is of a task held for a usage or credit limit, by the store as it
-    /// is now: a task of the project given out (queued, working or waiting) whose assignee's own
-    /// fact on it is `held` or `blocked`. Only such a task takes the held path; any other, and any
-    /// request whose project or task does not resolve, is the ordinary assignment's, unchanged.
+    /// Whether this `task assign` is of a task held on a blocked member, by the store as it is
+    /// now: a task of the project given out (queued, working or waiting) that its assignee's
+    /// current block holds. Only such a task takes the held path; any other, and any request
+    /// whose project or task does not resolve, is the ordinary assignment's, unchanged.
     pub(super) fn held_to_give(&self, caller: &Caller, project: Option<&str>, task_id: &str) -> bool {
         let (Ok(project), Ok(id)) = (self.project_for(caller, project), Self::task_id(task_id)) else {
             return false;
@@ -144,8 +155,7 @@ impl BoardRuntime {
         let Some(holder) = task.assignee.filter(|_| given_out && task.project_id == project.id) else {
             return false;
         };
-        matches!(ledger.refusal(holder, Some(id)), Ok(Some(fact))
-            if matches!(fact.coverage, RefusalCoverage::Held(_) | RefusalCoverage::Blocked))
+        matches!(ledger.member_block(holder), Ok(Some(block)) if holds(&block, id))
     }
 
     /// Under the board's turn: the held task's request, by its case. Cases 2 and 3 are done here,
@@ -160,7 +170,7 @@ impl BoardRuntime {
         ask: &mut HeldAsk,
     ) -> Result<BoardReply, BoardError> {
         let ledger = self.board.ledger();
-        let (task, to, fact) = self.board.may_assign_held(caller, project, task_id, member)?;
+        let (task, to, block) = self.board.may_assign_held(caller, project, task_id, member)?;
         if task.blind == Some(true) && self.member_names_a_conversation(&to) {
             return Err(refused(format!(
                 "cannot assign blind task {} to @{}: its harness arguments specify a conversation or resume flag",
@@ -168,10 +178,13 @@ impl BoardRuntime {
                 to.name
             )));
         }
-        let holder = fact.member_id;
+        let holder = block.member_id;
         let key = PaneKey { member: holder, task: Some(task.id) };
         let label = cf_proto::board::task_label(task.id);
         let holder_name = self.board.party_name(Party::Member(holder))?;
+        if let Some(why) = self.held_run_under_way(&block, key) {
+            return Err(refused(format!("{label} was not moved: {why} on @{holder_name}")));
+        }
         // The hold's own run: the stop it began is the only one a request joins.
         let Some(stop) = ledger.latest_stop(holder, Some(task.id))? else {
             return Err(refused(format!("{label} was not moved: @{holder_name}'s terminal did not confirm its stop")));
@@ -179,13 +192,13 @@ impl BoardRuntime {
         let run = stop.run.clone();
         let staged = ledger.pending_handoff_get(task.id)?;
         if staged.as_ref().is_some_and(|h| h.from_member != holder) {
-            return Err(refused(format!("{label}'s move is no longer the one asked for: nothing was done")));
+            return Err(no_longer(&label));
         }
         let expected = staged.as_ref().map(|h| h.stage_id);
         let now = self.board.now();
-        let view_for = |id: i64, party: Party| -> Result<BoardReply, BoardError> {
+        let view_for = |id: i64, party: Party, settling| -> Result<BoardReply, BoardError> {
             let task = ledger.task(id)?.ok_or_else(|| BoardError::NotFound(format!("{label} is gone")))?;
-            let mut reply = BoardReply::Task { task: self.board.task_view_for_party(&task, party)? };
+            let mut reply = BoardReply::Task { task: self.board.task_view_for_receipt(&task, party, settling)? };
             views::strip_checks_from_reply(&mut reply);
             Ok(reply)
         };
@@ -199,7 +212,9 @@ impl BoardRuntime {
             .filter(|j| expected == Some(j.stage))
             .map(|j| (j.reserved, j.reads_diagnostics, j.asked_by));
         let superseded = match replaced {
-            Some((true, diag, who)) => Some(json(&views::scope_reply_for_flag(diag, view_for(task.id, who)?))?),
+            Some((true, diag, who)) => {
+                Some(json(&views::scope_reply_for_flag(diag, view_for(task.id, who, expected)?))?)
+            }
             _ => None,
         };
         let reply_from = |task: &cf_ledger::Task| -> Result<String, BoardError> {
@@ -216,7 +231,7 @@ impl BoardRuntime {
             task_id: task.id,
             from_member: holder,
             to_member: to.id,
-            why: &fact.heading,
+            why: &block.heading,
             asked_by: caller.party(),
             run: HandoffRun::Join(&run),
             reservation,
@@ -281,7 +296,7 @@ impl BoardRuntime {
             });
             drop(joins);
             self.announce(holder);
-            return view_for(task.id, caller.party());
+            return view_for(task.id, caller.party(), None);
         }
         // Cases 2 and 3: staged and finished at once, in one transaction with the receipt.
         let reply = ledger.atomic(|| -> Result<BoardReply, BoardError> {
@@ -314,6 +329,20 @@ impl BoardRuntime {
         Ok(reply)
     }
 
+    /// What of a held task may still run in this host, so that it is not given on now: a retry
+    /// attempt claimed on it (its launch may be under way, and only its own end says how it
+    /// went), or a terminal of it running, being started or exiting. A move made then could leave
+    /// two members on the same work.
+    fn held_run_under_way(&self, block: &MemberBlock, key: PaneKey) -> Option<&'static str> {
+        if block.attempt.is_some_and(|attempt| attempt.task_id == key.task) {
+            return Some("a retry of it is under way");
+        }
+        let slots = self.slots();
+        let slot = slots.get(&key)?;
+        (slot.live.is_some() || slot.launching_dir.is_some() || slot.pending_exit.is_some())
+            .then_some("its terminal is running")
+    }
+
     /// Whether the hold's own run's original wait is under way in this host: its terminal's stop
     /// guard is that run's, still `Ending`, with that run protected.
     pub(super) fn ends_now(&self, key: PaneKey, run: &StopRun) -> bool {
@@ -328,64 +357,6 @@ impl BoardRuntime {
                     guard.state == StopState::Ending && guard.pane_id == run.pane_id && guard.run_gen == run.run_gen
                 })
         })
-    }
-
-    /// Stages a board-initiated join onto an active `Ending` hold stop for one-shot new-backup
-    /// recovery (`m-6074`), holding `self.held_joins` across staging just like [`Self::assign_held`].
-    #[allow(clippy::too_many_arguments)]
-    pub(super) fn stage_board_held_join(
-        &self,
-        task_id: i64,
-        from_member: i64,
-        to_member: i64,
-        why: &str,
-        run: &StopRun,
-        project_id: i64,
-        now: u64,
-    ) -> Result<(i64, Arc<StopWord>), BoardError> {
-        let mut joins = self.held_joins.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        let stage = self.board.ledger().pending_handoff_stage(
-            HandoffRequest {
-                task_id,
-                from_member,
-                to_member,
-                why,
-                asked_by: Party::Board,
-                run: HandoffRun::Join(run),
-                reservation: None,
-            },
-            None,
-            None,
-            now,
-        )?;
-        let word = match joins.get(&task_id) {
-            Some(j) if j.run == *run => j.word.clone(),
-            _ => Arc::new(StopWord::default()),
-        };
-        joins.insert(
-            task_id,
-            Joined {
-                run: run.clone(),
-                word: word.clone(),
-                stage,
-                asked_by: Party::Board,
-                reserved: false,
-                reads_diagnostics: false,
-                project: project_id,
-                authorized: true,
-            },
-        );
-        Ok((stage, word))
-    }
-
-    /// Removes a board-initiated join entry if `stage` is still registered, returning whether it
-    /// remained authorized (not spent by a project pause/close or member stop while waiting).
-    pub(super) fn take_board_held_join(&self, task_id: i64, stage: i64) -> bool {
-        let mut joins = self.held_joins.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        match joins.get(&task_id) {
-            Some(joined) if joined.stage == stage => joins.remove(&task_id).is_some_and(|j| j.authorized),
-            _ => false,
-        }
     }
 
     /// Called by the original wait's owner once it has recorded the run's proof or its end as not
@@ -432,6 +403,19 @@ impl BoardRuntime {
         Ok(now)
     }
 
+    /// The board's turn, where it is free now. A pass that finds it taken marks the turn
+    /// contended, so that the next pass looks again.
+    pub(super) fn turn_if_free(&self) -> Option<std::sync::MutexGuard<'_, ()>> {
+        match self.turn.try_lock() {
+            Ok(turn) => Some(turn),
+            Err(std::sync::TryLockError::Poisoned(held)) => Some(held.into_inner()),
+            Err(std::sync::TryLockError::WouldBlock) => {
+                self.turn_contended.store(true, std::sync::atomic::Ordering::Release);
+                None
+            }
+        }
+    }
+
     /// Back under the turn after the word of the hold's stop (`confirmed`): case 1's outcome.
     /// `now` is the caller and its project as they are now, or why they no longer may ask.
     ///
@@ -440,10 +424,10 @@ impl BoardRuntime {
     /// receipt, or told nothing was done; one that may not is refused as such. While the host
     /// closes nothing is done: the next host finishes it blocked. Otherwise the original wait's own
     /// word decides, and only the current stage is finished: confirmed, it commits (its run proven,
-    /// the caller, the project, the held task and the member named all as they were); not
-    /// confirmed, it is blocked, whatever proof came after that word. Any other ends it not made,
-    /// with its receipt: held, its move not committed, where it was confirmed and proven, and
-    /// blocked otherwise.
+    /// the caller, the project, the held task, its block and the member named all as they were, and
+    /// nothing of the task under way again); not confirmed, it is blocked, whatever proof came
+    /// after that word. Any other ends it not made, with its receipt: held, its move not
+    /// committed, where it was confirmed and proven, and blocked otherwise.
     pub(super) fn finish_held_join(
         &self,
         join: HeldJoin,
@@ -466,20 +450,21 @@ impl BoardRuntime {
             // A caller that may no longer ask is refused, not told what was recorded.
             let (caller, _) = now?;
             if caller.party() != join.asked_by {
-                return Err(refused(format!("{label}'s move is no longer the one asked for: nothing was done")));
+                return Err(no_longer(&label));
             }
             if let Some((scope, op_id, digest)) = &join.receipt {
                 if let Some(reply) = self.replay_receipt(scope, op_id, digest)? {
                     return Ok(reply);
                 }
             }
-            return Err(refused(format!("{label}'s move is no longer the one asked for: nothing was done")));
+            return Err(no_longer(&label));
         }
         if self.closing.load(std::sync::atomic::Ordering::SeqCst) {
             return Err(refused(format!(
                 "{label} was not moved: the board is closing, and finishes this request when it opens again"
             )));
         }
+        let key = PaneKey { member: join.run.member_id, task: Some(join.task) };
         let proven = ledger
             .latest_stop(join.run.member_id, Some(join.task))?
             .is_some_and(|stop| stop.run == join.run && stop.proven_at_ms.is_some())
@@ -488,7 +473,7 @@ impl BoardRuntime {
             let target = ledger
                 .member(join.to)?
                 .ok_or_else(|| BoardError::NotFound(format!("no team member {} is on this board", join.to)))?;
-            let (task, named, fact) = self.board.may_assign_held(&caller, &project, join.task, &target.name)?;
+            let (task, named, block) = self.board.may_assign_held(&caller, &project, join.task, &target.name)?;
             if task.blind == Some(true) && self.member_names_a_conversation(&named) {
                 return Err(refused(format!(
                     "cannot assign blind task {label} to @{}: its harness arguments specify a conversation or resume flag",
@@ -499,9 +484,12 @@ impl BoardRuntime {
                 || project.id != join.project
                 || named.id != join.to
                 || task.assignee != Some(join.run.member_id)
-                || fact.member_id != join.run.member_id
+                || block.member_id != join.run.member_id
             {
-                return Err(refused(format!("{label}'s move is no longer the one asked for: nothing was done")));
+                return Err(no_longer(&label));
+            }
+            if let Some(why) = self.held_run_under_way(&block, key) {
+                return Err(refused(format!("{label} was not moved: {why}")));
             }
             Ok((caller, project))
         });
@@ -510,7 +498,7 @@ impl BoardRuntime {
         // to do is spent, and it is not made.
         let interrupted = !authorized || ledger.member(join.run.member_id)?.is_none_or(|member| member.left);
         // The original wait's word: confirmed, it moves with the run's proof; not confirmed, it is
-        // blocked, a proof come since or not (`QM-A33`): only a fresh request moves it after that.
+        // blocked, a proof come since or not: only a fresh request moves it after that.
         let moves = confirmed && proven;
         let reply_from = |task: &cf_ledger::Task| -> Result<String, BoardError> {
             let mut reply = views::scope_reply_for_flag(
@@ -545,7 +533,7 @@ impl BoardRuntime {
         let reply = match made {
             Some(Ok(reply)) => {
                 if moves {
-                    self.forget_slot(PaneKey { member: join.run.member_id, task: Some(join.task) });
+                    self.forget_slot(key);
                     self.announce(join.to);
                 }
                 reply
@@ -572,7 +560,9 @@ impl BoardRuntime {
             let task = ledger.task(join.task)?.ok_or_else(|| BoardError::NotFound(format!("{label} is gone")))?;
             let mut reply = views::scope_reply_for_flag(
                 join.reads_diagnostics,
-                BoardReply::Task { task: self.board.task_view_for_party(&task, join.asked_by)? },
+                BoardReply::Task {
+                    task: self.board.task_view_for_receipt(&task, join.asked_by, moves.then_some(join.stage))?,
+                },
             );
             views::strip_checks_from_reply(&mut reply);
             Ok(reply)
@@ -587,4 +577,9 @@ impl BoardRuntime {
             }
         })
     }
+}
+
+/// Whether `block` holds `task`: the task is its member's and in hand, interrupted by its refusal.
+fn holds(block: &MemberBlock, task: i64) -> bool {
+    block.tasks.iter().any(|held| held.task_id == task)
 }

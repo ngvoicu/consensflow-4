@@ -297,9 +297,9 @@ async fn member_mcp_desktop_call_reaches_real_host_desktop_dispatch() {
     let task = BoardCall::TaskNew {
         title: "look".into(),
         brief: "a task for a terminal of its own".into(),
-        assignee: Some("w1".into()),
-        role: None,
-        tier: None,
+        assignee: None,
+        role: Some(MemberRole::Worker),
+        tier: Some(Tier::Standard),
         after: None,
         needs: None,
         for_feature: None,

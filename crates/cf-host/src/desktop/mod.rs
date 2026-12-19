@@ -2979,7 +2979,6 @@ mod tests {
                                 pass: &format!("legacy-{project_id}-{name}"),
                                 tier: (role == MemberRole::Worker).then_some(cf_proto::Tier::Standard),
                                 roles: &[],
-                                backup_of: None,
                             },
                             1000,
                         )

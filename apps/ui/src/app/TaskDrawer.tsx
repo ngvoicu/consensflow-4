@@ -86,17 +86,19 @@ export function TaskDrawer({
   const [said, setSaid] = useState<string[] | null>(null);
   const [problem, setProblem] = useState<string | null>(null);
   const [note, setNote] = useState("");
-  // Human-assignable members: task-taking primaries only (Chief assigns features to Leads).
-  const workers = board.members.filter((m) => takesTasks(m.role) && m.backupOf === null);
+  // The Chief assigns features to Leads. The owner can pick a task-taking member here.
+  const workers = board.members.filter((m) => takesTasks(m.role));
   const [pickedMember, setMember] = useState(workers[0]?.name ?? "");
   const member = workers.some((w) => w.name === pickedMember) ? pickedMember : (workers[0]?.name ?? "");
   const holder = board.members.find((one) => one.name === task.assignee);
   const isTerminal = columnOf(task.state) === "finished";
   // The refused attempt it carries, as the host recorded it. Only a task the host marks held
   // (or whose move was blocked) can be given to another member; never one stopped by a rate limit.
-  const refusal = taskRefusalWords(task, Date.now());
-  const canGive = refusal?.canGive === true && !isTerminal && task.assignee !== null;
-  const others = workers.filter((one) => one.name !== task.assignee && one.name !== task.refusal?.member);
+  const refusal = taskRefusalWords(task, Date.now(), holder);
+  const canGive = refusal?.canGive === true && !isTerminal && !board.project.paused && !board.project.archived &&
+    holder?.availability.state === "blocked" && holder.name === task.refusal?.member && !holder.availability.retrying &&
+    holder.availability.actions?.includes("reassign");
+  const others = workers.filter((one) => one.availability.state === "available" && one.name !== task.assignee && one.name !== task.refusal?.member);
   const [pickedOther, setOther] = useState("");
   const other = others.some((one) => one.name === pickedOther) ? pickedOther : (others[0]?.name ?? "");
   const keepReason = isTerminal ? finishedTaskKeepReason(task, board.tasks) : null;
@@ -166,7 +168,7 @@ export function TaskDrawer({
 
   // Which terminal "Show terminal" brings up: the task's own while its holder has one, else a
   // standing member's own (the Chief's, a counsel's, a primary lead's), as the board's row does.
-  const standing = holder !== undefined && (holder.role === "chief" || holder.role === "counsel" || (holder.role === "lead" && holder.backupOf === null));
+  const standing = holder !== undefined && (holder.role === "chief" || holder.role === "counsel" || (holder.role === "lead"));
   const ownTerminal = holder !== undefined && taskTerminals(holder).some((terminal) => terminal.task === task.id);
   const terminalOf: string | null | undefined = holder && onShowTerminal ? (ownTerminal ? task.id : standing ? null : undefined) : undefined;
 
@@ -198,7 +200,7 @@ export function TaskDrawer({
   const unread = thread.filter((message) => deliveryStatusOf(message) === "unread").length;
   const unreached = thread.filter((message) => deliveryStatusOf(message) === "unreached").length;
   const counsels = useMemo(
-    () => board.members.filter((m) => m.role === "counsel" && m.backupOf === null),
+    () => board.members.filter((m) => m.role === "counsel"),
     [board.members],
   );
   const inboxLink = onOpenTeamInbox ? (
@@ -302,7 +304,7 @@ export function TaskDrawer({
                 </span>
               </>
             ) : null}
-            {task.state === "lined" && task.slotWait?.reason === "resting" ? <RestingSlot task={task} board={board} /> : null}
+            {task.state === "lined" && (task.slotWait?.reason === "resting" || task.slotWait?.reason === "blocked") ? <RestingSlot task={task} board={board} /> : null}
           </p>
           {held.length > 0 ? (
             <p className="drawer-held">

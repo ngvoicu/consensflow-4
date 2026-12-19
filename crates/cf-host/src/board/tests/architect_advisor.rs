@@ -1,11 +1,11 @@
 //! The single Architect / Advisor role through the host (`T-1479`, `[OE-09]`): the retired
 //! `advisor` word refused on every direct frame with nothing made, while a reply saved with it
-//! replays; a layout-44 store of both old roles reopened with every seat, state, hold and route
+//! replays; a store of both old roles reopened with every seat, state, hold and route
 //! word as it was; and legacy `architect` / `advisor` global rules transitioned once on startup so
 //! active `architect` starts empty, old text stays backed up in `architect_archive`, and waiting
 //! work dispatches immediately without manual conflict resolution.
 
-use cf_ledger::{HeldWhy, NewMember, Party, Refusal, RefusalCoverage, RefusalKind, Route};
+use cf_ledger::{NewMember, Party, Resolution, Route};
 use cf_proto::board::{parse_label, task_label, MemberSpec};
 use cf_proto::{RoleRules, TaskState, GLOBAL_RULES_BLOCK_MAX_BYTES};
 use serde_json::json;
@@ -24,15 +24,13 @@ fn frame(call: &BoardCall, edit: impl FnOnce(&mut serde_json::Value)) -> BoardCa
     framed
 }
 
-/// A seat as the ledger keeps it: an earlier build's `advisor` among them. A backup holds no
-/// tier and no roles of its own.
+/// A seat as the ledger keeps it: an earlier build's `advisor` among them.
 fn seat(
     rt: &BoardRuntime,
     project: &cf_ledger::Project,
     name: &str,
     role: MemberRole,
     tier: Tier,
-    backup_of: Option<i64>,
 ) -> cf_ledger::Member {
     rt.board
         .ledger()
@@ -47,9 +45,8 @@ fn seat(
                 model_name: None,
                 args: &[],
                 pass: &format!("p-{}-{name}", project.slug),
-                tier: backup_of.is_none().then_some(tier),
-                roles: if backup_of.is_some() { &[] } else { std::slice::from_ref(&role) },
-                backup_of,
+                tier: Some(tier),
+                roles: std::slice::from_ref(&role),
             },
             1,
         )
@@ -94,7 +91,7 @@ fn advisor_route(tier: Tier) -> Option<Route> {
 }
 
 /// Every surface a role is written on refuses `advisor` with where its work went, before anything
-/// is made: a project's primary and backup, a hire, a task by role, by name and after another,
+/// is made: two project members, a hire, a task by role, by name and after another,
 /// and the global rules. A reply saved with the old word before still replays for its own
 /// `op_id`, and `@advisor` stays a handle like any other.
 #[tokio::test]
@@ -102,7 +99,7 @@ async fn architect_advisor_retired_word_is_refused_on_every_frame_while_saved_re
     let tmp = tempfile::tempdir().unwrap();
     let rt = make_runtime(tmp.path(), Arc::new(ManualClock::at(NOW)));
     let p = project_with_chief(&rt, tmp.path(), "p");
-    let ar1 = seat(&rt, &p, "ar1", MemberRole::Architect, Tier::Standard, None);
+    let ar1 = seat(&rt, &p, "ar1", MemberRole::Architect, Tier::Standard);
     let route = Some(Route { role: MemberRole::Architect, tier: Some(Tier::Standard), asked: None });
     let first = task_as_left(&rt, &p, "First", route, Some(ar1.id), TaskState::Working);
     let dir = tmp.path().join("p2");
@@ -114,7 +111,7 @@ async fn architect_advisor_retired_word_is_refused_on_every_frame_while_saved_re
         members: vec![
             spec("chief", MemberRole::Chief, "mock"),
             MemberSpec { tier: Some(Tier::Standard), ..spec("ar1", MemberRole::Architect, "mock") },
-            MemberSpec { backup_of: Some("ar1".to_owned()), ..spec("ar1-b", MemberRole::Architect, "mock") },
+            MemberSpec { tier: Some(Tier::Standard), ..spec("ar1-b", MemberRole::Architect, "mock") },
         ],
         specs: None,
     };
@@ -149,6 +146,18 @@ async fn architect_advisor_retired_word_is_refused_on_every_frame_while_saved_re
         (None, frame(&start, |w| w["members"][1]["role"] = json!("advisor"))),
         (None, frame(&start, |w| w["members"][2]["role"] = json!("advisor"))),
         (Some("p"), frame(&hire("ad1", Tier::Standard), role_word)),
+        (
+            Some("p"),
+            frame(
+                &BoardCall::TaskAssign {
+                    task_id: task_label(first),
+                    member: None,
+                    role: Some(MemberRole::Architect),
+                    tier: Some(Tier::Standard),
+                },
+                role_word,
+            ),
+        ),
         (Some("p"), frame(&task(None, Some(Tier::Standard), None), role_word)),
         (Some("p"), frame(&task(Some("ar1"), None, None), role_word)),
         (Some("p"), frame(&task(None, None, Some(task_label(first))), role_word)),
@@ -198,35 +207,31 @@ async fn architect_advisor_retired_word_is_refused_on_every_frame_while_saved_re
     assert_eq!(stored.role, MemberRole::Architect);
 }
 
-/// A store an earlier build left on layout 44, both old roles in it: eight primaries in one tier
-/// (five a slot holds; one stopped), a primary of each with its own backup, one that left, and
-/// `advisor` routes in every task state, one held and one moved to its backup. Opened again by
-/// the host, nothing is redistributed or rewritten, before or after the board gives out work:
-/// each task keeps its holder, state, hold or move and its stored route word, each seat its
-/// stored role and backup by ID, shown as the Architect / Advisor with where it came from.
+/// A full team containing both stored role words. Reopening retains every member, the
+/// original task routes and assignees, the held work and historical transfer.
 /// Pooled, the over-full tier keeps its seats but takes no more, an omitted tier is refused where
 /// two are held, a task named to an old Advisor as `architect` is its own, a continuation follows
 /// its source's runner, a new route is stored as `architect`, and an old one given out keeps
 /// `advisor`.
 #[tokio::test]
-async fn architect_advisor_layout_44_store_of_both_old_roles_reopens_whole() {
+async fn architect_advisor_store_of_both_old_roles_reopens_whole() {
     let tmp = tempfile::tempdir().unwrap();
     let (rt, db) = file_runtime(tmp.path());
     let p = project_with_chief(&rt, tmp.path(), "p");
     let mut standard = Vec::new();
     for name in ["ad1", "ad2", "ad3", "ad4"] {
-        standard.push(seat(&rt, &p, name, MemberRole::Advisor, Tier::Standard, None));
+        standard.push(seat(&rt, &p, name, MemberRole::Advisor, Tier::Standard));
     }
     for name in ["ar1", "ar2", "ar3", "ar4"] {
-        standard.push(seat(&rt, &p, name, MemberRole::Architect, Tier::Standard, None));
+        standard.push(seat(&rt, &p, name, MemberRole::Architect, Tier::Standard));
     }
     let [ad1, ad2, ad3, ad4, ar1, ar2, ar3, ar4] = standard.try_into().unwrap();
     let ledger = rt.board.ledger();
     ledger.member_set_stopped(ad2.id, true).unwrap();
-    let ad1_b = seat(&rt, &p, "ad1-b", MemberRole::Advisor, Tier::Standard, Some(ad1.id));
-    let ar1_b = seat(&rt, &p, "ar1-b", MemberRole::Architect, Tier::Standard, Some(ar1.id));
-    let ad5 = seat(&rt, &p, "ad5", MemberRole::Advisor, Tier::Complex, None);
-    let gone = seat(&rt, &p, "ad6", MemberRole::Advisor, Tier::Complex, None);
+    let ad1_b = seat(&rt, &p, "ad1-b", MemberRole::Advisor, Tier::Standard);
+    let ar1_b = seat(&rt, &p, "ar1-b", MemberRole::Architect, Tier::Standard);
+    let ad5 = seat(&rt, &p, "ad5", MemberRole::Advisor, Tier::Complex);
+    let gone = seat(&rt, &p, "ad6", MemberRole::Advisor, Tier::Complex);
     ledger.member_leave(gone.id, 4).unwrap();
 
     let std_route = advisor_route(Tier::Standard);
@@ -245,31 +250,16 @@ async fn architect_advisor_layout_44_store_of_both_old_roles_reopens_whole() {
         ("moved", task_as_left(&rt, &p, "Moved", std_route, Some(ad1_b.id), TaskState::Queued)),
     ];
     let task_of = |what: &str| tasks.iter().find(|(name, _)| *name == what).unwrap().1;
-    // Held for a usage limit with no backup to take it; the moved one is its backup's now, as
-    // the board recorded the move.
-    let held = Refusal {
-        member_id: ad4.id,
-        task_id: Some(task_of("held")),
-        kind: RefusalKind::Usage,
-        heading: "Usage limit reached".to_owned(),
-        at_ms: 5,
-        provider_reset_ms: None,
-        coverage: RefusalCoverage::Held(HeldWhy::NoBackup),
-        to_member_id: None,
-        told: false,
-        stage_id: None,
-    };
-    ledger.refusal_record(&held).unwrap();
-    rusqlite::Connection::open(&db)
-        .unwrap()
-        .execute(
-            "INSERT INTO refusals (member_id, task_id, kind, heading, at_ms, coverage, to_member_id, moved_by)
-             VALUES (?1, ?2, 'usage', 'Usage limit reached', 5, 'moved', ?3, NULL)",
-            [ad1.id, task_of("moved"), ad1_b.id],
-        )
-        .unwrap();
+    // Current hold and historical move are distinct, including when both use old route words.
+    block_on(ledger, PaneKey { member: ad4.id, task: Some(task_of("held")) });
+    rusqlite::Connection::open(&db).unwrap().execute(
+        "INSERT INTO refusal_provenance (member_id, task_id, kind, heading, at_ms, resolution, to_member_id, moved_by)
+         VALUES (?1, ?2, 'usage', 'Usage limit reached', 5, 'moved', ?3, NULL)",
+        [ad1.id, task_of("moved"), ad1_b.id],
+    ).unwrap();
     let as_left: Vec<_> = tasks.iter().map(|(_, id)| ledger.task(*id).unwrap().unwrap()).collect();
-    let refusals_left: Vec<_> = tasks.iter().map(|(_, id)| ledger.task_refusal(*id).unwrap()).collect();
+    let refusals_left =
+        (ledger.member_blocks_in_project(p.id).unwrap(), ledger.refusal_provenance_in_project(p.id).unwrap());
     drop(rt);
 
     // Opened again.
@@ -283,23 +273,19 @@ async fn architect_advisor_layout_44_store_of_both_old_roles_reopens_whole() {
             "{what}"
         );
     }
-    let refusals_now: Vec<_> = tasks.iter().map(|(_, id)| ledger.task_refusal(*id).unwrap()).collect();
+    let refusals_now =
+        (ledger.member_blocks_in_project(p.id).unwrap(), ledger.refusal_provenance_in_project(p.id).unwrap());
     assert_eq!(refusals_now, refusals_left);
-    assert!(ledger.task_held(task_of("held")).unwrap());
-    let moved = ledger.task_refusal(task_of("moved")).unwrap().unwrap();
+    assert_eq!(ledger.member_block(ad4.id).unwrap().unwrap().task_id, Some(task_of("held")));
+    let moves = ledger.refusal_provenance_of_task(task_of("moved")).unwrap();
+    let [moved] = moves.as_slice() else { panic!("{moves:?}") };
     assert_eq!(
-        (moved.member_id, moved.coverage, moved.to_member_id),
-        (ad1.id, RefusalCoverage::Moved(Party::Board), Some(ad1_b.id))
+        (moved.member_id, moved.resolution, moved.by, moved.to_member_id),
+        (ad1.id, Resolution::Moved, Party::Board, Some(ad1_b.id))
     );
-    for (seat, role, backup_of) in [
-        (&ad1, MemberRole::Advisor, None),
-        (&ar1, MemberRole::Architect, None),
-        (&ad1_b, MemberRole::Advisor, Some(ad1.id)),
-        (&ar1_b, MemberRole::Architect, Some(ar1.id)),
-        (&gone, MemberRole::Advisor, None),
-    ] {
+    for seat in [&ad1, &ar1, &ad1_b, &ar1_b, &gone] {
         let now = ledger.member(seat.id).unwrap().unwrap();
-        assert_eq!((now.name.as_str(), now.role, now.backup_of), (seat.name.as_str(), role, backup_of));
+        assert_eq!((now.name.as_str(), now.role, now.tier), (seat.name.as_str(), seat.role, seat.tier));
     }
 
     // The person's board: one role, with where each seat and route came from, never a role of its own.
@@ -311,15 +297,15 @@ async fn architect_advisor_layout_44_store_of_both_old_roles_reopens_whole() {
     for (name, stored) in [("ad1", Some(MemberRole::Advisor)), ("ar1", None), ("ad1-b", Some(MemberRole::Advisor))] {
         assert_eq!((shown(name).role, shown(name).stored_role), (MemberRole::Architect, stored), "{name}");
     }
-    assert_eq!(shown("ad1-b").backup_of.as_deref(), Some("ad1"));
-    assert_eq!(shown("ar1-b").backup_of.as_deref(), Some("ar1"));
+    assert_eq!(shown("ad1-b").tier, Some(Tier::Standard));
+    assert_eq!(shown("ar1-b").tier, Some(Tier::Standard));
     assert!(board.members.iter().all(|member| member.role != MemberRole::Advisor), "{:?}", board.members);
     let queued = board.tasks.iter().find(|task| task.title == "Queued").unwrap();
     let routed = queued.routed.unwrap();
     assert_eq!((routed.role, routed.stored_role), (MemberRole::Architect, Some(MemberRole::Advisor)));
     assert_eq!(queued.assignee_role, Some(MemberRole::Architect));
 
-    // Eight primaries in standard (a stopped one among them) stay; a ninth is refused, a move back
+    // Ten members in standard (a stopped one among them) stay; an eleventh is refused, a move back
     // into the full tier too, while a save of the tier a seat has, and a move out of it, are allowed.
     let hire = BoardCall::MemberAdd {
         name: "ar9".to_owned(),
@@ -339,7 +325,7 @@ async fn architect_advisor_layout_44_store_of_both_old_roles_reopens_whole() {
     let back = rt.handle(None, Some("p"), None, Some("op-tier-back"), tier("ar4", Tier::Standard)).unwrap_err();
     assert_eq!(back.code(), "slot-taken", "{back}");
     assert_eq!(ledger.member(ad2.id).unwrap().unwrap().role, MemberRole::Advisor);
-    // An edit of a seat there is allowed, and so is a departure; seven still take no more.
+    // An edit of a seat there is allowed, and so is a departure; eight still take no more.
     let edit = BoardCall::MemberChange {
         name: "ad2".to_owned(),
         new_name: None,
@@ -356,6 +342,7 @@ async fn architect_advisor_layout_44_store_of_both_old_roles_reopens_whole() {
     let still = rt.handle(None, Some("p"), None, Some("op-hire-7"), hire.clone()).unwrap_err();
     assert_eq!(still.code(), "slot-taken", "{still}");
 
+    rt.set_paused(p.id, false);
     // Pooled over three tiers now: a task by role with no tier is refused; one by tier is stored
     // as `architect`, though the seat it goes to was added as `advisor`.
     let as_architect = |title: &str, tier, assignee: Option<&str>, after: Option<String>| BoardCall::TaskNew {
@@ -408,7 +395,8 @@ async fn architect_advisor_layout_44_store_of_both_old_roles_reopens_whole() {
         let now = ledger.task(*id).unwrap().unwrap();
         assert_eq!((now.assignee, now.route), (left.assignee, left.route), "{what}");
     }
-    let refusals_now: Vec<_> = tasks.iter().map(|(_, id)| ledger.task_refusal(*id).unwrap()).collect();
+    let refusals_now =
+        (ledger.member_blocks_in_project(p.id).unwrap(), ledger.refusal_provenance_in_project(p.id).unwrap());
     assert_eq!(refusals_now, refusals_left);
 }
 
@@ -434,8 +422,8 @@ async fn architect_advisor_legacy_rules_transition_dispatches_immediately_and_pe
         let (rt, db) = file_runtime_at(tmp.path(), Arc::clone(&clock));
         let p = project_with_chief(&rt, tmp.path(), "p");
         let chief = rt.board.ledger().chief(p.id).unwrap().unwrap();
-        let ar1 = seat(&rt, &p, "ar1", MemberRole::Architect, Tier::Complex, None);
-        let ad1 = seat(&rt, &p, "ad1", MemberRole::Advisor, Tier::Standard, None);
+        let ar1 = seat(&rt, &p, "ar1", MemberRole::Architect, Tier::Complex);
+        let ad1 = seat(&rt, &p, "ad1", MemberRole::Advisor, Tier::Standard);
         let running = task_as_left(&rt, &p, "Running", advisor_route(Tier::Standard), Some(ad1.id), TaskState::Working);
         let first = task_as_left(&rt, &p, "First in line", advisor_route(Tier::Complex), None, TaskState::Lined);
         let second = task_as_left(&rt, &p, "Second in line", advisor_route(Tier::Complex), None, TaskState::Lined);
@@ -482,6 +470,7 @@ async fn architect_advisor_legacy_rules_transition_dispatches_immediately_and_pe
         assert!(!leaks(&serde_json::to_string(&reply).unwrap()), "{pass:?}");
     }
 
+    rt.set_paused(project_id, false);
     // Waiting legacy `advisor` route dispatches immediately to `ar1` without any manual resolution;
     // second stays lined behind busy `ar1` and `needing` still waits on its need.
     assert!(rt.board.give_project_in_line(project_id).unwrap());

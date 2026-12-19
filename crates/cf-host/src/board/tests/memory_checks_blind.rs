@@ -9,7 +9,7 @@
 //! - Host-enforced persisted `--blind` (`B2`): exhaustive pre-lookup/pre-receipt isolation,
 //!   neutral `blind_board_view` / `blind_task_view`, neutral `given_body` / `moved_brief`,
 //!   fresh-session `names_a_conversation` & archived-conversation guards, persistence across
-//!   reassignment/backup/teardown/file-backed host restart, conservative `blind IS NULL` handling,
+//!   reassignment/teardown/file-backed host restart, conservative `blind IS NULL` handling,
 //!   and ordinary non-blind `--after` rechecks.
 
 use cf_base::time::Clock as _;
@@ -20,19 +20,6 @@ use cf_proto::{
 
 use super::lifecycle::ConvCheck;
 use super::*;
-
-fn attach_live_grant(rt: &BoardRuntime, member: &cf_ledger::Member, task_id: Option<i64>, grant: &str, tag: &str) {
-    let key = PaneKey { member: member.id, task: task_id };
-    let live = dummy_live_pane(&format!("pane-{tag}"), grant, Telling::new(Way::Typed { enter_after_ms: 250 }, 0, 0));
-    rt.slots().entry(key).or_default().live = Some(live);
-}
-
-fn issue_grant(rt: &BoardRuntime, member: &cf_ledger::Member, task_id: Option<i64>, tag: &str) -> String {
-    let grant = format!("{GRANT_PREFIX}{tag}-{}", Uuid::new_v4());
-    rt.board.ledger().run_grant_issue(&grant, member.id, task_id, 1, NOW).unwrap();
-    attach_live_grant(rt, member, task_id, &grant, tag);
-    grant
-}
 
 fn memory_save_call(
     kind: MemoryKind,
@@ -91,6 +78,38 @@ fn task_new_call(
     }
 }
 
+fn move_blind(
+    rt: &Arc<BoardRuntime>,
+    project: &cf_ledger::Project,
+    from: &cf_ledger::Member,
+    to: &cf_ledger::Member,
+    task: i64,
+) {
+    let key = PaneKey { member: from.id, task: Some(task) };
+    rt.slots().remove(&key);
+    let ledger = rt.board.ledger();
+    block_on(ledger, key);
+    proven_stop(ledger, key);
+    let reply = rt
+        .handle(
+            None,
+            Some(&project.slug),
+            None,
+            Some("blind-move"),
+            assign_to(cf_proto::board::task_label(task), &to.name),
+        )
+        .unwrap();
+    assert_eq!(expect_task(reply).assignee.as_deref(), Some(to.name.as_str()));
+    assert_eq!(ledger.refusal_provenance_of_task(task).unwrap().len(), 1);
+}
+
+fn route_task(mut call: BoardCall, target: MemberRole) -> BoardCall {
+    let BoardCall::TaskNew { role, tier, .. } = &mut call else { panic!("expected TaskNew") };
+    *role = Some(target);
+    *tier = target.has_tier().then_some(Tier::Standard);
+    call
+}
+
 fn search_hits(reply: BoardReply) -> (Vec<cf_proto::MemorySearchHit>, u32, bool) {
     match reply {
         BoardReply::MemorySearch { hits, total_matched, truncated } => (hits, total_matched, truncated),
@@ -131,8 +150,8 @@ async fn oe07_hundred_project_same_folder_isolation_and_zero_ranking_leakage() {
     let shared_path = shared_dir.to_string_lossy().into_owned();
 
     let p1 = rt.board.ledger().project_add("p-001", "Project 001", &shared_path, clock.now_ms()).unwrap();
-    let p1_chief = member_on(&rt, &p1, "chief", MemberRole::Chief, "mock", None, None);
-    let p1_counsel = member_on(&rt, &p1, "counsel1", MemberRole::Counsel, "mock", None, None);
+    let p1_chief = member_on(&rt, &p1, "chief", MemberRole::Chief, "mock", None);
+    let p1_counsel = member_on(&rt, &p1, "counsel1", MemberRole::Counsel, "mock", None);
     let chief_grant = issue_grant(&rt, &p1_chief, None, "p1-chief");
     let counsel_grant = issue_grant(&rt, &p1_counsel, None, "p1-counsel");
 
@@ -223,7 +242,7 @@ async fn oe07_hundred_project_same_folder_isolation_and_zero_ranking_leakage() {
         clock.advance(5);
         let proj =
             rt.board.ledger().project_add(&slug, &format!("Project {n:03}"), &shared_path, clock.now_ms()).unwrap();
-        let _ = member_on(&rt, &proj, "chief", MemberRole::Chief, "mock", None, None);
+        let _ = member_on(&rt, &proj, "chief", MemberRole::Chief, "mock", None);
         for (kind, topic, summary) in [
             (MemoryKind::Decision, MemoryTopic::Choice, format!("sibling-{n} retry backoff jitter exact phrase")),
             (MemoryKind::Finding, MemoryTopic::Risk, format!("sibling-{n} cafe sedinta tinta asta cache latency")),
@@ -267,7 +286,7 @@ async fn oe07_lexical_ranking_diacritics_partial_terms_filters_and_limits() {
     let clock = Arc::new(ManualClock::at(NOW));
     let rt = make_runtime(tmp.path(), Arc::clone(&clock));
     let p = project_with_chief(&rt, tmp.path(), "rank");
-    let _w1 = member_on(&rt, &p, "w1", MemberRole::Worker, "mock", None, None);
+    let _w1 = member_on(&rt, &p, "w1", MemberRole::Worker, "mock", None);
 
     let t1 = expect_task(
         rt.handle(None, Some("rank"), None, None, task_new_call("Task 1", "Body", None, None, None, None, None, false))
@@ -432,9 +451,9 @@ async fn oe07_locked_b1_permissions_secret_and_prose_validation_atomicity_and_hy
     let rt = make_runtime(tmp.path(), Arc::clone(&clock));
     let p = project_with_chief(&rt, tmp.path(), "b1");
     let chief = rt.board.ledger().member_by_name(p.id, "chief").unwrap().unwrap();
-    let lead = member_on(&rt, &p, "lead1", MemberRole::Lead, "mock", None, None);
-    let w1 = member_on(&rt, &p, "w1", MemberRole::Worker, "mock", None, None);
-    let counsel = member_on(&rt, &p, "counsel1", MemberRole::Counsel, "mock", None, None);
+    let lead = member_on(&rt, &p, "lead1", MemberRole::Lead, "mock", None);
+    let w1 = member_on(&rt, &p, "w1", MemberRole::Worker, "mock", None);
+    let counsel = member_on(&rt, &p, "counsel1", MemberRole::Counsel, "mock", None);
 
     let chief_grant = issue_grant(&rt, &chief, None, "chief");
     let lead_grant = issue_grant(&rt, &lead, None, "lead");
@@ -447,7 +466,10 @@ async fn oe07_locked_b1_permissions_secret_and_prose_validation_atomicity_and_hy
             Some("b1"),
             None,
             None,
-            task_new_call("Feature A", "Own feature", Some("lead1"), None, None, None, None, false),
+            route_task(
+                task_new_call("Feature A", "Own feature", None, None, None, None, None, false),
+                MemberRole::Lead,
+            ),
         )
         .unwrap(),
     );
@@ -458,7 +480,10 @@ async fn oe07_locked_b1_permissions_secret_and_prose_validation_atomicity_and_hy
             Some("b1"),
             None,
             None,
-            task_new_call("Work 1", "Do work", Some("w1"), None, None, Some(feat.id.clone()), None, false),
+            route_task(
+                task_new_call("Work 1", "Do work", None, None, None, Some(feat.id.clone()), None, false),
+                MemberRole::Worker,
+            ),
         )
         .unwrap(),
     );
@@ -844,7 +869,6 @@ async fn oe07_locked_b1_permissions_secret_and_prose_validation_atomicity_and_hy
                 effort: None,
                 args: &[],
                 pass: "p-b1-w1-rehired",
-                backup_of: None,
             },
             NOW,
         )
@@ -947,7 +971,10 @@ async fn oe07_locked_b1_permissions_secret_and_prose_validation_atomicity_and_hy
             Some("b1"),
             None,
             None,
-            task_new_call("Plain", "No memory attached", Some("lead1"), None, None, None, None, false),
+            route_task(
+                task_new_call("Plain", "No memory attached", None, None, None, None, None, false),
+                MemberRole::Lead,
+            ),
         )
         .unwrap(),
     );
@@ -1055,11 +1082,11 @@ async fn oe07_non_blocking_checks_dispatch_cascade_and_coordinator_only_visibili
     let p = project_with_chief(&rt, tmp.path(), "chk");
     let _p_other = project_with_chief(&rt, tmp.path(), "other");
     let chief = rt.board.ledger().member_by_name(p.id, "chief").unwrap().unwrap();
-    let lead = member_on(&rt, &p, "lead1", MemberRole::Lead, "mock", None, None);
-    let _w1 = member_on(&rt, &p, "w1", MemberRole::Worker, "mock", None, None);
-    let w2 = member_on(&rt, &p, "w2", MemberRole::Worker, "mock", None, None);
-    let _w3 = member_on(&rt, &p, "w3", MemberRole::Worker, "mock", None, None);
-    let counsel = member_on(&rt, &p, "counsel1", MemberRole::Counsel, "mock", None, None);
+    let lead = member_on(&rt, &p, "lead1", MemberRole::Lead, "mock", None);
+    let _w1 = member_on(&rt, &p, "w1", MemberRole::Worker, "mock", None);
+    let w2 = member_on(&rt, &p, "w2", MemberRole::Worker, "mock", None);
+    let _w3 = member_on(&rt, &p, "w3", MemberRole::Worker, "mock", None);
+    let counsel = member_on(&rt, &p, "counsel1", MemberRole::Counsel, "mock", None);
 
     let chief_grant = issue_grant(&rt, &chief, None, "chief");
     let lead_grant = issue_grant(&rt, &lead, None, "lead");
@@ -1083,7 +1110,10 @@ async fn oe07_non_blocking_checks_dispatch_cascade_and_coordinator_only_visibili
             Some("chk"),
             None,
             None,
-            task_new_call("Open target", "Still working", Some("w1"), None, None, None, None, false),
+            route_task(
+                task_new_call("Open target", "Still working", None, None, None, None, None, false),
+                MemberRole::Worker,
+            ),
         )
         .unwrap(),
     );
@@ -1157,15 +1187,18 @@ async fn oe07_non_blocking_checks_dispatch_cascade_and_coordinator_only_visibili
             Some("chk"),
             None,
             Some(op_new),
-            task_new_call(
-                "Non-blocking review",
-                "Review now",
-                Some("w2"),
-                None,
-                None,
-                None,
-                Some(vec![t_open.id.clone(), t_cancelled.id.clone()]),
-                false,
+            route_task(
+                task_new_call(
+                    "Non-blocking review",
+                    "Review now",
+                    None,
+                    None,
+                    None,
+                    None,
+                    Some(vec![t_open.id.clone(), t_cancelled.id.clone()]),
+                    false,
+                ),
+                MemberRole::Worker,
             ),
         )
         .unwrap(),
@@ -1232,7 +1265,7 @@ async fn oe07_non_blocking_checks_dispatch_cascade_and_coordinator_only_visibili
             Some("chk"),
             None,
             None,
-            task_new_call("Dep", "Blocking dep", Some("lead1"), None, None, None, None, false),
+            route_task(task_new_call("Dep", "Blocking dep", None, None, None, None, None, false), MemberRole::Lead),
         )
         .unwrap(),
     );
@@ -1242,15 +1275,18 @@ async fn oe07_non_blocking_checks_dispatch_cascade_and_coordinator_only_visibili
             Some("chk"),
             None,
             None,
-            task_new_call(
-                "Combo",
-                "Needs dep, checks open",
-                Some("w3"),
-                Some(vec![t_dep.id.clone()]),
-                None,
-                None,
-                Some(vec![t_open.id.clone()]),
-                false,
+            route_task(
+                task_new_call(
+                    "Combo",
+                    "Needs dep, checks open",
+                    None,
+                    Some(vec![t_dep.id.clone()]),
+                    None,
+                    None,
+                    Some(vec![t_open.id.clone()]),
+                    false,
+                ),
+                MemberRole::Worker,
             ),
         )
         .unwrap(),
@@ -1364,7 +1400,10 @@ async fn oe07_non_blocking_checks_dispatch_cascade_and_coordinator_only_visibili
             Some("chk"),
             None,
             None,
-            task_new_call("Done target", "Finish me", Some("lead1"), None, None, None, None, false),
+            route_task(
+                task_new_call("Done target", "Finish me", None, None, None, None, None, false),
+                MemberRole::Lead,
+            ),
         )
         .unwrap(),
     );
@@ -1449,11 +1488,11 @@ async fn oe07_host_enforced_blind_isolation_persistence_fresh_session_and_rechec
 
     let p = project_with_chief(&rt, tmp.path(), "blindproj");
     let chief = rt.board.ledger().member_by_name(p.id, "chief").unwrap().unwrap();
-    let _lead = member_on(&rt, &p, "lead1", MemberRole::Lead, "mock", None, None);
-    let w1 = member_on(&rt, &p, "w1", MemberRole::Worker, "mock", None, None);
-    let rev1 = member_on(&rt, &p, "rev1", MemberRole::Worker, "claude", None, None);
-    let rev_backup = member_on(&rt, &p, "rev-backup", MemberRole::Worker, "mock", None, Some(rev1.id));
-    let _counsel = member_on(&rt, &p, "counsel1", MemberRole::Counsel, "mock", None, None);
+    let _lead = member_on(&rt, &p, "lead1", MemberRole::Lead, "mock", None);
+    let w1 = member_on(&rt, &p, "w1", MemberRole::Worker, "mock", None);
+    let rev1 = member_on(&rt, &p, "rev1", MemberRole::Worker, "claude", None);
+    let rev2 = member_on(&rt, &p, "rev2", MemberRole::Worker, "mock", None);
+    let _counsel = member_on(&rt, &p, "counsel1", MemberRole::Counsel, "mock", None);
 
     // A worker configured with explicit `--resume` conversation flag on Claude harness.
     let resume_worker = rt
@@ -1472,7 +1511,6 @@ async fn oe07_host_enforced_blind_isolation_persistence_fresh_session_and_rechec
                 effort: None,
                 args: &["--resume".to_owned(), "conv-existing-1".to_owned()],
                 pass: "p-resume-w",
-                backup_of: None,
             },
             NOW,
         )
@@ -1487,7 +1525,10 @@ async fn oe07_host_enforced_blind_isolation_persistence_fresh_session_and_rechec
             Some("blindproj"),
             None,
             None,
-            task_new_call("Normal impl", "Build feature X", Some("w1"), None, None, None, None, false),
+            route_task(
+                task_new_call("Normal impl", "Build feature X", None, None, None, None, None, false),
+                MemberRole::Worker,
+            ),
         )
         .unwrap(),
     );
@@ -1568,7 +1609,7 @@ async fn oe07_host_enforced_blind_isolation_persistence_fresh_session_and_rechec
         assert!(
             matches!(
                 rt.handle(
-                    Some(&chief_grant),
+                    None,
                     Some("blindproj"),
                     None,
                     None,
@@ -1614,7 +1655,7 @@ async fn oe07_host_enforced_blind_isolation_persistence_fresh_session_and_rechec
     // 3. Create blind task on rev1 with `--checks T-1` (invisible to rev1).
     let blind_task = expect_task(
         rt.handle(
-            Some(&chief_grant),
+            None,
             Some("blindproj"),
             None,
             None,
@@ -1668,13 +1709,7 @@ async fn oe07_host_enforced_blind_isolation_persistence_fresh_session_and_rechec
         .unwrap(),
     );
     assert!(matches!(
-        rt.handle(
-            Some(&chief_grant),
-            Some("blindproj"),
-            None,
-            None,
-            BoardCall::TaskAssign { task_id: unassigned_blind.id.clone(), member: "resume-w".to_owned() },
-        ),
+        rt.handle(None, Some("blindproj"), None, None, assign_to(unassigned_blind.id.clone(), "resume-w"),),
         Err(BoardError::Refused(_))
     ));
     let rev1_row = rt.board.ledger().member(rev1.id).unwrap().unwrap();
@@ -1821,7 +1856,7 @@ async fn oe07_host_enforced_blind_isolation_persistence_fresh_session_and_rechec
         )
         .is_ok());
 
-    // 6. Neutral `given_body` / `moved_brief` across backup failover: backup receives ONLY neutral brief.
+    // 6. Neutral `given_body` / `moved_brief` after a held reassignment: the recipient receives ONLY neutral brief.
     let _ = rt
         .handle(
             Some(&chief_grant),
@@ -1835,40 +1870,22 @@ async fn oe07_host_enforced_blind_isolation_persistence_fresh_session_and_rechec
             },
         )
         .unwrap();
-    // Detach dummy live slot so MemberToBackup moves immediately without waiting for a fake PTY exit.
-    rt.slots().remove(&PaneKey { member: rev1.id, task: Some(blind_tid) });
-    let moved_reply = rt
-        .handle(
-            Some(&chief_grant),
-            Some("blindproj"),
-            None,
-            None,
-            BoardCall::MemberToBackup { name: "rev1".to_owned(), now: true },
-        )
-        .unwrap();
-    let BoardReply::MemberSwitched { moves, .. } = moved_reply else {
-        panic!("expected MemberSwitched, got {moved_reply:?}");
-    };
-    assert_eq!(moves.len(), 1);
-    assert_eq!(moves[0].outcome, cf_proto::MoveOutcome::Moved, "expected blind task to move to backup: {moves:?}");
-    let backup_inbox = rt.board.ledger().unread_for_member(rev_backup.id).unwrap();
-    assert!(!backup_inbox.is_empty());
-    let backup_body = &backup_inbox[0].body;
-    assert!(backup_body.contains("Independent audit"));
-    assert!(
-        !backup_body.contains("SECRET_INTERMEDIATE_NOTE_FROM_REV1"),
-        "moved_brief leaked prior note: {backup_body}"
-    );
-    assert!(!backup_body.contains(&t1.id), "moved_brief leaked checks target: {backup_body}");
+    move_blind(&rt, &p, &rev1, &rev2, blind_tid);
+    let rev2_inbox = rt.board.ledger().unread_for_member(rev2.id).unwrap();
+    assert!(!rev2_inbox.is_empty());
+    let rev2_body = &rev2_inbox[0].body;
+    assert!(rev2_body.contains("Independent audit"));
+    assert!(!rev2_body.contains("SECRET_INTERMEDIATE_NOTE_FROM_REV1"), "moved_brief leaked prior note: {rev2_body}");
+    assert!(!rev2_body.contains(&t1.id), "moved_brief leaked checks target: {rev2_body}");
 
-    let backup_grant = issue_grant(&rt, &rev_backup, Some(blind_tid), "backup-blind");
+    let rev2_grant = issue_grant(&rt, &rev2, Some(blind_tid), "rev2-blind");
     assert!(matches!(
-        rt.handle(Some(&backup_grant), Some("blindproj"), None, None, memory_search_call(None)),
+        rt.handle(Some(&rev2_grant), Some("blindproj"), None, None, memory_search_call(None)),
         Err(BoardError::NotAllowed(_))
     ));
 
     // 7. Persistence across file-backed host restart: drop runtime, reopen same SQLite file, verify
-    //    blind isolation STILL holds on `backup_grant`, AND persists during teardown after `TaskFinish`!
+    //    blind isolation STILL holds on `rev2_grant`, AND persists during teardown after `TaskFinish`!
     drop(rt);
     let rt2 = BoardRuntime::open_with(
         Ledger::open(&db_path).unwrap(),
@@ -1892,14 +1909,14 @@ async fn oe07_host_enforced_blind_isolation_persistence_fresh_session_and_rechec
     // Still isolated immediately after restart (`tasks.blind = 1` persisted in SQLite across boot,
     // fresh run grants issued on the restarted host).
     let chief_grant = issue_grant(&rt2, &chief, None, "chief-restarted");
-    let backup_grant = issue_grant(&rt2, &rev_backup, Some(blind_tid), "backup-restarted");
+    let rev2_grant = issue_grant(&rt2, &rev2, Some(blind_tid), "rev2-restarted");
     assert!(matches!(
-        rt2.handle(Some(&backup_grant), Some("blindproj"), None, None, memory_search_call(None)),
+        rt2.handle(Some(&rev2_grant), Some("blindproj"), None, None, memory_search_call(None)),
         Err(BoardError::NotAllowed(_))
     ));
     assert!(matches!(
         rt2.handle(
-            Some(&backup_grant),
+            Some(&rev2_grant),
             Some("blindproj"),
             None,
             None,
@@ -1911,7 +1928,7 @@ async fn oe07_host_enforced_blind_isolation_persistence_fresh_session_and_rechec
     // Finish the blind task with an explicit memory contribution, then verify fail-closed teardown!
     let _ = rt2
         .handle(
-            Some(&backup_grant),
+            Some(&rev2_grant),
             Some("blindproj"),
             None,
             None,
@@ -1934,12 +1951,12 @@ async fn oe07_host_enforced_blind_isolation_persistence_fresh_session_and_rechec
         .unwrap();
     // During teardown (`Done` state, grant not yet revoked), blind isolation MUST stay fail-closed!
     assert!(matches!(
-        rt2.handle(Some(&backup_grant), Some("blindproj"), None, None, memory_search_call(None)),
+        rt2.handle(Some(&rev2_grant), Some("blindproj"), None, None, memory_search_call(None)),
         Err(BoardError::NotAllowed(_))
     ));
     assert!(matches!(
         rt2.handle(
-            Some(&backup_grant),
+            Some(&rev2_grant),
             Some("blindproj"),
             None,
             None,
@@ -1963,11 +1980,13 @@ async fn oe07_host_enforced_blind_isolation_persistence_fresh_session_and_rechec
             .unwrap(),
     );
     assert_eq!(audit_hits.len(), 1);
-    assert_eq!(audit_hits[0].record.author, "rev-backup");
+    assert_eq!(audit_hits[0].record.author, "rev2");
     assert_eq!(audit_hits[0].record.verdict, Some(MemoryVerdict::Pass));
 
     // 8. Pre-upgrade `tasks.blind IS NULL` conservatively denies MemorySearch, whereas non-blind
     //    `blind = Some(false)` worker can search normally.
+    // A restarted project must be active again for a new assignment.
+    rt2.set_paused(p.id, false);
     // Clear `recheck` on w1 first so w1's slot is free for a fresh task.
     let _ = rt2
         .handle(
@@ -1980,7 +1999,7 @@ async fn oe07_host_enforced_blind_isolation_persistence_fresh_session_and_rechec
         .unwrap();
     let w1_t2 = expect_task(
         rt2.handle(
-            Some(&chief_grant),
+            None,
             Some("blindproj"),
             None,
             None,
@@ -2006,8 +2025,8 @@ async fn t1500_b1_memory_calls_and_blind_sessions_never_adopt_forged_sessions_or
     let rt = make_runtime(tmp.path(), Arc::clone(&clock));
     let p = project_with_chief(&rt, tmp.path(), "b1sess");
     let chief = rt.board.ledger().member_by_name(p.id, "chief").unwrap().unwrap();
-    let w1 = member_on(&rt, &p, "w1", MemberRole::Worker, "claude", None, None);
-    let rev1 = member_on(&rt, &p, "rev1", MemberRole::Worker, "claude", None, None);
+    let w1 = member_on(&rt, &p, "w1", MemberRole::Worker, "claude", None);
+    let rev1 = member_on(&rt, &p, "rev1", MemberRole::Worker, "claude", None);
     let chief_grant = issue_grant(&rt, &chief, None, "chief");
 
     // 1. Non-blind worker with agent-named live pane: MemorySearch, accepted MemorySave, and
@@ -2018,7 +2037,7 @@ async fn t1500_b1_memory_calls_and_blind_sessions_never_adopt_forged_sessions_or
             Some("b1sess"),
             None,
             None,
-            task_new_call("Normal", "Work", Some("w1"), None, None, None, None, false),
+            route_task(task_new_call("Normal", "Work", None, None, None, None, None, false), MemberRole::Worker),
         )
         .unwrap(),
     );
@@ -2133,7 +2152,7 @@ async fn t1500_b1_memory_calls_and_blind_sessions_never_adopt_forged_sessions_or
     //    `keep_the_agents_session` call MUST NEVER persist any session into `conversations`!
     let t_blind = expect_task(
         rt.handle(
-            Some(&chief_grant),
+            None,
             Some("b1sess"),
             None,
             None,
@@ -2263,8 +2282,8 @@ async fn t1500_b1_memory_calls_and_blind_sessions_never_adopt_forged_sessions_or
     let seen = Arc::new(Mutex::new(Vec::new()));
     let rt_rec = make_runtime_with(tmp.path(), Arc::clone(&clock), vec![Arc::new(RecordingHarness(Arc::clone(&seen)))]);
     let p_rec = project_of(&rt_rec, tmp.path(), "recproj");
-    let _c_rec = member_on(&rt_rec, &p_rec, "chief", MemberRole::Chief, "rec", None, None);
-    let r_rec = member_on(&rt_rec, &p_rec, "rev", MemberRole::Worker, "rec", None, None);
+    let _c_rec = member_on(&rt_rec, &p_rec, "chief", MemberRole::Chief, "rec", None);
+    let r_rec = member_on(&rt_rec, &p_rec, "rev", MemberRole::Worker, "rec", None);
     let tb_rec = rt_rec.board.ledger().task_add_with_blind(p_rec.id, "Blind rec", "Neutral", true, NOW).unwrap();
     rt_rec.board.ledger().task_set_assignee(tb_rec.id, Some(r_rec.id), NOW).unwrap();
     rt_rec.board.ledger().task_set_state(tb_rec.id, TaskState::Queued, NOW).unwrap();
@@ -2296,23 +2315,26 @@ async fn t1500_b2_blind_task_finish_reply_receipt_and_replay_return_strict_neutr
     let rt = make_runtime(tmp.path(), Arc::clone(&clock));
     let p = project_with_chief(&rt, tmp.path(), "b2fin");
     let chief = rt.board.ledger().member_by_name(p.id, "chief").unwrap().unwrap();
-    let lead = member_on(&rt, &p, "lead1", MemberRole::Lead, "mock", None, None);
-    let w1 = member_on(&rt, &p, "w1", MemberRole::Worker, "mock", None, None);
-    let rev1 = member_on(&rt, &p, "rev1", MemberRole::Worker, "mock", None, None);
-    let rev_backup = member_on(&rt, &p, "rev-backup", MemberRole::Worker, "mock", None, Some(rev1.id));
+    let lead = member_on(&rt, &p, "lead1", MemberRole::Lead, "mock", None);
+    let w1 = member_on(&rt, &p, "w1", MemberRole::Worker, "mock", None);
+    let rev1 = member_on(&rt, &p, "rev1", MemberRole::Reviewer, "mock", None);
+    let rev2 = member_on(&rt, &p, "rev2", MemberRole::Reviewer, "mock", None);
 
     let chief_grant = issue_grant(&rt, &chief, None, "chief");
     let lead_grant = issue_grant(&rt, &lead, None, "lead");
 
     // Feature + finished prerequisite task so blind task has `parent_feature_id`, `needs`, `checks`,
-    // and prior backup movement.
+    // and prior movement.
     let feat = expect_task(
         rt.handle(
             Some(&chief_grant),
             Some("b2fin"),
             None,
             None,
-            task_new_call("Parent Feature", "Feature brief", Some("lead1"), None, None, None, None, false),
+            route_task(
+                task_new_call("Parent Feature", "Feature brief", None, None, None, None, None, false),
+                MemberRole::Lead,
+            ),
         )
         .unwrap(),
     );
@@ -2322,7 +2344,10 @@ async fn t1500_b2_blind_task_finish_reply_receipt_and_replay_return_strict_neutr
             Some("b2fin"),
             None,
             None,
-            task_new_call("Prereq Dep", "Build it", Some("w1"), None, None, Some(feat.id.clone()), None, false),
+            route_task(
+                task_new_call("Prereq Dep", "Build it", None, None, None, Some(feat.id.clone()), None, false),
+                MemberRole::Worker,
+            ),
         )
         .unwrap(),
     );
@@ -2358,31 +2383,25 @@ async fn t1500_b2_blind_task_finish_reply_receipt_and_replay_return_strict_neutr
             Some("b2fin"),
             None,
             None,
-            task_new_call(
-                "Blind review",
-                "Check code strictly from criteria.",
-                Some("rev1"),
-                Some(vec![dep.id.clone()]),
-                None,
-                Some(feat.id.clone()),
-                Some(vec![dep.id.clone()]),
-                true,
+            route_task(
+                task_new_call(
+                    "Blind review",
+                    "Check code strictly from criteria.",
+                    None,
+                    Some(vec![dep.id.clone()]),
+                    None,
+                    Some(feat.id.clone()),
+                    Some(vec![dep.id.clone()]),
+                    true,
+                ),
+                MemberRole::Reviewer,
             ),
         )
         .unwrap(),
     );
     let blind_id = parse_label('T', &blind.id).unwrap();
-    // Move to backup so it also carries prior backup movement history.
-    let _ = rt
-        .handle(
-            Some(&chief_grant),
-            Some("b2fin"),
-            None,
-            None,
-            BoardCall::MemberToBackup { name: "rev1".to_owned(), now: true },
-        )
-        .unwrap();
-    let backup_grant = issue_grant(&rt, &rev_backup, Some(blind_id), "backup-fin");
+    move_blind(&rt, &p, &rev1, &rev2, blind_id);
+    let rev2_grant = issue_grant(&rt, &rev2, Some(blind_id), "rev2-fin");
 
     let finish_call = BoardCall::TaskFinish {
         task_id: Some(blind.id.clone()),
@@ -2391,8 +2410,8 @@ async fn t1500_b2_blind_task_finish_reply_receipt_and_replay_return_strict_neutr
         memory: None,
     };
     let op_id = "op-blind-finish-neutral";
-    let first_reply = rt.handle(Some(&backup_grant), Some("b2fin"), None, Some(op_id), finish_call.clone()).unwrap();
-    let replay_reply = rt.handle(Some(&backup_grant), Some("b2fin"), None, Some(op_id), finish_call).unwrap();
+    let first_reply = rt.handle(Some(&rev2_grant), Some("b2fin"), None, Some(op_id), finish_call.clone()).unwrap();
+    let replay_reply = rt.handle(Some(&rev2_grant), Some("b2fin"), None, Some(op_id), finish_call).unwrap();
     assert_eq!(first_reply, replay_reply, "op_id replay must return identical neutral reply");
 
     let finished = expect_task(first_reply);
@@ -2409,7 +2428,7 @@ async fn t1500_b2_blind_task_finish_reply_receipt_and_replay_return_strict_neutr
 
     // Inspect stored SQLite operation_receipts JSON directly: zero leaked fields or IDs!
     let receipt =
-        rt.board.ledger().operation_receipt_get(&format!("m:{}:t:{blind_id}", rev_backup.id), op_id).unwrap().unwrap();
+        rt.board.ledger().operation_receipt_get(&format!("m:{}:t:{blind_id}", rev2.id), op_id).unwrap().unwrap();
     let raw_json = &receipt.reply_json;
     for forbidden in [
         "\"needs\"",
@@ -2426,7 +2445,7 @@ async fn t1500_b2_blind_task_finish_reply_receipt_and_replay_return_strict_neutr
 }
 
 #[tokio::test]
-async fn t1500_b7_resume_arg_validation_on_routed_resting_backup_deferred_dispatch_and_off_turn_stop() {
+async fn t1500_b7_resume_arg_validation_on_routed_resting_peer_deferred_dispatch_and_off_turn_stop() {
     let tmp = tempfile::tempdir().unwrap();
     let clock = Arc::new(ManualClock::at(NOW));
     let rt = make_runtime(tmp.path(), Arc::clone(&clock));
@@ -2452,7 +2471,6 @@ async fn t1500_b7_resume_arg_validation_on_routed_resting_backup_deferred_dispat
                 effort: None,
                 args: &["--resume".to_owned(), "conv-existing".to_owned()],
                 pass: "p-b7-resume-only",
-                backup_of: None,
             },
             NOW,
         )
@@ -2485,44 +2503,44 @@ async fn t1500_b7_resume_arg_validation_on_routed_resting_backup_deferred_dispat
         "failed routed blind TaskNew must roll back"
     );
 
-    // 2. Resting primary (`w1`, clean) whose backup (`w1-backup`) has `--resume`:
-    //    BOTH direct `TaskNew --to w1 --blind` AND routed `TaskNew --tier standard --blind` MUST
-    //    refuse and roll back cleanly (never leaving a stranded blind task!).
-    let w1 = member_on(&rt, &p, "w1", MemberRole::Worker, "claude", None, None);
-    let _w1_backup = rt
+    // 2. Only a routed task can land on the peer with --resume. A named task waits on w1.
+    let w1 = member_on(&rt, &p, "w1", MemberRole::Worker, "claude", None);
+    let _peer = rt
         .board
         .ledger()
         .member_add(
             &cf_ledger::NewMember {
                 project_id: p.id,
-                name: "w1-backup",
+                name: "peer",
                 role: MemberRole::Worker,
                 roles: &[],
-                tier: None,
+                tier: Some(Tier::Standard),
                 harness: "claude",
                 model: None,
                 model_name: None,
                 effort: None,
-                args: &["--resume".to_owned(), "conv-backup".to_owned()],
-                pass: "p-b7-w1-backup",
-                backup_of: Some(w1.id),
+                args: &["--resume".to_owned(), "conv-peer".to_owned()],
+                pass: "p-b7-peer",
             },
             NOW,
         )
         .unwrap();
     rt.board.ledger().member_cooldown_set(w1.id, NOW + 60_000, "resting").unwrap();
     let count_before = rt.board.ledger().tasks(p.id).unwrap().len();
-    assert!(matches!(
+    let direct = expect_task(
         rt.handle(
-            Some(&chief_grant),
+            None,
             Some("b7run"),
             None,
             None,
             task_new_call("Direct resting blind", "Neutral", Some("w1"), None, None, None, None, true),
-        ),
-        Err(BoardError::Refused(_))
-    ));
-    assert_eq!(rt.board.ledger().tasks(p.id).unwrap().len(), count_before, "direct resting blind must roll back");
+        )
+        .unwrap(),
+    );
+    assert_eq!(direct.assignee.as_deref(), Some("w1"));
+    assert_eq!(direct.state, TaskState::Lined);
+    rt.handle(None, Some("b7run"), None, None, BoardCall::TaskCancel { task_id: direct.id, reason: None }).unwrap();
+    let count_before = count_before + 1;
     assert!(matches!(
         rt.handle(
             Some(&chief_grant),
@@ -2547,7 +2565,7 @@ async fn t1500_b7_resume_arg_validation_on_routed_resting_backup_deferred_dispat
     assert_eq!(rt.board.ledger().tasks(p.id).unwrap().len(), count_before, "routed resting blind must roll back");
     rt.board.ledger().member_cooldown_clear(w1.id).unwrap();
 
-    // 3. Tightened `MemberChange` refuses adding `--resume` onto a member OR its backup while an
+    // 3. Tightened `MemberChange` refuses adding `--resume` onto either member while an
     //    unassigned lined routed blind task targets their slot; and deferred `give_project_in_line`
     //    skips a resume-flagged runner instead of stranding the lined blind task!
     let w2 = rt
@@ -2566,16 +2584,17 @@ async fn t1500_b7_resume_arg_validation_on_routed_resting_backup_deferred_dispat
                 effort: None,
                 args: &[],
                 pass: "p-b7-w2",
-                backup_of: None,
             },
             NOW,
         )
         .unwrap();
-    let _w2_backup = member_on(&rt, &p, "w2-backup", MemberRole::Worker, "claude", None, Some(w2.id));
+    let second = member_on(&rt, &p, "second", MemberRole::Worker, "claude", None);
+    rt.board.ledger().member_set_tier(second.id, Tier::Complex).unwrap();
+    rt.board.ledger().member_set_stopped(second.id, true).unwrap();
     // Occupy `w2` with a normal task so the next routed blind task lines up unassigned on Complex.
     let busy_task = expect_task(
         rt.handle(
-            Some(&chief_grant),
+            None,
             Some("b7run"),
             None,
             None,
@@ -2607,7 +2626,7 @@ async fn t1500_b7_resume_arg_validation_on_routed_resting_backup_deferred_dispat
     assert_eq!(lined_blind.state, TaskState::Lined);
     let lined_blind_id = parse_label('T', &lined_blind.id).unwrap();
 
-    for target_name in ["w2", "w2-backup"] {
+    for target_name in ["w2", "second"] {
         assert!(
             matches!(
                 rt.handle(
@@ -2657,10 +2676,10 @@ async fn t1500_b7_resume_arg_validation_on_routed_resting_backup_deferred_dispat
 
     // 4. Off-turn stop race: if a blind task is staged to move from `w1` to clean `w3` (exhausted
     //    or held), and `w3` gains `--resume` before final commit, the atomic commit MUST refuse!
-    let w3 = member_on(&rt, &p, "w3", MemberRole::Worker, "claude", None, None);
+    let w3 = member_on(&rt, &p, "w3", MemberRole::Worker, "claude", None);
     let blind_ex = expect_task(
         rt.handle(
-            Some(&chief_grant),
+            None,
             Some("b7run"),
             None,
             None,
@@ -2708,19 +2727,19 @@ async fn t1500_b7_resume_arg_validation_on_routed_resting_backup_deferred_dispat
 }
 
 #[tokio::test]
-async fn t1506_b7_blind_provider_refusal_claude_resume_backup_holds_without_moving() {
+async fn t1506_b7_blind_provider_refusal_claude_resume_peer_holds_without_moving() {
     let tmp = tempfile::tempdir().unwrap();
     let rt = make_runtime(tmp.path(), Arc::new(ManualClock::at(NOW)));
     let p = project_of(&rt, tmp.path(), "b7refusal");
-    let chief = member_on(&rt, &p, "chief", MemberRole::Chief, "claude", None, None);
-    let w1 = member_on(&rt, &p, "w1", MemberRole::Worker, "claude", None, None);
-    let w1_backup = rt
+    let chief = member_on(&rt, &p, "chief", MemberRole::Chief, "claude", None);
+    let w1 = member_on(&rt, &p, "w1", MemberRole::Worker, "claude", None);
+    let peer = rt
         .board
         .ledger()
         .member_add(
             &cf_ledger::NewMember {
                 project_id: p.id,
-                name: "w1-backup",
+                name: "peer",
                 role: MemberRole::Worker,
                 roles: &[],
                 tier: Some(Tier::Standard),
@@ -2729,17 +2748,14 @@ async fn t1506_b7_blind_provider_refusal_claude_resume_backup_holds_without_movi
                 model_name: None,
                 effort: None,
                 args: &["--resume".to_owned(), "conv-preconfigured".to_owned()],
-                pass: "p-b7r-backup",
-                backup_of: Some(w1.id),
+                pass: "p-b7r-peer",
             },
             NOW,
         )
         .unwrap();
-    let chief_grant = issue_grant(&rt, &chief, None, "b7r-chief");
-
     let blind = expect_task(
         rt.handle(
-            Some(&chief_grant),
+            None,
             Some("b7refusal"),
             None,
             None,
@@ -2750,18 +2766,17 @@ async fn t1506_b7_blind_provider_refusal_claude_resume_backup_holds_without_movi
     let blind_id = parse_label('T', &blind.id).unwrap();
     let ledger = rt.board.ledger();
 
-    // 1. Initial `refusal_backup` selection refuses a preconfigured `--resume` backup on a blind task.
-    let w1_fresh = ledger.member(w1.id).unwrap().unwrap();
-    assert_eq!(
-        rt.board.refusal_backup(&w1_fresh, blind_id).unwrap(),
-        Err(cf_ledger::HeldWhy::BackupHeld(cf_ledger::BackupHold::Other)),
-        "refusal_backup must reject preconfigured --resume backup on blind tasks"
-    );
+    let key = PaneKey { member: w1.id, task: Some(blind_id) };
+    block_on(ledger, key);
+    let original = ledger.task(blind_id).unwrap().unwrap();
+    let attempt = assign_to(blind.id.clone(), &peer.name);
+    let reason = rt.handle(None, Some("b7refusal"), None, None, attempt).unwrap_err();
+    assert!(reason.to_string().contains("conversation or resume flag"), "{reason}");
+    assert_eq!(ledger.task(blind_id).unwrap().unwrap(), original);
+    assert!(ledger.pending_handoff_get(blind_id).unwrap().is_none());
 
-    // 2. Even if a moving refusal stage was already created (e.g. backup gained `--resume` mid-stop),
-    //    `move_refused_task_with_said` after a proven stop MUST NOT mark the refusal `Moved`: it must
-    //    convert it to `Held`, notify the coordinator, leave assignee unchanged, and send zero messages
-    //    to the backup.
+    // Stage a clean target, then change its arguments while awaiting stop proof.
+    ledger.member_change(peer.id, "claude", None, None, None, &[]).unwrap();
     let run = cf_ledger::StopRun {
         member_id: w1.id,
         task_id: Some(blind_id),
@@ -2770,55 +2785,32 @@ async fn t1506_b7_blind_provider_refusal_claude_resume_backup_holds_without_movi
         host_open: ledger.host_open(),
     };
     let stage = ledger
-        .atomic::<_, cf_ledger::LedgerError>(|| {
-            let stage = ledger.pending_handoff_stage(
-                cf_ledger::HandoffRequest {
-                    task_id: blind_id,
-                    from_member: w1.id,
-                    to_member: w1_backup.id,
-                    why: "quota reached",
-                    asked_by: Party::Board,
-                    run: cf_ledger::HandoffRun::Begin(&run),
-                    reservation: None,
-                },
-                None,
-                None,
-                NOW,
-            )?;
-            ledger.refusal_record(&cf_ledger::Refusal {
-                member_id: w1.id,
-                task_id: Some(blind_id),
-                kind: cf_ledger::RefusalKind::Usage,
-                heading: "quota reached".to_owned(),
-                at_ms: NOW,
-                provider_reset_ms: None,
-                coverage: cf_ledger::RefusalCoverage::Moving,
-                to_member_id: Some(w1_backup.id),
-                told: false,
-                stage_id: Some(stage),
-            })?;
-            Ok(stage)
-        })
+        .pending_handoff_stage(
+            cf_ledger::HandoffRequest {
+                task_id: blind_id,
+                from_member: w1.id,
+                to_member: peer.id,
+                why: "quota reached",
+                asked_by: Party::Person,
+                run: cf_ledger::HandoffRun::Begin(&run),
+                reservation: None,
+            },
+            None,
+            None,
+            NOW,
+        )
         .unwrap();
+    ledger.member_change(peer.id, "claude", None, None, None, &peer.args).unwrap();
     assert!(ledger.record_stop_proof(&run, NOW + 10).unwrap());
-
-    let chief_unread_before = ledger.unread_for_member(chief.id).unwrap().len();
-    let moved = rt.board.move_refused_task_with_said(blind_id, stage, Some("quota exceeded")).unwrap();
-    assert!(moved.is_none(), "blind refusal must not move onto --resume backup");
-    assert_eq!(ledger.task(blind_id).unwrap().unwrap().assignee, Some(w1.id), "assignee must remain unchanged");
-    assert!(ledger.task_held(blind_id).unwrap(), "task must be held");
-    assert_eq!(
-        ledger.task_refusal(blind_id).unwrap().unwrap().coverage,
-        cf_ledger::RefusalCoverage::Held(cf_ledger::HeldWhy::BackupHeld(cf_ledger::BackupHold::Other)),
-        "refusal coverage must be Held, never Moved"
-    );
-    assert!(ledger.pending_handoff_get(blind_id).unwrap().is_none(), "handoff stage must be cleanly consumed");
-    assert_eq!(
-        ledger.unread_for_member(chief.id).unwrap().len(),
-        chief_unread_before + 1,
-        "coordinator must receive refusal hold notice"
-    );
-    assert!(ledger.unread_for_member(w1_backup.id).unwrap().is_empty(), "backup must receive zero messages");
+    let owner_mail = ledger.unread_for_member(chief.id).unwrap();
+    let reason = rt.board.move_held_task(&Caller::Person, &p, &run, peer.id, stage, None).unwrap_err();
+    assert!(reason.to_string().contains("conversation or resume flag"), "{reason}");
+    assert_eq!(ledger.task(blind_id).unwrap().unwrap(), original);
+    assert_eq!(ledger.member_block(w1.id).unwrap().unwrap().task_id, Some(blind_id));
+    assert!(ledger.refusal_provenance_of_task(blind_id).unwrap().is_empty());
+    assert_eq!(ledger.pending_handoff_get(blind_id).unwrap().unwrap().stage_id, stage);
+    assert!(ledger.unread_for_member(peer.id).unwrap().is_empty());
+    assert_eq!(ledger.unread_for_member(chief.id).unwrap(), owner_mail);
 }
 
 /// `T-1507` (B5 no-echo): malformed string values for ALL W2B handle/task-id fields sent directly
@@ -2830,7 +2822,7 @@ async fn t1507_b5_host_w2b_string_handle_and_id_errors_never_echo_canaries() {
     let tmp = tempfile::tempdir().unwrap();
     let rt = make_runtime(tmp.path(), Arc::new(ManualClock::at(NOW)));
     let p = project_of(&rt, tmp.path(), "b5echo");
-    let chief = member_on(&rt, &p, "chief", MemberRole::Chief, "claude", None, None);
+    let chief = member_on(&rt, &p, "chief", MemberRole::Chief, "claude", None);
     let chief_grant = issue_grant(&rt, &chief, None, "b5echo-chief");
     let existing = expect_task(
         rt.handle(
@@ -2966,9 +2958,9 @@ async fn oe11_five_execution_safe_deduplication_invariants_over_board_runtime() 
     let rt = make_runtime(tmp.path(), Arc::clone(&clock));
     let p = project_with_chief(&rt, tmp.path(), "dedup");
     let chief = rt.board.ledger().member_by_name(p.id, "chief").unwrap().unwrap();
-    let lead = member_on(&rt, &p, "lead1", MemberRole::Lead, "mock", None, None);
-    let w1 = member_on(&rt, &p, "w1", MemberRole::Worker, "mock", None, None);
-    let rev1 = member_on(&rt, &p, "rev1", MemberRole::Reviewer, "mock", None, None);
+    let lead = member_on(&rt, &p, "lead1", MemberRole::Lead, "mock", None);
+    let w1 = member_on(&rt, &p, "w1", MemberRole::Worker, "mock", None);
+    let rev1 = member_on(&rt, &p, "rev1", MemberRole::Reviewer, "mock", None);
     let chief_grant = issue_grant(&rt, &chief, None, "dedup-chief");
     let lead_grant = issue_grant(&rt, &lead, None, "dedup-lead");
 
@@ -2996,7 +2988,7 @@ async fn oe11_five_execution_safe_deduplication_invariants_over_board_runtime() 
             Some("dedup"),
             None,
             None,
-            task_new_call("Feature", "Build", Some("lead1"), None, None, None, None, false),
+            route_task(task_new_call("Feature", "Build", None, None, None, None, None, false), MemberRole::Lead),
         )
         .unwrap(),
     );
@@ -3006,7 +2998,10 @@ async fn oe11_five_execution_safe_deduplication_invariants_over_board_runtime() 
             Some("dedup"),
             None,
             None,
-            task_new_call("Run check", "Verify cache", Some("w1"), None, None, None, None, false),
+            route_task(
+                task_new_call("Run check", "Verify cache", None, None, None, None, None, false),
+                MemberRole::Worker,
+            ),
         )
         .unwrap(),
     );
@@ -3105,15 +3100,9 @@ async fn oe11_five_execution_safe_deduplication_invariants_over_board_runtime() 
             Some("dedup"),
             None,
             None,
-            task_new_call(
-                "Independent verify",
-                "Verify cache independently",
-                Some("rev1"),
-                None,
-                None,
-                None,
-                None,
-                false,
+            route_task(
+                task_new_call("Independent verify", "Verify cache independently", None, None, None, None, None, false),
+                MemberRole::Reviewer,
             ),
         )
         .unwrap(),
@@ -3259,7 +3248,7 @@ async fn oe11_host_blind_pre_receipt_denial_and_withdraw_incarnation_receipt_iso
     let rt = make_runtime(tmp.path(), Arc::clone(&clock));
     let p = project_with_chief(&rt, tmp.path(), "oe11host");
     let chief = rt.board.ledger().member_by_name(p.id, "chief").unwrap().unwrap();
-    let rev1 = member_on(&rt, &p, "rev1", MemberRole::Reviewer, "claude", None, None);
+    let rev1 = member_on(&rt, &p, "rev1", MemberRole::Reviewer, "claude", None);
     let chief_grant = issue_grant(&rt, &chief, None, "oe11-chief");
 
     // Seed Chief's M-1 and create a blind task for rev1.
@@ -3281,7 +3270,10 @@ async fn oe11_host_blind_pre_receipt_denial_and_withdraw_incarnation_receipt_iso
             Some("oe11host"),
             None,
             None,
-            task_new_call("Blind audit", "Inspect neutrally", Some("rev1"), None, None, None, None, true),
+            route_task(
+                task_new_call("Blind audit", "Inspect neutrally", None, None, None, None, None, true),
+                MemberRole::Reviewer,
+            ),
         )
         .unwrap(),
     );

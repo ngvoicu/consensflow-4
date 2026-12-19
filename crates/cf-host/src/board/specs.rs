@@ -149,11 +149,11 @@ mod tests {
             vec![Arc::new(cf_harness::Claude), Arc::new(cf_harness::Codex)],
         );
         let project = project_of(&rt, tmp.path(), "demo");
-        let chief = member_on(&rt, &project, "chief", MemberRole::Chief, "claude", None, None);
-        let lead1 = member_on(&rt, &project, "lead1", MemberRole::Lead, "claude", None, None);
-        let counsel = member_on(&rt, &project, "counsel", MemberRole::Counsel, "claude", None, None);
-        let reviewer = member_on(&rt, &project, "r1", MemberRole::Reviewer, "codex", None, None);
-        let worker = member_on(&rt, &project, "w1", MemberRole::Worker, "codex", None, None);
+        let chief = member_on(&rt, &project, "chief", MemberRole::Chief, "claude", None);
+        let lead1 = member_on(&rt, &project, "lead1", MemberRole::Lead, "claude", None);
+        let counsel = member_on(&rt, &project, "counsel", MemberRole::Counsel, "claude", None);
+        let reviewer = member_on(&rt, &project, "r1", MemberRole::Reviewer, "codex", None);
+        let worker = member_on(&rt, &project, "w1", MemberRole::Worker, "codex", None);
 
         let chief_grant = grant_live(&rt, &chief, None, "chief");
         let lead1_grant = grant_live(&rt, &lead1, None, "lead1");
@@ -442,8 +442,8 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let rt = make_runtime_with(tmp.path(), Arc::new(ManualClock::at(TEST_NOW)), vec![Arc::new(cf_harness::Claude)]);
         let project = project_of(&rt, tmp.path(), "paused");
-        let chief = member_on(&rt, &project, "chief", MemberRole::Chief, "claude", None, None);
-        let worker = member_on(&rt, &project, "w1", MemberRole::Worker, "claude", None, None);
+        let chief = member_on(&rt, &project, "chief", MemberRole::Chief, "claude", None);
+        let worker = member_on(&rt, &project, "w1", MemberRole::Worker, "claude", None);
         let person = |call: BoardCall| rt.handle(None, Some(&project.slug), None, None, call).unwrap();
         let set_status = |status| BoardCall::NativeSpecSetStatus { slug: "held".into(), status };
         // Whether delivery was woken since last asked: takes the one permit `Notify` keeps.
@@ -526,7 +526,7 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let (rt, db_path) = file_runtime_at(tmp.path(), Arc::new(ManualClock::at(TEST_NOW)));
         let project = project_of(&rt, tmp.path(), "blindcorrupt");
-        let reviewer = member_on(&rt, &project, "r1", MemberRole::Reviewer, "mock", None, None);
+        let reviewer = member_on(&rt, &project, "r1", MemberRole::Reviewer, "mock", None);
 
         let blind_task =
             rt.board.ledger().task_add_with_blind(project.id, "Blind check", "neutral", true, TEST_NOW).unwrap();

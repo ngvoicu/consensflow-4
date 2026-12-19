@@ -31,7 +31,7 @@ impl Team {
     /// A terminal of `name`, its project's Chief or a member added to its team.
     pub fn spawn(&self, name: &str, role: MemberRole) -> Pane {
         let there = self.rt.board.ledger().member_by_name(self.project.id, name).unwrap();
-        let member = there.unwrap_or_else(|| member_on(&self.rt, &self.project, name, role, "mock", None, None));
+        let member = there.unwrap_or_else(|| member_on(&self.rt, &self.project, name, role, "mock", None));
         let key =
             if member.standing() { PaneKey::own(member.id) } else { routed_task_on(&self.rt, &self.project, &member) };
         self.launch_with_note(key, role)

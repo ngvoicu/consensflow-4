@@ -10,8 +10,8 @@ use super::*;
 /// told the team as it stands (`w1`, a worker, and itself).
 fn told_chief(rt: &Arc<BoardRuntime>, tmp: &Path) -> (cf_ledger::Project, cf_ledger::Member, PaneKey) {
     let p = project_of(rt, tmp, "p");
-    let chief = member_on(rt, &p, "chief", MemberRole::Chief, "mock", None, None);
-    member_on(rt, &p, "w1", MemberRole::Worker, "mock", None, None);
+    let chief = member_on(rt, &p, "chief", MemberRole::Chief, "mock", None);
+    member_on(rt, &p, "w1", MemberRole::Worker, "mock", None);
     (p.clone(), chief.clone(), standing_seat(rt, &p, &chief, "rg-chief", true))
 }
 
@@ -304,8 +304,8 @@ async fn a_conversation_told_no_team_yet_is_told_it_whole_once() {
     let tmp = tempfile::tempdir().unwrap();
     let rt = make_runtime(tmp.path(), Arc::new(ManualClock::at(10_000)));
     let p = project_of(&rt, tmp.path(), "p");
-    let chief = member_on(&rt, &p, "chief", MemberRole::Chief, "mock", None, None);
-    member_on(&rt, &p, "w1", MemberRole::Worker, "mock", None, None);
+    let chief = member_on(&rt, &p, "chief", MemberRole::Chief, "mock", None);
+    member_on(&rt, &p, "w1", MemberRole::Worker, "mock", None);
     let whole = "Your team as it stands:\n@chief: chief on mock\n@w1: worker (standard) on mock";
 
     // The first read after launch: after where it left off, the team whole.
@@ -339,7 +339,7 @@ async fn the_team_a_conversation_was_told_is_kept_with_its_name() {
     let tmp = tempfile::tempdir().unwrap();
     let rt = make_runtime(tmp.path(), Arc::new(ManualClock::at(10_000)));
     let p = project_of(&rt, tmp.path(), "p");
-    let chief = member_on(&rt, &p, "chief", MemberRole::Chief, "mock", None, None);
+    let chief = member_on(&rt, &p, "chief", MemberRole::Chief, "mock", None);
     let key = standing_seat(&rt, &p, &chief, "rg-chief", false);
     let roster = rt.roster_of(p.id, &chief);
     let kept = || rt.slots()[&key].last_team_told.clone();
@@ -380,8 +380,8 @@ async fn a_turn_before_the_first_read_is_told_the_team_whole_and_whether_its_bri
     let tmp = tempfile::tempdir().unwrap();
     let rt = make_runtime(tmp.path(), Arc::new(ManualClock::at(10_000)));
     let p = project_of(&rt, tmp.path(), "p");
-    let chief = member_on(&rt, &p, "chief", MemberRole::Chief, "mock", None, None);
-    member_on(&rt, &p, "w1", MemberRole::Worker, "mock", None, None);
+    let chief = member_on(&rt, &p, "chief", MemberRole::Chief, "mock", None);
+    member_on(&rt, &p, "w1", MemberRole::Worker, "mock", None);
     let key = PaneKey::own(chief.id);
     let launched = |grant: &str, briefed: bool, brief_revision: Option<u64>| {
         standing_seat(&rt, &p, &chief, grant, false);
@@ -473,7 +473,7 @@ async fn a_terminal_started_again_on_its_conversation_keeps_the_team_it_was_told
         let harness = Arc::new(KeptHarness(pre_turn.clone()));
         let rt = make_runtime_with(tmp.path(), Arc::new(ManualClock::at(10_000)), vec![harness]);
         let p = project_of(&rt, tmp.path(), "p");
-        let chief = member_on(&rt, &p, "chief", MemberRole::Chief, "kept", None, None);
+        let chief = member_on(&rt, &p, "chief", MemberRole::Chief, "kept", None);
         let key = PaneKey::own(chief.id);
         if let Some(name) = written {
             rt.board.ledger().conversation_set(chief.id, None, "kept", name, 100).unwrap();
@@ -500,9 +500,9 @@ async fn removals_and_changes_made_together_are_told_as_one_news_of_what_differs
     let tmp = tempfile::tempdir().unwrap();
     let rt = make_runtime(tmp.path(), Arc::new(ManualClock::at(10_000)));
     let p = project_of(&rt, tmp.path(), "p");
-    let chief = member_on(&rt, &p, "chief", MemberRole::Chief, "mock", None, None);
-    member_on(&rt, &p, "w1", MemberRole::Worker, "mock", None, None);
-    member_on(&rt, &p, "w2", MemberRole::Worker, "mock", None, None);
+    let chief = member_on(&rt, &p, "chief", MemberRole::Chief, "mock", None);
+    member_on(&rt, &p, "w1", MemberRole::Worker, "mock", None);
+    member_on(&rt, &p, "w2", MemberRole::Worker, "mock", None);
     standing_seat(&rt, &p, &chief, "rg-chief", true);
     let tier = |name: &str, tier| {
         rt.handle(None, Some("p"), None, None, BoardCall::MemberTier { name: name.into(), tier }).unwrap();
@@ -534,9 +534,9 @@ async fn a_counsels_turn_is_handed_nothing_of_a_sibling_counsel() {
     let tmp = tempfile::tempdir().unwrap();
     let rt = make_runtime(tmp.path(), Arc::new(ManualClock::at(10_000)));
     let (p, _chief, _) = told_chief(&rt, tmp.path());
-    let counsel1 = member_on(&rt, &p, "counsel1", MemberRole::Counsel, "mock", None, None);
+    let counsel1 = member_on(&rt, &p, "counsel1", MemberRole::Counsel, "mock", None);
     standing_seat(&rt, &p, &counsel1, "rg-counsel1", false);
-    member_on(&rt, &p, "counsel2", MemberRole::Counsel, "mock", None, None);
+    member_on(&rt, &p, "counsel2", MemberRole::Counsel, "mock", None);
 
     let whole = turn_starts(&rt, "rg-counsel1").unwrap();
     assert_eq!(
@@ -598,8 +598,8 @@ async fn two_lead_same_role_edit_and_addition_on_idle_chief_without_inbox_read()
     let tmp = tempfile::tempdir().unwrap();
     let rt = kept_runtime(tmp.path());
     let p = project_of(&rt, tmp.path(), "p");
-    let chief = member_on(&rt, &p, "chief", MemberRole::Chief, "kept", None, None);
-    member_on(&rt, &p, "lead1", MemberRole::Lead, "mock", None, None);
+    let chief = member_on(&rt, &p, "chief", MemberRole::Chief, "kept", None);
+    member_on(&rt, &p, "lead1", MemberRole::Lead, "mock", None);
     // The conversation it is in, written down, its record on disk: what a start again takes up.
     rt.board.ledger().conversation_set(chief.id, None, "kept", "c-1", 100).unwrap();
     std::fs::write(Path::new(&p.dir).join("c-1"), "said").unwrap();
@@ -720,8 +720,8 @@ async fn a_conversation_named_after_its_team_was_told_keeps_that_team_for_a_star
         let tmp = tempfile::tempdir().unwrap();
         let rt = kept_runtime(tmp.path());
         let p = project_of(&rt, tmp.path(), "p");
-        let chief = member_on(&rt, &p, "chief", MemberRole::Chief, "kept", None, None);
-        member_on(&rt, &p, "w1", MemberRole::Worker, "mock", None, None);
+        let chief = member_on(&rt, &p, "chief", MemberRole::Chief, "kept", None);
+        member_on(&rt, &p, "w1", MemberRole::Worker, "mock", None);
         let key = standing_seat(&rt, &p, &chief, "rg-chief", false);
         live_of(&rt, key, |live| {
             live.session_slot = Some((None, "kept".to_owned()));
@@ -769,8 +769,8 @@ async fn a_session_begun_anew_before_the_first_idle_is_told_the_team_whole() {
     let tmp = tempfile::tempdir().unwrap();
     let rt = make_runtime(tmp.path(), Arc::new(ManualClock::at(10_000)));
     let p = project_of(&rt, tmp.path(), "p");
-    let chief = member_on(&rt, &p, "chief", MemberRole::Chief, "mock", None, None);
-    member_on(&rt, &p, "w1", MemberRole::Worker, "mock", None, None);
+    let chief = member_on(&rt, &p, "chief", MemberRole::Chief, "mock", None);
+    member_on(&rt, &p, "w1", MemberRole::Worker, "mock", None);
     let key = standing_seat(&rt, &p, &chief, "rg-chief", false);
     live_of(&rt, key, |live| {
         live.session_slot = Some((None, "mock".to_owned()));

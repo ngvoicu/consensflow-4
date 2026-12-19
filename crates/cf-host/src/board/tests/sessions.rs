@@ -92,7 +92,7 @@ async fn a_fresh_switch_writes_no_handover_and_starts_its_running_pane_again_at_
     let tmp = tempfile::tempdir().unwrap();
     let rt = make_runtime(tmp.path(), Arc::new(ManualClock::at(10_000)));
     let p = project_of(&rt, tmp.path(), "p");
-    let chief = member_on(&rt, &p, "chief", MemberRole::Chief, "mock", None, None);
+    let chief = member_on(&rt, &p, "chief", MemberRole::Chief, "mock", None);
     let ledger = rt.board.ledger();
     ledger.conversation_set(chief.id, None, "mock", "sess-old", 1_000).unwrap();
     let message = |kind, from, body| {
@@ -167,7 +167,7 @@ async fn a_fresh_switch_with_no_terminal_starts_only_one_started_unasked() {
         let rt = make_runtime(tmp.path(), Arc::new(ManualClock::at(10_000)));
         let p = project_of(&rt, tmp.path(), "p");
         let role = if case == "lead" { MemberRole::Lead } else { MemberRole::Chief };
-        let member = member_on(&rt, &p, "m1", role, "mock", None, None);
+        let member = member_on(&rt, &p, "m1", role, "mock", None);
         let ledger = rt.board.ledger();
         if case != "lead" {
             ledger.conversation_set(member.id, None, "mock", "sess-old", 1_000).unwrap();
@@ -199,7 +199,7 @@ async fn a_fresh_switch_with_no_terminal_starts_only_one_started_unasked() {
 }
 
 /// `SW-02` / `SW-04`: `BoardCall::MemberSwitchNow` enforces person-only auth, requires a saved
-/// non-swap `switches` row, never re-probes harness models, respects `start_blocked`, and executes
+/// pending `switches` row, never re-probes harness models, respects `start_blocked`, and executes
 /// the saved switch with honest `SwitchStart` outcomes across all variants.
 #[tokio::test]
 async fn member_switch_now_and_switch_start_outcomes() {
@@ -254,9 +254,9 @@ async fn member_switch_now_and_switch_start_outcomes() {
         ],
     );
     let p = project_of(&rt, tmp.path(), "p");
-    let chief = member_on(&rt, &p, "chief", MemberRole::Chief, "good", None, None);
-    let lead = member_on(&rt, &p, "lead1", MemberRole::Lead, "good", None, None);
-    let _lead_b = member_on(&rt, &p, "lead1-b", MemberRole::Lead, "good", None, Some(lead.id));
+    let chief = member_on(&rt, &p, "chief", MemberRole::Chief, "good", None);
+    let lead = member_on(&rt, &p, "lead1", MemberRole::Lead, "good", None);
+    let peer = member_on(&rt, &p, "peer", MemberRole::Lead, "good", None);
     let ledger = rt.board.ledger();
     let chief_key = PaneKey::own(chief.id);
     let lead_key = PaneKey::own(lead.id);
@@ -293,8 +293,7 @@ async fn member_switch_now_and_switch_start_outcomes() {
             },
         )
         .unwrap();
-    let BoardReply::MemberSwitched { member, moves, start } = deferred else { panic!("{deferred:?}") };
-    assert!(moves.is_empty());
+    let BoardReply::MemberSwitched { member, start } = deferred else { panic!("{deferred:?}") };
     assert_eq!(start, Some(cf_proto::SwitchStart::Deferred));
     assert!(!member.at_rest);
     assert_eq!(
@@ -302,7 +301,7 @@ async fn member_switch_now_and_switch_start_outcomes() {
         Some(cf_proto::PendingSwitchView {
             to: "good (next-model)".to_owned(),
             skip_history: false,
-            swap: false,
+
             waiting_on: Some(Hold::Working.reason().to_owned()),
         })
     );
@@ -325,32 +324,28 @@ async fn member_switch_now_and_switch_start_outcomes() {
     let probes_before = probes.load(Ordering::SeqCst);
     let executed = rt.handle(None, Some("p"), None, None, BoardCall::MemberSwitchNow { name: "chief".into() }).unwrap();
     assert_eq!(probes.load(Ordering::SeqCst), probes_before, "MemberSwitchNow must never probe harness models");
-    let BoardReply::MemberSwitched { member, moves, start } = executed else { panic!("{executed:?}") };
-    assert!(moves.is_empty());
+    let BoardReply::MemberSwitched { member, start } = executed else { panic!("{executed:?}") };
     assert_eq!(start, Some(cf_proto::SwitchStart::HandoverQueued));
     assert_eq!(member.model.as_deref(), Some("next-model"));
     assert_eq!(member.off, Some(cf_proto::Off::Starting));
     assert!(member.pending_switch.is_none());
 
-    // A pending `swap == true` row (Lead backup exchange) is refused by `MemberSwitchNow`.
-    ledger
-        .switch_set(
-            lead.id,
-            &cf_ledger::Switch {
-                harness: "good".into(),
-                model: None,
-                effort: None,
-                model_name: None,
-                asked_at_ms: 10_000,
-                swap: true,
-                why: None,
-                skip_history: false,
-            },
-        )
-        .unwrap();
+    // A switch belongs only to its member. Asking for another Lead leaves the row intact.
+    let pending = cf_ledger::Switch {
+        harness: "good".into(),
+        model: Some("next-model".into()),
+        effort: None,
+        model_name: None,
+        asked_at_ms: 10_000,
+        skip_history: false,
+    };
+    ledger.switch_set(peer.id, &pending).unwrap();
     let err = rt.handle(None, Some("p"), None, None, BoardCall::MemberSwitchNow { name: "lead1".into() }).unwrap_err();
     assert_eq!(err.code(), "refused");
-    ledger.switch_clear(lead.id).unwrap();
+    assert_eq!(ledger.switch_of(peer.id).unwrap(), Some(pending));
+    assert_eq!(ledger.member(peer.id).unwrap().unwrap(), peer);
+    assert!(!rt.slots().contains_key(&PaneKey::own(peer.id)));
+    ledger.switch_clear(peer.id).unwrap();
 
     // `SwitchStart::NotStarted` for unstarted on-demand Lead (`--fresh`), paused project, and stopped seat.
     let unstarted = rt
@@ -528,8 +523,8 @@ async fn a2_04_after_task_launch_takes_up_archived_conversation_and_persists_it_
     .unwrap();
 
     let p = project_of(&rt, tmp.path(), "p");
-    member_on(&rt, &p, "chief", MemberRole::Chief, "rec", None, None);
-    let w1 = member_on(&rt, &p, "w1", MemberRole::Worker, "rec", None, None);
+    member_on(&rt, &p, "chief", MemberRole::Chief, "rec", None);
+    let w1 = member_on(&rt, &p, "w1", MemberRole::Worker, "rec", None);
     // Create T-1, record its conversation `sess-t1`, finish and accept T-1 -> archives into `earlier_conversations`.
     rt.handle(
         None,
@@ -664,7 +659,7 @@ async fn a_session_heard_again_under_the_same_name_is_not_written_again() {
     let clock = Arc::new(ManualClock::at(10_000));
     let rt = make_runtime(tmp.path(), Arc::clone(&clock));
     let p = project_of(&rt, tmp.path(), "p");
-    let chief = member_on(&rt, &p, "chief", MemberRole::Chief, "mock", None, None);
+    let chief = member_on(&rt, &p, "chief", MemberRole::Chief, "mock", None);
     rt.board.ledger().run_grant_issue("rg-chief", chief.id, None, 1, 50_000).unwrap();
     let mut live = dummy_live_pane("chief-pane", "rg-chief", Telling::new(Way::Typed { enter_after_ms: 100 }, 0, 0));
     live.named_by_the_agent = Some((None, "mock".to_owned()));
@@ -724,8 +719,8 @@ async fn an_agy_conversation_taken_up_after_an_earlier_task_starts_in_the_launch
     let tmp = tempfile::tempdir().unwrap();
     let rt = make_runtime(tmp.path(), Arc::new(ManualClock::at(10_000)));
     let p = project_with_chief(&rt, tmp.path(), "p");
-    let w = member_on(&rt, &p, "w1", MemberRole::Worker, "agy", None, None);
-    let c = member_on(&rt, &p, "c1", MemberRole::Worker, "claude", None, None);
+    let w = member_on(&rt, &p, "w1", MemberRole::Worker, "agy", None);
+    let c = member_on(&rt, &p, "c1", MemberRole::Worker, "claude", None);
     let dir_of = |member: &cf_ledger::Member, task: i64| {
         tmp.path().join("launches").join("p").join(format!("{}.{}", member.name, cf_proto::board::task_label(task)))
     };
@@ -821,7 +816,7 @@ async fn a_continued_agy_task_runs_in_the_folder_that_began_its_conversation_and
     let tmp = tempfile::tempdir().unwrap();
     let rt = make_runtime_with(tmp.path(), Arc::new(ManualClock::at(10_000)), vec![Arc::new(MockHarness("agy"))]);
     let p = project_with_chief(&rt, tmp.path(), "p");
-    let w = member_on(&rt, &p, "w1", MemberRole::Worker, "agy", None, None);
+    let w = member_on(&rt, &p, "w1", MemberRole::Worker, "agy", None);
     let new_task = |after: Option<&str>| {
         rt.handle(
             None,
@@ -877,8 +872,8 @@ async fn a_lead_that_ran_is_still_started_unasked_after_a_fresh_switch_and_one_n
     let tmp = tempfile::tempdir().unwrap();
     let rt = make_runtime(tmp.path(), Arc::new(ManualClock::at(10_000)));
     let p = project_with_chief(&rt, tmp.path(), "p");
-    let ran = member_on(&rt, &p, "lead1", MemberRole::Lead, "mock", None, None);
-    let never = member_on(&rt, &p, "lead2", MemberRole::Lead, "mock", None, None);
+    let ran = member_on(&rt, &p, "lead1", MemberRole::Lead, "mock", None);
+    let never = member_on(&rt, &p, "lead2", MemberRole::Lead, "mock", None);
     let ledger = rt.board.ledger();
     ledger.conversation_set(ran.id, None, "mock", "sess-old", 1_000).unwrap();
     assert!(rt.starts_unasked(&ran) && !rt.starts_unasked(&never));
@@ -988,8 +983,8 @@ async fn a_switch_onto_what_it_runs_on_now_reads_no_list_and_keeps_an_unlisted_m
         vec![Arc::new(ListedHarness { marker: marker.clone() }), Arc::new(MockHarness("mock"))],
     );
     let p = project_of(&rt, tmp.path(), "p");
-    let chief = member_on(&rt, &p, "chief", MemberRole::Chief, "listed", Some("m-gone"), None);
-    let lead = member_on(&rt, &p, "lead1", MemberRole::Lead, "listed", None, None);
+    let chief = member_on(&rt, &p, "chief", MemberRole::Chief, "listed", Some("m-gone"));
+    let lead = member_on(&rt, &p, "lead1", MemberRole::Lead, "listed", None);
     let switch = |name: &str, model: Option<&str>| BoardCall::MemberSwitch {
         name: name.to_owned(),
         harness: "listed".to_owned(),
@@ -1026,7 +1021,7 @@ async fn a_new_session_waits_while_a_command_of_its_harness_runs_between_turns()
     let tmp = tempfile::tempdir().unwrap();
     let rt = make_runtime(tmp.path(), Arc::new(ManualClock::at(10_000)));
     let p = project_of(&rt, tmp.path(), "p");
-    let chief = member_on(&rt, &p, "chief", MemberRole::Chief, "mock", None, None);
+    let chief = member_on(&rt, &p, "chief", MemberRole::Chief, "mock", None);
     rt.board.ledger().conversation_set(chief.id, None, "mock", "sess-old", 1_000).unwrap();
     let mut telling = Telling::new(Way::Typed { enter_after_ms: 100 }, 0, 0);
     telling.status(0, Some(ProgramState::Idle));
@@ -1056,7 +1051,7 @@ async fn a_new_session_now_begins_at_once_while_a_command_of_its_harness_runs() 
     let tmp = tempfile::tempdir().unwrap();
     let rt = make_runtime(tmp.path(), Arc::new(ManualClock::at(10_000)));
     let p = project_of(&rt, tmp.path(), "p");
-    let chief = member_on(&rt, &p, "chief", MemberRole::Chief, "mock", None, None);
+    let chief = member_on(&rt, &p, "chief", MemberRole::Chief, "mock", None);
     rt.board.ledger().conversation_set(chief.id, None, "mock", "sess-old", 1_000).unwrap();
     let mut telling = Telling::new(Way::Typed { enter_after_ms: 100 }, 0, 0);
     telling.status(0, Some(ProgramState::Idle));
@@ -1090,7 +1085,7 @@ fn chief_at_rest_on(
     took_up: Option<TakeUp>,
 ) -> (cf_ledger::Project, cf_ledger::Member) {
     let p = project_of(rt, tmp, "p");
-    let chief = member_on(rt, &p, "chief", MemberRole::Chief, harness, None, None);
+    let chief = member_on(rt, &p, "chief", MemberRole::Chief, harness, None);
     rt.board.ledger().conversation_set(chief.id, None, harness, "sess-new", 1_000).unwrap();
     let mut telling = Telling::new(Way::Typed { enter_after_ms: 100 }, 0, 0);
     telling.status(0, Some(ProgramState::Idle));
@@ -1121,8 +1116,7 @@ fn switched(rt: &Arc<BoardRuntime>, p: &cf_ledger::Project, chief: &cf_ledger::M
             effort: None,
             model_name: None,
             asked_at_ms: 1_000,
-            swap: false,
-            why: None,
+
             skip_history: false,
         };
         ledger.switch_set(chief.id, &to).unwrap();
@@ -1147,7 +1141,7 @@ fn switched(rt: &Arc<BoardRuntime>, p: &cf_ledger::Project, chief: &cf_ledger::M
         }
         SwitchBy::Given(pre_conv) => {
             switch();
-            rt.switch_member(chief.id, &pre_conv).unwrap();
+            rt.switch_member_prepared(chief.id, &pre_conv, lifecycle::SwitchPrep::default()).unwrap();
         }
     }
     assert!(rt.board.ledger().switches().unwrap().is_empty(), "the switch is done");
@@ -1336,7 +1330,7 @@ fn chief_that_names_its_session(
         vec![Arc::new(MockHarness("mock")), Arc::clone(&harness) as Arc<dyn Harness>],
     );
     let p = project_of(&rt, tmp, "p");
-    let chief = member_on(&rt, &p, "chief", MemberRole::Chief, "names", None, None);
+    let chief = member_on(&rt, &p, "chief", MemberRole::Chief, "names", None);
     (rt, harness, chief, PathBuf::from(p.dir))
 }
 
@@ -1429,7 +1423,7 @@ fn chief_in_a_kept_session(
     telling: Telling,
 ) -> cf_ledger::Member {
     let p = project_of(rt, tmp, "p");
-    let chief = member_on(rt, &p, "chief", MemberRole::Chief, harness, None, None);
+    let chief = member_on(rt, &p, "chief", MemberRole::Chief, harness, None);
     rt.board.ledger().run_grant_issue("rg-chief", chief.id, None, 1, 50_000).unwrap();
     if let Some(name) = written {
         rt.board.ledger().conversation_set(chief.id, None, harness, name, 1_000).unwrap();
@@ -1709,9 +1703,9 @@ async fn a_task_cancelled_with_its_feature_after_a_restart_is_copied_and_its_fol
     let tmp = tempfile::tempdir().unwrap();
     let rt = make_runtime(tmp.path(), Arc::new(ManualClock::at(10_000)));
     let p = project_of(&rt, tmp.path(), "p");
-    let chief = Caller::Member(member_on(&rt, &p, "chief", MemberRole::Chief, "mock", None, None));
-    let lead1 = Caller::Member(member_on(&rt, &p, "lead1", MemberRole::Lead, "mock", None, None));
-    let w1_m = member_on(&rt, &p, "w1", MemberRole::Worker, "mock", None, None);
+    let chief = Caller::Member(member_on(&rt, &p, "chief", MemberRole::Chief, "mock", None));
+    let lead1 = Caller::Member(member_on(&rt, &p, "lead1", MemberRole::Lead, "mock", None));
+    let w1_m = member_on(&rt, &p, "w1", MemberRole::Worker, "mock", None);
     let w1 = Caller::Member(w1_m.clone());
     let feature = rt.board.task_new_given(&chief, &p, "One", "Build it.", "lead1").unwrap();
     rt.board.inbox(&lead1, &p).unwrap();
@@ -1743,9 +1737,9 @@ async fn a_task_under_a_feature_under_the_one_cancelled_has_its_terminal_ended_a
     let tmp = tempfile::tempdir().unwrap();
     let rt = make_runtime(tmp.path(), Arc::new(ManualClock::at(10_000)));
     let p = project_of(&rt, tmp.path(), "p");
-    let chief = Caller::Member(member_on(&rt, &p, "chief", MemberRole::Chief, "mock", None, None));
-    let lead1 = Caller::Member(member_on(&rt, &p, "lead1", MemberRole::Lead, "mock", None, None));
-    let w1 = member_on(&rt, &p, "w1", MemberRole::Worker, "mock", None, None);
+    let chief = Caller::Member(member_on(&rt, &p, "chief", MemberRole::Chief, "mock", None));
+    let lead1 = Caller::Member(member_on(&rt, &p, "lead1", MemberRole::Lead, "mock", None));
+    let w1 = member_on(&rt, &p, "w1", MemberRole::Worker, "mock", None);
     let feature = rt.board.task_new_given(&chief, &p, "One", "Build it.", "lead1").unwrap();
     rt.board.inbox(&lead1, &p).unwrap();
     // A feature linked under it before links were cleared, put back unassigned, with a task of
@@ -1779,7 +1773,7 @@ async fn an_agy_continuation_cancelled_after_a_restart_removes_the_folder_it_ran
     let tmp = tempfile::tempdir().unwrap();
     let rt = make_runtime(tmp.path(), Arc::new(ManualClock::at(10_000)));
     let p = project_with_chief(&rt, tmp.path(), "p");
-    let w = member_on(&rt, &p, "w1", MemberRole::Worker, "agy", None, None);
+    let w = member_on(&rt, &p, "w1", MemberRole::Worker, "agy", None);
     let first = task_after(&rt, &p, None);
     let next = task_after(&rt, &p, Some(first));
     archived(&rt, &w, first, "agy", "conv-a");
@@ -1842,7 +1836,7 @@ fn check_fresh_history(missing: bool) {
     let tmp = tempfile::tempdir().unwrap();
     let rt = make_runtime_with(tmp.path(), Arc::new(ManualClock::at(10_000)), vec![Arc::new(LocalHarness { missing })]);
     let p = project_of(&rt, tmp.path(), "p");
-    let chief = member_on(&rt, &p, "chief", MemberRole::Chief, "local", None, None);
+    let chief = member_on(&rt, &p, "chief", MemberRole::Chief, "local", None);
     let key = PaneKey::own(chief.id);
     let ledger = rt.board.ledger();
     ledger.conversation_set(chief.id, None, "local", "old", 100).unwrap();
@@ -1949,8 +1943,8 @@ async fn a_missing_unused_session_is_forgotten_even_with_other_copies_or_a_missi
     let tmp = tempfile::tempdir().unwrap();
     let rt = make_runtime(tmp.path(), Arc::new(ManualClock::at(10_000)));
     let p = project_of(&rt, tmp.path(), "p");
-    let chief = member_on(&rt, &p, "chief", MemberRole::Chief, "mock", None, None);
-    let lead = member_on(&rt, &p, "lead", MemberRole::Lead, "mock", None, None);
+    let chief = member_on(&rt, &p, "chief", MemberRole::Chief, "mock", None);
+    let lead = member_on(&rt, &p, "lead", MemberRole::Lead, "mock", None);
     let ledger = rt.board.ledger();
     ledger.conversation_set(chief.id, None, "mock", "unused", 100).unwrap();
     let lines = [SaidLine { id: 0, who: Sayer::Person, text: "Other words.".into(), at_ms: Some(110) }];
@@ -1988,7 +1982,7 @@ async fn a_failed_resume_cannot_retire_a_newer_conversation_or_launch() {
         let tmp = tempfile::tempdir().unwrap();
         let rt = make_runtime(tmp.path(), Arc::new(ManualClock::at(10_000)));
         let p = project_of(&rt, tmp.path(), "p");
-        let chief = member_on(&rt, &p, "chief", MemberRole::Chief, "mock", None, None);
+        let chief = member_on(&rt, &p, "chief", MemberRole::Chief, "mock", None);
         let key = PaneKey::own(chief.id);
         let ledger = rt.board.ledger();
         ledger.run_grant_issue("rg-old", chief.id, None, 1, 1_000).unwrap();
@@ -2104,7 +2098,7 @@ pub(super) mod standing_resume {
     ) -> (Arc<BoardRuntime>, PaneKey, PathBuf) {
         let rt = make_runtime_with(tmp, clock, vec![Arc::new(harness)]);
         let p = project_of(&rt, tmp, "p");
-        let chief = member_on(&rt, &p, "chief", MemberRole::Chief, "local", None, None);
+        let chief = member_on(&rt, &p, "chief", MemberRole::Chief, "local", None);
         let ledger = rt.board.ledger();
         ledger.conversation_set(chief.id, None, "local", "old", 100).unwrap();
         ledger.conversation_launched(chief.id, None, Some("original"), Some("high"), 100).unwrap();
@@ -2406,7 +2400,6 @@ pub(super) mod standing_resume {
                     read: None,
                     args: vec![],
                     tier: None,
-                    backup_of: None,
                 }],
             };
             rt.handle(None, None, None, None, call).unwrap();
@@ -2554,7 +2547,6 @@ pub(super) mod standing_resume {
                     effort: None,
                     args: &[],
                     pass: "second-hire",
-                    backup_of: None,
                 },
                 1,
             )
@@ -2631,7 +2623,7 @@ pub(super) mod standing_resume {
         let mut cases = Vec::new();
         for (i, case) in ["unused", "rehired", "active", "launching"].into_iter().enumerate() {
             let name = format!("w{}", i + 1);
-            let w = member_on(&rt, &p, &name, MemberRole::Worker, "local", None, None);
+            let w = member_on(&rt, &p, &name, MemberRole::Worker, "local", None);
             let task = task_after(&rt, &p, None);
             let key = PaneKey { member: w.id, task: Some(task) };
             ledger.task_set_assignee(task, Some(w.id), 100).unwrap();
@@ -3252,7 +3244,7 @@ async fn sw03_synchronous_copy_said_and_active_specs_populate_handover_before_me
          | webhook-retries | Webhook retry backoff | active | high | 1/3 | 2026-12-16 |\n",
     )
     .unwrap();
-    let chief = member_on(&rt, &p, "chief", MemberRole::Chief, "txmock", None, None);
+    let chief = member_on(&rt, &p, "chief", MemberRole::Chief, "txmock", None);
     let ledger = rt.board.ledger();
     ledger.conversation_set(chief.id, None, "txmock", "sess-tx", 1_000).unwrap();
     // Enable specs at the app level.
@@ -3353,7 +3345,7 @@ async fn sw03_native_specs_populate_handover_without_a_specs_folder() {
     let tmp = tempfile::tempdir().unwrap();
     let rt = make_runtime(tmp.path(), Arc::new(ManualClock::at(10_000)));
     let p = project_of(&rt, tmp.path(), "p");
-    let chief = member_on(&rt, &p, "chief", MemberRole::Chief, "mock", None, None);
+    let chief = member_on(&rt, &p, "chief", MemberRole::Chief, "mock", None);
     // Created first, so the ledger lists it last: the handover puts it first for being active.
     native_spec(&rt, &p, "live-spec", Priority::Low, Status::Active);
     rt.board.native_spec_criterion_accept(&Caller::Person, &p, "live-spec", 1, true).unwrap();
@@ -3394,8 +3386,8 @@ async fn sw03_handover_specs_fall_back_to_the_legacy_registry_only_without_nativ
     let tmp = tempfile::tempdir().unwrap();
     let rt = make_runtime(tmp.path(), Arc::new(ManualClock::at(10_000)));
     let p = project_of(&rt, tmp.path(), "p");
-    let chief = member_on(&rt, &p, "chief", MemberRole::Chief, "mock", None, None);
-    let w1 = member_on(&rt, &p, "w1", MemberRole::Worker, "mock", None, None);
+    let chief = member_on(&rt, &p, "chief", MemberRole::Chief, "mock", None);
+    let w1 = member_on(&rt, &p, "w1", MemberRole::Worker, "mock", None);
     let specs_dir = Path::new(&p.dir).join(".specs");
     std::fs::create_dir_all(&specs_dir).unwrap();
     std::fs::write(
@@ -3435,7 +3427,7 @@ async fn second_healthy_turn_clears_fresh_note_with_single_change_and_keeps_fall
     let tmp = tempfile::tempdir().unwrap();
     let rt = make_runtime(tmp.path(), Arc::new(ManualClock::at(10_000)));
     let p = project_of(&rt, tmp.path(), "p");
-    let chief = member_on(&rt, &p, "chief", MemberRole::Chief, "mock", None, None);
+    let chief = member_on(&rt, &p, "chief", MemberRole::Chief, "mock", None);
     let key = PaneKey::own(chief.id);
     let mut telling = Telling::new(Way::Typed { enter_after_ms: 300 }, 0, 0);
     telling.status(0, Some(ProgramState::Idle));
@@ -3547,7 +3539,7 @@ async fn turn_ended_unless_refused_delegates_late_flush_and_bypasses_record_on_r
         vec![Arc::new(RecordMockHarness { record_file: rec1.clone() })],
     );
     let p1 = project_with_chief(&rt1, tmp1.path(), "p");
-    let w1 = member_on(&rt1, &p1, "w1", MemberRole::Worker, "rec-mock", None, None);
+    let w1 = member_on(&rt1, &p1, "w1", MemberRole::Worker, "rec-mock", None);
     let k1 = routed_task_on(&rt1, &p1, &w1);
     let t1 = k1.task.unwrap();
     // Mark task Working with zero unread so `turn_end_counts` returns true (triggering single flush retry).
@@ -3591,7 +3583,7 @@ async fn turn_ended_unless_refused_delegates_late_flush_and_bypasses_record_on_r
         vec![Arc::new(RecordMockHarness { record_file: rec2 })],
     );
     let p2 = project_with_chief(&rt2, tmp2.path(), "p");
-    let w2 = member_on(&rt2, &p2, "w2", MemberRole::Worker, "rec-mock", None, None);
+    let w2 = member_on(&rt2, &p2, "w2", MemberRole::Worker, "rec-mock", None);
     let k2 = routed_task_on(&rt2, &p2, &w2);
     let t2 = k2.task.unwrap();
     rt2.board.inbox(&Caller::Member(w2.clone()), &p2).unwrap();

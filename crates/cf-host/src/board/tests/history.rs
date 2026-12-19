@@ -7,7 +7,7 @@ async fn a2_16_worker_history_reads_archived_and_active_tasks_with_cursor_pagina
     let tmp = tempfile::tempdir().unwrap();
     let rt = make_runtime(tmp.path(), Arc::new(ManualClock::at(10_000)));
     let p = project_with_chief(&rt, tmp.path(), "p");
-    let w1 = member_on(&rt, &p, "w1", MemberRole::Worker, "mock", None, None);
+    let w1 = member_on(&rt, &p, "w1", MemberRole::Worker, "mock", None);
     rt.handle(
         None,
         Some("p"),
@@ -129,7 +129,7 @@ async fn a2_worker_history_continued_tasks_via_after_never_duplicate_replies() {
     let clock = Arc::new(ManualClock::at(1_700_000_001_000));
     let rt = make_runtime(tmp.path(), Arc::clone(&clock));
     let p = project_with_chief(&rt, tmp.path(), "p");
-    let w1 = member_on(&rt, &p, "w1", MemberRole::Worker, "mock", None, None);
+    let w1 = member_on(&rt, &p, "w1", MemberRole::Worker, "mock", None);
 
     // T-1 runs from 1_700_000_001_000 to 1_700_000_002_800 on `sess-shared`.
     rt.handle(
@@ -329,7 +329,7 @@ async fn history_find_skips_compactions_in_text_and_items() {
     let tmp = tempfile::tempdir().unwrap();
     let rt = make_runtime(tmp.path(), Arc::new(ManualClock::at(10_000)));
     let p = project_with_chief(&rt, tmp.path(), "p");
-    let w1 = member_on(&rt, &p, "w1", MemberRole::Worker, "mock", None, None);
+    let w1 = member_on(&rt, &p, "w1", MemberRole::Worker, "mock", None);
     let task = rt.board.ledger().task_add(p.id, "Fix", "Fix the parser.", 1).unwrap();
     rt.board.ledger().task_set_assignee(task.id, Some(w1.id), 1).unwrap();
     rt.board.ledger().task_set_state(task.id, cf_proto::TaskState::Working, 1).unwrap();
@@ -406,8 +406,8 @@ async fn history_recovers_a_whole_question_even_after_task_deletion() {
     let tmp = tempfile::tempdir().unwrap();
     let rt = make_runtime(tmp.path(), Arc::new(ManualClock::at(NOW)));
     let p = project_of(&rt, tmp.path(), "p");
-    let chief = member_on(&rt, &p, "chief", MemberRole::Chief, "mock", None, None);
-    let worker = member_on(&rt, &p, "w1", MemberRole::Worker, "mock", None, None);
+    let chief = member_on(&rt, &p, "chief", MemberRole::Chief, "mock", None);
+    let worker = member_on(&rt, &p, "w1", MemberRole::Worker, "mock", None);
     rt.board.ledger().run_grant_issue("rg-chief", chief.id, None, 1, NOW).unwrap();
     let chief = Caller::Member(chief);
     let task = rt.board.task_new_given(&chief, &p, "First", "Brief", "w1").unwrap();
@@ -475,9 +475,9 @@ async fn history_by_id_keeps_unread_private_withheld_and_sibling_messages_hidden
     let tmp = tempfile::tempdir().unwrap();
     let rt = make_runtime(tmp.path(), Arc::new(ManualClock::at(NOW)));
     let p = project_of(&rt, tmp.path(), "p");
-    let chief = member_on(&rt, &p, "chief", MemberRole::Chief, "mock", None, None);
-    let advisor = member_on(&rt, &p, "advisor", MemberRole::Counsel, "mock", None, None);
-    let sibling = member_on(&rt, &p, "sibling", MemberRole::Counsel, "mock", None, None);
+    let chief = member_on(&rt, &p, "chief", MemberRole::Chief, "mock", None);
+    let advisor = member_on(&rt, &p, "advisor", MemberRole::Counsel, "mock", None);
+    let sibling = member_on(&rt, &p, "sibling", MemberRole::Counsel, "mock", None);
     let ledger = rt.board.ledger();
     ledger.run_grant_issue("rg-chief", chief.id, None, 1, NOW).unwrap();
     ledger.run_grant_issue("rg-sibling", sibling.id, None, 1, NOW).unwrap();
@@ -608,7 +608,7 @@ mod delayed_export {
             let harness = Arc::new(Export(signal));
             let rt = make_runtime_with(tmp.path(), clock.clone(), vec![harness.clone()]);
             let p = project_of(&rt, tmp.path(), "p");
-            let chief = member_on(&rt, &p, "chief", MemberRole::Chief, "export", None, None);
+            let chief = member_on(&rt, &p, "chief", MemberRole::Chief, "export", None);
             let key = PaneKey::own(chief.id);
             let launch = rt.launch_dir(&p, &chief, key);
             let wire = launch.join("wire");
@@ -741,7 +741,7 @@ mod delayed_export {
             let (signal, mut ready) = signals::unbounded_channel();
             let rt = make_runtime_with(tmp.path(), clock.clone(), vec![Arc::new(Export(signal))]);
             let p = project_of(&rt, tmp.path(), "p");
-            let chief = member_on(&rt, &p, "chief", MemberRole::Chief, "export", None, None);
+            let chief = member_on(&rt, &p, "chief", MemberRole::Chief, "export", None);
             let key = PaneKey::own(chief.id);
             let launch = rt.launch_dir(&p, &chief, key);
             let wire = launch.join("wire");
@@ -828,7 +828,7 @@ mod delayed_export {
             let (signal, mut ready) = signals::unbounded_channel();
             let rt = make_runtime_with(tmp.path(), Arc::new(ManualClock::at(100)), vec![Arc::new(Export(signal))]);
             let p = project_of(&rt, tmp.path(), "p");
-            let chief = member_on(&rt, &p, "chief", MemberRole::Chief, "export", None, None);
+            let chief = member_on(&rt, &p, "chief", MemberRole::Chief, "export", None);
             let key = PaneKey::own(chief.id);
             let launch = rt.launch_dir(&p, &chief, key);
             let wire = launch.join("wire");
@@ -889,7 +889,7 @@ mod delayed_export {
             let (signal, mut ready) = signals::unbounded_channel();
             let rt = make_runtime_with(tmp.path(), clock.clone(), vec![Arc::new(Export(signal))]);
             let p = project_of(&rt, tmp.path(), "p");
-            let chief = member_on(&rt, &p, "chief", MemberRole::Chief, "export", None, None);
+            let chief = member_on(&rt, &p, "chief", MemberRole::Chief, "export", None);
             let key = PaneKey::own(chief.id);
             let launch = rt.launch_dir(&p, &chief, key);
             let wire = launch.join("wire");

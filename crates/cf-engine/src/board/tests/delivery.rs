@@ -101,7 +101,6 @@ fn a_refusal_for_quota_or_credit_is_told_of_once_with_why_and_what_its_harness_s
         kind: RefusalCause::Usage,
         detail: "its quota ran out, and resets in about 1 h 5 min",
         said: Some("You've hit your usage limit."),
-        backup_why: None,
     });
     assert!(demo.board.tell_of(worker, None, &refused).unwrap());
     assert!(!demo.board.tell_of(worker, None, &refused).unwrap(), "once for the round");
@@ -121,8 +120,7 @@ fn a_refusal_for_quota_or_credit_is_told_of_once_with_why_and_what_its_harness_s
         "Worker w1's provider refused its turn while holding T-1: its quota ran out, and \
          resets in about 1 h 5 min.\nWhat its harness said (not a report):\n> You've hit your \
          usage limit.\nT-1 is still open: nothing was reported for it. Look at its terminal: \
-         cf4 screen w1 T-1. Once resolved, send a message to resume: cf4 say w1 --task T-1 \
-         \"<what to do>\"."
+         cf4 screen w1 T-1. A message does not retry it: try it again from the Board."
     );
 }
 

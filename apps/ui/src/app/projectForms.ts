@@ -10,7 +10,7 @@ import type { RouteView } from "../bindings/RouteView";
 import type { Tier } from "../bindings/Tier";
 import { effectiveRole, hasTier, type SelectableMemberRole, slotCap } from "./roles";
 
-export { allowsBackup, COUNSEL_CAP, hasTier, holdsWork, isCoordinator, outlivesTasks, slotCap, takesTasks } from "./roles";
+export { COUNSEL_CAP, hasTier, holdsWork, isCoordinator, outlivesTasks, slotCap, takesTasks } from "./roles";
 
 /**
  * The roles that take tasks from the Chief or a lead, in canonical display order: those a person
@@ -273,7 +273,6 @@ export function specOf(draft: MemberDraft, kind: "chief" | "lead" | "counsel" | 
     read: designer ? null : draft.read,
     args: draft.args,
     tier: hasTier(role) && draft.tier !== "" ? draft.tier : null,
-    backupOf: null,
   };
 }
 
@@ -341,7 +340,7 @@ function baseModelHandle(harness: string, model: string, effort: string): string
  * short seat/custom name (`w1`, `r1`, `alice`, `chief`, `lead1`, `counsel`).
  */
 export function looksModelDerivedName(currentName: string, oldHarness: string, oldModel: string, oldEffort: string): boolean {
-  const normalized = currentName.trim().toLowerCase().replace(/-backup$/, "").replace(/-\d+$/, "");
+  const normalized = currentName.trim().toLowerCase().replace(/-\d+$/, "");
   if (!normalized) {
     return false;
   }
@@ -359,47 +358,34 @@ export function looksModelDerivedName(currentName: string, oldHarness: string, o
   return MODEL_NAME_PREFIXES.some((prefix) => normalized.startsWith(prefix));
 }
 
-/**
- * Builds a unique, valid handle derived from `(harness, model, effort)` (adding `-backup` for
- * backups and `-2`, `-3`, ... when already taken by another member in the project).
- */
+/** Suggest a unique handle for a member, reserving room for a numeric suffix on collisions. */
 export function suggestedModelName(
   harness: string,
   model: string,
   effort: string,
   taken: readonly string[],
-  options?: { backup?: boolean },
 ): string {
-  const suffix = options?.backup ? "-backup" : "";
   const rawBase = baseModelHandle(harness, model, effort);
   if (!rawBase) {
     return "";
   }
   const takenSet = new Set(taken.map((name) => name.toLowerCase()));
-  const baseCap = MEMBER_NAME_MAX - suffix.length;
-  const stem = rawBase.slice(0, baseCap).replace(/-+$/g, "") || "m";
-  const first = `${stem}${suffix}`;
-  if (first !== "person" && first !== "board" && !takenSet.has(first)) {
-    return first;
+  if (rawBase !== "person" && rawBase !== "board" && !takenSet.has(rawBase)) {
+    return rawBase;
   }
   for (let n = 2; n < 1000; n += 1) {
     const num = `-${n}`;
-    const candidate = `${stem.slice(0, baseCap - num.length).replace(/-+$/g, "") || "m"}${num}${suffix}`;
+    const candidate = `${rawBase.slice(0, MEMBER_NAME_MAX - num.length).replace(/-+$/g, "") || "m"}${num}`;
     if (!takenSet.has(candidate)) {
       return candidate;
     }
   }
-  return first;
+  return "";
 }
 
-/**
- * "standard reviewer": a member's role, with its tier when it takes tasks;
- * "backup of w1 (standard worker)" for a backup.
- */
-export function roleWords(member: { role: MemberRole; tier: Tier | null; backupOf?: string | null }): string {
-  const said = roleName(member.role);
-  const words = member.tier ? `${member.tier} ${said}` : said;
-  return member.backupOf ? `backup of ${member.backupOf} (${words})` : words;
+export function roleWords(member: Pick<MemberView, "role" | "tier">): string {
+  const role = roleName(member.role);
+  return member.tier ? `${member.tier} ${role}` : role;
 }
 
 /**
@@ -419,7 +405,7 @@ export function projectToShow(projects: readonly ProjectView[] | null, shown: st
   return (active[0] ?? closed[0] ?? archived[0])?.slug ?? null;
 }
 
-/** Maximum parallel primary instances allowed inside one multi-instance slot. */
+/** Maximum parallel instances allowed inside one multi-instance slot. */
 export const SLOT_INSTANCES_MOST = 5;
 
 /**

@@ -240,7 +240,7 @@ describe("Model-derived member auto-rename", () => {
     expect(suggestedModelName("claude", "claude-opus-5-5", "high", [])).toBe("claude-opus-5-5-high");
     expect(suggestedModelName("claude", "claude-opus-5-5", "high", ["claude-opus-5-5-high"])).toBe("claude-opus-5-5-high-2");
     expect(suggestedModelName("agy", "gemini-4-neon-xhigh", "xhigh", [])).toBe("gemini-4-neon-xhigh");
-    expect(suggestedModelName("codex", "", "", [], { backup: true })).toBe("codex-default-backup");
+    expect(suggestedModelName("codex", "", "", [])).toBe("codex-default");
   });
 
   it("auto-updates a model-derived worker name when changing harness/model in ProjectSettingsDialog", async () => {
@@ -250,7 +250,7 @@ describe("Model-derived member auto-rename", () => {
       name: "gpt-6-1-terra-max",
       role: "worker",
       tier: "standard",
-      backupOf: null,
+      availability: { state: "available" as const },
       harness: "codex",
       model: "gpt-6-1-terra",
       modelName: "gpt-6-1-terra",

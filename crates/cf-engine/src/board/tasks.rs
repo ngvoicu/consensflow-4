@@ -1,9 +1,8 @@
-use cf_ledger::{
-    HandoffOutcome, Member, Message, NewMessage, Party, Project, Refusal, RefusalCoverage, Route, StopRun, Task,
-};
+use cf_ledger::{HandoffOutcome, Member, MemberBlock, Message, NewMessage, Party, Project, Route, StopRun, Task};
 use cf_proto::board::task_label;
 use cf_proto::{
-    MemberRole, MemoryContribution, MemoryOrigin, MessageKind, TaskOutcome, TaskState, Tier, Withheld, TASK_CHECKS_MAX,
+    Availability, MemberRole, MemoryContribution, MemoryOrigin, MessageKind, TaskOutcome, TaskState, Tier, Withheld,
+    TASK_CHECKS_MAX,
 };
 
 use super::{refused, require_selectable_role, state_word, Board, BoardError, Caller};
@@ -81,8 +80,7 @@ pub struct TaskNewOptions<'a> {
 enum Giving {
     /// A backlog task, or one waiting in line ([`Board::may_assign`]).
     Ordinary,
-    /// As `Ordinary`, for a continuation (`--after`) of a task a taking member ran: its backup
-    /// may be named too, as the archived session is the backup's.
+    /// An authorized continuation of a specific conversation.
     Continuation,
     /// A task given out and held on its current assignee for a usage or credit limit
     /// ([`Board::may_assign_held`], QM-05).
@@ -497,8 +495,7 @@ impl Board {
     }
 
     /// [`Board::task_new_given_with_options`], continuing `continue_from`'s archived session when
-    /// given: written down before the task is given, so it is never moved to a resting member's
-    /// backup.
+    /// given. A continuation always stays bound to its session.
     #[allow(clippy::too_many_arguments, reason = "named assignment parameters plus the task it continues")]
     fn task_new_given_continuing(
         &self,
@@ -535,11 +532,6 @@ impl Board {
                 }
             }
             let to = target.as_ref().map(|to| to.id);
-            // Given to the backup while its member rested, it is the same task all the same.
-            let backup = match to {
-                Some(to) => self.ledger.backup_of(to)?.map(|backup| backup.id),
-                None => None,
-            };
             if let (Some(target_member), Some(wanted_role)) = (&target, role) {
                 if target_member.role.effective() != wanted_role.effective() {
                     return refused(format!(
@@ -557,7 +549,7 @@ impl Board {
                     && task.given_by == giver
                     && task.parent_feature_id == parent
                     && to.is_some()
-                    && (task.assignee == to || task.first_given_to == to || backup.is_some() && task.assignee == backup)
+                    && (task.assignee == to || task.first_given_to == to)
                     && !matches!(
                         task.state,
                         TaskState::Backlog | TaskState::Finished | TaskState::Checked | TaskState::Cancelled
@@ -649,6 +641,7 @@ impl Board {
                 BoardError::NotFound(message) => BoardError::NotFound(format!("{message} (if deleted, start a fresh task)")),
                 other => other,
             })?;
+            self.owns(caller, &prev, "continue")?;
             let prev_label = task_label(prev.id);
             if prev.state == TaskState::Cancelled {
                 return refused(format!(
@@ -814,38 +807,9 @@ impl Board {
         asked: Option<Tier>,
         opts: TaskNewOptions<'_>,
     ) -> Result<Task, BoardError> {
-        self.lead(caller, project, "give out a task")?;
-        require_selectable_role(role)?;
-        if opts.blind && !role.takes_tasks() {
-            return refused("a blind task must be assigned to a task-taking role, not a standing seat");
-        }
-        if !role.holds_work() {
-            return refused(format!("a task cannot be given by role to a {}", role.name()));
-        }
-        if role == MemberRole::Lead {
-            match caller {
-                Caller::Member(giver) if giver.standing() && giver.role == MemberRole::Chief => {}
-                Caller::Person => {
-                    return refused("a feature is the Chief's to give: tell the Chief what you want built");
-                }
-                Caller::Member(_) => {
-                    return refused("a lead gives tasks to workers; only the Chief gives features to a lead");
-                }
-            }
-        }
-        if !role.has_tier() && asked.is_some() {
-            return refused(format!("a {}'s task has no tier: give it with role {} alone", role.name(), role.word()));
-        }
         self.ledger.atomic(|| {
-            // No tier named for a tiered role: the one tier its members hold, when they hold one.
-            let asked = match asked {
-                None if role.has_tier() => match self.sole_tier_of(project.id, role)? {
-                    Some(sole) => Some(sole),
-                    None => return refused("name the tier too (critical, complex, standard or light)"),
-                },
-                asked => asked,
-            };
-            let route = self.route_for(project.id, role, asked)?;
+            let route = self.task_route(caller, project, role, asked, opts.blind)?;
+            let asked = route.asked.or(route.tier);
             let giver = match caller {
                 Caller::Member(member) => Some(member.id),
                 Caller::Person => None,
@@ -894,7 +858,7 @@ impl Board {
             match self.free_member_for_blind(project.id, &route, opts.blind)? {
                 (Some(member), _) => self.assigned_as_one(caller, &task, &member),
                 (None, Some(blocked_runner)) => {
-                    // The resolved free runner (primary or resting-primary's backup) has resume
+                    // The resolved free runner has resume
                     // args and no other clean free runner exists: roll back cleanly instead of
                     // stranding a blind task (`B2` / T-1500).
                     self.refuse_blind_resume_runner(None, &blocked_runner)?;
@@ -916,8 +880,7 @@ impl Board {
     }
 
     /// The one tier `role` is held at in the project, by however many of its members: `None`
-    /// when no member holds `role`, or its members hold it at two tiers or more. A backup, and a
-    /// member that left, hold no tier.
+    /// when no member holds `role`, or its members hold it at two tiers or more. Departed members hold no tier.
     fn sole_tier_of(&self, project_id: i64, role: MemberRole) -> Result<Option<Tier>, BoardError> {
         let effective = role.effective();
         let mut tiers: Vec<Tier> = self
@@ -1041,6 +1004,139 @@ impl Board {
         }
     }
 
+    fn task_route(
+        &self,
+        caller: &Caller,
+        project: &Project,
+        role: MemberRole,
+        asked: Option<Tier>,
+        blind: bool,
+    ) -> Result<Route, BoardError> {
+        self.lead(caller, project, "give out a task")?;
+        require_selectable_role(role)?;
+        if blind && !role.takes_tasks() {
+            return refused("a blind task must be assigned to a task-taking role, not a standing seat");
+        }
+        if !role.holds_work() {
+            return refused(format!("a task cannot be given by role to a {}", role.name()));
+        }
+        if role == MemberRole::Lead {
+            match caller {
+                Caller::Member(giver) if giver.standing() && giver.role == MemberRole::Chief => {}
+                Caller::Person => {
+                    return refused("a feature is the Chief's to give: tell the Chief what you want built");
+                }
+                Caller::Member(_) => {
+                    return refused("a lead gives tasks to workers; only the Chief gives features to a lead");
+                }
+            }
+        }
+        if !role.has_tier() && asked.is_some() {
+            return refused(format!("a {}'s task has no tier: give it with role {} alone", role.name(), role.word()));
+        }
+        // No tier named for a tiered role: the one tier its members hold, when they hold one.
+        let asked = match asked {
+            None if role.has_tier() => match self.sole_tier_of(project.id, role)? {
+                Some(sole) => Some(sole),
+                None => return refused("name the tier too (critical, complex, standard or light)"),
+            },
+            asked => asked,
+        };
+        self.route_for(project.id, role, asked)
+    }
+
+    fn reassignment_route(
+        &self,
+        caller: &Caller,
+        project: &Project,
+        task: &Task,
+        role: Option<MemberRole>,
+        tier: Option<Tier>,
+    ) -> Result<Route, BoardError> {
+        self.lead(caller, project, "give out a task")?;
+        self.owns(caller, task, "give out")?;
+        if task.continue_from_task_id.is_some() {
+            return refused("a continuation must stay with its original conversation");
+        }
+        let current = task.assignee.map(|id| self.ledger.member(id)).transpose()?.flatten();
+        let fallback = task
+            .route
+            .map(|r| (r.role.effective(), r.asked.or(r.tier)))
+            .or_else(|| current.as_ref().map(|m| (m.role.effective(), m.tier)));
+        let selected = role.or_else(|| fallback.map(|r| r.0)).unwrap_or_default();
+        let asked = tier.or_else(|| fallback.filter(|(r, _)| *r == selected).and_then(|r| r.1));
+        self.task_route(caller, project, selected, asked, task.blind == Some(true))
+    }
+
+    /// Resolve a wire assignment before any operation can take a terminal for a move.
+    /// A named recipient is the person's choice. An unavailable route never forces a move.
+    pub fn assignment_target(
+        &self,
+        caller: &Caller,
+        project: &Project,
+        task_id: i64,
+        member: Option<&str>,
+        role: Option<MemberRole>,
+        tier: Option<Tier>,
+    ) -> Result<String, BoardError> {
+        if let Some(name) = member {
+            Self::person_only(caller, "assign a task by name")?;
+            if role.is_some() || tier.is_some() {
+                return refused("specify either a member or a role and tier");
+            }
+            return Ok(name.to_owned());
+        }
+        let task = self.task_in(project, task_id)?;
+        let route = self.reassignment_route(caller, project, &task, role, tier)?;
+        for candidate in self.holders(project.id, route.role, route.tier)? {
+            if Some(candidate.id) != task.assignee
+                && self.can_take_work(&candidate)?
+                && !(task.blind == Some(true) && self.member_blocks_blind(&candidate))
+            {
+                return Ok(candidate.name);
+            }
+        }
+        refused(format!(
+            "no other member is available for the {}. The task stays where it is",
+            Self::route_words(&route)
+        ))
+    }
+
+    /// Assign a backlog or lined task to the route itself. This preserves queue order when
+    /// the team is full and lets the first eligible member take it when the slot opens.
+    pub fn assign_routed(
+        &self,
+        caller: &Caller,
+        project: &Project,
+        task_id: i64,
+        role: Option<MemberRole>,
+        tier: Option<Tier>,
+    ) -> Result<Task, BoardError> {
+        self.ledger.atomic(|| {
+            let task = self.task_in(project, task_id)?;
+            let route = self.reassignment_route(caller, project, &task, role, tier)?;
+            if !matches!(task.state, TaskState::Backlog | TaskState::Lined) {
+                return refused(format!("{} is already given out", task_label(task_id)));
+            }
+            if task.blind == Some(true) {
+                let holders = self.holders(project.id, route.role, route.tier)?;
+                if !holders.is_empty() && holders.iter().all(|member| self.member_blocks_blind(member)) {
+                    self.refuse_blind_resume_runner(None, &holders[0])?;
+                }
+            }
+            if task.assignee.is_some() || task.route != Some(route) {
+                if let Some(prev) = task.assignee {
+                    self.ledger.reminder_clear(prev, Some(task.id))?;
+                    self.ledger.task_set_assignee(task.id, None, self.now())?;
+                }
+                self.ledger.task_set_route(task.id, Some(route))?;
+                self.ledger.task_line_up(task.id, self.now())?;
+            }
+            self.dispatch_all_free_slots(project.id)?;
+            self.reread(task.id)
+        })
+    }
+
     /// Whether a task may be given to a member. Nothing is changed: [`Board::assigned`] does
     /// that.
     pub fn may_assign(
@@ -1058,7 +1154,7 @@ impl Board {
     /// QM-A32): a queued, working or waiting task whose current assignee's own fact on it is
     /// `held` or `blocked` (never another member's, nor one on other work or on no task; a rate
     /// or model pause is none), given by the person or the coordinator that owns it, to a
-    /// worker that is neither that assignee, a backup nor a lead. A busy worker may be named:
+    /// worker other than the current assignee. A busy worker may be named:
     /// the task waits at the end of its line. Returns the task as recorded (its
     /// `assignee` is the member it is held on), the member named, and the held member's fact
     /// (a blocked one names its stage).
@@ -1076,7 +1172,7 @@ impl Board {
         project: &Project,
         task_id: i64,
         member: &str,
-    ) -> Result<(Task, Member, Refusal), BoardError> {
+    ) -> Result<(Task, Member, MemberBlock), BoardError> {
         match self.may_assign_inner(caller, project, task_id, member, Giving::Held)? {
             (task, member, Some(fact)) => Ok((task, member, fact)),
             // `Giving::Held` finds the fact or refuses.
@@ -1084,58 +1180,20 @@ impl Board {
         }
     }
 
-    /// The current assignee's own usage or credit fact on `task`, while the task is given out
-    /// (queued, working or waiting) and the fact is `held` or `blocked` (QM-05). Never another
-    /// member's fact, nor one on other work or on no task; a rate or model pause is none.
-    fn held_fact(&self, task: &Task) -> Result<Option<Refusal>, BoardError> {
-        let Some(holder) = task.assignee else {
-            return Ok(None);
-        };
+    /// A block can hold several tasks. Its retry target alone is not the held set.
+    fn held_fact(&self, task: &Task) -> Result<Option<MemberBlock>, BoardError> {
+        let Some(holder) = task.assignee else { return Ok(None) };
         if !matches!(task.state, TaskState::Queued | TaskState::Working | TaskState::Waiting) {
             return Ok(None);
         }
-        Ok(self
-            .ledger
-            .refusal(holder, Some(task.id))?
-            .filter(|fact| matches!(fact.coverage, RefusalCoverage::Held(_) | RefusalCoverage::Blocked)))
+        Ok(self.ledger.member_block(holder)?.filter(|block| block.tasks.iter().any(|held| held.task_id == task.id)))
     }
 
-    /// [`Board::may_assign_inner`]'s arm for a task given out: the held member's fact, for
-    /// whoever owns the task. What it refuses says where the task stands instead.
-    fn held_to_give(&self, caller: &Caller, task: &Task) -> Result<Refusal, BoardError> {
-        let label = task_label(task.id);
-        let holder = match task.assignee {
-            Some(holder) if matches!(task.state, TaskState::Queued | TaskState::Working | TaskState::Waiting) => holder,
-            _ => return refused(format!("{label} is not on hold: it is {}", state_word(task.state))),
-        };
-        // Whoever gave it decides, as for a task in line.
+    fn held_to_give(&self, caller: &Caller, task: &Task) -> Result<MemberBlock, BoardError> {
         self.owns(caller, task, "give out")?;
-        if let Some(fact) = self.held_fact(task)? {
-            return Ok(fact);
-        }
-        let name = |id| self.party_name(Party::Member(id));
-        let holder_name = name(holder)?;
-        if let Some(Refusal { coverage: RefusalCoverage::Moving, to_member_id: Some(to), .. }) =
-            self.ledger.refusal(holder, Some(task.id))?
-        {
-            return refused(format!("{label} is being moved from {holder_name} to {}", name(to)?));
-        }
-        let state = match task.state {
-            TaskState::Waiting => format!("{holder_name} waits for an answer"),
-            state => held_words(state, &holder_name),
-        };
-        // Moved to its holder already: the `moved` fact is the member's it was moved from.
-        let moved_from = self
-            .ledger
-            .task_refusal(task.id)?
-            .filter(|fact| fact.member_id != holder && matches!(fact.coverage, RefusalCoverage::Moved(_)));
-        if let Some(origin) = moved_from {
-            return refused(format!(
-                "{label} was moved from {} to {holder_name} already, and is not on hold: {state}",
-                name(origin.member_id)?
-            ));
-        }
-        refused(format!("{label} is already given out, and not on hold for a usage or credit limit: {state}"))
+        self.held_fact(task)?.ok_or_else(|| {
+            BoardError::Refused(format!("{} is not on hold for a usage or credit limit", task_label(task.id)))
+        })
     }
 
     /// [`Board::may_assign`], [`Board::may_assign_held`], or for a continuation, as `giving`
@@ -1147,7 +1205,7 @@ impl Board {
         task_id: i64,
         member: &str,
         giving: Giving,
-    ) -> Result<(Task, Member, Option<Refusal>), BoardError> {
+    ) -> Result<(Task, Member, Option<MemberBlock>), BoardError> {
         self.lead(caller, project, "give out a task")?;
         let task = self.task_in(project, task_id)?;
         let held = match (giving, task.state) {
@@ -1167,15 +1225,8 @@ impl Board {
         if let Some(fact) = &held {
             let label = task_label(task.id);
             let holder = self.party_name(Party::Member(fact.member_id))?;
-            // Its own member resumes it with a fresh launch; its backup takes it by the board's move.
             if member.id == fact.member_id {
                 return refused(format!("Use Try again to resume {label} on @{holder}"));
-            }
-            if member.backup_of == Some(fact.member_id) {
-                return refused(format!(
-                    "@{} is @{holder}'s backup: use Move to backup to move {label} to it",
-                    member.name
-                ));
             }
             if member.role == MemberRole::Lead {
                 return refused(format!(
@@ -1183,13 +1234,16 @@ impl Board {
                 ));
             }
         }
-        let allow_taking_backup = giving == Giving::Continuation;
-        if let Some(of) = member.backup_of.filter(|_| !(allow_taking_backup && member.role.takes_tasks())) {
-            let of = self.party_name(Party::Member(of))?;
-            return refused(format!(
-                "{} is a backup: it takes {of}'s tasks only when the board moves one to it, as {of} cannot run it. Give it to {of}",
-                member.name
-            ));
+        if giving != Giving::Continuation && task.continue_from_task_id.is_some() {
+            return refused("a continuation must stay with its original conversation");
+        }
+        if held.is_some() && self.availability(&member)? != Availability::Available {
+            let why = if member.stopped {
+                "stopped and unavailable for reassignment"
+            } else {
+                "unavailable for reassignment"
+            };
+            return refused(format!("@{} is {why}", member.name));
         }
         if task.blind == Some(true) && (member.standing() || !member.role.takes_tasks()) {
             return refused("a blind task must be assigned to a task-taking member, not a standing seat");
@@ -1297,14 +1351,11 @@ impl Board {
             return refused(format!("{label} is @{}'s feature, not a worker's task", holder.name));
         }
         // QM-05 boundary: quota and credit holds stay on their held-task reassignment rules.
-        if let Some(fact) = self.ledger.refusal(holder.id, Some(task.id))? {
-            let why = match fact.coverage {
-                RefusalCoverage::Moving => {
-                    format!("{label} is being moved off @{} and cannot be reassigned yet", holder.name)
-                }
-                _ => format!("{label} is on hold on @{} and stays on the held-task move rules", holder.name),
-            };
-            return refused(why);
+        if self.held_fact(&task)?.is_some() {
+            return refused(format!("{label} is on hold on @{} and stays on the held-task move rules", holder.name));
+        }
+        if task.continue_from_task_id.is_some() {
+            return refused("a continuation must stay with its original conversation");
         }
         if self.ledger.stop_unproven(holder.id, Some(task.id))? {
             return refused(format!(
@@ -1398,18 +1449,10 @@ impl Board {
         if to.id == holder.id {
             return refused(format!("{label} is already assigned to @{}", holder.name));
         }
-        if to.backup_of == Some(holder.id) {
-            return refused(format!(
-                "@{} is @{}'s backup: use Move to backup to move {label} to it",
-                to.name, holder.name
-            ));
-        }
-        if let Some(of) = to.backup_of {
-            let of = self.party_name(Party::Member(of))?;
-            return refused(format!(
-                "{} is a backup: it takes {of}'s tasks only when the board moves one to it, as {of} cannot run it. Give it to {of}",
-                to.name
-            ));
+        if self.availability(&to)? != Availability::Available {
+            let why =
+                if to.stopped { "stopped and unavailable for reassignment" } else { "unavailable for reassignment" };
+            return refused(format!("@{} is {why}", to.name));
         }
         match to.role {
             MemberRole::Lead => {
@@ -1608,11 +1651,7 @@ impl Board {
     /// Records that a task was given to a member by name, and writes the task into the
     /// member's inbox. Given by name, it is that member's: whatever slot it waited for, it has
     /// none now. While a task it needs is unfinished, it waits in the member's line, given to
-    /// nobody (`ARCH-21`). While the member rests it goes to the member's free backup, or waits
-    /// in the member's line; a continuation always waits for its member. Once under way it is
-    /// never moved to a backup by the board. A task held for a usage or credit limit is
-    /// refused, before any change: it is given on only through the staged handoff (QM-05). One
-    /// moved to its line by such a handoff, given on from there, ends that move's fact.
+    /// nobody. A held task requires the protected handoff path.
     pub fn assigned(&self, caller: &Caller, task: &Task, member: &Member) -> Result<Task, BoardError> {
         // One change: kept whole, or not at all.
         self.ledger.atomic(|| {
@@ -1627,13 +1666,6 @@ impl Board {
             if !matches!(current.state, TaskState::Backlog | TaskState::Lined) {
                 return refused(format!("{} is already given out", task_label(task.id)));
             }
-            // Given on again from the line it was moved to, a task leaves that move behind: the
-            // fact of the member it was moved from ends (QM-05 step 5). Its brief still comes from
-            // its history ([`Board::given_body`]).
-            if self.ledger.task_refusal(task.id)?.is_some_and(|fact| matches!(fact.coverage, RefusalCoverage::Moved(_)))
-            {
-                self.ledger.task_refusals_end(task.id)?;
-            }
             if let Some(prev) = current.assignee.filter(|&prev| prev != member.id) {
                 self.ledger.reminder_clear(prev, Some(task.id))?;
             }
@@ -1646,10 +1678,6 @@ impl Board {
     }
 
     fn assigned_as_one(&self, caller: &Caller, task: &Task, member: &Member) -> Result<Task, BoardError> {
-        // Every work-holding slot (Lead, or taking primary + backup) runs one active task at a time.
-        // If busy, or its member rests with no backup to run it, or the task needs one unfinished,
-        // park the new task in FIFO `Lined` order on `member`; otherwise give it now, to the backup
-        // while `member` rests.
         let now = self.now();
         // Re-read `member` fresh inside the atomic transaction so any concurrent `MemberChange`
         // that added conversation/resume flags is observed before assigning a blind task (`B2`).
@@ -1672,23 +1700,11 @@ impl Board {
         }
         self.ledger.task_set_assignee(task.id, Some(fresh_member.id), now)?;
         let blocked = !self.ledger.task_dependencies_unfinished(task.id)?.is_empty();
-        let runner = if !blocked && self.slot_is_free(&fresh_member)? {
-            self.named_runner(task, &fresh_member, now)?
-        } else {
-            None
-        };
-        let Some(runner) = runner else {
+        if blocked || self.held_by_paused_spec(task)? || !self.can_take_work(&fresh_member)? {
             self.ledger.task_line_up(task.id, now)?;
             return self.reread(task.id);
-        };
-        if task.blind == Some(true) {
-            self.refuse_blind_resume_runner(Some(&label), &runner)?;
         }
-        if runner.id != fresh_member.id {
-            self.ledger.task_set_assignee(task.id, Some(runner.id), now)?;
-        }
-        let task = self.reread(task.id)?;
-        self.given_now(&task, &runner, caller.party())
+        self.given_now(&self.reread(task.id)?, &fresh_member, caller.party())
     }
 
     /// A task goes to its member now: given, and written into the member's inbox, from
@@ -2119,7 +2135,6 @@ impl Board {
         if let Some(stage) = self.ledger.pending_handoff_get(task_id)? {
             self.ledger.pending_handoff_discard(task_id, stage.stage_id)?;
         }
-        self.ledger.task_refusals_end(task_id)?;
         Ok(())
     }
 
@@ -2141,7 +2156,7 @@ impl Board {
         if let Some(assignee) = task.assignee {
             self.ledger.mark_task_messages_read(assignee, task.id, now)?;
             self.ledger.reminder_clear(assignee, Some(task.id))?;
-            // What waits to continue it follows whoever ran it last, a backup it moved to included:
+            // What waits to continue it follows whoever ran it last:
             // that member's archived session is the one continued (`A2-04`).
             if self.ledger.member(assignee)?.is_some_and(|runner| !runner.left) {
                 for next in self.ledger.tasks_continuing_from(task.project_id, task.id)? {

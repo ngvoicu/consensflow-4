@@ -398,7 +398,6 @@ mod tests {
             name: "c1",
             from: "claude",
             to: "codex",
-            cause: None,
             cut: None,
             last_words: None,
             recent_terminal: None,
@@ -419,7 +418,6 @@ mod tests {
             name: "c1",
             from: "pi",
             to: "claude",
-            cause: None,
             cut: None,
             last_words: None,
             recent_terminal: None,
@@ -438,7 +436,6 @@ mod tests {
             name: "chief",
             from: "claude",
             to: "codex",
-            cause: None,
             cut: None,
             last_words: None,
             recent_terminal: None,
@@ -458,7 +455,6 @@ mod tests {
                 name: "seat",
                 from: "claude",
                 to: "codex",
-                cause: None,
                 cut: Some(CutTurn { by: CutBy::Switch, began: None, brief: None }),
                 last_words: None,
                 recent_terminal: None,
@@ -511,10 +507,18 @@ mod tests {
                 assert_eq!(brief.matches("Use `needs` for genuine dependencies").count(), 1, "{brief}");
             }
         }
+        // A coordinator routes by role and tier, and continues by --after: only the person names a
+        // member (`TEAM-4`), and no backup command is left.
         let cli = role_brief("chief", MemberRole::Chief, held, Channel::Cli);
-        assert!(cli.contains("[--to <name>] [--needs <T-12,T-19>] [--after <T-n>]"), "{cli}");
+        assert!(cli.contains("[--tier <t>] [--role <r>] [--needs <T-12,T-19>] [--after <T-n>]"), "{cli}");
+        assert!(cli.contains("`cf4 task assign <T-n> [--role <role>] [--tier <tier>]`"), "{cli}");
         let mcp = role_brief("chief", MemberRole::Chief, held, Channel::Mcp);
-        assert!(mcp.contains("- `task_new` — ") && !mcp.contains("--to"), "{mcp}");
+        assert!(mcp.contains("- `task_new` — ") && mcp.contains("- `task_assign` — "), "{mcp}");
+        for brief in [&cli, &mcp] {
+            for gone in ["[--to ", "<name>]", "use-backup", "use_backup", "backup"] {
+                assert!(!brief.contains(gone), "holds {gone:?}:\n{brief}");
+            }
+        }
 
         let handover_as = |role, has_history| {
             handover_body(&Handover {
@@ -522,7 +526,6 @@ mod tests {
                 name: "c1",
                 from: "claude",
                 to: "codex",
-                cause: None,
                 cut: None,
                 last_words: None,
                 recent_terminal: None,
@@ -559,7 +562,6 @@ mod tests {
             name: "chief",
             from: "claude",
             to: "codex",
-            cause: None,
             cut: None,
             last_words: None,
             recent_terminal: None,
@@ -585,7 +587,7 @@ mod tests {
             .find(|word| {
                 word.starts_with("task_")
                     || word.ends_with("_read")
-                    || ["board_show", "messages_log", "team_use_backup", "message_revise"].contains(word)
+                    || ["board_show", "messages_log", "message_revise"].contains(word)
             })
             .map(str::to_owned)
     }
@@ -636,25 +638,31 @@ mod tests {
                 kind: crate::board::RefusalCause::Usage,
                 detail: "quota reached",
                 said,
-                backup_why: None,
+            };
+            let rate_cause = crate::board::Cause::ProviderRefusal {
+                kind: crate::board::RefusalCause::Rate,
+                detail: "temporary rate limit",
+                said,
             };
             let model_cause = crate::board::Cause::ProviderRefusal {
                 kind: crate::board::RefusalCause::ModelUnavailable,
                 detail: "model unavailable",
                 said,
-                backup_why: None,
             };
-            for has_backup in [true, false] {
-                for cause in [refusal_cause, model_cause, crate::board::Cause::SignIn] {
-                    add(
-                        "coordinator_attention_body lead",
-                        coordinator_attention_body(MemberRole::Lead, "lead1", &cause, has_backup, Reader::Chief),
-                    );
-                }
+            for cause in [refusal_cause, rate_cause, model_cause, crate::board::Cause::SignIn] {
                 add(
-                    "coordinator_turn_failed_body lead",
-                    coordinator_turn_failed_body(MemberRole::Lead, "lead1", &err_cause, has_backup, Reader::Chief),
+                    "coordinator_attention_body lead",
+                    coordinator_attention_body(MemberRole::Lead, "lead1", &cause, Reader::Chief),
                 );
+            }
+            add(
+                "coordinator_turn_failed_body lead",
+                coordinator_turn_failed_body(MemberRole::Lead, "lead1", &err_cause, Reader::Chief),
+            );
+            for reader in [Reader::Chief, Reader::Lead { chief: Some("boss") }] {
+                for not_moved_to in [None, Some("w2")] {
+                    add("task_held_body", task_held_body("T-1", "w1", not_moved_to, &refusal_cause, reader));
+                }
             }
         }
         add("coordinator_later_turn_line lead", coordinator_later_turn_line(MemberRole::Lead, "lead1"));
@@ -679,40 +687,37 @@ mod tests {
             ),
         );
         for role in [MemberRole::Chief, MemberRole::Lead, MemberRole::Counsel] {
-            for cause in [None, Some("switched to its backup by the user")] {
-                for (by, brief) in
-                    [(CutBy::Host, None), (CutBy::Person, Some(("m-1", "the user", "do it"))), (CutBy::Switch, None)]
-                {
-                    add(
-                        "handover_body",
-                        handover_body(&Handover {
-                            role,
-                            name: "c1",
-                            from: "claude",
-                            to: "codex",
-                            cause,
-                            cut: Some(CutTurn { began: Some("10:00"), by, brief }),
-                            last_words: Some(BoardWords {
-                                request: "Design the auth layer",
-                                follow_up: Some("OK"),
-                                answered: false,
-                            }),
-                            recent_terminal: Some(RecentTerminal {
-                                request: Some("Add Redis caching"),
-                                follow_up: Some("proceed"),
-                                last_reply: Some("Drafted the Redis plan."),
-                                unanswered: true,
-                            }),
-                            active_specs: Some("Registry: .specs/registry.md\n- auth (active, 1/3): Auth"),
-                            open: &[
-                                "T-1 \"Title\" is yours, working".to_owned(),
-                                "... and 2 more open items on the board (check the board to see all)".to_owned(),
-                            ],
-                            has_history: true,
-                            outgoing_transcript_missing: false,
+            for (by, brief) in
+                [(CutBy::Host, None), (CutBy::Person, Some(("m-1", "the user", "do it"))), (CutBy::Switch, None)]
+            {
+                add(
+                    "handover_body",
+                    handover_body(&Handover {
+                        role,
+                        name: "c1",
+                        from: "claude",
+                        to: "codex",
+                        cut: Some(CutTurn { began: Some("10:00"), by, brief }),
+                        last_words: Some(BoardWords {
+                            request: "Design the auth layer",
+                            follow_up: Some("OK"),
+                            answered: false,
                         }),
-                    );
-                }
+                        recent_terminal: Some(RecentTerminal {
+                            request: Some("Add Redis caching"),
+                            follow_up: Some("proceed"),
+                            last_reply: Some("Drafted the Redis plan."),
+                            unanswered: true,
+                        }),
+                        active_specs: Some("Registry: .specs/registry.md\n- auth (active, 1/3): Auth"),
+                        open: &[
+                            "T-1 \"Title\" is yours, working".to_owned(),
+                            "... and 2 more open items on the board (check the board to see all)".to_owned(),
+                        ],
+                        has_history: true,
+                        outgoing_transcript_missing: false,
+                    }),
+                );
             }
             for has_history in [false, true] {
                 for outgoing_transcript_missing in [false, true] {
@@ -723,7 +728,6 @@ mod tests {
                             name: "c1",
                             from: "pi",
                             to: "claude",
-                            cause: None,
                             cut: None,
                             last_words: None,
                             recent_terminal: None,
@@ -750,13 +754,11 @@ mod tests {
                 kind: crate::board::RefusalCause::Rate,
                 detail: "temporary rate limit",
                 said: Some("Too many requests"),
-                backup_why: None,
             }),
             Trouble::Refused(crate::board::Cause::ProviderRefusal {
                 kind: crate::board::RefusalCause::ModelUnavailable,
                 detail: "model unavailable or moved",
                 said: Some("limit"),
-                backup_why: None,
             }),
         ];
         for reader in [Reader::Chief, Reader::Lead { chief: Some("boss") }, Reader::Lead { chief: None }] {
@@ -944,33 +946,48 @@ mod tests {
         assert!(!BRIEF_REPLACES_EARLIER.contains("cf4") && !BRIEF_REPLACES_EARLIER.contains("role_read"));
     }
 
+    /// A coordinator's alert never names another member to switch to: a Lead's model or sign-in
+    /// trouble asks the user, and a Lead's usage or credit block says no message retries it and
+    /// only the user can (`QM-05`, `TEAM-3`). The person's own note names the commands.
     #[test]
-    fn coordinator_attention_body_only_offers_a_backup_switch_when_the_lead_has_one() {
+    fn coordinator_attention_body_offers_only_the_users_switch_and_retry() {
         let model = crate::board::Cause::ProviderRefusal {
             kind: crate::board::RefusalCause::ModelUnavailable,
             detail: "model unavailable",
             said: None,
-            backup_why: None,
         };
-        let with_backup = coordinator_attention_body(MemberRole::Lead, "lead1", &model, true, Reader::Chief);
-        assert!(with_backup.contains("Switch @lead1 to its backup now"), "{with_backup}");
-        let without_backup = coordinator_attention_body(MemberRole::Lead, "lead1", &model, false, Reader::Chief);
-        assert!(!without_backup.contains("Switch @lead1 to its backup now"), "{without_backup}");
-        assert!(
-            without_backup.contains("Ask the user to inspect @lead1's terminal or switch its harness or model."),
-            "{without_backup}"
+        let lead = coordinator_attention_body(MemberRole::Lead, "lead1", &model, Reader::Chief);
+        assert_eq!(
+            lead,
+            "Coordinator needs attention: @lead1 cannot continue now. Ask the user to inspect its terminal or switch \
+             its harness or model."
         );
-        // Non-Lead coordinators (Person reader) are unchanged regardless of `has_backup`.
-        for has_backup in [true, false] {
-            let chief = coordinator_attention_body(MemberRole::Chief, "chief", &model, has_backup, Reader::Person);
-            assert!(chief.contains("cf4 screen chief"), "{chief}");
-            assert!(!chief.contains("Switch @chief to its backup"), "{chief}");
+        let signed_out =
+            coordinator_attention_body(MemberRole::Lead, "lead1", &crate::board::Cause::SignIn, Reader::Chief);
+        assert!(signed_out.ends_with("Ask the user to inspect @lead1's terminal or switch its harness or model."));
+        for kind in [crate::board::RefusalCause::Usage, crate::board::RefusalCause::Credit] {
+            let quota = crate::board::Cause::ProviderRefusal { kind, detail: "Fable limit reached", said: None };
+            let blocked = coordinator_attention_body(MemberRole::Lead, "lead1", &quota, Reader::Chief);
+            assert_eq!(
+                blocked,
+                "Lead on hold: @lead1 is blocked and cannot continue. A message does not retry it: only the user can \
+                 try it again or switch its harness or model, and its work stays with it until then. Keep assigning \
+                 work by role and tier as usual."
+            );
+            let person = coordinator_attention_body(MemberRole::Lead, "lead1", &quota, Reader::Person);
+            assert!(person.starts_with("Lead on hold: Lead lead1 cannot continue (Fable limit reached)."), "{person}");
+            assert!(person.contains("cf4 team retry lead1") && person.contains("cf4 team switch lead1"), "{person}");
+        }
+        let chief = coordinator_attention_body(MemberRole::Chief, "chief", &model, Reader::Person);
+        assert!(chief.contains("cf4 screen chief"), "{chief}");
+        for body in [lead, signed_out, chief] {
+            assert!(!body.to_lowercase().contains("backup"), "{body}");
         }
     }
 
-    /// A failed turn is said as one: diagnostic readers keep what the harness said; non-diagnostic
-    /// readers (Chief reading about a Lead) omit the harness quote (`m-4431`). A block still says
-    /// it cannot continue. A later turn is told as no more than that.
+    /// A failed turn is said as one: the person keeps what the harness said; every other reader
+    /// (Chief reading about a Lead) gets no harness quote (`m-4431`). A block still says it cannot
+    /// continue. A later turn is told as no more than that.
     #[test]
     fn a_failed_turn_keeps_the_harness_error_and_says_how_to_have_it_continue() {
         let said = "API Error: 404 {\"type\":\"error\",\"error\":{\"type\":\"not_found_error\"}}";
@@ -979,40 +996,37 @@ mod tests {
             kind: crate::board::RefusalCause::Usage,
             detail: "quota reached",
             said: Some("429"),
-            backup_why: None,
         };
         for role in [MemberRole::Chief, MemberRole::Counsel, MemberRole::Lead] {
             let reader = if role == MemberRole::Lead { Reader::Chief } else { Reader::Person };
-            for has_backup in [true, false] {
-                let failed = coordinator_turn_failed_body(role, "c1", &err_cause, has_backup, reader);
-                if reader.reads_diagnostics() {
-                    assert!(failed.contains(&format!("What its harness said:\n> {said}\n")), "{failed}");
-                    assert!(failed.contains(" hit a harness error, and its work may be stalled.\n"), "{failed}");
-                } else {
-                    assert!(!failed.contains(said), "Chief must not see harness quote: {failed}");
-                    assert!(failed.contains(" hit a harness error, and its work may be stalled. "), "{failed}");
-                }
-                assert!(failed.contains(" continue or retry") && failed.contains("If the error persists, "));
-                assert!(!failed.contains("cannot continue") && !failed.contains("may go through"), "{failed}");
-                let blocked = coordinator_attention_body(role, "c1", &quota_cause, has_backup, reader);
-                if reader.reads_diagnostics() {
-                    assert!(blocked.contains("cannot continue (quota reached)."), "{blocked}");
-                } else {
-                    assert!(blocked.contains("@c1 cannot continue now."), "{blocked}");
-                    assert!(!blocked.contains("quota") && !blocked.contains("429"), "{blocked}");
-                }
-                assert!(!blocked.contains("If the error persists"), "{blocked}");
+            let failed = coordinator_turn_failed_body(role, "c1", &err_cause, reader);
+            if reader.reads_diagnostics() {
+                assert!(failed.contains(&format!("What its harness said:\n> {said}\n")), "{failed}");
+                assert!(failed.contains(" hit a harness error, and its work may be stalled.\n"), "{failed}");
+            } else {
+                assert!(!failed.contains(said), "Chief must not see harness quote: {failed}");
+                assert!(failed.contains(" hit a harness error, and its work may be stalled. "), "{failed}");
             }
+            assert!(failed.contains(" continue or retry") && failed.contains("If the error persists, "));
+            assert!(!failed.contains("cannot continue") && !failed.contains("may go through"), "{failed}");
+            let blocked = coordinator_attention_body(role, "c1", &quota_cause, reader);
+            if reader.reads_diagnostics() {
+                assert!(blocked.contains("cannot continue (quota reached)."), "{blocked}");
+            } else {
+                assert!(blocked.contains("@c1 is blocked and cannot continue."), "{blocked}");
+                assert!(!blocked.contains("quota") && !blocked.contains("429"), "{blocked}");
+            }
+            assert!(!blocked.contains("If the error persists"), "{blocked}");
         }
         let empty = crate::board::Cause::HarnessError { said: None, rested_note: None };
-        let lead = coordinator_turn_failed_body(MemberRole::Lead, "lead1", &empty, true, Reader::Chief);
+        let lead = coordinator_turn_failed_body(MemberRole::Lead, "lead1", &empty, Reader::Chief);
         assert_eq!(
             lead,
             "Coordinator needs attention: Lead lead1 hit a harness error, and its work may be stalled. Write to \
              @lead1 on the board to have it continue or retry, or ask the user to inspect its terminal. If the \
-             error persists, switch @lead1 to its backup, or ask the user to switch its harness or model."
+             error persists, ask the user to switch its harness or model."
         );
-        let chief = coordinator_turn_failed_body(MemberRole::Chief, "chief", &empty, false, Reader::Person);
+        let chief = coordinator_turn_failed_body(MemberRole::Chief, "chief", &empty, Reader::Person);
         assert_eq!(
             chief,
             "Coordinator needs attention: The Chief (chief) hit a harness error, and its work may be stalled. \
@@ -1759,23 +1773,14 @@ mod tests {
     #[test]
     fn reads_diagnostics_classifies_every_role_exhaustively() {
         assert!(crate::board::reads_diagnostics(None), "Party::Person reads diagnostics");
-        let mut diagnostic_roles = Vec::new();
-        let mut non_diagnostic_roles = Vec::new();
         for role in MemberRole::ALL {
-            if crate::board::reads_diagnostics(Some(role)) {
-                diagnostic_roles.push(role);
-            } else {
-                non_diagnostic_roles.push(role);
-            }
+            assert!(!crate::board::reads_diagnostics(Some(role)), "{role:?} must not receive diagnostics");
         }
-        assert_eq!(diagnostic_roles, vec![MemberRole::Counsel]);
-        assert_eq!(non_diagnostic_roles.len(), MemberRole::ALL.len() - 1);
     }
 
     #[test]
     fn coordinator_notice_bodies_strip_diagnostics_and_match_retry_semantics() {
         use crate::board::{Cause, RefusalCause};
-        use cf_ledger::{BackupHold, HeldWhy};
 
         const MARKER: &str = "ZIRCON_MARKER_991";
         let leak_terms = [
@@ -1807,25 +1812,21 @@ mod tests {
             kind: RefusalCause::Usage,
             detail: "quota reached, resets at 19:00 UTC",
             said: Some("ZIRCON_MARKER_991 usage limit exceeded"),
-            backup_why: None,
         };
         let credit = Cause::ProviderRefusal {
             kind: RefusalCause::Credit,
             detail: "credit balance empty",
             said: Some("ZIRCON_MARKER_991 402 credit"),
-            backup_why: None,
         };
         let rate = Cause::ProviderRefusal {
             kind: RefusalCause::Rate,
             detail: "rate limited, resets at 19:00 UTC",
             said: Some("ZIRCON_MARKER_991 429 rate limit"),
-            backup_why: None,
         };
         let model = Cause::ProviderRefusal {
             kind: RefusalCause::ModelUnavailable,
             detail: "model unavailable or moved",
             said: Some("ZIRCON_MARKER_991 404 model_not_found"),
-            backup_why: None,
         };
         let harness_err = Cause::HarnessError {
             said: Some("ZIRCON_MARKER_991 harness boom"),
@@ -1838,77 +1839,68 @@ mod tests {
             ("lead_unnamed", Reader::Lead { chief: None }),
         ];
 
-        // Row 1: Task held after refusal (non-interrupted) — retry promise present, zero leaks.
-        for why in [
-            HeldWhy::NoBackup,
-            HeldWhy::BackupLeft,
-            HeldWhy::BackupStopped,
-            HeldWhy::BackupBusy(9),
-            HeldWhy::BackupHeld(BackupHold::Model),
-            HeldWhy::BackupHeld(BackupHold::Errors),
-            HeldWhy::BackupHeld(BackupHold::Other),
-            HeldWhy::AlreadyMoved,
-            HeldWhy::AlreadySwapped,
-        ] {
+        // Row 1: Task held by its member's block — NO retry promise, zero leaks (`QM-03`, `QM-05`).
+        for not_moved_to in [None, Some("w2")] {
             for cause in [&usage, &credit] {
                 for (tag, reader) in non_diag_readers {
-                    let body = task_held_body("T-7", "w1", why, None, cause, reader);
-                    assert_no_leaks(&format!("held/{tag}/{why:?}"), &body);
-                    assert!(body.contains("@w1 may recover at any time"), "{body}");
-                    assert!(body.contains("tries it again once; the reply says whether it was taken"), "{body}");
+                    let body = task_held_body("T-7", "w1", not_moved_to, cause, reader);
+                    assert_no_leaks(&format!("held/{tag}/{not_moved_to:?}"), &body);
+                    assert!(body.starts_with("T-7 is on hold with @w1: @w1 cannot run now and is blocked"), "{body}");
+                    assert!(body.contains("A note does not retry it."), "{body}");
+                    assert!(!body.contains("tries it again") && !body.contains("may recover"), "{body}");
+                    assert_eq!(body.contains("Its move to @w2 was not made."), not_moved_to.is_some(), "{body}");
                     assert!(
-                        body.contains(
-                            "Keep assigning work by role and tier as usual. Work given to @w1 by name waits while T-7 is held."
+                        body.ends_with(
+                            "Keep assigning work by role and tier as usual: other available members take it, and \
+                             work bound to @w1 waits for it."
                         ),
                         "{body}"
                     );
-                    assert!(!body.contains("waits behind"), "{body}");
+                    assert!(!body.to_lowercase().contains("backup"), "{body}");
+                    match reader {
+                        Reader::Lead { chief: Some(name) } => {
+                            assert!(body.contains(&format!("report it to @{name}")), "{body}")
+                        }
+                        Reader::Lead { chief: None } => assert!(body.contains("report it to the Chief"), "{body}"),
+                        Reader::Chief => assert!(body.contains("tell the user"), "{body}"),
+                        Reader::Person => unreachable!(),
+                    }
                 }
-                let person = task_held_body("T-7", "w1", why, None, cause, Reader::Person);
+                let person = task_held_body("T-7", "w1", not_moved_to, cause, Reader::Person);
                 assert!(person.contains(MARKER), "Person keeps quoted diagnostic: {person}");
-                assert!(person.contains("New tasks for this slot wait while T-7 is held."), "{person}");
+                assert!(person.contains("a message does not retry it") && person.contains("cf4 team retry w1"));
+                assert!(!person.to_lowercase().contains("backup"), "{person}");
             }
         }
 
-        // Row 2: Task held because move was interrupted — NO retry promise.
+        // Row 2: Reassignment held on an unconfirmed stop (`BCC-01`) — NO retry promise.
         for (tag, reader) in non_diag_readers {
-            let body = task_held_body("T-7", "w1", HeldWhy::MoveNotCommitted, Some("w1-b"), &usage, reader);
-            assert_no_leaks(&format!("interrupted/{tag}"), &body);
-            assert!(body.contains("its move to @w1-b was interrupted. A note does not retry it."), "{body}");
-            assert!(body.contains("Work given to @w1 by name waits while T-7 is held."), "{body}");
-            assert!(!body.contains("waits behind"), "{body}");
-            assert!(!body.contains("tries it again"), "{body}");
-            match reader {
-                Reader::Lead { chief: Some(name) } => {
-                    assert!(body.contains(&format!("report it to @{name}")), "{body}")
-                }
-                Reader::Lead { chief: None } => assert!(body.contains("report it to the Chief"), "{body}"),
-                Reader::Chief => assert!(body.contains("tell the user"), "{body}"),
-                Reader::Person => unreachable!(),
-            }
-        }
-
-        // Row 3: Failover blocked (stop unconfirmed) — NO retry promise.
-        for (tag, reader) in non_diag_readers {
-            let body = failover_blocked_body("T-7", "w1", "w1-b", &usage, reader);
-            assert_no_leaks(&format!("blocked/{tag}"), &body);
+            let body = reassignment_blocked_body("T-7", "w1", "w2", &usage, reader);
+            assert_no_leaks(&format!("reassignment_blocked/{tag}"), &body);
             assert!(body.contains("A note does not retry it."), "{body}");
-            assert!(body.contains("Work given to @w1 by name waits while T-7 is held."), "{body}");
-            assert!(!body.contains("waits behind"), "{body}");
+            assert!(body.contains("work bound to @w1 waits for it."), "{body}");
             assert!(!body.contains("tries it again"), "{body}");
         }
-        let person_blocked = failover_blocked_body("T-7", "w1", "w1-b", &usage, Reader::Person);
+        let person_blocked = reassignment_blocked_body("T-7", "w1", "w2", &usage, Reader::Person);
         assert!(person_blocked.contains(MARKER) && person_blocked.contains("resets at 19:00 UTC"), "{person_blocked}");
 
-        // Row 4: Moved to backup — no cause for non-diagnostic readers.
-        for manual in [false, true] {
-            for (tag, reader) in non_diag_readers {
-                let body = moved_to_backup_body("T-7", "w1", "w1-b", &usage, manual, reader);
-                assert_no_leaks(&format!("moved/{tag}/{manual}"), &body);
-                assert_eq!(body, "T-7 is moved to @w1-b, @w1's backup. It finishes there.");
-            }
-            let person_moved = moved_to_backup_body("T-7", "w1", "w1-b", &usage, manual, Reader::Person);
-            assert!(person_moved.contains("quota reached"), "{person_moved}");
+        // Row 3: A worker's usage or credit refusal with no block holding its task (the trouble
+        // note): its diagnostic copy for the person never promises that a message resumes it.
+        for cause in [usage, credit] {
+            let person = trouble_body_with_hold(
+                &TroubleWith {
+                    task: "T-7",
+                    worker: "w1",
+                    role: MemberRole::Worker,
+                    unread: Unread::Later,
+                    reader: Reader::Person,
+                    reported_before: false,
+                },
+                &Trouble::Refused(cause),
+                None,
+            );
+            assert!(person.contains("A message does not retry it"), "{person}");
+            assert!(!person.contains("send a message to resume"), "{person}");
         }
 
         // Row 5: Rate limit on worker — retry promise present, zero leaks.
@@ -1988,22 +1980,23 @@ mod tests {
         );
         assert!(person_err.contains(MARKER) && person_err.contains("15 minutes"), "{person_err}");
 
-        // Row 8: Lead refusal (usage/credit/rate) — retry promise present, zero leaks.
-        for has_backup in [true, false] {
-            for cause in [&usage, &credit, &rate] {
-                for (tag, reader) in non_diag_readers {
-                    let body = coordinator_attention_body(MemberRole::Lead, "lead1", cause, has_backup, reader);
-                    assert_no_leaks(&format!("lead_refusal/{tag}/{has_backup}"), &body);
-                    assert!(body.contains("a new message to @lead1 tries it again once."), "{body}");
-                    assert_eq!(body.contains("switch @lead1 to its backup now"), has_backup, "{body}");
-                }
+        // Row 8: Lead usage or credit block — NO retry promise, zero leaks; a rate limit keeps its
+        // one retry by a new message.
+        for cause in [&usage, &credit, &rate] {
+            for (tag, reader) in non_diag_readers {
+                let body = coordinator_attention_body(MemberRole::Lead, "lead1", cause, reader);
+                assert_no_leaks(&format!("lead_refusal/{tag}"), &body);
+                let rate_limited = matches!(cause, Cause::ProviderRefusal { kind: RefusalCause::Rate, .. });
+                assert_eq!(body.contains("a new message to @lead1 tries it again once."), rate_limited, "{body}");
+                assert_eq!(body.contains("A message does not retry it"), !rate_limited, "{body}");
+                assert!(!body.to_lowercase().contains("backup"), "{body}");
             }
         }
 
         // Row 9: Lead non-refusal Blocked (HarnessError / SignIn / ModelUnavailable) — NO retry promise.
         for cause in [&harness_err, &Cause::SignIn, &model] {
             for (tag, reader) in non_diag_readers {
-                let body = coordinator_attention_body(MemberRole::Lead, "lead1", cause, false, reader);
+                let body = coordinator_attention_body(MemberRole::Lead, "lead1", cause, reader);
                 assert_no_leaks(&format!("lead_blocked/{tag}"), &body);
                 assert!(body.contains("cannot continue"), "{body}");
                 assert!(!body.contains("tries it again"), "{body}");
@@ -2011,88 +2004,13 @@ mod tests {
         }
 
         // Row 10: Lead TurnFailed — NO raw quote, zero leaks.
-        for has_backup in [true, false] {
-            for (tag, reader) in non_diag_readers {
-                let body = coordinator_turn_failed_body(MemberRole::Lead, "lead1", &harness_err, has_backup, reader);
-                assert_no_leaks(&format!("lead_turn_failed/{tag}/{has_backup}"), &body);
-                assert!(body.contains("hit a harness error"), "{body}");
-            }
+        for (tag, reader) in non_diag_readers {
+            let body = coordinator_turn_failed_body(MemberRole::Lead, "lead1", &harness_err, reader);
+            assert_no_leaks(&format!("lead_turn_failed/{tag}"), &body);
+            assert!(body.contains("hit a harness error"), "{body}");
         }
-        let person_tf = coordinator_turn_failed_body(MemberRole::Lead, "lead1", &harness_err, false, Reader::Person);
+        let person_tf = coordinator_turn_failed_body(MemberRole::Lead, "lead1", &harness_err, Reader::Person);
         assert!(person_tf.contains(MARKER), "{person_tf}");
-
-        // Row 11: Handover failed cause.
-        assert_eq!(handover_failed_cause(&usage, false), "automatically moved to its backup");
-        assert!(handover_failed_cause(&usage, true).contains("quota reached"));
-    }
-
-    #[test]
-    fn held_task_actions_respect_channel_and_retry_eligibility() {
-        use cf_proto::board::{BackupHold, Coverage, HeldWhy};
-
-        let retryable_cases = [
-            Coverage::Held { why: HeldWhy::NoBackup },
-            Coverage::Held { why: HeldWhy::BackupLeft },
-            Coverage::Held { why: HeldWhy::BackupStopped },
-            Coverage::Held { why: HeldWhy::BackupBusy { task: "T-9".to_owned() } },
-            Coverage::Held { why: HeldWhy::BackupHeld { hold: BackupHold::Model } },
-            Coverage::Held { why: HeldWhy::BackupHeld { hold: BackupHold::Errors } },
-            Coverage::Held { why: HeldWhy::BackupHeld { hold: BackupHold::Other } },
-            Coverage::Held { why: HeldWhy::AlreadyMoved },
-            Coverage::Held { why: HeldWhy::AlreadySwapped },
-        ];
-        for cov in &retryable_cases {
-            let cli = held_task_actions(Channel::Cli, "T-7", "w1", cov).expect("retryable CLI actions");
-            assert!(cli.contains("cf4 say w1 --task T-7 \"<text>\""), "{cli}");
-            assert!(cli.contains("cf4 task assign T-7 <name>"), "{cli}");
-            assert!(cli.contains("cf4 task cancel T-7"), "{cli}");
-            assert!(!cli.contains("say T-7"), "must never teach say T-n for retry: {cli}");
-            assert!(!cli.contains("task_assign") && !cli.contains("task_cancel") && !cli.contains("task_id:"), "{cli}");
-
-            let mcp = held_task_actions(Channel::Mcp, "T-7", "w1", cov).expect("retryable MCP actions");
-            assert!(mcp.contains("`say` with `to: \"w1\"`, `task_id: \"T-7\"`"), "{mcp}");
-            assert!(mcp.contains("`task_assign`"), "{mcp}");
-            assert!(mcp.contains("`task_cancel`"), "{mcp}");
-            assert!(!mcp.contains("cf4"), "MCP actions must never contain cf4 syntax: {mcp}");
-        }
-
-        // MoveNotCommitted: Reassign & Cancel ONLY, NO retry call.
-        {
-            let cov = Coverage::Held { why: HeldWhy::MoveNotCommitted { to: "w1-b".to_owned() } };
-            let cli = held_task_actions(Channel::Cli, "T-7", "w1", &cov).expect("interrupted CLI actions");
-            assert!(!cli.contains("say "), "must not offer retry call: {cli}");
-            assert!(cli.contains("cf4 task assign T-7 <name>") && cli.contains("cf4 task cancel T-7"), "{cli}");
-            assert!(!cli.contains("task_assign") && !cli.contains("task_cancel"), "{cli}");
-
-            let mcp = held_task_actions(Channel::Mcp, "T-7", "w1", &cov).expect("interrupted MCP actions");
-            assert!(!mcp.contains("`say`"), "must not offer retry call: {mcp}");
-            assert!(mcp.contains("`task_assign`") && mcp.contains("`task_cancel`"), "{mcp}");
-            assert!(!mcp.contains("cf4"), "{mcp}");
-        }
-
-        // Blocked: "Only the user can stop w1." — NO call at all (`T-1393 §4.3`).
-        {
-            let cov = Coverage::Blocked { to: "w1-b".to_owned() };
-            for channel in [Channel::Cli, Channel::Mcp] {
-                let text = held_task_actions(channel, "T-7", "w1", &cov).expect("blocked text");
-                assert_eq!(text, "Only the user can stop w1.");
-            }
-        }
-
-        // Moving / Moved / Swapped: no coordinator action suffix.
-        for cov in [
-            Coverage::Moving { to: "w1-b".to_owned() },
-            Coverage::Moved { to: "w1-b".to_owned(), by: None },
-            Coverage::Swapped { runs_on: "other".to_owned() },
-        ] {
-            assert_eq!(held_task_actions(Channel::Cli, "T-7", "w1", &cov), None);
-            assert_eq!(held_task_actions(Channel::Mcp, "T-7", "w1", &cov), None);
-        }
-
-        // BackupHeld clause never exposes Model vs Errors distinction.
-        for hold in [BackupHold::Model, BackupHold::Errors, BackupHold::Other] {
-            assert_eq!(held_backup_clause(&HeldWhy::BackupHeld { hold }), "its backup cannot take it now");
-        }
     }
 
     /// `m-5019`: Architect / Advisor brief (`roles/architect.md`, rendered CLI/MCP briefs,

@@ -119,49 +119,14 @@
 .quota-retry { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin: 0 0 10px; }
 .quota-retry [role="alert"] { color: var(--amber); overflow-wrap: anywhere; }
 /* The Board and Project Settings share one list of limits. */
-.board-cooldowns {
-  container-type: inline-size;
-  margin: 0;
-  padding: 0 12px;
-  list-style: none;
-  border: 1px solid var(--line-soft);
-  border-radius: 8px;
-  background: var(--deep);
-  font: 12px/1.45 var(--ui);
-  font-variant-numeric: tabular-nums;
-  overflow-wrap: anywhere;
-}
-.board-cooldowns[data-hold="true"] { border-color: rgba(252, 211, 77, .25); }
-.board-cooldowns li {
-  display: grid;
-  grid-template-columns: minmax(0, .8fr) minmax(0, 1.7fr) minmax(0, 1.2fr) minmax(0, 1.2fr);
-  gap: 2px 14px;
-  padding: 8px 0;
-}
-.board-cooldowns li + li { border-top: 1px solid var(--line-soft); }
-.cooldown-member { display: flex; flex-wrap: wrap; align-content: start; gap: 0 12px; font: 600 11px/1.55 var(--mono); }
-.cooldown-tasks { font-weight: 400; color: var(--muted); }
-/* Its lines take the row's own columns: the facts, what the host did, what the slot does next. */
-.strip-limit { display: contents; }
-/* Each kind of line keeps its own column, so the rows read down as well as across. */
-.board-cooldowns .limit-line { grid-column: 2; }
-.board-cooldowns .limit-coverage { grid-column: 3; }
-.board-cooldowns .limit-next { grid-column: 4; }
-.board-cooldowns .limit-line, .board-cooldowns .limit-next { color: var(--muted); }
-.board-cooldowns .limit-heading { color: var(--text); font-weight: 600; }
-.board-cooldowns .limit-coverage { color: var(--text); }
-.board-cooldowns [data-tone="hold"] :is(.limit-heading, .limit-coverage) { color: var(--amber); font-weight: 600; }
-@container (max-width: 860px) {
-  .board-cooldowns li { grid-template-columns: minmax(0, .8fr) minmax(0, 2fr); }
-  /* The member on the left, its lines stacked on the right. */
-  .board-cooldowns .cooldown-member { grid-row: 1 / span 3; }
-  .board-cooldowns :is(.limit-line, .limit-coverage, .limit-next) { grid-column: 2; }
-}
-@container (max-width: 500px) {
-  .board-cooldowns li { grid-template-columns: minmax(0, 1fr); }
-  .board-cooldowns .cooldown-member { grid-row: auto; }
-  .board-cooldowns :is(.limit-line, .limit-coverage, .limit-next) { grid-column: 1; }
-}
+.blocked-filter, .row-status[data-state="cooldown"] { color: var(--amber); }
+.blocked-filter[aria-pressed="true"] { border-color: var(--amber); background: rgba(252, 211, 77, .1); }
+.recovery-actions, .recovery-detail { display: flex; flex-wrap: wrap; align-items: center; gap: 5px; }
+.recovery-actions { margin-top: 6px; font-size: 11px; font-weight: 400; overflow-wrap: anywhere; }
+.recovery-actions .quiet-button { max-width: 100%; padding: 3px 7px; white-space: normal; }
+.recovery-actions [role="alert"] { color: var(--danger); }
+.recovery-detail { width: 100%; padding: 6px 0; border-top: 1px solid var(--line-soft); }
+.recovery-detail label, .recovery-detail input { width: 100%; min-width: 0; }
 
 /* The kanban: a row per member, a column per state. A board too narrow for its columns
    scrolls sideways rather than crush them: the staff column, and each state's room for a
@@ -302,16 +267,12 @@
 .row-name { min-width: 0; font: 600 12px/1.35 var(--mono); letter-spacing: 0; overflow-wrap: anywhere; }
 tr[data-role="chief"] .row-name { font: 700 11px/1.35 var(--mono); letter-spacing: .16em; text-transform: uppercase; }
 tr[data-role="lead"] .row-name { color: #34d399; }
-tr[data-backup="true"] > th.row-head {
-  padding-left: 18px;
-  box-shadow: inset 3px 0 0 color-mix(in srgb, var(--group-accent, var(--line)) 45%, transparent);
-}
 tr.chief-lane { background: linear-gradient(90deg, rgba(124, 58, 237, .07), transparent 45%); }
 /* A role and tier's shared line, above the members that share it: no member's row, so it has no
    lamp and no zebra shade. A tint and an icon in its band's accent set it apart. */
 tr.shared-queue { background: color-mix(in srgb, var(--group-accent, var(--violet)) 6%, transparent); }
 tr.shared-queue .row-title .icon { width: 14px; height: 14px; margin-top: 1px; color: var(--group-accent, var(--muted)); }
-/* Under the name: tier and role (or backup of @name), then harness & model, all in one plain muted line. */
+/* Under the name: tier and role, then harness & model, all in one plain muted line. */
 .row-meta { display: block; margin-top: 5px; font: 11px/1.45 var(--mono); color: var(--muted); overflow-wrap: anywhere; }
 /* A member changed while its terminal runs: what that terminal runs, over what it reports. */
 .row-runs { display: block; margin-top: 4px; font: 11px/1.45 var(--mono); color: var(--sky); overflow-wrap: anywhere; }
@@ -335,8 +296,6 @@ tr.shared-queue .row-title .icon { width: 14px; height: 14px; margin-top: 1px; c
   overflow-wrap: anywhere;
 }
 .terminal-limit { flex: 1 0 100%; margin-top: 0; font: inherit; font-variant-numeric: tabular-nums; }
-:is(.row-limit, .terminal-limit) .limit-heading { color: var(--text); font-weight: 600; }
-:is(.row-limit, .terminal-limit) .limit-coverage { color: var(--text); }
 :is(.row-limit, .terminal-limit)[data-tone="hold"] :is(.limit-heading, .limit-coverage) { color: var(--amber); font-weight: 600; }
 .row-note {
   display: inline-flex;
@@ -675,7 +634,6 @@ button[data-retry] { max-width: 100%; white-space: normal; overflow-wrap: anywhe
     gap: 4px;
   }
   .kanban tbody th.row-head .row-tools { margin-top: 5px; gap: 6px; }
-  .kanban tbody tr[data-backup="true"] > th.row-head { padding-left: 18px; }
   .row-meta { margin-top: 3px; font-size: 10.5px; line-height: 1.35; }
   .row-status { margin-top: 3px; font-size: 10.5px; }
   .row-limit { margin-top: 3px; font-size: 10.5px; line-height: 1.35; }

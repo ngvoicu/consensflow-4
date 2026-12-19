@@ -47,7 +47,7 @@ const member = (name: string, role: MemberView["role"]): MemberView => ({
   name,
   role,
   tier: role === "worker" ? "standard" : null,
-  backupOf: null,
+  availability: { state: "available" as const },
   harness: "pi",
   model: null,
   effort: null,

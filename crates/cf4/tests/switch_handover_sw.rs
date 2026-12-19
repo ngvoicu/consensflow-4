@@ -187,7 +187,7 @@ fn sw_a7_1_silent_outgoing_model_defers_with_waiting_reason_then_promotes_with_s
     assert!(!member.at_rest, "{member:?}");
     let pending = member.pending_switch.as_ref().expect("pending_switch populated");
     assert_eq!(pending.to, "other (m-2)");
-    assert!(!pending.skip_history && !pending.swap);
+    assert!(!pending.skip_history);
     let waiting_reason = pending.waiting_on.as_deref().expect("waiting_on populated");
     assert!(!waiting_reason.is_empty(), "{pending:?}");
 
@@ -258,7 +258,7 @@ fn sw_a7_1_silent_outgoing_model_defers_with_waiting_reason_then_promotes_with_s
 
 /// SW-A7 #2 (offline fixture/host proof): out-of-quota outgoing model cannot be asked for a
 /// summary -> switched cleanly with zero calls to the outgoing model; handover is built purely
-/// from persisted ledger/transcript state and clears the limit.
+/// from persisted state and retains the block until the incoming run succeeds.
 #[test]
 fn sw_a7_2_out_of_quota_outgoing_model_switches_without_outgoing_call_using_persisted_state() {
     let scene = Scene::bare_saying();
@@ -285,7 +285,9 @@ fn sw_a7_2_out_of_quota_outgoing_model_switches_without_outgoing_call_using_pers
     scene.cf4(&["say", "chief", "Build the billing webhook."]);
     wait(20, "chief quota refusal to be recorded", || {
         let chief = member_shown(&scene, "chief");
-        chief.limit.is_some() && chief.status.as_ref().is_some_and(|s| s.state == ProgramState::Error)
+        matches!(chief.availability, cf_proto::Availability::Blocked { actions, .. } if actions.contains(&cf_proto::BlockAction::Switch))
+            && chief.limit.is_some()
+            && !chief.running
     });
     assert_eq!(std::fs::read_to_string(format!("{steps}.turn")).unwrap().trim(), "1");
     let lines_before = std::fs::read_to_string(format!("{steps}.lines")).unwrap().lines().count();
@@ -296,10 +298,28 @@ fn sw_a7_2_out_of_quota_outgoing_model_switches_without_outgoing_call_using_pers
     let BoardReply::MemberSwitched { member, start, .. } = parse_reply(&reply_json) else {
         panic!("expected MemberSwitched: {reply_json}");
     };
-    assert_eq!(start, Some(SwitchStart::HandoverQueued));
+    assert!(matches!(start, Some(SwitchStart::NotStarted { ref why }) if why.contains("blocked")), "{start:?}");
     assert_eq!(member.harness, "other");
-    assert!(member.limit.is_none() && member.cooldown_reason.is_none(), "switch clears quota limit: {member:?}");
+    // A Switch keeps the incident until a run on what it runs now succeeds (`QM-09`): the reply
+    // never says it recovered.
+    assert!(
+        matches!(member.availability, cf_proto::Availability::Blocked { .. }),
+        "switch keeps the block: {member:?}"
+    );
 
+    let cf_proto::Availability::Blocked { key, actions, .. } = member.availability else { unreachable!() };
+    assert!(actions.contains(&cf_proto::BlockAction::TryAgain));
+    assert!(!member.running);
+    assert_eq!(std::fs::read_to_string(format!("{steps}.turn")).unwrap().trim(), "1");
+    scene.cf4(&[
+        "team",
+        "retry",
+        "chief",
+        "--incident",
+        &key.incident.to_string(),
+        "--version",
+        &key.version.to_string(),
+    ]);
     wait(30, "incoming harness to read handover", || !scene.out("handover.txt").is_empty());
     assert!(!scene.out.join("outgoing-called-again").exists(), "outgoing model must never be called for a summary");
     let handover = scene.out("handover.txt");
@@ -356,7 +376,7 @@ fn sw_a7_3_already_gone_outgoing_terminal_switches_cleanly_without_stranding() {
     let _ = Program::new("kill").args(["-TERM", &pid]).output();
     wait(20, "outgoing terminal to be gone", || {
         let chief = member_shown(&scene, "chief");
-        !chief.running && !chief.stopped
+        !chief.running && !chief.stopped && chief.at_rest
     });
 
     // Switch without `--now`: must commit immediately (never deferred/stranded) and deliver handover.
@@ -424,7 +444,15 @@ fn sw_a7_4_cross_harness_chief_switch_preserves_history_substantive_request_spec
 
     // Add a worker that finishes T-1 so T-1 sits `Done`, awaiting Chief's decision (open board item).
     scene.member("w1", "worker", &["cf4 inbox > /dev/null && cf4 task finish Implemented refresh endpoint"]);
-    scene.cf4_as_chief(&["task", "new", "Implement refresh endpoint", "--brief", "Add sliding refresh.", "--to", "w1"]);
+    scene.cf4_as_chief(&[
+        "task",
+        "new",
+        "Implement refresh endpoint",
+        "--brief",
+        "Add sliding refresh.",
+        "--tier",
+        "standard",
+    ]);
     scene.wait_task("T-1", TaskState::Done);
     wait(20, "chief turn 1 done (w1 result read)", || {
         std::fs::read_to_string(format!("{chief_steps}.turn")).is_ok_and(|t| t.trim() == "1")
@@ -731,15 +759,17 @@ fn sw_a7_8_scoped_access_counsel_and_lead_handovers_never_leak_private_material(
     scene.cf4(&["team", "stop", "w1"]);
     scene.cf4(&["team", "stop", "w2"]);
 
-    // Chief's own delegated task.
-    scene.cf4_as_chief(&["task", "new", "Chief Secret Task", "--brief", "Chief private task.", "--to", "w1"]);
+    // Chief's own delegated task, by role and tier (only the person names a member): in line
+    // while both workers are stopped.
+    scene.cf4_as_chief(&["task", "new", "Chief Secret Task", "--brief", "Chief private task.", "--tier", "standard"]);
 
     // Two Leads, each with their own feature and subtask.
-    let lead1_steps = write_steps(
-        &scene,
-        "lead1",
-        &["cf4 inbox > /dev/null", "cf4 inbox > /dev/null", &format!("cf4 inbox > {}", scene.o("lead1-handover.txt"))],
+    // A finish reminder may precede the switch. Capture the first inbox only on the replacement.
+    let lead_read = format!(
+        "if [ \"$STANDIN_HARNESS\" = other ] && [ ! -s {0} ]; then cf4 inbox > {0}; else cf4 inbox > /dev/null; fi",
+        scene.o("lead1-handover.txt")
     );
+    let lead1_steps = write_steps(&scene, "lead1", &[lead_read.as_str(); 6]);
     scene.cf4(&[
         "team",
         "add",
@@ -768,8 +798,9 @@ fn sw_a7_8_scoped_access_counsel_and_lead_handovers_never_leak_private_material(
         &lead2_steps,
     ]);
 
-    scene.cf4_as_chief(&["task", "new", "Lead1 Feature Secret", "--brief", "Lead1 work.", "--to", "lead1"]);
-    scene.cf4_as_chief(&["task", "new", "Lead2 Private Feature Secret", "--brief", "Lead2 work.", "--to", "lead2"]);
+    scene.cf4_as_chief(&["task", "new", "Lead1 Feature Secret", "--brief", "Lead1 work.", "--role", "lead"]);
+    // lead1 holds its feature: the next by role goes to lead2, the first lead free in stable order.
+    scene.cf4_as_chief(&["task", "new", "Lead2 Private Feature Secret", "--brief", "Lead2 work.", "--role", "lead"]);
     scene.wait_task("T-2", TaskState::Working);
     scene.wait_task("T-3", TaskState::Working);
     scene.cf4_as_chief(&["say", "lead1", "LEAD1_OWN_MESSAGE"]);
@@ -781,10 +812,10 @@ fn sw_a7_8_scoped_access_counsel_and_lead_handovers_never_leak_private_material(
             && member_shown(&scene, "lead2").status.is_some_and(|s| s.state == ProgramState::Done)
     });
     let (ok, _, err) =
-        scene.cf4_as_raw("lead1", &["task", "new", "Lead1 Subtask Secret", "--brief", "L1.", "--to", "w1"]);
+        scene.cf4_as_raw("lead1", &["task", "new", "Lead1 Subtask Secret", "--brief", "L1.", "--tier", "standard"]);
     assert!(ok, "lead1 subtask failed: {err}");
-    let (ok, _, err) =
-        scene.cf4_as_raw("lead2", &["task", "new", "Lead2 Private Subtask Secret", "--brief", "L2.", "--to", "w2"]);
+    let (ok, _, err) = scene
+        .cf4_as_raw("lead2", &["task", "new", "Lead2 Private Subtask Secret", "--brief", "L2.", "--tier", "standard"]);
     assert!(ok, "lead2 subtask failed: {err}");
 
     // Two Counsels, each with private notes, terminal transcripts, and withheld drafts.

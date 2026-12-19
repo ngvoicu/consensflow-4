@@ -91,7 +91,7 @@ const member = (name: string, over: Partial<MemberView> = {}): MemberView => ({
   switchingTo: null,
   atRest: false,
   note: null,
-  backupOf: null,
+  availability: { state: "available" as const },
   tier: "standard",
   terminals: [],
   ...over,
@@ -905,7 +905,7 @@ describe("board link displays", () => {
   });
 
   it("board link lost on the actual Board rail shares the expand button with an independent limit count and clears on Ready", async () => {
-    const other = member("w2", { off: "ready", cooldownReason: "Fable limit reached" });
+    const other = member("w2", { off: "ready", limit: { kind: "rate", heading: "Rate limited" } });
     let view = board([ready], tasks);
     const connected: LinkState = { kind: "connected", hostVersion: "test", since: 1 };
     const events = new Set<(event: HostEvent) => void>();
@@ -939,16 +939,16 @@ describe("board link displays", () => {
     expect(labels(rail)).toEqual([warning]);
     expect(labels(page.querySelector(card))).toEqual([warning]);
     // The link's words and the count of limits are separate: each member's limit is in the button's name and tip.
-    expect(text(rail)).toContain("· 1 limit: @w2: On hold");
+    expect(text(rail)).toContain("· 1 limit: @w2: Rate limited");
     expect([...rail.querySelectorAll(".board-rail-report[data-tone]")].map((one) => [one.getAttribute("data-tone"), one.getAttribute("title")])).toEqual([
-      ["neutral", "@w2: On hold"],
+      ["neutral", "@w2: Rate limited"],
     ]);
     expect(text(rail)).not.toMatch(/Reported|cooldown/i);
     expect(rail.querySelector("button, a, [tabindex]")).toBeNull();
     await update(ready, other);
     expect(labels(rail)).toEqual([]);
     expect(labels(page.querySelector(card))).toEqual([]);
-    expect(text(rail)).toContain("· 1 limit: @w2: On hold");
+    expect(text(rail)).toContain("· 1 limit: @w2: Rate limited");
     act(() => rail.click());
     expect(page.querySelector(".board-col .col-rail-label")).toBeNull();
     expect(labels(page.querySelector(row))).toEqual([]);
@@ -1515,22 +1515,22 @@ describe("board link displays", () => {
     // The board's own pause, as a host of today sends it, with no end set: shown on the row, the list and the card.
     const who = member("w1", {
       running: true, paneId: second.paneId, status: second.status, terminals: [second],
-      limit: { kind: "model", heading: "Model unavailable", next: { kind: "notRunning" } },
+      availability: { state: "resting", kind: "model", untilMs: Date.now() + 60_000 },
     });
     const page = live(screen({ ...who, boardLinks: [guard] }));
     const sibling = page.querySelector(card)!;
-    const everywhere = () => [`${row} .row-limit`, ".board-cooldowns .limit-line", `${card} .terminal-limit`].map((one) => text(page.querySelector(one)));
+    const status = () => text(page.querySelector(row + " .row-status"));
     const tools = () => [...sibling.querySelectorAll(".terminal-tools button")].map(text);
-    expect(everywhere()).toEqual(["Model unavailable", "Model unavailable", "Model unavailable"]);
+    expect(status()).toContain("Model unavailable");
     expect(text(page)).not.toMatch(/Reported|cooldown|Cooling down/i);
     expect(labels(sibling)).toEqual([]);
-    expect(text(sibling.querySelector(".terminal-status"))).toBe("Idle");
+    expect(text(sibling.querySelector(".terminal-status"))).toContain("Model unavailable");
     expect(tools()).toContain("Stop");
     // No start of any kind while a stop is unconfirmed or a restart is under way: not on the row, not on the card.
     expect(tools().some((one) => /^Try /.test(one))).toBe(false);
     expect(page.querySelector(".row-tools .quiet-button")).toBeNull();
     await act(async () => root?.render(screen(who)));
-    expect(everywhere()).toEqual(["Model unavailable", "Model unavailable", "Model unavailable"]);
+    expect(status()).toContain("Model unavailable");
     expect(text(page.querySelector(".row-tools .quiet-button"))).toBe("Try @w1 again now");
     expect(page.querySelector(".row-tools .quiet-button")?.getAttribute("aria-label")).toBe("Try @w1 again now: ends its board pause");
     expect(tools()).toContain("Try @w1 again now");
@@ -1539,82 +1539,15 @@ describe("board link displays", () => {
     expect(attached).toEqual(["pane-2"]);
   });
 
-  it("keeps a task's limit on that task's own card, and a waiting move on the terminal that waits (QM-A34, QM-A19)", async () => {
-    // A live rate error on T-1; T-2 is to move to the backup once its turn ends.
+  it("keeps a quota block off the other task's live terminal and authorizes no ordinary Start", () => {
     const who: MemberView = {
-      ...w1, terminals: [first, { ...second, movingTo: "w1-b" }],
-      limit: { kind: "rate", heading: "Rate limited by provider", task: "T-1", next: { kind: "afterTask", task: "T-1", on: "w1" } },
+      ...w1, terminals: [first, second],
+      availability: { state: "blocked", kind: "usage", task: "T-1", key: { incident: 3, version: 1 }, sinceMs: 1 },
     };
     const page = live(screen(who));
-    const own = page.querySelector(".terminal-card[data-task='T-1']")!;
-    const sibling = page.querySelector(card)!;
-    const retry = (within: Element) => [...within.querySelectorAll("button")].filter((one) => text(one) === "Try @w1 again now").map((one) => one.getAttribute("aria-label"));
-    // The card of the task says it, with no reset, hold or coverage; its sibling's card says nothing of it.
-    expect(text(own.querySelector(".terminal-limit"))).toBe("Rate limited by provider on T-1");
-    expect(own.querySelector(".terminal-limit")?.getAttribute("data-tone")).toBe("neutral");
-    expect(retry(own)).toEqual(["Try @w1 again now: resumes T-1"]);
-    expect(sibling.querySelector(".terminal-limit, [data-limit]")).toBeNull();
-    expect(retry(sibling)).toEqual([]);
-    // The move is the waiting terminal's own, on its card and on its line of the row.
-    expect(text(sibling.querySelector("[data-moving]"))).toBe("T-2 moves to @w1-b after this turn");
-    expect(own.querySelector("[data-moving]")).toBeNull();
-    expect([...page.querySelectorAll(`${row} [data-moving]`)].map(text)).toEqual(["T-2 moves to @w1-b after this turn"]);
-    expect(text(page.querySelector(`${row} .row-limit`))).toBe("Rate limited by provider on T-1 Takes new tasks once @w1 finishes T-1");
-    expect(retry(page.querySelector(row)!)).toEqual(["Try @w1 again now: resumes T-1"]);
-    expect(text(page)).not.toMatch(/limit reached|refused|on hold|Board pause|reset/i);
-    await act(async () => press(page, "Try @w1 again now: resumes T-1"));
-    expect(starts).toEqual(["w1"]);
-    expect(stops).toEqual([]);
-  });
-
-  it("names a refused Chief seat's retry by its seat on its own running card, expanded and folded", async () => {
-    const refused: MemberView = {
-      ...chief,
-      limit: { kind: "usage", heading: "Usage limit reached", atMs: new Date(2027, 0, 13, 14, 2).getTime(), coverage: { state: "held", why: { reason: "noBackup" } }, next: { kind: "notRunning" } },
-    };
-    const page = live(screen(refused));
-    const own = page.querySelector(".terminal-card[data-role='chief']")!;
-    expect(own.querySelector(".terminal-limit")?.getAttribute("data-tone")).toBe("hold");
-    expect(text(own.querySelector(".terminal-limit .limit-coverage"))).toBe("Its work on hold · no backup");
-    expect(text(own.querySelector(".terminal-limit .limit-line"))).toMatch(/^Usage limit reached · refused .*14:02 · provider gave no reset time$/);
-    const again = [...own.querySelectorAll<HTMLButtonElement>(".terminal-tools button")].find((one) => text(one) === "Try @chief again now")!;
-    expect(again.getAttribute("aria-label")).toBe("Try @chief again now");
-    expect([...own.querySelectorAll(".terminal-tools button")].map(text)).toEqual(["Switch", "History", "Try @chief again now"]);
-    // Its Board row says the same and holds no control: the seat's retry is on its card and in Settings.
-    expect(text(page.querySelector("tr.chief-lane .limit-coverage"))).toBe("Its work on hold · no backup");
-    expect(page.querySelector("tr.chief-lane button[aria-label^='Try ']")).toBeNull();
-    await act(async () => again.click());
-    expect(starts).toEqual(["chief"]);
-    // Folded to its head, the card keeps the one fact that needs the person.
-    await act(async () => root?.render(screen(refused, true)));
-    const folded = page.querySelector(".terminal-card[data-role='chief'] .terminal-head > .terminal-note")!;
-    expect(text(folded)).toBe("Its work on hold · no backup");
-    expect(folded.getAttribute("title")).toMatch(/^Usage limit reached · refused .*14:02 · provider gave no reset time \/ Its work on hold · no backup$/);
-  });
-
-  it("shows a running Lead's swapped seat on its card and its row, expanded and folded, with no Try again", async () => {
-    const swapped: MemberView = {
-      ...lead1,
-      limit: { kind: "usage", heading: "Usage limit reached", atMs: new Date(2027, 0, 13, 14, 2).getTime(), coverage: { state: "swapped", runsOn: "lead1-b" }, next: { kind: "notRunning" } },
-    };
-    const fact = "Seat now runs its backup's model; the refused runs are on @lead1-b";
-    const page = live(screen(swapped));
-    const own = page.querySelector(".terminal-card[data-role='lead']")!;
-    // The swap is done and its terminal runs: the fact is shown, neutral, and there is nothing to try.
-    expect(own.querySelector(".terminal-limit")?.getAttribute("data-tone")).toBe("neutral");
-    expect(text(own.querySelector(".terminal-limit .limit-coverage"))).toBe(fact);
-    const tools = () => [...own.querySelectorAll<HTMLButtonElement>(".terminal-tools button")].map(text);
-    expect(tools()).toContain("Stop");
-    expect(tools().some((one) => /^Try /.test(one))).toBe(false);
-    expect(page.querySelector("button[aria-label^='Try ']")).toBeNull();
-    expect(text(page.querySelector("tr[data-member='lead1'] .limit-coverage"))).toBe(fact);
-    expect(starts).toEqual([]);
-    // Folded to its head it is a plain note, not one that needs the person.
-    await act(async () => root?.render(screen(swapped, true)));
-    const folded = page.querySelector(".terminal-card[data-role='lead'] .terminal-head > [data-limit]")!;
-    expect(text(folded)).toBe(fact);
-    expect(folded.className).toBe("terminal-meta");
-    expect(page.querySelector("button[aria-label^='Try ']")).toBeNull();
+    expect(text(page.querySelector(row + " .row-status"))).toContain("Blocked");
+    expect(text(page.querySelector(card + " .terminal-status"))).toBe("Idle");
+    expect(page.querySelector("button[data-retry]")).toBeNull();
   });
 
   it("keeps the confirmation requirement above Start on every card when another board link is held", async () => {
@@ -1942,16 +1875,10 @@ describe("names and words that agree", () => {
   it("shows in a terminal card's head the words its Try again's name begins with, beside Stop and on a kept pane", () => {
     const rate = member("w4", {
       paneId: "pane-4", running: true, status: { state: "error", msg: "rate limit" },
-      limit: { kind: "rate", heading: "Rate limited by provider", task: "T-12", next: { kind: "afterTask", task: "T-12", on: "w4" } },
-    });
-    // Its pane ended and is kept on screen: the head's one start is its retry, by its task.
-    const kept = member("w3", {
-      paneId: "pane-3", running: false, off: "ended",
-      limit: { kind: "usage", heading: "Usage limit reached", atMs: 1_800_000_000_000, task: "T-9", coverage: { state: "held", why: { reason: "noBackup" } }, next: { kind: "afterHeld", task: "T-9" } },
+      limit: { kind: "rate", heading: "Rate limited by provider", task: "T-12" },
     });
     const cases: Array<[MemberView, string, string, string[]]> = [
       [rate, "Try @w4 again now", "Try @w4 again now: resumes T-12", ["History", "Try @w4 again now", "Stop"]],
-      [kept, "Try @w3 again now", "Try @w3 again now: resumes T-9", ["History", "Try @w3 again now"]],
     ];
     for (const [who, shown, name, tools] of cases) {
       const page = drawn(<TerminalCard bridge={bridge} project="p" member={who} since={1} lit={false} onKeys={nothing} onChanged={nothing} />);
@@ -2010,7 +1937,7 @@ describe("Switch handover, inline Switch now, and Off::Starting (SW-02, SW-04)",
       model: "anthropic/fable",
       modelName: "anthropic/fable",
       switchingTo: "pi (openai/luna)",
-      pendingSwitch: { to: "pi (openai/luna)", skipHistory: false, swap: false, waitingOn: "working" },
+      pendingSwitch: { to: "pi (openai/luna)", skipHistory: false, waitingOn: "working" },
     };
     const page = live(<TerminalCard bridge={host} project="p" member={waitingChief} since={1} lit={false} onKeys={nothing} onChanged={() => (changed += 1)} />);
     await settled();
@@ -2088,17 +2015,6 @@ describe("Switch handover, inline Switch now, and Off::Starting (SW-02, SW-04)",
     }
   });
 
-  it("hides inline Switch now… for a Lead's backup swap pending switch (swap: true)", () => {
-    const swappedLead: MemberView = {
-      ...lead1,
-      switchingTo: "codex (gpt-5.6)",
-      pendingSwitch: { to: "codex (gpt-5.6)", skipHistory: false, swap: true, waitingOn: "working" },
-    };
-    const page = drawn(<TerminalCard bridge={bridge} project="p" member={swappedLead} since={1} lit={false} onKeys={nothing} onChanged={nothing} />);
-    expect(text(page.querySelector(".terminal-switch-wait-text"))).toBe("Switching to codex (gpt-5.6) after this turn — working");
-    expect([...page.querySelectorAll("button")].map(text)).not.toContain("Switch now…");
-  });
-
   it("surfaces SwitchStart outcomes from SwitchDialog inside TerminalCard without claiming ready early", async () => {
     let nextStart: { kind: "deferred" } | { kind: "handoverQueued" } | { kind: "spawned" } | { kind: "notStarted"; why: string } | { kind: "startFailed"; why: string } = { kind: "handoverQueued" };
     const host: Bridge = {
@@ -2129,7 +2045,7 @@ describe("Switch handover, inline Switch now, and Off::Starting (SW-02, SW-04)",
                   model: "anthropic/fable",
                   modelName: "anthropic/fable",
                   ...(nextStart.kind === "deferred"
-                    ? { switchingTo: "pi (anthropic/fable)", pendingSwitch: { to: "pi (anthropic/fable)", skipHistory: false, swap: false, waitingOn: "working" } }
+                    ? { switchingTo: "pi (anthropic/fable)", pendingSwitch: { to: "pi (anthropic/fable)", skipHistory: false, waitingOn: "working" } }
                     : {}),
                 },
                 start: nextStart,

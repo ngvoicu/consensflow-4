@@ -124,7 +124,7 @@ describe("the New project form and hiring from a slot", () => {
     ]);
   });
 
-  it("supports up to 3 Counsels with model-wait gating and per-instance backups on 2× Leads", async () => {
+  it("supports up to 3 Counsels with model-wait gating and two independent Leads", async () => {
     const page = document.createElement("div");
     document.body.append(page);
     root = createRoot(page);
@@ -165,25 +165,22 @@ describe("the New project form and hiring from a slot", () => {
     set(field(page, "Harness for Counsel 1"), "pi");
     expect(startBtn.disabled).toBe(false);
 
-    // Hire 2× Leads in Team slots and attach a backup specifically to lead2.
     act(() => page.querySelector<HTMLButtonElement>("button[aria-label='Hire lead']")!.click());
     set(field(page, "Harness for lead 1"), "pi");
     const countBtns = page.querySelectorAll<HTMLButtonElement>('[aria-label="Instances for lead 1"] .slot-count-btn');
     act(() => countBtns[1]!.click());
-    act(() => page.querySelector<HTMLButtonElement>("button[aria-label='Add a backup for lead2']")!.click());
-    set(field(page, "Harness for the backup of lead2"), "pi");
+    expect(page.textContent).not.toMatch(/backup/i);
 
     press(page, "Start project");
     await act(async () => undefined);
     const started = calls.find((call) => call.call === "projectStart");
-    expect(started && started.call === "projectStart" ? started.members.map((m) => [m.name, m.role, m.tier, m.backupOf]) : null).toEqual([
-      ["chief", "chief", null, null],
-      ["counsel", "counsel", null, null],
-      ["counsel2", "counsel", null, null],
-      ["counsel3", "counsel", null, null],
-      ["lead1", "lead", null, null],
-      ["lead2", "lead", null, null],
-      ["lead2-backup", "lead", null, "lead2"],
+    expect(started && started.call === "projectStart" ? started.members.map((m) => [m.name, m.role, m.tier]) : null).toEqual([
+      ["chief", "chief", null],
+      ["counsel", "counsel", null],
+      ["counsel2", "counsel", null],
+      ["counsel3", "counsel", null],
+      ["lead1", "lead", null],
+      ["lead2", "lead", null],
     ]);
   });
 });
@@ -211,82 +208,42 @@ async function startedTeam(page: HTMLElement) {
   press(page, "Start project");
   await act(async () => undefined);
   const started = calls.find((call) => call.call === "projectStart");
-  return started && started.call === "projectStart" ? started.members.map((m) => [m.name, m.backupOf]) : null;
+  if (!started || started.call !== "projectStart") throw new Error("project did not start");
+  for (const spec of started.members) expect(spec).not.toHaveProperty("backupOf");
+  return started.members.map((m) => m.name);
 }
 
-describe("a group of instances and its backups (R2, R3)", () => {
-  it("removing the middle @lead2 of three takes it and its backup; @lead3 moves up with its own", async () => {
+describe("independent groups of members", () => {
+  it("removes one instance and keeps the remaining Leads configured", async () => {
     const page = await opened();
     byLabel(page, "Hire lead");
     set(field(page, "Harness for lead 1"), "pi");
     instances(page, "lead 1", 3);
-    byLabel(page, "Add a backup for lead1");
-    set(field(page, "Name of the backup of lead1"), "spare");
-    set(field(page, "Harness for the backup of lead1"), "pi");
-    byLabel(page, "Add a backup for lead2");
-    set(field(page, "Harness for the backup of lead2"), "pi");
-    byLabel(page, "Add a backup for lead3");
-    // Unedited, a backup's name is its instance's, worked out when shown.
-    expect((field(page, "Name of the backup of lead3") as HTMLInputElement).value).toBe("");
-    expect((field(page, "Name of the backup of lead3") as HTMLInputElement).placeholder).toBe("lead3-backup");
-    set(field(page, "Harness for the backup of lead3"), "pi");
-
     byLabel(page, "Remove lead2");
     expect([...page.querySelectorAll(".slot-card .member-name")].map((one) => one.textContent)).toEqual(["@lead1", "@lead2"]);
-    // What was lead3's backup, with the harness picked for it, stays open and is now lead2's.
-    expect((field(page, "Harness for the backup of lead2") as HTMLSelectElement).value).toBe("pi");
-    expect(await startedTeam(page)).toEqual([
-      ["chief", null],
-      ["lead1", null],
-      ["lead2", null],
-      ["spare", "lead1"],
-      ["lead2-backup", "lead2"],
-    ]);
+    expect(await startedTeam(page)).toEqual(["chief", "lead1", "lead2"]);
   });
 
-  it("keeps each backup with its instance when the group is renamed", async () => {
+  it("regenerates unique member names when a group is renamed", async () => {
     const page = await opened();
     byLabel(page, "Hire lead");
     set(field(page, "Harness for lead 1"), "pi");
     instances(page, "lead 1", 2);
-    byLabel(page, "Add a backup for lead2");
-    set(field(page, "Harness for the backup of lead2"), "pi");
     byLabel(page, "Edit lead1");
     set(field(page, "Name of lead 1"), "boss1");
-    byLabel(page, "Change the backup of boss2");
-    expect(page.querySelector("[aria-label='Name of the backup of boss2']")).not.toBeNull();
-    expect(await startedTeam(page)).toEqual([
-      ["chief", null],
-      ["boss1", null],
-      ["boss2", null],
-      ["boss2-backup", "boss2"],
-    ]);
+    expect(await startedTeam(page)).toEqual(["chief", "boss1", "boss2"]);
   });
 
-  it("keeps each backup with its instance when an earlier group is counted again", async () => {
+  it("keeps the second group distinct when an earlier group grows", async () => {
     const page = await opened();
     byLabel(page, "Hire lead");
     set(field(page, "Harness for lead 1"), "pi");
     byLabel(page, "Hire another lead");
     set(field(page, "Harness for lead 2"), "pi");
     instances(page, "lead 2", 2);
-    // The second group is lead2, lead3; the backup is its second's.
-    byLabel(page, "Add a backup for lead3");
-    set(field(page, "Harness for the backup of lead3"), "pi");
     byLabel(page, "Edit lead1");
     instances(page, "lead 1", 3);
-    // The first group takes lead1..lead3; the second moves on to lead4, lead5, its backup with it.
-    byLabel(page, "Change the backup of lead5");
-    expect(page.querySelector("[aria-label='Name of the backup of lead5']")).not.toBeNull();
-    expect(await startedTeam(page)).toEqual([
-      ["chief", null],
-      ["lead1", null],
-      ["lead2", null],
-      ["lead3", null],
-      ["lead4", null],
-      ["lead5", null],
-      ["lead5-backup", "lead5"],
-    ]);
+    expect(await startedTeam(page)).toEqual(["chief", "lead1", "lead2", "lead3", "lead4", "lead5"]);
   });
 
   it("numbers each group among its own kind, not across kinds", async () => {
@@ -320,18 +277,10 @@ describe("a group of instances and its backups (R2, R3)", () => {
     expect(page.querySelectorAll(".slot-open-row").length).toBe(0);
     expect([...page.querySelectorAll(".slot-card .member-name")].map((one) => one.textContent)).toEqual(["@lead1", "@w1"]);
 
-    // Backup panel also opens exclusively and closes via × without deleting the backup.
-    byLabel(page, "Add a backup for w1");
-    set(field(page, "Harness for the backup of w1"), "pi");
-    expect(page.querySelectorAll(".slot-open-row").length).toBe(1);
-    byLabel(page, "Close backup panel for w1");
-    expect(page.querySelectorAll(".slot-open-row").length).toBe(0);
-    expect(await startedTeam(page)).toEqual([
-      ["chief", null],
-      ["lead1", null],
-      ["w1", null],
-      ["w1-backup", "w1"],
-    ]);
+    byLabel(page, "Edit w1");
+    expect(page.querySelectorAll(".slot-open-row")).toHaveLength(1);
+    byLabel(page, "Close critical worker panel");
+    expect(await startedTeam(page)).toEqual(["chief", "lead1", "w1"]);
   });
 });
 
@@ -430,7 +379,7 @@ describe("the New project form and each harness's models", () => {
 });
 
 describe("Project settings and a member's model", () => {
-  const member = (over: Partial<MemberView>): MemberView => ({ name: "w1", role: "worker", harness: "pi", model: null, effort: null, modelName: null, args: [], paneId: null, running: false, status: null, unread: 0, held: null, stopped: false, startedOn: null, restartsAtRest: false, switchingTo: null, atRest: false, note: null, backupOf: null, terminals: [], tier: "standard", ...over });
+  const member = (over: Partial<MemberView>): MemberView => ({ name: "w1", role: "worker", harness: "pi", model: null, effort: null, modelName: null, args: [], paneId: null, running: false, status: null, unread: 0, held: null, stopped: false, startedOn: null, restartsAtRest: false, switchingTo: null, atRest: false, note: null, availability: { state: "available" }, terminals: [], tier: "standard", ...over });
   const board = (members: MemberView[]): BoardView => ({ project: { slug: "p", name: "P", dir: "/work/p", description: null, paused: false }, members, tasks: [], unreadForYou: 0, change: 0 });
 
   it("keeps a member on the harness's own model as it is, and sends it so", async () => {

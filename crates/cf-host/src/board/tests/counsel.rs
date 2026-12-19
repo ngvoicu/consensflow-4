@@ -12,9 +12,9 @@ async fn board_view_for_counsel_hides_sibling_counsel_but_not_itself_or_chief() 
     let tmp = tempfile::tempdir().unwrap();
     let rt = make_runtime(tmp.path(), Arc::new(ManualClock::at(NOW)));
     let p = project_of(&rt, tmp.path(), "p");
-    let chief = member_on(&rt, &p, "chief", MemberRole::Chief, "mock", None, None);
-    let counsel1 = member_on(&rt, &p, "counsel1", MemberRole::Counsel, "mock", None, None);
-    let _counsel2 = member_on(&rt, &p, "counsel2", MemberRole::Counsel, "mock", None, None);
+    let chief = member_on(&rt, &p, "chief", MemberRole::Chief, "mock", None);
+    let counsel1 = member_on(&rt, &p, "counsel1", MemberRole::Counsel, "mock", None);
+    let _counsel2 = member_on(&rt, &p, "counsel2", MemberRole::Counsel, "mock", None);
 
     let for_c1 = names(&rt.view(&p, &Caller::Member(counsel1.clone())).unwrap());
     assert!(for_c1.contains(&"counsel1".to_owned()), "{for_c1:?}");
@@ -56,10 +56,10 @@ async fn screen_is_person_only_and_reads_ended_panes_unmasked() {
     let tmp = tempfile::tempdir().unwrap();
     let rt = make_runtime(tmp.path(), Arc::new(ManualClock::at(NOW)));
     let p = project_of(&rt, tmp.path(), "p");
-    let chief = member_on(&rt, &p, "chief", MemberRole::Chief, "mock", None, None);
-    let counsel1 = member_on(&rt, &p, "counsel1", MemberRole::Counsel, "mock", None, None);
-    let _counsel2 = member_on(&rt, &p, "counsel2", MemberRole::Counsel, "mock", None, None);
-    let w1 = member_on(&rt, &p, "w1", MemberRole::Worker, "mock", None, None);
+    let chief = member_on(&rt, &p, "chief", MemberRole::Chief, "mock", None);
+    let counsel1 = member_on(&rt, &p, "counsel1", MemberRole::Counsel, "mock", None);
+    let _counsel2 = member_on(&rt, &p, "counsel2", MemberRole::Counsel, "mock", None);
+    let w1 = member_on(&rt, &p, "w1", MemberRole::Worker, "mock", None);
     rt.board.ledger().run_grant_issue("rg-counsel1", counsel1.id, None, 1, NOW).unwrap();
     rt.board.ledger().run_grant_issue("rg-w1", w1.id, None, 1, NOW).unwrap();
 
@@ -110,7 +110,7 @@ async fn screen_skips_a_removed_worker_pane_only_when_no_task_is_named() {
     let tmp = tempfile::tempdir().unwrap();
     let rt = make_runtime(tmp.path(), Arc::new(ManualClock::at(NOW)));
     let p = project_with_chief(&rt, tmp.path(), "p");
-    let worker = member_on(&rt, &p, "w1", MemberRole::Worker, "mock", None, None);
+    let worker = member_on(&rt, &p, "w1", MemberRole::Worker, "mock", None);
     // An upgraded board can still have two open tasks on one worker (A2-01).
     let first = routed_task_on(&rt, &p, &worker);
     let second = routed_task_on(&rt, &p, &worker);
@@ -133,7 +133,7 @@ async fn screen_skips_a_removed_worker_pane_only_when_no_task_is_named() {
     }
 
     // Neither retained pane belongs to the other worker.
-    member_on(&rt, &p, "w2", MemberRole::Worker, "mock", None, None);
+    member_on(&rt, &p, "w2", MemberRole::Worker, "mock", None);
     let other = BoardCall::Screen { member: "w2".into(), task_id: None };
     assert!(matches!(
         rt.handle(None, Some("p"), None, None, other),
@@ -179,9 +179,9 @@ async fn counsel_history_of_chief_holds_no_sibling_quote_after_a_chief_switch() 
     let tmp = tempfile::tempdir().unwrap();
     let rt = make_runtime(tmp.path(), Arc::new(ManualClock::at(NOW)));
     let p = project_of(&rt, tmp.path(), "p");
-    let chief = member_on(&rt, &p, "chief", MemberRole::Chief, "mock", None, None);
-    let counsel1 = member_on(&rt, &p, "counsel1", MemberRole::Counsel, "mock", None, None);
-    let counsel2 = member_on(&rt, &p, "counsel2", MemberRole::Counsel, "mock", None, None);
+    let chief = member_on(&rt, &p, "chief", MemberRole::Chief, "mock", None);
+    let counsel1 = member_on(&rt, &p, "counsel1", MemberRole::Counsel, "mock", None);
+    let counsel2 = member_on(&rt, &p, "counsel2", MemberRole::Counsel, "mock", None);
     rt.board.ledger().run_grant_issue("rg-counsel2", counsel2.id, None, 1, NOW).unwrap();
 
     let secret = "Secret counsel idea for chief history";
@@ -202,8 +202,6 @@ async fn counsel_history_of_chief_holds_no_sibling_quote_after_a_chief_switch() 
                 cut_began_ms: Some(NOW),
                 read_in_cut_turn: Some(approved.id),
                 cut_by: text::CutBy::Switch,
-                cause: &cf_engine::SwitchCause::Person,
-                exchange_with: None,
                 skip_history: false,
                 active_specs: None,
                 had_outgoing_session: false,
@@ -252,9 +250,9 @@ async fn counsel_revises_its_draft_through_the_host_and_the_person_approves_only
     let tmp = tempfile::tempdir().unwrap();
     let (rt, db) = file_runtime(tmp.path());
     let p = project_of(&rt, tmp.path(), "p");
-    let chief = member_on(&rt, &p, "chief", MemberRole::Chief, "mock", None, None);
-    let counsel = member_on(&rt, &p, "counsel1", MemberRole::Counsel, "mock", None, None);
-    let sibling = member_on(&rt, &p, "counsel2", MemberRole::Counsel, "mock", None, None);
+    let chief = member_on(&rt, &p, "chief", MemberRole::Chief, "mock", None);
+    let counsel = member_on(&rt, &p, "counsel1", MemberRole::Counsel, "mock", None);
+    let sibling = member_on(&rt, &p, "counsel2", MemberRole::Counsel, "mock", None);
     let ledger = rt.board.ledger();
     let telling = || Telling::new(Way::Typed { enter_after_ms: 0 }, 0, 0);
     for (member, grant) in [(&counsel, "rg-counsel1"), (&sibling, "rg-counsel2"), (&chief, "rg-chief")] {
@@ -433,10 +431,10 @@ async fn a_refused_approval_keeps_failed_starts_and_a_sent_one_rearms_only_its_p
     let tmp = tempfile::tempdir().unwrap();
     let (rt, db) = file_runtime(tmp.path());
     let p = project_of(&rt, tmp.path(), "p");
-    let chief = member_on(&rt, &p, "chief", MemberRole::Chief, "mock", None, None);
-    let counsel = member_on(&rt, &p, "counsel1", MemberRole::Counsel, "mock", None, None);
+    let chief = member_on(&rt, &p, "chief", MemberRole::Chief, "mock", None);
+    let counsel = member_on(&rt, &p, "counsel1", MemberRole::Counsel, "mock", None);
     let q = project_of(&rt, tmp.path(), "q");
-    let elsewhere = member_on(&rt, &q, "chief", MemberRole::Chief, "mock", None, None);
+    let elsewhere = member_on(&rt, &q, "chief", MemberRole::Chief, "mock", None);
     let keys = [PaneKey::own(chief.id), PaneKey::own(counsel.id), PaneKey::own(elsewhere.id)];
     let given_up = || {
         for key in keys {
@@ -490,7 +488,7 @@ async fn notice_recipient_matrix() {
     let tmp = tempfile::tempdir_in(root).unwrap();
     let rt = make_runtime(tmp.path(), Arc::new(ManualClock::at(NOW)));
     let project = project_of(&rt, tmp.path(), "matrix");
-    let seat = |name, role| member_on(&rt, &project, name, role, "mock", None, None);
+    let seat = |name, role| member_on(&rt, &project, name, role, "mock", None);
     let chief = seat("chief", MemberRole::Chief);
     let worker = seat("worker", MemberRole::Worker);
     let ledger = rt.board.ledger();
@@ -630,11 +628,11 @@ async fn three_counsels_each_ordered_pair_is_isolated_on_every_surface() {
     let rt = make_runtime(tmp.path(), Arc::new(ManualClock::at(NOW)));
     let p = project_of(&rt, tmp.path(), "p");
     let ledger = rt.board.ledger();
-    let chief = member_on(&rt, &p, "chief", MemberRole::Chief, "mock", None, None);
+    let chief = member_on(&rt, &p, "chief", MemberRole::Chief, "mock", None);
     at_rest(&rt, &chief, "rg-chief");
     let mut counsels = Vec::new();
     for n in 1..=3 {
-        let counsel = member_on(&rt, &p, &format!("counsel{n}"), MemberRole::Counsel, "mock", None, None);
+        let counsel = member_on(&rt, &p, &format!("counsel{n}"), MemberRole::Counsel, "mock", None);
         at_rest(&rt, &counsel, &format!("rg-c{n}"));
         counsels.push(counsel);
     }
@@ -743,7 +741,7 @@ async fn three_counsels_each_ordered_pair_is_isolated_on_every_surface() {
     pairs_apart(&["counsel1", "counsel2", "counsel3"], "three");
 
     // A Counsel writes to the Chief alone: never to a sibling, nor a lead; nothing is sent.
-    let lead = member_on(&rt, &p, "lead1", MemberRole::Lead, "mock", None, None);
+    let lead = member_on(&rt, &p, "lead1", MemberRole::Lead, "mock", None);
     let sent = ledger.messages_of(p.id).unwrap().len();
     for (from, to) in [(0, "counsel2"), (1, "counsel3"), (2, "counsel1"), (0, "lead1")] {
         let say = BoardCall::Say { to: to.to_owned(), body: "Between us.".to_owned(), task_id: None };
@@ -799,10 +797,10 @@ async fn three_counsels_drafts_are_approved_declined_and_edited_each_on_its_own(
     let rt = make_runtime(tmp.path(), Arc::new(ManualClock::at(NOW)));
     let p = project_of(&rt, tmp.path(), "p");
     let ledger = rt.board.ledger();
-    let chief = member_on(&rt, &p, "chief", MemberRole::Chief, "mock", None, None);
+    let chief = member_on(&rt, &p, "chief", MemberRole::Chief, "mock", None);
     let mut drafts = Vec::new();
     for n in 1..=3 {
-        let counsel = member_on(&rt, &p, &format!("counsel{n}"), MemberRole::Counsel, "mock", None, None);
+        let counsel = member_on(&rt, &p, &format!("counsel{n}"), MemberRole::Counsel, "mock", None);
         at_rest(&rt, &counsel, &format!("rg-c{n}"));
         let draft = rt.board.say(&Caller::Member(counsel.clone()), &p, "chief", &format!("Draft {n}.")).unwrap();
         drafts.push(message_label(draft.id));
@@ -854,22 +852,22 @@ async fn three_counsels_drafts_are_approved_declined_and_edited_each_on_its_own(
 }
 
 /// `T-1488` Blocker #1: removing a Counsel and attempting to rehire that name as a non-Counsel
-/// primary (`Worker`) or as a backup (`w1` backup) is refused so the departed Counsel's row is
+/// Worker or Lead is refused so the departed Counsel's row is
 /// never revived with a non-Counsel role, preserving sibling Counsel privacy across `Show`,
 /// `History`, `Log`, and by-ID message lookup. Rehiring the departed Counsel back as `Counsel`
 /// remains allowed and preserves isolation.
 #[tokio::test]
-async fn departed_counsel_cannot_be_rehired_as_non_counsel_primary_or_backup_preserving_isolation() {
+async fn departed_counsel_cannot_be_rehired_as_worker_or_lead_preserving_isolation() {
     use cf_proto::board::message_label;
 
     let tmp = tempfile::tempdir().unwrap();
     let rt = make_runtime(tmp.path(), Arc::new(ManualClock::at(NOW)));
     let p = project_of(&rt, tmp.path(), "p");
     let ledger = rt.board.ledger();
-    let _chief = member_on(&rt, &p, "chief", MemberRole::Chief, "mock", None, None);
-    let _w1 = member_on(&rt, &p, "w1", MemberRole::Worker, "mock", None, None);
-    let c1 = member_on(&rt, &p, "c1", MemberRole::Counsel, "mock", None, None);
-    let c2 = member_on(&rt, &p, "c2", MemberRole::Counsel, "mock", None, None);
+    let _chief = member_on(&rt, &p, "chief", MemberRole::Chief, "mock", None);
+    let _w1 = member_on(&rt, &p, "w1", MemberRole::Worker, "mock", None);
+    let c1 = member_on(&rt, &p, "c1", MemberRole::Counsel, "mock", None);
+    let c2 = member_on(&rt, &p, "c2", MemberRole::Counsel, "mock", None);
     at_rest(&rt, &c1, "rg-c1");
     at_rest(&rt, &c2, "rg-c2");
 
@@ -892,46 +890,27 @@ async fn departed_counsel_cannot_be_rehired_as_non_counsel_primary_or_backup_pre
     .unwrap();
     assert!(ledger.member_by_name(p.id, "c2").unwrap().is_none());
 
-    // Rehire `c2` as non-Counsel primary (Worker) -> REFUSED!
-    let primary_err = rt
-        .handle(
-            None,
-            Some("p"),
-            None,
-            Some("op-rehire-worker"),
-            BoardCall::MemberAdd {
-                name: "c2".into(),
-                role: MemberRole::Worker,
-                tier: Some(cf_proto::Tier::Standard),
-                harness: "mock".into(),
-                model: None,
-                effort: None,
-                read: None,
-                args: Vec::new(),
-            },
-        )
-        .unwrap_err();
-    assert!(matches!(&primary_err, BoardError::Refused(why) if why.contains("Counsel")), "{primary_err:?}");
-
-    // Rehire `c2` as a backup for `w1` -> REFUSED!
-    let backup_err = rt
-        .handle(
-            None,
-            Some("p"),
-            None,
-            Some("op-rehire-backup"),
-            BoardCall::MemberBackup {
-                of: "w1".into(),
-                name: Some("c2".into()),
-                harness: "mock".into(),
-                model: None,
-                effort: None,
-                read: None,
-                args: Vec::new(),
-            },
-        )
-        .unwrap_err();
-    assert!(matches!(&backup_err, BoardError::Refused(why) if why.contains("Counsel")), "{backup_err:?}");
+    for role in [MemberRole::Worker, MemberRole::Lead] {
+        let error = rt
+            .handle(
+                None,
+                Some("p"),
+                None,
+                Some(&format!("op-rehire-{role:?}")),
+                BoardCall::MemberAdd {
+                    name: "c2".into(),
+                    role,
+                    tier: role.has_tier().then_some(Tier::Standard),
+                    harness: "mock".into(),
+                    model: None,
+                    effort: None,
+                    read: None,
+                    args: Vec::new(),
+                },
+            )
+            .unwrap_err();
+        assert!(matches!(&error, BoardError::Refused(why) if why.contains("Counsel")), "{error:?}");
+    }
 
     // Stored row for `c2` remained departed and Counsel.
     let departed = ledger.member(c2.id).unwrap().unwrap();

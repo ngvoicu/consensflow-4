@@ -46,7 +46,7 @@ const member = (name: string, over: Partial<MemberView> = {}): MemberView => ({
   switchingTo: null,
   atRest: false,
   note: null,
-  backupOf: null,
+  availability: { state: "available" as const },
   tier: over.role === "chief" || over.role === "lead" ? null : "standard",
   terminals: [],
   ...over,
@@ -65,7 +65,7 @@ const backlogTask: TaskView = {
 };
 
 describe("ARCH-27 UI hardening", () => {
-  it("excludes backup members from TaskDrawer assignment picker and syncs selection when members change", async () => {
+  it("includes every independent member in the TaskDrawer assignment picker and syncs selection when members change", async () => {
     const bridge: Bridge = { onEvent: () => () => undefined, request: async () => ({ kind: "ok" }) };
     const at = document.createElement("div");
     document.body.append(at);
@@ -75,7 +75,7 @@ describe("ARCH-27 UI hardening", () => {
       members: [
         member("chief", { role: "chief" }),
         member("w1"),
-        member("w1-backup", { backupOf: "w1" }),
+        member("w1-backup", {}),
         member("w2"),
       ],
       tasks: [backlogTask],
@@ -87,7 +87,7 @@ describe("ARCH-27 UI hardening", () => {
     });
     const select = () => at.querySelector<HTMLSelectElement>("select[aria-label='Give it to']");
     const options = () => [...(select()?.querySelectorAll("option") ?? [])].map((o) => o.value);
-    expect(options()).toEqual(["w1", "w2"]);
+    expect(options()).toEqual(["w1", "w1-backup", "w2"]);
     expect(select()?.value).toBe("w1");
 
     // Removing w1 from board must sync selection cleanly to w2 instead of sticking on removed w1.

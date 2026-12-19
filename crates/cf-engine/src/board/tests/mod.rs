@@ -12,8 +12,8 @@ use cf_base::time::ManualClock;
 use super::*;
 
 mod architect_advisor_merge;
+mod blocks;
 mod delivery;
-mod failover;
 mod inspection;
 mod leads;
 mod memory;
@@ -48,7 +48,6 @@ fn spec(name: &str, role: MemberRole) -> MemberSpec {
         read: None,
         args: Vec::new(),
         tier: None,
-        backup_of: None,
     }
 }
 
@@ -190,8 +189,6 @@ fn handover_after_a_switch(board: &Board, who: &Caller, cut: Option<i64>) -> Str
                 cut_began_ms: cut.map(|_| 1_000),
                 read_in_cut_turn: cut,
                 cut_by: text::CutBy::Switch,
-                cause: &SwitchCause::Person,
-                exchange_with: None,
                 skip_history: false,
                 active_specs: None,
                 had_outgoing_session: false,

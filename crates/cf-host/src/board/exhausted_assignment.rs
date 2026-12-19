@@ -41,15 +41,15 @@ pub(super) struct ExhaustedStop {
     why: &'static str,
     stage: i64,
     receipt: Option<ReceiptKey>,
-    /// Keeps `manual_owner` alive across the off-turn stop wait so `after_turn_moves` never
-    /// hijacks this stage before `finish_exhausted_stop` runs.
+    /// Keeps `manual_owner` alive across the off-turn stop wait: no other reassignment of this
+    /// terminal begins before `finish_exhausted_stop` runs.
     owner: Arc<()>,
 }
 
 impl BoardRuntime {
-    /// Whether this `task assign` targets a `Queued` task in the project that is NOT held by a
-    /// usage or credit refusal (`QM-05`). Such calls run outside `pure_ledger` so any live
-    /// terminal teardown happens behind `StopGuard` off the board turn.
+    /// Whether this `task assign` targets a `Queued` task in the project that its assignee's usage
+    /// or credit block does NOT hold ([`Self::held_to_give`]). Such calls run outside
+    /// `pure_ledger` so any live terminal teardown happens behind `StopGuard` off the board turn.
     pub(super) fn queued_to_reassign(&self, caller: &Caller, project: Option<&str>, task_id: &str) -> bool {
         let (Ok(project), Ok(id)) = (self.project_for(caller, project), Self::task_id(task_id)) else {
             return false;
@@ -79,7 +79,7 @@ impl BoardRuntime {
         if self.closing.load(std::sync::atomic::Ordering::SeqCst) {
             return Err(refused("the board is closing"));
         }
-        // Pure-ledger authorization, ownership, Queued/unread, holder, QM-05 and stop checks live
+        // Pure-ledger authorization, ownership, Queued/unread, holder, block and stop checks live
         // in `Board::exhausted_holder` (shared with `Board::may_assign_exhausted`).
         let (task, holder, proven_blocked) = self.board.exhausted_holder(caller, project, task_id)?;
         let ledger = self.board.ledger();
@@ -433,17 +433,11 @@ impl BoardRuntime {
         if slot.start_as_new {
             return Err(refused(format!("{label} cannot be reassigned while @{holder_name}'s terminal is restarting")));
         }
-        if slot.moving
-            || slot.automatic_move.is_some()
-            || slot.manual_owner.is_some()
-            || slot.move_to_backup_at_rest.is_some()
-        {
+        if slot.manual_owner.is_some() {
             return Err(refused(format!("{label} already has a move in progress from @{holder_name}")));
         }
-        if slot.rate_limited || slot.refused_through.is_some() {
-            return Err(refused(format!(
-                "{label} cannot be reassigned while @{holder_name} is on a rate limit or refusal"
-            )));
+        if slot.rate_limited {
+            return Err(refused(format!("{label} cannot be reassigned while @{holder_name} is on a rate limit")));
         }
         Ok(())
     }

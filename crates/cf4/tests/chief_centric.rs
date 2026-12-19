@@ -1,8 +1,7 @@
 //! End-to-end host integration tests for the chief-centric board architecture (`CCB-16`):
-//! 1. 17-site Lead-backup isolation across start, resume, specs toggle, team notice, and host restart.
+//! 1. An idle independent Lead untouched across start, resume, specs toggle, team notice, and host restart.
 //! 2. On-demand persistent Lead terminals (`starts_unasked`, never auto-closed).
-//! 3. Automatic Lead failover + double-trigger no-ping-pong + manual `cf4 team use-backup`
-//!    (Lead exchange, routed worker, named `--to` worker, auth matrix).
+//! 3. No automatic failover; named work and harness changes are the person's (auth matrix).
 //! 4. 5 Leads + 7 features including 2 `--needs` features with zero stranding.
 //! 5. Silent missing-record reset (`conversation_to_take_up`, incl. `--after`) vs existing-record failure.
 //! 6. Multi-Counsel (`0..2`) isolation (cross-read `history`/`screen` refused, drafts to Chief only).
@@ -20,31 +19,30 @@ fn the_host_as_a_process_of_its_own() {
     common::run_host_as_a_process_of_its_own();
 }
 
-/// (a) 17-site Lead-backup isolation: across start, close/resume, specs toggle, team notice,
-/// harness change on backup, `team start` while paused, `say`/`screen` refusals, and host restart,
-/// `lead1-backup` has zero terminals, zero messages, zero tasks and zero conversations; and no
-/// Specmint file is placed for anyone (`[NS-05]`).
+/// (a) Independent members (m-6321): a second lead is a member of its own, never a backup row. It
+/// holds no paired seat, takes work only when the board routes some to it, and while it holds none
+/// it has zero terminals, messages, tasks and conversations across close/resume, a specs toggle, a
+/// team notice and a host restart. Its harness changes as any lead's does. No backup command or
+/// alias is known, and no Specmint file is placed for anyone (`[NS-05]`).
 #[test]
-fn lead_backup_is_completely_isolated_across_lifecycle() {
+fn an_idle_independent_lead_stays_untouched_across_lifecycle() {
     let mut scene = Scene::apart_chief(&["cf4 inbox > /dev/null"]);
     scene.member("lead1", "lead", &["cf4 inbox > /dev/null"]);
-    let backup_steps = scene.root.join("lead1-backup.steps");
-    std::fs::write(&backup_steps, "cf4 inbox > /dev/null\n").unwrap();
-    scene.cf4(&["team", "backup", "lead1", "--harness", "scripted", "--", &backup_steps.to_string_lossy()]);
+    scene.member("lead2", "lead", &["cf4 inbox > /dev/null"]);
+    // No backup can be added, used, or named: each is refused before it is sent.
+    for gone in [
+        &["team", "backup", "lead1", "--harness", "scripted"][..],
+        &["team", "use-backup", "lead1"],
+        &["team", "use-backup", "lead1", "--now"],
+    ] {
+        let why = scene.cf4_fails(gone);
+        assert!(why.contains("no command") || why.contains("is not an option"), "{gone:?}: {why}");
+    }
 
-    // Backup row is not running and reports Off::Ready; never has a paneId.
-    let bk = member_shown(&scene, "lead1-backup");
-    assert!(!bk.running && bk.pane_id.is_none() && bk.off == Some(cf_proto::Off::Ready), "{bk:?}");
-
-    // `say` and `screen` to a Lead backup row are refused cleanly.
-    assert!(scene.cf4_fails(&["say", "lead1-backup", "hi"]).contains("backup"));
-    let (ok_chief_say, _, err_chief_say) = scene.cf4_as_raw("chief", &["say", "lead1-backup", "hi"]);
-    assert!(!ok_chief_say && err_chief_say.contains("backup"), "{err_chief_say}");
-    assert!(scene.cf4_fails(&["screen", "lead1-backup"]).contains("backup"));
-    // `team switch` on a Lead backup row is refused.
-    assert!(scene
-        .cf4_fails(&["team", "switch", "lead1-backup", "--harness", "scripted"])
-        .contains("not a standing seat"));
+    // An idle lead is not running and reports Off::Ready; never has a paneId.
+    let idle = member_shown(&scene, "lead2");
+    assert!(!idle.running && idle.pane_id.is_none() && idle.off == Some(cf_proto::Off::Ready), "{idle:?}");
+    assert_eq!(idle.availability, cf_proto::Availability::Available, "{idle:?}");
 
     // Turn the legacy specs setting on and trigger a team roster notice by hiring & firing a worker.
     scene.cf4(&["project", "specs", "--on"]);
@@ -52,50 +50,31 @@ fn lead_backup_is_completely_isolated_across_lifecycle() {
     scene.cf4(&["team", "remove", "w1"]);
     std::thread::sleep(Duration::from_millis(300));
 
-    // Close project: `team start lead1-backup` while paused succeeds (clears rest) instead of refusing!
+    // Close project; resume; kill host and resume again.
     scene.cf4(&["project", "close"]);
-    {
-        let store = store_of(&scene);
-        let pid = store.projects().unwrap()[0].id;
-        let b = store.member_by_name(pid, "lead1-backup").unwrap().unwrap();
-        store.member_cooldown_set(b.id, u64::MAX / 2, "test rest").unwrap();
-    }
-    scene.cf4(&["team", "start", "lead1-backup"]);
-    {
-        let store = store_of(&scene);
-        let pid = store.projects().unwrap()[0].id;
-        let b = store.member_by_name(pid, "lead1-backup").unwrap().unwrap();
-        assert!(store.member_cooldown_active(b.id, 1_000).unwrap().is_none());
-    }
-
-    // Resume project, then kill host and resume again.
+    assert_eq!(member_shown(&scene, "lead2").availability, cf_proto::Availability::Paused);
     scene.cf4(&["project", "resume"]);
     scene.kill_host();
     scene.open_again(&Scripted { door: Door::TypedLine, start: Start::Normal, briefed: true, says: Says::Nothing });
     scene.cf4(&["project", "resume"]);
 
-    // Verify `lead1-backup` had zero terminals, zero launch files, zero messages, zero tasks,
-    // and zero conversations.
-    assert!(!scene.root.join("lead1-backup.steps.starts").exists(), "lead1-backup terminal must never spawn");
+    // `lead2` had zero terminals, launch files, messages, tasks and conversations.
+    assert!(!scene.root.join("lead2.steps.starts").exists(), "an idle lead2 terminal must never spawn");
     let store = store_of(&scene);
     let pid = store.projects().unwrap()[0].id;
-    let b = store.member_by_name(pid, "lead1-backup").unwrap().unwrap();
-    assert!(store.conversations_of_member(b.id).unwrap().is_empty());
-    assert!(store.earlier_conversations(b.id).unwrap().is_empty());
-    assert!(store.unread_for_member(b.id).unwrap().is_empty());
-    assert!(
-        store.messages_of(pid).unwrap().iter().all(|m| m.to != cf_ledger::Party::Member(b.id)),
-        "backup row must receive zero messages"
-    );
-    assert!(store.tasks(pid).unwrap().iter().all(|t| t.assignee != Some(b.id)));
-    assert!(!scene.root.join("launches/demo/lead1-backup").exists());
+    let idle = store.member_by_name(pid, "lead2").unwrap().unwrap();
+    assert!(store.conversations_of_member(idle.id).unwrap().is_empty());
+    assert!(store.earlier_conversations(idle.id).unwrap().is_empty());
+    assert!(store.unread_for_member(idle.id).unwrap().is_empty());
+    assert!(store.tasks(pid).unwrap().iter().all(|t| t.assignee != Some(idle.id)));
+    assert!(!scene.root.join("launches/demo/lead2").exists());
     assert!(!scene.root.join("integrations").exists(), "no Specmint copy is placed");
-    // Changing a Lead backup's harness is a plain change (NOT refused as Switch!).
+    // A standing member changes harness through a Switch, including when idle.
     let other_scene = Scene::new_chief(Door::TypedLine, &[]);
     other_scene.member("lead1", "lead", &[]);
-    other_scene.cf4(&["team", "backup", "lead1", "--harness", "scripted"]);
-    other_scene.cf4(&["team", "change", "lead1-backup", "--harness", "other"]);
-    assert_eq!(member_shown(&other_scene, "lead1-backup").harness, "other");
+    assert!(other_scene.cf4_fails(&["team", "change", "lead1", "--harness", "other"]).contains("Switch"));
+    other_scene.cf4(&["team", "switch", "lead1", "--harness", "other"]);
+    assert_eq!(member_shown(&other_scene, "lead1").harness, "other");
 }
 
 /// (b) Lead starts on demand, keeps the exact same `pane_id` after finishing its feature,
@@ -147,120 +126,56 @@ fn lead_starts_on_demand_stays_open_across_finish_and_restarts_unasked() {
     assert!(!member_shown(&scene, "lead2").running);
 }
 
-/// (c) Automatic Lead failover on standing error swaps runs + args in place, rests moved-out runs
-/// on backup row, blocks second ping-pong failover (alerting Chief, not person), and manual
-/// `cf4 team use-backup` works on Leads and on named (`--to`) worker tasks.
+/// (c) No automatic failover (m-6321): a Lead whose standing run ends in an ordinary error stays on
+/// what it runs, with nothing moved and no other member started; the Chief is told once, without
+/// the harness's words, and the person once, with them. A named worker task is the person's to
+/// give (`--to`): the Chief's `--to` is refused before it is sent, and its task by role and tier
+/// goes to the first available worker. Only the person changes a harness or model.
 #[test]
-fn lead_auto_failover_no_ping_pong_and_manual_use_backup_for_lead_and_named_worker() {
+fn a_lead_error_moves_nothing_and_named_work_and_switches_are_the_persons() {
     let scene = Scene::bare_new(Door::TypedLine);
-    let handover_auto = scene.o("lead-handover-auto.txt");
-    let handover_manual = scene.o("lead-handover-manual.txt");
     let chief_alert = scene.o("chief-alert.txt");
     scene.start_chief(&[&format!("cf4 inbox > {chief_alert}")]);
-    let lead_steps_a = scene.root.join("lead1-a.steps");
-    std::fs::write(
-        &lead_steps_a,
-        format!(
-            "cf4 inbox > /dev/null; touch \"$END_IN_ERROR\"\n\
-             cf4 inbox > {handover_manual}\n"
-        ),
-    )
-    .unwrap();
-    let lead_steps_b = scene.root.join("lead1-b.steps");
-    std::fs::write(&lead_steps_b, format!("cf4 inbox > {handover_auto}; touch \"$END_IN_ERROR\"\n")).unwrap();
-    scene.cf4(&[
-        "team",
-        "add",
-        "lead1",
-        "--role",
-        "lead",
-        "--harness",
-        "scripted",
-        "--",
-        &lead_steps_a.to_string_lossy(),
-    ]);
-    scene.cf4(&["team", "backup", "lead1", "--harness", "other", "--", &lead_steps_b.to_string_lossy()]);
-    let w1_steps = scene.root.join("w1.steps");
-    std::fs::write(&w1_steps, "cf4 inbox > /dev/null; sleep 60\n").unwrap();
-    let wb_steps = scene.root.join("w1-backup.steps");
-    std::fs::write(&wb_steps, "cf4 inbox > /dev/null && cf4 task finish 'finished by manual backup' > /dev/null\n")
-        .unwrap();
-    scene.cf4(&["team", "add", "w1", "--harness", "scripted", "--", &w1_steps.to_string_lossy()]);
-    scene.cf4(&["team", "backup", "w1", "--harness", "other", "--", &wb_steps.to_string_lossy()]);
+    scene.member("lead1", "lead", &["cf4 inbox > /dev/null; touch \"$END_IN_ERROR\""]);
+    scene.member("lead2", "lead", &["cf4 inbox > /dev/null"]);
+    scene.member_tiered("w1", "worker", "standard", &["cf4 inbox > /dev/null && cf4 task finish 'by w1' > /dev/null"]);
 
-    // Trigger standing error on lead1 (`scripted`): automatically swaps to `other` with `lead_steps_b`!
-    scene.cf4_as_chief(&["task", "new", "Auth", "--brief", "Build auth", "--to", "lead1"]);
-    wait(20, "lead1 auto-swapped to backup runs", || member_shown(&scene, "lead1").harness == "other");
-    assert_eq!(member_shown(&scene, "lead1-backup").harness, "scripted");
-    // An ordinary harness error, no quota refusal: the Lead exchange's rest of the moved-out runs
-    // stays (`QM-11` removes it for usage and credit only).
-    assert!(
-        member_shown(&scene, "lead1-backup").cooldown_until_ms.is_some(),
-        "moved-out runs must rest on backup row (rule B2)"
-    );
-    wait(20, "lead1 received auto failover handover", || {
-        scene.out("lead-handover-auto.txt").contains("automatically moved to its backup")
-    });
-    assert!(
-        !scene.out("lead-handover-auto.txt").contains("harness reported"),
-        "handover must not leak diagnostic cause: {}",
-        scene.out("lead-handover-auto.txt")
-    );
-
-    // lead1 on `other` ALSO triggers `END_IN_ERROR`: backup row is resting, so NO ping-pong back!
-    // Chief receives the sanitized coordinator attention note, and Person receives one technical
-    // diagnostic note for the unrecovered Lead failure.
-    wait(20, "chief alerted on second failure without ping-pong", || scene.out("chief-alert.txt").contains("lead1"));
+    // lead1's run ends in an ordinary error: it keeps its harness, and lead2 is not started.
+    scene.cf4_as_chief(&["task", "new", "Auth", "--brief", "Build auth", "--role", "lead"]);
+    wait(20, "chief alerted on the lead's error", || scene.out("chief-alert.txt").contains("lead1"));
     assert!(
         !scene.out("chief-alert.txt").contains("harness reported"),
         "Chief attention note must omit harness cause: {}",
         scene.out("chief-alert.txt")
     );
-    assert_eq!(member_shown(&scene, "lead1").harness, "other", "must NOT ping-pong onto resting backup");
+    assert_eq!(member_shown(&scene, "lead1").harness, "scripted", "nothing switches by itself");
+    assert!(!member_shown(&scene, "lead2").running, "no other member is started for it");
+    let t1 = scene.board().tasks.into_iter().find(|t| t.id == "T-1").unwrap();
+    assert_eq!(t1.assignee.as_deref(), Some("lead1"), "nothing moves by itself");
     let person_msgs = scene.cf4(&["messages"]);
     assert!(
         person_msgs.contains("Lead lead1 hit a harness error") && person_msgs.contains("cf4 screen lead1"),
-        "Person must receive the single technical diagnostic note on unrecovered Lead failure: {person_msgs}"
+        "Person must receive the single technical diagnostic note on the Lead failure: {person_msgs}"
     );
-    assert_eq!(
-        person_msgs.matches("Lead lead1").count(),
-        1,
-        "only one diagnostic note for the unrecovered failure (none for the earlier seamless failover): {person_msgs}"
-    );
+    assert_eq!(person_msgs.matches("Lead lead1").count(), 1, "one diagnostic note: {person_msgs}");
 
-    // Manual `cf4 team use-backup lead1 --now` by Chief overrides backup rest and clears BOTH cooldowns!
-    scene.cf4_as_chief(&["team", "use-backup", "lead1", "--now"]);
-    assert_eq!(member_shown(&scene, "lead1").harness, "scripted");
-    assert_eq!(member_shown(&scene, "lead1-backup").harness, "other");
-    assert!(member_shown(&scene, "lead1").cooldown_until_ms.is_none());
-    assert!(member_shown(&scene, "lead1-backup").cooldown_until_ms.is_none());
-    wait(20, "lead1 received manual handover", || {
-        scene.out("lead-handover-manual.txt").contains("switched to its backup by @chief")
-    });
-
-    // Named (`--to w1`) worker task: manual `cf4 team use-backup w1 --now` moves it to `w1-backup`
-    // even if `w1-backup` is resting, and puts no rest on `w1` (`m-1822`: it moves current work only).
-    {
-        let store = store_of(&scene);
-        let pid = store.projects().unwrap()[0].id;
-        let wb = store.member_by_name(pid, "w1-backup").unwrap().unwrap();
-        store.member_cooldown_set(wb.id, u64::MAX / 2, "earlier quota").unwrap();
-    }
-    scene.cf4_as_chief(&["task", "new", "Named job", "--brief", "Do it", "--to", "w1"]);
-    scene.wait_task("T-2", TaskState::Working);
-    // Lead1 does NOT own T-2 (Chief gave it) -> refused!
-    let (ok_lead, _, err_lead) = scene.cf4_as_raw("lead1", &["team", "use-backup", "w1", "--now"]);
-    assert!(
-        !ok_lead && err_lead.contains("a lead can only switch a worker holding a task that lead owns"),
-        "{err_lead}"
-    );
-    // Person/Chief succeeds -> moves named T-2 to w1-backup and clears w1-backup cooldown!
-    scene.cf4(&["team", "use-backup", "w1", "--now"]);
-    assert!(member_shown(&scene, "w1").cooldown_until_ms.is_none());
-    assert!(member_shown(&scene, "w1-backup").cooldown_until_ms.is_none());
+    // The Chief names no member (`TEAM-4`): refused, nothing sent, nothing made.
+    let (ok, _, err) = scene.cf4_as_raw("chief", &["task", "new", "Named job", "--brief", "Do it", "--to", "w1"]);
+    assert!(!ok && err.contains("only the user gives a task to a member by name"), "{err}");
+    let (ok, _, err) = scene.cf4_as_raw("chief", &["team", "switch", "lead1", "--harness", "other"]);
+    assert!(!ok, "only the person switches a harness: {err}");
+    assert_eq!(scene.board().tasks.len(), 1, "nothing was made");
+    // By role and tier, it goes to the first available worker.
+    scene.cf4_as_chief(&["task", "new", "Routed job", "--brief", "Do it", "--tier", "standard"]);
     scene.wait_task("T-2", TaskState::Done);
     let t2 = scene.board().tasks.into_iter().find(|t| t.id == "T-2").unwrap();
-    assert_eq!(t2.assignee.as_deref(), Some("w1-backup"));
+    assert_eq!(t2.assignee.as_deref(), Some("w1"));
+    // The person can name a task taker. Features belong to the Chief.
+    assert!(scene.cf4_fails(&["task", "new", "Feature", "--to", "lead2"]).contains("Chief"));
+    scene.member("chosen", "worker", &["cf4 inbox > /dev/null"]);
+    scene.cf4(&["task", "new", "Persons job", "--brief", "Do it", "--to", "chosen"]);
+    let t3 = scene.board().tasks.into_iter().find(|t| t.id == "T-3").unwrap();
+    assert_eq!(t3.assignee.as_deref(), Some("chosen"));
 }
 
 /// (d) 5 Leads + 7 features including 2 `--needs` features all dispatch and finish cleanly.
@@ -557,7 +472,7 @@ fn counsel_messages_paging_filtering_and_person_screen_json() {
     assert!(ok_p, "{err_p}");
     let (ok_d, _, err_d) = scene.cf4_as_raw("counsel1", &["say", "chief", "Counsel draft marker"]);
     assert!(ok_d, "{err_d}");
-    scene.cf4_as_chief(&["task", "new", "Filtered job", "--brief", "Only this task", "--to", "w1"]);
+    scene.cf4(&["task", "new", "Filtered job", "--brief", "Only this task", "--to", "w1"]);
 
     // --limit caps the page to the newest messages and names the oldest shown.
     let page1 = scene.cf4(&["messages", "--all", "--limit", "3"]);

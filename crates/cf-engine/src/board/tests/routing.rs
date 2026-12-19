@@ -69,7 +69,6 @@ fn seat_beside(board: &Board, project: &Project, name: &str, role: MemberRole, t
         pass: &pass,
         tier: Some(tier),
         roles: &[],
-        backup_of: None,
     };
     board.ledger().member_add(&new, 2_000).unwrap()
 }
@@ -422,7 +421,7 @@ fn a_new_projects_team_allows_up_to_five_in_one_slot_and_refuses_a_sixth_whole()
 }
 
 #[test]
-fn five_parallel_instances_fan_out_queue_fifo_and_prefer_healthy_primary_over_cooldown_backup() {
+fn five_parallel_members_fan_out_queue_fifo_and_skip_rests() {
     let (board, project, lead) = tiered(&[
         ("w1", MemberRole::Worker, Tier::Standard, "pi"),
         ("w2", MemberRole::Worker, Tier::Standard, "pi"),
@@ -455,10 +454,8 @@ fn five_parallel_instances_fan_out_queue_fifo_and_prefer_healthy_primary_over_co
     board.accepted(active[3].id).unwrap();
     assert_eq!(holder(&board, &board.reread(queued.id).unwrap()).as_deref(), Some("w4"));
 
-    // Put w1 on cooldown with a backup, free w1 and w2: next routed task prefers healthy primary w2.
-    let you = Caller::Person;
+    // Put w1 on cooldown, free w1 and w2: next routed task prefers healthy primary w2.
     let w1_row = board.ledger().member_by_name(project.id, "w1").unwrap().unwrap();
-    board.member_backup(&you, &project, "w1", None, &runs_on("codex"), "p-bak").unwrap();
     board.ledger().member_cooldown_set(w1_row.id, 60_000, "quota").unwrap();
     for (idx, name) in [(0, "w1"), (1, "w2")] {
         let caller = Caller::Member(board.ledger().member_by_name(project.id, name).unwrap().unwrap());
@@ -467,9 +464,12 @@ fn five_parallel_instances_fan_out_queue_fifo_and_prefer_healthy_primary_over_co
     }
     let t7 = board.task_new_routed(&lead, &project, "Task 7", "", MemberRole::Worker, Tier::Standard).unwrap();
     assert_eq!(holder(&board, &t7).as_deref(), Some("w2"));
-    // Once w2 is busy again, next routed task uses w1-backup.
+    // All five members are now busy or resting.
     let t8 = board.task_new_routed(&lead, &project, "Task 8", "", MemberRole::Worker, Tier::Standard).unwrap();
-    assert_eq!(holder(&board, &t8).as_deref(), Some("w1-backup"));
+    assert_eq!(t8.state, TaskState::Lined);
+    board.clear_cooldown(w1_row.id).unwrap();
+    board.give_project_in_line(project.id).unwrap();
+    assert_eq!(holder(&board, &board.reread(t8.id).unwrap()).as_deref(), Some("w1"));
 }
 
 #[test]
@@ -522,7 +522,6 @@ fn a_slot_held_by_two_from_a_store_of_before_gives_its_tasks_to_the_earliest_add
                 pass: "p-w2",
                 tier: Some(Tier::Standard),
                 roles: &[],
-                backup_of: None,
             },
             2,
         )
@@ -848,15 +847,10 @@ fn a_task_in_line_moved_to_a_free_worker_waits_there_for_what_it_needs_and_is_gi
 }
 
 #[test]
-fn a2_01_slot_busy_covers_primary_and_backup_and_dispatches_true_fifo_across_named_and_routed() {
+fn resting_member_resumes_fifo_across_named_and_routed() {
     let (board, project, lead) = tiered(&[("w1", MemberRole::Worker, Tier::Standard, "pi")]);
-    let you = Caller::Person;
-    let backup = board.member_backup(&you, &project, "w1", None, &runs_on("codex"), "p-b1").unwrap();
     let w1 = board.ledger().member_by_name(project.id, "w1").unwrap().unwrap();
     let w1_caller = board.caller(Some("p-w1")).unwrap();
-    let b1_caller = board.caller(Some("p-b1")).unwrap();
-
-    // T-2 goes to w1. Then put w1 in cooldown: a new routed task MUST NOT start on backup while w1 is busy!
     let t1 = board.task_new_routed(&lead, &project, "First", "", MemberRole::Worker, Tier::Standard).unwrap();
     assert_eq!((t1.state, holder(&board, &t1).as_deref()), (TaskState::Queued, Some("w1")));
     board.record_cooldown(w1.id, 999_999, "quota").unwrap();
@@ -867,23 +861,19 @@ fn a2_01_slot_busy_covers_primary_and_backup_and_dispatches_true_fifo_across_nam
     let named_second = board.task_new_given(&lead, &project, "Named second", "", "w1").unwrap();
     assert_eq!((routed_first.state, routed_first.assignee), (TaskState::Lined, None));
     assert_eq!((named_second.state, named_second.assignee), (TaskState::Lined, Some(w1.id)));
-    assert!(board.ledger().open_task_of(backup.id).unwrap().is_none(), "backup must stay idle while primary holds t1");
-
-    // Accept t1 on w1 -> slot becomes free -> routed_first wins FIFO over named_second AND goes to backup (cooldown)!
     board.task_finish(&w1_caller, Some(t1.id), "done 1").unwrap();
     board.accepted(board.may_accept(&lead, &project, t1.id).unwrap().id).unwrap();
-    let routed_now = board.reread(routed_first.id).unwrap();
-    assert_eq!((routed_now.state, holder(&board, &routed_now).as_deref()), (TaskState::Queued, Some("w1-backup")));
-    assert_eq!(board.reread(named_second.id).unwrap().state, TaskState::Lined);
-
-    // Clear cooldown while backup holds routed_first: a new routed task still waits because slot is busy via backup!
+    assert_eq!(board.reread(routed_first.id).unwrap().state, TaskState::Lined);
     board.clear_cooldown(w1.id).unwrap();
+    board.give_project_in_line(project.id).unwrap();
+    assert_eq!(holder(&board, &board.reread(routed_first.id).unwrap()).as_deref(), Some("w1"));
+    assert_eq!(board.reread(named_second.id).unwrap().state, TaskState::Lined);
     let routed_third =
         board.task_new_routed(&lead, &project, "Routed third", "", MemberRole::Worker, Tier::Standard).unwrap();
     assert_eq!((routed_third.state, routed_third.assignee), (TaskState::Lined, None));
 
-    // Accept routed_first on backup -> frees slot -> named_second (lower lined_seq than routed_third) dispatches to w1!
-    board.task_finish(&b1_caller, Some(routed_first.id), "done 2").unwrap();
+    // Accept routed_first on w1 -> frees slot -> named_second (lower lined_seq than routed_third) dispatches to w1!
+    board.task_finish(&w1_caller, Some(routed_first.id), "done 2").unwrap();
     board.accepted(board.may_accept(&lead, &project, routed_first.id).unwrap().id).unwrap();
     assert_eq!(board.reread(named_second.id).unwrap().state, TaskState::Queued);
     assert_eq!(board.reread(routed_third.id).unwrap().state, TaskState::Lined);
@@ -1192,26 +1182,16 @@ fn reading_an_older_cancel_warning_corrects_it() {
 /// QM-A30: the hold a confirmed usage or credit refusal leaves on `task`'s own worker when it
 /// has no backup, persisted through the ledger's own record operation (a task's fact keeps
 /// `told` unset). No refusal pipeline runs here, and why later work waits is the host's to say.
-fn held_without_backup(board: &Board, task: &Task, kind: cf_ledger::RefusalKind) -> cf_ledger::Refusal {
-    let fact = cf_ledger::Refusal {
-        member_id: task.assignee.unwrap(),
-        task_id: Some(task.id),
-        kind,
-        heading: match kind {
-            cf_ledger::RefusalKind::Usage => "Usage limit reached",
-            cf_ledger::RefusalKind::Credit => "Account out of credit",
-        }
-        .into(),
-        at_ms: 1_000,
-        provider_reset_ms: None,
-        coverage: cf_ledger::RefusalCoverage::Held(cf_ledger::HeldWhy::NoBackup),
-        to_member_id: None,
-        told: false,
-        stage_id: None,
-    };
-    board.ledger().refusal_record(&fact).unwrap();
-    assert!(board.ledger().task_held(task.id).unwrap());
-    fact
+fn held_on_member(board: &Board, task: &Task, kind: cf_ledger::RefusalKind) -> cf_ledger::MemberBlock {
+    board
+        .ledger()
+        .member_block_record(
+            task.assignee.unwrap(),
+            Some(task.id),
+            &cf_ledger::BlockEvidence { kind, heading: "Usage limit reached", at_ms: 1_000, provider_reset_ms: None },
+        )
+        .unwrap()
+        .0
 }
 
 /// Every message written about `task`, in order: a hand-over, a re-brief or a second brief to
@@ -1245,19 +1225,19 @@ fn qm04_a_fresh_routed_task_waits_for_the_one_slot_holding_a_held_task_and_never
     let held = routed("Held");
     assert_eq!((held.state, held.assignee), (TaskState::Queued, Some(w1)));
     board.inbox(&board.caller(Some("p-w1")).unwrap(), &project).unwrap();
-    let fact = held_without_backup(&board, &held, cf_ledger::RefusalKind::Usage);
+    let fact = held_on_member(&board, &held, cf_ledger::RefusalKind::Usage);
     let held = board.reread(held.id).unwrap();
     assert_eq!((held.state, held.assignee), (TaskState::Working, Some(w1)));
     let about_held = written_about(&board, &project, &held);
     assert_eq!(briefs_to(&board, &project, &held, w1), 1);
     let unchanged = || {
         assert_eq!(board.reread(held.id).unwrap(), held);
-        assert_eq!(board.ledger().task_refusal(held.id).unwrap().as_ref(), Some(&fact));
-        assert_eq!(board.ledger().member_refusals(w1).unwrap(), std::slice::from_ref(&fact));
+        assert_eq!(board.ledger().member_block(w1).unwrap().as_ref(), Some(&fact));
+        assert_eq!(fact.task_id, Some(held.id));
         assert_eq!(written_about(&board, &project, &held), about_held);
         for free in [light, complex] {
             assert_eq!(board.ledger().open_task_of(free).unwrap(), None);
-            assert!(board.ledger().member_refusals(free).unwrap().is_empty());
+            assert!(board.ledger().member_block(free).unwrap().is_none());
         }
     };
 
@@ -1275,7 +1255,7 @@ fn qm04_a_fresh_routed_task_waits_for_the_one_slot_holding_a_held_task_and_never
     assert_eq!(line.iter().map(|t| t.id).collect::<Vec<_>>(), [fresh.id, later.id]);
     assert_eq!(
         board.task_view(&fresh).unwrap().slot_wait,
-        Some(cf_proto::SlotWait::Busy { member: "w1".to_owned(), holding: vec![task_label(held.id)] })
+        Some(cf_proto::SlotWait::Blocked { member: "w1".to_owned() })
     );
     unchanged();
 
@@ -1311,15 +1291,15 @@ fn qm04_a_free_second_holder_of_the_tier_takes_only_the_fresh_routed_task_never_
     let held = routed("Held");
     assert_eq!((held.state, held.assignee), (TaskState::Queued, Some(w1)));
     board.inbox(&board.caller(Some("p-w1")).unwrap(), &project).unwrap();
-    let fact = held_without_backup(&board, &held, cf_ledger::RefusalKind::Credit);
+    let fact = held_on_member(&board, &held, cf_ledger::RefusalKind::Credit);
     let held = board.reread(held.id).unwrap();
     assert_eq!((held.state, held.assignee), (TaskState::Working, Some(w1)));
     let about_held = written_about(&board, &project, &held);
     let unchanged = || {
         assert_eq!(board.reread(held.id).unwrap(), held);
-        assert_eq!(board.ledger().task_refusal(held.id).unwrap().as_ref(), Some(&fact));
-        assert_eq!(board.ledger().member_refusals(w1).unwrap(), std::slice::from_ref(&fact));
-        assert!(board.ledger().member_refusals(w2).unwrap().is_empty());
+        assert_eq!(board.ledger().member_block(w1).unwrap().as_ref(), Some(&fact));
+        assert_eq!(fact.task_id, Some(held.id));
+        assert!(board.ledger().member_block(w2).unwrap().is_none());
         assert_eq!(written_about(&board, &project, &held), about_held);
         assert_eq!((briefs_to(&board, &project, &held, w1), briefs_to(&board, &project, &held, w2)), (1, 0));
         assert_eq!(in_hand(w1), [held.id]);
@@ -1360,103 +1340,21 @@ fn qm04_a_free_second_holder_of_the_tier_takes_only_the_fresh_routed_task_never_
     unchanged();
 }
 
-/// `QM-12`, row `QM-A31`, the engine's part: an upgraded store's rows, written by the store
-/// itself as older boards left them (QM-03 keeps them byte for byte: `L/src/tests.rs`). The old
-/// usage and credit rows hold nothing: the work lined behind @w1 goes to it on the first pass, in
-/// order; new named and routed work tries @w2 and @w4; @w1's backup qualifies for a move, and a
-/// Lead's backup row with either old form may take its seat; none of them shows a limit. The
-/// model, repeated-errors and unrecognised holds, the bare scoped pause among them, still hold
-/// and show their pause end. The stopped @w8 is given nothing. Seeded: the rows and the lined
-/// work. Not here (the host's): terminals, the paused run and a reopen.
 #[test]
-fn qm12_a31_old_usage_and_credit_rows_hold_nothing_while_other_holds_and_stops_still_do() {
-    // Five to a slot: the held and the stopped hold the complex one.
-    let tier = |name: &'static str| {
-        let tier = if ["w1", "w2", "w4"].contains(&name) { Tier::Standard } else { Tier::Complex };
-        (name, MemberRole::Worker, tier, "pi")
-    };
-    let (board, project, lead) = tiered(&["w1", "w2", "w4", "w5", "w6", "w7", "w8"].map(tier));
-    let you = Caller::Person;
-    let ledger = board.ledger();
-    let id = |name: &str| ledger.member_by_name(project.id, name).unwrap().unwrap().id;
-    let w1_b = board.member_backup(&you, &project, "w1", None, &runs_on("codex"), "p-w1b").unwrap();
-    let lead_b = board.member_backup(&you, &project, "lead1", None, &runs_on("codex"), "p-lb").unwrap();
-    const HOUR: u64 = 60 * 60 * 1000;
-    let scoped = "Fable limit reached · routing pause 60 min · provider reset about 68 h 0 min after refusal";
-    let history = [
-        (id("w1"), 1_000 + 40 * HOUR, "its quota ran out, and resets in about 40 h 0 min"),
-        (id("w2"), 1_000 + 68 * HOUR, scoped),
-        (id("w4"), 1_000 + 40 * HOUR, "account out of credit"),
-        (w1_b.id, 1_000 + 40 * HOUR, "account out of credit"),
-        (id("w8"), 1_000 + 40 * HOUR, "account out of credit"),
-    ];
-    let holding = [
-        (id("w5"), 1_000 + 40 * HOUR, "model unavailable or moved"),
-        (id("w6"), 1_000 + 40 * HOUR, "repeated harness errors"),
-        (id("w7"), 1_000 + 40 * HOUR, "Fable limit reached · routing pause 60 min"),
-    ];
-    for (member, until, reason) in history.iter().chain(&holding) {
-        ledger.member_cooldown_set(*member, *until, reason).unwrap();
-    }
-    ledger.member_set_stopped(id("w8"), true).unwrap();
-    let lined = |member: i64, title: &str| {
-        let task = ledger.task_add(project.id, title, "", 1_000).unwrap();
-        ledger.task_set_given_by(task.id, Some(member_of(&lead).id)).unwrap();
-        ledger.task_set_assignee(task.id, Some(member), 1_000).unwrap();
-        ledger.task_set_state(task.id, TaskState::Lined, 1_000).unwrap();
-        task.id
-    };
-    let (first, second, stopped) = (lined(id("w1"), "First"), lined(id("w1"), "Second"), lined(id("w8"), "Stopped"));
-    for (member, until, reason) in &history {
-        assert_eq!(
-            ledger.member_cooldown_raw(*member).unwrap().map(|r| (r.until_ms, r.reason)),
-            Some((*until, (*reason).to_owned()))
-        );
-        assert_eq!(ledger.member_cooldown_active(*member, 1_000).unwrap(), None, "{reason}");
-    }
-
-    // The first pass: @w1 takes the first of its line, and the second waits behind it.
-    board.dispatch_all_free_slots(project.id).unwrap();
-    let state = |task: i64| board.reread(task).map(|t| (t.state, holder(&board, &t))).unwrap();
-    assert_eq!(state(first), (TaskState::Queued, Some("w1".to_owned())));
-    assert_eq!(state(second), (TaskState::Lined, Some("w1".to_owned())));
-    assert_eq!(state(stopped), (TaskState::Lined, Some("w8".to_owned())));
-
-    // New work: named to @w2, routed to @w4; named to @w5 waits for its hold, and the next
-    // routed task finds no free holder at all.
-    let named = board.task_new_given(&lead, &project, "Named", "", "w2").unwrap();
-    assert_eq!((named.state, holder(&board, &named).as_deref()), (TaskState::Queued, Some("w2")));
-    let routed = board.task_new_routed(&lead, &project, "Routed", "", MemberRole::Worker, Tier::Standard).unwrap();
-    assert_eq!((routed.state, holder(&board, &routed).as_deref()), (TaskState::Queued, Some("w4")));
-    let waits = board.task_new_given(&lead, &project, "Waits", "", "w5").unwrap();
-    assert_eq!((waits.state, holder(&board, &waits).as_deref()), (TaskState::Lined, Some("w5")));
-    for tier in [Tier::Standard, Tier::Complex] {
-        let title = format!("None free {tier:?}");
-        let none = board.task_new_routed(&lead, &project, &title, "", MemberRole::Worker, tier).unwrap();
-        assert_eq!((none.state, none.assignee), (TaskState::Lined, None), "{tier:?}");
-    }
-    assert_eq!(state(stopped), (TaskState::Lined, Some("w8".to_owned())));
-
-    // Backups: @w1's, with an old credit row of its own, and a Lead's backup row with either old form.
-    let w1 = ledger.member(id("w1")).unwrap().unwrap();
-    assert_eq!(board.backup_to_use(&w1).unwrap().map(|b| b.id), Some(w1_b.id));
-    assert_eq!(board.refusal_reserve(&w1).unwrap().map(|b| b.id), Ok(w1_b.id));
-    let lead1 = ledger.member(member_of(&lead).id).unwrap().unwrap();
-    for reason in [scoped, "quota reached: provider words"] {
-        ledger.member_cooldown_set(lead_b.id, 1_000 + 68 * HOUR, reason).unwrap();
-        assert_eq!(board.backup_to_use(&lead1).unwrap().map(|b| b.id), Some(lead_b.id), "{reason}");
-        assert_eq!(board.refusal_reserve(&lead1).unwrap().map(|b| b.id), Ok(lead_b.id), "{reason}");
-        assert_eq!(board.member_limit(&ledger.member(lead_b.id).unwrap().unwrap(), None, false).unwrap(), None);
-    }
-
-    // Shown: nothing for an old row; the pause end for a hold that still holds.
-    for (member, _, reason) in &history {
-        let row = ledger.member(*member).unwrap().unwrap();
-        assert_eq!(board.member_limit(&row, None, false).unwrap(), None, "{reason}");
-    }
-    for (member, until, reason) in &holding {
-        let row = ledger.member(*member).unwrap().unwrap();
-        let shown = board.member_limit(&row, None, false).unwrap().unwrap_or_else(|| panic!("{reason}"));
-        assert_eq!((shown.pause_until_ms, shown.at_ms, shown.task), (Some(*until), None, None), "{reason}");
-    }
+fn resting_stopped_and_blocked_members_are_skipped_independently() {
+    let (board, project, lead) =
+        tiered(&["w1", "w2", "w3", "w4"].map(|name| (name, MemberRole::Worker, Tier::Standard, "pi")));
+    let id = |name| board.ledger().member_by_name(project.id, name).unwrap().unwrap().id;
+    let new = |title| board.task_new_routed(&lead, &project, title, "", MemberRole::Worker, Tier::Standard).unwrap();
+    let first = new("First");
+    held_on_member(&board, &first, cf_ledger::RefusalKind::Credit);
+    board.record_cooldown(id("w2"), 99_999, "model unavailable or moved").unwrap();
+    board.ledger().member_set_stopped(id("w3"), true).unwrap();
+    assert_eq!(new("Second").assignee, Some(id("w4")));
+    let waiting = new("Waiting");
+    assert_eq!(waiting.state, TaskState::Lined);
+    board.clear_cooldown(id("w2")).unwrap();
+    board.give_project_in_line(project.id).unwrap();
+    assert_eq!(board.reread(waiting.id).unwrap().assignee, Some(id("w2")));
+    assert_eq!(board.reread(first.id).unwrap().assignee, Some(id("w1")));
 }

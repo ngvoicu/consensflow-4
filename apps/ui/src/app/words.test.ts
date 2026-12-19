@@ -1,15 +1,13 @@
 import { describe, expect, it } from "vitest";
 import type { BoardLinkView } from "../bindings/BoardLinkView";
 import type { Coverage } from "../bindings/Coverage";
-import type { LimitView } from "../bindings/LimitView";
 import type { MemberView } from "../bindings/MemberView";
-import type { MoveView } from "../bindings/MoveView";
 import type { TaskView } from "../bindings/TaskView";
 import {
-  acceptedAs, asTerminal, boardLinkWords, clockTime, COLUMNS, coverageWords, heldBesideLink, limitPlain, limitWords, memberLine, memberNow,
-  moveWords, movesWords, movingWords, notRunningWords, pauseEndsMs, pendingSwitchWords, plain, restingCardWords, restingSlotWords,
-  runsNow, seatSwitchWords,
-  stateWords, stoppedOrStartedBut, switchOutcomeWords, taskAge, taskRefusalWords, triedAgainWords, tryAgainWords, unsaid,
+  acceptedAs, asTerminal, boardLinkWords, COLUMNS, coverageWords, heldBesideLink, limitWords, memberLine, memberNow,
+  notRunningWords, pauseEndsMs, pendingSwitchWords, plain, restingCardWords, restingSlotWords,
+  runsNow,
+  stateWords, stoppedOrStartedBut, switchOutcomeWords, taskAge, taskRefusalWords, unsaid,
 } from "./words";
 
 const member = (over: Partial<MemberView>): MemberView => ({
@@ -23,7 +21,7 @@ const member = (over: Partial<MemberView>): MemberView => ({
   status: null,
   unread: 0,
   held: null,
-  stopped: false, startedOn: null, restartsAtRest: false, switchingTo: null, atRest: false, note: null, backupOf: null, terminals: [],
+  stopped: false, startedOn: null, restartsAtRest: false, switchingTo: null, atRest: false, note: null, availability: { state: "available" as const }, terminals: [],
   tier: "standard",
   ...over,
 });
@@ -210,7 +208,7 @@ describe("what the window says of an accept and of a member it was asked to chan
     expect(off({ off: "ended", held: "no such folder" })).toEqual(["Terminal closed.", "no such folder"]);
     expect(off({ off: "ready" })).toEqual(["No active task.", "Starts automatically when assigned a task."]);
     expect(off({ role: "lead", off: "ready" })).toEqual(["Ready on demand.", "Starts automatically on its first feature or message."]);
-    expect(off({ role: "lead", backupOf: "lead1", off: "ready" })[0]).toBe("Ready on demand.");
+    expect(off({ role: "lead", off: "ready" })[0]).toBe("Ready on demand.");
     expect(off({ role: "chief", off: "ready" })[0]).toBe("Terminal closed.");
     expect(off({ role: "counsel", off: "ready" })[0]).toBe("Terminal closed.");
     expect(off({ role: "counsel", off: "paused" }, true)[0]).toBe("Project paused.");
@@ -279,408 +277,25 @@ describe("the window's words", () => {
   // local parts so that they read the same in every time zone: Wednesday 13 January 2027.
   const clockAt = (hour: number, minute: number, days = 0) => new Date(2027, 0, 13 + days, hour, minute).getTime();
   const NOW = clockAt(15, 0);
-  const usage = (over: Partial<LimitView> = {}): LimitView => ({
-    kind: "usage", heading: "Usage limit reached", atMs: clockAt(14, 2), task: "T-9",
-    coverage: { state: "held", why: { reason: "noBackup" } }, next: { kind: "afterHeld", task: "T-9" }, ...over,
+  it("uses the current block even when the last terminal was ready", () => {
+    const blocked = member({ off: "ready", running: false, availability: {
+      state: "blocked", kind: "credit", sinceMs: NOW, key: { incident: 3, version: 1 }, task: "T-1", retryAtMs: clockAt(16, 25),
+    } });
+    expect(memberNow(blocked, NOW)).toEqual({ lamp: "cooldown", text: "Blocked · Credits exhausted · T-1 · Retry at 16:25" });
+    expect(limitWords(blocked, NOW)?.retry).toBeNull();
+    expect(pauseEndsMs(blocked)).toBeUndefined();
+    expect(coverageWords({ state: "held", notMovedTo: "w2" }, "T-1")).toBe("T-1 on hold · Not moved to @w2");
+    const sibling = asTerminal(blocked, { task: "T-2", running: true, paneId: "p2", status: { state: "working" }, held: null });
+    expect(memberNow(sibling, NOW).lamp).toBe("working");
   });
-  const said = (limit: LimitView, name = "w3", now = NOW) => limitWords(member({ name, limit }), now);
 
-  it("says nothing where nothing is recorded, and sets no words for an ended pause (QM-A21)", () => {
+  it("keeps an active rate limit distinct from a block or timed rest", () => {
+    const rate = member({ limit: { kind: "rate", task: "T-9", heading: "Rate limited" } });
+    expect(limitWords(rate, NOW)).toMatchObject({ onHold: false, retry: "Try @w1 again now: resumes T-9" });
+    const rest = member({ availability: { state: "resting", untilMs: clockAt(15, 20), kind: "model" } });
+    expect(memberNow(rest, NOW).text).toBe("Model unavailable · Paused until 15:20");
+    expect(pauseEndsMs(rest)).toBe(clockAt(15, 20));
     expect(limitWords(member({}), NOW)).toBeNull();
-    expect(limitWords(member({ cooldownUntilMs: NOW + 60_000 }), NOW)).toBeNull();
-    expect(limitWords(member({ cooldownReason: "quota reached", cooldownUntilMs: NOW }), NOW)).toBeNull();
-    expect(pauseEndsMs(member({}))).toBeUndefined();
-  });
-
-  it("words a refusal whose task its backup took, with the reset its provider stated (QM-A22)", () => {
-    const words = said({
-      kind: "usage", heading: "Fable limit reached", atMs: clockAt(13, 5), task: "T-21", providerResetMs: clockAt(16, 25),
-      coverage: { state: "moved", to: "fe2-b" }, next: { kind: "afterTask", task: "T-21", on: "fe2-b" },
-    }, "fe2")!;
-    expect(limitPlain(words)).toBe("Fable limit reached · refused 13:05 on T-21 · provider resets 16:25 / T-21 now with @fe2-b (backup)");
-    expect(words).toMatchObject({
-      kind: "usage", fromFacts: true, heading: "Fable limit reached", task: "T-21", onHold: false, paused: false, retry: null,
-      next: "Takes new tasks once @fe2-b finishes T-21",
-    });
-    // Each time is a clock time with its instant, for `<time datetime>`: nothing is a duration.
-    expect(words.line.filter((part) => typeof part !== "string")).toEqual([
-      { ms: clockAt(13, 5), text: "13:05" }, { ms: clockAt(16, 25), text: "16:25" },
-    ]);
-    expect(words.line[0]).toBe("Fable limit reached");
-  });
-
-  it("words a held task with no reset, in amber's one case, and names Try again by its task (QM-A23)", () => {
-    const words = said(usage())!;
-    expect(limitPlain(words)).toBe("Usage limit reached · refused 14:02 on T-9 · provider gave no reset time / T-9 on hold · no backup");
-    expect(words).toMatchObject({
-      onHold: true, paused: false, task: "T-9", retry: "Try @w3 again now: resumes T-9",
-      next: "New tasks wait until T-9 is reassigned, resumed or cancelled",
-    });
-    expect(limitPlain(words)).not.toMatch(/pause|countdown|in ~|min\b|cooldown|Reported|scope unknown/i);
-  });
-
-  it("dates a stated reset that has passed and a refusal from an earlier day (QM-A25)", () => {
-    const words = said(usage({ atMs: clockAt(14, 2, -1), providerResetMs: clockAt(16, 25) }), "w3", clockAt(17, 0))!;
-    expect(plain(words.line)).toBe("Usage limit reached · refused Tue 14:02 on T-9 · provider's stated reset 16:25 has passed");
-    // The same reset before it has passed, and one on another day.
-    expect(plain(said(usage({ providerResetMs: clockAt(16, 25) }))!.line)).toContain("provider resets 16:25");
-    expect(plain(said(usage({ providerResetMs: clockAt(9, 30, 2) }))!.line)).toContain("provider resets Fri 09:30");
-    // Beyond a week a weekday would be ambiguous: a date, with its year where that differs.
-    expect(clockTime(clockAt(9, 5, -20), NOW).text).toBe("24 Dec 2026 09:05");
-    expect(clockTime(clockAt(9, 5, -8), NOW).text).toBe("5 Jan 09:05");
-    expect(clockTime(Number.NaN, NOW).text).toBe("an unknown time");
-  });
-
-  it("says that credit does not reset by itself, and shows a reset only where one was stated", () => {
-    const credit = said(usage({ kind: "credit", heading: "Out of credit" }))!;
-    expect(plain(credit.line)).toBe("Out of credit · refused 14:02 on T-9 · does not reset by itself");
-    // Credit is never given a reset, whatever time came beside it; and a refusal with no time still names its task.
-    expect(plain(said(usage({ kind: "credit", heading: "Out of credit", providerResetMs: clockAt(18, 0) }))!.line)).toBe(
-      "Out of credit · refused 14:02 on T-9 · does not reset by itself",
-    );
-    const undated = usage();
-    delete undated.atMs;
-    expect(plain(said(undated)!.line)).toBe("Usage limit reached · on T-9 · provider gave no reset time");
-  });
-
-  it.each<[Coverage, string]>([
-    [{ state: "held", why: { reason: "noBackup" } }, "T-9 on hold · no backup"],
-    [{ state: "held", why: { reason: "backupLeft" } }, "T-9 on hold · backup left"],
-    [{ state: "held", why: { reason: "backupStopped" } }, "T-9 on hold · backup stopped"],
-    [{ state: "held", why: { reason: "backupBusy", task: "T-11" } }, "T-9 on hold · backup busy with T-11"],
-    [{ state: "held", why: { reason: "backupHeld", hold: "model" } }, "T-9 on hold · backup held: model unavailable"],
-    [{ state: "held", why: { reason: "backupHeld", hold: "errors" } }, "T-9 on hold · backup held: repeated errors"],
-    [{ state: "held", why: { reason: "backupHeld", hold: "other" } }, "T-9 on hold · backup held: on hold"],
-    [{ state: "held", why: { reason: "alreadyMoved" } }, "T-9 on hold · already moved once"],
-    [{ state: "held", why: { reason: "alreadySwapped" } }, "T-9 on hold · already swapped"],
-    [{ state: "held", why: { reason: "moveNotCommitted", to: "w1-b" } }, "T-9 on hold · move to @w1-b not completed"],
-    [{ state: "moving", to: "w1-b" }, "Moving T-9 to @w1-b"],
-    [{ state: "blocked", to: "w1-b" }, "Move of T-9 to @w1-b blocked: its terminal did not confirm its stop"],
-    [{ state: "moved", to: "w1-b" }, "T-9 now with @w1-b (backup)"],
-    [{ state: "moved", to: "w4", by: "chief" }, "T-9 moved to @w4 by @chief"],
-    [{ state: "moved", to: "w4", by: "you" }, "T-9 moved to @w4 by you"],
-  ])("has one phrase for the coverage %j", (coverage, phrase) => {
-    expect(coverageWords(coverage, "T-9")).toBe(phrase);
-    expect(said(usage({ coverage }))?.coverage).toBe(phrase);
-    // Only a task that stays with its member, not running, is on hold: held, or its move blocked.
-    expect(said(usage({ coverage }))?.onHold).toBe(coverage.state === "held" || coverage.state === "blocked");
-  });
-
-  it("words a standing seat with no task, a card's short form, and a member the ledger let go of", () => {
-    expect(coverageWords({ state: "swapped", runsOn: "lead1-b" }, null)).toBe("Seat now runs its backup's model; the refused runs are on @lead1-b");
-    expect(coverageWords({ state: "held", why: { reason: "noBackup" } }, null)).toBe("Its work on hold · no backup");
-    expect(coverageWords({ state: "blocked", to: "lead1-b" }, null)).toBe("Move of its work to @lead1-b blocked: its terminal did not confirm its stop");
-    expect(coverageWords({ state: "held", why: { reason: "backupBusy", task: "T-11" } }, "T-9", true)).toBe("On hold · backup busy with T-11");
-    expect(coverageWords({ state: "moving", to: "w1-b" }, "T-9", true)).toBe("Moving to @w1-b");
-    expect(coverageWords({ state: "moved", to: "" }, "T-9")).toBe("T-9 now with a member no longer on the team (backup)");
-  });
-
-  it("words the host's next try for the slot, and never works one out or gives a time", () => {
-    const next = (kind: LimitView["next"]) => said(usage({ next: kind }))?.next;
-    expect(next({ kind: "triesFirst" })).toBe("Its next new task tries @w3 first.");
-    expect(next({ kind: "afterTask", task: "T-21", on: "w3-b" })).toBe("Takes new tasks once @w3-b finishes T-21");
-    expect(next({ kind: "afterHeld", task: "T-9" })).toBe("New tasks wait until T-9 is reassigned, resumed or cancelled");
-    expect(next({ kind: "notRunning" })).toBeNull();
-    // A host that omitted it says nothing of the slot.
-    expect(limitWords(member({ limit: { ...usage(), next: undefined } as unknown as LimitView }), NOW)?.next).toBeNull();
-  });
-
-  it("offers Try again from the facts alone: a held task, a refused seat, a live rate error", () => {
-    const retry = (limit: LimitView, name = "w3") => said(limit, name)?.retry;
-    expect(retry(usage())).toBe("Try @w3 again now: resumes T-9");
-    expect(retry(usage({ coverage: { state: "blocked", to: "w3-b" } }))).toBe("Try @w3 again now: resumes T-9");
-    expect(retry(usage({ coverage: { state: "moving", to: "w3-b" } }))).toBeNull();
-    expect(retry(usage({ coverage: { state: "moved", to: "w3-b" } }))).toBeNull();
-    // A standing seat has no task: its name alone.
-    const seat = { ...usage(), next: { kind: "notRunning" } } as LimitView;
-    delete seat.task;
-    expect(retry(seat, "chief")).toBe("Try @chief again now");
-    expect(said(seat, "chief")).toMatchObject({ coverage: "Its work on hold · no backup", onHold: true, task: null });
-    expect(plain(said(seat, "chief")!.line)).toBe("Usage limit reached · refused 14:02 · provider gave no reset time");
-  });
-
-  it("offers no Try again for a Lead's swapped seat, and keeps it for a later hold already swapped", () => {
-    const seat = { ...usage(), next: { kind: "notRunning" } } as LimitView;
-    delete seat.task;
-    // The swap is done: the seat runs on its backup's model, nothing is held, and nothing waits to be tried.
-    const swapped = said({ ...seat, coverage: { state: "swapped", runsOn: "lead1-b" } }, "lead1")!;
-    expect(swapped).toMatchObject({
-      retry: null, onHold: false, paused: false, task: null,
-      coverage: "Seat now runs its backup's model; the refused runs are on @lead1-b",
-    });
-    expect(plain(swapped.line)).toBe("Usage limit reached · refused 14:02 · provider gave no reset time");
-    // A later refusal of the swapped seat is a hold of its own: that one can be tried again.
-    expect(said({ ...seat, coverage: { state: "held", why: { reason: "alreadySwapped" } } }, "lead1")).toMatchObject({
-      retry: "Try @lead1 again now", onHold: true, coverage: "Blocked · both routes tried",
-    });
-    // What the other facts offer is as it was: a blocked seat, and the board's own pause.
-    expect(said({ ...seat, coverage: { state: "blocked", to: "lead1-b" } }, "lead1")?.retry).toBe("Try @lead1 again now");
-    expect(said({ kind: "model", heading: "Model unavailable", next: { kind: "notRunning" } }, "lead1")?.retry).toBe("Try @lead1 again now: ends its board pause");
-  });
-
-  describe("names and words that agree", () => {
-    it("shows on Try again the start of its accessible name, the member's own, for a primary, a backup and a seat", () => {
-      const seat = { ...usage(), next: { kind: "notRunning" } } as LimitView;
-      delete seat.task;
-      const model: LimitView = { kind: "model", heading: "Model unavailable", next: { kind: "notRunning" } };
-      const rate: LimitView = { kind: "rate", heading: "Rate limited by provider", task: "T-12", next: { kind: "afterTask", task: "T-12", on: "w4" } };
-      // The member, its facts, the words shown, and what the name adds: every fact that offers a retry.
-      const offered: Array<[string, LimitView, string, string]> = [
-        ["w3", usage(), "Try @w3 again now", ": resumes T-9"],
-        ["w3-b", usage({ coverage: { state: "held", why: { reason: "alreadyMoved" } } }), "Try @w3-b again now", ": resumes T-9"],
-        ["w3", usage({ coverage: { state: "blocked", to: "w3-b" } }), "Try @w3 again now", ": resumes T-9"],
-        ["w4", rate, "Try @w4 again now", ": resumes T-12"],
-        ["w5", model, "Try @w5 again now", ": ends its board pause"],
-        ["chief", seat, "Try @chief again now", ""],
-        ["lead1", { ...seat, coverage: { state: "held", why: { reason: "alreadySwapped" } } }, "Try @lead1 again now", ""],
-      ];
-      for (const [name, limit, shown, does] of offered) {
-        expect(tryAgainWords(name), name).toBe(shown);
-        // The name the spec gives it, unchanged: the words shown, in one piece and in order, then what it does.
-        expect(said(limit, name)?.retry, name).toBe(`${shown}${does}`);
-      }
-      // A backup's words are never in its primary's name, nor a primary's in its backup's: saying either picks one button.
-      const names = offered.map(([name, limit]) => [name, said(limit, name)!.retry!] as const);
-      for (const [name] of names) {
-        expect(names.filter(([, retry]) => retry.includes(tryAgainWords(name))).map(([other]) => other), name).toEqual(names.filter(([other]) => other === name).map(([other]) => other));
-      }
-    });
-  });
-
-  it("words a live rate limit with its task and nothing else: no coverage, reset, hold or pause (QM-A07, QM-A34)", () => {
-    const rate = said({ kind: "rate", heading: "Rate limited by provider", task: "T-9", next: { kind: "afterTask", task: "T-9", on: "w3" } })!;
-    expect(limitPlain(rate)).toBe("Rate limited by provider on T-9");
-    expect(rate).toMatchObject({ coverage: null, onHold: false, paused: false, retry: "Try @w3 again now: resumes T-9", next: "Takes new tasks once @w3 finishes T-9" });
-    expect(limitPlain(rate)).not.toMatch(/limit reached|reset|refused|on hold|pause/i);
-  });
-
-  it.each([
-    ["model", "Model unavailable"], ["errors", "Paused after errors"], ["legacy", "On hold"],
-  ] as const)("keeps a %s hold as the board's pause, with the clock time it ends and no words once it has", (kind, heading) => {
-    const limit: LimitView = { kind, heading, pauseUntilMs: clockAt(15, 30), next: { kind: "notRunning" } };
-    const words = said(limit, "w5")!;
-    expect(limitPlain(words)).toBe(`${heading} · Board pause ends 15:30`);
-    expect(words).toMatchObject({ paused: true, onHold: false, coverage: null, next: null, task: null, retry: "Try @w5 again now: ends its board pause" });
-    expect(said(limit, "w5", clockAt(15, 30))).toBeNull();
-    expect(pauseEndsMs(member({ limit }))).toBe(clockAt(15, 30));
-    // A usage limit ends at no time the board set, whatever an older field beside it says.
-    expect(pauseEndsMs(member({ limit: usage(), cooldownUntilMs: clockAt(16, 0) }))).toBeUndefined();
-  });
-
-  it.each([
-    ["quota reached; resets in about 70 h 5 min", "On hold"],
-    ["quota exhausted", "On hold"],
-    ["its quota ran out, and resets in about 40 h 0 min", "On hold"],
-    ["quota reached: private harness reply\nsecret", "On hold"],
-    ["Fable limit reached · routing pause 60 min · provider reset about 70 h 5 min after refusal", "On hold"],
-    ["account quota reached · routing pause 7 min · provider reset about 0 h 7 min after refusal", "On hold"],
-    ["account out of credit: private reply", "On hold"],
-    ["its model is unavailable or has been moved", "Model unavailable"],
-    ["model unavailable or moved", "Model unavailable"],
-    ["repeated harness errors", "Paused after errors"],
-    ["switched to backup by you", "On hold"],
-    ["harness reported an error: private details", "On hold"],
-    ["Fable limit reached and more", "On hold"],
-    ["some provider said: you are out of everything", "On hold"],
-  ])("reads an older host's %j as a heading and a pause only (QM-A26)", (cooldownReason, heading) => {
-    const words = limitWords(member({ cooldownReason, cooldownUntilMs: clockAt(15, 14) }), NOW)!;
-    expect(limitPlain(words)).toBe(`${heading} · Board pause ends 15:14`);
-    expect(words).toMatchObject({ fromFacts: false, paused: true, onHold: false, coverage: null, next: null, task: null, retry: null });
-    // No retry or next-task words, no refusal claimed for the member, no reset made from a duration, and none of what the old board stored.
-    expect(limitPlain(words)).not.toMatch(/retry|next|tries|resets|refused|scope unknown|Reported|cooldown|routing pause|switched|private|secret|\d h /i);
-    expect(limitPlain(limitWords(member({ cooldownReason }), NOW)!)).toBe(heading);
-    expect(limitWords(member({ cooldownReason, cooldownUntilMs: NOW }), NOW)).toBeNull();
-  });
-
-  it("reads the host's facts before any older field sent beside them", () => {
-    const both = member({ name: "w3", limit: usage(), cooldownReason: "quota reached; resets in about 70 h 5 min", cooldownUntilMs: clockAt(16, 0) });
-    expect(limitPlain(limitWords(both, NOW)!)).toBe("Usage limit reached · refused 14:02 on T-9 · provider gave no reset time / T-9 on hold · no backup");
-  });
-
-  it("does not call a member the board pauses ready, and pauses no one for a usage, credit or rate limit", () => {
-    const off = { running: false, paneId: null } as const;
-    const older = { ...off, cooldownReason: "quota reached", cooldownUntilMs: NOW + 60_000 };
-    expect(memberNow(member({ ...older, off: "ready" }), NOW)).toEqual({ text: "Board pause", lamp: "cooldown" });
-    expect(memberNow(member({ ...older, off: "ready" }), NOW + 60_000)).toEqual({ text: "Ready", lamp: "ready" });
-    const model: LimitView = { kind: "model", heading: "Model unavailable", pauseUntilMs: NOW + 60_000, next: { kind: "notRunning" } };
-    expect(memberNow(member({ ...off, off: "ready", limit: model }), NOW)).toEqual({ text: "Board pause", lamp: "cooldown" });
-    // A refusal is a fact, not a rest: its next task tries it.
-    expect(memberNow(member({ ...off, off: "ready", limit: usage({ coverage: { state: "moved", to: "w3-b" } }) }), NOW)).toEqual({ text: "Ready", lamp: "ready" });
-    expect(memberNow(member({ ...older, off: "paused" }), NOW)).toEqual({ text: "Paused", lamp: "paused" });
-    expect(memberNow(member({ ...older, stopped: true, off: "stopped" }), NOW)).toEqual({ text: "Stopped", lamp: "stopped" });
-    expect(memberNow(member({ ...older, running: true, paneId: "p1", status: { state: "error", msg: "rate limit" } }), NOW)).toEqual({ text: "Error: rate limit", lamp: "out" });
-  });
-
-  it("keeps a task's limit on that task's terminal, and a pause on each of the member's", () => {
-    const first = { paneId: "p1", task: "T-1", held: null, status: { state: "working" }, running: true } as const;
-    const ninth = { ...first, paneId: "p9", task: "T-9", movingTo: "w3-b" };
-    const who = member({ name: "w3", terminals: [first, ninth], limit: usage(), cooldownReason: "quota reached", cooldownUntilMs: NOW + 60_000 });
-    expect(limitWords(asTerminal(who, ninth), NOW)?.task).toBe("T-9");
-    // Nothing of T-9's is left on T-1's card, not even an older field to be read as a pause.
-    expect(limitWords(asTerminal(who, first), NOW)).toBeNull();
-    expect(asTerminal(who, first)).not.toHaveProperty("cooldownReason");
-    const paused = member({ terminals: [first, ninth], limit: { kind: "errors", heading: "Paused after errors", pauseUntilMs: NOW + 60_000, next: { kind: "notRunning" } } });
-    expect(limitWords(asTerminal(paused, first), NOW)?.heading).toBe("Paused after errors");
-    expect(limitWords(asTerminal(paused, ninth), NOW)?.heading).toBe("Paused after errors");
-    // A move that waits for the turn's end is that terminal's own.
-    expect(movingWords(ninth)).toBe("T-9 moves to @w3-b after this turn");
-    expect(movingWords(first)).toBeNull();
-    expect(movingWords(null)).toBeNull();
-  });
-
-  it("says a held task is on hold where its terminal was ended, and promises no start", () => {
-    const held = member({ name: "w3", running: false, paneId: null, off: "ended", limit: usage() });
-    expect(notRunningWords(held)).toEqual(["On hold.", "T-9 on hold · no backup. Nothing retries it by itself."]);
-    const blocked = member({ ...held, limit: usage({ coverage: { state: "blocked", to: "w3-b" } }) });
-    expect(notRunningWords(blocked)[1]).toBe("Move of T-9 to @w3-b blocked: its terminal did not confirm its stop. Nothing retries it by itself.");
-    // The person's Stop and a paused project keep their own words.
-    expect(notRunningWords(member({ ...held, stopped: true, off: "stopped" }))[0]).toBe("Stopped.");
-    expect(notRunningWords(member({ ...held, off: "paused" }), true)[0]).toBe("Project paused.");
-    expect(notRunningWords(member({ ...held, limit: usage({ coverage: { state: "moved", to: "w3-b" } }), off: "ready" }))[0]).toBe("No active task.");
-  });
-
-  it("words each task's move from the host's reply, the asked-for backup apart from who holds it (QM-A19)", () => {
-    const move = (over: Partial<MoveView>): MoveView => ({ task: "T-9", to: "w1-b", assignee: "w1", outcome: "blocked", ...over });
-    expect(moveWords(move({ outcome: "moved", assignee: "w1-b" }))).toEqual({ tone: "ok", text: "Moved T-9 to @w1-b." });
-    expect(moveWords(move({ outcome: "afterTurn" }))).toEqual({ tone: "pending", text: "T-9 moves to @w1-b after this turn; it is with @w1 until then." });
-    expect(moveWords(move({ outcome: "blocked", why: "its terminal did not confirm its stop" }))).toEqual({
-      tone: "bad", text: "T-9 was not moved to @w1-b (blocked) and is with @w1: its terminal did not confirm its stop.",
-    });
-    expect(moveWords(move({ outcome: "notEligible", why: "T-9 is not under way" }))).toEqual({
-      tone: "bad", text: "T-9 was not moved to @w1-b (not eligible) and is with @w1: T-9 is not under way.",
-    });
-    expect(moveWords(move({ outcome: "notEligible" })).text).toBe("T-9 was not moved to @w1-b (not eligible) and is with @w1.");
-    // Reported moved while the board has it elsewhere: both are said, and it is not a success.
-    expect(moveWords(move({ outcome: "moved" }))).toEqual({ tone: "bad", text: "T-9: its move to @w1-b was reported done, and the board has it with @w1." });
-    expect(moveWords(move({ outcome: "blocked", assignee: "" })).text).toBe("T-9 was not moved to @w1-b (blocked) and is with no member.");
-    // No list: nothing was under way; or an older host, which does not say how each move went.
-    expect(movesWords(member({ name: "w1" }), undefined)).toEqual([{ tone: "pending", text: "@w1 has no current task to move." }]);
-    expect(movesWords(member({ name: "w1" }), [])).toEqual([{ tone: "pending", text: "@w1 has no current task to move." }]);
-    expect(movesWords(member({ name: "w1", cooldownReason: "switched to backup by you" }), undefined)[0]?.text).toBe(
-      "@w1's tasks under way move to its backup, each as its terminal comes to rest, or now. This host does not say how each move went.",
-    );
-    expect(movesWords(member({ name: "w1" }), [move({ outcome: "moved", assignee: "w1-b" }), move({ task: "T-12", outcome: "blocked" })]).map((one) => one.tone)).toEqual(["ok", "bad"]);
-  });
-
-  // Try again's result (`QM-09`, `QM-A20`): the member as the window had it when it was pressed,
-  // against the member in the host's reply. A running flag in the reply is no restart by itself.
-  const started = (shown: MemberView, failed: string | null = null) => ({ reply: "memberStarted", member: shown, failed }) as const;
-  const pane = (paneId: string, task: string | null, running = true) => ({ paneId, task, held: null, status: null, running });
-  const without = ({ limit: _gone, ...rest }: MemberView): MemberView => rest;
-  const STILL_HELD = "Still showing for @w3: Usage limit reached · refused 14:02 on T-9 · provider gave no reset time / T-9 on hold · no backup.";
-
-  it("separates what Try again cleared from what it restarted, and gives a failed start its own reason (QM-A20)", () => {
-    // Its held task's terminal has ended: pane p9 keeps its last screen.
-    const held = member({ name: "w3", running: false, paneId: "p9", terminals: [pane("p9", "T-9", false)], limit: usage() });
-    // A clean start: the hold is gone from the reply, and its task runs in a new pane.
-    expect(triedAgainWords(held, started(member({ name: "w3", running: true, paneId: "p10", terminals: [pane("p10", "T-9")] })), NOW)).toEqual([
-      { tone: "ok", text: "Hold cleared: T-9." }, { tone: "ok", text: "T-9 restarted on @w3." },
-    ]);
-    // An unconfirmed stop and a failed launch each keep the host's own reason. With `failed` set the
-    // task stays held: nothing is cleared or restarted, and the hold is still said.
-    expect(triedAgainWords(held, started(held, "T-9: its terminal did not confirm its stop"), NOW)).toEqual([
-      { tone: "bad", text: "@w3 failed to start: T-9: its terminal did not confirm its stop" }, { tone: "pending", text: STILL_HELD },
-    ]);
-    expect(triedAgainWords(held, started(held, "T-9: no such folder"), NOW)).toEqual([
-      { tone: "bad", text: "@w3 failed to start: T-9: no such folder" }, { tone: "pending", text: STILL_HELD },
-    ]);
-    // Cleared, with no terminal shown running: said as cleared, and no restart is claimed.
-    expect(triedAgainWords(held, started(without(held)), NOW)).toEqual([
-      { tone: "ok", text: "Hold cleared: T-9." }, { tone: "pending", text: "The board's reply shows no terminal running for T-9 on @w3." },
-    ]);
-    // Neither cleared nor running: no success of any kind.
-    expect(triedAgainWords(held, started(held), NOW)).toEqual([
-      { tone: "pending", text: "The board's reply shows no terminal running for T-9 on @w3." }, { tone: "pending", text: STILL_HELD },
-    ]);
-    // A pause cleared is only that, whether or not a task's terminal ran throughout.
-    const pauseLimit: LimitView = { kind: "model", heading: "Model unavailable", pauseUntilMs: NOW + 60_000, next: { kind: "notRunning" } };
-    const paused = member({ name: "w5", running: true, paneId: "p3", terminals: [pane("p3", "T-3")], limit: pauseLimit });
-    expect(triedAgainWords(paused, started(without(paused)), NOW)).toEqual([{ tone: "ok", text: "Board pause ended for @w5." }]);
-    expect(triedAgainWords(member({ name: "w5", limit: pauseLimit }), started(member({ name: "w5", running: false, paneId: null })), NOW)).toEqual([
-      { tone: "ok", text: "Board pause ended for @w5." },
-    ]);
-    // A cleared pause with a failed start: both, each as it is.
-    expect(triedAgainWords(paused, started(without(paused), "T-3: no such folder"), NOW)).toEqual([
-      { tone: "ok", text: "Board pause ended for @w5." }, { tone: "bad", text: "@w5 failed to start: T-3: no such folder" },
-    ]);
-    // Nothing known of the member before, and nothing in the reply: only that it was asked.
-    expect(triedAgainWords(null, started(member({ name: "w3", running: false })), NOW)).toEqual([{ tone: "pending", text: "Asked the board to try @w3 again." }]);
-    // Nothing known of it before: a running terminal in the reply is no evidence of a start.
-    expect(triedAgainWords(null, started(member({ name: "w3", running: true, paneId: "p9", terminals: [pane("p9", "T-9")] })), NOW)).toEqual([
-      { tone: "pending", text: "Asked the board to try @w3 again." },
-    ]);
-  });
-
-  it("claims a restart only where the reply shows a new running terminal for the task or seat tried (QM-A20)", () => {
-    const rate: LimitView = { kind: "rate", heading: "Rate limited by provider", task: "T-12", next: { kind: "afterTask", task: "T-12", on: "w4" } };
-    const STILL_RATE = "Still showing for @w4: Rate limited by provider on T-12.";
-    const SAME = "T-12 was already running on @w4: the board's reply shows no new start.";
-    // A live rate error: its task's terminal ran before, in pane p12.
-    const live = member({ name: "w4", running: true, paneId: "p12", terminals: [pane("p12", "T-12")], limit: rate });
-    // The same pane and the same fact: nothing was cleared and nothing restarted.
-    expect(triedAgainWords(live, started(live), NOW)).toEqual([{ tone: "pending", text: SAME }, { tone: "pending", text: STILL_RATE }]);
-    // The fact is gone and the pane is the same one: cleared, and still no restart.
-    expect(triedAgainWords(live, started(without(live)), NOW)).toEqual([
-      { tone: "ok", text: "Cleared for @w4: Rate limited by provider." }, { tone: "pending", text: SAME },
-    ]);
-    // A new pane for that task is a restart, whether or not the fact is still recorded.
-    const anew = { ...live, paneId: "p13", terminals: [pane("p13", "T-12")] };
-    expect(triedAgainWords(live, started(anew), NOW)).toEqual([{ tone: "ok", text: "T-12 restarted on @w4." }, { tone: "pending", text: STILL_RATE }]);
-    expect(triedAgainWords(live, started(without(anew)), NOW)).toEqual([
-      { tone: "ok", text: "Cleared for @w4: Rate limited by provider." }, { tone: "ok", text: "T-12 restarted on @w4." },
-    ]);
-    // Another task's new pane is not this task's restart.
-    expect(triedAgainWords(live, started({ ...live, terminals: [pane("p12", "T-12"), pane("p14", "T-13")] }), NOW)).toEqual([
-      { tone: "pending", text: SAME }, { tone: "pending", text: STILL_RATE },
-    ]);
-    // A restart and a failure of another of its terminals: each is said, neither hides the other.
-    expect(triedAgainWords(live, started(anew, "T-13: no such folder"), NOW)).toEqual([
-      { tone: "ok", text: "T-12 restarted on @w4." }, { tone: "bad", text: "@w4 failed to start: T-13: no such folder" }, { tone: "pending", text: STILL_RATE },
-    ]);
-
-    // A standing member is named by itself, with no task: its own terminal is the one compared.
-    const seatLimit = { ...usage(), next: { kind: "notRunning" } } as LimitView;
-    delete seatLimit.task;
-    const STILL_SEAT = "Still showing for @chief: Usage limit reached · refused 14:02 · provider gave no reset time / Its work on hold · no backup.";
-    const SAME_SEAT = "@chief was already running: the board's reply shows no new start.";
-    const chief = member({ name: "chief", role: "chief", tier: null, running: true, paneId: "pc", terminals: [pane("pc", null)], limit: seatLimit });
-    expect(triedAgainWords(chief, started(chief), NOW)).toEqual([{ tone: "pending", text: SAME_SEAT }, { tone: "pending", text: STILL_SEAT }]);
-    expect(triedAgainWords(chief, started(without(chief)), NOW)).toEqual([{ tone: "ok", text: "Hold cleared: @chief." }, { tone: "pending", text: SAME_SEAT }]);
-    expect(triedAgainWords(chief, started({ ...without(chief), paneId: "pd", terminals: [pane("pd", null)] }), NOW)).toEqual([
-      { tone: "ok", text: "Hold cleared: @chief." }, { tone: "ok", text: "@chief restarted." },
-    ]);
-    // Its terminal had ended and the reply shows it running in a new pane.
-    const ended = { ...chief, running: false, terminals: [pane("pc", null, false)] };
-    expect(triedAgainWords(ended, started({ ...without(chief), paneId: "pd", terminals: [pane("pd", null)] }), NOW)).toEqual([
-      { tone: "ok", text: "Hold cleared: @chief." }, { tone: "ok", text: "@chief restarted." },
-    ]);
-    // A reply that only says "running", with no pane to tell one terminal from another, proves no start.
-    expect(triedAgainWords({ ...chief, paneId: null, terminals: [] }, started({ ...without(chief), paneId: null, terminals: [] }), NOW)).toEqual([
-      { tone: "ok", text: "Hold cleared: @chief." }, { tone: "pending", text: SAME_SEAT },
-    ]);
-    expect(triedAgainWords(chief, started(chief, "its terminal did not confirm its stop"), NOW)).toEqual([
-      { tone: "bad", text: "@chief failed to start: its terminal did not confirm its stop" }, { tone: "pending", text: STILL_SEAT },
-    ]);
-  });
-
-  it("words a Lead's switch to backup from the member the host replied with: waiting or done, and never \"switched\"", () => {
-    const lead = (over: Partial<MemberView> = {}) => member({ name: "lead1", role: "lead", tier: null, harness: "codex", model: "gpt-5.6", modelName: "GPT-5.6", effort: "high", ...over });
-    // Put off to the turn's end: the reply's own target, as the host wrote it.
-    expect(seatSwitchWords(lead({ harness: "pi", model: "luna", modelName: null, effort: null, switchingTo: "codex (gpt-5.6 · high)" }))).toEqual({
-      tone: "pending", text: "@lead1 changes to its backup's codex (gpt-5.6 · high) after its current turn.",
-    });
-    // Done: what the reply shows the member on now.
-    expect(seatSwitchWords(lead())).toEqual({ tone: "ok", text: "@lead1 is now on its backup's Codex · GPT-5.6 · high." });
-    // Done, with its terminal still as it was started: said as set, with when it takes effect, and no launch is promised.
-    expect(seatSwitchWords(lead({ startedOn: "pi (luna)" }))).toEqual({
-      tone: "pending", text: "@lead1 is set to its backup's Codex · GPT-5.6 · high (from next start).",
-    });
-    expect(seatSwitchWords(lead({ startedOn: "pi (luna)", restartsAtRest: true }))).toEqual({
-      tone: "pending", text: "@lead1 is set to its backup's Codex · GPT-5.6 · high (restarts after turn).",
-    });
-    for (const one of [lead(), lead({ switchingTo: "codex (gpt-5.6 · high)" }), lead({ startedOn: "pi (luna)" })]) {
-      expect(seatSwitchWords(one).text).not.toMatch(/switched/i);
-    }
   });
 
   it("words the refused attempt a task carries: its origin on a moved task, its hold on a held one (QM-A22)", () => {
@@ -690,7 +305,7 @@ describe("the window's words", () => {
     const refusal = (coverage: Coverage) => ({ member: "fe2", heading: "Fable limit reached", atMs: clockAt(13, 5), coverage });
     const moved = taskRefusalWords(task({ refusal: refusal({ state: "moved", to: "fe2-b" }) }), NOW)!;
     expect(plain(moved.card)).toBe("from @fe2 · Fable limit reached 13:05");
-    expect(moved.detail.map(plain)).toEqual(["Fable limit reached · refused 13:05 on @fe2", "T-21 now with @fe2-b (backup)"]);
+    expect(moved.detail.map(plain)).toEqual(["Fable limit reached · refused 13:05 on @fe2", "T-21 now with @fe2-b"]);
     expect(moved).toMatchObject({ onHold: false, canGive: false });
     // A move someone asked for says who, in the same words as `cf4` (`task_refusal_words`).
     const given = taskRefusalWords(task({ assignee: "w4", refusal: refusal({ state: "moved", to: "w4", by: "you" }) }), NOW)!;
@@ -700,16 +315,16 @@ describe("the window's words", () => {
       "from @fe2 · Fable limit reached 13:05 · moved by @chief",
     );
     // The host's own word decides, never who has the task: a hold it still records reads as a hold.
-    expect(taskRefusalWords(task({ assignee: "w4", refusal: refusal({ state: "held", why: { reason: "noBackup" } }) }), NOW)).toMatchObject({ onHold: true, canGive: true });
-    const held = taskRefusalWords(task({ assignee: "fe2", refusal: refusal({ state: "held", why: { reason: "noBackup" } }) }), NOW)!;
-    expect(plain(held.card)).toBe("On hold · no backup");
+    expect(taskRefusalWords(task({ assignee: "w4", refusal: refusal({ state: "held" }) }), NOW)).toMatchObject({ onHold: true, canGive: true });
+    const held = taskRefusalWords(task({ assignee: "fe2", refusal: refusal({ state: "held" }) }), NOW)!;
+    expect(plain(held.card)).toBe("On hold");
     expect(held).toMatchObject({ onHold: true, canGive: true });
     expect(taskRefusalWords(task({ assignee: "fe2", refusal: refusal({ state: "blocked", to: "fe2-b" }) }), NOW)).toMatchObject({ onHold: true, canGive: true });
     expect(taskRefusalWords(task({ assignee: "fe2", refusal: refusal({ state: "moving", to: "fe2-b" }) }), NOW)).toMatchObject({ onHold: false, canGive: false });
     expect(plain(taskRefusalWords(task({ refusal: { ...refusal({ state: "moved", to: "fe2-b" }), atMs: clockAt(13, 5, -1) } }), NOW)!.card)).toBe("from @fe2 · Fable limit reached Tue 13:05");
     // A task that is over is not on hold, and cannot be given: only its record is kept.
     for (const state of ["cancelled", "finished", "checked"] as const) {
-      expect(taskRefusalWords(task({ state, assignee: "fe2", refusal: refusal({ state: "held", why: { reason: "noBackup" } }) }), NOW)).toMatchObject({ onHold: false, canGive: false });
+      expect(taskRefusalWords(task({ state, assignee: "fe2", refusal: refusal({ state: "held" }) }), NOW)).toMatchObject({ onHold: false, canGive: false });
     }
     // An older host sends none, and a rate limit never puts one on its task.
     expect(taskRefusalWords(task({}), NOW)).toBeNull();
@@ -720,7 +335,7 @@ describe("the window's words", () => {
       id: "T-5", title: "t", brief: "", state: "lined", assignee: null, result: null, changedAtMs: 0, checked: null,
       routed: { role: "frontend", tier: "standard", asked: null }, slotWait: { reason: "resting", member: "fe2, fe3", until_ms: clockAt(15, 40) }, ...over,
     });
-    const fe2 = member({ name: "fe2", limit: { kind: "model", heading: "Model unavailable", pauseUntilMs: clockAt(15, 40), next: { kind: "notRunning" } } });
+    const fe2 = member({ name: "fe2", availability: { state: "resting", kind: "model", untilMs: clockAt(15, 40) }, limit: { kind: "model", heading: "Model unavailable", pauseUntilMs: clockAt(15, 40) } });
     const fe3 = member({ name: "fe3", model: "small" });
     expect(restingCardWords(lined(), [fe2, fe3], NOW)).toBe("@fe2 · Model unavailable\n@fe3 · Board pause");
     expect(restingCardWords(lined({ assignee: "fe2", routed: null, slotWait: { reason: "resting", member: "fe2" } }), [fe2], NOW)).toBe("Model unavailable");
@@ -894,13 +509,13 @@ describe("pending switch and SwitchStart outcome words (SW-02, SW-04)", () => {
     expect(
       pendingSwitchWords({
         switchingTo: "pi (openai/luna)",
-        pendingSwitch: { to: "pi (openai/luna)", skipHistory: false, swap: false, waitingOn: "working" },
+        pendingSwitch: { to: "pi (openai/luna)", skipHistory: false, waitingOn: "working" },
       }),
     ).toBe("Switching to pi (openai/luna) after this turn — working");
     expect(
       pendingSwitchWords({
         switchingTo: null,
-        pendingSwitch: { to: "claude (opus)", skipHistory: true, swap: false },
+        pendingSwitch: { to: "claude (opus)", skipHistory: true },
       }),
     ).toBe("Switching to claude (opus) after this turn");
   });
@@ -909,7 +524,7 @@ describe("pending switch and SwitchStart outcome words (SW-02, SW-04)", () => {
     const chief = member({ name: "chief", role: "chief", tier: null, harness: "pi", model: "openai/luna", modelName: "openai/luna", effort: "low" });
     expect(
       switchOutcomeWords(
-        { ...chief, switchingTo: "pi (openai/luna)", pendingSwitch: { to: "pi (openai/luna)", skipHistory: false, swap: false, waitingOn: "working" } },
+        { ...chief, switchingTo: "pi (openai/luna)", pendingSwitch: { to: "pi (openai/luna)", skipHistory: false, waitingOn: "working" } },
         { kind: "deferred" },
       ),
     ).toEqual({

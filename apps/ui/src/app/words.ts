@@ -1,22 +1,18 @@
 // Plain-English labels for board views. Nothing here decides state — the host does.
 
-import type { BackupHold } from "../bindings/BackupHold";
 import type { BoardLinkView } from "../bindings/BoardLinkView";
 import type { BoardReply } from "../bindings/BoardReply";
 import type { Coverage } from "../bindings/Coverage";
 import type { HarnessView } from "../bindings/HarnessView";
-import type { HeldWhy } from "../bindings/HeldWhy";
 import type { LimitKind } from "../bindings/LimitKind";
 import type { MemberView } from "../bindings/MemberView";
-import type { MoveView } from "../bindings/MoveView";
-import type { NextTry } from "../bindings/NextTry";
 import type { Off } from "../bindings/Off";
 import type { SwitchStart } from "../bindings/SwitchStart";
 import type { TaskOutcome } from "../bindings/TaskOutcome";
 import type { TaskState } from "../bindings/TaskState";
 import type { TaskView } from "../bindings/TaskView";
 import type { TerminalView } from "../bindings/TerminalView";
-import { effectiveRole, outlivesTasks } from "./roles";
+import { effectiveRole } from "./roles";
 
 /** Kanban columns in lifecycle order. */
 export const COLUMNS: Array<{ state: TaskState; title: string }> = [
@@ -213,220 +209,81 @@ const at = (name: string) => (name ? `@${name}` : "a member no longer on the tea
 /** Who asked for a move, as the person reads it: themselves as "you". */
 const mover = (by: string) => (by === PERSON ? PERSON : at(by));
 
-const BACKUP_HOLD: Record<BackupHold, string> = { model: "model unavailable", errors: "repeated errors", other: "on hold" };
-
-/** The host names the backup only where it recorded it (`HeldWhy`): no name is looked up in the team. */
-function heldWhyWords(why: HeldWhy): string {
-  switch (why.reason) {
-    case "noBackup":
-      return "no backup";
-    case "backupLeft":
-      return "backup left";
-    case "backupStopped":
-      return "backup stopped";
-    case "backupBusy":
-      return `backup busy with ${why.task}`;
-    case "backupHeld":
-      return `backup held: ${BACKUP_HOLD[why.hold] ?? "on hold"}`;
-    case "alreadyMoved":
-      return "already moved once";
-    case "alreadySwapped":
-      return "already swapped";
-    case "moveNotCommitted":
-      return `move to ${at(why.to)} not completed`;
-    default:
-      return "held by the board";
-  }
-}
-
-/**
- * One phrase for each `Coverage` and `HeldWhy`, as the host recorded it (`QM-08`): the words of
- * `coverage_words` in `cf4`'s `render.rs`, begun as a line of their own. `task` is none for a
- * standing member's own attempt ("its work"). `short` leaves the task's number out, where its
- * own card says it.
- */
 export function coverageWords(coverage: Coverage, task: string | null, short = false): string {
   const what = task ?? "its work";
   const first = task ?? "Its work";
   switch (coverage.state) {
     case "held":
-      if (task === null && coverage.why.reason === "alreadySwapped") return "Blocked · both routes tried";
-      return `${short ? "On hold" : `${first} on hold`} · ${heldWhyWords(coverage.why)}`;
+      return (short ? "On hold" : `${first} on hold`) +
+        (coverage.notMovedTo ? ` · Not moved to ${at(coverage.notMovedTo)}` : "");
     case "moving":
       return short ? `Moving to ${at(coverage.to)}` : `Moving ${what} to ${at(coverage.to)}`;
     case "blocked":
       return `${short ? "Move" : `Move of ${what}`} to ${at(coverage.to)} blocked: its terminal did not confirm its stop`;
     case "moved": {
-      if (!coverage.by) return `${short ? "Now" : `${first} now`} with ${at(coverage.to)} (backup)`;
+      if (!coverage.by) return `${short ? "Now" : `${first} now`} with ${at(coverage.to)}`;
       return `${short ? "Moved" : `${first} moved`} to ${at(coverage.to)} by ${mover(coverage.by)}`;
     }
-    case "swapped":
-      return `Seat now runs its backup's model; the refused runs are on ${at(coverage.runsOn)}`;
     default:
       return `${first}: recorded by the board`;
   }
 }
 
-/** One phrase for each `NextTry`: the host's slot rule, worded. Never a time, and nothing worked out here. */
-function nextWords(next: NextTry | undefined, name: string): string | null {
-  switch (next?.kind) {
-    case "triesFirst":
-      return `Its next new task tries @${name} first.`;
-    case "afterTask":
-      return `Takes new tasks once ${at(next.on)} finishes ${next.task}`;
-    case "afterHeld":
-      return `New tasks wait until ${next.task} is reassigned, resumed or cancelled`;
+export function recoveryStatus(status: MemberView["availability"], nowMs: number): string | null {
+  switch (status.state) {
+    case "blocked": {
+      const reason = status.kind === "credit" ? "Credits exhausted" : "Usage limit reached";
+      const next = status.retrying ? "Retrying" : status.retryAtMs !== undefined
+        ? `Retry at ${clockTime(status.retryAtMs, nowMs).text}` : null;
+      return ["Blocked", reason, status.task, next].filter(Boolean).join(" · ");
+    }
+    case "stopping":
+      return ["Stopping", status.task, status.to && `Moving to @${status.to}`].filter(Boolean).join(" · ");
+    case "resting": {
+      const reason = status.kind === "model" ? "Model unavailable" : status.kind === "errors" ? "Repeated errors" : "Resting";
+      return `${reason} · Paused until ${clockTime(status.untilMs, nowMs).text}`;
+    }
     default:
       return null;
   }
 }
 
-/**
- * A member's own limit in words: the one formatter every view reads (`QM-08`). Each field is
- * the host's fact, worded; none is worked out from another view.
- */
+export const tryAgainWords = (name: string) => `Try @${name} again now`;
+
 export interface LimitWords {
   kind: LimitKind;
-  /** False for an older host, which sends `cooldownReason` and `cooldownUntilMs` only: a heading and a pause. */
-  fromFacts: boolean;
-  /** The host's fixed words, never the provider's text. */
   heading: string;
-  /** "Fable limit reached · refused 13:05 on T-21 · provider resets 16:25". */
   line: Part[];
-  /** What the host did with the refused attempt. None for a rate limit, a pause and an older host. */
-  coverage: string | null;
-  /** What its slot does with its next new task. */
-  next: string | null;
-  /** Its task, or its seat, stays with it and does not run until someone acts: the one amber case. */
   onHold: boolean;
-  /** The board itself keeps new work from it until a time it set. */
-  paused: boolean;
-  /** The task the host named: the one refused, or rate limited now. */
-  task: string | null;
-  /**
-   * Try again's accessible name, where the facts offer it: `tryAgainWords` of the member, then what
-   * it does ("Try @w3 again now: resumes T-9"). A view still leaves it out while it cannot start.
-   */
   retry: string | null;
 }
 
-/**
- * The words Try again shows, and the start of its accessible name: "Try @w3 again now". They name
- * the member it starts, a backup by the backup's own name, so that the words on a button are in its
- * name in one piece and saying them picks that button. Every view shows these and no words of its own.
- */
-export const tryAgainWords = (name: string) => `Try @${name} again now`;
-
-/**
- * An older host's hold by the kind its whole reason names, in the board's fixed words: the same
- * three as `legacy_hold_words` in `cf4`'s `render.rs` (`QM-A26`). It claims no refusal of the
- * member's own, since such a hold may have come from another member's, and the reason itself is
- * never shown.
- */
-function olderHeading(reason: string): [LimitKind, string] {
-  switch (reason) {
-    case "model unavailable or moved":
-    case "its model is unavailable or has been moved":
-      return ["model", "Model unavailable"];
-    case "repeated harness errors":
-      return ["errors", "Paused after errors"];
-    default:
-      return ["legacy", "On hold"];
-  }
-}
-
-/**
- * An older host says only that its board pauses the member, and until when: no task, reset,
- * coverage or next, and no Try again (`QM-A26`).
- */
-function olderHostWords(member: MemberView, nowMs: number): LimitWords | null {
-  const { cooldownReason, cooldownUntilMs: until } = member;
-  if (!cooldownReason || (until !== undefined && until <= nowMs)) return null;
-  const [kind, heading] = olderHeading(cooldownReason);
-  return {
-    kind,
-    fromFacts: false,
-    heading,
-    line: until === undefined ? [heading] : [heading, " · Board pause ends ", clockTime(until, nowMs)],
-    coverage: null,
-    next: null,
-    onHold: false,
-    paused: true,
-    task: null,
-    retry: null,
-  };
-}
-
-/**
- * The words for `member`'s own limit, or none. From the host's `limit` where it sends one;
- * else from an older host's `cooldownReason` and `cooldownUntilMs`. A board link is never read
- * here, and nothing here is read as one.
- */
 export function limitWords(member: MemberView, nowMs: number): LimitWords | null {
+  const status = member.availability;
+  if (status.state === "blocked" || status.state === "resting") {
+    const heading = recoveryStatus(status, nowMs)!;
+    return {
+      kind: status.kind, heading, line: [heading], onHold: status.state === "blocked",
+      retry: status.state === "resting" ? `${tryAgainWords(member.name)}: ends its board pause` : null,
+    };
+  }
   const limit = member.limit;
-  if (!limit) return olderHostWords(member, nowMs);
-  const { kind, heading } = limit;
-  const task = limit.task ?? null;
-  const next = nextWords(limit.next, member.name);
-  const again = tryAgainWords(member.name);
-  const words = { kind, fromFacts: true, heading, coverage: null, next, onHold: false, paused: false, task };
-  if (kind === "usage" || kind === "credit") {
-    const line: Part[] = [heading];
-    if (limit.atMs !== undefined) {
-      line.push(" · refused ", clockTime(limit.atMs, nowMs));
-      if (task) line.push(` on ${task}`);
-    } else if (task) {
-      line.push(` · on ${task}`);
-    }
-    const reset = limit.providerResetMs;
-    if (kind === "credit") {
-      line.push(" · does not reset by itself");
-    } else if (reset === undefined) {
-      line.push(" · provider gave no reset time");
-    } else if (reset > nowMs) {
-      // Only what the provider stated. Once passed it is dated, never shown as still to come.
-      line.push(" · provider resets ", clockTime(reset, nowMs));
-    } else {
-      line.push(" · provider's stated reset ", clockTime(reset, nowMs), " has passed");
-    }
-    const state = limit.coverage?.state;
-    const kept = state === "held" || state === "blocked";
-    // A standing member has no task: its own terminal was refused, and Try again is its retry. A
-    // Lead's swap is done: its seat runs on, nothing is held and nothing waits to be tried. A later
-    // refusal of the swapped seat is a hold like any other (`alreadySwapped`), and keeps its retry.
-    const done = state === "moving" || state === "moved" || state === "swapped";
-    const retry = task ? (kept ? `${again}: resumes ${task}` : null) : done ? null : again;
-    return { ...words, line, coverage: limit.coverage ? coverageWords(limit.coverage, task) : null, onHold: kept, retry };
-  }
-  if (kind === "rate") {
-    // Its terminal is live in its error: nothing is held, moved or covered.
-    return { ...words, line: task ? [heading, ` on ${task}`] : [heading], retry: task ? `${again}: resumes ${task}` : null };
-  }
-  // A kind this window does not know: the host's heading, and nothing made of it.
-  if (kind !== "model" && kind !== "errors" && kind !== "legacy") return { ...words, line: [heading], retry: null };
-  // A model, repeated-errors or unrecognised hold: the board's own pause, with the time it set.
-  const until = limit.pauseUntilMs;
-  if (until !== undefined && until <= nowMs) return null;
+  if (status.state !== "available" || limit?.kind !== "rate") return null;
+  const { task, heading } = limit;
   return {
-    ...words,
-    task: null,
-    line: until === undefined ? [heading] : [heading, " · Board pause ends ", clockTime(until, nowMs)],
-    paused: true,
-    retry: `${again}: ends its board pause`,
+    kind: "rate", heading, onHold: false, line: task ? [heading, ` on ${task}`] : [heading],
+    retry: task ? `${tryAgainWords(member.name)}: resumes ${task}` : null,
   };
 }
 
-/** Both lines as text, as a row reads them: "Usage limit reached · refused 14:02 on T-9 · … / T-9 on hold · no backup". */
 export function limitPlain(words: LimitWords): string {
-  return [plain(words.line), words.coverage].filter(Boolean).join(" / ");
+  return plain(words.line);
 }
 
-/** When the board's own pause of `member` ends, where it set a time: the one moment a view wakes for. */
 export function pauseEndsMs(member: MemberView): number | undefined {
-  return member.limit ? member.limit.pauseUntilMs : member.cooldownUntilMs;
+  return member.availability.state === "resting" ? member.availability.untilMs : undefined;
 }
 
-/** Configuration identifies the affected member. Only the host's heading can name a breached limit. */
 export function limitMember(name: string, member?: MemberView): string {
   const model = member && member.startedOn === null ? member.modelName || member.model : null;
   return model ? `@${name} · ${model}` : `@${name}`;
@@ -437,7 +294,7 @@ export function limitMember(name: string, member?: MemberView): string {
  * came from ("from @fe2 · Fable limit reached 13:05"); on one still with the refused member,
  * what the host did with it. `detail` is the whole of it, for the drawer.
  */
-export function taskRefusalWords(task: TaskView, nowMs: number): { card: Part[]; detail: Part[][]; onHold: boolean; canGive: boolean } | null {
+export function taskRefusalWords(task: TaskView, nowMs: number, holder?: MemberView): { card: Part[]; detail: Part[][]; onHold: boolean; canGive: boolean } | null {
   const refusal = task.refusal;
   if (!refusal) return null;
   const { coverage, heading, member } = refusal;
@@ -447,129 +304,28 @@ export function taskRefusalWords(task: TaskView, nowMs: number): { card: Part[];
   // A task that is over is not on hold, whatever is still recorded of its last attempt.
   const kept = (coverage.state === "held" || coverage.state === "blocked") && columnOf(task.state) !== "finished";
   const by = coverage.state === "moved" && coverage.by ? ` · moved by ${mover(coverage.by)}` : "";
+  const detail: Part[][] = [[`${heading} · refused `, when, ` on ${at(member)}`], [coverageWords(coverage, task.id)]];
+  const status = holder?.availability;
+  if (kept && holder?.name === member && status?.state === "blocked" && status.task === task.id) {
+    const limit = holder.limit;
+    if (limit?.kind === status.kind) {
+      detail.push(limit.providerResetMs === undefined ? ["Provider reset unknown"] : ["Provider reset ", clockTime(limit.providerResetMs, nowMs)]);
+    }
+    if (status.retrying) detail.push(["Retry in progress"]);
+    else if (status.retryAtMs !== undefined) detail.push(["Retry at ", clockTime(status.retryAtMs, nowMs)]);
+  }
   return {
     card: moved ? [`from ${at(member)} · ${heading} `, when, ...(by ? [by] : [])] : [coverageWords(coverage, task.id, true)],
-    detail: [[`${heading} · refused `, when, ` on ${at(member)}`], [coverageWords(coverage, task.id)]],
+    detail,
     onHold: kept,
     // The host marks a held task: only that one can be given to another member (`QM-05`).
     canGive: kept,
   };
 }
 
-/** One task's move to a backup, as the host did it: mirrors `move_words` in `cf4`'s `render.rs`. */
 export interface MoveWords {
   text: string;
   tone: "ok" | "pending" | "bad";
-}
-
-/** The asked-for backup (`to`) and who the board has the task with (`assignee`), each from its own field. */
-export function moveWords(move: MoveView): MoveWords {
-  const { task } = move;
-  const [to, who] = [at(move.to), move.assignee ? `with @${move.assignee}` : "with no member"];
-  const why = move.why ? `: ${move.why}` : "";
-  switch (move.outcome) {
-    case "moved":
-      return move.assignee === move.to
-        ? { tone: "ok", text: `Moved ${task} to ${to}.` }
-        : { tone: "bad", text: `${task}: its move to ${to} was reported done, and the board has it ${who}.` };
-    case "afterTurn":
-      return { tone: "pending", text: `${task} moves to ${to} after this turn; it is ${who} until then.` };
-    case "blocked":
-      return { tone: "bad", text: `${task} was not moved to ${to} (blocked) and is ${who}${why}.` };
-    default:
-      return { tone: "bad", text: `${task} was not moved to ${to} (not eligible) and is ${who}${why}.` };
-  }
-}
-
-/**
- * A worker's "move to backup" reply in words, one line for each task from `moves`. An older
- * host lists none and keeps a pause on the worker with no `limit`: that is said as it is,
- * without saying how each move went, which it does not tell.
- */
-export function movesWords(member: MemberView, moves: readonly MoveView[] | undefined): MoveWords[] {
-  if (moves?.length) return moves.map(moveWords);
-  if (!member.limit && member.cooldownReason) {
-    return [{
-      tone: "pending",
-      text: `@${member.name}'s tasks under way move to its backup, each as its terminal comes to rest, or now. This host does not say how each move went.`,
-    }];
-  }
-  return [{ tone: "pending", text: `@${member.name} has no current task to move.` }];
-}
-
-/** The terminal `member` has for `task`, or its own for none: its pane, and whether it runs. */
-function terminalFor(member: MemberView, task: string | null): { paneId: string | null; running: boolean } | null {
-  const own = (member.terminals ?? []).find((one) => one.task === task);
-  if (own) return own;
-  // A member's own terminal is also its first, which the member itself carries.
-  return task === null ? { paneId: member.paneId, running: member.running } : null;
-}
-
-/**
- * Whether a reply shows a new start of `task`'s terminal (or the member's own, for none): one
- * running in a pane the member did not have for it before. Every start has a pane of its own, so
- * the same pane running is the terminal that already ran, and a running flag alone says nothing.
- */
-function startShown(before: MemberView, after: MemberView, task: string | null): "new" | "same" | "none" | "unknown" {
-  const now = terminalFor(after, task);
-  if (!now?.running) return "none";
-  const was = terminalFor(before, task);
-  if (now.paneId !== null && now.paneId !== (was?.paneId ?? null)) return "new";
-  return was?.running ? "same" : "unknown";
-}
-
-/**
- * What Try again came to (`QM-09`), from the member as the window had it when it was pressed
- * (`before`) against the member in the host's reply. Each is said by its own evidence, apart from
- * the others: what was cleared (a limit that is gone), what was restarted (a new running terminal
- * for the task or the standing member tried), a start that failed (the host's own task and
- * reason), and what the host still records. Nothing is claimed that neither shows.
- */
-export function triedAgainWords(before: MemberView | null, reply: Extract<BoardReply, { reply: "memberStarted" }>, nowMs: number): MoveWords[] {
-  const { member } = reply;
-  const who = `@${member.name}`;
-  const tried = before && limitWords(before, nowMs);
-  const after = limitWords(member, nowMs);
-  const lines: MoveWords[] = [];
-  if (tried && !after) {
-    const cleared = tried.paused
-      ? `Board pause ended for ${who}.`
-      : tried.onHold
-        ? `Hold cleared: ${tried.task ?? who}.`
-        : `Cleared for ${who}: ${tried.heading}.`;
-    lines.push({ tone: "ok", text: cleared });
-  }
-  // The terminal that was tried: its task's, or a standing member's own. A board pause holds no
-  // attempt of its own, so ending one is only that.
-  const key = !before || !tried || tried.paused ? undefined : (tried.task ?? (outlivesTasks(before.role) ? null : undefined));
-  const shown = before && key !== undefined ? startShown(before, member, key) : "unknown";
-  if (shown === "new") lines.push({ tone: "ok", text: key ? `${key} restarted on ${who}.` : `${who} restarted.` });
-  const failed = stoppedOrStartedBut(reply);
-  if (failed) {
-    // The host's own reason: an unconfirmed stop and a failed launch each read as it gave them.
-    lines.push({ tone: "bad", text: `${who} ${failed}` });
-  } else if (shown === "same") {
-    lines.push({ tone: "pending", text: `${key ? `${key} was already running on ${who}` : `${who} was already running`}: the board's reply shows no new start.` });
-  } else if (shown === "none") {
-    lines.push({ tone: "pending", text: `The board's reply shows no terminal running for ${key ? `${key} on ${who}` : who}.` });
-  }
-  // With a start that failed, a held task stays held: its hold is said as still there, never as cleared.
-  if (after) lines.push({ tone: "pending", text: `Still showing for ${who}: ${limitPlain(after)}.` });
-  return lines.length ? lines : [{ tone: "pending", text: `Asked the board to try ${who} again.` }];
-}
-
-/**
- * A Lead's switch to its backup, from the member the host replied with (`memberSwitched`): put off
- * to its turn's end while `switchingTo` says so, else done, on what the reply shows it on. Nothing
- * is taken from what was asked, and no launch is promised: a terminal still as it was started is
- * said as that.
- */
-export function seatSwitchWords(member: MemberView): MoveWords {
-  const who = `@${member.name}`;
-  if (member.switchingTo) return { tone: "pending", text: `${who} changes to its backup's ${member.switchingTo} after its current turn.` };
-  return member.startedOn === null
-    ? { tone: "ok", text: `${who} is now on its backup's ${memberLine(member)}.` }
-    : { tone: "pending", text: `${who} is set to its backup's ${memberLine(member)}.` };
 }
 
 /** Consequences shown before cutting an active turn with an immediate Switch (`SW-02`). */
@@ -646,7 +402,7 @@ export function switchOutcomeWords(
   }
 }
 
-/** Only the slot wait names the resting primaries. A routed task can be in a different member's row. */
+/** Only the slot wait names the resting members. A routed task can be in a different member's row. */
 export function restingNames(task: TaskView, nowMs: number): string[] {
   const wait = task.slotWait;
   if (task.state !== "lined" || wait?.reason !== "resting" || (wait.until_ms !== undefined && wait.until_ms <= nowMs)) return [];
@@ -661,7 +417,7 @@ function restingMembers(task: TaskView, members: readonly MemberView[], nowMs: n
     const member = members.find((one) => one.name === name);
     const ends = member && pauseEndsMs(member);
     if (ends !== undefined && ends <= nowMs) return [];
-    return [{ name, member, heading: (member && limitWords(member, nowMs)?.heading) ?? PAUSED }];
+    return [{ name, member, heading: member?.limit?.heading ?? PAUSED }];
   });
 }
 
@@ -670,14 +426,16 @@ function restingMembers(task: TaskView, members: readonly MemberView[], nowMs: n
  * The queue label already names an explicit assignee. A routed wait names each member, one to a line.
  */
 export function restingCardWords(task: TaskView, members: readonly MemberView[], nowMs: number): string | null {
+  if (task.state === "lined" && task.slotWait?.reason === "blocked") return `Blocked · ${at(task.slotWait.member)}`;
   if (task.state !== "lined" || task.slotWait?.reason !== "resting") return null;
   const lines = restingMembers(task, members, nowMs).map(({ name, heading }) => (name === task.assignee ? heading : `@${name} · ${heading}`));
   return lines.join("\n") || null;
 }
 
-/** Drawer detail, a line each. A backup can free the slot earlier than the named member's own pause ends. */
+/** Drawer detail, a line each. */
 export function restingSlotWords(task: TaskView, members: readonly MemberView[], nowMs: number): Part[][] | null {
   const wait = task.slotWait;
+  if (wait?.reason === "blocked") return [[`Waiting for blocked member ${at(wait.member)}`]];
   if (wait?.reason !== "resting") return null;
   const lines: Part[][] = [];
   for (const { name, member, heading } of restingMembers(task, members, nowMs)) {
@@ -865,6 +623,7 @@ function stopStatus(member: MemberView): string {
  * already on display and the older host's generic Start advice. */
 export function heldBesideLink(member: MemberView, whole = member, statusShown = member.role !== "chief"): string | null {
   const held = withoutLinkFallback(member);
+  if (held === "Blocked" && whole.availability.state === "blocked") return null;
   if (!held || !restartPending(whole)) return held;
   if (member.stopped && (held === "stopped by you" || held === `stopped by you; start again with: cf4 team start ${member.name}`)) {
     // The Chief's row has a lamp but no separate activity line.
@@ -884,6 +643,11 @@ export function memberNow(member: MemberView, nowMs = Date.now(), collapsed = fa
 }
 
 function memberActivity(member: MemberView, nowMs: number): { text: string; lamp: Lamp } {
+  const availability = member.availability;
+  if (availability.state === "stopped") return { text: stopStatus(member), lamp: "stopped" };
+  if (availability.state === "paused") return { text: "Paused", lamp: "paused" };
+  const recovery = recoveryStatus(availability, nowMs);
+  if (recovery) return { text: recovery, lamp: availability.state === "stopping" ? "waiting" : "cooldown" };
   if (!member.running) {
     // The host says why whenever no terminal runs; not said, the terminal is taken as closed.
     switch (member.off ?? "ended") {
@@ -894,9 +658,7 @@ function memberActivity(member: MemberView, nowMs: number): { text: string; lamp
       case "starting":
         return { text: "Starting…", lamp: "unknown" };
       case "ready":
-        // The board's own pause sends new work past it, so it does not look ready. A usage,
-        // credit or rate limit pauses nothing: its next task tries it.
-        return limitWords(member, nowMs)?.paused ? { text: PAUSED, lamp: "cooldown" } : { text: "Ready", lamp: "ready" };
+        return { text: "Ready", lamp: "ready" };
       case "ended":
         if (!member.paneId && member.boardLinks?.length) return { text: "No terminal to show", lamp: "unknown" };
         return { text: "Terminal closed", lamp: "out" };
@@ -956,11 +718,8 @@ export function notRunningWords(member: MemberView, paused = false, whole = memb
     // The key survived the pane. Do not promise another start.
     return ["No terminal to show.", heldBesideLink(member) ?? ""];
   }
-  const kept = member.limit?.coverage;
-  if (kept?.state === "held" || kept?.state === "blocked") {
-    // Its terminal was ended at the hold. No message, timer or pass starts it again.
-    return ["On hold.", `${coverageWords(kept, member.limit?.task ?? null)}. Nothing retries it by itself.`];
-  }
+  if (member.availability.state === "blocked") return ["No active terminal.", "Recovery is managed on the Board."];
+  if (member.availability.state === "stopping") return ["Waiting for the previous terminal to stop.", ""];
   if (member.off === "starting") {
     return ["Starting…", member.held ?? "Waiting for terminal to start."];
   }
@@ -1049,30 +808,23 @@ export function taskTerminalSlots(member: MemberView): TerminalSlot[] {
 
 /** Projects a member view onto one of its task-scoped terminals. */
 export function asTerminal(member: MemberView, terminal: TerminalSlot): MemberView {
-  const { off: memberOff, boardLinks, limit, cooldownReason, cooldownUntilMs, ...rest } = member;
+  const { off: memberOff, boardLinks, limit, ...rest } = member;
   const link = boardLinks?.find((one) => one.task === terminal.task);
   const off: Off = member.stopped ? "stopped" : memberOff === "paused" ? "paused" : "ended";
-  // A limit the host put on one task is that task's alone. A pause is the member's, on each of
-  // its terminals. Another task's limit leaves nothing behind here to be read as an older host's.
   const own = !limit || limit.task === undefined || limit.task === terminal.task;
+  const status = member.availability;
+  const sibling = (status.state === "blocked" || status.state === "stopping") && status.task !== terminal.task && terminal.running;
   return {
     ...rest,
+    availability: sibling ? { state: "available" } : status,
     paneId: terminal.paneId,
     running: terminal.running,
     status: terminal.status,
     held: terminal.held,
     ...(link ? { boardLinks: [link] } : {}),
     ...(own && limit ? { limit } : {}),
-    ...(own && cooldownReason !== undefined ? { cooldownReason } : {}),
-    ...(own && cooldownUntilMs !== undefined ? { cooldownUntilMs } : {}),
     ...(terminal.running ? {} : { off }),
   };
-}
-
-/** A task's move that waits for its turn to end, as the host keeps it on that terminal (`movingTo`). */
-export function movingWords(terminal: TerminalSlot | null): string | null {
-  const to = terminal && "movingTo" in terminal ? terminal.movingTo : undefined;
-  return to && terminal?.task ? `${terminal.task} moves to @${to} after this turn` : null;
 }
 
 /** Title for a task-scoped terminal card: `@w1 · T-2`. */

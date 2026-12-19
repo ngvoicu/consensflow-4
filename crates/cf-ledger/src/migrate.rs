@@ -3,10 +3,13 @@
 use std::cell::Cell;
 use std::path::Path;
 
+use cf_proto::MemberRole;
 use parking_lot::ReentrantMutex;
-use rusqlite::Connection;
+use rusqlite::{params, Connection};
 
-use crate::schema::{KEPT_FROM, SCHEMA, SCHEMA_VERSION, UPGRADES};
+use crate::schema::{
+    role_from, role_text, roles_from, roles_text, INDEPENDENT_MEMBERS, KEPT_FROM, SCHEMA, SCHEMA_VERSION, UPGRADES,
+};
 use crate::{Held, Ledger, LedgerError};
 
 /// Content-free read-only diagnostic summary of a SQLite ledger file (`cf4 doctor`, `ARCH-10`).
@@ -86,6 +89,99 @@ fn layout_26_whole(conn: &Connection) -> Result<String, LedgerError> {
     Ok(sql)
 }
 
+/// Before layout 47 drops the pairing (`upgrades/47.sql`): each former backup becomes a member of
+/// its own with the roles it served under, its member's (a legacy `advisor` as `architect`, each
+/// once, in its member's order), and its member's tier. A backup held no roles of its own, and
+/// took whatever task of its member was moved to it. Everything else of it stays as it was. A
+/// backup of a role that never had one (only leads and tiered roles did) is not guessed at: the
+/// store is not brought up, and is left as it was.
+///
+/// A usage or credit rest written before layout 38's quota records is history that held nothing
+/// back already ([`quota_history`]): it is let go with the pairing it was written for.
+fn independent_members(conn: &Connection) -> Result<(), LedgerError> {
+    let backups: Vec<(i64, String, String, String, Option<String>)> = conn
+        .prepare(
+            "SELECT backup.id, backup.name, member.role, member.roles, member.tier
+             FROM members AS backup JOIN members AS member ON member.id = backup.backup_of ORDER BY backup.id",
+        )?
+        .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?)))?
+        .collect::<Result<_, _>>()?;
+    for (id, name, role, roles, tier) in backups {
+        let listed = roles_from(&roles)?;
+        let held = if listed.is_empty() { vec![role_from(&role)?] } else { listed };
+        let mut served: Vec<MemberRole> = Vec::with_capacity(held.len());
+        for role in held.into_iter().map(MemberRole::effective) {
+            if !(role.has_tier() || role == MemberRole::Lead) {
+                return Err(LedgerError::Conversion(format!("@{name} is the backup of a {}", role.word())));
+            }
+            if !served.contains(&role) {
+                served.push(role);
+            }
+        }
+        conn.execute(
+            "UPDATE members SET role = ?2, roles = ?3, tier = ?4 WHERE id = ?1",
+            params![id, role_text(served[0]), roles_text(&served), tier],
+        )?;
+    }
+    let rests: Vec<(i64, String)> = conn
+        .prepare("SELECT member_id, reason FROM member_cooldowns")?
+        .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
+        .collect::<Result<_, _>>()?;
+    for (member, _) in rests.iter().filter(|(_, reason)| quota_history(reason)) {
+        conn.execute("DELETE FROM member_cooldowns WHERE member_id = ?1", [member])?;
+    }
+    Ok(())
+}
+
+/// A usage or credit rest in one of the complete spellings builds before layout 38 wrote, which
+/// those since read as history that holds nothing back (`QM-03`, `QM-11`). A Lead's exchange with
+/// its backup could extend one without changing its words.
+pub(crate) fn quota_history(reason: &str) -> bool {
+    // Canonical duration, returning the routing pause capped at one hour. No multiplication
+    // or conversion of the hour count is necessary, even for long provider windows.
+    fn pause(duration: &str) -> Option<u8> {
+        let (hours, minutes) = duration.strip_suffix(" min")?.split_once(" h ")?;
+        if hours.is_empty() || !hours.bytes().all(|b| b.is_ascii_digit()) || (hours.starts_with('0') && hours != "0") {
+            return None;
+        }
+        let m = minutes.parse::<u8>().ok()?;
+        if m > 59 || m.to_string() != minutes || (hours == "0" && m == 0) {
+            return None;
+        }
+        Some(if hours == "0" { m } else { 60 })
+    }
+
+    if matches!(reason, "its quota ran out" | "its account is out of credit")
+        || reason.strip_prefix("its quota ran out, and resets in about ").and_then(pause).is_some()
+    {
+        return true;
+    }
+    // Only the three unscoped alpha.10 forms could carry arbitrary Lead provider text.
+    let head = reason.split_once(": ").map_or(reason, |(head, _)| head);
+    if matches!(head, "quota reached" | "account out of credit")
+        || head.strip_prefix("quota reached; resets in about ").and_then(pause).is_some()
+    {
+        return true;
+    }
+    let Some((heading, rest)) = reason.split_once(" · routing pause ") else { return false };
+    match heading {
+        "account out of credit" => rest == "60 min",
+        "quota reached"
+        | "account quota reached"
+        | "Fable limit reached"
+        | "Opus limit reached"
+        | "Sonnet limit reached"
+        | "Haiku limit reached" => {
+            if rest == "15 min" {
+                return true;
+            }
+            let Some((n, reset)) = rest.split_once(" min · provider reset about ") else { return false };
+            reset.strip_suffix(" after refusal").and_then(pause).is_some_and(|expected| n == expected.to_string())
+        }
+        _ => false,
+    }
+}
+
 /// Each row whose foreign key points at no row, as `table row <rowid> → parent`.
 fn keys_leading_nowhere(conn: &Connection) -> Result<Vec<String>, LedgerError> {
     let mut check = conn.prepare("PRAGMA foreign_key_check")?;
@@ -158,15 +254,20 @@ impl Ledger {
                 // Brought up a layout at a time, all of it in one change. A store of layout 26
                 // is first made whole: two builds made layout 26 (see `layout_26_whole`).
                 let whole = if kept == 26 { layout_26_whole(&conn)? } else { String::new() };
-                let steps: Vec<&str> =
-                    UPGRADES.iter().skip(usize::try_from(kept - KEPT_FROM).unwrap_or(usize::MAX)).copied().collect();
+                let steps = UPGRADES.iter().skip(usize::try_from(kept - KEPT_FROM).unwrap_or(usize::MAX));
                 // A table made again (`upgrades/40.sql`) drops the one its children point at,
                 // which foreign keys refuse; SQLite turns them off only outside a transaction.
                 // Every key is checked whole before the change is kept, and they are on again
                 // after it. A failed step drops the change, and the connection with it.
                 conn.pragma_update(None, "foreign_keys", "OFF")?;
                 let tx = conn.unchecked_transaction()?;
-                tx.execute_batch(&format!("{whole} {}", steps.join("\n")))?;
+                tx.execute_batch(&whole)?;
+                for (layout, step) in (kept + 1..).zip(steps) {
+                    if layout == INDEPENDENT_MEMBERS {
+                        independent_members(&tx)?;
+                    }
+                    tx.execute_batch(step)?;
+                }
                 let broken = keys_leading_nowhere(&tx)?;
                 if !broken.is_empty() {
                     return Err(LedgerError::Unknown(format!(
@@ -189,42 +290,16 @@ impl Ledger {
             [],
             |row| row.get(0),
         )?;
-        // A proven automatic move cut short before commit becomes a held attempt.
-        // Never apply this to a held assignment's reservation or to After turn.
-        let interrupted = tx
-            .prepare(
-                "SELECT h.stage_id, h.task_id FROM pending_handoffs h
-             JOIN refusals r ON r.task_id = h.task_id AND r.member_id = h.from_member AND r.stage_id = h.stage_id
-             JOIN stop_protections p ON p.id = h.protection_id AND p.task_id = h.task_id AND p.member_id = h.from_member
-             WHERE h.guarded AND NOT h.blocked AND NOT h.after_turn AND h.asked_by IS NULL
-               AND r.coverage = 'moving' AND p.proven_at_ms IS NOT NULL
-               AND NOT EXISTS (SELECT 1 FROM operation_receipts WHERE stage_id = h.stage_id)
-               AND NOT EXISTS (SELECT 1 FROM stop_protections
-                   WHERE member_id = h.from_member AND task_id = h.task_id AND proven_at_ms IS NULL)",
-            )?
-            .query_map([], |row| Ok([row.get::<_, i64>(0)?, row.get::<_, i64>(1)?]))?
-            .collect::<Result<Vec<_>, _>>()?;
-        for key in interrupted {
-            if tx.execute(
-                "UPDATE refusals SET coverage = 'held', held_why = 'move_not_committed', stage_id = NULL
-                 WHERE stage_id = ?1 AND task_id = ?2 AND coverage = 'moving'",
-                key,
-            )? != 1
-                || tx.execute("DELETE FROM pending_handoffs WHERE stage_id = ?1 AND task_id = ?2", key)? != 1
-            {
-                return Err(LedgerError::StaleHandoff);
-            }
-        }
+        // No stage of the host before is waited on any more: one under way is frozen for an
+        // explicit recovery, and its pending reply is the interrupted one it reserved. No retry
+        // attempt it claimed is current: its member stays blocked until the person acts again.
         tx.execute_batch(
-            "UPDATE pending_handoffs SET blocked = 1
-             WHERE guarded = 1 AND after_turn = 0 AND blocked = 0;
-             UPDATE refusals AS r SET coverage = 'blocked', held_why = NULL, why_task_id = NULL,
-                stage_id = h.stage_id, to_member_id = h.to_member
-             FROM pending_handoffs AS h
-             WHERE h.blocked = 1 AND h.task_id = r.task_id AND h.from_member = r.member_id
-               AND (r.stage_id = h.stage_id OR (r.coverage = 'held' AND r.stage_id IS NULL));
+            "UPDATE pending_handoffs SET blocked = 1 WHERE after_turn = 0 AND blocked = 0;
              UPDATE operation_receipts SET state = 'final', reply_json = interrupted_json,
-                interrupted_json = NULL, stage_id = NULL WHERE stage_id IS NOT NULL AND state = 'pending';",
+                interrupted_json = NULL, stage_id = NULL WHERE stage_id IS NOT NULL AND state = 'pending';
+             UPDATE member_blocks SET attempt_version = NULL, attempt_task_id = NULL, attempt_host_open = NULL,
+                attempt_at_ms = NULL, attempt_trigger = NULL, version = version + 1
+             WHERE attempt_version IS NOT NULL;",
         )?;
         crate::projects::transition_legacy_architect_advisor_rules(&tx)?;
         tx.commit()?;

@@ -6,7 +6,7 @@ use rusqlite::Row;
 use crate::{Check, LedgerError, Member, Message, Party, Project, Route, Task};
 
 /// The store's layout as this code reads and writes it, made whole when the store is new.
-pub const SCHEMA_VERSION: i64 = 46;
+pub const SCHEMA_VERSION: i64 = 47;
 
 /// The first layout a store is brought up from (the owner, 2026-12-01: "preserve the previous
 /// board layout before asking me to put a real project on it"). A store of it or of a later
@@ -42,7 +42,12 @@ pub(crate) const UPGRADES: &[&str] = &[
     include_str!("../upgrades/44.sql"),
     include_str!("../upgrades/45.sql"),
     include_str!("../upgrades/46.sql"),
+    include_str!("../upgrades/47.sql"),
 ];
+
+/// The layout whose upgrade makes every member independent: before its SQL runs, each former
+/// backup is given the roles it served under ([`crate::migrate`]).
+pub(crate) const INDEPENDENT_MEMBERS: i64 = 47;
 
 pub(crate) const SCHEMA: &str = "
 -- A project: a folder the person added. Its short name names it to cf4 and never changes;
@@ -68,10 +73,9 @@ CREATE INDEX projects_dir ON projects (dir);
 -- model: what its launch passes (Devin's id with the effort in it, Pi's provider/id); effort: the effort picked
 -- from the model's list; model_name: the model as its harness's list names it. None of the
 -- three: the harness's own. roles: every role it holds, a JSON list, its first its role; a member
--- that takes tasks holds each at its one tier, a slot each (a role and tier holds one member).
--- backup_of: the member it is the backup of; a backup holds no slot (roles empty), and its role
--- and tier are its member's. left_at_ms: when the person removed it from the team; its row stays
--- for what it did on the board, and the same name added again brings it back.
+-- that takes tasks holds each at its one tier. Every member is one of its own: several may share a
+-- role and tier. left_at_ms: when the person removed it from the team; its row stays for what it
+-- did on the board, and the same name added again brings it back.
 CREATE TABLE members (
     id            INTEGER PRIMARY KEY,
     project_id    INTEGER NOT NULL REFERENCES projects(id),
@@ -87,7 +91,6 @@ CREATE TABLE members (
     effort        TEXT,
     model_name    TEXT,
     roles         TEXT NOT NULL DEFAULT '[]',
-    backup_of     INTEGER REFERENCES members(id),
     left_at_ms    INTEGER,
     UNIQUE (project_id, name)
 );
@@ -230,8 +233,6 @@ CREATE TABLE switches (
     effort       TEXT,
     model_name   TEXT,
     asked_at_ms  INTEGER NOT NULL,
-    swap         INTEGER NOT NULL DEFAULT 0 CHECK (swap IN (0, 1)),
-    why          TEXT,
     skip_history INTEGER NOT NULL DEFAULT 0 CHECK (skip_history IN (0, 1))
 );
 -- The processes of a member's terminal, as the system itself tells them apart, written down
@@ -298,7 +299,6 @@ CREATE INDEX messages_of_project ON messages (project_id, id);
 CREATE INDEX messages_of_project_task ON messages (project_id, coalesce(task_id, archived_task_id), id);
 CREATE INDEX messages_by_task ON messages (task_id);
 CREATE INDEX messages_by_subject ON messages (subject_member_id);
-CREATE INDEX members_by_backup_of ON members (backup_of);
 CREATE INDEX earlier_conversations_of_member ON earlier_conversations (member_id, id);
 CREATE INDEX earlier_conversations_by_task ON earlier_conversations (member_id, task_id, id);
 CREATE INDEX earlier_conversations_by_task_id ON earlier_conversations (task_id);
@@ -327,6 +327,10 @@ CREATE TABLE stop_protections (
     UNIQUE (host_open, pane_id, run_gen)
 );
 CREATE INDEX stop_protections_by_key ON stop_protections (member_id, task_id, proven_at_ms);
+-- A task's move from one member to another that someone asked for (never the board's own), staged
+-- before the run it leaves is stopped and made only once that stop is proven. after_turn: it
+-- waits for that run's turn to end. asked_by: who asked, 0 for the person. blocked: frozen, its
+-- stop not proven; nothing moves or starts until an explicit recovery with a matching proof.
 CREATE TABLE pending_handoffs (
     stage_id      INTEGER PRIMARY KEY AUTOINCREMENT,
     task_id       INTEGER NOT NULL UNIQUE REFERENCES tasks(id) ON DELETE CASCADE,
@@ -337,7 +341,6 @@ CREATE TABLE pending_handoffs (
     after_turn    INTEGER NOT NULL DEFAULT 0,
     asked_by      INTEGER,
     protection_id INTEGER REFERENCES stop_protections(id) ON DELETE CASCADE,
-    guarded       INTEGER NOT NULL DEFAULT 0,
     blocked       INTEGER NOT NULL DEFAULT 0
 );
 CREATE INDEX pending_handoffs_by_from_member ON pending_handoffs (from_member);
@@ -357,50 +360,135 @@ CREATE TABLE operation_receipts (
     PRIMARY KEY (caller_scope, op_id)
 );
 CREATE INDEX operation_receipts_created_at ON operation_receipts (created_at_ms);
-CREATE TABLE refusals (
+-- A member's usage or credit block: from a refusal of its own run, as its harness's record
+-- confirms it, until an attempt the person allowed is seen to succeed. Nothing else ends it: no
+-- time, message, reconnect, new work or transfer. One incident a member at a time; an incident's
+-- number is never used again. blocked_at_ms: its first refusal; kind, heading, at_ms and
+-- provider_reset_ms: its latest, and the reset its provider stated (none where it stated none).
+-- told: its one notice was written. target_task_id: the work its retry is for, the earliest it
+-- interrupted that is still the member's, in hand and not reported done (none for a standing
+-- seat's own run, or when there is none). version: moves on with every change of its retry and
+-- target, so that what a caller read before is stale. retry_at_ms, retry_source: its one retry
+-- opportunity, at the provider's stated reset or at a time the person chose. attempt_*: the one
+-- attempt claimed and not yet seen to end, the version it was claimed at, its work, the host
+-- generation that claimed it, when, and what claimed it.
+CREATE TABLE member_blocks (
+    incident          INTEGER PRIMARY KEY AUTOINCREMENT,
+    member_id         INTEGER NOT NULL UNIQUE REFERENCES members(id) ON DELETE CASCADE,
+    kind              TEXT NOT NULL CHECK (kind IN ('usage', 'credit')),
+    heading           TEXT NOT NULL,
+    blocked_at_ms     INTEGER NOT NULL,
+    at_ms             INTEGER NOT NULL,
+    provider_reset_ms INTEGER,
+    told              INTEGER NOT NULL DEFAULT 0 CHECK (told IN (0, 1)),
+    target_task_id    INTEGER,
+    version           INTEGER NOT NULL DEFAULT 0,
+    retry_at_ms       INTEGER,
+    retry_source      TEXT CHECK (retry_source IN ('provider', 'owner')),
+    attempt_version   INTEGER,
+    attempt_task_id   INTEGER,
+    attempt_host_open INTEGER,
+    attempt_at_ms     INTEGER,
+    attempt_trigger   TEXT CHECK (attempt_trigger IN ('manual', 'scheduled', 'verify_access')),
+    CHECK (attempt_trigger != 'verify_access' OR attempt_task_id IS NULL),
+    CHECK ((retry_at_ms IS NULL) = (retry_source IS NULL)),
+    CHECK ((attempt_version IS NULL) = (attempt_host_open IS NULL)
+        AND (attempt_version IS NULL) = (attempt_at_ms IS NULL)
+        AND (attempt_version IS NULL) = (attempt_trigger IS NULL)),
+    CHECK (retry_at_ms IS NULL OR attempt_version IS NULL)
+);
+CREATE INDEX member_blocks_by_target ON member_blocks (target_task_id);
+CREATE INDEX member_blocks_by_attempt ON member_blocks (attempt_task_id);
+-- The target change already advances the version. An access check cannot recover
+-- a task that became eligible while the check was running.
+CREATE TRIGGER member_block_verify_target AFTER UPDATE OF target_task_id ON member_blocks
+WHEN NEW.attempt_trigger = 'verify_access' AND NEW.target_task_id IS NOT NULL BEGIN
+    UPDATE member_blocks SET attempt_version = NULL, attempt_task_id = NULL, attempt_host_open = NULL,
+        attempt_at_ms = NULL, attempt_trigger = NULL WHERE incident = NEW.incident;
+END;
+-- The work an incident interrupted, while it is still its member's and in hand: each task its
+-- member's refused runs held, from when. not_moved_to: the member a move of it was asked to, which
+-- was not made.
+CREATE TABLE member_block_tasks (
+    incident          INTEGER NOT NULL REFERENCES member_blocks(incident) ON DELETE CASCADE,
+    task_id           INTEGER NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+    interrupted_at_ms INTEGER NOT NULL,
+    not_moved_to      INTEGER REFERENCES members(id) ON DELETE SET NULL,
+    PRIMARY KEY (incident, task_id)
+);
+CREATE INDEX member_block_tasks_by_task ON member_block_tasks (task_id);
+CREATE INDEX member_block_tasks_by_not_moved_to ON member_block_tasks (not_moved_to);
+-- A refused attempt whose work was moved to another member, or whose seat's runs were exchanged
+-- with its backup's (before layout 47): kept for where the work came from, whatever became of the
+-- refused member since. Never a block. moved_by: who moved it, 0 the person, none the board's own
+-- move of an earlier build. resolved_at_ms: when it was moved; none where no build wrote it down.
+CREATE TABLE refusal_provenance (
+    id                INTEGER PRIMARY KEY AUTOINCREMENT,
     member_id         INTEGER NOT NULL REFERENCES members(id) ON DELETE CASCADE,
     task_id           INTEGER REFERENCES tasks(id) ON DELETE CASCADE,
     kind              TEXT NOT NULL CHECK (kind IN ('usage', 'credit')),
     heading           TEXT NOT NULL,
     at_ms             INTEGER NOT NULL,
     provider_reset_ms INTEGER,
-    coverage          TEXT NOT NULL CHECK (coverage IN ('held', 'moving', 'blocked', 'moved', 'swapped')),
-    held_why          TEXT,
-    why_task_id       INTEGER,
+    resolution        TEXT NOT NULL CHECK (resolution IN ('moved', 'swapped')),
     to_member_id      INTEGER REFERENCES members(id) ON DELETE SET NULL,
     moved_by          INTEGER,
-    told              INTEGER NOT NULL DEFAULT 0 CHECK (task_id IS NULL OR told = 0),
-    stage_id          INTEGER,
-    CHECK ((coverage = 'held') = (held_why IS NOT NULL)),
-    CHECK (coverage != 'moving' OR (stage_id IS NOT NULL AND task_id IS NOT NULL)),
-    CHECK (coverage != 'swapped' OR task_id IS NULL),
-    UNIQUE (member_id, task_id)
+    resolved_at_ms    INTEGER,
+    CHECK (resolution = 'moved' OR task_id IS NULL)
 );
-CREATE UNIQUE INDEX refusals_standing ON refusals (member_id) WHERE task_id IS NULL;
-CREATE INDEX refusals_by_task ON refusals (task_id);
-CREATE INDEX refusals_by_target ON refusals (to_member_id);
--- Deleting a target can cascade away a stage. Never strand a moving fact.
-CREATE TRIGGER refusal_stage_deleted AFTER DELETE ON pending_handoffs BEGIN
-    UPDATE refusals SET coverage = 'held', held_why = 'backup_left', stage_id = NULL, to_member_id = NULL
-    WHERE task_id = OLD.task_id AND stage_id = OLD.stage_id AND coverage = 'moving';
-    -- The stage can disappear without resolving the original stop.
-    UPDATE refusals SET stage_id = NULL, to_member_id = NULL
-    WHERE task_id = OLD.task_id AND member_id = OLD.from_member AND stage_id = OLD.stage_id AND coverage = 'blocked';
+CREATE INDEX refusal_provenance_by_task ON refusal_provenance (task_id);
+CREATE INDEX refusal_provenance_by_member ON refusal_provenance (member_id);
+CREATE INDEX refusal_provenance_by_target ON refusal_provenance (to_member_id);
+-- Work that leaves its blocked member's hand (reassigned, cancelled, finished, put back in line or
+-- deleted) leaves the incident: an attempt on it is over and counts for nothing, however it ends.
+-- Whenever the work the retry is for changes (that work left or was reported done, or earlier
+-- work came back to be worked on), its schedule is withdrawn and every key read before is stale;
+-- an attempt under way stays on the work it was claimed for. A retry whose work is unchanged is
+-- left as it was.
+CREATE TRIGGER member_block_work_changed AFTER UPDATE OF assignee, state ON tasks
+WHEN NEW.assignee IS NOT OLD.assignee OR NEW.state IS NOT OLD.state BEGIN
+    UPDATE member_blocks SET attempt_version = NULL, attempt_task_id = NULL, attempt_host_open = NULL,
+        attempt_at_ms = NULL, attempt_trigger = NULL, version = version + 1
+    WHERE attempt_task_id = NEW.id
+        AND (member_id IS NOT NEW.assignee OR NEW.state NOT IN ('queued', 'working', 'waiting', 'done'));
+    DELETE FROM member_block_tasks WHERE task_id = NEW.id
+        AND (NEW.state NOT IN ('queued', 'working', 'waiting', 'done')
+            OR incident NOT IN (SELECT incident FROM member_blocks WHERE member_id IS NEW.assignee));
+    UPDATE member_blocks SET retry_at_ms = NULL, retry_source = NULL, version = version + 1,
+        target_task_id = (SELECT x.task_id FROM member_block_tasks AS x JOIN tasks AS t ON t.id = x.task_id
+            WHERE x.incident = member_blocks.incident AND t.state IN ('queued', 'working', 'waiting')
+            ORDER BY x.interrupted_at_ms, x.task_id LIMIT 1)
+    WHERE member_id IN (OLD.assignee, NEW.assignee) AND target_task_id IS NOT (
+        SELECT x.task_id FROM member_block_tasks AS x JOIN tasks AS t ON t.id = x.task_id
+        WHERE x.incident = member_blocks.incident AND t.state IN ('queued', 'working', 'waiting')
+        ORDER BY x.interrupted_at_ms, x.task_id LIMIT 1);
 END;
--- A new guarded stage binds its protection after insertion. Only a join can
--- take over a blocked attempt that lost its stage when the target was deleted.
-CREATE TRIGGER refusal_rejoin AFTER UPDATE OF protection_id ON pending_handoffs
-WHEN NEW.guarded AND OLD.protection_id IS NULL AND EXISTS (
-    SELECT 1 FROM refusals WHERE task_id = NEW.task_id AND member_id = NEW.from_member
-        AND coverage = 'blocked' AND stage_id IS NULL
-) BEGIN
-    SELECT RAISE(ABORT, 'blocked handoff requires its original stop') WHERE NOT EXISTS (
-        SELECT 1 FROM stop_protections WHERE id = NEW.protection_id AND member_id = NEW.from_member
-            AND task_id = NEW.task_id AND stage_id IS NOT NEW.stage_id
-    );
-    UPDATE refusals SET stage_id = NEW.stage_id, to_member_id = NEW.to_member
-    WHERE task_id = NEW.task_id AND member_id = NEW.from_member AND coverage = 'blocked' AND stage_id IS NULL;
+CREATE TRIGGER member_block_work_deleted BEFORE DELETE ON tasks BEGIN
+    UPDATE member_blocks SET attempt_version = NULL, attempt_task_id = NULL, attempt_host_open = NULL,
+        attempt_at_ms = NULL, attempt_trigger = NULL, version = version + 1
+    WHERE attempt_task_id = OLD.id;
+    DELETE FROM member_block_tasks WHERE task_id = OLD.id;
+    UPDATE member_blocks SET retry_at_ms = NULL, retry_source = NULL, version = version + 1,
+        target_task_id = (SELECT x.task_id FROM member_block_tasks AS x JOIN tasks AS t ON t.id = x.task_id
+            WHERE x.incident = member_blocks.incident AND t.state IN ('queued', 'working', 'waiting')
+            ORDER BY x.interrupted_at_ms, x.task_id LIMIT 1)
+    WHERE member_id = OLD.assignee AND target_task_id IS NOT (
+        SELECT x.task_id FROM member_block_tasks AS x JOIN tasks AS t ON t.id = x.task_id
+        WHERE x.incident = member_blocks.incident AND t.state IN ('queued', 'working', 'waiting')
+        ORDER BY x.interrupted_at_ms, x.task_id LIMIT 1);
 END;
+-- A member stopped or started again, or run on another harness, model, effort or arguments: no
+-- retry scheduled or under way before is current. The incident stays until an attempt succeeds.
+CREATE TRIGGER member_block_runs_changed AFTER UPDATE OF stopped, harness, model, effort, args ON members
+WHEN NEW.stopped IS NOT OLD.stopped OR NEW.harness IS NOT OLD.harness OR NEW.model IS NOT OLD.model
+    OR NEW.effort IS NOT OLD.effort OR NEW.args IS NOT OLD.args BEGIN
+    UPDATE member_blocks SET retry_at_ms = NULL, retry_source = NULL, attempt_version = NULL,
+        attempt_task_id = NULL, attempt_host_open = NULL, attempt_at_ms = NULL, attempt_trigger = NULL,
+        version = version + 1
+    WHERE member_id = NEW.id;
+END;
+-- A timed rest of a member, for what is no usage or credit refusal: a model that is unavailable,
+-- or its harness's errors in a row. It holds the member out of new work until until_ms.
 CREATE TABLE member_cooldowns (
     member_id INTEGER PRIMARY KEY REFERENCES members(id) ON DELETE CASCADE,
     until_ms  INTEGER NOT NULL,
@@ -510,7 +598,7 @@ pub(crate) const THE_PERSON: i64 = 0;
 pub(crate) const PROJECT_COLS: &str =
     "id, slug, name, dir, description, specs_on, specs_folder, specs_variant, archived_at_ms, created_at_ms";
 pub(crate) const MEMBER_COLS: &str = "id, project_id, name, role, harness, model, args, pass, stopped, tier, effort, \
-     model_name, roles, backup_of, left_at_ms";
+     model_name, roles, left_at_ms";
 pub(crate) const TASK_COLS: &str =
     "id, project_id, title, brief, state, assignee, result, nudged, told, said, given_by, updated_at_ms, \
      checked, checked_by, first_given_to, route_role, route_tier, route_asked, parent_feature_id, lined_seq, \
@@ -666,8 +754,7 @@ pub(crate) fn member_row(row: &Row<'_>) -> Raw<Member> {
     let tier: Option<String> = row.get(9)?;
     let (effort, model_name) = (row.get(10)?, row.get(11)?);
     let roles: String = row.get(12)?;
-    let backup_of: Option<i64> = row.get(13)?;
-    let left_at: Option<i64> = row.get(14)?;
+    let left_at: Option<i64> = row.get(13)?;
     Ok((|| {
         Ok(Member {
             id,
@@ -684,7 +771,6 @@ pub(crate) fn member_row(row: &Row<'_>) -> Raw<Member> {
             model_name,
             scope: None,
             roles: roles_from(&roles)?,
-            backup_of,
             left: left_at.is_some(),
         })
     })())

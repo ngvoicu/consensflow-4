@@ -4,7 +4,8 @@ use std::path::{Path, PathBuf};
 
 use cf_proto::{
     BoardCall, BoardTaskFilter, BrowserAction, BrowserTarget, DesktopOp, MemberRole, MemoryAttempt, MemoryBasis,
-    MemoryContribution, MemoryKind, MemoryLimitation, MemoryTopic, MemoryVerdict, NativeSpecStatus, TaskOutcome, Tier,
+    MemoryContribution, MemoryKind, MemoryLimitation, MemoryTopic, MemoryVerdict, NativeSpecStatus, RetryKey,
+    TaskOutcome, Tier,
 };
 
 use crate::{browser_cmd, desktop_cmd, specs_cmd};
@@ -123,15 +124,17 @@ For the Chief, a lead, and for you
                                       the team, its live status, and tasks (--active shows open
                                       tasks; --waiting shows tasks waiting on work or review)
   cf4 task new \"<title>\" [--brief \"<text>\"|- | --file <path>]
-               [--to <name> | --role lead | --role designer | --tier <tier> [--role <role>]]
+               [--role lead | --role designer | --tier <tier> [--role <role>] | --to <name>]
                [--needs <T-12,T-19>] [--checks <T-1,T-2>] [--blind] [--after <T-n>] [--for <T-n>]
-                                      give it to a member by name, to the shared Lead queue
-                                      (--role lead, Chief only, no tier), to the image designer
-                                      (--role designer, no tier), or by tier (critical, complex,
-                                      standard, light) and role (worker, frontend, architect for
-                                      the Architect / Advisor, reviewer, tester; defaults to
-                                      worker). Each slot holds up to 5 instances (1 for designer),
-                                      fanning out to free instances and queuing FIFO when busy.
+                                      give it to the shared Lead queue (--role lead, Chief only,
+                                      no tier), to the image designer (--role designer, no tier),
+                                      or by tier (critical, complex, standard, light) and role
+                                      (worker, frontend, architect for the Architect / Advisor,
+                                      reviewer, tester; defaults to worker); only the user names
+                                      a member (--to). Each role and tier holds up to 5
+                                      independent members (1 designer): a task goes to the first
+                                      available one in a stable order, and waits in line, oldest
+                                      first, while none is available (stopped, blocked or busy).
                                       --needs holds the task until prerequisites finish (IDs
                                       returned by the board, which are not consecutive; create
                                       prerequisite tasks in an earlier call); --checks links up to
@@ -140,20 +143,24 @@ For the Chief, a lead, and for you
                                       only (shared workspace files, external tools, and personal
                                       harness memory lie outside CF4's host boundary; cannot
                                       combine with --after or standing roles); --after continues a
-                                      worker's archived session; --for names the feature it is for,
-                                      needed only by a lead holding two or more
-  cf4 task assign <T-n> <name>        give a task in the backlog to a worker. The task's owner
-                                      (whoever gave it if still a coordinator, otherwise the
-                                      Chief) or the user may also reassign it while it is still
-                                      in line (lined), or give it to another worker while it is
-                                      under way (queued, working or waiting) and a quota or
-                                      credit refusal holds it (held) or its stop was not
-                                      confirmed (blocked). You may also reassign an unread queued
-                                      task to another eligible worker once automatic delivery is
-                                      exhausted (quota or credit holds stay on their held-move
-                                      rules, and stopped, in-progress, waiting, or
-                                      protected-input tasks are refused). A question asked or a
-                                      rate limit alone never makes a task assignable
+                                      task's member and its archived session: it waits for that
+                                      member while it is not available, and never goes to another;
+                                      --for names the feature it is for, needed only by a lead
+                                      holding two or more
+  cf4 task assign <T-n> [--role <role>] [--tier <tier>]
+  cf4 task assign <T-n> <name>        give a task in the backlog to the first available member
+                                      of a role and tier (its own route when neither is named).
+                                      Only the user names a member. The task's owner (whoever
+                                      gave it if still a coordinator, otherwise the Chief) or the
+                                      user may also reassign it while it is still in line
+                                      (lined), or while it is under way (queued, working or
+                                      waiting) and its member's block holds it (held) or its stop
+                                      was not confirmed (blocked): it moves only once its run's
+                                      end is proven, and its member stays blocked. You may also
+                                      reassign an unread queued task once automatic delivery is
+                                      exhausted (stopped, in-progress, waiting, or protected-input
+                                      tasks are refused). A question asked or a rate limit alone
+                                      never makes a task assignable
   cf4 task edit <T-n> [--brief \"<text>\"|- | --file <path>] [--needs <T-12,T-19|none>] [--checks <T-1,T-2|none>]
                                       correct a task's brief, needs, or non-blocking checks, in one
                                       change, while it is in the backlog or in line: its owner or
@@ -176,11 +183,6 @@ For the Chief, a lead, and for you
                                       that needs it (--needs) stays blocked, and reassigning
                                       that task does not release it, until its needs are
                                       edited (cf4 task edit) or it is cancelled
-  cf4 team use-backup <name> [--now]  move a taking worker's current tasks, or switch a lead's
-                                      seat, to its configured backup only, after the current
-                                      turn or at once with --now. Only the Chief or the user
-                                      switches a lead's seat. A lead may move a worker only
-                                      while that worker holds a task the lead owns
   cf4 spec create <slug> --title \"<title>\" [--priority high|medium|low] [--objective \"<text>\"]
                   [--body \"<markdown>\"|- | --file <path>] [--criterion \"<text>\" ...]
                   [--milestone \"<id>:<title>[:<status>[:<summary>]]\" ...]
@@ -301,16 +303,11 @@ You only, from a terminal of your own
                                       Antigravity, with no model, effort or tier; one a project);
                                       each other but the Chief and a lead has a tier (standard
                                       unless named)
-  cf4 team tier <name> <tier>         a member's work tier, from now; a tiered (role, tier) slot
-                                      holds up to 5 parallel instances
-  cf4 team backup <name> --harness <harness> [--model <model>] [--effort <effort>]
-               [--name <backup's name>] [-- <your own arguments>]
-                                      a backup for a lead or tiered worker, on any harness
-                                      (named <name>-backup unless --name says); changed with
-                                      team change, removed with team remove
-  cf4 team remove <name>              take a free lead or a member that takes tasks off the team,
-                                      its backup with it, a backup alone, or a Counsel, once it
-                                      holds no active or queued work (nothing is handed over)
+  cf4 team tier <name> <tier>         a member's work tier, from now; a role and tier holds up
+                                      to 5 independent members
+  cf4 team remove <name>              take a free lead, a member that takes tasks, or a Counsel
+                                      off the team, once it holds no active or queued work
+                                      (nothing is handed over)
   cf4 team change <name> --harness <harness> [--model <model>] [--effort <effort>]
                [-- <your own arguments>]
                                       what it runs on from its next start, said whole; a Chief's
@@ -337,7 +334,31 @@ You only, from a terminal of your own
                                       session with no handover (earlier history stays in cf4 history).
                                       With --now alone, executes an already-pending switch immediately
   cf4 team stop <name>                end a team member's terminal; it is not started again by itself
-  cf4 team start <name>               let it be started again, and start it now if it has work
+  cf4 team start <name>               let it be started again, and start it now if it has work; a
+                                      terminal left in an ordinary error is started again once. It
+                                      never retries a usage or credit block: that is cf4 team retry
+  cf4 team retry <name> --incident <n> --version <n>
+                                      try a member blocked by its usage or credit limit again: one
+                                      protected attempt on its held work now. It stays blocked until
+                                      that attempt succeeds. The incident and version are those
+                                      cf4 board shows for its block; a key that has moved on (a
+                                      schedule set, replaced or cancelled, or an attempt claimed or
+                                      ended since) is refused with nothing done
+  cf4 team verify-access <name> --incident <n> --version <n>
+                                      check once whether a blocked member that holds no task to
+                                      retry has access again: one short request on a fresh run,
+                                      with no task, inbox or earlier session. That request may use
+                                      some of its quota. Only a confirmed success clears the block;
+                                      nothing schedules or repeats it
+  cf4 team retry-schedule <name> --incident <n> --version <n> [--at <YYYY-MM-DDTHH:MMZ>]
+                                      its one scheduled retry: at the UTC time given, or with no
+                                      --at at the provider's reliable reset (refused when none is
+                                      known); a schedule already set is replaced
+  cf4 team retry-cancel <name> --incident <n> --version <n>
+                                      cancel its scheduled retry; it stays blocked
+  cf4 project retry-all               Retry all: one attempt on each usage or credit block in
+                                      the project that may be tried now; everything else is
+                                      left as it is
 
 Anywhere
   --project <short name|folder>       which project (default: the folder you are in); a
@@ -709,7 +730,10 @@ fn shape_of(verb: &[&str]) -> Shape {
             Shape { values: &["--role", "--tier", "--harness", "--model", "--effort"], ..Shape::default() }
         }
         ["team", "change"] => Shape { values: &["--harness", "--model", "--effort", "--name"], ..Shape::default() },
-        ["team", "backup"] => Shape { values: &["--harness", "--model", "--effort", "--name"], ..Shape::default() },
+        ["team", "retry" | "retry-cancel" | "verify-access"] => {
+            Shape { values: &["--incident", "--version"], ..Shape::default() }
+        }
+        ["team", "retry-schedule"] => Shape { values: &["--incident", "--version", "--at"], ..Shape::default() },
         ["team", "remove"] => Shape { values: &["--handover"], ..Shape::default() },
         ["history", ..] => Shape {
             values: &["--page", "--find", "--of", "--message", "--participant"],
@@ -719,7 +743,7 @@ fn shape_of(verb: &[&str]) -> Shape {
         ["team", "switch"] => {
             Shape { values: &["--harness", "--model", "--effort"], switches: &["--now", "--fresh"], ..Shape::default() }
         }
-        ["team", "use-backup"] => Shape { switches: &["--now"], ..Shape::default() },
+        ["task", "assign"] => Shape { values: &["--role", "--tier"], ..Shape::default() },
         ["task", "new"] => Shape {
             values: &["--brief", "--file", "--to", "--tier", "--role", "--needs", "--checks", "--after", "--for"],
             switches: &["--blind"],
@@ -829,6 +853,70 @@ fn tier_of(word: Option<String>) -> Result<Option<Tier>, String> {
         Tier::from_word(&word).ok_or_else(|| format!("a work tier is critical, complex, standard or light, not {word}"))
     })
     .transpose()
+}
+
+/// The key of a block's retry opportunity, as `cf4 board` shows it to the person and the retry
+/// commands take it (`--incident <n> --version <n>`): whole, or the command is not run. It is
+/// copied as it is; whether it is still the current one is the host's to say.
+fn retry_key_of(line: &mut Line) -> Result<RetryKey, String> {
+    let mut number = |flag: &str| {
+        let value = line.option(flag).ok_or_else(|| {
+            format!("say the block's retry key as cf4 board shows it: --incident <n> --version <n> ({flag} is missing)")
+        })?;
+        value
+            .trim()
+            .parse::<u64>()
+            .map_err(|_| format!("{flag} takes a whole number, as cf4 board shows it, not {value:?}"))
+    };
+    let incident = number("--incident")?;
+    let version = number("--version")?;
+    Ok(RetryKey { incident, version })
+}
+
+/// A UTC time as `--at` takes it, `2026-12-20T09:00Z` (seconds optional), in milliseconds since
+/// the epoch. Only a time written in UTC is taken: the command line has no zone of its reader's to
+/// go by, and the board says its times in UTC.
+fn utc_ms_of(text: &str) -> Result<u64, String> {
+    let refused = || format!("--at takes a UTC time like 2026-12-20T09:00Z, not {text:?}");
+    let digits = |part: &str, len: usize| {
+        (part.len() == len && part.bytes().all(|b| b.is_ascii_digit())).then(|| part.parse::<i64>().ok()).flatten()
+    };
+    let rest = text.strip_suffix('Z').ok_or_else(refused)?;
+    let (date, time) = rest.split_once('T').ok_or_else(refused)?;
+    let date: Vec<&str> = date.split('-').collect();
+    let time: Vec<&str> = time.split(':').collect();
+    let (year, month, day) = match date.as_slice() {
+        [y, m, d] => (digits(y, 4), digits(m, 2), digits(d, 2)),
+        _ => return Err(refused()),
+    };
+    let (hour, minute, second) = match time.as_slice() {
+        [h, m] => (digits(h, 2), digits(m, 2), Some(0)),
+        [h, m, s] => (digits(h, 2), digits(m, 2), digits(s, 2)),
+        _ => return Err(refused()),
+    };
+    let (Some(year), Some(month), Some(day), Some(hour), Some(minute), Some(second)) =
+        (year, month, day, hour, minute, second)
+    else {
+        return Err(refused());
+    };
+    if year < 1970 || !(1..=12).contains(&month) || !(1..=31).contains(&day) || hour > 23 || minute > 59 || second > 59
+    {
+        return Err(refused());
+    }
+    // Days since 1970-01-01 (Howard Hinnant's days_from_civil), the inverse of `utc_ymd`.
+    let shifted = if month <= 2 { year - 1 } else { year };
+    let era = shifted.div_euclid(400);
+    let year_of_era = shifted - era * 400;
+    let day_of_year = (153 * ((month + 9) % 12) + 2) / 5 + day - 1;
+    let day_of_era = year_of_era * 365 + year_of_era / 4 - year_of_era / 100 + day_of_year;
+    let days = era * 146_097 + day_of_era - 719_468;
+    let seconds = days * 86_400 + hour * 3600 + minute * 60 + second;
+    let ms = u64::try_from(seconds).map_err(|_| refused())? * 1000;
+    // A day its month does not have (2026-02-30) is not moved on to the next month's.
+    if cf_engine::history::utc_ymd(ms) != (year, month, day) {
+        return Err(refused());
+    }
+    Ok(ms)
 }
 
 /// A task execution outcome as it is written.
@@ -1821,10 +1909,31 @@ pub fn parse(args: &[String], cwd: &Path) -> Result<Invocation, String> {
                 }
             }
         }
-        ["team", "use-backup"] => {
-            let now = line.switch("--now");
+        ["team", "retry"] => {
             no_more(&all, 3, &written)?;
-            Command::Call(BoardCall::MemberToBackup { name: one(&all, 2, "the team member's name")?.to_owned(), now })
+            let name = one(&all, 2, "the team member's name")?.to_owned();
+            Command::Call(BoardCall::MemberRetry { name, key: retry_key_of(&mut line)? })
+        }
+        ["team", "verify-access"] => {
+            no_more(&all, 3, &written)?;
+            let name = one(&all, 2, "the team member's name")?.to_owned();
+            Command::Call(BoardCall::MemberVerifyAccess { name, key: retry_key_of(&mut line)? })
+        }
+        ["team", "retry-schedule"] => {
+            no_more(&all, 3, &written)?;
+            let name = one(&all, 2, "the team member's name")?.to_owned();
+            let key = retry_key_of(&mut line)?;
+            let at_ms = line.option("--at").map(|at| utc_ms_of(&at)).transpose()?;
+            Command::Call(BoardCall::MemberRetrySchedule { name, key, at_ms })
+        }
+        ["team", "retry-cancel"] => {
+            no_more(&all, 3, &written)?;
+            let name = one(&all, 2, "the team member's name")?.to_owned();
+            Command::Call(BoardCall::MemberRetryCancel { name, key: retry_key_of(&mut line)? })
+        }
+        ["project", "retry-all"] => {
+            no_more(&all, 2, &written)?;
+            Command::Call(BoardCall::ProjectRetryQuota)
         }
         ["team", "stop"] => {
             no_more(&all, 3, &written)?;
@@ -1839,21 +1948,6 @@ pub fn parse(args: &[String], cwd: &Path) -> Result<Invocation, String> {
             let tier = tier_of(Some(one(&all, 3, "the tier: critical, complex, standard or light")?.to_owned()))?
                 .ok_or("say the tier: critical, complex, standard or light")?;
             Command::Call(BoardCall::MemberTier { name: one(&all, 2, "the team member's name")?.to_owned(), tier })
-        }
-        ["team", "backup"] => {
-            let harness = line.option("--harness").ok_or("say which harness the backup runs: --harness <harness>")?;
-            let model = line.option("--model");
-            let effort = line.option("--effort");
-            no_more(&words, 3, &written)?;
-            Command::Call(BoardCall::MemberBackup {
-                of: one(&words, 2, "whose backup it is: the team member's name")?.to_owned(),
-                name: line.option("--name"),
-                harness,
-                model,
-                effort,
-                read: None,
-                args: after,
-            })
         }
         ["team", "remove"] => {
             no_more(&all, 3, &written)?;
@@ -1886,12 +1980,17 @@ pub fn parse(args: &[String], cwd: &Path) -> Result<Invocation, String> {
                 blind,
             })
         }
+        // By role and tier, its own route's when neither is named; or to a member the person names.
         ["task", "assign"] => {
             no_more(&all, 4, &written)?;
-            Command::Call(BoardCall::TaskAssign {
-                task_id: one(&all, 2, "which task (T-<n>)")?.to_owned(),
-                member: one(&all, 3, "which team member")?.to_owned(),
-            })
+            let task_id = one(&all, 2, "which task (T-<n>)")?.to_owned();
+            let member = all.get(3).cloned();
+            let role = line.option("--role").map(|word| role_of(Some(word))).transpose()?;
+            let tier = tier_of(line.option("--tier"))?;
+            if member.is_some() && (role.is_some() || tier.is_some()) {
+                return Err("give the task to a member by name, or by --role and --tier, not both".to_owned());
+            }
+            Command::Call(BoardCall::TaskAssign { task_id, member, role, tier })
         }
         // A brief given (inline, `-` or `--file`) replaces it; `--needs` and `--checks` replace
         // their whole list, and `none` (or nothing) clears them. Left out, each stays as it is.
@@ -3190,7 +3289,30 @@ mod tests {
             call(&["task", "rework", "T-1", "also", "say", "bye"]),
             BoardCall::TaskRework { task_id: "T-1".to_owned(), note: "also say bye".to_owned() }
         );
-        assert!(parsed(&["task", "assign", "T-1"]).is_err());
+        // Given on by role and tier, its own route's when neither is named, or to a member named.
+        let assign = |member: Option<&str>, role, tier| BoardCall::TaskAssign {
+            task_id: "T-1".to_owned(),
+            member: member.map(str::to_owned),
+            role,
+            tier,
+        };
+        assert_eq!(call(&["task", "assign", "T-1"]), assign(None, None, None));
+        assert_eq!(call(&["task", "assign", "T-1", "w2"]), assign(Some("w2"), None, None));
+        assert_eq!(
+            call(&["task", "assign", "T-1", "--role", "reviewer", "--tier", "complex"]),
+            assign(None, Some(MemberRole::Reviewer), Some(Tier::Complex))
+        );
+        assert_eq!(call(&["task", "assign", "T-1", "--tier", "light"]), assign(None, None, Some(Tier::Light)));
+        assert_eq!(call(&["task", "assign", "--role", "lead", "T-1"]), assign(None, Some(MemberRole::Lead), None));
+        for both in [
+            &["task", "assign", "T-1", "w2", "--role", "worker"][..],
+            &["task", "assign", "T-1", "w2", "--tier", "light"],
+        ] {
+            assert!(parsed(both).unwrap_err().contains("not both"), "{both:?}");
+        }
+        assert!(parsed(&["task", "assign"]).is_err());
+        assert!(parsed(&["task", "assign", "T-1", "--tier", "hard"]).is_err());
+        assert!(parsed(&["task", "assign", "T-1", "--role", "boss"]).is_err());
         assert_eq!(
             call(&["task", "check", "T-1", "read", "hello.txt:", "2", "bytes"]),
             BoardCall::TaskCheck {
@@ -3205,22 +3327,15 @@ mod tests {
             call(&["team", "tier", "w1", "complex"]),
             BoardCall::MemberTier { name: "w1".to_owned(), tier: Tier::Complex }
         );
-        assert_eq!(
-            call(&["team", "backup", "w1", "--harness", "codex", "--model", "gpt-6", "--", "-x"]),
-            BoardCall::MemberBackup {
-                of: "w1".to_owned(),
-                name: None,
-                harness: "codex".to_owned(),
-                model: Some("gpt-6".to_owned()),
-                effort: None,
-                read: None,
-                args: vec!["-x".to_owned()],
-            }
-        );
-        assert!(
-            matches!(call(&["team", "backup", "w1", "--harness", "pi", "--name", "spare"]), BoardCall::MemberBackup { name: Some(n), .. } if n == "spare")
-        );
-        assert!(parsed(&["team", "backup", "w1"]).is_err());
+        // Independent members (m-6321): no backup is added, nor work moved to one.
+        for gone in [
+            &["team", "backup", "w1", "--harness", "codex", "--model", "gpt-6", "--", "-x"][..],
+            &["team", "backup", "w1"],
+            &["team", "use-backup", "w1"],
+            &["team", "use-backup", "lead1", "--now"],
+        ] {
+            assert!(parsed(gone).is_err(), "{gone:?}");
+        }
         assert_eq!(
             call(&["team", "remove", "w1"]),
             BoardCall::MemberRemove { name: "w1".to_owned(), handover_to: None }
@@ -3321,6 +3436,101 @@ mod tests {
             assert!(parsed(gone).is_err(), "{gone:?}");
         }
         assert!(parsed(&["team", "hands", "chief", "on"]).is_err(), "own hands is gone");
+    }
+
+    /// `QM-05`..`QM-07`, `QM-10`: the person's Try again, Schedule retry (at a UTC time or the
+    /// provider's reset), cancel and Retry all read as their calls, each single-member one with the
+    /// whole key its block showed, copied as written. A key not whole, not a number, or a time not
+    /// written in UTC is refused before anything is sent.
+    #[test]
+    fn the_persons_retry_commands_carry_the_whole_key_their_block_showed() {
+        let key = RetryKey { incident: 7, version: 3 };
+        let name = || "w1".to_owned();
+        assert_eq!(
+            call(&["team", "retry", "w1", "--incident", "7", "--version", "3"]),
+            BoardCall::MemberRetry { name: name(), key }
+        );
+        assert_eq!(
+            call(&["team", "retry", "--version=3", "--incident=7", "w1"]),
+            BoardCall::MemberRetry { name: name(), key }
+        );
+        assert_eq!(
+            call(&["team", "retry-schedule", "w1", "--incident", "7", "--version", "3"]),
+            BoardCall::MemberRetrySchedule { name: name(), key, at_ms: None }
+        );
+        // Tuesday 2026-12-15 14:30 UTC, seconds optional.
+        for at in ["2026-12-15T14:30Z", "2026-12-15T14:30:00Z"] {
+            assert_eq!(
+                call(&["team", "retry-schedule", "w1", "--incident", "7", "--version", "3", "--at", at]),
+                BoardCall::MemberRetrySchedule { name: name(), key, at_ms: Some(1_797_345_000_000) },
+                "{at}"
+            );
+        }
+        assert_eq!(utc_ms_of("1970-01-01T00:00Z"), Ok(0));
+        assert_eq!(
+            utc_ms_of("2028-02-29T23:59:59Z").map(cf_engine::history::utc_seconds).as_deref(),
+            Ok("2028-02-29 23:59:59 UTC")
+        );
+        assert_eq!(
+            call(&["team", "retry-cancel", "w1", "--incident", "4294967296", "--version", "4294967297"]),
+            BoardCall::MemberRetryCancel {
+                name: name(),
+                key: RetryKey { incident: 4_294_967_296, version: 4_294_967_297 }
+            }
+        );
+        assert_eq!(call(&["project", "retry-all"]), BoardCall::ProjectRetryQuota);
+        // m-6485: the person's one access check for a blocked member with no task to retry.
+        assert_eq!(
+            call(&["team", "verify-access", "w1", "--incident", "7", "--version", "3"]),
+            BoardCall::MemberVerifyAccess { name: name(), key }
+        );
+        let verify =
+            USAGE.split("cf4 team verify-access").nth(1).unwrap().split("cf4 team retry-schedule").next().unwrap();
+        let verify = verify.split_whitespace().collect::<Vec<_>>().join(" ");
+        assert!(verify.contains("That request may use some of its quota."), "{verify}");
+
+        for (line, says) in [
+            (&["team", "retry", "w1"][..], "--incident is missing"),
+            (&["team", "retry", "w1", "--incident", "7"], "--version is missing"),
+            (&["team", "retry-cancel", "w1", "--version", "3"], "--incident is missing"),
+            (&["team", "verify-access", "w1", "--incident", "7"], "--version is missing"),
+            (
+                &["team", "verify-access", "w1", "--incident", "7", "--version", "3", "--at", "2026-12-15T14:30Z"],
+                "not an option",
+            ),
+            (&["team", "retry", "w1", "--incident", "-1", "--version", "3"], "--incident takes a whole number"),
+            (&["team", "retry", "w1", "--incident", "7", "--version", "3.5"], "--version takes a whole number"),
+            (&["team", "retry", "--incident", "7", "--version", "3"], "the team member's name is missing"),
+            (&["team", "retry", "w1", "w2", "--incident", "7", "--version", "3"], "takes nothing more"),
+            (
+                &["team", "retry", "w1", "--incident", "7", "--version", "3", "--at", "2026-12-15T14:30Z"],
+                "not an option",
+            ),
+            (
+                &["team", "retry-cancel", "w1", "--incident", "7", "--version", "3", "--at", "2026-12-15T14:30Z"],
+                "not an option",
+            ),
+            (&["project", "retry-all", "now"], "takes nothing more"),
+        ] {
+            let why = parsed(line).unwrap_err();
+            assert!(why.contains(says), "{line:?}: {why}");
+        }
+        for at in [
+            "2026-12-15 14:30",
+            "2026-12-15T14:30",
+            "2026-12-15T14:30+01:00",
+            "2026-02-30T09:00Z",
+            "2026-13-01T09:00Z",
+            "2026-12-15T24:00Z",
+            "2026-12-15T14:60Z",
+            "1969-12-31T23:59Z",
+            "26-12-15T14:30Z",
+            "1797345000000",
+            "",
+        ] {
+            let line = ["team", "retry-schedule", "w1", "--incident", "7", "--version", "3", "--at", at];
+            assert!(parsed(&line).unwrap_err().contains("--at takes a UTC time"), "{at}");
+        }
     }
 
     #[test]

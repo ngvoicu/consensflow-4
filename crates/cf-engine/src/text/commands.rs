@@ -3,8 +3,7 @@
 //! `cf4`'s parity test verifies `commands(role, has_leads)` stays aligned with
 //! `catalog::OPERATIONS` for every role and both `has_leads` values.
 
-use cf_proto::board::HeldWhy;
-use cf_proto::{BoardLinkAction, BoardLinkState, BoardLinkView, Coverage, MemberRole, MessageKind};
+use cf_proto::{BoardLinkAction, BoardLinkState, BoardLinkView, MemberRole, MessageKind};
 
 use super::Channel;
 
@@ -81,20 +80,20 @@ pub fn commands_for_capabilities(
             op: "task_new",
             // A lead holding two or more features names the one a task is for.
             cli: if role == MemberRole::Lead {
-                "cf4 task new \"<title>\" --brief \"<text>\" [--tier <t>] [--role <r>] [--to <name>] [--needs <T-12,T-19>] [--after <T-n>] [--checks <T-1,T-2>] [--blind] [--for <T-n>]"
+                "cf4 task new \"<title>\" --brief \"<text>\" [--tier <t>] [--role <r>] [--needs <T-12,T-19>] [--after <T-n>] [--checks <T-1,T-2>] [--blind] [--for <T-n>]"
             } else {
-                "cf4 task new \"<title>\" --brief \"<text>\" [--tier <t>] [--role <r>] [--to <name>] [--needs <T-12,T-19>] [--after <T-n>] [--checks <T-1,T-2>] [--blind]"
+                "cf4 task new \"<title>\" --brief \"<text>\" [--tier <t>] [--role <r>] [--needs <T-12,T-19>] [--after <T-n>] [--checks <T-1,T-2>] [--blind]"
             },
             what: if role == MemberRole::Chief && has_leads {
-                "Create and route a task by tier/role, a feature to leads (role lead, no tier), or directly to one member. Optional checks link non-blocking review target IDs; blind mode enforces CF4 host/board/memory isolation only (shared workspace files, external tools, and personal harness memory lie outside CF4's host boundary)."
+                "Create and route a task by tier/role, or a feature to leads (role lead, no tier); after continues an earlier task's member and session. Optional checks link non-blocking review target IDs; blind mode enforces CF4 host/board/memory isolation only (shared workspace files, external tools, and personal harness memory lie outside CF4's host boundary)."
             } else {
-                "Create and route a task by tier/role or assign directly to one member. Optional checks link non-blocking review target IDs; blind mode enforces CF4 host/board/memory isolation only (shared workspace files, external tools, and personal harness memory lie outside CF4's host boundary)."
+                "Create and route a task by tier/role; after continues an earlier task's member and session. Optional checks link non-blocking review target IDs; blind mode enforces CF4 host/board/memory isolation only (shared workspace files, external tools, and personal harness memory lie outside CF4's host boundary)."
             },
         });
         out.push(Command {
             op: "task_assign",
-            cli: "cf4 task assign <T-n> <name>",
-            what: "Assign a backlog or lined task, or reassign a held or exhausted unread queued task to another eligible worker.",
+            cli: "cf4 task assign <T-n> [--role <role>] [--tier <tier>]",
+            what: "Give a backlog or lined task to the first available member of a role and tier (its own route when neither is named), or reassign a task held by a blocked member or an exhausted unread queued task.",
         });
         out.push(Command {
             op: "task_edit",
@@ -162,15 +161,6 @@ pub fn commands_for_capabilities(
             op: "task_cancel",
             cli: "cf4 task cancel <T-n> [\"<reason>\"]",
             what: "Cancel an unfinished task and free its slot. A feature's unfinished tasks go with it; any other task that needs it waits until its needs are edited or it is cancelled.",
-        });
-        out.push(Command {
-            op: "team_use_backup",
-            cli: "cf4 team use-backup <name> [--now]",
-            what: if role == MemberRole::Chief {
-                "Switch a lead or worker to its backup after the current turn (or immediately with now)."
-            } else {
-                "Switch a worker holding one of your open tasks to its backup."
-            },
         });
         out.push(Command { op: "answer", cli: "cf4 answer <m-n> \"<answer>\"", what: "Answer a blocking question." });
     }
@@ -574,65 +564,6 @@ pub fn guidance_for(
             Some(format!("Answer by calling `answer` with `message_id: \"{message}\"`."))
         }
         _ => None,
-    }
-}
-
-/// Non-diagnostic backup clause `[B]` for a task on hold (`T-1393 §4.2` / `§4.3`), never
-/// exposing another team member's cooldown kind.
-pub fn held_backup_clause(why: &HeldWhy) -> String {
-    match why {
-        HeldWhy::NoBackup => "it has no backup".to_owned(),
-        HeldWhy::BackupLeft => "its backup left the team".to_owned(),
-        HeldWhy::BackupStopped => "its backup is stopped".to_owned(),
-        HeldWhy::BackupBusy { task } => format!("its backup is busy with {task}"),
-        HeldWhy::BackupHeld { .. } => "its backup cannot take it now".to_owned(),
-        HeldWhy::AlreadyMoved | HeldWhy::AlreadySwapped => "it already moved to a backup once".to_owned(),
-        HeldWhy::MoveNotCommitted { to } => {
-            if to.is_empty() {
-                "its move was interrupted".to_owned()
-            } else {
-                format!("its move to @{to} was interrupted")
-            }
-        }
-    }
-}
-
-/// Per-channel action calls for a coordinator reading a refused/held task line (`T-1393 §4.3`).
-///
-/// Never mixes CLI `cf4` syntax into `Channel::Mcp` or MCP tool names into `Channel::Cli`.
-/// Emits a Retry call ONLY for states where a note actually retries the task (never for
-/// `MoveNotCommitted`, `Blocked`, `Moving`, `Moved`, or `Swapped`).
-pub fn held_task_actions(channel: Channel, task: &str, member: &str, coverage: &Coverage) -> Option<String> {
-    let (reassign, cancel) = match channel {
-        Channel::Cli => {
-            (format!("Reassign: cf4 task assign {task} <name>."), format!("Cancel: cf4 task cancel {task}."))
-        }
-        Channel::Mcp => (
-            format!("Reassign: call `task_assign` with `task_id: \"{task}\"` and `member`."),
-            format!("Cancel: call `task_cancel` with `task_id: \"{task}\"`."),
-        ),
-    };
-    match coverage {
-        Coverage::Held { why: HeldWhy::MoveNotCommitted { .. } } => Some(format!("{reassign} {cancel}")),
-        Coverage::Held { .. } => {
-            if member.is_empty() {
-                Some(format!("{reassign} {cancel}"))
-            } else {
-                let retry = match channel {
-                    Channel::Cli => format!("Retry: cf4 say {member} --task {task} \"<text>\"."),
-                    Channel::Mcp => {
-                        format!("Retry: call `say` with `to: \"{member}\"`, `task_id: \"{task}\"` and `body`.")
-                    }
-                };
-                Some(format!("{retry} {reassign} {cancel}"))
-            }
-        }
-        Coverage::Blocked { .. } => Some(if member.is_empty() {
-            "Only the user can stop it.".to_owned()
-        } else {
-            format!("Only the user can stop {member}.")
-        }),
-        Coverage::Moving { .. } | Coverage::Moved { .. } | Coverage::Swapped { .. } => None,
     }
 }
 

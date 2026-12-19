@@ -101,8 +101,21 @@ use crate::osc7501::Osc7501Record;
 // six wire types, and `"native-specs-import"` capability — export and every other Native Specs call
 // stay as they were) and added typed `BrowserAction::FillFields` (`BrowserFillField` /
 // `BrowserFillFieldResult` / optional batch receipt fields on `BrowserActionResult`).
-pub const PROTOCOL_VERSION: u32 = 26;
-pub const MIN_PROTOCOL_VERSION: u32 = 26;
+// 27: `v4.0.0-alpha.39` independent team and owner recovery (m-6321). Both bounds move, so a 26
+// client and a 27 host (or the reverse) get `ProtocolMismatch`: there is no compatibility mode.
+// Removed backup pairs: `BoardCall::MemberToBackup` / `MemberBackup`, `backup_of` of `MemberSpec`
+// and `MemberView`, `MemberRemoved::backup`, `PendingSwitchView::swap`, `MemberSwitched::moves`
+// with `MoveView` / `MoveOutcome`, `TerminalView::moving_to`, `HeldWhy`, `BackupHold`, `NextTry`,
+// `Coverage::Swapped` and `LimitView::{coverage, next}`; the cooldown fields of `MemberView`; and
+// retry from messages (`HeldRetry`, `Message::held_retry`). Added the host's one availability
+// decision (`MemberView::availability`: `Availability`, with `stopping` for a protected stop or a
+// transfer that bars a launch, and `BlockAction`), `SlotWait::Blocked`, the person's
+// `BoardCall::MemberRetry` / `MemberRetrySchedule` / `MemberRetryCancel`, each bound to the
+// `RetryKey` (incident and retry version) its view showed, and role and tier reassignment
+// (`TaskAssign::{role, tier}`, its `member` the person's alone). `MemberView::limit` is the
+// person's alone.
+pub const PROTOCOL_VERSION: u32 = 27;
+pub const MIN_PROTOCOL_VERSION: u32 = 27;
 /// Only send `MemberMcpBind` and `MemberMcpReady` to a host advertising this capability.
 pub const MEMBER_MCP_CAPABILITY: &str = "member-mcp";
 /// Only send `BoardCall::ProjectArchive` and `BoardCall::ProjectRestore` to a host advertising
@@ -757,6 +770,22 @@ mod tests {
         assert_eq!(negotiate_protocol(16, 14, 15, 16), None);
     }
 
+    /// m-6321: the independent team and owner recovery are one incompatible step. A client or a
+    /// host of 26, local or remote, meets a 27 one with an explicit protocol mismatch either way,
+    /// never a mode of the two; and two of 27 agree on it.
+    #[test]
+    fn protocol_27_refuses_a_26_peer_either_way() {
+        assert_eq!((MIN_PROTOCOL_VERSION, PROTOCOL_VERSION), (27, 27));
+        assert_eq!(negotiate_protocol(26, 26, MIN_PROTOCOL_VERSION, PROTOCOL_VERSION), None, "26 client, 27 host");
+        assert_eq!(negotiate_protocol(MIN_PROTOCOL_VERSION, PROTOCOL_VERSION, 26, 26), None, "27 client, 26 host");
+        assert_eq!(
+            negotiate_protocol(MIN_PROTOCOL_VERSION, PROTOCOL_VERSION, MIN_PROTOCOL_VERSION, PROTOCOL_VERSION),
+            Some(27)
+        );
+        assert_eq!(HostErrorCode::ProtocolMismatch.as_str(), "protocol-mismatch");
+        assert_eq!(serde_json::to_value(HostErrorCode::ProtocolMismatch).unwrap(), "protocol-mismatch");
+    }
+
     #[test]
     fn hello_round_trip_and_error_codes_match_wire_names() {
         assert_eq!(HostErrorCode::HandshakeRequired.as_str(), "handshake-required");
@@ -800,15 +829,15 @@ mod tests {
     fn member_mcp_wire_round_trips() {
         use serde_json::{from_value, json, to_value};
 
-        // A v26 Hello that names no capabilities negotiates, but grants no member MCP capability.
-        assert_eq!((MIN_PROTOCOL_VERSION, PROTOCOL_VERSION), (26, 26));
+        // A v27 Hello that names no capabilities negotiates, but grants no member MCP capability.
+        assert_eq!((MIN_PROTOCOL_VERSION, PROTOCOL_VERSION), (27, 27));
         assert_eq!(MEMBER_MCP_CAPABILITY, "member-mcp");
-        let hello = json!({"kind":"hello", "protocol_version":26, "host_version":"4", "host_pid":1});
+        let hello = json!({"kind":"hello", "protocol_version":27, "host_version":"4", "host_pid":1});
         assert!(matches!(
             from_value::<HostResponse>(hello).unwrap(),
             HostResponse::Hello { min_protocol, max_protocol, capabilities, .. }
                 if capabilities.is_empty()
-                    && negotiate_protocol(MIN_PROTOCOL_VERSION, PROTOCOL_VERSION, min_protocol, max_protocol) == Some(26)
+                    && negotiate_protocol(MIN_PROTOCOL_VERSION, PROTOCOL_VERSION, min_protocol, max_protocol) == Some(27)
         ));
 
         let empty = HostRequest::MemberMcpBind { member: None, role: None, prior: None };
@@ -904,7 +933,7 @@ mod tests {
         use crate::desktop::DesktopReadinessView;
         use crate::lease::{DesktopLeaseSnapshot, DesktopLeaseState};
 
-        assert_eq!((MIN_PROTOCOL_VERSION, PROTOCOL_VERSION), (26, 26));
+        assert_eq!((MIN_PROTOCOL_VERSION, PROTOCOL_VERSION), (27, 27));
         assert_eq!(HOST_CAPABILITIES_CAPABILITY, "host-capabilities");
         assert_eq!(BROWSER_USE_CAPABILITY, "browser-use");
         assert_eq!(NATIVE_SPECS_CAPABILITY, "native-specs");

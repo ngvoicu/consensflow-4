@@ -2,7 +2,8 @@
 
 /**
  * What a member's limit is (`QM-07`): `usage` and `credit` from an attempt of its own that its
- * provider refused; `rate` from its task terminal's live rate-limit error; `model`, `errors`
- * and `legacy` (a hold the board does not recognise) from a board pause.
+ * provider refused, confirmed exhausted; `rate` from its task terminal's live rate-limit error;
+ * `model`, `errors` and `legacy` (a hold the board does not recognise) from a board pause after
+ * an error that is not a usage or credit exhaustion.
  */
 export type LimitKind = "usage" | "credit" | "rate" | "model" | "errors" | "legacy";

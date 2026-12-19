@@ -51,7 +51,7 @@ const member = (name: string, over: Partial<MemberView> = {}): MemberView => ({
   switchingTo: null,
   atRest: false,
   note: null,
-  backupOf: null,
+  availability: { state: "available" as const },
   tier: over.role === "chief" || over.role === "lead" ? null : "standard",
   terminals: [],
   ...over,
@@ -491,7 +491,7 @@ describe("Show terminal in a task's drawer", () => {
     }
   });
 
-  it("is not offered with nobody holding the task, for a worker with no terminal for it, for a lead's backup, or with no dock", () => {
+  it("is not offered with nobody holding the task, for a worker with no terminal for it, for or with no dock", () => {
     const show = () => undefined;
     const unassigned = task("T-1", "backlog", { assignee: null });
     const cases: Array<[string, React.ReactElement]> = [
@@ -499,17 +499,6 @@ describe("Show terminal in a task's drawer", () => {
       [
         "another task's terminal",
         <TaskDrawer bridge={makeHost().bridge} board={makeBoard([task("T-1")], [member("w1", { running: true, terminals: [terminal("T-9")] })])} task={task("T-1")} onShowTerminal={show} onClose={show} onChanged={show} />,
-      ],
-      [
-        "a lead's backup",
-        <TaskDrawer
-          bridge={makeHost().bridge}
-          board={makeBoard([task("T-1", "working", { assignee: "lead1-b" })], [member("lead1-b", { role: "lead", backupOf: "lead1" })])}
-          task={task("T-1", "working", { assignee: "lead1-b" })}
-          onShowTerminal={show}
-          onClose={show}
-          onChanged={show}
-        />,
       ],
       ["no dock", <TaskDrawer bridge={makeHost().bridge} board={makeBoard([task("T-1")], [member("w1", { terminals: [terminal("T-1")] })])} task={task("T-1")} onClose={show} onChanged={show} />],
     ];
@@ -633,10 +622,10 @@ describe("Cancel task in a task's drawer", () => {
   });
 
   it("leaves out a subtask a lead holds: it is a feature of its own, and the board does not cancel it", () => {
-    const leads = [...team, member("lead2", { role: "lead" }), member("lead2-b", { role: "lead", backupOf: "lead2" })];
+    const leads = [...team, member("lead2", { role: "lead" }), member("lead2-b", { role: "lead"})];
     const lone = (all: TaskView[], of: TaskView) => <TaskDrawer bridge={makeHost().bridge} board={makeBoard(all, leads)} task={of} onClose={() => undefined} onChanged={() => undefined} />;
     const held = [
-      // By the team's list: a lead, and a lead's backup.
+      // By the team's list: two independent leads.
       under("T-6", "working", "T-4"),
       under("T-7", "lined", "T-4"),
       // By the task's own word, with its holder not on the list.
@@ -1239,10 +1228,10 @@ describe("a task's refused attempt in its drawer", () => {
   });
 
   const refusal = (coverage: Coverage): NonNullable<TaskView["refusal"]> => ({ member: "w3", heading: "Usage limit reached", atMs: at(14, 2), coverage });
-  const heldTask = (over: Partial<TaskView> = {}) => task("T-9", "working", { assignee: "w3", refusal: refusal({ state: "held", why: { reason: "noBackup" } }), ...over });
+  const heldTask = (over: Partial<TaskView> = {}) => task("T-9", "working", { assignee: "w3", refusal: refusal({ state: "held" }), ...over });
   const team = () => [
     member("chief", { role: "chief" }), member("lead1", { role: "lead" }),
-    member("w3"), member("w3-b", { backupOf: "w3" }), member("w4", { harness: "pi" }), member("w5", { harness: "claude" }),
+    member("w3", { availability: { state: "blocked", kind: "usage", key: { incident: 1, version: 1 }, sinceMs: 1, task: "T-9", actions: ["reassign"] } }), member("w3-b", { availability: { state: "stopped" }, stopped: true }), member("w4", { harness: "pi" }), member("w5", { harness: "claude" }),
   ];
   /** A host that answers `taskAssign` as the test says, and reads an empty thread. */
   function giving(answer: () => HostResponse) {
@@ -1280,15 +1269,32 @@ describe("a task's refused attempt in its drawer", () => {
     await settle();
   };
 
+  it("distinguishes a reported reset and a chosen retry, scoped to the current target", async () => {
+    const host = giving(() => ({ kind: "ok" }));
+    const members = team();
+    const holder = members.find((one) => one.name === "w3")!;
+    if (holder.availability.state !== "blocked") throw new Error("expected block");
+    holder.availability.retryAtMs = at(17, 0);
+    holder.limit = { kind: "usage", heading: "Usage limit reached", providerResetMs: at(16, 25) };
+    const page = mount(drawer(host.bridge, heldTask(), members));
+    await settle();
+    expect(lines(page).slice(2)).toEqual(["Provider reset 16:25", "Retry at 17:00"]);
+    holder.availability.task = "T-10";
+    act(() => root?.render(drawer(host.bridge, heldTask(), members)));
+    await settle();
+    expect(lines(page)).toEqual(["Usage limit reached · refused 14:02 on @w3", "T-9 on hold"]);
+    expect(give(page)).not.toBeNull();
+  });
+
   it("says whose attempt was refused and what holds the task, and offers to give it to another member (QM-A23)", async () => {
     const host = giving(() => ({ kind: "ok" }));
     const page = mount(drawer(host.bridge, heldTask()));
     await settle();
     expect(page.querySelector(".drawer-refusal")?.getAttribute("data-tone")).toBe("hold");
-    expect(lines(page)).toEqual(["Usage limit reached · refused 14:02 on @w3", "T-9 on hold · no backup"]);
+    expect(lines(page)).toEqual(["Usage limit reached · refused 14:02 on @w3", "T-9 on hold"]);
     const when = page.querySelector(".drawer-refusal time")!;
     expect([when.textContent, when.getAttribute("datetime")]).toEqual(["14:02", new Date(at(14, 2)).toISOString()]);
-    // Any other member that takes tasks: never the refused one, a backup, a Lead or the Chief.
+    // Any other member that takes tasks: never the refused one, a stopped member, a Lead or the Chief.
     const pick = give(page)!.querySelector<HTMLSelectElement>("select")!;
     expect(pick.getAttribute("aria-label")).toBe("Give T-9 to");
     expect([...pick.options].map((one) => [one.value, one.textContent])).toEqual([["w4", "@w4 · Pi"], ["w5", "@w5 · Claude Code"]]);
@@ -1362,7 +1368,7 @@ describe("a task's refused attempt in its drawer", () => {
       { call: "taskAssign", task_id: "T-9", member: "w5" },
     ]);
 
-    act(() => root?.render(drawer(host.bridge, heldTask(), [member("chief", { role: "chief" }), member("w3"), member("w3-b", { backupOf: "w3" })])));
+    act(() => root?.render(drawer(host.bridge, heldTask(), [member("chief", { role: "chief" }), member("w3", { availability: { state: "blocked", kind: "usage", key: { incident: 1, version: 1 }, sinceMs: 1, task: "T-9", actions: ["reassign"] } }), member("w3-b", { availability: { state: "stopped" }, stopped: true })])));
     await settle();
     expect(give(page)?.querySelector("select, button")).toBeNull();
     expect(give(page)?.textContent).toBe("No other member can take T-9. Hire one in Project settings, or try @w3 again.");
@@ -1395,28 +1401,28 @@ describe("a task's refused attempt in its drawer", () => {
 
     // A refusal from an earlier day is dated here as on the Board (QM-A25), with its own instant.
     const yesterday = new Date(2027, 0, 12, 14, 2).getTime();
-    act(() => root?.render(drawer(host.bridge, heldTask({ refusal: { ...refusal({ state: "held", why: { reason: "noBackup" } }), atMs: yesterday } }))));
+    act(() => root?.render(drawer(host.bridge, heldTask({ refusal: { ...refusal({ state: "held" }), atMs: yesterday } }))));
     await settle();
-    expect(lines(page)).toEqual(["Usage limit reached · refused Tue 14:02 on @w3", "T-9 on hold · no backup"]);
+    expect(lines(page)).toEqual(["Usage limit reached · refused Tue 14:02 on @w3", "T-9 on hold"]);
     const when = page.querySelector(".drawer-refusal time")!;
     expect([when.textContent, when.getAttribute("datetime")]).toEqual(["Tue 14:02", new Date(yesterday).toISOString()]);
     expect(host.calls).toEqual([]);
   });
 
   it.each<[string, TaskView, string[] | null, string | null]>([
-    ["a task its backup took over", task("T-9", "working", { assignee: "w3-b", refusal: { member: "w3", heading: "Usage limit reached", atMs: new Date(2027, 0, 13, 14, 2).getTime(), coverage: { state: "moved", to: "w3-b" } } }),
-      ["Usage limit reached · refused 14:02 on @w3", "T-9 now with @w3-b (backup)"], "neutral"],
+    ["a reassigned task over", task("T-9", "working", { assignee: "w3-b", refusal: { member: "w3", heading: "Usage limit reached", atMs: new Date(2027, 0, 13, 14, 2).getTime(), coverage: { state: "moved", to: "w3-b" } } }),
+      ["Usage limit reached · refused 14:02 on @w3", "T-9 now with @w3-b"], "neutral"],
     ["a task whose move is under way", task("T-9", "working", { assignee: "w3", refusal: { member: "w3", heading: "Usage limit reached", atMs: new Date(2027, 0, 13, 14, 2).getTime(), coverage: { state: "moving", to: "w3-b" } } }),
       ["Usage limit reached · refused 14:02 on @w3", "Moving T-9 to @w3-b"], "neutral"],
     ["a rate retry, which marks no task", task("T-9", "working", { assignee: "w3" }), null, null],
     ["an older host's task, which carries none", task("T-9", "lined", { assignee: "w3" }), null, null],
-    ["a held task that was cancelled since", task("T-9", "cancelled", { assignee: "w3", refusal: { member: "w3", heading: "Usage limit reached", atMs: new Date(2027, 0, 13, 14, 2).getTime(), coverage: { state: "held", why: { reason: "noBackup" } } } }),
-      ["Usage limit reached · refused 14:02 on @w3", "T-9 on hold · no backup"], "neutral"],
+    ["a held task that was cancelled since", task("T-9", "cancelled", { assignee: "w3", refusal: { member: "w3", heading: "Usage limit reached", atMs: new Date(2027, 0, 13, 14, 2).getTime(), coverage: { state: "held" } } }),
+      ["Usage limit reached · refused 14:02 on @w3", "T-9 on hold"], "neutral"],
   ])("offers no give for %s", async (_what, of, said, tone) => {
     const host = giving(() => ({ kind: "ok" }));
     // The member itself shows a live rate error: that is its own row's to say and to retry.
-    const rated = member("w3", { limit: { kind: "rate", heading: "Rate limited by provider", task: "T-9", next: { kind: "afterTask", task: "T-9", on: "w3" } } });
-    const page = mount(drawer(host.bridge, of, [member("chief", { role: "chief" }), rated, member("w3-b", { backupOf: "w3" }), member("w4")]));
+    const rated = member("w3", { limit: { kind: "rate", heading: "Rate limited by provider", task: "T-9" } });
+    const page = mount(drawer(host.bridge, of, [member("chief", { role: "chief" }), rated, member("w3-b", {}), member("w4")]));
     await settle();
     expect(give(page)).toBeNull();
     expect(page.querySelector('select[aria-label^="Give T-9"], button[aria-label^="Give T-9"]')).toBeNull();
@@ -1429,9 +1435,9 @@ describe("a task's refused attempt in its drawer", () => {
 
   describe("names and words that agree", () => {
     it.each<[string, string, Coverage, string]>([
-      ["a held task", "w3", { state: "held", why: { reason: "noBackup" } }, "T-9 on hold · no backup"],
+      ["a held task", "w3", { state: "held" }, "T-9 on hold"],
       ["a blocked move", "w3", { state: "blocked", to: "w3-b" }, "Move of T-9 to @w3-b blocked: its terminal did not confirm its stop"],
-      ["a task its backup took", "w3-b", { state: "moved", to: "w3-b" }, "T-9 now with @w3-b (backup)"],
+      ["a reassigned task", "w3-b", { state: "moved", to: "w3-b" }, "T-9 now with @w3-b"],
     ])("parts the two lines of %s with a space, so that read or copied they are separate words", async (_what, assignee, coverage, second) => {
       const host = giving(() => ({ kind: "ok" }));
       const page = mount(drawer(host.bridge, heldTask({ assignee, refusal: refusal(coverage) })));

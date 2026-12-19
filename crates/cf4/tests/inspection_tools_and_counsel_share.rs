@@ -568,7 +568,8 @@ async fn itcs04_compact_messages_log_size_shape_and_find_past_preview() {
     let c1_as = Some((c1_grant.as_str(), "counsel"));
 
     // Create one task so task-scoped messages appear alongside general notes.
-    lab.cli_ok(chief_as, &["task", "new", "Audit log", "--brief", "Inspect compact log sizing", "--to", "w1"]).await;
+    lab.cli_ok(chief_as, &["task", "new", "Audit log", "--brief", "Inspect compact log sizing", "--tier", "standard"])
+        .await;
     let w1_pane = lab.wait_launch("w1.T-1").await;
     w1_pane.set_state("idle");
     let w1_grant = lab.grant("w1.T-1");
@@ -682,7 +683,8 @@ async fn itcs04_direct_by_id_without_of_and_strict_cross_counsel_isolation() {
     let c2_as = Some((c2_grant.as_str(), "counsel"));
 
     // Create a Chief -> worker message (`m-1`) and an extra long follow-up note (`m-2`) to w1.
-    lab.cli_ok(chief_as, &["task", "new", "Build parser", "--brief", "Parse flags cleanly", "--to", "w1"]).await;
+    lab.cli_ok(chief_as, &["task", "new", "Build parser", "--brief", "Parse flags cleanly", "--tier", "standard"])
+        .await;
     let w1_pane = lab.wait_launch("w1.T-1").await;
     w1_pane.set_state("idle");
     let w1_grant = lab.grant("w1.T-1");
@@ -972,7 +974,7 @@ async fn itcs04_filtered_history_board_show_and_empty_search_feedback_parity() {
     lab.cli_ok(lead1_as, &["say", "chief", "Lead to chief chatter: starting now."]).await;
 
     // Create T-1 on w1, have w1 send worker board chatter to Chief, finish, and accept (`Finished`).
-    lab.cli_ok(chief_as_before, &["task", "new", "Finished job", "--brief", "done soon", "--to", "w1"]).await;
+    lab.cli_ok(chief_as_before, &["task", "new", "Finished job", "--brief", "done soon", "--tier", "standard"]).await;
     let w1_t1 = lab.wait_launch("w1.T-1").await;
     w1_t1.set_state("idle");
     let w1_t1_grant = lab.grant("w1.T-1");
@@ -1053,16 +1055,16 @@ async fn itcs04_filtered_history_board_show_and_empty_search_feedback_parity() {
     // - T-3: Lined behind w1 (both active AND waiting)
     // - T-4: Backlog (both active AND waiting)
     // - T-5: Waiting for answer on w2 (both active AND waiting; owned by lead1 so w2 never messages chief)
-    lab.cli_ok(chief_as, &["task", "new", "Active working job", "--brief", "stay working", "--to", "w1"]).await;
+    lab.cli_ok(chief_as, &["task", "new", "Active working job", "--brief", "stay working", "--tier", "standard"]).await;
     let w1_t2 = lab.wait_launch("w1.T-2").await;
     w1_t2.set_state("idle");
     let w1_t2_grant = lab.grant("w1.T-2");
     lab.cli_ok(Some((w1_t2_grant.as_str(), "worker")), &["inbox"]).await;
 
-    lab.cli_ok(chief_as, &["task", "new", "Lined waiting job", "--brief", "in line", "--to", "w1"]).await;
+    lab.cli_ok(chief_as, &["task", "new", "Lined waiting job", "--brief", "in line", "--tier", "standard"]).await;
     lab.cli_ok(chief_as, &["task", "new", "Backlog waiting job", "--brief", "backlog"]).await;
 
-    lab.cli_ok(lead1_as, &["task", "new", "Question waiting job", "--brief", "ask first", "--to", "w2"]).await;
+    lab.cli_ok(lead1_as, &["task", "new", "Question waiting job", "--brief", "ask first", "--tier", "light"]).await;
     let w2_t5 = lab.wait_launch("w2.T-5").await;
     w2_t5.set_state("idle");
     let w2_t5_grant = lab.grant("w2.T-5");
@@ -1167,7 +1169,8 @@ async fn itcs04_explicit_user_only_counsel_copy_and_isolation() {
     let c2_as = Some((c2_grant.as_str(), "counsel"));
 
     // Give w1 a task so we have a live worker grant to test `CounselCopy` denial from a worker.
-    lab.cli_ok(Some((chief_grant.as_str(), "chief")), &["task", "new", "Work", "--brief", "do", "--to", "w1"]).await;
+    lab.cli_ok(Some((chief_grant.as_str(), "chief")), &["task", "new", "Work", "--brief", "do", "--tier", "standard"])
+        .await;
     let w1_pane = lab.wait_launch("w1.T-1").await;
     w1_pane.set_state("idle");
     let w1_grant = lab.grant("w1.T-1");
@@ -1286,7 +1289,8 @@ async fn itcs04_mid_turn_queue_visibility_and_two_consecutive_notes() {
 
     // Lead creates T-1 for w1; w1 starts idle, receives the board pointer, enters Turn 1 (`Working`),
     // and reads `m-1`.
-    lab.cli_ok(lead1_as, &["task", "new", "Implement feature", "--brief", "Build the widget", "--to", "w1"]).await;
+    lab.cli_ok(lead1_as, &["task", "new", "Implement feature", "--brief", "Build the widget", "--tier", "standard"])
+        .await;
     {
         let w1_pane = lab.wait_launch("w1.T-1").await;
         w1_pane.set_state("idle");

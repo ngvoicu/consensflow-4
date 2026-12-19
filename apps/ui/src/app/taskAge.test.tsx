@@ -32,7 +32,7 @@ const member = (name: string, over: Partial<MemberView> = {}): MemberView => ({
   name,
   role: "worker",
   tier: "standard",
-  backupOf: null,
+  availability: { state: "available" as const },
   harness: "codex",
   model: null,
   effort: null,
@@ -193,7 +193,7 @@ describe("how long a task has been in its state, on its card", () => {
   });
 
   it("still wakes at a board pause's end while the page is hidden: only the ages wait", () => {
-    const paused = member("w1", { limit: { kind: "model", heading: "Model unavailable", pauseUntilMs: NOW + 14 * MIN, next: { kind: "notRunning" } } });
+    const paused = member("w1", { availability: { state: "resting", kind: "model", untilMs: NOW + 14 * MIN }, limit: { kind: "model", heading: "Model unavailable", pauseUntilMs: NOW + 14 * MIN } });
     draw(board([task("T-1", "queued", 20 * SEC)], [paused]));
     turn("hidden");
     expect([vi.getTimerCount(), toNextTimer(), vi.getTimerCount()]).toEqual([1, 14 * MIN, 0]);

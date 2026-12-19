@@ -1848,8 +1848,9 @@ fn a_project_opens_paused_and_one_resume_brings_its_members_back() {
     for name in ["chief", "w1", "w2"] {
         assert!(!member_shown(&scene, name).running, "{name} was started in a paused project\n{board}");
     }
-    let held = member_shown(&scene, "chief").held.unwrap_or_default();
-    assert!(held.contains("paused"), "{held}");
+    let chief = member_shown(&scene, "chief");
+    assert_eq!(chief.availability, cf_proto::Availability::Paused);
+    assert_eq!(chief.held, None);
     // And nobody is told that a member was not reached: nothing was tried.
     assert_eq!(scene.cf4(&["inbox"]), "Nothing new.\n");
 

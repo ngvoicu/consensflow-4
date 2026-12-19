@@ -34,7 +34,7 @@ const worker = (blocked: boolean): MemberView => ({
   stopped: false,
   startedOn: null, restartsAtRest: false, switchingTo: null, atRest: false,
   note: null,
-  backupOf: null,
+  availability: { state: "available" as const },
   tier: "standard",
   terminals: [],
 });

@@ -58,9 +58,9 @@ export function TerminalsColumn({
   onChanged: () => void;
 }) {
   const stackRef = useRef<HTMLDivElement>(null);
-  const counsels = board.members.filter((m) => m.role === "counsel" && m.backupOf === null);
+  const counsels = board.members.filter((m) => m.role === "counsel");
   const shownSet = new Set(shown);
-  const mountedLeads = leads.filter((lead) => lead.backupOf === null && (shownSet.has(lead.name) || lead.paneId !== null));
+  const mountedLeads = leads.filter((lead) => (shownSet.has(lead.name) || lead.paneId !== null));
   const visibleLeadCount = mountedLeads.filter((lead) => shownSet.has(lead.name)).length;
   const workerCards = cardsOf(workers);
   const visibleCount = visibleLeadCount + workerCards.length;

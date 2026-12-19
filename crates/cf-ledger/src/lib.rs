@@ -2,9 +2,9 @@
 //! messages, conversations and what a terminal was seen to run. It keeps what is so; the rules
 //! about what may happen are `cf-engine`'s.
 //!
-//! Organized into domain submodules (`schema`, `migrate`, `projects`, `members`, `tasks`,
-//! `messages`, `reminders`, `said`, `processes`, `receipts`) with `prepare_cached()` on hot queries
-//! (`ARCH-25`).
+//! Organized into domain submodules (`schema`, `migrate`, `projects`, `members`, `blocks`, `tasks`,
+//! `stops`, `messages`, `reminders`, `said`, `processes`, `receipts`) with `prepare_cached()` on hot
+//! queries (`ARCH-25`).
 
 use std::cell::Cell;
 
@@ -13,6 +13,7 @@ use parking_lot::{ReentrantMutex, ReentrantMutexGuard};
 use rusqlite::{Connection, OptionalExtension, Row};
 use thiserror::Error;
 
+mod blocks;
 mod capabilities;
 mod members;
 mod memory;
@@ -21,26 +22,30 @@ mod migrate;
 mod processes;
 mod projects;
 mod receipts;
-mod refusals;
 mod reminders;
 mod said;
 mod schema;
 mod specs;
+mod stops;
 mod tasks;
 #[cfg(test)]
 mod tests;
 
+pub use blocks::{
+    BlockEvidence, BlockedTask, MemberBlock, RefusalKind, RefusalProvenance, Resolution, RetryAttempt, RetryKey,
+    RetrySchedule, RetrySource, RetryTrigger, RetryWhen,
+};
 pub use memory::{MemoryRecord, NewMemoryRecord};
 pub use migrate::{inspect_readonly, LedgerHealth};
 pub use projects::GlobalRulesState;
 pub use receipts::{project_incarnation_receipt_scope, Reservation};
-pub use refusals::{BackupHold, HeldWhy, Refusal, RefusalCoverage, RefusalKind, StopProtection, StopRun};
 pub use reminders::{Reminder, ReminderSet};
 pub use schema::SCHEMA_VERSION;
 pub use specs::{
     decode_spec_milestones, encode_spec_milestones, NeutralCriterion, NeutralSpec, NewProjectSpec, ProjectSpec,
     SpecCriterion, SpecCriterionInputRow, SpecMemoryEntry, UpdateProjectSpec,
 };
+pub use stops::{StopProtection, StopRun};
 pub use tasks::{HandoffOutcome, HandoffRequest, HandoffRun};
 
 use schema::Raw;
@@ -104,6 +109,12 @@ pub enum LedgerError {
     StaleHandoff,
     #[error("the original terminal stop is unconfirmed")]
     StopUnconfirmed,
+    #[error("the member's block, its retry or its work is no longer as it was read")]
+    StaleBlock,
+    #[error("its provider stated no reset: choose a time for the retry")]
+    ResetUnknown,
+    #[error("the member holds no work to try again on")]
+    NoRetryTarget,
     #[error("this operation id belongs to a different request")]
     ReceiptMismatch,
     #[error("this operation is already reserved or final")]
@@ -134,6 +145,8 @@ pub enum LedgerError {
     Newer { found: i64, known: i64 },
     #[error("the board's store is of an earlier layout of this alpha ({found}), which is not brought up to this one ({known}): move it away and a new one is made")]
     Older { found: i64, known: i64 },
+    #[error("the board's store cannot be brought up to independent team members ({0}): it was left as it was")]
+    Conversion(String),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -196,26 +209,22 @@ pub struct Member {
     /// call came with.
     pub scope: Option<i64>,
     /// Every role it holds, its first `role`. A member that takes tasks holds each at its one
-    /// tier, a slot each. A backup holds none.
+    /// tier.
     pub roles: Vec<MemberRole>,
-    /// The member it is the backup of: it takes a task of that member's only when the task is
-    /// moved to it. Its role and tier are that member's.
-    pub backup_of: Option<i64>,
     /// The person removed it from the team. Its row stays, for what it did on the board.
     pub left: bool,
 }
 
 impl Member {
-    /// Whether it is a standing seat: a Chief, a Lead, or a Counsel that is not a backup.
-    /// A Lead's backup is a second set of runs: it has no terminal, takes no message, and holds no task.
+    /// Whether it is a standing seat: a Chief, a Lead, or a Counsel.
     pub fn standing(&self) -> bool {
-        self.role.outlives_tasks() && self.backup_of.is_none()
+        self.role.outlives_tasks()
     }
 
     /// The slot it holds: its effective `role` (projecting legacy `Advisor` onto `Architect`) at
-    /// its `tier` (`None` for tier-less roles). A backup and a member that left hold none.
+    /// its `tier` (`None` for tier-less roles). A member that left holds none.
     pub fn slots(&self) -> Vec<(MemberRole, Option<Tier>)> {
-        if self.backup_of.is_some() || self.left {
+        if self.left {
             return Vec::new();
         }
         let role = self.role.effective();
@@ -225,7 +234,7 @@ impl Member {
     /// Whether it holds the slot of `role` at `tier` (for tier-less roles, any `tier`), pooling
     /// legacy `Advisor` and `Architect` into one effective pool.
     pub fn holds(&self, role: MemberRole, tier: Option<Tier>) -> bool {
-        if self.backup_of.is_some() || self.left {
+        if self.left {
             return false;
         }
         let role = role.effective();
@@ -246,18 +255,14 @@ pub struct NewMember<'a> {
     pub args: &'a [String],
     pub pass: &'a str,
     pub tier: Option<Tier>,
-    /// Every role it holds, its first `role`; none named: `role` alone. A backup holds none.
+    /// Every role it holds, its first `role`; none named: `role` alone.
     pub roles: &'a [MemberRole],
-    /// The member it is the backup of.
-    pub backup_of: Option<i64>,
 }
 
 impl NewMember<'_> {
-    /// The roles it is written down with: none for a backup; else those named, or its role.
+    /// The roles it is written down with: those named, or its role.
     pub(crate) fn roles_held(&self) -> Vec<MemberRole> {
-        if self.backup_of.is_some() {
-            Vec::new()
-        } else if self.roles.is_empty() {
+        if self.roles.is_empty() {
             vec![self.role]
         } else {
             self.roles.to_vec()
@@ -347,7 +352,8 @@ pub struct OperationReceipt {
     pub created_at_ms: u64,
 }
 
-/// Two-phase failover record persisted before terminating the outgoing terminal.
+/// A move someone asked for, staged before the outgoing terminal is ended and made only on that
+/// stop's proof.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PendingHandoff {
     pub stage_id: i64,
@@ -362,7 +368,9 @@ pub struct PendingHandoff {
     pub created_at_ms: u64,
 }
 
-/// Quota/credit cooldown holding a slot primary out of routing until reset time.
+/// A timed rest holding a member out of new work until `until_ms`: for a model that is
+/// unavailable, or its harness's errors in a row. Never a usage or credit refusal: that is a
+/// [`MemberBlock`], which no time ends.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MemberCooldown {
     pub member_id: i64,
@@ -560,14 +568,8 @@ pub struct Switch {
     pub effort: Option<String>,
     pub model_name: Option<String>,
     pub asked_at_ms: u64,
-    /// When `true`, exchanges runs + arguments atomically with the seat's backup row (Lead backup).
-    /// The fields above mirror the backup's runs as of when the switch was requested for display;
-    /// the exchange reads the live backup row when executed.
-    pub swap: bool,
-    /// Why the board initiated this switch (`None` when requested by the person or a coordinator).
-    pub why: Option<String>,
     /// When `true`, no hand-over is written to the new conversation (`cf4 team switch --fresh`):
-    /// the one it leaves is still kept for its history. Always `false` for a board-made switch.
+    /// the one it leaves is still kept for its history.
     pub skip_history: bool,
 }
 

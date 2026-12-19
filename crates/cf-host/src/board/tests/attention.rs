@@ -2,7 +2,6 @@
 //! harness said, and a block as one; a turn its terminal completes later, on the same harness and
 //! model, is added to the note as no more than that, once and in place.
 
-use cf_harness::record::{Refusal, Refused};
 use cf_ledger::{Message, Party};
 
 use super::*;
@@ -22,8 +21,8 @@ impl Seats {
     fn new(tmp: &Path) -> Self {
         let rt = make_runtime(tmp, Arc::new(ManualClock::at(NOW)));
         let project = project_of(&rt, tmp, "p");
-        let chief = member_on(&rt, &project, "chief", MemberRole::Chief, "mock", None, None);
-        let lead = member_on(&rt, &project, "lead1", MemberRole::Lead, "mock", None, None);
+        let chief = member_on(&rt, &project, "chief", MemberRole::Chief, "mock", None);
+        let lead = member_on(&rt, &project, "lead1", MemberRole::Lead, "mock", None);
         let seats = Self { rt, project, chief, lead };
         for seat in [&seats.chief, &seats.lead] {
             seats.running(seat, &pane_of(seat), ("mock", None));
@@ -75,9 +74,8 @@ impl Seats {
         notes.into_iter().next().unwrap()
     }
 
-    /// A turn of `seat`'s terminal `pane` begins, and its harness's error stands: `said`, or a
-    /// provider's `refusal`.
-    fn turn_errs(&self, seat: &cf_ledger::Member, pane: &str, refusal: Option<Refusal>) {
+    /// A turn of `seat`'s terminal `pane` begins, and its harness's error stands: `said`, as reported by the harness.
+    fn turn_errs(&self, seat: &cf_ledger::Member, pane: &str) {
         let key = PaneKey::own(seat.id);
         self.rt.record_report(key, pane, Some((ProgramState::Working, None)));
         let seq = {
@@ -86,7 +84,7 @@ impl Seats {
             live.telling.status(1, Some(ProgramState::Error));
             live.error_seq
         };
-        self.rt.error_stood(key, pane, seq, Some(SAID.to_owned()), (refusal, None));
+        self.rt.error_stood(key, pane, seq, Some(SAID.to_owned()), (None, None));
     }
 
     /// A turn of `seat`'s terminal `pane` begins, and its harness reports it done.
@@ -108,15 +106,6 @@ fn pane_of(seat: &cf_ledger::Member) -> String {
     format!("{}-1", seat.name)
 }
 
-fn quota() -> Refusal {
-    Refusal {
-        refused: Refused::Usage,
-        said: "You've hit your usage limit".to_owned(),
-        at_ms: Some(NOW),
-        resets_at_ms: None,
-    }
-}
-
 /// As after the Antigravity 404 (m-3556): a coordinator's turn fails, and it stalls. The note
 /// says so, its harness's words kept, to its reader (the person for the Chief, the Chief for a
 /// lead). While it waits, going idle, or a Done with no turn under way, adds nothing. Then the
@@ -133,13 +122,13 @@ async fn a_stalled_coordinator_that_later_completes_a_turn_is_told_once_on_its_n
             let (key, pane) = (PaneKey::own(seat.id), pane_of(&seat));
             let ledger = s.rt.board.ledger();
 
-            s.turn_errs(&seat, &pane, None);
+            s.turn_errs(&seat, &pane);
             let alert = s.alert(&seat);
             let expected_reader = if lead { text::Reader::Chief } else { text::Reader::Person };
             let expected_cause = Cause::HarnessError { said: Some(SAID), rested_note: None };
             assert_eq!(
                 alert.body,
-                text::coordinator_turn_failed_body(seat.role, &seat.name, &expected_cause, false, expected_reader)
+                text::coordinator_turn_failed_body(seat.role, &seat.name, &expected_cause, expected_reader)
             );
             if lead {
                 // Non-diagnostic Chief must not receive raw harness error text; Person gets the
@@ -209,34 +198,16 @@ async fn a_failure_that_persists_or_a_switch_adds_nothing_to_the_note() {
         let tmp = tempfile::tempdir().unwrap();
         let s = Seats::new(tmp.path());
         let (seat, pane) = (seat_of(&s), pane_of(&seat_of(&s)));
-        s.turn_errs(&seat, &pane, None);
+        s.turn_errs(&seat, &pane);
         let alert = s.alert(&seat);
-        s.turn_errs(&seat, &pane, None);
+        s.turn_errs(&seat, &pane);
         assert_eq!(s.alert(&seat), alert);
-
-        // An error, then its provider's refusal: the block is told as one, and the failed turn's
-        // note stays as it was.
-        let tmp = tempfile::tempdir().unwrap();
-        let s = Seats::new(tmp.path());
-        let (seat, pane) = (seat_of(&s), pane_of(&seat_of(&s)));
-        s.turn_errs(&seat, &pane, None);
-        let alert = s.alert(&seat);
-        s.turn_errs(&seat, &pane, Some(quota()));
-        let notes = s.notes(&seat);
-        assert_eq!(notes.len(), 2, "{notes:?}");
-        assert_eq!(notes[0], alert);
-        if lead {
-            assert!(notes[1].body.contains("@lead1 cannot continue now."), "{}", notes[1].body);
-            assert!(!notes[1].body.contains("quota"), "{}", notes[1].body);
-        } else {
-            assert!(notes[1].body.contains("cannot continue (quota reached)"), "{}", notes[1].body);
-        }
 
         // An error, then a turn that ended failed: the note as it was, and still open.
         let tmp = tempfile::tempdir().unwrap();
         let s = Seats::new(tmp.path());
         let (seat, pane) = (seat_of(&s), pane_of(&seat_of(&s)));
-        s.turn_errs(&seat, &pane, None);
+        s.turn_errs(&seat, &pane);
         let alert = s.alert(&seat);
         let mut end = s.turn_ends(&seat, &pane);
         end.failed = true;
@@ -245,34 +216,68 @@ async fn a_failure_that_persists_or_a_switch_adds_nothing_to_the_note() {
         s.turn_completes(&seat, &pane);
         assert!(s.alert(&seat).body.ends_with(&text::coordinator_later_turn_line(seat.role, &seat.name)));
 
-        // An error, then a turn its provider refused: told as a block, the note as it was.
-        let tmp = tempfile::tempdir().unwrap();
-        let s = Seats::new(tmp.path());
-        let (seat, pane) = (seat_of(&s), pane_of(&seat_of(&s)));
-        s.turn_errs(&seat, &pane, None);
-        let alert = s.alert(&seat);
-        let end = s.turn_ends(&seat, &pane);
-        s.rt.turn_ended_as_known(end, Some(quota()), None, None);
-        let notes = s.notes(&seat);
-        assert_eq!(notes.len(), 2, "{notes:?}");
-        assert_eq!(notes[0], alert);
-        if lead {
-            assert!(notes[1].body.contains("@lead1 cannot continue now."), "{}", notes[1].body);
-            assert!(!notes[1].body.contains("quota"), "{}", notes[1].body);
-        } else {
-            assert!(notes[1].body.contains("cannot continue (quota reached)"), "{}", notes[1].body);
-        }
-
         // An error, then a turn completed on another harness, or on another model.
         for runs in [("claude", None), ("mock", Some("other-model"))] {
             let tmp = tempfile::tempdir().unwrap();
             let s = Seats::new(tmp.path());
             let (seat, pane) = (seat_of(&s), pane_of(&seat_of(&s)));
-            s.turn_errs(&seat, &pane, None);
+            s.turn_errs(&seat, &pane);
             let alert = s.alert(&seat);
             s.running(&seat, "switched", runs);
             s.turn_completes(&seat, "switched");
             assert_eq!(s.alert(&seat), alert, "{runs:?}");
+        }
+    }
+}
+
+/// Use a terminal with an issued grant for both the Error and Done paths.
+/// Blocking ends this run and leaves the earlier error's note intact.
+#[cfg(unix)]
+#[tokio::test]
+async fn quota_after_a_failed_turn_sends_a_separate_notice_without_updating_the_first() {
+    for role in [MemberRole::Lead, MemberRole::Counsel] {
+        for done in [false, true] {
+            let e = teardown::Ends::new(role);
+            let ledger = e.rt.board.ledger();
+            let pane = e.pane(e.key);
+            let notes = || {
+                if role == MemberRole::Lead {
+                    ledger.unread_for_member(ledger.chief(e.project.id).unwrap().unwrap().id).unwrap()
+                } else {
+                    ledger.unread_for_person(e.project.id).unwrap()
+                }
+            };
+            let seq = e.live(e.key, |live| {
+                live.telling.status(0, Some(ProgramState::Working));
+                live.telling.status(1, Some(ProgramState::Error));
+                live.error_seq
+            });
+            e.rt.error_stood(e.key, &pane.id, seq, Some(SAID.into()), (None, None));
+            let original = notes();
+            assert_eq!(original.len(), 1);
+            let quota =
+                cf_harness::record::Refusal { resets_at_ms: None, ..refusal(cf_harness::record::Refused::Usage) };
+            e.rt.record_report(e.key, &pane.id, Some((ProgramState::Working, None)));
+            if done {
+                let end = e.rt.record_report(e.key, &pane.id, Some((ProgramState::Done, None))).unwrap();
+                e.rt.turn_ended_as_known(end, Some(quota), None, None);
+            } else {
+                let seq = e.live(e.key, |live| {
+                    live.telling.status(2, Some(ProgramState::Error));
+                    live.error_seq
+                });
+                e.rt.error_stood(e.key, &pane.id, seq, None, (Some(quota), None));
+            }
+            pane.assert_ended();
+            let after = notes();
+            assert_eq!(after.len(), 2, "{after:?}");
+            assert_eq!(after[0], original[0]);
+            if role == MemberRole::Lead {
+                assert!(after[1].body.contains("@seat is blocked and cannot continue."));
+                assert!(!after[1].body.contains("quota"));
+            } else {
+                assert!(after[1].body.contains("cannot continue (quota reached)"));
+            }
         }
     }
 }

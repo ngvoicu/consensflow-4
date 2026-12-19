@@ -1,11 +1,9 @@
 import { type CSSProperties, Fragment, type ReactNode, useState } from "react";
 import type { Tier } from "../bindings/Tier";
-import { LimitLines, TryAgain } from "./Cooldowns";
 import { HIRED_AS_ADVISOR_TIP, roleGroupName, roleName, SLOT_ROLES, type SlotRole, TIERS } from "./projectForms";
-import { allowsBackup, hasTier, isCoordinator, outlivesTasks, slotCap } from "./roles";
-import type { LimitWords } from "./words";
+import { hasTier, isCoordinator, outlivesTasks, slotCap } from "./roles";
 
-/** One primary member card inside `SlotGrid` (Lead or taking role). */
+/** One member card inside `SlotGrid` (Lead or taking role). */
 export interface SlotCard {
   name: string;
   role: SlotRole;
@@ -15,26 +13,9 @@ export interface SlotCard {
   state: string;
   /** What it was hired as, where that is not its role's own word (`hiredAs`): read, never picked. */
   hiredAs?: string | null;
-  backup: string | null;
-  /** Whether a running terminal may be mid-turn (offers a move after the turn, or now). */
-  running?: boolean;
-  /** Its own limit, in the one formatter's words (`QM-08`). */
-  limit?: LimitWords | null;
-  /** The backup's own limit, apart from the primary's: a backup is never marked for taking a task over. */
-  backupLimit?: LimitWords | null;
-  /** Try again's accessible name, where the host's facts offer it and the member can be started. */
-  retry?: string | null;
-  /** The same for its backup. */
-  backupRetry?: string | null;
-  /**
-   * A task-taking member's tasks under way (`T-<n>`), which a move to its backup would take: its
-   * control names them, and an idle member gets none. Left out for a Lead, which swaps its seat.
-   */
-  moves?: string[];
-  /** Why Fire is disabled: the member, or its backup, which leaves with it, still holds work. */
+  canSwitch?: boolean;
+  retry?: ReactNode;
   fireDisabledReason?: string | null;
-  /** Why Fire backup is disabled: the backup itself still holds work. */
-  backupFireDisabledReason?: string | null;
 }
 
 /**
@@ -81,9 +62,6 @@ function caretPosition(role: SlotRole, tier?: Tier | null): string {
   return `calc(var(--slots-role-col, 156px) + (100% - var(--slots-role-col, 156px)) * ${share})`;
 }
 
-/** `"T-9"`, `"T-9 and T-12"`, `"T-9, T-12 and T-13"`. */
-const listed = (ids: readonly string[]) => (ids.length < 2 ? ids.join("") : `${ids.slice(0, -1).join(", ")} and ${ids[ids.length - 1]}`);
-
 /** A tier-less role's heading: its members' where it may hold several (`"Leads"`), else the role's name. */
 const bandTitle = (role: SlotRole) => (slotCap(role) > 1 ? roleGroupName(role) : roleName(role));
 
@@ -105,9 +83,6 @@ export function SlotGrid({
   confirmFire = false,
   onEdit,
   onSwitch,
-  onBackup,
-  onUseBackup,
-  onTryAgain,
   drafts = false,
 }: {
   cards: SlotCard[];
@@ -118,36 +93,15 @@ export function SlotGrid({
   onEdit?: (name: string) => void;
   /** Opens the harness Switch dialog for standing Leads. */
   onSwitch?: (name: string) => void;
-  onBackup: (name: string, act: "add" | "change" | "remove") => void;
-  /** Swaps a Lead's seat with its backup, or moves a worker's tasks under way to its backup (`memberToBackup`). */
-  onUseBackup?: (name: string, now: boolean) => void;
-  /** Tries a member again now (`memberStart`): the named member, a primary or its backup. */
-  onTryAgain?: (name: string) => void;
   /** Cards of a project not started yet: their members are removed from the form, not fired. */
   drafts?: boolean;
 }) {
   const fireWord = drafts ? "Remove" : "Fire";
   const [confirming, setConfirming] = useState<string | null>(null);
-  const [switchingBackup, setSwitchingBackup] = useState<string | null>(null);
 
   const renderCard = (card: SlotCard, role: SlotRole, tier: Tier | null) => {
     const cardKey = `${role}:${tier ?? "one"}:${card.name}`;
     const isConfirming = confirmFire && confirming === cardKey;
-    const isConfirmingBackup = confirmFire && confirming === `${cardKey}:backup`;
-    const isSwitchingBackup = switchingBackup === cardKey;
-    const backup = card.backup;
-    // A worker's control names the tasks it would move. A Lead keeps its seat swap.
-    const moveLabel = role !== "lead" && backup !== null && card.moves?.length ? `Move ${listed(card.moves)} to @${backup}` : null;
-    // A card is narrow: past two tasks the button counts them, and its name and tip still list each.
-    const moveShort = moveLabel && card.moves && card.moves.length > 2 ? `Move ${card.moves.length} tasks to @${backup}` : moveLabel;
-    const askWhen = () => {
-      if (card.running) {
-        setConfirming(null);
-        setSwitchingBackup(cardKey);
-      } else {
-        onUseBackup?.(card.name, true);
-      }
-    };
     return (
       <div key={card.name} className="slot-card slot-holder" data-member={card.name} data-role={role}>
         <div className="slot-card-head">
@@ -160,7 +114,6 @@ export function SlotGrid({
             title={card.fireDisabledReason ?? `${fireWord} @${card.name}`}
             onClick={() => {
               if (confirmFire) {
-                setSwitchingBackup(null);
                 setConfirming((was) => (was === cardKey ? null : cardKey));
               } else {
                 onFire(card);
@@ -177,18 +130,14 @@ export function SlotGrid({
           </span>
         ) : null}
         {card.state ? <span className="member-meta">{card.state}</span> : null}
-        {card.limit ? <LimitLines words={card.limit} className="member-cooldown" /> : null}
-        {card.backup ? <span className="member-meta">backup @{card.backup}</span> : null}
-        {card.backupLimit ? <LimitLines words={card.backupLimit} className="member-cooldown" /> : null}
         {isConfirming ? (
           <div className="slot-fire-confirm" role="group" aria-label={`Confirm firing ${card.name}`}>
-            <span>
-              Fire @{card.name}?{card.backup ? ` Its backup @${card.backup} leaves with it.` : ""}
-            </span>
+            <span>Fire @{card.name}?</span>
             <button
               type="button"
               className="danger-button"
               aria-label={`Confirm fire ${card.name}`}
+              disabled={Boolean(card.fireDisabledReason)}
               onClick={() => {
                 setConfirming(null);
                 onFire(card);
@@ -200,108 +149,18 @@ export function SlotGrid({
               Cancel
             </button>
           </div>
-        ) : isConfirmingBackup ? (
-          <div className="slot-fire-confirm" role="group" aria-label={`Confirm firing the backup of ${card.name}`}>
-            <span>Fire @{card.backup}?</span>
-            <button
-              type="button"
-              className="danger-button"
-              aria-label={`Confirm fire the backup of ${card.name}`}
-              onClick={() => {
-                setConfirming(null);
-                onBackup(card.name, "remove");
-              }}
-            >
-              Yes, fire
-            </button>
-            <button type="button" className="quiet-button" onClick={() => setConfirming(null)}>
-              Cancel
-            </button>
-          </div>
-        ) : isSwitchingBackup && onUseBackup ? (
-          <div className="slot-fire-confirm" role="group" aria-label={moveLabel ?? `Switch ${card.name} to backup`}>
-            <span>{moveLabel ? `${moveLabel}?` : `Switch to @${card.backup}?`}</span>
-            <button
-              type="button"
-              className="primary-button"
-              onClick={() => {
-                setSwitchingBackup(null);
-                onUseBackup(card.name, false);
-              }}
-            >
-              {moveLabel ? "After this turn" : "After turn"}
-            </button>
-            <button
-              type="button"
-              className="danger-button"
-              onClick={() => {
-                setSwitchingBackup(null);
-                onUseBackup(card.name, true);
-              }}
-            >
-              Now
-            </button>
-            <button type="button" className="quiet-button" onClick={() => setSwitchingBackup(null)}>
-              Cancel
-            </button>
-          </div>
         ) : (
           <span className="slot-tools">
-            {/* Each shows the member it starts: the card's own, then its backup by the backup's name. */}
-            {card.retry && onTryAgain ? <TryAgain member={card.name} name={card.retry} onClick={() => onTryAgain(card.name)} /> : null}
-            {backup !== null && card.backupRetry && onTryAgain ? (
-              <TryAgain member={backup} name={card.backupRetry} onClick={() => onTryAgain(backup)} />
-            ) : null}
+            {card.retry}
             {onEdit ? (
               <button type="button" className="quiet-button" aria-label={`Edit ${card.name}`} onClick={() => onEdit(card.name)}>
                 Edit
               </button>
             ) : null}
-            {role === "lead" && onSwitch ? (
+            {card.canSwitch && onSwitch ? (
               <button type="button" className="quiet-button" aria-label={`Switch ${card.name}`} onClick={() => onSwitch(card.name)}>
                 Switch
               </button>
-            ) : null}
-            {allowsBackup(role) && card.backup === null ? (
-              <button type="button" className="quiet-button" aria-label={`Add a backup for ${card.name}`} onClick={() => onBackup(card.name, "add")}>
-                Add backup
-              </button>
-            ) : null}
-            {card.backup !== null ? (
-              <>
-                {onUseBackup && role === "lead" ? (
-                  <button type="button" className="quiet-button" aria-label={`Switch ${card.name} to backup`} onClick={askWhen}>
-                    Switch to backup
-                  </button>
-                ) : null}
-                {onUseBackup && moveLabel ? (
-                  <button type="button" className="quiet-button" data-move="true" aria-label={moveLabel} title={moveLabel} onClick={askWhen}>
-                    {moveShort}
-                  </button>
-                ) : null}
-                {onEdit ? (
-                  <button type="button" className="quiet-button" aria-label={`Change the backup of ${card.name}`} onClick={() => onBackup(card.name, "change")}>
-                    Change backup
-                  </button>
-                ) : null}
-                <button
-                  type="button"
-                  className="quiet-button"
-                  aria-label={`${fireWord} the backup of ${card.name}`}
-                  disabled={Boolean(card.backupFireDisabledReason)}
-                  title={card.backupFireDisabledReason ?? `${fireWord} @${card.backup}`}
-                  onClick={() => {
-                    if (confirmFire) {
-                      setSwitchingBackup(null);
-                      setConfirming(`${cardKey}:backup`);
-                    } else {
-                      onBackup(card.name, "remove");
-                    }
-                  }}
-                >
-                  {fireWord} backup
-                </button>
-              </>
             ) : null}
           </span>
         )}
@@ -310,14 +169,12 @@ export function SlotGrid({
   };
 
   /**
-   * A slot over its limit, from before the limit covered it (Architect and Advisor seats counted
-   * apart): every member stays and can be edited, moved to a tier with room or fired, and none
-   * is hired until the slot is under its limit again.
+   * Converted teams can exceed the hiring limit. Keep every member editable.
    */
   const overLimit = (count: number, limit: number) =>
     count > limit ? (
       <p className="dialog-note slot-over" role="note">
-        {count} here, over the limit of {limit}. All of them stay as they are; no more can be hired in this slot.
+        {count} here, over the limit of {limit}. All members keep their places. Hiring resumes below the limit.
       </p>
     ) : null;
 

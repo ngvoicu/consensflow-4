@@ -500,47 +500,17 @@ impl Ledger {
         )
     }
 
-    /// A stage as hosts wrote it before stop protection (no `protection_id`, not guarded): an
-    /// upgraded store's row, which only the person's Start retries. No host writes one any more;
-    /// tests seed one with this.
-    #[doc(hidden)]
-    pub fn pending_handoff_seed_legacy(
-        &self,
-        task_id: i64,
-        from_member: i64,
-        to_member: i64,
-        why: &str,
-        now_ms: u64,
-    ) -> Result<(), LedgerError> {
-        self.exec(
-            "INSERT INTO pending_handoffs (task_id, from_member, to_member, why, created_at_ms)
-             VALUES (?1, ?2, ?3, ?4, ?5)
-             ON CONFLICT (task_id) DO UPDATE SET
-                 stage_id = excluded.stage_id,
-                 from_member = excluded.from_member,
-                 to_member = excluded.to_member,
-                 why = excluded.why,
-                 created_at_ms = excluded.created_at_ms WHERE NOT guarded",
-            params![task_id, from_member, to_member, why, ms(now_ms)],
-        )
-    }
-
     pub fn pending_handoff_get(&self, task_id: i64) -> Result<Option<PendingHandoff>, LedgerError> {
         self.one(&format!("SELECT {HANDOFF_COLS} FROM pending_handoffs WHERE task_id = ?1"), [task_id], handoff_row)
     }
 
-    /// Every manual move a pass still has to settle, oldest first (`QM-05`): each "After turn"
-    /// request, and each stage a person or a member asked for whose stop is bound and neither
-    /// moved nor blocked yet. Never the board's own, and never a held task's assignment: a stage
-    /// whose member's own fact on its task is still `held` with no stage of its own (a manual move
-    /// is never made of a held task), which only its own request finishes.
+    /// Every move a pass still has to settle, oldest first (`QM-05`): each "After turn" request,
+    /// and each stage whose stop is bound and neither moved nor blocked yet.
     pub fn manual_moves_unsettled(&self) -> Result<Vec<PendingHandoff>, LedgerError> {
         self.many(
             &format!(
-                "SELECT {HANDOFF_COLS} FROM pending_handoffs h WHERE asked_by IS NOT NULL AND NOT blocked
+                "SELECT {HANDOFF_COLS} FROM pending_handoffs WHERE NOT blocked
                    AND (after_turn OR protection_id IS NOT NULL)
-                   AND NOT EXISTS (SELECT 1 FROM refusals r WHERE r.task_id = h.task_id
-                       AND r.member_id = h.from_member AND r.coverage = 'held' AND r.stage_id IS NULL)
                  ORDER BY stage_id"
             ),
             [],
@@ -579,21 +549,9 @@ impl Ledger {
         Ok(())
     }
 
-    /// Legacy callers can touch only legacy stages, never guarded or After turn requests.
-    pub fn pending_handoff_clear(&self, task_id: i64) -> Result<(), LedgerError> {
-        self.atomic(|| {
-            if let Some(stage) = self.pending_handoff_get(task_id)? {
-                self.exec(
-                    "DELETE FROM pending_handoffs WHERE task_id = ?1 AND stage_id = ?2 AND NOT guarded",
-                    params![task_id, stage.stage_id],
-                )?;
-            }
-            Ok(())
-        })
-    }
-
     /// Compare and replace under one transaction. Duplicate op ids fail even when the target
-    /// matches. A join borrows the original protection and leaves a held fact untouched.
+    /// matches. A join borrows the original protection. Someone asks for every move: the board
+    /// stages none of its own ([`Party::Board`] is refused).
     pub fn pending_handoff_stage(
         &self,
         request: HandoffRequest<'_>,
@@ -604,6 +562,9 @@ impl Ledger {
         self.atomic(|| {
             let task = request.task_id;
             let from = request.from_member;
+            if request.asked_by == Party::Board {
+                return Err(LedgerError::StaleHandoff);
+            }
             let old = self.pending_handoff_get(task)?;
             if old.as_ref().map(|h| h.stage_id) != expected_stage || old.as_ref().is_some_and(|h| h.from_member != from)
             {
@@ -617,13 +578,12 @@ impl Ledger {
             let after_turn = matches!(request.run, HandoffRun::AfterTurn | HandoffRun::AwaitTurn(_));
             let conn = self.conn();
             let id = conn.query_row(
-                "INSERT INTO pending_handoffs
-                    (task_id, from_member, to_member, why, created_at_ms, after_turn, asked_by, guarded)
-                 SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, 1
+                "INSERT INTO pending_handoffs (task_id, from_member, to_member, why, created_at_ms, after_turn, asked_by)
+                 SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7
                  WHERE (SELECT host_open FROM host_generation) = ?9
                  ON CONFLICT (task_id) DO UPDATE SET stage_id = excluded.stage_id,
                     to_member = excluded.to_member, why = excluded.why, created_at_ms = excluded.created_at_ms,
-                    after_turn = excluded.after_turn, asked_by = excluded.asked_by, guarded = 1, blocked = 0
+                    after_turn = excluded.after_turn, asked_by = excluded.asked_by, blocked = 0
                  WHERE pending_handoffs.stage_id = ?8 AND pending_handoffs.from_member = ?2
                  RETURNING stage_id",
                 params![
@@ -683,11 +643,6 @@ impl Ledger {
                 }
                 self.reserve_receipt(id, op, now_ms)?;
             }
-            conn.execute(
-                "UPDATE refusals SET stage_id = ?1, to_member_id = ?2
-                 WHERE task_id = ?3 AND member_id = ?4 AND stage_id = ?5 AND coverage IN ('moving', 'blocked')",
-                params![id, request.to_member, task, from, expected_stage],
-            )?;
             Ok(id)
         })
     }
@@ -719,7 +674,7 @@ impl Ledger {
         reply: impl FnOnce() -> Result<Option<String>, E>,
     ) -> Result<Option<String>, E> {
         self.atomic(|| {
-            self.write_outcome(task, stage, outcome)?;
+            self.write_outcome(task, stage, outcome, now_ms)?;
             let said = reply()?;
             self.finish_receipt(stage, said.as_deref(), now_ms)?;
             if outcome != HandoffOutcome::Blocked {
@@ -729,16 +684,16 @@ impl Ledger {
         })
     }
 
-    /// The outcome of `stage`, written: its stop's proof required unless it is blocked; the
-    /// task's fact on it; and its row frozen where it is blocked.
-    fn write_outcome(&self, task: i64, stage: i64, outcome: HandoffOutcome) -> Result<(), LedgerError> {
+    /// The outcome of `stage`, written: its stop's proof required unless it is blocked; where its
+    /// member is blocked, where the work went, or that it did not; and its row frozen where it is
+    /// blocked. The caller moves the task where it is moved.
+    fn write_outcome(&self, task: i64, stage: i64, outcome: HandoffOutcome, now_ms: u64) -> Result<(), LedgerError> {
         let h = self
             .pending_handoff_get(task)?
             .filter(|h| h.stage_id == stage && !h.blocked && !h.after_turn)
             .ok_or(LedgerError::StaleHandoff)?;
-        let conn = self.conn();
         if outcome != HandoffOutcome::Blocked {
-            let proven = conn.query_row(
+            let proven = self.conn().query_row(
                 "SELECT EXISTS(SELECT 1 FROM stop_protections WHERE id = ?1
                        AND task_id = ?2 AND member_id = ?3 AND proven_at_ms IS NOT NULL)",
                 params![h.protection_id, task, h.from_member],
@@ -748,28 +703,20 @@ impl Ledger {
                 return Err(LedgerError::StopUnconfirmed);
             }
         }
-        let (coverage, why, by) = match outcome {
-            HandoffOutcome::Moved => ("moved", None, h.asked_by.stored()),
-            HandoffOutcome::MoveNotCommitted => ("held", Some("move_not_committed"), None),
-            HandoffOutcome::Blocked => ("blocked", None, None),
-        };
-        conn.execute(
-            "UPDATE refusals SET coverage = ?1, held_why = ?2, why_task_id = NULL, moved_by = ?3,
-                    to_member_id = ?4, stage_id = CASE WHEN ?1 = 'held' THEN NULL ELSE ?5 END
-                 WHERE member_id = ?6 AND task_id = ?7 AND (stage_id = ?5 OR (coverage = 'held' AND stage_id IS NULL))
-                    AND EXISTS (SELECT 1 FROM pending_handoffs WHERE stage_id = ?5 AND task_id = ?7)",
-            params![coverage, why, by, h.to_member, stage, h.from_member, task],
-        )?;
-        if outcome == HandoffOutcome::Blocked
-            && conn.execute(
-                "UPDATE pending_handoffs SET blocked = 1
-                    WHERE task_id = ?1 AND stage_id = ?2 AND guarded AND NOT blocked",
-                params![task, stage],
-            )? != 1
-        {
-            return Err(LedgerError::StaleHandoff);
+        match outcome {
+            HandoffOutcome::Moved => self.work_moved_on(task, h.from_member, h.to_member, h.asked_by, now_ms),
+            HandoffOutcome::MoveNotCommitted => self.work_not_moved(task, h.from_member, h.to_member),
+            HandoffOutcome::Blocked => {
+                if self.conn().execute(
+                    "UPDATE pending_handoffs SET blocked = 1 WHERE task_id = ?1 AND stage_id = ?2 AND NOT blocked",
+                    params![task, stage],
+                )? != 1
+                {
+                    return Err(LedgerError::StaleHandoff);
+                }
+                Ok(())
+            }
         }
-        Ok(())
     }
 
     /// Explicit cancellation, acceptance or restart. The reservation, if pending, cascades.

@@ -571,7 +571,6 @@ fn board_to_person_alerts_isolate_sibling_counsels_across_three_seats_rename_rem
                 kind: RefusalCause::Usage,
                 detail: "PRIVATE C1 QUOTA DETAIL",
                 said: Some("PRIVATE C1 RAW REFUSAL"),
-                backup_why: None,
             }),
         )
         .unwrap()
@@ -600,7 +599,7 @@ fn board_to_person_alerts_isolate_sibling_counsels_across_three_seats_rename_rem
     assert_eq!(c1_alert_ids.len(), 7, "all 7 Board -> Person diagnostics about c1 recorded");
     assert!(c1_alert_ids.contains(&alert_err) && c1_alert_ids.contains(&alert_refusal));
 
-    // Legitimate non-Counsel Board -> Person diagnostics (Chief, Lead, Worker) stay visible to all Counsels!
+    // Diagnostics belong to the person regardless of which role encountered the error.
     let chief_alert = t
         .board
         .alert_coordinator(
@@ -687,14 +686,16 @@ fn board_to_person_alerts_isolate_sibling_counsels_across_three_seats_rename_rem
     assert!(person_find.iter().any(|m| m.id == legacy_unscoped.id));
 
     // Sibling Counsels c2 and c3 CANNOT read any of c1's alerts OR the legacy unscoped alert through ANY path,
-    // while STILL reading Chief/Lead/Worker Board -> Person diagnostics and public traffic!
+    // while still reading public traffic.
     let missing_err =
         t.board.authorize_message_by_id(&t.counsel2, &t.project, None, 99_999, "the project").unwrap_err();
     for sibling in [&t.counsel2, &c3] {
         let sib_other = t.board.sibling_counsel_ids(sibling, t.project.id).unwrap();
         assert!(sib_other.contains(&c1_m.id));
         let (log_all, _) = t.board.log_page(sibling, &t.project, None, None, Some(50), None).unwrap();
-        for &hidden_id in c1_alert_ids.iter().chain(std::iter::once(&legacy_unscoped.id)) {
+        for &hidden_id in
+            c1_alert_ids.iter().chain(&[legacy_unscoped.id, chief_alert, lead_person_diag.id, worker_person_diag.id])
+        {
             assert!(!log_all.iter().any(|m| m.id == hidden_id), "sibling log leaked m-{hidden_id}");
             let msg_row = t.board.ledger().history_message(hidden_id).unwrap().unwrap();
             assert!(!Board::is_message_visible_in_log(sibling, &t.project, &msg_row, &sib_other));
@@ -709,8 +710,7 @@ fn board_to_person_alerts_isolate_sibling_counsels_across_three_seats_rename_rem
             let (hits, has_more) = t.board.log_page(sibling, &t.project, None, None, Some(50), Some(needle)).unwrap();
             assert!(hits.is_empty() && !has_more, "find({needle:?}) leaked to sibling: {hits:?}");
         }
-        // Legitimate non-Counsel diagnostics stay visible to sibling Counsels!
-        for allowed_id in [chief_alert, lead_person_diag.id, worker_person_diag.id, before_pub.id, after_pub.id] {
+        for allowed_id in [before_pub.id, after_pub.id] {
             assert!(log_all.iter().any(|m| m.id == allowed_id), "sibling must still see m-{allowed_id}");
             assert_eq!(
                 t.board.authorize_message_by_id(sibling, &t.project, None, allowed_id, "the project").unwrap().id,
@@ -741,22 +741,15 @@ fn board_to_person_alerts_isolate_sibling_counsels_across_three_seats_rename_rem
         assert_eq!(walked_ids, full_ids, "paged walk must match full filtered log 1:1");
     }
 
-    // c1 CAN still see its own attributed alerts and non-Counsel diagnostics,
-    // while STILL failing closed on the legacy unscoped `subject_member_id = None` alert!
-    for &own_id in &c1_alert_ids {
-        assert_eq!(
-            t.board.authorize_message_by_id(&t.counsel1, &t.project, None, own_id, "the project").unwrap().id,
-            own_id
-        );
+    // A diagnostic addressed to the person is private even from its subject.
+    for &id in c1_alert_ids.iter().chain(&[legacy_unscoped.id, chief_alert]) {
+        assert!(matches!(
+            t.board.authorize_message_by_id(&t.counsel1, &t.project, None, id, "the project"),
+            Err(BoardError::NotFound(_))
+        ));
     }
-    assert!(matches!(
-        t.board.authorize_message_by_id(&t.counsel1, &t.project, None, legacy_unscoped.id, "the project"),
-        Err(BoardError::NotFound(_))
-    ));
-    let (c1_log, _) = t.board.log_page(&t.counsel1, &t.project, None, None, Some(50), None).unwrap();
-    assert!(c1_log.iter().any(|m| m.id == alert_err));
-    assert!(c1_log.iter().any(|m| m.id == chief_alert));
-    assert!(!c1_log.iter().any(|m| m.id == legacy_unscoped.id));
+    let (own, _) = t.board.log_page(&t.counsel1, &t.project, None, None, Some(50), None).unwrap();
+    assert!(!own.iter().any(|m| c1_alert_ids.contains(&m.id) || m.id == chief_alert || m.id == legacy_unscoped.id));
 
     // Rename c1 -> c1_renamed, emit another alert, then remove c1_renamed: c2 and c3 STILL see none of c1's alerts.
     t.board.ledger().member_rename(c1_m.id, "counsel1_renamed").unwrap();

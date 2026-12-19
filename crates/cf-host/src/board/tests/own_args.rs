@@ -197,7 +197,7 @@ async fn an_agy_launch_reads_the_persons_settings_and_never_writes_them() {
     let person = tmp.path().join(".gemini").join("antigravity-cli").join("settings.json");
     std::fs::create_dir_all(person.parent().unwrap()).unwrap();
     std::fs::write(Path::new(&p.dir).join("s.json"), r#"{"artifactReviewPolicy":"agent-decides"}"#).unwrap();
-    let w1 = member_on(&rt, &p, "w1", MemberRole::Worker, "agy", None, None);
+    let w1 = member_on(&rt, &p, "w1", MemberRole::Worker, "agy", None);
     let key = routed_task_on(&rt, &p, &w1);
     let launch = |own: &[String], persons: Option<&str>| {
         match persons {
@@ -277,7 +277,7 @@ async fn a_model_kept_from_the_terminal_keeps_the_members_own_arguments_as_they_
     std::fs::write(&record, "{}\n").unwrap();
     let rt = make_runtime_with(tmp.path(), Arc::new(ManualClock::at(NOW)), vec![Arc::new(PickedInIt { record })]);
     let p = project_with_chief(&rt, tmp.path(), "p");
-    let lead = member_on(&rt, &p, "lead1", MemberRole::Lead, "picked", None, None);
+    let lead = member_on(&rt, &p, "lead1", MemberRole::Lead, "picked", None);
     let own = words("--settings s.json --permission-mode plan --verbose");
     let ledger = rt.board.ledger();
     ledger.member_change(lead.id, "picked", Some("m1"), None, Some("m1"), &own).unwrap();
@@ -293,7 +293,7 @@ async fn a_model_kept_from_the_terminal_keeps_the_members_own_arguments_as_they_
 /// `m-3465`: every local Devin launch is in bypass mode (`--permission-mode dangerous`), with
 /// the member's own arguments kept as they were given, whatever they say of its mode or trust:
 /// started fresh, taken up, after a Switch onto Devin (from another harness, whose own options
-/// do not go along, and on Devin itself) and on a backup.
+/// do not go along, and on Devin itself) and on an independent Lead.
 #[tokio::test]
 async fn every_devin_launch_is_in_bypass_mode_whatever_its_own_arguments_say() {
     let tmp = tempfile::tempdir().unwrap();
@@ -310,7 +310,7 @@ async fn every_devin_launch_is_in_bypass_mode_whatever_its_own_arguments_say() {
     };
 
     // Fresh, then taken up.
-    let lead = member_on(&rt, &p, "lead1", MemberRole::Lead, "devin", None, None);
+    let lead = member_on(&rt, &p, "lead1", MemberRole::Lead, "devin", None);
     set_args(&rt, &lead, &own);
     let lead = member(&rt, &p, "lead1");
     rt.start_pane(&lead, PaneKey::own(lead.id));
@@ -339,7 +339,7 @@ async fn every_devin_launch_is_in_bypass_mode_whatever_its_own_arguments_say() {
     rt.start_pane(&lead, PaneKey::own(lead.id));
     bypassed("switched on devin");
     rt.end_pane(PaneKey::own(lead.id));
-    let lead2 = member_on(&rt, &p, "lead2", MemberRole::Lead, "claude", None, None);
+    let lead2 = member_on(&rt, &p, "lead2", MemberRole::Lead, "claude", None);
     set_args(&rt, &lead2, &words("--settings s.json --permission-mode plan --permission-mode=normal --verbose"));
     in_p(&rt, switch("lead2"));
     let lead2 = member(&rt, &p, "lead2");
@@ -349,15 +349,13 @@ async fn every_devin_launch_is_in_bypass_mode_whatever_its_own_arguments_say() {
     bypassed("switched from claude");
     rt.end_pane(PaneKey::own(lead2.id));
 
-    // On its backup, whose own arguments say otherwise.
-    let lead3 = member_on(&rt, &p, "lead3", MemberRole::Lead, "mock", None, None);
-    let backup = member_on(&rt, &p, "lead3-b", MemberRole::Lead, "devin", None, Some(lead3.id));
-    set_args(&rt, &backup, &words("--permission-mode=normal --respect-workspace-trust true --verbose"));
-    in_p(&rt, BoardCall::MemberToBackup { name: "lead3".to_owned(), now: true });
+    // An independent Lead with its own conflicting settings.
+    let lead3 = member_on(&rt, &p, "lead3", MemberRole::Lead, "devin", None);
+    set_args(&rt, &lead3, &words("--permission-mode=normal --respect-workspace-trust true --verbose"));
     let lead3 = member(&rt, &p, "lead3");
     assert_eq!(lead3.harness, "devin");
     rt.start_pane(&lead3, PaneKey::own(lead3.id));
-    bypassed("on its backup");
+    bypassed("independent lead");
 }
 
 /// `BUC-04`: agy says its conversation's title as its line while it works, never what it is
@@ -385,7 +383,7 @@ async fn agys_working_line_is_its_title_and_is_not_said() {
         cfg.args = vec!["-c".to_owned(), "exec /bin/sleep 60".to_owned()];
         cfg.inherit = Some(Vec::new());
         let pane_id = rt.panes.spawn(cfg).unwrap();
-        let worker = member_on(&rt, &p, name, MemberRole::Worker, harness, None, None);
+        let worker = member_on(&rt, &p, name, MemberRole::Worker, harness, None);
         let key = routed_task_on(&rt, &p, &worker);
         let mut live =
             dummy_live_pane(&pane_id, &format!("rg-{name}"), Telling::new(Way::Typed { enter_after_ms: 0 }, 0, 0));

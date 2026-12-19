@@ -287,7 +287,7 @@ describe("a new member waits for a usable list of its harness's models", () => {
 
   it("is not added in Project settings while its list is read, and a member's own model is saved meanwhile", async () => {
     const board = (members: MemberView[]): BoardView => ({ project: { slug: "p", name: "P", dir: "/work/p", description: null, paused: false }, members, tasks: [], unreadForYou: 0, change: 0 });
-    const w1: MemberView = { name: "w1", role: "worker", harness: "pi", model: null, effort: null, modelName: null, args: [], paneId: null, running: false, status: null, unread: 0, held: null, stopped: false, startedOn: null, restartsAtRest: false, switchingTo: null, atRest: false, note: null, backupOf: null, terminals: [], tier: "standard" };
+    const w1: MemberView = { name: "w1", role: "worker", harness: "pi", model: null, effort: null, modelName: null, args: [], paneId: null, running: false, status: null, unread: 0, held: null, stopped: false, startedOn: null, restartsAtRest: false, switchingTo: null, atRest: false, note: null, availability: { state: "available" }, terminals: [], tier: "standard" };
     const pi = host([[luna]], { held: true });
     const at = await page(() => <ProjectSettingsDialog bridge={pi.bridge} board={board([w1])} onChanged={() => undefined} onClose={() => undefined} />);
     await act(async () => button(at, "Hire light worker").click());
@@ -326,7 +326,7 @@ describe("a new member waits for a usable list of its harness's models", () => {
           switchingTo: null,
           atRest: false,
           note: null,
-          backupOf: null,
+          availability: { state: "available" },
           terminals: [],
           tier: "complex",
         },
@@ -406,7 +406,7 @@ describe("a Refresh checks every pick on that harness against the new list", () 
 });
 
 describe("Switch: the Chief or a lead, to another harness or model", () => {
-  const lead: MemberView = { name: "lead1", role: "lead", harness: "pi", model: "openai/gpt-5.6-luna", effort: "low", modelName: "openai/gpt-5.6-luna", args: [], paneId: null, running: true, status: null, unread: 0, held: null, stopped: false, startedOn: null, restartsAtRest: false, switchingTo: null, atRest: false, note: null, backupOf: null, terminals: [], tier: null };
+  const lead: MemberView = { name: "lead1", role: "lead", harness: "pi", model: "openai/gpt-5.6-luna", effort: "low", modelName: "openai/gpt-5.6-luna", args: [], paneId: null, running: true, status: null, unread: 0, held: null, stopped: false, startedOn: null, restartsAtRest: false, switchingTo: null, atRest: false, note: null, availability: { state: "available" }, terminals: [], tier: null };
 
   const submit = (at: HTMLElement) => at.querySelector<HTMLButtonElement>("button[type=submit]");
   const switches = (calls: BoardCall[]) => sent(calls, "memberSwitch");
@@ -561,7 +561,28 @@ describe("Switch: the Chief or a lead, to another harness or model", () => {
     expect(switches(off.calls)).toMatchObject([{ name: "lead1", now: false, skip_history: false }]);
   });
 
-  it("offers immediate Switch now for a pending non-swap switch, keeps dialog open on refusal, and hides it for swap (SW-02)", async () => {
+  it("offers a blocked Lead an authorized configuration change without starting a retry", async () => {
+    const codex: HarnessView = { ...PI, id: "codex", displayName: "Codex" };
+    const pi = host([catalog, catalog], { harnesses: [PI, codex] });
+    const blocked: MemberView = {
+      ...lead,
+      running: false,
+      atRest: true,
+      availability: { state: "blocked", kind: "usage", key: { incident: 3, version: 1 }, sinceMs: 1, actions: ["switch"] },
+    };
+    const at = await page(() => <SwitchDialog bridge={pi.bridge} project="p" member={blocked} onSaid={() => undefined} onClose={() => undefined} />);
+    expect(at.textContent).toContain("stays blocked until a retry succeeds");
+    expect(submit(at)?.disabled).toBe(true);
+    await send(at);
+    expect(switches(pi.calls)).toEqual([]);
+    set(field(at, "Harness for the switch of lead1"), "codex");
+    expect(submit(at)?.disabled).toBe(false);
+    await send(at);
+    expect(switches(pi.calls)).toMatchObject([{ name: "lead1", harness: "codex", skip_history: false }]);
+    expect(pi.calls.filter((call) => ["memberStart", "memberVerifyAccess", "memberRetry"].includes(call.call))).toHaveLength(0);
+  });
+
+  it("allows a pending switch only while the host permits it and keeps refusals visible", async () => {
     const calls: BoardCall[] = [];
     let refuse: string | null = "lead1: its terminal did not confirm its stop";
     const replies: Array<{ words: string; tone?: string }> = [];
@@ -593,7 +614,7 @@ describe("Switch: the Chief or a lead, to another harness or model", () => {
     const waitingLead: MemberView = {
       ...lead,
       switchingTo: "pi (anthropic/fable)",
-      pendingSwitch: { to: "pi (anthropic/fable)", skipHistory: false, swap: false, waitingOn: "working" },
+      pendingSwitch: { to: "pi (anthropic/fable)", skipHistory: false, waitingOn: "working" },
     };
     const at = await page(() => (
       <SwitchDialog
@@ -624,21 +645,20 @@ describe("Switch: the Chief or a lead, to another harness or model", () => {
     act(() => root?.unmount());
     root = null;
 
-    // A pending Lead backup swap does NOT show the person's Switch now box.
-    const swapLead: MemberView = {
-      ...lead,
-      switchingTo: "codex (gpt-5.6)",
-      pendingSwitch: { to: "codex (gpt-5.6)", skipHistory: false, swap: true, waitingOn: "working" },
+    const blocked: MemberView = {
+      ...waitingLead,
+      availability: { state: "blocked", kind: "credit", key: { incident: 3, version: 1 }, sinceMs: 1 },
     };
-    const atSwap = await page(() => <SwitchDialog bridge={bridge} project="p" member={swapLead} onSaid={() => undefined} onClose={() => undefined} />);
-    expect(atSwap.querySelector(".switch-pending")).toBeNull();
+    const locked = await page(() => <SwitchDialog bridge={bridge} project="p" member={blocked} onSaid={() => undefined} onClose={() => undefined} />);
+    expect(locked.querySelector(".switch-pending")).toBeNull();
+    expect(locked.querySelector<HTMLButtonElement>('button[type="submit"]')?.disabled).toBe(true);
   });
 
   it("reports every SwitchStart outcome honestly from SwitchDialog (SW-04)", async () => {
     const cases = [
       {
         start: { kind: "deferred" as const },
-        memberOver: { switchingTo: "pi (anthropic/fable)", pendingSwitch: { to: "pi (anthropic/fable)", skipHistory: false, swap: false, waitingOn: "you are typing in the terminal" } },
+        memberOver: { switchingTo: "pi (anthropic/fable)", pendingSwitch: { to: "pi (anthropic/fable)", skipHistory: false, waitingOn: "you are typing in the terminal" } },
         tone: "pending",
         match: /after the current turn ends — you are typing in the terminal\./,
       },
@@ -700,7 +720,7 @@ describe("Switch: the Chief or a lead, to another harness or model", () => {
       running: false,
       off: "starting",
       switchingTo: "pi (anthropic/fable)",
-      pendingSwitch: { to: "pi (anthropic/fable)", skipHistory: false, swap: false, waitingOn: "working" },
+      pendingSwitch: { to: "pi (anthropic/fable)", skipHistory: false, waitingOn: "working" },
     };
     const board: BoardView = { project: { slug: "p", name: "P", dir: "/work/p", description: null, paused: false }, members: [waiting], tasks: [], unreadForYou: 0, change: 0 };
     const at = await page(() => <ProjectSettingsDialog bridge={pi.bridge} board={board} onChanged={() => undefined} onClose={() => undefined} />);
@@ -814,7 +834,7 @@ describe("the image designer's harness", () => {
   });
 
   const board = (members: MemberView[]): BoardView => ({ project: { slug: "p", name: "P", dir: "/work/p", description: null, paused: false }, members, tasks: [], unreadForYou: 0, change: 0 });
-  const d1: MemberView = { name: "d1", role: "designer", harness: "codex", model: null, effort: null, modelName: null, args: ["--image-size", "1024"], paneId: null, running: false, status: null, unread: 0, held: null, stopped: false, startedOn: null, restartsAtRest: false, switchingTo: null, atRest: false, note: null, backupOf: null, terminals: [], tier: null };
+  const d1: MemberView = { name: "d1", role: "designer", harness: "codex", model: null, effort: null, modelName: null, args: ["--image-size", "1024"], paneId: null, running: false, status: null, unread: 0, held: null, stopped: false, startedOn: null, restartsAtRest: false, switchingTo: null, atRest: false, note: null, availability: { state: "available" }, terminals: [], tier: null };
 
   it("is hired in Project settings on the harness picked", async () => {
     const pi = host([[luna]], { harnesses: both });

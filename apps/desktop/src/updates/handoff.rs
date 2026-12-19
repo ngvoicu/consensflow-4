@@ -768,7 +768,6 @@ mod tests {
                     effort: None,
                     read: None,
                     args: Vec::new(),
-                    backup_of: None,
                 }],
                 specs: None,
             },

@@ -572,12 +572,18 @@ describe("a board change cut off by a dropped connection", () => {
     link.dispose();
   });
 
-  it("keeps project retries off hosts without project-retry-quota", async () => {
+  it.each([
+    { call: "projectRetryQuota" },
+    { call: "memberRetry", name: "w1", key: { incident: 2, version: 3 } },
+    { call: "memberRetrySchedule", name: "w1", key: { incident: 2, version: 3 } },
+    { call: "memberRetryCancel", name: "w1", key: { incident: 2, version: 3 } },
+    { call: "memberVerifyAccess", name: "w1", key: { incident: 2, version: 3 } },
+  ] as const)("sends $call on protocol 27 without a legacy capability", async (call) => {
     const fake = machine(["mac-a"]);
     const link = new ShellLink(fake.calls, 5);
     await settle();
-    await expect(link.request(board({ call: "projectRetryQuota" }))).rejects.toThrow(/Update this host/);
-    expect(fake.sent).toEqual([]);
+    await expect(link.request(board(call))).resolves.toEqual({ kind: "ok" });
+    expect(fake.sent).toHaveLength(1);
     link.dispose();
   });
 

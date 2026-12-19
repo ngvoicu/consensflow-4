@@ -152,9 +152,10 @@ async fn bcc_cli_corrects_a_task_blocked_on_a_cancelled_need_and_it_goes_once() 
     ])
     .await;
     let chief = Some((team.grant("chief"), "chief"));
-    team.ok(chief, &["task", "new", "Needed", "--brief", "First.", "--to", "w1"], "").await;
-    let out = team.ok(chief, &["task", "new", "Depends", "--brief", "Old.", "--to", "w3", "--needs", "T-1"], "").await;
-    assert!(out.contains("T-2  in line  w3"), "{out}");
+    team.ok(chief, &["task", "new", "Needed", "--brief", "First.", "--tier", "standard"], "").await;
+    let out =
+        team.ok(chief, &["task", "new", "Depends", "--brief", "Old.", "--tier", "light", "--needs", "T-1"], "").await;
+    assert!(out.contains("T-2  in line  the light workers"), "{out}");
     team.ok(chief, &["task", "cancel", "T-1"], "").await;
     let inbox = team.ok(chief, &["inbox"], "").await;
     assert!(inbox.contains(STILL_NEEDED) && !inbox.contains("reassigned"), "{inbox}");
@@ -171,13 +172,16 @@ async fn bcc_cli_corrects_a_task_blocked_on_a_cancelled_need_and_it_goes_once() 
         "{text}"
     );
     // Reassigned to w2, free: it moves, and is still held by T-1.
-    let out = team.ok(chief, &["task", "assign", "T-2", "w2"], "").await;
-    assert!(out.contains("T-2  in line  w2") && out.contains("T-1 was cancelled, and T-2 cannot start"), "{out}");
+    let out = team.ok(chief, &["task", "assign", "T-2", "--tier", "complex"], "").await;
+    assert!(
+        out.contains("T-2  in line  the complex workers") && out.contains("T-1 was cancelled, and T-2 cannot start"),
+        "{out}"
+    );
     assert_eq!((team.task(2).0, team.deliveries("w2", 2)), (TaskState::Lined, 0));
-    team.ok(chief, &["task", "new", "Replacement", "--brief", "Instead.", "--to", "w1"], "").await;
+    team.ok(chief, &["task", "new", "Replacement", "--brief", "Instead.", "--tier", "standard"], "").await;
 
     let out = team.ok(chief, &["task", "edit", "T-2", "--brief", "New.", "--needs", "T-3"], "").await;
-    assert_eq!(out, "T-2  in line  w2  Depends  (needs T-3)\nNeeds: T-3\nIt waits on T-3, then goes to w2.\n");
+    assert_eq!(out, "T-2  in line  the complex workers  Depends  (needs T-3)\nNeeds: T-3\nIt waits on T-3, then goes to the complex worker slot.\n");
     assert_eq!(team.task(2), (TaskState::Lined, "New.".to_owned(), vec![3], None));
     // The person, by `-` and by `--file`; a brief alone leaves the needs as they are.
     team.ok(None, &["task", "edit", "T-2", "--brief", "-"], "Piped brief.\n").await;
@@ -205,7 +209,7 @@ async fn bcc_cli_corrects_a_task_blocked_on_a_cancelled_need_and_it_goes_once() 
 
     // `--needs none`: T-5, waiting in w1's line on a cancelled T-4, goes at once, once.
     team.ok(chief, &["task", "new", "Needed too", "--brief", "x"], "").await;
-    team.ok(chief, &["task", "new", "Depends too", "--brief", "y", "--to", "w1", "--needs", "T-4"], "").await;
+    team.ok(chief, &["task", "new", "Depends too", "--brief", "y", "--tier", "standard", "--needs", "T-4"], "").await;
     team.ok(chief, &["task", "cancel", "T-4"], "").await;
     team.ok(chief, &["task", "edit", "T-5", "--needs", "none"], "").await;
     assert_eq!((team.task(5).0, team.task(5).2, team.deliveries("w1", 5)), (TaskState::Queued, vec![], 1));
@@ -236,9 +240,9 @@ async fn bcc_mcp_corrects_a_task_as_the_cli_does_and_refuses_alike() {
             "lead",
             &[
                 ("task_new", json!({"title": "Needed", "brief": "x"})),
-                ("task_new", json!({"title": "Depends", "brief": "Old.", "to": "w2", "needs": ["T-1"]})),
+                ("task_new", json!({"title": "Depends", "brief": "Old.", "tier": "complex", "needs": ["T-1"]})),
                 ("task_cancel", json!({"task_id": "T-1"})),
-                ("task_new", json!({"title": "Replacement", "brief": "Instead.", "to": "w1"})),
+                ("task_new", json!({"title": "Replacement", "brief": "Instead.", "tier": "standard"})),
                 ("task_show", json!({"task_id": "T-2"})),
                 ("task_edit", json!({"task_id": "T-2", "brief": "New.", "needs": ["T-3"]})),
                 ("task_edit", json!({"task_id": "T-2", "brief": "Brief alone."})),
@@ -256,7 +260,7 @@ async fn bcc_mcp_corrects_a_task_as_the_cli_does_and_refuses_alike() {
     );
     assert_eq!(
         text_of(&results[5]).0,
-        "T-2  in line  w2  Depends  (needs T-3)\nNeeds: T-3\nIt waits on T-3, then goes to w2.\n"
+        "T-2  in line  the complex workers  Depends  (needs T-3)\nNeeds: T-3\nIt waits on T-3, then goes to the complex worker slot.\n"
     );
     assert_eq!(results[7]["isError"], true);
     assert_eq!(results[7]["_meta"]["errorCode"], "MISSING_ARGUMENT", "{}", results[7]);
@@ -299,8 +303,9 @@ async fn bcc_task_show_explains_a_cancelled_need_for_each_reader_on_both_channel
     .await;
     let lead1 = Some((team.grant("lead1"), "lead"));
     team.ok(lead1, &["task", "new", "Needed", "--brief", "x"], "").await;
-    team.ok(lead1, &["task", "new", "Depends", "--brief", "The brief.", "--to", "w2", "--needs", "T-1"], "").await;
-    team.ok(lead1, &["task", "new", "Busy", "--brief", "z", "--to", "w1"], "").await;
+    team.ok(lead1, &["task", "new", "Depends", "--brief", "The brief.", "--tier", "complex", "--needs", "T-1"], "")
+        .await;
+    team.ok(lead1, &["task", "new", "Busy", "--brief", "z", "--tier", "standard"], "").await;
     team.ok(lead1, &["task", "cancel", "T-1"], "").await;
     // Its owner is told, in the new words.
     let inbox = team.ok(lead1, &["inbox"], "").await;
@@ -504,8 +509,8 @@ async fn bcc_cli_and_mcp_reassign_exhausted_unread_queued_task_and_refuse_ordina
         ("chief", MemberRole::Chief, None, "mcp-idle"),
         ("lead1", MemberRole::Lead, None, "mcp-idle"),
         ("w-ok", MemberRole::Worker, Some(Tier::Standard), "cli-idle"),
-        ("w-stuck", MemberRole::Worker, Some(Tier::Standard), "stuck-door"),
-        ("w-fail", MemberRole::Worker, Some(Tier::Standard), "fail-start"),
+        ("w-stuck", MemberRole::Worker, Some(Tier::Light), "stuck-door"),
+        ("w-fail", MemberRole::Worker, Some(Tier::Critical), "fail-start"),
         ("w2", MemberRole::Worker, Some(Tier::Complex), "cli-idle"),
     ];
     let slug = start_project(&client, &host.project_dir, "BCC01", &members).await;
@@ -523,7 +528,7 @@ async fn bcc_cli_and_mcp_reassign_exhausted_unread_queued_task_and_refuse_ordina
     // 1. Ordinary Queued task on healthy `w-ok`: wait until `w-ok` has settled and received its
     // first delivery pointer (`typed.log` non-empty, `Telling` in `Entered` — NOT exhausted),
     // then verify CLI and MCP refuse identically with zero deliveries to w2.
-    team.ok(lead1, &["task", "new", "Ordinary", "--brief", "Wait.", "--to", "w-ok"], "").await;
+    team.ok(lead1, &["task", "new", "Ordinary", "--brief", "Wait.", "--tier", "standard"], "").await;
     let _w_ok = team.task_grant("w-ok", 1).await;
     let typed_log = team.host.home.join("launches").join(&team.slug).join("w-ok.T-1").join("typed.log");
     let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
@@ -531,20 +536,20 @@ async fn bcc_cli_and_mcp_reassign_exhausted_unread_queued_task_and_refuse_ordina
         assert!(tokio::time::Instant::now() < deadline, "timed out waiting for w-ok first pointer");
         tokio::time::sleep(Duration::from_millis(30)).await;
     }
-    let (code, _, cli_err) = team.cli(lead1, &["task", "assign", "T-1", "w2"], "").await;
+    let (code, _, cli_err) = team.cli(lead1, &["task", "assign", "T-1", "--tier", "complex"], "").await;
     assert!(code != 0 && cli_err.contains("not exhausted"), "CLI ordinary queued: {cli_err}");
     let mcp_refused =
-        team.mcp(&lead1_grant, "lead", &[("task_assign", json!({"task_id": "T-1", "member": "w2"}))]).await;
+        team.mcp(&lead1_grant, "lead", &[("task_assign", json!({"task_id": "T-1", "tier": "complex"}))]).await;
     let (mcp_err, is_err) = text_of(&mcp_refused[0]);
     assert!(is_err && mcp_err.contains("not exhausted"), "MCP ordinary queued: {mcp_err}");
     assert_eq!(team.deliveries("w2", 1), 0);
 
     // 2. Real CLI reassignment of a live stuck terminal (`StuckDoorHarness` -> `GaveUp::Stuck`).
-    team.ok(lead1, &["task", "new", "Stuck work", "--brief", "Deliver cleanly.", "--to", "w-stuck"], "").await;
+    team.ok(lead1, &["task", "new", "Stuck work", "--brief", "Deliver cleanly.", "--tier", "light"], "").await;
     let stuck_grant = team.task_grant("w-stuck", 2).await;
     wait_exhausted(&team.host.ledger_path, 2, 25).await;
 
-    let out = team.ok(lead1, &["task", "assign", "T-2", "w2"], "").await;
+    let out = team.ok(lead1, &["task", "assign", "T-2", "--tier", "complex"], "").await;
     assert!(out.contains("T-2") && out.contains("w2"), "{out}");
     // Old live grant was revoked atomically; calling `cf4 inbox` with it must fail!
     let (code, _, err) = team.cli(Some((&stuck_grant, "worker")), &["inbox"], "").await;
@@ -570,9 +575,10 @@ async fn bcc_cli_and_mcp_reassign_exhausted_unread_queued_task_and_refuse_ordina
     team.ok(lead1, &["task", "accept", "T-2"], "").await;
 
     // 3. Real MCP reassignment of a `StartFailed` dispatch (`FailingHarness`).
-    team.ok(lead1, &["task", "new", "Failed start", "--brief", "Move via MCP.", "--to", "w-fail"], "").await;
+    team.ok(lead1, &["task", "new", "Failed start", "--brief", "Move via MCP.", "--tier", "critical"], "").await;
     wait_exhausted(&team.host.ledger_path, 3, 15).await;
-    let mcp_moved = team.mcp(&lead1_grant, "lead", &[("task_assign", json!({"task_id": "T-3", "member": "w2"}))]).await;
+    let mcp_moved =
+        team.mcp(&lead1_grant, "lead", &[("task_assign", json!({"task_id": "T-3", "tier": "complex"}))]).await;
     let (text, is_err) = text_of(&mcp_moved[0]);
     assert!(!is_err && text.contains("T-3") && text.contains("w2"), "{text}");
     assert_eq!(team.deliveries("w2", 3), 1);
@@ -596,8 +602,8 @@ async fn bcc_cli_and_mcp_reassign_exhausted_unread_queued_task_and_refuse_ordina
     let mcp_desc = assign_tool["description"].as_str().unwrap().replace('`', "");
     for text in [usage.as_str(), mcp_desc.as_str()] {
         for says in [
-            "reassign an unread queued task to another eligible worker once automatic delivery is exhausted",
-            "quota or credit holds stay on their held-move rules",
+            "reassign an unread queued task once automatic delivery is exhausted",
+            "only once its run's end is proven",
             "stopped, in-progress, waiting, or protected-input tasks are refused",
         ] {
             assert!(text.contains(says), "{says:?} not in {text}");
@@ -860,9 +866,10 @@ async fn to04_cli_and_mcp_worker_outcomes_hold_dependents_guard_delete_and_relea
     let chief = Some((team.grant("chief"), "chief"));
 
     // T-1 on w1, T-2 depending on T-1 on w2, unrelated T-3 lined behind T-1 on w1.
-    team.ok(chief, &["task", "new", "Upstream", "--brief", "Do T-1.", "--to", "w1"], "").await;
-    team.ok(chief, &["task", "new", "Dependent", "--brief", "After T-1.", "--to", "w2", "--needs", "T-1"], "").await;
-    team.ok(chief, &["task", "new", "Unrelated", "--brief", "Other work.", "--to", "w1"], "").await;
+    team.ok(chief, &["task", "new", "Upstream", "--brief", "Do T-1.", "--tier", "standard"], "").await;
+    team.ok(chief, &["task", "new", "Dependent", "--brief", "After T-1.", "--tier", "complex", "--needs", "T-1"], "")
+        .await;
+    team.ok(chief, &["task", "new", "Unrelated", "--brief", "Other work.", "--tier", "standard"], "").await;
 
     // Worker finishes T-1 with explicit `--outcome blocked`.
     let w1_t1 = team.task_grant("w1", 1).await;
@@ -899,7 +906,7 @@ async fn to04_cli_and_mcp_worker_outcomes_hold_dependents_guard_delete_and_relea
     let board = team.ok(None, &["board"], "").await;
     assert!(board.contains("T-1  finished (blocked)  w1  Upstream"), "{board}");
     assert!(board.contains("T-3  finished  w1  Unrelated") && !board.contains("(success)"), "{board}");
-    assert!(board.contains("T-2  in line  w2  Dependent  (needs T-1)"), "{board}");
+    assert!(board.contains("T-2  in line  the complex workers  Dependent  (needs T-1)"), "{board}");
 
     // `task show T-2` (CLI, MCP, and `--json`) surfaces `outcomeNeeds` and next-step guidance.
     let show_t2 = team.ok(chief, &["task", "show", "T-2"], "").await;
@@ -937,8 +944,8 @@ async fn to04_cli_and_mcp_worker_outcomes_hold_dependents_guard_delete_and_relea
 
     // MCP parity: worker finishes T-4 with `outcome: "partial"`, Chief overrides `outcome: "success"`
     // via MCP `task_accept` -> dependent T-5 dispatches once.
-    team.ok(chief, &["task", "new", "McpFinish", "--brief", "Do T-4.", "--to", "w1"], "").await;
-    team.ok(chief, &["task", "new", "McpDep", "--brief", "After T-4.", "--to", "w3", "--needs", "T-4"], "").await;
+    team.ok(chief, &["task", "new", "McpFinish", "--brief", "Do T-4.", "--tier", "standard"], "").await;
+    team.ok(chief, &["task", "new", "McpDep", "--brief", "After T-4.", "--tier", "light", "--needs", "T-4"], "").await;
     let w1_t4 = team.task_grant("w1", 4).await;
     let mcp_w1 = team
         .mcp(
@@ -972,9 +979,10 @@ async fn to04_lead_feature_outcome_holds_before_check_and_releases_on_check_over
     let chief = Some((team.grant("chief"), "chief"));
     let lead1 = team.grant("lead1").to_owned();
 
-    team.ok(chief, &["task", "new", "Feature A", "--brief", "Build A.", "--to", "lead1"], "").await;
-    team.ok(chief, &["task", "new", "After A", "--brief", "Follow A.", "--to", "w1", "--needs", "T-1"], "").await;
-    team.ok(chief, &["task", "new", "Other", "--brief", "Independent.", "--to", "w2"], "").await;
+    team.ok(chief, &["task", "new", "Feature A", "--brief", "Build A.", "--role", "lead"], "").await;
+    team.ok(chief, &["task", "new", "After A", "--brief", "Follow A.", "--tier", "standard", "--needs", "T-1"], "")
+        .await;
+    team.ok(chief, &["task", "new", "Other", "--brief", "Independent.", "--tier", "complex"], "").await;
 
     // Lead finishes feature T-1 with `outcome: "partial"` via MCP (before `task check` runs!).
     let res = team
@@ -995,7 +1003,7 @@ async fn to04_lead_feature_outcome_holds_before_check_and_releases_on_check_over
 
     let board = team.ok(None, &["board"], "").await;
     assert!(board.contains("T-1  finished by lead1 (partial)  lead1  Feature A"), "{board}");
-    assert!(board.contains("T-2  in line  w1  After A  (needs T-1)"), "{board}");
+    assert!(board.contains("T-2  in line  the standard workers  After A  (needs T-1)"), "{board}");
 
     // Single delete and delete-finished both guard T-1 while unfinished T-2 needs it.
     let (code, _, err) = team.cli(None, &["task", "delete", "T-1"], "").await;

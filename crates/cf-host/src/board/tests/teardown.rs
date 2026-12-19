@@ -22,6 +22,15 @@ pub(super) struct Launched {
     pub takes_up: Option<String>,
 }
 
+/// The isolated request has no project, conversation, board grant or tools.
+#[derive(Clone, Debug)]
+pub(super) struct AccessInputs {
+    pub model: Option<String>,
+    pub effort: Option<String>,
+    pub args: Vec<String>,
+    pub prompt: String,
+}
+
 type Between = Box<dyn FnOnce() + Send>;
 
 thread_local! {
@@ -51,6 +60,8 @@ pub(super) const PATIENCE: Duration = Duration::from_secs(90);
 pub(super) struct Stand {
     plain: bool,
     launches: Mutex<Vec<Launched>>,
+    requests: Mutex<Vec<AccessInputs>>,
+    access_scratch: Mutex<Option<PathBuf>>,
     pub launched: tokio::sync::Notify,
     /// Its program is not installed.
     missing: std::sync::atomic::AtomicBool,
@@ -77,6 +88,20 @@ impl Stand {
 
     pub fn launch_count(&self) -> usize {
         self.launches.lock().unwrap().len()
+    }
+
+    pub fn access_requests(&self) -> Vec<AccessInputs> {
+        self.requests.lock().unwrap().clone()
+    }
+
+    /// Hold the private check until the test writes a line. Opening both ends
+    /// keeps the test independent of when the shell reaches its read.
+    pub fn gate_access_in(&self, scratch: &Path) -> std::fs::File {
+        let gate = scratch.join("release");
+        assert!(cf_process::Program::new("mkfifo").arg(&gate).output().unwrap().success());
+        let release = std::fs::OpenOptions::new().read(true).write(true).open(gate).unwrap();
+        *self.access_scratch.lock().unwrap() = Some(scratch.to_owned());
+        release
     }
 
     pub fn on_launch(&self, hook: impl Fn() + Send + Sync + 'static) {
@@ -111,6 +136,43 @@ impl Harness for Stand {
     // Stand's own equivalents of resume and fork.
     fn names_a_conversation(&self, args: &[String]) -> bool {
         matches!(args.first().map(String::as_str), Some("pick-up" | "branch-off"))
+    }
+
+    fn supports_access_probe(&self, _: &cf_harness::AccessRequest<'_>) -> bool {
+        true
+    }
+
+    fn access_probe(&self, request: &cf_harness::AccessRequest<'_>) -> Option<cf_harness::AccessProbe> {
+        self.requests.lock().unwrap().push(AccessInputs {
+            model: request.model.map(str::to_owned),
+            effort: request.effort.map(str::to_owned),
+            args: request.args.to_vec(),
+            prompt: request.prompt.to_owned(),
+        });
+        let missing = self.missing.load(std::sync::atomic::Ordering::SeqCst);
+        let scratch = self.access_scratch.lock().unwrap().clone().unwrap_or_default();
+        // Mirror the host's challenge with a bounded local process. No session or grant
+        // variable should reach it. Record only the working directory on request.
+        let script = r#"
+            set -e
+            test -z "${CF4_MEMBER+x}${CF4_TASK+x}${CF4_BOARD+x}${CF4_PROJECT+x}${PI_SESSION_ID+x}${CODEX_THREAD_ID+x}"
+            if test -n "$2"; then
+                pwd -P > "$2/probe-cwd"
+                read -r release < "$2/release"
+                test "$release" = "release"
+            fi
+            printf 'OK-%s\n' "${1##* }"
+        "#;
+        Some(cf_harness::AccessProbe {
+            program: if missing { "cf4-test-not-installed" } else { "/bin/sh" }.to_owned(),
+            args: vec![
+                "-c".into(),
+                script.into(),
+                "stand".into(),
+                request.prompt.to_owned(),
+                scratch.to_string_lossy().into_owned(),
+            ],
+        })
     }
 
     fn launch(&self, member: &MemberLaunch<'_>) -> LaunchSpec {
@@ -309,13 +371,13 @@ impl Ends {
         Arc::get_mut(&mut rt).unwrap().began = Instant::now() - Duration::from_secs(300);
         let project = project_of(&rt, tmp.path(), "p");
         let [_, owner] = [("chief", MemberRole::Chief), ("owner", MemberRole::Lead)].map(|(name, role)| {
-            let id = member_on(&rt, &project, name, role, "stand", None, None).id;
+            let id = member_on(&rt, &project, name, role, "stand", None).id;
             // Running, as far as the board knows: what is written to it starts nothing.
             let live = dummy_live_pane(name, name, Telling::new(Way::Typed { enter_after_ms: 250 }, 0, 0));
             rt.slots().entry(PaneKey::own(id)).or_default().live = Some(live);
             id
         });
-        let seat = member_on(&rt, &project, "seat", role, "stand", None, None);
+        let seat = member_on(&rt, &project, "seat", role, "stand", None);
         let mut ends = Self {
             rt,
             project,
@@ -420,7 +482,8 @@ impl Ends {
         };
         let handle = self.rt.panes.get(&id).unwrap();
         self.programs.lock().unwrap().push(handle.program().unwrap());
-        ControlledPane::new(key, run_gen, pass, self.rt.role_in(&self.member(), Some(key)), handle)
+        let member = self.rt.board.ledger().member(key.member).unwrap().unwrap();
+        ControlledPane::new(key, run_gen, pass, self.rt.role_in(&member, Some(key)), handle)
     }
 
     pub fn conversation(&self, key: PaneKey) -> String {
@@ -661,8 +724,8 @@ pub(super) fn assert_kept(before: &Snapshot, after: &Snapshot) {
     assert_eq!(kept(after), kept(before));
 }
 
-/// Paired `_observed` and `_injected` proofs for `SW-01` retire-before-replace on every `!swap`
-/// person Switch path:
+/// Paired `_observed` and `_injected` proofs for `SW-01` retire-before-replace on every person
+/// Switch path:
 /// 1. Immediate `BoardCall::MemberSwitch { now: true }`
 /// 2. `BoardCall::MemberSwitchNow`
 /// 3. Deferred `switch_when_at_rest`
@@ -763,7 +826,6 @@ mod sw01_person_switch {
         // Switch stays pending, start_error is set, nothing committed or launched.
         let pending = ledger.switch_of(e.seat).unwrap().expect("pending switch kept");
         assert_eq!(pending.model.as_deref(), Some("m-next"));
-        assert!(!pending.swap);
         assert_eq!(e.slot(e.key, |s| s.start_error.clone()).as_deref(), Some(lifecycle::STOP_NOT_CONFIRMED));
         assert_eq!(e.member().model, None);
         assert_eq!(handover_count(&e), 0);
@@ -859,7 +921,7 @@ mod sw01_person_switch {
         assert!(e.launches().is_empty());
 
         // Real public `MemberStart` re-probes the dead tree off-turn, clears `EndUnconfirmed`,
-        // commits the pending `!swap` switch, and launches the replacement directly (never calling
+        // commits the pending switch, and launches the replacement directly (never calling
         // internal `end_leftovers` or launching the old model).
         assert_eq!(e.start().unwrap(), None);
         assert!(ledger.switch_of(e.seat).unwrap().is_none());
@@ -1034,10 +1096,12 @@ mod sw01_person_switch {
     }
 
     #[tokio::test]
-    async fn sw01_lead_exchange_syncs_transcript_and_specs_before_handover_observed() {
+    async fn sw01_lead_switch_syncs_transcript_and_specs_and_leaves_peer_running_observed() {
         let e = Ends::new(MemberRole::Lead);
         let ledger = e.rt.board.ledger();
-        let _backup = member_on(&e.rt, &e.project, "seat-b", MemberRole::Lead, "stand", Some("m-backup"), Some(e.seat));
+        let peer = member_on(&e.rt, &e.project, "peer", MemberRole::Lead, "stand", Some("m-peer"));
+        let peer_run = e.pane(PaneKey::own(peer.id));
+        let peer_state = Snapshot::of(&e.rt, peer_run.key);
         e.stand.parse_tsv_entries.store(true, Ordering::SeqCst);
         let record = e.record_path(e.key);
         std::fs::write(
@@ -1060,7 +1124,7 @@ mod sw01_person_switch {
         let (pane, child) = e.tree(e.key).await;
         assert!(ledger.said_of(e.seat).unwrap().is_empty());
 
-        let reply = e.call(BoardCall::MemberToBackup { name: "seat".into(), now: true }).unwrap();
+        let reply = e.call(switch_call(true, false)).unwrap();
         assert!(matches!(reply, BoardReply::MemberSwitched { .. }), "{reply:?}");
         pane.assert_ended();
         assert!(matches!(tree::end(&child), Ending::Nothing));
@@ -1072,7 +1136,11 @@ mod sw01_person_switch {
             .filter(|m| m.kind == cf_proto::MessageKind::Handover && m.to == Party::Member(e.seat))
             .map(|m| m.body)
             .next_back()
-            .expect("backup exchange handover");
+            .expect("Lead switch handover");
+        assert_eq!(e.member().model.as_deref(), Some("m-next"));
+        assert_eq!(ledger.member(peer.id).unwrap().unwrap(), peer);
+        assert_kept(&peer_state, &Snapshot::of(&e.rt, peer_run.key));
+        peer_run.assert_runs();
         assert!(body.contains("Audit database connection pooling."), "{body}");
         assert!(body.contains("followed by \"OK\""), "{body}");
         assert!(body.contains("Pool audit halfway done."), "{body}");
@@ -1165,7 +1233,7 @@ mod sw01_person_switch {
         }
     }
 
-    /// `BLKR-2`: `MemberStop` -> `MemberStart` with a pending `!swap` Switch and a preserved
+    /// `BLKR-2`: `MemberStop` -> `MemberStart` with a pending Switch and a preserved
     /// cut-turn `turns_under_way` marker must commit to the NEW harness without launching the old
     /// harness or wiping `turns_under_way`.
     #[tokio::test]
@@ -1228,7 +1296,7 @@ mod sw01_person_switch {
         assert!(handle.snapshot().alive);
     }
 
-    /// `BLKR-2`: `ProjectClose` -> `ProjectResume` with a pending `!swap` Switch must commit to
+    /// `BLKR-2`: `ProjectClose` -> `ProjectResume` with a pending Switch must commit to
     /// the NEW harness without launching the old outgoing harness or wiping `turns_under_way`.
     #[tokio::test]
     async fn sw01_project_close_then_resume_with_pending_switch_never_launches_old_harness() {
@@ -1297,7 +1365,7 @@ mod sw01_person_switch {
         assert!(handle.snapshot().alive);
     }
 
-    /// `BLKR-2` & `NB-1`: while a `!swap` `switches` row is pending with `slot.live.is_none()`,
+    /// `BLKR-2` & `NB-1`: while a `switches` row is pending with `slot.live.is_none()`,
     /// `start_for`, `start_as_new`, and `start_pane` must never launch the outgoing harness or
     /// touch `turns_under_way`; and `MemberChange` refuses when `person_switch.waiting == true`.
     #[tokio::test]
@@ -1313,8 +1381,7 @@ mod sw01_person_switch {
             effort: None,
             model_name: None,
             asked_at_ms: NOW,
-            swap: false,
-            why: None,
+
             skip_history: false,
         };
         ledger.switch_set(e.seat, &pending).unwrap();
@@ -1327,7 +1394,7 @@ mod sw01_person_switch {
         e.rt.start_for(e.key);
         e.rt.start_as_new(e.key);
         e.rt.start_pane(&member, e.key);
-        assert_eq!(e.stand.launch_count(), 0, "old harness must never launch while !swap switch is pending");
+        assert_eq!(e.stand.launch_count(), 0, "old harness must never launch while switch is pending");
         assert_eq!(plain.launch_count(), 0);
         assert_eq!(ledger.turn_under_way(e.seat).unwrap(), Some((7_000, Some(brief_id), text::CutBy::Host.code())));
 
@@ -1373,8 +1440,7 @@ mod sw01_person_switch {
             effort: None,
             model_name: None,
             asked_at_ms: NOW,
-            swap: false,
-            why: None,
+
             skip_history: false,
         };
         let member = e.member();

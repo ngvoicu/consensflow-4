@@ -138,13 +138,12 @@ impl Board {
         if passes.len() != members.len() || model_names.len() != members.len() {
             return refused("a project is started with one pass for each of its team members");
         }
-        // Reject retired roles across every primary and backup spec before mutating anything.
+        // Reject retired roles across all members before mutating anything.
         for member in members {
             require_selectable_role(member.role)?;
         }
-        // Every project has exactly one mandatory Chief (non-backup).
-        let chiefs =
-            members.iter().filter(|member| member.role == MemberRole::Chief && member.backup_of.is_none()).count();
+        // Every project has exactly one mandatory Chief.
+        let chiefs = members.iter().filter(|member| member.role == MemberRole::Chief).count();
         if chiefs != 1 {
             return refused("a project has one Chief");
         }
@@ -159,29 +158,6 @@ impl Board {
                     model_name: model_name.as_deref(),
                     args: &member.args,
                 };
-                // A backup, of a member named before it: it holds no slot.
-                if let Some(of) = &member.backup_of {
-                    let Some(of) = added.iter().find(|one: &&Member| one.name == *of) else {
-                        return refused(format!(
-                            "{} is a backup of {of}, named before it: a backup comes after its member",
-                            member.name
-                        ));
-                    };
-                    if member.role != of.role {
-                        return refused(format!(
-                            "{} is a backup of {}: its role is its member's ({})",
-                            member.name,
-                            of.name,
-                            of.role.word()
-                        ));
-                    }
-                    let of = of.clone();
-                    let backup = self.member_backup(caller, &project, &of.name, Some(&member.name), &runs, pass)?;
-                    added.push(backup);
-                    continue;
-                }
-                // Each slot is checked against those added before it: a team that names one
-                // slot twice is refused whole.
                 let new =
                     self.member_add_runs(caller, &project, &member.name, member.role, member.tier, &runs, pass)?;
                 added.push(new);

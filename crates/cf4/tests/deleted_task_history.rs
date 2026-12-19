@@ -129,7 +129,8 @@ async fn the_log_of_t1(team: &Team, approval: &str, result: &str) -> Vec<String>
 async fn a_deleted_task_keeps_its_log(with_every_finished: bool) {
     let team = Team::new().await;
     let chief = Some((team.chief.as_str(), "chief"));
-    let given = team.ok(chief, &["task", "new", "Review", "--brief", "Ask before proceeding", "--to", "w1"]).await;
+    let given =
+        team.ok(chief, &["task", "new", "Review", "--brief", "Ask before proceeding", "--tier", "standard"]).await;
     assert!(given.contains("T-1"), "{given}");
     let w1 = team.host.live_grant(&team.slug, "w1", Some(1)).await;
     let w1 = Some((w1.as_str(), "worker"));

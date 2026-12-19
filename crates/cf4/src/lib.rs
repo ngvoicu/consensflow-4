@@ -418,6 +418,25 @@ fn needs_of(call: &BoardCall) -> Vec<Need> {
     needs
 }
 
+/// Why a team member's line sends `call` nothing (`TEAM-4`, `QM-05`..`QM-10`): a task given to a
+/// member by name, and the recovery of a blocked member, are the person's alone. The host refuses
+/// them too; a member's `cf4` does not send them at all, on the command line as over MCP.
+fn persons_alone(call: &BoardCall) -> Option<&'static str> {
+    match call {
+        BoardCall::TaskNew { assignee: Some(_), .. } | BoardCall::TaskAssign { member: Some(_), .. } => Some(
+            "only the user gives a task to a member by name: give it by --role and --tier instead. Nothing was sent.",
+        ),
+        BoardCall::MemberRetry { .. }
+        | BoardCall::MemberVerifyAccess { .. }
+        | BoardCall::MemberRetrySchedule { .. }
+        | BoardCall::MemberRetryCancel { .. }
+        | BoardCall::ProjectRetryQuota => {
+            Some("only the user retries a blocked member, schedules or cancels its retry. Nothing was sent.")
+        }
+        _ => None,
+    }
+}
+
 fn host_id(client: &HostClient) -> Option<&str> {
     client.hello_info().map(|info| info.host_id.as_str()).filter(|id| !id.trim().is_empty())
 }
@@ -586,6 +605,9 @@ impl Line {
     /// One call, with the session the harness named for it, when it named one.
     /// Attaches a caller-scoped UUID `op_id` on durable mutations (`RM-04`).
     async fn call_from(&self, call: BoardCall, session: Option<String>) -> Result<BoardReply, CallError> {
+        if let Some(why) = self.member.as_ref().and_then(|_| persons_alone(&call)) {
+            return Err(CallError::local(catalog::CatalogError::BOARD_REFUSED, why));
+        }
         let op_id = call.is_durable_mutation().then(|| uuid::Uuid::new_v4().to_string());
         let request = HostRequest::Board {
             member: self.member.clone(),
@@ -796,7 +818,6 @@ fn run_project_add(
             effort,
             read: None,
             args: chief_args,
-            backup_of: None,
         }],
         specs: None,
     };
@@ -1992,15 +2013,16 @@ mod tests {
                 args: Vec::new(),
             },
             BoardCall::MemberTier { name: name(), tier: Tier::Standard },
-            BoardCall::MemberBackup {
-                of: name(),
-                name: None,
-                harness: "claude".to_owned(),
-                model: None,
-                effort: None,
-                read: None,
-                args: Vec::new(),
+            BoardCall::MemberRetry { name: name(), key: cf_proto::RetryKey { incident: 1, version: 1 } },
+            BoardCall::MemberVerifyAccess { name: name(), key: cf_proto::RetryKey { incident: 1, version: 1 } },
+            BoardCall::MemberRetrySchedule {
+                name: name(),
+                key: cf_proto::RetryKey { incident: 1, version: 1 },
+                at_ms: None,
             },
+            BoardCall::MemberRetryCancel { name: name(), key: cf_proto::RetryKey { incident: 1, version: 1 } },
+            BoardCall::ProjectRetryQuota,
+            BoardCall::TaskAssign { task_id: "T-1".to_owned(), member: None, role: None, tier: Some(Tier::Light) },
             BoardCall::TaskDelete { task_id: "T-1".to_owned() },
             BoardCall::TasksDeleteFinished,
             BoardCall::Inbox,
@@ -2911,6 +2933,62 @@ mod tests {
         let asked = all(&mut heard);
         assert_eq!(asked.len(), 1, "only the call made once Ready, with its pass: {asked:?}");
         assert!(matches!(&asked[0], HostRequest::Board { member: Some(pass), .. } if pass == "rg-pass"));
+    }
+
+    /// `TEAM-4`, `QM-05`..`QM-10`: a team member's line, on the command line or over MCP, sends no
+    /// task named to a member and none of the person's recovery calls: each is refused locally,
+    /// with no frame on the wire. The person's line sends each of them, and a member's by role and
+    /// tier goes as ever.
+    #[tokio::test]
+    async fn a_members_line_never_sends_the_persons_named_or_recovery_calls() {
+        let key = cf_proto::RetryKey { incident: 7, version: 3 };
+        let name = || "w1".to_owned();
+        let new = |assignee: Option<&str>| BoardCall::TaskNew {
+            title: "t".to_owned(),
+            brief: "b".to_owned(),
+            assignee: assignee.map(str::to_owned),
+            tier: Some(Tier::Light),
+            role: None,
+            needs: None,
+            after: None,
+            for_feature: None,
+            checks: None,
+            blind: false,
+        };
+        let assign = |member: Option<&str>| BoardCall::TaskAssign {
+            task_id: "T-1".to_owned(),
+            member: member.map(str::to_owned),
+            role: None,
+            tier: Some(Tier::Light),
+        };
+        let persons = [
+            new(Some("w1")),
+            assign(Some("w1")),
+            BoardCall::MemberRetry { name: name(), key },
+            BoardCall::MemberVerifyAccess { name: name(), key },
+            BoardCall::MemberRetrySchedule { name: name(), key, at_ms: Some(1) },
+            BoardCall::MemberRetryCancel { name: name(), key },
+            BoardCall::ProjectRetryQuota,
+        ];
+        let (tell, mut heard) = tokio::sync::mpsc::unbounded_channel();
+        let client = made_up_host(Does::Answers, tell).await.unwrap();
+        let mut line = Line { member: Some("rg-pass".to_owned()), ..Line::new(client, None) };
+        for call in &persons {
+            let kept = within_typed(&line, call.clone()).await.unwrap_err();
+            assert_eq!(kept.kind, CallErrorKind::Local { code: catalog::CatalogError::BOARD_REFUSED }, "{call:?}");
+            assert!(kept.message().starts_with("only the user ") && kept.message().ends_with("Nothing was sent."));
+        }
+        assert!(all(&mut heard).is_empty(), "no frame on the wire");
+        for call in [new(None), assign(None)] {
+            within_typed(&line, call).await.unwrap();
+        }
+        assert_eq!(all(&mut heard).len(), 2, "by role and tier, a member's call goes");
+        // The person's own line sends each.
+        line.member = None;
+        for call in &persons {
+            within_typed(&line, call.clone()).await.unwrap();
+        }
+        assert_eq!(all(&mut heard).len(), persons.len());
     }
 
     #[tokio::test]

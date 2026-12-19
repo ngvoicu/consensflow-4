@@ -5,7 +5,7 @@
 use super::*;
 use cf_proto::{RoleRules, SlotWait};
 
-fn seed_legacy_advisor(board: &Board, project_id: i64, name: &str, tier: Tier, backup_of: Option<i64>) -> Member {
+fn seed_legacy_advisor(board: &Board, project_id: i64, name: &str, tier: Tier) -> Member {
     board
         .ledger()
         .member_add(
@@ -20,8 +20,7 @@ fn seed_legacy_advisor(board: &Board, project_id: i64, name: &str, tier: Tier, b
                 args: &[],
                 pass: &format!("p-{name}"),
                 tier: Some(tier),
-                roles: if backup_of.is_some() { &[] } else { &[MemberRole::Advisor] },
-                backup_of,
+                roles: &[MemberRole::Advisor],
             },
             board.now(),
         )
@@ -33,7 +32,7 @@ fn retired_advisor_input_is_rejected_everywhere_while_advisor_handle_stays_valid
     let demo = demo();
     let you = Caller::Person;
 
-    // ProjectStart primary & backup rejected.
+    // ProjectStart single and mixed teams rejected.
     let err = demo
         .board
         .project_start(
@@ -47,15 +46,14 @@ fn retired_advisor_input_is_rejected_everywhere_while_advisor_handle_stays_valid
         .to_string();
     assert!(err.contains("advisor") && err.contains("architect"), "{err}");
 
-    let mut backup = spec("ar1-b", MemberRole::Advisor);
-    backup.backup_of = Some("ar1".to_owned());
+    let invalid = spec("ar1-b", MemberRole::Advisor);
     let err = demo
         .board
         .project_start(
             &you,
             "/work/p3",
             None,
-            &[spec("chief", MemberRole::Chief), spec("ar1", MemberRole::Architect), backup],
+            &[spec("chief", MemberRole::Chief), spec("ar1", MemberRole::Architect), invalid],
             &["p1".into(), "p2".into(), "p3".into()],
         )
         .unwrap_err()
@@ -110,16 +108,15 @@ fn retired_advisor_input_is_rejected_everywhere_while_advisor_handle_stays_valid
 }
 
 #[test]
-fn a1_pooling_caps_grandfathering_backups_routes_sole_tier_and_provenance() {
+fn a1_pooling_caps_grandfathering_routes_sole_tier_and_provenance() {
     let demo = demo();
     let you = Caller::Person;
 
     // Seed 3 legacy Advisor primaries (one stopped, one backed up) + 3 Architect primaries in Standard => 6 grandfathered!
-    let ad1 = seed_legacy_advisor(&demo.board, demo.project.id, "ad1", Tier::Standard, None);
-    let _ad1_b = seed_legacy_advisor(&demo.board, demo.project.id, "ad1-b", Tier::Standard, Some(ad1.id));
-    let ad2 = seed_legacy_advisor(&demo.board, demo.project.id, "ad2", Tier::Standard, None);
+    let ad1 = seed_legacy_advisor(&demo.board, demo.project.id, "ad1", Tier::Standard);
+    let ad2 = seed_legacy_advisor(&demo.board, demo.project.id, "ad2", Tier::Standard);
     demo.board.ledger().member_set_stopped(ad2.id, true).unwrap();
-    let _ad3 = seed_legacy_advisor(&demo.board, demo.project.id, "ad3", Tier::Standard, None);
+    let _ad3 = seed_legacy_advisor(&demo.board, demo.project.id, "ad3", Tier::Standard);
     for n in 1..=2 {
         demo.board
             .member_add(
@@ -143,18 +140,12 @@ fn a1_pooling_caps_grandfathering_backups_routes_sole_tier_and_provenance() {
         "slot-taken"
     );
     // Seed a 6th grandfathered primary directly in the ledger: no-op tier save succeeds, moving to Complex succeeds.
-    let ad4 = seed_legacy_advisor(&demo.board, demo.project.id, "ad4", Tier::Standard, None);
+    let ad4 = seed_legacy_advisor(&demo.board, demo.project.id, "ad4", Tier::Standard);
     assert_eq!(demo.board.member_tier(&you, &demo.project, "ad4", Tier::Standard).unwrap().tier, Some(Tier::Standard));
     let moved = demo.board.member_tier(&you, &demo.project, "ad4", Tier::Complex).unwrap();
     assert_eq!(moved.tier, Some(Tier::Complex));
     // Moving back into full Standard (5 primaries) is blocked.
     assert_eq!(demo.board.member_tier(&you, &demo.project, "ad4", Tier::Standard).unwrap_err().code(), "slot-taken");
-
-    // Adding a NEW backup to a legacy Advisor primary gets stored role `architect` and actual `backup_of`!
-    let runs = Runs { harness: "pi", model: None, effort: None, model_name: None, args: &[] };
-    let new_backup = demo.board.member_backup(&you, &demo.project, "ad2", None, &runs, "p-ad2-b").unwrap();
-    assert_eq!(new_backup.role, MemberRole::Architect);
-    assert_eq!(new_backup.backup_of, Some(ad2.id));
 
     // Sole-tier ambiguity: pooling spans Standard (ad1..ar2) and Complex (ad4), so omitted tier is refused!
     let err = demo
@@ -230,7 +221,7 @@ fn oe09_upgraded_store_with_legacy_rules_dispatches_architect_work_immediately_a
         let board = Board::new(ledger, clock.clone());
         let project = started(&board, "/work/demo", Some("Demo"), "p-chief");
         let chief_caller = board.caller(Some("p-chief")).unwrap();
-        let ad1 = seed_legacy_advisor(&board, project.id, "ad1", Tier::Standard, None);
+        let ad1 = seed_legacy_advisor(&board, project.id, "ad1", Tier::Standard);
         let ar1 = board
             .member_add_tiered(
                 &you,

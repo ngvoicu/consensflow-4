@@ -8,7 +8,6 @@ import type { DesktopReply } from "./DesktopReply";
 import type { EffectiveSpecs } from "./EffectiveSpecs";
 import type { GlobalRulesView } from "./GlobalRulesView";
 import type { HarnessView } from "./HarnessView";
-import type { HeldRetry } from "./HeldRetry";
 import type { HistoryItemView } from "./HistoryItemView";
 import type { KeptTask } from "./KeptTask";
 import type { MemberView } from "./MemberView";
@@ -17,7 +16,6 @@ import type { MemorySearchHit } from "./MemorySearchHit";
 import type { MemoryWithdrawnAck } from "./MemoryWithdrawnAck";
 import type { MessageView } from "./MessageView";
 import type { ModelListing } from "./ModelListing";
-import type { MoveView } from "./MoveView";
 import type { NativeSpecSummary } from "./NativeSpecSummary";
 import type { NativeSpecView } from "./NativeSpecView";
 import type { NotStarted } from "./NotStarted";
@@ -47,14 +45,8 @@ items: Array<HistoryItemView>,
  */
 earlier?: string, } | { "reply": "memberSwitched", member: MemberView, 
 /**
- * What came of each of a worker's tasks its backup was asked to take (`QM-07`), as the
- * host did it. Empty, and left off the wire, for a Lead's swap and for a switch of what
- * a member runs on; an older host never sends it.
- */
-moves?: Array<MoveView>, 
-/**
  * What became of starting the member's new terminal after a standing seat's Switch
- * (`SW-04`). Left off the wire for worker backup moves and older hosts.
+ * (`SW-04`).
  */
 start?: SwitchStart, } | { "reply": "memberChanged", member: MemberView, } | { "reply": "projectStarted", project: ProjectView, chief_failed: string | null, 
 /**
@@ -65,17 +57,12 @@ not_started: Array<NotStarted>, } | { "reply": "projectResumed", project: Projec
  * Whether everything its terminal started is seen to be gone. When not, something
  * could not be ended, or the board could not tell.
  */
-all_ended: boolean, } | { "reply": "memberRemoved", name: string, backup: string | null, handed_over_to?: string, handed_over_tasks: number, handed_over_messages: number, } | { "reply": "memberStarted", member: MemberView, failed: string | null, } | { "reply": "board", board: BoardView, } | { "reply": "task", task: TaskView, } | { "reply": "message", message: MessageView, 
+all_ended: boolean, } | { "reply": "memberRemoved", name: string, handed_over_to?: string, handed_over_tasks: number, handed_over_messages: number, } | { "reply": "memberStarted", member: MemberView, failed: string | null, } | { "reply": "board", board: BoardView, } | { "reply": "task", task: TaskView, } | { "reply": "message", message: MessageView, 
 /**
  * Transient send-time indicator that the recipient was mid-turn (`Hold::Working`),
  * so the message is queued until the current turn ends or before finish (`ITCS-01`).
  */
-queued_while_working?: boolean, 
-/**
- * Outcome of retrying a held task when this message targets one (`m-4492`).
- * Left off the wire when the message is not about a held task.
- */
-held_retry?: HeldRetry, } | { "reply": "forYou", messages: Array<MessageView>, } | { "reply": "heard" } | { "reply": "teamNews", news?: string, revision?: string, } | { "reply": "logPage", messages: Array<MessageView>, has_more: boolean, } | { "reply": "inbox", messages: Array<MessageView>, 
+queued_while_working?: boolean, } | { "reply": "forYou", messages: Array<MessageView>, } | { "reply": "heard" } | { "reply": "teamNews", news?: string, revision?: string, } | { "reply": "logPage", messages: Array<MessageView>, has_more: boolean, } | { "reply": "inbox", messages: Array<MessageView>, 
 /**
  * The member's place on the board, given with the first read of a pane whose harness
  * could not be handed it at launch.

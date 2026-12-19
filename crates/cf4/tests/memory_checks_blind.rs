@@ -437,14 +437,15 @@ async fn oe07_hello_capabilities_cli_memory_and_non_blocking_checks_end_to_end()
     assert_eq!(hits[0]["matchedTerms"], json!(["alpha", "beta"]));
 
     // 5. Non-blocking `--checks` end-to-end via CLI + coordinator-only visibility + `task edit --checks`.
-    let (c, t1_out, err) =
-        host.run_cf4(&["task", "new", "Open impl", "--brief", "Build module", "--to", "w1"], &chief_env, "").await;
+    let (c, t1_out, err) = host
+        .run_cf4(&["task", "new", "Open impl", "--brief", "Build module", "--tier", "standard"], &chief_env, "")
+        .await;
     assert_eq!(c, 0, "stderr: {err}");
     assert!(t1_out.contains("T-1"), "{t1_out}");
 
     let (c, t2_out, err) = host
         .run_cf4(
-            &["task", "new", "Parallel check", "--brief", "Inspect T-1", "--to", "w2", "--checks", "T-1"],
+            &["task", "new", "Parallel check", "--brief", "Inspect T-1", "--tier", "light", "--checks", "T-1"],
             &chief_env,
             "",
         )
@@ -484,7 +485,7 @@ async fn oe07_hello_capabilities_cli_memory_and_non_blocking_checks_end_to_end()
 
     // 6. `task finish --memory` & `task check --memory` end-to-end via CLI.
     let (c, feat_out, err) =
-        host.run_cf4(&["task", "new", "Feature F", "--brief", "Lead feature", "--to", "lead1"], &chief_env, "").await;
+        host.run_cf4(&["task", "new", "Feature F", "--brief", "Lead feature", "--role", "lead"], &chief_env, "").await;
     assert_eq!(c, 0, "stderr: {err}");
     assert!(feat_out.contains("T-4"), "{feat_out}");
     let lead_grant = host.live_grant(&slug, "lead1", None).await;
@@ -608,9 +609,9 @@ async fn oe07_mcp_counsel_and_blind_isolation_across_cli_mcp_remote_proxy_and_ra
         BoardCall::TaskNew {
             title: "Impl T1".to_owned(),
             brief: "Normal worker task".to_owned(),
-            assignee: Some("w1".to_owned()),
-            tier: None,
-            role: None,
+            assignee: None,
+            tier: Some(Tier::Standard),
+            role: Some(MemberRole::Worker),
             needs: None,
             after: None,
             for_feature: None,
@@ -629,9 +630,9 @@ async fn oe07_mcp_counsel_and_blind_isolation_across_cli_mcp_remote_proxy_and_ra
         BoardCall::TaskNew {
             title: "Blind review T2".to_owned(),
             brief: "Inspect code independently without prior history.".to_owned(),
-            assignee: Some("rev1".to_owned()),
-            tier: None,
-            role: None,
+            assignee: None,
+            tier: Some(Tier::Light),
+            role: Some(MemberRole::Worker),
             needs: None,
             after: None,
             for_feature: None,
@@ -1461,7 +1462,11 @@ async fn oe10_cancelled_task_deletion_saved_time_provenance_and_rework_dedup_e2e
 
     // 1. T-1 cancelled -> single `task delete T-1`.
     let (c, out, err) = host
-        .run_cf4(&["task", "new", "Cancel single", "--brief", "Will be cancelled", "--to", "w1"], &chief_env, "")
+        .run_cf4(
+            &["task", "new", "Cancel single", "--brief", "Will be cancelled", "--tier", "standard"],
+            &chief_env,
+            "",
+        )
         .await;
     assert_eq!(c, 0, "stderr: {err}");
     assert!(out.contains("T-1"), "{out}");
@@ -1493,7 +1498,7 @@ async fn oe10_cancelled_task_deletion_saved_time_provenance_and_rework_dedup_e2e
 
     // 2. T-2 cancelled + T-3 completed/accepted -> bulk `task delete-finished`.
     let (c, out, err) = host
-        .run_cf4(&["task", "new", "Cancel bulk", "--brief", "Bulk cancel target", "--to", "w2"], &chief_env, "")
+        .run_cf4(&["task", "new", "Cancel bulk", "--brief", "Bulk cancel target", "--tier", "light"], &chief_env, "")
         .await;
     assert_eq!(c, 0, "stderr: {err}");
     assert!(out.contains("T-2"), "{out}");
@@ -1523,7 +1528,11 @@ async fn oe10_cancelled_task_deletion_saved_time_provenance_and_rework_dedup_e2e
     assert_eq!(c, 0, "stderr: {err}");
 
     let (c, out, err) = host
-        .run_cf4(&["task", "new", "Completed task", "--brief", "Complete and delete", "--to", "w1"], &chief_env, "")
+        .run_cf4(
+            &["task", "new", "Completed task", "--brief", "Complete and delete", "--tier", "standard"],
+            &chief_env,
+            "",
+        )
         .await;
     assert_eq!(c, 0, "stderr: {err}");
     assert!(out.contains("T-3"), "{out}");
@@ -1606,7 +1615,11 @@ async fn oe10_cancelled_task_deletion_saved_time_provenance_and_rework_dedup_e2e
     // 3. Execution-safe deduplication (`m-5044`): rework re-run `task finish --memory` on SAME T-4
     //    with identical author, task, summary, and verdict produces TWO distinct `M-n` records!
     let (c, out, err) = host
-        .run_cf4(&["task", "new", "Rework dedup", "--brief", "Verify flaky check", "--to", "w1"], &chief_env, "")
+        .run_cf4(
+            &["task", "new", "Rework dedup", "--brief", "Verify flaky check", "--tier", "standard"],
+            &chief_env,
+            "",
+        )
         .await;
     assert_eq!(c, 0, "stderr: {err}");
     assert!(out.contains("T-4"), "{out}");
@@ -1795,7 +1808,7 @@ async fn oe11_memory_maintenance_lifecycle_permission_matrix_cli_and_mcp_e2e() {
 
     // 1. Create features F1 (`lead1`) and F2 (`lead2`), then bind their MCP servers.
     let (c, out, err) =
-        host.run_cf4(&["task", "new", "Feature 1", "--brief", "Lead1 feature", "--to", "lead1"], &chief_env, "").await;
+        host.run_cf4(&["task", "new", "Feature 1", "--brief", "Lead1 feature", "--role", "lead"], &chief_env, "").await;
     assert_eq!(c, 0, "{err}");
     assert!(out.contains("T-1"), "{out}");
     let mut lead1_pane = next_launch(&mut launches, "lead1").await;
@@ -1804,7 +1817,7 @@ async fn oe11_memory_maintenance_lifecycle_permission_matrix_cli_and_mcp_e2e() {
     let mut lead1_mcp = lead1_pane.spawn_mcp_member().await;
 
     let (c, out, err) =
-        host.run_cf4(&["task", "new", "Feature 2", "--brief", "Lead2 feature", "--to", "lead2"], &chief_env, "").await;
+        host.run_cf4(&["task", "new", "Feature 2", "--brief", "Lead2 feature", "--role", "lead"], &chief_env, "").await;
     assert_eq!(c, 0, "{err}");
     assert!(out.contains("T-2"), "{out}");
     let mut lead2_pane = next_launch(&mut launches, "lead2").await;
@@ -1832,8 +1845,9 @@ async fn oe11_memory_maintenance_lifecycle_permission_matrix_cli_and_mcp_e2e() {
     //    T-7: Blind review task (rev1)
 
     // T-3: earlier task by `w1`, finished and accepted BEFORE w1 takes T-6.
-    let (c, out, err) =
-        host.run_cf4(&["task", "new", "Old w1 task", "--brief", "Older task", "--to", "w1"], &chief_env, "").await;
+    let (c, out, err) = host
+        .run_cf4(&["task", "new", "Old w1 task", "--brief", "Older task", "--tier", "standard"], &chief_env, "")
+        .await;
     assert_eq!(c, 0, "{err}");
     assert!(out.contains("T-3"), "{out}");
     let _w1_t3_old_pane = next_launch(&mut launches, "w1.T-3").await;
@@ -1854,7 +1868,7 @@ async fn oe11_memory_maintenance_lifecycle_permission_matrix_cli_and_mcp_e2e() {
     assert_eq!(c, 0, "{err}");
 
     let (c, out, err) =
-        host.run_cf4(&["task", "new", "Chief task", "--brief", "Chief owned", "--to", "w2"], &chief_env, "").await;
+        host.run_cf4(&["task", "new", "Chief task", "--brief", "Chief owned", "--tier", "light"], &chief_env, "").await;
     assert_eq!(c, 0, "{err}");
     assert!(out.contains("T-4"), "{out}");
     let _w2_t4_pane = next_launch(&mut launches, "w2.T-4").await;
@@ -1862,7 +1876,11 @@ async fn oe11_memory_maintenance_lifecycle_permission_matrix_cli_and_mcp_e2e() {
     let w2_t4_env = [("CF4_MEMBER", w2_t4_grant.as_str()), ("CF4_PROJECT", slug.as_str())];
 
     let (c, out, err) = host
-        .run_cf4(&["task", "new", "Detached source", "--brief", "Finish and delete", "--to", "w3"], &chief_env, "")
+        .run_cf4(
+            &["task", "new", "Detached source", "--brief", "Finish and delete", "--tier", "complex"],
+            &chief_env,
+            "",
+        )
         .await;
     assert_eq!(c, 0, "{err}");
     assert!(out.contains("T-5"), "{out}");
@@ -1887,7 +1905,11 @@ async fn oe11_memory_maintenance_lifecycle_permission_matrix_cli_and_mcp_e2e() {
 
     // T-6: Subtask S1 under F1 assigned to `w1` (now free after T-3 was accepted).
     let (c, out, err) = host
-        .run_cf4(&["task", "new", "Subtask S1", "--brief", "Under F1", "--to", "w1", "--for", "T-1"], &lead1_env, "")
+        .run_cf4(
+            &["task", "new", "Subtask S1", "--brief", "Under F1", "--tier", "standard", "--for", "T-1"],
+            &lead1_env,
+            "",
+        )
         .await;
     assert_eq!(c, 0, "{err}");
     assert!(out.contains("T-6"), "{out}");
@@ -1904,7 +1926,18 @@ async fn oe11_memory_maintenance_lifecycle_permission_matrix_cli_and_mcp_e2e() {
     // T-7: Blind review task on `rev1`.
     let (c, out, err) = host
         .run_cf4(
-            &["task", "new", "Blind review", "--brief", "Neutral check", "--to", "rev1", "--blind"],
+            &[
+                "task",
+                "new",
+                "Blind review",
+                "--brief",
+                "Neutral check",
+                "--role",
+                "reviewer",
+                "--tier",
+                "standard",
+                "--blind",
+            ],
             &chief_env,
             "",
         )

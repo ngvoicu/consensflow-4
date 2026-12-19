@@ -87,7 +87,6 @@ fn start(dir: String, name: &str) -> BoardCall {
             effort: None,
             read: None,
             args: Vec::new(),
-            backup_of: None,
         }],
         specs: None,
     }
@@ -311,6 +310,9 @@ async fn task_scoped_grant_blocks_sibling_mutation_and_rejects_after_revocation(
     let ledger = Ledger::open_beside_its_host(&host.ledger_path).unwrap();
     let proj = ledger.project_by_slug(&slug).unwrap().unwrap();
     let w1 = ledger.member_by_name(proj.id, "w1").unwrap().unwrap();
+    // A project closed before creation keeps both assignments in line. Model the
+    // earlier open task this task-bound grant represents, without launching a provider.
+    ledger.task_set_state(1, cf_proto::TaskState::Working, 1000).unwrap();
     ledger.run_grant_issue("rg-test-t1", w1.id, Some(1), 1, 1000).unwrap();
 
     // Even a read-only call with a revoked grant is rejected after MemberStop revokes all grants.

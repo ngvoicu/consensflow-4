@@ -1298,7 +1298,6 @@ mod tests {
                     pass: &format!("p-{project_id}-{name}"),
                     tier: role.has_tier().then_some(cf_proto::Tier::Complex),
                     roles: &[],
-                    backup_of: None,
                 },
                 2,
             )

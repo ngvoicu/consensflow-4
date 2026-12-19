@@ -840,13 +840,13 @@ fn the_handover_says_what_is_open_for_the_lead_on_the_board() {
     a_lead_with_steps(
         &scene,
         &[
-            "cf4 inbox > /dev/null && cf4 task new 'Say hi' --brief 'Write hi into hello.txt.' --to w1",
+            "cf4 inbox > /dev/null && cf4 task new 'Say hi' --brief 'Write hi into hello.txt.' --tier standard",
             // The worker's question is brought; it is not answered.
             "cf4 inbox > /dev/null",
             &format!("cf4 inbox > {}", scene.o("handover.txt")),
         ],
     );
-    scene.cf4_as_chief(&["task", "new", "Feature A", "--brief", "Greet.", "--to", "lead1"]);
+    scene.cf4_as_chief(&["task", "new", "Feature A", "--brief", "Greet.", "--role", "lead"]);
     scene.wait_task("T-2", TaskState::Waiting);
     wait(20, "lead1 to have read the question", || {
         member_shown(&scene, "lead1").unread == 0

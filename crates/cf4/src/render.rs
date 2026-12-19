@@ -5,14 +5,13 @@ use std::fmt::Write as _;
 use cf_base::time::{Clock as _, SystemClock};
 use cf_engine::text::{
     and_list, board_link_action, board_link_reason, board_link_state, from_the_person, global_rules_changed_body,
-    guidance_for, held_backup_clause, held_task_actions, older_board_link_reason, reread_role_brief,
-    start_waits_for_an_end, Channel,
+    guidance_for, older_board_link_reason, reread_role_brief, start_waits_for_an_end, Channel,
 };
-use cf_proto::board::{BackupHold, HeldWhy, BOARD, PERSON};
+use cf_proto::board::{BOARD, PERSON};
 use cf_proto::{
-    BoardCall, BoardLinkState, BoardLinkView, BoardReply, BoardTaskFilter, BoardView, Coverage, GlobalRulesView,
-    HeldRetry, LimitKind, LimitView, MemberRole, MemberView, MessageKind, MessageView, MoveOutcome, MoveView, NextTry,
-    Off, OutcomeNeed, ProgramState, RouteView, SwitchStart, TaskOutcome, TaskRefusalView, TaskState, TaskView,
+    Availability, BlockAction, BoardCall, BoardLinkState, BoardLinkView, BoardReply, BoardTaskFilter, BoardView,
+    Coverage, GlobalRulesView, LimitKind, LimitView, MemberRole, MemberView, MessageKind, MessageView, Off,
+    OutcomeNeed, ProgramState, RouteView, SwitchStart, TaskOutcome, TaskRefusalView, TaskState, TaskView,
 };
 
 use crate::args::RulesBlock;
@@ -21,11 +20,9 @@ use crate::args::RulesBlock;
 /// (`cf4 screen <member>`); any agent reads neither screen hint.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Reader {
-    /// The person, who starts, resumes and adds team members.
+    /// The person, who starts, resumes and adds team members, and alone reads the technical
+    /// details of a limit and is offered its recovery (`QM-05`..`QM-07`).
     person: bool,
-    /// Whether this reader may see provider/harness diagnostics (`Person` and `Counsel`,
-    /// via `cf_engine::reads_diagnostics`).
-    diagnostics: bool,
     /// Whether this reader may be shown how to read a screen.
     screen: bool,
     /// The team member's role; none for the person.
@@ -36,13 +33,12 @@ struct Reader {
 
 impl Reader {
     #[cfg(test)]
-    const PERSON: Self = Self { person: true, diagnostics: true, screen: true, role: None, channel: Channel::Cli };
+    const PERSON: Self = Self { person: true, screen: true, role: None, channel: Channel::Cli };
 
     fn of(caller_role: Option<MemberRole>, channel: Channel) -> Self {
-        let diagnostics = cf_engine::reads_diagnostics(caller_role);
         match caller_role {
-            None => Self { person: true, diagnostics, screen: true, role: None, channel },
-            Some(role) => Self { person: false, diagnostics, screen: false, role: Some(role), channel },
+            None => Self { person: true, screen: true, role: None, channel },
+            Some(role) => Self { person: false, screen: false, role: Some(role), channel },
         }
     }
 
@@ -86,12 +82,17 @@ fn kind_word(kind: MessageKind) -> &'static str {
 }
 
 fn member_status(member: &MemberView, held_tasks: &[&TaskView], reader: Reader, now_ms: u64) -> String {
+    if matches!(member.availability, Availability::Blocked { .. } | Availability::Stopping { .. }) {
+        if let Some(words) = availability_words(&member.availability, now_ms) {
+            return words;
+        }
+    }
     if member.role.takes_tasks() {
-        // Strict worker status precedence (`A2-07`):
+        // Strict worker status precedence (`A2-07`, `QM-15`):
         // 1. active task held -> busy on <T-n> (live status or starting/held), or holding <T-n>
         //    (awaiting accept) when every task it holds is done
         // 2. member.stopped -> paused by person
-        // 3. its limit, or an older host's hold -> in the board's words for it (`QM-10`)
+        // 3. its availability when not available, in the board's words for it
         // 4. otherwise -> available (never "not running")
         if !held_tasks.is_empty() {
             let tasks = task_ids(held_tasks);
@@ -139,7 +140,7 @@ fn member_status(member: &MemberView, held_tasks: &[&TaskView], reader: Reader, 
         if !member.running && member.off == Some(Off::Starting) {
             return "starting".to_owned();
         }
-        if let Some(words) = member_limit_words(member, reader, now_ms) {
+        if let Some(words) = availability_words(&member.availability, now_ms) {
             return words;
         }
         return "available".to_owned();
@@ -151,11 +152,11 @@ fn task_ids(tasks: &[&TaskView]) -> String {
     tasks.iter().map(|task| task.id.as_str()).collect::<Vec<_>>().join(", ")
 }
 
-// The board's words for a limit (`QM-10`): one formatter, [`limit_words`], for every surface
-// that says one (the board's member, terminal and task lines, `task show`, and the replies to
-// `team use-backup` and `task assign`), on the command line and over MCP alike. Each part is
-// worded from the host's facts alone, as the host sent them: nothing is worked out from another
-// member's or task's view, no provider text is passed on, and nothing ticks.
+// The board's words for whether a member may be given work (`QM-15`): one formatter,
+// [`availability_words`], for every surface that says it, on the command line and over MCP alike,
+// from the host's one decision as it sent it. It carries no provider text, and is the same for
+// every reader. The technical details of a limit (`LimitView`) are the person's alone
+// ([`limit_words`]), and only where the host sent them; nothing ticks.
 
 /// A clock time as the board says it: "14:02 UTC" on the day of `now_ms`, "Tue 14:02 UTC" within
 /// a week of it, else with its date ("2026-12-02 14:02 UTC"). In UTC, as `cf4 history` says its
@@ -177,8 +178,8 @@ fn clock_words(ms: u64, now_ms: u64) -> String {
     }
 }
 
-/// A member as the board names it in a limit's words: `@w1`, or, where the host has its name no
-/// more (a member taken off the team), as that.
+/// A member as the board names it: `@w1`, or, where the host has its name no more (a member taken
+/// off the team), as that.
 fn at_member(name: &str) -> String {
     if name.is_empty() {
         "a member no longer on the team".to_owned()
@@ -187,7 +188,7 @@ fn at_member(name: &str) -> String {
     }
 }
 
-/// Who asked for a move, as `reader` reads it: the person is "you" to the person alone.
+/// Who asked for a reassignment, as `reader` reads it: the person is "you" to the person alone.
 fn mover_words(by: &str, reader: Reader) -> String {
     match by {
         PERSON if reader.person => "you".to_owned(),
@@ -196,65 +197,87 @@ fn mover_words(by: &str, reader: Reader) -> String {
     }
 }
 
-/// Why a refused task stays with its member, one phrase for each [`HeldWhy`]. A backup's own hold
-/// by its kind alone; whose backup it is, is not worked out here.
-fn held_why_words(why: &HeldWhy) -> String {
-    match why {
-        HeldWhy::NoBackup => "no backup".to_owned(),
-        HeldWhy::BackupLeft => "backup left".to_owned(),
-        HeldWhy::BackupStopped => "backup stopped".to_owned(),
-        HeldWhy::BackupBusy { task } => format!("backup busy with {task}"),
-        HeldWhy::BackupHeld { hold } => format!(
-            "backup held: {}",
-            match hold {
-                BackupHold::Model => "model unavailable",
-                BackupHold::Errors => "repeated errors",
-                BackupHold::Other => "on hold",
+/// A member's availability in the board's words (`QM-15`), when it is not available: one short
+/// status, its reason, and its next retry where one is scheduled. A paused project and a stop are
+/// said by the board's own lines, and a resting member's pause by when it ends. Never a provider's
+/// words, and the same for every reader.
+fn availability_words(availability: &Availability, now_ms: u64) -> Option<String> {
+    Some(match availability {
+        Availability::Available => return None,
+        Availability::Stopped => "stopped".to_owned(),
+        Availability::Paused => "paused".to_owned(),
+        Availability::Blocked { kind, task, retry_at_ms, retrying, .. } => {
+            let mut words = match kind {
+                LimitKind::Credit => "blocked: out of credit".to_owned(),
+                _ => "blocked: usage limit".to_owned(),
+            };
+            if let Some(task) = task {
+                let _ = write!(words, " · holds {task}");
             }
-        ),
-        HeldWhy::AlreadyMoved => "already moved once".to_owned(),
-        HeldWhy::AlreadySwapped => "already swapped".to_owned(),
-        HeldWhy::MoveNotCommitted { to } => format!("move to {} not completed", at_member(to)),
-    }
+            if *retrying {
+                words.push_str(" · retrying now");
+            } else if let Some(at) = retry_at_ms {
+                let _ = write!(words, " · retry {}", clock_words(*at, now_ms));
+            }
+            words
+        }
+        Availability::Stopping { task, to } => match (task, to) {
+            (Some(task), Some(to)) => {
+                format!("stopping: {task} moves to {} once its run's end is proven", at_member(to))
+            }
+            (Some(task), None) => format!("stopping: waits for {task}'s run to end"),
+            (None, _) => "stopping: waits for its run to end".to_owned(),
+        },
+        Availability::Resting { kind, until_ms } => {
+            let why = match kind {
+                LimitKind::Model => "model unavailable",
+                LimitKind::Errors => "after errors",
+                _ => "on hold",
+            };
+            format!("resting: {why} · until {}", clock_words(*until_ms, now_ms))
+        }
+    })
 }
 
-/// What the host did with a refused attempt of `task`'s (none: a standing seat's own), one phrase
-/// for each [`Coverage`], as the host recorded it.
-fn coverage_words(coverage: &Coverage, task: Option<&str>, reader: Reader) -> String {
-    let what = task.unwrap_or("its work");
-    match coverage {
-        Coverage::Moved { to, by: None } => format!("{what} now with {} (backup)", at_member(to)),
-        Coverage::Moved { to, by: Some(by) } => {
-            format!("{what} moved to {} by {}", at_member(to), mover_words(by, reader))
-        }
-        Coverage::Moving { to } => format!("Moving {what} to {}", at_member(to)),
-        Coverage::Blocked { to } => {
-            format!("Move of {what} to {} blocked: its terminal did not confirm its stop", at_member(to))
-        }
-        Coverage::Held { why: HeldWhy::AlreadySwapped } if task.is_none() => "Blocked · both routes tried".to_owned(),
-        Coverage::Held { why } => format!("{what} on hold · {}", held_why_words(why)),
-        Coverage::Swapped { runs_on } => {
-            format!("Seat now runs its backup's model; the refused runs are on {}", at_member(runs_on))
-        }
+/// The person's recovery commands for a blocked member, as the host allows them to this reader
+/// (`BlockAction`), each with the key its block showed, copied as it is (`QM-05`..`QM-07`). Only
+/// the person is offered them, on the command line; an agent reads none.
+fn block_actions_words(member: &MemberView, reader: Reader) -> Option<String> {
+    let Availability::Blocked { key, task, actions, .. } = &member.availability else {
+        return None;
+    };
+    if !reader.person || actions.is_empty() {
+        return None;
     }
+    let (name, key) = (&member.name, format!("--incident {} --version {}", key.incident, key.version));
+    let said: Vec<String> = actions
+        .iter()
+        .filter_map(|action| match action {
+            BlockAction::TryAgain => Some(format!("try again: cf4 team retry {name} {key}")),
+            BlockAction::VerifyAccess => Some(format!(
+                "verify access (one short request, which may use some of its quota): cf4 team verify-access {name} {key}"
+            )),
+            BlockAction::ScheduleRetry => {
+                Some(format!("schedule a retry: cf4 team retry-schedule {name} {key} [--at <YYYY-MM-DDTHH:MMZ>]"))
+            }
+            BlockAction::CancelRetry => Some(format!("cancel its retry: cf4 team retry-cancel {name} {key}")),
+            BlockAction::Switch if member.role.takes_tasks() => {
+                Some(format!("change what it runs on: cf4 team change {name} --harness <harness>"))
+            }
+            BlockAction::Switch => Some(format!("switch it: cf4 team switch {name} --harness <harness>")),
+            BlockAction::Reassign => {
+                task.as_ref().map(|task| format!("give {task} to another member: cf4 task assign {task} [<member>]"))
+            }
+        })
+        .collect();
+    (!said.is_empty()).then(|| said.join("; "))
 }
 
-/// What a member's slot does with its next new task, as the host's slot rule says it: one phrase
-/// for each [`NextTry`], none for one that takes nothing now, and never a time.
-fn next_words(next: &NextTry, member: &str) -> Option<String> {
-    match next {
-        NextTry::TriesFirst => Some(format!("Its next new task tries {} first.", at_member(member))),
-        NextTry::AfterTask { task, on } => Some(format!("Takes new tasks once {} finishes {task}", at_member(on))),
-        NextTry::AfterHeld { task } => Some(format!("New tasks wait until {task} is reassigned, resumed or cancelled")),
-        NextTry::NotRunning => None,
-    }
-}
-
-/// `member`'s limit in the board's words (`QM-10`): its heading; for `usage` and `credit`, when
-/// its own attempt was refused and what its provider said of a reset; for a pause, when the board
-/// pause ends; then what the host did with the attempt, and what its next new task does. A `rate`
-/// limit is its heading and task alone, with no coverage, reset or pause (`QM-A07`).
-fn limit_words(limit: &LimitView, member: &str, reader: Reader, now_ms: u64) -> String {
+/// The technical details of `member`'s own limit (`QM-07`), the person's alone and only where the
+/// host sent them: its heading; for `usage` and `credit`, when its own attempt was refused and what
+/// its provider said of a reset; for a pause, when it ends. A `rate` limit is its heading and task
+/// alone (`QM-A07`).
+fn limit_words(limit: &LimitView, now_ms: u64) -> String {
     let mut words = limit.heading.clone();
     match limit.kind {
         LimitKind::Usage | LimitKind::Credit => {
@@ -289,65 +312,39 @@ fn limit_words(limit: &LimitView, member: &str, reader: Reader, now_ms: u64) -> 
             }
         }
     }
-    if let Some(coverage) = limit.coverage.as_ref().filter(|_| limit.kind != LimitKind::Rate) {
-        let _ = write!(words, " / {}", coverage_words(coverage, limit.task.as_deref(), reader));
-    }
-    if let Some(next) = next_words(&limit.next, member) {
-        let _ = write!(words, " / {next}");
-    }
     words
 }
 
-/// An older host's hold, from `cooldown_reason` and `cooldown_until_ms` alone (`QM-A26`), read only
-/// where no `limit` came with the member. It is worded by the kind of hold its reason names, in the
-/// board's fixed words, never by the reason itself, and claims no refusal of the member's own: such
-/// a hold may have come from another member's refusal. No retry and no next words.
-fn legacy_hold_words(reason: &str, until_ms: Option<u64>, now_ms: u64) -> String {
-    let heading = match reason {
-        "model unavailable or moved" | "its model is unavailable or has been moved" => "Model unavailable",
-        "repeated harness errors" => "Paused after errors",
-        _ => "On hold",
-    };
-    match until_ms {
-        Some(until) => format!("{heading} · Board pause ends {}", clock_words(until, now_ms)),
-        None => heading.to_owned(),
-    }
+/// What a member's limit details say to `reader`: the person alone, from the host's `limit`.
+fn member_limit_words(member: &MemberView, reader: Reader, now_ms: u64) -> Option<String> {
+    member.limit.as_ref().filter(|_| reader.person).map(|limit| limit_words(limit, now_ms))
 }
 
-/// What a member's own line says of its limit: its `limit` in [`limit_words`], else an older
-/// host's hold in [`legacy_hold_words`], else nothing. Never both.
-fn member_limit_words(member: &MemberView, reader: Reader, now_ms: u64) -> Option<String> {
-    match &member.limit {
-        Some(limit) => Some(limit_words(limit, &member.name, reader, now_ms)),
-        None => {
-            member.cooldown_reason.as_deref().map(|reason| legacy_hold_words(reason, member.cooldown_until_ms, now_ms))
+/// Where a refused task stands, one phrase for each [`Coverage`], as the host recorded it.
+fn coverage_words(coverage: &Coverage, task: &str, reader: Reader) -> String {
+    match coverage {
+        Coverage::Held { not_moved_to: None } => format!("{task} on hold"),
+        Coverage::Held { not_moved_to: Some(to) } => {
+            format!("{task} on hold · move to {} not completed", at_member(to))
+        }
+        Coverage::Moving { to } => format!("Moving {task} to {}", at_member(to)),
+        Coverage::Blocked { to } => {
+            format!("Move of {task} to {} blocked: its terminal did not confirm its stop", at_member(to))
+        }
+        Coverage::Moved { to, by: None } => format!("{task} moved to {}", at_member(to)),
+        Coverage::Moved { to, by: Some(by) } => {
+            format!("{task} moved to {} by {}", at_member(to), mover_words(by, reader))
         }
     }
 }
 
-/// The person's Start for a limit, where it is offered (`QM-10`, Words, Action): while a task is
-/// held or a standing seat's attempt is (its coverage `Held`), or on a live rate error with its
-/// task. Named with the task it resumes; never for a move, a block or a pause. The board offers
-/// it only while its project runs (`QM-A28`).
-fn try_again_words(limit: &LimitView, member: &str) -> Option<String> {
-    let offered = match &limit.coverage {
-        Some(Coverage::Held { .. }) => true,
-        None => limit.kind == LimitKind::Rate && limit.task.is_some(),
-        Some(_) => false,
-    };
-    offered.then(|| match &limit.task {
-        Some(task) => format!("try @{member} again now, resuming {task}: cf4 team start {member}"),
-        None => format!("try @{member} again now: cf4 team start {member}"),
-    })
-}
-
-/// The refused attempt a task carries, on its line (`QM-10`, `m-4431`, `T-1393 §4.3`).
+/// The refused attempt a task carries, on its line (`QM-07`, `QM-15`).
 ///
-/// Diagnostic readers (`Person` and `Counsel`) see the full refusal heading, clock time, and
-/// coverage. Operational team members see state, backup clause, and (for coordinators) the exact
-/// per-channel action calls without provider/quota heading or clock time.
+/// The person reads the host's heading and refusal time with where it stands. Every team member
+/// reads where it stands alone ("On hold" is the host's heading to it), and a coordinator that owns
+/// it the exact calls of its own channel; never a provider's words or a time.
 fn task_refusal_words(task: &TaskView, refusal: &TaskRefusalView, reader: Reader, now_ms: u64) -> String {
-    if reader.diagnostics {
+    if reader.person {
         let when = clock_words(refusal.at_ms, now_ms);
         return match &refusal.coverage {
             Coverage::Moved { by, .. } => {
@@ -361,19 +358,17 @@ fn task_refusal_words(task: &TaskView, refusal: &TaskRefusalView, reader: Reader
                 "{} · refused {when} on {} / {}",
                 refusal.heading,
                 at_member(&refusal.member),
-                coverage_words(coverage, Some(&task.id), reader)
+                coverage_words(coverage, &task.id, reader)
             ),
         };
     }
     let coordinates = reader.role.is_some_and(MemberRole::coordinates);
     let who = at_member(&refusal.member);
     match &refusal.coverage {
-        Coverage::Held { why } => {
-            let clause = held_backup_clause(why);
-            let mut words = if matches!(why, HeldWhy::MoveNotCommitted { .. }) {
-                format!("{} · on hold with {who} ({clause})", task.id)
-            } else {
-                format!("{} · on hold with {who} ({clause}) · {who} may be available again at any time", task.id)
+        Coverage::Held { not_moved_to } => {
+            let mut words = match not_moved_to {
+                Some(to) => format!("{} · on hold with {who} (its move to {} was interrupted)", task.id, at_member(to)),
+                None => format!("{} · on hold with {who} ({who} is blocked)", task.id),
             };
             if coordinates {
                 if task.caller_owns {
@@ -414,7 +409,27 @@ fn task_refusal_words(task: &TaskView, refusal: &TaskRefusalView, reader: Reader
             }
             words
         }
-        Coverage::Swapped { .. } => format!("moved from {who}"),
+    }
+}
+
+/// What a coordinator may do about a refused task it owns, in its own channel (`QM-14`): give it to
+/// another member by role and tier, its own route's by default, or cancel it while it is held; ask
+/// the user to stop its member while its stop is not confirmed; nothing while it moves or once moved.
+/// A message never retries it (`QM-02`), and only the user names a member (`TEAM-4`).
+fn held_task_actions(channel: Channel, task: &str, member: &str, coverage: &Coverage) -> Option<String> {
+    match coverage {
+        Coverage::Held { .. } => Some(match channel {
+            Channel::Cli => format!(
+                "Reassign: cf4 task assign {task} [--role <role>] [--tier <tier>]. Cancel: cf4 task cancel {task}."
+            ),
+            Channel::Mcp => format!(
+                "Reassign: call `task_assign` with `task_id: \"{task}\"` (and `role` or `tier` to change its route). \
+                 Cancel: call `task_cancel` with `task_id: \"{task}\"`."
+            ),
+        }),
+        Coverage::Blocked { .. } if member.is_empty() => Some("Only the user can stop it.".to_owned()),
+        Coverage::Blocked { .. } => Some(format!("Only the user can stop {member}.")),
+        Coverage::Moving { .. } | Coverage::Moved { .. } => None,
     }
 }
 
@@ -425,41 +440,6 @@ fn board_pause_on(member: &str, until_ms: Option<u64>, now_ms: u64) -> String {
         Some(until) => format!("board pause on {member} ends {}", clock_words(until, now_ms)),
         None => format!("board pause on {member}"),
     }
-}
-
-/// One task's move to a backup, as the host did it (`QM-10`): the backup it was asked to go to
-/// (`to`) and who the board has it with now (`assignee`), each from its own field. Moved only when
-/// the host moved it and the board has it with that backup; otherwise both are named as they are.
-fn move_words(moved: &MoveView) -> String {
-    let (task, to, with) = (&moved.task, at_member(&moved.to), at_member(&moved.assignee));
-    let why = moved.why.as_deref().map(|why| format!(": {why}")).unwrap_or_default();
-    match moved.outcome {
-        MoveOutcome::Moved if moved.assignee == moved.to => format!("Moved {task} to {to}.\n"),
-        MoveOutcome::Moved => {
-            format!("{task}: its move to {to} was reported done, and the board has it with {with}.\n")
-        }
-        MoveOutcome::AfterTurn => format!("{task} moves to {to} after this turn; it is with {with} until then.\n"),
-        MoveOutcome::Blocked => format!("{task} was not moved to {to} (blocked) and is with {with}{why}.\n"),
-        MoveOutcome::NotEligible => format!("{task} was not moved to {to} (not eligible) and is with {with}{why}.\n"),
-    }
-}
-
-/// A worker's `team use-backup` reply (`QM-10`): each of its tasks its backup was asked to take,
-/// from `moves`. No rest or pause of the worker's is said, and nothing lasting of its backup. An
-/// older host lists no moves, and keeps a hold on the worker with no `limit`: what it does is
-/// said as it does it, without saying how each move went, which it does not tell.
-fn moves_words(member: &MemberView, moves: &[MoveView]) -> String {
-    if !moves.is_empty() {
-        return moves.iter().map(move_words).collect();
-    }
-    if member.limit.is_none() && member.cooldown_reason.is_some() {
-        return format!(
-            "{}'s tasks under way move to its backup, each as its terminal comes to rest, or now. This host does not \
-             say how each move went.\n",
-            member.name
-        );
-    }
-    format!("{} has no current task to move.\n", member.name)
 }
 
 fn reports_nothing(screen: Option<String>) -> String {
@@ -685,6 +665,9 @@ fn task_line(task: &TaskView, members: &[MemberView], tasks: &[TaskView], reader
                     cf_proto::SlotWait::Resting { member, until_ms } => {
                         waits.push(board_pause_on(member, *until_ms, now_ms));
                     }
+                    cf_proto::SlotWait::Blocked { member } => {
+                        waits.push(format!("{member} blocked"));
+                    }
                     cf_proto::SlotWait::Empty => {
                         if let Some(route) = &task.routed {
                             waits.push(format!("empty {} slot", route_slot_label(route)));
@@ -694,11 +677,9 @@ fn task_line(task: &TaskView, members: &[MemberView], tasks: &[TaskView], reader
             } else if !members.is_empty() {
                 let slot_holder = match (&task.assignee, &task.routed) {
                     (Some(name), _) => members.iter().find(|m| m.name == *name),
-                    (None, Some(route)) => members.iter().find(|m| {
-                        m.backup_of.is_none()
-                            && m.role == route.role
-                            && (!route.role.has_tier() || m.tier == route.tier)
-                    }),
+                    (None, Some(route)) => members
+                        .iter()
+                        .find(|m| m.role == route.role && (!route.role.has_tier() || m.tier == route.tier)),
                     (None, None) => None,
                 };
                 if let Some(m) = slot_holder {
@@ -748,6 +729,9 @@ fn waits_in_line_for(task: &TaskView, name: &str, now_ms: u64) -> String {
         Some(cf_proto::SlotWait::Resting { member, until_ms }) => {
             format!("It waits in line for {member} ({}).", board_pause_on(member, *until_ms, now_ms))
         }
+        Some(cf_proto::SlotWait::Blocked { member }) => {
+            format!("It waits in line for {member} ({member} is blocked until the user retries it).")
+        }
         None => match task.needs.as_deref().filter(|needs| !needs.is_empty()) {
             Some(needs) => format!("It waits on {}, then goes to {name}.", needs.join(", ")),
             None => format!("It waits in line for {name}."),
@@ -778,6 +762,9 @@ fn route_line(task: &TaskView, now_ms: u64) -> Option<String> {
             Some(cf_proto::SlotWait::Resting { member, until_ms }) => format!(
                 "It waits for the {slot} slot: {}. It goes to the slot as soon as that pause ends.",
                 board_pause_on(member, *until_ms, now_ms)
+            ),
+            Some(cf_proto::SlotWait::Blocked { member }) => format!(
+                "It waits for the {slot} slot: {member} blocked. It goes to the first of them available again, or to another member added there; the tier is not relaxed."
             ),
             Some(cf_proto::SlotWait::Empty) => format!(
                 "It waits for the {slot} slot: no team member holds this slot yet. It goes to the slot's member as soon as one is added."
@@ -913,7 +900,7 @@ pub fn board_for(view: &BoardView, caller_role: Option<MemberRole>, channel: Cha
     board_as(view, Reader::of(caller_role, channel), SystemClock.now_ms())
 }
 
-/// The board as `reader` reads it at `now_ms`, which says how long each cooldown has left.
+/// The board as `reader` reads it at `now_ms`, which says each time relative to its day.
 fn board_as(view: &BoardView, reader: Reader, now_ms: u64) -> String {
     board_filtered(view, reader, now_ms, None)
 }
@@ -946,8 +933,8 @@ fn board_filtered(view: &BoardView, reader: Reader, now_ms: u64, task_filter: Op
         });
     }
     for member in &view.members {
-        // "standard worker": a member that takes tasks with its tier. A backup is said as whose.
-        // A seat added under a role since merged says so beside it, never as a role to choose.
+        // "standard worker": a member that takes tasks with its tier. A seat added under a role
+        // since merged says so beside it, never as a role to choose.
         let roles = match member.stored_role.filter(|stored| *stored != member.role) {
             Some(stored) => format!("{} (added as {})", member.role.word(), stored.word()),
             None => member.role.word().to_owned(),
@@ -955,10 +942,6 @@ fn board_filtered(view: &BoardView, reader: Reader, now_ms: u64, task_filter: Op
         let role = match member.tier {
             Some(tier) => format!("{} {roles}", tier.word()),
             None => roles,
-        };
-        let role = match &member.backup_of {
-            Some(of) => format!("backup of {of} ({role})"),
-            None => role,
         };
         // Each task it holds: a member that takes tasks holds as many as it is given.
         let held: Vec<&TaskView> = view
@@ -1009,15 +992,18 @@ fn board_filtered(view: &BoardView, reader: Reader, now_ms: u64, task_filter: Op
             (Some(to), None) => format!("{runs_on}; changes to {to} after this turn"),
             (None, _) => runs_on,
         };
-        let _ = write!(
-            out,
-            "  {}  {}  {}  {}{}",
-            member.name,
-            role,
-            runs_on,
-            member_status(member, &held, reader, now_ms),
-            holds
-        );
+        let status = member_status(member, &held, reader, now_ms);
+        let _ = write!(out, "  {}  {}  {}  {status}{holds}", member.name, role, runs_on);
+        // Whether it may be given work (`QM-15`), said once where it is not available: a free
+        // worker's status says it already, a stop is said by its status and a paused project by
+        // the board's first line.
+        let shown = match member.availability {
+            Availability::Stopped | Availability::Paused => None,
+            _ => availability_words(&member.availability, now_ms).filter(|words| *words != status),
+        };
+        if let Some(words) = shown {
+            let _ = write!(out, "  {words}");
+        }
         if member.unread > 0 {
             let _ = write!(out, "  {} unread", member.unread);
         }
@@ -1044,28 +1030,22 @@ fn board_filtered(view: &BoardView, reader: Reader, now_ms: u64, task_filter: Op
         for link in links.iter().filter(|link| !on_own_line(link)) {
             let _ = write!(out, "  {}", board_link_words(link, member, reader));
         }
-        // Its limit (`QM-10`), said once: a free worker's status says it already.
+        // Its limit's details (`QM-07`), the person's alone.
         if let Some(words) = member_limit_words(member, reader, now_ms) {
-            let free = member.role.takes_tasks() && held.is_empty() && !member.stopped;
-            if !free {
-                let _ = write!(out, "  limit: {words}");
-            }
+            let _ = write!(out, "  limit: {words}");
         }
-        // Try again is the person's Start: not while its project is paused, whatever it holds
-        // (`QM-A28`), nor while an end has to be awaited (`BC-13`).
-        let try_again = member.limit.as_ref().and_then(|limit| try_again_words(limit, &member.name));
+        // What the person may do about its block, as the host offers it (`QM-05`..`QM-07`).
+        if let Some(actions) = block_actions_words(member, reader) {
+            let _ = write!(out, "  ({actions})");
+        }
+        // A live rate error's Try again is the person's Start: not while its project is paused
+        // (`QM-A28`), nor while an end has to be awaited (`BC-13`). A block's is never a Start.
+        let rate_task =
+            member.limit.as_ref().filter(|limit| limit.kind == LimitKind::Rate).and_then(|l| l.task.as_ref());
         let offered = reader.person && !view.project.paused && !start_waits_for_an_end(links);
-        if let Some(try_again) = try_again.filter(|_| offered) {
-            let _ = write!(out, "  ({try_again})");
-        }
-        // Its first terminal's move after its turn, where that terminal has no line of its own.
-        let first_moving_to = task_terminals
-            .iter()
-            .filter(|_| !own_lines)
-            .find(|terminal| terminal.task.as_deref() == first_task(member, &held))
-            .and_then(|terminal| Some((terminal.task.as_deref()?, terminal.moving_to.as_deref()?)));
-        if let Some((task, to)) = first_moving_to {
-            let _ = write!(out, "  {task} moves to {} after this turn", at_member(to));
+        if let Some(task) = rate_task.filter(|_| offered && member.availability == Availability::Available) {
+            let _ =
+                write!(out, "  (try @{name} again now, resuming {task}: cf4 team start {name})", name = member.name);
         }
         if let Some(note) = &member.note {
             let _ = write!(out, "  note: {note}");
@@ -1085,9 +1065,6 @@ fn board_filtered(view: &BoardView, reader: Reader, now_ms: u64, task_filter: Op
                 }
                 if let Some(link) = link {
                     let _ = write!(out, "  {}", board_link_words(link, member, reader));
-                }
-                if let Some(to) = &terminal.moving_to {
-                    let _ = write!(out, "  moves to {} after this turn", at_member(to));
                 }
                 out.push('\n');
             }
@@ -1424,10 +1401,14 @@ fn reply_at(
         {
             switch_reply(member, start.as_ref(), None, Reader::of(caller_role, channel))
         }
-        // A seat's `use-backup` (`QM-10`): its seat as the reply shows it, never a task moved.
-        (BoardCall::MemberToBackup { .. }, BoardReply::MemberSwitched { member, .. }) if !member.role.takes_tasks() => {
-            seat_to_backup(member, Reader::of(caller_role, channel))
-        }
+        // The person's recovery of a blocked member: what the host's reply shows of it (`QM-05`..`QM-07`).
+        (
+            BoardCall::MemberRetry { .. }
+            | BoardCall::MemberVerifyAccess { .. }
+            | BoardCall::MemberRetrySchedule { .. }
+            | BoardCall::MemberRetryCancel { .. },
+            BoardReply::Member { member },
+        ) => retry_reply(call, member, Reader::of(caller_role, channel), now_ms),
         // One block set or cleared, as `cf4 rules set|clear <block>` does it.
         (BoardCall::GlobalRulesSet { .. }, BoardReply::GlobalRules { settings, notified })
             if RulesBlock::set_by(call).is_some() =>
@@ -1481,9 +1462,8 @@ fn reply_at(
             };
         }
     }
-    // After a committed reassignment of a held/refused task to another member, make the scope
-    // explicit in both CLI and MCP replies without claiming restored quota or readiness, and
-    // keeping wording role-safe whether `from` is a primary or a custom-named backup (`m-6074`).
+    // After a committed reassignment of a held task to another member, its scope is said in both
+    // channels, without claiming its blocked member recovered (`QM-14`, `m-6074`).
     if let (BoardCall::TaskAssign { .. }, BoardReply::Task { task }) = (call, reply) {
         if let Some(refusal) = &task.refusal {
             if let Coverage::Moved { to, .. } = &refusal.coverage {
@@ -1495,9 +1475,8 @@ fn reply_at(
                 {
                     let _ = writeln!(
                         out,
-                        "{} moved to @{to}. This move is for {} only: you can still assign new work to @{from}'s \
-                         slot as usual (by role/tier, or by primary name). CF4 tries the primary first and uses its \
-                         current backup if needed and eligible.",
+                        "{} moved to @{to}. This move is for {} only: @{from} stays blocked until the user retries \
+                         it, and new work goes by role and tier to members that are available.",
                         task.id, task.id
                     );
                 }
@@ -1539,7 +1518,6 @@ fn switch_reply(
     if deferred {
         let to = pending.map(|p| p.to.as_str()).or(member.switching_to.as_deref()).unwrap_or(on.as_str());
         let waiting_on = pending.and_then(|p| p.waiting_on.as_deref()).map(str::trim).filter(|why| !why.is_empty());
-        let is_swap = pending.is_some_and(|p| p.swap);
         let mut out = if is_fresh == Some(true) {
             format!(
                 "{name} is switched to {to} once its turn ends: its terminal is then closed, and a new \
@@ -1554,7 +1532,7 @@ fn switch_reply(
         if let Some(why) = waiting_on {
             let _ = write!(out, " Waiting on: {why}.");
         }
-        if reader.person && !is_swap {
+        if reader.person {
             let _ = write!(out, " To switch now, cutting the turn off: cf4 team switch {name} --now.");
         }
         out.push('\n');
@@ -1595,28 +1573,34 @@ fn switch_reply(
     }
 }
 
-/// A seat's `use-backup`, as the window says it (`U/words.ts` `seatSwitchWords`): from what the
-/// host's reply shows of the seat, never from what was asked. Put off while `switching_to` says
-/// so; else on its backup's runs, or set to them while a terminal still runs what it was started
-/// on. No start or hand-over is promised, and the backup is not named: the reply says neither.
-fn seat_to_backup(member: &MemberView, reader: Reader) -> String {
+/// What the person's Try again, access check, Schedule retry or cancel did, from the member as the
+/// host replied (`QM-05`..`QM-07`): still blocked until an attempt succeeds, with its attempt
+/// under way or its next retry as the reply shows them, and its new key. Never a recovery.
+fn retry_reply(call: &BoardCall, member: &MemberView, reader: Reader, now_ms: u64) -> String {
     let name = &member.name;
-    if let Some(to) = &member.switching_to {
-        return format!("{name} changes to its backup's {to} after its current turn.\n");
-    }
-    let on = runs_on(member);
-    let mut out = match &member.started_on {
-        None => format!("{name} is now on its backup's {on}"),
-        Some(was) => {
-            let when = if member.restarts_at_rest { "once its terminal is at rest" } else { "from its next start" };
-            format!("{name} is set to its backup's {on}, {when}; its terminal runs {was}")
-        }
+    let Availability::Blocked { key, retry_at_ms, retrying, .. } = &member.availability else {
+        return match availability_words(&member.availability, now_ms) {
+            None => format!("{name} is not blocked.\n"),
+            Some(words) => format!("{name} is not blocked ({words}).\n"),
+        };
     };
-    // Only the person reads another member's earlier conversations.
+    let mut out = match (call, retrying, retry_at_ms) {
+        (BoardCall::MemberRetry { .. } | BoardCall::MemberVerifyAccess { .. }, true, _) => {
+            format!("{name}: one attempt is under way. It stays blocked until that attempt succeeds.")
+        }
+        (BoardCall::MemberRetrySchedule { .. }, _, Some(at)) => {
+            format!("{name}: its one retry is scheduled for {}. It stays blocked until then.", clock_words(*at, now_ms))
+        }
+        (BoardCall::MemberRetryCancel { .. }, _, None) => format!("{name}: no retry is scheduled. It stays blocked."),
+        _ => match availability_words(&member.availability, now_ms) {
+            Some(words) => format!("{name} is {words}."),
+            None => format!("{name} is blocked."),
+        },
+    };
     if reader.person {
-        let _ = write!(out, "; cf4 history --of {name} reads its earlier conversations");
+        let _ = write!(out, " Its key is now --incident {} --version {}.", key.incident, key.version);
     }
-    out.push_str(".\n");
+    out.push('\n');
     out
 }
 
@@ -1761,7 +1745,15 @@ fn render(channel: Channel, reader: Reader, task_in_full: bool, reply: &BoardRep
             }
             out
         }
-        BoardReply::QuotaRetries { requested } => format!("Quota retries requested: {requested}"),
+        BoardReply::QuotaRetries { requested: 0 } => {
+            "Retry all: no blocked member here may be tried now; nothing was started.\n".to_owned()
+        }
+        BoardReply::QuotaRetries { requested: 1 } => {
+            "Retry all: one attempt started. Its member stays blocked until that attempt succeeds.\n".to_owned()
+        }
+        BoardReply::QuotaRetries { requested } => format!(
+            "Retry all: {requested} attempts started. Each member stays blocked until its own attempt succeeds.\n"
+        ),
         BoardReply::ProjectResumed { project, started, not_started } => {
             let mut out = match started.as_slice() {
                 [] => format!("{} is resumed. No team member had anything to be started for.\n", project.name),
@@ -1803,34 +1795,20 @@ fn render(channel: Channel, reader: Reader, task_in_full: bool, reply: &BoardRep
             out
         }),
         BoardReply::Models { harness, listing, .. } => models(harness, listing),
-        BoardReply::Member { member } => match &member.backup_of {
-            Some(of) => format!(
-                "{} ({}) is {of}'s backup: it takes {of}'s tasks only when {of} cannot run them.\n",
-                member.name, member.harness
-            ),
-            None => format!("Team member {} ({}) is on the board.\n", member.name, member.harness),
-        },
-        BoardReply::MemberRemoved { name, backup, handed_over_to, handed_over_tasks, handed_over_messages } => {
-            match (backup, handed_over_to) {
-                (Some(backup), _) => format!("{name} is taken off the team, and its backup {backup} with it.\n"),
-                (None, Some(to)) => format!(
+        BoardReply::Member { member } => format!("Team member {} ({}) is on the board.\n", member.name, member.harness),
+        BoardReply::MemberRemoved { name, handed_over_to, handed_over_tasks, handed_over_messages } => {
+            match handed_over_to {
+                Some(to) => format!(
                     "{name} is taken off the team; open work handed over to @{to} ({handed_over_tasks} task{}, \
                      {handed_over_messages} message{}).\n",
                     if *handed_over_tasks == 1 { "" } else { "s" },
                     if *handed_over_messages == 1 { "" } else { "s" },
                 ),
-                (None, None) => format!("{name} is taken off the team.\n"),
+                None => format!("{name} is taken off the team.\n"),
             }
         }
         BoardReply::History { text, .. } => text.clone(),
-        BoardReply::MemberSwitched { member, moves, start } => {
-            if member.role.takes_tasks() {
-                // A worker's tasks its backup was asked to take: each as the host did it (`QM-10`).
-                moves_words(member, moves)
-            } else {
-                switch_reply(member, start.as_ref(), None, reader)
-            }
-        }
+        BoardReply::MemberSwitched { member, start } => switch_reply(member, start.as_ref(), None, reader),
         BoardReply::MemberChanged { member } => {
             let on = runs_on(member);
             if member.restarts_at_rest {
@@ -1908,13 +1886,17 @@ fn render(channel: Channel, reader: Reader, task_in_full: bool, reply: &BoardRep
             } else if let Some(route) = route_line(task, now_ms) {
                 let _ = writeln!(out, "{route}");
             }
-            // A task held or blocked after a refusal may be given to another member (`QM-10`).
+            // A task held or blocked after a refusal may be given to another member (`QM-14`).
             let held = task.refusal.as_ref().filter(|refusal| {
                 matches!(refusal.coverage, Coverage::Held { .. } | Coverage::Blocked { .. })
                     && task.assignee.as_deref() == Some(refusal.member.as_str())
             });
             if held.is_some() && reader.person {
-                let _ = writeln!(out, "Give {id} to another member with: cf4 task assign {id} <member>", id = task.id);
+                let _ = writeln!(
+                    out,
+                    "Give {id} to another member with: cf4 task assign {id} [<member>] (by its route, or --role and --tier, when no member is named)",
+                    id = task.id
+                );
             }
             if task_in_full && !task.brief.is_empty() {
                 let _ = writeln!(out, "{}", task.brief);
@@ -1954,8 +1936,8 @@ fn render(channel: Channel, reader: Reader, task_in_full: bool, reply: &BoardRep
             }
             out
         }
-        BoardReply::Message { message, queued_while_working, held_retry } => {
-            let mut out = match message.withheld {
+        BoardReply::Message { message, queued_while_working } => {
+            let out = match message.withheld {
                 Some(cf_proto::Withheld::Pending) => {
                     format!("{} is queued for the user's approval before delivery to {}.\n", message.id, message.to)
                 }
@@ -1968,16 +1950,6 @@ fn render(channel: Channel, reader: Reader, task_in_full: bool, reply: &BoardRep
                 ),
                 _ => format!("{} is sent to {}.\n", message.id, message.to),
             };
-            if let Some(retry) = held_retry {
-                match retry {
-                    HeldRetry::Taken => {
-                        let _ = writeln!(out, "Retry taken: one retry scheduled for @{}.", message.to);
-                    }
-                    HeldRetry::NotTaken { why } => {
-                        let _ = writeln!(out, "Retry not taken: {why}.");
-                    }
-                }
-            }
             out
         }
         BoardReply::Inbox { messages, brief, standing, more, again } => {
@@ -2356,7 +2328,7 @@ mod tests {
             Channel::Cli,
             counsel,
             &say,
-            &BoardReply::Message { message: draft(0), queued_while_working: false, held_retry: None },
+            &BoardReply::Message { message: draft(0), queued_while_working: false },
             1,
         );
         assert_eq!(
@@ -2368,7 +2340,7 @@ mod tests {
             Channel::Mcp,
             counsel,
             &revise,
-            &BoardReply::Message { message: draft(2), queued_while_working: false, held_retry: None },
+            &BoardReply::Message { message: draft(2), queued_while_working: false },
             1,
         );
         assert_eq!(
@@ -2382,7 +2354,7 @@ mod tests {
             Channel::Cli,
             counsel,
             &say,
-            &BoardReply::Message { message: direct, queued_while_working: false, held_retry: None },
+            &BoardReply::Message { message: direct, queued_while_working: false },
             1,
         );
         assert!(!said.contains("revise"), "{said}");
@@ -2553,11 +2525,8 @@ mod tests {
 
     #[test]
     fn an_ask_says_to_end_the_turn_and_wait_by_role_and_a_say_says_no_more() {
-        let sent = BoardReply::Message {
-            message: note(MessageKind::Question, "chief", None),
-            queued_while_working: false,
-            held_retry: None,
-        };
+        let sent =
+            BoardReply::Message { message: note(MessageKind::Question, "chief", None), queued_while_working: false };
         let ask = BoardCall::Ask { question: "Which greeting?".to_owned(), task_id: None };
         for channel in [Channel::Cli, Channel::Mcp] {
             for role in MemberRole::TAKING {
@@ -2583,7 +2552,6 @@ mod tests {
                     ..note(MessageKind::Question, "chief", None)
                 },
                 queued_while_working: false,
-                held_retry: None,
             };
             assert_eq!(
                 reply_for_call(channel, Some(MemberRole::Worker), &ask, &held),
@@ -2634,7 +2602,6 @@ mod tests {
     fn what_became_of_a_stop_a_start_and_a_copy_is_said_as_it_was() {
         let member = |running: bool| MemberView {
             tier: None,
-            backup_of: None,
             stopped: false,
             note: None,
             terminals: Vec::new(),
@@ -2657,8 +2624,7 @@ mod tests {
             unread: 0,
             held: None,
             off: None,
-            cooldown_reason: None,
-            cooldown_until_ms: None,
+            availability: Availability::Available,
             board_links: None,
             limit: None,
         };
@@ -2681,7 +2647,6 @@ mod tests {
     fn the_board_shows_each_members_status_what_it_holds_and_why_it_is_held() {
         let member = |name: &str, role: MemberRole, held: Option<&str>| MemberView {
             tier: role.takes_tasks().then_some(cf_proto::Tier::Standard),
-            backup_of: None,
             stopped: false,
             note: None,
             terminals: Vec::new(),
@@ -2704,8 +2669,7 @@ mod tests {
             unread: u32::from(held.is_some()),
             held: held.map(str::to_owned),
             off: None,
-            cooldown_reason: None,
-            cooldown_until_ms: None,
+            availability: Availability::Available,
             board_links: None,
             limit: None,
         };
@@ -2764,13 +2728,14 @@ mod tests {
         assert!(text.contains("  T-1  queued  w1  Say hi\n"), "{text}");
         assert!(text.contains("For you: 2 unread"), "{text}");
 
-        // Strict worker precedence: available when free, paused by person when stopped, an older
-        // host's hold in the board's words for its kind (`QM-A26`).
+        // Strict worker precedence: available when free, paused by person when stopped, its
+        // availability in the board's words when it is not available (`QM-15`).
         let mut free_w = member("w2", MemberRole::Worker, None);
         let mut paused_w = member("w3", MemberRole::Worker, None);
         paused_w.stopped = true;
+        paused_w.availability = Availability::Stopped;
         let mut cool_w = member("w4", MemberRole::Worker, None);
-        cool_w.cooldown_reason = Some("quota exhausted".to_owned());
+        cool_w.availability = Availability::Resting { kind: LimitKind::Errors, until_ms: 0 };
         free_w.unread = 0;
         let statuses = board(&BoardView {
             project: ProjectView {
@@ -2791,8 +2756,11 @@ mod tests {
         });
         assert!(statuses.contains("  w2  standard worker  pi  available\n"), "{statuses}");
         assert!(statuses.contains("  w3  standard worker  pi  paused by person\n"), "{statuses}");
-        assert!(statuses.contains("  w4  standard worker  pi  On hold\n"), "{statuses}");
-        assert!(!statuses.contains("quota exhausted") && !statuses.contains("cooling"), "{statuses}");
+        assert!(
+            statuses.contains("  w4  standard worker  pi  resting: after errors · until 1970-01-01 00:00 UTC\n"),
+            "{statuses}"
+        );
+        assert!(!statuses.contains("quota") && !statuses.contains("cooling"), "{statuses}");
         assert!(!statuses.contains("not running"), "{statuses}");
 
         // A worker that holds two tasks: both on its line, and each task's terminal under it.
@@ -2827,7 +2795,6 @@ mod tests {
             running,
             status: None,
             held: held.map(str::to_owned),
-            moving_to: None,
         };
         let mut w1 = member("w1", MemberRole::Worker, None);
         w1.running = true;
@@ -3067,7 +3034,6 @@ mod tests {
     fn a_member(name: &str, role: MemberRole) -> MemberView {
         MemberView {
             tier: role.takes_tasks().then_some(cf_proto::Tier::Standard),
-            backup_of: None,
             stopped: false,
             note: None,
             terminals: Vec::new(),
@@ -3090,8 +3056,7 @@ mod tests {
             unread: 0,
             held: None,
             off: None,
-            cooldown_reason: Some("quota exhausted".to_owned()),
-            cooldown_until_ms: None,
+            availability: Availability::Available,
             board_links: None,
             limit: None,
         }
@@ -3165,15 +3130,26 @@ mod tests {
             task: task.map(str::to_owned),
             provider_reset_ms: None,
             pause_until_ms: None,
-            coverage: None,
-            next: NextTry::NotRunning,
         }
     }
 
-    /// A member with nothing of an older host's hold: what a host that sends `limit` sends of one
-    /// with none.
+    /// A member that may be given work, as the host sends one.
     fn plain(name: &str, role: MemberRole) -> MemberView {
-        MemberView { cooldown_reason: None, ..a_member(name, role) }
+        a_member(name, role)
+    }
+
+    /// A usage block of a member's own (`QM-02`), as the host sends it to `actions`' reader: its key,
+    /// held task, schedule and attempt as given.
+    fn blocked(task: Option<&str>, retry_at_ms: Option<u64>, actions: Vec<BlockAction>) -> Availability {
+        Availability::Blocked {
+            kind: LimitKind::Usage,
+            key: cf_proto::RetryKey { incident: 7, version: 3 },
+            task: task.map(str::to_owned),
+            since_ms: today(14, 2),
+            retry_at_ms,
+            retrying: false,
+            actions,
+        }
     }
 
     #[test]
@@ -3195,7 +3171,12 @@ mod tests {
                 checks: None,
                 blind: false,
             },
-            BoardCall::TaskAssign { task_id: "T-1".to_owned(), member: "w1".to_owned() },
+            BoardCall::TaskAssign {
+                task_id: "T-1".to_owned(),
+                member: None,
+                role: None,
+                tier: Some(cf_proto::Tier::Light),
+            },
             BoardCall::TaskEdit { task_id: "T-1".to_owned(), brief: Some("b".to_owned()), needs: None, checks: None },
             BoardCall::TaskFinish { task_id: None, result: "r".to_owned(), outcome: None, memory: None },
             BoardCall::TaskAccept { task_id: "T-1".to_owned(), outcome: None },
@@ -3323,7 +3304,8 @@ mod tests {
         // Not from `task show` (an assign moving it, a reply read whole): no owner said, so the
         // reason alone.
         let unowned = TaskView { owner: None, ..blocked_on_a_cancelled_need(false) };
-        let moved = BoardCall::TaskAssign { task_id: "T-2".to_owned(), member: "w1".to_owned() };
+        let moved =
+            BoardCall::TaskAssign { task_id: "T-2".to_owned(), member: Some("w1".to_owned()), role: None, tier: None };
         let reply = BoardReply::Task { task: unowned.clone() };
         for shown in
             [reply_for_call(Channel::Cli, Some(MemberRole::Chief), &moved, &reply), reply_for(Channel::Mcp, &reply)]
@@ -3357,24 +3339,37 @@ mod tests {
     #[test]
     fn an_agent_reads_the_board_without_what_only_the_person_does() {
         let mut view = a_board();
-        // The person's Start is offered for a held task (`QM-10`), never for an older host's hold.
-        view.members[1].limit = Some(LimitView {
-            coverage: Some(Coverage::Held { why: HeldWhy::NoBackup }),
-            next: NextTry::AfterHeld { task: "T-1".to_owned() },
-            ..usage_limit(Some("T-1"), 0)
+        // The person's recovery is offered as its host offers it (`QM-05`), and its live rate
+        // error's Start only while the project runs (`QM-A28`); an agent is offered neither.
+        view.members[1].availability = blocked(Some("T-1"), None, vec![BlockAction::TryAgain]);
+        view.members[1].limit = Some(usage_limit(Some("T-1"), 0));
+        view.members[0].limit = Some(LimitView {
+            kind: LimitKind::Rate,
+            heading: "Rate limited by provider".to_owned(),
+            at_ms: None,
+            ..usage_limit(Some("T-0"), 0)
         });
         let person = board(&view);
-        for hint in ["cf4 project resume", "For you: 3 unread"] {
+        for hint in ["cf4 project resume", "For you: 3 unread", "cf4 team retry w1 --incident 7 --version 3"] {
             assert!(person.contains(hint), "{hint}: {person}");
         }
-        // Paused, its Start is not offered (`QM-A28`); running, it is.
+        // Paused, the rate error's Start is not offered (`QM-A28`); running, it is.
         assert!(!person.contains("cf4 team start"), "{person}");
         let running = BoardView { project: ProjectView { paused: false, ..view.project.clone() }, ..view.clone() };
-        assert!(board(&running).contains("cf4 team start w1"), "{}", board(&running));
+        assert!(board(&running).contains("cf4 team start chief"), "{}", board(&running));
         for channel in [Channel::Cli, Channel::Mcp] {
             for role in [MemberRole::Chief, MemberRole::Lead, MemberRole::Worker, MemberRole::Counsel] {
                 let agent = board_for(&view, Some(role), channel);
-                for hint in ["cf4 project resume", "For you:", "cf4 team start", "cf4 team add"] {
+                for hint in [
+                    "cf4 project resume",
+                    "For you:",
+                    "cf4 team start",
+                    "cf4 team add",
+                    "cf4 team retry",
+                    "--incident",
+                    "Usage limit reached",
+                    "Rate limited",
+                ] {
                     assert!(!agent.contains(hint), "{role:?}/{channel:?} {hint}: {agent}");
                 }
                 let agent_running = board_for(&running, Some(role), channel);
@@ -3413,10 +3408,8 @@ mod tests {
     /// No reply an agent can be given over MCP tells it to run `cf4 …` (`T-123 F11`).
     #[test]
     fn no_reply_an_agent_reads_over_mcp_names_the_command_line() {
-        let mut switched = a_member("lead1", MemberRole::Lead);
-        switched.cooldown_reason = None;
-        let mut worker_switched = a_member("w1", MemberRole::Worker);
-        worker_switched.cooldown_reason = None;
+        let switched = a_member("lead1", MemberRole::Lead);
+        let worker_switched = a_member("w1", MemberRole::Worker);
         let mut message = note(MessageKind::Note, "chief", None);
         message.from = PERSON.to_owned();
         let replies = [
@@ -3426,11 +3419,10 @@ mod tests {
             BoardReply::TaskCancelled { task: a_task(), cascaded: vec!["T-2".to_owned()], already_cancelled: false },
             BoardReply::TaskCancelled { task: a_task(), cascaded: vec!["T-2".to_owned()], already_cancelled: true },
             BoardReply::Accept { task: a_task() },
-            BoardReply::MemberSwitched { member: switched.clone(), moves: Vec::new(), start: None },
-            BoardReply::MemberSwitched { member: worker_switched, moves: Vec::new(), start: None },
+            BoardReply::MemberSwitched { member: switched.clone(), start: None },
+            BoardReply::MemberSwitched { member: worker_switched, start: None },
             BoardReply::MemberSwitched {
                 member: MemberView { switching_to: Some("codex".to_owned()), ..switched },
-                moves: Vec::new(),
                 start: None,
             },
             BoardReply::Inbox {
@@ -3447,11 +3439,7 @@ mod tests {
                 again: false,
             },
             BoardReply::Inbox { messages: Vec::new(), brief: None, standing: None, more: 0, again: false },
-            BoardReply::Message {
-                message: note(MessageKind::Note, "chief", None),
-                queued_while_working: false,
-                held_retry: None,
-            },
+            BoardReply::Message { message: note(MessageKind::Note, "chief", None), queued_while_working: false },
             BoardReply::RoleBrief { brief: "brief".to_owned(), revision: 1 },
         ];
         for role in [MemberRole::Chief, MemberRole::Lead, MemberRole::Worker, MemberRole::Counsel] {
@@ -3460,19 +3448,16 @@ mod tests {
                 assert!(!text.contains("cf4 "), "{role:?} {reply:?}:\n{text}");
             }
         }
-        // A worker switched to its backup by an older host, which keeps a hold on it and lists no
-        // moves: told where its tasks go, not of a new conversation, nor of a rest (`QM-10`).
-        let text = reply_for_call(
-            Channel::Mcp,
-            Some(MemberRole::Chief),
-            &BoardCall::Show { tasks: None },
-            &BoardReply::MemberSwitched { member: a_member("w1", MemberRole::Worker), moves: Vec::new(), start: None },
-        );
-        assert_eq!(
-            text,
-            "w1's tasks under way move to its backup, each as its terminal comes to rest, or now. This host does not \
-             say how each move went.\n"
-        );
+        // A blocked member's board, task and Retry all reply: no person's command, key or provider
+        // word reaches an agent over MCP (`QM-15`).
+        let mut view = BoardView { project: ProjectView { paused: false, ..a_board().project }, ..a_board() };
+        view.members[1].availability = blocked(Some("T-1"), Some(today(16, 0)), vec![BlockAction::TryAgain]);
+        for role in [MemberRole::Chief, MemberRole::Lead, MemberRole::Worker, MemberRole::Counsel] {
+            for reply in [BoardReply::Board { board: view.clone() }, BoardReply::QuotaRetries { requested: 2 }] {
+                let text = reply_for_call(Channel::Mcp, Some(role), &BoardCall::Show { tasks: None }, &reply);
+                assert!(!text.contains("cf4 ") && !text.contains("--incident"), "{role:?}:\n{text}");
+            }
+        }
     }
 
     #[test]
@@ -3489,7 +3474,7 @@ mod tests {
         let done = a_member("lead1", MemberRole::Lead);
         let waits = MemberView { switching_to: Some("claude".to_owned()), ..done.clone() };
         for member in [done, waits] {
-            let reply = BoardReply::MemberSwitched { member, moves: Vec::new(), start: None };
+            let reply = BoardReply::MemberSwitched { member, start: None };
             let fresh = reply_for_call(Channel::Cli, None, &call(true), &reply);
             assert!(fresh.contains("no hand-over") && !fresh.contains("handed what is open"), "{fresh}");
             for banned in ["idle until it is told something", "waiting for your message", "0 tokens"] {
@@ -3504,7 +3489,6 @@ mod tests {
     fn a_member_is_shown_on_its_model_as_its_list_names_it_and_its_effort() {
         let member = |model: Option<&str>, model_name: Option<&str>, effort: Option<&str>| MemberView {
             tier: None,
-            backup_of: None,
             stopped: false,
             note: None,
             terminals: Vec::new(),
@@ -3527,8 +3511,7 @@ mod tests {
             unread: 0,
             held: None,
             off: None,
-            cooldown_reason: None,
-            cooldown_until_ms: None,
+            availability: Availability::Available,
             board_links: None,
             limit: None,
         };
@@ -3552,7 +3535,6 @@ mod tests {
 
     fn worker_member() -> MemberView {
         let mut member = a_member("w1", MemberRole::Worker);
-        member.cooldown_reason = None;
         member.running = false;
         member
     }
@@ -3680,37 +3662,60 @@ mod tests {
         );
     }
 
-    /// `QM-A26`: an older host sends only `cooldown_reason` and `cooldown_until_ms`. Its hold is
-    /// said by its kind in the board's fixed words, never by its reason, with when its board pause
-    /// ends as a clock time: no countdown, no refusal claimed, no retry and no next-task words, to
-    /// the person and to an agent, on the command line and over MCP alike.
+    /// `QM-15`, `TEAM-9`: a member's availability is said once, in the board's words, from the host's
+    /// one decision alone: a block by its kind, its held task, its next retry or attempt under way;
+    /// a stop being settled and a transfer that waits for it; a rest by its kind and when it ends.
+    /// The same words to the person and to an agent, on the command line and over MCP alike, never
+    /// a provider's words (the details are the person's alone), never a countdown, a backup, or a
+    /// next-task rule.
     #[test]
-    fn an_older_hosts_hold_is_its_kind_and_when_its_board_pause_ends_and_nothing_more() {
-        let older = |name: &str, role, reason: &str, until_ms| MemberView {
-            cooldown_reason: Some(reason.to_owned()),
-            cooldown_until_ms: until_ms,
-            ..a_member(name, role)
+    fn a_members_availability_is_one_status_in_the_boards_words() {
+        let with = |name: &str, role, availability| MemberView { availability, ..a_member(name, role) };
+        let retrying = Availability::Blocked {
+            kind: LimitKind::Credit,
+            key: cf_proto::RetryKey { incident: 2, version: 9 },
+            task: None,
+            since_ms: today(9, 0),
+            retry_at_ms: Some(today(16, 0)),
+            retrying: true,
+            actions: Vec::new(),
         };
-        let mut view = a_board();
+        let mut view = BoardView { project: ProjectView { paused: false, ..a_board().project }, ..a_board() };
         view.members = vec![
-            // The Chief, and w1, which holds T-1: the hold is said beside the status.
-            older("chief", MemberRole::Chief, "Fable limit reached · routing pause 60 min", Some(today(15, 30))),
-            older("w1", MemberRole::Worker, "quota reached: sk-SECRET provider text", None),
+            // The Chief, blocked with an attempt under way: said beside its status.
+            with("chief", MemberRole::Chief, retrying),
+            // w1 holds T-1, held by its block: said beside its status, with its next retry.
+            with("w1", MemberRole::Worker, blocked(Some("T-1"), Some(today(16, 25)), Vec::new())),
             // Free workers: the status says it.
-            older("w2", MemberRole::Worker, "model unavailable or moved", Some(today(16, 25))),
-            older("w3", MemberRole::Worker, "repeated harness errors", Some(today(2 * 24 + 9, 0))),
-            older("w4", MemberRole::Worker, "switched to backup by you", Some(today(14, 0))),
+            with("w2", MemberRole::Worker, Availability::Resting { kind: LimitKind::Model, until_ms: today(16, 25) }),
+            with(
+                "w3",
+                MemberRole::Worker,
+                Availability::Resting { kind: LimitKind::Errors, until_ms: today(2 * 24 + 9, 0) },
+            ),
+            with("w4", MemberRole::Worker, blocked(None, None, Vec::new())),
+            with(
+                "w5",
+                MemberRole::Worker,
+                Availability::Stopping { task: Some("T-5".to_owned()), to: Some("w2".to_owned()) },
+            ),
+            with("lead1", MemberRole::Lead, Availability::Stopping { task: None, to: None }),
         ];
+        view.members[1].limit = Some(LimitView {
+            heading: "Fable limit reached: sk-SECRET provider text".to_owned(),
+            ..usage_limit(Some("T-1"), today(14, 2))
+        });
         let line = |text: &str, name: &str| {
             text.lines().find(|line| line.starts_with(&format!("  {name}  "))).unwrap_or_default().to_owned()
         };
-        let ends = [
-            ("chief", "  limit: On hold · Board pause ends 15:30 UTC"),
-            ("w1", "holding T-1 (awaiting accept)  limit: On hold"),
-            ("w2", "  pi  Model unavailable · Board pause ends 16:25 UTC"),
-            ("w3", "  pi  Paused after errors · Board pause ends Thu 09:00 UTC"),
-            // A pause already over by this reader's clock is said as the host sent it, never as time left.
-            ("w4", "  pi  On hold · Board pause ends 14:00 UTC"),
+        let said = [
+            ("chief", "  blocked: out of credit · retrying now"),
+            ("w1", "  pi  blocked: usage limit · holds T-1 · retry 16:25 UTC"),
+            ("w2", "  pi  resting: model unavailable · until 16:25 UTC"),
+            ("w3", "  pi  resting: after errors · until Thu 09:00 UTC"),
+            ("w4", "  pi  blocked: usage limit"),
+            ("w5", "  pi  stopping: T-5 moves to @w2 once its run's end is proven"),
+            ("lead1", "  stopping: waits for its run to end"),
         ];
         let readers =
             [(Channel::Cli, None), (Channel::Cli, Some(MemberRole::Lead)), (Channel::Mcp, Some(MemberRole::Chief))];
@@ -3722,29 +3727,21 @@ mod tests {
                 &BoardReply::Board { board: view.clone() },
                 NOW,
             );
-            for (name, end) in ends {
-                assert!(line(&shown, name).ends_with(end), "{channel:?} {role:?} {name}: {shown}");
+            for (name, words) in said {
+                assert!(line(&shown, name).contains(words), "{channel:?} {role:?} {name}: {shown}");
+                // Said once, never as a status and again beside it.
+                let status = words.trim_start().split("  ").last().unwrap();
+                assert_eq!(line(&shown, name).matches(status).count(), 1, "{channel:?} {role:?} {name}: {shown}");
             }
-            for unsaid in [
-                "Fable",
-                "quota",
-                "sk-SECRET",
-                "routing",
-                "switched",
-                "cooling",
-                "cooldown",
-                "left",
-                "team start",
-                "try ",
-                "refused",
-                "provider",
-                "New tasks",
-                "Takes new tasks",
-                "next new task",
-            ] {
+            // The person alone reads the details of a limit; nobody reads them as a status.
+            assert_eq!(shown.contains("sk-SECRET"), role.is_none(), "{channel:?} {role:?}: {shown}");
+            for unsaid in ["routing", "switched", "cooling", "cooldown", "left", "backup", "New tasks", "next new task"]
+            {
                 assert!(!shown.contains(unsaid), "{channel:?} {role:?} {unsaid}: {shown}");
             }
         }
+        // Available: nothing is said of it.
+        assert_eq!(availability_words(&Availability::Available, NOW), None);
     }
 
     #[test]
@@ -4139,7 +4136,6 @@ mod tests {
             running,
             status: None,
             held,
-            moving_to: None,
         }
     }
 
@@ -4329,7 +4325,7 @@ mod tests {
                 assert_eq!(held_beside_link(Some(&reason), None, &w1, reader), Some(reason.as_str()));
                 assert_eq!(held_beside_link(None, Some(&link), &w1, reader), None);
 
-                let mut member = MemberView { cooldown_reason: None, ..w1 };
+                let mut member = w1.clone();
                 member.board_links = Some(vec![link]);
                 member.held = Some(reason.clone());
                 let task = TaskView { state: TaskState::Working, ..a_task() };
@@ -4371,7 +4367,6 @@ mod tests {
                         let role = if of.is_some() { MemberRole::Worker } else { MemberRole::Chief };
                         let mut member = MemberView {
                             board_links: Some(vec![link.clone()]),
-                            cooldown_reason: None,
                             held: held.clone(),
                             ..a_member(name, role)
                         };
@@ -4469,7 +4464,6 @@ mod tests {
                             held: held.filter(|_| is_first),
                             board_links: Some(links),
                             terminals,
-                            cooldown_reason: None,
                             running: false,
                             ..a_member(name, role)
                         };
@@ -4536,7 +4530,6 @@ mod tests {
                         held: first.held.clone(),
                         terminals: vec![first],
                         board_links: Some(vec![a_board_link(Some("T-2"), state, Action::PersonInspect)]),
-                        cooldown_reason: None,
                         ..a_member("w1", MemberRole::Worker)
                     };
                     let its = a_terminal(Some("T-3"), true, Some(format!("{head}; {look}")));
@@ -4546,7 +4539,6 @@ mod tests {
                         held: its.held.clone(),
                         terminals: vec![its],
                         board_links: Some(vec![a_board_link(Some("T-3"), state, Action::PersonInspect)]),
-                        cooldown_reason: None,
                         ..a_member("w2", MemberRole::Worker)
                     };
                     let tasks = vec![task("T-1", "w1"), task("T-2", "w1"), task("T-3", "w2")];
@@ -4717,7 +4709,6 @@ mod tests {
                                 held: first_held,
                                 terminals: vec![first, second_terminal.clone()],
                                 board_links: board_links.clone(),
-                                cooldown_reason: None,
                                 ..a_member("w1", MemberRole::Worker)
                             });
                             assert!(before.contains(&second_line), "{case}: {before}");
@@ -4733,7 +4724,6 @@ mod tests {
                             held: Some(board_link_reason(&first_link, "w1", person, false)),
                             terminals: vec![second_terminal.clone()],
                             board_links,
-                            cooldown_reason: None,
                             ..a_member("w1", MemberRole::Worker)
                         });
                         let first_said = if entries {
@@ -4780,7 +4770,6 @@ mod tests {
                     held: first.held.clone(),
                     terminals: vec![first.clone()],
                     board_links: Some(vec![a_board_link(Some("T-2"), Shown::Lost, Action::PersonInspect)]),
-                    cooldown_reason: None,
                     ..a_member("w1", MemberRole::Worker)
                 },
                 tasks(),
@@ -4792,7 +4781,6 @@ mod tests {
                     pane_id: Some(first.pane_id.clone()),
                     held: first.held.clone(),
                     terminals: vec![first],
-                    cooldown_reason: None,
                     ..a_member("w1", MemberRole::Worker)
                 },
                 vec![task("T-1")],
@@ -4804,7 +4792,6 @@ mod tests {
                     pane_id: Some(own.pane_id.clone()),
                     held: own.held.clone(),
                     terminals: vec![own],
-                    cooldown_reason: None,
                     ..a_member("chief", MemberRole::Chief)
                 },
                 Vec::new(),
@@ -4818,7 +4805,6 @@ mod tests {
                 running: false,
                 stopped: true,
                 terminals: vec![ended.clone()],
-                cooldown_reason: None,
                 ..a_member("w1", MemberRole::Worker)
             };
             let view = BoardView { members: vec![stopped], tasks: tasks(), ..a_board() };
@@ -4829,7 +4815,6 @@ mod tests {
                 pane_id: None,
                 running: false,
                 terminals: Vec::new(),
-                cooldown_reason: None,
                 ..a_member("w1", MemberRole::Worker)
             };
             let view = BoardView { members: vec![starting], tasks: vec![task("T-1")], ..a_board() };
@@ -4940,7 +4925,6 @@ mod tests {
                 let member = MemberView {
                     held: Some(format!("{head}; {older}; {UNSENT}")),
                     board_links: Some(vec![link.clone()]),
-                    cooldown_reason: None,
                     ..a_member("w1", role)
                 };
                 let words = super::board_link_words(&link, &member, reader);
@@ -4956,19 +4940,20 @@ mod tests {
     }
 
     /// `BC-13`, `QM-10`: while the end of one of a member's terminals is awaited, even of a task it
-    /// holds no more, its held task's limit is said without the Start that tries it again, as a
-    /// Start is of the whole member. What to do is said once, by the link; `held` is kept as the
-    /// host sent it, and another member's line as ever. With no end awaited, the Start is said
-    /// again. An older host's hold offers no Start at all (`QM-A26`).
+    /// holds no more, its live rate error is said without the Start that tries it again, as a Start
+    /// is of the whole member. What to do is said once, by the link; `held` is kept as the host sent
+    /// it, and another member's line as ever. With no end awaited, the Start is said again. A
+    /// usage block is never offered a Start, to anyone: its recovery is the host's actions alone.
     #[test]
     fn a_held_tasks_try_again_is_not_said_while_an_end_is_awaited() {
         use BoardLinkAction as Action;
         use BoardLinkState as Shown;
         let start = "cf4 team start w1";
-        let held = |task: &str| LimitView {
-            coverage: Some(Coverage::Held { why: HeldWhy::NoBackup }),
-            next: NextTry::AfterHeld { task: task.to_owned() },
-            ..usage_limit(Some(task), today(14, 2))
+        let rate = |task: &str| LimitView {
+            kind: LimitKind::Rate,
+            heading: "Rate limited by provider".to_owned(),
+            at_ms: None,
+            ..usage_limit(Some(task), 0)
         };
         let board_of = |links: Option<Vec<BoardLinkView>>, holds: bool, stopped: bool, reader| {
             // An older host's words: not this reader's to take apart.
@@ -4977,23 +4962,32 @@ mod tests {
                 board_links: links,
                 stopped,
                 held: held_words,
-                limit: Some(held("T-1")),
+                limit: Some(rate("T-1")),
                 ..a_member("w1", MemberRole::Worker)
             };
-            let w2 =
-                MemberView { limit: Some(held("T-2")), cooldown_reason: None, ..a_member("w2", MemberRole::Worker) };
+            let w2 = MemberView { limit: Some(rate("T-2")), ..a_member("w2", MemberRole::Worker) };
+            let w3 = MemberView {
+                availability: blocked(None, None, Vec::new()),
+                limit: Some(usage_limit(None, today(14, 2))),
+                ..a_member("w3", MemberRole::Worker)
+            };
             let tasks = if holds { vec![TaskView { state: TaskState::Working, ..a_task() }] } else { Vec::new() };
-            let members = vec![w1, w2, a_member("w3", MemberRole::Worker)];
+            let members = vec![w1, w2, w3];
             // A running project's: a paused one offers no Try again at all (`QM-A28`).
             let project = ProjectView { paused: false, ..a_board().project };
             let text = board_as(&BoardView { project, members, tasks, ..a_board() }, reader, NOW);
             let line = |name: &str| text.lines().find(|line| line.starts_with(name)).unwrap().to_owned();
-            let other = "Usage limit reached · refused 14:02 UTC on T-2 · provider gave no reset time / T-2 on hold · \
-                         no backup / New tasks wait until T-2 is reassigned, resumed or cancelled";
-            let again = if reader.person { "  (try @w2 again now, resuming T-2: cf4 team start w2)" } else { "" };
-            assert!(line("  w2").ends_with(&format!("{other}{again}")), "{text}");
-            // An older host's hold beside it: no Start offered, to anyone.
-            assert!(line("  w3").ends_with("  pi  On hold"), "{text}");
+            let other = if reader.person {
+                "  limit: Rate limited by provider on T-2  (try @w2 again now, resuming T-2: cf4 team start w2)"
+            } else {
+                "  pi  available"
+            };
+            assert!(line("  w2").ends_with(other), "{text}");
+            // A usage block beside it: no Start offered, to anyone.
+            assert!(
+                line("  w3").contains("  pi  blocked: usage limit") && !line("  w3").contains("team start"),
+                "{text}"
+            );
             line("  w1")
         };
         let agent = Reader::of(Some(MemberRole::Lead), Channel::Cli);
@@ -5003,8 +4997,7 @@ mod tests {
                     let link = a_board_link(task, state, action);
                     let case = format!("{state:?} {task:?} holds={holds} stopped={stopped}");
                     let line = board_of(Some(vec![link.clone()]), holds, stopped, Reader::PERSON);
-                    assert!(line.contains("T-1 on hold · no backup"), "{case}: {line}");
-                    assert!(!line.contains("quota exhausted"), "{case}: {line}");
+                    assert!(line.contains("limit: Rate limited by provider on T-1"), "{case}: {line}");
                     assert!(!stopped || line.contains("  held: stopped by you; ask again"), "{case}: {line}");
                     let awaited = matches!(state, Shown::EndUnconfirmed | Shown::Restarting);
                     assert_eq!(line.contains("(try @w1 again now"), !awaited, "{case}: {line}");
@@ -5016,7 +5009,7 @@ mod tests {
                         "{case}"
                     );
                     let line = board_of(Some(vec![link]), holds, stopped, agent);
-                    assert!(line.contains("T-1 on hold · no backup") && !line.contains("cf4 team"), "{case}: {line}");
+                    assert!(!line.contains("Rate limited") && !line.contains("cf4 team"), "{case}: {line}");
                 }
             }
             for links in [None, Some(Vec::new())] {
@@ -5081,11 +5074,7 @@ mod tests {
                     host_reasons(name, task, person).into_iter().find(|(of, _, _)| *of == state).unwrap();
                 Some(own.map_or_else(|| reason.clone(), |own| format!("{reason}; {own}")))
             };
-            let member = |name: &str, role, links| MemberView {
-                board_links: Some(links),
-                cooldown_reason: None,
-                ..a_member(name, role)
-            };
+            let member = |name: &str, role, links| MemberView { board_links: Some(links), ..a_member(name, role) };
             let task = |id: &str, assignee: &str| TaskView {
                 id: id.to_owned(),
                 title: format!("Do {id}"),
@@ -5223,35 +5212,23 @@ mod tests {
         assert_eq!(clock_words(today(16, 25) + 7 * DAY, NOW), "2026-12-22 16:25 UTC");
     }
 
-    /// `QM-10`, `QM-A07`, `QM-A22`, `QM-A23`, `QM-A25`: the one formatter words each limit from its
-    /// own facts alone. Usage with a reset stated, passed, or not given, and refused an earlier day;
-    /// credit; a standing seat; a live rate error with its task and nothing else, even were more
-    /// sent; a model, repeated-errors or unrecognised pause with when the board pause ends, and no
-    /// provider words; every coverage and held reason, with its target; every next.
+    /// `QM-07`, `QM-A07`, `QM-A22`, `QM-A23`, `QM-A25`: the person's details of a limit are worded
+    /// from the host's facts alone. Usage with a reset stated, passed, or not given, and refused an
+    /// earlier day; credit; a standing seat; a live rate error with its task and nothing else, even
+    /// were more sent; a model, repeated-errors or unrecognised pause with when the board pause
+    /// ends, and no provider words. Every coverage of a task, with its target, and who moved it.
     #[test]
     fn a_limit_is_worded_from_the_hosts_facts_alone() {
-        let words = |limit: &LimitView| limit_words(limit, "w3", Reader::PERSON, NOW);
+        let words = |limit: &LimitView| limit_words(limit, NOW);
         let fable = LimitView {
             heading: "Fable limit reached".to_owned(),
             provider_reset_ms: Some(today(16, 25)),
-            coverage: Some(Coverage::Moved { to: "fe2-b".to_owned(), by: None }),
-            next: NextTry::AfterTask { task: "T-21".to_owned(), on: "fe2-b".to_owned() },
             ..usage_limit(Some("T-21"), today(13, 5))
         };
+        assert_eq!(words(&fable), "Fable limit reached · refused 13:05 UTC on T-21 · provider resets 16:25 UTC");
         assert_eq!(
-            limit_words(&fable, "fe2", Reader::PERSON, NOW),
-            "Fable limit reached · refused 13:05 UTC on T-21 · provider resets 16:25 UTC / T-21 now with @fe2-b \
-             (backup) / Takes new tasks once @fe2-b finishes T-21"
-        );
-        let held = LimitView {
-            coverage: Some(Coverage::Held { why: HeldWhy::NoBackup }),
-            next: NextTry::AfterHeld { task: "T-9".to_owned() },
-            ..usage_limit(Some("T-9"), today(14, 2))
-        };
-        assert_eq!(
-            words(&held),
-            "Usage limit reached · refused 14:02 UTC on T-9 · provider gave no reset time / T-9 on hold · no backup / \
-             New tasks wait until T-9 is reassigned, resumed or cancelled"
+            words(&usage_limit(Some("T-9"), today(14, 2))),
+            "Usage limit reached · refused 14:02 UTC on T-9 · provider gave no reset time"
         );
         // A stated reset passed, today or an earlier day; refused an earlier day.
         let passed =
@@ -5273,30 +5250,21 @@ mod tests {
         };
         assert_eq!(words(&credit), "Out of credit · refused 14:02 UTC on T-9 · does not reset by itself");
         // A standing seat's own attempt: no task.
-        let seat = LimitView {
-            heading: "Account usage limit reached".to_owned(),
-            coverage: Some(Coverage::Held { why: HeldWhy::NoBackup }),
-            ..usage_limit(None, today(14, 2))
-        };
-        assert_eq!(
-            limit_words(&seat, "chief", Reader::PERSON, NOW),
-            "Account usage limit reached · refused 14:02 UTC · provider gave no reset time / its work on hold · no backup"
-        );
-        // Rate: its heading, its task and its next alone. Nothing more is invented, nor said were
-        // it sent: no coverage, reset, pause or refusal time.
+        let seat = LimitView { heading: "Account usage limit reached".to_owned(), ..usage_limit(None, today(14, 2)) };
+        assert_eq!(words(&seat), "Account usage limit reached · refused 14:02 UTC · provider gave no reset time");
+        // Rate: its heading and its task alone. Nothing more is invented, nor said were it sent: no
+        // reset, pause or refusal time.
         let rate = LimitView {
             kind: LimitKind::Rate,
             heading: "Rate limited by provider".to_owned(),
             at_ms: None,
-            next: NextTry::TriesFirst,
             ..usage_limit(Some("T-9"), 0)
         };
-        assert_eq!(words(&rate), "Rate limited by provider on T-9 / Its next new task tries @w3 first.");
+        assert_eq!(words(&rate), "Rate limited by provider on T-9");
         let sent_more = LimitView {
             at_ms: Some(today(14, 2)),
             provider_reset_ms: Some(today(16, 25)),
             pause_until_ms: Some(today(16, 25)),
-            coverage: Some(Coverage::Held { why: HeldWhy::NoBackup }),
             ..rate.clone()
         };
         assert_eq!(words(&sent_more), words(&rate));
@@ -5318,92 +5286,51 @@ mod tests {
                 task: None,
                 provider_reset_ms: Some(today(16, 25)),
                 pause_until_ms: Some(until),
-                ..usage_limit(None, 0)
             };
             assert_eq!(words(&pause), said);
             // And a usage limit never says a board pause, were one sent.
             let usage = LimitView { pause_until_ms: Some(until), ..usage_limit(Some("T-9"), today(14, 2)) };
             assert!(!words(&usage).contains("Board pause"), "{}", words(&usage));
         }
-        // Every coverage, with its target, and every held reason.
-        let (to, chief, person) = ("w1-b".to_owned(), Some("chief".to_owned()), Some(PERSON.to_owned()));
+        // Every coverage, with its target.
+        let (chief, person) = (Some("chief".to_owned()), Some(PERSON.to_owned()));
         for (coverage, said) in [
-            (Coverage::Moved { to: to.clone(), by: None }, "T-9 now with @w1-b (backup)"),
+            (Coverage::Held { not_moved_to: None }, "T-9 on hold"),
+            (Coverage::Held { not_moved_to: Some("w4".to_owned()) }, "T-9 on hold · move to @w4 not completed"),
+            (Coverage::Moving { to: "w4".to_owned() }, "Moving T-9 to @w4"),
+            (
+                Coverage::Blocked { to: "w4".to_owned() },
+                "Move of T-9 to @w4 blocked: its terminal did not confirm its stop",
+            ),
             (Coverage::Moved { to: "w4".to_owned(), by: chief }, "T-9 moved to @w4 by @chief"),
             (Coverage::Moved { to: "w4".to_owned(), by: person.clone() }, "T-9 moved to @w4 by you"),
-            (Coverage::Moved { to: String::new(), by: None }, "T-9 now with a member no longer on the team (backup)"),
-            (Coverage::Moving { to: to.clone() }, "Moving T-9 to @w1-b"),
-            (
-                Coverage::Blocked { to: to.clone() },
-                "Move of T-9 to @w1-b blocked: its terminal did not confirm its stop",
-            ),
-            (
-                Coverage::Swapped { runs_on: "lead1-b".to_owned() },
-                "Seat now runs its backup's model; the refused runs are on @lead1-b",
-            ),
-            (Coverage::Held { why: HeldWhy::NoBackup }, "T-9 on hold · no backup"),
-            (Coverage::Held { why: HeldWhy::BackupLeft }, "T-9 on hold · backup left"),
-            (Coverage::Held { why: HeldWhy::BackupStopped }, "T-9 on hold · backup stopped"),
-            (
-                Coverage::Held { why: HeldWhy::BackupBusy { task: "T-11".to_owned() } },
-                "T-9 on hold · backup busy with T-11",
-            ),
-            (
-                Coverage::Held { why: HeldWhy::BackupHeld { hold: BackupHold::Model } },
-                "T-9 on hold · backup held: model unavailable",
-            ),
-            (
-                Coverage::Held { why: HeldWhy::BackupHeld { hold: BackupHold::Errors } },
-                "T-9 on hold · backup held: repeated errors",
-            ),
-            (
-                Coverage::Held { why: HeldWhy::BackupHeld { hold: BackupHold::Other } },
-                "T-9 on hold · backup held: on hold",
-            ),
-            (Coverage::Held { why: HeldWhy::AlreadyMoved }, "T-9 on hold · already moved once"),
-            (Coverage::Held { why: HeldWhy::AlreadySwapped }, "T-9 on hold · already swapped"),
-            (
-                Coverage::Held { why: HeldWhy::MoveNotCommitted { to: to.clone() } },
-                "T-9 on hold · move to @w1-b not completed",
-            ),
+            (Coverage::Moved { to: "w4".to_owned(), by: None }, "T-9 moved to @w4"),
+            (Coverage::Moved { to: String::new(), by: None }, "T-9 moved to a member no longer on the team"),
         ] {
-            let limit = LimitView { coverage: Some(coverage), ..usage_limit(Some("T-9"), today(14, 2)) };
-            assert_eq!(
-                words(&limit),
-                format!("Usage limit reached · refused 14:02 UTC on T-9 · provider gave no reset time / {said}")
-            );
+            assert_eq!(coverage_words(&coverage, "T-9", Reader::PERSON), said);
         }
         // The person reads its own move as "you"; an agent, as the user's.
         let by_person = Coverage::Moved { to: "w4".to_owned(), by: person };
         let agent = Reader::of(Some(MemberRole::Chief), Channel::Mcp);
-        assert_eq!(coverage_words(&by_person, Some("T-9"), agent), "T-9 moved to @w4 by the user");
-        // Every next; none for one that takes nothing now.
-        for (next, said) in [
-            (NextTry::TriesFirst, Some("Its next new task tries @w3 first.")),
-            (
-                NextTry::AfterTask { task: "T-9".to_owned(), on: "w1-b".to_owned() },
-                Some("Takes new tasks once @w1-b finishes T-9"),
-            ),
-            (
-                NextTry::AfterHeld { task: "T-9".to_owned() },
-                Some("New tasks wait until T-9 is reassigned, resumed or cancelled"),
-            ),
-            (NextTry::NotRunning, None),
-        ] {
-            assert_eq!(next_words(&next, "w3").as_deref(), said);
-        }
-        // No evidence: nothing at all, not even an older host's words.
+        assert_eq!(coverage_words(&by_person, "T-9", agent), "T-9 moved to @w4 by the user");
+        // No details: nothing at all; and none to an agent, Counsel included (`QM-07`).
         assert_eq!(member_limit_words(&plain("w3", MemberRole::Worker), Reader::PERSON, NOW), None);
+        let limited = MemberView { limit: Some(fable), ..plain("fe2", MemberRole::Worker) };
+        assert!(member_limit_words(&limited, Reader::PERSON, NOW).is_some());
+        for role in [MemberRole::Counsel, MemberRole::Chief, MemberRole::Lead, MemberRole::Worker] {
+            assert_eq!(member_limit_words(&limited, Reader::of(Some(role), Channel::Cli), NOW), None, "{role:?}");
+        }
     }
 
-    /// `QM-10`, `QM-A22`, `QM-A23`, `QM-A34`, `BC-13`: the board says each member's own limit once,
-    /// from its `limit` alone (never its legacy fields beside it, never another member's), with the
-    /// person's Try again only where it is offered; a backup that took a task shows no limit; a
-    /// task moved away says whose it was, a held one what was done with it; a terminal's move after
-    /// its turn is said on its own line or its member's; board links are said as ever, apart from
-    /// the limit. An agent reads the same facts, with no command of the person's.
+    /// `QM-15`, `QM-A22`, `QM-A23`, `QM-A34`, `BC-13`: the board says each member's availability
+    /// once, from the host's decision alone (never another member's): a blocked member with its held
+    /// task and next retry, a member a reassigned task came from (still blocked, the task now with
+    /// another), a live rate error with the person's Start, a stop being settled. The person alone
+    /// reads a limit's details and the host's recovery commands with its key; a task moved away says
+    /// whose it was, a held one where it stands; board links are said as ever, apart from the block.
+    /// An agent reads the same availability, with no detail and no command of the person's.
     #[test]
-    fn the_board_says_each_members_own_limit_once_and_each_tasks_refusal() {
+    fn the_board_says_each_members_own_availability_once_and_each_tasks_refusal() {
         let task = |id: &str, state, assignee: &str| TaskView {
             id: id.to_owned(),
             title: format!("Do {id}"),
@@ -5414,76 +5341,72 @@ mod tests {
             result: None,
             ..a_task()
         };
-        let terminal = |task: &str, moving_to: Option<&str>| cf_proto::TerminalView {
+        let terminal = |task: &str| cf_proto::TerminalView {
             task: Some(task.to_owned()),
             pane_id: format!("%{task}"),
             running: true,
             status: None,
             held: None,
-            moving_to: moving_to.map(str::to_owned),
         };
-        // A host that sends `limit` still sends its legacy fields: they are not said beside it.
-        let legacy = Some("quota reached; resets in about 2 h 5 min".to_owned());
         let fable = LimitView {
             heading: "Fable limit reached".to_owned(),
             provider_reset_ms: Some(today(16, 25)),
-            coverage: Some(Coverage::Moved { to: "fe2-b".to_owned(), by: None }),
-            next: NextTry::AfterTask { task: "T-21".to_owned(), on: "fe2-b".to_owned() },
             ..usage_limit(Some("T-21"), today(13, 5))
         };
-        let fe2 =
-            MemberView { limit: Some(fable), cooldown_reason: legacy.clone(), ..plain("fe2", MemberRole::Worker) };
-        let fe2_b = MemberView { backup_of: Some("fe2".to_owned()), ..plain("fe2-b", MemberRole::Worker) };
-        let held = LimitView {
-            coverage: Some(Coverage::Held { why: HeldWhy::NoBackup }),
-            next: NextTry::AfterHeld { task: "T-9".to_owned() },
-            ..usage_limit(Some("T-9"), today(14, 2))
+        // fe2's T-21 was reassigned away: its block stays, with no task (`QM-14`).
+        let fe2 = MemberView {
+            availability: blocked(
+                None,
+                Some(today(16, 25)),
+                vec![BlockAction::ScheduleRetry, BlockAction::CancelRetry],
+            ),
+            limit: Some(fable),
+            ..plain("fe2", MemberRole::Worker)
         };
+        let w4 = plain("w4", MemberRole::Worker);
         let lost = a_board_link(Some("T-9"), BoardLinkState::Lost, BoardLinkAction::PersonInspect);
         let w3 = MemberView {
-            limit: Some(held),
-            cooldown_reason: legacy,
+            availability: blocked(
+                Some("T-9"),
+                None,
+                vec![BlockAction::TryAgain, BlockAction::ScheduleRetry, BlockAction::Switch, BlockAction::Reassign],
+            ),
+            limit: Some(usage_limit(Some("T-9"), today(14, 2))),
             board_links: Some(vec![lost.clone()]),
-            terminals: vec![terminal("T-9", None)],
+            terminals: vec![terminal("T-9")],
             ..plain("w3", MemberRole::Worker)
         };
         let rate = LimitView {
             kind: LimitKind::Rate,
             heading: "Rate limited by provider".to_owned(),
             at_ms: None,
-            next: NextTry::TriesFirst,
             ..usage_limit(Some("T-12"), 0)
         };
         let w5 = MemberView {
             limit: Some(rate),
             status: Some(osc(ProgramState::Error, Some("429"))),
-            terminals: vec![terminal("T-12", None)],
+            terminals: vec![terminal("T-12")],
             ..plain("w5", MemberRole::Worker)
         };
-        let swapped = LimitView {
-            heading: "Fable limit reached".to_owned(),
-            coverage: Some(Coverage::Swapped { runs_on: "lead1-b".to_owned() }),
-            ..usage_limit(None, today(12, 0))
+        let lead1 = MemberView {
+            availability: blocked(None, None, vec![BlockAction::TryAgain, BlockAction::Switch]),
+            limit: Some(LimitView { heading: "Fable limit reached".to_owned(), ..usage_limit(None, today(12, 0)) }),
+            ..plain("lead1", MemberRole::Lead)
         };
-        let lead1 = MemberView { limit: Some(swapped), ..plain("lead1", MemberRole::Lead) };
-        // Two terminals each with a line: the later's move after its turn on its own line.
         let w1 = MemberView {
-            terminals: vec![terminal("T-5", None), terminal("T-6", Some("w1-b"))],
+            availability: Availability::Stopping { task: Some("T-6".to_owned()), to: Some("w4".to_owned()) },
+            terminals: vec![terminal("T-5"), terminal("T-6")],
             ..plain("w1", MemberRole::Worker)
         };
-        // One terminal, said on its member's line.
-        let w2 = MemberView { terminals: vec![terminal("T-7", Some("w2-b"))], ..plain("w2", MemberRole::Worker) };
-        // After T-21's acceptance a host sends nothing: nothing is said.
-        let after = plain("w6", MemberRole::Worker);
-        let refusal = |coverage| TaskRefusalView {
-            member: "fe2".to_owned(),
-            heading: "Fable limit reached".to_owned(),
-            at_ms: today(13, 5),
-            coverage,
-        };
+        let w6 = plain("w6", MemberRole::Worker);
         let t21 = TaskView {
-            refusal: Some(refusal(Coverage::Moved { to: "fe2-b".to_owned(), by: None })),
-            ..task("T-21", TaskState::Working, "fe2-b")
+            refusal: Some(TaskRefusalView {
+                member: "fe2".to_owned(),
+                heading: "Fable limit reached".to_owned(),
+                at_ms: today(13, 5),
+                coverage: Coverage::Moved { to: "w4".to_owned(), by: Some(PERSON.to_owned()) },
+            }),
+            ..task("T-21", TaskState::Working, "w4")
         };
         let t9 = TaskView {
             owner: Some("chief".to_owned()),
@@ -5492,22 +5415,21 @@ mod tests {
                 member: "w3".to_owned(),
                 heading: "Usage limit reached".to_owned(),
                 at_ms: today(14, 2),
-                coverage: Coverage::Held { why: HeldWhy::NoBackup },
+                coverage: Coverage::Held { not_moved_to: None },
             }),
             ..task("T-9", TaskState::Queued, "w3")
         };
         let link_words = super::board_link_words(&lost, &w3, Reader::PERSON);
-        // A running project's: a paused one offers no Try again at all (`QM-A28`).
+        // A running project's: a paused one offers no Start (`QM-A28`).
         let view = BoardView {
             project: ProjectView { paused: false, ..a_board().project },
-            members: vec![fe2, fe2_b, w3, w5, lead1, w1, w2, after],
+            members: vec![fe2, w4, w3, w5, lead1, w1, w6],
             tasks: vec![
                 t21,
                 t9,
                 task("T-12", TaskState::Working, "w5"),
                 task("T-5", TaskState::Working, "w1"),
                 task("T-6", TaskState::Working, "w1"),
-                task("T-7", TaskState::Working, "w2"),
             ],
             ..a_board()
         };
@@ -5515,61 +5437,73 @@ mod tests {
         let line = |text: &str, start: &str| {
             text.lines().find(|line| line.starts_with(start)).unwrap_or_else(|| panic!("{start}: {text}")).to_owned()
         };
-        let fe2_words = "Fable limit reached · refused 13:05 UTC on T-21 · provider resets 16:25 UTC / T-21 now with \
-                         @fe2-b (backup) / Takes new tasks once @fe2-b finishes T-21";
-        assert_eq!(line(&person, "  fe2  "), format!("  fe2  standard worker  pi  {fe2_words}"));
+        let key = "--incident 7 --version 3";
         assert_eq!(
-            line(&person, "  fe2-b  "),
-            "  fe2-b  backup of fe2 (standard worker)  pi  busy on T-21 (reports nothing; see: cf4 screen fe2-b)"
+            line(&person, "  fe2  "),
+            format!(
+                "  fe2  standard worker  pi  blocked: usage limit · retry 16:25 UTC  limit: Fable limit reached · \
+                 refused 13:05 UTC on T-21 · provider resets 16:25 UTC  (schedule a retry: cf4 team retry-schedule \
+                 fe2 {key} [--at <YYYY-MM-DDTHH:MMZ>]; cancel its retry: cf4 team retry-cancel fe2 {key})"
+            )
+        );
+        assert_eq!(
+            line(&person, "  w4  "),
+            "  w4  standard worker  pi  busy on T-21 (reports nothing; see: cf4 screen w4)"
         );
         assert_eq!(
             line(&person, "  w3  "),
             format!(
-                "  w3  standard worker  pi  held on T-9 (reports nothing; see: cf4 screen w3)  {link_words}  limit: \
-                 Usage limit reached · refused 14:02 UTC on T-9 · provider gave no reset time / T-9 on hold · no \
-                 backup / New tasks wait until T-9 is reassigned, resumed or cancelled  (try @w3 again now, resuming \
-                 T-9: cf4 team start w3)"
+                "  w3  standard worker  pi  blocked: usage limit · \
+                 holds T-9  {link_words}  limit: Usage limit reached · refused 14:02 UTC on T-9 · provider gave no \
+                 reset time  (try again: cf4 team retry w3 {key}; schedule a retry: cf4 team retry-schedule w3 {key} \
+                 [--at <YYYY-MM-DDTHH:MMZ>]; change what it runs on: cf4 team change w3 --harness <harness>; give T-9 \
+                 to another member: cf4 task assign T-9 [<member>])"
             )
         );
         assert_eq!(
             line(&person, "  w5  "),
-            "  w5  standard worker  pi  error on T-12 (error: 429)  limit: Rate limited by provider on T-12 / Its next \
-             new task tries @w5 first.  (try @w5 again now, resuming T-12: cf4 team start w5)"
+            "  w5  standard worker  pi  error on T-12 (error: 429)  limit: Rate limited by provider on T-12  (try @w5 \
+             again now, resuming T-12: cf4 team start w5)"
         );
         assert!(
-            line(&person, "  lead1  ").ends_with(
-                "  limit: Fable limit reached · refused 12:00 UTC · provider gave no reset time / Seat now runs its \
-                 backup's model; the refused runs are on @lead1-b"
-            ),
+            line(&person, "  lead1  ").ends_with(&format!(
+                "  blocked: usage limit  limit: Fable limit reached · refused 12:00 UTC · provider gave no reset time  \
+                 (try again: cf4 team retry lead1 {key}; switch it: cf4 team switch lead1 --harness <harness>)"
+            )),
             "{person}"
         );
-        assert!(line(&person, "    T-6's terminal: ").ends_with("  moves to @w1-b after this turn"), "{person}");
-        assert!(!line(&person, "    T-5's terminal: ").contains("moves to"), "{person}");
-        assert!(!line(&person, "  w1  ").contains("moves to"), "{person}");
-        assert!(line(&person, "  w2  ").ends_with("  T-7 moves to @w2-b after this turn"), "{person}");
+        assert!(
+            line(&person, "  w1  ").contains("  stopping: T-6 moves to @w4 once its run's end is proven"),
+            "{person}"
+        );
         assert_eq!(line(&person, "  w6  "), "  w6  standard worker  pi  available");
         assert_eq!(
             line(&person, "  T-21  "),
-            "  T-21  working  fe2-b  Do T-21  (from @fe2 · Fable limit reached 13:05 UTC)"
+            "  T-21  working  w4  Do T-21  (from @fe2 · Fable limit reached 13:05 UTC · moved by you)"
         );
         assert_eq!(
             line(&person, "  T-9  "),
-            "  T-9  queued  w3  Do T-9  (Usage limit reached · refused 14:02 UTC on @w3 / T-9 on hold · no backup)"
+            "  T-9  queued  w3  Do T-9  (Usage limit reached · refused 14:02 UTC on @w3 / T-9 on hold)"
         );
         assert_eq!(line(&person, "  T-12  "), "  T-12  working  w5  Do T-12");
-        // Each limit once, never its legacy fields, and nothing of an older host's.
-        for unsaid in ["quota reached", "resets in about", "On hold", "cooling", "cooldown", "routing", "left)"] {
+        // Each block once, never a backup, a cooldown or an "after this turn" move.
+        for unsaid in ["backup", "cooling", "cooldown", "routing", "after this turn", "Takes new tasks"] {
             assert!(!person.contains(unsaid), "{unsaid}: {person}");
         }
-        assert_eq!(person.matches("limit: ").count(), 3, "{person}");
+        assert_eq!(person.matches("blocked: usage limit").count(), 3, "{person}");
+        assert_eq!(person.matches("limit: ").count(), 4, "{person}");
         assert_eq!(person.matches("Fable limit reached · refused 13:05").count(), 1, "{person}");
-        // A board link is said as a link, and a limit as a limit.
+        // A board link is said as a link, and a block as a block.
         assert_eq!(person.matches(&link_words).count(), 1, "{person}");
-        assert!(!link_words.contains("limit") && !link_words.contains("hold"), "{link_words}");
-        // An agent reads every fact the same, with no Start, screen or command of the person's.
-        for (channel, role) in
-            [(Channel::Cli, MemberRole::Chief), (Channel::Mcp, MemberRole::Chief), (Channel::Mcp, MemberRole::Lead)]
-        {
+        assert!(!link_words.contains("limit") && !link_words.contains("blocked"), "{link_words}");
+        // An agent reads every availability the same, with no detail, key, Start or command of the
+        // person's; a coordinator that owns a held task reads its own channel's calls.
+        for (channel, role) in [
+            (Channel::Cli, MemberRole::Chief),
+            (Channel::Mcp, MemberRole::Chief),
+            (Channel::Mcp, MemberRole::Lead),
+            (Channel::Mcp, MemberRole::Counsel),
+        ] {
             let agent = reply_at(
                 channel,
                 Some(role),
@@ -5577,58 +5511,43 @@ mod tests {
                 &BoardReply::Board { board: view.clone() },
                 NOW,
             );
-            assert!(line(&agent, "  fe2  ").ends_with(fe2_words), "{agent}");
+            assert_eq!(line(&agent, "  fe2  "), "  fe2  standard worker  pi  blocked: usage limit · retry 16:25 UTC");
             assert!(
-                line(&agent, "  w3  ").ends_with("New tasks wait until T-9 is reassigned, resumed or cancelled"),
+                line(&agent, "  w3  ").contains("  blocked: usage limit · holds T-9  board link lost on T-9"),
                 "{agent}"
             );
-            assert!(
-                line(&agent, "  w5  ")
-                    .ends_with("Rate limited by provider on T-12 / Its next new task tries @w5 first."),
-                "{agent}"
-            );
-            assert_eq!(line(&agent, "  T-21  "), "  T-21  working  fe2-b  Do T-21  (moved from @fe2)");
+            assert_eq!(line(&agent, "  w5  "), "  w5  standard worker  pi  error on T-12 (error: 429)");
+            assert_eq!(line(&agent, "  T-21  "), "  T-21  working  w4  Do T-21  (moved from @fe2 · moved by the user)");
             let t9 = line(&agent, "  T-9  ");
             assert!(
-                t9.contains("T-9 · on hold with @w3 (it has no backup)")
+                t9.contains("T-9 · on hold with @w3 (@w3 is blocked)")
                     && !t9.contains("Usage limit")
                     && !t9.contains("UTC"),
                 "{channel:?}/{role:?}: {t9}"
             );
-            match channel {
-                Channel::Cli => assert!(t9.contains("cf4 say w3 --task T-9") && !t9.contains("task_assign"), "{t9}"),
-                Channel::Mcp => assert!(t9.contains("`task_assign`") && !agent.contains("cf4 "), "{agent}"),
+            if role.coordinates() {
+                match channel {
+                    Channel::Cli => assert!(t9.contains("cf4 task assign T-9") && !t9.contains("task_assign"), "{t9}"),
+                    Channel::Mcp => assert!(t9.contains("`task_assign`") && !agent.contains("cf4 "), "{agent}"),
+                }
             }
-            assert!(line(&agent, "  w2  ").ends_with("  T-7 moves to @w2-b after this turn"), "{agent}");
-            assert!(!agent.contains("try @"), "{agent}");
+            for unsaid in ["limit: ", "try @", "--incident", "Fable", "Usage limit", "Rate limited", "team retry"] {
+                assert!(!agent.contains(unsaid), "{channel:?}/{role:?} {unsaid}: {agent}");
+            }
         }
     }
 
-    /// `QM-A28`, `QM-10`: a paused project's board offers the person no Try again, whatever it
-    /// holds: a held task, a refused standing seat (whose next is `NotRunning`, as a seat's may be
-    /// while it runs), a live rate error with its task, a member the person stopped, and a move
-    /// interrupted between staging and commit (held, move not completed). Each fact, board link and
-    /// the person's resume guidance stay as they are. Resumed with the same facts, the person is
-    /// offered each again, `NotRunning` or not; a blocked move never. An agent reads the same facts
-    /// and never a Start, on the command line and over MCP alike.
+    /// `QM-A28`, `QM-10`: a paused project's board offers the person no rate error's Start: each
+    /// fact, board link, block and the person's resume guidance stay as they are. Resumed with the
+    /// same facts, the Start is offered again. A block's recovery is the host's to offer in its
+    /// actions alone, paused or not, as it sent them. An agent reads the same facts and never a
+    /// command, on the command line and over MCP alike.
     #[test]
     fn a_paused_projects_board_offers_no_try_again_and_once_resumed_offers_it_again() {
-        let held = |task: &str| LimitView {
-            coverage: Some(Coverage::Held { why: HeldWhy::NoBackup }),
-            next: NextTry::NotRunning,
-            ..usage_limit(Some(task), today(14, 2))
-        };
-        let seat = LimitView {
-            heading: "Account usage limit reached".to_owned(),
-            coverage: Some(Coverage::Held { why: HeldWhy::NoBackup }),
-            next: NextTry::NotRunning,
-            ..usage_limit(None, today(13, 0))
-        };
         let rate = LimitView {
             kind: LimitKind::Rate,
             heading: "Rate limited by provider".to_owned(),
             at_ms: None,
-            next: NextTry::TriesFirst,
             ..usage_limit(Some("T-12"), 0)
         };
         let lost = a_board_link(Some("T-12"), BoardLinkState::Lost, BoardLinkAction::PersonInspect);
@@ -5638,11 +5557,14 @@ mod tests {
             running: true,
             status: None,
             held: None,
-            moving_to: None,
         };
         let members = vec![
-            MemberView { limit: Some(held("T-9")), ..plain("w3", MemberRole::Worker) },
-            MemberView { limit: Some(seat), ..plain("lead1", MemberRole::Lead) },
+            // A paused project's blocked member: the host offers it nothing.
+            MemberView {
+                availability: blocked(Some("T-9"), None, Vec::new()),
+                limit: Some(usage_limit(Some("T-9"), today(14, 2))),
+                ..plain("w3", MemberRole::Worker)
+            },
             MemberView {
                 limit: Some(rate),
                 board_links: Some(vec![lost.clone()]),
@@ -5650,20 +5572,7 @@ mod tests {
                 terminals: vec![terminal("T-12")],
                 ..plain("w5", MemberRole::Worker)
             },
-            MemberView { limit: Some(held("T-20")), stopped: true, ..plain("w6", MemberRole::Worker) },
-            // An automatic move interrupted between its staging and its commit (`QM-A28`, m-2565):
-            // held once its stop was confirmed, and blocked while it was not.
-            MemberView {
-                limit: Some(LimitView {
-                    coverage: Some(Coverage::Held { why: HeldWhy::MoveNotCommitted { to: "w7-b".to_owned() } }),
-                    ..held("T-30")
-                }),
-                ..plain("w7", MemberRole::Worker)
-            },
-            MemberView {
-                limit: Some(LimitView { coverage: Some(Coverage::Blocked { to: "w8-b".to_owned() }), ..held("T-31") }),
-                ..plain("w8", MemberRole::Worker)
-            },
+            MemberView { stopped: true, availability: Availability::Stopped, ..plain("w6", MemberRole::Worker) },
         ];
         let task = |id: &str, assignee: &str| TaskView {
             id: id.to_owned(),
@@ -5678,13 +5587,7 @@ mod tests {
         let board = |paused: bool| BoardView {
             project: ProjectView { paused, ..a_board().project },
             members: members.clone(),
-            tasks: vec![
-                task("T-9", "w3"),
-                task("T-12", "w5"),
-                task("T-20", "w6"),
-                task("T-30", "w7"),
-                task("T-31", "w8"),
-            ],
+            tasks: vec![task("T-9", "w3"), task("T-12", "w5"), task("T-20", "w6")],
             ..a_board()
         };
         let line = |text: &str, name: &str| {
@@ -5696,45 +5599,32 @@ mod tests {
             "Paused: its team members are not started until it is resumed. Resume it with: cf4 project resume\n"
         ));
         assert!(!resumed.contains("Paused:"), "{resumed}");
-        let offers = [
-            ("w3", "  (try @w3 again now, resuming T-9: cf4 team start w3)"),
-            ("lead1", "  (try @lead1 again now: cf4 team start lead1)"),
-            ("w5", "  (try @w5 again now, resuming T-12: cf4 team start w5)"),
-            ("w6", "  (try @w6 again now, resuming T-20: cf4 team start w6)"),
-            ("w7", "  (try @w7 again now, resuming T-30: cf4 team start w7)"),
-        ];
-        for (name, offer) in offers {
-            let (held_back, offered) = (line(&paused, name), line(&resumed, name));
-            assert!(offered.ends_with(offer), "{name}: {resumed}");
-            // The same facts, and the offer alone held back.
-            assert_eq!(format!("{held_back}{offer}"), offered, "{name}: {paused}");
-            assert!(held_back.contains("  limit: "), "{name}: {paused}");
-        }
+        let offer = "  (try @w5 again now, resuming T-12: cf4 team start w5)";
+        let (held_back, offered) = (line(&paused, "w5"), line(&resumed, "w5"));
+        assert!(offered.ends_with(offer), "{resumed}");
+        // The same facts, and the offer alone held back.
+        assert_eq!(format!("{held_back}{offer}"), offered, "{paused}");
+        assert!(held_back.contains("  limit: "), "{paused}");
         assert_eq!(paused.matches("try @").count(), 0, "{paused}");
-        assert_eq!(resumed.matches("try @").count(), 5, "{resumed}");
-        // The interrupted stage says it, paused or not; a blocked one is never offered a Try again.
-        let interrupted =
-            "limit: Usage limit reached · refused 14:02 UTC on T-30 · provider gave no reset time / T-30 \
-                           on hold · move to @w7-b not completed";
-        let blocked = "  limit: Usage limit reached · refused 14:02 UTC on T-31 · provider gave no reset time / Move \
-                       of T-31 to @w8-b blocked: its terminal did not confirm its stop";
+        assert_eq!(resumed.matches("try @").count(), 1, "{resumed}");
+        // The block says it, paused or not, and offers what the host offered: nothing here.
         for text in [&paused, &resumed] {
-            assert!(line(text, "w7").contains(interrupted), "{text}");
-            assert!(line(text, "w8").ends_with(blocked), "{text}");
+            assert!(line(text, "w3").contains("  blocked: usage limit · holds T-9"), "{text}");
+            assert!(!line(text, "w3").contains("cf4 team"), "{text}");
+            assert!(line(text, "w6").contains("paused on T-20") && !line(text, "w6").contains("  stopped"), "{text}");
         }
-        let link = super::board_link_words(&lost, &members[2], Reader::PERSON);
+        let link = super::board_link_words(&lost, &members[1], Reader::PERSON);
         assert!(line(&paused, "w5").contains(&link) && line(&resumed, "w5").contains(&link), "{paused}");
         // The rest of the board is the same, paused or not.
         let after_header = |text: &str| {
             text.lines()
                 .filter(|line| !line.starts_with("Paused:"))
-                .map(|line| offers.iter().fold(line.to_owned(), |line, (_, offer)| line.replace(offer, "")))
+                .map(|line| line.replace(offer, ""))
                 .collect::<Vec<_>>()
         };
         assert_eq!(after_header(&paused), after_header(&resumed));
-        // An agent: the same facts, no Start, paused or not; the command line and MCP alike.
+        // An agent: the same availability, no command, paused or not; the command line and MCP alike.
         for is_paused in [true, false] {
-            let person = if is_paused { &paused } else { &resumed };
             let shown = |channel| {
                 reply_at(
                     channel,
@@ -5747,50 +5637,56 @@ mod tests {
             let (cli, mcp) = (shown(Channel::Cli), shown(Channel::Mcp));
             assert_eq!(cli, mcp);
             assert!(!cli.contains("try @") && !cli.contains("cf4 "), "{cli}");
-            for (name, offer) in offers {
-                let facts =
-                    |text: &str| line(text, name).split_once("  limit: ").map(|(_, limit)| limit.replace(offer, ""));
-                assert_eq!(facts(&cli), facts(person), "{name} paused={is_paused}");
-            }
+            assert!(line(&cli, "w3").ends_with("  blocked: usage limit · holds T-9"), "{cli}");
         }
     }
 
-    /// `QM-A24`, `QM-A27`, `QM-A34`: each refused member's row says its own limit once, in the one
-    /// formatter's words, whatever its role: a Chief's and a Counsel's standing seat; a primary that
-    /// moved its task (`Moved`) and its backup refused too (`Held(AlreadyMoved)`); and two workers on
-    /// the same harness refused separately with the same heading and time, each on its own row by its
-    /// own name and task, never grouped. The person, the Chief on the command line, and the Chief and
-    /// a Lead over MCP read the same words; only the person is offered Try again, where held.
+    /// `QM-15`, `QM-A24`, `QM-A27`, `QM-A34`: each blocked member's row says its own block once,
+    /// whatever its role: a Chief's and a Counsel's standing seat (no task), a worker whose task
+    /// was reassigned away, and two workers on the same harness blocked separately with the same
+    /// time, each on its own row by its own name and task, never grouped. The person, the Chief on
+    /// the command line, and the Chief and a Lead over MCP read the same status; only the person
+    /// reads the details and the host's recovery commands.
     #[test]
-    fn each_refused_members_row_says_its_own_limit_once_whatever_its_role() {
-        let seat = |heading: &str| LimitView {
-            heading: heading.to_owned(),
-            coverage: Some(Coverage::Held { why: HeldWhy::NoBackup }),
-            ..usage_limit(None, today(13, 0))
-        };
-        let held = |task: &str, why, at_ms| LimitView {
-            coverage: Some(Coverage::Held { why }),
-            ..usage_limit(Some(task), at_ms)
-        };
-        let moved = LimitView {
-            coverage: Some(Coverage::Moved { to: "w1-b".to_owned(), by: None }),
-            next: NextTry::AfterTask { task: "T-5".to_owned(), on: "w1-b".to_owned() },
-            ..usage_limit(Some("T-5"), today(13, 5))
+    fn each_blocked_members_row_says_its_own_block_once_whatever_its_role() {
+        let seat = |heading: &str| LimitView { heading: heading.to_owned(), ..usage_limit(None, today(13, 0)) };
+        let credit = Availability::Blocked {
+            kind: LimitKind::Credit,
+            key: cf_proto::RetryKey { incident: 8, version: 1 },
+            task: None,
+            since_ms: today(13, 0),
+            retry_at_ms: None,
+            retrying: false,
+            actions: vec![BlockAction::TryAgain],
         };
         let members = vec![
-            MemberView { limit: Some(seat("Account usage limit reached")), ..plain("chief", MemberRole::Chief) },
             MemberView {
+                availability: blocked(None, None, vec![BlockAction::TryAgain]),
+                limit: Some(seat("Account usage limit reached")),
+                ..plain("chief", MemberRole::Chief)
+            },
+            MemberView {
+                availability: credit,
                 limit: Some(LimitView { kind: LimitKind::Credit, ..seat("Out of credit") }),
                 ..plain("counsel", MemberRole::Counsel)
             },
-            MemberView { limit: Some(moved), ..plain("w1", MemberRole::Worker) },
+            // Its task was reassigned away, and no task-taker without work is retried: the host
+            // offers it an access check alone (m-6485).
             MemberView {
-                backup_of: Some("w1".to_owned()),
-                limit: Some(held("T-5", HeldWhy::AlreadyMoved, today(13, 40))),
-                ..plain("w1-b", MemberRole::Worker)
+                availability: blocked(None, None, vec![BlockAction::VerifyAccess]),
+                limit: Some(usage_limit(Some("T-5"), today(13, 5))),
+                ..plain("w1", MemberRole::Worker)
             },
-            MemberView { limit: Some(held("T-7", HeldWhy::NoBackup, today(14, 2))), ..plain("w3", MemberRole::Worker) },
-            MemberView { limit: Some(held("T-8", HeldWhy::NoBackup, today(14, 2))), ..plain("w4", MemberRole::Worker) },
+            MemberView {
+                availability: blocked(Some("T-7"), None, vec![BlockAction::TryAgain]),
+                limit: Some(usage_limit(Some("T-7"), today(14, 2))),
+                ..plain("w3", MemberRole::Worker)
+            },
+            MemberView {
+                availability: blocked(Some("T-8"), None, vec![BlockAction::TryAgain]),
+                limit: Some(usage_limit(Some("T-8"), today(14, 2))),
+                ..plain("w4", MemberRole::Worker)
+            },
         ];
         let task = |id: &str, assignee: &str| TaskView {
             id: id.to_owned(),
@@ -5805,49 +5701,45 @@ mod tests {
         let view = BoardView {
             project: ProjectView { paused: false, ..a_board().project },
             members,
-            tasks: vec![task("T-5", "w1-b"), task("T-7", "w3"), task("T-8", "w4")],
+            tasks: vec![task("T-5", "w2"), task("T-7", "w3"), task("T-8", "w4")],
             ..a_board()
         };
         let rows = |text: &str, name: &str| -> Vec<String> {
             text.lines().filter(|line| line.starts_with(&format!("  {name}  "))).map(str::to_owned).collect()
         };
-        let no_reset = "provider gave no reset time";
+        let (key, no_reset) = ("--incident 7 --version 3", "provider gave no reset time");
         let said = [
             (
                 "chief",
-                format!("Account usage limit reached · refused 13:00 UTC · {no_reset} / its work on hold · no backup"),
-                Some("  (try @chief again now: cf4 team start chief)"),
+                "blocked: usage limit".to_owned(),
+                format!("Account usage limit reached · refused 13:00 UTC · {no_reset}"),
+                format!("try again: cf4 team retry chief {key}"),
             ),
             (
                 "counsel",
-                "Out of credit · refused 13:00 UTC · does not reset by itself / its work on hold · no backup"
-                    .to_owned(),
-                Some("  (try @counsel again now: cf4 team start counsel)"),
+                "blocked: out of credit".to_owned(),
+                "Out of credit · refused 13:00 UTC · does not reset by itself".to_owned(),
+                "try again: cf4 team retry counsel --incident 8 --version 1".to_owned(),
             ),
             (
                 "w1",
+                "blocked: usage limit".to_owned(),
+                format!("Usage limit reached · refused 13:05 UTC on T-5 · {no_reset}"),
                 format!(
-                    "Usage limit reached · refused 13:05 UTC on T-5 · {no_reset} / T-5 now with @w1-b (backup) / Takes \
-                     new tasks once @w1-b finishes T-5"
+                    "verify access (one short request, which may use some of its quota): cf4 team verify-access w1 {key}"
                 ),
-                None,
-            ),
-            (
-                "w1-b",
-                format!(
-                    "Usage limit reached · refused 13:40 UTC on T-5 · {no_reset} / T-5 on hold · already moved once"
-                ),
-                Some("  (try @w1-b again now, resuming T-5: cf4 team start w1-b)"),
             ),
             (
                 "w3",
-                format!("Usage limit reached · refused 14:02 UTC on T-7 · {no_reset} / T-7 on hold · no backup"),
-                Some("  (try @w3 again now, resuming T-7: cf4 team start w3)"),
+                "blocked: usage limit · holds T-7".to_owned(),
+                format!("Usage limit reached · refused 14:02 UTC on T-7 · {no_reset}"),
+                format!("try again: cf4 team retry w3 {key}"),
             ),
             (
                 "w4",
-                format!("Usage limit reached · refused 14:02 UTC on T-8 · {no_reset} / T-8 on hold · no backup"),
-                Some("  (try @w4 again now, resuming T-8: cf4 team start w4)"),
+                "blocked: usage limit · holds T-8".to_owned(),
+                format!("Usage limit reached · refused 14:02 UTC on T-8 · {no_reset}"),
+                format!("try again: cf4 team retry w4 {key}"),
             ),
         ];
         let readers = [
@@ -5867,30 +5759,33 @@ mod tests {
                     NOW,
                 ),
             };
-            for (name, words, try_again) in &said {
+            for (name, status, details, actions) in &said {
                 let row = rows(&text, name);
                 assert_eq!(row.len(), 1, "{name} {channel:?} {role:?}: {text}");
-                // A free worker's status is its limit; any other row says it after "limit: ".
-                let limit = if *name == "w1" { format!("  {words}") } else { format!("  limit: {words}") };
-                let offer = try_again.filter(|_| role.is_none()).unwrap_or_default();
-                assert!(row[0].ends_with(&format!("{limit}{offer}")), "{name} {channel:?} {role:?}: {}", row[0]);
-                assert_eq!(text.matches(words.as_str()).count(), 1, "{name} {channel:?} {role:?}: {text}");
+                assert_eq!(row[0].matches(status.as_str()).count(), 1, "{name} {channel:?} {role:?}: {}", row[0]);
+                let tail = if role.is_none() { format!("  limit: {details}  ({actions})") } else { String::new() };
+                assert!(row[0].ends_with(&format!("{status}{tail}")), "{name} {channel:?} {role:?}: {}", row[0]);
+                assert_eq!(text.matches(details.as_str()).count(), usize::from(role.is_none()), "{name}: {text}");
             }
-            // Two rows refused alike, neither grouped with the other.
-            assert_eq!(text.matches("Usage limit reached · refused 14:02 UTC on ").count(), 2, "{text}");
-            assert!(!text.lines().any(|line| line.contains("@w3") && line.contains("@w4")), "{text}");
-            assert_eq!(text.matches("try @").count(), if role.is_none() { 5 } else { 0 }, "{text}");
+            // Two rows blocked alike, neither grouped with the other.
+            assert!(!text.lines().any(|line| line.contains("w3") && line.contains("w4")), "{text}");
+            assert_eq!(text.matches("cf4 team").count(), if role.is_none() { 5 } else { 0 }, "{text}");
         }
     }
 
-    /// `QM-10`, `QM-A19`, `QM-A32`: a `task assign`'s reply says what came of it from the task as
+    /// `QM-14`, `QM-A19`, `QM-A32`: a `task assign`'s reply says what came of it from the task as
     /// the host sent it: moved with who moved it, in line on its new member, or blocked and still
     /// with its member, never as a move done. A held or blocked task is said to be one the person
     /// may give to another member; an agent reads the same facts without the command. The command
     /// line and MCP say the same to the same caller.
     #[test]
     fn a_task_assigns_reply_says_moved_in_line_or_blocked_as_the_host_sent_it() {
-        let call = BoardCall::TaskAssign { task_id: "T-9".to_owned(), member: "w4".to_owned() };
+        let call = BoardCall::TaskAssign {
+            task_id: "T-9".to_owned(),
+            member: None,
+            role: Some(MemberRole::Worker),
+            tier: Some(cf_proto::Tier::Standard),
+        };
         let refused = |coverage| TaskRefusalView {
             member: "w3".to_owned(),
             heading: "Usage limit reached".to_owned(),
@@ -5924,7 +5819,7 @@ mod tests {
             assignee: Some("w3".to_owned()),
             owner: Some("chief".to_owned()),
             caller_owns: true,
-            refusal: Some(refused(Coverage::Held { why: HeldWhy::BackupBusy { task: "T-11".to_owned() } })),
+            refusal: Some(refused(Coverage::Held { not_moved_to: None })),
             ..base.clone()
         };
         let by_person = TaskView {
@@ -5935,9 +5830,8 @@ mod tests {
             reply_at(channel, role, &call, &BoardReply::Task { task: task.clone() }, NOW)
         };
         let chief = Some(MemberRole::Chief);
-        let moved_scope = "T-9 moved to @w4. This move is for T-9 only: you can still assign new work to @w3's slot \
-                           as usual (by role/tier, or by primary name). CF4 tries the primary first and uses its \
-                           current backup if needed and eligible.\n";
+        let moved_scope = "T-9 moved to @w4. This move is for T-9 only: @w3 stays blocked until the user retries \
+                           it, and new work goes by role and tier to members that are available.\n";
         for channel in [Channel::Cli, Channel::Mcp] {
             assert_eq!(
                 said(&moved, channel, chief),
@@ -5955,18 +5849,16 @@ mod tests {
             assert_eq!(said(&blocked, channel, chief), not_moved);
             let held_out = said(&held, channel, chief);
             assert!(
-                held_out.starts_with(
-                    "T-9  queued  w3  Fix  (T-9 · on hold with @w3 (its backup is busy with T-11) · @w3 may be \
-                     available again at any time · "
-                ) && !held_out.contains("Usage limit")
+                held_out.starts_with("T-9  queued  w3  Fix  (T-9 · on hold with @w3 (@w3 is blocked) · ")
+                    && !held_out.contains("Usage limit")
                     && !held_out.contains("14:02")
-                    && !held_out.contains("You can still assign new work"),
+                    && !held_out.contains("stays blocked until"),
                 "{channel:?}: {held_out}"
             );
             match channel {
                 Channel::Cli => {
                     assert!(
-                        held_out.contains("cf4 say w3 --task T-9") && !held_out.contains("task_assign"),
+                        held_out.contains("cf4 task assign T-9") && !held_out.contains("task_assign"),
                         "{held_out}"
                     );
                 }
@@ -5980,7 +5872,8 @@ mod tests {
             );
         }
         // The person: its own move as "you", and a held or blocked task as one to give to another.
-        let give = "Give T-9 to another member with: cf4 task assign T-9 <member>\n";
+        let give = "Give T-9 to another member with: cf4 task assign T-9 [<member>] (by its route, or --role and \
+                    --tier, when no member is named)\n";
         assert!(said(&by_person, Channel::Cli, None).contains("· moved by you)\n"));
         for (task, offered) in [(&moved, false), (&lined, false), (&blocked, true), (&held, true), (&by_person, false)]
         {
@@ -6006,13 +5899,13 @@ mod tests {
             NOW,
         );
         assert!(
-            !shown_moved.contains("you can still assign new work"),
-            "task show must not emit task_assign confirmation: {shown_moved}"
+            !shown_moved.contains("stays blocked until"),
+            "task show must not emit the move's scope: {shown_moved}"
         );
 
-        // `m-6074`: pending (`Moving`), interrupted (`MoveNotCommitted`), same-member move, and
-        // non-refused normal `task_assign` must NEVER emit the committed-move scope line; Lead
-        // and Chief get the exact same scope line on CLI and MCP when a move commits.
+        // `m-6074`: pending (`Moving`), interrupted (`not_moved_to`), same-member move, and
+        // non-refused `task_assign` must NEVER emit the committed-move scope line; Lead, Chief and
+        // the person get the exact same scope line on CLI and MCP when a move commits.
         let moving = TaskView {
             assignee: Some("w3".to_owned()),
             refusal: Some(refused(Coverage::Moving { to: "w4".to_owned() })),
@@ -6020,7 +5913,7 @@ mod tests {
         };
         let interrupted = TaskView {
             assignee: Some("w3".to_owned()),
-            refusal: Some(refused(Coverage::Held { why: HeldWhy::MoveNotCommitted { to: "w4".to_owned() } })),
+            refusal: Some(refused(Coverage::Held { not_moved_to: Some("w4".to_owned()) })),
             ..moved.clone()
         };
         let normal = TaskView { refusal: None, ..moved.clone() };
@@ -6029,42 +5922,19 @@ mod tests {
             refusal: Some(refused(Coverage::Moved { to: "w3".to_owned(), by: Some("chief".to_owned()) })),
             ..moved.clone()
         };
-        // Custom-named backup origin (e.g. `@spare` -> `@w4`, and `@spare` -> `@w1`): guidance must
-        // stay role-safe on both CLI and MCP without promising direct named assignment to `@spare`
-        // or claiming `@spare` is tried first / has its own backup.
-        let from_custom_backup = TaskView {
-            assignee: Some("w4".to_owned()),
-            refusal: Some(TaskRefusalView {
-                member: "spare".to_owned(),
-                heading: "Usage limit reached".to_owned(),
-                at_ms: today(14, 2),
-                coverage: Coverage::Moved { to: "w4".to_owned(), by: Some("chief".to_owned()) },
-            }),
-            ..moved.clone()
-        };
-        let custom_backup_scope = "T-9 moved to @w4. This move is for T-9 only: you can still assign new work to \
-                                   @spare's slot as usual (by role/tier, or by primary name). CF4 tries the primary \
-                                   first and uses its current backup if needed and eligible.\n";
         for channel in [Channel::Cli, Channel::Mcp] {
             for role in [Some(MemberRole::Chief), Some(MemberRole::Lead), None] {
                 let committed = said(&moved, channel, role);
                 assert!(committed.ends_with(moved_scope), "{channel:?}/{role:?}: {committed}");
+                let lower = committed.to_ascii_lowercase();
                 assert!(
-                    !committed.to_ascii_lowercase().contains("restored")
-                        && !committed.to_ascii_lowercase().contains("ready"),
-                    "must never claim restored quota or immediate readiness: {committed}"
-                );
-                let backup_out = said(&from_custom_backup, channel, role);
-                assert!(backup_out.ends_with(custom_backup_scope), "{channel:?}/{role:?}: {backup_out}");
-                assert!(
-                    !backup_out.contains("to @spare, including by name") && !backup_out.contains("try @spare first"),
-                    "{channel:?}/{role:?} must stay role-safe for a custom-named backup: {backup_out}"
+                    !lower.contains("restored") && !lower.contains("ready") && !lower.contains("backup"),
+                    "must never claim restored quota, readiness or a backup: {committed}"
                 );
                 for non_commit in [&blocked, &held, &moving, &interrupted, &normal, &same_member] {
                     let out = said(non_commit, channel, role);
                     assert!(
-                        !out.contains("You can still assign new work")
-                            && !out.contains("you can still assign new work"),
+                        !out.contains("stays blocked until the user retries"),
                         "{channel:?}/{role:?} must not emit move confirmation for {non_commit:?}: {out}"
                     );
                 }
@@ -6072,210 +5942,98 @@ mod tests {
         }
     }
 
-    /// `QM-10`, `QM-A19`: a worker's `team use-backup` reply is each move as the host did it, from
-    /// `moves`: the backup asked for and who the board has the task with, each from its own field;
-    /// moved only when moved there; waiting for the turn, blocked and not eligible each named, with
-    /// the host's why where it gave one. No rest, pause or anything lasting is said. With no moves,
-    /// no task to move, except from an older host, which says how it moves them and not how each
-    /// went. A Lead's swap and a switch of what a member runs on read as ever. The command line
-    /// and MCP say the same to the same caller.
+    /// `QM-05`..`QM-07`, `QM-10`, m-6485: the reply to the person's Try again, access check,
+    /// Schedule retry and cancel says what the host's reply shows of the member: still blocked
+    /// until an attempt succeeds, its attempt under way, its one retry and when, or none, with its
+    /// new key to copy. Never a recovery, a backup, or a Start. Retry all says how many attempts it
+    /// started and that each member stays blocked until its own succeeds.
     #[test]
-    fn a_workers_use_backup_reply_is_each_move_as_the_host_did_it() {
-        let call = BoardCall::MemberToBackup { name: "w1".to_owned(), now: false };
-        let moved = |task: &str, assignee: &str, outcome, why: Option<&str>| MoveView {
-            task: task.to_owned(),
-            to: "w1-b".to_owned(),
-            assignee: assignee.to_owned(),
-            outcome,
-            why: why.map(str::to_owned),
+    fn the_persons_retry_replies_say_what_the_host_did_and_never_a_recovery() {
+        let key = cf_proto::RetryKey { incident: 7, version: 3 };
+        let name = || "w3".to_owned();
+        let member = |retry_at_ms, retrying| MemberView {
+            availability: Availability::Blocked {
+                kind: LimitKind::Usage,
+                key: cf_proto::RetryKey { incident: 7, version: 4 },
+                task: Some("T-9".to_owned()),
+                since_ms: today(14, 2),
+                retry_at_ms,
+                retrying,
+                actions: Vec::new(),
+            },
+            ..plain("w3", MemberRole::Worker)
         };
-        // A host that sends moves keeps its manual hold on the worker today: never said here.
-        let pause = LimitView {
-            kind: LimitKind::Legacy,
-            heading: "On hold".to_owned(),
-            at_ms: None,
-            task: None,
-            pause_until_ms: Some(today(15, 30)),
-            ..usage_limit(None, 0)
+        let said = |call: &BoardCall, member: MemberView| {
+            reply_at(Channel::Cli, None, call, &BoardReply::Member { member }, NOW)
         };
-        let w1 = MemberView {
-            limit: Some(pause),
-            cooldown_reason: Some("switched to backup by you".to_owned()),
-            ..plain("w1", MemberRole::Worker)
-        };
-        let moves = vec![
-            moved("T-5", "w1-b", MoveOutcome::Moved, None),
-            moved("T-6", "w1", MoveOutcome::AfterTurn, None),
-            moved("T-7", "w1", MoveOutcome::Blocked, Some("its terminal could not be confirmed stopped")),
-            moved("T-8", "w1", MoveOutcome::NotEligible, None),
-            moved("T-9", "w1", MoveOutcome::Moved, None),
-            moved("T-10", "w2", MoveOutcome::NotEligible, Some("its backup is busy")),
-            moved("T-11", "", MoveOutcome::Blocked, None),
-        ];
-        let reply = BoardReply::MemberSwitched { member: w1.clone(), moves, start: None };
-        let expected = "Moved T-5 to @w1-b.\n\
-                        T-6 moves to @w1-b after this turn; it is with @w1 until then.\n\
-                        T-7 was not moved to @w1-b (blocked) and is with @w1: its terminal could not be confirmed stopped.\n\
-                        T-8 was not moved to @w1-b (not eligible) and is with @w1.\n\
-                        T-9: its move to @w1-b was reported done, and the board has it with @w1.\n\
-                        T-10 was not moved to @w1-b (not eligible) and is with @w2: its backup is busy.\n\
-                        T-11 was not moved to @w1-b (blocked) and is with a member no longer on the team.\n";
-        let readers = [
-            (Channel::Cli, None),
-            (Channel::Cli, Some(MemberRole::Chief)),
-            (Channel::Mcp, Some(MemberRole::Chief)),
-            (Channel::Mcp, Some(MemberRole::Lead)),
-        ];
-        for (channel, role) in readers {
-            let text = reply_at(channel, role, &call, &reply, NOW);
-            assert_eq!(text, expected, "{channel:?} {role:?}");
-            for unsaid in ["rest", "pause", "On hold", "switched", "cooldown", "for a while", "preference"] {
+        let next = " Its key is now --incident 7 --version 4.\n";
+        assert_eq!(
+            said(&BoardCall::MemberRetry { name: name(), key }, member(None, true)),
+            format!("w3: one attempt is under way. It stays blocked until that attempt succeeds.{next}")
+        );
+        assert_eq!(
+            said(&BoardCall::MemberVerifyAccess { name: name(), key }, member(None, true)),
+            format!("w3: one attempt is under way. It stays blocked until that attempt succeeds.{next}")
+        );
+        assert_eq!(
+            said(
+                &BoardCall::MemberRetrySchedule { name: name(), key, at_ms: None },
+                member(Some(today(16, 25)), false)
+            ),
+            format!("w3: its one retry is scheduled for 16:25 UTC. It stays blocked until then.{next}")
+        );
+        assert_eq!(
+            said(&BoardCall::MemberRetryCancel { name: name(), key }, member(None, false)),
+            format!("w3: no retry is scheduled. It stays blocked.{next}")
+        );
+        // An attempt that already failed by the time the reply was made: blocked, as the host says.
+        assert_eq!(
+            said(&BoardCall::MemberRetry { name: name(), key }, member(None, false)),
+            format!("w3 is blocked: usage limit · holds T-9.{next}")
+        );
+        // Recovered meanwhile: said as the host's reply shows it, never assumed.
+        assert_eq!(
+            said(&BoardCall::MemberRetry { name: name(), key }, plain("w3", MemberRole::Worker)),
+            "w3 is not blocked.\n"
+        );
+        // Retry all: its count, and nothing promised of any member.
+        for (requested, words) in [
+            (0, "Retry all: no blocked member here may be tried now; nothing was started.\n"),
+            (1, "Retry all: one attempt started. Its member stays blocked until that attempt succeeds.\n"),
+            (3, "Retry all: 3 attempts started. Each member stays blocked until its own attempt succeeds.\n"),
+        ] {
+            assert_eq!(
+                reply_at(
+                    Channel::Cli,
+                    None,
+                    &BoardCall::ProjectRetryQuota,
+                    &BoardReply::QuotaRetries { requested },
+                    NOW
+                ),
+                words
+            );
+        }
+        for call in [
+            BoardCall::MemberRetry { name: name(), key },
+            BoardCall::MemberRetrySchedule { name: name(), key, at_ms: Some(today(16, 25)) },
+        ] {
+            let text = said(&call, member(Some(today(16, 25)), true));
+            for unsaid in ["recovered", "available", "backup", "team start", "restored"] {
                 assert!(!text.contains(unsaid), "{unsaid}: {text}");
             }
         }
-        // No moves from a host that sends them: no current task, with its hold or once it has none.
-        let none = |member: MemberView| {
-            reply_at(
-                Channel::Mcp,
-                Some(MemberRole::Chief),
-                &call,
-                &BoardReply::MemberSwitched { member, moves: Vec::new(), start: None },
-                NOW,
-            )
+        // A member removed, and a member added: no backup said.
+        let removed = BoardReply::MemberRemoved {
+            name: name(),
+            handed_over_to: None,
+            handed_over_tasks: 0,
+            handed_over_messages: 0,
         };
-        assert_eq!(none(w1.clone()), "w1 has no current task to move.\n");
-        assert_eq!(none(plain("w1", MemberRole::Worker)), "w1 has no current task to move.\n");
-        // An older host: its hold and no moves.
-        let older = MemberView { limit: None, ..w1 };
+        assert_eq!(reply(&removed), "w3 is taken off the team.\n");
         assert_eq!(
-            none(older),
-            "w1's tasks under way move to its backup, each as its terminal comes to rest, or now. This host does not \
-             say how each move went.\n"
+            reply(&BoardReply::Member { member: plain("w3", MemberRole::Worker) }),
+            "Team member w3 (pi) is on the board.\n"
         );
-        // A Lead's swap is its seat's, with no moves said:
-        // `a_leads_use_backup_reply_is_its_seat_as_the_host_replied`.
-    }
-
-    /// `QM-10`: a Lead's `team use-backup` reply (`MemberToBackup`, answered `MemberSwitched` with
-    /// no moves) says what the host's reply shows of its seat, as the window does
-    /// (`U/words.ts` `seatSwitchWords`): put off to its turn's end while `switching_to` says so,
-    /// whatever was asked; else on its backup's runs, from the member as replied, or set to them
-    /// from its next start while a terminal still runs what it was started on. Never "switched",
-    /// a task moved, a backup's name, a launch, a hand-over or a try again; only the person is
-    /// pointed to its history. The command line and MCP say the same to the same caller. A
-    /// person's Switch, plain or fresh, and a worker's moves read as ever, and the board's row
-    /// says a pending change only as one, to its target.
-    #[test]
-    fn a_leads_use_backup_reply_is_its_seat_as_the_host_replied() {
-        let lead = plain("lead1", MemberRole::Lead);
-        let at = |now| BoardCall::MemberToBackup { name: "lead1".to_owned(), now };
-        let said = |channel, role, call: &BoardCall, member: &MemberView| {
-            reply_at(
-                channel,
-                role,
-                call,
-                &BoardReply::MemberSwitched { member: member.clone(), moves: Vec::new(), start: None },
-                NOW,
-            )
-        };
-        // Whoever asks: the person on the command line, the Chief on either.
-        let each = |call: &BoardCall, member: &MemberView, person: &str, chief: &str| {
-            assert_eq!(said(Channel::Cli, None, call, member), person, "person {call:?}");
-            for channel in [Channel::Cli, Channel::Mcp] {
-                let text = said(channel, Some(MemberRole::Chief), call, member);
-                assert_eq!(text, chief, "{channel:?} {call:?}");
-                assert!(!text.contains("cf4 "), "{text}");
-            }
-            for text in [person, chief] {
-                for unsaid in
-                    ["switched", "Moved", "moves", "conversation is started", "handed", "again", "Try", "lead1-b"]
-                {
-                    assert!(!text.contains(unsaid), "{unsaid}: {text}");
-                }
-            }
-        };
-        // Pending, though `now` was asked: the host put it off.
-        let waits = MemberView { switching_to: Some("codex (gpt-5 · high)".to_owned()), ..lead.clone() };
-        let pending = "lead1 changes to its backup's codex (gpt-5 · high) after its current turn.\n";
-        each(&at(true), &waits, pending, pending);
-        each(&at(false), &waits, pending, pending);
-        // Done, though `now` was not asked: its seat runs its backup's runs, the refused ones on
-        // the backup, with nothing to try again.
-        let swapped = LimitView {
-            coverage: Some(Coverage::Swapped { runs_on: "lead1-b".to_owned() }),
-            ..usage_limit(None, today(14, 2))
-        };
-        let done = MemberView {
-            harness: "codex".to_owned(),
-            model: Some("gpt-5".to_owned()),
-            effort: Some("high".to_owned()),
-            running: false,
-            limit: Some(swapped),
-            ..lead.clone()
-        };
-        let history = "; cf4 history --of lead1 reads its earlier conversations";
-        let now_on = "lead1 is now on its backup's codex (gpt-5 · high)";
-        for call in [at(false), at(true)] {
-            each(&call, &done, &format!("{now_on}{history}.\n"), &format!("{now_on}.\n"));
-            // Idle in a terminal started on what it runs now: the same.
-            each(
-                &call,
-                &MemberView { running: true, ..done.clone() },
-                &format!("{now_on}{history}.\n"),
-                &format!("{now_on}.\n"),
-            );
-        }
-        // A terminal still on what it was started on: set from its next start, that terminal named.
-        let differs = MemberView { running: true, started_on: Some("pi".to_owned()), ..done.clone() };
-        let set = "lead1 is set to its backup's codex (gpt-5 · high), from its next start; its terminal runs pi";
-        each(&at(true), &differs, &format!("{set}{history}.\n"), &format!("{set}.\n"));
-        let at_rest = MemberView { restarts_at_rest: true, ..differs };
-        let set =
-            "lead1 is set to its backup's codex (gpt-5 · high), once its terminal is at rest; its terminal runs pi";
-        each(&at(false), &at_rest, &format!("{set}{history}.\n"), &format!("{set}.\n"));
-        // A person's Switch, plain and fresh, and a worker's moves: as ever.
-        let switch = |skip_history| BoardCall::MemberSwitch {
-            name: "lead1".to_owned(),
-            harness: "codex".to_owned(),
-            model: None,
-            effort: None,
-            read: None,
-            now: false,
-            skip_history,
-        };
-        assert_eq!(
-            said(Channel::Cli, None, &switch(false), &done),
-            "lead1 is switched to codex (gpt-5 · high): a new conversation, handed what is open; cf4 history reads the \
-             earlier ones.\n"
-        );
-        assert_eq!(
-            said(Channel::Mcp, Some(MemberRole::Chief), &switch(false), &waits),
-            "lead1 is switched to codex (gpt-5 · high) once its turn ends: its terminal is then closed, and a new \
-             conversation is started there and handed what is open.\n"
-        );
-        assert!(said(Channel::Cli, None, &switch(true), &done).contains("no hand-over"));
-        let w1 = BoardCall::MemberToBackup { name: "w1".to_owned(), now: true };
-        let moved = MoveView {
-            task: "T-5".to_owned(),
-            to: "w1-b".to_owned(),
-            assignee: "w1-b".to_owned(),
-            outcome: MoveOutcome::Moved,
-            why: None,
-        };
-        let worker =
-            BoardReply::MemberSwitched { member: plain("w1", MemberRole::Worker), moves: vec![moved], start: None };
-        for (channel, role) in [(Channel::Cli, None), (Channel::Mcp, Some(MemberRole::Chief))] {
-            assert_eq!(reply_at(channel, role, &w1, &worker, NOW), "Moved T-5 to @w1-b.\n");
-        }
-        // The board's row: a pending change, from whatever source, to its target only.
-        let board = BoardView {
-            members: vec![MemberView { switching_to: Some("claude".to_owned()), ..lead }],
-            tasks: Vec::new(),
-            ..a_board()
-        };
-        let row = render(Channel::Cli, Reader::PERSON, true, &BoardReply::Board { board }, NOW);
-        assert!(row.contains("  lead1  lead  pi; changes to claude after this turn  "), "{row}");
-        assert!(!row.contains("switched") && !row.contains("backup"), "{row}");
     }
 
     /// `QM-10`, `QM-A20` (renderer and `not_done` only, with host words as fixtures): the person's
@@ -6285,11 +6043,12 @@ mod tests {
     /// proves no restart: that is the host's (`B/tests/terminals.rs`).
     #[test]
     fn a_persons_failed_start_says_each_tasks_reason_and_never_that_it_started() {
-        let held = LimitView {
-            coverage: Some(Coverage::Held { why: HeldWhy::NoBackup }),
-            ..usage_limit(Some("T-9"), today(14, 2))
+        let member = MemberView {
+            availability: blocked(Some("T-9"), None, vec![BlockAction::TryAgain]),
+            limit: Some(usage_limit(Some("T-9"), today(14, 2))),
+            running: false,
+            ..plain("w3", MemberRole::Worker)
         };
-        let member = MemberView { limit: Some(held), running: false, ..plain("w3", MemberRole::Worker) };
         let call = BoardCall::MemberStart { name: "w3".to_owned() };
         // As the host words them: an unconfirmed stop (`lifecycle.rs` `END_NOT_CONFIRMED`), and a
         // launch's own reason, each after its task's terminal, joined by "; ".
@@ -6307,9 +6066,12 @@ mod tests {
         assert_eq!(reply_at(Channel::Cli, None, &call, &started, NOW), "w3 is started.\n");
         assert!(!crate::not_done(&started));
         // A standing seat's: by the seat's own name and failure, with no task (`QM-A20`).
-        let seat =
-            LimitView { coverage: Some(Coverage::Held { why: HeldWhy::NoBackup }), ..usage_limit(None, today(14, 2)) };
-        let seat = MemberView { limit: Some(seat), running: false, ..plain("lead1", MemberRole::Lead) };
+        let seat = MemberView {
+            availability: blocked(None, None, vec![BlockAction::TryAgain]),
+            limit: Some(usage_limit(None, today(14, 2))),
+            running: false,
+            ..plain("lead1", MemberRole::Lead)
+        };
         let why = "its previous terminal could not be confirmed stopped; stop the whole member again and start only \
                    after the board confirms all terminals have stopped";
         let failed = BoardReply::MemberStarted { member: seat, failed: Some(why.to_owned()) };
@@ -6517,7 +6279,6 @@ mod tests {
             pending_switch: Some(cf_proto::PendingSwitchView {
                 to: "codex (gpt-6)".to_owned(),
                 skip_history: false,
-                swap: false,
                 waiting_on: Some("it is working on a turn".to_owned()),
             }),
             ..plain("lead1", MemberRole::Lead)
@@ -6557,10 +6318,9 @@ mod tests {
             ..plain("chief", MemberRole::Chief)
         };
 
-        // 3a. Deferred (person non-swap): target, waiting reason, and immediate cut hint.
+        // 3a. Deferred: target, waiting reason, and immediate cut hint.
         let deferred_reply = BoardReply::MemberSwitched {
             member: MemberView { name: "chief".to_owned(), role: MemberRole::Chief, ..lead_waiting.clone() },
-            moves: Vec::new(),
             start: Some(SwitchStart::Deferred),
         };
         let deferred_text = reply_at(Channel::Cli, None, &sw_call(false), &deferred_reply, NOW);
@@ -6570,30 +6330,17 @@ mod tests {
                 && deferred_text.contains("cf4 team switch chief --now"),
             "{deferred_text}"
         );
-        // Deferred swap does NOT suggest `cf4 team switch <name> --now`.
-        let deferred_swap = BoardReply::MemberSwitched {
-            member: MemberView {
-                pending_switch: Some(cf_proto::PendingSwitchView {
-                    to: "codex (gpt-6)".to_owned(),
-                    skip_history: false,
-                    swap: true,
-                    waiting_on: Some("it is working on a turn".to_owned()),
-                }),
-                ..lead_waiting
-            },
-            moves: Vec::new(),
-            start: Some(SwitchStart::Deferred),
-        };
-        let swap_text = reply_at(Channel::Cli, None, &sw_call(false), &deferred_swap, NOW);
+        // An agent's deferred Switch reply does NOT suggest `cf4 team switch <name> --now`.
+        let agent_text = reply_at(Channel::Cli, Some(MemberRole::Chief), &sw_call(false), &deferred_reply, NOW);
         assert!(
-            swap_text.contains("Waiting on: it is working on a turn.") && !swap_text.contains("--now"),
-            "{swap_text}"
+            agent_text.contains("Waiting on: it is working on a turn.") && !agent_text.contains("--now"),
+            "{agent_text}"
         );
+        let _ = lead_waiting;
 
         // 3b. HandoverQueued (both `MemberSwitch` and `MemberSwitchNow`): honest progress, not running/ready.
         let queued = BoardReply::MemberSwitched {
             member: MemberView { off: Some(Off::Starting), running: false, ..switched_chief.clone() },
-            moves: Vec::new(),
             start: Some(SwitchStart::HandoverQueued),
         };
         for call in [&sw_call(false), &sw_now] {
@@ -6613,7 +6360,6 @@ mod tests {
         // 3c. Spawned (`--fresh` and `MemberSwitchNow`): no banned copy, mentions `cf4 history`.
         let spawned = BoardReply::MemberSwitched {
             member: MemberView { running: true, ..switched_chief.clone() },
-            moves: Vec::new(),
             start: Some(SwitchStart::Spawned),
         };
         let spawned_fresh = reply_at(Channel::Cli, None, &sw_call(true), &spawned, NOW);
@@ -6638,7 +6384,6 @@ mod tests {
         // 3d. NotStarted: switch applied, terminal not started with reason.
         let not_started = BoardReply::MemberSwitched {
             member: switched_chief.clone(),
-            moves: Vec::new(),
             start: Some(SwitchStart::NotStarted { why: "project is paused".to_owned() }),
         };
         for call in [&sw_call(true), &sw_now] {
@@ -6658,7 +6403,6 @@ mod tests {
                 held: Some("codex could not be launched: No such file".to_owned()),
                 ..switched_chief
             },
-            moves: Vec::new(),
             start: Some(SwitchStart::StartFailed { why: "codex could not be launched: No such file".to_owned() }),
         };
         for call in [&sw_call(true), &sw_now] {
@@ -6788,19 +6532,13 @@ mod tests {
         // `BoardReply::Message` with `queued_while_working: true` vs `false` (and withheld stays pending).
         let say_call =
             BoardCall::Say { to: "w1".to_owned(), body: "Update".to_owned(), task_id: Some("T-1".to_owned()) };
-        let queued = BoardReply::Message {
-            message: note(MessageKind::Note, "w1", Some("T-1")),
-            queued_while_working: true,
-            held_retry: None,
-        };
-        let idle = BoardReply::Message {
-            message: note(MessageKind::Note, "w1", Some("T-1")),
-            queued_while_working: false,
-            held_retry: None,
-        };
+        let queued =
+            BoardReply::Message { message: note(MessageKind::Note, "w1", Some("T-1")), queued_while_working: true };
+        let idle =
+            BoardReply::Message { message: note(MessageKind::Note, "w1", Some("T-1")), queued_while_working: false };
         let mut pending = note(MessageKind::Note, "chief", None);
         pending.withheld = Some(cf_proto::Withheld::Pending);
-        let pending_reply = BoardReply::Message { message: pending, queued_while_working: true, held_retry: None };
+        let pending_reply = BoardReply::Message { message: pending, queued_while_working: true };
 
         for (channel, role) in [(Channel::Cli, Some(MemberRole::Lead)), (Channel::Mcp, Some(MemberRole::Lead))] {
             assert_eq!(
@@ -6818,9 +6556,7 @@ mod tests {
     }
 
     #[test]
-    fn held_task_lines_and_held_retry_feedback_match_channel_and_audience() {
-        use cf_proto::board::{BackupHold, Coverage, HeldRetry, HeldWhy, TaskRefusalView};
-
+    fn held_task_lines_match_channel_and_audience() {
         const NOW: u64 = 1_776_000_000_000;
         let task_with = |coverage: Coverage| {
             let mut task = a_task();
@@ -6838,18 +6574,7 @@ mod tests {
             task
         };
 
-        let retryable = [
-            Coverage::Held { why: HeldWhy::NoBackup },
-            Coverage::Held { why: HeldWhy::BackupLeft },
-            Coverage::Held { why: HeldWhy::BackupStopped },
-            Coverage::Held { why: HeldWhy::BackupBusy { task: "T-9".to_owned() } },
-            Coverage::Held { why: HeldWhy::BackupHeld { hold: BackupHold::Model } },
-            Coverage::Held { why: HeldWhy::BackupHeld { hold: BackupHold::Errors } },
-            Coverage::Held { why: HeldWhy::BackupHeld { hold: BackupHold::Other } },
-            Coverage::Held { why: HeldWhy::AlreadyMoved },
-            Coverage::Held { why: HeldWhy::AlreadySwapped },
-        ];
-        for cov in &retryable {
+        for cov in [Coverage::Held { not_moved_to: None }, Coverage::Held { not_moved_to: Some("w2".to_owned()) }] {
             let task = task_with(cov.clone());
             let board_reply = BoardReply::Board { board: BoardView { tasks: vec![task.clone()], ..a_board() } };
             let task_reply = BoardReply::Task { task: task.clone() };
@@ -6857,75 +6582,59 @@ mod tests {
                 (BoardCall::Show { tasks: None }, &board_reply),
                 (BoardCall::TaskShow { task_id: Some("T-7".to_owned()) }, &task_reply),
             ] {
-                // Coordinators (Chief, Lead): no heading, no clock time, channel-appropriate actions WITH retry.
+                // Coordinators (Chief, Lead): no heading, no clock time, channel-appropriate actions.
                 for role in [Some(MemberRole::Chief), Some(MemberRole::Lead)] {
                     let cli = reply_at(Channel::Cli, role, &call, reply, NOW);
                     assert!(cli.contains("on hold with @w1"), "{role:?} cli:\n{cli}");
-                    assert!(cli.contains("cf4 say w1 --task T-7 \"<text>\""), "{role:?} cli:\n{cli}");
-                    assert!(cli.contains("cf4 task assign T-7 <name>"), "{role:?} cli:\n{cli}");
+                    assert!(
+                        cli.contains("cf4 task assign T-7 [--role <role>] [--tier <tier>]"),
+                        "{role:?} cli:\n{cli}"
+                    );
                     assert!(cli.contains("cf4 task cancel T-7"), "{role:?} cli:\n{cli}");
-                    assert!(!cli.contains("say T-7"), "never teach say T-n: {cli}");
+                    assert!(!cli.contains("cf4 say") && !cli.contains("Retry:"), "a note never retries: {cli}");
+                    assert!(!cli.contains("<name>") && !cli.contains("<member>"), "only the user names one: {cli}");
                     assert!(!cli.contains("Usage limit"), "{cli}");
                     assert!(!cli.contains("task_assign") && !cli.contains("task_cancel"), "{cli}");
 
                     let mcp = reply_at(Channel::Mcp, role, &call, reply, NOW);
                     assert!(mcp.contains("on hold with @w1"), "{role:?} mcp:\n{mcp}");
-                    assert!(mcp.contains("`say` with `to: \"w1\"`, `task_id: \"T-7\"`"), "{role:?} mcp:\n{mcp}");
-                    assert!(mcp.contains("`task_assign`") && mcp.contains("`task_cancel`"), "{role:?} mcp:\n{mcp}");
+                    assert!(mcp.contains("`task_assign` with `task_id: \"T-7\"`"), "{role:?} mcp:\n{mcp}");
+                    assert!(mcp.contains("`task_cancel`"), "{role:?} mcp:\n{mcp}");
+                    assert!(!mcp.contains("`say`") && !mcp.contains("`member`"), "{role:?} mcp:\n{mcp}");
                     assert!(!mcp.contains("cf4"), "MCP must never contain cf4 syntax:\n{mcp}");
                     assert!(!mcp.contains("Usage limit"), "{mcp}");
                 }
-
-                // Worker: state only, no heading, no coordinator actions.
-                for channel in [Channel::Cli, Channel::Mcp] {
-                    let worker = reply_at(channel, Some(MemberRole::Worker), &call, reply, NOW);
-                    assert!(worker.contains("on hold with @w1"), "{channel:?} worker:\n{worker}");
-                    assert!(!worker.contains("Usage limit"), "{worker}");
-                    assert!(!worker.contains("cf4 ") && !worker.contains("task_assign"), "{worker}");
+                // Worker and Counsel: state only, no heading, no coordinator actions (`QM-07`).
+                for role in [MemberRole::Worker, MemberRole::Counsel] {
+                    for channel in [Channel::Cli, Channel::Mcp] {
+                        let agent = reply_at(channel, Some(role), &call, reply, NOW);
+                        assert!(agent.contains("on hold with @w1"), "{role:?} {channel:?}:\n{agent}");
+                        assert!(!agent.contains("Usage limit"), "{agent}");
+                        assert!(!agent.contains("cf4 ") && !agent.contains("task_assign"), "{agent}");
+                    }
                 }
-
-                // Person & Counsel: full diagnostic heading retained.
-                for (channel, role) in [(Channel::Cli, None), (Channel::Mcp, Some(MemberRole::Counsel))] {
-                    let diag = reply_at(channel, role, &call, reply, NOW);
-                    assert!(diag.contains("Usage limit reached"), "{role:?} diag:\n{diag}");
-                }
+                // The person: the host's heading.
+                let person = reply_at(Channel::Cli, None, &call, reply, NOW);
+                assert!(person.contains("Usage limit reached"), "person:\n{person}");
             }
         }
-
-        // MoveNotCommitted: coordinator gets reassign/cancel ONLY (no retry call!).
-        {
-            let task = task_with(Coverage::Held { why: HeldWhy::MoveNotCommitted { to: "w1-b".to_owned() } });
-            let reply = BoardReply::Task { task };
-            let call = BoardCall::TaskShow { task_id: Some("T-7".to_owned()) };
-            let cli = reply_at(Channel::Cli, Some(MemberRole::Chief), &call, &reply, NOW);
-            assert!(cli.contains("cf4 task assign T-7 <name>") && cli.contains("cf4 task cancel T-7"), "{cli}");
-            assert!(!cli.contains("cf4 say ") && !cli.contains("Usage limit"), "{cli}");
-
-            let mcp = reply_at(Channel::Mcp, Some(MemberRole::Chief), &call, &reply, NOW);
-            assert!(mcp.contains("`task_assign`") && mcp.contains("`task_cancel`"), "{mcp}");
-            assert!(!mcp.contains("`say`") && !mcp.contains("cf4") && !mcp.contains("Usage limit"), "{mcp}");
-        }
+        // Interrupted: said as such to an agent.
+        let interrupted = task_with(Coverage::Held { not_moved_to: Some("w2".to_owned()) });
+        let call = BoardCall::TaskShow { task_id: Some("T-7".to_owned()) };
+        let text = reply_at(Channel::Mcp, Some(MemberRole::Chief), &call, &BoardReply::Task { task: interrupted }, NOW);
+        assert!(text.contains("T-7 · on hold with @w1 (its move to @w2 was interrupted)"), "{text}");
 
         // Blocked: "Only the user can stop w1." — NO call at all (`T-1393 §4.3`).
-        {
-            let task = task_with(Coverage::Blocked { to: "w1-b".to_owned() });
-            let reply = BoardReply::Task { task };
-            let call = BoardCall::TaskShow { task_id: Some("T-7".to_owned()) };
-            for channel in [Channel::Cli, Channel::Mcp] {
-                let text = reply_at(channel, Some(MemberRole::Chief), &call, &reply, NOW);
-                assert!(text.contains("Only the user can stop w1."), "{channel:?}: {text}");
-                assert!(
-                    !text.contains("cf4 ") && !text.contains("task_assign") && !text.contains("Usage limit"),
-                    "{text}"
-                );
-            }
+        let reply = BoardReply::Task { task: task_with(Coverage::Blocked { to: "w2".to_owned() }) };
+        for channel in [Channel::Cli, Channel::Mcp] {
+            let text = reply_at(channel, Some(MemberRole::Chief), &call, &reply, NOW);
+            assert!(text.contains("Only the user can stop w1."), "{channel:?}: {text}");
+            assert!(!text.contains("cf4 ") && !text.contains("task_assign") && !text.contains("Usage limit"), "{text}");
         }
 
-        // Moving / Moved: no heading and no retry/reassign prompt for coordinators.
-        for cov in [Coverage::Moving { to: "w1-b".to_owned() }, Coverage::Moved { to: "w1-b".to_owned(), by: None }] {
-            let task = task_with(cov);
-            let reply = BoardReply::Task { task };
-            let call = BoardCall::TaskShow { task_id: Some("T-7".to_owned()) };
+        // Moving / Moved: no heading and no reassign prompt for coordinators.
+        for cov in [Coverage::Moving { to: "w2".to_owned() }, Coverage::Moved { to: "w2".to_owned(), by: None }] {
+            let reply = BoardReply::Task { task: task_with(cov) };
             for channel in [Channel::Cli, Channel::Mcp] {
                 let text = reply_at(channel, Some(MemberRole::Chief), &call, &reply, NOW);
                 assert!(!text.contains("Usage limit"), "{channel:?}: {text}");
@@ -6934,79 +6643,53 @@ mod tests {
         }
 
         // Non-owner coordinators (`caller_owns: false`): Chief viewing a Lead-owned held task gets
-        // `owned by @lead1` and `Cancel:` ONLY (no Retry/Reassign); a sibling Lead gets `owned by
-        // @lead1` ONLY (no Retry/Reassign/Cancel).
-        {
-            let mut non_owned = task_with(Coverage::Held { why: HeldWhy::NoBackup });
-            non_owned.owner = Some("lead1".to_owned());
-            non_owned.caller_owns = false;
-            let board_reply = BoardReply::Board { board: BoardView { tasks: vec![non_owned.clone()], ..a_board() } };
-            let task_reply = BoardReply::Task { task: non_owned };
-            for (call, reply) in [
-                (BoardCall::Show { tasks: None }, &board_reply),
-                (BoardCall::TaskShow { task_id: Some("T-7".to_owned()) }, &task_reply),
-            ] {
-                let chief_cli = reply_at(Channel::Cli, Some(MemberRole::Chief), &call, reply, NOW);
-                assert!(
-                    chief_cli.contains("owned by @lead1") && chief_cli.contains("Cancel: cf4 task cancel T-7."),
-                    "{chief_cli}"
-                );
-                assert!(
-                    !chief_cli.contains("Retry:")
-                        && !chief_cli.contains("Reassign:")
-                        && !chief_cli.contains("cf4 say ")
-                        && !chief_cli.contains("cf4 task assign"),
-                    "{chief_cli}"
-                );
+        // `owned by @lead1` and `Cancel:` ONLY (no Reassign); a sibling Lead gets `owned by @lead1`
+        // ONLY (no Reassign/Cancel).
+        let mut non_owned = task_with(Coverage::Held { not_moved_to: None });
+        non_owned.caller_owns = false;
+        let board_reply = BoardReply::Board { board: BoardView { tasks: vec![non_owned.clone()], ..a_board() } };
+        let task_reply = BoardReply::Task { task: non_owned };
+        for (call, reply) in [
+            (BoardCall::Show { tasks: None }, &board_reply),
+            (BoardCall::TaskShow { task_id: Some("T-7".to_owned()) }, &task_reply),
+        ] {
+            let chief_cli = reply_at(Channel::Cli, Some(MemberRole::Chief), &call, reply, NOW);
+            assert!(
+                chief_cli.contains("owned by @lead1") && chief_cli.contains("Cancel: cf4 task cancel T-7."),
+                "{chief_cli}"
+            );
+            assert!(!chief_cli.contains("Reassign:") && !chief_cli.contains("cf4 task assign"), "{chief_cli}");
 
-                let chief_mcp = reply_at(Channel::Mcp, Some(MemberRole::Chief), &call, reply, NOW);
-                assert!(
-                    chief_mcp.contains("owned by @lead1") && chief_mcp.contains("Cancel: call `task_cancel`"),
-                    "{chief_mcp}"
-                );
-                assert!(
-                    !chief_mcp.contains("Retry:")
-                        && !chief_mcp.contains("Reassign:")
-                        && !chief_mcp.contains("`say`")
-                        && !chief_mcp.contains("`task_assign`")
-                        && !chief_mcp.contains("cf4"),
-                    "{chief_mcp}"
-                );
+            let chief_mcp = reply_at(Channel::Mcp, Some(MemberRole::Chief), &call, reply, NOW);
+            assert!(
+                chief_mcp.contains("owned by @lead1") && chief_mcp.contains("Cancel: call `task_cancel`"),
+                "{chief_mcp}"
+            );
+            assert!(
+                !chief_mcp.contains("Reassign:") && !chief_mcp.contains("`task_assign`") && !chief_mcp.contains("cf4"),
+                "{chief_mcp}"
+            );
 
-                for channel in [Channel::Cli, Channel::Mcp] {
-                    let other_lead = reply_at(channel, Some(MemberRole::Lead), &call, reply, NOW);
-                    assert!(other_lead.contains("owned by @lead1"), "{channel:?}: {other_lead}");
-                    assert!(
-                        !other_lead.contains("Retry:")
-                            && !other_lead.contains("Reassign:")
-                            && !other_lead.contains("Cancel:")
-                            && !other_lead.contains("cf4 ")
-                            && !other_lead.contains("`task_"),
-                        "{channel:?}: {other_lead}"
-                    );
-                }
+            for channel in [Channel::Cli, Channel::Mcp] {
+                let other_lead = reply_at(channel, Some(MemberRole::Lead), &call, reply, NOW);
+                assert!(other_lead.contains("owned by @lead1"), "{channel:?}: {other_lead}");
+                assert!(
+                    !other_lead.contains("Reassign:")
+                        && !other_lead.contains("Cancel:")
+                        && !other_lead.contains("cf4 ")
+                        && !other_lead.contains("`task_"),
+                    "{channel:?}: {other_lead}"
+                );
             }
         }
 
-        // Honest held-retry feedback on `BoardReply::Message` renders cleanly on CLI and MCP.
+        // A note to a blocked member is a note: no retry is said (`QM-02`).
         let say_call =
             BoardCall::Say { to: "w1".to_owned(), body: "Try again".to_owned(), task_id: Some("T-7".to_owned()) };
-        let taken = BoardReply::Message {
-            message: note(MessageKind::Note, "w1", Some("T-7")),
-            queued_while_working: false,
-            held_retry: Some(HeldRetry::Taken),
-        };
-        let not_taken = BoardReply::Message {
-            message: note(MessageKind::Note, "w1", Some("T-7")),
-            queued_while_working: false,
-            held_retry: Some(HeldRetry::NotTaken { why: "its stop is not confirmed yet".to_owned() }),
-        };
+        let sent =
+            BoardReply::Message { message: note(MessageKind::Note, "w1", Some("T-7")), queued_while_working: false };
         for channel in [Channel::Cli, Channel::Mcp] {
-            let taken_out = reply_at(channel, Some(MemberRole::Chief), &say_call, &taken, NOW);
-            assert_eq!(taken_out, "m-4 is sent to w1.\nRetry taken: one retry scheduled for @w1.\n");
-            let not_taken_out = reply_at(channel, Some(MemberRole::Chief), &say_call, &not_taken, NOW);
-            assert_eq!(not_taken_out, "m-4 is sent to w1.\nRetry not taken: its stop is not confirmed yet.\n");
-            assert!(!taken_out.contains("cf4") && !not_taken_out.contains("cf4"));
+            assert_eq!(reply_at(channel, Some(MemberRole::Chief), &say_call, &sent, NOW), "m-4 is sent to w1.\n");
         }
     }
 

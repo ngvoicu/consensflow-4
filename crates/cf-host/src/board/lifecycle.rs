@@ -62,7 +62,7 @@ pub(super) const STOP_NOT_CONFIRMED: &str = "its terminal did not confirm its st
 /// What a protected stop does with the board's receipt of the turn its terminal was in.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ReadAtStop {
-    /// A settled refusal, an exchange or a move: that turn's own receipt is finished.
+    /// A settled refusal, a move: that turn's own receipt is finished.
     Finish,
     /// A change at rest ends no turn: the receipt of the run's own early read, neither begun
     /// nor done (also once a later pointer went in unanswered), is kept for the next start to
@@ -73,7 +73,7 @@ enum ReadAtStop {
     KeepMarker,
 }
 
-/// Captured outgoing terminal state for an in-flight or unconfirmed `!swap` person Switch (`SW-01`).
+/// Captured outgoing terminal state for an in-flight or unconfirmed person Switch (`SW-01`).
 #[derive(Debug, Clone)]
 pub(super) struct PersonSwitch {
     pub(super) request: cf_ledger::Switch,
@@ -87,7 +87,7 @@ pub(super) struct PersonSwitch {
     pub(super) waiting: bool,
 }
 
-/// How an off-turn `!swap` person Switch retires its outgoing execution (`SW-01`).
+/// How an off-turn person Switch retires its outgoing execution (`SW-01`).
 pub(super) enum SwitchStop {
     /// Detached via `detach_protected_as`: await `end_protected_run` and settle `stop_guard_end`.
     Protected(cf_ledger::StopRun),
@@ -97,7 +97,7 @@ pub(super) enum SwitchStop {
     LeftoversOnly,
 }
 
-/// Work detached under `self.turn` for an immediate or at-rest `!swap` person Switch (`SW-01`).
+/// Work detached under `self.turn` for an immediate or at-rest person Switch (`SW-01`).
 pub(super) struct TakenPersonSwitch {
     pub(super) member_id: i64,
     pub(super) key: PaneKey,
@@ -117,7 +117,7 @@ impl TakenPersonSwitch {
     }
 }
 
-/// Result of attempting to take a `!swap` person Switch under `self.turn`.
+/// Result of attempting to take a person Switch under `self.turn`.
 pub(super) enum TakePersonSwitch {
     Taken(Box<TakenPersonSwitch>),
     Contended,
@@ -205,9 +205,7 @@ impl TerminalSlot {
         self.start_blocked().is_none()
             && !self.ends_unconfirmed
             && self.person_switch.as_ref().is_none_or(|ps| !ps.waiting)
-            && self.refused_through.is_none()
-            && !self.moving
-            && self.move_to_backup_at_rest.is_none()
+            && self.retry_attempt.is_none()
             && !self.start_as_new
             && !self.change_at_rest
             && self.failed_starts < START_TRIES
@@ -366,7 +364,13 @@ impl BoardRuntime {
 
     /// Only a live, authorized report can carry a refusal across EOF.
     pub(super) fn reporting_run(&self, key: PaneKey, pane_id: &str) -> Option<ReportedRun> {
-        let pane = self.panes.get(pane_id).filter(|p| p.snapshot().alive)?;
+        self.run_for_stop(key, pane_id).filter(|run| run.pane.snapshot().alive)
+    }
+
+    /// The original registered tree and its still-current grant. Even a process
+    /// that exited at startup must be accounted for before a later retry.
+    pub(super) fn run_for_stop(&self, key: PaneKey, pane_id: &str) -> Option<ReportedRun> {
+        let pane = self.panes.get(pane_id)?;
         let (token, generation) = self
             .slots()
             .get(&key)?
@@ -519,10 +523,6 @@ impl BoardRuntime {
             let _turn = self.turn.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
             self.stop_guard_end(key, &run.pane_id, run.run_gen, gone);
         }
-        if self.closing.load(std::sync::atomic::Ordering::SeqCst) {
-            let _turn = self.turn.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-            self.finish_closing_exchanges();
-        }
     }
 
     /// Keep the pinned handle until its own published whole-tree result has
@@ -617,48 +617,37 @@ impl BoardRuntime {
         })
     }
 
-    /// A held worker waits for explicit recovery even after its end is proven. So does a task
-    /// whose move is staged, its terminal being stopped or not confirmed stopped, and one whose
-    /// automatic move found its earlier terminals' leftovers not confirmed gone. A manual move
-    /// waiting for the turn of a terminal that runs holds nothing of that turn back; once the
-    /// terminal is at rest, or runs no more, the move comes before anything else is done there
-    /// ([`Self::after_turn_moves`]).
-    pub(super) fn task_awaits_recovery(&self, key: PaneKey) -> bool {
-        let ledger = self.board.ledger();
-        let now = self.uptime_ms();
-        key.task.is_some_and(|task| {
-            if self.slots().get(&key).is_some_and(|slot| slot.ends_unconfirmed) {
-                return true;
+    /// A stop on another task bars new assignments, but must not strand this member's
+    /// already assigned work. The pane's own stop and handoff guards still apply.
+    fn available_for_pane(&self, member: &Member, key: PaneKey) -> bool {
+        match self.board.availability(member) {
+            Ok(cf_proto::Availability::Available) => true,
+            Ok(cf_proto::Availability::Stopping { task: Some(other), to: None }) => {
+                key.task.is_some_and(|id| cf_proto::board::task_label(id) != other)
+                    && matches!(self.board.active_cooldown(member.id), Ok(None))
             }
-            let staged = match ledger.pending_handoff_get(task) {
-                Ok(None) => false,
-                Ok(Some(h)) => {
-                    !h.after_turn
-                        || self
-                            .slots()
-                            .get(&key)
-                            .and_then(|slot| slot.live.as_ref())
-                            .is_none_or(|live| live.is_at_rest(now))
-                }
-                Err(_) => true,
-            };
-            staged || !matches!(ledger.task_held(task), Ok(false))
-        })
+            _ => false,
+        }
     }
 
-    /// Only an explicit operation may retry a legacy handoff left behind
-    /// after a failed stop. A running wait and protected stages retain ownership.
-    pub(super) fn legacy_retry(&self, key: PaneKey) -> Option<i64> {
-        let task = key.task?;
+    /// Ordinary delivery never starts a blocked member or crosses a pending transfer.
+    pub(super) fn task_awaits_recovery(&self, key: PaneKey) -> bool {
         let ledger = self.board.ledger();
-        if self.slots().get(&key).is_some_and(|s| s.live.is_some())
-            || ledger.task_held(task).ok()?
-            || ledger.task(task).ok()??.assignee != Some(key.member)
-        {
-            return None;
+        let Ok(block) = ledger.member_block(key.member) else { return true };
+        if key.task.is_some_and(|task| !matches!(ledger.pending_handoff_get(task), Ok(None))) {
+            return true;
         }
-        let h = ledger.pending_handoff_get(task).ok()??;
-        (h.from_member == key.member && !h.after_turn && !h.blocked && h.protection_id.is_none()).then_some(h.stage_id)
+        let slots = self.slots();
+        let slot = slots.get(&key);
+        if slot.is_some_and(|slot| slot.ends_unconfirmed) {
+            return true;
+        }
+        // Only a terminal launched by this exact outstanding claim may receive its inbox.
+        block.is_some_and(|block| {
+            !slot.is_some_and(|slot| {
+                slot.live.is_some() && slot.retry_attempt.is_some() && slot.retry_attempt == block.attempt
+            })
+        })
     }
 
     /// Why the person's Start of a member is refused as it is now: it is of all its terminals,
@@ -731,57 +720,23 @@ impl BoardRuntime {
         if self.slots().get(&key).is_some_and(|slot| slot.person_switch.as_ref().is_some_and(|ps| ps.waiting)) {
             return Ok(Some(failure(STILL_ENDING.to_owned())));
         }
-        if member.standing()
-            && matches!(request, StartRequest::ProjectResume)
-            && matches!(
-                self.board.ledger().refusal(member.id, None)?.map(|f| f.coverage),
-                Some(cf_ledger::RefusalCoverage::Held(_))
-            )
-        {
-            self.mark_standing_refusal(member.id)?;
-            return Ok(Some("waiting for a new message or Start".into()));
+        if self.board.ledger().member_block(member.id)?.is_some() {
+            return Ok(Some(failure("member is blocked. Use Try again for the held work".into())));
         }
-        // Leftovers an automatic move or person Switch could not confirm gone: explicit
-        // `MemberStart` re-probes them off-turn in `dispatch` before calling here (`ARCH-03`,
-        // `SW-01`). Never poll OS process teardown or call `detach_pane` under `self.turn`.
         if self.slots().get(&key).is_some_and(|slot| slot.ends_unconfirmed) {
             let unconfirmed_msg = if key.task.is_some() { "task awaits recovery" } else { STOP_NOT_CONFIRMED };
             return Ok(Some(failure(unconfirmed_msg.to_owned())));
         }
-        if member.standing() {
-            if let Some(switch) = self.board.ledger().switch_of(member.id)? {
-                if switch.swap {
-                    return Ok(Some("waiting for its backup exchange".into()));
-                }
-                if self.slots().get(&key).is_none_or(|slot| slot.live.is_none()) {
-                    return Ok(Some("waiting for its pending switch".into()));
-                }
-            }
+        if member.standing()
+            && self.board.ledger().switch_of(member.id)?.is_some()
+            && self.slots().get(&key).is_none_or(|slot| slot.live.is_none())
+        {
+            return Ok(Some("waiting for its pending switch".into()));
         }
-        // A task held on this member, its hold's stop proven, starts again on the person's Start,
-        // once, as a fresh launch (`QM-06`). Anything else that awaits recovery is as it was.
-        let relaunch = (matches!(request, StartRequest::MemberStart) && self.task_awaits_recovery(key))
-            .then(|| self.held_restart(key, super::held_recovery::Relaunch::Start))
-            .flatten();
-        if relaunch.is_none() && self.task_awaits_recovery(key) {
-            let retry = matches!(request, StartRequest::MemberStart).then(|| self.legacy_retry(key)).flatten();
-            let held = || Some(failure("task awaits recovery".to_owned()));
-            let (Some(task), Some(stage)) = (key.task, retry) else { return Ok(held()) };
-            if !self.end_pane(key) {
-                return Ok(held());
-            }
-            let ledger = self.board.ledger();
-            if !ledger.atomic(|| -> Result<bool, cf_ledger::LedgerError> {
-                if self.legacy_retry(key) != Some(stage) {
-                    return Ok(false);
-                }
-                ledger.pending_handoff_clear(task)?;
-                Ok(ledger.pending_handoff_get(task)?.is_none())
-            })? {
-                return Ok(held());
-            }
+        if self.task_awaits_recovery(key) {
+            return Ok(Some(failure("task awaits recovery".to_owned())));
         }
-        let (has_pane, unread_start, retried, command_running) = {
+        let (has_pane, unread_start, command_running) = {
             let mut slots = self.slots();
             let slot = slots.entry(key).or_default();
             if let Some(why) = slot.start_blocked() {
@@ -810,14 +765,9 @@ impl BoardRuntime {
             (
                 slot.live.is_some(),
                 slot.live.as_ref().is_some_and(|live| !live.has_read),
-                slot.refused_through.is_some(),
                 slot.live.as_ref().is_some_and(LivePane::command_running),
             )
         };
-        if let Some(hold) = &relaunch {
-            // Its new round comes with the start that ends its hold, and nothing with one that fails.
-            return Ok(self.relaunch_held(member, key, pre_conv, hold)?.map(failure));
-        }
         // Only an accepted explicit `MemberStart` clears a standing command-door reminder
         // (`CID-08`, #4). `ProjectResume` and refused starts never clear it, and we keep the
         // durable row while a command is still running on the live pane so a host crash mid-command
@@ -827,10 +777,6 @@ impl BoardRuntime {
             if let Some(live) = self.slots().get_mut(&key).and_then(|slot| slot.live.as_mut()) {
                 live.telling.reminder_unresolved(false);
             }
-        }
-        if !has_pane && retried {
-            // Ended for its own retry, or waiting for one (`QM-06`): likewise.
-            return Ok(self.start_retried(member, key, pre_conv).map(failure));
         }
         // A terminal that is up, with nothing read in it yet of what waits there, is a start
         // still under way, one the board made by itself: the person's Start makes that round
@@ -861,20 +807,17 @@ impl BoardRuntime {
         self.end_member_panes(member_id, true)
     }
 
-    /// Whether a terminal was running, and whether everything is seen to be gone. Each terminal
-    /// says its own; a run a waiting manual move's stop took in this call leaves its say to that
-    /// stop ([`Self::bound_end_owed`]).
+    /// Whether a terminal was running, and whether every run ended.
     fn end_member_panes(&self, member_id: i64, closing_project: bool) -> (bool, bool) {
         let mut keys: Vec<PaneKey> = self.slots().keys().filter(|key| key.member == member_id).copied().collect();
         let had_pane = keys.iter().any(|key| self.slots().get(key).is_some_and(|slot| slot.live.is_some()));
         // Its own last, pane or no pane: what its earlier terminals left is ended there too.
         keys.retain(|key| *key != PaneKey::own(member_id));
         keys.push(PaneKey::own(member_id));
-        let mut gone = true;
+        let mut gone = self.stop_access_check(member_id);
         for key in keys {
             let live = self.slots().get_mut(&key).and_then(|slot| slot.live.take());
-            let owed = live.as_ref().is_some_and(|live| self.bound_end_owed(key, &live.pane_id));
-            let key_gone = self.end_removed_pane(key, live) || owed;
+            let key_gone = self.end_removed_pane(key, live);
             gone &= key_gone;
             if let Some(slot) = self.slots().get_mut(&key) {
                 slot.op_spent = true;
@@ -893,17 +836,13 @@ impl BoardRuntime {
                 }
                 slot.failed_starts = 0;
                 slot.start_error = None;
-                slot.move_to_backup_at_rest = None;
+                slot.retry_attempt = None;
                 // What was said of the terminal is over, unless it is said of the start on a
                 // new conversation that waits.
                 if !slot.start_as_new {
                     slot.note = None;
                 }
             }
-        }
-        let interrupted = self.slots().get(&PaneKey::own(member_id)).and_then(|s| s.exchange.clone());
-        if let Some(exchange) = interrupted {
-            warn_err("cancel_interrupted_exchange", self.cancel_proven_exchange(&exchange));
         }
         (had_pane, gone)
     }
@@ -967,9 +906,6 @@ impl BoardRuntime {
         // so any late CLI/MCP call during shutdown is rejected (`ARCH-02`).
         let now = self.board.now();
         if let Some(live) = &live {
-            // Let go by none of the ends that begin a waiting manual move's stop: that move can
-            // no longer be proven (`QM-05`).
-            self.bound_run_let_go(key);
             if let Some(slot) = self.slots().get_mut(&key) {
                 slot.reported_run.take_if(|r| r.pane.pane_id() == live.pane_id);
                 slot.pending_exit.take_if(|id| *id == live.pane_id);
@@ -1123,7 +1059,7 @@ impl BoardRuntime {
     }
 
     /// The end of `run`, which a protected stop took, by the operation that took it (`QM-05`):
-    /// every protected stop's waiter, a move's, an exchange's, a retry's or a change's, waits
+    /// every protected stop's waiter, a move's, a retry's or a change's, waits
     /// this way. Where nothing of that run is left here to wait for, its guard lifted
     /// and its pane let go by another look at the same end that came first, only that run's own
     /// proof says it is gone: recorded from its original tree's positive wait before its guard
@@ -1229,9 +1165,6 @@ impl BoardRuntime {
     /// with the board's turn held: an end that is awaited is confirmed under it.
     pub(super) fn end_leftovers(&self, pane: &PaneHandle) -> bool {
         let awaited = self.awaited_end(pane.pane_id());
-        // A run its own exit pinned for a manual move: this wait alone is that stop's, and so
-        // is its result, whichever it is.
-        let pinned = awaited.as_ref().and_then(|_| self.exit_pinned_stop(pane.pane_id()));
         let gone = if let Some(tree) = awaited.as_ref().and_then(|end| end.tree.as_deref()) {
             self.finish_tree(tree, true)
         } else {
@@ -1248,9 +1181,6 @@ impl BoardRuntime {
                 let _turn = self.turn.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
                 self.stop_guard_end(end.key, pane.pane_id(), end.run_gen, true);
             }
-        } else if let Some(stop) = pinned {
-            let _turn = self.turn.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-            self.exit_stop_unconfirmed(&stop);
         }
         gone
     }
@@ -1298,7 +1228,7 @@ impl BoardRuntime {
     }
 
     /// Under `self.turn`: returns a standing seat's `EndUnconfirmed` protected run when no
-    /// person-switch or backup-exchange wait is in flight, so public recovery calls can re-probe
+    /// person-switch wait is in flight, so public recovery calls can re-probe
     /// its `GuardedTree` off-turn via [`Self::end_protected_run`] (`BLKR-1`). Never holds
     /// `slots()` across SQLite (`ledger`).
     pub(super) fn standing_unconfirmed_protected_run(
@@ -1309,19 +1239,17 @@ impl BoardRuntime {
         if key.task.is_some() {
             return None;
         }
-        let pending_non_swap =
-            require_person_switch && self.board.ledger().switch_of(key.member).ok().flatten().is_some_and(|s| !s.swap);
+        let pending_switch =
+            require_person_switch && self.board.ledger().switch_of(key.member).ok().flatten().is_some();
         let run = {
             let slots = self.slots();
             let slot = slots.get(&key)?;
             let guard = slot.stop_guard.as_ref().filter(|g| g.state == StopState::EndUnconfirmed)?;
             slot.guarded_tree.as_ref()?;
-            if slot.person_switch.as_ref().is_some_and(|ps| ps.waiting)
-                || slot.exchange.as_ref().is_some_and(|x| x.waiting)
-            {
+            if slot.person_switch.as_ref().is_some_and(|ps| ps.waiting) {
                 return None;
             }
-            if require_person_switch && slot.person_switch.is_none() && !pending_non_swap {
+            if require_person_switch && slot.person_switch.is_none() && !pending_switch {
                 return None;
             }
             slot.protected_run
@@ -1344,10 +1272,7 @@ impl BoardRuntime {
             .filter_map(|(key, slot)| {
                 let guard = slot.stop_guard.as_ref().filter(|g| g.state == StopState::EndUnconfirmed)?;
                 slot.guarded_tree.as_ref()?;
-                if key.task.is_none()
-                    && (slot.person_switch.as_ref().is_some_and(|ps| ps.waiting)
-                        || slot.exchange.as_ref().is_some_and(|x| x.waiting))
-                {
+                if key.task.is_none() && slot.person_switch.as_ref().is_some_and(|ps| ps.waiting) {
                     return None;
                 }
                 let run = slot
@@ -1445,7 +1370,7 @@ impl BoardRuntime {
         }
     }
 
-    /// Under `self.turn`: prepares a `!swap` person Switch for off-turn retire-before-replace
+    /// Under `self.turn`: prepares a person Switch for off-turn retire-before-replace
     /// (`SW-01`). Captures cut-turn / unused-fresh state and registers synchronous transcript copy
     /// while the outgoing session is still intact, acquires the pane input gate (`try_lock`) when
     /// live, and detaches behind `StopGuard` (`detach_protected_as` with `ReadAtStop::KeepMarker`,
@@ -1468,9 +1393,6 @@ impl BoardRuntime {
             if let Some(slot) = slots.get(&key) {
                 if slot.person_switch.as_ref().is_some_and(|ps| ps.waiting) {
                     return Err(refused(format!("{}: {STILL_ENDING}", member.name)));
-                }
-                if slot.exchange.as_ref().is_some_and(|x| x.waiting) {
-                    return Err(refused("a backup exchange is already pending"));
                 }
             }
         }
@@ -1602,7 +1524,7 @@ impl BoardRuntime {
     }
 
     /// Off-turn teardown, synchronous outgoing transcript copy, and active specs lookup
-    /// for a detached `!swap` person Switch (`SW-01`/`SW-03`). Must NEVER be called with
+    /// for a detached person Switch (`SW-01`/`SW-03`). Must NEVER be called with
     /// `self.turn` or `slots()` held.
     pub(super) fn end_person_switch(&self, taken: &TakenPersonSwitch) -> PersonSwitchOutcome {
         let mut gone = match &taken.stop {
@@ -1680,7 +1602,6 @@ impl BoardRuntime {
         }
         self.switch_member_prepared(
             taken.member_id,
-            None,
             &taken.pre_conv,
             SwitchPrep {
                 already_ended: true,
@@ -1700,27 +1621,9 @@ impl BoardRuntime {
     /// terminal that ran, or one started unasked, is started at once, idle. Called with the
     /// board's turn held; `pre_conv` is whether the record of its conversation is on disk,
     /// looked at before the turn was taken.
-    pub(super) fn switch_member(
-        self: &Arc<Self>,
-        member_id: i64,
-        pre_conv: &ConvCheck,
-    ) -> Result<Option<cf_proto::SwitchStart>, BoardError> {
-        self.switch_member_with(member_id, None, pre_conv)
-    }
-
-    pub(super) fn switch_member_with(
-        self: &Arc<Self>,
-        member_id: i64,
-        failed_cooldown_until_ms: Option<EpochMs>,
-        pre_conv: &ConvCheck,
-    ) -> Result<Option<cf_proto::SwitchStart>, BoardError> {
-        self.switch_member_prepared(member_id, failed_cooldown_until_ms, pre_conv, SwitchPrep::default())
-    }
-
     pub(super) fn switch_member_prepared(
         self: &Arc<Self>,
         member_id: i64,
-        failed_cooldown_until_ms: Option<EpochMs>,
         pre_conv: &ConvCheck,
         prep: SwitchPrep<'_>,
     ) -> Result<Option<cf_proto::SwitchStart>, BoardError> {
@@ -1736,25 +1639,8 @@ impl BoardRuntime {
         if let Some(why) = self.start_blocked(key) {
             return Err(refused(format!("{}: {why}", member.name)));
         }
-        let pending = self.slots().get(&key).and_then(|s| s.exchange.clone()).filter(|_| switch.swap);
-        let person_pending = self
-            .slots()
-            .get(&key)
-            .and_then(|s| s.person_switch.clone())
-            .filter(|ps| !switch.swap && ps.request == switch);
-        let live_backup = if switch.swap {
-            match self.validate_exchange(&member, &switch, pending.as_ref()) {
-                Ok(backup) => Some(backup),
-                Err(why) => {
-                    if let Some(x) = &pending {
-                        self.cancel_proven_exchange(x)?;
-                    }
-                    return Err(why);
-                }
-            }
-        } else {
-            None
-        };
+        let person_pending =
+            self.slots().get(&key).and_then(|s| s.person_switch.clone()).filter(|ps| ps.request == switch);
         let was = self.runs_on(&member);
         let live_cut_now = self.slots().get(&key).and_then(|slot| slot.live.as_ref()).map(|live| {
             let cut = live.telling.in_turn() || live.early_read.is_some();
@@ -1771,9 +1657,7 @@ impl BoardRuntime {
         });
         let live_still_attached = live_cut_now.is_some();
         let had_terminal = live_still_attached || person_pending.as_ref().is_some_and(|ps| ps.had_terminal);
-        let live_cut = live_cut_now
-            .or_else(|| person_pending.as_ref().and_then(|ps| ps.live_cut))
-            .or_else(|| pending.as_ref()?.cut.map(|(began, read)| (true, began, read, false)));
+        let live_cut = live_cut_now.or_else(|| person_pending.as_ref().and_then(|ps| ps.live_cut));
         let unused_fresh_live = live_cut.is_some_and(|(_, _, _, unused_fresh)| unused_fresh);
         let (cut, cut_began_ms, read_in_cut_turn, cut_by) = match live_cut {
             Some((cut, began, read, _)) => (cut, began, read, text::CutBy::Switch),
@@ -1782,62 +1666,14 @@ impl BoardRuntime {
                 None => (false, None, None, text::CutBy::Host),
             },
         };
-        if live_still_attached && !prep.already_ended {
-            self.end_pane(key);
+        if live_still_attached && !prep.already_ended && !self.end_pane(key) {
+            return Err(refused(STOP_NOT_CONFIRMED));
         }
-        let swap_by = self.slots().get(&key).and_then(|slot| slot.swap_by).unwrap_or(Party::Person);
-        let failed_cooldown_until_ms = failed_cooldown_until_ms.or_else(|| pending.as_ref()?.cooldown);
-        let cause = if live_backup.is_some() {
-            match switch.why.as_deref() {
-                Some(_)
-                    if ledger
-                        .refusal(member_id, None)?
-                        .is_some_and(|f| f.coverage == cf_ledger::RefusalCoverage::Blocked) =>
-                {
-                    cf_engine::SwitchCause::ToBackup { by: Party::Board }
-                }
-                Some(why) => {
-                    let now = self.wall_now();
-                    let cooldown_until_ms =
-                        failed_cooldown_until_ms.unwrap_or_else(|| now.saturating_add_ms(DEFAULT_QUOTA_COOLDOWN_MS));
-                    cf_engine::SwitchCause::Failed {
-                        cause: OwnedCause::from_stored_switch_why(why.to_owned()),
-                        cooldown_until_ms: cooldown_until_ms.as_u64(),
-                    }
-                }
-                None => cf_engine::SwitchCause::ToBackup { by: swap_by },
-            }
-        } else {
-            cf_engine::SwitchCause::Person
-        };
-        let (to_harness, to_model, to_effort, to_model_name, to_args, to_words) = match &live_backup {
-            Some(backup) => {
-                let b_runs = self.runs_on(backup);
-                (
-                    backup.harness.as_str(),
-                    backup.model.as_deref(),
-                    backup.effort.as_deref(),
-                    backup.model_name.as_deref(),
-                    backup.args.as_slice(),
-                    b_runs.words(&backup.harness),
-                )
-            }
-            None => {
-                let next = RunsOn {
-                    model: switch.model.clone(),
-                    model_name: switch.model_name.clone(),
-                    effort: switch.effort.clone(),
-                    args: Vec::new(),
-                };
-                (
-                    switch.harness.as_str(),
-                    switch.model.as_deref(),
-                    switch.effort.as_deref(),
-                    switch.model_name.as_deref(),
-                    was.args.as_slice(),
-                    next.words(&switch.harness),
-                )
-            }
+        let next = RunsOn {
+            model: switch.model.clone(),
+            model_name: switch.model_name.clone(),
+            effort: switch.effort.clone(),
+            args: Vec::new(),
         };
         // The conversation the Switch ends: what was said in it to the last is copied after.
         let mut ended = ledger.conversation_of(member_id, None)?;
@@ -1858,22 +1694,20 @@ impl BoardRuntime {
             member_id,
             &cf_engine::Switching {
                 to: cf_engine::Runs {
-                    harness: to_harness,
-                    model: to_model,
-                    effort: to_effort,
-                    model_name: to_model_name,
-                    args: to_args,
+                    harness: &switch.harness,
+                    model: switch.model.as_deref(),
+                    effort: switch.effort.as_deref(),
+                    model_name: switch.model_name.as_deref(),
+                    args: &was.args,
                 },
                 from_words: &was.words(&member.harness),
-                to_words: &to_words,
+                to_words: &next.words(&switch.harness),
                 from_model: was.model_name.as_deref().or(was.model.as_deref()),
                 from_effort: was.effort.as_deref(),
                 cut,
                 cut_began_ms: cut_began_ms.map(EpochMs::as_u64),
                 cut_by,
                 read_in_cut_turn,
-                cause: &cause,
-                exchange_with: live_backup.as_ref().map(|b| b.id),
                 skip_history: switch.skip_history,
                 active_specs: prep.active_specs,
                 had_outgoing_session,
@@ -1895,11 +1729,9 @@ impl BoardRuntime {
             slot.failed_starts = 0;
             slot.start_error = None;
             slot.ends_unconfirmed = false;
-            slot.swap_by = None;
-            slot.exchange = None;
             slot.person_switch = None;
-            slot.refused_through = None;
-            if !switch.swap && (slot.link_incident.is_some() || slot.parked_incident.is_some()) {
+            slot.retry_attempt = None;
+            if slot.link_incident.is_some() || slot.parked_incident.is_some() {
                 // Only a committed Switch changes which incident applies. A plain
                 // Inbox read cannot acknowledge an earlier checked connection.
                 let incident = slot.link_incident.take().or(slot.parked_incident.take());
@@ -1921,7 +1753,6 @@ impl BoardRuntime {
             }
             slot.note = None;
             slot.change_at_rest = false;
-            slot.moving = false;
             slot.told_unread = false;
             slot.attention_until_ms = None;
         }
@@ -1935,6 +1766,8 @@ impl BoardRuntime {
             cf_proto::SwitchStart::NotStarted { why: "member is stopped".to_owned() }
         } else if paused {
             cf_proto::SwitchStart::NotStarted { why: "project is paused".to_owned() }
+        } else if ledger.member_block(switched.id)?.is_some() {
+            cf_proto::SwitchStart::NotStarted { why: "member is blocked. Use Try again to resume".to_owned() }
         } else if !self.has_place_for(&switched, key) {
             cf_proto::SwitchStart::NotStarted { why: "member has no terminal slot".to_owned() }
         } else if wants_immediate_start {
@@ -1955,10 +1788,6 @@ impl BoardRuntime {
         };
         self.wake.notify_one();
         self.announce(member_id);
-        if let Some(backup) = &live_backup {
-            self.error_streaks.clear(member_id);
-            self.announce(backup.id);
-        }
         Ok(Some(start))
     }
 
@@ -1980,64 +1809,7 @@ impl BoardRuntime {
         let Ok(Some(request)) = ledger.switch_of(member_id) else {
             return;
         };
-        if request.swap {
-            let Ok(Some(member)) = ledger.member(member_id) else { return };
-            if member.stopped
-                || member.left
-                || self.is_paused(member.project_id)
-                || self.closing.load(std::sync::atomic::Ordering::SeqCst)
-            {
-                return;
-            }
-            let live = self.slots().get(&key).and_then(|s| s.live.as_ref()).map(|l| l.pane_id.clone());
-            if let Some(pane) = live {
-                // An old request cannot end a successor.
-                if self.slots().get(&key).is_some_and(|s| s.exchange.is_some()) {
-                    return;
-                }
-                let Ok(Some(backup)) = ledger.backup_of(member_id) else { return };
-                if backup.left || backup.stopped {
-                    return;
-                }
-                let gate = self.input_owner.gate(&pane);
-                let Ok(held) = gate.try_lock() else {
-                    self.turn_contended.store(true, std::sync::atomic::Ordering::Release);
-                    return;
-                };
-                if let Ok(run) = self.take_exchange(&member, backup, request, &pane, AutoExchange::default()) {
-                    drop(held);
-                    drop(_turn);
-                    self.wait_exchange(&run);
-                }
-            } else {
-                let copy = (!request.skip_history).then(|| self.active_copy(key)).flatten();
-                let specs_for = (!request.skip_history).then_some(member.id);
-                drop(_turn);
-                let mut synced_copy = false;
-                if let Some(copy) = copy {
-                    self.copy_said(&[copy]);
-                    synced_copy = true;
-                }
-                let active_specs = specs_for.and_then(|id| self.active_specs_for_handover(id));
-                let _turn = self.turn.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-                if self.slot_rest_blocker(key, self.uptime_ms()).is_none()
-                    && self.slots().get(&key).is_none_or(|s| s.live.is_none())
-                {
-                    warn_err(
-                        "deferred_exchange",
-                        self.switch_member_prepared(
-                            member_id,
-                            None,
-                            &pre_conv,
-                            SwitchPrep { already_ended: true, synced_copy, active_specs: active_specs.as_deref() },
-                        ),
-                    );
-                }
-            }
-            return;
-        }
-
-        // Non-swap person Switch: route through the unified off-turn retire-before-replace flow
+        // Retire the original run off-turn before applying the switch.
         // (`SW-01`). Never clear the pending `switches` row on unconfirmed stop or `start_blocked`.
         let Ok(Some(member)) = ledger.member(member_id) else {
             warn_err("switch_clear_missing_member", ledger.switch_clear(member_id));
@@ -2188,13 +1960,8 @@ impl BoardRuntime {
                 self.announce(member_id);
                 return;
             }
-            // What else owns this terminal goes first: its lost board link's own recovery, the
-            // Lead's exchange with its backup.
-            if slot.exchange.is_some()
-                || slot.link_stop_since.is_some()
-                || slot.link_restart.is_some()
-                || slot.link_start_owed
-            {
+            // A lost board link's recovery comes first.
+            if slot.link_stop_since.is_some() || slot.link_restart.is_some() || slot.link_start_owed {
                 return;
             }
             live.pane_id.clone()
@@ -2262,7 +2029,7 @@ impl BoardRuntime {
     /// why: no pass, message, Start or reopen starts it meanwhile. With it, everything is looked
     /// at again, and the change is done with either way: it starts the seat once, with a new
     /// grant, on the conversation it was taken on, only where nothing came first (a pause, the
-    /// person's Stop, the host closing, a Switch, an exchange or another start).
+    /// person's Stop, the host closing, a Switch, another start).
     fn complete_change(self: &Arc<Self>, key: PaneKey, pre_conv: ConvCheck) {
         let Some(change) = self.slots().get(&key).and_then(|slot| slot.changing.clone()).filter(|c| !c.waiting) else {
             return;
@@ -2294,7 +2061,6 @@ impl BoardRuntime {
             }
             slot.live.is_none()
                 && !slot.op_spent
-                && slot.exchange.is_none()
                 && slot.link_stop_since.is_none()
                 && slot.link_restart.is_none()
                 && !slot.link_start_owed
@@ -2382,13 +2148,12 @@ impl BoardRuntime {
             if self.closing.load(std::sync::atomic::Ordering::SeqCst)
                 || self.start_blocked(key).is_some()
                 || self.task_awaits_recovery(key)
-                || (key.task.is_none()
-                    && (!self.fresh_for_seat(key) || !matches!(self.board.ledger().switch_of(key.member), Ok(None))))
+                || (key.task.is_none() && !matches!(self.board.ledger().switch_of(key.member), Ok(None)))
             {
                 return None;
             }
             let member = self.board.ledger().member(key.member).ok().flatten()?;
-            (!member.stopped
+            (self.available_for_pane(&member, key)
                 && self.has_place_for(&member, key)
                 && !self.is_paused(member.project_id)
                 && (recovery.is_none() || self.may_recover(&member, key)))
@@ -2477,26 +2242,19 @@ impl BoardRuntime {
         }
     }
 
-    /// Whether a member has work to be started for: a standing seat (Chief, Lead, Counsel — never
-    /// a Lead's backup row) always, or a taking member while it holds a task.
+    /// Whether a member has work to be started for: a standing seat always, or a taking member while it holds a task.
     pub(super) fn has_place(&self, member: &Member) -> bool {
         if member.standing() {
             return true;
-        }
-        if member.role.outlives_tasks() {
-            return false;
         }
         self.board.ledger().open_task_of(member.id).is_ok_and(|task| task.is_some())
     }
 
     /// Whether this terminal of a member's has work to be started for: a standing seat's own
-    /// terminal always; a Lead backup never; a task's terminal while its member holds the task.
+    /// terminal always, a task's terminal while its member holds the task.
     pub(super) fn has_place_for(&self, member: &Member, key: PaneKey) -> bool {
         if member.standing() {
             return key.task.is_none();
-        }
-        if member.role.outlives_tasks() {
-            return false;
         }
         key.task.is_some_and(|task| {
             self.board.ledger().open_tasks_of(member.id).is_ok_and(|open| open.iter().any(|held| held.id == task))
@@ -2599,7 +2357,7 @@ impl BoardRuntime {
     }
 
     /// [`Self::start_pane_with`]; with `held`, the start of a held task's explicit relaunch
-    /// ([`Self::relaunch_held`]), let past that task's hold only while it is still the one read
+    /// ([`Self::held_start_allowed`]), let past that task's hold only while it is still the one read
     /// for it (`QM-06`). Every other check is the same.
     pub(super) fn start_pane_as(
         self: &Arc<Self>,
@@ -2607,14 +2365,16 @@ impl BoardRuntime {
         key: PaneKey,
         pre_seen: Option<SeenTo>,
         pre_conv: ConvCheck,
-        held: Option<&super::held_recovery::HeldRestart>,
+        held: Option<&cf_ledger::RetryAttempt>,
     ) {
         let awaits = match held {
             Some(hold) => !self.held_start_allowed(key, hold),
-            None => self.task_awaits_recovery(key),
+            None => self.task_awaits_recovery(key) || !self.available_for_pane(member, key),
         };
         if self.start_blocked(key).is_some()
             || awaits
+            || self.is_closing()
+            || self.is_paused(member.project_id)
             || self.is_archived(member.project_id)
             || (key.task.is_none() && !matches!(self.board.ledger().switch_of(key.member), Ok(None)))
             || self.slots().get(&key).is_some_and(|slot| {
@@ -2627,7 +2387,7 @@ impl BoardRuntime {
         }
         // A Chief or a lead taking its conversation up keeps the model the person picked in its
         // terminal (the harness's own /model), as ConsensFlow 3 does.
-        let own = self.own_model_at_reopen(member);
+        let own = held.is_none().then(|| self.own_model_at_reopen(member)).flatten();
         let member = own.as_ref().unwrap_or(member);
         if self.slots().get(&key).is_some_and(|slot| slot.failed_starts >= START_TRIES) {
             return;
@@ -2682,7 +2442,9 @@ impl BoardRuntime {
                     "member terminal started"
                 );
                 let old = slot.ended_pane.take();
-                slot.refused_through = None;
+                slot.rate_limited = false;
+                slot.dismissed = None;
+                slot.retry_attempt = held.copied();
                 slot.start_as_new = false;
                 slot.start_error = None;
                 slot.told_unread = false;
@@ -2781,14 +2543,6 @@ impl BoardRuntime {
                 }
                 // Counted like a harness that ended at start: not tried over and over.
                 slot.failed_starts += 1;
-                // Given up on: its member cannot run the task, which goes to its backup.
-                // `start_pane` is always invoked with `self.turn` held, so use `_under_turn`.
-                if slot.failed_starts >= START_TRIES {
-                    slot.moving = key.task.is_some() || (member.standing() && member.role == MemberRole::Lead);
-                    drop(slots);
-                    let reason = format!("terminal failed to start: {why}");
-                    self.moved_to_backup_under_turn(key, &Cause::TerminalFailure { why: &reason });
-                }
             }
         }
     }
@@ -2908,9 +2662,20 @@ impl BoardRuntime {
         };
         let ledger = self.board.ledger();
         let keys: Vec<PaneKey> = match call {
-            BoardCall::ProjectRetryQuota if matches!(caller, Caller::Person) => {
-                self.project_quota_retries(&proj).unwrap_or_default().into_iter().map(|(_, key)| key).collect()
-            }
+            BoardCall::ProjectRetryQuota if matches!(caller, Caller::Person) => ledger
+                .member_blocks_in_project(proj.id)
+                .unwrap_or_default()
+                .iter()
+                .filter_map(|block| self.retry_candidate(block).ok().flatten())
+                .collect(),
+            BoardCall::MemberRetry { name, .. } if matches!(caller, Caller::Person) => ledger
+                .member_by_name(proj.id, name)
+                .ok()
+                .flatten()
+                .and_then(|member| ledger.member_block(member.id).ok().flatten())
+                .and_then(|block| self.retry_candidate(&block).ok().flatten())
+                .into_iter()
+                .collect(),
             BoardCall::ProjectResume => ledger
                 .members(proj.id)
                 .unwrap_or_default()
@@ -3938,7 +3703,6 @@ mod tests {
                             pass: &format!("pass-{name}"),
                             tier,
                             roles: if tier.is_some() { std::slice::from_ref(&role) } else { &[] },
-                            backup_of: None,
                         },
                         10_000,
                     )
@@ -4286,7 +4050,6 @@ mod tests {
                     pass: "legacy-chief-pass",
                     tier: None,
                     roles: &[],
-                    backup_of: None,
                 },
                 1000,
             )

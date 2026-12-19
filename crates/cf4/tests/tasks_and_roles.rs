@@ -1,4 +1,4 @@
-//! Integration suite: task/feature lifecycle, leads, roles/tiers/slots, failover, and project metadata.
+//! Integration suite: task/feature lifecycle, leads, roles/tiers/slots, recovery, and project metadata.
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
@@ -210,7 +210,6 @@ fn a_project_is_started_with_its_staff_and_its_chief_at_once_or_not_at_all() {
     std::fs::write(&steps, "cf4 inbox > /dev/null\n").unwrap();
     let member = |name: &str, role: cf_proto::MemberRole, harness: &str| cf_proto::board::MemberSpec {
         tier: None,
-        backup_of: None,
         name: name.to_owned(),
         role,
         harness: harness.to_owned(),
@@ -551,7 +550,7 @@ fn a_member_changed_while_its_terminal_runs_says_what_that_terminal_was_started_
     assert_eq!(again.started_on, None);
 }
 
-const LEAD_OPENS_AND_GIVES: &str = "cf4 inbox > /dev/null && cf4 task new 'Write hi' --brief 'Write the single word hi into hello.txt.' --to w1 > /dev/null";
+const LEAD_OPENS_AND_GIVES: &str = "cf4 inbox > /dev/null && cf4 task new 'Write hi' --brief 'Write the single word hi into hello.txt.' --tier standard > /dev/null";
 
 const LEAD_CHECKS_AND_FINISHES: &str = "cf4 inbox > /dev/null && grep -qx hi hello.txt && cf4 task accept T-2 > /dev/null && cf4 task finish 'hello.txt holds hi: w1 wrote it, and I read it myself' > /dev/null";
 
@@ -577,7 +576,7 @@ fn a_lead_finishes_a_and_starts_b_while_the_chief_is_away_and_the_chief_sends_a_
         &[
             LEAD_OPENS_AND_GIVES,
             LEAD_CHECKS_AND_FINISHES,
-            "cf4 inbox > /dev/null && cf4 task new 'Write bye' --brief 'Write the single word bye into bye.txt.' --to w2 > /dev/null",
+            "cf4 inbox > /dev/null && cf4 task new 'Write bye' --brief 'Write the single word bye into bye.txt.' --tier complex > /dev/null",
             &format!("cf4 inbox > {lead_read} && echo hi > hello.txt && cf4 task finish T-1 'hello.txt holds hi again; I read it' > /dev/null"),
             "cf4 inbox > /dev/null && grep -qx bye bye.txt && cf4 task accept T-4 > /dev/null && cf4 task finish 'bye.txt holds bye; I read it' > /dev/null",
         ],
@@ -602,12 +601,12 @@ fn a_lead_finishes_a_and_starts_b_while_the_chief_is_away_and_the_chief_sends_a_
         "Say hi",
         "--brief",
         "A file hello.txt holding the single word hi.",
-        "--to",
-        "lead1",
+        "--role",
+        "lead",
     ]);
     scene.wait_task("T-2", TaskState::Working);
     // Queue B (T-3) behind A while Chief is still online, then pause Chief and let w1 finish.
-    scene.cf4_as_chief(&["task", "new", "Say bye", "--brief", "bye.txt holding bye", "--to", "lead1"]);
+    scene.cf4_as_chief(&["task", "new", "Say bye", "--brief", "bye.txt holding bye", "--role", "lead"]);
     scene.cf4(&["team", "stop", "chief"]);
     std::fs::write(&go_a, "").unwrap();
     scene.wait_task("T-1", TaskState::Finished);
@@ -683,13 +682,13 @@ fn a_feature_given_to_a_lead_is_finished_by_it_checked_by_the_chief_and_comes_ba
         "lead",
         &[
             "cf4 inbox > /dev/null && echo hi > hello.txt && cf4 task finish 'hello.txt holds hi; I wrote and read it myself' > /dev/null",
-            "cf4 inbox > /dev/null && cf4 task new 'Part' --to w1 > /dev/null",
+            "cf4 inbox > /dev/null && cf4 task new 'Part' --tier standard > /dev/null",
             "cf4 inbox > /dev/null",
         ],
     );
     scene.member("w1", "worker", &["cf4 inbox > /dev/null"]);
     // Given by the Chief: the lead holds it, and its result goes to the Chief.
-    let given = scene.cf4_as_chief(&["task", "new", "Say hi", "--brief", "hello.txt holding hi", "--to", "lead1"]);
+    let given = scene.cf4_as_chief(&["task", "new", "Say hi", "--brief", "hello.txt holding hi", "--role", "lead"]);
     assert!(given.starts_with("T-1  queued  lead1  Say hi"), "{given}");
     scene.wait_task("T-1", TaskState::Checked);
     assert!(
@@ -699,7 +698,7 @@ fn a_feature_given_to_a_lead_is_finished_by_it_checked_by_the_chief_and_comes_ba
     );
     // An accept is not a check: refused, with how to record one.
     assert!(scene.out("accept.txt").contains("a feature is checked, not accepted"), "{}", scene.out("accept.txt"));
-    scene.cf4_as_chief(&["task", "new", "Next", "--brief", "another feature", "--to", "lead1"]);
+    scene.cf4_as_chief(&["task", "new", "Next", "--brief", "another feature", "--role", "lead"]);
     scene.wait_task("T-2", TaskState::Working);
     // Its task read by w1 before anything is sent back, so that what is seen after is what
     // the send-back left.
@@ -731,7 +730,6 @@ fn a_project_starts_with_mandatory_chief_and_on_demand_lead() {
     std::fs::write(&worker_steps, "cf4 inbox > /dev/null\n").unwrap();
     let spec = |name: &str, role, steps: &Path| cf_proto::board::MemberSpec {
         tier: None,
-        backup_of: None,
         name: name.to_owned(),
         role,
         harness: "scripted".to_owned(),
@@ -1162,7 +1160,7 @@ fn work_given_by_role_and_tier_goes_to_a_member_of_them_or_waits_in_their_line_w
 }
 
 #[test]
-fn a_slot_holds_one_team_member_and_a_task_for_an_empty_slot_waits_for_the_member_added_there() {
+fn a_slot_holds_five_independent_members_and_an_empty_slot_waits_for_a_hire() {
     let scene = Scene::new(Door::TypedLine);
     scene.member_tiered(
         "w1",
@@ -1216,94 +1214,50 @@ fn a_slot_holds_one_team_member_and_a_task_for_an_empty_slot_waits_for_the_membe
         scene.board().tasks.iter().find(|t| t.id == "T-3").and_then(|t| t.assignee.clone()).as_deref(),
         Some("t1")
     );
-    // A backup: a member of its own, one a member, never given a task by name.
-    let backup = scene.cf4(&["team", "backup", "w1", "--harness", "scripted"]);
-    assert!(
-        backup.contains("w1-backup (scripted) is w1's backup: it takes w1's tasks only when w1 cannot run them."),
-        "{backup}"
-    );
-    assert!(
-        scene.cf4(&["board"]).contains("  w1-backup  backup of w1 (standard worker)  scripted"),
-        "{}",
-        scene.cf4(&["board"])
-    );
-    assert!(scene
-        .cf4_fails(&["team", "backup", "w1", "--harness", "scripted"])
-        .contains("w1 has a backup, @w1-backup"));
-    assert!(scene
-        .cf4_fails(&["task", "new", "X", "--brief", "x", "--to", "w1-backup"])
-        .contains("w1-backup is a backup"));
-    // Taken off the team once what it holds is accepted, its backup with it; its slot is free.
+    // Removing one member frees exactly its own spot.
     scene.wait_task("T-1", TaskState::Done);
     assert!(scene.cf4_fails(&["team", "remove", "w1"]).contains("w1 holds T-1 still"));
     scene.accept("T-1");
-    assert_eq!(scene.cf4(&["team", "remove", "w1"]), "w1 is taken off the team, and its backup w1-backup with it.\n");
+    assert_eq!(scene.cf4(&["team", "remove", "w1"]), "w1 is taken off the team.\n");
     let names: Vec<String> = scene.board().members.iter().map(|m| m.name.clone()).collect();
     assert!(!names.iter().any(|name| name.starts_with("w1")), "{names:?}");
     scene.member_tiered("w6", "worker", "standard", &[]);
 }
 
-/// A worker whose harness ends as it starts, each time, cannot run its task: the task is
-/// moved to its backup, starts over there and finishes there, and the person, who gave it,
-/// is told once.
 #[test]
-fn a_task_whose_member_cannot_start_starts_over_with_its_backup_and_its_giver_is_told_once() {
+fn exhausted_start_keeps_the_assignment_until_the_person_reassigns_it() {
     let scene = Scene::new(Door::TypedLine);
     scene.member_tiered("w1", "worker", "standard", &["#dies"]);
-    let steps = scene.root.join("w1-backup.steps");
-    std::fs::write(
-        &steps,
-        format!("cf4 inbox > {} && cf4 task finish 'built by the backup' > /dev/null\n", scene.o("backup-read.txt")),
-    )
-    .unwrap();
-    scene.cf4(&["team", "backup", "w1", "--harness", "scripted", "--", &steps.to_string_lossy()]);
-    scene.cf4(&["task", "new", "Build", "--brief", "Build it.", "--tier", "standard", "--role", "worker"]);
+    scene.member_tiered("w2", "worker", "standard", &["cf4 inbox > /dev/null && cf4 task finish built"]);
+    scene.cf4(&["task", "new", "Build", "--brief", "Build it.", "--tier", "standard"]);
+    wait(20, "the Chief to be told of failed delivery", || {
+        messages_to_chief(&scene).iter().any(|m| m.body.contains("T-1 has not reached worker w1"))
+    });
+    assert_eq!(scene.task("T-1").assignee.as_deref(), Some("w1"));
+    assert_eq!(std::fs::read_to_string(scene.root.join("w1.steps.starts")).unwrap().lines().count(), 2);
+    assert!(!member_shown(&scene, "w2").running);
+    scene.cf4(&["task", "assign", "T-1", "w2"]);
     scene.wait_task("T-1", TaskState::Done);
-    assert_eq!(
-        scene.board().tasks.iter().find(|t| t.id == "T-1").and_then(|t| t.assignee.clone()).as_deref(),
-        Some("w1-backup")
-    );
-    assert!(scene.out("backup-read.txt").contains("T-1: Build"), "{}", scene.out("backup-read.txt"));
-    assert_eq!(
-        std::fs::read_to_string(scene.root.join("w1.steps.starts")).unwrap().lines().count(),
-        2,
-        "w1 was tried twice"
-    );
-    let to_chief: String = messages_to_chief(&scene).into_iter().map(|m| m.body).collect::<Vec<_>>().join("\n");
-    assert!(to_chief.contains("T-1 is moved to @w1-backup, @w1's backup. It finishes there."), "{to_chief}");
-    assert!(!to_chief.contains("harness exited"), "no harness diagnostic to Chief: {to_chief}");
-    assert!(!to_chief.contains("has not reached"), "told once: {to_chief}");
-    assert!(member_shown(&scene, "w1").held.is_none(), "w1 holds nothing now");
+    assert_eq!(scene.task("T-1").assignee.as_deref(), Some("w2"));
 }
 
-/// The owner, 2026-12-03: "if I answer a task question and the primary reads it before failing,
-/// the backup loses that decision. Please carry the task's questions and answers into the
-/// handoff whether the primary read them or not. Use that case to test quota failover." w1 asks
-/// A worker asks a question, the Chief answers, and w1 reads the answer; then its provider refuses
-/// its next turn for its usage limit (not a rate limit, which stays with w1), as its harness's
-/// record says. The task goes to its backup, on another harness, with the question and answer, and
-/// finishes there; w1 is not reminded into a refused turn. The Chief receives the sanitized move
-/// notice and the result once (never the provider's words); the person is not told of the move.
-#[test]
-fn a_worker_out_of_quota_after_reading_your_answer_hands_the_task_and_the_answer_to_its_backup() {
+fn answer_survives_reassignment(read_first: bool) {
     let scene = Scene::new_chief(Door::TypedLine, &["sleep 600"]);
     let refused = "printf 'refused\\t%s\\tYou have hit your usage limit\\n' \"$(perl -MTime::HiRes=time -e 'printf \"%d\", time*1000')\" >> \"$STANDIN_RECORD\"";
+    let turn =
+        if read_first { format!("cf4 inbox > {} && {refused}", scene.o("w1-read.txt")) } else { refused.to_owned() };
     scene.member_tiered(
         "w1",
         "worker",
         "standard",
-        &[
-            "cf4 inbox > /dev/null && cf4 ask 'Which word?' > /dev/null",
-            &format!("cf4 inbox > {} && {refused}", scene.o("w1-read.txt")),
-        ],
+        &["cf4 inbox > /dev/null && cf4 ask 'Which word?' > /dev/null", &turn],
     );
-    let steps = scene.root.join("w1-backup.steps");
-    std::fs::write(
-        &steps,
-        format!("cf4 inbox > {} && cf4 task finish 'wrote hi' > /dev/null\n", scene.o("backup-read.txt")),
-    )
-    .unwrap();
-    scene.cf4(&["team", "backup", "w1", "--harness", "other", "--", &steps.to_string_lossy()]);
+    scene.member_tiered(
+        "w2",
+        "worker",
+        "standard",
+        &[&format!("cf4 inbox > {} && cf4 task finish 'wrote hi' > /dev/null", scene.o("peer-read.txt"))],
+    );
     scene.cf4(&["task", "new", "Write hello.txt", "--brief", "One word.", "--tier", "standard", "--role", "worker"]);
     let mut asked = String::new();
     wait(30, "w1's question to Chief", || {
@@ -1316,84 +1270,39 @@ fn a_worker_out_of_quota_after_reading_your_answer_hands_the_task_and_the_answer
     });
     let (ok, _, err) = scene.cf4_as_raw("chief", &["answer", &asked, "hi"]);
     assert!(ok, "{err}");
-    scene.wait_task("T-1", TaskState::Done);
-    assert!(scene.out("w1-read.txt").contains("hi"), "w1 read the answer: {}", scene.out("w1-read.txt"));
-    assert_eq!(
-        scene.board().tasks.iter().find(|t| t.id == "T-1").and_then(|t| t.assignee.clone()).as_deref(),
-        Some("w1-backup")
-    );
-    let given = scene.out("backup-read.txt");
-    assert!(given.contains(&format!("@w1 asked {asked}: \"Which word?\"; it was answered: hi")), "{given}");
-    let to_chief = messages_to_chief(&scene);
-    let results: Vec<_> = to_chief.iter().filter(|m| m.kind == cf_proto::MessageKind::Result).collect();
-    assert_eq!(results.len(), 1, "its result, once: {to_chief:?}");
-    assert!(results[0].body.contains("wrote hi"), "{to_chief:?}");
-    let all_bodies: String = to_chief.iter().map(|m| m.body.as_str()).collect::<Vec<_>>().join("\n");
-    assert!(all_bodies.contains("T-1 is moved to @w1-backup"), "sanitized move notice to Chief: {all_bodies}");
-    assert!(!all_bodies.contains("hit your usage limit"), "not the provider's words: {all_bodies}");
-    assert!(!scene.cf4(&["inbox"]).contains("is moved to"));
-    assert_eq!(std::fs::read_to_string(scene.root.join("w1.steps.turn")).unwrap().trim(), "2", "w1 was not reminded");
-}
-
-/// As above, but its provider refuses the turn the answer starts, before w1 can read it: the
-/// board does not type it to w1 again into refused turns; the task goes to the backup with the
-/// question and answer, unread, and finishes there. The Chief receives the sanitized move notice
-/// and the result once (never the provider's words); the person is not told of the move.
-#[test]
-fn a_worker_refused_before_it_reads_your_answer_hands_the_task_and_the_answer_to_its_backup() {
-    let scene = Scene::new_chief(Door::TypedLine, &["sleep 600"]);
-    let refused = "printf 'refused\\t%s\\tYou have hit your usage limit\\n' \"$(perl -MTime::HiRes=time -e 'printf \"%d\", time*1000')\" >> \"$STANDIN_RECORD\"";
-    scene.member_tiered(
-        "w1",
-        "worker",
-        "standard",
-        &["cf4 inbox > /dev/null && cf4 ask 'Which word?' > /dev/null", refused, refused, refused],
-    );
-    let steps = scene.root.join("w1-backup.steps");
-    std::fs::write(
-        &steps,
-        format!("cf4 inbox > {} && cf4 task finish 'wrote hi' > /dev/null\n", scene.o("backup-read.txt")),
-    )
-    .unwrap();
-    scene.cf4(&["team", "backup", "w1", "--harness", "other", "--", &steps.to_string_lossy()]);
-    scene.cf4(&["task", "new", "Write hello.txt", "--brief", "One word.", "--tier", "standard", "--role", "worker"]);
-    let mut asked = String::new();
-    wait(30, "w1's question to Chief", || {
-        asked = messages_to_chief(&scene)
-            .into_iter()
-            .find(|m| m.kind == cf_proto::MessageKind::Question)
-            .map(|m| cf_proto::board::message_label(m.id))
-            .unwrap_or_default();
-        !asked.is_empty()
+    wait(30, "the interrupted task to be eligible for a protected retry", || {
+        matches!(member_shown(&scene, "w1").availability, cf_proto::Availability::Blocked { actions, .. }
+            if actions.contains(&cf_proto::BlockAction::TryAgain))
     });
-    let (ok, _, err) = scene.cf4_as_raw("chief", &["answer", &asked, "hi"]);
-    assert!(ok, "{err}");
+    assert_eq!(scene.task("T-1").assignee.as_deref(), Some("w1"));
+    assert!(!member_shown(&scene, "w2").running);
+    assert_eq!(scene.out("w1-read.txt").contains("hi"), read_first);
+    scene.cf4(&["task", "assign", "T-1", "w2"]);
     scene.wait_task("T-1", TaskState::Done);
-    assert_eq!(
-        scene.board().tasks.iter().find(|t| t.id == "T-1").and_then(|t| t.assignee.clone()).as_deref(),
-        Some("w1-backup")
-    );
-    let given = scene.out("backup-read.txt");
+    assert_eq!(scene.task("T-1").assignee.as_deref(), Some("w2"));
+    let given = scene.out("peer-read.txt");
     assert!(given.contains(&format!("@w1 asked {asked}: \"Which word?\"; it was answered: hi")), "{given}");
     let to_chief = messages_to_chief(&scene);
     let results: Vec<_> = to_chief.iter().filter(|m| m.kind == cf_proto::MessageKind::Result).collect();
-    assert_eq!(results.len(), 1, "its result, once: {to_chief:?}");
-    assert!(results[0].body.contains("wrote hi"), "{to_chief:?}");
-    let all_bodies: String = to_chief.iter().map(|m| m.body.as_str()).collect::<Vec<_>>().join("\n");
-    assert!(all_bodies.contains("T-1 is moved to @w1-backup"), "sanitized move notice to Chief: {all_bodies}");
-    assert!(!all_bodies.contains("hit your usage limit"), "not the provider's words: {all_bodies}");
-    assert!(!scene.cf4(&["inbox"]).contains("is moved to"));
-    assert_eq!(std::fs::read_to_string(scene.root.join("w1.steps.turn")).unwrap().trim(), "2", "not typed to again");
+    assert_eq!(results.len(), 1, "{to_chief:?}");
+    assert!(results[0].body.contains("wrote hi"));
+    assert!(!to_chief.iter().any(|m| m.body.contains("hit your usage limit")));
+    assert!(matches!(member_shown(&scene, "w1").availability, cf_proto::Availability::Blocked { task: None, .. }));
+    assert_eq!(std::fs::read_to_string(scene.root.join("w1.steps.turn")).unwrap().trim(), "2");
 }
 
-/// A worker whose harness reports an error that stands, after its provider refused its turn
-/// for credit, as the harness's record says: the task goes to its backup. The backup's own
-/// provider then refuses it for its usage limit: a backup has no backup, so the task is held
-/// there. The Chief receives the sanitized move notice and is told once that it is held, in
-/// the board's words, with what it can do, never in the provider's; the person receives no move
-/// notice. Neither member is started again on it, and it does not go back to w1.
 #[test]
-fn a_worker_out_of_credit_goes_to_its_backup_and_a_backup_out_of_quota_is_told_of_once() {
+fn quota_after_reading_an_answer_preserves_the_decision_on_reassignment() {
+    answer_survives_reassignment(true);
+}
+
+#[test]
+fn quota_before_reading_an_answer_preserves_the_decision_on_reassignment() {
+    answer_survives_reassignment(false);
+}
+
+#[test]
+fn simultaneous_credit_and_usage_holds_do_not_move_or_clear_on_a_note() {
     let scene = Scene::new(Door::TypedLine);
     let refusal = |words: &str| {
         format!(
@@ -1407,51 +1316,37 @@ fn a_worker_out_of_credit_goes_to_its_backup_and_a_backup_out_of_quota_is_told_o
         "standard",
         &[&format!("cf4 inbox > /dev/null; {}; {error}; sleep 600", refusal("402 Your credit balance is too low"))],
     );
-    let steps = scene.root.join("w1-backup.steps");
-    std::fs::write(&steps, format!("cf4 inbox > /dev/null && {}\n", refusal("You have hit your usage limit"))).unwrap();
-    scene.cf4(&["team", "backup", "w1", "--harness", "other", "--", &steps.to_string_lossy()]);
-    scene.cf4(&["task", "new", "Write hello.txt", "--brief", "One word.", "--tier", "standard", "--role", "worker"]);
-    let held = "T-1 is on hold with @w1-backup: it could not run there, and it already moved to a backup once. \
-                @w1-backup may recover at any time, and nothing retries T-1 by itself. A new note from you \
-                to @w1-backup about T-1, or your answer to a question @w1-backup asked on it, tries it again once; \
-                the reply says whether it was taken. You can also reassign T-1 to another worker, or cancel it. \
-                Keep assigning work by role and tier as usual. Work given to @w1-backup by name waits while T-1 is held.";
-    wait(30, "the backup's refusal told to Chief", || {
-        messages_to_chief(&scene).iter().any(|m| m.body.contains("T-1 is on hold with @w1-backup"))
-    });
-    let all_bodies = || messages_to_chief(&scene).into_iter().map(|m| m.body).collect::<Vec<_>>().join("\n");
-    let bodies = all_bodies();
-    assert_eq!(bodies.matches(held).count(), 1, "{bodies}");
-    assert!(
-        bodies.contains("T-1 is moved to @w1-backup, @w1's backup. It finishes there."),
-        "sanitized move notice to Chief: {bodies}"
+    scene.member_tiered(
+        "w2",
+        "worker",
+        "standard",
+        &[&format!("cf4 inbox > /dev/null; {}; {error}; sleep 600", refusal("You have hit your usage limit"))],
     );
-    let person_inbox = scene.cf4(&["inbox"]);
-    assert!(!person_inbox.contains("is moved to"), "no move notice to Person: {person_inbox}");
-    assert!(
-        person_inbox.contains("@w1-backup holds T-1") && person_inbox.contains("quota reached"),
-        "Person receives the single technical diagnostic note for the held backup: {person_inbox}"
-    );
-    for raw in ["402 Your credit", "credit balance is too low", "hit your usage limit", "quota", "task assign"] {
-        assert!(!bodies.contains(raw), "not provider diagnostics or CLI syntax to Chief ({raw}): {bodies}");
+    for (name, title, kind) in
+        [("w1", "First", cf_proto::LimitKind::Credit), ("w2", "Second", cf_proto::LimitKind::Usage)]
+    {
+        scene.cf4(&["task", "new", title, "--tier", "standard"]);
+        wait(30, "quota or credit block", || {
+            matches!(member_shown(&scene, name).availability,
+            cf_proto::Availability::Blocked { kind: seen, .. } if seen == kind)
+        });
     }
-    // Time goes by: it is not told again.
-    std::thread::sleep(std::time::Duration::from_secs(3));
-    assert_eq!(all_bodies().matches("T-1 is on hold with @w1-backup").count(), 1, "told once");
-    let task = scene.task("T-1");
-    assert_eq!((task.assignee.as_deref(), task.state), (Some("w1-backup"), TaskState::Working));
-    let attempt = task.refusal.expect("T-1 carries its refused attempt");
-    assert_eq!(attempt.member, "w1-backup");
-    assert_eq!(attempt.coverage, cf_proto::Coverage::Held { why: cf_proto::board::HeldWhy::AlreadyMoved });
-    assert_eq!(std::fs::read_to_string(scene.root.join("w1-backup.steps.turn")).unwrap().trim(), "1", "not reminded");
-    assert_eq!(std::fs::read_to_string(scene.root.join("w1.steps.turn")).unwrap().trim(), "1", "not back to w1");
+    for (name, task) in [("w1", "T-1"), ("w2", "T-2")] {
+        scene.cf4(&["say", name, "Continue when possible."]);
+        assert_eq!(scene.task(task).assignee.as_deref(), Some(name));
+        let member = member_shown(&scene, name);
+        assert!(
+            matches!(member.availability, cf_proto::Availability::Blocked { task: Some(ref id), .. } if id == task)
+        );
+        assert!(!member.running);
+    }
+    assert!(messages_to_chief(&scene)
+        .iter()
+        .all(|m| !m.body.contains("402") && !m.body.contains("hit your usage limit")));
 }
 
-/// An error of the harness's own that stands, or a sign-in it asks for that stands past a
-/// harness's start (agy asks to sign in for a moment as it starts), is a member that cannot
-/// run its task: the task goes to its backup. A moment's sign-in is not.
 #[test]
-fn a_task_whose_harness_errs_or_asks_to_sign_in_and_stays_so_goes_to_the_backup() {
+fn an_error_or_a_request_to_sign_in_neither_moves_work_nor_blocks_for_quota() {
     let scene = Scene::new(Door::TypedLine);
     let report = |state: &str| format!("printf '\\033]7501;state={state}:app=standin\\007' > /dev/tty");
     scene.member_tiered(
@@ -1473,38 +1368,24 @@ fn a_task_whose_harness_errs_or_asks_to_sign_in_and_stays_so_goes_to_the_backup(
         report("working")
     );
     scene.member_tiered("w3", "worker", "light", &[&format!("cf4 inbox > /dev/null; {w3_then}")]);
-    for of in ["w1", "w2", "w3"] {
-        let steps = scene.root.join(format!("{of}-backup.steps"));
-        std::fs::write(&steps, "cf4 inbox > /dev/null && cf4 task finish 'done by the backup' > /dev/null\n").unwrap();
-        scene.cf4(&["team", "backup", of, "--harness", "scripted", "--", &steps.to_string_lossy()]);
-    }
     scene.cf4(&["task", "new", "One", "--brief", "One.", "--tier", "standard", "--role", "worker"]);
     scene.cf4(&["task", "new", "Two", "--brief", "Two.", "--tier", "complex", "--role", "worker"]);
     scene.cf4(&["task", "new", "Three", "--brief", "Three.", "--tier", "light", "--role", "worker"]);
     let holder = |id: &str| scene.board().tasks.iter().find(|t| t.id == id).and_then(|t| t.assignee.clone());
-    scene.wait_task("T-1", TaskState::Done);
-    scene.wait_task("T-2", TaskState::Done);
+    scene.wait_task("T-1", TaskState::Working);
+    scene.wait_task("T-2", TaskState::Working);
     scene.wait_task("T-3", TaskState::Done);
-    assert_eq!(
-        [holder("T-1"), holder("T-2"), holder("T-3")],
-        [Some("w1-backup".to_owned()), Some("w2-backup".to_owned()), Some("w3".to_owned())]
-    );
-    let told: String = messages_to_chief(&scene).into_iter().map(|m| m.body).collect::<Vec<_>>().join("\n");
-    assert!(told.contains("T-1 is moved to @w1-backup, @w1's backup. It finishes there."), "{told}");
-    assert!(told.contains("T-2 is moved to @w2-backup, @w2's backup. It finishes there."), "{told}");
-    assert!(!told.contains("harness reported") && !told.contains("signed in"), "no diagnostics to Chief: {told}");
-    assert!(!told.contains("T-3 is moved") && !told.contains("has not reached"), "{told}");
+    for (task, name) in [("T-1", "w1"), ("T-2", "w2"), ("T-3", "w3")] {
+        assert_eq!(holder(task).as_deref(), Some(name));
+        assert!(!matches!(member_shown(&scene, name).availability, cf_proto::Availability::Blocked { .. }));
+    }
 }
 
-/// A task given by name is its member's: it is never moved to the backup, whatever becomes of
-/// the member.
 #[test]
 fn a_task_given_by_name_stays_with_its_member_though_it_cannot_start() {
     let scene = Scene::new(Door::TypedLine);
     scene.member_tiered("w1", "worker", "standard", &["#dies"]);
-    let steps = scene.root.join("w1-backup.steps");
-    std::fs::write(&steps, "cf4 inbox > /dev/null && cf4 task finish done > /dev/null\n").unwrap();
-    scene.cf4(&["team", "backup", "w1", "--harness", "scripted", "--", &steps.to_string_lossy()]);
+    scene.member_tiered("peer", "worker", "standard", &["cf4 inbox > /dev/null && cf4 task finish done"]);
     scene.cf4(&["task", "new", "Mine", "--brief", "Do it.", "--to", "w1"]);
     wait(20, "the Chief to be told the task did not reach w1", || {
         messages_to_chief(&scene).iter().any(|m| m.body.contains("T-1 has not reached worker w1"))
@@ -1514,7 +1395,7 @@ fn a_task_given_by_name_stays_with_its_member_though_it_cannot_start() {
         scene.board().tasks.iter().find(|t| t.id == "T-1").and_then(|t| t.assignee.clone()).as_deref(),
         Some("w1")
     );
-    assert!(!scene.root.join("w1-backup.steps.starts").exists(), "the backup was never started");
+    assert!(!scene.root.join("peer.steps.starts").exists(), "the peer was never started");
 }
 
 /// Each role slot member works its task in its own role (`A2-12`).
@@ -1573,7 +1454,7 @@ fn a_question_about_reopened_a_leaves_b_as_it_was_and_its_answer_comes_back_abou
         &[
             LEAD_OPENS_AND_GIVES,
             LEAD_CHECKS_AND_FINISHES,
-            "cf4 inbox > /dev/null && cf4 task new 'Write bye' --brief 'Write the single word bye into bye.txt.' --to w2 > /dev/null",
+            "cf4 inbox > /dev/null && cf4 task new 'Write bye' --brief 'Write the single word bye into bye.txt.' --tier complex > /dev/null",
             &format!("cf4 inbox > /dev/null && cf4 ask T-1 'Is a line end after hi a defect too?' > {asked} 2>&1"),
             &format!("cf4 inbox > {answer}"),
         ],
@@ -1598,11 +1479,11 @@ fn a_question_about_reopened_a_leaves_b_as_it_was_and_its_answer_comes_back_abou
         "Say hi",
         "--brief",
         "A file hello.txt holding the single word hi.",
-        "--to",
-        "lead1",
+        "--role",
+        "lead",
     ]);
     scene.wait_task("T-2", TaskState::Working);
-    scene.cf4_as_chief(&["task", "new", "Say bye", "--brief", "bye.txt holding bye", "--to", "lead1"]);
+    scene.cf4_as_chief(&["task", "new", "Say bye", "--brief", "bye.txt holding bye", "--role", "lead"]);
     scene.cf4(&["team", "stop", "chief"]);
     std::fs::write(&go_a, "").unwrap();
     scene.wait_task("T-1", TaskState::Finished);
@@ -1653,7 +1534,7 @@ fn no_finish_reminder_reaches_a_lead_while_its_question_is_outstanding() {
             &format!("cf4 inbox > {nudged}"),
         ],
     );
-    scene.cf4_as_chief(&["task", "new", "Say hi", "--brief", "hello.txt holding hi", "--to", "lead1"]);
+    scene.cf4_as_chief(&["task", "new", "Say hi", "--brief", "hello.txt holding hi", "--role", "lead"]);
     scene.cf4(&["team", "stop", "chief"]);
     scene.wait_task("T-1", TaskState::Finished);
     // You send it back; the lead asks the Chief, which is away.
@@ -1692,7 +1573,7 @@ fn a_lead_quiet_with_its_feature_open_is_asked_once(scene: Scene) {
             "cf4 inbox > /dev/null",
         ],
     );
-    scene.cf4_as_chief(&["task", "new", "Say hi", "--brief", "hello.txt holding hi", "--to", "lead1"]);
+    scene.cf4_as_chief(&["task", "new", "Say hi", "--brief", "hello.txt holding hi", "--role", "lead"]);
     scene.cf4(&["team", "stop", "chief"]);
     wait(20, "the board's question", || scene.out("asked.txt").contains("Is it finished?"));
     let said = scene.out("asked.txt");
