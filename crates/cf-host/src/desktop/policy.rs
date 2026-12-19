@@ -12,7 +12,7 @@ use super::handles::BoundFrameMeta;
 use super::preflight::OsPreflight;
 use super::DesktopEngineError;
 
-/// Revision 2 predates the final release-guard check and safe rooted inspection.
+/// Earlier revisions lack exact field verification after the keyboard guard acknowledges input.
 pub(super) const REVIEWED_PATCH_REVISION: u32 = 4;
 
 /// Reviewed helper feature token proving `find --name-stdin` is compiled into the helper.
@@ -153,13 +153,17 @@ pub(super) fn derive_with_evidence(
         DesktopOpKind::ListWindows,
         DesktopOpKind::InspectWindow,
         DesktopOpKind::InvokeControl,
-        DesktopOpKind::SetText,
     ];
+    let extended = is_macos && features.patch_revision == Some(REVIEWED_PATCH_REVISION) && features.target_verify;
+    // Both text modes can type into a focused cell. A legacy macOS helper
+    // cannot bind these key events to the intended field at delivery.
+    if !is_macos || (extended && features.guarded_input) {
+        operations.push(DesktopOpKind::SetText);
+    }
     if is_macos || session == "windows-interactive" {
         operations.push(DesktopOpKind::Scroll);
     }
     let mut surfaces = vec![DesktopSurface::Window];
-    let extended = is_macos && features.patch_revision == Some(REVIEWED_PATCH_REVISION) && features.target_verify;
     if extended {
         // This build proves application menubar ancestry only. Popup menu roots
         // cannot be tied to the supplied window reliably.
@@ -427,6 +431,12 @@ mod tests {
         let avail_legacy = derive_availability(&mac_preflight(Some(true), Some(true)), true, &legacy, false);
         assert!(avail_legacy.supports_op(DesktopOpKind::InspectWindow));
         assert!(!avail_legacy.supports_op(DesktopOpKind::Find));
+        for mode in [cf_proto::DesktopTextMode::Replace, cf_proto::DesktopTextMode::Insert] {
+            let op = DesktopOp::SetText { element_handle: "fixture".into(), text: "A".into(), mode };
+            assert!(validate_op_against_availability(&avail_legacy, &op).is_err());
+            let current = derive_availability(&mac_preflight(Some(true), Some(true)), true, &all, false);
+            assert!(validate_op_against_availability(&current, &op).is_ok());
+        }
         assert!(!avail_legacy.supports_op(DesktopOpKind::FocusWindow));
         assert!(!avail_legacy.supports_op(DesktopOpKind::PressKey));
         assert!(!avail_legacy.supports_op(DesktopOpKind::Screenshot));

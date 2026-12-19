@@ -490,34 +490,72 @@ async fn live_allowlisted_keys() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "requires an idle disposable macOS session and a supervised guard"]
 async fn live_same_window_field_change_after_ack_prevents_text_down() {
+    for mode in cf_proto::DesktopTextMode::ALL {
+        for between_chunks in [false, true] {
+            field_change_after_ack(mode, between_chunks).await;
+        }
+    }
+}
+
+async fn field_change_after_ack(mode: cf_proto::DesktopTextMode, between_chunks: bool) {
     let fixture = Fixture::open_mode(true, Some("--cell-editor")).await;
-    let insert = |tree: DesktopNodeView| DesktopOp::SetText {
+    let write = |tree: DesktopNodeView, text: String| DesktopOp::SetText {
         element_handle: node(&tree, "Fixture editor").expect("synthetic cell editor").handle.clone(),
-        text: "A".into(),
-        mode: cf_proto::DesktopTextMode::Insert,
+        text,
+        mode,
     };
-    // Same field and payload with no focus switch must reach the fixture.
-    fixture.run(insert(fixture.tree(None, None).await)).await;
+    fixture.run(write(fixture.tree(None, None).await, "A".into())).await;
     until("text key-up", || fixture.events().lines().any(|e| e == "key-up")).await;
     let tree = fixture.tree(None, None).await;
     assert!(node(&tree, "Fixture neighbor").is_some());
-    let op = insert(tree);
-    let initial = fixture.events();
-    assert_eq!(initial.lines().filter(|e| *e == "key-down").count(), 1);
+    // Each Unicode event carries at most 32 UTF-16 units.
+    let op = write(tree, "B".repeat(if between_chunks { 33 } else { 1 }));
     let svc = Arc::clone(&fixture.svc);
     fixture.controls.pause_after_arm.store(true, Ordering::SeqCst);
     let call = tokio::spawn(async move { svc.execute_desktop_run(context(), op).await.unwrap() });
     let record = fixture.suspended_worker().await;
     let pid = |id| rustix::process::Pid::from_raw(i32::try_from(id).unwrap()).unwrap();
+    let resume = || rustix::process::kill_process(pid(record.pid), rustix::process::Signal::CONT).unwrap();
+    if between_chunks {
+        resume();
+        until("first chunk released", || fixture.events().lines().filter(|e| *e == "key-up").count() == 2).await;
+        assert_eq!(fixture.suspended_worker().await.pid, record.pid);
+    }
+    let initial = fixture.events();
+    assert_eq!(initial.lines().filter(|e| *e == "key-down").count(), 1 + usize::from(between_chunks));
     rustix::process::kill_process(pid(fixture.app.id()), rustix::process::Signal::USR1).unwrap();
     until("focus on neighbor", || fixture.events().lines().any(|e| e == "neighbor")).await;
-    rustix::process::kill_process(pid(record.pid), rustix::process::Signal::CONT).unwrap();
+    resume();
     let reply = call.await.unwrap();
     assert!(!reply.ok);
-    assert_eq!(reply.disposition, DesktopActionDisposition::NotDelivered);
+    let disposition =
+        if between_chunks { DesktopActionDisposition::Unknown } else { DesktopActionDisposition::NotDelivered };
+    assert_eq!(reply.disposition, disposition, "{mode:?} between chunks {between_chunks}");
     assert!(!fixture.svc.controller().is_cleanup_pending());
     assert!(fixture.controls.field_change_refused.load(Ordering::SeqCst));
     assert_eq!(fixture.events(), format!("{initial}neighbor\n"));
+    fixture.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires an idle disposable macOS session and a synthetic AX text field"]
+async fn live_failed_ax_replace_never_retries_with_keyboard_input() {
+    let fixture = Fixture::open_mode(true, Some("--unchanged")).await;
+    let tree = fixture.tree(None, None).await;
+    let editor = node(&tree, "Fixture editor").expect("synthetic text field");
+    let op = DesktopOp::SetText {
+        element_handle: editor.handle.clone(),
+        text: "A".into(),
+        mode: cf_proto::DesktopTextMode::Replace,
+    };
+    let initial = fixture.events();
+    let reply = fixture.svc.execute_desktop_run(context(), op).await.unwrap();
+    assert_eq!(fixture.events(), format!("{initial}ax-unchanged\n"));
+    assert!(fixture.controls.ax_mismatch.load(Ordering::SeqCst));
+    assert!(!reply.ok);
+    assert_eq!(reply.disposition, DesktopActionDisposition::Unknown);
+    assert!(!fixture.svc.controller().is_cleanup_pending());
+    assert_eq!(reply.error_code, Some(DesktopErrorCode::InvalidRequest));
     fixture.stop().await;
 }
 

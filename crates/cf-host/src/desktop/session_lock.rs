@@ -141,6 +141,100 @@ enum LockBackend {
     },
 }
 
+/// A manual launch and the owning home's process record share this random
+/// identifier. No browser path, URL, arguments or process details are shared.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ManualLaunch {
+    pub(crate) record_id: String,
+    pub(crate) os_boot: String,
+}
+
+/// Every marker mutation, including owner recovery, requires this session's
+/// exclusive interlock. Closing the lock alone never removes the marker.
+#[derive(Debug)]
+pub(crate) struct SignInInterlock {
+    _guard: SessionLockGuard,
+    path: PathBuf,
+    pending: Option<ManualLaunch>,
+}
+
+fn valid_boot_id(boot: &str) -> bool {
+    if cfg!(windows) {
+        boot.strip_prefix("win-boot-").is_some_and(|id| id.len() == 16 && u64::from_str_radix(id, 16).is_ok())
+    } else {
+        uuid::Uuid::parse_str(boot).is_ok_and(|id| !id.is_nil() && id.to_string().eq_ignore_ascii_case(boot))
+    }
+}
+
+impl SignInInterlock {
+    pub(crate) fn pending(&self) -> Option<&ManualLaunch> {
+        self.pending.as_ref()
+    }
+
+    fn read(path: &Path) -> io::Result<Option<ManualLaunch>> {
+        match std::fs::symlink_metadata(path) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(e),
+            Ok(meta) if meta.len() > 512 => return Err(io::Error::other("oversized sign-in marker")),
+            Ok(_) => {}
+        }
+        let file = open_lock_file(path, false)?;
+        let marker: ManualLaunch = serde_json::from_reader(file.take(513))?;
+        if marker.record_id.strip_prefix("manual-").is_none_or(|id| uuid::Uuid::parse_str(id).is_err())
+            || !valid_boot_id(&marker.os_boot)
+        {
+            return Err(io::Error::other("invalid sign-in marker"));
+        }
+        Ok(Some(marker))
+    }
+
+    fn sync_parent(&self) -> io::Result<()> {
+        #[cfg(unix)]
+        File::open(self.path.parent().ok_or_else(|| io::Error::other("invalid marker parent"))?)?.sync_all()?;
+        Ok(())
+    }
+
+    /// Called only after draining any previous launch, before spawning the
+    /// next one. An incomplete write is itself a fence. Never overwrite it.
+    pub(crate) fn reserve(&mut self) -> io::Result<String> {
+        if self.pending.is_some() {
+            return Err(io::Error::other("sign-in reservation still active"));
+        }
+        let marker = ManualLaunch {
+            record_id: format!("manual-{}", uuid::Uuid::new_v4().simple()),
+            os_boot: cf_process::identity::boot()
+                .filter(|id| valid_boot_id(id))
+                .ok_or_else(|| io::Error::other("unknown OS boot"))?,
+        };
+        #[cfg(windows)]
+        ensure_private_dir(self.path.parent().ok_or_else(|| io::Error::other("invalid marker parent"))?)?;
+        let mut opts = OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            opts.mode(0o600);
+        }
+        let mut file = opts.open(&self.path)?;
+        file.write_all(&serde_json::to_vec(&marker)?)?;
+        file.sync_all()?;
+        self.sync_parent()?;
+        let id = marker.record_id.clone();
+        self.pending = Some(marker);
+        Ok(id)
+    }
+
+    pub(crate) fn clear_verified(&mut self, expected: &ManualLaunch) -> io::Result<()> {
+        if self.pending() != Some(expected) || Self::read(&self.path)?.as_ref() != Some(expected) {
+            return Err(io::Error::other("sign-in reservation changed"));
+        }
+        std::fs::remove_file(&self.path)?;
+        self.pending = None;
+        self.sync_parent()
+    }
+}
+
 /// Physical interactive desktop session lock shared across ConsensFlow homes on one machine.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DesktopSessionLock {
@@ -170,7 +264,8 @@ impl DesktopSessionLock {
     /// A separate session-wide interlock covers only active desktop workers
     /// and manual sign-in, so an idle lease never prevents the owner signing in.
     /// No browser or desktop owner details cross this boundary.
-    pub(crate) fn try_sign_in_interlock(mut self) -> Option<SessionLockGuard> {
+    pub(crate) fn try_sign_in_interlock(mut self) -> Option<SignInInterlock> {
+        let marker = self.sign_in_marker()?;
         match &mut self.backend {
             LockBackend::File(path) => path.as_mut_os_string().push(".sign-in"),
             #[cfg(windows)]
@@ -181,7 +276,54 @@ impl DesktopSessionLock {
             #[cfg(windows)]
             LockBackend::WindowsSessionUnavailable { .. } => return None,
         }
-        self.try_acquire(&SessionLockMetadata::default()).ok()
+        let guard = self.try_acquire(&SessionLockMetadata::default()).ok()?;
+        let pending = SignInInterlock::read(&marker).ok()?;
+        let mut lock = SignInInterlock { _guard: guard, path: marker, pending };
+        if let Some(marker) = lock.pending().cloned() {
+            if cf_process::identity::boot()
+                .is_some_and(|boot| valid_boot_id(&boot) && !boot.eq_ignore_ascii_case(&marker.os_boot))
+            {
+                lock.clear_verified(&marker).ok()?;
+            }
+        }
+        Some(lock)
+    }
+
+    /// Readiness is advisory. Admission always re-reads under the interlock.
+    pub(crate) fn sign_in_clear(&self) -> bool {
+        self.sign_in_marker().is_some_and(
+            |path| matches!(std::fs::symlink_metadata(path), Err(e) if e.kind() == io::ErrorKind::NotFound),
+        )
+    }
+
+    fn sign_in_marker(&self) -> Option<PathBuf> {
+        match &self.backend {
+            LockBackend::File(path) => {
+                let mut marker = path.as_os_str().to_os_string();
+                marker.push(".sign-in.pending");
+                Some(marker.into())
+            }
+            #[cfg(windows)]
+            LockBackend::WindowsKernel { mutex_name, .. } => {
+                // Resolve the current user's local application data via the
+                // shell, independent of TEMP, LOCALAPPDATA and the CF4 home.
+                use std::os::windows::ffi::OsStringExt as _;
+                #[link(name = "shell32")]
+                unsafe extern "system" {
+                    fn SHGetFolderPathW(hwnd: isize, folder: i32, token: isize, flags: u32, path: *mut u16) -> i32;
+                }
+                let mut path = [0u16; 260];
+                // SAFETY: the OS writes at most MAX_PATH units into this buffer.
+                if unsafe { SHGetFolderPathW(0, 0x001c, 0, 0, path.as_mut_ptr()) } != 0 {
+                    return None;
+                }
+                let len = path.iter().position(|c| *c == 0)?;
+                let dir = PathBuf::from(std::ffi::OsString::from_wide(&path[..len])).join("ConsensFlow4");
+                Some(dir.join(format!("{}.sign-in.pending", mutex_name.strip_prefix("Local\\")?)))
+            }
+            #[cfg(windows)]
+            LockBackend::WindowsSessionUnavailable { .. } => None,
+        }
     }
 
     /// Resolves the production OS-derived default lock directly (ignoring test overrides).
@@ -1183,6 +1325,42 @@ mod tests {
             member: member.to_owned(),
             acquired_at_ms: 1_700_000_000_000,
         }
+    }
+
+    #[test]
+    fn manual_marker_requires_matching_launch_or_verified_os_boot_change() {
+        let tmp = tempfile::tempdir().unwrap();
+        let lock = DesktopSessionLock::at(tmp.path().join("session.lock"));
+        let path = lock.sign_in_marker().unwrap();
+        let mut guard = lock.clone().try_sign_in_interlock().unwrap();
+        guard.reserve().unwrap();
+        let original = guard.pending().unwrap().clone();
+        assert!(!lock.sign_in_clear());
+        assert!(guard.reserve().is_err());
+        let mut other = original.clone();
+        other.record_id = format!("manual-{}", uuid::Uuid::new_v4().simple());
+        std::fs::write(&path, serde_json::to_vec(&other).unwrap()).unwrap();
+        assert!(guard.clear_verified(&original).is_err());
+        drop(guard);
+        let mut guard = lock.clone().try_sign_in_interlock().unwrap();
+        assert_eq!(guard.pending(), Some(&other));
+        assert!(guard.clear_verified(&original).is_err());
+        drop(guard);
+
+        // A host instance label or a partial marker can never prove reboot.
+        other.os_boot = "boot-test-1".into();
+        for bytes in [serde_json::to_vec(&other).unwrap(), b"{".to_vec()] {
+            std::fs::write(&path, &bytes).unwrap();
+            assert!(lock.clone().try_sign_in_interlock().is_none());
+            assert_eq!(std::fs::read(&path).unwrap(), bytes);
+            assert!(!lock.sign_in_clear());
+        }
+        // Model a complete marker left over from an earlier OS boot.
+        other.os_boot =
+            if cfg!(windows) { "win-boot-0000000000000001".into() } else { uuid::Uuid::new_v4().to_string() };
+        std::fs::write(&path, serde_json::to_vec(&other).unwrap()).unwrap();
+        assert!(lock.clone().try_sign_in_interlock().unwrap().pending().is_none());
+        assert!(lock.sign_in_clear());
     }
 
     #[test]

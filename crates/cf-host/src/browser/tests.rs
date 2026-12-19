@@ -104,6 +104,7 @@ struct MockEngineState {
     fail_auth_with_otp_canaries: AtomicBool,
     fail_next_perform_err: Mutex<Option<BrowserEngineError>>,
     fail_next_start: AtomicBool,
+    uncertain_start: AtomicBool,
     diagnose_should_fail: AtomicBool,
     close_pending_count: AtomicUsize,
     manual_exit_mode: Mutex<CleanExitStatus>,
@@ -123,6 +124,7 @@ impl Default for MockEngineState {
             fail_auth_with_otp_canaries: AtomicBool::new(false),
             fail_next_perform_err: Mutex::new(None),
             fail_next_start: AtomicBool::new(false),
+            uncertain_start: AtomicBool::new(false),
             diagnose_should_fail: AtomicBool::new(false),
             close_pending_count: AtomicUsize::new(0),
             manual_exit_mode: Mutex::new(CleanExitStatus::CleanZero),
@@ -423,6 +425,9 @@ impl BrowserEngine for MockEngine {
         let hook = self.state.start_hook.lock().unwrap().clone();
         if let Some(hook) = hook {
             hook(&launch);
+        }
+        if self.state.uncertain_start.swap(false, Ordering::SeqCst) {
+            return Err(BrowserEngineError::ManualLaunchUnconfirmed);
         }
         if self.state.fail_next_start.swap(false, Ordering::SeqCst) {
             return Err(BrowserEngineError::Unavailable("simulated start failure".to_owned()));
@@ -766,7 +771,17 @@ impl BrowserService {
         lock: &std::path::Path,
         on_start: impl Fn() + Send + Sync + 'static,
     ) -> (Arc<Self>, impl Fn(HostRequest) -> HostResponse + Send + 'static) {
+        Self::desktop_test_browser_with_cleanup(home, lock, 0, on_start)
+    }
+
+    pub(crate) fn desktop_test_browser_with_cleanup(
+        home: &std::path::Path,
+        lock: &std::path::Path,
+        pending: usize,
+        on_start: impl Fn() + Send + Sync + 'static,
+    ) -> (Arc<Self>, impl Fn(HostRequest) -> HostResponse + Send + 'static) {
         let (mock, state) = MockEngine::new();
+        state.close_pending_count.store(pending, Ordering::SeqCst);
         *state.start_hook.lock().unwrap() = Some(Arc::new(move |_| on_start()));
         let env = Env::from_pairs([
             ("HOME", home.to_string_lossy().as_ref()),
@@ -777,6 +792,242 @@ impl BrowserService {
             Arc::new(Self::with_engine(Arc::new(mock)).with_env(env.clone()).with_browser_root(home.join("browser")));
         (Arc::clone(&svc), move |request| svc.handle_host_request(request, &test_identity("macos"), &env, None))
     }
+}
+
+#[cfg(unix)]
+pub(super) fn manual_spawn_barrier() {
+    if Env::from_process().text("CF4_TEST_MANUAL_ROLE") == Some("gap") {
+        crash_fixture::hold_owner();
+    }
+}
+
+#[cfg(unix)]
+mod crash_fixture {
+    use super::*;
+    use std::os::unix::net::UnixDatagram;
+
+    const ENTRY: &str = "browser::tests::crash_fixture::manual_crash_child";
+    const ROLE: &str = "CF4_TEST_MANUAL_ROLE";
+    const ROOT: &str = "CF4_TEST_MANUAL_ROOT";
+
+    fn socket(dir: &Path, name: &str) -> UnixDatagram {
+        let sock = UnixDatagram::bind(dir.join(name)).unwrap();
+        sock.set_read_timeout(Some(Duration::from_secs(12))).unwrap();
+        sock
+    }
+
+    fn receive(sock: &UnixDatagram) -> u8 {
+        let mut buf = [0; 1];
+        assert_eq!(sock.recv(&mut buf).unwrap(), 1);
+        buf[0]
+    }
+
+    pub(super) fn hold_owner() {
+        let dir = Env::from_process().path(ROOT).unwrap();
+        let socket = socket(&dir, "owner");
+        socket.send_to(b"O", dir.join("parent")).unwrap();
+        let _ = receive(&socket);
+        panic!("test parent must terminate the owner");
+    }
+
+    #[test]
+    #[ignore = "child of the isolated manual browser crash test"]
+    fn manual_crash_child() {
+        let dir = Env::from_process().path(ROOT).unwrap();
+        let home = dir.join("a");
+        if Env::from_process().text(ROLE) == Some("responder") {
+            let socket = socket(&dir, "child");
+            socket.send_to(b"C", dir.join("parent")).unwrap();
+            loop {
+                match receive(&socket) {
+                    b'?' => socket.send_to(b"!", dir.join("parent")).unwrap(),
+                    b'Q' => {
+                        socket.send_to(b"Q", dir.join("parent")).unwrap();
+                        return;
+                    }
+                    _ => panic!("unexpected test request"),
+                };
+            }
+        }
+        let (mock, state) = MockEngine::new();
+        let env = Env::from_pairs([
+            ("HOME", home.to_string_lossy().as_ref()),
+            ("TERM_PROGRAM", "iTerm.app"),
+            (crate::desktop::session_lock::DESKTOP_LOCK_PATH_ENV, dir.join("session.lock").to_string_lossy().as_ref()),
+        ]);
+        let root = home.join("browser");
+        let service = BrowserService::with_engine(Arc::new(mock)).with_env(env.clone()).with_browser_root(root.clone());
+        *state.start_hook.lock().unwrap() = Some(Arc::new(move |launch| {
+            let spec = process::TrackedSpawn {
+                program: std::env::current_exe().unwrap(),
+                args: ["--exact", ENTRY, "--ignored", "--nocapture"].map(Into::into).to_vec(),
+                env: vec![(ROOT.into(), dir.as_os_str().to_owned()), (ROLE.into(), "responder".into())],
+                clear_env: true,
+                kind: process::OwnedProcessKind::ManualBrowser,
+                stdio: process::SpawnStdio::NullAll,
+                browser_root: root.clone(),
+                cwd: None,
+                hide_window: false,
+                owned_temp_root: None,
+            };
+            let _child = process::spawn_recorded(spec, launch.session_key.clone()).unwrap();
+            hold_owner();
+        }));
+        let _ = service.handle_host_request(
+            HostRequest::BrowserAuthOpen { url: None },
+            &test_identity("macos"),
+            &env,
+            None,
+        );
+        panic!("expected crash barrier");
+    }
+
+    #[test]
+    fn manual_host_sigkill_keeps_peer_fenced_until_verified_owner_recovery() {
+        use std::os::unix::fs::MetadataExt as _;
+        use std::os::unix::process::ExitStatusExt as _;
+
+        for gap in [false, true] {
+            let tmp = tempfile::tempdir_in("/tmp").unwrap();
+            let dir = tmp.path();
+            let parent = socket(dir, "parent");
+            let home = dir.join("a");
+            let lock = dir.join("session.lock");
+            let marker = dir.join("session.lock.sign-in.pending");
+            let manifest = home.join("browser").join(process::OWNED_PROCESSES_FILE);
+            let (peer, _request) = BrowserService::desktop_test_browser_in_session(&dir.join("b"), &lock, || {});
+            let (owner, _retry) = BrowserService::desktop_test_browser_in_session(&home, &lock, || {});
+            let mut host = cf_process::Program::new(std::env::current_exe().unwrap())
+                .args(["--exact", ENTRY, "--ignored", "--nocapture"])
+                .env(ROOT, dir)
+                .env(ROLE, if gap { "gap" } else { "recorded" })
+                .env("HOME", &home)
+                .env("CONSENSFLOW4_HOME", &home)
+                .spawn_piped()
+                .unwrap();
+            let mut signals = [receive(&parent), receive(&parent)];
+            signals.sort();
+            assert_eq!(signals, *b"CO");
+            let assert_blocked = || {
+                assert!(!peer.desktop_allowed());
+                assert!(peer.try_desktop_worker().is_none());
+            };
+            assert_blocked();
+            assert_eq!(marker.metadata().unwrap().mode() & 0o777, 0o600);
+            let marked = std::fs::read(&marker).unwrap();
+            let parsed: serde_json::Value = serde_json::from_slice(&marked).unwrap();
+            assert_eq!(parsed.as_object().unwrap().len(), 2);
+            assert_eq!(parsed["os_boot"], cf_process::identity::boot().unwrap());
+            assert!(parsed["record_id"].as_str().unwrap().starts_with("manual-"));
+            assert_eq!(manifest.exists(), !gap);
+            host.kill().unwrap();
+            assert_eq!(host.wait().unwrap().signal(), Some(9));
+            let ping = || {
+                parent.send_to(b"?", dir.join("child")).unwrap();
+                assert_eq!(receive(&parent), b'!');
+            };
+            ping();
+            assert_blocked();
+            peer.reconcile_orphans(&dir.join("b"));
+            ping();
+            assert_blocked();
+            assert_eq!(std::fs::read(&marker).unwrap(), marked);
+            let profile = home.join("browser/host-profile/canary");
+            std::fs::write(&profile, b"preserve").unwrap();
+            if gap {
+                owner.reconcile_orphans(&home);
+                ping();
+                assert_blocked();
+                parent.send_to(b"Q", dir.join("child")).unwrap();
+                assert_eq!(receive(&parent), b'Q');
+                owner.reconcile_orphans(&home);
+                assert_blocked();
+                assert_eq!(std::fs::read(&marker).unwrap(), marked);
+            } else {
+                // A plausible but unrelated launch in this home is no proof.
+                let saved = std::fs::read(&manifest).unwrap();
+                let mut other: serde_json::Value = serde_json::from_slice(&saved).unwrap();
+                other["records"][0]["recordId"] = format!("manual-{}", uuid::Uuid::new_v4().simple()).into();
+                std::fs::write(&manifest, serde_json::to_vec(&other).unwrap()).unwrap();
+                owner.reconcile_orphans(&home);
+                ping();
+                assert_blocked();
+                std::fs::write(&manifest, saved).unwrap();
+                owner.reconcile_orphans(&home);
+                assert!(!marker.exists());
+                assert!(peer.desktop_allowed());
+                assert!(peer.try_desktop_worker().is_some());
+                assert!(parent.send_to(b"?", dir.join("child")).is_err());
+            }
+            assert_eq!(std::fs::read(profile).unwrap(), b"preserve");
+        }
+    }
+}
+
+#[test]
+fn manual_error_keeps_shared_marker_unless_no_spawn_is_confirmed() {
+    let tmp = tempfile::tempdir().unwrap();
+    let lock = tmp.path().join("session.lock");
+    let (peer, _request) = BrowserService::desktop_test_browser_in_session(&tmp.path().join("b"), &lock, || {});
+    let (mock, state) = MockEngine::new();
+    let home = tmp.path().join("a");
+    let env = Env::from_pairs([
+        ("HOME", home.to_string_lossy().as_ref()),
+        ("TERM_PROGRAM", "iTerm.app"),
+        (crate::desktop::session_lock::DESKTOP_LOCK_PATH_ENV, lock.to_string_lossy().as_ref()),
+    ]);
+    let owner =
+        BrowserService::with_engine(Arc::new(mock)).with_env(env.clone()).with_browser_root(home.join("browser"));
+    let send = |req| owner.handle_host_request(req, &test_identity("macos"), &env, None);
+    state.fail_next_start.store(true, Ordering::SeqCst);
+    assert!(matches!(send(HostRequest::BrowserAuthOpen { url: None }), HostResponse::Error { .. }));
+    assert!(!state.fail_next_start.load(Ordering::SeqCst));
+    assert!(peer.desktop_allowed() && peer.try_desktop_worker().is_some());
+
+    state.uncertain_start.store(true, Ordering::SeqCst);
+    assert!(matches!(send(HostRequest::BrowserAuthOpen { url: None }), HostResponse::Error { .. }));
+    assert!(!state.uncertain_start.load(Ordering::SeqCst));
+    assert!(!peer.desktop_allowed() && peer.try_desktop_worker().is_none());
+    let _ = send(HostRequest::BrowserAuthStop);
+    owner.reconcile_orphans(&home);
+    assert!(matches!(send(HostRequest::BrowserAuthOpen { url: None }), HostResponse::Error { .. }));
+    assert!(!peer.desktop_allowed() && peer.try_desktop_worker().is_none());
+}
+
+#[test]
+fn simultaneous_sign_in_and_peer_worker_admit_exactly_one() {
+    let tmp = tempfile::tempdir().unwrap();
+    let lock = tmp.path().join("session.lock");
+    let (a, open) = BrowserService::desktop_test_browser_in_session(&tmp.path().join("a"), &lock, || {});
+    let (b, _request) = BrowserService::desktop_test_browser_in_session(&tmp.path().join("b"), &lock, || {});
+    let start = std::sync::Barrier::new(2);
+    // Keep the winning registration alive until the contender returns.
+    let (login, worker, open) = std::thread::scope(|scope| {
+        let gate = &start;
+        let launch = scope.spawn(move || {
+            gate.wait();
+            (open(HostRequest::BrowserAuthOpen { url: None }), open)
+        });
+        start.wait();
+        let worker = b.try_desktop_worker();
+        let (login, open) = launch.join().unwrap();
+        (login, worker, open)
+    });
+    match login {
+        HostResponse::BrowserAuth { .. } => {
+            assert!(worker.is_none());
+            assert!(matches!(open(HostRequest::BrowserAuthStop), HostResponse::BrowserAuth { .. }));
+        }
+        HostResponse::Error { code, .. } if code == "browser-cleanup-pending" => {
+            assert!(worker.is_some());
+            drop(worker);
+            assert!(matches!(open(HostRequest::BrowserAuthOpen { url: None }), HostResponse::BrowserAuth { .. }));
+            assert!(matches!(open(HostRequest::BrowserAuthStop), HostResponse::BrowserAuth { .. }));
+        }
+        _ => panic!("unexpected admission response"),
+    }
+    assert!(a.desktop_allowed() && b.desktop_allowed());
+    assert!(b.try_desktop_worker().is_some());
 }
 
 #[test]
@@ -803,6 +1054,7 @@ fn desktop_fenced_before_launch_through_disconnect_or_failed_close() {
             assert_eq!(launch.mode, BrowserLaunchMode::ManualOnly);
             let svc = weak.upgrade().unwrap();
             assert!(!svc.desktop_allowed());
+            assert!(!peer_at_transition.desktop_allowed());
             assert!(peer_at_transition.try_desktop_worker().is_none());
             assert!(svc.try_desktop_worker().is_none());
         });
@@ -825,12 +1077,14 @@ fn desktop_fenced_before_launch_through_disconnect_or_failed_close() {
         assert_eq!(state.closes.load(Ordering::SeqCst), 0);
         assert!(!svc.desktop_allowed());
         assert!(svc.try_desktop_worker().is_none());
+        assert!(!peer.desktop_allowed());
         assert!(peer.try_desktop_worker().is_none());
         let retry = svc.handle_host_request(HostRequest::BrowserAuthStop, &identity, &env, None);
         assert!(matches!(retry, HostResponse::BrowserAuth { .. }));
         assert_eq!(state.closes.load(Ordering::SeqCst), 1);
         assert!(svc.desktop_allowed());
         assert!(svc.try_desktop_worker().is_some());
+        assert!(peer.desktop_allowed());
         assert!(peer.try_desktop_worker().is_some());
     }
 }

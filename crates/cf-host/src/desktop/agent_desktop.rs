@@ -168,6 +168,7 @@ pub(super) struct FixtureControls {
     pub pause_after_arm: std::sync::atomic::AtomicBool,
     pub armed_worker: std::sync::OnceLock<Arc<super::process::WorkerKillControl>>,
     pub field_change_refused: std::sync::atomic::AtomicBool,
+    pub ax_mismatch: std::sync::atomic::AtomicBool,
     pub secure_field_refused_before_capture: std::sync::atomic::AtomicBool,
 }
 
@@ -344,7 +345,7 @@ pub(crate) fn probe_local_readiness(
         os: os.to_owned(),
         arch: arch.to_owned(),
         env: env.clone(),
-        browser_auth_active: false,
+        browser_auth_active: !super::session_lock::DesktopSessionLock::from_env(env).sign_in_clear(),
     })
 }
 
@@ -997,6 +998,12 @@ impl Desktop for AgentDesktopEngine {
                             // Retain only the fixed reason bit, never the payload.
                             let refused = serde_json::from_slice::<Value>(&io.stdout).is_ok_and(|receipt| {
                                 let error = &receipt["error"];
+                                fixture.ax_mismatch.store(
+                                    receipt["ok"] == false
+                                        && error["code"] == "ACTION_FAILED"
+                                        && error["message"] == "Post-action state does not match the requested change",
+                                    std::sync::atomic::Ordering::SeqCst,
+                                );
                                 receipt["ok"] == false
                                     && error["code"] == "STALE_TARGET"
                                     && error["details"]["kind"] == "cf4_target"
@@ -1976,7 +1983,8 @@ fn prepare_command(
             args.push(OsString::from("--stdin"));
             // Send `text` STRICTLY via async child stdin, NEVER in argv!
             stdin_payload = Some(text.as_bytes().to_vec());
-            // The helper may fall back to targeted typing if AX replacement fails.
+            // Focused cell editors can use PID keyboard delivery in both modes.
+            // Ordinary AX write failure must never redirect into another field.
             use_release_guard = target_checks;
             bound_target = Some(bound);
         }

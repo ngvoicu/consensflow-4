@@ -865,12 +865,20 @@ impl MockAgentDesktopBackend {
         let mock_os = std::env::consts::OS;
         let mock_arch = std::env::consts::ARCH;
         let bin_path = dir.join("mock-agent-desktop");
+        let revision = super::policy::REVIEWED_PATCH_REVISION;
+        let features = serde_json::json!(super::policy::ALL_REVIEWED_FEATURES);
         let script = format!(
             r#"#!/bin/sh
 # Reviewed mock speaking the exact `agent-desktop v1.4.1` CLI/JSON protocol for all 6 typed ops,
 # `version` self-test, qualified positional `@<snapshot_id>:eN` refs, stdin-only `set-value`/`type`,
 # password redaction, grandchild process-group spawning, held-input event streaming (without
 # reading stdin), and oversized tree replies.
+if [ "$CF4_DESKTOP_RELEASE_GUARD" = 1 ]; then
+  # The mock never emits physical input. Confirm an empty ledger at worker EOF.
+  while IFS= read -r _; do :; done < "/dev/fd/$CF4_DESKTOP_GUARD_REQ_FD"
+  printf '{{"cleared":true,"released":0}}\n' > "/dev/fd/$CF4_DESKTOP_GUARD_STATUS_FD"
+  exit 0
+fi
 printf '%s\n' "$*" >> '{argv_log}'
 env > '{env_log}'
 MODE=$(cat '{mode_file}' 2>/dev/null || printf 'normal')
@@ -894,7 +902,7 @@ CMD="$1"
 shift
 
 if [ "$CMD" = "version" ]; then
-  printf '{{"version":"2.7","ok":true,"command":"version","data":{{"os":"{mock_os}","target":"{mock_arch}","version":"1.4.1"}}}}\n'
+  printf '{{"version":"2.7","ok":true,"command":"version","data":{{"os":"{mock_os}","target":"{mock_arch}","version":"1.4.1","cf4PatchRevision":{revision},"cf4Features":{features}}}}}\n'
   exit 0
 fi
 
@@ -966,7 +974,7 @@ case "$CMD" in
     printf '{{"version":"2.7","ok":true,"command":"list-apps","data":{{"apps":[{{"name":"Notes","pid":101,"process_instance":"macos-proc-v1:1000:1","bundle_id":"com.example.Notes"}}]}}}}\n'
     ;;
   list-windows)
-    printf '{{"version":"2.7","ok":true,"command":"list-windows","data":[{{"id":"w-101","app_name":"Notes","title":"Scratchpad","pid":101,"process_instance":"macos-proc-v1:1000:1","is_focused":true,"minimized":null,"accessible":true,"visible":true}}]}}\n'
+    printf '{{"version":"2.7","ok":true,"command":"list-windows","data":[{{"id":"w-101","app_name":"Notes","title":"Scratchpad","pid":101,"process_instance":"macos-proc-v1:1000:1","is_focused":true,"bounds":{{"x":10,"y":12,"width":200,"height":120}},"scale_factor":2,"minimized":null,"accessible":true,"visible":true}}]}}\n'
     ;;
   snapshot)
     require_arg "--window-id" "$@"
@@ -1029,7 +1037,11 @@ esac
         std::fs::write(&bin_path, script).unwrap();
         std::fs::set_permissions(&bin_path, std::fs::Permissions::from_mode(0o755)).unwrap();
         // Write genuine sibling `.manifest.json` with verified SHA-256 (`Blocker #8`).
-        write_reviewed_manifest(&bin_path);
+        let manifest = write_reviewed_manifest(&bin_path);
+        let mut data: serde_json::Value = serde_json::from_slice(&std::fs::read(&manifest).unwrap()).unwrap();
+        data["cf4PatchRevision"] = revision.into();
+        data["features"] = features;
+        std::fs::write(manifest, serde_json::to_vec(&data).unwrap()).unwrap();
 
         let simulate_cleanup_failure = Arc::new(AtomicBool::new(false));
         let pre_gate_armed = Arc::new(AtomicBool::new(false));

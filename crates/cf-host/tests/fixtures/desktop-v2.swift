@@ -22,6 +22,17 @@ func checkReleased(key: CGKeyCode? = nil) {
     record("released")
 }
 
+// Accept the AX request without changing the value. Readback must stay
+// unverified, with no keyboard retry into the newly focused neighbor.
+final class UnchangedField: NSTextField {
+    weak var neighbor: NSTextField?
+    override func setAccessibilityValue(_ value: Any?) {
+        guard let neighbor = neighbor, window?.makeFirstResponder(neighbor) == true,
+              neighbor.currentEditor() != nil else { exit(7) }
+        record("ax-unchanged")
+    }
+}
+
 final class Pad: NSView {
     func checkCursor(_ event: NSEvent) {
         guard let window = window else { return }
@@ -158,6 +169,16 @@ final class Fixture: NSObject, NSApplicationDelegate {
         }
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) {
             guard !interactive || (self.win.isKeyWindow && NSApp.isActive) else { exit(2) }
+            if CommandLine.arguments.contains("--unchanged") {
+                let field = UnchangedField(frame: NSRect(x: 25, y: 80, width: 290, height: 30))
+                field.setAccessibilityLabel("Fixture editor")
+                content.addSubview(field)
+                let neighbor = NSTextField(frame: NSRect(x: 25, y: 30, width: 290, height: 30))
+                neighbor.setAccessibilityLabel("Fixture neighbor")
+                content.addSubview(neighbor)
+                field.neighbor = neighbor
+                guard self.win.makeFirstResponder(field), field.currentEditor() != nil else { exit(5) }
+            }
             if CommandLine.arguments.contains("--cell-editor") {
                 // A focused editor inside an AXCell takes the guarded PID
                 // keyboard route. Change first responder only on test request.

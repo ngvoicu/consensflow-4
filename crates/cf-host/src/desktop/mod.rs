@@ -1071,8 +1071,11 @@ impl DesktopService {
             BoardCall::DesktopStatus => {
                 run_revalidate(&ctx.revalidate, &mut conn_closed).await?;
                 let env = self.current_env();
-                let availability = self.probe_async(&env).await.availability.map(|v| *v);
+                let mut availability = self.probe_async(&env).await.availability.map(|v| *v);
                 run_revalidate(&ctx.revalidate, &mut conn_closed).await?;
+                if self.is_browser_auth_active() {
+                    availability = Some(Default::default());
+                }
                 Ok(DesktopCallOutcome {
                     reply: BoardReply::DesktopStatus { snapshot: self.snapshot(), availability },
                     hold: None,
@@ -2037,7 +2040,7 @@ mod tests {
     }
 
     impl Desktop for FakeAdapter {
-        fn probe(&self, _cx: ProbeContext) -> BoxFuture<'_, Result<DesktopReadinessView, DesktopEngineError>> {
+        fn probe(&self, cx: ProbeContext) -> BoxFuture<'_, Result<DesktopReadinessView, DesktopEngineError>> {
             let class = self.session_class.lock().unwrap().clone();
             let accessibility_granted = *self.accessibility_granted.lock().unwrap();
             Box::pin(async move {
@@ -2049,7 +2052,14 @@ mod tests {
                     semantic_supported: accessibility_granted != Some(false),
                     image_supported: false,
                     input_supported: accessibility_granted != Some(false),
-                    availability: None,
+                    availability: Some(Box::new(cf_proto::DesktopAvailability {
+                        operations: if cx.browser_auth_active {
+                            vec![]
+                        } else {
+                            vec![cf_proto::DesktopOpKind::ListWindows]
+                        },
+                        ..Default::default()
+                    })),
                     accessibility_granted,
                     screen_recording_granted: None,
                     responsible_app: None,
@@ -2398,8 +2408,14 @@ mod tests {
             worker.execute_desktop_run(call_ctx(1, "alpha", 10, "w1", 1), DesktopOp::ListApps).await
         });
         rx.await.unwrap();
+        let (_peer, peer_open) = crate::browser::BrowserService::desktop_test_browser_in_session(
+            &tmp.path().join("peer"),
+            &tmp.path().join("desktop.lock"),
+            || {},
+        );
         let request = assert_open_blocked(request).await;
         assert_eq!(running.await.unwrap().unwrap().error_code, Some(DesktopErrorCode::CleanupPending));
+        let peer_open = assert_open_blocked(peer_open).await;
         assert_eq!(fake.active_calls.load(Ordering::SeqCst), 0);
         assert!(service.controller().is_cleanup_pending());
         assert_eq!(launches.load(Ordering::SeqCst), 0);
@@ -2409,10 +2425,13 @@ mod tests {
         service.set_reconciler(Arc::new(|_| Err("still pending".into())));
         assert!(!service.reconcile_on_open(&Env::default()));
         let request = assert_open_blocked(request).await;
+        let peer_open = assert_open_blocked(peer_open).await;
         assert_eq!(launches.load(Ordering::SeqCst), 0);
 
         service.set_reconciler(Arc::new(|_| Ok(())));
         assert!(service.reconcile_on_open(&Env::default()));
+        assert!(matches!(peer_open(HostRequest::BrowserAuthOpen { url: None }), HostResponse::BrowserAuth { .. }));
+        assert!(matches!(peer_open(HostRequest::BrowserAuthStop), HostResponse::BrowserAuth { .. }));
         assert!(matches!(request(HostRequest::BrowserAuthOpen { url: None }), HostResponse::BrowserAuth { .. }));
         assert_eq!(launches.load(Ordering::SeqCst), 1);
         assert!(matches!(request(HostRequest::BrowserAuthStop), HostResponse::BrowserAuth { .. }));
@@ -2721,6 +2740,49 @@ mod tests {
         assert_eq!(reply2.error_code, Some(DesktopErrorCode::CleanupPending));
         assert_eq!(reply2.disposition, DesktopActionDisposition::Unknown);
         assert_eq!(svc.snapshot().state, DesktopLeaseState::CleanupFailed);
+    }
+
+    #[tokio::test]
+    async fn peer_status_and_admission_follow_manual_login_through_pending_close() {
+        use crate::browser::BrowserService;
+        use cf_proto::{HostRequest, HostResponse};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let lock = tmp.path().join("desktop.lock");
+        let (_a, request) = BrowserService::desktop_test_browser_with_cleanup(&tmp.path().join("a"), &lock, 2, || {});
+        let (b, _peer) = BrowserService::desktop_test_browser_in_session(&tmp.path().join("b"), &lock, || {});
+        let fake = Arc::new(FakeAdapter::new(FakeBehavior::ImmediateOk));
+        let svc = make_service(&tmp, fake.clone(), Duration::from_secs(1));
+        svc.set_browser(&b);
+        svc.controller().supervise_arm(1, Some("host-a"), Some("boot-1"), Some(10_000)).unwrap();
+        let ctx = || call_ctx(1, "beta", 20, "wb", 1);
+        let available = || async {
+            let BoardReply::DesktopStatus { availability: Some(ops), snapshot } =
+                svc.handle_call_async(ctx(), BoardCall::DesktopStatus).await.unwrap()
+            else {
+                panic!("missing peer status")
+            };
+            assert!(snapshot.armed && snapshot.enabled);
+            ops
+        };
+        let list = || svc.execute_desktop_run(ctx(), DesktopOp::ListWindows { app: None });
+        let initial = available().await;
+        assert!(initial.supports_op(cf_proto::DesktopOpKind::ListWindows));
+        // Merely enabling desktop does not exclude sign-in.
+        assert!(matches!(request(HostRequest::BrowserAuthOpen { url: None }), HostResponse::BrowserAuth { .. }));
+        for pending in [false, true] {
+            if pending {
+                assert!(
+                    matches!(request(HostRequest::BrowserAuthStop), HostResponse::Error {code, ..} if code == "browser-cleanup-pending")
+                );
+            }
+            assert_eq!(available().await, cf_proto::DesktopAvailability::default());
+            assert!(matches!(list().await, Err(BoardError::Refused(message)) if message == SIGN_IN_PAUSE));
+            assert_eq!(fake.total_calls.load(Ordering::SeqCst), 0);
+        }
+        assert!(matches!(request(HostRequest::BrowserAuthStop), HostResponse::BrowserAuth { .. }));
+        assert_eq!(available().await, initial);
+        assert!(list().await.unwrap().ok);
     }
 
     #[tokio::test]

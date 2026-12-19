@@ -42,7 +42,7 @@ pub use playwright::{PlaywrightEngineConfig, PlaywrightLibraryEngine, PINNED_PLA
 
 use crate::board::BoardRuntime;
 use crate::capabilities::{auth_browser_supported, is_headless};
-use crate::desktop::session_lock::{DesktopSessionLock, SessionLockGuard};
+use crate::desktop::session_lock::{DesktopSessionLock, SignInInterlock};
 use crate::server::HostIdentity;
 
 use auth::{
@@ -158,6 +158,9 @@ pub enum BrowserEngineError {
     SessionClosed(String),
     #[error("browser engine error: {0}")]
     Internal(String),
+    /// A manual spawn was attempted but no handle could confirm cleanup.
+    #[error("manual browser launch requires recovery")]
+    ManualLaunchUnconfirmed,
 }
 
 /// Typed failure returned by [`BrowserEngine::provision_in_env`] /
@@ -379,7 +382,9 @@ pub trait BrowserEngine: Send + Sync {
 
     /// Launches one owned browser session evaluated strictly against `env` and an optional display
     /// override (e.g. headless Linux `Xvnc` `DISPLAY`). Defaults to [`BrowserEngine::start`] so
-    /// minimal/mock engines need only implement `start`.
+    /// minimal/mock engines need only implement `start`. For ManualOnly,
+    /// Unavailable and Refused attest no spawn. An error after a spawn
+    /// attempt must preserve the recovery fence (ManualLaunchUnconfirmed).
     fn start_in_env(
         &self,
         launch: BrowserLaunchRequest,
@@ -454,7 +459,7 @@ struct BrowserCore {
     /// Host-level mutex serializing owner auth/viewer lifecycle transitions (`AuthOpen`,
     /// `AuthResume`, `AuthStop`, `AuthClear`, `ViewerStart`, disconnect/watchdog teardown).
     /// The guard stays here across transitions until all manual handles close.
-    auth_op_lock: Mutex<Option<SessionLockGuard>>,
+    auth_op_lock: Mutex<Option<SignInInterlock>>,
     #[cfg(test)]
     test_session: tempfile::TempDir,
     // Desktop workers register under auth_op_lock. Notify them before any sign-in
@@ -487,13 +492,32 @@ struct BrowserCore {
 /// is installed, while local desktop admission is still excluded.
 struct AuthTransition<'a> {
     auth: &'a AuthRegistry,
-    sign_in: std::sync::MutexGuard<'a, Option<SessionLockGuard>>,
+    sign_in: std::sync::MutexGuard<'a, Option<SignInInterlock>>,
+}
+
+impl AuthTransition<'_> {
+    /// The caller has drained and confirmed all previous handles. Bind the
+    /// next ManualOnly process record to a fresh durable reservation.
+    fn reserve_manual(&mut self) -> Result<String, BrowserEngineError> {
+        let lock = self.sign_in.as_mut().ok_or(BrowserEngineError::ManualLaunchUnconfirmed)?;
+        if let Some(previous) = lock.pending().cloned() {
+            lock.clear_verified(&previous).map_err(|_| BrowserEngineError::ManualLaunchUnconfirmed)?;
+        }
+        lock.reserve().map_err(|_| BrowserEngineError::ManualLaunchUnconfirmed)
+    }
 }
 
 impl Drop for AuthTransition<'_> {
     fn drop(&mut self) {
-        if self.sign_in.is_some() && !std::thread::panicking() && self.auth.can_release_sign_in() {
-            self.sign_in.take();
+        if std::thread::panicking() {
+            self.sign_in.take(); // The durable marker stays pending.
+        } else if self.sign_in.is_some() && self.auth.can_release_sign_in() {
+            if let Some(mut lock) = self.sign_in.take() {
+                if let Some(launch) = lock.pending().cloned() {
+                    // A failed removal leaves the marker in place for every home.
+                    let _ = lock.clear_verified(&launch);
+                }
+            }
         }
     }
 }
@@ -506,13 +530,17 @@ impl BrowserCore {
         }
     }
 
-    fn try_sign_in_interlock(&self) -> Option<SessionLockGuard> {
+    fn session_lock(&self) -> DesktopSessionLock {
         let env = self.effective_env();
         #[cfg(test)]
         if env.text(crate::desktop::session_lock::DESKTOP_LOCK_PATH_ENV).is_none() {
-            return DesktopSessionLock::at(self.test_session.path().join("desktop.lock")).try_sign_in_interlock();
+            return DesktopSessionLock::at(self.test_session.path().join("desktop.lock"));
         }
-        DesktopSessionLock::from_env(&env).try_sign_in_interlock()
+        DesktopSessionLock::from_env(&env)
+    }
+
+    fn try_sign_in_interlock(&self) -> Option<SignInInterlock> {
+        self.session_lock().try_sign_in_interlock().filter(|lock| lock.pending().is_none())
     }
 
     fn now_ms(&self) -> u64 {
@@ -930,7 +958,7 @@ pub struct BrowserService {
 /// Owned by the adapter task through cleanup, independent of caller cancellation.
 pub(crate) struct DesktopWorker {
     core: Arc<BrowserCore>,
-    interlock: Option<SessionLockGuard>,
+    interlock: Option<SignInInterlock>,
 }
 
 impl Drop for DesktopWorker {
@@ -1030,7 +1058,7 @@ impl BrowserService {
 
     pub(crate) fn desktop_allowed(&self) -> bool {
         let Ok(_transition) = self.core.auth_op_lock.try_lock() else { return false };
-        self.core.auth.permits_desktop()
+        self.core.auth.permits_desktop() && self.core.session_lock().sign_in_clear()
     }
 
     pub(crate) fn try_desktop_worker(&self) -> Option<(DesktopWorker, broadcast::Receiver<()>)> {
@@ -1503,7 +1531,9 @@ impl BrowserService {
     /// Reaps confirmed stale owned browser/viewer processes recorded in `data_dir` from an earlier
     /// crashed host run using PID + start-identity verification (never kills unrelated processes).
     pub fn reconcile_orphans(&self, data_dir: &Path) -> usize {
-        process::reconcile_orphans(data_dir)
+        let _transition = self.core.auth_transition();
+        let mut interlock = self.core.session_lock().try_sign_in_interlock();
+        process::reconcile_with_sign_in(data_dir, interlock.as_mut())
     }
 
     /// Registers an owner-scoped viewer session so frames stream strictly to `owner.event_tx` and
@@ -1837,21 +1867,31 @@ impl BrowserService {
                                                             None,
                                                             None,
                                                         );
-                                                        let launch = BrowserLaunchRequest {
-                                                            mode: BrowserLaunchMode::ManualOnly,
-                                                            session_key: format!("manual-host-{generation}"),
-                                                            profile_dir: Some(profile_dir),
-                                                            url: validated_url,
-                                                        };
-                                                        match self.core.engine.start_in_env(
-                                                            launch,
-                                                            env,
-                                                            display_for_manual.as_deref(),
-                                                        ) {
+                                                        let started =
+                                                            transition.reserve_manual().and_then(|session_key| {
+                                                                self.core.engine.start_in_env(
+                                                                    BrowserLaunchRequest {
+                                                                        mode: BrowserLaunchMode::ManualOnly,
+                                                                        session_key,
+                                                                        profile_dir: Some(profile_dir),
+                                                                        url: validated_url,
+                                                                    },
+                                                                    env,
+                                                                    display_for_manual.as_deref(),
+                                                                )
+                                                            });
+                                                        match started {
                                                             Err(err) => {
                                                                 drop(manual_reservation);
-                                                                // ManualOnly never launched -> roll back marker ONLY if it wasn't already interrupted.
-                                                                if !was_already_interrupted {
+                                                                // Only a confirmed no-spawn may roll back. After an
+                                                                // ambiguous spawn leave both recovery markers intact.
+                                                                if !matches!(
+                                                                    err,
+                                                                    BrowserEngineError::Unavailable(_)
+                                                                        | BrowserEngineError::Refused(_)
+                                                                ) {
+                                                                    transition.sign_in.take();
+                                                                } else if !was_already_interrupted {
                                                                     self.core
                                                                         .auth
                                                                         .clear_handover_interrupted(&browser_root);
@@ -3169,7 +3209,9 @@ fn safe_authenticated_engine_error(err: &BrowserEngineError) -> &'static str {
         BrowserEngineError::Timeout(_) => "authenticated browser session timed out",
         BrowserEngineError::Cancelled(_) => "authenticated browser session was stopped",
         BrowserEngineError::SessionClosed(_) => "authenticated browser session exited unexpectedly",
-        BrowserEngineError::Internal(_) => "authenticated browser action failed",
+        BrowserEngineError::Internal(_) | BrowserEngineError::ManualLaunchUnconfirmed => {
+            "authenticated browser action failed"
+        }
     }
 }
 
