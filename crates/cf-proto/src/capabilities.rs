@@ -233,7 +233,8 @@ pub struct BrowserLoginRequester {
     pub reason: String,
 }
 
-/// One host-scoped pending login request merged by `(host, profile, origin)` (`m-5611`).
+/// One host-scoped pending login request merged by `(host, profile, origin)` (`m-5611`, `m-6131`).
+/// `open_error` surfaces any actionable host auto-open failure directly on the `For You` item.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
 #[ts(export)]
@@ -247,13 +248,17 @@ pub struct BrowserLoginRequestView {
     pub created_at_ms: u64,
     #[ts(type = "number")]
     pub expires_at_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub open_error: Option<String>,
 }
 
 /// Owner-facing status snapshot of the host-shared authenticated CF4 browser handover session.
 ///
 /// `same_user_notice` carries a plain-language boundary notice stating logins are shared across
 /// projects on this host and that other same-user processes could observe the profile or display
-/// (`m-4556`, `m-5229`).
+/// (`m-4556`, `m-5229`). `active_login_origin` names the canonical origin currently open for
+/// manual sign-in while `state == AwaitingLogin` (`m-6131`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
 #[ts(export)]
@@ -278,6 +283,9 @@ pub struct BrowserAuthSessionView {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     #[ts(as = "Option<Vec<BrowserLoginRequestView>>", optional)]
     pub pending_login_requests: Vec<BrowserLoginRequestView>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub active_login_origin: Option<String>,
 }
 
 /// Active interactive remote browser viewer session (e.g. headless Linux Xvnc-over-SSH stream).
@@ -726,9 +734,10 @@ mod tests {
             }],
             created_at_ms: 100,
             expires_at_ms: 900_100,
+            open_error: Some("Host browser not provisioned yet.".to_owned()),
         };
         let auth_with = BrowserAuthSessionView {
-            state: BrowserAuthState::Idle,
+            state: BrowserAuthState::AwaitingLogin,
             same_user_notice: None,
             persistent_browser_kind: None,
             persistent_browser_label: None,
@@ -737,14 +746,23 @@ mod tests {
             viewer_token_active: false,
             updated_at_ms: 100,
             pending_login_requests: vec![pending_req],
+            active_login_origin: Some("https://example.com".to_owned()),
         };
         let auth_with_val = serde_json::to_value(&auth_with).unwrap();
         assert!(auth_with_val.get("pendingLoginRequests").is_some());
+        assert_eq!(auth_with_val["activeLoginOrigin"], "https://example.com");
+        assert_eq!(auth_with_val["pendingLoginRequests"][0]["openError"], "Host browser not provisioned yet.");
         assert_eq!(serde_json::from_value::<BrowserAuthSessionView>(auth_with_val).unwrap(), auth_with);
 
-        let auth_empty = BrowserAuthSessionView { pending_login_requests: Vec::new(), ..auth_with };
+        let auth_empty = BrowserAuthSessionView {
+            state: BrowserAuthState::Idle,
+            pending_login_requests: Vec::new(),
+            active_login_origin: None,
+            ..auth_with
+        };
         let auth_empty_val = serde_json::to_value(&auth_empty).unwrap();
         assert!(auth_empty_val.get("pendingLoginRequests").is_none());
+        assert!(auth_empty_val.get("activeLoginOrigin").is_none());
         assert_eq!(serde_json::from_value::<BrowserAuthSessionView>(auth_empty_val).unwrap(), auth_empty);
     }
 

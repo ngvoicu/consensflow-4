@@ -1821,12 +1821,29 @@ async fn request_login_returns_at_once_and_owner_sign_in_wakes_the_requester() {
         (slug.as_str(), "w1", Some("T-1"))
     );
     assert_eq!(requester.reason, "Check the account page");
-    assert!(host.engine.snapshot().is_empty(), "a sign-in request never reaches the engine");
+    assert!(
+        !host
+            .engine
+            .snapshot()
+            .iter()
+            .any(|call| matches!(call, RecordedCall::Action(BrowserAction::RequestLogin { .. }))),
+        "a sign-in request action never reaches engine perform()"
+    );
 
-    // 6d. The owner signs in on that page and resumes: the request clears and its requester is woken.
-    let opened =
-        auth_view(owner.request(HostRequest::BrowserAuthOpen { url: Some(request.url.clone()) }).await.unwrap());
-    assert_eq!(opened.state, BrowserAuthState::AwaitingLogin, "{opened:?}");
+    // 6d. `request-login` already auto-opened the host CF4 browser (`AwaitingLogin`); clicking
+    //     `Show browser` (`focus_if_open: true`) keeps the active sign-in intact without calling
+    //     `RequestLogin` on the engine, and single-click `Done` (`BrowserAuthResume`) hands back
+    //     to `Authenticated`, clears the pending request, and wakes w1 with verification guidance!
+    let status_before = auth_view(owner.request(HostRequest::BrowserAuthStatus).await.unwrap());
+    assert_eq!(status_before.state, BrowserAuthState::AwaitingLogin, "{status_before:?}");
+    assert_eq!(status_before.active_login_origin.as_deref(), Some("http://127.0.0.1:3000"));
+    let focused = auth_view(
+        owner
+            .request(HostRequest::BrowserAuthOpen { url: Some(request.url.clone()), focus_if_open: true })
+            .await
+            .unwrap(),
+    );
+    assert_eq!(focused.state, BrowserAuthState::AwaitingLogin, "{focused:?}");
     let resumed = auth_view(owner.request(HostRequest::BrowserAuthResume).await.unwrap());
     assert_eq!(resumed.state, BrowserAuthState::Authenticated, "{resumed:?}");
     assert!(resumed.pending_login_requests.is_empty(), "{resumed:?}");
@@ -1844,13 +1861,15 @@ async fn request_login_returns_at_once_and_owner_sign_in_wakes_the_requester() {
     );
 
     const WOKEN: &str = "Owner completed sign-in on the host CF4 browser for http://127.0.0.1:3000.";
+    const VERIFY_HINT: &str = "verify the intended page is actually accessible via open and inspect";
     let until = tokio::time::Instant::now() + UP_WITHIN;
     loop {
         // Read as the owner, who may read every message of the project.
         let (code, out, err) = host.run_cf4(&slug, &[], &["messages", "--all", "--task", "T-1"], "").await;
         assert_eq!(code, 0, "{err}");
-        if out.split("\n---").any(|message| message.contains("note from board to w1 · T-1") && message.contains(WOKEN))
-        {
+        if out.split("\n---").any(|message| {
+            message.contains("note from board to w1 · T-1") && message.contains(WOKEN) && message.contains(VERIFY_HINT)
+        }) {
             break;
         }
         assert!(tokio::time::Instant::now() < until, "w1 was never told sign-in completed:\n{out}");

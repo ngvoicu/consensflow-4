@@ -1401,7 +1401,7 @@ impl BoardLoginNotifier {
             for req in &resolved {
                 let body = match resolution {
                     LoginResolution::Completed => format!(
-                        "Owner completed sign-in on the host CF4 browser for {}. Recheck access on {} using the authenticated browser target.",
+                        "Owner completed sign-in on the host CF4 browser for {}. Recheck access on {} using the authenticated browser target: verify the intended page is actually accessible via open and inspect before reporting sign-in success.",
                         req.origin, req.origin
                     ),
                     LoginResolution::Dismissed => format!(

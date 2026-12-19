@@ -807,6 +807,7 @@ mod tests {
                     viewer_token_active: false,
                     updated_at_ms: 42,
                     pending_login_requests: Vec::new(),
+                    active_login_origin: None,
                 },
             });
         };

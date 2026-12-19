@@ -103,7 +103,7 @@ impl PendingLoginRequester {
     }
 }
 
-/// Internal record of one host-scoped pending login request merged by canonical `origin` (`m-5611`).
+/// Internal record of one host-scoped pending login request merged by canonical `origin` (`m-5611`, `m-6131`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PendingLoginRequest {
     pub id: String,
@@ -111,18 +111,24 @@ pub struct PendingLoginRequest {
     pub requesters: Vec<PendingLoginRequester>,
     pub created_at_ms: u64,
     pub expires_at_ms: u64,
+    pub open_error: Option<String>,
 }
 
 impl PendingLoginRequest {
+    fn active_url(&self) -> &str {
+        self.requesters.first().map(|r| r.url.as_str()).unwrap_or("")
+    }
+
     fn to_view(&self, host_label: &str) -> BrowserLoginRequestView {
         BrowserLoginRequestView {
             id: self.id.clone(),
             host_label: host_label.to_owned(),
             origin: self.origin.clone(),
-            url: self.requesters.first().map(|r| r.url.clone()).unwrap_or_default(),
+            url: self.active_url().to_owned(),
             requesters: self.requesters.iter().map(PendingLoginRequester::to_view).collect(),
             created_at_ms: self.created_at_ms,
             expires_at_ms: self.expires_at_ms,
+            open_error: self.open_error.clone(),
         }
     }
 }
@@ -164,6 +170,23 @@ enum ControlledSlotState {
     Launching { holder: AuthenticatedHolder, lease_id: u64 },
     Active(Arc<ControlledSessionSlot>),
     Closing { lease_id: u64 },
+}
+
+/// Identity + exact URL of a pending `For You` login request that authorized a `ManualOnly` launch
+/// (prevents stale auto-open or `Show browser` launches after cancellation or same-origin replacement).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExpectedLoginRequest {
+    pub id: String,
+    pub origin: String,
+    pub url: String,
+}
+
+/// Why `AuthRegistry::install_manual_session` rejected a newly-spawned `ManualOnly` browser.
+pub enum InstallManualError {
+    /// A concurrent `Stop`/`Clear`/drain bumped `generation` or left `AwaitingLogin` while launching.
+    Fenced(Arc<dyn OwnedBrowserSession>),
+    /// The auto-opened login request's last requester was cancelled/expired during spawn.
+    LoginRequestCancelled(Arc<dyn OwnedBrowserSession>),
 }
 
 /// Result of atomically checking or reserving exclusive `ControlledPersistent` ownership before
@@ -244,6 +267,11 @@ pub struct HostAuthEntry {
     /// Active manual sign-in handover target, set ONLY while an `AwaitingLogin` manual session is
     /// active and cleared on `Resume`, `Stop`, `Clear`, abort, expiry, or disconnect.
     pub active_handover: Option<ActiveManualHandover>,
+    /// True iff the active `AwaitingLogin` manual session was opened for an agent login request
+    /// (auto-opened by `requestLogin` or opened via `Show browser`), so `Dismiss` or expiry of
+    /// that request cleanly tears down the manual session without interrupting manual Settings
+    /// sessions (`m-6131`).
+    pub opened_for_login_request: bool,
     /// Host-scoped pending agent login requests merged by canonical origin (`m-5611`).
     pub pending_login_requests: Vec<PendingLoginRequest>,
     next_login_request_id: u64,
@@ -264,6 +292,7 @@ impl HostAuthEntry {
             owner_conn_id: None,
             handover_interrupted: false,
             active_handover: None,
+            opened_for_login_request: false,
             pending_login_requests: Vec::new(),
             next_login_request_id: 1,
         }
@@ -293,6 +322,26 @@ impl HostAuthEntry {
 #[derive(Default)]
 pub struct AuthRegistry {
     entry: Arc<Mutex<Option<HostAuthEntry>>>,
+}
+
+/// Snapshot of an active `AwaitingLogin` manual session and its handover target (`m-6131`).
+pub struct ActiveAwaitingLoginInfo {
+    pub manual: Arc<dyn OwnedBrowserSession>,
+    pub active_handover: Option<ActiveManualHandover>,
+}
+
+/// Atomic claim result for `requestLogin` auto-opening the host CF4 browser (`m-6131`, `T-1961`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AutoOpenClaim {
+    /// Atomically claimed `AwaitingLogin` from `prior_state` while `controlled` was `Vacant`.
+    /// No competing agent can reserve `ControlledPersistent` while `state == AwaitingLogin`.
+    Claimed { prior_state: BrowserAuthState, claim_generation: u64 },
+    /// Pending request was already removed/dismissed.
+    NotPending,
+    /// Host is already in `AwaitingLogin` (never interrupt!).
+    AlreadyAwaitingLogin { same_origin: bool },
+    /// Another agent currently holds/launches/closes `ControlledPersistent` (defer without interrupting!).
+    ControlledBusy,
 }
 
 impl AuthRegistry {
@@ -345,7 +394,7 @@ impl AuthRegistry {
         persistent_browser_label: Option<String>,
         persistent_browser_notice: Option<String>,
     ) -> BrowserAuthSessionView {
-        let (state, updated_at_ms, pending_login_requests) = {
+        let (state, updated_at_ms, pending_login_requests, active_login_origin) = {
             let mut guard = self.entry.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
             let entry = guard.get_or_insert_with(|| {
                 let initial = match Self::host_profile_exists_on_disk(browser_root) {
@@ -360,7 +409,15 @@ impl AuthRegistry {
                 .filter(|req| req.expires_at_ms > now_ms)
                 .map(|req| req.to_view(host_label))
                 .collect();
-            (entry.state, entry.updated_at_ms, pending)
+            let active_origin = if entry.state == BrowserAuthState::AwaitingLogin {
+                match &entry.active_handover {
+                    Some(ActiveManualHandover::SpecificOrigin(origin)) => Some(origin.clone()),
+                    _ => None,
+                }
+            } else {
+                None
+            };
+            (entry.state, entry.updated_at_ms, pending, active_origin)
         };
         BrowserAuthSessionView {
             state,
@@ -372,6 +429,7 @@ impl AuthRegistry {
             viewer_token_active,
             updated_at_ms,
             pending_login_requests,
+            active_login_origin,
         }
     }
 
@@ -437,9 +495,168 @@ impl AuthRegistry {
             requesters: vec![requester],
             created_at_ms: now_ms,
             expires_at_ms,
+            open_error: None,
         });
         entry.touch_updated_at(now_ms);
         Ok(id)
+    }
+
+    /// Sets or clears the actionable auto-open error surfaced on a pending login request matched
+    /// strictly by request ID (`m-6131`, `T-1965`), so a cancelled/superseded request can never
+    /// overwrite a replacement request's `open_error` on the same origin.
+    pub fn set_login_request_open_error_by_id(
+        &self,
+        request_id: &str,
+        open_error: Option<String>,
+        now_ms: u64,
+    ) -> bool {
+        let mut guard = self.entry.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Some(entry) = guard.as_mut() else {
+            return false;
+        };
+        let Some(req) = entry.pending_login_requests.iter_mut().find(|req| req.id == request_id) else {
+            return false;
+        };
+        if req.open_error == open_error {
+            return false;
+        }
+        req.open_error = open_error;
+        entry.touch_updated_at(now_ms);
+        true
+    }
+
+    /// Sets or clears the actionable auto-open error surfaced on a pending login request (`m-6131`).
+    pub fn set_login_request_open_error(&self, origin: &str, open_error: Option<String>, now_ms: u64) -> bool {
+        let mut guard = self.entry.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Some(entry) = guard.as_mut() else {
+            return false;
+        };
+        let Some(req) = entry.pending_login_requests.iter_mut().find(|req| req.origin == origin) else {
+            return false;
+        };
+        if req.open_error == open_error {
+            return false;
+        }
+        req.open_error = open_error;
+        entry.touch_updated_at(now_ms);
+        true
+    }
+
+    /// Returns the exact pending login request identity + live URL for `request_id`, if present.
+    pub fn pending_login_for_id(&self, request_id: &str) -> Option<ExpectedLoginRequest> {
+        let guard = self.entry.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.as_ref()?.pending_login_requests.iter().find(|req| req.id == request_id).map(|req| ExpectedLoginRequest {
+            id: req.id.clone(),
+            origin: req.origin.clone(),
+            url: req.active_url().to_owned(),
+        })
+    }
+
+    /// Returns the exact pending login request matching both `origin` and canonical `url`, if present.
+    pub fn pending_login_for_origin_and_url(&self, origin: &str, url: &str) -> Option<ExpectedLoginRequest> {
+        let guard = self.entry.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.as_ref()?.pending_login_requests.iter().find(|req| req.origin == origin && req.active_url() == url).map(
+            |req| ExpectedLoginRequest {
+                id: req.id.clone(),
+                origin: req.origin.clone(),
+                url: req.active_url().to_owned(),
+            },
+        )
+    }
+
+    /// Returns whether the exact pending login request `(id, origin, url)` still exists.
+    pub fn has_pending_login(&self, expected: &ExpectedLoginRequest) -> bool {
+        let guard = self.entry.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.as_ref().is_some_and(|entry| {
+            entry
+                .pending_login_requests
+                .iter()
+                .any(|req| req.id == expected.id && req.origin == expected.origin && req.active_url() == expected.url)
+        })
+    }
+
+    /// Returns the canonical origin of pending login request `request_id`, if present.
+    pub fn pending_login_origin(&self, request_id: &str) -> Option<String> {
+        let guard = self.entry.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.as_ref()?.pending_login_requests.iter().find(|req| req.id == request_id).map(|req| req.origin.clone())
+    }
+
+    /// Atomically checks `pending_login_requests` (strictly by `request_id` + `origin`),
+    /// `AwaitingLogin`, and `ControlledSlotState::Vacant` under `auth.entry` and transitions
+    /// `state -> AwaitingLogin` BEFORE any readiness probe or drain runs so no concurrent agent
+    /// can slip in and launch `ControlledPersistent` during the probe (`m-6131`, `T-1961`, `T-1965`).
+    pub fn try_claim_auto_open_for_login(
+        &self,
+        browser_root: &Path,
+        request_id: &str,
+        origin: &str,
+        now_ms: u64,
+    ) -> AutoOpenClaim {
+        let mut guard = self.entry.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let entry = guard.get_or_insert_with(|| {
+            let initial = match Self::host_profile_exists_on_disk(browser_root) {
+                Ok(true) => BrowserAuthState::Stopped,
+                _ => BrowserAuthState::Idle,
+            };
+            HostAuthEntry::new(initial, now_ms)
+        });
+        if !entry.pending_login_requests.iter().any(|req| req.id == request_id && req.origin == origin) {
+            return AutoOpenClaim::NotPending;
+        }
+        if entry.state == BrowserAuthState::AwaitingLogin {
+            let same_origin = matches!(
+                entry.active_handover,
+                Some(ActiveManualHandover::SpecificOrigin(ref active)) if active == origin
+            );
+            return AutoOpenClaim::AlreadyAwaitingLogin { same_origin };
+        }
+        if !matches!(entry.controlled, ControlledSlotState::Vacant) {
+            return AutoOpenClaim::ControlledBusy;
+        }
+        let prior_state = entry.state;
+        entry.state = BrowserAuthState::AwaitingLogin;
+        entry.generation = entry.generation.saturating_add(1);
+        entry.touch_updated_at(now_ms);
+        AutoOpenClaim::Claimed { prior_state, claim_generation: entry.generation }
+    }
+
+    /// Restores `prior_state` if a claimed auto-open failed before `launch_manual_browser_locked`
+    /// ran (e.g. `persistent_runtime_ready` failed) and no newer transition superseded `claim_generation`.
+    pub fn rollback_auto_open_claim(&self, claim_generation: u64, prior_state: BrowserAuthState, now_ms: u64) {
+        let mut guard = self.entry.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(entry) = guard.as_mut() {
+            if entry.generation == claim_generation
+                && entry.state == BrowserAuthState::AwaitingLogin
+                && entry.manual_session.is_none()
+            {
+                entry.state = prior_state;
+                entry.generation = entry.generation.saturating_add(1);
+                entry.touch_updated_at(now_ms);
+            }
+        }
+    }
+
+    /// Returns the active `AwaitingLogin` manual session and handover target, if any (`m-6131`).
+    pub fn active_awaiting_login_info(&self) -> Option<ActiveAwaitingLoginInfo> {
+        let guard = self.entry.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let entry = guard.as_ref()?;
+        if entry.state != BrowserAuthState::AwaitingLogin {
+            return None;
+        }
+        let manual = entry.manual_session.as_ref().map(Arc::clone)?;
+        Some(ActiveAwaitingLoginInfo { manual, active_handover: entry.active_handover.clone() })
+    }
+
+    /// Returns `true` iff the active `AwaitingLogin` manual browser was opened for a pending login
+    /// request matching `origin` (so `Dismiss` or expiry of that request cleanly ends the manual
+    /// session while preserving manual Settings sessions, `m-6131`).
+    pub fn should_close_manual_for_login_origin(&self, origin: &str) -> bool {
+        let guard = self.entry.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.as_ref().is_some_and(|entry| {
+            entry.state == BrowserAuthState::AwaitingLogin
+                && entry.opened_for_login_request
+                && matches!(&entry.active_handover, Some(ActiveManualHandover::SpecificOrigin(active)) if active == origin)
+        })
     }
 
     /// Removes and returns one pending login request matching `request_id`, if present.
@@ -487,25 +704,37 @@ impl AuthRegistry {
 
     /// Removes matching requesters from all pending login requests, recomputes each surviving
     /// request's active URL from its remaining requesters, and drops any request whose `requesters`
-    /// becomes empty. Returns `true` iff anything was removed.
-    pub fn remove_login_requesters_where(&self, now_ms: u64, pred: impl Fn(&PendingLoginRequester) -> bool) -> bool {
+    /// becomes empty. Returns `(changed, removed_origins)` where `removed_origins` names origins
+    /// whose LAST requester was removed (`m-6131`, `T-1961`).
+    pub fn remove_login_requesters_where(
+        &self,
+        now_ms: u64,
+        pred: impl Fn(&PendingLoginRequester) -> bool,
+    ) -> (bool, Vec<String>) {
         let mut guard = self.entry.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let Some(entry) = guard.as_mut() else {
-            return false;
+            return (false, Vec::new());
         };
         let mut changed = false;
-        for req in &mut entry.pending_login_requests {
+        let mut removed_origins = Vec::new();
+        let mut keep = Vec::with_capacity(entry.pending_login_requests.len());
+        for mut req in entry.pending_login_requests.drain(..) {
             let before = req.requesters.len();
             req.requesters.retain(|r| !pred(r));
             if req.requesters.len() != before {
                 changed = true;
             }
+            if req.requesters.is_empty() {
+                removed_origins.push(req.origin);
+            } else {
+                keep.push(req);
+            }
         }
-        entry.pending_login_requests.retain(|req| !req.requesters.is_empty());
+        entry.pending_login_requests = keep;
         if changed {
             entry.touch_updated_at(now_ms);
         }
-        changed
+        (changed, removed_origins)
     }
 
     /// Atomically transitions the host auth state to `Authenticated`, resolves pending login
@@ -521,6 +750,7 @@ impl AuthRegistry {
         entry.awaiting_login_since = None;
         entry.awaiting_login_headless = false;
         entry.owner_conn_id = None;
+        entry.opened_for_login_request = false;
 
         match entry.active_handover.take() {
             Some(ActiveManualHandover::SpecificOrigin(origin)) => {
@@ -553,6 +783,7 @@ impl AuthRegistry {
         entry.awaiting_login_headless = false;
         entry.owner_conn_id = None;
         entry.active_handover = None;
+        entry.opened_for_login_request = false;
         std::mem::take(&mut entry.pending_login_requests)
     }
 
@@ -575,6 +806,7 @@ impl AuthRegistry {
                 entry.awaiting_login_since = None;
                 entry.awaiting_login_headless = false;
                 entry.owner_conn_id = None;
+                entry.opened_for_login_request = false;
             }
         }
         let mut sessions = std::mem::take(&mut entry.pending_cleanup);
@@ -587,6 +819,7 @@ impl AuthRegistry {
         }
         if let Some(manual) = entry.manual_session.take() {
             entry.active_handover = None;
+            entry.opened_for_login_request = false;
             sessions.push(manual);
         }
         (entry.generation, sessions)
@@ -612,9 +845,9 @@ impl AuthRegistry {
         Ok(())
     }
 
-    /// Rejects a foreign client connection (`Some(caller) != Some(bound)`) from invoking
-    /// `BrowserAuthResume`, `BrowserAuthClear`, or `BrowserAuthStop` while another window owns an
-    /// active `AwaitingLogin` session on this host.
+    /// Rejects a foreign or unidentified client connection (`caller != Some(bound)`) from invoking
+    /// `BrowserAuthResume`, `BrowserAuthClear`, `BrowserAuthStop`, or `BrowserLoginDismiss` while
+    /// another window owns an active `AwaitingLogin` session on this host.
     pub fn check_active_awaiting_login_owner(&self, conn_id: Option<u64>) -> Result<(), String> {
         let guard = self.entry.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let Some(entry) = guard.as_ref() else {
@@ -622,7 +855,7 @@ impl AuthRegistry {
         };
         if entry.state == BrowserAuthState::AwaitingLogin {
             if let Some(existing) = entry.owner_conn_id {
-                if conn_id.is_some_and(|caller| caller != existing) {
+                if conn_id != Some(existing) {
                     return Err("another window owns this active sign-in session".to_owned());
                 }
             }
@@ -800,11 +1033,15 @@ impl AuthRegistry {
         entry.awaiting_login_headless = false;
         entry.owner_conn_id = None;
         entry.active_handover = None;
+        entry.opened_for_login_request = false;
         entry.pending_cleanup.extend(unclosed);
     }
 
-    /// Stores the active manual sign-in session if generation still matches.
-    /// Returns `Err(session)` if a concurrent stop/clear already fenced this generation.
+    /// Stores the active manual sign-in session if generation still matches and, when authorized
+    /// by a pending `For You` login request (`expected_login`), that exact request `(id, origin, url)`
+    /// STILL exists under the lock. Returns `Err(InstallManualError::*)` carrying the unstored
+    /// session so the caller closes it immediately.
+    #[allow(clippy::too_many_arguments)]
     pub fn install_manual_session(
         &self,
         expected_generation: u64,
@@ -812,20 +1049,34 @@ impl AuthRegistry {
         headless: bool,
         owner_conn_id: Option<u64>,
         handover: ActiveManualHandover,
+        expected_login: Option<&ExpectedLoginRequest>,
         now_ms: u64,
-    ) -> Result<(), Arc<dyn OwnedBrowserSession>> {
+    ) -> Result<(), InstallManualError> {
         let mut guard = self.entry.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let Some(entry) = guard.as_mut() else {
-            return Err(session);
+            return Err(InstallManualError::Fenced(session));
         };
         if entry.generation != expected_generation || entry.state != BrowserAuthState::AwaitingLogin {
-            return Err(session);
+            return Err(InstallManualError::Fenced(session));
+        }
+        // Atomically re-verify the EXACT authorizing pending login request `(id, origin, url)` at
+        // install time (`T-1963` #4, `T-1965`): rejects both last-requester cancellation AND
+        // same-origin replacement by a different tenant path while `start_in_env` ran!
+        if let Some(expected) = expected_login {
+            if !entry
+                .pending_login_requests
+                .iter()
+                .any(|req| req.id == expected.id && req.origin == expected.origin && req.active_url() == expected.url)
+            {
+                return Err(InstallManualError::LoginRequestCancelled(session));
+            }
         }
         entry.manual_session = Some(session);
         entry.awaiting_login_since = Some(Instant::now());
         entry.awaiting_login_headless = headless;
         entry.owner_conn_id = owner_conn_id;
         entry.active_handover = Some(handover);
+        entry.opened_for_login_request = expected_login.is_some();
         entry.touch_updated_at(now_ms);
         Ok(())
     }
@@ -842,6 +1093,7 @@ impl AuthRegistry {
             entry.awaiting_login_headless = false;
             entry.owner_conn_id = None;
             entry.active_handover = None;
+            entry.opened_for_login_request = false;
         }
         entry.generation
     }

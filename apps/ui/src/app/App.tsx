@@ -20,7 +20,7 @@ import {
 } from "../host/updates";
 import { InboxRead, type InboxShown } from "../state/inboxRead";
 import { BoardPage, BoardRailAttention, BoardRailLinks, useApprovalReviews } from "./Board";
-import { newerBrowserAuth } from "./browser";
+import { BrowserViewerModal, newerBrowserAuth } from "./browser";
 import { ChiefColumn } from "./ChiefColumn";
 import { BoardRailReports } from "./Cooldowns";
 import {
@@ -46,7 +46,6 @@ import { MachineSwitcher } from "./MachineSwitcher";
 import { FoldButton, Icon, ICONS, Problem } from "./parts";
 import {
   AppSettingsDialog,
-  BrowserAuthDialog,
   DescribeDialog,
   NewProjectDialog,
   ProjectMemoryDialog,
@@ -74,12 +73,6 @@ type WindowDialog =
   | { kind: "newProject" }
   | { kind: "specs" }
   | { kind: "memory" }
-  /**
-   * The host's CF4 browser, opened for an agent's sign-in request: on the page it asked for
-   * (`initialUrl`), and opened there by itself on the connection the request was pressed on
-   * (`autoOpenOn`) and no other, so a later connection to the host opens nothing a second time.
-   */
-  | { kind: "browser"; initialUrl: string; autoOpenOn: string }
   | { kind: "appSettings"; section: SettingsSection }
   | { kind: "addMachine" }
   | { kind: "machineSettings" }
@@ -90,7 +83,7 @@ type WindowDialog =
 /**
  * Whether a dialog is about the project `slug` while it is the one shown: its stack, specs,
  * memory and Team inbox, and what was opened for it by name. The window's own (machines, updates, a
- * new project, the host's CF4 browser, the app's settings) are not.
+ * new project, the app's settings) are not.
  */
 function dialogOfProject(dialog: WindowDialog, slug: string): boolean {
   switch (dialog.kind) {
@@ -287,16 +280,47 @@ export function App({
   browserReachNow.current = browserReach;
   const [browserAuthTold, setBrowserAuthTold] = useState<{ session: BrowserAuthSessionView; reach: number } | null>(null);
   const browserAuth = browserAuthTold?.reach === browserReach ? browserAuthTold.session : null;
+  const browserAuthLatest = useRef<{ session: BrowserAuthSessionView; reach: number } | null>(null);
+  if (browserAuthLatest.current?.reach !== browserReach) {
+    browserAuthLatest.current = null;
+  }
+  const browserAuthSeq = useRef(0);
+  const [browserViewerOpen, setBrowserViewerOpen] = useState(false);
+  /** Persistent host-level browser cleanup warning (e.g. Dismiss removed the strip while browser teardown stayed pending). */
+  const [browserWarning, setBrowserWarning] = useState<string | null>(null);
+  /** Active login requests for which the headless remote viewer was already auto-opened in this window. */
+  const autoViewedLogins = useRef(new Set<string>());
   /**
    * Takes what the host told of its browser on the reach it was asked for, or listened for, on:
    * never what lands on a later reach or while the host is not reached, and never a snapshot
-   * older than the one held.
+   * older than the one held. Returns `true` iff accepted as current.
    */
-  const tellBrowserAuth = useCallback((reach: number, next: BrowserAuthSessionView) => {
-    if (reach === browserReachNow.current) {
-      setBrowserAuthTold((was) => ({ session: newerBrowserAuth(was?.reach === reach ? was.session : null, next), reach }));
+  const tellBrowserAuth = useCallback((reach: number, next: BrowserAuthSessionView): boolean => {
+    if (reach !== browserReachNow.current) {
+      return false;
     }
+    const current = browserAuthLatest.current?.reach === reach ? browserAuthLatest.current.session : null;
+    if (current !== null && next.updatedAtMs < current.updatedAtMs) {
+      return false;
+    }
+    browserAuthLatest.current = { session: next, reach };
+    setBrowserAuthTold((was) => ({ session: newerBrowserAuth(was?.reach === reach ? was.session : null, next), reach }));
+    return true;
   }, []);
+  const refreshBrowserAuth = useCallback(
+    (reach: number) => {
+      const seq = browserAuthSeq.current;
+      void link
+        .request({ op: "browserAuthStatus" })
+        .then((answer) => {
+          if (answer.kind === "browserAuth" && browserAuthSeq.current === seq) {
+            tellBrowserAuth(reach, answer.session);
+          }
+        })
+        .catch(() => undefined);
+    },
+    [link, tellBrowserAuth],
+  );
   // Told by the host as it changes, and read on each reach of it: what changed while it was gone was not told.
   useEffect(() => {
     if (browserReach === null) {
@@ -317,21 +341,142 @@ export function App({
       .catch(() => undefined);
     return off;
   }, [link, browserReach, tellBrowserAuth]);
+
+  const activeHeadlessLoginRequest =
+    browserReach !== null &&
+    browserAuth?.state === "awaitingLogin" &&
+    browserAuth.interactiveViewerAvailable &&
+    browserAuth.activeLoginOrigin !== undefined
+      ? (browserAuth.pendingLoginRequests ?? []).find((one) => one.origin === browserAuth.activeLoginOrigin) ?? null
+      : null;
+
+  // On headless hosts, open the remote viewer once per new active login request ID without
+  // interrupting an already-open viewer or re-auto-opening after the owner closes it.
+  useEffect(() => {
+    if (!activeHeadlessLoginRequest || browserViewerOpen || browserAuth?.viewerTokenActive) {
+      return;
+    }
+    const key = `${activeMachineId}:${activeHeadlessLoginRequest.id}:${activeHeadlessLoginRequest.createdAtMs}`;
+    if (autoViewedLogins.current.has(key)) {
+      return;
+    }
+    autoViewedLogins.current.add(key);
+    setBrowserViewerOpen(true);
+  }, [activeMachineId, activeHeadlessLoginRequest, browserViewerOpen, browserAuth?.viewerTokenActive]);
+
+  // Unmount the remote viewer immediately when disconnected or when manual sign-in ends.
+  useEffect(() => {
+    if (browserViewerOpen && (browserReach === null || browserAuth?.state !== "awaitingLogin" || !browserAuth.interactiveViewerAvailable)) {
+      setBrowserViewerOpen(false);
+    }
+  }, [browserViewerOpen, browserReach, browserAuth?.state, browserAuth?.interactiveViewerAvailable]);
+
+  // Clear host-scoped browser warning when switching machines/disconnecting or once browser reaches a clean state.
+  useEffect(() => {
+    setBrowserWarning(null);
+  }, [browserReach]);
+  useEffect(() => {
+    if (browserAuth?.state === "authenticated" || browserAuth?.state === "idle") {
+      setBrowserWarning(null);
+    }
+  }, [browserAuth?.state]);
+
+  /**
+   * Brings/focuses or reopens the host's CF4 browser for a pending login request (`focus_if_open: true`).
+   * On headless hosts, ensures the remote manual browser is open/focused first (reopening it cleanly
+   * if the user closed Chrome inside Xvnc) and then opens `BrowserViewerModal`.
+   */
+  const showBrowserLogin = async (request: BrowserLoginRequestView): Promise<string | null> => {
+    const reach = browserReachNow.current;
+    if (reach === null) {
+      return `${activeMachineLabel} is not reached`;
+    }
+    browserAuthSeq.current += 1;
+    try {
+      const answer = await link.request({ op: "browserAuthOpen", url: request.url, focus_if_open: true });
+      if (reach !== browserReachNow.current) {
+        return null;
+      }
+      if (answer.kind !== "browserAuth") {
+        refreshBrowserAuth(reach);
+        return answer.kind === "error" ? answer.message : `the host answered ${answer.kind}`;
+      }
+      if (tellBrowserAuth(reach, answer.session)) {
+        setBrowserWarning(null);
+        const host = request.hostLabel || activeMachineLabel;
+        if (answer.session.state === "awaitingLogin" && answer.session.interactiveViewerAvailable) {
+          autoViewedLogins.current.add(`${activeMachineId}:${request.id}:${request.createdAtMs}`);
+          setBrowserViewerOpen(true);
+          setSaid(`CF4 browser opened on ${host}. Sign in in the remote viewer, then click Done.`);
+        } else {
+          setSaid(`CF4 browser shown on ${host}. Sign in there, then click Done.`);
+        }
+      }
+      return null;
+    } catch (error) {
+      return reach === browserReachNow.current ? (error instanceof Error ? error.message : String(error)) : null;
+    }
+  };
+
+  /** Completes manual sign-in in one click and hands the browser back to waiting agents (`browserAuthResume`). */
+  const completeBrowserLogin = async (_request: BrowserLoginRequestView): Promise<string | null> => {
+    const reach = browserReachNow.current;
+    if (reach === null) {
+      return `${activeMachineLabel} is not reached`;
+    }
+    browserAuthSeq.current += 1;
+    try {
+      const answer = await link.request({ op: "browserAuthResume" });
+      if (reach !== browserReachNow.current) {
+        return null;
+      }
+      if (answer.kind !== "browserAuth") {
+        refreshBrowserAuth(reach);
+        return answer.kind === "error" ? answer.message : `the host answered ${answer.kind}`;
+      }
+      if (tellBrowserAuth(reach, answer.session)) {
+        setBrowserWarning(null);
+        setSaid("Sign-in complete: agents resumed with the saved CF4 browser session.");
+      }
+      return null;
+    } catch (error) {
+      return reach === browserReachNow.current ? (error instanceof Error ? error.message : String(error)) : null;
+    }
+  };
+
   /** Dismisses an agent's request for a sign-in. Answers why the host did not, or `null` when it did. */
   const dismissLoginRequest = async (request: BrowserLoginRequestView): Promise<string | null> => {
     const reach = browserReachNow.current;
     if (reach === null) {
       return `${activeMachineLabel} is not reached`;
     }
+    browserAuthSeq.current += 1;
     try {
       const answer = await link.request({ op: "browserLoginDismiss", request_id: request.id });
-      if (answer.kind !== "browserAuth") {
-        return answer.kind === "error" ? answer.message : `the host answered ${answer.kind}`;
+      if (reach !== browserReachNow.current) {
+        return null;
       }
-      tellBrowserAuth(reach, answer.session);
+      if (answer.kind !== "browserAuth") {
+        refreshBrowserAuth(reach);
+        const message = answer.kind === "error" ? answer.message : `the host answered ${answer.kind}`;
+        const latest = browserAuthLatest.current?.reach === reach ? browserAuthLatest.current.session : browserAuth;
+        const stillPending = (latest?.pendingLoginRequests ?? []).some((one) => one.id === request.id);
+        // When Dismiss already removed the pending request (e.g. `browser-cleanup-pending`, or a
+        // `browserAuthChanged` event unmounted the strip before the error landed), surface the
+        // warning in the persistent App banner so it is never lost or prefixed with "Not dismissed".
+        if ((answer.kind === "error" && answer.code === "browser-cleanup-pending") || !stillPending) {
+          setBrowserWarning(message);
+          return null;
+        }
+        return message;
+      }
+      if (tellBrowserAuth(reach, answer.session)) {
+        setBrowserWarning(null);
+        setSaid(`Dismissed sign-in request for ${request.origin}.`);
+      }
       return null;
     } catch (error) {
-      return error instanceof Error ? error.message : String(error);
+      return reach === browserReachNow.current ? (error instanceof Error ? error.message : String(error)) : null;
     }
   };
   // Machines left with Computer Use live on them. Kept on the machine come to, until dismissed.
@@ -900,10 +1045,18 @@ export function App({
         </button>
       </header>
 
-      {computerUse.warnings.length > 0 || hostLine || showBanners || inboxItems.length > 0 ? (
+      {computerUse.warnings.length > 0 || browserWarning !== null || hostLine || showBanners || inboxItems.length > 0 ? (
         <div className="shell-banners">
           {/* First in the stack: a warning of Computer Use is not pushed down by what else is said here. */}
           <ComputerUseWarnings warnings={computerUse.warnings} />
+          {browserWarning !== null ? (
+            <p className="browser-auth-banner" role="alert">
+              <span>{browserWarning}</span>
+              <button type="button" className="quiet-button" onClick={() => setBrowserWarning(null)}>
+                Dismiss
+              </button>
+            </p>
+          ) : null}
           {state.kind === "noHost" ? (
             <p className="host-down" role="alert">
               <strong>
@@ -1109,7 +1262,11 @@ export function App({
                           logins: {
                             pending: browserAuth?.pendingLoginRequests ?? [],
                             hostLabel: activeMachineLabel,
-                            onOpen: (request) => setDialog({ kind: "browser", initialUrl: request.url, autoOpenOn: connection }),
+                            state: browserAuth?.state,
+                            activeLoginOrigin: browserAuth?.activeLoginOrigin,
+                            sameUserNotice: browserAuth?.sameUserNotice,
+                            onShowBrowser: showBrowserLogin,
+                            onDone: completeBrowserLogin,
                             onDismiss: dismissLoginRequest,
                           },
                         }}
@@ -1327,21 +1484,17 @@ export function App({
           onClose={closeDialog}
         />
       ) : null}
-      {dialog?.kind === "browser" ? (
-        <BrowserAuthDialog
-          // Another machine, or the same one connected to anew: its own host CF4 browser, read afresh.
-          key={connection}
+      {browserViewerOpen && browserReach !== null && browserAuth?.state === "awaitingLogin" && browserAuth.interactiveViewerAvailable ? (
+        <BrowserViewerModal
+          key={browserReach}
           bridge={link}
           hostLabel={activeMachineLabel}
-          supported={canBrowserUse}
-          canCapabilities={canHostCapabilities}
-          reach={browserReach}
-          session={browserAuth}
-          onSession={tellBrowserAuth}
-          initialUrl={dialog.initialUrl}
-          autoOpen={dialog.autoOpenOn === connection}
-          onSaid={setSaid}
-          onClose={closeDialog}
+          onClose={() => setBrowserViewerOpen(false)}
+          onStopped={() => {
+            if (browserReachNow.current === browserReach) {
+              refreshBrowserAuth(browserReach);
+            }
+          }}
         />
       ) : null}
       {dialog?.kind === "appSettings" ? (

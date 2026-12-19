@@ -2,6 +2,7 @@
 import type { BrowserLoginRequester } from "./BrowserLoginRequester";
 
 /**
- * One host-scoped pending login request merged by `(host, profile, origin)` (`m-5611`).
+ * One host-scoped pending login request merged by `(host, profile, origin)` (`m-5611`, `m-6131`).
+ * `open_error` surfaces any actionable host auto-open failure directly on the `For You` item.
  */
-export type BrowserLoginRequestView = { id: string, hostLabel: string, origin: string, url: string, requesters: Array<BrowserLoginRequester>, createdAtMs: number, expiresAtMs: number, };
+export type BrowserLoginRequestView = { id: string, hostLabel: string, origin: string, url: string, requesters: Array<BrowserLoginRequester>, createdAtMs: number, expiresAtMs: number, openError?: string, };

@@ -47,8 +47,8 @@ use crate::server::HostIdentity;
 use auth::{
     clear_host_profile_dir, close_all_and_partition, close_and_confirm, ensure_host_profile_dir,
     verify_profile_storage_initialized, verify_profile_storage_writable, verify_profile_unlocked, ActiveManualHandover,
-    AuthRegistry, AuthenticatedHolder, ControlledAcquire, ControlledSessionSlot, LoginResolution, PendingLoginRequest,
-    PendingLoginRequester, CONTROLLED_CLOSE_DEADLINE_MS, MANUAL_CLOSE_DEADLINE_MS,
+    AuthRegistry, AuthenticatedHolder, AutoOpenClaim, ControlledAcquire, ControlledSessionSlot, LoginResolution,
+    PendingLoginRequest, PendingLoginRequester, CONTROLLED_CLOSE_DEADLINE_MS, MANUAL_CLOSE_DEADLINE_MS,
 };
 use diagnostics::DIAG_CLOSE_DEADLINE_MS;
 use process::{resolve_browser_root, ActiveDiagnosticRegistry, StartGate, StartScope};
@@ -68,8 +68,6 @@ pub const DEFAULT_DISPOSABLE_IDLE_TIMEOUT: Duration = Duration::from_secs(600);
 /// Default watchdog timeout for unattached headless `AwaitingLogin` (`Xvnc` + `ManualOnly`)
 /// sessions when the owner disconnects before calling `BrowserViewerStart`.
 pub const DEFAULT_AWAITING_LOGIN_TIMEOUT: Duration = Duration::from_secs(300);
-/// Bounded wait during `BrowserAuthResume` to observe a manual browser's own clean exit (no SIGKILL).
-const MANUAL_CLEAN_EXIT_WAIT_MS: u64 = 500;
 /// Bounded shutdown deadline for disposable browser sessions.
 const DISPOSABLE_CLOSE_DEADLINE_MS: u64 = 4_000;
 /// Bounded wait for in-flight `engine.start_in_env` reservations to self-close on `Stop`/`AuthOpen`.
@@ -216,6 +214,25 @@ pub trait OwnedBrowserSession: Send + Sync {
         kind: BrowserDiagnosticKind,
         url: Option<&str>,
     ) -> Result<BrowserDiagnosticResult, BrowserEngineError>;
+
+    /// Non-destructively reports whether a manual sign-in session is still running (`m-6131`).
+    fn is_running(&self) -> bool {
+        false
+    }
+
+    /// Best-effort brings an already-running manual sign-in browser window to the foreground
+    /// without restarting, reloading, or discarding in-progress user input (`m-6131`).
+    fn focus_window(&self) -> Result<bool, BrowserEngineError> {
+        Ok(false)
+    }
+
+    /// Requests a graceful close of an open manual sign-in browser (NEVER `SIGKILL` /
+    /// `TerminateProcess`) and waits boundedly up to `timeout_ms` for positive clean exit
+    /// (`CleanZero`) so cookies and session storage flush cleanly before handover (`m-6131`).
+    /// Defaults to [`Self::wait_clean_exit`] for synthetic mock sessions.
+    fn close_gracefully(&self, timeout_ms: u64) -> Result<CleanExitStatus, BrowserEngineError> {
+        self.wait_clean_exit(timeout_ms)
+    }
 
     /// Checks whether a manual sign-in session exited cleanly on its own (exit status 0) within
     /// `timeout_ms` WITHOUT sending termination signals. Defaults to `CleanZero` for synthetic
@@ -592,13 +609,49 @@ impl BrowserCore {
         }
     }
 
-    /// Removes expired pending login requests, publishes a fresh `BrowserAuthChanged`, and notifies
-    /// all waiting requesters via board notes. Must NEVER be called while holding `auth_op_lock`,
-    /// `auth.entry`, `auth_publish_lock`, or any `StartReservation`.
+    /// Shared cleanup for abandoned auto-opened (`opened_for_login_request == true`) manual sign-in
+    /// sessions whose LAST requester was removed (by expiry, task cancel/accept, member stop, or
+    /// project close/remove/archive). Preserves merged requests with surviving requesters, manual
+    /// Settings sessions, and sessions with an actively attached remote viewer (`m-6131`, `T-1961`).
+    fn cleanup_abandoned_login_manual_sessions(&self, abandoned_origins: &[String]) -> bool {
+        if abandoned_origins.is_empty()
+            || !abandoned_origins.iter().any(|origin| self.auth.should_close_manual_for_login_origin(origin))
+        {
+            return false;
+        }
+        let _auth_guard = self.auth_op_lock.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if self.viewer_manager.has_active_viewer()
+            || !abandoned_origins.iter().any(|origin| self.auth.should_close_manual_for_login_origin(origin))
+        {
+            return false;
+        }
+        let env = self.effective_env();
+        let browser_root = self.browser_root_in(&env);
+        let next_state = match AuthRegistry::host_profile_exists_on_disk(&browser_root) {
+            Ok(true) => BrowserAuthState::Stopped,
+            _ => BrowserAuthState::Idle,
+        };
+        let now_ms = self.now_ms();
+        self.start_gate.bump_host_auth();
+        let (_, sessions) = self.auth.fence_and_detach_for_cleanup(Some(next_state), now_ms);
+        let (unclosed, _) = close_all_and_partition(sessions, MANUAL_CLOSE_DEADLINE_MS);
+        if !unclosed.is_empty() {
+            self.auth.retain_pending_cleanup(unclosed, self.now_ms());
+        }
+        let _ = self.stop_host_viewer_and_display();
+        true
+    }
+
+    /// Removes expired pending login requests, cleanly tears down any abandoned auto-opened manual
+    /// session owned by an expired request (when no remote viewer is attached), publishes a fresh
+    /// `BrowserAuthChanged`, and notifies all waiting requesters via board notes. Must NEVER be
+    /// called while holding `auth_op_lock`, `auth.entry`, `auth_publish_lock`, or any `StartReservation`.
     fn reap_expired_login_requests(&self) -> usize {
         let expired = self.auth.take_expired_login_requests(self.now_ms());
         let count = expired.len();
         if count > 0 {
+            let expired_origins: Vec<String> = expired.iter().map(|req| req.origin.clone()).collect();
+            let _ = self.cleanup_abandoned_login_manual_sessions(&expired_origins);
             let _ = self.publish_auth_changed_current();
             self.notify_login_requests(expired, LoginResolution::Expired);
         }
@@ -1004,21 +1057,28 @@ impl BrowserService {
     }
 
     /// Removes pending login requesters belonging to `project_id` without sending wake notes
-    /// (called on `ProjectClose`, `ProjectRemove`, and `ProjectArchive`), publishing a fresh
-    /// `BrowserAuthChanged` snapshot if anything changed.
+    /// (called on `ProjectClose`, `ProjectRemove`, and `ProjectArchive`), cleanly tearing down any
+    /// abandoned auto-opened manual browser when the last requester for its origin is removed, and
+    /// publishing a fresh `BrowserAuthChanged` snapshot if anything changed.
     pub(crate) fn remove_login_requesters_for_project(&self, project_id: i64) {
-        if self.core.auth.remove_login_requesters_where(self.core.now_ms(), |r| r.project_id == project_id) {
+        let (changed, removed_origins) =
+            self.core.auth.remove_login_requesters_where(self.core.now_ms(), |r| r.project_id == project_id);
+        let closed_manual = self.core.cleanup_abandoned_login_manual_sessions(&removed_origins);
+        if changed || closed_manual {
             let _ = self.core.publish_auth_changed_current();
         }
     }
 
     /// Removes pending login requesters belonging to `(project_id, task_id)` without sending wake
-    /// notes (called on `TaskCancel`, `TaskAccept`, and `TaskDelete`), publishing a fresh
-    /// `BrowserAuthChanged` snapshot if anything changed.
+    /// notes (called on `TaskCancel`, `TaskAccept`, and `TaskDelete`), cleanly tearing down any
+    /// abandoned auto-opened manual browser when the last requester for its origin is removed, and
+    /// publishing a fresh `BrowserAuthChanged` snapshot if anything changed.
     pub(crate) fn remove_login_requesters_for_task(&self, project_id: i64, task_id: i64) {
-        if self.core.auth.remove_login_requesters_where(self.core.now_ms(), |r| {
+        let (changed, removed_origins) = self.core.auth.remove_login_requesters_where(self.core.now_ms(), |r| {
             r.project_id == project_id && r.task_id == Some(task_id)
-        }) {
+        });
+        let closed_manual = self.core.cleanup_abandoned_login_manual_sessions(&removed_origins);
+        if changed || closed_manual {
             let _ = self.core.publish_auth_changed_current();
         }
     }
@@ -1254,11 +1314,12 @@ impl BrowserService {
             drop(close_res);
         }
 
-        if self
+        let (removed_any, removed_origins) = self
             .core
             .auth
-            .remove_login_requesters_where(self.core.now_ms(), |r| r.project_incarnation == project_incarnation)
-        {
+            .remove_login_requesters_where(self.core.now_ms(), |r| r.project_incarnation == project_incarnation);
+        let closed_manual = self.core.cleanup_abandoned_login_manual_sessions(&removed_origins);
+        if removed_any || closed_manual {
             auth_changed = true;
         }
         if auth_changed {
@@ -1332,9 +1393,11 @@ impl BrowserService {
             stopped += 1;
         }
 
-        if self.core.auth.remove_login_requesters_where(self.core.now_ms(), |r| {
+        let (removed_any, removed_origins) = self.core.auth.remove_login_requesters_where(self.core.now_ms(), |r| {
             r.member_id == Some(member_id) && (task_id.is_none() || r.task_id == task_id)
-        }) {
+        });
+        let closed_manual = self.core.cleanup_abandoned_login_manual_sessions(&removed_origins);
+        if removed_any || closed_manual {
             auth_changed = true;
         }
         if auth_changed {
@@ -1551,8 +1614,12 @@ impl BrowserService {
         interrupted_detail: Option<&str>,
     ) -> HostResponse {
         let now_ms = self.core.now_ms();
+        // NEVER force-kill on Resume (`T-1961` Blocker #2): detach the manual session and retain
+        // it in `pending_cleanup` whenever its root or helper process tree is still running (or
+        // cannot be confirmed empty), so explicit `Stop`/`Clear` or shutdown cleans it up without
+        // `Resume` ever escalating to `SIGKILL` / `TerminateProcess`.
         if let Some(detached) = self.core.auth.detach_manual_if_current(gen) {
-            if close_and_confirm(detached.as_ref(), MANUAL_CLOSE_DEADLINE_MS).is_err() {
+            if detached.is_running() {
                 self.core.auth.retain_pending_cleanup(vec![detached], now_ms);
             }
         }
@@ -1574,10 +1641,193 @@ impl BrowserService {
         }
     }
 
-    /// Handles owner-only host-level `HostRequest::BrowserAuth*` and `HostRequest::BrowserViewer*`
-    /// requests delegated from `server.rs`. For `BrowserViewerStart` / `BrowserViewerInput` /
-    /// `BrowserViewerStop`, `server.rs` always supplies `viewer_owner = Some(ViewerOwner { conn_id,
-    /// event_tx })`.
+    /// Launches a standalone `ManualOnly` CF4 browser strictly under `self.core.auth_op_lock`,
+    /// shared by both explicit `BrowserAuthOpen` (`Show browser` / Settings) and automatic opening
+    /// on `BrowserAction::RequestLogin` (`m-6131`).
+    #[allow(clippy::too_many_arguments)]
+    fn launch_manual_browser_locked(
+        &self,
+        browser_root: &Path,
+        env: &Env,
+        host_os: &str,
+        validated_url: Option<String>,
+        handover_target: ActiveManualHandover,
+        owner_conn_id: Option<u64>,
+        expected_login: Option<&auth::ExpectedLoginRequest>,
+    ) -> Result<(), (String, String, bool)> {
+        let headless = is_headless(host_os, env);
+        // Step 1: Atomically fence & drain all active controlled/manual/pending sessions,
+        // host diagnostics, and in-flight `HostAuth` starts FIRST, then re-sweep.
+        let generation = self
+            .drain_host_auth_with_retention(Some(BrowserAuthState::AwaitingLogin), MANUAL_CLOSE_DEADLINE_MS)
+            .map_err(|detail| {
+                (
+                    "browser-cleanup-pending".to_owned(),
+                    format!("failed to stop active browser/diagnostic processes before sign-in: {detail}"),
+                    true,
+                )
+            })?;
+
+        // Revalidate that the exact authorizing pending login request `(id, origin, url)` still
+        // exists BEFORE touching disk, writing the interruption marker, or spawning (`T-1963` #4, `T-1965`).
+        if let Some(expected) = expected_login {
+            if !self.core.auth.has_pending_login(expected) {
+                let next_state = match AuthRegistry::host_profile_exists_on_disk(browser_root) {
+                    Ok(true) => BrowserAuthState::Stopped,
+                    _ => BrowserAuthState::Idle,
+                };
+                let _ = self.core.stop_host_viewer_and_display();
+                self.core.auth.set_state(next_state, self.core.now_ms());
+                return Err((
+                    "login-request-cancelled".to_owned(),
+                    "sign-in request was cancelled before browser launch".to_owned(),
+                    true,
+                ));
+            }
+        }
+
+        // Step 2: Prepare host-owned single persistent profile directory (symlink-checked).
+        let profile_dir = match ensure_host_profile_dir(browser_root) {
+            Ok(dir) => dir,
+            Err(msg) => {
+                let _ = self.core.stop_host_viewer_and_display();
+                self.core.auth.set_state(BrowserAuthState::Stopped, self.core.now_ms());
+                return Err(("invalid-profile-path".to_owned(), msg, true));
+            }
+        };
+
+        // Step 2b: Persist the handover-pending marker BEFORE launching `ManualOnly`, failing
+        // closed if the marker cannot be written so disconnect, watchdog, manual `Stop`, or host
+        // crash mid-login can NEVER later grant `Authenticated` without a positive `CleanZero` exit.
+        let was_already_interrupted =
+            match self.core.auth.mark_handover_pending_for_launch(browser_root, self.core.now_ms()) {
+                Ok(was) => was,
+                Err(msg) => {
+                    let _ = self.core.stop_host_viewer_and_display();
+                    self.core.auth.set_state(BrowserAuthState::Stopped, self.core.now_ms());
+                    return Err(("invalid-profile-path".to_owned(), msg, true));
+                }
+            };
+
+        // Step 3: On headless Linux, bind manual browser strictly to this host's private Xvnc
+        // display (never silently redirect to laptop!).
+        let is_headless_linux = host_os == "linux" && headless;
+        let display_for_manual = if let Some(existing) = self.core.viewer_manager.active_display() {
+            Some(existing)
+        } else if is_headless_linux {
+            match self.core.viewer_manager.ensure_display(
+                DEFAULT_VIEWER_WIDTH,
+                DEFAULT_VIEWER_HEIGHT,
+                browser_root,
+                env,
+            ) {
+                Ok((disp, _sock)) => Some(disp),
+                Err((code, message)) => {
+                    if !was_already_interrupted {
+                        self.core.auth.clear_handover_interrupted(browser_root);
+                    }
+                    self.core.auth.set_state(BrowserAuthState::Idle, self.core.now_ms());
+                    return Err((code, message, true));
+                }
+            }
+        } else {
+            None
+        };
+
+        // Step 4: Reserve StartGate (`HostAuth`, host-scoped) and launch standalone ManualOnly
+        // browser (no driver, no debug pipe/port, no capture).
+        let manual_reservation = self.core.start_gate.reserve(StartScope::HostAuth, None, None, None);
+        let launch = BrowserLaunchRequest {
+            mode: BrowserLaunchMode::ManualOnly,
+            session_key: format!("manual-host-{generation}"),
+            profile_dir: Some(profile_dir),
+            url: validated_url,
+        };
+        let sess = match self.core.engine.start_in_env(launch, env, display_for_manual.as_deref()) {
+            Ok(sess) => sess,
+            Err(err) => {
+                drop(manual_reservation);
+                if !was_already_interrupted {
+                    self.core.auth.clear_handover_interrupted(browser_root);
+                }
+                // ALWAYS tear down any prior active viewer & Xvnc display on failed reopen so
+                // another connection can never inherit an orphaned display.
+                let _ = self.core.stop_host_viewer_and_display();
+                self.core.auth.set_state(BrowserAuthState::Stopped, self.core.now_ms());
+                return Err(("browser-unavailable".to_owned(), sanitize_error_message(&err.to_string()), true));
+            }
+        };
+
+        let manual_session: Arc<dyn OwnedBrowserSession> = Arc::from(sess);
+        if !manual_reservation.is_valid() {
+            if close_and_confirm(manual_session.as_ref(), MANUAL_CLOSE_DEADLINE_MS).is_err() {
+                self.core.auth.retain_pending_cleanup(vec![manual_session], self.core.now_ms());
+            }
+            let _ = self.core.stop_host_viewer_and_display();
+            drop(manual_reservation);
+            return Err((
+                "browser-cleanup-pending".to_owned(),
+                "manual browser launch was cancelled by a concurrent stop".to_owned(),
+                true,
+            ));
+        }
+        if let Err(err) = self.core.auth.install_manual_session(
+            generation,
+            manual_session,
+            is_headless_linux,
+            owner_conn_id,
+            handover_target,
+            expected_login,
+            self.core.now_ms(),
+        ) {
+            let (stale, request_gone) = match err {
+                auth::InstallManualError::LoginRequestCancelled(s) => (s, true),
+                auth::InstallManualError::Fenced(s) => (s, false),
+            };
+            let close_ok = close_and_confirm(stale.as_ref(), MANUAL_CLOSE_DEADLINE_MS).is_ok();
+            if !close_ok {
+                self.core.auth.retain_pending_cleanup(vec![stale], self.core.now_ms());
+            }
+            let _ = self.core.stop_host_viewer_and_display();
+            drop(manual_reservation);
+            if request_gone {
+                // `engine.start_in_env` already spawned Chrome against `host-profile`, and
+                // `close_and_confirm` only confirms termination (possibly forced), NEVER a
+                // clean `CleanZero` exit. Preserve `.cf4-handover-interrupted` (`auth.rs:796-799`,
+                // `T-1965`) so a subsequent `Resume` (even after restart) requires a fresh clean exit!
+                if self.core.auth.current_state(browser_root) == BrowserAuthState::AwaitingLogin {
+                    let next_state = match AuthRegistry::host_profile_exists_on_disk(browser_root) {
+                        Ok(true) => BrowserAuthState::Stopped,
+                        _ => BrowserAuthState::Idle,
+                    };
+                    self.core.auth.set_state(next_state, self.core.now_ms());
+                }
+                return Err((
+                    "login-request-cancelled".to_owned(),
+                    "sign-in request was cancelled during browser launch".to_owned(),
+                    true,
+                ));
+            }
+            return Err((
+                "browser-cleanup-pending".to_owned(),
+                "manual browser launch was superseded by a concurrent stop".to_owned(),
+                true,
+            ));
+        }
+        drop(manual_reservation);
+        if is_headless_linux {
+            // Start/wake the background watchdog so an unattached headless Xvnc + manual browser
+            // never leaks if the owner disconnects before calling BrowserViewerStart.
+            self.reaper.ensure_started(&self.core);
+        }
+        Ok(())
+    }
+
+    /// Handles owner-only host-level `HostRequest::BrowserAuth*`, `HostRequest::BrowserLogin*`,
+    /// and `HostRequest::BrowserViewer*` requests delegated from `server.rs`. For
+    /// `BrowserAuthOpen`, `BrowserLoginDismiss`, `BrowserViewerStart`, `BrowserViewerInput`, and
+    /// `BrowserViewerStop`, `server.rs` supplies `viewer_owner = Some(ViewerOwner { conn_id,
+    /// event_tx })` so owner-scoped binding and disconnect cleanup stay enforced.
     pub(crate) fn handle_host_request(
         &self,
         req: HostRequest,
@@ -1600,16 +1850,40 @@ impl BrowserService {
                 let session = self.auth_status_view(&browser_root, env, viewer_avail, viewer_active);
                 HostResponse::BrowserAuth { session }
             }
-            HostRequest::BrowserAuthOpen { url } => {
-                let (validated_url, handover_target) = match url {
+            HostRequest::BrowserAuthOpen { url, focus_if_open } => {
+                let (validated_url, handover_target, target_origin) = match url {
                     Some(raw) => match validate_login_request_url(&raw) {
-                        Ok((u, origin)) => (Some(u), ActiveManualHandover::SpecificOrigin(origin)),
+                        Ok((u, origin)) => {
+                            (Some(u), ActiveManualHandover::SpecificOrigin(origin.clone()), Some(origin))
+                        }
                         Err(msg) => return HostResponse::Error { code: "invalid-url".to_owned(), message: msg },
                     },
-                    None => (None, ActiveManualHandover::UnspecifiedUrl),
+                    None => (None, ActiveManualHandover::UnspecifiedUrl, None),
                 };
 
                 let _ = self.core.reap_expired_login_requests();
+
+                // Bind `Show browser` (`focus_if_open: true` with a specific URL) strictly to the
+                // matching pending `For You` login request `(id, origin, url)` BEFORE probing so a
+                // vanished or replaced request can NEVER silently turn into an untracked Settings
+                // browser launch (`T-1965`).
+                let expected_login = if focus_if_open {
+                    if let (Some(origin), Some(u)) = (target_origin.as_deref(), validated_url.as_deref()) {
+                        match self.core.auth.pending_login_for_origin_and_url(origin, u) {
+                            Some(expected) => Some(expected),
+                            None => {
+                                return HostResponse::Error {
+                                    code: "login-request-cancelled".to_owned(),
+                                    message: "that sign-in request is no longer pending".to_owned(),
+                                };
+                            }
+                        }
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
 
                 let headless = is_headless(&identity.os, env);
                 let has_explicit_xvnc = env.path("CF4_XVNC_BIN").is_some_and(|p| p.is_file());
@@ -1635,205 +1909,106 @@ impl BrowserService {
                     let owner_conn_id = viewer_owner.as_ref().map(|o| o.conn_id);
                     if let Err(message) = self.core.auth.check_auth_open_owner(owner_conn_id) {
                         (Some(HostResponse::Error { code: "browser-auth-busy".to_owned(), message }), false)
-                    } else {
-                        // Step 1: Atomically fence & drain all active controlled/manual/pending sessions,
-                        // host diagnostics, and in-flight `HostAuth` starts FIRST, then re-sweep.
-                        match self.drain_host_auth_with_retention(
-                            Some(BrowserAuthState::AwaitingLogin),
-                            MANUAL_CLOSE_DEADLINE_MS,
-                        ) {
-                            Err(detail) => (
+                    } else if focus_if_open {
+                        // `Show browser` from `For You`: bring an already-running manual browser
+                        // for the same sign-in to the front without restarting or discarding
+                        // in-progress input, NEVER interrupt an active `AwaitingLogin` handover
+                        // for another origin (even if the owner already closed the browser window
+                        // and hasn't clicked `Done` yet!), refuse if the bound request vanished or
+                        // changed during the probe (`T-1965`), and reopen cleanly if closed.
+                        if expected_login.as_ref().is_some_and(|expected| !self.core.auth.has_pending_login(expected)) {
+                            (
                                 Some(HostResponse::Error {
-                                    code: "browser-cleanup-pending".to_owned(),
-                                    message: format!(
-                                        "failed to stop active browser/diagnostic processes before sign-in: {detail}"
-                                    ),
+                                    code: "login-request-cancelled".to_owned(),
+                                    message: "sign-in request was cancelled before browser launch".to_owned(),
                                 }),
-                                true,
-                            ),
-                            Ok(generation) => {
-                                // Step 2: Prepare host-owned single persistent profile directory (symlink-checked).
-                                match ensure_host_profile_dir(&browser_root) {
-                                    Err(msg) => {
-                                        let _ = self.core.stop_host_viewer_and_display();
-                                        self.core.auth.set_state(BrowserAuthState::Stopped, self.core.now_ms());
-                                        (
-                                            Some(HostResponse::Error {
-                                                code: "invalid-profile-path".to_owned(),
-                                                message: msg,
-                                            }),
-                                            true,
-                                        )
+                                false,
+                            )
+                        } else {
+                            let existing_awaiting = self.core.auth.active_awaiting_login_info();
+                            let conflict_msg = existing_awaiting.as_ref().and_then(|info| {
+                                match (&info.active_handover, &target_origin) {
+                                    (Some(ActiveManualHandover::SpecificOrigin(active)), Some(target))
+                                        if active != target =>
+                                    {
+                                        Some(format!(
+                                            "Another sign-in is currently open in the CF4 browser ({active}). Finish (Done) or dismiss it first."
+                                        ))
                                     }
-                                    Ok(profile_dir) => {
-                                        // Step 2b: Persist the handover-pending marker BEFORE launching `ManualOnly`,
-                                        // failing closed if the marker cannot be written so disconnect, watchdog, manual
-                                        // `Stop`, or host crash mid-login can NEVER later grant `Authenticated` without a
-                                        // positive `CleanZero` exit.
-                                        match self
-                                            .core
-                                            .auth
-                                            .mark_handover_pending_for_launch(&browser_root, self.core.now_ms())
-                                        {
-                                            Err(msg) => {
-                                                let _ = self.core.stop_host_viewer_and_display();
-                                                self.core.auth.set_state(BrowserAuthState::Stopped, self.core.now_ms());
-                                                (
-                                                    Some(HostResponse::Error {
-                                                        code: "invalid-profile-path".to_owned(),
-                                                        message: msg,
-                                                    }),
-                                                    true,
-                                                )
-                                            }
-                                            Ok(was_already_interrupted) => {
-                                                // Step 3: On headless Linux, bind manual browser strictly to this host's private
-                                                // Xvnc display (never silently redirect to laptop!).
-                                                let is_headless_linux = identity.os == "linux" && headless;
-                                                let display_res =
-                                                    if let Some(existing) = self.core.viewer_manager.active_display() {
-                                                        Ok(Some(existing))
-                                                    } else if is_headless_linux {
-                                                        self.core
-                                                            .viewer_manager
-                                                            .ensure_display(
-                                                                DEFAULT_VIEWER_WIDTH,
-                                                                DEFAULT_VIEWER_HEIGHT,
-                                                                &browser_root,
-                                                                env,
-                                                            )
-                                                            .map(|(disp, _sock)| Some(disp))
-                                                    } else {
-                                                        Ok(None)
-                                                    };
-
-                                                match display_res {
-                                                    Err((code, message)) => {
-                                                        if !was_already_interrupted {
-                                                            self.core.auth.clear_handover_interrupted(&browser_root);
-                                                        }
-                                                        self.core
-                                                            .auth
-                                                            .set_state(BrowserAuthState::Idle, self.core.now_ms());
-                                                        (Some(HostResponse::Error { code, message }), true)
-                                                    }
-                                                    Ok(display_for_manual) => {
-                                                        // Step 4: Reserve StartGate (`HostAuth`, host-scoped) and launch standalone
-                                                        // ManualOnly browser (no driver, no debug pipe/port, no capture).
-                                                        let manual_reservation = self.core.start_gate.reserve(
-                                                            StartScope::HostAuth,
-                                                            None,
-                                                            None,
-                                                            None,
-                                                        );
-                                                        let launch = BrowserLaunchRequest {
-                                                            mode: BrowserLaunchMode::ManualOnly,
-                                                            session_key: format!("manual-host-{generation}"),
-                                                            profile_dir: Some(profile_dir),
-                                                            url: validated_url,
-                                                        };
-                                                        match self.core.engine.start_in_env(
-                                                            launch,
-                                                            env,
-                                                            display_for_manual.as_deref(),
-                                                        ) {
-                                                            Err(err) => {
-                                                                drop(manual_reservation);
-                                                                // ManualOnly never launched -> roll back marker ONLY if it wasn't already interrupted.
-                                                                if !was_already_interrupted {
-                                                                    self.core
-                                                                        .auth
-                                                                        .clear_handover_interrupted(&browser_root);
-                                                                }
-                                                                // ALWAYS tear down any prior active viewer & Xvnc display on failed reopen
-                                                                // so another connection can never inherit an orphaned display.
-                                                                let _ = self.core.stop_host_viewer_and_display();
-                                                                self.core.auth.set_state(
-                                                                    BrowserAuthState::Stopped,
-                                                                    self.core.now_ms(),
-                                                                );
-                                                                (
-                                                                    Some(HostResponse::Error {
-                                                                        code: "browser-unavailable".to_owned(),
-                                                                        message: sanitize_error_message(
-                                                                            &err.to_string(),
-                                                                        ),
-                                                                    }),
-                                                                    true,
-                                                                )
-                                                            }
-                                                            Ok(sess) => {
-                                                                let manual_session: Arc<dyn OwnedBrowserSession> =
-                                                                    Arc::from(sess);
-                                                                if !manual_reservation.is_valid() {
-                                                                    if close_and_confirm(
-                                                                        manual_session.as_ref(),
-                                                                        MANUAL_CLOSE_DEADLINE_MS,
-                                                                    )
-                                                                    .is_err()
-                                                                    {
-                                                                        self.core.auth.retain_pending_cleanup(
-                                                                            vec![manual_session],
-                                                                            self.core.now_ms(),
-                                                                        );
-                                                                    }
-                                                                    let _ = self.core.stop_host_viewer_and_display();
-                                                                    drop(manual_reservation);
-                                                                    (
-                                                                        Some(HostResponse::Error {
-                                                                            code: "browser-cleanup-pending".to_owned(),
-                                                                            message: "manual browser launch was cancelled by a concurrent stop".to_owned(),
-                                                                        }),
-                                                                        true,
-                                                                    )
-                                                                } else if let Err(stale) =
-                                                                    self.core.auth.install_manual_session(
-                                                                        generation,
-                                                                        manual_session,
-                                                                        is_headless_linux,
-                                                                        owner_conn_id,
-                                                                        handover_target,
-                                                                        self.core.now_ms(),
-                                                                    )
-                                                                {
-                                                                    if close_and_confirm(
-                                                                        stale.as_ref(),
-                                                                        MANUAL_CLOSE_DEADLINE_MS,
-                                                                    )
-                                                                    .is_err()
-                                                                    {
-                                                                        self.core.auth.retain_pending_cleanup(
-                                                                            vec![stale],
-                                                                            self.core.now_ms(),
-                                                                        );
-                                                                    }
-                                                                    let _ = self.core.stop_host_viewer_and_display();
-                                                                    drop(manual_reservation);
-                                                                    (
-                                                                        Some(HostResponse::Error {
-                                                                            code: "browser-cleanup-pending".to_owned(),
-                                                                            message: "manual browser launch was superseded by a concurrent stop".to_owned(),
-                                                                        }),
-                                                                        true,
-                                                                    )
-                                                                } else {
-                                                                    drop(manual_reservation);
-                                                                    if is_headless_linux {
-                                                                        // Start/wake the background watchdog so an unattached headless Xvnc + manual
-                                                                        // browser never leaks if the owner disconnects before calling BrowserViewerStart.
-                                                                        self.reaper.ensure_started(&self.core);
-                                                                    }
-                                                                    (None, true)
-                                                                }
-                                                            }
-                                                        }
-                                                    }
-                                                }
-                                            }
+                                    (Some(ActiveManualHandover::UnspecifiedUrl), Some(_)) => Some(
+                                        "A manual CF4 browser session is currently open from Settings. Resume or stop it in Settings first."
+                                            .to_owned(),
+                                    ),
+                                    _ => None,
+                                }
+                            });
+                            if let Some(message) = conflict_msg {
+                                (Some(HostResponse::Error { code: "browser-auth-busy".to_owned(), message }), false)
+                            } else if let Some(info) = existing_awaiting.filter(|info| info.manual.is_running()) {
+                                if let Some(cid) = owner_conn_id {
+                                    self.core.auth.bind_awaiting_login_owner_if_unset(cid);
+                                }
+                                let _ = info.manual.focus_window();
+                                if let Some(ref expected) = expected_login {
+                                    let _ = self.core.auth.set_login_request_open_error_by_id(
+                                        &expected.id,
+                                        None,
+                                        self.core.now_ms(),
+                                    );
+                                } else if let Some(origin) = target_origin.as_deref() {
+                                    let _ =
+                                        self.core.auth.set_login_request_open_error(origin, None, self.core.now_ms());
+                                }
+                                self.core.auth.touch_updated_at(self.core.now_ms());
+                                (None, true)
+                            } else {
+                                match self.launch_manual_browser_locked(
+                                    &browser_root,
+                                    env,
+                                    &identity.os,
+                                    validated_url,
+                                    handover_target,
+                                    owner_conn_id,
+                                    expected_login.as_ref(),
+                                ) {
+                                    Ok(()) => {
+                                        if let Some(ref expected) = expected_login {
+                                            let _ = self.core.auth.set_login_request_open_error_by_id(
+                                                &expected.id,
+                                                None,
+                                                self.core.now_ms(),
+                                            );
+                                        } else if let Some(origin) = target_origin.as_deref() {
+                                            let _ = self.core.auth.set_login_request_open_error(
+                                                origin,
+                                                None,
+                                                self.core.now_ms(),
+                                            );
                                         }
+                                        (None, true)
                                     }
+                                    Err((code, message, ch)) => (Some(HostResponse::Error { code, message }), ch),
                                 }
                             }
+                        }
+                    } else {
+                        match self.launch_manual_browser_locked(
+                            &browser_root,
+                            env,
+                            &identity.os,
+                            validated_url,
+                            handover_target,
+                            owner_conn_id,
+                            None,
+                        ) {
+                            Ok(()) => {
+                                if let Some(origin) = target_origin.as_deref() {
+                                    let _ =
+                                        self.core.auth.set_login_request_open_error(origin, None, self.core.now_ms());
+                                }
+                                (None, true)
+                            }
+                            Err((code, message, ch)) => (Some(HostResponse::Error { code, message }), ch),
                         }
                     }
                 };
@@ -1866,15 +2041,17 @@ impl BrowserService {
                     if let Err(message) = self.core.auth.check_active_awaiting_login_owner(caller_conn_id) {
                         (Some(HostResponse::Error { code: "browser-auth-busy".to_owned(), message }), false, Vec::new())
                     } else {
-                        // Step 1: Positive clean-exit verification on any active ManualOnly browser!
-                        // NEVER force-kill an open manual browser on Resume (`eval-bcu-04b` §4), and NEVER
-                        // grant `Authenticated` if OS credential storage failed (`m-5361` E).
-                        // Clear the handover-pending marker ONLY after `CleanZero`, healthy OS credential
-                        // storage, AND `verify_profile_unlocked` ALL succeed!
+                        // Step 1: Single-click graceful close & positive clean-exit verification on
+                        // any active ManualOnly browser (`m-6131`)! Requests graceful close
+                        // (`SIGTERM` on Unix / `WM_CLOSE` on Windows — NEVER `SIGKILL` /
+                        // `TerminateProcess`) so Chromium flushes cookies/storage cleanly and exits
+                        // with status 0 (`CleanZero`). Still refuses `browser-still-open` without
+                        // force-killing if the browser ignores graceful close, and NEVER grants
+                        // `Authenticated` if OS credential storage failed (`m-5361` E).
                         let mut verified_fresh_clean_zero = false;
                         let mut early_err: Option<(HostResponse, bool)> = None;
                         if let Some((gen, manual)) = self.core.auth.peek_manual_session() {
-                            match manual.wait_clean_exit(MANUAL_CLEAN_EXIT_WAIT_MS) {
+                            match manual.close_gracefully(MANUAL_CLOSE_DEADLINE_MS) {
                                 Ok(CleanExitStatus::StillRunning) => {
                                     early_err = Some((
                                         HostResponse::Error {
@@ -1921,10 +2098,35 @@ impl BrowserService {
 
                         if let Some((err_resp, err_changed)) = early_err {
                             (Some(err_resp), err_changed, Vec::new())
+                        } else if !verified_fresh_clean_zero && self.core.auth.has_pending_cleanup() {
+                            // Step 2a (`T-1963` Blocker #2): NEVER run destructive `close()` /
+                            // `SIGKILL` on retained `pending_cleanup` handles during `Resume`!
+                            // Refuse immediately and retain ownership for explicit `Stop`/`Clear`/`Open`.
+                            (
+                                Some(HostResponse::Error {
+                                    code: "browser-cleanup-pending".to_owned(),
+                                    message: "browser cleanup is still pending; retry Stop or Clear before resuming"
+                                        .to_owned(),
+                                }),
+                                false,
+                                Vec::new(),
+                            )
+                        } else if !verified_fresh_clean_zero && self.core.auth.is_handover_interrupted(&browser_root) {
+                            // Step 2b (`T-1963` Blocker #2): Refuse interrupted Resume BEFORE any
+                            // destructive `drain_host_auth_with_retention` so a repeated Resume
+                            // never force-kills or bypasses fresh clean-exit verification.
+                            (
+                                Some(HostResponse::Error {
+                                    code: "browser-handover-interrupted".to_owned(),
+                                    message: "previous sign-in was interrupted; reopen the CF4 browser and close it cleanly before resuming".to_owned(),
+                                }),
+                                false,
+                                Vec::new(),
+                            )
                         } else if let Err(detail) =
                             self.drain_host_auth_with_retention(None, CONTROLLED_CLOSE_DEADLINE_MS)
                         {
-                            // Step 2: Drain any remaining controlled/pending/viewer/diagnostic sessions (retaining on CleanupPending!).
+                            // Step 3: Drain any remaining controlled/pending/viewer/diagnostic sessions (retaining on CleanupPending!).
                             (
                                 Some(HostResponse::Error {
                                     code: "browser-cleanup-pending".to_owned(),
@@ -1933,18 +2135,6 @@ impl BrowserService {
                                     ),
                                 }),
                                 true,
-                                Vec::new(),
-                            )
-                        } else if !verified_fresh_clean_zero && self.core.auth.is_handover_interrupted(&browser_root) {
-                            // Step 3: Refuse Resume if a previous sign-in was interrupted or aborted (disconnect,
-                            // watchdog, manual Stop, host crash, credential-store failure, or non-zero exit)
-                            // until a fresh sign-in exits cleanly!
-                            (
-                                Some(HostResponse::Error {
-                                    code: "browser-handover-interrupted".to_owned(),
-                                    message: "previous sign-in was interrupted; reopen the CF4 browser and close it cleanly before resuming".to_owned(),
-                                }),
-                                false,
                                 Vec::new(),
                             )
                         } else {
@@ -2173,16 +2363,52 @@ impl BrowserService {
                     };
                 }
                 let _ = self.core.reap_expired_login_requests();
-                let dismissed = self.core.auth.dismiss_login_request(trimmed, self.core.now_ms());
-                let session = if let Some(req) = dismissed {
+                let caller_conn_id = viewer_owner.as_ref().map(|o| o.conn_id);
+                let (err_resp, dismissed) = {
+                    let _auth_guard = self.core.auth_op_lock.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                    if let Some(origin) = self.core.auth.pending_login_origin(trimmed) {
+                        let closes_manual = self.core.auth.should_close_manual_for_login_origin(&origin);
+                        if closes_manual {
+                            if let Err(message) = self.core.auth.check_active_awaiting_login_owner(caller_conn_id) {
+                                (Some(HostResponse::Error { code: "browser-auth-busy".to_owned(), message }), None)
+                            } else {
+                                let req = self.core.auth.dismiss_login_request(trimmed, self.core.now_ms());
+                                let next_state = match AuthRegistry::host_profile_exists_on_disk(&browser_root) {
+                                    Ok(true) => BrowserAuthState::Stopped,
+                                    _ => BrowserAuthState::Idle,
+                                };
+                                let drain_err = self
+                                    .drain_host_auth_with_retention(Some(next_state), MANUAL_CLOSE_DEADLINE_MS)
+                                    .err()
+                                    .map(|detail| HostResponse::Error {
+                                        code: "browser-cleanup-pending".to_owned(),
+                                        message: format!(
+                                            "Sign-in request dismissed, but stopping the CF4 browser is still pending: {detail}"
+                                        ),
+                                    });
+                                (drain_err, req)
+                            }
+                        } else {
+                            (None, self.core.auth.dismiss_login_request(trimmed, self.core.now_ms()))
+                        }
+                    } else {
+                        (None, None)
+                    }
+                };
+                if let Some(req) = dismissed {
                     let session = self.publish_auth_changed(&browser_root, env, viewer_avail);
                     self.core.notify_login_requests(vec![req], LoginResolution::Dismissed);
-                    session
+                    if let Some(err) = err_resp {
+                        return err;
+                    }
+                    HostResponse::BrowserAuth { session }
+                } else if let Some(err) = err_resp {
+                    err
                 } else {
                     let viewer_active = self.core.viewer_manager.has_active_viewer();
-                    self.auth_status_view(&browser_root, env, viewer_avail, viewer_active)
-                };
-                HostResponse::BrowserAuth { session }
+                    let session = self.auth_status_view(&browser_root, env, viewer_avail, viewer_active);
+                    HostResponse::BrowserAuth { session }
+                }
             }
             HostRequest::BrowserViewerStart { cols, rows } => {
                 #[cfg(all(test, unix))]
@@ -2456,18 +2682,17 @@ impl BrowserService {
 
         // Yield ONLY this requester's own ControlledPersistent session so the host profile is ready
         // for owner sign-in — NEVER close another agent's controlled session and NEVER touch any
-        // Isolated disposable session!
+        // Isolated disposable session! If yielding fails with `CleanupPending`, STILL register the
+        // login request with an actionable `open_error` so the owner sees it in `For You` and can
+        // retry `Show browser` or Stop/Clear safely (`T-1961` Blocker #6).
+        let mut yield_cleanup_error: Option<String> = None;
         let _close_res = self.core.start_gate.reserve_close(StartScope::HostAuth, Some(project_incarnation));
         if let Some((slot, close_guard)) = self.core.auth.take_controlled_if_held_by(holder) {
-            if close_and_confirm(slot.session.as_ref(), CONTROLLED_CLOSE_DEADLINE_MS).is_err() {
+            if let Err(detail) = close_and_confirm(slot.session.as_ref(), CONTROLLED_CLOSE_DEADLINE_MS) {
                 self.core.auth.retain_pending_cleanup(vec![Arc::clone(&slot.session)], self.core.now_ms());
-                drop(close_guard);
-                drop(_close_res);
-                drop(reservation);
-                let _ = self.core.publish_auth_changed_current();
-                return Err(BoardError::Refused(
-                    "authenticated browser session cleanup is pending; ask the owner to retry Stop or Clear".to_owned(),
-                ));
+                yield_cleanup_error = Some(sanitize_error_message(&format!(
+                    "authenticated browser session cleanup is still pending ({detail}); retry Show browser or Stop/Clear in Settings"
+                )));
             }
             drop(close_guard);
         }
@@ -2480,8 +2705,12 @@ impl BrowserService {
         if !reservation.is_valid() || !live_check() {
             drop(reservation);
             if !expired.is_empty() {
+                let expired_origins: Vec<String> = expired.iter().map(|req| req.origin.clone()).collect();
+                let _ = self.core.cleanup_abandoned_login_manual_sessions(&expired_origins);
                 let _ = self.core.publish_auth_changed_current();
                 self.core.notify_login_requests(expired, LoginResolution::Expired);
+            } else if yield_cleanup_error.is_some() {
+                let _ = self.core.publish_auth_changed_current();
             }
             return Err(BoardError::Refused("login request was cancelled because the run was stopped".to_owned()));
         }
@@ -2495,29 +2724,153 @@ impl BrowserService {
             member_name,
             task_id,
             reason: clean_reason,
-            url: valid_url,
+            url: valid_url.clone(),
         };
         let register_res =
             self.core.auth.register_login_request(browser_root, self.core.now_ms(), ttl, origin.clone(), requester);
 
         drop(reservation);
 
-        match register_res {
-            Ok(_req_id) => {
+        enum AutoOpenOutcome {
+            Opened,
+            AlreadyOpenSameOrigin,
+            QueuedBehindActiveSignIn,
+            DeferredToActiveAgent,
+            Failed(String),
+        }
+
+        let open_outcome = match register_res {
+            Ok(req_id) => {
                 self.reaper.ensure_started(&self.core);
+                let outcome = if let Some(clean_msg) = yield_cleanup_error {
+                    let _ = self.core.auth.set_login_request_open_error_by_id(
+                        &req_id,
+                        Some(clean_msg.clone()),
+                        self.core.now_ms(),
+                    );
+                    AutoOpenOutcome::Failed(clean_msg)
+                } else {
+                    let _auth_guard = self.core.auth_op_lock.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                    // Atomically claim `AwaitingLogin` ONLY while `controlled == Vacant` AND
+                    // `req_id` itself is still pending BEFORE probing readiness or draining, so no
+                    // concurrent agent can reserve `ControlledPersistent` during the probe and a
+                    // cancelled request can never piggyback on a same-origin replacement (`T-1961`, `T-1965`)!
+                    match self.core.auth.try_claim_auto_open_for_login(
+                        browser_root,
+                        &req_id,
+                        &origin,
+                        self.core.now_ms(),
+                    ) {
+                        AutoOpenClaim::NotPending => AutoOpenOutcome::AlreadyOpenSameOrigin,
+                        AutoOpenClaim::AlreadyAwaitingLogin { same_origin } => {
+                            if same_origin {
+                                let _ = self.core.auth.set_login_request_open_error_by_id(
+                                    &req_id,
+                                    None,
+                                    self.core.now_ms(),
+                                );
+                                AutoOpenOutcome::AlreadyOpenSameOrigin
+                            } else {
+                                AutoOpenOutcome::QueuedBehindActiveSignIn
+                            }
+                        }
+                        AutoOpenClaim::ControlledBusy => AutoOpenOutcome::DeferredToActiveAgent,
+                        AutoOpenClaim::Claimed { prior_state, claim_generation } => {
+                            if let Err(msg) = self.persistent_runtime_ready(env) {
+                                self.core.auth.rollback_auto_open_claim(
+                                    claim_generation,
+                                    prior_state,
+                                    self.core.now_ms(),
+                                );
+                                let clean_msg = sanitize_error_message(&msg);
+                                let _ = self.core.auth.set_login_request_open_error_by_id(
+                                    &req_id,
+                                    Some(clean_msg.clone()),
+                                    self.core.now_ms(),
+                                );
+                                AutoOpenOutcome::Failed(clean_msg)
+                            } else if let Some(expected) = self.core.auth.pending_login_for_id(&req_id) {
+                                // Bound strictly to `req_id` + its CURRENT live URL (`expected.url`),
+                                // so same-origin replacement (new ID) or recomputed surviving URL
+                                // never launches a dead tenant path (`T-1965`).
+                                match self.launch_manual_browser_locked(
+                                    browser_root,
+                                    env,
+                                    &host_os,
+                                    Some(expected.url.clone()),
+                                    ActiveManualHandover::SpecificOrigin(expected.origin.clone()),
+                                    None,
+                                    Some(&expected),
+                                ) {
+                                    Ok(()) => {
+                                        let _ = self.core.auth.set_login_request_open_error_by_id(
+                                            &req_id,
+                                            None,
+                                            self.core.now_ms(),
+                                        );
+                                        AutoOpenOutcome::Opened
+                                    }
+                                    Err((code, _msg, _)) if code == "login-request-cancelled" => {
+                                        AutoOpenOutcome::AlreadyOpenSameOrigin
+                                    }
+                                    Err((_code, msg, _)) => {
+                                        let clean_msg = sanitize_error_message(&msg);
+                                        let _ = self.core.auth.set_login_request_open_error_by_id(
+                                            &req_id,
+                                            Some(clean_msg.clone()),
+                                            self.core.now_ms(),
+                                        );
+                                        AutoOpenOutcome::Failed(clean_msg)
+                                    }
+                                }
+                            } else {
+                                // `req_id` was cancelled/dismissed/expired while `persistent_runtime_ready`
+                                // ran (even if another request registered on the same origin!): unwind
+                                // the claim cleanly so the replacement can launch its own URL (`T-1965`).
+                                self.core.auth.rollback_auto_open_claim(
+                                    claim_generation,
+                                    prior_state,
+                                    self.core.now_ms(),
+                                );
+                                AutoOpenOutcome::AlreadyOpenSameOrigin
+                            }
+                        }
+                    }
+                };
+                if !expired.is_empty() {
+                    let expired_origins: Vec<String> = expired.iter().map(|req| req.origin.clone()).collect();
+                    let _ = self.core.cleanup_abandoned_login_manual_sessions(&expired_origins);
+                }
                 let _ = self.core.publish_auth_changed_current();
                 if !expired.is_empty() {
                     self.core.notify_login_requests(expired, LoginResolution::Expired);
                 }
+                outcome
             }
             Err(err) => {
                 if !expired.is_empty() {
+                    let expired_origins: Vec<String> = expired.iter().map(|req| req.origin.clone()).collect();
+                    let _ = self.core.cleanup_abandoned_login_manual_sessions(&expired_origins);
                     let _ = self.core.publish_auth_changed_current();
                     self.core.notify_login_requests(expired, LoginResolution::Expired);
+                } else if yield_cleanup_error.is_some() {
+                    let _ = self.core.publish_auth_changed_current();
                 }
                 return Err(BoardError::Refused(err));
             }
-        }
+        };
+
+        let observation = match open_outcome {
+            AutoOpenOutcome::Opened | AutoOpenOutcome::AlreadyOpenSameOrigin => format!(
+                "Sign-in requested for {origin} (CF4 browser opened on the host). The host owner has been asked to sign in; you will receive a board note when sign-in completes, is dismissed, or expires (then verify access with open and inspect). You may continue unrelated work in the meantime."
+            ),
+            AutoOpenOutcome::QueuedBehindActiveSignIn | AutoOpenOutcome::DeferredToActiveAgent => format!(
+                "Sign-in requested for {origin} (queued without interrupting the active browser session on this host). The host owner has been notified; you will receive a board note when sign-in completes, is dismissed, or expires. You may continue unrelated work in the meantime."
+            ),
+            AutoOpenOutcome::Failed(why) => format!(
+                "Sign-in requested for {origin}, but opening the CF4 browser on this host failed ({why}). The error is shown to the host owner in For You; you will receive a board note when sign-in completes, is dismissed, or expires."
+            ),
+        };
 
         Ok(BoardReply::BrowserAction {
             result: BrowserActionResult {
@@ -2525,11 +2878,9 @@ impl BrowserService {
                 target: BrowserTarget::Authenticated,
                 tab_ref: None,
                 open_tabs: Vec::new(),
-                url: Some(origin.clone()),
+                url: Some(origin),
                 title: None,
-                observation: format!(
-                    "Sign-in requested for {origin}. The host owner has been notified; you will receive a board note when sign-in completes, is dismissed, or expires. You may continue unrelated work in the meantime."
-                ),
+                observation,
                 failure: None,
                 completed_count: None,
                 failed_index: None,

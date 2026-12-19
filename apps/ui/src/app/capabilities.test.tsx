@@ -1340,6 +1340,9 @@ describe("Settings → Capabilities: the way to the host's CF4 browser", () => {
     expect(browser?.querySelector("h2")?.textContent).toBe("CF4 browser");
     // Read for its state, and opened by nobody: looking is not signing in.
     expect(host.others.filter((op) => op.startsWith("browser"))).toEqual(["browserAuthStatus"]);
+    // Manual profile maintenance controls remain intact inside Settings -> Capabilities -> Open CF4 browser.
+    expect(button(browser as HTMLElement, "Open CF4 browser")).toBeDefined();
+    expect(button(browser as HTMLElement, "Clear saved profile")).toBeDefined();
     // Whether the host has a screen was read with the capabilities: it is said here, and not asked again.
     expect(browser?.querySelector(".browser-host")?.textContent).toBe("Host: Local (no screen)");
     expect(opsOf(host)).toEqual(["hostCapabilitiesGet"]);
@@ -1760,35 +1763,62 @@ describe("the preview's made-up host", () => {
     expect(saidIn(cellOf(page, "codex", "computerUse")).integration).toBe("ConsensFlow");
   });
 
-  it("at ?preview=login-request, holds one sign-in two agents asked for, tells of every change to its CF4 browser, and forgets the request when it is dismissed", async () => {
+  it("at ?preview=login-request, starts auto-opened for the active origin, supports focus_if_open, and tears down cleanly on dismiss", async () => {
     const link = preview("login-request");
-    const events: Array<number | undefined> = [];
+    const events: Array<{ state: string; pending: number | undefined; origin: string | undefined }> = [];
     link.onEvent((event) => {
-      if (event.event === "browserAuthChanged") events.push(event.session.pendingLoginRequests?.length);
+      if (event.event === "browserAuthChanged") {
+        events.push({
+          state: event.session.state,
+          pending: event.session.pendingLoginRequests?.length,
+          origin: event.session.activeLoginOrigin,
+        });
+      }
     });
     const before = await link.request({ op: "browserAuthStatus" });
     expect(before).toMatchObject({
       kind: "browserAuth",
-      session: { state: "idle", pendingLoginRequests: [{ id: "login-1", origin: "https://accounts.example.com", requesters: [{ member: "w1", taskId: "T-4" }, { member: "w2", taskId: "T-9" }] }] },
+      session: {
+        state: "awaitingLogin",
+        activeLoginOrigin: "https://accounts.example.com",
+        pendingLoginRequests: [{ id: "login-1", origin: "https://accounts.example.com", requesters: [{ member: "w1", taskId: "T-4" }, { member: "w2", taskId: "T-9" }] }],
+      },
     });
-    // Opening it leaves the request standing: it is over when the person has signed in, or says no.
-    const opened = await link.request({ op: "browserAuthOpen", url: "https://accounts.example.com/signin?continue=billing" });
-    expect(opened).toMatchObject({ kind: "browserAuth", session: { state: "awaitingLogin", pendingLoginRequests: [{ id: "login-1" }] } });
-    const dismissed = await link.request({ op: "browserLoginDismiss", request_id: "login-1" });
-    expect(dismissed).toMatchObject({ kind: "browserAuth", session: { state: "awaitingLogin" } });
-    expect(dismissed.kind === "browserAuth" && dismissed.session.pendingLoginRequests).toBeUndefined();
-    await settle();
-    expect(events).toEqual([1, undefined]);
+    // Focusing the same origin preserves awaitingLogin without interrupting it; a different origin is refused as busy.
+    const focused = await link.request({ op: "browserAuthOpen", url: "https://accounts.example.com/signin?continue=billing", focus_if_open: true });
+    expect(focused).toMatchObject({
+      kind: "browserAuth",
+      session: { state: "awaitingLogin", activeLoginOrigin: "https://accounts.example.com", pendingLoginRequests: [{ id: "login-1" }] },
+    });
+    const busy = await link.request({ op: "browserAuthOpen", url: "https://mail.example.org/", focus_if_open: true });
+    expect(busy).toMatchObject({ kind: "error", code: "browser-auth-busy" });
 
-    // Signing in ends a request too, and so does clearing the profile.
-    for (const op of ["browserAuthResume", "browserAuthClear"] as const) {
+    // Dismissing the active request removes it and cleanly ends the manual session (keeping the saved profile).
+    const dismissed = await link.request({ op: "browserLoginDismiss", request_id: "login-1" });
+    expect(dismissed).toMatchObject({ kind: "browserAuth", session: { state: "stopped" } });
+    expect(dismissed.kind === "browserAuth" && dismissed.session.pendingLoginRequests).toBeUndefined();
+    expect(dismissed.kind === "browserAuth" && dismissed.session.activeLoginOrigin).toBeUndefined();
+    await settle();
+    expect(events).toEqual([
+      { state: "awaitingLogin", pending: 1, origin: "https://accounts.example.com" },
+      { state: "stopped", pending: undefined, origin: undefined },
+    ]);
+
+    // Signing in ends the active request too, and so does clearing the profile.
+    for (const [op, expectedState] of [
+      ["browserAuthResume", "authenticated"],
+      ["browserAuthClear", "idle"],
+    ] as const) {
       const other = preview("login-request");
       const answer = await other.request({ op });
+      expect(answer).toMatchObject({ kind: "browserAuth", session: { state: expectedState } });
       expect(answer.kind === "browserAuth" && answer.session.pendingLoginRequests).toBeUndefined();
+      expect(answer.kind === "browserAuth" && answer.session.activeLoginOrigin).toBeUndefined();
     }
     // The plain preview has none.
     const plain = await fixtureLink().request({ op: "browserAuthStatus" });
     expect(plain.kind === "browserAuth" && plain.session.pendingLoginRequests).toBeUndefined();
+    expect(plain.kind === "browserAuth" && plain.session.activeLoginOrigin).toBeUndefined();
   });
 
   it("tells whoever opened Settings of the capabilities as the host answers them, and asks the host nothing more for it", async () => {

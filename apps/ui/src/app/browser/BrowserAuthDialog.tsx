@@ -32,9 +32,8 @@ function useHeadless(bridge: Bridge, canSay: boolean): boolean {
 }
 
 /**
- * This host's shared CF4 browser, in a dialog over the window, or over Settings. The panel is
- * there at once, whatever the host has yet to say of its screen. The window keys it by machine
- * and connection, so another host or a fresh connection starts it afresh.
+ * This host's shared CF4 browser, in a dialog over Settings. The panel is there at once, whatever
+ * the host has yet to say of its screen.
  */
 export function BrowserAuthDialog({
   bridge,
@@ -45,8 +44,6 @@ export function BrowserAuthDialog({
   reach,
   session,
   onSession,
-  initialUrl,
-  autoOpen,
   onSaid,
   onClose,
 }: {
@@ -65,9 +62,6 @@ export function BrowserAuthDialog({
   session?: BrowserAuthSessionView | null | undefined;
   /** Reports accepted session snapshots back to the window for `reach`. */
   onSession?: ((reach: number, session: BrowserAuthSessionView) => void) | undefined;
-  /** The page an agent asked for a sign-in on, and whether the browser is opened there at once. */
-  initialUrl?: string | undefined;
-  autoOpen?: boolean | undefined;
   onSaid?: ((words: string) => void) | undefined;
   onClose: () => void;
 }) {
@@ -90,8 +84,6 @@ export function BrowserAuthDialog({
           reach={reach}
           session={session}
           onSession={onSession}
-          initialUrl={initialUrl}
-          autoOpen={autoOpen}
           onSaid={onSaid}
         />
       </div>

@@ -44,9 +44,9 @@ pub use super::discovery::{
     MIN_NODE_MAJOR_VERSION,
 };
 use super::process::{
-    check_tracked_child_clean_exit, ensure_private_dir, remove_owned_temp_dir, resolve_browser_root, spawn_tracked,
-    stop_tracked_child, stop_tracked_child_until, write_private_file_atomic, OwnedProcessKind, SpawnStdio,
-    TrackedChild, TrackedSpawn,
+    check_tracked_child_clean_exit, ensure_private_dir, focus_tracked_child_window, graceful_close_tracked_child,
+    is_tracked_child_running, remove_owned_temp_dir, resolve_browser_root, spawn_tracked, stop_tracked_child,
+    stop_tracked_child_until, write_private_file_atomic, OwnedProcessKind, SpawnStdio, TrackedChild, TrackedSpawn,
 };
 use super::provision::provision_runtime_and_browser;
 pub use super::provision::PINNED_PLAYWRIGHT_VERSION;
@@ -1854,6 +1854,46 @@ impl OwnedBrowserSession for ManualBrowserSession {
         Err(BrowserEngineError::Refused(
             "diagnostics are suspended while the CF4 browser is open for manual sign-in".to_owned(),
         ))
+    }
+
+    fn is_running(&self) -> bool {
+        if self.closed.load(Ordering::SeqCst) || self.clean_exited.load(Ordering::SeqCst) {
+            return false;
+        }
+        let mut guard = self.child.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.as_mut().is_some_and(is_tracked_child_running)
+    }
+
+    fn focus_window(&self) -> Result<bool, BrowserEngineError> {
+        let mut guard = self.child.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Some(tracked) = guard.as_mut() else {
+            return Ok(false);
+        };
+        Ok(focus_tracked_child_window(tracked))
+    }
+
+    fn close_gracefully(&self, timeout_ms: u64) -> Result<CleanExitStatus, BrowserEngineError> {
+        let mut guard = self.child.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Some(tracked) = guard.as_mut() else {
+            self.wait_stderr_drain(Duration::from_millis(500));
+            return Ok(if self.clean_exited.load(Ordering::SeqCst) {
+                CleanExitStatus::CleanZero
+            } else {
+                CleanExitStatus::Interrupted { detail: "manual browser session was already terminated".to_owned() }
+            });
+        };
+        let outcome = graceful_close_tracked_child(tracked, timeout_ms);
+        if matches!(outcome, CleanExitStatus::CleanZero) {
+            let _ = guard.take();
+            self.closed.store(true, Ordering::SeqCst);
+            self.clean_exited.store(true, Ordering::SeqCst);
+            drop(guard);
+            self.wait_stderr_drain(Duration::from_millis(500));
+        } else if matches!(outcome, CleanExitStatus::Interrupted { .. }) {
+            drop(guard);
+            self.wait_stderr_drain(Duration::from_millis(250));
+        }
+        Ok(outcome)
     }
 
     fn wait_clean_exit(&self, timeout_ms: u64) -> Result<CleanExitStatus, BrowserEngineError> {
