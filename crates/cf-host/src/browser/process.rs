@@ -1507,6 +1507,11 @@ impl StartGate {
         st.host_auth_gen = st.host_auth_gen.saturating_add(1);
     }
 
+    #[cfg(test)]
+    pub fn host_auth_gen(&self) -> u64 {
+        self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner).host_auth_gen
+    }
+
     /// Waits (bounded by `timeout`) until all in-flight `HostAuth` starts/closes finish.
     pub fn wait_host_auth_drained(&self, timeout: Duration) -> bool {
         let deadline = Instant::now() + timeout;

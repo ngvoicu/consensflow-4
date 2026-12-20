@@ -1868,6 +1868,7 @@ fn start_gate_fences_in_flight_diagnostic_and_authenticated_starts() {
     });
 
     entered_rx.recv_timeout(Duration::from_secs(2)).expect("diagnostic start must enter hook");
+    let gen_before = svc.core.start_gate.host_auth_gen();
     let svc_open = Arc::clone(&svc);
     let env_open = env.clone();
     let id_open = identity.clone();
@@ -1879,8 +1880,12 @@ fn start_gate_fences_in_flight_diagnostic_and_authenticated_starts() {
             None,
         )
     });
-    // Give BrowserAuthOpen a moment to bump the fence before releasing the paused diagnostic start.
-    std::thread::sleep(Duration::from_millis(60));
+    // Wait until BrowserAuthOpen actually bumps the fence before releasing the paused diagnostic start.
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while svc.core.start_gate.host_auth_gen() == gen_before && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(svc.core.start_gate.host_auth_gen() > gen_before, "BrowserAuthOpen must bump host_auth_gen");
     let _ = release_tx.send(());
 
     let diag_res = diag_handle.join().unwrap();
@@ -1925,6 +1930,7 @@ fn start_gate_fences_in_flight_diagnostic_and_authenticated_starts() {
     });
 
     entered_rx2.recv_timeout(Duration::from_secs(2)).expect("auth start must enter hook");
+    let gen_before2 = svc.core.start_gate.host_auth_gen();
     let svc_open2 = Arc::clone(&svc);
     let env_open2 = env.clone();
     let id_open2 = identity.clone();
@@ -1936,7 +1942,11 @@ fn start_gate_fences_in_flight_diagnostic_and_authenticated_starts() {
             None,
         )
     });
-    std::thread::sleep(Duration::from_millis(60));
+    let deadline2 = Instant::now() + Duration::from_secs(2);
+    while svc.core.start_gate.host_auth_gen() == gen_before2 && Instant::now() < deadline2 {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(svc.core.start_gate.host_auth_gen() > gen_before2, "BrowserAuthOpen must bump host_auth_gen");
     let _ = release_tx2.send(());
 
     let auth_res = auth_handle.join().unwrap();
@@ -7126,10 +7136,14 @@ export default {{ chromium }};
             let tmp = tempfile::tempdir().unwrap();
             let browser_root = tmp.path().join("browser");
             let log_path = tmp.path().join("calls.jsonl");
+            let manual_done = tmp.path().join("manual.done");
             let fake_manual = tmp.path().join("fake-manual-browser.sh");
             std::fs::write(
                 &fake_manual,
-                "#!/bin/sh\nfor a in \"$@\"; do\n  case \"$a\" in\n    --user-data-dir=*) d=\"${a#--user-data-dir=}\"; mkdir -p \"$d\"; printf '{\"os_crypt\":{\"encrypted_key\":\"mock\"}}\\n' > \"$d/Local State\" ;;\n  esac\ndone\nexit 0\n",
+                format!(
+                    "#!/bin/sh\ntrap 'exit 0' TERM\nfor a in \"$@\"; do\n  case \"$a\" in\n    --user-data-dir=*) d=\"${{a#--user-data-dir=}}\"; mkdir -p \"$d\"; printf '{{\"os_crypt\":{{\"encrypted_key\":\"mock\"}}}}\\n' > \"$d/Local State.tmp\"; mv \"$d/Local State.tmp\" \"$d/Local State\" ;;\n  esac\ndone\n: > '{}'\nexit 0\n",
+                    manual_done.display()
+                ),
             )
             .unwrap();
             std::fs::set_permissions(&fake_manual, std::fs::Permissions::from_mode(0o755)).unwrap();
@@ -7574,7 +7588,12 @@ export default {{ chromium }};
             );
             assert!(suspended.is_err(), "Authenticated automation must stay suspended during AwaitingLogin");
 
-            // 2. Manual browser exited 0 -> Resume grants Authenticated.
+            // 2. Wait for fake manual browser to finish initializing Local State before Resume grants Authenticated.
+            let done_deadline = Instant::now() + Duration::from_secs(5);
+            while !manual_done.exists() && Instant::now() < done_deadline {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            assert!(manual_done.exists(), "fake manual browser must finish initializing profile");
             let resumed = svc.handle_host_request(HostRequest::BrowserAuthResume, &identity, &env, None);
             assert!(
                 matches!(resumed, HostResponse::BrowserAuth { ref session } if session.state == BrowserAuthState::Authenticated),

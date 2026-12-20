@@ -2018,15 +2018,19 @@ args = ["-y", "@playwright/mcp"]
         )
         .unwrap();
 
-        // Fake `codex` binary that logs its exact CLI arguments and stays alive until stopped.
+        // Fake `codex` binary that logs its exact CLI arguments atomically and stays alive until stopped.
+        let args_tmp = tmp.path().join("codex-launched-args.tmp");
         write_executable(
             &bin,
             "codex",
             &format!(
                 r#"#!/bin/sh
 printf '%s\n' "$@" > '{}'
+mv '{}' '{}'
 exec /bin/sleep 60
 "#,
+                args_tmp.display(),
+                args_tmp.display(),
                 args_log.display()
             ),
         );
