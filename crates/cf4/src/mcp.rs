@@ -9,7 +9,7 @@ use std::io::{BufRead, Write};
 use cf_proto::{BoardCall, MemberRole};
 use serde_json::{json, Value};
 
-use crate::catalog::{self, CatalogError};
+use crate::catalog::{self, CatalogError, ToolCall};
 
 const PROTOCOL: &str = "2025-06-18";
 const SUPPORTED_PROTOCOLS: &[&str] = &["2025-06-18", "2025-03-26", "2024-11-05"];
@@ -108,8 +108,10 @@ pub fn serve_as(
     served: &Served<'_>,
     board: &mut dyn FnMut(BoardCall, Option<String>) -> Result<String, String>,
 ) -> u8 {
-    serve_typed(input, out, served, &mut |call, session| {
-        board(call, session).map(ToolOutput::from).map_err(|why| CatalogError::new(CatalogError::BOARD_REFUSED, why))
+    serve_typed(input, out, served, &mut |request, session| {
+        board(request.call, session)
+            .map(ToolOutput::from)
+            .map_err(|why| CatalogError::new(CatalogError::BOARD_REFUSED, why))
     })
 }
 
@@ -119,12 +121,12 @@ pub fn serve_typed(
     input: &mut dyn BufRead,
     out: &mut dyn Write,
     served: &Served<'_>,
-    board: &mut dyn FnMut(BoardCall, Option<String>) -> Result<ToolOutput, CatalogError>,
+    board: &mut dyn FnMut(ToolCall, Option<String>) -> Result<ToolOutput, CatalogError>,
 ) -> u8 {
     /// The plain server's board: every call goes, and the handshake is answered alone.
-    struct Plain<'b>(&'b mut dyn FnMut(BoardCall, Option<String>) -> Result<ToolOutput, CatalogError>);
+    struct Plain<'b>(&'b mut dyn FnMut(ToolCall, Option<String>) -> Result<ToolOutput, CatalogError>);
     impl Board for Plain<'_> {
-        fn call(&mut self, call: BoardCall, session: Option<String>) -> Result<ToolOutput, CatalogError> {
+        fn call(&mut self, call: ToolCall, session: Option<String>) -> Result<ToolOutput, CatalogError> {
             (self.0)(call, session)
         }
     }
@@ -156,7 +158,7 @@ pub enum Handshake {
 pub trait Board {
     /// Makes one call, and gives back its reply as text (with an image, when it carries one), or
     /// why it failed, typed.
-    fn call(&mut self, call: BoardCall, session: Option<String>) -> Result<ToolOutput, CatalogError>;
+    fn call(&mut self, call: ToolCall, session: Option<String>) -> Result<ToolOutput, CatalogError>;
 
     /// Told of the client's handshake, as it comes ([`Handshake`]). Nothing by default. Never
     /// told of a ping, a line that is not one request, a message out of order, or an answer
@@ -333,7 +335,7 @@ pub fn serve_board_with_capabilities(
                         "this server knows no team member role, so this call was not sent",
                     )),
                     (None, Some(role)) => {
-                        match catalog::call_for_capabilities(role, browser_use, computer_use, name, &arguments) {
+                        match catalog::tool_call_for(role, browser_use, computer_use, name, &arguments) {
                             Ok(call) => board.call(call, session.map(str::to_owned)),
                             Err(err) => Err(err),
                         }
@@ -395,6 +397,40 @@ mod tests {
         let mut out = Vec::new();
         assert_eq!(serve(&mut input.as_bytes(), &mut out, role, board), 0);
         String::from_utf8(out).unwrap().lines().map(|line| serde_json::from_str(line).unwrap()).collect()
+    }
+
+    #[test]
+    fn spec_get_schema_and_invalid_display_options_are_checked_before_dispatch() {
+        let mut lines = vec![json!({"jsonrpc":"2.0","id":0,"method":"tools/list"})];
+        for extra in [
+            json!({"section":"PRIVATE","full":true}),
+            json!({"section":"   "}),
+            json!({"section":""}),
+            json!({"section":false}),
+            json!({"section":null}),
+            json!({"full":"PRIVATE"}),
+            json!({"full":null}),
+            json!({"unknown":true}),
+        ] {
+            let mut arguments = extra;
+            arguments["slug"] = json!("plan");
+            lines.push(json!({"jsonrpc":"2.0","id":lines.len(),"method":"tools/call","params":{"name":"spec_get","arguments":arguments}}));
+        }
+        let answers = talk(&lines, &mut |_| panic!("invalid options reached the board"));
+        assert_eq!(answers.len(), lines.len());
+        let schema =
+            &answers[0]["result"]["tools"].as_array().unwrap().iter().find(|t| t["name"] == "spec_get").unwrap()
+                ["inputSchema"];
+        assert_eq!(schema["properties"]["section"]["type"], "string");
+        assert_eq!(schema["properties"]["full"]["type"], "boolean");
+        assert_eq!(schema["additionalProperties"], false);
+        assert_eq!(schema["required"], json!(["slug"]));
+        for answer in &answers[1..] {
+            assert_eq!(answer["result"]["_meta"]["errorCode"], "INVALID_ARGUMENT");
+            assert!(!answer.to_string().contains("PRIVATE"));
+        }
+        assert!(answers[1].to_string().contains("cannot be combined with full: true"));
+        assert!(answers[2].to_string().contains("non-blank heading"));
     }
 
     #[test]
@@ -1011,8 +1047,8 @@ mod tests {
         }
         struct Recording(Rc<RefCell<Told>>);
         impl Board for Recording {
-            fn call(&mut self, call: BoardCall, _: Option<String>) -> Result<ToolOutput, CatalogError> {
-                self.0.borrow_mut().calls.push(call);
+            fn call(&mut self, request: ToolCall, _: Option<String>) -> Result<ToolOutput, CatalogError> {
+                self.0.borrow_mut().calls.push(request.call);
                 Ok("done".to_owned().into())
             }
             fn handshake(&mut self, reached: Handshake) {
@@ -1209,7 +1245,7 @@ mod tests {
         let mut out = Vec::new();
         struct Open;
         impl Board for Open {
-            fn call(&mut self, _: BoardCall, _: Option<String>) -> Result<ToolOutput, CatalogError> {
+            fn call(&mut self, _: ToolCall, _: Option<String>) -> Result<ToolOutput, CatalogError> {
                 panic!("no call goes with no role")
             }
         }
@@ -1621,8 +1657,8 @@ mod tests {
             let mut out = Vec::new();
             let mut seen = Vec::new();
             let served = Served { role, browser_use, ..Served::default() };
-            serve_typed(&mut input.as_bytes(), &mut out, &served, &mut |call, _| {
-                seen.push(call);
+            serve_typed(&mut input.as_bytes(), &mut out, &served, &mut |request, _| {
+                seen.push(request.call);
                 Ok("ok".to_owned().into())
             });
             let answers =
@@ -1696,7 +1732,7 @@ mod tests {
         let input: String = lines.iter().map(|line| format!("{line}\n")).collect();
         let mut out = Vec::new();
         let served = Served { role: MemberRole::Worker, computer_use: true, ..Served::default() };
-        serve_typed(&mut input.as_bytes(), &mut out, &served, &mut |call, _| match call {
+        serve_typed(&mut input.as_bytes(), &mut out, &served, &mut |request, _| match request.call {
             BoardCall::DesktopRun { op: cf_proto::DesktopOp::Screenshot { .. } } => Ok(ToolOutput {
                 text: "Frame: f-1 (1x1, image/png attached)\n".to_owned(),
                 image: Some(cf_proto::DesktopImage {

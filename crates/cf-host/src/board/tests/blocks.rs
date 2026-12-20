@@ -540,7 +540,12 @@ mod runs {
             )
             .unwrap();
         }
-        e.until(|e| e.slot(key, |s| s.live.is_none() && s.stop_guard.is_none())).await;
+        // finish_block_stop clears the guard before quota_attention commits the notice.
+        e.until(|e| {
+            e.slot(key, |s| s.live.is_none() && s.stop_guard.is_none())
+                && ledger.member_block(e.seat).unwrap().is_some_and(|block| block.told)
+        })
+        .await;
         assert_eq!(unread_ids(), before);
         e.passes();
         assert_eq!(unread_ids(), before);

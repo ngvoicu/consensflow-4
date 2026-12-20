@@ -3,6 +3,9 @@
 // one formatter, in clock times. Nothing counts down. Only the board's own pause of a member sets
 // a timer, once, for its end. The board is drawn for real and its clock moved.
 
+import { readFileSync } from "node:fs";
+import { dirname, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -491,6 +494,171 @@ describe("blocked members", () => {
     expect(button(t2Off, "Try again")?.className).toBe("primary-button");
     await click(t2Off, "Try again");
     expect(calls).toContainEqual({ call: "memberRetry", name: "w1", key: t2Key });
+  });
+
+  it("hides the redundant header Switch button when an expanded pane-less blocked TerminalCard renders Switch harness, and restores it when recovery does not", () => {
+    const leadBlocked: MemberView = {
+      ...blocked("lead3", { actions: ["tryAgain", "switch"] }),
+      role: "lead",
+      tier: null,
+    };
+    const renderCard = (
+      one: MemberView,
+      opts: {
+        collapsed?: boolean;
+        paused?: boolean;
+        archived?: boolean;
+        withRecovery?: boolean;
+        boardPaused?: boolean;
+        boardArchived?: boolean;
+      } = {},
+    ) => {
+      const shownBoard = board([one], opts.boardPaused ?? false);
+      if (opts.boardArchived) shownBoard.project = { ...shownBoard.project, archived: true };
+      const container = document.createElement("div");
+      document.body.append(container);
+      const cardRoot = createRoot(container);
+      act(() =>
+        cardRoot.render(
+          <TerminalCard
+            bridge={bridge}
+            project="p"
+            paused={opts.paused}
+            archived={opts.archived}
+            member={one}
+            since={1}
+            lit={false}
+            collapsed={opts.collapsed}
+            onToggleCollapse={() => undefined}
+            onKeys={() => undefined}
+            onChanged={() => undefined}
+            recovery={opts.withRecovery === false ? undefined : { board: shownBoard, actions: actions() }}
+          />,
+        ),
+      );
+      const tools = container.querySelector(".terminal-tools")!;
+      const off = container.querySelector(".terminal-off");
+      const result = {
+        headerSwitch: button(tools, "Switch") !== undefined,
+        headerHistory: button(tools, "History") !== undefined,
+        offSwitchHarness: off ? button(off, "Switch harness") !== undefined : false,
+      };
+      act(() => cardRoot.unmount());
+      container.remove();
+      return result;
+    };
+
+    // Expanded, pane-less blocked card with RecoveryActions showing Switch harness: dedupe header Switch.
+    expect(renderCard(leadBlocked)).toEqual({ headerSwitch: false, headerHistory: true, offSwitchHarness: true });
+
+    // Collapsed cards fold all header buttons and the off panel into the single-line amber status bar via dock.css
+    // (no orphan header Switch overriding Try again until the user expands the card).
+    const dockSheet = readFileSync(resolve(dirname(fileURLToPath(import.meta.url)), "../styles/dock.css"), "utf8");
+    expect(dockSheet).toContain(
+      '.terminal-card[data-collapsed="true"] .terminal-tools > button,\n' +
+      '.terminal-card[data-collapsed="true"] .terminal-about,\n' +
+      '.terminal-card[data-collapsed="true"] .terminal-wrap,\n' +
+      '.terminal-card[data-collapsed="true"] .terminal-off { display: none; }',
+    );
+    expect(renderCard(leadBlocked, { collapsed: true })).toEqual({ headerSwitch: false, headerHistory: true, offSwitchHarness: true });
+
+    // Restored in header whenever RecoveryActions does not render Switch harness.
+    expect(renderCard({ ...leadBlocked, paneId: "p-lead3" })).toEqual({ headerSwitch: true, headerHistory: true, offSwitchHarness: false });
+    expect(renderCard({ ...leadBlocked, availability: { ...(leadBlocked.availability as Block), retrying: true } })).toEqual({
+      headerSwitch: true,
+      headerHistory: true,
+      offSwitchHarness: false,
+    });
+    expect(renderCard(leadBlocked, { paused: true, boardPaused: true })).toEqual({ headerSwitch: true, headerHistory: true, offSwitchHarness: false });
+    expect(renderCard(leadBlocked, { archived: true, boardArchived: true })).toEqual({ headerSwitch: true, headerHistory: true, offSwitchHarness: false });
+    expect(renderCard({ ...leadBlocked, stopped: true })).toEqual({ headerSwitch: true, headerHistory: true, offSwitchHarness: false });
+    expect(renderCard(leadBlocked, { withRecovery: false })).toEqual({ headerSwitch: true, headerHistory: true, offSwitchHarness: false });
+
+    // When host disallows switch on the block, neither button appears.
+    const noSwitch: MemberView = { ...blocked("lead3", { actions: ["tryAgain"] }), role: "lead", tier: null };
+    expect(renderCard(noSwitch)).toEqual({ headerSwitch: false, headerHistory: true, offSwitchHarness: false });
+  });
+
+  it("marks blocked TerminalCard header statuses with data-blocked=true for amber styling while keeping resting pauses plain", async () => {
+    const dockSheet = readFileSync(resolve(dirname(fileURLToPath(import.meta.url)), "../styles/dock.css"), "utf8");
+    expect(dockSheet).toMatch(/\.terminal-status\[data-blocked="true"\]\s*\{\s*color:\s*var\(--amber\);/);
+    expect(dockSheet).toMatch(/\.terminal-collapsed-status\[data-blocked="true"\]\s*\{\s*color:\s*var\(--amber\);/);
+    expect(dockSheet).not.toMatch(/\.terminal-(?:collapsed-)?status\[data-state="cooldown"\]/);
+
+    const blockedCounsel: MemberView = {
+      ...blocked("c1", { actions: ["tryAgain", "switch"] }),
+      role: "counsel",
+      tier: null,
+    };
+    const restingCounsel: MemberView = {
+      ...paused("c2"),
+      role: "counsel",
+      tier: null,
+    };
+    const workerWithSibling: MemberView = {
+      ...blocked("w1", { task: "T-1", actions: ["tryAgain"] }),
+      terminals: [{ task: "T-2", paneId: "p2", running: true, status: { state: "working" }, held: null }],
+    };
+
+    const page = await workspace(board([member("chief", { role: "chief", tier: null }), blockedCounsel, restingCounsel, workerWithSibling]));
+    await act(async () => page.querySelector<HTMLButtonElement>('button[aria-label="Show @w1\'s terminal"]')?.click());
+
+    const c1Card = page.querySelector('.counsel-col .terminal-card[data-member="c1"]')!;
+    expect(c1Card.querySelector(".terminal-status")?.getAttribute("data-state")).toBe("cooldown");
+    expect(c1Card.querySelector(".terminal-status")?.getAttribute("data-blocked")).toBe("true");
+    expect(c1Card.querySelector(".terminal-collapsed-status")?.getAttribute("data-blocked")).toBe("true");
+
+    const c2Card = page.querySelector('.counsel-col .terminal-card[data-member="c2"]')!;
+    expect(c2Card.querySelector(".terminal-status")?.getAttribute("data-state")).toBe("cooldown");
+    expect(c2Card.querySelector(".terminal-status")?.getAttribute("data-blocked")).toBeNull();
+    expect(c2Card.querySelector(".terminal-collapsed-status")?.getAttribute("data-blocked")).toBeNull();
+
+    const t1Card = page.querySelector('.terminals-col .terminal-card[data-member="w1"][data-task="T-1"]')!;
+    const t2Card = page.querySelector('.terminals-col .terminal-card[data-member="w1"][data-task="T-2"]')!;
+    expect(t1Card.querySelector(".terminal-status")?.getAttribute("data-blocked")).toBe("true");
+    expect(t2Card.querySelector(".terminal-status")?.getAttribute("data-blocked")).toBeNull();
+  });
+
+  it("renders blocked-since and provider-reset timing cues in TerminalCard and Board rows for future, past, and unknown resets without timers", async () => {
+    const chiefFuture: MemberView = {
+      ...blocked("chief", { sinceMs: clockAt(14, 20), actions: ["tryAgain", "switch"] }),
+      role: "chief",
+      tier: null,
+      limit: { kind: "usage", heading: "Usage limit reached", providerResetMs: clockAt(16, 25) },
+    };
+    const counselPast: MemberView = {
+      ...blocked("c1", { sinceMs: clockAt(13, 10), actions: ["tryAgain", "switch"] }),
+      role: "counsel",
+      tier: null,
+      limit: { kind: "usage", heading: "Usage limit reached", providerResetMs: clockAt(14, 45) },
+    };
+    const leadUnknown: MemberView = {
+      ...blocked("lead3", { sinceMs: clockAt(14, 50), actions: ["tryAgain", "switch"] }),
+      role: "lead",
+      tier: null,
+    };
+    const healthy = member("w2");
+
+    const page = await workspace(board([chiefFuture, counselPast, leadUnknown, healthy]));
+    await act(async () => page.querySelector<HTMLButtonElement>('button[aria-label="Show @lead3\'s terminal"]')?.click());
+
+    // TerminalCard .terminal-off-meta cues (future, past, unknown reset).
+    expect(page.querySelector(".chief-col .terminal-off-meta")?.textContent).toBe("Blocked since 14:20 · Est. reset 16:25");
+    expect(page.querySelector('.counsel-col .terminal-card[data-member="c1"] .terminal-off-meta')?.textContent).toBe(
+      "Blocked since 13:10 · Est. reset passed (14:45)",
+    );
+    expect(page.querySelector('.terminals-col .terminal-card[data-member="lead3"] .terminal-off-meta')?.textContent).toBe(
+      "Blocked since 14:50",
+    );
+
+    // Compact timing cues on blocked Board rows (chief, counsel, lead) without duplicating "Blocked".
+    expect(page.querySelector("tr.chief-lane .row-timing")?.textContent).toBe("Since 14:20 · Est. reset 16:25");
+    expect(row(page, "c1").querySelector(".row-timing")?.textContent).toBe("Since 13:10 · Est. reset passed (14:45)");
+    expect(row(page, "lead3").querySelector(".row-timing")?.textContent).toBe("Since 14:50");
+    expect(row(page, "w2").querySelector(".row-timing")).toBeNull();
+
+    // Clock times only — blocked timing cues never schedule countdown timers.
+    expect(vi.getTimerCount()).toBe(0);
   });
 });
 

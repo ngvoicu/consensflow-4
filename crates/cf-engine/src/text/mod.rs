@@ -209,6 +209,12 @@ mod tests {
                         }
                         Channel::Mcp => {
                             assert!(!rendered.contains("cf4 "), "{role:?} MCP brief leaked CLI command:\n{rendered}");
+                            for cli_flag in ["--find", "--recheck", "--section", "--full", "--memory", "--after"] {
+                                assert!(
+                                    !rendered.contains(cli_flag),
+                                    "{role:?} MCP brief leaked CLI flag {cli_flag:?}:\n{rendered}"
+                                );
+                            }
                             assert!(
                                 rendered.contains("`inbox_read`"),
                                 "{role:?} MCP brief missing inbox_read:\n{rendered}"
@@ -1536,8 +1542,8 @@ mod tests {
     }
 
     /// The Chief's and Lead's task-brief bullet.
-    const BRIEF_BULLET: &str = "\n- Keep task briefs concise and self-contained. State the objective, essential \
-        context, constraints and success criteria. Leave room for better solutions.\n";
+    const BRIEF_BULLET: &str = "\n- Keep task briefs concise and self-contained. Include the objective, exact \
+        paths, constraints, success criteria and relevant memory handles (`M-n`).\n";
     /// The Lead's feature report bullet.
     const LEAD_REPORT_BULLET: &str = "\n- When a feature is complete, report the outcome, significant findings, \
         verification and remaining risks to the Chief.\n";
@@ -1561,10 +1567,22 @@ mod tests {
             let coordinates = matches!(role, MemberRole::Chief | MemberRole::Lead);
             for prompt in prompts {
                 assert_eq!(prompt.matches(BRIEF_BULLET).count(), usize::from(coordinates), "{role:?}:\n{prompt}");
+                for cue in [
+                    "route it straight to a specialist",
+                    "Use `after` to reuse a session",
+                    "Link tasks to active Native Specs",
+                ] {
+                    assert_eq!(prompt.matches(cue).count(), usize::from(coordinates), "{role:?}:\n{prompt}");
+                }
                 let lead_reports = usize::from(role == MemberRole::Lead);
                 assert_eq!(prompt.matches(LEAD_REPORT_BULLET).count(), lead_reports, "{role:?}:\n{prompt}");
                 let finishes = usize::from(role.takes_tasks());
                 assert_eq!(prompt.matches(FINISH_BULLET).count(), finishes, "{role:?}:\n{prompt}");
+                for cue in
+                    ["On non-blind tasks, check attached spec and memory context", "save a concise CF4 Memory note"]
+                {
+                    assert_eq!(prompt.matches(cue).count(), finishes, "{role:?}:\n{prompt}");
+                }
                 for gone in [
                     "Make each task brief self-contained",
                     "report what changed, what you verified and any remaining issues to the Chief",

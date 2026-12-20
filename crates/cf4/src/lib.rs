@@ -860,10 +860,16 @@ fn run_project_add(
 /// that says the work was not done is a refusal, in those words alone.
 pub(crate) fn tool_output(
     role: cf_proto::MemberRole,
-    call: &BoardCall,
+    request: &catalog::ToolCall,
     reply: BoardReply,
 ) -> Result<mcp::ToolOutput, catalog::CatalogError> {
-    let text = render::reply_for_call(cf_engine::text::Channel::Mcp, Some(role), call, &reply);
+    let text = render::reply_with_spec_body(
+        cf_engine::text::Channel::Mcp,
+        Some(role),
+        &request.call,
+        &reply,
+        &request.spec_body,
+    );
     if not_done(&reply) {
         return Err(catalog::CatalogError::new(catalog::CatalogError::BOARD_REFUSED, text));
     }
@@ -1552,7 +1558,7 @@ pub fn run(
         if invocation.json {
             json_of(reply) + "\n"
         } else {
-            render::reply_for_call(cf_engine::text::Channel::Cli, caller_role, call, reply)
+            render::reply_with_spec_body(cf_engine::text::Channel::Cli, caller_role, call, reply, &invocation.spec_body)
         }
     };
     // One call, and its reply.
@@ -1586,9 +1592,9 @@ pub fn run(
             if line.session.is_some() && line.member.is_some() {
                 let _ = runtime.block_on(line.call_from(BoardCall::Started, None));
             }
-            mcp::serve_typed(input, out, &served, &mut |call, session| {
-                let reply = ask(call.clone(), session).map_err(|why| why.tool_error())?;
-                tool_output(role, &call, reply)
+            mcp::serve_typed(input, out, &served, &mut |request, session| {
+                let reply = ask(request.call.clone(), session).map_err(|why| why.tool_error())?;
+                tool_output(role, &request, reply)
             })
         }
         Command::HostStop => match runtime.block_on(line.client().request(HostRequest::Shutdown)) {
@@ -3379,9 +3385,9 @@ mod tests {
                 &mut format!("{call}\n").as_bytes(),
                 &mut out,
                 &mcp::Served::default(),
-                &mut |call, session| {
+                &mut |request, session| {
                     runtime
-                        .block_on(line.call_from(call, session))
+                        .block_on(line.call_from(request.call, session))
                         .map(|_| mcp::ToolOutput::default())
                         .map_err(|why| why.tool_error())
                 },
@@ -4163,7 +4169,9 @@ mod tests {
             error_code: None,
         };
         let role = cf_proto::MemberRole::Worker;
-        let output = tool_output(role, &call, BoardReply::DesktopRun { result: result.clone() }).unwrap();
+        let request = |call| catalog::ToolCall { call, spec_body: specs_cmd::SpecBodyMode::Compact };
+        let screenshot = request(call);
+        let output = tool_output(role, &screenshot, BoardReply::DesktopRun { result: result.clone() }).unwrap();
         assert_eq!(output.image, Some(image));
         assert!(output.text.contains("Frame: f-1 (640x480, image/png attached)"), "{}", output.text);
         assert!(!output.text.contains(DATA), "{}", output.text);
@@ -4174,10 +4182,13 @@ mod tests {
             disposition: cf_proto::DesktopActionDisposition::NotDelivered,
             ..result
         };
-        let refused = tool_output(role, &call, BoardReply::DesktopRun { result: failed }).unwrap_err();
+        let refused = tool_output(role, &screenshot, BoardReply::DesktopRun { result: failed }).unwrap_err();
         assert_eq!(refused.code, catalog::CatalogError::BOARD_REFUSED);
         assert!(!refused.message.contains(DATA), "{}", refused.message);
-        assert_eq!(tool_output(role, &BoardCall::Show { tasks: None }, BoardReply::Heard).unwrap().image, None);
+        assert_eq!(
+            tool_output(role, &request(BoardCall::Show { tasks: None }), BoardReply::Heard).unwrap().image,
+            None
+        );
     }
 
     #[test]

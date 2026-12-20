@@ -62,7 +62,8 @@ fn is_pure_ledger_mutation(call: &BoardCall) -> bool {
 fn is_incarnation_scoped_receipt(call: &BoardCall) -> bool {
     matches!(
         call,
-        BoardCall::MemorySave { .. }
+        BoardCall::Inbox
+            | BoardCall::MemorySave { .. }
             | BoardCall::ProjectRetryQuota
             | BoardCall::MemberRetry { .. }
             | BoardCall::MemberRetrySchedule { .. }
@@ -3241,20 +3242,26 @@ impl BoardRuntime {
                         receipt.brief_revision = news.brief_revision;
                         news.text
                     });
+                    let channel = channel_of(supports_mcp);
+                    let mut parts = Vec::new();
                     if let Some((ended, cut_turn)) = first {
-                        let mut parts = Vec::new();
-                        if let Some(task) = board.standing_task(member, &read, channel_of(supports_mcp))? {
-                            parts.push(task);
-                        }
+                        parts.extend(board.standing_task(member, &read, channel)?);
                         if !ended.is_empty() {
                             parts.push(text::ended_at_start_body(&ended.join(", ")));
                         }
                         parts.extend(cut_turn);
-                        parts.extend(team);
-                        standing = (!parts.is_empty()).then(|| parts.join("\n\n"));
-                    } else {
-                        standing = team;
                     }
+                    parts.extend(team);
+                    // A task is delivered alone, including in an already running session.
+                    // Replays get the exact context saved on the first receipt below.
+                    if !again {
+                        let task =
+                            read.iter().filter(|m| m.kind == cf_proto::MessageKind::Task).find_map(|m| m.task_id);
+                        if let Some(id) = task {
+                            parts.extend(board.task_spec_context(project, id, channel)?);
+                        }
+                    }
+                    standing = (!parts.is_empty()).then(|| parts.join("\n\n"));
                     // A read can outrun Working on the independent status channel.
                     // Upsert even then, keeping only the result of a batch of notes.
                     if let Some(last) = read.last().filter(|_| !again) {

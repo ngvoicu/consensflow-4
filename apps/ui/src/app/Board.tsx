@@ -26,9 +26,9 @@ import { Dialog, Icon, ICONS, IconButton, Lamp, OutcomeBadge, Problem } from "./
 import { PROJECT_ACTS, type ProjectAct, type ProjectActs, useProjectActs } from "./projectActs";
 import { effectiveRole, outlivesTasks } from "./roles";
 import {
-  asTerminal, boardLinkLabels, cardNeeds, columnOf, COLUMNS, heldBesideLink, heldOnResume, inHand, limitPlain, limitWords, linkNeedsAttention,
-  memberLine, memberNow, restartPending, restingCardWords, runsNow, satisfiesNeed, shortfall, stateWords, taskAge, taskRefusalWords,
-  taskTerminals, taskTerminalSlots, type TerminalSlot, terminalTitle, unsaid,
+  asTerminal, blockedTimingWords, boardLinkLabels, cardNeeds, columnOf, COLUMNS, heldBesideLink, heldOnResume, inHand, limitPlain, limitWords,
+  linkNeedsAttention, memberLine, memberNow, restartPending, restingCardWords, runsNow, satisfiesNeed, shortfall, stateWords, taskAge,
+  taskRefusalWords, taskTerminals, taskTerminalSlots, type TerminalSlot, terminalTitle, unsaid,
 } from "./words";
 import { HIRED_AS_ADVISOR_TIP, hiredAs, roleName } from "./projectForms";
 
@@ -884,18 +884,22 @@ function Kanban({ bridge, board, actions }: { bridge: Bridge; board: BoardView; 
           <ChiefRow bridge={bridge} board={board} lane={lanes.chief} cards={cards} actions={actions} />
         </tbody>
       ) : null}
-      {counsels.map((member) => (
-        <tbody key={member.name}>
-          <tr data-member={member.name} data-role="counsel">
-            <th className="row-head" scope="row">
-              <span className="row-name">@{member.name}</span>
-              <span className="row-status" data-state="cooldown">{memberNow(member, nowMs).text}</span>
-              <RecoveryActions {...{ member, board, bridge, actions }} />
-            </th>
-            <td colSpan={COLUMNS.length} />
-          </tr>
-        </tbody>
-      ))}
+      {counsels.map((member) => {
+        const blockedTiming = blockedTimingWords(member, nowMs, { compact: true });
+        return (
+          <tbody key={member.name}>
+            <tr data-member={member.name} data-role="counsel">
+              <th className="row-head" scope="row">
+                <span className="row-name">@{member.name}</span>
+                <span className="row-status" data-state="cooldown">{memberNow(member, nowMs).text}</span>
+                {blockedTiming ? <span className="row-timing">{blockedTiming}</span> : null}
+                <RecoveryActions {...{ member, board, bridge, actions }} />
+              </th>
+              <td colSpan={COLUMNS.length} />
+            </tr>
+          </tbody>
+        );
+      })}
       {groups.map((group) => {
         const isFolded = !only && folded.has(group.role);
         const marks = isFolded ? groupMarks(board, group.lanes) : [];
@@ -1073,6 +1077,7 @@ function DeleteFinishedDialog({
 function ChiefRow({ bridge, board, lane, cards, actions }: { bridge: Bridge; board: BoardView; lane: ChiefLane; cards: CardData; actions: BoardActions }) {
   const now = memberNow(lane.member, cards.nowMs);
   const limit = limitWords(lane.member, cards.nowMs);
+  const blockedTiming = blockedTimingWords(lane.member, cards.nowMs, { compact: true });
   return (
     <tr className="chief-lane" data-role="chief">
       <th className="row-head" scope="row">
@@ -1085,6 +1090,7 @@ function ChiefRow({ bridge, board, lane, cards, actions }: { bridge: Bridge; boa
         {limit?.kind === "rate" ? <LimitLines words={limit} className="row-limit" /> : lane.member.availability.state !== "available" ? (
           <span className="row-status" data-state={now.lamp}>{now.text}</span>
         ) : null}
+        {blockedTiming ? <span className="row-timing">{blockedTiming}</span> : null}
         <RecoveryActions member={lane.member} {...{ board, bridge, actions }} />
         {now.links ? <MemberHeld member={lane.member} /> : null}
         <MemberNote member={lane.member} />
@@ -1143,6 +1149,7 @@ function WorkerRow({
   const summaryLinks = now.links?.filter((link) => !terminals.some((one) => one.task === link.task));
   const heldBelow = terminals.some((one) => one.paneId === member.paneId && one.held === member.held);
   const limit = limitWords(member, cards.nowMs);
+  const blockedTiming = blockedTimingWords(member, cards.nowMs, { compact: true });
   const { problem, busy, stopOrStart } = useStopStart(bridge, board.project.slug, member.name, actions.onChanged);
   const isShown = actions.shown.includes(member.name);
   const standing = outlivesTasks(member.role);
@@ -1182,6 +1189,7 @@ function WorkerRow({
             {now.text}
           </span>
         )}
+        {blockedTiming ? <span className="row-timing">{blockedTiming}</span> : null}
         <BoardLinks links={summaryLinks} />
         {limit?.kind === "rate" ? <LimitLines words={limit} className="row-limit" /> : null}
         <RecoveryActions {...{ member, board, bridge, actions }} />

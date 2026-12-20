@@ -10,6 +10,7 @@ use std::fmt::Write as _;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 
+use cf_engine::text::Channel;
 use cf_proto::board::task_label;
 use cf_proto::memory::memory_label;
 use cf_proto::{
@@ -18,7 +19,33 @@ use cf_proto::{
 };
 use serde_json::{json, Map, Value};
 
-use crate::catalog::CatalogError;
+use crate::catalog::{CatalogError, ToolCall};
+
+/// Client-side only. Each view reads the same spec from the host.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SpecBodyMode {
+    Compact,
+    Full,
+    Section(String),
+}
+
+impl SpecBodyMode {
+    pub(crate) fn parse(section: Option<String>, full: bool, channel: Channel) -> Result<Self, &'static str> {
+        match (section, full) {
+            (Some(_), true) => Err(match channel {
+                Channel::Cli => "--section cannot be combined with --full",
+                Channel::Mcp => "cannot be combined with full: true",
+            }),
+            (Some(query), false) if query.trim().is_empty() => Err(match channel {
+                Channel::Cli => "--section needs a non-blank heading",
+                Channel::Mcp => "needs a non-blank heading",
+            }),
+            (Some(query), false) => Ok(Self::Section(query.trim().to_owned())),
+            (None, true) => Ok(Self::Full),
+            (None, false) => Ok(Self::Compact),
+        }
+    }
+}
 
 // ---------------------------------------------------------------------------------------------
 // What both channels read: one check each, in words that never repeat what was given.
@@ -220,9 +247,19 @@ fn spec_tool(name: &str) -> Value {
                 "properties": { "status": status_prop("Optional filter: only specs with this status") }
             }
         }),
-        "spec_get" => slug_only(
-            "Read one spec: objective, milestones, acceptance criteria (accepted or flagged for recheck), Markdown body, linked tasks and linked memory. On a blind task only its neutral objective and criteria are shown.",
-        ),
+        "spec_get" => json!({
+            "name": name,
+            "description": "Read a spec with objective, milestones, criteria, body and links. Large bodies are outlined by default. Blind tasks see only the neutral objective and criteria.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "slug": slug_prop(),
+                    "section": { "type": "string", "description": "Read matching sections by heading, ignoring case. Exact matches take precedence over partial matches." },
+                    "full": { "type": "boolean", "description": "Include the full body. Omit section when true." }
+                },
+                "required": ["slug"]
+            }
+        }),
         "spec_create" => json!({
             "name": name,
             "description": "Create a spec when one adds value; simple tasks need none, and several specs may be active at once.",
@@ -471,7 +508,7 @@ fn field_text(fields: &Map<String, Value>, key: &str) -> Result<Option<String>, 
 
 /// The board call of the `spec_*` tool `tool`, its arguments read strictly. The caller has already
 /// checked that the tool is offered to the member's role.
-pub(crate) fn call_for(tool: &str, given: &Value) -> Result<BoardCall, CatalogError> {
+pub(crate) fn call_for(tool: &str, given: &Value) -> Result<ToolCall, CatalogError> {
     let schema = tool_schema(tool);
     let Some(takes) = schema["inputSchema"]["properties"].as_object() else {
         return Err(CatalogError::new(
@@ -482,9 +519,15 @@ pub(crate) fn call_for(tool: &str, given: &Value) -> Result<BoardCall, CatalogEr
     let args = ToolArgs::of(tool, takes, given)?;
     let slug = || args.need("slug", slug_of);
     let set_status = |status| Ok::<_, CatalogError>(BoardCall::NativeSpecSetStatus { slug: slug()?, status });
-    Ok(match tool {
+    let mut spec_body = SpecBodyMode::Compact;
+    let call = match tool {
         "spec_list" => BoardCall::NativeSpecList { status: args.read("status", status_of)? },
-        "spec_get" => BoardCall::NativeSpecGet { slug: slug()? },
+        "spec_get" => {
+            let slug = slug()?;
+            spec_body = SpecBodyMode::parse(args.text("section")?, args.flag("full")?.unwrap_or(false), Channel::Mcp)
+                .map_err(|why| args.invalid("section", why))?;
+            BoardCall::NativeSpecGet { slug }
+        }
         "spec_create" => BoardCall::NativeSpecCreate {
             slug: slug()?,
             title: args.need("title", title_of)?,
@@ -569,7 +612,8 @@ pub(crate) fn call_for(tool: &str, given: &Value) -> Result<BoardCall, CatalogEr
         }
         "spec_export" => BoardCall::NativeSpecExport { slug: args.read("slug", slug_of)? },
         other => unreachable!("{other} has a schema, so it is a spec tool"),
-    })
+    };
+    Ok(ToolCall { call, spec_body })
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -638,7 +682,7 @@ fn change_of(calls: &[BoardCall]) -> String {
 }
 
 /// A spec as `calls`, made in turn, left it: what they changed, and its progress now. Two lines,
-/// never its body; `cf4 spec get` shows it whole.
+/// never its body. Use `cf4 spec get <slug> --full` for the whole spec.
 pub fn render_spec_change(calls: &[BoardCall], spec: &NativeSpecView) -> String {
     format!(
         "{} [{} · {}] — {}\nProgress: {}\n",
@@ -696,9 +740,311 @@ fn criterion_line(criterion: &SpecCriterionView) -> String {
     line
 }
 
+const COMPACT_BODY_THRESHOLD: usize = 6 * 1024;
+
+struct Heading<'a> {
+    level: usize,
+    title: &'a str,
+    start: usize,
+    end: usize,
+}
+
+#[derive(Clone, Copy)]
+struct Fence {
+    marker: char,
+    width: usize,
+    quote_depth: usize,
+    content_indent: usize,
+}
+
+fn next_col(col: usize, ch: char) -> usize {
+    if ch == '\t' {
+        (col / 4 + 1) * 4
+    } else {
+        col + 1
+    }
+}
+
+/// Counts leading spaces/tabs in visual columns (4-column tab stops) and returns `(cols, rest)`.
+fn leading_indent(s: &str, start_col: usize) -> (usize, &str) {
+    let mut col = start_col;
+    let mut bytes = 0;
+    for ch in s.chars() {
+        if ch == ' ' || ch == '\t' {
+            col = next_col(col, ch);
+            bytes += ch.len_utf8();
+        } else {
+            break;
+        }
+    }
+    (col - start_col, &s[bytes..])
+}
+
+/// Strips up to `max_depth` leading CommonMark blockquote markers (`>` with up to 3 leading spaces).
+fn strip_blockquotes_up_to(mut s: &str, max_depth: usize) -> (usize, &str) {
+    let mut depth = 0;
+    while depth < max_depth {
+        let (indent, rest) = leading_indent(s, 0);
+        if indent > 3 || !rest.starts_with('>') {
+            break;
+        }
+        depth += 1;
+        s = &rest[1..];
+        if let Some(after) = s.strip_prefix(' ') {
+            s = after;
+        } else if let Some(after) = s.strip_prefix('\t') {
+            s = after;
+        }
+    }
+    (depth, s)
+}
+
+/// Strips all leading CommonMark blockquote markers (`>` with up to 3 leading spaces each).
+fn strip_blockquotes(s: &str) -> (usize, &str) {
+    strip_blockquotes_up_to(s, usize::MAX)
+}
+
+/// Parses one CommonMark list-item marker (`-`, `*`, `+`, or 1–9 digits + `.`/`)`) followed by
+/// whitespace or end-of-line. Returns `(content_indent_from_marker_start, rest_after_marker)`.
+fn strip_list_marker(s: &str, start_col: usize) -> Option<(usize, &str)> {
+    let bytes = s.as_bytes();
+    let marker_len = match *bytes.first()? {
+        b'-' | b'*' | b'+' => 1,
+        b'0'..=b'9' => {
+            let digits = bytes.iter().take_while(|b| b.is_ascii_digit()).count();
+            if digits > 9 || !matches!(bytes.get(digits), Some(b'.' | b')')) {
+                return None;
+            }
+            digits + 1
+        }
+        _ => return None,
+    };
+    let after_marker = &s[marker_len..];
+    if after_marker.is_empty() {
+        return Some((marker_len + 1, after_marker));
+    }
+    let first = after_marker.chars().next()?;
+    if first != ' ' && first != '\t' {
+        return None;
+    }
+    let marker_end_col = start_col + marker_len;
+    let (ws_cols, rest) = leading_indent(after_marker, marker_end_col);
+    // CommonMark: >4 spaces after marker starts an indented code block (content indent = marker + 1).
+    let (used_cols, rest) = if rest.is_empty() || ws_cols > 4 {
+        (1, after_marker.strip_prefix(' ').unwrap_or(after_marker))
+    } else {
+        (ws_cols, rest)
+    };
+    Some((marker_len + used_cols, rest))
+}
+
+fn parse_fence_opener(line: &str) -> Option<(char, usize)> {
+    let trimmed = line.trim_end_matches([' ', '\t']);
+    let marker @ ('`' | '~') = trimmed.chars().next()? else { return None };
+    let info = trimmed.trim_start_matches(marker);
+    let width = trimmed.len() - info.len();
+    (width >= 3 && (marker == '~' || !info.contains('`'))).then_some((marker, width))
+}
+
+/// Read top-level ATX headings outside fenced code (including fences inside list items and
+/// blockquotes), retaining byte offsets into the original Markdown. A new heading closes all
+/// open sections at its level or deeper.
+fn headings(body: &str) -> Vec<Heading<'_>> {
+    let mut headings: Vec<Heading<'_>> = Vec::new();
+    let mut open: Vec<usize> = Vec::new();
+    let mut fence: Option<Fence> = None;
+    let mut list_indents: Vec<usize> = Vec::new();
+    let mut offset = 0;
+    for raw in body.split_inclusive('\n') {
+        let start = offset;
+        offset += raw.len();
+        let trimmed_eol = raw.trim_end_matches(['\n', '\r']);
+
+        if let Some(active) = fence {
+            // Strip ONLY up to the opener's blockquote depth so literal `>` inside code stays intact.
+            let (quote_depth, after_quotes) = strip_blockquotes_up_to(trimmed_eol, active.quote_depth);
+            let (indent, rest) = leading_indent(after_quotes, 0);
+            if rest.is_empty() && quote_depth >= active.quote_depth {
+                continue;
+            }
+            let left_container =
+                quote_depth < active.quote_depth || (active.content_indent > 0 && indent < active.content_indent);
+            if !left_container {
+                // Subtracting the list content indent from visual columns handles tabs straddling it.
+                let extra = indent - active.content_indent;
+                let candidate = rest.trim_end_matches([' ', '\t']);
+                if extra <= 3 && candidate.len() >= active.width && candidate.bytes().all(|b| b == active.marker as u8)
+                {
+                    fence = None;
+                }
+                continue;
+            }
+            fence = None;
+        }
+
+        let (quote_depth, after_quotes) = strip_blockquotes(trimmed_eol);
+        let (indent, rest) = leading_indent(after_quotes, 0);
+        if rest.is_empty() {
+            continue;
+        }
+
+        if quote_depth > 0 {
+            list_indents.clear();
+        } else {
+            while list_indents.last().is_some_and(|&req| indent < req) {
+                list_indents.pop();
+            }
+        }
+
+        // Track nested list markers and check for fenced code inside list items / blockquotes.
+        let mut active_indent = if quote_depth == 0 { list_indents.last().copied().unwrap_or(0) } else { 0 };
+        let mut cur_col = indent;
+        let mut cur_rest = rest;
+        let mut had_list_marker = false;
+        loop {
+            if cur_col < active_indent {
+                break;
+            }
+            let extra = cur_col - active_indent;
+            if extra <= 3 {
+                if let Some((marker_cols, after_marker)) = strip_list_marker(cur_rest, cur_col) {
+                    had_list_marker = true;
+                    active_indent = cur_col + marker_cols;
+                    if quote_depth == 0 {
+                        list_indents.push(active_indent);
+                    }
+                    let (ws_after, next_rest) = leading_indent(after_marker, active_indent);
+                    cur_col = active_indent + ws_after;
+                    cur_rest = next_rest;
+                    continue;
+                }
+                if let Some((marker, width)) = parse_fence_opener(cur_rest) {
+                    fence = Some(Fence { marker, width, quote_depth, content_indent: active_indent });
+                }
+            }
+            break;
+        }
+        if fence.is_some() || quote_depth > 0 || had_list_marker || indent > 3 {
+            continue;
+        }
+
+        let line = rest.trim_end_matches([' ', '\t']);
+        let text = line.trim_start_matches('#');
+        let level = line.len() - text.len();
+        if !(1..=6).contains(&level) || !(text.is_empty() || text.starts_with([' ', '\t'])) {
+            continue;
+        }
+        // Closing hashes are optional and require whitespace before them.
+        let without_hashes = text.trim_end_matches('#');
+        let title = if without_hashes.ends_with([' ', '\t']) { without_hashes } else { text }.trim();
+        while let Some(&index) = open.last() {
+            if headings[index].level < level {
+                break;
+            }
+            headings[index].end = start;
+            open.pop();
+        }
+        open.push(headings.len());
+        headings.push(Heading { level, title, start, end: body.len() });
+    }
+    headings
+}
+
+fn human_size(bytes: usize) -> String {
+    if bytes < 1024 {
+        format!("{bytes} B")
+    } else {
+        format!("{:.1} KiB", bytes as f64 / 1024.0)
+    }
+}
+
+/// A section read skips the rest of the spec. On a miss show the same outline as a compact read.
+fn render_body(out: &mut String, spec: &NativeSpecView, query: Option<&str>, channel: Channel) {
+    let body = &spec.body_md;
+    let headings = headings(body);
+    if let Some(query) = query {
+        let needle = query.trim().to_lowercase();
+        let exact = headings.iter().any(|h| h.title.to_lowercase() == needle);
+        let mut shown_until = 0;
+        for heading in &headings {
+            if heading.start < shown_until {
+                continue;
+            }
+            let title = heading.title.to_lowercase();
+            let matches = if exact { title == needle } else { title.contains(&needle) };
+            if matches {
+                let _ = writeln!(out, "{}", body[heading.start..heading.end].trim_end());
+                shown_until = heading.end;
+            }
+        }
+        if shown_until != 0 {
+            return;
+        }
+        let _ = writeln!(out, "No body section matched {query:?}.");
+    }
+
+    let size = human_size(body.len());
+    let Some(first) = headings.first() else {
+        let full = match channel {
+            Channel::Cli => "use --full for all",
+            Channel::Mcp => "call `spec_get` with `full: true` for all",
+        };
+        if query.is_some() {
+            let _ = writeln!(out, "(no headings in body) {full}.");
+        } else {
+            let text = body.trim();
+            let preview = &text[..text.floor_char_boundary(1536)];
+            let _ = writeln!(out, "Body:\n{preview}… (compact preview of {size}; {full}).");
+        }
+        return;
+    };
+
+    if query.is_some() {
+        let _ = writeln!(out, "Available sections:");
+        for heading in &headings {
+            let hashes = "#".repeat(heading.level);
+            let _ = writeln!(out, "  {hashes} {} ({})", heading.title, human_size(heading.end - heading.start));
+        }
+    } else {
+        let level = if headings.iter().any(|h| h.level == 2) {
+            2
+        } else {
+            headings.iter().map(|h| h.level).min().unwrap_or(first.level)
+        };
+        let outline = headings.iter().filter(|h| h.level == level);
+        let preamble = body[..first.start].trim();
+        if !preamble.is_empty() {
+            let end = preamble.floor_char_boundary(400);
+            let ellipsis = if end < preamble.len() { "…" } else { "" };
+            let _ = writeln!(out, "{}{ellipsis}", &preamble[..end]);
+        }
+        let count = outline.clone().count();
+        let noun = if count == 1 { "section" } else { "sections" };
+        let _ = writeln!(out, "Body (compact, {size} — {count} {noun}; full body omitted):");
+        let hashes = "#".repeat(level);
+        for heading in outline {
+            let _ = writeln!(out, "  {hashes} {} ({})", heading.title, human_size(heading.end - heading.start));
+        }
+    }
+    match channel {
+        Channel::Cli => {
+            let _ = writeln!(
+                out,
+                "Read a section: cf4 spec get {} --section \"<heading>\" (or --full for all).",
+                spec.slug
+            );
+        }
+        Channel::Mcp => out.push_str("Read a section: call `spec_get` with `section` (or `full: true` for all).\n"),
+    }
+}
+
 /// One Native Spec. A blind task's view is its neutral header, objective and criteria alone: no
 /// status, priority, progress, acceptance, milestones, body, linked task or linked memory.
 pub fn render_spec_view(spec: &NativeSpecView) -> String {
+    render_spec_view_with(spec, &SpecBodyMode::Compact, Channel::Cli)
+}
+
+pub(crate) fn render_spec_view_with(spec: &NativeSpecView, mode: &SpecBodyMode, channel: Channel) -> String {
     let mut out = String::new();
     if spec.blind_projected {
         let _ = writeln!(out, "{} — {}", spec.slug, spec.title);
@@ -718,6 +1064,10 @@ pub fn render_spec_view(spec: &NativeSpecView) -> String {
     if !spec.objective.trim().is_empty() {
         let _ = writeln!(out, "Objective: {}", spec.objective.trim());
     }
+    if let SpecBodyMode::Section(query) = mode {
+        render_body(&mut out, spec, Some(query), channel);
+        return out;
+    }
     if !spec.milestones.is_empty() {
         let _ = writeln!(out, "Milestones:");
         for milestone in &spec.milestones {
@@ -732,7 +1082,10 @@ pub fn render_spec_view(spec: &NativeSpecView) -> String {
             let _ = writeln!(out, "{}", criterion_line(criterion));
         }
     }
-    if !spec.body_md.trim().is_empty() {
+    let body = spec.body_md.trim();
+    if *mode == SpecBodyMode::Compact && body.len() > COMPACT_BODY_THRESHOLD {
+        render_body(&mut out, spec, None, channel);
+    } else if !body.is_empty() {
         let _ = writeln!(out, "Body:\n{}", spec.body_md.trim_end());
     }
     if !spec.linked_tasks.is_empty() {
@@ -946,7 +1299,7 @@ pub fn write_export(bundle: &SpecExportBundle, dir: &Path) -> Result<(), String>
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use cf_proto::{
         BrowserAction, BrowserDiagnosticKind, BrowserTarget, MemoryAttempt, MemoryBasis, MemoryKind, MemoryLimitation,
         MemoryTopic, MemoryVerdict, SpecExportFile, SpecLinkedMemoryView, SpecLinkedTaskView, TaskOutcome, TaskState,
@@ -967,7 +1320,7 @@ mod tests {
     }
 
     /// A spec with something in every field.
-    fn full_view() -> NativeSpecView {
+    pub(crate) fn full_view() -> NativeSpecView {
         NativeSpecView {
             slug: "native-specs".into(),
             title: "Native Specs".into(),
@@ -1044,6 +1397,167 @@ mod tests {
     }
 
     #[test]
+    fn small_bodies_keep_the_full_format_through_6144_trimmed_bytes() {
+        let text = "🙂".repeat(1536);
+        let mut view = NativeSpecView { body_md: format!("  {text}  \n"), ..full_view() };
+        let shown = render_spec_view(&view);
+        assert!(shown.contains(&format!("Body:\n  {text}\nLinked tasks:")));
+        assert_eq!(shown, render_spec_view_with(&view, &SpecBodyMode::Full, Channel::Mcp));
+
+        view.body_md = format!("{text}x");
+        assert!(render_spec_view(&view).contains("compact preview"));
+        assert!(render_spec_view_with(&view, &SpecBodyMode::Full, Channel::Cli).contains(&format!("Body:\n{text}x\n")));
+    }
+
+    #[test]
+    fn compact_outline_prefers_level_two_and_counts_markdown_bytes_through_descendants() {
+        let first = "## Știri\r\n### Sub\r\n☀️\r\n";
+        let view = NativeSpecView {
+            body_md: format!("{}🙂more\n# Top\n{first}# Parent\n## Last\n{}", "a".repeat(399), "z".repeat(7168)),
+            ..full_view()
+        };
+        let cli = render_spec_view(&view);
+        for part in [
+            "Milestones:",
+            "Criteria:",
+            "Linked tasks:",
+            "Linked memory:",
+            "2 sections; full body omitted",
+            "  ## Last (7.0 KiB)",
+            "cf4 spec get native-specs --section \"<heading>\" (or --full for all).",
+        ] {
+            assert!(cli.contains(part), "{part}: {cli}");
+        }
+        assert!(cli.contains(&format!("{}…\nBody (compact,", "a".repeat(399))));
+        assert!(cli.contains(&format!("  ## Știri ({} B)\n", first.len())));
+        for omitted in ["# Top", "### Sub", "# Parent", "zzzz", "spec_get", "🙂"] {
+            assert!(!cli.contains(omitted), "{omitted}: {cli}");
+        }
+        let mcp = render_spec_view_with(&view, &SpecBodyMode::Compact, Channel::Mcp);
+        assert!(mcp.contains("call `spec_get` with `section` (or `full: true` for all)"));
+        assert!(!mcp.contains("--"));
+    }
+
+    #[test]
+    fn only_atx_headings_outside_matching_code_fences_count() {
+        let body = concat!(
+            "   ````rust\r\n## code\n```\n## short\n~~~~\n## wrong\n```` extra\n## info\n   `````  \r\n",
+            "   ###\tPublic ###\n   ~~~text\n## hidden\n    ~~~\n## still hidden\n~~~\n",
+            "    # indented\n####### too deep\n#no space\n###### C#\n```\n## never closed"
+        );
+        let titles: Vec<_> = headings(body).iter().map(|h| (h.level, h.title)).collect();
+        assert_eq!(titles, [(3, "Public"), (6, "C#")]);
+        let view = NativeSpecView { body_md: format!("{}\n{body}", "x".repeat(6200)), ..full_view() };
+        let shown = render_spec_view(&view);
+        assert!(shown.contains("  ### Public (") && !shown.contains("###### C#"));
+        let miss = render_spec_view_with(&view, &SpecBodyMode::Section("hidden".into()), Channel::Mcp);
+        assert!(miss.contains("No body section matched \"hidden\".\nAvailable sections:\n  ### Public ("));
+        assert!(miss.contains("  ###### C# ("), "miss should list all searchable heading levels: {miss}");
+        assert!(!miss.contains("## hidden") && !miss.contains("xxx") && miss.contains("`full: true`"));
+    }
+
+    #[test]
+    fn list_and_blockquote_fences_ignore_ghost_headings_and_keep_following_sections() {
+        for (fence_open, fence_close) in [("~~~md", "~~~"), ("```md", "```")] {
+            let pad = "x".repeat(6200);
+            for (label, body) in [
+                (
+                    "list-ordered-quote",
+                    format!(
+                        "## Before\r\n- {fence_open}\r\n  ## Ghost\r\n  {fence_close}\r\n\r\n1. item\r\n   {fence_open}\r\n   ## OrderedGhost\r\n   {fence_close}\r\n> {fence_open}\r\n> ## QuoteGhost\r\n> {fence_close}\r\n\r\n## After\r\n{pad}\r\n"
+                    ),
+                ),
+                (
+                    "literal-quote-inside-list-fence",
+                    format!(
+                        "## Before\r\n- {fence_open}\r\n  > example\r\n  ## Ghost\r\n  {fence_close}\r\n\r\n## After\r\n{pad}\r\n"
+                    ),
+                ),
+                (
+                    "literal-quote-closer-inside-top-fence",
+                    format!(
+                        "## Before\r\n{fence_open}\r\n> {fence_close}\r\n## Ghost\r\n{fence_close}\r\n\r\n## After\r\n{pad}\r\n"
+                    ),
+                ),
+                (
+                    "tab-straddling-list-prefix",
+                    format!(
+                        "## Before\r\n- {fence_open}\r\n  ## Ghost\r\n\t{fence_close}\r\n\r\n## After\r\n{pad}\r\n"
+                    ),
+                ),
+                (
+                    "tab-straddling-continuation-fence",
+                    format!(
+                        "## Before\r\n- item\r\n\t{fence_open}\r\n  ## Ghost\r\n\t{fence_close}\r\n\r\n## After\r\n{pad}\r\n"
+                    ),
+                ),
+            ] {
+                let titles: Vec<_> = headings(&body).iter().map(|h| (h.level, h.title)).collect();
+                assert_eq!(titles, [(2, "Before"), (2, "After")], "{label} ({fence_open})");
+                let view = NativeSpecView { body_md: body, ..full_view() };
+                for channel in [Channel::Cli, Channel::Mcp] {
+                    let compact = render_spec_view_with(&view, &SpecBodyMode::Compact, channel);
+                    assert!(
+                        compact.contains("  ## Before (") && compact.contains("  ## After ("),
+                        "{label}/{fence_open}/{channel:?}: {compact}"
+                    );
+                    assert!(!compact.contains("Ghost"), "{label}/{fence_open}/{channel:?}: {compact}");
+                    let after = render_spec_view_with(&view, &SpecBodyMode::Section("After".into()), channel);
+                    assert!(after.contains("## After\r\nxxxx"), "{label}/{fence_open}/{channel:?}: {after}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn section_lookup_miss_lists_all_searchable_heading_levels() {
+        let view = NativeSpecView {
+            body_md: format!("# Auth\n## Plan\n### Recovery\nfix\n## Tests\n{}", "z".repeat(6200)),
+            ..full_view()
+        };
+        let compact = render_spec_view(&view);
+        assert!(compact.contains("  ## Plan (") && compact.contains("  ## Tests ("));
+        assert!(!compact.contains("### Recovery"), "compact outline stays at H2: {compact}");
+        let miss = render_spec_view_with(&view, &SpecBodyMode::Section("Recoverx".into()), Channel::Cli);
+        assert!(miss.contains("No body section matched \"Recoverx\".\nAvailable sections:\n"));
+        assert!(miss.contains("  # Auth (") && miss.contains("  ## Plan (") && miss.contains("  ### Recovery ("));
+        assert!(miss.contains("  ## Tests ("), "{miss}");
+    }
+
+    #[test]
+    fn sections_prefer_exact_titles_keep_duplicates_and_include_nested_matches_once() {
+        let view = NativeSpecView {
+            body_md: "# Before\n## Știri\nfirst\n### Știri\nchild\n## Știri extra\nmore\n# ȘTIRI\nlast\n# End\n".into(),
+            ..full_view()
+        };
+        let section = |query: &str| render_spec_view_with(&view, &SpecBodyMode::Section(query.into()), Channel::Cli);
+        let exact = section(" șTIRI ");
+        assert!(
+            exact.contains("Progress:")
+                && exact.ends_with("Objective: Host-stored specs\n## Știri\nfirst\n### Știri\nchild\n# ȘTIRI\nlast\n"),
+            "{exact}"
+        );
+        assert_eq!(exact.matches("child").count(), 1);
+        let partial = section("Tir");
+        assert!(partial.contains("## Știri extra\nmore"));
+        assert_eq!(partial.matches("child").count(), 1);
+        for omitted in ["# Before", "# End", "Milestones:", "Criteria:", "Linked tasks:", "Linked memory:"] {
+            assert!(!partial.contains(omitted), "{partial}");
+        }
+    }
+
+    #[test]
+    fn a_body_without_headings_has_a_utf8_preview_or_a_miss_with_a_full_read_hint() {
+        let prefix = "ț".repeat(767);
+        let view = NativeSpecView { body_md: format!("{prefix}🌼{}", "tail".repeat(1600)), ..full_view() };
+        let shown = render_spec_view(&view);
+        assert!(shown.contains(&format!("{prefix}… (compact preview of ")));
+        assert!(shown.contains("--full") && !shown.contains("tail"));
+        let miss = render_spec_view_with(&view, &SpecBodyMode::Section("missing".into()), Channel::Mcp);
+        assert!(miss.contains("(no headings in body)") && miss.contains("`full: true`") && !miss.contains('ț'));
+    }
+
+    #[test]
     fn each_memory_entry_says_once_whether_it_was_linked_came_from_a_linked_task_or_both() {
         let full = full_view();
         let entry = |handle: &str, kind, explicit_link, via_task_id: Option<&str>| SpecLinkedMemoryView {
@@ -1078,7 +1592,22 @@ mod tests {
     #[test]
     fn a_blind_view_shows_only_the_neutral_objective_and_criteria() {
         // Whatever reaches it, a blind view says nothing but its slug, title, objective and criteria.
-        let shown = render_spec_view(&NativeSpecView { blind_projected: true, ..full_view() });
+        let view = NativeSpecView {
+            blind_projected: true,
+            body_md: format!("## Design\n{}", "private".repeat(1000)),
+            ..full_view()
+        };
+        let shown = render_spec_view(&view);
+        for channel in [Channel::Cli, Channel::Mcp] {
+            for mode in [
+                SpecBodyMode::Compact,
+                SpecBodyMode::Full,
+                SpecBodyMode::Section("Design".into()),
+                SpecBodyMode::Section("miss".into()),
+            ] {
+                assert_eq!(render_spec_view_with(&view, &mode, channel), shown);
+            }
+        }
         assert_eq!(
             shown,
             "native-specs — Native Specs\nObjective: Host-stored specs\nCriteria:\n  (1) Isolated per project\n  \

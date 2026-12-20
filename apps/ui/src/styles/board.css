@@ -290,6 +290,16 @@ tr.shared-queue .row-title .icon { width: 14px; height: 14px; margin-top: 1px; c
 :is(.row-status, .terminal-status)[data-state="out"] { color: var(--danger); }
 /* Why a member is not getting on: a message held back, a terminal that could not be started. */
 .row-held { display: block; margin-top: 4px; font: 600 11px/1.4 var(--mono); color: var(--amber); overflow-wrap: anywhere; }
+/* Concise blocked-since and estimated provider-reset timing cues under a blocked row status. */
+.row-timing {
+  display: block;
+  margin-top: 3px;
+  font: 10.5px/1.4 var(--mono);
+  font-variant-numeric: tabular-nums;
+  color: var(--muted);
+  overflow-wrap: anywhere;
+  text-wrap: balance;
+}
 /* A member's own limit, a line for each of its facts, what the host did and what its slot does
    next. Clock times, so nothing moves. Neutral; amber only while its task or its seat is on hold. */
 .row-limit, .terminal-limit {
@@ -560,7 +570,7 @@ button[data-retry] { max-width: 100%; white-space: normal; overflow-wrap: anywhe
   .kanban .kanban-staff { width: 156px; }
   .kanban thead th { padding: 5px 5px; font-size: 9px; letter-spacing: .08em; }
   .kanban tbody td, .kanban tbody th { padding: 6px 5px; }
-  .row-meta, .row-status { font-size: 10px; }
+  .row-meta, .row-status, .row-timing { font-size: 10px; }
 }
 
 /* Narrow / 1/3-width board (< 680px): transform the table into compact stacked member cards
@@ -642,6 +652,7 @@ button[data-retry] { max-width: 100%; white-space: normal; overflow-wrap: anywhe
   .kanban tbody th.row-head .row-tools { margin-top: 5px; gap: 6px; }
   .row-meta { margin-top: 3px; font-size: 10.5px; line-height: 1.35; }
   .row-status { margin-top: 3px; font-size: 10.5px; }
+  .row-timing { margin-top: 2px; font-size: 10.5px; line-height: 1.35; }
   .row-limit { margin-top: 3px; font-size: 10.5px; line-height: 1.35; }
   .kanban tbody td {
     padding: 4px 10px 8px;

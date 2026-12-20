@@ -50,9 +50,11 @@ For an agent on the team
   cf4 spec list [--status active|paused|completed|archived]
                                       this project's specs, with progress derived from their
                                       criteria and linked tasks
-  cf4 spec get <slug>                 one spec: objective, milestones, criteria (accepted or to
-                                      recheck), body, linked tasks and linked memory; a blind
-                                      task sees its neutral objective and criteria alone
+  cf4 spec get <slug> [--section \"<heading>\" | --full]
+                                      objective, milestones, criteria, body and links. Large
+                                      bodies are outlined by default. Read a section by heading
+                                      or use --full for all. Blind tasks see only the neutral
+                                      objective and criteria
   cf4 ask [T-n] [\"<question>\"|-|--file <path>]
                                       ask whoever gave you your work (the Chief asks the
                                       person); a lead names the feature it is about when one
@@ -211,7 +213,7 @@ For the Chief, a lead, and for you
                                       link CF4 Memory decisions or evidence; unlink-memory
                                       takes them off. A list is applied in order and stops
                                       at the first refusal, saying what was applied. Each
-                                      change prints a two-line summary; spec get shows all
+                                      change prints a two-line summary. Use spec get --full for all
   cf4 spec export [<slug>] [--out <dir>]
                                       one spec, or all, as portable Markdown: printed, or
                                       written under <dir> once every path in it is checked;
@@ -581,6 +583,7 @@ pub struct Invocation {
     pub project: Option<String>,
     pub machine: Option<String>,
     pub json: bool,
+    pub spec_body: specs_cmd::SpecBodyMode,
     pub command: Command,
     pub text_source: Option<TextSource>,
 }
@@ -631,6 +634,7 @@ fn spec_shape(verb: &[&str]) -> Shape {
     let said_as = SPEC_COMMANDS.iter().copied().find(|command| *command == written).unwrap_or("spec");
     let shape = match said_as {
         "spec list" => Shape { values: &["--status"], ..Shape::default() },
+        "spec get" => Shape { values: &["--section"], switches: &["--full"], ..Shape::default() },
         "spec create" => Shape {
             values: &["--title", "--priority", "--objective", "--body", "--file", "--criterion", "--milestone"],
             repeatable: &["--criterion", "--milestone"],
@@ -1357,8 +1361,9 @@ pub fn parse(args: &[String], cwd: &Path) -> Result<Invocation, String> {
     let project = line.option("--project");
     let machine = line.option("--machine");
     let json = line.switch("--json");
+    let mut spec_body = specs_cmd::SpecBodyMode::Compact;
     if line.asks_for_help() {
-        return Ok(Invocation { socket, project, machine, json, command: Command::Help, text_source: None });
+        return Ok(Invocation { socket, project, machine, json, spec_body, command: Command::Help, text_source: None });
     }
     let mut text_source: Option<TextSource> = None;
 
@@ -1404,6 +1409,7 @@ pub fn parse(args: &[String], cwd: &Path) -> Result<Invocation, String> {
                 project,
                 machine,
                 json,
+                spec_body,
                 command: Command::SessionRole {
                     role: (!notify).then(|| first.as_ref().map(PathBuf::from)).flatten(),
                     mode,
@@ -2157,6 +2163,11 @@ pub fn parse(args: &[String], cwd: &Path) -> Result<Invocation, String> {
         }
         ["spec", "get"] => {
             no_more_of_a_spec(&all, 3, &written)?;
+            spec_body = specs_cmd::SpecBodyMode::parse(
+                line.option("--section"),
+                line.switch("--full"),
+                cf_engine::text::Channel::Cli,
+            )?;
             Command::Call(BoardCall::NativeSpecGet { slug: spec_slug(&all)? })
         }
         ["spec", "create"] => {
@@ -2567,7 +2578,7 @@ pub fn parse(args: &[String], cwd: &Path) -> Result<Invocation, String> {
     if let Some(unread) = line.options.first().map(|(name, _)| *name).or_else(|| line.switches.first().copied()) {
         return Err(format!("cf4 {written} takes no {unread}. To write {unread} as text, put it after --"));
     }
-    Ok(Invocation { socket, project, machine, json, command, text_source })
+    Ok(Invocation { socket, project, machine, json, spec_body, command, text_source })
 }
 
 #[cfg(test)]
@@ -4139,6 +4150,25 @@ mod tests {
         assert_eq!(parsed(&["memory", "withdraw", "-h"]).unwrap().command, Command::Help);
     }
 
+    #[test]
+    fn spec_get_options_are_local_and_mutually_exclusive() {
+        use specs_cmd::SpecBodyMode;
+        let get = |opts: &[&str]| parsed(&[&["spec", "get", "plan"][..], opts].concat());
+        for (opts, mode) in [
+            (&[][..], SpecBodyMode::Compact),
+            (&["--full"], SpecBodyMode::Full),
+            (&["--section", "  Știri importante  "], SpecBodyMode::Section("Știri importante".into())),
+        ] {
+            let invocation = get(opts).unwrap();
+            assert_eq!(invocation.spec_body, mode);
+            assert_eq!(invocation.command, Command::Call(BoardCall::NativeSpecGet { slug: "plan".into() }));
+        }
+        for blank in ["", " \t"] {
+            assert_eq!(get(&["--section", blank]).unwrap_err(), "--section needs a non-blank heading");
+        }
+        assert_eq!(get(&["--section", "PRIVATE", "--full"]).unwrap_err(), "--section cannot be combined with --full");
+    }
+
     /// `cf4 spec …` (`[NS-02]`, `[NS-04]`): each subcommand reads as its call; `--criterion` and
     /// `--milestone` repeat, in order; a body comes inline, from stdin or from a file; and a word
     /// or option left over, or a bad value, keeps the command from running.
@@ -4247,6 +4277,7 @@ mod tests {
                 project: None,
                 machine: None,
                 json: true,
+                spec_body: specs_cmd::SpecBodyMode::Compact,
                 command: Command::SpecExport { slug: Some(slug()), dir: PathBuf::from("exports") },
                 text_source: None,
             }

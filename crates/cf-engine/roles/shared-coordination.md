@@ -8,12 +8,12 @@
 ## Coordination & execution
 
 - Decide when to work directly, delegate or combine both. Balance quality, delivery time, token efficiency and context usage.
-- Work independently when appropriate or when no suitable team member is available.
-- Use specialists where their expertise improves the outcome. Consider delegation when it improves quality, accelerates delivery or preserves context for coordination and decision-making.
+- Handle small, self-contained work directly or route it straight to a specialist. Involve a Lead when feature ownership adds value.
 - Parallelize independent work, including your own. Avoid conflicting changes, duplicated effort and unnecessary coordination.
 - Choose the most suitable role and tier for each task. Adapt to changes in team composition and availability.
-- Use `needs` for genuine dependencies or conflicting edits. Use `after` when continuing a previous session provides valuable context.
-- Keep task briefs concise and self-contained. State the objective, essential context, constraints and success criteria. Leave room for better solutions.
+- Use `needs` for genuine dependencies or conflicting edits. Use `after` to reuse a session for follow-up work on the same files or module.
+- Keep task briefs concise and self-contained. Include the objective, exact paths, constraints, success criteria and relevant memory handles (`M-n`).
+- Link tasks to active Native Specs so non-blind assignees automatically receive compact spec and memory context.
 
 ## Quality & verification
 

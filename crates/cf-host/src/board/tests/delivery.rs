@@ -753,7 +753,10 @@ mod member_calls {
         };
         let before = delivery();
         let receipt = |key: PaneKey, op: &str| {
-            let scope = format!("m:{}:t:{}", key.member, key.task.unwrap());
+            let scope = cf_ledger::project_incarnation_receipt_scope(
+                &team.project,
+                &format!("m:{}:t:{}", key.member, key.task.unwrap()),
+            );
             ledger.operation_receipt_get(&scope, op).unwrap()
         };
         let original = receipt(pane.key, "fixture-op").unwrap();
@@ -953,8 +956,10 @@ mod member_calls {
             assert_eq!(pending.await.unwrap().unwrap_err().code(), expected, "{case}");
             assert!(ledger.unanswered_questions_from(key.member).unwrap().is_empty());
             assert_eq!(ledger.unread_for_member(key.member).unwrap().len(), 1);
-            let receipt = format!("m:{}:t:{}", key.member, task.id);
-            assert!(ledger.operation_receipt_get(&receipt, "fixture-op").unwrap().is_none());
+            let bare = format!("m:{}:t:{}", key.member, task.id);
+            let scoped = cf_ledger::project_incarnation_receipt_scope(&team.project, &bare);
+            assert!(ledger.operation_receipt_get(&bare, "fixture-op").unwrap().is_none());
+            assert!(ledger.operation_receipt_get(&scoped, "fixture-op").unwrap().is_none());
             assert!(ledger.turn_under_way(key.member).unwrap().is_none());
             assert_eq!(ledger.conversation_of(key.member, key.task).unwrap().unwrap().1, "kept");
             if case != "reassign" {
@@ -3244,7 +3249,8 @@ mod links {
         let task = r.task();
         let ids = r.unread();
         let telling = r.telling();
-        let scope = format!("m:{}:t:{}", r.key.member, task.id);
+        let scope =
+            cf_ledger::project_incarnation_receipt_scope(&r.project, &format!("m:{}:t:{}", r.key.member, task.id));
         let unchanged = || {
             assert_eq!(r.task(), task);
             assert_eq!(r.unread(), ids);

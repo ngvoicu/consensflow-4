@@ -19,7 +19,8 @@ use cf_proto::{
     SpecMilestoneView, SpecProgressView, TaskState,
 };
 
-use super::{refused, Board, BoardError, Caller};
+use super::{compact_preview, refused, Board, BoardError, Caller};
+use crate::text::Channel;
 
 #[path = "specs_markdown.rs"]
 mod markdown;
@@ -465,7 +466,142 @@ fn add_portable_warnings(
     }
 }
 
+/// UTF-8 byte budget for the entire context attached to one task delivery.
+pub const TASK_SPEC_CONTEXT_MAX_BYTES: usize = 2048;
+
+fn context_preview(text: &str, bytes: usize) -> String {
+    let (mut preview, _) = compact_preview(text, bytes);
+    if preview.len() > bytes {
+        preview.truncate(preview.floor_char_boundary(bytes - '…'.len_utf8()));
+        preview.truncate(preview.trim_end().len());
+        preview.push('…');
+    }
+    preview
+}
+
+/// Keep complete rows and reserve the omission count before spending the last bytes.
+fn context_rows(out: &mut String, mut rows: impl ExactSizeIterator<Item = String>, label: &str, limit: usize) {
+    while let Some(row) = rows.next() {
+        let left = rows.len();
+        let reserve = if left == 0 { 0 } else { format!("\n    (+{left} more {label})").len() };
+        if out.len() + row.len() + reserve > limit {
+            let _ = write!(out, "\n    (+{} more {label})", left + 1);
+            break;
+        }
+        out.push_str(&row);
+    }
+}
+
+fn append_spec_context(
+    out: &mut String,
+    spec: &ProjectSpec,
+    criteria: &[SpecCriterion],
+    memory: &mut [SpecMemoryEntry],
+    limit: usize,
+) {
+    let _ = write!(
+        out,
+        "\n- {} [{} · {}] — {}",
+        spec.slug,
+        spec.status.word(),
+        spec.priority.word(),
+        context_preview(&spec.title, 180)
+    );
+    let objective = context_preview(&spec.objective, 220);
+    if !objective.is_empty() {
+        let _ = write!(out, "\n  Objective: {objective}");
+    }
+
+    memory.sort_unstable_by_key(|m| std::cmp::Reverse((m.explicit_link, m.record.seq)));
+    let mut entries = memory
+        .iter()
+        .map(|m| {
+            let r = &m.record;
+            let prefix = format!("\n    {} [{}/{}]", memory_label(r.seq), r.kind.word(), r.topic.word());
+            let summary = context_preview(r.summary.as_deref().unwrap_or_default(), 220 - prefix.len());
+            if summary.is_empty() {
+                prefix
+            } else {
+                format!("{prefix} {summary}")
+            }
+        })
+        .peekable();
+    // Keep room for the highest-priority memory even on a spec with many open criteria.
+    const MEMORY_HEADING: &str = "\n  Linked memory:";
+    let mut reserve = entries.peek().map_or(0, |row| MEMORY_HEADING.len() + row.len());
+    if entries.len() > 1 {
+        reserve += format!("\n    (+{} more linked memory entries)", entries.len() - 1).len();
+    }
+
+    let total = criteria.len();
+    let open: Vec<_> = criteria.iter().filter(|c| !c.accepted || c.needs_recheck).collect();
+    if !open.is_empty() {
+        let _ = write!(out, "\n  Open criteria ({}/{total} remaining):", open.len());
+        let rows = open.iter().map(|c| {
+            let suffix = if c.needs_recheck { " [recheck]" } else { "" };
+            let prefix = format!("\n    ({}) ", c.seq);
+            let text = context_preview(&c.text, 180 - prefix.len() - suffix.len());
+            format!("{prefix}{text}{suffix}")
+        });
+        context_rows(out, rows, "open criteria", limit.saturating_sub(reserve));
+    } else if total > 0 {
+        let _ = write!(out, "\n  Criteria: all {total} accepted.");
+    }
+    if !memory.is_empty() {
+        out.push_str(MEMORY_HEADING);
+        context_rows(out, entries, "linked memory entries", limit);
+    }
+}
+
 impl Board {
+    /// Compact context for a newly delivered task. Unclassified and blind tasks must never
+    /// probe even the existence of links, including those inherited from a feature.
+    pub fn task_spec_context(
+        &self,
+        project: &Project,
+        task_id: i64,
+        channel: Channel,
+    ) -> Result<Option<String>, BoardError> {
+        let Some(task) = self.ledger.task(task_id)? else { return Ok(None) };
+        if task.project_id != project.id || task.blind != Some(false) {
+            return Ok(None);
+        }
+        let mut ids = self.ledger.task_spec_ids(project.id, task.id)?;
+        if ids.is_empty() {
+            let Some(parent) = task.parent_feature_id else { return Ok(None) };
+            if self.ledger.task(parent)?.is_none_or(|p| p.project_id != project.id) {
+                return Ok(None);
+            }
+            ids = self.ledger.task_spec_ids(project.id, parent)?;
+            if ids.is_empty() {
+                return Ok(None);
+            }
+        }
+
+        let details = match channel {
+            Channel::Cli => "`cf4 spec get <slug>` or `cf4 memory search`",
+            Channel::Mcp => "`spec_get` or `memory_search`",
+        };
+        let mut out = format!("Linked spec context (auto-attached; use {details} for details):");
+        // task_spec_ids returns links in spec ID order. Keep each heading together with
+        // its sections, or roll back the entire spec and count it among those omitted.
+        for (index, &id) in ids.iter().enumerate() {
+            let Some(spec) = self.ledger.spec_get(project.id, id)? else { continue };
+            let criteria = self.ledger.spec_criteria_list(project.id, id)?;
+            let mut memory = self.ledger.spec_current_memory(project.id, id)?;
+            let more = format!("\n(+{} more linked spec(s))", ids.len() - index);
+            let limit = TASK_SPEC_CONTEXT_MAX_BYTES - if index + 1 < ids.len() { more.len() } else { 0 };
+            let start = out.len();
+            append_spec_context(&mut out, &spec, &criteria, &mut memory, limit);
+            if out.len() > limit {
+                out.truncate(start);
+                out.push_str(&more);
+                break;
+            }
+        }
+        Ok(Some(out))
+    }
+
     fn revalidate_spec_member(&self, member: &Member, project: &Project) -> Result<Member, BoardError> {
         let Some(mut live) = self.ledger.member(member.id)? else {
             return Err(BoardError::NotAllowed("this team member is no longer on this board".to_owned()));
@@ -1581,6 +1717,82 @@ mod tests {
     }
 
     #[test]
+    fn task_spec_context_inherits_only_without_direct_links_and_stays_in_project() {
+        let t = team();
+        let ledger = t.board.ledger();
+        let other = ledger.project_add("other", "Other", &t.project.dir, 1).unwrap();
+        let feature = ledger.task_add(t.project.id, "Feature", "b", 1).unwrap();
+        let child = t.given("Child", "w1");
+        let context = |project, id| t.board.task_spec_context(project, id, Channel::Mcp).unwrap();
+        assert_eq!(context(&t.project, -1), None);
+        assert_eq!(context(&t.project, child.id), None);
+        t.spec("parent");
+        t.link("parent", &feature);
+        let memory = seed_memory(&t.board, t.project.id, "Feature decision");
+        t.board.native_spec_link_memory(&t.chief, &t.project, "parent", memory.seq).unwrap();
+        ledger.task_set_parent_feature(child.id, Some(feature.id)).unwrap();
+        let inherited = context(&t.project, child.id).unwrap();
+        assert_eq!(inherited, context(&t.project, feature.id).unwrap());
+        assert!(inherited.contains("Feature decision"));
+        assert_eq!(context(&other, feature.id), None);
+        let foreign = ledger.task_add(other.id, "Other", "b", 1).unwrap();
+        ledger.task_set_parent_feature(foreign.id, Some(feature.id)).unwrap();
+        assert_eq!(context(&other, foreign.id), None);
+
+        ledger.task_set_blind(child.id, true).unwrap();
+        assert_eq!(context(&t.project, child.id), None);
+        ledger.task_clear_blind_for_test(child.id).unwrap();
+        assert_eq!(context(&t.project, child.id), None);
+        ledger.task_set_blind(child.id, false).unwrap();
+        t.spec("direct");
+        t.link("direct", &child);
+        let direct = context(&t.project, child.id).unwrap();
+        assert!(direct.ends_with("\n- direct [active · medium] — direct"));
+        assert!(!direct.contains("parent") && !direct.contains("Feature decision"));
+    }
+
+    #[test]
+    fn task_spec_context_caps_multibyte_fields_and_counts_omitted_rows_and_specs() {
+        let t = team();
+        let task = t.given("Build", "w1");
+        let long = "🦀".repeat(250);
+        let criteria = vec![SpecCriterionInput { seq: None, text: long.clone() }; 20];
+        let input = NativeSpecCreateInput {
+            slug: "large",
+            title: &long,
+            priority: NativeSpecPriority::High,
+            objective: &long,
+            body_md: "",
+            milestones: &[],
+            criteria: &criteria,
+        };
+        t.board.native_spec_create(&t.chief, &t.project, &input).unwrap();
+        t.link("large", &task);
+        for _ in 0..10 {
+            let record = seed_memory(&t.board, t.project.id, &long);
+            t.board.native_spec_link_memory(&t.chief, &t.project, "large", record.seq).unwrap();
+        }
+        for slug in ["second", "third"] {
+            t.board.native_spec_create(&t.chief, &t.project, &NativeSpecCreateInput { slug, ..input.clone() }).unwrap();
+            t.link(slug, &task);
+        }
+        for channel in [Channel::Cli, Channel::Mcp] {
+            let context = t.board.task_spec_context(&t.project, task.id, channel).unwrap().unwrap();
+            assert!(context.len() <= 2048, "{context}");
+            let shown = context.matches("\n    (").count() - context.matches("\n    (+").count();
+            assert!(shown > 0);
+            assert!(context.contains(&format!("(+{} more open criteria)", 20 - shown)), "{context}");
+            assert!(context.contains("M-10 [verification/test] 🦀"));
+            assert!(context.contains("(+9 more linked memory entries)"), "{context}");
+            assert!(context.ends_with("(+2 more linked spec(s))"), "{context}");
+            for line in context.lines().filter(|l| l.contains('🦀')) {
+                assert!(line.ends_with('…'), "{line}");
+                assert!(line.len() <= 240, "{line}");
+            }
+        }
+    }
+
+    #[test]
     fn linked_memory_shows_current_records_and_completion_never_accepts() {
         let t = team();
         let criteria = ["Fast", "Safe", "Small"].map(|text| SpecCriterionInput { seq: None, text: text.into() });
@@ -1630,6 +1842,34 @@ mod tests {
         let flags: Vec<(bool, bool)> = view.criteria.iter().map(|c| (c.accepted, c.needs_recheck)).collect();
         assert_eq!(flags, [(true, false), (true, true), (false, false)]);
         assert_eq!(view.progress.criteria_accepted, 1);
+
+        let withdrawn = seed_memory(&t.board, t.project.id, "Withdrawn.");
+        t.board.native_spec_link_memory(&t.chief, &t.project, "evidence", withdrawn.seq).unwrap();
+        t.board.memory_withdraw(&Caller::Person, &t.project, withdrawn.seq).unwrap();
+        let derived = memory_record(&t.board, t.project.id, "Task\n finding.", Some(built.id), None);
+        let context = |channel| t.board.task_spec_context(&t.project, built.id, channel).unwrap().unwrap();
+        // Only open criteria and current memory, newest explicit links before task-derived records.
+        let body = format!(
+            "\n- evidence [active · high] — Evidence\
+             \n  Open criteria (2/3 remaining):\
+             \n    (2) Safe under load [recheck]\
+             \n    (3) Small\
+             \n  Linked memory:\
+             \n    M-{} [verification/test] Newer finding.\
+             \n    M-{} [verification/test] Current finding.\
+             \n    M-{} [verification/test] Task finding.",
+            newer.seq, current.seq, derived.seq
+        );
+        for (channel, hint) in [
+            (Channel::Cli, "`cf4 spec get <slug>` or `cf4 memory search`"),
+            (Channel::Mcp, "`spec_get` or `memory_search`"),
+        ] {
+            assert_eq!(context(channel), format!("Linked spec context (auto-attached; use {hint} for details):{body}"));
+        }
+        for seq in [2, 3] {
+            t.board.native_spec_criterion_accept(&t.chief, &t.project, "evidence", seq, true).unwrap();
+        }
+        assert!(context(Channel::Cli).contains("Criteria: all 3 accepted."));
     }
 
     #[test]
@@ -1986,6 +2226,7 @@ graph TD; A[\"x\"] --> B; click A \"/in/fence\"
 
         // Link blind_task to auth-flow: blind caller now gets strictly allowlisted neutral view ONLY.
         let _ = board.native_spec_link_task(&chief_caller, &project, "auth-flow", blind_task.id).unwrap();
+        assert_eq!(board.task_spec_context(&project, blind_task.id, Channel::Mcp).unwrap(), None);
         let projected = board.native_spec_get(&blind_caller, &project, "auth-flow").unwrap();
         assert!(projected.blind_projected);
         assert_eq!(projected.slug, "auth-flow");
@@ -2015,6 +2256,8 @@ graph TD; A[\"x\"] --> B; click A \"/in/fence\"
         // Pre-upgrade unclassified task (`tasks.blind IS NULL`) calling NativeSpecGet MUST NOT see linked_memory.
         let legacy_task = board.ledger().task_add(project.id, "Legacy task", "b", 30).unwrap();
         board.ledger().task_clear_blind_for_test(legacy_task.id).unwrap();
+        board.native_spec_link_task(&chief_caller, &project, "auth-flow", legacy_task.id).unwrap();
+        assert_eq!(board.task_spec_context(&project, legacy_task.id, Channel::Cli).unwrap(), None);
         board.ledger().task_set_assignee(legacy_task.id, Some(worker.id), 30).unwrap();
         board.ledger().task_set_state(legacy_task.id, TaskState::Working, 30).unwrap();
         let mut legacy_member = worker;

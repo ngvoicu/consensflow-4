@@ -1382,6 +1382,22 @@ pub fn reply_for_call(
     reply_at(channel, caller_role, call, reply, SystemClock.now_ms())
 }
 
+/// Apply local display options only to a successful read. Changes keep their two-line summary.
+pub(crate) fn reply_with_spec_body(
+    channel: Channel,
+    caller_role: Option<MemberRole>,
+    call: &BoardCall,
+    reply: &BoardReply,
+    mode: &crate::specs_cmd::SpecBodyMode,
+) -> String {
+    match (call, reply) {
+        (BoardCall::NativeSpecGet { .. }, BoardReply::NativeSpec { spec }) => {
+            crate::specs_cmd::render_spec_view_with(spec, mode, channel)
+        }
+        _ => reply_for_call(channel, caller_role, call, reply),
+    }
+}
+
 /// [`reply_for_call`] at `now_ms`.
 fn reply_at(
     channel: Channel,
@@ -1439,7 +1455,7 @@ fn reply_at(
                 message.to
             )
         }
-        // A spec changed: what changed and its progress, in two lines; `spec get` shows it whole.
+        // A spec changed: what changed and its progress, in two lines.
         (call, BoardReply::NativeSpec { spec }) if !matches!(call, BoardCall::NativeSpecGet { .. }) => {
             crate::specs_cmd::render_spec_change(std::slice::from_ref(call), spec)
         }
@@ -2194,7 +2210,9 @@ fn render(channel: Channel, reader: Reader, task_in_full: bool, reply: &BoardRep
         }
         BoardReply::DesktopDone { snapshot } => crate::desktop_cmd::render_desktop_lease("Desktop released", snapshot),
         BoardReply::NativeSpecs { specs } => crate::specs_cmd::render_specs_list(specs),
-        BoardReply::NativeSpec { spec } => crate::specs_cmd::render_spec_view(spec),
+        BoardReply::NativeSpec { spec } => {
+            crate::specs_cmd::render_spec_view_with(spec, &crate::specs_cmd::SpecBodyMode::Compact, channel)
+        }
         BoardReply::NativeSpecExport { bundle } => crate::specs_cmd::render_spec_export(bundle),
     }
 }

@@ -930,6 +930,22 @@ pub fn call_for_capabilities(
     name: &str,
     arguments: &Value,
 ) -> Result<BoardCall, CatalogError> {
+    tool_call_for(role, browser_use, computer_use, name, arguments).map(|request| request.call)
+}
+
+/// Only `call` travels to the board. The client keeps the requested view for its reply.
+pub struct ToolCall {
+    pub call: BoardCall,
+    pub spec_body: crate::specs_cmd::SpecBodyMode,
+}
+
+pub(crate) fn tool_call_for(
+    role: MemberRole,
+    browser_use: bool,
+    computer_use: bool,
+    name: &str,
+    arguments: &Value,
+) -> Result<ToolCall, CatalogError> {
     let offered = OPERATIONS.iter().any(|op| {
         op.mcp_name == name
             && op.visibility.allows(role)
@@ -1303,7 +1319,7 @@ pub fn call_for_capabilities(
         }))
     };
 
-    Ok(match name {
+    let call = match name {
         "inbox_read" => BoardCall::Inbox,
         "role_read" => BoardCall::RoleBrief,
         "board_show" => {
@@ -1478,7 +1494,7 @@ pub fn call_for_capabilities(
             }
             BoardCall::MemoryWithdraw { handle: need_memory_handle_no_echo("handle")? }
         }
-        spec if spec.starts_with("spec_") => crate::specs_cmd::call_for(spec, arguments)?,
+        spec if spec.starts_with("spec_") => return crate::specs_cmd::call_for(spec, arguments),
         "browser" => crate::browser_cmd::call_for(arguments)?,
         "desktop" => crate::desktop_cmd::call_for(arguments)?,
         other => {
@@ -1487,7 +1503,8 @@ pub fn call_for_capabilities(
                 format!("the board has no tool named {other} for this team member"),
             ));
         }
-    })
+    };
+    Ok(ToolCall { call, spec_body: crate::specs_cmd::SpecBodyMode::Compact })
 }
 
 #[cfg(test)]

@@ -72,7 +72,7 @@ pub fn commands_for_capabilities(
         out.push(Command {
             op: "messages_log",
             cli: "cf4 messages --all [--task <T-n>] [--before <m-n>] [--limit <n>] [--find \"<words>\"]",
-            what: "Read one page of the project's message history, default 50 (read-only; sibling Counsel messages hidden). --find filters by case-insensitive substring search of message bodies.",
+            what: "Read one page of the project's message history, default 50 (read-only; sibling Counsel messages hidden). Filter by case-insensitive substring search of message bodies.",
         });
     }
     if role.coordinates() {
@@ -240,8 +240,8 @@ pub fn commands_for_capabilities(
     });
     out.push(Command {
         op: "spec_get",
-        cli: "cf4 spec get <slug>",
-        what: "Read one spec: objective, milestones, criteria, body, links.",
+        cli: "cf4 spec get <slug> [--section \"<heading>\" | --full]",
+        what: "Read a spec with large bodies outlined by default, a section by heading, or the full spec.",
     });
     if role.coordinates() {
         out.extend([
@@ -253,7 +253,7 @@ pub fn commands_for_capabilities(
             Command {
                 op: "spec_update",
                 cli: "cf4 spec update <slug> [--title...] [--priority...] [--objective...] [--body...|--file <p>] [--criterion \"[<n>:]<t>\"...] [--milestone...] [--recheck <n,n>]",
-                what: "Change a spec; criteria/milestones replace the list (keep by number); changed/--recheck criteria are flagged.",
+                what: "Change a spec; criteria/milestones replace the list (keep by number); changed or recheck-flagged criteria are marked for recheck.",
             },
             Command {
                 op: "spec_pause",

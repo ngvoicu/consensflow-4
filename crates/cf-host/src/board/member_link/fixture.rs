@@ -6,7 +6,7 @@ use cf_base::time::ManualClock;
 
 pub(crate) struct Team {
     pub rt: Arc<BoardRuntime>,
-    project: Project,
+    pub project: Project,
 }
 
 pub(crate) struct Pane {
@@ -153,8 +153,10 @@ impl Team {
     pub fn untouched(&self, pane: &Pane) {
         let ledger = self.rt.board.ledger();
         let key = pane.key;
-        let scope = key.task.map_or_else(|| format!("m:{}", key.member), |id| format!("m:{}:t:{id}", key.member));
-        assert!(ledger.operation_receipt_get(&scope, "fixture-op").unwrap().is_none());
+        let base = key.task.map_or_else(|| format!("m:{}", key.member), |id| format!("m:{}:t:{id}", key.member));
+        let project_scope = cf_ledger::project_incarnation_receipt_scope(&self.project, &base);
+        assert!(ledger.operation_receipt_get(&base, "fixture-op").unwrap().is_none());
+        assert!(ledger.operation_receipt_get(&project_scope, "fixture-op").unwrap().is_none());
         assert_eq!(ledger.unread_for_member(key.member).unwrap().len(), 1);
         assert!(ledger.turn_under_way(key.member).unwrap().is_none());
         assert!(ledger.conversation_of(key.member, key.task).unwrap().is_none());

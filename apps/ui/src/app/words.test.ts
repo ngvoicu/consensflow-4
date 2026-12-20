@@ -4,7 +4,7 @@ import type { Coverage } from "../bindings/Coverage";
 import type { MemberView } from "../bindings/MemberView";
 import type { TaskView } from "../bindings/TaskView";
 import {
-  acceptedAs, asTerminal, boardLinkWords, COLUMNS, coverageWords, heldBesideLink, limitWords, memberLine, memberNow,
+  acceptedAs, asTerminal, blockedTimingWords, boardLinkWords, COLUMNS, coverageWords, heldBesideLink, limitWords, memberLine, memberNow,
   notRunningWords, pauseEndsMs, pendingSwitchWords, plain, restingCardWords, restingSlotWords,
   runsNow,
   stateWords, stoppedOrStartedBut, switchOutcomeWords, taskAge, taskRefusalWords, taskTerminalSlots, unsaid,
@@ -326,6 +326,70 @@ describe("the window's words", () => {
     expect(memberNow(rest, NOW).text).toBe("Model unavailable · Paused until 15:20");
     expect(pauseEndsMs(rest)).toBe(clockAt(15, 20));
     expect(limitWords(member({}), NOW)).toBeNull();
+  });
+
+  it("formats concise blocked-since and provider-reset timing cues without inventing timestamps", () => {
+    const baseKey = { incident: 3, version: 1 };
+    const blockedWith = (
+      over: Partial<Extract<MemberView["availability"], { state: "blocked" }>> = {},
+      limit?: MemberView["limit"],
+    ) =>
+      member({
+        running: false,
+        paneId: null,
+        availability: { state: "blocked", kind: "usage", sinceMs: clockAt(14, 20), key: baseKey, ...over },
+        ...(limit ? { limit } : {}),
+      });
+
+    // Future provider reset (same limit kind).
+    const future = blockedWith({}, { kind: "usage", heading: "Usage limit reached", providerResetMs: clockAt(16, 0) });
+    expect(blockedTimingWords(future, NOW)).toBe("Blocked since 14:20 · Est. reset 16:00");
+    expect(blockedTimingWords(future, NOW, { compact: true })).toBe("Since 14:20 · Est. reset 16:00");
+
+    // Past provider reset (strictly before and equal to nowMs).
+    const past = blockedWith({}, { kind: "usage", heading: "Usage limit reached", providerResetMs: clockAt(14, 45) });
+    expect(blockedTimingWords(past, NOW)).toBe("Blocked since 14:20 · Est. reset passed (14:45)");
+    const atNow = blockedWith({}, { kind: "usage", heading: "Usage limit reached", providerResetMs: NOW });
+    expect(blockedTimingWords(atNow, NOW)).toBe("Blocked since 14:20 · Est. reset passed (15:00)");
+
+    // Unknown reset or mismatched limit kind keeps only Blocked since.
+    expect(blockedTimingWords(blockedWith(), NOW)).toBe("Blocked since 14:20");
+    expect(blockedTimingWords(blockedWith({}, { kind: "usage", heading: "Usage limit reached" }), NOW)).toBe("Blocked since 14:20");
+    expect(
+      blockedTimingWords(
+        blockedWith({ kind: "credit" }, { kind: "usage", heading: "Usage limit reached", providerResetMs: clockAt(16, 0) }),
+        NOW,
+      ),
+    ).toBe("Blocked since 14:20");
+
+    // Cross-day formatting delegates to clockTime.
+    expect(
+      blockedTimingWords(
+        blockedWith({ sinceMs: clockAt(22, 10, -1) }, { kind: "usage", heading: "Usage limit reached", providerResetMs: clockAt(9, 0, 1) }),
+        NOW,
+      ),
+    ).toBe("Blocked since Tue 22:10 · Est. reset Thu 09:00");
+
+    // Unusable sinceMs with valid reset keeps only reset; neither usable returns null.
+    expect(
+      blockedTimingWords(
+        blockedWith({ sinceMs: 0 }, { kind: "usage", heading: "Usage limit reached", providerResetMs: clockAt(16, 0) }),
+        NOW,
+      ),
+    ).toBe("Est. reset 16:00");
+    expect(blockedTimingWords(blockedWith({ sinceMs: 0 }), NOW)).toBeNull();
+
+    // Non-blocked availability states always return null, even if a limit record is present.
+    const staleLimit = { kind: "usage" as const, heading: "Usage limit reached", providerResetMs: clockAt(16, 0) };
+    for (const availability of [
+      { state: "available" as const },
+      { state: "resting" as const, kind: "model" as const, untilMs: clockAt(15, 20) },
+      { state: "stopping" as const },
+      { state: "paused" as const },
+      { state: "stopped" as const },
+    ]) {
+      expect(blockedTimingWords(member({ availability, limit: staleLimit }), NOW)).toBeNull();
+    }
   });
 
   it("words the refused attempt a task carries: its origin on a moved task, its hold on a held one (QM-A22)", () => {

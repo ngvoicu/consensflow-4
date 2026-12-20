@@ -11,8 +11,9 @@ import { HistoryDialog, SwitchDialog } from "./ProjectDialogs";
 import { RecoveryActions, type RecoveryContext } from "./RecoveryActions";
 import { effectiveRole, outlivesTasks, takesTasks } from "./roles";
 import {
-  asTerminal, heldBesideLink, limitPlain, limitWords, linkNeedsAttention, memberLine, memberNow, type MoveWords, notRunningWords,
-  pendingSwitchWords, restartPending, runsNow, SWITCH_NOW_CONSEQUENCES, switchOutcomeWords, taskTerminalSlots, type TerminalSlot, terminalTitle, unsaid,
+  asTerminal, blockedTimingWords, heldBesideLink, limitPlain, limitWords, linkNeedsAttention, memberLine, memberNow, type MoveWords,
+  notRunningWords, pendingSwitchWords, restartPending, runsNow, SWITCH_NOW_CONSEQUENCES, switchOutcomeWords, taskTerminalSlots,
+  type TerminalSlot, terminalTitle, unsaid,
 } from "./words";
 
 /** A card in a terminal column: a member's one terminal, or one task's terminal of a taking member. */
@@ -127,6 +128,7 @@ export function TerminalCard({
   // Recovery controls belong only to standing seats, unbound blocks, or the matching blocked task.
   const cardBlocked =
     blocked !== null && (task === null || blocked.task === undefined || blocked.task === task);
+  const statusBlocked = member.availability.state === "blocked";
 
   const now = memberNow(member, nowMs, collapsed);
   const held = heldBesideLink(member, whole);
@@ -184,6 +186,35 @@ export function TerminalCard({
   const canHide = !isChief && !isCounsel && onHide !== undefined;
   const paneId = member.paneId;
   const notSentNow = notSent !== null && paneId !== null && notSent.paneId === paneId ? notSent.text : null;
+  // Hide the header Switch button whenever the pane-less recovery panel renders Switch harness
+  // (collapsed cards hide all header buttons and the off panel uniformly in dock.css until expanded).
+  const canRenderRecovery =
+    !paused &&
+    !archived &&
+    cardBlocked &&
+    recovery !== undefined &&
+    !recovery.board.project.paused &&
+    !recovery.board.project.archived &&
+    !whole.stopped &&
+    blocked !== null &&
+    !blocked.retrying &&
+    Boolean(blocked.actions?.length);
+  const recoveryShowsSwitch =
+    paneId === null &&
+    canRenderRecovery &&
+    Boolean(blocked?.actions?.includes("switch")) &&
+    (outlivesTasks(whole.role) || Boolean(recovery?.actions.onTeamSettings));
+  const blockedTiming =
+    cardBlocked &&
+    !paused &&
+    !archived &&
+    !member.stopped &&
+    member.off !== "paused" &&
+    member.off !== "stopped" &&
+    !restartPending(whole) &&
+    !member.boardLinks?.length
+      ? blockedTimingWords(member, nowMs)
+      : null;
 
   return (
     <article
@@ -228,7 +259,7 @@ export function TerminalCard({
           </span>
         ) : null}
         {onToggleCollapse ? (
-          <span className="terminal-collapsed-status" data-state={now.lamp}>
+          <span className="terminal-collapsed-status" data-state={now.lamp} data-blocked={statusBlocked ? "true" : undefined}>
             {now.text}
           </span>
         ) : null}
@@ -245,7 +276,9 @@ export function TerminalCard({
               {member.unread} unread
             </span>
           ) : null}
-          {standing && (whole.availability.state !== "blocked" || whole.availability.actions?.includes("switch")) ? (
+          {standing &&
+          (whole.availability.state !== "blocked" || whole.availability.actions?.includes("switch")) &&
+          !recoveryShowsSwitch ? (
             <button
               type="button"
               className="quiet-button"
@@ -320,7 +353,7 @@ export function TerminalCard({
           ) : null}
         </span>
         <div className="terminal-about">
-          <span className="terminal-status" data-state={now.lamp}>
+          <span className="terminal-status" data-state={now.lamp} data-blocked={statusBlocked ? "true" : undefined}>
             {now.text}
           </span>
           <span className="terminal-meta">{runsNow(member) ?? memberLine(member)}</span>
@@ -415,7 +448,8 @@ export function TerminalCard({
         <div className="terminal-off">
           <div className="terminal-off-what">{what}</div>
           <div className="terminal-off-why">{why}</div>
-          {cardBlocked && recovery ? (
+          {blockedTiming ? <div className="terminal-off-meta">{blockedTiming}</div> : null}
+          {!paused && !archived && cardBlocked && recovery ? (
             <RecoveryActions member={whole} board={recovery.board} bridge={bridge} actions={recovery.actions} />
           ) : retry ? (
             <TryAgain member={member.name} name={retry} className="primary-button" disabled={busy} onClick={() => void stopOrStart("memberStart")} />

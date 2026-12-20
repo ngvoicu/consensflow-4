@@ -420,7 +420,7 @@ async fn desktop_call(
 }
 
 impl mcp::Board for Member<'_> {
-    fn call(&mut self, call: BoardCall, session: Option<String>) -> Result<mcp::ToolOutput, CatalogError> {
+    fn call(&mut self, request: catalog::ToolCall, session: Option<String>) -> Result<mcp::ToolOutput, CatalogError> {
         let (Some(runtime), Some(line), Ok(socket), Ok(role)) =
             (&self.runtime, &self.line, &self.context.socket, self.context.role)
         else {
@@ -429,13 +429,14 @@ impl mcp::Board for Member<'_> {
                 "this terminal's board connection is not ready",
             )));
         };
-        let reply = if is_desktop(&call) {
+        let call = &request.call;
+        let reply = if is_desktop(call) {
             runtime.block_on(desktop_call(socket, line, self.bounds, call.clone(), session))
         } else {
             runtime.block_on(line.call_from(call.clone(), session))
         }
         .map_err(|why| why.tool_error())?;
-        crate::tool_output(role, &call, reply)
+        crate::tool_output(role, &request, reply)
     }
 
     fn handshake(&mut self, reached: Handshake) {
@@ -519,6 +520,7 @@ mod tests {
         Ok,
         /// The board's reply.
         Board,
+        Spec,
         /// The board's reply to a desktop action that was not done.
         DesktopNotDone,
         /// An error with this code, and the secret for its words.
@@ -574,6 +576,11 @@ mod tests {
             Answer::Bound(link) => HostResponse::MemberMcpBound { link },
             Answer::Ok => HostResponse::Ok,
             Answer::Board => HostResponse::Board { reply: Box::new(BoardReply::Heard) },
+            Answer::Spec => {
+                let mut spec = crate::specs_cmd::tests::full_view();
+                spec.body_md = format!("## Plan\nRead this\n## Appendix\n{}", "rest".repeat(1600));
+                HostResponse::Board { reply: Box::new(BoardReply::NativeSpec { spec }) }
+            }
             Answer::DesktopNotDone => HostResponse::Board {
                 reply: Box::new(BoardReply::DesktopRun {
                     result: cf_proto::DesktopReply {
@@ -933,6 +940,39 @@ mod tests {
                 assert_eq!(after_hello(&heard), (1, vec![(0, bind(Some(PASS), None, None))]), "{what}");
             }
         }
+    }
+
+    #[test]
+    fn member_spec_get_keeps_each_view_local_to_its_call() {
+        let host = FakeHost::new(vec![Conn {
+            advertises: &[MEMBER_MCP_CAPABILITY, cf_proto::NATIVE_SPECS_CAPABILITY],
+            board: Answer::Spec,
+            ..YES_TO_ALL
+        }]);
+        let (code, answers, err) = member_mcp(
+            &launch(&host, &[]),
+            &[
+                initialize(1),
+                initialized(),
+                tool(2, "spec_get", json!({"slug":"native-specs","section":"plan","full":false})),
+                tool(3, "spec_get", json!({"slug":"native-specs","full":true})),
+                tool(4, "spec_get", json!({"slug":"native-specs"})),
+            ],
+        );
+        assert_eq!((code, err.as_str()), (0, ""));
+        let text = |id| by_id(&answers, id)["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(text(2).ends_with("## Plan\nRead this\n"), "{}", text(2));
+        assert!(text(3).contains("## Appendix\nrestrest"));
+        assert!(text(4).contains("`full: true`") && !text(4).contains("Read this"));
+        let heard = host.heard();
+        let calls: Vec<_> = heard
+            .iter()
+            .filter_map(|(_, req)| match req {
+                HostRequest::Board { call, .. } => Some(call.clone()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(calls, vec![BoardCall::NativeSpecGet { slug: "native-specs".into() }; 3]);
     }
 
     /// `BC-04`: a member line is bound when the client's `initialize` is answered and Ready on

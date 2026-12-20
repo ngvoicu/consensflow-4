@@ -337,6 +337,51 @@ fn spec_tools(listed: &Value) -> Vec<String> {
 }
 
 #[tokio::test]
+async fn large_spec_views_work_over_cli_and_mcp_and_json_is_unchanged() {
+    let (host, project) = host_with_project().await;
+    let body = format!("Intro\n## Plan\nȚintă\n### Plan details\n🙂\n## Appendix\n{}", "omitted".repeat(900));
+    let create =
+        ["spec", "create", "large", "--title", "Large", "--body", "-", "--criterion", "Always visible in overview"];
+    ok(&host, &project, &[], &create, &body).await;
+    let get = ["spec", "get", "large"];
+    let compact = ok(&host, &project, &[], &get, "").await;
+    assert!(compact.contains("Always visible in overview") && compact.contains("cf4 spec get large --section"));
+    assert!(compact.contains("  ## Appendix (") && !compact.contains("Țintă"));
+    let section = ok(&host, &project, &[], &["spec", "get", "large", "--section", "pLaN"], "").await;
+    assert!(section.ends_with("## Plan\nȚintă\n### Plan details\n🙂\n") && !section.contains("Criteria:"));
+    let full = ok(&host, &project, &[], &["spec", "get", "large", "--full"], "").await;
+    assert!(full.contains(&body) && full.contains("Criteria:"));
+    let raw = ok(&host, &project, &[], &["spec", "get", "large", "--json"], "").await;
+    let reply: Value = serde_json::from_str(&raw).unwrap();
+    assert_eq!(reply["reply"], "nativeSpec");
+    assert_eq!(reply["spec"]["bodyMd"], body);
+    for mode in [&["--section", "plan"][..], &["--full"]] {
+        assert_eq!(ok(&host, &project, &[], &[&get[..], mode, &["--json"]].concat(), "").await, raw);
+    }
+
+    let chief = host.live_grant(&project, "chief", None).await;
+    let answers = mcp(
+        &host,
+        &project,
+        &chief,
+        "chief",
+        &[
+            tool_call(1, "spec_get", json!({"slug":"large"})),
+            tool_call(2, "spec_get", json!({"slug":"large","section":"Pla"})),
+            tool_call(3, "spec_get", json!({"slug":"large","full":true})),
+            tool_call(4, "spec_get", json!({"slug":"large","section":"missing"})),
+        ],
+    )
+    .await;
+    let text = |index: usize| answers[index]["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(text(0).contains("call `spec_get`") && !text(0).contains("--full"));
+    assert_eq!(text(1), section);
+    assert_eq!(text(2), full);
+    assert!(text(3).contains("No body section matched \"missing\".") && text(3).contains("  ## Plan ("));
+    host.stop().await;
+}
+
+#[tokio::test]
 async fn the_spec_tools_over_a_real_mcp_server_are_each_roles_own() {
     let (host, slug) = host_with_project().await;
     let chief = host.live_grant(&slug, "chief", None).await;
@@ -912,6 +957,25 @@ async fn ns06_lifecycle_restart_archive_restore_pause_resume_blind_and_shared_de
             "  (2) Expired idempotency keys fail closed with 409\n",
         )
     );
+    for opts in [&["--section", "private"][..], &["--full"]] {
+        let args = [&["spec", "get", "payments"][..], opts].concat();
+        assert_eq!(ok(&host, &proj_b, &blind_env, &args, "").await, blind_view);
+    }
+    let answers = mcp(
+        &host,
+        &proj_b,
+        &blind_grant,
+        "reviewer",
+        &[
+            tool_call(1, "spec_get", json!({"slug":"payments","section":"private"})),
+            tool_call(2, "spec_get", json!({"slug":"payments","full":true})),
+        ],
+    )
+    .await;
+    assert_eq!(answers.len(), 2);
+    for answer in answers {
+        assert_eq!(answer["result"]["content"][0]["text"], blind_view);
+    }
     for forbidden in ["SECRET_BODY_TEXT", "PRIOR_VERDICT_SECRET", "accepted", "recheck", "high", "active", "M-1", "T-1"]
     {
         assert!(!blind_view.contains(forbidden), "blind view leaked {forbidden:?}:\n{blind_view}");

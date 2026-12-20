@@ -140,6 +140,198 @@ mod tests {
         grant
     }
 
+    fn prior_verdict(rt: &BoardRuntime, project: &Project) -> cf_ledger::MemoryRecord {
+        rt.board
+            .ledger()
+            .memory_add(&cf_ledger::NewMemoryRecord {
+                project_id: project.id,
+                author_id: None,
+                author_name: "you",
+                author_role: "person",
+                created_at_ms: TEST_NOW,
+                origin: cf_proto::MemoryOrigin::Save,
+                scope: cf_proto::MemoryScope::Project,
+                source_task_id: None,
+                kind: cf_proto::MemoryKind::Verification,
+                topic: cf_proto::MemoryTopic::Test,
+                summary: Some("PRIOR VERDICT"),
+                limitation: cf_proto::MemoryLimitation::NoneStated,
+                basis: cf_proto::MemoryBasis::Observed,
+                task_outcome: None,
+                attempt: None,
+                verdict: Some(cf_proto::MemoryVerdict::Fail),
+                supersedes_id: None,
+            })
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn inbox_attaches_task_context_once_on_fresh_and_warm_reads_and_skips_blind_and_legacy_tasks() {
+        for (role, blind, warm) in [
+            (MemberRole::Worker, Some(false), false),
+            (MemberRole::Worker, Some(false), true),
+            (MemberRole::Lead, Some(false), true),
+            (MemberRole::Worker, Some(true), false),
+            (MemberRole::Worker, None, false),
+        ] {
+            let tmp = tempfile::tempdir().unwrap();
+            let (rt, db_path) = file_runtime_at(tmp.path(), Arc::new(ManualClock::at(TEST_NOW)));
+            let project = project_of(&rt, tmp.path(), "delivery");
+            let chief = Caller::Member(member_on(&rt, &project, "chief", MemberRole::Chief, "mock", None));
+            let assignee = member_on(&rt, &project, "member", role, "mock", None);
+            let task = rt
+                .board
+                .task_new_given_with_options(
+                    &chief,
+                    &project,
+                    "Build",
+                    "Build it.",
+                    &assignee.name,
+                    None,
+                    cf_engine::TaskNewOptions { blind: blind.unwrap_or_default(), ..Default::default() },
+                )
+                .unwrap();
+            if blind.is_none() {
+                rt.board.ledger().task_clear_blind_for_test(task.id).unwrap();
+            }
+            rt.board
+                .native_spec_create(
+                    &chief,
+                    &project,
+                    &NativeSpecCreateInput {
+                        slug: "delivery-spec",
+                        title: "Delivery",
+                        priority: NativeSpecPriority::High,
+                        objective: "Private objective",
+                        body_md: "Full details",
+                        milestones: &[],
+                        criteria: &[],
+                    },
+                )
+                .unwrap();
+            rt.board.native_spec_link_task(&chief, &project, "delivery-spec", task.id).unwrap();
+            let mem = prior_verdict(&rt, &project);
+            rt.board.native_spec_link_memory(&chief, &project, "delivery-spec", mem.seq).unwrap();
+            let scope = role.takes_tasks().then_some(task.id);
+            let grant = grant_live(&rt, &assignee, scope, "delivery");
+            let key = PaneKey { member: assignee.id, task: scope };
+            {
+                let mut slots = rt.slots();
+                let live = slots.get_mut(&key).unwrap().live.as_mut().unwrap();
+                live.has_read = warm;
+                live.supports_mcp = warm;
+            }
+
+            // Make even the first link lookup fail on blind/legacy delivery or any replay.
+            let hide_links = || {
+                let conn = rusqlite::Connection::open(&db_path).unwrap();
+                conn.execute("ALTER TABLE spec_task_links RENAME TO hidden_links", []).unwrap();
+                assert!(rt.board.ledger().task_spec_ids(project.id, task.id).is_err());
+            };
+            let allowed = blind == Some(false);
+            if !allowed {
+                hide_links();
+            }
+            let inbox = || rt.handle(Some(&grant), None, None, None, BoardCall::Inbox).unwrap();
+            let BoardReply::Inbox { messages, standing, again: false, .. } = inbox() else {
+                panic!("expected first task delivery");
+            };
+            assert_eq!(messages.len(), 1);
+            assert_eq!(messages[0].kind, cf_proto::MessageKind::Task);
+            if allowed {
+                let context = standing.as_deref().unwrap();
+                assert_eq!(context.matches("Linked spec context").count(), 1);
+                assert!(context.contains(if warm { "`spec_get`" } else { "`cf4 spec get <slug>`" }));
+                for expected in ["delivery-spec", "Private objective", "PRIOR VERDICT"] {
+                    assert!(context.contains(expected), "{context}");
+                }
+                assert!(!context.contains("Full details"));
+                hide_links();
+            } else {
+                assert_eq!(standing, None);
+            }
+            let BoardReply::Inbox { standing: replay, again: true, .. } = inbox() else {
+                panic!("expected a same-turn replay");
+            };
+            assert_eq!(replay, standing);
+        }
+    }
+
+    #[tokio::test]
+    async fn inbox_receipts_are_project_incarnation_scoped_and_purged_on_project_remove() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (rt, _db_path) = file_runtime_at(tmp.path(), Arc::new(ManualClock::at(TEST_NOW)));
+        let shared = tmp.path().join("shared");
+        std::fs::create_dir_all(&shared).unwrap();
+        let p1 = rt.board.ledger().project_add("one", "One", &shared.display().to_string(), TEST_NOW).unwrap();
+        let p2 = rt.board.ledger().project_add("two", "Two", &shared.display().to_string(), TEST_NOW + 1).unwrap();
+
+        // Project 1: Lead reads a spec-linked feature via a durable op_id with project omitted.
+        let chief1 = Caller::Member(member_on(&rt, &p1, "chief1", MemberRole::Chief, "mock", None));
+        let lead1 = member_on(&rt, &p1, "lead1", MemberRole::Lead, "mock", None);
+        let feature =
+            rt.board.task_new_given(&chief1, &p1, "Secret Feature", "Build p1 feature.", &lead1.name).unwrap();
+        rt.board
+            .native_spec_create(
+                &chief1,
+                &p1,
+                &NativeSpecCreateInput {
+                    slug: "p1-spec",
+                    title: "Project One Spec",
+                    priority: NativeSpecPriority::High,
+                    objective: "P1 SECRET OBJECTIVE",
+                    body_md: "Details",
+                    milestones: &[],
+                    criteria: &[],
+                },
+            )
+            .unwrap();
+        rt.board.native_spec_link_task(&chief1, &p1, "p1-spec", feature.id).unwrap();
+        let mem1 = prior_verdict(&rt, &p1);
+        rt.board.native_spec_link_memory(&chief1, &p1, "p1-spec", mem1.seq).unwrap();
+
+        let lead1_grant = grant_live(&rt, &lead1, None, "lead1");
+        let op_id = "op-inbox-shared-uuid";
+        let first = rt.handle(Some(&lead1_grant), None, None, Some(op_id), BoardCall::Inbox).unwrap();
+        let BoardReply::Inbox { standing: Some(ref ctx), again: false, .. } = first else {
+            panic!("expected first inbox with spec context: {first:?}");
+        };
+        assert!(ctx.contains("P1 SECRET OBJECTIVE") && ctx.contains("PRIOR VERDICT"), "{ctx}");
+
+        // Same-op replay within project 1 returns the exact saved receipt.
+        let replayed = rt.handle(Some(&lead1_grant), None, None, Some(op_id), BoardCall::Inbox).unwrap();
+        assert_eq!(replayed, first);
+
+        // The receipt lives under p1's incarnation scope, never an unscoped member key.
+        let unscoped = format!("m:{}", lead1.id);
+        let scoped = cf_ledger::project_incarnation_receipt_scope(&p1, &unscoped);
+        assert!(rt.board.ledger().operation_receipt_get(&unscoped, op_id).unwrap().is_none());
+        assert!(rt.board.ledger().operation_receipt_get(&scoped, op_id).unwrap().is_some());
+
+        // Remove project 1: its inbox receipt (with serialized spec/memory) is purged immediately.
+        let old_lead_id = lead1.id;
+        rt.handle(None, Some(&p1.slug), None, None, BoardCall::ProjectRemove).unwrap();
+        assert!(rt.board.ledger().operation_receipt_get(&scoped, op_id).unwrap().is_none());
+
+        // Same-folder project 2 adds a Chief and Lead, reusing the exact freed Lead row ID:
+        // calling Inbox with the same op_id and project omitted MUST NOT replay project 1's data.
+        let _chief2 = member_on(&rt, &p2, "chief2", MemberRole::Chief, "mock", None);
+        let lead2 = member_on(&rt, &p2, "lead2", MemberRole::Lead, "mock", None);
+        assert_eq!(lead2.id, old_lead_id, "SQLite should reuse the freed Lead row ID");
+        let lead2_grant = grant_live(&rt, &lead2, None, "lead2");
+        let BoardReply::Inbox { messages, standing, again, .. } =
+            rt.handle(Some(&lead2_grant), None, None, Some(op_id), BoardCall::Inbox).unwrap()
+        else {
+            panic!("expected project 2 inbox reply");
+        };
+        assert!(messages.is_empty(), "lead2 (id={}, old={old_lead_id}) received foreign messages", lead2.id);
+        assert!(
+            standing.as_deref().is_none_or(|s| !s.contains("P1 SECRET OBJECTIVE") && !s.contains("PRIOR VERDICT")),
+            "cross-project inbox receipt leaked: {standing:?}"
+        );
+        assert!(!again);
+    }
+
     #[tokio::test]
     async fn native_specs_dispatch_receipts_blind_isolation_and_browser_invariants() {
         let tmp = tempfile::tempdir().unwrap();
@@ -198,29 +390,7 @@ mod tests {
             .unwrap();
 
         // Seed memory & link to native-specs.
-        let mem = rt
-            .board
-            .ledger()
-            .memory_add(&cf_ledger::NewMemoryRecord {
-                project_id: project.id,
-                author_id: None,
-                author_name: "you",
-                author_role: "person",
-                created_at_ms: TEST_NOW,
-                origin: cf_proto::MemoryOrigin::Save,
-                scope: cf_proto::MemoryScope::Project,
-                source_task_id: None,
-                kind: cf_proto::MemoryKind::Verification,
-                topic: cf_proto::MemoryTopic::Test,
-                summary: Some("PRIOR VERDICT"),
-                limitation: cf_proto::MemoryLimitation::NoneStated,
-                basis: cf_proto::MemoryBasis::Observed,
-                task_outcome: None,
-                attempt: None,
-                verdict: Some(cf_proto::MemoryVerdict::Fail),
-                supersedes_id: None,
-            })
-            .unwrap();
+        let mem = prior_verdict(&rt, &project);
         let _ = rt
             .handle(
                 Some(&chief_grant),

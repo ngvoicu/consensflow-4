@@ -248,6 +248,31 @@ export function recoveryStatus(status: MemberView["availability"], nowMs: number
   }
 }
 
+/**
+ * Concise clock-time cues for a blocked member: when the block began and, when known from the
+ * host for the same limit kind, when the provider is estimated to reset (or that the estimate has
+ * passed). Never invents a reset time or sets a countdown timer.
+ */
+export function blockedTimingWords(
+  member: MemberView,
+  nowMs: number,
+  options: { compact?: boolean | undefined } = {},
+): string | null {
+  const status = member.availability;
+  if (status.state !== "blocked") return null;
+  const parts: string[] = [];
+  if (Number.isFinite(status.sinceMs) && status.sinceMs > 0) {
+    const label = options.compact ? "Since" : "Blocked since";
+    parts.push(`${label} ${clockTime(status.sinceMs, nowMs).text}`);
+  }
+  const resetMs = member.limit?.kind === status.kind ? member.limit.providerResetMs : undefined;
+  if (resetMs !== undefined && Number.isFinite(resetMs) && resetMs > 0) {
+    const at = clockTime(resetMs, nowMs).text;
+    parts.push(resetMs > nowMs ? `Est. reset ${at}` : `Est. reset passed (${at})`);
+  }
+  return parts.length > 0 ? parts.join(" · ") : null;
+}
+
 export const tryAgainWords = (name: string) => `Try @${name} again now`;
 
 export interface LimitWords {
