@@ -1,17 +1,198 @@
 //! Claude Code's model limits and account-wide refusals (TEAM-34).
 
+use std::collections::HashMap;
+use std::path::Path;
+
 use serde_json::Value;
 
 use crate::quota::{scope_hash, unix_ms, BillingMode, QuotaSourceReading, QuotaWindow};
 use crate::record::{Refusal, Refused};
 use crate::QuotaScope;
 
+const WINDOWS: [(&str, &str, u32); 2] = [("five_hour", "5 hours", 300), ("seven_day", "7 days", 10080)];
+
+pub const CLAUDE_QUOTA_PROBE_SETTINGS: &str = r#"{"disableAllHooks":true,"autoMemoryEnabled":false}"#;
+
+/// A path avoids passing JSON quotes through the Windows command shim.
+pub fn claude_quota_probe_args(settings_path: &Path) -> Vec<String> {
+    [
+        "-p",
+        "--tools",
+        "",
+        "--strict-mcp-config",
+        "--no-chrome",
+        "--no-session-persistence",
+        "--disable-slash-commands",
+        "--settings",
+        &settings_path.to_string_lossy(),
+        "--output-format",
+        "stream-json",
+        "--verbose",
+        "--model",
+        "haiku",
+        "Reply only: ok",
+    ]
+    .into_iter()
+    .map(str::to_owned)
+    .collect()
+}
+
+#[derive(Debug, PartialEq)]
+pub struct ClaudeExhaustion {
+    pub resets_at_ms: Option<u64>,
+    pub at_ms: u64,
+}
+
+#[derive(Debug, PartialEq)]
+pub enum ClaudeQuotaProbe {
+    Subscription {
+        reading: Box<QuotaSourceReading>,
+        window_times: HashMap<String, u64>,
+        confirmed_exhaustions: Vec<ClaudeExhaustion>,
+    },
+    ConfirmedExhausted {
+        resets_at_ms: Option<u64>,
+        at_ms: u64,
+    },
+    Unauthenticated,
+    NonSubscription {
+        billing_mode: BillingMode,
+        detail: &'static str,
+    },
+    NoUsageReported,
+    Failed,
+}
+
+fn stream_reset(value: &Value) -> Option<u64> {
+    unix_ms(&value["resetsAt"]).or_else(|| unix_ms(&value["resets_at"]))
+}
+
+fn utilization(value: &Value) -> Option<f64> {
+    match value["utilization"].as_f64().filter(|n| n.is_finite()) {
+        Some(used) => Some((used * 100.0).clamp(0.0, 100.0)),
+        None if value["status"] == "rejected" && value["utilization"].is_null() => Some(100.0),
+        None => None,
+    }
+}
+
+/// Read only official account windows. Model limits, diagnostics and generated text
+/// must never become usage measurements or identify the user's account.
+pub fn parse_stream_json_quota(lines: &[(String, u64)], scope_key: &str) -> ClaudeQuotaProbe {
+    let mut latest = [None, None];
+    let mut result = None;
+    let mut api_key = false;
+    let mut gateway = false;
+    let mut assistant_auth_failed = false;
+    let mut non_account_rejected = false;
+    for (line, at_ms) in lines {
+        let Ok(event) = serde_json::from_str::<Value>(line) else { continue };
+        gateway |= event["served_by_anthropic"] == false;
+        match event["type"].as_str() {
+            Some("system") if event["subtype"] == "init" => {
+                api_key |= matches!(
+                    event["apiKeySource"].as_str(),
+                    Some(
+                        "user"
+                            | "project"
+                            | "org"
+                            | "temporary"
+                            | "ANTHROPIC_API_KEY"
+                            | "apiKeyHelper"
+                            | "/login managed key"
+                    )
+                );
+            }
+            Some("assistant") if event["error"] == "authentication_failed" => {
+                assistant_auth_failed = true;
+            }
+            Some("result") => result = Some((event, *at_ms)),
+            Some("rate_limit_event") => {
+                let info = &event["rate_limit_info"];
+                let kind = info["rateLimitType"].as_str().or_else(|| info["rate_limit_type"].as_str());
+                let non_account = |id: &str| !WINDOWS.iter().any(|(key, ..)| id == *key);
+                non_account_rejected |= (kind.is_some_and(non_account) && info["status"] == "rejected")
+                    || info["unifiedWindows"].as_object().is_some_and(|windows| {
+                        windows.iter().any(|(id, w)| non_account(id) && w["status"] == "rejected")
+                    });
+                for ((id, label, minutes), slot) in WINDOWS.into_iter().zip(&mut latest) {
+                    let unified = &info["unifiedWindows"][id];
+                    let flat = (kind == Some(id)).then_some(info);
+                    let Some(used_pct) = utilization(unified).or_else(|| flat.and_then(utilization)) else { continue };
+                    let resets_at_ms = stream_reset(unified).or_else(|| flat.and_then(stream_reset));
+                    let rejected = unified["status"] == "rejected" || flat.is_some_and(|v| v["status"] == "rejected");
+                    let window = QuotaWindow {
+                        id: id.into(),
+                        label: label.into(),
+                        used_pct,
+                        resets_at_ms,
+                        window_minutes: Some(minutes),
+                    };
+                    *slot = Some((window, rejected, *at_ms));
+                }
+            }
+            _ => {}
+        }
+    }
+
+    // Terminal authentication and billing evidence overrides any earlier windows.
+    let error = result.as_ref().filter(|(event, _)| event["is_error"] == true);
+    if assistant_auth_failed
+        || error.is_some_and(|(event, _)| {
+            matches!(
+                event["api_error"].as_str(),
+                Some("authentication_failed" | "oauth_org_not_allowed" | "cloud_credential_error")
+            ) || event["api_error_type"] == "authentication_error"
+                || event["api_error_status"] == 401
+        })
+    {
+        return ClaudeQuotaProbe::Unauthenticated;
+    }
+    if api_key {
+        return ClaudeQuotaProbe::NonSubscription { billing_mode: BillingMode::ApiKey, detail: "API key billing" };
+    }
+    if gateway {
+        return ClaudeQuotaProbe::NonSubscription { billing_mode: BillingMode::Unknown, detail: "Third-party billing" };
+    }
+
+    let mut confirmed_exhaustions = Vec::new();
+    let mut windows = Vec::new();
+    let mut window_times = HashMap::new();
+    for (window, rejected, at_ms) in latest.into_iter().flatten() {
+        if rejected {
+            confirmed_exhaustions.push(ClaudeExhaustion { resets_at_ms: window.resets_at_ms, at_ms });
+        }
+        window_times.insert(window.id.clone(), at_ms);
+        windows.push(window);
+    }
+    if let Some(at_ms) = window_times.values().max() {
+        let mut reading = subscription(scope_key.to_owned(), windows, *at_ms);
+        reading.recovery_allowed =
+            error.is_none() && confirmed_exhaustions.is_empty() && reading.windows.iter().all(|w| w.used_pct < 100.0);
+        return ClaudeQuotaProbe::Subscription { reading: Box::new(reading), window_times, confirmed_exhaustions };
+    }
+    if let Some((event, at_ms)) = error {
+        // Structured model/overage limits outrank a generic weekly-limit heading.
+        if non_account_rejected {
+            return ClaudeQuotaProbe::Failed;
+        }
+        let words = event["result"].as_str().unwrap_or_default();
+        if let Some(refusal) = super::record::api_refusal(None, event["api_error"].as_str(), words, Some(*at_ms)) {
+            if refusal.refused == Refused::Usage && scope(None, &refusal) == QuotaScope::Account {
+                return ClaudeQuotaProbe::ConfirmedExhausted { resets_at_ms: refusal.resets_at_ms, at_ms: *at_ms };
+            }
+        }
+    } else if result.is_some() {
+        return ClaudeQuotaProbe::NoUsageReported;
+    }
+    ClaudeQuotaProbe::Failed
+}
+
 /// Retain only the subscription windows. A status line can also contain spend, session,
 /// transcript and prompt information, none of which identifies a subscription window.
 pub fn parse_status_line_quota(stdin_json: &[u8], now_ms: u64) -> Option<QuotaSourceReading> {
     let event: Value = serde_json::from_slice(stdin_json).ok()?;
     let limits = event.get("rate_limits")?;
-    let windows: Vec<_> = [("five_hour", "5 hours", 300), ("seven_day", "7 days", 10080)]
+    let windows: Vec<_> = WINDOWS
         .into_iter()
         .filter_map(|(id, label, minutes)| {
             let window = limits.get(id)?;
@@ -32,8 +213,12 @@ pub fn parse_status_line_quota(stdin_json: &[u8], now_ms: u64) -> Option<QuotaSo
     let account = id("account_id");
     let org = id("organization_id");
     let profile = if account.is_empty() && org.is_empty() { "default".to_owned() } else { scope_hash(&[account, org]) };
-    Some(QuotaSourceReading {
-        scope_key: format!("claude:sub:{profile}"),
+    Some(subscription(format!("claude:sub:{profile}"), windows, now_ms))
+}
+
+fn subscription(scope_key: String, windows: Vec<QuotaWindow>, now_ms: u64) -> QuotaSourceReading {
+    QuotaSourceReading {
+        scope_key,
         harness: "claude",
         provider: "claude",
         label: "Claude Code".to_owned(),
@@ -43,7 +228,7 @@ pub fn parse_status_line_quota(stdin_json: &[u8], now_ms: u64) -> Option<QuotaSo
         observed_at_ms: now_ms,
         detail: None,
         recovery_allowed: true,
-    })
+    }
 }
 
 /// Only StopFailure's last assistant message is an API error. Never read a normal turn's text.
@@ -154,6 +339,191 @@ pub(super) fn scope(model: Option<&str>, refusal: &Refusal) -> QuotaScope {
 mod tests {
     use super::*;
     use crate::{Claude, Harness as _};
+
+    fn stream(input: &str) -> ClaudeQuotaProbe {
+        let lines: Vec<_> = input.lines().map(|line| (line.to_owned(), 55)).collect();
+        let probe = parse_stream_json_quota(&lines, "claude:sub:default");
+        assert!(!format!("{probe:?}").contains("private"));
+        probe
+    }
+
+    #[test]
+    fn stream_rejected_account_window_is_confirmed_and_redacted() {
+        // Claude Code 2.1.353 frame shape, with identifying fields replaced.
+        let probe = stream(
+            r#"
+            {"type":"system","subtype":"init","session_id":"private","apiKeySource":"none"}
+            {"type":"rate_limit_event","rate_limit_info":{"status":"rejected","rateLimitType":"five_hour","resetsAt":1796724000,"unifiedWindows":{"five_hour":{"status":"rejected","resetsAt":1796724000},"seven_day":{"status":"allowed","utilization":0.44},"seven_day_opus":{"status":"rejected"}},"usageScopes":["private"]},"uuid":"private","session_id":"private"}
+            {"type":"result","is_error":true,"result":"private","organization_id":"private","account_id":"private"}
+        "#,
+        );
+        let ClaudeQuotaProbe::Subscription { reading, confirmed_exhaustions, .. } = probe else { panic!() };
+        assert_eq!(confirmed_exhaustions, vec![ClaudeExhaustion { resets_at_ms: Some(1796724000000), at_ms: 55 }]);
+        assert_eq!(reading.scope_key, "claude:sub:default");
+        assert_eq!(reading.observed_at_ms, 55);
+        assert_eq!(reading.windows.len(), 2);
+        assert_eq!(reading.windows[0].used_pct, 100.0);
+        assert_eq!(reading.windows[1].used_pct, 44.0);
+        assert!(!reading.recovery_allowed);
+    }
+
+    #[test]
+    fn stream_prefers_unified_windows_then_merges_newer_flat_samples() {
+        let allowed = r#"{"type":"rate_limit_event","rate_limit_info":{"rateLimitType":"five_hour","utilization":1,"unifiedWindows":{"five_hour":{"status":"allowed","utilization":0.125,"resetsAt":123},"seven_day":{"status":"allowed_warning","utilization":0.94,"resets_at":456},"overage":{"status":"rejected"}}}}"#;
+        let ClaudeQuotaProbe::Subscription { reading, confirmed_exhaustions, .. } = stream(allowed) else { panic!() };
+        assert!(confirmed_exhaustions.is_empty());
+        assert!(reading.recovery_allowed);
+        assert_eq!(reading.windows.len(), 2);
+        assert_eq!(reading.windows[0].used_pct, 12.5);
+        assert_eq!(reading.windows[0].resets_at_ms, Some(123000));
+        assert_eq!(reading.windows[1].used_pct, 94.0);
+        assert_eq!(reading.windows[1].resets_at_ms, Some(456000));
+
+        let flat = r#"{"type":"rate_limit_event","rate_limit_info":{"rate_limit_type":"seven_day","utilization":1.2,"resets_at":789}}"#;
+        let ClaudeQuotaProbe::Subscription { reading, confirmed_exhaustions, .. } =
+            stream(&format!("{allowed}\n{flat}"))
+        else {
+            panic!()
+        };
+        assert_eq!(reading.windows[0].used_pct, 12.5);
+        assert_eq!(reading.windows[1].used_pct, 100.0);
+        assert_eq!(reading.windows[1].resets_at_ms, Some(789000));
+        assert!(confirmed_exhaustions.is_empty());
+        assert!(!reading.recovery_allowed);
+        let error = r#"{"type":"result","is_error":true,"result":"private"}"#;
+        assert!(
+            matches!(stream(&format!("{allowed}\n{error}")), ClaudeQuotaProbe::Subscription {reading, ..} if !reading.recovery_allowed)
+        );
+        let rejected = r#"{"type":"rate_limit_event","rate_limit_info":{"rateLimitType":"five_hour","status":"rejected","unifiedWindows":{"five_hour":{"utilization":0.99}}}}"#;
+        assert!(
+            matches!(stream(rejected), ClaudeQuotaProbe::Subscription {reading, ref confirmed_exhaustions, ..} if !reading.recovery_allowed && matches!(confirmed_exhaustions.as_slice(), [ClaudeExhaustion { resets_at_ms: None, .. }]))
+        );
+    }
+
+    #[test]
+    fn auth_and_billing_override_rejected_subscription_frames() {
+        let rejected =
+            r#"{"type":"rate_limit_event","rate_limit_info":{"unifiedWindows":{"five_hour":{"status":"rejected"}}}}"#;
+        for key in ["user", "project", "org", "temporary", "ANTHROPIC_API_KEY", "apiKeyHelper", "/login managed key"] {
+            let init = serde_json::json!({"type":"system","subtype":"init","apiKeySource":key});
+            assert!(matches!(
+                stream(&format!("{init}\n{rejected}")),
+                ClaudeQuotaProbe::NonSubscription { billing_mode: BillingMode::ApiKey, .. }
+            ));
+            let ok = r#"{"type":"result","is_error":false,"result":"ok"}"#;
+            assert!(matches!(
+                stream(&format!("{init}\n{ok}")),
+                ClaudeQuotaProbe::NonSubscription { billing_mode: BillingMode::ApiKey, .. }
+            ));
+        }
+        let gateway =
+            r#"{"type":"result","is_error":true,"served_by_anthropic":false,"result":"You've hit your weekly limit"}"#;
+        assert!(matches!(
+            stream(&format!("{rejected}\n{gateway}")),
+            ClaudeQuotaProbe::NonSubscription { billing_mode: BillingMode::Unknown, .. }
+        ));
+        for field in [
+            r#""api_error":"authentication_failed""#,
+            r#""api_error":"oauth_org_not_allowed""#,
+            r#""api_error":"cloud_credential_error""#,
+            r#""api_error_type":"authentication_error""#,
+            r#""api_error_status":401"#,
+        ] {
+            let result = format!(r#"{{"type":"result","is_error":true,{field}}}"#);
+            assert_eq!(stream(&format!("{rejected}\n{result}")), ClaudeQuotaProbe::Unauthenticated);
+        }
+        let assistant_auth = r#"{"type":"assistant","error":"authentication_failed"}
+{"type":"result","is_error":true,"api_error_status":401}"#;
+        assert_eq!(stream(&format!("{rejected}\n{assistant_auth}")), ClaudeQuotaProbe::Unauthenticated);
+        assert_eq!(stream(assistant_auth), ClaudeQuotaProbe::Unauthenticated);
+    }
+
+    #[test]
+    fn structured_non_account_rejection_beats_generic_account_limit_text() {
+        let error = r#"{"type":"result","is_error":true,"result":"You've hit your weekly limit"}"#;
+        for info in [
+            serde_json::json!({"rateLimitType":"seven_day_opus","status":"rejected"}),
+            serde_json::json!({"rate_limit_type":"overage","status":"rejected"}),
+            serde_json::json!({"unifiedWindows":{"seven_day_sonnet":{"status":"rejected"}}}),
+        ] {
+            let frame = serde_json::json!({"type":"rate_limit_event","rate_limit_info":info});
+            assert_eq!(stream(&format!("{frame}\n{error}")), ClaudeQuotaProbe::Failed);
+        }
+    }
+
+    #[test]
+    fn stream_keeps_arrival_times_for_each_window_and_its_rejection() {
+        let lines = [
+            (
+                r#"{"type":"rate_limit_event","rate_limit_info":{"rateLimitType":"seven_day","status":"rejected","resetsAt":900}}"#
+                    .into(),
+                12,
+            ),
+            (
+                r#"{"type":"rate_limit_event","rate_limit_info":{"rateLimitType":"five_hour","status":"rejected","resetsAt":300}}"#
+                    .into(),
+                17,
+            ),
+            (r#"{"type":"result","is_error":true,"result":"You've hit your weekly limit"}"#.into(), 24),
+        ];
+        let ClaudeQuotaProbe::Subscription { reading, window_times, confirmed_exhaustions } =
+            parse_stream_json_quota(&lines, "claude:sub:default")
+        else {
+            panic!()
+        };
+        assert_eq!(reading.observed_at_ms, 17);
+        assert_eq!((window_times["seven_day"], window_times["five_hour"]), (12, 17));
+        assert_eq!(
+            confirmed_exhaustions,
+            vec![
+                ClaudeExhaustion { resets_at_ms: Some(300_000), at_ms: 17 },
+                ClaudeExhaustion { resets_at_ms: Some(900_000), at_ms: 12 },
+            ]
+        );
+        assert_eq!(
+            parse_stream_json_quota(&lines[2..], "claude:sub:default"),
+            ClaudeQuotaProbe::ConfirmedExhausted { resets_at_ms: None, at_ms: 24 }
+        );
+    }
+
+    #[test]
+    fn stream_outcomes_without_measured_usage() {
+        let no_usage = r#"
+            {"type":"rate_limit_event","rate_limit_info":{"rateLimitType":"seven_day_opus","status":"rejected","unifiedWindows":{"seven_day":{"status":"allowed"},"seven_day_sonnet":{"utilization":1},"usageScopes":{"utilization":1}}}}
+            {"type":"result","is_error":false,"result":"You've hit your account limit · private"}
+        "#;
+        assert_eq!(stream(no_usage), ClaudeQuotaProbe::NoUsageReported);
+        assert!(matches!(
+            stream(r#"{"type":"system","subtype":"init","apiKeySource":"user","uuid":"private"}"#),
+            ClaudeQuotaProbe::NonSubscription { billing_mode: BillingMode::ApiKey, .. }
+        ));
+        assert!(matches!(
+            stream(r#"{"type":"system","subtype":"init","served_by_anthropic":false}"#),
+            ClaudeQuotaProbe::NonSubscription { billing_mode: BillingMode::Unknown, .. }
+        ));
+        assert_eq!(
+            stream(r#"{"type":"result","is_error":true,"result":"You've hit your weekly limit · private|1796724000"}"#),
+            ClaudeQuotaProbe::ConfirmedExhausted { resets_at_ms: Some(1796724000000), at_ms: 55 }
+        );
+        assert_eq!(
+            stream(r#"{"type":"result","is_error":true,"result":"You've hit your weekly limit for Opus · private"}"#),
+            ClaudeQuotaProbe::Failed
+        );
+        for code in ["authentication_failed", "oauth_org_not_allowed", "cloud_credential_error"] {
+            assert_eq!(
+                stream(
+                    &serde_json::json!({"type":"result","is_error":true,"api_error":code,"result":"private"})
+                        .to_string()
+                ),
+                ClaudeQuotaProbe::Unauthenticated
+            );
+        }
+        assert_eq!(
+            stream(r#"{"type":"result","is_error":true,"api_error_type":"authentication_error"}"#),
+            ClaudeQuotaProbe::Unauthenticated
+        );
+        assert_eq!(stream("private"), ClaudeQuotaProbe::Failed);
+    }
 
     #[test]
     fn only_measured_subscription_windows_and_hashed_identity_leave_the_status_line() {

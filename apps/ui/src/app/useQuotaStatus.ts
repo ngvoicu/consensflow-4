@@ -13,11 +13,13 @@ export interface QuotaMutationResult {
   error?: string;
 }
 
+const EMPTY_REFRESHING_SCOPES: ReadonlySet<string> = new Set();
+
 export interface QuotaStatusState {
   supported: boolean;
   status: QuotaStatusView | null;
   loading: boolean;
-  refreshingScope: string | null;
+  refreshingScopes: ReadonlySet<string>;
   savingScope: string | null;
   error: string | null;
   refresh: (scopeKey?: string) => Promise<QuotaMutationResult>;
@@ -121,7 +123,7 @@ export function useQuotaStatus({
     loading: false,
     error: null,
   });
-  const [refreshingScope, setRefreshingScope] = useState<string | null>(null);
+  const [refreshingScopes, setRefreshingScopes] = useState<ReadonlySet<string>>(EMPTY_REFRESHING_SCOPES);
   const [savingScope, setSavingScope] = useState<string | null>(null);
   const [reloadSeq, setReloadSeq] = useState(0);
 
@@ -129,7 +131,9 @@ export function useQuotaStatus({
   scopeRef.current = scope;
   const supportedRef = useRef(supported);
   supportedRef.current = supported;
+  const epochRef = useRef(0);
   const mountedRef = useRef(true);
+  const inFlightRefreshesRef = useRef(new Map<string, Promise<QuotaMutationResult>>());
 
   useEffect(() => {
     mountedRef.current = true;
@@ -140,7 +144,9 @@ export function useQuotaStatus({
 
   // Reset transient mutation and cached snapshot state whenever host scope or support changes.
   useEffect(() => {
-    setRefreshingScope(null);
+    epochRef.current += 1;
+    inFlightRefreshesRef.current.clear();
+    setRefreshingScopes(EMPTY_REFRESHING_SCOPES);
     setSavingScope(null);
     setSnapshot({
       scope,
@@ -228,36 +234,84 @@ export function useQuotaStatus({
   }, [bridge, supported, since, scope, reloadSeq, applyView]);
 
   const refresh = useCallback(
-    async (scopeKey?: string): Promise<QuotaMutationResult> => {
+    (scopeKey?: string): Promise<QuotaMutationResult> => {
       if (!supportedRef.current) {
-        return { ok: false, error: "Quota thresholds are not supported on this host." };
+        return Promise.resolve({ ok: false, error: "Quota thresholds are not supported on this host." });
       }
       const targetScope = scopeRef.current;
+      const epoch = epochRef.current;
       const key = scopeKey ?? "*";
-      setRefreshingScope(key);
-      try {
-        const answer = await bridge.request(
-          scopeKey !== undefined ? { op: "quotaRefresh", scope_key: scopeKey } : { op: "quotaRefresh" },
-        );
-        if (!mountedRef.current || scopeRef.current !== targetScope) {
-          return { ok: false, error: "Host changed while refreshing." };
-        }
-        if (answer.kind === "quotaStatus") {
-          applyView(targetScope, answer.view);
-          return { ok: true, view: answer.view };
-        }
-        const message = answer.kind === "error" ? answer.message : `Host answered ${answer.kind}`;
-        return { ok: false, error: message };
-      } catch (err: unknown) {
-        if (!mountedRef.current || scopeRef.current !== targetScope) {
-          return { ok: false, error: "Host changed while refreshing." };
-        }
-        return { ok: false, error: err instanceof Error ? err.message : String(err) };
-      } finally {
-        if (mountedRef.current && scopeRef.current === targetScope) {
-          setRefreshingScope((prev) => (prev === key ? null : prev));
-        }
+      const mapKey = JSON.stringify([targetScope, key]);
+      const existing = inFlightRefreshesRef.current.get(mapKey);
+      if (existing !== undefined) {
+        return existing;
       }
+
+      setRefreshingScopes((prev) => {
+        if (prev.has(key)) return prev;
+        const next = new Set(prev);
+        next.add(key);
+        return next;
+      });
+
+      let registered = false;
+      let settled = false;
+      let pending: Promise<QuotaMutationResult> | undefined;
+      const isCurrentSlot = () =>
+        mountedRef.current &&
+        epochRef.current === epoch &&
+        scopeRef.current === targetScope &&
+        supportedRef.current &&
+        (!registered || (pending !== undefined && inFlightRefreshesRef.current.get(mapKey) === pending));
+      const run = async (): Promise<QuotaMutationResult> => {
+        try {
+          const answer = await bridge.request(
+            scopeKey !== undefined ? { op: "quotaRefresh", scope_key: scopeKey } : { op: "quotaRefresh" },
+          );
+          if (!isCurrentSlot()) {
+            return { ok: false, error: "Host changed while refreshing." };
+          }
+          if (answer.kind === "quotaStatus") {
+            applyView(targetScope, answer.view);
+            return { ok: true, view: answer.view };
+          }
+          const message = answer.kind === "error" ? answer.message : `Host answered ${answer.kind}`;
+          return { ok: false, error: message };
+        } catch (err: unknown) {
+          if (!isCurrentSlot()) {
+            return { ok: false, error: "Host changed while refreshing." };
+          }
+          return { ok: false, error: err instanceof Error ? err.message : String(err) };
+        } finally {
+          settled = true;
+          const matchesSlot =
+            epochRef.current === epoch && pending !== undefined && inFlightRefreshesRef.current.get(mapKey) === pending;
+          if (matchesSlot) {
+            inFlightRefreshesRef.current.delete(mapKey);
+          }
+          if (
+            epochRef.current === epoch &&
+            (!registered || matchesSlot) &&
+            mountedRef.current &&
+            scopeRef.current === targetScope &&
+            supportedRef.current
+          ) {
+            setRefreshingScopes((prev) => {
+              if (!prev.has(key)) return prev;
+              const next = new Set(prev);
+              next.delete(key);
+              return next.size === 0 ? EMPTY_REFRESHING_SCOPES : next;
+            });
+          }
+        }
+      };
+
+      pending = run();
+      if (!settled) {
+        inFlightRefreshesRef.current.set(mapKey, pending);
+        registered = true;
+      }
+      return pending;
     },
     [bridge, applyView],
   );
@@ -312,8 +366,8 @@ export function useQuotaStatus({
     supported,
     status: current?.status ?? null,
     loading: current?.loading ?? false,
-    refreshingScope: supported ? refreshingScope : null,
-    savingScope: supported ? savingScope : null,
+    refreshingScopes: supported && snapshot.scope === scope ? refreshingScopes : EMPTY_REFRESHING_SCOPES,
+    savingScope: supported && snapshot.scope === scope ? savingScope : null,
     error: current?.error ?? null,
     refresh,
     setThreshold,

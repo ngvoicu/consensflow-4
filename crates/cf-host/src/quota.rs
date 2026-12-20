@@ -1,7 +1,11 @@
 //! Per-host quota measurements and private Claude Code hook files.
 //! Only the engine predicate runs inside routing. It never calls the ledger or starts a process.
 use super::*;
+use crate::capabilities::ProbeTempDir;
 use crate::launch_files::OwnRead;
+use cf_harness::claude::quota::{
+    claude_quota_probe_args, parse_stream_json_quota, ClaudeQuotaProbe, CLAUDE_QUOTA_PROBE_SETTINGS,
+};
 use cf_harness::codex::usage::CodexQuotaProbe;
 use cf_harness::quota::{BillingMode, QuotaSourceReading, QuotaSupport, CAPABILITY_MATRIX};
 use cf_harness::record::{Refusal, Refused as Kind};
@@ -11,8 +15,11 @@ use cf_proto::{
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::io::{Read, Write};
+use std::io::{BufRead, BufReader, Read, Write};
+use std::process::{Child, Command, Stdio};
+use std::sync::mpsc;
 
+const SIDECAR_LIMIT: u64 = 8192;
 const STATUS: &str = "CF4_QUOTA_SIDECAR";
 const FAILURE: &str = "CF4_STOP_FAILURE_SIDECAR";
 const PROFILE: &str = "CF4_CLAUDE_SCOPE_KEY";
@@ -20,6 +27,11 @@ pub(super) const HOOK_ENV: [&str; 4] = [STATUS, FAILURE, PROFILE, cf_harness::cl
 const DEFAULT: &str = "claude:sub:default";
 const TTL: u64 = 15 * 60_000;
 const POLL: u64 = 5 * 60_000;
+const CLAUDE_QUOTA_PROBE_BOUND: Duration = Duration::from_secs(25);
+const CANNOT_REFRESH: &str = "This quota source cannot be refreshed.";
+const CHECK_FAILED: &str = "Could not check Claude Code usage.";
+const NO_MEASUREMENT: &str = "No verified usage measurement";
+const CLAUDE_HINT: &str = "Live usage updates after Claude turns, or click Check usage for an on-demand reading.";
 
 fn profile_hash(path: &std::ffi::OsStr) -> String {
     format!("{:x}", Sha256::digest(path.as_encoded_bytes()))[..16].to_owned()
@@ -30,35 +42,80 @@ fn claude_scope(key: &str) -> bool {
         || key.strip_prefix("claude:sub:").is_some_and(|s| s.len() == 16 && s.bytes().all(|c| c.is_ascii_hexdigit()))
 }
 
-// Program::spawn_piped_all cannot set a process group or suspend a Windows child.
-// Keep the same spawn gate as cf_process and establish ownership before the shell runs.
+// The hook and probe both need raw pipes and launch-time containment. Reap
+// descendants even on an early return or when the leader exits before EOF.
+struct ContainedChild {
+    child: Child,
+    #[cfg(windows)]
+    root: cf_process::tree::Root,
+}
+
+impl ContainedChild {
+    fn spawn(mut command: Command) -> std::io::Result<Self> {
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::CommandExt as _;
+            command.process_group(0);
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt as _;
+            use windows_sys::Win32::System::Threading::{CREATE_NO_WINDOW, CREATE_SUSPENDED};
+            command.creation_flags(CREATE_NO_WINDOW | CREATE_SUSPENDED);
+        }
+        command.stdout(Stdio::piped()).stderr(Stdio::null());
+        let child = cf_process::while_starting(|| command.spawn())?;
+        #[cfg(windows)]
+        {
+            let Some(root) = cf_process::tree::known_contained(child.id()) else {
+                let mut child = child;
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(std::io::Error::other("Could not contain child"));
+            };
+            let process = Self { child, root };
+            if !cf_process::tree::resume_suspended(process.child.id()) {
+                return Err(std::io::Error::other("Could not resume child"));
+            }
+            Ok(process)
+        }
+        #[cfg(unix)]
+        Ok(Self { child })
+    }
+}
+
+impl Drop for ContainedChild {
+    fn drop(&mut self) {
+        #[cfg(unix)]
+        stop_status_group(&mut self.child);
+        #[cfg(windows)]
+        finish_status_job(&self.root);
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
 #[allow(clippy::disallowed_methods, reason = "need raw pipes and launch-time containment together")]
-fn status_shell(cmd: &str) -> std::io::Result<std::process::Child> {
-    use std::process::{Command, Stdio};
+fn status_shell(cmd: &str) -> std::io::Result<ContainedChild> {
     #[cfg(unix)]
     let mut command = {
-        use std::os::unix::process::CommandExt as _;
         let mut shell = Command::new("/bin/sh");
-        shell.process_group(0).args(["-c", cmd]);
+        shell.args(["-c", cmd]);
         shell
     };
     #[cfg(windows)]
     let mut command = {
         use std::os::windows::process::CommandExt as _;
-        use windows_sys::Win32::System::Threading::{CREATE_NO_WINDOW, CREATE_SUSPENDED};
         let env = Env::from_process();
         let mut shell = Command::new(env.path("COMSPEC").unwrap_or_else(|| PathBuf::from("cmd.exe")));
-        shell
-            .creation_flags(CREATE_NO_WINDOW | CREATE_SUSPENDED)
-            .args(["/D", "/S", "/C"])
-            .raw_arg(format!(r#""{cmd}""#));
+        shell.args(["/D", "/S", "/C"]).raw_arg(format!(r#""{cmd}""#));
         shell
     };
     for key in HOOK_ENV {
         command.env_remove(key);
     }
-    command.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null());
-    cf_process::while_starting(|| command.spawn())
+    command.stdin(Stdio::piped());
+    ContainedChild::spawn(command)
 }
 
 #[cfg(unix)]
@@ -83,22 +140,8 @@ fn stop_status_group(child: &mut std::process::Child) {
 /// Keep the command's input and output byte-exact. Read both pipes concurrently so a
 /// command that never consumes its input cannot block the hook's timeout.
 pub fn forward_status_line(cmd: &str, input: Vec<u8>, out: &mut dyn Write) {
-    let Ok(mut child) = status_shell(cmd) else { return };
-    #[cfg(windows)]
-    let root = {
-        let Some(root) = cf_process::tree::known_contained(child.id()) else {
-            let _ = child.kill();
-            let _ = child.wait();
-            return;
-        };
-        if !cf_process::tree::resume_suspended(child.id()) {
-            finish_status_job(&root);
-            let _ = child.kill();
-            let _ = child.wait();
-            return;
-        }
-        root
-    };
+    let Ok(mut process) = status_shell(cmd) else { return };
+    let child = &mut process.child;
     let deadline = Instant::now() + Duration::from_secs(3);
     if let Some(mut stdin) = child.stdin.take() {
         std::thread::spawn(move || {
@@ -135,12 +178,7 @@ pub fn forward_status_line(cmd: &str, input: Vec<u8>, out: &mut dyn Write) {
             break;
         }
     }
-    #[cfg(unix)]
-    stop_status_group(&mut child);
-    #[cfg(windows)]
-    finish_status_job(&root);
-    let _ = child.kill();
-    let _ = child.wait();
+    drop(process);
     // The shell can exit with its final output still in the pipe.
     if drain {
         while let Ok(bytes) = rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
@@ -178,10 +216,10 @@ fn write_sidecar(path: &Path, value: &impl Serialize) -> std::io::Result<()> {
 
 fn read_sidecar<T: serde::de::DeserializeOwned>(path: &Path) -> Option<T> {
     let meta = path.symlink_metadata().ok()?;
-    if !meta.is_file() || meta.len() > 8192 {
+    if !meta.is_file() || meta.len() > SIDECAR_LIMIT {
         return None;
     }
-    serde_json::from_reader(std::fs::File::open(path).ok()?.take(8192)).ok()
+    serde_json::from_reader(std::fs::File::open(path).ok()?.take(SIDECAR_LIMIT)).ok()
 }
 
 #[derive(Serialize, Deserialize)]
@@ -368,7 +406,7 @@ fn unknown(harness: &str, scope: &str) -> QuotaSourceView {
             threshold_pct: if passive { 90 } else { 80 },
         },
         at_threshold: false,
-        detail: Some("No verified usage measurement".into()),
+        detail: Some(NO_MEASUREMENT.into()),
         can_refresh: !passive,
     }
 }
@@ -396,17 +434,22 @@ fn measured(reading: QuotaSourceReading) -> QuotaSourceView {
 
 fn claude_reading(dir: &Path, now: u64) -> Option<(QuotaSourceView, WindowTimes)> {
     let status: ClaudeStatus = read_sidecar(&dir.join("statusline-quota.json"))?;
+    if now.saturating_sub(status.observed_at_ms) >= TTL {
+        return None;
+    }
+    claude_source(status, now)
+}
+
+fn claude_source(status: ClaudeStatus, now: u64) -> Option<(QuotaSourceView, WindowTimes)> {
     if !claude_scope(&status.scope_key)
         || status.billing_mode != "subscription"
         || status.observed_at_ms > now
-        || now - status.observed_at_ms >= TTL
         || !(1..=2).contains(&status.windows.len())
     {
         return None;
     }
     let mut source = unknown("claude", &status.scope_key);
     source.billing_mode = status.billing_mode;
-    source.observed_at_ms = Some(status.observed_at_ms);
     source.detail = None;
     if status.scope_key != DEFAULT {
         source.profile_label = Some(format!("Profile {}", &status.scope_key[11..17]));
@@ -428,6 +471,7 @@ fn claude_reading(dir: &Path, now: u64) -> Option<(QuotaSourceView, WindowTimes)
         times.insert(window.id.clone(), window_at);
         source.windows.push(window);
     }
+    source.observed_at_ms = Some(*times.values().max()?);
     Some((source, times))
 }
 
@@ -436,6 +480,10 @@ type WindowTimes = HashMap<String, u64>;
 fn fresh(window: &QuotaWindowView, observed: u64, now: u64) -> bool {
     window.resets_at_ms.is_none_or(|reset| reset > now)
         && (now.saturating_sub(observed) < TTL || (window.id == "confirmed" && window.resets_at_ms.is_some()))
+}
+
+fn unexpired_measurement(window: &QuotaWindowView, now: u64) -> bool {
+    window.id != "confirmed" && window.resets_at_ms.is_none_or(|reset| reset > now)
 }
 
 fn evaluate_windows(source: &mut QuotaSourceView, now: u64, times: Option<&WindowTimes>) {
@@ -453,23 +501,145 @@ fn evaluate_windows(source: &mut QuotaSourceView, now: u64, times: Option<&Windo
     });
     let exhausted = valid.clone().any(|w| w.id == "confirmed");
     let used = valid.clone().map(|w| w.used_pct).reduce(f64::max);
-    source.next_reset_ms = valid.filter(|w| Some(w.used_pct) == used).filter_map(|w| w.resets_at_ms).min();
-    source.used_pct = used;
+    let stale = source.windows.iter().filter(|w| unexpired_measurement(w, now));
+    source.used_pct = used.or_else(|| stale.clone().map(|w| w.used_pct).reduce(f64::max));
+    let resets = |w: &QuotaWindowView| w.resets_at_ms.filter(|_| Some(w.used_pct) == source.used_pct);
+    source.next_reset_ms = if used.is_some() { valid.filter_map(resets).min() } else { stale.filter_map(resets).min() };
     source.status = QuotaReadingStatus::Measured;
     source.freshness = if used.is_some() { QuotaFreshness::Fresh } else { QuotaFreshness::Stale };
     source.at_threshold = used
         .is_some_and(|pct| exhausted || (source.threshold.enabled && pct >= f64::from(source.threshold.threshold_pct)));
 }
 
+fn probe_env(env: &Env) -> impl Iterator<Item = (&std::ffi::OsStr, &std::ffi::OsStr)> {
+    env.iter().filter(|(key, _)| {
+        !cf_panes::session_variables::is_session_variable(key)
+            && !key.to_string_lossy().to_ascii_uppercase().starts_with("CF4_")
+            && *key != "PATH"
+    })
+}
+
 fn program(env: &Env, name: &str) -> Option<cf_process::Program> {
     let path = cf_harness::resolve_executable(name, crate::found::program(env, name)?).ok()?;
     let mut command = cf_process::Program::new(path).clear_env();
-    for (key, value) in env.iter() {
-        if !cf_panes::session_variables::is_session_variable(key) && key != "PATH" {
-            command = command.env(key, value);
-        }
+    for (key, value) in probe_env(env) {
+        command = command.env(key, value);
     }
     Some(command.env("PATH", crate::found::programs_path(env)))
+}
+
+const PROBE_LINE_LIMIT: usize = 256 * 1024;
+const PROBE_OUTPUT_LIMIT: usize = 1024 * 1024;
+
+type ProbeLine = (String, u64);
+
+fn read_probe_lines(
+    stdout: impl Read,
+    clock: &dyn cf_base::time::Clock,
+    tx: &mpsc::SyncSender<Result<ProbeLine, &'static str>>,
+) -> std::io::Result<()> {
+    let mut reader = BufReader::new(stdout);
+    let mut remaining = PROBE_OUTPUT_LIMIT;
+    loop {
+        let mut line = Vec::new();
+        // One sentinel byte detects either overflow without allocating an unbounded line.
+        let limit = PROBE_LINE_LIMIT.min(remaining);
+        let n = (&mut reader).take(limit as u64 + 1).read_until(b'\n', &mut line)?;
+        if n == 0 {
+            return Ok(());
+        }
+        if n > limit {
+            return Err(std::io::ErrorKind::InvalidData.into());
+        }
+        remaining -= n;
+        let at_ms = clock.now_ms();
+        if line.iter().all(u8::is_ascii_whitespace) {
+            continue;
+        }
+        let line = String::from_utf8(line).map_err(|_| std::io::ErrorKind::InvalidData)?;
+        if tx.send(Ok((line, at_ms))).is_err() {
+            return Ok(());
+        }
+    }
+}
+
+fn probe_output(
+    mut process: ContainedChild,
+    clock: Arc<dyn cf_base::time::Clock>,
+    bound: Duration,
+) -> Result<(Vec<ProbeLine>, i32), &'static str> {
+    let deadline = Instant::now() + bound;
+    let stdout = process.child.stdout.take().ok_or(CHECK_FAILED)?;
+    let (tx, rx) = mpsc::sync_channel(16);
+    std::thread::Builder::new()
+        .name("claude-quota".into())
+        .spawn(move || {
+            if read_probe_lines(stdout, clock.as_ref(), &tx).is_err() {
+                let _ = tx.send(Err(CHECK_FAILED));
+            }
+        })
+        .map_err(|_| CHECK_FAILED)?;
+
+    let mut lines = Vec::new();
+    let code = loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(CHECK_FAILED);
+        }
+        if let Some(status) = process.child.try_wait().map_err(|_| CHECK_FAILED)? {
+            break status.code().ok_or(CHECK_FAILED)?;
+        }
+        let interval = remaining.min(Duration::from_millis(20));
+        match rx.recv_timeout(interval) {
+            Ok(line) => lines.push(line?),
+            Err(mpsc::RecvTimeoutError::Disconnected) => std::thread::sleep(interval),
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
+        }
+    };
+    // A descendant may hold a copy of stdout. End the group/job before draining
+    // the final bytes, and never wait indefinitely for the reader to join.
+    drop(process);
+    loop {
+        match rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+            Ok(line) => lines.push(line?),
+            Err(mpsc::RecvTimeoutError::Disconnected) => return Ok((lines, code)),
+            Err(mpsc::RecvTimeoutError::Timeout) => return Err(CHECK_FAILED),
+        }
+    }
+}
+
+#[allow(clippy::disallowed_methods, reason = "need raw pipes and launch-time containment together")]
+fn claude_probe(
+    env: &Env,
+    scope: &str,
+    clock: Arc<dyn cf_base::time::Clock>,
+) -> Result<ClaudeQuotaProbe, &'static str> {
+    let binary = crate::found::program(env, "claude")
+        .and_then(|path| cf_harness::resolve_executable("claude", path).ok())
+        .ok_or("Claude Code executable unavailable.")?;
+    let temp = ProbeTempDir::new("claude-quota").map_err(|_| CHECK_FAILED)?;
+    let settings = temp.path().join("settings.json");
+    crate::launch_files::write_file(&settings, CLAUDE_QUOTA_PROBE_SETTINGS).map_err(|_| CHECK_FAILED)?;
+    let mut command = Command::new(binary);
+    command
+        .current_dir(temp.path())
+        .args(claude_quota_probe_args(&settings))
+        .env_clear()
+        .envs(probe_env(env))
+        .env("PATH", crate::found::programs_path(env))
+        .stdin(Stdio::null());
+    let process = ContainedChild::spawn(command).map_err(|_| CHECK_FAILED)?;
+    let (lines, code) = probe_output(process, clock, CLAUDE_QUOTA_PROBE_BOUND)?;
+    let probe = parse_stream_json_quota(&lines, scope);
+    // Claude exits nonzero for authoritative refusals and authentication errors too.
+    match probe {
+        ClaudeQuotaProbe::Subscription { ref confirmed_exhaustions, ref reading, .. }
+            if confirmed_exhaustions.is_empty() && code != 0 && reading.recovery_allowed =>
+        {
+            Err(CHECK_FAILED)
+        }
+        _ => Ok(probe),
+    }
 }
 
 fn codex(env: &Env, clock: &dyn cf_base::time::Clock) -> Option<CodexQuotaProbe> {
@@ -628,6 +798,11 @@ struct QuotaObservation {
 #[derive(Default)]
 struct State {
     sources: BTreeMap<String, QuotaSourceView>,
+    last_published: Vec<QuotaSourceView>,
+    // Merged sidecars can outlive sign-out and the first reading after sign-in.
+    claude_cutoffs: HashMap<String, u64>,
+    // Track successful recoveries so delayed refusals cannot rearm a cleared hold.
+    last_recovery: HashMap<String, u64>,
     rules: Vec<QuotaThresholdRule>,
     // Identify custom launches without retaining the member's arguments or environment.
     profiles: HashMap<i64, (u64, Option<String>)>,
@@ -642,14 +817,116 @@ struct State {
     observations: HashMap<PaneKey, QuotaObservation>,
     held_scopes: HashMap<i64, String>,
     last_poll: HashMap<String, (Instant, u64)>,
+    host_claude_profile: Option<String>,
+    last_claude_check: Option<(String, Instant, Result<(), &'static str>)>,
+    cache_dirty: bool,
 }
 
 impl State {
+    fn claude_cache(&self, now: u64) -> Vec<ClaudeStatus> {
+        let mut entries = Vec::new();
+        for row in self
+            .sources
+            .values()
+            .filter(|row| row.harness == "claude" && row.billing_mode == "subscription" && claude_scope(&row.scope_key))
+        {
+            let Some(times) = self.window_times.get(&row.scope_key) else { continue };
+            let windows: Vec<_> = row
+                .windows
+                .iter()
+                .filter(|w| matches!(w.id.as_str(), "five_hour" | "seven_day") && unexpired_measurement(w, now))
+                .filter_map(|w| {
+                    Some(ClaudeSidecarWindow { window: w.clone(), observed_at_ms: Some(*times.get(&w.id)?) })
+                })
+                .collect();
+            let Some(observed_at_ms) = windows.iter().filter_map(|w| w.observed_at_ms).max() else { continue };
+            entries.push(ClaudeStatus {
+                scope_key: row.scope_key.clone(),
+                label: "Claude Code".into(),
+                profile_label: None,
+                billing_mode: "subscription".into(),
+                windows,
+                observed_at_ms,
+            });
+        }
+        // Keep the most recent profiles within read_sidecar's 8 KiB limit,
+        // including the array delimiters and commas.
+        entries.sort_by_key(|entry| std::cmp::Reverse(entry.observed_at_ms));
+        let mut bytes = 1;
+        entries
+            .into_iter()
+            .take_while(|entry| {
+                bytes += serde_json::to_vec(entry).map_or(SIDECAR_LIMIT, |value| value.len() as u64 + 1);
+                bytes <= SIDECAR_LIMIT
+            })
+            .collect()
+    }
+
+    fn apply_claude_probe(
+        &mut self,
+        scope: &str,
+        probe: ClaudeQuotaProbe,
+        probe_started_ms: u64,
+        now: u64,
+    ) -> Result<(), &'static str> {
+        let latest_live = self.window_times.get(scope).and_then(|times| times.values().max().copied());
+        let cutoff = self.claude_cutoffs.get(scope).copied();
+        let recovered = self.last_recovery.get(scope).copied();
+        let superseded = |at| {
+            latest_live.is_some_and(|t| t > at) || cutoff.is_some_and(|c| c > at) || recovered.is_some_and(|r| r >= at)
+        };
+        match probe {
+            ClaudeQuotaProbe::Subscription { reading, window_times, confirmed_exhaustions } => {
+                let allow = reading.recovery_allowed;
+                self.insert_with(measured(*reading), Some(window_times), allow);
+                if let Some(rejection) = confirmed_exhaustions
+                    .into_iter()
+                    .filter(|r| !superseded(r.at_ms) && r.resets_at_ms.is_none_or(|reset| reset > now))
+                    .max_by_key(|r| (r.resets_at_ms, r.at_ms))
+                {
+                    self.confirm("claude", scope, rejection.resets_at_ms, rejection.at_ms);
+                }
+            }
+            ClaudeQuotaProbe::ConfirmedExhausted { resets_at_ms, at_ms } => {
+                if !superseded(probe_started_ms) && resets_at_ms.is_none_or(|reset| reset > now) {
+                    self.confirm("claude", scope, resets_at_ms, at_ms);
+                }
+            }
+            ClaudeQuotaProbe::NonSubscription { billing_mode, detail } => {
+                if !superseded(probe_started_ms) {
+                    self.clear_claude(scope, billing_mode, detail, now);
+                }
+            }
+            ClaudeQuotaProbe::Unauthenticated => {
+                if !superseded(probe_started_ms) {
+                    self.clear_claude(scope, BillingMode::Unknown, "Signed out", now);
+                }
+            }
+            ClaudeQuotaProbe::NoUsageReported => return Err("Claude Code did not report usage windows."),
+            ClaudeQuotaProbe::Failed => return Err(CHECK_FAILED),
+        }
+        Ok(())
+    }
+
+    fn clear_claude(&mut self, scope: &str, mode: BillingMode, detail: &str, now: u64) {
+        let cutoff = self.claude_cutoffs.entry(scope.into()).or_default();
+        *cutoff = (*cutoff).max(now);
+        let mut row = unknown("claude", scope);
+        row.billing_mode = billing(mode).into();
+        row.detail = Some(detail.into());
+        row.observed_at_ms = Some(now);
+        self.window_times.remove(scope);
+        self.sources.insert(scope.into(), row);
+        self.cache_dirty = true;
+    }
+
     fn ingest_claude(&mut self, key: PaneKey, reading: (QuotaSourceView, WindowTimes)) {
         let (row, times) = reading;
-        if self.launches.get(&key).and_then(Option::as_ref) == Some(&row.scope_key) {
-            self.insert_with(row, Some(times), true);
+        if self.launches.get(&key).and_then(Option::as_ref) != Some(&row.scope_key) {
+            return;
         }
+        // insert_with filters every window, even on repeated reads of a merged sidecar.
+        self.insert_with(row, Some(times), true);
     }
 
     #[cfg(test)]
@@ -663,6 +940,13 @@ impl State {
             self.sources.entry(key).or_insert(row);
             return;
         };
+        let observed = |id: &str| explicit_times.as_ref().and_then(|map| map.get(id).copied()).unwrap_or(at);
+        if let Some(cutoff) = self.claude_cutoffs.get(&key) {
+            row.windows.retain(|w| observed(&w.id) > *cutoff);
+            if row.windows.is_empty() {
+                return;
+            }
+        }
         let times = self.window_times.entry(key.clone()).or_default();
         let incoming = std::mem::take(&mut row.windows);
         let source = self.sources.entry(key).or_insert_with(|| unknown(row.harness.as_str(), &row.scope_key));
@@ -672,11 +956,15 @@ impl State {
         }
         let mut recovery = false;
         for window in incoming {
-            let window_at = explicit_times.as_ref().and_then(|map| map.get(&window.id).copied()).unwrap_or(at);
+            let window_at = observed(&window.id);
             if times.get(&window.id).is_some_and(|prior| *prior >= window_at) {
                 continue;
             }
-            recovery |= recovery_allowed && fresh(&window, window_at, at) && window.used_pct < 100.0;
+            recovery |= recovery_allowed
+                && fresh(&window, window_at, at)
+                && window.used_pct < 100.0
+                && times.get("confirmed").is_some_and(|start| *start < window_at);
+            self.cache_dirty |= source.harness == "claude";
             times.insert(window.id.clone(), window_at);
             if let Some(prior) = source.windows.iter_mut().find(|old| old.id == window.id) {
                 *prior = window;
@@ -687,7 +975,6 @@ impl State {
         // A new reading can clear a refusal only if it affirmatively allows recovery and no
         // other still-valid window reports exhaustion. Omitted windows retain their clocks.
         if recovery
-            && times.get("confirmed").is_some_and(|start| *start < at)
             && !source.windows.iter().any(|w| w.id != "confirmed" && w.used_pct >= 100.0 && fresh(w, times[&w.id], at))
         {
             times.remove("confirmed");
@@ -718,11 +1005,13 @@ impl State {
             },
         );
         self.window_times.entry(scope.into()).or_default().insert("confirmed".into(), now);
-        source.observed_at_ms = Some(now);
+        source.observed_at_ms = source.observed_at_ms.max(Some(now));
         source.detail = None;
     }
 
-    fn remove_confirmation(&mut self, scope: &str) {
+    fn remove_confirmation(&mut self, scope: &str, now: u64) {
+        let recovered = self.last_recovery.entry(scope.into()).or_default();
+        *recovered = (*recovered).max(now);
         let Some(source) = self.sources.get_mut(scope) else { return };
         let Some(times) = self.window_times.get_mut(scope) else { return };
         times.remove("confirmed");
@@ -798,26 +1087,53 @@ impl State {
 pub struct QuotaService {
     state: Mutex<State>,
     clock: Arc<dyn cf_base::time::Clock>,
-    default_profile: Option<String>,
+    cache_path: Option<PathBuf>,
     codex_override: bool,
     changed: broadcast::Sender<QuotaStatusView>,
     // Separate locks so a delayed Codex exchange never holds up a Claude status line.
     codex: Mutex<()>,
     agy: Mutex<()>,
+    claude: Mutex<()>,
 }
 
 impl QuotaService {
-    pub(super) fn new(env: &Env, clock: Arc<dyn cf_base::time::Clock>, rules: Vec<QuotaThresholdRule>) -> Self {
-        let default_profile = ClaudeLayers::read(env, None, &[]).profile;
-        Self {
-            state: Mutex::new(State { rules, codex_custom: codex_custom(&codex_settings(env)), ..Default::default() }),
+    pub(super) fn new(
+        env: &Env,
+        clock: Arc<dyn cf_base::time::Clock>,
+        rules: Vec<QuotaThresholdRule>,
+        cache_path: Option<PathBuf>,
+    ) -> Self {
+        let state = State {
+            rules,
+            codex_custom: codex_custom(&codex_settings(env)),
+            host_claude_profile: ClaudeLayers::read(env, None, &[]).profile,
+            ..Default::default()
+        };
+        let service = Self {
+            state: Mutex::new(state),
             clock,
-            default_profile,
+            cache_path,
             codex_override: ["OPENAI_API_KEY", "OPENAI_BASE_URL", "CODEX_HOME"].iter().any(|key| env.os(key).is_some()),
             changed: broadcast::channel(16).0,
             codex: Mutex::new(()),
             agy: Mutex::new(()),
+            claude: Mutex::new(()),
+        };
+        if let Some(entries) = service.cache_path.as_deref().and_then(read_sidecar::<Vec<ClaudeStatus>>) {
+            let now = service.clock.now_ms();
+            service.update(false, |state| {
+                for mut entry in entries {
+                    entry.windows.retain(|w| {
+                        unexpired_measurement(&w.window, now) && w.observed_at_ms.unwrap_or(entry.observed_at_ms) <= now
+                    });
+                    if let Some((row, times)) = claude_source(entry, now) {
+                        state.insert_with(row, Some(times), false);
+                    }
+                }
+                state.cache_dirty = false;
+            });
         }
+        service
     }
 
     fn state(&self) -> std::sync::MutexGuard<'_, State> {
@@ -842,7 +1158,7 @@ impl QuotaService {
             if has_override(member) {
                 return None;
             }
-            return state.project_profiles.get(&member.project_id).unwrap_or(&self.default_profile).clone();
+            return state.project_profiles.get(&member.project_id).unwrap_or(&state.host_claude_profile).clone();
         }
         (!has_override(member)).then(String::new)
     }
@@ -893,9 +1209,13 @@ impl QuotaService {
             .map(|mut row| {
                 let times = state.window_times.get(&row.scope_key);
                 evaluate_windows(&mut row, now, times);
-                // A fresh view must not present an expired window alongside the active ones.
-                if let Some(times) = times.filter(|_| row.freshness == QuotaFreshness::Fresh) {
+                // Only show the windows that contributed to this reading.
+                if row.freshness == QuotaFreshness::Stale {
+                    row.windows.retain(|w| unexpired_measurement(w, now));
+                } else if let Some(times) = times.filter(|_| row.freshness == QuotaFreshness::Fresh) {
                     row.windows.retain(|w| times.get(&w.id).is_some_and(|at| fresh(w, *at, now)));
+                }
+                if let Some(times) = times {
                     row.observed_at_ms = row.windows.iter().filter_map(|w| times.get(&w.id)).max().copied();
                 }
                 row
@@ -907,23 +1227,40 @@ impl QuotaService {
     /// The caller holds the board turn. Return whether any reservation was released.
     fn update(&self, force: bool, change: impl FnOnce(&mut State)) -> (QuotaStatusView, bool) {
         let mut state = self.state();
-        let before = state.sources.clone();
+        let reserved: Vec<_> =
+            state.sources.values().filter(|row| row.at_threshold).map(|row| row.scope_key.clone()).collect();
         change(&mut state);
         let now = self.clock.now_ms();
-        let State { sources, rules, window_times, .. } = &mut *state;
+        let State { sources, rules, window_times, host_claude_profile, .. } = &mut *state;
         window_times.retain(|key, _| sources.contains_key(key));
         for row in sources.values_mut() {
             if let Some(rule) = rules.iter().find(|r| r.scope_key == row.scope_key) {
                 row.threshold = rule.clone();
             }
             evaluate_windows(row, now, window_times.get(&row.scope_key));
+            if row.harness == "claude" {
+                row.can_refresh = host_claude_profile.as_ref() == Some(&row.scope_key);
+                if row.status == QuotaReadingStatus::Unknown
+                    && matches!(row.detail.as_deref(), Some(NO_MEASUREMENT | CLAUDE_HINT))
+                {
+                    row.detail = Some(if row.can_refresh { CLAUDE_HINT } else { NO_MEASUREMENT }.into());
+                }
+            }
         }
-        let freed =
-            before.iter().any(|(key, row)| row.at_threshold && !sources.get(key).is_some_and(|s| s.at_threshold));
-        let changed = before != *sources;
+        let freed = reserved.iter().any(|key| !sources.get(key).is_some_and(|s| s.at_threshold));
         let view = self.snapshot(&state);
+        let changed = state.last_published != view.sources;
         if force || changed {
+            state.last_published = view.sources.clone();
             let _ = self.changed.send(view.clone());
+        }
+        if std::mem::take(&mut state.cache_dirty) {
+            if let Some(path) = &self.cache_path {
+                let entries = state.claude_cache(now);
+                // The board turn serializes writes. Routing need not wait for disk I/O.
+                drop(state);
+                let _ = write_sidecar(path, &entries);
+            }
         }
         (view, freed)
     }
@@ -1270,6 +1607,13 @@ impl BoardRuntime {
             if member.harness != "claude" && !state.sources.contains_key(&target) {
                 return;
             }
+            let refused_at = observed.at_ms.unwrap_or(now);
+            if member.harness == "claude" && state.claude_cutoffs.get(&target).is_some_and(|c| *c >= refused_at) {
+                return;
+            }
+            if state.last_recovery.get(&target).is_some_and(|r| *r >= refused_at) {
+                return;
+            }
             state.confirm(&member.harness, &target, observed.resets_at_ms, now);
             state.held_scopes.insert(member.id, target);
         });
@@ -1315,7 +1659,7 @@ impl BoardRuntime {
                 _ => true,
             };
             if matches_actual {
-                state.remove_confirmation(&scope);
+                state.remove_confirmation(&scope, self.board.now());
             }
         });
         if freed {
@@ -1348,9 +1692,39 @@ impl BoardRuntime {
             .collect()
     }
 
+    fn sample_claude_sidecars(&self, now: u64) -> Vec<(PaneKey, String, (QuotaSourceView, WindowTimes))> {
+        let launches: Vec<_> = self
+            .slots()
+            .iter()
+            .filter_map(|(key, slot)| {
+                let live = slot.live.as_ref()?;
+                (live.started_on.0 == "claude").then(|| (*key, live.pane_id.clone(), live.launch_dir.clone()))
+            })
+            .collect();
+        launches.into_iter().filter_map(|(key, pane, dir)| Some((key, pane, claude_reading(&dir, now)?))).collect()
+    }
+
+    fn live_claude_sidecars(
+        &self,
+        readings: Vec<(PaneKey, String, (QuotaSourceView, WindowTimes))>,
+    ) -> Vec<(PaneKey, (QuotaSourceView, WindowTimes))> {
+        let slots = self.slots();
+        readings
+            .into_iter()
+            .filter_map(|(key, pane, reading)| {
+                slots
+                    .get(&key)
+                    .and_then(|slot| slot.live.as_ref())
+                    .is_some_and(|live| live.pane_id == pane)
+                    .then_some((key, reading))
+            })
+            .collect()
+    }
+
     fn quota_status(&self, members: &[Member]) -> QuotaStatusView {
         // A held member may never get another launch. Refresh its next assignment's
         // settings here, outside both the turn and the quota lock.
+        let host_claude_profile = ClaudeLayers::read(&self.cfg.env, None, &[]).profile;
         let codex_custom =
             members.iter().any(|m| m.harness == "codex").then(|| codex_custom(&codex_settings(&self.cfg.env)));
         let projects = self.board.ledger().projects().unwrap_or_default();
@@ -1363,37 +1737,20 @@ impl BoardRuntime {
                 Some((member.id, (args_hash(member), profile)))
             })
             .collect();
-        let launches: Vec<_> = self
-            .slots()
-            .iter()
-            .filter_map(|(key, slot)| {
-                let live = slot.live.as_ref()?;
-                (live.started_on.0 == "claude").then(|| (*key, live.pane_id.clone(), live.launch_dir.clone()))
-            })
-            .collect();
-        let now = self.board.now();
-        let readings: Vec<_> =
-            launches.into_iter().filter_map(|(key, pane, dir)| Some((key, pane, claude_reading(&dir, now)?))).collect();
+        let sampled = self.sample_claude_sidecars(self.board.now());
         let _turn = self.turn.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        let readings: Vec<_> = {
-            let slots = self.slots();
-            readings
-                .into_iter()
-                .filter(|(key, pane, _)| {
-                    slots.get(key).and_then(|slot| slot.live.as_ref()).is_some_and(|live| live.pane_id == *pane)
-                })
-                .collect()
-        };
+        let readings = self.live_claude_sidecars(sampled);
         let previously_held: Vec<_> = members.iter().filter(|m| self.board.is_quota_reserved(m)).collect();
         let live_keys: HashSet<_> =
             self.slots().iter().filter_map(|(key, slot)| slot.live.as_ref().map(|_| *key)).collect();
         let (view, freed) = self.quota.update(false, |state| {
+            state.host_claude_profile = host_claude_profile;
             state.profiles.extend(profiles);
             if let Some(custom) = codex_custom {
                 state.codex_custom = custom;
             }
             state.launches.retain(|key, _| live_keys.contains(key));
-            for (key, _, reading) in readings {
+            for (key, reading) in readings {
                 state.ingest_claude(key, reading);
             }
             let mut profiles: HashSet<_> = state.launches.values().flatten().cloned().collect();
@@ -1447,17 +1804,63 @@ impl BoardRuntime {
         }
     }
 
+    fn refresh_claude_quota(&self, scope: &str, requested: Instant) -> Result<(), &'static str> {
+        let _probe = self.quota.claude.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let host_profile = || ClaudeLayers::read(&self.cfg.env, None, &[]).profile;
+        if self.is_closing() || host_profile().as_deref() != Some(scope) {
+            return Err(CANNOT_REFRESH);
+        }
+        {
+            let state = self.quota.state();
+            if !state.sources.get(scope).is_some_and(|s| s.can_refresh) {
+                return Err(CANNOT_REFRESH);
+            }
+            if let Some((key, finished, result)) = &state.last_claude_check {
+                if key == scope && *finished >= requested {
+                    return *result;
+                }
+            }
+        }
+        let probe_started_ms = self.board.now();
+        let probe = claude_probe(&self.cfg.env, scope, self.quota.clock.clone());
+        let sampled = self.sample_claude_sidecars(self.board.now());
+        let _turn = self.turn.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if self.is_closing() || host_profile().as_deref() != Some(scope) {
+            return Err(CANNOT_REFRESH);
+        }
+        let readings = self.live_claude_sidecars(sampled);
+        let mut result = Err(CANNOT_REFRESH);
+        let (_, freed) = self.quota.update(true, |state| {
+            let eligible = state.sources.get(scope).is_some_and(|row| row.can_refresh);
+            for (key, reading) in readings {
+                state.ingest_claude(key, reading);
+            }
+            if eligible {
+                result = probe
+                    .and_then(|outcome| state.apply_claude_probe(scope, outcome, probe_started_ms, self.board.now()));
+                state.last_claude_check = Some((scope.into(), Instant::now(), result));
+            }
+        });
+        if freed {
+            self.quota_released();
+        }
+        result
+    }
+
     fn quota_tick(&self, manual: bool, key: Option<&str>) -> Result<QuotaStatusView, &'static str> {
         let requested = Instant::now();
         let members = self.quota_members();
         let view = self.quota_status(&members);
         if let Some(scope) = key {
-            let source = view
-                .sources
-                .iter()
-                .find(|r| r.scope_key == scope && r.can_refresh)
-                .ok_or("This quota source cannot be refreshed.")?;
-            self.refresh_quota(&source.harness, requested, true);
+            let source = view.sources.iter().find(|r| r.scope_key == scope && r.can_refresh).ok_or(CANNOT_REFRESH)?;
+            if source.harness == "claude" {
+                if !manual {
+                    return Err(CANNOT_REFRESH);
+                }
+                self.refresh_claude_quota(scope, requested)?;
+            } else {
+                self.refresh_quota(&source.harness, requested, true);
+            }
         } else {
             for name in ["codex", "agy"] {
                 if members.iter().any(|m| m.harness == name) {
@@ -1465,7 +1868,7 @@ impl BoardRuntime {
                 }
             }
         }
-        if manual && !view.sources.iter().any(|s| s.can_refresh) {
+        if manual && key.is_none() && !members.iter().any(|m| matches!(m.harness.as_str(), "codex" | "agy")) {
             let _ = self.quota.changed.send(view.clone());
         }
         Ok(self.current_quota())
@@ -1747,7 +2150,8 @@ mod tests {
         save_status_line(&env, reading);
         let view = rt.quota_status(&[member]);
         assert_eq!(view.sources[0].used_pct, Some(93.0));
-        assert!(!view.sources[0].can_refresh);
+        assert!(view.sources[0].can_refresh);
+        assert_eq!(runtime(tmp.path()).current_quota().sources[0].used_pct, Some(93.0));
         assert!(!serde_json::to_string(&view).unwrap().contains("private!"));
         save_stop_failure(
             &env,
@@ -1761,6 +2165,442 @@ mod tests {
         let observed = rt.settled_refusal_of(key, Some(EpochMs::from_raw(1))).unwrap();
         assert_eq!(observed.resets_at_ms, Some(NOW + 40));
         assert!(rt.settled_refusal_of(key, Some(EpochMs::from_raw(NOW))).is_none());
+    }
+
+    #[tokio::test]
+    async fn repeated_merged_sidecars_cannot_restore_previous_login_or_its_cached_threshold() {
+        let tmp = tempfile::tempdir().unwrap();
+        let clock = Arc::new(ManualClock::at(NOW));
+        let rt = make_runtime_with(tmp.path(), clock.clone(), cf_harness::all());
+        let project = project_of(&rt, tmp.path(), "one");
+        let member = member_on(&rt, &project, "w1", MemberRole::Worker, "claude", None);
+        let key = PaneKey::own(member.id);
+        rt.quota.state().launches.insert(key, Some(DEFAULT.into()));
+        let env = Env::from_pairs([(STATUS, tmp.path().join("statusline-quota.json"))]);
+        let write = |bytes: &[u8]| {
+            save_status_line(&env, cf_harness::claude::quota::parse_status_line_quota(bytes, rt.board.now()).unwrap())
+        };
+        let ingest = || {
+            let reading = claude_reading(tmp.path(), rt.board.now()).unwrap();
+            rt.quota.update(false, |state| state.ingest_claude(key, reading)).0.sources.remove(0)
+        };
+        write(br#"{"rate_limits":{"seven_day":{"used_percentage":99}}}"#);
+        ingest();
+        rt.set_quota_threshold(QuotaThresholdRule { scope_key: DEFAULT.into(), enabled: true, threshold_pct: 90 })
+            .unwrap();
+        assert!(rt.board.is_quota_reserved(&member));
+        clock.advance(1);
+        rt.quota.update(false, |state| state.clear_claude(DEFAULT, BillingMode::Unknown, "Signed out", rt.board.now()));
+        assert!(!rt.board.is_quota_reserved(&member));
+        clock.advance(1);
+        write(br#"{"rate_limits":{"five_hour":{"used_percentage":10}}}"#);
+        assert_eq!(claude_reading(tmp.path(), rt.board.now()).unwrap().0.windows.len(), 2);
+        for _ in 0..3 {
+            let row = ingest();
+            assert_eq!(row.used_pct, Some(10.0));
+            assert_eq!(row.windows.len(), 1);
+            assert!(!rt.board.is_quota_reserved(&member));
+            clock.advance(1);
+        }
+        let cached = make_runtime_with(tmp.path(), clock, cf_harness::all()).current_quota().sources.remove(0);
+        assert_eq!(cached.windows.len(), 1);
+        assert_eq!(cached.windows[0].id, "five_hour");
+    }
+
+    fn account_event(id: &str, used: f64, status: &str, at: u64) -> ProbeLine {
+        let frame = serde_json::json!({"type":"rate_limit_event","rate_limit_info":{
+            "rateLimitType":id, "utilization":used, "status":status
+        }});
+        (frame.to_string(), at)
+    }
+
+    #[test]
+    fn probe_cutoffs_apply_per_window_even_after_subscription_returns() {
+        let mut state = State::default();
+        state.clear_claude(DEFAULT, BillingMode::ApiKey, "API key billing", 20);
+        state.clear_claude(DEFAULT, BillingMode::Unknown, "Signed out", 18);
+        let lines = [account_event("seven_day", 0.99, "allowed", 20), account_event("five_hour", 0.1, "allowed", 21)];
+        for _ in 0..2 {
+            state.apply_claude_probe(DEFAULT, parse_stream_json_quota(&lines, DEFAULT), 15, 25).unwrap();
+            assert_eq!(state.window_times[DEFAULT], WindowTimes::from([("five_hour".into(), 21)]));
+        }
+    }
+
+    #[test]
+    fn delayed_probe_results_cannot_clear_or_confirm_over_newer_live_evidence() {
+        let mut state = State::default();
+        let mut live = sample("claude", DEFAULT, 30.0);
+        live.windows[0].id = "five_hour".into();
+        state.insert(live.clone());
+        let start = NOW - 10;
+        let done = NOW + 100;
+        let rejected = [account_event("five_hour", 1.0, "rejected", NOW - 1)];
+        for probe in [
+            parse_stream_json_quota(&rejected, DEFAULT),
+            ClaudeQuotaProbe::ConfirmedExhausted { resets_at_ms: None, at_ms: NOW + 1 },
+            ClaudeQuotaProbe::Unauthenticated,
+            ClaudeQuotaProbe::NonSubscription { billing_mode: BillingMode::ApiKey, detail: "API key billing" },
+        ] {
+            state.apply_claude_probe(DEFAULT, probe, start, done).unwrap();
+            assert_eq!(state.sources[DEFAULT].windows, live.windows);
+            assert_eq!(state.window_times[DEFAULT]["five_hour"], NOW);
+        }
+        state.confirm("claude", DEFAULT, None, NOW + 10);
+        // A later frame for another window was superseded by a live sample.
+        // Its timestamp must not be used to recover via the older weekly frame.
+        live.observed_at_ms = Some(NOW + 30);
+        state.insert_with(live, None, false);
+        let lines = [
+            account_event("seven_day", 0.2, "allowed", NOW + 10),
+            account_event("five_hour", 0.1, "allowed", NOW + 20),
+        ];
+        state.apply_claude_probe(DEFAULT, parse_stream_json_quota(&lines, DEFAULT), start, done).unwrap();
+        assert_eq!(state.window_times[DEFAULT]["seven_day"], NOW + 10);
+        assert_eq!(state.window_times[DEFAULT]["confirmed"], NOW + 10);
+        let allowed = [account_event("seven_day", 0.25, "allowed", NOW + 31)];
+        state.apply_claude_probe(DEFAULT, parse_stream_json_quota(&allowed, DEFAULT), start, done).unwrap();
+        assert!(!confirmed(&state.sources[DEFAULT]));
+        let rejected = [account_event("five_hour", 1.0, "rejected", NOW + 40)];
+        state.apply_claude_probe(DEFAULT, parse_stream_json_quota(&rejected, DEFAULT), start, done).unwrap();
+        assert_eq!(state.window_times[DEFAULT]["confirmed"], NOW + 40);
+        state.clear_claude(DEFAULT, BillingMode::Unknown, "Signed out", NOW + 50);
+        state.apply_claude_probe(DEFAULT, parse_stream_json_quota(&rejected, DEFAULT), start, done).unwrap();
+        let refusal = ClaudeQuotaProbe::ConfirmedExhausted { resets_at_ms: None, at_ms: NOW + 60 };
+        state.apply_claude_probe(DEFAULT, refusal, start, done).unwrap();
+        assert!(state.sources[DEFAULT].windows.is_empty());
+    }
+
+    #[tokio::test]
+    async fn expired_secondary_stale_window_is_broadcast_even_when_max_usage_is_unchanged() {
+        let tmp = tempfile::tempdir().unwrap();
+        let clock = Arc::new(ManualClock::at(NOW));
+        let rt = make_runtime_with(tmp.path(), clock.clone(), cf_harness::all());
+        let reading = cf_harness::claude::quota::parse_status_line_quota(
+            br#"{"rate_limits":{"seven_day":{"used_percentage":90,"resets_at":2000},"five_hour":{"used_percentage":20,"resets_at":911}}}"#,
+            NOW,
+        ).unwrap();
+        rt.quota.update(false, |s| s.insert(measured(reading)));
+        clock.advance(TTL);
+        let before = rt.quota.update(false, |_| {}).0.sources.remove(0);
+        assert_eq!((before.freshness, before.used_pct, before.windows.len()), (QuotaFreshness::Stale, Some(90.0), 2));
+        let mut changes = rt.subscribe_quota();
+        clock.advance(999);
+        rt.quota.update(false, |_| {});
+        assert!(changes.try_recv().is_err());
+        clock.advance(1);
+        rt.quota.update(false, |_| {});
+        let after = changes.try_recv().unwrap().sources.remove(0);
+        assert_eq!((after.freshness, after.used_pct, after.windows.len()), (QuotaFreshness::Stale, Some(90.0), 1));
+        assert_eq!(after.windows[0].id, "seven_day");
+        rt.quota.update(false, |_| {});
+        assert!(changes.try_recv().is_err());
+    }
+
+    #[test]
+    fn probe_reader_stamps_lines_as_received_and_caps_line_and_total_bytes() {
+        #[derive(Debug)]
+        struct CountingClock(ManualClock);
+        impl cf_base::time::Clock for CountingClock {
+            fn now_ms(&self) -> u64 {
+                self.0.advance(1);
+                self.0.now_ms()
+            }
+        }
+        let clock = CountingClock(ManualClock::at(0));
+        let (tx, rx) = mpsc::sync_channel(16);
+        read_probe_lines(&b"first\nsecond\n"[..], &clock, &tx).unwrap();
+        assert_eq!(rx.recv().unwrap().unwrap(), ("first\n".into(), 1));
+        assert_eq!(rx.recv().unwrap().unwrap(), ("second\n".into(), 2));
+        let mut line = vec![b'x'; PROBE_LINE_LIMIT + 1];
+        assert!(read_probe_lines(line.as_slice(), &clock, &tx).is_err());
+        line.truncate(PROBE_LINE_LIMIT);
+        line[PROBE_LINE_LIMIT - 1] = b'\n';
+        let mut output = line.repeat(PROBE_OUTPUT_LIMIT / PROBE_LINE_LIMIT);
+        assert!(read_probe_lines(output.as_slice(), &clock, &tx).is_ok());
+        output.push(b'x');
+        assert!(read_probe_lines(output.as_slice(), &clock, &tx).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn probe_cleans_up_inherited_pipes_after_exit_or_timeout() {
+        for wait in ["", "; wait"] {
+            let script = format!("trap '' TERM; /bin/sleep 10 & echo $!{wait}");
+            let process = status_shell(&script).unwrap();
+            assert!(process.child.stderr.is_none());
+            let start = Instant::now();
+            let output = probe_output(process, Arc::new(ManualClock::at(NOW)), Duration::from_secs(1));
+            if wait.is_empty() {
+                let (lines, code) = output.unwrap();
+                assert_eq!(code, 0);
+                let pid: u32 = lines[0].0.trim().parse().unwrap();
+                assert!(cf_process::tree::known(pid).is_none());
+            } else {
+                assert_eq!(output.unwrap_err(), CHECK_FAILED);
+            }
+            assert!(start.elapsed() < Duration::from_secs(3));
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_cmd_probe_reads_settings_file_and_ends_background_job() {
+        let tmp = tempfile::tempdir().unwrap();
+        let script = tmp.path().join("claude.cmd");
+        std::fs::write(&script, r#"@echo off
+if not "%~8"=="--settings" exit /b 4
+copy /y "%~9" "%HOME%\received-settings" >nul || exit /b 5
+start "" /b "%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -NonInteractive -Command "Start-Sleep -Seconds 10"
+echo {"type":"result","is_error":false}
+"#).unwrap();
+        let mut env = Env::from_pairs([("HOME", tmp.path()), ("PATH", tmp.path())]);
+        let system = Env::from_process();
+        for key in ["SystemRoot", "COMSPEC"] {
+            env.set(key, system.os(key).unwrap());
+        }
+        assert_eq!(crate::found::program(&env, "claude").unwrap(), script);
+        let start = Instant::now();
+        let result = claude_probe(&env, DEFAULT, Arc::new(ManualClock::at(NOW))).unwrap();
+        assert_eq!(result, ClaudeQuotaProbe::NoUsageReported);
+        assert!(start.elapsed() < Duration::from_secs(5));
+        assert_eq!(std::fs::read_to_string(tmp.path().join("received-settings")).unwrap(), CLAUDE_QUOTA_PROBE_SETTINGS);
+    }
+
+    #[cfg(unix)]
+    fn with_claude(tmp: &Path) -> (Arc<BoardRuntime>, Arc<ManualClock>, Member) {
+        use std::os::unix::fs::PermissionsExt as _;
+        let clock = Arc::new(ManualClock::at(NOW));
+        let mut rt = make_runtime_with(tmp, clock.clone(), cf_harness::all());
+        let env = &mut Arc::get_mut(&mut rt).unwrap().cfg.env;
+        env.set("PATH", tmp);
+        env.set("CF4_PRIVATE", "private");
+        env.set("CLAUDECODE", "private");
+        let path = tmp.join("claude");
+        std::fs::write(
+            &path,
+            r#"#!/bin/sh
+echo "$PWD" >> "$HOME/calls"
+[ -z "$CF4_PRIVATE$CLAUDECODE" ] || exit 3
+[ "$(/bin/ls -A)" = settings.json ] || exit 4
+[ "$8" = --settings ] && [ "$9" -ef settings.json ] || exit 6
+/bin/cat "$9" > "$HOME/received-settings"
+read -r ignored && exit 5
+printf '%s\n' "$@" > "$HOME/args"
+. "$HOME/probe"
+"#,
+        )
+        .unwrap();
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let p = project_of(&rt, tmp, "one");
+        let member = member_on(&rt, &p, "w1", MemberRole::Worker, "claude", None);
+        (rt, clock, member)
+    }
+
+    #[cfg(unix)]
+    const ALLOWED: &str = r#"
+echo '{"type":"rate_limit_event","rate_limit_info":{"unifiedWindows":{"five_hour":{"utilization":0.25,"resetsAt":2000},"seven_day":{"utilization":0.5,"resetsAt":5000}},"usageScopes":"private"}}'
+echo '{"type":"result","is_error":false,"result":"private"}'
+"#;
+
+    #[cfg(unix)]
+    const REJECTED: &str = r#"
+echo '{"type":"rate_limit_event","rate_limit_info":{"status":"rejected","rateLimitType":"five_hour","unifiedWindows":{"five_hour":{"status":"rejected","resetsAt":20}}}}'
+echo '{"type":"result","is_error":true,"result":"private"}'
+exit 1
+"#;
+
+    #[cfg(unix)]
+    fn check_usage(rt: &BoardRuntime) -> QuotaSourceView {
+        let reply = rt.quota_request(HostRequest::QuotaRefresh { scope_key: Some(DEFAULT.into()) });
+        let HostResponse::QuotaStatus { mut view } = reply else { panic!("refresh failed: {reply:?}") };
+        view.sources.remove(0)
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn claude_only_runs_for_targeted_checks_and_releases_peers_on_reset_or_recovery() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (rt, clock, member) = with_claude(tmp.path());
+        let p = project_of(&rt, tmp.path(), "two");
+        let peer = member_on(&rt, &p, "w2", MemberRole::Worker, "claude", None);
+        let probe = tmp.path().join("probe");
+        std::fs::write(&probe, ALLOWED).unwrap();
+        let first = rt.quota_tick(false, None).unwrap().sources.remove(0);
+        assert!(first.can_refresh);
+        assert_eq!(first.detail.as_deref(), Some(CLAUDE_HINT));
+        let mut changes = rt.subscribe_quota();
+        assert!(matches!(
+            rt.quota_request(HostRequest::QuotaRefresh { scope_key: None }),
+            HostResponse::QuotaStatus { .. }
+        ));
+        assert_eq!(changes.try_recv().unwrap().sources[0], first);
+        assert_eq!(rt.quota_tick(false, Some(DEFAULT)).unwrap_err(), CANNOT_REFRESH);
+        assert!(!tmp.path().join("calls").exists());
+
+        let row = check_usage(&rt);
+        assert_eq!(row.used_pct, Some(50.0));
+        assert!(row.can_refresh);
+        assert_eq!(row.windows.len(), 2);
+        let args = std::fs::read_to_string(tmp.path().join("args")).unwrap();
+        let settings = Path::new(args.lines().nth(8).unwrap());
+        assert_eq!(settings.file_name().unwrap(), "settings.json");
+        assert_eq!(args.lines().collect::<Vec<_>>(), claude_quota_probe_args(settings));
+        assert_eq!(std::fs::read_to_string(tmp.path().join("received-settings")).unwrap(), CLAUDE_QUOTA_PROBE_SETTINGS);
+        assert!(!args.contains(CLAUDE_QUOTA_PROBE_SETTINGS));
+        let calls = std::fs::read_to_string(tmp.path().join("calls")).unwrap();
+        assert!(calls.trim().contains("cf4-claude-quota-"));
+        assert!(!Path::new(calls.trim()).exists());
+        assert!(!rt.board.is_quota_reserved(&member));
+
+        clock.advance(1);
+        std::fs::write(&probe, REJECTED).unwrap();
+        let row = check_usage(&rt);
+        assert_eq!((row.used_pct, row.next_reset_ms), (Some(100.0), Some(20000)));
+        assert!(confirmed(&row) && rt.board.is_quota_reserved(&member) && rt.board.is_quota_reserved(&peer));
+        clock.advance(1);
+        std::fs::write(&probe, ALLOWED).unwrap();
+        assert!(!confirmed(&check_usage(&rt)));
+        assert!(!rt.board.is_quota_reserved(&peer));
+        clock.advance(1);
+        std::fs::write(&probe, REJECTED).unwrap();
+        assert!(confirmed(&check_usage(&rt)));
+        clock.advance(20000 - rt.board.now() - 1);
+        assert!(rt.board.is_quota_reserved(&peer));
+        clock.advance(1);
+        assert!(!rt.board.is_quota_reserved(&peer));
+        let row = rt.quota_tick(false, None).unwrap().sources.remove(0);
+        assert_eq!(row.used_pct, Some(50.0));
+        assert_eq!(std::fs::read_to_string(tmp.path().join("calls")).unwrap().lines().count(), 4);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn claude_rejects_custom_profiles_and_discards_results_when_host_profile_changes() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (rt, _, member) = with_claude(tmp.path());
+        let settings = r#"{"env":{"CLAUDE_CONFIG_DIR":"/private-profile"}}"#;
+        rt.board
+            .ledger()
+            .member_change(member.id, "claude", None, None, None, &["--settings".into(), settings.into()])
+            .unwrap();
+        let row = rt.quota_tick(false, None).unwrap().sources.remove(0);
+        assert_ne!(row.scope_key, DEFAULT);
+        assert!(!row.can_refresh);
+        assert_eq!(row.detail.as_deref(), Some(NO_MEASUREMENT));
+        assert_eq!(rt.quota_tick(true, Some(&row.scope_key)).unwrap_err(), CANNOT_REFRESH);
+        assert!(!tmp.path().join("calls").exists());
+
+        rt.board.ledger().member_change(member.id, "claude", None, None, None, &[]).unwrap();
+        std::fs::create_dir_all(tmp.path().join(".claude")).unwrap();
+        std::fs::write(
+            tmp.path().join("probe"),
+            format!(
+                r#"echo '{settings}' > "$HOME/.claude/settings.json"
+{ALLOWED}"#
+            ),
+        )
+        .unwrap();
+        assert_eq!(rt.quota_tick(true, Some(DEFAULT)).unwrap_err(), CANNOT_REFRESH);
+        assert!(rt.current_quota().sources[0].windows.is_empty());
+        let changed = rt.quota_tick(false, None).unwrap().sources.remove(0);
+        assert_eq!(changed.scope_key, row.scope_key);
+        assert!(changed.can_refresh);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn claude_coalesces_checks_and_keeps_measurements_on_failure_only() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (rt, clock, member) = with_claude(tmp.path());
+        let probe = tmp.path().join("probe");
+        std::fs::write(&probe, REJECTED).unwrap();
+        rt.quota_tick(false, None).unwrap();
+        let requested = Instant::now();
+        std::thread::scope(|s| {
+            for _ in 0..4 {
+                s.spawn(|| rt.refresh_claude_quota(DEFAULT, requested).unwrap());
+            }
+        });
+        assert_eq!(std::fs::read_to_string(tmp.path().join("calls")).unwrap().lines().count(), 1);
+        let prior = rt.current_quota().sources.remove(0);
+        for (script, message) in [
+            (
+                r#"echo '{"type":"result","is_error":false,"result":"private"}'"#,
+                "Claude Code did not report usage windows.",
+            ),
+            ("echo private >&2; exit 1", CHECK_FAILED),
+        ] {
+            clock.advance(1);
+            std::fs::write(&probe, script).unwrap();
+            assert_eq!(rt.quota_tick(true, Some(DEFAULT)).unwrap_err(), message);
+            assert_eq!(rt.current_quota().sources[0], prior);
+            assert!(rt.board.is_quota_reserved(&member));
+        }
+        for (script, detail) in [
+            (r#"echo '{"type":"result","is_error":true,"api_error":"authentication_failed"}'; exit 1"#, "Signed out"),
+            (r#"echo '{"type":"system","subtype":"init","apiKeySource":"project"}'"#, "API key billing"),
+        ] {
+            clock.advance(1);
+            std::fs::write(&probe, REJECTED).unwrap();
+            assert!(confirmed(&check_usage(&rt)));
+            clock.advance(1);
+            std::fs::write(&probe, script).unwrap();
+            let row = check_usage(&rt);
+            assert_eq!(row.detail.as_deref(), Some(detail));
+            assert_eq!(row.status, QuotaReadingStatus::Unknown);
+            assert!(row.windows.is_empty());
+            assert!(!rt.board.is_quota_reserved(&member));
+            assert!(runtime(tmp.path()).current_quota().sources.is_empty());
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn claude_cache_keeps_original_window_times_and_never_restores_a_confirmation() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let tmp = tempfile::tempdir().unwrap();
+        let (rt, clock, _) = with_claude(tmp.path());
+        let probe = tmp.path().join("probe");
+        std::fs::write(&probe, ALLOWED).unwrap();
+        check_usage(&rt);
+        clock.advance(1000);
+        std::fs::write(&probe, REJECTED.replace("20", "2000")).unwrap();
+        assert!(confirmed(&check_usage(&rt)));
+        let path = tmp.path().join("claude-quota-cache.json");
+        assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
+        let cache = std::fs::read_to_string(path).unwrap();
+        assert!(cache.len() as u64 <= SIDECAR_LIMIT && !cache.contains("confirmed") && !cache.contains("private"));
+        drop(rt);
+        let reload = || make_runtime_with(tmp.path(), clock.clone(), cf_harness::all());
+        let fresh = reload().current_quota().sources.remove(0);
+        assert_eq!(fresh.freshness, QuotaFreshness::Fresh);
+        assert_eq!(fresh.windows.len(), 2);
+        assert!(!confirmed(&fresh) && !fresh.at_threshold);
+        clock.advance(TTL - 1000);
+        let mixed = reload().current_quota().sources.remove(0);
+        assert_eq!(mixed.windows.len(), 1);
+        assert_eq!(mixed.windows[0].id, "five_hour");
+        clock.advance(1000);
+        let rt = reload();
+        let stale = rt
+            .set_quota_threshold(QuotaThresholdRule { scope_key: DEFAULT.into(), enabled: true, threshold_pct: 90 })
+            .unwrap()
+            .sources
+            .remove(0);
+        assert_eq!(
+            (stale.freshness, stale.used_pct, stale.next_reset_ms),
+            (QuotaFreshness::Stale, Some(100.0), Some(2000000))
+        );
+        assert!(!stale.at_threshold);
+        clock.advance(2000000 - rt.board.now());
+        let remaining = rt.current_quota().sources.remove(0);
+        assert_eq!(remaining.windows.len(), 1);
+        assert_eq!(remaining.used_pct, Some(50.0));
+        assert_eq!(remaining.observed_at_ms, Some(NOW));
+        clock.advance(5000000 - rt.board.now());
+        let expired = rt.current_quota().sources.remove(0);
+        assert!(expired.windows.is_empty() && expired.used_pct.is_none() && expired.next_reset_ms.is_none());
+        assert!(reload().current_quota().sources.is_empty());
     }
 
     #[cfg(unix)]
@@ -2231,7 +3071,7 @@ echo '{"status":"SUCCESS","command":{"data":{"groups":[{"buckets":[{"bucket_id":
         assert!(!rt.board.is_quota_reserved(&spark));
         for key in ["OPENAI_API_KEY", "OPENAI_BASE_URL", "CODEX_HOME"] {
             let service =
-                QuotaService::new(&Env::from_pairs([(key, "custom")]), Arc::new(ManualClock::at(NOW)), vec![]);
+                QuotaService::new(&Env::from_pairs([(key, "custom")]), Arc::new(ManualClock::at(NOW)), vec![], None);
             assert_eq!(service.profile(&service.state(), &default), None);
         }
     }
@@ -3039,5 +3879,141 @@ echo '{"status":"SUCCESS","command":{"data":{"groups":[{"buckets":[{"bucket_id":
             (Some(96.0), Some(NOW + 3000), true),
             "two hook deliveries between normal host ticks"
         );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn t2144_sidecar_written_during_claude_probe_survives_late_sign_out() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let tmp = tempfile::tempdir().unwrap();
+        let clock = Arc::new(ManualClock::at(NOW));
+        let mut rt = make_runtime_with(tmp.path(), clock.clone(), cf_harness::all());
+        Arc::get_mut(&mut rt).unwrap().cfg.env.set("PATH", tmp.path());
+        let p = project_of(&rt, tmp.path(), "one");
+        let m = member_on(&rt, &p, "w1", MemberRole::Worker, "claude", None);
+        let peer = member_on(&rt, &p, "w2", MemberRole::Worker, "claude", None);
+        let spec = claude_launch(&rt, &m, Path::new(&p.dir));
+        let env = Env::from_pairs(spec.env);
+        let sidecar = env.path(STATUS).unwrap();
+        std::fs::create_dir_all(sidecar.parent().unwrap()).unwrap();
+        let key = PaneKey::own(m.id);
+        let mut live = dummy_live_pane("pane", "grant", Telling::new(Way::Typed { enter_after_ms: 1 }, 0, 0));
+        live.started_on.0 = "claude".into();
+        live.launch_dir = sidecar.parent().unwrap().into();
+        rt.slots().entry(key).or_default().live = Some(live);
+        rt.quota_status(&[m.clone(), peer.clone()]);
+        rt.set_quota_threshold(QuotaThresholdRule { scope_key: DEFAULT.into(), enabled: true, threshold_pct: 90 })
+            .unwrap();
+
+        let claude = tmp.path().join("claude");
+        let started = tmp.path().join("probe.started");
+        let go = tmp.path().join("probe.go");
+        std::fs::write(
+            &claude,
+            format!(
+                "#!/bin/sh\n: > '{}'\nwhile [ ! -f '{}' ]; do sleep 0.01; done\nprintf '{{\"type\":\"assistant\",\"error\":\"authentication_failed\"}}\\n{{\"type\":\"result\",\"is_error\":true,\"api_error_status\":401}}\\n'\nexit 1\n",
+                started.to_string_lossy().replace('\'', "'\\''"),
+                go.to_string_lossy().replace('\'', "'\\''"),
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&claude, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+        let rt_probe = rt.clone();
+        let probe_handle = std::thread::spawn(move || rt_probe.quota_tick(true, Some(DEFAULT)));
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !started.exists() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(started.exists(), "fake claude probe did not start");
+        clock.advance(50);
+        save_status_line(
+            &env,
+            cf_harness::claude::quota::parse_status_line_quota(
+                br#"{"rate_limits":{"seven_day":{"used_percentage":95,"resets_at":86400}}}"#,
+                rt.board.now(),
+            )
+            .unwrap(),
+        );
+        std::fs::write(&go, "").unwrap();
+
+        let view = probe_handle.join().unwrap().unwrap();
+        assert_eq!(view.sources[0].billing_mode, "subscription");
+        assert_eq!(view.sources[0].used_pct, Some(95.0));
+        assert!(rt.board.is_quota_reserved(&peer), "late 401 probe cut off live sidecar written mid-probe");
+    }
+
+    #[tokio::test]
+    async fn t2144_delayed_refusal_respects_sign_out_cutoff_and_recovery_and_surviving_exhaustion() {
+        let tmp = tempfile::tempdir().unwrap();
+        let clock = Arc::new(ManualClock::at(NOW));
+        let rt = make_runtime_with(tmp.path(), clock.clone(), cf_harness::all());
+        let p = project_of(&rt, tmp.path(), "one");
+        let m = member_on(&rt, &p, "w1", MemberRole::Worker, "claude", None);
+        let peer = member_on(&rt, &p, "w2", MemberRole::Worker, "claude", None);
+        let key = PaneKey::own(m.id);
+        claude_launch(&rt, &m, Path::new(&p.dir));
+
+        // 1. Delayed pre-sign-out StopFailure must not relabel cleared row or hold peers.
+        rt.quota.update(false, |s| s.clear_claude(DEFAULT, BillingMode::Unknown, "Signed out", NOW + 100));
+        let pre_signout = Refusal {
+            refused: Kind::Usage,
+            said: "You've hit your weekly limit".into(),
+            at_ms: Some(NOW + 50),
+            resets_at_ms: Some(NOW + 86_400_000),
+        };
+        clock.advance(200);
+        rt.quota_refused(key, &m, QuotaScope::Account, &pre_signout);
+        assert!(!rt.board.is_quota_reserved(&peer));
+        assert_eq!(rt.current_quota().sources[0].billing_mode, "unknown");
+
+        // 2. Delayed refusal from before a successful retry must not rearm a cleared hold.
+        let fresh_refusal = Refusal {
+            refused: Kind::Usage,
+            said: "You've hit your weekly limit".into(),
+            at_ms: Some(NOW + 250),
+            resets_at_ms: Some(NOW + 86_400_000),
+        };
+        clock.advance(50);
+        rt.quota_refused(key, &m, QuotaScope::Account, &fresh_refusal);
+        assert!(rt.board.is_quota_reserved(&peer));
+        clock.advance(50);
+        rt.quota_retry_succeeded(m.id);
+        assert!(!rt.board.is_quota_reserved(&peer));
+        clock.advance(50);
+        rt.quota_refused(key, &m, QuotaScope::Account, &fresh_refusal);
+        assert!(!rt.board.is_quota_reserved(&peer), "delayed refusal rearmed hold after successful retry");
+
+        // 3. Probe with superseded weekly refusal (t1) + newer 5h refusal (t3) still confirms via t3.
+        let t1 = NOW + 400;
+        let t2 = NOW + 450;
+        let t3 = NOW + 500;
+        clock.advance(150);
+        rt.quota.update(false, |s| {
+            let mut live_weekly = sample("claude", DEFAULT, 40.0);
+            live_weekly.observed_at_ms = Some(t2);
+            live_weekly.windows[0].id = "seven_day".into();
+            live_weekly.windows[0].resets_at_ms = Some(NOW + 86_400_000);
+            s.insert_with(live_weekly, Some(HashMap::from([("seven_day".into(), t2)])), true);
+            let lines = [
+                (
+                    format!(
+                        r#"{{"type":"rate_limit_event","rate_limit_info":{{"rateLimitType":"seven_day","status":"rejected","resetsAt":{}}}}}"#,
+                        (NOW + 86_400_000) / 1000
+                    ),
+                    t1,
+                ),
+                (
+                    format!(
+                        r#"{{"type":"rate_limit_event","rate_limit_info":{{"rateLimitType":"five_hour","status":"rejected","resetsAt":{}}}}}"#,
+                        (NOW + 3_600_000) / 1000
+                    ),
+                    t3,
+                ),
+            ];
+            let probe = parse_stream_json_quota(&lines, DEFAULT);
+            s.apply_claude_probe(DEFAULT, probe, t1, t3).unwrap();
+        });
+        assert!(rt.board.is_quota_reserved(&peer), "surviving 5h refusal at t3 should confirm hold");
     }
 }

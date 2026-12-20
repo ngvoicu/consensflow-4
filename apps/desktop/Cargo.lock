@@ -330,11 +330,11 @@ checksum = "6d43a04d8753f35258c91f8ec639f792891f748a1edbd759cf1dcea3382ad83c"
 
 [[package]]
 name = "cf-base"
-version = "4.0.0-alpha.45"
+version = "4.0.0-alpha.46"
 
 [[package]]
 name = "cf-desktop"
-version = "4.0.0-alpha.45"
+version = "4.0.0-alpha.46"
 dependencies = [
  "base64 0.22.1",
  "cf-base",
@@ -355,7 +355,7 @@ dependencies = [
 
 [[package]]
 name = "cf-engine"
-version = "4.0.0-alpha.45"
+version = "4.0.0-alpha.46"
 dependencies = [
  "cf-base",
  "cf-ledger",
@@ -365,7 +365,7 @@ dependencies = [
 
 [[package]]
 name = "cf-harness"
-version = "4.0.0-alpha.45"
+version = "4.0.0-alpha.46"
 dependencies = [
  "cf-proto",
  "serde_json",
@@ -375,7 +375,7 @@ dependencies = [
 
 [[package]]
 name = "cf-host"
-version = "4.0.0-alpha.45"
+version = "4.0.0-alpha.46"
 dependencies = [
  "base64 0.22.1",
  "cf-base",
@@ -410,7 +410,7 @@ dependencies = [
 
 [[package]]
 name = "cf-ledger"
-version = "4.0.0-alpha.45"
+version = "4.0.0-alpha.46"
 dependencies = [
  "cf-proto",
  "parking_lot",
@@ -422,7 +422,7 @@ dependencies = [
 
 [[package]]
 name = "cf-panes"
-version = "4.0.0-alpha.45"
+version = "4.0.0-alpha.46"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -438,7 +438,7 @@ dependencies = [
 
 [[package]]
 name = "cf-process"
-version = "4.0.0-alpha.45"
+version = "4.0.0-alpha.46"
 dependencies = [
  "libc",
  "rustix",
@@ -447,7 +447,7 @@ dependencies = [
 
 [[package]]
 name = "cf-proto"
-version = "4.0.0-alpha.45"
+version = "4.0.0-alpha.46"
 dependencies = [
  "serde",
  "serde_json",

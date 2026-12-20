@@ -1134,7 +1134,7 @@ export function App({
       {showQuotaRail && quota.status ? (
         <QuotaRail
           sources={quota.status.sources}
-          refreshingScope={quota.refreshingScope}
+          refreshingScopes={quota.refreshingScopes}
           onRefresh={quota.refresh}
           onConfigure={(scopeKey) => setDialog({ kind: "appSettings", section: "quota", quotaScope: scopeKey })}
         />

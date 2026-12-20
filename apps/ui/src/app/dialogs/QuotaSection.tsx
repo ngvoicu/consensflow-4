@@ -1,7 +1,15 @@
 import { type FormEvent, useEffect, useId, useRef, useState } from "react";
 import type { QuotaSourceView } from "../../bindings/QuotaSourceView";
 import type { Bridge } from "../../host/bridge";
-import { freshnessSummary, isMeasuredSource, ProviderGlyph, quotaRingTone, sourceDisplayTitle } from "../QuotaRail";
+import {
+  freshnessSummary,
+  isMeasuredSource,
+  isQuotaSourceRefreshing,
+  ProviderGlyph,
+  quotaRefreshButtonCopy,
+  quotaRingTone,
+  sourceDisplayTitle,
+} from "../QuotaRail";
 import {
   billingModeLabel,
   canConfigureThreshold,
@@ -126,6 +134,7 @@ function SourceThresholdCard({
   const tone = quotaRingTone(source);
   const configurable = canConfigureThreshold(source);
   const hasInvalidInput = feedback?.tone === "error";
+  const refreshCopy = quotaRefreshButtonCopy(source.support);
 
   const handleToggle = (checked: boolean) => {
     draftRevRef.current += 1;
@@ -235,8 +244,10 @@ function SourceThresholdCard({
   const handleRefresh = async () => {
     setFeedback(null);
     const result = await onRefresh(source.scopeKey);
+    if (!mountedRef.current) return;
     if (!result.ok && result.error) {
-      setFeedback({ tone: "error", text: `Refresh failed: ${result.error}` });
+      const prefix = source.support === "passiveLive" ? "Check failed" : "Refresh failed";
+      setFeedback({ tone: "error", text: `${prefix}: ${result.error}` });
     }
   };
 
@@ -265,10 +276,11 @@ function SourceThresholdCard({
             <button
               type="button"
               className="quiet-button"
+              title={refreshCopy.title}
               disabled={!connected || refreshing}
               onClick={() => void handleRefresh()}
             >
-              {refreshing ? "Refreshing…" : "Refresh"}
+              {refreshing ? refreshCopy.busyLabel : refreshCopy.idleLabel}
             </button>
           ) : null}
         </div>
@@ -359,13 +371,25 @@ function SourceThresholdCard({
           ) : null}
         </form>
       ) : (
-        <p className="quota-unsupported-note">
-          {isPlaceholderQuotaScope(source.scopeKey)
-            ? "Waiting for a verified subscription account before quota thresholds can be configured for this source."
-            : isApiKeyBilling(source.billingMode)
-              ? "API key billing does not expose a verified shared spending budget, so threshold controls are unavailable for this source."
-              : "This source does not supply verified quota measurements, so threshold controls are unavailable."}
-        </p>
+        <>
+          <p className="quota-unsupported-note">
+            {isPlaceholderQuotaScope(source.scopeKey)
+              ? "Waiting for a verified subscription account before quota thresholds can be configured for this source."
+              : isApiKeyBilling(source.billingMode)
+                ? "API key billing does not expose a verified shared spending budget, so threshold controls are unavailable for this source."
+                : "This source does not supply verified quota measurements, so threshold controls are unavailable."}
+          </p>
+          {feedback ? (
+            <p
+              id={feedbackId}
+              className="quota-threshold-feedback"
+              data-tone={feedback.tone}
+              role={feedback.tone === "error" ? "alert" : "status"}
+            >
+              {feedback.text}
+            </p>
+          ) : null}
+        </>
       )}
     </article>
   );
@@ -478,7 +502,11 @@ export function QuotaSection({
   }
 
   const { sources, capabilities } = quota.status;
-  const anyRefreshable = sources.some((source) => source.canRefresh);
+  const anyRefreshable = sources.some((source) => source.canRefresh && source.support === "activePoll");
+  const refreshAllDisabled =
+    !connected ||
+    quota.refreshingScopes.has("*") ||
+    sources.some((source) => source.support === "activePoll" && quota.refreshingScopes.has(source.scopeKey));
   const nowMs = Date.now();
 
   return (
@@ -497,10 +525,10 @@ export function QuotaSection({
               <button
                 type="button"
                 className="quiet-button"
-                disabled={!connected || quota.refreshingScope !== null}
+                disabled={refreshAllDisabled}
                 onClick={() => void quota.refresh()}
               >
-                {quota.refreshingScope === "*" ? "Refreshing…" : "Refresh all"}
+                {quota.refreshingScopes.has("*") ? "Refreshing…" : "Refresh all"}
               </button>
             ) : null}
           </div>
@@ -518,7 +546,7 @@ export function QuotaSection({
                   source={source}
                   statusUpdatedAtMs={quota.status!.updatedAtMs}
                   connected={connected}
-                  refreshing={quota.refreshingScope === source.scopeKey || quota.refreshingScope === "*"}
+                  refreshing={isQuotaSourceRefreshing(source, quota.refreshingScopes)}
                   saving={quota.savingScope === source.scopeKey}
                   highlighted={focusScope === source.scopeKey}
                   nowMs={nowMs}

@@ -80,6 +80,38 @@ export function thresholdTickLine(thresholdPct: number): { x1: number; y1: numbe
   };
 }
 
+/** Tooltip explaining what the explicit on-demand check does for passiveLive Claude Code. */
+export const PASSIVE_CHECK_TOOLTIP =
+  "Runs one short Claude Code request to read current usage windows (may use minimal quota and start a 5-hour window).";
+
+/** Button labels and optional tooltip for a refreshable quota source. */
+export function quotaRefreshButtonCopy(support: QuotaSourceView["support"]): {
+  idleLabel: string;
+  busyLabel: string;
+  title: string | undefined;
+} {
+  if (support === "passiveLive") {
+    return {
+      idleLabel: "Check usage",
+      busyLabel: "Checking…",
+      title: PASSIVE_CHECK_TOOLTIP,
+    };
+  }
+  return {
+    idleLabel: "Refresh",
+    busyLabel: "Refreshing…",
+    title: undefined,
+  };
+}
+
+/** Whether a source is currently busy for the active `refreshingScopes`. */
+export function isQuotaSourceRefreshing(
+  source: Pick<QuotaSourceView, "scopeKey" | "support">,
+  refreshingScopes: ReadonlySet<string>,
+): boolean {
+  return refreshingScopes.has(source.scopeKey) || (source.support === "activePoll" && refreshingScopes.has("*"));
+}
+
 /** Accessible display title combining source label and optional non-secret profile label. */
 export function sourceDisplayTitle(source: Pick<QuotaSourceView, "label" | "profileLabel">): string {
   return source.profileLabel ? `${source.label} (${source.profileLabel})` : source.label;
@@ -249,12 +281,12 @@ function computePopoverPosition(
 
 export function QuotaRail({
   sources,
-  refreshingScope,
+  refreshingScopes,
   onRefresh,
   onConfigure,
 }: {
   sources: readonly QuotaSourceView[];
-  refreshingScope: string | null;
+  refreshingScopes: ReadonlySet<string>;
   onRefresh: (scopeKey: string) => Promise<QuotaMutationResult>;
   onConfigure: (scopeKey: string) => void;
 }) {
@@ -501,8 +533,8 @@ export function QuotaRail({
   const activeTitleId = activePopoverId ? `${activePopoverId}-title` : undefined;
   const activeMeasured = activeSource ? isMeasuredSource(activeSource) : false;
   const activeTone = activeSource ? quotaRingTone(activeSource) : "unknown";
-  const activeRefreshing =
-    activeSource !== null && (refreshingScope === activeSource.scopeKey || refreshingScope === "*");
+  const activeRefreshing = activeSource !== null && isQuotaSourceRefreshing(activeSource, refreshingScopes);
+  const activeRefreshCopy = activeSource !== null ? quotaRefreshButtonCopy(activeSource.support) : null;
   const activeError =
     activeSource !== null && refreshError?.scopeKey === activeSource.scopeKey ? refreshError.message : null;
 
@@ -690,14 +722,15 @@ export function QuotaRail({
             >
               Configure…
             </button>
-            {activeSource.canRefresh ? (
+            {activeSource.canRefresh && activeRefreshCopy ? (
               <button
                 type="button"
                 className="quiet-button quota-refresh-btn"
+                title={activeRefreshCopy.title}
                 disabled={activeRefreshing}
                 onClick={() => void handleRefresh(activeSource.scopeKey)}
               >
-                {activeRefreshing ? "Refreshing…" : "Refresh"}
+                {activeRefreshing ? activeRefreshCopy.busyLabel : activeRefreshCopy.idleLabel}
               </button>
             ) : null}
           </div>

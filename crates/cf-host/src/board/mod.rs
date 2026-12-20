@@ -1731,7 +1731,9 @@ impl BoardRuntime {
             tracing::warn!("Invalid quota thresholds. Rules disabled and stored settings preserved until repaired.");
             Vec::new()
         });
-        let quota = Arc::new(quota::QuotaService::new(&cfg.env, clock.clone(), rules));
+        let cache_path =
+            cfg.ledger_path.parent().filter(|p| !p.as_os_str().is_empty()).map(|p| p.join("claude-quota-cache.json"));
+        let quota = Arc::new(quota::QuotaService::new(&cfg.env, clock.clone(), rules, cache_path));
         let quota_for_board = quota.clone();
         let model_harnesses = harnesses.clone();
         #[cfg_attr(not(feature = "fault-inject"), allow(unused_mut))]

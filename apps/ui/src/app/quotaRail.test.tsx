@@ -25,7 +25,7 @@ import type { MachineProfile, MachinesApi, MachinesState } from "../host/machine
 import { App } from "./App";
 import { AppSettingsDialog } from "./dialogs/AppSettingsDialog";
 import { QuotaSection } from "./dialogs/QuotaSection";
-import { QuotaRail, RING_CIRCUMFERENCE, ringStrokeDashoffset, thresholdTickLine } from "./QuotaRail";
+import { PASSIVE_CHECK_TOOLTIP, QuotaRail, RING_CIRCUMFERENCE, ringStrokeDashoffset, thresholdTickLine } from "./QuotaRail";
 import { TaskDrawer } from "./TaskDrawer";
 import { useQuotaStatus } from "./useQuotaStatus";
 
@@ -229,7 +229,7 @@ describe("QuotaRail indicators, % used math, and non-color cues", () => {
     const page = await mount(
       <QuotaRail
         sources={sources}
-        refreshingScope={null}
+        refreshingScopes={new Set()}
         onRefresh={async () => ({ ok: true })}
         onConfigure={() => undefined}
       />,
@@ -291,7 +291,7 @@ describe("QuotaRail indicators, % used math, and non-color cues", () => {
     const page = await mount(
       <QuotaRail
         sources={[stale]}
-        refreshingScope={null}
+        refreshingScopes={new Set()}
         onRefresh={async () => ({ ok: true })}
         onConfigure={() => undefined}
       />,
@@ -340,7 +340,7 @@ describe("QuotaRail indicators, % used math, and non-color cues", () => {
     const page = await mount(
       <QuotaRail
         sources={[codex, claude]}
-        refreshingScope={null}
+        refreshingScopes={new Set()}
         onRefresh={onRefresh}
         onConfigure={onConfigure}
       />,
@@ -932,7 +932,7 @@ describe("T-2051 review regressions (placeholder scope, monotonic snapshots, key
     const page = await mount(
       <QuotaRail
         sources={[makeSource({ scopeKey: "a", label: "One" }), makeSource({ scopeKey: "b", label: "Two" })]}
-        refreshingScope={null}
+        refreshingScopes={new Set()}
         onRefresh={async () => ({ ok: true })}
         onConfigure={() => undefined}
       />,
@@ -1151,5 +1151,527 @@ describe("T-2051 review regressions (placeholder scope, monotonic snapshots, key
     // A subsequent push also respects dirty: true and does not clobber 80.
     await act(async () => push({ event: "quotaChanged", view: makeStatus([source(88)], 4) }));
     expect(input.value).toBe("80");
+  });
+});
+
+describe("T-2134 passiveLive on-demand Check usage and activePoll Refresh all scoping", () => {
+  function makePassiveClaude(over: Partial<QuotaSourceView> = {}): QuotaSourceView {
+    const source = makeSource({
+      scopeKey: "claude:sub:default",
+      harness: "claude",
+      provider: "claude",
+      label: "Claude Code",
+      billingMode: "subscription",
+      support: "passiveLive",
+      status: "unknown",
+      freshness: "unknown",
+      windows: [],
+      canRefresh: true,
+      threshold: { scopeKey: over.scopeKey ?? "claude:sub:default", enabled: false, thresholdPct: 90 },
+      ...over,
+    });
+    if (over.usedPct === undefined) delete source.usedPct;
+    if (over.observedAtMs === undefined) delete source.observedAtMs;
+    if (over.profileLabel === undefined) delete source.profileLabel;
+    return source;
+  }
+
+  it("QuotaRail renders Check usage with honest tooltip for passiveLive, scopes busy state away from '*', and shows errors", async () => {
+    const claude = makePassiveClaude();
+    const codex = makeSource({ scopeKey: "codex:sub:work", support: "activePoll", canRefresh: true });
+    const onRefresh = vi.fn(async (_scopeKey: string) => ({ ok: false, error: "Claude CLI exited with status 1" }));
+
+    const page = await mount(
+      <QuotaRail
+        sources={[codex, claude]}
+        refreshingScopes={new Set()}
+        onRefresh={onRefresh}
+        onConfigure={() => undefined}
+      />,
+    );
+
+    // Active poll source keeps Refresh with no extra tooltip.
+    const codexBtn = page.querySelector<HTMLButtonElement>('.quota-trigger[data-scope="codex:sub:work"]')!;
+    await act(async () => {
+      codexBtn.dispatchEvent(new MouseEvent("mousedown", { bubbles: true }));
+      codexBtn.click();
+    });
+    const codexRefreshBtn = page.querySelector<HTMLButtonElement>(".quota-refresh-btn")!;
+    expect(codexRefreshBtn.textContent).toBe("Refresh");
+    expect(codexRefreshBtn.getAttribute("title")).toBeNull();
+    expect(codexRefreshBtn.disabled).toBe(false);
+
+    // Passive live source with canRefresh: true renders Check usage + honest tooltip.
+    const claudeBtn = page.querySelector<HTMLButtonElement>('.quota-trigger[data-scope="claude:sub:default"]')!;
+    await act(async () => {
+      claudeBtn.dispatchEvent(new MouseEvent("mousedown", { bubbles: true }));
+      claudeBtn.click();
+    });
+    let claudeRefreshBtn = page.querySelector<HTMLButtonElement>(".quota-refresh-btn")!;
+    expect(claudeRefreshBtn.textContent).toBe("Check usage");
+    expect(claudeRefreshBtn.getAttribute("title")).toBe(PASSIVE_CHECK_TOOLTIP);
+    expect(claudeRefreshBtn.disabled).toBe(false);
+
+    // Clicking Check usage calls onRefresh(scopeKey) and shows error feedback on failure.
+    await act(async () => {
+      claudeRefreshBtn.click();
+    });
+    expect(onRefresh).toHaveBeenCalledWith("claude:sub:default");
+    expect(page.querySelector<HTMLElement>('.quota-popover-error[role="alert"]')?.textContent).toBe(
+      "Claude CLI exited with status 1",
+    );
+
+    // While refreshingScopes has claude.scopeKey, Check usage becomes disabled "Checking…".
+    await act(async () => {
+      root?.render(
+        <QuotaRail
+          sources={[codex, claude]}
+          refreshingScopes={new Set(["claude:sub:default"])}
+          onRefresh={onRefresh}
+          onConfigure={() => undefined}
+        />,
+      );
+    });
+    claudeRefreshBtn = page.querySelector<HTMLButtonElement>(".quota-refresh-btn")!;
+    expect(claudeRefreshBtn.textContent).toBe("Checking…");
+    expect(claudeRefreshBtn.disabled).toBe(true);
+    expect(claudeRefreshBtn.getAttribute("title")).toBe(PASSIVE_CHECK_TOOLTIP);
+
+    // While bulk Refresh all ("*") runs, passiveLive stays idle "Check usage",
+    // whereas activePoll becomes disabled "Refreshing…".
+    await act(async () => {
+      root?.render(
+        <QuotaRail
+          sources={[codex, claude]}
+          refreshingScopes={new Set(["*"])}
+          onRefresh={onRefresh}
+          onConfigure={() => undefined}
+        />,
+      );
+    });
+    claudeRefreshBtn = page.querySelector<HTMLButtonElement>(".quota-refresh-btn")!;
+    expect(claudeRefreshBtn.textContent).toBe("Check usage");
+    expect(claudeRefreshBtn.disabled).toBe(false);
+
+    await act(async () => {
+      codexBtn.dispatchEvent(new MouseEvent("mousedown", { bubbles: true }));
+      codexBtn.click();
+    });
+    const codexBusyBtn = page.querySelector<HTMLButtonElement>(".quota-refresh-btn")!;
+    expect(codexBusyBtn.textContent).toBe("Refreshing…");
+    expect(codexBusyBtn.disabled).toBe(true);
+  });
+
+  it("QuotaSection hides Refresh all when only passiveLive sources exist, shows Checking… in flight, and formats Check failed errors", async () => {
+    const claudeDefault = makePassiveClaude({ scopeKey: "claude:sub:default", canRefresh: true });
+    const claudeCustom = makePassiveClaude({
+      scopeKey: "claude:sub:custom",
+      profileLabel: "Custom",
+      canRefresh: false,
+    });
+    let resolveCheck!: (res: HostResponse) => void;
+    const requests: HostRequest[] = [];
+    const bridge: Bridge = {
+      onEvent: () => () => undefined,
+      request: (req): Promise<HostResponse> => {
+        requests.push(req);
+        if (req.op === "quotaStatusGet") {
+          return Promise.resolve({ kind: "quotaStatus", view: makeStatus([claudeDefault, claudeCustom]) });
+        }
+        if (req.op === "quotaRefresh") {
+          return new Promise<HostResponse>((done) => {
+            resolveCheck = done;
+          });
+        }
+        return Promise.resolve({ kind: "ok" });
+      },
+    };
+
+    const page = await mount(<QuotaSection bridge={bridge} supported connected hostLabel="Local" />);
+    await settle();
+
+    // No activePoll sources -> header must NOT render a "Refresh all" button.
+    const headButtons = [...page.querySelectorAll<HTMLButtonElement>(".quota-section-head button")];
+    expect(headButtons).toHaveLength(0);
+
+    // Custom passiveLive card with canRefresh: false hides the button.
+    const customCard = page.querySelector<HTMLElement>('.quota-source-card[data-scope="claude:sub:custom"]')!;
+    expect(customCard.querySelector(".quota-source-meta button")).toBeNull();
+
+    // Default passiveLive card renders "Check usage" with the honest tooltip.
+    const defaultCard = page.querySelector<HTMLElement>('.quota-source-card[data-scope="claude:sub:default"]')!;
+    const checkBtn = defaultCard.querySelector<HTMLButtonElement>(".quota-source-meta button")!;
+    expect(checkBtn.textContent).toBe("Check usage");
+    expect(checkBtn.getAttribute("title")).toBe(PASSIVE_CHECK_TOOLTIP);
+    expect(checkBtn.disabled).toBe(false);
+
+    // Clicking Check usage sends scoped quotaRefresh and transitions to disabled "Checking…".
+    await act(async () => {
+      checkBtn.click();
+    });
+    expect(requests.filter((r) => r.op === "quotaRefresh")).toEqual([
+      { op: "quotaRefresh", scope_key: "claude:sub:default" },
+    ]);
+    expect(checkBtn.textContent).toBe("Checking…");
+    expect(checkBtn.disabled).toBe(true);
+
+    // On failure, renders "Check failed: ..." with role="alert" and restores idle label.
+    await act(async () => {
+      resolveCheck({ kind: "error", code: "quota_error", message: "timed out waiting for status line" });
+    });
+    await settle();
+    expect(checkBtn.textContent).toBe("Check usage");
+    expect(checkBtn.disabled).toBe(false);
+    expect(defaultCard.querySelector<HTMLElement>('.quota-threshold-feedback[role="alert"]')?.textContent).toBe(
+      "Check failed: timed out waiting for status line",
+    );
+  });
+
+  it("QuotaSection keeps passiveLive Check usage non-busy while Refresh all runs on activePoll sources and keeps Refresh failed prefix for activePoll", async () => {
+    const codex = makeSource({ scopeKey: "codex:sub:work", support: "activePoll", canRefresh: true });
+    const claude = makePassiveClaude({ scopeKey: "claude:sub:default", canRefresh: true });
+    let resolveBulk!: (res: HostResponse) => void;
+    let resolveCodex!: (res: HostResponse) => void;
+    const bridge: Bridge = {
+      onEvent: () => () => undefined,
+      request: (req): Promise<HostResponse> => {
+        if (req.op === "quotaStatusGet") {
+          return Promise.resolve({ kind: "quotaStatus", view: makeStatus([codex, claude]) });
+        }
+        if (req.op === "quotaRefresh") {
+          return new Promise<HostResponse>((done) => {
+            if (req.scope_key === undefined) resolveBulk = done;
+            else resolveCodex = done;
+          });
+        }
+        return Promise.resolve({ kind: "ok" });
+      },
+    };
+
+    const page = await mount(<QuotaSection bridge={bridge} supported connected hostLabel="Local" />);
+    await settle();
+
+    const refreshAllBtn = page.querySelector<HTMLButtonElement>(".quota-section-head button")!;
+    const codexCard = page.querySelector<HTMLElement>('.quota-source-card[data-scope="codex:sub:work"]')!;
+    const claudeCard = page.querySelector<HTMLElement>('.quota-source-card[data-scope="claude:sub:default"]')!;
+    const codexBtn = codexCard.querySelector<HTMLButtonElement>(".quota-source-meta button")!;
+    const claudeBtn = claudeCard.querySelector<HTMLButtonElement>(".quota-source-meta button")!;
+
+    expect(refreshAllBtn.textContent).toBe("Refresh all");
+    expect(codexBtn.textContent).toBe("Refresh");
+    expect(codexBtn.getAttribute("title")).toBeNull();
+    expect(claudeBtn.textContent).toBe("Check usage");
+    expect(claudeBtn.getAttribute("title")).toBe(PASSIVE_CHECK_TOOLTIP);
+
+    // Start Refresh all ("*" in refreshingScopes).
+    await act(async () => {
+      refreshAllBtn.click();
+    });
+    expect(refreshAllBtn.textContent).toBe("Refreshing…");
+    expect(refreshAllBtn.disabled).toBe(true);
+    expect(codexBtn.textContent).toBe("Refreshing…");
+    expect(codexBtn.disabled).toBe(true);
+    // Passive Claude card stays idle and non-busy.
+    expect(claudeBtn.textContent).toBe("Check usage");
+    expect(claudeBtn.disabled).toBe(false);
+
+    // Finish Refresh all.
+    await act(async () => {
+      resolveBulk({ kind: "quotaStatus", view: makeStatus([codex, claude], NOW + 10) });
+    });
+    await settle();
+    expect(refreshAllBtn.textContent).toBe("Refresh all");
+    expect(codexBtn.textContent).toBe("Refresh");
+    expect(codexBtn.disabled).toBe(false);
+
+    // Active poll error still formats as "Refresh failed: ...".
+    await act(async () => {
+      codexBtn.click();
+    });
+    await act(async () => {
+      resolveCodex({ kind: "error", code: "quota_error", message: "app-server unreachable" });
+    });
+    await settle();
+    expect(codexCard.querySelector<HTMLElement>('.quota-threshold-feedback[role="alert"]')?.textContent).toBe(
+      "Refresh failed: app-server unreachable",
+    );
+  });
+
+  it("T-2143 tracks simultaneous Refresh all + Claude Check usage independently and deduplicates same-key refreshes", async () => {
+    const codex = makeSource({ scopeKey: "codex:sub:work", support: "activePoll", canRefresh: true });
+    const claude = makePassiveClaude({ scopeKey: "claude:sub:default", canRefresh: true });
+
+    const refreshRequests: HostRequest[] = [];
+    let resolveBulk!: (res: HostResponse) => void;
+    let resolveClaude!: (res: HostResponse) => void;
+    let resolveCodex!: (res: HostResponse) => void;
+
+    const bridge: Bridge = {
+      onEvent: () => () => undefined,
+      request: (req): Promise<HostResponse> => {
+        if (req.op === "quotaStatusGet") {
+          return Promise.resolve({ kind: "quotaStatus", view: makeStatus([codex, claude]) });
+        }
+        if (req.op === "quotaRefresh") {
+          refreshRequests.push(req);
+          return new Promise<HostResponse>((done) => {
+            if (req.scope_key === undefined) resolveBulk = done;
+            else if (req.scope_key === "claude:sub:default") resolveClaude = done;
+            else resolveCodex = done;
+          });
+        }
+        return Promise.resolve({ kind: "ok" });
+      },
+    };
+
+    let exposedRefresh!: (scopeKey?: string) => Promise<{ ok: boolean; view?: QuotaStatusView; error?: string }>;
+    function Harness() {
+      const quota = useQuotaStatus({ bridge, supported: true, since: 1, scope: "local:1" });
+      exposedRefresh = quota.refresh;
+      return <QuotaSection bridge={bridge} supported connected hostLabel="Local" quota={quota} />;
+    }
+
+    const page = await mount(<Harness />);
+    await settle();
+
+    const refreshAllBtn = page.querySelector<HTMLButtonElement>(".quota-section-head button")!;
+    const codexBtn = page.querySelector<HTMLButtonElement>('.quota-source-card[data-scope="codex:sub:work"] .quota-source-meta button')!;
+    const claudeBtn = page.querySelector<HTMLButtonElement>('.quota-source-card[data-scope="claude:sub:default"] .quota-source-meta button')!;
+
+    // 1. Click Refresh all -> bulk & Codex become disabled "Refreshing…", Claude stays enabled "Check usage".
+    await act(async () => {
+      refreshAllBtn.click();
+    });
+    expect(refreshRequests).toEqual([{ op: "quotaRefresh" }]);
+    expect(refreshAllBtn.textContent).toBe("Refreshing…");
+    expect(refreshAllBtn.disabled).toBe(true);
+    expect(codexBtn.textContent).toBe("Refreshing…");
+    expect(codexBtn.disabled).toBe(true);
+    expect(claudeBtn.textContent).toBe("Check usage");
+    expect(claudeBtn.disabled).toBe(false);
+
+    // 2. Click Claude Check usage while bulk Refresh all is still in flight -> sends 1 Claude RPC;
+    //    both "*" and "claude:sub:default" are busy simultaneously.
+    await act(async () => {
+      claudeBtn.click();
+    });
+    expect(refreshRequests).toEqual([
+      { op: "quotaRefresh" },
+      { op: "quotaRefresh", scope_key: "claude:sub:default" },
+    ]);
+    expect(claudeBtn.textContent).toBe("Checking…");
+    expect(claudeBtn.disabled).toBe(true);
+    expect(refreshAllBtn.textContent).toBe("Refreshing…");
+    expect(refreshAllBtn.disabled).toBe(true);
+    expect(codexBtn.textContent).toBe("Refreshing…");
+    expect(codexBtn.disabled).toBe(true);
+
+    // Triggering Claude again (and Refresh all again) while in flight deduplicates -> zero duplicate RPCs.
+    let dupClaudePromise!: Promise<{ ok: boolean; view?: QuotaStatusView; error?: string }>;
+    let dupBulkPromise!: Promise<{ ok: boolean; view?: QuotaStatusView; error?: string }>;
+    await act(async () => {
+      dupClaudePromise = exposedRefresh("claude:sub:default");
+      dupBulkPromise = exposedRefresh();
+    });
+    expect(refreshRequests).toHaveLength(2);
+
+    // 3. Resolve Claude first -> ONLY Claude returns to idle "Check usage";
+    //    Refresh all and Codex STAY disabled "Refreshing…" until the bulk RPC resolves!
+    const claudeView = makeStatus([codex, { ...claude, status: "measured", freshness: "fresh", usedPct: 37 }], NOW + 5);
+    await act(async () => {
+      resolveClaude({ kind: "quotaStatus", view: claudeView });
+    });
+    await settle();
+    expect(await dupClaudePromise).toEqual({ ok: true, view: claudeView });
+    expect(claudeBtn.textContent).toBe("Check usage");
+    expect(claudeBtn.disabled).toBe(false);
+    expect(refreshAllBtn.textContent).toBe("Refreshing…");
+    expect(refreshAllBtn.disabled).toBe(true);
+    expect(codexBtn.textContent).toBe("Refreshing…");
+    expect(codexBtn.disabled).toBe(true);
+
+    // 4. Resolve bulk RPC -> Refresh all and Codex return to idle.
+    const bulkView = makeStatus([{ ...codex, usedPct: 50 }, { ...claude, status: "measured", freshness: "fresh", usedPct: 37 }], NOW + 10);
+    await act(async () => {
+      resolveBulk({ kind: "quotaStatus", view: bulkView });
+    });
+    await settle();
+    expect(await dupBulkPromise).toEqual({ ok: true, view: bulkView });
+    expect(refreshAllBtn.textContent).toBe("Refresh all");
+    expect(refreshAllBtn.disabled).toBe(false);
+    expect(codexBtn.textContent).toBe("Refresh");
+    expect(codexBtn.disabled).toBe(false);
+
+    // 5. Independent activePoll refresh disables Refresh all without disabling Claude;
+    //    independent Claude Check usage does not disable Refresh all.
+    await act(async () => {
+      codexBtn.click();
+    });
+    expect(codexBtn.textContent).toBe("Refreshing…");
+    expect(codexBtn.disabled).toBe(true);
+    expect(refreshAllBtn.textContent).toBe("Refresh all");
+    expect(refreshAllBtn.disabled).toBe(true);
+    expect(claudeBtn.textContent).toBe("Check usage");
+    expect(claudeBtn.disabled).toBe(false);
+
+    await act(async () => {
+      resolveCodex({ kind: "quotaStatus", view: bulkView });
+    });
+    await settle();
+    expect(refreshAllBtn.disabled).toBe(false);
+    expect(codexBtn.disabled).toBe(false);
+
+    await act(async () => {
+      claudeBtn.click();
+    });
+    expect(claudeBtn.textContent).toBe("Checking…");
+    expect(claudeBtn.disabled).toBe(true);
+    expect(refreshAllBtn.disabled).toBe(false);
+    expect(codexBtn.disabled).toBe(false);
+
+    await act(async () => {
+      resolveClaude({ kind: "quotaStatus", view: bulkView });
+    });
+    await settle();
+    expect(claudeBtn.textContent).toBe("Check usage");
+    expect(claudeBtn.disabled).toBe(false);
+  });
+
+  it("T-2143 deduplicates concurrent same-key useQuotaStatus.refresh calls into a single RPC and resolves identically", async () => {
+    const codex = makeSource({ scopeKey: "codex:sub:work", support: "activePoll", canRefresh: true });
+    const refreshCalls: HostRequest[] = [];
+    let resolveRpc!: (res: HostResponse) => void;
+    const bridge: Bridge = {
+      onEvent: () => () => undefined,
+      request: (req): Promise<HostResponse> => {
+        if (req.op === "quotaStatusGet") {
+          return Promise.resolve({ kind: "quotaStatus", view: makeStatus([codex], NOW) });
+        }
+        if (req.op === "quotaRefresh") {
+          refreshCalls.push(req);
+          return new Promise<HostResponse>((done) => {
+            resolveRpc = done;
+          });
+        }
+        return Promise.resolve({ kind: "ok" });
+      },
+    };
+
+    let quotaState!: ReturnType<typeof useQuotaStatus>;
+    function Probe() {
+      quotaState = useQuotaStatus({ bridge, supported: true, since: 1, scope: "local:1" });
+      return <span data-testid="scopes">{[...quotaState.refreshingScopes].join(",")}</span>;
+    }
+
+    const page = await mount(<Probe />);
+    await settle();
+
+    let p1!: ReturnType<typeof quotaState.refresh>;
+    let p2!: ReturnType<typeof quotaState.refresh>;
+    await act(async () => {
+      p1 = quotaState.refresh("codex:sub:work");
+      p2 = quotaState.refresh("codex:sub:work");
+    });
+
+    expect(p1).toBe(p2);
+    expect(refreshCalls).toEqual([{ op: "quotaRefresh", scope_key: "codex:sub:work" }]);
+    expect(page.querySelector('[data-testid="scopes"]')?.textContent).toBe("codex:sub:work");
+
+    const updatedView = makeStatus([{ ...codex, usedPct: 71 }], NOW + 20);
+    await act(async () => {
+      resolveRpc({ kind: "quotaStatus", view: updatedView });
+    });
+    await settle();
+
+    const [r1, r2] = await Promise.all([p1, p2]);
+    expect(r1).toEqual({ ok: true, view: updatedView });
+    expect(r2).toEqual({ ok: true, view: updatedView });
+    expect(page.querySelector('[data-testid="scopes"]')?.textContent).toBe("");
+
+    // After settlement, a new refresh for the same key issues a fresh RPC.
+    let p3!: ReturnType<typeof quotaState.refresh>;
+    await act(async () => {
+      p3 = quotaState.refresh("codex:sub:work");
+    });
+    expect(refreshCalls).toHaveLength(2);
+    await act(async () => {
+      resolveRpc({ kind: "quotaStatus", view: updatedView });
+    });
+    await settle();
+    expect(await p3).toEqual({ ok: true, view: updatedView });
+    expect(page.querySelector('[data-testid="scopes"]')?.textContent).toBe("");
+  });
+
+  it("T-2144 rejects stale refresh responses after support off/on or A->B->A scope toggle without clobbering newer state", async () => {
+    const codex = makeSource({ scopeKey: "codex:sub:work", support: "activePoll", canRefresh: true, usedPct: 10 });
+    const resolvers: Array<(res: HostResponse) => void> = [];
+    const bridge: Bridge = {
+      onEvent: () => () => undefined,
+      request: (req): Promise<HostResponse> => {
+        if (req.op === "quotaStatusGet") {
+          return Promise.resolve({ kind: "quotaStatus", view: makeStatus([codex], NOW) });
+        }
+        if (req.op === "quotaRefresh") {
+          return new Promise<HostResponse>((done) => {
+            resolvers.push(done);
+          });
+        }
+        return Promise.resolve({ kind: "ok" });
+      },
+    };
+
+    let quotaState!: ReturnType<typeof useQuotaStatus>;
+    function Probe({ supported, scope }: { supported: boolean; scope: string }) {
+      quotaState = useQuotaStatus({ bridge, supported, since: 1, scope });
+      return (
+        <div>
+          <span data-testid="pct">{quotaState.status?.sources[0]?.usedPct ?? ""}</span>
+          <span data-testid="scopes">{[...quotaState.refreshingScopes].join(",")}</span>
+        </div>
+      );
+    }
+
+    const page = await mount(<Probe supported scope="A" />);
+    await settle();
+    expect(page.querySelector('[data-testid="pct"]')?.textContent).toBe("10");
+
+    let oldRefresh!: ReturnType<typeof quotaState.refresh>;
+    await act(async () => {
+      oldRefresh = quotaState.refresh("codex:sub:work");
+    });
+
+    // Toggle A -> B -> A while the first refresh is still in flight, then start a fresh refresh on A.
+    await act(async () => {
+      root?.render(<Probe supported scope="B" />);
+    });
+    await act(async () => {
+      root?.render(<Probe supported scope="A" />);
+    });
+    await settle();
+
+    let newRefresh!: ReturnType<typeof quotaState.refresh>;
+    await act(async () => {
+      newRefresh = quotaState.refresh("codex:sub:work");
+    });
+    expect(resolvers).toHaveLength(2);
+
+    // Resolving the stale first refresh must NOT apply 98% or clear the active second refresh!
+    await act(async () => {
+      resolvers[0]!({ kind: "quotaStatus", view: makeStatus([{ ...codex, usedPct: 98 }], NOW + 50) });
+    });
+    await settle();
+    expect(await oldRefresh).toEqual({ ok: false, error: "Host changed while refreshing." });
+    expect(page.querySelector('[data-testid="pct"]')?.textContent).toBe("10");
+    expect(page.querySelector('[data-testid="scopes"]')?.textContent).toBe("codex:sub:work");
+
+    // Resolving the active second refresh applies cleanly.
+    const nextView = makeStatus([{ ...codex, usedPct: 22 }], NOW + 60);
+    await act(async () => {
+      resolvers[1]!({ kind: "quotaStatus", view: nextView });
+    });
+    await settle();
+    expect(await newRefresh).toEqual({ ok: true, view: nextView });
+    expect(page.querySelector('[data-testid="pct"]')?.textContent).toBe("22");
+    expect(page.querySelector('[data-testid="scopes"]')?.textContent).toBe("");
   });
 });

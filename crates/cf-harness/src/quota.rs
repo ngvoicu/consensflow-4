@@ -95,10 +95,11 @@ pub const CAPABILITY_MATRIX: &[QuotaCapabilitySpec] = &[
     QuotaCapabilitySpec {
         harness: "claude",
         support: QuotaSupport::PassiveLive,
-        source: "Claude Code statusLine rate_limits (StopFailure reports refusals only)",
+        source: "Claude Code statusLine rate_limits and explicit on-demand Check usage (rate_limit_event)",
         account_modes: "Subscription windows only. API keys and gateway spend limits are unknown.",
         windows: "5 hours and 7 days, independently optional",
-        freshness: "Live status line after API response. Unknown before first sample, after reset or expiry.",
+        freshness:
+            "Live after Claude turns or on demand. Never polled automatically. Stale after 15 minutes until reset.",
     },
     unsupported("pi"),
     unsupported("devin"),
