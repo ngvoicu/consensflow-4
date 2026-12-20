@@ -2,6 +2,7 @@ import { useEffect, useRef } from "react";
 import type { MemberView } from "../bindings/MemberView";
 import type { Bridge } from "../host/bridge";
 import { FoldButton } from "./parts";
+import type { RecoveryContext } from "./RecoveryActions";
 import { TerminalCard } from "./TerminalCard";
 
 /**
@@ -29,6 +30,7 @@ export function ChiefColumn({
   onFocusColumn,
   onLit,
   onChanged,
+  recovery,
 }: {
   bridge: Bridge;
   project: string;
@@ -51,6 +53,7 @@ export function ChiefColumn({
   onFocusColumn: () => void;
   onLit: () => void;
   onChanged: () => void;
+  recovery?: RecoveryContext | undefined;
 }) {
   const bodyRef = useRef<HTMLDivElement>(null);
 
@@ -100,6 +103,7 @@ export function ChiefColumn({
               onLit();
             }}
             onChanged={onChanged}
+            recovery={recovery}
           />
         ) : null}
       </div>

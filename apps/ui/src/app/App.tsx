@@ -60,6 +60,7 @@ import { PROJECT_ACTS, type ProjectAct, useProjectActs } from "./projectActs";
 import { nextProjectAfterArchive, type ProjectGroups, projectGroup, projectSaid, projectsInFolder, projectsNamed, projectToShow, takesTasks } from "./projectForms";
 import { type Back, type ProjectAction, ProjectMenu } from "./ProjectMenu";
 import { ProjectsSidebar } from "./ProjectsSidebar";
+import type { RecoveryContext } from "./RecoveryActions";
 import { TaskDrawer } from "./TaskDrawer";
 import { cardAsked, cardsOf } from "./TerminalCard";
 import { TerminalsColumn } from "./TerminalsColumn";
@@ -963,6 +964,18 @@ export function App({
           .filter((one): one is TaskView => one !== undefined)
       : [];
 
+  const recovery: RecoveryContext | undefined = board
+    ? {
+        board,
+        actions: {
+          onChanged: refresh,
+          onSaid: setSaid,
+          onOpenTask: (one) => setOpenTask(one.id),
+          onTeamSettings: (editMember) => setDialog({ kind: "settings", slug: board.project.slug, fromMenu: false, editMember }),
+        },
+      }
+    : undefined;
+
   return (
     <div className="shell" data-projects={folds.projects ? "hidden" : "shown"}>
       <header className="command-bar">
@@ -1193,6 +1206,7 @@ export function App({
                   onFocusColumn={() => setFocusedColumn("counsel")}
                   onLit={setLit}
                   onChanged={refresh}
+                  recovery={recovery}
                 />
               ) : col.id === "chief" && board ? (
                 <ChiefColumn
@@ -1216,6 +1230,7 @@ export function App({
                   onFocusColumn={() => setFocusedColumn("chief")}
                   onLit={() => chief && setLit(chief.name)}
                   onChanged={refresh}
+                  recovery={recovery}
                 />
               ) : col.id === "board" ? (
                 <section
@@ -1236,7 +1251,7 @@ export function App({
                 >
                   <div className="panel-head col-head">
                     <h2 className="col-title">Board</h2>
-                    {blockedCount > 0 ? (
+                    {!boardCol?.collapsed && blockedCount > 0 ? (
                       <button type="button" className="quiet-button blocked-filter" aria-pressed={blockedOnly}
                         onClick={() => setBlockedFilter(blockedOnly ? null : filterScope)}>
                         Blocked {blockedCount}
@@ -1318,6 +1333,7 @@ export function App({
             onLit={setLit}
             onHide={hideTerminal}
             onChanged={refresh}
+            recovery={recovery}
           />
         ) : null}
 

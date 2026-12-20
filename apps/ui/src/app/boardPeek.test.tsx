@@ -40,16 +40,16 @@ const view: BoardView = {
   ],
 };
 const connected: LinkState = { kind: "connected", hostVersion: "test", since: 1 };
-const link: Link = {
+const linkOf = (shown: BoardView): Link => ({
   state: () => connected,
   onState: () => () => undefined,
   onEvent: () => () => undefined,
   async request(req) {
-    if (req.op === "board" && req.call.call === "projectList") return { kind: "board", reply: { reply: "projects", projects: [view.project] } };
-    if (req.op === "board" && req.call.call === "show") return { kind: "board", reply: { reply: "board", board: view } };
+    if (req.op === "board" && req.call.call === "projectList") return { kind: "board", reply: { reply: "projects", projects: [shown.project] } };
+    if (req.op === "board" && req.call.call === "show") return { kind: "board", reply: { reply: "board", board: shown } };
     return { kind: "ok" };
   },
-};
+});
 
 const kept = (column: string) => localStorage.getItem(`cf4.layout.col.${column}`);
 const find = <T extends HTMLElement = HTMLElement>(selector: string) => document.querySelector<T>(selector)!;
@@ -85,10 +85,10 @@ function escape() {
 
 let root: Root;
 /** The app on one project, with these columns folded as this browser kept them. */
-async function app(folded: string[] = ["board"]) {
+async function app(folded: string[] = ["board"], shown: BoardView = view) {
   for (const column of folded) localStorage.setItem(`cf4.layout.col.${column}`, "hidden");
   root = createRoot(document.body.appendChild(document.createElement("div")));
-  await act(async () => root.render(<App link={link} />));
+  await act(async () => root.render(<App link={linkOf(shown)} />));
   await act(async () => {});
   // Only the wait on the rail is run by hand: the app's other clocks are left alone.
   vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
@@ -338,6 +338,48 @@ describe("the folded Board's rail", () => {
     act(() => arrow().click());
     stay(DWELL * 5);
     expect(peek()).toBeUndefined();
+  });
+
+  it("hides the blocked filter from the collapsed rail head and still expands and pins the Board when members are blocked", async () => {
+    const blockedBoard: BoardView = {
+      ...view,
+      members: [
+        member("chief", "chief"),
+        {
+          ...member("w1", "worker"),
+          availability: { state: "blocked", kind: "usage", key: { incident: 2, version: 1 }, sinceMs: 1, actions: ["tryAgain"] },
+        },
+      ],
+    };
+    await app(["board"], blockedBoard);
+    expect(col().dataset.collapsed).toBe("true");
+    expect(col().querySelector(".col-head .blocked-filter")).toBeNull();
+    expect(arrow().getAttribute("aria-label")).toBe("Show Board");
+    expect(rail().textContent?.replace(/\s+/g, " ").trim()).toContain("Board · Blocked 1");
+
+    // Hover-peek while blocked, then click the rail label to pin open.
+    hover();
+    expect(peek()).toBe("left");
+    expect(col().querySelector(".col-head .blocked-filter")).toBeNull();
+    act(() => rail().click());
+    expect(peek()).toBeUndefined();
+    expect(col().dataset.collapsed).toBeUndefined();
+    expect(kept("board")).toBe("shown");
+    expect(col().querySelector(".col-head .blocked-filter")?.textContent?.trim()).toBe("Blocked 1");
+
+    // Fold again, hover-peek, and pin open from the Show Board fold button.
+    act(() => arrow().click());
+    expect(col().dataset.collapsed).toBe("true");
+    expect(col().querySelector(".col-head .blocked-filter")).toBeNull();
+    move(arrow(), elsewhere());
+    hover();
+    expect(peek()).toBe("left");
+    move(rail(), arrow());
+    act(() => arrow().click());
+    expect(peek()).toBeUndefined();
+    expect(col().dataset.collapsed).toBeUndefined();
+    expect(kept("board")).toBe("shown");
+    expect(col().querySelector(".col-head .blocked-filter")?.textContent?.trim()).toBe("Blocked 1");
   });
 
   it("gives way to the drawer of a task opened from it, and stays folded", async () => {

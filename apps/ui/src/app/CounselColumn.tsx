@@ -3,6 +3,7 @@ import type { MemberView } from "../bindings/MemberView";
 import type { Bridge } from "../host/bridge";
 import { COUNSEL_DIVIDER, counselResizePair, dragCounselSplit, keep, keepCounselSplits, kept, keptCounselSplits } from "./layout";
 import { FoldButton } from "./parts";
+import type { RecoveryContext } from "./RecoveryActions";
 import { TerminalCard } from "./TerminalCard";
 
 const foldedKey = (project: string) => `counsel.folded.${project}`;
@@ -53,6 +54,7 @@ export function CounselColumn({
   onFocusColumn,
   onLit,
   onChanged,
+  recovery,
 }: {
   bridge: Bridge;
   project: string;
@@ -72,6 +74,7 @@ export function CounselColumn({
   onFocusColumn: () => void;
   onLit: (key: string) => void;
   onChanged: () => void;
+  recovery?: RecoveryContext | undefined;
 }) {
   const stackRef = useRef<HTMLDivElement>(null);
   const [splits, setSplits] = useState<number[]>(() => keptCounselSplits(project, counsels.length));
@@ -229,6 +232,7 @@ export function CounselColumn({
                   onLit(counsel.name);
                 }}
                 onChanged={onChanged}
+                recovery={recovery}
               />
               {idx === counsels.length - 1 ? null : pair ? (
                 <div

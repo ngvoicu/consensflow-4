@@ -232,6 +232,25 @@ describe("the arrow on a panel's fold (BUC-A3)", () => {
     expect(sheet).toContain('.workspace-col[data-collapsed="true"] .col-head .fold-icon svg { transform: rotate(180deg); }');
   });
 
+  it("keeps collapsed workspace rails constrained to one track, hides non-fold header controls, and stretches the rail button full height", () => {
+    const compact = sheet.replace(/\s+/g, " ");
+    const boardSheet = readFileSync(resolve(dirname(fileURLToPath(import.meta.url)), "../styles/board.css"), "utf8").replace(/\s+/g, " ");
+    expect(compact).toMatch(/\.workspace-col \{[^}]*grid-template-columns: minmax\(0, 1fr\);/);
+    expect(compact).toMatch(/\.workspace-col\[data-collapsed="true"\] \.col-head > :not\(\.fold-icon\)[^{]*\{ display: none; \}/);
+    expect(compact).toMatch(
+      /\.workspace-col\[data-collapsed="true"\] \.col-rail-label \{[^}]*width: 100%;[^}]*height: 100%;[^}]*text-align: end;/,
+    );
+    expect(compact).toMatch(
+      /\.workspace-col\[data-collapsed="true"\] \.col-rail-label \{[^}]*justify-content: flex-end;/,
+    );
+    expect(compact).toMatch(
+      /@media \(max-width: 760px\) \{[^}]*\.workspace-col\[data-collapsed="true"\] \.col-rail-label \{[^}]*writing-mode: horizontal-tb;[^}]*transform: none;[^}]*justify-content: center;[^}]*align-items: flex-start;/,
+    );
+    expect(boardSheet).toMatch(
+      /@media \(max-width: 760px\) \{[^}]*\.board-col \.col-rail-label:has\(\.board-rail-report\) \{[^}]*writing-mode: horizontal-tb;[^}]*transform: none;[^}]*justify-content: center;[^}]*align-items: flex-start;/,
+    );
+  });
+
   it("points Projects and the Chief left and the Board right at the window's edges, open and folded", async () => {
     const page = await app(team());
     expect(arrows(page)).toEqual({ Projects: "left", Chief: "left", Board: "right" });

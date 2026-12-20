@@ -244,7 +244,7 @@ fn the_persons_switch_keeps_a_block_ends_a_rest_and_gives_what_waited() {
 /// way, once, and never beside unread work: neither a block alone nor no block wakes it.
 #[test]
 fn a_retried_seat_is_woken_only_by_its_blocks_attempt() {
-    let (board, project, lead) = tiered(&[]);
+    let (board, project, _) = tiered(&[]);
     let ledger = board.ledger();
     let chief = ledger.chief(project.id).unwrap().unwrap();
     board.inbox(&Caller::Member(chief.clone()), &project).unwrap();
@@ -263,7 +263,30 @@ fn a_retried_seat_is_woken_only_by_its_blocks_attempt() {
     assert_eq!(woken.len(), 1);
     assert_eq!(woken[0].kind, MessageKind::Nudge);
     assert!(!board.wake_retried_seat(&chief).unwrap(), "not beside unread work");
-    let _ = lead;
+}
+
+#[test]
+fn a_retried_lead_gets_one_nudge_for_an_open_feature_unless_paused() {
+    for state in [TaskState::Queued, TaskState::Waiting, TaskState::Working] {
+        let (board, project, lead) = tiered(&[]);
+        let member = member_of(&lead);
+        let ledger = board.ledger();
+        let task = board.held_task(member).unwrap().unwrap().id;
+        ledger.task_set_state(task, state, 1_000).unwrap();
+        let block = blocked(&board, &run_of(&board, member.id, task, "lead"));
+        ledger.member_retry_claim(block.key(), cf_ledger::RetryTrigger::Manual, 2_000).unwrap();
+        let spec = pause_task(ledger, project.id, task);
+        assert!(!board.wake_retried_seat(member).unwrap());
+        assert!(ledger.unread_for_member(member.id).unwrap().is_empty());
+
+        ledger.spec_set_status(project.id, spec, cf_proto::NativeSpecStatus::Active, 3_000).unwrap();
+        assert!(board.wake_retried_seat(member).unwrap(), "{state:?}");
+        assert!(!board.wake_retried_seat(member).unwrap());
+        let messages = board.inbox(&lead, &project).unwrap();
+        assert_eq!(messages.len(), 1);
+        assert_eq!((messages[0].kind, messages[0].task_id), (MessageKind::Nudge, Some(task)));
+        assert_eq!(ledger.task(task).unwrap().unwrap().state, state);
+    }
 }
 
 /// `QM-14`, `TEAM-7`: a blocked worker's held task, moved by its owner to a free worker once the
@@ -496,20 +519,10 @@ fn a_task_given_back_from_the_line_to_the_member_it_was_moved_from_is_told_it_is
     assert_eq!(ledger.refusal_provenance_of_task(task.id).unwrap().len(), 2, "one provenance for each move");
 }
 
-/// A paused spec holds a moved task in its new member's line: it is given only once the spec is
-/// resumed, never by the move itself.
-#[test]
-fn a_held_task_of_a_paused_spec_is_moved_into_its_new_members_line_and_not_given() {
-    let (board, project, lead) =
-        tiered(&[("w1", MemberRole::Worker, Tier::Standard, "pi"), ("w2", MemberRole::Worker, Tier::Complex, "pi")]);
-    let ledger = board.ledger();
-    let id = |name: &str| ledger.member_by_name(project.id, name).unwrap().unwrap().id;
-    let (w1, w2) = (id("w1"), id("w2"));
-    let task = board.task_new_given(&lead, &project, "Build", "", "w1").unwrap();
-    board.inbox(&board.caller(Some("p-w1")).unwrap(), &project).unwrap();
+fn pause_task(ledger: &Ledger, project_id: i64, task: i64) -> i64 {
     let spec = ledger
         .spec_create(&cf_ledger::NewProjectSpec {
-            project_id: project.id,
+            project_id,
             slug: "s",
             title: "S",
             status: cf_proto::NativeSpecStatus::Active,
@@ -521,8 +534,23 @@ fn a_held_task_of_a_paused_spec_is_moved_into_its_new_members_line_and_not_given
             now_ms: 1_000,
         })
         .unwrap();
-    ledger.spec_link_task(project.id, spec.id, task.id).unwrap();
-    ledger.spec_set_status(project.id, spec.id, cf_proto::NativeSpecStatus::Paused, 1_000).unwrap();
+    ledger.spec_link_task(project_id, spec.id, task).unwrap();
+    ledger.spec_set_status(project_id, spec.id, cf_proto::NativeSpecStatus::Paused, 1_000).unwrap();
+    spec.id
+}
+
+/// A paused spec holds a moved task in its new member's line: it is given only once the spec is
+/// resumed, never by the move itself.
+#[test]
+fn a_held_task_of_a_paused_spec_is_moved_into_its_new_members_line_and_not_given() {
+    let (board, project, lead) =
+        tiered(&[("w1", MemberRole::Worker, Tier::Standard, "pi"), ("w2", MemberRole::Worker, Tier::Complex, "pi")]);
+    let ledger = board.ledger();
+    let id = |name: &str| ledger.member_by_name(project.id, name).unwrap().unwrap().id;
+    let (w1, w2) = (id("w1"), id("w2"));
+    let task = board.task_new_given(&lead, &project, "Build", "", "w1").unwrap();
+    board.inbox(&board.caller(Some("p-w1")).unwrap(), &project).unwrap();
+    pause_task(ledger, project.id, task.id);
     let run = run_of(&board, w1, task.id, "p1");
     let stage = held_and_staged(&board, &run, w2, Party::Member(member_of(&lead).id));
     let (moved, _) = board.move_held_task(&lead, &project, &run, w2, stage, None).unwrap();

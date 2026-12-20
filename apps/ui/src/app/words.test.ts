@@ -7,7 +7,7 @@ import {
   acceptedAs, asTerminal, boardLinkWords, COLUMNS, coverageWords, heldBesideLink, limitWords, memberLine, memberNow,
   notRunningWords, pauseEndsMs, pendingSwitchWords, plain, restingCardWords, restingSlotWords,
   runsNow,
-  stateWords, stoppedOrStartedBut, switchOutcomeWords, taskAge, taskRefusalWords, unsaid,
+  stateWords, stoppedOrStartedBut, switchOutcomeWords, taskAge, taskRefusalWords, taskTerminalSlots, unsaid,
 } from "./words";
 
 const member = (over: Partial<MemberView>): MemberView => ({
@@ -282,11 +282,41 @@ describe("the window's words", () => {
       state: "blocked", kind: "credit", sinceMs: NOW, key: { incident: 3, version: 1 }, task: "T-1", retryAtMs: clockAt(16, 25),
     } });
     expect(memberNow(blocked, NOW)).toEqual({ lamp: "cooldown", text: "Blocked · Credits exhausted · T-1 · Retry at 16:25" });
+    expect(notRunningWords(blocked)).toEqual(["Credits exhausted.", "No active terminal until recovery succeeds."]);
+    expect(notRunningWords({ ...blocked, availability: { ...blocked.availability, kind: "usage", retrying: true } as MemberView["availability"] })).toEqual([
+      "Usage limit reached.",
+      "Retry in progress.",
+    ]);
     expect(limitWords(blocked, NOW)?.retry).toBeNull();
     expect(pauseEndsMs(blocked)).toBeUndefined();
     expect(coverageWords({ state: "held", notMovedTo: "w2" }, "T-1")).toBe("T-1 on hold · Not moved to @w2");
     const sibling = asTerminal(blocked, { task: "T-2", running: true, paneId: "p2", status: { state: "working" }, held: null });
     expect(memberNow(sibling, NOW).lamp).toBe("working");
+    // A pane-less sibling (e.g. lost board link) does not inherit T-1's block either.
+    const lostSibling = asTerminal(
+      { ...blocked, boardLinks: [{ task: "T-2", state: "lost", action: "personInspect", sinceMs: 1 }] },
+      { task: "T-2", running: false, paneId: null, status: null, held: null },
+    );
+    expect(lostSibling.availability).toEqual({ state: "available" });
+    expect(memberNow(lostSibling, NOW).text).toBe("No terminal to show");
+    expect(notRunningWords(lostSibling)).toEqual(["No terminal to show.", ""]);
+    // taskTerminalSlots synthesizes a pane-less slot for the blocked task alongside running or lost-link siblings.
+    const runningSibling = { task: "T-2", running: true, paneId: "p2", status: { state: "working" as const }, held: null };
+    expect(taskTerminalSlots({ ...blocked, terminals: [runningSibling] }).map((s) => [s.task, s.paneId])).toEqual([
+      ["T-2", "p2"],
+      ["T-1", null],
+    ]);
+    expect(
+      taskTerminalSlots({
+        ...blocked,
+        boardLinks: [{ task: "T-2", state: "lost", action: "personInspect", sinceMs: 1 }],
+      }).map((s) => [s.task, s.paneId]),
+    ).toEqual([
+      ["T-2", null],
+      ["T-1", null],
+    ]);
+    // Standing seats do not get synthetic task terminal slots.
+    expect(taskTerminalSlots({ ...blocked, role: "chief", tier: null })).toEqual([]);
   });
 
   it("keeps an active rate limit distinct from a block or timed rest", () => {

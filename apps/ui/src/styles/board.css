@@ -78,9 +78,10 @@
 .board-col .col-rail-label:has(.board-rail-report) {
   display: flex;
   align-items: center;
+  justify-content: flex-end;
   gap: 14px;
   min-height: 0;
-  max-height: calc(100% - 4px);
+  max-height: 100%;
 }
 .board-rail-report {
   display: flex;
@@ -95,6 +96,7 @@
 /* A report of board links gives way where the rail is short: its words are cut, with all of them
    in its tip. A count has no such words: its last span is its hidden names, never clipped here. */
 .board-rail-report:not([data-tone]) > span {
+  min-width: 0;
   min-height: 0;
   overflow: hidden;
   text-overflow: ellipsis;
@@ -110,8 +112,12 @@
   .board-col .col-rail-label:has(.board-rail-report) {
     writing-mode: horizontal-tb;
     transform: none;
+    justify-content: center;
+    align-items: flex-start;
     max-width: 100%;
     min-width: 0;
+    padding: 10px 12px;
+    text-align: center;
   }
   .board-rail-report { min-width: 0; }
 }
@@ -123,7 +129,7 @@
 .blocked-filter[aria-pressed="true"] { border-color: var(--amber); background: rgba(252, 211, 77, .1); }
 .recovery-actions, .recovery-detail { display: flex; flex-wrap: wrap; align-items: center; gap: 5px; }
 .recovery-actions { margin-top: 6px; font-size: 11px; font-weight: 400; overflow-wrap: anywhere; }
-.recovery-actions .quiet-button { max-width: 100%; padding: 3px 7px; white-space: normal; }
+.recovery-actions :is(.quiet-button, .primary-button) { max-width: 100%; padding: 3px 7px; white-space: normal; }
 .recovery-actions [role="alert"] { color: var(--danger); }
 .recovery-detail { width: 100%; padding: 6px 0; border-top: 1px solid var(--line-soft); }
 .recovery-detail label, .recovery-detail input { width: 100%; min-width: 0; }

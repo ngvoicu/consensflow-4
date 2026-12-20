@@ -3,6 +3,7 @@ import type { BoardView } from "../bindings/BoardView";
 import type { MemberView } from "../bindings/MemberView";
 import type { Bridge } from "../host/bridge";
 import { FoldButton } from "./parts";
+import type { RecoveryContext } from "./RecoveryActions";
 import { cardsOf, TerminalCard } from "./TerminalCard";
 
 /**
@@ -32,6 +33,7 @@ export function TerminalsColumn({
   onLit,
   onHide,
   onChanged,
+  recovery,
 }: {
   bridge: Bridge;
   board: BoardView;
@@ -56,6 +58,7 @@ export function TerminalsColumn({
   onLit: (key: string) => void;
   onHide: (member: string) => void;
   onChanged: () => void;
+  recovery?: RecoveryContext | undefined;
 }) {
   const stackRef = useRef<HTMLDivElement>(null);
   const counsels = board.members.filter((m) => m.role === "counsel");
@@ -122,6 +125,7 @@ export function TerminalsColumn({
             }}
             onHide={() => onHide(lead.name)}
             onChanged={onChanged}
+            recovery={recovery}
           />
         ))}
         {workerCards.map(({ key, member, terminal }) => (
@@ -145,6 +149,7 @@ export function TerminalsColumn({
             }}
             onHide={() => onHide(member.name)}
             onChanged={onChanged}
+            recovery={recovery}
           />
         ))}
       </div>

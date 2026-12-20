@@ -1566,14 +1566,21 @@ impl Board {
             {
                 return Ok(false);
             }
-            let task = self.held_task(member)?;
-            let (task_id, body) = match task {
-                Some(task) if task.state == TaskState::Working && !self.held_by_paused_spec(&task)? => {
+            let (task_id, body) = match (member.role, self.held_task(member)?) {
+                (_, Some(task)) if self.held_by_paused_spec(&task)? => return Ok(false),
+                (_, Some(task)) if task.state == TaskState::Working => {
                     (Some(task.id), text::started_again_body(&task_label(task.id)))
                 }
-                None if member.role == MemberRole::Chief => (
+                (MemberRole::Lead, Some(task)) if matches!(task.state, TaskState::Queued | TaskState::Waiting) => {
+                    (Some(task.id), format!("Your terminal restarted. Check the status of {}.", task_label(task.id)))
+                }
+                (MemberRole::Chief | MemberRole::Lead, None) => (
                     None,
                     "Your terminal restarted. Check the board and resume any interrupted work still open.".to_owned(),
+                ),
+                (MemberRole::Counsel, None) => (
+                    None,
+                    "Your terminal restarted. Review any pending requests for advice in read-only mode.".to_owned(),
                 ),
                 _ => return Ok(false),
             };

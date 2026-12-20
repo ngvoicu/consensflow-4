@@ -2,18 +2,30 @@ import { useState } from "react";
 import type { BoardCall } from "../bindings/BoardCall";
 import type { BoardView } from "../bindings/BoardView";
 import type { MemberView } from "../bindings/MemberView";
+import type { TaskView } from "../bindings/TaskView";
 import { ask } from "../host/board";
 import type { Bridge } from "../host/bridge";
-import type { BoardActions } from "./Board";
 import { SwitchDialog } from "./dialogs/SwitchDialog";
 import { outlivesTasks } from "./roles";
 import { clockTime } from "./words";
+
+export interface RecoveryHandlers {
+  onChanged: () => void;
+  onSaid?: ((words: string) => void) | undefined;
+  onOpenTask?: ((task: TaskView) => void) | undefined;
+  onTeamSettings?: ((member: string) => void) | undefined;
+}
+
+export interface RecoveryContext {
+  board: BoardView;
+  actions: RecoveryHandlers;
+}
 
 interface Props {
   member: MemberView;
   board: BoardView;
   bridge: Bridge;
-  actions: BoardActions;
+  actions: RecoveryHandlers;
 }
 
 type Block = Extract<MemberView["availability"], { state: "blocked" }>;
@@ -55,10 +67,13 @@ function Controls({ bridge, member, board, block, actions }: Props & { block: Bl
     }
     actions.onChanged();
   };
+  const hasTryAgain = allowed.includes("tryAgain");
+  const hasVerifyAccess = allowed.includes("verifyAccess");
+  const switchClass = hasTryAgain || hasVerifyAccess ? "quiet-button" : "primary-button";
   return (
     <div className="recovery-actions" role="group" aria-label={`Recovery for @${name}`}>
-      {allowed.includes("tryAgain") ? (
-        <button type="button" className="quiet-button" disabled={pending}
+      {hasTryAgain ? (
+        <button type="button" className="primary-button" disabled={pending}
           onClick={() => void request({ call: "memberRetry", name, key }, "Retry requested")}>Try again</button>
       ) : null}
       {allowed.includes("scheduleRetry") ? (
@@ -71,17 +86,17 @@ function Controls({ bridge, member, board, block, actions }: Props & { block: Bl
         <button type="button" className="quiet-button" disabled={pending}
           onClick={() => void request({ call: "memberRetryCancel", name, key }, "Retry cancelled")}>Cancel retry</button>
       ) : null}
-      {allowed.includes("verifyAccess") ? (
+      {hasVerifyAccess ? (
         <button type="button" className="quiet-button" disabled={pending} aria-expanded={dialog === "verify"}
           onClick={() => show(dialog === "verify" ? null : "verify")}>Verify access</button>
       ) : null}
       {allowed.includes("switch") && (outlivesTasks(member.role) || actions.onTeamSettings) ? (
-        <button type="button" className="primary-button" disabled={pending}
+        <button type="button" className={switchClass} disabled={pending}
           onClick={() => outlivesTasks(member.role) ? show("switch") : actions.onTeamSettings?.(name)}>Switch harness</button>
       ) : null}
-      {allowed.includes("reassign") && task ? (
+      {allowed.includes("reassign") && task && actions.onOpenTask ? (
         <button type="button" className="quiet-button" disabled={pending}
-          onClick={() => actions.onOpenTask(task)}>Reassign {task.id}</button>
+          onClick={() => actions.onOpenTask?.(task)}>Reassign {task.id}</button>
       ) : null}
       {dialog === "verify" && allowed.includes("verifyAccess") ? (
         <div className="recovery-detail">

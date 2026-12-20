@@ -155,13 +155,49 @@
   flex-direction: column;
   align-items: center;
   justify-content: center;
+  justify-content: safe center;
   gap: 8px;
+  min-height: 0;
+  overflow-y: auto;
   padding: 16px;
   text-align: center;
   color: var(--muted);
 }
 .terminal-off-what { color: var(--text); font-size: 13px; }
 .terminal-off-why { max-width: 46ch; font-size: 12px; overflow-wrap: anywhere; }
+.terminal-off .recovery-actions {
+  justify-content: center;
+  gap: 8px;
+  width: 100%;
+  max-width: 360px;
+  margin-top: 4px;
+  font-size: 12px;
+}
+.terminal-off .recovery-actions :is(.quiet-button, .primary-button) { padding: 5px 11px; }
+.terminal-off .recovery-detail {
+  justify-content: center;
+  gap: 8px;
+  margin-top: 4px;
+  padding-top: 10px;
+}
+.terminal-off .recovery-detail label {
+  display: grid;
+  gap: 4px;
+  text-align: left;
+  font-size: 11px;
+  color: var(--muted);
+}
+.terminal-off .recovery-detail input {
+  padding: 5px 8px;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background: var(--ink);
+  color: var(--text);
+}
+.terminal-off .recovery-actions > [role="alert"],
+.terminal-off .recovery-actions > [role="status"] {
+  flex: 1 0 100%;
+}
 /* Scrollbars that stay, not the overlay that hides between scrolls: a terminal's scrollback,
    and a board too narrow for its columns, which would otherwise hide the last of them with
    no sign they are there. */

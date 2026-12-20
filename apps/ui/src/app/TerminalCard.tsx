@@ -8,6 +8,7 @@ import { useCooldownNow, useStopStart } from "./hooks";
 import { MemberNote } from "./MemberNote";
 import { Icon, ICONS, IconButton, Lamp } from "./parts";
 import { HistoryDialog, SwitchDialog } from "./ProjectDialogs";
+import { RecoveryActions, type RecoveryContext } from "./RecoveryActions";
 import { effectiveRole, outlivesTasks, takesTasks } from "./roles";
 import {
   asTerminal, heldBesideLink, limitPlain, limitWords, linkNeedsAttention, memberLine, memberNow, type MoveWords, notRunningWords,
@@ -77,6 +78,7 @@ export function TerminalCard({
   onKeys,
   onHide,
   onChanged,
+  recovery,
 }: {
   bridge: Bridge;
   project: string;
@@ -99,6 +101,7 @@ export function TerminalCard({
   onKeys: () => void;
   onHide?: (() => void) | undefined;
   onChanged: () => void;
+  recovery?: RecoveryContext | undefined;
 }) {
   const member = terminal ? asTerminal(whole, terminal) : whole;
   const task = terminal?.task ?? null;
@@ -119,7 +122,11 @@ export function TerminalCard({
   const nowMs = useCooldownNow([member]);
   // This card's own limit: its task's, or the member's pause. Another task's is on that task's card.
   const limit = limitWords(member, nowMs);
-  const blocked = whole.availability.state === "blocked";
+  const blocked = whole.availability.state === "blocked" ? whole.availability : null;
+  const memberBlocked = blocked !== null;
+  // Recovery controls belong only to standing seats, unbound blocks, or the matching blocked task.
+  const cardBlocked =
+    blocked !== null && (task === null || blocked.task === undefined || blocked.task === task);
 
   const now = memberNow(member, nowMs, collapsed);
   const held = heldBesideLink(member, whole);
@@ -137,12 +144,12 @@ export function TerminalCard({
   // A card shows one task, but Start acts on all of the member's tasks.
   const [what, why] = notRunningWords(member, paused, whole, archived);
   const canStart =
-    !blocked && whole.availability.state !== "stopping" && !paused &&
+    !memberBlocked && whole.availability.state !== "stopping" && !paused &&
     !member.running &&
     member.off !== "starting" &&
     !restartPending(whole) &&
     (member.stopped || member.off === "ended" || (member.role === "lead" && standing && member.off === "ready") || held !== null);
-  const retry = !blocked && !paused && !member.stopped && member.off !== "stopped" && member.off !== "starting" && !restartPending(whole)
+  const retry = !memberBlocked && !paused && !member.stopped && member.off !== "stopped" && member.off !== "starting" && !restartPending(whole)
     ? (limit?.retry ?? null)
     : null;
   const pendingText = pendingSwitchWords(member);
@@ -408,7 +415,9 @@ export function TerminalCard({
         <div className="terminal-off">
           <div className="terminal-off-what">{what}</div>
           <div className="terminal-off-why">{why}</div>
-          {retry ? (
+          {cardBlocked && recovery ? (
+            <RecoveryActions member={whole} board={recovery.board} bridge={bridge} actions={recovery.actions} />
+          ) : retry ? (
             <TryAgain member={member.name} name={retry} className="primary-button" disabled={busy} onClick={() => void stopOrStart("memberStart")} />
           ) : canStart ? (
             <button type="button" className="primary-button" disabled={busy} onClick={() => void stopOrStart("memberStart")}>

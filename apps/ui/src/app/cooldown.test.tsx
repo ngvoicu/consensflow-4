@@ -15,8 +15,29 @@ import type { Link, LinkState } from "../host/link";
 import { App } from "./App";
 import { type BoardActions, BoardPage } from "./Board";
 import { TaskDrawer } from "./TaskDrawer";
+import { TerminalCard } from "./TerminalCard";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
+if (typeof globalThis.ResizeObserver === "undefined") {
+  globalThis.ResizeObserver = class {
+    observe() {}
+    unobserve() {}
+    disconnect() {}
+  };
+}
+if (typeof window !== "undefined" && typeof window.matchMedia === "undefined") {
+  window.matchMedia = () =>
+    ({
+      matches: false,
+      media: "",
+      onchange: null,
+      addListener: () => undefined,
+      removeListener: () => undefined,
+      addEventListener: () => undefined,
+      removeEventListener: () => undefined,
+      dispatchEvent: () => false,
+    }) as MediaQueryList;
+}
 HTMLDialogElement.prototype.showModal ??= function () {
   this.open = true;
 };
@@ -133,6 +154,7 @@ async function workspace(first: BoardView) {
         case "harnesses":
           return { kind: "board", reply: { reply: "harnesses", harnesses: [] } };
         default:
+          calls.push(request.call);
           return { kind: "ok" };
       }
     },
@@ -291,6 +313,184 @@ describe("blocked members", () => {
     await click(page, "Reassign T-9");
     expect(onOpenTask).toHaveBeenCalledWith(work);
     expect(row(page, "w3").textContent).not.toMatch(/refused 15:00/);
+  });
+
+  it("renders RecoveryActions inside blocked terminal cards and dispatches memberRetry with the member RetryKey", async () => {
+    const chiefKey = { incident: 7, version: 2 };
+    const counselKey = { incident: 8, version: 1 };
+    const leadKey = { incident: 9, version: 1 };
+    const workerKey = { incident: 10, version: 3 };
+    const chiefBlocked: MemberView = {
+      ...blocked("chief", { key: chiefKey, actions: ["tryAgain", "scheduleRetry", "switch"] }),
+      role: "chief",
+      tier: null,
+    };
+    const counselBlocked: MemberView = {
+      ...blocked("c1", { key: counselKey, kind: "credit", actions: ["verifyAccess", "switch"] }),
+      role: "counsel",
+      tier: null,
+    };
+    const leadBlocked: MemberView = {
+      ...blocked("lead1", { key: leadKey, actions: ["tryAgain", "switch"] }),
+      role: "lead",
+      tier: null,
+    };
+    const workerBlocked = blocked("w3", { key: workerKey, actions: ["tryAgain", "switch"] });
+    const page = await workspace(board([chiefBlocked, counselBlocked, leadBlocked, workerBlocked]));
+
+    const chiefOff = page.querySelector(".chief-col .terminal-off")!;
+    expect(chiefOff).not.toBeNull();
+    expect(chiefOff.querySelector(".terminal-off-what")?.textContent).toBe("Usage limit reached.");
+    expect(chiefOff.querySelector(".terminal-off-why")?.textContent).not.toContain("Board");
+    expect(button(chiefOff, "Try again")?.className).toBe("primary-button");
+    expect(button(chiefOff, "Schedule retry")?.className).toBe("quiet-button");
+    expect(button(chiefOff, "Switch harness")?.className).toBe("quiet-button");
+
+    await click(chiefOff, "Try again");
+    expect(calls).toContainEqual({ call: "memberRetry", name: "chief", key: chiefKey });
+
+    const counselOff = page.querySelector(".counsel-col .terminal-off")!;
+    expect(counselOff.querySelector(".terminal-off-what")?.textContent).toBe("Credits exhausted.");
+    expect(button(counselOff, "Verify access")?.className).toBe("quiet-button");
+    expect(button(counselOff, "Switch harness")?.className).toBe("quiet-button");
+
+    // Reveal a blocked lead and blocked worker in TerminalsColumn and verify RecoveryActions there too.
+    await act(async () => page.querySelector<HTMLButtonElement>('button[aria-label="Show @lead1\'s terminal"]')?.click());
+    await act(async () => page.querySelector<HTMLButtonElement>('button[aria-label="Show @w3\'s terminal"]')?.click());
+    const leadOff = page.querySelector('.terminals-col .terminal-card[data-member="lead1"] .terminal-off')!;
+    const workerOff = page.querySelector('.terminals-col .terminal-card[data-member="w3"] .terminal-off')!;
+    expect(button(leadOff, "Try again")?.className).toBe("primary-button");
+    expect(button(workerOff, "Try again")?.className).toBe("primary-button");
+    await click(leadOff, "Try again");
+    await click(workerOff, "Try again");
+    expect(calls).toContainEqual({ call: "memberRetry", name: "lead1", key: leadKey });
+    expect(calls).toContainEqual({ call: "memberRetry", name: "w3", key: workerKey });
+
+    // Standalone TerminalCard without recovery prop remains backward-compatible.
+    const standalone = document.createElement("div");
+    document.body.append(standalone);
+    const soloRoot = createRoot(standalone);
+    act(() => soloRoot.render(
+      <TerminalCard bridge={bridge} project="p" member={chiefBlocked} since={1} lit={false} onKeys={() => undefined} onChanged={() => undefined} />,
+    ));
+    expect(standalone.querySelector(".terminal-off .recovery-actions")).toBeNull();
+    act(() => soloRoot.unmount());
+    standalone.remove();
+  });
+
+  it("styles Try again as primary when available and Switch harness as primary only when no retry or verify action exists", () => {
+    const withTryAgain = drawn(board([
+      { ...blocked("chief", { actions: ["tryAgain", "scheduleRetry", "switch"] }), role: "chief", tier: null },
+    ]));
+    expect(button(withTryAgain, "Try again")?.className).toBe("primary-button");
+    expect(button(withTryAgain, "Schedule retry")?.className).toBe("quiet-button");
+    expect(button(withTryAgain, "Switch harness")?.className).toBe("quiet-button");
+    act(() => root?.unmount());
+
+    const withVerify = drawn(board([
+      { ...blocked("chief", { kind: "credit", actions: ["verifyAccess", "switch"] }), role: "chief", tier: null },
+    ]));
+    expect(button(withVerify, "Verify access")?.className).toBe("quiet-button");
+    expect(button(withVerify, "Switch harness")?.className).toBe("quiet-button");
+    act(() => root?.unmount());
+
+    const switchOnly = drawn(board([
+      { ...blocked("chief", { actions: ["scheduleRetry", "switch"] }), role: "chief", tier: null },
+    ]));
+    expect(button(switchOnly, "Schedule retry")?.className).toBe("quiet-button");
+    expect(button(switchOnly, "Switch harness")?.className).toBe("primary-button");
+  });
+
+  it("gives a blocked task its own recovery card alongside a running sibling task without putting recovery on the sibling", async () => {
+    const t1Key = { incident: 11, version: 1 };
+    const worker: MemberView = {
+      ...blocked("w1", { task: "T-1", key: t1Key, actions: ["tryAgain", "switch"] }),
+      terminals: [{ task: "T-2", paneId: "p2", running: true, status: { state: "working" }, held: null }],
+    };
+    const page = await workspace(board([member("chief", { role: "chief", tier: null }), worker]));
+    await act(async () => page.querySelector<HTMLButtonElement>('button[aria-label="Show @w1\'s terminal"]')?.click());
+
+    const t1Card = page.querySelector('.terminals-col .terminal-card[data-member="w1"][data-task="T-1"]')!;
+    const t2Card = page.querySelector('.terminals-col .terminal-card[data-member="w1"][data-task="T-2"]')!;
+    expect(t1Card).not.toBeNull();
+    expect(t2Card).not.toBeNull();
+
+    // T-1 gets its own pane-less card with RecoveryActions dispatching memberRetry for T-1's RetryKey.
+    const t1Off = t1Card.querySelector(".terminal-off")!;
+    expect(t1Off.querySelector(".terminal-off-what")?.textContent).toBe("Usage limit reached.");
+    expect(button(t1Off, "Try again")?.className).toBe("primary-button");
+    await click(t1Off, "Try again");
+    expect(calls).toContainEqual({ call: "memberRetry", name: "w1", key: t1Key });
+
+    // Running sibling T-2 stays clean: no RecoveryActions, no Blocked status.
+    expect(t2Card.querySelector(".terminal-off")).toBeNull();
+    expect(t2Card.querySelector(".recovery-actions")).toBeNull();
+    expect(t2Card.querySelector(".terminal-status")?.textContent).toBe("Working");
+  });
+
+  it("scopes blocked recovery to T-1 and omits RecoveryActions and blocked text on a pane-less sibling with a lost board link", async () => {
+    const t1Key = { incident: 12, version: 2 };
+    const worker: MemberView = {
+      ...blocked("w1", { task: "T-1", key: t1Key, actions: ["tryAgain", "switch"] }),
+      terminals: [],
+      boardLinks: [{ task: "T-2", state: "lost", action: "personInspect", sinceMs: 1 }],
+    };
+    const page = await workspace(board([member("chief", { role: "chief", tier: null }), worker]));
+    await act(async () => page.querySelector<HTMLButtonElement>('button[aria-label="Show @w1\'s terminal"]')?.click());
+
+    const t1Card = page.querySelector('.terminals-col .terminal-card[data-member="w1"][data-task="T-1"]')!;
+    const t2Card = page.querySelector('.terminals-col .terminal-card[data-member="w1"][data-task="T-2"]')!;
+    expect(t1Card).not.toBeNull();
+    expect(t2Card).not.toBeNull();
+
+    // T-1 gets its own card with RecoveryActions.
+    const t1Off = t1Card.querySelector(".terminal-off")!;
+    expect(t1Off.querySelector(".terminal-off-what")?.textContent).toBe("Usage limit reached.");
+    expect(button(t1Off, "Try again")?.className).toBe("primary-button");
+    await click(t1Off, "Try again");
+    expect(calls).toContainEqual({ call: "memberRetry", name: "w1", key: t1Key });
+
+    // Pane-less sibling T-2 shows its own lost-link state with zero RecoveryActions, zero Start, and no T-1 blocked text.
+    const t2Off = t2Card.querySelector(".terminal-off")!;
+    expect(t2Off).not.toBeNull();
+    expect(t2Off.querySelector(".terminal-off-what")?.textContent).toBe("No terminal to show.");
+    expect(t2Card.querySelector(".recovery-actions")).toBeNull();
+    expect(t2Off.querySelector("button")).toBeNull();
+    expect(t2Card.textContent).toContain("@w1 · T-2 · Board link lost.");
+    expect(t2Card.textContent).not.toContain("Blocked");
+    expect(t2Card.textContent).not.toContain("Usage limit reached");
+  });
+
+  it("suppresses the host-joined Blocked suffix on an older pane-less lost-link sibling when a newer task owns the block", async () => {
+    const t2Key = { incident: 13, version: 1 };
+    const worker: MemberView = {
+      ...blocked("w1", { task: "T-2", key: t2Key, actions: ["tryAgain", "switch"] }),
+      held: "board link lost; no screen is available; check this member's status and holds on the Board; Blocked",
+      terminals: [],
+      boardLinks: [{ task: "T-1", state: "lost", action: "personInspect", sinceMs: 1 }],
+    };
+    const page = await workspace(board([member("chief", { role: "chief", tier: null }), worker]));
+    await act(async () => page.querySelector<HTMLButtonElement>('button[aria-label="Show @w1\'s terminal"]')?.click());
+
+    const t1Card = page.querySelector('.terminals-col .terminal-card[data-member="w1"][data-task="T-1"]')!;
+    const t2Card = page.querySelector('.terminals-col .terminal-card[data-member="w1"][data-task="T-2"]')!;
+    expect(t1Card).not.toBeNull();
+    expect(t2Card).not.toBeNull();
+
+    // Older T-1 keeps only its lost-link notice without leaking T-2's "Blocked" suffix or recovery buttons.
+    const t1Off = t1Card.querySelector(".terminal-off")!;
+    expect(t1Off.querySelector(".terminal-off-what")?.textContent).toBe("No terminal to show.");
+    expect(t1Off.querySelector(".terminal-off-why")?.textContent).toBe("");
+    expect(t1Card.querySelector(".recovery-actions")).toBeNull();
+    expect(t1Off.querySelector("button")).toBeNull();
+    expect(t1Card.textContent).not.toContain("Blocked");
+
+    // Newer T-2 owns the block and dispatches its RetryKey on Try again.
+    const t2Off = t2Card.querySelector(".terminal-off")!;
+    expect(t2Off.querySelector(".terminal-off-what")?.textContent).toBe("Usage limit reached.");
+    expect(button(t2Off, "Try again")?.className).toBe("primary-button");
+    await click(t2Off, "Try again");
+    expect(calls).toContainEqual({ call: "memberRetry", name: "w1", key: t2Key });
   });
 });
 

@@ -728,6 +728,32 @@ mod runs {
     }
 
     #[tokio::test]
+    async fn idle_standing_seats_can_read_a_retry_nudge_and_recover() {
+        for role in [MemberRole::Chief, MemberRole::Lead, MemberRole::Counsel] {
+            let e = Ends::new(role);
+            let ledger = e.rt.board.ledger();
+            block_on(ledger, e.key);
+            assert!(ledger.latest_stop(e.seat, None).unwrap().is_none());
+            assert!(ledger.unread_for_member(e.seat).unwrap().is_empty());
+            e.call(retry_call(ledger, e.seat)).unwrap();
+            let pane = e.started(e.key);
+            let inbox = ledger.unread_for_member(e.seat).unwrap();
+            assert_eq!(inbox.len(), 1, "{role:?}");
+            assert_eq!((inbox[0].kind, inbox[0].task_id), (cf_proto::MessageKind::Nudge, None));
+            let (caller, _link) = e.connect(&pane);
+            let status = |state| e.rt.record_report(e.key, &pane.id, Some((state, None)));
+            status(ProgramState::Idle);
+            status(ProgramState::Working);
+            e.rt.handle_member(&caller, Some(&pane.pass), None, None, Some("read"), BoardCall::Inbox).unwrap();
+            assert!(ledger.member_block(e.seat).unwrap().unwrap().attempt.is_some());
+            let end = status(ProgramState::Done).unwrap();
+            e.rt.turn_ended_as_known(end, None, Some("ready"), None);
+            assert!(ledger.member_block(e.seat).unwrap().is_none(), "{role:?}");
+            assert!(e.slot(e.key, |slot| slot.retry_attempt.is_none()));
+        }
+    }
+
+    #[tokio::test]
     async fn only_a_current_retry_turn_that_read_work_can_recover_the_member() {
         for role in [MemberRole::Worker, MemberRole::Lead] {
             let e = Ends::new(role);

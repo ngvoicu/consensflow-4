@@ -291,6 +291,83 @@ async fn no_reset_or_stale_key_can_replace_a_schedule_or_redirect_it_to_a_siblin
     assert!(rt.slots().values().all(|slot| slot.live.is_none()));
 }
 
+fn pause_task(rt: &BoardRuntime, p: &cf_ledger::Project, id: i64) {
+    let input = cf_engine::NativeSpecCreateInput {
+        slug: "hold",
+        title: "Hold",
+        priority: cf_proto::NativeSpecPriority::High,
+        objective: "Keep on hold",
+        body_md: "",
+        milestones: &[],
+        criteria: &[cf_proto::SpecCriterionInput { seq: None, text: "Done".into() }],
+    };
+    rt.board.native_spec_create(&Caller::Person, p, &input).unwrap();
+    rt.board.native_spec_link_task(&Caller::Person, p, "hold", id).unwrap();
+    rt.board.native_spec_set_status(&Caller::Person, p, "hold", cf_proto::NativeSpecStatus::Paused).unwrap();
+}
+
+#[tokio::test]
+async fn retry_without_a_stop_record_still_respects_live_slots_guards_and_handoffs() {
+    let tmp = tempfile::tempdir().unwrap();
+    let rt = make_runtime(tmp.path(), Arc::new(ManualClock::at(NOW)));
+    let p = project_with_chief(&rt, tmp.path(), "p");
+    let l = rt.board.ledger();
+    let member = member_on(&rt, &p, "w1", MemberRole::Worker, "mock", None);
+    let other = member_on(&rt, &p, "w2", MemberRole::Worker, "mock", None);
+    let key = routed_task_on(&rt, &p, &member);
+    let id = key.task.unwrap();
+    let block = block_on(l, key);
+    assert!(l.latest_stop(member.id, key.task).unwrap().is_none());
+    let actions = blocked(&rt, member.id).3;
+    assert!(actions.contains(&BlockAction::TryAgain) && actions.contains(&BlockAction::ScheduleRetry));
+    person(&rt, "set", schedule(retry_key(&block), Some(NOW + 100))).unwrap();
+    let current = l.member_block(member.id).unwrap().unwrap();
+    let eligible = || rt.retry_eligible(&member, &current).unwrap();
+    attach_live_grant(&rt, &member, key.task, "live", "live");
+    assert!(!eligible());
+    rt.slots().remove(&key);
+    BoardRuntime::stop_guard_begin(rt.slots().entry(key).or_default(), "ending", 1);
+    assert!(!eligible());
+    rt.slots().remove(&key);
+    stage_handoff(l, id, member.id, other.id);
+    assert!(!eligible());
+    let stage = l.pending_handoff_get(id).unwrap().unwrap();
+    l.pending_handoff_discard(id, stage.stage_id).unwrap();
+    assert!(eligible());
+
+    let run = cf_ledger::StopRun {
+        member_id: member.id,
+        task_id: key.task,
+        pane_id: "older".into(),
+        run_gen: 1,
+        host_open: l.host_open(),
+    };
+    l.protect_stop(&run).unwrap();
+    assert!(!eligible());
+    let proven = proven_stop(l, key);
+    assert!(!eligible(), "a newer proof cannot release an older unconfirmed stop");
+    assert!(l.record_stop_proof(&run, NOW).unwrap());
+    assert!(eligible());
+
+    let request = cf_ledger::HandoffRequest {
+        task_id: id,
+        from_member: member.id,
+        to_member: other.id,
+        why: "move",
+        asked_by: cf_ledger::Party::Person,
+        run: cf_ledger::HandoffRun::Join(&proven),
+        reservation: None,
+    };
+    let stage = l.pending_handoff_stage(request, None, None, NOW).unwrap();
+    assert!(!eligible(), "the move is still in flight");
+    l.pending_handoff_finish(id, stage, cf_ledger::HandoffOutcome::Blocked, None, NOW).unwrap();
+    assert!(eligible(), "only a matching proof can release a failed move");
+    let later = cf_ledger::StopRun { run_gen: 2, ..proven };
+    l.protect_stop(&later).unwrap();
+    assert!(l.record_stop_proof(&later, NOW).unwrap());
+    assert!(!eligible(), "the latest proof belongs to another run");
+}
+
 #[tokio::test]
 async fn stale_timer_cannot_reopen_retired_work_or_override_stop_or_pause() {
     for case in ["stop", "closed", "archived", "spec", "cancel", "reported", "finished", "left", "changed"] {
@@ -310,22 +387,7 @@ async fn stale_timer_cannot_reopen_retired_work_or_override_stop_or_pause() {
             }
             "closed" => rt.set_paused(p.id, true),
             "archived" => l.project_set_archived(p.id, Some(NOW + 500)).unwrap(),
-            "spec" => {
-                let input = cf_engine::NativeSpecCreateInput {
-                    slug: "hold",
-                    title: "Hold",
-                    priority: cf_proto::NativeSpecPriority::High,
-                    objective: "Keep on hold",
-                    body_md: "",
-                    milestones: &[],
-                    criteria: &[cf_proto::SpecCriterionInput { seq: None, text: "Done".into() }],
-                };
-                rt.board.native_spec_create(&Caller::Person, &p, &input).unwrap();
-                rt.board.native_spec_link_task(&Caller::Person, &p, "hold", id).unwrap();
-                rt.board
-                    .native_spec_set_status(&Caller::Person, &p, "hold", cf_proto::NativeSpecStatus::Paused)
-                    .unwrap();
-            }
+            "spec" => pause_task(&rt, &p, id),
             "cancel" => {
                 person(&rt, "cancel", BoardCall::TaskCancel { task_id: task_label(id), reason: None }).unwrap();
             }
@@ -511,6 +573,49 @@ mod observed {
         person(&e.rt, "set", BoardCall::MemberRetrySchedule { name: "seat".into(), key, at_ms: Some(NOW + 500) })
             .unwrap();
         retry_call(l, e.seat)
+    }
+
+    #[tokio::test]
+    async fn unbound_lead_retry_accepts_only_the_current_key_and_respects_paused_features() {
+        for paused in [false, true] {
+            let clock = Arc::new(ManualClock::at(NOW));
+            let e = Ends::by_clock(MemberRole::Lead, clock.clone());
+            let rt = &e.rt;
+            let l = rt.board.ledger();
+            let original = routed_task_on(rt, &e.project, &e.member());
+            block_on(l, original);
+            proven_stop(l, e.key);
+            let stale = retry_call(l, e.seat);
+            l.task_set_state(original.task.unwrap(), TaskState::Cancelled, NOW).unwrap();
+            let feature = routed_task_on(rt, &e.project, &e.member()).task.unwrap();
+            let (key, target, _, actions) = blocked(rt, e.seat);
+            assert_eq!(target, None);
+            assert!(actions.contains(&BlockAction::TryAgain) && actions.contains(&BlockAction::ScheduleRetry));
+            assert!(matches!(person(rt, "old", stale), Err(BoardError::Refused(_))));
+            stage_handoff(l, feature, e.seat, e.owner);
+            assert!(person(rt, "moving", retry_call(l, e.seat)).is_err());
+            discard_handoff(l, feature);
+            let schedule = BoardCall::MemberRetrySchedule { name: "seat".into(), key, at_ms: Some(NOW + 100) };
+            person(rt, "schedule", schedule).unwrap();
+            clock.advance(100);
+            if paused {
+                pause_task(rt, &e.project, feature);
+                rt.run_due_retries();
+                assert!(e.launches().is_empty());
+                assert!(person(rt, "paused", retry_call(l, e.seat)).is_err());
+                e.queue(e.key, "Unrelated note");
+            }
+            rt.run_due_retries();
+            assert_eq!(e.launches().len(), 1);
+            let inbox = l.unread_for_member(e.seat).unwrap();
+            assert_eq!(inbox.len(), 1);
+            if paused {
+                assert_eq!(inbox[0].body, "Unrelated note");
+            } else {
+                assert_eq!(inbox[0].task_id, Some(feature));
+                assert_eq!(inbox[0].kind, cf_proto::MessageKind::Nudge);
+            }
+        }
     }
 
     #[tokio::test]

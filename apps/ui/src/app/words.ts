@@ -12,7 +12,7 @@ import type { TaskOutcome } from "../bindings/TaskOutcome";
 import type { TaskState } from "../bindings/TaskState";
 import type { TaskView } from "../bindings/TaskView";
 import type { TerminalView } from "../bindings/TerminalView";
-import { effectiveRole } from "./roles";
+import { effectiveRole, takesTasks } from "./roles";
 
 /** Kanban columns in lifecycle order. */
 export const COLUMNS: Array<{ state: TaskState; title: string }> = [
@@ -702,7 +702,7 @@ export function notRunningWords(member: MemberView, paused = false, whole = memb
     }
     // The card is scoped to one key. A different task's incident does not block this one.
     if (member.boardLinks?.some(heldOnResume)) {
-      return ["Project paused.", heldBesideLink(member) ?? ""];
+      return ["Project paused.", heldBesideLink(member, whole) ?? ""];
     }
     if (member.off === "ready") {
       return member.role === "lead"
@@ -716,9 +716,13 @@ export function notRunningWords(member: MemberView, paused = false, whole = memb
   }
   if (!member.paneId && member.boardLinks?.length) {
     // The key survived the pane. Do not promise another start.
-    return ["No terminal to show.", heldBesideLink(member) ?? ""];
+    return ["No terminal to show.", heldBesideLink(member, whole) ?? ""];
   }
-  if (member.availability.state === "blocked") return ["No active terminal.", "Recovery is managed on the Board."];
+  if (member.availability.state === "blocked") {
+    const what = member.availability.kind === "credit" ? "Credits exhausted." : "Usage limit reached.";
+    const why = member.availability.retrying ? "Retry in progress." : "No active terminal until recovery succeeds.";
+    return [what, why];
+  }
   if (member.availability.state === "stopping") return ["Waiting for the previous terminal to stop.", ""];
   if (member.off === "starting") {
     return ["Starting…", member.held ?? "Waiting for terminal to start."];
@@ -794,14 +798,19 @@ export type TerminalSlot = TerminalView | { task: string; paneId: null; running:
 export function taskTerminalSlots(member: MemberView): TerminalSlot[] {
   const slots: TerminalSlot[] = taskTerminals(member);
   const missing = member.boardLinks?.filter((link) => link.task !== null && !slots.some((one) => one.task === link.task));
-  if (!missing?.length) return slots;
-  // A stop guard can outlast the task itself. The first link need not belong to
-  // the member's first open task. Leave ambiguous holds in the member's summary.
-  const matches = member.paneId ? [] : missing.filter((link) => withoutLinkFallback({ ...member, boardLinks: [link] }) !== member.held);
-  for (const link of missing) {
-    if (link.task === null) continue;
-    const held = matches.length === 1 && matches[0] === link ? member.held : null;
-    slots.push({ task: link.task, paneId: null, running: false, status: null, held });
+  if (missing?.length) {
+    // A stop guard can outlast the task itself. The first link need not belong to
+    // the member's first open task. Leave ambiguous holds in the member's summary.
+    const matches = member.paneId ? [] : missing.filter((link) => withoutLinkFallback({ ...member, boardLinks: [link] }) !== member.held);
+    for (const link of missing) {
+      if (link.task === null) continue;
+      const held = matches.length === 1 && matches[0] === link ? member.held : null;
+      slots.push({ task: link.task, paneId: null, running: false, status: null, held });
+    }
+  }
+  const blockedTask = takesTasks(member.role) && member.availability.state === "blocked" ? member.availability.task : undefined;
+  if (blockedTask !== undefined && !slots.some((one) => one.task === blockedTask)) {
+    slots.push({ task: blockedTask, paneId: null, running: false, status: null, held: null });
   }
   return slots;
 }
@@ -813,7 +822,10 @@ export function asTerminal(member: MemberView, terminal: TerminalSlot): MemberVi
   const off: Off = member.stopped ? "stopped" : memberOff === "paused" ? "paused" : "ended";
   const own = !limit || limit.task === undefined || limit.task === terminal.task;
   const status = member.availability;
-  const sibling = (status.state === "blocked" || status.state === "stopping") && status.task !== terminal.task && terminal.running;
+  const sibling =
+    (status.state === "blocked" || status.state === "stopping") &&
+    status.task !== terminal.task &&
+    (terminal.running || status.task !== undefined);
   return {
     ...rest,
     availability: sibling ? { state: "available" } : status,
