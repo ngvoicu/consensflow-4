@@ -85,15 +85,15 @@ fn retired_advisor_input_is_rejected_everywhere_while_advisor_handle_stays_valid
 
     let err = demo
         .board
-        .task_new_given_as(&demo.chief, &demo.project, "T", "B", &ar1.name, Some(MemberRole::Advisor), &[], None)
+        .task_new_given_as(&Caller::Person, &demo.project, "T", "B", &ar1.name, Some(MemberRole::Advisor), &[])
         .unwrap_err()
         .to_string();
     assert!(err.contains("architect"), "{err}");
 
-    let first = demo.board.task_new_given(&demo.chief, &demo.project, "First", "B", &ar1.name).unwrap();
+    let first = demo.board.task_new_given(&Caller::Person, &demo.project, "First", "B", &ar1.name).unwrap();
     let err = demo
         .board
-        .task_new_after(&demo.chief, &demo.project, "Next", "B", first.id, Some(MemberRole::Advisor), &[], None)
+        .task_new_after(&demo.chief, &demo.project, "Next", "B", first.id, Some(MemberRole::Advisor), &[])
         .unwrap_err()
         .to_string();
     assert!(err.contains("architect"), "{err}");
@@ -150,16 +150,7 @@ fn a1_pooling_caps_grandfathering_routes_sole_tier_and_provenance() {
     // Sole-tier ambiguity: pooling spans Standard (ad1..ar2) and Complex (ad4), so omitted tier is refused!
     let err = demo
         .board
-        .task_new_routed_with_needs(
-            &demo.chief,
-            &demo.project,
-            "Ambiguous",
-            "B",
-            MemberRole::Architect,
-            None,
-            &[],
-            None,
-        )
+        .task_new_routed_with_needs(&demo.chief, &demo.project, "Ambiguous", "B", MemberRole::Architect, None, &[])
         .unwrap_err()
         .to_string();
     assert!(err.contains("name the tier too"), "{err}");
@@ -167,20 +158,16 @@ fn a1_pooling_caps_grandfathering_routes_sole_tier_and_provenance() {
     // Named assertion `--to ad1 --role architect` succeeds on a legacy Advisor primary.
     let named = demo
         .board
-        .task_new_given_as(&demo.chief, &demo.project, "Named", "B", "ad1", Some(MemberRole::Architect), &[], None)
+        .task_new_given_as(&Caller::Person, &demo.project, "Named", "B", "ad1", Some(MemberRole::Architect), &[])
         .unwrap();
     assert_eq!(named.assignee, Some(ad1.id));
-    let named_view = demo.board.task_view(&named).unwrap();
-    assert_eq!(named_view.assignee_role, Some(MemberRole::Architect));
+    assert_eq!(demo.board.task_view(&named).unwrap().assignee.as_deref(), Some("ad1"));
 
     // Legacy unassigned `advisor` route in Complex dispatches to `ad4` without rewriting stored `route_role`!
     let legacy_task = demo.board.ledger().task_add(demo.project.id, "Legacy route", "B", 1_000).unwrap();
     demo.board
         .ledger()
-        .task_set_route(
-            legacy_task.id,
-            Some(Route { role: MemberRole::Advisor, tier: Some(Tier::Complex), asked: None }),
-        )
+        .task_set_route(legacy_task.id, Some(Route { role: MemberRole::Advisor, tier: Tier::Complex, asked: None }))
         .unwrap();
     demo.board.ledger().task_line_up(legacy_task.id, 1_000).unwrap();
     // Before dispatch, TaskView projects role -> Architect with stored_role = Some(Advisor).
@@ -220,7 +207,6 @@ fn oe09_upgraded_store_with_legacy_rules_dispatches_architect_work_immediately_a
         let ledger = Ledger::open(&path).unwrap();
         let board = Board::new(ledger, clock.clone());
         let project = started(&board, "/work/demo", Some("Demo"), "p-chief");
-        let chief_caller = board.caller(Some("p-chief")).unwrap();
         let ad1 = seed_legacy_advisor(&board, project.id, "ad1", Tier::Standard);
         let ar1 = board
             .member_add_tiered(
@@ -235,14 +221,11 @@ fn oe09_upgraded_store_with_legacy_rules_dispatches_architect_work_immediately_a
                 "p-ar1",
             )
             .unwrap();
-        let running = board.task_new_given(&chief_caller, &project, "Already running", "B", &ad1.name).unwrap();
+        let running = board.task_new_given(&Caller::Person, &project, "Already running", "B", &ad1.name).unwrap();
         let waiting = board.ledger().task_add(project.id, "Queued legacy", "B", 1_000).unwrap();
         board
             .ledger()
-            .task_set_route(
-                waiting.id,
-                Some(Route { role: MemberRole::Advisor, tier: Some(Tier::Complex), asked: None }),
-            )
+            .task_set_route(waiting.id, Some(Route { role: MemberRole::Advisor, tier: Tier::Complex, asked: None }))
             .unwrap();
         board.ledger().task_line_up(waiting.id, 1_000).unwrap();
 
@@ -289,12 +272,12 @@ fn oe09_upgraded_store_with_legacy_rules_dispatches_architect_work_immediately_a
         board.task_view(&routed).unwrap().slot_wait,
         Some(SlotWait::Busy { member: "ar1".into(), holding: vec![format!("T-{waiting_id}")] })
     );
-    let named = board.task_new_given(&chief, &project, "Named ad1", "B", "ad1").unwrap();
+    let named = board.task_new_given(&Caller::Person, &project, "Named ad1", "B", "ad1").unwrap();
     assert_eq!(named.assignee, Some(ad1_id));
-    let cont = board.task_new_after(&chief, &project, "Follow up", "B", running_id, None, &[], None).unwrap();
+    let cont = board.task_new_after(&chief, &project, "Follow up", "B", running_id, None, &[]).unwrap();
     assert_eq!(cont.continue_from_task_id, Some(running_id));
     let backlog = board.task_new(&chief, &project, "Backlog", "B").unwrap();
-    assert!(board.may_assign(&chief, &project, backlog.id, "ar1").is_ok());
+    assert!(board.may_assign(&Caller::Person, &project, backlog.id, "ar1").is_ok());
 
     // 3. `global_rules_set` edits and clears `architect` identically to any other role, preserving archive.
     let saved = board

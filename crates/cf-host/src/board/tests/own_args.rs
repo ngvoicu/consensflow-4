@@ -268,7 +268,7 @@ impl Harness for PickedInIt {
     }
 }
 
-/// `m-3434`: a lead taking its conversation up keeps the model the person picked in its
+/// `m-3434`: a counsel taking its conversation up keeps the model the person picked in its
 /// terminal, and its own arguments as they were, what the adapter sets itself among them too.
 #[tokio::test]
 async fn a_model_kept_from_the_terminal_keeps_the_members_own_arguments_as_they_were() {
@@ -277,15 +277,15 @@ async fn a_model_kept_from_the_terminal_keeps_the_members_own_arguments_as_they_
     std::fs::write(&record, "{}\n").unwrap();
     let rt = make_runtime_with(tmp.path(), Arc::new(ManualClock::at(NOW)), vec![Arc::new(PickedInIt { record })]);
     let p = project_with_chief(&rt, tmp.path(), "p");
-    let lead = member_on(&rt, &p, "lead1", MemberRole::Lead, "picked", None);
+    let counsel = member_on(&rt, &p, "counsel1", MemberRole::Counsel, "picked", None);
     let own = words("--settings s.json --permission-mode plan --verbose");
     let ledger = rt.board.ledger();
-    ledger.member_change(lead.id, "picked", Some("m1"), None, Some("m1"), &own).unwrap();
-    ledger.conversation_set(lead.id, None, "picked", "conv-1", 1_000).unwrap();
-    ledger.conversation_launched(lead.id, None, Some("m1"), None, 1_000).unwrap();
-    let lead = member(&rt, &p, "lead1");
-    rt.start_pane(&lead, PaneKey::own(lead.id));
-    let kept = member(&rt, &p, "lead1");
+    ledger.member_change(counsel.id, "picked", Some("m1"), None, Some("m1"), &own).unwrap();
+    ledger.conversation_set(counsel.id, None, "picked", "conv-1", 1_000).unwrap();
+    ledger.conversation_launched(counsel.id, None, Some("m1"), None, 1_000).unwrap();
+    let counsel = member(&rt, &p, "counsel1");
+    rt.start_pane(&counsel, PaneKey::own(counsel.id));
+    let kept = member(&rt, &p, "counsel1");
     assert_eq!(kept.model.as_deref(), Some("m2"));
     assert_eq!(kept.args, own);
 }
@@ -293,7 +293,7 @@ async fn a_model_kept_from_the_terminal_keeps_the_members_own_arguments_as_they_
 /// `m-3465`: every local Devin launch is in bypass mode (`--permission-mode dangerous`), with
 /// the member's own arguments kept as they were given, whatever they say of its mode or trust:
 /// started fresh, taken up, after a Switch onto Devin (from another harness, whose own options
-/// do not go along, and on Devin itself) and on an independent Lead.
+/// do not go along, and on Devin itself) and on an independent Counsel.
 #[tokio::test]
 async fn every_devin_launch_is_in_bypass_mode_whatever_its_own_arguments_say() {
     let tmp = tempfile::tempdir().unwrap();
@@ -310,18 +310,18 @@ async fn every_devin_launch_is_in_bypass_mode_whatever_its_own_arguments_say() {
     };
 
     // Fresh, then taken up.
-    let lead = member_on(&rt, &p, "lead1", MemberRole::Lead, "devin", None);
-    set_args(&rt, &lead, &own);
-    let lead = member(&rt, &p, "lead1");
-    rt.start_pane(&lead, PaneKey::own(lead.id));
+    let counsel = member_on(&rt, &p, "counsel1", MemberRole::Counsel, "devin", None);
+    set_args(&rt, &counsel, &own);
+    let counsel = member(&rt, &p, "counsel1");
+    rt.start_pane(&counsel, PaneKey::own(counsel.id));
     assert_eq!(bypassed("fresh").last().map(String::as_str), Some("--verbose"));
-    rt.end_pane(PaneKey::own(lead.id));
-    ledger.conversation_set(lead.id, None, "devin", "four-fall", 1_000).unwrap();
-    rt.start_pane(&lead, PaneKey::own(lead.id));
+    rt.end_pane(PaneKey::own(counsel.id));
+    ledger.conversation_set(counsel.id, None, "devin", "four-fall", 1_000).unwrap();
+    rt.start_pane(&counsel, PaneKey::own(counsel.id));
     let taken_up = bypassed("taken up");
     assert!(taken_up.windows(2).any(|pair| pair == ["--resume", "four-fall"]), "{taken_up:?}");
-    rt.end_pane(PaneKey::own(lead.id));
-    assert_eq!(member(&rt, &p, "lead1").args, own);
+    rt.end_pane(PaneKey::own(counsel.id));
+    assert_eq!(member(&rt, &p, "counsel1").args, own);
 
     // A Switch on Devin itself keeps them all; one from another harness takes none along.
     let switch = |name: &str| BoardCall::MemberSwitch {
@@ -333,29 +333,29 @@ async fn every_devin_launch_is_in_bypass_mode_whatever_its_own_arguments_say() {
         now: true,
         skip_history: false,
     };
-    in_p(&rt, switch("lead1"));
-    assert_eq!(member(&rt, &p, "lead1").args, own);
-    let lead = member(&rt, &p, "lead1");
-    rt.start_pane(&lead, PaneKey::own(lead.id));
+    in_p(&rt, switch("counsel1"));
+    assert_eq!(member(&rt, &p, "counsel1").args, own);
+    let counsel = member(&rt, &p, "counsel1");
+    rt.start_pane(&counsel, PaneKey::own(counsel.id));
     bypassed("switched on devin");
-    rt.end_pane(PaneKey::own(lead.id));
-    let lead2 = member_on(&rt, &p, "lead2", MemberRole::Lead, "claude", None);
-    set_args(&rt, &lead2, &words("--settings s.json --permission-mode plan --permission-mode=normal --verbose"));
-    in_p(&rt, switch("lead2"));
-    let lead2 = member(&rt, &p, "lead2");
-    assert_eq!(lead2.harness, "devin");
-    assert!(lead2.args.is_empty(), "{:?}", lead2.args);
-    rt.start_pane(&lead2, PaneKey::own(lead2.id));
+    rt.end_pane(PaneKey::own(counsel.id));
+    let counsel2 = member_on(&rt, &p, "counsel2", MemberRole::Counsel, "claude", None);
+    set_args(&rt, &counsel2, &words("--settings s.json --permission-mode plan --permission-mode=normal --verbose"));
+    in_p(&rt, switch("counsel2"));
+    let counsel2 = member(&rt, &p, "counsel2");
+    assert_eq!(counsel2.harness, "devin");
+    assert!(counsel2.args.is_empty(), "{:?}", counsel2.args);
+    rt.start_pane(&counsel2, PaneKey::own(counsel2.id));
     bypassed("switched from claude");
-    rt.end_pane(PaneKey::own(lead2.id));
+    rt.end_pane(PaneKey::own(counsel2.id));
 
-    // An independent Lead with its own conflicting settings.
-    let lead3 = member_on(&rt, &p, "lead3", MemberRole::Lead, "devin", None);
-    set_args(&rt, &lead3, &words("--permission-mode=normal --respect-workspace-trust true --verbose"));
-    let lead3 = member(&rt, &p, "lead3");
-    assert_eq!(lead3.harness, "devin");
-    rt.start_pane(&lead3, PaneKey::own(lead3.id));
-    bypassed("independent lead");
+    // An independent Counsel with its own conflicting settings.
+    let counsel3 = member_on(&rt, &p, "counsel3", MemberRole::Counsel, "devin", None);
+    set_args(&rt, &counsel3, &words("--permission-mode=normal --respect-workspace-trust true --verbose"));
+    let counsel3 = member(&rt, &p, "counsel3");
+    assert_eq!(counsel3.harness, "devin");
+    rt.start_pane(&counsel3, PaneKey::own(counsel3.id));
+    bypassed("independent counsel");
 }
 
 /// `BUC-04`: agy says its conversation's title as its line while it works, never what it is

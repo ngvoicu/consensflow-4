@@ -93,7 +93,6 @@ const DURABLE_BOARD_MUTATIONS = new Set([
   "taskEdit",
   "taskAccept",
   "taskRework",
-  "taskCheck",
   "taskFinish",
   "taskCancel",
   "taskDelete",
@@ -149,7 +148,6 @@ function requiresStrictHostId(call: BoardCall): boolean {
     case "taskEdit":
       return call.checks !== undefined;
     case "taskFinish":
-    case "taskCheck":
       return call.memory !== undefined;
     default:
       return false;
@@ -214,11 +212,12 @@ const PROJECT_MEMORY_WITHDRAW: Need = {
     "The reconnected host does not support project memory. It was not sent again; we could not confirm whether the memory entry was withdrawn.",
 };
 
-const projectMemoryAttached = (done: "finished" | "checked"): Need => ({
+const PROJECT_MEMORY_ATTACHED: Need = {
   capability: "project-memory",
   refused: "This host does not support project memory. Nothing was sent.",
-  refusedAgain: `The reconnected host does not support project memory. It was not sent again; we could not confirm whether the task was ${done} or its memory saved.`,
-});
+  refusedAgain:
+    "The reconnected host does not support project memory. It was not sent again. We could not confirm whether the task was finished or its memory saved.",
+};
 
 const taskChecksNeed = (done: "created" | "updated"): Need => ({
   capability: "task-checks",
@@ -319,17 +318,7 @@ function needsOf(call: BoardCall): Need[] {
         needs.push(TASK_OUTCOMES);
       }
       if (call.memory !== undefined) {
-        needs.push(projectMemoryAttached("finished"));
-      }
-      return needs;
-    }
-    case "taskCheck": {
-      const needs: Need[] = [];
-      if (call.outcome === "partial" || call.outcome === "blocked") {
-        needs.push(TASK_OUTCOMES);
-      }
-      if (call.memory !== undefined) {
-        needs.push(projectMemoryAttached("checked"));
+        needs.push(PROJECT_MEMORY_ATTACHED);
       }
       return needs;
     }

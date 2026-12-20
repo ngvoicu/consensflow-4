@@ -45,8 +45,8 @@ const bridge: Bridge = {
         reply: {
           reply: "harnesses",
           harnesses: [
-            { id: "pi", displayName: "Pi", installed: true, canGenerateImages: false, supportsMcp: true },
-            { id: "codex", displayName: "Codex", installed: true, canGenerateImages: true, supportsMcp: true },
+            { id: "pi", displayName: "Pi", installed: true, supportsMcp: true },
+            { id: "codex", displayName: "Codex", installed: true, supportsMcp: true },
           ],
         },
       };
@@ -82,8 +82,6 @@ const bridge: Bridge = {
         reply: {
           reply: "memberRemoved",
           name: call.name,
-          handed_over_tasks: 0,
-          handed_over_messages: 0,
         },
       };
     }
@@ -123,7 +121,6 @@ const task = (id: string, assignee: string | null, state: TaskView["state"]): Ta
   assignee,
   result: null,
   changedAtMs: 0,
-  checked: null,
   routed: null,
 });
 const board = (members: MemberView[], tasks: TaskView[] = []): BoardView => ({
@@ -152,47 +149,29 @@ const drawn = async (node: React.ReactNode) => {
   await act(async () => undefined);
   return page;
 };
-/** A slot by its accessible name: a cell of the tier table, or a tier-less role's own section. */
+/** A slot by its accessible name: one role × tier cell in the tier table. */
 const cell = (page: HTMLElement, slot: string) => {
   const found = page.querySelector<HTMLElement>(`[aria-label='the ${slot} slot']`);
   if (!found) throw new Error(`no slot ${slot}`);
   return found;
 };
-/** Whether `first` comes before `second` in the page. */
-const before = (first: Element, second: Element) => Boolean(first.compareDocumentPosition(second) & Node.DOCUMENT_POSITION_FOLLOWING);
-const TIERED_ROWS = ["worker", "frontend", "architect", "reviewer", "tester"];
+const SLOT_TABLE_ROWS = ["worker", "frontend", "architect", "reviewer", "tester", "designer"];
 /**
- * The owner's structure for Team slots, the same in both dialogs: Leads above the tier table
- * and image designer below it, each outside the table with no cell, column or tier heading of
- * its own; the tier headings directly above Worker.
+ * Uniform Team slots structure in both dialogs: one 6-row × 4-column tier table covering all six
+ * task-taking roles (including Image Designer), with zero tier-less bands or Lead slots.
  */
-const expectTierlessOutsideTheTable = (page: HTMLElement) => {
+const expectUniformSixRoleTable = (page: HTMLElement) => {
   const table = page.querySelector<HTMLTableElement>("table.slots")!;
-  const leads = cell(page, "lead");
-  const designer = cell(page, "image designer");
+  expect(table).not.toBeNull();
   expect([...page.querySelectorAll("table.slots thead th")].map(words)).toEqual(["Role", "critical", "complex", "standard", "light"]);
-  expect([...table.querySelectorAll("tbody tr[data-role]")].map((tr) => tr.getAttribute("data-role"))).toEqual(TIERED_ROWS);
-  // The tier headings are the row directly above Worker: nothing tier-less sits under them.
+  expect([...table.querySelectorAll("tbody tr[data-role]")].map((tr) => tr.getAttribute("data-role"))).toEqual(SLOT_TABLE_ROWS);
   expect(table.tHead?.nextElementSibling).toBe(table.tBodies[0]);
   expect(table.tBodies[0]?.firstElementChild?.getAttribute("data-role")).toBe("worker");
-  for (const band of [leads, designer]) {
-    expect(band.matches("div.slot-band[role='group']")).toBe(true);
-    expect(band.closest("table, tr, td, th, .slots-scroll")).toBeNull();
-    expect(band.querySelector("table, td, th, [colspan]")).toBeNull();
-    expect(band.querySelectorAll("h3.slot-band-title")).toHaveLength(1);
-    // No multi-instance bar and no second count: the heading is the one place it is said.
-    expect(band.querySelector(".slot-count, .slot-add-more, .slot-cards-grid")).toBeNull();
-  }
-  expect(page.querySelectorAll(".slot-band")).toHaveLength(2);
-  expect(table.querySelector("[data-role='lead'], [data-role='designer'], [colspan='4']")).toBeNull();
-  expect(leads.parentElement).toBe(designer.parentElement);
-  expect(leads.parentElement).toBe(table.closest(".slots-scroll")?.parentElement);
-  expect(before(leads, table)).toBe(true);
-  expect(before(table, designer)).toBe(true);
-  return { table, leads, designer };
+  expect(table.tBodies[0]?.lastElementChild?.getAttribute("data-role")).toBe("designer");
+  expect(page.querySelectorAll(".slot-band")).toHaveLength(0);
+  expect(page.querySelector(".slot-role-hint, [data-role='lead'], [colspan='4']")).toBeNull();
+  return table;
 };
-const heading = (band: Element) => words(band.querySelector(".slot-band-title"));
-const hint = (band: Element) => words(band.querySelector(".slot-band-head .slot-role-hint"));
 const button = (within: ParentNode, label: string) => {
   const found =
     within.querySelector<HTMLButtonElement>(`button[aria-label='${label}']`) ??
@@ -225,110 +204,105 @@ describe("Project settings: Leadership & team slots", () => {
     member("w1", { running: true }),
     member("w2", { stopped: true, availability: { state: "stopped" } }),
     member("r2", { role: "reviewer", tier: "complex" }),
-    member("d1", { role: "designer", tier: null, harness: "codex", model: null, effort: null }),
+    member("d1", { role: "designer", tier: "standard", harness: "codex", model: "openai/luna", effort: "low" }),
   ];
 
-  it("shows Leadership at the top, Leads above the 4-tier table of taking roles, and image designer below it", async () => {
+  it("shows Leadership at the top and one uniform 6-role × 4-tier table including image designer", async () => {
     const page = await drawn(<ProjectSettingsDialog bridge={bridge} board={board(team)} onChanged={() => undefined} onClose={() => undefined} />);
     expect(page.querySelector("dialog.dialog-wide")).not.toBeNull();
-    const { leads, designer } = expectTierlessOutsideTheTable(page);
-    // No Lead yet: the heading counts none of five, and the one free place offers the first.
-    expect(heading(leads)).toBe("Leads 0/5");
-    expect(hint(leads)).toBe("no tier · long-lived · one shared queue");
-    expect(leads.querySelectorAll(".slot-card")).toHaveLength(0);
-    expect([...leads.querySelectorAll("button")].map((one) => [one.getAttribute("aria-label"), words(one)])).toEqual([["Hire lead", "Hire"]]);
-    // The one image designer fills its slot: counted, shown, and no further place offered.
-    expect(heading(designer)).toBe("image designer 1/1");
-    expect(hint(designer)).toBe("no tier");
-    expect([...designer.querySelectorAll(".slot-card .member-name")].map(words)).toEqual(["@d1"]);
-    expect(designer.querySelector(".slot-empty, button[aria-label^='Hire']")).toBeNull();
+    expectUniformSixRoleTable(page);
+    const stdDesigner = cell(page, "standard image designer");
+    expect([...stdDesigner.querySelectorAll(".slot-card .member-name")].map(words)).toEqual(["@d1"]);
+    expect(words(button(stdDesigner, "Hire another standard image designer"))).toBe("+ Hire (1/5)");
+    for (const tier of ["critical", "complex", "light"] as const) {
+      expect(button(cell(page, `${tier} image designer`), `Hire ${tier} image designer`)).toBeTruthy();
+    }
     expect([...page.querySelectorAll(".leader-card")].map((one) => one.getAttribute("data-member"))).toEqual(["chief"]);
     expect(page.querySelector(".slot-give")).toBeNull();
   });
 
-  it("shows each Lead once above the table and keeps Hire and Fire in its section", async () => {
-    const twoLeads = [
+  it("manages multi-instance tiered image designers identically to Worker across all 4 tiers", async () => {
+    const designers = [
       member("chief", { role: "chief", tier: null }),
-      member("lead1", { role: "lead", tier: null, running: true }),
-      member("lead2", { role: "lead", tier: null, stopped: true, availability: { state: "stopped" } }),
+      member("d1", { role: "designer", tier: "standard", running: true }),
+      member("d2", { role: "designer", tier: "standard", stopped: true, availability: { state: "stopped" } }),
+      member("d3", { role: "designer", tier: "complex", harness: "codex", model: "openai/luna", effort: "low" }),
       member("w1", {}),
-      member("d1", { role: "designer", tier: null, harness: "codex", model: null, effort: null }),
     ];
-    // The designer is mid-task: its Fire is refused where it stands, outside the table too.
     const page = await drawn(
-      <ProjectSettingsDialog bridge={bridge} board={board(twoLeads, [task("T-9", "d1", "working")])} onChanged={() => undefined} onClose={() => undefined} />,
+      <ProjectSettingsDialog bridge={bridge} board={board(designers, [task("T-9", "d3", "working")])} onChanged={() => undefined} onClose={() => undefined} />,
     );
-    const { table, leads, designer } = expectTierlessOutsideTheTable(page);
-    expect(heading(leads)).toBe("Leads 2/5");
-    expect(leads.querySelector(".slot-band-count")?.getAttribute("title")).toBe("2 of 5 in this slot");
-    // "2/5" is said once in the whole section, and "2×" not at all.
-    expect(words(leads).match(/2\/5/g)).toHaveLength(1);
-    expect(words(leads)).not.toContain("2×");
-    const leadCards = [...leads.querySelectorAll(".slot-band-cards > .slot-card")];
-    expect(leadCards.map((one) => one.getAttribute("data-member"))).toEqual(["lead1", "lead2"]);
-    expect(leadCards.every((one) => one.getAttribute("data-role") === "lead")).toBe(true);
-    expect(words(leadCards[0]!)).toContain("Pi · openai/luna · low");
-    expect(words(leadCards[0]!)).toContain("running");
-    expect(words(leadCards[1]!)).toContain("stopped");
+    const table = expectUniformSixRoleTable(page);
+    const stdCell = cell(page, "standard image designer");
+    expect(words(stdCell.querySelector(".slot-count"))).toBe("2× 2/5");
+    const cards = [...stdCell.querySelectorAll(".slot-holder")];
+    expect(cards.map((one) => one.getAttribute("data-member"))).toEqual(["d1", "d2"]);
+    expect(cards.every((one) => one.getAttribute("data-role") === "designer")).toBe(true);
+    expect(words(cards[0]!)).toContain("Pi · openai/luna · low");
+    expect(words(cards[0]!)).toContain("running");
+    expect(words(cards[1]!)).toContain("stopped");
     const tools = (card: Element) => [...card.querySelectorAll(".slot-tools button")].map((one) => one.getAttribute("aria-label"));
-    expect(tools(leadCards[0]!)).toEqual(["Edit lead1", "Switch lead1"]);
-    expect(tools(leadCards[1]!)).toEqual(["Edit lead2", "Switch lead2"]);
-    expect(button(leadCards[0]!, "Fire lead1").disabled).toBe(false);
-    // The next free place comes after the cards, said without a second count.
-    const free = leads.querySelector(".slot-band-cards > .slot-empty:last-child")!;
-    expect([...leads.querySelectorAll("button[aria-label^='Hire']")].map((one) => [one.getAttribute("aria-label"), words(one)])).toEqual([
-      ["Hire another lead", "+ Hire"],
-    ]);
-    expect(free.contains(button(leads, "Hire another lead"))).toBe(true);
-    // The tier table is untouched: its multi-instance cells keep their own bar and count.
-    expect(words(cell(page, "standard worker"))).toContain("@w1");
-    expect(table.contains(cell(page, "standard worker"))).toBe(true);
-    // The designer's refusal stands on its card in its own section.
-    expect(heading(designer)).toBe("image designer 1/1");
-    expect(words(designer)).toContain("busy on T-9");
-    expect(button(designer, "Fire d1").disabled).toBe(true);
-    expect(button(designer, "Fire d1").title).toBe("d1 still holds T-9: accept or cancel it before firing");
+    expect(tools(cards[0]!)).toEqual(["Edit d1"]);
+    expect(tools(cards[1]!)).toEqual(["Edit d2"]);
+    expect(button(cards[0]!, "Fire d1").disabled).toBe(false);
 
-    // Hire opens inline inside the Leads section, capped at what is left of five, never in the table.
-    await press(leads, "Hire another lead");
-    const hireForm = leads.querySelector(":scope > .slot-open-row form.staff-add")!;
+    // Busy designer in complex tier refuses Fire with exact task reason.
+    const complexCell = cell(page, "complex image designer");
+    expect(words(complexCell)).toContain("busy on T-9");
+    expect(button(complexCell, "Fire d3").disabled).toBe(true);
+    expect(button(complexCell, "Fire d3").title).toBe("d3 still holds T-9: accept or cancel it before firing");
+
+    // Hiring another standard designer opens inline under tr[data-role='designer'], capped at 3 remaining.
+    await press(stdCell, "Hire another standard image designer");
+    const hireForm = table.querySelector("tr[data-role='designer'] + tr.slot-open-row form.staff-add")!;
     expect(hireForm).not.toBeNull();
-    expect(page.querySelectorAll(".slot-open-row")).toHaveLength(1);
-    expect(table.querySelector(".slot-open-row")).toBeNull();
-    expect(words(hireForm.querySelector(".slot-badge"))).toBe("Slot: lead");
+    expect(words(hireForm.querySelector(".slot-badge"))).toBe("Slot: standard image designer");
     expect([...hireForm.querySelectorAll(".slot-count-btn")].map(words)).toEqual(["1×", "2×", "3×"]);
     expect(page.querySelector("select[aria-label='Tier of the new team member']")).toBeNull();
     set(field(page, "Harness for the new team member"), "pi");
     await press(hireForm, "Hire");
-    expect(calls.filter((call) => call.call === "memberAdd")).toMatchObject([{ name: "lead3", role: "lead", tier: null, harness: "pi" }]);
+    expect(calls.filter((call) => call.call === "memberAdd")).toMatchObject([
+      { name: "d4", role: "designer", tier: "standard", harness: "pi", model: "openai/luna", effort: "low", read: "r.1" },
+    ]);
 
-    const asked = (card: Element) => words(card.querySelector(".slot-fire-confirm span"));
-    await press(leads, "Fire lead2");
-    expect(asked(leadCards[1]!)).toBe("Fire @lead2?");
-    await press(leads, "Fire lead1");
-    expect(asked(leadCards[0]!)).toBe("Fire @lead1?");
-    // One question at a time, and nothing of the old handover anywhere.
+    // Inline confirmation on Fire, one at a time, with zero handover UI.
+    await press(stdCell, "Fire d2");
+    expect(words(cards[1]!.querySelector(".slot-fire-confirm span"))).toBe("Fire @d2?");
+    await press(stdCell, "Fire d1");
+    expect(words(cards[0]!.querySelector(".slot-fire-confirm span"))).toBe("Fire @d1?");
     expect(page.querySelectorAll(".slot-fire-confirm")).toHaveLength(1);
     expect(page.querySelector(".staff-add-lead-fire, [aria-label^='Hand over work from']")).toBeNull();
-    expect(leads.querySelector("select")).toBeNull();
     expect(calls.filter((call) => call.call === "memberRemove")).toEqual([]);
   });
 
-  it("offers no further Lead at five of five, and each tier-less section keeps its own empty place", async () => {
-    const full = [member("chief", { role: "chief", tier: null }), ...["lead1", "lead2", "lead3", "lead4", "lead5"].map((name) => member(name, { role: "lead", tier: null }))];
-    const page = await drawn(<ProjectSettingsDialog bridge={bridge} board={board(full)} onChanged={() => undefined} onClose={() => undefined} />);
-    const { leads, designer } = expectTierlessOutsideTheTable(page);
-    expect(heading(leads)).toBe("Leads 5/5");
-    expect(leads.querySelectorAll(".slot-band-cards > .slot-card")).toHaveLength(5);
-    expect(words(leads)).toContain("ready on demand");
-    expect(leads.querySelector(".slot-empty, button[aria-label^='Hire']")).toBeNull();
-    // The image designer's place is empty: one well, with the first hire, and its form opens under it.
-    expect(heading(designer)).toBe("image designer 0/1");
-    expect([...designer.querySelectorAll("button")].map((one) => [one.getAttribute("aria-label"), words(one)])).toEqual([["Hire image designer", "Hire"]]);
-    await press(designer, "Hire image designer");
-    expect(words(designer.querySelector(":scope > .slot-open-row .slot-badge"))).toBe("Slot: image designer");
-    expect(leads.querySelector(".slot-open-row")).toBeNull();
-    expect(page.querySelector("table.slots .slot-open-row")).toBeNull();
+  it("caps image designer at 5/5 per tier, still accepts other tiers, and disables full tiers on Edit", async () => {
+    const fullStandard = [
+      member("chief", { role: "chief", tier: null }),
+      ...["d1", "d2", "d3", "d4", "d5"].map((name) => member(name, { role: "designer", tier: "standard" })),
+      member("d6", { role: "designer", tier: "complex" }),
+    ];
+    const page = await drawn(<ProjectSettingsDialog bridge={bridge} board={board(fullStandard)} onChanged={() => undefined} onClose={() => undefined} />);
+    expectUniformSixRoleTable(page);
+    const stdCell = cell(page, "standard image designer");
+    expect(words(stdCell.querySelector(".slot-count"))).toBe("5× 5/5");
+    expect(stdCell.querySelectorAll(".slot-holder")).toHaveLength(5);
+    expect(stdCell.querySelector("button[aria-label^='Hire']")).toBeNull();
+
+    // Another tier still accepts new hires.
+    const lightCell = cell(page, "light image designer");
+    expect(button(lightCell, "Hire light image designer")).toBeTruthy();
+    await press(lightCell, "Hire light image designer");
+    expect(words(page.querySelector("tr[data-role='designer'] + tr.slot-open-row .slot-badge"))).toBe("Slot: light image designer");
+
+    // Moving d6 into full standard tier is disabled.
+    await press(cell(page, "complex image designer"), "Edit d6");
+    const tier = field(page, "Tier of d6") as HTMLSelectElement;
+    expect([...tier.options].map((option) => [words(option), option.disabled])).toEqual([
+      ["critical", false],
+      ["complex", false],
+      ["standard · full", true],
+      ["light", false],
+    ]);
   });
 
   it("shows a raised holder card with top-right Fire, status, and disables Fire with refusal reason when busy", async () => {
@@ -385,14 +359,6 @@ describe("Project settings: Leadership & team slots", () => {
     expect(calls.filter((call) => call.call === "memberTier")).toEqual([{ call: "memberTier", name: "w1", tier: "complex" }]);
   });
 
-  it("hires tier-less Leads inside Team slots", async () => {
-    const page = await drawn(<ProjectSettingsDialog bridge={bridge} board={board(team)} onChanged={() => undefined} onClose={() => undefined} />);
-    await press(page, "Hire lead");
-    set(field(page, "Harness for the new team member"), "pi");
-    await press(page.querySelector("form.staff-add")!, "Hire");
-    expect(calls.filter((call) => call.call === "memberAdd")).toMatchObject([{ role: "lead", tier: null }]);
-  });
-
   const clockAt = (hour: number, minute: number) => new Date(2027, 0, 13, hour, minute).getTime();
   const NOW = clockAt(15, 0);
   const atNow = () => vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"], now: NOW });
@@ -424,14 +390,14 @@ describe("Project settings: Leadership & team slots", () => {
         limit: { kind: "usage", heading: "Technical provider diagnostic", atMs: NOW },
       }),
       member("w2", { availability: blocked({ kind: "credit", actions: ["verifyAccess"] }) }),
-      member("lead1", { role: "lead", tier: null, availability: blocked({ actions: ["switch"] }) }),
+      member("counsel", { role: "counsel", tier: null, availability: blocked({ actions: ["switch"] }) }),
     ], [task("T-9", "w1", "working")]));
     expect(words(slot(page, "w1"))).toContain("Blocked · Usage limit reached · T-9 · Retry at 15:30");
     expect(words(slot(page, "w1"))).not.toMatch(/busy|ready|running|technical/i);
     expect(words(slot(page, "w2"))).toContain("Blocked · Credits exhausted");
     expect(words(slot(page, "w2"))).not.toMatch(/Try again|Retry at|T-9/);
-    expect(words(slot(page, "lead1"))).not.toMatch(/ready|Try again/i);
-    expect(button(slot(page, "lead1"), "Switch lead1")).toBeTruthy();
+    expect(words(slot(page, "counsel"))).not.toMatch(/ready|Try again/i);
+    expect(button(slot(page, "counsel"), "Switch counsel")).toBeTruthy();
     expect(page.querySelector(".board-cooldowns")).toBeNull();
     expect(page.querySelectorAll('[aria-label^="Try @"]')).toHaveLength(1);
   });
@@ -472,7 +438,7 @@ describe("Project settings: Leadership & team slots", () => {
   it("honors stopped, paused, stopping and unavailable actions, including in the standing seat editor", async () => {
     const team = [
       member("chief", { role: "chief", tier: null, availability: blocked({ actions: [] }) }),
-      member("lead1", { role: "lead", tier: null, availability: { state: "stopping", task: "T-2", to: "lead2" } }),
+      member("counsel", { role: "counsel", tier: null, availability: { state: "stopping", task: "T-2", to: "chief" } }),
       member("w1", { stopped: true, availability: { state: "stopped" } }),
       member("w2", { availability: { state: "paused" } }),
       member("w3", { availability: blocked({ actions: ["reassign"] }) }),
@@ -480,7 +446,7 @@ describe("Project settings: Leadership & team slots", () => {
     const page = await drawn(settings(team));
     expect(words(slot(page, "w1"))).toContain("stopped");
     expect(words(slot(page, "w2"))).toContain("paused");
-    expect(words(slot(page, "lead1"))).toContain("Stopping · T-2 · Moving to @lead2");
+    expect(words(slot(page, "counsel"))).toContain("Stopping · T-2 · Moving to @chief");
     expect(page.querySelector('[aria-label^="Try @"], [aria-label^="Switch "]')).toBeNull();
     await press(page, "Edit chief");
     expect(page.querySelector(".staff-add")?.textContent).not.toContain("Switch");
@@ -559,150 +525,57 @@ describe("Project settings: Leadership & team slots", () => {
     expect(calls.filter((call) => call.call === "memberRemove")).toStrictEqual([{call: "memberRemove", name: "w1"}]);
   });
 
-  describe("lead-fire-guard", () => {
-    const lead = (name: string, over: Partial<MemberView> = {}) => member(name, { role: "lead", tier: null, ...over });
-    // A second standing Lead is always there: the old handover picker was offered only beside one.
-    const leads = [chief(), lead("lead1"), lead("lead2"), member("w1")];
-    /** A task given under a Lead's feature. */
-    const under = (feature: string, id: string, assignee: string | null, state: TaskView["state"]): TaskView => ({
-      ...task(id, assignee, state),
-      parentFeatureId: feature,
-    });
+  describe("busy-fire-guard", () => {
+    const staff = [chief(), member("w1"), member("d1", { role: "designer", tier: "standard" })];
     const show = (members: MemberView[], tasks: TaskView[]) => act(async () => root?.render(settings(members, tasks)));
     const fire = (page: HTMLElement, name: string) => button(slot(page, name), `Fire ${name}`);
     const removes = () => calls.filter((call) => call.call === "memberRemove");
     const teamSlots = (page: HTMLElement) => [...page.querySelectorAll<HTMLElement>("fieldset.project-section")].find((section) => section.querySelector("legend")?.textContent === "Team slots")!;
-    /** Nothing of the old handover: no panel, no picker, and no form or select in Team slots at all. */
-    const expectNoHandover = (page: HTMLElement) => {
-      expect(page.querySelector(".staff-add-lead-fire, [aria-label^='Hand over work from']")).toBeNull();
-      expect(teamSlots(page).querySelector("form, select, .slot-open-row")).toBeNull();
-    };
     afterEach(() => {
       delete (HTMLElement.prototype as { scrollIntoView?: unknown }).scrollIntoView;
     });
-    const HOLDS = "a Lead is fired once it holds no active or queued work";
-    const OWNS = "a Lead is fired once its delegated tasks are finished or cancelled";
 
-    it("disables Fire on a Lead in every state its feature holds it, names the task, and opens nothing", async () => {
-      const page = await drawn(settings(leads));
-      for (const state of ["queued", "working", "waiting", "lined", "reopened", "done"] as const) {
-        await show(leads, [task("T-4", "lead1", state)]);
-        expect([state, fire(page, "lead1").disabled, fire(page, "lead1").title]).toEqual([state, true, `lead1 holds T-4 still: ${HOLDS}`]);
-        await press(slot(page, "lead1"), "Fire lead1");
-        expect(page.querySelector(".slot-fire-confirm")).toBeNull();
-        expectNoHandover(page);
-        expect(fire(page, "lead2").disabled).toBe(false);
+    it("disables Fire on any taking member holding active work and enables it when settled or cancelled", async () => {
+      const page = await drawn(settings(staff));
+      for (const state of ["queued", "working", "waiting", "lined", "done"] as const) {
+        await show(staff, [task("T-4", "d1", state)]);
+        expect([state, fire(page, "d1").disabled, fire(page, "d1").title]).toEqual([
+          state,
+          true,
+          "d1 still holds T-4: accept or cancel it before firing",
+        ]);
+        expect(fire(page, "w1").disabled).toBe(false);
       }
-      // A feature not started, settled or cancelled holds no one.
-      for (const state of ["backlog", "finished", "checked", "cancelled"] as const) {
-        await show(leads, [task("T-4", "lead1", state)]);
-        expect([state, fire(page, "lead1").disabled, fire(page, "lead1").title]).toEqual([state, false, "Fire @lead1"]);
+      for (const state of ["backlog", "finished", "cancelled"] as const) {
+        await show(staff, [task("T-4", "d1", state)]);
+        expect([state, fire(page, "d1").disabled, fire(page, "d1").title]).toEqual([state, false, "Fire @d1"]);
       }
       expect(removes()).toEqual([]);
     });
 
-    it("disables Fire on a Lead whose settled feature still has a delegated task open, until that task is settled", async () => {
-      const page = await drawn(settings(leads));
-      const shown = () => [fire(page, "lead1").disabled, fire(page, "lead1").title];
-      for (const state of ["queued", "working", "waiting", "lined", "done", "reopened"] as const) {
-        await show(leads, [task("T-1", "lead1", "finished"), under("T-1", "T-2", "w1", state)]);
-        expect([state, ...shown()]).toEqual([state, true, `lead1 owns T-2 still: ${OWNS}`]);
-        expect(fire(page, "lead2").disabled).toBe(false);
-      }
-      // However its own feature ended, the task given under it still holds its Lead.
-      for (const ended of ["checked", "cancelled"] as const) {
-        await show(leads, [task("T-1", "lead1", ended), under("T-1", "T-2", "w1", "working")]);
-        expect([ended, ...shown()]).toEqual([ended, true, `lead1 owns T-2 still: ${OWNS}`]);
-      }
-      // Its own open feature is named before what was given under it.
-      await show(leads, [under("T-1", "T-2", "w1", "working"), task("T-1", "lead1", "working")]);
-      expect(shown()).toEqual([true, `lead1 holds T-1 still: ${HOLDS}`]);
-      await press(slot(page, "lead1"), "Fire lead1");
-      expect(page.querySelector(".slot-fire-confirm")).toBeNull();
-      expectNoHandover(page);
-      for (const state of ["finished", "checked", "cancelled", "backlog"] as const) {
-        await show(leads, [task("T-1", "lead1", "finished"), under("T-1", "T-2", state === "backlog" ? null : "w1", state)]);
-        expect([state, ...shown()]).toEqual([state, false, "Fire @lead1"]);
-      }
+    it("blocks confirmation if a member picks up work while the confirm prompt is open, and scrolls host refusals into view", async () => {
+      const page = await drawn(settings(staff));
+      await press(page, "Fire d1");
+      await show(staff, [task("T-11", "d1", "working")]);
+      expect(button(page, "Confirm fire d1").disabled).toBe(true);
+      await press(page, "Confirm fire d1");
       expect(removes()).toEqual([]);
-    });
 
-    it("blocks confirmation if a Lead gets work while the question is open", async () => {
-      const page = await drawn(settings(leads));
-      await press(page, "Fire lead1");
-      await show(leads, [task("T-11", "lead1", "working")]);
-      expect(button(page, "Confirm fire lead1").disabled).toBe(true);
-      await press(page, "Confirm fire lead1");
-      expect(removes()).toEqual([]);
-    });
-
-    it("sends the fire of a Lead held by what the board view cannot show, and shows the host's refusal in Team slots", async () => {
-      // @w1's task was given by lead1 while it held no feature: nothing here links it to its Lead.
-      const refused = `lead1 owns T-7 still: ${OWNS}`;
+      // Host-side refusal surfaces in Team slots and scrolls into view.
+      const refused = "d1 still has an unanswered question";
       answers.memberRemove = () => ({ kind: "error", code: "refused", message: refused });
-      // jsdom scrolls nothing: what the dialog brings into view is recorded here.
       const broughtIntoView: [Element, unknown][] = [];
       HTMLElement.prototype.scrollIntoView = function (this: HTMLElement, how?: unknown) {
         broughtIntoView.push([this, how]);
       };
-      const page = await drawn(settings(leads, [task("T-7", "w1", "working")]));
-      const card = slot(page, "lead1");
-      expect([fire(page, "lead1").disabled, fire(page, "lead1").title]).toEqual([false, "Fire @lead1"]);
-      await press(card, "Fire lead1");
-      expect(removes()).toEqual([]);
-      await press(card, "Confirm fire lead1");
-      expect(removes()).toStrictEqual([{ call: "memberRemove", name: "lead1" }]);
-      expect(removes()[0]).not.toHaveProperty("handover_to");
-      // The host's words, once, in Team slots: nothing is told as done, and the card is as it was.
+      await show(staff, []);
+      await press(slot(page, "d1"), "Confirm fire d1");
+      expect(removes()).toStrictEqual([{ call: "memberRemove", name: "d1" }]);
       expect(told(page)).toEqual({ done: [], failed: [refused] });
       const alert = teamSlots(page).querySelector(":scope > .dialog-refusal[role=alert]")!;
       expect(words(alert)).toBe(refused);
-      // It lands below the whole grid, far from a Lead's card: it is brought into view, once.
       expect(broughtIntoView).toEqual([[alert, { block: "center" }]]);
-      expect(card.querySelector(".slot-fire-confirm")).toBeNull();
-      expect(fire(page, "lead1").disabled).toBe(false);
-      expectNoHandover(page);
     });
-
-    it("asks on the card before firing a free Lead and sends one fire with no handover", async () => {
-      const page = await drawn(settings(leads));
-      const card = slot(page, "lead1");
-      expect([fire(page, "lead1").disabled, fire(page, "lead1").title]).toEqual([false, "Fire @lead1"]);
-      await press(card, "Fire lead1");
-      const asking = card.querySelector(".slot-fire-confirm")!;
-      expect([asking.getAttribute("role"), asking.getAttribute("aria-label"), words(asking.querySelector("span"))]).toEqual([
-        "group", "Confirm firing lead1", "Fire @lead1?",
-      ]);
-      expect([...asking.querySelectorAll("button")].map((one) => [one.getAttribute("aria-label"), words(one)])).toEqual([
-        ["Confirm fire lead1", "Yes, fire"], [null, "Cancel"],
-      ]);
-      expect(page.querySelectorAll(".slot-fire-confirm")).toHaveLength(1);
-      expectNoHandover(page);
-      expect(removes()).toEqual([]);
-      await press(card, "Confirm fire lead1");
-      expect(removes()).toStrictEqual([{ call: "memberRemove", name: "lead1" }]);
-      expect(removes()[0]).not.toHaveProperty("handover_to");
-      expect(told(page)).toEqual({ done: [[null, "Removed @lead1."]], failed: [] });
-      expect(page.querySelector(".slot-fire-confirm")).toBeNull();
-      expectNoHandover(page);
-    });
-
-    it("fires only the selected Lead after explicit confirmation", async () => {
-      const page = await drawn(settings(leads));
-      const card = slot(page, "lead2");
-      await press(card, "Fire lead2");
-      expect(words(card.querySelector(".slot-fire-confirm span"))).toBe("Fire @lead2?");
-      expectNoHandover(page);
-      await press(card, "Cancel");
-      expect(card.querySelector(".slot-fire-confirm")).toBeNull();
-      expect(removes()).toEqual([]);
-      await press(card, "Fire lead2");
-      await press(card, "Confirm fire lead2");
-      expect(removes()).toStrictEqual([{ call: "memberRemove", name: "lead2" }]);
-      expect(removes()[0]).not.toHaveProperty("handover_to");
-      expect(told(page)).toEqual({ done: [[null, "Removed @lead2."]], failed: [] });
-    });
-
   });
 
   it("shows refusal inline inside the open Edit form and refreshes after partial save", async () => {
@@ -733,7 +606,7 @@ describe("Project settings: Leadership & team slots", () => {
     expect(page.querySelector("[role=alert]")).toBeNull();
   });
 
-  it("flushes teamNotify once when closing Project settings after multiple team edits", async () => {
+  it("closes Project settings cleanly after team edits without sending retired teamNotify calls", async () => {
     let closed = 0;
     const page = await drawn(<ProjectSettingsDialog bridge={bridge} board={board(team)} onChanged={() => undefined} onClose={() => (closed += 1)} />);
     await press(page, "Hire light tester");
@@ -742,11 +615,10 @@ describe("Project settings: Leadership & team slots", () => {
     await press(page, "Edit w1");
     set(field(page, "Tier of w1"), "complex");
     await press(page.querySelector("tr.slot-open-row form")!, "Save");
-    // No teamNotify sent mid-edit.
-    expect(calls.filter((call) => call.call === "teamNotify")).toEqual([]);
+    const beforeClose = calls.length;
     await press(page, "Close");
     expect(closed).toBe(1);
-    expect(calls.filter((call) => call.call === "teamNotify")).toEqual([{ call: "teamNotify" }]);
+    expect(calls.length).toBe(beforeClose);
   });
 });
 
@@ -755,7 +627,7 @@ describe("the dev window's made-up board", () => {
     const { FIXTURE_BOARD } = await import("../host/fixture");
     const slots = FIXTURE_BOARD.members
       .filter((one) => takesTasks(one.role))
-      .map((one) => `${one.role} ${one.role === "designer" ? "" : one.tier}`);
+      .map((one) => `${one.role} ${one.tier}`);
     expect(slots.length).toBeGreaterThan(1);
     expect(new Set(slots).size).toBe(slots.length);
   });
@@ -782,65 +654,40 @@ describe("New project: the team's slots", () => {
     ]);
   });
 
-  it("starts with every tier-less place empty and outside the tier table", async () => {
+  it("starts with all six taking roles including image designer in one 4-tier table and zero tier-less bands", async () => {
     const page = await drawn(<NewProjectDialog bridge={bridge} onStarted={() => undefined} onClose={() => undefined} />);
-    const { leads, designer } = expectTierlessOutsideTheTable(page);
-    expect(heading(leads)).toBe("Leads 0/5");
-    expect(heading(designer)).toBe("image designer 0/1");
-    expect([...leads.querySelectorAll("button")].map((one) => one.getAttribute("aria-label"))).toEqual(["Hire lead"]);
-    expect([...designer.querySelectorAll("button")].map((one) => one.getAttribute("aria-label"))).toEqual(["Hire image designer"]);
+    expectUniformSixRoleTable(page);
+    for (const tier of ["critical", "complex", "standard", "light"] as const) {
+      expect(button(cell(page, `${tier} image designer`), `Hire ${tier} image designer`)).toBeTruthy();
+    }
     expect(page.querySelector(".slot-open-row")).toBeNull();
   });
 
-  it("drafts independent Leads in one section outside the tier table with inline Hire", async () => {
+  it("drafts multi-instance image designers across tiers with harness, model and effort just like Worker", async () => {
     const page = await drawn(<NewProjectDialog bridge={bridge} onStarted={() => undefined} onClose={() => undefined} />);
     set(page.querySelector<HTMLInputElement>("input[name='directory']")!, "/work/p");
     set(field(page, "Harness for the Chief"), "pi");
-    await press(page, "Hire lead");
-    // The draft's form opens inside the Leads section, with every instance count still free.
-    const leadsAtFirst = cell(page, "lead");
-    expect(leadsAtFirst.querySelector(":scope > .slot-open-row fieldset")).not.toBeNull();
-    expect(words(leadsAtFirst.querySelector(".slot-open-row .slot-badge"))).toBe("Slot: lead");
-    expect(page.querySelector("select[aria-label='Tier of lead 1']")).toBeNull();
-    set(field(page, "Harness for lead 1"), "pi");
-    const counts = page.querySelectorAll<HTMLButtonElement>('[aria-label="Instances for lead 1"] .slot-count-btn');
+
+    await press(page, "Hire standard image designer");
+    expect(page.querySelector("tr[data-role='designer'] + tr.slot-open-row fieldset")).not.toBeNull();
+    expect(words(page.querySelector(".slot-open-row .slot-badge"))).toBe("Slot: standard image designer");
+    expect(page.querySelector("select[aria-label='Tier of worker 1']")).toBeNull();
+    set(field(page, "Harness for worker 1"), "pi");
+    const counts = page.querySelectorAll<HTMLButtonElement>('[aria-label="Instances for worker 1"] .slot-count-btn');
     expect([...counts].map(words)).toEqual(["1×", "2×", "3×", "4×", "5×"]);
     await act(async () => counts[1]!.click());
+    expect(words(cell(page, "standard image designer").querySelector(".slot-count"))).toBe("2× 2/5");
+    expect([...cell(page, "standard image designer").querySelectorAll(".slot-holder .member-name")].map(words)).toEqual(["@d1", "@d2"]);
 
-    const { table, leads, designer } = expectTierlessOutsideTheTable(page);
-    expect(heading(leads)).toBe("Leads 2/5");
-    expect(hint(leads)).toBe("no tier · long-lived · one shared queue");
-    // The count is the heading's alone: the cards and the free place repeat neither "2/5" nor "2×".
-    expect(words(leads.querySelector(".slot-band-head")).match(/2\/5/g)).toHaveLength(1);
-    expect(words(leads.querySelector(".slot-band-cards"))).not.toMatch(/2\/5|2×/);
-    expect([...leads.querySelectorAll(".slot-band-cards > .slot-card .member-name")].map(words)).toEqual(["@lead1", "@lead2"]);
-    expect([...leads.querySelectorAll(".slot-card .slot-fire")].map((one) => one.getAttribute("aria-label"))).toEqual(["Remove lead1", "Remove lead2"]);
-    expect(words(button(leads, "Hire another lead"))).toBe("+ Hire");
-    expect(leads.querySelector(".slot-band-cards > .slot-empty:last-child button[aria-label='Hire another lead']")).not.toBeNull();
-    expect(page.querySelectorAll(".slot-open-row")).toHaveLength(1);
-    expect(table.querySelector(".slot-open-row")).toBeNull();
-    expect(heading(designer)).toBe("image designer 0/1");
-
-    // The image designer is drafted in its own section below the table; a worker still opens under its row.
-    await press(designer, "Hire image designer");
-    expect(words(cell(page, "image designer").querySelector(":scope > .slot-open-row .slot-badge"))).toBe("Slot: image designer");
-    expect(heading(cell(page, "image designer"))).toBe("image designer 1/1");
-    expect(cell(page, "image designer").querySelector("button[aria-label^='Hire']")).toBeNull();
-    await press(page, "Hire standard worker");
-    expect(page.querySelector("tr[data-role='worker'] + tr.slot-open-row fieldset")).not.toBeNull();
-    expect(page.querySelectorAll(".slot-band .slot-open-row")).toHaveLength(0);
-    expectTierlessOutsideTheTable(page);
-
-    // The image designer was drafted first among the taking roles, so the worker is the second.
-    set(field(page, "Harness for worker 2"), "pi");
+    await press(page, "Hire critical image designer");
+    set(field(page, "Harness for worker 2"), "codex");
     await press(page, "Start project");
     const started = calls.find((call) => call.call === "projectStart");
-    expect(started && started.call === "projectStart" ? started.members.map((one) => [one.name, one.role, one.tier]) : null).toEqual([
-      ["chief", "chief", null],
-      ["lead1", "lead", null],
-      ["lead2", "lead", null],
-      ["d1", "designer", null],
-      ["w1", "worker", "standard"],
+    expect(started && started.call === "projectStart" ? started.members.map((one) => [one.name, one.role, one.tier, one.harness, one.model, one.effort]) : null).toEqual([
+      ["chief", "chief", null, "pi", "openai/luna", "low"],
+      ["d1", "designer", "standard", "pi", "openai/luna", "low"],
+      ["d2", "designer", "standard", "pi", "openai/luna", "low"],
+      ["d3", "designer", "critical", "codex", "openai/luna", "low"],
     ]);
   });
 });
@@ -860,13 +707,14 @@ describe("Architect / Advisor: one role, one row of slots", () => {
       await drawn(<NewProjectDialog bridge={bridge} onStarted={() => undefined} onClose={() => undefined} />),
     ]) {
       const rows = [...page.querySelectorAll<HTMLTableRowElement>("table.slots tbody tr[data-role]")];
-      expect(rows.map((row) => row.getAttribute("data-role"))).toEqual(TIERED_ROWS);
+      expect(rows.map((row) => row.getAttribute("data-role"))).toEqual(SLOT_TABLE_ROWS);
       expect(rows.map((row) => words(row.querySelector("th[scope='row']")))).toEqual([
         "worker",
         "frontend designer",
         "architect / advisor",
         "reviewer",
         "tester",
+        "image designer",
       ]);
       expect(page.querySelector("[data-role='advisor'], [aria-label$='advisor slot']:not([aria-label*='architect'])")).toBeNull();
       expect(button(page, "Hire critical architect / advisor")).toBeTruthy();
@@ -920,6 +768,7 @@ describe("Architect / Advisor: one role, one row of slots", () => {
 it("describes a converted member by its own effective role and tier", () => {
   expect(roleWords(member("w1-backup"))).toBe("standard worker");
   expect(roleWords(member("r2", { role: "reviewer", tier: "complex" }))).toBe("complex reviewer");
+  expect(roleWords(member("d1", { role: "designer", tier: "complex" }))).toBe("complex image designer");
 });
 
 describe("multi-instance role × tier slots (1×–5×)", () => {

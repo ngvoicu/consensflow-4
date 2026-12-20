@@ -62,12 +62,12 @@ const BOARD: BoardView = {
     { name: "ar1", role: "architect", storedRole: "advisor", harness: "claude", model: "opus", effort: null, modelName: null, args: [], paneId: null, running: false, status: null, unread: 0, held: null, off: "ready", stopped: false, startedOn: null, restartsAtRest: false, switchingTo: null, atRest: true, note: null, availability: { state: "available" as const }, tier: "complex", terminals: [] },
   ],
   tasks: [
-    { id: "T-7", title: "Expiry reminders by email", brief: "Send at 08:00 in each household's own time zone, the day before an item expires.", state: "backlog", assignee: null, result: null, changedAtMs: minutesAgo(3 * 24 * 60 + 130), checked: null, routed: null },
-    { id: "T-8", title: "Compare ways to sync lists offline", brief: "Weigh a local queue against a CRDT, and recommend one.", state: "lined", assignee: null, result: null, changedAtMs: minutesAgo(18), checked: null, routed: { role: "architect", tier: "complex", asked: null } },
-    { id: "T-6", title: "Store each household's time zone", brief: "Add households.time_zone (an IANA name) and fill it at sign-up.", state: "queued", assignee: "w3", result: null, changedAtMs: minutesAgo(47), checked: null, routed: null },
-    { id: "T-4", title: "Shopping list page: add, check off, clear done", brief: "The page beside the pantry page, against the list API.", state: "working", assignee: "w1", result: null, changedAtMs: minutesAgo(72), checked: null, routed: null },
-    { id: "T-5", title: "Quantities with decimals round to whole numbers", brief: "Find where the page formats quantities and fix it.", state: "done", assignee: "w2", result: "Formatting keeps one decimal; 3 tests added.", changedAtMs: minutesAgo(9), checked: null, routed: null },
-    { id: "T-2", title: "Shopping list API: add, check off, clear", brief: "", state: "finished", assignee: "w1", result: "64 tests pass.", changedAtMs: minutesAgo(26 * 60), checked: null, routed: null },
+    { id: "T-7", title: "Expiry reminders by email", brief: "Send at 08:00 in each household's own time zone, the day before an item expires.", state: "backlog", assignee: null, result: null, changedAtMs: minutesAgo(3 * 24 * 60 + 130), routed: null },
+    { id: "T-8", title: "Compare ways to sync lists offline", brief: "Weigh a local queue against a CRDT, and recommend one.", state: "lined", assignee: null, result: null, changedAtMs: minutesAgo(18), routed: { role: "architect", tier: "complex", asked: null } },
+    { id: "T-6", title: "Store each household's time zone", brief: "Add households.time_zone (an IANA name) and fill it at sign-up.", state: "queued", assignee: "w3", result: null, changedAtMs: minutesAgo(47), routed: null },
+    { id: "T-4", title: "Shopping list page: add, check off, clear done", brief: "The page beside the pantry page, against the list API.", state: "working", assignee: "w1", result: null, changedAtMs: minutesAgo(72), routed: null },
+    { id: "T-5", title: "Quantities with decimals round to whole numbers", brief: "Find where the page formats quantities and fix it.", state: "done", assignee: "w2", result: "Formatting keeps one decimal; 3 tests added.", changedAtMs: minutesAgo(9), routed: null },
+    { id: "T-2", title: "Shopping list API: add, check off, clear", brief: "", state: "finished", assignee: "w1", result: "64 tests pass.", changedAtMs: minutesAgo(26 * 60), routed: null },
   ],
 };
 /** The made-up board, for a test to look at: its team holds each slot once. */

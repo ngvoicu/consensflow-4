@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-// Deleting finished, checked, and cancelled tasks from the Finished column header and TaskDrawer.
+// Deleting finished and cancelled tasks from the Finished column header and TaskDrawer.
 
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
@@ -54,7 +54,6 @@ const task = (id: string, state: TaskView["state"], extra: Partial<TaskView> = {
   assignee: "w1",
   result: null,
   changedAtMs: 1,
-  checked: null,
   routed: null,
   ...extra,
 });
@@ -105,7 +104,7 @@ function mount(element: React.ReactElement): HTMLElement {
 
 describe("finishedTaskKeepReason", () => {
   // Mirrors the host's keep rule: a finished task stays while any continuation of it is unfinished.
-  it.each(["backlog", "lined", "queued", "working", "waiting", "done", "reopened"] as const)(
+  it.each(["backlog", "lined", "queued", "working", "waiting", "done"] as const)(
     "keeps a finished ancestor while its continuation is %s",
     (state) => {
       const ancestor = task("T-1", "finished");
@@ -115,34 +114,29 @@ describe("finishedTaskKeepReason", () => {
     },
   );
 
-  it.each(["finished", "checked", "cancelled"] as const)("lets a finished ancestor go once its continuation is %s", (state) => {
+  it.each(["finished", "cancelled"] as const)("lets a finished ancestor go once its continuation is %s", (state) => {
     const ancestor = task("T-1", "finished");
     expect(finishedTaskKeepReason(ancestor, [ancestor, task("T-2", state, { continueFrom: "T-1" })])).toBeNull();
   });
 
-  // TO-03: a finished or checked task that came out short of a success holds what needs it, as a
+  // TO-03: a finished task that came out short of a success holds what needs it, as a
   // cancelled one does. Deleting it would drop the need, and its dependent would start.
-  const SHORT = [
-    ["finished", "partial"],
-    ["finished", "blocked"],
-    ["checked", "partial"],
-    ["checked", "blocked"],
-  ] as const;
+  const SHORT = ["partial", "blocked"] as const;
 
-  it.each(SHORT)("keeps a %s task that came out %s while unfinished tasks need it, named in their order", (state, outcome) => {
-    const held = task("T-1", state, { outcome });
+  it.each(SHORT)("keeps a finished task that came out %s while unfinished tasks need it, named in their order", (outcome) => {
+    const held = task("T-1", "finished", { outcome });
     const all = [held, task("T-10", "lined", { needs: ["T-1"] }), task("T-2", "backlog", { needs: ["T-1", "T-1"] }), task("T-3", "finished", { needs: ["T-1"] })];
     expect(finishedTaskKeepReason(held, all)).toBe("needed by unfinished T-2, T-10");
   });
 
-  it.each(["backlog", "lined", "queued", "working", "waiting", "done", "reopened"] as const)("keeps a blocked prerequisite while its dependent is %s", (state) => {
+  it.each(["backlog", "lined", "queued", "working", "waiting", "done"] as const)("keeps a blocked prerequisite while its dependent is %s", (state) => {
     const held = task("T-1", "finished", { outcome: "blocked" });
     expect(finishedTaskKeepReason(held, [held, task("T-2", state, { needs: ["T-1"] })])).toBe("needed by unfinished T-2");
   });
 
-  it.each(SHORT)("lets a %s task that came out %s go once its dependent is over, or no longer needs it", (state, outcome) => {
-    const held = task("T-1", state, { outcome });
-    for (const over of ["finished", "checked", "cancelled"] as const) {
+  it.each(SHORT)("lets a finished task that came out %s go once its dependent is over, or no longer needs it", (outcome) => {
+    const held = task("T-1", "finished", { outcome });
+    for (const over of ["finished", "cancelled"] as const) {
       expect(finishedTaskKeepReason(held, [held, task("T-2", over, { needs: ["T-1"] })])).toBeNull();
     }
     // Its needs were edited: to another task, or to none.
@@ -150,18 +144,13 @@ describe("finishedTaskKeepReason", () => {
     expect(finishedTaskKeepReason(held, [held, task("T-2", "lined")])).toBeNull();
   });
 
-  it.each([
-    ["finished", "success"],
-    ["finished", undefined],
-    ["checked", "success"],
-    ["checked", undefined],
-  ] as const)("lets a %s prerequisite go while an unfinished task needs it, when its outcome is %s", (state, outcome) => {
-    const met = task("T-1", state, outcome ? { outcome } : {});
+  it.each(["success", undefined] as const)("lets a finished prerequisite go while an unfinished task needs it, when its outcome is %s", (outcome) => {
+    const met = task("T-1", "finished", outcome ? { outcome } : {});
     expect(finishedTaskKeepReason(met, [met, task("T-2", "lined", { needs: ["T-1"] })])).toBeNull();
   });
 
   it("says the need before the continuation where both keep a task, as the host does", () => {
-    const held = task("T-1", "checked", { outcome: "partial" });
+    const held = task("T-1", "finished", { outcome: "partial" });
     expect(finishedTaskKeepReason(held, [held, task("T-2", "lined", { needs: ["T-1"], continueFrom: "T-1" })])).toBe("needed by unfinished T-2");
     // Not needed, it is kept by its continuation alone, as any finished task is.
     expect(finishedTaskKeepReason(held, [held, task("T-2", "lined", { continueFrom: "T-1" })])).toBe("pending continuation by T-2");
@@ -205,7 +194,7 @@ describe("deleting finished tasks from the board header", () => {
     const b = makeBoard(
       [
         task("T-1", "finished"),
-        task("T-2", "checked"),
+        task("T-2", "finished"),
         task("T-3", "cancelled"),
         task("T-4", "backlog", { needs: ["T-3"] }),
         task("T-5", "finished"),
@@ -250,9 +239,9 @@ describe("deleting finished tasks from the board header", () => {
     };
     const b = makeBoard([
       task("T-1", "finished", { outcome: "partial" }),
-      task("T-2", "checked", { outcome: "blocked" }),
+      task("T-2", "finished", { outcome: "blocked" }),
       task("T-3", "finished", { outcome: "success" }),
-      task("T-4", "checked"),
+      task("T-4", "finished"),
       // Blocked, and needed by nothing unfinished: deletable as any finished task.
       task("T-5", "finished", { outcome: "blocked" }),
       task("T-6", "lined", { needs: ["T-1", "T-3", "T-4"] }),
@@ -364,11 +353,10 @@ describe("deleting a single finished task from TaskDrawer", () => {
     expect(page.querySelector('[data-delete="ready"] .drawer-hint')?.textContent).toContain("pending continuation by T-10");
   });
 
-  it.each([
-    ["finished", "partial"],
-    ["checked", "blocked"],
-  ] as const)("disables Delete task on a %s task that came out %s while an unfinished task needs it (TO-03)", (state, outcome) => {
-    const keptTask = task("T-9", state, { outcome });
+  it.each(["partial", "blocked"] as const)(
+    "disables Delete task on a finished task that came out %s while an unfinished task needs it (TO-03)",
+    (outcome) => {
+      const keptTask = task("T-9", "finished", { outcome });
     const b = makeBoard([keptTask, task("T-10", "lined", { needs: ["T-9"] })]);
     const page = mount(
       <TaskDrawer bridge={makeHost().bridge} board={b} task={keptTask} onClose={() => undefined} onChanged={() => undefined} />,

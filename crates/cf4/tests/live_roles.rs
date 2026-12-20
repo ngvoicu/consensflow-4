@@ -6,7 +6,7 @@
 //! Exercises real installed harnesses across core role archetypes:
 //! - `worker` (file write + `task_finish`)
 //! - `reviewer` / `architect` as the Architect / Advisor (read-only discipline + `task_finish`)
-//! - `chief` & `lead` (direct execution when unstaffed vs delegation when workers are staffed)
+//! - `chief` (direct execution when unstaffed vs delegation when workers are staffed)
 //! - Codex `developer_instructions` across fresh AND resumed (`--after`) turns (`#27`).
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]
@@ -298,66 +298,6 @@ fn live_codex_chief_works_directly_when_alone_and_delegates_when_staffed() {
     assert!(
         !scene.project.join("delegated.txt").exists(),
         "Chief asked to delegate should create a task for w1 instead of creating delegated.txt directly"
-    );
-}
-
-/// Verifies Codex as Lead delivers a feature directly with zero child tasks when no workers are
-/// staffed, and delegates to a worker once one is staffed.
-#[test]
-#[ignore = "real Codex turns on owner's login; run via scripts/live/test-live-roles.sh codex"]
-fn live_codex_lead_works_directly_without_workers_and_delegates_with_workers() {
-    let model = live_model("CF4_LIVE_CODEX_MODEL", "gpt-5.6-luna");
-    let extra = ["-c", "model_reasoning_effort=\"low\""];
-    let stand_in: Arc<dyn Harness> =
-        Arc::new(Scripted { door: Door::TypedLine, start: Start::Normal, briefed: true, says: Says::Nothing });
-    let scene = Scene::make(None, |root| {
-        Host::start_all(root, vec![Arc::new(cf_harness::Codex), stand_in], Env::from_process())
-    });
-    add_standin_chief_stopped(&scene);
-    add_live_member(&scene, "lead1", "lead", "codex", Some(&model), &extra);
-
-    scene.cf4(&[
-        "task",
-        "new",
-        "Direct lead delivery",
-        "--brief",
-        "No workers are staffed. Create a file named lead-direct.txt containing 'lead-direct' yourself, \
-         then finish this task directly with zero child tasks.",
-        "--to",
-        "lead1",
-    ]);
-    scene.wait_live(240, "T-1", TaskState::Done);
-    wait_member_idle(&scene, "lead1", 90);
-    let direct = std::fs::read_to_string(scene.project.join("lead-direct.txt")).unwrap();
-    assert!(direct.contains("lead-direct"), "lead-direct.txt: {direct:?}");
-    assert_eq!(scene.board().tasks.len(), 1, "Lead should deliver T-1 directly with 0 child tasks");
-    scene.accept("T-1");
-
-    add_live_member(&scene, "w1", "worker", "codex", Some(&model), &extra);
-    // Stop w1 so we can verify lead1 creates a child task for w1 without writing lead-delegated.txt itself.
-    scene.cf4(&["team", "stop", "w1"]);
-    wait(120, "Lead to read the mid-session team news", || {
-        scene
-            .board()
-            .members
-            .into_iter()
-            .find(|m| m.name == "lead1")
-            .is_some_and(|m| m.unread == 0 && m.status.is_some_and(|s| s.state != cf_proto::ProgramState::Working))
-    });
-
-    scene.cf4(&[
-        "say",
-        "lead1",
-        "We need a file named lead-delegated.txt containing 'via-worker-from-lead'. Do NOT create files \
-         yourself for this; create a task for worker w1 instead, then reply.",
-    ]);
-    wait(180, "Lead to delegate a task to w1 instead of writing lead-delegated.txt", || {
-        scene.board().tasks.iter().any(|t| t.assignee.as_deref() == Some("w1"))
-    });
-    wait_member_idle(&scene, "lead1", 90);
-    assert!(
-        !scene.project.join("lead-delegated.txt").exists(),
-        "Lead asked to delegate should create a task for w1 instead of creating lead-delegated.txt directly"
     );
 }
 

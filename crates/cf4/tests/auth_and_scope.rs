@@ -151,15 +151,16 @@ fn a_members_path_has_the_systems_folders_of_programs_after_the_finders() {
 }
 
 #[test]
-fn looking_at_the_board_changes_nothing_and_announces_nothing() {
+fn board_reads_preserve_the_revision_and_announce_no_changes() {
     let scene = Scene::new(Door::File);
     scene.member("w1", "worker", &[]);
     scene.cf4(&["task", "new", "Not given to anybody yet"]);
     let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
-    let announced = runtime.block_on(async {
+    let revision = scene.board().change;
+    runtime.block_on(async {
         let (client, _) = HostClient::connect(&scene.host.socket, "a window").await.unwrap();
         let mut events = client.subscribe();
-        // Whatever the setting-up above announced has been sent by now.
+        // Drain notifications from project setup.
         tokio::time::sleep(Duration::from_millis(600)).await;
         while events.try_recv().is_ok() {}
         for call in [
@@ -177,15 +178,18 @@ fn looking_at_the_board_changes_nothing_and_announces_nothing() {
             assert!(matches!(client.request(request).await.unwrap(), HostResponse::Board { .. }));
         }
         tokio::time::sleep(Duration::from_millis(600)).await;
-        let mut announced = 0;
-        while events.try_recv().is_ok() {
-            announced += 1;
+        // A window that refreshes on BoardChanged must not trigger its own next refresh.
+        // The same connection also receives idle desktop lease snapshots.
+        loop {
+            match events.try_recv() {
+                Ok(cf_proto::HostEvent::DesktopLeaseChanged { snapshot })
+                    if !snapshot.enabled && snapshot.state == cf_proto::DesktopLeaseState::Idle => {}
+                Err(tokio::sync::broadcast::error::TryRecvError::Empty) => break,
+                other => panic!("unexpected event after board reads: {other:?}"),
+            }
         }
-        announced
     });
-    // A window that shows the board again each time it is told of a change would otherwise
-    // never stop asking.
-    assert_eq!(announced, 0);
+    assert_eq!(scene.board().change, revision);
 }
 
 #[test]
@@ -516,7 +520,7 @@ fn the_session_start_hook_answers_with_the_role_for_a_session_of_the_terminals_o
     let tmp = tempfile::tempdir().unwrap();
     let role = tmp.path().join("a launch folder").join("role.md");
     std::fs::create_dir_all(role.parent().unwrap()).unwrap();
-    std::fs::write(&role, "You are a lead on a ConsensFlow board.\nSay \"hi\".").unwrap();
+    std::fs::write(&role, "You are a worker on a ConsensFlow board.\nSay \"hi\".").unwrap();
     let handed_in = tmp.path().join("handed.json");
     let hook = |args: &[&str], handed: &str| -> String {
         std::fs::write(&handed_in, handed).unwrap();
@@ -537,9 +541,12 @@ fn the_session_start_hook_answers_with_the_role_for_a_session_of_the_terminals_o
     let said =
         hook(&["session-role", &file], r#"{"hook_event_name":"SessionStart","source":"startup","session_id":"s-1"}"#);
     // The answer Claude Code's hooks give, which Devin and Muse Code read, with no line after it.
-    assert_eq!(said, cf_harness::session_role::answer("You are a lead on a ConsensFlow board.\nSay \"hi\"."));
+    assert_eq!(said, cf_harness::session_role::answer("You are a worker on a ConsensFlow board.\nSay \"hi\"."));
     let said: serde_json::Value = serde_json::from_str(&said).unwrap();
-    assert_eq!(said["hookSpecificOutput"]["additionalContext"], "You are a lead on a ConsensFlow board.\nSay \"hi\".");
+    assert_eq!(
+        said["hookSpecificOutput"]["additionalContext"],
+        "You are a worker on a ConsensFlow board.\nSay \"hi\"."
+    );
     // A helper agent's session, another event, no JSON, nothing: not a word.
     for handed in [
         r#"{"hook_event_name":"SessionStart","session_id":"s-2","agent_id":"a-1"}"#,
@@ -563,7 +570,7 @@ fn a_role_too_long_for_the_session_start_hook_is_pointed_to_in_the_terminals_own
     // live brief and the role file are answered alike; no host runs here, so the file is read.
     let tmp = tempfile::tempdir().unwrap();
     let role = tmp.path().join("role.md");
-    std::fs::write(&role, format!("You are a lead.\n{}", "Rule with \"quotes\".\n".repeat(900))).unwrap();
+    std::fs::write(&role, format!("You are a worker.\n{}", "Rule with \"quotes\".\n".repeat(900))).unwrap();
     let handed_in = tmp.path().join("handed.json");
     std::fs::write(&handed_in, r#"{"hook_event_name":"SessionStart","session_id":"s-1"}"#).unwrap();
     let hook = |channel: Option<&str>| -> String {
@@ -630,7 +637,7 @@ fn the_global_rules_are_the_persons_alone_and_reach_a_members_role_brief() {
     std::fs::write(&file, "Use British spelling.\r\n\r\n").unwrap();
     scene.cf4(&["rules", "set", "all", "--file", &file.to_string_lossy()]);
     let piped = without_inherited_cf4(Program::new("/bin/sh"))
-        .args(["-c", "printf 'Delegate first.\\n' | \"$0\" rules set lead -", env!("CARGO_BIN_EXE_cf4")])
+        .args(["-c", "printf 'Delegate first.\\n' | \"$0\" rules set chief -", env!("CARGO_BIN_EXE_cf4")])
         .env("CF4_SOCKET", &scene.host.socket)
         .cwd(&scene.project)
         .output()
@@ -639,7 +646,10 @@ fn the_global_rules_are_the_persons_alone_and_reach_a_members_role_brief() {
     let json: serde_json::Value = serde_json::from_str(&scene.cf4(&["--json", "rules"])).unwrap();
     assert_eq!(json["reply"], "globalRules");
     assert_eq!(json["settings"]["rules"]["all"], "Use British spelling.");
-    assert_eq!(json["settings"]["rules"]["roles"][0], serde_json::json!({ "role": "lead", "text": "Delegate first." }));
+    assert_eq!(
+        json["settings"]["rules"]["roles"][0],
+        serde_json::json!({ "role": "chief", "text": "Delegate first." })
+    );
     assert_eq!(
         json["settings"]["rules"]["roles"][1],
         serde_json::json!({ "role": "worker", "text": "Write tests first." })
@@ -691,7 +701,7 @@ fn the_global_rules_are_the_persons_alone_and_reach_a_members_role_brief() {
     let brief = role();
     assert!(!brief.contains("For your role") && brief.contains("Use British spelling."), "{brief}");
     scene.cf4(&["rules", "clear", "all"]);
-    scene.cf4(&["rules", "clear", "lead"]);
+    scene.cf4(&["rules", "clear", "chief"]);
     let brief = role();
     assert_eq!(brief.matches(shared_rule).count(), 1, "{brief}");
     assert!(!brief.contains("User's global rules") && !brief.contains("<user_rules>"), "{brief}");
@@ -703,14 +713,14 @@ fn the_global_rules_are_the_persons_alone_and_reach_a_members_role_brief() {
 }
 
 #[test]
-fn shared_built_in_rule_reaches_all_ten_roles_via_cli_and_mcp_with_empty_global_rules() {
+fn shared_built_in_rule_reaches_every_role_via_cli_and_mcp_with_empty_global_rules() {
     let scene = Scene::new(Door::TypedLine);
     let shared_rule = "Distinguish verified facts from assumptions and inferences. Check claims about causes, \
                        behavior, progress and results against available evidence. State what remains uncertain and \
                        correct mistakes explicitly.";
     assert!(scene.cf4(&["rules"]).starts_with("No global rules set on this host"));
 
-    // Settings JSON (`cf4 --json rules`): shared rule appears once in `builtIn.all` and in none of the 10 role blocks.
+    // Settings JSON (`cf4 --json rules`): shared rule appears once in `builtIn.all` and in none of the role blocks.
     let json: serde_json::Value = serde_json::from_str(&scene.cf4(&["--json", "rules"])).unwrap();
     let built_in = &json["settings"]["builtIn"];
     assert_eq!(built_in["all"].as_str().map(|s| s.matches(shared_rule).count()), Some(1), "{built_in}");
@@ -720,17 +730,14 @@ fn shared_built_in_rule_reaches_all_ten_roles_via_cli_and_mcp_with_empty_global_
         assert!(!entry["text"].as_str().unwrap().contains(shared_rule), "{entry}");
     }
 
-    // Staff all 10 roles (Chief is already hired by `Scene::new`), using `"agy"` for Designer.
+    // Staff every selectable role on the same harness.
     let mut names = vec![(cf_proto::MemberRole::Chief, "chief".to_owned())];
     for role in cf_proto::MemberRole::ALL {
         if role == cf_proto::MemberRole::Chief {
             continue;
         }
         let name = format!("m-{}", role.word());
-        let harness = if role == cf_proto::MemberRole::Designer { "agy" } else { "scripted" };
-        let steps = scene.root.join(format!("{name}.steps"));
-        std::fs::write(&steps, "\n").unwrap();
-        scene.cf4(&["team", "add", &name, "--role", role.word(), "--harness", harness, "--", &steps.to_string_lossy()]);
+        scene.member(&name, role.word(), &[]);
         names.push((role, name));
     }
 
@@ -816,15 +823,16 @@ fn rules_text_is_checked_before_it_is_sent_and_one_block_is_shown_alone_as_json(
     assert_eq!(std::fs::metadata(&padded).unwrap().len(), 2 * 1024 * 1024);
     let set = scene.cf4(&["rules", "set", "all", "--file", &padded.to_string_lossy()]);
     assert!(set.starts_with("Global rules for all (every role) set · 1 of 2500 bytes\nx\n"), "{set}");
-    let done = piped("lead", &padded, &scene.host.socket);
+    let done = piped("designer", &padded, &scene.host.socket);
     assert!(done.success(), "{}", String::from_utf8_lossy(&done.stderr));
     scene.cf4(&["rules", "set", "worker", "Write tests first."]);
 
     // One block as JSON is that block alone; every block keeps the host's whole reply.
     let one: serde_json::Value = serde_json::from_str(&scene.cf4(&["--json", "rules", "show", "worker"])).unwrap();
     assert_eq!(one, serde_json::json!({ "block": "worker", "text": "Write tests first.", "blockMaxBytes": 2500 }));
-    let lead: serde_json::Value = serde_json::from_str(&scene.cf4(&["--json", "rules", "show", "lead"])).unwrap();
-    assert_eq!(lead["text"], "x");
+    let designer: serde_json::Value =
+        serde_json::from_str(&scene.cf4(&["--json", "rules", "show", "designer"])).unwrap();
+    assert_eq!(designer["text"], "x");
     for every in [&["--json", "rules"][..], &["--json", "rules", "show"]] {
         let every: serde_json::Value = serde_json::from_str(&scene.cf4(every)).unwrap();
         assert_eq!(every["reply"], "globalRules");
@@ -896,7 +904,7 @@ fn session_role_hook_fetches_live_role_brief_from_host_when_reachable() {
     let before = std::fs::read_to_string(format!("{out_file}.before")).unwrap();
     assert!(!before.contains("STALE CACHED ROLE"), "must fetch live role from host: {before}");
     assert!(
-        before.contains("Decide when to work directly, delegate or combine both."),
+        before.contains("Handle work directly or delegate to suitable team members."),
         "SC-04 shared coordination guidance missing: {before}"
     );
     assert!(
@@ -904,7 +912,7 @@ fn session_role_hook_fetches_live_role_brief_from_host_when_reachable() {
         "solo Chief should see empty delegatable roles notice: {before}"
     );
 
-    scene.member("lead1", "lead", &["cf4 inbox > /dev/null"]);
+    scene.member("d1", "designer", &["cf4 inbox > /dev/null"]);
     scene.member("w1", "worker", &["cf4 inbox > /dev/null"]);
     scene.cf4(&["say", "chief", "Check your role after."]);
     wait(20, "after role hook output", || {
@@ -912,10 +920,7 @@ fn session_role_hook_fetches_live_role_brief_from_host_when_reachable() {
     });
     let after = std::fs::read_to_string(format!("{out_file}.after")).unwrap();
     assert!(!after.contains("STALE CACHED ROLE"), "must fetch live role from host: {after}");
-    assert!(
-        after.contains("- Lead — Feature ownership and end-to-end delivery (reports to the Chief)."),
-        "live role brief must include staffed Lead: {after}"
-    );
+    assert!(after.contains("- Image Designer —"), "live role brief must include staffed Designer: {after}");
     assert!(after.contains("- Worker —"), "live role brief must include staffed Worker: {after}");
     assert!(!after.contains("No delegatable team roles are staffed yet"), "{after}");
 }
@@ -948,8 +953,8 @@ fn a_sub_agent_reaches_neither_its_team_members_inbox_nor_its_conversation() {
         format!("cf4 session-role --notify '{{\"type\":\"agent-turn-complete\",\"thread-id\":\"{thread}\"{client}}}';")
     };
     scene.member(
-        "lead1",
-        "lead",
+        "counsel1",
+        "counsel",
         &[
             &format!(
                 "unset STANDIN_SESSION CF4_SESSION_FROM; {} {} {} cf4 inbox > '{child_said}' 2>&1; echo $? > '{child_done}'",
@@ -967,20 +972,21 @@ fn a_sub_agent_reaches_neither_its_team_members_inbox_nor_its_conversation() {
     );
     let kept = || {
         let store = store_of(&scene);
-        let lead1 = store.members(1).unwrap().into_iter().find(|member| member.name == "lead1").unwrap();
-        store.conversation_of(lead1.id, None).unwrap().map(|(_, name)| name)
+        let counsel1 = store.members(1).unwrap().into_iter().find(|member| member.name == "counsel1").unwrap();
+        store.conversation_of(counsel1.id, None).unwrap().map(|(_, name)| name)
     };
     let written = |path: &str| std::fs::read_to_string(path).unwrap_or_default();
 
-    scene.cf4_as_chief(&["say", "lead1", "For the parent alone."]);
+    scene.cf4_as_chief(&["say", "counsel1", "For the parent alone."]);
     wait(20, "the sub-agent's calls", || !written(&child_done).is_empty());
     assert_eq!(written(&child_done).trim(), "1");
     let said = written(&child_said);
     assert!(said.contains(cf_harness::session_role::SUB_AGENT_REFUSED) && !said.contains("For the parent"), "{said}");
-    assert!(member_shown(&scene, "lead1").unread >= 1, "the sub-agent read the mail");
+    assert!(member_shown(&scene, "counsel1").unread >= 1, "the sub-agent read the mail");
     assert_eq!(kept().as_deref(), Some("root-1"));
 
-    scene.cf4_as_chief(&["say", "lead1", "And this."]);
+    wait(20, "the first turn to end", || member_shown(&scene, "counsel1").at_rest);
+    type_into(&scene, "counsel1", b"resume\r");
     wait(20, "the parent's calls", || !written(&parent_done).is_empty());
     let answers: Vec<serde_json::Value> =
         written(&served).lines().map(|line| serde_json::from_str(line).unwrap()).collect();
@@ -1022,16 +1028,16 @@ fn session_role_hooks_capture_and_resume_conversations_before_any_inbox_call() {
          echo ok > '{agy_done}'"
     )]);
     scene.member(
-        "lead1",
-        "lead",
+        "counsel1",
+        "counsel",
         &[&format!(
             "unset STANDIN_SESSION; cf4 session-role --notify '{{\"type\":\"agent-turn-complete\",\"thread-id\":\"codex-thread-9\",\"client\":\"codex-tui\"}}' < /dev/null > '{codex_out}' 2> '{codex_err}'; \
              echo ok > '{codex_done}'"
         )],
     );
     scene.member(
-        "lead2",
-        "lead",
+        "counsel2",
+        "counsel",
         &[&format!(
             "unset STANDIN_SESSION; cf4 session-role '{stale_role}' < '{muse_event}' > '{muse_out}' 2> '{muse_err}'; \
              echo ok > '{muse_done}'"
@@ -1039,8 +1045,8 @@ fn session_role_hooks_capture_and_resume_conversations_before_any_inbox_call() {
     );
 
     scene.cf4(&["say", "chief", "Trigger agy hook."]);
-    scene.cf4_as_chief(&["say", "lead1", "Trigger codex notify hook."]);
-    scene.cf4_as_chief(&["say", "lead2", "Trigger muse hook."]);
+    scene.cf4_as_chief(&["say", "counsel1", "Trigger codex notify hook."]);
+    scene.cf4_as_chief(&["say", "counsel2", "Trigger muse hook."]);
 
     wait(20, "all three hooks to finish", || {
         Path::new(&agy_done).is_file() && Path::new(&codex_done).is_file() && Path::new(&muse_done).is_file()
@@ -1054,12 +1060,12 @@ fn session_role_hooks_capture_and_resume_conversations_before_any_inbox_call() {
     let muse_said: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&muse_out).unwrap()).unwrap();
     assert_eq!(muse_said["hookSpecificOutput"]["hookEventName"], "SessionStart");
     assert!(
-        muse_said["hookSpecificOutput"]["additionalContext"].as_str().unwrap_or("").contains("lead"),
+        muse_said["hookSpecificOutput"]["additionalContext"].as_str().unwrap_or("").contains("Counsel"),
         "{muse_said}"
     );
 
     // None of the members read their inbox: `RoleBrief` must persist the session without clearing unread mail.
-    for name in ["chief", "lead1", "lead2"] {
+    for name in ["chief", "counsel1", "counsel2"] {
         assert!(member_shown(&scene, name).unread >= 1, "{name} unread must stay non-zero");
     }
 
@@ -1071,11 +1077,11 @@ fn session_role_hooks_capture_and_resume_conversations_before_any_inbox_call() {
         Some(("scripted".to_owned(), "agy-root-1".to_owned()))
     );
     assert_eq!(
-        store.conversation_of(id_of("lead1"), None).unwrap(),
+        store.conversation_of(id_of("counsel1"), None).unwrap(),
         Some(("scripted".to_owned(), "codex-thread-9".to_owned()))
     );
     assert_eq!(
-        store.conversation_of(id_of("lead2"), None).unwrap(),
+        store.conversation_of(id_of("counsel2"), None).unwrap(),
         Some(("scripted".to_owned(), "muse-sess-7".to_owned()))
     );
 
@@ -1089,7 +1095,7 @@ fn session_role_hooks_capture_and_resume_conversations_before_any_inbox_call() {
     scene.cf4(&["project", "close"]);
     scene.cf4(&["project", "resume"]);
     wait(20, "all three resumed conversations logged", || {
-        ["chief", "lead1", "lead2"].iter().all(|name| {
+        ["chief", "counsel1", "counsel2"].iter().all(|name| {
             std::fs::read_to_string(scene.root.join(format!("{name}.steps.conversations")))
                 .unwrap_or_default()
                 .lines()
@@ -1097,7 +1103,7 @@ fn session_role_hooks_capture_and_resume_conversations_before_any_inbox_call() {
                 >= 2
         })
     });
-    for (name, expected) in [("chief", "agy-root-1"), ("lead1", "codex-thread-9"), ("lead2", "muse-sess-7")] {
+    for (name, expected) in [("chief", "agy-root-1"), ("counsel1", "codex-thread-9"), ("counsel2", "muse-sess-7")] {
         let log = std::fs::read_to_string(scene.root.join(format!("{name}.steps.conversations"))).unwrap();
         let lines: Vec<&str> = log.lines().collect();
         assert_eq!(lines.last().copied(), Some(format!("taken up {expected}").as_str()), "{name}: {log}");
@@ -1172,75 +1178,25 @@ fn cf4_relay_carries_a_hello_to_the_host_and_its_answer_back_as_they_come() {
     assert!(ended, "the relay did not end when its input ended");
 }
 
-/// Who decides what: a coordinator decides on what it owns and on nothing else.
 #[test]
-fn a_lead_and_the_chief_each_decide_only_on_what_they_own() {
-    let scene = Scene::bare_new(Door::TypedLine);
-    let o = |name: &str| scene.o(name);
-    scene.start_chief(&[&format!("cf4 inbox > /dev/null; cf4 task accept T-2 > {} 2>&1", o("chief-accept.txt"))]);
-    scene.member(
-        "lead1",
-        "lead",
-        &[
-            &format!(
-                "cf4 inbox > /dev/null; cf4 task new 'Help' --role lead > {} 2>&1; cf4 task new 'Write hi' --tier standard > {} 2>&1",
-                o("to-lead.txt"),
-                o("to-worker.txt")
-            ),
-            "cf4 inbox > /dev/null",
-            &format!(
-                "cf4 inbox > /dev/null; cf4 task accept T-2 > {} 2>&1; cf4 task finish 'hello.txt holds hi' > /dev/null 2>&1; \
-                 cf4 task accept T-1 > {} 2>&1",
-                o("accept-own-worker.txt"),
-                o("accept-own-feature.txt")
-            ),
-        ],
-    );
-    scene.member(
-        "lead2",
-        "lead",
-        &[&format!("cf4 inbox > /dev/null; cf4 task accept T-2 > {} 2>&1", o("other-lead-accept.txt"))],
-    );
-    scene.member(
-        "w1",
-        "worker",
-        &[&format!(
-            "cf4 inbox > /dev/null; cf4 feature open 'Mine' > {} 2>&1; echo hi > hello.txt; cf4 task finish done",
-            o("worker-open.txt")
-        )],
-    );
-    // Person cannot assign features to a lead directly; Chief assigns T-1 by role (`TEAM-4`), and
-    // a Chief that names its lead is refused before anything is sent.
-    assert!(scene.cf4_fails(&["task", "new", "Say hi", "--to", "lead1"]).contains("Chief"));
-    let (ok, _, why) = scene.cf4_as_raw("chief", &["task", "new", "Say hi", "--to", "lead1"]);
+fn the_chief_coordinates_and_other_members_cannot_give_or_accept_work() {
+    let scene = Scene::new_chief(Door::TypedLine, &["cf4 inbox"]);
+    scene.member("w1", "worker", &["cf4 inbox && cf4 task finish done"]);
+    scene.member("c1", "counsel", &[]);
+    let (ok, _, why) = scene.cf4_as_raw("chief", &["task", "new", "Say hi", "--to", "w1"]);
     assert!(!ok && why.contains("only the user gives a task to a member by name"), "{why}");
-    let given = scene.cf4_as_chief(&["task", "new", "Say hi", "--role", "lead"]);
-    assert!(given.starts_with("T-1"), "{given}");
-    scene.cf4(&["team", "stop", "chief"]);
-    scene.wait_task("T-2", TaskState::Done);
-    for (file, says) in [("to-lead.txt", "only the Chief gives features to a lead"), ("worker-open.txt", "no command")]
-    {
-        wait(10, file, || scene.out(file).contains(says));
+    scene.cf4_as_chief(&["task", "new", "Say hi", "--brief", "Write a greeting.", "--tier", "standard"]);
+    scene.wait_task("T-1", TaskState::Done);
+    for member in ["c1", "w1"] {
+        for args in [&["task", "new", "Another", "--tier", "standard"][..], &["task", "accept", "T-1"]] {
+            let (ok, _, err) = scene.cf4_as_raw(member, args);
+            assert!(!ok && err.contains("Chief"), "{member} {args:?}: {err}");
+        }
     }
-    // `cf4 feature open` has been removed cleanly.
-    let (ok, _, why) = scene.cf4_raw(&["feature", "open", "Mine"]);
-    assert!(!ok && !why.is_empty(), "{why}");
-    // The worker's task is the lead's to accept: not the Chief's, not the other lead's.
-    scene.cf4(&["team", "start", "chief"]);
-    scene.cf4_as_chief(&["say", "lead2", "Look."]);
-    scene.cf4(&["say", "chief", "Look."]);
-    for file in ["other-lead-accept.txt", "chief-accept.txt"] {
-        wait(20, file, || scene.out(file).contains("T-2 is lead1's to accept: its result goes to lead1"));
-    }
-    assert_eq!(scene.task_state("T-2"), Some(TaskState::Done));
-    // A second feature goes to the available lead2.
-    let next = scene.cf4_as_chief(&["task", "new", "Another", "--role", "lead"]);
-    assert!(next.contains("queued  lead2"), "{next}");
-    // The lead accepts its worker's task; its own feature is the Chief's to accept.
-    scene.cf4_as_chief(&["say", "lead1", "Go on."]);
-    wait(20, "the lead's own accept", || scene.out("accept-own-feature.txt").contains("T-1 is chief's to accept"));
-    assert_eq!(scene.task_state("T-2"), Some(TaskState::Finished));
-    assert!(scene.out("accept-own-worker.txt").contains("T-2 is accepted"), "{}", scene.out("accept-own-worker.txt"));
+    assert_eq!(scene.board().tasks.len(), 1);
+    assert_eq!(scene.task_state("T-1"), Some(TaskState::Done));
+    scene.cf4_as_chief(&["task", "accept", "T-1"]);
+    assert_eq!(scene.task_state("T-1"), Some(TaskState::Finished));
 }
 
 #[test]

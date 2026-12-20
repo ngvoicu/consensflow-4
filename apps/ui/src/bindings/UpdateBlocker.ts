@@ -6,7 +6,7 @@
  */
 export type UpdateBlocker = { projectSlug: string, projectName: string, member: string, 
 /**
- * The task its terminal is for (`T-4`); none for a Chief's or a lead's own terminal.
+ * The task its terminal is for (`T-4`); none for a standing member's own terminal.
  */
 task: string | null, 
 /**

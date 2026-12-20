@@ -5,11 +5,20 @@ use cf_proto::MemberRole;
 
 use super::{render_commands_for_capabilities, Channel};
 
+pub(super) fn route(channel: Channel) -> &'static str {
+    match channel {
+        Channel::Cli => {
+            "use `--role` and `--tier` to route work, `--needs` for dependencies and `--after` to continue a session"
+        }
+        Channel::Mcp => {
+            "use `role` and `tier` to route work, `needs` for dependencies and `after` to continue a session"
+        }
+    }
+}
 /// Builds a member's standing role brief for its exact transport (`Channel::Cli` or `Channel::Mcp`).
 ///
 /// Each role file opens with its own `You are **@{name}**` line and may hold `{name}`, `{ask}` and
-/// `{commands}`. A coordinator's file is followed by the shared coordination guidance
-/// (`roles/shared-coordination.md`), the staffed roles and its commands; a task-taking role's by the
+/// `{commands}`. The Chief's file includes `{route}` and is followed by the staffed roles and commands. Task takers get the
 /// shared workflow (`roles/shared-taking.md`). Every brief then includes the shared rule common to
 /// all roles (`roles/shared-all.md`) and ends with the sub-agent rule.
 pub fn role_brief(name: &str, role: MemberRole, held: &[MemberRole], channel: Channel) -> String {
@@ -45,14 +54,9 @@ pub fn role_brief_for_capabilities(
             Channel::Cli => r#"run `cf4 ask "<question>"`"#,
             Channel::Mcp => "call the board's `ask` tool",
         },
-        available_roles: available_roles(role, held),
-        commands: render_commands_for_capabilities(
-            role,
-            channel,
-            held.contains(&MemberRole::Lead),
-            browser_enabled,
-            computer_enabled,
-        ),
+        available_roles: available_roles(held),
+        route: route(channel),
+        commands: render_commands_for_capabilities(role, channel, browser_enabled, computer_enabled),
         guard: match channel {
             Channel::Cli => {
                 "- If a team member's own sub-agent started you (your prompt did not come from the user or the board), \
@@ -70,6 +74,7 @@ pub fn role_brief_for_capabilities(
 
 /// What differs per project, member or channel, for a real brief or for Settings.
 struct Parts {
+    route: &'static str,
     ask: &'static str,
     available_roles: String,
     commands: String,
@@ -83,7 +88,6 @@ struct Parts {
 fn assemble(name: &str, role: MemberRole, parts: &Parts, include_shared_all: bool) -> String {
     let mut brief = fill(role_template(role), name, parts).trim_end().to_owned();
     if role.coordinates() {
-        push_part(&mut brief, &fill(SHARED_COORDINATION, name, parts));
         push_part(&mut brief, &format!("## Available roles\n{}", parts.available_roles));
         push_part(&mut brief, &format!("## Commands\n{}", parts.commands));
     }
@@ -110,15 +114,13 @@ fn fill(template: &str, name: &str, parts: &Parts) -> String {
     template
         .replace("\r\n", "\n")
         .replace("{name}", name)
+        .replace("{route}", parts.route)
         .replace("{ask}", parts.ask)
         .replace("{commands}", &parts.commands)
 }
 
 /// The shared built-in rule given to all roles (shown once under `builtIn.all` in Settings).
 const SHARED_ALL: &str = include_str!("../../roles/shared-all.md");
-
-/// How a Chief and a Lead decide, coordinate and verify, given to both after their own role file.
-const SHARED_COORDINATION: &str = include_str!("../../roles/shared-coordination.md");
 
 /// The workflow and commands every task-taking role is given after its own role file.
 const SHARED_TAKING: &str = include_str!("../../roles/shared-taking.md");
@@ -127,7 +129,6 @@ const SHARED_TAKING: &str = include_str!("../../roles/shared-taking.md");
 fn role_template(role: MemberRole) -> &'static str {
     match role {
         MemberRole::Chief => include_str!("../../roles/chief.md"),
-        MemberRole::Lead => include_str!("../../roles/lead.md"),
         MemberRole::Counsel => include_str!("../../roles/counsel.md"),
         MemberRole::Worker => include_str!("../../roles/worker.md"),
         MemberRole::Frontend => include_str!("../../roles/frontend.md"),
@@ -138,35 +139,23 @@ fn role_template(role: MemberRole) -> &'static str {
     }
 }
 
-/// The roles of `held` that the coordinator `role` can give work to, one line each: Leads (the
-/// Chief's alone), then the task-taking roles.
-fn available_roles(role: MemberRole, held: &[MemberRole]) -> String {
-    let leads = (role == MemberRole::Chief).then_some(MemberRole::Lead);
-    let lines: Vec<String> = leads
+fn available_roles(held: &[MemberRole]) -> String {
+    let lines: Vec<String> = MemberRole::TAKING
         .into_iter()
-        .chain(MemberRole::TAKING)
         .filter(|available| held.iter().any(|h| h.effective() == *available))
         .map(|available| format!("- {}", role_description(available)))
         .collect();
     if lines.is_empty() {
-        no_available_roles(role).to_owned()
+        NO_AVAILABLE_ROLES.to_owned()
     } else {
         lines.join("\n")
     }
 }
 
-/// What the coordinator `role` is told while nobody it can give work to is staffed.
-fn no_available_roles(role: MemberRole) -> &'static str {
-    if role == MemberRole::Chief {
-        "No delegatable team roles are staffed yet — handle work directly."
-    } else {
-        "No task-taking roles are staffed yet — deliver your assigned features directly."
-    }
-}
+const NO_AVAILABLE_ROLES: &str = "No delegatable team roles are staffed yet — handle work directly.";
 
 fn role_description(role: MemberRole) -> &'static str {
     match role {
-        MemberRole::Lead => "Lead — Feature ownership and end-to-end delivery (reports to the Chief).",
         MemberRole::Worker => "Worker — General implementation, bug fixes, integration, scripts and documentation.",
         MemberRole::Frontend => "Frontend — UI/UX implementation, visual design, styling and interactions.",
         MemberRole::Architect | MemberRole::Advisor => {
@@ -209,11 +198,12 @@ pub fn built_in_role_prompts() -> cf_proto::GlobalRules {
 /// One role's brief as [`built_in_role_prompts`] shows it.
 fn built_in_role_prompt(role: MemberRole) -> String {
     let parts = Parts {
+        route: route(Channel::Mcp),
         ask: "use the board's `ask` command (`ask` tool or `cf4 ask`)",
         available_roles: format!(
             "[Only the roles staffed in this project; with none: \"{}\"]\n{}",
-            no_available_roles(role),
-            available_roles(role, &MemberRole::ALL)
+            NO_AVAILABLE_ROLES,
+            available_roles(&MemberRole::ALL)
         ),
         commands: "[This role's board commands: MCP tools or `cf4` commands, whichever its harness is given.]"
             .to_owned(),
@@ -253,11 +243,14 @@ mod tests {
 
     #[test]
     fn role_files_checked_out_with_crlf_fill_as_they_do_with_lf() {
-        let parts =
-            Parts { ask: "ask", available_roles: "- Worker".to_owned(), commands: "- `ask`".to_owned(), guard: "" };
-        for template in
-            MemberRole::ALL.into_iter().map(role_template).chain([SHARED_ALL, SHARED_COORDINATION, SHARED_TAKING])
-        {
+        let parts = Parts {
+            route: "route",
+            ask: "ask",
+            available_roles: "- Worker".to_owned(),
+            commands: "- `ask`".to_owned(),
+            guard: "",
+        };
+        for template in MemberRole::ALL.into_iter().map(role_template).chain([SHARED_ALL, SHARED_TAKING]) {
             let lf = template.replace("\r\n", "\n");
             let crlf = lf.replace('\n', "\r\n");
             assert_ne!(crlf, lf);

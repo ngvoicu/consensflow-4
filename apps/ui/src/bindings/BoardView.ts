@@ -16,7 +16,7 @@ unreadForYou: number,
  */
 change: number, 
 /**
- * Counsel draft messages awaiting the person's approval before delivery to Chief/leads.
+ * Counsel draft messages awaiting the person's approval before delivery to the Chief.
  * Populated for the person only; omitted when empty.
  */
 pendingApprovals?: Array<MessageView>, };

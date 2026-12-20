@@ -14,7 +14,6 @@
   overflow: hidden;
 }
 .terminal-card[data-role="counsel"] .terminal-name { color: #e879f9; }
-.terminal-card[data-role="lead"] .terminal-name { color: #34d399; }
 /* The terminal typed into is lit. */
 .terminal-card[data-focused="true"] {
   border-color: rgba(167, 139, 250, .7);
@@ -30,7 +29,7 @@
   border-bottom: 1px solid var(--line-soft);
   font: 11px var(--mono);
 }
-/* Per-pane horizontal fold (Leads & Counsel stack): keeps mounted PTY alive inside hidden wrap. */
+/* Per-pane horizontal fold (Counsel stack): keeps mounted PTY alive inside hidden wrap. */
 .terminal-fold {
   flex: none;
   display: inline-flex;

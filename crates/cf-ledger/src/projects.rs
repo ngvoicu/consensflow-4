@@ -449,10 +449,8 @@ impl Ledger {
                 "DELETE FROM earlier_conversations WHERE member_id IN (SELECT id FROM members WHERE project_id = ?1)",
             )?
             .execute([id])?;
-            conn.prepare_cached(
-                "UPDATE tasks SET parent_feature_id = NULL, continue_from_task_id = NULL WHERE project_id = ?1",
-            )?
-            .execute([id])?;
+            conn.prepare_cached("UPDATE tasks SET continue_from_task_id = NULL WHERE project_id = ?1")?
+                .execute([id])?;
             conn.prepare_cached("DELETE FROM tasks WHERE project_id = ?1")?.execute([id])?;
             conn.prepare_cached("DELETE FROM members WHERE project_id = ?1")?.execute([id])?;
             conn.prepare_cached("DELETE FROM projects WHERE id = ?1")?.execute([id])?;

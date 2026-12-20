@@ -1,17 +1,7 @@
 //! `cf4-demo-verdict <project folder> [seconds] [file] [word] [task]`: waits for a demo's
-//! feature and says whether it landed (`cf4::demo::look`). Exits 0 when it did; 1 at once
+//! task and says whether it landed (`cf4::demo::look`). Exits 0 when it did; 1 at once
 //! when the task was accepted with the file missing or wrong, and otherwise when the time is up
 //! (600 seconds when none are given), with the reason and the board.
-//!
-//! `cf4-demo-verdict --lead-away <lead> <project folder> [seconds]`: waits for the lead to have
-//! finished one feature and to hold its next while the Chief is stopped, with the finished
-//! one's result the one message for the Chief (`cf4::demo::lead_away`), and prints
-//! `FEATURES T-<a> T-<b>` last when it is.
-//!
-//! `cf4-demo-verdict --lead-demo <lead> <project folder> <seconds> <A> <file> <word> <B> <file>
-//! <word>`: waits for the rest of the Lead demo (`cf4::demo::lead_demo`): A brought to the Chief
-//! once, its defect sent back while B is under way, A finished again, both checked, both files
-//! right, nothing relayed.
 //!
 //! The host is the one `cf4` would use (`CF4_SOCKET`). It only reads.
 
@@ -28,12 +18,7 @@ fn main() -> ExitCode {
     // The one read of the environment.
     let env = Env::from_process();
     let args: Vec<String> = std::env::args().skip(1).collect();
-    match args.first().map(String::as_str) {
-        Some("--lead-away") => return lead_away(&env, &args[1..]),
-        Some("--lead-demo") => return lead_demo(&env, &args[1..]),
-        _ => {}
-    }
-    let Some(project) = args.first().map(PathBuf::from) else {
+    let Some(project) = args.first().filter(|arg| !arg.starts_with("--")).map(PathBuf::from) else {
         let _ = writeln!(io::stderr(), "usage: cf4-demo-verdict <project folder> [seconds] [file] [word] [task]");
         return ExitCode::from(2);
     };
@@ -66,88 +51,6 @@ fn main() -> ExitCode {
             Verdict::Waiting(_) => std::thread::sleep(Duration::from_secs(1)),
         }
     }
-}
-
-/// The board and every message of the project, read at one look.
-fn board_and_log(env: &Env, project: &Path) -> Result<(cf_proto::BoardView, Vec<cf_proto::MessageView>), String> {
-    match (call(env, project, &["board"])?, call(env, project, &["messages", "--all", "--full"])?) {
-        // `cf4 messages --all --full` reads the log back to its start: one page, nothing older left.
-        (BoardReply::Board { board }, BoardReply::LogPage { messages, has_more: false }) => Ok((board, messages)),
-        _ => Err("the board answered something else".to_owned()),
-    }
-}
-
-/// Looks until `judge` passes, fails, or the time is up; says what it found.
-fn wait_for(
-    env: &Env,
-    project: &Path,
-    limit: u64,
-    mut judge: impl FnMut() -> Verdict,
-    passed: impl FnOnce(String) -> String,
-) -> ExitCode {
-    let began = Instant::now();
-    loop {
-        match judge() {
-            Verdict::Passed(what) => {
-                let _ = writeln!(io::stdout().lock(), "{}", passed(what));
-                return ExitCode::SUCCESS;
-            }
-            Verdict::Failed(why) => return failed(env, project, &why),
-            Verdict::Waiting(what) if began.elapsed() >= Duration::from_secs(limit) => {
-                return failed(env, project, &format!("after {limit} s, {what}."));
-            }
-            Verdict::Waiting(_) => std::thread::sleep(Duration::from_secs(1)),
-        }
-    }
-}
-
-fn lead_away(env: &Env, args: &[String]) -> ExitCode {
-    let (Some(lead), Some(project)) = (args.first(), args.get(1).map(PathBuf::from)) else {
-        let _ = writeln!(io::stderr(), "usage: cf4-demo-verdict --lead-away <lead> <project folder> [seconds]");
-        return ExitCode::from(2);
-    };
-    let limit = args.get(2).and_then(|secs| secs.parse().ok()).unwrap_or(600);
-    wait_for(
-        env,
-        &project,
-        limit,
-        || match board_and_log(env, &project) {
-            Ok((board, log)) => cf4::demo::lead_away(&board, &log, lead),
-            Err(why) => Verdict::Waiting(format!("the board does not answer: {why}")),
-        },
-        |features| {
-            let (a, b) = features.split_once(' ').unwrap_or((&features, ""));
-            format!(
-                "LEAD AWAY: {lead} finished {a} while the Chief was stopped, and has {b} in hand; one message waits for the Chief: {a}'s result.\nFEATURES {features}"
-            )
-        },
-    )
-}
-
-fn lead_demo(env: &Env, args: &[String]) -> ExitCode {
-    let [lead, project, limit, a_task, a_file, a_word, b_task, b_file, b_word] = args else {
-        let _ = writeln!(
-            io::stderr(),
-            "usage: cf4-demo-verdict --lead-demo <lead> <project folder> <seconds> <A: T-n> <file> <word> <B: T-n> <file> <word>"
-        );
-        return ExitCode::from(2);
-    };
-    let project = PathBuf::from(project);
-    let a = Asked { task: a_task, file: a_file, word: a_word };
-    let b = Asked { task: b_task, file: b_file, word: b_word };
-    wait_for(
-        env,
-        &project,
-        limit.parse().unwrap_or(900),
-        || match board_and_log(env, &project) {
-            Ok((board, log)) => {
-                let (fa, fb) = (std::fs::read(project.join(a.file)).ok(), std::fs::read(project.join(b.file)).ok());
-                cf4::demo::lead_demo(lead, a, b, &board, &log, (fa.as_deref(), fb.as_deref()))
-            }
-            Err(why) => Verdict::Waiting(format!("the board does not answer: {why}")),
-        },
-        |what| format!("DEMO PASSED: {what}"),
-    )
 }
 
 /// One `cf4 --json` call about the project, as its reply.

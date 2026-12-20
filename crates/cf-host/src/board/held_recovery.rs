@@ -90,15 +90,6 @@ impl BoardRuntime {
                     return Ok(false);
                 }
             }
-        } else if member.role == MemberRole::Lead {
-            // A seat retry cannot release a feature's handoff or wake paused work on its own.
-            if let Some(feature) = ledger.open_task_of(member.id)? {
-                if ledger.pending_handoff_get(feature.id)?.is_some() {
-                    return Ok(false);
-                }
-                return Ok(ledger.project_task_blocked_by_paused_spec(member.project_id, feature.id)?.is_empty()
-                    || self.board.waiting_for(member.id, None)? > 0);
-            }
         }
         Ok(true)
     }

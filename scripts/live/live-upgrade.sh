@@ -4,7 +4,7 @@
 # the copy upgraded: your app and your board (~/.consensflow4-candidate) are not touched. Every
 # process has CONSENSFLOW4_HOME set to a scratch home. No window is opened: the host and cf4 of the
 # app, which ask the board what the window asks.
-#   U1  the old Candidate's host, a project in a scratch folder, a Chief on Codex and lead1 on Pi;
+#   U1  the old Candidate's host, a project in a scratch folder, a Chief on Codex and counsel on Pi;
 #       each told a word to keep, through the board, and takes one small turn;
 #   U2  its host stopped, as the packaging script's install steps say, the team's terminals with it;
 #   U3  this repository's HEAD packaged (scripts/package-candidate.sh) and put over the copy with
@@ -34,7 +34,7 @@ mkdir -p "$OUT/before" "$OUT/after"
 HOST=
 
 cf() { "$BIN/cf4" --project "$PROJECT" "$@"; }
-# How a history names a member: the Chief as "The Chief", a lead by its name.
+# How a history names a member: the Chief as "The Chief", counsel by its name.
 said_by() { if [ "$1" = chief ]; then echo "The Chief"; else echo "$1"; fi; }
 settings_times() {
   for f in .claude/settings.json .claude.json .codex/config.toml .pi/agent/settings.json .config/muse/settings.json \
@@ -58,7 +58,7 @@ host_down() {
 }
 finish() {
   code=$1
-  for name in chief lead1; do cf screen "$name" > "$OUT/after/screen-$name.txt" 2>&1 || true; done
+  for name in chief counsel; do cf screen "$name" > "$OUT/after/screen-$name.txt" 2>&1 || true; done
   [ -z "$HOST" ] || host_down
   settings_times > "$OUT/settings-after.txt"
   changed=$(diff "$OUT/settings-before.txt" "$OUT/settings-after.txt" | sed -n 's/^> //p' | tr '\n' ';')
@@ -129,26 +129,26 @@ settings_times > "$OUT/settings-before.txt"
 ditto "$OLD_APP" "$APP" || fail "the old app could not be copied"
 OLD_BUILD="build $(defaults read "$APP/Contents/Info.plist" CFBundleVersion), $(defaults read "$APP/Contents/Info.plist" CF4SourceRevision | cut -c1-7)"
 
-# U1. The old Candidate: a project, a Chief and lead1, each told a word.
+# U1. The old Candidate: a project, a Chief and counsel, each told a word.
 host_up old
 if cf project add "$PROJECT" --name "Upgrade check" --harness codex --model gpt-6.2-sol --effort low > "$OUT/before/project-add.txt" 2>&1; then
   cf project close > /dev/null 2>&1 || fail "the project could not be closed before its team was added"
-  cf team add lead1 --role lead --harness pi --model openai/gpt-5.6-luna > "$OUT/before/team-add.txt" 2>&1 \
+  cf team add counsel --role counsel --harness pi --model openai/gpt-5.6-luna > "$OUT/before/team-add.txt" 2>&1 \
     || fail "team add: $(head -3 "$OUT/before/team-add.txt")"
 else
   cf project add "$PROJECT" --name "Upgrade check" > "$OUT/before/project-add.txt" 2>&1 || fail "project add: $(head -2 "$OUT/before/project-add.txt")"
   cf project close > /dev/null 2>&1 || fail "the project could not be closed before its team was added"
   cf team add chief --role chief --harness codex --model gpt-6.2-sol --effort low > "$OUT/before/team-add.txt" 2>&1 \
-    && cf team add lead1 --role lead --harness pi --model openai/gpt-5.6-luna >> "$OUT/before/team-add.txt" 2>&1 \
+    && cf team add counsel --role counsel --harness pi --model openai/gpt-5.6-luna >> "$OUT/before/team-add.txt" 2>&1 \
     || fail "team add: $(head -3 "$OUT/before/team-add.txt")"
 fi
 cf project resume > /dev/null 2>&1 || fail "the project could not be resumed"
-at_rest chief lead1
+at_rest chief counsel
 cf say chief "Keep this word for later: amber. Start no task and write to no one. Reply with exactly one line: KEPT." > /dev/null 2>&1 || fail "say to chief"
-cf say lead1 "Keep this word for later: cobalt. Start no task and write to no one. Reply with exactly one line: KEPT." > /dev/null 2>&1 || fail "say to lead1"
-at_rest turn chief lead1
-for name in chief lead1; do cf screen "$name" > "$OUT/before/screen-$name.txt" 2>&1 || true; done
-pass "U1 the old Candidate ($OLD_BUILD): \"Upgrade check\" with a Chief on Codex and lead1 on Pi; each told its word through the board, and took its turn"
+cf say counsel "Keep this word for later: cobalt. Start no task and write to no one. Reply with exactly one line: KEPT." > /dev/null 2>&1 || fail "say to counsel"
+at_rest turn chief counsel
+for name in chief counsel; do cf screen "$name" > "$OUT/before/screen-$name.txt" 2>&1 || true; done
+pass "U1 the old Candidate ($OLD_BUILD): \"Upgrade check\" with a Chief on Codex and counsel on Pi; each told its word through the board, and took its turn"
 
 # U2. Its host stopped, as the install steps say.
 cf --json board > "$OUT/before/board.json" 2>&1
@@ -156,9 +156,10 @@ cf messages --all > "$OUT/before/messages.txt" 2>&1
 cf --json messages --all > "$OUT/before/messages.json" 2>&1
 "$BIN/cf4" project list > "$OUT/before/project-list.txt" 2>&1
 host_down
-# The store's layout number (SQLite's user_version) of the old board: a new build with another
-# brings it up and keeps a copy beside it; one with the same has nothing to bring up.
+# The store's layout number (SQLite's user_version) of the old board: same-layout builds open it
+# directly; incompatible older alpha layouts are refused without modifying the database bytes.
 LAYOUT_OLD=$(sqlite3 "$CONSENSFLOW4_HOME/board.sqlite3" 'PRAGMA user_version' 2> /dev/null)
+OLD_SHA=$(shasum -a 256 "$CONSENSFLOW4_HOME/board.sqlite3" | awk '{print $1}')
 pass "U2 the old host stopped with its team running: $(grep -c '^m-' "$OUT/before/messages.txt") messages"
 
 # U3. This HEAD packaged and put over the copy.
@@ -171,17 +172,21 @@ tail -6 "$RUN/package.txt" > "$OUT/package.txt"
 pass "U3 this Candidate ($NEW_BUILD) packaged and put over the copy with ditto; codesign --verify passed"
 
 # U4. Opened on the old board.
+EXPECTED_LAYOUT=$("$BIN/cf4" --json doctor 2> /dev/null | python3 -I -c 'import json,sys; print(json.load(sys.stdin)["ledger"]["expected_schema_version"])' 2> /dev/null || true)
+if [ -n "$LAYOUT_OLD" ] && [ -n "$EXPECTED_LAYOUT" ] && [ "$LAYOUT_OLD" != "$EXPECTED_LAYOUT" ]; then
+  if "$BIN/cf-host" --socket "$CONSENSFLOW4_HOME/host.sock" > "$OUT/new-host-refused.log" 2>&1; then
+    fail "host unexpectedly opened incompatible layout $LAYOUT_OLD (expected $EXPECTED_LAYOUT)"
+  fi
+  AFTER_SHA=$(shasum -a 256 "$CONSENSFLOW4_HOME/board.sqlite3" | awk '{print $1}')
+  [ "$OLD_SHA" = "$AFTER_SHA" ] || fail "incompatible layout $LAYOUT_OLD database was modified on refusal"
+  pass "U4 incompatible alpha layout $LAYOUT_OLD cleanly refused by layout $EXPECTED_LAYOUT with unchanged database bytes"
+  exit 0
+fi
 host_up new
-KEPT_BESIDE=$(cd "$CONSENSFLOW4_HOME" && ls -d board.sqlite3.layout-* 2> /dev/null | tr '\n' ' ')
 LAYOUT_NEW=$(sqlite3 "$CONSENSFLOW4_HOME/board.sqlite3" 'PRAGMA user_version' 2> /dev/null)
 [ -n "$LAYOUT_OLD" ] && [ -n "$LAYOUT_NEW" ] || fail "the store's layout could not be read (old: $LAYOUT_OLD, new: $LAYOUT_NEW)"
-if [ "$LAYOUT_OLD" != "$LAYOUT_NEW" ]; then
-  [ -n "$KEPT_BESIDE" ] || fail "the store brought from layout $LAYOUT_OLD to $LAYOUT_NEW, and no copy of the old one was kept beside it"
-  KEPT_BESIDE="layout $LAYOUT_OLD to $LAYOUT_NEW, $KEPT_BESIDE kept beside it"
-else
-  [ -z "$KEPT_BESIDE" ] || fail "the same layout $LAYOUT_NEW, and yet a copy was kept: $KEPT_BESIDE"
-  KEPT_BESIDE="the same layout $LAYOUT_NEW: nothing to bring up, no copy"
-fi
+[ "$LAYOUT_OLD" = "$LAYOUT_NEW" ] || fail "unexpected layout change ($LAYOUT_OLD -> $LAYOUT_NEW)"
+KEPT_BESIDE="the same layout $LAYOUT_NEW"
 cf --json board > "$OUT/after/board.json" 2>&1
 cf messages --all > "$OUT/after/messages.txt" 2>&1
 cf --json messages --all > "$OUT/after/messages.json" 2>&1
@@ -214,7 +219,7 @@ same(o, n, "messages")' "$OUT/before/board.json" "$OUT/after/board.json" "$OUT/b
   > "$OUT/after/same.txt" 2>&1 || fail "the board changed across the upgrade: $(cat "$OUT/after/same.txt")"
 python3 -I -c 'import json, sys; b = json.load(open(sys.argv[1]))["board"]; sys.exit(0 if b["project"]["paused"] and not any(m["running"] for m in b["members"]) else 1)' "$OUT/after/board.json" \
   || fail "the project is not paused, with no terminal running, after the upgrade"
-for name in chief lead1; do
+for name in chief counsel; do
   cf history --of "$name" > "$OUT/after/history-$name-before-resume.txt" 2>&1 || fail "history of $name: $(head -2 "$OUT/after/history-$name-before-resume.txt")"
   grep -q "^$(said_by "$name"): .*KEPT" "$OUT/after/history-$name-before-resume.txt" || fail "$name's history does not tell its KEPT from before the upgrade"
 done
@@ -222,12 +227,12 @@ pass "U4 opened on the old board ($KEPT_BESIDE): the messages and the project li
 
 # U5. Resumed: each in its own conversation.
 cf project resume > /dev/null 2>&1 || fail "the project could not be resumed"
-at_rest chief lead1
+at_rest chief counsel
 cf say chief "Which word did I give you to keep earlier? Start no task and write to no one. Reply with exactly that word, in capital letters, and nothing else." > /dev/null 2>&1 || fail "say to chief"
-cf say lead1 "Which word did I give you to keep earlier? Start no task and write to no one. Reply with exactly that word, in capital letters, and nothing else." > /dev/null 2>&1 || fail "say to lead1"
-at_rest turn chief lead1
+cf say counsel "Which word did I give you to keep earlier? Start no task and write to no one. Reply with exactly that word, in capital letters, and nothing else." > /dev/null 2>&1 || fail "say to counsel"
+at_rest turn chief counsel
 sleep 3
-for pair in chief:AMBER lead1:COBALT; do
+for pair in chief:AMBER counsel:COBALT; do
   name=${pair%%:*}; word=${pair#*:}
   cf history --of "$name" > "$OUT/after/history-$name.txt" 2>&1 || fail "history of $name: $(head -2 "$OUT/after/history-$name.txt")"
   grep -q "^$(said_by "$name"): .*$word" "$OUT/after/history-$name.txt" || fail "$name did not answer $word: $(grep "^$(said_by "$name"): " "$OUT/after/history-$name.txt" | tail -2 | tr '\n' ' ')"
@@ -236,5 +241,5 @@ text = open(sys.argv[1], encoding="utf-8").read()
 kept, word = text.find(sys.argv[2] + ": KEPT"), text.find(sys.argv[2] + ": " + sys.argv[3])
 sys.exit(0 if 0 <= kept < word else 1)' "$OUT/after/history-$name.txt" "$(said_by "$name")" "$word" || fail "$name's KEPT is not told before its $word"
 done
-pass "U5 resumed: the Chief answered AMBER and lead1 COBALT, the words from before the upgrade, which the questions did not hold; each history tells KEPT then the word"
+pass "U5 resumed: the Chief answered AMBER and counsel COBALT, the words from before the upgrade, which the questions did not hold; each history tells KEPT then the word"
 finish 0

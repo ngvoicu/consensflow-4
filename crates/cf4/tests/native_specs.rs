@@ -590,12 +590,11 @@ async fn spec_lists_apply_in_turn_and_stop_at_the_first_refusal() {
 }
 
 #[test]
-fn chief_and_lead_keep_specs_and_every_other_role_only_reads_them() {
-    let roles = [MemberRole::Chief, MemberRole::Lead, MemberRole::Counsel].into_iter().chain(MemberRole::TAKING);
-    for role in roles {
+fn only_the_chief_writes_specs_via_member_tools() {
+    for role in MemberRole::ALL {
         let offered: Vec<&str> =
             cf4::catalog::tool_names_for(role).into_iter().filter(|name| name.starts_with("spec_")).collect();
-        if matches!(role, MemberRole::Chief | MemberRole::Lead) {
+        if role == MemberRole::Chief {
             assert_eq!(offered, [&["spec_list", "spec_get"][..], &WRITES].concat(), "{role:?}");
         } else {
             assert_eq!(offered, ["spec_list", "spec_get"], "{role:?}");
@@ -683,7 +682,7 @@ fn chief_and_lead_keep_specs_and_every_other_role_only_reads_them() {
         ),
         ("spec_export", json!({}), BoardCall::NativeSpecExport { slug: None }),
     ] {
-        assert_eq!(cf4::catalog::call_for(MemberRole::Lead, name, &args).unwrap(), call, "{name}");
+        assert_eq!(cf4::catalog::call_for(MemberRole::Chief, name, &args).unwrap(), call, "{name}");
         // Mutations carry an `op_id`; read-only calls carry none.
         let looks = matches!(name, "spec_list" | "spec_get" | "spec_export");
         assert_eq!((call.is_durable_mutation(), call.is_read_only()), (!looks, looks), "{name}");
@@ -731,7 +730,7 @@ fn a_blind_view_never_prints_status_priority_acceptors_tasks_or_memory() {
         seq,
         text: text.into(),
         accepted: true,
-        accepted_by: Some("lead-acceptor".into()),
+        accepted_by: Some("chief-acceptor".into()),
         accepted_at_ms: Some(9),
         needs_recheck: true,
         updated_at_ms: 9,
@@ -787,7 +786,7 @@ fn a_blind_view_never_prints_status_priority_acceptors_tasks_or_memory() {
         "paused",
         "high",
         "Progress",
-        "lead-acceptor",
+        "chief-acceptor",
         "accepted",
         "recheck",
         "[x]",

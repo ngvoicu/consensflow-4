@@ -48,7 +48,7 @@ impl Recorded {
 }
 
 /// A store as an earlier build left it: specs on at the host's level (`tdd-html`) and the
-/// project's (`core-html`), both in [`FOLDER`], with a Chief and a lead on `harness`. The host
+/// project's (`core-html`), both in [`FOLDER`], with a Chief and a Counsel on `harness`. The host
 /// that wrote it is gone; the one given is opened on it again.
 fn legacy_store_opened_again(dir: &Path, harness: &str, open: impl Fn() -> Arc<dyn Harness>) -> Arc<BoardRuntime> {
     let rt = disk_runtime_with(dir, 10_000, open());
@@ -57,7 +57,7 @@ fn legacy_store_opened_again(dir: &Path, harness: &str, open: impl Fn() -> Arc<d
     let p = project_of(&rt, dir, "p");
     rt.board.ledger().project_specs_set(p.id, Some(true), Some(FOLDER), Some(SpecVariant::CoreHtml)).unwrap();
     member_on(&rt, &p, "chief", MemberRole::Chief, harness, None);
-    member_on(&rt, &p, "lead1", MemberRole::Lead, harness, None);
+    member_on(&rt, &p, "guide1", MemberRole::Counsel, harness, None);
     drop(rt);
     disk_runtime_with(dir, 10_000, open())
 }
@@ -93,13 +93,13 @@ async fn no_harness_launch_is_given_specmint_with_legacy_specs_on() {
         let app = rt.board.ledger().app_specs().unwrap();
         assert_eq!((p.effective_specs(&app).on, p.effective_specs(&app).folder.as_str()), (true, FOLDER), "{id}");
         rt.set_paused(p.id, false);
-        for name in ["chief", "lead1"] {
+        for name in ["chief", "guide1"] {
             let member = rt.board.ledger().member_by_name(p.id, name).unwrap().unwrap();
             rt.start_pane(&member, PaneKey::own(member.id));
         }
 
         let seen = seen.lock().unwrap();
-        assert_eq!(seen.len(), 2, "{id}: the Chief and the lead launched");
+        assert_eq!(seen.len(), 2, "{id}: the Chief and Counsel launched");
         for (brief, spec) in seen.iter() {
             for gone in ["Specmint", "specmint", "SKILL.md", "## Project specifications", FOLDER] {
                 assert!(!brief.contains(gone), "{id}: the brief names {gone:?}:\n{brief}");

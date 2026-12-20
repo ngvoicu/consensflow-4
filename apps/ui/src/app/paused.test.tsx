@@ -122,15 +122,15 @@ describe("a paused project on the board", () => {
     expect(page.querySelector(".paused")?.textContent).toContain("p is not paused");
   });
 
-  it("hides individual Start buttons on Lead and Worker rows while the project is paused", () => {
+  it("hides individual Start buttons on taking-role rows while the project is paused", () => {
     const withTeam: BoardView = {
       ...board(true),
       members: [
         chiefMember,
         {
-          name: "lead1",
-          role: "lead",
-          tier: null,
+          name: "fe1",
+          role: "frontend",
+          tier: "standard",
           availability: { state: "available" as const },
           harness: "codex",
           model: null,

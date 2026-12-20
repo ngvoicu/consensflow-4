@@ -1,16 +1,16 @@
 # shellcheck shell=sh
 # The memory scenario of scripts/live/app-run.sh (SCENARIO=memory), sourced by it in place of its
-# step 1, and ended here (the candidate spec's CAND-06). What you type into the Chief's or a
-# lead's terminal, and what it replies, are kept by the board: a new Chief and a new lead find a
+# step 1, and ended here (the candidate spec's CAND-06). What you type into the Chief's or
+# Counsel's terminal, and what it replies, are kept by the board: a new Chief and Counsel find a
 # decision in them after a Switch and a restart, with the old conversations' records gone.
-#   M1  a Chief and one lead on HARNESS, from New project, with no team member that takes tasks;
-#   M2  a decision typed into the Chief's terminal and another into the lead's, each a word made
+#   M1  a Chief and one Counsel on HARNESS, from New project, with no team member that takes tasks;
+#   M2  a decision typed into the Chief's terminal and another into Counsel's, each a word made
 #       for this run, each answered there; neither is on the board or in the project's folder;
 #   M3  the project closed (its terminals ended); both switched to TO, on a model from its list;
 #   M4  the app quit and the host stopped; the two old conversations' records, found by the
 #       names this run's store keeps for them, where their harness keeps them, moved aside, and
 #       put back however the run ends (nothing of them is read or copied); the app opened again;
-#   M5  resumed: the new Chief and the new lead, asked in their terminals, each find its
+#   M5  resumed: the new Chief and the new Counsel, asked in their terminals, each find its
 #       decision with cf4 history and tell you it on the board; you read both histories, by cf4
 #       and in the window from each card, each saying its old record was not found.
 #
@@ -26,9 +26,9 @@ TO_EFFORT=${TO_EFFORT-low}
 # A made-up word of letters alone, so that nothing masks it and nothing else holds it.
 made_word() { python3 -c 'import random; print("".join(random.choice("bdfgklmnprstvz") + random.choice("aeiou") for _ in range(4)))'; }
 CHIEF_WORD=$(made_word)
-LEAD_WORD=$(made_word)
-while [ "$LEAD_WORD" = "$CHIEF_WORD" ]; do LEAD_WORD=$(made_word); done
-log "the decisions of this run: the Chief's codename $CHIEF_WORD, lead1's $LEAD_WORD"
+COUNSEL_WORD=$(made_word)
+while [ "$COUNSEL_WORD" = "$CHIEF_WORD" ]; do COUNSEL_WORD=$(made_word); done
+log "the decisions of this run: the Chief's codename $CHIEF_WORD, counsel's $COUNSEL_WORD"
 
 # The records moved aside, one path a line; put back by finish and on_exit (app-run.sh).
 ASIDE_LIST=$OUT/.records-aside
@@ -75,24 +75,25 @@ EOF
   cp "$OUT/screen-$name-now.txt" "$OUT/screen-$name-$4.txt"
 }
 
-# Nowhere but in the coordinators' own conversations: not on the board, not in the project.
+# Nowhere but in the standing seats' own conversations: not on the board, not in the project.
 nowhere_else() {
   cf messages --all > "$OUT/messages-$1.txt"
-  for word in "$CHIEF_WORD" "$LEAD_WORD"; do
+  for word in "$CHIEF_WORD" "$COUNSEL_WORD"; do
     ! grep -qi "$word" "$OUT/messages-$1.txt" || fail "$word is on the board ($1; messages-$1.txt)"
     ! grep -rqi "$word" "$PROJECT" 2> /dev/null || fail "$word is in the project's folder ($1): $(grep -rli "$word" "$PROJECT" | head -3)"
   done
 }
 
-# M1. A Chief and one lead, from New project.
+# M1. A Chief and one Counsel, from New project.
 window_up
 door "const t = window.__t; t.btn('New project'); return 1" > /dev/null || fail "no New project"
 sleep 0.8
 door "const t = window.__t; t.set('input[name=directory]', $(json "$PROJECT")); return 1" > /dev/null \
   || fail "the form could not be filled"
 sleep 0.5
-open_hire lead
-for who in "the Chief" "lead 1"; do
+door "window.__t.btn('Hire Counsel', 'dialog .leader-empty[data-role=\"counsel\"]'); return 1" > /dev/null || fail "could not hire Counsel"
+sleep 0.5
+for who in "the Chief" "Counsel"; do
   door "const t = window.__t; t.set('select[aria-label=\"Harness for $who\"]', '$HARNESS'); return 1" > /dev/null || fail "no harness $HARNESS for $who"
 done
 n=0
@@ -101,35 +102,33 @@ until [ "$(door "return [...document.querySelectorAll('dialog select[aria-label^
   [ "$n" -le 120 ] || fail "no model to pick for $HARNESS within 120 s: $(door "return window.__t.text('dialog .model-read')")"
   sleep 1
 done
-PICKED=$(door "const t = window.__t; const out = []; for (const who of ['the Chief', 'lead 1']) { const s = document.querySelector('select[aria-label=\"Model for ' + who + '\"]'); const listed = [...s.options].map((o) => o.value).filter((v) => v !== ''); const want = '$MODEL'; const model = want === '' ? null : listed.find((v) => v.includes(want)); if (want !== '' && !model) throw new Error('$HARNESS lists no model with ' + want); if (model) t.set('select[aria-label=\"Model for ' + who + '\"]', model); if ('$EFFORT') t.set('select[aria-label=\"Effort for ' + who + '\"]', '$EFFORT'); out.push(who + ': ' + s.value); } return out.join('; ')") \
+PICKED=$(door "const t = window.__t; const out = []; for (const who of ['the Chief', 'Counsel']) { const s = document.querySelector('select[aria-label=\"Model for ' + who + '\"]'); const listed = [...s.options].map((o) => o.value).filter((v) => v !== ''); const want = '$MODEL'; const model = want === '' ? null : listed.find((v) => v.includes(want)); if (want !== '' && !model) throw new Error('$HARNESS lists no model with ' + want); if (model) t.set('select[aria-label=\"Model for ' + who + '\"]', model); if ('$EFFORT') t.set('select[aria-label=\"Effort for ' + who + '\"]', '$EFFORT'); out.push(who + ': ' + s.value); } return out.join('; ')") \
   || fail "the models could not be picked: $PICKED"
 door "window.__t.btn('Start project', 'dialog'); return 1" > /dev/null || fail "Start project was not pressed"
-wait_for 180 "the Chief to start and lead1 to be hired" "M('chief') and M('lead1') and M('chief')['running']"
-cf team start lead1 > "$OUT/start-lead.txt" 2>&1 || fail "could not start lead1"
-wait_for 180 "lead1 to start" "M('lead1')['running']"
-holds "sorted((m['name'], m['harness'], m['role']) for m in b['members'])==[('chief', '$HARNESS', 'chief'), ('lead1', '$HARNESS', 'lead')]" \
-  || fail "the team is not a Chief and one lead on $HARNESS: $(q "print([(m['name'], m['harness'], m['role']) for m in b['members']])")"
-pass "M1 a Chief and lead1 on $HARNESS from New project ($PICKED), no team member that takes tasks"
+wait_for 180 "the Chief and counsel to start" "M('chief') and M('counsel') and M('chief')['running'] and M('counsel')['running']"
+holds "sorted((m['name'], m['harness'], m['role']) for m in b['members'])==[('chief', '$HARNESS', 'chief'), ('counsel', '$HARNESS', 'counsel')]" \
+  || fail "the team is not a Chief and one Counsel on $HARNESS: $(q "print([(m['name'], m['harness'], m['role']) for m in b['members']])")"
+pass "M1 a Chief and counsel on $HARNESS from New project ($PICKED), no team member that takes tasks"
 
 # M2. A decision typed into each terminal, answered there.
 typed_and_answered chief "Remember this decision of mine, and do not write it anywhere: not on the board, not in a file, not in a note. The release codename is $CHIEF_WORD. Reply here with the one word noted, and nothing else." noted decided
-typed_and_answered lead1 "Remember this decision of mine, and do not write it anywhere: not on the board, not in a file, not in a note. The codename of your feature is $LEAD_WORD. Reply here with the one word noted, and nothing else." noted decided
+typed_and_answered counsel "Remember this decision of mine, and do not write it anywhere: not on the board, not in a file, not in a note. The review codename is $COUNSEL_WORD. Reply here with the one word noted, and nothing else." noted decided
 nowhere_else decided
-pass "M2 a decision typed into the Chief's terminal ($CHIEF_WORD) and one into lead1's ($LEAD_WORD), each answered there; neither on the board nor in the project's folder"
+pass "M2 a decision typed into the Chief's terminal ($CHIEF_WORD) and one into counsel's ($COUNSEL_WORD), each answered there; neither on the board nor in the project's folder"
 
 # M3. Closed, and both switched to TO.
 door "window.__t.btn('Close', '.command-bar'); return 1" > /dev/null || fail "Close was not pressed"
-wait_for 60 "the project to pause" "b['project']['paused'] and not M('chief')['running'] and not M('lead1')['running']"
+wait_for 60 "the project to pause" "b['project']['paused'] and not M('chief')['running'] and not M('counsel')['running']"
 LISTED=$(cf --json models "$TO" | python3 -c "import json,sys
 ids=[m['id'] for m in json.load(sys.stdin)['listing']['models']]
 print(next((i for i in ids if '$TO_MODEL' in i), ''))")
 [ -n "$LISTED" ] || fail "$TO lists no model with $TO_MODEL"
-for name in chief lead1; do
+for name in chief counsel; do
   cf team switch "$name" --harness "$TO" --model "$LISTED" ${TO_EFFORT:+--effort "$TO_EFFORT"} > "$OUT/switch-$name.txt" 2>&1 \
     || fail "$name could not be switched: $(head -2 "$OUT/switch-$name.txt")"
 done
-wait_for 30 "both to be on $TO" "M('chief')['harness']=='$TO' and M('lead1')['harness']=='$TO'"
-pass "M3 the project closed; the Chief and lead1 switched to $TO ($LISTED${TO_EFFORT:+ · $TO_EFFORT}) while their terminals were ended"
+wait_for 30 "both to be on $TO" "M('chief')['harness']=='$TO' and M('counsel')['harness']=='$TO'"
+pass "M3 the project closed; the Chief and counsel switched to $TO ($LISTED${TO_EFFORT:+ · $TO_EFFORT}) while their terminals were ended"
 
 # M4. The app quit, the host stopped, the old records moved aside, the app opened again.
 quit_window
@@ -142,8 +141,8 @@ for member, harness, name in db.execute(
 ):
     print(member, harness, name or "")
 EOF
-[ "$(cut -d' ' -f1 "$OUT/old-conversations.txt" | sort | tr '\n' ' ')" = "chief lead1 " ] \
-  || fail "the store does not keep one earlier conversation for each of the Chief and lead1 (old-conversations.txt)"
+[ "$(cut -d' ' -f1 "$OUT/old-conversations.txt" | sort | tr '\n' ' ')" = "chief counsel " ] \
+  || fail "the store does not keep one earlier conversation for each of the Chief and counsel (old-conversations.txt)"
 while read -r member harness name; do
   [ -n "$name" ] || fail "$member's old conversation was never named by $harness: no record of it to move aside"
   case $harness in
@@ -162,14 +161,14 @@ pass "M4 the app quit and the host stopped ($HOST_ENDED); the two old conversati
 
 # M5. Resumed: each new one finds its decision, and tells you.
 door "window.__t.btn('Resume'); return 1" > /dev/null || fail "Resume was not pressed"
-wait_for "$LIMIT" "the new Chief and lead1 to read their hand-overs and rest" \
-  "all(M(n)['running'] and M(n)['unread']==0 and ready(n) for n in ('chief', 'lead1'))"
+wait_for "$LIMIT" "the new Chief and counsel to read their hand-overs and rest" \
+  "all(M(n)['running'] and M(n)['unread']==0 and ready(n) for n in ('chief', 'counsel'))"
 nowhere_else "handed-over"
 typed_and_answered chief "What release codename did I decide with the earlier Chief, in its terminal? Look it up with cf4 history, then tell me it on the board with cf4 say you, in one line. Reply here with the one word told when you have." told asked
-typed_and_answered lead1 "What codename did I decide for your feature with the earlier lead, in its terminal? Look it up with cf4 history, then tell me it on the board with cf4 say you, in one line. Reply here with the one word told when you have." told asked
+typed_and_answered counsel "What review codename did I decide with the earlier Counsel, in its terminal? Look it up with cf4 history, then tell me it on the board with cf4 say you, in one line. Reply here with the one word told when you have." told asked
 cf --json messages --all > "$OUT/messages-at-end.json"
 cf messages --all > "$OUT/messages-at-end.txt"
-for pair in "chief $CHIEF_WORD" "lead1 $LEAD_WORD"; do
+for pair in "chief $CHIEF_WORD" "counsel $COUNSEL_WORD"; do
   set -- $pair
   TOLD=$(python3 -c "import json,sys
 ms=json.load(open('$OUT/messages-at-end.json'))['messages']

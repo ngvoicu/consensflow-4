@@ -420,7 +420,7 @@ async fn refused_or_half_open_keeps_current() {
         (bind(None, None, None), "member-context-missing"),
         (bind(Some(&pane.pass), None, None), "member-context-missing"),
         (bind(Some("wrong"), Some(pane.role), None), "grant-invalid"),
-        (bind(Some(&pane.pass), Some(MemberRole::Lead), None), "scope-mismatch"),
+        (bind(Some(&pane.pass), Some(MemberRole::Counsel), None), "scope-mismatch"),
     ] {
         let mut other = s.child(&pane).await;
         other.refused(req, code).await;
@@ -724,7 +724,6 @@ async fn global_events_restricted_to_verified_person_sessions() {
                         tier: None,
                         after: None,
                         needs: None,
-                        for_feature: None,
                         checks: None,
                         blind: false,
                     },

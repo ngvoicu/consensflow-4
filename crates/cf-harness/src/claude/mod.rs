@@ -26,7 +26,7 @@ const FLAGS: &[Flag] = &[
     },
     Flag {
         flag: "--disallowedTools AskUserQuestion",
-        why: "withholds the question tool for leads and task takers, who ask on the board",
+        why: "withholds the question tool for task takers, who ask on the board",
     },
     Flag {
         flag: "--append-system-prompt-file <launch folder>/role.md",
@@ -62,7 +62,7 @@ const FLAGS: &[Flag] = &[
               conversation is kept, \
               a quiet SessionStart hook (`cf4 session-role --quiet`; each hook in Claude Code's exec form on Windows, \
               read by no shell) beside the person's own hooks, so that the board hears \
-              the session a `/clear` begins in the terminal; for a Chief, a lead or a Counsel, a \
+              the session a `/clear` begins in the terminal; for the Chief or Counsel, a \
               UserPromptSubmit hook (`cf4 session-role --turn`, in the same form) that hands each \
               turn, as it starts, what changed of the team since its conversation was last told \
               (the whole team, the first time), and a word to read its role brief first where its \
@@ -382,7 +382,7 @@ impl Harness for Claude {
             id: "claude",
             display_name: "Claude Code",
             program: "claude",
-            capabilities: HarnessCapabilities { can_generate_images: false, supports_mcp: true },
+            capabilities: HarnessCapabilities { supports_mcp: true },
             install: InstallPaths {
                 home_dirs: &[&[".local", "bin"], &[".claude", "local"]],
                 windows_local_dir: None,
@@ -1027,7 +1027,7 @@ mod tests {
     #[test]
     fn only_managed_tasks_disable_continuation_at_the_usage_limit() {
         let name = "0d6f4f3e-1111-4222-8333-444455556666";
-        let env = [("CF4_ROLE".to_owned(), "lead".to_owned()), ("CF4_TASK".to_owned(), "7".to_owned())];
+        let env = [("CF4_ROLE".to_owned(), "worker".to_owned()), ("CF4_TASK".to_owned(), "7".to_owned())];
         for conversation in [Some(Conversation::New { name }), Some(Conversation::TakeUp { name }), None] {
             // Same role, project and conversation, with or without a task.
             let mut member = crate::tests::member_launch(&[], true);
@@ -1203,7 +1203,7 @@ mod tests {
         }
     }
 
-    /// `BCC-05`: a Chief's, a lead's or a Counsel's own terminal (`pre_turn`) gets a
+    /// `BCC-05`: a standing terminal (`pre_turn`) gets a
     /// UserPromptSubmit hook, `cf4 session-role --turn`, kept conversation or not: a shell's
     /// command off Windows, the exec form on Windows. Beside the guard and a kept conversation's
     /// SessionStart hook, and no other.

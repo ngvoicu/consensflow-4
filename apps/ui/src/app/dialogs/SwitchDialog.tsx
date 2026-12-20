@@ -15,7 +15,7 @@ export function canSwitchMember(member: MemberView): boolean {
 }
 
 /**
- * Switch: the Chief, a lead or Counsel, to another harness or another model, or to a new session
+ * Switch: the Chief or Counsel, to another harness or another model, or to a new session
  * on what it runs now, which is what the form opens on: sent as it is, whatever its list says now,
  * so a new session waits on no read. By default ("Continue with context") the board writes a
  * reference handover from persisted records; "Start fresh" writes no handover. Its terminal is

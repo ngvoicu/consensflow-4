@@ -1,7 +1,7 @@
 //! Single-source command list per role and channel-aware inbox guidance (`CCB-17`).
 //!
-//! `cf4`'s parity test verifies `commands(role, has_leads)` stays aligned with
-//! `catalog::OPERATIONS` for every role and both `has_leads` values.
+//! `cf4`'s parity test verifies `commands(role)` stays aligned with
+//! `catalog::OPERATIONS` for every role.
 
 use cf_proto::{BoardLinkAction, BoardLinkState, BoardLinkView, MemberRole, MessageKind};
 
@@ -20,25 +20,19 @@ pub struct Command {
 }
 
 /// Canonical ordered command list visible to `role` (matching `catalog::OPERATIONS` order).
-/// For `Chief`, `task_check` is included only when `has_leads` is `true`.
-pub fn commands(role: MemberRole, has_leads: bool) -> Vec<Command> {
-    commands_for(role, has_leads, false)
+pub fn commands(role: MemberRole) -> Vec<Command> {
+    commands_for(role, false)
 }
 
 /// Canonical ordered command list visible to `role`, appending the `browser` command strictly when
 /// `browser_enabled` is `true` and `role` is not `Counsel`.
-pub fn commands_for(role: MemberRole, has_leads: bool, browser_enabled: bool) -> Vec<Command> {
-    commands_for_capabilities(role, has_leads, browser_enabled, false)
+pub fn commands_for(role: MemberRole, browser_enabled: bool) -> Vec<Command> {
+    commands_for_capabilities(role, browser_enabled, false)
 }
 
 /// Canonical ordered command list visible to `role`, conditionally appending `browser` and/or
 /// `desktop` strictly when enabled and `role` is not `Counsel`.
-pub fn commands_for_capabilities(
-    role: MemberRole,
-    has_leads: bool,
-    browser_enabled: bool,
-    computer_enabled: bool,
-) -> Vec<Command> {
+pub fn commands_for_capabilities(role: MemberRole, browser_enabled: bool, computer_enabled: bool) -> Vec<Command> {
     let mut out = vec![
         Command {
             op: "inbox_read",
@@ -78,22 +72,8 @@ pub fn commands_for_capabilities(
     if role.coordinates() {
         out.push(Command {
             op: "task_new",
-            // A lead holding two or more features names the one a task is for.
-            cli: if role == MemberRole::Lead {
-                "cf4 task new \"<title>\" --brief \"<text>\" [--tier <t>] [--role <r>] [--needs <T-12,T-19>] [--after <T-n>] [--checks <T-1,T-2>] [--blind] [--for <T-n>]"
-            } else {
-                "cf4 task new \"<title>\" --brief \"<text>\" [--tier <t>] [--role <r>] [--needs <T-12,T-19>] [--after <T-n>] [--checks <T-1,T-2>] [--blind]"
-            },
-            what: if role == MemberRole::Chief && has_leads {
-                "Create and route a task by tier/role, or a feature to leads (role lead, no tier); after continues an earlier task's member and session. Optional checks link non-blocking review target IDs; blind mode enforces CF4 host/board/memory isolation only (shared workspace files, external tools, and personal harness memory lie outside CF4's host boundary)."
-            } else {
-                "Create and route a task by tier/role; after continues an earlier task's member and session. Optional checks link non-blocking review target IDs; blind mode enforces CF4 host/board/memory isolation only (shared workspace files, external tools, and personal harness memory lie outside CF4's host boundary)."
-            },
-        });
-        out.push(Command {
-            op: "task_assign",
-            cli: "cf4 task assign <T-n> [--role <role>] [--tier <tier>]",
-            what: "Give a backlog or lined task to the first available member of a role and tier (its own route when neither is named), or reassign a task held by a blocked member or an exhausted unread queued task.",
+            cli: "cf4 task new \"<title>\" --brief \"<text>\" [--tier <t>] [--role <r>] [--needs <T-12,T-19>] [--after <T-n>] [--checks <T-1,T-2>] [--blind]",
+            what: "Create a task. Supply a route or after to start work. Otherwise the task stays in Backlog until the user assigns it. Optional checks link non-blocking review target IDs. Blind mode enforces CF4 host/board/memory isolation only (shared workspace files, external tools, and personal harness memory lie outside CF4's host boundary).",
         });
         out.push(Command {
             op: "task_edit",
@@ -107,30 +87,17 @@ pub fn commands_for_capabilities(
             cli: "cf4 task show <T-n>",
             what: "Read a task's brief, state, dependencies, and result.",
         },
-        MemberRole::Lead => Command {
-            op: "task_show",
-            cli: "cf4 task show [T-n]",
-            what: "Read a task or your open feature (omit id for the feature you hold).",
-        },
         _ => Command {
             op: "task_show",
             cli: "cf4 task show [T-n]",
             what: "Re-read the task you hold (or another task by id).",
         },
     });
-    if role.holds_work() {
-        out.push(if role == MemberRole::Lead {
-            Command {
+    if role.takes_tasks() {
+        out.push(Command {
                 op: "task_finish",
                 cli: "cf4 task finish [T-n] [--outcome success|partial|blocked] [--memory <kind> --topic <t> [--summary \"...\"] [--basis ...] [--limitation ...] [--verdict ...] [--attempt ...] [--supersedes M-n]] \"<result>\"",
-                what: "Finish your feature and send its single result to the Chief (name T-n when finishing a reworked feature; optional outcome and optional atomic project-memory entry).",
-            }
-        } else {
-            Command {
-                op: "task_finish",
-                cli: "cf4 task finish [--outcome success|partial|blocked] [--memory <kind> --topic <t> [--summary \"...\"] [--basis ...] [--limitation ...] [--verdict ...] [--attempt ...] [--supersedes M-n]] \"<result>\"",
                 what: "Report your finished result to your delegator (optional outcome and optional atomic project-memory entry).",
-            }
         });
     }
     if role.coordinates() {
@@ -142,36 +109,18 @@ pub fn commands_for_capabilities(
         out.push(Command {
             op: "task_rework",
             cli: "cf4 task rework <T-n> \"<what to change>\"",
-            what: if role == MemberRole::Chief && has_leads {
-                "Send a done task back for changes, or reopen a lead's finished feature with a defect."
-            } else {
-                "Send a done task back for changes."
-            },
+            what: "Send a done task back for changes.",
         });
-    }
-    if role == MemberRole::Chief && has_leads {
-        out.push(Command {
-            op: "task_check",
-            cli: "cf4 task check <T-n> [--outcome success|partial|blocked] [--memory <kind> --topic <t> [--summary \"...\"] [--basis ...] [--limitation ...] [--verdict ...] [--attempt ...] [--supersedes M-n]] \"<what you verified>\"",
-            what: "Record what you verified of a lead's finished feature (optional outcome override and optional atomic project-memory entry).",
-        });
-    }
-    if role.coordinates() {
         out.push(Command {
             op: "task_cancel",
             cli: "cf4 task cancel <T-n> [\"<reason>\"]",
-            what: "Cancel an unfinished task and free its slot. A feature's unfinished tasks go with it; any other task that needs it waits until its needs are edited or it is cancelled.",
+            what: "Cancel an unfinished task and free its slot. Any other task that needs it waits until its needs are edited or it is cancelled.",
         });
         out.push(Command { op: "answer", cli: "cf4 answer <m-n> \"<answer>\"", what: "Answer a blocking question." });
     }
     if !role.is_counsel() {
         out.push(match role {
             MemberRole::Chief => Command { op: "ask", cli: "cf4 ask \"<question>\"", what: "Ask the user a question." },
-            MemberRole::Lead => Command {
-                op: "ask",
-                cli: "cf4 ask [T-n] \"<question>\"",
-                what: "Ask the Chief a blocking question about a feature.",
-            },
             _ => Command {
                 op: "ask",
                 cli: "cf4 ask \"<question>\"",
@@ -187,11 +136,6 @@ pub fn commands_for_capabilities(
                 "Message a team member (include task id for a worker task) or `person` (the user).",
                 "To `T-n`: added to its brief until its member reads it."
             ),
-        },
-        MemberRole::Lead => Command {
-            op: "say",
-            cli: "cf4 say <name|T-n> [--task <T-n>] \"<text>\"",
-            what: "Message the Chief or a worker holding your task. To `T-n` you gave: added to its brief until its member reads it.",
         },
         MemberRole::Counsel => Command {
             op: "say",
@@ -232,7 +176,7 @@ pub fn commands_for_capabilities(
                    in history (never deletes history; denied on blind or unclassified tasks).",
         });
     }
-    // Native Specs: every member reads them on demand; the Chief and leads keep them.
+    // Native Specs: every member reads them on demand; the Chief keeps them.
     out.push(Command {
         op: "spec_list",
         cli: "cf4 spec list [--status active|paused|completed|archived]",
@@ -322,14 +266,14 @@ pub fn commands_for_capabilities(
 }
 
 /// Renders `{commands}` strictly for `channel` (never mixing CLI and MCP in the same brief).
-pub fn render_commands(role: MemberRole, channel: Channel, has_leads: bool) -> String {
-    render_commands_for_capabilities(role, channel, has_leads, false, false)
+pub fn render_commands(role: MemberRole, channel: Channel) -> String {
+    render_commands_for_capabilities(role, channel, false, false)
 }
 
 /// Renders `{commands}` strictly for `channel`, appending the `browser` command strictly when
 /// `browser_enabled` is `true` and `role` is not `Counsel`.
-pub fn render_commands_for(role: MemberRole, channel: Channel, has_leads: bool, browser_enabled: bool) -> String {
-    render_commands_for_capabilities(role, channel, has_leads, browser_enabled, false)
+pub fn render_commands_for(role: MemberRole, channel: Channel, browser_enabled: bool) -> String {
+    render_commands_for_capabilities(role, channel, browser_enabled, false)
 }
 
 /// Renders `{commands}` strictly for `channel`, conditionally appending `browser` and/or
@@ -337,11 +281,10 @@ pub fn render_commands_for(role: MemberRole, channel: Channel, has_leads: bool, 
 pub fn render_commands_for_capabilities(
     role: MemberRole,
     channel: Channel,
-    has_leads: bool,
     browser_enabled: bool,
     computer_enabled: bool,
 ) -> String {
-    let mut lines: Vec<String> = commands_for_capabilities(role, has_leads, browser_enabled, computer_enabled)
+    let mut lines: Vec<String> = commands_for_capabilities(role, browser_enabled, computer_enabled)
         .into_iter()
         .map(|cmd| match channel {
             Channel::Cli => format!("- `{}` — {}", cmd.cli, cmd.what),
@@ -528,13 +471,7 @@ pub(super) fn finish_or_ask(channel: Channel, task: &str) -> String {
 }
 
 /// Channel-aware action guidance (`ARCH-18`): MCP tools on `Channel::Mcp`, `cf4` commands on `Channel::Cli`.
-pub fn guidance_for(
-    channel: Channel,
-    kind: MessageKind,
-    task: Option<&str>,
-    message: &str,
-    from_lead: bool,
-) -> Option<String> {
+pub fn guidance_for(channel: Channel, kind: MessageKind, task: Option<&str>, message: &str) -> Option<String> {
     match (channel, kind, task) {
         (_, MessageKind::Task, Some(task)) => Some(format!(
             "Work in this project folder now — reading the brief does not finish it. {}",
@@ -543,14 +480,6 @@ pub fn guidance_for(
         // A reminder stores what is wrong in plain words; how to finish or ask is said here,
         // in the reader's own channel (`T-123 F12`).
         (_, MessageKind::Nudge, Some(task)) => Some(finish_or_ask(channel, task)),
-        (Channel::Cli, MessageKind::Result, Some(task)) if from_lead => Some(format!(
-            "Once verified yourself, record it with: cf4 task check {task} \"<what you verified>\". \
-             To send a defect back: cf4 task rework {task} \"<defect>\"."
-        )),
-        (Channel::Mcp, MessageKind::Result, Some(task)) if from_lead => Some(format!(
-            "Once verified yourself, call `task_check` with `task_id: \"{task}\"`. \
-             To send a defect back, call `task_rework` with `task_id: \"{task}\"`."
-        )),
         (Channel::Cli, MessageKind::Result, Some(task)) => Some(format!(
             "Accept with: cf4 task accept {task}, or request changes with: cf4 task rework {task} \"<what to change>\"."
         )),
@@ -676,10 +605,10 @@ mod tests {
     #[test]
     fn desktop_hint_is_short_and_lists_no_operation() {
         const HINT: &str = "Host desktop only. See status for actions. Use done to release.";
-        for role in [MemberRole::Chief, MemberRole::Lead, MemberRole::Worker, MemberRole::Counsel] {
-            assert!(commands_for_capabilities(role, true, true, false).iter().all(|cmd| cmd.op != "desktop"));
-            let mcp = render_commands_for_capabilities(role, Channel::Mcp, true, false, true);
-            let cli = render_commands_for_capabilities(role, Channel::Cli, true, false, true);
+        for role in [MemberRole::Chief, MemberRole::Worker, MemberRole::Counsel] {
+            assert!(commands_for_capabilities(role, true, false).iter().all(|cmd| cmd.op != "desktop"));
+            let mcp = render_commands_for_capabilities(role, Channel::Mcp, false, true);
+            let cli = render_commands_for_capabilities(role, Channel::Cli, false, true);
             if role.is_counsel() {
                 assert!(!mcp.contains("desktop") && !cli.contains("desktop"), "{role:?}");
                 continue;

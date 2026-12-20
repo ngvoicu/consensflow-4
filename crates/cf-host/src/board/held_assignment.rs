@@ -392,17 +392,6 @@ impl BoardRuntime {
         }
     }
 
-    /// Under the turn, a held task's assignment from a terminal with no bound line: the caller its
-    /// pass named before the turn, named again. A pass revoked while the call waited for the turn
-    /// is refused as any call with it is, and one that names another caller now is refused too.
-    pub(super) fn held_caller_again(&self, caller: &Caller, pass: Option<&str>) -> Result<Caller, BoardError> {
-        let now = self.board.caller(pass)?;
-        if now.party() != caller.party() {
-            return Err(BoardError::NotAllowed("this terminal's pass names another caller now".to_owned()));
-        }
-        Ok(now)
-    }
-
     /// The board's turn, where it is free now. A pass that finds it taken marks the turn
     /// contended, so that the next pass looks again.
     pub(super) fn turn_if_free(&self) -> Option<std::sync::MutexGuard<'_, ()>> {

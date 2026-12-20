@@ -280,7 +280,6 @@ async fn a2_no_abba_deadlock_between_task_new_and_pane_status_reports() {
             role: None,
             needs: None,
             after: None,
-            for_feature: None,
             checks: None,
             blind: false,
         },
@@ -326,7 +325,6 @@ async fn a2_no_abba_deadlock_between_task_new_and_pane_status_reports() {
                     role: None,
                     needs: None,
                     after: None,
-                    for_feature: None,
                     checks: None,
                     blind: false,
                 },
@@ -464,25 +462,33 @@ async fn a11_06_a_rest_holding_work_back_wakes_delivery_when_it_ends_and_the_wor
 
     let project = project_of(&rt, tmp.path(), "rest");
     let chief = member_on(&rt, &project, "chief", MemberRole::Chief, "mock", None);
-    let lead = member_on(&rt, &project, "lead1", MemberRole::Lead, "mock", None);
-    rt.board.record_cooldown(lead.id, 70_000, "quota").unwrap();
-    let feature = rt
+    let worker = member_on(&rt, &project, "worker1", MemberRole::Worker, "mock", None);
+    rt.board.record_cooldown(worker.id, 70_000, "quota").unwrap();
+    let task = rt
         .board
-        .task_new_routed_with_needs(&Caller::Member(chief), &project, "F1", "", MemberRole::Lead, None, &[], None)
+        .task_new_routed_with_needs(
+            &Caller::Member(chief),
+            &project,
+            "F1",
+            "",
+            MemberRole::Worker,
+            Some(Tier::Standard),
+            &[],
+        )
         .unwrap();
-    assert_eq!(feature.state, cf_proto::TaskState::Lined);
+    assert_eq!(task.state, cf_proto::TaskState::Lined);
 
     // 60 s of the board's clock to wait, whatever the host's monotonic clock says.
     let before = Instant::now();
     let wake = rt.next_delivery_deadline(UptimeMs::from_raw(1_000_000_000), before).unwrap();
     assert!(wake >= before + Duration::from_secs(59) && wake <= Instant::now() + Duration::from_secs(60), "{wake:?}");
     rt.give_after_rest();
-    assert_eq!(rt.board.ledger().task(feature.id).unwrap().unwrap().state, cf_proto::TaskState::Lined, "not yet");
+    assert_eq!(rt.board.ledger().task(task.id).unwrap().unwrap().state, cf_proto::TaskState::Lined, "not yet");
 
     clock.advance(60_000);
     rt.give_after_rest();
-    let given = rt.board.ledger().task(feature.id).unwrap().unwrap();
-    assert_eq!((given.state, given.assignee), (cf_proto::TaskState::Queued, Some(lead.id)));
+    let given = rt.board.ledger().task(task.id).unwrap().unwrap();
+    assert_eq!((given.state, given.assignee), (cf_proto::TaskState::Queued, Some(worker.id)));
     assert_eq!(rt.next_delivery_deadline(rt.uptime_ms(), Instant::now()), None);
 }
 
@@ -1012,7 +1018,7 @@ mod links {
             Arc::get_mut(&mut rt).unwrap().began = Instant::now() - Duration::from_secs(300);
             let team = fixture::Team::with_runtime(tmp.path(), rt.clone());
             let project = rt.board.ledger().project(1).unwrap().unwrap();
-            let owner = member_on(&rt, &project, "owner", MemberRole::Lead, "mock", None).id;
+            let owner = rt.board.ledger().chief(project.id).unwrap().unwrap().id;
             let member = match role {
                 MemberRole::Chief => rt.board.ledger().chief(project.id).unwrap().unwrap(),
                 _ => member_on(&rt, &project, "seat", role, "mock", None),
@@ -1736,7 +1742,7 @@ mod links {
         assert_eq!(r.owner_inbox().len(), 1);
     }
 
-    /// A worker's lost or unproven link is told to the lead that gave its task, once, whatever
+    /// A worker's lost or unproven link is told to the counsel that gave its task, once, whatever
     /// holds its start back. A legacy sibling may still be stopping.
     #[tokio::test]
     async fn member_guard_priority_on_unverified_notice() {
@@ -1897,6 +1903,8 @@ mod links {
     fn worker_in_active_project() -> Run {
         let r = Run::worker();
         r.team.spawn("chief", MemberRole::Chief);
+        let messages = r.owner_inbox();
+        r.rt.board.ledger().mark_read(&messages.iter().map(|m| m.id).collect::<Vec<_>>(), NOW).unwrap();
         assert!(!r.rt.is_paused(r.project.id));
         r
     }
@@ -2182,7 +2190,7 @@ mod links {
 
         #[tokio::test]
         async fn an_unread_failed_turn_is_told_once_more_at_its_minute_and_no_more() {
-            for role in [MemberRole::Worker, MemberRole::Lead] {
+            for role in [MemberRole::Worker, MemberRole::Counsel] {
                 for goes_idle in [false, true] {
                     let (r, conn) = ready(role);
                     let head = r.unread()[0];
@@ -2249,7 +2257,7 @@ mod links {
         /// minute, as any other, and no more: a turn makes two model calls at the most.
         #[tokio::test]
         async fn a_turn_agy_goes_on_with_after_a_404_owes_no_retry_and_one_it_cannot_is_retried_once() {
-            for role in [MemberRole::Worker, MemberRole::Lead] {
+            for role in [MemberRole::Worker, MemberRole::Counsel] {
                 let of_head = |r: &Run, head| lines(r).into_iter().filter(|upto| *upto == head).count();
 
                 // It went on, and read its message.
@@ -2483,13 +2491,12 @@ mod links {
     }
 
     fn record_only() {
-        // A lead holding a feature would be nudged on a healthy Done or error.
+        // Standing seats finish their turn even if the board link is down.
         for terminal in [ProgramState::Done, Error] {
             for fail in [true, false] {
-                let r = Run::new(MemberRole::Lead);
+                let r = Run::new(MemberRole::Counsel);
                 let ledger = r.rt.board.ledger();
-                let lead = ledger.member(r.key.member).unwrap().unwrap();
-                let task = routed_task_on(&r.rt, &r.project, &lead).task.unwrap();
+                let counsel = ledger.member(r.key.member).unwrap().unwrap();
                 let conn = r.ready();
                 r.status(Working);
                 if fail {
@@ -2500,14 +2507,10 @@ mod links {
                     let seq = r.live(|live| live.error_seq);
                     r.rt.error_stood(r.key, &r.pane, seq, Some("independent".into()), (None, None));
                     assert!(!r.live(|live| live.error_check || live.telling.in_turn()));
-                    let chief = ledger.chief(r.project.id).unwrap().unwrap().id;
-                    let chief_notes = ledger.unread_for_member(chief).unwrap();
-                    assert!(
-                        chief_notes
-                            .iter()
-                            .any(|m| m.body.contains("hit a harness error") && !m.body.contains("independent")),
-                        "{chief_notes:?}"
-                    );
+                    assert!(ledger
+                        .unread_for_member(ledger.chief(r.project.id).unwrap().unwrap().id)
+                        .unwrap()
+                        .is_empty());
                     let person_notes = ledger.unread_for_person(r.project.id).unwrap();
                     assert!(person_notes.iter().any(|m| m.body.contains("independent")), "{person_notes:?}");
                 } else {
@@ -2522,8 +2525,7 @@ mod links {
                     r.callback(end, Some("turn"));
                     assert!(!r.live(|live| live.refusal_check));
                 }
-                assert_eq!(ledger.task(task).unwrap().unwrap().nudged, !fail);
-                assert!(ledger.turn_under_way(lead.id).unwrap().is_none());
+                assert!(ledger.turn_under_way(counsel.id).unwrap().is_none());
             }
         }
 
@@ -3299,7 +3301,7 @@ mod links {
             assert_eq!(r.state(), LinkState::Pending);
             assert!(r.incident().is_none());
         };
-        for role in [MemberRole::Chief, MemberRole::Lead, MemberRole::Counsel] {
+        for role in [MemberRole::Chief, MemberRole::Counsel] {
             let r = Run::new(role);
             r.timed_door(DeliveryDoor::TypedLine { enter_after_ms: 300 });
             r.wait_for_settle(0);
@@ -3681,7 +3683,7 @@ mod links {
         assert_eq!(r.rt.board.ledger().unread_for_member(r.key.member).unwrap()[0].kind, MessageKind::Nudge);
     }
 
-    fn lead_write_in_loss() {
+    fn counsel_write_in_loss() {
         let (s, old) = Five::start(Some("initial"));
         s.unavailable(&old);
         let end = s.failed_done();
@@ -3804,7 +3806,7 @@ mod links {
         genuine_misses(true, false); // M
         swap_before_close(); // S
         healthy_late_end(); // L
-        lead_write_in_loss(); // W
+        counsel_write_in_loss(); // W
         independent_errors(); // E
         genuine_misses(false, false); // H
         genuine_misses(false, true);
@@ -4770,9 +4772,9 @@ mod links {
             let r = &c.r;
             let sent = |from, body| (r.note(r.key, from, body), body);
             let mut queue = vec![(r.unread()[0], "m1")];
-            for (name, body) in [("lead2", "m2"), ("lead3", "m3"), ("lead4", "m4")] {
-                let lead = member_on(&r.rt, &r.project, name, MemberRole::Lead, "mock", None);
-                queue.push(sent(Party::Member(lead.id), body));
+            for (name, body) in [("counsel2", "m2"), ("counsel3", "m3"), ("counsel4", "m4")] {
+                let counsel = member_on(&r.rt, &r.project, name, MemberRole::Counsel, "mock", None);
+                queue.push(sent(Party::Member(counsel.id), body));
             }
             // The person's goes ahead of what the team wrote before it.
             queue.insert(0, sent(Party::Person, "m5"));
@@ -5051,7 +5053,7 @@ async fn cid09_views_shows_see_terminal_guidance_for_all_four_new_holds() {
     Arc::get_mut(&mut rt).unwrap().began = Instant::now() - Duration::from_secs(60);
     let project = project_of(&rt, tmp.path(), "p");
     let chief = member_on(&rt, &project, "chief", MemberRole::Chief, "mock", None);
-    let lead = member_on(&rt, &project, "lead", MemberRole::Lead, "mock", None);
+    let counsel = member_on(&rt, &project, "counsel", MemberRole::Counsel, "mock", None);
     let key = PaneKey::own(chief.id);
     rt.start_pane(&chief, key);
     let real_pane_id = rt.slots()[&key].live.as_ref().expect("started mock pane").pane_id.clone();
@@ -5109,7 +5111,7 @@ async fn cid09_views_shows_see_terminal_guidance_for_all_four_new_holds() {
             "{name} person held: {person_held:?}"
         );
 
-        let member_view = rt.view(&project, &Caller::Member(lead.clone())).unwrap();
+        let member_view = rt.view(&project, &Caller::Member(counsel.clone())).unwrap();
         let member_held =
             member_view.members.iter().find(|m| m.name == "chief").and_then(|m| m.held.as_deref()).unwrap_or_default();
         assert!(

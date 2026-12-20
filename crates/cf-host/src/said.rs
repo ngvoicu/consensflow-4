@@ -1,6 +1,6 @@
-//! The board's copy of what is said in a Chief's or a lead's conversations (the owner,
+//! The board's copy of what is said in a Chief's or a Counsel's conversations (the owner,
 //! 2026-12-03): what the person typed into its terminal and what it replied, from its harness's
-//! own record, kept in the store so that the next Chief or lead, and the person, read it when the
+//! own record, kept in the store so that the next Chief, and the person, read it when the
 //! record is gone. Copied at each turn's end, after a Switch, when the host starts, and before a
 //! history is told. The readers are each harness's own (`cf_harness::record`): the person's
 //! words, the agent's, the summaries the harness wrote, the agent's tool calls (never what a

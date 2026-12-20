@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-// CF3-style single-stream History viewer for Chief, Leads, and Workers (`A2-17`).
+// CF3-style single-stream History viewer for Chief, Counsel, and Workers (`A2-17`).
 
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
@@ -45,12 +45,12 @@ const member = (name: string, over: Partial<MemberView> = {}): MemberView => ({
   atRest: false,
   note: null,
   availability: { state: "available" as const },
-  tier: over.role === "chief" || over.role === "lead" ? null : "standard",
+  tier: over.role === "chief" || over.role === "counsel" ? null : "standard",
   terminals: [],
   ...over,
 });
 const chief = member("chief", { role: "chief", running: true, paneId: "pane-chief" });
-const lead = member("lead1", { role: "lead", running: true, paneId: "pane-lead1" });
+const designer = member("d1", { role: "designer", tier: "standard", running: true, paneId: "pane-d1" });
 const worker = member("w1");
 const board = (members: MemberView[]): BoardView => ({
   project: { slug: "p", name: "p", dir: "/p", description: null, paused: false },
@@ -164,7 +164,7 @@ const button = (at: ParentNode, words: string) => {
 const histories = (calls: BoardCall[]) => calls.filter((call) => call.call === "history");
 
 describe("CF3-style History viewer (A2-17)", () => {
-  it("shows a History button on Counsel, Chief, Lead, AND Worker cards", () => {
+  it("shows a History button on Counsel, Chief, Designer, AND Worker cards", () => {
     const bridge: Bridge = { request: async () => ({ kind: "ok" }), onEvent: () => () => undefined };
     const counsel = member("counsel", { role: "counsel", running: true, paneId: "pane-counsel" });
     const drawn = new DOMParser().parseFromString(
@@ -201,10 +201,9 @@ describe("CF3-style History viewer (A2-17)", () => {
           />
           <TerminalsColumn
             bridge={bridge}
-            board={board([chief, counsel, lead, worker])}
-            leads={[lead]}
-            shown={["lead1", "w1"]}
-            workers={[worker]}
+            board={board([chief, counsel, designer, worker])}
+            shown={["d1", "w1"]}
+            workers={[designer, worker]}
             open
             since={1}
             lit={null}
@@ -225,17 +224,17 @@ describe("CF3-style History viewer (A2-17)", () => {
       [...(drawn.querySelector(`.terminal-card[data-member='${name}']`)?.querySelectorAll("button") ?? [])].some(
         (one) => one.textContent === "History",
       );
-    expect([has("counsel"), has("chief"), has("lead1"), has("w1")]).toEqual([true, true, true, true]);
+    expect([has("counsel"), has("chief"), has("d1"), has("w1")]).toEqual([true, true, true, true]);
   });
 
   it("renders a single continuous stream, prepends earlier cursor pages without duplicates, and searches", async () => {
     const { bridge, calls } = host();
-    const at = await page(() => <HistoryDialog bridge={bridge} project="p" member={lead} onClose={() => undefined} />);
+    const at = await page(() => <HistoryDialog bridge={bridge} project="p" member={designer} onClose={() => undefined} />);
     expect(at.querySelector("dialog.history-viewer")).not.toBeNull();
     expect(at.querySelector("#history-title")?.textContent).toBe("History");
-    expect(at.querySelector(".history-member-badge")?.textContent).toBe("@lead1");
+    expect(at.querySelector(".history-member-badge")?.textContent).toBe("@d1");
     expect(histories(calls)).toEqual([
-      { call: "history", of: "lead1", page: null, find: null, tools: false, limit: 120 },
+      { call: "history", of: "d1", page: null, find: null, tools: false, limit: 120 },
     ]);
 
     // Initial newest items (without tools) + earlier button at top
@@ -248,7 +247,7 @@ describe("CF3-style History viewer (A2-17)", () => {
     await act(async () => button(at, "… earlier history, click to load").click());
     expect(histories(calls).at(-1)).toEqual({
       call: "history",
-      of: "lead1",
+      of: "d1",
       page: null,
       find: null,
       tools: false,
@@ -260,7 +259,7 @@ describe("CF3-style History viewer (A2-17)", () => {
     expect(at.querySelector(".history-earlier")).toBeNull();
 
     // Search + clear
-    const input = at.querySelector<HTMLInputElement>("[aria-label=\"Search lead1's history\"]");
+    const input = at.querySelector<HTMLInputElement>("[aria-label=\"Search d1's history\"]");
     if (!input) throw new Error("no search input");
     expect(input.maxLength).toBe(1000);
     act(() => {
@@ -270,7 +269,7 @@ describe("CF3-style History viewer (A2-17)", () => {
     await act(async () => at.querySelector<HTMLFormElement>("form.history-search")?.requestSubmit());
     expect(histories(calls).at(-1)).toEqual({
       call: "history",
-      of: "lead1",
+      of: "d1",
       page: null,
       find: "quill",
       tools: false,

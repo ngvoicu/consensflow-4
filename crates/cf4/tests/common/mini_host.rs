@@ -45,7 +45,7 @@ pub fn sh_meta(id: &'static str, supports_mcp: bool) -> HarnessMeta {
         id,
         display_name: id,
         program: "sh",
-        capabilities: HarnessCapabilities { supports_mcp, ..HarnessCapabilities::default() },
+        capabilities: HarnessCapabilities { supports_mcp },
         install: InstallPaths::default(),
         asks_folder_trust: false,
         login_args: &[],

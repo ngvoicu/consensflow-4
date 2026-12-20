@@ -537,11 +537,7 @@ async fn notice_recipient_matrix() {
         assert_eq!(inbox().len(), before + 2);
     };
     check(&worker, Some(task), Party::Member(chief.id));
-    let lead = seat("lead", MemberRole::Lead);
-    ledger.task_set_given_by(task, Some(lead.id)).unwrap();
-    check(&worker, Some(task), Party::Member(lead.id));
     check(&chief, None, Party::Person);
-    check(&lead, None, Party::Member(chief.id));
     check(&seat("counsel", MemberRole::Counsel), None, Party::Person);
 }
 
@@ -740,17 +736,17 @@ async fn three_counsels_each_ordered_pair_is_isolated_on_every_surface() {
     };
     pairs_apart(&["counsel1", "counsel2", "counsel3"], "three");
 
-    // A Counsel writes to the Chief alone: never to a sibling, nor a lead; nothing is sent.
-    let lead = member_on(&rt, &p, "lead1", MemberRole::Lead, "mock", None);
+    // A Counsel writes to the Chief alone: never to a sibling, nor a reviewer; nothing is sent.
+    let reviewer = member_on(&rt, &p, "reviewer", MemberRole::Reviewer, "mock", None);
     let sent = ledger.messages_of(p.id).unwrap().len();
-    for (from, to) in [(0, "counsel2"), (1, "counsel3"), (2, "counsel1"), (0, "lead1")] {
+    for (from, to) in [(0, "counsel2"), (1, "counsel3"), (2, "counsel1"), (0, "reviewer")] {
         let say = BoardCall::Say { to: to.to_owned(), body: "Between us.".to_owned(), task_id: None };
         let refused =
             rt.handle(Some(&grant(from)), Some("p"), None, Some(&format!("op-say-{from}-{to}")), say).unwrap_err();
         assert!(matches!(refused, BoardError::Refused(_)), "{from} to {to}: {refused}");
     }
     assert_eq!(ledger.messages_of(p.id).unwrap().len(), sent);
-    assert!(ledger.unread_for_member(lead.id).unwrap().is_empty());
+    assert!(ledger.unread_for_member(reviewer.id).unwrap().is_empty());
 
     // Renamed, removed, and back under its old name: still apart.
     let rename = BoardCall::MemberChange {
@@ -852,12 +848,12 @@ async fn three_counsels_drafts_are_approved_declined_and_edited_each_on_its_own(
 }
 
 /// `T-1488` Blocker #1: removing a Counsel and attempting to rehire that name as a non-Counsel
-/// Worker or Lead is refused so the departed Counsel's row is
+/// Worker or Reviewer is refused so the departed Counsel's row is
 /// never revived with a non-Counsel role, preserving sibling Counsel privacy across `Show`,
 /// `History`, `Log`, and by-ID message lookup. Rehiring the departed Counsel back as `Counsel`
 /// remains allowed and preserves isolation.
 #[tokio::test]
-async fn departed_counsel_cannot_be_rehired_as_worker_or_lead_preserving_isolation() {
+async fn departed_counsel_cannot_be_rehired_as_worker_or_designer_preserving_isolation() {
     use cf_proto::board::message_label;
 
     let tmp = tempfile::tempdir().unwrap();
@@ -880,17 +876,10 @@ async fn departed_counsel_cannot_be_rehired_as_worker_or_lead_preserving_isolati
     let _team_msg = rt.board.say(&Caller::Person, &p, "chief", "Public team update.").unwrap();
 
     // Remove `c2` through the board call.
-    rt.handle(
-        None,
-        Some("p"),
-        None,
-        Some("op-rm-c2"),
-        BoardCall::MemberRemove { name: "c2".into(), handover_to: None },
-    )
-    .unwrap();
+    rt.handle(None, Some("p"), None, Some("op-rm-c2"), BoardCall::MemberRemove { name: "c2".into() }).unwrap();
     assert!(ledger.member_by_name(p.id, "c2").unwrap().is_none());
 
-    for role in [MemberRole::Worker, MemberRole::Lead] {
+    for role in [MemberRole::Worker, MemberRole::Designer] {
         let error = rt
             .handle(
                 None,
@@ -900,7 +889,7 @@ async fn departed_counsel_cannot_be_rehired_as_worker_or_lead_preserving_isolati
                 BoardCall::MemberAdd {
                     name: "c2".into(),
                     role,
-                    tier: role.has_tier().then_some(Tier::Standard),
+                    tier: role.takes_tasks().then_some(Tier::Standard),
                     harness: "mock".into(),
                     model: None,
                     effort: None,

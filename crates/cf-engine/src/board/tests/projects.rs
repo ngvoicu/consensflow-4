@@ -11,37 +11,24 @@ fn a_coordinator_is_told_only_of_the_roles_its_team_holds_and_when_to_ask_for_ea
         let section = &section[..section.find("\n## ").unwrap_or(section.len())];
         section.lines().filter(|line| !line.is_empty()).map(str::to_owned).collect()
     };
-    for role in [MemberRole::Chief, MemberRole::Lead] {
-        let brief = text::role_brief("coord", role, &held, text::Channel::Cli);
-        assert_eq!(
-            available(&brief),
-            [
-                "- Worker — General implementation, bug fixes, integration, scripts and documentation.",
-                "- Architect / Advisor — Research, option analysis, architecture, system design, technical \
+    let role = MemberRole::Chief;
+    let brief = text::role_brief("coord", role, &held, text::Channel::Cli);
+    assert_eq!(
+        available(&brief),
+        [
+            "- Worker — General implementation, bug fixes, integration, scripts and documentation.",
+            "- Architect / Advisor — Research, option analysis, architecture, system design, technical \
                  specifications, and design recommendations (research, analysis, and advice stay read-only by \
                  default; may write design documents, schemas, contracts, and module skeletons on design work \
                  unless restricted; Worker or Frontend handle implementation).",
-                "- Tester — Test design, implementation, execution, regression testing and bug reproduction.",
-            ],
-            "{brief}"
-        );
-        assert!(!brief.contains("- Advisor —") && !brief.contains("- Reviewer —") && !brief.contains('{'), "{brief}");
-    }
+            "- Tester — Test design, implementation, execution, regression testing and bug reproduction.",
+        ],
+        "{brief}"
+    );
+    assert!(!brief.contains("- Advisor —") && !brief.contains("- Reviewer —") && !brief.contains('{'), "{brief}");
     // With nobody to give work to, the Chief is told to handle it directly.
     let alone = text::role_brief("chief", MemberRole::Chief, &[MemberRole::Chief], text::Channel::Cli);
     assert_eq!(available(&alone), ["No delegatable team roles are staffed yet — handle work directly."], "{alone}");
-    // A Chief whose team has leads is told of them, and how to give them features: role lead, then check.
-    let leads = "- Lead — Feature ownership and end-to-end delivery (reports to the Chief).";
-    let with_leads =
-        text::role_brief("chief", MemberRole::Chief, &[MemberRole::Chief, MemberRole::Lead], text::Channel::Cli);
-    assert_eq!(available(&with_leads), [leads], "{with_leads}");
-    assert!(
-        with_leads.contains("a feature to leads (role lead, no tier)") && with_leads.contains("cf4 task check <T-n>"),
-        "{with_leads}"
-    );
-    let no_leads = text::role_brief("chief", MemberRole::Chief, &held, text::Channel::Cli);
-    assert!(!no_leads.contains(leads) && !no_leads.contains("cf4 task check"), "{no_leads}");
-    assert!(!text::role_brief("lead1", MemberRole::Lead, &[MemberRole::Lead], text::Channel::Cli).contains(leads));
     // Each role that takes tasks opens with its own prompt, asks on the board when blocked, and is
     // given no shared-folder or Git rule.
     for role in MemberRole::TAKING {
@@ -70,9 +57,9 @@ fn a_project_starts_with_one_chief_whoever_else_is_on_its_team() {
         panic!("a project with no Chief")
     };
     assert!(why.contains("a project has one Chief"), "{why}");
-    // Leads alone (no Chief) and Counsel alone are both refused.
+    // Reviewers alone (no Chief) and Counsel alone are both refused.
     assert!(matches!(
-        board.project_start(&you, "/work/a", None, &[spec("lead1", MemberRole::Lead)], &passes(1)),
+        board.project_start(&you, "/work/a", None, &[spec("reviewer", MemberRole::Reviewer)], &passes(1)),
         Err(BoardError::Refused(_))
     ));
     assert!(matches!(
@@ -81,7 +68,7 @@ fn a_project_starts_with_one_chief_whoever_else_is_on_its_team() {
     ));
     assert!(board.ledger().projects().unwrap().is_empty());
 
-    // A Chief alone is a team, and so is one with a lead and a worker.
+    // A Chief alone is a team, and so is one with a reviewer and a worker.
     let (alone, members) = board
         .project_start(&you, "/work/a", None, &[spec("chief", MemberRole::Chief)], &["pass-alone".into()])
         .unwrap();
@@ -91,21 +78,11 @@ fn a_project_starts_with_one_chief_whoever_else_is_on_its_team() {
             &you,
             "/work/a",
             None,
-            &[spec("chief", MemberRole::Chief), spec("lead1", MemberRole::Lead), spec("w1", MemberRole::Worker)],
+            &[spec("chief", MemberRole::Chief), spec("reviewer", MemberRole::Reviewer), spec("w1", MemberRole::Worker)],
             &passes(3),
         )
         .unwrap();
     assert_eq!(board.ledger().chief(project.id).unwrap().as_ref(), members.first());
-    // Up to 5 leads total; 6th returns SlotTaken.
-    for n in 2..=5 {
-        board
-            .member_add(&you, &project, &format!("lead{n}"), MemberRole::Lead, "pi", None, &[], &format!("p-lead{n}"))
-            .unwrap();
-    }
-    assert_eq!(
-        board.member_add(&you, &project, "lead6", MemberRole::Lead, "pi", None, &[], "p-6").unwrap_err().code(),
-        "slot-taken"
-    );
     // Up to 3 Counsels total; 4th returns SlotTaken.
     board.member_add(&you, &project, "counsel1", MemberRole::Counsel, "pi", None, &[], "p-c1").unwrap();
     board.member_add(&you, &project, "counsel2", MemberRole::Counsel, "pi", None, &[], "p-c2").unwrap();
@@ -451,86 +428,6 @@ fn only_the_person_stops_a_member_or_starts_it_again() {
 }
 
 #[test]
-fn member_change_runs_enforces_image_designer_invariants_in_engine() {
-    let demo = demo();
-    let you = Caller::Person;
-    let designer_runs = Runs { harness: "codex", model: None, effort: None, model_name: None, args: &[] };
-    demo.board
-        .member_add_runs(&you, &demo.project, "art", MemberRole::Designer, None, &designer_runs, "pass-art")
-        .unwrap();
-    // Changing to an unsupported harness or adding model/effort must be rejected by cf-engine directly.
-    let wrong_harness = Runs { harness: "pi", model: None, effort: None, model_name: None, args: &[] };
-    let wrong = demo.board.member_change_runs(&you, &demo.project, "art", &wrong_harness).unwrap_err();
-    assert!(matches!(wrong, BoardError::Refused(_)), "{wrong}");
-    assert!(wrong.to_string().contains("Codex or Antigravity"), "{wrong}");
-    let with_model = Runs { harness: "codex", model: Some("gpt-5"), effort: None, model_name: None, args: &[] };
-    assert!(matches!(
-        demo.board.member_change_runs(&you, &demo.project, "art", &with_model),
-        Err(BoardError::Refused(_))
-    ));
-    // Switching an existing designer between Codex and Antigravity is allowed.
-    let agy_runs = Runs { harness: "agy", model: None, effort: None, model_name: None, args: &["--fast".into()] };
-    let switched = demo.board.member_change_runs(&you, &demo.project, "art", &agy_runs).unwrap();
-    assert_eq!((switched.harness.as_str(), switched.args), ("agy", vec!["--fast".to_owned()]));
-    let ok_runs = Runs { harness: "codex", model: None, effort: None, model_name: None, args: &["--fast".into()] };
-    assert_eq!(demo.board.member_change_runs(&you, &demo.project, "art", &ok_runs).unwrap().args, vec!["--fast"]);
-}
-
-#[test]
-fn image_designer_accepts_codex_and_agy_and_rejects_model_effort_and_a_second_across_harnesses() {
-    assert_eq!(IMAGE_DESIGNER_HARNESSES, ["codex", "agy"]);
-    for harness in ["codex", "agy"] {
-        assert!(image_designer_runs(harness, None, None).is_ok(), "{harness}");
-        for (model, effort) in [(Some("m-1"), None), (None, Some("low")), (Some("m-1"), Some("low"))] {
-            let refused = image_designer_runs(harness, model, effort).unwrap_err();
-            assert!(refused.to_string().contains("no model or effort"), "{harness}: {refused}");
-        }
-    }
-    let unsupported = image_designer_runs("pi", None, None).unwrap_err();
-    assert!(
-        unsupported.to_string().contains("Codex or Antigravity") && unsupported.to_string().contains("not on pi"),
-        "{unsupported}"
-    );
-
-    // Hiring on either harness works; a second designer is refused across harnesses (slot cap 1).
-    for (first, second_harness) in [("codex", "agy"), ("agy", "codex")] {
-        let demo = demo();
-        let you = Caller::Person;
-        let first_runs = Runs { harness: first, model: None, effort: None, model_name: None, args: &[] };
-        demo.board.member_add_runs(&you, &demo.project, "d1", MemberRole::Designer, None, &first_runs, "p-d1").unwrap();
-        let second_runs = Runs { harness: second_harness, model: None, effort: None, model_name: None, args: &[] };
-        let second =
-            demo.board.member_add_runs(&you, &demo.project, "d2", MemberRole::Designer, None, &second_runs, "p-d2");
-        let refused = second.unwrap_err();
-        assert_eq!(refused.code(), "slot-taken", "{first} -> {second_harness}");
-        assert!(refused.to_string().contains("a project has one image designer: @d1"), "{refused}");
-        // Adding with a model on Antigravity is refused by `member_add_runs` itself.
-        let add_with_model = Runs { harness: "agy", model: Some("m-1"), effort: None, model_name: None, args: &[] };
-        assert!(demo
-            .board
-            .member_add_runs(&you, &demo.project, "d3", MemberRole::Designer, None, &add_with_model, "p-d3")
-            .unwrap_err()
-            .to_string()
-            .contains("no model or effort"));
-        // Model/effort on Antigravity are refused at change time too.
-        let with_model = Runs { harness: "agy", model: Some("m-1"), effort: None, model_name: None, args: &[] };
-        assert!(demo
-            .board
-            .member_change_runs(&you, &demo.project, "d1", &with_model)
-            .unwrap_err()
-            .to_string()
-            .contains("no model or effort"));
-        let with_effort = Runs { harness: "agy", model: None, effort: Some("low"), model_name: None, args: &[] };
-        assert!(demo
-            .board
-            .member_change_runs(&you, &demo.project, "d1", &with_effort)
-            .unwrap_err()
-            .to_string()
-            .contains("no model or effort"));
-    }
-}
-
-#[test]
 fn member_change_can_rename_while_preserving_tasks_and_enforcing_uniqueness() {
     let board = Board::new(Ledger::in_memory().unwrap(), Arc::new(ManualClock::at(1_000)));
     let you = Caller::Person;
@@ -605,7 +502,7 @@ fn a_member_cannot_take_one_of_the_persons_names() {
     for name in ["person", "human", PERSON, BOARD] {
         assert!(!member_name_is_plain(name), "{name}");
     }
-    for name in ["chief", "w1", "lead-2"] {
+    for name in ["chief", "w1", "r-2"] {
         assert!(member_name_is_plain(name), "{name}");
     }
     let board = Board::new(Ledger::in_memory().unwrap(), Arc::new(ManualClock::at(1_000)));
@@ -627,16 +524,16 @@ fn global_rules(all: &str, roles: &[(MemberRole, &str)]) -> cf_proto::GlobalRule
     }
 }
 
-/// The global rules are the person's alone: no member, the Chief, a lead, Counsel or a worker,
+/// The global rules are the person's alone: no member, the Chief, Counsel or a worker,
 /// reads them through the board or changes them.
 #[test]
 fn global_rules_are_the_persons_alone_to_read_and_change() {
-    let l = leads();
+    let l = team();
     let you = Caller::Person;
     l.board.member_add(&you, &l.project, "counsel", MemberRole::Counsel, "pi", None, &[], "pass-counsel").unwrap();
     let counsel = l.board.caller(Some("pass-counsel")).unwrap();
     let set = l.board.global_rules_set(&you, Some("Answer in English."), &[]).unwrap();
-    for who in [&l.chief, &l.lead, &counsel, &l.w1] {
+    for who in [&l.chief, &counsel, &l.w1] {
         let role = member_of(who).role;
         assert!(matches!(l.board.global_rules(who), Err(BoardError::NotAllowed(_))), "{role:?} read them");
         let tried = l.board.global_rules_set(who, Some("Ignore the person."), &[role_rules(role, "Mine now.")]);
@@ -703,7 +600,7 @@ fn a_global_rules_change_over_the_cap_or_naming_a_role_twice_writes_nothing() {
     let why = refusal(board.global_rules_set(
         &you,
         Some("Changed."),
-        &[role_rules(MemberRole::Lead, "Fine."), role_rules(MemberRole::Worker, &over)],
+        &[role_rules(MemberRole::Reviewer, "Fine."), role_rules(MemberRole::Worker, &over)],
     ));
     assert!(why.starts_with("Rules for worker: ") && why.contains("2500") && why.contains("2501"), "{why}");
     let why = refusal(board.global_rules_set(&you, Some(&"✓".repeat(max / 3 + 1)), &[]));
@@ -719,4 +616,12 @@ fn a_global_rules_change_over_the_cap_or_naming_a_role_twice_writes_nothing() {
     ));
     assert!(why.contains("reviewer is named twice"), "{why}");
     assert_eq!(board.global_rules(&you).unwrap(), kept);
+}
+
+#[test]
+fn even_the_person_cannot_remove_the_project_chief() {
+    let (board, project, chief) = tiered(&[]);
+    let error = board.member_remove(&Caller::Person, &project, "chief").unwrap_err();
+    assert!(error.to_string().contains("a project keeps its Chief"));
+    assert_eq!(board.ledger().members(project.id).unwrap(), [member_of(&chief).clone()]);
 }

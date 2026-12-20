@@ -14,7 +14,6 @@ struct Scene {
     ends: Ends,
     w2: cf_ledger::Member,
     w3: cf_ledger::Member,
-    owner_pass: String,
     task_id: i64,
     sole_id: i64,
 }
@@ -43,11 +42,8 @@ impl Scene {
             .unwrap();
         let w2 = member_on(&ends.rt, &ends.project, "w2", MemberRole::Worker, "stand", None);
         let w3 = member_on(&ends.rt, &ends.project, "w3", MemberRole::Worker, "stand", None);
-        // Live grant for the owning lead (`owner`), matching its dummy live pane.
-        let owner_pass = format!("{GRANT_PREFIX}owner-{}", Uuid::new_v4());
-        ledger.run_grant_issue(&owner_pass, ends.owner, None, 1, NOW).unwrap();
-        ends.rt.slots().get_mut(&PaneKey::own(ends.owner)).unwrap().live.as_mut().unwrap().grant = owner_pass.clone();
-        Self { ends, w2, w3, owner_pass, task_id, sole_id: sole.id }
+        // Live grant for the owning counsel (`owner`), matching its dummy live pane.
+        Self { ends, w2, w3, task_id, sole_id: sole.id }
     }
 
     fn key(&self) -> PaneKey {
@@ -137,14 +133,8 @@ impl Scene {
             .unwrap());
     }
 
-    fn assign(&self, pass: Option<&str>, op_id: Option<&str>, to: &str) -> Result<BoardReply, BoardError> {
-        self.ends.rt.handle(
-            pass,
-            Some("p"),
-            None,
-            op_id,
-            if pass.is_some() { assign_worker(self.label()) } else { assign_to(self.label(), to) },
-        )
+    fn assign(&self, op_id: Option<&str>) -> Result<BoardReply, BoardError> {
+        self.ends.rt.handle(None, Some("p"), None, op_id, assign_worker(self.label()))
     }
 
     fn deliveries_to(&self, member_id: i64) -> Vec<cf_ledger::Message> {
@@ -183,7 +173,7 @@ async fn bcc_host_reassigns_stuck_and_not_read_retiring_executor_behind_stop_gua
         } else {
             s.exhaust_not_read();
         }
-        let reply = s.assign(Some(&s.owner_pass), None, "w2").unwrap_or_else(|e| panic!("{mode}: {e}"));
+        let reply = s.assign(None).unwrap_or_else(|e| panic!("{mode}: {e}"));
         let BoardReply::Task { task } = reply else { panic!("{reply:?}") };
         assert_eq!(task.state, TaskState::Queued, "{mode}");
         assert_eq!(task.assignee.as_deref(), Some("w2"), "{mode}");
@@ -231,7 +221,7 @@ async fn bcc_host_reassigns_start_failed_and_board_link_variants() {
                 &Trouble::NotReached { why: "harness not installed", gave_up: GaveUp::NotStarted },
             )
             .unwrap());
-        let reply = s.assign(Some(&s.owner_pass), None, "w2").unwrap();
+        let reply = s.assign(None).unwrap();
         assert!(matches!(reply, BoardReply::Task { ref task } if task.assignee.as_deref() == Some("w2")));
         assert_eq!(s.deliveries_to(s.w2.id).len(), 1);
     }
@@ -248,7 +238,7 @@ async fn bcc_host_reassigns_start_failed_and_board_link_variants() {
             inc.noticed = true;
             slot.link_incident = Some(inc);
         });
-        let reply = s.assign(Some(&s.owner_pass), None, "w2").unwrap();
+        let reply = s.assign(None).unwrap();
         assert!(matches!(reply, BoardReply::Task { ref task } if task.assignee.as_deref() == Some("w2")));
         pane.assert_ended();
         assert_eq!(s.deliveries_to(s.w2.id).len(), 1);
@@ -270,7 +260,7 @@ async fn bcc_host_reassigns_start_failed_and_board_link_variants() {
             inc.relaunched = true;
             slot.link_incident = Some(inc);
         });
-        let reply = s.assign(Some(&s.owner_pass), None, "w2").unwrap();
+        let reply = s.assign(None).unwrap();
         assert!(matches!(reply, BoardReply::Task { ref task } if task.assignee.as_deref() == Some("w2")));
         pane.assert_ended();
         assert_eq!(s.deliveries_to(s.w2.id).len(), 1);
@@ -290,7 +280,7 @@ async fn bcc_host_reassigns_start_failed_and_board_link_variants() {
             slot.link_start_owed = false;
             slot.link_stop_since = None;
         });
-        let reply = s.assign(Some(&s.owner_pass), None, "w2").unwrap();
+        let reply = s.assign(None).unwrap();
         assert!(matches!(reply, BoardReply::Task { ref task } if task.assignee.as_deref() == Some("w2")));
         assert_eq!(s.deliveries_to(s.w2.id).len(), 1);
     }
@@ -307,7 +297,7 @@ async fn bcc_host_refuses_ordinary_working_waiting_quota_stopped_active_protecte
     {
         let s = Scene::new();
         let pane = s.plain_pane();
-        assert!(matches!(s.assign(Some(&s.owner_pass), None, "w2"), Err(BoardError::Refused(_))));
+        assert!(matches!(s.assign(None), Err(BoardError::Refused(_))));
         pane.assert_runs();
         assert!(s.deliveries_to(s.w2.id).is_empty());
     }
@@ -317,9 +307,9 @@ async fn bcc_host_refuses_ordinary_working_waiting_quota_stopped_active_protecte
         let s = Scene::new();
         let pane = s.plain_pane();
         s.ends.rt.board.ledger().task_set_state(s.task_id, TaskState::Working, 2).unwrap();
-        assert!(matches!(s.assign(Some(&s.owner_pass), None, "w2"), Err(BoardError::Refused(_))));
+        assert!(matches!(s.assign(None), Err(BoardError::Refused(_))));
         s.ends.rt.board.ledger().task_set_state(s.task_id, TaskState::Waiting, 3).unwrap();
-        assert!(matches!(s.assign(Some(&s.owner_pass), None, "w2"), Err(BoardError::Refused(_))));
+        assert!(matches!(s.assign(None), Err(BoardError::Refused(_))));
         pane.assert_runs();
         assert!(s.deliveries_to(s.w2.id).is_empty());
     }
@@ -332,7 +322,7 @@ async fn bcc_host_refuses_ordinary_working_waiting_quota_stopped_active_protecte
         let pane = s.plain_pane();
         s.exhaust_stuck();
         block_on(s.ends.rt.board.ledger(), s.key());
-        let err = s.assign(Some(&s.owner_pass), None, "w2").unwrap_err();
+        let err = s.assign(None).unwrap_err();
         assert!(err.to_string().contains("terminal is running"), "expected QM-05 assign_held path: {err}");
         pane.assert_runs();
         assert!(s.deliveries_to(s.w2.id).is_empty());
@@ -347,7 +337,7 @@ async fn bcc_host_refuses_ordinary_working_waiting_quota_stopped_active_protecte
             .board
             .tell_of(s.ends.seat, Some(s.task_id), &Trouble::NotReached { why: "", gave_up: GaveUp::Stopped })
             .unwrap();
-        let err = s.assign(Some(&s.owner_pass), None, "w2").unwrap_err();
+        let err = s.assign(None).unwrap_err();
         assert!(err.to_string().contains("stopped"), "{err}");
         assert!(s.deliveries_to(s.w2.id).is_empty());
     }
@@ -363,7 +353,7 @@ async fn bcc_host_refuses_ordinary_working_waiting_quota_stopped_active_protecte
         s.ends.live(s.key(), |live| {
             live.telling.status(now, Some(ProgramState::Working));
         });
-        let err = s.assign(Some(&s.owner_pass), None, "w2").unwrap_err();
+        let err = s.assign(None).unwrap_err();
         assert!(err.to_string().contains("active turn"), "{err}");
 
         // Back to Done, settled, then draft pending: refused!
@@ -371,14 +361,14 @@ async fn bcc_host_refuses_ordinary_working_waiting_quota_stopped_active_protecte
             live.telling.status(now, Some(ProgramState::Done));
             live.telling.keys(now, b"unsent draft");
         });
-        let err = s.assign(Some(&s.owner_pass), None, "w2").unwrap_err();
+        let err = s.assign(None).unwrap_err();
         assert!(err.to_string().contains("unsent text") || err.to_string().contains("typing"), "{err}");
 
         // Enter clears draft, but recent human typing (< PERSON_QUIET_MS): still refused!
         s.ends.live(s.key(), |live| {
             live.telling.keys(now, b"\r");
         });
-        let err = s.assign(Some(&s.owner_pass), None, "w2").unwrap_err();
+        let err = s.assign(None).unwrap_err();
         assert!(err.to_string().contains("typing"), "{err}");
 
         // Clear keys_at_ms window by placing keys earlier, then hold `PaneInputOwner` gate: refused!
@@ -387,7 +377,7 @@ async fn bcc_host_refuses_ordinary_working_waiting_quota_stopped_active_protecte
         });
         let gate = s.ends.rt.input_owner.gate(&pane.id);
         let _held_gate = gate.lock().unwrap();
-        let err = s.assign(Some(&s.owner_pass), None, "w2").unwrap_err();
+        let err = s.assign(None).unwrap_err();
         assert!(err.to_string().contains("protected input"), "{err}");
         drop(_held_gate);
         pane.assert_runs();
@@ -412,7 +402,7 @@ async fn bcc_host_refuses_ordinary_working_waiting_quota_stopped_active_protecte
             inc.relaunched = false;
             slot.link_incident = Some(inc);
         });
-        let err = s.assign(Some(&s.owner_pass), None, "w2").unwrap_err();
+        let err = s.assign(None).unwrap_err();
         assert!(err.to_string().contains("automatic board-link recovery is still available"), "{first:?}: {err}");
         pane.assert_runs();
         assert!(s.deliveries_to(s.w2.id).is_empty());
@@ -431,7 +421,7 @@ async fn bcc_host_refuses_ordinary_working_waiting_quota_stopped_active_protecte
             slot.link_incident = Some(inc);
             slot.link_restart = Some(lifecycle::LinkRestart::Held);
         });
-        let err = s.assign(Some(&s.owner_pass), None, "w2").unwrap_err();
+        let err = s.assign(None).unwrap_err();
         assert!(err.to_string().contains("project close"), "{err}");
         assert!(s.deliveries_to(s.w2.id).is_empty());
     }
@@ -451,7 +441,7 @@ async fn bcc_host_receipt_race_before_and_after_detach_protected() {
         s.exhaust_stuck();
         let read = s.ends.rt.handle(Some(&pane.pass), Some("p"), None, None, BoardCall::Inbox).unwrap();
         assert!(matches!(read, BoardReply::Inbox { ref messages, .. } if messages.len() == 1));
-        let err = s.assign(Some(&s.owner_pass), None, "w2").unwrap_err();
+        let err = s.assign(None).unwrap_err();
         assert!(matches!(err, BoardError::Refused(_)), "{err:?}");
         assert_eq!(s.ends.rt.board.ledger().task(s.task_id).unwrap().unwrap().state, TaskState::Working);
         assert_eq!(s.ends.rt.board.ledger().task(s.task_id).unwrap().unwrap().assignee, Some(s.ends.seat));
@@ -468,13 +458,12 @@ async fn bcc_host_receipt_race_before_and_after_detach_protected() {
         let (paused_tx, paused_rx) = std::sync::mpsc::channel();
         let (release_tx, release_rx) = std::sync::mpsc::channel();
         let rt = Arc::clone(&s.ends.rt);
-        let owner_pass = s.owner_pass.clone();
         let label = s.label();
 
         let assign_thread = std::thread::spawn(move || {
             let mut reply = None;
             with_delayed_result(paused_tx, release_rx, || {
-                reply = Some(rt.handle(Some(&owner_pass), Some("p"), None, Some("op-race"), assign_worker(label)));
+                reply = Some(rt.handle(None, Some("p"), None, Some("op-race"), assign_worker(label)));
             });
             reply.unwrap()
         });
@@ -489,7 +478,7 @@ async fn bcc_host_receipt_race_before_and_after_detach_protected() {
         assert_eq!(s.ends.rt.board.ledger().message(s.sole_id).unwrap().unwrap().read_at_ms, None);
 
         // Concurrent replay with the same `op_id` while still in-flight is refused cleanly (OpClaim).
-        let concurrent = s.assign(Some(&s.owner_pass), Some("op-race"), "w2");
+        let concurrent = s.assign(Some("op-race"));
         assert!(
             matches!(concurrent, Err(BoardError::Refused(ref why)) if why.contains("still being carried out")),
             "{concurrent:?}"
@@ -523,11 +512,11 @@ async fn bcc_host_unconfirmed_stop_refuses_blocks_and_recovers_after_confirmed_s
     s.exhaust_stuck();
     inject_unconfirmed(&s.ends.rt, &pane.id, pane.run_gen);
 
-    let err = s.assign(Some(&s.owner_pass), Some("op-unconfirmed"), "w2").unwrap_err();
+    let err = s.assign(Some("op-unconfirmed")).unwrap_err();
     assert!(matches!(err, BoardError::Refused(ref why) if why.contains("could not be confirmed stopped")), "{err:?}");
 
     // Zero receipt saved, zero delivery to w2, stage frozen blocked, StopGuard EndUnconfirmed.
-    let scope = format!("m:{}", s.ends.owner);
+    let scope = "person".to_owned();
     assert!(s.ends.rt.board.ledger().operation_receipt_get(&scope, "op-unconfirmed").unwrap().is_none());
     assert!(s.deliveries_to(s.w2.id).is_empty());
     assert_eq!(s.ends.rt.board.ledger().task(s.task_id).unwrap().unwrap().assignee, Some(s.ends.seat));
@@ -540,7 +529,7 @@ async fn bcc_host_unconfirmed_stop_refuses_blocks_and_recovers_after_confirmed_s
         .slots()
         .get(&s.key())
         .is_some_and(|slot| { slot.stop_guard.as_ref().is_some_and(|g| g.state == StopState::EndUnconfirmed) }));
-    // Truthful reassignment-blocked notice was sent to both person and owning lead, never calling @w2 a backup.
+    // Truthful reassignment-blocked notice was sent to both person and owning counsel, never calling @w2 a backup.
     let notices: Vec<_> = s
         .ends
         .rt
@@ -566,7 +555,7 @@ async fn bcc_host_unconfirmed_stop_refuses_blocks_and_recovers_after_confirmed_s
     }
 
     // Retrying while EndUnconfirmed is still refused!
-    assert!(matches!(s.assign(Some(&s.owner_pass), Some("op-unconfirmed"), "w2"), Err(BoardError::Refused(_))));
+    assert!(matches!(s.assign(Some("op-unconfirmed")), Err(BoardError::Refused(_))));
     assert!(s.deliveries_to(s.w2.id).is_empty());
 
     // Real `BoardCall::MemberStop { name: "seat" }` (NOT `end_leftovers`) rechecks and proves
@@ -585,7 +574,7 @@ async fn bcc_host_unconfirmed_stop_refuses_blocks_and_recovers_after_confirmed_s
     assert!(s.ends.member().stopped);
 
     // Immediately retry `BoardCall::TaskAssign` while `seat` is STILL stopped — succeeds directly!
-    let reply = s.assign(Some(&s.owner_pass), Some("op-unconfirmed"), "w2").unwrap();
+    let reply = s.assign(Some("op-unconfirmed")).unwrap();
     assert!(matches!(reply, BoardReply::Task { ref task } if task.assignee.as_deref() == Some("w2")));
     assert_eq!(s.deliveries_to(s.w2.id).len(), 1);
     assert!(s.deliveries_to(s.ends.seat).is_empty());
@@ -606,7 +595,7 @@ async fn bcc_host_unconfirmed_stop_refuses_blocks_and_recovers_after_confirmed_s
     assert!(lined_msgs.is_empty(), "stopped seat must receive 0 deliveries: {lined_msgs:?}");
 
     // Receipt is now committed: replaying `op-unconfirmed` returns the exact cached reply with still 1 delivery!
-    let replayed = s.assign(Some(&s.owner_pass), Some("op-unconfirmed"), "w2").unwrap();
+    let replayed = s.assign(Some("op-unconfirmed")).unwrap();
     assert_eq!(serde_json::to_value(&replayed).unwrap(), serde_json::to_value(&reply).unwrap());
     assert_eq!(s.deliveries_to(s.w2.id).len(), 1);
 }
@@ -620,11 +609,11 @@ async fn bcc_host_op_id_replay_returns_cached_reply_with_zero_second_delivery() 
     let pane = s.plain_pane();
     s.exhaust_stuck();
 
-    let first = s.assign(Some(&s.owner_pass), Some("op-bcc-replay"), "w2").unwrap();
+    let first = s.assign(Some("op-bcc-replay")).unwrap();
     pane.assert_ended();
     assert_eq!(s.deliveries_to(s.w2.id).len(), 1);
 
-    let replayed = s.assign(Some(&s.owner_pass), Some("op-bcc-replay"), "w2").unwrap();
+    let replayed = s.assign(Some("op-bcc-replay")).unwrap();
     assert_eq!(serde_json::to_value(&replayed).unwrap(), serde_json::to_value(&first).unwrap());
     assert_eq!(s.deliveries_to(s.w2.id).len(), 1);
 
@@ -633,7 +622,7 @@ async fn bcc_host_op_id_replay_returns_cached_reply_with_zero_second_delivery() 
     if let BoardCall::TaskAssign { tier, .. } = &mut other {
         *tier = Some(Tier::Complex);
     }
-    let mismatch = s.ends.rt.handle(Some(&s.owner_pass), Some("p"), None, Some("op-bcc-replay"), other).unwrap_err();
+    let mismatch = s.ends.rt.handle(None, Some("p"), None, Some("op-bcc-replay"), other).unwrap_err();
     assert!(mismatch.to_string().contains("already used for a different request"), "{mismatch}");
     assert!(s.deliveries_to(s.w3.id).is_empty());
 }

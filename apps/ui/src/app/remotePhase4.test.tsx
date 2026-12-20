@@ -89,8 +89,8 @@ function stubMachines(overrides: Partial<MachinesApi> = {}): MachinesApi {
         {
           stage: "harnessesReady",
           harnesses: [
-            { id: "codex", displayName: "Codex", installed: true, canGenerateImages: false, supportsMcp: true, readiness: "needs-login", detail: "run codex login" },
-            { id: "pi", displayName: "Pi", installed: true, canGenerateImages: false, supportsMcp: true, readiness: "unknown" },
+            { id: "codex", displayName: "Codex", installed: true, supportsMcp: true, readiness: "needs-login", detail: "run codex login" },
+            { id: "pi", displayName: "Pi", installed: true, supportsMcp: true, readiness: "unknown" },
           ],
         },
       ];
@@ -113,8 +113,8 @@ function stubMachines(overrides: Partial<MachinesApi> = {}): MachinesApi {
           hostVersion: "4.0.0-alpha.2",
           projectsCount: 1,
           harnesses: [
-            { id: "codex", displayName: "Codex", installed: true, canGenerateImages: false, supportsMcp: true, readiness: "needs-login", detail: "run codex login" },
-            { id: "pi", displayName: "Pi", installed: true, canGenerateImages: false, supportsMcp: true, readiness: "unknown" },
+            { id: "codex", displayName: "Codex", installed: true, supportsMcp: true, readiness: "needs-login", detail: "run codex login" },
+            { id: "pi", displayName: "Pi", installed: true, supportsMcp: true, readiness: "unknown" },
           ],
         },
       };
@@ -299,8 +299,8 @@ describe("Remote Machines Phase 4 UI (RM-14)", () => {
             reply: {
               reply: "harnesses",
               harnesses: [
-                { id: "codex", displayName: "Codex", installed: true, canGenerateImages: false, supportsMcp: true, readiness: "needs-login", detail: "run codex login" },
-                { id: "pi", displayName: "Pi", installed: true, canGenerateImages: false, supportsMcp: true, readiness: "unknown" },
+                { id: "codex", displayName: "Codex", installed: true, supportsMcp: true, readiness: "needs-login", detail: "run codex login" },
+                { id: "pi", displayName: "Pi", installed: true, supportsMcp: true, readiness: "unknown" },
               ],
             },
           };

@@ -43,7 +43,7 @@ const FLAGS: &[Flag] = &[
     },
     Flag {
         flag: "-c tools.experimental_request_user_input.enabled=false",
-        why: "withholds the question tool for leads and task takers, after their own settings",
+        why: "withholds the question tool for task takers, after their own settings",
     },
     Flag {
         flag: "-c projects={\"<the project's folder>\"={trust_level=\"trusted\"}}",
@@ -98,11 +98,10 @@ const FLAGS: &[Flag] = &[
               terminal before any board tool is called (not a sub-agent's, whose turn names no \
               `client`); added only when keeping the conversation \
               and when the person's config.toml and own arguments define no notify command. No \
-              hook is added that runs before a turn: Codex runs one only with its hook trust \
-              bypassed or its config replaced, so a Chief's, a lead's or a Counsel's team is told \
-              with its first inbox read, and what changed of it with each read after, not before a \
-              turn the person starts by typing; nor is the role brief, where the thread does not \
-              hold it as it is now",
+              pre-turn hook is added because it would require bypassing hook trust or replacing \
+              the person's configuration. The Chief and Counsel receive the team list on their \
+              first inbox read and changes on later reads. Inbox reads also deliver the role \
+              brief when the thread lacks the current version",
     },
     Flag {
         flag: "-c shell_environment_policy.set.CF4_SESSION_FROM=\"CODEX_THREAD_ID\"",
@@ -361,7 +360,7 @@ impl Harness for Codex {
             id: "codex",
             display_name: "Codex",
             program: "codex",
-            capabilities: HarnessCapabilities { can_generate_images: true, supports_mcp: true },
+            capabilities: HarnessCapabilities { supports_mcp: true },
             install: InstallPaths {
                 home_dirs: &[&[".codex", "bin"], &[".local", "bin"]],
                 windows_local_dir: None,

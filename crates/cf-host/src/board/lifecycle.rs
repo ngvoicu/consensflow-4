@@ -147,7 +147,7 @@ pub(super) struct UnconfirmedRecheck {
     pub(super) runs: Vec<(PaneKey, cf_ledger::StopRun)>,
 }
 
-/// A Chief's or a lead's change within its harness that ended its terminal (QM-05): the one run
+/// A Chief's or a Counsel's change within its harness that ended its terminal (QM-05): the one run
 /// it ended, pinned as it was taken. Only that run's own proven end lets the change start the
 /// seat again, once, on `conversation` ([`BoardRuntime::change_at_rest`]).
 #[derive(Debug, Clone)]
@@ -1611,7 +1611,7 @@ impl BoardRuntime {
         )
     }
 
-    /// Does the Switch that waits in the store for a Chief or a lead: its terminal, if it has
+    /// Does the Switch that waits in the store for a Chief or a Counsel: its terminal, if it has
     /// one, is ended as a Close ends one (whether a turn was under way, and what it had read in
     /// it, are noted first); then the board's change is made in one go
     /// (`Board::member_switch`): the conversation it leaves kept for its history, what it runs
@@ -1760,8 +1760,7 @@ impl BoardRuntime {
         // (`start_for`): a terminal that ran, or one started unasked, is started again at once,
         // on its new conversation, idle until it is told something. The board's turn is held.
         // A spent restart would otherwise hold the Switch's own hand-over.
-        let wants_immediate_start = (switch.skip_history && (had_terminal || self.starts_unasked(&switched)))
-            || (switch_after_loss && self.next_unread(key).is_some());
+        let wants_immediate_start = switch.skip_history || (switch_after_loss && self.next_unread(key).is_some());
         let start = if switched.stopped {
             cf_proto::SwitchStart::NotStarted { why: "member is stopped".to_owned() }
         } else if paused {
@@ -1781,17 +1780,15 @@ impl BoardRuntime {
                         .unwrap_or_else(|| "terminal failed to start".to_owned()),
                 },
             }
-        } else if !switch.skip_history {
-            cf_proto::SwitchStart::HandoverQueued
         } else {
-            cf_proto::SwitchStart::NotStarted { why: "starts automatically on its first feature or message".to_owned() }
+            cf_proto::SwitchStart::HandoverQueued
         };
         self.wake.notify_one();
         self.announce(member_id);
         Ok(Some(start))
     }
 
-    /// A Switch asked for after the turn: done once the Chief's or lead's terminal is at rest,
+    /// A Switch asked for after the turn: done once the Chief's or Counsel's terminal is at rest,
     /// or at once where it has none (a host started again has none). It waits too while the end
     /// of the terminal it had is awaited: the one it starts could not be.
     pub(super) fn switch_when_at_rest(self: &Arc<Self>, member_id: i64) {
@@ -1860,7 +1857,7 @@ impl BoardRuntime {
         }
     }
 
-    /// A Chief or a lead changed within its harness while its terminal runs (its model, its
+    /// A Chief or a Counsel changed within its harness while its terminal runs (its model, its
     /// effort, or the arguments it runs with): that terminal is to be started again on its own
     /// conversation, which goes on with what the harness is given now (a flag wins over the
     /// conversation's own model: ConsensFlow 3's probe), as soon as it is at rest. Not where
@@ -1896,7 +1893,7 @@ impl BoardRuntime {
         self.wake.notify_one();
     }
 
-    /// Starts a changed Chief's or lead's terminal again on its own conversation, if it is at
+    /// Starts a changed Chief's or Counsel's terminal again on its own conversation, if it is at
     /// rest now; one that is not is looked at again on the next pass. A conversation that is
     /// not written down by now (its harness never named it) is not taken up: the terminal goes
     /// on as it was started, and the member's line says so.
@@ -2214,34 +2211,6 @@ impl BoardRuntime {
         }
     }
 
-    /// Whether a standing seat's terminal is started unasked when its project starts or resumes,
-    /// or when it is added. Chief and Counsel always start unasked; a Lead starts unasked once it
-    /// has a saved conversation, an open feature, or a reopened feature (`CCB-13`), or once it
-    /// has an earlier conversation that it ran (named, begun, or cut).
-    pub(super) fn starts_unasked(&self, member: &Member) -> bool {
-        if !member.standing() {
-            return false;
-        }
-        match member.role {
-            MemberRole::Chief | MemberRole::Counsel => true,
-            MemberRole::Lead => {
-                let ledger = self.board.ledger();
-                ledger.conversation_of(member.id, None).ok().flatten().is_some()
-                    || ledger.open_task_of(member.id).ok().flatten().is_some()
-                    || !ledger.reopened_of(member.id).unwrap_or_default().is_empty()
-                    // One that ever ran (an earlier conversation named, begun or cut) still does
-                    // once a Switch left it on a new conversation with nothing to read (`--fresh`).
-                    // One switched before it ever started (none of the three) does not.
-                    || ledger
-                        .earlier_conversations(member.id)
-                        .unwrap_or_default()
-                        .iter()
-                        .any(|c| c.name.is_some() || c.began_at_ms.is_some() || c.cut)
-            }
-            _ => false,
-        }
-    }
-
     /// Whether a member has work to be started for: a standing seat always, or a taking member while it holds a task.
     pub(super) fn has_place(&self, member: &Member) -> bool {
         if member.standing() {
@@ -2274,7 +2243,7 @@ impl BoardRuntime {
     }
 
     /// Where a terminal's launch writes its own files: the member's folder for the Chief's or
-    /// a lead's own; one beside it for each task's (`w1.T-7`), so that two terminals of a
+    /// a Counsel's own; one beside it for each task's (`w1.T-7`), so that two terminals of a
     /// member never write over each other's.
     pub(super) fn launch_dir(&self, project: &Project, member: &Member, key: PaneKey) -> PathBuf {
         let name = match key.task {
@@ -2385,7 +2354,7 @@ impl BoardRuntime {
         {
             return;
         }
-        // A Chief or a lead taking its conversation up keeps the model the person picked in its
+        // A Chief or a Counsel taking its conversation up keeps the model the person picked in its
         // terminal (the harness's own /model), as ConsensFlow 3 does.
         let own = held.is_none().then(|| self.own_model_at_reopen(member)).flatten();
         let member = own.as_ref().unwrap_or(member);
@@ -2844,7 +2813,7 @@ impl BoardRuntime {
         // As the harness itself will resolve it: a folder trusted for the launch is named so.
         let cwd = cf_base::paths::canonical(&place).unwrap_or_else(|_| place.clone());
         // The conversation it comes back to: its own for a member that outlives its tasks (the
-        // Chief, a lead across its features), its task's for a worker's terminal of that task.
+        // Chief or Counsel), its task's for a worker's terminal of that task.
         // For `--after <T-prev>` (`A2-04`), if T-k has no pointer yet, look up T-prev's archived
         // row in `earlier_conversations` for the same `(member, harness)` and persist it onto T-k
         // before launching so chained `--after` tasks need no chain walk.
@@ -3033,7 +3002,7 @@ impl BoardRuntime {
                 own_settings: own.as_own(),
                 global_settings: claude.as_ref().map_or(&global, |layers| &layers.status).as_own(),
                 via_batch_shim,
-                // A Chief's, a lead's or a Counsel's own terminal is told what changed of its team
+                // A Chief's or a Counsel's own terminal is told what changed of its team
                 // before each turn, where its harness has a hook for it (`BCC-05`).
                 pre_turn: member.standing() && key.task.is_none(),
             },
@@ -3403,9 +3372,7 @@ fn message_still_needs_turn(
     }
     match msg.kind {
         cf_proto::MessageKind::Result => match msg.task_id {
-            Some(tid) => Ok(ledger
-                .task(tid)?
-                .is_some_and(|t| matches!(t.state, cf_proto::TaskState::Done | cf_proto::TaskState::Finished))),
+            Some(tid) => Ok(ledger.task(tid)?.is_some_and(|t| t.state == cf_proto::TaskState::Done)),
             None => Ok(true),
         },
         _ => Ok(true),
@@ -3622,7 +3589,7 @@ mod tests {
                     id: self.id,
                     display_name: self.id,
                     program: "",
-                    capabilities: HarnessCapabilities { supports_mcp: self.supports_mcp, ..Default::default() },
+                    capabilities: HarnessCapabilities { supports_mcp: self.supports_mcp },
                     install: InstallPaths::default(),
                     asks_folder_trust: false,
                     login_args: &[],
@@ -3725,10 +3692,10 @@ mod tests {
         let counsel_mcp = add_member("counsel-mcp", MemberRole::Counsel, "codex", None, &[]);
         let counsel_cli = add_member("counsel-cli", MemberRole::Counsel, "agy", None, &[]);
         let codex_pw = add_member(
-            "lead-pw",
-            MemberRole::Lead,
+            "reviewer-pw",
+            MemberRole::Reviewer,
             "codex",
-            None,
+            Some(cf_proto::Tier::Standard),
             &[
                 "-c".to_owned(),
                 "mcp_servers.pw.command=\"npx\"".to_owned(),
@@ -3737,10 +3704,10 @@ mod tests {
             ],
         );
         let codex_gh = add_member(
-            "lead-gh",
-            MemberRole::Lead,
+            "reviewer-gh",
+            MemberRole::Reviewer,
             "codex",
-            None,
+            Some(cf_proto::Tier::Standard),
             &["-c".to_owned(), "mcp_servers.github.command=\"github-mcp\"".to_owned()],
         );
         let worker_task = ledger.task_add(project.id, "Check page", "Inspect it.", 10_000).unwrap();
@@ -3884,7 +3851,7 @@ mod tests {
         //     and runtime `BrowserRun` refused), while benign `-c mcp_servers.github...` keeps
         //     `ConsensFlow` cleanly (`T-1639` #4).
         {
-            let key = PaneKey::own(codex_pw.id);
+            let key = super::super::tests::routed_task_on(&rt, &project, &codex_pw);
             let (grant, pane_id, rec) = launch_member(&codex_pw, key);
             assert!(
                 rec.agent_env.iter().all(|(k, _)| k != "CF4_BROWSER_USE"),
@@ -3908,7 +3875,7 @@ mod tests {
                 "Codex custom -c mcp_servers.pw live brief must not advertise CF4 browser:\n{live_brief}"
             );
             assert_eq!(
-                rt.caller_effective_browser(codex_pw.id, None),
+                rt.caller_effective_browser(codex_pw.id, key.task),
                 Some(cf_proto::HarnessEffectiveIntegration::Native)
             );
             let refused = rt.handle(
@@ -3928,14 +3895,14 @@ mod tests {
             stop_pane(key, &pane_id);
         }
         {
-            let key = PaneKey::own(codex_gh.id);
+            let key = super::super::tests::routed_task_on(&rt, &project, &codex_gh);
             let (_grant, pane_id, rec) = launch_member(&codex_gh, key);
             assert!(rec.agent_env.contains(&("CF4_BROWSER_USE".to_owned(), "consensflow".to_owned())));
             assert!(rec.mcp_env.contains(&("CF4_BROWSER_USE".to_owned(), "consensflow".to_owned())));
             assert_eq!(wait_dump(rec.env_dump).await, "consensflow");
             assert!(rec.role_brief.contains("- `browser` — Control the host's CF4-managed browser"));
             assert_eq!(
-                rt.caller_effective_browser(codex_gh.id, None),
+                rt.caller_effective_browser(codex_gh.id, key.task),
                 Some(cf_proto::HarnessEffectiveIntegration::ConsensFlow)
             );
             stop_pane(key, &pane_id);
@@ -4019,7 +3986,7 @@ mod tests {
                     id: "claude",
                     display_name: "Claude Code",
                     program: "",
-                    capabilities: HarnessCapabilities { supports_mcp: true, ..Default::default() },
+                    capabilities: HarnessCapabilities { supports_mcp: true },
                     install: InstallPaths::default(),
                     asks_folder_trust: false,
                     login_args: &[],

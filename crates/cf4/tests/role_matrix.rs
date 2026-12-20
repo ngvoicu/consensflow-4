@@ -1,15 +1,15 @@
 //! Tier 1 (`A2-23`): Zero-token, always-on Harness × Role × Batch-Shim test matrix.
 //!
 //! 1. Verifies every `(harness, role, via_batch_shim)` combination across all 6 built-in
-//!    harnesses and all 8 roles a terminal is launched in: exact member handle, zero worktree mentions, expected delivery
+//!    harnesses and every role except Counsel (checked separately): exact member handle, zero worktree mentions, expected delivery
 //!    channel (`-c developer_instructions`, `--append-system-prompt-file`, rule file, hook, or
 //!    `briefed: false`), the whole Windows command line (program, quoting and all) well under
 //!    `CreateProcess`'s 32,767 characters, and role-appropriate MCP tools.
-//! 2. Exercises the 8 roles end-to-end on a live stand-in board (`chief`, `lead`, `worker`,
+//! 2. Exercises the Chief and all taking roles on a live stand-in board (`chief`, `worker`,
 //!    `frontend`, `architect` — the Architect / Advisor, one of them named `@advisor` —,
 //!    `reviewer`, `tester`, `designer`) including
 //!    1-session-per-slot FIFO queuing, `--after`, `ask`/`answer`, `rework`, `task_finish`,
-//!    `task_check`, and worker `cf4 history`.
+//!    and worker `cf4 history`.
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
@@ -85,21 +85,8 @@ fn the_windows_command_line_is_counted_with_its_program_and_its_quotes() {
     assert_eq!(windows_command_line_units("x", &args(&["\u{1F600}"])), program + 1 + 2);
 }
 
-/// Every selectable role but Counsel, checked on its own below: a host launches a terminal in
-/// these alone, a seat stored as `advisor` among them as `architect`.
-const ALL_ROLES: [MemberRole; 8] = [
-    MemberRole::Chief,
-    MemberRole::Lead,
-    MemberRole::Worker,
-    MemberRole::Frontend,
-    MemberRole::Architect,
-    MemberRole::Reviewer,
-    MemberRole::Tester,
-    MemberRole::Designer,
-];
-
 #[test]
-fn matrix_6_harnesses_x_8_roles_x_batch_shim() {
+fn harness_role_launch_matrix_with_and_without_batch_shim() {
     let tmp = tempfile::tempdir().unwrap();
     let cwd = tmp.path().join("project");
     std::fs::create_dir_all(&cwd).unwrap();
@@ -114,17 +101,23 @@ fn matrix_6_harnesses_x_8_roles_x_batch_shim() {
     let harnesses = cf_harness::all();
     assert_eq!(harnesses.len(), 6, "expected all 6 built-in harnesses");
 
+    let roles: Vec<_> = MemberRole::ALL.into_iter().filter(|role| !role.is_counsel()).collect();
+    let shared_rule = "Distinguish verified facts from assumptions and inferences. Check claims about causes, \
+                       behavior, progress and results against available evidence. State what remains uncertain and \
+                       correct mistakes explicitly.";
     let mut total_launches = 0usize;
     for harness in &harnesses {
         let id = harness.id();
-        for &role in &ALL_ROLES {
+        let channel = if harness.meta().capabilities.supports_mcp {
+            cf_engine::text::Channel::Mcp
+        } else {
+            cf_engine::text::Channel::Cli
+        };
+        let counsel = cf_engine::text::role_brief("counsel", MemberRole::Counsel, &MemberRole::ALL, channel);
+        assert_eq!(counsel.matches(shared_rule).count(), 1, "{id}/counsel:\n{counsel}");
+        for &role in &roles {
             let name = if role == MemberRole::Chief { "chief".to_owned() } else { format!("{}-m1", role.word()) };
-            let channel = if harness.meta().capabilities.supports_mcp {
-                cf_engine::text::Channel::Mcp
-            } else {
-                cf_engine::text::Channel::Cli
-            };
-            let brief = cf_engine::text::role_brief(&name, role, &ALL_ROLES, channel);
+            let brief = cf_engine::text::role_brief(&name, role, &roles, channel);
 
             // 1. Prompt invariants: exact identity, single shared built-in rule once, and no
             //    shared-folder or Git rule.
@@ -132,9 +125,6 @@ fn matrix_6_harnesses_x_8_roles_x_batch_shim() {
                 brief.starts_with(&format!("You are **@{name}**, ")),
                 "{id}/{role:?}: brief must open with handle @{name}:\n{brief}"
             );
-            let shared_rule = "Distinguish verified facts from assumptions and inferences. Check claims about causes, \
-                               behavior, progress and results against available evidence. State what remains uncertain \
-                               and correct mistakes explicitly.";
             assert_eq!(
                 brief.matches(shared_rule).count(),
                 1,
@@ -154,21 +144,15 @@ fn matrix_6_harnesses_x_8_roles_x_batch_shim() {
                 for required in ["task_new", "task_accept", "task_rework", "task_cancel", "board_show"] {
                     assert!(tools.contains(&required), "{role:?} missing coordinator tool {required}");
                 }
-                if role == MemberRole::Chief {
-                    assert!(tools.contains(&"task_check"), "Chief must have task_check");
-                } else {
-                    assert!(!tools.contains(&"feature_open"), "Lead must NOT expose removed feature_open");
-                    assert!(tools.contains(&"task_finish"), "Lead must have task_finish");
-                }
             } else {
                 for required in ["task_finish", "ask", "say", "task_show"] {
                     assert!(tools.contains(&required), "{role:?} missing taking tool {required}");
                 }
-                for forbidden in ["task_new", "task_accept", "task_check", "feature_open"] {
+                for forbidden in ["task_new", "task_accept"] {
                     assert!(!tools.contains(&forbidden), "{role:?} must NOT expose coordinator tool {forbidden}");
                 }
             }
-
+            assert!(!tools.contains(&"task_assign"), "{role:?} must not move tasks");
             // 3. Launch invariants for native executable vs Windows `.cmd`/`.bat` batch shim.
             for via_batch_shim in [false, true] {
                 let launch_dir = tmp.path().join(format!("{id}-{}-{via_batch_shim}", role.word()));
@@ -257,42 +241,12 @@ fn matrix_6_harnesses_x_8_roles_x_batch_shim() {
             }
         }
     }
-    // Counsel also receives the exact shared built-in rule once across all 6 harnesses.
-    let shared_rule = "Distinguish verified facts from assumptions and inferences. Check claims about causes, \
-                       behavior, progress and results against available evidence. State what remains uncertain and \
-                       correct mistakes explicitly.";
-    for harness in &harnesses {
-        let channel = if harness.meta().capabilities.supports_mcp {
-            cf_engine::text::Channel::Mcp
-        } else {
-            cf_engine::text::Channel::Cli
-        };
-        let brief = cf_engine::text::role_brief("counsel", MemberRole::Counsel, &MemberRole::ALL, channel);
-        assert_eq!(brief.matches(shared_rule).count(), 1, "{}/counsel:\n{brief}", harness.id());
-    }
-
-    assert_eq!(total_launches, 6 * 8 * 2, "expected 96 matrix cells (6 harnesses × 8 roles × 2 launch modes)");
+    assert_eq!(total_launches, harnesses.len() * roles.len() * 2);
 }
 
 #[test]
-fn standin_board_lifecycle_exercises_all_8_roles_fifo_after_ask_rework_and_worker_history() {
-    // 1. Chief (checks T-1 when lead finishes), Lead (opens T-1, finishes T-1), and all taking roles.
-    // The Chief's turns are taken by its messages in the order they reach it: w1's question may
-    // come before lead1's result, as a standing seat's turn end is first looked at for a
-    // refusal (`QM-A12`, `QM-A13`). So each turn reads, and checks T-1 on the one bringing it.
-    let chief_turn = "cf4 inbox | grep -F 'result from lead1 · T-1' > /dev/null \
-                      && cf4 task check T-1 'Verified all role outputs and tests.'";
-    let scene = Scene::new_chief(Door::TypedLine, &[chief_turn; 6]);
-    scene.member(
-        "lead1",
-        "lead",
-        &[
-            "cf4 inbox",
-            "cf4 inbox && cf4 task finish T-1 'All roles completed and verified.'",
-            "cf4 inbox",
-            "cf4 inbox",
-        ],
-    );
+fn chief_and_taking_roles_exercise_fifo_after_ask_rework_and_worker_history() {
+    let scene = Scene::new_chief(Door::TypedLine, &["cf4 inbox"; 12]);
     scene.member(
         "w1",
         "worker",
@@ -311,6 +265,7 @@ fn standin_board_lifecycle_exercises_all_8_roles_fifo_after_ask_rework_and_worke
         ("advisor", "architect", "complex"),
         ("rev1", "reviewer", "standard"),
         ("tst1", "tester", "standard"),
+        ("des1", "designer", "complex"),
     ];
     for (handle, role, tier) in &other_roles {
         let step = format!("cf4 inbox && cf4 task finish '{handle} verified'");
@@ -318,25 +273,18 @@ fn standin_board_lifecycle_exercises_all_8_roles_fifo_after_ask_rework_and_worke
     }
     let retired = scene.cf4_fails(&["team", "add", "adv1", "--role", "advisor", "--harness", "scripted"]);
     assert!(retired.contains("merged into `architect` (Architect / Advisor)"), "{retired}");
-    // Designer enforces harness is Codex or Antigravity.
-    let designer_err = scene.cf4_fails(&["team", "add", "des1", "--role", "designer", "--harness", "scripted"]);
-    assert!(designer_err.contains("Codex or Antigravity"), "{designer_err}");
 
-    // Assign feature T-1 to lead1 so it moves to Working when lead1 reads its inbox.
-    scene.cf4_as_chief(&["task", "new", "Ship Alpha 2", "--brief", "Coordinate all roles.", "--role", "lead"]);
-    scene.wait_task("T-1", TaskState::Working);
-
-    // 2. 1-session-per-slot FIFO: two routed tasks to standard worker -> T-2 active, T-3 Lined!
-    let t2 = scene.cf4(&["task", "new", "Build core", "--brief", "Step 1", "--tier", "standard", "--role", "worker"]);
+    // 2. 1-session-per-slot FIFO: two routed tasks to standard worker -> T-1 active, T-2 Lined!
+    let t1 = scene.cf4(&["task", "new", "Build core", "--brief", "Step 1", "--tier", "standard", "--role", "worker"]);
+    assert!(t1.contains("T-1"), "{t1}");
+    let t2 = scene.cf4(&["task", "new", "Build part 2", "--brief", "Step 2", "--tier", "standard", "--role", "worker"]);
     assert!(t2.contains("T-2"), "{t2}");
-    let t3 = scene.cf4(&["task", "new", "Build part 2", "--brief", "Step 2", "--tier", "standard", "--role", "worker"]);
-    assert!(t3.contains("T-3"), "{t3}");
 
-    // T-2 asks a question (Waiting); T-3 stays Lined until T-2 is accepted (`A2-01` FIFO).
-    scene.wait_task("T-2", TaskState::Waiting);
-    assert_eq!(scene.task_state("T-3"), Some(TaskState::Lined), "second task on same slot must wait in FIFO line");
+    // T-1 asks a question (Waiting); T-2 stays Lined until T-1 is accepted (`A2-01` FIFO).
+    scene.wait_task("T-1", TaskState::Waiting);
+    assert_eq!(scene.task_state("T-2"), Some(TaskState::Lined), "second task on same slot must wait in FIFO line");
 
-    // Person finds the open question in project messages and answers it -> w1 finishes T-2.
+    // Person finds the open question in project messages and answers it -> w1 finishes T-1.
     let all_msgs = scene.cf4(&["messages", "--all"]);
     let q_id = all_msgs
         .lines()
@@ -349,26 +297,26 @@ fn standin_board_lifecycle_exercises_all_8_roles_fifo_after_ask_rework_and_worke
         })
         .unwrap_or_else(|| panic!("expected question message in messages --all:\n{all_msgs}"));
     scene.cf4(&["answer", &q_id, "Use concise wording."]);
-    scene.wait_task("T-2", TaskState::Done);
+    scene.wait_task("T-1", TaskState::Done);
 
-    scene.cf4(&["task", "rework", "T-2", "Add unit tests too."]);
+    scene.cf4(&["task", "rework", "T-1", "Add unit tests too."]);
+    scene.wait_task("T-1", TaskState::Done);
+    assert_eq!(scene.task_state("T-2"), Some(TaskState::Lined), "T-2 stays Lined through rework until T-1 accepted");
+    scene.accept("T-1");
+    assert_eq!(scene.task_state("T-1"), Some(TaskState::Finished));
+
+    // Accepting T-1 frees the slot -> T-2 automatically runs and finishes!
     scene.wait_task("T-2", TaskState::Done);
-    assert_eq!(scene.task_state("T-3"), Some(TaskState::Lined), "T-3 stays Lined through rework until T-2 accepted");
     scene.accept("T-2");
     assert_eq!(scene.task_state("T-2"), Some(TaskState::Finished));
 
-    // Accepting T-2 frees the slot -> T-3 automatically runs and finishes!
+    // 3. `--after T-2`: continues w1's archived conversation from T-2.
+    let t3 = scene.cf4(&["task", "new", "Polish core", "--brief", "Step 3", "--after", "T-2"]);
+    assert!(t3.contains("T-3"), "{t3}");
     scene.wait_task("T-3", TaskState::Done);
     scene.accept("T-3");
-    assert_eq!(scene.task_state("T-3"), Some(TaskState::Finished));
 
-    // 3. `--after T-3`: continues w1's archived conversation from T-3.
-    let t4 = scene.cf4(&["task", "new", "Polish core", "--brief", "Step 3", "--after", "T-3"]);
-    assert!(t4.contains("T-4"), "{t4}");
-    scene.wait_task("T-4", TaskState::Done);
-    scene.accept("T-4");
-
-    // 4. Exercise the 5 remaining specialist slots concurrently (distinct slots run in parallel!).
+    // 4. Exercise the remaining specialist slots concurrently (distinct slots run in parallel!).
     let mut role_tasks = Vec::new();
     for (handle, role, tier) in &other_roles {
         let out = scene.cf4(&[
@@ -400,8 +348,4 @@ fn standin_board_lifecycle_exercises_all_8_roles_fifo_after_ask_rework_and_worke
     // 5. Worker History is readable by the person (`A2-16`).
     let worker_hist = scene.cf4(&["history", "--of", "w1"]);
     assert!(!worker_hist.is_empty(), "worker history should return recorded content");
-
-    // 6. Lead finishes T-1 via PTY, then Chief verifies and checks T-1 via PTY!
-    scene.cf4_as_chief(&["say", "lead1", "All tasks done; finish T-1."]);
-    scene.wait_task("T-1", TaskState::Checked);
 }

@@ -120,7 +120,7 @@ impl Harness for Stand {
 
     fn meta(&self) -> cf_harness::HarnessMeta {
         cf_harness::HarnessMeta {
-            capabilities: cf_harness::HarnessCapabilities { supports_mcp: true, ..Default::default() },
+            capabilities: cf_harness::HarnessCapabilities { supports_mcp: true },
             ..MockHarness(self.id()).meta()
         }
     }
@@ -370,13 +370,7 @@ impl Ends {
         // Room for what was long before now.
         Arc::get_mut(&mut rt).unwrap().began = Instant::now() - Duration::from_secs(300);
         let project = project_of(&rt, tmp.path(), "p");
-        let [_, owner] = [("chief", MemberRole::Chief), ("owner", MemberRole::Lead)].map(|(name, role)| {
-            let id = member_on(&rt, &project, name, role, "stand", None).id;
-            // Running, as far as the board knows: what is written to it starts nothing.
-            let live = dummy_live_pane(name, name, Telling::new(Way::Typed { enter_after_ms: 250 }, 0, 0));
-            rt.slots().entry(PaneKey::own(id)).or_default().live = Some(live);
-            id
-        });
+        let owner = running_chief(&rt, &project);
         let seat = member_on(&rt, &project, "seat", role, "stand", None);
         let mut ends = Self {
             rt,
@@ -752,7 +746,8 @@ mod sw01_person_switch {
 
     /// Harness scene whose `seat` is the project's actual `Chief` (`name == "chief"`).
     fn chief_scene() -> Ends {
-        let mut e = Ends::new(MemberRole::Lead);
+        let mut e = Ends::new(MemberRole::Counsel);
+        e.rt.board.ledger().member_set_stopped(e.seat, true).unwrap();
         let chief = e.rt.board.ledger().chief(e.project.id).unwrap().unwrap();
         e.rt.slots().remove(&PaneKey::own(chief.id));
         e.seat = chief.id;
@@ -791,7 +786,7 @@ mod sw01_person_switch {
 
     #[tokio::test]
     async fn sw01_member_switch_now_reaps_real_child_before_replace_observed() {
-        let e = Ends::new(MemberRole::Lead);
+        let e = Ends::new(MemberRole::Counsel);
         let (pane, child) = e.tree(e.key).await;
         let saw_dead = prove_child_dead_before_launch(&e, &pane, &child);
 
@@ -811,7 +806,7 @@ mod sw01_person_switch {
 
     #[tokio::test]
     async fn sw01_member_switch_now_unconfirmed_keeps_pending_and_blocks_replace_injected() {
-        let e = Ends::new(MemberRole::Lead);
+        let e = Ends::new(MemberRole::Counsel);
         let ledger = e.rt.board.ledger();
         let (pane, child) = e.tree(e.key).await;
         e.queue(e.key, "waiting work");
@@ -862,7 +857,7 @@ mod sw01_person_switch {
 
     #[tokio::test]
     async fn sw01_member_switch_now_call_reaps_real_child_before_replace_observed() {
-        let e = Ends::new(MemberRole::Lead);
+        let e = Ends::new(MemberRole::Counsel);
         let (pane, child) = e.tree(e.key).await;
         e.live(e.key, |live| live.telling.status(0, Some(ProgramState::Working)));
 
@@ -889,7 +884,7 @@ mod sw01_person_switch {
 
     #[tokio::test]
     async fn sw01_member_switch_now_call_unconfirmed_keeps_pending_and_blocks_replace_injected() {
-        let e = Ends::new(MemberRole::Lead);
+        let e = Ends::new(MemberRole::Counsel);
         let ledger = e.rt.board.ledger();
         let (pane, child) = e.tree(e.key).await;
         e.live(e.key, |live| live.telling.status(0, Some(ProgramState::Working)));
@@ -933,7 +928,7 @@ mod sw01_person_switch {
 
     #[tokio::test]
     async fn sw01_deferred_switch_when_at_rest_reaps_real_child_before_replace_observed() {
-        let e = Ends::new(MemberRole::Lead);
+        let e = Ends::new(MemberRole::Counsel);
         let (pane, child) = e.tree(e.key).await;
         e.live(e.key, |live| live.telling.status(0, Some(ProgramState::Working)));
 
@@ -958,7 +953,7 @@ mod sw01_person_switch {
 
     #[tokio::test]
     async fn sw01_deferred_switch_when_at_rest_unconfirmed_keeps_pending_and_blocks_replace_injected() {
-        let e = Ends::new(MemberRole::Lead);
+        let e = Ends::new(MemberRole::Counsel);
         let ledger = e.rt.board.ledger();
         let (pane, child) = e.tree(e.key).await;
         e.live(e.key, |live| live.telling.status(0, Some(ProgramState::Working)));
@@ -1006,7 +1001,7 @@ mod sw01_person_switch {
 
     #[tokio::test]
     async fn sw01_no_live_pane_lingering_child_reaped_before_replace_observed() {
-        let e = Ends::new(MemberRole::Lead);
+        let e = Ends::new(MemberRole::Counsel);
         let (pane, child) = e.tree(e.key).await;
         // Clear `slot.live` so the slot is not live while the real process tree lingers in `programs.known`.
         e.slot(e.key, |slot| {
@@ -1031,7 +1026,7 @@ mod sw01_person_switch {
 
     #[tokio::test]
     async fn sw01_no_live_pane_unconfirmed_leftover_keeps_pending_and_blocks_replace_injected() {
-        let e = Ends::new(MemberRole::Lead);
+        let e = Ends::new(MemberRole::Counsel);
         let ledger = e.rt.board.ledger();
         let (pane, child) = e.tree(e.key).await;
         e.slot(e.key, |slot| {
@@ -1096,10 +1091,10 @@ mod sw01_person_switch {
     }
 
     #[tokio::test]
-    async fn sw01_lead_switch_syncs_transcript_and_specs_and_leaves_peer_running_observed() {
-        let e = Ends::new(MemberRole::Lead);
+    async fn sw01_counsel_switch_syncs_transcript_and_specs_and_leaves_peer_running_observed() {
+        let e = Ends::new(MemberRole::Counsel);
         let ledger = e.rt.board.ledger();
-        let peer = member_on(&e.rt, &e.project, "peer", MemberRole::Lead, "stand", Some("m-peer"));
+        let peer = member_on(&e.rt, &e.project, "peer", MemberRole::Counsel, "stand", Some("m-peer"));
         let peer_run = e.pane(PaneKey::own(peer.id));
         let peer_state = Snapshot::of(&e.rt, peer_run.key);
         e.stand.parse_tsv_entries.store(true, Ordering::SeqCst);
@@ -1136,7 +1131,7 @@ mod sw01_person_switch {
             .filter(|m| m.kind == cf_proto::MessageKind::Handover && m.to == Party::Member(e.seat))
             .map(|m| m.body)
             .next_back()
-            .expect("Lead switch handover");
+            .expect("Counsel switch handover");
         assert_eq!(e.member().model.as_deref(), Some("m-next"));
         assert_eq!(ledger.member(peer.id).unwrap().unwrap(), peer);
         assert_kept(&peer_state, &Snapshot::of(&e.rt, peer_run.key));
@@ -1238,26 +1233,26 @@ mod sw01_person_switch {
     /// harness or wiping `turns_under_way`.
     #[tokio::test]
     async fn sw01_member_stop_then_start_with_pending_switch_preserves_cut_turn_and_never_launches_old_harness() {
-        let mut e = Ends::new(MemberRole::Lead);
+        let mut e = Ends::new(MemberRole::Counsel);
         let plain = e.add_plain();
         let ledger = e.rt.board.ledger();
         let brief_id = e.queue(e.key, "Finish the schema migration.");
         let (pane, child) = e.tree(e.key).await;
-        // Simulate Lead mid-turn having read `brief_id`.
+        // Simulate Counsel mid-turn having read `brief_id`.
         e.live(e.key, |live| {
             live.telling.status(10, Some(ProgramState::Working));
             live.turn_began_ms = Some(EpochMs::from_raw(5_000));
             live.read_this_turn = Some(Brought { messages: vec![brief_id], brief: None, standing: None });
         });
 
-        // Queue deferred Switch to `plain` while Lead is working.
+        // Queue deferred Switch to `plain` while Counsel is working.
         let deferred = e.call(switch_call_for("seat", "plain", Some("m-new"), false, false)).unwrap();
         assert!(
             matches!(deferred, BoardReply::MemberSwitched { start: Some(cf_proto::SwitchStart::Deferred), .. }),
             "{deferred:?}"
         );
 
-        // Person stops Lead mid-turn: records `CutBy::Person` in `turns_under_way`, detaches pane.
+        // Person stops Counsel mid-turn: records `CutBy::Person` in `turns_under_way`, detaches pane.
         assert!(e.stop());
         pane.assert_ended();
         assert!(matches!(tree::end(&child), Ending::Nothing));
@@ -1300,7 +1295,7 @@ mod sw01_person_switch {
     /// the NEW harness without launching the old outgoing harness or wiping `turns_under_way`.
     #[tokio::test]
     async fn sw01_project_close_then_resume_with_pending_switch_never_launches_old_harness() {
-        let mut e = Ends::new(MemberRole::Lead);
+        let mut e = Ends::new(MemberRole::Counsel);
         let plain = e.add_plain();
         let ledger = e.rt.board.ledger();
         // Keep background `"chief"` stopped so `e.stand.launch_count()` reflects `"seat"` alone.
@@ -1370,7 +1365,7 @@ mod sw01_person_switch {
     /// touch `turns_under_way`; and `MemberChange` refuses when `person_switch.waiting == true`.
     #[tokio::test]
     async fn sw01_pending_switch_blocks_pre_switch_launches_and_member_change_while_stopping() {
-        let mut e = Ends::new(MemberRole::Lead);
+        let mut e = Ends::new(MemberRole::Counsel);
         let plain = e.add_plain();
         let ledger = e.rt.board.ledger();
         let brief_id = e.queue(e.key, "Keep this brief.");

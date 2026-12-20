@@ -77,28 +77,24 @@ fn only_the_person_can_dismiss_a_question_still_open_in_their_own_inbox() {
     assert_eq!(ledger.messages_of(project.id).unwrap(), before);
 }
 
-/// The owner, 2026-12-03: "Routine worker notes should go to the Lead who gave the task";
-/// ConsensFlow 3's rule. A team member that takes tasks writes to whoever gave the task it
-/// holds, whatever name it writes: a lead, the person, or the Chief; with none, the Chief.
 #[test]
 fn a_taking_members_note_goes_to_whoever_gave_its_task() {
-    let (board, project, lead) = tiered(&[
+    let (board, project, chief) = tiered(&[
         ("w1", MemberRole::Worker, Tier::Standard, "pi"),
         ("w2", MemberRole::Reviewer, Tier::Standard, "pi"),
         ("w3", MemberRole::Tester, Tier::Standard, "pi"),
     ]);
     let you = Caller::Person;
     let named = |name: &str| board.ledger().member_by_name(project.id, name).unwrap().unwrap();
-    let by_lead = board.task_new_routed(&lead, &project, "One", "", MemberRole::Worker, Tier::Standard).unwrap();
+    let by_chief = board.task_new_routed(&chief, &project, "One", "", MemberRole::Worker, Tier::Standard).unwrap();
     let by_you = board.task_new_routed(&you, &project, "Two", "", MemberRole::Reviewer, Tier::Standard).unwrap();
     let in_task = |task: &Task| {
         let holder = holder(&board, task).unwrap();
         board.caller(Some(&format!("p-{holder}/{}", task.id))).unwrap()
     };
-    // Given by lead1: to lead1, whether it names lead1, the Chief or you.
-    for to in ["lead1", "chief", "you"] {
-        let sent = board.say(&in_task(&by_lead), &project, to, "Halfway there.").unwrap();
-        assert_eq!(sent.to, Party::Member(named("lead1").id), "named {to}");
+    for to in ["w2", "chief", "you"] {
+        let sent = board.say(&in_task(&by_chief), &project, to, "Halfway there.").unwrap();
+        assert_eq!(sent.to, Party::Member(named("chief").id), "named {to}");
     }
     // Given by the person: to the person, though the project has a Chief.
     let sent = board.say(&in_task(&by_you), &project, "chief", "Halfway there.").unwrap();
@@ -427,9 +423,9 @@ fn what_the_person_wrote_goes_ahead_of_what_waited_and_a_task_ahead_of_everythin
     // For a worker, its task is the work itself: what is written to it before it has
     // read the task is read after the task, the person's line too.
     let task = demo.board.task_new(&demo.chief, &demo.project, "Say hi", "Write hi.").unwrap();
-    let (task, member) = demo.board.may_assign(&demo.chief, &demo.project, task.id, "w1").unwrap();
+    let (task, member) = demo.board.may_assign(&Caller::Person, &demo.project, task.id, "w1").unwrap();
     // Written to it between its task being written and being given.
-    demo.board.assigned(&demo.chief, &task, &member).unwrap();
+    demo.board.assigned(&Caller::Person, &task, &member).unwrap();
     demo.board.say(&Caller::Person, &demo.project, "w1", "Use tabs.").unwrap();
     demo.board.say(&demo.chief, &demo.project, "w1", "And be quick.").unwrap();
     let kinds: Vec<MessageKind> = read(&demo, &demo.worker).into_iter().map(|m| m.kind).collect();
@@ -897,12 +893,12 @@ fn a_task_records_who_gave_it_and_what_comes_of_it_goes_to_its_owner() {
     assert_eq!(demo.board.owner_of(&by_the_person).unwrap(), Party::Member(chief));
     // A worker answers to the owner of what it holds; the Chief to the person.
     let worker = member_of(&demo.worker);
-    assert_eq!(demo.board.answers_to(worker, None).unwrap(), Party::Member(chief));
-    assert_eq!(demo.board.answers_to(member_of(&demo.chief), None).unwrap(), Party::Person);
-    assert!(demo.board.leads_it(worker, Party::Member(chief)).unwrap());
-    assert!(demo.board.leads_it(worker, Party::Person).unwrap());
-    assert!(!demo.board.leads_it(worker, Party::Member(worker.id)).unwrap());
-    assert!(!demo.board.leads_it(worker, Party::Board).unwrap());
+    assert_eq!(demo.board.answers_to(worker).unwrap(), Party::Member(chief));
+    assert_eq!(demo.board.answers_to(member_of(&demo.chief)).unwrap(), Party::Person);
+    assert!(demo.board.from_supervisor(worker, Party::Member(chief)).unwrap());
+    assert!(demo.board.from_supervisor(worker, Party::Person).unwrap());
+    assert!(!demo.board.from_supervisor(worker, Party::Member(worker.id)).unwrap());
+    assert!(!demo.board.from_supervisor(worker, Party::Board).unwrap());
     // Its result goes there.
     read(&demo, &demo.worker);
     demo.board.task_finish(&demo.worker, None, "done").unwrap();
@@ -945,12 +941,12 @@ fn a_worker_writes_to_no_other_worker() {
 fn a1_mid_turn_unread_blocks_task_finish_and_closed_task_messages_never_leak_and_b6_slot_wait() {
     let demo = demo();
     let w1_id = member_of(&demo.worker).id;
-    let t1 = demo.board.task_new_given(&demo.chief, &demo.project, "First", "One", "w1").unwrap();
+    let t1 = demo.board.task_new_given(&Caller::Person, &demo.project, "First", "One", "w1").unwrap();
     demo.board.inbox(&demo.worker, &demo.project).unwrap();
 
     // B6: T-2 blocked on `--needs T-1` reports `slot_wait: None` (not misleading `Busy`), even while w1 works T-1.
     let t2 =
-        demo.board.task_new_given_as(&demo.chief, &demo.project, "Second", "Two", "w1", None, &[t1.id], None).unwrap();
+        demo.board.task_new_given_as(&Caller::Person, &demo.project, "Second", "Two", "w1", None, &[t1.id]).unwrap();
     assert_eq!(demo.board.task_view(&t2).unwrap().slot_wait, None);
     let batch = demo.board.task_views(demo.project.id, &[t1.clone(), t2.clone()]).unwrap();
     assert_eq!(batch[1].slot_wait, None);
@@ -1019,9 +1015,8 @@ fn a1_mid_turn_unread_blocks_task_finish_and_closed_task_messages_never_leak_and
 /// no note beside it). Once read, it is a note to whoever holds it; once closed, refused (`BFR-07`).
 #[test]
 fn what_is_said_to_a_task_goes_into_its_brief_until_its_member_reads_it() {
-    let (board, project, lead) =
+    let (board, project, chief) =
         tiered(&[("w1", MemberRole::Worker, Tier::Standard, "pi"), ("r1", MemberRole::Reviewer, Tier::Standard, "pi")]);
-    let chief = board.caller(Some("p-chief")).unwrap();
     let you = Caller::Person;
     let w1 = board.ledger().member_by_name(project.id, "w1").unwrap().unwrap();
     let all = |board: &Board| board.ledger().messages_of(project.id).unwrap().len();
@@ -1044,40 +1039,40 @@ fn what_is_said_to_a_task_goes_into_its_brief_until_its_member_reads_it() {
 
     // Given, its task message unread: the brief and the unread task message are told it in place.
     let first =
-        board.task_new_routed(&lead, &project, "Build", "Build it.", MemberRole::Worker, Tier::Standard).unwrap();
+        board.task_new_routed(&chief, &project, "Build", "Build it.", MemberRole::Worker, Tier::Standard).unwrap();
     assert_eq!(first.state, TaskState::Queued);
     let before = all(&board);
-    let told = brief(board.say_or_tell(&lead, &project, &task_label(first.id), "Use the new API.", None).unwrap());
-    assert!(told.ends_with("- @lead1 wrote: Use the new API."), "{told}");
+    let told = brief(board.say_or_tell(&chief, &project, &task_label(first.id), "Use the new API.", None).unwrap());
+    assert!(told.ends_with("- @chief wrote: Use the new API."), "{told}");
     let unread = board.ledger().unread_for_member(w1.id).unwrap();
     assert_eq!((unread.len(), unread[0].kind), (1, MessageKind::Task), "{unread:?}");
     assert_eq!(unread[0].body, board.given_body(&board.reread(first.id).unwrap()).unwrap());
-    assert!(unread[0].body.contains("- @lead1 wrote: Use the new API."), "{}", unread[0].body);
+    assert!(unread[0].body.contains("- @chief wrote: Use the new API."), "{}", unread[0].body);
     assert_eq!(all(&board), before);
 
     // In line for w1's slot: by `T-<n>`, or `--task` of a member of the role it waits for.
     let second =
-        board.task_new_routed(&lead, &project, "Then", "Then this.", MemberRole::Worker, Tier::Standard).unwrap();
+        board.task_new_routed(&chief, &project, "Then", "Then this.", MemberRole::Worker, Tier::Standard).unwrap();
     assert_eq!((second.state, second.assignee), (TaskState::Lined, None));
-    let told = brief(board.say_or_tell(&lead, &project, "w1", "Start from main.", Some(second.id)).unwrap());
-    assert!(told.ends_with("- @lead1 wrote: Start from main."), "{told}");
-    let refused = board.say_or_tell(&lead, &project, "r1", "Review it.", Some(second.id)).unwrap_err();
+    let told = brief(board.say_or_tell(&chief, &project, "w1", "Start from main.", Some(second.id)).unwrap());
+    assert!(told.ends_with("- @chief wrote: Start from main."), "{told}");
+    let refused = board.say_or_tell(&chief, &project, "r1", "Review it.", Some(second.id)).unwrap_err();
     let said = refused.to_string();
     assert!(said.contains("waits in line for a worker, not r1") && said.contains(&task_label(second.id)), "{said}");
     // Given by name to w1, busy: in line for w1 itself, by `T-<n>` or `--task` of w1 alone.
-    let third = board.task_new_given(&lead, &project, "Last", "Last this.", "w1").unwrap();
+    let third = board.task_new_given(&Caller::Person, &project, "Last", "Last this.", "w1").unwrap();
     assert_eq!((third.state, third.assignee), (TaskState::Lined, Some(w1.id)));
     board.say_or_tell(&chief, &project, &task_label(third.id), "Keep it short.", None).unwrap();
-    let told = brief(board.say_or_tell(&lead, &project, "w1", "And tidy.", Some(third.id)).unwrap());
-    assert!(told.ends_with("- @chief wrote: Keep it short.\n- @lead1 wrote: And tidy."), "{told}");
-    let refused = board.say_or_tell(&lead, &project, "r1", "Review it.", Some(third.id)).unwrap_err();
+    let told = brief(board.say_or_tell(&chief, &project, "w1", "And tidy.", Some(third.id)).unwrap());
+    assert!(told.ends_with("- @chief wrote: Keep it short.\n- @chief wrote: And tidy."), "{told}");
+    let refused = board.say_or_tell(&chief, &project, "r1", "Review it.", Some(third.id)).unwrap_err();
     assert!(refused.to_string().contains("waits in line for w1, not r1"), "{refused}");
 
     // Read, it is under way: a note to its member, about it.
     let w1_on_first = board.caller(Some(&format!("p-w1/{}", first.id))).unwrap();
     board.inbox(&w1_on_first, &project).unwrap();
     let Said::Message(note) =
-        board.say_or_tell(&lead, &project, &task_label(first.id), "One more thing.", None).unwrap()
+        board.say_or_tell(&chief, &project, &task_label(first.id), "One more thing.", None).unwrap()
     else {
         panic!("a task under way is written a note");
     };
@@ -1087,38 +1082,30 @@ fn what_is_said_to_a_task_goes_into_its_brief_until_its_member_reads_it() {
     // Accepted, the one in line is given: its first read carries what it was told.
     board.inbox(&w1_on_first, &project).unwrap();
     board.task_finish(&w1_on_first, Some(first.id), "built").unwrap();
-    board.accepted(board.may_accept(&lead, &project, first.id).unwrap().id).unwrap();
+    board.accepted(board.may_accept(&chief, &project, first.id).unwrap().id).unwrap();
     let given = board.ledger().unread_for_member(w1.id).unwrap();
     let given = given.iter().find(|m| m.task_id == Some(second.id) && m.kind == MessageKind::Task).unwrap();
-    assert!(given.body.contains("- @lead1 wrote: Start from main."), "{}", given.body);
+    assert!(given.body.contains("- @chief wrote: Start from main."), "{}", given.body);
 
     // Closed, it is told nothing more.
-    let refused = board.say_or_tell(&lead, &project, &task_label(first.id), "Late.", None).unwrap_err();
+    let refused = board.say_or_tell(&chief, &project, &task_label(first.id), "Late.", None).unwrap_err();
     assert!(refused.to_string().contains("is closed"), "{refused}");
 }
 
-/// Who may say what to a task (`BFR-07`): the Chief and the person, any task a taking member does
-/// or will do; a lead, only those it gave; no lead's feature; and no member that takes tasks.
 #[test]
-fn only_the_chief_the_person_and_its_own_lead_tell_a_task() {
-    let (board, project, [lead1, lead2, w1, w2, _]) = two_leads_three_workers();
-    let chief = board.caller(Some("p-chief")).unwrap();
-    let fix = board.task_new_given(&lead1, &project, "Fix", "Fix it.", "w1").unwrap();
+fn only_the_chief_and_the_person_tell_a_task() {
+    let (board, project, [chief, _, w1, w2, _]) = three_workers();
+    let fix = board.task_new_given(&Caller::Person, &project, "Fix", "Fix it.", "w1").unwrap();
     let label = task_label(fix.id);
     let refused = |caller: &Caller, to: &str, task_id: Option<i64>| {
         board.say_or_tell(caller, &project, to, "x", task_id).unwrap_err().to_string()
     };
 
-    assert!(refused(&lead2, &label, None).contains("not a task you gave"));
     assert!(refused(&w2, &label, None).contains("a member that takes tasks"));
     assert!(refused(&w1, &label, None).contains("a member that takes tasks"));
-    let feature = board.ledger().open_task_of(member_of(&lead1).id).unwrap().unwrap();
-    assert!(refused(&chief, &task_label(feature.id), None).contains("a lead's feature"));
-    assert!(refused(&chief, &label, Some(feature.id)).contains("are two tasks"));
+    assert!(refused(&chief, &label, Some(fix.id + 1)).contains("are two tasks"));
 
-    for (caller, line) in
-        [(&Caller::Person, "the user wrote: x"), (&chief, "@chief wrote: x"), (&lead1, "@lead1 wrote: x")]
-    {
+    for (caller, line) in [(&Caller::Person, "the user wrote: x"), (&chief, "@chief wrote: x")] {
         let Said::Brief(task) = board.say_or_tell(caller, &project, &label, "x", Some(fix.id)).unwrap() else {
             panic!("its task message is unread: told with its brief");
         };
@@ -1131,28 +1118,27 @@ fn only_the_chief_the_person_and_its_own_lead_tell_a_task() {
 /// that task, after one line told to it and after two.
 #[test]
 fn a_task_told_more_is_still_the_task_it_was_written_as_when_given_again() {
-    let (board, project, lead) =
+    let (board, project, chief) =
         tiered(&[("w1", MemberRole::Worker, Tier::Standard, "pi"), ("w2", MemberRole::Worker, Tier::Complex, "pi")]);
-    let named = board.task_new_given(&lead, &project, "Fix", "Fix it.", "w1").unwrap();
+    let named = board.task_new_given(&Caller::Person, &project, "Fix", "Fix it.", "w1").unwrap();
     let routed =
-        board.task_new_routed(&lead, &project, "Build", "Build it.", MemberRole::Worker, Tier::Standard).unwrap();
+        board.task_new_routed(&chief, &project, "Build", "Build it.", MemberRole::Worker, Tier::Standard).unwrap();
     assert_eq!((routed.state, routed.assignee), (TaskState::Lined, None));
-    let after =
-        board.task_new_after(&lead, &project, "Then", "", routed.id, Some(MemberRole::Worker), &[], None).unwrap();
+    let after = board.task_new_after(&chief, &project, "Then", "", routed.id, Some(MemberRole::Worker), &[]).unwrap();
     assert_eq!((after.state, after.assignee), (TaskState::Lined, None));
     let before = board.ledger().tasks(project.id).unwrap().len();
     for line in ["Mind the tests.", "And the docs."] {
         for task in [&named, &routed, &after] {
-            let Said::Brief(told) = board.say_or_tell(&lead, &project, &task_label(task.id), line, None).unwrap()
+            let Said::Brief(told) = board.say_or_tell(&chief, &project, &task_label(task.id), line, None).unwrap()
             else {
                 panic!("nobody has read {}: told with its brief", task_label(task.id));
             };
             assert!(told.brief.ends_with(line), "{}", told.brief);
         }
         let again = [
-            board.task_new_given(&lead, &project, "Fix", "Fix it.", "w1"),
-            board.task_new_routed(&lead, &project, "Build", "Build it.", MemberRole::Worker, Tier::Standard),
-            board.task_new_after(&lead, &project, "Then", "", routed.id, Some(MemberRole::Worker), &[], None),
+            board.task_new_given(&Caller::Person, &project, "Fix", "Fix it.", "w1"),
+            board.task_new_routed(&chief, &project, "Build", "Build it.", MemberRole::Worker, Tier::Standard),
+            board.task_new_after(&chief, &project, "Then", "", routed.id, Some(MemberRole::Worker), &[]),
         ];
         for (task, again) in [&named, &routed, &after].into_iter().zip(again) {
             let refused = again.unwrap_err().to_string();
@@ -1168,36 +1154,36 @@ fn a_task_told_more_is_still_the_task_it_was_written_as_when_given_again() {
 /// another member is refused, naming who it waits for (`BFR-07`).
 #[test]
 fn a_task_in_line_after_another_is_told_through_whoever_holds_that_one() {
-    let (board, project, lead) =
+    let (board, project, chief) =
         tiered(&[("w1", MemberRole::Worker, Tier::Standard, "pi"), ("w2", MemberRole::Worker, Tier::Complex, "pi")]);
     let w1 = board.ledger().member_by_name(project.id, "w1").unwrap().unwrap();
-    let first = board.task_new_given(&lead, &project, "One", "Do one.", "w1").unwrap();
-    let routed = board.task_new_routed(&lead, &project, "Two", "Do two.", MemberRole::Worker, Tier::Standard).unwrap();
+    let first = board.task_new_given(&Caller::Person, &project, "One", "Do one.", "w1").unwrap();
+    let routed = board.task_new_routed(&chief, &project, "Two", "Do two.", MemberRole::Worker, Tier::Standard).unwrap();
     assert_eq!((routed.state, routed.assignee), (TaskState::Lined, None));
-    let third = board
-        .task_new_after(&lead, &project, "Three", "Do three.", routed.id, Some(MemberRole::Worker), &[], None)
-        .unwrap();
+    let third =
+        board.task_new_after(&chief, &project, "Three", "Do three.", routed.id, Some(MemberRole::Worker), &[]).unwrap();
     assert_eq!((third.state, third.assignee, third.route), (TaskState::Lined, None, None));
     // The routed task nobody holds yet: the one after it waits for a worker.
-    let Said::Brief(told) = board.say_or_tell(&lead, &project, "w1", "Mind two.", Some(third.id)).unwrap() else {
+    let Said::Brief(told) = board.say_or_tell(&chief, &project, "w1", "Mind two.", Some(third.id)).unwrap() else {
         panic!("a task in line is told with its brief");
     };
-    assert!(told.brief.ends_with("- @lead1 wrote: Mind two."), "{}", told.brief);
+    assert!(told.brief.ends_with("- @chief wrote: Mind two."), "{}", told.brief);
 
     // w1 done with its first: the routed task is w1's; the one after it, nobody's yet.
     let w1_on_first = board.caller(Some(&format!("p-w1/{}", first.id))).unwrap();
     board.inbox(&w1_on_first, &project).unwrap();
     board.task_finish(&w1_on_first, Some(first.id), "done").unwrap();
-    board.accepted(board.may_accept(&lead, &project, first.id).unwrap().id).unwrap();
+    board.accepted(board.may_accept(&chief, &project, first.id).unwrap().id).unwrap();
     assert_eq!(board.reread(routed.id).unwrap().assignee, Some(w1.id));
     let third_now = board.reread(third.id).unwrap();
     assert_eq!((third_now.state, third_now.assignee), (TaskState::Lined, None));
 
-    let Said::Brief(told) = board.say_or_tell(&lead, &project, "w1", "Start from two.", Some(third.id)).unwrap() else {
+    let Said::Brief(told) = board.say_or_tell(&chief, &project, "w1", "Start from two.", Some(third.id)).unwrap()
+    else {
         panic!("a task in line is told with its brief");
     };
-    assert!(told.brief.ends_with("- @lead1 wrote: Start from two."), "{}", told.brief);
-    let refused = board.say_or_tell(&lead, &project, "w2", "Review it.", Some(third.id)).unwrap_err().to_string();
+    assert!(told.brief.ends_with("- @chief wrote: Start from two."), "{}", told.brief);
+    let refused = board.say_or_tell(&chief, &project, "w2", "Review it.", Some(third.id)).unwrap_err().to_string();
     assert!(refused.contains(&format!("{} waits in line for w1, not w2", task_label(third.id))), "{refused}");
 }
 
@@ -1349,25 +1335,19 @@ fn sw03_open_work_deduplicates_prioritizes_and_caps() {
     let chief_id = member_of(&demo.chief).id;
     let ledger = demo.board.ledger();
 
-    // Create a self-assigned task (given_by == chief AND assignee == chief) — must appear ONCE!
-    let self_task = ledger.task_add(demo.project.id, "Self-owned audit", "Audit", 1_000).unwrap();
-    ledger.task_set_given_by(self_task.id, Some(chief_id)).unwrap();
-    ledger.task_set_assignee(self_task.id, Some(chief_id), 1_000).unwrap();
-    ledger.task_set_state(self_task.id, TaskState::Working, 1_000).unwrap();
-
     // Priority 2: a Done task waiting on Chief's decision
-    let done_task = demo.board.task_new_given(&demo.chief, &demo.project, "Done review", "Check", "w1").unwrap();
+    let done_task = demo.board.task_new_given(&Caller::Person, &demo.project, "Done review", "Check", "w1").unwrap();
     demo.board.inbox(&demo.worker, &demo.project).unwrap();
     demo.board.task_finish(&demo.worker, Some(done_task.id), "All checks pass").unwrap();
 
     // Priority 1: an unanswered question to Chief from w2 on a working task
     let w2 = demo.board.member_add(&you, &demo.project, "w2", MemberRole::Worker, "pi", None, &[], "p-w2").unwrap();
-    let q_task = demo.board.task_new_given(&demo.chief, &demo.project, "Questioned work", "Do", "w2").unwrap();
+    let q_task = demo.board.task_new_given(&Caller::Person, &demo.project, "Questioned work", "Do", "w2").unwrap();
     let w2_q = demo.board.caller(Some(&format!("{}/{}", w2.pass, q_task.id))).unwrap();
     demo.board.inbox(&w2_q, &demo.project).unwrap();
     demo.board.ask(&w2_q, Some(q_task.id), "Should we bump the schema?").unwrap();
 
-    // Priority 4: 12 additional delegated tasks -> total work items = 1 question + 1 Done + 1 self + 13 delegated = 16 > 12!
+    // More delegated work than fits in one handover.
     for i in 1..=12 {
         let t = ledger.task_add(demo.project.id, &format!("Delegated #{i}"), "Do", 1_000 + i).unwrap();
         ledger.task_set_given_by(t.id, Some(chief_id)).unwrap();
@@ -1385,27 +1365,18 @@ fn sw03_open_work_deduplicates_prioritizes_and_caps() {
         false,
     );
 
-    // Self-assigned task appears ONCE (as "is yours"), NEVER duplicated as "is with @chief"
-    assert_eq!(handover.matches("Self-owned audit").count(), 1, "{handover}");
-    assert!(!handover.contains("is with @chief"), "{handover}");
-
-    // Priority order: (1) question < (2) Done < (3) assigned (self) < (4) delegated < (5) unread count
+    assert_eq!(handover.matches("Done review").count(), 1, "{handover}");
     let pos_q = handover.find("Should we bump the schema?").expect("question");
     let pos_done = handover.find("Done review").expect("done task");
-    let pos_own = handover.find("Self-owned audit").expect("self task");
     let pos_delegated = handover.find("Questioned work").expect("delegated task");
     let pos_more =
-        handover.find("... and 4 more open items on the board (check the board to see all)").expect("cap line");
+        handover.find("... and 3 more open items on the board (check the board to see all)").expect("cap line");
     let pos_unread = handover
         .find("wait for you in your board inbox")
         .or_else(|| handover.find("waits for you in your board inbox"))
         .expect("unread count");
     assert!(
-        pos_q < pos_done
-            && pos_done < pos_own
-            && pos_own < pos_delegated
-            && pos_delegated < pos_more
-            && pos_more < pos_unread,
+        pos_q < pos_done && pos_done < pos_delegated && pos_delegated < pos_more && pos_more < pos_unread,
         "{handover}"
     );
 
@@ -1420,7 +1391,7 @@ fn sw03_open_work_deduplicates_prioritizes_and_caps() {
 }
 
 #[test]
-fn sw03_role_isolation_counsel_lead_chief_and_withheld_exclusion() {
+fn sw03_role_isolation_counsel_chief_and_withheld_exclusion() {
     use cf_ledger::{SaidCopy, SaidLine, Sayer};
 
     let demo = demo();
@@ -1428,9 +1399,6 @@ fn sw03_role_isolation_counsel_lead_chief_and_withheld_exclusion() {
     let chief_id = member_of(&demo.chief).id;
     let ledger = demo.board.ledger();
 
-    let lead1 = demo.board.member_add(&you, &demo.project, "lead1", MemberRole::Lead, "pi", None, &[], "p-l1").unwrap();
-    let _lead2 =
-        demo.board.member_add(&you, &demo.project, "lead2", MemberRole::Lead, "pi", None, &[], "p-l2").unwrap();
     let c1 =
         demo.board.member_add(&you, &demo.project, "counsel1", MemberRole::Counsel, "pi", None, &[], "p-c1").unwrap();
     let c2 =
@@ -1483,13 +1451,10 @@ fn sw03_role_isolation_counsel_lead_chief_and_withheld_exclusion() {
     demo.board.say(&you, &demo.project, "counsel2", "COUNSEL2_PRIVATE_TOPIC").unwrap();
     demo.board.say(&Caller::Member(c2.clone()), &demo.project, "chief", "COUNSEL2_WITHHELD_DRAFT").unwrap();
 
-    // Lead1 vs Lead2 tasks and Chief messages
-    demo.board.task_new_given(&demo.chief, &demo.project, "LEAD1_FEATURE", "Build L1", "lead1").unwrap();
-    demo.board.task_new_given(&demo.chief, &demo.project, "LEAD2_FEATURE", "Build L2", "lead2").unwrap();
-    demo.board.say(&demo.chief, &demo.project, "lead1", "LEAD1_DIRECTIVE").unwrap();
-    demo.board.say(&demo.chief, &demo.project, "lead2", "LEAD2_DIRECTIVE").unwrap();
+    demo.board.task_new_given(&Caller::Person, &demo.project, "WORKER_TASK", "Build", "w1").unwrap();
+    demo.board.say(&demo.chief, &demo.project, "w1", "WORKER_DIRECTIVE").unwrap();
 
-    // 1. Counsel1 handover: ONLY Counsel1's own context, ZERO tasks/Chief/Lead/Counsel2/withheld leaks.
+    // 1. Counsel1 handover: ONLY Counsel1's own context, ZERO tasks/Chief/Counsel2/withheld leaks.
     let ho_c1 = switch_with_options(&demo.board, c1.id, None, false);
     assert!(ho_c1.contains("COUNSEL1_OWN_TOPIC"), "{ho_c1}");
     assert!(ho_c1.contains("COUNSEL1_TERMINAL_NOTE"), "{ho_c1}");
@@ -1499,28 +1464,10 @@ fn sw03_role_isolation_counsel_lead_chief_and_withheld_exclusion() {
         "COUNSEL1_WITHHELD_DRAFT",
         "COUNSEL2_PRIVATE_TOPIC",
         "COUNSEL2_WITHHELD_DRAFT",
-        "LEAD1_FEATURE",
-        "LEAD2_FEATURE",
-        "LEAD1_DIRECTIVE",
-        "LEAD2_DIRECTIVE",
+        "WORKER_TASK",
+        "WORKER_DIRECTIVE",
     ] {
         assert!(!ho_c1.contains(forbidden), "Counsel1 handover leaked {forbidden}: {ho_c1}");
-    }
-
-    // 2. Lead1 handover: ONLY Lead1's own work & Chief -> Lead1 messages, ZERO Chief private / Lead2 / Counsel leaks.
-    let ho_l1 = switch_with_options(&demo.board, lead1.id, None, false);
-    assert!(ho_l1.contains("LEAD1_FEATURE"), "{ho_l1}");
-    assert!(ho_l1.contains("LEAD1_DIRECTIVE"), "{ho_l1}");
-    for forbidden in [
-        "CHIEF_PRIVATE_BOARD_SECRET",
-        "CHIEF_PRIVATE_TERMINAL_SECRET",
-        "COUNSEL1_WITHHELD_DRAFT",
-        "COUNSEL1_OWN_TOPIC",
-        "COUNSEL2_PRIVATE_TOPIC",
-        "LEAD2_FEATURE",
-        "LEAD2_DIRECTIVE",
-    ] {
-        assert!(!ho_l1.contains(forbidden), "Lead1 handover leaked {forbidden}: {ho_l1}");
     }
 
     // 3. Chief handover: ZERO withheld Counsel drafts or Counsel private topics/transcripts.
@@ -1544,8 +1491,6 @@ fn unread_queue_summary_covers_empty_standing_priority_partition_and_stale_withh
     let you = Caller::Person;
     let chief_id = member_of(&demo.chief).id;
     let worker_id = member_of(&demo.worker).id;
-    let lead =
-        demo.board.member_add(&you, &demo.project, "lead1", MemberRole::Lead, "pi", None, &[], "pass-l1").unwrap();
     let counsel =
         demo.board.member_add(&you, &demo.project, "counsel", MemberRole::Counsel, "pi", None, &[], "pass-co").unwrap();
     let ledger = demo.board.ledger();
@@ -1558,9 +1503,8 @@ fn unread_queue_summary_covers_empty_standing_priority_partition_and_stale_withh
         summary
     };
 
-    // 1. Empty standing seats (Chief, Lead, Counsel) & unknown member.
+    // 1. Empty standing seats (Chief, Counsel) & unknown member.
     assert_eq!(assert_summary_matches(chief_id, None), (0, None));
-    assert_eq!(assert_summary_matches(lead.id, None), (0, None));
     assert_eq!(assert_summary_matches(counsel.id, None), (0, None));
     assert_eq!(assert_summary_matches(999_999, None), (0, None));
 
@@ -1585,9 +1529,9 @@ fn unread_queue_summary_covers_empty_standing_priority_partition_and_stale_withh
     };
     let nudge = add_msg(chief_id, Party::Board, None, MessageKind::Nudge, "nudge", 10);
     assert_eq!(assert_summary_matches(chief_id, None), (1, Some(nudge.id)));
-    let note = add_msg(chief_id, Party::Member(lead.id), None, MessageKind::Note, "team note", 11);
+    let note = add_msg(chief_id, Party::Member(worker_id), None, MessageKind::Note, "team note", 11);
     assert_eq!(assert_summary_matches(chief_id, None), (2, Some(note.id)));
-    let answer = add_msg(chief_id, Party::Member(lead.id), None, MessageKind::Answer, "answer", 12);
+    let answer = add_msg(chief_id, Party::Member(worker_id), None, MessageKind::Answer, "answer", 12);
     assert_eq!(assert_summary_matches(chief_id, None), (3, Some(answer.id)));
     let from_person = add_msg(chief_id, Party::Person, None, MessageKind::Note, "from person", 13);
     assert_eq!(assert_summary_matches(chief_id, None), (4, Some(from_person.id)));
@@ -1601,12 +1545,12 @@ fn unread_queue_summary_covers_empty_standing_priority_partition_and_stale_withh
     ledger.message_set_withheld(pending.id, Some(cf_proto::Withheld::Pending)).unwrap();
     let declined = add_msg(chief_id, Party::Member(counsel.id), None, MessageKind::Note, "declined", 17);
     ledger.message_set_withheld(declined.id, Some(cf_proto::Withheld::Declined)).unwrap();
-    let answered_q = add_msg(chief_id, Party::Member(lead.id), None, MessageKind::Question, "old q?", 18);
+    let answered_q = add_msg(chief_id, Party::Member(worker_id), None, MessageKind::Question, "old q?", 18);
     ledger
         .message_add(
             &NewMessage {
                 project_id: demo.project.id,
-                to: Party::Member(lead.id),
+                to: Party::Member(worker_id),
                 from: Party::Member(chief_id),
                 task_id: None,
                 kind: MessageKind::Answer,
@@ -1621,7 +1565,7 @@ fn unread_queue_summary_covers_empty_standing_priority_partition_and_stale_withh
 
     // 3. Task partition on a multi-task worker + stale closed-task exclusion.
     let t_closed = demo.board.task_new(&demo.chief, &demo.project, "Closed", "Done").unwrap();
-    demo.board.assigned(&demo.chief, &t_closed, member_of(&demo.worker)).unwrap();
+    demo.board.assigned(&Caller::Person, &t_closed, member_of(&demo.worker)).unwrap();
     read(&demo, &demo.worker);
     demo.board.task_finish(&demo.worker, Some(t_closed.id), "finished").unwrap();
     demo.board.accepted(t_closed.id).unwrap();
@@ -1634,7 +1578,7 @@ fn unread_queue_summary_covers_empty_standing_priority_partition_and_stale_withh
 
     // Give two concurrent open tasks t1 (oldest) and t2 (second).
     let t1 = demo.board.task_new(&demo.chief, &demo.project, "First", "Do first").unwrap();
-    demo.board.assigned(&demo.chief, &t1, member_of(&demo.worker)).unwrap();
+    demo.board.assigned(&Caller::Person, &t1, member_of(&demo.worker)).unwrap();
     let t2 = demo.board.task_new(&demo.chief, &demo.project, "Second", "Do second").unwrap();
     ledger.task_set_assignee(t2.id, Some(worker_id), 21).unwrap();
     ledger.task_set_state(t2.id, TaskState::Queued, 21).unwrap();
@@ -1664,27 +1608,31 @@ fn handover_summary_bounds_long_multiline_and_unicode_titles_while_preserving_fu
     let demo = demo();
     let you = Caller::Person;
     let chief_id = member_of(&demo.chief).id;
-    let lead =
-        demo.board.member_add(&you, &demo.project, "lead1", MemberRole::Lead, "pi", None, &[], "pass-l1").unwrap();
-    let lead_caller = Caller::Member(lead.clone());
+    let reviewer = demo
+        .board
+        .member_add(&you, &demo.project, "reviewer", MemberRole::Reviewer, "pi", None, &[], "p-review")
+        .unwrap();
+    let reviewer_caller = Caller::Member(reviewer.clone());
 
     // (a) Done task awaiting Chief's decision: long multiline ASCII title (> 200 chars).
     let done_title = format!("Line one\n\tLine two   with spaces {}", "a".repeat(260));
     let done_task = demo.board.task_new(&demo.chief, &demo.project, &done_title, "Full done brief").unwrap();
-    demo.board.assigned(&demo.chief, &done_task, member_of(&demo.worker)).unwrap();
+    demo.board.assigned(&Caller::Person, &done_task, member_of(&demo.worker)).unwrap();
     read(&demo, &demo.worker);
     demo.board.task_finish(&demo.worker, Some(done_task.id), "done result").unwrap();
 
-    // (b) Open task assigned to Lead: long multi-byte Unicode title (> 200 chars, CJK + emoji + accented).
+    // (b) Open task assigned to reviewer: long multi-byte Unicode title (> 200 chars, CJK + emoji + accented).
     let own_title = format!("日本語タイトル\n🚀 café {}", "漢".repeat(240));
-    let own_task =
-        demo.board.task_new_given(&demo.chief, &demo.project, &own_title, "Full lead brief", "lead1").unwrap();
-    read(&demo, &lead_caller);
+    let own_task = demo
+        .board
+        .task_new_given(&Caller::Person, &demo.project, &own_title, "Full reviewer brief", "reviewer")
+        .unwrap();
+    read(&demo, &reviewer_caller);
 
     // (c) Open task delegated by Chief to worker: multiline + Unicode title (> 200 chars).
     let delegated_title = format!("Delegated\n  über\t{}", "é".repeat(240));
     let delegated_task = demo.board.task_new(&demo.chief, &demo.project, &delegated_title, "Full del brief").unwrap();
-    demo.board.assigned(&demo.chief, &delegated_task, member_of(&demo.worker)).unwrap();
+    demo.board.assigned(&Caller::Person, &delegated_task, member_of(&demo.worker)).unwrap();
 
     let extract_quoted_title = |handover: &str, tid: i64| -> String {
         let prefix = format!("{} \"", task_label(tid));
@@ -1697,7 +1645,7 @@ fn handover_summary_bounds_long_multiline_and_unicode_titles_while_preserving_fu
         quoted.to_owned()
     };
 
-    // Chief handover covers (2) Done awaiting decision and (4) delegated open tasks (plus own_task delegated to lead1).
+    // Chief handover covers (2) Done awaiting decision and (4) delegated open tasks (plus own_task delegated to chief).
     let ho_chief = switch_with_options(&demo.board, chief_id, None, true);
     for (tid, original) in
         [(done_task.id, &done_title), (own_task.id, &own_title), (delegated_task.id, &delegated_title)]
@@ -1709,13 +1657,11 @@ fn handover_summary_bounds_long_multiline_and_unicode_titles_while_preserving_fu
         assert_ne!(&shown, original);
     }
 
-    // Lead handover covers (3) open task assigned to member (`is yours`).
-    let ho_lead = switch_with_options(&demo.board, lead.id, None, true);
-    let shown_lead = extract_quoted_title(&ho_lead, own_task.id);
-    assert!(!shown_lead.contains('\n'), "{shown_lead:?}");
-    assert!(shown_lead.starts_with("日本語タイトル 🚀 café "), "{shown_lead:?}");
-    assert!(shown_lead.ends_with('…'), "{shown_lead:?}");
-    assert!(shown_lead.chars().count() <= 200, "lead title exceeded 200 chars: {}", shown_lead.chars().count());
+    let shown_title = extract_quoted_title(&ho_chief, own_task.id);
+    assert!(!shown_title.contains('\n'), "{shown_title:?}");
+    assert!(shown_title.starts_with("日本語タイトル 🚀 café "), "{shown_title:?}");
+    assert!(shown_title.ends_with('…'), "{shown_title:?}");
+    assert!(shown_title.chars().count() <= 200, "review title exceeded 200 chars: {}", shown_title.chars().count());
 
     // Full task detail MUST remain 100% untruncated in ledger, TaskView, and standing_task.
     let ledger = demo.board.ledger();
@@ -1727,7 +1673,7 @@ fn handover_summary_bounds_long_multiline_and_unicode_titles_while_preserving_fu
         let view = demo.board.task_view(&stored).unwrap();
         assert_eq!(&view.title, original, "task_view title altered for T-{tid}");
     }
-    let standing = demo.board.standing_task(&lead, &[], text::Channel::Cli).unwrap().unwrap();
+    let standing = demo.board.standing_task(&reviewer, &[], text::Channel::Cli).unwrap().unwrap();
     assert!(standing.contains(&own_title), "standing_task must preserve full untruncated title: {standing}");
 }
 
@@ -1770,7 +1716,7 @@ fn handover_preserves_quoted_past_reply_distinct_from_live_board_status() {
             "p-fe2",
         )
         .unwrap();
-    let t = demo.board.task_new_given(&demo.chief, &demo.project, "Polish bar", "Do it.", "fe2").unwrap();
+    let t = demo.board.task_new_given(&Caller::Person, &demo.project, "Polish bar", "Do it.", "fe2").unwrap();
     let run = StopRun {
         member_id: fe2.id,
         task_id: Some(t.id),
@@ -1797,7 +1743,7 @@ fn handover_preserves_quoted_past_reply_distinct_from_live_board_status() {
                 from_member: fe2.id,
                 to_member: fe1.id,
                 why: "reassigned",
-                asked_by: Party::Member(chief_id),
+                asked_by: Party::Person,
                 run: HandoffRun::Begin(&run),
                 reservation: None,
             },
@@ -1847,4 +1793,37 @@ fn handover_preserves_quoted_past_reply_distinct_from_live_board_status() {
     assert!(open_section.contains("Polish bar") && open_section.contains("@fe1's result waits"), "{open_section}");
     assert!(!open_section.contains("@fe2"), "no stale @fe2 exclusion in open board work: {open_section}");
     assert!(demo.board.member_limit(&fe2, None).unwrap().is_some());
+}
+
+#[test]
+fn chief_questions_reach_the_person_and_switch_omits_deleted_work() {
+    let (board, project, [chief, _, w1, _, w3]) = three_workers();
+    let you = Caller::Person;
+
+    let chief_asks = board.ask(&chief, None, "Ship it tonight?").unwrap();
+    assert_eq!(chief_asks.to, Party::Person);
+    let refused = board.ask(&w3, None, "Shall I start?").unwrap_err();
+    assert!(refused.to_string().contains("holds no task"));
+    let old_task = board.task_new_given(&Caller::Person, &project, "Old task", "Do.", "w1").unwrap();
+    board.inbox(&w1, &project).unwrap();
+
+    let old_worker_asks = board.ask(&w1, None, "Which file?").unwrap();
+    board.task_cancel(&chief, &project, old_task.id, None).unwrap();
+    board.task_delete(&you, &project, old_task.id).unwrap();
+    board.ledger().message_set_withheld(old_worker_asks.id, None).unwrap();
+
+    // w1 holds, and has read, a task again: an answer to its old question would be read there.
+    let new_task = board.task_new_given(&Caller::Person, &project, "New task", "Do.", "w1").unwrap();
+    let in_new_task = board.caller(Some(&format!("p-w1/{}", new_task.id))).unwrap();
+
+    board.inbox(&in_new_task, &project).unwrap();
+    let active = board.ask(&in_new_task, None, "How many?").unwrap();
+    let handover = handover_after_a_switch(&board, &chief, None);
+    assert!(handover.contains(&listed(&active)), "{handover}");
+    assert!(!handover.contains(&listed(&old_worker_asks)));
+    let refused = board.answer(&chief, &project, old_worker_asks.id, "Too late").unwrap_err();
+    assert!(refused.to_string().contains("deleted"), "{refused}");
+    assert!(board.inbox(&in_new_task, &project).unwrap().is_empty());
+    let answer = board.answer(&you, &project, chief_asks.id, "Yes.").unwrap();
+    assert_eq!((answer.to, answer.reply_to), (Party::Member(member_of(&chief).id), Some(chief_asks.id)));
 }

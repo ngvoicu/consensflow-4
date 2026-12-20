@@ -157,9 +157,8 @@ const FLAGS: &[Flag] = &[
               each start. Only where the board keeps the conversation: the team member's own \
               --export is dropped then, as Devin refuses a second, and passed on where not. No hook is added that runs before a turn: Devin takes hooks for \
               a launch only from a --config that replaces the person's own, so each session is given \
-              the team member's role brief with its first inbox read, and a Chief's, a lead's or a \
-              Counsel's team with that read and what changed of it with each read after, not \
-              before a turn the person starts by typing",
+              the team member's role brief with its first inbox read. The Chief and Counsel also \
+              receive the team list on that read and changes on later reads",
     },
     Flag { flag: "--resume <the id its export named>", why: "when the team member comes back to its conversation" },
     Flag {
@@ -231,7 +230,7 @@ impl Harness for Devin {
             id: "devin",
             display_name: "Devin",
             program: "devin",
-            capabilities: HarnessCapabilities { can_generate_images: false, supports_mcp: false },
+            capabilities: HarnessCapabilities { supports_mcp: false },
             install: InstallPaths {
                 home_dirs: &[&[".local", "bin"]],
                 windows_local_dir: Some(&["devin", "cli", "bin"]),
@@ -362,8 +361,8 @@ mod tests {
     #[test]
     fn its_record_is_its_export_beside_the_launch_folder() {
         assert_eq!(
-            Devin.record_at(&place(Some(Path::new("/launch/demo/lead1"))), "four-fall"),
-            Ok(crate::record::RecordAt::File(PathBuf::from("/launch/demo/lead1.devin-conversation.json")))
+            Devin.record_at(&place(Some(Path::new("/launch/demo/w1"))), "four-fall"),
+            Ok(crate::record::RecordAt::File(PathBuf::from("/launch/demo/w1.devin-conversation.json")))
         );
         assert_eq!(
             Devin.record_at(&place(Some(Path::new("/launch/demo/w1.T-7"))), "four-fall"),
@@ -445,11 +444,11 @@ mod tests {
             effort: None,
             args: own,
             cwd: Path::new("/work/demo"),
-            launch_dir: Path::new("/launch/demo/lead1"),
+            launch_dir: Path::new("/launch/demo/w1"),
             cf4: Path::new("/bin/cf4"),
             agent_env: &agent_env,
             mcp: None,
-            role_brief: "You are a lead.",
+            role_brief: "You are a worker.",
             board_only_ask: true,
             own_settings: crate::OwnSettings::None,
             global_settings: crate::OwnSettings::None,
@@ -464,7 +463,7 @@ mod tests {
     /// is in the launch folder either way.
     #[test]
     fn a_kept_conversation_is_exported_beside_the_launch_folder_and_taken_up_by_its_id() {
-        let export_path = Path::new("/launch/demo").join("lead1.devin-conversation.json");
+        let export_path = Path::new("/launch/demo").join("w1.devin-conversation.json");
         let export = ["--export".to_owned(), export_path.to_string_lossy().into_owned()];
         let new = launched(Some(crate::Conversation::New { name: "0d6f4f3e-1111-4222-8333-444455556666" }), &[]);
         assert_eq!(new.conversation, crate::Named::FromItsRecord);
@@ -481,7 +480,7 @@ mod tests {
         assert!(!none.args.iter().any(|arg| arg == "--export" || arg == "--resume"), "{:?}", none.args);
         // Its wire log, in the launch folder, names the session from the moment it is in it, and
         // shows the questions Devin asks in its terminal: there with no conversation kept too.
-        let log_path = Path::new("/launch/demo/lead1").join("devin-wire.jsonl");
+        let log_path = Path::new("/launch/demo/w1").join("devin-wire.jsonl");
         let log = ("CHISEL_PURE_ACP_WIRE_LOG".to_owned(), log_path.to_string_lossy().into_owned());
         for spec in [&new, &again, &none] {
             assert!(spec.env.contains(&log), "{:?}", spec.env);
@@ -496,8 +495,8 @@ mod tests {
     #[test]
     fn its_wire_log_names_the_session_it_is_in_last() {
         assert_eq!(
-            Devin.session_log(Path::new("/launch/demo/lead1")),
-            Some(PathBuf::from("/launch/demo/lead1/devin-wire.jsonl"))
+            Devin.session_log(Path::new("/launch/demo/w1")),
+            Some(PathBuf::from("/launch/demo/w1/devin-wire.jsonl"))
         );
         let line = |session: &str| format!("{{\"sessionId\":\"{session}\",\"update\":{{\"sessionUpdate\":\"x\"}}}}\n");
         let cut = "ionId\":\"partial\",\"steps\":[]}\n";
@@ -521,7 +520,7 @@ mod tests {
     #[test]
     fn a_members_own_export_is_dropped_where_the_board_exports_and_its_own_resume_names_the_conversation() {
         let own = |words: &[&str]| words.iter().map(|word| (*word).to_owned()).collect::<Vec<String>>();
-        let ours = Path::new("/launch/demo").join("lead1.devin-conversation.json").to_string_lossy().into_owned();
+        let ours = Path::new("/launch/demo").join("w1.devin-conversation.json").to_string_lossy().into_owned();
         for words in [
             &["--export", "/tmp/mine.json", "--verbose"][..],
             &["--export=/tmp/mine.json", "--verbose"],

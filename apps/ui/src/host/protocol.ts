@@ -1,3 +1,3 @@
-// The host's wire, as these pages speak it: `cf_proto::PROTOCOL_VERSION`. One number in one
-// place; a test in cf-proto fails when the two differ.
-export const PROTOCOL_VERSION = 28;
+// Both bounds must match cf_proto. A Rust test verifies them together.
+export const PROTOCOL_VERSION = 29;
+export const MIN_PROTOCOL_VERSION = 29;

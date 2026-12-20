@@ -76,7 +76,6 @@ fn apply_text_source(invocation: &mut Invocation, cwd: &Path, input: &mut dyn Bu
             BoardCall::TaskEdit { brief, .. } => *brief = Some(trimmed),
             BoardCall::TaskFinish { result, .. } => *result = require_non_empty("the result")?,
             BoardCall::TaskRework { note, .. } => *note = require_non_empty("what to change")?,
-            BoardCall::TaskCheck { what, .. } => *what = require_non_empty("what you verified yourself")?,
             BoardCall::TaskCancel { reason, .. } => {
                 *reason = (!trimmed.trim().is_empty()).then_some(trimmed);
             }
@@ -291,9 +290,9 @@ struct Need {
 
 /// What capabilities a call needs a host to advertise beyond its protocol.
 ///
-/// A call may require multiple capabilities simultaneously (for example, `TaskFinish` or
-/// `TaskCheck` with both a non-success `outcome` and an attached `memory` contribution needs BOTH
-/// `task-outcomes` and `project-memory`). EVERY required capability is verified before sending
+/// A call can require multiple capabilities. For example, a `TaskFinish` with both a non-success
+/// `outcome` and an attached `memory` contribution needs both
+/// `task-outcomes` and `project-memory`. Each required capability is verified before sending
 /// (for both read-only and durable calls) and again after reconnect before replay.
 fn needs_of(call: &BoardCall) -> Vec<Need> {
     let mut needs = Vec::new();
@@ -373,7 +372,7 @@ fn needs_of(call: &BoardCall) -> Vec<Need> {
         BoardCall::MemorySearch { .. } | BoardCall::MemorySave { .. } | BoardCall::MemoryWithdraw { .. } => {
             needs.push(project_memory());
         }
-        BoardCall::TaskFinish { outcome, memory, .. } | BoardCall::TaskCheck { outcome, memory, .. } => {
+        BoardCall::TaskFinish { outcome, memory, .. } => {
             if matches!(outcome, Some(TaskOutcome::Partial | TaskOutcome::Blocked)) {
                 needs.push(task_outcomes());
             }
@@ -418,14 +417,14 @@ fn needs_of(call: &BoardCall) -> Vec<Need> {
     needs
 }
 
-/// Why a team member's line sends `call` nothing (`TEAM-4`, `QM-05`..`QM-10`): a task given to a
-/// member by name, and the recovery of a blocked member, are the person's alone. The host refuses
-/// them too; a member's `cf4` does not send them at all, on the command line as over MCP.
+/// Members cannot name an assignee on a new task, assign or move existing tasks, or recover
+/// blocked members. Refuse those calls before sending them to the host on either channel.
 fn persons_alone(call: &BoardCall) -> Option<&'static str> {
     match call {
-        BoardCall::TaskNew { assignee: Some(_), .. } | BoardCall::TaskAssign { member: Some(_), .. } => Some(
+        BoardCall::TaskNew { assignee: Some(_), .. } => Some(
             "only the user gives a task to a member by name: give it by --role and --tier instead. Nothing was sent.",
         ),
+        BoardCall::TaskAssign { .. } => Some("only the user may assign or move a task. Nothing was sent."),
         BoardCall::MemberRetry { .. }
         | BoardCall::MemberVerifyAccess { .. }
         | BoardCall::MemberRetrySchedule { .. }
@@ -466,7 +465,6 @@ fn check_host_identity_retry(
         BoardCall::MemorySave { .. }
         | BoardCall::MemoryWithdraw { .. }
         | BoardCall::TaskFinish { memory: Some(_), .. }
-        | BoardCall::TaskCheck { memory: Some(_), .. }
         | BoardCall::TaskNew { checks: Some(_), .. }
         | BoardCall::TaskNew { blind: true, .. }
         | BoardCall::TaskEdit { checks: Some(_), .. } => Kind::W2bWrite,
@@ -1029,7 +1027,7 @@ fn say_the_role(input: &mut dyn BufRead, out: &mut dyn Write, env: &Env, invocat
     }
     let session = cf_harness::session_role::session_id_of(&event).or_else(|| session_from_env(env));
     match mode {
-        // What a turn of a Chief's, a lead's or a Counsel's terminal is handed as it starts
+        // What a turn of a Chief's or a Counsel's terminal is handed as it starts
         // (`BCC-05`). Nothing is printed where there is no news, no host is reached, or the news
         // would not fit a hook's answer; news printed and not said to have been handed on is
         // given again, by the next turn's hook or with the next read.
@@ -1388,6 +1386,16 @@ pub fn run(
         say_the_role(input, out, env, &invocation, cwd);
         return 0;
     }
+    // Refuse person-only calls from members before connecting or reading a brief.
+    if env.os("CF4_MEMBER").is_some() {
+        if let Command::Call(call) = &invocation.command {
+            if let Some(why) = persons_alone(call) {
+                let refused = catalog::CatalogError::new(catalog::CatalogError::BOARD_REFUSED, why);
+                let _ = write!(err, "{}", render::call_failed(&refused, true, invocation.json));
+                return 1;
+            }
+        }
+    }
     // Agent `cf4 desktop` requires the issued local socket and member grant, and MUST reject
     // `--machine`, `CF4_MACHINE`, and `--socket` overrides BEFORE normal CLI routing (`eval-bcu-05`).
     if invocation.command.is_desktop() {
@@ -1430,7 +1438,20 @@ pub fn run(
         }
     }
     if invocation.command == Command::Help {
-        let _ = write!(out, "{}", args::USAGE);
+        if env.os("CF4_MEMBER").is_some() {
+            let help = match env.text("CF4_ROLE").and_then(cf_proto::MemberRole::from_stored_word) {
+                Some(role) => cf_engine::text::render_commands_for_capabilities(
+                    role.effective(),
+                    cf_engine::text::Channel::Cli,
+                    browser_use_from_env(env),
+                    computer_use_from_env(env),
+                ),
+                None => "cf4 inbox    Read your board inbox for your role and instructions.".to_owned(),
+            };
+            let _ = writeln!(out, "{help}");
+        } else {
+            let _ = write!(out, "{}", args::USAGE);
+        }
         return 0;
     }
     if invocation.command == Command::Version {
@@ -2448,11 +2469,7 @@ mod tests {
         BoardCall::TaskAccept { task_id: "T-1".to_owned(), outcome }
     }
 
-    fn check(outcome: Option<TaskOutcome>) -> BoardCall {
-        BoardCall::TaskCheck { task_id: "T-1".to_owned(), what: "Verified.".to_owned(), outcome, memory: None }
-    }
-
-    /// `T-1155`: partial/blocked outcomes on `TaskFinish`, `TaskAccept`, and `TaskCheck` go only
+    /// `T-1155`: partial/blocked outcomes on `TaskFinish` and `TaskAccept` go only
     /// to a host advertising `task-outcomes`: an `alpha.31` host would silently drop `outcome` and
     /// record a success. Plain (omitted) and explicit `success` outcomes stay compatible with
     /// older hosts.
@@ -2464,8 +2481,6 @@ mod tests {
             finish(Some(TaskOutcome::Blocked)),
             accept(Some(TaskOutcome::Partial)),
             accept(Some(TaskOutcome::Blocked)),
-            check(Some(TaskOutcome::Partial)),
-            check(Some(TaskOutcome::Blocked)),
         ] {
             let failed = within_typed(&line, call.clone()).await.unwrap_err();
             assert_eq!(failed.code(), "HOST_UNSUPPORTED", "{call:?}");
@@ -2480,14 +2495,8 @@ mod tests {
         assert!(all(&mut heard).is_empty(), "old host must receive no frame for partial/blocked outcomes");
 
         // Plain (omitted) and explicit `success` still go through to an older host.
-        for call in [
-            finish(None),
-            finish(Some(TaskOutcome::Success)),
-            accept(None),
-            accept(Some(TaskOutcome::Success)),
-            check(None),
-            check(Some(TaskOutcome::Success)),
-        ] {
+        for call in [finish(None), finish(Some(TaskOutcome::Success)), accept(None), accept(Some(TaskOutcome::Success))]
+        {
             assert_eq!(within(&line, call.clone()).await, Ok(BoardReply::Heard), "{call:?}");
             assert!(
                 matches!(&all(&mut heard)[..], [HostRequest::Board { call: sent, op_id: Some(_), .. }] if *sent == call)
@@ -2496,9 +2505,7 @@ mod tests {
 
         // Supporting host accepts all non-success outcome calls.
         let (line, _, mut heard) = line_advertising((Does::Answers, &["task-outcomes"]), (Does::Answers, &[])).await;
-        for call in
-            [finish(Some(TaskOutcome::Blocked)), accept(Some(TaskOutcome::Partial)), check(Some(TaskOutcome::Blocked))]
-        {
+        for call in [finish(Some(TaskOutcome::Blocked)), accept(Some(TaskOutcome::Partial))] {
             assert_eq!(within(&line, call.clone()).await, Ok(BoardReply::Heard), "{call:?}");
             assert!(
                 matches!(&all(&mut heard)[..], [HostRequest::Board { call: sent, op_id: Some(_), .. }] if *sent == call)
@@ -2525,7 +2532,7 @@ mod tests {
 
         let (line, made, mut heard) =
             line_between((Does::Drops, "h1", "b1", &["task-outcomes"]), (Does::Answers, "h1", "b2", &[])).await;
-        let failed = within_typed(&line, check(Some(TaskOutcome::Partial))).await.unwrap_err();
+        let failed = within_typed(&line, accept(Some(TaskOutcome::Partial))).await.unwrap_err();
         assert_eq!(failed.code(), "HOST_UNSUPPORTED");
         let msg = failed.message();
         assert!(
@@ -2599,7 +2606,7 @@ mod tests {
 
     /// Multi-capability gating (`OE-05`, `OE-06`): `project-memory` and `task-checks` are checked
     /// before initial send (including read-only `MemorySearch`) AND after reconnect downgrade, and
-    /// combined `TaskFinish`/`TaskCheck` calls with both non-success `outcome` and `memory`
+    /// combined `TaskFinish` calls with both non-success `outcome` and `memory`
     /// require BOTH `task-outcomes` and `project-memory`.
     #[tokio::test]
     async fn project_memory_task_checks_and_combined_capabilities_are_gated_before_send_and_replay() {
@@ -2644,7 +2651,6 @@ mod tests {
             role: None,
             needs: None,
             after: None,
-            for_feature: None,
             checks: Some(vec!["T-1".to_owned()]),
             blind: false,
         };
@@ -2656,7 +2662,6 @@ mod tests {
             role: None,
             needs: None,
             after: None,
-            for_feature: None,
             checks: None,
             blind: true,
         };
@@ -2672,17 +2677,11 @@ mod tests {
             outcome: Some(TaskOutcome::Partial),
             memory: Some(contrib.clone()),
         };
-        let check_both = BoardCall::TaskCheck {
-            task_id: "T-3".to_owned(),
-            what: "Blocked".to_owned(),
-            outcome: Some(TaskOutcome::Blocked),
-            memory: Some(contrib),
-        };
 
         // 1. Host lacking `project-memory` refuses `MemorySearch`, `MemorySave`, `MemoryWithdraw`, and combined calls.
         let (line, _, mut heard) =
             line_advertising((Does::Answers, &["task-outcomes", "task-checks"]), (Does::Answers, &[])).await;
-        for call in [&mem_search, &mem_save, &mem_withdraw, &finish_both, &check_both] {
+        for call in [&mem_search, &mem_save, &mem_withdraw, &finish_both] {
             let err = within_typed(&line, call.clone()).await.unwrap_err();
             assert_eq!(err.code(), "HOST_UNSUPPORTED", "{call:?}");
             assert!(err.message().contains("project memory") && err.message().contains("nothing was sent"));
@@ -2701,11 +2700,9 @@ mod tests {
             assert_eq!(err.code(), "HOST_UNSUPPORTED", "{call:?}");
             assert!(err.message().contains("task checks or blind tasks"));
         }
-        for call in [&finish_both, &check_both] {
-            let err = within_typed(&line, call.clone()).await.unwrap_err();
-            assert_eq!(err.code(), "HOST_UNSUPPORTED", "{call:?}");
-            assert!(err.message().contains("partial or blocked task outcomes"));
-        }
+        let err = within_typed(&line, finish_both.clone()).await.unwrap_err();
+        assert_eq!(err.code(), "HOST_UNSUPPORTED");
+        assert!(err.message().contains("partial or blocked task outcomes"));
         assert!(all(&mut heard).is_empty());
         // Standalone memory calls succeed on this host (`MemorySearch` has no op_id; `MemorySave` & `MemoryWithdraw` have op_id).
         assert_eq!(within(&line, mem_search.clone()).await, Ok(BoardReply::Heard));
@@ -2722,11 +2719,11 @@ mod tests {
         ));
 
         // 3. Reconnect downgrade dropping either `project-memory` OR `task-outcomes` blocks replay
-        //    of combined `TaskFinish`/`TaskCheck`, and dropping `project-memory` blocks `MemorySearch`/`MemorySave`/`MemoryWithdraw`,
+        //    of combined `TaskFinish`, and dropping `project-memory` blocks `MemorySearch`/`MemorySave`/`MemoryWithdraw`,
         //    and dropping `task-checks` blocks `TaskNew(blind)`/`TaskEdit(checks)`.
         for (call, after_caps, expect_substr) in [
             (finish_both.clone(), &["task-outcomes"][..], "no longer supports project memory"),
-            (check_both.clone(), &["project-memory"][..], "no longer records partial or blocked task outcomes"),
+            (finish_both.clone(), &["project-memory"][..], "no longer records partial or blocked task outcomes"),
             (mem_save.clone(), &[][..], "no longer supports project memory"),
             (mem_withdraw.clone(), &[][..], "no longer supports project memory"),
             (mem_search.clone(), &[][..], "no longer supports project memory"),
@@ -2759,7 +2756,7 @@ mod tests {
     }
 
     /// Blocker 4 (`T-1500`): ALL W2B reads (`MemorySearch`) and writes (`MemorySave`,
-    /// `TaskFinish`/`TaskCheck` with `memory`, `TaskNew` with `checks`/`blind`, `TaskEdit` with
+    /// `TaskFinish` with `memory`, `TaskNew` with `checks`/`blind`, `TaskEdit` with
     /// `checks`) require matching non-empty `host_id` across reconnect even when capabilities are
     /// identical; different `host_id` OR absent/empty `host_id` on either connection refuses retry
     /// cleanly without sending a second request.
@@ -2806,12 +2803,6 @@ mod tests {
                 outcome: None,
                 memory: Some(contrib.clone()),
             },
-            BoardCall::TaskCheck {
-                task_id: "T-3".to_owned(),
-                what: "Checked".to_owned(),
-                outcome: None,
-                memory: Some(contrib),
-            },
             BoardCall::TaskNew {
                 title: "Review".to_owned(),
                 brief: "Check".to_owned(),
@@ -2820,7 +2811,6 @@ mod tests {
                 role: None,
                 needs: None,
                 after: None,
-                for_feature: None,
                 checks: Some(vec!["T-1".to_owned()]),
                 blind: false,
             },
@@ -2832,7 +2822,6 @@ mod tests {
                 role: None,
                 needs: None,
                 after: None,
-                for_feature: None,
                 checks: None,
                 blind: true,
             },
@@ -3024,22 +3013,21 @@ mod tests {
     }
 
     /// `TEAM-4`, `QM-05`..`QM-10`: a team member's line, on the command line or over MCP, sends no
-    /// task named to a member and none of the person's recovery calls: each is refused locally,
+    /// named task, assignment, or recovery call: each is refused locally,
     /// with no frame on the wire. The person's line sends each of them, and a member's by role and
     /// tier goes as ever.
     #[tokio::test]
-    async fn a_members_line_never_sends_the_persons_named_or_recovery_calls() {
+    async fn a_members_line_never_sends_person_only_calls() {
         let key = cf_proto::RetryKey { incident: 7, version: 3 };
         let name = || "w1".to_owned();
         let new = |assignee: Option<&str>| BoardCall::TaskNew {
             title: "t".to_owned(),
             brief: "b".to_owned(),
             assignee: assignee.map(str::to_owned),
-            tier: Some(Tier::Light),
+            tier: assignee.is_none().then_some(Tier::Light),
             role: None,
             needs: None,
             after: None,
-            for_feature: None,
             checks: None,
             blind: false,
         };
@@ -3047,11 +3035,14 @@ mod tests {
             task_id: "T-1".to_owned(),
             member: member.map(str::to_owned),
             role: None,
-            tier: Some(Tier::Light),
+            tier: member.is_none().then_some(Tier::Light),
         };
         let persons = [
             new(Some("w1")),
             assign(Some("w1")),
+            assign(None),
+            BoardCall::TaskAssign { task_id: "T-1".into(), member: None, role: Some(MemberRole::Designer), tier: None },
+            BoardCall::TaskAssign { task_id: "T-1".into(), member: None, role: None, tier: None },
             BoardCall::MemberRetry { name: name(), key },
             BoardCall::MemberVerifyAccess { name: name(), key },
             BoardCall::MemberRetrySchedule { name: name(), key, at_ms: Some(1) },
@@ -3061,16 +3052,18 @@ mod tests {
         let (tell, mut heard) = tokio::sync::mpsc::unbounded_channel();
         let client = made_up_host(Does::Answers, tell).await.unwrap();
         let mut line = Line { member: Some("rg-pass".to_owned()), ..Line::new(client, None) };
-        for call in &persons {
-            let kept = within_typed(&line, call.clone()).await.unwrap_err();
-            assert_eq!(kept.kind, CallErrorKind::Local { code: catalog::CatalogError::BOARD_REFUSED }, "{call:?}");
-            assert!(kept.message().starts_with("only the user ") && kept.message().ends_with("Nothing was sent."));
+        for bound in [None, Some(Rc::new(std::cell::Cell::new(Some(7))))] {
+            line.bound = bound;
+            for call in &persons {
+                let kept = within_typed(&line, call.clone()).await.unwrap_err();
+                assert_eq!(kept.kind, CallErrorKind::Local { code: catalog::CatalogError::BOARD_REFUSED }, "{call:?}");
+                assert!(kept.message().starts_with("only the user ") && kept.message().ends_with("Nothing was sent."));
+            }
         }
+        line.bound = None;
         assert!(all(&mut heard).is_empty(), "no frame on the wire");
-        for call in [new(None), assign(None)] {
-            within_typed(&line, call).await.unwrap();
-        }
-        assert_eq!(all(&mut heard).len(), 2, "by role and tier, a member's call goes");
+        within_typed(&line, new(None)).await.unwrap();
+        assert_eq!(all(&mut heard).len(), 1, "by role and tier, a member's new task goes");
         // The person's own line sends each.
         line.member = None;
         for call in &persons {
@@ -3137,9 +3130,15 @@ mod tests {
     async fn a_call_that_changes_the_board_with_no_op_id_or_is_refused_is_never_sent_again() {
         // Closed under a call that changes the board and keeps no receipt: not asked again.
         let (line, made, mut heard) = line_on(Does::Drops, Does::Answers).await;
-        assert!(within(&line, BoardCall::TeamNotify).await.unwrap_err().contains("host connection closed"));
+        assert!(within(&line, BoardCall::MemberStop { name: "w1".into() })
+            .await
+            .unwrap_err()
+            .contains("host connection closed"));
         assert_eq!(made.get(), 0);
-        assert!(matches!(&all(&mut heard)[..], [HostRequest::Board { call: BoardCall::TeamNotify, op_id: None, .. }]));
+        assert!(matches!(
+            &all(&mut heard)[..],
+            [HostRequest::Board { call: BoardCall::MemberStop { .. }, op_id: None, .. }]
+        ));
         // A durable call the host refuses: its refusal, as it is.
         let (line, made, mut heard) = line_on(Does::Refuses, Does::Answers).await;
         assert_eq!(within(&line, BoardCall::Inbox).await, Err("not yours".to_owned()));
@@ -3172,7 +3171,7 @@ mod tests {
         }
     }
 
-    const TEAM_NEWS: &str = "The team changed since you last saw it:\n+ @lead2: lead";
+    const TEAM_NEWS: &str = "The team changed since you last saw it:\n+ @w2: worker";
 
     /// `BCC-05`: a turn's hook asks for its team news with its session, prints it as its harness
     /// reads it, and only then says it was handed on, by the revision it was given.
@@ -3288,8 +3287,6 @@ mod tests {
             brief: "A LONG BRIEF".to_owned(),
             state: TaskState::Done,
             assignee: Some("w1".to_owned()),
-            assignee_role: Some(MemberRole::Worker),
-            parent_feature_id: None,
             needs: None,
             continue_from: None,
             slot_wait: None,
@@ -3302,7 +3299,6 @@ mod tests {
             outcome_needs: Vec::new(),
             result: Some("A LONG RESULT".to_owned()),
             changed_at_ms: 0,
-            checked: None,
             checks: Vec::new(),
             blind: false,
         };
@@ -3549,6 +3545,61 @@ mod tests {
         (code, String::from_utf8(out).unwrap(), String::from_utf8(err).unwrap())
     }
 
+    #[test]
+    fn member_help_uses_only_the_launch_role_even_if_it_is_not_known_yet() {
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("no-host");
+        for args in [&[][..], &["help"], &["--help"], &["task", "new", "-h"]] {
+            let (code, help, _) = cf4_with(&socket, &[], args, "");
+            assert_eq!(code, 0);
+            assert!(help.contains("cf4 task assign") && help.contains("--to <name>"));
+            for role in cf_proto::MemberRole::ALL {
+                let (code, help, err) =
+                    cf4_with(&socket, &[("CF4_MEMBER", "pass"), ("CF4_ROLE", role.word())], args, "");
+                assert_eq!(code, 0, "{err}");
+                assert!(help.contains("cf4 inbox"));
+                assert_eq!(help.contains("cf4 task new"), role == cf_proto::MemberRole::Chief);
+                assert_eq!(help.contains("cf4 task finish"), role.takes_tasks());
+                for forbidden in
+                    ["cf4 task assign", "--to ", "cf4 task check", "cf4 team remove", "cf4 host stop", "--for "]
+                {
+                    assert!(!help.contains(forbidden), "{role:?} {forbidden}");
+                }
+            }
+            for vars in [&[("CF4_MEMBER", "pass")][..], &[("CF4_MEMBER", ""), ("CF4_ROLE", "unknown")]] {
+                let (code, help, err) = cf4_with(&socket, vars, args, "");
+                assert_eq!(code, 0, "{err}");
+                assert!(help.starts_with("cf4 inbox") && !help.contains("task"), "{help}");
+            }
+        }
+    }
+
+    #[test]
+    fn member_assignment_is_refused_before_local_or_remote_connection() {
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("no-host");
+        for vars in [
+            &[("CF4_MEMBER", "pass")][..],
+            &[("CF4_MEMBER", "pass"), ("CF4_ROLE", "chief")],
+            &[("CF4_MEMBER", "pass"), ("CF4_MACHINE", "unconfigured")],
+        ] {
+            for args in [
+                &["task", "assign", "T-1"][..],
+                &["task", "assign", "T-1", "w1"],
+                &["task", "assign", "T-1", "--tier", "light"],
+                &["task", "assign", "T-1", "--role", "designer"],
+                &["task", "new", "Named", "--to", "w1"],
+                &["--machine", "unconfigured", "task", "assign", "T-1"],
+            ] {
+                let (code, out, err) = cf4_with(&socket, vars, args, "");
+                assert_eq!(code, 1, "{args:?} {err}");
+                assert!(
+                    out.is_empty() && err.contains("only the user") && err.contains("Nothing was sent"),
+                    "{args:?} {err}"
+                );
+            }
+        }
+    }
     /// The two variables each harness names sessions in, as its launch tells `cf4` of them
     /// (`CF4_SESSION_FROM`, then `CF4_ROOT_SESSION_FROM`). Muse Code's first is the terminal's own
     /// in a sub-agent's shell too, and its second the sub-agent's.
@@ -3835,7 +3886,7 @@ mod tests {
         host.serving.join().unwrap();
     }
 
-    /// `BC-01` (lead2 m-2092): a durable call whose first try reached the host and whose reply was
+    /// `BC-01` (m-2092): a durable call whose first try reached the host and whose reply was
     /// lost is sent once more, as it was. When that try meets a route, store or other refusal of
     /// the host's (not the board's own answer), its code stays, its words are of that try alone,
     /// and the call's outcome is said to be not known, with the board to be looked at first: no
@@ -3917,7 +3968,7 @@ mod tests {
         }
     }
 
-    /// `BC-01` (lead2 m-2092): `cf4 messages --all --full` on a host whose page names an id cf4
+    /// `BC-01` (m-2092): `cf4 messages --all --full` on a host whose page names an id cf4
     /// cannot read back: refused with its code, naming nothing the host gave.
     #[cfg(unix)]
     #[test]

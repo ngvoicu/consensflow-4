@@ -14,7 +14,7 @@ import { keep, kept } from "./layout";
 import { SafeMarkdown } from "./markdown";
 import { Icon, OutcomeBadge, Problem } from "./parts";
 import { roleName, ROUTED_AS_ADVISOR_TIP, routedAs } from "./projectForms";
-import { takesTasks } from "./roles";
+import { outlivesTasks, takesTasks } from "./roles";
 import {
   acceptedAs, columnOf, coverageWords, harnessName, heldNeeds, restingSlotWords, satisfiesNeed, shortfall,
   stateWords, taskRefusalWords, taskTerminals,
@@ -86,7 +86,7 @@ export function TaskDrawer({
   const [said, setSaid] = useState<string[] | null>(null);
   const [problem, setProblem] = useState<string | null>(null);
   const [note, setNote] = useState("");
-  // The Chief assigns features to Leads. The owner can pick a task-taking member here.
+  // The owner can pick a task-taking member here.
   const workers = board.members.filter((m) => takesTasks(m.role));
   const [pickedMember, setMember] = useState(workers[0]?.name ?? "");
   const member = workers.some((w) => w.name === pickedMember) ? pickedMember : (workers[0]?.name ?? "");
@@ -102,17 +102,7 @@ export function TaskDrawer({
   const [pickedOther, setOther] = useState("");
   const other = others.some((one) => one.name === pickedOther) ? pickedOther : (others[0]?.name ?? "");
   const keepReason = isTerminal ? finishedTaskKeepReason(task, board.tasks) : null;
-  // A feature's subtasks still open are cancelled with it; one a lead holds is a feature of its
-  // own and stays, as the board has it. A feature cancelled earlier may have left some open:
-  // those alone can still be cancelled from it.
-  const leadHolds = (other: TaskView) => other.assigneeRole === "lead" || board.members.some((one) => one.name === other.assignee && one.role === "lead");
-  const openSubtasks = board.tasks
-    .filter((other) => other.parentFeatureId === task.id && columnOf(other.state) !== "finished" && !leadHolds(other))
-    .map((other) => other.id)
-    .sort((a, b) => taskNumber(a) - taskNumber(b));
-  const leftovers = task.state === "cancelled" && openSubtasks.length > 0;
-  const canCancel = !cancelledHere && (!isTerminal || leftovers);
-  const subtaskWords = openSubtasks.length === 1 ? "open subtask" : "open subtasks";
+  const canCancel = !cancelledHere && !isTerminal;
   // What is open, as the board stands now: a question no longer true is not left on show, and is
   // dropped, so that it does not open again by itself once the board makes it true again.
   const asking = confirming === "cancel" && canCancel ? "cancel" : confirming === "delete" && isTerminal ? "delete" : null;
@@ -162,13 +152,13 @@ export function TaskDrawer({
       if (reply.reply === "taskCancelled") {
         setConfirming(null);
         setCancelledHere(true);
-        onSaid?.(cancelledAs(reply.task.id, reply.cascaded ?? [], reply.already_cancelled === true));
+        onSaid?.(`Cancelled ${reply.task.id}.`);
       }
     });
 
   // Which terminal "Show terminal" brings up: the task's own while its holder has one, else a
-  // standing member's own (the Chief's, a counsel's, a primary lead's), as the board's row does.
-  const standing = holder !== undefined && (holder.role === "chief" || holder.role === "counsel" || (holder.role === "lead"));
+  // standing member's own (the Chief's or a counsel's), as the board's row does.
+  const standing = holder !== undefined && outlivesTasks(holder.role);
   const ownTerminal = holder !== undefined && taskTerminals(holder).some((terminal) => terminal.task === task.id);
   const terminalOf: string | null | undefined = holder && onShowTerminal ? (ownTerminal ? task.id : standing ? null : undefined) : undefined;
 
@@ -402,23 +392,18 @@ export function TaskDrawer({
               {asking === "cancel" ? (
                 <>
                   <span className="drawer-hint">
-                    {leftovers
-                      ? `Cancel the ${openSubtasks.length} ${subtaskWords} left under ${task.id} (${openSubtasks.join(", ")})?`
-                      : openSubtasks.length > 0
-                        ? `Cancel ${task.id} and ${openSubtasks.length} ${subtaskWords} (${openSubtasks.join(", ")})?`
-                        : `Cancel ${task.id}?`}{" "}
-                    It cannot be undone. Files in the project's folder stay untouched.
+                    Cancel {task.id}? It cannot be undone. Files in the project's folder stay untouched.
                   </span>
                   <button type="button" className="danger-button" disabled={busy} onClick={() => void cancel()}>
                     {busy ? "Cancelling…" : "Confirm cancel"}
                   </button>
                   <button type="button" className="quiet-button" ref={keepButton} disabled={busy} onClick={() => setConfirming(null)}>
-                    {leftovers ? (openSubtasks.length === 1 ? "Keep subtask" : "Keep subtasks") : "Keep task"}
+                    Keep task
                   </button>
                 </>
               ) : (
                 <button type="button" className="quiet-button" ref={cancelButton} disabled={busy} onClick={() => setConfirming("cancel")}>
-                  {leftovers ? `Cancel ${openSubtasks.length} ${subtaskWords}` : "Cancel task"}
+                  Cancel task
                 </button>
               )}
             </div>
@@ -537,15 +522,6 @@ export function TaskDrawer({
             </section>
           ) : null}
 
-          {task.checked ? (
-            <section className="drawer-section" data-section="checked">
-              <h3 className="drawer-section-head">{stands}: what was verified</h3>
-              <div className="drawer-text drawer-markdown">
-                <SafeMarkdown text={task.checked.what} />
-              </div>
-            </section>
-          ) : null}
-
           {task.state === "done" ? (
             <section className="drawer-section" data-section="rework">
               <h3 className="drawer-section-head">Send it back</h3>
@@ -577,7 +553,6 @@ function TaskRelations({ task, tasks, onOpenTask }: {
     { label: "Needs", ids: [...new Set(task.needs)], prerequisite: true },
     { label: satisfiesNeed(task) ? "Needed by" : "Blocks", ids: dependents.map((other) => other.id) },
     { label: "Continues", ids: task.continueFrom ? [task.continueFrom] : [] },
-    { label: "Part of", ids: task.parentFeatureId ? [task.parentFeatureId] : [] },
   ].filter((group) => group.ids.length > 0);
   if (groups.length === 0) return null;
 
@@ -613,20 +588,6 @@ function TaskRelations({ task, tasks, onOpenTask }: {
   );
 }
 
-/** A task's number, to list tasks in their order as the board does. */
-const taskNumber = (id: string) => Number(id.replace(/^T-/i, "")) || 0;
-
-/**
- * What a cancel did, as the board answered it: the task, and with it its subtasks left open
- * (`cascaded`); `before` when it was cancelled earlier and only those were cancelled now.
- */
-function cancelledAs(id: string, cascaded: readonly string[], before: boolean): string {
-  if (cascaded.length === 0) return `Cancelled ${id}.`;
-  const subtasks = cascaded.length === 1 ? "subtask" : "subtasks";
-  const named = cascaded.join(", ");
-  return before ? `Cancelled the ${subtasks} left under ${id}: ${named}.` : `Cancelled ${id} and its ${subtasks} ${named}.`;
-}
-
 /**
  * Only the first assignment and last report can repeat the sections around the discussion.
  * A partial page may start with a reassignment. A task sent back still holds its prior result.
@@ -640,17 +601,13 @@ function discussionMessages(messages: readonly MessageView[], task: TaskView, ha
   // Match plain text or the board's exact wrappers (cf-engine/src/text/bodies.rs).
   // Extra instructions, handover notes or a different result must stay in the thread.
   return thread.filter((message) => {
-    const { body, from } = message;
+    const { body } = message;
     if (message === first && message.kind === "task") {
       const assignment = `${task.id}: ${task.title}${task.brief.trim() ? `\n\n${task.brief}` : ""}`;
       return body !== (task.brief || task.title) && body !== assignment;
     }
     if (message === last && message.kind === "result" && task.result) {
-      if (body === task.result || body === `${task.id} is done: ${task.result}`) return false;
-      const feature =
-        `${task.id} is finished by its lead, ${from}: ${task.result}\n\n` +
-        `This is the feature's one result; ${from} is free for its next feature. If you find a defect and send it back, ${from} fixes it alongside its current work.`;
-      return body !== feature;
+      return body !== task.result && body !== `${task.id} is done: ${task.result}`;
     }
     return true;
   });
@@ -694,7 +651,7 @@ function whenWords(ms: number): string {
   return local === UNKNOWN_TIME ? "at an unknown time" : `${local} local · ${formatUtcTime(ms)} UTC`;
 }
 
-type SpeakerKind = "assignee" | "chief" | "lead" | "counsel" | "member" | "you" | "board";
+type SpeakerKind = "assignee" | "chief" | "counsel" | "member" | "you" | "board";
 
 /** Who wrote a message, as the thread shows them: the task's holder stands apart from those who coordinate it. */
 function speakerOf(message: MessageView, assignee: string | null): { kind: SpeakerKind; name: string; role: string | null; mark: string } {
@@ -702,7 +659,7 @@ function speakerOf(message: MessageView, assignee: string | null): { kind: Speak
   if (message.from === "board") return { kind: "board", name: "Board", role: null, mark: "B" };
   const role = message.fromRole ? roleName(message.fromRole) : null;
   const kind: SpeakerKind =
-    message.from === assignee ? "assignee" : message.fromRole === "chief" ? "chief" : message.fromRole === "lead" ? "lead" : message.fromRole === "counsel" ? "counsel" : "member";
+    message.from === assignee ? "assignee" : message.fromRole === "chief" ? "chief" : message.fromRole === "counsel" ? "counsel" : "member";
   const digits = /\d+$/.exec(message.from)?.[0] ?? "";
   const mark = `${message.from.charAt(0).toUpperCase()}${digits.slice(0, 2)}`;
   return { kind, name: `@${message.from}`, role: kind === "assignee" ? (role ? `${role} · assignee` : "assignee") : role, mark };

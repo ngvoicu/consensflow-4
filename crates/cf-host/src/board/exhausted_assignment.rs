@@ -56,9 +56,8 @@ impl BoardRuntime {
         };
         let ledger = self.board.ledger();
         let Ok(Some(task)) = ledger.task(id) else { return false };
-        task.project_id == project.id
-            && task.state == TaskState::Queued
-            && !self.held_to_give(caller, Some(&project.slug), task_id)
+        // The dispatcher already checked for a hold under this same turn.
+        task.project_id == project.id && task.state == TaskState::Queued
     }
 
     /// Under the board's turn: validates host exclusions and exhaustion proof for a `Queued` task.

@@ -652,7 +652,7 @@ export function SpecsDialog({
                   {nativeSupported
                     ? archived
                       ? "Native Specs are always available on every project with no setup required."
-                      : "Native Specs are always available on every project with no setup required. Ask your Chief or a Lead to create one."
+                      : "Native Specs are always available on every project with no setup required. Ask your Chief to create one."
                     : "Native Specs are always available with no setup required on hosts that support them. Update this host to browse Native Specs."}
                 </p>
               </div>

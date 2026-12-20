@@ -2401,8 +2401,7 @@ mod tests {
     #[test]
     fn a_new_message_reaches_a_pane_whose_earlier_turn_ended_in_a_standing_error() {
         // Devin stays in `error` at its prompt after an empty response until the next message is
-        // sent. Once the error has stood, the turn it was in is over and a new message (such as a
-        // reopened feature) is typed and sent.
+        // sent. Once the error has stood, the turn is over and a new message can be sent.
         use ProgramState::Error;
         let mut t = idle(TYPED);
         assert_eq!(t.next(1000, Some(4), false), Step::TypeLine { upto: 4 });

@@ -624,7 +624,7 @@ describe("Owner Read-First Native Specs UI (`NS-03`)", () => {
     // Defaults to Native Specs empty state explaining specs are always available
     expect(page.querySelector(".ns-empty-title")?.textContent).toBe("No specs yet");
     expect(page.textContent).toContain("always available on every project");
-    expect(page.textContent).toContain("Chief or a Lead");
+    expect(page.textContent).toContain("Ask your Chief in");
 
     // Source toggle tablist present with Specs selected by default
     const tabs = [...page.querySelectorAll<HTMLButtonElement>('[role="tab"]')];

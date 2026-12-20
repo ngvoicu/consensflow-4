@@ -32,7 +32,6 @@ fn new_task(assignee: Option<&str>, needs: Option<Vec<String>>) -> BoardCall {
         tier: assignee.is_none().then_some(Tier::Standard),
         needs,
         after: None,
-        for_feature: None,
         checks: None,
         blind: false,
     }
@@ -65,134 +64,134 @@ fn switch(name: &str) -> BoardCall {
 /// A coordinator that actually owns the work can route it. Direct name and
 /// owner-control requests on the very same grant must have zero effects.
 #[tokio::test]
-async fn chief_and_lead_may_route_owned_work_but_cannot_direct_or_retry_it() {
-    for role in [MemberRole::Chief, MemberRole::Lead] {
-        let tmp = tempfile::tempdir().unwrap();
-        let rt = with_harnesses(tmp.path(), Arc::new(ManualClock::at(NOW)));
-        let p = project_with_chief(&rt, tmp.path(), "p");
-        let l = rt.board.ledger();
-        let lead = member_on(&rt, &p, "lead", MemberRole::Lead, "mock", None);
-        let chief = l.chief(p.id).unwrap().unwrap();
-        let coordinator = if role == MemberRole::Lead {
-            routed_task_on(&rt, &p, &lead);
-            &lead
-        } else {
-            &chief
+async fn only_person_may_move_held_work_or_retry_it() {
+    let tmp = tempfile::tempdir().unwrap();
+    let rt = with_harnesses(tmp.path(), Arc::new(ManualClock::at(NOW)));
+    let p = project_with_chief(&rt, tmp.path(), "p");
+    let l = rt.board.ledger();
+    let counsel = member_on(&rt, &p, "counsel", MemberRole::Counsel, "mock", None);
+    let chief = l.chief(p.id).unwrap().unwrap();
+    let coordinator = &chief;
+    let pass = issue_grant(&rt, coordinator, None, "coordinator");
+    let coordinator_scope = format!("m:{}", coordinator.id);
+    let recovery_scope = project_incarnation_receipt_scope(&p, &coordinator_scope);
+    let owner_scope = project_incarnation_receipt_scope(&p, "person");
+    let grant = |op: &str, call| rt.handle(Some(&pass), Some("p"), None, Some(op), call);
+    let w1 = member_on(&rt, &p, "w1", MemberRole::Worker, "mock", None);
+    let w2 = member_on(&rt, &p, "w2", MemberRole::Worker, "mock", None);
+    let BoardReply::Task { task } = grant("route", new_task(None, None)).unwrap() else { panic!() };
+    assert_eq!(task.assignee.as_deref(), Some("w1"));
+    let id = cf_proto::board::parse_label('T', &task.id).unwrap();
+    let key = PaneKey { member: w1.id, task: Some(id) };
+    block_on(l, key);
+    proven_stop(l, key);
+    let initial = blocked(&rt, w1.id).0;
+    person(&rt, "schedule", schedule(initial, Some(NOW + 1000))).unwrap();
+    let active = blocked(&rt, w1.id).0;
+    let snapshot = || {
+        (
+            l.tasks(p.id).unwrap(),
+            l.messages_of(p.id).unwrap(),
+            l.member_block(w1.id).unwrap(),
+            l.pending_handoff_get(id).unwrap(),
+            l.refusal_provenance_of_task(id).unwrap(),
+            l.member(counsel.id).unwrap().unwrap().harness,
+            l.member(w1.id).unwrap().unwrap().harness,
+            rt.slots().values().filter(|s| s.live.is_some()).count(),
+        )
+    };
+    let before = snapshot();
+    let named_with_route = BoardCall::TaskAssign {
+        task_id: task.id.clone(),
+        member: Some("w2".into()),
+        role: Some(MemberRole::Worker),
+        tier: Some(Tier::Standard),
+    };
+    let forbidden = [
+        new_task(Some("w2"), None),
+        assign_to(&task.id, "w2"),
+        named_with_route.clone(),
+        BoardCall::MemberChange {
+            name: "w1".into(),
+            new_name: None,
+            harness: "other".into(),
+            model: None,
+            effort: None,
+            read: None,
+            args: vec![],
+        },
+        switch("counsel"),
+        BoardCall::MemberSwitchNow { name: "counsel".into() },
+        retry_call(l, w1.id),
+        schedule(active, Some(NOW + 2000)),
+        BoardCall::MemberRetryCancel { name: "w1".into(), key: active },
+        BoardCall::ProjectRetryQuota,
+    ];
+    for (index, request) in forbidden.into_iter().enumerate() {
+        let op = format!("denied-{index}");
+        let scope = match &request {
+            BoardCall::MemberRetry { .. }
+            | BoardCall::MemberRetrySchedule { .. }
+            | BoardCall::MemberRetryCancel { .. }
+            | BoardCall::ProjectRetryQuota => &recovery_scope,
+            _ => &coordinator_scope,
         };
-        let pass = issue_grant(&rt, coordinator, None, "coordinator");
-        let coordinator_scope = format!("m:{}", coordinator.id);
-        let recovery_scope = project_incarnation_receipt_scope(&p, &coordinator_scope);
-        let owner_scope = project_incarnation_receipt_scope(&p, "person");
-        let grant = |op: &str, call| rt.handle(Some(&pass), Some("p"), None, Some(op), call);
-        let w1 = member_on(&rt, &p, "w1", MemberRole::Worker, "mock", None);
-        let w2 = member_on(&rt, &p, "w2", MemberRole::Worker, "mock", None);
-        let BoardReply::Task { task } = grant("route", new_task(None, None)).unwrap() else { panic!() };
-        assert_eq!(task.assignee.as_deref(), Some("w1"));
-        let id = cf_proto::board::parse_label('T', &task.id).unwrap();
-        let key = PaneKey { member: w1.id, task: Some(id) };
-        block_on(l, key);
-        proven_stop(l, key);
-        let initial = blocked(&rt, w1.id).0;
-        person(&rt, "schedule", schedule(initial, Some(NOW + 1000))).unwrap();
-        let active = blocked(&rt, w1.id).0;
-        let snapshot = || {
-            (
-                l.tasks(p.id).unwrap(),
-                l.messages_of(p.id).unwrap(),
-                l.member_block(w1.id).unwrap(),
-                l.pending_handoff_get(id).unwrap(),
-                l.refusal_provenance_of_task(id).unwrap(),
-                l.member(lead.id).unwrap().unwrap().harness,
-                l.member(w1.id).unwrap().unwrap().harness,
-                rt.slots().values().filter(|s| s.live.is_some()).count(),
-            )
-        };
-        let before = snapshot();
-        let named_with_route = BoardCall::TaskAssign {
-            task_id: task.id.clone(),
-            member: Some("w2".into()),
-            role: Some(MemberRole::Worker),
-            tier: Some(Tier::Standard),
-        };
-        let forbidden = [
-            new_task(Some("w2"), None),
-            assign_to(&task.id, "w2"),
-            named_with_route.clone(),
-            BoardCall::MemberChange {
-                name: "w1".into(),
-                new_name: None,
-                harness: "other".into(),
-                model: None,
-                effort: None,
-                read: None,
-                args: vec![],
-            },
-            switch("lead"),
-            BoardCall::MemberSwitchNow { name: "lead".into() },
-            retry_call(l, w1.id),
-            schedule(active, Some(NOW + 2000)),
-            BoardCall::MemberRetryCancel { name: "w1".into(), key: active },
-            BoardCall::ProjectRetryQuota,
-        ];
-        for (index, request) in forbidden.into_iter().enumerate() {
-            let op = format!("denied-{index}");
-            let scope = match &request {
-                BoardCall::MemberRetry { .. }
-                | BoardCall::MemberRetrySchedule { .. }
-                | BoardCall::MemberRetryCancel { .. }
-                | BoardCall::ProjectRetryQuota => &recovery_scope,
-                _ => &coordinator_scope,
-            };
-            let result = grant(&op, request.clone());
-            assert!(
-                matches!(result, Err(BoardError::NotAllowed(_) | BoardError::Refused(_))),
-                "{role:?} {request:?}: {result:?}"
-            );
-            assert!(l.operation_receipt_get(scope, &op).unwrap().is_none(), "{role:?} {request:?}");
-            assert_eq!(snapshot(), before, "{role:?} {request:?}");
-        }
-        assert!(person(&rt, "mixed", named_with_route).is_err());
-        assert!(person(&rt, "bound-probe", BoardCall::MemberVerifyAccess { name: "w1".into(), key: active }).is_err());
-        assert!(l.operation_receipt_get("person", "mixed").unwrap().is_none());
-        assert!(l.operation_receipt_get(&owner_scope, "bound-probe").unwrap().is_none());
-        assert_eq!(snapshot(), before);
-        let routed = BoardCall::TaskAssign {
-            task_id: task.id,
-            member: None,
-            role: Some(MemberRole::Worker),
-            tier: Some(Tier::Standard),
-        };
-        let reply = grant("move", routed.clone()).unwrap();
-        assert_eq!(grant("move", routed).unwrap(), reply);
-        assert_eq!(l.task(id).unwrap().unwrap().assignee, Some(w2.id));
-        let provenance = l.refusal_provenance_of_task(id).unwrap();
-        assert_eq!(provenance.len(), 1);
-        assert_eq!(provenance[0].by, cf_ledger::Party::Member(coordinator.id));
-        let (key, task, at, actions) = blocked(&rt, w1.id);
-        assert_eq!((task, at), (None, None));
-        assert!(!actions.contains(&BlockAction::VerifyAccess), "mock has no isolated check");
-        assert!(!actions
-            .iter()
-            .any(|a| matches!(a, BlockAction::TryAgain | BlockAction::ScheduleRetry | BlockAction::Reassign)));
-        let verify = BoardCall::MemberVerifyAccess { name: "w1".into(), key };
-        let moved = snapshot();
-        assert!(matches!(grant("probe", verify.clone()), Err(BoardError::NotAllowed(_) | BoardError::Refused(_))));
-        assert!(l.operation_receipt_get(&recovery_scope, "probe").unwrap().is_none());
-        for (op, call) in [
-            ("unsupported", verify),
-            ("unbound", retry_call(l, w1.id)),
-            ("unbound-schedule", schedule(key, Some(NOW + 3000))),
-        ] {
-            assert!(matches!(person(&rt, op, call), Err(BoardError::Refused(_))));
-            assert!(l.operation_receipt_get(&owner_scope, op).unwrap().is_none());
-        }
-        assert_eq!(
-            person(&rt, "all", BoardCall::ProjectRetryQuota).unwrap(),
-            BoardReply::QuotaRetries { requested: 0 }
-        );
-        assert!(l.operation_receipt_get(&owner_scope, "all").unwrap().is_some());
-        assert_eq!(snapshot(), moved);
+        let result = grant(&op, request.clone());
+        assert!(matches!(result, Err(BoardError::NotAllowed(_) | BoardError::Refused(_))), "{request:?}: {result:?}");
+        assert!(l.operation_receipt_get(scope, &op).unwrap().is_none(), "{request:?}");
+        assert_eq!(snapshot(), before, "{request:?}");
     }
+    assert!(person(&rt, "mixed", named_with_route).is_err());
+    assert!(person(&rt, "bound-probe", BoardCall::MemberVerifyAccess { name: "w1".into(), key: active }).is_err());
+    assert!(l.operation_receipt_get("person", "mixed").unwrap().is_none());
+    assert!(l.operation_receipt_get(&owner_scope, "bound-probe").unwrap().is_none());
+    assert_eq!(snapshot(), before);
+    let routed = BoardCall::TaskAssign {
+        task_id: task.id.clone(),
+        member: None,
+        role: Some(MemberRole::Worker),
+        tier: Some(Tier::Standard),
+    };
+    for request in
+        [routed.clone(), BoardCall::TaskAssign { task_id: task.id.clone(), member: None, role: None, tier: None }]
+    {
+        // The same op already has a receipt for TaskNew. Authorization must win over replay.
+        assert!(matches!(grant("route", request), Err(BoardError::NotAllowed(_))));
+        assert_eq!(snapshot(), before);
+    }
+    // A matching receipt written before the policy changed cannot authorize replay.
+    let digest = dispatch::request_digest(Some("p"), &routed);
+    let saved = serde_json::to_string(&BoardReply::Task { task: task.clone() }).unwrap();
+    l.operation_receipt_put(&coordinator_scope, "old-move", &digest, &saved, NOW).unwrap();
+    assert!(matches!(grant("old-move", routed.clone()), Err(BoardError::NotAllowed(_))));
+    assert_eq!(snapshot(), before);
+    let reply = person(&rt, "move", routed.clone()).unwrap();
+    assert_eq!(person(&rt, "move", routed).unwrap(), reply);
+    assert_eq!(l.task(id).unwrap().unwrap().assignee, Some(w2.id));
+    let provenance = l.refusal_provenance_of_task(id).unwrap();
+    assert_eq!(provenance.len(), 1);
+    assert_eq!(provenance[0].by, cf_ledger::Party::Person);
+    let (key, task, at, actions) = blocked(&rt, w1.id);
+    assert_eq!((task, at), (None, None));
+    assert!(!actions.contains(&BlockAction::VerifyAccess), "mock has no isolated check");
+    assert!(!actions
+        .iter()
+        .any(|a| matches!(a, BlockAction::TryAgain | BlockAction::ScheduleRetry | BlockAction::Reassign)));
+    let verify = BoardCall::MemberVerifyAccess { name: "w1".into(), key };
+    let moved = snapshot();
+    assert!(matches!(grant("probe", verify.clone()), Err(BoardError::NotAllowed(_) | BoardError::Refused(_))));
+    assert!(l.operation_receipt_get(&recovery_scope, "probe").unwrap().is_none());
+    for (op, call) in [
+        ("unsupported", verify),
+        ("unbound", retry_call(l, w1.id)),
+        ("unbound-schedule", schedule(key, Some(NOW + 3000))),
+    ] {
+        assert!(matches!(person(&rt, op, call), Err(BoardError::Refused(_))));
+        assert!(l.operation_receipt_get(&owner_scope, op).unwrap().is_none());
+    }
+    assert_eq!(person(&rt, "all", BoardCall::ProjectRetryQuota).unwrap(), BoardReply::QuotaRetries { requested: 0 });
+    assert!(l.operation_receipt_get(&owner_scope, "all").unwrap().is_some());
+    assert_eq!(snapshot(), moved);
 }
 
 /// T-1977. T-1 moves to w4. Completing it frees w4, never the exhausted source.
@@ -467,97 +466,32 @@ async fn switch_invalidates_a_standing_deadline_without_recovering_the_member() 
     let clock = Arc::new(ManualClock::at(NOW));
     let rt = with_harnesses(tmp.path(), clock.clone());
     let p = project_with_chief(&rt, tmp.path(), "p");
-    let lead = member_on(&rt, &p, "lead", MemberRole::Lead, "mock", None);
+    let counsel = member_on(&rt, &p, "counsel", MemberRole::Counsel, "mock", None);
     let l = rt.board.ledger();
-    let key = PaneKey::own(lead.id);
+    let key = PaneKey::own(counsel.id);
     proven_stop(l, key);
     let original = block_on(l, key);
     let owner_scope = project_incarnation_receipt_scope(&p, "person");
-    let retry = blocked(&rt, lead.id).0;
-    assert!(person(&rt, "standing-probe", BoardCall::MemberVerifyAccess { name: "lead".into(), key: retry }).is_err());
+    let retry = blocked(&rt, counsel.id).0;
+    assert!(
+        person(&rt, "standing-probe", BoardCall::MemberVerifyAccess { name: "counsel".into(), key: retry }).is_err()
+    );
     assert!(l.operation_receipt_get(&owner_scope, "standing-probe").unwrap().is_none());
-    let schedule = BoardCall::MemberRetrySchedule { name: "lead".into(), key: retry, at_ms: Some(NOW + 500) };
+    let schedule = BoardCall::MemberRetrySchedule { name: "counsel".into(), key: retry, at_ms: Some(NOW + 500) };
     person(&rt, "schedule", schedule).unwrap();
-    let stale = retry_call(l, lead.id);
-    let request = switch("lead");
+    let stale = retry_call(l, counsel.id);
+    let request = switch("counsel");
     let done = person(&rt, "switch", request.clone()).unwrap();
     assert_eq!(person(&rt, "switch", request).unwrap(), done);
-    assert_eq!(l.member(lead.id).unwrap().unwrap().harness, "other");
+    assert_eq!(l.member(counsel.id).unwrap().unwrap().harness, "other");
     assert!(matches!(person(&rt, "stale", stale), Err(BoardError::Refused(_))));
     assert!(l.operation_receipt_get(&owner_scope, "stale").unwrap().is_none());
     clock.advance(500);
     rt.deliver();
-    let current = l.member_block(lead.id).unwrap().unwrap();
+    let current = l.member_block(counsel.id).unwrap().unwrap();
     assert_eq!(current.incident, original.incident);
     assert!(current.scheduled.is_none() && current.attempt.is_none());
     assert!(rt.slots().get(&key).is_none_or(|slot| slot.live.is_none()));
-}
-
-/// A retired Lead stays gone across resumes. The remaining Lead still launches on demand.
-#[tokio::test]
-async fn retired_backup_lead_cannot_receive_work_after_upgrade_and_reopen() {
-    let tmp = tempfile::tempdir().unwrap();
-    let db = tmp.path().join("board.sqlite3");
-    {
-        let sql = rusqlite::Connection::open(&db).unwrap();
-        sql.execute_batch(concat!(include_str!("../../../../cf-ledger/layouts/46.sql"), "PRAGMA user_version=46;"))
-            .unwrap();
-        sql.execute(
-            "INSERT INTO projects(id, slug, name, dir, created_at_ms) VALUES(1, 'p', 'Project', ?1, 1)",
-            [tmp.path().to_string_lossy().to_string()],
-        )
-        .unwrap();
-        sql.execute_batch(r#"INSERT INTO members(id, project_id, name, role, harness, args, pass, created_at_ms, stopped, roles, backup_of)
-            VALUES (1, 1, 'chief', 'chief', 'mock', '[]', 'p1', 1, 1, '["chief"]', NULL),
-                   (2, 1, 'lead', 'lead', 'mock', '[]', 'p2', 1, 0, '["lead"]', NULL),
-                   (3, 1, 'former', 'lead', 'mock', '[]', 'p3', 1, 0, '[]', 2);
-            INSERT INTO switches (member_id, harness, asked_at_ms, swap, skip_history)
-            VALUES (2, 'mock', 3000, 1, 0);"#).unwrap();
-    }
-    let starts = Arc::new(projects::Starts::interactive());
-    for first in [true, false] {
-        let rt = recovery::disk_runtime_with(tmp.path(), NOW, starts.clone());
-        let l = rt.board.ledger();
-        let member = l.member(3).unwrap().unwrap();
-        assert!(member.left);
-        assert!(l.member_by_name(1, "former").unwrap().is_none());
-        assert!(l.switches().unwrap().is_empty());
-        assert_eq!(l.unread_for_person(1).unwrap().len(), 1);
-        assert!(rt.slots().values().all(|s| s.live.is_none()));
-        person(&rt, if first { "resume" } else { "resume-again" }, BoardCall::ProjectResume).unwrap();
-        assert!(!rt.is_paused(1));
-        rt.deliver();
-        assert!(rt.slots().values().all(|s| s.live.is_none()));
-        assert!(starts.launch_dirs().is_empty());
-        if first {
-            continue;
-        }
-        let send = BoardCall::Say { to: "former".into(), body: "First delivery".into(), task_id: None };
-        let chief = l.chief(1).unwrap().unwrap();
-        l.member_set_stopped(chief.id, false).unwrap();
-        let pass = issue_grant(&rt, &chief, None, "chief");
-        assert!(matches!(rt.handle(Some(&pass), Some("p"), None, Some("retired"), send), Err(BoardError::NotFound(_))));
-        let send = BoardCall::Say { to: "lead".into(), body: "First delivery".into(), task_id: None };
-        let say = |call| rt.handle(Some(&pass), Some("p"), None, Some("hello"), call);
-        let reply = say(send.clone()).unwrap();
-        assert_eq!(say(send).unwrap(), reply);
-        rt.deliver();
-        assert_eq!(starts.launch_dirs().len(), 1);
-        let key = PaneKey::own(2);
-        let pass = rt.slots()[&key].live.as_ref().unwrap().grant.clone();
-        let grant = l.run_grant_lookup(&pass).unwrap().unwrap();
-        assert_eq!((grant.member_id, grant.task_id), (2, None));
-        let BoardReply::Inbox { messages, .. } =
-            rt.handle(Some(&pass), Some("p"), None, Some("read"), BoardCall::Inbox).unwrap()
-        else {
-            panic!()
-        };
-        assert_eq!(messages.len(), 1);
-        assert_eq!(messages[0].body, "First delivery");
-        assert!(l.unread_for_member(3).unwrap().is_empty());
-        rt.panes.kill_all();
-        assert_eq!(l.unread_for_person(1).unwrap().len(), 1);
-    }
 }
 
 #[cfg(unix)]
@@ -573,49 +507,6 @@ mod observed {
         person(&e.rt, "set", BoardCall::MemberRetrySchedule { name: "seat".into(), key, at_ms: Some(NOW + 500) })
             .unwrap();
         retry_call(l, e.seat)
-    }
-
-    #[tokio::test]
-    async fn unbound_lead_retry_accepts_only_the_current_key_and_respects_paused_features() {
-        for paused in [false, true] {
-            let clock = Arc::new(ManualClock::at(NOW));
-            let e = Ends::by_clock(MemberRole::Lead, clock.clone());
-            let rt = &e.rt;
-            let l = rt.board.ledger();
-            let original = routed_task_on(rt, &e.project, &e.member());
-            block_on(l, original);
-            proven_stop(l, e.key);
-            let stale = retry_call(l, e.seat);
-            l.task_set_state(original.task.unwrap(), TaskState::Cancelled, NOW).unwrap();
-            let feature = routed_task_on(rt, &e.project, &e.member()).task.unwrap();
-            let (key, target, _, actions) = blocked(rt, e.seat);
-            assert_eq!(target, None);
-            assert!(actions.contains(&BlockAction::TryAgain) && actions.contains(&BlockAction::ScheduleRetry));
-            assert!(matches!(person(rt, "old", stale), Err(BoardError::Refused(_))));
-            stage_handoff(l, feature, e.seat, e.owner);
-            assert!(person(rt, "moving", retry_call(l, e.seat)).is_err());
-            discard_handoff(l, feature);
-            let schedule = BoardCall::MemberRetrySchedule { name: "seat".into(), key, at_ms: Some(NOW + 100) };
-            person(rt, "schedule", schedule).unwrap();
-            clock.advance(100);
-            if paused {
-                pause_task(rt, &e.project, feature);
-                rt.run_due_retries();
-                assert!(e.launches().is_empty());
-                assert!(person(rt, "paused", retry_call(l, e.seat)).is_err());
-                e.queue(e.key, "Unrelated note");
-            }
-            rt.run_due_retries();
-            assert_eq!(e.launches().len(), 1);
-            let inbox = l.unread_for_member(e.seat).unwrap();
-            assert_eq!(inbox.len(), 1);
-            if paused {
-                assert_eq!(inbox[0].body, "Unrelated note");
-            } else {
-                assert_eq!(inbox[0].task_id, Some(feature));
-                assert_eq!(inbox[0].kind, cf_proto::MessageKind::Nudge);
-            }
-        }
     }
 
     #[tokio::test]

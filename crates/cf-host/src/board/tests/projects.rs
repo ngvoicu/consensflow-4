@@ -4,23 +4,23 @@
 use super::*;
 
 #[tokio::test]
-async fn member_start_refuses_chief_and_lead_while_project_is_paused() {
+async fn member_start_refuses_chief_and_guide_while_project_is_paused() {
     let tmp = tempfile::tempdir().unwrap();
     let rt = make_runtime(tmp.path(), Arc::new(ManualClock::at(10_000)));
     project_with_chief(&rt, tmp.path(), "p");
     rt.handle(None, Some("p"), None, None, BoardCall::ProjectClose).unwrap();
-    rt.handle(None, Some("p"), None, None, hired("lead1", MemberRole::Lead, "mock", &[])).unwrap();
-    let lead = rt.board.ledger().member_by_name(1, "lead1").unwrap().unwrap();
-    rt.board.ledger().member_set_stopped(lead.id, true).unwrap();
+    rt.handle(None, Some("p"), None, None, hired("guide1", MemberRole::Counsel, "mock", &[])).unwrap();
+    let guide = rt.board.ledger().member_by_name(1, "guide1").unwrap().unwrap();
+    rt.board.ledger().member_set_stopped(guide.id, true).unwrap();
 
-    for name in ["chief", "lead1"] {
+    for name in ["chief", "guide1"] {
         let err = rt
             .handle(None, Some("p"), None, None, BoardCall::MemberStart { name: name.into() })
             .expect_err("coordinators must not be individually startable while the project is paused");
         assert!(err.to_string().contains("paused"), "{name}: {err}");
     }
-    // Stopped flag on lead1 must remain untouched after refusal, and no panes spawned.
-    assert!(rt.board.ledger().member(lead.id).unwrap().unwrap().stopped);
+    // Stopped flag on guide1 must remain untouched after refusal, and no panes spawned.
+    assert!(rt.board.ledger().member(guide.id).unwrap().unwrap().stopped);
     assert!(rt.slots().values().all(|slot| slot.live.is_none()));
 }
 
@@ -49,7 +49,6 @@ async fn project_remove_clears_all_rows_and_launches_without_touching_project_di
             role: None,
             needs: None,
             after: None,
-            for_feature: None,
             checks: None,
             blind: false,
         },
@@ -90,7 +89,6 @@ async fn project_remove_clears_all_rows_and_launches_without_touching_project_di
             role: None,
             needs: None,
             after: Some("T-1".into()),
-            for_feature: None,
             checks: None,
             blind: false,
         },
@@ -301,14 +299,9 @@ struct Launched {
 #[derive(Default)]
 pub(super) struct Starts {
     launches: std::sync::Mutex<Vec<Launched>>,
-    wait_for_input: bool,
 }
 
 impl Starts {
-    pub(super) fn interactive() -> Self {
-        Self { wait_for_input: true, ..Default::default() }
-    }
-
     pub(super) fn launch_dirs(&self) -> Vec<PathBuf> {
         self.launches.lock().unwrap().iter().map(|start| start.launch_dir.clone()).collect()
     }
@@ -334,15 +327,7 @@ impl Harness for Starts {
             launch_dir: member.launch_dir.to_owned(),
             grant: grant.unwrap_or_default(),
         });
-        let mut spec = MockHarness("mock").launch(member);
-        if self.wait_for_input {
-            if cfg!(windows) {
-                spec.args = vec!["/D".into(), "/C".into(), "set /p read=".into()];
-            } else {
-                spec.program = "/bin/cat".to_owned();
-            }
-        }
-        spec
+        MockHarness("mock").launch(member)
     }
 }
 
@@ -378,7 +363,6 @@ async fn reassigning_a_lined_task_starts_it_once_when_its_needs_are_met() {
                     role: None,
                     needs,
                     after: None,
-                    for_feature: None,
                     checks: None,
                     blind: false,
                 },
@@ -451,7 +435,6 @@ async fn an_accept_retried_with_its_op_id_while_the_first_holds_the_turn_gets_th
         role: None,
         needs: None,
         after: None,
-        for_feature: None,
         checks: None,
         blind: false,
     };
@@ -724,7 +707,6 @@ async fn a_task_edit_retried_with_its_op_id_is_done_once_and_task_show_names_its
         role: None,
         needs,
         after: None,
-        for_feature: None,
         checks: None,
         blind: false,
     };
@@ -776,7 +758,7 @@ async fn a_task_edit_retried_with_its_op_id_is_done_once_and_task_show_names_its
 }
 
 /// The team each board in a shared folder is started with: the same names on every board.
-const TEAM: [&str; 5] = ["chief", "lead1", "w1", "w2", "counsel"];
+const TEAM: [&str; 5] = ["chief", "reviewer", "w1", "w2", "counsel"];
 
 /// Starts a board named `slug` in `dir` with [`TEAM`] on the mock harness, as New Project does.
 fn start_board(
@@ -787,7 +769,7 @@ fn start_board(
 ) -> cf_ledger::Project {
     let members = vec![
         spec("chief", MemberRole::Chief, "mock"),
-        spec("lead1", MemberRole::Lead, "mock"),
+        spec("reviewer", MemberRole::Reviewer, "mock"),
         spec("w1", MemberRole::Worker, "mock"),
         spec("w2", MemberRole::Worker, "mock"),
         spec("counsel", MemberRole::Counsel, "mock"),
@@ -821,7 +803,6 @@ fn project_task(title: &str, assignee: Option<&str>) -> BoardCall {
         role: assignee.is_none().then_some(MemberRole::Worker),
         needs: None,
         after: None,
-        for_feature: None,
         checks: None,
         blind: false,
     }
@@ -1303,7 +1284,7 @@ fn hired(name: &str, role: MemberRole, harness: &str, args: &[&str]) -> BoardCal
     BoardCall::MemberAdd {
         name: name.into(),
         role,
-        tier: (role == MemberRole::Worker).then_some(Tier::Standard),
+        tier: role.takes_tasks().then_some(Tier::Standard),
         harness: harness.into(),
         model: None,
         effort: None,
@@ -1340,7 +1321,7 @@ async fn the_latest_conversation_in_a_shared_folder_is_refused_and_one_named_by_
 
     // Alone in its folder, a board keeps them.
     let alpha = start_board(&rt, &dir, "alpha", None);
-    in_alpha(hired("lead2", MemberRole::Lead, "claude", &["--continue"])).unwrap();
+    in_alpha(hired("guide2", MemberRole::Counsel, "claude", &["--continue"])).unwrap();
 
     // A second board started in the folder with them is refused whole.
     let chief = cf_proto::board::MemberSpec { args: args_of(&["-c"]), ..spec("chief", MemberRole::Chief, "claude") };
@@ -1357,9 +1338,9 @@ async fn the_latest_conversation_in_a_shared_folder_is_refused_and_one_named_by_
 
     // Wherever they are set on either board: a hire, a change, a Switch that reads the
     // arguments kept under the harness it goes to.
-    refused(in_alpha(hired("lead9", MemberRole::Lead, "claude", &["-r"])), "beta", "--resume <id>");
+    refused(in_alpha(hired("guide9", MemberRole::Counsel, "claude", &["-r"])), "beta", "--resume <id>");
     refused(in_alpha(hired("w9", MemberRole::Worker, "codex", &["resume", "--last"])), "beta", "resume <id>");
-    assert!(ledger.member_by_name(alpha.id, "lead9").unwrap().is_none());
+    assert!(ledger.member_by_name(alpha.id, "guide9").unwrap().is_none());
     assert!(ledger.member_by_name(alpha.id, "w9").unwrap().is_none());
     let change = |args: &[&str]| BoardCall::MemberChange {
         name: "w1".into(),
@@ -1383,22 +1364,22 @@ async fn the_latest_conversation_in_a_shared_folder_is_refused_and_one_named_by_
         now: true,
         skip_history: false,
     };
-    refused(in_alpha(switch("lead2")), "beta", "--resume <id>");
+    refused(in_alpha(switch("guide2")), "beta", "--resume <id>");
     // Codex's `--continue` is none of its own; it goes along to Claude Code, which reads it so.
-    in_alpha(hired("lead5", MemberRole::Lead, "codex", &["--continue"])).unwrap();
-    refused(in_alpha(switch("lead5")), "beta", "--resume <id>");
-    assert_eq!(ledger.member_by_name(alpha.id, "lead5").unwrap().unwrap().harness, "codex");
-    let in_beta = rt.handle(None, Some("beta"), None, None, hired("lead2", MemberRole::Lead, "claude", &["-c"]));
+    in_alpha(hired("guide5", MemberRole::Counsel, "codex", &["--continue"])).unwrap();
+    refused(in_alpha(switch("guide5")), "beta", "--resume <id>");
+    assert_eq!(ledger.member_by_name(alpha.id, "guide5").unwrap().unwrap().harness, "codex");
+    let in_beta = rt.handle(None, Some("beta"), None, None, hired("guide2", MemberRole::Counsel, "claude", &["-c"]));
     refused(in_beta, "alpha", "--resume <id>");
-    assert!(ledger.member_by_name(beta.id, "lead2").unwrap().is_none());
+    assert!(ledger.member_by_name(beta.id, "guide2").unwrap().is_none());
 
     // One named by its id, one kept by none, and a harness's own setting that is no "continue".
-    in_alpha(hired("lead3", MemberRole::Lead, "claude", &["--resume", "4f1c2d3e"])).unwrap();
+    in_alpha(hired("worker3", MemberRole::Worker, "claude", &["--resume", "4f1c2d3e"])).unwrap();
     in_alpha(hired("w8", MemberRole::Worker, "codex", &["-c", "model=\"o3\"", "resume", "4f1c2d3e"])).unwrap();
     in_alpha(change(&["--session-id", "4f1c2d3e"])).unwrap();
     assert_eq!(ledger.member_by_name(alpha.id, "w1").unwrap().unwrap().args, ["--session-id", "4f1c2d3e"]);
     in_alpha(add_worker(&["resume", "4f1c2d3e"])).unwrap();
-    in_alpha(hired("lead4", MemberRole::Lead, "claude", &["--no-session-persistence"])).unwrap();
+    in_alpha(hired("designer", MemberRole::Designer, "claude", &["--no-session-persistence"])).unwrap();
 }
 
 /// `m-3505`: arguments set while a board was alone in its folder are kept, and its terminal
@@ -1412,26 +1393,29 @@ async fn a_terminal_set_to_take_up_the_latest_is_not_started_once_another_board_
     let dir = tmp.path().join("shared");
     std::fs::create_dir_all(&dir).unwrap();
     let alpha = start_board(&rt, &dir, "alpha", None);
-    for (name, args) in [("lead2", &["--continue"][..]), ("lead3", &["-c"]), ("lead4", &["--resume", "4f1c2d3e"])] {
-        rt.handle(None, Some("alpha"), None, None, hired(name, MemberRole::Lead, "claude", args)).unwrap();
+    rt.set_paused(alpha.id, true);
+    rt.handle(None, Some("alpha"), None, None, BoardCall::MemberRemove { name: "counsel".into() }).unwrap();
+    for (name, args) in [("guide2", &["--continue"][..]), ("guide3", &["-c"]), ("guide4", &["--resume", "4f1c2d3e"])] {
+        rt.handle(None, Some("alpha"), None, None, hired(name, MemberRole::Counsel, "claude", args)).unwrap();
     }
+    rt.set_paused(alpha.id, false);
     let started = |name: &str| {
-        let lead = ledger.member_by_name(alpha.id, name).unwrap().unwrap();
-        rt.start_pane(&lead, PaneKey::own(lead.id));
+        let guide = ledger.member_by_name(alpha.id, name).unwrap().unwrap();
+        rt.start_pane(&guide, PaneKey::own(guide.id));
         let slots = rt.slots();
-        let slot = slots.get(&PaneKey::own(lead.id)).unwrap();
+        let slot = slots.get(&PaneKey::own(guide.id)).unwrap();
         (slot.live.is_some(), slot.start_error.clone())
     };
 
     // Alone in its folder: it starts.
-    assert_eq!(started("lead2"), (true, None));
+    assert_eq!(started("guide2"), (true, None));
 
     start_board(&rt, &dir, "beta", None);
-    let (live, why) = started("lead3");
+    let (live, why) = started("guide3");
     assert!(!live, "{why:?}");
     let why = why.unwrap();
     assert!(why.contains("another board works in that folder too (beta)") && why.contains("--resume <id>"), "{why}");
-    assert_eq!(started("lead4"), (true, None));
+    assert_eq!(started("guide4"), (true, None));
 }
 
 /// Pausing or archiving supplies one status without a duplicate terminal reason.
@@ -1556,7 +1540,8 @@ async fn only_the_person_archives_or_restores_and_no_member_of_an_archived_proje
     let tmp = tempfile::tempdir().unwrap();
     let rt = make_runtime(tmp.path(), Arc::new(ManualClock::at(NOW)));
     let p = project_with_chief(&rt, tmp.path(), "p");
-    for (name, role) in [("lead1", MemberRole::Lead), ("counsel", MemberRole::Counsel), ("w1", MemberRole::Worker)] {
+    for (name, role) in [("guide1", MemberRole::Counsel), ("counsel", MemberRole::Counsel), ("w1", MemberRole::Worker)]
+    {
         member_on(&rt, &p, name, role, "mock", None);
     }
     rt.handle(None, Some("p"), None, None, project_task("In hand", Some("w1"))).unwrap();
@@ -1570,7 +1555,7 @@ async fn only_the_person_archives_or_restores_and_no_member_of_an_archived_proje
     rt.slots().clear();
     rt.handle(None, Some("p"), None, None, BoardCall::ProjectClose).unwrap();
     rt.handle(None, Some("p"), None, None, BoardCall::ProjectArchive).unwrap();
-    for name in ["chief", "lead1", "counsel", "w1"] {
+    for name in ["chief", "guide1", "counsel", "w1"] {
         let start = rt.handle(None, Some("p"), None, None, BoardCall::MemberStart { name: name.into() });
         let why = start.unwrap_err().to_string();
         assert!(

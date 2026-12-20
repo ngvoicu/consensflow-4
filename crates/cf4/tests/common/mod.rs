@@ -550,8 +550,7 @@ pub fn record_beside(launch_dir: &Path) -> PathBuf {
     launch_dir.with_file_name(format!("{}.record.txt", launch_dir.file_name().unwrap().to_string_lossy()))
 }
 
-/// The stand-in as another harness, by another name: "other", what a Switch moves a Chief or a
-/// lead to; "codex" and "agy", where the image designer runs.
+/// The stand-in under another harness name, for switching and multi-harness tests.
 pub struct Other(pub &'static str, pub Scripted);
 
 impl Harness for Other {
@@ -665,7 +664,7 @@ pub fn run_host_as_a_process_of_its_own() {
         ),
         None => (Arc::new(Scripted::from_words(&words)), scene_env(&root)),
     };
-    // The stand-in comes with its second, another harness to switch a Chief or a lead to.
+    // The stand-in comes with another harness for switching standing seats.
     let harnesses: Vec<Arc<dyn Harness>> = match words.strip_prefix("real ") {
         Some(_) => vec![
             harness,
@@ -1337,17 +1336,17 @@ pub fn asked_of(scene: &Scene, project: Option<String>, call: cf_proto::BoardCal
     })
 }
 
-/// A lead on the stand-in at m-1 and low effort, with its steps.
-pub fn a_lead_with_steps(scene: &Scene, steps: &[&str]) -> String {
-    let file = scene.root.join("lead1.steps");
+/// Counsel on the stand-in at m-1 and low effort, with its steps.
+pub fn counsel_with_steps(scene: &Scene, steps: &[&str]) -> String {
+    let file = scene.root.join("counsel1.steps");
     std::fs::write(&file, steps.join("\n") + "\n").unwrap();
     let file = file.to_string_lossy().into_owned();
     scene.cf4(&[
         "team",
         "add",
-        "lead1",
+        "counsel1",
         "--role",
-        "lead",
+        "counsel",
         "--harness",
         "scripted",
         "--model",

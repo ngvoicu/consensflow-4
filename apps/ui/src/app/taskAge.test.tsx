@@ -55,7 +55,7 @@ const member = (name: string, over: Partial<MemberView> = {}): MemberView => ({
 });
 /** A task of @w1's that came to its state `agoMs` before the test's clock starts. */
 const task = (id: string, state: TaskState, agoMs: number, over: Partial<TaskView> = {}): TaskView => ({
-  id, title: `Title of ${id}`, brief: "", state, assignee: "w1", result: null, checked: null, changedAtMs: NOW - agoMs, routed: null, ...over,
+  id, title: `Title of ${id}`, brief: "", state, assignee: "w1", result: null, changedAtMs: NOW - agoMs, routed: null, ...over,
 });
 const board = (tasks: TaskView[], members: MemberView[] = [member("w1")]): BoardView => ({
   project: { slug: "p", name: "p", dir: "/p", description: null, paused: false },
@@ -117,7 +117,7 @@ afterEach(() => {
 });
 
 describe("how long a task has been in its state, on its card", () => {
-  it("tells it on each unfinished task's card, under its number, and on no finished, checked or cancelled one", () => {
+  it("tells it on each unfinished task's card, under its number, and on no finished or cancelled one", () => {
     draw(board([
       task("T-1", "backlog", 20 * SEC),
       task("T-2", "lined", 14 * MIN),
@@ -125,22 +125,21 @@ describe("how long a task has been in its state, on its card", () => {
       task("T-4", "working", HOUR + 5 * MIN),
       task("T-5", "waiting", DAY - 1),
       task("T-6", "done", DAY, { result: "Done well" }),
-      task("T-7", "reopened", 2 * DAY + 3 * HOUR),
+      task("T-7", "working", 2 * DAY + 3 * HOUR),
       task("T-8", "finished", HOUR),
-      task("T-9", "checked", HOUR, { checked: { by: "you", what: "read it" } }),
       task("T-10", "cancelled", HOUR),
       // A task whose time the host has not set tells none.
       task("T-11", "working", 0, { changedAtMs: 0 }),
     ]));
     expect(ages()).toEqual({
       "T-1": "<1m", "T-2": "14m", "T-3": "1h", "T-4": "1h 5m", "T-5": "23h 59m", "T-6": "1d", "T-7": "2d 3h",
-      "T-8": null, "T-9": null, "T-10": null, "T-11": null,
+      "T-8": null, "T-10": null, "T-11": null,
     });
     // The age stands beside the number in the card's head; its tip names the state and when it began.
     const head = cardOf("T-4").querySelector(".card-head")!;
     expect([...head.children].map((one) => [one.className, one.textContent])).toEqual([["card-number", "T-4"], ["card-age", "1h 5m"]]);
     expect(head.querySelector(".card-age")?.getAttribute("title")).toBe("Working since 13:55");
-    expect(cardOf("T-7").querySelector(".card-age")?.getAttribute("title")).toBe("Reopened since Mon 12:00");
+    expect(cardOf("T-7").querySelector(".card-age")?.getAttribute("title")).toBe("Working since Mon 12:00");
     expect([...cardOf("T-8").querySelector(".card-head")!.children].map((one) => one.className)).toEqual(["card-number"]);
   });
 

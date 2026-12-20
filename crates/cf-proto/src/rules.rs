@@ -206,7 +206,7 @@ mod tests {
         assert_eq!(rules.for_role(MemberRole::Counsel), ("Answer in English.", ""));
         assert!(!rules.is_empty());
 
-        assert_eq!(GlobalRules::default().for_role(MemberRole::Lead), ("", ""));
+        assert_eq!(GlobalRules::default().for_role(MemberRole::Architect), ("", ""));
         assert!(GlobalRules::default().is_empty());
         let blank =
             GlobalRules { all: String::new(), roles: vec![RoleRules { role: MemberRole::Chief, text: String::new() }] };
@@ -227,7 +227,7 @@ mod tests {
                 RoleRules { role: MemberRole::Designer, text: "draw".to_owned() },
                 RoleRules { role: MemberRole::Worker, text: String::new() },
                 RoleRules { role: MemberRole::Counsel, text: "first".to_owned() },
-                RoleRules { role: MemberRole::Chief, text: "lead the way".to_owned() },
+                RoleRules { role: MemberRole::Chief, text: "coordinate".to_owned() },
                 RoleRules { role: MemberRole::Counsel, text: "second".to_owned() },
             ],
         };
@@ -237,7 +237,7 @@ mod tests {
             GlobalRules {
                 all: "shared".to_owned(),
                 roles: vec![
-                    RoleRules { role: MemberRole::Chief, text: "lead the way".to_owned() },
+                    RoleRules { role: MemberRole::Chief, text: "coordinate".to_owned() },
                     RoleRules { role: MemberRole::Counsel, text: "second".to_owned() },
                     RoleRules { role: MemberRole::Designer, text: "draw".to_owned() },
                 ],

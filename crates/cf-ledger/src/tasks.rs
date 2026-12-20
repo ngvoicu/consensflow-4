@@ -87,10 +87,8 @@ impl Ledger {
             said: None,
             given_by: None,
             changed_at_ms: now_ms,
-            check: None,
             first_given_to: None,
             route: None,
-            parent_feature_id: None,
             lined_seq: None,
             continue_from_task_id: None,
             outcome: None,
@@ -125,7 +123,7 @@ impl Ledger {
             &format!(
                 "SELECT {TASK_COLS} FROM tasks
                  WHERE project_id = ?1 AND continue_from_task_id = ?2
-                   AND state NOT IN ('finished', 'checked', 'cancelled')
+                   AND state NOT IN ('finished', 'cancelled')
                  ORDER BY id"
             ),
             params![project_id, prev_task_id],
@@ -141,14 +139,12 @@ impl Ledger {
         self.many(&format!("SELECT {TASK_COLS} FROM tasks WHERE project_id = ?1 ORDER BY id"), [project_id], task_row)
     }
 
-    /// The oldest task a member holds in hand, if it holds one: a worker's that is not
-    /// accepted, a lead's feature that is not finished. A lead's features sent back to it are
-    /// not in its hand ([`Ledger::reopened_of`]).
+    /// The oldest task a member holds in hand.
     pub fn open_task_of(&self, member_id: i64) -> Result<Option<Task>, LedgerError> {
         self.one(
             &format!(
                 "SELECT {TASK_COLS} FROM tasks
-                 WHERE assignee = ?1 AND state NOT IN ('backlog', 'lined', 'finished', 'checked', 'reopened', 'cancelled')
+                 WHERE assignee = ?1 AND state NOT IN ('backlog', 'lined', 'finished', 'cancelled')
                  ORDER BY id LIMIT 1"
             ),
             [member_id],
@@ -157,12 +153,12 @@ impl Ledger {
     }
 
     /// Every task a member holds in hand, oldest first: a member that takes tasks holds as
-    /// many as it is given, each in a terminal of its own; a lead one feature at a time.
+    /// many as it is given, each in a terminal of its own.
     pub fn open_tasks_of(&self, member_id: i64) -> Result<Vec<Task>, LedgerError> {
         self.many(
             &format!(
                 "SELECT {TASK_COLS} FROM tasks
-                 WHERE assignee = ?1 AND state NOT IN ('backlog', 'lined', 'finished', 'checked', 'reopened', 'cancelled')
+                 WHERE assignee = ?1 AND state NOT IN ('backlog', 'lined', 'finished', 'cancelled')
                  ORDER BY id"
             ),
             [member_id],
@@ -175,7 +171,7 @@ impl Ledger {
     pub fn open_task_ids_of(&self, member_id: i64) -> Result<Vec<i64>, LedgerError> {
         self.many(
             "SELECT id FROM tasks
-             WHERE assignee = ?1 AND state NOT IN ('backlog', 'lined', 'finished', 'checked', 'reopened', 'cancelled')
+             WHERE assignee = ?1 AND state NOT IN ('backlog', 'lined', 'finished', 'cancelled')
              ORDER BY id",
             [member_id],
             |row| row.get(0).map(Ok),
@@ -193,8 +189,7 @@ impl Ledger {
         )
     }
 
-    /// Puts a task at the head of its FIFO line (before every currently queued task), used when
-    /// a removed Lead's unfinished feature returns to the shared Lead line.
+    /// Return unread work to the head of the line, ahead of queued tasks.
     pub fn task_line_up_head(&self, id: i64, now_ms: u64) -> Result<(), LedgerError> {
         self.exec(
             "UPDATE tasks SET state = 'lined', updated_at_ms = ?2,
@@ -240,14 +235,14 @@ impl Ledger {
         )
     }
 
-    /// Writes down the role (and optional tier) a task is given by.
+    /// Writes down the role and tier a task is given by.
     pub fn task_set_route(&self, id: i64, route: Option<Route>) -> Result<(), LedgerError> {
         self.exec(
             "UPDATE tasks SET route_role = ?2, route_tier = ?3, route_asked = ?4 WHERE id = ?1",
             params![
                 id,
                 route.map(|route| role_text(route.role)),
-                route.and_then(|route| route.tier).map(Tier::word),
+                route.map(|route| route.tier.word()),
                 route.and_then(|route| route.asked).map(Tier::word)
             ],
         )
@@ -262,38 +257,16 @@ impl Ledger {
             .query_row([member_id], |row| row.get(0))?)
     }
 
-    /// A lead's features that were sent back to it after they were finished, oldest first.
-    pub fn reopened_of(&self, member_id: i64) -> Result<Vec<Task>, LedgerError> {
-        self.many(
-            &format!("SELECT {TASK_COLS} FROM tasks WHERE assignee = ?1 AND state = 'reopened' ORDER BY id"),
-            [member_id],
-            task_row,
-        )
-    }
-
     /// The tasks a member gave that are open: given out, and not accepted.
     pub fn open_tasks_given_by(&self, member_id: i64) -> Result<Vec<Task>, LedgerError> {
         self.many(
             &format!(
                 "SELECT {TASK_COLS} FROM tasks
                  WHERE given_by = ?1 AND assignee IS NOT NULL AND assignee != ?1
-                   AND state NOT IN ('backlog', 'finished', 'checked', 'cancelled') ORDER BY id"
+                   AND state NOT IN ('backlog', 'finished', 'cancelled') ORDER BY id"
             ),
             [member_id],
             task_row,
-        )
-    }
-
-    /// Writes down what was verified of a lead's feature, and by whom; `None` takes it away.
-    pub fn task_set_check(&self, id: i64, check: Option<(&str, Party)>, now_ms: u64) -> Result<(), LedgerError> {
-        let (what, by) = match check {
-            Some((what, Party::Member(member))) => (Some(what), member),
-            Some((what, _)) => (Some(what), THE_PERSON),
-            None => (None, THE_PERSON),
-        };
-        self.exec(
-            "UPDATE tasks SET checked = ?2, checked_by = ?3, updated_at_ms = ?4 WHERE id = ?1",
-            params![id, what, by, ms(now_ms)],
         )
     }
 
@@ -354,20 +327,6 @@ impl Ledger {
         self.exec("UPDATE tasks SET nudged = ?2 WHERE id = ?1", params![id, i64::from(nudged)])
     }
 
-    pub fn task_set_parent_feature(&self, task_id: i64, parent_feature_id: Option<i64>) -> Result<(), LedgerError> {
-        self.exec("UPDATE tasks SET parent_feature_id = ?2 WHERE id = ?1", params![task_id, parent_feature_id])
-    }
-
-    /// A lead's feature's tasks: those written while it was the feature in hand (`parent_feature_id`,
-    /// `ARCH-21`), whatever their state, oldest first.
-    pub fn tasks_of_feature(&self, project_id: i64, feature_id: i64) -> Result<Vec<Task>, LedgerError> {
-        self.many(
-            &format!("SELECT {TASK_COLS} FROM tasks WHERE project_id = ?1 AND parent_feature_id = ?2 ORDER BY id"),
-            params![project_id, feature_id],
-            task_row,
-        )
-    }
-
     pub fn task_dependencies_add(&self, task_id: i64, needs: &[i64]) -> Result<(), LedgerError> {
         self.atomic(|| {
             let conn = self.conn();
@@ -426,7 +385,7 @@ impl Ledger {
              FROM task_dependencies AS d
              JOIN tasks AS t ON t.id = d.needs_task_id
              WHERE d.task_id = ?1
-               AND (t.state NOT IN ('finished', 'checked') OR COALESCE(t.outcome, 'success') != 'success')
+               AND (t.state != 'finished' OR COALESCE(t.outcome, 'success') != 'success')
              ORDER BY d.needs_task_id",
             [task_id],
             |row| row.get(0).map(Ok),
@@ -550,8 +509,7 @@ impl Ledger {
     }
 
     /// Compare and replace under one transaction. Duplicate op ids fail even when the target
-    /// matches. A join borrows the original protection. Someone asks for every move: the board
-    /// stages none of its own ([`Party::Board`] is refused).
+    /// matches. A join borrows the original protection. Only [`Party::Person`] may request a move.
     pub fn pending_handoff_stage(
         &self,
         request: HandoffRequest<'_>,
@@ -562,7 +520,7 @@ impl Ledger {
         self.atomic(|| {
             let task = request.task_id;
             let from = request.from_member;
-            if request.asked_by == Party::Board {
+            if request.asked_by != Party::Person {
                 return Err(LedgerError::StaleHandoff);
             }
             let old = self.pending_handoff_get(task)?;
@@ -778,8 +736,6 @@ impl Ledger {
             "UPDATE messages SET withheld = ?2 WHERE task_id = ?1 AND kind = 'question' AND withheld = 0",
         )?
         .execute(params![task_id, CLOSED_WITH_ITS_TASK])?;
-        conn.prepare_cached("UPDATE tasks SET parent_feature_id = NULL WHERE parent_feature_id = ?1")?
-            .execute([task_id])?;
         conn.prepare_cached("UPDATE tasks SET continue_from_task_id = NULL WHERE continue_from_task_id = ?1")?
             .execute([task_id])?;
         conn.prepare_cached("UPDATE messages SET archived_task_id = task_id, task_id = NULL WHERE task_id = ?1")?

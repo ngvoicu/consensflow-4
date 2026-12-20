@@ -1,7 +1,7 @@
 use std::path::Path;
 use std::sync::Arc;
 
-use cf_ledger::{Check, Ledger, Member, Message, NewMember, Party, Project, Route, Task};
+use cf_ledger::{Ledger, Member, Message, NewMember, Party, Project, Route, Task};
 use cf_proto::board::{message_label, task_label, MemberSpec, BOARD, PERSON};
 use cf_proto::{MemberRole, MessageKind, TaskState, Tier};
 
@@ -15,7 +15,6 @@ mod architect_advisor_merge;
 mod blocks;
 mod delivery;
 mod inspection;
-mod leads;
 mod memory;
 mod messages;
 mod projects;
@@ -69,95 +68,52 @@ fn demo() -> Demo {
 
 /// A task the Chief wrote and gave to the worker.
 fn given(demo: &Demo) -> Task {
-    let task = demo.board.task_new(&demo.chief, &demo.project, "Say hi", "Write hi into hello.txt.").unwrap();
-    let (task, member) = demo.board.may_assign(&demo.chief, &demo.project, task.id, "w1").unwrap();
-    demo.board.assigned(&demo.chief, &task, &member).unwrap()
+    demo.board
+        .task_new_routed(
+            &demo.chief,
+            &demo.project,
+            "Say hi",
+            "Write hi into hello.txt.",
+            MemberRole::Worker,
+            Tier::Standard,
+        )
+        .unwrap()
 }
 
-/// A project with a Chief, a lead and two workers.
-struct Leads {
+struct Team {
     board: Board,
     project: Project,
     chief: Caller,
-    lead: Caller,
     w1: Caller,
     w2: Caller,
 }
 
-fn leads() -> Leads {
+fn team() -> Team {
     let board = Board::new(Ledger::in_memory().unwrap(), Arc::new(ManualClock::at(1_000)));
     let you = Caller::Person;
     let project = started(&board, "/work/demo", None, "pass-chief");
-    // Two workers, each in a slot of its own: a role and tier holds one member.
-    for (name, role, tier) in [
-        ("lead1", MemberRole::Lead, None),
-        ("w1", MemberRole::Worker, Some(Tier::Standard)),
-        ("w2", MemberRole::Worker, Some(Tier::Complex)),
-    ] {
+    for (name, role, tier) in
+        [("w1", MemberRole::Worker, Some(Tier::Standard)), ("w2", MemberRole::Worker, Some(Tier::Complex))]
+    {
         board.member_add_tiered(&you, &project, name, role, tier, "pi", None, &[], &format!("pass-{name}")).unwrap();
     }
     let caller = |name: &str| board.caller(Some(&format!("pass-{name}"))).unwrap();
-    Leads { chief: caller("chief"), lead: caller("lead1"), w1: caller("w1"), w2: caller("w2"), board, project }
+    Team { chief: caller("chief"), w1: caller("w1"), w2: caller("w2"), board, project }
 }
 
-/// Helper replacing removed `feature_open`: assigns a feature to `lead` and reads its brief
-/// so the feature is `Working` and `lead`'s inbox stays empty (matching prior test setup).
-fn give_feature(board: &Board, giver: &Caller, project: &Project, lead: &Caller, title: &str, brief: &str) -> Task {
-    let task = board.task_new_given(giver, project, title, brief, &member_of(lead).name).unwrap();
-    board.inbox(lead, project).unwrap();
-    board.reread(task.id).unwrap()
-}
-
-impl Leads {
-    /// Gives a feature to the lead, which gives its one task to `worker`, which does it and reports;
-    /// the lead reads the report and accepts it. The feature is still the lead's, at work.
-    fn feature_built_by(&self, title: &str, worker: &Caller) -> Task {
-        let feature = give_feature(&self.board, &self.chief, &self.project, &self.lead, title, "As briefed.");
-        let task = self
-            .board
-            .task_new_given(
-                &self.lead,
-                &self.project,
-                &format!("{title}: the file"),
-                "Write it.",
-                &member_of(worker).name,
-            )
-            .unwrap();
-        assert_eq!(self.board.inbox(worker, &self.project).unwrap().len(), 1);
-        self.board.task_finish(worker, None, "written").unwrap();
-        let read = self.board.inbox(&self.lead, &self.project).unwrap();
-        assert_eq!(read.len(), 1);
-        assert_eq!(read[0].task_id, Some(task.id), "a worker's result goes to the lead that gave it");
-        let task = self.board.may_accept(&self.lead, &self.project, task.id).unwrap();
-        self.board.accepted(task.id).unwrap();
-        self.board.reread(feature.id).unwrap()
-    }
-
+impl Team {
     fn unread_for(&self, caller: &Caller) -> Vec<Message> {
         self.board.ledger().unread_for_member(member_of(caller).id).unwrap()
     }
-
-    fn results_about(&self, to: &Caller, task: &Task) -> usize {
-        self.board
-            .ledger()
-            .messages_of(self.project.id)
-            .unwrap()
-            .iter()
-            .filter(|m| {
-                m.to == Party::Member(member_of(to).id) && m.kind == MessageKind::Result && m.task_id == Some(task.id)
-            })
-            .count()
-    }
 }
 
-/// A project with a Chief, two leads and three workers, each lead with a feature open.
-fn two_leads_three_workers() -> (Board, Project, [Caller; 5]) {
+/// Chief, Counsel, and three workers.
+fn three_workers() -> (Board, Project, [Caller; 5]) {
     let board = Board::new(Ledger::in_memory().unwrap(), Arc::new(ManualClock::at(1_000)));
     let you = Caller::Person;
     let project = started(&board, "/work/q", None, "p-chief");
     for (name, role, tier) in [
-        ("lead1", MemberRole::Lead, None),
-        ("lead2", MemberRole::Lead, None),
+        ("advice", MemberRole::Counsel, None),
         ("w1", MemberRole::Worker, Some(Tier::Standard)),
         ("w2", MemberRole::Worker, Some(Tier::Complex)),
         ("w3", MemberRole::Worker, Some(Tier::Light)),
@@ -165,14 +121,11 @@ fn two_leads_three_workers() -> (Board, Project, [Caller; 5]) {
         board.member_add_tiered(&you, &project, name, role, tier, "pi", None, &[], &format!("p-{name}")).unwrap();
     }
     let who = |name: &str| board.caller(Some(&format!("p-{name}"))).unwrap();
-    let chief = who("chief");
-    let callers = [who("lead1"), who("lead2"), who("w1"), who("w2"), who("w3")];
-    give_feature(&board, &chief, &project, &callers[0], "One", "");
-    give_feature(&board, &chief, &project, &callers[1], "Two", "");
+    let callers = [who("chief"), who("advice"), who("w1"), who("w2"), who("w3")];
     (board, project, callers)
 }
 
-/// Switches a Chief or a lead to what it runs on already, and reads the hand-over it is brought.
+/// Switches a Chief or Counsel to what it runs on already, and reads the hand-over it is brought.
 /// `cut`: the turn it was in was cut, as it read that message.
 fn handover_after_a_switch(board: &Board, who: &Caller, cut: Option<i64>) -> String {
     let id = member_of(who).id;
@@ -204,21 +157,18 @@ fn listed(question: &Message) -> String {
     format!("(question {}, to answer)", message_label(question.id))
 }
 
-/// A project with a Chief, a lead, and members of roles and tiers, each `(name, role, tier, harness)`.
+/// A project with a Chief and members of roles and tiers, each `(name, role, tier, harness)`.
 fn tiered(staff: &[(&str, MemberRole, Tier, &str)]) -> (Board, Project, Caller) {
     let board = Board::new(Ledger::in_memory().unwrap(), Arc::new(ManualClock::at(1_000)));
     let you = Caller::Person;
     let project = started(&board, "/work/tiers", None, "p-chief");
-    board.member_add(&you, &project, "lead1", MemberRole::Lead, "pi", None, &[], "p-lead1").unwrap();
     for (name, role, tier, harness) in staff {
         board
             .member_add_tiered(&you, &project, name, *role, Some(*tier), harness, None, &[], &format!("p-{name}"))
             .unwrap();
     }
     let chief = board.caller(Some("p-chief")).unwrap();
-    let lead = board.caller(Some("p-lead1")).unwrap();
-    give_feature(&board, &chief, &project, &lead, "The feature", "");
-    (board, project, lead)
+    (board, project, chief)
 }
 
 fn holder(board: &Board, task: &Task) -> Option<String> {

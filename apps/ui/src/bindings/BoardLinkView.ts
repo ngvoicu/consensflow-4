@@ -8,7 +8,7 @@ import type { BoardLinkState } from "./BoardLinkState";
  */
 export type BoardLinkView = { 
 /**
- * The task whose terminal it is (`T-<n>`); none for the Chief's or a lead's own.
+ * The task whose terminal it is (`T-<n>`); none for a standing member's own.
  */
 task: string | null, state: BoardLinkState, 
 /**

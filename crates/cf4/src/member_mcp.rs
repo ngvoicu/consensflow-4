@@ -983,10 +983,18 @@ mod tests {
     fn a_member_line_binds_and_readies_before_any_call_goes() {
         let host = FakeHost::new(vec![healthy(7)]);
         // A machine named for the person changes nothing here.
-        let env = launch(&host, &[("CF4_MACHINE", Some("far".into())), ("CF4_ROLE", Some("lead".into()))]);
+        let env = launch(&host, &[("CF4_MACHINE", Some("far".into())), ("CF4_ROLE", Some("chief".into()))]);
         let (code, answers, err) = member_mcp(
             &env,
-            &[inbox(1), initialize(2), inbox(3), initialized(), list(4), inbox(5), tool(6, "task_show", json!({}))],
+            &[
+                inbox(1),
+                initialize(2),
+                inbox(3),
+                initialized(),
+                list(4),
+                inbox(5),
+                tool(6, "task_show", json!({"task_id":"T-1"})),
+            ],
         );
         assert_eq!((code, err.as_str()), (0, ""));
         for id in [1, 3] {
@@ -999,8 +1007,8 @@ mod tests {
         let heard = host.heard();
         let (hellos, asked) = after_hello(&heard);
         assert_eq!(hellos, 1);
-        let lead = Some(MemberRole::Lead);
-        assert_eq!(&asked[..2], &[(0, bind(Some(PASS), lead, None)), (0, HostRequest::MemberMcpReady)]);
+        let chief = Some(MemberRole::Chief);
+        assert_eq!(&asked[..2], &[(0, bind(Some(PASS), chief, None)), (0, HostRequest::MemberMcpReady)]);
         let calls: Vec<_> = asked[2..]
             .iter()
             .map(|(conn, req)| match req {
@@ -1011,7 +1019,10 @@ mod tests {
                 other => panic!("{other:?}"),
             })
             .collect();
-        assert_eq!(calls, vec![(0, BoardCall::Inbox, true), (0, BoardCall::TaskShow { task_id: None }, false)]);
+        assert_eq!(
+            calls,
+            vec![(0, BoardCall::Inbox, true), (0, BoardCall::TaskShow { task_id: Some("T-1".into()) }, false)]
+        );
     }
 
     /// A terminal launched as `advisor` before that role became part of the Architect / Advisor

@@ -783,10 +783,6 @@ export function App({
     () => board?.members.filter((m) => m.role === "counsel") ?? [],
     [board],
   );
-  const standingLeads = useMemo(
-    () => board?.members.filter((m) => m.role === "lead") ?? [],
-    [board],
-  );
   const shown = (project && shownIn[project]) || [];
   const shownWorkers = useMemo<MemberView[]>(
     () =>
@@ -797,11 +793,7 @@ export function App({
         : [],
     [board, shown],
   );
-  const hasShownLeads = useMemo(
-    () => standingLeads.some((lead) => shown.includes(lead.name)),
-    [standingLeads, shown],
-  );
-  const hasShownTerminals = hasShownLeads || shownWorkers.length > 0;
+  const hasShownTerminals = shownWorkers.length > 0;
 
   const { main, folds, present, resolved, gridTemplateColumns, resizing, setFocusedColumn, foldPanel, toggleWorkspaceColumn, unfoldColumn, dividerHandlers } =
     useWorkspaceLayout({ hasBoard: board !== null, hasCounsel: counsels.length > 0, hasShownTerminals });
@@ -900,12 +892,6 @@ export function App({
       setLit(member);
     } else if (role === "counsel") {
       unfoldColumn("counsel");
-      setLit(member);
-    } else if (role === "lead") {
-      if (!shown.includes(member)) {
-        setShownIn((was) => ({ ...was, [board.project.slug]: [...(was[board.project.slug] ?? []), member] }));
-      }
-      unfoldColumn("terminals");
       setLit(member);
     } else if (role !== undefined && takesTasks(role)) {
       if (!shown.includes(member)) {
@@ -1335,7 +1321,6 @@ export function App({
             key={`${sessionScope}:${board.project.slug}:terminals`}
             bridge={link}
             board={board}
-            leads={standingLeads}
             shown={shown}
             workers={shownWorkers}
             open={hasShownTerminals}

@@ -1,7 +1,7 @@
 // Board lanes and groups: permanent top Chief lane (unassigned/backlog tasks), followed by
-// collapsible role groups (Leads first, then active taking roles), each with the lines that
-// several of its members share. Counsel lives strictly in the left-hand CounselColumn and is
-// omitted from the 6-column task table (`CCB-22`).
+// collapsible role groups (active taking roles), each with the lines that several of its members
+// share. Counsel lives strictly in the left-hand CounselColumn and is omitted from the 6-column
+// task table (`CCB-22`).
 
 import type { BoardView } from "../bindings/BoardView";
 import type { MemberView } from "../bindings/MemberView";
@@ -10,7 +10,6 @@ import type { TaskState } from "../bindings/TaskState";
 import type { TaskView } from "../bindings/TaskView";
 import type { Tier } from "../bindings/Tier";
 import { roleGroupName, type SlotRole, SLOT_ROLES, slotRoleOf, TIERS } from "./projectForms";
-import { hasTier } from "./roles";
 import { asTerminal, columnOf, gaveUpWhy, heldBesideLink, inHand, linkNeedsAttention, taskTerminals } from "./words";
 
 /** A row's tasks keyed by Kanban column state. */
@@ -38,7 +37,7 @@ export type GroupRole = SlotRole;
  */
 export interface SharedQueue {
   role: GroupRole;
-  tier: Tier | null;
+  tier: Tier;
   /** The members that share it, in the board's order. */
   holders: string[];
   cells: Cells;
@@ -50,7 +49,7 @@ export interface Lanes {
   queues: SharedQueue[];
 }
 
-/** One collapsible role section on the board (Leads first, then active taking roles). */
+/** One collapsible role section on the board (active taking roles). */
 export interface LaneGroup {
   role: GroupRole;
   label: string;
@@ -61,13 +60,13 @@ export interface LaneGroup {
 
 const GROUP_ORDER: readonly GroupRole[] = SLOT_ROLES.map((one) => one.role);
 
-/** Display heading for a board role band: "Leads", "Workers", "Frontend designers", "Architects / Advisors". */
+/** Display heading for a board role band: "Workers", "Frontend designers", "Architects / Advisors", "Image designers". */
 export const groupLabel = (role: GroupRole): string => roleGroupName(role);
 
-/** A shared line's name: "Leads queue", "Complex workers queue", "Standard architects / advisors queue". */
+/** A shared line's name: "Complex workers queue", "Standard architects / advisors queue", "Standard image designers queue". */
 export function queueLabel({ role, tier }: SharedQueue): string {
   const members = groupLabel(role);
-  return tier === null ? `${members} queue` : `${tier[0]?.toUpperCase() ?? ""}${tier.slice(1)} ${members.toLowerCase()} queue`;
+  return `${tier[0]?.toUpperCase() ?? ""}${tier.slice(1)} ${members.toLowerCase()} queue`;
 }
 
 /** Stable tier order within each role, with the shared queue above the independent members. */
@@ -112,8 +111,6 @@ const empty = (): Cells => ({
   waiting: [],
   done: [],
   finished: [],
-  checked: [],
-  reopened: [],
   cancelled: [],
 });
 
@@ -133,7 +130,7 @@ export function lanesOf(board: BoardView): Lanes {
     const { tier } = routed;
     // One pool for both words: a route kept as `advisor` waits for the same members as `architect`.
     const holders = workers.filter(
-      ({ member }) => slotRoleOf(member.role) === role && (!hasTier(role) || member.tier === tier),
+      ({ member }) => slotRoleOf(member.role) === role && member.tier === tier,
     );
     if (holders.length < 2) {
       return holders[0]?.cells;

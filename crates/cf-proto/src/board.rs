@@ -30,12 +30,9 @@ pub const BOARD: &str = "board";
 #[ts(export)]
 pub enum MemberRole {
     Chief,
-    /// A coordinator that owns one feature at a time: it gives tasks to workers, decides on
-    /// their results, and finishes the feature; its result goes to the Chief.
-    Lead,
     /// The person's private read-only advisor (`@counsel`): persistent terminal talking directly
     /// with the person, full read-only board/history/screen visibility, and approval-gated `say`
-    /// messages to the Chief or leads. Takes no tasks and never coordinates tasks.
+    /// messages to the Chief. Takes no tasks and never coordinates tasks.
     Counsel,
     /// Takes tasks and does them in the project's folder.
     #[default]
@@ -58,18 +55,15 @@ pub enum MemberRole {
     /// Takes tasks to test: runs the work and reports what passed and what failed. Changes
     /// nothing in the project's folder but the tests it is asked to write.
     Tester,
-    /// The image designer: draws exactly the image a drawing order asks, with the harness's
-    /// built-in image generation. On Codex or Antigravity only, with no model, effort or tier;
-    /// one a project.
+    /// The image designer uses native image generation to draw the requested image.
     Designer,
 }
 
 impl MemberRole {
-    /// The nine currently selectable member roles, in canonical display order (`Advisor` is
+    /// The eight currently selectable member roles, in canonical display order (`Advisor` is
     /// retired as a selectable input and projected onto `Architect`).
-    pub const ALL: [MemberRole; 9] = [
+    pub const ALL: [MemberRole; 8] = [
         Self::Chief,
-        Self::Lead,
         Self::Counsel,
         Self::Worker,
         Self::Frontend,
@@ -79,11 +73,10 @@ impl MemberRole {
         Self::Designer,
     ];
 
-    /// All ten known stored role words (including legacy [`MemberRole::Advisor`]) for ledger
+    /// All nine known stored role words (including legacy [`MemberRole::Advisor`]) for ledger
     /// decoding, historical receipts, raw global rules, and authenticated launch contexts.
-    pub const STORED_ALL: [MemberRole; 10] = [
+    pub const STORED_ALL: [MemberRole; 9] = [
         Self::Chief,
-        Self::Lead,
         Self::Counsel,
         Self::Worker,
         Self::Frontend,
@@ -94,19 +87,18 @@ impl MemberRole {
         Self::Designer,
     ];
 
-    /// The six selectable roles that take tasks from a coordinator, in the team's order.
+    /// The six selectable roles that take tasks from the Chief, in the team's order.
     pub const TAKING: [MemberRole; 6] =
         [Self::Worker, Self::Frontend, Self::Architect, Self::Reviewer, Self::Tester, Self::Designer];
 
-    /// Whether it coordinates: the Chief and a lead give tasks out, own them and decide on
-    /// what comes of them.
+    /// Only the Chief coordinates tasks.
     pub const fn coordinates(self) -> bool {
-        matches!(self, Self::Chief | Self::Lead)
+        matches!(self, Self::Chief)
     }
 
     /// Only the Chief and Counsel can ask the person directly in their terminal.
     pub const fn asks_on_board_only(self) -> bool {
-        !matches!(self, Self::Chief | Self::Counsel)
+        self.takes_tasks()
     }
 
     /// Whether this member is the person's read-only advisor (`@counsel`).
@@ -114,23 +106,21 @@ impl MemberRole {
         matches!(self, Self::Counsel)
     }
 
-    /// Whether this member holds a single persistent standing terminal that outlives tasks
-    /// (the Chief, a lead, or Counsel).
+    /// Chief and Counsel have persistent terminals.
     pub const fn outlives_tasks(self) -> bool {
-        matches!(self, Self::Chief | Self::Lead | Self::Counsel)
+        matches!(self, Self::Chief | Self::Counsel)
     }
 
-    /// Whether it takes tasks from a coordinator: every role except Chief, lead, and Counsel.
+    /// Every member that takes tasks has a work tier.
     pub const fn takes_tasks(self) -> bool {
         !self.outlives_tasks()
     }
 
-    /// The role as it is written: `chief`, `lead`, `counsel`, `worker`, `frontend`, `architect`,
+    /// The role as it is written: `chief`, `counsel`, `worker`, `frontend`, `architect`,
     /// `advisor`, `reviewer`, `tester`, `designer`.
     pub const fn word(self) -> &'static str {
         match self {
             Self::Chief => "chief",
-            Self::Lead => "lead",
             Self::Counsel => "counsel",
             Self::Worker => "worker",
             Self::Frontend => "frontend",
@@ -142,24 +132,18 @@ impl MemberRole {
         }
     }
 
-    /// Whether it has a work tier: every role that takes tasks except the image designer.
-    pub const fn has_tier(self) -> bool {
-        self.takes_tasks() && !matches!(self, Self::Designer)
-    }
-
-    /// Maximum independent members per slot (`(role, tier)` for tiered roles; whole project for
-    /// tier-less roles).
+    /// Maximum members per role and tier, or per project for Chief and Counsel.
     pub const fn slot_cap(self) -> usize {
         match self {
-            Self::Chief | Self::Designer => 1,
+            Self::Chief => 1,
             Self::Counsel => 3,
-            Self::Lead
-            | Self::Worker
+            Self::Worker
             | Self::Frontend
             | Self::Architect
             | Self::Advisor
             | Self::Reviewer
-            | Self::Tester => 5,
+            | Self::Tester
+            | Self::Designer => 5,
         }
     }
 
@@ -177,13 +161,7 @@ impl MemberRole {
         }
     }
 
-    /// Whether a member in this role can hold assigned work (features for Leads, tasks for taking
-    /// roles).
-    pub const fn holds_work(self) -> bool {
-        matches!(self, Self::Lead) || self.takes_tasks()
-    }
-
-    /// The role as it is said: "frontend designer" for `frontend`, else its word.
+    /// The name used when speaking about the role.
     pub fn name(self) -> &'static str {
         match self {
             Self::Frontend => "frontend designer",
@@ -202,13 +180,13 @@ impl MemberRole {
         }
     }
 
-    /// The selectable role a word names (the nine roles in [`MemberRole::ALL`]; excludes legacy
+    /// The selectable role a word names (the eight roles in [`MemberRole::ALL`]; excludes legacy
     /// `advisor`).
     pub fn from_word(word: &str) -> Option<Self> {
         Self::ALL.into_iter().find(|role| role.word() == word)
     }
 
-    /// Any known stored role word (all ten roles in [`MemberRole::STORED_ALL`], including legacy
+    /// Any known stored role word (all nine roles in [`MemberRole::STORED_ALL`], including legacy
     /// `advisor`) for ledger decoding, historical receipts, raw global rules, and authenticated
     /// launch contexts.
     pub fn from_stored_word(word: &str) -> Option<Self> {
@@ -218,7 +196,7 @@ impl MemberRole {
 
 /// A work tier: which members of a role a task is for, the most critical first. The person
 /// gives each member that takes tasks its tier; a role and tier holds up to
-/// [`MemberRole::slot_cap`] independent members. A coordinator names the role and tier of a task,
+/// [`MemberRole::slot_cap`] independent members. The Chief names the role and tier of a task,
 /// and the board gives it to the first eligible member there, in a stable order, or it waits for
 /// one. An allocation, not a rank of models.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default, Serialize, Deserialize, TS)]
@@ -288,14 +266,8 @@ pub enum TaskState {
     Lined,
     /// Its member reported the result; not accepted yet.
     Done,
-    /// A worker's task: its result accepted. A lead's feature: finished by its lead, which
-    /// is free for its next; its one result went to the Chief.
+    /// Its result was accepted.
     Finished,
-    /// A lead's feature, finished, and checked by the Chief: it recorded what it verified itself.
-    Checked,
-    /// A lead's feature, sent back with a defect after it was finished. Its lead fixes it
-    /// beside whatever feature it holds now, and finishes it again.
-    Reopened,
     /// Cancelled before completion by its owner, Chief, or the person (`ARCH-21`).
     Cancelled,
 }
@@ -305,11 +277,10 @@ pub enum TaskState {
 #[serde(rename_all = "lowercase")]
 #[ts(export)]
 pub enum BoardTaskFilter {
-    /// All unfinished tasks (`Backlog | Lined | Queued | Working | Waiting | Done | Reopened`).
+    /// All unfinished tasks (`Backlog | Lined | Queued | Working | Waiting | Done`).
     Active,
     /// Open tasks currently waiting on dispatch, read, answer, or acceptance
-    /// (`Backlog | Lined | Queued | Waiting | Done`; excludes `Working`, `Reopened`,
-    /// `Finished`, `Checked`, `Cancelled`).
+    /// (`Backlog | Lined | Queued | Waiting | Done`).
     Waiting,
 }
 
@@ -380,7 +351,7 @@ pub enum Withheld {
     Replaced,
     /// Declined by the person (either legacy approval gate or a declined Counsel draft).
     Declined,
-    /// Draft message from Counsel to the Chief or a lead awaiting the person's approval.
+    /// Draft message from Counsel to the Chief awaiting the person's approval.
     Pending,
 }
 
@@ -394,8 +365,7 @@ pub enum MessageKind {
     Answer,
     Note,
     Nudge,
-    /// The board's hand-over to a Chief or a lead that a Switch moved to another harness or
-    /// model: the first thing its new conversation is brought.
+    /// The handover that starts a new conversation after a Switch for the Chief or Counsel.
     Handover,
 }
 
@@ -512,8 +482,7 @@ pub struct MemberSpec {
     pub read: Option<String>,
     /// The person's own arguments for the harness, each as one argument.
     pub args: Vec<String>,
-    /// For a member that takes tasks: its work tier; standard when none is named. A Chief and
-    /// a lead have none.
+    /// Work tier for a member that takes tasks. Defaults to Standard. Chief and Counsel have none.
     #[serde(default)]
     pub tier: Option<Tier>,
 }
@@ -542,9 +511,6 @@ pub struct HarnessView {
     pub display_name: String,
     /// Whether its program is found where the host looks for programs.
     pub installed: bool,
-    /// Whether this harness provides native image generation (used for the `designer` role).
-    #[serde(default)]
-    pub can_generate_images: bool,
     /// Whether this harness receives the `cf-board` MCP server at launch.
     #[serde(default)]
     pub supports_mcp: bool,
@@ -573,7 +539,7 @@ pub struct MemberView {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub stored_role: Option<MemberRole>,
-    /// A member that takes tasks: its work tier. A Chief and a lead have none.
+    /// Work tier for a member that takes tasks. Chief and Counsel have none.
     pub tier: Option<Tier>,
     pub harness: String,
     pub model: Option<String>,
@@ -605,7 +571,7 @@ pub struct MemberView {
     /// next terminal is started on, and `status` is this one's.
     #[serde(default)]
     pub started_on: Option<String>,
-    /// A Chief or a lead changed within its harness while its terminal runs: that terminal is
+    /// A Chief or Counsel changed within its harness while its terminal runs: that terminal is
     /// started again on its own conversation, on what the member runs on now, as soon as it
     /// is between turns with nothing being told to it and the person away from it. False
     /// where it goes on as it was started until it is stopped (its conversation is not kept,
@@ -630,10 +596,9 @@ pub struct MemberView {
     /// one.
     #[serde(default)]
     pub note: Option<String>,
-    /// Its terminals, oldest task first: the Chief's or a lead's one, which is its own; one for
-    /// each open task of a member that takes tasks, each on that task's own conversation. Only
-    /// those that have a pane, running or ended with its last screen kept. `pane_id`, `running`,
-    /// `status` and `held` above are the first's (its oldest task's).
+    /// A standing member's own terminal or one per open task, oldest first. Includes running
+    /// panes and panes with a retained last screen. The first terminal supplies the member's
+    /// `pane_id`, `running`, `status` and `held` fields.
     #[serde(default)]
     pub terminals: Vec<TerminalView>,
     /// Why a member currently has no running terminal; `None` while one runs.
@@ -666,7 +631,7 @@ pub struct MemberView {
 #[serde(rename_all = "camelCase")]
 #[ts(export)]
 pub struct BoardLinkView {
-    /// The task whose terminal it is (`T-<n>`); none for the Chief's or a lead's own.
+    /// The task whose terminal it is (`T-<n>`); none for a standing member's own.
     pub task: Option<String>,
     pub state: BoardLinkState,
     /// Milliseconds since epoch when it came to this state.
@@ -744,8 +709,7 @@ pub enum SwitchStart {
     HandoverQueued,
     /// Switch committed and immediately spawned a new terminal pane.
     Spawned,
-    /// Switch committed without starting a terminal (for example paused project, stopped seat,
-    /// or an unstarted on-demand Lead).
+    /// Switch committed without starting a terminal, for example when the project is paused.
     NotStarted { why: String },
     /// Switch committed and attempted to start a terminal immediately, which failed.
     StartFailed { why: String },
@@ -762,18 +726,18 @@ pub enum Off {
     Paused,
     /// Queued/waiting for its first start (not yet spawned/ready).
     Starting,
-    /// Waiting for work (taking member with no task, or lead with nothing assigned yet).
+    /// A member that takes tasks is waiting for work.
     Ready,
     /// Terminal ended or failed to start; `held` explains why.
     Ended,
 }
 
-/// One terminal of a member's: the Chief's or a lead's own, or one task's.
+/// A standing member's own terminal or a task's terminal.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
 #[ts(export)]
 pub struct TerminalView {
-    /// The task it was started for (`T-<n>`); none for the Chief's or a lead's own.
+    /// The task it was started for (`T-<n>`); none for a standing member's own.
     pub task: Option<String>,
     pub pane_id: String,
     /// Whether it is running now.
@@ -801,21 +765,9 @@ pub struct TaskView {
     /// was accepted.
     #[ts(type = "number")]
     pub changed_at_ms: u64,
-    /// What the Chief recorded it verified itself of a lead's finished feature, and who: there
-    /// while the feature is checked.
-    pub checked: Option<CheckView>,
     /// The role and tier it was given by, when the board picked its member: with no member
     /// yet, it waits in that tier's line for the first of them to be free.
     pub routed: Option<RouteView>,
-    /// The assignee's role, when assigned, so standalone task rendering knows a lead's feature
-    /// even without the full team list (`ARCH-18`).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
-    pub assignee_role: Option<MemberRole>,
-    /// The lead feature (`T-<n>`) this task belongs to, when created by a lead (`ARCH-21`).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
-    pub parent_feature_id: Option<String>,
     /// Prerequisite tasks (`T-<n>`) that must finish before this task runs (`ARCH-21`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
@@ -845,7 +797,7 @@ pub struct TaskView {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     #[ts(as = "Option<Vec<String>>", optional)]
     pub cancelled_needs: Vec<String>,
-    /// Who decides on the task (its owner: a coordinator's name, or the person's), for `task
+    /// Who decides on the task (its owner: the Chief's name, or the person's), for `task
     /// show` alone, so its reader is told the next step it may take (`BCC-04`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
@@ -996,8 +948,7 @@ pub enum BlockAction {
     /// The person's change of what it runs on: [`BoardCall::MemberSwitch`] for a standing seat,
     /// [`BoardCall::MemberChange`] for a member that takes tasks.
     Switch,
-    /// [`BoardCall::TaskAssign`] of its held task, while it holds one: by role and tier for the
-    /// task's owner, and by name too for the person.
+    /// Only the person can reassign held work with [`BoardCall::TaskAssign`].
     Reassign,
 }
 
@@ -1110,8 +1061,8 @@ pub enum SlotWait {
 #[ts(export)]
 pub struct RouteView {
     pub role: MemberRole,
-    /// The tier it went to; `None` for tier-less roles (`lead`, `designer`).
-    pub tier: Option<Tier>,
+    /// The resolved tier for this route.
+    pub tier: Tier,
     /// The tier asked for, when nobody of the role holds it and it went to the nearest one
     /// held.
     pub asked: Option<Tier>,
@@ -1129,17 +1080,6 @@ pub struct RouteView {
 pub struct KeptTask {
     pub id: String,
     pub why: String,
-}
-
-/// A check of a lead's feature, as it was recorded.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
-#[serde(rename_all = "camelCase")]
-#[ts(export)]
-pub struct CheckView {
-    /// Who checked it: the Chief's name, or `you`.
-    pub by: String,
-    /// What it verified itself, and how, in its own words.
-    pub what: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
@@ -1197,7 +1137,7 @@ pub struct BoardView {
     /// than one announced since is out of date.
     #[ts(type = "number")]
     pub change: u64,
-    /// Counsel draft messages awaiting the person's approval before delivery to Chief/leads.
+    /// Counsel draft messages awaiting the person's approval before delivery to the Chief.
     /// Populated for the person only; omitted when empty.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
@@ -1214,7 +1154,8 @@ pub struct NotStarted {
 
 /// One call on the board. Who may make it is the board's rule, not the caller's claim.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
-#[serde(tag = "call", rename_all = "camelCase")]
+// Reject stale request fields before a mutation can run with a different meaning.
+#[serde(tag = "call", rename_all = "camelCase", deny_unknown_fields)]
 #[ts(export)]
 pub enum BoardCall {
     /// The one project in a folder: not found where there is none, and refused, naming each,
@@ -1224,9 +1165,8 @@ pub enum BoardCall {
         dir: String,
     },
     ProjectList,
-    /// Brings a paused project back: its Chief and its leads, and each worker that holds
-    /// unfinished work, each in its own conversation. A member the person stopped stays stopped. The
-    /// person's alone.
+    /// Resumes Chief, Counsel and members with unfinished work in their own conversations.
+    /// Members stopped by the person stay stopped. The person's alone.
     ProjectResume,
     /// Ends every terminal of the project, and pauses it. No member is marked as stopped: one
     /// Resume brings them back. The person's alone.
@@ -1238,9 +1178,8 @@ pub enum BoardCall {
     /// Restores an archived project to closed: it starts no terminal, and Resume stays the
     /// person's to give. The person's alone, served by a host that advertises `"project-archive"`.
     ProjectRestore,
-    /// A project with its staff, all of it or nothing: the folder is added as a project and
-    /// each member is added to it, one Chief among them, and then its Chief's terminal is
-    /// started. The one way a project is made. The person's alone.
+    /// Creates the project and its team together, then starts the Chief and any Counsel.
+    /// The person's alone.
     ProjectStart {
         dir: String,
         name: Option<String>,
@@ -1312,7 +1251,7 @@ pub enum BoardCall {
         read: Option<String>,
         args: Vec<String>,
     },
-    /// Moves the Chief or a lead to another harness, or another model, on a new conversation
+    /// Moves the Chief or Counsel to another harness, or another model, on a new conversation
     /// that the board hands what is open, and that reads the earlier ones with `cf4 history`.
     /// Onto what it runs on now, it is a new session on the same runs. Its terminal is ended as
     /// a Close ends one: once it is at rest (kept until then, across a host started again), or
@@ -1375,7 +1314,7 @@ pub enum BoardCall {
         name: String,
         key: RetryKey,
     },
-    /// A Chief's or a lead's conversations, the earlier ones (each ended by a Switch) and the one
+    /// A standing member's conversations, the earlier ones (each ended by a Switch) and the one
     /// it is in: what the person and it said, from the board's copy of each harness's own record,
     /// with what was written on the board meanwhile: a page of them, the newest first, or what of
     /// them holds `find`, its tool calls too where `tools` asks for them. A member reads its own;
@@ -1419,16 +1358,9 @@ pub enum BoardCall {
         name: String,
         tier: Tier,
     },
-    /// Takes a member off the team (a coordinator with explicit `handover_to` whenever it holds
-    /// open work or unread messages, provided another active coordinator remains, `LEAD-15`).
-    /// The person's alone.
+    /// Removes a member other than the Chief. The person's alone.
     MemberRemove {
         name: String,
-        /// Active coordinator that inherits open features, owned tasks, and pending messages
-        /// when removing a Chief or a lead (`LEAD-15`).
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        #[ts(optional)]
-        handover_to: Option<String>,
     },
     /// Ends a member's terminal and keeps it from being started for a message, until
     /// `MemberStart`. The person's alone.
@@ -1436,7 +1368,7 @@ pub enum BoardCall {
         name: String,
     },
     /// Lets a stopped member be started again, and starts its terminal now when it has
-    /// somewhere to work: the Chief always, a worker that holds a task. A terminal left in an
+    /// somewhere to work: Chief and Counsel always, others when holding a task. A terminal left in an
     /// ordinary error is started again once. It never retries a usage or credit block: that is
     /// [`BoardCall::MemberRetry`]. The person's alone.
     MemberStart {
@@ -1456,9 +1388,8 @@ pub enum BoardCall {
         #[ts(optional)]
         task_id: Option<String>,
     },
-    /// A task written, and given: to the member named (`assignee`, the person's alone), or by
-    /// the role (a worker when none is named) and tier named to the first available member
-    /// there in a stable order, or it waits for one there.
+    /// Creates a task in the backlog, routes it by role and tier, or continues earlier work
+    /// with `after`. Only the person may name an `assignee` directly.
     TaskNew {
         title: String,
         brief: String,
@@ -1467,7 +1398,7 @@ pub enum BoardCall {
         tier: Option<Tier>,
         #[serde(default)]
         role: Option<MemberRole>,
-        /// Optional prerequisite tasks (`T-<n>`) that must reach Finished/Checked before this task
+        /// Optional prerequisite tasks (`T-<n>`) that must reach Finished before this task
         /// is released from `lined` (`ARCH-21`).
         #[serde(default)]
         #[ts(optional)]
@@ -1478,11 +1409,6 @@ pub enum BoardCall {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         #[ts(optional)]
         after: Option<String>,
-        /// The lead's feature (`T-<n>`) this task is for: named only by a lead that holds two or
-        /// more features at once (one sent back beside the one in hand); with one, it is that one.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        #[ts(optional)]
-        for_feature: Option<String>,
         /// Optional non-blocking task references (`T-<n>`) being checked (metadata only; max 8).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         #[ts(optional)]
@@ -1493,10 +1419,8 @@ pub enum BoardCall {
         #[ts(as = "Option<bool>", optional)]
         blind: bool,
     },
-    /// Gives a task to another member (`TEAM-4`, `QM-14`): to the member named (`member`, the
-    /// person's alone), or else by `role` and `tier` to the first available member there in a
-    /// stable order, the task's own route's when neither is named. A task held for its member's
-    /// block moves only once its run's end is proven.
+    /// The person assigns a task to a named member, by role and tier, or using the existing
+    /// route. A task held for a blocked member moves only once its run's end is proven.
     TaskAssign {
         task_id: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1538,25 +1462,10 @@ pub enum BoardCall {
         #[ts(optional)]
         outcome: Option<TaskOutcome>,
     },
-    /// Sends a task back with what to change: a worker's reported task, or a lead's finished
-    /// feature, which goes back to its lead beside whatever feature it holds now.
+    /// Returns a reported task to its member with instructions for rework.
     TaskRework {
         task_id: String,
         note: String,
-    },
-    /// The Chief records what it verified itself of a lead's finished feature: the feature is
-    /// checked. It is written to the person.
-    TaskCheck {
-        task_id: String,
-        what: String,
-        /// Confirms or corrects how the feature came out (`TO-01`); absent leaves it as it was said.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        #[ts(optional)]
-        outcome: Option<TaskOutcome>,
-        /// Optional structured CF4 Memory contribution saved atomically with the check (`[OE-06]`).
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        #[ts(optional)]
-        memory: Option<MemoryContribution>,
     },
     TaskFinish {
         task_id: Option<String>,
@@ -1570,7 +1479,7 @@ pub enum BoardCall {
         #[ts(optional)]
         memory: Option<MemoryContribution>,
     },
-    /// Cancels an unfinished task or feature, stopping its terminal and revoking its grant (`ARCH-21`).
+    /// Cancels an unfinished task, stopping its terminal and revoking its grant (`ARCH-21`).
     TaskCancel {
         task_id: String,
         #[serde(default)]
@@ -1585,7 +1494,7 @@ pub enum BoardCall {
     /// board hears the session before the agent calls it at all (Muse Code starts its servers
     /// as it starts). Nothing else is done. Only looks.
     Started,
-    /// A Chief's, a lead's or a Counsel's harness asks, by its own hook as a turn starts, what of
+    /// A standing member's harness asks, by its own hook as a turn starts, what of
     /// the team it may see its terminal has not been told (`BCC-05`). Without `told`, the news is
     /// given with its revision and is told nobody yet; with `told`, that revision is said to have
     /// been handed to the turn, and the terminal has seen it from then on. Marks nothing read and
@@ -1621,8 +1530,7 @@ pub enum BoardCall {
         #[ts(optional)]
         message_id: Option<String>,
     },
-    /// A question about the work the caller holds: `task_id`, or with none the one in its
-    /// hand. A lead names the feature when one was sent back to it beside another.
+    /// A question about the caller's work. A task ID, if supplied, must match the held task.
     Ask {
         question: String,
         #[serde(default)]
@@ -1634,23 +1542,19 @@ pub enum BoardCall {
     },
     /// Asks the host for the calling member's live role brief and its content revision (`ARCH-15`/`ARCH-16`/`ARCH-18`).
     RoleBrief,
-    /// Deletes one finished, checked, or cancelled task from the board. Does not touch files on
+    /// Deletes one finished or cancelled task from the board. Does not touch files on
     /// disk or archived conversation transcripts. The person's alone.
     TaskDelete {
         task_id: String,
     },
-    /// Deletes every deletable finished, checked, or cancelled task from the board. Keeps any
+    /// Deletes every deletable finished or cancelled task from the board. Keeps any
     /// task still referenced by an unfinished task (cancelled `--needs` or pending `--after`).
     /// Does not touch files on disk or archived conversation transcripts. The person's alone.
     TasksDeleteFinished,
-    /// Flushes any coalesced team-change notice for this project to running coordinators
-    /// (the Chief and active leads) once after a batch of edits (e.g. closing Project settings).
-    /// The person's alone.
-    TeamNotify,
     /// Reads the host-wide default Specmint settings and embedded bundle metadata. Project-less.
     /// The person's alone.
     SpecsGet,
-    /// Updates the host-wide default Specmint settings and notifies running coordinators of any
+    /// Updates the host-wide default Specmint settings and notifies the running Chief of each
     /// project whose effective setting changed. Project-less. The person's alone.
     SpecsSet {
         on: bool,
@@ -1660,7 +1564,7 @@ pub enum BoardCall {
         variant: Option<SpecVariant>,
     },
     /// Updates this project's Specmint overrides (`None` inherits the app-wide setting) and
-    /// notifies running coordinators if the effective setting changed. The person's alone.
+    /// notifies the running Chief if the effective setting changed. The person's alone.
     ProjectSpecsSet {
         #[serde(default)]
         on: Option<bool>,
@@ -1695,8 +1599,8 @@ pub enum BoardCall {
     QuestionDismiss {
         message_id: String,
     },
-    /// Approves a pending draft message from Counsel and releases it for delivery to the Chief
-    /// or lead. Optional `body` replaces the draft text before sending. The person's alone.
+    /// Approves a pending Counsel draft for delivery to the Chief. The person may replace
+    /// the draft text with `body` before sending.
     MessageApprove {
         message_id: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1959,7 +1863,6 @@ impl BoardCall {
             | Self::TaskEdit { .. }
             | Self::TaskAccept { .. }
             | Self::TaskRework { .. }
-            | Self::TaskCheck { .. }
             | Self::TaskFinish { .. }
             | Self::TaskCancel { .. }
             | Self::TaskDelete { .. }
@@ -1983,16 +1886,12 @@ impl BoardCall {
             | Self::NativeSpecUnlinkTask { .. }
             | Self::NativeSpecLinkMemory { .. }
             | Self::NativeSpecUnlinkMemory { .. } => true,
-            // Change the board, yet keep no receipt: each leaves the board as it finds it when
-            // sent again (a stopped member stays stopped, a started one started, a flushed team
-            // notice has nothing left to send, and an already-executed pending switch is gone),
-            // and their replies say how the member's terminals stand now, which a replayed receipt
-            // would say stale. Browser and desktop tool calls are live ephemeral host actions,
-            // never board receipts.
+            // Repeating a stop, start or pending switch reports the current terminal state.
+            // Replaying a receipt could report stale state. Browser and desktop calls are
+            // live host actions and also keep no board receipts.
             Self::MemberSwitchNow { .. }
             | Self::MemberStop { .. }
             | Self::MemberStart { .. }
-            | Self::TeamNotify
             | Self::BrowserRun { .. }
             | Self::BrowserDiagnose { .. }
             | Self::DesktopRun { .. }
@@ -2081,12 +1980,10 @@ impl BoardCall {
             | Self::TaskEdit { .. }
             | Self::TaskAccept { .. }
             | Self::TaskRework { .. }
-            | Self::TaskCheck { .. }
             | Self::TaskFinish { .. }
             | Self::TaskCancel { .. }
             | Self::TaskDelete { .. }
             | Self::TasksDeleteFinished
-            | Self::TeamNotify
             | Self::Inbox
             | Self::Say { .. }
             | Self::Ask { .. }
@@ -2161,7 +2058,7 @@ pub enum BoardReply {
         #[ts(optional)]
         earlier: Option<String>,
     },
-    /// A Chief or a lead switched: done (`member` runs on what it was switched to), or waiting
+    /// A Chief or Counsel switched: done (`member` runs on what it was switched to), or waiting
     /// for its turn to end (`member.switching_to` says to what).
     MemberSwitched {
         member: MemberView,
@@ -2182,7 +2079,7 @@ pub enum BoardReply {
     ProjectStarted {
         project: ProjectView,
         chief_failed: Option<String>,
-        /// Each lead whose terminal could not be started with the project, and why.
+        /// Each Counsel whose terminal could not be started with the project, and why.
         #[serde(default)]
         not_started: Vec<NotStarted>,
     },
@@ -2227,16 +2124,9 @@ pub enum BoardReply {
         /// could not be ended, or the board could not tell.
         all_ended: bool,
     },
-    /// A team member taken off the team, and any coordinator handover summary (`LEAD-15`).
+    /// A team member taken off the team.
     MemberRemoved {
         name: String,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        #[ts(optional)]
-        handed_over_to: Option<String>,
-        #[serde(default)]
-        handed_over_tasks: u32,
-        #[serde(default)]
-        handed_over_messages: u32,
     },
     /// The member is no longer stopped. Its terminal is up when `member.running`; when it could
     /// not be started, `failed` says why, and that is a failure to whoever asked.
@@ -2307,18 +2197,9 @@ pub enum BoardReply {
     Accept {
         task: TaskView,
     },
-    /// A task or feature cancelled before completion (`ARCH-21`), with its feature's unfinished
-    /// tasks cancelled along with it.
+    /// One task cancelled before completion.
     TaskCancelled {
         task: TaskView,
-        /// The feature's tasks (`T-<n>`, oldest first) cancelled along with it.
-        #[serde(default, skip_serializing_if = "Vec::is_empty")]
-        #[ts(as = "Option<Vec<String>>", optional)]
-        cascaded: Vec<String>,
-        /// The feature was cancelled before: only its tasks left unfinished were cancelled now.
-        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-        #[ts(as = "Option<bool>", optional)]
-        already_cancelled: bool,
     },
     /// The calling member's current live role brief and content revision.
     RoleBrief {
@@ -2326,16 +2207,12 @@ pub enum BoardReply {
         #[ts(type = "number")]
         revision: u64,
     },
-    /// One or more finished/checked/cancelled tasks deleted from the board (with any kept tasks
+    /// One or more finished or cancelled tasks deleted from the board (with any kept tasks
     /// and the reason each stayed).
     TasksDeleted {
         deleted: Vec<String>,
         #[serde(default)]
         kept: Vec<KeptTask>,
-    },
-    /// Coordinators notified once for a completed batch of team changes.
-    TeamNotified {
-        notified: Vec<String>,
     },
     /// Host-wide Specmint settings and embedded Specmint bundle metadata.
     SpecsSettings {
@@ -2464,7 +2341,7 @@ mod tests {
     }
 
     /// `apps/ui/src/app/roles.ts` mirrors `MemberRole`'s capability methods line-for-line for all
-    /// stored roles, and lists the exact nine selectable roles in `SELECTABLE_ROLES`.
+    /// stored roles, and lists the exact eight selectable roles in `SELECTABLE_ROLES`.
     #[test]
     fn windows_role_table_matches_rust_capabilities() {
         let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../apps/ui/src/app/roles.ts");
@@ -2477,14 +2354,12 @@ mod tests {
                 .find(|line| line.starts_with(&prefix))
                 .unwrap_or_else(|| panic!("missing role {:?} in {path}", role.word()));
             let expected = format!(
-                "  {}: {{ coordinates: {}, outlivesTasks: {}, takesTasks: {}, hasTier: {}, slotCap: {}, holdsWork: {} }},",
+                "  {}: {{ coordinates: {}, outlivesTasks: {}, takesTasks: {}, slotCap: {} }},",
                 role.word(),
                 role.coordinates(),
                 role.outlives_tasks(),
                 role.takes_tasks(),
-                role.has_tier(),
                 role.slot_cap(),
-                role.holds_work(),
             );
             assert_eq!(line, expected, "capability mismatch for role {} in {path}", role.word());
             seen += 1;
@@ -2503,9 +2378,9 @@ mod tests {
     }
 
     #[test]
-    fn member_role_split_parsing_projection_and_counsel_cap() {
-        assert_eq!(MemberRole::ALL.len(), 9);
-        assert_eq!(MemberRole::STORED_ALL.len(), 10);
+    fn member_role_parsing_projection_and_capabilities() {
+        assert_eq!(MemberRole::ALL.len(), 8);
+        assert_eq!(MemberRole::STORED_ALL.len(), 9);
         assert_eq!(MemberRole::TAKING.len(), 6);
         assert!(!MemberRole::ALL.contains(&MemberRole::Advisor));
         assert!(!MemberRole::TAKING.contains(&MemberRole::Advisor));
@@ -2521,10 +2396,72 @@ mod tests {
             assert_eq!(MemberRole::from_word(role.word()), Some(role));
             assert_eq!(MemberRole::from_stored_word(role.word()), Some(role));
         }
+        assert_eq!(MemberRole::Chief.slot_cap(), 1);
         assert_eq!(MemberRole::Counsel.slot_cap(), 3);
+        for role in MemberRole::STORED_ALL {
+            let taking = MemberRole::TAKING.contains(&role.effective());
+            assert_eq!(role.coordinates(), role == MemberRole::Chief);
+            assert_eq!(role.outlives_tasks(), !taking);
+            assert_eq!(role.takes_tasks(), taking);
+            if taking {
+                assert_eq!(role.slot_cap(), 5);
+            }
+        }
         // No serde(alias): `"advisor"` stays `Advisor` on wire so callers reject retired input explicitly.
         assert_eq!(serde_json::from_str::<MemberRole>("\"advisor\"").unwrap(), MemberRole::Advisor);
         assert_eq!(serde_json::to_string(&MemberRole::Advisor).unwrap(), "\"advisor\"");
+    }
+
+    #[test]
+    fn retired_roles_states_and_requests_are_rejected() {
+        use serde_json::{from_value, json};
+
+        assert_eq!(MemberRole::from_word("lead"), None);
+        assert_eq!(MemberRole::from_stored_word("lead"), None);
+        assert!(from_value::<MemberRole>(json!("lead")).is_err());
+        for state in ["reopened", "checked"] {
+            assert!(from_value::<TaskState>(json!(state)).is_err(), "{state}");
+        }
+        for wire in [
+            json!({"call": "globalRulesSet", "roles": [{"role": "lead", "text": "x"}]}),
+            json!({"call": "taskAssign", "task_id": "T-1", "role": "lead"}),
+            json!({"call": "taskCheck", "task_id": "T-1", "what": "Reviewed"}),
+            json!({"call": "teamNotify"}),
+        ] {
+            assert!(from_value::<BoardCall>(wire.clone()).is_err(), "{wire}");
+        }
+        assert!(from_value::<BoardReply>(json!({"reply":"teamNotified", "notified":[]})).is_err());
+    }
+
+    #[test]
+    fn obsolete_fields_cannot_silently_change_a_write() {
+        use serde_json::{from_value, json};
+
+        for (request, fields, value) in [
+            (json!({"call":"taskNew", "title":"Fix", "brief":"Do it"}), ["for_feature", "forFeature"], "T-1"),
+            (json!({"call":"memberRemove", "name":"w1"}), ["handover_to", "handoverTo"], "chief"),
+        ] {
+            from_value::<BoardCall>(request.clone()).unwrap();
+            for field in fields {
+                let mut stale = request.clone();
+                stale[field] = json!(value);
+                let error = from_value::<BoardCall>(stale).unwrap_err();
+                assert!(error.to_string().contains(field), "{error}");
+            }
+        }
+    }
+
+    #[test]
+    fn routes_require_a_resolved_tier_and_preserve_fallback() {
+        use serde_json::{from_value, json, to_value};
+
+        let wire = json!({"role":"designer", "tier":"standard", "asked":"complex"});
+        let route = from_value::<RouteView>(wire.clone()).unwrap();
+        assert_eq!(route.tier, Tier::Standard);
+        assert_eq!(route.asked, Some(Tier::Complex));
+        assert_eq!(to_value(route).unwrap(), wire);
+        assert!(from_value::<RouteView>(json!({"role":"designer", "tier":null})).is_err());
+        assert!(from_value::<RouteView>(json!({"role":"designer"})).is_err());
     }
 
     /// One call of every kind [`BoardCall`] has; a test below fails when a kind is missing.
@@ -2590,7 +2527,7 @@ mod tests {
                 dialogue: false,
             },
             BoardCall::MemberTier { name: s(), tier: Tier::Standard },
-            BoardCall::MemberRemove { name: s(), handover_to: None },
+            BoardCall::MemberRemove { name: s() },
             BoardCall::MemberStop { name: s() },
             BoardCall::MemberStart { name: s() },
             BoardCall::Show { tasks: None },
@@ -2603,7 +2540,6 @@ mod tests {
                 role: None,
                 needs: None,
                 after: None,
-                for_feature: None,
                 checks: None,
                 blind: false,
             },
@@ -2612,7 +2548,6 @@ mod tests {
             BoardCall::TaskShow { task_id: None },
             BoardCall::TaskAccept { task_id: s(), outcome: None },
             BoardCall::TaskRework { task_id: s(), note: s() },
-            BoardCall::TaskCheck { task_id: s(), what: s(), outcome: None, memory: None },
             BoardCall::TaskFinish { task_id: None, result: s(), outcome: None, memory: None },
             BoardCall::TaskCancel { task_id: s(), reason: None },
             BoardCall::Inbox,
@@ -2632,7 +2567,6 @@ mod tests {
             BoardCall::RoleBrief,
             BoardCall::TaskDelete { task_id: s() },
             BoardCall::TasksDeleteFinished,
-            BoardCall::TeamNotify,
             BoardCall::SpecsGet,
             BoardCall::SpecsSet { on: true, folder: None, variant: None },
             BoardCall::ProjectSpecsSet { on: None, folder: None, variant: None },
@@ -2705,6 +2639,14 @@ mod tests {
             BoardCall::NativeSpecLinkMemory { slug: s(), handle: s() },
             BoardCall::NativeSpecUnlinkMemory { slug: s(), handle: s() },
         ]
+    }
+
+    #[test]
+    fn every_board_call_round_trips() {
+        for call in one_call_of_each_kind() {
+            let wire = serde_json::to_string(&call).unwrap();
+            assert_eq!(serde_json::from_str::<BoardCall>(&wire).unwrap(), call);
+        }
     }
 
     #[test]
@@ -2825,8 +2767,7 @@ mod tests {
         assert_eq!(windows, durable, "DURABLE_BOARD_MUTATIONS in {path} differs from BoardCall::is_durable_mutation");
     }
 
-    /// A call that only looks never changes the board, so none is both; and what is neither
-    /// is just the three calls that change the board and keep no receipt.
+    /// Only live terminal, browser and desktop actions change state without a board receipt.
     #[test]
     fn a_call_only_looks_or_changes_the_board_never_both() {
         let calls = one_call_of_each_kind();
@@ -2841,7 +2782,6 @@ mod tests {
                 "memberSwitchNow",
                 "memberStop",
                 "memberStart",
-                "teamNotify",
                 "browserRun",
                 "browserDiagnose",
                 "desktopRun",
@@ -2972,7 +2912,7 @@ mod tests {
     fn task_view_answer_queued_is_additive_and_omitted_when_false() {
         let legacy = serde_json::json!({
             "id": "T-1", "title": "Say hi", "state": "waiting", "assignee": "w1", "result": null,
-            "changedAtMs": 0, "checked": null, "routed": null
+            "changedAtMs": 0, "routed": null
         });
         let base: TaskView = serde_json::from_value(legacy).unwrap();
         assert!(!base.answer_queued);
@@ -3001,13 +2941,11 @@ mod tests {
             [
                 BoardCall::TaskFinish { task_id: Some(task_id.clone()), result: result.clone(), outcome, memory: None },
                 BoardCall::TaskAccept { task_id: task_id.clone(), outcome },
-                BoardCall::TaskCheck { task_id: task_id.clone(), what: "ran it".to_owned(), outcome, memory: None },
             ]
         };
         let old = [
             serde_json::json!({"call": "taskFinish", "task_id": "T-1", "result": "Half of it."}),
             serde_json::json!({"call": "taskAccept", "task_id": "T-1"}),
-            serde_json::json!({"call": "taskCheck", "task_id": "T-1", "what": "ran it"}),
         ];
         for ((plain, said), old) in calls(None).into_iter().zip(calls(Some(TaskOutcome::Partial))).zip(old) {
             assert_eq!(serde_json::to_value(&plain).unwrap(), old);
@@ -3020,7 +2958,7 @@ mod tests {
 
         let old = serde_json::json!({
             "id": "T-2", "title": "Next", "brief": "", "state": "lined", "assignee": null, "result": null,
-            "changedAtMs": 0, "checked": null, "routed": null, "needs": ["T-1"]
+            "changedAtMs": 0, "routed": null, "needs": ["T-1"]
         });
         let plain: TaskView = serde_json::from_value(old.clone()).unwrap();
         assert_eq!((plain.outcome, plain.outcome_needs.len()), (None, 0));
@@ -3053,10 +2991,11 @@ mod tests {
         assert_eq!(serde_json::to_value(&bare).unwrap(), serde_json::json!({ "call": "globalRulesSet" }));
 
         let clear: BoardCall =
-            serde_json::from_str(r#"{"call":"globalRulesSet","all":"","roles":[{"role":"lead","text":"x"}]}"#).unwrap();
+            serde_json::from_str(r#"{"call":"globalRulesSet","all":"","roles":[{"role":"designer","text":"x"}]}"#)
+                .unwrap();
         let expected = BoardCall::GlobalRulesSet {
             all: Some(String::new()),
-            roles: vec![RoleRules { role: MemberRole::Lead, text: "x".to_owned() }],
+            roles: vec![RoleRules { role: MemberRole::Designer, text: "x".to_owned() }],
         };
         assert_eq!(clear, expected);
         let back: BoardCall = serde_json::from_value(serde_json::to_value(&clear).unwrap()).unwrap();
@@ -3133,8 +3072,7 @@ mod tests {
         null["boardLinks"] = serde_json::Value::Null;
         assert_eq!(serde_json::from_value::<MemberView>(null).unwrap().board_links, None);
 
-        // Every state and action round-trips in a member's view, a no-task entry (a Chief's or
-        // a lead's own) included, with its time in epoch milliseconds past 2^32.
+        // Include a standing member's own link, with its time in epoch milliseconds past 2^32.
         let links: Vec<BoardLinkView> = states
             .iter()
             .zip(actions.iter().cycle())
@@ -3397,13 +3335,13 @@ mod tests {
             assert_eq!(&from_value::<Coverage>(value.clone()).unwrap(), coverage);
         }
         for refused in
-            [json!({"state": "swapped", "runsOn": "lead1-b"}), json!({"state": "moved"}), json!({"state": "Held"})]
+            [json!({"state": "swapped", "runsOn": "w1-b"}), json!({"state": "moved"}), json!({"state": "Held"})]
         {
             assert!(from_value::<Coverage>(refused.clone()).is_err(), "{refused}");
         }
         let task = json!({
             "id": "T-21", "title": "Build", "state": "working", "assignee": "w1", "result": null,
-            "changedAtMs": 1, "checked": null, "routed": null
+            "changedAtMs": 1, "routed": null
         });
         let plain: TaskView = from_value(task).unwrap();
         assert!(to_value(&plain).unwrap().get("refusal").is_none());
@@ -3576,17 +3514,9 @@ mod tests {
         for gone in ["held_retry", "HeldRetry", "moves?:", "MoveView", "backup:"] {
             assert!(!reply_ts.contains(gone), "{gone}: {reply_ts}");
         }
-        let removed = BoardReply::MemberRemoved {
-            name: name(),
-            handed_over_to: None,
-            handed_over_tasks: 0,
-            handed_over_messages: 0,
-        };
+        let removed = BoardReply::MemberRemoved { name: name() };
         let value = to_value(&removed).unwrap();
-        assert_eq!(
-            value,
-            json!({"reply": "memberRemoved", "name": "w1", "handed_over_tasks": 0, "handed_over_messages": 0})
-        );
+        assert_eq!(value, json!({"reply": "memberRemoved", "name": "w1"}));
         assert_eq!(from_value::<BoardReply>(value).unwrap(), removed);
     }
 
@@ -3608,8 +3538,8 @@ mod tests {
                 json!({"call": "taskAssign", "task_id": "T-5", "role": "worker", "tier": "complex"}),
             ),
             (
-                assign(None, Some(MemberRole::Lead), None),
-                json!({"call": "taskAssign", "task_id": "T-5", "role": "lead"}),
+                assign(None, Some(MemberRole::Designer), None),
+                json!({"call": "taskAssign", "task_id": "T-5", "role": "designer"}),
             ),
             (assign(None, None, None), json!({"call": "taskAssign", "task_id": "T-5"})),
         ] {
@@ -3869,7 +3799,7 @@ mod tests {
         assert_eq!(crate::host::PROJECT_MEMORY_CAPABILITY, "project-memory");
         assert_eq!(crate::host::TASK_CHECKS_CAPABILITY, "task-checks");
 
-        // Legacy TaskNew/TaskEdit/TaskFinish/TaskCheck/TaskView omit new fields and parse cleanly.
+        // Legacy TaskNew/TaskEdit/TaskFinish/TaskView omit new fields and parse cleanly.
         let old_new = json!({
             "call": "taskNew", "title": "Fix", "brief": "Do it", "assignee": null, "tier": null, "role": null, "needs": null
         });
@@ -3885,7 +3815,6 @@ mod tests {
             role: Some(MemberRole::Reviewer),
             needs: None,
             after: None,
-            for_feature: None,
             checks: Some(vec!["T-10".to_owned(), "T-11".to_owned()]),
             blind: true,
         };
@@ -3913,23 +3842,13 @@ mod tests {
             task_id: Some("T-5".to_owned()),
             result: "Done.".to_owned(),
             outcome: Some(TaskOutcome::Partial),
-            memory: Some(contrib.clone()),
+            memory: Some(contrib),
         };
         let finish_wire = to_value(&finish_mem).unwrap();
         assert_eq!(finish_wire["memory"]["kind"], json!("verification"));
+        assert_eq!(finish_wire["memory"]["verdict"], json!("pass"));
         assert_eq!(finish_wire["memory"]["supersedes"], json!("M-1"));
         assert_eq!(from_value::<BoardCall>(finish_wire).unwrap(), finish_mem);
-
-        let check_mem = BoardCall::TaskCheck {
-            task_id: "T-5".to_owned(),
-            what: "Verified tests.".to_owned(),
-            outcome: None,
-            memory: Some(contrib),
-        };
-        let check_wire = to_value(&check_mem).unwrap();
-        assert_eq!(check_wire["memory"]["verdict"], json!("pass"));
-        assert_eq!(check_wire["memory"]["supersedes"], json!("M-1"));
-        assert_eq!(from_value::<BoardCall>(check_wire).unwrap(), check_mem);
 
         // MemorySearch is read-only; MemorySave is a durable mutation.
         let search = BoardCall::MemorySearch {
@@ -3969,7 +3888,7 @@ mod tests {
         // TaskView additive checks & blind omit when empty/false.
         let legacy_task = json!({
             "id": "T-2", "title": "Next", "brief": "", "state": "lined", "assignee": null, "result": null,
-            "changedAtMs": 0, "checked": null, "routed": null
+            "changedAtMs": 0, "routed": null
         });
         let plain: TaskView = from_value(legacy_task.clone()).unwrap();
         assert!(plain.checks.is_empty() && !plain.blind);

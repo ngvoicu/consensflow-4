@@ -2,11 +2,11 @@
 import type { Osc7501Record } from "./Osc7501Record";
 
 /**
- * One terminal of a member's: the Chief's or a lead's own, or one task's.
+ * A standing member's own terminal or a task's terminal.
  */
 export type TerminalView = { 
 /**
- * The task it was started for (`T-<n>`); none for the Chief's or a lead's own.
+ * The task it was started for (`T-<n>`); none for a standing member's own.
  */
 task: string | null, paneId: string, 
 /**

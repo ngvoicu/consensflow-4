@@ -41,7 +41,7 @@ const chief: MemberView = {
   unread: 0, held: null, off: "paused", stopped: false, startedOn: null, restartsAtRest: false, switchingTo: null, atRest: false, note: null,
   availability: { state: "available" as const }, tier: null, terminals: [],
 };
-const task: TaskView = { id: "T-1", title: "a task", brief: "", state: "backlog", assignee: null, result: null, changedAtMs: 0, checked: null, routed: null };
+const task: TaskView = { id: "T-1", title: "a task", brief: "", state: "backlog", assignee: null, result: null, changedAtMs: 0, routed: null };
 
 /**
  * A host that lists `initial`, and closes, resumes, archives and restores as the real one does.
@@ -684,7 +684,7 @@ describe("an archived project, shown", () => {
     const words = ["Project archived.", "Restore this project to Closed before resuming."];
     expect(notRunningWords(chief, true, chief, true)).toEqual(words);
     expect(notRunningWords({ ...chief, stopped: true, off: "stopped" }, true, chief, true)).toEqual(words);
-    expect(notRunningWords({ ...chief, role: "lead", off: "ready" }, true, chief, true)).toEqual(words);
+    expect(notRunningWords({ ...chief, role: "worker", tier: "standard", off: "ready" }, true, chief, true)).toEqual(words);
     // Closed and not archived: as it was.
     expect(notRunningWords(chief, true, chief)).toEqual(["Project paused.", "Resume the project to start this terminal."]);
   });

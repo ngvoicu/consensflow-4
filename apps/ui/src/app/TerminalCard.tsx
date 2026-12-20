@@ -57,7 +57,7 @@ function CardNote({ text, tone, label, onDismiss }: { text: string; tone?: MoveW
 /**
  * One terminal card: identity, live status lamp, actions (`Switch`, which is also where a new
  * session on the same model is started, `History`, `Stop` on all but the Chief, whose terminal
- * ends with its project's Close, `Hide` on revealed Leads and workers), dismissible `MemberNote`,
+ * ends with its project's Close, `Hide` on revealed workers), dismissible `MemberNote`,
  * dismissible switch and input notes, and mounted `TerminalPane`.
  */
 export function TerminalCard({
@@ -68,7 +68,6 @@ export function TerminalCard({
   member: whole,
   counsels,
   terminal = null,
-  hidden = false,
   since,
   hostId,
   bootId,
@@ -90,8 +89,6 @@ export function TerminalCard({
   /** Active Counsel seats on the board; enables explicit copy-to-Counsel from History (`ITCS-03`). */
   counsels?: MemberView[] | undefined;
   terminal?: TerminalSlot | null;
-  /** CSS-hides unshown running Lead cards without unmounting `TerminalPane` (`#17`, `#30`). */
-  hidden?: boolean | undefined;
   since: number;
   hostId?: string | undefined;
   bootId?: string | undefined;
@@ -150,7 +147,7 @@ export function TerminalCard({
     !member.running &&
     member.off !== "starting" &&
     !restartPending(whole) &&
-    (member.stopped || member.off === "ended" || (member.role === "lead" && standing && member.off === "ready") || held !== null);
+    (member.stopped || member.off === "ended" || held !== null);
   const retry = !memberBlocked && !paused && !member.stopped && member.off !== "stopped" && member.off !== "starting" && !restartPending(whole)
     ? (limit?.retry ?? null)
     : null;
@@ -224,7 +221,6 @@ export function TerminalCard({
       data-task={task ?? undefined}
       data-focused={lit ? "true" : undefined}
       data-collapsed={collapsed ? "true" : undefined}
-      hidden={hidden || undefined}
       aria-label={`${title}'s terminal`}
       onFocusCapture={onKeys}
     >

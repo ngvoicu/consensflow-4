@@ -3,51 +3,10 @@
 use cf_proto::{MemberRole, MessageKind, TaskOutcome, TaskState, Tier, Withheld};
 use rusqlite::Row;
 
-use crate::{Check, LedgerError, Member, Message, Party, Project, Route, Task};
+use crate::{LedgerError, Member, Message, Party, Project, Route, Task};
 
 /// The store's layout as this code reads and writes it, made whole when the store is new.
-pub const SCHEMA_VERSION: i64 = 47;
-
-/// The first layout a store is brought up from (the owner, 2026-12-01: "preserve the previous
-/// board layout before asking me to put a real project on it"). A store of it or of a later
-/// one is brought up in-place to [`SCHEMA_VERSION`] by [`UPGRADES`], inside one transaction;
-/// one of an earlier layout of this alpha is refused. Each kept layout is in `layouts/`, as it
-/// was made new, never changed: a test brings each up and compares it with a new store.
-pub(crate) const KEPT_FROM: i64 = 21;
-
-/// What brings a store from one layout to the next: the first from [`KEPT_FROM`].
-pub(crate) const UPGRADES: &[&str] = &[
-    include_str!("../upgrades/22.sql"),
-    include_str!("../upgrades/23.sql"),
-    include_str!("../upgrades/24.sql"),
-    include_str!("../upgrades/25.sql"),
-    include_str!("../upgrades/26.sql"),
-    include_str!("../upgrades/27.sql"),
-    include_str!("../upgrades/28.sql"),
-    include_str!("../upgrades/29.sql"),
-    include_str!("../upgrades/30.sql"),
-    include_str!("../upgrades/31.sql"),
-    include_str!("../upgrades/32.sql"),
-    include_str!("../upgrades/33.sql"),
-    include_str!("../upgrades/34.sql"),
-    include_str!("../upgrades/35.sql"),
-    include_str!("../upgrades/36.sql"),
-    include_str!("../upgrades/37.sql"),
-    include_str!("../upgrades/38.sql"),
-    include_str!("../upgrades/39.sql"),
-    include_str!("../upgrades/40.sql"),
-    include_str!("../upgrades/41.sql"),
-    include_str!("../upgrades/42.sql"),
-    include_str!("../upgrades/43.sql"),
-    include_str!("../upgrades/44.sql"),
-    include_str!("../upgrades/45.sql"),
-    include_str!("../upgrades/46.sql"),
-    include_str!("../upgrades/47.sql"),
-];
-
-/// The layout whose upgrade makes every member independent: before its SQL runs, each former
-/// backup is given the roles it served under ([`crate::migrate`]).
-pub(crate) const INDEPENDENT_MEMBERS: i64 = 47;
+pub const SCHEMA_VERSION: i64 = 48;
 
 pub(crate) const SCHEMA: &str = "
 -- A project: a folder the person added. Its short name names it to cf4 and never changes;
@@ -70,7 +29,7 @@ CREATE TABLE projects (
 CREATE INDEX projects_dir ON projects (dir);
 -- A team member: its role, the harness it runs on, and the pass its terminal is handed.
 -- One the person stopped stays stopped when the host is started again. tier: the work tier of a
--- member that takes tasks (critical, complex, standard, light); none for a Chief or a lead.
+-- member that takes tasks (critical, complex, standard, light); none for a Chief or Counsel.
 -- model: what its launch passes (Devin's id with the effort in it, Pi's provider/id); effort: the effort picked
 -- from the model's list; model_name: the model as its harness's list names it. None of the
 -- three: the harness's own. roles: every role it holds, a JSON list, its first its role; a member
@@ -99,8 +58,7 @@ CREATE TABLE members (
 -- getting on (once for each such time). said: what its worker said as a turn ended with
 -- nothing reported, kept until they are told, in the worker's own words. given_by: the
 -- member that gave it (a coordinator), or 0 for the person: whoever gave it hears what
--- comes of it and decides on it. checked: what the Chief (or the person) recorded it
--- verified itself of a lead's finished feature; checked_by: who, 0 for the person.
+-- comes of it and decides on it.
 -- lined_seq: when it went into its worker's line, as a count over the store: the order of the
 -- line. first_given_to: the member it was first given to (0 for none), whoever has it now.
 -- route_role, route_tier: the role and tier it was given by, when the board picked its member;
@@ -121,14 +79,11 @@ CREATE TABLE tasks (
     told          INTEGER NOT NULL DEFAULT 0,
     said          TEXT,
     given_by      INTEGER NOT NULL DEFAULT 0,
-    checked       TEXT,
-    checked_by    INTEGER NOT NULL DEFAULT 0,
     lined_seq     INTEGER NOT NULL DEFAULT 0,
     first_given_to INTEGER NOT NULL DEFAULT 0,
     route_role    TEXT,
     route_tier    TEXT,
     route_asked   TEXT,
-    parent_feature_id INTEGER REFERENCES tasks(id),
     continue_from_task_id INTEGER REFERENCES tasks(id),
     outcome       TEXT CHECK (outcome IS NULL OR outcome IN ('success', 'partial', 'blocked')),
     blind         INTEGER CHECK (blind IS NULL OR blind IN (0, 1))
@@ -136,16 +91,14 @@ CREATE TABLE tasks (
 -- A message. To and from a member, or the person where none is named; from the board where
 -- from_board is set. read_at_ms is the receipt: the member's own read. said_unreached:
 -- somebody was told it did not get to its member, and is told when it is read after all.
--- withheld: kept, and never brought: 1 a Switch's hand-over that a later Switch replaced before
--- it was read; 2 declined by the person, when the board still had human approval (layout 26 and
--- before). 4: a question about a task deleted since, closed with it: never brought nor answered
--- again. 3: a Counsel's draft to the Chief, waiting for the person's approval. revision: how many
--- times its Counsel wrote such a draft again, in place; the person approves the revision reviewed.
+-- withheld: 1 a hand-over replaced before being read, 2 a declined message,
+-- 3 a Counsel draft awaiting approval, 4 a question closed by task deletion.
+-- revision: how many times its Counsel wrote such a draft again, in place; the person approves the revision reviewed.
 -- archived_task_id: the task it was about, once that task is deleted (its task_id is then none):
 -- read by its history alone, never by what is still to deliver, read or answer. Not a key: the
--- task is gone. None for every message of a task deleted before layout 40: never guessed.
+-- task is gone.
 -- subject_member_id: the member a board diagnostic/alert message is about (none for regular
--- person/member messages or pre-layout-45 rows), so sibling Counsels never read another
+-- person/member messages), so sibling Counsels never read another
 -- Counsel's board-to-person alerts.
 CREATE TABLE messages (
     id             INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -169,7 +122,7 @@ CREATE TABLE messages (
 -- its terminal, or the host, is gone: a member that outlives its tasks (the Chief) has one
 -- of its own, under task 0; a worker one for each task it holds. With the harness it was
 -- started on: a name means nothing to another harness. began_at_ms: when it was written down
--- under that name (none for one written before layout 26). launched_model, launched_effort,
+-- under that name. launched_model, launched_effort,
 -- launched_at_ms: what its last terminal was started on, and when, to tell the person's own
 -- /model in the terminal since then from the board's at a reopen.
 CREATE TABLE conversations (
@@ -197,7 +150,7 @@ CREATE TABLE reminders (
     sent_at_ms INTEGER NOT NULL,
     PRIMARY KEY (member_id, task_id)
 );
--- A Chief's or a lead's earlier conversations, each ended by a Switch: on which harness, by
+-- A Chief's earlier conversations, each ended by a Switch: on which harness, by
 -- the harness's own name for it (none where the harness had not named it), what it ran on, when
 -- it began and ended, and whether a turn of it was cut off. Read by cf4 history, from the
 -- harness's own record. archived_task_id: as a message's, the task it was of, once deleted.
@@ -224,7 +177,7 @@ CREATE TABLE turns_under_way (
     read_message INTEGER,
     cut_by       INTEGER NOT NULL DEFAULT 0
 );
--- A Chief's or a lead's Switch, asked for after its turn and not yet done: kept here so that a
+-- A Chief's Switch, asked for after its turn and not yet done: kept here so that a
 -- host started again does it. model: what its launch passes; model_name: as its list names it.
 -- skip_history: no hand-over is written to the new conversation (its earlier one is still kept).
 CREATE TABLE switches (
@@ -256,7 +209,7 @@ CREATE TABLE member_processes (
     PRIMARY KEY (member_id, boot, unique_id, version)
 );
 CREATE INDEX messages_unread ON messages (to_member, read_at_ms);
--- What was said in a Chief's or a lead's conversations, copied from each harness's own record at
+-- What was said in a Chief's conversations, copied from each harness's own record at
 -- each turn's end and at a Switch, so that it is kept when the record is not: the person's words,
 -- the coordinator's, and the summaries its harness wrote. conversation: the harness's own name
 -- for it. place: where the record had it when it was last read whole; none once the record was
@@ -291,7 +244,6 @@ CREATE INDEX tasks_of_project ON tasks (project_id, id);
 CREATE INDEX tasks_by_assignee_state ON tasks (assignee, state);
 CREATE INDEX tasks_by_given_by ON tasks (given_by);
 CREATE INDEX tasks_by_first_given_to ON tasks (first_given_to);
-CREATE INDEX tasks_by_parent_feature ON tasks (parent_feature_id);
 CREATE INDEX tasks_by_continue_from ON tasks (continue_from_task_id);
 CREATE INDEX messages_of_project_to ON messages (project_id, to_member, id);
 CREATE INDEX messages_from_kind ON messages (from_member, kind, id);
@@ -328,7 +280,7 @@ CREATE TABLE stop_protections (
     UNIQUE (host_open, pane_id, run_gen)
 );
 CREATE INDEX stop_protections_by_key ON stop_protections (member_id, task_id, proven_at_ms);
--- A task's move from one member to another that someone asked for (never the board's own), staged
+-- A task's move from one member to another that the person requested, staged
 -- before the run it leaves is stopped and made only once that stop is proven. after_turn: it
 -- waits for that run's turn to end. asked_by: who asked, 0 for the person. blocked: frozen, its
 -- stop not proven; nothing moves or starts until an explicit recovery with a matching proof.
@@ -419,10 +371,8 @@ CREATE TABLE member_block_tasks (
 );
 CREATE INDEX member_block_tasks_by_task ON member_block_tasks (task_id);
 CREATE INDEX member_block_tasks_by_not_moved_to ON member_block_tasks (not_moved_to);
--- A refused attempt whose work was moved to another member, or whose seat's runs were exchanged
--- with its backup's (before layout 47): kept for where the work came from, whatever became of the
--- refused member since. Never a block. moved_by: who moved it, 0 the person, none the board's own
--- move of an earlier build. resolved_at_ms: when it was moved; none where no build wrote it down.
+-- Retain the origin of work moved after a refusal, even after the block is resolved.
+-- moved_by identifies who moved it (0 for the person), resolved_at_ms records when.
 CREATE TABLE refusal_provenance (
     id                INTEGER PRIMARY KEY AUTOINCREMENT,
     member_id         INTEGER NOT NULL REFERENCES members(id) ON DELETE CASCADE,
@@ -602,7 +552,7 @@ pub(crate) const MEMBER_COLS: &str = "id, project_id, name, role, harness, model
      model_name, roles, left_at_ms";
 pub(crate) const TASK_COLS: &str =
     "id, project_id, title, brief, state, assignee, result, nudged, told, said, given_by, updated_at_ms, \
-     checked, checked_by, first_given_to, route_role, route_tier, route_asked, parent_feature_id, lined_seq, \
+     first_given_to, route_role, route_tier, route_asked, lined_seq, \
      continue_from_task_id, outcome, blind";
 /// A message's columns as [`message_row`] reads them, with `$task` for the task it is about.
 macro_rules! message_cols {
@@ -660,8 +610,6 @@ pub(crate) fn state_text(state: TaskState) -> &'static str {
         TaskState::Lined => "lined",
         TaskState::Done => "done",
         TaskState::Finished => "finished",
-        TaskState::Checked => "checked",
-        TaskState::Reopened => "reopened",
         TaskState::Cancelled => "cancelled",
     }
 }
@@ -675,8 +623,6 @@ pub(crate) fn state_from(text: &str) -> Result<TaskState, LedgerError> {
         "lined" => Ok(TaskState::Lined),
         "done" => Ok(TaskState::Done),
         "finished" => Ok(TaskState::Finished),
-        "checked" => Ok(TaskState::Checked),
-        "reopened" => Ok(TaskState::Reopened),
         "cancelled" => Ok(TaskState::Cancelled),
         other => Err(LedgerError::Unknown(format!("task state {other:?}"))),
     }
@@ -787,64 +733,49 @@ pub(crate) fn task_row(row: &Row<'_>) -> Raw<Task> {
     let said = row.get(9)?;
     let given_by: i64 = row.get(10)?;
     let changed: i64 = row.get(11)?;
-    let checked: Option<String> = row.get(12)?;
-    let checked_by: i64 = row.get(13)?;
-    let first_given_to: i64 = row.get(14)?;
+    let first_given_to: i64 = row.get(12)?;
     let (route_role, route_tier, route_asked): (Option<String>, Option<String>, Option<String>) =
-        (row.get(15)?, row.get(16)?, row.get(17)?);
-    let parent_feature_id: Option<i64> = row.get(18)?;
-    let lined_seq: Option<i64> = row.get(19)?;
-    let continue_from_task_id: Option<i64> = row.get(20)?;
-    let outcome = match outcome_from(row.get(21)?) {
-        Ok(outcome) => outcome,
-        Err(e) => return Ok(Err(e)),
-    };
-    let blind = match row.get::<_, Option<i64>>(22)? {
+        (row.get(13)?, row.get(14)?, row.get(15)?);
+    let lined_seq: Option<i64> = row.get(16)?;
+    let continue_from_task_id: Option<i64> = row.get(17)?;
+    let outcome = row.get(18)?;
+    let blind = match row.get::<_, Option<i64>>(19)? {
         None => None,
         Some(0) => Some(false),
         Some(1) => Some(true),
         Some(other) => return Ok(Err(LedgerError::Unknown(format!("task blind flag {other}")))),
     };
-    let parsed_role = match route_role.as_deref() {
-        Some(role) => match role_from(role) {
-            Ok(role) => Some(role),
-            Err(e) => return Ok(Err(e)),
-        },
-        None => None,
-    };
-    let route = match (parsed_role, tier_from(route_tier)) {
-        (Some(role), Ok(tier)) => match tier_from(route_asked) {
-            Ok(asked) => Some(Route { role, tier, asked }),
-            Err(e) => return Ok(Err(e)),
-        },
-        (_, Err(e)) => return Ok(Err(e)),
-        (None, Ok(_)) => None,
-    };
-    Ok(state_from(&state).map(|state| Task {
-        id,
-        project_id,
-        title,
-        brief,
-        state,
-        assignee,
-        result,
-        nudged: nudged != 0,
-        told: told != 0,
-        said,
-        given_by: (given_by != THE_PERSON).then_some(given_by),
-        changed_at_ms: u64::try_from(changed).unwrap_or(0),
-        check: checked.map(|what| Check {
-            what,
-            by: if checked_by == THE_PERSON { Party::Person } else { Party::Member(checked_by) },
-        }),
-        first_given_to: (first_given_to != 0).then_some(first_given_to),
-        route,
-        parent_feature_id,
-        lined_seq,
-        continue_from_task_id,
-        outcome,
-        blind,
-    }))
+    Ok((|| {
+        let route = match route_role {
+            None => None,
+            Some(role) => Some(Route {
+                role: role_from(&role)?,
+                tier: tier_from(route_tier)?
+                    .ok_or_else(|| LedgerError::Unknown(format!("task {id} has a route without a tier")))?,
+                asked: tier_from(route_asked)?,
+            }),
+        };
+        Ok(Task {
+            id,
+            project_id,
+            title,
+            brief,
+            state: state_from(&state)?,
+            assignee,
+            result,
+            nudged: nudged != 0,
+            told: told != 0,
+            said,
+            given_by: (given_by != THE_PERSON).then_some(given_by),
+            changed_at_ms: u64::try_from(changed).unwrap_or(0),
+            first_given_to: (first_given_to != 0).then_some(first_given_to),
+            route,
+            lined_seq,
+            continue_from_task_id,
+            outcome: outcome_from(outcome)?,
+            blind,
+        })
+    })())
 }
 
 pub(crate) fn message_row(row: &Row<'_>) -> Raw<Message> {

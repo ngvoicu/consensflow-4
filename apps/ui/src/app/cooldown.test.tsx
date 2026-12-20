@@ -79,7 +79,7 @@ const member = (name: string, over: Partial<MemberView> = {}): MemberView => ({
 // No time of its own (`changedAtMs: 0`): its card tells no age, so every timer counted here is a pause's.
 // A card's age and its one timer: `taskAge.test.tsx`.
 const task = (id: string, over: Partial<TaskView> = {}): TaskView => ({
-  id, title: "Check the menu", brief: "", state: "working", assignee: null, result: null, checked: null, changedAtMs: 0, routed: null, ...over,
+  id, title: "Check the menu", brief: "", state: "working", assignee: null, result: null, changedAtMs: 0, routed: null, ...over,
 });
 
 const key = { incident: 4, version: 3 };
@@ -194,15 +194,15 @@ afterEach(() => {
 describe("blocked members", () => {
   it("filters all roles in the Board header and keeps independent peers distinct", async () => {
     const page = await workspace(board([
-      { ...blocked("chief"), role: "chief" }, { ...blocked("c1"), role: "counsel" },
-      { ...blocked("lead1"), role: "lead" }, blocked(), member("w3-backup"), rateLimited(),
+      { ...blocked("chief"), role: "chief", tier: null }, { ...blocked("c1"), role: "counsel", tier: null },
+      { ...blocked("d1"), role: "designer", tier: "standard" }, blocked(), member("w3-backup"), rateLimited(),
     ]));
     const head = page.querySelector(".board-col .col-head")!;
     expect(button(head, "Blocked 4")?.getAttribute("aria-pressed")).toBe("false");
     expect(row(page, "w3-backup")).not.toBeNull();
     await click(head, "Blocked 4");
     expect(button(head, "Blocked 4")?.getAttribute("aria-pressed")).toBe("true");
-    for (const name of ["w3", "c1", "lead1"]) expect(row(page, name)).not.toBeNull();
+    for (const name of ["w3", "c1", "d1"]) expect(row(page, name)).not.toBeNull();
     expect(page.querySelector("tr.chief-lane")).not.toBeNull();
     expect(row(page, "w3-backup")).toBeNull();
     expect(row(page, "w4")).toBeNull();
@@ -321,7 +321,7 @@ describe("blocked members", () => {
   it("renders RecoveryActions inside blocked terminal cards and dispatches memberRetry with the member RetryKey", async () => {
     const chiefKey = { incident: 7, version: 2 };
     const counselKey = { incident: 8, version: 1 };
-    const leadKey = { incident: 9, version: 1 };
+    const designerKey = { incident: 9, version: 1 };
     const workerKey = { incident: 10, version: 3 };
     const chiefBlocked: MemberView = {
       ...blocked("chief", { key: chiefKey, actions: ["tryAgain", "scheduleRetry", "switch"] }),
@@ -333,13 +333,13 @@ describe("blocked members", () => {
       role: "counsel",
       tier: null,
     };
-    const leadBlocked: MemberView = {
-      ...blocked("lead1", { key: leadKey, actions: ["tryAgain", "switch"] }),
-      role: "lead",
-      tier: null,
+    const designerBlocked: MemberView = {
+      ...blocked("d1", { key: designerKey, actions: ["tryAgain", "switch"] }),
+      role: "designer",
+      tier: "standard",
     };
     const workerBlocked = blocked("w3", { key: workerKey, actions: ["tryAgain", "switch"] });
-    const page = await workspace(board([chiefBlocked, counselBlocked, leadBlocked, workerBlocked]));
+    const page = await workspace(board([chiefBlocked, counselBlocked, designerBlocked, workerBlocked]));
 
     const chiefOff = page.querySelector(".chief-col .terminal-off")!;
     expect(chiefOff).not.toBeNull();
@@ -357,16 +357,16 @@ describe("blocked members", () => {
     expect(button(counselOff, "Verify access")?.className).toBe("quiet-button");
     expect(button(counselOff, "Switch harness")?.className).toBe("quiet-button");
 
-    // Reveal a blocked lead and blocked worker in TerminalsColumn and verify RecoveryActions there too.
-    await act(async () => page.querySelector<HTMLButtonElement>('button[aria-label="Show @lead1\'s terminal"]')?.click());
+    // Reveal a blocked designer and blocked worker in TerminalsColumn and verify RecoveryActions there too.
+    await act(async () => page.querySelector<HTMLButtonElement>('button[aria-label="Show @d1\'s terminal"]')?.click());
     await act(async () => page.querySelector<HTMLButtonElement>('button[aria-label="Show @w3\'s terminal"]')?.click());
-    const leadOff = page.querySelector('.terminals-col .terminal-card[data-member="lead1"] .terminal-off')!;
+    const designerOff = page.querySelector('.terminals-col .terminal-card[data-member="d1"] .terminal-off')!;
     const workerOff = page.querySelector('.terminals-col .terminal-card[data-member="w3"] .terminal-off')!;
-    expect(button(leadOff, "Try again")?.className).toBe("primary-button");
+    expect(button(designerOff, "Try again")?.className).toBe("primary-button");
     expect(button(workerOff, "Try again")?.className).toBe("primary-button");
-    await click(leadOff, "Try again");
+    await click(designerOff, "Try again");
     await click(workerOff, "Try again");
-    expect(calls).toContainEqual({ call: "memberRetry", name: "lead1", key: leadKey });
+    expect(calls).toContainEqual({ call: "memberRetry", name: "d1", key: designerKey });
     expect(calls).toContainEqual({ call: "memberRetry", name: "w3", key: workerKey });
 
     // Standalone TerminalCard without recovery prop remains backward-compatible.
@@ -497,9 +497,9 @@ describe("blocked members", () => {
   });
 
   it("hides the redundant header Switch button when an expanded pane-less blocked TerminalCard renders Switch harness, and restores it when recovery does not", () => {
-    const leadBlocked: MemberView = {
-      ...blocked("lead3", { actions: ["tryAgain", "switch"] }),
-      role: "lead",
+    const counselBlocked: MemberView = {
+      ...blocked("c3", { actions: ["tryAgain", "switch"] }),
+      role: "counsel",
       tier: null,
     };
     const renderCard = (
@@ -549,7 +549,7 @@ describe("blocked members", () => {
     };
 
     // Expanded, pane-less blocked card with RecoveryActions showing Switch harness: dedupe header Switch.
-    expect(renderCard(leadBlocked)).toEqual({ headerSwitch: false, headerHistory: true, offSwitchHarness: true });
+    expect(renderCard(counselBlocked)).toEqual({ headerSwitch: false, headerHistory: true, offSwitchHarness: true });
 
     // Collapsed cards fold all header buttons and the off panel into the single-line amber status bar via dock.css
     // (no orphan header Switch overriding Try again until the user expands the card).
@@ -560,22 +560,22 @@ describe("blocked members", () => {
       '.terminal-card[data-collapsed="true"] .terminal-wrap,\n' +
       '.terminal-card[data-collapsed="true"] .terminal-off { display: none; }',
     );
-    expect(renderCard(leadBlocked, { collapsed: true })).toEqual({ headerSwitch: false, headerHistory: true, offSwitchHarness: true });
+    expect(renderCard(counselBlocked, { collapsed: true })).toEqual({ headerSwitch: false, headerHistory: true, offSwitchHarness: true });
 
     // Restored in header whenever RecoveryActions does not render Switch harness.
-    expect(renderCard({ ...leadBlocked, paneId: "p-lead3" })).toEqual({ headerSwitch: true, headerHistory: true, offSwitchHarness: false });
-    expect(renderCard({ ...leadBlocked, availability: { ...(leadBlocked.availability as Block), retrying: true } })).toEqual({
+    expect(renderCard({ ...counselBlocked, paneId: "p-c3" })).toEqual({ headerSwitch: true, headerHistory: true, offSwitchHarness: false });
+    expect(renderCard({ ...counselBlocked, availability: { ...(counselBlocked.availability as Block), retrying: true } })).toEqual({
       headerSwitch: true,
       headerHistory: true,
       offSwitchHarness: false,
     });
-    expect(renderCard(leadBlocked, { paused: true, boardPaused: true })).toEqual({ headerSwitch: true, headerHistory: true, offSwitchHarness: false });
-    expect(renderCard(leadBlocked, { archived: true, boardArchived: true })).toEqual({ headerSwitch: true, headerHistory: true, offSwitchHarness: false });
-    expect(renderCard({ ...leadBlocked, stopped: true })).toEqual({ headerSwitch: true, headerHistory: true, offSwitchHarness: false });
-    expect(renderCard(leadBlocked, { withRecovery: false })).toEqual({ headerSwitch: true, headerHistory: true, offSwitchHarness: false });
+    expect(renderCard(counselBlocked, { paused: true, boardPaused: true })).toEqual({ headerSwitch: true, headerHistory: true, offSwitchHarness: false });
+    expect(renderCard(counselBlocked, { archived: true, boardArchived: true })).toEqual({ headerSwitch: true, headerHistory: true, offSwitchHarness: false });
+    expect(renderCard({ ...counselBlocked, stopped: true })).toEqual({ headerSwitch: true, headerHistory: true, offSwitchHarness: false });
+    expect(renderCard(counselBlocked, { withRecovery: false })).toEqual({ headerSwitch: true, headerHistory: true, offSwitchHarness: false });
 
     // When host disallows switch on the block, neither button appears.
-    const noSwitch: MemberView = { ...blocked("lead3", { actions: ["tryAgain"] }), role: "lead", tier: null };
+    const noSwitch: MemberView = { ...blocked("c3", { actions: ["tryAgain"] }), role: "counsel", tier: null };
     expect(renderCard(noSwitch)).toEqual({ headerSwitch: false, headerHistory: true, offSwitchHarness: false });
   });
 
@@ -632,29 +632,29 @@ describe("blocked members", () => {
       tier: null,
       limit: { kind: "usage", heading: "Usage limit reached", providerResetMs: clockAt(14, 45) },
     };
-    const leadUnknown: MemberView = {
-      ...blocked("lead3", { sinceMs: clockAt(14, 50), actions: ["tryAgain", "switch"] }),
-      role: "lead",
-      tier: null,
+    const designerUnknown: MemberView = {
+      ...blocked("d3", { sinceMs: clockAt(14, 50), actions: ["tryAgain", "switch"] }),
+      role: "designer",
+      tier: "standard",
     };
     const healthy = member("w2");
 
-    const page = await workspace(board([chiefFuture, counselPast, leadUnknown, healthy]));
-    await act(async () => page.querySelector<HTMLButtonElement>('button[aria-label="Show @lead3\'s terminal"]')?.click());
+    const page = await workspace(board([chiefFuture, counselPast, designerUnknown, healthy]));
+    await act(async () => page.querySelector<HTMLButtonElement>('button[aria-label="Show @d3\'s terminal"]')?.click());
 
     // TerminalCard .terminal-off-meta cues (future, past, unknown reset).
     expect(page.querySelector(".chief-col .terminal-off-meta")?.textContent).toBe("Blocked since 14:20 · Est. reset 16:25");
     expect(page.querySelector('.counsel-col .terminal-card[data-member="c1"] .terminal-off-meta')?.textContent).toBe(
       "Blocked since 13:10 · Est. reset passed (14:45)",
     );
-    expect(page.querySelector('.terminals-col .terminal-card[data-member="lead3"] .terminal-off-meta')?.textContent).toBe(
+    expect(page.querySelector('.terminals-col .terminal-card[data-member="d3"] .terminal-off-meta')?.textContent).toBe(
       "Blocked since 14:50",
     );
 
-    // Compact timing cues on blocked Board rows (chief, counsel, lead) without duplicating "Blocked".
+    // Compact timing cues on blocked Board rows (chief, counsel, designer) without duplicating "Blocked".
     expect(page.querySelector("tr.chief-lane .row-timing")?.textContent).toBe("Since 14:20 · Est. reset 16:25");
     expect(row(page, "c1").querySelector(".row-timing")?.textContent).toBe("Since 13:10 · Est. reset passed (14:45)");
-    expect(row(page, "lead3").querySelector(".row-timing")?.textContent).toBe("Since 14:50");
+    expect(row(page, "d3").querySelector(".row-timing")?.textContent).toBe("Since 14:50");
     expect(row(page, "w2").querySelector(".row-timing")).toBeNull();
 
     // Clock times only — blocked timing cues never schedule countdown timers.

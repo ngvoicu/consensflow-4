@@ -93,19 +93,14 @@ participant?: string,
 /**
  * Restrict history to conversational dialogue without tool/thinking/compaction/notice noise (`ITCS-01`).
  */
-dialogue?: boolean, } | { "call": "memberTier", name: string, tier: Tier, } | { "call": "memberRemove", name: string, 
-/**
- * Active coordinator that inherits open features, owned tasks, and pending messages
- * when removing a Chief or a lead (`LEAD-15`).
- */
-handover_to?: string, } | { "call": "memberStop", name: string, } | { "call": "memberStart", name: string, } | { "call": "show", tasks?: BoardTaskFilter, } | { "call": "say", to: string, body: string, 
+dialogue?: boolean, } | { "call": "memberTier", name: string, tier: Tier, } | { "call": "memberRemove", name: string, } | { "call": "memberStop", name: string, } | { "call": "memberStart", name: string, } | { "call": "show", tasks?: BoardTaskFilter, } | { "call": "say", to: string, body: string, 
 /**
  * For a taking member holding multiple concurrent tasks, routes the note to that task's
  * terminal (`ARCH-19`).
  */
 task_id?: string, } | { "call": "taskNew", title: string, brief: string, assignee: string | null, tier: Tier | null, role: MemberRole | null, 
 /**
- * Optional prerequisite tasks (`T-<n>`) that must reach Finished/Checked before this task
+ * Optional prerequisite tasks (`T-<n>`) that must reach Finished before this task
  * is released from `lined` (`ARCH-21`).
  */
 needs?: Array<string>, 
@@ -115,11 +110,6 @@ needs?: Array<string>,
  * not available.
  */
 after?: string, 
-/**
- * The lead's feature (`T-<n>`) this task is for: named only by a lead that holds two or
- * more features at once (one sent back beside the one in hand); with one, it is that one.
- */
-for_feature?: string, 
 /**
  * Optional non-blocking task references (`T-<n>`) being checked (metadata only; max 8).
  */
@@ -132,15 +122,7 @@ blind?: boolean, } | { "call": "taskAssign", task_id: string, member?: string, r
 /**
  * Confirms or corrects how its work came out (`TO-01`); absent leaves it as it was said.
  */
-outcome?: TaskOutcome, } | { "call": "taskRework", task_id: string, note: string, } | { "call": "taskCheck", task_id: string, what: string, 
-/**
- * Confirms or corrects how the feature came out (`TO-01`); absent leaves it as it was said.
- */
-outcome?: TaskOutcome, 
-/**
- * Optional structured CF4 Memory contribution saved atomically with the check (`[OE-06]`).
- */
-memory?: MemoryContribution, } | { "call": "taskFinish", task_id: string | null, result: string, 
+outcome?: TaskOutcome, } | { "call": "taskRework", task_id: string, note: string, } | { "call": "taskFinish", task_id: string | null, result: string, 
 /**
  * How the work came out (`TO-01`); absent, a success.
  */
@@ -156,7 +138,7 @@ compact?: boolean,
 /**
  * Fetch one specific message in full under the same log authorization scope (`ITCS-01`).
  */
-message_id?: string, } | { "call": "ask", question: string, task_id: string | null, } | { "call": "answer", message_id: string, body: string, } | { "call": "roleBrief" } | { "call": "taskDelete", task_id: string, } | { "call": "tasksDeleteFinished" } | { "call": "teamNotify" } | { "call": "specsGet" } | { "call": "specsSet", on: boolean, folder: string | null, variant: SpecVariant | null, } | { "call": "projectSpecsSet", on: boolean | null, folder: string | null, variant: SpecVariant | null, } | { "call": "specsTree" } | { "call": "specsFile", path: string, } | { "call": "globalRulesGet" } | { "call": "globalRulesSet", 
+message_id?: string, } | { "call": "ask", question: string, task_id: string | null, } | { "call": "answer", message_id: string, body: string, } | { "call": "roleBrief" } | { "call": "taskDelete", task_id: string, } | { "call": "tasksDeleteFinished" } | { "call": "specsGet" } | { "call": "specsSet", on: boolean, folder: string | null, variant: SpecVariant | null, } | { "call": "projectSpecsSet", on: boolean | null, folder: string | null, variant: SpecVariant | null, } | { "call": "specsTree" } | { "call": "specsFile", path: string, } | { "call": "globalRulesGet" } | { "call": "globalRulesSet", 
 /**
  * The block for all roles: left out, it stays as it is; empty, it is cleared.
  */

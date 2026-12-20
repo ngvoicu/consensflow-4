@@ -188,7 +188,6 @@
 /* A role's group: a tinted band across the board with its role accent, name, count, and fold
    button; folded, what of it needs the person beside it, each in its state's colour (CF3 style). */
 .kanban tbody.role-group { --group-accent: var(--violet); }
-.kanban tbody.role-group[data-group="lead"] { --group-accent: #34d399; }
 .kanban tbody.role-group[data-group="worker"] { --group-accent: #a78bfa; }
 .kanban tbody.role-group[data-group="frontend"] { --group-accent: #f472b6; }
 .kanban tbody.role-group[data-group="architect"] { --group-accent: #38bdf8; }
@@ -272,7 +271,6 @@
 /* Member handles keep their original casing; only the Chief label stays uppercase. */
 .row-name { min-width: 0; font: 600 12px/1.35 var(--mono); letter-spacing: 0; overflow-wrap: anywhere; }
 tr[data-role="chief"] .row-name { font: 700 11px/1.35 var(--mono); letter-spacing: .16em; text-transform: uppercase; }
-tr[data-role="lead"] .row-name { color: #34d399; }
 tr.chief-lane { background: linear-gradient(90deg, rgba(124, 58, 237, .07), transparent 45%); }
 /* A role and tier's shared line, above the members that share it: no member's row, so it has no
    lamp and no zebra shade. A tint and an icon in its band's accent set it apart. */
@@ -447,9 +445,8 @@ button[data-retry] { max-width: 100%; white-space: normal; overflow-wrap: anywhe
 .card-title:last-child { padding-bottom: 2px; }
 .card-route { grid-area: route; padding-bottom: 6px; font: 11px var(--mono); color: var(--muted); overflow-wrap: anywhere; }
 .card:has(.card-result, .card-mark, .card-needs) .card-route { padding-bottom: 0; }
-/* Whose a lead's feature's state is: finished by its lead, checked by the Chief, sent back. */
+/* State note under a card's title (waiting, lined, cancelled). */
 .card-mark { grid-area: result; padding-bottom: 6px; font: 600 11px var(--mono); color: var(--ok); overflow-wrap: anywhere; }
-.card[data-state="reopened"] .card-mark { color: var(--amber); }
 .card[data-state="waiting"] .card-mark { color: var(--amber); font: 600 11px/1.4 var(--ui); text-wrap: balance; }
 .card[data-state="lined"] .card-mark { color: var(--muted); text-wrap: balance; }
 .card-resting {
@@ -521,8 +518,6 @@ button[data-retry] { max-width: 100%; white-space: normal; overflow-wrap: anywhe
 .card[data-state="waiting"] { --state: var(--amber); --state-ink: var(--ink); }
 .card[data-state="done"] { --state: var(--ok); --state-ink: var(--ink); }
 .card[data-state="finished"] { --state: var(--ok-dim); }
-.card[data-state="checked"] { --state: var(--ok); --state-ink: var(--ink); }
-.card[data-state="reopened"] { --state: var(--amber); --state-ink: var(--ink); }
 /* A column too narrow for the number beside the title: the number heads the card, and the
    title has the card's whole width. */
 @container (max-width: 150px) {
@@ -915,8 +910,6 @@ button[data-retry] { max-width: 100%; white-space: normal; overflow-wrap: anywhe
 .drawer[data-state="waiting"] { --state: var(--amber); --state-ink: var(--ink); }
 .drawer[data-state="done"] { --state: var(--ok); --state-ink: var(--ink); }
 .drawer[data-state="finished"] { --state: var(--ok-dim); }
-.drawer[data-state="checked"] { --state: var(--ok); --state-ink: var(--ink); }
-.drawer[data-state="reopened"] { --state: var(--amber); --state-ink: var(--ink); }
 .drawer-meta { margin: 8px 0 0; font: 11px var(--mono); color: var(--muted); overflow-wrap: anywhere; }
 /* What its route was called, where the role is called otherwise now: read, like a member's "hired as". */
 .drawer-route-origin { font-style: italic; cursor: help; }
@@ -1111,7 +1104,7 @@ details.drawer-section > summary:focus-visible { outline: 2px solid var(--accent
 /* One message: a round mark in its speaker's colour beside a bubble with who wrote to whom,
    what kind of message (when more than a note), when, and how it stands on its way; its words;
    and, small at the foot, its number and what it answers. The task's holder is violet, as work
-   under way is on the board; the Chief lavender, a lead sky, a counsel green, the person amber,
+   under way is on the board; the Chief lavender, a counsel green, the person amber,
    the board itself a dashed grey. */
 .thread-message {
   --speaker: #d4d4d8;
@@ -1128,7 +1121,6 @@ details.drawer-section > summary:focus-visible { outline: 2px solid var(--accent
 }
 .thread-message[data-speaker="assignee"] { --speaker: var(--violet); }
 .thread-message[data-speaker="chief"] { --speaker: var(--accent); }
-.thread-message[data-speaker="lead"] { --speaker: var(--sky); }
 .thread-message[data-speaker="counsel"] { --speaker: var(--ok); }
 .thread-message[data-speaker="you"] { --speaker: var(--amber); }
 .thread-message[data-kind="task"] { --kind: var(--violet); --kind-wash: rgba(167, 139, 250, .1); }

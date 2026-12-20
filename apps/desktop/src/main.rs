@@ -226,6 +226,9 @@ async fn connect_local_host(shell: &Shell) -> Result<(HostSession, HostHelloInfo
             let login = tokio::task::spawn_blocking(move || cf_host::login::environment(&env, cf_host::login::LIMIT))
                 .await
                 .unwrap_or_default();
+            let stderr_path = shell.env.cf_home().map(|h| cf_host::log::host_stderr_path(&h));
+            let stderr_before =
+                stderr_path.as_ref().and_then(|p| std::fs::metadata(p).ok().map(|m| m.len())).unwrap_or(0);
             start_host(&launch_bin, &shell.socket, &shell.env, &login)?;
             let mut tries = 0;
             loop {
@@ -233,10 +236,24 @@ async fn connect_local_host(shell: &Shell) -> Result<(HostSession, HostHelloInfo
                 match connect().await {
                     Ok(pair) => break Ok(pair),
                     Err(why) if tries >= 50 => {
-                        break Err(format!(
-                            "the host was started and does not answer on {}: {why}",
-                            shell.socket.display()
-                        ));
+                        let detail = stderr_path.as_deref().and_then(|p| std::fs::read(p).ok()).and_then(|bytes| {
+                            let slice = bytes.get(usize::try_from(stderr_before).unwrap_or(bytes.len())..)?;
+                            String::from_utf8_lossy(slice)
+                                .lines()
+                                .rev()
+                                .map(str::trim)
+                                .find(|line| !line.is_empty())
+                                .map(str::to_owned)
+                        });
+                        break Err(match detail {
+                            Some(line) => format!(
+                                "the host was started and does not answer on {} ({line})",
+                                shell.socket.display()
+                            ),
+                            None => {
+                                format!("the host was started and does not answer on {}: {why}", shell.socket.display())
+                            }
+                        });
                     }
                     Err(_) => tries += 1,
                 }

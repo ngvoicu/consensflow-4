@@ -77,7 +77,7 @@ const member = (name: string, over: Partial<MemberView> = {}): MemberView => ({
   atRest: false,
   note: null,
   availability: { state: "available" as const },
-  tier: over.role === "chief" || over.role === "lead" ? null : "standard",
+  tier: over.role === "chief" || over.role === "counsel" ? null : "standard",
   terminals: [],
   ...over,
 });
@@ -90,7 +90,6 @@ const task = (id: string, state: TaskView["state"] = "working", over: Partial<Ta
   assignee: "w1",
   result: null,
   changedAtMs: 1,
-  checked: null,
   routed: null,
   ...over,
 });
@@ -1148,7 +1147,7 @@ describe("the last project removed from elsewhere", () => {
         }
         if (call.call === "logPage") return answerPage(LOG, call);
         if (call.call === "harnesses") {
-          return { kind: "board", reply: { reply: "harnesses", harnesses: [{ id: "pi", displayName: "Pi", installed: true, canGenerateImages: false, supportsMcp: true }] } };
+          return { kind: "board", reply: { reply: "harnesses", harnesses: [{ id: "pi", displayName: "Pi", installed: true, supportsMcp: true }] } };
         }
         if (call.call === "models") {
           return {

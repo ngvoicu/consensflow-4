@@ -12,11 +12,10 @@
 //! word only such a hook held was answered by Devin 3000.16.11, and Muse Code 1.4.25 kept
 //! the text alone as a developer block of the session (2026-12-03).
 //!
-//! A Chief's, a lead's or a Counsel's terminal has one more hook, `cf4 session-role --turn`, that
-//! runs as each turn starts and hands it what changed of its team since it was last told
-//! (`BCC-05`), and a word to read its role brief first where its session was not given it as it
-//! is now: Claude Code's and Muse Code's `UserPromptSubmit`, agy's `PreInvocation`, and Pi's
-//! door's `before_agent_start`. It asks nothing between turns.
+//! For the Chief and Counsel, `cf4 session-role --turn` delivers team changes and prompts the
+//! member to read an updated role brief (`BCC-05`). Supported hooks are Claude Code's and Muse
+//! Code's `UserPromptSubmit`, agy's `PreInvocation` and the Pi extension's `before_agent_start`.
+//! The hook makes no board requests between turns.
 //!
 //! An agy terminal has one that runs as each turn ends, `cf4 session-role --stop`
 //! ([`crate::agy::stop_answer`]), which asks no host.
@@ -559,7 +558,7 @@ mod tests {
         assert_eq!(session_id_of(event(",\"invocationNum\":0").as_bytes()).as_deref(), Some("c1"));
     }
 
-    const ROLE: &str = "You are a lead on a ConsensFlow board.\nSay \"hi\".";
+    const ROLE: &str = "You are a worker on a ConsensFlow board.\nSay \"hi\".";
     const INSTEAD: &str = "Your role brief is too long to give here: read it with: cf4 role.";
 
     #[test]
@@ -695,7 +694,7 @@ mod tests {
     /// Code's `UserPromptSubmit` answer.
     #[test]
     fn the_turns_answer_is_what_its_harness_reads_as_a_turn_starts() {
-        const NEWS: &str = "The team changed since you last saw it:\n+ @lead2: lead on \"claude\"";
+        const NEWS: &str = "The team changed since you last saw it:\n+ @w2: worker on \"claude\"";
         let agy = |number: u64| {
             json!({ "hookEventName": "PreInvocation", "conversationId": "c1", "invocationNum": number }).to_string()
         };

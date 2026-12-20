@@ -1,4 +1,4 @@
-//! A Chief's or a lead's history: its conversations, the earlier ones and the one it is in, as
+//! A standing seat's history: its conversations, the earlier ones and the one it is in, as
 //! `cf4 history` pages them
 //! (ConsensFlow 3's `handoff/pages.rs`). A page is no more than every harness's tool shows of a
 //! command's output whole (Codex keeps about 10 KiB and 256 lines): the newest page first, each
@@ -226,13 +226,13 @@ mod tests {
     #[test]
     fn a_short_history_is_one_page_oldest_first() {
         let pages = pages(
-            "lead1",
-            &[told("── first ──", &["The person: hi", "lead1: hello"]), told("── second ──", &["The person: again"])],
+            "chief",
+            &[told("── first ──", &["The person: hi", "chief: hello"]), told("── second ──", &["The person: again"])],
         );
         assert_eq!(pages.len(), 1);
         assert_eq!(
             pages[0],
-            "The history of lead1, page 1 of 1: the most recent.\n\n── first ──\n\nThe person: hi\n\nlead1: hello\n\n── second ──\n\nThe person: again\n"
+            "The history of chief, page 1 of 1: the most recent.\n\n── first ──\n\nThe person: hi\n\nchief: hello\n\n── second ──\n\nThe person: again\n"
         );
     }
 
@@ -262,8 +262,8 @@ mod tests {
 
     #[test]
     fn an_entry_too_long_for_a_page_is_cut_into_parts_said_to_go_on() {
-        let long = format!("lead1: {}", "word ".repeat(4_000));
-        let pages = pages("lead1", &[told("── one ──", &[&long])]);
+        let long = format!("chief: {}", "word ".repeat(4_000));
+        let pages = pages("chief", &[told("── one ──", &[&long])]);
         assert!(pages.len() >= 3);
         for page in &pages {
             assert!(page.len() <= PAGE_BYTES && page.lines().count() <= PAGE_LINES);
@@ -272,28 +272,28 @@ mod tests {
             pages.iter().any(|page| page.contains("(it goes on)"))
                 && pages.iter().any(|page| page.contains("(going on)"))
         );
-        let lines = format!("lead1: {}", "a line\n".repeat(500));
+        let lines = format!("chief: {}", "a line\n".repeat(500));
         for page in pages_of(&lines) {
             assert!(page.lines().count() <= PAGE_LINES, "{}", page.lines().count());
         }
     }
 
     fn pages_of(entry: &str) -> Vec<String> {
-        pages("lead1", &[told("── one ──", &[entry])])
+        pages("chief", &[told("── one ──", &[entry])])
     }
 
     #[test]
     fn a_find_says_the_entries_that_hold_the_words_any_case_under_their_heading() {
         let history = [
-            told("── first ──", &["The person: Use the word HI.", "lead1: done"]),
+            told("── first ──", &["The person: Use the word HI.", "counsel: done"]),
             told("── second ──", &["The person: no"]),
         ];
-        let found = found("lead1", &history, "hi");
+        let found = found("chief", &history, "hi");
         assert_eq!(
             found,
-            ["What lead1's history says of \"hi\", page 1 of 1.\n\n── first ──\n\nThe person: Use the word HI.\n"]
+            ["What chief's history says of \"hi\", page 1 of 1.\n\n── first ──\n\nThe person: Use the word HI.\n"]
         );
-        assert_eq!(super::found("lead1", &history, "absent"), ["Nothing in lead1's history says \"absent\".\n"]);
-        assert_eq!(pages("lead1", &[]), ["lead1 has no earlier conversation: no Switch has ended one.\n"]);
+        assert_eq!(super::found("chief", &history, "absent"), ["Nothing in chief's history says \"absent\".\n"]);
+        assert_eq!(pages("chief", &[]), ["chief has no earlier conversation: no Switch has ended one.\n"]);
     }
 }

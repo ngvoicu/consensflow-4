@@ -33,7 +33,6 @@ until_model() {
 }
 
 slots_checked_in_the_form() {
-  [ "$ROLE" != designer ] || fail "SCENARIO=slots needs w1 in a slot with a tier: ROLE=designer has none"
   until_page "wide New project dialog without Suggest a team" "return document.querySelector('dialog[open].dialog-wide') !== null && ![...document.querySelectorAll('dialog[open] button')].some((b) => /Suggest a team|Add a worker/.test(b.textContent))"
   door "$GRID_JS" > "$OUT/new-project-grid.json" || fail "the New project grid could not be read"
   pass "S1 New project uses dialog-wide Leadership + Hire/Fire slot grid with no Suggest a team or Add a worker"

@@ -1,10 +1,10 @@
 #!/bin/sh
 # One complete run inside the built window, against real agents: a plain-folder project with a
-# Chief, one Lead and one standard worker made with the New project form; the Lead's question left waiting
+# Chief and one standard worker made with the New project form; the Chief's question left waiting
 # for you while the app quits and the host stops, still there when it opens again, and answered
-# in the inbox; the work given by role and tier; a wrong file sent back from the feature's card;
-# the correction checked; then closed, quit, stopped and opened once more with the history the
-# same byte for byte, the Lead asked what it remembers, and the Lead switched from its card. The
+# in the inbox; the work given by role and tier; a wrong file sent back from the task's card;
+# the correction accepted; then closed, quit, stopped and opened once more with the history the
+# same byte for byte, the Chief asked what it remembers, and the Chief switched from its card. The
 # board has no human approval (the owner, 2026-12-02). Every team member acts without asking
 # first, as its harness's adapter starts it: a harness's question in a terminal fails the run,
 # but for Claude Code's own dialogs, closed with Esc, choosing nothing. A question to trust a
@@ -37,20 +37,17 @@
 #                   Uses the New project and Project settings forms without giving any tasks.
 #   SCENARIO=resume send back work, stop its member while a question waits, answer it and
 #                   explicitly resume the same member. A second member must not take it over.
-#   SCENARIO=team   a whole team instead (scripts/live/app-run-team.sh): a Chief on Claude Code, leads
-#                   on Codex and Pi, team members on Muse Code and Claude Code, building a small
+#   SCENARIO=team   a whole team instead (scripts/live/app-run-team.sh): a Chief on Claude Code,
+#                   Counsel on Codex, and team members on Pi and Claude Code, building a small
 #                   package from one brief to the Chief, with a restart mid-work; run it with
 #                   PROJECT_DIR=~/cf4-claude-check and the harness claude
-#   SCENARIO=leads  the whole team with three leads (scripts/live/app-run-team.sh): lead3 working
-#                   directly without delegating (DIRECT_LEADS), two team members shared by lead1 and lead2, and the restart while
-#                   the Chief's question of the version waits for you; run it as SCENARIO=team
-#   SCENARIO=memory a Chief and a lead instead (scripts/live/app-run-memory.sh): a decision typed into
-#                   each one's terminal, both switched to another harness (TO=codex), a restart,
+#   SCENARIO=memory a Chief and a Counsel instead (scripts/live/app-run-memory.sh): a decision typed
+#                   into each one's terminal, both switched to another harness (TO=codex), a restart,
 #                   their old records moved aside (and put back); each new one finds its decision
 #                   with cf4 history and tells you, and both histories say what is missing
-#   SLASH=1         also type "/" alone in the Lead's terminal: the harness's own menu of slash
+#   SLASH=1         also type "/" alone in the Chief's terminal: the harness's own menu of slash
 #                   commands must open; Esc closes it (SLASH_ONLY=1: only the team and that)
-#   OWN_MODEL=<m>   also type the harness's own "/model <m>" into the Lead's terminal, take one turn
+#   OWN_MODEL=<m>   also type the harness's own "/model <m>" into the Chief's terminal, take one turn
 #                   on it, and check that a reopen keeps it (the harness may save it in its own
 #                   settings: their times are noted)
 #   OWN_MODEL_ONLY=1 with OWN_MODEL: only the team and that check, nothing between
@@ -63,7 +60,7 @@
 # run (settings-before.txt, settings-after.txt), and whether they changed, in the verdict.
 #
 # What it saw is kept in the run's folder (its path is printed first): verdict.txt, steps.log,
-# messages and boards at each reopen, the Lead's last screen. It ends 0 only when every step passed.
+# messages and boards at each reopen, the Chief's last screen. It ends 0 only when every step passed.
 set -eu
 
 ROOT=$(cd "$(dirname "$0")/../.." && pwd)
@@ -174,15 +171,15 @@ fi
 
 # printf, not echo: sh's echo takes the \c of a Windows path as "say no more".
 log() { printf '%s\n' "$*" >> "$OUT/steps.log"; }
-# A question about the board, in Python: b is the board; T(id), M(name) and F() (the Lead's
-# feature) find one thing on it; ready(name) is a member whose harness says it waits for input:
+# A question about the board, in Python: b is the board; T(id), M(name) and F() (w1's task)
+# find one thing on it; ready(name) is a member whose harness says it waits for input:
 # idle when it starts, done when a turn has ended.
 q() {
   cf --json board | python3 -c "import json,sys
 b=json.load(sys.stdin)['board']
 T=lambda i: next((t for t in b['tasks'] if t['id']==i), None)
 M=lambda n: next((m for m in b['members'] if m['name']==n), None)
-F=lambda: next((t for t in b['tasks'] if t['assignee']=='lead1'), None)
+F=lambda: next((t for t in b['tasks'] if t['assignee']=='w1'), None)
 ready=lambda n: (M(n)['status'] or {}).get('state') in ('idle', 'done')
 $1"
 }
@@ -395,17 +392,17 @@ host_down() {
   done
   [ -z "$pids" ] || HOST_ENDED="host process $pids ended"
 }
-# Waits until the Lead's feature is finished; a question to the person on the way, or a finish
+# Waits until w1's task is done; a question to the person on the way, or a report
 # with the wrong file, fails at once.
-until_finished() {
+until_done() {
   n=0
   while [ "$n" -lt "$LIMIT" ]; do
     state=$(q "f=F(); print((f['state'] if f else 'none') + ' ' + str(b['unreadForYou']))")
     set -- $state
-    if [ "$1" = finished ]; then
+    if [ "$1" = "done" ]; then
       get_file hello.txt > "$OUT/hello.txt" 2> /dev/null || true
       python3 -c "import sys; sys.exit(0 if open(sys.argv[1], 'rb').read() in (b'hi', b'hi\n', b'hi\r\n') else 1)" "$OUT/hello.txt" \
-        || fail "the feature was finished with hello.txt holding $(od -c "$OUT/hello.txt" | head -1)"
+        || fail "the task was reported done with hello.txt holding $(od -c "$OUT/hello.txt" | head -1)"
       return 0
     fi
     if [ "$2" -gt 0 ]; then fail "an unexpected question came to you: $(cf inbox 2>&1 | head -3)"; fi
@@ -413,7 +410,7 @@ until_finished() {
     sleep 2
     n=$((n + 2))
   done
-  fail "the feature was not finished within $LIMIT s"
+  fail "the task was not reported done within $LIMIT s"
 }
 
 if [ "${BUILD:-1}" != 0 ]; then build_all; fi
@@ -425,8 +422,7 @@ role_slot_words() {
   case "$1" in
     frontend) echo "${2:-standard} frontend designer" ;;
     architect) echo "${2:-standard} architect / advisor" ;;
-    designer) echo "image designer" ;;
-    lead) echo "lead" ;;
+    designer) echo "${2:-standard} image designer" ;;
     *) echo "${2:-standard} $1" ;;
   esac
 }
@@ -436,11 +432,11 @@ open_hire() {
   sleep 0.5
 }
 
-# The whole team instead, or three leads: a scenario of its own from its own team, which ends the run.
-if [ "${SCENARIO:-}" = team ] || [ "${SCENARIO:-}" = leads ]; then
+# The whole team instead: a scenario of its own from its own team, which ends the run.
+if [ "${SCENARIO:-}" = team ]; then
   . "$ROOT/scripts/live/app-run-team.sh"
 fi
-# What you said to a Chief and a lead, kept by the board: its own team too, and it ends the run.
+# What you said to a Chief and Counsel, kept by the board: its own team too, and it ends the run.
 if [ "${SCENARIO:-}" = memory ]; then
   . "$ROOT/scripts/live/app-run-memory.sh"
 fi
@@ -468,59 +464,54 @@ door "window.__t.set('input[name=directory]', $(printf '%s' "$PROJECT" | python3
   || fail "the project folder could not be set"
 sleep 0.5
 PICKED=$(pick_member_in_form "the Chief")
-open_hire lead
-pick_member_in_form "lead 1" > /dev/null
 open_hire "$OWN_SLOT"
 door "window.__t.set('input[aria-label=\"Name of worker 1\"]', 'w1'); return 1" > /dev/null || fail "could not name w1"
-if [ "$ROLE" != designer ]; then
-  pick_member_in_form "worker 1" > /dev/null
-fi
+pick_member_in_form "worker 1" > /dev/null
 log "picked from $HARNESS's list: $PICKED"
 if [ "${SCENARIO:-}" = slots ]; then
   . "$ROOT/scripts/live/app-run-slots.sh"
   slots_checked_in_the_form
 fi
 door "window.__t.btn('Start project', 'dialog'); return 1" > /dev/null || fail "Start project was not pressed"
-wait_for 60 "chief to start with the project" "M('chief') and M('chief')['running'] and M('lead1') is not None"
-holds "M('w1')['role']=='$ROLE' and ('$ROLE'=='designer' or M('w1')['tier']=='standard')" || fail "w1 is not a standard $ROLE"
-holds "M('chief')['args']==[] and M('lead1')['args']==[] and M('w1')['args']==[]" || fail "a member was given arguments"
-pass "1 team: Chief, one Lead ($HARNESS), and one standard $ROLE from the New project form; model picked from $HARNESS's list: $PICKED; no arguments"
-# What lead1 runs on, as the board has it: a reopen leaves it so, with no "picked in its
+wait_for 60 "chief to start with the project" "M('chief') and M('chief')['running'] and M('w1') is not None"
+holds "M('w1')['role']=='$ROLE' and M('w1')['tier']=='standard'" || fail "w1 is not a standard $ROLE"
+holds "M('chief')['args']==[] and M('w1')['args']==[]" || fail "a member was given arguments"
+pass "1 team: Chief ($HARNESS), and one standard $ROLE from the New project form; model picked from $HARNESS's list: $PICKED; no arguments"
+# What chief runs on, as the board has it: a reopen leaves it so, with no "picked in its
 # terminal" (nobody typed a /model here).
-RUNS1=$(q "print((M('lead1')['modelName'] or M('lead1')['model'] or '') + ' ' + (M('lead1')['effort'] or ''))")
+RUNS1=$(q "print((M('chief')['modelName'] or M('chief')['model'] or '') + ' ' + (M('chief')['effort'] or ''))")
 
-# The harness's own slash commands, in the Lead's terminal: "/" alone opens its menu of them;
+# The harness's own slash commands, in the Chief's terminal: "/" alone opens its menu of them;
 # Esc closes it. No turn is taken, and nothing is chosen.
 if [ -n "${SLASH:-}" ]; then
-  holds "M('lead1')['running']" || cf team start lead1 > /dev/null
-  wait_for 120 "lead1 to be at rest before /" "ready('lead1')"
-  cf screen lead1 > "$OUT/lead1-screen-before-slash.txt" 2>&1 || true
-  door "return window.__t.type('lead1', '/')" > /dev/null || fail "/ could not be typed in lead1's terminal"
+  wait_for 120 "chief to be at rest before /" "ready('chief')"
+  cf screen chief > "$OUT/chief-screen-before-slash.txt" 2>&1 || true
+  door "return window.__t.type('chief', '/')" > /dev/null || fail "/ could not be typed in chief's terminal"
   sleep 3
-  cf screen lead1 > "$OUT/lead1-screen-slash.txt" 2>&1 || true
-  door "return window.__t.type('lead1', '\u001b')" > /dev/null || fail "Esc could not be typed"
+  cf screen chief > "$OUT/chief-screen-slash.txt" 2>&1 || true
+  door "return window.__t.type('chief', '\u001b')" > /dev/null || fail "Esc could not be typed"
   sleep 1
   # Where Esc closed the menu and left the "/" in the input (Pi does), it is taken back.
   LONE_SLASH='^[^/[:alnum:]]*/ *$'
-  if cf screen lead1 2> /dev/null | grep -qE "$LONE_SLASH"; then
-    door "return window.__t.type('lead1', '\u007f')" > /dev/null
+  if cf screen chief 2> /dev/null | grep -qE "$LONE_SLASH"; then
+    door "return window.__t.type('chief', '\u007f')" > /dev/null
     sleep 1
   fi
-  cf screen lead1 > "$OUT/lead1-screen-after-slash.txt" 2>&1 || true
-  ! grep -qE "$LONE_SLASH" "$OUT/lead1-screen-after-slash.txt" || fail "a / stayed in lead1's input after the menu was closed (lead1-screen-after-slash.txt)"
+  cf screen chief > "$OUT/chief-screen-after-slash.txt" 2>&1 || true
+  ! grep -qE "$LONE_SLASH" "$OUT/chief-screen-after-slash.txt" || fail "a / stayed in chief's input after the menu was closed (chief-screen-after-slash.txt)"
   # Only what "/" brought: a word of the screen from before (the folder's path) is no command.
   words_of() { grep -oE '(^|[[:space:]])/[a-z][a-z-]+' "$1" | tr -d ' \t' | sort -u; }
-  SEEN=$(words_of "$OUT/lead1-screen-slash.txt" | comm -23 - "$(words_of "$OUT/lead1-screen-before-slash.txt" > "$OUT/.before-words"; echo "$OUT/.before-words")" | head -8 | tr '\n' ' ')
+  SEEN=$(words_of "$OUT/chief-screen-slash.txt" | comm -23 - "$(words_of "$OUT/chief-screen-before-slash.txt" > "$OUT/.before-words"; echo "$OUT/.before-words")" | head -8 | tr '\n' ' ')
   rm -f "$OUT/.before-words"
   # A menu that lists its commands without the "/" (Pi's): a new line's first word, then its
   # description after two spaces or more.
   if [ "$(printf '%s' "$SEEN" | wc -w)" -lt 3 ]; then
-    SEEN=$(grep -vxF -f "$OUT/lead1-screen-before-slash.txt" "$OUT/lead1-screen-slash.txt" \
+    SEEN=$(grep -vxF -f "$OUT/chief-screen-before-slash.txt" "$OUT/chief-screen-slash.txt" \
       | sed -nE 's/^[[:space:]→>›❯*]*([a-z][a-z-]+)[[:space:]]{2,}[^[:space:]].*/\/\1/p' | head -8 | tr '\n' ' ')
   fi
-  [ "$(printf '%s' "$SEEN" | wc -w)" -ge 3 ] || fail "typing / showed no menu of $HARNESS's own commands (lead1-screen-slash.txt)"
-  holds "ready('lead1')" || fail "lead1 is not at rest after the menu was closed: a turn began (lead1-screen-after-slash.txt)"
-  pass "slash: / in lead1's terminal opened $HARNESS's own menu of commands ($SEEN); Esc closed it, no turn taken"
+  [ "$(printf '%s' "$SEEN" | wc -w)" -ge 3 ] || fail "typing / showed no menu of $HARNESS's own commands (chief-screen-slash.txt)"
+  holds "ready('chief')" || fail "chief is not at rest after the menu was closed: a turn began (chief-screen-after-slash.txt)"
+  pass "slash: / in chief's terminal opened $HARNESS's own menu of commands ($SEEN); Esc closed it, no turn taken"
   [ -z "${SLASH_ONLY:-}" ] || finish 0
 fi
 
@@ -535,15 +526,14 @@ if [ "${SCENARIO:-}" = slots ]; then
 fi
 
 if [ -z "${OWN_MODEL_ONLY:-}" ]; then
-# 2. The brief, typed into the Lead's terminal; the Lead asks first.
-holds "M('lead1')['running']" || cf team start lead1 > /dev/null
-wait_for 120 "lead1 to be idle before it is typed to" "ready('lead1')"
-door "return window.__t.type('lead1', 'Please get a file named hello.txt added to this project, holding a single word. Before anything else, ask me which word with cf4 ask, and wait for my answer. Then put the feature on the board, give the writing of the file to a standard worker by its tier (not by name), read the file yourself when it reports, and finish the feature. Any later change to the file also goes to a standard worker by tier.')" > /dev/null || fail "lead1's terminal could not be typed in"
+# 2. The brief, typed into the Chief's terminal; the Chief asks first.
+wait_for 120 "chief to be idle before it is typed to" "ready('chief')"
+door "return window.__t.type('chief', 'Please get a file named hello.txt added to this project, holding a single word. Before anything else, ask me which word with cf4 ask, and wait for my answer. Then put the task on the board for a standard worker by role and tier (not by name), wait for the worker to report, and leave the task done for me to review instead of accepting it. Any later change to the file also goes to a standard worker by tier.')" > /dev/null || fail "chief's terminal could not be typed in"
 sleep 1
-door "return window.__t.type('lead1', '\r')" > /dev/null
-wait_for "$LIMIT" "lead1's question" "b['unreadForYou']>0"
-cf messages --all | grep -q "^m-1 · question from lead1 to you" || fail "the first message is not lead1's question to you"
-pass "2 brief typed; lead1 asked you first: $(cf messages --all | sed -n 2p)"
+door "return window.__t.type('chief', '\r')" > /dev/null
+wait_for "$LIMIT" "chief's question" "b['unreadForYou']>0"
+cf messages --all | grep -q "^m-1 · question from chief to you" || fail "the first message is not chief's question to you"
+pass "2 brief typed; chief asked you first: $(cf messages --all | sed -n 2p)"
 
 # 3. The app quit and the host stopped while the question waits for you; opened again, it waits
 # still, in For you.
@@ -557,12 +547,12 @@ holds "b['unreadForYou']==1" || fail "the question does not wait for you after t
 STRIP=$(door "return window.__t.text('.foryou .strip[data-kind=question] .strip-title')")
 [ "$(door "return window.__t.text('.foryou .strip[data-kind=question]').length")" = 1 ] || fail "the reopened window does not show the waiting question"
 log "the reopened window's For you: $STRIP"
-pass "3 pending work intact: app quit and host stopped with lead1's question waiting ($HOST_ENDED); opened again, it still waits, shown in For you: $STRIP"
+pass "3 pending work intact: app quit and host stopped with chief's question waiting ($HOST_ENDED); opened again, it still waits, shown in For you: $STRIP"
 if [ "$(door "return document.querySelectorAll('.paused').length")" != 0 ]; then
   door "window.__t.btn('Resume'); return 1" > /dev/null || fail "Resume was not pressed"
   log "pressed Resume after the restart"
 fi
-wait_for 120 "lead1 to come back ready" "M('lead1')['running'] and ready('lead1')"
+wait_for 120 "chief to come back ready" "M('chief')['running'] and ready('chief')"
 
 # 4. The answer, in the inbox.
 door "window.__t.btn('Read it'); return 1" > /dev/null
@@ -570,49 +560,42 @@ sleep 1.5
 door "window.__t.set('input[aria-label^=\"Your answer to\"]', 'hi'); window.__t.btn('Answer', 'dialog'); return 1" > /dev/null || fail "the answer could not be given"
 sleep 1
 door "window.__t.btn('Close', 'dialog'); return 1" > /dev/null
-cf messages --all | grep -q "^m-2 · answer from you to lead1" || fail "no answer from you to lead1"
+cf messages --all | grep -q "^m-2 · answer from you to chief" || fail "no answer from you to chief"
 pass "4 question answered in the inbox after the restart"
 
 # 5. The work, given by role and tier; the worker starts.
-wait_for "$LIMIT" "lead1 to give the work out" "any(t['assignee']=='w1' for t in b['tasks'])"
+wait_for "$LIMIT" "chief to give the work out" "any(t['assignee']=='w1' for t in b['tasks'])"
 ROUTED=$(q "print('yes' if any(t['routed'] and t['routed']['role']=='worker' and t['routed']['tier']=='standard' for t in b['tasks']) else 'no')")
 wait_for 60 "w1 to start" "M('w1')['running']"
-pass "5 assign: lead1 gave the writing to w1, by role and tier: $ROUTED; w1 started"
+pass "5 assign: chief gave the writing to w1, by role and tier: $ROUTED; w1 started"
 
-# 6. The feature finished, with the right file.
-until_finished
-FEATURE=$(q "print(F()['id'])")
-[ "$(cf messages --all | grep -c "^m-[0-9]* · result from lead1 to you · $FEATURE")" = 1 ] || fail "not one result from lead1 to you"
-door "window.__t.btn('Read it'); return 1" > /dev/null
-sleep 1.5
-door "window.__t.btn('Close', 'dialog'); return 1" > /dev/null
-pass "6 $FEATURE finished by lead1 with hello.txt holding hi; its one result read in the inbox"
+# 6. The task reported done, with the right file.
+until_done
+TASK=$(q "print(F()['id'])")
+[ "$(cf messages --all | grep -c "^m-[0-9]* · result from w1 to chief · $TASK")" = 1 ] || fail "not one result from w1 to chief"
+pass "6 $TASK reported done by w1 with hello.txt holding hi"
 
-# 7. A wrong file, sent back from the feature's card.
+# 7. A wrong file, sent back from the task's card.
 put_file hello.txt 'hi!\n'
-door "window.__t.card('$FEATURE'); return 1" > /dev/null || fail "$FEATURE's card could not be opened"
+door "window.__t.card('$TASK'); return 1" > /dev/null || fail "$TASK's card could not be opened"
 sleep 1
-door "window.__t.set('textarea[aria-label=\"The defect, and how to see it\"]', 'hello.txt holds hi! (with an exclamation mark): it must hold exactly hi.'); window.__t.btn('Send it back', '.drawer'); return 1" > /dev/null \
+door "window.__t.set('textarea[aria-label=\"What to change\"]', 'hello.txt holds hi! (with an exclamation mark): it must hold exactly hi.'); window.__t.btn('Send it back', '.drawer'); return 1" > /dev/null \
   || fail "the defect could not be sent back"
 sleep 1
 door "window.__t.btn('Close', '.drawer'); return 1" > /dev/null || true
-wait_for 10 "$FEATURE to be reopened" "F()['state']=='reopened'"
-pass "7 wrong file sent back from $FEATURE's card; $FEATURE reopened"
+wait_for 10 "$TASK to be sent back" "F()['state'] in ('queued', 'working')"
+pass "7 wrong file sent back from $TASK's card"
 
-# 8. The correction, finished and checked.
-until_finished
-door "window.__t.btn('Read it'); return 1" > /dev/null
-sleep 1.5
-door "window.__t.btn('Close', 'dialog'); return 1" > /dev/null
-door "window.__t.card('$FEATURE'); return 1" > /dev/null
+# 8. The correction, reported done and accepted from its card.
+until_done
+door "window.__t.card('$TASK'); return 1" > /dev/null
 sleep 1
-door "window.__t.set('textarea[aria-label=\"What you verified yourself, and how\"]', 'I read hello.txt after the fix: it holds exactly hi.'); window.__t.btn('Record the check', '.drawer'); return 1" > /dev/null \
-  || fail "the check could not be recorded"
+door "window.__t.btn('Accept its result', '.drawer'); return 1" > /dev/null \
+  || fail "the task could not be accepted"
 sleep 1.5
-door "return window.__t.text('.drawer-meta')[0]" | grep -q "Checked by you" || fail "the drawer does not say Checked by you"
 door "window.__t.btn('Close', '.drawer'); return 1" > /dev/null || true
-holds "F()['state']=='checked'" || fail "$FEATURE is not checked"
-pass "8 correction finished by lead1 and checked by you from its card"
+holds "F()['state']=='finished'" || fail "$TASK is not finished"
+pass "8 correction reported done by w1 and accepted by you from its card"
 
 # 9. Closed, quit, host stopped, opened again and resumed: the history is the same.
 cf board > "$OUT/board-before.txt"
@@ -623,26 +606,26 @@ quit_window
 host_down
 window_up
 door "window.__t.btn('Resume'); return 1" > /dev/null || fail "Resume was not pressed"
-wait_for 120 "lead1 to come back ready" "M('lead1')['running'] and ready('lead1')"
+wait_for 120 "chief to come back ready" "M('chief')['running'] and ready('chief')"
 cf board > "$OUT/board-after.txt"
 cf messages --all > "$OUT/messages-after.txt"
 cmp -s "$OUT/messages-before.txt" "$OUT/messages-after.txt" || fail "the messages changed across the reopen"
-holds "F()['state']=='checked'" || fail "$FEATURE is not checked after the reopen"
-RUNS11=$(q "print((M('lead1')['modelName'] or M('lead1')['model'] or '') + ' ' + (M('lead1')['effort'] or ''))")
-[ "$RUNS11" = "$RUNS1" ] || fail "lead1 runs on $RUNS11 after the reopens, not $RUNS1 as it was given"
-holds "'picked in its terminal' not in (M('lead1')['note'] or '')" || fail "lead1 is said to run on a model picked in its terminal: $(q "print(M('lead1')['note'])")"
-pass "9 reopened with history intact ($HOST_ENDED): $(grep -c '^m-' "$OUT/messages-after.txt") messages the same byte for byte; $FEATURE still checked; lead1 still on $RUNS1"
+holds "F()['state']=='finished'" || fail "$TASK is not finished after the reopen"
+RUNS11=$(q "print((M('chief')['modelName'] or M('chief')['model'] or '') + ' ' + (M('chief')['effort'] or ''))")
+[ "$RUNS11" = "$RUNS1" ] || fail "chief runs on $RUNS11 after the reopens, not $RUNS1 as it was given"
+holds "'picked in its terminal' not in (M('chief')['note'] or '')" || fail "chief is said to run on a model picked in its terminal: $(q "print(M('chief')['note'])")"
+pass "9 reopened with history intact ($HOST_ENDED): $(grep -c '^m-' "$OUT/messages-after.txt") messages the same byte for byte; $TASK still finished; chief still on $RUNS1"
 
-# 10. What the Lead remembers.
-door "return window.__t.type('lead1', 'Without using any tool: which word did I choose for hello.txt, and what defect did I send back? Answer in one short line.')" > /dev/null
+# 10. What the Chief remembers.
+door "return window.__t.type('chief', 'Without using any tool: which word did I choose for hello.txt? Answer in one short line.')" > /dev/null
 sleep 1
-door "return window.__t.type('lead1', '\r')" > /dev/null
+door "return window.__t.type('chief', '\r')" > /dev/null
 # Started on it: at work, or already done (a quick model answers between two looks).
-wait_for 60 "lead1 to start answering" "(M('lead1')['status'] or {}).get('state') in ('working', 'done')"
-wait_for 180 "lead1 to answer" "ready('lead1')"
-cf screen lead1 > "$OUT/lead1-screen.txt" 2>&1 || true
-# Only what follows the question counts: the defect is on the screen already, from earlier turns.
-python3 - "$OUT/lead1-screen.txt" > "$OUT/lead1-answer.txt" << 'EOF'
+wait_for 60 "chief to start answering" "(M('chief')['status'] or {}).get('state') in ('working', 'done')"
+wait_for 180 "chief to answer" "ready('chief')"
+cf screen chief > "$OUT/chief-screen.txt" 2>&1 || true
+# Only what follows the question counts: the word may already appear earlier on screen.
+python3 - "$OUT/chief-screen.txt" > "$OUT/chief-answer.txt" << 'EOF'
 import re, sys
 # The screen as one line: the question wraps over lines as the terminal is wide.
 screen = re.sub(r"\s+", " ", open(sys.argv[1], encoding="utf-8", errors="replace").read())
@@ -651,9 +634,9 @@ at = screen.rfind(end)
 # Only what follows the question is the answer; with no question seen, there is none.
 print(screen[at + len(end):].strip() if at >= 0 else "")
 EOF
-grep -q -w 'hi' "$OUT/lead1-answer.txt" && grep -q -i 'hi!\|exclamation' "$OUT/lead1-answer.txt" \
-  || fail "lead1's answer does not name the word and the defect: $(cut -c1-200 "$OUT/lead1-answer.txt")"
-pass "10 lead1 remembers the word and the defect after the reopen: $(cut -c1-120 "$OUT/lead1-answer.txt")"
+grep -q -w 'hi' "$OUT/chief-answer.txt" \
+  || fail "chief's answer does not name the word: $(cut -c1-200 "$OUT/chief-answer.txt")"
+pass "10 chief remembers the word after the reopen: $(cut -c1-120 "$OUT/chief-answer.txt")"
 
 if [ "$PROMPTS" -gt 0 ]; then
   pass "11 no team member waited on its harness's question; $PROMPTS dialog(s) of Claude Code's own closed with Esc, nothing chosen (steps.log)"
@@ -662,80 +645,79 @@ else
 fi
 fi
 
-# The person's own /model in the Lead's terminal, kept across a reopen.
+# The person's own /model in the Chief's terminal, kept across a reopen.
 if [ -n "${OWN_MODEL:-}" ]; then
-  holds "M('lead1')['running']" || cf team start lead1 > /dev/null
-  wait_for 120 "lead1 to be at rest before /model" "ready('lead1')"
-  door "return window.__t.type('lead1', '/model $OWN_MODEL')" > /dev/null || fail "/model could not be typed"
+  wait_for 120 "chief to be at rest before /model" "ready('chief')"
+  door "return window.__t.type('chief', '/model $OWN_MODEL')" > /dev/null || fail "/model could not be typed"
   sleep 1
-  door "return window.__t.type('lead1', '\r')" > /dev/null
+  door "return window.__t.type('chief', '\r')" > /dev/null
   sleep 5
   answer_prompts
-  cf screen lead1 > "$OUT/lead1-screen-after-model.txt" 2>&1 || true
-  said=$(door "return window.__t.type('lead1', 'Reply with only the word OK.')" 2>&1) || log "own /model: the line was not typed: $said"
+  cf screen chief > "$OUT/chief-screen-after-model.txt" 2>&1 || true
+  said=$(door "return window.__t.type('chief', 'Reply with only the word OK.')" 2>&1) || log "own /model: the line was not typed: $said"
   sleep 1
-  said=$(door "return window.__t.type('lead1', '\r')" 2>&1) || log "own /model: Enter was not typed: $said"
-  log "own /model: typed the line and Enter; lead1 is $(q "print((M('lead1')['status'] or {}).get('state'))")"
+  said=$(door "return window.__t.type('chief', '\r')" 2>&1) || log "own /model: Enter was not typed: $said"
+  log "own /model: typed the line and Enter; chief is $(q "print((M('chief')['status'] or {}).get('state'))")"
   # A new turn, seen to begin: the record names the model only from that turn on.
   n=0
   # A quick turn may begin and end between two looks: the line on its screen with the turn done
   # says it too.
-  until holds "(M('lead1')['status'] or {}).get('state')=='working'" \
-    || { holds "(M('lead1')['status'] or {}).get('state')=='done'" && cf screen lead1 2> /dev/null | grep -q 'Reply with only the word OK'; }; do
+  until holds "(M('chief')['status'] or {}).get('state')=='working'" \
+    || { holds "(M('chief')['status'] or {}).get('state')=='done'" && cf screen chief 2> /dev/null | grep -q 'Reply with only the word OK'; }; do
     n=$((n + 1))
-    if [ "$n" = 15 ]; then door "return window.__t.type('lead1', '\r')" > /dev/null; log "own /model: Enter pressed again, no turn had begun"; fi
-    if [ "$n" -ge 60 ]; then cf screen lead1 > "$OUT/lead1-screen-own-model.txt" 2>&1 || true; fail "no turn began on lead1's own model (lead1-screen-own-model.txt)"; fi
+    if [ "$n" = 15 ]; then door "return window.__t.type('chief', '\r')" > /dev/null; log "own /model: Enter pressed again, no turn had begun"; fi
+    if [ "$n" -ge 60 ]; then cf screen chief > "$OUT/chief-screen-own-model.txt" 2>&1 || true; fail "no turn began on chief's own model (chief-screen-own-model.txt)"; fi
     sleep 1
   done
-  wait_for 180 "lead1's turn on its own model to end" "ready('lead1')"
-  cf screen lead1 > "$OUT/lead1-screen-own-model.txt" 2>&1 || true
-  BEFORE_OWN=$(q "print((M('lead1')['modelName'] or M('lead1')['model'] or '') + ' ' + (M('lead1')['effort'] or ''))")
-  cf team stop lead1 > /dev/null
-  cf team start lead1 > /dev/null
-  wait_for 120 "lead1 to be started again" "M('lead1')['running'] and ready('lead1')"
-  AFTER_OWN=$(q "print((M('lead1')['modelName'] or M('lead1')['model'] or '') + ' ' + (M('lead1')['effort'] or ''))")
-  NOTE_OWN=$(q "print(M('lead1')['note'] or '')")
+  wait_for 180 "chief's turn on its own model to end" "ready('chief')"
+  cf screen chief > "$OUT/chief-screen-own-model.txt" 2>&1 || true
+  BEFORE_OWN=$(q "print((M('chief')['modelName'] or M('chief')['model'] or '') + ' ' + (M('chief')['effort'] or ''))")
+  cf team stop chief > /dev/null
+  cf team start chief > /dev/null
+  wait_for 120 "chief to be started again" "M('chief')['running'] and ready('chief')"
+  AFTER_OWN=$(q "print((M('chief')['modelName'] or M('chief')['model'] or '') + ' ' + (M('chief')['effort'] or ''))")
+  NOTE_OWN=$(q "print(M('chief')['note'] or '')")
   log "own /model: before the reopen $BEFORE_OWN; after it $AFTER_OWN; note: $NOTE_OWN"
-  case "$AFTER_OWN" in "$OWN_MODEL"*) ;; *) fail "the reopen did not keep the /model typed in lead1's terminal: $AFTER_OWN (was $BEFORE_OWN; note: $NOTE_OWN)" ;; esac
-  case "$NOTE_OWN" in *"picked in its terminal"*) ;; *) fail "lead1's line does not say its model was picked in its terminal: $NOTE_OWN" ;; esac
-  pass "own /model: /model $OWN_MODEL typed in lead1's terminal, one turn on it; stopped and started, lead1 runs on $AFTER_OWN: $NOTE_OWN"
+  case "$AFTER_OWN" in "$OWN_MODEL"*) ;; *) fail "the reopen did not keep the /model typed in chief's terminal: $AFTER_OWN (was $BEFORE_OWN; note: $NOTE_OWN)" ;; esac
+  case "$NOTE_OWN" in *"picked in its terminal"*) ;; *) fail "chief's line does not say its model was picked in its terminal: $NOTE_OWN" ;; esac
+  pass "own /model: /model $OWN_MODEL typed in chief's terminal, one turn on it; stopped and started, chief runs on $AFTER_OWN: $NOTE_OWN"
 fi
 
 if [ -n "${OWN_MODEL_ONLY:-}" ]; then finish 0; fi
 
 # 12. Switch: opened from Project settings and closed there, alone (as Esc closes it); then
-# from the Lead's card, to its own model at another effort, or, where the model lists no other
+# from the Chief's card, to its own model at another effort, or, where the model lists no other
 # (agy's models carry their effort in their names), to another model of its list: a new
 # conversation, handed over.
 door "window.__t.btn('Project settings'); return 1" > /dev/null || fail "no Project settings"
-door "window.__t.btnWhere('Change', 'table.staff tr', '@lead1'); return 1" > /dev/null || fail "no Change for lead1"
-door "window.__t.btn('Switch', 'dialog'); return 1" > /dev/null || fail "no Switch in lead1's form"
+door "document.querySelector('dialog button[aria-label=\"Edit chief\"]').click(); return 1" > /dev/null || fail "no Edit for chief"
+door "window.__t.btn('Switch harness', 'dialog'); return 1" > /dev/null || fail "no Switch harness in chief's form"
 sleep 0.5
-[ "$(door "return document.querySelector('#switch-title') !== null && document.querySelector('select[aria-label=\"Harness for lead1\"]').disabled")" = true ] \
-  || fail "the Switch did not open over lead1's form, or its harness can be changed there"
+[ "$(door "return document.querySelector('#switch-title') !== null")" = true ] \
+  || fail "the Switch did not open over chief's form"
 door "document.querySelector('#switch-title').closest('dialog').close(); return 1" > /dev/null
 sleep 0.5
 [ "$(door "return document.querySelector('#switch-title') === null && document.querySelector('#project-settings-title') !== null")" = true ] \
   || fail "closing the Switch did not leave Project settings open"
 door "window.__t.btn('Close', 'dialog'); return 1" > /dev/null
-WAS=$(q "print((M('lead1')['modelName'] or M('lead1')['model'] or '') + ' ' + (M('lead1')['effort'] or ''))")
-door "window.__t.btnWhere('Switch', 'article.terminal-card[data-member=\"lead1\"]', ''); return 1" > /dev/null || fail "no Switch on lead1's card"
+WAS=$(q "print((M('chief')['modelName'] or M('chief')['model'] or '') + ' ' + (M('chief')['effort'] or ''))")
+door "window.__t.btnWhere('Switch', 'article.terminal-card[data-member=\"chief\"]', ''); return 1" > /dev/null || fail "no Switch on chief's card"
 sleep 0.5
-door "window.__t.set('select[aria-label=\"Harness for the switch of lead1\"]', '$HARNESS'); return 1" > /dev/null
+door "window.__t.set('select[aria-label=\"Harness for the switch of chief\"]', '$HARNESS'); return 1" > /dev/null
 n=0
-until [ "$(door "const s = document.querySelector('select[aria-label=\"Model for the switch of lead1\"]'); return s !== null && s.value !== ''")" = true ]; do
-  n=$((n + 1)); [ "$n" -le 90 ] || fail "no model to switch lead1 to within 90 s"; sleep 1
+until [ "$(door "const s = document.querySelector('select[aria-label=\"Model for the switch of chief\"]'); return s !== null && s.value !== ''")" = true ]; do
+  n=$((n + 1)); [ "$n" -le 90 ] || fail "no model to switch chief to within 90 s"; sleep 1
 done
-TO=$(door "const t = window.__t; const M = 'select[aria-label=\"Model for the switch of lead1\"]', E = 'select[aria-label=\"Effort for the switch of lead1\"]'; const [model, effort] = '$WAS'.split(' '); t.set(M, model); const e = document.querySelector(E); const other = e ? [...e.options].map((o) => o.value).find((v) => v !== '' && v !== effort) : undefined; if (other) { t.set(E, other); return model + ' ' + other; } const otherModel = [...document.querySelector(M).options].map((o) => o.value).find((v) => v !== '' && v !== model); if (!otherModel) throw new Error(model + ' lists no other effort, and no other model is listed'); t.set(M, otherModel); const e2 = document.querySelector(E); return otherModel + ' ' + (e2 && e2.value ? e2.value : '')") \
-  || fail "nothing else to switch lead1 to: $TO"
+TO=$(door "const t = window.__t; const M = 'select[aria-label=\"Model for the switch of chief\"]', E = 'select[aria-label=\"Effort for the switch of chief\"]'; const [model, effort] = '$WAS'.split(' '); t.set(M, model); const e = document.querySelector(E); const other = e ? [...e.options].map((o) => o.value).find((v) => v !== '' && v !== effort) : undefined; if (other) { t.set(E, other); return model + ' ' + other; } const otherModel = [...document.querySelector(M).options].map((o) => o.value).find((v) => v !== '' && v !== model); if (!otherModel) throw new Error(model + ' lists no other effort, and no other model is listed'); t.set(M, otherModel); const e2 = document.querySelector(E); return otherModel + ' ' + (e2 && e2.value ? e2.value : '')") \
+  || fail "nothing else to switch chief to: $TO"
 # The door answers with JSON: a string comes quoted.
 TO=$(printf '%s' "$TO" | tr -d '"')
 door "window.__t.btn('Switch', 'dialog'); return 1" > /dev/null || fail "the Switch was not sent"
-log "switched lead1 from $WAS to $TO"
-wait_for 120 "lead1 to be switched to $TO" "(M('lead1')['modelName'] or M('lead1')['model']) + ' ' + (M('lead1')['effort'] or '') == '$TO' and not M('lead1')['switchingTo']"
-wait_for 240 "lead1 to take the hand-over" "M('lead1')['running'] and M('lead1')['unread']==0 and ready('lead1')"
-cf history --of lead1 > "$OUT/history.txt" 2>&1 || fail "no history: $(head -2 "$OUT/history.txt")"
-grep -q "^── lead1 on $HARNESS" "$OUT/history.txt" || fail "the history has no earlier conversation: $(head -5 "$OUT/history.txt")"
-pass "12 Switch: closed alone inside Project settings; sent from lead1's card, $WAS to $TO; the new conversation took the hand-over; cf4 history tells the earlier one"
+log "switched chief from $WAS to $TO"
+wait_for 120 "chief to be switched to $TO" "(M('chief')['modelName'] or M('chief')['model'] or '') + ' ' + (M('chief')['effort'] or '') == '$TO' and not M('chief')['switchingTo']"
+wait_for 240 "chief to take the hand-over" "M('chief')['running'] and M('chief')['unread']==0 and ready('chief')"
+cf history --of chief > "$OUT/history.txt" 2>&1 || fail "no history: $(head -2 "$OUT/history.txt")"
+grep -q "^── chief on $HARNESS" "$OUT/history.txt" || fail "the history has no earlier conversation: $(head -5 "$OUT/history.txt")"
+pass "12 Switch: closed alone inside Project settings; sent from chief's card, $WAS to $TO; the new conversation took the hand-over; cf4 history tells the earlier one"
 cf messages --all > "$OUT/messages.txt"
 finish 0

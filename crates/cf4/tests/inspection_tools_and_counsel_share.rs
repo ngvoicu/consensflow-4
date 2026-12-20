@@ -16,7 +16,7 @@
 //! 2. Direct by-ID full message lookup without redundant `of` (`history --message`,
 //!    `messages --all --message`, MCP `history` & `messages_log`), strict cross-Counsel
 //!    isolation across CLI/MCP/raw RPC, and `NotAllowed` denial of `LogPage` for non-Counsel
-//!    team members (worker, lead, chief).
+//!    team members (Worker and Chief).
 //! 3. Filtered `history` (`--participant`, `--dialogue`) and filtered `board_show`
 //!    (`--active`, `--waiting`) with exact CLI/MCP parity.
 //! 4. Explicit non-blank empty-search / empty-filter feedback across `messages_log`,
@@ -658,12 +658,11 @@ async fn itcs04_compact_messages_log_size_shape_and_find_past_preview() {
 
 /// 2. Direct by-ID full message without redundant `of` (Counsel & Person across CLI and
 /// `cf4 mcp member`), strict cross-Counsel isolation (CLI, MCP, raw RPC), and `NotAllowed`
-/// denial of `LogPage` (including `message_id`) for Worker, Lead, and Chief.
+/// denial of `LogPage` (including `message_id`) for Worker and Chief.
 #[tokio::test]
 async fn itcs04_direct_by_id_without_of_and_strict_cross_counsel_isolation() {
     let mut lab = Lab::start(&[
         ("chief", MemberRole::Chief, None, "mcp-standin"),
-        ("lead1", MemberRole::Lead, None, "mcp-standin"),
         ("w1", MemberRole::Worker, Some(Tier::Standard), "cli-standin"),
         ("counsel1", MemberRole::Counsel, None, "mcp-standin"),
         ("counsel2", MemberRole::Counsel, None, "mcp-standin"),
@@ -674,11 +673,9 @@ async fn itcs04_direct_by_id_without_of_and_strict_cross_counsel_isolation() {
     let mut c2_mcp = lab.pane_mut("counsel2").spawn_mcp_member().await;
 
     let chief_grant = lab.grant("chief");
-    let lead1_grant = lab.grant("lead1");
     let c1_grant = lab.grant("counsel1");
     let c2_grant = lab.grant("counsel2");
     let chief_as = Some((chief_grant.as_str(), "chief"));
-    let lead1_as = Some((lead1_grant.as_str(), "lead"));
     let c1_as = Some((c1_grant.as_str(), "counsel"));
     let c2_as = Some((c2_grant.as_str(), "counsel"));
 
@@ -883,12 +880,8 @@ async fn itcs04_direct_by_id_without_of_and_strict_cross_counsel_isolation() {
     let c2_own = lab.cli_ok(c2_as, &["messages", "--all", "--message", &c2_draft_id]).await;
     assert!(c2_own.contains(c2_draft_secret) && c2_own.contains("pending approval"), "{c2_own}");
 
-    // C. Worker, Lead, and Chief are ALL denied `LogPage` (regular AND `message_id`) with `NotAllowed`.
-    for (label, grant, role_as) in [
-        ("worker", w1_grant.as_str(), w1_as),
-        ("lead1", lead1_grant.as_str(), lead1_as),
-        ("chief", chief_grant.as_str(), chief_as),
-    ] {
+    // Both worker and Chief are denied full logs and individual lookups.
+    for (label, grant, role_as) in [("worker", w1_grant.as_str(), w1_as), ("chief", chief_grant.as_str(), chief_as)] {
         for call in [
             BoardCall::LogPage {
                 task_id: None,
@@ -930,7 +923,7 @@ async fn itcs04_direct_by_id_without_of_and_strict_cross_counsel_isolation() {
 async fn itcs04_filtered_history_board_show_and_empty_search_feedback_parity() {
     let mut lab = Lab::start(&[
         ("chief", MemberRole::Chief, None, "mcp-standin"),
-        ("lead1", MemberRole::Lead, None, "mcp-standin"),
+        ("d1", MemberRole::Designer, Some(Tier::Light), "cli-standin"),
         ("w1", MemberRole::Worker, Some(Tier::Standard), "cli-standin"),
         ("w2", MemberRole::Worker, Some(Tier::Light), "cli-standin"),
         ("counsel1", MemberRole::Counsel, None, "mcp-standin"),
@@ -940,8 +933,6 @@ async fn itcs04_filtered_history_board_show_and_empty_search_feedback_parity() {
     let mut c1_mcp = lab.pane_mut("counsel1").spawn_mcp_member().await;
     let c1_grant = lab.grant("counsel1");
     let c1_as = Some((c1_grant.as_str(), "counsel"));
-    let lead1_grant = lab.grant("lead1");
-    let lead1_as = Some((lead1_grant.as_str(), "lead"));
 
     // Populate Chief's conversation record with user prompt, Chief reply, tool call, reasoning,
     // and compaction summary.
@@ -961,7 +952,7 @@ async fn itcs04_filtered_history_board_show_and_empty_search_feedback_parity() {
 
     // Seed board messages involving Chief:
     // - User <-> Chief board messages (SHOULD appear in `--participant user --dialogue`)
-    // - Lead <-> Chief AND Worker <-> Chief board chatter (MUST be excluded by `--participant user --dialogue`)
+    // - Member chatter excluded by the user dialogue filter
     // - Board Handover + Nudge (MUST be excluded by `--dialogue`)
     let chief_grant_before = lab.grant("chief");
     let chief_as_before = Some((chief_grant_before.as_str(), "chief"));
@@ -970,8 +961,8 @@ async fn itcs04_filtered_history_board_show_and_empty_search_feedback_parity() {
     // Mark the incoming user note read so Chief legitimately received it before switching (`T-1380`).
     lab.ledger().mark_read(&[user_note_id], 1_500).unwrap();
     lab.cli_ok(chief_as_before, &["say", "person", "Chief board note: scope is locked."]).await;
-    lab.cli_ok(chief_as_before, &["say", "lead1", "Chief to lead chatter: assign w1."]).await;
-    lab.cli_ok(lead1_as, &["say", "chief", "Lead to chief chatter: starting now."]).await;
+    lab.cli_ok(chief_as_before, &["say", "counsel1", "Chief to Counsel chatter: review plan."]).await;
+    lab.cli_ok(c1_as, &["say", "chief", "Counsel draft: starting now."]).await;
 
     // Create T-1 on w1, have w1 send worker board chatter to Chief, finish, and accept (`Finished`).
     lab.cli_ok(chief_as_before, &["task", "new", "Finished job", "--brief", "done soon", "--tier", "standard"]).await;
@@ -1036,8 +1027,8 @@ async fn itcs04_filtered_history_board_show_and_empty_search_feedback_parity() {
         assert!(cli_c1.contains(must_have), "missing expected user-Chief dialogue {must_have:?}:\n{cli_c1}");
     }
     for must_exclude in [
-        "Chief to lead chatter",
-        "Lead to chief chatter",
+        "Chief to Counsel chatter",
+        "Counsel draft",
         "Worker chatter to chief",
         "Hidden reasoning trace",
         "cargo test --workspace",
@@ -1054,7 +1045,7 @@ async fn itcs04_filtered_history_board_show_and_empty_search_feedback_parity() {
     // - T-2: Working on w1 (active only, NOT waiting)
     // - T-3: Lined behind w1 (both active AND waiting)
     // - T-4: Backlog (both active AND waiting)
-    // - T-5: Waiting for answer on w2 (both active AND waiting; owned by lead1 so w2 never messages chief)
+    // - T-5: Waiting for an answer on w2 (active and waiting)
     lab.cli_ok(chief_as, &["task", "new", "Active working job", "--brief", "stay working", "--tier", "standard"]).await;
     let w1_t2 = lab.wait_launch("w1.T-2").await;
     w1_t2.set_state("idle");
@@ -1064,7 +1055,7 @@ async fn itcs04_filtered_history_board_show_and_empty_search_feedback_parity() {
     lab.cli_ok(chief_as, &["task", "new", "Lined waiting job", "--brief", "in line", "--tier", "standard"]).await;
     lab.cli_ok(chief_as, &["task", "new", "Backlog waiting job", "--brief", "backlog"]).await;
 
-    lab.cli_ok(lead1_as, &["task", "new", "Question waiting job", "--brief", "ask first", "--tier", "light"]).await;
+    lab.cli_ok(chief_as, &["task", "new", "Question waiting job", "--brief", "ask first", "--tier", "light"]).await;
     let w2_t5 = lab.wait_launch("w2.T-5").await;
     w2_t5.set_state("idle");
     let w2_t5_grant = lab.grant("w2.T-5");
@@ -1107,10 +1098,10 @@ async fn itcs04_filtered_history_board_show_and_empty_search_feedback_parity() {
     assert_eq!(hist_empty_find_cli, "Nothing in the Chief's history says \"no_such_word_xyz\".\n");
     assert_eq!(hist_empty_find_cli, hist_empty_find_mcp);
 
-    let hist_empty_w2_cli = lab.cli_ok(c1_as, &["history", "--of", "chief", "--participant", "w2"]).await;
-    let hist_empty_w2_mcp = c1_mcp.call("history", json!({ "of": "chief", "participant": "w2" })).await.ok_text();
-    assert_eq!(hist_empty_w2_cli, "No history entries matched your filters for the Chief (participant=@w2).\n");
-    assert_eq!(hist_empty_w2_cli, hist_empty_w2_mcp);
+    let hist_empty_d1_cli = lab.cli_ok(c1_as, &["history", "--of", "chief", "--participant", "d1"]).await;
+    let hist_empty_d1_mcp = c1_mcp.call("history", json!({ "of": "chief", "participant": "d1" })).await.ok_text();
+    assert_eq!(hist_empty_d1_cli, "No history entries matched your filters for the Chief (participant=@d1).\n");
+    assert_eq!(hist_empty_d1_cli, hist_empty_d1_mcp);
 
     let hist_empty_part_cli =
         lab.cli_ok(c1_as, &["history", "--of", "chief", "--participant", "board", "--dialogue"]).await;
@@ -1148,12 +1139,11 @@ async fn itcs04_filtered_history_board_show_and_empty_search_feedback_parity() {
 /// 5. Explicit user-only `BoardCall::CounselCopy`: verified person sends an attributed copy to
 /// `counsel2` delivered as a normal `Note` from `you` with `[Copy shared by the user ...]`
 /// header, `counsel2` still has ZERO access to `counsel1`'s history/messages/drafts, and raw
-/// `CounselCopy` from `counsel1`, `chief`, `lead1`, and `w1` all fail with `NotAllowed`.
+/// Counsel, Chief and Worker are denied `CounselCopy`.
 #[tokio::test]
 async fn itcs04_explicit_user_only_counsel_copy_and_isolation() {
     let mut lab = Lab::start(&[
         ("chief", MemberRole::Chief, None, "mcp-standin"),
-        ("lead1", MemberRole::Lead, None, "mcp-standin"),
         ("w1", MemberRole::Worker, Some(Tier::Standard), "cli-standin"),
         ("counsel1", MemberRole::Counsel, None, "mcp-standin"),
         ("counsel2", MemberRole::Counsel, None, "mcp-standin"),
@@ -1163,7 +1153,6 @@ async fn itcs04_explicit_user_only_counsel_copy_and_isolation() {
     let mut c1_mcp = lab.pane_mut("counsel1").spawn_mcp_member().await;
     let mut c2_mcp = lab.pane_mut("counsel2").spawn_mcp_member().await;
     let chief_grant = lab.grant("chief");
-    let lead1_grant = lab.grant("lead1");
     let c1_grant = lab.grant("counsel1");
     let c2_grant = lab.grant("counsel2");
     let c2_as = Some((c2_grant.as_str(), "counsel"));
@@ -1239,7 +1228,7 @@ async fn itcs04_explicit_user_only_counsel_copy_and_isolation() {
     for (role_name, grant) in [
         ("counsel1", c1_grant.as_str()),
         ("chief", chief_grant.as_str()),
-        ("lead1", lead1_grant.as_str()),
+        ("counsel2", c2_grant.as_str()),
         ("w1", w1_grant.as_str()),
     ] {
         let res = lab
@@ -1272,24 +1261,23 @@ async fn itcs04_explicit_user_only_counsel_copy_and_isolation() {
 async fn itcs04_mid_turn_queue_visibility_and_two_consecutive_notes() {
     let mut lab = Lab::start(&[
         ("chief", MemberRole::Chief, None, "mcp-standin"),
-        ("lead1", MemberRole::Lead, None, "mcp-standin"),
         ("w1", MemberRole::Worker, Some(Tier::Standard), "cli-standin"),
         ("counsel1", MemberRole::Counsel, None, "mcp-standin"),
     ])
     .await;
 
-    let mut lead1_mcp = lab.pane_mut("lead1").spawn_mcp_member().await;
+    let mut chief_mcp = lab.pane_mut("chief").spawn_mcp_member().await;
     let mut c1_mcp = lab.pane_mut("counsel1").spawn_mcp_member().await;
-    let lead1_grant = lab.grant("lead1");
+    let chief_grant = lab.grant("chief");
     let c1_grant = lab.grant("counsel1");
-    let lead1_as = Some((lead1_grant.as_str(), "lead"));
+    let chief_as = Some((chief_grant.as_str(), "chief"));
     let c1_as = Some((c1_grant.as_str(), "counsel"));
 
     let ptr = format!("{}\r", cf_engine::text::POINTER);
 
-    // Lead creates T-1 for w1; w1 starts idle, receives the board pointer, enters Turn 1 (`Working`),
+    // Chief creates T-1 for w1; w1 starts idle, receives the board pointer, enters Turn 1 (`Working`),
     // and reads `m-1`.
-    lab.cli_ok(lead1_as, &["task", "new", "Implement feature", "--brief", "Build the widget", "--tier", "standard"])
+    lab.cli_ok(chief_as, &["task", "new", "Implement widget", "--brief", "Build the widget", "--tier", "standard"])
         .await;
     {
         let w1_pane = lab.wait_launch("w1.T-1").await;
@@ -1315,9 +1303,9 @@ async fn itcs04_mid_turn_queue_visibility_and_two_consecutive_notes() {
     assert_eq!(first_msgs.len(), 1);
     assert_eq!((first_msgs[0].id.as_str(), first_more, first_again), ("m-1", 0, false));
 
-    // While w1 is mid-turn (`Working`), lead1 sends two consecutive mid-turn notes:
+    // While w1 is mid-turn (`Working`), chief sends two consecutive mid-turn notes:
     // `m-A` via CLI and `m-B` via MCP (`cf4 mcp member`). BOTH must report queued-while-working!
-    let say_a_cli = lab.cli_ok(lead1_as, &["say", "w1", "--task", "T-1", "Note A: add input validation."]).await;
+    let say_a_cli = lab.cli_ok(chief_as, &["say", "w1", "--task", "T-1", "Note A: add input validation."]).await;
     let m_a = sent_message_id(&say_a_cli);
     assert_eq!(
         say_a_cli,
@@ -1326,7 +1314,7 @@ async fn itcs04_mid_turn_queue_visibility_and_two_consecutive_notes() {
         )
     );
 
-    let say_b_mcp = lead1_mcp
+    let say_b_mcp = chief_mcp
         .call("say", json!({ "to": "w1", "task_id": "T-1", "body": "Note B: update docs too." }))
         .await
         .ok_text();
@@ -1346,8 +1334,8 @@ async fn itcs04_mid_turn_queue_visibility_and_two_consecutive_notes() {
         assert!(h_cli.contains("(unread): "), "expected (unread) for {id}:\n{h_cli}");
     }
     let log_before = lab.cli_ok(c1_as, &["messages", "--all", "--task", "T-1"]).await;
-    assert!(log_before.contains(&format!("{m_a} · note from lead1 to w1 · T-1 · unread\n")), "{log_before}");
-    assert!(log_before.contains(&format!("{m_b} · note from lead1 to w1 · T-1 · unread\n")), "{log_before}");
+    assert!(log_before.contains(&format!("{m_a} · note from chief to w1 · T-1 · unread\n")), "{log_before}");
+    assert!(log_before.contains(&format!("{m_b} · note from chief to w1 · T-1 · unread\n")), "{log_before}");
 
     // Step 7a: Worker calls `inbox` mid-turn BEFORE `task finish` -> `again: true, more: 2`,
     // replaying `m-1` ONLY; neither `m-A` nor `m-B` is marked read.
@@ -1381,8 +1369,8 @@ async fn itcs04_mid_turn_queue_visibility_and_two_consecutive_notes() {
     assert!(lab.cli_ok(c1_as, &["history", "--message", &m_a]).await.contains("(read): "));
     assert!(lab.cli_ok(c1_as, &["history", "--message", &m_b]).await.contains("(unread): "));
     let log_mid = lab.cli_ok(c1_as, &["messages", "--all", "--task", "T-1"]).await;
-    assert!(log_mid.contains(&format!("{m_a} · note from lead1 to w1 · T-1 · read\n")), "{log_mid}");
-    assert!(log_mid.contains(&format!("{m_b} · note from lead1 to w1 · T-1 · unread\n")), "{log_mid}");
+    assert!(log_mid.contains(&format!("{m_a} · note from chief to w1 · T-1 · read\n")), "{log_mid}");
+    assert!(log_mid.contains(&format!("{m_b} · note from chief to w1 · T-1 · unread\n")), "{log_mid}");
 
     // Step 7d: Worker calls `inbox` #2 immediately in same turn -> `again: true, more: 1`
     // (re-reads `m-A` ONLY; `m-B` stays unread!).
@@ -1392,13 +1380,13 @@ async fn itcs04_mid_turn_queue_visibility_and_two_consecutive_notes() {
     assert!(lab.cli_ok(c1_as, &["history", "--message", &m_b]).await.contains("(unread): "));
 
     // Blocker 1 (`T-1380`): While `m-B` is STILL unread, worker self-history (`text`, `items`,
-    // `find`, and `--participant lead1 --dialogue`) MUST NOT leak `m-B`, while `Person` and
+    // `find`, and `--participant chief --dialogue`) MUST NOT leak `m-B`, while `Person` and
     // `Counsel1` still see `m-B` cleanly. Also verify NB-1: non-Counsel MCP `history({ of })`
     // is refused by the host instead of silently returning self-history.
-    let w1_hist_dlg = lab.cli_ok(w1_as, &["history", "--participant", "lead1", "--dialogue"]).await;
+    let w1_hist_dlg = lab.cli_ok(w1_as, &["history", "--participant", "chief", "--dialogue"]).await;
     assert!(w1_hist_dlg.contains("Note A: add input validation."), "{w1_hist_dlg}");
     assert!(!w1_hist_dlg.contains("Note B: update docs too."), "unread m-B leaked in worker history:\n{w1_hist_dlg}");
-    let w1_hist_json = lab.cli_ok(w1_as, &["--json", "history", "--participant", "lead1", "--dialogue"]).await;
+    let w1_hist_json = lab.cli_ok(w1_as, &["--json", "history", "--participant", "chief", "--dialogue"]).await;
     let BoardReply::History { text: w1_jtext, items: w1_jitems, .. } = serde_json::from_str(&w1_hist_json).unwrap()
     else {
         panic!("expected History JSON");
@@ -1408,16 +1396,16 @@ async fn itcs04_mid_turn_queue_visibility_and_two_consecutive_notes() {
     let w1_find_b = lab.cli_ok(w1_as, &["history", "--find", "update docs too"]).await;
     assert!(w1_find_b.contains("Nothing in w1's history says"), "unread m-B matched worker find:\n{w1_find_b}");
     assert!(lab
-        .cli_ok(None, &["history", "--of", "w1", "--participant", "lead1", "--dialogue"])
+        .cli_ok(None, &["history", "--of", "w1", "--participant", "chief", "--dialogue"])
         .await
         .contains("Note B: update docs too."));
     assert!(c1_mcp
-        .call("history", json!({ "of": "w1", "participant": "lead1", "dialogue": true }))
+        .call("history", json!({ "of": "w1", "participant": "chief", "dialogue": true }))
         .await
         .ok_text()
         .contains("Note B: update docs too."));
-    let lead_of_err = lead1_mcp.call("history", json!({ "of": "chief" })).await.assert_board_refused("refused");
-    assert!(lead_of_err.contains("a team member reads only its own history"), "{lead_of_err}");
+    let denied = chief_mcp.call("history", json!({"of":"w1"})).await.assert_board_refused("refused");
+    assert!(denied.contains("a team member reads only its own history"), "{denied}");
 
     // Step 7e: Worker calls `task finish` #2 while `m-B` is still unread -> `UnreadBeforeFinish`
     // STILL blocks finishing (intact!), naming `m-B`.
@@ -1441,7 +1429,7 @@ async fn itcs04_mid_turn_queue_visibility_and_two_consecutive_notes() {
     assert!(pop2_msgs[0].body.contains("Note B: update docs too."));
 
     // Once `m-B` is read via inbox, worker self-history now includes `m-B` cleanly.
-    let w1_hist_after = lab.cli_ok(w1_as, &["history", "--participant", "lead1", "--dialogue"]).await;
+    let w1_hist_after = lab.cli_ok(w1_as, &["history", "--participant", "chief", "--dialogue"]).await;
     assert!(w1_hist_after.contains("Note B: update docs too."), "{w1_hist_after}");
 
     // `m-B` is now `(read)` in `history --message` and `read` in `messages --all` (CLI & MCP).
@@ -1450,25 +1438,20 @@ async fn itcs04_mid_turn_queue_visibility_and_two_consecutive_notes() {
     assert_eq!(h_b_cli, h_b_mcp);
     assert!(h_b_cli.contains("(read): "), "{h_b_cli}");
     let log_after = c1_mcp.call("messages_log", json!({ "task_id": "T-1", "compact": true })).await.ok_text();
-    assert!(log_after.contains(&format!("{m_b} · note · lead1 -> w1 · T-1 · read:")), "{log_after}");
+    assert!(log_after.contains(&format!("{m_b} · note · chief -> w1 · T-1 · read:")), "{log_after}");
 
     // Step 6 (idle transition): when worker goes idle (`state done`), `say` uses the normal sent
     // wording (NO `"queued while working"`) on both CLI and MCP!
     lab.pane("w1.T-1").set_state("done");
     lab.wait_member_state("w1", ProgramState::Done).await;
-    let idle_cli = lab.cli_ok(lead1_as, &["say", "w1", "--task", "T-1", "Idle check note."]).await;
+    let idle_cli = lab.cli_ok(chief_as, &["say", "w1", "--task", "T-1", "Idle check note."]).await;
     let m_idle = sent_message_id(&idle_cli);
     assert_eq!(idle_cli, format!("{m_idle} is sent to w1.\n"), "idle CLI say must not say queued while working");
 
-    // Also verify idle MCP `say` (lead1 -> chief while chief is idle).
-    let idle_mcp =
-        lead1_mcp.call("say", json!({ "to": "chief", "body": "Idle status update for chief." })).await.ok_text();
-    let m_chief_idle = sent_message_id(&idle_mcp);
-    assert_eq!(
-        idle_mcp,
-        format!("{m_chief_idle} is sent to chief.\n"),
-        "idle MCP say must not say queued while working"
-    );
+    // Idle MCP delivery to a standing seat also skips the queued indicator.
+    let idle_mcp = chief_mcp.call("say", json!({"to":"counsel1","body":"Review this update."})).await.ok_text();
+    let idle_id = sent_message_id(&idle_mcp);
+    assert_eq!(idle_mcp, format!("{idle_id} is sent to counsel1.\n"));
 
     // Worker reads the idle note and finishes T-1 cleanly (`task finish` succeeds!).
     {
@@ -1485,7 +1468,7 @@ async fn itcs04_mid_turn_queue_visibility_and_two_consecutive_notes() {
     let board = lab.board().await;
     assert_eq!(board.tasks.iter().find(|t| t.id == "T-1").unwrap().state, TaskState::Done);
 
-    drop(lead1_mcp);
+    drop(chief_mcp);
     drop(c1_mcp);
     lab.stop().await;
 }

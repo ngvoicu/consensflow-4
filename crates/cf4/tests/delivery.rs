@@ -1658,16 +1658,15 @@ fn a_refusal_its_harness_gets_over_by_itself_moves_nothing() {
 /// A harness that names its own session, as Muse Code does, and whose provider refuses its
 /// first turn before the agent calls the board at all: the board heard the session when the
 /// harness started the board's server, so the refusal is read, and the task moved for it.
-#[test]
-fn a_first_turn_refused_before_any_call_is_read_where_the_harness_started_the_boards_server() {
+fn first_turn_refusal_before_any_call_routes_to_a_peer(role: &str) {
     let harness = Scripted { door: Door::TypedLine, start: Start::ServesTheBoard, briefed: true, says: Says::Nothing };
     let scene = Scene::on(|root| Host::apart(root, &harness));
     let refused = "printf 'refused\\t%s\\tUsage limit reached\\n' \"$(perl -MTime::HiRes=time -e 'printf \"%d\", time*1000')\" >> \"$STANDIN_RECORD\"";
     let error = "printf '\\033]7501;state=error:app=standin\\007' > /dev/tty";
-    scene.member_tiered("w1", "worker", "standard", &[&format!("{refused}; {error}; sleep 600")]);
+    scene.member_tiered("w1", role, "standard", &[&format!("{refused}; {error}; sleep 600")]);
     let finish = "cf4 inbox > /dev/null && cf4 task finish 'by peer'";
-    scene.member_tiered("peer", "worker", "standard", &[finish, finish]);
-    scene.cf4(&["task", "new", "Build", "--brief", "Build it.", "--tier", "standard", "--role", "worker"]);
+    scene.member_tiered("peer", role, "standard", &[finish, finish]);
+    scene.cf4(&["task", "new", "Build", "--brief", "Build it.", "--tier", "standard", "--role", role]);
     // Before the process has stopped, w1 can still hold T-1. Verify the durable
     // outcome, including that the same task reaches its peer exactly once.
     scene.wait_task("T-1", TaskState::Done);
@@ -1677,9 +1676,19 @@ fn a_first_turn_refused_before_any_call_is_read_where_the_harness_started_the_bo
     assert!(matches!(first.availability, cf_proto::Availability::Blocked { task: None, .. }));
     assert!(!scene.cf4(&["messages"]).contains("STANDIN_RECORD"));
     scene.cf4(&["task", "accept", "T-1"]);
-    scene.cf4(&["task", "new", "Independent", "--tier", "standard"]);
+    scene.cf4(&["task", "new", "Independent", "--role", role, "--tier", "standard"]);
     scene.wait_task("T-2", TaskState::Done);
     assert_eq!(scene.task("T-2").assignee.as_deref(), Some("peer"));
+}
+
+#[test]
+fn a_first_turn_refused_before_any_call_is_read_where_the_harness_started_the_boards_server() {
+    first_turn_refusal_before_any_call_routes_to_a_peer("worker");
+}
+
+#[test]
+fn an_unread_designer_task_moves_to_a_peer_after_a_quota_refusal() {
+    first_turn_refusal_before_any_call_routes_to_a_peer("designer");
 }
 
 #[test]
@@ -1999,48 +2008,4 @@ fn a_harness_that_keeps_ending_before_it_reads_is_not_started_for_ever() {
     // The person does something about it: it is tried again.
     scene.cf4(&["say", "w1", "Try again."]);
     wait(15, "another try", || starts() >= 3);
-}
-
-#[test]
-fn a_lead_whose_turn_ended_in_an_error_reads_the_reopened_feature_after_the_error_stands() {
-    // Reproduces the Devin desktop run: after finishing T-1, the model ends its turn with an
-    // empty response, so the harness emits `state=error` and stays there at its prompt until the
-    // next message is sent. When the person sends T-1 back (whether after ERROR_STANDS or right
-    // away), the lead must still be told of the reopened feature, read it, and finish it again;
-    // and a Switch after a standing error must neither hang nor claim the turn was cut off.
-    let scene = Scene::new(Door::TypedLine);
-    let read_rework = scene.o("lead-rework.txt");
-    let read_rework_fast = scene.o("lead-rework-fast.txt");
-    let handover = scene.o("handover.txt");
-    a_lead_with_steps(
-        &scene,
-        &[
-            "cf4 inbox > /dev/null; cf4 task finish 'Wrote hello.txt'; touch \"$END_IN_ERROR\"",
-            &format!("cf4 inbox > {read_rework}; cf4 task finish 'Fixed hello.txt'; touch \"$END_IN_ERROR\""),
-            &format!("cf4 inbox > {read_rework_fast}; cf4 task finish 'Fixed again'; touch \"$END_IN_ERROR\""),
-            &format!("cf4 inbox > {handover}"),
-        ],
-    );
-    scene.cf4_as_chief(&["task", "new", "Add hello.txt", "--brief", "Write hi.", "--role", "lead"]);
-    scene.wait_task("T-1", TaskState::Finished);
-    // Case 1: reopened after ERROR_STANDS has passed.
-    std::thread::sleep(Duration::from_secs(3));
-    scene.cf4(&["task", "rework", "T-1", "hello.txt holds hi!, must be hi."]);
-    wait(15, "lead1 to read the reopened feature after standing error", || {
-        scene.out("lead-rework.txt").contains("hello.txt holds hi!, must be hi.")
-            && scene.task_state("T-1") == Some(TaskState::Finished)
-    });
-    // Case 2: reopened immediately while the new error is still within ERROR_STANDS.
-    scene.cf4(&["task", "rework", "T-1", "Still needs a newline check."]);
-    wait(15, "lead1 to read the second rework once ERROR_STANDS passes", || {
-        scene.out("lead-rework-fast.txt").contains("Still needs a newline check.")
-            && scene.task_state("T-1") == Some(TaskState::Finished)
-    });
-    // Case 3: Switch ("after its turn") while sitting in a standing error completes cleanly
-    // and does not report the earlier turn as cut off.
-    scene.cf4(&["team", "switch", "lead1", "--harness", "other", "--model", "m-2", "--effort", "high"]);
-    wait(15, "switched lead to read handover after standing error", || !scene.out("handover.txt").is_empty());
-    let handover_text = scene.out("handover.txt");
-    assert!(handover_text.contains("from scripted (m-1 · low) to you, other (m-2 · high)"), "{handover_text}");
-    assert!(!handover_text.contains("cut off"), "standing error falsely marked as cut off: {handover_text}");
 }

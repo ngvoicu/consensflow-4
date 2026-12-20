@@ -7,11 +7,8 @@
 //!   creation + Chief auto-start, `chief_failed` surfacing, same-folder `--new` isolation,
 //!   `--project <slug>`, primary Chief removal refusal, and rejection of removed Own Hands /
 //!   `--no-start` flags).
-//! - Direct and mixed-team execution: Chief alone, Chief + Counsel, Chief + Reviewer,
-//!   Chief + Lead with 0 Workers (complete -> rework -> fix -> finish same feature by ID -> check,
-//!   with 0 artificial child tasks), and parallel Chief + Lead + Workers.
-//! - Mid-session staffing `TeamNews` (Chief alone -> +Lead -> +Worker -> -Worker without restart)
-//!   and grouped coordinator inbox reads (`brought_together`) for both Chief and Lead.
+//! - Solo Chief, Counsel advice, review, and parallel specialist work.
+//! - Mid-session staffing changes and grouped Chief inbox reads.
 
 mod common;
 
@@ -122,7 +119,7 @@ fn project_add_cli_contract_lookup_refusals_atomic_creation_isolation_and_chief_
     let (ok, _, err) = scene.cf4_raw(&["project", "add", &dir1_s, "--harness", "scripted", "--no-start"]);
     assert!(!ok && err.contains("--no-start") && err.contains("not an option"), "{err}");
     let (ok, _, err) =
-        scene.cf4_raw(&["team", "add", "lead1", "--role", "lead", "--harness", "scripted", "--own-hands"]);
+        scene.cf4_raw(&["team", "add", "d1", "--role", "designer", "--harness", "scripted", "--own-hands"]);
     assert!(!ok && err.contains("--own-hands") && err.contains("not an option"), "{err}");
     let (ok, _, err) = scene.cf4_raw(&["team", "hands", "chief", "on"]);
     assert!(!ok && err.contains("hands"), "{err}");
@@ -265,7 +262,7 @@ fn project_add_cli_contract_lookup_refusals_atomic_creation_isolation_and_chief_
 }
 
 #[test]
-fn direct_and_mixed_team_execution_chief_alone_counsel_reviewer_lead_zero_workers_and_parallel() {
+fn chief_delivers_alone_with_counsel_and_with_a_reviewer() {
     // --- A. Chief alone -> +Counsel -> +Reviewer ---
     let scene = Scene::bare_new(Door::TypedLine);
     let chief_role_solo = scene.o("chief-role-solo.txt");
@@ -300,7 +297,7 @@ fn direct_and_mixed_team_execution_chief_alone_counsel_reviewer_lead_zero_worker
     assert!(scene.board().tasks.is_empty(), "Chief alone should not need tasks");
     let solo_role = scene.out("chief-role-solo.txt");
     assert!(solo_role.contains("No delegatable team roles are staffed yet — handle work directly."), "{solo_role}");
-    assert!(solo_role.contains("Decide when to work directly, delegate or combine both."), "{solo_role}");
+    assert!(solo_role.contains("Handle work directly or delegate to suitable team members."), "{solo_role}");
     assert!(!solo_role.to_lowercase().contains("own hands"), "{solo_role}");
 
     // 2. Chief + Counsel: Counsel drafts to Chief, person approves, Chief implements directly.
@@ -334,110 +331,50 @@ fn direct_and_mixed_team_execution_chief_alone_counsel_reviewer_lead_zero_worker
     scene.wait_task("T-1", TaskState::Finished);
     wait(20, "Chief to report accepted review", || scene.board().unread_for_you >= 1);
     assert!(scene.cf4(&["inbox"]).contains("Review accepted"));
+}
 
-    // --- B. Chief + Lead (0 Workers): complete -> rework -> fix -> finish SAME feature by ID -> check ---
-    let lead_scene = Scene::bare_new(Door::TypedLine);
-    let chief_with_lead_role = lead_scene.o("chief-with-lead-role.txt");
-    let lead_zero_workers_role = lead_scene.o("lead-zero-workers-role.txt");
-    lead_scene.start_chief(&[
-        &format!(
-            "cf4 role > {chief_with_lead_role} && cf4 inbox > /dev/null && \
-             cf4 task new 'Feature Alpha' --brief 'Write feature.txt with v1 and v2.' --role lead > /dev/null"
-        ),
-        "cf4 inbox > /dev/null && cf4 task rework T-1 'Please include v2 as well.' > /dev/null",
-        "cf4 inbox > /dev/null && cf4 task check T-1 'verified v1 and v2' > /dev/null && cf4 say person 'Feature Alpha checked'",
-    ]);
-    lead_scene.member(
-        "lead1",
-        "lead",
-        &[
-            &format!(
-                "cf4 role > {lead_zero_workers_role} && cf4 inbox > /dev/null && \
-                 printf 'v1\\n' > feature.txt && cf4 task finish T-1 'v1 done' > /dev/null"
-            ),
-            "cf4 inbox > /dev/null && printf 'v1\\nv2\\n' > feature.txt && cf4 task finish T-1 'v1 and v2 done' > /dev/null",
-        ],
-    );
-    lead_scene.cf4(&["say", "chief", "Assign Feature Alpha to lead1."]);
-    lead_scene.wait_task("T-1", TaskState::Finished);
-    wait(20, "Chief to confirm Feature Alpha checked", || lead_scene.board().unread_for_you >= 1);
-    assert!(lead_scene.cf4(&["inbox"]).contains("Feature Alpha checked"));
-
-    // Verify 0 artificial child tasks and intact ownership on T-1.
-    let tasks = lead_scene.board().tasks;
-    assert_eq!(tasks.len(), 1, "Lead with 0 Workers must finish & rework T-1 with 0 child tasks: {tasks:?}");
-    assert_eq!(tasks[0].id, "T-1");
-    assert_eq!(tasks[0].assignee.as_deref(), Some("lead1"));
-    assert_eq!(tasks[0].state, TaskState::Checked);
-    assert_eq!(std::fs::read_to_string(lead_scene.project.join("feature.txt")).unwrap(), "v1\nv2\n");
-
-    let chief_role = lead_scene.out("chief-with-lead-role.txt");
-    assert!(
-        chief_role.contains("- Lead — Feature ownership and end-to-end delivery (reports to the Chief)."),
-        "{chief_role}"
-    );
-    assert!(!chief_role.contains("No task-taking roles are staffed yet"), "{chief_role}");
-    assert!(!chief_role.contains("No delegatable team roles are staffed yet"), "{chief_role}");
-
-    let lead_role = lead_scene.out("lead-zero-workers-role.txt");
-    assert!(
-        lead_role.contains("No task-taking roles are staffed yet — deliver your assigned features directly."),
-        "{lead_role}"
-    );
-    assert!(lead_role.contains("Decide when to work directly, delegate or combine both."), "{lead_role}");
-
-    // --- C. Staffed parallel team: Chief + Lead + 2 Workers run parallel tasks cleanly ---
+#[test]
+fn chief_delegates_to_two_specialists_in_parallel() {
     let par = Scene::bare_new(Door::TypedLine);
-    let par_done_script = "cf4 inbox > /dev/null && \
-        (cf4 task accept T-2 > /dev/null 2>&1 || true) && \
-        (cf4 task check T-1 'verified Feature One' > /dev/null 2>&1 || true)";
+    let release = FileGate::new(&par, "release");
+    let accept = "cf4 inbox | grep 'result from' | grep -o 'T-[12]' | head -1 | xargs cf4 task accept";
     par.start_chief(&[
-        "cf4 inbox > /dev/null && \
-         cf4 task new 'Feature One' --brief 'Deliver part1.txt via w1.' --role lead > /dev/null && \
-         cf4 task new 'Parallel Task' --brief 'Write part2.txt.' --tier complex --role worker > /dev/null",
-        par_done_script,
-        par_done_script,
+        "cf4 inbox > /dev/null && cf4 task new 'First' --brief 'Write part1.txt.' --tier standard --role frontend && cf4 task new 'Second' --brief 'Write part2.txt.' --tier complex --role worker",
+        accept,
+        accept,
     ]);
-    par.member(
-        "lead1",
-        "lead",
-        &[
-            "cf4 inbox > /dev/null && cf4 task new 'Write part1' --brief 'Create part1.txt.' --tier standard --role worker > /dev/null",
-            "cf4 inbox > /dev/null && cf4 task accept T-3 > /dev/null && cf4 task finish T-1 'Feature One done' > /dev/null",
-        ],
-    );
     par.member_tiered(
-        "w1",
-        "worker",
+        "fe1",
+        "frontend",
         "standard",
-        &["cf4 inbox > /dev/null && printf 'part1\\n' > part1.txt && cf4 task finish 'part1 written' > /dev/null"],
+        &[&format!("cf4 inbox && {} && echo part1 > part1.txt && cf4 task finish 'part1 written'", release.wait_cmd())],
     );
     par.member_tiered(
         "w2",
         "worker",
         "complex",
-        &["cf4 inbox > /dev/null && printf 'part2\\n' > part2.txt && cf4 task finish 'part2 written' > /dev/null"],
+        &[&format!("cf4 inbox && {} && echo part2 > part2.txt && cf4 task finish 'part2 written'", release.wait_cmd())],
     );
-    par.cf4(&["say", "chief", "Run Feature One and Parallel Task concurrently."]);
-    par.wait_task("T-1", TaskState::Checked);
-    par.wait_task("T-2", TaskState::Finished);
-    par.wait_task("T-3", TaskState::Finished);
+    par.cf4(&["say", "chief", "Run both tasks concurrently."]);
+    for id in ["T-1", "T-2"] {
+        par.wait_task(id, TaskState::Working);
+    }
+    release.open();
+    for id in ["T-1", "T-2"] {
+        par.wait_task(id, TaskState::Finished);
+    }
     assert_eq!(std::fs::read_to_string(par.project.join("part1.txt")).unwrap(), "part1\n");
     assert_eq!(std::fs::read_to_string(par.project.join("part2.txt")).unwrap(), "part2\n");
 }
 
 #[test]
-fn mid_session_staffing_team_news_and_grouped_coordinator_reads() {
+fn mid_session_staffing_updates_the_chief_without_a_restart() {
     let scene = Scene::bare_new(Door::TypedLine);
     let chief_t1 = scene.o("chief-t1.txt");
     let chief_t2 = scene.o("chief-t2.txt");
     let chief_t3 = scene.o("chief-t3.txt");
     let chief_t4 = scene.o("chief-t4.txt");
     let chief_role_final = scene.o("chief-role-final.txt");
-    let lead_t1 = scene.o("lead-t1.txt");
-    let lead_t2 = scene.o("lead-t2.txt");
-    let lead_t3 = scene.o("lead-t3.txt");
-    let lead_role_final = scene.o("lead-role-final.txt");
     let w1_role = scene.o("w1-role.txt");
 
     scene.start_chief(&[
@@ -466,67 +403,26 @@ fn mid_session_staffing_team_news_and_grouped_coordinator_reads() {
         "{chief_role_solo}"
     );
 
-    // Step 2: Add Lead mid-session (without restarting Chief) -> Chief gets TeamNews + Lead role line.
-    scene.member(
-        "lead1",
-        "lead",
-        &[
-            &format!("cf4 inbox > {lead_t1} && cf4 say chief 'lead1 online'"),
-            &format!("cf4 inbox > {lead_t2} && cf4 say chief 'lead1 sees w1'"),
-            &format!("cf4 inbox > {lead_t3} && cf4 role > {lead_role_final} && cf4 say chief 'lead1 after removal'"),
-        ],
-    );
-    // Give Lead a first turn so its standing terminal is up and its pane_id is established.
-    scene.cf4_as_chief(&["say", "lead1", "Check in without workers."]);
-    wait(20, "Chief t2 (TeamNews for +lead1)", || !scene.out("chief-t2.txt").is_empty());
-    let lead_pane = member_shown(&scene, "lead1").pane_id.expect("Lead should be running");
-    assert_eq!(member_shown(&scene, "chief").pane_id.as_deref(), Some(chief_pane.as_str()), "Chief must not restart");
+    // Add a new taking role without restarting the Chief.
+    scene.member_tiered("d1", "designer", "complex", &[]);
+    scene.cf4(&["say", "chief", "Check the new Designer."]);
+    wait(20, "Chief sees Designer", || !scene.out("chief-t2.txt").is_empty());
     let c2 = scene.out("chief-t2.txt");
-    assert!(c2.contains("The team changed since you last saw it:"), "{c2}");
-    assert!(c2.contains("+ @lead1: lead\n") && !c2.contains("scripted"), "{c2}");
-    assert!(c2.contains("Your role brief changed with them: read it again."), "{c2}");
-    let (ok, chief_role_with_lead, err) = scene.cf4_as_raw("chief", &["role"]);
-    assert!(ok, "{err}");
-    assert!(
-        chief_role_with_lead.contains("- Lead — Feature ownership and end-to-end delivery (reports to the Chief)."),
-        "{chief_role_with_lead}"
-    );
-
-    let (ok, lead_role_zero, err) = scene.cf4_as_raw("lead1", &["role"]);
-    assert!(ok, "{err}");
-    assert!(
-        lead_role_zero.contains("No task-taking roles are staffed yet — deliver your assigned features directly."),
-        "{lead_role_zero}"
-    );
-    assert!(
-        lead_role_zero.contains(
-            "Read your inbox when notified (one read per turn; same-task notes and result may arrive together)."
-        ),
-        "{lead_role_zero}"
-    );
-
-    // Step 3: Add Worker w1 mid-session -> BOTH Chief and Lead get TeamNews without restart.
+    assert!(c2.contains("+ @d1: designer (complex)") && !c2.contains("scripted"), "{c2}");
+    let role = scene.cf4_as_chief(&["role"]);
+    assert!(role.contains("- Image Designer —"), "{role}");
     scene.member_tiered(
         "w1",
         "worker",
         "standard",
         &[&format!("cf4 role > {w1_role} && cf4 inbox > /dev/null && cf4 task finish 'ok' > /dev/null")],
     );
-    scene.cf4_as_chief(&["say", "lead1", "Acknowledge new worker."]);
-    wait(20, "Lead t2 (TeamNews for +w1)", || !scene.out("lead-t2.txt").is_empty());
+    scene.cf4(&["say", "chief", "Check the new worker."]);
     wait(20, "Chief t3 (TeamNews for +w1)", || !scene.out("chief-t3.txt").is_empty());
     assert_eq!(member_shown(&scene, "chief").pane_id.as_deref(), Some(chief_pane.as_str()), "Chief must not restart");
-    assert_eq!(member_shown(&scene, "lead1").pane_id.as_deref(), Some(lead_pane.as_str()), "Lead must not restart");
-
-    let l2 = scene.out("lead-t2.txt");
-    assert!(l2.contains("+ @w1: worker (standard)\n") && !l2.contains("scripted"), "{l2}");
-    assert!(l2.contains("Your role brief changed with them: read it again."), "{l2}");
     let c3 = scene.out("chief-t3.txt");
     assert!(c3.contains("+ @w1: worker (standard)\n") && !c3.contains("scripted"), "{c3}");
     assert!(c3.contains("Your role brief changed with them: read it again."), "{c3}");
-    let (ok, lead_role_with_w1, err) = scene.cf4_as_raw("lead1", &["role"]);
-    assert!(ok, "{err}");
-    assert!(lead_role_with_w1.contains("- Worker — General implementation"), "{lead_role_with_w1}");
     let (ok, chief_role_with_w1, err) = scene.cf4_as_raw("chief", &["role"]);
     assert!(ok, "{err}");
     assert!(chief_role_with_w1.contains("- Worker — General implementation"), "{chief_role_with_w1}");
@@ -537,82 +433,39 @@ fn mid_session_staffing_team_news_and_grouped_coordinator_reads() {
     let wr = scene.out("w1-role.txt");
     assert!(wr.contains("Read your next unread message (one per turn)."), "{wr}");
 
-    // Step 4: Remove Worker w1 mid-session -> Lead reverts to 0-worker guidance, Chief keeps Lead role.
     scene.cf4(&["team", "remove", "w1"]);
-    scene.cf4_as_chief(&["say", "lead1", "Check role after worker removal."]);
-    wait(20, "Lead t3 (TeamNews for -w1)", || !scene.out("lead-role-final.txt").is_empty());
-    wait(20, "Chief t4 (TeamNews for -w1)", || !scene.out("chief-role-final.txt").is_empty());
+    scene.cf4(&["say", "chief", "Check role after worker removal."]);
+    wait(20, "Chief reads its updated role", || !scene.out("chief-role-final.txt").is_empty());
     assert_eq!(member_shown(&scene, "chief").pane_id.as_deref(), Some(chief_pane.as_str()));
-    assert_eq!(member_shown(&scene, "lead1").pane_id.as_deref(), Some(lead_pane.as_str()));
-    let lr_final = scene.out("lead-role-final.txt");
-    assert!(
-        lr_final.contains("No task-taking roles are staffed yet — deliver your assigned features directly."),
-        "{lr_final}"
-    );
-    let cr_final = scene.out("chief-role-final.txt");
-    assert!(
-        cr_final.contains("- Lead — Feature ownership and end-to-end delivery (reports to the Chief)."),
-        "{cr_final}"
-    );
-    assert!(!cr_final.contains("- Worker —"), "{cr_final}");
+    let final_role = scene.out("chief-role-final.txt");
+    assert!(final_role.contains("- Image Designer —") && !final_role.contains("- Worker —"), "{final_role}");
+    assert!(scene.out("chief-t4.txt").contains("- @w1: worker (standard)"));
+}
 
-    // --- Grouped coordinator reads (`brought_together`, T-415) for both Chief and Lead ---
+#[test]
+fn the_chief_reads_same_task_notes_and_result_together() {
     let grp = Scene::bare_new(Door::TypedLine);
     let chief_grouped = grp.o("chief-grouped.txt");
-    let lead_grouped = grp.o("lead-grouped.txt");
     let chief_gate = FileGate::new(&grp, "chief-read");
-    let lead_gate = FileGate::new(&grp, "lead-read");
 
     grp.start_chief(&[
-        "cf4 inbox > /dev/null && \
-         cf4 task new 'Direct worker task' --brief 'Send notes and finish.' --tier standard > /dev/null && \
-         cf4 task new 'Lead feature' --brief 'Delegate to w2.' --role lead > /dev/null",
+        "cf4 inbox > /dev/null && cf4 task new 'Direct worker task' --brief 'Send notes and finish.' --tier standard > /dev/null",
         &format!("{} && cf4 inbox > {chief_grouped}", chief_gate.wait_cmd()),
     ]);
-    grp.member(
-        "lead1",
-        "lead",
-        &[
-            "cf4 inbox > /dev/null && cf4 task new 'Child task' --brief 'Send notes and finish.' --tier complex > /dev/null",
-            &format!("{} && cf4 inbox > {lead_grouped}", lead_gate.wait_cmd()),
-        ],
-    );
     grp.member_tiered(
         "w1",
         "worker",
         "standard",
         &["cf4 inbox > /dev/null && cf4 say chief 'w1 progress note 1' && cf4 say chief 'w1 progress note 2' && cf4 task finish 'w1 final result'"],
     );
-    grp.member_tiered(
-        "w2",
-        "worker",
-        "complex",
-        &["cf4 inbox > /dev/null && cf4 say lead1 'w2 progress note 1' && cf4 say lead1 'w2 progress note 2' && cf4 task finish 'w2 final result'"],
-    );
-
     grp.cf4(&["say", "chief", "Kick off grouped-read tasks."]);
-    // Wait until BOTH workers have sent all 2 notes + 1 result BEFORE letting Chief & Lead read.
     grp.wait_task("T-1", TaskState::Done);
-    grp.wait_task("T-3", TaskState::Done);
-    wait(20, "Chief and Lead to have 3 unread same-task messages each", || {
-        member_shown(&grp, "chief").unread == 3 && member_shown(&grp, "lead1").unread == 3
-    });
-
+    wait(20, "two notes and a result", || member_shown(&grp, "chief").unread == 3);
     chief_gate.open();
-    lead_gate.open();
-    wait(20, "Chief and Lead to read grouped messages in one read", || {
-        !grp.out("chief-grouped.txt").is_empty() && !grp.out("lead-grouped.txt").is_empty()
-    });
-
+    wait(20, "grouped Chief inbox", || !grp.out("chief-grouped.txt").is_empty());
     let cg = grp.out("chief-grouped.txt");
     assert!(cg.contains("w1 progress note 1"), "{cg}");
     assert!(cg.contains("w1 progress note 2"), "{cg}");
     assert!(cg.contains("w1 final result"), "{cg}");
     assert_eq!(member_shown(&grp, "chief").unread, 0, "all 3 same-task messages must be read in one inbox call");
-
-    let lg = grp.out("lead-grouped.txt");
-    assert!(lg.contains("w2 progress note 1"), "{lg}");
-    assert!(lg.contains("w2 progress note 2"), "{lg}");
-    assert!(lg.contains("w2 final result"), "{lg}");
-    assert_eq!(member_shown(&grp, "lead1").unread, 0, "all 3 same-task messages must be read in one inbox call");
 }

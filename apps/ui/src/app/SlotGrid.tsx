@@ -1,27 +1,22 @@
 import { type CSSProperties, Fragment, type ReactNode, useState } from "react";
 import type { Tier } from "../bindings/Tier";
-import { HIRED_AS_ADVISOR_TIP, roleGroupName, roleName, SLOT_ROLES, type SlotRole, TIERS } from "./projectForms";
-import { hasTier, isCoordinator, outlivesTasks, slotCap } from "./roles";
+import { HIRED_AS_ADVISOR_TIP, roleName, SLOT_ROLES, type SlotRole, TIERS } from "./projectForms";
+import { slotCap } from "./roles";
 
-/** One member card inside `SlotGrid` (Lead or taking role). */
+/** One member card inside `SlotGrid` (all six task-taking roles). */
 export interface SlotCard {
   name: string;
   role: SlotRole;
-  /** `null` for tier-less roles (`lead`, `designer`). */
-  tier: Tier | null;
+  tier: Tier;
   runsOn: string;
   state: string;
   /** What it was hired as, where that is not its role's own word (`hiredAs`): read, never picked. */
   hiredAs?: string | null;
-  canSwitch?: boolean;
   retry?: ReactNode;
   fireDisabledReason?: string | null;
 }
 
-/**
- * An inline form opened under a role: below its row in the tier table, optionally aligned to a
- * tier column, or inside a tier-less role's own section.
- */
+/** An inline form opened under a role row in the tier table, optionally aligned to a tier column. */
 export interface SlotOpenForm {
   content: ReactNode;
   tier?: Tier | null;
@@ -46,12 +41,12 @@ export function InstanceCount({ count, most, label, onCount }: { count: number; 
   );
 }
 
-/** `"standard reviewer"`, or `"lead"` / `"image designer"` for tier-less slots. */
+/** `"standard reviewer"`, `"complex image designer"`, or role name when tier is not yet chosen. */
 export const slotWords = (role: SlotRole, tier: Tier | null) =>
-  !hasTier(role) || tier === null ? roleName(role) : `${tier} ${roleName(role)}`;
+  tier === null ? roleName(role) : `${tier} ${roleName(role)}`;
 
-function caretPosition(role: SlotRole, tier?: Tier | null): string {
-  if (!hasTier(role) || tier == null) {
+function caretPosition(tier?: Tier | null): string {
+  if (tier == null) {
     return "calc(var(--slots-role-col, 156px) + (100% - var(--slots-role-col, 156px)) * 0.5)";
   }
   const idx = TIERS.indexOf(tier);
@@ -62,18 +57,9 @@ function caretPosition(role: SlotRole, tier?: Tier | null): string {
   return `calc(var(--slots-role-col, 156px) + (100% - var(--slots-role-col, 156px)) * ${share})`;
 }
 
-/** A tier-less role's heading: its members' where it may hold several (`"Leads"`), else the role's name. */
-const bandTitle = (role: SlotRole) => (slotCap(role) > 1 ? roleGroupName(role) : roleName(role));
-
-/** What sets a tier-less role apart from the tier table, from the role's own capabilities. */
-const bandHint = (role: SlotRole) =>
-  ["no tier", outlivesTasks(role) ? "long-lived" : null, isCoordinator(role) ? "one shared queue" : null].filter(Boolean).join(" · ");
-
 /**
- * Team slots in three parts, in the roles' own order: tier-less Leads (`1×–5×`) in a section
- * of their own above the tier table, then the table of tiered task-taking roles (`1×–5×` per
- * tier) with its tier headings directly above its first role, then tier-less Image designer
- * (`1×`) in a section of its own below. A role without tiers is never under a tier heading.
+ * Team slots: a single 6-row × 4-column tier table for all six task-taking roles (`1×–5×` per
+ * role and tier).
  */
 export function SlotGrid({
   cards,
@@ -82,25 +68,22 @@ export function SlotGrid({
   onFire,
   confirmFire = false,
   onEdit,
-  onSwitch,
   drafts = false,
 }: {
   cards: SlotCard[];
   forms: Partial<Record<SlotRole, SlotOpenForm>>;
-  onHire: (role: SlotRole, tier: Tier | null) => void;
+  onHire: (role: SlotRole, tier: Tier) => void;
   onFire: (card: SlotCard) => void;
   confirmFire?: boolean;
   onEdit?: (name: string) => void;
-  /** Opens the harness Switch dialog for standing Leads. */
-  onSwitch?: (name: string) => void;
   /** Cards of a project not started yet: their members are removed from the form, not fired. */
   drafts?: boolean;
 }) {
   const fireWord = drafts ? "Remove" : "Fire";
   const [confirming, setConfirming] = useState<string | null>(null);
 
-  const renderCard = (card: SlotCard, role: SlotRole, tier: Tier | null) => {
-    const cardKey = `${role}:${tier ?? "one"}:${card.name}`;
+  const renderCard = (card: SlotCard, role: SlotRole, tier: Tier) => {
+    const cardKey = `${role}:${tier}:${card.name}`;
     const isConfirming = confirmFire && confirming === cardKey;
     return (
       <div key={card.name} className="slot-card slot-holder" data-member={card.name} data-role={role}>
@@ -157,11 +140,6 @@ export function SlotGrid({
                 Edit
               </button>
             ) : null}
-            {card.canSwitch && onSwitch ? (
-              <button type="button" className="primary-button" aria-label={`Switch ${card.name}`} onClick={() => onSwitch(card.name)}>
-                Switch harness
-              </button>
-            ) : null}
           </span>
         )}
       </div>
@@ -210,101 +188,44 @@ export function SlotGrid({
     );
   };
 
-  /**
-   * A role without tiers, in a section of its own outside the tier table: one heading with
-   * its count and limit, its cards wrapping to the section's width (never to a tier column),
-   * and its next free place while the role's limit allows one.
-   */
-  const band = (role: SlotRole) => {
-    const here = cards.filter((card) => card.role === role);
-    const slot = slotWords(role, null);
-    const limit = slotCap(role);
-    const openForm = forms[role];
-    return (
-      <div key={role} className="slot-band" role="group" aria-label={`the ${slot} slot`} data-role={role}>
-        <div className="slot-band-head">
-          <h3 className="slot-band-title">
-            {bandTitle(role)}{" "}
-            <span className="slot-band-count" title={`${here.length} of ${limit} in this slot`}>
-              {here.length}/{limit}
-            </span>
-          </h3>
-          <span className="slot-role-hint">{bandHint(role)}</span>
-        </div>
-        <div className="slot-band-cards">
-          {here.map((card) => renderCard(card, role, null))}
-          {here.length < limit ? (
-            <div className="slot-empty slot-band-free">
-              <button
-                type="button"
-                className="quiet-button"
-                aria-label={here.length === 0 ? `Hire ${slot}` : `Hire another ${slot}`}
-                onClick={() => onHire(role, null)}
-              >
-                {here.length === 0 ? "Hire" : "+ Hire"}
-              </button>
-            </div>
-          ) : null}
-        </div>
-        {overLimit(here.length, limit)}
-        {openForm ? (
-          <div className="slot-open-row">
-            <div className="slot-open-panel">{openForm.content}</div>
-          </div>
-        ) : null}
-      </div>
-    );
-  };
-
-  // The roles' own order decides the layout: roles without tiers that come before the first
-  // tiered role stand above the tier table, those after it below.
-  const firstTiered = SLOT_ROLES.findIndex(({ role }) => hasTier(role));
-  const tiered = SLOT_ROLES.filter(({ role }) => hasTier(role));
-  const above = SLOT_ROLES.filter(({ role }, at) => !hasTier(role) && (firstTiered < 0 || at < firstTiered));
-  const below = SLOT_ROLES.filter(({ role }, at) => !hasTier(role) && firstTiered >= 0 && at > firstTiered);
-
   return (
     <div className="slot-grid">
-      {above.map(({ role }) => band(role))}
-      {tiered.length > 0 ? (
-        <div className="slots-scroll">
-          <table className="slots" aria-label="Team slots by tier">
-            <thead>
-              <tr>
-                <th scope="col">Role</th>
-                {TIERS.map((tier) => (
-                  <th key={tier} scope="col">
-                    {tier}
-                  </th>
-                ))}
-              </tr>
-            </thead>
-            <tbody>
-              {tiered.map(({ role }) => {
-                const openForm = forms[role];
-                return (
-                  <Fragment key={role}>
-                    <tr data-role={role}>
-                      <th scope="row">{roleName(role)}</th>
-                      {TIERS.map((tier) => cell(role, tier))}
+      <div className="slots-scroll">
+        <table className="slots" aria-label="Team slots by tier">
+          <thead>
+            <tr>
+              <th scope="col">Role</th>
+              {TIERS.map((tier) => (
+                <th key={tier} scope="col">
+                  {tier}
+                </th>
+              ))}
+            </tr>
+          </thead>
+          <tbody>
+            {SLOT_ROLES.map(({ role }) => {
+              const openForm = forms[role];
+              return (
+                <Fragment key={role}>
+                  <tr data-role={role}>
+                    <th scope="row">{roleName(role)}</th>
+                    {TIERS.map((tier) => cell(role, tier))}
+                  </tr>
+                  {openForm ? (
+                    <tr className="slot-open-row">
+                      <td colSpan={TIERS.length + 1}>
+                        <div className="slot-open-panel" style={{ "--caret-x": caretPosition(openForm.tier) } as CSSProperties}>
+                          {openForm.content}
+                        </div>
+                      </td>
                     </tr>
-                    {openForm ? (
-                      <tr className="slot-open-row">
-                        <td colSpan={TIERS.length + 1}>
-                          <div className="slot-open-panel" style={{ "--caret-x": caretPosition(role, openForm.tier) } as CSSProperties}>
-                            {openForm.content}
-                          </div>
-                        </td>
-                      </tr>
-                    ) : null}
-                  </Fragment>
-                );
-              })}
-            </tbody>
-          </table>
-        </div>
-      ) : null}
-      {below.map(({ role }) => band(role))}
+                  ) : null}
+                </Fragment>
+              );
+            })}
+          </tbody>
+        </table>
+      </div>
     </div>
   );
 }

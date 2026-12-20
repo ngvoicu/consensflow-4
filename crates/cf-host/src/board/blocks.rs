@@ -167,12 +167,7 @@ impl BoardRuntime {
                 ledger.member_retry_failed(attempt, Some(&evidence))?;
                 ledger.project(member.project_id)?.is_some_and(|p| p.auto_quota_recovery)
             } else {
-                let task = if member.role == MemberRole::Lead && member.standing() {
-                    ledger.open_task_of(member.id)?.map(|t| t.id)
-                } else {
-                    key.task
-                };
-                ledger.member_refused(&member, task, &evidence, now.as_u64())?
+                ledger.member_refused(&member, key.task, &evidence, now.as_u64())?
             };
             if automatic {
                 return Ok(None);

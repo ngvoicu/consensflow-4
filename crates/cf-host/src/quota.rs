@@ -1602,7 +1602,7 @@ mod tests {
         let rt = runtime(tmp.path());
         let p = project_of(&rt, tmp.path(), "one");
         let p2 = project_of(&rt, tmp.path(), "two");
-        let first = member_on(&rt, &p, "lead1", MemberRole::Lead, "claude", Some("opus"));
+        let first = member_on(&rt, &p, "counsel1", MemberRole::Counsel, "claude", Some("opus"));
         let other = member_on(&rt, &p2, "t1", MemberRole::Tester, "claude", Some("sonnet"));
         let mut isolated = member_on(&rt, &p2, "w1", MemberRole::Worker, "claude", None);
         isolated.args.push("--settings=custom".into());
@@ -1727,7 +1727,7 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let rt = runtime(tmp.path());
         let p = project_of(&rt, tmp.path(), "test");
-        let member = member_on(&rt, &p, "lead", MemberRole::Lead, "claude", None);
+        let member = member_on(&rt, &p, "counsel", MemberRole::Counsel, "claude", None);
         let key = PaneKey::own(member.id);
         let mut live = dummy_live_pane("pane", "grant", Telling::new(Way::Typed { enter_after_ms: 1 }, 0, 0));
         live.started_on.0 = "claude".into();
@@ -1847,8 +1847,8 @@ echo '{"status":"SUCCESS","command":{"data":{"groups":[{"buckets":[{"bucket_id":
         let count = || std::fs::read_to_string(tmp.path().join("polls")).unwrap().lines().count();
         let p = project_of(&rt, tmp.path(), "one");
         let second = project_of(&rt, tmp.path(), "two");
-        let member = member_on(&rt, &p, "lead1", MemberRole::Lead, "agy", Some("gemini"));
-        let other = member_on(&rt, &second, "lead2", MemberRole::Lead, "agy", Some("opus"));
+        let member = member_on(&rt, &p, "counsel1", MemberRole::Counsel, "agy", Some("gemini"));
+        let other = member_on(&rt, &second, "counsel2", MemberRole::Counsel, "agy", Some("opus"));
         let requested = Instant::now();
         std::thread::scope(|s| {
             for _ in 0..4 {
@@ -1944,7 +1944,7 @@ echo '{"status":"SUCCESS","command":{"data":{"groups":[{"buckets":[{"bucket_id":
         let rt = runtime(tmp.path());
         let p = project_of(&rt, tmp.path(), "one");
         let p2 = project_of(&rt, tmp.path(), "two");
-        let first = member_on(&rt, &p, "lead", MemberRole::Lead, "codex", None);
+        let first = member_on(&rt, &p, "counsel", MemberRole::Counsel, "codex", None);
         let other = member_on(&rt, &p2, "w1", MemberRole::Worker, "codex", None);
         rt.quota.update(false, |s| s.insert(sample("codex", "codex:sub:0123456789abcdef", 97.0)));
         let refusal = cf_harness::Codex
@@ -2108,7 +2108,7 @@ echo '{"status":"SUCCESS","command":{"data":{"groups":[{"buckets":[{"bucket_id":
 "#).unwrap();
         std::fs::set_permissions(&agy, std::fs::Permissions::from_mode(0o700)).unwrap();
         let p = project_of(&rt, tmp.path(), "one");
-        let first = member_on(&rt, &p, "lead1", MemberRole::Lead, "agy", Some("gemini-3"));
+        let first = member_on(&rt, &p, "counsel1", MemberRole::Counsel, "agy", Some("gemini-3"));
         let peer = member_on(&rt, &p, "w1", MemberRole::Worker, "agy", Some("gemini-3"));
         let reason =
             rt.settled_failure_of(PaneKey::own(first.id), None, Some("Individual quota reached.")).unwrap().0.unwrap();
@@ -2417,7 +2417,7 @@ echo '{"status":"SUCCESS","command":{"data":{"groups":[{"buckets":[{"bucket_id":
         let tmp = tempfile::tempdir().unwrap();
         let rt = runtime(tmp.path());
         let p = project_of(&rt, tmp.path(), "one");
-        let m = member_on(&rt, &p, "lead1", MemberRole::Lead, "codex", Some("gpt-6"));
+        let m = member_on(&rt, &p, "counsel1", MemberRole::Counsel, "codex", Some("gpt-6"));
         let peer = member_on(&rt, &p, "w1", MemberRole::Worker, "codex", Some("gpt-5.3-codex-spark"));
         let other = member_on(&rt, &p, "w2", MemberRole::Worker, "codex", Some("gpt-6"));
         rt.quota.update(false, |s| {
@@ -2466,7 +2466,7 @@ echo '{"status":"SUCCESS","command":{"data":{"groups":[{"buckets":[{"bucket_id":
         let clock = Arc::new(ManualClock::at(NOW));
         let rt = make_runtime_with(tmp.path(), clock.clone(), cf_harness::all());
         let p = project_of(&rt, tmp.path(), "one");
-        let m = member_on(&rt, &p, "lead1", MemberRole::Lead, "codex", None);
+        let m = member_on(&rt, &p, "counsel1", MemberRole::Counsel, "codex", None);
         let peer = member_on(&rt, &p, "w1", MemberRole::Worker, "codex", None);
         rt.quota.update(false, |s| s.insert(sample("codex", R3_PRIMARY, 97.0)));
         let reason = cf_harness::Codex
@@ -2849,16 +2849,16 @@ echo '{"status":"SUCCESS","command":{"data":{"groups":[{"buckets":[{"bucket_id":
         let rt = runtime(tmp.path());
         let project = project_of(&rt, tmp.path(), "one");
         let chief = member_on(&rt, &project, "chief", MemberRole::Chief, "pi", None);
-        let lead = member_on(&rt, &project, "lead1", MemberRole::Lead, "claude", None);
+        let counsel = member_on(&rt, &project, "counsel1", MemberRole::Counsel, "claude", None);
         let peer = member_on(&rt, &project, "w1", MemberRole::Worker, "claude", None);
         let ledger = rt.board.ledger();
         let cwd = Path::new(&project.dir);
         let file = cwd.join("work.json");
         std::fs::write(&file, "{}").unwrap();
-        ledger.member_change(lead.id, "claude", None, None, None, &["--settings=work.json".into()]).unwrap();
-        let lead = ledger.member(lead.id).unwrap().unwrap();
-        let key = PaneKey::own(lead.id);
-        claude_launch(&rt, &lead, cwd);
+        ledger.member_change(counsel.id, "claude", None, None, None, &["--settings=work.json".into()]).unwrap();
+        let counsel = ledger.member(counsel.id).unwrap().unwrap();
+        let key = PaneKey::own(counsel.id);
+        claude_launch(&rt, &counsel, cwd);
         assert_eq!(rt.quota.state().launches[&key].as_deref(), Some(DEFAULT));
         let refusal = Refusal {
             refused: Kind::Usage,
@@ -2866,15 +2866,15 @@ echo '{"status":"SUCCESS","command":{"data":{"groups":[{"buckets":[{"bucket_id":
             at_ms: Some(NOW),
             resets_at_ms: Some(NOW + 2 * TTL),
         };
-        assert_eq!(rt.refused(lead.id, &refusal, rt.wall_now()).scope, QuotaScope::Account);
+        assert_eq!(rt.refused(counsel.id, &refusal, rt.wall_now()).scope, QuotaScope::Account);
         let evidence = cf_ledger::BlockEvidence {
             kind: cf_ledger::RefusalKind::Usage,
             heading: &refusal.said,
             at_ms: NOW,
             provider_reset_ms: refusal.resets_at_ms,
         };
-        ledger.member_refused(&lead, None, &evidence, NOW).unwrap();
-        rt.quota_refused(key, &lead, QuotaScope::Account, &refusal);
+        ledger.member_refused(&counsel, None, &evidence, NOW).unwrap();
+        rt.quota_refused(key, &counsel, QuotaScope::Account, &refusal);
         assert!(rt.board.is_quota_reserved(&peer));
         let task = rt
             .board
@@ -2883,16 +2883,16 @@ echo '{"status":"SUCCESS","command":{"data":{"groups":[{"buckets":[{"bucket_id":
         assert_eq!(task.state, TaskState::Lined);
         std::fs::write(&file, r#"{"apiKeyHelper":"inert"}"#).unwrap();
         rt.quota_status(&rt.quota_members());
-        assert!(!rt.board.is_quota_reserved(&lead));
+        assert!(!rt.board.is_quota_reserved(&counsel));
         assert!(rt.board.is_quota_reserved(&peer));
-        let block = ledger.member_block(lead.id).unwrap().unwrap();
-        assert!(rt.retry_eligible(&lead, &block).unwrap());
+        let block = ledger.member_block(counsel.id).unwrap().unwrap();
+        assert!(rt.retry_eligible(&counsel, &block).unwrap());
         let attempt = ledger.member_retry_claim(block.key(), cf_ledger::RetryTrigger::Manual, NOW).unwrap();
         assert!(rt.retry_member(&attempt).is_ok());
-        claude_launch(&rt, &lead, cwd);
+        claude_launch(&rt, &counsel, cwd);
         assert_eq!(rt.quota.state().launches[&key], None);
         assert!(rt.settle_retry(&attempt, true));
-        assert!(ledger.member_block(lead.id).unwrap().is_none());
+        assert!(ledger.member_block(counsel.id).unwrap().is_none());
         assert_eq!(
             (
                 rt.board.is_quota_reserved(&peer),
@@ -2935,7 +2935,7 @@ echo '{"status":"SUCCESS","command":{"data":{"groups":[{"buckets":[{"bucket_id":
         let clock = Arc::new(ManualClock::at(1_796_140_800_000));
         let rt = make_runtime_with(tmp.path(), clock.clone(), cf_harness::all());
         let p = project_of(&rt, tmp.path(), "one");
-        let m = member_on(&rt, &p, "lead1", MemberRole::Lead, "codex", Some("gpt-5.3-codex-spark"));
+        let m = member_on(&rt, &p, "counsel1", MemberRole::Counsel, "codex", Some("gpt-5.3-codex-spark"));
         let peer = member_on(&rt, &p, "w1", MemberRole::Worker, "codex", Some("gpt-5.3-codex-spark"));
         let other = member_on(&rt, &p, "w2", MemberRole::Worker, "codex", Some("gpt-6"));
         rt.quota.update(false, |s| {

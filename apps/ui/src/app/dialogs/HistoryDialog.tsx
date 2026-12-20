@@ -197,7 +197,7 @@ function HistoryBlock({
 }
 
 /**
- * CF3-style single-stream History viewer for the Chief, Leads, and Workers (`A2-17`).
+ * CF3-style single-stream History viewer for the Chief, Counsel, and Workers (`A2-17`).
  * Loads newest items at the bottom and prepends earlier cursor pages upward without scroll jump.
  */
 export function HistoryDialog({

@@ -1,4 +1,4 @@
-//! `cf4 history`: a Chief's or a lead's conversations, the earlier ones (each ended by a Switch)
+//! `cf4 history`: a Chief's or a Counsel's conversations, the earlier ones (each ended by a Switch)
 //! and the one it is in, told from the board's copy of each (`crate::said`: what the person typed
 //! and what the agent said, kept when the harness's own record is gone), with what was written to
 //! and by it on the board in the same while (which a record holds only as the board's pointer
@@ -1487,7 +1487,7 @@ mod tests {
             began_at_ms: Some(40),
             task_id: None,
         };
-        let told = told("lead1", 7, &earlier, Some(&now), &said, &[], &|_| String::new(), false);
+        let told = told("chief", 7, &earlier, Some(&now), &said, &[], &|_| String::new(), false);
         let headings: Vec<&str> =
             told.iter().map(|one| one.heading.split_once('\n').map_or("", |(_, why)| why)).collect();
         assert_eq!(
@@ -1501,8 +1501,8 @@ mod tests {
             ]
         );
         assert_eq!(told[2].entries, ["The person: Call it quill."]);
-        assert!(told[4].heading.starts_with("── lead1 on pi (m), now, since "), "{}", told[4].heading);
-        assert_eq!(told[4].entries, ["The person: Ship it.", "lead1: Shipping."]);
+        assert!(told[4].heading.starts_with("── chief on pi (m), now, since "), "{}", told[4].heading);
+        assert_eq!(told[4].entries, ["The person: Ship it.", "chief: Shipping."]);
     }
 
     fn line(who: Sayer, text: &str, at_ms: u64) -> SaidLine {
@@ -1560,7 +1560,7 @@ mod tests {
         );
         // One tool call is said as one.
         let one = [copied("pi", "p-2", &[(Sayer::Tool, "ls"), (Sayer::Agent, "Done.")], None)];
-        let told = told("lead1", 7, &[], Some(&now_on_pi()), &one, &[], &|_| String::new(), false);
+        let told = told("chief", 7, &[], Some(&now_on_pi()), &one, &[], &|_| String::new(), false);
         assert_eq!(
             told[0].heading.lines().nth(1),
             Some("(1 tool call of its is not told here: the history with tools included tells it)")
@@ -1600,7 +1600,7 @@ mod tests {
             subject_member_id: None,
         };
         let messages = [message(1, 500), message(2, 4_000)];
-        let told = told("lead1", 7, &[], Some(&now_on_pi()), &said, &messages, &|_| "the person".to_owned(), true);
+        let told = told("chief", 7, &[], Some(&now_on_pi()), &said, &messages, &|_| "the person".to_owned(), true);
         let firsts: Vec<&str> =
             told[0].entries.iter().map(|entry| entry.split(':').next().unwrap_or_default()).collect();
         assert_eq!(
@@ -1610,7 +1610,7 @@ mod tests {
                 .map(String::as_str)
                 .filter(|entry| !entry.starts_with("On the board"))
                 .collect::<Vec<_>>(),
-            ["lead1: Reading.", "lead1's tool call: read path: a", "lead1's tool call: read path: b"]
+            ["chief: Reading.", "chief's tool call: read path: a", "chief's tool call: read path: b"]
         );
         assert_eq!(firsts.first().copied(), Some("On the board, m-1 from the person"));
         assert_eq!(firsts.last().copied(), Some("On the board, m-2 from the person"));
@@ -1824,11 +1824,11 @@ mod tests {
     #[test]
     fn a_record_that_names_its_conversation_is_read_only_for_that_one_and_only_whole() {
         let tmp = tempfile::tempdir().unwrap();
-        let launch = tmp.path().join("launches/demo/lead1");
+        let launch = tmp.path().join("launches/demo/chief");
         let place =
             RecordPlace { env: cf_harness::HostEnv::empty(tmp.path()), cwd: tmp.path(), launch_dir: Some(&launch) };
         let devin = cf_harness::all().into_iter().find(|harness| harness.id() == "devin").unwrap();
-        let export = tmp.path().join("launches/demo/lead1.devin-conversation.json");
+        let export = tmp.path().join("launches/demo/chief.devin-conversation.json");
         std::fs::create_dir_all(export.parent().unwrap()).unwrap();
         assert_eq!(name_in_record(devin.as_ref(), &place), None, "none yet");
         let of = |name: &str| {

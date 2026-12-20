@@ -26,7 +26,7 @@ const member = (name: string, role: MemberView["role"]): MemberView => ({
   availability: { state: "available" as const }, terminals: [], tier: role === "worker" ? "standard" : null, off: "ready",
 });
 const task = (n: number, state: TaskView["state"]): TaskView => ({
-  id: `T-${n}`, title: `task ${n}`, brief: "", state, assignee: "w1", result: null, changedAtMs: 0, checked: null, routed: null,
+  id: `T-${n}`, title: `task ${n}`, brief: "", state, assignee: "w1", result: null, changedAtMs: 0, routed: null,
 });
 /** A Chief and a worker; a task under way and one finished; a Counsel's draft waiting to be approved. */
 const view: BoardView = {

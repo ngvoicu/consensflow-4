@@ -1,25 +1,24 @@
 // What the project dialogs and the project's menu work out for themselves. The rules are
 // the board's: a name that is refused is refused there, and said where it was typed.
 
-import type { HarnessView } from "../bindings/HarnessView";
 import type { MemberRole } from "../bindings/MemberRole";
 import type { MemberSpec } from "../bindings/MemberSpec";
 import type { MemberView } from "../bindings/MemberView";
 import type { ProjectView } from "../bindings/ProjectView";
 import type { RouteView } from "../bindings/RouteView";
 import type { Tier } from "../bindings/Tier";
-import { effectiveRole, hasTier, type SelectableMemberRole, slotCap } from "./roles";
+import { effectiveRole, type SelectableMemberRole, slotCap, takesTasks } from "./roles";
 
-export { COUNSEL_CAP, hasTier, holdsWork, isCoordinator, outlivesTasks, slotCap, takesTasks } from "./roles";
+export { COUNSEL_CAP, isCoordinator, outlivesTasks, slotCap, takesTasks } from "./roles";
 
 /**
- * The roles that take tasks from the Chief or a lead, in canonical display order: those a person
- * can pick. A member or a route the ledger still keeps as `advisor` is one of `architect`'s
+ * The roles that take tasks from the Chief, in canonical display order: those a person can pick.
+ * A member or a route the ledger still keeps as `advisor` is one of `architect`'s
  * (`effectiveRole`), shown under its name and never offered by its own.
  */
-export type TakingRole = Exclude<SelectableMemberRole, "chief" | "lead" | "counsel">;
-/** Every role configured inside `SlotGrid` (tier-less Leads first, then taking roles). */
-export type SlotRole = "lead" | TakingRole;
+export type TakingRole = Exclude<SelectableMemberRole, "chief" | "counsel">;
+/** Every role configured inside `SlotGrid` (all six taking roles). */
+export type SlotRole = TakingRole;
 
 /** A role as it is said: one member in running words, its members as a heading, and what it does. */
 interface RoleWords<R> {
@@ -41,37 +40,9 @@ export const TAKING_ROLES: Array<RoleWords<TakingRole>> = [
   },
   { role: "reviewer", name: "reviewer", group: "Reviewers", does: "reviews finished work and reports numbered findings" },
   { role: "tester", name: "tester", group: "Testers", does: "runs checks and writes requested tests" },
-  { role: "designer", name: "image designer", group: "Image designers", does: "generates images with Codex or Antigravity (no tier; max 1)" },
+  { role: "designer", name: "image designer", group: "Image designers", does: "generates and iterates on images and visual assets" },
 ];
-export const SLOT_ROLES: Array<RoleWords<SlotRole>> = [
-  { role: "lead", name: "lead", group: "Leads", does: "owns features end-to-end and delegates subtasks (no tier; up to 5)" },
-  ...TAKING_ROLES,
-];
-
-/** The image designer's harness when the host names none that can draw. */
-export const DEFAULT_DESIGNER_HARNESS = "codex";
-
-/** Every harness the host says can generate images, in the host's order. */
-export function imageHarnesses<H extends Pick<HarnessView, "id" | "canGenerateImages">>(harnesses?: ReadonlyArray<H> | null): H[] {
-  return (harnesses ?? []).filter((h) => h.canGenerateImages);
-}
-
-/**
- * The harness a new image designer starts on, among those the host says can draw: Codex when
- * it is on this computer, else the first that is; failing those, Codex when it can draw, else
- * the first that can; else Codex. A harness the host does not say is installed is not counted
- * as on this computer.
- */
-export function designerHarness(
-  harnesses?: ReadonlyArray<Pick<HarnessView, "id" | "canGenerateImages"> & { installed?: boolean }> | null,
-): string {
-  const able = imageHarnesses(harnesses);
-  const here = able.filter((h) => h.installed === true);
-  return (
-    (here.find((h) => h.id === DEFAULT_DESIGNER_HARNESS) ?? here[0] ?? able.find((h) => h.id === DEFAULT_DESIGNER_HARNESS) ?? able[0])?.id ??
-    DEFAULT_DESIGNER_HARNESS
-  );
-}
+export const SLOT_ROLES: Array<RoleWords<SlotRole>> = TAKING_ROLES;
 
 const slotWordsOf = (role: MemberRole) => SLOT_ROLES.find((one) => one.role === effectiveRole(role));
 
@@ -80,7 +51,7 @@ export function roleName(role: MemberRole): string {
   return slotWordsOf(role)?.name ?? role;
 }
 
-/** A role's members as a heading: "Leads", "Workers", "Architects / Advisors". */
+/** A role's members as a heading: "Workers", "Architects / Advisors", "Image designers". */
 export function roleGroupName(role: MemberRole): string {
   return slotWordsOf(role)?.group ?? role;
 }
@@ -238,7 +209,7 @@ export interface MemberDraft {
    * as they are, shown, and cleared on asking. A new member has none; none are typed.
    */
   args: string[];
-  /** Role and optional tier for `SlotGrid` members (Leads and taking roles). */
+  /** Role and tier for `SlotGrid` members (taking roles). */
   role: SlotRole;
   tier: Tier | "";
 }
@@ -256,29 +227,23 @@ export function draftOf(member: MemberView): MemberDraft {
   };
 }
 
-/**
- * Builds a wire `MemberSpec` from a form draft. An image designer with no harness picked yet
- * (sent before its form settled on one) goes on `designerFallback`: the host's own pick from
- * `designerHarness`, where the dialog has it.
- */
-export function specOf(draft: MemberDraft, kind: "chief" | "lead" | "counsel" | "taking", designerFallback: string = DEFAULT_DESIGNER_HARNESS): MemberSpec {
+/** Builds a wire `MemberSpec` from a form draft. */
+export function specOf(draft: MemberDraft, kind: "chief" | "counsel" | "taking"): MemberSpec {
   const role: MemberRole = kind === "taking" ? draft.role : kind;
-  const designer = role === "designer";
   return {
     name: draft.name.trim(),
     role,
-    harness: designer ? draft.harness || designerFallback : draft.harness,
-    model: designer || draft.model === "" ? null : draft.model,
-    effort: designer || draft.model === "" || draft.effort === "" ? null : draft.effort,
-    read: designer ? null : draft.read,
+    harness: draft.harness,
+    model: draft.model === "" ? null : draft.model,
+    effort: draft.model === "" || draft.effort === "" ? null : draft.effort,
+    read: draft.read,
     args: draft.args,
-    tier: hasTier(role) && draft.tier !== "" ? draft.tier : null,
+    tier: takesTasks(role) && draft.tier !== "" ? draft.tier : null,
   };
 }
 
 /** Default handle prefix for each `SlotGrid` role. */
 export const NAME_PREFIX: Record<SlotRole, string> = {
-  lead: "lead",
   worker: "w",
   frontend: "fe",
   architect: "ar",
@@ -337,7 +302,7 @@ function baseModelHandle(harness: string, model: string, effort: string): string
 /**
  * Whether `currentName` looks auto-derived from a harness/model (e.g. CF3-imported handles like
  * `gpt-6-1-terra-max`, `codex-gpt-6-2-astra-xhigh`, or `claude-opus-5-5-high`) rather than a
- * short seat/custom name (`w1`, `r1`, `alice`, `chief`, `lead1`, `counsel`).
+ * short seat/custom name (`w1`, `r1`, `alice`, `chief`, `counsel`).
  */
 export function looksModelDerivedName(currentName: string, oldHarness: string, oldModel: string, oldEffort: string): boolean {
   const normalized = currentName.trim().toLowerCase().replace(/-\d+$/, "");

@@ -2,7 +2,7 @@
 
 use cf_proto::MemberRole;
 
-use super::{capitalised, role_object};
+use super::capitalised;
 
 /// What ended a terminal in the middle of its turn.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -40,7 +40,7 @@ pub struct CutTurn<'a> {
     pub brief: Option<(&'a str, &'a str, &'a str)>,
 }
 
-/// Recent board message(s) from a standing seat's principal (Chief for a lead; user for Chief or Counsel).
+/// Recent board messages from the user.
 pub struct BoardWords<'a> {
     /// Latest substantive message from the principal (walking back past short acknowledgments).
     pub request: &'a str,
@@ -62,7 +62,7 @@ pub struct RecentTerminal<'a> {
     pub unanswered: bool,
 }
 
-/// Context handed to a Chief, lead, or Counsel on its fresh session after the user's Switch.
+/// Context handed to a Chief or Counsel on its fresh session after the user's Switch.
 pub struct Handover<'a> {
     pub role: MemberRole,
     pub name: &'a str,
@@ -80,12 +80,12 @@ pub struct Handover<'a> {
     pub outgoing_transcript_missing: bool,
 }
 
-/// First message of a Chief's, lead's, or Counsel's new session after the user's Switch.
+/// First message of a Chief's or Counsel's new session after the user's Switch.
 pub fn handover_body(h: &Handover<'_>) -> String {
     let (who, whose, earlier) = match h.role {
         MemberRole::Chief => ("the Chief".to_owned(), "this project's Chief".to_owned(), "the earlier Chief"),
         MemberRole::Counsel => (format!("Counsel @{}", h.name), format!("Counsel @{}", h.name), "the earlier Counsel"),
-        _ => (format!("lead @{}", h.name), format!("lead @{}", h.name), "the earlier lead"),
+        _ => unreachable!("only standing members switch sessions"),
     };
     let action = if h.from == h.to {
         // A Switch onto what it runs on now: a new session on the same runs.
@@ -99,16 +99,10 @@ pub fn handover_body(h: &Handover<'_>) -> String {
     );
     match (h.has_history, h.outgoing_transcript_missing) {
         (true, false) => {
-            if h.role == MemberRole::Lead {
-                out.push_str(
-                    "Earlier recorded history is available in your board history (newest page first; older pages and a word search are there too).\n",
-                );
-            } else {
-                out.push_str(
+            out.push_str(
                     "Earlier recorded history is available in your board history (newest page first; older pages and a word search are there too). \
                      If a terminal conversation ends with a message the user typed and no reply, that message is still open.\n",
                 );
-            }
         }
         (true, true) => {
             out.push_str(
@@ -156,7 +150,7 @@ pub fn handover_body(h: &Handover<'_>) -> String {
     }
     if let Some(words) = &h.last_words {
         let not_yet = if words.answered { "" } else { ", not answered on the board" };
-        let principal = if h.role == MemberRole::Lead { "The Chief's" } else { "The user's" };
+        let principal = "The user's";
         match words.follow_up {
             Some(ack) => out.push_str(&format!(
                 "\n{principal} last substantive message to {earlier} on the board{not_yet}: \"{}\" (followed by \"{ack}\")\n",
@@ -196,7 +190,7 @@ pub fn handover_body(h: &Handover<'_>) -> String {
         // An empty board is not all that may wait: what the user typed in the terminal is
         // in its history, not on the board, and a Chief or Counsel is told to look there
         // still, so as not to be told one thing above and another here.
-        if h.has_history && !h.outgoing_transcript_missing && h.role != MemberRole::Lead {
+        if h.has_history && !h.outgoing_transcript_missing {
             out.push_str(
                 "\nNothing on the board waits on you — still check your board history for any unanswered message the user typed in the terminal.\n",
             );
@@ -212,40 +206,5 @@ pub fn handover_body(h: &Handover<'_>) -> String {
     out.push_str(
         "\nReview the current board state and recent context above. Consult earlier history and relevant specifications as needed to understand the current objectives, previous decisions and ongoing work, then continue from where the previous session left off.",
     );
-    out
-}
-
-/// Handover message delivered to the inheriting coordinator when a coordinator is removed (`LEAD-15`).
-pub fn coordinator_removal_handover(
-    removed_role: MemberRole,
-    removed_name: &str,
-    features: &[String],
-    delegated: &[String],
-    messages: &[String],
-) -> String {
-    let who = role_object(removed_role, removed_name);
-    let mut out = format!(
-        "The user removed {who} from the team and handed its open work over to you. You now own \
-         what is listed below and receive all results, questions, and follow-ups for it.\n"
-    );
-    if !features.is_empty() {
-        out.push_str("\nFeatures now assigned to you:\n");
-        for line in features {
-            out.push_str(&format!("- {line}\n"));
-        }
-    }
-    if !delegated.is_empty() {
-        out.push_str("\nDelegated tasks now owned by you:\n");
-        for line in delegated {
-            out.push_str(&format!("- {line}\n"));
-        }
-    }
-    if !messages.is_empty() {
-        out.push_str("\nPending messages and unanswered questions moved to your inbox:\n");
-        for line in messages {
-            out.push_str(&format!("- {line}\n"));
-        }
-    }
-    out.push_str("\nInspect the board and continue or answer each item in order.");
     out
 }

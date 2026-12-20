@@ -36,9 +36,9 @@ const bridge: Bridge = {
         reply: {
           reply: "harnesses",
           harnesses: [
-            { id: "pi", displayName: "Pi", installed: true, canGenerateImages: false, supportsMcp: true },
-            { id: "agy", displayName: "Antigravity", installed: true, canGenerateImages: false, supportsMcp: false },
-            { id: "devin", displayName: "Devin", installed: false, canGenerateImages: false, supportsMcp: false },
+            { id: "pi", displayName: "Pi", installed: true, supportsMcp: true },
+            { id: "agy", displayName: "Antigravity", installed: true, supportsMcp: false },
+            { id: "devin", displayName: "Devin", installed: false, supportsMcp: false },
           ],
         },
       };
@@ -124,7 +124,7 @@ describe("the New project form and hiring from a slot", () => {
     ]);
   });
 
-  it("supports up to 3 Counsels with model-wait gating and two independent Leads", async () => {
+  it("supports up to 3 Counsels with model-wait gating and multi-instance tiered Image designers", async () => {
     const page = document.createElement("div");
     document.body.append(page);
     root = createRoot(page);
@@ -165,9 +165,10 @@ describe("the New project form and hiring from a slot", () => {
     set(field(page, "Harness for Counsel 1"), "pi");
     expect(startBtn.disabled).toBe(false);
 
-    act(() => page.querySelector<HTMLButtonElement>("button[aria-label='Hire lead']")!.click());
-    set(field(page, "Harness for lead 1"), "pi");
-    const countBtns = page.querySelectorAll<HTMLButtonElement>('[aria-label="Instances for lead 1"] .slot-count-btn');
+    // Image designer uses the same tier table, model picker, and multi-instance count as any other taking role.
+    act(() => page.querySelector<HTMLButtonElement>("button[aria-label='Hire complex image designer']")!.click());
+    set(field(page, "Harness for worker 1"), "pi");
+    const countBtns = page.querySelectorAll<HTMLButtonElement>('[aria-label="Instances for worker 1"] .slot-count-btn');
     act(() => countBtns[1]!.click());
     expect(page.textContent).not.toMatch(/backup/i);
 
@@ -179,8 +180,8 @@ describe("the New project form and hiring from a slot", () => {
       ["counsel", "counsel", null],
       ["counsel2", "counsel", null],
       ["counsel3", "counsel", null],
-      ["lead1", "lead", null],
-      ["lead2", "lead", null],
+      ["d1", "designer", "complex"],
+      ["d2", "designer", "complex"],
     ]);
   });
 });
@@ -214,73 +215,72 @@ async function startedTeam(page: HTMLElement) {
 }
 
 describe("independent groups of members", () => {
-  it("removes one instance and keeps the remaining Leads configured", async () => {
+  it("removes one instance and keeps the remaining Image designers configured", async () => {
     const page = await opened();
-    byLabel(page, "Hire lead");
-    set(field(page, "Harness for lead 1"), "pi");
-    instances(page, "lead 1", 3);
-    byLabel(page, "Remove lead2");
-    expect([...page.querySelectorAll(".slot-card .member-name")].map((one) => one.textContent)).toEqual(["@lead1", "@lead2"]);
-    expect(await startedTeam(page)).toEqual(["chief", "lead1", "lead2"]);
+    byLabel(page, "Hire standard image designer");
+    set(field(page, "Harness for worker 1"), "pi");
+    instances(page, "worker 1", 3);
+    byLabel(page, "Remove d2");
+    expect([...page.querySelectorAll(".slot-card .member-name")].map((one) => one.textContent)).toEqual(["@d1", "@d2"]);
+    expect(await startedTeam(page)).toEqual(["chief", "d1", "d2"]);
   });
 
   it("regenerates unique member names when a group is renamed", async () => {
     const page = await opened();
-    byLabel(page, "Hire lead");
-    set(field(page, "Harness for lead 1"), "pi");
-    instances(page, "lead 1", 2);
-    byLabel(page, "Edit lead1");
-    set(field(page, "Name of lead 1"), "boss1");
-    expect(await startedTeam(page)).toEqual(["chief", "boss1", "boss2"]);
+    byLabel(page, "Hire standard image designer");
+    set(field(page, "Harness for worker 1"), "pi");
+    instances(page, "worker 1", 2);
+    byLabel(page, "Edit d1");
+    set(field(page, "Name of worker 1"), "art1");
+    expect(await startedTeam(page)).toEqual(["chief", "art1", "art2"]);
   });
 
   it("keeps the second group distinct when an earlier group grows", async () => {
     const page = await opened();
-    byLabel(page, "Hire lead");
-    set(field(page, "Harness for lead 1"), "pi");
-    byLabel(page, "Hire another lead");
-    set(field(page, "Harness for lead 2"), "pi");
-    instances(page, "lead 2", 2);
-    byLabel(page, "Edit lead1");
-    instances(page, "lead 1", 3);
-    expect(await startedTeam(page)).toEqual(["chief", "lead1", "lead2", "lead3", "lead4", "lead5"]);
+    byLabel(page, "Hire standard image designer");
+    set(field(page, "Harness for worker 1"), "pi");
+    byLabel(page, "Hire another standard image designer");
+    set(field(page, "Harness for worker 2"), "pi");
+    instances(page, "worker 2", 2);
+    byLabel(page, "Edit d1");
+    instances(page, "worker 1", 3);
+    expect(await startedTeam(page)).toEqual(["chief", "d1", "d2", "d3", "d4", "d5"]);
   });
 
-  it("numbers each group among its own kind, not across kinds", async () => {
+  it("numbers each taking group sequentially in the open editor", async () => {
     const page = await opened();
     byLabel(page, "Hire standard worker");
-    byLabel(page, "Hire lead");
-    // Only the newly opened lead hire panel stays open.
+    byLabel(page, "Hire standard image designer");
+    // Only the newly opened hire panel stays open.
     expect(page.querySelectorAll(".slot-open-row").length).toBe(1);
-    expect(page.querySelector("[aria-label='Name of lead 1']")).not.toBeNull();
+    expect(page.querySelector("[aria-label='Name of worker 2']")).not.toBeNull();
     expect(page.querySelector("[aria-label='Name of worker 1']")).toBeNull();
-    expect(page.querySelector("[aria-label='Name of lead 2']")).toBeNull();
     byLabel(page, "Edit w1");
     expect(page.querySelector("[aria-label='Name of worker 1']")).not.toBeNull();
-    expect(page.querySelector("[aria-label='Name of lead 1']")).toBeNull();
+    expect(page.querySelector("[aria-label='Name of worker 2']")).toBeNull();
   });
 
   it("closes the open hire panel on another hire or the top-right × button without removing the draft", async () => {
     const page = await opened();
-    byLabel(page, "Hire lead");
-    set(field(page, "Harness for lead 1"), "pi");
+    byLabel(page, "Hire standard image designer");
+    set(field(page, "Harness for worker 1"), "pi");
     expect(page.querySelectorAll(".slot-open-row").length).toBe(1);
 
     byLabel(page, "Hire critical worker");
     expect(page.querySelectorAll(".slot-open-row").length).toBe(1);
-    expect(page.querySelector("[aria-label='Name of lead 1']")).toBeNull();
-    expect(page.querySelector("[aria-label='Name of worker 1']")).not.toBeNull();
-    set(field(page, "Harness for worker 1"), "pi");
+    expect(page.querySelector("[aria-label='Name of worker 1']")).toBeNull();
+    expect(page.querySelector("[aria-label='Name of worker 2']")).not.toBeNull();
+    set(field(page, "Harness for worker 2"), "pi");
 
     // Top-right × closes the editor while keeping both drafted cards intact.
     byLabel(page, "Close critical worker panel");
     expect(page.querySelectorAll(".slot-open-row").length).toBe(0);
-    expect([...page.querySelectorAll(".slot-card .member-name")].map((one) => one.textContent)).toEqual(["@lead1", "@w1"]);
+    expect([...page.querySelectorAll(".slot-card .member-name")].map((one) => one.textContent)).toEqual(["@w1", "@d1"]);
 
     byLabel(page, "Edit w1");
     expect(page.querySelectorAll(".slot-open-row")).toHaveLength(1);
     byLabel(page, "Close critical worker panel");
-    expect(await startedTeam(page)).toEqual(["chief", "lead1", "w1"]);
+    expect(await startedTeam(page)).toEqual(["chief", "d1", "w1"]);
   });
 });
 

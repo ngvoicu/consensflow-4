@@ -69,9 +69,9 @@ enum AnswerRoute {
     InLine { to: i64, asker: String, task: i64 },
 }
 
-/// Whether a task is over: finished, checked or cancelled.
+/// Whether a task is over: finished or cancelled.
 fn is_terminal(state: TaskState) -> bool {
-    matches!(state, TaskState::Finished | TaskState::Checked | TaskState::Cancelled)
+    matches!(state, TaskState::Finished | TaskState::Cancelled)
 }
 
 pub(crate) const DEFAULT_LOG_PAGE_LIMIT: usize = 50;
@@ -175,22 +175,13 @@ impl Board {
             _ => {}
         }
         let task = self.task_in(project, task_id)?;
-        if matches!(task.state, TaskState::Finished | TaskState::Checked | TaskState::Cancelled) {
+        if matches!(task.state, TaskState::Finished | TaskState::Cancelled) {
             return refused(format!("{label} is closed: nothing more is told to it"));
         }
         let holder = match task.assignee {
             Some(id) => self.ledger.member(id)?,
             None => None,
         };
-        let route_role = task.route.as_ref().map(|route| route.role);
-        if holder.as_ref().map(|holder| holder.role).or(route_role).is_some_and(|role| !role.takes_tasks()) {
-            return refused(format!("{label} is a lead's feature: write to its lead"));
-        }
-        if matches!(caller, Caller::Member(member) if member.role == MemberRole::Lead)
-            && self.owner_of(&task)? != caller.party()
-        {
-            return refused(format!("{label} is not a task you gave: a lead tells only its own tasks"));
-        }
         if let Some(worker) = worker {
             // Nobody's yet, after a task (`--after`): it waits for whoever holds that one, or its role.
             let source = self.session_from(project, task.clone())?;
@@ -263,38 +254,6 @@ impl Board {
                 return refused("a team member does not write to itself");
             }
         }
-        // The human talks only to the Chief and Counsel on the board (Leads hear from the Chief).
-        if matches!(caller, Caller::Person) {
-            if let Party::Member(id) = to {
-                if self.ledger.member(id)?.is_some_and(|m| !m.left && m.standing() && m.role == MemberRole::Lead) {
-                    return refused("tell the Chief: a lead hears from the Chief");
-                }
-            }
-        }
-        // A Lead writes only to the Chief and to workers holding tasks it gave.
-        if let Caller::Member(sender) = caller {
-            if sender.role == MemberRole::Lead {
-                let chief = self.chief_of(project.id)?.name;
-                match to {
-                    Party::Person | Party::Board => {
-                        return refused(format!(
-                            "a lead writes to the Chief (@{chief}) or to a worker holding a task it gave"
-                        ));
-                    }
-                    Party::Member(id) => {
-                        let reader =
-                            self.ledger.member(id)?.filter(|m| !m.left).ok_or_else(|| {
-                                BoardError::NotFound(format!("no active team member is named {to:?}"))
-                            })?;
-                        if reader.role != MemberRole::Chief && !reader.role.takes_tasks() {
-                            return refused(format!(
-                                "a lead writes to the Chief (@{chief}) or to a worker holding a task it gave"
-                            ));
-                        }
-                    }
-                }
-            }
-        }
         let counsel_gated = match caller {
             Caller::Member(member) if member.role.is_counsel() => match to {
                 Party::Person => false,
@@ -304,11 +263,11 @@ impl Board {
                         .member(id)?
                         .filter(|m| !m.left)
                         .ok_or_else(|| BoardError::NotFound(format!("no active team member is named {to:?}")))?;
-                    if !(reader.standing() && reader.role == MemberRole::Chief) {
+                    if reader.role != MemberRole::Chief {
                         return refused(if reader.role.is_counsel() {
                             "Counsel cannot write to another Counsel".to_owned()
                         } else {
-                            "Counsel writes to the Chief: the Chief decides what a lead hears".to_owned()
+                            "Counsel writes to the Chief: the Chief decides what a worker hears".to_owned()
                         });
                     }
                     true
@@ -331,14 +290,6 @@ impl Board {
                                 worker.name
                             ));
                         }
-                        if matches!(caller, Caller::Member(sender) if sender.role == MemberRole::Lead)
-                            && self.owner_of(&task)? != caller.party()
-                        {
-                            return refused(format!(
-                                "{} does not hold a task you gave: a lead only writes to workers on its own tasks",
-                                worker.name
-                            ));
-                        }
                         self.new_round(task.id)?;
                         about = Some(task.id);
                     }
@@ -354,14 +305,6 @@ impl Board {
                                 ));
                             }
                             [only] => {
-                                if matches!(caller, Caller::Member(sender) if sender.role == MemberRole::Lead)
-                                    && self.owner_of(only)? != caller.party()
-                                {
-                                    return refused(format!(
-                                        "{} does not hold a task you gave: a lead only writes to workers on its own tasks",
-                                        worker.name
-                                    ));
-                                }
                                 self.new_round(only.id)?;
                                 about = Some(only.id);
                             }
@@ -466,7 +409,7 @@ impl Board {
         Ok((queue.len(), queue.first().map(|message| message.id)))
     }
 
-    /// The message a member is brought next in the terminal of `task` (the Chief's or a lead's
+    /// The message a member is brought next in the terminal of `task` (the Chief's or Counsel's
     /// one terminal, whatever `task` says): the head of what waits there.
     pub fn next_unread(&self, member_id: i64, task: Option<i64>) -> Result<Option<i64>, BoardError> {
         Ok(self.unread_queue_summary(member_id, task)?.1)
@@ -557,9 +500,9 @@ impl Board {
                 // holds now: a line that waited through an accept is read under the next
                 // task, and is not that task's.
                 let about = match message.task_id {
-                    Some(id) => self.ledger.task(id)?.filter(|t| {
-                        !matches!(t.state, TaskState::Finished | TaskState::Checked | TaskState::Cancelled)
-                    }),
+                    Some(id) => {
+                        self.ledger.task(id)?.filter(|t| !matches!(t.state, TaskState::Finished | TaskState::Cancelled))
+                    }
                     None => None,
                 };
                 self.read_after_all(member, about.as_ref())?;
@@ -574,11 +517,7 @@ impl Board {
         Ok(messages)
     }
 
-    /// A question from a member about the work it holds: `task`, named, or with none named
-    /// the one it holds. It goes to whoever owns that work: a worker's to the coordinator
-    /// that gave its task, a lead's to the Chief, the Chief's to the person. A lead with a feature
-    /// sent back to it beside the one in its hand names which feature it asks about; a question
-    /// about the one sent back changes nothing of the one in its hand.
+    /// Workers ask the Chief about their task. The Chief asks the person.
     pub fn ask(&self, caller: &Caller, task: Option<i64>, question: &str) -> Result<Message, BoardError> {
         // One change: kept whole, or not at all.
         self.ledger.atomic(|| self.ask_as_one(caller, task, question))
@@ -599,10 +538,7 @@ impl Board {
             Some(id) => {
                 let named = self.ledger.task(id)?.filter(|task| {
                     task.assignee == Some(member.id)
-                        && !matches!(
-                            task.state,
-                            TaskState::Backlog | TaskState::Finished | TaskState::Checked | TaskState::Cancelled
-                        )
+                        && !matches!(task.state, TaskState::Backlog | TaskState::Finished | TaskState::Cancelled)
                 });
                 match named {
                     Some(task) => Some(task),
@@ -615,7 +551,7 @@ impl Board {
                     }
                 }
             }
-            None => self.the_one_meant(member, "name the feature your question is about by its task id")?,
+            None => self.held_task(member)?,
         };
         // A member that takes tasks reads an answer in the terminal of the task it asked about:
         // with none, it would have nowhere to read one (`T-378`).
@@ -623,10 +559,8 @@ impl Board {
             return refused(format!("{} holds no task; a question is about work it holds", member.name));
         }
         // A question goes to whoever owns the work it is about.
-        let to = self.answers_to(member, task.as_ref())?;
+        let to = self.answers_to(member)?;
         if let Some(task) = &task {
-            // The work in its hand waits for the answer. A feature sent back is not in its
-            // hand: it stays as it is, and so does the feature that is.
             if matches!(task.state, TaskState::Queued | TaskState::Working) {
                 self.ledger.task_set_state(task.id, TaskState::Waiting, now)?;
             }
@@ -654,15 +588,14 @@ impl Board {
     /// offered to be answered exactly while an answer would still reach its asker (`T-378`).
     ///
     /// Not after its task was deleted (the question closed with it), nor once the task is
-    /// finished, checked or cancelled: its asker is done with it. A worker that no longer holds
+    /// finished or cancelled: its asker is done with it. A worker that no longer holds
     /// the task it asked about has no terminal of that task's to read the answer in: where the
     /// task was explicitly reassigned, the
     /// answer goes to whoever holds it by that move ([`Board::carried_to`]): while the task
     /// waits in that member's line, kept for the brief it is given with the task; otherwise none
     /// is sent, as it would be read at the head of other work. A worker
     /// asks only in a task's terminal, so one of its questions about no task lost its task to a
-    /// delete made before such a question was closed. A removed lead's goes to whichever standing
-    /// lead now holds the feature (`T-132 #4` / `T-134 F-05`).
+    /// delete made before such a question was closed.
     fn answer_route(&self, question: &Message) -> Result<Result<AnswerRoute, String>, BoardError> {
         let label = message_label(question.id);
         let deleted = || {
@@ -713,29 +646,6 @@ impl Board {
                  put it into the brief of a new task given to {name}",
                 name = asker.name
             )));
-        }
-        if asker.role == MemberRole::Lead && asker.left {
-            let holder = match &task {
-                Some(task) if in_hand(task.state) => match task.assignee {
-                    Some(id) => self.ledger.member(id)?.filter(|m| !m.left && m.standing()),
-                    None => None,
-                },
-                _ => None,
-            };
-            return Ok(match (holder, &task) {
-                (Some(holder), Some(task)) => {
-                    Ok(AnswerRoute::Moved { to: holder.id, asker: asker.name, task: task.id })
-                }
-                (_, Some(task)) => Err(format!(
-                    "{} has left the team and {} has no active lead assigned. Nothing was sent.",
-                    asker.name,
-                    task_label(task.id)
-                )),
-                (_, None) => Err(format!(
-                    "{} has left the team and it was not attached to an active feature. Nothing was sent.",
-                    asker.name
-                )),
-            });
         }
         if let Some(task) = task.filter(|task| is_terminal(task.state)) {
             return Ok(Err(format!(
@@ -860,7 +770,7 @@ impl Board {
         Ok(Message { read_at_ms: Some(now), ..answer })
     }
 
-    /// Approves a pending Counsel draft message and releases it for delivery to the Chief or lead.
+    /// Approves a pending Counsel draft message and releases it for delivery to the Chief.
     /// Optional `body_override` replaces the draft text before sending. The person's alone.
     /// `reviewed`: the revision of the draft the person reviewed, none for the draft as first
     /// written. Approval of another revision is refused and sends nothing, even with
@@ -901,7 +811,7 @@ impl Board {
                 };
                 if let Party::Member(from_id) = msg.from {
                     if self.ledger.member(from_id)?.is_some_and(|m| m.role.is_counsel())
-                        && !(recipient.standing() && recipient.role == MemberRole::Chief)
+                        && recipient.role != MemberRole::Chief
                     {
                         return refused("Counsel writes to the Chief only now: decline it");
                     }
@@ -992,10 +902,9 @@ impl Board {
                 Some(cf_proto::Withheld::Replaced) => return refused(format!("{label} is not waiting for approval")),
             }
             let to_the_chief = match draft.to {
-                Party::Member(id) => self
-                    .ledger
-                    .member(id)?
-                    .filter(|chief| !chief.left && chief.standing() && chief.role == MemberRole::Chief),
+                Party::Member(id) => {
+                    self.ledger.member(id)?.filter(|chief| !chief.left && chief.role == MemberRole::Chief)
+                }
                 Party::Person | Party::Board => None,
             };
             let Some(chief) = to_the_chief.filter(|_| draft.kind == MessageKind::Note) else {

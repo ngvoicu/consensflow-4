@@ -45,7 +45,7 @@ window.matchMedia ??= () =>
 const makeMember = (name: string, role: MemberRole, extra: Partial<MemberView> = {}): MemberView => ({
   name,
   role,
-  tier: role === "chief" || role === "lead" || role === "counsel" ? null : "standard",
+  tier: role === "chief" || role === "counsel" ? null : "standard",
   availability: { state: "available" as const },
   harness: "claude",
   model: "opus",
@@ -92,7 +92,7 @@ function makeHost() {
           kind: "board",
           reply: {
             reply: "harnesses",
-            harnesses: [{ id: "claude", displayName: "Claude Code", installed: true, canGenerateImages: false, supportsMcp: true, version: "2.1" }],
+            harnesses: [{ id: "claude", displayName: "Claude Code", installed: true, supportsMcp: true, version: "2.1" }],
           },
         };
       }
@@ -111,7 +111,7 @@ function makeHost() {
           kind: "board",
           reply: {
             reply: "message",
-            message: { ...pendingMsg(req.call.message_id, "lead1", "no"), withheld: "declined" },
+            message: { ...pendingMsg(req.call.message_id, "chief", "no"), withheld: "declined" },
           },
         };
       }
@@ -121,8 +121,6 @@ function makeHost() {
           reply: {
             reply: "memberRemoved",
             name: req.call.name,
-            handed_over_tasks: 0,
-            handed_over_messages: 0,
           },
         };
       }
@@ -458,13 +456,13 @@ describe("Counsel approval gate in ForYou", () => {
     const said: string[] = [];
     const board: BoardView = {
       project: { slug: "p", name: "Proj", dir: "/p", description: null, paused: false },
-      members: [makeMember("chief", "chief"), makeMember("lead1", "lead"), makeMember("counsel", "counsel")],
+      members: [makeMember("chief", "chief"), makeMember("counsel", "counsel")],
       tasks: [],
       unreadForYou: 0,
       change: 1,
       pendingApprovals: [
         pendingMsg("m-10", "chief", "Review auth.rs before release."),
-        pendingMsg("m-11", "lead1", "Add logout test."),
+        pendingMsg("m-11", "chief", "Add logout test."),
       ],
     };
     const actions: BoardActions = {
@@ -501,7 +499,7 @@ describe("Counsel approval gate in ForYou", () => {
     await act(async () => declineBtn?.click());
     expect(calls).toContainEqual({ call: "messageDecline", message_id: "m-11" });
     expect(changed).toBe(2);
-    expect(said).toEqual(["Approved and sent m-10 to @chief.", "Declined m-11 to @lead1."]);
+    expect(said).toEqual(["Approved and sent m-10 to @chief.", "Declined m-11 to @chief."]);
   });
 });
 

@@ -160,19 +160,31 @@ fn sw_a7_1_silent_outgoing_model_defers_with_waiting_reason_then_promotes_with_s
     );
     scene.cf4(&["project", "add", "--harness", "silent", "--model", "m-1", "--", &chief_steps]);
 
-    // Also add a Lead on `silent` to verify direct wire `BoardCall::MemberSwitchNow` promotion.
-    let lead_steps = write_steps(
+    // Also add Counsel on `silent` to verify direct wire `BoardCall::MemberSwitchNow` promotion.
+    let counsel_steps = write_steps(
         &scene,
-        "lead1",
+        "counsel1",
         &[
-            &format!("cf4 inbox > /dev/null && touch {} && sleep 600", scene.o("lead-busy")),
-            &format!("cf4 inbox > {}", scene.o("lead-handover.txt")),
-            &format!("cf4 inbox > {}", scene.o("lead-again.txt")),
+            &format!("cf4 inbox > /dev/null && touch {} && sleep 600", scene.o("counsel-busy")),
+            &format!("cf4 inbox > {}", scene.o("counsel-handover.txt")),
+            &format!("cf4 inbox > {}", scene.o("counsel-again.txt")),
         ],
     );
-    scene.cf4(&["team", "add", "lead1", "--role", "lead", "--harness", "silent", "--model", "m-1", "--", &lead_steps]);
+    scene.cf4(&[
+        "team",
+        "add",
+        "counsel1",
+        "--role",
+        "counsel",
+        "--harness",
+        "silent",
+        "--model",
+        "m-1",
+        "--",
+        &counsel_steps,
+    ]);
 
-    // Trigger active turns on both Chief and lead1; neither ever reports idle or writes a transcript.
+    // Trigger active turns on both Chief and counsel1; neither ever reports idle or writes a transcript.
     scene.cf4(&["say", "chief", "Investigate prod latency."]);
     wait(20, "chief to enter silent turn", || {
         scene.out.join("chief-busy").exists() && !member_shown(&scene, "chief").at_rest
@@ -226,34 +238,36 @@ fn sw_a7_1_silent_outgoing_model_defers_with_waiting_reason_then_promotes_with_s
         ["silent", "other"]
     );
 
-    // Verify direct wire `BoardCall::MemberSwitchNow` promotion on silent `lead1` as well.
-    scene.cf4_as_chief(&["say", "lead1", "Audit queue backpressure."]);
-    wait(20, "lead1 to enter silent turn", || {
-        scene.out.join("lead-busy").exists() && !member_shown(&scene, "lead1").at_rest
+    // Verify direct wire `BoardCall::MemberSwitchNow` promotion on silent `counsel1` as well.
+    scene.cf4(&["say", "counsel1", "Audit queue backpressure."]);
+    wait(20, "counsel1 to enter silent turn", || {
+        scene.out.join("counsel-busy").exists() && !member_shown(&scene, "counsel1").at_rest
     });
-    let lead_deferred = scene.cf4(&["team", "switch", "lead1", "--harness", "other", "--model", "m-2"]);
+    let counsel_deferred = scene.cf4(&["team", "switch", "counsel1", "--harness", "other", "--model", "m-2"]);
     assert!(
-        lead_deferred.contains("once its turn ends")
-            && lead_deferred.contains("Waiting on:")
-            && lead_deferred.contains("cf4 team switch lead1 --now"),
-        "{lead_deferred}"
+        counsel_deferred.contains("once its turn ends")
+            && counsel_deferred.contains("Waiting on:")
+            && counsel_deferred.contains("cf4 team switch counsel1 --now"),
+        "{counsel_deferred}"
     );
     let wire_resp = asked_of(
         &scene,
         Some(scene.project.to_string_lossy().into_owned()),
-        BoardCall::MemberSwitchNow { name: "lead1".to_owned() },
+        BoardCall::MemberSwitchNow { name: "counsel1".to_owned() },
     );
     let HostResponse::Board { reply } = wire_resp else { panic!("expected Board reply: {wire_resp:?}") };
-    let BoardReply::MemberSwitched { member: lead_now, start: lead_start, .. } = *reply else {
+    let BoardReply::MemberSwitched { member: counsel_now, start: counsel_start, .. } = *reply else {
         panic!("expected MemberSwitched: {reply:?}");
     };
-    assert_eq!(lead_start, Some(SwitchStart::HandoverQueued));
-    assert_eq!(lead_now.harness, "other");
-    assert_eq!(lead_now.model.as_deref(), Some("m-2"));
-    assert!(lead_now.pending_switch.is_none());
-    wait(30, "lead1 handover on incoming harness", || !scene.out("lead-handover.txt").is_empty());
-    assert!(scene.out("lead-handover.txt").contains("did not save a readable transcript"));
-    wait(30, "lead1 cut brief re-delivered", || scene.out("lead-again.txt").contains("Audit queue backpressure."));
+    assert_eq!(counsel_start, Some(SwitchStart::HandoverQueued));
+    assert_eq!(counsel_now.harness, "other");
+    assert_eq!(counsel_now.model.as_deref(), Some("m-2"));
+    assert!(counsel_now.pending_switch.is_none());
+    wait(30, "counsel1 handover on incoming harness", || !scene.out("counsel-handover.txt").is_empty());
+    assert!(scene.out("counsel-handover.txt").contains("did not save a readable transcript"));
+    wait(30, "counsel1 cut brief re-delivered", || {
+        scene.out("counsel-again.txt").contains("Audit queue backpressure.")
+    });
 }
 
 /// SW-A7 #2 (offline fixture/host proof): out-of-quota outgoing model cannot be asked for a
@@ -732,10 +746,9 @@ fn sw_a7_7_failed_start_reports_start_failed_never_ready_and_recovers_via_start_
 
 /// SW-A7 #8 (offline fixture/host proof): scoped access (`SW-A6` / `SW-A4`):
 /// - Counsel switch handover NEVER leaks another Counsel's messages/transcripts, withheld drafts,
-///   or Chief/Lead tasks.
-/// - Lead switch handover NEVER leaks another Lead's private tasks or Chief-user private chat.
+///   or Chief tasks and private chat.
 #[test]
-fn sw_a7_8_scoped_access_counsel_and_lead_handovers_never_leak_private_material() {
+fn sw_a7_8_counsel_handover_never_leaks_private_material() {
     let scene = Scene::bare_new(Door::TypedLine);
 
     // Chief with private terminal chat and Chief-user board chat.
@@ -762,61 +775,6 @@ fn sw_a7_8_scoped_access_counsel_and_lead_handovers_never_leak_private_material(
     // Chief's own delegated task, by role and tier (only the person names a member): in line
     // while both workers are stopped.
     scene.cf4_as_chief(&["task", "new", "Chief Secret Task", "--brief", "Chief private task.", "--tier", "standard"]);
-
-    // Two Leads, each with their own feature and subtask.
-    // A finish reminder may precede the switch. Capture the first inbox only on the replacement.
-    let lead_read = format!(
-        "if [ \"$STANDIN_HARNESS\" = other ] && [ ! -s {0} ]; then cf4 inbox > {0}; else cf4 inbox > /dev/null; fi",
-        scene.o("lead1-handover.txt")
-    );
-    let lead1_steps = write_steps(&scene, "lead1", &[lead_read.as_str(); 6]);
-    scene.cf4(&[
-        "team",
-        "add",
-        "lead1",
-        "--role",
-        "lead",
-        "--harness",
-        "scripted",
-        "--model",
-        "m-1",
-        "--",
-        &lead1_steps,
-    ]);
-    let lead2_steps = write_steps(&scene, "lead2", &["cf4 inbox > /dev/null", "cf4 inbox > /dev/null"]);
-    scene.cf4(&[
-        "team",
-        "add",
-        "lead2",
-        "--role",
-        "lead",
-        "--harness",
-        "scripted",
-        "--model",
-        "m-1",
-        "--",
-        &lead2_steps,
-    ]);
-
-    scene.cf4_as_chief(&["task", "new", "Lead1 Feature Secret", "--brief", "Lead1 work.", "--role", "lead"]);
-    // lead1 holds its feature: the next by role goes to lead2, the first lead free in stable order.
-    scene.cf4_as_chief(&["task", "new", "Lead2 Private Feature Secret", "--brief", "Lead2 work.", "--role", "lead"]);
-    scene.wait_task("T-2", TaskState::Working);
-    scene.wait_task("T-3", TaskState::Working);
-    scene.cf4_as_chief(&["say", "lead1", "LEAD1_OWN_MESSAGE"]);
-    scene.cf4_as_chief(&["say", "lead2", "LEAD2_PRIVATE_CHIEF_MESSAGE"]);
-    wait(20, "lead1 and lead2 to read chief messages", || {
-        std::fs::read_to_string(format!("{lead1_steps}.turn")).is_ok_and(|t| t.trim() == "2")
-            && std::fs::read_to_string(format!("{lead2_steps}.turn")).is_ok_and(|t| t.trim() == "2")
-            && member_shown(&scene, "lead1").status.is_some_and(|s| s.state == ProgramState::Done)
-            && member_shown(&scene, "lead2").status.is_some_and(|s| s.state == ProgramState::Done)
-    });
-    let (ok, _, err) =
-        scene.cf4_as_raw("lead1", &["task", "new", "Lead1 Subtask Secret", "--brief", "L1.", "--tier", "standard"]);
-    assert!(ok, "lead1 subtask failed: {err}");
-    let (ok, _, err) = scene
-        .cf4_as_raw("lead2", &["task", "new", "Lead2 Private Subtask Secret", "--brief", "L2.", "--tier", "standard"]);
-    assert!(ok, "lead2 subtask failed: {err}");
 
     // Two Counsels, each with private notes, terminal transcripts, and withheld drafts.
     let c1_steps = write_steps(
@@ -907,43 +865,11 @@ fn sw_a7_8_scoped_access_counsel_and_lead_handovers_never_leak_private_material(
         "COUNSEL1_PENDING_DRAFT_SECRET",
         "COUNSEL1_DECLINED_DRAFT_SECRET",
         "Chief Secret Task",
-        "Lead1 Feature Secret",
-        "Lead1 Subtask Secret",
-        "Lead2 Private Feature Secret",
-        "Lead2 Private Subtask Secret",
         "CHIEF_PRIVATE_CHAT_SECRET_42",
         "CHIEF_PRIVATE_REPLY_SECRET_43",
         "CHIEF_USER_BOARD_SECRET_99",
     ] {
         assert!(!c1_handover.contains(forbidden), "Counsel handover leaked {forbidden:?}:\n{c1_handover}");
-    }
-
-    // Switch `lead1` and verify strict Lead isolation.
-    scene.cf4(&["team", "switch", "lead1", "--harness", "other", "--model", "m-2", "--now"]);
-    wait(30, "lead1 handover", || !scene.out("lead1-handover.txt").is_empty());
-    let l1_handover = scene.out("lead1-handover.txt");
-    assert!(
-        l1_handover.contains("You are lead @lead1 now")
-            && l1_handover.contains("Lead1 Feature Secret")
-            && l1_handover.contains("Lead1 Subtask Secret")
-            && l1_handover.contains("LEAD1_OWN_MESSAGE"),
-        "{l1_handover}"
-    );
-    for forbidden in [
-        "Lead2 Private Feature Secret",
-        "Lead2 Private Subtask Secret",
-        "LEAD2_PRIVATE_CHIEF_MESSAGE",
-        "Chief Secret Task",
-        "CHIEF_PRIVATE_CHAT_SECRET_42",
-        "CHIEF_PRIVATE_REPLY_SECRET_43",
-        "CHIEF_USER_BOARD_SECRET_99",
-        "COUNSEL1_OWN_NOTE",
-        "COUNSEL1_PENDING_DRAFT_SECRET",
-        "COUNSEL1_DECLINED_DRAFT_SECRET",
-        "COUNSEL2_OTHER_PRIVATE_SECRET",
-        "COUNSEL2_DRAFT_SECRET",
-    ] {
-        assert!(!l1_handover.contains(forbidden), "Lead handover leaked {forbidden:?}:\n{l1_handover}");
     }
 }
 

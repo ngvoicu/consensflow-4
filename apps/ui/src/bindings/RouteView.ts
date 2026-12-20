@@ -7,9 +7,9 @@ import type { Tier } from "./Tier";
  */
 export type RouteView = { role: MemberRole, 
 /**
- * The tier it went to; `None` for tier-less roles (`lead`, `designer`).
+ * The resolved tier for this route.
  */
-tier: Tier | null, 
+tier: Tier, 
 /**
  * The tier asked for, when nobody of the role holds it and it went to the nearest one
  * held.

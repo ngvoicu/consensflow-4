@@ -170,7 +170,7 @@ mod tests {
         for (role, blind, warm) in [
             (MemberRole::Worker, Some(false), false),
             (MemberRole::Worker, Some(false), true),
-            (MemberRole::Lead, Some(false), true),
+            (MemberRole::Designer, Some(false), true),
             (MemberRole::Worker, Some(true), false),
             (MemberRole::Worker, None, false),
         ] {
@@ -182,7 +182,7 @@ mod tests {
             let task = rt
                 .board
                 .task_new_given_with_options(
-                    &chief,
+                    &Caller::Person,
                     &project,
                     "Build",
                     "Build it.",
@@ -266,11 +266,11 @@ mod tests {
         let p1 = rt.board.ledger().project_add("one", "One", &shared.display().to_string(), TEST_NOW).unwrap();
         let p2 = rt.board.ledger().project_add("two", "Two", &shared.display().to_string(), TEST_NOW + 1).unwrap();
 
-        // Project 1: Lead reads a spec-linked feature via a durable op_id with project omitted.
+        // Project 1: Worker reads a spec-linked task via a durable op_id with project omitted.
         let chief1 = Caller::Member(member_on(&rt, &p1, "chief1", MemberRole::Chief, "mock", None));
-        let lead1 = member_on(&rt, &p1, "lead1", MemberRole::Lead, "mock", None);
-        let feature =
-            rt.board.task_new_given(&chief1, &p1, "Secret Feature", "Build p1 feature.", &lead1.name).unwrap();
+        let worker1 = member_on(&rt, &p1, "worker1", MemberRole::Worker, "mock", None);
+        let task =
+            rt.board.task_new_given(&Caller::Person, &p1, "Secret Task", "Build p1 task.", &worker1.name).unwrap();
         rt.board
             .native_spec_create(
                 &chief1,
@@ -286,45 +286,45 @@ mod tests {
                 },
             )
             .unwrap();
-        rt.board.native_spec_link_task(&chief1, &p1, "p1-spec", feature.id).unwrap();
+        rt.board.native_spec_link_task(&chief1, &p1, "p1-spec", task.id).unwrap();
         let mem1 = prior_verdict(&rt, &p1);
         rt.board.native_spec_link_memory(&chief1, &p1, "p1-spec", mem1.seq).unwrap();
 
-        let lead1_grant = grant_live(&rt, &lead1, None, "lead1");
+        let worker1_grant = grant_live(&rt, &worker1, Some(task.id), "worker1");
         let op_id = "op-inbox-shared-uuid";
-        let first = rt.handle(Some(&lead1_grant), None, None, Some(op_id), BoardCall::Inbox).unwrap();
+        let first = rt.handle(Some(&worker1_grant), None, None, Some(op_id), BoardCall::Inbox).unwrap();
         let BoardReply::Inbox { standing: Some(ref ctx), again: false, .. } = first else {
             panic!("expected first inbox with spec context: {first:?}");
         };
         assert!(ctx.contains("P1 SECRET OBJECTIVE") && ctx.contains("PRIOR VERDICT"), "{ctx}");
 
         // Same-op replay within project 1 returns the exact saved receipt.
-        let replayed = rt.handle(Some(&lead1_grant), None, None, Some(op_id), BoardCall::Inbox).unwrap();
+        let replayed = rt.handle(Some(&worker1_grant), None, None, Some(op_id), BoardCall::Inbox).unwrap();
         assert_eq!(replayed, first);
 
         // The receipt lives under p1's incarnation scope, never an unscoped member key.
-        let unscoped = format!("m:{}", lead1.id);
+        let unscoped = format!("m:{}:t:{}", worker1.id, task.id);
         let scoped = cf_ledger::project_incarnation_receipt_scope(&p1, &unscoped);
         assert!(rt.board.ledger().operation_receipt_get(&unscoped, op_id).unwrap().is_none());
         assert!(rt.board.ledger().operation_receipt_get(&scoped, op_id).unwrap().is_some());
 
         // Remove project 1: its inbox receipt (with serialized spec/memory) is purged immediately.
-        let old_lead_id = lead1.id;
+        let old_worker_id = worker1.id;
         rt.handle(None, Some(&p1.slug), None, None, BoardCall::ProjectRemove).unwrap();
         assert!(rt.board.ledger().operation_receipt_get(&scoped, op_id).unwrap().is_none());
 
-        // Same-folder project 2 adds a Chief and Lead, reusing the exact freed Lead row ID:
+        // Same-folder project 2 adds a Chief and Worker, reusing the exact freed Worker row ID:
         // calling Inbox with the same op_id and project omitted MUST NOT replay project 1's data.
         let _chief2 = member_on(&rt, &p2, "chief2", MemberRole::Chief, "mock", None);
-        let lead2 = member_on(&rt, &p2, "lead2", MemberRole::Lead, "mock", None);
-        assert_eq!(lead2.id, old_lead_id, "SQLite should reuse the freed Lead row ID");
-        let lead2_grant = grant_live(&rt, &lead2, None, "lead2");
+        let worker2 = member_on(&rt, &p2, "worker2", MemberRole::Worker, "mock", None);
+        assert_eq!(worker2.id, old_worker_id, "SQLite should reuse the freed Worker row ID");
+        let worker2_grant = grant_live(&rt, &worker2, None, "worker2");
         let BoardReply::Inbox { messages, standing, again, .. } =
-            rt.handle(Some(&lead2_grant), None, None, Some(op_id), BoardCall::Inbox).unwrap()
+            rt.handle(Some(&worker2_grant), None, None, Some(op_id), BoardCall::Inbox).unwrap()
         else {
             panic!("expected project 2 inbox reply");
         };
-        assert!(messages.is_empty(), "lead2 (id={}, old={old_lead_id}) received foreign messages", lead2.id);
+        assert!(messages.is_empty(), "worker2 (id={}, old={old_worker_id}) received foreign messages", worker2.id);
         assert!(
             standing.as_deref().is_none_or(|s| !s.contains("P1 SECRET OBJECTIVE") && !s.contains("PRIOR VERDICT")),
             "cross-project inbox receipt leaked: {standing:?}"
@@ -342,13 +342,13 @@ mod tests {
         );
         let project = project_of(&rt, tmp.path(), "demo");
         let chief = member_on(&rt, &project, "chief", MemberRole::Chief, "claude", None);
-        let lead1 = member_on(&rt, &project, "lead1", MemberRole::Lead, "claude", None);
+        let architect = member_on(&rt, &project, "architect", MemberRole::Architect, "claude", None);
         let counsel = member_on(&rt, &project, "counsel", MemberRole::Counsel, "claude", None);
         let reviewer = member_on(&rt, &project, "r1", MemberRole::Reviewer, "codex", None);
         let worker = member_on(&rt, &project, "w1", MemberRole::Worker, "codex", None);
 
         let chief_grant = grant_live(&rt, &chief, None, "chief");
-        let lead1_grant = grant_live(&rt, &lead1, None, "lead1");
+        let architect_grant = grant_live(&rt, &architect, None, "architect");
         let counsel_grant = grant_live(&rt, &counsel, None, "counsel");
 
         // Create spec via op_id and verify idempotent replay.
@@ -404,10 +404,10 @@ mod tests {
             )
             .unwrap();
 
-        // Lead without an open feature cannot modify specs.
+        // An Architect cannot modify specs.
         assert!(matches!(
             rt.handle(
-                Some(&lead1_grant),
+                Some(&architect_grant),
                 None,
                 None,
                 None,
@@ -612,7 +612,7 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let rt = make_runtime_with(tmp.path(), Arc::new(ManualClock::at(TEST_NOW)), vec![Arc::new(cf_harness::Claude)]);
         let project = project_of(&rt, tmp.path(), "paused");
-        let chief = member_on(&rt, &project, "chief", MemberRole::Chief, "claude", None);
+        let _chief = member_on(&rt, &project, "chief", MemberRole::Chief, "claude", None);
         let worker = member_on(&rt, &project, "w1", MemberRole::Worker, "claude", None);
         let person = |call: BoardCall| rt.handle(None, Some(&project.slug), None, None, call).unwrap();
         let set_status = |status| BoardCall::NativeSpecSetStatus { slug: "held".into(), status };
@@ -631,7 +631,7 @@ mod tests {
             milestones: vec![],
             criteria: vec![],
         });
-        let task = rt.board.task_new_given(&Caller::Member(chief), &project, "Build", "Build it.", "w1").unwrap();
+        let task = rt.board.task_new_given(&Caller::Person, &project, "Build", "Build it.", "w1").unwrap();
         let key = PaneKey { member: worker.id, task: Some(task.id) };
         assert!(rt.next_unread(key).is_some());
         let label = cf_proto::board::task_label(task.id);

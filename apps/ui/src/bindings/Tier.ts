@@ -3,7 +3,7 @@
 /**
  * A work tier: which members of a role a task is for, the most critical first. The person
  * gives each member that takes tasks its tier; a role and tier holds up to
- * [`MemberRole::slot_cap`] independent members. A coordinator names the role and tier of a task,
+ * [`MemberRole::slot_cap`] independent members. The Chief names the role and tier of a task,
  * and the board gives it to the first eligible member there, in a stable order, or it waits for
  * one. An allocation, not a rank of models.
  */

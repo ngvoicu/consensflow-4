@@ -50,14 +50,14 @@ earlier?: string, } | { "reply": "memberSwitched", member: MemberView,
  */
 start?: SwitchStart, } | { "reply": "memberChanged", member: MemberView, } | { "reply": "projectStarted", project: ProjectView, chief_failed: string | null, 
 /**
- * Each lead whose terminal could not be started with the project, and why.
+ * Each Counsel whose terminal could not be started with the project, and why.
  */
 not_started: Array<NotStarted>, } | { "reply": "projectResumed", project: ProjectView, started: Array<string>, not_started: Array<NotStarted>, } | { "reply": "projectClosed", project: ProjectView, ended: Array<string>, all_ended: boolean, } | { "reply": "projectArchived", project: ProjectView, } | { "reply": "projectRestored", project: ProjectView, } | { "reply": "harnesses", harnesses: Array<HarnessView>, } | { "reply": "models", harness: string, listing: ModelListing, read: string | null, } | { "reply": "member", member: MemberView, } | { "reply": "memberStopped", member: MemberView, 
 /**
  * Whether everything its terminal started is seen to be gone. When not, something
  * could not be ended, or the board could not tell.
  */
-all_ended: boolean, } | { "reply": "memberRemoved", name: string, handed_over_to?: string, handed_over_tasks: number, handed_over_messages: number, } | { "reply": "memberStarted", member: MemberView, failed: string | null, } | { "reply": "board", board: BoardView, } | { "reply": "task", task: TaskView, } | { "reply": "message", message: MessageView, 
+all_ended: boolean, } | { "reply": "memberRemoved", name: string, } | { "reply": "memberStarted", member: MemberView, failed: string | null, } | { "reply": "board", board: BoardView, } | { "reply": "task", task: TaskView, } | { "reply": "message", message: MessageView, 
 /**
  * Transient send-time indicator that the recipient was mid-turn (`Hold::Working`),
  * so the message is queued until the current turn ends or before finish (`ITCS-01`).
@@ -84,15 +84,7 @@ more: number,
  * again because it asked again: an answer that was lost on its way is not a
  * message lost. Nothing new is among them.
  */
-again: boolean, } | { "reply": "accept", task: TaskView, } | { "reply": "taskCancelled", task: TaskView, 
-/**
- * The feature's tasks (`T-<n>`, oldest first) cancelled along with it.
- */
-cascaded?: Array<string>, 
-/**
- * The feature was cancelled before: only its tasks left unfinished were cancelled now.
- */
-already_cancelled?: boolean, } | { "reply": "roleBrief", brief: string, revision: number, } | { "reply": "tasksDeleted", deleted: Array<string>, kept: Array<KeptTask>, } | { "reply": "teamNotified", notified: Array<string>, } | { "reply": "specsSettings", settings: SpecsSettingsView, } | { "reply": "projectSpecs", project: ProjectView, effective: EffectiveSpecs, } | { "reply": "specsTree", tree: SpecsTreeView, } | { "reply": "specsFile", file: SpecsFileView, } | { "reply": "globalRules", settings: GlobalRulesView, 
+again: boolean, } | { "reply": "accept", task: TaskView, } | { "reply": "taskCancelled", task: TaskView, } | { "reply": "roleBrief", brief: string, revision: number, } | { "reply": "tasksDeleted", deleted: Array<string>, kept: Array<KeptTask>, } | { "reply": "specsSettings", settings: SpecsSettingsView, } | { "reply": "projectSpecs", project: ProjectView, effective: EffectiveSpecs, } | { "reply": "specsTree", tree: SpecsTreeView, } | { "reply": "specsFile", file: SpecsFileView, } | { "reply": "globalRules", settings: GlobalRulesView, 
 /**
  * Each standing member told to read its role brief again (`<project-slug>/@<member>`).
  */

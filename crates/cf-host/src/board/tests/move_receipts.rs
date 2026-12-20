@@ -165,11 +165,11 @@ async fn a_retry_while_the_first_call_keeps_the_turn_waits_for_its_reply_observe
     let mut e = Ends::new(MemberRole::Worker);
     let held = Arc::new(Held::default());
     Arc::get_mut(&mut e.rt).unwrap().harnesses.insert("held", held.clone());
-    let lead = member_on(&e.rt, &e.project, "lead2", MemberRole::Lead, "held", None);
+    let counsel = member_on(&e.rt, &e.project, "counsel2", MemberRole::Counsel, "held", None);
     let ledger = e.rt.board.ledger();
-    ledger.conversation_set(lead.id, None, "held", "lead2's conversation", 1).unwrap();
-    let key = PaneKey::own(lead.id);
-    let start = BoardCall::MemberStart { name: "lead2".to_owned() };
+    ledger.conversation_set(counsel.id, None, "held", "counsel2's conversation", 1).unwrap();
+    let key = PaneKey::own(counsel.id);
+    let start = BoardCall::MemberStart { name: "counsel2".to_owned() };
     let by_person = |op: Option<&str>, call: BoardCall| e.rt.handle(None, Some("p"), None, op, call);
     let (ready, waiting) = std::sync::mpsc::channel();
     let (release, resume) = std::sync::mpsc::channel();
@@ -213,7 +213,7 @@ async fn a_retry_while_the_first_call_keeps_the_turn_waits_for_its_reply_observe
     assert_eq!(held.launches.load(std::sync::atomic::Ordering::SeqCst), 1);
     let pane = e.rt.slots()[&key].live.as_ref().map(|live| live.pane_id.clone()).expect("started");
     assert!(ledger.unread_for_member(e.seat).unwrap().is_empty());
-    assert_eq!(by_person(Some("X"), BoardCall::MemberStart { name: "lead2".to_owned() }).unwrap(), first);
+    assert_eq!(by_person(Some("X"), BoardCall::MemberStart { name: "counsel2".to_owned() }).unwrap(), first);
     assert_eq!(held.launches.load(std::sync::atomic::Ordering::SeqCst), 1);
     assert_eq!(e.rt.slots()[&key].live.as_ref().map(|live| live.pane_id.clone()), Some(pane));
 }

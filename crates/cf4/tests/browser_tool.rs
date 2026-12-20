@@ -412,7 +412,7 @@ impl BrowserTestHarness {
                 id,
                 display_name: id,
                 program: "sh",
-                capabilities: HarnessCapabilities { supports_mcp: true, ..HarnessCapabilities::default() },
+                capabilities: HarnessCapabilities { supports_mcp: true },
                 install: InstallPaths::default(),
                 asks_folder_trust: false,
                 login_args: &[],

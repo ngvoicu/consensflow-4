@@ -47,7 +47,7 @@ const member = (name: string, over: Partial<MemberView> = {}): MemberView => ({
   atRest: false,
   note: null,
   availability: { state: "available" as const },
-  tier: over.role === "chief" || over.role === "lead" ? null : "standard",
+  tier: over.role === "chief" || over.role === "counsel" ? null : "standard",
   terminals: [],
   ...over,
 });
@@ -60,7 +60,6 @@ const backlogTask: TaskView = {
   assignee: null,
   result: null,
   changedAtMs: 1,
-  checked: null,
   routed: null,
 };
 
@@ -109,8 +108,8 @@ describe("ARCH-27 UI hardening", () => {
             reply: {
               reply: "harnesses",
               harnesses: [
-                { id: "pi", displayName: "Pi", installed: true, canGenerateImages: false, supportsMcp: false },
-                { id: "codex", displayName: "Codex", installed: true, canGenerateImages: true, supportsMcp: true },
+                { id: "pi", displayName: "Pi", installed: true, supportsMcp: false },
+                { id: "codex", displayName: "Codex", installed: true, supportsMcp: true },
               ],
             },
           };

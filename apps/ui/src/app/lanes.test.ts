@@ -19,7 +19,7 @@ const member = (name: string, role: MemberView["role"]): MemberView => ({
   unread: 0,
   held: null,
   stopped: false, startedOn: null, restartsAtRest: false, switchingTo: null, atRest: false, note: null, availability: { state: "available" as const }, terminals: [],
-  tier: role === "chief" || role === "lead" ? null : "standard",
+  tier: role === "chief" || role === "counsel" ? null : "standard",
 });
 
 const task = (n: number, state: TaskState, assignee: string | null): TaskView => ({
@@ -30,7 +30,6 @@ const task = (n: number, state: TaskState, assignee: string | null): TaskView =>
   assignee,
   result: null,
   changedAtMs: 0,
-  checked: null,
   routed: null,
 });
 
@@ -99,8 +98,6 @@ describe("the board's rows", () => {
       waiting: ["T-3"],
       done: ["T-4"],
       finished: ["T-5"],
-      checked: [],
-      reopened: [],
       cancelled: [],
     });
   });
@@ -111,15 +108,6 @@ describe("the board's rows", () => {
     expect(lane?.cells.working.map((one) => one.id)).toEqual(["T-1"]);
     expect(lane?.cells.queued.map((one) => one.id)).toEqual(["T-2"]);
     expect(holdsTask(board([member("w1", "worker")], [task(2, "lined", "w1")]), member("w1", "worker"))).toBe(false);
-  });
-
-  it("shows a lead's checked feature with the finished, and one sent back with the work under way", () => {
-    const tasks = [task(1, "checked", "lead1"), task(2, "reopened", "lead1"), task(3, "working", "lead1")];
-    const [lane] = lanesOf(board([member("lead1", "lead")], tasks)).workers;
-    expect(lane?.cells.finished.map((one) => one.id)).toEqual(["T-1"]);
-    expect(lane?.cells.working.map((one) => one.id)).toEqual(["T-2", "T-3"]);
-    expect(lane?.cells.checked).toEqual([]);
-    expect(lane?.cells.reopened).toEqual([]);
   });
 });
 
@@ -206,10 +194,10 @@ describe("what a folded group says beside its name", () => {
     expect(marks(board([who], [task(2, "working", "w1")]))).toEqual(attention ? [{ mark: "attention", text: "1 needs attention" }] : []);
   });
 
-  it("board link lost counts the affected member once alongside a real error and a standing seat", () => {
+  it("board link lost counts each affected member once alongside a real error", () => {
     const worker = { ...running("w1", "error"), boardLinks: [link("lost", "T-1", "personInspect"), link("promptHeld", "T-2", "personInspect")] };
-    const lead = { ...member("lead1", "lead"), boardLinks: [link("lost", null, "personInspect")] };
-    expect(marks(board([worker, lead], []))).toEqual([{ mark: "attention", text: "2 need attention" }]);
+    const designer = { ...member("d1", "designer"), boardLinks: [link("lost", "T-3", "personInspect")] };
+    expect(marks(board([worker, designer], []))).toEqual([{ mark: "attention", text: "2 need attention" }]);
     expect(marks(board([running("w1", "error")], []))).toEqual([{ mark: "attention", text: "1 needs attention" }]);
   });
 
@@ -267,11 +255,11 @@ describe("what a folded group says beside its name", () => {
       [
         member("chief", "chief"),
         member("counsel1", "counsel"),
-        member("lead1", "lead"),
-        { ...member("lead1-b", "lead")},
-        member("lead2", "lead"),
         member("w1", "worker"),
-        { ...member("w1-b", "worker")},
+        { ...member("w1-b", "worker") },
+        member("d1", "designer"),
+        { ...member("d2", "designer") },
+        member("d3", "designer"),
       ],
       [],
     );
@@ -279,11 +267,11 @@ describe("what a folded group says beside its name", () => {
     expect(rows.workers.find((l) => l.member.role === "counsel")).toBeUndefined();
     const grouped = laneGroupsOf(rows.workers).flatMap((g) => g.lanes.map((l) => [l.member.name, l.shade]));
     expect(grouped).toEqual([
-      ["lead1", "odd"],
-      ["lead1-b", "even"],
-      ["lead2", "odd"],
       ["w1", "odd"],
       ["w1-b", "even"],
+      ["d1", "odd"],
+      ["d2", "even"],
+      ["d3", "odd"],
     ]);
   });
 
@@ -345,13 +333,13 @@ describe("a delivery the board gave up on (BUC-A1)", () => {
     },
   );
 
-  it("counts a lead that does not read its inbox, and a task's terminal that is not the member's first", () => {
-    const lead = live("lead1", "lead", [pane(null, `${GAVE_UP[0]}; see: cf4 screen lead1`)]);
+  it("counts a designer that does not read its inbox, and a task's terminal that is not the member's first", () => {
+    const designer = live("d1", "designer", [pane("T-3", `${GAVE_UP[0]}; see: cf4 screen d1 T-3`)]);
     const second = live("w1", "worker", [pane("T-1", null, "working"), pane("T-2", `${GAVE_UP[1]}; see: cf4 screen w1 T-2`)]);
-    const view = board([lead, second], [task(1, "working", "w1"), task(2, "working", "w1")]);
-    expect(groupMarks(view, lanesOf(view).workers.filter((lane) => lane.member.role === "lead"))).toEqual(once);
+    const view = board([designer, second], [task(1, "working", "w1"), task(2, "working", "w1"), task(3, "working", "d1")]);
+    expect(groupMarks(view, lanesOf(view).workers.filter((lane) => lane.member.role === "designer"))).toEqual(once);
     expect(groupMarks(view, lanesOf(view).workers.filter((lane) => lane.member.role === "worker"))).toEqual([{ mark: "working", text: "1 working" }, ...once]);
-    expect(gaveUpOn(view.members)).toEqual([{ name: "lead1", why: GAVE_UP[0] }, { name: "w1", why: GAVE_UP[1] }]);
+    expect(gaveUpOn(view.members)).toEqual([{ name: "d1", why: GAVE_UP[0] }, { name: "w1", why: GAVE_UP[1] }]);
   });
 
   it("counts it behind a board link that itself needs nobody, and once with one that does or with an error", () => {
@@ -405,9 +393,9 @@ describe("a delivery the board gave up on (BUC-A1)", () => {
 });
 
 describe("a line that several members share (BUC-A2)", () => {
-  const routed = (n: number, role: MemberView["role"], tier: MemberView["tier"], state: TaskState = "lined"): TaskView =>
+  const routed = (n: number, role: MemberView["role"], tier: NonNullable<MemberView["tier"]>, state: TaskState = "lined"): TaskView =>
     ({ ...task(n, state, null), routed: { role, tier, asked: null } });
-  const tiered = (name: string, tier: MemberView["tier"], over: Partial<MemberView> = {}): MemberView => ({ ...member(name, "worker"), tier, ...over });
+  const tiered = (name: string, tier: NonNullable<MemberView["tier"]>, over: Partial<MemberView> = {}): MemberView => ({ ...member(name, "worker"), tier, ...over });
   const ids = (tasks: TaskView[] | undefined) => tasks?.map((one) => one.id);
   /** Where each task is: a member's name, a shared line's name, or the Chief's row. */
   const placed = (view: BoardView) => {
@@ -420,15 +408,37 @@ describe("a line that several members share (BUC-A2)", () => {
     return Object.fromEntries([...at].sort());
   };
 
-  it("keeps a feature for the Leads in their line whichever lead is first, and a named one on its lead", () => {
-    const leads = [member("lead1", "lead"), member("lead2", "lead")];
-    const tasks = [task(1, "working", "lead1"), routed(2, "lead", null), task(3, "lined", "lead2")];
-    const where = { "T-1": "@lead1", "T-2": "Leads queue", "T-3": "@lead2" };
-    expect(placed(board([member("chief", "chief"), ...leads], tasks))).toEqual(where);
-    expect(placed(board([member("chief", "chief"), ...leads].reverse(), tasks))).toEqual(where);
-    const [queue] = lanesOf(board(leads, tasks)).queues;
-    expect(queue).toMatchObject({ role: "lead", tier: null, holders: ["lead1", "lead2"] });
-    expect(ids(queue?.cells.queued)).toEqual(["T-2"]);
+  it("matches Image designers by BOTH role and tier with separate shared queues per tier", () => {
+    const designers = [
+      tiered("d1", "complex", { role: "designer" }),
+      tiered("d2", "complex", { role: "designer" }),
+      tiered("d3", "standard", { role: "designer" }),
+      tiered("d4", "standard", { role: "designer" }),
+      tiered("d5", "light", { role: "designer" }),
+    ];
+    const tasks = [
+      task(1, "working", "d1"),
+      routed(2, "designer", "complex"),
+      routed(3, "designer", "standard"),
+      routed(4, "designer", "light"),
+      task(5, "lined", "d2"),
+      routed(6, "designer", "critical"),
+    ];
+    const where = {
+      "T-1": "@d1",
+      "T-2": "Complex image designers queue",
+      "T-3": "Standard image designers queue",
+      "T-4": "@d5",
+      "T-5": "@d2",
+      "T-6": "Chief",
+    };
+    expect(placed(board([member("chief", "chief"), ...designers], tasks))).toEqual(where);
+    expect(placed(board([member("chief", "chief"), ...designers].reverse(), tasks))).toEqual(where);
+    const rows = lanesOf(board(designers, tasks));
+    expect(rows.queues.map((q) => [q.role, q.tier, q.holders, ids(q.cells.queued)])).toEqual([
+      ["designer", "complex", ["d1", "d2"], ["T-2"]],
+      ["designer", "standard", ["d3", "d4"], ["T-3"]],
+    ]);
   });
 
   it("keeps a tier's task in that tier's line whichever of its workers is first, and a lone holder's on its row", () => {
@@ -449,19 +459,32 @@ describe("a line that several members share (BUC-A2)", () => {
   });
 
   it("gives each role's group its lines, the most critical tier first, and leaves the folded band's counts as they were", () => {
-    const members = [member("lead1", "lead"), member("lead2", "lead"), tiered("w1", "light"), tiered("w2", "light"), tiered("w3", "complex"), tiered("w4", "complex")];
-    const tasks = [routed(1, "worker", "light"), routed(2, "worker", "complex"), routed(3, "lead", null), routed(4, "worker", "complex", "cancelled"), task(5, "done", "w1")];
+    const members = [
+      tiered("w1", "light"),
+      tiered("w2", "light"),
+      tiered("w3", "complex"),
+      tiered("w4", "complex"),
+      tiered("d1", "standard", { role: "designer" }),
+      tiered("d2", "standard", { role: "designer" }),
+    ];
+    const tasks = [
+      routed(1, "worker", "light"),
+      routed(2, "worker", "complex"),
+      routed(3, "designer", "standard"),
+      routed(4, "worker", "complex", "cancelled"),
+      task(5, "done", "w1"),
+    ];
     const view = board(members, tasks);
     const rows = lanesOf(view);
     const groups = laneGroupsOf(rows.workers, rows.queues);
     expect(groups.map((group) => [group.label, group.queues.map(queueLabel), group.lanes.map((lane) => lane.member.name)])).toEqual([
-      ["Leads", ["Leads queue"], ["lead1", "lead2"]],
       ["Workers", ["Complex workers queue", "Light workers queue"], ["w3", "w4", "w1", "w2"]],
+      ["Image designers", ["Standard image designers queue"], ["d1", "d2"]],
     ]);
-    const complex = groups[1]?.queues[0];
+    const complex = groups[0]?.queues[0];
     expect([ids(complex?.cells.queued), ids(complex?.cells.finished)]).toEqual([["T-2"], ["T-4"]]);
     // A line is no member: a band still counts its members, and what they did.
-    expect(groups.map((group) => groupMarks(view, group.lanes))).toEqual([[], [{ mark: "done", text: "1 done" }]]);
+    expect(groups.map((group) => groupMarks(view, group.lanes))).toEqual([[{ mark: "done", text: "1 done" }], []]);
     expect(laneGroupsOf(rows.workers).every((group) => group.queues.length === 0)).toBe(true);
   });
 

@@ -27,9 +27,8 @@ const FLAGS: &[Flag] = &[
               and the way Muse Code hands the board its session's id. The team member's pass is \
               handed to it by name, as a whole `${VAR}` value, not written out. On Windows, where \
               Muse Code runs a hook's command through cmd.exe with no word quoted, the run has no \
-              hooks: each session is given the team member's role brief with its first inbox read, \
-              and a Chief's, a lead's or a Counsel's team with that read and what changed of it \
-              with each read after, not before a turn the person starts by typing",
+              hooks. Each session receives the role brief on its first inbox read. The Chief \
+              and Counsel also receive the team list on that read and changes on later reads",
     },
     Flag {
         flag: "--yolo",
@@ -41,7 +40,7 @@ const FLAGS: &[Flag] = &[
     },
     Flag {
         flag: "--disable-request-user-input",
-        why: "withholds native questions for leads and task takers, who ask on the board",
+        why: "withholds native questions for task takers, who ask on the board",
     },
     #[cfg(not(windows))]
     Flag {
@@ -60,7 +59,7 @@ const FLAGS: &[Flag] = &[
     #[cfg(not(windows))]
     Flag {
         flag: "-c hooks={\"UserPromptSubmit\":[<the board's>, <the person's own>…], …}",
-        why: "for a Chief, a lead or a Counsel: a hook put before the person's own that runs `cf4 \
+        why: "for the Chief or Counsel: a hook put before the person's own that runs `cf4 \
               session-role --turn` as each turn starts, and hands the turn what changed of the team \
               since its conversation was last told (the whole team, the first time), and a word to \
               read its role brief first where its session was not given it as it is now, whether the \
@@ -380,7 +379,7 @@ impl Harness for Muse {
             id: "muse",
             display_name: "Muse Code",
             program: "muse",
-            capabilities: HarnessCapabilities { can_generate_images: false, supports_mcp: true },
+            capabilities: HarnessCapabilities { supports_mcp: true },
             install: InstallPaths {
                 home_dirs: &[&[".local", "bin"]],
                 windows_local_dir: Some(&["Programs", "muse"]),
@@ -569,7 +568,7 @@ impl Harness for Muse {
 }
 
 /// The run's hooks: the board's, which prints the member's role as a session of the terminal
-/// starts, first, and the person's own after it; and for a Chief, a lead or a Counsel, the
+/// starts, first, and the person's own after it; and for the Chief or Counsel, the
 /// board's that hands each turn what changed of its team as it starts ([`turn_hook`]); and the
 /// board's guard ([`board_hooks`]). None on Windows, where Muse Code runs a hook's command through cmd.exe with no word quoted
 /// (ConsensFlow 3); for a role past what a hook may print; or where the person's hooks cannot be
@@ -1169,7 +1168,7 @@ mod tests {
         }
     }
 
-    /// `BCC-05`: a Chief's, a lead's or a Counsel's own terminal (`pre_turn`) gets a
+    /// `BCC-05`: a standing terminal (`pre_turn`) gets a
     /// UserPromptSubmit hook, `cf4 session-role --turn`, put before the person's own, beside the
     /// role's SessionStart hook; and beside the quiet capture where the role is past a hook's
     /// answer, kept conversation or not.

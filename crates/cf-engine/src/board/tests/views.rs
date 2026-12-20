@@ -6,18 +6,11 @@ use super::*;
 fn batch_task_views_and_message_views_match_single_item_views_including_departed_members() {
     let demo = demo();
     let you = Caller::Person;
-    let lead =
-        demo.board.member_add(&you, &demo.project, "lead1", MemberRole::Lead, "pi", None, &[], "pass-l1").unwrap();
-    let lead_caller = Caller::Member(lead);
-    let feat = give_feature(&demo.board, &demo.chief, &demo.project, &lead_caller, "Feat", "Ship feature");
-    demo.board.task_finish(&lead_caller, Some(feat.id), "feature done").unwrap();
-    demo.board.task_check(&demo.chief, &demo.project, feat.id, "verified").unwrap();
 
     let t1 = demo.board.task_new(&demo.chief, &demo.project, "One", "First task").unwrap();
-    let t2 =
-        demo.board.task_new_with_needs(&demo.chief, &demo.project, "Two", "Depends on one", &[t1.id], None).unwrap();
+    let t2 = demo.board.task_new_with_needs(&demo.chief, &demo.project, "Two", "Depends on one", &[t1.id]).unwrap();
     let w1 = member_of(&demo.worker);
-    demo.board.assigned(&demo.chief, &t1, w1).unwrap();
+    demo.board.assigned(&Caller::Person, &t1, w1).unwrap();
     demo.board.task_finish(&demo.worker, Some(t1.id), "done").unwrap();
     demo.board.accepted(t1.id).unwrap();
     // Departed members must still resolve by name and role in batch views.
@@ -28,10 +21,6 @@ fn batch_task_views_and_message_views_match_single_item_views_including_departed
     let batched_tasks = demo.board.task_views(demo.project.id, &tasks).unwrap();
     assert_eq!(batched_tasks, expected_tasks);
     assert_eq!(batched_tasks.iter().find(|t| t.id == task_label(t2.id)).unwrap().needs, Some(vec![task_label(t1.id)]));
-    assert_eq!(
-        batched_tasks.iter().find(|t| t.id == task_label(feat.id)).unwrap().checked.as_ref().map(|c| c.by.as_str()),
-        Some("chief")
-    );
 
     let messages = demo.board.ledger().messages_of(demo.project.id).unwrap();
     let expected_msgs: Vec<_> = messages.iter().map(|m| demo.board.message_view(m).unwrap()).collect();
@@ -141,8 +130,8 @@ fn message_views_report_delivery_receipts_via_log() {
 }
 
 #[test]
-fn counsel_is_read_only_and_gates_messages_to_chief_and_leads_for_approval() {
-    let l = leads();
+fn counsel_is_read_only_and_gates_messages_to_chief_for_approval() {
+    let l = team();
     let you = Caller::Person;
     let c_member =
         l.board.member_add(&you, &l.project, "counsel", MemberRole::Counsel, "claude", None, &[], "p-counsel").unwrap();
@@ -150,12 +139,15 @@ fn counsel_is_read_only_and_gates_messages_to_chief_and_leads_for_approval() {
 
     // Counsel cannot create tasks, cannot take tasks.
     assert!(matches!(l.board.task_new(&counsel, &l.project, "No", "No"), Err(BoardError::NotAllowed(_))));
-    assert!(matches!(l.board.task_new_given(&l.chief, &l.project, "No", "No", "counsel"), Err(BoardError::Refused(_))));
+    assert!(matches!(
+        l.board.task_new_given(&Caller::Person, &l.project, "No", "No", "counsel"),
+        Err(BoardError::Refused(_))
+    ));
 
-    // Counsel can switch harnesses/models like Chief and leads.
+    // Counsel can switch harnesses/models like Chief.
     assert_eq!(l.board.member_to_switch(&you, &l.project, "counsel").unwrap().id, c_member.id);
 
-    // Counsel can read the full project message log (unlike workers/Chief/leads).
+    // Counsel can read the full project message log (unlike workers/Chief).
     assert!(l.board.log_page(&counsel, &l.project, None, None, None, None).is_ok());
     assert!(matches!(l.board.log_page(&l.chief, &l.project, None, None, None, None), Err(BoardError::NotAllowed(_))));
     assert!(matches!(l.board.log_page(&l.w1, &l.project, None, None, None, None), Err(BoardError::NotAllowed(_))));
@@ -169,8 +161,8 @@ fn counsel_is_read_only_and_gates_messages_to_chief_and_leads_for_approval() {
     // Counsel cannot message task-taking workers directly.
     assert!(matches!(l.board.say(&counsel, &l.project, "w1", "Hey worker"), Err(BoardError::Refused(_))));
 
-    // Messages from Counsel to a Lead or another Counsel are refused; only Chief is gated.
-    assert!(matches!(l.board.say(&counsel, &l.project, "lead1", "Add regression test."), Err(BoardError::Refused(_))));
+    // Messages from Counsel to a worker or another Counsel are refused; only Chief is gated.
+    assert!(matches!(l.board.say(&counsel, &l.project, "w1", "Add regression test."), Err(BoardError::Refused(_))));
     let _c2 =
         l.board.member_add(&you, &l.project, "counsel2", MemberRole::Counsel, "claude", None, &[], "p-c2").unwrap();
     assert!(matches!(l.board.say(&counsel, &l.project, "counsel2", "Secret?"), Err(BoardError::Refused(_))));
@@ -196,30 +188,30 @@ fn counsel_is_read_only_and_gates_messages_to_chief_and_leads_for_approval() {
         Err(BoardError::NotAllowed(_))
     ));
 
-    // A stale pre-upgrade pending Counsel draft addressed to a Lead cannot be approved.
-    let stale_lead_draft = l
+    // A stale pre-upgrade pending Counsel draft addressed to a worker cannot be approved.
+    let stale_worker_draft = l
         .board
         .ledger()
         .message_add(
             &cf_ledger::NewMessage {
                 project_id: l.project.id,
-                to: Party::Member(member_of(&l.lead).id),
+                to: Party::Member(member_of(&l.w1).id),
                 from: Party::Member(c_member.id),
                 task_id: None,
                 kind: MessageKind::Note,
-                body: "Old draft to lead",
+                body: "Old draft to worker",
                 reply_to: None,
                 subject_member_id: None,
             },
             2_000,
         )
         .unwrap();
-    l.board.ledger().message_set_withheld(stale_lead_draft.id, Some(cf_proto::Withheld::Pending)).unwrap();
+    l.board.ledger().message_set_withheld(stale_worker_draft.id, Some(cf_proto::Withheld::Pending)).unwrap();
     assert!(matches!(
-        l.board.message_approve(&you, &l.project, stale_lead_draft.id, None, None),
+        l.board.message_approve(&you, &l.project, stale_worker_draft.id, None, None),
         Err(BoardError::Refused(_))
     ));
-    l.board.message_decline(&you, &l.project, stale_lead_draft.id, Some("stale")).unwrap();
+    l.board.message_decline(&you, &l.project, stale_worker_draft.id, Some("stale")).unwrap();
 
     // Approving with edited body releases immediately to Chief's inbox!
     let approved = l
@@ -920,8 +912,8 @@ fn an_unfinished_tasks_cancelled_needs_are_shown_alone_and_batched_alike() {
     let (board, project, chief) = (&demo.board, &demo.project, &demo.chief);
     let need = given(&demo);
     let kept = board.task_new(chief, project, "Kept", "").unwrap();
-    let backlog = board.task_new_with_needs(chief, project, "Backlog", "", &[need.id, kept.id], None).unwrap();
-    let lined = board.task_new_given_as(chief, project, "Lined", "", "w1", None, &[need.id], None).unwrap();
+    let backlog = board.task_new_with_needs(chief, project, "Backlog", "", &[need.id, kept.id]).unwrap();
+    let lined = board.task_new_given_as(&Caller::Person, project, "Lined", "", "w1", None, &[need.id]).unwrap();
     assert_eq!(lined.state, TaskState::Lined);
     board.task_cancel(chief, project, need.id, None).unwrap();
     let shown = |task: &Task| {
@@ -941,9 +933,9 @@ fn an_unfinished_tasks_cancelled_needs_are_shown_alone_and_batched_alike() {
     assert!(shown(&backlog).is_empty());
 }
 
-/// `TO-02`: `TaskView.outcome` is populated on `Done`, `Finished`, and `Checked` (defaulting
+/// `TO-02`: `TaskView.outcome` is populated on `Done`, and `Finished` (defaulting
 /// legacy `NULL` to `Success`) and `None` on other states; `TaskView.outcome_needs` lists
-/// `Finished`/`Checked` prerequisites with `Partial`/`Blocked` outcomes for unfinished tasks,
+/// `Finished` prerequisites with `Partial`/`Blocked` outcomes for unfinished tasks,
 /// suppresses `slot_wait`, and matches identically between `task_view` and `task_views`.
 #[test]
 fn to02_task_view_and_task_views_populate_outcome_and_outcome_needs_identically() {
@@ -963,7 +955,7 @@ fn to02_task_view_and_task_views_populate_outcome_and_outcome_needs_identically(
     };
 
     // Backlog, Queued, Working -> outcome is None.
-    let p_partial = board.task_new_given(chief, project, "Partial", "", "w1").unwrap();
+    let p_partial = board.task_new_given(&Caller::Person, project, "Partial", "", "w1").unwrap();
     assert_eq!(same_view(p_partial.id).outcome, None);
     board.inbox(w1, project).unwrap();
     assert_eq!(same_view(p_partial.id).outcome, None);
@@ -981,17 +973,17 @@ fn to02_task_view_and_task_views_populate_outcome_and_outcome_needs_identically(
     assert_eq!(same_view(legacy_ok.id).outcome, Some(TaskOutcome::Success));
 
     // Second prerequisite finished `Blocked`.
-    let p_blocked = board.task_new_given(chief, project, "Blocked", "", "w1").unwrap();
+    let p_blocked = board.task_new_given(&Caller::Person, project, "Blocked", "", "w1").unwrap();
     board.inbox(w1, project).unwrap();
     board.task_finish_with_outcome(w1, Some(p_blocked.id), "nope", Some(TaskOutcome::Blocked)).unwrap();
     board.accepted_with_outcome(p_blocked.id, None).unwrap();
 
     // Unfinished Backlog and Lined tasks needing p_partial, p_blocked, and legacy_ok.
     let backlog = board
-        .task_new_with_needs(chief, project, "Backlog dep", "", &[p_partial.id, p_blocked.id, legacy_ok.id], None)
+        .task_new_with_needs(chief, project, "Backlog dep", "", &[p_partial.id, p_blocked.id, legacy_ok.id])
         .unwrap();
     let lined = board
-        .task_new_given_as(chief, project, "Lined dep", "", "w1", None, &[p_partial.id, legacy_ok.id], None)
+        .task_new_given_as(&Caller::Person, project, "Lined dep", "", "w1", None, &[p_partial.id, legacy_ok.id])
         .unwrap();
     assert_eq!(lined.state, TaskState::Lined);
 

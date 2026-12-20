@@ -104,14 +104,6 @@ const chief: MemberView = member("chief", {
   status: { state: "idle" },
   terminals: [terminal(null, "pane-chief", { status: { state: "idle" } })],
 });
-const lead1: MemberView = member("lead1", {
-  role: "lead",
-  tier: null,
-  paneId: "pane-lead1",
-  running: true,
-  status: { state: "idle" },
-  terminals: [terminal(null, "pane-lead1", { status: { state: "idle" } })],
-});
 const w1: MemberView = member("w1", {
   paneId: "pane-1",
   running: true,
@@ -129,7 +121,6 @@ const task = (n: number, state: TaskState, assignee: string | null): TaskView =>
   assignee,
   result: null,
   changedAtMs: 0,
-  checked: null,
   routed: null,
 });
 const board = (members: MemberView[], tasks: TaskView[]): BoardView => ({
@@ -231,7 +222,7 @@ describe("the workspace columns with Chief and task terminals", () => {
     const page = drawn(
       <>
         <ChiefColumn bridge={bridge} project="p" chief={chief} since={1} lit={false} collapsed={false} autoRailed={false} foldsTo="left" reveal={null} onToggle={nothing} onFocusColumn={nothing} onLit={nothing} onChanged={nothing} />
-        <TerminalsColumn bridge={bridge} board={view} leads={[]} shown={["w1", "w2"]} workers={[w1, member("w2")]} open since={1} lit={null} collapsed={false} autoRailed={false} reveal={null} onToggle={nothing} onFocusColumn={nothing} onLit={nothing} onHide={nothing} onChanged={nothing} />
+        <TerminalsColumn bridge={bridge} board={view} shown={["w1", "w2"]} workers={[w1, member("w2")]} open since={1} lit={null} collapsed={false} autoRailed={false} reveal={null} onToggle={nothing} onFocusColumn={nothing} onLit={nothing} onHide={nothing} onChanged={nothing} />
       </>,
     );
     const cards = [...page.querySelectorAll(".terminal-card")];
@@ -257,11 +248,11 @@ describe("the workspace columns with Chief and task terminals", () => {
     expect(cardAsked(cards, "chief", null)).toBe("chief");
   });
 
-  it("offers Switch, and no New session button of its own, on Chief and Lead cards", () => {
+  it("offers Switch, and no New session button of its own, on Chief and Counsel cards", () => {
     const buttons = (one: MemberView) =>
       [...drawn(<TerminalCard bridge={bridge} project="p" member={one} since={1} lit={false} onKeys={nothing} onChanged={nothing} />).querySelectorAll("button")].map((b) => b.textContent);
     // A new session is started from Switch, by picking what the member runs on now.
-    for (const standing of [chief, member("lead1", { role: "lead", tier: null })]) {
+    for (const standing of [chief, member("counsel", { role: "counsel", tier: null })]) {
       expect(buttons(standing)).toContain("Switch");
       expect(buttons(standing)).not.toContain("New session");
     }
@@ -272,11 +263,11 @@ describe("the workspace columns with Chief and task terminals", () => {
 
   it("dismisses MemberNote per paneId in sessionStorage without swallowing a new pane's note", () => {
     sessionStorage.clear();
-    const withNote = member("lead1", { role: "lead", tier: null, paneId: "pane-a", running: true, note: "Started on a fresh conversation." });
+    const withNote = member("w1", { paneId: "pane-a", running: true, note: "Started on a fresh conversation." });
     const page = live(<BoardPage bridge={bridge} board={board([chief, withNote], [])} actions={{ shown: [], onShowTerminal: nothing, onHideTerminal: nothing, onOpenTask: nothing, onOpenStack: nothing, onInbox: nothing, onChanged: nothing }} />);
-    expect(page.querySelector("tr[data-member='lead1'] .row-note")).not.toBeNull();
-    press(page, "Dismiss note for @lead1");
-    expect(page.querySelector("tr[data-member='lead1'] .row-note")).toBeNull();
+    expect(page.querySelector("tr[data-member='w1'] .row-note")).not.toBeNull();
+    press(page, "Dismiss note for @w1");
+    expect(page.querySelector("tr[data-member='w1'] .row-note")).toBeNull();
     expect(sessionStorage.getItem("cf4.note.dismissed.pane-a")).toBe("Started on a fresh conversation.");
 
     // A fresh pane with a new paneId displays its note cleanly.
@@ -289,7 +280,7 @@ describe("the workspace columns with Chief and task terminals", () => {
         />,
       ),
     );
-    expect(page.querySelector("tr[data-member='lead1'] .row-note")).not.toBeNull();
+    expect(page.querySelector("tr[data-member='w1'] .row-note")).not.toBeNull();
     sessionStorage.clear();
   });
 });
@@ -297,17 +288,17 @@ describe("the workspace columns with Chief and task terminals", () => {
 describe("a member's note shown in two places (R5)", () => {
   it("goes from the terminal card's head the moment it is dismissed on the board's row", () => {
     sessionStorage.clear();
-    const withNote = member("lead1", { role: "lead", tier: null, paneId: "pane-a", running: true, status: { state: "idle" }, note: "Started on a fresh conversation." });
+    const withNote = member("w1", { paneId: "pane-a", running: true, status: { state: "idle" }, note: "Started on a fresh conversation." });
     const page = live(
       <>
         <BoardPage bridge={bridge} board={board([chief, withNote], [])} actions={{ shown: [], onShowTerminal: nothing, onHideTerminal: nothing, onOpenTask: nothing, onOpenStack: nothing, onInbox: nothing, onChanged: nothing }} />
         <TerminalCard bridge={bridge} project="p" member={withNote} since={1} lit={false} onKeys={nothing} onChanged={nothing} />
       </>,
     );
-    expect(page.querySelector("tr[data-member='lead1'] .row-note")).not.toBeNull();
+    expect(page.querySelector("tr[data-member='w1'] .row-note")).not.toBeNull();
     expect(page.querySelector(".terminal-card .row-note")).not.toBeNull();
-    act(() => page.querySelector<HTMLButtonElement>("tr[data-member='lead1'] .note-dismiss")?.click());
-    expect(page.querySelector("tr[data-member='lead1'] .row-note")).toBeNull();
+    act(() => page.querySelector<HTMLButtonElement>("tr[data-member='w1'] .note-dismiss")?.click());
+    expect(page.querySelector("tr[data-member='w1'] .row-note")).toBeNull();
     expect(page.querySelector(".terminal-card .row-note")).toBeNull();
     sessionStorage.clear();
   });
@@ -366,7 +357,7 @@ describe("which terminals can be stopped from their card", () => {
     live(<TerminalCard bridge={recording} project="p" member={one} since={1} lit={false} onKeys={nothing} onChanged={nothing} />);
 
   // Neither a Chief's name nor its harness says what it is: only its role does.
-  const chiefs = [["chief", "claude"], ["boss", "codex"], ["w1", "pi"], ["lead1", "agy"]] as const;
+  const chiefs = [["chief", "claude"], ["boss", "codex"], ["w1", "pi"], ["d1", "agy"]] as const;
   const columns = [["open", false, false], ["collapsed", true, false], ["railed", true, true]] as const;
   const states = [{ state: "idle" }, { state: "working", msg: "on it" }, { state: "blocked", kind: "permission", msg: "allow it?" }, { state: "error", msg: "rate limit" }] as const;
   it.each(chiefs)("offers no Stop for a Chief named %s on %s, whatever it does and however its column stands", (name, harness) => {
@@ -384,8 +375,16 @@ describe("which terminals can be stopped from their card", () => {
 
   it("keeps Stop off the Chief, and on everyone else, through every arrangement of the window's columns", async () => {
     const boss = seat("boss", { role: "chief" });
-    const team = [boss, seat("counsel", { role: "counsel" }), seat("lead1", { role: "lead" }), w1];
-    const { link } = linkThroughDrops(board(team, [task(1, "working", "w1")]));
+    const d1 = member("d1", {
+      role: "designer",
+      tier: "standard",
+      running: true,
+      paneId: "pane-d1",
+      status: { state: "working" },
+      terminals: [terminal("T-2", "pane-d1")],
+    });
+    const team = [boss, seat("counsel", { role: "counsel" }), d1, w1];
+    const { link } = linkThroughDrops(board(team, [task(1, "working", "w1"), task(2, "working", "d1")]));
     const page = live(<App link={link} />);
     await flush();
     await flush();
@@ -399,12 +398,12 @@ describe("which terminals can be stopped from their card", () => {
       expect(tools(page.querySelector(".terminal-card[data-role='counsel']"))).toEqual(["Switch", "History", "Stop"]);
     };
     check();
-    for (const turn of ["Show @lead1's terminal", "Show @w1's terminal", "Hide Terminals", "Hide Chief", "Show Chief", "Hide Board", "Show Terminals"]) {
+    for (const turn of ["Show @d1's terminal", "Show @w1's terminal", "Hide Terminals", "Hide Chief", "Show Chief", "Hide Board", "Show Terminals"]) {
       press(page, turn);
       await flush();
       check();
     }
-    expect(tools(page.querySelector(".terminal-card[data-role='lead']"))).toContain("Stop");
+    expect(tools(page.querySelector(".terminal-card[data-role='designer']"))).toContain("Stop");
     expect(tools(page.querySelector(".terminal-card[data-role='worker']"))).toContain("Stop");
     // The turns above did rearrange the window, the Chief's column railed among them.
     expect(seen.size).toBeGreaterThan(4);
@@ -413,7 +412,7 @@ describe("which terminals can be stopped from their card", () => {
 
   it.each([
     ["Counsel", seat("counsel", { role: "counsel" })],
-    ["lead", seat("lead1", { role: "lead" })],
+    ["designer", member("d1", { role: "designer", tier: "standard", running: true, paneId: "pane-d1", status: { state: "working" } })],
     ["worker", member("w2", { running: true, paneId: "pane-w2", status: { state: "working" } })],
     // Named as a Chief often is, and not one.
     ["worker named chief", member("chief", { running: true, paneId: "pane-chief", status: { state: "working" } })],
@@ -496,7 +495,7 @@ describe("which terminals can be stopped from their card", () => {
 });
 
 describe("notes in a terminal card's head (T-173)", () => {
-  const PI: HarnessView = { id: "pi", displayName: "Pi", installed: true, canGenerateImages: false, supportsMcp: true };
+  const PI: HarnessView = { id: "pi", displayName: "Pi", installed: true, supportsMcp: true };
   const fable: ModelChoice = { id: "fable", provider: "anthropic", label: "Fable", efforts: [] };
   const luna: ModelChoice = { id: "luna", provider: "openai", label: "Luna", efforts: [] };
   const settled = async () => {
@@ -1644,7 +1643,7 @@ describe("board link displays", () => {
 });
 
 describe("zero unmount / exactly 1 paneAttach per pane across workspace changes (#17, #30)", () => {
-  it("keeps 2 Counsels, Chief, and hidden running Leads mounted (1 attach / 0 detach each) across Show/Hide, Terminals open/close, collapses, hire/fire, and reconnect", async () => {
+  it("keeps 2 Counsels and Chief mounted (1 attach / 0 detach each) across Show/Hide, Terminals open/close, collapses, hire/fire, and reconnect", async () => {
     const counsel1 = member("counsel1", {
       role: "counsel",
       tier: null,
@@ -1661,7 +1660,7 @@ describe("zero unmount / exactly 1 paneAttach per pane across workspace changes 
       status: { state: "idle" },
       terminals: [terminal(null, "pane-c2", { status: { state: "idle" } })],
     });
-    let currentBoard: BoardView = board([chief, counsel1, counsel2, lead1, w1], [task(1, "working", "w1")]);
+    let currentBoard: BoardView = board([chief, counsel1, counsel2, w1], [task(1, "working", "w1")]);
     const hostInfo = { hostId: "h1", bootId: "b1", os: "macos", arch: "aarch64", hostname: "local", homeDir: "/Users/test", pathSep: "/", capabilities: [] as string[] };
     let linkState: LinkState = { kind: "connected", hostVersion: "4.0.0-alpha.10", since: 1, host: hostInfo };
     const stateListeners = new Set<() => void>();
@@ -1734,39 +1733,24 @@ describe("zero unmount / exactly 1 paneAttach per pane across workspace changes 
     await flush();
     await flush();
 
-    // Initial mount: Counsel | Chief | Board visible; Terminals mounted in DOM with hidden=true so running Lead attaches once immediately!
+    // Initial mount: Counsel | Chief | Board visible; Terminals hidden until a worker terminal is shown.
     expect(visibleCols(page)).toEqual(["counsel", "chief", "board"]);
     expect(page.querySelector<HTMLElement>(".workspace-col[data-column='terminals']")?.hidden).toBe(true);
     expect(attaches["pane-c1"]).toBe(1);
     expect(attaches["pane-c2"]).toBe(1);
     expect(attaches["pane-chief"]).toBe(1);
-    expect(attaches["pane-lead1"]).toBe(1);
-    expect(detaches["pane-lead1"] ?? 0).toBe(0);
 
-    // 1. Reveal Lead (opens Terminals column), then reveal worker alongside it, then hide Lead, then hide worker (closes Terminals column).
-    press(page, "Show @lead1's terminal");
-    await flush();
-    expect(visibleCols(page)).toEqual(["counsel", "chief", "board", "terminals"]);
-    expect(page.querySelector<HTMLElement>(".terminal-card[data-member='lead1']")?.hidden).toBe(false);
-
+    // 1. Reveal worker (opens Terminals column), collapse & expand Terminals, then hide worker (closes Terminals column).
     press(page, "Show @w1's terminal");
     await flush();
+    expect(visibleCols(page)).toEqual(["counsel", "chief", "board", "terminals"]);
     expect(attaches["pane-1"]).toBe(1);
 
-    // Collapse & expand Terminals column while both are open.
     press(page, "Hide Terminals");
     await flush();
     press(page, "Show Terminals");
     await flush();
 
-    // Hide Lead via its card Hide button (stays mounted, hidden=true).
-    const leadHideBtn = page.querySelector<HTMLButtonElement>(".terminal-card[data-member='lead1'] button[aria-label=\"Hide @lead1's terminal\"]");
-    expect(leadHideBtn).not.toBeNull();
-    act(() => leadHideBtn?.click());
-    await flush();
-    expect(page.querySelector<HTMLElement>(".terminal-card[data-member='lead1']")?.hidden).toBe(true);
-
-    // Hide worker -> closes Terminals column back to hidden=true without unmounting Lead.
     press(page, "Hide @w1's terminals");
     await flush();
     expect(visibleCols(page)).toEqual(["counsel", "chief", "board"]);
@@ -1791,21 +1775,20 @@ describe("zero unmount / exactly 1 paneAttach per pane across workspace changes 
     press(page, "Show Counsel");
     await flush();
 
-    // Re-reveal Lead a second time -> opens 4th column again (still 1 attach / 0 detach!).
-    press(page, "Show @lead1's terminal");
+    // Re-reveal worker a second time -> opens 4th column again without disturbing standing panes.
+    press(page, "Show @w1's terminal");
     await flush();
     expect(visibleCols(page)).toEqual(["counsel", "chief", "board", "terminals"]);
 
-    // 3. Hire a second lead and fire it via live board updates: existing panes stay untouched!
-    const lead2 = member("lead2", { role: "lead", tier: null, paneId: "pane-lead2", running: true, terminals: [terminal(null, "pane-lead2")] });
-    currentBoard = { ...board([chief, counsel1, counsel2, lead1, lead2, w1], [task(1, "working", "w1")]), change: 2 };
+    // 3. Hire a designer and remove it via live board updates: existing standing panes stay untouched!
+    const d1 = member("d1", { role: "designer", tier: "standard", paneId: "pane-d1", running: true, terminals: [terminal("T-2", "pane-d1")] });
+    currentBoard = { ...board([chief, counsel1, counsel2, w1, d1], [task(1, "working", "w1"), task(2, "working", "d1")]), change: 2 };
     act(() => {
       for (const fn of eventListeners) fn({ event: "boardChanged", project: "p", change: 2, listed: false });
     });
     await flush();
-    expect(attaches["pane-lead2"]).toBe(1);
 
-    currentBoard = { ...board([chief, counsel1, counsel2, lead1, w1], [task(1, "working", "w1")]), change: 3 };
+    currentBoard = { ...board([chief, counsel1, counsel2, w1], [task(1, "working", "w1")]), change: 3 };
     act(() => {
       for (const fn of eventListeners) fn({ event: "boardChanged", project: "p", change: 3, listed: false });
     });
@@ -1819,7 +1802,7 @@ describe("zero unmount / exactly 1 paneAttach per pane across workspace changes 
     await flush();
 
     // Exact stability invariant: 1 fresh paneAttach & 0 detaches across every single standing pane!
-    for (const id of ["pane-c1", "pane-c2", "pane-chief", "pane-lead1"]) {
+    for (const id of ["pane-c1", "pane-c2", "pane-chief"]) {
       expect(attaches[id]).toBe(1);
       expect(detaches[id] ?? 0).toBe(0);
     }
@@ -1897,7 +1880,7 @@ describe("names and words that agree", () => {
 });
 
 describe("Switch handover, inline Switch now, and Off::Starting (SW-02, SW-04)", () => {
-  const PI: HarnessView = { id: "pi", displayName: "Pi", installed: true, canGenerateImages: false, supportsMcp: true };
+  const PI: HarnessView = { id: "pi", displayName: "Pi", installed: true, supportsMcp: true };
   const fable: ModelChoice = { id: "fable", provider: "anthropic", label: "Fable", efforts: [] };
   const luna: ModelChoice = { id: "luna", provider: "openai", label: "Luna", efforts: [] };
   const settled = async () => {
@@ -2095,10 +2078,11 @@ describe("Switch handover, inline Switch now, and Off::Starting (SW-02, SW-04)",
 
   it("renders Off::Starting as neutral non-green Starting… with no Start button on TerminalCard and BoardPage", () => {
     const startingChief = member("chief", { role: "chief", tier: null, running: false, paneId: null, off: "starting", held: "terminal has not started yet" });
-    const startingLead = member("lead1", { role: "lead", tier: null, running: false, paneId: null, off: "starting", held: "terminal has not started yet" });
+    const startingCounsel = member("counsel", { role: "counsel", tier: null, running: false, paneId: null, off: "starting", held: "terminal has not started yet" });
+    const startingDesigner = member("d1", { role: "designer", tier: "standard", running: false, paneId: null, off: "starting", held: "terminal has not started yet" });
     const startingWorker = member("w1", { role: "worker", running: false, paneId: null, off: "starting", held: "terminal has not started yet" });
 
-    for (const one of [startingChief, startingLead]) {
+    for (const one of [startingChief, startingCounsel]) {
       const card = drawn(<TerminalCard bridge={bridge} project="p" member={one} since={1} lit={false} onKeys={nothing} onChanged={nothing} />);
       expect(card.querySelector(".lamp")?.getAttribute("data-state"), one.name).toBe("unknown");
       expect(text(card.querySelector(".terminal-status")), one.name).toBe("Starting…");
@@ -2112,11 +2096,11 @@ describe("Switch handover, inline Switch now, and Off::Starting (SW-02, SW-04)",
     const page = drawn(
       <BoardPage
         bridge={bridge}
-        board={board([startingChief, startingLead, startingWorker], [])}
+        board={board([startingChief, startingCounsel, startingDesigner, startingWorker], [])}
         actions={{ shown: [], onShowTerminal: nothing, onHideTerminal: nothing, onOpenTask: nothing, onOpenStack: nothing, onInbox: nothing, onChanged: nothing }}
       />,
     );
-    for (const name of ["lead1", "w1"]) {
+    for (const name of ["d1", "w1"]) {
       const row = page.querySelector(`tr[data-member='${name}']`);
       expect(row?.querySelector(".lamp")?.getAttribute("data-state"), name).toBe("unknown");
       expect(text(row?.querySelector(".row-status")), name).toBe("Starting…");

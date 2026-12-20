@@ -1,5 +1,5 @@
 //! Project-scoped Native Specs domain rules, derived progress, portable Markdown export,
-//! transactional Lead feature-scope & archive enforcement, and strictly allowlisted `--blind`
+//! transactional archive enforcement, and strictly allowlisted `--blind`
 //! projection (`[NS-01]..[NS-04]`).
 //!
 //! Stream B owns this module cleanly without touching `cf-host/src/server.rs` or Stream A modules.
@@ -8,8 +8,8 @@ use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
 
 use cf_ledger::{
-    decode_spec_milestones, encode_spec_milestones, LedgerError, Member, NewProjectSpec, Party, Project, ProjectSpec,
-    SpecCriterion, SpecCriterionInputRow, SpecMemoryEntry, Task, UpdateProjectSpec,
+    decode_spec_milestones, encode_spec_milestones, LedgerError, Member, NewProjectSpec, Project, ProjectSpec,
+    SpecCriterion, SpecCriterionInputRow, SpecMemoryEntry, UpdateProjectSpec,
 };
 use cf_proto::board::{task_label, PERSON};
 use cf_proto::memory::memory_label;
@@ -30,9 +30,6 @@ use markdown::{close_open_fence, split_related_markdown, Fences};
 /// slug-existence or task-link oracle (`B2`, `m-4662` #3).
 const BLIND_SPEC_DENIED: &str =
     "blind tasks are isolated to their own task and cannot access other tasks, memory, or history";
-
-/// Why a Lead holding no open or reopened feature may not write a spec.
-const LEAD_WITHOUT_FEATURE: &str = "a Lead must hold an open or reopened feature to modify project specs";
 
 /// Input for [`Board::native_spec_create`].
 #[derive(Debug, Clone)]
@@ -95,13 +92,13 @@ pub fn project_spec_blind(spec: NativeSpecView) -> NativeSpecView {
     }
 }
 
-/// The person, the Chief or a Lead may `what` (modify, export) project specs; nobody else.
+/// The person or the Chief may `what` (modify, export) project specs; nobody else.
 fn require_spec_coordinator(caller: &Caller, what: &str) -> Result<(), BoardError> {
     match caller {
         Caller::Person => Ok(()),
-        Caller::Member(member) if matches!(member.role, MemberRole::Chief | MemberRole::Lead) => Ok(()),
+        Caller::Member(member) if member.role == MemberRole::Chief => Ok(()),
         Caller::Member(_) => {
-            Err(BoardError::NotAllowed(format!("only the user, the Chief, or a Lead may {what} project specs")))
+            Err(BoardError::NotAllowed(format!("only the user or the Chief may {what} project specs")))
         }
     }
 }
@@ -152,7 +149,7 @@ fn compute_progress(criteria: &[SpecCriterion], linked_tasks: &[SpecLinkedTaskVi
     };
     for task in linked_tasks {
         match task.state {
-            TaskState::Finished | TaskState::Checked => progress.tasks_finished += 1,
+            TaskState::Finished => progress.tasks_finished += 1,
             TaskState::Cancelled => progress.tasks_cancelled += 1,
             _ => progress.tasks_active += 1,
         }
@@ -555,7 +552,7 @@ fn append_spec_context(
 
 impl Board {
     /// Compact context for a newly delivered task. Unclassified and blind tasks must never
-    /// probe even the existence of links, including those inherited from a feature.
+    /// probe even the existence of links.
     pub fn task_spec_context(
         &self,
         project: &Project,
@@ -566,16 +563,9 @@ impl Board {
         if task.project_id != project.id || task.blind != Some(false) {
             return Ok(None);
         }
-        let mut ids = self.ledger.task_spec_ids(project.id, task.id)?;
+        let ids = self.ledger.task_spec_ids(project.id, task.id)?;
         if ids.is_empty() {
-            let Some(parent) = task.parent_feature_id else { return Ok(None) };
-            if self.ledger.task(parent)?.is_none_or(|p| p.project_id != project.id) {
-                return Ok(None);
-            }
-            ids = self.ledger.task_spec_ids(project.id, parent)?;
-            if ids.is_empty() {
-                return Ok(None);
-            }
+            return Ok(None);
         }
 
         let details = match channel {
@@ -636,8 +626,7 @@ impl Board {
 
     /// Re-reads `live_project` and `live_caller` inside an open `ledger.atomic` transaction,
     /// refuses writes on archived projects (even for `Caller::Person`), enforces writer role
-    /// (`Person`, `Chief`, or `Lead`), and ensures a `Lead` holds at least one open or reopened
-    /// feature.
+    /// (Person or Chief).
     fn begin_spec_write(&self, caller: &Caller, project: &Project) -> Result<(Project, Caller), BoardError> {
         let live_project = self
             .ledger
@@ -652,157 +641,7 @@ impl Board {
             Caller::Member(m) => Caller::Member(self.revalidate_spec_member(m, &live_project)?),
         };
         require_spec_writer(&live_caller)?;
-        if let Caller::Member(lead) = &live_caller {
-            if lead.role == MemberRole::Lead && self.lead_open_features(lead, &live_project)?.is_empty() {
-                return Err(BoardError::NotAllowed(LEAD_WITHOUT_FEATURE.to_owned()));
-            }
-        }
         Ok((live_project, live_caller))
-    }
-
-    /// The feature a new spec is linked to: a Lead's one open or reopened feature, so the spec is
-    /// in its scope from the start; none for the person or the Chief. A Lead holding none or
-    /// several is refused, as the spec would belong to none of them.
-    fn lead_feature_for_new_spec(&self, caller: &Caller, project: &Project) -> Result<Option<i64>, BoardError> {
-        let Caller::Member(lead) = caller else { return Ok(None) };
-        if lead.role != MemberRole::Lead {
-            return Ok(None);
-        }
-        match self.lead_open_features(lead, project)?.as_slice() {
-            [] => Err(BoardError::NotAllowed(LEAD_WITHOUT_FEATURE.to_owned())),
-            [feature] => Ok(Some(feature.id)),
-            _ => Err(BoardError::NotAllowed(
-                "a Lead holding several open features cannot create a spec: ask the Chief to create it and link it \
-                 to the intended feature"
-                    .to_owned(),
-            )),
-        }
-    }
-
-    /// Returns all open (`in_hand`) or `Reopened` features currently assigned to `lead` in
-    /// `project`, sorted and deduplicated by task ID.
-    fn lead_open_features(&self, lead: &Member, project: &Project) -> Result<Vec<Task>, BoardError> {
-        let mut held = self.ledger.open_tasks_of(lead.id)?;
-        held.extend(self.ledger.reopened_of(lead.id)?);
-        held.retain(|task| task.project_id == project.id);
-        held.sort_by_key(|task| task.id);
-        held.dedup_by_key(|task| task.id);
-        Ok(held)
-    }
-
-    /// Returns `true` when `task_id` belongs to `lead`'s live open/reopened feature scope in
-    /// `project`: either one of `lead`'s own open/reopened features, a task under one of those
-    /// features (`parent_feature_id`), or an unparented task owned directly by `lead` while `lead`
-    /// holds an open/reopened feature.
-    fn lead_owns_task(&self, lead: &Member, project: &Project, task_id: i64) -> Result<bool, BoardError> {
-        let open_features = self.lead_open_features(lead, project)?;
-        if open_features.is_empty() {
-            return Ok(false);
-        }
-        let open_ids: HashSet<i64> = open_features.iter().map(|t| t.id).collect();
-        let Some(task) = self.ledger.task(task_id)?.filter(|t| t.project_id == project.id) else {
-            return Ok(false);
-        };
-        if open_ids.contains(&task.id) {
-            return Ok(true);
-        }
-        if let Some(parent_id) = task.parent_feature_id {
-            return Ok(open_ids.contains(&parent_id));
-        }
-        Ok(self.owner_of(&task).is_ok_and(|owner| owner == Party::Member(lead.id)))
-    }
-
-    fn task_belongs_to_other_lead(
-        &self,
-        lead: &Member,
-        project: &Project,
-        task: &Task,
-        lead_ids: &HashSet<i64>,
-    ) -> Result<bool, BoardError> {
-        if task.assignee.is_some_and(|aid| aid != lead.id && lead_ids.contains(&aid)) {
-            return Ok(true);
-        }
-        if let Some(parent_id) = task.parent_feature_id {
-            if self.ledger.task(parent_id)?.is_some_and(|parent| {
-                parent.project_id == project.id
-                    && parent.assignee.is_some_and(|aid| aid != lead.id && lead_ids.contains(&aid))
-            }) {
-                return Ok(true);
-            }
-        }
-        if self
-            .owner_of(task)
-            .is_ok_and(|owner| matches!(owner, Party::Member(oid) if oid != lead.id && lead_ids.contains(&oid)))
-        {
-            return Ok(true);
-        }
-        Ok(false)
-    }
-
-    /// Returns `true` when `spec_id` is within `lead`'s assigned feature scope:
-    /// - `lead` holds at least one open/reopened feature,
-    /// - at least one task linked to `spec_id` is owned by `lead` (`lead_owns_task`), and
-    /// - NO task linked to `spec_id` belongs exclusively to another lead's feature unless owned by
-    ///   `lead`.
-    fn lead_owns_spec_scope(&self, lead: &Member, project: &Project, spec_id: i64) -> Result<bool, BoardError> {
-        if self.lead_open_features(lead, project)?.is_empty() {
-            return Ok(false);
-        }
-        let linked_task_ids = self.ledger.spec_task_ids(project.id, spec_id)?;
-        if linked_task_ids.is_empty() {
-            return Ok(false);
-        }
-        let lead_ids: HashSet<i64> = self
-            .ledger
-            .all_members_in_project(project.id)?
-            .into_iter()
-            .filter(|m| m.role == MemberRole::Lead)
-            .map(|m| m.id)
-            .collect();
-        let mut has_own_task = false;
-        for tid in linked_task_ids {
-            if self.lead_owns_task(lead, project, tid)? {
-                has_own_task = true;
-                continue;
-            }
-            if let Some(task) = self.ledger.task(tid)?.filter(|t| t.project_id == project.id) {
-                if self.task_belongs_to_other_lead(lead, project, &task, &lead_ids)? {
-                    return Ok(false);
-                }
-            }
-        }
-        Ok(has_own_task)
-    }
-
-    /// A Lead links or unlinks only a task of its own open or reopened feature, on a spec already
-    /// in that feature's scope: never onto a spec with no links (a Chief's, or one whose links
-    /// were all removed), which would make the spec its own.
-    fn require_lead_task_and_spec_scope(
-        &self,
-        caller: &Caller,
-        project: &Project,
-        spec_id: i64,
-        task_id: i64,
-    ) -> Result<(), BoardError> {
-        if let Caller::Member(lead) = caller {
-            if lead.role == MemberRole::Lead && !self.lead_owns_task(lead, project, task_id)? {
-                return Err(BoardError::NotAllowed(
-                    "a Lead may only link or unlink tasks of its own open or reopened feature".to_owned(),
-                ));
-            }
-        }
-        self.require_lead_spec_scope(caller, project, spec_id)
-    }
-
-    fn require_lead_spec_scope(&self, caller: &Caller, project: &Project, spec_id: i64) -> Result<(), BoardError> {
-        if let Caller::Member(lead) = caller {
-            if lead.role == MemberRole::Lead && !self.lead_owns_spec_scope(lead, project, spec_id)? {
-                return Err(BoardError::NotAllowed(
-                    "a Lead may only modify specs scoped to its own open or reopened feature".to_owned(),
-                ));
-            }
-        }
-        Ok(())
     }
 
     /// Builds a strictly allowlisted neutral [`NativeSpecView`] for a verified linked `--blind`
@@ -1006,10 +845,7 @@ impl Board {
         })
     }
 
-    /// Creates one Native Spec (`Person`, `Chief`, or `Lead` holding an open/reopened feature).
-    /// A `Lead`'s spec is linked to its one open/reopened feature in the same transaction, so it
-    /// is in that Lead's scope from the start; a Lead holding several is refused, as the spec
-    /// would belong to none of them.
+    /// Create a Native Spec with no implicit links.
     pub fn native_spec_create(
         &self,
         caller: &Caller,
@@ -1031,8 +867,7 @@ impl Board {
             return refused("spec criterion text cannot be empty");
         }
         self.ledger.atomic(|| {
-            let (live_project, live_caller) = self.begin_spec_write(caller, project)?;
-            let lead_feature = self.lead_feature_for_new_spec(&live_caller, &live_project)?;
+            let (live_project, _) = self.begin_spec_write(caller, project)?;
             let created = self
                 .ledger
                 .spec_create(&NewProjectSpec {
@@ -1053,9 +888,6 @@ impl Board {
                     }
                     other => BoardError::Ledger(other),
                 })?;
-            if let Some(feature_id) = lead_feature {
-                self.ledger.spec_link_task(live_project.id, created.id, feature_id)?;
-            }
             self.build_native_spec_view(&live_project, created, true)
         })
     }
@@ -1082,12 +914,11 @@ impl Board {
             return refused("spec criterion text cannot be empty");
         }
         self.ledger.atomic(|| {
-            let (live_project, live_caller) = self.begin_spec_write(caller, project)?;
+            let (live_project, _) = self.begin_spec_write(caller, project)?;
             let spec = self
                 .ledger
                 .spec_get_by_slug(live_project.id, &slug)?
                 .ok_or_else(|| BoardError::NotFound(format!("no spec named {slug:?} in this project")))?;
-            self.require_lead_spec_scope(&live_caller, &live_project, spec.id)?;
             let updated = self
                 .ledger
                 .spec_update(
@@ -1119,12 +950,11 @@ impl Board {
     ) -> Result<NativeSpecView, BoardError> {
         let slug = check_native_spec_slug(slug).map_err(BoardError::Refused)?;
         self.ledger.atomic(|| {
-            let (live_project, live_caller) = self.begin_spec_write(caller, project)?;
+            let (live_project, _) = self.begin_spec_write(caller, project)?;
             let spec = self
                 .ledger
                 .spec_get_by_slug(live_project.id, &slug)?
                 .ok_or_else(|| BoardError::NotFound(format!("no spec named {slug:?} in this project")))?;
-            self.require_lead_spec_scope(&live_caller, &live_project, spec.id)?;
             let updated = self
                 .ledger
                 .spec_set_status(live_project.id, spec.id, status, self.now())?
@@ -1170,8 +1000,7 @@ impl Board {
         Ok(())
     }
 
-    /// Explicitly accepts or unaccepts one acceptance criterion (`Person`, `Chief`, or `Lead`
-    /// within its assigned feature scope).
+    /// Explicitly accepts or unaccepts one acceptance criterion.
     pub fn native_spec_criterion_accept(
         &self,
         caller: &Caller,
@@ -1187,7 +1016,6 @@ impl Board {
                 .ledger
                 .spec_get_by_slug(live_project.id, &slug)?
                 .ok_or_else(|| BoardError::NotFound(format!("no spec named {slug:?} in this project")))?;
-            self.require_lead_spec_scope(&live_caller, &live_project, spec.id)?;
             let actor = match &live_caller {
                 Caller::Person => PERSON,
                 Caller::Member(m) => m.name.as_str(),
@@ -1221,12 +1049,11 @@ impl Board {
     ) -> Result<NativeSpecView, BoardError> {
         let slug = check_native_spec_slug(slug).map_err(BoardError::Refused)?;
         self.ledger.atomic(|| {
-            let (live_project, live_caller) = self.begin_spec_write(caller, project)?;
+            let (live_project, _) = self.begin_spec_write(caller, project)?;
             let spec = self
                 .ledger
                 .spec_get_by_slug(live_project.id, &slug)?
                 .ok_or_else(|| BoardError::NotFound(format!("no spec named {slug:?} in this project")))?;
-            self.require_lead_task_and_spec_scope(&live_caller, &live_project, spec.id, task_id)?;
             self.ledger.spec_link_task(live_project.id, spec.id, task_id).map_err(|err| match err {
                 LedgerError::SpecCrossProject(_) => {
                     BoardError::NotFound(format!("task {} does not exist in this project", task_label(task_id)))
@@ -1250,12 +1077,11 @@ impl Board {
     ) -> Result<NativeSpecView, BoardError> {
         let slug = check_native_spec_slug(slug).map_err(BoardError::Refused)?;
         self.ledger.atomic(|| {
-            let (live_project, live_caller) = self.begin_spec_write(caller, project)?;
+            let (live_project, _) = self.begin_spec_write(caller, project)?;
             let spec = self
                 .ledger
                 .spec_get_by_slug(live_project.id, &slug)?
                 .ok_or_else(|| BoardError::NotFound(format!("no spec named {slug:?} in this project")))?;
-            self.require_lead_task_and_spec_scope(&live_caller, &live_project, spec.id, task_id)?;
             let unlinked = self.ledger.spec_unlink_task(live_project.id, spec.id, task_id)?;
             if unlinked && spec.status == NativeSpecStatus::Paused {
                 self.dispatch_all_free_slots(live_project.id)?;
@@ -1274,12 +1100,11 @@ impl Board {
     ) -> Result<NativeSpecView, BoardError> {
         let slug = check_native_spec_slug(slug).map_err(BoardError::Refused)?;
         self.ledger.atomic(|| {
-            let (live_project, live_caller) = self.begin_spec_write(caller, project)?;
+            let (live_project, _) = self.begin_spec_write(caller, project)?;
             let spec = self
                 .ledger
                 .spec_get_by_slug(live_project.id, &slug)?
                 .ok_or_else(|| BoardError::NotFound(format!("no spec named {slug:?} in this project")))?;
-            self.require_lead_spec_scope(&live_caller, &live_project, spec.id)?;
             self.ledger.spec_link_memory(live_project.id, spec.id, memory_seq).map_err(|err| match err {
                 LedgerError::SpecCrossProject(_) => {
                     BoardError::NotFound(format!("memory {} does not exist in this project", memory_label(memory_seq)))
@@ -1300,12 +1125,11 @@ impl Board {
     ) -> Result<NativeSpecView, BoardError> {
         let slug = check_native_spec_slug(slug).map_err(BoardError::Refused)?;
         self.ledger.atomic(|| {
-            let (live_project, live_caller) = self.begin_spec_write(caller, project)?;
+            let (live_project, _) = self.begin_spec_write(caller, project)?;
             let spec = self
                 .ledger
                 .spec_get_by_slug(live_project.id, &slug)?
                 .ok_or_else(|| BoardError::NotFound(format!("no spec named {slug:?} in this project")))?;
-            self.require_lead_spec_scope(&live_caller, &live_project, spec.id)?;
             let _ = self.ledger.spec_unlink_memory(live_project.id, spec.id, memory_seq)?;
             self.build_native_spec_view(&live_project, spec, true)
         })
@@ -1317,7 +1141,7 @@ impl Board {
     /// Carries no private Board tasks and no CF4 Memory. Each reference, from any file, that does
     /// not travel with the bundle (a local path or file, an attachment, Markdown outside it, an
     /// HTML image, a `data:` URI) is kept as written and named in `warnings`. Permitted for
-    /// `Person` (even on archived projects), `Chief`, and `Lead`; hard-refused for `Counsel` and
+    /// `Person` (even on archived projects) and `Chief`; hard-refused for `Counsel` and
     /// taking roles.
     pub fn native_spec_export(
         &self,
@@ -1392,7 +1216,7 @@ mod tests {
 
     use crate::text;
     use cf_base::time::ManualClock;
-    use cf_ledger::{Ledger, Message, NewMember};
+    use cf_ledger::{Ledger, Message, NewMember, Task};
     use cf_proto::{
         MemoryAttempt, MemoryBasis, MemoryKind, MemoryLimitation, MemoryOrigin, MemoryScope, MemoryTopic,
         MemoryVerdict, SpecMilestoneView,
@@ -1415,7 +1239,7 @@ mod tests {
                     model_name: None,
                     args: &[],
                     pass: &format!("p-{project_id}-{name}"),
-                    tier: role.has_tier().then_some(cf_proto::Tier::Complex),
+                    tier: role.takes_tasks().then_some(cf_proto::Tier::Complex),
                     roles: &[],
                 },
                 2,
@@ -1522,15 +1346,15 @@ mod tests {
             self.board.native_spec_unlink_task(&self.chief, &self.project, slug, task.id).unwrap()
         }
 
-        /// A task the Chief writes and gives to `to` at once.
+        /// A task the person writes and gives to `to` at once.
         fn given(&self, title: &str, to: &str) -> Task {
-            self.board.task_new_given(&self.chief, &self.project, title, "Do it.", to).unwrap()
+            self.board.task_new_given(&Caller::Person, &self.project, title, "Do it.", to).unwrap()
         }
 
-        /// A written task the Chief gives to `to` by name.
+        /// A written task the person gives to `to` by name.
         fn assign(&self, task: &Task, to: &str) -> Task {
-            let (task, member) = self.board.may_assign(&self.chief, &self.project, task.id, to).unwrap();
-            self.board.assigned(&self.chief, &task, &member).unwrap()
+            let (task, member) = self.board.may_assign(&Caller::Person, &self.project, task.id, to).unwrap();
+            self.board.assigned(&Caller::Person, &task, &member).unwrap()
         }
 
         fn task(&self, task: &Task) -> Task {
@@ -1694,7 +1518,7 @@ mod tests {
         let needed = t.board.task_new(&t.chief, &t.project, "Needed", "First this.").unwrap();
         let needing = t
             .board
-            .task_new_given_as(&t.chief, &t.project, "Needing", "Then this.", "w1", None, &[needed.id], None)
+            .task_new_given_as(&Caller::Person, &t.project, "Needing", "Then this.", "w1", None, &[needed.id])
             .unwrap();
         let dropped = t.given("Dropped", "w2");
         t.link("held", &needing);
@@ -1717,38 +1541,35 @@ mod tests {
     }
 
     #[test]
-    fn task_spec_context_inherits_only_without_direct_links_and_stays_in_project() {
+    fn task_spec_context_only_uses_direct_links_in_its_project() {
         let t = team();
         let ledger = t.board.ledger();
         let other = ledger.project_add("other", "Other", &t.project.dir, 1).unwrap();
-        let feature = ledger.task_add(t.project.id, "Feature", "b", 1).unwrap();
-        let child = t.given("Child", "w1");
+        let linked = ledger.task_add(t.project.id, "Linked", "b", 1).unwrap();
+        let other_task = t.given("Independent", "w1");
         let context = |project, id| t.board.task_spec_context(project, id, Channel::Mcp).unwrap();
         assert_eq!(context(&t.project, -1), None);
-        assert_eq!(context(&t.project, child.id), None);
-        t.spec("parent");
-        t.link("parent", &feature);
-        let memory = seed_memory(&t.board, t.project.id, "Feature decision");
-        t.board.native_spec_link_memory(&t.chief, &t.project, "parent", memory.seq).unwrap();
-        ledger.task_set_parent_feature(child.id, Some(feature.id)).unwrap();
-        let inherited = context(&t.project, child.id).unwrap();
-        assert_eq!(inherited, context(&t.project, feature.id).unwrap());
-        assert!(inherited.contains("Feature decision"));
-        assert_eq!(context(&other, feature.id), None);
+        assert_eq!(context(&t.project, other_task.id), None);
+        t.spec("linked");
+        t.link("linked", &linked);
+        let memory = seed_memory(&t.board, t.project.id, "Linked decision");
+        t.board.native_spec_link_memory(&t.chief, &t.project, "linked", memory.seq).unwrap();
+        assert!(context(&t.project, linked.id).unwrap().contains("Linked decision"));
+        assert_eq!(context(&t.project, other_task.id), None);
+        assert_eq!(context(&other, linked.id), None);
         let foreign = ledger.task_add(other.id, "Other", "b", 1).unwrap();
-        ledger.task_set_parent_feature(foreign.id, Some(feature.id)).unwrap();
         assert_eq!(context(&other, foreign.id), None);
 
-        ledger.task_set_blind(child.id, true).unwrap();
-        assert_eq!(context(&t.project, child.id), None);
-        ledger.task_clear_blind_for_test(child.id).unwrap();
-        assert_eq!(context(&t.project, child.id), None);
-        ledger.task_set_blind(child.id, false).unwrap();
         t.spec("direct");
-        t.link("direct", &child);
-        let direct = context(&t.project, child.id).unwrap();
+        t.link("direct", &other_task);
+        ledger.task_set_blind(other_task.id, true).unwrap();
+        assert_eq!(context(&t.project, other_task.id), None);
+        ledger.task_clear_blind_for_test(other_task.id).unwrap();
+        assert_eq!(context(&t.project, other_task.id), None);
+        ledger.task_set_blind(other_task.id, false).unwrap();
+        let direct = context(&t.project, other_task.id).unwrap();
         assert!(direct.ends_with("\n- direct [active · medium] — direct"));
-        assert!(!direct.contains("parent") && !direct.contains("Feature decision"));
+        assert!(!direct.contains("linked") && !direct.contains("Linked decision"));
     }
 
     #[test]
@@ -2276,20 +2097,17 @@ graph TD; A[\"x\"] --> B; click A \"/in/fence\"
     }
 
     #[test]
-    fn lead_feature_scope_and_archived_project_gates_are_enforced_across_all_spec_ops() {
+    fn only_chief_and_person_write_specs_and_archiving_stops_all_writes() {
         let ledger = Ledger::in_memory().unwrap();
         let clock = Arc::new(ManualClock::at(2_000));
         let board = Board::new(ledger, clock);
         let project = board.ledger().project_add("demo", "Demo", "/work/demo", 1).unwrap();
         let chief = add_member(&board, project.id, "chief", MemberRole::Chief);
-        let lead1 = add_member(&board, project.id, "lead1", MemberRole::Lead);
-        let lead2 = add_member(&board, project.id, "lead2", MemberRole::Lead);
         let w1 = add_member(&board, project.id, "w1", MemberRole::Worker);
         let counsel = add_member(&board, project.id, "counsel", MemberRole::Counsel);
 
         let chief_caller = Caller::Member(chief.clone());
-        let lead1_caller = Caller::Member(lead1.clone());
-        let lead2_caller = Caller::Member(lead2.clone());
+        let worker = Caller::Member(w1);
         let counsel_caller = Caller::Member(counsel);
 
         let mem = seed_memory(&board, project.id, "Verified finding.");
@@ -2311,122 +2129,57 @@ graph TD; A[\"x\"] --> B; click A \"/in/fence\"
             )
             .unwrap();
 
-        // Lead with NO open/reopened feature cannot create or mutate any spec.
-        assert!(matches!(
-            board.native_spec_create(
-                &lead1_caller,
-                &project,
-                &NativeSpecCreateInput {
-                    slug: "lead1-spec",
-                    title: "Lead 1 Spec",
-                    priority: NativeSpecPriority::Medium,
-                    objective: "Obj",
-                    body_md: "",
-                    milestones: &[],
-                    criteria: &[],
-                },
-            ),
-            Err(BoardError::NotAllowed(_))
-        ));
-        assert!(matches!(
-            board.native_spec_criterion_accept(&lead1_caller, &project, "chief-spec", 1, true),
-            Err(BoardError::NotAllowed(_))
-        ));
-
-        // Give lead1 open feature F1 and lead2 open feature F2.
-        let f1 = board.ledger().task_add(project.id, "Feature 1", "b", 10).unwrap();
-        board.ledger().task_set_assignee(f1.id, Some(lead1.id), 10).unwrap();
-        board.ledger().task_set_state(f1.id, TaskState::Working, 10).unwrap();
-        board.ledger().task_set_given_by(f1.id, Some(chief.id)).unwrap();
-
-        let f2 = board.ledger().task_add(project.id, "Feature 2", "b", 11).unwrap();
-        board.ledger().task_set_assignee(f2.id, Some(lead2.id), 11).unwrap();
-        board.ledger().task_set_state(f2.id, TaskState::Working, 11).unwrap();
-        board.ledger().task_set_given_by(f2.id, Some(chief.id)).unwrap();
-
-        // Subtask under F1 assigned to worker w1.
-        let sub1 = board.ledger().task_add(project.id, "Sub 1", "b", 12).unwrap();
-        board.ledger().task_set_assignee(sub1.id, Some(w1.id), 12).unwrap();
-        board.ledger().task_set_state(sub1.id, TaskState::Working, 12).unwrap();
-        board.ledger().task_set_given_by(sub1.id, Some(lead1.id)).unwrap();
-        board.ledger().task_set_parent_feature(sub1.id, Some(f1.id)).unwrap();
-
-        // Lead1 with single open feature F1 creates a spec -> auto-linked to F1 and manageable by lead1!
-        let created = board
-            .native_spec_create(
-                &lead1_caller,
-                &project,
-                &NativeSpecCreateInput {
-                    slug: "lead1-spec",
-                    title: "Lead 1 Spec",
-                    priority: NativeSpecPriority::Medium,
-                    objective: "Scoped to F1",
-                    body_md: "# F1",
-                    milestones: &[],
-                    criteria: &[SpecCriterionInput { seq: None, text: "F1 works".into() }],
-                },
-            )
-            .unwrap();
-        assert_eq!(created.linked_tasks.len(), 1);
-        assert_eq!(created.linked_tasks[0].id, task_label(f1.id));
-
-        // Lead1 CAN update, accept criteria, link own subtask, link/unlink memory, and change status on lead1-spec.
-        let _ = board
-            .native_spec_update(
-                &lead1_caller,
-                &project,
-                "lead1-spec",
-                &NativeSpecUpdateInput { title: Some("Lead 1 Spec v2"), ..NativeSpecUpdateInput::default() },
-            )
-            .unwrap();
-        let _ = board.native_spec_criterion_accept(&lead1_caller, &project, "lead1-spec", 1, true).unwrap();
-        let _ = board.native_spec_link_task(&lead1_caller, &project, "lead1-spec", sub1.id).unwrap();
-        let _ = board.native_spec_link_memory(&lead1_caller, &project, "lead1-spec", mem.seq).unwrap();
-        let _ = board.native_spec_unlink_memory(&lead1_caller, &project, "lead1-spec", mem.seq).unwrap();
-        let _ = board.native_spec_set_status(&lead1_caller, &project, "lead1-spec", NativeSpecStatus::Paused).unwrap();
-        let _ = board.native_spec_set_status(&lead1_caller, &project, "lead1-spec", NativeSpecStatus::Active).unwrap();
-
-        // Lead2 CANNOT accept, update, set status, link/unlink memory, unlink lead1's task, OR hijack
-        // lead1-spec by linking its own F2 onto it, OR self-authorize via lead1's task on chief-spec!
-        assert!(matches!(
-            board.native_spec_criterion_accept(&lead2_caller, &project, "lead1-spec", 1, false),
-            Err(BoardError::NotAllowed(_))
-        ));
-        assert!(matches!(
-            board.native_spec_update(
-                &lead2_caller,
-                &project,
-                "lead1-spec",
-                &NativeSpecUpdateInput { title: Some("Hijack"), ..NativeSpecUpdateInput::default() },
-            ),
-            Err(BoardError::NotAllowed(_))
-        ));
-        assert!(matches!(
-            board.native_spec_set_status(&lead2_caller, &project, "lead1-spec", NativeSpecStatus::Archived),
-            Err(BoardError::NotAllowed(_))
-        ));
-        assert!(matches!(
-            board.native_spec_link_memory(&lead2_caller, &project, "lead1-spec", mem.seq),
-            Err(BoardError::NotAllowed(_))
-        ));
-        assert!(matches!(
-            board.native_spec_link_task(&lead2_caller, &project, "lead1-spec", f2.id),
-            Err(BoardError::NotAllowed(_))
-        ));
-        assert!(matches!(
-            board.native_spec_unlink_task(&lead2_caller, &project, "lead1-spec", f1.id),
-            Err(BoardError::NotAllowed(_))
-        ));
-        assert!(matches!(
-            board.native_spec_link_task(&lead2_caller, &project, "chief-spec", f1.id),
-            Err(BoardError::NotAllowed(_))
-        ));
-
-        // Lead1 still CANNOT accept/update unlinked chief-spec without linking an owned task.
-        assert!(matches!(
-            board.native_spec_criterion_accept(&lead1_caller, &project, "chief-spec", 1, true),
-            Err(BoardError::NotAllowed(_))
-        ));
+        let f1 = board.task_new(&chief_caller, &project, "First", "b").unwrap();
+        let f2 = board.task_new(&chief_caller, &project, "Second", "b").unwrap();
+        board.native_spec_link_task(&chief_caller, &project, "chief-spec", f1.id).unwrap();
+        board.native_spec_link_memory(&Caller::Person, &project, "chief-spec", mem.seq).unwrap();
+        for agent in [&worker, &counsel_caller] {
+            assert!(matches!(
+                board.native_spec_create(
+                    agent,
+                    &project,
+                    &NativeSpecCreateInput {
+                        slug: "forbidden",
+                        title: "Forbidden",
+                        priority: NativeSpecPriority::High,
+                        objective: "",
+                        body_md: "",
+                        milestones: &[],
+                        criteria: &[]
+                    }
+                ),
+                Err(BoardError::NotAllowed(_))
+            ));
+            assert!(matches!(
+                board.native_spec_criterion_accept(agent, &project, "chief-spec", 1, false),
+                Err(BoardError::NotAllowed(_))
+            ));
+            assert!(matches!(
+                board.native_spec_update(
+                    agent,
+                    &project,
+                    "chief-spec",
+                    &NativeSpecUpdateInput { title: Some("Hijack"), ..NativeSpecUpdateInput::default() },
+                ),
+                Err(BoardError::NotAllowed(_))
+            ));
+            assert!(matches!(
+                board.native_spec_set_status(agent, &project, "chief-spec", NativeSpecStatus::Archived),
+                Err(BoardError::NotAllowed(_))
+            ));
+            assert!(matches!(
+                board.native_spec_link_memory(agent, &project, "chief-spec", mem.seq),
+                Err(BoardError::NotAllowed(_))
+            ));
+            assert!(matches!(
+                board.native_spec_link_task(agent, &project, "chief-spec", f2.id),
+                Err(BoardError::NotAllowed(_))
+            ));
+            assert!(matches!(
+                board.native_spec_unlink_task(agent, &project, "chief-spec", f1.id),
+                Err(BoardError::NotAllowed(_))
+            ));
+        }
 
         // Archived project: refuses ALL 8 writes (even for Caller::Person!) and ALL agent reads,
         // while allowing Person-only List/Get/Export!
@@ -2452,123 +2205,47 @@ graph TD; A[\"x\"] --> B; click A \"/in/fence\"
             board.native_spec_update(
                 &Caller::Person,
                 &project,
-                "lead1-spec",
+                "chief-spec",
                 &NativeSpecUpdateInput { title: Some("X"), ..NativeSpecUpdateInput::default() },
             ),
             Err(BoardError::Refused(_))
         ));
         assert!(matches!(
-            board.native_spec_set_status(&Caller::Person, &project, "lead1-spec", NativeSpecStatus::Paused),
+            board.native_spec_set_status(&Caller::Person, &project, "chief-spec", NativeSpecStatus::Paused),
             Err(BoardError::Refused(_))
         ));
         assert!(matches!(
-            board.native_spec_criterion_accept(&Caller::Person, &project, "lead1-spec", 1, false),
+            board.native_spec_criterion_accept(&Caller::Person, &project, "chief-spec", 1, false),
             Err(BoardError::Refused(_))
         ));
         assert!(matches!(
-            board.native_spec_link_task(&Caller::Person, &project, "lead1-spec", f2.id),
+            board.native_spec_link_task(&Caller::Person, &project, "chief-spec", f2.id),
             Err(BoardError::Refused(_))
         ));
         assert!(matches!(
-            board.native_spec_unlink_task(&Caller::Person, &project, "lead1-spec", f1.id),
+            board.native_spec_unlink_task(&Caller::Person, &project, "chief-spec", f1.id),
             Err(BoardError::Refused(_))
         ));
         assert!(matches!(
-            board.native_spec_link_memory(&Caller::Person, &project, "lead1-spec", mem.seq),
+            board.native_spec_link_memory(&Caller::Person, &project, "chief-spec", mem.seq),
             Err(BoardError::Refused(_))
         ));
         assert!(matches!(
-            board.native_spec_unlink_memory(&Caller::Person, &project, "lead1-spec", mem.seq),
+            board.native_spec_unlink_memory(&Caller::Person, &project, "chief-spec", mem.seq),
             Err(BoardError::Refused(_))
         ));
 
         // Agent reads refused on archived project.
-        for agent in [&chief_caller, &lead1_caller, &counsel_caller] {
+        for agent in [&chief_caller, &worker, &counsel_caller] {
             assert!(matches!(board.native_specs_list(agent, &project, None), Err(BoardError::NotAllowed(_))));
-            assert!(matches!(board.native_spec_get(agent, &project, "lead1-spec"), Err(BoardError::NotAllowed(_))));
+            assert!(matches!(board.native_spec_get(agent, &project, "chief-spec"), Err(BoardError::NotAllowed(_))));
             assert!(matches!(board.native_spec_export(agent, &project, None), Err(BoardError::NotAllowed(_))));
         }
 
         // Person reads and export still succeed on archived project.
-        assert_eq!(board.native_specs_list(&Caller::Person, &project, None).unwrap().len(), 2);
-        assert_eq!(board.native_spec_get(&Caller::Person, &project, "lead1-spec").unwrap().slug, "lead1-spec");
-        assert_eq!(board.native_spec_export(&Caller::Person, &project, None).unwrap().spec_count, 2);
-    }
-
-    /// A task of `project` written by the ledger alone: `assignee`'s, in `state`, given by
-    /// `given_by`, under `parent` when given.
-    fn task_held(
-        board: &Board,
-        project: &Project,
-        title: &str,
-        assignee: &Member,
-        state: TaskState,
-        given_by: &Member,
-        parent: Option<&Task>,
-    ) -> Task {
-        let ledger = board.ledger();
-        let task = ledger.task_add(project.id, title, "b", 10).unwrap();
-        ledger.task_set_assignee(task.id, Some(assignee.id), 10).unwrap();
-        ledger.task_set_state(task.id, state, 10).unwrap();
-        ledger.task_set_given_by(task.id, Some(given_by.id)).unwrap();
-        ledger.task_set_parent_feature(task.id, parent.map(|feature| feature.id)).unwrap();
-        task
-    }
-
-    #[test]
-    fn a_lead_never_takes_a_spec_outside_its_one_feature() {
-        let t = team();
-        let chief = match &t.chief {
-            Caller::Member(chief) => chief.clone(),
-            Caller::Person => unreachable!(),
-        };
-        let lead = add_member(&t.board, t.project.id, "lead1", MemberRole::Lead);
-        let worker = match &t.w1 {
-            Caller::Member(worker) => worker.clone(),
-            Caller::Person => unreachable!(),
-        };
-        let f1 = task_held(&t.board, &t.project, "Feature 1", &lead, TaskState::Working, &chief, None);
-        let sub = task_held(&t.board, &t.project, "Sub", &worker, TaskState::Working, &lead, Some(&f1));
-        let lead_caller = Caller::Member(lead.clone());
-        let not_allowed = |result: Result<NativeSpecView, BoardError>| matches!(result, Err(BoardError::NotAllowed(_)));
-        let spec_input = |slug| NativeSpecCreateInput {
-            slug,
-            title: slug,
-            priority: NativeSpecPriority::Medium,
-            objective: "",
-            body_md: "",
-            milestones: &[],
-            criteria: &[],
-        };
-
-        // (a) Linking its own feature onto the Chief's unlinked spec does not make it the Lead's.
-        t.spec("chief-spec");
-        assert!(not_allowed(t.board.native_spec_link_task(&lead_caller, &t.project, "chief-spec", f1.id)));
-        let chief_spec = t.board.native_spec_get(&t.chief, &t.project, "chief-spec").unwrap();
-        assert!(chief_spec.linked_tasks.is_empty());
-        let pause = |slug| t.board.native_spec_set_status(&lead_caller, &t.project, slug, NativeSpecStatus::Paused);
-        assert!(not_allowed(pause("chief-spec")));
-
-        // (c) Its own spec is linked to its one feature at creation and is its to manage.
-        let created = t.board.native_spec_create(&lead_caller, &t.project, &spec_input("lead-spec")).unwrap();
-        assert_eq!(created.linked_tasks.len(), 1);
-        assert_eq!(created.linked_tasks[0].id, task_label(f1.id));
-        let linked = t.board.native_spec_link_task(&lead_caller, &t.project, "lead-spec", sub.id).unwrap();
-        assert_eq!(linked.linked_tasks.len(), 2);
-        t.board.native_spec_unlink_task(&lead_caller, &t.project, "lead-spec", sub.id).unwrap();
-        pause("lead-spec").unwrap();
-
-        // (b) Once the Chief removes every link, the Lead cannot link its way back onto it.
-        t.board.native_spec_unlink_task(&t.chief, &t.project, "lead-spec", f1.id).unwrap();
-        assert!(not_allowed(t.board.native_spec_link_task(&lead_caller, &t.project, "lead-spec", f1.id)));
-        assert!(not_allowed(t.board.native_spec_link_task(&lead_caller, &t.project, "lead-spec", sub.id)));
-        assert!(t.board.native_spec_get(&t.chief, &t.project, "lead-spec").unwrap().linked_tasks.is_empty());
-
-        // (d) Holding two features, a Lead creates no spec at all; the Chief still links any task.
-        task_held(&t.board, &t.project, "Feature 0", &lead, TaskState::Reopened, &chief, None);
-        assert!(not_allowed(t.board.native_spec_create(&lead_caller, &t.project, &spec_input("two-features"))));
-        assert!(t.board.ledger().spec_get_by_slug(t.project.id, "two-features").unwrap().is_none());
-        t.link("chief-spec", &f1);
+        assert_eq!(board.native_specs_list(&Caller::Person, &project, None).unwrap().len(), 1);
+        assert_eq!(board.native_spec_get(&Caller::Person, &project, "chief-spec").unwrap().slug, "chief-spec");
+        assert_eq!(board.native_spec_export(&Caller::Person, &project, None).unwrap().spec_count, 1);
     }
 
     #[test]

@@ -242,13 +242,6 @@ impl BoardRuntime {
         };
         let limit = if viewer.for_the_person() { self.board.member_limit(member, rate_task)? } else { None };
         let has_place = self.has_place(member);
-        let starts_on_resume = if member.standing() {
-            self.starts_unasked(member) || unread_count > 0
-        } else if member.role.outlives_tasks() {
-            false
-        } else {
-            has_place
-        };
         let has_start_error = keys.iter().any(|k| self.slots().get(k).is_some_and(|s| s.start_error.is_some()));
         let waiting_first_start = !has_start_error && !ran && held.as_deref() == Some(Hold::NoPane.reason());
         let off = if running || matches!(availability, Availability::Blocked { .. } | Availability::Resting { .. }) {
@@ -257,18 +250,11 @@ impl BoardRuntime {
             Some(cf_proto::Off::Ended)
         } else if member.stopped {
             Some(cf_proto::Off::Stopped)
-        } else if self.is_paused(member.project_id) && starts_on_resume {
+        } else if self.is_paused(member.project_id) && has_place {
             Some(cf_proto::Off::Paused)
         } else if waiting_first_start {
             Some(cf_proto::Off::Starting)
-        } else if !has_place
-            || (member.standing()
-                && member.role == MemberRole::Lead
-                && !has_start_error
-                && !ran
-                && !self.starts_unasked(member)
-                && unread_count == 0)
-        {
+        } else if !has_place {
             Some(cf_proto::Off::Ready)
         } else {
             Some(cf_proto::Off::Ended)
@@ -413,18 +399,8 @@ impl BoardRuntime {
             }
             status
         });
-        // In a paused project no terminal is started by the board: said of each terminal that
-        // would start on Resume (not stopped members, unstarted on-demand leads or
-        // idle workers).
-        let starts_on_resume = if member.standing() {
-            self.starts_unasked(member) || unread > 0
-        } else if member.role.outlives_tasks() {
-            false
-        } else {
-            has_place
-        };
         let waits_for_resume =
-            !running && !held_on_close && !member.stopped && self.is_paused(member.project_id) && starts_on_resume;
+            !running && !held_on_close && !member.stopped && self.is_paused(member.project_id) && has_place;
         let held = if waits_for_resume && !stopping {
             // The project and availability already say paused. Keep the guidance on an unresolved stop.
             None
@@ -573,21 +549,6 @@ impl BoardRuntime {
             for task in &mut tasks {
                 task.slot_wait = task.slot_wait.take().and_then(scope_slot_wait);
             }
-            for member in &mut members {
-                if let Availability::Blocked { actions, retrying: false, .. } = &mut member.availability {
-                    if member.role.takes_tasks()
-                        && tasks.iter().any(|t| {
-                            t.caller_owns
-                                && t.assignee.as_deref() == Some(&member.name)
-                                && t.refusal
-                                    .as_ref()
-                                    .is_some_and(|r| matches!(r.coverage, cf_proto::Coverage::Held { .. }))
-                        })
-                    {
-                        actions.push(BlockAction::Reassign);
-                    }
-                }
-            }
         }
         let pending_approvals = if matches!(caller, Caller::Person) {
             let pending = ledger.pending_approvals(project.id)?;
@@ -614,10 +575,7 @@ impl BoardRuntime {
     }
 }
 
-/// Whether `caller` may see non-blocking `TaskView::checks` IDs on explicit reads
-/// (`BoardCall::Show` and `BoardCall::TaskShow`): strictly `Caller::Person` and authorized
-/// standing coordinators (`Chief`, `Lead`). Counsel, taking workers, and blind callers never see
-/// `checks`.
+/// Only the person and the Chief see check references on explicit reads.
 pub(super) fn may_see_checks(caller: &Caller) -> bool {
     match caller {
         Caller::Person => true,
@@ -718,7 +676,7 @@ fn scope_member(member: MemberView) -> MemberView {
         limit: _,
     } = member;
     if let Availability::Blocked { actions, .. } = &mut availability {
-        actions.retain(|a| *a == BlockAction::Reassign);
+        actions.clear();
     }
     MemberView {
         name,
@@ -786,10 +744,7 @@ fn scope_task(task: cf_proto::TaskView) -> cf_proto::TaskView {
         assignee,
         result,
         changed_at_ms,
-        checked,
         routed,
-        assignee_role,
-        parent_feature_id,
         needs,
         continue_from,
         slot_wait,
@@ -811,10 +766,7 @@ fn scope_task(task: cf_proto::TaskView) -> cf_proto::TaskView {
         assignee,
         result,
         changed_at_ms,
-        checked,
         routed,
-        assignee_role,
-        parent_feature_id,
         needs,
         continue_from,
         slot_wait: slot_wait.and_then(scope_slot_wait),
@@ -840,6 +792,27 @@ fn scope_board(board: BoardView) -> BoardView {
         change,
         pending_approvals,
     }
+}
+
+/// Layouts before 48 could tell the Chief to reassign held work. Keep the
+/// original note in the ledger and show current guidance on member reads.
+pub(super) fn scope_held_note(body: &mut String) {
+    let Some((task, _)) = body.split_once(" is on hold with @") else { return };
+    let Some((status, advice)) = body.split_once(" A note does not retry it. Reassign ") else { return };
+    if advice.strip_prefix(task).is_some_and(|rest| rest.starts_with(" by role and tier, keeping its progress,")) {
+        *body = format!(
+            "{status} A note does not retry it. You can cancel {task}, or tell the user if it is needed sooner."
+        );
+    }
+}
+
+fn scope_messages(mut messages: Vec<cf_proto::MessageView>) -> Vec<cf_proto::MessageView> {
+    for msg in &mut messages {
+        if msg.from == cf_proto::board::BOARD && msg.kind == cf_proto::MessageKind::Note && msg.task_id.is_some() {
+            scope_held_note(&mut msg.body);
+        }
+    }
+    messages
 }
 
 fn scope_reply_non_diagnostic(reply: BoardReply) -> BoardReply {
@@ -876,9 +849,7 @@ fn scope_reply_non_diagnostic(reply: BoardReply) -> BoardReply {
         BoardReply::MemberStopped { member, all_ended } => {
             BoardReply::MemberStopped { member: scope_member(member), all_ended }
         }
-        BoardReply::MemberRemoved { name, handed_over_to, handed_over_tasks, handed_over_messages } => {
-            BoardReply::MemberRemoved { name, handed_over_to, handed_over_tasks, handed_over_messages }
-        }
+        BoardReply::MemberRemoved { name } => BoardReply::MemberRemoved { name },
         BoardReply::MemberStarted { member, failed } => {
             BoardReply::MemberStarted { member: scope_member(member), failed }
         }
@@ -888,17 +859,16 @@ fn scope_reply_non_diagnostic(reply: BoardReply) -> BoardReply {
         BoardReply::ForYou { messages } => BoardReply::ForYou { messages },
         BoardReply::Heard => BoardReply::Heard,
         BoardReply::TeamNews { news, revision } => BoardReply::TeamNews { news, revision },
-        BoardReply::LogPage { messages, has_more } => BoardReply::LogPage { messages, has_more },
+        BoardReply::LogPage { messages, has_more } => {
+            BoardReply::LogPage { messages: scope_messages(messages), has_more }
+        }
         BoardReply::Inbox { messages, brief, standing, more, again } => {
-            BoardReply::Inbox { messages, brief, standing, more, again }
+            BoardReply::Inbox { messages: scope_messages(messages), brief, standing, more, again }
         }
         BoardReply::Accept { task } => BoardReply::Accept { task: scope_task(task) },
-        BoardReply::TaskCancelled { task, cascaded, already_cancelled } => {
-            BoardReply::TaskCancelled { task: scope_task(task), cascaded, already_cancelled }
-        }
+        BoardReply::TaskCancelled { task } => BoardReply::TaskCancelled { task: scope_task(task) },
         BoardReply::RoleBrief { brief, revision } => BoardReply::RoleBrief { brief, revision },
         BoardReply::TasksDeleted { deleted, kept } => BoardReply::TasksDeleted { deleted, kept },
-        BoardReply::TeamNotified { notified } => BoardReply::TeamNotified { notified },
         BoardReply::SpecsSettings { settings } => BoardReply::SpecsSettings { settings },
         BoardReply::ProjectSpecs { project, effective } => BoardReply::ProjectSpecs { project, effective },
         BoardReply::SpecsTree { tree } => BoardReply::SpecsTree { tree },
@@ -1362,7 +1332,7 @@ mod tests {
     /// without the screen it named.
     #[tokio::test]
     async fn a_closed_pane_is_no_screen_and_leaves_the_rest_as_it_was() {
-        for role in [MemberRole::Worker, MemberRole::Lead, MemberRole::Chief] {
+        for role in [MemberRole::Worker, MemberRole::Counsel, MemberRole::Chief] {
             for queued in [false, true] {
                 for (live, linked) in [(false, false), (true, false), (true, true)] {
                     let team = Team::new();
@@ -1560,6 +1530,10 @@ mod tests {
         let held = team.view(&w1, Viewer::Person);
         assert!(matches!(held.availability, Availability::Blocked { ref actions, .. }
             if actions.contains(&BlockAction::TryAgain) && actions.contains(&BlockAction::Reassign)));
+        let replayed = scope_member(held.clone());
+        for scoped in [team.view(&w1, Viewer::Member), replayed] {
+            assert!(matches!(scoped.availability,Availability::Blocked { ref actions, .. } if actions.is_empty()));
+        }
         assert_eq!(held.off, None);
         assert_eq!(held.limit.unwrap().kind, LimitKind::Credit);
         let rate = team.view(&w2, Viewer::Person);
@@ -1583,8 +1557,7 @@ mod tests {
 
     /// Protocol 22 readiness & rest semantics (`SW-02`, `SW-04`):
     /// - `waiting_first_start` reports `Off::Starting` (NEVER `Off::Ready`);
-    /// - unstarted on-demand Leads (with `unread == 0`), idle taking members (`!has_place`),
-    ///   and other idle members stay `Off::Ready`;
+    /// - idle members without a task stay `Off::Ready`;
     /// - `at_rest` mirrors `slot_rest_blocker` across `telling`, `command_running`, `early_read`,
     ///   and `stop_guard`;
     /// - `pending_switch` populates `{ to, skip_history, waiting_on }` alongside `switching_to`.
@@ -1593,22 +1566,20 @@ mod tests {
         let team = Team::new();
         let ledger = team.rt.board.ledger();
         let chief = team.member("chief", MemberRole::Chief);
-        let lead = team.member("lead1", MemberRole::Lead);
+        let counsel = team.member("counsel1", MemberRole::Counsel);
         let worker = team.member("w1", MemberRole::Worker);
 
-        // Unstarted on-demand Lead (`unread == 0`), idle worker (`!has_place`), and other idle members are `Off::Ready`.
-        assert_eq!(team.view(&lead, Viewer::Person).off, Some(cf_proto::Off::Ready));
         assert_eq!(team.view(&worker, Viewer::Person).off, Some(cf_proto::Off::Ready));
 
-        // Queuing work/messages before first start puts Chief and on-demand Lead into `Off::Starting`, NEVER `Off::Ready`.
+        // Both standing roles show Starting once queued.
         let chief_key = PaneKey::own(chief.id);
-        let lead_key = PaneKey::own(lead.id);
+        let counsel_key = PaneKey::own(counsel.id);
         team.queue(chief_key);
-        team.queue(lead_key);
+        team.queue(counsel_key);
         let chief_view = team.view(&chief, Viewer::Person);
-        let lead_view = team.view(&lead, Viewer::Person);
+        let counsel_view = team.view(&counsel, Viewer::Person);
         assert_eq!(chief_view.off, Some(cf_proto::Off::Starting), "{chief_view:?}");
-        assert_eq!(lead_view.off, Some(cf_proto::Off::Starting), "{lead_view:?}");
+        assert_eq!(counsel_view.off, Some(cf_proto::Off::Starting), "{counsel_view:?}");
         // Idle worker that gets a task with an unread message before spawn is also `Off::Starting`.
         let task_key = team.task(&worker);
         team.queue(task_key);
@@ -1701,7 +1672,7 @@ mod tests {
         // A `StopGuard` also blocks rest and populates `waiting_on` for a pending switch.
         ledger
             .switch_set(
-                lead.id,
+                counsel.id,
                 &cf_ledger::Switch {
                     harness: "mock".to_owned(),
                     model: None,
@@ -1713,13 +1684,13 @@ mod tests {
             )
             .unwrap();
         team.rt.slots().insert(
-            lead_key,
+            counsel_key,
             TerminalSlot {
                 stop_guard: Some(StopGuard { pane_id: "old".to_owned(), run_gen: 1, state: StopState::Ending }),
                 ..Default::default()
             },
         );
-        let guarded = team.view(&lead, Viewer::Person);
+        let guarded = team.view(&counsel, Viewer::Person);
         assert!(!guarded.at_rest);
         assert_eq!(guarded.pending_switch.as_ref().map(|s| s.skip_history), Some(false));
         assert!(guarded.pending_switch.as_ref().and_then(|s| s.waiting_on.as_deref()).is_some());

@@ -16,7 +16,7 @@ export type MemberView = { name: string, role: MemberRole,
  */
 storedRole?: MemberRole, 
 /**
- * A member that takes tasks: its work tier. A Chief and a lead have none.
+ * Work tier for a member that takes tasks. Chief and Counsel have none.
  */
 tier: Tier | null, harness: string, model: string | null, 
 /**
@@ -62,7 +62,7 @@ stopped: boolean,
  */
 startedOn: string | null, 
 /**
- * A Chief or a lead changed within its harness while its terminal runs: that terminal is
+ * A Chief or Counsel changed within its harness while its terminal runs: that terminal is
  * started again on its own conversation, on what the member runs on now, as soon as it
  * is between turns with nothing being told to it and the person away from it. False
  * where it goes on as it was started until it is stopped (its conversation is not kept,
@@ -91,10 +91,9 @@ pendingSwitch?: PendingSwitchView,
  */
 note: string | null, 
 /**
- * Its terminals, oldest task first: the Chief's or a lead's one, which is its own; one for
- * each open task of a member that takes tasks, each on that task's own conversation. Only
- * those that have a pane, running or ended with its last screen kept. `pane_id`, `running`,
- * `status` and `held` above are the first's (its oldest task's).
+ * A standing member's own terminal or one per open task, oldest first. Includes running
+ * panes and panes with a retained last screen. The first terminal supplies the member's
+ * `pane_id`, `running`, `status` and `held` fields.
  */
 terminals: Array<TerminalView>, 
 /**

@@ -136,14 +136,18 @@ async fn log_page_by_id_enforces_flag_conflicts_role_permissions_and_counsel_iso
     let rt = make_runtime(tmp.path(), Arc::new(ManualClock::at(NOW)));
     let p = project_of(&rt, tmp.path(), "p");
     let chief = member_on(&rt, &p, "chief", MemberRole::Chief, "mock", None);
-    let lead = member_on(&rt, &p, "lead1", MemberRole::Lead, "mock", None);
+    let reviewer = member_on(&rt, &p, "reviewer1", MemberRole::Reviewer, "mock", None);
     let worker = member_on(&rt, &p, "w1", MemberRole::Worker, "mock", None);
     let counsel1 = member_on(&rt, &p, "counsel1", MemberRole::Counsel, "mock", None);
     let counsel2 = member_on(&rt, &p, "counsel2", MemberRole::Counsel, "mock", None);
     let ledger = rt.board.ledger();
-    for (m, grant) in
-        [(&chief, "rg-chief"), (&lead, "rg-lead"), (&worker, "rg-w1"), (&counsel1, "rg-c1"), (&counsel2, "rg-c2")]
-    {
+    for (m, grant) in [
+        (&chief, "rg-chief"),
+        (&reviewer, "rg-reviewer"),
+        (&worker, "rg-w1"),
+        (&counsel1, "rg-c1"),
+        (&counsel2, "rg-c2"),
+    ] {
         ledger.run_grant_issue(grant, m.id, None, 1, NOW).unwrap();
     }
 
@@ -165,8 +169,8 @@ async fn log_page_by_id_enforces_flag_conflicts_role_permissions_and_counsel_iso
         assert!(matches!(err, BoardError::Refused(ref why) if why.contains("message_id cannot be combined")), "{err}");
     }
 
-    // Worker, Lead, and Chief receive NotAllowed BEFORE parsing/looking up the message (even malformed ID).
-    for grant in ["rg-w1", "rg-lead", "rg-chief"] {
+    // Worker, Reviewer, and Chief receive NotAllowed BEFORE parsing/looking up the message (even malformed ID).
+    for grant in ["rg-w1", "rg-reviewer", "rg-chief"] {
         for raw in [chief_label.as_str(), "not-an-id"] {
             let err = rt
                 .handle(
@@ -257,7 +261,7 @@ async fn history_by_id_allows_counsel_without_of_shows_read_status_and_keeps_iso
     ledger.run_grant_issue("rg-w1", worker.id, None, 1, NOW).unwrap();
     ledger.run_grant_issue("rg-c1", counsel1.id, None, 1, NOW).unwrap();
 
-    let task = rt.board.task_new_given(&Caller::Member(chief.clone()), &p, "Work", "Do work", "w1").unwrap();
+    let task = rt.board.task_new_given(&Caller::Person, &p, "Work", "Do work", "w1").unwrap();
     let note = rt.board.say(&Caller::Member(chief.clone()), &p, "w1", "Full worker instructions").unwrap();
     let note_lbl = cf_proto::board::message_label(note.id);
     let c2_msg = rt.board.say(&Caller::Person, &p, "counsel2", "Counsel2 private").unwrap();
@@ -381,13 +385,13 @@ async fn history_participant_dialogue_filters_counsel_isolation_and_empty_result
     let rt = make_runtime(tmp.path(), Arc::new(ManualClock::at(10_000)));
     let p = project_of(&rt, tmp.path(), "p");
     let chief = member_on(&rt, &p, "chief", MemberRole::Chief, "mock", None);
-    let lead1 = member_on(&rt, &p, "lead1", MemberRole::Lead, "mock", None);
+    let reviewer1 = member_on(&rt, &p, "reviewer1", MemberRole::Reviewer, "mock", None);
     let counsel1 = member_on(&rt, &p, "counsel1", MemberRole::Counsel, "mock", None);
     let counsel2 = member_on(&rt, &p, "counsel2", MemberRole::Counsel, "mock", None);
     let ledger = rt.board.ledger();
     ledger.run_grant_issue("rg-c1", counsel1.id, None, 1, 10_000).unwrap();
 
-    // Earlier conversation (ended at 500): only Lead chatter, a tool call, and a board handover (no user dialogue).
+    // Earlier conversation (ended at 500): only Reviewer chatter, a tool call, and a board handover (no user dialogue).
     ledger
         .earlier_conversation_add(
             chief.id,
@@ -443,10 +447,10 @@ async fn history_participant_dialogue_filters_counsel_isolation_and_empty_result
             &cf_ledger::NewMessage {
                 project_id: p.id,
                 to: Party::Member(chief.id),
-                from: Party::Member(lead1.id),
+                from: Party::Member(reviewer1.id),
                 task_id: None,
                 kind: MessageKind::Note,
-                body: "Lead1 status update",
+                body: "Reviewer1 status update",
                 reply_to: None,
                 subject_member_id: None,
             },
@@ -533,7 +537,7 @@ async fn history_participant_dialogue_filters_counsel_isolation_and_empty_result
     assert!(matches!(err, BoardError::Refused(ref why) if why == "dialogue cannot be combined with tools"), "{err}");
 
     // `participant: user` + `dialogue: true`: keeps user prompt, Chief terminal reply, and user board note;
-    // drops earlier empty section (no empty heading!), Lead chatter, board handover, reasoning, tools, compaction, withheld draft.
+    // drops earlier empty section (no empty heading!), Reviewer chatter, board handover, reasoning, tools, compaction, withheld draft.
     let BoardReply::History { text, items, .. } = rt
         .handle(
             None,
@@ -550,7 +554,7 @@ async fn history_participant_dialogue_filters_counsel_isolation_and_empty_result
     assert!(text.contains("Checklist is ready for launch."), "{text}");
     assert!(text.contains("User board note for chief"), "{text}");
     for noise in [
-        "Lead1 status update",
+        "Reviewer1 status update",
         "Handover notice from board",
         "Private chain of thought",
         "Cargo.toml",
@@ -569,7 +573,7 @@ async fn history_participant_dialogue_filters_counsel_isolation_and_empty_result
         vec![HistoryItemKind::Notice, HistoryItemKind::Prompt, HistoryItemKind::Text, HistoryItemKind::Prompt]
     );
 
-    // `dialogue: true` alone keeps direct non-withheld board messages (Lead1 + User) and terminal Prompt/Text,
+    // `dialogue: true` alone keeps direct non-withheld board messages (Reviewer1 + User) and terminal Prompt/Text,
     // while dropping Tool, Thinking, Compaction, board Handover, and withheld drafts.
     let BoardReply::History { text: dlg_text, items: dlg_items, .. } = rt
         .handle(
@@ -583,7 +587,7 @@ async fn history_participant_dialogue_filters_counsel_isolation_and_empty_result
     else {
         panic!("expected History");
     };
-    assert!(dlg_text.contains("Lead1 status update"), "{dlg_text}");
+    assert!(dlg_text.contains("Reviewer1 status update"), "{dlg_text}");
     assert!(dlg_text.contains("Ship the release checklist."), "{dlg_text}");
     assert!(dlg_text.contains("Checklist is ready for launch."), "{dlg_text}");
     assert!(dlg_text.contains("User board note for chief"), "{dlg_text}");
@@ -601,23 +605,23 @@ async fn history_participant_dialogue_filters_counsel_isolation_and_empty_result
         .iter()
         .all(|i| !matches!(i.kind, HistoryItemKind::Tool | HistoryItemKind::Thinking | HistoryItemKind::Compaction)));
 
-    // `participant: lead1` keeps ONLY Lead1 board messages and drops the now-empty current section.
-    let BoardReply::History { text: lead_text, .. } = rt
+    // `participant: reviewer1` keeps ONLY Reviewer1 board messages and drops the now-empty current section.
+    let BoardReply::History { text: reviewer_text, .. } = rt
         .handle(
             None,
             Some("p"),
             None,
             None,
-            HistReq { of: Some("chief"), participant: Some("lead1"), ..Default::default() }.build(),
+            HistReq { of: Some("chief"), participant: Some("reviewer1"), ..Default::default() }.build(),
         )
         .unwrap()
     else {
         panic!("expected History");
     };
-    assert!(lead_text.contains("Lead1 status update"), "{lead_text}");
-    assert!(!lead_text.contains("Ship the release checklist."), "{lead_text}");
-    assert!(!lead_text.contains("Handover notice from board"), "{lead_text}");
-    assert_eq!(lead_text.lines().filter(|l| l.starts_with("── ")).count(), 1, "{lead_text}");
+    assert!(reviewer_text.contains("Reviewer1 status update"), "{reviewer_text}");
+    assert!(!reviewer_text.contains("Ship the release checklist."), "{reviewer_text}");
+    assert!(!reviewer_text.contains("Handover notice from board"), "{reviewer_text}");
+    assert_eq!(reviewer_text.lines().filter(|l| l.starts_with("── ")).count(), 1, "{reviewer_text}");
 
     // `participant: board` keeps ONLY board messages.
     let BoardReply::History { text: board_text, .. } = rt
@@ -633,7 +637,7 @@ async fn history_participant_dialogue_filters_counsel_isolation_and_empty_result
         panic!("expected History");
     };
     assert!(board_text.contains("Handover notice from board"), "{board_text}");
-    assert!(!board_text.contains("Lead1 status update"), "{board_text}");
+    assert!(!board_text.contains("Reviewer1 status update"), "{board_text}");
     assert!(!board_text.contains("Ship the release checklist."), "{board_text}");
 
     // `participant: chief` (the inspected seat itself) keeps Chief's terminal Text replies AND board messages,
@@ -651,7 +655,7 @@ async fn history_participant_dialogue_filters_counsel_isolation_and_empty_result
         panic!("expected History");
     };
     assert!(self_text.contains("Checklist is ready for launch."), "{self_text}");
-    assert!(self_text.contains("Lead1 status update"), "{self_text}");
+    assert!(self_text.contains("Reviewer1 status update"), "{self_text}");
     assert!(!self_text.contains("Ship the release checklist."), "{self_text}");
 
     // Strict Counsel isolation BEFORE search/filter/pagination: Counsel1 filtering by active OR former sibling Counsel is refused immediately.
@@ -684,21 +688,21 @@ async fn history_participant_dialogue_filters_counsel_isolation_and_empty_result
         "{err_former:?}"
     );
 
-    // Removing a non-Counsel member (`lead1`) still allows filtering by that former member's handle.
-    ledger.member_leave(lead1.id, 10_002).unwrap();
-    let BoardReply::History { text: former_lead_text, .. } = rt
+    // Removing a non-Counsel member (`reviewer1`) still allows filtering by that former member's handle.
+    ledger.member_leave(reviewer1.id, 10_002).unwrap();
+    let BoardReply::History { text: former_reviewer_text, .. } = rt
         .handle(
             None,
             Some("p"),
             None,
             None,
-            HistReq { of: Some("chief"), participant: Some("lead1"), ..Default::default() }.build(),
+            HistReq { of: Some("chief"), participant: Some("reviewer1"), ..Default::default() }.build(),
         )
         .unwrap()
     else {
         panic!("expected History");
     };
-    assert!(former_lead_text.contains("Lead1 status update"), "{former_lead_text}");
+    assert!(former_reviewer_text.contains("Reviewer1 status update"), "{former_reviewer_text}");
 
     // Unknown participant handle returns NotFound.
     let err_unknown = rt
@@ -787,9 +791,7 @@ async fn show_filters_tasks_by_active_and_waiting() {
         ("working", TaskState::Working),
         ("waiting", TaskState::Waiting),
         ("done", TaskState::Done),
-        ("reopened", TaskState::Reopened),
         ("finished", TaskState::Finished),
-        ("checked", TaskState::Checked),
         ("cancelled", TaskState::Cancelled),
     ];
     for (title, state) in all_states {
@@ -806,11 +808,8 @@ async fn show_filters_tasks_by_active_and_waiting() {
         board.tasks.into_iter().map(|t| t.title).collect()
     };
 
-    assert_eq!(titles(None).len(), 10);
-    assert_eq!(
-        titles(Some(BoardTaskFilter::Active)),
-        vec!["backlog", "lined", "queued", "working", "waiting", "done", "reopened"]
-    );
+    assert_eq!(titles(None).len(), 8);
+    assert_eq!(titles(Some(BoardTaskFilter::Active)), vec!["backlog", "lined", "queued", "working", "waiting", "done"]);
     assert_eq!(titles(Some(BoardTaskFilter::Waiting)), vec!["backlog", "lined", "queued", "waiting", "done"]);
 }
 
@@ -926,18 +925,22 @@ async fn counsel_copy_is_person_only_sets_queued_while_working_and_preserves_cou
     let rt = make_runtime(tmp.path(), Arc::new(ManualClock::at(NOW)));
     let p = project_of(&rt, tmp.path(), "p");
     let chief = member_on(&rt, &p, "chief", MemberRole::Chief, "mock", None);
-    let lead = member_on(&rt, &p, "lead1", MemberRole::Lead, "mock", None);
+    let reviewer = member_on(&rt, &p, "reviewer1", MemberRole::Reviewer, "mock", None);
     let worker = member_on(&rt, &p, "w1", MemberRole::Worker, "mock", None);
     let counsel1 = member_on(&rt, &p, "counsel1", MemberRole::Counsel, "mock", None);
     let counsel2 = member_on(&rt, &p, "counsel2", MemberRole::Counsel, "mock", None);
     let ledger = rt.board.ledger();
-    for (m, grant) in
-        [(&chief, "rg-chief"), (&lead, "rg-lead"), (&worker, "rg-w1"), (&counsel1, "rg-c1"), (&counsel2, "rg-c2")]
-    {
+    for (m, grant) in [
+        (&chief, "rg-chief"),
+        (&reviewer, "rg-reviewer"),
+        (&worker, "rg-w1"),
+        (&counsel1, "rg-c1"),
+        (&counsel2, "rg-c2"),
+    ] {
         ledger.run_grant_issue(grant, m.id, None, 1, NOW).unwrap();
     }
 
-    // ALL Caller::Member(_) roles (Counsel, Chief, Lead, Worker) are refused with NotAllowed —
+    // ALL Caller::Member(_) roles (Counsel, Chief, Reviewer, Worker) are refused with NotAllowed —
     // both with and without a live pane installed.
     let now_up = rt.uptime_ms().as_u64();
     rt.slots().insert(
@@ -947,7 +950,7 @@ async fn counsel_copy_is_person_only_sets_queued_while_working_and_preserves_cou
             ..Default::default()
         },
     );
-    for grant in ["rg-c1", "rg-chief", "rg-lead", "rg-w1"] {
+    for grant in ["rg-c1", "rg-chief", "rg-reviewer", "rg-w1"] {
         let err = rt
             .handle(
                 Some(grant),
@@ -1066,28 +1069,30 @@ async fn non_counsel_self_history_hides_unread_incoming_notes_until_read() {
     let rt = make_runtime(tmp.path(), Arc::new(ManualClock::at(NOW)));
     let p = project_of(&rt, tmp.path(), "p");
     let chief = member_on(&rt, &p, "chief", MemberRole::Chief, "mock", None);
-    let lead1 = member_on(&rt, &p, "lead1", MemberRole::Lead, "mock", None);
     let w1 = member_on(&rt, &p, "w1", MemberRole::Worker, "mock", None);
     let counsel1 = member_on(&rt, &p, "counsel1", MemberRole::Counsel, "mock", None);
     let ledger = rt.board.ledger();
     ledger.run_grant_issue("rg-chief", chief.id, None, 1, NOW).unwrap();
     ledger.run_grant_issue("rg-c1", counsel1.id, None, 1, NOW).unwrap();
 
-    // Lead creates a task for w1; w1 reads the task brief and m-A, while m-B remains unread.
-    let task = rt.board.task_new_given(&Caller::Member(lead1.clone()), &p, "Feature", "Build it", "w1").unwrap();
+    // The person creates a task for w1; w1 reads the task brief and m-A, while m-B remains unread.
+    let task = rt.board.task_new_given(&Caller::Person, &p, "Work", "Build it", "w1").unwrap();
     ledger.run_grant_issue("rg-w1", w1.id, Some(task.id), 1, NOW).unwrap();
     rt.board.inbox(&Caller::Member(w1.clone()), &p).unwrap();
 
-    let m_a = rt.board.say(&Caller::Member(lead1.clone()), &p, "w1", "Note A read body").unwrap();
+    let m_a = rt.board.say_about(&Caller::Member(chief.clone()), &p, "w1", "Note A read body", Some(task.id)).unwrap();
     ledger.mark_read(&[m_a.id], NOW + 10).unwrap();
-    let m_b = rt.board.say(&Caller::Member(lead1.clone()), &p, "w1", "Note B SECRET_UNREAD_BODY").unwrap();
+    let m_b = rt
+        .board
+        .say_about(&Caller::Member(chief.clone()), &p, "w1", "Note B SECRET_UNREAD_BODY", Some(task.id))
+        .unwrap();
     // Also seed a pending Counsel draft to Chief to confirm Chief self-history hides withheld drafts.
     let _pending_draft =
         rt.board.say(&Caller::Member(counsel1.clone()), &p, "chief", "Withheld draft for chief").unwrap();
 
-    // Worker self-history across unfiltered, `find`, and `participant=lead1 + dialogue`:
+    // Worker self-history across unfiltered, `find`, and `participant=chief + dialogue`:
     // `m_a` is visible, `m_b` is completely absent from BOTH `text` and `items`.
-    for req in [HistReq::default(), HistReq { participant: Some("lead1"), dialogue: true, ..Default::default() }] {
+    for req in [HistReq::default(), HistReq { participant: Some("chief"), dialogue: true, ..Default::default() }] {
         let BoardReply::History { text, items, .. } =
             rt.handle(Some("rg-w1"), Some("p"), None, None, req.build()).unwrap()
         else {
@@ -1136,7 +1141,7 @@ async fn non_counsel_self_history_hides_unread_incoming_notes_until_read() {
                 Some("p"),
                 None,
                 None,
-                HistReq { of: Some("w1"), participant: Some("lead1"), dialogue: true, ..Default::default() }.build(),
+                HistReq { of: Some("w1"), participant: Some("chief"), dialogue: true, ..Default::default() }.build(),
             )
             .unwrap()
         else {
@@ -1154,7 +1159,7 @@ async fn non_counsel_self_history_hides_unread_incoming_notes_until_read() {
             Some("p"),
             None,
             None,
-            HistReq { participant: Some("lead1"), dialogue: true, ..Default::default() }.build(),
+            HistReq { participant: Some("chief"), dialogue: true, ..Default::default() }.build(),
         )
         .unwrap()
     else {
@@ -1174,7 +1179,7 @@ async fn history_find_matches_board_messages_past_600_chars_in_text_items_and_cu
     let rt = make_runtime(tmp.path(), Arc::new(ManualClock::at(10_000)));
     let p = project_of(&rt, tmp.path(), "p");
     let chief = member_on(&rt, &p, "chief", MemberRole::Chief, "mock", None);
-    let lead1 = member_on(&rt, &p, "lead1", MemberRole::Lead, "mock", None);
+    let reviewer1 = member_on(&rt, &p, "reviewer1", MemberRole::Reviewer, "mock", None);
     let ledger = rt.board.ledger();
     ledger.conversation_set(chief.id, None, "mock", "sess-1", 100).unwrap();
 
@@ -1190,7 +1195,7 @@ async fn history_find_matches_board_messages_past_600_chars_in_text_items_and_cu
             &cf_ledger::NewMessage {
                 project_id: p.id,
                 to: Party::Member(chief.id),
-                from: Party::Member(lead1.id),
+                from: Party::Member(reviewer1.id),
                 task_id: None,
                 kind: MessageKind::Note,
                 body: &body_1,
@@ -1205,7 +1210,7 @@ async fn history_find_matches_board_messages_past_600_chars_in_text_items_and_cu
             &cf_ledger::NewMessage {
                 project_id: p.id,
                 to: Party::Member(chief.id),
-                from: Party::Member(lead1.id),
+                from: Party::Member(reviewer1.id),
                 task_id: None,
                 kind: MessageKind::Note,
                 body: &body_2,
@@ -1232,7 +1237,7 @@ async fn history_find_matches_board_messages_past_600_chars_in_text_items_and_cu
         panic!("expected History");
     };
     let m1_lbl = cf_proto::board::message_label(m1.id);
-    assert!(text.contains(&format!("On the board, {m1_lbl} from @lead1: … ")), "{text}");
+    assert!(text.contains(&format!("On the board, {m1_lbl} from @reviewer1: … ")), "{text}");
     assert!(text.contains("DEEP_TOKEN_PAST_600_FIRST"), "{text}");
     assert!(text.len() < body_1.len(), "excerpt should remain bounded, not dump unbounded body: len={}", text.len());
     assert!(
@@ -1250,7 +1255,7 @@ async fn history_find_matches_board_messages_past_600_chars_in_text_items_and_cu
             None,
             HistReq {
                 of: Some("chief"),
-                participant: Some("lead1"),
+                participant: Some("reviewer1"),
                 dialogue: true,
                 find: Some("deep_token_past_600_"),
                 limit: Some(1),
@@ -1293,7 +1298,7 @@ async fn history_find_matches_board_messages_past_600_chars_in_text_items_and_cu
             None,
             HistReq {
                 of: Some("chief"),
-                participant: Some("lead1"),
+                participant: Some("reviewer1"),
                 dialogue: true,
                 find: Some("NOT_IN_ANY_LONG_MESSAGE"),
                 ..Default::default()
@@ -1412,7 +1417,7 @@ async fn history_find_handles_greek_final_sigma_past_600_and_never_matches_synth
     let rt = make_runtime(tmp.path(), Arc::new(ManualClock::at(10_000)));
     let p = project_of(&rt, tmp.path(), "p");
     let chief = member_on(&rt, &p, "chief", MemberRole::Chief, "mock", None);
-    let lead1 = member_on(&rt, &p, "lead1", MemberRole::Lead, "mock", None);
+    let reviewer1 = member_on(&rt, &p, "reviewer1", MemberRole::Reviewer, "mock", None);
     let ledger = rt.board.ledger();
     ledger.conversation_set(chief.id, None, "mock", "sess-1", 100).unwrap();
 
@@ -1424,7 +1429,7 @@ async fn history_find_handles_greek_final_sigma_past_600_and_never_matches_synth
             &cf_ledger::NewMessage {
                 project_id: p.id,
                 to: Party::Member(chief.id),
-                from: Party::Member(lead1.id),
+                from: Party::Member(reviewer1.id),
                 task_id: None,
                 kind: MessageKind::Note,
                 body: &body,
@@ -1452,7 +1457,7 @@ async fn history_find_handles_greek_final_sigma_past_600_and_never_matches_synth
         else {
             panic!("expected History");
         };
-        assert!(text.contains(&format!("On the board, {msg_lbl} from @lead1: … ")), "{query}: {text}");
+        assert!(text.contains(&format!("On the board, {msg_lbl} from @reviewer1: … ")), "{query}: {text}");
         assert!(text.contains("ΚΟΣΜΟΣ"), "excerpt must include ΚΟΣΜΟΣ for {query}: {text}");
         assert!(items.iter().any(|i| i.id == msg_lbl && i.text.contains("ΚΟΣΜΟΣ")), "{query}: {items:?}");
     }
@@ -1482,7 +1487,7 @@ async fn history_find_handles_greek_final_sigma_past_600_and_never_matches_synth
             None,
             HistReq {
                 of: Some("chief"),
-                participant: Some("lead1"),
+                participant: Some("reviewer1"),
                 dialogue: true,
                 find: Some("…"),
                 ..Default::default()

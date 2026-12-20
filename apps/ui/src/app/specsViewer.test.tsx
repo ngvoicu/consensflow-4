@@ -298,8 +298,8 @@ describe("Model-derived member auto-rename", () => {
             reply: {
               reply: "harnesses",
               harnesses: [
-                { id: "codex", displayName: "Codex", installed: true, canGenerateImages: true, supportsMcp: true, version: "1.0" },
-                { id: "claude", displayName: "Claude Code", installed: true, canGenerateImages: false, supportsMcp: true, version: "2.1" },
+                { id: "codex", displayName: "Codex", installed: true, supportsMcp: true, version: "1.0" },
+                { id: "claude", displayName: "Claude Code", installed: true, supportsMcp: true, version: "2.1" },
               ],
             },
           };

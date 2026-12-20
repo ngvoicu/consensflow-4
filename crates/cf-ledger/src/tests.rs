@@ -1,8 +1,5 @@
 use super::*;
-use crate::schema::{KEPT_FROM, UPGRADES};
 use rusqlite::Connection;
-
-mod independent;
 
 fn member<'a>(project_id: i64, name: &'a str, role: MemberRole, pass: &'a str) -> NewMember<'a> {
     NewMember {
@@ -73,26 +70,13 @@ fn a_member_holds_as_many_open_tasks_as_it_is_given_oldest_first() {
 }
 
 #[test]
-fn a_features_tasks_are_read_oldest_first_and_its_members_unread_on_a_task_are_read_at_once() {
+fn members_unread_messages_on_a_task_are_read_at_once() {
     let ledger = Ledger::in_memory().unwrap();
     let project = ledger.project_add("demo", "Demo", "/work/demo", 1).unwrap();
-    let other = ledger.project_add("other", "Other", "/work/other", 1).unwrap();
-    let lead = ledger.member_add(&member(project.id, "lead1", MemberRole::Lead, "pass-l"), 1).unwrap();
+    let chief = ledger.member_add(&member(project.id, "chief", MemberRole::Chief, "pass-c"), 1).unwrap();
     let worker = ledger.member_add(&member(project.id, "w1", MemberRole::Worker, "pass-w"), 1).unwrap();
-    let feature = ledger.task_add(project.id, "Feature", "", 2).unwrap();
     let first = ledger.task_add(project.id, "First", "", 2).unwrap();
     let loose = ledger.task_add(project.id, "Loose", "", 2).unwrap();
-    let second = ledger.task_add(project.id, "Second", "", 2).unwrap();
-    let elsewhere = ledger.task_add(other.id, "Elsewhere", "", 2).unwrap();
-    for task in [second.id, first.id, elsewhere.id] {
-        ledger.task_set_parent_feature(task, Some(feature.id)).unwrap();
-    }
-    ledger.task_set_state(second.id, TaskState::Finished, 3).unwrap();
-    // Every state, oldest first, in its own project only.
-    let of_feature: Vec<i64> =
-        ledger.tasks_of_feature(project.id, feature.id).unwrap().iter().map(|task| task.id).collect();
-    assert_eq!(of_feature, [first.id, second.id]);
-    assert!(ledger.tasks_of_feature(project.id, loose.id).unwrap().is_empty());
 
     let to = |to: Party, task_id: Option<i64>| {
         ledger
@@ -113,12 +97,12 @@ fn a_features_tasks_are_read_oldest_first_and_its_members_unread_on_a_task_are_r
             .id
     };
     let to_worker = to(Party::Member(worker.id), Some(first.id));
-    let to_lead = to(Party::Member(lead.id), Some(first.id));
+    let to_chief = to(Party::Member(chief.id), Some(first.id));
     let to_person = to(Party::Person, Some(first.id));
     let other_task = to(Party::Member(worker.id), Some(loose.id));
     ledger.mark_task_messages_read_by_members(first.id, 9).unwrap();
     let read_at = |id: i64| ledger.message(id).unwrap().unwrap().read_at_ms;
-    assert_eq!((read_at(to_worker), read_at(to_lead)), (Some(9), Some(9)));
+    assert_eq!((read_at(to_worker), read_at(to_chief)), (Some(9), Some(9)));
     assert_eq!((read_at(to_person), read_at(other_task)), (None, None), "the person's, and another task's, wait");
 }
 
@@ -302,7 +286,6 @@ fn the_store_itself_takes_a_second_open_task_of_a_worker_beside_the_first() {
     ledger.task_set_assignee(first.id, Some(worker.id), 3).unwrap();
     ledger.task_set_state(first.id, TaskState::Queued, 3).unwrap();
 
-    // A store of layout 27 said one at a time; this one holds both, each in hand.
     ledger.task_set_assignee(second.id, Some(worker.id), 4).unwrap();
     ledger.task_set_state(second.id, TaskState::Queued, 4).unwrap();
     let open: Vec<i64> = ledger.open_tasks_of(worker.id).unwrap().iter().map(|task| task.id).collect();
@@ -404,155 +387,128 @@ fn a_row_written_after_its_terminal_was_marked_ended_by_a_host_is_marked_too() {
 }
 
 #[test]
-fn a_store_of_an_earlier_layout_is_not_opened_and_says_what_to_do() {
+fn fresh_database_uses_the_current_schema_and_reopens_without_rewriting_rows() {
     let tmp = tempfile::tempdir().unwrap();
     let path = tmp.path().join("board.sqlite3");
-    drop(Ledger::open(&path).unwrap());
-    Connection::open(&path).unwrap().pragma_update(None, "user_version", 17).unwrap();
-    let refused = Ledger::open(&path).err().expect("an earlier layout was opened");
-    assert!(matches!(refused, LedgerError::Older { found: 17, known: SCHEMA_VERSION }));
-    assert!(refused.to_string().contains("move it away and a new one is made"), "{refused}");
-}
-
-/// A store made new at a kept layout, with a project, a member and two tasks waiting in
-/// line for it (the later-written one first in line), as that layout wrote them.
-fn a_store_of_layout(path: &std::path::Path, version: i64) {
-    a_store_of_layout_file(path, version, &version.to_string());
-}
-
-/// As [`a_store_of_layout`], from the kept layout file `layouts/<file>.sql`.
-fn a_store_of_layout_file(path: &std::path::Path, version: i64, file: &str) {
-    let layout = std::fs::read_to_string(format!("{}/layouts/{file}.sql", env!("CARGO_MANIFEST_DIR"))).unwrap();
-    let conn = Connection::open(path).unwrap();
-    conn.execute_batch(&format!("BEGIN; {layout} PRAGMA user_version = {version}; COMMIT;")).unwrap();
-    conn.execute_batch(
-        "INSERT INTO projects (id, slug, name, dir, created_at_ms) VALUES (1, 'kept', 'Kept', '/work/kept', 1);
-         INSERT INTO members (id, project_id, name, role, harness, args, pass, created_at_ms) VALUES (1, 1, 'w1', 'worker', 'pi', '[]', 'p-1', 1);
-         INSERT INTO tasks (id, project_id, title, brief, state, assignee, created_at_ms, updated_at_ms) VALUES
-           (1, 1, 'In hand', '', 'working', 1, 1, 1),
-           (2, 1, 'Written first', '', 'lined', 1, 2, 2),
-           (3, 1, 'Written second', '', 'lined', 1, 3, 3);
-         INSERT INTO messages (project_id, to_member, task_id, kind, body, created_at_ms) VALUES (1, 1, 1, 'task', 'T-1: In hand', 1);",
-    )
-    .unwrap();
-}
-
-type QuotaHolds = std::collections::BTreeSet<(i64, i64, String)>;
-
-fn raw_quota_holds(conn: &Connection) -> QuotaHolds {
-    conn.prepare("SELECT member_id, until_ms, reason FROM member_cooldowns")
-        .unwrap()
-        .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
-        .unwrap()
-        .collect::<Result<_, _>>()
-        .unwrap()
-}
-
-fn seed_quota_holds(conn: &Connection) -> (QuotaHolds, QuotaHolds, QuotaHolds) {
-    let fixture: std::collections::BTreeMap<String, Vec<String>> =
-        serde_json::from_str(include_str!("../tests/fixtures/quota-holds.json")).unwrap();
-    let mut id = 0_i64;
-    let mut group = |key: &str, count| {
-        assert_eq!(fixture[key].len(), count);
-        let mut rows = QuotaHolds::new();
-        for reason in &fixture[key] {
-            id += 1;
-            // Keep the worker with work in hand and in line stopped on a history row.
-            if id == 1 {
-                conn.execute("UPDATE members SET stopped = 1 WHERE id = ?1", [id]).unwrap();
-            } else {
-                conn.execute(
-                    "INSERT INTO members (id, project_id, name, role, harness, args, pass, created_at_ms)
-                     VALUES (?1, 1, ?2, 'worker', 'pi', '[]', ?3, 1)",
-                    rusqlite::params![id, format!("w{id}"), format!("p-{id}")],
-                )
-                .unwrap();
-            }
-            let until = 4_000_000_000_000_i64 + id;
-            conn.execute(
-                "INSERT INTO member_cooldowns (member_id, until_ms, reason) VALUES (?1, ?2, ?3)",
-                rusqlite::params![id, until, reason],
-            )
-            .unwrap();
-            rows.insert((id, until, reason.clone()));
-        }
-        rows
-    };
-    (group("keep_history", 26), group("keep_active", 62), group("delete_manual", 9))
-}
-
-/// Layout 39 removed the rests of a manual switch; layout 47 those a build before layout 38 wrote
-/// for a refusal, history that held nothing back since. Every other rest stays as it was.
-#[test]
-fn quota_holds_legacy_upgrade_removes_manual_switches_and_refusal_history_across_reopens() {
-    let tmp = tempfile::tempdir().unwrap();
-    let path = tmp.path().join("board.sqlite3");
-    a_store_of_layout(&path, 37);
-    let conn = Connection::open(&path).unwrap();
-    let (history, active, manual) = seed_quota_holds(&conn);
-    let kept = active.clone();
-    let seeded: QuotaHolds = history.union(&active).chain(&manual).cloned().collect();
-    assert_eq!(seeded.iter().map(|row| &row.2).collect::<std::collections::HashSet<_>>().len(), 97);
-    assert_eq!(raw_quota_holds(&conn), seeded);
-    drop(conn);
-
-    let mut differences = Vec::new();
-    for pass in ["upgrade", "first reopen", "second reopen"] {
+    assert_eq!(SCHEMA_VERSION, 48);
+    assert!(inspect_readonly(&path).is_err());
+    assert!(!path.exists());
+    let store = Ledger::open(&path).unwrap();
+    assert_eq!(store.host_open(), 1);
+    let initial = (layout_of(&store.conn()), rows_of(&store.conn()));
+    drop(store);
+    for generation in 2..=3 {
+        let health = inspect_readonly(&path).unwrap();
+        assert_eq!((health.schema_version, health.expected_schema_version), (48, 48));
+        assert!(health.integrity_ok, "{}", health.integrity_detail);
         let store = Ledger::open(&path).unwrap();
-        assert_eq!(
-            store.conn().query_row("PRAGMA user_version", [], |row| row.get::<_, i64>(0)).unwrap(),
-            SCHEMA_VERSION
-        );
-        assert!(store.member(1).unwrap().unwrap().stopped);
-        assert_eq!(store.open_task_of(1).unwrap().unwrap().id, 1);
-        assert_eq!(store.lined_for(1).unwrap().iter().map(|task| task.id).collect::<Vec<_>>(), [2, 3]);
-        assert_eq!(store.unread_for_member(1).unwrap().len(), 1);
-        let rows = raw_quota_holds(&store.conn());
-        if rows != kept {
-            let missing: Vec<_> = kept.difference(&rows).map(|row| row.0).collect();
-            let unexpected: Vec<_> = rows.difference(&kept).map(|row| row.0).collect();
-            differences.push((pass, missing, unexpected));
+        assert_eq!(store.host_open(), generation);
+        let conn = store.conn();
+        assert_eq!(conn.query_row("PRAGMA foreign_keys", [], |row| row.get::<_, i64>(0)).unwrap(), 1);
+        assert!(!conn.prepare("PRAGMA foreign_key_check").unwrap().exists([]).unwrap());
+        assert_eq!((layout_of(&conn), rows_of(&conn)), initial);
+    }
+}
+
+#[test]
+fn incompatible_database_versions_are_rejected_without_changing_the_file_or_its_wal() {
+    let tmp = tempfile::tempdir().unwrap();
+    for version in [0, 21, 47, 49, 99] {
+        for wal in [false, true] {
+            let path = tmp.path().join(format!("board-{version}-{wal}.sqlite3"));
+            let conn = Connection::open(&path).unwrap();
+            if wal {
+                conn.pragma_update(None, "journal_mode", "WAL").unwrap();
+                // Simulate a host that exited with committed data still in the WAL.
+                conn.set_db_config(rusqlite::config::DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, true).unwrap();
+            }
+            conn.execute_batch("CREATE TABLE notes(body TEXT); INSERT INTO notes VALUES('keep me');").unwrap();
+            conn.pragma_update(None, "user_version", version).unwrap();
+            drop(conn);
+
+            let wal_path = path.with_extension("sqlite3-wal");
+            let contents = || (std::fs::read(&path).unwrap(), std::fs::read(&wal_path).ok());
+            let before = contents();
+            assert_eq!(before.1.is_some(), wal);
+            assert_eq!(inspect_readonly(&path).unwrap().schema_version, version);
+            for open in [Ledger::open, Ledger::open_beside_its_host] {
+                let error = open(&path).err().expect("opened an incompatible database");
+                if version < SCHEMA_VERSION {
+                    assert!(matches!(error, LedgerError::Older { found, known: 48 } if found == version));
+                    assert!(error.to_string().contains("board.sqlite3"), "{error}");
+                } else {
+                    assert!(matches!(error, LedgerError::Newer { found, known: 48 } if found == version));
+                }
+                assert!(contents() == before, "changed schema {version} database or WAL (wal={wal})");
+            }
         }
     }
-    assert!(differences.is_empty(), "(open, missing ids, unexpected ids): {differences:?}");
+}
+
+fn seed_work(store: &Ledger) {
+    store.project_add("one", "One", "/one", 1).unwrap();
+    let worker = NewMember { tier: Some(Tier::Standard), ..member(1, "w1", MemberRole::Worker, "p-1") };
+    store.member_add(&worker, 1).unwrap();
+    for title in ["In hand", "Written first", "Written second"] {
+        let task = store.task_add(1, title, "", 1).unwrap();
+        store.task_set_assignee(task.id, Some(1), 1).unwrap();
+    }
+    store.task_set_state(1, TaskState::Working, 1).unwrap();
+    store.task_line_up(3, 2).unwrap();
+    store.task_line_up(2, 3).unwrap();
+    store
+        .message_add(
+            &NewMessage {
+                project_id: 1,
+                to: Party::Member(1),
+                from: Party::Board,
+                task_id: Some(1),
+                kind: MessageKind::Task,
+                body: "T-1: In hand",
+                reply_to: None,
+                subject_member_id: None,
+            },
+            1,
+        )
+        .unwrap();
 }
 
 #[test]
-fn quota_holds_legacy_38_and_operative_reads_preserve_all_other_state() {
+fn cooldowns_and_queued_work_survive_reopen() {
     let tmp = tempfile::tempdir().unwrap();
     let path = tmp.path().join("board.sqlite3");
-    a_store_of_layout(&path, 38);
-    let conn = Connection::open(&path).unwrap();
-    let (history, active, manual) = seed_quota_holds(&conn);
-    let kept = active.clone();
-    assert_eq!(raw_quota_holds(&conn), history.union(&active).chain(&manual).cloned().collect());
-    conn.execute_batch(
-        "UPDATE tasks SET lined_seq = 5 - id WHERE state = 'lined';
-         INSERT INTO pending_handoffs VALUES (1, 1, 2, 'old stage', 12);
-         INSERT INTO operation_receipts VALUES ('scope', 'op', 'digest', 'old reply', 13);",
-    )
-    .unwrap();
-    drop(conn);
+    let store = Ledger::open(&path).unwrap();
+    seed_work(&store);
+    store.member_set_stopped(1, true).unwrap();
+    let fixture: std::collections::BTreeMap<String, Vec<String>> =
+        serde_json::from_str(include_str!("../tests/fixtures/quota-holds.json")).unwrap();
+    let active = &fixture["keep_active"];
+    assert_eq!(active.len(), 62);
+    for (i, reason) in active.iter().enumerate() {
+        let id = (i + 1) as i64;
+        if id > 1 {
+            let name = format!("w{id}");
+            store.member_add(&member(1, &name, MemberRole::Worker, &name), 1).unwrap();
+        }
+        store.member_cooldown_set(id, 4_000_000_000_000 + id as u64, reason).unwrap();
+    }
+    store.operation_receipt_put("scope", "op", "digest", "old reply", 13).unwrap();
+    drop(store);
     let permissions = std::fs::metadata(&path).unwrap().permissions();
-    for open in 1..=3 {
+    for open in 2..=3 {
         let store = Ledger::open(&path).unwrap();
         assert_eq!(store.host_open(), open);
         assert_eq!(std::fs::metadata(&path).unwrap().permissions(), permissions);
-        assert_eq!(raw_quota_holds(&store.conn()), kept);
-        for (id, until, reason) in &kept {
-            let rest = store.member_cooldown_active(*id, 0).unwrap().unwrap();
-            assert_eq!((rest.reason.as_str(), rest.until_ms), (reason.as_str(), *until as u64));
-        }
-        for (id, _, _) in history.iter().chain(&manual) {
-            assert!(store.member_cooldown_active(*id, 0).unwrap().is_none());
+        for (i, reason) in active.iter().enumerate() {
+            let id = (i + 1) as i64;
+            let rest = store.member_cooldown_active(id, 0).unwrap().unwrap();
+            assert_eq!((&rest.reason, rest.until_ms), (reason, 4_000_000_000_000 + id as u64));
         }
         let worker = store.member_by_pass("p-1").unwrap().unwrap();
         assert!(worker.stopped);
         assert_eq!(store.open_task_of(1).unwrap().unwrap().title, "In hand");
         assert_eq!(store.lined_for(1).unwrap().iter().map(|t| t.id).collect::<Vec<_>>(), [3, 2]);
         assert_eq!(store.unread_for_member(1).unwrap()[0].body, "T-1: In hand");
-        // A stage written before stop protection was the board's own move: gone, its task kept.
-        assert!(store.pending_handoff_get(1).unwrap().is_none());
         assert_eq!(store.task(1).unwrap().unwrap().assignee, Some(1));
         let receipt = store.operation_receipt_get("scope", "op").unwrap().unwrap();
         assert_eq!(receipt.request_digest, "digest");
@@ -561,29 +517,14 @@ fn quota_holds_legacy_38_and_operative_reads_preserve_all_other_state() {
     }
 }
 
-/// Only the complete spellings of a refusal's rest are history; a rest for anything else holds its
-/// member out of new work until it ends, and the earliest one holding back lined work wakes it.
 #[test]
 fn quota_holds_mixed_wakes_expiry_and_exact_durations() {
-    for history in [
-        "quota reached: ",
-        "Fable limit reached · routing pause 60 min · provider reset about 68 h 0 min after refusal",
-        "account out of credit",
-    ] {
-        assert!(crate::migrate::quota_history(history), "{history:?}");
-    }
-    assert!(!crate::migrate::quota_history("Fable limit reached · routing pause 60 min"));
-    for duration in ["+1 h 0", "0 h +1", " 1 h 0", "1 h  0", "1 h 0 ", "0 h 01", "-1 h 2", "1 h 2\n"] {
-        let reason = format!("quota reached; resets in about {duration} min: provider");
-        assert!(!crate::migrate::quota_history(&reason), "{duration:?}");
-    }
     let store = Ledger::in_memory().unwrap();
     let project = store.project_add("one", "One", "/one", 0).unwrap();
     let other = store.project_add("two", "Two", "/two", 0).unwrap();
     let task = store.task_add(project.id, "lined", "", 0).unwrap();
     store.task_set_state(task.id, TaskState::Lined, 0).unwrap();
     for (id, reason) in [(5, "model unavailable or moved"), (6, "repeated harness errors"), (7, "unknown")] {
-        assert!(!crate::migrate::quota_history(reason));
         let name = format!("w{id}");
         let m = store.member_add(&member(project.id, &name, MemberRole::Worker, &name), 0).unwrap();
         store.member_cooldown_set(m.id, 100 + id, reason).unwrap();
@@ -598,228 +539,14 @@ fn quota_holds_mixed_wakes_expiry_and_exact_durations() {
     assert!(store.member_cooldown_active(1, 105).unwrap().is_none());
 }
 
-/// The tables, their columns and the indexes of a store, as SQLite describes them.
+/// Compare the complete schema, including constraints, across reopens.
 fn layout_of(conn: &Connection) -> Vec<String> {
-    let mut said = Vec::new();
-    let names: Vec<(String, String)> = conn
-        .prepare("SELECT type, name FROM sqlite_master WHERE name NOT LIKE 'sqlite_%' ORDER BY type, name")
+    conn.prepare("SELECT sql FROM sqlite_schema WHERE sql IS NOT NULL ORDER BY type, name")
         .unwrap()
-        .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+        .query_map([], |row| row.get::<_, String>(0))
         .unwrap()
-        .map(Result::unwrap)
-        .collect();
-    for (kind, name) in names {
-        if kind == "table" {
-            let columns: Vec<String> = conn
-                .prepare(&format!("PRAGMA table_info({name})"))
-                .unwrap()
-                .query_map([], |row| {
-                    Ok(format!(
-                        "{}:{}:{}:{:?}:{}",
-                        row.get::<_, String>(1)?,
-                        row.get::<_, String>(2)?,
-                        row.get::<_, i64>(3)?,
-                        row.get::<_, Option<String>>(4)?,
-                        row.get::<_, i64>(5)?
-                    ))
-                })
-                .unwrap()
-                .map(Result::unwrap)
-                .collect();
-            said.push(format!("table {name} {}", columns.join(" ")));
-            // What its keys point at and what it holds unique, which its columns do not say.
-            let mut keys: Vec<String> = conn
-                .prepare(&format!("PRAGMA foreign_key_list({name})"))
-                .unwrap()
-                .query_map([], |row| {
-                    Ok(format!(
-                        "key {}:{}({:?}):{}:{}",
-                        row.get::<_, String>(3)?,
-                        row.get::<_, String>(2)?,
-                        row.get::<_, Option<String>>(4)?,
-                        row.get::<_, String>(5)?,
-                        row.get::<_, String>(6)?
-                    ))
-                })
-                .unwrap()
-                .map(Result::unwrap)
-                .collect();
-            keys.sort();
-            let mut constraints: Vec<String> = conn
-                .prepare(&format!("PRAGMA index_list({name})"))
-                .unwrap()
-                .query_map([], |row| Ok((row.get::<_, String>(1)?, row.get::<_, String>(3)?)))
-                .unwrap()
-                .map(Result::unwrap)
-                .filter(|(_, origin)| origin != "c")
-                .map(|(index, origin)| {
-                    let columns: Vec<String> = conn
-                        .prepare(&format!("PRAGMA index_info({index})"))
-                        .unwrap()
-                        .query_map([], |row| row.get::<_, String>(2))
-                        .unwrap()
-                        .map(Result::unwrap)
-                        .collect();
-                    format!("{origin}({})", columns.join(","))
-                })
-                .collect();
-            constraints.sort();
-            said.push(format!("table {name} {} {}", keys.join(" "), constraints.join(" ")));
-        } else {
-            let sql: Option<String> =
-                conn.query_row("SELECT sql FROM sqlite_master WHERE name = ?1", [&name], |row| row.get(0)).unwrap();
-            said.push(format!(
-                "{kind} {name} {}",
-                sql.unwrap_or_default().split_whitespace().collect::<Vec<_>>().join(" ")
-            ));
-        }
-    }
-    said
-}
-
-#[test]
-fn a_store_of_a_kept_layout_is_brought_up_whole_without_leaving_a_backup() {
-    let tmp = tempfile::tempdir().unwrap();
-    let path = tmp.path().join("board.sqlite3");
-    a_store_of_layout(&path, 21);
-    let store = Ledger::open(&path).unwrap();
-    // What it held is there, read as this layout reads it.
-    assert_eq!(store.projects().unwrap().len(), 1);
-    assert_eq!(store.members(1).unwrap()[0].name, "w1");
-    // A worker of a layout that had no tiers is a standard one.
-    assert_eq!(store.members(1).unwrap()[0].tier, Some(Tier::Standard));
-    assert_eq!(store.open_task_of(1).unwrap().map(|t| t.id), Some(1));
-    assert_eq!(store.unread_for_member(1).unwrap().len(), 1);
-    // Tasks that were in line keep the order they had: the store then knew only the
-    // order they were written in.
-    assert_eq!(store.next_in_line(1).unwrap().map(|t| t.id), Some(2));
-    drop(store);
-    // No backup of the store as it was is left beside it.
-    assert!(!tmp.path().join("board.sqlite3.layout-21").exists());
-    // Opened again, it is the current layout, and nothing is brought up twice.
-    let again = Connection::open(&path).unwrap();
-    assert_eq!(again.query_row("PRAGMA user_version", [], |row| row.get::<_, i64>(0)).unwrap(), SCHEMA_VERSION);
-    drop(again);
-    drop(Ledger::open(&path).unwrap());
-}
-
-/// A board made by the build before this one is of layout 27, whose store says a member holds
-/// one task at a time: brought up, it takes a worker's second open task beside the first.
-#[test]
-fn a_store_of_layout_27_brought_up_takes_a_workers_second_open_task_beside_the_first() {
-    let tmp = tempfile::tempdir().unwrap();
-    let path = tmp.path().join("board.sqlite3");
-    a_store_of_layout(&path, 27);
-    // As layout 27 had it: w1 holds T-1, and the store itself refuses it another.
-    let old = Connection::open(&path).unwrap();
-    old.execute_batch("UPDATE tasks SET state = 'backlog', assignee = NULL WHERE id IN (2, 3);").unwrap();
-    assert!(old.execute_batch("UPDATE tasks SET state = 'queued', assignee = 1 WHERE id = 2;").is_err());
-    drop(old);
-    let store = Ledger::open(&path).unwrap();
-    store.task_set_assignee(2, Some(1), 5).unwrap();
-    store.task_set_state(2, TaskState::Queued, 5).unwrap();
-    let open: Vec<i64> = store.open_tasks_of(1).unwrap().iter().map(|task| task.id).collect();
-    assert_eq!(open, [1, 2]);
-}
-
-/// The owner's installed build is of layout 28, where several members may share a role and
-/// tier: brought up, every member keeps who it is and gets its role as its list of roles,
-/// none is a backup or has left, two that share a slot are both there, and its tasks and
-/// messages are as they were.
-#[test]
-fn a_store_of_layout_28_brought_up_keeps_its_team_and_two_members_of_one_slot_as_they_were() {
-    let tmp = tempfile::tempdir().unwrap();
-    let path = tmp.path().join("board.sqlite3");
-    a_store_of_layout(&path, 28);
-    let old = Connection::open(&path).unwrap();
-    old.execute_batch(
-        "UPDATE members SET tier = 'standard' WHERE id = 1;
-         INSERT INTO members (id, project_id, name, role, harness, model, args, pass, created_at_ms, tier, effort, model_name)
-           VALUES (2, 1, 'w2', 'worker', 'codex', 'gpt-x', '[]', 'p-2', 2, 'standard', 'high', 'gpt-x'),
-                  (3, 1, 'lead1', 'lead', 'pi', NULL, '[]', 'p-3', 3, NULL, NULL, NULL),
-                  (4, 1, 'r1', 'reviewer', 'pi', NULL, '[\"--x\"]', 'p-4', 4, 'complex', NULL, NULL);
-         INSERT INTO tasks (id, project_id, title, brief, state, assignee, created_at_ms, updated_at_ms, given_by, route_role, route_tier, first_given_to)
-           VALUES (4, 1, 'By tier', 'As said.', 'queued', 2, 4, 4, 3, 'worker', 'standard', 2),
-                  (5, 1, 'Waits', '', 'lined', NULL, 5, 5, 3, 'reviewer', 'light', 0);
-         INSERT INTO messages (project_id, to_member, from_member, task_id, kind, body, created_at_ms) VALUES (1, 2, 3, 4, 'task', 'T-4: By tier', 4);",
-    )
-    .unwrap();
-    drop(old);
-    let store = Ledger::open(&path).unwrap();
-    let members = store.members(1).unwrap();
-    let shown: Vec<String> =
-        members.iter().map(|m| format!("{} {:?} {:?} {:?}", m.name, m.role, m.roles, m.tier)).collect();
-    assert_eq!(
-        shown,
-        [
-            "w1 Worker [Worker] Some(Standard)",
-            "w2 Worker [Worker] Some(Standard)",
-            "lead1 Lead [Lead] None",
-            "r1 Reviewer [Reviewer] Some(Complex)",
-        ]
-    );
-    assert!(members.iter().all(|m| !m.left), "nobody has left");
-    let w2 = &members[1];
-    assert_eq!(
-        (w2.harness.as_str(), w2.model.as_deref(), w2.effort.as_deref(), w2.pass.as_str()),
-        ("codex", Some("gpt-x"), Some("high"), "p-2")
-    );
-    assert_eq!(members[3].args, ["--x"]);
-    // Its tasks as they were: the one given by tier to w2, the one waiting for a light reviewer.
-    let by_tier = store.task(4).unwrap().unwrap();
-    assert_eq!(
-        (by_tier.state, by_tier.assignee, by_tier.given_by, by_tier.first_given_to),
-        (TaskState::Queued, Some(2), Some(3), Some(2))
-    );
-    assert_eq!(by_tier.route, Some(Route { role: MemberRole::Worker, tier: Some(Tier::Standard), asked: None }));
-    let waits = store.task(5).unwrap().unwrap();
-    assert_eq!(
-        (waits.state, waits.assignee, waits.route.map(|r| (r.role, r.tier))),
-        (TaskState::Lined, None, Some((MemberRole::Reviewer, Some(Tier::Light))))
-    );
-    assert_eq!(store.unread_for_member(2).unwrap().iter().map(|m| m.task_id).collect::<Vec<_>>(), [Some(4)]);
-    assert_eq!(store.tasks(1).unwrap().len(), 5);
-}
-
-#[test]
-fn every_kept_layout_brought_up_is_the_layout_a_new_store_has() {
-    let tmp = tempfile::tempdir().unwrap();
-    let fresh = Ledger::in_memory().unwrap();
-    let want = layout_of(&fresh.conn());
-    assert_eq!(
-        UPGRADES.len(),
-        usize::try_from(SCHEMA_VERSION - KEPT_FROM).unwrap(),
-        "one upgrade a layout since the first kept"
-    );
-    for version in KEPT_FROM..SCHEMA_VERSION {
-        let path = tmp.path().join(format!("board-{version}.sqlite3"));
-        a_store_of_layout(&path, version);
-        // Beside w1, whose own hands are off, a Chief whose own hands are on (`SC-01`), in the
-        // layouts that had them: up to 42.
-        let chief = if version < 43 {
-            "INSERT INTO members (id, project_id, name, role, harness, args, pass, created_at_ms, own_hands)
-             VALUES (2, 1, 'chief', 'chief', 'pi', '[]', 'p-2', 2, 1)"
-        } else {
-            "INSERT INTO members (id, project_id, name, role, harness, args, pass, created_at_ms)
-             VALUES (2, 1, 'chief', 'chief', 'pi', '[]', 'p-2', 2)"
-        };
-        Connection::open(&path).unwrap().execute(chief, []).unwrap();
-        let store = Ledger::open(&path).unwrap();
-        assert_eq!(layout_of(&store.conn()), want, "layout {version} brought up");
-        let team: Vec<_> = store.members(1).unwrap().into_iter().map(|m| (m.name, m.role, m.pass)).collect();
-        let was = |name: &str, role, pass: &str| (name.to_owned(), role, pass.to_owned());
-        assert_eq!(
-            team,
-            [was("w1", MemberRole::Worker, "p-1"), was("chief", MemberRole::Chief, "p-2")],
-            "layout {version} brought up"
-        );
-        assert_eq!(store.tasks(1).unwrap().len(), 3, "layout {version} brought up");
-    }
-    // Layout 26 as its second build made it.
-    let path = tmp.path().join("board-26-e930be0.sqlite3");
-    a_store_of_layout_file(&path, 26, "26-e930be0");
-    let store = Ledger::open(&path).unwrap();
-    assert_eq!(layout_of(&store.conn()), want, "layout 26 of e930be0 brought up");
+        .map(|sql| sql.unwrap().split_whitespace().collect::<Vec<_>>().join(" "))
+        .collect()
 }
 
 /// Every row of every table, the store's counters (`sqlite_sequence`) with them, in rowid order:
@@ -847,477 +574,19 @@ fn rows_of(conn: &Connection) -> Vec<(String, Vec<Vec<rusqlite::types::Value>>)>
         .collect()
 }
 
-/// Two boards with a row in every table layout 39 has, as it and the layouts after it take them. A
-/// Chief's own hands are on, and off in the other; both as every layout before 43 kept them.
-/// Written with foreign keys on, so that every row points at one there. What an open of the store
-/// sets right (guarded hand-overs, pending receipts) is left out: it is not the upgrade's.
-const A_ROW_IN_EVERY_TABLE: &str = r#"
-    PRAGMA foreign_keys = ON;
-    BEGIN;
-    INSERT INTO projects (id, slug, name, dir, created_at_ms, description, specs_on, specs_folder, specs_variant) VALUES
-      (1, 'alpha', 'Alpha', '/work/shared', 10, 'The first board', 1, 'design', 'tdd'),
-      (4, 'beta', 'Beta', '/work/beta', 11, NULL, NULL, NULL, NULL);
-    INSERT INTO members (id, project_id, name, role, harness, model, args, pass, created_at_ms, stopped, own_hands,
-                         tier, effort, model_name, roles, backup_of, left_at_ms) VALUES
-      (1, 1, 'chief', 'chief', 'claude', 'opus', '[]', 'p-chief', 20, 0, 1, NULL, 'high', 'Opus', '["chief"]', NULL, NULL),
-      (2, 1, 'w1', 'worker', 'pi', NULL, '["--x"]', 'p-w1', 21, 0, 0, 'standard', NULL, NULL, '["worker"]', NULL, NULL),
-      (3, 1, 'w1-backup', 'worker', 'codex', NULL, '[]', 'p-w1-backup', 22, 0, 0, 'standard', NULL, NULL, '[]', 2, NULL),
-      (4, 1, 'lead1', 'lead', 'pi', NULL, '[]', 'p-lead1', 23, 1, 0, NULL, NULL, NULL, '["lead"]', NULL, 30),
-      (5, 1, 'counsel', 'counsel', 'pi', NULL, '[]', 'p-counsel', 24, 0, 0, NULL, NULL, NULL, '["counsel"]', NULL, NULL),
-      (6, 4, 'chief', 'chief', 'pi', NULL, '[]', 'p-beta-chief', 25, 0, 0, NULL, NULL, NULL, '["chief"]', NULL, NULL);
-    INSERT INTO tasks (id, project_id, title, brief, state, assignee, result, nudged, created_at_ms, updated_at_ms, told,
-                       said, given_by, checked, checked_by, lined_seq, first_given_to, route_role, route_tier,
-                       route_asked, parent_feature_id, continue_from_task_id) VALUES
-      (1, 1, 'Feature', 'Build it', 'working', 4, NULL, 0, 40, 41, 0, NULL, 1, NULL, 0, 0, 4, 'lead', NULL, NULL, NULL, NULL),
-      (2, 1, 'Part one', 'Do one', 'finished', 2, 'done', 1, 42, 43, 1, 'said so', 4, 'verified', 1, 0, 2, 'worker',
-       'standard', 'complex', 1, NULL),
-      (3, 1, 'Part two', 'Do two', 'lined', 2, NULL, 0, 44, 44, 0, NULL, 4, NULL, 0, 7, 2, 'worker', 'standard', NULL, 1, 2),
-      (5, 4, 'Beta task', 'Elsewhere', 'working', 6, NULL, 0, 45, 45, 0, NULL, 0, NULL, 0, 0, 6, NULL, NULL, NULL, NULL, NULL);
-    INSERT INTO task_dependencies (task_id, needs_task_id) VALUES (3, 2);
-    INSERT INTO messages (id, project_id, to_member, from_member, from_board, task_id, kind, body, reply_to, created_at_ms,
-                          read_at_ms, said_unreached, withheld, revision) VALUES
-      (1, 1, 1, NULL, 0, NULL, 'note', 'From the person.', NULL, 50, 51, 0, 0, 0),
-      (2, 1, 2, 4, 0, 2, 'task', 'T-2: Part one', NULL, 52, 53, 0, 0, 0),
-      (3, 1, 4, 2, 0, 2, 'question', 'How?', 2, 54, NULL, 1, 0, 0),
-      (4, 1, 1, 5, 0, NULL, 'note', 'A draft for the Chief.', NULL, 55, NULL, 0, 3, 1),
-      (5, 1, 1, 2, 0, NULL, 'result', 'T-9: Deleted under alpha.30', NULL, 57, 58, 0, 0, 0),
-      (7, 4, 6, NULL, 1, 5, 'task', 'T-5: Beta task', NULL, 56, NULL, 0, 0, 0);
-    INSERT INTO conversations (member_id, task_id, harness, name, began_at_ms, launched_model, launched_effort,
-                               launched_at_ms) VALUES
-      (1, 0, 'claude', 'conv-chief', 60, 'opus', 'high', 61),
-      (2, 2, 'pi', 'conv-w1-t2', 62, NULL, NULL, NULL),
-      (6, 0, 'pi', 'conv-beta-chief', 63, NULL, NULL, NULL);
-    INSERT INTO earlier_conversations (id, member_id, harness, name, model, effort, began_at_ms, ended_at_ms, cut,
-                                       task_id) VALUES
-      (1, 1, 'codex', 'old-chief', 'gpt', 'medium', 10, 59, 1, NULL),
-      (2, 4, 'pi', 'old-lead', NULL, NULL, 11, 58, 0, 1);
-    INSERT INTO turns_under_way (member_id, began_at_ms, read_message, cut_by) VALUES (1, 70, 1, 0);
-    INSERT INTO switches (member_id, harness, model, effort, model_name, asked_at_ms, swap, why, skip_history) VALUES
-      (4, 'claude', 'sonnet', 'low', 'Sonnet', 71, 1, 'quota', 0);
-    INSERT INTO member_processes (member_id, boot, pid, unique_id, version, closed, terminal) VALUES
-      (1, 'boot-1', 4242, 99, 1, 0, 7);
-    INSERT INTO said (id, member_id, harness, conversation, place, who, text, at_ms, copied_at_ms) VALUES
-      (1, 1, 'claude', 'conv-chief', 0, 'person', 'Build it.', 72, 73),
-      (2, 1, 'claude', 'conv-chief', NULL, 'agent', 'On it.', NULL, 74);
-    INSERT INTO said_copies (member_id, harness, conversation, copied_at_ms, missing) VALUES
-      (1, 'claude', 'conv-chief', 74, NULL);
-    INSERT INTO stop_protections (id, member_id, task_id, pane_id, run_gen, host_open, stage_id, proven_at_ms) VALUES
-      (1, 2, 3, 'pane-1', 3, 0, 1, 80);
-    INSERT INTO pending_handoffs (stage_id, task_id, from_member, to_member, why, created_at_ms, after_turn, asked_by,
-                                  protection_id, guarded, blocked) VALUES
-      (1, 3, 2, 3, 'quota', 81, 1, NULL, 1, 0, 0);
-    INSERT INTO operation_receipts (caller_scope, op_id, request_digest, reply_json, interrupted_json, created_at_ms,
-                                    state, stage_id) VALUES
-      ('person', 'op-1', 'digest', '{"ok":true}', NULL, 82, 'final', NULL);
-    INSERT INTO refusals (member_id, task_id, kind, heading, at_ms, provider_reset_ms, coverage, held_why, why_task_id,
-                          to_member_id, moved_by, told, stage_id) VALUES
-      (2, 3, 'usage', 'Limit reached', 83, 90, 'held', 'no_backup', NULL, NULL, NULL, 0, NULL),
-      (2, NULL, 'credit', 'Out of credit', 84, NULL, 'swapped', NULL, NULL, 3, 0, 1, NULL);
-    INSERT INTO member_cooldowns (member_id, until_ms, reason) VALUES (3, 999, 'quota reached: provider');
-    INSERT INTO run_grants (token, member_id, task_id, run_gen, created_at_ms, revoked_at_ms) VALUES
-      ('grant-w1', 2, 2, 3, 85, NULL),
-      ('grant-beta', 6, 5, 1, 86, 87);
-    INSERT INTO app_settings (key, value) VALUES
-      ('specs', '{"on":true,"folder":null,"variant":null}'),
-      ('global_rules', '{"v":1,"all":"Be brief."}');
-    COMMIT;"#;
-
-/// Rows of a store before layout 42, as that layout has them: no task's outcome said, no
-/// process's task known, and none said to be left alone.
-fn as_layout_42(
-    mut rows: Vec<(String, Vec<Vec<rusqlite::types::Value>>)>,
-) -> Vec<(String, Vec<Vec<rusqlite::types::Value>>)> {
-    use rusqlite::types::Value;
-    for (table, rows) in &mut rows {
-        let new: &[Value] = match table.as_str() {
-            "tasks" => &[Value::Null],
-            "member_processes" => &[Value::Null, Value::Integer(0)],
-            _ => &[],
-        };
-        rows.iter_mut().for_each(|row| row.extend_from_slice(new));
-    }
-    rows
-}
-
-/// Rows of a store before layout 43, as that layout has them: no `own_hands` of a member.
-fn as_layout_43(
-    mut rows: Vec<(String, Vec<Vec<rusqlite::types::Value>>)>,
-) -> Vec<(String, Vec<Vec<rusqlite::types::Value>>)> {
-    // Where `members.own_hands` was among the columns of every layout from 21 to 42.
-    const OWN_HANDS: usize = 10;
-    let (_, members) = rows.iter_mut().find(|(table, _)| table == "members").unwrap();
-    for member in members {
-        member.remove(OWN_HANDS);
-    }
-    rows
-}
-
-/// Rows of a store before layout 44, as that layout has them: no project archived.
-fn as_layout_44(
-    mut rows: Vec<(String, Vec<Vec<rusqlite::types::Value>>)>,
-) -> Vec<(String, Vec<Vec<rusqlite::types::Value>>)> {
-    let (_, projects) = rows.iter_mut().find(|(table, _)| table == "projects").unwrap();
-    projects.iter_mut().for_each(|project| project.push(rusqlite::types::Value::Null));
-    rows
-}
-
-/// Rows of a store before layout 45, as that layout has them: pre-upgrade tasks have `blind = NULL`,
-/// pre-upgrade messages have `subject_member_id = NULL`, and `project_memory` / `task_checks` begin empty.
-fn as_layout_45(
-    mut rows: Vec<(String, Vec<Vec<rusqlite::types::Value>>)>,
-) -> Vec<(String, Vec<Vec<rusqlite::types::Value>>)> {
-    let (_, tasks) = rows.iter_mut().find(|(table, _)| table == "tasks").unwrap();
-    tasks.iter_mut().for_each(|task| task.push(rusqlite::types::Value::Null));
-    let (_, messages) = rows.iter_mut().find(|(table, _)| table == "messages").unwrap();
-    messages.iter_mut().for_each(|msg| msg.push(rusqlite::types::Value::Null));
-    rows.push(("project_memory".to_owned(), Vec::new()));
-    rows.push(("task_checks".to_owned(), Vec::new()));
-    rows.sort_by(|(one, _), (other, _)| one.cmp(other));
-    rows
-}
-
-/// Rows of a store before layout 46, as that layout has them: existing `project_memory` rows gain
-/// `(source_cancelled = 0, withdrawn_at_ms = NULL, withdrawn_by_name = NULL, withdrawn_by_role = NULL)`
-/// and the four Native Specs tables begin empty.
-fn as_layout_46(
-    mut rows: Vec<(String, Vec<Vec<rusqlite::types::Value>>)>,
-) -> Vec<(String, Vec<Vec<rusqlite::types::Value>>)> {
-    use rusqlite::types::Value;
-    if let Some((_, memory_rows)) = rows.iter_mut().find(|(table, _)| table == "project_memory") {
-        for row in memory_rows {
-            row.extend_from_slice(&[Value::Integer(0), Value::Null, Value::Null, Value::Null]);
-        }
-    }
-    for table in ["project_specs", "spec_criteria", "spec_memory_links", "spec_task_links"] {
-        rows.push((table.to_owned(), Vec::new()));
-    }
-    rows.sort_by(|(one, _), (other, _)| one.cmp(other));
-    rows
-}
-
-/// Check the departure time of the only retired fixture member separately from the fixed rows.
-fn retirement_rows(conn: &Connection) -> Vec<(String, Vec<Vec<rusqlite::types::Value>>)> {
-    use rusqlite::types::Value;
-    let mut rows = rows_of(conn);
-    for (_, members) in rows.iter_mut().filter(|(table, _)| table == "members") {
-        for member in members.iter_mut().filter(|row| row[2] == Value::Text("w1-backup".into())) {
-            assert!(matches!(member[14], Value::Integer(ms) if ms > 0));
-            member[14] = Value::Integer(-1);
-        }
-    }
-    rows
-}
-
-/// Rows of a store before layout 47, as that layout has them (`upgrades/47.sql`): a backup is a
-/// departed member, with its member's roles and tier, and no member names another as its own;
-/// each member on the team whose exhaustion was unresolved is blocked as of its latest refusal
-/// (held, moving, blocked or moved on it; a seat exchange on the backup still that seat's), with
-/// its work still in hand; moves and exchanges are kept as provenance, and refusals are gone; the
-/// board's own stages are gone, their pending replies finished as interrupted; the person is told
-/// once of each exchange asked for and not made, and no exchange is kept; and a rest a build before
-/// layout 38 wrote for a refusal is gone.
-fn as_layout_47(
-    mut rows: Vec<(String, Vec<Vec<rusqlite::types::Value>>)>,
-) -> Vec<(String, Vec<Vec<rusqlite::types::Value>>)> {
-    use rusqlite::types::Value;
-    let table = |rows: &[(String, Vec<Vec<Value>>)], name: &str| -> Vec<Vec<Value>> {
-        rows.iter().find(|(table, _)| table == name).map(|(_, rows)| rows.clone()).unwrap_or_default()
-    };
-    let int = |value: &Value| match value {
-        Value::Integer(n) => Some(*n),
-        _ => None,
-    };
-    let text = |value: &Value| match value {
-        Value::Text(text) => text.clone(),
-        _ => String::new(),
-    };
-    // members: id 0, role 3, tier 10, roles 13, backup_of 14, left_at_ms 15. tasks: id 0, state 4,
-    // assignee 5. refusals: member_id 0, task_id 1, kind 2, heading 3, at_ms 4, provider_reset_ms 5,
-    // coverage 6, held_why 7, to_member_id 9, moved_by 10, told 11.
-    let members = table(&rows, "members");
-    let tasks = table(&rows, "tasks");
-    let mut refusals = table(&rows, "refusals");
-    refusals.sort_by_key(|r| (int(&r[4]), int(&r[0]), int(&r[1])));
-    let on_team = |member: i64| {
-        members.iter().any(|m| int(&m[0]) == Some(member) && m[14] == Value::Null && m[15] == Value::Null)
-    };
-    let state_of = |task: &Value, member: i64| {
-        let held = tasks.iter().find(|t| t[0] == *task && int(&t[5]) == Some(member))?;
-        Some(text(&held[4]))
-    };
-    let coverage = |r: &Vec<Value>| text(&r[6]);
-    let active = |r: &Vec<Value>| ["held", "moving", "blocked"].contains(&coverage(r).as_str());
-    let provenance: Vec<Vec<Value>> = refusals
-        .iter()
-        .filter(|r| ["moved", "swapped"].contains(&coverage(r).as_str()))
-        .enumerate()
-        .map(|(at, r)| {
-            let mut row = vec![Value::Integer(at as i64 + 1)];
-            row.extend_from_slice(&r[0..6]);
-            row.extend([r[6].clone(), r[9].clone(), r[10].clone(), Value::Null]);
-            row
-        })
-        .collect();
-    // Each member's exhaustion: (member, at_ms, task_id, its refusal, told).
-    let mut exhaustion: Vec<(i64, Vec<Value>, Value)> = Vec::new();
-    for r in &refusals {
-        let member = match coverage(r).as_str() {
-            "swapped" => match members.iter().find(|b| b[0] == r[9] && b[14] == r[0]) {
-                Some(secondary) => int(&secondary[0]).unwrap(),
-                None => continue,
-            },
-            _ => int(&r[0]).unwrap(),
-        };
-        let told = if coverage(r) == "swapped" { Value::Integer(0) } else { r[11].clone() };
-        if on_team(member) {
-            exhaustion.push((member, r.clone(), told));
-        }
-    }
-    let mut blocked: Vec<i64> = exhaustion.iter().map(|(member, ..)| *member).collect();
-    blocked.sort_unstable();
-    blocked.dedup();
-    let mut blocks = Vec::new();
-    let mut held = Vec::new();
-    for (at, member) in blocked.iter().enumerate() {
-        let incident = at as i64 + 1;
-        let own: Vec<_> = exhaustion.iter().filter(|(m, ..)| m == member).collect();
-        let latest = own.iter().max_by_key(|(_, r, _)| (int(&r[4]), int(&r[1]))).unwrap();
-        let first = own.iter().filter_map(|(_, r, _)| int(&r[4])).min().unwrap();
-        let told = own.iter().filter_map(|(.., told)| int(told)).max().unwrap();
-        let mut work: Vec<(i64, i64, Value, bool)> = Vec::new();
-        for (_, r, _) in own.iter().filter(|(_, r, _)| active(r)) {
-            let Some(state) = state_of(&r[1], *member) else { continue };
-            if !["queued", "working", "waiting", "done"].contains(&state.as_str()) {
-                continue;
-            }
-            let unmade = text(&r[7]) == "move_not_committed" || coverage(r) != "held";
-            work.push((
-                int(&r[4]).unwrap(),
-                int(&r[1]).unwrap(),
-                if unmade { r[9].clone() } else { Value::Null },
-                state != "done",
-            ));
-        }
-        work.sort_by_key(|(at, task, ..)| (*at, *task));
-        let target =
-            work.iter().find(|(.., eligible)| *eligible).map_or(Value::Null, |(_, task, ..)| Value::Integer(*task));
-        let r = &latest.1;
-        blocks.push(vec![
-            Value::Integer(incident),
-            Value::Integer(*member),
-            r[2].clone(),
-            r[3].clone(),
-            Value::Integer(first),
-            r[4].clone(),
-            r[5].clone(),
-            Value::Integer(told),
-            target,
-            Value::Integer(0),
-            Value::Null,
-            Value::Null,
-            Value::Null,
-            Value::Null,
-            Value::Null,
-            Value::Null,
-            Value::Null,
-        ]);
-        for (at, task, unmade, _) in work {
-            held.push(vec![Value::Integer(incident), Value::Integer(task), Value::Integer(at), unmade]);
-        }
-    }
-    let stages = table(&rows, "pending_handoffs");
-    // stage_id 0, asked_by 7, guarded 9.
-    let boards: Vec<Value> =
-        stages.iter().filter(|h| h[7] == Value::Null || int(&h[9]) == Some(0)).map(|h| h[0].clone()).collect();
-    for (name, rows) in &mut rows {
-        match name.as_str() {
-            "projects" => rows.iter_mut().for_each(|p| p.push(Value::Integer(1))),
-            "members" => {
-                let primaries = rows.clone();
-                for member in rows.iter_mut() {
-                    if let Some(of) = primaries.iter().find(|m| m[0] == member[14]) {
-                        member[3] = of[3].clone();
-                        member[10] = of[10].clone();
-                        member[13] = of[13].clone();
-                        // A variable migration timestamp is matched by retirement_rows.
-                        if member[15] == Value::Null {
-                            member[15] = Value::Integer(-1);
-                        }
-                    }
-                    member.remove(14);
-                }
-            }
-            "switches" => {
-                // swap 6, why 7: the fixtures hold no exchange asked for and not made.
-                assert!(rows.iter().all(|switch| int(&switch[6]) == Some(0) || switch[7] != Value::Null));
-                rows.retain(|switch| int(&switch[6]) == Some(0) && switch[7] == Value::Null);
-                rows.iter_mut().for_each(|switch| {
-                    switch.drain(6..8);
-                });
-            }
-            "pending_handoffs" => {
-                rows.retain(|h| !boards.contains(&h[0]));
-                rows.iter_mut().for_each(|h| {
-                    h.remove(9);
-                });
-            }
-            "operation_receipts" => {
-                // reply_json 3, interrupted_json 4, state 6, stage_id 7.
-                for receipt in rows.iter_mut().filter(|r| boards.contains(&r[7])) {
-                    receipt[3] = receipt[4].clone();
-                    receipt[4] = Value::Null;
-                    receipt[6] = Value::Text("final".to_owned());
-                    receipt[7] = Value::Null;
-                }
-            }
-            "member_cooldowns" => rows.retain(|rest| !crate::migrate::quota_history(&text(&rest[2]))),
-            // The upgrade's inserts count what they wrote, none too.
-            "sqlite_sequence" => {
-                rows.push(vec![Value::Text("refusal_provenance".to_owned()), Value::Integer(provenance.len() as i64)]);
-                rows.push(vec![Value::Text("member_blocks".to_owned()), Value::Integer(blocks.len() as i64)]);
-                if !rows.iter().any(|row| row[0] == Value::Text("messages".to_owned())) {
-                    rows.push(vec![Value::Text("messages".to_owned()), Value::Integer(0)]);
-                }
-            }
-            _ => {}
-        }
-    }
-    rows.retain(|(table, _)| table != "refusals");
-    rows.push(("member_blocks".to_owned(), blocks));
-    rows.push(("member_block_tasks".to_owned(), held));
-    rows.push(("refusal_provenance".to_owned(), provenance));
-    rows.sort_by(|(one, _), (other, _)| one.cmp(other));
-    rows
-}
-
-/// A store of layout 39 (alpha.30) with rows in every table, brought up: each row is there
-/// as it was, ids, keys and counters with it; every child still points at `projects`; and the
-/// folder of a project may hold another, while a short name stays its project's own (`MPSF-01`).
 #[test]
-fn a_populated_store_of_layout_39_brought_up_keeps_every_row_and_lets_projects_share_a_folder() {
-    let tmp = tempfile::tempdir().unwrap();
-    let path = tmp.path().join("board.sqlite3");
-    let conn = Connection::open(&path).unwrap();
-    conn.execute_batch(concat!(include_str!("../layouts/39.sql"), "PRAGMA user_version = 39;")).unwrap();
-    conn.execute_batch(A_ROW_IN_EVERY_TABLE).unwrap();
-    let before = rows_of(&conn);
-    let empty: Vec<&str> = before.iter().filter(|(_, rows)| rows.is_empty()).map(|(table, _)| table.as_str()).collect();
-    assert!(empty.is_empty(), "every table holds a row before: {empty:?}");
-    drop(conn);
-
-    let store = Ledger::open(&path).unwrap();
-    {
-        let conn = store.conn();
-        let pragma = |name: &str| conn.query_row(&format!("PRAGMA {name}"), [], |row| row.get::<_, i64>(0)).unwrap();
-        assert_eq!((pragma("user_version"), pragma("foreign_keys")), (SCHEMA_VERSION, 1));
-        assert_eq!(SCHEMA_VERSION, 47);
-        assert_eq!(conn.prepare("PRAGMA foreign_key_check").unwrap().query_map([], |_| Ok(())).unwrap().count(), 0);
-        let integrity: String = conn.query_row("PRAGMA integrity_check", [], |row| row.get(0)).unwrap();
-        assert_eq!(integrity, "ok");
-        // Each with the task it was about once deleted (`archived_task_id`) last: none, as no
-        // task of these was deleted since layout 40 began. One deleted before (m-5, `T-9:`
-        // in its text) is not guessed.
-        let mut kept = before.clone();
-        for (table, rows) in &mut kept {
-            if table == "messages" || table == "earlier_conversations" {
-                rows.iter_mut().for_each(|row| row.push(rusqlite::types::Value::Null));
-            }
-        }
-        kept = as_layout_47(as_layout_46(as_layout_45(as_layout_44(as_layout_43(as_layout_42(kept))))));
-        // `reminders` came with layout 41: no reminder stood before it.
-        kept.push(("reminders".to_owned(), Vec::new()));
-        kept.sort_by(|(one, _), (other, _)| one.cmp(other));
-        assert_eq!(retirement_rows(&conn), kept, "every row, its id and its every value kept");
-        assert_eq!(layout_of(&conn), layout_of(&Ledger::in_memory().unwrap().conn()));
-        // Every child points at `projects`, and nothing in the store names the table it was
-        // made again as.
-        for child in ["members", "tasks", "messages"] {
-            let parents: Vec<(String, String)> = conn
-                .prepare(&format!("PRAGMA foreign_key_list({child})"))
-                .unwrap()
-                .query_map([], |row| Ok((row.get(2)?, row.get(3)?)))
-                .unwrap()
-                .map(Result::unwrap)
-                .collect();
-            assert!(parents.contains(&("projects".to_owned(), "project_id".to_owned())), "{child}: {parents:?}");
-        }
-        let named: i64 = conn
-            .query_row("SELECT COUNT(*) FROM sqlite_master WHERE sql LIKE '%projects_new%'", [], |row| row.get(0))
-            .unwrap();
-        assert_eq!(named, 0);
-        // The table is the one a new store makes, constraints and all: as SQLite wrote it, but for
-        // where a column added since (`archived_at_ms`, layout 44) puts its spaces.
-        let made = |conn: &Connection| -> String {
-            let sql: String =
-                conn.query_row("SELECT sql FROM sqlite_master WHERE name = 'projects'", [], |row| row.get(0)).unwrap();
-            let words = sql.replace('"', "").split_whitespace().collect::<Vec<_>>().join(" ");
-            words.replace(" ,", ",").replace("( ", "(").replace(" )", ")")
-        };
-        assert_eq!(made(&conn), made(&Ledger::in_memory().unwrap().conn()));
-        assert!(conn.execute("UPDATE projects SET specs_variant = 'bogus' WHERE id = 4", []).is_err());
-    }
-    assert_eq!(store.host_open(), 1);
-    let health = inspect_readonly(&path).unwrap();
-    assert_eq!((health.schema_version, health.integrity_ok, health.projects_count), (SCHEMA_VERSION, true, 2));
-
-    // A board of one project reads as it did: its team without the member that left.
-    let alpha = store.project_by_slug("alpha").unwrap().unwrap();
-    assert_eq!(
-        (alpha.id, alpha.dir.as_str(), alpha.description.as_deref()),
-        (1, "/work/shared", Some("The first board"))
-    );
-    assert_eq!((alpha.specs_on, alpha.specs_folder.as_deref()), (Some(true), Some("design")));
-    assert_eq!(
-        store.members(1).unwrap().iter().map(|m| (m.id, m.name.as_str())).collect::<Vec<_>>(),
-        [(1, "chief"), (2, "w1"), (5, "counsel")]
-    );
-    assert!(store.member_by_pass("p-w1-backup").unwrap().is_none());
-    assert!(store.member(3).unwrap().unwrap().left);
-    // w1's refusal holding its work blocks it; its lined task is in no one's hand, so not held.
-    let block = store.member_block(2).unwrap().unwrap();
-    assert_eq!((block.incident, block.kind, block.heading.as_str()), (1, RefusalKind::Usage, "Limit reached"));
-    assert_eq!((block.task_id, block.provider_reset_ms, block.scheduled, block.attempt), (None, Some(90), None, None));
-    assert!(block.tasks.is_empty());
-    // The exchange remains in history, but there is no block on a departed member.
-    assert!(store.member_block(3).unwrap().is_none());
-    let provenance = store.refusal_provenance_in_project(1).unwrap();
-    assert_eq!(provenance.len(), 1);
-    assert_eq!(
-        (provenance[0].member_id, provenance[0].resolution, provenance[0].to_member_id),
-        (2, Resolution::Swapped, Some(3))
-    );
-    assert_eq!(store.tasks(1).unwrap().iter().map(|t| t.id).collect::<Vec<_>>(), [1, 2, 3]);
-    let part_two = store.task(3).unwrap().unwrap();
-    assert_eq!((part_two.parent_feature_id, part_two.continue_from_task_id), (Some(1), Some(2)));
-    assert_eq!(store.task_dependencies_of(3).unwrap(), [2]);
-    let question = store.messages_of(1).unwrap().into_iter().find(|m| m.id == 3).unwrap();
-    assert_eq!(question.reply_to, Some(2));
-    assert_eq!(store.history_message(5).unwrap().unwrap().task_id, None, "no task guessed from its text");
-    assert_eq!(store.earlier_conversations(4).unwrap().len(), 1);
-    assert_eq!(store.app_specs().unwrap(), cf_proto::AppSpecs { on: true, folder: None, variant: None });
-    assert_eq!(store.global_rules().unwrap().all, "Be brief.");
-
-    // A task deleted now keeps what was about it for its history (`archived_task_id`): T-2's
-    // messages, and the lead's earlier conversation of T-1; read raw, they are of no task.
-    store.task_delete(2, 200).unwrap();
-    store.task_delete(1, 200).unwrap();
-    for id in [2, 3] {
-        assert_eq!(store.history_message(id).unwrap().unwrap().task_id, Some(2), "m-{id}");
-        assert_eq!(store.message(id).unwrap().unwrap().task_id, None, "m-{id}");
-    }
-    assert_eq!(store.history_page(1, Some(2), None, 10).unwrap().iter().map(|m| m.id).collect::<Vec<_>>(), [3, 2]);
-    assert_eq!(store.history_message(5).unwrap().unwrap().task_id, None, "still none guessed");
-    assert_eq!(store.history_earlier_conversations(4).unwrap()[0].task_id, Some(1));
-    assert_eq!(store.earlier_conversations(4).unwrap()[0].task_id, None);
-    {
-        let conn = store.conn();
-        assert_eq!(conn.prepare("PRAGMA foreign_key_check").unwrap().query_map([], |_| Ok(())).unwrap().count(), 0);
-    }
-
+fn removing_one_project_preserves_the_other_board_in_the_same_folder() {
+    let store = Ledger::in_memory().unwrap();
+    let first = store.project_add("alpha", "Alpha", "/work/shared", 1).unwrap();
+    let chief = store.member_add(&member(first.id, "chief", MemberRole::Chief, "p-chief"), 1).unwrap();
+    store.task_add(first.id, "Original task", "", 1).unwrap();
+    store.conversation_set(chief.id, None, "pi", "original", 1).unwrap();
+    store.run_grant_issue("original", chief.id, None, 1, 1).unwrap();
+    assert!(store.conn().execute("UPDATE projects SET specs_variant = 'bogus'", []).is_err());
     // The folder of a project now holds another, with its own short name and a Chief of the
     // same name; a short name is still its project's alone.
     let twin = store.project_add("alpha-2", "Alpha again", "/work/shared", 100).unwrap();
-    assert_eq!((twin.id, twin.dir.as_str()), (5, "/work/shared"));
+    assert_eq!((twin.id, twin.dir.as_str()), (2, "/work/shared"));
     assert!(store.project_add("alpha", "Not again", "/work/elsewhere", 101).is_err());
     let twin_chief = store.member_add(&member(twin.id, "chief", MemberRole::Chief, "p-twin-chief"), 102).unwrap();
     let twin_task = store.task_add(twin.id, "Twin task", "Beside the first", 103).unwrap();
@@ -1332,9 +601,10 @@ fn a_populated_store_of_layout_39_brought_up_keeps_every_row_and_lets_projects_s
         subject_member_id: None,
     };
     let twin_note = store.message_add(&twin_note, 104).unwrap();
-    // Taking one board away leaves the other in its folder, and the third, as they were.
-    store.project_remove(1).unwrap();
-    assert_eq!(store.projects().unwrap().iter().map(|p| p.id).collect::<Vec<_>>(), [4, 5]);
+    store.conversation_set(twin_chief.id, None, "pi", "twin", 1).unwrap();
+    store.run_grant_issue("twin", twin_chief.id, None, 1, 1).unwrap();
+    store.project_remove(first.id).unwrap();
+    assert_eq!(store.projects().unwrap(), std::slice::from_ref(&twin));
     assert_eq!(store.members(twin.id).unwrap(), std::slice::from_ref(&twin_chief));
     assert_eq!(
         store.tasks(twin.id).unwrap().iter().map(|t| (t.id, t.title.as_str())).collect::<Vec<_>>(),
@@ -1342,9 +612,6 @@ fn a_populated_store_of_layout_39_brought_up_keeps_every_row_and_lets_projects_s
     );
     assert_eq!(store.messages_of(twin.id).unwrap(), std::slice::from_ref(&twin_note));
     assert_eq!(store.unread_for_member(twin_chief.id).unwrap(), [twin_note]);
-    assert_eq!(store.members(4).unwrap().iter().map(|m| m.pass.as_str()).collect::<Vec<_>>(), ["p-beta-chief"]);
-    assert_eq!(store.tasks(4).unwrap().iter().map(|t| t.id).collect::<Vec<_>>(), [5]);
-    assert_eq!(store.messages_of(4).unwrap().iter().map(|m| m.id).collect::<Vec<_>>(), [7]);
     let conn = store.conn();
     let column = |sql: &str| -> Vec<String> {
         conn.prepare(sql).unwrap().query_map([], |row| row.get(0)).unwrap().map(Result::unwrap).collect()
@@ -1353,8 +620,8 @@ fn a_populated_store_of_layout_39_brought_up_keeps_every_row_and_lets_projects_s
         assert!(column(&format!("SELECT id FROM {table} WHERE project_id = 1")).is_empty(), "{table}");
     }
     // What hung off its members and tasks went with them.
-    assert_eq!(column("SELECT token FROM run_grants"), ["grant-beta"]);
-    assert_eq!(column("SELECT name FROM conversations"), ["conv-beta-chief"]);
+    assert_eq!(column("SELECT token FROM run_grants"), ["twin"]);
+    assert_eq!(column("SELECT name FROM conversations"), ["twin"]);
     assert_eq!(conn.prepare("PRAGMA foreign_key_check").unwrap().query_map([], |_| Ok(())).unwrap().count(), 0);
 }
 
@@ -1441,118 +708,16 @@ fn a_deleted_task_is_named_by_its_history_alone() {
     assert!(plan.contains("messages_of_project_task"), "{plan}");
 }
 
-/// A store whose row points at none is not brought up: the open is refused, naming the row, and
-/// the store stays of its layout as it was. Once the row is put right, it is brought up.
-#[test]
-fn a_store_whose_row_points_at_none_is_not_brought_up_and_stays_as_it_was() {
-    let tmp = tempfile::tempdir().unwrap();
-    let path = tmp.path().join("board.sqlite3");
-    a_store_of_layout(&path, 39);
-    let conn = Connection::open(&path).unwrap();
-    // Written past the keys, as no build of the board writes it.
-    conn.execute_batch(
-        "PRAGMA foreign_keys = OFF;
-         INSERT INTO members (id, project_id, name, role, harness, args, pass, created_at_ms)
-           VALUES (9, 99, 'lost', 'worker', 'pi', '[]', 'p-lost', 1);",
-    )
-    .unwrap();
-    drop(conn);
-    match Ledger::open(&path).err() {
-        Some(LedgerError::Unknown(why)) => assert!(why.contains("members row 9 → projects"), "{why}"),
-        other => panic!("{other:?}"),
-    }
-    let conn = Connection::open(&path).unwrap();
-    assert_eq!(conn.query_row("PRAGMA user_version", [], |row| row.get::<_, i64>(0)).unwrap(), 39);
-    let made_again: i64 = conn
-        .query_row("SELECT COUNT(*) FROM sqlite_master WHERE sql LIKE '%projects_new%'", [], |row| row.get(0))
-        .unwrap();
-    assert_eq!(made_again, 0);
-    // Its folder is still one project's alone, as layout 39 has it.
-    assert!(conn
-        .execute("INSERT INTO projects (slug, name, dir, created_at_ms) VALUES ('twin', 'Twin', '/work/kept', 2)", [])
-        .is_err());
-    conn.execute("DELETE FROM members WHERE id = 9", []).unwrap();
-    drop(conn);
-    let store = Ledger::open(&path).unwrap();
-    assert_eq!(store.project_add("twin", "Twin", "/work/kept", 2).unwrap().dir, "/work/kept");
-}
-
-/// A store of either build of layout 26, with messages of every kind it could hold: none
-/// needed approval, one approved, one waiting for approval, one declined, and (the second
-/// build) a hand-over a later Switch replaced. Brought up, each is there as it was written;
-/// what waited is brought, what was declined or replaced is kept and never brought.
-#[test]
-fn a_store_of_either_build_of_layout_26_is_brought_up_with_its_messages_intact() {
-    for (file, replaced) in [("26", false), ("26-e930be0", true)] {
-        let tmp = tempfile::tempdir().unwrap();
-        let path = tmp.path().join("board.sqlite3");
-        a_store_of_layout_file(&path, 26, file);
-        let conn = Connection::open(&path).unwrap();
-        conn.execute_batch(
-            "INSERT INTO members (id, project_id, name, role, harness, args, pass, created_at_ms) VALUES (2, 1, 'lead1', 'lead', 'pi', '[]', 'p-2', 1);
-             INSERT INTO messages (project_id, to_member, from_member, task_id, kind, body, created_at_ms, approval) VALUES
-               (1, 2, NULL, NULL, 'note', 'From the person.', 2, 0),
-               (1, 1, 2, 1, 'task', 'Approved, and brought.', 3, 2),
-               (1, 1, 2, 2, 'task', 'Waiting for approval.', 4, 1),
-               (1, 1, 2, 3, 'task', 'Declined.', 5, 3);",
-        )
-        .unwrap();
-        if replaced {
-            conn.execute_batch(
-                "INSERT INTO messages (project_id, to_member, from_board, kind, body, created_at_ms, superseded) VALUES
-                   (1, 2, 1, 'handover', 'A hand-over replaced.', 6, 1);",
-            )
-            .unwrap();
-        }
-        let before: Vec<(i64, String)> = conn
-            .prepare("SELECT id, body FROM messages ORDER BY id")
-            .unwrap()
-            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
-            .unwrap()
-            .map(Result::unwrap)
-            .collect();
-        drop(conn);
-        let store = Ledger::open(&path).unwrap();
-        let after: Vec<Message> = store.messages_of(1).unwrap();
-        assert_eq!(after.iter().map(|m| (m.id, m.body.clone())).collect::<Vec<_>>(), before, "{file}");
-        let withheld = |body: &str| after.iter().find(|m| m.body == body).unwrap().withheld;
-        assert_eq!(withheld("Approved, and brought."), None, "{file}");
-        assert_eq!(withheld("Waiting for approval."), None, "{file}");
-        assert_eq!(withheld("Declined."), Some(Withheld::Declined), "{file}");
-        if replaced {
-            assert_eq!(withheld("A hand-over replaced."), Some(Withheld::Replaced));
-        }
-        // What waited is now brought to its member; what was declined is not.
-        let unread: Vec<String> = store.unread_for_member(1).unwrap().into_iter().map(|m| m.body).collect();
-        assert!(
-            unread.contains(&"Waiting for approval.".to_owned()) && !unread.contains(&"Declined.".to_owned()),
-            "{file}: {unread:?}"
-        );
-    }
-}
-
-#[test]
-fn a_store_from_a_newer_consensflow_is_not_opened() {
-    let tmp = tempfile::tempdir().unwrap();
-    let path = tmp.path().join("board.sqlite3");
-    drop(Ledger::open(&path).unwrap());
-    for newer in [SCHEMA_VERSION + 1, 99] {
-        Connection::open(&path).unwrap().pragma_update(None, "user_version", newer).unwrap();
-        let refused = Ledger::open(&path).err().expect("a store of a newer layout was opened");
-        assert!(matches!(refused, LedgerError::Newer { found, known: SCHEMA_VERSION } if found == newer));
-    }
-}
-
 fn said(who: Sayer, text: &str, at_ms: Option<u64>) -> SaidLine {
     SaidLine { id: 0, who, text: text.to_owned(), at_ms }
 }
 
-/// A store with a lead, and a copy of its conversation `c1` on pi.
-fn a_lead() -> (Ledger, i64) {
+/// A store with a chief, and a copy of its conversation `c1` on pi.
+fn a_chief() -> (Ledger, i64) {
     let ledger = Ledger::in_memory().unwrap();
     let project = ledger.project_add("demo", "Demo", "/work/demo", 1).unwrap();
-    let lead = ledger.member_add(&member(project.id, "lead1", MemberRole::Lead, "pass-l"), 1).unwrap();
-    (ledger, lead.id)
+    let chief = ledger.member_add(&member(project.id, "chief", MemberRole::Chief, "pass-c"), 1).unwrap();
+    (ledger, chief.id)
 }
 
 fn copy<'a>(member_id: i64, lines: Option<&'a [SaidLine]>, from_start: bool, missing: Option<&'a str>) -> SaidCopy<'a> {
@@ -1565,7 +730,7 @@ fn words(ledger: &Ledger, member_id: i64) -> Vec<String> {
 
 #[test]
 fn a_conversation_copied_again_keeps_each_line_once_a_line_said_twice_twice_and_a_reply_that_grew_grown() {
-    let (ledger, lead) = a_lead();
+    let (ledger, chief) = a_chief();
     let first = [
         said(Sayer::Person, "Shall we call it quill?", None),
         said(Sayer::Agent, "Yes", None),
@@ -1573,45 +738,49 @@ fn a_conversation_copied_again_keeps_each_line_once_a_line_said_twice_twice_and_
         said(Sayer::Person, "yes", None),
         said(Sayer::Agent, "Quill it is, with", Some(5)),
     ];
-    assert_eq!(ledger.said_copy(&copy(lead, Some(&first), true, None), 10).unwrap(), 5);
-    assert_eq!(ledger.said_copy(&copy(lead, Some(&first), true, None), 11).unwrap(), 0, "nothing new, nothing doubled");
+    assert_eq!(ledger.said_copy(&copy(chief, Some(&first), true, None), 10).unwrap(), 5);
+    assert_eq!(
+        ledger.said_copy(&copy(chief, Some(&first), true, None), 11).unwrap(),
+        0,
+        "nothing new, nothing doubled"
+    );
     let mut grown = first.to_vec();
     grown[4].text = "Quill it is, with tests first.".to_owned();
     grown.push(said(Sayer::Person, "Good.", Some(6)));
-    assert_eq!(ledger.said_copy(&copy(lead, Some(&grown), true, None), 12).unwrap(), 2);
+    assert_eq!(ledger.said_copy(&copy(chief, Some(&grown), true, None), 12).unwrap(), 2);
     assert_eq!(
-        words(&ledger, lead),
+        words(&ledger, chief),
         ["Shall we call it quill?", "Yes", "yes", "yes", "Quill it is, with tests first.", "Good."]
     );
-    let kept = ledger.said_of(lead).unwrap();
+    let kept = ledger.said_of(chief).unwrap();
     assert_eq!((kept.len(), kept[0].copied_at_ms, kept[0].missing.as_deref()), (1, Some(12), None));
     assert_eq!(kept[0].lines[5].who, Sayer::Person);
 }
 
 #[test]
 fn a_record_rewritten_or_shortened_keeps_what_was_copied_of_it_and_adds_what_it_says_now_after() {
-    let (ledger, lead) = a_lead();
+    let (ledger, chief) = a_chief();
     let first = [said(Sayer::Person, "We decided: Postgres.", Some(1)), said(Sayer::Agent, "Noted.", Some(2))];
-    ledger.said_copy(&copy(lead, Some(&first), true, None), 10).unwrap();
+    ledger.said_copy(&copy(chief, Some(&first), true, None), 10).unwrap();
     // The harness rewrote its record (a conversation taken up again): a different second line.
     let rewritten = [
         said(Sayer::Person, "We decided: Postgres.", Some(1)),
         said(Sayer::Summary, "The person chose Postgres.", Some(3)),
     ];
-    assert_eq!(ledger.said_copy(&copy(lead, Some(&rewritten), true, None), 11).unwrap(), 1);
-    assert_eq!(words(&ledger, lead), ["We decided: Postgres.", "Noted.", "The person chose Postgres."]);
+    assert_eq!(ledger.said_copy(&copy(chief, Some(&rewritten), true, None), 11).unwrap(), 1);
+    assert_eq!(words(&ledger, chief), ["We decided: Postgres.", "Noted.", "The person chose Postgres."]);
     // Shortened to its first line: nothing is lost, and a line at a freed place is new.
-    ledger.said_copy(&copy(lead, Some(&rewritten[..1]), true, None), 12).unwrap();
+    ledger.said_copy(&copy(chief, Some(&rewritten[..1]), true, None), 12).unwrap();
     let after = [said(Sayer::Person, "We decided: Postgres.", Some(1)), said(Sayer::Agent, "Again.", Some(4))];
-    assert_eq!(ledger.said_copy(&copy(lead, Some(&after), true, None), 13).unwrap(), 1);
-    assert_eq!(words(&ledger, lead), ["We decided: Postgres.", "Noted.", "The person chose Postgres.", "Again."]);
+    assert_eq!(ledger.said_copy(&copy(chief, Some(&after), true, None), 13).unwrap(), 1);
+    assert_eq!(words(&ledger, chief), ["We decided: Postgres.", "Noted.", "The person chose Postgres.", "Again."]);
 }
 
 /// The agent's tool calls and its reasoning are kept as such, an unreadable reasoning with
 /// no words; a line whose kind a later build added is read past by this one.
 #[test]
 fn a_tool_call_and_reasoning_are_kept_as_such_and_a_kind_unknown_here_is_read_past() {
-    let (ledger, lead) = a_lead();
+    let (ledger, chief) = a_chief();
     let lines = [
         said(Sayer::Person, "Read the notes.", Some(1)),
         said(Sayer::Reasoning, "", Some(2)),
@@ -1619,22 +788,22 @@ fn a_tool_call_and_reasoning_are_kept_as_such_and_a_kind_unknown_here_is_read_pa
         said(Sayer::Tool, "Read file_path: notes.txt", Some(4)),
         said(Sayer::Agent, "Read.", Some(5)),
     ];
-    assert_eq!(ledger.said_copy(&copy(lead, Some(&lines), true, None), 10).unwrap(), 5);
-    let stored = ledger.said_of(lead).unwrap();
+    assert_eq!(ledger.said_copy(&copy(chief, Some(&lines), true, None), 10).unwrap(), 5);
+    let stored = ledger.said_of(chief).unwrap();
     assert!(stored[0].lines.iter().all(|l| l.id > 0), "durable SQLite row ids populated");
     let stripped: Vec<SaidLine> = stored[0].lines.iter().map(|l| SaidLine { id: 0, ..l.clone() }).collect();
     assert_eq!(stripped, lines);
-    assert_eq!(ledger.said_copy(&copy(lead, Some(&lines), true, None), 11).unwrap(), 0);
+    assert_eq!(ledger.said_copy(&copy(chief, Some(&lines), true, None), 11).unwrap(), 0);
     ledger
         .conn()
         .execute(
             "INSERT INTO said (member_id, harness, conversation, place, who, text, at_ms, copied_at_ms)
              VALUES (?1, 'pi', 'c1', 5, 'a-later-kind', 'x', 6, 12)",
-            [lead],
+            [chief],
         )
         .unwrap();
     let after: Vec<SaidLine> =
-        ledger.said_of(lead).unwrap()[0].lines.iter().map(|l| SaidLine { id: 0, ..l.clone() }).collect();
+        ledger.said_of(chief).unwrap()[0].lines.iter().map(|l| SaidLine { id: 0, ..l.clone() }).collect();
     assert_eq!(after, lines);
 }
 
@@ -1643,29 +812,29 @@ fn a_tool_call_and_reasoning_are_kept_as_such_and_a_kind_unknown_here_is_read_pa
 /// lines after it, the same, are not kept twice.
 #[test]
 fn a_reply_rewritten_in_the_middle_keeps_its_old_words_once_and_the_lines_after_it_once() {
-    let (ledger, lead) = a_lead();
+    let (ledger, chief) = a_chief();
     let first = [
         said(Sayer::Person, "Pick a name.", Some(1)),
         said(Sayer::Agent, "Quill, I think.", Some(2)),
         said(Sayer::Person, "Agreed.", Some(3)),
         said(Sayer::Agent, "Done.", Some(4)),
     ];
-    ledger.said_copy(&copy(lead, Some(&first), true, None), 10).unwrap();
+    ledger.said_copy(&copy(chief, Some(&first), true, None), 10).unwrap();
     let mut rewritten = first.clone();
     rewritten[1] = said(Sayer::Agent, "Plume.", Some(5));
-    assert_eq!(ledger.said_copy(&copy(lead, Some(&rewritten), true, None), 11).unwrap(), 1);
-    assert_eq!(words(&ledger, lead), ["Pick a name.", "Quill, I think.", "Agreed.", "Done.", "Plume."]);
+    assert_eq!(ledger.said_copy(&copy(chief, Some(&rewritten), true, None), 11).unwrap(), 1);
+    assert_eq!(words(&ledger, chief), ["Pick a name.", "Quill, I think.", "Agreed.", "Done.", "Plume."]);
     // Copied again, nothing changes; a line put in before the others moves them, and they
     // are still kept once.
-    assert_eq!(ledger.said_copy(&copy(lead, Some(&rewritten), true, None), 12).unwrap(), 0);
+    assert_eq!(ledger.said_copy(&copy(chief, Some(&rewritten), true, None), 12).unwrap(), 0);
     let mut put_in = rewritten.to_vec();
     put_in.insert(1, said(Sayer::Summary, "The person wants a name.", Some(6)));
-    assert_eq!(ledger.said_copy(&copy(lead, Some(&put_in), true, None), 13).unwrap(), 1);
+    assert_eq!(ledger.said_copy(&copy(chief, Some(&put_in), true, None), 13).unwrap(), 1);
     assert_eq!(
-        words(&ledger, lead),
+        words(&ledger, chief),
         ["Pick a name.", "Quill, I think.", "Agreed.", "Done.", "Plume.", "The person wants a name."]
     );
-    assert_eq!(ledger.said_copy(&copy(lead, Some(&put_in), true, None), 14).unwrap(), 0);
+    assert_eq!(ledger.said_copy(&copy(chief, Some(&put_in), true, None), 14).unwrap(), 0);
 }
 
 /// A line an earlier build kept with a value masked (`BFR-09`), that the record still says, is
@@ -1673,25 +842,25 @@ fn a_reply_rewritten_in_the_middle_keeps_its_old_words_once_and_the_lines_after_
 /// another time, is not, and is kept as it was beside the new one.
 #[test]
 fn a_line_kept_masked_by_an_earlier_build_is_healed_in_place_where_the_record_still_says_it() {
-    let (ledger, lead) = a_lead();
+    let (ledger, chief) = a_chief();
     let first = [
         said(Sayer::Person, "Keep commit [masked], not 749471d.", Some(1)),
         said(Sayer::Agent, "Its id is [masked]; key [masked] gone.", Some(2)),
         said(Sayer::Agent, "Done.", Some(3)),
     ];
-    ledger.said_copy(&copy(lead, Some(&first), true, None), 10).unwrap();
-    let ids = |ledger: &Ledger| ledger.said_of(lead).unwrap()[0].lines.iter().map(|l| l.id).collect::<Vec<_>>();
+    ledger.said_copy(&copy(chief, Some(&first), true, None), 10).unwrap();
+    let ids = |ledger: &Ledger| ledger.said_of(chief).unwrap()[0].lines.iter().map(|l| l.id).collect::<Vec<_>>();
     let before = ids(&ledger);
     let now = [
         said(Sayer::Person, "Keep commit 749471d0c3d2e1f4a5b6c7d8e9f0a1b2c3d4e5f6, not 749471d.", Some(1)),
         said(Sayer::Agent, "Its id is 019a7c2e-4b1d-7f3a; key sk-live-abc gone.", Some(2)),
         said(Sayer::Agent, "Done.", Some(3)),
     ];
-    assert_eq!(ledger.said_copy(&copy(lead, Some(&now), true, None), 11).unwrap(), 2);
+    assert_eq!(ledger.said_copy(&copy(chief, Some(&now), true, None), 11).unwrap(), 2);
     assert_eq!(ids(&ledger), before, "healed in place: same rows, same order");
     let texts: Vec<String> = now.iter().map(|line| line.text.clone()).collect();
-    assert_eq!(words(&ledger, lead), texts);
-    assert_eq!(ledger.said_copy(&copy(lead, Some(&now), true, None), 12).unwrap(), 0);
+    assert_eq!(words(&ledger, chief), texts);
+    assert_eq!(ledger.said_copy(&copy(chief, Some(&now), true, None), 12).unwrap(), 0);
 
     // Not healed: other words around the mask, another sayer, another time.
     for (kept, read) in [
@@ -1702,10 +871,10 @@ fn a_line_kept_masked_by_an_earlier_build_is_healed_in_place_where_the_record_st
         (said(Sayer::Person, "Keep [masked] now.", Some(1)), said(Sayer::Agent, "Keep abc now.", Some(1))),
         (said(Sayer::Person, "Keep [masked] now.", Some(1)), said(Sayer::Person, "Keep abc now.", Some(9))),
     ] {
-        let (ledger, lead) = a_lead();
-        ledger.said_copy(&copy(lead, Some(std::slice::from_ref(&kept)), true, None), 10).unwrap();
-        assert_eq!(ledger.said_copy(&copy(lead, Some(std::slice::from_ref(&read)), true, None), 11).unwrap(), 1);
-        assert_eq!(words(&ledger, lead), [kept.text.clone(), read.text.clone()], "{read:?}");
+        let (ledger, chief) = a_chief();
+        ledger.said_copy(&copy(chief, Some(std::slice::from_ref(&kept)), true, None), 10).unwrap();
+        assert_eq!(ledger.said_copy(&copy(chief, Some(std::slice::from_ref(&read)), true, None), 11).unwrap(), 1);
+        assert_eq!(words(&ledger, chief), [kept.text.clone(), read.text.clone()], "{read:?}");
     }
 }
 
@@ -1715,15 +884,15 @@ fn a_line_kept_masked_by_an_earlier_build_is_healed_in_place_where_the_record_st
 /// beside its new one; the person's line is not added again at the end.
 #[test]
 fn a_line_kept_masked_after_a_line_that_changed_its_form_is_healed_in_place_and_not_added_again() {
-    let (ledger, lead) = a_lead();
+    let (ledger, chief) = a_chief();
     let sha = "749471d0c3d2e1f4a5b6c7d8e9f0a1b2c3d4e5f6";
     let first = [
         said(Sayer::Tool, "Bash command: git show [masked] --stat…", Some(1)),
         said(Sayer::Person, "Ship [masked].", Some(2)),
         said(Sayer::Agent, "Done.", Some(3)),
     ];
-    ledger.said_copy(&copy(lead, Some(&first), true, None), 10).unwrap();
-    let ids = |ledger: &Ledger| ledger.said_of(lead).unwrap()[0].lines.iter().map(|l| l.id).collect::<Vec<_>>();
+    ledger.said_copy(&copy(chief, Some(&first), true, None), 10).unwrap();
+    let ids = |ledger: &Ledger| ledger.said_of(chief).unwrap()[0].lines.iter().map(|l| l.id).collect::<Vec<_>>();
     let before = ids(&ledger);
     let now = [
         said(Sayer::Tool, &format!("Bash command: git show {sha} --stat --format=%H"), Some(1)),
@@ -1731,40 +900,40 @@ fn a_line_kept_masked_after_a_line_that_changed_its_form_is_healed_in_place_and_
         said(Sayer::Agent, "Done.", Some(3)),
     ];
     // The tool call's new form added; the person's line healed.
-    assert_eq!(ledger.said_copy(&copy(lead, Some(&now), true, None), 11).unwrap(), 2);
+    assert_eq!(ledger.said_copy(&copy(chief, Some(&now), true, None), 11).unwrap(), 2);
     let after = ids(&ledger);
     assert_eq!(after[..3], before[..], "the rows kept, in their order");
     assert_eq!(after.len(), 4);
     assert_eq!(
-        words(&ledger, lead),
+        words(&ledger, chief),
         [first[0].text.clone(), now[1].text.clone(), now[2].text.clone(), now[0].text.clone()]
     );
-    assert_eq!(ledger.said_copy(&copy(lead, Some(&now), true, None), 12).unwrap(), 0);
+    assert_eq!(ledger.said_copy(&copy(chief, Some(&now), true, None), 12).unwrap(), 0);
     assert_eq!(ids(&ledger), after);
 }
 
 #[test]
 fn a_record_read_only_at_its_end_adds_the_lines_not_kept_yet_and_says_what_is_missing() {
-    let (ledger, lead) = a_lead();
+    let (ledger, chief) = a_chief();
     let start = [said(Sayer::Person, "First.", Some(1)), said(Sayer::Agent, "One.", Some(2))];
-    ledger.said_copy(&copy(lead, Some(&start), true, None), 10).unwrap();
+    ledger.said_copy(&copy(chief, Some(&start), true, None), 10).unwrap();
     let end = [said(Sayer::Agent, "One.", Some(2)), said(Sayer::Person, "Then.", Some(3))];
     let why = "its record is larger than 64 MiB: only its last 64 MiB was read";
-    assert_eq!(ledger.said_copy(&copy(lead, Some(&end), false, Some(why)), 11).unwrap(), 1);
-    assert_eq!(words(&ledger, lead), ["First.", "One.", "Then."]);
-    assert_eq!(ledger.said_of(lead).unwrap()[0].missing.as_deref(), Some(why));
+    assert_eq!(ledger.said_copy(&copy(chief, Some(&end), false, Some(why)), 11).unwrap(), 1);
+    assert_eq!(words(&ledger, chief), ["First.", "One.", "Then."]);
+    assert_eq!(ledger.said_of(chief).unwrap()[0].missing.as_deref(), Some(why));
 }
 
 #[test]
 fn a_record_that_cannot_be_read_leaves_what_was_copied_and_says_why() {
-    let (ledger, lead) = a_lead();
+    let (ledger, chief) = a_chief();
     let lines = [said(Sayer::Person, "Keep this.", Some(1))];
-    ledger.said_copy(&copy(lead, Some(&lines), true, None), 10).unwrap();
+    ledger.said_copy(&copy(chief, Some(&lines), true, None), 10).unwrap();
     let why = "its record was not found under /home/me/.pi/agent/sessions";
-    assert_eq!(ledger.said_copy(&copy(lead, None, true, Some(why)), 11).unwrap(), 0);
-    let kept = ledger.said_of(lead).unwrap();
+    assert_eq!(ledger.said_copy(&copy(chief, None, true, Some(why)), 11).unwrap(), 0);
+    let kept = ledger.said_of(chief).unwrap();
     assert_eq!(
-        (words(&ledger, lead), kept[0].missing.as_deref(), kept[0].copied_at_ms),
+        (words(&ledger, chief), kept[0].missing.as_deref(), kept[0].copied_at_ms),
         (vec!["Keep this.".to_owned()], Some(why), Some(11))
     );
     // A conversation of which nothing could ever be read is there, with why.
@@ -1772,28 +941,14 @@ fn a_record_that_cannot_be_read_leaves_what_was_copied_and_says_why() {
         conversation: "c2",
         lines: None,
         missing: Some("no record of devin's is read"),
-        ..copy(lead, None, true, None)
+        ..copy(chief, None, true, None)
     };
     ledger.said_copy(&never, 12).unwrap();
-    let both = ledger.said_of(lead).unwrap();
+    let both = ledger.said_of(chief).unwrap();
     assert_eq!(
         both.iter().map(|one| (one.conversation.as_str(), one.lines.len())).collect::<Vec<_>>(),
         [("c1", 1), ("c2", 0)]
     );
-}
-
-/// The owner's next build brings his board up from layout 29: what was said starts empty, and
-/// is copied from then on.
-#[test]
-fn a_store_of_layout_29_brought_up_keeps_its_team_and_copies_what_its_coordinators_say() {
-    let tmp = tempfile::tempdir().unwrap();
-    let path = tmp.path().join("board.sqlite3");
-    a_store_of_layout(&path, 29);
-    let store = Ledger::open(&path).unwrap();
-    assert_eq!(store.members(1).unwrap()[0].name, "w1");
-    assert_eq!(store.said_of(1).unwrap(), []);
-    let lines = [said(Sayer::Person, "Decided.", Some(1))];
-    assert_eq!(store.said_copy(&copy(1, Some(&lines), true, None), 2).unwrap(), 1);
 }
 
 #[test]
@@ -1815,11 +970,11 @@ fn nested_atomic_uses_savepoints_so_inner_errors_do_not_leak_writes() {
 }
 
 #[test]
-fn layout_31_tables_and_pragmas_work() {
+fn run_grants_receipts_cooldowns_dependencies_and_read_only_health() {
     let tmp = tempfile::tempdir().unwrap();
     let path = tmp.path().join("board.sqlite3");
-    a_store_of_layout(&path, 30);
     let store = Ledger::open(&path).unwrap();
+    seed_work(&store);
     let timeout: i64 = store.conn().query_row("PRAGMA busy_timeout", [], |r| r.get(0)).unwrap();
     assert_eq!(timeout, 5000);
 
@@ -1841,9 +996,7 @@ fn layout_31_tables_and_pragmas_work() {
     assert!(store.member_cooldown_active(1, 500).unwrap().is_none());
     store.member_cooldown_clear(1).unwrap();
 
-    // Parent feature & dependencies
-    store.task_set_parent_feature(2, Some(1)).unwrap();
-    assert_eq!(store.task(2).unwrap().unwrap().parent_feature_id, Some(1));
+    // Dependencies
     store.task_dependencies_add(3, &[1, 2]).unwrap();
     assert_eq!(store.task_dependencies_of(3).unwrap(), [1, 2]);
     assert_eq!(store.task_dependents_of(1).unwrap(), [3]);
@@ -1862,39 +1015,19 @@ fn layout_31_tables_and_pragmas_work() {
     assert_eq!(health.schema_version, SCHEMA_VERSION);
     assert!(health.integrity_ok);
     assert_eq!(health.projects_count, 1);
+    assert_eq!(health.open_tasks_count, 1);
+    assert_eq!(health.active_run_grants, 0);
+    assert_eq!(health.pending_handoffs, 0);
 }
 
 #[test]
-fn layout_31_upgrades_to_32_flattening_multi_role_members_and_archiving_task_conversations() {
-    let tmp = tempfile::tempdir().unwrap();
-    let path = tmp.path().join("board.sqlite3");
-    a_store_of_layout(&path, 31);
-    {
-        let conn = Connection::open(&path).unwrap();
-        // Legacy two-role member holding a task under its second role (`reviewer`), plus a backup.
-        conn.execute_batch(
-            "UPDATE members SET tier = 'standard', roles = '[\"worker\",\"reviewer\"]' WHERE id = 1;
-             INSERT INTO members (id, project_id, name, role, harness, args, pass, created_at_ms, tier, roles, backup_of)
-               VALUES (2, 1, 'w1-backup', 'worker', 'pi', '[]', 'p-2', 2, 'standard', '[]', 1);
-             UPDATE tasks SET route_role = 'reviewer', route_tier = 'standard' WHERE id = 1;",
-        )
-        .unwrap();
-    }
-    let store = Ledger::open(&path).unwrap();
+fn task_conversation_archive_and_continuation_preserve_the_model_and_harness() {
+    let store = Ledger::in_memory().unwrap();
+    seed_work(&store);
     let w1 = store.member(1).unwrap().unwrap();
-    assert_eq!(w1.role, MemberRole::Worker);
-    assert_eq!(w1.roles, vec![MemberRole::Worker], "multi-role flattened to primary role");
     assert_eq!(w1.slots(), vec![(MemberRole::Worker, Some(Tier::Standard))]);
     assert!(w1.holds(MemberRole::Worker, Some(Tier::Standard)));
     assert!(!w1.holds(MemberRole::Reviewer, Some(Tier::Standard)));
-    // Task held under its former second role stays intact and assigned to w1.
-    let t1 = store.task(1).unwrap().unwrap();
-    assert_eq!(t1.assignee, Some(1));
-    assert_eq!(t1.route.map(|r| r.role), Some(MemberRole::Reviewer));
-    // The historical role survives removal, without an active slot.
-    let backup = store.member(2).unwrap().unwrap();
-    assert_eq!(backup.roles, vec![MemberRole::Worker]);
-    assert!(backup.left && backup.slots().is_empty());
 
     // Task conversation archiving & lookup for `--after` and Worker History (`A2-04`).
     store.conversation_set(1, Some(1), "codex", "sess-t1", 100).unwrap();
@@ -1916,86 +1049,16 @@ fn layout_31_upgrades_to_32_flattening_multi_role_members_and_archiving_task_con
 }
 
 #[test]
-fn a_store_of_layout_33_upgrades_cleanly_to_34() {
-    let tmp = tempfile::tempdir().unwrap();
-    let path = tmp.path().join("board.sqlite3");
-    a_store_of_layout(&path, 33);
-    {
-        let conn = Connection::open(&path).unwrap();
-        conn.execute_batch(
-            "-- Project 1 (has active Chief): lead with own_hands=1, backup lead, counsel draft -> lead, stale named_role, pending switch.
-             INSERT INTO members (id, project_id, name, role, harness, args, pass, created_at_ms, own_hands)
-               VALUES (2, 1, 'chief', 'chief', 'claude', '[]', 'p-chief', 2, 1);
-             INSERT INTO members (id, project_id, name, role, harness, args, pass, created_at_ms, own_hands)
-               VALUES (3, 1, 'lead1', 'lead', 'claude', '[]', 'p-lead1', 3, 1);
-             INSERT INTO members (id, project_id, name, role, harness, args, pass, created_at_ms, backup_of)
-               VALUES (4, 1, 'lead1-backup', 'lead', 'codex', '[]', 'p-lead1-bk', 4, 3);
-             INSERT INTO members (id, project_id, name, role, harness, args, pass, created_at_ms)
-               VALUES (5, 1, 'counsel', 'counsel', 'pi', '[]', 'p-counsel', 5);
-             UPDATE tasks SET route_role = 'worker', route_tier = NULL WHERE id = 1;
-             UPDATE tasks SET route_role = 'worker', route_tier = 'standard' WHERE id = 2;
-             INSERT INTO messages (id, project_id, to_member, from_member, kind, body, created_at_ms, withheld)
-               VALUES (10, 1, 3, 5, 'note', 'Check auth edge case.', 10, 3);
-             INSERT INTO messages (id, project_id, to_member, from_member, kind, body, created_at_ms, withheld)
-               VALUES (11, 1, 3, 5, 'note', 'Already delivered.', 11, 0);
-             INSERT INTO switches (member_id, harness, model, effort, model_name, asked_at_ms)
-               VALUES (2, 'codex', 'gpt-5', 'high', 'GPT-5', 20);
-             -- Project 2 (legacy Chief-less): pending Counsel -> Lead draft stays untouched.
-             INSERT INTO projects (id, slug, name, dir, created_at_ms) VALUES (2, 'solo', 'Solo', '/work/solo', 1);
-             INSERT INTO members (id, project_id, name, role, harness, args, pass, created_at_ms, own_hands)
-               VALUES (20, 2, 'lead-solo', 'lead', 'claude', '[]', 'p-ls', 1, 1);
-             INSERT INTO members (id, project_id, name, role, harness, args, pass, created_at_ms)
-               VALUES (21, 2, 'counsel-solo', 'counsel', 'pi', '[]', 'p-cs', 2);
-             INSERT INTO messages (id, project_id, to_member, from_member, kind, body, created_at_ms, withheld)
-               VALUES (20, 2, 20, 21, 'note', 'Keep pending without chief.', 20, 3);",
-        )
-        .unwrap();
-    }
-    let store = Ledger::open(&path).unwrap();
-    let chief = store.member(2).unwrap().unwrap();
-    let lead1 = store.member(3).unwrap().unwrap();
-    let lead1_bk = store.member(4).unwrap().unwrap();
-    assert!(chief.standing() && lead1.standing());
-    // Its former backup is a Lead of its own since layout 47: a standing seat, holding the lead role.
-    assert!(lead1_bk.standing(), "a former Lead backup is a Lead of its own");
-    assert_eq!((lead1_bk.roles.as_slice(), lead1_bk.tier), ([MemberRole::Lead].as_slice(), None));
-    // Legacy tier-less route_role (named_role) cleared; tiered route preserved.
-    assert_eq!(store.task(1).unwrap().unwrap().route, None);
-    assert_eq!(
-        store.task(2).unwrap().unwrap().route,
-        Some(Route { role: MemberRole::Worker, tier: Some(Tier::Standard), asked: None })
-    );
-    // Pending Counsel -> Lead draft moved to active Chief with prefix; delivered note untouched.
-    let moved = store.message(10).unwrap().unwrap();
-    assert_eq!(moved.to, Party::Member(2));
-    assert_eq!(moved.withheld, Some(cf_proto::Withheld::Pending));
-    assert_eq!(moved.body, "Written for @lead1: Check auth edge case.");
-    let delivered = store.message(11).unwrap().unwrap();
-    assert_eq!(delivered.to, Party::Member(3));
-    assert_eq!(delivered.body, "Already delivered.");
-    // Chief-less project keeps its pending draft untouched (refused on approve in engine).
-    let solo_draft = store.message(20).unwrap().unwrap();
-    assert_eq!(solo_draft.to, Party::Member(20));
-    assert_eq!(solo_draft.withheld, Some(cf_proto::Withheld::Pending));
-    // A person's waiting Switch is kept, and one set now round-trips whole.
-    assert!(store.switch_of(2).unwrap().is_some());
-    let switch = Switch {
-        harness: "codex".into(),
-        model: Some("gpt-5".into()),
-        effort: None,
-        model_name: None,
-        asked_at_ms: 99,
-        skip_history: false,
-    };
-    store.switch_set(3, &switch).unwrap();
-    assert_eq!(store.switch_of(3).unwrap(), Some(switch));
-    // Tier-less route (Lead) round-trips and appears in waiting_for_a_slot.
-    let feat = store.task_add(1, "Feature X", "Build X", 50).unwrap();
-    store.task_set_route(feat.id, Some(Route { role: MemberRole::Lead, tier: None, asked: None })).unwrap();
-    store.task_line_up(feat.id, 50).unwrap();
+fn designer_route_keeps_the_assigned_and_requested_tiers() {
+    let store = Ledger::in_memory().unwrap();
+    store.project_add("demo", "Demo", "/demo", 1).unwrap();
+    let task = store.task_add(1, "Image", "Illustrate", 50).unwrap();
+    let route = Route { role: MemberRole::Designer, tier: Tier::Complex, asked: Some(Tier::Light) };
+    store.task_set_route(task.id, Some(route)).unwrap();
+    store.task_line_up(task.id, 50).unwrap();
     let waiting = store.waiting_for_a_slot(1).unwrap();
     assert_eq!(waiting.len(), 1);
-    assert_eq!(waiting[0].route, Some(Route { role: MemberRole::Lead, tier: None, asked: None }));
+    assert_eq!(waiting[0].route, Some(route));
 }
 
 #[test]
@@ -2023,27 +1086,18 @@ fn operation_receipts_prune_deletes_only_what_is_older_than_the_cutoff() {
 }
 
 #[test]
-fn the_pagination_and_receipt_indexes_are_on_a_new_store_and_on_one_brought_up_from_34() {
+fn the_pagination_and_receipt_indexes_are_on_a_new_store() {
     let want = [
-        "index messages_of_project CREATE INDEX messages_of_project ON messages (project_id, id)",
-        "index messages_of_project_task CREATE INDEX messages_of_project_task ON messages \
+        "CREATE INDEX messages_of_project ON messages (project_id, id)",
+        "CREATE INDEX messages_of_project_task ON messages \
          (project_id, coalesce(task_id, archived_task_id), id)",
-        "index operation_receipts_created_at CREATE INDEX operation_receipts_created_at ON operation_receipts (created_at_ms)",
+        "CREATE INDEX operation_receipts_created_at ON operation_receipts (created_at_ms)",
     ];
     let fresh = Ledger::in_memory().unwrap();
     let fresh_layout = layout_of(&fresh.conn());
     for index in want {
         assert!(fresh_layout.iter().any(|line| line == index), "new store lacks {index}");
     }
-    let tmp = tempfile::tempdir().unwrap();
-    let path = tmp.path().join("board.sqlite3");
-    a_store_of_layout(&path, 34);
-    let store = Ledger::open(&path).unwrap();
-    let brought_up = layout_of(&store.conn());
-    for index in want {
-        assert!(brought_up.iter().any(|line| line == index), "layout 34 brought up lacks {index}");
-    }
-    assert_eq!(brought_up, fresh_layout, "layout 34 brought up is the layout a new store has");
 }
 
 #[test]
@@ -2162,7 +1216,7 @@ fn removing_a_project_and_deleting_a_task_scan_no_table_and_build_no_autoindex()
         "UPDATE messages SET reply_to = NULL WHERE project_id = ?1",
         "DELETE FROM messages WHERE project_id = ?1",
         "DELETE FROM earlier_conversations WHERE member_id IN (SELECT id FROM members WHERE project_id = ?1)",
-        "UPDATE tasks SET parent_feature_id = NULL, continue_from_task_id = NULL WHERE project_id = ?1",
+        "UPDATE tasks SET continue_from_task_id = NULL WHERE project_id = ?1",
         "DELETE FROM tasks WHERE project_id = ?1",
         "DELETE FROM members WHERE project_id = ?1",
         "DELETE FROM projects WHERE id = ?1",
@@ -2239,39 +1293,26 @@ fn a_file_backed_store_uses_a_32_mib_page_cache() {
     assert_eq!(cache_size, -32768);
 }
 
-/// Layout 36 -> 37: a Switch waiting in a store of layout 36 is brought up with `skip_history`
-/// off (it writes its hand-over, as it was asked to), and a Switch set afterwards keeps either.
 #[test]
-fn a_store_of_layout_36_upgrades_to_37_with_a_waiting_switch_writing_its_handover() {
+fn waiting_switches_keep_their_history_setting_over_a_reopen() {
     let tmp = tempfile::tempdir().unwrap();
     let path = tmp.path().join("board.sqlite3");
-    a_store_of_layout(&path, 36);
-    {
-        let conn = Connection::open(&path).unwrap();
-        conn.execute_batch(
-            "INSERT INTO members (id, project_id, name, role, harness, args, pass, created_at_ms)
-               VALUES (2, 1, 'chief', 'chief', 'claude', '[]', 'p-chief', 2);
-             INSERT INTO members (id, project_id, name, role, harness, args, pass, created_at_ms)
-               VALUES (3, 1, 'lead1', 'lead', 'claude', '[]', 'p-lead1', 3);
-             INSERT INTO switches (member_id, harness, model, effort, model_name, asked_at_ms, swap, why)
-               VALUES (2, 'codex', 'gpt-5', 'high', 'GPT-5', 20, 0, NULL);",
-        )
-        .unwrap();
-    }
     let store = Ledger::open(&path).unwrap();
-    assert_eq!(store.conn().query_row("PRAGMA user_version", [], |row| row.get::<_, i64>(0)).unwrap(), SCHEMA_VERSION);
-    let waiting = store.switch_of(2).unwrap().unwrap();
-    assert_eq!(
-        waiting,
-        Switch {
-            harness: "codex".into(),
-            model: Some("gpt-5".into()),
-            effort: Some("high".into()),
-            model_name: Some("GPT-5".into()),
-            asked_at_ms: 20,
-            skip_history: false,
-        }
-    );
+    seed_work(&store);
+    store.member_add(&member(1, "chief", MemberRole::Chief, "p-chief"), 2).unwrap();
+    store.member_add(&member(1, "counsel", MemberRole::Counsel, "p-counsel"), 3).unwrap();
+    let waiting = Switch {
+        harness: "codex".into(),
+        model: Some("gpt-5".into()),
+        effort: Some("high".into()),
+        model_name: Some("GPT-5".into()),
+        asked_at_ms: 20,
+        skip_history: false,
+    };
+    store.switch_set(2, &waiting).unwrap();
+    drop(store);
+    let store = Ledger::open(&path).unwrap();
+    assert_eq!(store.switch_of(2).unwrap(), Some(waiting.clone()));
     let fresh = Switch {
         harness: "claude".into(),
         model: None,
@@ -2302,14 +1343,14 @@ fn a_store_of_layout_36_upgrades_to_37_with_a_waiting_switch_writing_its_handove
 fn a_deleted_task_closes_its_unanswered_questions_and_keeps_them_in_the_log() {
     let ledger = Ledger::in_memory().unwrap();
     let project = ledger.project_add("demo", "Demo", "/work/demo", 1).unwrap();
-    let lead = ledger.member_add(&member(project.id, "lead1", MemberRole::Lead, "pass-l"), 1).unwrap();
+    let chief = ledger.member_add(&member(project.id, "chief", MemberRole::Chief, "pass-c"), 1).unwrap();
     let worker = ledger.member_add(&member(project.id, "w1", MemberRole::Worker, "pass-w"), 1).unwrap();
     let gone = ledger.task_add(project.id, "Gone", "Do.", 2).unwrap();
     let other = ledger.task_add(project.id, "Other", "Do.", 2).unwrap();
     let put = |task_id: Option<i64>, kind: MessageKind, body: &str, reply_to: Option<i64>| {
         let (to, from) = match kind {
-            MessageKind::Answer => (Party::Member(worker.id), Party::Member(lead.id)),
-            _ => (Party::Member(lead.id), Party::Member(worker.id)),
+            MessageKind::Answer => (Party::Member(worker.id), Party::Member(chief.id)),
+            _ => (Party::Member(chief.id), Party::Member(worker.id)),
         };
         ledger
             .message_add(
@@ -2339,7 +1380,7 @@ fn a_deleted_task_closes_its_unanswered_questions_and_keeps_them_in_the_log() {
     let kept = after(open.id);
     assert_eq!(
         (kept.task_id, kept.body.as_str(), kept.read_at_ms, kept.withheld, kept.to),
-        (None, "Which file?", Some(9), None, Party::Member(lead.id))
+        (None, "Which file?", Some(9), None, Party::Member(chief.id))
     );
     for id in [open.id, answered.id] {
         assert!(ledger.question_closed(id).unwrap(), "m-{id}");
@@ -2349,7 +1390,7 @@ fn a_deleted_task_closes_its_unanswered_questions_and_keeps_them_in_the_log() {
     }
     assert_eq!((after(answered.id).task_id, after(answered.id).withheld), (None, None));
     assert!(ledger.question_answered(answered.id).unwrap() && !ledger.question_answered(open.id).unwrap());
-    let still: Vec<i64> = ledger.unanswered_questions_to(lead.id).unwrap().iter().map(|m| m.id).collect();
+    let still: Vec<i64> = ledger.unanswered_questions_to(chief.id).unwrap().iter().map(|m| m.id).collect();
     assert_eq!(still, [elsewhere.id, taskless.id]);
     assert!(ledger.messages_of(project.id).unwrap().iter().any(|m| m.id == open.id && m.body == "Which file?"));
     assert!(!ledger.question_closed(i64::MAX).unwrap(), "no such message");
@@ -2436,7 +1477,7 @@ fn role_rules(role: MemberRole, text: &str) -> cf_proto::RoleRules {
 /// opened again, empty blocks left out of the row, and read back in canonical form.
 #[test]
 fn global_rules_read_empty_until_written_and_back_in_role_order() {
-    assert_eq!(crate::schema::SCHEMA_VERSION, 47);
+    assert_eq!(crate::schema::SCHEMA_VERSION, 48);
     let tmp = tempfile::tempdir().unwrap();
     let path = tmp.path().join("board.sqlite3");
     {
@@ -2486,7 +1527,7 @@ fn global_rules_read_empty_until_written_and_back_in_role_order() {
 #[test]
 fn global_rules_skip_what_this_build_does_not_know() {
     let ledger = Ledger::in_memory().unwrap();
-    let later = r#"{"v":2,"all":"Be brief.","later":true,"roles":{"worker":"Test it.","wizard":"Cast.","tester":"","chief":"Plan.","counsel":7,"designer":"Draw.","lead":"Delegate."}}"#;
+    let later = r#"{"v":2,"all":"Be brief.","later":true,"roles":{"worker":"Test it.","wizard":"Cast.","tester":"","chief":"Plan.","counsel":7,"designer":"Draw."}}"#;
     ledger.exec("INSERT INTO app_settings (key, value) VALUES ('global_rules', ?1)", [later]).unwrap();
     assert_eq!(
         ledger.global_rules().unwrap(),
@@ -2494,7 +1535,6 @@ fn global_rules_skip_what_this_build_does_not_know() {
             all: "Be brief.".to_owned(),
             roles: vec![
                 role_rules(MemberRole::Chief, "Plan."),
-                role_rules(MemberRole::Lead, "Delegate."),
                 role_rules(MemberRole::Worker, "Test it."),
                 role_rules(MemberRole::Designer, "Draw."),
             ],
@@ -2552,18 +1592,13 @@ fn a_global_rules_save_keeps_what_it_does_not_change_of_a_later_builds_row() {
     assert_eq!(stored_global_rules(&ledger), serde_json::json!([1]));
 }
 
-/// A store of layout 37 brought up to 38 (`T-606`): every message keeps its body and its state,
-/// at revision 0, a draft waiting for approval among them; only a draft that still waits is
-/// written again, by its own Counsel, to its own Chief, in its own project; and the person's
-/// approval releases it only as of the revision reviewed.
 #[test]
-fn a_store_of_layout_37_brought_up_keeps_its_drafts_and_binds_approval_to_a_revision() {
-    let tmp = tempfile::tempdir().unwrap();
-    let path = tmp.path().join("board.sqlite3");
-    a_store_of_layout(&path, 37);
-    {
-        let conn = Connection::open(&path).unwrap();
-        conn.execute_batch(
+fn drafts_bind_approval_to_the_reviewed_revision() {
+    let store = Ledger::in_memory().unwrap();
+    seed_work(&store);
+    store
+        .conn()
+        .execute_batch(
             "INSERT INTO members (id, project_id, name, role, harness, args, pass, created_at_ms)
                VALUES (2, 1, 'chief', 'chief', 'claude', '[]', 'p-chief', 2),
                       (3, 1, 'counsel', 'counsel', 'claude', '[]', 'p-counsel', 3),
@@ -2575,8 +1610,6 @@ fn a_store_of_layout_37_brought_up_keeps_its_drafts_and_binds_approval_to_a_revi
                       (13, 1, 2, 4, 'note', 'Sibling draft.', 13, 3);",
         )
         .unwrap();
-    }
-    let store = Ledger::open(&path).unwrap();
     let before: Vec<(i64, String, Option<Withheld>, u32)> =
         store.messages_of(1).unwrap().into_iter().map(|m| (m.id, m.body, m.withheld, m.revision)).collect();
     assert_eq!(
@@ -2648,7 +1681,7 @@ fn quota_request(run: HandoffRun<'_>) -> HandoffRequest<'_> {
 }
 
 fn quota_reservation(op_id: &str) -> Reservation<'_> {
-    Reservation { caller_scope: "lead", op_id, request_digest: "digest", interrupted_json: "blocked" }
+    Reservation { caller_scope: "person", op_id, request_digest: "digest", interrupted_json: "blocked" }
 }
 
 #[test]
@@ -2656,23 +1689,19 @@ fn staged_move_replacement_and_receipts_are_one_atomic_change() {
     let ledger = Ledger::in_memory().unwrap();
     let run = quota_work(&ledger);
     ledger.protect_stop(&run).unwrap();
-    let x = HandoffRequest {
-        asked_by: Party::Member(3),
-        reservation: Some(quota_reservation("X")),
-        ..quota_request(HandoffRun::Join(&run))
-    };
+    let x = HandoffRequest { reservation: Some(quota_reservation("X")), ..quota_request(HandoffRun::Join(&run)) };
     let y = HandoffRequest { reservation: Some(quota_reservation("Y")), ..x };
-    let receipt = |id| ledger.operation_receipt_get("lead", id).unwrap().unwrap();
+    let receipt = |id| ledger.operation_receipt_get("person", id).unwrap().unwrap();
     let first = ledger.pending_handoff_stage(x, None, None, 100).unwrap();
     assert_eq!(ledger.operation_receipts_prune(1000).unwrap(), 0);
     assert_eq!(receipt("X").pending_stage, Some(first));
     assert!(receipt("X").reply_json.is_empty());
     assert!(matches!(
-        ledger.operation_receipt_put("lead", "X", "digest", "wrong", 101),
+        ledger.operation_receipt_put("person", "X", "digest", "wrong", 101),
         Err(LedgerError::ReceiptExists)
     ));
     assert!(matches!(
-        ledger.operation_receipt_put("lead", "X", "other", "wrong", 101),
+        ledger.operation_receipt_put("person", "X", "other", "wrong", 101),
         Err(LedgerError::ReceiptMismatch)
     ));
     assert!(ledger
@@ -2698,7 +1727,7 @@ fn staged_move_replacement_and_receipts_are_one_atomic_change() {
     });
     assert!(rollback.is_err());
     assert_eq!(receipt("X").pending_stage, Some(first));
-    assert!(ledger.operation_receipt_get("lead", "Y").unwrap().is_none());
+    assert!(ledger.operation_receipt_get("person", "Y").unwrap().is_none());
     let second = replace(y).unwrap();
     assert!(second > first);
     assert_eq!(receipt("X").reply_json, "superseded");
@@ -2727,14 +1756,15 @@ fn staged_move_replacement_and_receipts_are_one_atomic_change() {
     assert_eq!(ledger.task(1).unwrap().unwrap().assignee, Some(2));
 }
 
-/// The board makes no move of its own: a stage asked by no one is refused and writes nothing.
 #[test]
-fn the_board_stages_no_move_of_its_own() {
+fn only_the_person_can_stage_a_move() {
     let ledger = Ledger::in_memory().unwrap();
     let run = quota_work(&ledger);
     for asked in [HandoffRun::Begin(&run), HandoffRun::AfterTurn, HandoffRun::AwaitTurn(&run)] {
-        let board = HandoffRequest { asked_by: Party::Board, ..quota_request(asked) };
-        assert!(matches!(ledger.pending_handoff_stage(board, None, None, 100), Err(LedgerError::StaleHandoff)));
+        for asked_by in [Party::Board, Party::Member(3)] {
+            let request = HandoffRequest { asked_by, ..quota_request(asked) };
+            assert!(matches!(ledger.pending_handoff_stage(request, None, None, 100), Err(LedgerError::StaleHandoff)));
+        }
         assert!(ledger.pending_handoff_get(1).unwrap().is_none());
         assert!(ledger.stop_protection(&run).unwrap().is_none());
     }
@@ -2802,7 +1832,7 @@ fn quota_interrupted_reservation_reopens_blocked_with_or_without_proof() {
         drop(store);
         for _ in 0..2 {
             let store = Ledger::open(&path).unwrap();
-            let receipt = store.operation_receipt_get("lead", "X").unwrap().unwrap();
+            let receipt = store.operation_receipt_get("person", "X").unwrap().unwrap();
             assert_eq!(receipt.pending_stage, None);
             assert_eq!(receipt.reply_json, "blocked");
             let h = store.pending_handoff_get(1).unwrap().unwrap();
@@ -2829,8 +1859,8 @@ fn quota_interrupted_reservation_reopens_blocked_with_or_without_proof() {
             assert!(store.stop_unproven(1, Some(1)).unwrap());
             assert!(store.pending_handoff_get(1).unwrap().unwrap().blocked);
         }
-        assert_eq!(store.operation_receipt_get("lead", "X").unwrap().unwrap().reply_json, "blocked");
-        let y = store.operation_receipt_get("lead", "Y").unwrap().unwrap();
+        assert_eq!(store.operation_receipt_get("person", "X").unwrap().unwrap().reply_json, "blocked");
+        let y = store.operation_receipt_get("person", "Y").unwrap().unwrap();
         assert_eq!(y.reply_json, if proven { "moved" } else { "blocked" });
         assert_eq!(y.pending_stage, None);
     }
@@ -2860,7 +1890,7 @@ fn a_store_opened_beside_its_host_claims_no_generation_and_leaves_its_waits() {
         let h = beside.pending_handoff_get(1).unwrap().unwrap();
         assert!(!h.blocked);
         assert_eq!((h.stage_id, h.protection_id), (stage, Some(protection)));
-        assert_eq!(beside.operation_receipt_get("lead", "X").unwrap().unwrap().pending_stage, Some(stage));
+        assert_eq!(beside.operation_receipt_get("person", "X").unwrap().unwrap().pending_stage, Some(stage));
         assert_eq!(beside.member_block(1).unwrap().unwrap().attempt, Some(attempt));
     }
     assert!(host.record_stop_proof(&run, 110).unwrap());
@@ -2870,20 +1900,11 @@ fn a_store_opened_beside_its_host_claims_no_generation_and_leaves_its_waits() {
     assert_eq!(next.host_open(), run.host_open + 1);
     assert_eq!(generation(&next), run.host_open + 1);
     assert!(next.pending_handoff_get(1).unwrap().unwrap().blocked);
-    let receipt = next.operation_receipt_get("lead", "X").unwrap().unwrap();
+    let receipt = next.operation_receipt_get("person", "X").unwrap().unwrap();
     assert_eq!((receipt.pending_stage, receipt.reply_json.as_str()), (None, "blocked"));
     assert_eq!(next.member_block(1).unwrap().unwrap().attempt, None);
     drop(next);
 
-    let kept = tmp.path().join("kept.sqlite3");
-    a_store_of_layout(&kept, 38);
-    let refused = Ledger::open_beside_its_host(&kept).err().expect("a store of another layout was opened");
-    assert!(matches!(refused, LedgerError::Older { found: 38, known: SCHEMA_VERSION }));
-    let left = Connection::open(&kept).unwrap();
-    assert_eq!(left.query_row("PRAGMA user_version", [], |row| row.get::<_, i64>(0)).unwrap(), 38);
-    Connection::open(&path).unwrap().pragma_update(None, "user_version", SCHEMA_VERSION + 1).unwrap();
-    let newer = Ledger::open_beside_its_host(&path).err().expect("a store of a newer layout was opened");
-    assert!(matches!(newer, LedgerError::Newer { found, known: SCHEMA_VERSION } if found == SCHEMA_VERSION + 1));
     let none = tmp.path().join("none.sqlite3");
     assert!(Ledger::open_beside_its_host(&none).is_err());
     assert!(!none.exists());
@@ -2998,14 +2019,14 @@ fn quota_after_turn_and_stage_cascades_do_not_grant_proof() {
     // Its target deleted, the stage goes with its pending reply; the stop it began stays unproven.
     store.exec("DELETE FROM members WHERE id = 2", []).unwrap();
     assert!(store.pending_handoff_get(1).unwrap().is_none());
-    assert!(store.operation_receipt_get("lead", "X").unwrap().is_none());
+    assert!(store.operation_receipt_get("person", "X").unwrap().is_none());
     assert!(store.stop_unproven(1, Some(1)).unwrap());
     assert_eq!(store.task(1).unwrap().unwrap().assignee, Some(1));
     let replace = HandoffRequest { to_member: 3, run: HandoffRun::Join(&run), ..request };
     store.pending_handoff_stage(replace, None, None, 104).unwrap();
     store.task_delete(1, 105).unwrap();
     assert!(store.pending_handoff_get(1).unwrap().is_none());
-    assert!(store.operation_receipt_get("lead", "X").unwrap().is_none());
+    assert!(store.operation_receipt_get("person", "X").unwrap().is_none());
     assert!(store.stop_unproven(1, Some(1)).unwrap());
 }
 
@@ -3042,79 +2063,71 @@ enum StopProof {
 
 /// Synthetic FK cascade. Ordinary leave keeps the member, and project removal deletes tasks first.
 fn blocked_target_deleted(proof: StopProof) {
-    for upgrade in [false, true] {
-        let tmp = tempfile::tempdir().unwrap();
-        let path = tmp.path().join("board.sqlite3");
-        if upgrade {
-            Connection::open(&path)
-                .unwrap()
-                .execute_batch(concat!(include_str!("../layouts/38.sql"), "PRAGMA user_version = 38;"))
-                .unwrap();
-        }
-        let store = Ledger::open(&path).unwrap();
-        let run = quota_work(&store);
-        let guard = store.protect_stop(&run).unwrap();
-        let x = HandoffRequest { reservation: Some(quota_reservation("X")), ..quota_request(HandoffRun::Join(&run)) };
-        let old = store.pending_handoff_stage(x, None, None, 100).unwrap();
-        store.pending_handoff_finish(1, old, HandoffOutcome::Blocked, Some("blocked"), 101).unwrap();
-        let receipt_x = store.operation_receipt_get("lead", "X").unwrap().unwrap();
-        assert_eq!(receipt_x.reply_json, "blocked");
-        assert!(receipt_x.pending_stage.is_none());
-        store.member_leave(2, 102).unwrap();
-        assert!(store.member(2).unwrap().is_some());
-        let stage = store.pending_handoff_get(1).unwrap().unwrap();
-        assert!(stage.blocked);
-        assert_eq!((stage.stage_id, stage.protection_id), (old, Some(guard)));
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("board.sqlite3");
+    let store = Ledger::open(&path).unwrap();
+    let run = quota_work(&store);
+    let guard = store.protect_stop(&run).unwrap();
+    let x = HandoffRequest { reservation: Some(quota_reservation("X")), ..quota_request(HandoffRun::Join(&run)) };
+    let old = store.pending_handoff_stage(x, None, None, 100).unwrap();
+    store.pending_handoff_finish(1, old, HandoffOutcome::Blocked, Some("blocked"), 101).unwrap();
+    let receipt_x = store.operation_receipt_get("person", "X").unwrap().unwrap();
+    assert_eq!(receipt_x.reply_json, "blocked");
+    assert!(receipt_x.pending_stage.is_none());
+    store.member_leave(2, 102).unwrap();
+    assert!(store.member(2).unwrap().is_some());
+    let stage = store.pending_handoff_get(1).unwrap().unwrap();
+    assert!(stage.blocked);
+    assert_eq!((stage.stage_id, stage.protection_id), (old, Some(guard)));
 
-        if proof == StopProof::BeforeDeletion {
-            assert!(store.record_stop_proof(&run, 103).unwrap());
-        }
-        store.exec("DELETE FROM members WHERE id = 2", []).unwrap();
-        assert!(store.pending_handoff_get(1).unwrap().is_none());
-        assert_eq!(store.stop_unproven(1, Some(1)).unwrap(), proof != StopProof::BeforeDeletion);
-        if proof == StopProof::AfterDeletion {
-            assert!(store.record_stop_proof(&run, 104).unwrap());
-        }
-        assert_eq!(store.task(1).unwrap().unwrap().assignee, Some(1));
-        drop(store);
-
-        let store = Ledger::open(&path).unwrap();
-        assert_eq!(store.task(1).unwrap().unwrap().assignee, Some(1));
-        assert!(store.pending_handoff_get(1).unwrap().is_none());
-        assert_eq!(store.stop_protection(&run).unwrap().unwrap().id, guard);
-        assert_eq!(store.stop_unproven(1, Some(1)).unwrap(), proof == StopProof::Lost);
-        assert!(!store.record_stop_proof(&run, 105).unwrap());
-        assert_eq!(store.operation_receipt_get("lead", "X").unwrap().unwrap(), receipt_x);
-
-        let y = HandoffRequest { to_member: 3, reservation: Some(quota_reservation("Y")), ..x };
-        let fresh = store.pending_handoff_stage(y, None, None, 106).unwrap();
-        assert!(fresh > old);
-        assert!(store.pending_handoff_discard(1, old).is_err());
-        assert!(store.pending_handoff_finish(1, old, HandoffOutcome::Moved, Some("stale"), 107).is_err());
-        let stage = store.pending_handoff_get(1).unwrap().unwrap();
-        assert_eq!((stage.stage_id, stage.protection_id), (fresh, Some(guard)));
-        let moved = store.atomic::<_, LedgerError>(|| {
-            store.task_set_assignee(1, Some(3), 108)?;
-            store.pending_handoff_finish(1, fresh, HandoffOutcome::Moved, Some("moved"), 108)
-        });
-        let reply = if proof == StopProof::Lost {
-            assert!(matches!(moved, Err(LedgerError::StopUnconfirmed)));
-            assert_eq!(store.task(1).unwrap().unwrap().assignee, Some(1));
-            store.pending_handoff_finish(1, fresh, HandoffOutcome::Blocked, Some("blocked"), 109).unwrap();
-            assert!(store.stop_unproven(1, Some(1)).unwrap());
-            assert!(store.pending_handoff_get(1).unwrap().unwrap().blocked);
-            "blocked"
-        } else {
-            moved.unwrap();
-            assert_eq!(store.task(1).unwrap().unwrap().assignee, Some(3));
-            assert!(store.pending_handoff_get(1).unwrap().is_none());
-            "moved"
-        };
-        let receipt_y = store.operation_receipt_get("lead", "Y").unwrap().unwrap();
-        assert_eq!(receipt_y.reply_json, reply);
-        assert!(receipt_y.pending_stage.is_none());
-        assert_eq!(store.operation_receipt_get("lead", "X").unwrap().unwrap(), receipt_x);
+    if proof == StopProof::BeforeDeletion {
+        assert!(store.record_stop_proof(&run, 103).unwrap());
     }
+    store.exec("DELETE FROM members WHERE id = 2", []).unwrap();
+    assert!(store.pending_handoff_get(1).unwrap().is_none());
+    assert_eq!(store.stop_unproven(1, Some(1)).unwrap(), proof != StopProof::BeforeDeletion);
+    if proof == StopProof::AfterDeletion {
+        assert!(store.record_stop_proof(&run, 104).unwrap());
+    }
+    assert_eq!(store.task(1).unwrap().unwrap().assignee, Some(1));
+    drop(store);
+
+    let store = Ledger::open(&path).unwrap();
+    assert_eq!(store.task(1).unwrap().unwrap().assignee, Some(1));
+    assert!(store.pending_handoff_get(1).unwrap().is_none());
+    assert_eq!(store.stop_protection(&run).unwrap().unwrap().id, guard);
+    assert_eq!(store.stop_unproven(1, Some(1)).unwrap(), proof == StopProof::Lost);
+    assert!(!store.record_stop_proof(&run, 105).unwrap());
+    assert_eq!(store.operation_receipt_get("person", "X").unwrap().unwrap(), receipt_x);
+
+    let y = HandoffRequest { to_member: 3, reservation: Some(quota_reservation("Y")), ..x };
+    let fresh = store.pending_handoff_stage(y, None, None, 106).unwrap();
+    assert!(fresh > old);
+    assert!(store.pending_handoff_discard(1, old).is_err());
+    assert!(store.pending_handoff_finish(1, old, HandoffOutcome::Moved, Some("stale"), 107).is_err());
+    let stage = store.pending_handoff_get(1).unwrap().unwrap();
+    assert_eq!((stage.stage_id, stage.protection_id), (fresh, Some(guard)));
+    let moved = store.atomic::<_, LedgerError>(|| {
+        store.task_set_assignee(1, Some(3), 108)?;
+        store.pending_handoff_finish(1, fresh, HandoffOutcome::Moved, Some("moved"), 108)
+    });
+    let reply = if proof == StopProof::Lost {
+        assert!(matches!(moved, Err(LedgerError::StopUnconfirmed)));
+        assert_eq!(store.task(1).unwrap().unwrap().assignee, Some(1));
+        store.pending_handoff_finish(1, fresh, HandoffOutcome::Blocked, Some("blocked"), 109).unwrap();
+        assert!(store.stop_unproven(1, Some(1)).unwrap());
+        assert!(store.pending_handoff_get(1).unwrap().unwrap().blocked);
+        "blocked"
+    } else {
+        moved.unwrap();
+        assert_eq!(store.task(1).unwrap().unwrap().assignee, Some(3));
+        assert!(store.pending_handoff_get(1).unwrap().is_none());
+        "moved"
+    };
+    let receipt_y = store.operation_receipt_get("person", "Y").unwrap().unwrap();
+    assert_eq!(receipt_y.reply_json, reply);
+    assert!(receipt_y.pending_stage.is_none());
+    assert_eq!(store.operation_receipt_get("person", "X").unwrap().unwrap(), receipt_x);
 }
 
 #[test]
@@ -3136,61 +2149,51 @@ fn reminder(member_id: i64, task_id: Option<i64>, head: i64) -> Reminder {
     Reminder { member_id, task_id, head, run_gen: 3, thread: format!("thread-{head}"), sent_at_ms: 1_000 }
 }
 
-/// One reminder stands for a member and task, in a new store and in one of layout 40 brought up:
-/// a second for the same key writes nothing and hears of the standing one, and it outlives the
-/// host. Cleared, another may be written.
 #[test]
 fn one_reminder_stands_for_a_member_and_task_until_it_is_cleared() {
     let tmp = tempfile::tempdir().unwrap();
-    let (fresh, upgraded) = (tmp.path().join("fresh.sqlite3"), tmp.path().join("upgraded.sqlite3"));
-    a_store_of_layout(&upgraded, 40);
-    {
-        let ledger = Ledger::open(&fresh).unwrap();
-        let project = ledger.project_add("kept", "Kept", "/work/kept", 1).unwrap();
-        assert_eq!(ledger.member_add(&member(project.id, "w1", MemberRole::Worker, "p-1"), 1).unwrap().id, 1);
+    let path = tmp.path().join("board.sqlite3");
+    let ledger = Ledger::open(&path).unwrap();
+    seed_work(&ledger);
+    assert_eq!(ledger.reminder_of(1, None).unwrap(), None);
+    assert!(!ledger.reminder_clear(1, None).unwrap());
+
+    // The member's own terminal and each of its tasks' have one of their own.
+    let standing = [reminder(1, None, 10), reminder(1, Some(1), 11), reminder(1, Some(2), 12)];
+    for one in &standing {
+        assert_eq!(ledger.reminder_set(one).unwrap(), ReminderSet::Written);
     }
-    for path in [fresh, upgraded] {
-        let ledger = Ledger::open(&path).unwrap();
-        assert_eq!(ledger.reminder_of(1, None).unwrap(), None);
-        assert!(!ledger.reminder_clear(1, None).unwrap());
-
-        // The member's own terminal and each of its tasks' have one of their own.
-        let standing = [reminder(1, None, 10), reminder(1, Some(1), 11), reminder(1, Some(2), 12)];
-        for one in &standing {
-            assert_eq!(ledger.reminder_set(one).unwrap(), ReminderSet::Written);
-        }
-        // Whatever another says of its head, its run or its conversation, the first one stands.
-        for one in &standing {
-            let later = Reminder { run_gen: 4, sent_at_ms: 2_000, ..reminder(1, one.task_id, 20) };
-            assert_eq!(ledger.reminder_set(&later).unwrap(), ReminderSet::Standing(one.clone()));
-            assert_eq!(ledger.reminder_of(1, one.task_id).unwrap().as_ref(), Some(one));
-        }
-        // Written within a larger change that fails, it goes with it.
-        let undone: Result<(), LedgerError> = ledger.atomic(|| {
-            assert_eq!(ledger.reminder_set(&reminder(1, Some(3), 13))?, ReminderSet::Written);
-            Err(LedgerError::Unknown("undone".to_owned()))
-        });
-        assert!(undone.is_err());
-        assert_eq!(ledger.reminder_of(1, Some(3)).unwrap(), None);
-        // One for no member there is refused, not taken for written.
-        assert!(ledger.reminder_set(&reminder(99, None, 14)).is_err());
-
-        // Opened again, and once more, the store and what stands in it are as they were.
-        let before = (layout_of(&ledger.conn()), rows_of(&ledger.conn()));
-        drop(ledger);
-        for _ in 0..2 {
-            let again = Ledger::open(&path).unwrap();
-            assert_eq!((layout_of(&again.conn()), rows_of(&again.conn())), before);
-        }
-
-        let ledger = Ledger::open(&path).unwrap();
-        assert!(ledger.reminder_clear(1, Some(1)).unwrap());
-        assert!(!ledger.reminder_clear(1, Some(1)).unwrap(), "cleared once");
-        assert_eq!(ledger.reminder_of(1, Some(1)).unwrap(), None);
-        assert_eq!(ledger.reminder_of(1, None).unwrap().as_ref(), Some(&standing[0]), "its own stands");
-        assert_eq!(ledger.reminder_of(1, Some(2)).unwrap().as_ref(), Some(&standing[2]), "its other task's stands");
-        assert_eq!(ledger.reminder_set(&reminder(1, Some(1), 21)).unwrap(), ReminderSet::Written);
+    // Whatever another says of its head, its run or its conversation, the first one stands.
+    for one in &standing {
+        let later = Reminder { run_gen: 4, sent_at_ms: 2_000, ..reminder(1, one.task_id, 20) };
+        assert_eq!(ledger.reminder_set(&later).unwrap(), ReminderSet::Standing(one.clone()));
+        assert_eq!(ledger.reminder_of(1, one.task_id).unwrap().as_ref(), Some(one));
     }
+    // Written within a larger change that fails, it goes with it.
+    let undone: Result<(), LedgerError> = ledger.atomic(|| {
+        assert_eq!(ledger.reminder_set(&reminder(1, Some(3), 13))?, ReminderSet::Written);
+        Err(LedgerError::Unknown("undone".to_owned()))
+    });
+    assert!(undone.is_err());
+    assert_eq!(ledger.reminder_of(1, Some(3)).unwrap(), None);
+    // One for no member there is refused, not taken for written.
+    assert!(ledger.reminder_set(&reminder(99, None, 14)).is_err());
+
+    // Opened again, and once more, the store and what stands in it are as they were.
+    let before = (layout_of(&ledger.conn()), rows_of(&ledger.conn()));
+    drop(ledger);
+    for _ in 0..2 {
+        let again = Ledger::open(&path).unwrap();
+        assert_eq!((layout_of(&again.conn()), rows_of(&again.conn())), before);
+    }
+
+    let ledger = Ledger::open(&path).unwrap();
+    assert!(ledger.reminder_clear(1, Some(1)).unwrap());
+    assert!(!ledger.reminder_clear(1, Some(1)).unwrap(), "cleared once");
+    assert_eq!(ledger.reminder_of(1, Some(1)).unwrap(), None);
+    assert_eq!(ledger.reminder_of(1, None).unwrap().as_ref(), Some(&standing[0]), "its own stands");
+    assert_eq!(ledger.reminder_of(1, Some(2)).unwrap().as_ref(), Some(&standing[2]), "its other task's stands");
+    assert_eq!(ledger.reminder_set(&reminder(1, Some(1), 21)).unwrap(), ReminderSet::Written);
 }
 
 #[test]
@@ -3264,74 +2267,25 @@ fn member_leave_and_task_delete_clear_their_reminders_and_no_others() {
     assert_eq!(ledger.reminder_of(w2.id, Some(t2.id)).unwrap(), None);
 }
 
-/// A store of layout 41 with finished, checked and open tasks and a member's processes, brought
-/// up to 42 (`TO-01`, `PPN-01`): every row is as it was, and what its tasks' outcomes and its
-/// processes' tasks were is not guessed. Finished and checked tasks still release what needs them.
 #[test]
-fn a_populated_store_of_layout_41_brought_up_keeps_every_row_and_reads_finished_as_success() {
-    let tmp = tempfile::tempdir().unwrap();
-    let path = tmp.path().join("board.sqlite3");
-    a_store_of_layout(&path, 41);
-    let before = {
-        let conn = Connection::open(&path).unwrap();
-        conn.execute_batch(
-            "INSERT INTO tasks (id, project_id, title, brief, state, assignee, result, checked, created_at_ms, updated_at_ms) VALUES
-               (11, 1, 'Finished', 'b', 'finished', 1, 'BLOCKED at push', NULL, 5, 6),
-               (12, 1, 'Checked', 'b', 'checked', 1, 'done', 'ran it', 5, 7),
-               (13, 1, 'Reported', 'b', 'done', 1, 'done', NULL, 5, 8),
-               (14, 1, 'Held', 'b', 'lined', NULL, NULL, NULL, 5, 9);
-             INSERT INTO task_dependencies (task_id, needs_task_id) VALUES (14, 11), (14, 12), (14, 13);
-             INSERT INTO member_processes (member_id, boot, pid, unique_id, version, closed, terminal) VALUES
-               (1, 'boot', 101, 1, 1, 0, 1), (1, 'boot', 102, 2, 3, 1, 9);",
-        )
-        .unwrap();
-        rows_of(&conn)
-    };
-
-    let store = Ledger::open(&path).unwrap();
-    assert_eq!(
-        rows_of(&store.conn()),
-        as_layout_47(as_layout_46(as_layout_45(as_layout_44(as_layout_43(as_layout_42(before))))))
-    );
-    assert_eq!(store.conn().query_row("PRAGMA user_version", [], |row| row.get::<_, i64>(0)).unwrap(), SCHEMA_VERSION);
-    for (id, satisfies) in [(11, true), (12, true), (13, false), (14, false)] {
-        let task = store.task(id).unwrap().unwrap();
-        // Never read out of the result's words (T-11's says `BLOCKED`).
-        assert_eq!((task.outcome, task.effective_outcome()), (None, TaskOutcome::Success), "T-{id}");
-        assert_eq!(task.satisfies_need(), satisfies, "T-{id}");
-    }
-    assert_eq!(store.task_dependencies_unfinished(14).unwrap(), [13]);
-    let seen: Vec<_> = store
-        .member_processes(1)
-        .unwrap()
-        .into_iter()
-        .map(|row| (row.unique, row.pid, row.version, row.closed, row.terminal, row.task_id, row.left_alone_said))
-        .collect();
-    assert_eq!(seen, [(1, 101, 1, Closed::No, 1, None, false), (2, 102, 3, Closed::ByAHost, 9, None, false)]);
-
-    // What the columns may hold is the same in a store brought up and in a new one, which its
-    // columns as SQLite lists them (`layout_of`) do not say.
+fn outcome_and_process_notice_constraints_reject_invalid_values() {
     let fresh = Ledger::in_memory().unwrap();
     let project = fresh.project_add("demo", "Demo", "/demo", 1).unwrap();
     let w1 = fresh.member_add(&member(project.id, "w1", MemberRole::Worker, "pass-w1"), 1).unwrap();
     fresh.task_add(project.id, "One", "b", 1).unwrap();
     fresh.member_processes_set_left_alone_said(w1.id, "boot", &[(101, 1, 1, 0, None)]).unwrap();
-    for (which, store) in [("brought up", &store), ("new", &fresh)] {
-        let conn = store.conn();
-        for refused in [
-            "UPDATE tasks SET outcome = 'done'",
-            "UPDATE member_processes SET left_alone_said = 2",
-            "UPDATE member_processes SET left_alone_said = NULL",
-        ] {
-            assert!(conn.execute(refused, []).is_err(), "{which}: {refused}");
-        }
-        assert!(conn.execute("UPDATE tasks SET outcome = 'partial'", []).unwrap() > 0, "{which}");
+    let conn = fresh.conn();
+    for refused in [
+        "UPDATE tasks SET outcome = 'done'",
+        "UPDATE member_processes SET left_alone_said = 2",
+        "UPDATE member_processes SET left_alone_said = NULL",
+    ] {
+        assert!(conn.execute(refused, []).is_err(), "{refused}");
     }
-    // Its finished and checked tasks, now said to have come out in part, hold what needs them.
-    assert_eq!(store.task_dependencies_unfinished(14).unwrap(), [11, 12, 13]);
+    assert!(conn.execute("UPDATE tasks SET outcome = 'partial'", []).unwrap() > 0);
 }
 
-/// `TO-01`: only a finished or checked task that came out a success releases what needs it, by
+/// `TO-01`: only a finished task that came out a success releases what needs it, by
 /// the store's rule and by the task's own, after the store is opened again too. A correction to
 /// a success releases it, and an outcome said of a task not finished yet does not.
 #[test]
@@ -3339,7 +2293,7 @@ fn only_a_finished_success_releases_what_needs_it() {
     let tmp = tempfile::tempdir().unwrap();
     let path = tmp.path().join("board.sqlite3");
     let outcomes = [None, Some(TaskOutcome::Success), Some(TaskOutcome::Partial), Some(TaskOutcome::Blocked)];
-    let states = [TaskState::Working, TaskState::Done, TaskState::Finished, TaskState::Checked, TaskState::Cancelled];
+    let states = [TaskState::Working, TaskState::Done, TaskState::Finished, TaskState::Cancelled];
     let (dependent, mut unmet, mut held_by_outcome) = {
         let store = Ledger::open(&path).unwrap();
         let project = store.project_add("demo", "Demo", "/demo", 1).unwrap();
@@ -3351,7 +2305,7 @@ fn only_a_finished_success_releases_what_needs_it() {
                 store.task_set_state(id, state, 3).unwrap();
                 store.task_set_outcome(id, outcome, 4).unwrap();
                 store.task_dependencies_add(dependent, &[id]).unwrap();
-                let over = matches!(state, TaskState::Finished | TaskState::Checked);
+                let over = state == TaskState::Finished;
                 let success = matches!(outcome, None | Some(TaskOutcome::Success));
                 if !(over && success) {
                     unmet.push(id);
@@ -3367,114 +2321,14 @@ fn only_a_finished_success_releases_what_needs_it() {
         (dependent, unmet, held_by_outcome)
     };
     let store = Ledger::open(&path).unwrap();
-    assert_eq!(held_by_outcome.len(), 4);
+    assert_eq!(held_by_outcome.len(), 2);
     assert_eq!(store.task_dependencies_unfinished(dependent).unwrap(), unmet);
     // Corrected, or no longer said: each is met.
-    for (id, outcome) in held_by_outcome.drain(..).zip([Some(TaskOutcome::Success), None].into_iter().cycle()) {
+    for (id, outcome) in held_by_outcome.drain(..).zip([Some(TaskOutcome::Success), None]) {
         store.task_set_outcome(id, outcome, 5).unwrap();
         unmet.retain(|need| *need != id);
         assert_eq!(store.task_dependencies_unfinished(dependent).unwrap(), unmet);
     }
-}
-
-/// A store of layout 42 (alpha.32) with rows in every table, of members whose own hands were on
-/// and of members whose own hands were off, brought up to 43 (`SC-01`): the setting is gone, and
-/// every other value of every row is as it was. Opened again, nothing more changes.
-#[test]
-fn a_populated_store_of_layout_42_brought_up_loses_own_hands_alone() {
-    let tmp = tempfile::tempdir().unwrap();
-    let path = tmp.path().join("board.sqlite3");
-    let before = {
-        let conn = Connection::open(&path).unwrap();
-        conn.execute_batch(concat!(include_str!("../layouts/42.sql"), "PRAGMA user_version = 42;")).unwrap();
-        conn.execute_batch(A_ROW_IN_EVERY_TABLE).unwrap();
-        // What the layouts since 39 added, filled as well.
-        conn.execute_batch(
-            "UPDATE tasks SET outcome = 'partial' WHERE id = 2;
-             UPDATE messages SET archived_task_id = 9 WHERE id = 5;
-             UPDATE earlier_conversations SET archived_task_id = 9 WHERE id = 1;
-             UPDATE member_processes SET task_id = 2, left_alone_said = 1;
-             INSERT INTO reminders (member_id, task_id, head, run_gen, thread, sent_at_ms) VALUES (2, 3, 2, 3, 'thread', 88);",
-        )
-        .unwrap();
-        let own_hands = |on: i64| -> i64 {
-            conn.query_row("SELECT COUNT(*) FROM members WHERE own_hands = ?1", [on], |row| row.get(0)).unwrap()
-        };
-        assert_eq!((own_hands(1), own_hands(0)), (1, 5));
-        rows_of(&conn)
-    };
-    let empty: Vec<&str> = before.iter().filter(|(_, rows)| rows.is_empty()).map(|(table, _)| table.as_str()).collect();
-    assert!(empty.is_empty(), "every table holds a row before: {empty:?}");
-
-    let kept = as_layout_47(as_layout_46(as_layout_45(as_layout_44(as_layout_43(before)))));
-    for _ in 0..2 {
-        let store = Ledger::open(&path).unwrap();
-        let conn = store.conn();
-        assert_eq!(retirement_rows(&conn), kept, "every row, its id and its every other value kept");
-        assert_eq!(layout_of(&conn), layout_of(&Ledger::in_memory().unwrap().conn()));
-        assert_eq!(conn.prepare("PRAGMA foreign_key_check").unwrap().query_map([], |_| Ok(())).unwrap().count(), 0);
-        drop(conn);
-        // Who is who, read as this layout reads it: the Chief whose own hands were on and the one
-        // whose were off, only the worker remains in its slot;
-        // the lead that left is on neither team.
-        let team = |project: i64| -> Vec<(i64, String, MemberRole, Vec<MemberRole>)> {
-            let members = store.members(project).unwrap().into_iter();
-            members.map(|m| (m.id, m.name, m.role, m.roles)).collect()
-        };
-        let one = |id, name: &str, role| (id, name.to_owned(), role, vec![role]);
-        assert_eq!(
-            team(1),
-            [
-                one(1, "chief", MemberRole::Chief),
-                one(2, "w1", MemberRole::Worker),
-                one(5, "counsel", MemberRole::Counsel),
-            ]
-        );
-        assert_eq!(team(4), [one(6, "chief", MemberRole::Chief)]);
-        assert_eq!(store.chief(1).unwrap().unwrap().effort.as_deref(), Some("high"));
-        assert_eq!(store.member(2).unwrap().unwrap().tier, Some(Tier::Standard));
-        assert_eq!(store.global_rules().unwrap().all, "Be brief.");
-    }
-    let health = inspect_readonly(&path).unwrap();
-    assert_eq!((health.schema_version, health.integrity_ok, health.projects_count), (SCHEMA_VERSION, true, 2));
-}
-
-/// A store of layout 43 (alpha.33) with rows in every table, brought up to 44: every row is as it
-/// was, and no project is archived; opened again, nothing more changes. Its rows are written at
-/// layout 42 and brought to 43 by that layout's own upgrade, as every store of 43 kept from before
-/// was (`every_kept_layout_brought_up_is_the_layout_a_new_store_has` shows the layout is 43's).
-#[test]
-fn a_populated_store_of_layout_43_brought_up_keeps_every_row_unarchived() {
-    let tmp = tempfile::tempdir().unwrap();
-    let path = tmp.path().join("board.sqlite3");
-    let before = {
-        let conn = Connection::open(&path).unwrap();
-        conn.execute_batch(concat!(include_str!("../layouts/42.sql"), "PRAGMA user_version = 42;")).unwrap();
-        conn.execute_batch(A_ROW_IN_EVERY_TABLE).unwrap();
-        conn.execute_batch(
-            "INSERT INTO reminders (member_id, task_id, head, run_gen, thread, sent_at_ms) VALUES (2, 3, 2, 3, 'thread', 88);",
-        )
-        .unwrap();
-        conn.execute_batch(concat!(include_str!("../upgrades/43.sql"), "PRAGMA user_version = 43;")).unwrap();
-        rows_of(&conn)
-    };
-    let empty: Vec<&str> = before.iter().filter(|(_, rows)| rows.is_empty()).map(|(table, _)| table.as_str()).collect();
-    assert!(empty.is_empty(), "every table holds a row before: {empty:?}");
-
-    let kept = as_layout_47(as_layout_46(as_layout_45(as_layout_44(before))));
-    for _ in 0..2 {
-        let store = Ledger::open(&path).unwrap();
-        let conn = store.conn();
-        assert_eq!(conn.query_row("PRAGMA user_version", [], |row| row.get::<_, i64>(0)).unwrap(), SCHEMA_VERSION);
-        assert_eq!(retirement_rows(&conn), kept, "every row, its id and its every value kept");
-        assert_eq!(layout_of(&conn), layout_of(&Ledger::in_memory().unwrap().conn()));
-        assert_eq!(conn.prepare("PRAGMA foreign_key_check").unwrap().query_map([], |_| Ok(())).unwrap().count(), 0);
-        drop(conn);
-        let projects: Vec<_> = store.projects().unwrap().into_iter().map(|p| (p.slug, p.archived)).collect();
-        assert_eq!(projects, [("alpha".to_owned(), false), ("beta".to_owned(), false)]);
-    }
-    let health = inspect_readonly(&path).unwrap();
-    assert_eq!((health.schema_version, health.integrity_ok, health.projects_count), (SCHEMA_VERSION, true, 2));
 }
 
 /// A project archived stays archived over the store being opened again, as of when it was, and
@@ -3579,7 +2433,7 @@ fn legacy_advisor_rows_reopen_without_rewrite_and_pool_in_slots_and_holds() {
     let path = tmp.path().join("board.sqlite3");
     {
         let store = Ledger::open(&path).unwrap();
-        assert_eq!(SCHEMA_VERSION, 47);
+        assert_eq!(SCHEMA_VERSION, 48);
         let project = store.project_add("demo", "Demo", "/demo", 1).unwrap();
         store
             .member_add(
@@ -3619,11 +2473,11 @@ fn legacy_advisor_rows_reopen_without_rewrite_and_pool_in_slots_and_holds() {
             .unwrap();
         let task = store.task_add(project.id, "Research", "b", 3).unwrap();
         store
-            .task_set_route(task.id, Some(Route { role: MemberRole::Advisor, tier: Some(Tier::Standard), asked: None }))
+            .task_set_route(task.id, Some(Route { role: MemberRole::Advisor, tier: Tier::Standard, asked: None }))
             .unwrap();
     }
 
-    // Reopen on layout 44: zero LedgerError::Unknown and zero SQL row rewrites.
+    // Reopen: zero LedgerError::Unknown and zero SQL row rewrites.
     let store = Ledger::open(&path).unwrap();
     let project = store.project_by_slug("demo").unwrap().unwrap();
     let members = store.members(project.id).unwrap();
@@ -3642,7 +2496,7 @@ fn legacy_advisor_rows_reopen_without_rewrite_and_pool_in_slots_and_holds() {
     }
 
     let tasks = store.tasks(project.id).unwrap();
-    assert_eq!(tasks[0].route, Some(Route { role: MemberRole::Advisor, tier: Some(Tier::Standard), asked: None }));
+    assert_eq!(tasks[0].route, Some(Route { role: MemberRole::Advisor, tier: Tier::Standard, asked: None }));
     // Raw SQL still holds literal `"advisor"` (no silent migration on reopen).
     let raw_role: String =
         store.one("SELECT role FROM members WHERE name = 'ad1'", [], |row| Ok(Ok(row.get(0)?))).unwrap().unwrap();
@@ -3681,7 +2535,7 @@ fn global_rules_oe09_one_time_transition_archive_and_idempotent_reopen() {
             .expect("global_rules row")
     };
 
-    // 1. Actual v4.0.0-alpha.33 stock default pair (architect + advisor) on layout 44 upgrade -> 45:
+    // 1. Actual v4.0.0-alpha.33 stock default pair (architect + advisor):
     //    active architect starts empty, advisor removed, both backed up once in archive,
     //    other roles and unknown JSON keys preserved, reopen is an idempotent NO-OP.
     {
@@ -3702,8 +2556,8 @@ fn global_rules_oe09_one_time_transition_archive_and_idempotent_reopen() {
             }
         });
         {
-            let conn = Connection::open(&path).unwrap();
-            conn.execute_batch(concat!(include_str!("../layouts/44.sql"), "PRAGMA user_version = 44;")).unwrap();
+            let store = Ledger::open(&path).unwrap();
+            let conn = store.conn();
             conn.execute("INSERT INTO app_settings (key, value) VALUES ('global_rules', ?1)", [seed.to_string()])
                 .unwrap();
         }
@@ -3733,7 +2587,7 @@ fn global_rules_oe09_one_time_transition_archive_and_idempotent_reopen() {
         assert_eq!(reopened.global_rules_state().unwrap(), state);
     }
 
-    // 2. alpha.33 custom pair & unresolved alpha.34 conflict on layout 45 ->
+    // 2. alpha.33 custom pair & unresolved alpha.34 conflict
     //    active architect empty, advisor removed, both backed up once;
     //    post-transition save / "Use recommended rules" / clear + reopen never reapplies old text
     //    and keeps the archive intact.
@@ -4038,16 +2892,16 @@ fn global_rules_oe09_one_time_transition_archive_and_idempotent_reopen() {
     }
 }
 
-/// `T-1479` A1: a layout-44 store an earlier build left with both old roles mixed: eight members
+/// `T-1479` A1: a store with both old roles mixed: eight members
 /// in one tier (more than its five, one stopped), two of them alike but for their name, one that left, and
 /// `advisor` routes in every state, in line by role and by name. Reopened, every reader decodes
 /// each row as written, no raw word is rewritten, the over-full tier stays whole, a new route is
 /// written as `architect`, and a receipt holding the old word comes back as saved.
 #[test]
-fn legacy_layout_44_mixed_store_reopens_every_row_and_state_as_written() {
+fn mixed_architect_advisor_store_reopens_every_row_and_state_as_written() {
     let tmp = tempfile::tempdir().unwrap();
     let path = tmp.path().join("board.sqlite3");
-    let advisor = |tier| Some(Route { role: MemberRole::Advisor, tier: Some(tier), asked: None });
+    let advisor = |tier| Some(Route { role: MemberRole::Advisor, tier, asked: None });
     let receipt = r#"{"task":{"id":"T-1","routed":{"role":"advisor","tier":"standard"}}}"#;
     let (project_id, written) = {
         let store = Ledger::open(&path).unwrap();
@@ -4090,8 +2944,6 @@ fn legacy_layout_44_mixed_store_reopens_every_row_and_state_as_written() {
             ("finished", TaskState::Finished, Some(primaries[5].id)),
             ("cancelled", TaskState::Cancelled, None),
             ("backlog", TaskState::Backlog, None),
-            ("checked", TaskState::Checked, Some(primaries[5].id)),
-            ("reopened", TaskState::Reopened, Some(primaries[4].id)),
             ("lined by name", TaskState::Lined, Some(primaries[0].id)),
             ("lined by role", TaskState::Lined, None),
         ] {
@@ -4107,7 +2959,7 @@ fn legacy_layout_44_mixed_store_reopens_every_row_and_state_as_written() {
         // Two alike but for the old role: each its own row.
         for role in [MemberRole::Advisor, MemberRole::Architect] {
             let twin = store.task_add(project.id, "twin", "b", 3).unwrap();
-            store.task_set_route(twin.id, Some(Route { role, tier: Some(Tier::Light), asked: None })).unwrap();
+            store.task_set_route(twin.id, Some(Route { role, tier: Tier::Light, asked: None })).unwrap();
             store.task_line_up(twin.id, 5).unwrap();
         }
         store.operation_receipt_put("person", "op-old", "digest", receipt, 6).unwrap();
@@ -4116,7 +2968,7 @@ fn legacy_layout_44_mixed_store_reopens_every_row_and_state_as_written() {
     };
 
     let store = Ledger::open(&path).unwrap();
-    assert_eq!(SCHEMA_VERSION, 47);
+    assert_eq!(SCHEMA_VERSION, 48);
     let members = store.all_members_in_project(project_id).unwrap();
     assert_eq!(members, written.0);
     for member in &members {
@@ -4160,7 +3012,7 @@ fn legacy_layout_44_mixed_store_reopens_every_row_and_state_as_written() {
     // A new route is written as `architect`; the receipt is given back as saved.
     let fresh = store.task_add(project_id, "new", "b", 7).unwrap();
     store
-        .task_set_route(fresh.id, Some(Route { role: MemberRole::Architect, tier: Some(Tier::Light), asked: None }))
+        .task_set_route(fresh.id, Some(Route { role: MemberRole::Architect, tier: Tier::Light, asked: None }))
         .unwrap();
     assert_eq!(words(&format!("SELECT route_role FROM tasks WHERE id = {}", fresh.id)), ["architect"]);
     assert_eq!(store.operation_receipt_get("person", "op-old").unwrap().unwrap().reply_json, receipt);
@@ -4261,52 +3113,10 @@ fn global_rules_unusual_and_malformed_shapes_open_cleanly_and_guard_writes() {
     }
 }
 
-/// A populated layout-44 store upgrades cleanly to layout 45, matching fresh 45 (schema, FKs,
-/// CHECKs, indexes), survives twice-reopened Rust decoding, and keeps pre-upgrade `tasks.blind == None`.
 #[test]
-fn a_populated_store_of_layout_44_brought_up_to_45_keeps_blind_null_and_matches_fresh() {
-    let tmp = tempfile::tempdir().unwrap();
-    let path = tmp.path().join("board.sqlite3");
-    let before = {
-        let conn = Connection::open(&path).unwrap();
-        conn.execute_batch(concat!(include_str!("../layouts/42.sql"), "PRAGMA user_version = 42;")).unwrap();
-        conn.execute_batch(A_ROW_IN_EVERY_TABLE).unwrap();
-        conn.execute_batch(
-            "INSERT INTO reminders (member_id, task_id, head, run_gen, thread, sent_at_ms) VALUES (2, 3, 2, 3, 'thread', 88);",
-        )
-        .unwrap();
-        conn.execute_batch(concat!(
-            include_str!("../upgrades/43.sql"),
-            "\n",
-            include_str!("../upgrades/44.sql"),
-            "\nPRAGMA user_version = 44;"
-        ))
-        .unwrap();
-        // Verify frozen layouts/44.sql matches the upgraded 42->43->44 layout identically.
-        let frozen = Connection::open_in_memory().unwrap();
-        frozen.execute_batch(include_str!("../layouts/44.sql")).unwrap();
-        assert_eq!(layout_of(&conn), layout_of(&frozen));
-        rows_of(&conn)
-    };
-    let kept = as_layout_47(as_layout_46(as_layout_45(before)));
-    for _ in 0..2 {
-        let store = Ledger::open(&path).unwrap();
-        let conn = store.conn();
-        assert_eq!(conn.query_row("PRAGMA user_version", [], |row| row.get::<_, i64>(0)).unwrap(), SCHEMA_VERSION);
-        assert_eq!(retirement_rows(&conn), kept, "every row kept identically across reopen");
-        assert_eq!(layout_of(&conn), layout_of(&Ledger::in_memory().unwrap().conn()));
-        assert_eq!(conn.prepare("PRAGMA foreign_key_check").unwrap().query_map([], |_| Ok(())).unwrap().count(), 0);
-        drop(conn);
-        // Pre-upgrade tasks decode cleanly with `blind == None`.
-        let alpha_tasks = store.tasks(1).unwrap();
-        assert_eq!(alpha_tasks.len(), 3);
-        assert!(alpha_tasks.iter().all(|t| t.blind.is_none()));
-        let beta_tasks = store.tasks(4).unwrap();
-        assert_eq!(beta_tasks.len(), 1);
-        assert_eq!(beta_tasks[0].blind, None);
-    }
-    // New tasks after upgrade explicitly store `blind = Some(false | true)`.
-    let store = Ledger::open(&path).unwrap();
+fn task_blind_flag_round_trips_and_rejects_invalid_values() {
+    let store = Ledger::in_memory().unwrap();
+    store.project_add("one", "One", "/one", 0).unwrap();
     let informed = store.task_add(1, "Informed", "b", 100).unwrap();
     let blind = store.task_add_with_blind(1, "Blind", "b", true, 101).unwrap();
     assert_eq!(informed.blind, Some(false));
@@ -4315,6 +3125,8 @@ fn a_populated_store_of_layout_44_brought_up_to_45_keeps_blind_null_and_matches_
     assert_eq!(store.task(blind.id).unwrap().unwrap().blind, Some(true));
     // CHECK rejects invalid values for `tasks.blind`.
     assert!(store.conn().execute("UPDATE tasks SET blind = 2 WHERE id = ?1", [blind.id]).is_err());
+    store.conn().execute("UPDATE tasks SET blind = NULL WHERE id = ?1", [informed.id]).unwrap();
+    assert_eq!(store.task(informed.id).unwrap().unwrap().blind, None);
 }
 
 /// Project-scoped `project_memory` CRUD: per-project monotonic `seq` starting at 1, strict
@@ -4718,152 +3530,74 @@ fn memory_read_side_guards_suppress_cross_project_edges_while_keeping_detached_n
 }
 
 #[test]
-fn project_memory_check_rejects_null_attempt_and_verdict_on_fresh_and_upgraded_45() {
-    let tmp = tempfile::tempdir().unwrap();
-    let fresh = tmp.path().join("fresh45.sqlite3");
-    let upgraded = tmp.path().join("upgraded45.sqlite3");
-    a_store_of_layout(&upgraded, 44);
+fn project_memory_check_rejects_null_attempt_and_verdict() {
+    let store = Ledger::in_memory().unwrap();
+    let p = store.project_add("chk", "Check", "/chk", 10).unwrap();
 
-    for (label, path) in [("fresh", fresh), ("upgraded-44-to-45", upgraded)] {
-        let store = Ledger::open(&path).unwrap();
-        let p = store.project_add("chk45", "Check 45", "/chk45", 10).unwrap();
-
-        let bad_attempt = store.conn().execute(
+    let bad_attempt = store.conn().execute(
             "INSERT INTO project_memory (
                 project_id, seq, author_id, author_name, author_role, created_at_ms,
                 origin, scope, source_task_id, kind, topic, summary, limitation, basis, attempt, verdict
              ) VALUES (?1, 1, NULL, 'you', 'person', 11, 'save', 'project', NULL, 'attempt', 'change', 'x', 'unknown', 'reported', NULL, NULL)",
             [p.id],
         );
-        assert!(bad_attempt.is_err(), "{label}: kind='attempt' with attempt=NULL must fail SQLite CHECK");
+    assert!(bad_attempt.is_err(), "kind='attempt' with attempt=NULL must fail SQLite CHECK");
 
-        let bad_verdict = store.conn().execute(
+    let bad_verdict = store.conn().execute(
             "INSERT INTO project_memory (
                 project_id, seq, author_id, author_name, author_role, created_at_ms,
                 origin, scope, source_task_id, kind, topic, summary, limitation, basis, attempt, verdict
              ) VALUES (?1, 2, NULL, 'you', 'person', 12, 'save', 'project', NULL, 'verification', 'test', 'x', 'unknown', 'reported', NULL, NULL)",
             [p.id],
         );
-        assert!(bad_verdict.is_err(), "{label}: kind='verification' with verdict=NULL must fail SQLite CHECK");
-    }
+    assert!(bad_verdict.is_err(), "kind='verification' with verdict=NULL must fail SQLite CHECK");
 }
 
 #[test]
-fn message_subject_member_id_persists_enforces_fk_and_upgrades_from_44_to_45() {
+fn message_subject_member_id_persists_and_enforces_fk() {
     let tmp = tempfile::tempdir().unwrap();
-    let fresh = tmp.path().join("fresh45.sqlite3");
-    let upgraded = tmp.path().join("upgraded45.sqlite3");
-    a_store_of_layout(&upgraded, 44);
-    // Insert a pre-45 Board -> Person alert into layout 44 before upgrading.
-    {
-        let conn = Connection::open(&upgraded).unwrap();
-        conn.execute(
-            "INSERT INTO messages (project_id, to_member, from_member, from_board, task_id, kind, body, created_at_ms)
-             VALUES (1, NULL, NULL, 1, NULL, 'note', 'Legacy pre-45 alert', 50)",
-            [],
-        )
-        .unwrap();
-    }
-
-    for (label, path, had_legacy) in [("fresh", fresh, false), ("upgraded-44-to-45", upgraded, true)] {
-        let store = Ledger::open(&path).unwrap();
-        if had_legacy {
-            let legacy = store
-                .messages_for_person(1)
-                .unwrap()
-                .into_iter()
-                .find(|m| m.body == "Legacy pre-45 alert")
-                .expect("legacy alert preserved across 44->45 upgrade");
-            assert_eq!(legacy.subject_member_id, None, "{label}: pre-45 alert must decode with subject_member_id=None");
-        }
-        let p = store.project_add("subj45", "Subject 45", "/subj45", 10).unwrap();
-        let c1 = store.member_add(&member(p.id, "c1", MemberRole::Counsel, "p-c1"), 11).unwrap();
-        let msg = store
-            .message_add(
-                &NewMessage {
-                    project_id: p.id,
-                    to: Party::Person,
-                    from: Party::Board,
-                    task_id: None,
-                    kind: MessageKind::Note,
-                    body: "Counsel c1 diagnostic",
-                    reply_to: None,
-                    subject_member_id: Some(c1.id),
-                },
-                12,
-            )
-            .unwrap();
-        assert_eq!(msg.subject_member_id, Some(c1.id), "{label}");
-        assert_eq!(store.message(msg.id).unwrap().unwrap().subject_member_id, Some(c1.id), "{label}");
-        assert_eq!(store.history_message(msg.id).unwrap().unwrap().subject_member_id, Some(c1.id), "{label}");
-        assert_eq!(store.messages_for_person(p.id).unwrap()[0].subject_member_id, Some(c1.id), "{label}");
-
-        // FK enforces that subject_member_id references a real members(id).
-        let bad_fk = store.message_add(
+    let path = tmp.path().join("board.sqlite3");
+    let store = Ledger::open(&path).unwrap();
+    let p = store.project_add("subject", "Subject", "/subject", 10).unwrap();
+    let c1 = store.member_add(&member(p.id, "c1", MemberRole::Counsel, "p-c1"), 11).unwrap();
+    let msg = store
+        .message_add(
             &NewMessage {
                 project_id: p.id,
                 to: Party::Person,
                 from: Party::Board,
                 task_id: None,
                 kind: MessageKind::Note,
-                body: "Bad FK",
+                body: "Counsel c1 diagnostic",
                 reply_to: None,
-                subject_member_id: Some(999_999),
+                subject_member_id: Some(c1.id),
             },
-            13,
-        );
-        assert!(bad_fk.is_err(), "{label}: invalid subject_member_id must fail FK check");
-        assert_eq!(
-            store.conn().prepare("PRAGMA foreign_key_check").unwrap().query_map([], |_| Ok(())).unwrap().count(),
-            0,
-            "{label}"
-        );
-    }
-}
-
-/// A populated layout-45 store upgrades cleanly to layout 46, matching fresh 46 (DDL, FKs, CHECKs,
-/// indexes) and surviving twice-reopened Rust decoding.
-#[test]
-fn a_populated_store_of_layout_45_brought_up_to_46_matches_fresh_and_reopens_twice() {
-    let tmp = tempfile::tempdir().unwrap();
-    let path = tmp.path().join("board.sqlite3");
-    let before = {
-        let conn = Connection::open(&path).unwrap();
-        conn.execute_batch(concat!(include_str!("../layouts/44.sql"), "PRAGMA user_version = 44;")).unwrap();
-        conn.execute_batch(concat!(include_str!("../upgrades/45.sql"), "\nPRAGMA user_version = 45;")).unwrap();
-        // Verify frozen layouts/45.sql matches the upgraded 44->45 layout identically.
-        let frozen = Connection::open_in_memory().unwrap();
-        frozen.execute_batch(include_str!("../layouts/45.sql")).unwrap();
-        assert_eq!(layout_of(&conn), layout_of(&frozen));
-
-        conn.execute_batch(
-            "PRAGMA foreign_keys = ON;
-             INSERT INTO projects (id, slug, name, dir, created_at_ms) VALUES (1, 'alpha', 'Alpha', '/shared', 10);
-             INSERT INTO members (id, project_id, name, role, harness, args, pass, created_at_ms)
-               VALUES (1, 1, 'chief', 'chief', 'claude', '[]', 'p-chief', 11);
-             INSERT INTO tasks (id, project_id, title, brief, state, assignee, created_at_ms, updated_at_ms, blind)
-               VALUES (1, 1, 'Task 1', 'Do it', 'working', 1, 12, 12, 0);
-             INSERT INTO project_memory (project_id, seq, author_id, author_name, author_role, created_at_ms,
-                                         origin, scope, source_task_id, kind, topic, summary)
-               VALUES (1, 1, 1, 'chief', 'chief', 13, 'save', 'project', NULL, 'decision', 'choice', 'Keep it simple.');",
+            12,
         )
         .unwrap();
-        rows_of(&conn)
-    };
-    let kept = as_layout_47(as_layout_46(before));
-    for _ in 0..2 {
-        let store = Ledger::open(&path).unwrap();
-        let conn = store.conn();
-        assert_eq!(conn.query_row("PRAGMA user_version", [], |row| row.get::<_, i64>(0)).unwrap(), SCHEMA_VERSION);
-        assert_eq!(retirement_rows(&conn), kept, "every pre-46 row preserved across reopen");
-        assert_eq!(layout_of(&conn), layout_of(&Ledger::in_memory().unwrap().conn()));
-        assert_eq!(conn.prepare("PRAGMA foreign_key_check").unwrap().query_map([], |_| Ok(())).unwrap().count(), 0);
-        drop(conn);
-        assert_eq!(store.projects().unwrap().len(), 1);
-        assert_eq!(store.tasks(1).unwrap().len(), 1);
-        assert_eq!(store.memory_list_project(1).unwrap().len(), 1);
-        assert!(store.specs_list(1, None).unwrap().is_empty());
-    }
+    assert_eq!(msg.subject_member_id, Some(c1.id));
+    drop(store);
+    let store = Ledger::open(&path).unwrap();
+    assert_eq!(store.message(msg.id).unwrap().unwrap().subject_member_id, Some(c1.id));
+    assert_eq!(store.history_message(msg.id).unwrap().unwrap().subject_member_id, Some(c1.id));
+    assert_eq!(store.messages_for_person(p.id).unwrap()[0].subject_member_id, Some(c1.id));
+
+    // FK enforces that subject_member_id references a real members(id).
+    let bad_fk = store.message_add(
+        &NewMessage {
+            project_id: p.id,
+            to: Party::Person,
+            from: Party::Board,
+            task_id: None,
+            kind: MessageKind::Note,
+            body: "Bad FK",
+            reply_to: None,
+            subject_member_id: Some(999_999),
+        },
+        13,
+    );
+    assert!(bad_fk.is_err(), "invalid subject_member_id must fail FK check");
+    assert_eq!(store.conn().prepare("PRAGMA foreign_key_check").unwrap().query_map([], |_| Ok(())).unwrap().count(), 0,);
 }
 
 /// Native Specs storage: multi-active specs, same-folder multi-project isolation, same-project link
@@ -4956,7 +3690,7 @@ fn native_specs_crud_isolation_criteria_recheck_links_pause_wins_and_cleanup() {
     let c1 = store.spec_criterion_set_accepted(alpha.id, s1.id, 1, true, Some("chief"), 200).unwrap().unwrap();
     assert!(c1.accepted && c1.accepted_by.as_deref() == Some("chief") && c1.accepted_at_ms == Some(200));
     let _ = store.spec_criterion_set_accepted(alpha.id, s1.id, 2, true, Some("you"), 201).unwrap().unwrap();
-    let _ = store.spec_criterion_set_accepted(alpha.id, s1.id, 3, true, Some("lead1"), 202).unwrap().unwrap();
+    let _ = store.spec_criterion_set_accepted(alpha.id, s1.id, 3, true, Some("chief"), 202).unwrap().unwrap();
 
     // DB CHECK rejects accepted=1 without accepted_by/accepted_at_ms.
     assert!(store.conn().execute("UPDATE spec_criteria SET accepted_by = NULL WHERE id = ?1", [c1.id]).is_err());
@@ -4991,7 +3725,7 @@ fn native_specs_crud_isolation_criteria_recheck_links_pause_wins_and_cleanup() {
     assert_eq!((criteria[1].seq, criteria[1].accepted, criteria[1].needs_recheck), (2, true, true));
     // Unchanged criterion 3 -> acceptance preserved AND needs_recheck stays false!
     assert_eq!((criteria[2].seq, criteria[2].accepted, criteria[2].needs_recheck), (3, true, false));
-    assert_eq!(criteria[2].accepted_by.as_deref(), Some("lead1"));
+    assert_eq!(criteria[2].accepted_by.as_deref(), Some("chief"));
     // New criterion 4 -> unaccepted, not recheck.
     assert_eq!((criteria[3].seq, criteria[3].accepted, criteria[3].needs_recheck), (4, false, false));
 
@@ -5112,7 +3846,7 @@ fn native_specs_crud_isolation_criteria_recheck_links_pause_wins_and_cleanup() {
 }
 
 #[test]
-fn quota_thresholds_are_sorted_independent_and_persistent_on_schema_47() {
+fn quota_thresholds_are_sorted_independent_and_persistent_on_schema_48() {
     use cf_proto::QuotaThresholdRule;
 
     let tmp = tempfile::tempdir().unwrap();
@@ -5139,8 +3873,8 @@ fn quota_thresholds_are_sorted_independent_and_persistent_on_schema_47() {
     }
     let store = Ledger::open(&path).unwrap();
     assert_eq!(store.quota_thresholds().unwrap(), [home, work]);
-    assert_eq!(SCHEMA_VERSION, 47);
-    assert_eq!(store.conn().query_row("PRAGMA user_version", [], |row| row.get::<_, i64>(0)).unwrap(), 47);
+    assert_eq!(SCHEMA_VERSION, 48);
+    assert_eq!(store.conn().query_row("PRAGMA user_version", [], |row| row.get::<_, i64>(0)).unwrap(), 48);
 }
 
 #[test]
@@ -5436,25 +4170,16 @@ fn t1549_neutral_spec_queries_never_read_unlinked_or_non_allowlisted_columns() {
     assert_eq!(criteria, vec![NeutralCriterion { seq: 1, text: "Neutral criterion".into() }]);
 }
 
-/// Layout 45 -> 46 upgrade backfills `source_cancelled = 1` for existing `project_memory` rows
-/// citing a cancelled task while keeping finished/project entries at `0`, preserves `supersedes_id`
-/// FKs and row IDs, matches fresh layout 46 DDL, and enforces the all-NULL/all-NOT-NULL withdrawal
-/// CHECK invariant (`[OE-10]`, `[OE-11]`).
 #[test]
-fn layout_45_upgrade_to_46_backfills_source_cancelled_and_enforces_withdraw_check() {
-    let tmp = tempfile::tempdir().unwrap();
-    let path = tmp.path().join("layout-45-memory.sqlite3");
-    {
-        let conn = Connection::open(&path).unwrap();
-        conn.pragma_update(None, "foreign_keys", "ON").unwrap();
-        conn.execute_batch(concat!(include_str!("../layouts/45.sql"), "PRAGMA user_version = 45;")).unwrap();
-        conn.execute_batch(
+fn memory_keeps_cancellation_and_supersession_and_requires_complete_withdrawal_metadata() {
+    let store = Ledger::in_memory().unwrap();
+    store.conn().execute_batch(
             "INSERT INTO projects (id, slug, name, dir, created_at_ms) VALUES (1, 'alpha', 'Alpha', '/tmp/a', 100);
              INSERT INTO members (id, project_id, name, role, harness, args, pass, created_at_ms)
              VALUES (1, 1, 'w1', 'worker', 'pi', '[]', 'p-w1', 101);
              INSERT INTO tasks (id, project_id, title, brief, state, assignee, created_at_ms, updated_at_ms, blind)
              VALUES
-               (10, 1, 'Cancelled task', 'Aborted', 'cancelled', 1, 110, 111, 0),
+               (10, 1, 'Cancelled task', 'Aborted', 'working', 1, 110, 111, 0),
                (11, 1, 'Finished task', 'Done', 'finished', 1, 112, 113, 0);
              INSERT INTO project_memory (
                id, project_id, seq, author_id, author_name, author_role, created_at_ms,
@@ -5466,21 +4191,11 @@ fn layout_45_upgrade_to_46_backfills_source_cancelled_and_enforces_withdraw_chec
                (3, 1, 3, NULL, 'you', 'person', 122, 'save', 'project', NULL, 'decision', 'requirement', 'Project rule.', 'none_stated', 'observed', NULL, NULL, NULL, 2);",
         )
         .unwrap();
-    }
-
-    let store = Ledger::open(&path).unwrap();
-    {
-        let conn = store.conn();
-        assert_eq!(layout_of(&conn), layout_of(&Ledger::in_memory().unwrap().conn()));
-        assert_eq!(conn.prepare("PRAGMA foreign_key_check").unwrap().query_map([], |_| Ok(())).unwrap().count(), 0);
-        let integrity: String = conn.query_row("PRAGMA integrity_check", [], |row| row.get(0)).unwrap();
-        assert_eq!(integrity, "ok");
-    }
-
+    store.task_set_state(10, TaskState::Cancelled, 123).unwrap();
     let m1 = store.memory_get_by_seq(1, 1).unwrap().unwrap();
     let m2 = store.memory_get_by_seq(1, 2).unwrap().unwrap();
     let m3 = store.memory_get_by_seq(1, 3).unwrap().unwrap();
-    assert!(m1.source_task_cancelled, "cancelled task memory must be backfilled source_cancelled = 1");
+    assert!(m1.source_task_cancelled, "cancelled task memory must preserve cancellation");
     assert!(!m2.source_task_cancelled, "finished task memory stays source_cancelled = 0");
     assert!(!m3.source_task_cancelled, "project memory stays source_cancelled = 0");
     assert_eq!(m2.superseded_by_seq, Some(3));
@@ -5789,18 +4504,13 @@ fn spec_memory_derives_linked_tasks_decisions_and_verifications_at_read_time() {
     assert_eq!(shown(p.id, spec.id), by_hand);
 }
 
-/// Rebuilding `project_memory` during the layout 45 -> 46 upgrade MUST preserve the prior
-/// `sqlite_sequence` high-water mark so internal `project_memory.id` values are never reused when
-/// either the newest project or all projects were deleted before upgrade (`T-1636` finding #3).
 #[test]
-fn layout_45_upgrade_to_46_preserves_project_memory_sqlite_sequence_high_water_mark() {
+fn project_memory_ids_are_never_reused_after_project_deletion_and_reopen() {
     use cf_proto::{MemoryBasis, MemoryKind, MemoryLimitation, MemoryOrigin, MemoryScope, MemoryTopic};
 
     let seed_two_projects = |path: &std::path::Path| {
-        let conn = Connection::open(path).unwrap();
-        conn.pragma_update(None, "foreign_keys", "ON").unwrap();
-        conn.execute_batch(concat!(include_str!("../layouts/45.sql"), "PRAGMA user_version = 45;")).unwrap();
-        conn.execute_batch(
+        let store = Ledger::open(path).unwrap();
+        store.conn().execute_batch(
             "INSERT INTO projects (id, slug, name, dir, created_at_ms) VALUES
                (1, 'p1', 'P1', '/tmp/p1', 100),
                (2, 'p2', 'P2', '/tmp/p2', 101);
@@ -5812,22 +4522,22 @@ fn layout_45_upgrade_to_46_preserves_project_memory_sqlite_sequence_high_water_m
                (2, 1, NULL, 'you', 'person', 111, 'save', 'project', NULL, 'finding', 'risk', 'P2 note', 'unknown', 'observed');",
         )
         .unwrap();
-        conn
+        store
     };
 
     // Case 1: delete the newest project (`p2`, id = 2) -> surviving row has id = 1, sequence was 2.
     let tmp = tempfile::tempdir().unwrap();
     let case1_path = tmp.path().join("case1.sqlite3");
     {
-        let conn = seed_two_projects(&case1_path);
-        conn.execute("DELETE FROM projects WHERE id = 2", []).unwrap();
+        let store = seed_two_projects(&case1_path);
+        store.project_remove(2).unwrap();
     }
     let store1 = Ledger::open(&case1_path).unwrap();
     let seq1: i64 = store1
         .conn()
         .query_row("SELECT seq FROM sqlite_sequence WHERE name = 'project_memory'", [], |r| r.get(0))
         .unwrap();
-    assert_eq!(seq1, 2, "high-water mark 2 must survive deletion of newest project across 45->46");
+    assert_eq!(seq1, 2, "high-water mark 2 must survive deletion of newest project");
     let next1 = store1
         .memory_add(&NewMemoryRecord {
             project_id: 1,
@@ -5840,7 +4550,7 @@ fn layout_45_upgrade_to_46_preserves_project_memory_sqlite_sequence_high_water_m
             source_task_id: None,
             kind: MemoryKind::Decision,
             topic: MemoryTopic::Choice,
-            summary: Some("After upgrade"),
+            summary: Some("After reopen"),
             limitation: MemoryLimitation::Unknown,
             basis: MemoryBasis::Observed,
             task_outcome: None,
@@ -5855,15 +4565,16 @@ fn layout_45_upgrade_to_46_preserves_project_memory_sqlite_sequence_high_water_m
     // Case 2: delete BOTH projects -> 0 surviving rows, sequence was 2.
     let case2_path = tmp.path().join("case2.sqlite3");
     {
-        let conn = seed_two_projects(&case2_path);
-        conn.execute("DELETE FROM projects", []).unwrap();
+        let store = seed_two_projects(&case2_path);
+        store.project_remove(1).unwrap();
+        store.project_remove(2).unwrap();
     }
     let store2 = Ledger::open(&case2_path).unwrap();
     let seq2: i64 = store2
         .conn()
         .query_row("SELECT seq FROM sqlite_sequence WHERE name = 'project_memory'", [], |r| r.get(0))
         .unwrap();
-    assert_eq!(seq2, 2, "high-water mark 2 must survive empty project_memory across 45->46");
+    assert_eq!(seq2, 2, "high-water mark 2 must survive empty project_memory");
     let p3 = store2.project_add("p3", "P3", "/tmp/p3", 300).unwrap();
     let next2 = store2
         .memory_add(&NewMemoryRecord {
@@ -5957,8 +4668,6 @@ fn open_task_ids_of_matches_open_tasks_of_across_states_and_members() {
         TaskState::Waiting,
         TaskState::Done,
         TaskState::Finished,
-        TaskState::Checked,
-        TaskState::Reopened,
         TaskState::Cancelled,
     ];
     let mut expected_w1 = Vec::new();
@@ -6144,4 +4853,830 @@ fn count_only_badge_queries_match_full_reads_across_states_and_projects() {
     store.mark_read(&[m2.id], 21).unwrap();
     assert_eq!(store.unread_for_person_count(p1.id).unwrap(), 0);
     assert_parity(p1.id);
+}
+
+mod member_retries {
+    use super::*;
+    use std::sync::{Arc, Barrier};
+    fn blocked_worker() -> (Ledger, i64, i64) {
+        let store = Ledger::in_memory().unwrap();
+        let project = store.project_add("one", "One", "/one", 0).unwrap();
+        let w1 = store.member_add(&member(project.id, "w1", MemberRole::Worker, "w1"), 0).unwrap();
+        store.member_add(&member(project.id, "w2", MemberRole::Worker, "w2"), 0).unwrap();
+        let task = work_for(&store, w1.id);
+        (store, w1.id, task)
+    }
+
+    /// A new task of project 1, in `member`'s hand.
+    fn work_for(store: &Ledger, member: i64) -> i64 {
+        let task = store.task_add(1, "task", "", 0).unwrap();
+        store.task_set_assignee(task.id, Some(member), 0).unwrap();
+        store.task_set_state(task.id, TaskState::Working, 0).unwrap();
+        task.id
+    }
+
+    /// A confirmed refusal blocks its member until an attempt the person allowed is seen to succeed:
+    /// a later refusal is the same incident, no time ends it, a failed attempt leaves it, and only its
+    /// own attempt's success ends it. A refusal after that is an incident of its own.
+    #[test]
+    fn a_block_holds_until_its_own_attempt_succeeds() {
+        let (store, w1, task) = blocked_worker();
+        let (block, began) = store.member_block_record(w1, Some(task), &usage_refused(10, None)).unwrap();
+        assert!(began);
+        assert_eq!((block.member_id, block.task_id, block.version, block.blocked_at_ms), (w1, Some(task), 0, 10));
+        assert_eq!(block.tasks, [BlockedTask { task_id: task, interrupted_at_ms: 10, not_moved_to: None }]);
+        // A sibling's later refusal: the same incident with the newer evidence, both tasks held, the
+        // retry still for the first.
+        let sibling = work_for(&store, w1);
+        let credit = BlockEvidence {
+            kind: RefusalKind::Credit,
+            heading: "Out of credit",
+            at_ms: 20,
+            provider_reset_ms: Some(99),
+        };
+        let (again, began) = store.member_block_record(w1, Some(sibling), &credit).unwrap();
+        assert!(!began);
+        assert_eq!(
+            (again.incident, again.kind, again.at_ms, again.blocked_at_ms),
+            (block.incident, RefusalKind::Credit, 20, 10)
+        );
+        assert_eq!((again.task_id, again.provider_reset_ms, again.version), (Some(task), Some(99), 0));
+        assert_eq!(
+            again.tasks.iter().map(|t| (t.task_id, t.interrupted_at_ms)).collect::<Vec<_>>(),
+            [(task, 10), (sibling, 20)]
+        );
+        assert!(store.member_block_mark_told(w1, block.incident).unwrap());
+        assert!(!store.member_block_mark_told(w1, block.incident).unwrap());
+        // A member that is not on the team is not blocked.
+        store.member_leave(2, 1).unwrap();
+        assert!(matches!(store.member_block_record(2, None, &usage_refused(1, None)), Err(LedgerError::StaleBlock)));
+        assert!(store.member_block(2).unwrap().is_none());
+
+        // A failed attempt: still blocked, with what it met, nothing scheduled; its key is stale.
+        let again = store.member_block(w1).unwrap().unwrap();
+        let attempt = store.member_retry_claim(again.key(), RetryTrigger::Manual, 30).unwrap();
+        assert_eq!((attempt.version, attempt.task_id, attempt.trigger), (1, Some(task), RetryTrigger::Manual));
+        assert!(matches!(
+            store.member_retry_claim(again.key(), RetryTrigger::Manual, 30),
+            Err(LedgerError::StaleBlock)
+        ));
+        assert_eq!(store.member_retry_failed(&attempt, Some(&usage_refused(31, Some(500)))).unwrap(), 2);
+        let failed = store.member_block(w1).unwrap().unwrap();
+        assert_eq!(
+            (failed.incident, failed.kind, failed.at_ms, failed.provider_reset_ms),
+            (block.incident, RefusalKind::Usage, 31, Some(500))
+        );
+        assert_eq!((failed.attempt, failed.scheduled, failed.version, failed.told), (None, None, 2, true));
+        assert!(matches!(store.member_block_recovered(&attempt), Err(LedgerError::StaleBlock)));
+        assert!(matches!(store.member_retry_failed(&attempt, None), Err(LedgerError::StaleBlock)));
+
+        // Only the current attempt's success ends it.
+        let second = store.member_retry_claim(failed.key(), RetryTrigger::Manual, 40).unwrap();
+        assert!(matches!(store.member_block_recovered(&attempt), Err(LedgerError::StaleBlock)));
+        store.member_block_recovered(&second).unwrap();
+        assert!(store.member_block(w1).unwrap().is_none());
+        assert!(matches!(store.member_block_recovered(&second), Err(LedgerError::StaleBlock)));
+        let (next, began) = store.member_block_record(w1, Some(task), &usage_refused(50, None)).unwrap();
+        assert!(began && next.incident > block.incident);
+        assert!(matches!(
+            store.member_retry_claim(again.key(), RetryTrigger::Manual, 50),
+            Err(LedgerError::StaleBlock)
+        ));
+    }
+
+    /// A standing seat can retry its own run. An unbound worker can only verify access.
+    #[test]
+    fn only_a_standing_seat_is_retried_on_no_task() {
+        let store = Ledger::in_memory().unwrap();
+        let project = store.project_add("one", "One", "/one", 0).unwrap();
+        let chief = store.member_add(&member(project.id, "chief", MemberRole::Chief, "l"), 0).unwrap().id;
+        let worker = store.member_add(&member(project.id, "w1", MemberRole::Worker, "w"), 0).unwrap().id;
+        let (seat, _) = store.member_block_record(chief, None, &usage_refused(1, None)).unwrap();
+        assert!(matches!(
+            store.member_retry_claim(seat.key(), RetryTrigger::VerifyAccess, 2),
+            Err(LedgerError::StaleBlock)
+        ));
+        let attempt = store.member_retry_claim(seat.key(), RetryTrigger::Manual, 2).unwrap();
+        assert_eq!(attempt.task_id, None);
+        let (unbound, _) = store.member_block_record(worker, None, &usage_refused(1, None)).unwrap();
+        assert!(matches!(
+            store.member_retry_claim(unbound.key(), RetryTrigger::Manual, 2),
+            Err(LedgerError::NoRetryTarget)
+        ));
+        assert_eq!(store.member_block(worker).unwrap().unwrap(), unbound);
+    }
+
+    #[test]
+    fn verify_access_uses_one_attempt_and_never_touches_transferred_work() {
+        let (store, worker, task) = blocked_worker();
+        let (held, _) = store.member_block_record(worker, Some(task), &usage_refused(1, Some(99))).unwrap();
+        let verify = |key| store.member_retry_claim(key, RetryTrigger::VerifyAccess, 5);
+        assert!(matches!(verify(held.key()), Err(LedgerError::StaleBlock)));
+        store.task_set_assignee(task, Some(2), 3).unwrap();
+        let transferred = store.task(task).unwrap().unwrap();
+        let current = || store.member_block(worker).unwrap().unwrap();
+        let unbound = current();
+        assert!(matches!(verify(held.key()), Err(LedgerError::StaleBlock)));
+        let check = verify(unbound.key()).unwrap();
+        assert_eq!(check.task_id, None);
+        assert_eq!(current().attempt, Some(check));
+        assert!(matches!(verify(unbound.key()), Err(LedgerError::StaleBlock)));
+        assert!(matches!(verify(current().key()), Err(LedgerError::StaleBlock)));
+        let wrong = RetryAttempt { trigger: RetryTrigger::Manual, ..check };
+        assert!(matches!(store.member_block_recovered(&wrong), Err(LedgerError::StaleBlock)));
+        assert!(matches!(store.member_retry_failed(&wrong, None), Err(LedgerError::StaleBlock)));
+
+        store.member_retry_failed(&check, None).unwrap();
+        let failed = current();
+        assert_eq!((failed.incident, failed.attempt, failed.scheduled), (held.incident, None, None));
+        let authorized = verify(failed.key()).unwrap();
+        assert!(matches!(store.member_block_recovered(&check), Err(LedgerError::StaleBlock)));
+        store.member_block_recovered(&authorized).unwrap();
+        assert!(store.member_block(worker).unwrap().is_none());
+        assert_eq!(store.task(task).unwrap().unwrap(), transferred);
+    }
+
+    #[test]
+    fn verify_access_is_retired_when_a_target_appears() {
+        for rework in [false, true] {
+            let (store, worker, task) = blocked_worker();
+            store.task_set_state(task, TaskState::Done, 1).unwrap();
+            let (done, _) = store.member_block_record(worker, Some(task), &usage_refused(2, None)).unwrap();
+            let check = store.member_retry_claim(done.key(), RetryTrigger::VerifyAccess, 3).unwrap();
+            let target = if rework {
+                store.task_set_state(task, TaskState::Working, 4).unwrap();
+                task
+            } else {
+                let other = work_for(&store, worker);
+                store.member_block_record(worker, Some(other), &usage_refused(4, None)).unwrap();
+                other
+            };
+            assert!(matches!(store.member_block_recovered(&check), Err(LedgerError::StaleBlock)));
+            assert!(matches!(store.member_retry_failed(&check, None), Err(LedgerError::StaleBlock)));
+            let held = store.member_block(worker).unwrap().unwrap();
+            assert_eq!((held.task_id, held.attempt, held.scheduled), (Some(target), None, None));
+            assert!(held.version > check.version);
+            assert!(matches!(
+                store.member_retry_claim(held.key(), RetryTrigger::VerifyAccess, 5),
+                Err(LedgerError::StaleBlock)
+            ));
+            let retry = store.member_retry_claim(held.key(), RetryTrigger::Manual, 5).unwrap();
+            assert_eq!(retry.task_id, Some(target));
+        }
+    }
+
+    #[test]
+    fn verify_access_is_never_relaunched_after_restart_or_configuration_change() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("board.sqlite3");
+        let prior = Ledger::open(&path).unwrap();
+        let project = prior.project_add("one", "One", "/one", 0).unwrap();
+        let w = prior.member_add(&member(project.id, "w1", MemberRole::Worker, "w"), 0).unwrap();
+        let (block, _) = prior.member_block_record(w.id, None, &usage_refused(1, None)).unwrap();
+        let old = prior.member_retry_claim(block.key(), RetryTrigger::VerifyAccess, 2).unwrap();
+        let store = Ledger::open(&path).unwrap();
+        let current = || store.member_block(w.id).unwrap().unwrap();
+        assert!(matches!(prior.member_block_recovered(&old), Err(LedgerError::StaleBlock)));
+        assert!(matches!(store.member_block_recovered(&old), Err(LedgerError::StaleBlock)));
+        assert!(store.member_retries_scheduled().unwrap().is_empty());
+        assert!(current().attempt.is_none());
+        let check = store.member_retry_claim(current().key(), RetryTrigger::VerifyAccess, 3).unwrap();
+        store
+            .member_change(w.id, &w.harness, w.model.as_deref(), w.effort.as_deref(), None, &["--changed".into()])
+            .unwrap();
+        assert!(matches!(store.member_block_recovered(&check), Err(LedgerError::StaleBlock)));
+        let check = store.member_retry_claim(current().key(), RetryTrigger::VerifyAccess, 4).unwrap();
+        store.member_set_stopped(w.id, true).unwrap();
+        assert!(matches!(store.member_block_recovered(&check), Err(LedgerError::StaleBlock)));
+        assert_eq!((current().incident, current().attempt, current().scheduled), (block.incident, None, None));
+    }
+
+    /// One retry opportunity a block: at the provider's stated reset (never an invented one) or a
+    /// time the person chose; replaced or cancelled only from what was read; claimed once when due,
+    /// by its wake or by the person, whichever comes first.
+    #[test]
+    fn a_retry_is_scheduled_replaced_cancelled_and_claimed_once() {
+        let (store, w1, task) = blocked_worker();
+        let (block, _) = store.member_block_record(w1, Some(task), &usage_refused(10, None)).unwrap();
+        // The provider stated no reset: none is scheduled from it, and nothing changes.
+        assert!(matches!(
+            store.member_retry_schedule(block.key(), RetryWhen::ProviderReset),
+            Err(LedgerError::ResetUnknown)
+        ));
+        assert_eq!(store.member_block(w1).unwrap().unwrap(), block);
+        assert!(matches!(store.member_retry_cancel(block.key()), Err(LedgerError::StaleBlock)));
+        // A schedule the person set stands, whole, through a refused provider schedule and through
+        // every call on a stale key, of this incident or another.
+        let owner = store.member_retry_schedule(block.key(), RetryWhen::At(60)).unwrap();
+        let scheduled = store.member_block(w1).unwrap().unwrap();
+        assert!(matches!(
+            store.member_retry_schedule(scheduled.key(), RetryWhen::ProviderReset),
+            Err(LedgerError::ResetUnknown)
+        ));
+        assert!(matches!(store.member_retry_schedule(block.key(), RetryWhen::At(70)), Err(LedgerError::StaleBlock)));
+        assert!(matches!(
+            store.member_retry_schedule(block.key(), RetryWhen::ProviderReset),
+            Err(LedgerError::StaleBlock)
+        ));
+        assert!(matches!(store.member_retry_cancel(block.key()), Err(LedgerError::StaleBlock)));
+        assert!(matches!(
+            store.member_retry_claim(block.key(), RetryTrigger::Scheduled, 60),
+            Err(LedgerError::StaleBlock)
+        ));
+        let elsewhere = RetryKey { incident: block.incident + 1, ..scheduled.key() };
+        assert!(matches!(store.member_retry_cancel(elsewhere), Err(LedgerError::StaleBlock)));
+        assert!(matches!(store.member_retry_schedule(elsewhere, RetryWhen::At(80)), Err(LedgerError::StaleBlock)));
+        assert_eq!(store.member_block(w1).unwrap().unwrap(), scheduled);
+        assert_eq!(
+            (scheduled.version, scheduled.scheduled),
+            (owner, Some(RetrySchedule { at_ms: 60, source: RetrySource::Owner }))
+        );
+        store.member_retry_cancel(scheduled.key()).unwrap();
+        let (block, _) = store.member_block_record(w1, None, &usage_refused(11, Some(100))).unwrap();
+        let v1 = store.member_retry_schedule(block.key(), RetryWhen::ProviderReset).unwrap();
+        let at = |at_ms, source| Some(RetrySchedule { at_ms, source });
+        assert_eq!(store.member_block(w1).unwrap().unwrap().scheduled, at(100, RetrySource::Provider));
+        // What was read before is stale: the person's reschedule must read again.
+        assert!(matches!(store.member_retry_schedule(block.key(), RetryWhen::At(200)), Err(LedgerError::StaleBlock)));
+        let key = |version| RetryKey { version, ..block.key() };
+        let v2 = store.member_retry_schedule(key(v1), RetryWhen::At(200)).unwrap();
+        assert_eq!(store.member_retries_scheduled().unwrap()[0].scheduled, at(200, RetrySource::Owner));
+        // The replaced wake finds its key stale; the current one is not due before its time.
+        assert!(matches!(
+            store.member_retry_claim(key(v1), RetryTrigger::Scheduled, 300),
+            Err(LedgerError::StaleBlock)
+        ));
+        assert!(matches!(
+            store.member_retry_claim(key(v2), RetryTrigger::Scheduled, 199),
+            Err(LedgerError::StaleBlock)
+        ));
+        assert!(matches!(store.member_retry_cancel(key(v1)), Err(LedgerError::StaleBlock)));
+        let v3 = store.member_retry_cancel(key(v2)).unwrap();
+        assert!(store.member_retries_scheduled().unwrap().is_empty());
+        assert!(matches!(
+            store.member_retry_claim(key(v2), RetryTrigger::Scheduled, 300),
+            Err(LedgerError::StaleBlock)
+        ));
+        assert!(matches!(
+            store.member_retry_claim(key(v3), RetryTrigger::Scheduled, 300),
+            Err(LedgerError::StaleBlock)
+        ));
+        // Scheduled again; its wake and the person's Try again race for one attempt.
+        let v4 = store.member_retry_schedule(key(v3), RetryWhen::At(250)).unwrap();
+        let attempt = store.member_retry_claim(key(v4), RetryTrigger::Scheduled, 250).unwrap();
+        assert_eq!(
+            (attempt.trigger, attempt.task_id, attempt.claimed_at_ms),
+            (RetryTrigger::Scheduled, Some(task), 250)
+        );
+        assert!(matches!(store.member_retry_claim(key(v4), RetryTrigger::Manual, 251), Err(LedgerError::StaleBlock)));
+        let claimed = store.member_block(w1).unwrap().unwrap();
+        assert_eq!((claimed.scheduled, claimed.attempt), (None, Some(attempt)));
+        // No second opportunity while the attempt is under way.
+        assert!(matches!(store.member_retry_schedule(claimed.key(), RetryWhen::At(400)), Err(LedgerError::StaleBlock)));
+        assert!(matches!(
+            store.member_retry_claim(claimed.key(), RetryTrigger::Manual, 251),
+            Err(LedgerError::StaleBlock)
+        ));
+        // A Try again uses up a schedule as well.
+        let v = store.member_retry_failed(&attempt, None).unwrap();
+        let v = store.member_retry_schedule(key(v), RetryWhen::At(500)).unwrap();
+        store.member_retry_claim(key(v), RetryTrigger::Manual, 260).unwrap();
+        assert!(store.member_retries_scheduled().unwrap().is_empty());
+    }
+
+    /// The work a retry is for, and an attempt on it, are fenced by that work: when it leaves its
+    /// member's hand (reassigned, cancelled, finished, put back in line, deleted) the attempt on it is
+    /// over and can end the block no more, the retry moves to the next held work and its schedule is
+    /// withdrawn; when other held work leaves, the retry is left as it was. Work reported done is held
+    /// still but is no retry's work.
+    #[test]
+    fn work_that_leaves_takes_its_own_retry_and_no_other() {
+        let at = RetryWhen::At(100);
+        for change in ["reassigned", "cancelled", "finished", "lined", "deleted"] {
+            let (store, w1, first) = blocked_worker();
+            let second = work_for(&store, w1);
+            store.member_block_record(w1, Some(first), &usage_refused(10, None)).unwrap();
+            let (block, _) = store.member_block_record(w1, Some(second), &usage_refused(11, None)).unwrap();
+            let attempt = store.member_retry_claim(block.key(), RetryTrigger::Manual, 20).unwrap();
+            assert_eq!(attempt.task_id, Some(first));
+            // Other held work leaves first: the attempt and its key stand.
+            let other = |task| match change {
+                "reassigned" => store.task_set_assignee(task, Some(2), 30).unwrap(),
+                "cancelled" => store.task_set_state(task, TaskState::Cancelled, 30).unwrap(),
+                "finished" => store.task_set_state(task, TaskState::Finished, 30).unwrap(),
+                "lined" => store.task_line_up(task, 30).unwrap(),
+                _ => store.task_delete(task, 30).unwrap(),
+            };
+            let third = work_for(&store, w1);
+            let (block, _) = store.member_block_record(w1, Some(third), &usage_refused(12, None)).unwrap();
+            other(third);
+            let kept = store.member_block(w1).unwrap().unwrap();
+            assert_eq!((kept.attempt, kept.version, kept.tasks.len()), (Some(attempt), block.version, 2), "{change}");
+            // Its own work leaves: the attempt is over and its end counts for nothing.
+            other(first);
+            let left = store.member_block(w1).unwrap().unwrap();
+            assert_eq!(
+                (left.incident, left.task_id, left.attempt, left.scheduled),
+                (block.incident, Some(second), None, None),
+                "{change}"
+            );
+            assert!(left.version > block.version);
+            assert!(matches!(store.member_block_recovered(&attempt), Err(LedgerError::StaleBlock)), "{change}");
+            assert!(matches!(store.member_retry_failed(&attempt, None), Err(LedgerError::StaleBlock)), "{change}");
+            // A schedule for the next work goes when that work leaves; its wake finds its key stale.
+            let v = store.member_retry_schedule(left.key(), at).unwrap();
+            other(second);
+            let empty = store.member_block(w1).unwrap().unwrap();
+            assert_eq!(
+                (empty.task_id, empty.tasks.len(), empty.scheduled, empty.version),
+                (None, 0, None, v + 1),
+                "{change}"
+            );
+            assert!(matches!(
+                store.member_retry_claim(RetryKey { version: v, ..left.key() }, RetryTrigger::Scheduled, 100),
+                Err(LedgerError::StaleBlock)
+            ));
+            // A worker with no held work left is no seat: nothing is claimed.
+            assert!(matches!(
+                store.member_retry_claim(empty.key(), RetryTrigger::Manual, 101),
+                Err(LedgerError::NoRetryTarget)
+            ));
+        }
+
+        // Reported done, the work stays held but the retry moves on; its attempt under way stays its
+        // own, and ends the block when it succeeds.
+        let (store, w1, first) = blocked_worker();
+        let second = work_for(&store, w1);
+        store.member_block_record(w1, Some(first), &usage_refused(10, None)).unwrap();
+        let (block, _) = store.member_block_record(w1, Some(second), &usage_refused(11, None)).unwrap();
+        store.task_set_state(first, TaskState::Waiting, 11).unwrap();
+        assert_eq!(store.member_block(w1).unwrap().unwrap(), block);
+        let attempt = store.member_retry_claim(block.key(), RetryTrigger::Manual, 12).unwrap();
+        store.task_set_state(first, TaskState::Done, 13).unwrap();
+        let done = store.member_block(w1).unwrap().unwrap();
+        assert_eq!((done.task_id, done.tasks.len(), done.attempt), (Some(second), 2, Some(attempt)));
+        store.member_block_recovered(&attempt).unwrap();
+        // Work that is not in its member's hand is not held.
+        let other = store.task_add(1, "lined", "", 15).unwrap();
+        store.task_set_assignee(other.id, Some(w1), 15).unwrap();
+        store.task_line_up(other.id, 15).unwrap();
+        let (unheld, _) = store.member_block_record(w1, Some(other.id), &usage_refused(16, None)).unwrap();
+        assert_eq!((unheld.task_id, unheld.tasks.len()), (None, 0));
+        // Held work reported done and sent back is the retry's work again.
+        let (store, w1, task) = blocked_worker();
+        store.task_set_state(task, TaskState::Done, 1).unwrap();
+        let (done, _) = store.member_block_record(w1, Some(task), &usage_refused(2, None)).unwrap();
+        assert_eq!((done.task_id, done.tasks.len()), (None, 1));
+        store.task_set_state(task, TaskState::Working, 3).unwrap();
+        let back = store.member_block(w1).unwrap().unwrap();
+        assert_eq!((back.task_id, back.version), (Some(task), done.version + 1));
+    }
+
+    /// A member stopped, started, or run on another harness, model or effort (a Switch) has no retry
+    /// left current, its incident and held work kept; a rename or a new tier changes nothing; a
+    /// member that leaves takes its block.
+    #[test]
+    fn runs_that_change_take_the_retry_and_keep_the_incident() {
+        let (store, w1, task) = blocked_worker();
+        store.member_block_record(w1, Some(task), &usage_refused(10, None)).unwrap();
+        let runs: [fn(&Ledger, i64); 5] = [
+            |s, id| s.member_set_stopped(id, true).unwrap(),
+            |s, id| s.member_set_stopped(id, false).unwrap(),
+            |s, id| s.member_change(id, "codex", None, None, None, &[]).unwrap(),
+            |s, id| s.member_change(id, "codex", Some("gpt-5"), None, None, &[]).unwrap(),
+            |s, id| s.member_change(id, "codex", Some("gpt-5"), Some("high"), None, &[]).unwrap(),
+        ];
+        for change in runs {
+            let block = store.member_block(w1).unwrap().unwrap();
+            let v = store.member_retry_schedule(block.key(), RetryWhen::At(100)).unwrap();
+            let claimed =
+                store.member_retry_claim(RetryKey { version: v, ..block.key() }, RetryTrigger::Manual, 20).unwrap();
+            change(&store, w1);
+            let after = store.member_block(w1).unwrap().unwrap();
+            assert_eq!(
+                (after.incident, after.scheduled, after.attempt, after.version, after.tasks.clone()),
+                (block.incident, None, None, claimed.version + 1, block.tasks)
+            );
+            assert!(matches!(store.member_block_recovered(&claimed), Err(LedgerError::StaleBlock)));
+        }
+        let block = store.member_block(w1).unwrap().unwrap();
+        store.member_rename(w1, "w1-renamed").unwrap();
+        store.member_set_tier(w1, Tier::Complex).unwrap();
+        assert_eq!(store.member_block(w1).unwrap().unwrap(), block);
+        store.member_leave(w1, 30).unwrap();
+        assert!(store.member_block(w1).unwrap().is_none());
+    }
+
+    /// A move of held work keeps where it came from, with the incident's evidence, whoever moved it,
+    /// and blocks nobody it went to; a move not made is kept on the held work; a move of a member
+    /// that is not blocked keeps nothing.
+    #[test]
+    fn a_move_of_held_work_keeps_where_it_came_from() {
+        let (store, w1, task) = blocked_worker();
+        let stay = work_for(&store, w1);
+        store.member_block_record(w1, Some(task), &usage_refused(10, Some(70))).unwrap();
+        store.member_block_record(w1, Some(stay), &usage_refused(11, Some(80))).unwrap();
+        let run = |task, run_gen| StopRun {
+            member_id: w1,
+            task_id: Some(task),
+            pane_id: format!("pane-{task}"),
+            run_gen,
+            host_open: store.host_open(),
+        };
+        let request = |task, run| HandoffRequest {
+            task_id: task,
+            from_member: w1,
+            to_member: 2,
+            why: "reassign",
+            asked_by: Party::Person,
+            run: HandoffRun::Begin(run),
+            reservation: None,
+        };
+        // Not made: kept on the held work.
+        let first = run(stay, 1);
+        let stage = store.pending_handoff_stage(request(stay, &first), None, None, 20).unwrap();
+        assert!(store.record_stop_proof(&first, 21).unwrap());
+        store.pending_handoff_finish(stay, stage, HandoffOutcome::MoveNotCommitted, None, 22).unwrap();
+        let held = store.member_block(w1).unwrap().unwrap();
+        assert_eq!(held.tasks[1], BlockedTask { task_id: stay, interrupted_at_ms: 11, not_moved_to: Some(2) });
+        // Made: where it came from is kept; it leaves the incident; the member it went to is free.
+        let second = run(task, 2);
+        let stage = store.pending_handoff_stage(request(task, &second), None, None, 30).unwrap();
+        assert!(store.record_stop_proof(&second, 31).unwrap());
+        store
+            .atomic::<_, LedgerError>(|| {
+                store.task_set_assignee(task, Some(2), 32)?;
+                store.pending_handoff_finish(task, stage, HandoffOutcome::Moved, None, 32)
+            })
+            .unwrap();
+        let kept = store.refusal_provenance_of_task(task).unwrap();
+        assert_eq!(kept.len(), 1);
+        let p = &kept[0];
+        assert_eq!(
+            (p.member_id, p.kind, p.at_ms, p.provider_reset_ms, p.resolution, p.to_member_id, p.by, p.resolved_at_ms),
+            (w1, RefusalKind::Usage, 11, Some(80), Resolution::Moved, Some(2), Party::Person, Some(32))
+        );
+        let after = store.member_block(w1).unwrap().unwrap();
+        assert_eq!((after.task_id, after.tasks.len()), (Some(stay), 1));
+        assert!(store.member_block(2).unwrap().is_none());
+        // The work moves on from its new member, not blocked: nothing is kept of that.
+        let third = StopRun {
+            member_id: 2,
+            task_id: Some(task),
+            pane_id: "pane-x".into(),
+            run_gen: 3,
+            host_open: store.host_open(),
+        };
+        let onward =
+            HandoffRequest { from_member: 2, to_member: 1, run: HandoffRun::Begin(&third), ..request(task, &third) };
+        let stage = store.pending_handoff_stage(onward, None, None, 40).unwrap();
+        assert!(store.record_stop_proof(&third, 41).unwrap());
+        store.pending_handoff_finish(task, stage, HandoffOutcome::Moved, None, 42).unwrap();
+        assert_eq!(store.refusal_provenance_of_task(task).unwrap().len(), 1);
+    }
+
+    /// Claims race on one key and one wins: two clients of one host, and connections of it alike. A
+    /// claim, a failure or a success of a host whose store another host has since opened is refused;
+    /// a host's own open lets go of every earlier attempt, member still blocked, and keeps the
+    /// schedules it wakes for; a stale wake after a reopen finds its key stale.
+    #[test]
+    fn retry_claims_race_once_and_are_fenced_by_the_host_generation() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("board.sqlite3");
+        let host = Arc::new(Ledger::open(&path).unwrap());
+        let project = host.project_add("one", "One", "/one", 0).unwrap();
+        let w1 = host.member_add(&member(project.id, "w1", MemberRole::Worker, "w1"), 0).unwrap().id;
+        let task = work_for(&host, w1);
+        let (block, _) = host.member_block_record(w1, Some(task), &usage_refused(10, Some(100))).unwrap();
+
+        // Two clients of the one host, the person's Try again and the scheduled wake: one attempt.
+        let v = host.member_retry_schedule(block.key(), RetryWhen::ProviderReset).unwrap();
+        let key = RetryKey { version: v, ..block.key() };
+        let barrier = Arc::new(Barrier::new(2));
+        let clients: Vec<_> = [RetryTrigger::Manual, RetryTrigger::Scheduled]
+            .into_iter()
+            .map(|trigger| {
+                let (host, barrier) = (host.clone(), barrier.clone());
+                std::thread::spawn(move || {
+                    barrier.wait();
+                    host.member_retry_claim(key, trigger, 100)
+                })
+            })
+            .collect();
+        let (won, lost): (Vec<_>, Vec<_>) = clients.into_iter().map(|c| c.join().unwrap()).partition(Result::is_ok);
+        assert_eq!((won.len(), lost.len()), (1, 1));
+        assert!(matches!(lost[0], Err(LedgerError::StaleBlock)));
+        let attempt = won.into_iter().next().unwrap().unwrap();
+        host.member_retry_failed(&attempt, None).unwrap();
+
+        // Eight connections of this host claim at once: one attempt.
+        let current = host.member_block(w1).unwrap().unwrap().key();
+        let barrier = Arc::new(Barrier::new(8));
+        let claims: Vec<_> = (0..8)
+            .map(|_| {
+                let (path, barrier) = (path.clone(), barrier.clone());
+                std::thread::spawn(move || {
+                    let beside = Ledger::open_beside_its_host(&path).unwrap();
+                    barrier.wait();
+                    beside.member_retry_claim(current, RetryTrigger::Manual, 110)
+                })
+            })
+            .collect();
+        let (won, lost): (Vec<_>, Vec<_>) = claims.into_iter().map(|c| c.join().unwrap()).partition(Result::is_ok);
+        let won: Vec<_> = won.into_iter().map(Result::unwrap).collect();
+        assert_eq!(won.len(), 1);
+        assert!(lost.iter().all(|claim| matches!(claim, Err(LedgerError::StaleBlock))), "{lost:?}");
+        assert_eq!(host.member_block(w1).unwrap().unwrap().attempt, Some(won[0]));
+
+        // Another host opens the store: this one's attempt is let go, and nothing of this one counts.
+        let next = Ledger::open(&path).unwrap();
+        assert!(matches!(host.member_block_recovered(&won[0]), Err(LedgerError::StaleBlock)));
+        assert!(matches!(host.member_retry_failed(&won[0], None), Err(LedgerError::StaleBlock)));
+        let held = next.member_block(w1).unwrap().unwrap();
+        assert_eq!((held.attempt, held.scheduled, held.version), (None, None, won[0].version + 1));
+        let fresh = next.member_retry_schedule(held.key(), RetryWhen::At(150)).unwrap();
+        let fresh = RetryKey { version: fresh, ..held.key() };
+        assert!(matches!(host.member_retry_claim(fresh, RetryTrigger::Manual, 160), Err(LedgerError::StaleBlock)));
+        assert!(matches!(host.member_retry_cancel(fresh), Err(LedgerError::StaleBlock)));
+        drop((host, next));
+
+        // A host started again finds the schedule to wake for, of every project, the earliest first;
+        // a wake from before its open is stale.
+        let other = Ledger::open(&path).unwrap();
+        let beta = other.project_add("two", "Two", "/two", 0).unwrap();
+        let chief = other.member_add(&member(beta.id, "chief", MemberRole::Chief, "chief"), 0).unwrap().id;
+        let (b2, _) = other.member_block_record(chief, None, &usage_refused(10, None)).unwrap();
+        other.member_retry_schedule(b2.key(), RetryWhen::At(120)).unwrap();
+        drop(other);
+        let restarted = Ledger::open(&path).unwrap();
+        let due: Vec<_> = restarted
+            .member_retries_scheduled()
+            .unwrap()
+            .into_iter()
+            .map(|b| (b.project_id, b.member_id, b.scheduled.unwrap().at_ms, b.tasks.len()))
+            .collect();
+        assert_eq!(due, [(beta.id, chief, 120, 0), (project.id, w1, 150, 1)]);
+        assert!(matches!(
+            restarted.member_retry_claim(key, RetryTrigger::Scheduled, 200),
+            Err(LedgerError::StaleBlock)
+        ));
+        let current = restarted.member_block(w1).unwrap().unwrap().key();
+        assert_eq!(restarted.member_retry_claim(current, RetryTrigger::Scheduled, 150).unwrap().task_id, Some(task));
+    }
+
+    /// A project's blocks are its own: read by project, gone with it, and an incident's number is
+    /// never another's, so a key from a removed project never matches a block of a later one.
+    #[test]
+    fn blocks_are_each_projects_own_and_an_incident_is_never_used_again() {
+        let store = Ledger::in_memory().unwrap();
+        let alpha = store.project_add("alpha", "Alpha", "/shared", 0).unwrap();
+        let beta = store.project_add("beta", "Beta", "/shared", 0).unwrap();
+        let b1 = store.member_add(&member(beta.id, "w1", MemberRole::Worker, "b-w1"), 0).unwrap().id;
+        let a1 = store.member_add(&member(alpha.id, "w1", MemberRole::Worker, "a-w1"), 0).unwrap().id;
+        let (in_alpha, _) = store.member_block_record(a1, None, &usage_refused(1, None)).unwrap();
+        store.member_block_record(b1, None, &usage_refused(2, None)).unwrap();
+        let ids = |project| {
+            store.member_blocks_in_project(project).unwrap().into_iter().map(|b| b.member_id).collect::<Vec<_>>()
+        };
+        assert_eq!((ids(alpha.id), ids(beta.id)), (vec![a1], vec![b1]));
+        store.project_remove(alpha.id).unwrap();
+        assert!(store.member_block(a1).unwrap().is_none());
+        assert_eq!(ids(beta.id), [b1]);
+        // A project made again takes the removed member's number; the incident is a new one.
+        let again = store.project_add("alpha", "Alpha", "/shared", 1).unwrap();
+        let reused = store.member_add(&member(again.id, "w1", MemberRole::Worker, "a-w1"), 1).unwrap().id;
+        assert_eq!(reused, a1);
+        let (later, _) = store.member_block_record(reused, None, &usage_refused(3, None)).unwrap();
+        assert!(later.incident > in_alpha.incident);
+        assert!(matches!(
+            store.member_retry_claim(RetryKey { member_id: reused, ..in_alpha.key() }, RetryTrigger::Manual, 4),
+            Err(LedgerError::StaleBlock)
+        ));
+    }
+
+    /// A block, the work it holds and its retry are written within the caller's change: when it
+    /// fails, none of it is.
+    #[test]
+    fn a_block_and_its_retry_roll_back_with_the_change_they_are_in() {
+        let (store, w1, task) = blocked_worker();
+        let undone: Result<(), LedgerError> = store.atomic(|| {
+            store.member_block_record(w1, Some(task), &usage_refused(10, None))?;
+            Err(LedgerError::Unknown("undone".to_owned()))
+        });
+        assert!(undone.is_err());
+        assert!(store.member_block(w1).unwrap().is_none());
+        let (block, _) = store.member_block_record(w1, Some(task), &usage_refused(10, None)).unwrap();
+        let v = store.member_retry_schedule(block.key(), RetryWhen::At(5)).unwrap();
+        let before = store.member_block(w1).unwrap().unwrap();
+        let undone: Result<(), LedgerError> = store.atomic(|| {
+            store.member_retry_claim(RetryKey { version: v, ..block.key() }, RetryTrigger::Scheduled, 5)?;
+            Err(LedgerError::StopUnconfirmed)
+        });
+        assert!(matches!(undone, Err(LedgerError::StopUnconfirmed)));
+        assert_eq!(store.member_block(w1).unwrap().unwrap(), before);
+        let undone: Result<(), LedgerError> = store.atomic(|| {
+            store.task_set_assignee(task, Some(2), 6)?;
+            Err(LedgerError::StaleHandoff)
+        });
+        assert!(undone.is_err());
+        assert_eq!(store.member_block(w1).unwrap().unwrap(), before);
+    }
+
+    /// A host whose store another host has since opened changes no block: it cannot record one again
+    /// after the next host's recovery, refresh one, mark it told, schedule, cancel or claim its retry,
+    /// nor end the next host's attempt it reads, and the store is as the next host left it. Every
+    /// connection of the current host works as one.
+    #[test]
+    fn a_host_whose_store_another_opened_changes_no_block() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("board.sqlite3");
+        let old = Ledger::open(&path).unwrap();
+        let project = old.project_add("one", "One", "/one", 0).unwrap();
+        let w1 = old.member_add(&member(project.id, "w1", MemberRole::Worker, "w1"), 0).unwrap().id;
+        let task = work_for(&old, w1);
+        old.member_block_record(w1, Some(task), &usage_refused(10, Some(100))).unwrap();
+
+        // The next host opens, tries again and recovers.
+        let next = Ledger::open(&path).unwrap();
+        let block = next.member_block(w1).unwrap().unwrap();
+        let attempt = next.member_retry_claim(block.key(), RetryTrigger::Manual, 20).unwrap();
+        next.member_block_recovered(&attempt).unwrap();
+        let recovered = rows_of(&next.conn());
+        assert!(matches!(
+            old.member_block_record(w1, Some(task), &usage_refused(30, None)),
+            Err(LedgerError::StaleBlock)
+        ));
+        assert!(matches!(old.member_block_record(w1, None, &usage_refused(30, None)), Err(LedgerError::StaleBlock)));
+        assert_eq!(rows_of(&next.conn()), recovered);
+        assert!(next.member_block(w1).unwrap().is_none());
+
+        // Blocked again by the next host, an attempt of its under way: the old host reads all of it
+        // and changes none of it.
+        let (block, _) = next.member_block_record(w1, Some(task), &usage_refused(40, Some(200))).unwrap();
+        let attempt = next.member_retry_claim(block.key(), RetryTrigger::Manual, 41).unwrap();
+        let seen = old.member_block(w1).unwrap().unwrap();
+        assert_eq!(seen.attempt, Some(attempt));
+        let current = rows_of(&next.conn());
+        let newer =
+            BlockEvidence { kind: RefusalKind::Credit, heading: "Out of credit", at_ms: 50, provider_reset_ms: None };
+        assert!(matches!(old.member_block_record(w1, Some(task), &newer), Err(LedgerError::StaleBlock)));
+        assert!(matches!(old.member_block_mark_told(w1, seen.incident), Err(LedgerError::StaleBlock)));
+        assert!(matches!(old.member_block_recovered(&attempt), Err(LedgerError::StaleBlock)));
+        assert!(matches!(old.member_retry_failed(&attempt, Some(&newer)), Err(LedgerError::StaleBlock)));
+        assert!(matches!(old.member_retry_schedule(seen.key(), RetryWhen::At(60)), Err(LedgerError::StaleBlock)));
+        assert!(matches!(old.member_retry_cancel(seen.key()), Err(LedgerError::StaleBlock)));
+        assert!(matches!(old.member_retry_claim(seen.key(), RetryTrigger::Manual, 60), Err(LedgerError::StaleBlock)));
+        assert_eq!(rows_of(&next.conn()), current);
+
+        // A connection beside the next host is of its generation: it records, tells and ends as it.
+        let beside = Ledger::open_beside_its_host(&path).unwrap();
+        beside.member_block_record(w1, Some(task), &newer).unwrap();
+        assert!(beside.member_block_mark_told(w1, seen.incident).unwrap());
+        beside.member_retry_failed(&attempt, None).unwrap();
+        let held = next.member_block(w1).unwrap().unwrap();
+        assert_eq!((held.kind, held.at_ms, held.told, held.attempt), (RefusalKind::Credit, 50, true, None));
+    }
+
+    /// Refusals written in any order make one incident: its latest evidence, its earliest start, each
+    /// task as of its earliest refusal, and its retry for the earliest held work (then the lowest task
+    /// id). A change of that work withdraws its schedule and stales every key; a refusal that leaves
+    /// it as it was leaves the schedule and the key as they were.
+    #[test]
+    fn refusals_in_any_order_keep_the_earliest_work_and_the_latest_evidence() {
+        let at = |at_ms, provider_reset_ms| BlockEvidence {
+            kind: RefusalKind::Usage,
+            heading: if at_ms >= 20 { "later" } else { "earlier" },
+            at_ms,
+            provider_reset_ms,
+        };
+        let (store, w1, first) = blocked_worker();
+        let second = work_for(&store, w1);
+        store.member_block_record(w1, Some(second), &at(20, Some(250))).unwrap();
+        let (block, _) = store.member_block_record(w1, Some(first), &at(10, Some(150))).unwrap();
+        assert_eq!(
+            block.tasks.iter().map(|t| (t.task_id, t.interrupted_at_ms)).collect::<Vec<_>>(),
+            [(first, 10), (second, 20)]
+        );
+        assert_eq!(
+            (block.task_id, block.blocked_at_ms, block.at_ms, block.provider_reset_ms, block.heading.as_str()),
+            (Some(first), 10, 20, Some(250), "later")
+        );
+        // At one time, the lower task id first, whichever came first.
+        let (store, w1, first) = blocked_worker();
+        let second = work_for(&store, w1);
+        store.member_block_record(w1, Some(second), &at(10, None)).unwrap();
+        let (block, _) = store.member_block_record(w1, Some(first), &at(10, None)).unwrap();
+        assert_eq!(block.task_id, Some(first));
+
+        // A schedule for the earliest work stands while a later refusal leaves that work the retry's.
+        let v = store.member_retry_schedule(block.key(), RetryWhen::At(500)).unwrap();
+        let third = work_for(&store, w1);
+        let (later, _) = store.member_block_record(w1, Some(third), &at(30, None)).unwrap();
+        assert_eq!((later.task_id, later.version, later.scheduled.map(|s| s.at_ms)), (Some(first), v, Some(500)));
+        // A task found refused earlier than it was held moves before the rest, and takes the retry.
+        let (earlier, _) = store.member_block_record(w1, Some(third), &at(5, None)).unwrap();
+        assert_eq!(earlier.tasks.iter().map(|t| (t.task_id, t.interrupted_at_ms)).collect::<Vec<_>>()[0], (third, 5));
+        assert_eq!(
+            (earlier.task_id, earlier.scheduled, earlier.version, earlier.blocked_at_ms),
+            (Some(third), None, v + 1, 5)
+        );
+        assert!(matches!(
+            store.member_retry_claim(RetryKey { version: v, ..block.key() }, RetryTrigger::Scheduled, 500),
+            Err(LedgerError::StaleBlock)
+        ));
+    }
+
+    /// Earlier work back in hand takes the retry again, its schedule for the later work withdrawn; an
+    /// attempt under way on the later work stays on it, and its end is still the one that counts.
+    #[test]
+    fn earlier_work_back_in_hand_takes_the_retry_and_leaves_an_attempt_where_it_was() {
+        let (store, w1, first) = blocked_worker();
+        let second = work_for(&store, w1);
+        store.member_block_record(w1, Some(first), &usage_refused(10, None)).unwrap();
+        store.member_block_record(w1, Some(second), &usage_refused(20, None)).unwrap();
+        store.task_set_state(first, TaskState::Done, 21).unwrap();
+        let moved_on = store.member_block(w1).unwrap().unwrap();
+        assert_eq!(moved_on.task_id, Some(second));
+        let v = store.member_retry_schedule(moved_on.key(), RetryWhen::At(100)).unwrap();
+        store.task_set_state(first, TaskState::Working, 22).unwrap();
+        let back = store.member_block(w1).unwrap().unwrap();
+        assert_eq!((back.task_id, back.scheduled, back.version), (Some(first), None, v + 1));
+        assert!(matches!(
+            store.member_retry_claim(RetryKey { version: v, ..back.key() }, RetryTrigger::Scheduled, 100),
+            Err(LedgerError::StaleBlock)
+        ));
+
+        // An attempt on the later work, under way when the earlier comes back: not rebound.
+        store.task_set_state(first, TaskState::Done, 23).unwrap();
+        let on_second = store.member_block(w1).unwrap().unwrap();
+        let attempt = store.member_retry_claim(on_second.key(), RetryTrigger::Manual, 24).unwrap();
+        assert_eq!(attempt.task_id, Some(second));
+        store.task_set_state(first, TaskState::Working, 25).unwrap();
+        let after = store.member_block(w1).unwrap().unwrap();
+        assert_eq!((after.task_id, after.attempt), (Some(first), Some(attempt)));
+        store.member_block_recovered(&attempt).unwrap();
+    }
+
+    /// A member that takes tasks and holds no work to try again on has no retry to schedule: a
+    /// deadline is never carried onto work it holds later, across a restart too. A standing seat's
+    /// own run is scheduled as ever, and its wake comes back after a restart.
+    #[test]
+    fn no_retry_is_scheduled_for_a_worker_without_work_to_try_again_on() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("board.sqlite3");
+        let store = Ledger::open(&path).unwrap();
+        let project = store.project_add("one", "One", "/one", 0).unwrap();
+        let w1 = store.member_add(&member(project.id, "w1", MemberRole::Worker, "w1"), 0).unwrap().id;
+        let chief = store.member_add(&member(project.id, "chief", MemberRole::Chief, "chief"), 0).unwrap().id;
+        let (unbound, _) = store.member_block_record(w1, None, &usage_refused(10, Some(60))).unwrap();
+        for when in [RetryWhen::At(60), RetryWhen::ProviderReset] {
+            assert!(matches!(store.member_retry_schedule(unbound.key(), when), Err(LedgerError::NoRetryTarget)));
+        }
+        assert_eq!(store.member_block(w1).unwrap().unwrap(), unbound);
+        let (seat, _) = store.member_block_record(chief, None, &usage_refused(10, Some(70))).unwrap();
+        store.member_retry_schedule(seat.key(), RetryWhen::ProviderReset).unwrap();
+
+        // Work held later has no deadline; nor has work held after its retry's work left.
+        let task = work_for(&store, w1);
+        let (held, _) = store.member_block_record(w1, Some(task), &usage_refused(20, Some(60))).unwrap();
+        assert_eq!((held.task_id, held.scheduled), (Some(task), None));
+        store.member_retry_schedule(held.key(), RetryWhen::At(60)).unwrap();
+        store.task_set_assignee(task, None, 21).unwrap();
+        let later = work_for(&store, w1);
+        let (rebound, _) = store.member_block_record(w1, Some(later), &usage_refused(22, Some(60))).unwrap();
+        assert_eq!((rebound.task_id, rebound.scheduled), (Some(later), None));
+        drop(store);
+
+        let restarted = Ledger::open(&path).unwrap();
+        let due: Vec<_> = restarted.member_retries_scheduled().unwrap().into_iter().map(|b| b.member_id).collect();
+        assert_eq!(due, [chief]);
+        let worker = restarted.member_block(w1).unwrap().unwrap();
+        assert!(matches!(
+            restarted.member_retry_claim(worker.key(), RetryTrigger::Scheduled, 60),
+            Err(LedgerError::StaleBlock)
+        ));
+        let seat = restarted.member_block(chief).unwrap().unwrap();
+        assert_eq!(restarted.member_retry_claim(seat.key(), RetryTrigger::Scheduled, 70).unwrap().task_id, None);
+    }
+
+    #[test]
+    fn disabling_recovery_cancels_only_automatic_deadlines_and_rejects_stale_claims() {
+        let (l, id, task) = blocked_worker();
+        let member = l.member(id).unwrap().unwrap();
+        let refusal = usage_refused(10, Some(500));
+        assert!(l.member_refused(&member, Some(task), &refusal, 10).unwrap());
+        let initial = l.member_block(id).unwrap().unwrap();
+        assert_eq!(initial.scheduled.unwrap().source, RetrySource::Automatic);
+        let old = initial.key();
+        l.project_auto_quota_recovery(1, false).unwrap();
+        assert!(l.member_retry_claim(old, RetryTrigger::Scheduled, 501).is_err());
+        l.project_auto_quota_recovery(1, true).unwrap();
+        // A replay after re-enabling recovery must not resurrect the cancelled deadline.
+        l.member_refused(&member, Some(task), &refusal, 11).unwrap();
+        let current = l.member_block(id).unwrap().unwrap();
+        assert!(current.scheduled.is_none());
+        l.member_retry_schedule(current.key(), RetryWhen::ProviderReset).unwrap();
+        l.project_auto_quota_recovery(1, false).unwrap();
+        assert_eq!(l.member_block(id).unwrap().unwrap().scheduled.unwrap().source, RetrySource::Provider);
+    }
 }

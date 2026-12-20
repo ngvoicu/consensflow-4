@@ -29,6 +29,74 @@ impl Identities {
     }
 }
 
+fn end_recorded(
+    ends: bool,
+    to_end: impl Fn(&[cf_process::identity::Identity]) -> Vec<cf_process::identity::Identity>,
+    mut name_of: impl FnMut(&cf_process::identity::Identity) -> String,
+) -> HashMap<u64, (u32, String)> {
+    use cf_process::identity::{self, Sent};
+    // By unique id: when the board's asking reached it; and how it is said, by the version
+    // the asking reached. Where what was ended without asking was another version (it had
+    // become another program since), by its number alone: both are true of it.
+    let mut asked: HashMap<u64, Instant> = HashMap::new();
+    let mut signalled_as: HashMap<u64, (u32, String)> = HashMap::new();
+    let mut not_sendable: HashSet<u64> = HashSet::new();
+    let began = Instant::now();
+    let mut last_looks = 0;
+    // Asked of nothing where this host only lists.
+    while let Some(live) = ends.then(identity::all).flatten() {
+        let to_end = to_end(&live);
+        if to_end.is_empty() || began.elapsed() >= LEFT_BOUND {
+            break;
+        }
+        // Each is asked as soon as it is seen, and has its whole grace from then, however
+        // many there are and however long it takes to name them.
+        let mut all_past = true;
+        for its in &to_end {
+            if not_sendable.contains(&its.unique) {
+                continue;
+            }
+            match asked.get(&its.unique) {
+                None => {
+                    let name = name_of(its);
+                    match identity::ask_to_end(its) {
+                        Sent::Delivered => {
+                            asked.insert(its.unique, Instant::now());
+                            signalled_as.insert(its.unique, (its.version, name));
+                            all_past = false;
+                        }
+                        // It ended, or started another program, between the read and the
+                        // asking: it is read again at the next look.
+                        Sent::NotThere => all_past = false,
+                        Sent::Refused => {
+                            not_sendable.insert(its.unique);
+                        }
+                    }
+                }
+                Some(at) if at.elapsed() >= LEFT_GRACE => {
+                    if identity::end_now(its) == Sent::Delivered {
+                        if let Some((asked_in, said)) = signalled_as.get_mut(&its.unique) {
+                            if *asked_in != its.version {
+                                *said = format!("pid {}", its.pid);
+                            }
+                        }
+                    }
+                }
+                Some(_) => all_past = false,
+            }
+        }
+        if all_past {
+            last_looks += 1;
+            if last_looks > LEFT_LAST_LOOKS {
+                break;
+            }
+        }
+        std::thread::sleep(LEFT_LOOK);
+    }
+
+    signalled_as
+}
+
 /// How long each process a member's earlier terminals left is given to end, from when the
 /// asking reached it, before it is ended without asking; how often it is looked for
 /// meanwhile; and how many looks, once each has had its grace, before what is there is said
@@ -361,7 +429,7 @@ impl BoardRuntime {
     /// with its first read, so that it runs again what it still needs.
     pub(super) fn see_to_what_was_left(&self, member_id: i64) -> Option<SeenTo> {
         use cf_ledger::Closed;
-        use cf_process::identity::{self, Identity, Seen, Sent};
+        use cf_process::identity::{self, Identity, Seen};
         let identities = self.identities.as_ref()?;
         // A terminal live before the read stays protected even if a Stop removes it
         // while we read. Also exclude new registrations AFTER freezing the rows:
@@ -434,70 +502,12 @@ impl BoardRuntime {
         let mut name_of = |its: &Identity| -> String {
             names.entry((its.unique, its.version)).or_insert_with(|| verified_name(its)).clone()
         };
-        // By unique id: when the board's asking reached it; and how it is said, by the version
-        // the asking reached. Where what was ended without asking was another version (it had
-        // become another program since), by its number alone: both are true of it.
-        let mut asked: HashMap<u64, Instant> = HashMap::new();
-        let mut signalled_as: HashMap<u64, (u32, String)> = HashMap::new();
-        let mut not_sendable: HashSet<u64> = HashSet::new();
-        let began = Instant::now();
-        let mut last_looks = 0;
-        // Asked of nothing where this host only lists.
-        while let Some(live) = ends.then(identity::all).flatten() {
-            let to_end = to_end(&live);
-            if to_end.is_empty() || began.elapsed() >= LEFT_BOUND {
-                break;
-            }
-            // Each is asked as soon as it is seen, and has its whole grace from then, however
-            // many there are and however long it takes to name them.
-            let mut all_past = true;
-            for its in &to_end {
-                if not_sendable.contains(&its.unique) {
-                    continue;
-                }
-                match asked.get(&its.unique) {
-                    None => {
-                        let name = name_of(its);
-                        match identity::ask_to_end(its) {
-                            Sent::Delivered => {
-                                asked.insert(its.unique, Instant::now());
-                                signalled_as.insert(its.unique, (its.version, name));
-                                all_past = false;
-                            }
-                            // It ended, or started another program, between the read and the
-                            // asking: it is read again at the next look.
-                            Sent::NotThere => all_past = false,
-                            Sent::Refused => {
-                                not_sendable.insert(its.unique);
-                            }
-                        }
-                    }
-                    Some(at) if at.elapsed() >= LEFT_GRACE => {
-                        if identity::end_now(its) == Sent::Delivered {
-                            if let Some((asked_in, said)) = signalled_as.get_mut(&its.unique) {
-                                if *asked_in != its.version {
-                                    *said = format!("pid {}", its.pid);
-                                }
-                            }
-                        }
-                    }
-                    Some(_) => all_past = false,
-                }
-            }
-            if all_past {
-                last_looks += 1;
-                if last_looks > LEFT_LAST_LOOKS {
-                    break;
-                }
-            }
-            std::thread::sleep(LEFT_LOOK);
-        }
-
+        let signalled_as = end_recorded(ends, to_end, &mut name_of);
         // What runs now, read once more: of what was written down, and of what something
         // written down that runs no more had started. One process, one sentence or none
         // ([`left_as`]).
         let Some(live) = identity::all() else {
-            let mut ids: Vec<u64> = asked.keys().copied().collect();
+            let mut ids: Vec<u64> = signalled_as.keys().copied().collect();
             ids.sort_unstable();
             let others = vec![if ids.is_empty() {
                 "what its earlier terminals left running could not be read".to_owned()
@@ -543,7 +553,7 @@ impl BoardRuntime {
             let known = Known {
                 of_no_hosts_ending: of_no_hosts_ending.contains(&id),
                 of_a_hosts_ending: of_a_hosts_ending.contains(&id),
-                asked: asked.contains_key(&id),
+                asked: signalled_as.contains_key(&id),
                 runs: live.iter().any(|its| its.unique == id),
             };
             if let Some(left) = left_as(&known, ends) {

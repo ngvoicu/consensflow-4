@@ -98,21 +98,20 @@ fn a_read_whose_answer_was_lost_is_answered_again_with_the_same_message() {
     assert!(again.contains("T-1: Say hi") && again.contains("You were brought this earlier in this turn"), "{again}");
 }
 
-/// The lead's finish and its result for the Chief are one change: a host that ends between
-/// them keeps neither, and the lead's finish made again brings the Chief one result.
+/// The worker's finish and its result for the Chief are one change: a host that ends between
+/// them keeps neither, and the worker's finish made again brings the Chief one result.
 #[test]
-fn a_leads_finish_and_its_result_are_kept_whole_or_not_at_all() {
+fn a_workers_finish_and_its_result_are_kept_whole_or_not_at_all() {
     let harness = Scripted { door: Door::TypedLine, start: Start::Normal, briefed: true, says: Says::Nothing };
     let mut scene = Scene::on_chief(
         |root| Host::apart_crashing_at(root, &harness.words(), "a task reported, its result not yet queued"),
         &[],
     );
     let (first, again) = (scene.o("finish-1.txt"), scene.o("finish-2.txt"));
-    // The Chief's stand-in is silent (no `cf4 inbox`) so `team start chief` below cannot
-    // race ahead of `team stop chief` and mark `Result(T-1)` read before `waiting_for`.
+    // The silent Chief leaves the worker's result unread on resume.
     scene.member(
-        "lead1",
-        "lead",
+        "w1",
+        "worker",
         &[
             &format!(
                 "cf4 inbox > /dev/null && cf4 task finish 'hello.txt holds hi' > {first} 2>&1"
@@ -120,27 +119,18 @@ fn a_leads_finish_and_its_result_are_kept_whole_or_not_at_all() {
             &format!("cf4 inbox > /dev/null; cf4 task finish 'hello.txt holds hi' > {again} 2>&1; cf4 task finish T-1 'again' >> {again} 2>&1"),
         ],
     );
-    scene.cf4_as_chief(&["task", "new", "Say hi", "--brief", "hello.txt holding hi", "--role", "lead"]);
-    scene.cf4(&["team", "stop", "chief"]);
+    scene.cf4_as_chief(&["task", "new", "Say hi", "--brief", "hello.txt holding hi", "--tier", "standard"]);
     scene.host.wait_ended();
     scene.open_again(&Scripted { door: Door::TypedLine, start: Start::Normal, briefed: true, says: Says::Nothing });
-    // The feature was opened in a change of its own and stays; its finish was not kept, and
-    // nor was its result.
+    // The original task survives the crash, but neither the finish nor the result does.
     assert_eq!(scene.task_state("T-1"), Some(TaskState::Working), "the finish was not kept");
     assert!(waiting_for(&scene, "chief").is_empty(), "nor its result");
     scene.cf4(&["project", "resume"]);
-    scene.cf4(&["team", "start", "chief"]);
-    scene.cf4_as_chief(&["say", "lead1", "Finish it again."]);
-    scene.cf4(&["team", "stop", "chief"]);
-    wait(30, "the lead's finish made again", || scene.out("finish-2.txt").contains("finished already"));
+    wait(30, "the worker's finish made again", || scene.out("finish-2.txt").contains("already reported as done"));
     let said = scene.out("finish-2.txt");
-    assert!(said.starts_with("T-1  finished by lead1  lead1  Say hi"), "{said}");
-    assert_eq!(scene.task_state("T-1"), Some(TaskState::Finished));
+    assert!(said.starts_with("T-1  done  w1  Say hi"), "{said}");
+    assert_eq!(scene.task_state("T-1"), Some(TaskState::Done));
     // One result for the Chief; the finish made a second time was refused, and queued none.
-    // Only results are counted: the host that came back requeued T-1 to lead1 (its turn was
-    // cut), so "Finish it again." waits behind it, and the stand-in has no third `cf4 inbox`
-    // to read it; whether the board has yet told the Chief so (a note of its own, on no task)
-    // depends on timing, and is not what this test is about.
     let results: Vec<_> =
         waiting_for(&scene, "chief").into_iter().filter(|(kind, _)| *kind == cf_proto::MessageKind::Result).collect();
     assert_eq!(results, [(cf_proto::MessageKind::Result, Some(1))]);
@@ -293,7 +283,7 @@ fn a_member_that_may_not_accept_is_refused_at_once_whoever_is_working() {
     scene.wait_task("T-2", TaskState::Done);
     // Refused for what it is, and not after waiting for the other member's turn to end.
     let said = scene.out("accept.txt");
-    assert!(said.contains("only the Chief, a lead or the person"), "{said}");
+    assert!(said.contains("only the Chief or the person"), "{said}");
     assert!(said.contains("took=0") || said.contains("took=1"), "{said}");
 }
 

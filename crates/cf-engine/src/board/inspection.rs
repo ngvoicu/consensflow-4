@@ -72,7 +72,6 @@ pub const fn reads_diagnostics(role: Option<MemberRole>) -> bool {
         Some(MemberRole::Counsel) => false,
         Some(
             MemberRole::Chief
-            | MemberRole::Lead
             | MemberRole::Worker
             | MemberRole::Frontend
             | MemberRole::Architect
@@ -93,17 +92,12 @@ pub const fn task_matches_filter(state: TaskState, filter: BoardTaskFilter) -> b
             | TaskState::Queued
             | TaskState::Working
             | TaskState::Waiting
-            | TaskState::Done
-            | TaskState::Reopened => true,
-            TaskState::Finished | TaskState::Checked | TaskState::Cancelled => false,
+            | TaskState::Done => true,
+            TaskState::Finished | TaskState::Cancelled => false,
         },
         BoardTaskFilter::Waiting => match state {
             TaskState::Backlog | TaskState::Lined | TaskState::Queued | TaskState::Waiting | TaskState::Done => true,
-            TaskState::Working
-            | TaskState::Reopened
-            | TaskState::Finished
-            | TaskState::Checked
-            | TaskState::Cancelled => false,
+            TaskState::Working | TaskState::Finished | TaskState::Cancelled => false,
         },
     }
 }

@@ -1,8 +1,8 @@
 #!/bin/sh
 # The website's screenshots (the website spec's WEB-08), taken of ConsensFlow 4's own window, built
 # with the test door, on a demo home of its own and a fictional project, pantry, with a real team at
-# work on direct harnesses: the Chief on Claude Code, a Counsel on Codex, the leads on Codex and
-# Pi, the team on Devin, Claude Code, Antigravity (agy) and Codex. No provimux model is picked, no
+# work on direct harnesses: the Chief on Claude Code, a Counsel on Codex, and the team on
+# Devin, Claude Code, Antigravity (agy) and Codex. No provimux model is picked, no
 # process of the run reaches port 8317 or 8787 (looked at with lsof all along), and each member is
 # told never to wait with a shell sleep (a picture would show "sleep 15").
 #
@@ -10,10 +10,10 @@
 # cut off, its rounded corners filled), at the Retina screen's own 2x (3200x2000):
 #   hero-team.png            the team at work: the Chief, the board and the team's own terminals
 #   counsel-workspace.png    the Counsel's second opinion, beside the Chief and the compact board
-#   board-dependencies.png   the board: the leads' features, tasks lined behind those they need
+#   board-dependencies.png   the board: tasks lined behind those they need
 #   specs-history.png        the Specs viewer on the project's spec
 #   remote-machines.png      the machine switcher: this computer and saved SSH machines
-#   switch-harness.png       Switch a lead to another harness and model
+#   switch-harness.png       Switch the Chief to another harness and model
 #   team-setup.png           Project settings: roles, tiers, harnesses, models and effort
 # and, for the Microsoft Store listing (launch-readiness REL-22), four at exactly 1920x1080, from
 # a window of the same width at 16:9 (scaled down, never up):
@@ -50,8 +50,8 @@
 #   PANO_COUNSEL=<n>, PANO_CHIEF=<n>   in the panorama, the Counsel and the Chief n splitter
 #                   steps (32 points each) wider than their least, taken from the board (0 and 0:
 #                   at 1800 points the board then keeps its widest table)
-#   PANO_PATIENCE=<s>  how long the panorama waits for the bands it keeps open (the leads' and
-#                   the workers') to show three columns of tasks, before the board as a whole
+#   PANO_PATIENCE=<s>  how long the panorama waits for the worker band it keeps open
+#                   to show three columns of tasks, before the board as a whole
 #                   is enough (default 300)
 #
 # Your own ConsensFlow 4 is left alone: everything runs in an environment of its own (env -i: no
@@ -89,20 +89,16 @@ MASTER_H=1000
 STORE_H=900
 TEAM_DEFAULT="chief|claude|chief||claude-sonnet-5-5|low
 counsel|codex|counsel||gpt-6.2-sol|low
-lead1|codex|lead||gpt-6.2-sol|low
-lead2|pi|lead||openai/gpt-5.6-luna|low
 w1|devin|worker|standard|swe-2-1-lightning|low
 w2|claude|worker|standard|claude-haiku-5-5|low
 w3|agy|tester|standard|gemini-4-neon-low|
 w4|codex|reviewer|standard|gpt-6.1-terra|low"
 # The panorama's team: a band for each role the board shows, every member on a direct harness,
-# one worker so that every band's head fits under the leads and the workers. No
+# one worker so that every band's head fits. No
 # Pi: as it starts, Pi fetches the model catalogs of every provider it has set up, whatever model
 # it runs, and one of those may be a local proxy on port 8317 (the run's port look saw it so).
 TEAM_PANORAMA="chief|claude|chief||claude-sonnet-5-5|low
 counsel|codex|counsel||gpt-6.2-sol|low
-lead1|codex|lead||gpt-6.2-sol|low
-lead2|claude|lead||claude-sonnet-5-5|low
 w1|devin|worker|standard|swe-2-1-lightning|low
 fe1|claude|frontend|standard|claude-haiku-5-5|low
 arch1|codex|architect|standard|gpt-6.1-terra|low
@@ -572,7 +568,7 @@ b=json.load(sys.stdin)['board']
 T=lambda i: next((t for t in b['tasks'] if t['id']==i), None)
 M=lambda n: next((m for m in b['members'] if m['name']==n), None)
 st=lambda m: (m['status'] or {}).get('state') if m['running'] else None
-C=lambda s: {'lined': 'queued', 'reopened': 'working', 'checked': 'finished', 'cancelled': 'finished'}.get(s, s)
+C=lambda s: {'lined': 'queued', 'cancelled': 'finished'}.get(s, s)
 $1"
 }
 holds() { q "sys.exit(0 if ($1) else 1)" 2> /dev/null; }
@@ -966,8 +962,7 @@ BOARD_TOP="const t = document.querySelector('table.kanban'); if (!t) return 0; t
 # person would: the Counsel and the Chief to their least, then PANO_COUNSEL and PANO_CHIEF steps
 # wider, so the board keeps its table of six columns. While the table is taller than the board,
 # role bands are folded, the lowest first (a folded band still says how many of it are at work):
-# those with no card, then those with finished ones only, then any; never the leads' nor the
-# first under them (the workers).
+# those with no card, then those with finished ones only, then any; never the first (the workers).
 # The layout it changes (cf4.layout.*, in the test window's own storage, which other test runs
 # share) is put back after. 1 (not now) while the Chief's or the Counsel's screen holds what the
 # gate refuses, or tells of trouble.
@@ -975,7 +970,7 @@ PANO_FOLDED=
 PANO_FIT=
 role_member() { printf '%s\n' "$TEAM" | awk -F'|' -v r="$1" '$3 == r {print $1; exit}'; }
 # Whether to take it now: tasks in three columns or more, one at work and one done or finished;
-# the leads' and the workers' (the bands kept open) in three columns or more too, until
+# the workers' (the band kept open) in three columns or more too, until
 # PANO_PATIENCE s after the Counsel's answer; and the Chief's and the Counsel's screens clean,
 # with words on them, and telling of no trouble (pano_calm).
 panorama_ready() {
@@ -984,7 +979,7 @@ panorama_ready() {
     *[!0-9]*) ;;
     *)
       [ $(($(date +%s) - COUNSEL_DONE)) -ge "${PANO_PATIENCE:-300}" ] \
-        || holds "len({C(t['state']) for t in b['tasks'] if t['assignee'] and M(t['assignee']) and M(t['assignee'])['role'] in ('lead', 'worker')}) >= 3" || return 1
+        || holds "len({C(t['state']) for t in b['tasks'] if t['assignee'] and M(t['assignee']) and M(t['assignee'])['role'] == 'worker'}) >= 3" || return 1
       ;;
   esac
   for name in $(role_member chief) $(role_member counsel); do
@@ -1024,13 +1019,13 @@ pano_split() {
   [ "$said" != none ] || fail "no splitter \"$1\" for the panorama"
 }
 # The bands to fold while the table is taller than the board: $1 empty (no card), finished
-# (finished cards only) or any; never the leads' nor the first under them. Each folded one is
+# (finished cards only) or any; never the first band. Each folded one is
 # kept in PANO_FOLDED; PANO_FIT is then "fits", or "none" (nothing more to fold).
 pano_fold() {
   while :; do
     door "$BOARD_TOP" > /dev/null
     sleep 0.5
-    said=$(door "const board = document.querySelector('.col-body.board'), t = board && board.querySelector('table.kanban'); if (!t) return 'none'; if (t.getBoundingClientRect().bottom <= board.getBoundingClientRect().bottom) return 'fits'; const cards = (g, states) => [...g.querySelectorAll('td[data-state] .card, td[data-state] .stack')].filter((c) => states.includes(c.closest('td').dataset.state)).length; const busy = '$1' === 'empty' ? ['backlog', 'queued', 'working', 'waiting', 'done', 'finished'] : ['queued', 'working', 'waiting', 'done']; const bands = [...t.querySelectorAll('tbody.role-group')].filter((one) => one.dataset.group !== 'lead'); const g = bands.filter((one, i) => i > 0 && one.dataset.open === 'true' && ('$1' === 'any' || cards(one, busy) === 0)).pop(); if (!g) return 'none'; g.querySelector('button.fold-group').click(); return g.dataset.group" | tr -d '"')
+    said=$(door "const board = document.querySelector('.col-body.board'), t = board && board.querySelector('table.kanban'); if (!t) return 'none'; if (t.getBoundingClientRect().bottom <= board.getBoundingClientRect().bottom) return 'fits'; const cards = (g, states) => [...g.querySelectorAll('td[data-state] .card, td[data-state] .stack')].filter((c) => states.includes(c.closest('td').dataset.state)).length; const busy = '$1' === 'empty' ? ['backlog', 'queued', 'working', 'waiting', 'done', 'finished'] : ['queued', 'working', 'waiting', 'done']; const bands = [...t.querySelectorAll('tbody.role-group')]; const g = bands.filter((one, i) => i > 0 && one.dataset.open === 'true' && ('$1' === 'any' || cards(one, busy) === 0)).pop(); if (!g) return 'none'; g.querySelector('button.fold-group').click(); return g.dataset.group" | tr -d '"')
     case "$said" in fits | none) PANO_FIT=$said; return 0 ;; esac
     PANO_FOLDED="$PANO_FOLDED $said"
     sleep 1
@@ -1067,7 +1062,7 @@ panorama() {
   sleep 1
   for label in "Show Projects" "Show Counsel" "Show Chief" "Show Board"; do press_label "$label" > /dev/null; done
   n=0
-  # The board's own eye on each member's row: a lead's card stays in the page while hidden.
+  # The board's own eye on each member's row: a shown card stays in the page while hidden.
   until [ "$(door "const bs = [...document.querySelectorAll('.col-body.board button[aria-label]')].filter((b) => /^Hide @[^ ]+'s terminal\$/.test(b.getAttribute('aria-label'))); bs.forEach((b) => b.click()); return bs.length")" = 0 ]; do
     n=$((n + 1))
     [ "$n" -le 5 ] || fail "the members' terminals could not be hidden for the panorama"
@@ -1198,43 +1193,24 @@ printf '%s\n' "$TEAM" | while IFS='|' read -r name harness role tier model effor
   cf "$@" >> "$OUT/team.txt" 2>&1 || echo "FAIL $name" >> "$OUT/team.txt"
 done
 ! grep -q '^FAIL' "$OUT/team.txt" || fail "the team could not be made: $(grep -B1 '^FAIL' "$OUT/team.txt" | head -4 | tr '\n' ' ')"
-COORDS=$(printf '%s\n' "$TEAM" | awk -F'|' '$3 == "chief" || $3 == "lead" || $3 == "counsel" {printf "%s ", $1}')
+COORDS=$(printf '%s\n' "$TEAM" | awk -F'|' '$3 == "chief" || $3 == "counsel" {printf "%s ", $1}')
 for name in $COORDS; do cf team start "$name" >> "$OUT/team.txt" 2>&1 || true; done
 COORDS_PY=$(printf '%s\n' "$COORDS" | python3 -c 'import sys; print(repr(sys.stdin.read().split()))')
 n=0
 until holds "all(M(n) and M(n)['running'] and st(M(n)) in ('idle', 'done') for n in $COORDS_PY)"; do
   answer_prompts
   n=$((n + 3))
-  [ "$n" -le 180 ] || fail "the Chief and the leads were not at rest within 180 s: $(cf board 2>&1 | head -12 | tr '\n' ' ')"
+  [ "$n" -le 180 ] || fail "the Chief and Counsel were not at rest within 180 s: $(cf board 2>&1 | head -12 | tr '\n' ' ')"
   sleep 3
 done
 pass "1 team on the board: $(q "print('; '.join(m['name'] + ' ' + m['harness'] + ' ' + (m['model'] or '') for m in b['members']))")"
 
 # ---- 2. The work: the Chief briefed in its terminal, as you would. ---------------------------------
 press_label "Hide Projects" > /dev/null
-for name in $(printf '%s\n' "$TEAM" | awk -F'|' '$3 == "lead" {print $1}'); do show_terminal "$name"; done
 if [ "${WORK:-1}" != 0 ]; then
-# One rule to each lead first, as you would type it: no shell sleep to wait. A harness left to
-# itself may run "sleep 15" while its team works, and the picture would show it.
-NO_SLEEP="One rule from me before work starts: never run shell sleep or a polling loop to wait for teammates or results. End your turn instead; the board brings you every result. Put the same rule in each task brief you give. Reply with only OK."
-LEADS=$(printf '%s\n' "$TEAM" | awk -F'|' '$3 == "lead" {printf "%s ", $1}')
-for name in $LEADS; do
-  type_to "$name" "$(json "$NO_SLEEP")" > /dev/null || fail "$name's terminal could not be typed in"
-  sleep 1
-  type_to "$name" "'\r'" > /dev/null
-done
-sleep 5
-n=0
-until holds "all(st(M(n)) in ('idle', 'done') for n in $COORDS_PY)"; do
-  answer_prompts
-  n=$((n + 3))
-  [ "$n" -le 180 ] || fail "the leads did not come back to rest after the rule within 180 s"
-  sleep 3
-done
-log "the no-sleep rule typed to $LEADS"
-BRIEF="Please build the use-by alerts in .specs/use-by-alerts/SPEC.md. Do not ask me anything: decide yourself. Use cf4 task new --role lead for each phase. Route Phase 1 (useBy on items, validated on add, and Pantry.expiring(days, today)) and Phase 2 (the pantry expiring command in src/cli.ts and the README section), both at once. Phase 2 can use the API from the spec immediately. In each lead's brief, ask it to split its feature into three small tasks for the team, by role and tier: the code to a standard worker; then, each with --needs on that code task, its tests to a standard tester and a review of the change to a standard reviewer. Never run shell sleep or a polling loop to wait: end your turn, and the board brings you every result; put the same rule in each lead's brief. Use only this folder and the board. When both features are finished and you have run npm test yourself, tell me with cf4 say you."
+BRIEF="Please build the use-by alerts in .specs/use-by-alerts/SPEC.md. Do not ask me anything: decide yourself. Split Phase 1 (useBy on items, validated on add, and Pantry.expiring(days, today)) and Phase 2 (the pantry expiring command in src/cli.ts and the README section) directly into tasks with cf4 task new, by role and tier: Phase 1 code to a standard worker; then, each with --needs on that code task, Phase 1 tests to a standard tester and a review to a standard reviewer; Phase 2 code and README section to a standard worker. Never run shell sleep or a polling loop to wait: end your turn, and the board brings you every result; put the same rule in each task brief you give. Use only this folder and the board. When all tasks are finished and you have run npm test yourself, tell me with cf4 say you."
 # The panorama's brief: the same work, with a task for each role on its board.
-[ -z "${PANORAMA:-}" ] || BRIEF="Please build the use-by alerts in .specs/use-by-alerts/SPEC.md. Do not ask me anything: decide yourself. Use cf4 task new --role lead for each phase. Route Phase 1 (useBy on items, validated on add, and Pantry.expiring(days, today)) and Phase 2 (the pantry expiring command in src/cli.ts and the README section), both at once. Phase 2 can use the API from the spec immediately. In each lead's brief, ask it to split its feature into small tasks for the team with cf4 task new, by role and tier. Phase 1: a short read-only check of the date API to a standard architect; the code to a standard worker; then, each with --needs on that code task, its tests to a standard tester and a review of the change to a standard reviewer. Phase 2: the expiring command's output (columns, soonest first, expired flagged) to a standard frontend designer; the README section to a standard worker, with --needs on that output task; a short read-only note on the --days default to a standard architect. Never run shell sleep or a polling loop to wait: end your turn, and the board brings you every result; put the same rule in each lead's brief. Use only this folder and the board. When both features are finished and you have run npm test yourself, tell me with cf4 say you."
+[ -z "${PANORAMA:-}" ] || BRIEF="Please build the use-by alerts in .specs/use-by-alerts/SPEC.md. Do not ask me anything: decide yourself. Split Phase 1 (useBy on items, validated on add, and Pantry.expiring(days, today)) and Phase 2 (the pantry expiring command in src/cli.ts and the README section) directly into small tasks with cf4 task new, by role and tier. Phase 1: a short read-only check of the date API to a standard architect; the code to a standard worker; then, each with --needs on that code task, its tests to a standard tester and a review of the change to a standard reviewer. Phase 2: the expiring command's output (columns, soonest first, expired flagged) to a standard frontend designer; the README section to a standard worker, with --needs on that output task; a short read-only note on the --days default to a standard architect. Never run shell sleep or a polling loop to wait: end your turn, and the board brings you every result; put the same rule in each task brief you give. Use only this folder and the board. When all tasks are finished and you have run npm test yourself, tell me with cf4 say you."
 printf '%s\n' "$BRIEF" > "$OUT/brief.txt"
 type_to chief "$(json "$BRIEF")" > /dev/null || fail "the Chief's terminal could not be typed in"
 sleep 1
@@ -1249,7 +1225,7 @@ HERO_LEAST=${HERO_LEAST:-3}
 HERO_GOOD=${HERO_GOOD:-5}
 BOARD=
 # How many members are at work with a terminal fit to be shown, on three harnesses or more and
-# with a team member among them (not only the Chief and the leads); 0 when not.
+# with a team member among them (not only the Chief); 0 when not.
 hero_score() {
   working=$(q "print(' '.join(m['name'] for m in b['members'] if st(m) == 'working' and m['role'] != 'counsel'))")
   fit=
@@ -1261,12 +1237,12 @@ hero_score() {
   set -- $fit
   [ "$#" -ge "$HERO_LEAST" ] || { echo 0; return 0; }
   FIT_PY=$(printf '%s\n' "$fit" | python3 -c 'import sys; print(repr(sys.stdin.read().split()))')
-  if holds "len({M(n)['harness'] for n in $FIT_PY}) >= 3 and any(M(n)['role'] not in ('chief', 'lead') for n in $FIT_PY)"; then echo "$#"; else echo 0; fi
+  if holds "len({M(n)['harness'] for n in $FIT_PY}) >= 3 and any(M(n)['role'] != 'chief' for n in $FIT_PY)"; then echo "$#"; else echo 0; fi
 }
-# The terminals beside the board: the leads', and those of the team members at work.
+# The terminals beside the board: those of the team members at work.
 arrange_terminals() {
   for name in $(q "print(' '.join(m['name'] for m in b['members'] if m['running'] and m['role'] not in ('chief', 'counsel')))"); do
-    if holds "M('$name')['role'] == 'lead' or st(M('$name')) == 'working'"; then show_terminal "$name"; else hide_terminal "$name"; fi
+    if holds "st(M('$name')) == 'working'"; then show_terminal "$name"; else hide_terminal "$name"; fi
   done
   # A terminal just shown draws its screen anew.
   sleep 5
@@ -1293,13 +1269,13 @@ look() {
     log "hero ($score at work, each terminal clean): $HERO"
   fi
 }
-# The Counsel's second opinion, asked in its terminal once the leads have split their features, and
+# The Counsel's second opinion, asked in its terminal once tasks are on the board, and
 # pictured beside the Chief and the compact board once it has answered.
 COUNSEL=$(printf '%s\n' "$TEAM" | awk -F'|' '$3 == "counsel" {print $1; exit}')
 COUNSEL_ASKED=
 COUNSEL_DONE=
 if [ -z "$COUNSEL" ] || { ! wanted counsel-workspace && [ -z "${PANORAMA:-}" ]; }; then COUNSEL_DONE=no; fi
-COUNSEL_ASK="Second opinion, please, read only: look at .specs/use-by-alerts/SPEC.md and at the board (cf4 board), then tell me here in at most five short bullets whether the split between lead1 and lead2 is sound and the one risk you would watch. Do not run shell sleep or wait for anyone: answer from what you see now."
+COUNSEL_ASK="Second opinion, please, read only: look at .specs/use-by-alerts/SPEC.md and at the board (cf4 board), then tell me here in at most five short bullets whether the task split on the board is sound and the one risk you would watch. Do not run shell sleep or wait for anyone: answer from what you see now."
 counsel_step() {
   if [ -z "$COUNSEL_ASKED" ]; then
     holds "len(b['tasks']) >= 4 and st(M('$COUNSEL')) in ('idle', 'done')" || return 0
@@ -1335,7 +1311,7 @@ until [ -n "$HERO" ] && { [ -n "${PANORAMA:-}" ] || { [ -n "$BOARD" ] && [ -n "$
     && holds "len(b['tasks']) >= 6 and not any(C(t['state']) in ('backlog', 'queued', 'working', 'waiting', 'done') for t in b['tasks'])"; then
     fail "the work ended before the panorama could be taken (steps.log, screen-*.txt): run it again"
   fi
-  if [ -n "$HERO" ] && [ -z "$BOARD" ] && holds "len(b['tasks']) >= 5 and any(t['state'] in ('done', 'finished', 'checked') for t in b['tasks']) and any(t['state'] in ('lined', 'queued') for t in b['tasks']) and any(t['state'] == 'working' for t in b['tasks'])"; then
+  if [ -n "$HERO" ] && [ -z "$BOARD" ] && holds "len(b['tasks']) >= 5 and any(t['state'] in ('done', 'finished') for t in b['tasks']) and any(t['state'] in ('lined', 'queued') for t in b['tasks']) and any(t['state'] == 'working' for t in b['tasks'])"; then
     if wanted board-dependencies || wanted store-02-board; then
       read_inbox
       press_label "Hide Counsel" > /dev/null
@@ -1384,14 +1360,14 @@ if wanted specs-history || wanted store-03-specs-history; then
 fi
 
 read_inbox
-door "window.__t.btnWhere('Switch', 'article.terminal-card[data-member=\"lead1\"]', ''); return 1" > /dev/null || fail "no Switch on lead1's card"
+door "window.__t.btnWhere('Switch', 'article.terminal-card[data-member=\"chief\"]', ''); return 1" > /dev/null || fail "no Switch on chief's card"
 sleep 1
-door "window.__t.set('select[aria-label=\"Harness for the switch of lead1\"]', 'claude'); return 1" > /dev/null || fail "no harness to switch lead1 to"
+door "window.__t.set('select[aria-label=\"Harness for the switch of chief\"]', 'claude'); return 1" > /dev/null || fail "no harness to switch chief to"
 n=0
-until [ "$(door "const s = document.querySelector('select[aria-label=\"Model for the switch of lead1\"]'); return s !== null && [...s.options].some((o) => o.value.includes('sonnet'))")" = true ]; do
-  n=$((n + 1)); [ "$n" -le 60 ] || fail "Claude Code listed no model to switch lead1 to"; sleep 1
+until [ "$(door "const s = document.querySelector('select[aria-label=\"Model for the switch of chief\"]'); return s !== null && [...s.options].some((o) => o.value.includes('sonnet'))")" = true ]; do
+  n=$((n + 1)); [ "$n" -le 60 ] || fail "Claude Code listed no model to switch chief to"; sleep 1
 done
-door "const t = window.__t, s = document.querySelector('select[aria-label=\"Model for the switch of lead1\"]'); t.set('select[aria-label=\"Model for the switch of lead1\"]', [...s.options].map((o) => o.value).find((v) => v.includes('sonnet'))); const e = document.querySelector('select[aria-label=\"Effort for the switch of lead1\"]'); if (e && [...e.options].some((o) => o.value === 'medium')) t.set('select[aria-label=\"Effort for the switch of lead1\"]', 'medium'); return 1" > /dev/null
+door "const t = window.__t, s = document.querySelector('select[aria-label=\"Model for the switch of chief\"]'); t.set('select[aria-label=\"Model for the switch of chief\"]', [...s.options].map((o) => o.value).find((v) => v.includes('sonnet'))); const e = document.querySelector('select[aria-label=\"Effort for the switch of chief\"]'); if (e && [...e.options].some((o) => o.value === 'medium')) t.set('select[aria-label=\"Effort for the switch of chief\"]', 'medium'); return 1" > /dev/null
 sleep 1
 [ "$(door "return document.querySelector('dialog[open]').innerText.toLowerCase().includes('provimux')")" = false ] || fail "the Switch shows provimux"
 shot switch-harness

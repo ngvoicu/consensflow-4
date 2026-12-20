@@ -18,10 +18,6 @@ displayName: string,
  */
 installed: boolean, 
 /**
- * Whether this harness provides native image generation (used for the `designer` role).
- */
-canGenerateImages: boolean, 
-/**
  * Whether this harness receives the `cf-board` MCP server at launch.
  */
 supportsMcp: boolean, 

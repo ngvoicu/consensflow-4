@@ -216,11 +216,10 @@ fn still_held(e: &Ends) {
     assert!(block.tasks.iter().any(|t| Some(t.task_id) == e.key.task));
 }
 
-/// QM-A32, case 2: the hold's stop proven before the request. The owning Lead, the person and
-/// the Chief (of a task it gave) each give it on once, in one transaction, with its receipt.
+/// The person may move a held task by name or by role after proof of stop.
 #[tokio::test]
 async fn proven_hold_is_given_on_once_in_one_transaction_observed() {
-    for caller in ["lead", "person", "chief"] {
+    for caller in ["routed", "named"] {
         let e = Ends::new(MemberRole::Worker);
         let w4 = target(&e);
         let l = e.rt.board.ledger();
@@ -228,20 +227,13 @@ async fn proven_hold_is_given_on_once_in_one_transaction_observed() {
         let pre = l.task_add(e.project.id, "before", "done before", 1).unwrap();
         l.task_set_state(pre.id, cf_proto::TaskState::Finished, 1).unwrap();
         l.task_dependencies_add(task, &[pre.id]).unwrap();
-        let (pass, scope, by, owner) = match caller {
-            "lead" => (Some(pass_of(&e, e.owner)), format!("m:{}", e.owner), Party::Member(e.owner), e.owner),
-            "chief" => {
-                l.task_set_given_by(task, Some(chief(&e))).unwrap();
-                (Some(pass_of(&e, chief(&e))), format!("m:{}", chief(&e)), Party::Member(chief(&e)), chief(&e))
-            }
-            _ => (None, "person".to_owned(), Party::Person, e.owner),
-        };
+        let (scope, by, owner) = ("person".to_owned(), Party::Person, e.owner);
         e.queue(e.key, "an unread question's answer");
         let pane = proven_hold(&e);
         let before = kept(&e, w4.id);
         let owner_unread = l.unread_for_member(owner).unwrap().len();
-        let call = if pass.is_some() { assign_worker(label(&e)) } else { assign_to(label(&e), "w4") };
-        let reply = ask(&e, pass.as_deref(), Some("A"), call.clone()).unwrap();
+        let call = if caller == "routed" { assign_worker(label(&e)) } else { assign_to(label(&e), "w4") };
+        let reply = ask(&e, None, Some("A"), call.clone()).unwrap();
         assert_eq!(view(&reply).assignee.as_deref(), Some("w4"), "{caller}");
         assert_eq!(view(&reply).state, cf_proto::TaskState::Queued, "{caller}");
         assert!(matches!(coverage(&reply), Coverage::Moved { to, .. } if to == "w4"), "{caller}");
@@ -252,13 +244,12 @@ async fn proven_hold_is_given_on_once_in_one_transaction_observed() {
         let fact = l.refusal_provenance_of_task(task).unwrap().pop().unwrap();
         assert_eq!((fact.by, fact.to_member_id), (by, Some(w4.id)), "{caller}");
         assert!(l.pending_handoff_get(task).unwrap().is_none(), "{caller}");
-        // The coordinator that moved it itself is told nothing; one that did not, once.
-        let told = usize::from(caller == "person");
+        let told = 1;
         assert_eq!(l.unread_for_member(owner).unwrap().len(), owner_unread + told, "{caller}");
         assert!(l.run_grant_lookup(&pane.pass).unwrap().unwrap().revoked_at_ms.is_some(), "{caller}");
         // The same request again replays its reply and changes nothing.
         let after = kept(&e, w4.id);
-        assert_eq!(ask(&e, pass.as_deref(), Some("A"), call.clone()).unwrap(), reply, "{caller}");
+        assert_eq!(ask(&e, None, Some("A"), call.clone()).unwrap(), reply, "{caller}");
         assert_eq!(kept(&e, w4.id), after, "{caller}");
         // One executor: the member named starts it once, and nothing starts on the held one.
         e.passes();
@@ -267,7 +258,7 @@ async fn proven_hold_is_given_on_once_in_one_transaction_observed() {
         e.started(PaneKey { member: w4.id, task: Some(task) }).assert_runs();
         assert!(e.rt.slots().get(&e.key).is_none_or(|slot| slot.live.is_none()), "{caller}");
         // A fresh request finds it on hold no more.
-        let again = ask(&e, pass.as_deref(), Some("B"), call);
+        let again = ask(&e, None, Some("B"), call);
         assert!(matches!(again, Err(BoardError::Refused(_))), "{caller}: {again:?}");
         assert!(receipt(&e, &scope, "B").is_none(), "{caller}");
     }
@@ -340,7 +331,7 @@ async fn unconfirmed_hold_blocks_at_once_and_a_fresh_request_after_its_proof_com
     assert_eq!(ask(&e, None, Some("B"), assign_to(label(&e), "w4")).unwrap(), moved);
 }
 
-/// QM-A32/QM-A33, case 1, positive: while the hold's one stop is still ending, the owning Lead
+/// QM-A32/QM-A33, case 1, positive: while the hold's one stop is still ending, the person
 /// gives the task to @w4 with X, then again with a fresh Y. Y replaces X's stage and finishes X
 /// as superseded, with the task as recorded; retries of X and Y repeat nothing; X reused for
 /// another request is refused. Released, only Y commits, once, joining that one stop.
@@ -351,8 +342,7 @@ async fn ending_hold_joins_its_one_stop_replacement_and_replay_observed() {
     let l = e.rt.board.ledger();
     let task = e.key.task.unwrap();
     let pane = e.pane(e.key);
-    let pass = pass_of(&e, e.owner);
-    let scope_of_lead = format!("m:{}", e.owner);
+    let person_scope = "person".to_owned();
     let other = l.task_add(e.project.id, "other", "another task", 1).unwrap().id;
     let (mut x, mut y) = (None, None);
     let mut superseded = None;
@@ -360,19 +350,19 @@ async fn ending_hold_joins_its_one_stop_replacement_and_replay_observed() {
     during_hold(&e, &pane, |scope| {
         let before = kept(&e, w4.id);
         let starts = e.rt.run_gen.load(std::sync::atomic::Ordering::SeqCst);
-        x = Some(asked(scope, &e, |h| h.is_some(), || ask(&e, Some(&pass), Some("X"), assign_worker(label(&e)))));
+        x = Some(asked(scope, &e, |h| h.is_some(), || ask(&e, None, Some("X"), assign_worker(label(&e)))));
         let staged = l.pending_handoff_get(task).unwrap().unwrap();
         assert!(!staged.blocked && !staged.after_turn);
-        assert_eq!((staged.to_member, staged.asked_by), (w4.id, Party::Member(e.owner)));
+        assert_eq!((staged.to_member, staged.asked_by), (w4.id, Party::Person));
         stage_x = staged.stage_id;
         still_held(&e);
-        assert!(pending(&e, &scope_of_lead, "X"));
+        assert!(pending(&e, &person_scope, "X"));
         // The same request again repeats nothing; X for another request is refused.
-        in_progress(ask(&e, Some(&pass), Some("X"), assign_worker(label(&e))));
+        in_progress(ask(&e, None, Some("X"), assign_worker(label(&e))));
         let elsewhere = assign_worker(cf_proto::board::task_label(other));
-        another_request(ask(&e, Some(&pass), Some("X"), elsewhere));
+        another_request(ask(&e, None, Some("X"), elsewhere));
         let say = BoardCall::Say { to: "seat".into(), body: "another call".into(), task_id: Some(label(&e)) };
-        another_request(ask(&e, Some(&pass), Some("X"), say));
+        another_request(ask(&e, None, Some("X"), say));
         let with_x = kept(&e, w4.id);
         assert_eq!(Kept { stage: None, ..with_x }, Kept { stage: None, ..before.clone() });
         // A fresh Y, naming the same member, replaces X's stage and finishes X as superseded.
@@ -380,15 +370,15 @@ async fn ending_hold_joins_its_one_stop_replacement_and_replay_observed() {
             scope,
             &e,
             move |h| h.is_some_and(|h| h.stage_id != stage_x),
-            || ask(&e, Some(&pass), Some("Y"), assign_worker(label(&e))),
+            || ask(&e, None, Some("Y"), assign_worker(label(&e))),
         ));
         still_held(&e);
-        assert!(pending(&e, &scope_of_lead, "Y"));
-        let x_said = receipt(&e, &scope_of_lead, "X").expect("X finished as superseded");
+        assert!(pending(&e, &person_scope, "Y"));
+        let x_said = receipt(&e, &person_scope, "X").expect("X finished as superseded");
         assert_eq!(view(&x_said).assignee.as_deref(), Some("seat"));
         assert_eq!(coverage(&x_said), Coverage::Held { not_moved_to: None });
-        assert_eq!(ask(&e, Some(&pass), Some("X"), assign_worker(label(&e))).unwrap(), x_said);
-        in_progress(ask(&e, Some(&pass), Some("Y"), assign_worker(label(&e))));
+        assert_eq!(ask(&e, None, Some("X"), assign_worker(label(&e))).unwrap(), x_said);
+        in_progress(ask(&e, None, Some("Y"), assign_worker(label(&e))));
         superseded = Some(x_said);
         // No move, no note, no start, no new stop meanwhile.
         let during = kept(&e, w4.id);
@@ -403,20 +393,19 @@ async fn ending_hold_joins_its_one_stop_replacement_and_replay_observed() {
     assert_eq!(x, superseded);
     assert_eq!(view(&y).assignee.as_deref(), Some("w4"));
     assert!(matches!(coverage(&y), Coverage::Moved { to, .. } if to == "w4"));
-    assert_eq!(receipt(&e, &scope_of_lead, "Y").as_ref(), Some(&y));
+    assert_eq!(receipt(&e, &person_scope, "Y").as_ref(), Some(&y));
     assert!(l.latest_stop(e.seat, Some(task)).unwrap().unwrap().proven_at_ms.is_some());
     assert!(l.pending_handoff_get(task).unwrap().is_none());
     let fact = l.refusal_provenance_of_task(task).unwrap().pop().unwrap();
-    assert_eq!((fact.by, fact.to_member_id), (Party::Member(e.owner), Some(w4.id)));
-    // Automatic handling is quiet. The Lead made the move itself.
-    assert!(l.unread_for_member(e.owner).unwrap().is_empty());
+    assert_eq!((fact.by, fact.to_member_id), (Party::Person, Some(w4.id)));
+    assert_eq!(l.unread_for_member(e.owner).unwrap().len(), 1);
     e.passes();
     e.passes();
     assert_eq!(e.launches().len(), 1);
     // A replay or a late completion of X changes nothing for Y.
     let after = kept(&e, w4.id);
-    assert_eq!(ask(&e, Some(&pass), Some("X"), assign_worker(label(&e))).unwrap(), superseded);
-    assert_eq!(ask(&e, Some(&pass), Some("Y"), assign_worker(label(&e))).unwrap(), y);
+    assert_eq!(ask(&e, None, Some("X"), assign_worker(label(&e))).unwrap(), superseded);
+    assert_eq!(ask(&e, None, Some("Y"), assign_worker(label(&e))).unwrap(), y);
     assert_eq!(kept(&e, w4.id), after);
     assert_ne!(stage_x, 0);
 }
@@ -431,19 +420,18 @@ async fn ending_hold_joins_its_one_stop_and_blocks_injected() {
     let l = e.rt.board.ledger();
     let task = e.key.task.unwrap();
     let pane = e.pane(e.key);
-    let pass = pass_of(&e, e.owner);
-    let scope_of_lead = format!("m:{}", e.owner);
+    let person_scope = "person".to_owned();
     inject_unconfirmed(&e.rt, &pane.id, pane.run_gen);
     let mut x = None;
     during_hold(&e, &pane, |scope| {
-        x = Some(asked(scope, &e, |h| h.is_some(), || ask(&e, Some(&pass), Some("X"), assign_worker(label(&e)))));
+        x = Some(asked(scope, &e, |h| h.is_some(), || ask(&e, None, Some("X"), assign_worker(label(&e)))));
         still_held(&e);
-        in_progress(ask(&e, Some(&pass), Some("X"), assign_worker(label(&e))));
+        in_progress(ask(&e, None, Some("X"), assign_worker(label(&e))));
     });
     let blocked = x.unwrap().recv_timeout(PATIENCE).unwrap().unwrap();
     assert_eq!(view(&blocked).assignee.as_deref(), Some("seat"));
     assert_eq!(coverage(&blocked), Coverage::Blocked { to: "w4".to_owned() });
-    assert_eq!(receipt(&e, &scope_of_lead, "X").as_ref(), Some(&blocked));
+    assert_eq!(receipt(&e, &person_scope, "X").as_ref(), Some(&blocked));
     assert!(l.pending_handoff_get(task).unwrap().unwrap().blocked);
     assert!(l.pending_handoff_get(task).unwrap().unwrap().blocked);
     assert!(e.rt.start_blocked(e.key).is_some());
@@ -454,17 +442,17 @@ async fn ending_hold_joins_its_one_stop_and_blocks_injected() {
     assert!(l.latest_stop(e.seat, Some(task)).unwrap().unwrap().proven_at_ms.is_some());
     e.passes();
     assert_eq!(kept(&e, w4.id), before);
-    assert_eq!(ask(&e, Some(&pass), Some("X"), assign_worker(label(&e))).unwrap(), blocked);
-    let moved = ask(&e, Some(&pass), Some("Z"), assign_worker(label(&e))).unwrap();
+    assert_eq!(ask(&e, None, Some("X"), assign_worker(label(&e))).unwrap(), blocked);
+    let moved = ask(&e, None, Some("Z"), assign_worker(label(&e))).unwrap();
     assert_eq!(view(&moved).assignee.as_deref(), Some("w4"));
     e.passes();
     e.passes();
     assert_eq!(e.launches().len(), 1);
-    assert_eq!(ask(&e, Some(&pass), Some("X"), assign_worker(label(&e))).unwrap(), blocked);
+    assert_eq!(ask(&e, None, Some("X"), assign_worker(label(&e))).unwrap(), blocked);
 }
 
 /// Case 1 with no `op_id`s, by the person: the first request, replaced, is told nothing was done;
-/// only the second commits, once. The owning Lead is told once, by the move.
+/// only the second commits, once. The Chief is told once, by the move.
 #[tokio::test]
 async fn ending_hold_without_op_ids_by_the_person_observed() {
     let e = Ends::new(MemberRole::Worker);
@@ -499,30 +487,28 @@ async fn ending_hold_without_op_ids_by_the_person_observed() {
     assert_eq!(e.launches().len(), 1);
 }
 
-/// Case 1, interrupted while it waits: a pause (resumed or not), the Lead's pass revoked, a Stop
+/// Case 1, interrupted while it waits: a pause (resumed or not), a Stop
 /// of the held member, or the host closing. Nothing is moved and nothing starts. The waiting
 /// request is finished with the task as recorded (its move not committed), so nothing of it stays
 /// claimed, except on a close: the next host finishes it blocked. A fresh request then commits once.
 #[tokio::test]
 async fn ending_hold_interrupted_commits_nothing_observed() {
-    for interruption in ["pause", "pause and resume", "pass revoked", "stop", "close"] {
+    for interruption in ["pause", "pause and resume", "stop", "close"] {
         let e = Ends::new(MemberRole::Worker);
         let w4 = target(&e);
         let l = e.rt.board.ledger();
         let task = e.key.task.unwrap();
         let pane = e.pane(e.key);
-        let pass = pass_of(&e, e.owner);
-        let scope_of_lead = format!("m:{}", e.owner);
+        let person_scope = "person".to_owned();
         let mut x = None;
         during_hold(&e, &pane, |scope| {
-            x = Some(asked(scope, &e, |h| h.is_some(), || ask(&e, Some(&pass), Some("X"), assign_worker(label(&e)))));
+            x = Some(asked(scope, &e, |h| h.is_some(), || ask(&e, None, Some("X"), assign_worker(label(&e)))));
             match interruption {
                 "pause" => e.rt.set_paused(e.project.id, true),
                 "pause and resume" => {
                     e.rt.set_paused(e.project.id, true);
                     e.rt.set_paused(e.project.id, false);
                 }
-                "pass revoked" => l.run_grant_revoke_token(&pass, NOW).unwrap(),
                 "stop" => assert!(!e.stop()),
                 _ => e.rt.closing(),
             }
@@ -535,12 +521,12 @@ async fn ending_hold_interrupted_commits_nothing_observed() {
         if interruption == "close" {
             assert!(x.is_err(), "{x:?}");
             // Left for the next host, which finishes it blocked: nothing commits by itself.
-            assert!(pending(&e, &scope_of_lead, "X"));
+            assert!(pending(&e, &person_scope, "X"));
             assert!(!l.pending_handoff_get(task).unwrap().unwrap().blocked);
             still_held(&e);
             continue;
         }
-        let said = receipt(&e, &scope_of_lead, "X").expect("finished");
+        let said = receipt(&e, &person_scope, "X").expect("finished");
         assert_eq!(view(&said).assignee.as_deref(), Some("seat"), "{interruption}");
         assert!(
             matches!(coverage(&said), Coverage::Held { not_moved_to: Some(ref to) } if to == "w4"),
@@ -549,7 +535,7 @@ async fn ending_hold_interrupted_commits_nothing_observed() {
         match &x {
             Ok(reply) => assert_eq!(reply, &said, "{interruption}"),
             Err(BoardError::Refused(why)) if interruption == "pause" => assert!(why.contains("unavailable"), "{why}"),
-            Err(error) => assert_eq!(interruption, "pass revoked", "{error:?}"),
+            Err(error) => panic!("{interruption}: {error:?}"),
         }
         assert!(l.pending_handoff_get(task).unwrap().is_none(), "{interruption}");
         let fact = l.member_block(e.seat).unwrap().unwrap();
@@ -576,16 +562,15 @@ fn stop_then_a_fresh_request(e: &Ends, confirmed: bool) {
     let task = e.key.task.unwrap();
     let held = task.to_string();
     let pane = e.pane(e.key);
-    let lead = pass_of(e, e.owner);
     let seat_pass = pass_of(e, e.seat);
-    let scope_of_lead = format!("m:{}", e.owner);
+    let person_scope = "person".to_owned();
     if !confirmed {
         inject_unconfirmed(&e.rt, &pane.id, pane.run_gen);
     }
     let (mut x, mut y) = (None, None);
     let (mut superseded, mut told) = (None, None);
     during_hold(e, &pane, |scope| {
-        x = Some(asked(scope, e, |h| h.is_some(), || ask(e, Some(&lead), Some("X"), assign_worker(label(e)))));
+        x = Some(asked(scope, e, |h| h.is_some(), || ask(e, None, Some("X"), assign_worker(label(e)))));
         let stage_x = l.pending_handoff_get(task).unwrap().unwrap().stage_id;
         assert!(!e.stop());
         assert!(l.member(e.seat).unwrap().unwrap().stopped);
@@ -596,10 +581,10 @@ fn stop_then_a_fresh_request(e: &Ends, confirmed: bool) {
             scope,
             e,
             move |h| h.is_some_and(|h| h.stage_id != stage_x),
-            || ask(e, Some(&lead), Some("Y"), assign_worker(label(e))),
+            || ask(e, None, Some("Y"), assign_worker(label(e))),
         ));
         still_held(e);
-        let x_said = receipt(e, &scope_of_lead, "X").expect("X finished as superseded");
+        let x_said = receipt(e, &person_scope, "X").expect("X finished as superseded");
         assert_eq!(view(&x_said).assignee.as_deref(), Some("seat"));
         assert_eq!(coverage(&x_said), Coverage::Held { not_moved_to: None });
         superseded = Some(x_said);
@@ -607,7 +592,7 @@ fn stop_then_a_fresh_request(e: &Ends, confirmed: bool) {
     let superseded = superseded.unwrap();
     assert_eq!(x.unwrap().recv_timeout(PATIENCE).unwrap().unwrap(), superseded);
     let y = y.unwrap().recv_timeout(PATIENCE).unwrap().unwrap();
-    assert_eq!(receipt(e, &scope_of_lead, "Y").as_ref(), Some(&y));
+    assert_eq!(receipt(e, &person_scope, "Y").as_ref(), Some(&y));
     if confirmed {
         assert_eq!(view(&y).assignee.as_deref(), Some("w4"));
         assert!(matches!(coverage(&y), Coverage::Moved { to, .. } if to == "w4"));
@@ -617,7 +602,7 @@ fn stop_then_a_fresh_request(e: &Ends, confirmed: bool) {
         e.passes();
         assert!(e.launches().is_empty());
         assert!(e.rt.end_leftovers(&pane.handle));
-        let moved = ask(e, Some(&lead), Some("Z"), assign_worker(label(e))).unwrap();
+        let moved = ask(e, None, Some("Z"), assign_worker(label(e))).unwrap();
         assert_eq!(view(&moved).assignee.as_deref(), Some("w4"));
     }
     assert_eq!(l.task(task).unwrap().unwrap().assignee, Some(w4.id));
@@ -628,12 +613,11 @@ fn stop_then_a_fresh_request(e: &Ends, confirmed: bool) {
     assert_eq!(launches[0].task.as_deref(), Some(held.as_str()));
     assert!(l.member(e.seat).unwrap().unwrap().stopped);
     assert!(e.rt.board.caller(Some(&seat_pass)).is_err());
-    // The Lead gave it on itself: it is told nothing more.
-    assert_eq!(l.unread_for_member(e.owner).unwrap().len(), told.unwrap());
+    assert_eq!(l.unread_for_member(e.owner).unwrap().len(), told.unwrap() + 1);
     // Replays change nothing.
     let after = kept(e, w4.id);
-    assert_eq!(ask(e, Some(&lead), Some("X"), assign_worker(label(e))).unwrap(), superseded);
-    assert_eq!(ask(e, Some(&lead), Some("Y"), assign_worker(label(e))).unwrap(), y);
+    assert_eq!(ask(e, None, Some("X"), assign_worker(label(e))).unwrap(), superseded);
+    assert_eq!(ask(e, None, Some("Y"), assign_worker(label(e))).unwrap(), y);
     e.passes();
     assert_eq!(kept(e, w4.id), after);
 }
@@ -660,12 +644,11 @@ async fn ending_hold_not_confirmed_blocks_its_request_though_a_proof_came_late_i
     let l = e.rt.board.ledger();
     let task = e.key.task.unwrap();
     let pane = e.pane(e.key);
-    let pass = pass_of(&e, e.owner);
-    let scope_of_lead = format!("m:{}", e.owner);
+    let person_scope = "person".to_owned();
     inject_unconfirmed(&e.rt, &pane.id, pane.run_gen);
     let mut x = None;
     during_hold(&e, &pane, |scope| {
-        x = Some(asked(scope, &e, |h| h.is_some(), || ask(&e, Some(&pass), Some("X"), assign_worker(label(&e)))));
+        x = Some(asked(scope, &e, |h| h.is_some(), || ask(&e, None, Some("X"), assign_worker(label(&e)))));
         still_held(&e);
         let run = l.latest_stop(e.seat, Some(task)).unwrap().unwrap().run;
         assert!(l.record_stop_proof(&run, NOW).unwrap());
@@ -673,7 +656,7 @@ async fn ending_hold_not_confirmed_blocks_its_request_though_a_proof_came_late_i
     let blocked = x.unwrap().recv_timeout(PATIENCE).unwrap().unwrap();
     assert_eq!(view(&blocked).assignee.as_deref(), Some("seat"));
     assert_eq!(coverage(&blocked), Coverage::Blocked { to: "w4".to_owned() });
-    assert_eq!(receipt(&e, &scope_of_lead, "X").as_ref(), Some(&blocked));
+    assert_eq!(receipt(&e, &person_scope, "X").as_ref(), Some(&blocked));
     assert!(l.pending_handoff_get(task).unwrap().unwrap().blocked);
     assert!(l.pending_handoff_get(task).unwrap().unwrap().blocked);
     assert!(l.latest_stop(e.seat, Some(task)).unwrap().unwrap().proven_at_ms.is_some());
@@ -682,71 +665,25 @@ async fn ending_hold_not_confirmed_blocks_its_request_though_a_proof_came_late_i
     e.passes();
     assert!(e.launches().is_empty());
     assert_eq!(kept(&e, w4.id), before);
-    assert_eq!(ask(&e, Some(&pass), Some("X"), assign_worker(label(&e))).unwrap(), blocked);
-    let moved = ask(&e, Some(&pass), Some("Z"), assign_worker(label(&e))).unwrap();
+    assert_eq!(ask(&e, None, Some("X"), assign_worker(label(&e))).unwrap(), blocked);
+    let moved = ask(&e, None, Some("Z"), assign_worker(label(&e))).unwrap();
     assert_eq!(view(&moved).assignee.as_deref(), Some("w4"));
     e.passes();
     e.passes();
     assert_eq!(e.launches().len(), 1);
-    assert_eq!(ask(&e, Some(&pass), Some("X"), assign_worker(label(&e))).unwrap(), blocked);
+    assert_eq!(ask(&e, None, Some("X"), assign_worker(label(&e))).unwrap(), blocked);
 }
 
-/// A held request whose caller's pass is revoked is refused as any call with that pass is, and
-/// is never answered by what the board did meanwhile:
-/// - replaced while it waits (X): not handed the task by its finished receipt. That record
-///   stays, and the same caller with a valid pass is given it;
-/// - case 2 by a Lead whose pass is revoked while its call waits for the board's turn: refused,
-///   as a call that came after it is; nothing is moved, saved or started. Observed with the turn
-///   held by the test; the call's own look at its pass before the turn is not ordered against
-///   the revocation (no hook), so this guards the outcome either way.
+/// Revocation still denies an assignment even when the member owns the task.
 #[tokio::test]
-async fn a_held_request_whose_pass_is_revoked_is_refused_not_answered_observed() {
-    {
-        let e = Ends::new(MemberRole::Worker);
-        target(&e);
-        let l = e.rt.board.ledger();
-        let task = e.key.task.unwrap();
-        let pane = e.pane(e.key);
-        let pass = pass_of(&e, e.owner);
-        let scope_of_lead = format!("m:{}", e.owner);
-        let (mut x, mut y) = (None, None);
-        let mut superseded = None;
-        during_hold(&e, &pane, |scope| {
-            x = Some(asked(scope, &e, |h| h.is_some(), || ask(&e, Some(&pass), Some("X"), assign_worker(label(&e)))));
-            let stage_x = l.pending_handoff_get(task).unwrap().unwrap().stage_id;
-            l.run_grant_revoke_token(&pass, NOW).unwrap();
-            y = Some(asked(
-                scope,
-                &e,
-                move |h| h.is_some_and(|h| h.stage_id != stage_x),
-                || ask(&e, None, Some("Y"), assign_to(label(&e), "w4")),
-            ));
-            superseded = Some(receipt(&e, &scope_of_lead, "X").expect("X finished as superseded"));
-        });
-        match x.unwrap().recv_timeout(PATIENCE).unwrap() {
-            Err(BoardError::NotAllowed(why)) if why.contains("revoked") => {}
-            other => panic!("not refused: {other:?}"),
-        }
-        let y = y.unwrap().recv_timeout(PATIENCE).unwrap().unwrap();
-        assert_eq!(view(&y).assignee.as_deref(), Some("w4"));
-        assert_eq!(receipt(&e, "person", "Y").as_ref(), Some(&y));
-        let superseded = superseded.unwrap();
-        assert_eq!(coverage(&superseded), Coverage::Held { not_moved_to: None });
-        assert_eq!(receipt(&e, &scope_of_lead, "X").as_ref(), Some(&superseded));
-        assert!(ask(&e, Some(&pass), Some("X"), assign_worker(label(&e))).is_err());
-        let again = pass_of(&e, e.owner);
-        assert_eq!(ask(&e, Some(&again), Some("X"), assign_worker(label(&e))).unwrap(), superseded);
-        e.passes();
-        e.passes();
-        assert_eq!(e.launches().len(), 1);
-    }
+async fn revoked_owner_is_refused_without_staging_a_held_move() {
     let e = Ends::new(MemberRole::Worker);
     let w4 = target(&e);
     let l = e.rt.board.ledger();
     let task = e.key.task.unwrap();
     proven_hold(&e);
     let pass = pass_of(&e, e.owner);
-    let scope_of_lead = format!("m:{}", e.owner);
+    let chief_scope = format!("m:{}", e.owner);
     let before = kept(&e, w4.id);
     let reply = std::thread::scope(|scope| {
         let turn = e.rt.turn.lock().unwrap();
@@ -760,7 +697,7 @@ async fn a_held_request_whose_pass_is_revoked_is_refused_not_answered_observed()
         other => panic!("not refused: {other:?}"),
     }
     assert_eq!(l.task(task).unwrap().unwrap().assignee, Some(e.seat));
-    assert!(l.operation_receipt_get(&scope_of_lead, "A").unwrap().is_none());
+    assert!(l.operation_receipt_get(&chief_scope, "A").unwrap().is_none());
     e.passes();
     assert_eq!(kept(&e, w4.id), before);
     let moved = ask(&e, None, Some("B"), assign_to(label(&e), "w4")).unwrap();
@@ -803,7 +740,7 @@ async fn waiting_held_assignment_never_commits_by_itself_seeded() {
     still_held(&e);
 }
 
-/// Every refusal of `task assign` stays: a worker caller, a Lead that does not own the task,
+/// Every refusal of `task assign` stays: a worker caller, any other member,
 /// naming the held member, naming its backup, an ordinary task under way, and a task stopped by
 /// rate. Nothing is changed by any of them, and no receipt is saved.
 #[tokio::test]
@@ -813,18 +750,18 @@ async fn held_assignment_keeps_every_refusal_observed() {
     let l = e.rt.board.ledger();
     let reserve = member_on(&e.rt, &e.project, "reserve", MemberRole::Worker, "stand", None);
     l.member_set_stopped(reserve.id, true).unwrap();
-    let other_lead = member_on(&e.rt, &e.project, "other", MemberRole::Lead, "stand", None);
+    let other_counsel = member_on(&e.rt, &e.project, "other", MemberRole::Counsel, "stand", None);
     let under_way = routed_task_on(&e.rt, &e.project, &w4);
-    for (key, name) in [(PaneKey::own(other_lead.id), "other"), (under_way, "w4")] {
+    for (key, name) in [(PaneKey::own(other_counsel.id), "other"), (under_way, "w4")] {
         let live = dummy_live_pane(name, name, Telling::new(Way::Typed { enter_after_ms: 250 }, 0, 0));
         e.rt.slots().entry(key).or_default().live = Some(live);
     }
     l.task_set_given_by(under_way.task.unwrap(), Some(e.owner)).unwrap();
     proven_hold(&e);
     assert!(l.member_block(e.seat).unwrap().unwrap().tasks.iter().any(|t| Some(t.task_id) == e.key.task));
-    let lead = pass_of(&e, e.owner);
+    let owner = pass_of(&e, e.owner);
     let worker = pass_of(&e, w4.id);
-    let stranger = pass_of(&e, other_lead.id);
+    let stranger = pass_of(&e, other_counsel.id);
     let before = kept(&e, w4.id);
     let refused = |pass: Option<&str>, call: BoardCall, words: &str| {
         match ask(&e, pass, Some("R"), call) {
@@ -833,16 +770,17 @@ async fn held_assignment_keeps_every_refusal_observed() {
         }
         assert_eq!(kept(&e, w4.id), before, "{words}");
         for scope in
-            ["person".to_owned(), format!("m:{}", e.owner), format!("m:{}", w4.id), format!("m:{}", other_lead.id)]
+            ["person".to_owned(), format!("m:{}", e.owner), format!("m:{}", w4.id), format!("m:{}", other_counsel.id)]
         {
             assert!(l.operation_receipt_get(&scope, "R").unwrap().is_none(), "{words}");
         }
     };
-    refused(Some(&worker), assign_worker(label(&e)), "only the Chief");
-    refused(Some(&stranger), assign_worker(label(&e)), "owner");
-    refused(Some(&lead), assign(&e, "seat"), "person");
+    for pass in [&worker, &stranger, &owner] {
+        refused(Some(pass), assign_worker(label(&e)), "person");
+        refused(Some(pass), assign(&e, "seat"), "person");
+    }
     refused(None, assign(&e, "reserve"), "unavailable");
-    refused(Some(&lead), assign_worker(cf_proto::board::task_label(under_way.task.unwrap())), "already given out");
+    refused(None, assign_worker(cf_proto::board::task_label(under_way.task.unwrap())), "already given out");
 }
 
 /// Rate is not exhaustion: a task stopped by a rate refusal is still "already given out", and
@@ -927,13 +865,13 @@ async fn m6309_project_retry_recovers_only_current_holds_once() {
     let e = Ends::new(MemberRole::Worker);
     let ledger = e.rt.board.ledger();
     let seat = PaneKey::own(chief(&e));
-    let lead = PaneKey::own(e.owner);
+    let counsel = PaneKey::own(member_on(&e.rt, &e.project, "counsel", MemberRole::Counsel, "stand", None).id);
     let sibling = e.task();
     let healthy = e.pane(sibling);
     let worker = e.pane(e.key);
     let chief_pane = e.pane(seat);
-    let lead_pane = e.pane(lead);
-    let unread = [seat, lead, e.key].map(|key| e.queue(key, "continue here"));
+    let counsel_pane = e.pane(counsel);
+    let unread = [seat, counsel, e.key].map(|key| e.queue(key, "continue here"));
     let start = std::sync::Barrier::new(3);
     std::thread::scope(|scope| {
         scope.spawn(|| {
@@ -942,7 +880,7 @@ async fn m6309_project_retry_recovers_only_current_holds_once() {
         });
         scope.spawn(|| {
             start.wait();
-            fail(&e, &lead_pane, refusal(cf_harness::record::Refused::Credits));
+            fail(&e, &counsel_pane, refusal(cf_harness::record::Refused::Credits));
         });
         start.wait();
         fail(&e, &worker, spent());
@@ -969,15 +907,15 @@ async fn m6309_project_retry_recovers_only_current_holds_once() {
     });
     counts.sort();
     assert_eq!(counts, [0, 3]);
-    e.until(|e| [seat, lead, e.key].iter().all(|key| e.slot(*key, |s| s.live.is_some()))).await;
+    e.until(|e| [seat, counsel, e.key].iter().all(|key| e.slot(*key, |s| s.live.is_some()))).await;
     chief_pane.assert_ended();
-    lead_pane.assert_ended();
+    counsel_pane.assert_ended();
     healthy.assert_runs();
     assert_eq!(e.launches().len(), 3);
     for id in unread {
         assert!(ledger.message(id).unwrap().unwrap().read_at_ms.is_none());
     }
-    for key in [lead, seat, e.key] {
+    for key in [counsel, seat, e.key] {
         assert!(ledger.member_block(key.member).unwrap().is_some());
         let next = e.started(key);
         let (caller, _link) = e.connect(&next);
@@ -1020,29 +958,9 @@ async fn m6309_retry_skips_stopped_transferred_closed_and_unproven_work() {
 }
 
 #[tokio::test]
-async fn m6309_one_wake_for_a_lead_with_an_interrupted_feature_and_empty_inbox() {
-    let e = Ends::new(MemberRole::Lead);
-    let task = routed_task_on(&e.rt, &e.project, &e.member()).task;
-    let ledger = e.rt.board.ledger();
-    let first = e.pane(e.key);
-    fail(&e, &first, spent());
-    assert!(ledger.unread_for_member(e.seat).unwrap().is_empty());
-    assert_eq!(e.call(BoardCall::ProjectRetryQuota).unwrap(), BoardReply::QuotaRetries { requested: 1 });
-    e.until(|e| e.slot(e.key, |s| s.live.as_ref().is_some_and(|l| l.pane_id != first.id))).await;
-    first.assert_ended();
-    let _turn = e.rt.turn.lock().unwrap();
-    let inbox = ledger.unread_for_member(e.seat).unwrap();
-    assert_eq!(inbox.len(), 1);
-    assert_eq!(inbox[0].task_id, task);
-    assert_eq!(inbox[0].kind, cf_proto::MessageKind::Nudge);
-    assert!(!e.rt.board.wake_retried_seat(&e.member()).unwrap());
-    assert_eq!(e.launches().len(), 1);
-}
-
-#[tokio::test]
-async fn m6309_lead_retry_does_not_follow_a_replacement_feature_during_stop() {
-    let e = Ends::new(MemberRole::Lead);
-    let task = routed_task_on(&e.rt, &e.project, &e.member()).task.unwrap();
+async fn stale_retry_does_not_follow_a_replacement_task_during_stop() {
+    let e = Ends::new(MemberRole::Worker);
+    let task = e.key.task.unwrap();
     let first = e.pane(e.key);
     fail(&e, &first, spent());
     let member = e.member();

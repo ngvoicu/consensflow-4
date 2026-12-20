@@ -1,4 +1,4 @@
-// The person's global rules as the Settings dialog holds them: ten blocks (one for all roles,
+// The person's global rules as the Settings dialog holds them: nine blocks (one for all roles,
 // one for each role a person can pick), what the host keeps of each, and what the person has
 // typed since. Architect / Advisor is one role with one block, kept under `architect`.
 
@@ -26,7 +26,6 @@ export const RULE_GROUPS: ReadonlyArray<{ title: string; entries: readonly RuleE
     entries: [
       { key: "chief", label: "Chief" },
       { key: "counsel", label: "Counsel" },
-      { key: "lead", label: "Lead" },
     ],
   },
   {
@@ -189,7 +188,6 @@ export const RECOMMENDED_RULES: Readonly<RulesByKey> = {
     "Maintain architectural and engineering consistency across the entire project. Identify systemic problems and initiate improvements when they provide lasting value.",
   counsel:
     "Challenge unnecessary complexity, technical debt and flawed assumptions, including those of the user and the team. Recommend simpler and more effective alternatives.",
-  lead: "Maintain consistency across related tasks and implementations. Identify opportunities to consolidate shared functionality and prevent architectural fragmentation.",
   worker:
     "Use meaningful names, straightforward control flow and well-structured code. Simplify existing implementations and remove obsolete code as part of your work.",
   frontend: "Build reusable components and consistent interaction patterns. Continuously improve usability, accessibility, visual quality and responsiveness.",

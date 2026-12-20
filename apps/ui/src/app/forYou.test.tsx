@@ -339,7 +339,7 @@ describe("For you, in the window: a hidden notice changes nothing else (m-4326)"
   const blocked = onTasks("w1", waits(1));
   const view: BoardView = {
     ...of([blocked], { unreadForYou: 1, pendingApprovals: [pending] }),
-    tasks: [{ id: "T-1", title: "a task", brief: "", state: "working", assignee: "w1", result: null, changedAtMs: 0, checked: null, routed: null }],
+    tasks: [{ id: "T-1", title: "a task", brief: "", state: "working", assignee: "w1", result: null, changedAtMs: 0, routed: null }],
   };
   const asked: string[] = [];
   const link: Link = {

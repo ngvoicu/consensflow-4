@@ -21,7 +21,6 @@ async fn a2_16_worker_history_reads_archived_and_active_tasks_with_cursor_pagina
             role: None,
             needs: None,
             after: None,
-            for_feature: None,
             checks: None,
             blind: false,
         },
@@ -145,7 +144,6 @@ async fn a2_worker_history_continued_tasks_via_after_never_duplicate_replies() {
             role: None,
             needs: None,
             after: None,
-            for_feature: None,
             checks: None,
             blind: false,
         },
@@ -200,7 +198,6 @@ async fn a2_worker_history_continued_tasks_via_after_never_duplicate_replies() {
             role: None,
             needs: None,
             after: Some("T-1".into()),
-            for_feature: None,
             checks: None,
             blind: false,
         },
@@ -410,7 +407,7 @@ async fn history_recovers_a_whole_question_even_after_task_deletion() {
     let worker = member_on(&rt, &p, "w1", MemberRole::Worker, "mock", None);
     rt.board.ledger().run_grant_issue("rg-chief", chief.id, None, 1, NOW).unwrap();
     let chief = Caller::Member(chief);
-    let task = rt.board.task_new_given(&chief, &p, "First", "Brief", "w1").unwrap();
+    let task = rt.board.task_new_given(&Caller::Person, &p, "First", "Brief", "w1").unwrap();
     let worker = Caller::Member(worker);
     rt.board.inbox(&worker, &p).unwrap();
     let body = format!("T-{} {}\nlast line", task.id, "λ".repeat(650));

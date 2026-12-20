@@ -30,7 +30,7 @@ const nova: ModelChoice = { id: "nova", provider: "openai", label: "Nova", effor
 /** A read of Pi's models: what it lists, or why it could not be read. */
 type Listed = ModelChoice[] | { failed: string };
 
-const PI: HarnessView = { id: "pi", displayName: "Pi", installed: true, canGenerateImages: false, supportsMcp: true };
+const PI: HarnessView = { id: "pi", displayName: "Pi", installed: true, supportsMcp: true };
 
 /**
  * A host whose Pi lists `lists[n]` on its n-th read (the last again after them), each read
@@ -405,8 +405,8 @@ describe("a Refresh checks every pick on that harness against the new list", () 
   });
 });
 
-describe("Switch: the Chief or a lead, to another harness or model", () => {
-  const lead: MemberView = { name: "lead1", role: "lead", harness: "pi", model: "openai/gpt-5.6-luna", effort: "low", modelName: "openai/gpt-5.6-luna", args: [], paneId: null, running: true, status: null, unread: 0, held: null, stopped: false, startedOn: null, restartsAtRest: false, switchingTo: null, atRest: false, note: null, availability: { state: "available" }, terminals: [], tier: null };
+describe("Switch: the Chief or Counsel, to another harness or model", () => {
+  const counsel: MemberView = { name: "counsel", role: "counsel", harness: "pi", model: "openai/gpt-5.6-luna", effort: "low", modelName: "openai/gpt-5.6-luna", args: [], paneId: null, running: true, status: null, unread: 0, held: null, stopped: false, startedOn: null, restartsAtRest: false, switchingTo: null, atRest: false, note: null, availability: { state: "available" }, terminals: [], tier: null };
 
   const submit = (at: HTMLElement) => at.querySelector<HTMLButtonElement>("button[type=submit]");
   const switches = (calls: BoardCall[]) => sent(calls, "memberSwitch");
@@ -414,17 +414,17 @@ describe("Switch: the Chief or a lead, to another harness or model", () => {
   it("keeps the harness's own model valid while filtering, and clears the filter when changing harness", async () => {
     const codex: HarnessView = { ...PI, id: "codex", displayName: "Codex" };
     const pi = host([catalog, catalog], { harnesses: [PI, codex] });
-    const bare = { ...lead, model: null, modelName: null, effort: null };
+    const bare = { ...counsel, model: null, modelName: null, effort: null };
     const at = await page(() => <SwitchDialog bridge={pi.bridge} project="p" member={bare} onSaid={() => undefined} onClose={() => undefined} />);
-    const model = field(at, "Model for the switch of lead1") as HTMLSelectElement;
-    set(field(at, "Filter models for the switch of lead1"), "fable");
+    const model = field(at, "Model for the switch of counsel") as HTMLSelectElement;
+    set(field(at, "Filter models for the switch of counsel"), "fable");
     expect(model.options).toHaveLength(2);
     expect(model.value).toBe("");
     expect(model.required).toBe(false);
     expect(model.validity.valueMissing).toBe(false);
     expect(submit(at)?.textContent).toBe("New session");
-    set(field(at, "Harness for the switch of lead1"), "codex");
-    expect(value(at, "Filter models for the switch of lead1")).toBe("");
+    set(field(at, "Harness for the switch of counsel"), "codex");
+    expect(value(at, "Filter models for the switch of counsel")).toBe("");
     expect(model.options).toHaveLength(7);
     expect(model.value).toBe("openai/gpt-5.6-luna");
     await send(at);
@@ -433,45 +433,45 @@ describe("Switch: the Chief or a lead, to another harness or model", () => {
 
   it("opens on what it runs on now: a new session at once, waiting on no read, and a switch once another is picked", async () => {
     const pi = host([[luna, fable]], { held: true });
-    const at = await page(() => <SwitchDialog bridge={pi.bridge} project="p" member={lead} onSaid={() => undefined} onClose={() => undefined} />);
+    const at = await page(() => <SwitchDialog bridge={pi.bridge} project="p" member={counsel} onSaid={() => undefined} onClose={() => undefined} />);
     // Its models are still being read: what it runs on now is there, and is sent as it is.
-    expect(value(at, "Harness for the switch of lead1")).toBe("pi");
-    expect(value(at, "Model for the switch of lead1")).toBe("openai/gpt-5.6-luna");
-    expect((field(at, "Effort for the switch of lead1") as HTMLSelectElement).selectedOptions[0]?.textContent).toBe("low");
+    expect(value(at, "Harness for the switch of counsel")).toBe("pi");
+    expect(value(at, "Model for the switch of counsel")).toBe("openai/gpt-5.6-luna");
+    expect((field(at, "Effort for the switch of counsel") as HTMLSelectElement).selectedOptions[0]?.textContent).toBe("low");
     expect(at.querySelector(".model-wait")).toBeNull();
     expect(submit(at)?.textContent).toBe("New session");
     expect(submit(at)?.disabled).toBe(false);
     // Its arguments are not this form's: no Clear for them.
     expect(at.querySelector(".member-args")).toBeNull();
     await send(at);
-    expect(switches(pi.calls)).toEqual([{ call: "memberSwitch", name: "lead1", harness: "pi", model: "openai/gpt-5.6-luna", effort: "low", read: null, now: false, skip_history: false }]);
+    expect(switches(pi.calls)).toEqual([{ call: "memberSwitch", name: "counsel", harness: "pi", model: "openai/gpt-5.6-luna", effort: "low", read: null, now: false, skip_history: false }]);
     // The list comes: still what it runs on now, at its effort.
     await pi.answer();
-    expect(value(at, "Effort for the switch of lead1")).toBe("low");
+    expect(value(at, "Effort for the switch of counsel")).toBe("low");
     expect(submit(at)?.textContent).toBe("New session");
     // Another model: a switch, picked from the read, the history handed over unless asked not.
-    set(field(at, "Model for the switch of lead1"), "anthropic/fable");
+    set(field(at, "Model for the switch of counsel"), "anthropic/fable");
     expect(submit(at)?.textContent).toBe("Switch");
     await send(at);
-    expect(switches(pi.calls).at(-1)).toMatchObject({ name: "lead1", harness: "pi", model: "anthropic/fable", read: "r.1", now: false, skip_history: false });
+    expect(switches(pi.calls).at(-1)).toMatchObject({ name: "counsel", harness: "pi", model: "anthropic/fable", read: "r.1", now: false, skip_history: false });
     act(() => [...at.querySelectorAll<HTMLInputElement>("input[name=switch-when]")][1]?.click());
     await send(at);
     expect(switches(pi.calls).at(-1)).toMatchObject({ model: "anthropic/fable", now: true, skip_history: false });
     // Back on what it runs on now: a new session again.
-    set(field(at, "Model for the switch of lead1"), "openai/gpt-5.6-luna");
+    set(field(at, "Model for the switch of counsel"), "openai/gpt-5.6-luna");
     expect(submit(at)?.textContent).toBe("New session");
     // Another effort of the same model is a switch.
-    set(field(at, "Effort for the switch of lead1"), "high");
+    set(field(at, "Effort for the switch of counsel"), "high");
     expect(submit(at)?.textContent).toBe("Switch");
   });
 
   it("starts a new session for one on its harness's own model, whether its list is being read, cannot be read, or is read", async () => {
-    const bare: MemberView = { ...lead, model: null, modelName: null, effort: null };
-    const asItIs = { call: "memberSwitch", name: "lead1", harness: "pi", model: null, effort: null, read: null, now: false, skip_history: false };
+    const bare: MemberView = { ...counsel, model: null, modelName: null, effort: null };
+    const asItIs = { call: "memberSwitch", name: "counsel", harness: "pi", model: null, effort: null, read: null, now: false, skip_history: false };
     for (const pi of [host([[luna, fable]], { held: true }), host([{ failed: "pi is not signed in" }]), host([[luna, fable]])]) {
       const at = await page(() => <SwitchDialog bridge={pi.bridge} project="p" member={bare} onSaid={() => undefined} onClose={() => undefined} />);
       // No model is named, and none is picked for it: the harness's own is kept.
-      expect(value(at, "Model for the switch of lead1")).toBe("");
+      expect(value(at, "Model for the switch of counsel")).toBe("");
       expect(at.querySelector(".model-wait")).toBeNull();
       expect(submit(at)?.textContent).toBe("New session");
       expect(submit(at)?.disabled).toBe(false);
@@ -484,20 +484,20 @@ describe("Switch: the Chief or a lead, to another harness or model", () => {
     // With its list read, a model picked from it is a switch.
     const pi = host([[luna, fable]]);
     const at = await page(() => <SwitchDialog bridge={pi.bridge} project="p" member={bare} onSaid={() => undefined} onClose={() => undefined} />);
-    set(field(at, "Model for the switch of lead1"), "anthropic/fable");
+    set(field(at, "Model for the switch of counsel"), "anthropic/fable");
     expect(submit(at)?.textContent).toBe("Switch");
     await send(at);
     expect(switches(pi.calls)).toMatchObject([{ model: "anthropic/fable", effort: null, read: "r.1", skip_history: false }]);
   });
 
   it("is a switch onto another harness, given that harness's default model", async () => {
-    const other: HarnessView = { id: "codex", displayName: "Codex", installed: true, canGenerateImages: false, supportsMcp: true };
+    const other: HarnessView = { id: "codex", displayName: "Codex", installed: true, supportsMcp: true };
     const pi = host([[luna, fable]], { harnesses: [PI, other] });
-    const at = await page(() => <SwitchDialog bridge={pi.bridge} project="p" member={lead} onSaid={() => undefined} onClose={() => undefined} />);
+    const at = await page(() => <SwitchDialog bridge={pi.bridge} project="p" member={counsel} onSaid={() => undefined} onClose={() => undefined} />);
     expect(submit(at)?.textContent).toBe("New session");
-    set(field(at, "Harness for the switch of lead1"), "codex");
+    set(field(at, "Harness for the switch of counsel"), "codex");
     await act(async () => undefined);
-    expect(value(at, "Model for the switch of lead1")).toBe("openai/gpt-5.6-luna");
+    expect(value(at, "Model for the switch of counsel")).toBe("openai/gpt-5.6-luna");
     expect(submit(at)?.textContent).toBe("Switch");
     expect(submit(at)?.disabled).toBe(false);
     await send(at);
@@ -507,7 +507,7 @@ describe("Switch: the Chief or a lead, to another harness or model", () => {
 
   it("defaults to Continue with context, switches to Start fresh, and drops misleading promises (SW-04)", async () => {
     const pi = host([[luna, fable]]);
-    const at = await page(() => <SwitchDialog bridge={pi.bridge} project="p" member={lead} onSaid={() => undefined} onClose={() => undefined} />);
+    const at = await page(() => <SwitchDialog bridge={pi.bridge} project="p" member={counsel} onSaid={() => undefined} onClose={() => undefined} />);
     const withContext = field(at, "Continue with context") as HTMLInputElement;
     const startFresh = field(at, "Start fresh") as HTMLInputElement;
     expect(withContext.checked).toBe(true);
@@ -522,7 +522,7 @@ describe("Switch: the Chief or a lead, to another harness or model", () => {
     await send(at);
     expect(switches(pi.calls).at(-1)).toMatchObject({ model: "openai/gpt-5.6-luna", effort: "low", now: false, skip_history: true });
     // A switch to another model, starting fresh.
-    set(field(at, "Model for the switch of lead1"), "anthropic/fable");
+    set(field(at, "Model for the switch of counsel"), "anthropic/fable");
     await send(at);
     expect(switches(pi.calls).at(-1)).toMatchObject({ model: "anthropic/fable", skip_history: true });
     act(() => withContext.click());
@@ -534,7 +534,7 @@ describe("Switch: the Chief or a lead, to another harness or model", () => {
   it("gates mid-turn timing controls on !member.atRest rather than member.running (SW-02)", async () => {
     // Running and busy (`atRest: false`): shows timing choices and consequence copy.
     const busy = host([[luna, fable]]);
-    const atBusy = await page(() => <SwitchDialog bridge={busy.bridge} project="p" member={{ ...lead, running: true, atRest: false }} onSaid={() => undefined} onClose={() => undefined} />);
+    const atBusy = await page(() => <SwitchDialog bridge={busy.bridge} project="p" member={{ ...counsel, running: true, atRest: false }} onSaid={() => undefined} onClose={() => undefined} />);
     expect(atBusy.querySelector("fieldset.switch-when")).not.toBeNull();
     expect(atBusy.querySelectorAll("input[name=switch-when]")).toHaveLength(2);
     expect(atBusy.querySelector("fieldset.switch-when")?.textContent).toMatch(/mid-turn.*comes back.*half-done work/i);
@@ -543,29 +543,29 @@ describe("Switch: the Chief or a lead, to another harness or model", () => {
 
     // Running and idle (`atRest: true`): hides mid-turn timing controls and sends `now: false`.
     const idle = host([[luna, fable]]);
-    const atIdle = await page(() => <SwitchDialog bridge={idle.bridge} project="p" member={{ ...lead, running: true, atRest: true }} onSaid={() => undefined} onClose={() => undefined} />);
+    const atIdle = await page(() => <SwitchDialog bridge={idle.bridge} project="p" member={{ ...counsel, running: true, atRest: true }} onSaid={() => undefined} onClose={() => undefined} />);
     expect(atIdle.querySelector("fieldset.switch-when")).toBeNull();
     expect(atIdle.querySelectorAll("input[name=switch-when]")).toHaveLength(0);
     await send(atIdle);
-    expect(switches(idle.calls)).toMatchObject([{ name: "lead1", now: false, skip_history: false }]);
+    expect(switches(idle.calls)).toMatchObject([{ name: "counsel", now: false, skip_history: false }]);
     act(() => root?.unmount());
     root = null;
 
     // Not running and at rest (`atRest: true`): hides timing controls too.
     const off = host([[luna, fable]]);
-    const atOff = await page(() => <SwitchDialog bridge={off.bridge} project="p" member={{ ...lead, running: false, atRest: true }} onSaid={() => undefined} onClose={() => undefined} />);
+    const atOff = await page(() => <SwitchDialog bridge={off.bridge} project="p" member={{ ...counsel, running: false, atRest: true }} onSaid={() => undefined} onClose={() => undefined} />);
     expect(atOff.querySelector("fieldset.switch-when")).toBeNull();
     expect(atOff.querySelectorAll("input[name=switch-when]")).toHaveLength(0);
     expect(submit(atOff)?.textContent).toBe("New session");
     await send(atOff);
-    expect(switches(off.calls)).toMatchObject([{ name: "lead1", now: false, skip_history: false }]);
+    expect(switches(off.calls)).toMatchObject([{ name: "counsel", now: false, skip_history: false }]);
   });
 
-  it("offers a blocked Lead an authorized configuration change without starting a retry", async () => {
+  it("offers a blocked Counsel an authorized configuration change without starting a retry", async () => {
     const codex: HarnessView = { ...PI, id: "codex", displayName: "Codex" };
     const pi = host([catalog, catalog], { harnesses: [PI, codex] });
     const blocked: MemberView = {
-      ...lead,
+      ...counsel,
       running: false,
       atRest: true,
       availability: { state: "blocked", kind: "usage", key: { incident: 3, version: 1 }, sinceMs: 1, actions: ["switch"] },
@@ -575,16 +575,16 @@ describe("Switch: the Chief or a lead, to another harness or model", () => {
     expect(submit(at)?.disabled).toBe(true);
     await send(at);
     expect(switches(pi.calls)).toEqual([]);
-    set(field(at, "Harness for the switch of lead1"), "codex");
+    set(field(at, "Harness for the switch of counsel"), "codex");
     expect(submit(at)?.disabled).toBe(false);
     await send(at);
-    expect(switches(pi.calls)).toMatchObject([{ name: "lead1", harness: "codex", skip_history: false }]);
+    expect(switches(pi.calls)).toMatchObject([{ name: "counsel", harness: "codex", skip_history: false }]);
     expect(pi.calls.filter((call) => ["memberStart", "memberVerifyAccess", "memberRetry"].includes(call.call))).toHaveLength(0);
   });
 
   it("allows a pending switch only while the host permits it and keeps refusals visible", async () => {
     const calls: BoardCall[] = [];
-    let refuse: string | null = "lead1: its terminal did not confirm its stop";
+    let refuse: string | null = "counsel: its terminal did not confirm its stop";
     const replies: Array<{ words: string; tone?: string }> = [];
     let closed = 0;
     const bridge: Bridge = {
@@ -603,7 +603,7 @@ describe("Switch: the Chief or a lead, to another harness or model", () => {
             kind: "board",
             reply: {
               reply: "memberSwitched",
-              member: { ...lead, harness: "pi", model: "anthropic/fable", modelName: "anthropic/fable", effort: null, switchingTo: null },
+              member: { ...counsel, harness: "pi", model: "anthropic/fable", modelName: "anthropic/fable", effort: null, switchingTo: null },
               start: { kind: "handoverQueued" },
             },
           };
@@ -611,8 +611,8 @@ describe("Switch: the Chief or a lead, to another harness or model", () => {
         return { kind: "ok" };
       },
     };
-    const waitingLead: MemberView = {
-      ...lead,
+    const waitingCounsel: MemberView = {
+      ...counsel,
       switchingTo: "pi (anthropic/fable)",
       pendingSwitch: { to: "pi (anthropic/fable)", skipHistory: false, waitingOn: "working" },
     };
@@ -620,7 +620,7 @@ describe("Switch: the Chief or a lead, to another harness or model", () => {
       <SwitchDialog
         bridge={bridge}
         project="p"
-        member={waitingLead}
+        member={waitingCounsel}
         onSaid={(words, tone) => replies.push({ words, ...(tone ? { tone } : {}) })}
         onClose={() => (closed += 1)}
       />
@@ -632,8 +632,8 @@ describe("Switch: the Chief or a lead, to another harness or model", () => {
 
     // Refusal keeps the dialog open with a visible alert.
     await act(async () => button(at, "Switch now").click());
-    expect(sent(calls, "memberSwitchNow")).toEqual([{ call: "memberSwitchNow", name: "lead1" }]);
-    expect(at.querySelector("[role=alert]")?.textContent).toBe("lead1: its terminal did not confirm its stop");
+    expect(sent(calls, "memberSwitchNow")).toEqual([{ call: "memberSwitchNow", name: "counsel" }]);
+    expect(at.querySelector("[role=alert]")?.textContent).toBe("counsel: its terminal did not confirm its stop");
     expect(closed).toBe(0);
     expect(replies).toEqual([]);
 
@@ -641,12 +641,12 @@ describe("Switch: the Chief or a lead, to another harness or model", () => {
     refuse = null;
     await act(async () => button(at, "Switch now").click());
     expect(closed).toBe(1);
-    expect(replies).toEqual([{ tone: "pending", words: "Switched @lead1 to Pi · anthropic/fable; handover queued, starting terminal." }]);
+    expect(replies).toEqual([{ tone: "pending", words: "Switched @counsel to Pi · anthropic/fable; handover queued, starting terminal." }]);
     act(() => root?.unmount());
     root = null;
 
     const blocked: MemberView = {
-      ...waitingLead,
+      ...waitingCounsel,
       availability: { state: "blocked", kind: "credit", key: { incident: 3, version: 1 }, sinceMs: 1 },
     };
     const locked = await page(() => <SwitchDialog bridge={bridge} project="p" member={blocked} onSaid={() => undefined} onClose={() => undefined} />);
@@ -672,7 +672,7 @@ describe("Switch: the Chief or a lead, to another harness or model", () => {
         start: { kind: "spawned" as const },
         memberOver: {},
         tone: "ok",
-        match: /Started a new session for @lead1 on Pi · openai\/gpt-5\.6-luna · low\./,
+        match: /Started a new session for @counsel on Pi · openai\/gpt-5\.6-luna · low\./,
       },
       {
         start: { kind: "notStarted" as const, why: "project is paused" },
@@ -696,13 +696,13 @@ describe("Switch: the Chief or a lead, to another harness or model", () => {
           if (req.call.call === "harnesses") return { kind: "board", reply: { reply: "harnesses", harnesses: [PI] } };
           if (req.call.call === "models") return { kind: "board", reply: { reply: "models", harness: "pi", listing: { models: [luna, fable], readAt: 1, freshness: { state: "fresh" }, how: "" }, read: "r.1" } };
           if (req.call.call === "memberSwitch") {
-            return { kind: "board", reply: { reply: "memberSwitched", member: { ...lead, ...one.memberOver }, start: one.start } };
+            return { kind: "board", reply: { reply: "memberSwitched", member: { ...counsel, ...one.memberOver }, start: one.start } };
           }
           return { kind: "ok" };
         },
       };
       const at = await page(() => (
-        <SwitchDialog bridge={bridge} project="p" member={{ ...lead, atRest: true }} onSaid={(words, tone) => replies.push({ words, ...(tone ? { tone } : {}) })} onClose={() => undefined} />
+        <SwitchDialog bridge={bridge} project="p" member={{ ...counsel, atRest: true }} onSaid={(words, tone) => replies.push({ words, ...(tone ? { tone } : {}) })} onClose={() => undefined} />
       ));
       await send(at);
       expect(replies, one.start.kind).toHaveLength(1);
@@ -716,7 +716,7 @@ describe("Switch: the Chief or a lead, to another harness or model", () => {
   it("shows waitingOn and starting state in Project settings without false ready text", async () => {
     const pi = host([[luna, fable]]);
     const waiting: MemberView = {
-      ...lead,
+      ...counsel,
       running: false,
       off: "starting",
       switchingTo: "pi (anthropic/fable)",
@@ -724,7 +724,7 @@ describe("Switch: the Chief or a lead, to another harness or model", () => {
     };
     const board: BoardView = { project: { slug: "p", name: "P", dir: "/work/p", description: null, paused: false }, members: [waiting], tasks: [], unreadForYou: 0, change: 0 };
     const at = await page(() => <ProjectSettingsDialog bridge={pi.bridge} board={board} onChanged={() => undefined} onClose={() => undefined} />);
-    const cardText = at.querySelector(".slot-card[data-member='lead1']")?.textContent ?? "";
+    const cardText = at.querySelector(".leader-card[data-member='counsel']")?.textContent ?? "";
     expect(cardText).toContain("switching to pi (anthropic/fable) after turn (working)");
     expect(cardText).toContain("starting");
     expect(cardText).not.toContain("ready on demand");
@@ -732,7 +732,7 @@ describe("Switch: the Chief or a lead, to another harness or model", () => {
 
   it("defaults to automatic quota recovery and keeps the current value on a refused change", async () => {
     const pi = host([[luna]]);
-    const board: BoardView = { project: { slug: "p", name: "P", dir: "/work/p", description: null, paused: false }, members: [lead], tasks: [], unreadForYou: 0, change: 0 };
+    const board: BoardView = { project: { slug: "p", name: "P", dir: "/work/p", description: null, paused: false }, members: [counsel], tasks: [], unreadForYou: 0, change: 0 };
     const at = await page(() => <ProjectSettingsDialog bridge={pi.bridge} board={board} onChanged={() => undefined} onClose={() => undefined} />);
     const recovery = [...at.querySelectorAll("label")].find((label) => label.textContent?.includes("Automatic quota recovery"))!.querySelector("input")!;
     expect(recovery.checked).toBe(true);
@@ -742,23 +742,23 @@ describe("Switch: the Chief or a lead, to another harness or model", () => {
     expect(at.textContent).toContain("not here");
   });
 
-  it("is where a lead's harness would be changed in Project settings, which keeps its harness", async () => {
+  it("is where Counsel's harness would be changed in Project settings, which keeps its harness", async () => {
     const pi = host([[luna, fable]]);
-    const board: BoardView = { project: { slug: "p", name: "P", dir: "/work/p", description: null, paused: false }, members: [lead], tasks: [], unreadForYou: 0, change: 0 };
+    const board: BoardView = { project: { slug: "p", name: "P", dir: "/work/p", description: null, paused: false }, members: [counsel], tasks: [], unreadForYou: 0, change: 0 };
     const at = await page(() => <ProjectSettingsDialog bridge={pi.bridge} board={board} onChanged={() => undefined} onClose={() => undefined} />);
-    await act(async () => button(at, "Edit lead1").click());
-    expect(at.querySelector('select[aria-label="Harness for lead1"]')).toBeNull();
-    expect(at.querySelector('strong[aria-label="Harness for lead1"]')?.textContent).toBeTruthy();
+    await act(async () => button(at, "Edit counsel").click());
+    expect(at.querySelector('select[aria-label="Harness for counsel"]')).toBeNull();
+    expect(at.querySelector('strong[aria-label="Harness for counsel"]')?.textContent).toBeTruthy();
     await act(async () => button(at.querySelector<HTMLElement>(".fixed-harness")!, "Switch harness").click());
-    expect(at.querySelector("#switch-title")?.textContent).toBe("Switch @lead1");
+    expect(at.querySelector("#switch-title")?.textContent).toBe("Switch @counsel");
   });
 
   it("closes only itself when it is closed (Esc) inside Project settings", async () => {
     const pi = host([[luna, fable]]);
-    const board: BoardView = { project: { slug: "p", name: "P", dir: "/work/p", description: null, paused: false }, members: [lead], tasks: [], unreadForYou: 0, change: 0 };
+    const board: BoardView = { project: { slug: "p", name: "P", dir: "/work/p", description: null, paused: false }, members: [counsel], tasks: [], unreadForYou: 0, change: 0 };
     let closed = 0;
     const at = await page(() => <ProjectSettingsDialog bridge={pi.bridge} board={board} onChanged={() => undefined} onClose={() => (closed += 1)} />);
-    await act(async () => button(at, "Edit lead1").click());
+    await act(async () => button(at, "Edit counsel").click());
     await act(async () => button(at.querySelector<HTMLElement>(".fixed-harness")!, "Switch harness").click());
     const inner = at.querySelector("#switch-title")?.closest("dialog");
     // What the browser does on Esc: the topmost dialog is closed, and says so.
@@ -768,212 +768,131 @@ describe("Switch: the Chief or a lead, to another harness or model", () => {
   });
 });
 
-
-describe("the image designer in the New project form", () => {
-  it("runs on Codex with nothing to pick, has no tier, and does not wait for a model list", async () => {
-    const pi = host([[luna]], { held: true });
-    const at = await page(() => <NewProjectDialog bridge={pi.bridge} onStarted={() => undefined} onClose={() => undefined} />);
-    set(field(at, "directory"), "/work/p");
-    set(field(at, "Harness for the Chief"), "pi");
-    await pi.answer();
-    await act(async () => button(at, "Hire image designer").click());
-    expect(at.querySelector("select[aria-label='Tier of worker 1']")).toBeNull();
-    expect(at.querySelector("select[aria-label='Model for worker 1']")).toBeNull();
-    expect(at.textContent).toContain("Runs on Codex, which draws with its own image model: no model, effort or tier to pick.");
-    await send(at);
-    expect(sent(pi.calls, "projectStart")).toMatchObject([{ members: [{ name: "chief" }, { name: "d1", role: "designer", harness: "codex", model: null, effort: null, tier: null }] }]);
-  });
-});
-
-describe("the image designer's harness", () => {
-  const drawing = (id: string, displayName: string, canGenerateImages: boolean): HarnessView => ({ id, displayName, installed: true, canGenerateImages, supportsMcp: true });
-  const both = [PI, drawing("claude", "Claude Code", false), drawing("codex", "Codex", true), drawing("agy", "Antigravity", true)];
+describe("the image designer uses the exact same harness, model, effort and tier pickers as every other taking role", () => {
+  const harness = (id: string, displayName: string, installed = true): HarnessView => ({ id, displayName, installed, supportsMcp: true });
+  const allHarnesses = [PI, harness("claude", "Claude Code"), harness("codex", "Codex"), harness("agy", "Antigravity")];
   const options = (at: HTMLElement, label: string) => [...(field(at, label) as HTMLSelectElement).options].map((one) => [one.value, one.textContent]);
   const card = (at: HTMLElement, name: string) => at.querySelector(`.slot-card[data-member='${name}'] .member-meta`)?.textContent;
-  /** A New project form with a Chief on Pi and an image designer hired. */
-  const newProject = async (harnesses: HarnessView[]) => {
-    const pi = host([[luna]], { held: true, harnesses });
+  const board = (members: MemberView[]): BoardView => ({ project: { slug: "p", name: "P", dir: "/work/p", description: null, paused: false }, members, tasks: [], unreadForYou: 0, change: 0 });
+  const d1: MemberView = {
+    name: "d1",
+    role: "designer",
+    harness: "codex",
+    model: "openai/gpt-5.6-luna",
+    effort: "low",
+    modelName: "openai/gpt-5.6-luna",
+    args: ["--image-size", "1024"],
+    paneId: null,
+    running: false,
+    status: null,
+    unread: 0,
+    held: null,
+    stopped: false,
+    startedOn: null,
+    restartsAtRest: false,
+    switchingTo: null,
+    atRest: false,
+    note: null,
+    availability: { state: "available" },
+    terminals: [],
+    tier: "standard",
+  };
+
+  it("offers every installed harness, model, effort, filter, refresh and tier in New project, waiting on model reads like Worker", async () => {
+    const pi = host([[luna, fable]], { held: true, harnesses: allHarnesses });
     const at = await page(() => <NewProjectDialog bridge={pi.bridge} onStarted={() => undefined} onClose={() => undefined} />);
     set(field(at, "directory"), "/work/p");
     set(field(at, "Harness for the Chief"), "pi");
-    await pi.answer();
-    await act(async () => button(at, "Hire image designer").click());
-    return { pi, at };
-  };
 
-  it("is Codex by default when Codex and Antigravity can both draw, and only those two are offered", async () => {
-    const { pi, at } = await newProject(both);
-    expect(value(at, "Harness for worker 1")).toBe("codex");
+    await act(async () => button(at, "Hire standard image designer").click());
     expect(options(at, "Harness for worker 1")).toEqual([
+      ["", "choose one"],
+      ["pi", "Pi"],
+      ["claude", "Claude Code"],
       ["codex", "Codex"],
       ["agy", "Antigravity"],
     ]);
-    expect(at.querySelector("select[aria-label='Model for worker 1']")).toBeNull();
-    expect(at.querySelector("select[aria-label='Tier of worker 1']")).toBeNull();
-    expect(card(at, "d1")).toBe("Codex");
+    // Unpicked harness waits just like Worker; picking Codex waits on Codex's model read.
+    expect(at.textContent).not.toContain("draws with its own image model");
+    set(field(at, "Harness for worker 1"), "codex");
+    expect(said(at).join(" ")).toContain("Reading Codex's models…");
+    expect(button(at, "Start project").disabled).toBe(true);
+    await pi.answer();
+
+    expect(value(at, "Model for worker 1")).toBe("openai/gpt-5.6-luna");
+    expect(value(at, "Effort for worker 1")).toBe("low");
+    expect(at.querySelector("button[aria-label='Refresh the models for worker 1']")).not.toBeNull();
+    set(field(at, "Model for worker 1"), "anthropic/fable");
+    set(field(at, "Effort for worker 1"), "high");
+    expect(card(at, "d1")).toBe("Codex · anthropic/fable · high");
+
     await send(at);
-    expect(sent(pi.calls, "projectStart")).toMatchObject([{ members: [{ name: "chief" }, { name: "d1", role: "designer", harness: "codex", model: null, effort: null, read: null, tier: null }] }]);
+    expect(sent(pi.calls, "projectStart")).toMatchObject([
+      {
+        members: [
+          { name: "chief" },
+          { name: "d1", role: "designer", harness: "codex", model: "anthropic/fable", effort: "high", tier: "standard" },
+        ],
+      },
+    ]);
+    const start = sent(pi.calls, "projectStart")[0] as { members: Array<{ name: string; read: string | null }> };
+    expect(start.members.find((m) => m.name === "d1")?.read).toMatch(/^r\.\d+$/);
   });
 
-  it("runs on Antigravity when picked: the card says so and the project starts it there", async () => {
-    const { pi, at } = await newProject(both);
-    const reads = sent(pi.calls, "models").length;
-    set(field(at, "Harness for worker 1"), "agy");
-    expect(value(at, "Harness for worker 1")).toBe("agy");
-    // Nothing to read for it: no models are asked for, and nothing waits on them.
-    expect(sent(pi.calls, "models").length).toBe(reads);
-    expect(said(at).join(" ")).not.toContain("Antigravity's models");
-    expect(card(at, "d1")).toBe("Antigravity");
-    expect(at.textContent).toContain("Runs on Antigravity, which draws with its own image model: no model, effort or tier to pick.");
-    await send(at);
-    expect(sent(pi.calls, "projectStart")).toMatchObject([{ members: [{ name: "chief" }, { name: "d1", role: "designer", harness: "agy", model: null, effort: null, read: null, tier: null }] }]);
-  });
-
-  it("is Codex with nothing to choose when only Codex can draw", async () => {
-    const { pi, at } = await newProject([PI, drawing("codex", "Codex", true), drawing("agy", "Antigravity", false)]);
-    expect(at.querySelector("select[aria-label='Harness for worker 1']")).toBeNull();
-    expect(at.textContent).toContain("Runs on Codex, which draws with its own image model");
-    await send(at);
-    expect(sent(pi.calls, "projectStart")).toMatchObject([{ members: [{ name: "chief" }, { name: "d1", role: "designer", harness: "codex", model: null, effort: null, tier: null }] }]);
-  });
-
-  it("is Antigravity when only Antigravity can draw", async () => {
-    const { pi, at } = await newProject([PI, drawing("codex", "Codex", false), drawing("agy", "Antigravity", true)]);
-    expect(at.querySelector("select[aria-label='Harness for worker 1']")).toBeNull();
-    expect(at.textContent).toContain("Runs on Antigravity, which draws with its own image model");
-    expect(card(at, "d1")).toBe("Antigravity");
-    await send(at);
-    expect(sent(pi.calls, "projectStart")).toMatchObject([{ members: [{ name: "chief" }, { name: "d1", role: "designer", harness: "agy", model: null, effort: null, tier: null }] }]);
-  });
-
-  const board = (members: MemberView[]): BoardView => ({ project: { slug: "p", name: "P", dir: "/work/p", description: null, paused: false }, members, tasks: [], unreadForYou: 0, change: 0 });
-  const d1: MemberView = { name: "d1", role: "designer", harness: "codex", model: null, effort: null, modelName: null, args: ["--image-size", "1024"], paneId: null, running: false, status: null, unread: 0, held: null, stopped: false, startedOn: null, restartsAtRest: false, switchingTo: null, atRest: false, note: null, availability: { state: "available" }, terminals: [], tier: null };
-
-  it("is hired in Project settings on the harness picked", async () => {
-    const pi = host([[luna]], { harnesses: both });
+  it("is hired in Project settings in any tier with full harness, model, effort and read round-trip", async () => {
+    const pi = host([[luna, fable]], { harnesses: allHarnesses });
     const at = await page(() => <ProjectSettingsDialog bridge={pi.bridge} board={board([])} onChanged={() => undefined} onClose={() => undefined} />);
-    await act(async () => button(at, "Hire image designer").click());
-    expect(value(at, "Harness for the new team member")).toBe("codex");
-    set(field(at, "Harness for the new team member"), "agy");
-    await send(at);
-    expect(sent(pi.calls, "memberAdd")).toMatchObject([{ name: "d1", role: "designer", harness: "agy", model: null, effort: null, read: null, tier: null }]);
-  });
-
-  it("keeps a designer's own harness and arguments when its form opens, and clears the arguments only when the harness changes", async () => {
-    const pi = host([[luna]], { harnesses: both });
-    const at = await page(() => <ProjectSettingsDialog bridge={pi.bridge} board={board([d1])} onChanged={() => undefined} onClose={() => undefined} />);
-    await act(async () => button(at, "Edit d1").click());
-    expect(value(at, "Harness for d1")).toBe("codex");
-    expect(options(at, "Harness for d1")).toEqual([
+    await act(async () => button(at, "Hire complex image designer").click());
+    expect(options(at, "Harness for the new team member")).toEqual([
+      ["", "choose one"],
+      ["pi", "Pi"],
+      ["claude", "Claude Code"],
       ["codex", "Codex"],
       ["agy", "Antigravity"],
     ]);
-    expect(at.querySelector(".member-args code")?.textContent).toBe("--image-size 1024");
+    set(field(at, "Harness for the new team member"), "pi");
+    await act(async () => undefined);
+    set(field(at, "Model for the new team member"), "anthropic/fable");
+    set(field(at, "Effort for the new team member"), "high");
     await send(at);
-    expect(sent(pi.calls, "memberChange")).toMatchObject([{ name: "d1", harness: "codex", model: null, effort: null, read: null, args: ["--image-size", "1024"] }]);
-
-    set(field(at, "Harness for d1"), "agy");
-    expect(at.querySelector(".member-args")).toBeNull();
-    await send(at);
-    expect(sent(pi.calls, "memberChange").at(-1)).toMatchObject({ name: "d1", harness: "agy", model: null, effort: null, read: null, args: [] });
-
-    set(field(at, "Harness for d1"), "codex");
-    await send(at);
-    expect(sent(pi.calls, "memberChange").at(-1)).toMatchObject({ name: "d1", harness: "codex", args: [] });
+    expect(sent(pi.calls, "memberAdd")).toMatchObject([
+      { name: "d1", role: "designer", harness: "pi", model: "anthropic/fable", effort: "high", read: "r.1", tier: "complex" },
+    ]);
   });
 
-  it("shows a designer on a harness the host no longer says can draw as it is, beside those that can", async () => {
-    const pi = host([[luna]], { harnesses: [PI, drawing("codex", "Codex", false), drawing("agy", "Antigravity", true)] });
-    const at = await page(() => <ProjectSettingsDialog bridge={pi.bridge} board={board([{ ...d1, args: [] }])} onChanged={() => undefined} onClose={() => undefined} />);
+  it("keeps a designer's harness, model, effort and args when edited, offers Use model name, and edits legacy null-model Standard records cleanly", async () => {
+    const legacy: MemberView = { ...d1, name: "d-old", model: null, modelName: null, effort: null, args: [], tier: "standard" };
+    const pi = host([[luna, fable]], { harnesses: allHarnesses });
+    const at = await page(() => <ProjectSettingsDialog bridge={pi.bridge} board={board([d1, legacy])} onChanged={() => undefined} onClose={() => undefined} />);
+
     await act(async () => button(at, "Edit d1").click());
     expect(value(at, "Harness for d1")).toBe("codex");
-    expect(options(at, "Harness for d1")).toEqual([
-      ["agy", "Antigravity"],
-      ["codex", "Codex (cannot generate images here)"],
-    ]);
-    expect(at.textContent).toContain("Runs on Codex, which cannot generate images here: pick Antigravity to draw. No model, effort or tier to pick.");
-    await send(at);
-    expect(sent(pi.calls, "memberChange")).toMatchObject([{ name: "d1", harness: "codex", model: null, effort: null }]);
-  });
-
-  it("clears a designer's own arguments on asking, and keeps its harness", async () => {
-    const pi = host([[luna]], { harnesses: both });
-    const at = await page(() => <ProjectSettingsDialog bridge={pi.bridge} board={board([d1])} onChanged={() => undefined} onClose={() => undefined} />);
-    await act(async () => button(at, "Edit d1").click());
+    expect(value(at, "Model for d1")).toBe("openai/gpt-5.6-luna");
+    expect(value(at, "Effort for d1")).toBe("low");
+    expect(value(at, "Tier of d1")).toBe("standard");
     expect(at.querySelector(".member-args code")?.textContent).toBe("--image-size 1024");
+    expect([...at.querySelectorAll("button")].filter((one) => one.textContent === "Use model name")).toHaveLength(1);
+    await send(at);
+    expect(sent(pi.calls, "memberChange")).toMatchObject([
+      { name: "d1", harness: "codex", model: "openai/gpt-5.6-luna", effort: "low", args: ["--image-size", "1024"] },
+    ]);
+
+    // Clearing args keeps harness and model; switching harness clears args and keeps custom name.
+    await act(async () => button(at, "Edit d1").click());
     await act(async () => button(at, "Clear the arguments of d1").click());
     expect(at.querySelector(".member-args")).toBeNull();
-    expect(value(at, "Harness for d1")).toBe("codex");
+    set(field(at, "Harness for d1"), "agy");
+    await act(async () => undefined);
+    expect(field(at, "Name for d1").value).toBe("d1");
     await send(at);
-    expect(sent(pi.calls, "memberChange")).toEqual([
-      expect.objectContaining({ name: "d1", harness: "codex", model: null, effort: null, read: null, args: [] }),
-    ]);
-  });
+    expect(sent(pi.calls, "memberChange").at(-1)).toMatchObject({ name: "d1", harness: "agy", model: "openai/gpt-5.6-luna", effort: "low", args: [] });
 
-  it("keeps a designer's own name when its harness changes, even a name that starts like a harness", async () => {
-    const art: MemberView = { ...d1, name: "codex-art", args: [] };
-    const pi = host([[luna]], { harnesses: both });
-    const at = await page(() => <ProjectSettingsDialog bridge={pi.bridge} board={board([art])} onChanged={() => undefined} onClose={() => undefined} />);
-    await act(async () => button(at, "Edit codex-art").click());
-    expect(field(at, "Name for codex-art").value).toBe("codex-art");
-    set(field(at, "Harness for codex-art"), "agy");
-    expect(value(at, "Harness for codex-art")).toBe("agy");
-    expect(field(at, "Name for codex-art").value).toBe("codex-art");
+    // Pre-existing Standard Designer with null model displays and saves cleanly.
+    await act(async () => button(at, "Edit d-old").click());
+    expect(value(at, "Harness for d-old")).toBe("codex");
+    expect(value(at, "Model for d-old")).toBe("");
+    expect(value(at, "Tier of d-old")).toBe("standard");
     await send(at);
-    expect(sent(pi.calls, "memberChange").at(-1)).toMatchObject({ name: "codex-art", harness: "agy" });
-    expect(sent(pi.calls, "memberChange").at(-1)).not.toHaveProperty("new_name");
-  });
-
-  it("offers no model name to an image designer being changed, as it does to a member with a model", async () => {
-    const w1: MemberView = { ...d1, name: "w1", role: "worker", harness: "pi", model: "openai/gpt-5.6-luna", modelName: "openai/gpt-5.6-luna", effort: "low", args: [], tier: "standard" };
-    const pi = host([[luna]], { harnesses: both });
-    const at = await page(() => <ProjectSettingsDialog bridge={pi.bridge} board={board([d1, w1])} onChanged={() => undefined} onClose={() => undefined} />);
-    const useModelName = () => [...at.querySelectorAll("button")].filter((one) => one.textContent === "Use model name");
-    await act(async () => button(at, "Edit w1").click());
-    await pi.answer();
-    expect(useModelName()).toHaveLength(1);
-    await act(async () => button(at, "Edit d1").click());
-    expect(field(at, "Name for d1")).toBeTruthy();
-    expect(useModelName()).toHaveLength(0);
-  });
-});
-
-describe("a new image designer while the host has not yet said which harnesses it runs", () => {
-  const drawing = (id: string, displayName: string, canGenerateImages: boolean, installed = true): HarnessView => ({ id, displayName, installed, canGenerateImages, supportsMcp: true });
-  const card = (at: HTMLElement, name: string) => at.querySelector(`.slot-card[data-member='${name}'] .member-meta`)?.textContent;
-  /** A New project form with an image designer hired before the host has named its harnesses. */
-  const hiredEarly = async (harnesses: HarnessView[]) => {
-    const pi = host([[luna]], { harnessesHeld: true, harnesses });
-    const at = await page(() => <NewProjectDialog bridge={pi.bridge} onStarted={() => undefined} onClose={() => undefined} />);
-    set(field(at, "directory"), "/work/p");
-    await act(async () => button(at, "Hire image designer").click());
-    return { pi, at };
-  };
-  /** The Chief on Pi, its models read, and the project started. */
-  const start = async (pi: ReturnType<typeof host>, at: HTMLElement) => {
-    set(field(at, "Harness for the Chief"), "pi");
-    await pi.answer();
-    await send(at);
-  };
-
-  it("is not put on Codex while it waits, and goes on Antigravity where only Antigravity can draw, its panel closed meanwhile", async () => {
-    const { pi, at } = await hiredEarly([PI, drawing("codex", "Codex", false), drawing("agy", "Antigravity CLI", true)]);
-    // Closed before the host answers: nothing is left to settle its harness when it does.
-    await act(async () => at.querySelector<HTMLButtonElement>(".slot-panel-close")?.click());
-    expect(at.querySelector("select[aria-label='Harness for worker 1']")).toBeNull();
-    await pi.answerHarnesses();
-    // Named on its card as the host names it.
-    expect(card(at, "d1")).toBe("Antigravity CLI");
-    await start(pi, at);
-    expect(sent(pi.calls, "projectStart")).toMatchObject([{ members: [{ name: "chief" }, { name: "d1", role: "designer", harness: "agy", model: null, effort: null, read: null, tier: null }] }]);
-  });
-
-  it("goes on Antigravity once the host says Codex is not on this computer and Antigravity is", async () => {
-    const { pi, at } = await hiredEarly([PI, drawing("codex", "Codex", true, false), drawing("agy", "Antigravity", true)]);
-    await pi.answerHarnesses();
-    expect(value(at, "Harness for worker 1")).toBe("agy");
-    expect(card(at, "d1")).toBe("Antigravity");
-    await start(pi, at);
-    expect(sent(pi.calls, "projectStart")).toMatchObject([{ members: [{ name: "chief" }, { name: "d1", role: "designer", harness: "agy", model: null, effort: null, read: null, tier: null }] }]);
+    expect(sent(pi.calls, "memberChange").at(-1)).toMatchObject({ name: "d-old", harness: "codex", model: null, effort: null, read: null, args: [] });
   });
 });

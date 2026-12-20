@@ -156,20 +156,17 @@ async fn a_fresh_switch_writes_no_handover_and_starts_its_running_pane_again_at_
     assert_eq!(ledger.unread_for_member(chief.id).unwrap().iter().map(|m| m.id).collect::<Vec<_>>(), [brief.id]);
 }
 
-/// A fresh Switch of a member with no terminal: a Chief, started unasked, is started at once,
-/// idle. One while its project is paused, or of a member the person stopped, starts nothing
-/// (there is no hand-over to start it for either); nor one of a lead never started, with nothing
-/// to be started unasked for (no conversation, earlier or now, and no feature).
+/// A fresh Switch starts either standing role at once unless paused or stopped.
 #[tokio::test]
 async fn a_fresh_switch_with_no_terminal_starts_only_one_started_unasked() {
-    for case in ["chief", "paused", "stopped", "lead"] {
+    for case in ["chief", "paused", "stopped", "counsel"] {
         let tmp = tempfile::tempdir().unwrap();
         let rt = make_runtime(tmp.path(), Arc::new(ManualClock::at(10_000)));
         let p = project_of(&rt, tmp.path(), "p");
-        let role = if case == "lead" { MemberRole::Lead } else { MemberRole::Chief };
+        let role = if case == "counsel" { MemberRole::Counsel } else { MemberRole::Chief };
         let member = member_on(&rt, &p, "m1", role, "mock", None);
         let ledger = rt.board.ledger();
-        if case != "lead" {
+        if case != "counsel" {
             ledger.conversation_set(member.id, None, "mock", "sess-old", 1_000).unwrap();
         }
         match case {
@@ -183,7 +180,7 @@ async fn a_fresh_switch_with_no_terminal_starts_only_one_started_unasked() {
         assert!(ledger.switches().unwrap().is_empty(), "{case}");
         assert_eq!(ledger.conversation_of(member.id, None).unwrap(), None, "{case}");
         let earlier = ledger.earlier_conversations(member.id).unwrap();
-        let kept = if case == "lead" { None } else { Some("sess-old") };
+        let kept = if case == "counsel" { None } else { Some("sess-old") };
         assert_eq!(earlier.iter().map(|one| one.name.as_deref()).collect::<Vec<_>>(), [kept], "{case}");
         assert!(handovers_to(&rt, &p, member.id).is_empty(), "{case}");
         assert!(ledger.unread_for_member(member.id).unwrap().is_empty(), "{case}");
@@ -191,7 +188,7 @@ async fn a_fresh_switch_with_no_terminal_starts_only_one_started_unasked() {
             assert_eq!(live.took_up, None, "{case}: on a new conversation");
             live.pane_id.clone()
         });
-        assert_eq!(started.is_some(), case == "chief", "{case}: {started:?}");
+        assert_eq!(started.is_some(), matches!(case, "chief" | "counsel"), "{case}: {started:?}");
         if let Some(pane_id) = started {
             rt.panes.kill(&pane_id);
         }
@@ -255,11 +252,11 @@ async fn member_switch_now_and_switch_start_outcomes() {
     );
     let p = project_of(&rt, tmp.path(), "p");
     let chief = member_on(&rt, &p, "chief", MemberRole::Chief, "good", None);
-    let lead = member_on(&rt, &p, "lead1", MemberRole::Lead, "good", None);
-    let peer = member_on(&rt, &p, "peer", MemberRole::Lead, "good", None);
+    let counsel = member_on(&rt, &p, "counsel1", MemberRole::Counsel, "good", None);
+    let peer = member_on(&rt, &p, "peer", MemberRole::Counsel, "good", None);
     let ledger = rt.board.ledger();
     let chief_key = PaneKey::own(chief.id);
-    let lead_key = PaneKey::own(lead.id);
+    let counsel_key = PaneKey::own(counsel.id);
 
     // Put Chief in an active turn so `MemberSwitch { now: false }` defers cleanly.
     let working_pane = |pane_id: &str| {
@@ -330,7 +327,7 @@ async fn member_switch_now_and_switch_start_outcomes() {
     assert_eq!(member.off, Some(cf_proto::Off::Starting));
     assert!(member.pending_switch.is_none());
 
-    // A switch belongs only to its member. Asking for another Lead leaves the row intact.
+    // A switch belongs only to its member. Asking for another Counsel leaves the row intact.
     let pending = cf_ledger::Switch {
         harness: "good".into(),
         model: Some("next-model".into()),
@@ -340,14 +337,15 @@ async fn member_switch_now_and_switch_start_outcomes() {
         skip_history: false,
     };
     ledger.switch_set(peer.id, &pending).unwrap();
-    let err = rt.handle(None, Some("p"), None, None, BoardCall::MemberSwitchNow { name: "lead1".into() }).unwrap_err();
+    let err =
+        rt.handle(None, Some("p"), None, None, BoardCall::MemberSwitchNow { name: "counsel1".into() }).unwrap_err();
     assert_eq!(err.code(), "refused");
     assert_eq!(ledger.switch_of(peer.id).unwrap(), Some(pending));
     assert_eq!(ledger.member(peer.id).unwrap().unwrap(), peer);
     assert!(!rt.slots().contains_key(&PaneKey::own(peer.id)));
     ledger.switch_clear(peer.id).unwrap();
 
-    // `SwitchStart::NotStarted` for unstarted on-demand Lead (`--fresh`), paused project, and stopped seat.
+    // A fresh Switch starts a Counsel even before its first conversation.
     let unstarted = rt
         .handle(
             None,
@@ -355,7 +353,7 @@ async fn member_switch_now_and_switch_start_outcomes() {
             None,
             None,
             BoardCall::MemberSwitch {
-                name: "lead1".into(),
+                name: "counsel1".into(),
                 harness: "good".into(),
                 model: None,
                 effort: None,
@@ -365,10 +363,7 @@ async fn member_switch_now_and_switch_start_outcomes() {
             },
         )
         .unwrap();
-    assert!(matches!(
-        unstarted,
-        BoardReply::MemberSwitched { start: Some(cf_proto::SwitchStart::NotStarted { .. }), .. }
-    ));
+    assert!(matches!(unstarted, BoardReply::MemberSwitched { start: Some(cf_proto::SwitchStart::Spawned), .. }));
 
     rt.set_paused(p.id, true);
     let paused = rt
@@ -462,7 +457,7 @@ async fn member_switch_now_and_switch_start_outcomes() {
         BoardReply::MemberSwitched { start: Some(cf_proto::SwitchStart::StartFailed { ref why }), .. }
         if !why.is_empty()
     ));
-    let _ = lead_key;
+    let _ = counsel_key;
     rt.panes.kill_all();
 }
 
@@ -539,7 +534,6 @@ async fn a2_04_after_task_launch_takes_up_archived_conversation_and_persists_it_
             role: None,
             needs: None,
             after: None,
-            for_feature: None,
             checks: None,
             blind: false,
         },
@@ -563,7 +557,6 @@ async fn a2_04_after_task_launch_takes_up_archived_conversation_and_persists_it_
             role: None,
             needs: None,
             after: Some("T-1".into()),
-            for_feature: None,
             checks: None,
             blind: false,
         },
@@ -593,7 +586,6 @@ async fn a2_04_after_task_launch_takes_up_archived_conversation_and_persists_it_
             role: None,
             needs: None,
             after: Some("T-2".into()),
-            for_feature: None,
             checks: None,
             blind: false,
         },
@@ -831,7 +823,6 @@ async fn a_continued_agy_task_runs_in_the_folder_that_began_its_conversation_and
                 role: None,
                 needs: None,
                 after: after.map(str::to_owned),
-                for_feature: None,
                 checks: None,
                 blind: false,
             },
@@ -863,22 +854,18 @@ async fn a_continued_agy_task_runs_in_the_folder_that_began_its_conversation_and
     assert!(!launches.join("w1.T-1").exists());
 }
 
-/// A lead that ran (an earlier conversation named, begun, or cut) is still started unasked once a
-/// fresh Switch left it on a new conversation with nothing to read: by its project's resume, and
-/// at once by a later fresh Switch made after its terminal ended. One switched before it ever
-/// started (its earlier conversation neither named, begun, nor cut) is not.
+/// Both standing seats resume even when one has never started.
 #[tokio::test]
-async fn a_lead_that_ran_is_still_started_unasked_after_a_fresh_switch_and_one_never_started_is_not() {
+async fn fresh_switch_starts_counsel_with_and_without_prior_history() {
     let tmp = tempfile::tempdir().unwrap();
     let rt = make_runtime(tmp.path(), Arc::new(ManualClock::at(10_000)));
     let p = project_with_chief(&rt, tmp.path(), "p");
-    let ran = member_on(&rt, &p, "lead1", MemberRole::Lead, "mock", None);
-    let never = member_on(&rt, &p, "lead2", MemberRole::Lead, "mock", None);
+    let ran = member_on(&rt, &p, "counsel1", MemberRole::Counsel, "mock", None);
+    let never = member_on(&rt, &p, "counsel2", MemberRole::Counsel, "mock", None);
     let ledger = rt.board.ledger();
     ledger.conversation_set(ran.id, None, "mock", "sess-old", 1_000).unwrap();
-    assert!(rt.starts_unasked(&ran) && !rt.starts_unasked(&never));
     rt.set_paused(p.id, true);
-    for name in ["lead1", "lead2"] {
+    for name in ["counsel1", "counsel2"] {
         let reply = rt.handle(None, Some("p"), None, None, same_runs(name, false, true)).unwrap();
         assert!(matches!(reply, BoardReply::MemberSwitched { .. }), "{reply:?}");
     }
@@ -897,27 +884,23 @@ async fn a_lead_that_ran_is_still_started_unasked_after_a_fresh_switch_and_one_n
     };
     assert_eq!(earlier(ran.id), [(Some("sess-old".to_owned()), true, false)]);
     assert_eq!(earlier(never.id), [(None, false, false)]);
-    assert!(rt.starts_unasked(&ran), "a lead that ran");
-    assert!(!rt.starts_unasked(&never), "a lead never started");
-
-    // Resumed: the lead that ran is started again; the one never started is not.
     let reply = rt.handle(None, Some("p"), None, None, BoardCall::ProjectResume).unwrap();
     let BoardReply::ProjectResumed { started, .. } = reply else { panic!("{reply:?}") };
-    assert!(started.contains(&"lead1".to_owned()) && !started.contains(&"lead2".to_owned()), "{started:?}");
+    assert!(started.contains(&"counsel1".to_owned()) && started.contains(&"counsel2".to_owned()), "{started:?}");
     let live_of = |id: i64| {
         rt.slots().get(&PaneKey::own(id)).and_then(|slot| slot.live.as_ref()).map(|live| live.pane_id.clone())
     };
-    assert!(live_of(ran.id).is_some() && live_of(never.id).is_none());
+    assert!(live_of(ran.id).is_some() && live_of(never.id).is_some());
 
     // Its terminal ended, it is switched fresh again while its project runs: started at once.
     rt.end_pane(PaneKey::own(ran.id));
     assert!(live_of(ran.id).is_none());
-    let reply = rt.handle(None, Some("p"), None, None, same_runs("lead1", false, true)).unwrap();
+    let reply = rt.handle(None, Some("p"), None, None, same_runs("counsel1", false, true)).unwrap();
     assert!(matches!(reply, BoardReply::MemberSwitched { .. }), "{reply:?}");
-    assert!(live_of(ran.id).is_some(), "a lead that ran is started again at once");
-    let reply = rt.handle(None, Some("p"), None, None, same_runs("lead2", false, true)).unwrap();
+    assert!(live_of(ran.id).is_some(), "a counsel that ran is started again at once");
+    let reply = rt.handle(None, Some("p"), None, None, same_runs("counsel2", false, true)).unwrap();
     assert!(matches!(reply, BoardReply::MemberSwitched { .. }), "{reply:?}");
-    assert!(live_of(never.id).is_none(), "a lead never started is not");
+    assert!(live_of(never.id).is_some());
     for id in [ran.id, never.id] {
         if let Some(pane_id) = live_of(id) {
             rt.panes.kill(&pane_id);
@@ -930,6 +913,7 @@ async fn a_lead_that_ran_is_still_started_unasked_after_a_fresh_switch_and_one_n
 #[cfg(unix)]
 struct ListedHarness {
     marker: PathBuf,
+    turn: std::sync::OnceLock<Arc<Mutex<()>>>,
 }
 
 #[cfg(unix)]
@@ -946,10 +930,21 @@ impl Harness for ListedHarness {
         MockHarness("listed").launch(member)
     }
 
-    fn model_read(&self, _place: &cf_harness::models::ReadPlace<'_>) -> Option<cf_harness::models::ModelRead> {
+    fn model_read(&self, place: &cf_harness::models::ReadPlace<'_>) -> Option<cf_harness::models::ModelRead> {
+        if place.env.is_some() {
+            if let Some(turn) = self.turn.get() {
+                assert!(turn.try_lock().is_ok(), "model list probe inside the board turn");
+            }
+        }
         fn lines(text: &str, at: i64) -> Result<cf_proto::ModelListing, String> {
             Ok(cf_proto::ModelListing::read(
-                text.lines().map(|line| cf_proto::ModelChoice::new(line, line)).collect(),
+                text.lines()
+                    .map(|line| {
+                        let mut choice = cf_proto::ModelChoice::new(line, line);
+                        choice.efforts.push("high".into());
+                        choice
+                    })
+                    .collect(),
                 at,
                 "sh",
             ))
@@ -969,6 +964,81 @@ impl Harness for ListedHarness {
     }
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn designer_model_validation_and_prefetch_match_other_task_takers() {
+    let tmp = tempfile::tempdir().unwrap();
+    let marker = tmp.path().join("list-read");
+    let adapter = Arc::new(ListedHarness { marker: marker.clone(), turn: Default::default() });
+    let rt = make_runtime_with(
+        tmp.path(),
+        Arc::new(ManualClock::at(NOW)),
+        vec![adapter.clone(), Arc::new(MockHarness("mock"))],
+    );
+    adapter.turn.set(rt.turn.clone()).unwrap();
+    let mut designer = spec("des1", MemberRole::Designer, "listed");
+    designer.tier = Some(Tier::Standard);
+    designer.model = Some("unknown".into());
+    let start = BoardCall::ProjectStart {
+        dir: tmp.path().to_string_lossy().into_owned(),
+        name: None,
+        members: vec![spec("chief", MemberRole::Chief, "mock"), designer],
+        specs: None,
+    };
+    let err = rt.handle(None, None, None, None, start).unwrap_err();
+    assert!(err.to_string().contains("lists no model unknown"), "{err}");
+    assert!(marker.exists());
+    let p = project_with_chief(&rt, tmp.path(), "p");
+    let add = |name: &str, model: Option<&str>, effort: Option<&str>| {
+        rt.handle(
+            None,
+            Some(&p.slug),
+            None,
+            None,
+            BoardCall::MemberAdd {
+                name: name.into(),
+                role: MemberRole::Designer,
+                tier: Some(Tier::Standard),
+                harness: "listed".into(),
+                model: model.map(str::to_owned),
+                effort: effort.map(str::to_owned),
+                read: None,
+                args: vec![],
+            },
+        )
+    };
+    assert!(add("des1", None, Some("high")).unwrap_err().to_string().contains("name the model"));
+    assert!(add("des1", Some("m-listed"), Some("bad")).unwrap_err().to_string().contains("takes the effort"));
+    add("des1", None, None).unwrap();
+    add("des2", Some("m-listed"), Some("high")).unwrap();
+    let selected = rt.board.ledger().member_by_name(p.id, "des2").unwrap().unwrap();
+    assert_eq!((selected.model.as_deref(), selected.effort.as_deref()), (Some("m-listed"), Some("high")));
+    let change = |name: &str, model: &str| {
+        rt.handle(
+            None,
+            Some(&p.slug),
+            None,
+            None,
+            BoardCall::MemberChange {
+                name: name.into(),
+                new_name: None,
+                harness: "listed".into(),
+                model: Some(model.into()),
+                effort: None,
+                read: None,
+                args: vec![],
+            },
+        )
+    };
+    assert!(change("des1", "unknown").unwrap_err().to_string().contains("lists no model"));
+    change("des1", "m-listed").unwrap();
+    let saved = member_on(&rt, &p, "old", MemberRole::Designer, "listed", Some("unlisted"));
+    std::fs::remove_file(&marker).unwrap();
+    change(&saved.name, "unlisted").unwrap();
+    assert!(!marker.exists());
+    assert_eq!(rt.board.ledger().member(saved.id).unwrap().unwrap().model.as_deref(), Some("unlisted"));
+}
+
 /// A Switch onto what it runs on now is kept as it is, its harness's list not read at all (not
 /// before the board's turn, nor in it): a model the list no longer holds, and none (its harness's
 /// own). Onto another model, the list is read, and one it does not hold is refused.
@@ -980,11 +1050,14 @@ async fn a_switch_onto_what_it_runs_on_now_reads_no_list_and_keeps_an_unlisted_m
     let rt = make_runtime_with(
         tmp.path(),
         Arc::new(ManualClock::at(10_000)),
-        vec![Arc::new(ListedHarness { marker: marker.clone() }), Arc::new(MockHarness("mock"))],
+        vec![
+            Arc::new(ListedHarness { marker: marker.clone(), turn: Default::default() }),
+            Arc::new(MockHarness("mock")),
+        ],
     );
     let p = project_of(&rt, tmp.path(), "p");
     let chief = member_on(&rt, &p, "chief", MemberRole::Chief, "listed", Some("m-gone"));
-    let lead = member_on(&rt, &p, "lead1", MemberRole::Lead, "listed", None);
+    let counsel = member_on(&rt, &p, "counsel1", MemberRole::Counsel, "listed", None);
     let switch = |name: &str, model: Option<&str>| BoardCall::MemberSwitch {
         name: name.to_owned(),
         harness: "listed".to_owned(),
@@ -995,7 +1068,7 @@ async fn a_switch_onto_what_it_runs_on_now_reads_no_list_and_keeps_an_unlisted_m
         skip_history: false,
     };
 
-    for (member, model) in [(&chief, Some("m-gone")), (&lead, None)] {
+    for (member, model) in [(&chief, Some("m-gone")), (&counsel, None)] {
         let reply = rt.handle(None, Some("p"), None, None, switch(&member.name, model)).unwrap();
         assert!(matches!(reply, BoardReply::MemberSwitched { .. }), "{reply:?}");
         let now = rt.board.ledger().member(member.id).unwrap().unwrap();
@@ -1695,21 +1768,16 @@ async fn a_switch_right_after_a_clear_does_not_keep_the_untouched_session_it_beg
     assert_eq!(said_copy_of(&rt, chief.id, "sess-b", Duration::from_millis(500)).await, None);
 }
 
-/// A feature cancelled after the host started again: its worker's task, under way before, has
-/// no terminal in this host's hand. What was said in it is copied all the same, and its launch
-/// folder removed.
+/// A cancelled task with no terminal in this host still needs transcript and folder cleanup.
 #[tokio::test]
-async fn a_task_cancelled_with_its_feature_after_a_restart_is_copied_and_its_folder_removed() {
+async fn a_task_cancelled_after_a_restart_is_copied_and_its_folder_removed() {
     let tmp = tempfile::tempdir().unwrap();
     let rt = make_runtime(tmp.path(), Arc::new(ManualClock::at(10_000)));
     let p = project_of(&rt, tmp.path(), "p");
-    let chief = Caller::Member(member_on(&rt, &p, "chief", MemberRole::Chief, "mock", None));
-    let lead1 = Caller::Member(member_on(&rt, &p, "lead1", MemberRole::Lead, "mock", None));
+    let _chief = Caller::Member(member_on(&rt, &p, "chief", MemberRole::Chief, "mock", None));
     let w1_m = member_on(&rt, &p, "w1", MemberRole::Worker, "mock", None);
     let w1 = Caller::Member(w1_m.clone());
-    let feature = rt.board.task_new_given(&chief, &p, "One", "Build it.", "lead1").unwrap();
-    rt.board.inbox(&lead1, &p).unwrap();
-    let child = rt.board.task_new_given(&lead1, &p, "Child", "Do.", "w1").unwrap();
+    let child = rt.board.task_new_given(&Caller::Person, &p, "Child", "Do.", "w1").unwrap();
     rt.board.inbox(&w1, &p).unwrap();
     rt.board.ledger().conversation_set(w1_m.id, Some(child.id), "mock", "sess-child", 10_000).unwrap();
     let launch = tmp.path().join("launches").join("p").join(format!("w1.{}", cf_proto::board::task_label(child.id)));
@@ -1717,10 +1785,10 @@ async fn a_task_cancelled_with_its_feature_after_a_restart_is_copied_and_its_fol
     std::fs::write(launch.join("role.md"), "brief").unwrap();
     assert!(rt.slots().is_empty(), "a host started again holds no terminal yet");
 
-    let call = BoardCall::TaskCancel { task_id: cf_proto::board::task_label(feature.id), reason: None };
+    let call = BoardCall::TaskCancel { task_id: cf_proto::board::task_label(child.id), reason: None };
     let reply = rt.handle(None, Some("p"), None, None, call).unwrap();
-    let BoardReply::TaskCancelled { cascaded, .. } = reply else { panic!("expected TaskCancelled, got {reply:?}") };
-    assert_eq!(cascaded, [cf_proto::board::task_label(child.id)]);
+    let BoardReply::TaskCancelled { task } = reply else { panic!() };
+    assert_eq!(task.id, cf_proto::board::task_label(child.id));
     assert!(said_copy_of(&rt, w1_m.id, "sess-child", Duration::from_secs(5)).await.is_some());
     let until = Instant::now() + Duration::from_secs(10);
     while launch.exists() && Instant::now() < until {
@@ -1729,25 +1797,15 @@ async fn a_task_cancelled_with_its_feature_after_a_restart_is_copied_and_its_fol
     assert!(!launch.exists(), "its launch folder is removed once what it said is copied");
 }
 
-/// A cancel ends the terminal of a task at any depth under it: the conversation of a task under
-/// a feature linked under the one cancelled is copied, and its slot and grant are gone.
 #[tokio::test]
-async fn a_task_under_a_feature_under_the_one_cancelled_has_its_terminal_ended_and_copied() {
+async fn a_cancelled_task_has_its_terminal_ended_and_copied() {
     use cf_proto::board::task_label;
     let tmp = tempfile::tempdir().unwrap();
     let rt = make_runtime(tmp.path(), Arc::new(ManualClock::at(10_000)));
     let p = project_of(&rt, tmp.path(), "p");
-    let chief = Caller::Member(member_on(&rt, &p, "chief", MemberRole::Chief, "mock", None));
-    let lead1 = Caller::Member(member_on(&rt, &p, "lead1", MemberRole::Lead, "mock", None));
+    let _chief = Caller::Member(member_on(&rt, &p, "chief", MemberRole::Chief, "mock", None));
     let w1 = member_on(&rt, &p, "w1", MemberRole::Worker, "mock", None);
-    let feature = rt.board.task_new_given(&chief, &p, "One", "Build it.", "lead1").unwrap();
-    rt.board.inbox(&lead1, &p).unwrap();
-    // A feature linked under it before links were cleared, put back unassigned, with a task of
-    // its own under way in w1's terminal.
-    let nested = rt.board.task_new(&chief, &p, "Nested", "Build it.").unwrap();
-    rt.board.ledger().task_set_parent_feature(nested.id, Some(feature.id)).unwrap();
-    let under = rt.board.task_new_given(&chief, &p, "Under", "Do.", "w1").unwrap();
-    rt.board.ledger().task_set_parent_feature(under.id, Some(nested.id)).unwrap();
+    let under = rt.board.task_new_given(&Caller::Person, &p, "Under", "Do.", "w1").unwrap();
     rt.board.inbox(&Caller::Member(w1.clone()), &p).unwrap();
     rt.board.ledger().conversation_set(w1.id, Some(under.id), "mock", "sess-under", 10_000).unwrap();
     rt.board.ledger().run_grant_issue("rg-under", w1.id, Some(under.id), 1, 10_000).unwrap();
@@ -1755,10 +1813,10 @@ async fn a_task_under_a_feature_under_the_one_cancelled_has_its_terminal_ended_a
     let live = dummy_live_pane("rg-under", "rg-under", Telling::new(Way::Typed { enter_after_ms: 100 }, 0, 0));
     rt.slots().insert(key, TerminalSlot { live: Some(live), ..Default::default() });
 
-    let call = BoardCall::TaskCancel { task_id: task_label(feature.id), reason: None };
+    let call = BoardCall::TaskCancel { task_id: task_label(under.id), reason: None };
     let reply = rt.handle(None, Some("p"), None, None, call).unwrap();
-    let BoardReply::TaskCancelled { cascaded, .. } = reply else { panic!("expected TaskCancelled, got {reply:?}") };
-    assert_eq!(cascaded, [task_label(nested.id), task_label(under.id)]);
+    let BoardReply::TaskCancelled { task } = reply else { panic!() };
+    assert_eq!(task.id, task_label(under.id));
     assert!(!rt.slots().contains_key(&key), "its terminal is ended");
     assert!(rt.board.ledger().run_grant_lookup("rg-under").unwrap().unwrap().revoked_at_ms.is_some());
     assert!(said_copy_of(&rt, w1.id, "sess-under", Duration::from_secs(5)).await.is_some());
@@ -1944,7 +2002,7 @@ async fn a_missing_unused_session_is_forgotten_even_with_other_copies_or_a_missi
     let rt = make_runtime(tmp.path(), Arc::new(ManualClock::at(10_000)));
     let p = project_of(&rt, tmp.path(), "p");
     let chief = member_on(&rt, &p, "chief", MemberRole::Chief, "mock", None);
-    let lead = member_on(&rt, &p, "lead", MemberRole::Lead, "mock", None);
+    let counsel = member_on(&rt, &p, "counsel", MemberRole::Counsel, "mock", None);
     let ledger = rt.board.ledger();
     ledger.conversation_set(chief.id, None, "mock", "unused", 100).unwrap();
     let lines = [SaidLine { id: 0, who: Sayer::Person, text: "Other words.".into(), at_ms: Some(110) }];
@@ -1956,7 +2014,7 @@ async fn a_missing_unused_session_is_forgotten_even_with_other_copies_or_a_missi
         from_start: true,
         missing: None,
     };
-    ledger.said_copy(&SaidCopy { member_id: lead.id, ..copy }, 120).unwrap();
+    ledger.said_copy(&SaidCopy { member_id: counsel.id, ..copy }, 120).unwrap();
     ledger.said_copy(&SaidCopy { harness: "other", ..copy }, 120).unwrap();
     ledger.said_copy(&SaidCopy { conversation: "other", ..copy }, 120).unwrap();
     ledger.said_copy(&SaidCopy { lines: None, missing: Some("missing"), ..copy }, 120).unwrap();
@@ -2643,7 +2701,7 @@ pub(super) mod standing_resume {
             let first = said_copy_of(&rt, w.id, case, LIMIT).await.unwrap();
             assert_eq!(first.lines.len(), 2);
             assert!(marker.exists() && Arc::strong_count(&pending) > 1);
-            let remove = BoardCall::MemberRemove { name: name.clone(), handover_to: None };
+            let remove = BoardCall::MemberRemove { name: name.clone() };
             rt.handle(None, Some("p"), None, None, remove).unwrap();
             assert!(ledger.member(w.id).unwrap().unwrap().left);
             std::fs::write(record, "Private rewrite").unwrap();
@@ -3411,8 +3469,7 @@ async fn sw03_handover_specs_fall_back_to_the_legacy_registry_only_without_nativ
     assert_eq!(rt.active_specs_for_handover(w1.id).as_deref(), native);
 
     let blind = cf_engine::TaskNewOptions { blind: true, ..Default::default() };
-    let chief_caller = Caller::Member(chief.clone());
-    rt.board.task_new_given_with_options(&chief_caller, &p, "Audit", "Review it.", "w1", None, blind).unwrap();
+    rt.board.task_new_given_with_options(&Caller::Person, &p, "Audit", "Review it.", "w1", None, blind).unwrap();
     assert_eq!(rt.active_specs_for_handover(w1.id), None, "a member on a blind task is named no spec");
     assert_eq!(rt.active_specs_for_handover(chief.id).as_deref(), native);
 }

@@ -4,13 +4,13 @@ import type { HostEvent } from "../bindings/HostEvent";
 import type { HostRequest } from "../bindings/HostRequest";
 import type { HostResponse } from "../bindings/HostResponse";
 import { ShellLink, type ShellCalls } from "./link";
-import { PROTOCOL_VERSION } from "./protocol";
+import { MIN_PROTOCOL_VERSION, PROTOCOL_VERSION } from "./protocol";
 
 type Message = Parameters<Parameters<ShellCalls["connect"]>[0]>[0];
 const hello: HostResponse = {
   kind: "hello",
   protocol_version: PROTOCOL_VERSION,
-  min_protocol: PROTOCOL_VERSION,
+  min_protocol: MIN_PROTOCOL_VERSION,
   max_protocol: PROTOCOL_VERSION,
   host_id: "",
   boot_id: "",
@@ -334,12 +334,12 @@ describe("the window's connection to the host", () => {
     expect(fake.connects()).toBe(1);
     expect(link.state().kind).toBe("connected");
 
-    fake.refuseWith("protocol-mismatch: speaks protocol 99");
+    fake.refuseWith("protocol-mismatch: speaks protocol 28");
     link.pauseReconnect();
     fake.say({ kind: "gone" });
     link.retryNow();
     await settle();
-    expect(link.state()).toMatchObject({ kind: "noHost", reason: "terminal" });
+    expect(link.state()).toMatchObject({ kind: "noHost", reason: "terminal", terminalCode: "protocolIncompatible" });
     link.pauseReconnect();
     link.resumeReconnect();
     await settle(20);
@@ -578,7 +578,7 @@ describe("a board change cut off by a dropped connection", () => {
     { call: "memberRetrySchedule", name: "w1", key: { incident: 2, version: 3 } },
     { call: "memberRetryCancel", name: "w1", key: { incident: 2, version: 3 } },
     { call: "memberVerifyAccess", name: "w1", key: { incident: 2, version: 3 } },
-  ] as const)("sends $call on protocol 27 without a legacy capability", async (call) => {
+  ] as const)("sends $call on protocol 29 without a legacy capability", async (call) => {
     const fake = machine(["mac-a"]);
     const link = new ShellLink(fake.calls, 5);
     await settle();
@@ -874,11 +874,11 @@ describe("a board change cut off by a dropped connection", () => {
     link2.dispose();
   });
 
-  it("requires ALL capabilities on combined taskFinish and taskCheck calls before send and replay", async () => {
+  it("requires both capabilities before sending or replaying a taskFinish with an outcome and memory", async () => {
     const memory = { kind: "verification" as const, topic: "test" as const, verdict: "fail" as const };
     const calls: BoardCall[] = [
       { call: "taskFinish", task_id: "T-1", result: "Partial.", outcome: "partial", memory },
-      { call: "taskCheck", task_id: "T-2", what: "Checked.", outcome: "blocked", memory },
+      { call: "taskFinish", task_id: "T-2", result: "Blocked.", outcome: "blocked", memory },
     ];
 
     // Missing project-memory while task-outcomes is present -> refused before send.
@@ -905,7 +905,7 @@ describe("a board change cut off by a dropped connection", () => {
 
     // Both present initially -> sent; reconnect drops either capability -> replay refused.
     for (const [dropped, pattern] of [
-      [["task-outcomes"], /could not confirm whether the task was (finished|checked) or its memory saved/i],
+      [["task-outcomes"], /could not confirm whether the task was finished or its memory saved/i],
       [["project-memory"], /could not confirm whether the first try was applied/i],
     ] as const) {
       const both = machine(["mac-a"]);

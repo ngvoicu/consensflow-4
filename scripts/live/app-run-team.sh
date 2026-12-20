@@ -1,83 +1,41 @@
 # shellcheck shell=sh
 # The whole-team scenario of scripts/live/app-run.sh (SCENARIO=team), sourced by it in place of its
-# step 1, and ended here (the team spec's TEAM-39). A Chief, two leads and two team members on
-# four harnesses, made in New project, build a small Python package of two features from one
-# brief typed to the Chief, as a person would:
+# step 1, and ended here (the team spec's TEAM-39). A Chief, Counsel and two team members, made in
+# New project, build a small Python package from one brief typed to the Chief, as a person would:
 #   W1  the team, each on the model picked from its own harness's list, with no arguments;
 #   W2  the brief typed into the Chief's terminal; the Chief asks you the package's name first,
 #       answered in the inbox;
-#   W3  the Chief gives each lead a feature; each lead gives its tasks out by role and tier;
-#   W4  the app quits and the host stops with work in flight under both leads; opened again, the
-#       project is paused, with the messages the same byte for byte; resumed;
-#   W5  both features finished, each with its one result to the Chief, and checked by it;
+#   W3  the Chief gives tasks out directly by role and tier;
+#   W4  the app quits and the host stops with work in flight; opened again, the project is paused,
+#       with the messages the same byte for byte; resumed;
+#   W5  all tasks finished and accepted by the Chief, each with its result to the Chief;
 #   W6  the package does what was asked, as this script checks it (not the agents' tests), and
 #       the tests the team wrote pass;
 #   W7  what reached whom, over every message (scripts/live/team-checks.py): each question to whoever
-#       gave its task, each answer back to whoever asked, a question at each hop, the leads'
+#       gave its task, each answer back to whoever asked, a question at each hop, the Chief's
 #       tasks by role and tier, nothing written twice;
 #   W8  closed, quit, stopped and opened again: the messages, the tasks and the team the same.
 # Any other question to you is answered "your call" and noted. The brief keeps the team to this
 # folder and the board. Run it in the folder Claude Code was trusted in once:
 #   SCENARIO=team PROJECT_DIR=~/cf4-claude-check scripts/live/app-run.sh claude
-#
-# SCENARIO=leads (the candidate spec's CAND-19): the same with three leads and a third feature.
-#   - lead3 is asked to write its feature directly and give out no task;
-#   - the two team members are shared: lead1's and lead2's work goes to each by role and tier;
-#   - the Chief asks you the package's version, and gives lead3 its feature only once you have
-#     answered. W4 is the restart while that question waits for you: unanswered before, still
-#     waiting in the inbox while the project is paused, answered after Resume;
-#   - W6 checks lead3's caesar and __version__ too; W7 checks lead3 gave out no task, and that a
-#     team member took tasks from two leads.
-#   SCENARIO=leads PROJECT_DIR=~/cf4-claude-check scripts/live/app-run.sh claude
 # The functions it uses are app-run.sh's.
 
 json() { printf '%s' "$1" | python3 -c 'import json,sys; print(json.dumps(sys.stdin.read()))'; }
 NAME=textkit
-if [ "${SCENARIO:-team}" = leads ]; then
-  LEADS="lead1 lead2 lead3"
-  # The lead asked to deliver directly (giving out no task), getting its feature only once you
-  # have answered the version: the question held across the restart, known by its words.
-  DIRECT_LEADS=lead3
-  HOLD_WORDS=version
-  VERSION=4.7.2
-else
-  LEADS="lead1 lead2"
-  DIRECT_LEADS=
-  HOLD_WORDS=
-  VERSION=
-fi
-# The leads, in Python: a list of names.
-LEADS_PY=$(printf '%s\n' $LEADS | python3 -c 'import sys; print(repr(sys.stdin.read().split()))')
 # Each member: who it is in the form, its name on the board, its harness, words of its model's
 # name, its effort ('' for its own), and, for a member that takes tasks, its role and tier. On
 # Windows, Pi for each: the one harness shown in the window there. TEAM_MEMBERS=<lines> for
 # another team of the same shape.
-if [ -n "${WINDOWS_HOST:-}" ] && [ "${SCENARIO:-team}" = leads ]; then
+if [ -n "${WINDOWS_HOST:-}" ]; then
   TEAM_DEFAULT="the Chief|chief|pi|openai/gpt-5.6-luna||
-lead 1|lead1|pi|openai/gpt-5.6-luna||
-lead 2|lead2|pi|openai/gpt-5.6-luna||
-lead 3|lead3|pi|openai/gpt-5.6-luna||
+Counsel|counsel|pi|openai/gpt-5.6-luna||
 worker 1|w1|pi|openai/gpt-5.6-luna||worker standard
 worker 2|w2|pi|openai/gpt-5.6-luna||tester standard"
-elif [ -n "${WINDOWS_HOST:-}" ]; then
-  TEAM_DEFAULT="the Chief|chief|pi|openai/gpt-5.6-luna||
-lead 1|lead1|pi|openai/gpt-5.6-luna||
-lead 2|lead2|pi|openai/gpt-5.6-luna||
-worker 1|w1|pi|openai/gpt-5.6-luna||worker standard
-worker 2|w2|pi|openai/gpt-5.6-luna||tester standard"
-elif [ "${SCENARIO:-team}" = leads ]; then
+else
   # Muse Code is left out: its account may be at its usage limit, which moves work by itself.
   TEAM_DEFAULT="the Chief|chief|claude|sonnet||
-lead 1|lead1|codex|gpt-6.2-sol|low|
-lead 2|lead2|pi|openai/gpt-5.6-luna||
-lead 3|lead3|claude|sonnet||
+Counsel|counsel|codex|gpt-6.2-sol|low|
 worker 1|w1|pi|openai/gpt-5.6-luna||worker standard
-worker 2|w2|claude|haiku||tester standard"
-else
-  TEAM_DEFAULT="the Chief|chief|claude|sonnet||
-lead 1|lead1|codex|gpt-6.2-sol|low|
-lead 2|lead2|pi|openai/gpt-5.6-luna||
-worker 1|w1|muse|muse-wonder||worker standard
 worker 2|w2|claude|haiku||tester standard"
 fi
 TEAM=${TEAM_MEMBERS:-$TEAM_DEFAULT}
@@ -86,18 +44,17 @@ TEAM_WANT=$(printf '%s\n' "$TEAM" | python3 -c 'import sys
 rows = []
 for line in sys.stdin.read().splitlines():
     who, name, harness, words, effort, slot = line.split("|")
-    role, tier = slot.split() if slot else ("chief" if name == "chief" else "lead", None)
+    role, tier = slot.split() if slot else ("chief" if name == "chief" else "counsel", None)
     rows.append((name, harness, role, tier))
 print(repr(rows))')
 TEAM_LIMIT=${TEAM_LIMIT:-3600}
 
 # A question about the board and every message on it, in Python: q's b, T, M and ready, with ms
-# (the messages), feats (the leads' features) and given(lead) (the tasks it gave the team).
+# (the messages) and given(giver) (the tasks it gave the team).
 qm() {
   cf --json messages --all > "$OUT/messages-now.json"
   q "ms=json.load(open('$OUT/messages-now.json'))['messages']
-feats=[t for t in b['tasks'] if t['assignee'] in $LEADS_PY]
-given=lambda l: [m for m in ms if m['kind']=='task' and m['from']==l and m['to'] not in ('chief', 'you')]
+given=lambda giver: [m for m in ms if m['kind']=='task' and m['from']==giver and m['to'] not in ('chief', 'you')]
 $1"
 }
 mholds() { qm "sys.exit(0 if ($1) else 1)" 2> /dev/null; }
@@ -109,14 +66,10 @@ save_board() {
 }
 # The team and the tasks as the board has them, without what changes by itself (status, panes).
 team_and_tasks() {
-  q "print(json.dumps({'members': [{k: m[k] for k in ('name', 'role', 'tier', 'roles', 'harness', 'model', 'effort', 'args')} for m in b['members']], 'tasks': [{k: t.get(k) for k in ('id', 'title', 'state', 'assignee', 'result', 'routed', 'checked')} for t in b['tasks']]}, indent=1, sort_keys=True))"
+  q "print(json.dumps({'members': [{k: m[k] for k in ('name', 'role', 'tier', 'roles', 'harness', 'model', 'effort', 'args')} for m in b['members']], 'tasks': [{k: t.get(k) for k in ('id', 'title', 'state', 'assignee', 'result', 'routed')} for t in b['tasks']]}, indent=1, sort_keys=True))"
 }
 # Each question waiting for you, answered in the inbox, all at one opening: the one this run
-# expects as the person would; any other "your call", noted. The Chief's question that holds
-# HOLD_WORDS is held (HELD_ID) until the restart is done (HOLD_RELEASED), and while it waits
-# nothing is answered, so that it is still the question the restart finds waiting (the board
-# keeps a question to you unread until it is answered, opened or not); then it is answered
-# VERSION; asked again, the same, noted.
+# expects as the person would; any other "your call", noted.
 answer_you() {
   cf --json messages --all > "$OUT/messages-for-you.json"
   waiting=$(python3 -c "import json,os
@@ -129,25 +82,10 @@ print(' '.join(m['id'] for m in ms if m['kind']=='question' and m['to']=='you' a
   for id in $waiting; do
     body=$(python3 -c "import json; print(next(m['body'] for m in json.load(open('$OUT/messages-for-you.json'))['messages'] if m['id']=='$id'))")
     asker=$(python3 -c "import json; print(next(m['from'] for m in json.load(open('$OUT/messages-for-you.json'))['messages'] if m['id']=='$id'))")
-    held=no
-    if [ -n "$HOLD_WORDS" ] && [ "$asker" = chief ] && printf '%s' "$body" | grep -qi "$HOLD_WORDS"; then held=yes; fi
-    if [ "$held" = yes ] && [ -z "${HOLD_RELEASED:-}" ]; then
-      if [ -z "${HELD_ID:-}" ]; then
-        HELD_ID=$id
-        log "held for the restart: $id from chief: $body"
-      elif [ "$id" != "$HELD_ID" ]; then
-        log "the Chief asked the version again before you answered, held too: $id: $body"
-      fi
-      # Nothing is answered while it waits: the inbox would read it.
-      return 0
-    fi
     # The brief has the Chief ask the name before anything else: its first question is that.
-    if [ -z "${NAME_ASKED:-}" ] && [ "$asker" = chief ] && [ "$held" = no ]; then
+    if [ -z "${NAME_ASKED:-}" ] && [ "$asker" = chief ]; then
       words=$NAME
       NAME_ASKED=$id
-    elif [ "$held" = yes ]; then
-      words=$VERSION
-      [ "$id" = "$HELD_ID" ] || log "a finding: the Chief asked the version again after the restart ($id; $HELD_ID before it): answered $VERSION again"
     else
       words="Your call: decide it yourself and go on."
       log "a question to you not in the run's brief, answered \"your call\": $id from $asker: $body"
@@ -217,7 +155,8 @@ while IFS='|' read -r who name harness words effort slot; do
     if [ -n "$slot" ]; then
       open_hire "$(role_slot_words "${slot% *}" "${slot#* }")"
     else
-      open_hire lead
+      door "window.__t.btn('Hire Counsel', 'dialog .leader-empty[data-role=\"counsel\"]'); return 1" < /dev/null > /dev/null || fail "cannot hire Counsel"
+      sleep 0.5
     fi
     door "window.__t.set('input[aria-label=\"Name of $who\"]', $(json "$name")); return 1" < /dev/null > /dev/null || fail "cannot name $who"
   fi
@@ -235,7 +174,14 @@ $TEAM
 EOF
 log "picked: $PICKED"
 door "window.__t.btn('Start project', 'dialog'); return 1" > /dev/null || fail "Start project was not pressed"
-wait_for 180 "the Chief to start and leads to be available on demand" "M('chief') and M('chief')['running'] and all(M(n) and not M(n)['running'] for n in $LEADS_PY)"
+STANDING_PY=$(printf '%s\n' "$TEAM" | python3 -c 'import sys
+rows = []
+for line in sys.stdin.read().splitlines():
+    who, name, harness, words, effort, slot = line.split("|")
+    if not slot:
+        rows.append(name)
+print(repr(rows))')
+wait_for 180 "the Chief and Counsel to start" "all(M(n) and M(n)['running'] for n in $STANDING_PY)"
 holds "sorted((m['name'], m['harness'], m['role'], m['tier']) for m in b['members'])==sorted($TEAM_WANT)" \
   || fail "the team is not as made: $(q "print(sorted((m['name'], m['harness'], m['role'], m['tier']) for m in b['members']))")"
 holds "all(m['args']==[] for m in b['members'])" \
@@ -243,10 +189,7 @@ holds "all(m['args']==[] for m in b['members'])" \
 pass "W1 team from the New project form, each as made (name, harness, role, tier: $TEAM_WANT); models picked from each harness's list ($PICKED); no arguments"
 
 # W2. The brief, typed into the Chief's terminal as a person would; the Chief asks the name first.
-BRIEF="Please have a small Python package built in this folder, with the standard library only. Before anything else, ask me its name with cf4 ask, and wait for my answer. It has two features, one for each lead. Route each using cf4 task new --role lead. Feature 1: <name>/slug.py with slugify(text): lowercase it; each run of characters that are not a to z or 0 to 9 becomes one hyphen; no hyphen at either end. Feature 2: <name>/roman.py with to_roman(n): the Roman numeral of n for 1 to 3999, raising ValueError for any other number. Each feature has its own unittest tests, in tests/test_slug.py and tests/test_roman.py, that pass with $PY -m unittest discover -s tests -t . run in this folder; <name>/__init__.py may be empty, and only one of the leads writes it. In each lead's brief, ask it to ask you one question about its feature with cf4 ask before it gives out any task, to give the code to a standard worker and the run of its tests to a standard tester, by role and tier, and to tell its worker to ask it one question with cf4 ask before writing. Answer the leads' questions yourself. Use only this folder and the board: no other tool, connector or site. When both features are finished and you have run their tests yourself, tell me so with cf4 say you."
-if [ "${SCENARIO:-team}" = leads ]; then
-  BRIEF="Please have a small Python package built in this folder, with the standard library only. Before anything else, ask me its name with cf4 ask, and wait for my answer. It has three features, one for each lead. Route each using cf4 task new --role lead. Feature 1: <name>/slug.py with slugify(text): lowercase it; each run of characters that are not a to z or 0 to 9 becomes one hyphen; no hyphen at either end. Feature 2: <name>/roman.py with to_roman(n): the Roman numeral of n for 1 to 3999, raising ValueError for any other number. Feature 3: <name>/caesar.py with caesar(text, shift): each letter a to z and A to Z moved shift places along the alphabet, wrapping round and keeping its case, any other character unchanged, shift may be negative or larger than 26; and <name>/__init__.py, which only the third feature writes, holding __version__ set to the version I give you. Route the first two features together, in order. Then ask me with cf4 ask which version the package is, and route the third feature only once I have answered, with that version in its brief. Each feature has its own unittest tests, in tests/test_slug.py, tests/test_roman.py and tests/test_caesar.py, that pass with $PY -m unittest discover -s tests -t . run in this folder. In the first two briefs, ask each to ask you one question about its feature with cf4 ask before it gives out any task, to give the code to a standard worker and the run of its tests to a standard tester, by role and tier, and to tell its worker to ask it one question with cf4 ask before writing. In the third brief, ask it to ask you one question about its feature with cf4 ask, then to write its code and its tests directly itself and to give out no task. Answer the leads' questions yourself. Use only this folder and the board: no other tool, connector or site. When all three features are finished and you have run their tests yourself, tell me so with cf4 say you."
-fi
+BRIEF="Please have a small Python package built in this folder, with the standard library only. Before anything else, ask me its name with cf4 ask, and wait for my answer. Give the work out with cf4 task new by role and tier (standard worker and standard tester, not by name): <name>/__init__.py (may be empty), <name>/slug.py with slugify(text) (lowercase it; each run of characters that are not a to z or 0 to 9 becomes one hyphen; no hyphen at either end), and <name>/roman.py with to_roman(n) (the Roman numeral of n for 1 to 3999, raising ValueError for any other number). Have tests/test_slug.py and tests/test_roman.py written and run with $PY -m unittest discover -s tests -t . in this folder. Tell the worker to ask you one question with cf4 ask before writing. Answer the team's questions yourself. Use only this folder and the board: no other tool, connector or site. When all tasks are finished (accepted) and you have run their tests yourself, tell me so with cf4 say you."
 printf '%s\n' "$BRIEF" > "$OUT/brief.txt"
 wait_for 120 "the Chief to be idle before it is typed to" "ready('chief')"
 door "return window.__t.type('chief', $(json "$BRIEF"))" > /dev/null || fail "the Chief's terminal could not be typed in"
@@ -263,24 +206,17 @@ done
 cf messages --all | grep -q "^$NAME_ASKED · question from chief to you\$" || fail "$NAME_ASKED is not the Chief's question to you"
 pass "W2 brief typed to the Chief; it asked you first ($NAME_ASKED: $(cf --json messages --all | python3 -c "import json,sys; print(next(m['body'] for m in json.load(sys.stdin)['messages'] if m['id']=='$NAME_ASKED')[:120])")), answered $NAME in the inbox"
 
-if [ -z "$HOLD_WORDS" ]; then
-# W3. A feature to each lead, and the leads' tasks out to the team.
-team_wait "$TEAM_LIMIT" "a feature for each lead" "{t['assignee'] for t in feats}=={'lead1', 'lead2'}"
-team_wait "$TEAM_LIMIT" "a task given by each lead to a team member" "given('lead1') and given('lead2')"
+# W3. Tasks given by the Chief to the team by role and tier.
+team_wait "$TEAM_LIMIT" "tasks given by the Chief to the team" "given('chief')"
 save_board "given-out"
-pass "W3 the Chief gave a feature to each lead ($(q "print(', '.join(t['id'] + ' to ' + t['assignee'] for t in b['tasks'] if t['assignee'] in ('lead1', 'lead2')))")), and each lead gave out a task to the team"
+pass "W3 the Chief gave out tasks to the team ($(qm "print(', '.join(m['taskId'] + ' to ' + m['to'] for m in given('chief')))"))"
 
-# W4. A restart with work in flight: a team member's task open (not lined, not finished) from
-# each lead, waited for 10 minutes; else, with neither feature finished, one from either.
+# W4. A restart with work in flight: a team member's task open (not lined, not finished).
 OPEN="('queued', 'working', 'waiting')"
-if team_wait_quiet 600 "all(any(T(m['taskId']) and T(m['taskId'])['state'] in $OPEN for m in given(l)) for l in ('lead1', 'lead2'))"; then
-  UNDER="under both leads"
-else
-  team_wait "$TEAM_LIMIT" "a team member's task in flight, with neither feature finished" \
-    "any(T(m['taskId']) and T(m['taskId'])['state'] in $OPEN for l in ('lead1', 'lead2') for m in given(l)) and all(t['state'] not in ('finished', 'checked') for t in feats)"
-  UNDER="under $(qm "print(' and '.join(l for l in ('lead1', 'lead2') if any(T(m['taskId']) and T(m['taskId'])['state'] in $OPEN for m in given(l))))") only (the other lead had none open within 10 minutes)"
-fi
-IN_WORK=$(q "print(', '.join(t['id'] + ' (' + t['assignee'] + ', ' + t['state'] + ')' for t in b['tasks'] if t['state'] in ('queued', 'working', 'waiting')))")
+team_wait_quiet 600 "any(T(m['taskId']) and T(m['taskId'])['state'] in $OPEN for m in given('chief'))" \
+  || team_wait "$TEAM_LIMIT" "a team member's task in flight" \
+    "any(T(m['taskId']) and T(m['taskId'])['state'] in $OPEN for m in given('chief')) and not all(t['state']=='finished' for t in b['tasks'])"
+IN_WORK=$(q "print(', '.join(t['id'] + ' (' + (t['assignee'] or 'unassigned') + ', ' + t['state'] + ')' for t in b['tasks'] if t['state'] in ('queued', 'working', 'waiting')))")
 save_board "before-restart"
 quit_window
 host_down
@@ -301,65 +237,13 @@ cf messages --all > "$OUT/messages-while-paused.txt"
 cmp -s "$OUT/messages-after-restart.txt" "$OUT/messages-while-paused.txt" \
   || fail "a message was written while the project was paused (messages-after-restart.txt, messages-while-paused.txt)"
 door "window.__t.btn('Resume'); return 1" > /dev/null || fail "Resume was not pressed"
-wait_for 180 "the Chief and both leads back" "all(M(n)['running'] for n in ('chief', 'lead1', 'lead2'))"
-pass "W4 restarted with work in flight $UNDER ($IN_WORK; $HOST_ENDED): paused, no terminal running and nothing written for 10 s; each message from before the restart the same byte for byte, and $WHILE_STOPPING written between the run's last look and the host's stop; resumed"
+wait_for 180 "the Chief and Counsel back" "all(M(n)['running'] for n in $STANDING_PY)"
+pass "W4 restarted with work in flight ($IN_WORK; $HOST_ENDED): paused, no terminal running and nothing written for 10 s; each message from before the restart the same byte for byte, and $WHILE_STOPPING written between the run's last look and the host's stop; resumed"
 
-else
-# W3. lead1's and lead2's features, and the Chief's question of the version, held for you.
-FIRST_PY=$(printf '%s\n' $LEADS | python3 -c 'import sys; print(repr(sys.stdin.read().split()[:2]))')
-team_wait "$TEAM_LIMIT" "a feature for lead1 and lead2" "set($FIRST_PY) <= {t['assignee'] for t in feats}"
-team_wait "$TEAM_LIMIT" "the Chief's question of the version" \
-  "any(m['kind']=='question' and m['from']=='chief' and m['to']=='you' and '$HOLD_WORDS' in m['body'].lower() for m in ms)"
-[ -n "${HELD_ID:-}" ] || answer_you
-[ -n "${HELD_ID:-}" ] || fail "the Chief's question of the version was not held"
-# Work in flight under lead1 or lead2 too, waited for a bounded while.
-OPEN="('queued', 'working', 'waiting')"
-team_wait_quiet 300 "any(T(m['taskId']) and T(m['taskId'])['state'] in $OPEN for l in $FIRST_PY for m in given(l))" \
-  || log "no team member's task in flight under lead1 or lead2 within 300 s: restarted with the question alone"
-EARLY=$(q "print(', '.join(t['id'] for t in b['tasks'] if t['assignee']=='lead3'))")
-[ -z "$EARLY" ] || log "a finding: the Chief gave lead3 its feature ($EARLY) before you answered the version"
-save_board "given-out"
-pass "W3 the Chief gave lead1 and lead2 their features ($(qm "print(', '.join(t['id'] + ' to ' + t['assignee'] for t in feats))")), and asked you the version: $HELD_ID ($(cf --json messages --all | python3 -c "import json,sys; print(next(m['body'] for m in json.load(sys.stdin)['messages'] if m['id']=='$HELD_ID')[:120])")), held for you${EARLY:+; lead3 was given $EARLY before your answer}"
-
-# W4. A restart while that question waits for you, with what is in flight.
-mholds "not any(m['kind']=='answer' and m['replyTo']=='$HELD_ID' for m in ms)" || fail "$HELD_ID was answered before the restart"
-IN_WORK=$(q "print(', '.join(t['id'] + ' (' + t['assignee'] + ', ' + t['state'] + ')' for t in b['tasks'] if t['state'] in ('queued', 'working', 'waiting')) or 'no task')")
-save_board "before-restart"
-quit_window
-host_down
-window_up
-cf messages --all > "$OUT/messages-after-restart.txt"
-python3 -c 'import sys; a, b = (open(p, "rb").read() for p in sys.argv[1:]); sys.exit(0 if b.startswith(a) else 1)' \
-  "$OUT/messages-before-restart.txt" "$OUT/messages-after-restart.txt" \
-  || fail "a message from before the restart is gone or changed (messages-before-restart.txt, messages-after-restart.txt)"
-WHILE_STOPPING=$(( $(grep -c "^m-[0-9]* · " "$OUT/messages-after-restart.txt") - $(grep -c "^m-[0-9]* · " "$OUT/messages-before-restart.txt") ))
-[ "$(door "return document.querySelectorAll('.paused').length")" != 0 ] || fail "the project is not paused after the restart"
-holds "not any(m['running'] or any(t['running'] for t in (m['terminals'] or [])) for m in b['members'])" || fail "a terminal runs before Resume (a member's, or one of its tasks')"
-sleep 10
-cf messages --all > "$OUT/messages-while-paused.txt"
-cmp -s "$OUT/messages-after-restart.txt" "$OUT/messages-while-paused.txt" \
-  || fail "a message was written while the project was paused (messages-after-restart.txt, messages-while-paused.txt)"
-mholds "not any(m['kind']=='answer' and m['replyTo']=='$HELD_ID' for m in ms)" || fail "$HELD_ID was answered across the restart"
-[ "$(door "return document.querySelectorAll('.foryou .strip[data-kind=question]').length")" -ge 1 ] \
-  || fail "the reopened window shows no question waiting for you"
-STRIPS=$(door "return [...document.querySelectorAll('.foryou .strip[data-kind=question]')].map((s) => s.textContent.trim()).join(' | ')")
-log "the reopened window's question strips: $STRIPS"
-door "window.__t.btn('Resume'); return 1" > /dev/null || fail "Resume was not pressed"
-wait_for 180 "the Chief and active leads back" "M('chief')['running'] and all(M(t['assignee'])['running'] for t in b['tasks'] if t['assignee'] in $LEADS_PY and t['state'] in ('working','waiting'))"
-HOLD_RELEASED=1
-answer_you
-ANSWERED=$(cf --json messages --all | python3 -c "import json,sys
-ms=json.load(sys.stdin)['messages']
-print(len([m for m in ms if m['kind']=='answer' and m['replyTo']=='$HELD_ID' and (m['from'], m['to'])==('you', 'chief') and m['body'].strip()=='$VERSION']))")
-[ "$ANSWERED" = 1 ] || fail "$HELD_ID was answered $ANSWERED times with $VERSION"
-pass "W4 restarted while $HELD_ID waited for you, unanswered, with $IN_WORK in flight ($HOST_ENDED): paused, no terminal running and nothing written for 10 s; each message from before the restart the same byte for byte, and $WHILE_STOPPING written between the run's last look and the host's stop; $HELD_ID still unanswered, shown in For you ($STRIPS); resumed, and answered $VERSION once in the inbox"
-
-fi
-
-# W5. Every feature finished and checked by the Chief.
-team_wait "$TEAM_LIMIT" "every feature finished and checked by the Chief" \
-  "{t['assignee'] for t in feats}==set($LEADS_PY) and all(t['state']=='checked' for t in feats)"
-pass "W5 every feature finished and checked by the Chief: $(q "print('; '.join(t['id'] + ' ' + t['assignee'] + ': ' + (t['checked'] or {}).get('what', '')[:100] for t in b['tasks'] if t['assignee'] in $LEADS_PY))")"
+# W5. Every task finished (accepted by the Chief).
+team_wait "$TEAM_LIMIT" "every task finished and accepted by the Chief" \
+  "len(b['tasks']) >= 1 and all(t['state']=='finished' for t in b['tasks'])"
+pass "W5 every task finished and accepted by the Chief: $(q "print('; '.join(t['id'] + ' ' + (t['assignee'] or 'unassigned') for t in b['tasks']))")"
 
 # W6. The package, as this script checks it, and the team's own tests.
 cat > "$OUT/package-check.py" <<PY
@@ -381,30 +265,14 @@ for n in (0, -1, 4000):
     raise AssertionError(f'to_roman({n}) did not raise ValueError')
 print('slugify and to_roman do what was asked')
 PY
-if [ -n "$VERSION" ]; then
-  cat >> "$OUT/package-check.py" <<PY
-from $NAME.caesar import caesar
-import $NAME
-for text, shift, want in [('Hello, World!', 3, 'Khoor, Zruog!'), ('xyz', 3, 'abc'), ('abc', -1, 'zab'), ('Abc', 29, 'Def'), ('', 5, ''), ('a1 b2', 52, 'a1 b2')]:
-    got = caesar(text, shift)
-    assert got == want, f'caesar({text!r}, {shift}) is {got!r}, not {want!r}'
-assert $NAME.__version__ == '$VERSION', f'__version__ is {$NAME.__version__!r}, not $VERSION, the version you gave'
-print('caesar does what was asked, and __version__ is the one you gave')
-PY
-fi
 py_file_in_project "$OUT/package-check.py" > "$OUT/package-check.txt" 2>&1 || fail "the package does not do what was asked: $(tail -3 "$OUT/package-check.txt")"
 py_in_project -m unittest discover -s tests -t . > "$OUT/team-tests.txt" 2>&1 || fail "the team's tests do not pass: $(tail -3 "$OUT/team-tests.txt")"
-pass "W6 the package does what was asked, as this run checks it ($NAME.slug.slugify, $NAME.roman.to_roman, ValueError outside 1 to 3999${VERSION:+, $NAME.caesar.caesar, and __version__ $VERSION as you answered}), and the team's tests pass: $(grep -E "^Ran|^OK" "$OUT/team-tests.txt" | tr '\n' ' ')"
+pass "W6 the package does what was asked, as this run checks it ($NAME.slug.slugify, $NAME.roman.to_roman, ValueError outside 1 to 3999), and the team's tests pass: $(grep -E "^Ran|^OK" "$OUT/team-tests.txt" | tr '\n' ' ')"
 
 # W7. What reached whom.
 sleep 10
 save_board "end"
-set --
-for coordinator in $LEADS; do set -- "$@" "$coordinator"; done
-if [ "${SCENARIO:-team}" = leads ]; then
-  set -- "$@" --direct "$DIRECT_LEADS" --shared
-fi
-python3 -I "$ROOT/scripts/live/team-checks.py" "$OUT/messages-end.json" "$OUT/board-end.json" "$@" > "$OUT/team-checks.txt" 2>&1 \
+python3 -I "$ROOT/scripts/live/team-checks.py" "$OUT/messages-end.json" "$OUT/board-end.json" > "$OUT/team-checks.txt" 2>&1 \
   || fail "what reached whom: $(grep FAIL "$OUT/team-checks.txt")"
 pass "W7 what reached whom, over $(python3 -c "import json; print(len(json.load(open('$OUT/messages-end.json'))['messages']))") messages: $(sed 's/^PASS  //' "$OUT/team-checks.txt" | tr '\n' ';')"
 
@@ -421,5 +289,5 @@ team_and_tasks > "$OUT/team-after-reopen.json"
 cf messages --all > "$OUT/messages-after-reopen.txt"
 cmp -s "$OUT/messages-before-reopen.txt" "$OUT/messages-after-reopen.txt" || fail "the messages changed across the reopen"
 cmp -s "$OUT/team-before-reopen.json" "$OUT/team-after-reopen.json" || fail "the team or the tasks changed across the reopen: $(diff "$OUT/team-before-reopen.json" "$OUT/team-after-reopen.json" | head -5 | tr '\n' ' ')"
-pass "W8 reopened intact ($HOST_ENDED): $(grep -c "^m-[0-9]* · " "$OUT/messages-after-reopen.txt") messages the same byte for byte; each task's state, result and check, and each member's harness, model and role, the same"
+pass "W8 reopened intact ($HOST_ENDED): $(grep -c "^m-[0-9]* · " "$OUT/messages-after-reopen.txt") messages the same byte for byte; each task's state and result, and each member's harness, model and role, the same"
 finish 0

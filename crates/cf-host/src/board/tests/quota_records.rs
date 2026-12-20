@@ -305,7 +305,9 @@ async fn qm_a03_a09_six_native_quota_records_hold_once_past_every_stated_reset_o
         let label = cf_proto::board::task_label(task);
         assert!(notes[0].body.contains(&format!("{label} is on hold with @seat")));
         assert!(notes[0].body.contains("A note does not retry it."));
-        assert!(notes[0].body.contains(&format!("Reassign {label} by role and tier")));
+        for forbidden in ["reassign", "task assign", "reroute"] {
+            assert!(!notes[0].body.to_lowercase().contains(forbidden), "{name}: {:?}", notes[0].body);
+        }
         row.assert_clean(&notes);
         let person_notes = ledger.unread_for_person(e.project.id).unwrap();
         assert_eq!(person_notes.len(), 1, "{name}: {person_notes:?}");

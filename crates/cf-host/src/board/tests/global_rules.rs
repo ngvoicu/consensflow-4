@@ -118,7 +118,7 @@ async fn with_no_global_rules_every_brief_is_byte_for_byte_as_before() {
 }
 
 /// Saving rules tells each running standing seat whose brief changed, in every project, the
-/// Chief, a lead and Counsel alike, with one board note each; a task's terminal is left as it
+/// Chief and both Counsel seats, with one board note each; a task's terminal is left as it
 /// runs. The same save sent again by its `op_id` is answered as it was, and a second save while
 /// the note waits unread writes none again.
 #[tokio::test]
@@ -128,14 +128,14 @@ async fn saving_global_rules_tells_each_standing_seat_once_in_every_project() {
     let p = project_of(&rt, tmp.path(), "p");
     let q = project_of(&rt, tmp.path(), "q");
     let chief = member_on(&rt, &p, "chief", MemberRole::Chief, "mock", None);
-    let lead = member_on(&rt, &p, "lead1", MemberRole::Lead, "mock", None);
+    let second = member_on(&rt, &p, "second1", MemberRole::Counsel, "mock", None);
     let counsel = member_on(&rt, &p, "counsel", MemberRole::Counsel, "mock", None);
     let w1 = member_on(&rt, &p, "w1", MemberRole::Worker, "mock", None);
     let q_chief = member_on(&rt, &q, "chief", MemberRole::Chief, "mock", None);
     seat(&rt, &p, &chief, "rg-chief", true);
     // Not read yet, but the person typed to it.
-    seat(&rt, &p, &lead, "rg-lead", false);
-    live(&rt, PaneKey::own(lead.id), |pane| pane.had_person_input = true);
+    seat(&rt, &p, &second, "rg-second", false);
+    live(&rt, PaneKey::own(second.id), |pane| pane.had_person_input = true);
     seat(&rt, &p, &counsel, "rg-counsel", true);
     seat(&rt, &q, &q_chief, "rg-q-chief", true);
     // A worker's task terminal at work.
@@ -155,10 +155,10 @@ async fn saving_global_rules_tells_each_standing_seat_once_in_every_project() {
     let BoardReply::GlobalRules { ref notified, .. } = first else {
         panic!("expected GlobalRules, got {first:?}");
     };
-    assert_eq!(notified, &["p/@chief", "p/@lead1", "p/@counsel", "q/@chief"]);
+    assert_eq!(notified, &["p/@chief", "p/@second1", "p/@counsel", "q/@chief"]);
     assert_eq!(messages(), before + 4);
     let body = text::global_rules_changed_body();
-    for (project, member) in [(&p, &chief), (&p, &lead), (&p, &counsel), (&q, &q_chief)] {
+    for (project, member) in [(&p, &chief), (&p, &second), (&p, &counsel), (&q, &q_chief)] {
         assert_eq!(notes_to(&rt, member), [body], "{}", member.name);
         let brief = brief_now(&rt, project, member);
         assert!(brief.ends_with("### For all roles\n<user_rules>\nAnswer in English.\n</user_rules>\n"), "{brief}");
@@ -212,10 +212,10 @@ async fn a_save_tells_only_the_seats_whose_roles_rules_changed() {
     let rt = make_runtime(tmp.path(), Arc::new(ManualClock::at(10_000)));
     let p = project_of(&rt, tmp.path(), "p");
     let chief = member_on(&rt, &p, "chief", MemberRole::Chief, "mock", None);
-    let lead = member_on(&rt, &p, "lead1", MemberRole::Lead, "mock", None);
+    let second = member_on(&rt, &p, "second1", MemberRole::Counsel, "mock", None);
     let counsel = member_on(&rt, &p, "counsel", MemberRole::Counsel, "mock", None);
     member_on(&rt, &p, "w1", MemberRole::Worker, "mock", None);
-    for (member, grant) in [(&chief, "rg-chief"), (&lead, "rg-lead"), (&counsel, "rg-counsel")] {
+    for (member, grant) in [(&chief, "rg-chief"), (&second, "rg-second"), (&counsel, "rg-counsel")] {
         seat(&rt, &p, member, grant, true);
     }
     // A role new to the team, not read of yet.
@@ -236,7 +236,7 @@ async fn a_save_tells_only_the_seats_whose_roles_rules_changed() {
 
     let (_, notified) = set_rules(&rt, None, None, &[(MemberRole::Worker, "Run the tests.")]);
     assert!(notified.is_empty(), "{notified:?}");
-    for member in [&chief, &lead, &counsel] {
+    for member in [&chief, &second, &counsel] {
         assert!(notes_to(&rt, member).is_empty(), "{}", member.name);
     }
     assert_eq!(revision(&chief), chief_rev);
@@ -250,11 +250,11 @@ async fn a_save_tells_only_the_seats_whose_roles_rules_changed() {
     assert!(standing.contains("Your role brief changed with them: read it again."), "{standing}");
 
     let (_, notified) = set_rules(&rt, None, None, &[(MemberRole::Counsel, "Only advise.")]);
-    assert_eq!(notified, ["p/@counsel"]);
+    assert_eq!(notified, ["p/@second1", "p/@counsel"]);
     let (_, notified) = set_rules(&rt, None, None, &[(MemberRole::Chief, "Plan first.")]);
     assert_eq!(notified, ["p/@chief"]);
     assert_eq!(notes_to(&rt, &counsel).len(), 1);
-    assert!(notes_to(&rt, &lead).is_empty());
+    assert_eq!(notes_to(&rt, &second).len(), 1);
 }
 
 /// What a harness was handed as the role brief at each launch.
@@ -303,7 +303,7 @@ async fn a_task_terminal_started_after_a_save_is_launched_with_the_rules() {
 }
 
 #[tokio::test]
-async fn launches_require_board_questions_for_leads_and_task_takers_only() {
+async fn launches_require_board_questions_for_task_takers_only() {
     let tmp = tempfile::tempdir().unwrap();
     let seen = Arc::new(Mutex::new(Vec::new()));
     let rt =
@@ -314,24 +314,24 @@ async fn launches_require_board_questions_for_leads_and_task_takers_only() {
         let key = if role.takes_tasks() { routed_task_on(&rt, &p, &member) } else { PaneKey::own(member.id) };
         rt.start_pane(&member, key);
         let (brief, board_only_ask) = seen.lock().unwrap().pop().expect("harness launch");
-        assert_eq!(board_only_ask, role == MemberRole::Lead || role.takes_tasks(), "{role:?}");
+        assert_eq!(board_only_ask, role.takes_tasks(), "{role:?}");
         assert_eq!(brief.contains("When blocked or "), board_only_ask, "{role:?}");
         assert!(!brief.contains("nobody answers in this terminal"), "{role:?}: no blanket ban on native questions");
     }
 }
 
 /// No member reads or changes the global rules through the board, from a terminal of its own
-/// or not: the Chief, a lead, Counsel and a worker at a task are each refused both.
+/// or not: the Chief, both Counsel seats and a worker at a task are each refused both.
 #[tokio::test]
 async fn no_member_reads_or_changes_the_global_rules() {
     let tmp = tempfile::tempdir().unwrap();
     let rt = make_runtime(tmp.path(), Arc::new(ManualClock::at(10_000)));
     let p = project_of(&rt, tmp.path(), "p");
     let chief = member_on(&rt, &p, "chief", MemberRole::Chief, "mock", None);
-    let lead = member_on(&rt, &p, "lead1", MemberRole::Lead, "mock", None);
+    let second = member_on(&rt, &p, "second1", MemberRole::Counsel, "mock", None);
     let counsel = member_on(&rt, &p, "counsel", MemberRole::Counsel, "mock", None);
     let w1 = member_on(&rt, &p, "w1", MemberRole::Worker, "mock", None);
-    for (member, grant) in [(&chief, "rg-chief"), (&lead, "rg-lead"), (&counsel, "rg-counsel")] {
+    for (member, grant) in [(&chief, "rg-chief"), (&second, "rg-second"), (&counsel, "rg-counsel")] {
         seat(&rt, &p, member, grant, true);
     }
     let task_key = routed_task_on(&rt, &p, &w1);
@@ -340,7 +340,7 @@ async fn no_member_reads_or_changes_the_global_rules() {
     rt.slots().insert(task_key, TerminalSlot { live: Some(pane), ..Default::default() });
     let (kept, _) = set_rules(&rt, None, Some("Answer in English."), &[]);
 
-    for grant in ["rg-chief", "rg-lead", "rg-counsel", "rg-w1"] {
+    for grant in ["rg-chief", "rg-second", "rg-counsel", "rg-w1"] {
         let read = rt.handle(Some(grant), Some("p"), None, None, BoardCall::GlobalRulesGet);
         assert!(
             matches!(&read, Err(BoardError::NotAllowed(why)) if why == "only the person may read the global rules"),
@@ -397,7 +397,7 @@ async fn reading_the_global_rules_gives_the_built_in_prompts_for_every_role() {
     let mut members = Vec::new();
     for (idx, role) in MemberRole::ALL.into_iter().enumerate() {
         let name = if role == MemberRole::Chief { "chief".to_owned() } else { format!("m{idx}") };
-        let harness = if role == MemberRole::Designer { "agy" } else { "mock" };
+        let harness = "mock";
         let m = member_on(&rt, &p, &name, role, harness, None);
         members.push(m);
     }
@@ -469,10 +469,10 @@ async fn a_new_session_in_a_terminal_briefed_at_launch_is_given_the_brief_as_it_
     let rt = make_runtime(tmp.path(), Arc::new(ManualClock::at(10_000)));
     let p = project_of(&rt, tmp.path(), "p");
     let chief = member_on(&rt, &p, "chief", MemberRole::Chief, "mock", None);
-    let lead = member_on(&rt, &p, "lead1", MemberRole::Lead, "claude", None);
+    let second = member_on(&rt, &p, "second1", MemberRole::Counsel, "claude", None);
     set_rules(&rt, None, Some("BLUE"), &[]);
     seat(&rt, &p, &chief, "rg-chief", true);
-    seat(&rt, &p, &lead, "rg-lead", true);
+    seat(&rt, &p, &second, "rg-second", true);
     assert!(live(&rt, PaneKey::own(chief.id), |pane| pane.role_in_harness));
 
     // Nothing changed since its launch: its new session is given no brief.
@@ -497,15 +497,15 @@ async fn a_new_session_in_a_terminal_briefed_at_launch_is_given_the_brief_as_it_
 
     // A legacy specs setting turned on changes no brief (`[NS-05]`): no note, the same brief and
     // revision, and a new session's brief names no specs skill.
-    let (lead_notes, lead_brief) = (notes_to(&rt, &lead), brief_now(&rt, &p, &lead));
-    let lead_revision = live(&rt, PaneKey::own(lead.id), |pane| pane.brief_revision);
+    let (second_notes, second_brief) = (notes_to(&rt, &second), brief_now(&rt, &p, &second));
+    let second_revision = live(&rt, PaneKey::own(second.id), |pane| pane.brief_revision);
     let specs_on = BoardCall::ProjectSpecsSet { on: Some(true), folder: Some("docs/specs".into()), variant: None };
     rt.handle(None, Some("p"), None, None, specs_on).unwrap();
-    assert_eq!(notes_to(&rt, &lead), lead_notes);
-    assert_eq!(brief_now(&rt, &p, &lead), lead_brief);
-    assert_eq!(live(&rt, PaneKey::own(lead.id), |pane| pane.brief_revision), lead_revision);
-    rt.on_session_switched(PaneKey::own(lead.id), "lead-b");
-    let given = brief_with_read(&rt, &lead, "rg-lead").unwrap_or_default();
+    assert_eq!(notes_to(&rt, &second), second_notes);
+    assert_eq!(brief_now(&rt, &p, &second), second_brief);
+    assert_eq!(live(&rt, PaneKey::own(second.id), |pane| pane.brief_revision), second_revision);
+    rt.on_session_switched(PaneKey::own(second.id), "second-b");
+    let given = brief_with_read(&rt, &second, "rg-second").unwrap_or_default();
     assert!(!given.contains("## Project specifications") && !given.contains("Specmint"), "{given}");
 }
 
@@ -942,7 +942,7 @@ async fn architect_advisor_unified_briefs_views_receipt_replay_and_transition() 
             .ledger()
             .task_set_route(
                 active_wait.id,
-                Some(Route { role: MemberRole::Advisor, tier: Some(Tier::Standard), asked: None }),
+                Some(Route { role: MemberRole::Advisor, tier: Tier::Standard, asked: None }),
             )
             .unwrap();
         rt.board.ledger().task_line_up(active_wait.id, 10_000).unwrap();
@@ -1083,7 +1083,7 @@ async fn closed_archived_resume_and_historical_global_rules_receipt() {
         let t = rt.board.ledger().task_add(project_id, title, "B", 10_000).unwrap();
         rt.board
             .ledger()
-            .task_set_route(t.id, Some(Route { role: MemberRole::Advisor, tier: Some(Tier::Standard), asked: None }))
+            .task_set_route(t.id, Some(Route { role: MemberRole::Advisor, tier: Tier::Standard, asked: None }))
             .unwrap();
         rt.board.ledger().task_line_up(t.id, 10_000).unwrap();
         t

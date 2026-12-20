@@ -2,9 +2,9 @@ import { describe, expect, it } from "vitest";
 import type { MemberView } from "../bindings/MemberView";
 import type { ProjectView } from "../bindings/ProjectView";
 import {
-  COUNSEL_CAP, designerHarness, draftOf, groupProjects, HIRED_AS_ADVISOR_TIP, hireCountFor, hiredAs, imageHarnesses, isMenuKey, menuItemAfter,
+  COUNSEL_CAP, draftOf, groupProjects, HIRED_AS_ADVISOR_TIP, hireCountFor, hiredAs, isMenuKey, menuItemAfter,
   nameFromFolder, nextCounselName, nextProjectAfterArchive, placedWithin, projectSaid, projectToShow, roleGroupName, roleName, ROUTED_AS_ADVISOR_TIP,
-  routedAs, SLOT_ROLES, slotRoleOf, specOf, TAKING_ROLES,
+  routedAs, SLOT_ROLES, slotRoleOf, specOf, TAKING_ROLES, TIERS,
 } from "./projectForms";
 
 describe("a member in a dialog", () => {
@@ -24,55 +24,44 @@ describe("a member in a dialog", () => {
     // The harness's own effort.
     expect(specOf({ ...draft, effort: "" }, "taking")).toMatchObject({ effort: null });
     // Only a member that takes tasks has a tier, whatever the form held.
-    for (const kind of ["chief", "lead", "counsel"] as const) {
+    for (const kind of ["chief", "counsel"] as const) {
       expect(specOf(draft, kind)).toMatchObject({ role: kind, tier: null });
     }
   });
 
-  it("is sent, as an image designer, on the harness picked with no model, effort, read or tier", () => {
-    const draft = { name: "d1", harness: "agy", model: "gemini-3", effort: "high", read: "abc.1", args: [], role: "designer" as const, tier: "light" as const };
-    expect(specOf(draft, "taking")).toEqual({ name: "d1", role: "designer", harness: "agy", model: null, effort: null, read: null, args: [], tier: null });
-    expect(specOf({ ...draft, harness: "codex" }, "taking")).toMatchObject({ harness: "codex", model: null, effort: null, read: null, tier: null });
-    // None picked yet: Codex.
-    expect(specOf({ ...draft, harness: "" }, "taking")).toMatchObject({ harness: "codex", model: null, effort: null, read: null, tier: null });
-    // None picked yet, on a host whose pick is Antigravity: Antigravity.
-    expect(specOf({ ...draft, harness: "" }, "taking", "agy")).toMatchObject({ harness: "agy", model: null, effort: null, read: null, tier: null });
-    // The fallback is the designer's only: no other member is moved onto it.
-    expect(specOf({ ...draft, role: "worker", harness: "" }, "taking", "agy")).toMatchObject({ harness: "" });
-  });
-});
-
-describe("the harnesses an image designer may run on", () => {
-  const h = (id: string, canGenerateImages: boolean) => ({ id, canGenerateImages });
-
-  it("are those the host says can generate images, in its order", () => {
-    expect(imageHarnesses([h("claude", false), h("agy", true), h("pi", false), h("codex", true)]).map((one) => one.id)).toEqual(["agy", "codex"]);
-    expect(imageHarnesses(null)).toEqual([]);
-  });
-
-  it("start a new designer on Codex when it can draw, else the first that can, else Codex", () => {
-    expect(designerHarness([h("agy", true), h("codex", true)])).toBe("codex");
-    expect(designerHarness([h("codex", false), h("agy", true)])).toBe("agy");
-    expect(designerHarness([h("claude", false)])).toBe("codex");
-    expect(designerHarness(undefined)).toBe("codex");
-  });
-
-  it("prefer one on this computer: Codex when it is, else the first that is, else as if none were", () => {
-    const at = (id: string, canGenerateImages: boolean, installed: boolean) => ({ id, canGenerateImages, installed });
-    // Codex on this computer.
-    expect(designerHarness([at("agy", true, true), at("codex", true, true)])).toBe("codex");
-    expect(designerHarness([at("agy", true, false), at("codex", true, true)])).toBe("codex");
-    // Codex not on this computer, Antigravity is: Antigravity, whatever the host's order.
-    expect(designerHarness([at("codex", true, false), at("agy", true, true)])).toBe("agy");
-    expect(designerHarness([at("agy", true, true), at("codex", true, false)])).toBe("agy");
-    // Neither on this computer: Codex, as when the host says nothing of either.
-    expect(designerHarness([at("agy", true, false), at("codex", true, false)])).toBe("codex");
-    expect(designerHarness([h("agy", true), h("codex", true)])).toBe("codex");
-    // Only Antigravity can draw: Antigravity, on this computer or not.
-    expect(designerHarness([at("codex", false, true), at("agy", true, true)])).toBe("agy");
-    expect(designerHarness([at("codex", false, true), at("agy", true, false)])).toBe("agy");
-    // One on this computer that cannot draw does not count.
-    expect(designerHarness([at("claude", false, true), at("agy", true, false), at("codex", true, false)])).toBe("codex");
+  it("treats image designer identically to every other taking role across all harnesses, models, efforts, reads, args, and tiers", () => {
+    for (const tier of TIERS) {
+      const draft = {
+        name: " d1 ",
+        harness: "claude",
+        model: "claude-opus-5-5",
+        effort: "high",
+        read: "abc.1",
+        args: ["--flag"],
+        role: "designer" as const,
+        tier,
+      };
+      expect(specOf(draft, "taking")).toEqual({
+        name: "d1",
+        role: "designer",
+        harness: "claude",
+        model: "claude-opus-5-5",
+        effort: "high",
+        read: "abc.1",
+        args: ["--flag"],
+        tier,
+      });
+    }
+    expect(specOf({ name: "d1", harness: "pi", model: "", effort: "high", read: "r.1", args: [], role: "designer", tier: "standard" }, "taking")).toEqual({
+      name: "d1",
+      role: "designer",
+      harness: "pi",
+      model: null,
+      effort: null,
+      read: "r.1",
+      args: [],
+      tier: "standard",
+    });
   });
 });
 
@@ -90,7 +79,7 @@ const slugs = (projects: readonly ProjectView[]) => projects.map((one) => one.sl
 describe("the project shown", () => {
   it("is the one just started, before the list of projects has heard of it", () => {
     // Started, and not in the list yet: kept. (It went back to the first, and a brief typed
-    // next went to the other project's lead.)
+    // next went to the other project's Chief.)
     expect(projectToShow([listed("solo")], "solo2", "solo2")).toBeNull();
     expect(projectToShow([listed("solo"), listed("solo2")], "solo2", "solo2")).toBeNull();
     // One that is gone from the list: the first.
@@ -192,12 +181,14 @@ describe("the project's menu", () => {
 });
 
 describe("a hire into a slot, shared by New project and Project settings", () => {
-  it("makes 1× to 5×, never more than the slot has room for, and one in a slot of one", () => {
-    expect(hireCountFor("lead", undefined, 0)).toEqual({ count: 1, most: 5 });
-    expect(hireCountFor("worker", 4, 0)).toEqual({ count: 4, most: 5 });
-    expect(hireCountFor("worker", 4, 3)).toEqual({ count: 2, most: 2 });
-    expect(hireCountFor("worker", 9, 5)).toEqual({ count: 1, most: 1 });
-    expect(hireCountFor("designer", 3, 0)).toEqual({ count: 1, most: 1 });
+  it("makes 1× to 5×, never more than the slot has room for, uniformly across all six taking roles including designer", () => {
+    for (const { role } of TAKING_ROLES) {
+      expect(hireCountFor(role, undefined, 0)).toEqual({ count: 1, most: 5 });
+      expect(hireCountFor(role, 4, 0)).toEqual({ count: 4, most: 5 });
+      expect(hireCountFor(role, 4, 3)).toEqual({ count: 2, most: 2 });
+      expect(hireCountFor(role, 9, 5)).toEqual({ count: 1, most: 1 });
+    }
+    expect(hireCountFor("chief", 3, 0)).toEqual({ count: 1, most: 1 });
   });
 
   it("offers a new Counsel a name not taken, up to the cap of three: counsel, counsel2, counsel3", () => {
@@ -213,9 +204,9 @@ describe("a hire into a slot, shared by New project and Project settings", () =>
 describe("Architect / Advisor, one role under either word", () => {
   const hired = (role: MemberView["role"], storedRole?: MemberView["role"]): Pick<MemberView, "role" | "storedRole"> => (storedRole ? { role, storedRole } : { role });
 
-  it("is offered once, named in full, with no Advisor to pick", () => {
+  it("is offered once, named in full, with no Advisor or Lead to pick", () => {
     expect(TAKING_ROLES.map((one) => one.role)).toEqual(["worker", "frontend", "architect", "reviewer", "tester", "designer"]);
-    expect(SLOT_ROLES.map((one) => one.role)).toEqual(["lead", "worker", "frontend", "architect", "reviewer", "tester", "designer"]);
+    expect(SLOT_ROLES).toEqual(TAKING_ROLES);
     expect(TAKING_ROLES.some((one) => /^advisors?$/i.test(one.name) || /^advisors?$/i.test(one.group))).toBe(false);
   });
 
@@ -224,7 +215,6 @@ describe("Architect / Advisor, one role under either word", () => {
     expect(roleGroupName("architect")).toBe("Architects / Advisors");
     // Every heading is written out: none is its role's name with a letter added.
     expect(SLOT_ROLES.map((one) => roleGroupName(one.role))).toEqual([
-      "Leads",
       "Workers",
       "Frontend designers",
       "Architects / Advisors",

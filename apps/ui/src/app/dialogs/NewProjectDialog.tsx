@@ -8,9 +8,7 @@ import { pickWaits, useModels } from "../models";
 import { Dialog } from "../parts";
 import {
   COUNSEL_CAP,
-  designerHarness,
   expandInstanceNames,
-  hasTier,
   hireCountFor,
   type MemberDraft,
   NAME_MOST,
@@ -43,7 +41,7 @@ interface KeyedSlot {
 
 /**
  * New project dialog: folder, name, Leadership (mandatory Chief + up to `COUNSEL_CAP` Counsels), and Team slots
- * (`1×–5×` tier-less Leads first, then task-taking roles).
+ * (`1×–5×` per role and tier across all six task-taking roles).
  *
  * A folder another project works in is not refused: the new project is a board of its own there,
  * and the form says whose folder it shares.
@@ -106,15 +104,11 @@ export function NewProjectDialog({
     usedNamesSoFar.push(...names);
     return { ...entry, count, names };
   });
-  // The form's own words for each group, numbered among its kind ("lead 1", "worker 1"), not
-  // across kinds; the members' names are generated apart from these.
+  // The form's own words for each group ("worker 1", "worker 2", …); the members' names are generated apart from these.
   const aboutOf = new Map<number, string>();
-  const numbered: Record<string, number> = {};
-  for (const { id, draft } of expandedSlots) {
-    const kind = draft.role === "lead" ? "lead" : "worker";
-    numbered[kind] = (numbered[kind] ?? 0) + 1;
-    aboutOf.set(id, `${kind} ${numbered[kind]}`);
-  }
+  expandedSlots.forEach(({ id }, at) => {
+    aboutOf.set(id, `worker ${at + 1}`);
+  });
 
   const waits =
     [
@@ -123,9 +117,7 @@ export function NewProjectDialog({
         about: counsels.length > 1 ? `Counsel ${at + 1}` : "Counsel",
         draft,
       })),
-      ...expandedSlots
-        .filter(({ draft }) => draft.role !== "designer")
-        .map(({ id, draft }) => ({ about: aboutOf.get(id) ?? "worker", draft })),
+      ...expandedSlots.map(({ id, draft }) => ({ about: aboutOf.get(id) ?? "worker", draft })),
     ]
       .map(({ about, draft }) => {
         const why = pickWaits(draft, models.reads[draft.harness], null);
@@ -133,22 +125,17 @@ export function NewProjectDialog({
       })
       .find((why) => why !== null) ?? null;
 
-  const designerId = designerHarness(harnesses ?? undefined);
   const newCards: SlotCard[] = expandedSlots.flatMap(({ draft, names }) =>
-    hasTier(draft.role) && draft.tier === ""
+    draft.tier === ""
       ? []
       : names.map((instanceName) => ({
           name: instanceName,
           role: draft.role,
-          tier: hasTier(draft.role) ? (draft.tier as Tier) : null,
-          runsOn: [
-            harnessName(draft.role === "designer" ? draft.harness || designerId : draft.harness, harnesses ?? undefined),
-            draft.role === "designer" ? null : draft.model,
-            draft.role === "designer" ? null : draft.effort,
-          ]
+          tier: draft.tier as Tier,
+          runsOn: [harnessName(draft.harness, harnesses ?? undefined), draft.model, draft.effort]
             .filter(Boolean)
             .join(" · "),
-          state: draft.role === "lead" ? "starts on demand" : "ready for tasks",
+          state: "ready for tasks",
         })),
   );
 
@@ -169,11 +156,10 @@ export function NewProjectDialog({
     const entry = expandedSlots.find((one) => one.id === openEditor);
     if (entry) {
       const { id, draft, count, names } = entry;
-      const tierless = !hasTier(draft.role);
-      const slotTier = !tierless && draft.tier !== "" ? (draft.tier as Tier) : null;
+      const slotTier = draft.tier !== "" ? (draft.tier as Tier) : null;
       const slot = slotWords(draft.role, slotTier);
       const otherInSlot = expandedSlots
-        .filter((w) => w.id !== id && w.draft.role === draft.role && (tierless || w.draft.tier === draft.tier))
+        .filter((w) => w.id !== id && w.draft.role === draft.role && w.draft.tier === draft.tier)
         .reduce((sum, w) => sum + w.count, 0);
       const { most } = hireCountFor(draft.role, count, otherInSlot);
       const aboutLabel = aboutOf.get(id) ?? "worker";
@@ -219,7 +205,6 @@ export function NewProjectDialog({
               models={models}
               onChange={(now) => setSlotById(id, (one) => ({ ...one, draft: now }))}
               about={aboutLabel}
-              designer={draft.role === "designer"}
             />
             {names.length > 1 ? (
               <p className="dialog-note slot-names-preview">Creates: {names.map((n) => `@${n}`).join(", ")}</p>
@@ -255,10 +240,9 @@ export function NewProjectDialog({
       members: [
         specOf(chief, "chief"),
         ...counsels.map(({ draft }) => specOf(draft, "counsel")),
-        ...expandedSlots.flatMap(({ draft, names }) => {
-          const kind = draft.role === "lead" ? "lead" : "taking";
-          return names.map((name) => ({ ...specOf(draft, kind, designerId), name }));
-        }),
+        ...expandedSlots.flatMap(({ draft, names }) =>
+          names.map((memberName) => ({ ...specOf(draft, "taking"), name: memberName })),
+        ),
       ],
     });
     setBusy(false);
@@ -417,18 +401,17 @@ export function NewProjectDialog({
         <fieldset className="project-section">
           <legend>Team slots</legend>
           <p className="dialog-help">
-            Each multi-instance slot holds up to {SLOT_INSTANCES_MOST} instances (1 for image designer). Leads start on demand and share one feature queue. Each assigned task opens its own terminal.
+            Each slot holds up to {SLOT_INSTANCES_MOST} instances per tier. Each assigned task opens its own terminal.
           </p>
           <SlotGrid
             cards={newCards}
             forms={newForms}
             onHire={(role, tier) => {
               const limit = slotCap(role);
-              const tierless = !hasTier(role);
               const countIn = (list: KeyedSlot[]) =>
                 list
-                  .filter((one) => one.draft.role === role && (tierless || one.draft.tier === (tier ?? "")))
-                  .reduce((sum, one) => sum + (limit <= 1 ? 1 : one.count), 0);
+                  .filter((one) => one.draft.role === role && one.draft.tier === tier)
+                  .reduce((sum, one) => sum + one.count, 0);
               if (countIn(slots) >= limit) {
                 return;
               }
@@ -443,7 +426,7 @@ export function NewProjectDialog({
                         draft: {
                           ...emptyDraft(nextName(NAME_PREFIX[role], usedNamesSoFar)),
                           role,
-                          tier: tier ?? "",
+                          tier,
                         },
                         count: 1,
                       },

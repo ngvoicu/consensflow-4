@@ -94,11 +94,6 @@ pub fn written_with(stored: &str, brief: &str) -> bool {
         || brief.contains(TOLD_SINCE) && stored.strip_prefix(brief).is_some_and(|told| told.starts_with("\n- "))
 }
 
-/// Added to a handed-over feature when a previous lead left an unanswered question on it.
-pub fn open_question_before(question: &str, asker: &str, asked: &str) -> String {
-    format!("\n\nOpen question {question} asked earlier by @{asker} (still awaiting an answer):\n{}", asked.trim())
-}
-
 pub fn result_body(task: &str, result: &str) -> String {
     result_body_with_outcome(task, result, TaskOutcome::Success)
 }
@@ -108,52 +103,6 @@ pub fn result_body_with_outcome(task: &str, result: &str, outcome: TaskOutcome) 
         TaskOutcome::Success => format!("{task} is done: {result}"),
         TaskOutcome::Partial | TaskOutcome::Blocked => format!("{task} is done ({}): {result}", outcome.word()),
     }
-}
-
-/// A lead's finished feature result sent to the Chief (the single result; the lead is free for its next feature).
-pub fn feature_result_body(task: &str, lead: &str, result: &str) -> String {
-    feature_result_body_with_outcome(task, lead, result, TaskOutcome::Success)
-}
-
-/// [`feature_result_body`], noting a non-success execution outcome when reported (`TO-02`).
-pub fn feature_result_body_with_outcome(task: &str, lead: &str, result: &str, outcome: TaskOutcome) -> String {
-    let head = match outcome {
-        TaskOutcome::Success => format!("{task} is finished by its lead, {lead}: {result}"),
-        TaskOutcome::Partial | TaskOutcome::Blocked => {
-            format!("{task} is finished ({}) by its lead, {lead}: {result}", outcome.word())
-        }
-    };
-    format!(
-        "{head}\n\nThis is the feature's one result; \
-         {lead} is free for its next feature. If you find a defect and send it back, {lead} fixes it \
-         alongside its current work."
-    )
-}
-
-/// Notice sent to a lead when its finished feature is reopened with a defect.
-pub fn feature_rework_body(task: &str, by: &str, defect: &str, in_hand: Option<&str>) -> String {
-    let mut text = format!(
-        "{task}, which you finished, was sent back by {by}: {defect}\n\nAddress and verify the fixes \
-         (directly or by delegating to a team member on this board), then finish {task} again with what \
-         changed and what you verified. If you need to ask about it, name {task} in your question."
-    );
-    if let Some(in_hand) = in_hand {
-        text.push_str(&format!(" {in_hand} remains open alongside it; continue it and finish it by name too."));
-    }
-    text
-}
-
-/// One-time reminder sent to a lead whose turn ended with open feature(s) and no delegated tasks running.
-pub fn finished_yet_body(features: &[String]) -> String {
-    let (named, them) = match features {
-        [one] => (one.clone(), "it"),
-        _ => (and_list(features), "each"),
-    };
-    format!(
-        "Your turn ended with {named} open and no delegated tasks running. Is {them} finished? If so, \
-         finish {them} by its task id with what was asked, what changed, what you checked and how, and \
-         any known gap. Only finishing sends the result to the Chief; otherwise continue working on {them}."
-    )
 }
 
 const CANCELLED_BUT: &str = " was cancelled, but ";
@@ -212,115 +161,42 @@ pub fn is_outcome_still_needed_body(body: &str) -> bool {
     is_task_label_list(label, list)
 }
 
-/// The one note of a feature's cancel (`ARCH-21`): that `label` was cancelled, and with it the
-/// feature's tasks still unfinished (`cascaded`); `before` when `label` was cancelled already and
-/// only those are cancelled now.
-pub fn cancelled_body(label: &str, why: Option<&str>, cascaded: &[String], before: bool) -> String {
+pub fn cancelled_body(label: &str, why: Option<&str>) -> String {
     let why = why.map(|why| format!(" ({why})")).unwrap_or_default();
-    let (tasks, are) = match cascaded {
-        [one] => (format!("task {one}"), "is"),
-        _ => (format!("tasks {}", and_list(cascaded)), "are"),
-    };
-    match (cascaded.is_empty(), before) {
-        (true, _) => format!("{label} was cancelled{why}."),
-        (false, false) => format!("{label} was cancelled{why}, and with it its unfinished {tasks}."),
-        (false, true) => format!("{label} was cancelled before; its unfinished {tasks} {are} cancelled now{why}."),
-    }
+    format!("{label} was cancelled{why}.")
 }
-
-/// Sent once to the Chief when a lead stays silent after its `finished_yet_body` reminder (`ARCH-21`).
-pub fn lead_silent_escalation_body(lead: &str, features: &[String]) -> String {
-    let named = and_list(features);
-    format!(
-        "Lead {lead} ended its turn again with {named} open and no delegated tasks running after one reminder \
-         to finish. Write to @{lead} on the board with what to do."
-    )
-}
-
-/// The opening of a Lead's attention alert for its own usage or credit block.
-const LEAD_HOLD: &str = "Lead on hold: ";
-
 /// Durable attention alert when a standing seat cannot go on by itself (`ARCH-21`): its harness
 /// waits to be signed in, or its provider refused it. A usage or credit refusal blocks it until
 /// an attempt the person allows succeeds (`QM-02`, `QM-13`): no message retries it.
-///
-/// Worded per `reader`: only the person receives provider names, quota/credit headings, reset
-/// times, cooldown durations, or raw harness quotes (`m-4431`, `QM-15`).
-pub fn coordinator_attention_body(
-    role: MemberRole,
-    name: &str,
-    cause: &crate::board::Cause<'_>,
-    reader: Reader<'_>,
-) -> String {
+pub fn coordinator_attention_body(role: MemberRole, name: &str, cause: &crate::board::Cause<'_>) -> String {
     use crate::board::Cause;
     let who = role_subject(role, name);
     let blocks = matches!(cause, Cause::ProviderRefusal { kind, .. } if kind.blocks());
-    let prefix = if role == MemberRole::Lead && blocks { LEAD_HOLD } else { "Coordinator needs attention: " };
-    if reader.reads_diagnostics() {
-        let (detail, said) = cause_diagnostic(cause);
-        let head = format!("{prefix}{who} cannot continue ({detail}).");
-        let switch = format!("cf4 team switch {name} --harness <harness> --model <model>");
-        let tail = if blocks {
-            format!(
-                "It stays blocked, and nothing retries it by itself, until an attempt you allow succeeds: Try again \
+    let (detail, said) = cause_diagnostic(cause);
+    let head = format!("Coordinator needs attention: {who} cannot continue ({detail}).");
+    let switch = format!("cf4 team switch {name} --harness <harness> --model <model>");
+    let tail = if blocks {
+        format!(
+            "It stays blocked, and nothing retries it by itself, until an attempt you allow succeeds: Try again \
                  or schedule a retry on the Board (cf4 team retry {name} or cf4 team retry-schedule {name}, with the \
                  key cf4 board shows), or switch its harness/model with: {switch}."
-            )
-        } else {
-            format!("Inspect its terminal with: cf4 screen {name}, or switch its harness/model with: {switch}.")
-        };
-        return attention_body(&head, said.as_deref(), &tail);
-    }
-    match cause {
-        // Fixed board reason: only the user can sign in (`T-1393 §4.2`).
-        Cause::SignIn => format!(
-            "Coordinator needs attention: {who} cannot continue (harness is waiting to be signed in). Ask the user to \
-             inspect @{name}'s terminal or switch its harness or model."
-        ),
-        Cause::ProviderRefusal { kind, .. } if kind.blocks() => format!(
-            "{prefix}@{name} is blocked and cannot continue. A message does not retry it: only the user can try it \
-             again or switch its harness or model, and its work stays with it until then. Keep assigning work by \
-             role and tier as usual."
-        ),
-        // A temporary rate limit: a new message tries it again once (`T-1393 §4.2`).
-        Cause::ProviderRefusal { kind: crate::board::RefusalCause::Rate, .. } => format!(
-            "Coordinator needs attention: @{name} cannot continue now. It may be available again at any time: a new \
-             message to @{name} tries it again once. Otherwise tell the user what you need. Keep assigning work by \
-             role and tier as usual."
-        ),
-        // Any other cause (e.g. model unavailable): no cause, no quote, no retry sentence (`T-1393 §4.2`).
-        _ => format!(
-            "Coordinator needs attention: @{name} cannot continue now. Ask the user to inspect its terminal or switch \
-             its harness or model."
-        ),
-    }
+        )
+    } else {
+        format!("Inspect its terminal with: cf4 screen {name}, or switch its harness/model with: {switch}.")
+    };
+    attention_body(&head, said.as_deref(), &tail)
 }
 
-/// Durable attention alert when a standing seat's harness error stood that is no provider's
-/// refusal (`ARCH-21`), most often one that failed its turn: diagnostic readers receive what its
-/// harness said; non-diagnostic readers receive state and next steps with no harness quote
-/// (`m-4431`).
-pub fn coordinator_turn_failed_body(
-    role: MemberRole,
-    name: &str,
-    cause: &crate::board::Cause<'_>,
-    reader: Reader<'_>,
-) -> String {
+/// Diagnostic for the person when a standing seat's turn failed.
+pub fn coordinator_turn_failed_body(role: MemberRole, name: &str, cause: &crate::board::Cause<'_>) -> String {
     let who = role_subject(role, name);
     let head = format!("Coordinator needs attention: {who} hit a harness error, and its work may be stalled.");
-    if reader.reads_diagnostics() {
-        let (_, said) = cause_diagnostic(cause);
-        let tail = format!(
-            "Open its terminal (cf4 screen {name}) and tell it to continue or retry. If the error persists, \
-             switch its harness/model with: cf4 team switch {name} --harness <harness> --model <model>."
-        );
-        return attention_body(&head, said.as_deref(), &tail);
-    }
+    let (_, said) = cause_diagnostic(cause);
     let tail = format!(
-        "Write to @{name} on the board to have it continue or retry, or ask the user to inspect its \
-         terminal. If the error persists, ask the user to switch its harness or model."
+        "Open its terminal (cf4 screen {name}) and tell it to continue or retry. If the error persists, \
+             switch its harness/model with: cf4 team switch {name} --harness <harness> --model <model>."
     );
-    format!("{head} {tail}")
+    attention_body(&head, said.as_deref(), &tail)
 }
 
 /// The line added to a coordinator's attention alert once the same terminal, on the same harness
@@ -557,13 +433,11 @@ pub enum Unread {
 
 /// Who reads a trouble or unread notice: the user, or the coordinator that owns the work.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Reader<'a> {
+pub enum Reader {
     /// The user: told the exact `cf4` commands (person-only text).
     Person,
     /// The Chief: escalates to the user.
     Chief,
-    /// A lead: escalates to the Chief (named when there is one), never to the user directly.
-    Lead { chief: Option<&'a str> },
 }
 
 /// Why the person's Start must wait, even when it is a different terminal of this member.
@@ -574,15 +448,14 @@ pub enum StartHold {
 }
 
 impl StartHold {
-    pub(crate) fn advice(self, member: &str, reader: Reader<'_>) -> String {
+    pub(crate) fn advice(self, member: &str, reader: Reader) -> String {
         match self {
             Self::Ending => {
                 let next = if reader.is_person() {
                     format!("Please wait for confirmation before starting {member}.")
                 } else {
                     format!(
-                        "Only the user can start {member} once the board confirms the stop. Please {}.",
-                        reader.escalate(None)
+                        "Only the user can start {member} once the board confirms the stop. Please tell the user what you need."
                     )
                 };
                 format!("A terminal is still being stopped. {next}")
@@ -594,8 +467,7 @@ impl StartHold {
                 } else {
                     format!(
                         "Only the user can stop {member} again. They should start it only after the board has \
-                        confirmed that all its terminals have stopped. Please {}.",
-                        reader.escalate(None)
+                        confirmed that all its terminals have stopped. Please tell the user what you need."
                     )
                 };
                 format!("The board could not confirm that a terminal stopped. Stop affects all of {member}'s terminals. {next}")
@@ -604,7 +476,7 @@ impl StartHold {
     }
 }
 
-impl Reader<'_> {
+impl Reader {
     pub fn is_person(self) -> bool {
         self == Reader::Person
     }
@@ -614,30 +486,7 @@ impl Reader<'_> {
     pub fn reads_diagnostics(self) -> bool {
         self.is_person()
     }
-
-    /// Channel-neutral way for an agent reader to get what only the user can do.
-    fn escalate(self, task: Option<&str>) -> String {
-        match self {
-            Reader::Person | Reader::Chief => "tell the user what you need".to_owned(),
-            Reader::Lead { chief } => {
-                let chief = chief.map_or_else(|| "the Chief".to_owned(), |name| format!("@{name}"));
-                match task {
-                    Some(task) => format!("report it to {chief}, or reassign or cancel {task}"),
-                    None => format!("report it to {chief}"),
-                }
-            }
-        }
-    }
 }
-
-fn capitalize(s: &str) -> String {
-    let mut chars = s.chars();
-    match chars.next() {
-        None => String::new(),
-        Some(first) => first.to_uppercase().collect::<String>() + chars.as_str(),
-    }
-}
-
 /// Shared coordinator routing reminder `[R]` (`T-1393 §4.2`, `TEAM-5`): new work goes to another
 /// available member, and work bound to this one waits for it.
 fn routing_reminder(worker: &str) -> String {
@@ -682,7 +531,7 @@ pub fn task_held_body(
     worker: &str,
     not_moved_to: Option<&str>,
     cause: &crate::board::Cause<'_>,
-    reader: Reader<'_>,
+    reader: Reader,
 ) -> String {
     let not_moved = not_moved_to.map(|to| format!(" Its move to @{to} was not made.")).unwrap_or_default();
     if reader.reads_diagnostics() {
@@ -699,17 +548,9 @@ pub fn task_held_body(
             None => format!("{head} {tail}"),
         };
     }
-    let ask = match reader {
-        Reader::Lead { chief } => {
-            let chief = chief.map_or_else(|| "the Chief".to_owned(), |name| format!("@{name}"));
-            format!("report it to {chief}")
-        }
-        Reader::Person | Reader::Chief => "tell the user".to_owned(),
-    };
     format!(
         "{task} is on hold with @{worker}: @{worker} cannot run now and is blocked until the user allows an attempt \
-         that succeeds.{not_moved} A note does not retry it. Reassign {task} by role and tier, keeping its progress, \
-         notes and questions, cancel it, or {ask} if it is needed sooner. {}",
+         that succeeds.{not_moved} A note does not retry it. You can cancel {task}, or tell the user if it is needed sooner. {}",
         routing_reminder(worker)
     )
 }
@@ -721,7 +562,7 @@ pub fn reassignment_blocked_body(
     holder: &str,
     target: &str,
     cause: &crate::board::Cause<'_>,
-    reader: Reader<'_>,
+    reader: Reader,
 ) -> String {
     if reader.reads_diagnostics() {
         let (detail, said) = cause_diagnostic(cause);
@@ -745,7 +586,7 @@ pub fn reassignment_blocked_body(
              in the project folder at once."
         );
     }
-    let escalate = capitalize(&reader.escalate(Some(task)));
+    let escalate = "Tell the user what you need";
     let r = routing_reminder(holder);
     format!(
         "{task} was not reassigned to @{target}: @{holder}'s terminal did not confirm its stop. Nothing can run \
@@ -759,12 +600,12 @@ pub struct TroubleWith<'a> {
     pub worker: &'a str,
     pub role: MemberRole,
     pub unread: Unread,
-    pub reader: Reader<'a>,
+    pub reader: Reader,
     pub reported_before: bool,
 }
 
 /// How the reader writes to `member` again: the `cf4` command for the user, plain words for an agent.
-fn write_to(member: &str, role: MemberRole, task: Option<&str>, reader: Reader<'_>, text: &str) -> String {
+fn write_to(member: &str, role: MemberRole, task: Option<&str>, reader: Reader, text: &str) -> String {
     match (reader.is_person(), role.takes_tasks(), task) {
         (true, true, Some(task)) => format!("cf4 say {member} --task {task} \"<{text}>\""),
         (true, _, _) => format!("cf4 say {member} \"<{text}>\""),
@@ -781,7 +622,7 @@ fn look_at(worker: &str, role: MemberRole, task: &str, with: &TroubleWith<'_>) -
             format!("Look at its terminal: cf4 screen {worker}.")
         }
     } else {
-        format!("Only the user can inspect its terminal: {}.", with.reader.escalate(Some(task)))
+        "Only the user can inspect its terminal: tell the user what you need.".to_owned()
     }
 }
 
@@ -910,9 +751,8 @@ pub(crate) fn trouble_body_with_hold(
                 ),
                 // Model unavailable (not moved) or any other unheld refusal: no cause, no quote, no retry sentence.
                 _ => format!(
-                    "{task} cannot run on @{worker} now. Only the user can make @{worker} run again: {}. \
-                     You can cancel {task}.",
-                    reader.escalate(None)
+                    "{task} cannot run on @{worker} now. Only the user can make @{worker} run again: tell the user what you need. \
+                     You can cancel {task}."
                 ),
             }
         }
@@ -936,7 +776,7 @@ fn what_would_help(
     task: Option<&str>,
     terminal: &str,
     gave_up: crate::delivery::GaveUp,
-    reader: Reader<'_>,
+    reader: Reader,
     hold: Option<StartHold>,
 ) -> String {
     use crate::delivery::GaveUp;
@@ -944,7 +784,7 @@ fn what_would_help(
         return hold.advice(member, reader);
     }
     let say_cmd = write_to(member, role, task, reader, "text");
-    let escalate = reader.escalate(task);
+    let escalate = "tell the user what you need";
     match (gave_up, reader.is_person()) {
         (GaveUp::NotRead, true) => {
             format!("Send another message to retry: {say_cmd}. Terminal: cf4 screen {terminal}.")
@@ -980,7 +820,7 @@ pub fn unread_body(
     role: MemberRole,
     why: &str,
     gave_up: crate::delivery::GaveUp,
-    reader: Reader<'_>,
+    reader: Reader,
 ) -> String {
     unread_body_with_hold(member, role, why, gave_up, reader, None)
 }
@@ -990,7 +830,7 @@ pub(crate) fn unread_body_with_hold(
     role: MemberRole,
     why: &str,
     gave_up: crate::delivery::GaveUp,
-    reader: Reader<'_>,
+    reader: Reader,
     hold: Option<StartHold>,
 ) -> String {
     let who = role_subject(role, member);

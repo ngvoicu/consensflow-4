@@ -427,8 +427,8 @@ mod tests {
         }
         // Written again over one that was open to others: its owner's alone.
         std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o644)).unwrap();
-        write_file(&file, "You are a lead.").unwrap();
+        write_file(&file, "You are a worker.").unwrap();
         assert_eq!(mode(&file), 0o600);
-        assert_eq!(std::fs::read_to_string(&file).unwrap(), "You are a lead.");
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "You are a worker.");
     }
 }

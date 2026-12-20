@@ -39,7 +39,7 @@ sourceRemoved?: boolean,
  */
 sourceCancelled?: boolean, kind: MemoryKind, topic: MemoryTopic, summary?: string, limitation: MemoryLimitation, basis: MemoryBasis, 
 /**
- * Execution outcome recorded at finish/check time, strictly separate from `verdict`.
+ * Execution outcome recorded at the time of the report, strictly separate from `verdict`.
  */
 taskOutcome?: TaskOutcome, attempt?: MemoryAttempt, verdict?: MemoryVerdict, 
 /**

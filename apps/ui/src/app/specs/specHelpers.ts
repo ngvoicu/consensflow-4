@@ -202,10 +202,6 @@ export function taskStateLabel(state: TaskState): string {
       return "Done";
     case "finished":
       return "Finished";
-    case "checked":
-      return "Checked";
-    case "reopened":
-      return "Reopened";
     case "cancelled":
       return "Cancelled";
   }

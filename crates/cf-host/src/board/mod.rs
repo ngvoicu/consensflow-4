@@ -2,7 +2,7 @@
 //! harness's adapter.
 //!
 //! A terminal is started when there is something to read in it and no pane is running there, in
-//! the project's own folder: the Chief's and a lead's own one always; for a member that takes
+//! the project's own folder: the Chief's and a Counsel's own one always; for a member that takes
 //! tasks, one for each task it holds, on that task's own conversation, started when the task is
 //! given and ended when it is accepted. A pane is told it has something to read only when
 //! `cf_engine::may_point` allows it; the receipt is the agent's own `cf4 inbox` call.
@@ -298,7 +298,7 @@ struct LivePane {
     /// do what it was started for.
     has_read: bool,
     /// Turns that ended well (idle or done) once it had read: a fresh conversation of a
-    /// Chief's, a lead's or a Counsel's that has had two is well, and its note says so no more.
+    /// Chief's or a Counsel's that has had two is well, and its note says so no more.
     healthy_turns: u32,
     /// Whether the person has typed real input into this pane (distinguishing active user
     /// conversation from harness startup blips when deciding whether to send a brief-change notice).
@@ -418,7 +418,7 @@ struct LivePane {
     /// flag, never a deadline: no timer starts a terminal again (`QM-11`). Forgotten when its
     /// harness reports anything but an error, and when an error stands anew.
     quota_recover_now: bool,
-    /// Try again found nothing for it to read and no task under way (a Chief's or a lead's own
+    /// Try again found nothing for it to read and no task under way (a Chief's or a Counsel's own
     /// terminal, most of all): it is started again on its conversation by the first pass that
     /// finds something unread there, from whoever it comes, once. Not looked at for a deadline:
     /// what arrives wakes the pass itself. Forgotten as `quota_recover_now` is.
@@ -664,7 +664,7 @@ enum NamedIn {
     Record,
 }
 
-/// A Chief's or a lead's conversation that its terminal left for another of the same harness
+/// A Chief's or a Counsel's conversation that its terminal left for another of the same harness
 /// (one begun anew in it, `/clear` or `/new`: heard from the agent or its hook, or read in the
 /// harness's record), kept for its history, as one a Switch ends is: by its name, on what the
 /// terminal was started on, from when it was written down to `now`. Nothing for a task's
@@ -845,7 +845,7 @@ fn end_program(program: &cf_process::tree::Root) -> bool {
 /// takes from a member (`ARCH-02`, `A11-08`).
 const GRANT_PREFIX: &str = "rg-";
 const NEW_CONVERSATION: &str = "Started a fresh session — previous session couldn't be resumed";
-/// How many turns a fresh conversation of a Chief's, a lead's or a Counsel's ends well, once it
+/// How many turns a fresh conversation of a Chief's or a Counsel's ends well, once it
 /// has read, before [`NEW_CONVERSATION`] is said of it no more (`A11-07`).
 const FRESH_PROVEN_AFTER_TURNS: u32 = 2;
 
@@ -1049,7 +1049,7 @@ struct Shown {
     held: Option<String>,
 }
 
-/// One terminal of the board's: the Chief's or a lead's own (`task: None`), or one task's of a
+/// One terminal of the board's: the Chief's or a Counsel's own (`task: None`), or one task's of a
 /// member that takes tasks, which holds as many as it is given, each in a terminal of its own.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 struct PaneKey {
@@ -1058,7 +1058,7 @@ struct PaneKey {
 }
 
 impl PaneKey {
-    /// The Chief's or a lead's one terminal.
+    /// The Chief's or a Counsel's one terminal.
     fn own(member: i64) -> Self {
         Self { member, task: None }
     }
@@ -1194,7 +1194,7 @@ struct TerminalSlot {
     /// Log and export readers share this turn's name. Only an outstanding
     /// unnamed launch's first capture can pass to its next turn.
     naming_log: std::sync::Weak<conversations::LogName>,
-    /// A Chief or a lead was changed within its harness while this terminal runs: it is
+    /// A Chief or a Counsel was changed within its harness while this terminal runs: it is
     /// started again on its own conversation, on what the member runs on now, as soon as it
     /// is at rest (`Telling::at_rest`): between turns, nothing being told to it, the person
     /// away from it. A start of any other kind takes the change with it.
@@ -1403,12 +1403,7 @@ impl BoardLoginNotifier {
                         };
                         if task.project_id != project.id
                             || task.assignee != Some(member_id)
-                            || matches!(
-                                task.state,
-                                cf_proto::TaskState::Cancelled
-                                    | cf_proto::TaskState::Finished
-                                    | cf_proto::TaskState::Checked
-                            )
+                            || matches!(task.state, cf_proto::TaskState::Cancelled | cf_proto::TaskState::Finished)
                         {
                             continue;
                         }
@@ -2796,7 +2791,7 @@ impl BoardRuntime {
         let _ = self.changed.send((project.slug.clone(), number, listed));
     }
 
-    /// A Chief or a lead about to take its own conversation up, whose harness's record says the
+    /// A Chief or a Counsel about to take its own conversation up, whose harness's record says the
     /// conversation last ran on another model than its last terminal was started on: the person
     /// picked that one in its terminal (the harness's own /model). It is kept: written as the
     /// member's model and effort, said on its line, and passed to the launch. Not where the
@@ -2904,7 +2899,7 @@ impl BoardRuntime {
             .filter(|member| !hidden_from(viewer, member))
             .map(|member| {
                 let mut line = member.role.effective().word().to_owned();
-                if member.role.effective().has_tier() {
+                if member.role.effective().takes_tasks() {
                     let tier = member.tier.unwrap_or_default().word();
                     let legacy = if member.role == MemberRole::Advisor { ", added as advisor" } else { "" };
                     line.push_str(&format!(" ({tier}{legacy})"));
@@ -3299,20 +3294,6 @@ impl BoardRuntime {
         })
     }
 
-    /// Refuses a `Designer` given a model/effort or an unsupported harness, before any
-    /// model-list validation: a Designer draws with its harness's own image generation.
-    fn validate_member_runs(
-        role: MemberRole,
-        harness: &str,
-        model: Option<&str>,
-        effort: Option<&str>,
-    ) -> Result<(), BoardError> {
-        if role == MemberRole::Designer {
-            cf_engine::board::image_designer_runs(harness, model, effort)?;
-        }
-        Ok(())
-    }
-
     /// A member's model and effort, checked as its harness lists them: against the read the
     /// pick was made from while it is kept, else against a new read; what its launch passes,
     /// its effort, and the model's listed name. None of them is the harness's own. A harness
@@ -3402,20 +3383,18 @@ impl BoardRuntime {
         match call {
             BoardCall::ProjectStart { members, .. } => {
                 for m in members {
-                    if m.role == MemberRole::Designer {
-                        continue;
-                    }
                     if needs_read(&m.harness, m.model.as_deref(), m.read.as_deref()) {
                         needed.push(m.harness.clone());
                     }
                 }
             }
-            BoardCall::MemberAdd { role, harness, model, read, .. }
-                if *role != MemberRole::Designer && needs_read(harness, model.as_deref(), read.as_deref()) =>
+            BoardCall::MemberAdd { harness, model, read, .. }
+                if needs_read(harness, model.as_deref(), read.as_deref()) =>
             {
                 needed.push(harness.clone());
             }
-            BoardCall::MemberSwitch { name, harness, model, effort, read, .. }
+            BoardCall::MemberChange { name, harness, model, effort, read, .. }
+            | BoardCall::MemberSwitch { name, harness, model, effort, read, .. }
                 if needs_read(harness, model.as_deref(), read.as_deref()) =>
             {
                 // Not read onto what it runs on now (a new session): kept as it is ([`Self::checked`]).
@@ -3428,26 +3407,6 @@ impl BoardRuntime {
                 });
                 if !unchanged {
                     needed.push(harness.clone());
-                }
-            }
-            BoardCall::MemberChange { name, harness, model, effort, read, .. }
-                if needs_read(harness, model.as_deref(), read.as_deref()) =>
-            {
-                // A Designer is refused before any model-list validation, so it is never probed.
-                let was = self
-                    .project_for(caller, project)
-                    .ok()
-                    .and_then(|p| self.board.ledger().member_by_name(p.id, name).ok().flatten());
-                if was.as_ref().is_some_and(|was| was.role == MemberRole::Designer) {
-                    // Skip probing for a Designer.
-                } else {
-                    // Skip probing if the member already runs on this exact model & effort.
-                    let unchanged = was.is_some_and(|was| {
-                        self.runs_unchanged(&was, harness, model.as_deref(), effort.as_deref()).is_some()
-                    });
-                    if !unchanged {
-                        needed.push(harness.clone());
-                    }
                 }
             }
             _ => {}
@@ -3651,7 +3610,7 @@ impl BoardRuntime {
         self.slots().get(&key).and_then(|slot| slot.live.as_ref()).is_some_and(|live| live.telling.is_working())
     }
 
-    /// The terminal a member's call comes from: the Chief's or a lead's own; for a member that
+    /// The terminal a member's call comes from: the Chief's or a Counsel's own; for a member that
     /// takes tasks, the task's it names ([`cf_ledger::Member::scope`]), or with none its oldest
     /// task's.
     fn key_of_caller(&self, member: &Member) -> PaneKey {
@@ -3674,7 +3633,7 @@ impl BoardRuntime {
         })
     }
 
-    /// A member's terminals as the board has them now, oldest task first: the Chief's, a lead's,
+    /// A member's terminals as the board has them now, oldest task first: the Chief's
     /// or Counsel's own; one for each open task of a member that takes tasks. A member that takes
     /// tasks and holds none has one with no task, which is never started: what waits for it is
     /// read with its next task.

@@ -17,7 +17,7 @@ For an agent on the team
   cf4 inbox                           read what is new for you
   cf4 role                            read your live role brief and team capabilities
   cf4 task show [T-n]                 read the task you hold (or a named task) again
-  cf4 task finish [--outcome success|partial|blocked]
+  cf4 task finish [T-n] [--outcome success|partial|blocked]
                   [--memory <kind> --topic <t> [--summary \"<text>\"] [--basis reported|observed]
                    [--limitation unknown|partial|sample|environment|none_stated]
                    [--verdict pass|fail|inconclusive|not_run]
@@ -56,9 +56,8 @@ For an agent on the team
                                       or use --full for all. Blind tasks see only the neutral
                                       objective and criteria
   cf4 ask [T-n] [\"<question>\"|-|--file <path>]
-                                      ask whoever gave you your work (the Chief asks the
-                                      person); a lead names the feature it is about when one
-                                      was sent back to it
+                                      ask the Chief about your current task. The Chief asks
+                                      the user. An optional task ID must match your task
   cf4 answer <m-n> [\"<answer>\"|-|--file <path>]
                                       answer a question put to you
   cf4 say <name|person|T-n> [--task <T-n>] [\"<text>\"|-|--file <path>]
@@ -105,38 +104,29 @@ For an agent on the team
                                       desktop lease (when Computer Use is set to ConsensFlow; not Counsel
                                       or blind; never accepts --machine, CF4_MACHINE, or --socket)
 
-For a lead
-  cf4 task finish [T-n] [--outcome success|partial|blocked]
-                  [--memory <kind> --topic <t> [--summary \"<text>\"] [--basis ...]
-                   [--limitation ...] [--verdict ...] [--attempt ...] [--supersedes <M-n>]]
-                  [\"<result>\"|-|--file <path>]
-                                      finish it: its single result goes to the Chief,
-                                      freeing you for your next. Name it when one was sent back;
-                                      --outcome defaults to success (partial/blocked holds --needs dependents);
-                                      optional --memory atomically records a project-memory entry
-
 For Counsel
   cf4 message revise <m-n> [\"<text>\"|-|--file <path>]
                                       write your own draft to the Chief again, in place, while
                                       it waits for the person's approval: the same id, still
                                       waiting; nothing is delivered until the person approves
 
-For the Chief, a lead, and for you
+For the Chief and for you
   cf4 board [--watch] [--active | --waiting]
                                       the team, its live status, and tasks (--active shows open
                                       tasks; --waiting shows tasks waiting on work or review)
   cf4 task new \"<title>\" [--brief \"<text>\"|- | --file <path>]
-               [--role lead | --role designer | --tier <tier> [--role <role>] | --to <name>]
-               [--needs <T-12,T-19>] [--checks <T-1,T-2>] [--blind] [--after <T-n>] [--for <T-n>]
-                                      give it to the shared Lead queue (--role lead, Chief only,
-                                      no tier), to the image designer (--role designer, no tier),
-                                      or by tier (critical, complex, standard, light) and role
-                                      (worker, frontend, architect for the Architect / Advisor,
-                                      reviewer, tester; defaults to worker); only the user names
-                                      a member (--to). Each role and tier holds up to 5
-                                      independent members (1 designer): a task goes to the first
-                                      available one in a stable order, and waits in line, oldest
-                                      first, while none is available (stopped, blocked or busy).
+               [--role <role>] [--tier <tier>] [--to <name>]
+               [--needs <T-12,T-19>] [--checks <T-1,T-2>] [--blind] [--after <T-n>]
+                                      route by role (worker, frontend, architect for the Architect /
+                                      Advisor, reviewer, tester, designer) and tier (critical,
+                                      complex, standard, light). A tier alone means worker.
+                                      Omit the tier only when the role has one staffed tier.
+                                      Only the user names a member (--to). Without a route,
+                                      --to or --after, the task stays in the backlog.
+                                      Each role and tier holds up to 5 independent members.
+                                      A task goes to the first available one in a stable order.
+                                      If all are stopped, blocked or busy, tasks wait in line,
+                                      oldest first.
                                       --needs holds the task until prerequisites finish (IDs
                                       returned by the board, which are not consecutive; create
                                       prerequisite tasks in an earlier call); --checks links up to
@@ -146,23 +136,7 @@ For the Chief, a lead, and for you
                                       harness memory lie outside CF4's host boundary; cannot
                                       combine with --after or standing roles); --after continues a
                                       task's member and its archived session: it waits for that
-                                      member while it is not available, and never goes to another;
-                                      --for names the feature it is for, needed only by a lead
-                                      holding two or more
-  cf4 task assign <T-n> [--role <role>] [--tier <tier>]
-  cf4 task assign <T-n> <name>        give a task in the backlog to the first available member
-                                      of a role and tier (its own route when neither is named).
-                                      Only the user names a member. The task's owner (whoever
-                                      gave it if still a coordinator, otherwise the Chief) or the
-                                      user may also reassign it while it is still in line
-                                      (lined), or while it is under way (queued, working or
-                                      waiting) and its member's block holds it (held) or its stop
-                                      was not confirmed (blocked): it moves only once its run's
-                                      end is proven, and its member stays blocked. You may also
-                                      reassign an unread queued task once automatic delivery is
-                                      exhausted (stopped, in-progress, waiting, or protected-input
-                                      tasks are refused). A question asked or a rate limit alone
-                                      never makes a task assignable
+                                      member while it is not available, and never goes to another
   cf4 task edit <T-n> [--brief \"<text>\"|- | --file <path>] [--needs <T-12,T-19|none>] [--checks <T-1,T-2|none>]
                                       correct a task's brief, needs, or non-blocking checks, in one
                                       change, while it is in the backlog or in line: its owner or
@@ -176,12 +150,10 @@ For the Chief, a lead, and for you
                                       or overrides what the worker reported (partial/blocked holds
                                       --needs dependents)
   cf4 task rework <T-n> [\"<note>\"|-|--file <path>]
-                                      send a done task back, or a lead's finished feature
-                                      to its lead, beside what it holds now
+                                      send a done task back to its member for changes
   cf4 task cancel <T-n> [\"<reason>\"|-|--file <path>]
-                                      cancel an unfinished task or feature, revoking its
-                                      terminal grant and freeing any blocked slot. A feature's
-                                      unfinished tasks are cancelled with it. Any other task
+                                      cancel an unfinished task, revoking its terminal grant
+                                      and freeing any blocked slot. Any other task
                                       that needs it (--needs) stays blocked, and reassigning
                                       that task does not release it, until its needs are
                                       edited (cf4 task edit) or it is cancelled
@@ -220,18 +192,20 @@ For the Chief, a lead, and for you
                                       never over a file or through a link already there, so
                                       export again into a fresh folder
 
-For the Chief, and for you
-  cf4 task check <T-n> [--outcome success|partial|blocked]
-                 [--memory <kind> --topic <t> [--summary \"<text>\"] [--basis ...]
-                  [--limitation ...] [--verdict ...] [--attempt ...] [--supersedes <M-n>]]
-                 [\"<what>\"|-|--file <path>]
-                                      record what you verified yourself of a lead's finished
-                                      feature: it is shown checked. Optional --outcome confirms or
-                                      overrides the feature's outcome (success releases held --needs
-                                      dependents; partial/blocked holds them); optional --memory
-                                      atomically records a project-memory entry
-
 You only, from a terminal of your own
+  cf4 task assign <T-n> [--role <role>] [--tier <tier>]
+  cf4 task assign <T-n> <name>        give a task in the backlog to the first available member
+                                      of a role and tier (its own route when neither is named).
+                                      Only the user may assign tasks or move work, including
+                                      while the task is still in line
+                                      (lined), or while it is under way (queued, working or
+                                      waiting) and its member's block holds it (held) or its stop
+                                      was not confirmed (blocked): it moves only once its run's
+                                      end is proven, and its member stays blocked. You may also
+                                      reassign an unread queued task once automatic delivery is
+                                      exhausted (stopped, in-progress, waiting, or protected-input
+                                      tasks are refused). A question asked or a rate limit alone
+                                      never makes a task assignable
   cf4 screen <name> [<T-n>]           what a team member's terminal shows now: a member that
                                       takes tasks has one for each task it holds
   cf4 host stop                       end the host and every terminal it runs
@@ -265,11 +239,11 @@ You only, from a terminal of your own
                                       for all roles and one for each role, each at most 2500 bytes;
                                       each team member reads its two with its role brief
   cf4 rules set <all|role> (\"<text>\"|-|--file <path>)
-                                      set one block; a running Chief, lead or Counsel is told to
+                                      set one block; a running Chief or Counsel is told to
                                       read its brief again. Keep secrets and tokens out of it
   cf4 rules clear <all|role>          take one block away
-  cf4 task delete <T-n>               delete one finished, checked, or cancelled task from the board
-  cf4 task delete-finished            delete all finished, checked, or cancelled tasks from the board
+  cf4 task delete <T-n>               delete one finished or cancelled task from the board
+  cf4 task delete-finished            delete all finished or cancelled tasks from the board
   cf4 message approve <m-n> [--reviewed <revision>] [\"<edited text>\"|-|--file <path>]
                                       approve and deliver a pending draft message from Counsel;
                                       read it whole first with cf4 history --message <m-n>, which
@@ -294,33 +268,31 @@ You only, from a terminal of your own
                                       --full walks every page back to the start)
   cf4 team add <name> --harness <harness> [--role <role>] [--tier <tier>] [--model <model>]
                [--effort <effort>] [-- <your own arguments for the harness>]
-                                      role: chief, lead, counsel (your read-only advisor; up to 3), worker (the default),
+                                      role: chief, counsel (your read-only advisor; up to 3), worker (the default),
                                       frontend, architect (the Architect / Advisor: research,
                                       option analysis, and advice are read-only by default; when
                                       assigned architectural or system design work, may write
                                       design documents, schemas, contracts, and module skeletons
                                       where useful; explicit task restrictions always win;
                                       Worker/Frontend handle implementation),
-                                      reviewer, tester, designer (the image designer: on Codex or
-                                      Antigravity, with no model, effort or tier; one a project);
-                                      each other but the Chief and a lead has a tier (standard
-                                      unless named)
+                                      reviewer, tester, designer (the image designer).
+                                      All six task-taking roles use the same model, effort and
+                                      tier options. The default work tier is standard
   cf4 team tier <name> <tier>         a member's work tier, from now; a role and tier holds up
                                       to 5 independent members
-  cf4 team remove <name>              take a free lead, a member that takes tasks, or a Counsel
-                                      off the team, once it holds no active or queued work
-                                      (nothing is handed over)
+  cf4 team remove <name>              remove Counsel or a task-taking member with no active
+                                      or queued work
   cf4 team change <name> --harness <harness> [--model <model>] [--effort <effort>]
                [-- <your own arguments>]
                                       what it runs on from its next start, said whole; a Chief's
-                                      or a lead's terminal is started again on its conversation,
+                                      or a Counsel's terminal is started again on its conversation,
                                       on the new model, once it is at rest. Another harness for
                                       either is a Switch
   cf4 history --message <m-n> [--of <name>]
                                       read one board message in full (Counsel and the user may
                                       omit --of for any permitted project log message)
   cf4 history [--page <n>] [--find <words>] [--of <name>] [--participant <name|user|board>] [--dialogue] [--tools]
-                                      a Chief's, a lead's or a Counsel's conversations, the one it is in and the
+                                      a Chief's or a Counsel's conversations, the one it is in and the
                                       earlier ones: what you and it said, kept by the board from its
                                       harness's record, its reasoning where its harness wrote it,
                                       and what was written on the board, the newest page first;
@@ -329,7 +301,7 @@ You only, from a terminal of your own
                                       --tools tells its tool calls too; a member reads its own
                                       (Counsel names any but another Counsel's), you name whose
   cf4 team switch <name> --harness <harness> [--model <model>] [--effort <effort>] [--now] [--fresh]
-  cf4 team switch <name> --now        the Chief, a lead, or Counsel, to another harness or model,
+  cf4 team switch <name> --now        the Chief or Counsel, to another harness or model,
                                       on a new conversation handed what is open (cf4 history reads
                                       the earlier ones): after its turn, or --now, cutting it off.
                                       On what it runs on now, a new session; --fresh starts a new
@@ -749,7 +721,6 @@ fn shape_of(verb: &[&str]) -> Shape {
             Shape { values: &["--incident", "--version"], ..Shape::default() }
         }
         ["team", "retry-schedule"] => Shape { values: &["--incident", "--version", "--at"], ..Shape::default() },
-        ["team", "remove"] => Shape { values: &["--handover"], ..Shape::default() },
         ["history", ..] => Shape {
             values: &["--page", "--find", "--of", "--message", "--participant"],
             switches: &["--tools", "--dialogue"],
@@ -760,7 +731,7 @@ fn shape_of(verb: &[&str]) -> Shape {
         }
         ["task", "assign"] => Shape { values: &["--role", "--tier"], ..Shape::default() },
         ["task", "new"] => Shape {
-            values: &["--brief", "--file", "--to", "--tier", "--role", "--needs", "--checks", "--after", "--for"],
+            values: &["--brief", "--file", "--to", "--tier", "--role", "--needs", "--checks", "--after"],
             switches: &["--blind"],
             text_from: Some(2),
             ..Shape::default()
@@ -788,22 +759,6 @@ fn shape_of(verb: &[&str]) -> Shape {
         },
         ["task", "accept"] => Shape { values: &["--outcome"], ..Shape::default() },
         ["project", "rename" | "describe"] => Shape { text_from: Some(2), ..Shape::default() },
-        ["task", "check"] => Shape {
-            values: &[
-                "--file",
-                "--outcome",
-                "--memory",
-                "--topic",
-                "--summary",
-                "--basis",
-                "--limitation",
-                "--verdict",
-                "--attempt",
-                "--supersedes",
-            ],
-            text_from: Some(3),
-            ..Shape::default()
-        },
         ["memory", "search"] => Shape {
             values: &["--task", "--kind", "--topic", "--id", "--limit"],
             switches: &["--history"],
@@ -857,7 +812,7 @@ fn role_of(word: Option<String>) -> Result<MemberRole, String> {
     match word {
         None => Ok(MemberRole::Worker),
         Some(word) => selectable_role(&word, || {
-            format!("a team member's role is chief, lead, counsel, {}, not {word}", MemberRole::taking_words())
+            format!("a team member's role is chief, counsel, {}, not {word}", MemberRole::taking_words())
         }),
     }
 }
@@ -1561,8 +1516,7 @@ pub fn parse(args: &[String], cwd: &Path) -> Result<Invocation, String> {
         }
         ["ask", ..] => {
             let file = line.option("--file");
-            // A lead names the feature its question is about first, as a finish does; named
-            // before `--` only.
+            // A task ID before `--` asserts the caller's task scope.
             let before = words.get(1..).unwrap_or(&[]);
             let (task_id, before) = match before.split_first() {
                 Some((first, more))
@@ -1904,7 +1858,7 @@ pub fn parse(args: &[String], cwd: &Path) -> Result<Invocation, String> {
             let now = line.switch("--now");
             let skip_history = line.switch("--fresh");
             no_more(&all, 3, &written)?;
-            let name = one(&all, 2, "the Chief's, lead's, or Counsel's name")?.to_owned();
+            let name = one(&all, 2, "the Chief's or Counsel's name")?.to_owned();
             match harness {
                 Some(harness) => Command::Call(BoardCall::MemberSwitch {
                     name,
@@ -1972,10 +1926,7 @@ pub fn parse(args: &[String], cwd: &Path) -> Result<Invocation, String> {
         }
         ["team", "remove"] => {
             no_more(&all, 3, &written)?;
-            Command::Call(BoardCall::MemberRemove {
-                name: one(&all, 2, "the team member's name")?.to_owned(),
-                handover_to: line.option("--handover"),
-            })
+            Command::Call(BoardCall::MemberRemove { name: one(&all, 2, "the team member's name")?.to_owned() })
         }
         ["task", "new"] => {
             let (brief, src) = parse_brief_or_source(line.option("--brief"), line.option("--file"))?;
@@ -1987,7 +1938,6 @@ pub fn parse(args: &[String], cwd: &Path) -> Result<Invocation, String> {
             let checks = parse_task_id_list(line.option("--checks"), "--checks")?;
             let blind = line.switch("--blind");
             let after = line.option("--after");
-            let for_feature = line.option("--for");
             Command::Call(BoardCall::TaskNew {
                 title: text_of(all.get(2..).unwrap_or(&[]), "the title")?,
                 brief,
@@ -1996,7 +1946,6 @@ pub fn parse(args: &[String], cwd: &Path) -> Result<Invocation, String> {
                 role,
                 needs,
                 after,
-                for_feature,
                 checks,
                 blind,
             })
@@ -2058,21 +2007,6 @@ pub fn parse(args: &[String], cwd: &Path) -> Result<Invocation, String> {
             let (note, src) = parse_text_or_source(before_body, after_body, file, "what to change", true)?;
             text_source = src;
             Command::Call(BoardCall::TaskRework { task_id, note })
-        }
-        ["task", "check"] => {
-            let file = line.option("--file");
-            let outcome = outcome_of(line.option("--outcome"))?;
-            let memory = parse_task_memory_flags(&mut line)?;
-            let task_id = one(&all, 2, "which feature (T-<n>)")?.to_owned();
-            let (before_body, after_body): (&[String], &[String]) = if words.len() >= 3 {
-                (words.get(3..).unwrap_or(&[]), &after)
-            } else {
-                (&[], after.get(3 - words.len()..).unwrap_or(&[]))
-            };
-            let (what, src) =
-                parse_text_or_source(before_body, after_body, file, "what you verified yourself, and how", true)?;
-            text_source = src;
-            Command::Call(BoardCall::TaskCheck { task_id, what, outcome, memory })
         }
         ["task", "cancel"] => {
             let file = line.option("--file");
@@ -2752,7 +2686,6 @@ mod tests {
                 role: None,
                 needs: None,
                 after: None,
-                for_feature: None,
                 checks: None,
                 blind: false,
             })
@@ -2767,7 +2700,6 @@ mod tests {
                 role: None,
                 needs: None,
                 after: None,
-                for_feature: None,
                 checks: None,
                 blind: false,
             }
@@ -2782,7 +2714,6 @@ mod tests {
                 role: None,
                 needs: None,
                 after: None,
-                for_feature: None,
                 checks: None,
                 blind: false,
             }
@@ -2797,7 +2728,6 @@ mod tests {
                 role: None,
                 needs: None,
                 after: None,
-                for_feature: None,
                 checks: None,
                 blind: false,
             }
@@ -3154,9 +3084,9 @@ mod tests {
             BoardCall::MemberChange { effort: Some(e), read: None, .. } if e == "high"
         ));
         assert_eq!(
-            call(&["team", "switch", "lead1", "--harness", "codex", "--model", "gpt-6.2-sol", "--now"]),
+            call(&["team", "switch", "c1", "--harness", "codex", "--model", "gpt-6.2-sol", "--now"]),
             BoardCall::MemberSwitch {
-                name: "lead1".to_owned(),
+                name: "c1".to_owned(),
                 harness: "codex".to_owned(),
                 model: Some("gpt-6.2-sol".to_owned()),
                 effort: None,
@@ -3199,10 +3129,10 @@ mod tests {
             }
         );
         assert_eq!(
-            call(&["history", "--page", "2", "--find", "hi there", "--of", "lead1"]),
+            call(&["history", "--page", "2", "--find", "hi there", "--of", "c1"]),
             BoardCall::History {
                 message_id: None,
-                of: Some("lead1".to_owned()),
+                of: Some("c1".to_owned()),
                 page: Some(2),
                 find: Some("hi there".to_owned()),
                 tools: false,
@@ -3222,9 +3152,9 @@ mod tests {
     #[test]
     fn a_fresh_switch_skips_the_handover_and_new_session_is_gone() {
         assert_eq!(
-            call(&["team", "switch", "lead1", "--harness", "codex", "--fresh"]),
+            call(&["team", "switch", "c1", "--harness", "codex", "--fresh"]),
             BoardCall::MemberSwitch {
-                name: "lead1".to_owned(),
+                name: "c1".to_owned(),
                 harness: "codex".to_owned(),
                 model: None,
                 effort: None,
@@ -3234,14 +3164,14 @@ mod tests {
             }
         );
         assert!(matches!(
-            call(&["team", "switch", "lead1", "--harness", "codex", "--fresh", "--now"]),
+            call(&["team", "switch", "c1", "--harness", "codex", "--fresh", "--now"]),
             BoardCall::MemberSwitch { now: true, skip_history: true, .. }
         ));
-        assert!(parsed(&["team", "switch", "lead1", "--harness", "codex", "--fresh", "--fresh"]).is_err());
-        assert!(parsed(&["team", "switch", "lead1", "--harness", "codex", "--fresh=yes"]).is_err());
+        assert!(parsed(&["team", "switch", "c1", "--harness", "codex", "--fresh", "--fresh"]).is_err());
+        assert!(parsed(&["team", "switch", "c1", "--harness", "codex", "--fresh=yes"]).is_err());
         // A new session is a Switch onto what it runs on now: `team new-session` is no command.
-        assert!(parsed(&["team", "new-session", "lead1"]).is_err());
-        assert!(parsed(&["team", "use-backup", "lead1", "--fresh"]).is_err());
+        assert!(parsed(&["team", "new-session", "c1"]).is_err());
+        assert!(parsed(&["team", "use-backup", "c1", "--fresh"]).is_err());
     }
 
     #[test]
@@ -3255,10 +3185,10 @@ mod tests {
             call(&["team", "switch", "--now", "counsel"]),
             BoardCall::MemberSwitchNow { name: "counsel".to_owned() }
         );
-        // Missing member name names Chief, lead, and Counsel.
+        // Missing member name names Chief and Counsel.
         for missing in [&["team", "switch", "--now"][..], &["team", "switch", "--harness", "codex"]] {
             let err = parsed(missing).unwrap_err();
-            assert!(err.contains("Chief") && err.contains("lead") && err.contains("Counsel"), "{missing:?}: {err}");
+            assert!(err.contains("Chief") && err.contains("Counsel"), "{missing:?}: {err}");
         }
         // Omitting `--harness` without `--now` is refused cleanly.
         for missing_harness in [
@@ -3280,9 +3210,9 @@ mod tests {
             assert!(err.contains("--harness <harness>") && err.contains("pending switch"), "{bad_now:?}: {err}");
         }
         assert!(parsed(&["team", "switch", "chief", "--now", "extra"]).is_err());
-        // Help text names Chief, lead, and Counsel, documents `--now`, and drops misleading copy.
+        // Help text names Chief and Counsel, documents `--now`, and drops misleading copy.
         assert!(USAGE.contains("cf4 team switch <name> --now"), "help documents --now promotion");
-        assert!(USAGE.contains("the Chief, a lead, or Counsel"), "help names Counsel");
+        assert!(USAGE.contains("the Chief or Counsel"), "help names Counsel");
         assert!(
             USAGE.contains("--fresh starts a new")
                 && USAGE.contains("no handover")
@@ -3306,7 +3236,6 @@ mod tests {
                 role: None,
                 needs: None,
                 after: None,
-                for_feature: None,
                 checks: None,
                 blind: false,
             }
@@ -3329,7 +3258,7 @@ mod tests {
             assign(None, Some(MemberRole::Reviewer), Some(Tier::Complex))
         );
         assert_eq!(call(&["task", "assign", "T-1", "--tier", "light"]), assign(None, None, Some(Tier::Light)));
-        assert_eq!(call(&["task", "assign", "--role", "lead", "T-1"]), assign(None, Some(MemberRole::Lead), None));
+        assert!(parsed(&["task", "assign", "--role", "lead", "T-1"]).is_err());
         for both in [
             &["task", "assign", "T-1", "w2", "--role", "worker"][..],
             &["task", "assign", "T-1", "w2", "--tier", "light"],
@@ -3339,16 +3268,7 @@ mod tests {
         assert!(parsed(&["task", "assign"]).is_err());
         assert!(parsed(&["task", "assign", "T-1", "--tier", "hard"]).is_err());
         assert!(parsed(&["task", "assign", "T-1", "--role", "boss"]).is_err());
-        assert_eq!(
-            call(&["task", "check", "T-1", "read", "hello.txt:", "2", "bytes"]),
-            BoardCall::TaskCheck {
-                task_id: "T-1".to_owned(),
-                what: "read hello.txt: 2 bytes".to_owned(),
-                outcome: None,
-                memory: None,
-            }
-        );
-        assert!(parsed(&["task", "check", "T-1"]).is_err());
+        assert!(parsed(&["task", "check", "T-1", "verified"]).is_err());
         assert_eq!(
             call(&["team", "tier", "w1", "complex"]),
             BoardCall::MemberTier { name: "w1".to_owned(), tier: Tier::Complex }
@@ -3358,21 +3278,12 @@ mod tests {
             &["team", "backup", "w1", "--harness", "codex", "--model", "gpt-6", "--", "-x"][..],
             &["team", "backup", "w1"],
             &["team", "use-backup", "w1"],
-            &["team", "use-backup", "lead1", "--now"],
+            &["team", "use-backup", "c1", "--now"],
         ] {
             assert!(parsed(gone).is_err(), "{gone:?}");
         }
-        assert_eq!(
-            call(&["team", "remove", "w1"]),
-            BoardCall::MemberRemove { name: "w1".to_owned(), handover_to: None }
-        );
-        // `--handover` is still parsed, so that the host's refusal of it is what the CLI prints.
-        for heir in ["lead2", "chief"] {
-            assert_eq!(
-                call(&["team", "remove", "lead1", "--handover", heir]),
-                BoardCall::MemberRemove { name: "lead1".to_owned(), handover_to: Some(heir.to_owned()) }
-            );
-        }
+        assert_eq!(call(&["team", "remove", "w1"]), BoardCall::MemberRemove { name: "w1".to_owned() });
+        assert!(parsed(&["team", "remove", "w1", "--handover", "chief"]).is_err());
         assert!(parsed(&["team", "tier", "w1", "hard"]).is_err());
         assert_eq!(
             call(&["task", "new", "Look", "--tier", "light", "--role", "reviewer"]),
@@ -3384,27 +3295,12 @@ mod tests {
                 role: Some(MemberRole::Reviewer),
                 needs: None,
                 after: None,
-                for_feature: None,
                 checks: None,
                 blind: false,
             }
         );
         assert!(parsed(&["task", "new", "Look", "--tier", "hard"]).is_err());
-        assert_eq!(
-            call(&["task", "new", "Fix", "--for", "T-3", "--to", "w1"]),
-            BoardCall::TaskNew {
-                title: "Fix".to_owned(),
-                brief: String::new(),
-                assignee: Some("w1".to_owned()),
-                tier: None,
-                role: None,
-                needs: None,
-                after: None,
-                for_feature: Some("T-3".to_owned()),
-                checks: None,
-                blind: false,
-            }
-        );
+        assert!(parsed(&["task", "new", "Fix", "--for", "T-3", "--to", "w1"]).is_err());
         // `T-606`: the person approves the revision reviewed; a Counsel revises its own draft.
         assert_eq!(
             call(&["message", "approve", "m-3", "--reviewed", "2"]),
@@ -3624,7 +3520,7 @@ mod tests {
         let file = parsed(&["rules", "set", "all", "--file", "rules.md"]).unwrap();
         assert_eq!(file.text_source, Some(TextSource::File(PathBuf::from("rules.md"))));
         // Clearing is an empty block.
-        assert_eq!(call(&["rules", "clear", "lead"]), one(MemberRole::Lead, ""));
+        assert!(parsed(&["rules", "clear", "lead"]).is_err());
         assert_eq!(
             call(&["rules", "clear", "all"]),
             BoardCall::GlobalRulesSet { all: Some(String::new()), roles: Vec::new() }
@@ -3634,7 +3530,7 @@ mod tests {
             assert_eq!(RulesBlock::from_word(block.word()), Ok(block));
             assert_eq!(RulesBlock::set_by(&block.set("x".to_owned())), Some(block));
         }
-        let words = "all, chief, lead, counsel, worker, frontend, architect, reviewer, tester, designer";
+        let words = "all, chief, counsel, worker, frontend, architect, reviewer, tester, designer";
         for (line, said) in [
             (
                 &["rules", "set", "workers", "x"][..],
@@ -3644,7 +3540,7 @@ mod tests {
             (&["rules", "clear"], "whose rules (all or a role) is missing".to_owned()),
             (&["rules", "set", "worker"], "the rules' text is missing".to_owned()),
             (&["rules", "set", "worker", "x", "--file", "f.md"], "inline or with --file, not both".to_owned()),
-            (&["rules", "show", "worker", "lead"], "takes nothing more".to_owned()),
+            (&["rules", "show", "worker", "tester"], "takes nothing more".to_owned()),
             (&["rules", "clear", "worker", "now"], "takes nothing more".to_owned()),
             (&["rules", "worker"], "cf4 has no command \"rules worker\"".to_owned()),
         ] {
@@ -3680,7 +3576,7 @@ mod tests {
         let unknown = parsed(&["team", "add", "x", "--harness", "pi", "--role", "painter"]).unwrap_err();
         assert_eq!(
             unknown,
-            "a team member's role is chief, lead, counsel, worker, frontend, architect, reviewer, tester or designer, \
+            "a team member's role is chief, counsel, worker, frontend, architect, reviewer, tester or designer, \
              not painter"
         );
         // `architect` is how it is asked for; `@advisor` is a name like any other, a Counsel's too.
@@ -3795,7 +3691,7 @@ mod tests {
     }
 
     /// `TO-03`: `--outcome success|partial|blocked` parses on `task finish` (with or without task
-    /// id, before or after text, with `-` or `--file`), `task accept`, and `task check`, while
+    /// id, before or after text, with `-` or `--file`), and `task accept`, while
     /// invalid values and mid-text `--outcome` are refused.
     #[test]
     fn task_outcome_flags_parse_and_validate() {
@@ -3856,30 +3752,10 @@ mod tests {
             call(&["task", "accept", "--outcome=partial", "T-2"]),
             BoardCall::TaskAccept { task_id: "T-2".to_owned(), outcome: Some(TaskOutcome::Partial) }
         );
-        assert_eq!(
-            call(&["task", "check", "T-4", "--outcome", "success", "Verified tests"]),
-            BoardCall::TaskCheck {
-                task_id: "T-4".to_owned(),
-                what: "Verified tests".to_owned(),
-                outcome: Some(TaskOutcome::Success),
-                memory: None,
-            }
-        );
-        assert_eq!(
-            call(&["task", "check", "--outcome", "partial", "T-4", "Docs pending"]),
-            BoardCall::TaskCheck {
-                task_id: "T-4".to_owned(),
-                what: "Docs pending".to_owned(),
-                outcome: Some(TaskOutcome::Partial),
-                memory: None,
-            }
-        );
-        // Invalid outcome word is refused across all three commands.
-        for bad in [
-            &["task", "finish", "--outcome", "failed", "oops"][..],
-            &["task", "accept", "T-1", "--outcome", "maybe"],
-            &["task", "check", "T-1", "--outcome", "done", "ok"],
-        ] {
+        // Invalid outcome words are refused on both commands.
+        for bad in
+            [&["task", "finish", "--outcome", "failed", "oops"][..], &["task", "accept", "T-1", "--outcome", "maybe"]]
+        {
             let err = parsed(bad).unwrap_err();
             assert!(err.contains("success, partial or blocked"), "{bad:?}: {err}");
         }
@@ -3968,7 +3844,7 @@ mod tests {
             }
         );
         assert_eq!(
-            call(&["history", "--participant", "lead1", "--find", "spec", "--page", "2"]),
+            call(&["history", "--participant", "c1", "--find", "spec", "--page", "2"]),
             BoardCall::History {
                 message_id: None,
                 of: None,
@@ -3977,7 +3853,7 @@ mod tests {
                 tools: false,
                 before: None,
                 limit: None,
-                participant: Some("lead1".to_owned()),
+                participant: Some("c1".to_owned()),
                 dialogue: false,
             }
         );
@@ -4070,7 +3946,7 @@ mod tests {
         ])
         .is_err());
 
-        // Orphan memory companion flags on `task finish` and `task check` without `--memory` are refused.
+        // Orphan memory companion flags on `task finish` without `--memory` are refused.
         for bad in [
             &["task", "finish", "--topic", "gap", "Done"][..],
             &["task", "finish", "--summary", "Note", "Done"],
@@ -4079,14 +3955,11 @@ mod tests {
             &["task", "finish", "--verdict", "pass", "Done"],
             &["task", "finish", "--attempt", "tried", "Done"],
             &["task", "finish", "--supersedes", "M-2", "Done"],
-            &["task", "check", "T-1", "--topic", "test", "Checked"],
-            &["task", "check", "T-1", "--verdict", "pass", "Checked"],
-            &["task", "check", "T-1", "--supersedes", "M-2", "Checked"],
         ] {
             let err = parsed(bad).unwrap_err();
             assert!(err.contains("require --memory") && err.contains("--supersedes"), "{bad:?}: {err}");
         }
-        // `--memory` with `--supersedes` parses on both `task finish` and `task check`.
+        // `--memory` with `--supersedes` parses on `task finish`.
         assert_eq!(
             call(&[
                 "task",
@@ -4118,46 +3991,14 @@ mod tests {
                 }),
             }
         );
-        assert_eq!(
-            call(&[
-                "task",
-                "check",
-                "T-4",
-                "--memory",
-                "decision",
-                "--topic",
-                "choice",
-                "--supersedes",
-                "M-5",
-                "Verified",
-            ]),
-            BoardCall::TaskCheck {
-                task_id: "T-4".to_owned(),
-                what: "Verified".to_owned(),
-                outcome: None,
-                memory: Some(MemoryContribution {
-                    kind: MemoryKind::Decision,
-                    topic: MemoryTopic::Choice,
-                    summary: None,
-                    basis: None,
-                    limitation: None,
-                    attempt: None,
-                    verdict: None,
-                    supersedes: Some("M-5".to_owned()),
-                }),
-            }
-        );
         // `memory withdraw <M-n>` parses cleanly and rejects missing or extra positional args.
         assert_eq!(call(&["memory", "withdraw", "M-7"]), BoardCall::MemoryWithdraw { handle: "M-7".to_owned() });
         assert!(parsed(&["memory", "withdraw"]).is_err());
         let extra_err = parsed(&["memory", "withdraw", "M-7", "extra"]).unwrap_err();
         assert!(extra_err.contains("takes nothing more"), "{extra_err}");
         assert!(parsed(&["memory"]).unwrap_err().contains("withdraw"));
-        // `--memory` without `--topic` is refused on both `task finish` and `task check`.
+        // `--memory` without `--topic` is refused on `task finish`.
         assert!(parsed(&["task", "finish", "--memory", "finding", "Done"]).unwrap_err().contains("--topic"));
-        assert!(parsed(&["task", "check", "T-1", "--memory", "verification", "Checked"])
-            .unwrap_err()
-            .contains("--topic"));
 
         // `memory search -h`, `memory save -h`, and `memory withdraw -h` ask for help.
         assert_eq!(parsed(&["memory", "search", "-h"]).unwrap().command, Command::Help);

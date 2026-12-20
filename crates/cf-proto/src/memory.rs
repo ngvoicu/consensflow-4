@@ -246,6 +246,7 @@ impl MemoryVerdict {
 pub enum MemoryOrigin {
     Save,
     Finish,
+    /// Historical provenance only. New memory records come from Save or Finish.
     Check,
 }
 
@@ -311,7 +312,7 @@ impl MemoryFreshness {
     }
 }
 
-/// Optional memory contribution attached to `BoardCall::TaskFinish` or `BoardCall::TaskCheck`.
+/// Optional memory contribution attached to `BoardCall::TaskFinish`.
 /// Unknown fields are rejected so callers never silently drop fields.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -380,7 +381,7 @@ pub struct MemoryRecordView {
     pub summary: Option<String>,
     pub limitation: MemoryLimitation,
     pub basis: MemoryBasis,
-    /// Execution outcome recorded at finish/check time, strictly separate from `verdict`.
+    /// Execution outcome recorded at the time of the report, strictly separate from `verdict`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub task_outcome: Option<TaskOutcome>,
@@ -571,12 +572,19 @@ mod tests {
     }
 
     #[test]
+    fn historical_check_origin_remains_readable() {
+        assert_eq!(MemoryOrigin::from_word("check"), Some(MemoryOrigin::Check));
+        assert_eq!(serde_json::from_value::<MemoryOrigin>(serde_json::json!("check")).unwrap(), MemoryOrigin::Check);
+        assert_eq!(MemoryOrigin::Check.word(), "check");
+    }
+
+    #[test]
     fn memory_withdrawn_ack_round_trips_without_summary() {
         let ack = MemoryWithdrawnAck {
             handle: "M-5".to_owned(),
             withdrawn_at_ms: 1_700_000_005_000,
-            withdrawn_by_name: "lead1".to_owned(),
-            withdrawn_by_role: "lead".to_owned(),
+            withdrawn_by_name: "w1".to_owned(),
+            withdrawn_by_role: "worker".to_owned(),
         };
         let val = serde_json::to_value(&ack).unwrap();
         assert_eq!(
@@ -584,8 +592,8 @@ mod tests {
             serde_json::json!({
                 "handle": "M-5",
                 "withdrawnAtMs": 1_700_000_005_000_u64,
-                "withdrawnByName": "lead1",
-                "withdrawnByRole": "lead"
+                "withdrawnByName": "w1",
+                "withdrawnByRole": "worker"
             })
         );
         assert!(val.get("summary").is_none());

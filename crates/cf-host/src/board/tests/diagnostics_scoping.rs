@@ -32,7 +32,7 @@ fn member_with_diagnostics(role: MemberRole) -> MemberView {
         name: "w1".to_owned(),
         role,
         stored_role: None,
-        tier: role.has_tier().then_some(Tier::Standard),
+        tier: role.takes_tasks().then_some(Tier::Standard),
         harness: "mock".to_owned(),
         model: None,
         effort: None,
@@ -97,15 +97,7 @@ fn task_with_diagnostics(id: &str, resting: bool) -> cf_proto::TaskView {
         assignee: Some("w1".to_owned()),
         result: None,
         changed_at_ms: NOW,
-        checked: None,
-        routed: Some(RouteView {
-            role: MemberRole::Worker,
-            tier: Some(Tier::Standard),
-            asked: None,
-            stored_role: None,
-        }),
-        assignee_role: Some(MemberRole::Worker),
-        parent_feature_id: None,
+        routed: Some(RouteView { role: MemberRole::Worker, tier: Tier::Standard, asked: None, stored_role: None }),
         needs: None,
         continue_from: None,
         slot_wait: Some(if resting {
@@ -182,7 +174,7 @@ async fn scope_reply_strips_all_diagnostics_for_non_diagnostic_roles_and_round_t
         BoardReply::Board { board },
         BoardReply::Task { task: task_model.clone() },
         BoardReply::Accept { task: task_errors.clone() },
-        BoardReply::TaskCancelled { task: task_model.clone(), cascaded: Vec::new(), already_cancelled: false },
+        BoardReply::TaskCancelled { task: task_model.clone() },
         BoardReply::Member { member: member.clone() },
         BoardReply::MemberSwitched { member: member.clone(), start: None },
         BoardReply::MemberChanged { member: member.clone() },
@@ -357,7 +349,7 @@ async fn single_person_diagnostic_note_rules_and_isolation_from_moved_brief_and_
     let p = project_with_chief(&rt, tmp.path(), "p");
     let ledger = rt.board.ledger();
     let chief = ledger.chief(p.id).unwrap().unwrap();
-    let lead = member_on(&rt, &p, "lead1", MemberRole::Lead, "mock", None);
+    let guide = member_on(&rt, &p, "guide1", MemberRole::Counsel, "mock", None);
     let w1 = member_on(&rt, &p, "w1", MemberRole::Worker, "mock", None);
 
     let person_notes = |task_id: Option<i64>| -> Vec<cf_ledger::Message> {
@@ -436,29 +428,33 @@ async fn single_person_diagnostic_note_rules_and_isolation_from_moved_brief_and_
         moved_msgs.iter().all(|m| !m.body.contains(MARKER)),
         "moved_brief leaked Person diagnostic note: {moved_msgs:?}"
     );
-    // 3. Rate limit -> 0 notes to Person, sanitized note to Lead.
+    // 3. Rate limit -> 0 notes to Person, sanitized note to Chief.
     let t_rate = routed_task_on(&rt, &p, &w1).task.unwrap();
-    ledger.task_set_given_by(t_rate, Some(lead.id)).unwrap();
+    ledger.task_set_given_by(t_rate, Some(chief.id)).unwrap();
     assert!(rt.board.tell_of(w1.id, Some(t_rate), &cf_engine::Trouble::Refused(rate)).unwrap());
     assert_eq!(person_notes(Some(t_rate)).len(), 0, "rate limit must send 0 diagnostic notes to Person");
-    let lead_rate = member_notes(lead.id, Some(t_rate));
-    assert_eq!(lead_rate.len(), 1);
-    assert!(!lead_rate[0].body.contains(MARKER) && !lead_rate[0].body.contains("rate limit"), "{}", lead_rate[0].body);
+    let chief_rate = member_notes(chief.id, Some(t_rate));
+    assert_eq!(chief_rate.len(), 1);
+    assert!(
+        !chief_rate[0].body.contains(MARKER) && !chief_rate[0].body.contains("rate limit"),
+        "{}",
+        chief_rate[0].body
+    );
 
-    // 4. ModelUnavailable unmoved & worker HarnessError owned by Lead -> 1 diagnostic note to Person each.
+    // 4. ModelUnavailable unmoved & worker HarnessError owned by Chief -> 1 diagnostic note to Person each.
     let t_model = routed_task_on(&rt, &p, &w1).task.unwrap();
-    ledger.task_set_given_by(t_model, Some(lead.id)).unwrap();
+    ledger.task_set_given_by(t_model, Some(chief.id)).unwrap();
     assert!(rt.board.tell_of(w1.id, Some(t_model), &cf_engine::Trouble::Refused(model)).unwrap());
     assert_eq!(person_notes(Some(t_model)).len(), 1);
     assert!(person_notes(Some(t_model))[0].body.contains(MARKER));
-    assert!(!member_notes(lead.id, Some(t_model))[0].body.contains(MARKER));
+    assert!(!member_notes(chief.id, Some(t_model))[0].body.contains(MARKER));
 
     let t_err = routed_task_on(&rt, &p, &w1).task.unwrap();
-    ledger.task_set_given_by(t_err, Some(lead.id)).unwrap();
+    ledger.task_set_given_by(t_err, Some(chief.id)).unwrap();
     assert!(rt.board.tell_of(w1.id, Some(t_err), &cf_engine::Trouble::HarnessError(harness_err)).unwrap());
     assert_eq!(person_notes(Some(t_err)).len(), 1);
     assert!(person_notes(Some(t_err))[0].body.contains(MARKER));
-    assert!(!member_notes(lead.id, Some(t_err))[0].body.contains(MARKER));
+    assert!(!member_notes(chief.id, Some(t_err))[0].body.contains(MARKER));
     // A Chief has a standing terminal. Its failure goes directly to the person once.
     let before_chief_attn = person_notes(None).len();
     rt.board.alert_coordinator(chief.id, cf_engine::Attention::Blocked(usage)).unwrap();
@@ -469,19 +465,20 @@ async fn single_person_diagnostic_note_rules_and_isolation_from_moved_brief_and_
     );
     assert!(person_notes(None).last().unwrap().body.contains(MARKER));
 
-    // 7. Lead unrecovered Attention::Blocked (non-rate) & TurnFailed -> 1 diagnostic note to Person;
-    //    Lead Rate -> 0 diagnostic notes to Person.
-    let before_lead_person = person_notes(None).len();
-    rt.board.alert_coordinator(lead.id, cf_engine::Attention::Blocked(rate)).unwrap();
-    assert_eq!(person_notes(None).len(), before_lead_person, "Lead rate limit must send 0 diagnostic notes to Person");
-
-    rt.board.alert_coordinator(lead.id, cf_engine::Attention::Blocked(harness_err)).unwrap();
-    assert_eq!(person_notes(None).len(), before_lead_person + 1);
-    assert!(person_notes(None).last().unwrap().body.contains(MARKER));
-
-    rt.board.alert_coordinator(lead.id, cf_engine::Attention::TurnFailed(harness_err)).unwrap();
-    assert_eq!(person_notes(None).len(), before_lead_person + 2);
-    assert!(person_notes(None).last().unwrap().body.contains(MARKER));
+    // Standing seats alert the person directly, including rate limits.
+    let before = person_notes(None).len();
+    for (count, attention) in [
+        cf_engine::Attention::Blocked(rate),
+        cf_engine::Attention::Blocked(harness_err),
+        cf_engine::Attention::TurnFailed(harness_err),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        rt.board.alert_coordinator(guide.id, attention).unwrap();
+        assert_eq!(person_notes(None).len(), before + count + 1);
+        assert!(person_notes(None).last().unwrap().body.contains(MARKER));
+    }
 }
 #[cfg(unix)]
 mod unix_behavior {
@@ -521,9 +518,8 @@ mod unix_behavior {
 
     fn assert_no_marker_for_non_diagnostic_callers(e: &Ends, task_label: &str) {
         let chief_pass = pass_of(e, chief_id(e));
-        let lead_pass = pass_of(e, e.owner);
         let seat_pass = pass_of(e, e.seat);
-        for (who, pass) in [("chief", &chief_pass), ("lead", &lead_pass), ("seat", &seat_pass)] {
+        for (who, pass) in [("chief", &chief_pass), ("seat", &seat_pass)] {
             let show = e.rt.handle(Some(pass), Some("p"), None, None, BoardCall::Show { tasks: None }).unwrap();
             let show_json = serde_json::to_string(&show).unwrap();
             assert!(!show_json.contains(MARKER), "{who} Show JSON leaked marker: {show_json}");
@@ -555,7 +551,7 @@ mod unix_behavior {
             let history_json = serde_json::to_string(&history).unwrap();
             assert!(!history_json.contains(MARKER), "{who} History JSON leaked marker: {history_json}");
         }
-        // Check EVERY board message addressed to Chief, Lead, or seat has ZERO marker!
+        // Check EVERY board message addressed to Chief or seat has ZERO marker!
         let ledger = e.rt.board.ledger();
         for msg in ledger.messages_of(e.project.id).unwrap() {
             if matches!(msg.to, Party::Member(_)) {
@@ -635,7 +631,7 @@ mod unix_behavior {
             assert_eq!(person_notes.len(), expect_person_notes, "{kind:?}: {person_notes:?}");
         }
 
-        // Scenario 7: Harness error twice in a row (15m cooldown) -> zero marker/15m leak to Lead/Chief,
+        // Scenario 7: Harness error twice in a row (15m cooldown) -> zero marker/15m leak to Chief,
         // Person gets diagnostic note and sees cooldown.
         {
             let e = Ends::new(MemberRole::Worker);
@@ -702,7 +698,6 @@ mod unix_behavior {
                     tier: None,
                     needs: None,
                     after: None,
-                    for_feature: None,
                     checks: None,
                     blind: false,
                 },
@@ -738,12 +733,12 @@ mod unix_behavior {
         rt.panes.kill_all();
     }
 
-    /// T-1440 Blocker #1: Real `TaskAssign` on a held refusal (as BOTH owner and `Party::Person`)
+    /// T-1440 Blocker #1: Real `TaskAssign` on a held refusal (by name or role as `Party::Person`)
     /// never embeds `fact.heading` or provider/quota words into the former worker's `History` or
-    /// the Chief/Lead owner's `Inbox`.
+    /// the Chief owner's `Inbox`.
     #[tokio::test]
     async fn blocker_1_move_held_task_never_leaks_heading_to_former_worker_history_or_owner_inbox() {
-        for as_person in [false, true] {
+        for named in [false, true] {
             let e = Ends::new(MemberRole::Worker);
             e.rt.board.ledger().project_auto_quota_recovery(e.project.id, false).unwrap();
             let w2 = member_on(&e.rt, &e.project, "w2", MemberRole::Worker, "stand", None);
@@ -771,16 +766,16 @@ mod unix_behavior {
                     },
                 )
                 .unwrap();
-            let lead_pass = pass_of(&e, e.owner);
-            e.live(PaneKey::own(e.owner), |live| live.grant = lead_pass.clone());
-            let caller_pass = (!as_person).then_some(lead_pass.as_str());
+            let owner_pass = pass_of(&e, e.owner);
+            e.live(PaneKey::own(e.owner), |live| live.grant = owner_pass.clone());
+
             let reply =
                 e.rt.handle(
-                    caller_pass,
+                    None,
                     Some("p"),
                     None,
-                    Some(if as_person { "op-move-person" } else { "op-move-owner" }),
-                    if as_person { assign_to(tlabel.clone(), &w2.name) } else { assign_worker(tlabel.clone()) },
+                    Some(if named { "op-move-person" } else { "op-move-owner" }),
+                    if named { assign_to(tlabel.clone(), &w2.name) } else { assign_worker(tlabel.clone()) },
                 )
                 .unwrap();
             let BoardReply::Task { task } = reply else { panic!("expected Task: {reply:?}") };
@@ -808,19 +803,19 @@ mod unix_behavior {
                 )
                 .unwrap();
             let seat_hist_json = serde_json::to_string(&seat_hist).unwrap();
-            assert!(seat_hist_json.contains("it was on hold on @seat"), "as_person={as_person}: {seat_hist_json}");
+            assert!(seat_hist_json.contains("it was on hold on @seat"), "named={named}: {seat_hist_json}");
             assert!(
                 !seat_hist_json.contains(MARKER)
                     && !seat_hist_json.contains("Usage limit")
                     && !seat_hist_json.to_ascii_lowercase().contains("quota"),
-                "former worker History leaked heading (as_person={as_person}): {seat_hist_json}"
+                "former worker History leaked heading (named={named}): {seat_hist_json}"
             );
 
             // Owner's Inbox: read every unread message (one per turn: hold note + Person-move note); ZERO leaks.
             let mut owner_inbox_all = String::new();
             for _ in 0..8 {
                 e.live(PaneKey::own(e.owner), |live| live.read_this_turn = None);
-                let owner_inbox = e.rt.handle(Some(&lead_pass), Some("p"), None, None, BoardCall::Inbox).unwrap();
+                let owner_inbox = e.rt.handle(Some(&owner_pass), Some("p"), None, None, BoardCall::Inbox).unwrap();
                 let more = match &owner_inbox {
                     BoardReply::Inbox { more, .. } => *more,
                     other => panic!("expected Inbox: {other:?}"),
@@ -830,7 +825,7 @@ mod unix_behavior {
                     break;
                 }
             }
-            if as_person {
+            {
                 assert!(
                     owner_inbox_all.contains("it was on hold on @seat"),
                     "owner inbox missing neutral move note: {owner_inbox_all}"
@@ -840,16 +835,16 @@ mod unix_behavior {
                 !owner_inbox_all.contains(MARKER)
                     && !owner_inbox_all.contains("Usage limit")
                     && !owner_inbox_all.to_ascii_lowercase().contains("quota"),
-                "owner Inbox leaked heading (as_person={as_person}): {owner_inbox_all}"
+                "owner Inbox leaked heading (named={named}): {owner_inbox_all}"
             );
         }
     }
     #[tokio::test]
     async fn important_1_owner_scoping_on_show_pinned_say_and_blocked_member_held_guidance() {
         let e = Ends::new(MemberRole::Worker);
-        let lead2 = member_on(&e.rt, &e.project, "lead2", MemberRole::Lead, "stand", None);
-        e.rt.slots().entry(PaneKey::own(lead2.id)).or_default().live =
-            Some(dummy_live_pane("lead2", "lead2", Telling::new(Way::Typed { enter_after_ms: 0 }, 0, 0)));
+        let guide2 = member_on(&e.rt, &e.project, "guide2", MemberRole::Counsel, "stand", None);
+        e.rt.slots().entry(PaneKey::own(guide2.id)).or_default().live =
+            Some(dummy_live_pane("guide2", "guide2", Telling::new(Way::Typed { enter_after_ms: 0 }, 0, 0)));
         let tid = e.key.task.unwrap();
         let tlabel = cf_proto::board::task_label(tid);
         let pane = e.pane(e.key);
@@ -857,20 +852,18 @@ mod unix_behavior {
         wait_stop_proven(&e, e.key).await;
 
         let chief_pass = pass_of(&e, chief_id(&e));
-        let lead1_pass = pass_of(&e, e.owner);
-        let lead2_pass = pass_of(&e, lead2.id);
 
-        // 1. `Show` accurately populates `owner` & `caller_owns` for Lead1 (owner), Chief, and Lead2.
-        for (who, pass, expect_owns) in
-            [("lead1", &lead1_pass, true), ("chief", &chief_pass, false), ("lead2", &lead2_pass, false)]
-        {
+        let guide2_pass = pass_of(&e, guide2.id);
+
+        // Only the Chief owns the task.
+        for (who, pass, expect_owns) in [("chief", &chief_pass, true), ("guide2", &guide2_pass, false)] {
             let BoardReply::Board { board } =
                 e.rt.handle(Some(pass), Some("p"), None, None, BoardCall::Show { tasks: None }).unwrap()
             else {
                 panic!("expected Board");
             };
             let t = board.tasks.iter().find(|t| t.id == tlabel).unwrap();
-            assert_eq!(t.owner.as_deref(), Some("owner"), "{who}: {t:?}");
+            assert_eq!(t.owner.as_deref(), Some("chief"), "{who}: {t:?}");
             assert_eq!(t.caller_owns, expect_owns, "{who}: {t:?}");
         }
 
@@ -890,7 +883,7 @@ mod unix_behavior {
                 Some(&chief_pass),
                 Some("p"),
                 None,
-                Some("op-chief-non-owner-say"),
+                Some("op-chief-owner-say"),
                 BoardCall::Say {
                     to: "seat".to_owned(),
                     body: "Chief nudging".to_owned(),
@@ -900,13 +893,13 @@ mod unix_behavior {
             .unwrap();
 
         assert!(matches!(chief_say, BoardReply::Message { .. }));
-        assert_eq!(e.stand.launch_count(), launches_before, "non-owner say must not launch worker");
+        assert_eq!(e.stand.launch_count(), launches_before, "owner say must not launch worker");
         let chief_replay =
             e.rt.handle(
                 Some(&chief_pass),
                 Some("p"),
                 None,
-                Some("op-chief-non-owner-say"),
+                Some("op-chief-owner-say"),
                 BoardCall::Say {
                     to: "seat".to_owned(),
                     body: "Chief nudging".to_owned(),
@@ -916,17 +909,6 @@ mod unix_behavior {
             .unwrap();
         assert_eq!(chief_replay, chief_say);
 
-        let lead_say =
-            e.rt.handle(
-                Some(&lead1_pass),
-                Some("p"),
-                None,
-                Some("op-owner-say"),
-                BoardCall::Say { to: "seat".to_owned(), body: "Owner retry".to_owned(), task_id: Some(tlabel) },
-            )
-            .unwrap();
-
-        assert!(matches!(lead_say, BoardReply::Message { .. }));
         e.passes();
         assert_eq!(e.stand.launch_count(), launches_before);
         assert!(e.rt.board.ledger().member_block(e.seat).unwrap().unwrap().attempt.is_none());
@@ -950,4 +932,49 @@ mod unix_behavior {
             assert!(!person_held.contains("cf4 team start"), "{person_held}");
         }
     }
+}
+
+#[tokio::test]
+async fn retired_held_guidance_is_hidden_from_member_reads_without_editing_history() {
+    let tmp = tempfile::tempdir().unwrap();
+    let rt = make_runtime(tmp.path(), Arc::new(ManualClock::at(NOW)));
+    let p = project_with_chief(&rt, tmp.path(), "p");
+    let ledger = rt.board.ledger();
+    let chief = ledger.chief(p.id).unwrap().unwrap();
+    let worker = member_on(&rt, &p, "w1", MemberRole::Worker, "mock", None);
+    let task = routed_task_on(&rt, &p, &worker).task.unwrap();
+    let grant = issue_grant(&rt, &chief, None, "chief");
+    let body = format!("T-{task} is on hold with @w1: @w1 cannot run now and is blocked until the user allows an attempt that succeeds. A note does not retry it. Reassign T-{task} by role and tier, keeping its progress, notes and questions, cancel it, or tell the user if it is needed sooner.");
+    let note = ledger
+        .message_add(
+            &cf_ledger::NewMessage {
+                project_id: p.id,
+                from: Party::Board,
+                to: Party::Member(chief.id),
+                task_id: Some(task),
+                kind: cf_proto::MessageKind::Note,
+                body: &body,
+                reply_to: None,
+                subject_member_id: Some(worker.id),
+            },
+            NOW,
+        )
+        .unwrap();
+    let read = || rt.handle(Some(&grant), Some("p"), None, Some("read"), BoardCall::Inbox).unwrap();
+    let reply = read();
+    assert_eq!(read(), reply);
+    let BoardReply::Inbox { messages, .. } = reply else { panic!() };
+    assert_eq!(messages.len(), 1);
+    assert!(!messages[0].body.contains("Reassign"));
+    assert!(messages[0].body.contains("You can cancel"));
+    assert_eq!(ledger.message(note.id).unwrap().unwrap().body, body);
+    let mut original = ledger.message(note.id).unwrap().unwrap();
+    original.from = Party::Person;
+    let message = rt.board.message_view(&original).unwrap();
+    let BoardReply::LogPage { messages, .. } =
+        views::scope_reply(&Caller::Member(chief), BoardReply::LogPage { messages: vec![message], has_more: false })
+    else {
+        panic!()
+    };
+    assert_eq!(messages[0].body, body);
 }

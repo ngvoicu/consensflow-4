@@ -7,7 +7,7 @@ import type { MemoryTopic } from "./MemoryTopic";
 import type { MemoryVerdict } from "./MemoryVerdict";
 
 /**
- * Optional memory contribution attached to `BoardCall::TaskFinish` or `BoardCall::TaskCheck`.
+ * Optional memory contribution attached to `BoardCall::TaskFinish`.
  * Unknown fields are rejected so callers never silently drop fields.
  */
 export type MemoryContribution = { kind: MemoryKind, topic: MemoryTopic, 

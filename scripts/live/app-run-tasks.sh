@@ -1,6 +1,6 @@
 # shellcheck shell=sh
 # The two-task scenario of scripts/live/app-run.sh (SCENARIO=tasks), sourced by it after step 1 (the
-# team: one Lead and one standard team member of ROLE, here an architect, made in New project).
+# team: the Chief and one standard team member of ROLE, here an architect, made in New project).
 # A terminal per task (the team spec's phase 5), in the built window:
 #   T2  the owner gives two members work concurrently, one by role and tier, one by name.
 #       each starts in a terminal of its own, opened from its card;
@@ -27,7 +27,6 @@
 
 M1=w1
 M2=w2
-[ "$ROLE" != designer ] || fail "SCENARIO=tasks requires a tiered role"
 task_member() {
   case "$1" in
     "$T1") echo "$M1" ;;

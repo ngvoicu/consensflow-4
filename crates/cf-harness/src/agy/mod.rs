@@ -42,9 +42,9 @@ const FLAGS: &[Flag] = &[
               answered the terminal's own agent with an HTTP 404 (agy tries none again by itself) \
               and no sub-agent or command of the turn's is still at work: nothing is typed or run \
               again, and any other error ends the turn as it did. When keeping a conversation or \
-              for a Chief, a lead or a Counsel, the hooks also tell the board agy's conversation \
+              for the Chief or Counsel, the hooks also tell the board agy's conversation \
               as a session starts (`SessionStart`) and at each turn's first model call \
-              (`PreInvocation`). For a Chief, a lead or a Counsel, that `PreInvocation` hook runs \
+              (`PreInvocation`). For the Chief or Counsel, that `PreInvocation` hook runs \
               `cf4 session-role --turn`, which hands the turn what changed of the team since its \
               conversation was last told (the whole team, the first time), and a word to read its \
               role brief first where its session was not given it as it is now, whether the person \
@@ -157,7 +157,7 @@ impl Harness for Agy {
             id: "agy",
             display_name: "Antigravity",
             program: "agy",
-            capabilities: HarnessCapabilities { can_generate_images: true, supports_mcp: false },
+            capabilities: HarnessCapabilities { supports_mcp: false },
             install: InstallPaths {
                 home_dirs: &[&[".local", "bin"]],
                 windows_local_dir: Some(&["agy", "bin"]),
@@ -1482,7 +1482,7 @@ gemini-3.6-flash-medium        Gemini 3.6 Flash (Medium)\n\
         }
     }
 
-    /// `BCC-05`: a Chief's, a lead's or a Counsel's own terminal (`pre_turn`) has hooks.json
+    /// `BCC-05`: a standing terminal (`pre_turn`) has hooks.json
     /// written, kept conversation or not, its `PreInvocation` running `cf4 session-role --turn`
     /// (which tells the session too) and its `SessionStart` still the quiet capture.
     #[cfg(unix)]

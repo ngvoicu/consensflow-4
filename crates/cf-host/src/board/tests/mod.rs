@@ -259,6 +259,15 @@ pub(super) fn project_with_chief(rt: &BoardRuntime, tmp: &Path, slug: &str) -> c
     project
 }
 
+/// Keep the Chief running so notices do not trigger extra launches in stop and recovery tests.
+#[cfg(unix)]
+fn running_chief(rt: &BoardRuntime, project: &cf_ledger::Project) -> i64 {
+    let chief = member_on(rt, project, "chief", MemberRole::Chief, "stand", None);
+    let live = dummy_live_pane("chief", "chief", Telling::new(Way::Typed { enter_after_ms: 250 }, 0, 0));
+    rt.slots().entry(PaneKey::own(chief.id)).or_default().live = Some(live);
+    chief.id
+}
+
 /// A member of a new project's team, on `harness`.
 fn spec(name: &str, role: MemberRole, harness: &str) -> cf_proto::board::MemberSpec {
     cf_proto::board::MemberSpec {
@@ -290,7 +299,7 @@ pub(super) fn member_on(
                 name,
                 role,
                 roles: &[],
-                tier: role.has_tier().then_some(Tier::Standard),
+                tier: role.takes_tasks().then_some(Tier::Standard),
                 harness,
                 model,
                 model_name: None,
@@ -317,7 +326,7 @@ pub(super) fn routed_task_on(rt: &BoardRuntime, p: &cf_ledger::Project, member: 
     let ledger = rt.board.ledger();
     let task = ledger.task_add(p.id, "Build", "Build it.", 2).unwrap();
     ledger
-        .task_set_route(task.id, Some(cf_ledger::Route { role: member.role, tier: member.tier, asked: None }))
+        .task_set_route(task.id, Some(cf_ledger::Route { role: member.role, tier: member.tier.unwrap(), asked: None }))
         .unwrap();
     ledger.task_set_assignee(task.id, Some(member.id), 3).unwrap();
     ledger.task_set_state(task.id, cf_proto::TaskState::Working, 3).unwrap();

@@ -469,8 +469,7 @@ impl BoardRuntime {
     /// it is tried once for that Try again. Passed over (and forgotten): a terminal no longer in
     /// its error, one of a member gone, stopped or of a paused project, and one whose member is
     /// on an operative hold: it is not armed again, for no timer restarts it (`QM-11`). One with
-    /// nothing to read and no task under way (a Chief's or a lead's, whose workers' results and
-    /// questions come later) waits for the first thing that arrives.
+    /// nothing to read and no task under way waits for the first thing that arrives.
     pub(super) fn quota_recoveries_due(&self) -> Vec<(PaneKey, String)> {
         let due: Vec<(PaneKey, String)> = {
             let mut slots = self.slots();
@@ -791,11 +790,11 @@ impl BoardRuntime {
         let ledger = self.board.ledger();
         // Whoever leads the member: the person, or the owner of the work it holds there. The
         // board's rule says who that is.
-        let from_who_leads_it =
+        let from_supervisor =
             match (newest.and_then(|id| ledger.message(id).ok().flatten()), ledger.member(key.member).ok().flatten()) {
                 (Some(message), Some(member)) => {
                     let member = cf_ledger::Member { scope: key.task, ..member };
-                    self.board.leads_it(&member, message.from).unwrap_or(false)
+                    self.board.from_supervisor(&member, message.from).unwrap_or(false)
                 }
                 _ => false,
             };
@@ -808,7 +807,7 @@ impl BoardRuntime {
                 return;
             }
             slot.newest_seen = newest;
-            if !from_who_leads_it {
+            if !from_supervisor {
                 return;
             }
             let retry = rate_error(slot);
@@ -886,11 +885,11 @@ impl BoardRuntime {
                 self.start_as_new(key);
             }
         }
-        // A Switch that waits for its Chief's or lead's turn to end.
+        // A Switch that waits for its Chief's or Counsel's turn to end.
         for (member_id, _) in self.board.ledger().switches().unwrap_or_default() {
             self.switch_when_at_rest(member_id);
         }
-        // A Chief or a lead changed within its harness, once its terminal is at rest; and one
+        // A Chief or a Counsel changed within its harness, once its terminal is at rest; and one
         // whose terminal that change ended, once that end is looked at.
         let changed: Vec<i64> = self
             .slots()

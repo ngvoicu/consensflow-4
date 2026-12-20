@@ -194,7 +194,7 @@ pub struct RefusalProvenance {
     pub resolution: Resolution,
     /// Who it went to, while that member's row is there.
     pub to_member_id: Option<i64>,
-    /// Who moved it: [`Party::Board`] for a move an earlier build made of its own.
+    /// Who moved it. [`Party::Board`] also covers historical moves whose requester was removed.
     pub by: Party,
     /// When it was moved; none where no build wrote it down.
     pub resolved_at_ms: Option<u64>,

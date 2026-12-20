@@ -302,7 +302,6 @@ async fn member_mcp_desktop_call_reaches_real_host_desktop_dispatch() {
         tier: Some(Tier::Standard),
         after: None,
         needs: None,
-        for_feature: None,
         checks: None,
         blind: false,
     };

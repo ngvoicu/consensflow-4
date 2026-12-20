@@ -47,7 +47,7 @@ const makeMember = (name: string, over: Partial<MemberView> = {}): MemberView =>
   note: null,
   availability: { state: "available" as const },
   terminals: [],
-  tier: over.role === "chief" || over.role === "lead" ? null : "standard",
+  tier: over.role === "chief" || over.role === "counsel" ? null : "standard",
   ...over,
 });
 
@@ -59,7 +59,6 @@ const makeTask = (id: string, assignee: string | null): TaskView => ({
   assignee,
   result: null,
   changedAtMs: 0,
-  checked: null,
   routed: null,
 });
 

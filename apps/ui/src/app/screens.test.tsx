@@ -36,7 +36,7 @@ const member = (name: string, over: Partial<MemberView> = {}): MemberView => ({
   unread: 0,
   held: null,
   stopped: false, startedOn: null, restartsAtRest: false, switchingTo: null, atRest: false, note: null, availability: { state: "available" as const }, terminals: [],
-  tier: over.role === "chief" || over.role === "lead" ? null : "standard",
+  tier: over.role === "chief" || over.role === "counsel" ? null : "standard",
   ...over,
 });
 const chief = (over: Partial<MemberView> = {}) => member("chief", { role: "chief", harness: "claude", model: "opus", ...over });
@@ -48,7 +48,6 @@ const task = (n: number, state: TaskState, assignee: string | null, over: Partia
   assignee,
   result: null,
   changedAtMs: 0,
-  checked: null,
   routed: null,
   ...over,
 });
@@ -89,22 +88,21 @@ describe("the board", () => {
     expect(text(page.querySelector(".group-count"))).toBe("1 member");
   });
 
-  it("groups distinct roles into separate bands (Leads first) with independent folding and backup badges", () => {
+  it("groups distinct roles into separate bands with independent folding and tier badges", () => {
     const team = [
-      member("d1", { role: "designer", tier: null }),
+      member("d1", { role: "designer", tier: "standard" }),
       member("w-light", { role: "worker", tier: "light" }),
-      member("w-crit-bk", { role: "worker", tier: "critical"}),
+      member("w-crit-bk", { role: "worker", tier: "critical" }),
       member("w-crit", { role: "worker", tier: "critical" }),
-      member("lead1", { role: "lead", tier: null }),
       member("r1", { role: "reviewer", tier: "complex" }),
     ];
     const page = drawn(<BoardPage bridge={bridge} board={board([chief(), ...team])} actions={actions()} />);
-    expect(texts(page, ".group-name")).toEqual(["Leads", "Workers", "Reviewers", "Image designers"]);
+    expect(texts(page, ".group-name")).toEqual(["Workers", "Reviewers", "Image designers"]);
     // Within a tier workers retain board order.
     expect(texts(page, "tbody[data-group='worker'] tr[data-member] .row-name")).toEqual(["@w-crit-bk", "@w-crit", "@w-light"]);
     expect(text(page.querySelector("tr[data-member='w-crit-bk'] .row-meta"))).toContain("critical worker");
-    expect(page.querySelector("tr[data-member='lead1']")?.getAttribute("data-lead-index")).toBeNull();
-    // Folding only the Workers band keeps Leads/Reviewers/Image designers open.
+    expect(text(page.querySelector("tr[data-member='d1'] .row-meta"))).toContain("standard image designer");
+    // Folding only the Workers band keeps Reviewers/Image designers open.
     localStorage.setItem("cf4.layout.board.groups.p", JSON.stringify(["worker"]));
     const foldedPage = drawn(<BoardPage bridge={bridge} board={board([chief(), ...team])} actions={actions()} />);
     expect(foldedPage.querySelector("tbody[data-group='worker'] .fold-group")?.getAttribute("aria-expanded")).toBe("false");
@@ -173,7 +171,7 @@ describe("the board", () => {
       task(1, "working", "w1"),
       task(2, "done", "w1"),
       task(3, "finished", "w1"),
-      task(4, "checked", "w1"),
+      task(4, "finished", "w1"),
       task(5, "lined", "w2", { needs: ["T-1", "T-2", "T-3", "T-4"], continueFrom: "T-1" }),
       task(6, "backlog", null, { needs: ["T-7"] }),
       task(8, "lined", null, { needs: ["T-3", "T-4"], routed: { role: "worker", tier: "standard", asked: null }, continueFrom: "T-3" }),
@@ -192,7 +190,7 @@ describe("the board", () => {
     const tasks = [
       task(1, "cancelled", "w1", { needs: ["T-8"] }),
       task(2, "finished", "w1", { needs: ["T-8"] }),
-      task(3, "checked", "w1", { needs: ["T-8"] }),
+      task(3, "finished", "w1", { needs: ["T-8"] }),
       task(4, "lined", "w1", { needs: ["T-5", "T-6", "T-7", "T-1"], continueFrom: "T-7" }),
     ];
     const page = drawn(<BoardPage bridge={bridge} board={board([member("w1")], tasks)} actions={actions()} />);
@@ -205,16 +203,16 @@ describe("the board", () => {
   it("badges a partial or blocked outcome beside the card's state or result, and says nothing of a success (TO-03)", () => {
     const tasks = [
       task(1, "finished", "w1", { outcome: "partial" }),
-      task(2, "checked", "w1", { outcome: "blocked" }),
+      task(2, "finished", "w1", { outcome: "blocked" }),
       task(3, "done", "w1", { outcome: "blocked", result: "push refused" }),
       task(4, "finished", "w2", { outcome: "success" }),
       task(5, "finished", "w2"),
-      task(6, "checked", "w2", { outcome: "success" }),
+      task(6, "finished", "w2", { outcome: "success" }),
       task(7, "done", "w2", { result: "3 tests added" }),
-      task(8, "finished", "lead1", { outcome: "partial" }),
-      task(9, "done", "lead1", { outcome: "partial" }),
+      task(8, "finished", "d1", { outcome: "partial" }),
+      task(9, "done", "d1", { outcome: "partial" }),
     ];
-    const team = [member("lead1", { role: "lead" }), member("w1"), member("w2")];
+    const team = [member("d1", { role: "designer", tier: "standard" }), member("w1"), member("w2")];
     const page = drawn(<BoardPage bridge={bridge} board={board(team, tasks)} actions={actions()} />);
     const card = (id: string) => [...page.querySelectorAll(".card")].find((one) => text(one.querySelector(".card-number")) === id)!;
     const badge = (id: string) => card(id).querySelector(".outcome-badge");
@@ -222,10 +220,10 @@ describe("the board", () => {
     expect(tasks.map((one) => badge(one.id)?.getAttribute("data-outcome") ?? null)).toEqual([
       "partial", "blocked", "blocked", null, null, null, null, "partial", "partial",
     ]);
-    // A worker's finished task has no mark of its own: the badge alone stands there.
+    // A finished task has no extra state mark of its own: the outcome badge alone stands there.
     expect(text(card("T-1").querySelector(".card-mark"))).toBe("Outcome: Partial");
-    expect(text(card("T-2").querySelector(".card-mark"))).toBe("Checked by Chief Outcome: Blocked");
-    expect(text(card("T-8").querySelector(".card-mark"))).toBe("Finished by lead Outcome: Partial");
+    expect(text(card("T-2").querySelector(".card-mark"))).toBe("Outcome: Blocked");
+    expect(text(card("T-8").querySelector(".card-mark"))).toBe("Outcome: Partial");
     // Done, it heads the result it was said of, and no mark is added.
     expect(text(card("T-3").querySelector(".card-result"))).toBe("Outcome: Blocked push refused");
     expect(text(card("T-9").querySelector(".card-result"))).toBe("Outcome: Partial Done");
@@ -234,14 +232,14 @@ describe("the board", () => {
     expect(page.querySelector("tr[data-member='w2'] .outcome-badge")).toBeNull();
     expect(card("T-4").querySelector(".card-mark")).toBeNull();
     expect(card("T-5").querySelector(".card-mark")).toBeNull();
-    expect(text(card("T-6").querySelector(".card-mark"))).toBe("Checked by Chief");
+    expect(card("T-6").querySelector(".card-mark")).toBeNull();
     expect(text(card("T-7").querySelector(".card-result"))).toBe("3 tests added");
   });
 
   it("shows a partial or blocked prerequisite as an unmet need on its dependent's card, with how it came out (TO-03)", () => {
     const tasks = [
       task(1, "finished", "w1", { outcome: "partial" }),
-      task(2, "checked", "w1", { outcome: "blocked" }),
+      task(2, "finished", "w1", { outcome: "blocked" }),
       task(3, "finished", "w1", { outcome: "success" }),
       task(4, "lined", "w2", { needs: ["T-1", "T-2", "T-3"] }),
       // Shortened, what holds it stays in view ahead of what it only waits for.
@@ -256,7 +254,7 @@ describe("the board", () => {
     const tasks = [
       task(1, "finished", "w1", { outcome: "blocked" }),
       task(2, "finished", "w1", { outcome: "partial" }),
-      task(3, "checked", "w1", { outcome: "blocked" }),
+      task(3, "finished", "w1", { outcome: "blocked" }),
       task(4, "finished", "w1", { outcome: "success" }),
       ...[5, 6, 7, 8].map((n) => task(n, "finished", "w2")),
     ];
@@ -277,39 +275,6 @@ describe("the board", () => {
     expect(text(cell?.querySelector(".stack-count"))).toBe("5");
   });
 
-  it("says whose a lead's feature's state is: finished by the lead, checked by the Chief, or sent back", () => {
-    const lead = member("lead1", { role: "lead" });
-    const page = drawn(
-      <BoardPage
-        bridge={bridge}
-        board={board(
-          [chief(), lead, member("w1")],
-          [
-            task(1, "checked", "lead1", { checked: { by: "chief", what: "read hello.txt: hi" } }),
-            task(3, "finished", "lead1"),
-            task(5, "reopened", "lead1"),
-            task(2, "finished", "w1"),
-          ],
-        )}
-        actions={actions()}
-      />,
-    );
-    const markOf = (id: string) => {
-      const card = [...page.querySelectorAll(".card")].find((one) => one.querySelector(".card-number")?.textContent === id);
-      return card?.querySelector(".card-mark")?.textContent ?? null;
-    };
-    expect(markOf("T-1")).toBe("Checked by Chief");
-    expect(markOf("T-3")).toBe("Finished by lead");
-    expect(markOf("T-5")).toBe("Reopened");
-    // A worker's accepted task is finished, and says nothing more.
-    expect(markOf("T-2")).toBeNull();
-    // Checked is shown with the finished, and a feature sent back with the work under way.
-    const columnOf = (id: string) =>
-      [...page.querySelectorAll("td[data-state]")].find((cell) => [...cell.querySelectorAll(".card-number")].some((n) => n.textContent === id))?.getAttribute("data-state");
-    expect(columnOf("T-1")).toBe("finished");
-    expect(columnOf("T-5")).toBe("working");
-  });
-
   it("shows a question in a terminal apart from what was written to you, and no approval of the board's", () => {
     const blocked = member("w1", { running: true, status: { state: "blocked", kind: "permission", msg: "approve Bash: npm test" } });
     const page = drawn(<BoardPage bridge={bridge} board={{ ...board([chief(), blocked]), unreadForYou: 1 }} actions={actions()} />);
@@ -318,10 +283,10 @@ describe("the board", () => {
     expect(text(page.querySelector(".foryou-status"))).toBe("2 waiting");
   });
 
-  it("says of a lead that it is a lead", () => {
-    const page = drawn(<BoardPage bridge={bridge} board={board([chief(), member("lead1", { role: "lead" }), member("w1")])} actions={actions()} />);
-    expect(texts(page, "tr[data-member] .row-meta")).toEqual(["lead · Codex · small", "standard worker · Codex · small"]);
-    expect(page.querySelector("tr[data-member='lead1']")?.getAttribute("data-role")).toBe("lead");
+  it("says of an image designer that it is a tiered image designer", () => {
+    const page = drawn(<BoardPage bridge={bridge} board={board([chief(), member("d1", { role: "designer", tier: "complex" }), member("w1")])} actions={actions()} />);
+    expect(texts(page, "tr[data-member] .row-meta")).toEqual(["standard worker · Codex · small", "complex image designer · Codex · small"]);
+    expect(page.querySelector("tr[data-member='d1']")?.getAttribute("data-role")).toBe("designer");
   });
 
   it("offers to show a worker's terminal, or to hide the one that is shown", () => {
@@ -416,12 +381,12 @@ describe("a terminal's card", () => {
     expect(text(page.querySelector(".terminal-meta"))).toBe("Claude Code · opus");
   });
 
-  it("gives a lead direct input with no switch on it and a Hide button when revealed", () => {
-    const page = card(member("lead1", { role: "lead" }));
-    expect(text(page.querySelector(".terminal-name"))).toBe("@lead1");
+  it("gives an image designer direct input with no switch on it and a Hide button when revealed", () => {
+    const page = card(member("d1", { role: "designer", tier: "standard" }));
+    expect(text(page.querySelector(".terminal-name"))).toBe("@d1");
     expect(page.querySelector("[role='switch']")).toBeNull();
-    expect(page.querySelector(".terminal-head .icon-button")?.getAttribute("aria-label")).toBe("Hide @lead1's terminal");
-    expect(page.querySelector(".terminal-card")?.getAttribute("data-role")).toBe("lead");
+    expect(page.querySelector(".terminal-head .icon-button")?.getAttribute("aria-label")).toBe("Hide @d1's terminal");
+    expect(page.querySelector(".terminal-card")?.getAttribute("data-role")).toBe("designer");
   });
 
   it("shows stacked Counsels in CounselColumn with a vertical divider", () => {
@@ -432,16 +397,15 @@ describe("a terminal's card", () => {
     expect(page.querySelectorAll(".counsel-divider")).toHaveLength(1);
   });
 
-  it("hides non-revealed running Leads in TerminalsColumn without unmounting them", () => {
-    const lead1 = member("lead1", { role: "lead", tier: null, paneId: "p-l1", running: true });
-    const lead2 = member("lead2", { role: "lead", tier: null, paneId: "p-l2", running: true });
+  it("renders only revealed task-taking terminals in TerminalsColumn", () => {
+    const w1 = member("w1", { paneId: "p-w1", running: true });
+    const d1 = member("d1", { role: "designer", tier: "standard", paneId: "p-d1", running: true });
     const page = drawn(
       <TerminalsColumn
         bridge={bridge}
-        board={board([chief(), lead1, lead2])}
-        leads={[lead1, lead2]}
-        shown={["lead1"]}
-        workers={[]}
+        board={board([chief(), w1, d1])}
+        shown={["w1", "d1"]}
+        workers={[w1, d1]}
         open
         since={1}
         lit={null}
@@ -455,9 +419,9 @@ describe("a terminal's card", () => {
         onChanged={nothing}
       />,
     );
-    expect(text(page.querySelector(".col-title"))).toBe("Terminals (1)");
-    expect(page.querySelector(".terminal-card[data-member='lead1']")?.hasAttribute("hidden")).toBe(false);
-    expect(page.querySelector(".terminal-card[data-member='lead2']")?.hasAttribute("hidden")).toBe(true);
+    expect(text(page.querySelector(".col-title"))).toBe("Terminals (2)");
+    expect(page.querySelector(".terminal-card[data-member='w1']")?.hasAttribute("hidden")).toBe(false);
+    expect(page.querySelector(".terminal-card[data-member='d1']")?.hasAttribute("hidden")).toBe(false);
   });
 
   it("takes direct input immediately for a worker without a read-only switch, and can be hidden", () => {
@@ -488,15 +452,14 @@ describe("a terminal's card", () => {
     expect(texts(free, ".terminal-tools .quiet-button")).toEqual(["History"]);
   });
 
-  it("hides individual Start buttons on Chief, Lead, and Worker terminals while the project is paused", () => {
-    const pausedLead = member("lead1", { role: "lead", tier: null, off: "paused", held: "the project is paused; resume it with: cf4 project resume" });
+  it("hides individual Start buttons on Chief, Counsel, and Worker terminals while the project is paused", () => {
+    const pausedWorker = member("w1", { off: "paused", held: "the project is paused; resume it with: cf4 project resume" });
     const pausedTerm = drawn(
       <TerminalsColumn
         bridge={bridge}
-        board={{ ...board([chief(), pausedLead]), project: { slug: "p", name: "p", dir: "/p", description: null, paused: true } }}
-        leads={[pausedLead]}
-        shown={["lead1"]}
-        workers={[]}
+        board={{ ...board([chief(), pausedWorker]), project: { slug: "p", name: "p", dir: "/p", description: null, paused: true } }}
+        shown={["w1"]}
+        workers={[pausedWorker]}
         open
         since={1}
         lit={null}
@@ -559,27 +522,14 @@ describe("a terminal's card", () => {
 describe("a task's drawer", () => {
   const drawer = (one: TaskView, members: MemberView[] = [chief(), member("w1"), member("w2")]) => drawn(<TaskDrawer bridge={bridge} board={board(members, [one])} task={one} onClose={nothing} onChanged={nothing} />);
 
-  it("shows a lead's checked feature with what the Chief verified, and offers no accept", () => {
-    const page = drawer(task(1, "checked", "lead1", { result: "hello.txt holds hi", checked: { by: "chief", what: "read hello.txt: 2 bytes, hi" } }), [chief(), member("lead1", { role: "lead" })]);
-    expect(text(page.querySelector(".drawer-meta"))).toContain("Checked by Chief");
-    expect(text(page.querySelector("[data-section='checked'] .drawer-text"))).toBe("read hello.txt: 2 bytes, hi");
-    expect(page.querySelector("[data-accept]")).toBeNull();
-    const finished = drawer(task(3, "finished", "lead1"), [chief(), member("lead1", { role: "lead" })]);
-    expect(text(finished.querySelector(".drawer-meta"))).toContain("Finished by lead");
-  });
-
-  it("omits Record what you verified and Send it back to @lead forms on a lead's finished feature", () => {
-    const finished = drawer(task(1, "finished", "lead1", { result: "hello.txt holds hi" }), [member("lead1", { role: "lead" }), member("w1")]);
+  it("shows Brief, Discussion and Result in place and omits rework forms on a finished task", () => {
+    const finished = drawer(task(1, "finished", "w1", { result: "hello.txt holds hi" }), [chief(), member("w1")]);
     // The discussion loads in place between the brief and result.
     expect(texts(finished, ".drawer-body .drawer-section-head")).toEqual(["Brief", "Discussion", "Result"]);
     expect(finished.querySelector("[role='tablist']")).toBeNull();
     expect(finished.querySelector("[data-section='discussion']")?.getAttribute("aria-busy")).toBe("true");
     expect(finished.querySelector("[data-section='check']")).toBeNull();
     expect(finished.querySelector("[data-section='rework']")).toBeNull();
-    // A worker's accepted task offers neither as well.
-    const accepted = drawer(task(2, "finished", "w1"), [member("lead1", { role: "lead" }), member("w1")]);
-    expect(accepted.querySelector("[data-section='check']")).toBeNull();
-    expect(accepted.querySelector("[data-section='rework']")).toBeNull();
   });
 
   it("says how the task stands and who holds it", () => {
@@ -602,8 +552,8 @@ describe("a task's drawer", () => {
     expect(text(page.querySelector("[data-section='result'] .drawer-text"))).toBe("done it");
   });
 
-  it("offers a task nobody holds to be given to a worker, and never to the Chief or a lead", () => {
-    const page = drawer(task(1, "backlog", null), [chief(), member("lead1", { role: "lead" }), member("w1"), member("w2")]);
+  it("offers a task nobody holds to be given to a taking role, and never to the Chief or Counsel", () => {
+    const page = drawer(task(1, "backlog", null), [chief(), member("counsel", { role: "counsel", tier: null }), member("w1"), member("w2")]);
     expect(texts(page, ".drawer-actions option")).toEqual(["@w1 · Codex", "@w2 · Codex"]);
     expect(texts(page, ".drawer-actions .primary-button")).toEqual(["Give it to this worker"]);
     expect(text(page.querySelector(".drawer-meta"))).toBe("Backlog · unassigned");
@@ -696,26 +646,27 @@ describe("a project's menu and its dialogs", () => {
     expect(empty.querySelector("input")?.getAttribute("value")).toBe("");
   });
 
-  it("shows Chief + Counsels in Leadership and Leads + taking roles in Team slots in Project settings", () => {
-    const members = [member("w1", { args: ["-a", "never"] }), chief(), member("lead1", { role: "lead" }), member("w2", { harness: "pi", model: null, tier: "complex" })];
+  it("shows Chief + Counsels in Leadership and all six taking roles in one Team slots table in Project settings", () => {
+    const members = [member("w1", { args: ["-a", "never"] }), chief(), member("d1", { role: "designer", tier: "standard" }), member("w2", { harness: "pi", model: null, tier: "complex" })];
     const page = drawn(<ProjectSettingsDialog bridge={bridge} board={board(members)} onChanged={nothing} onClose={nothing} />);
     expect(page.querySelector("dialog.dialog-wide")).not.toBeNull();
     expect(text(page.querySelector("h2"))).toBe("Project settings");
     expect(texts(page, "legend")).toEqual(["Leadership", "Team slots"]);
-    // Only Chief and Counsels live in Leadership; Leads live in Team slots.
+    // Only Chief and Counsels live in Leadership; all six taking roles live in the one tier table.
     expect([...page.querySelectorAll(".leader-card")].map((one) => one.getAttribute("data-member"))).toEqual(["chief"]);
     expect(page.querySelector(".leader-card[data-role='chief'] .slot-fire")).toBeNull();
-    // Leads hold no tier: their section stands above the tier table, in no cell or column of it.
-    expect(page.querySelector("td[aria-label='the lead slot'], table.slots [data-role='lead'], table.slots [colspan='4']")).toBeNull();
-    expect(page.querySelector("div.slot-band[aria-label='the lead slot'] .slot-card[data-member='lead1']")).not.toBeNull();
-    expect(text(page.querySelector("[aria-label='the lead slot'] .slot-band-title"))).toBe("Leads 1/5");
-    expect(texts(page, "[aria-label='the lead slot'] button[aria-label^='Hire']")).toEqual(["+ Hire"]);
-    expect(text(page.querySelector("[aria-label='the image designer slot'] .slot-band-title"))).toBe("image designer 0/1");
-    expect(page.querySelector("td[aria-label='the image designer slot'], table.slots [data-role='designer']")).toBeNull();
-    expect([...page.querySelectorAll(".slot-grid > *")].map((one) => one.getAttribute("data-role") ?? one.className)).toEqual(["lead", "slots-scroll", "designer"]);
-    // The tier headings stand directly above Worker.
+    expect(page.querySelector(".slot-band, [data-role='lead'], table.slots [colspan='4']")).toBeNull();
+    expect([...page.querySelectorAll(".slot-grid > *")].map((one) => one.getAttribute("data-role") ?? one.className)).toEqual(["slots-scroll"]);
     expect(texts(page, "table.slots thead th")).toEqual(["Role", "critical", "complex", "standard", "light"]);
-    expect(page.querySelector("table.slots tbody tr")?.getAttribute("data-role")).toBe("worker");
+    expect([...page.querySelectorAll("table.slots tbody tr[data-role]")].map((tr) => tr.getAttribute("data-role"))).toEqual([
+      "worker",
+      "frontend",
+      "architect",
+      "reviewer",
+      "tester",
+      "designer",
+    ]);
+    expect(page.querySelector("td[aria-label='the standard image designer slot'] .slot-card[data-member='d1']")).not.toBeNull();
     expect(texts(page, "td[aria-label='the standard worker slot'] .slot-card .member-meta")).toEqual(["Codex · small · args: -a never", "ready"]);
     expect(texts(page, "td[aria-label='the complex worker slot'] .slot-card .member-meta")).toEqual(["Pi · default model", "ready"]);
     expect(page.querySelector("button[aria-label='Edit w1']")).not.toBeNull();
@@ -735,7 +686,7 @@ describe("a project's menu and its dialogs", () => {
     expect(texts(counsels(3), ".leader-empty button")).toEqual([]);
   });
 
-  it("asks for a new project's folder, mandatory Chief + optional Counsels, and team slots (incl. Leads) below", () => {
+  it("asks for a new project's folder, mandatory Chief + optional Counsels, and all six taking roles below", () => {
     const page = drawn(<NewProjectDialog bridge={bridge} onStarted={nothing} onClose={nothing} />);
     expect(page.querySelector("dialog.dialog-wide")).not.toBeNull();
     expect(text(page.querySelector("h2"))).toBe("New project");
@@ -746,14 +697,19 @@ describe("a project's menu and its dialogs", () => {
     // Mandatory Chief cannot be removed; Counsel empty well offers Hire Counsel (0/3).
     expect(page.querySelector(".leader-card[data-role='chief'] .slot-fire")).toBeNull();
     expect(texts(page, ".leader-empty button")).toEqual(["Hire Counsel"]);
-    // Team slots open in the same three parts as Project settings: Leads, the tier table from Worker down, image designer.
-    expect(page.querySelector("td[aria-label='the lead slot'], table.slots [data-role='lead'], table.slots [data-role='designer'], table.slots [colspan='4']")).toBeNull();
-    expect([...page.querySelectorAll(".slot-grid > *")].map((one) => one.getAttribute("data-role") ?? one.className)).toEqual(["lead", "slots-scroll", "designer"]);
-    expect(text(page.querySelector("[aria-label='the lead slot'] .slot-band-title"))).toBe("Leads 0/5");
-    expect(texts(page, "div.slot-band[aria-label='the lead slot'] button")).toEqual(["Hire"]);
-    expect(text(page.querySelector("[aria-label='the image designer slot'] .slot-band-title"))).toBe("image designer 0/1");
+    // Team slots open in one uniform 6-role × 4-tier table, with zero tier-less bands.
+    expect(page.querySelector(".slot-band, [data-role='lead'], table.slots [colspan='4']")).toBeNull();
+    expect([...page.querySelectorAll(".slot-grid > *")].map((one) => one.getAttribute("data-role") ?? one.className)).toEqual(["slots-scroll"]);
     expect(texts(page, "table.slots thead th")).toEqual(["Role", "critical", "complex", "standard", "light"]);
-    expect(page.querySelector("table.slots tbody tr")?.getAttribute("data-role")).toBe("worker");
+    expect([...page.querySelectorAll("table.slots tbody tr[data-role]")].map((tr) => tr.getAttribute("data-role"))).toEqual([
+      "worker",
+      "frontend",
+      "architect",
+      "reviewer",
+      "tester",
+      "designer",
+    ]);
+    expect(texts(page, "td[aria-label='the standard image designer slot'] button")).toEqual(["Hire"]);
     expect([...page.querySelectorAll("button")].some((one) => one.textContent === "Add a worker" || one.textContent === "Suggest a team")).toBe(false);
     expect(text(page.querySelector("form"))).not.toContain("copy of the project");
     expect(texts(page, ".dialog-actions button")).toEqual(["Cancel", "Start project"]);
@@ -769,7 +725,7 @@ describe("a project's menu and its dialogs", () => {
       "architect / advisor: researches, analyzes, and advises, read-only by default; on design work, may write design documents, schemas, contracts, and module skeletons",
       "reviewer: reviews finished work and reports numbered findings",
       "tester: runs checks and writes requested tests",
-      "image designer: generates images with Codex or Antigravity (no tier; max 1)",
+      "image designer: generates and iterates on images and visual assets",
     ]);
     const tier = page.querySelector<HTMLSelectElement>("select[aria-label='Tier of worker 1']");
     expect(tier?.hasAttribute("required")).toBe(true);
@@ -784,8 +740,8 @@ describe("a project's menu and its dialogs", () => {
 
   it("marks a harness that is not found on this computer, and shows one the host does not list as it is", () => {
     const harnesses = [
-      { id: "claude", displayName: "Claude Code", installed: true, canGenerateImages: false, supportsMcp: true },
-      { id: "devin", displayName: "Devin", installed: false, canGenerateImages: false, supportsMcp: false },
+      { id: "claude", displayName: "Claude Code", installed: true, supportsMcp: true },
+      { id: "devin", displayName: "Devin", installed: false, supportsMcp: false },
     ];
     const page = drawn(<MemberFields draft={{ name: "w1", harness: "gone", model: "", effort: "", read: null, args: [], role: "worker", tier: "" }} harnesses={harnesses} models={{ reads: {}, refresh: nothing }} onChange={nothing} about="w1" />);
     expect(texts(page, "select[aria-label='Harness for w1'] option")).toEqual(["Claude Code", "Devin (not found on this computer)", "gone (not found on this computer)"]);

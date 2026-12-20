@@ -366,9 +366,9 @@ export function dragCounselSplit(splits: readonly number[], upper: number, lower
 const PREFIX = "cf4.layout.";
 const key = (name: string) => `${PREFIX}${name}`;
 
-const LEGACY_KEYS = new Set(["col.leads", "col.workers"]);
+const LEGACY_KEYS = new Set(["col.workers"]);
 
-/** Removes obsolete alpha.9 `cf4.layout.*` keys (`leads`/`workers`) once at app load (`CCB-20`). */
+/** Removes obsolete alpha.9 `cf4.layout.*` keys (`workers`) once at app load (`CCB-20`). */
 export function purgeLegacyLayoutKeys(): void {
   try {
     const storage = globalThis.localStorage;
@@ -380,9 +380,7 @@ export function purgeLegacyLayoutKeys(): void {
       const suffix = full.slice(PREFIX.length);
       if (
         LEGACY_KEYS.has(suffix) ||
-        suffix.startsWith("lead-splits.") ||
-        suffix.startsWith("leads.folded.") ||
-        (suffix.startsWith("shares.") && (suffix.includes("leads") || suffix.includes("workers")))
+        (suffix.startsWith("shares.") && suffix.includes("workers"))
       ) {
         toRemove.push(full);
       }

@@ -143,10 +143,8 @@ pub enum LedgerError {
     Unknown(String),
     #[error("the board's store was written by a newer ConsensFlow (layout {found}; this one reads {known})")]
     Newer { found: i64, known: i64 },
-    #[error("the board's store is of an earlier layout of this alpha ({found}), which is not brought up to this one ({known}): move it away and a new one is made")]
+    #[error("Incompatible older alpha database (schema {found}, expected {known}). Move board.sqlite3 and any matching -wal and -shm files to a backup folder to start fresh.")]
     Older { found: i64, known: i64 },
-    #[error("the board's store cannot be brought up to independent team members ({0}): it was left as it was")]
-    Conversion(String),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -199,7 +197,7 @@ pub struct Member {
     pub pass: String,
     /// The person stopped it: its terminal is not started until they start it again.
     pub stopped: bool,
-    /// The work tier of a member that takes tasks; none for a Chief or a lead.
+    /// The work tier of a member that takes tasks; none for a Chief or Counsel.
     pub tier: Option<Tier>,
     /// The effort it runs at, picked from its model's list; the harness's own when none.
     pub effort: Option<String>,
@@ -218,7 +216,7 @@ pub struct Member {
 }
 
 impl Member {
-    /// Whether it is a standing seat: a Chief, a Lead, or a Counsel.
+    /// Whether it is a standing seat: a Chief or Counsel.
     pub fn standing(&self) -> bool {
         self.role.outlives_tasks()
     }
@@ -230,7 +228,7 @@ impl Member {
             return Vec::new();
         }
         let role = self.role.effective();
-        vec![(role, role.has_tier().then(|| self.tier.unwrap_or_default()))]
+        vec![(role, role.takes_tasks().then(|| self.tier.unwrap_or_default()))]
     }
 
     /// Whether it holds the slot of `role` at `tier` (for tier-less roles, any `tier`), pooling
@@ -240,7 +238,8 @@ impl Member {
             return false;
         }
         let role = role.effective();
-        self.role.effective() == role && (!role.has_tier() || self.tier.unwrap_or_default() == tier.unwrap_or_default())
+        self.role.effective() == role
+            && (!role.takes_tasks() || self.tier.unwrap_or_default() == tier.unwrap_or_default())
     }
 }
 
@@ -295,24 +294,17 @@ pub struct Task {
     /// When its state, its worker or its result last changed: for a finished task, when it
     /// was accepted.
     pub changed_at_ms: u64,
-    /// What was recorded as verified of a lead's finished feature, while it is checked.
-    pub check: Option<Check>,
     /// The member it was first given to, whoever has it now.
     pub first_given_to: Option<i64>,
-    /// The role (and tier, when tiered) it was given by, when the board picked its member.
+    /// The role and tier it was given by, when the board picked its member.
     pub route: Option<Route>,
-    /// The lead's feature that spawned this subtask, when given by a lead holding a feature.
-    pub parent_feature_id: Option<i64>,
     /// Global FIFO position assigned when this task entered `Lined`.
     pub lined_seq: Option<i64>,
     /// Earlier task whose archived worker conversation this task continues (`--after`, `A2-04`).
     pub continue_from_task_id: Option<i64>,
-    /// How its work came out, as whoever finished or decided on it said; `None` when nobody
-    /// said, as of every task finished before layout 42 ([`Task::effective_outcome`]).
+    /// The reported outcome, if any. See [`Task::effective_outcome`].
     pub outcome: Option<TaskOutcome>,
-    /// Persisted blind-review isolation flag (`B2`, layout 45): `None` for pre-upgrade legacy
-    /// tasks (unclassified — conservative memory-read denial applies), `Some(false)` for ordinary
-    /// informed tasks, `Some(true)` for explicitly blind review assignments.
+    /// Blind review flag. Unclassified tasks (`None`) cannot read project memory.
     pub blind: Option<bool>,
 }
 
@@ -322,11 +314,10 @@ impl Task {
         self.outcome.unwrap_or_default()
     }
 
-    /// Whether a task that needs this one may start: this one is finished or checked, and came
+    /// Whether a task that needs this one may start: this one is finished and came
     /// out a success. [`Ledger::task_dependencies_unfinished`] is the same rule in the store.
     pub fn satisfies_need(&self) -> bool {
-        matches!(self.state, TaskState::Finished | TaskState::Checked)
-            && self.effective_outcome() == TaskOutcome::Success
+        self.state == TaskState::Finished && self.effective_outcome() == TaskOutcome::Success
     }
 }
 
@@ -354,7 +345,7 @@ pub struct OperationReceipt {
     pub created_at_ms: u64,
 }
 
-/// A move someone asked for, staged before the outgoing terminal is ended and made only on that
+/// A move the person requested, staged before the outgoing terminal is ended and made only on that
 /// stop's proof.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PendingHandoff {
@@ -380,21 +371,12 @@ pub struct MemberCooldown {
     pub reason: String,
 }
 
-/// The role (and optional tier) a task was given by: `tier` is `None` for tier-less roles
-/// (`lead`, `designer`); `asked` records the requested tier when routed to a fallback tier.
+/// The role and tier the board selected. `asked` records the original tier on fallback.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Route {
     pub role: MemberRole,
-    pub tier: Option<Tier>,
+    pub tier: Tier,
     pub asked: Option<Tier>,
-}
-
-/// A check of a lead's feature: what was verified, by whom.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Check {
-    pub what: String,
-    /// The Chief, or the person.
-    pub by: Party,
 }
 
 /// Who a message is from or for.
@@ -448,7 +430,7 @@ pub struct Message {
     pub subject_member_id: Option<i64>,
 }
 
-/// A Chief's or a lead's conversation that a Switch ended (or a worker's archived task
+/// A Chief's conversation that a Switch ended (or a worker's archived task
 /// conversation): kept for its history and `--after` reuse.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EarlierConversation {

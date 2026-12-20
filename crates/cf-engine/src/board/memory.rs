@@ -3,8 +3,7 @@
 //!
 //! Strictly model-free Variant A: pure-Rust diacritic/case normalization (zero external crates),
 //! locked `B1` summary hygiene, pre-authorized project-local search with zero cross-project
-//! corpus/BM25 leakage, immutable historical author snapshots, and atomic `task_finish` /
-//! `task_check` contribution support.
+//! corpus/BM25 leakage, immutable historical author snapshots, and atomic task finish contributions.
 
 use std::collections::HashSet;
 
@@ -16,7 +15,7 @@ use cf_proto::memory::{
     MemoryVerdict, MemoryWithdrawnAck, MEMORY_QUERY_MAX_BYTES, MEMORY_QUERY_MAX_TERMS, MEMORY_SEARCH_DEFAULT_LIMIT,
     MEMORY_SEARCH_MAX_LIMIT, MEMORY_SUMMARY_MAX_BYTES,
 };
-use cf_proto::{BoardView, MemberRole, TaskOutcome, TaskState, TaskView};
+use cf_proto::{BoardView, MemberRole, TaskOutcome, TaskView};
 
 use super::{in_hand, refused, Board, BoardError, Caller};
 
@@ -55,7 +54,7 @@ pub struct MemorySearchResult {
 }
 
 /// Pre-validated memory contribution ready to be persisted inside the same `ledger.atomic(...)`
-/// transaction as `task_finish` or `task_check`.
+/// transaction as `task_finish`.
 #[derive(Debug, Clone)]
 pub(super) struct PreparedTaskMemory {
     pub project_id: i64,
@@ -883,7 +882,7 @@ impl Board {
     /// - Any task-taking caller on an unclassified pre-upgrade task (`tasks.blind.is_none()`),
     /// - Any task-taking caller that does not currently hold a live classified open task.
     ///
-    /// Standing seats (`Chief`, `Lead`, `Counsel`) and `Caller::Person` return `false`.
+    /// Standing seats (`Chief`, `Counsel`) and `Caller::Person` return `false`.
     pub fn memory_reads_blocked(&self, caller: &Caller) -> Result<bool, BoardError> {
         let Caller::Member(member) = caller else {
             return Ok(false);
@@ -914,14 +913,11 @@ impl Board {
     /// Builds a strictly neutral projection of a blind task for its own blind assignee:
     /// preserves ONLY neutral identity & criteria (`id`, `title`, `brief`, `state`, own `assignee`,
     /// `changed_at_ms`, `blind: true`) and strips ALL verdict-bearing, relational, refusal,
-    /// `checks`, `needs`, `continue_from`, `result`, `checked`, and `outcome` fields.
+    /// `checks`, `needs`, `continue_from`, `result`, and `outcome` fields.
     pub fn blind_task_view(&self, task: &Task) -> Result<TaskView, BoardError> {
-        let (assignee, assignee_role) = match task.assignee {
-            Some(id) => match self.ledger.member(id)? {
-                Some(member) => (Some(member.name), Some(member.role.effective())),
-                None => (Some(format!("member-{id}")), None),
-            },
-            None => (None, None),
+        let assignee = match task.assignee {
+            Some(id) => Some(self.party_name(Party::Member(id))?),
+            None => None,
         };
         Ok(TaskView {
             id: task_label(task.id),
@@ -931,10 +927,7 @@ impl Board {
             assignee,
             result: None,
             changed_at_ms: task.changed_at_ms,
-            checked: None,
             routed: None,
-            assignee_role,
-            parent_feature_id: None,
             needs: None,
             continue_from: None,
             slot_wait: None,
@@ -1013,35 +1006,6 @@ impl Board {
         Ok(live)
     }
 
-    /// Returns `true` when `task_id` belongs to one of `lead`'s own open (`in_hand`) or `Reopened`
-    /// features in `project`. Checks `parent_feature_id` FIRST so subtasks under a reassigned or
-    /// closed feature never leak back to the previous Lead via historical `given_by`.
-    fn task_in_lead_open_feature(&self, lead: &Member, project: &Project, task_id: i64) -> Result<bool, BoardError> {
-        let Some(task) = self.ledger.task(task_id)?.filter(|t| t.project_id == project.id) else {
-            return Ok(false);
-        };
-        let is_lead_open_feature = |t: &Task| {
-            t.project_id == project.id
-                && t.assignee == Some(lead.id)
-                && (in_hand(t.state) || t.state == TaskState::Reopened)
-        };
-        if let Some(parent_id) = task.parent_feature_id {
-            return Ok(self.ledger.task(parent_id)?.is_some_and(|parent| is_lead_open_feature(&parent)));
-        }
-        Ok(is_lead_open_feature(&task))
-    }
-
-    /// Checks whether a Lead has save authority over `task_id` in `project`.
-    fn lead_can_save_for_task(&self, lead: &Member, project: &Project, task_id: i64) -> Result<bool, BoardError> {
-        if self.task_in_lead_open_feature(lead, project, task_id)? {
-            return Ok(true);
-        }
-        let Some(task) = self.ledger.task(task_id)?.filter(|t| t.project_id == project.id) else {
-            return Ok(false);
-        };
-        Ok(task.parent_feature_id.is_none() && self.owner_of(&task).is_ok_and(|owner| owner == Party::Member(lead.id)))
-    }
-
     /// Resolves `(scope, source_task_id)` for [`Board::memory_save`] according to locked `B1`
     /// publisher permissions, returning content-free errors for foreign/inaccessible task IDs.
     fn resolve_save_scope(
@@ -1051,7 +1015,7 @@ impl Board {
         requested_task_id: Option<i64>,
     ) -> Result<(MemoryScope, Option<i64>), BoardError> {
         match caller {
-            Caller::Person => match requested_task_id {
+            Caller::Person | Caller::Member(Member { role: MemberRole::Chief, .. }) => match requested_task_id {
                 None => Ok((MemoryScope::Project, None)),
                 Some(tid) => {
                     if self.ledger.task(tid)?.is_some_and(|t| t.project_id == project.id) {
@@ -1064,45 +1028,6 @@ impl Board {
             Caller::Member(member) => {
                 if member.role.is_counsel() {
                     return Err(BoardError::NotAllowed("Counsel cannot publish to project memory".to_owned()));
-                }
-                if member.standing() && member.role == MemberRole::Chief {
-                    return match requested_task_id {
-                        None => Ok((MemoryScope::Project, None)),
-                        Some(tid) => {
-                            if self.ledger.task(tid)?.is_some_and(|t| t.project_id == project.id) {
-                                Ok((MemoryScope::Task, Some(tid)))
-                            } else {
-                                refused("the specified task is not available on this board")
-                            }
-                        }
-                    };
-                }
-                if member.standing() && member.role == MemberRole::Lead {
-                    return match requested_task_id {
-                        None => {
-                            let mut held = self.ledger.open_tasks_of(member.id)?;
-                            held.extend(self.ledger.reopened_of(member.id)?);
-                            held.sort_by_key(|t| t.id);
-                            held.dedup_by_key(|t| t.id);
-                            match held.as_slice() {
-                                [sole] => Ok((MemoryScope::Task, Some(sole.id))),
-                                [] => refused(
-                                    "a lead saves memory against its feature or one of its tasks; you hold no open \
-                                     feature",
-                                ),
-                                _ => refused(
-                                    "you hold multiple open features; specify task_id explicitly when saving memory",
-                                ),
-                            }
-                        }
-                        Some(tid) => {
-                            if self.lead_can_save_for_task(member, project, tid)? {
-                                Ok((MemoryScope::Task, Some(tid)))
-                            } else {
-                                refused("you may only save memory for your own feature or a task under it")
-                            }
-                        }
-                    };
                 }
                 if member.role.takes_tasks() {
                     let scoped_id = match member.scope {
@@ -1196,7 +1121,7 @@ impl Board {
     }
 
     /// Unified `[OE-11]` (`m-5044`) authorization and state-conflict helper enforced identically
-    /// for BOTH supersession (`memory_save`, `task_finish`, `task_check`) AND withdrawal
+    /// for BOTH supersession (`memory_save`, `task_finish`) AND withdrawal
     /// (`memory_withdraw`). Returns the target row's internal `project_memory.id`.
     ///
     /// Uses a uniform content-free `Refused` whenever the target is invalid, absent, cross-project,
@@ -1228,20 +1153,9 @@ impl Board {
         // 4. Locked `m-5044` permission matrix.
         let authorized = match caller {
             Caller::Person => true,
-            Caller::Member(member) if member.standing() && member.role == MemberRole::Chief => {
-                target.author_id.is_some() && !target.author_role.eq_ignore_ascii_case("person")
-            }
-            Caller::Member(member) if member.standing() && member.role == MemberRole::Lead => {
-                if target.scope != MemoryScope::Task {
-                    false
-                } else if let Some(tid) = target.source_task_id {
-                    let is_own = target.author_id == Some(member.id);
-                    let is_taking_contrib = target.author_id.is_some()
-                        && MemberRole::from_stored_word(&target.author_role).is_some_and(MemberRole::takes_tasks);
-                    (is_own || is_taking_contrib) && self.task_in_lead_open_feature(member, project, tid)?
-                } else {
-                    false
-                }
+            Caller::Member(member) if member.role == MemberRole::Chief => {
+                // The immutable author role survives removal even when the member ID does not.
+                !target.author_role.is_empty() && !target.author_role.eq_ignore_ascii_case("person")
             }
             Caller::Member(member) if member.role.takes_tasks() => {
                 let current_task_id = self.taking_caller_current_task_id(member, project, resolved_task_id)?;
@@ -1398,7 +1312,7 @@ impl Board {
         })
     }
 
-    /// Validates an optional [`MemoryContribution`] attached to `task_finish` or `task_check`
+    /// Validates an optional [`MemoryContribution`] attached to `task_finish`
     /// completely BEFORE any task state is mutated.
     pub(super) fn prepare_task_memory_contribution(
         &self,
@@ -1466,7 +1380,7 @@ impl Board {
     }
 
     /// Persists a pre-validated [`PreparedTaskMemory`] row inside the caller's already-open
-    /// `ledger.atomic(...)` transaction for `task_finish` or `task_check`.
+    /// `ledger.atomic(...)` transaction for `task_finish`.
     pub(super) fn persist_prepared_memory(
         &self,
         prepared: &PreparedTaskMemory,
@@ -1501,7 +1415,7 @@ impl Board {
     ///
     /// Executes inside ONE consistent read-only SQLite snapshot (`Ledger::read_snapshot`) so
     /// project resolution, archive gate, active member revalidation, blind/unclassified check,
-    /// task/feature context, and `memory_list_project` observe an atomic point-in-time view without
+    /// task context, and `memory_list_project` observe an atomic point-in-time view without
     /// acquiring a write lock. Only rows belonging strictly to `project.id` are ever loaded or
     /// ranked (zero cross-project vocabulary or corpus statistics).
     pub fn memory_search(
@@ -1584,42 +1498,21 @@ impl Board {
             }
         }
 
-        // 4. Compute authorized same-project task/feature relation context for tie-breaking.
+        // 4. Compute authorized same-project task relation context for tie-breaking.
         let direct_task_id = match query.task_id {
             Some(tid) => Some(tid),
             None => match &live_caller {
                 Caller::Person => None,
                 Caller::Member(m) if m.role.takes_tasks() => self.held_task(m)?.map(|t| t.id),
-                Caller::Member(m) if m.standing() && m.role == MemberRole::Lead => {
-                    let mut held = self.ledger.open_tasks_of(m.id)?;
-                    held.extend(self.ledger.reopened_of(m.id)?);
-                    held.sort_by_key(|t| t.id);
-                    held.dedup_by_key(|t| t.id);
-                    (held.len() == 1).then(|| held[0].id)
-                }
                 Caller::Member(_) => None,
             },
         };
         let caller_sees_checks =
             matches!(&live_caller, Caller::Person) || matches!(&live_caller, Caller::Member(m) if m.role.coordinates());
-        let (direct_feature_id, checked_targets): (Option<i64>, HashSet<i64>) = match direct_task_id {
-            Some(tid) => {
-                let task = self.ledger.task(tid)?.filter(|t| t.project_id == live_project.id);
-                let feature_id = task.as_ref().and_then(|t| t.parent_feature_id).or(Some(tid));
-                // Hidden coordinator-only `--checks` links MUST NOT alter non-coordinator
-                // (`Worker` / `Counsel`) search ordering (`B2` / T-1500).
-                let checks = if caller_sees_checks {
-                    self.ledger.task_checks_of(tid)?.into_iter().collect()
-                } else {
-                    HashSet::new()
-                };
-                (feature_id, checks)
-            }
-            None => (None, HashSet::new()),
-        };
-        let feature_sibling_tasks: HashSet<i64> = match direct_feature_id {
-            Some(fid) => self.ledger.tasks_of_feature(live_project.id, fid)?.into_iter().map(|t| t.id).collect(),
-            None => HashSet::new(),
+        // Hidden checks must not influence worker or Counsel search order.
+        let checked_targets: HashSet<i64> = match direct_task_id {
+            Some(tid) if caller_sees_checks => self.ledger.task_checks_of(tid)?.into_iter().collect(),
+            _ => HashSet::new(),
         };
 
         // 5. Load strictly project-local candidates (fast-path direct lookup for exact handle) and
@@ -1678,9 +1571,7 @@ impl Board {
 
             let relation_tier: u8 = if direct_task_id.is_some() && rec.source_task_id == direct_task_id {
                 3
-            } else if rec.source_task_id.is_some_and(|tid| {
-                checked_targets.contains(&tid) || direct_feature_id == Some(tid) || feature_sibling_tasks.contains(&tid)
-            }) {
+            } else if rec.source_task_id.is_some_and(|tid| checked_targets.contains(&tid)) {
                 2
             } else if rec.scope == MemoryScope::Project {
                 1
@@ -1802,7 +1693,7 @@ impl Board {
         //    (2) full normalized phrase match in summary,
         //    (3) all-term match,
         //    (4) partial-term coverage (`matched_count`) & summary/word-boundary hits,
-        //    (5) authorized task/feature relation tier,
+        //    (5) authorized task relation tier,
         //    (6) recency (`created_at_ms DESC, id DESC`).
         scored.sort_by(|a, b| {
             b.exact_handle

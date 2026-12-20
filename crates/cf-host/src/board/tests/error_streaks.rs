@@ -275,7 +275,7 @@ async fn a_refusal_or_a_member_that_takes_no_tasks_is_no_error_in_a_row() {
     let rt = export_runtime(tmp.path());
     let p = project_with_chief(&rt, tmp.path(), "p");
     let w1 = member_on(&rt, &p, "w1", MemberRole::Worker, "shared", None);
-    let lead = member_on(&rt, &p, "lead1", MemberRole::Lead, "shared", None);
+    let counsel = member_on(&rt, &p, "counsel1", MemberRole::Counsel, "shared", None);
     let key = routed_task_on(&rt, &p, &w1);
     in_error(&rt, key, "p1");
     // A provider's refusal rests by its own rule, and counts for nothing here.
@@ -290,14 +290,14 @@ async fn a_refusal_or_a_member_that_takes_no_tasks_is_no_error_in_a_row() {
     assert_eq!(rt.error_streaks.count(w1.id), 0);
     let told = notes_of(&rt, &p, key);
     assert!(told.len() == 1 && !told[0].contains("not said"), "{told:?}");
-    // A lead's own terminal: twice, and no rest of its errors' own.
-    let own = PaneKey::own(lead.id);
+    // A counsel's own terminal: twice, and no rest of its errors' own.
+    let own = PaneKey::own(counsel.id);
     for pane in ["l1", "l2"] {
         in_error(&rt, own, pane);
         rt.error_stood(own, pane, 0, None, (None, None));
     }
-    assert_eq!(rt.error_streaks.count(lead.id), 0);
-    assert!(rest_of(&rt, lead.id).is_none_or(|(_, reason)| reason != REPEATED_ERRORS));
+    assert_eq!(rt.error_streaks.count(counsel.id), 0);
+    assert!(rest_of(&rt, counsel.id).is_none_or(|(_, reason)| reason != REPEATED_ERRORS));
 }
 
 #[tokio::test]
@@ -442,11 +442,11 @@ async fn agy_quota_reached_said_only_in_its_terminal_holds_a_worker_and_rests_no
         let (e, pane) = worker_fixture(MemberRole::Worker, Arc::new(cf_harness::Agy), Some("gemini-3.1-pro-high"));
         let (rt, p, key, w1) = (e.rt.clone(), e.project.clone(), e.key, e.member());
         rt.board.ledger().conversation_forget(e.seat, key.task).unwrap();
-        let lead2 = member_on(&rt, &p, "lead2", MemberRole::Lead, "agy", Some("gemini-3-flash"));
+        let counsel2 = member_on(&rt, &p, "counsel2", MemberRole::Counsel, "agy", Some("gemini-3-flash"));
         let on_claude = member_on(&rt, &p, "c1", MemberRole::Worker, "agy", Some("claude-opus-4-6"));
         rt.error_stood(key, &pane.id, 0, Some(AGY_QUOTA_SAID.to_owned()), failure);
         pane.assert_ended();
-        for member in [&w1, &lead2, &on_claude] {
+        for member in [&w1, &counsel2, &on_claude] {
             assert_eq!(rt.board.ledger().member_cooldown_active(member.id, 0).unwrap(), None, "{}", member.name);
         }
         let fact = rt.board.ledger().member_block(key.member).unwrap().unwrap();
@@ -490,11 +490,11 @@ async fn agy_quota_reached_said_only_in_its_terminal_holds_a_worker_and_rests_no
 /// A standing refusal stays on its seat and tells its coordinator once.
 #[cfg(unix)]
 #[tokio::test]
-async fn agy_quota_reached_said_only_in_its_terminal_holds_only_the_lead() {
-    let (e, pane) = worker_fixture(MemberRole::Lead, Arc::new(cf_harness::Agy), Some("gemini-3.1-pro-high"));
-    let (rt, p, own, lead1) = (e.rt.clone(), e.project.clone(), e.key, e.member());
+async fn agy_quota_reached_said_only_in_its_terminal_holds_only_the_counsel() {
+    let (e, pane) = worker_fixture(MemberRole::Counsel, Arc::new(cf_harness::Agy), Some("gemini-3.1-pro-high"));
+    let (rt, p, own, counsel1) = (e.rt.clone(), e.project.clone(), e.key, e.member());
     rt.board.ledger().conversation_forget(e.seat, None).unwrap();
-    let lead2 = member_on(&rt, &p, "lead2", MemberRole::Lead, "agy", Some("gemini-3-flash"));
+    let counsel2 = member_on(&rt, &p, "counsel2", MemberRole::Counsel, "agy", Some("gemini-3-flash"));
     let w1 = member_on(&rt, &p, "w1", MemberRole::Worker, "agy", Some("gemini-3-flash"));
     let on_claude = member_on(&rt, &p, "c1", MemberRole::Worker, "agy", Some("claude-opus-4-6"));
     let failure = rt.settled_failure_of(own, Some(NOW_EPOCH), Some(AGY_QUOTA_SAID)).unwrap();
@@ -502,28 +502,27 @@ async fn agy_quota_reached_said_only_in_its_terminal_holds_only_the_lead() {
     rt.error_stood(own, &pane.id, 0, Some(AGY_QUOTA_SAID.to_owned()), failure);
     pane.assert_ended();
 
-    for member in [&lead1, &lead2, &w1, &on_claude] {
+    for member in [&counsel1, &counsel2, &w1, &on_claude] {
         assert_eq!(rest_of(&rt, member.id), None, "{}", member.name);
     }
     let ledger = rt.board.ledger();
-    let fact = ledger.member_block(lead1.id).unwrap().unwrap();
+    let fact = ledger.member_block(counsel1.id).unwrap().unwrap();
     assert!(fact.told);
     assert_eq!(fact.provider_reset_ms, Some(AGY_QUOTA_RESETS));
-    assert_eq!(ledger.switch_of(lead1.id).unwrap(), None);
+    assert_eq!(ledger.switch_of(counsel1.id).unwrap(), None);
     assert!(rt.slots()[&own].live.is_none());
     let notes = ledger.messages_of(p.id).unwrap();
-    // Chief gets the sanitized Lead attention note (no quota/reset/provider detail); Person gets
-    // the single technical diagnostic note (`m-4431`).
-    assert_eq!(notes.len(), 2, "{notes:?}");
-    let chief_note = notes.iter().find(|m| m.to != cf_ledger::Party::Person).unwrap();
+    assert_eq!(notes.len(), 1, "{notes:?}");
     let person_note = notes.iter().find(|m| m.to == cf_ledger::Party::Person).unwrap();
-    let expected_cause =
-        Cause::ProviderRefusal { kind: RefusalCause::Usage, detail: "quota reached", said: Some(AGY_QUOTA_SAID) };
+    let expected_cause = Cause::ProviderRefusal {
+        kind: RefusalCause::Usage,
+        detail: "quota reached; resets in about 28 h 26 min",
+        said: Some(AGY_QUOTA_SAID),
+    };
     assert_eq!(
-        chief_note.body,
-        text::coordinator_attention_body(MemberRole::Lead, &lead1.name, &expected_cause, text::Reader::Chief)
+        person_note.body,
+        text::coordinator_attention_body(MemberRole::Counsel, &counsel1.name, &expected_cause)
     );
-    assert!(!chief_note.body.contains("quota") && !chief_note.body.contains(AGY_QUOTA_SAID), "{}", chief_note.body);
     assert!(
         person_note.body.contains("quota reached") && person_note.body.contains(AGY_QUOTA_SAID),
         "{}",

@@ -55,14 +55,14 @@ const FLAGS: &[Flag] = &[
     },
     Flag {
         flag: "CF4_BIN=<the cf4 program>",
-        why: "where the conversation is kept, or for a Chief, a lead or a Counsel: the door \
+        why: "where the conversation is kept, or for the Chief or Counsel: the door \
               extension runs `cf4 session-role --quiet` with the session each `session_start` is in \
               (startup, `/new`, `/resume`, `/fork`), so that the board hears a session begun in the \
               terminal",
     },
     Flag {
         flag: "CF4_TURN=1",
-        why: "for a Chief, a lead or a Counsel: as each turn starts (`before_agent_start`), the \
+        why: "for the Chief or Counsel: as each turn starts (`before_agent_start`), the \
               door extension runs `cf4 session-role --turn` and adds what changed of the team since \
               its conversation was last told (the whole team, the first time), and a word to read \
               its role brief first where its session was not given it as it is now, to the turn, as a \
@@ -83,7 +83,7 @@ impl Harness for Pi {
             id: "pi",
             display_name: "Pi",
             program: "pi",
-            capabilities: HarnessCapabilities { can_generate_images: false, supports_mcp: true },
+            capabilities: HarnessCapabilities { supports_mcp: true },
             install: InstallPaths {
                 home_dirs: &[&[".pi", "bin"], &[".local", "bin"]],
                 windows_local_dir: None,
@@ -256,7 +256,7 @@ impl Harness for Pi {
             env.push(("CF4_MCP".to_owned(), config.to_string()));
         }
         // Where the conversation is kept, the door tells the host each session Pi starts on,
-        // `/new` included (`ARCH-13`). A Chief's, a lead's or a Counsel's own terminal has each
+        // `/new` included (`ARCH-13`). A standing terminal for the Chief or Counsel has each
         // turn told what changed of its team as it starts (`BCC-05`).
         if member.conversation.is_some() || member.pre_turn {
             env.push(("CF4_BIN".to_owned(), member.cf4.to_string_lossy().into_owned()));
@@ -656,7 +656,7 @@ console.log('done')
         assert_eq!(bin(&none), None);
     }
 
-    /// `BCC-05`: a Chief's, a lead's or a Counsel's own terminal (`pre_turn`) has the door hand
+    /// `BCC-05`: a standing terminal (`pre_turn`) has the door hand
     /// each turn its team news (`CF4_TURN=1`), with the cf4 to ask, whether its conversation is
     /// kept or not; any other terminal, neither.
     #[test]

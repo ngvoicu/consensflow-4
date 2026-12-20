@@ -24,7 +24,7 @@ import { LinkifiedText } from "./markdown";
 import { MemberNote } from "./MemberNote";
 import { Dialog, Icon, ICONS, IconButton, Lamp, OutcomeBadge, Problem } from "./parts";
 import { PROJECT_ACTS, type ProjectAct, type ProjectActs, useProjectActs } from "./projectActs";
-import { effectiveRole, outlivesTasks } from "./roles";
+import { effectiveRole } from "./roles";
 import {
   asTerminal, blockedTimingWords, boardLinkLabels, cardNeeds, columnOf, COLUMNS, heldBesideLink, heldOnResume, inHand, limitPlain, limitWords,
   linkNeedsAttention, memberLine, memberNow, restartPending, restingCardWords, runsNow, satisfiesNeed, shortfall, stateWords, taskAge,
@@ -78,7 +78,7 @@ export interface LoginRequests {
 const taskNumber = (id: string) => Number(id.replace(/^T-/i, "")) || 0;
 
 /**
- * Mirrors the host's keep rule for deleting terminal (`finished`, `checked`, `cancelled`) tasks:
+ * Mirrors the host's keep rule for deleting terminal (`finished`, `cancelled`) tasks:
  * previewed in the UI before calling the authoritative host mutation.
  */
 export function finishedTaskKeepReason(task: TaskView, allTasks: readonly TaskView[]): string | null {
@@ -297,7 +297,7 @@ export function useApprovalReviews(link: Link, scope: string, connection: LinkSt
 
 const sameVersion = (a: MessageView, b: MessageView) => a.revision === b.revision && a.body === b.body;
 
-/** One Counsel draft message held pending the person's approval before delivery to Chief/leads. */
+/** One Counsel draft message held pending the person's approval before delivery to Chief. */
 export function PendingApprovalStrip({
   bridge,
   project,
@@ -940,7 +940,7 @@ function Kanban({ bridge, board, actions }: { bridge: Bridge; board: BoardView; 
             {isFolded ? null : (
               <>
                 {group.queues.map((queue) => (
-                  <QueueRow key={queue.tier ?? "all"} queue={queue} cards={cards} actions={actions} />
+                  <QueueRow key={queue.tier} queue={queue} cards={cards} actions={actions} />
                 ))}
                 {group.lanes.map((lane) => (
                   <WorkerRow key={lane.member.name} bridge={bridge} board={board} cards={cards} lane={lane} actions={actions} />
@@ -1026,7 +1026,7 @@ function DeleteFinishedDialog({
               <strong>
                 {deletable.length === 1 ? `1 finished task (${deletable[0]?.id})` : `${deletable.length} finished tasks`}
               </strong>{" "}
-              from the board? Includes finished, checked, and cancelled tasks in this column.
+              from the board? Includes finished and cancelled tasks in this column.
             </p>
             <p className="dialog-help">
               You won't be able to inspect deleted tasks with <code>task_show</code> or continue from their IDs with <code>after</code>.
@@ -1107,7 +1107,7 @@ function ChiefRow({ bridge, board, lane, cards, actions }: { bridge: Bridge; boa
 function QueueRow({ queue, cards, actions }: { queue: SharedQueue; cards: CardData; actions: BoardActions }) {
   const label = queueLabel(queue);
   return (
-    <tr className="shared-queue" data-queue={queue.tier ?? queue.role}>
+    <tr className="shared-queue" data-queue={queue.tier}>
       <th className="row-head" scope="row">
         <div className="row-title">
           <Icon paths={ICONS.stack} />
@@ -1152,13 +1152,12 @@ function WorkerRow({
   const blockedTiming = blockedTimingWords(member, cards.nowMs, { compact: true });
   const { problem, busy, stopOrStart } = useStopStart(bridge, board.project.slug, member.name, actions.onChanged);
   const isShown = actions.shown.includes(member.name);
-  const standing = outlivesTasks(member.role);
   // Both Start and Try again ask the host to start the whole member.
   const canRequestStart = member.availability.state !== "blocked" && member.availability.state !== "stopping" && !board.project.paused && !restartPending(member) && member.off !== "starting";
   const startable =
     canRequestStart &&
     !member.running &&
-    (member.stopped || member.off === "ended" || (standing && member.off === "ready") || heldBesideLink(member) !== null);
+    (member.stopped || member.off === "ended" || heldBesideLink(member) !== null);
   // From the host's facts: a held task, a refused seat, a live rate error, or the board's own
   // pause. After the person's Stop, Start is the one button.
   const retry = canRequestStart && !member.stopped ? (limit?.retry ?? null) : null;
@@ -1320,9 +1319,8 @@ export function hasTerminal(holder: MemberView, task: TaskView): boolean {
 
 /**
  * A task on the board: its number in the colour of its state, how long an unfinished one has been
- * in that state, and its result when it has one. A lead's feature says whose its state is: finished
- * by its lead, checked by the Chief, or sent back (`holder`: the member whose row it is in). An
- * outcome short of a success is badged beside its result or its state; a success says nothing.
+ * in that state, and its result when it has one. An outcome short of a success is badged beside
+ * its result or its state; a success says nothing.
  */
 export function TaskCard({ task, byId, holder, slotWait, nowMs, onOpen }: {
   task: TaskView; byId?: TasksById; holder?: MemberView | null | undefined;
@@ -1335,8 +1333,7 @@ export function TaskCard({ task, byId, holder, slotWait, nowMs, onOpen }: {
   // The refused attempt it carries: where a moved task came from, or what holds one in place.
   const refusal = taskRefusalWords(task, nowMs);
   const needs = byId && cardNeeds(task, byId);
-  const showMark = task.state === "waiting" || task.state === "checked" || task.state === "reopened" || task.state === "lined" ||
-    task.state === "cancelled" || (task.state === "finished" && holder?.role === "lead");
+  const showMark = task.state === "waiting" || task.state === "lined" || task.state === "cancelled";
   // A done task's outcome heads its result; any other's ends its mark, or stands in its place.
   const outcome = shortfall(task);
   const marked = task.state === "done" ? null : outcome;

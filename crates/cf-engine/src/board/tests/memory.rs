@@ -188,17 +188,13 @@ fn t1506_b5_utf8_multibyte_separators_and_rfc3986_url_authority_passwords() {
 
 #[test]
 fn memory_permissions_counsel_archive_supersession_and_immutable_author_snapshot() {
-    let l = leads();
+    let l = team();
     let you = Caller::Person;
     l.board.member_add(&you, &l.project, "counsel1", MemberRole::Counsel, "pi", None, &[], "pass-c1").unwrap();
-    l.board.member_add(&you, &l.project, "lead2", MemberRole::Lead, "pi", None, &[], "pass-lead2").unwrap();
     let counsel = l.board.caller(Some("pass-c1")).unwrap();
-    let lead2 = l.board.caller(Some("pass-lead2")).unwrap();
 
-    // Create two features: f1 on lead1, f2 on lead2, plus worker task t1 under f1.
-    let f1 = give_feature(&l.board, &l.chief, &l.project, &l.lead, "Feature 1", "Build F1.");
-    let f2 = give_feature(&l.board, &l.chief, &l.project, &lead2, "Feature 2", "Build F2.");
-    let t1 = l.board.task_new_given(&l.lead, &l.project, "Subtask 1", "Do sub1.", "w1").unwrap();
+    let f1 = l.board.task_new(&l.chief, &l.project, "Other", "Build").unwrap();
+    let t1 = l.board.task_new_given(&Caller::Person, &l.project, "Task 1", "Do task 1.", "w1").unwrap();
     l.board.inbox(&l.w1, &l.project).unwrap();
     let w1_scoped = l.board.caller(Some(&format!("pass-w1/{}", t1.id))).unwrap();
 
@@ -230,13 +226,10 @@ fn memory_permissions_counsel_archive_supersession_and_immutable_author_snapshot
     let m2 = save_finding(&l.chief, None, Some("Chief project note."), None).unwrap();
     assert_eq!((m2.handle.as_str(), m2.scope), ("M-2", MemoryScope::Project));
 
-    // 3. Lead defaults to its sole open feature, may save on task under its feature,
-    //    and CANNOT save on another lead's feature.
-    let m3 = save_finding(&l.lead, None, Some("Lead default feature note."), None).unwrap();
+    let m3 = save_finding(&you, Some(f1.id), Some("Task note."), None).unwrap();
     assert_eq!((m3.handle.as_str(), m3.scope, m3.source_task_id), ("M-3", MemoryScope::Task, Some(task_label(f1.id))));
-    let m4 = save_finding(&l.lead, Some(t1.id), Some("Lead subtask note."), None).unwrap();
+    let m4 = save_finding(&l.chief, Some(t1.id), Some("Chief task note."), None).unwrap();
     assert_eq!((m4.handle.as_str(), m4.source_task_id), ("M-4", Some(task_label(t1.id))));
-    assert!(save_finding(&l.lead, Some(f2.id), Some("Other lead."), None).is_err());
 
     // 4. Scoped taking worker defaults to its scoped task, refuses foreign/other task.
     let m5 = save_finding(&w1_scoped, None, Some("Worker scoped finding."), None).unwrap();
@@ -316,10 +309,9 @@ fn memory_permissions_counsel_archive_supersession_and_immutable_author_snapshot
 }
 
 #[test]
-fn atomic_task_finish_and_task_check_memory_contributions_validate_before_mutating() {
-    let l = leads();
-    let f1 = give_feature(&l.board, &l.chief, &l.project, &l.lead, "Auth Feature", "Ship auth.");
-    let t1 = l.board.task_new_given(&l.lead, &l.project, "Verify auth", "Run auth suite.", "w1").unwrap();
+fn atomic_task_finish_memory_contributions_validate_before_mutating() {
+    let l = team();
+    let t1 = l.board.task_new_given(&Caller::Person, &l.project, "Verify auth", "Run auth suite.", "w1").unwrap();
     l.board.inbox(&l.w1, &l.project).unwrap();
     let w1_scoped = l.board.caller(Some(&format!("pass-w1/{}", t1.id))).unwrap();
 
@@ -374,66 +366,8 @@ fn atomic_task_finish_and_task_check_memory_contributions_validate_before_mutati
     assert_eq!(rows[0].basis, MemoryBasis::Observed);
     assert_eq!(rows[0].source_task_id, Some(t1.id));
 
-    // Lead finishes feature without memory -> zero extra memory rows written.
-    l.board.inbox(&l.lead, &l.project).unwrap();
     l.board.accepted(t1.id).unwrap();
-    l.board.task_finish(&l.lead, Some(f1.id), "Feature finished.").unwrap();
     assert_eq!(l.board.ledger().memory_list_project(l.project.id).unwrap().len(), 1);
-
-    // Invalid memory on `task_check` (missing verdict on Verification) aborts cleanly!
-    let bad_check_mem = MemoryContribution {
-        kind: MemoryKind::Verification,
-        topic: MemoryTopic::Test,
-        summary: Some("Checked.".to_owned()),
-        basis: Some(MemoryBasis::Observed),
-        limitation: None,
-        attempt: None,
-        verdict: None,
-        supersedes: None,
-    };
-    assert!(l
-        .board
-        .task_check_with_memory(
-            &l.chief,
-            &l.project,
-            f1.id,
-            "Ran tests.",
-            Some(TaskOutcome::Partial),
-            Some(&bad_check_mem)
-        )
-        .is_err());
-    assert_eq!(l.board.reread(f1.id).unwrap().state, TaskState::Finished);
-    assert_eq!(l.board.ledger().memory_list_project(l.project.id).unwrap().len(), 1);
-
-    // Valid memory on `task_check` persists atomically with origin = Check and final_outcome.
-    let good_check_mem = MemoryContribution {
-        kind: MemoryKind::Verification,
-        topic: MemoryTopic::Test,
-        summary: Some("Verified auth fix end-to-end.".to_owned()),
-        basis: Some(MemoryBasis::Observed),
-        limitation: Some(MemoryLimitation::NoneStated),
-        attempt: None,
-        verdict: Some(MemoryVerdict::Inconclusive),
-        supersedes: None,
-    };
-    let checked = l
-        .board
-        .task_check_with_memory(
-            &l.chief,
-            &l.project,
-            f1.id,
-            "Ran partial integration check.",
-            Some(TaskOutcome::Partial),
-            Some(&good_check_mem),
-        )
-        .unwrap();
-    assert_eq!(checked.state, TaskState::Checked);
-    let rows = l.board.ledger().memory_list_project(l.project.id).unwrap();
-    assert_eq!(rows.len(), 2);
-    assert_eq!(rows[0].origin, MemoryOrigin::Check);
-    assert_eq!(rows[0].task_outcome, Some(TaskOutcome::Partial));
-    assert_eq!(rows[0].verdict, Some(MemoryVerdict::Inconclusive));
-    assert_eq!(rows[0].source_task_id, Some(f1.id));
 }
 
 #[test]
@@ -552,7 +486,6 @@ fn non_blocking_checks_and_persisted_blind_isolation_across_dispatch_and_reassig
     let you = Caller::Person;
     let project = started(&board, "/work/blind-demo", Some("Main"), "pass-chief");
     let other = started(&board, "/work/other", Some("Other"), "pass-other-chief");
-    board.member_add_tiered(&you, &project, "lead1", MemberRole::Lead, None, "pi", None, &[], "pass-lead1").unwrap();
     board
         .member_add_tiered(&you, &project, "w1", MemberRole::Worker, Some(Tier::Standard), "pi", None, &[], "pass-w1")
         .unwrap();
@@ -566,7 +499,7 @@ fn non_blocking_checks_and_persisted_blind_isolation_across_dispatch_and_reassig
     let other_chief = board.caller(Some("pass-other-chief")).unwrap();
 
     // Unfinished target task t_work, plus foreign task in `other`.
-    let t_work = board.task_new_given(&chief, &project, "Implement parser", "Build parser.", "w1").unwrap();
+    let t_work = board.task_new_given(&Caller::Person, &project, "Implement parser", "Build parser.", "w1").unwrap();
     assert_eq!(t_work.blind, Some(false));
     let t_foreign = board.task_new(&other_chief, &other, "Foreign", "Other board.").unwrap();
 
@@ -625,30 +558,30 @@ fn non_blocking_checks_and_persisted_blind_isolation_across_dispatch_and_reassig
             TaskNewOptions { blind: true, ..Default::default() },
         )
         .is_err());
-    //    - Rejects standing/Lead route or named assignee
+    //    - Rejects standing route or named assignee
     assert!(board
         .task_new_routed_with_options(
             &chief,
             &project,
-            "Bad blind lead route",
+            "Bad blind chief route",
             "b",
-            MemberRole::Lead,
+            MemberRole::Chief,
             None,
             TaskNewOptions { blind: true, ..Default::default() },
         )
         .is_err());
     assert!(board
         .task_new_given_with_options(
-            &chief,
+            &Caller::Person,
             &project,
-            "Bad blind lead named",
+            "Bad blind chief named",
             "b",
-            "lead1",
+            "chief",
             None,
             TaskNewOptions { blind: true, ..Default::default() },
         )
         .is_err());
-    //    - Rejects `task_assign` moving a blind backlog task to a Lead
+    //    - Rejects `task_assign` moving a blind backlog task to the Chief
     let blind_backlog = board
         .task_new_with_options(
             &chief,
@@ -659,12 +592,12 @@ fn non_blocking_checks_and_persisted_blind_isolation_across_dispatch_and_reassig
         )
         .unwrap();
     assert_eq!(blind_backlog.blind, Some(true));
-    assert!(board.may_assign(&chief, &project, blind_backlog.id, "lead1").is_err());
+    assert!(board.may_assign(&Caller::Person, &project, blind_backlog.id, "chief").is_err());
 
     // 3. Blind task with non-blocking `--checks` on UNFINISHED `t_work` dispatches immediately!
     let blind = board
         .task_new_given_with_options(
-            &chief,
+            &Caller::Person,
             &project,
             "Independent review",
             "Verify parser edge cases against spec.",
@@ -856,7 +789,7 @@ fn non_blocking_checks_and_persisted_blind_isolation_across_dispatch_and_reassig
 
 #[test]
 fn blind_caller_stays_fail_closed_during_terminal_teardown_after_done_finished_and_cancelled() {
-    let l = leads();
+    let l = team();
     let (board, project, chief) = (&l.board, &l.project, &l.chief);
     let you = Caller::Person;
     board
@@ -870,10 +803,10 @@ fn blind_caller_stays_fail_closed_during_terminal_teardown_after_done_finished_a
             "pass-r1",
         )
         .unwrap();
-    let other = board.task_new_given(chief, project, "Other", "Other brief.", "w1").unwrap();
+    let other = board.task_new_given(&Caller::Person, project, "Other", "Other brief.", "w1").unwrap();
     let blind = board
         .task_new_given_with_options(
-            chief,
+            &Caller::Person,
             project,
             "Blind review",
             "Neutral criteria.",
@@ -905,7 +838,7 @@ fn blind_caller_stays_fail_closed_during_terminal_teardown_after_done_finished_a
     // Cancel a second blind task (`Cancelled`): scoped terminal MUST STILL be treated as blind!
     let blind2 = board
         .task_new_given_with_options(
-            chief,
+            &Caller::Person,
             project,
             "Blind review 2",
             "Neutral criteria 2.",
@@ -923,13 +856,13 @@ fn blind_caller_stays_fail_closed_during_terminal_teardown_after_done_finished_a
 
 #[test]
 fn t1500_b3_blind_exhausted_reassignment_never_folds_notes_and_rework_refused() {
-    let l = leads();
+    let l = team();
     let (board, project, chief) = (&l.board, &l.project, &l.chief);
 
     let neutral_brief = "Audit module X strictly from code.";
     let blind = board
         .task_new_given_with_options(
-            chief,
+            &Caller::Person,
             project,
             "Blind audit",
             neutral_brief,
@@ -950,7 +883,7 @@ fn t1500_b3_blind_exhausted_reassignment_never_folds_notes_and_rework_refused() 
         .unwrap());
     let moved = board
         .move_exhausted_task(
-            chief,
+            &Caller::Person,
             project,
             blind.id,
             "w2",
@@ -986,19 +919,19 @@ fn t1500_b3_blind_exhausted_reassignment_never_folds_notes_and_rework_refused() 
 
 #[test]
 fn t1500_b8_hidden_checks_never_influence_worker_or_counsel_memory_search_ranking() {
-    let l = leads();
+    let l = team();
     let (board, project, chief) = (&l.board, &l.project, &l.chief);
     let you = Caller::Person;
     board.member_add(&you, project, "counsel1", MemberRole::Counsel, "pi", None, &[], "pass-c1").unwrap();
     let counsel = board.caller(Some("pass-c1")).unwrap();
 
     // Two tasks with identical lexical match; M-2 is newer than M-1.
-    let t_a = board.task_new_given(chief, project, "Task A", "A", "w1").unwrap();
+    let t_a = board.task_new_given(&Caller::Person, project, "Task A", "A", "w1").unwrap();
     board.inbox(&l.w1, project).unwrap();
     board.task_finish(&board.caller(Some(&format!("pass-w1/{}", t_a.id))).unwrap(), None, "A done").unwrap();
     board.accepted(t_a.id).unwrap();
 
-    let t_b = board.task_new_given(chief, project, "Task B", "B", "w1").unwrap();
+    let t_b = board.task_new_given(&Caller::Person, project, "Task B", "B", "w1").unwrap();
     board.inbox(&l.w1, project).unwrap();
     board.task_finish(&board.caller(Some(&format!("pass-w1/{}", t_b.id))).unwrap(), None, "B done").unwrap();
     board.accepted(t_b.id).unwrap();
@@ -1039,7 +972,7 @@ fn t1500_b8_hidden_checks_never_influence_worker_or_counsel_memory_search_rankin
         .unwrap();
 
     // Non-blind worker task `t_w` on w2 WITHOUT checks first.
-    let t_w = board.task_new_given(chief, project, "Worker task", "Inspect", "w2").unwrap();
+    let t_w = board.task_new_given(&Caller::Person, project, "Worker task", "Inspect", "w2").unwrap();
     let w2_scoped = board.caller(Some(&format!("pass-w2/{}", t_w.id))).unwrap();
     let query = MemorySearchQuery { query: Some("cache retry strategy"), ..Default::default() };
 
@@ -1059,17 +992,14 @@ fn t1500_b8_hidden_checks_never_influence_worker_or_counsel_memory_search_rankin
     assert_eq!(worker_after, worker_before, "hidden task_checks must NOT alter worker search order");
     assert_eq!(counsel_after, counsel_before, "hidden task_checks must NOT alter Counsel search order");
 
-    // Contrast: a Lead holding a feature with `checks: [t_a]` IS authorized to see checks and
-    // DOES get the relation_tier boost for `t_a` (`M-1` ahead of newer `M-2`).
-    let feat = give_feature(board, chief, project, &l.lead, "Lead feature", "Review");
-    board.ledger().task_checks_set(project.id, feat.id, &[t_a.id]).unwrap();
-    let lead_res = board.memory_search(&l.lead, project, &query).unwrap();
-    assert_eq!(handles_of(&lead_res), vec!["M-1", "M-2"]);
+    // Explicit task filters still restrict the source, even for the Chief.
+    let filtered = board.memory_search(chief, project, &MemorySearchQuery { task_id: Some(t_w.id), ..query }).unwrap();
+    assert!(filtered.hits.is_empty());
 }
 
 #[test]
 fn t1500_p10_p11_exact_handle_hyphen_space_equivalence_and_history_set() {
-    let l = leads();
+    let l = team();
     let (board, project, chief) = (&l.board, &l.project, &l.chief);
 
     // 1. Hyphenated / underscored / spaced term equivalence (Polish 10).
@@ -1128,7 +1058,7 @@ fn t1500_p10_p11_exact_handle_hyphen_space_equivalence_and_history_set() {
 
     // 2. `--history` exact set (Polish 11): default excludes superseded & cancelled-task memory;
     //    `history: true` returns current + superseded + cancelled memory ONLY (never raw board chatter).
-    let t_cancel = board.task_new_given(chief, project, "Will cancel", "Brief", "w1").unwrap();
+    let t_cancel = board.task_new_given(&Caller::Person, project, "Will cancel", "Brief", "w1").unwrap();
     board
         .memory_save(
             chief,
@@ -1224,7 +1154,7 @@ fn oe10_cancelled_task_single_and_bulk_delete_preserve_source_cancelled_while_co
     board.task_cancel(&chief, &project, t_cancel_bulk.id, Some("dropped")).unwrap();
 
     // 3. Completed task deleted via single `task_delete` and another via bulk `tasks_delete_finished`.
-    let t_done_single = board.task_new_given(&chief, &project, "Done single", "b", "w1").unwrap();
+    let t_done_single = board.task_new_given(&Caller::Person, &project, "Done single", "b", "w1").unwrap();
     board.inbox(&w1, &project).unwrap();
     let m_done_single = save_for(t_done_single.id, "oe10 completed single finding", None);
     let m_done_old = save_for(t_done_single.id, "oe10 completed superseded finding", None);
@@ -1234,7 +1164,7 @@ fn oe10_cancelled_task_single_and_bulk_delete_preserve_source_cancelled_while_co
     board.accepted(t_done_single.id).unwrap();
     board.task_delete(&you, &project, t_done_single.id).unwrap();
 
-    let t_done_bulk = board.task_new_given(&chief, &project, "Done bulk", "b", "w1").unwrap();
+    let t_done_bulk = board.task_new_given(&Caller::Person, &project, "Done bulk", "b", "w1").unwrap();
     board.inbox(&w1, &project).unwrap();
     let m_done_bulk = save_for(t_done_bulk.id, "oe10 completed bulk finding", None);
     board.task_finish(&board.caller(Some(&format!("pass-w1/{}", t_done_bulk.id))).unwrap(), None, "done").unwrap();
@@ -1296,8 +1226,6 @@ fn oe11_m5044_unified_permission_matrix_for_supersede_and_withdraw_across_all_ro
 
     // Add standing seats + every taking role (including legacy Advisor directly via ledger).
     for (name, role, tier, harness) in [
-        ("lead1", MemberRole::Lead, None, "pi"),
-        ("lead2", MemberRole::Lead, None, "pi"),
         ("counsel1", MemberRole::Counsel, None, "pi"),
         ("w1", MemberRole::Worker, Some(Tier::Standard), "pi"),
         ("w2", MemberRole::Worker, Some(Tier::Complex), "pi"),
@@ -1305,7 +1233,7 @@ fn oe11_m5044_unified_permission_matrix_for_supersede_and_withdraw_across_all_ro
         ("arch1", MemberRole::Architect, Some(Tier::Standard), "pi"),
         ("rev1", MemberRole::Reviewer, Some(Tier::Standard), "pi"),
         ("test1", MemberRole::Tester, Some(Tier::Standard), "pi"),
-        ("des1", MemberRole::Designer, None, "codex"),
+        ("des1", MemberRole::Designer, Some(Tier::Complex), "pi"),
     ] {
         board.member_add_tiered(&you, &project, name, role, tier, harness, None, &[], &format!("pass-{name}")).unwrap();
     }
@@ -1330,8 +1258,6 @@ fn oe11_m5044_unified_permission_matrix_for_supersede_and_withdraw_across_all_ro
         .unwrap();
 
     let chief = board.caller(Some("pass-chief")).unwrap();
-    let lead1 = board.caller(Some("pass-lead1")).unwrap();
-    let lead2 = board.caller(Some("pass-lead2")).unwrap();
     let counsel = board.caller(Some("pass-counsel1")).unwrap();
     let w1 = board.caller(Some("pass-w1")).unwrap();
 
@@ -1355,10 +1281,8 @@ fn oe11_m5044_unified_permission_matrix_for_supersede_and_withdraw_across_all_ro
     };
     let seq_of = |handle: &str| cf_proto::parse_memory_label(handle).unwrap();
 
-    // Features: f1 on lead1, f2 on lead2; plus a Chief-owned task on w2 and a deleted-task entry.
-    let f1 = give_feature(&board, &chief, &project, &lead1, "Feature 1", "F1 brief");
-    let f2 = give_feature(&board, &chief, &project, &lead2, "Feature 2", "F2 brief");
-    let chief_task = board.task_new_given(&chief, &project, "Chief task", "b", "w2").unwrap();
+    let f1 = board.task_new(&chief, &project, "First", "b").unwrap();
+    let chief_task = board.task_new_given(&Caller::Person, &project, "Chief task", "b", "w2").unwrap();
     board.inbox(&board.caller(Some("pass-w2")).unwrap(), &project).unwrap();
     let w2_chief_scoped = board.caller(Some(&format!("pass-w2/{}", chief_task.id))).unwrap();
 
@@ -1366,47 +1290,44 @@ fn oe11_m5044_unified_permission_matrix_for_supersede_and_withdraw_across_all_ro
     let m_owner_proj = save(&you, None, "Owner project rule", None).unwrap();
     let m_owner_on_f1 = save(&you, Some(f1.id), "Owner note on f1", None).unwrap();
     let m_chief_proj = save(&chief, None, "Chief project rule", None).unwrap();
-    let m_chief_on_f1 = save(&chief, Some(f1.id), "Chief note on f1", None).unwrap();
-    let m_lead1_own_sup = save(&lead1, Some(f1.id), "Lead1 own for supersede", None).unwrap();
-    let m_lead1_own_wd = save(&lead1, Some(f1.id), "Lead1 own for withdraw", None).unwrap();
-    let m_lead2_on_f2 = save(&lead2, Some(f2.id), "Lead2 note on f2", None).unwrap();
     let m_w2_on_chief_task = save(&w2_chief_scoped, None, "Worker note on Chief task", None).unwrap();
 
-    // Also seed a lead2-authored record directly linked to f1 (to test "other Lead's entry even on lead1's feature").
-    let m_lead2_on_f1 = board
-        .ledger()
-        .memory_add(&cf_ledger::NewMemoryRecord {
-            project_id: project.id,
-            author_id: Some(member_of(&lead2).id),
-            author_name: "lead2",
-            author_role: "lead",
-            created_at_ms: {
-                clock.advance(10);
-                clock.now_ms()
-            },
-            origin: MemoryOrigin::Save,
-            scope: MemoryScope::Task,
-            source_task_id: Some(f1.id),
-            kind: MemoryKind::Finding,
-            topic: MemoryTopic::Gap,
-            summary: Some("Other lead record on f1"),
-            limitation: MemoryLimitation::Unknown,
-            basis: MemoryBasis::Reported,
-            task_outcome: None,
-            attempt: None,
-            verdict: None,
-            supersedes_id: None,
-        })
-        .unwrap();
+    // A historical team contribution retains its author snapshot after member deletion.
+    let historical = || {
+        board
+            .ledger()
+            .memory_add(&cf_ledger::NewMemoryRecord {
+                project_id: project.id,
+                author_id: None,
+                author_name: "former-member",
+                author_role: "retired-role",
+                created_at_ms: {
+                    clock.advance(10);
+                    clock.now_ms()
+                },
+                origin: MemoryOrigin::Save,
+                scope: MemoryScope::Task,
+                source_task_id: Some(f1.id),
+                kind: MemoryKind::Finding,
+                topic: MemoryTopic::Gap,
+                summary: Some("Historical record on f1"),
+                limitation: MemoryLimitation::Unknown,
+                basis: MemoryBasis::Reported,
+                task_outcome: None,
+                attempt: None,
+                verdict: None,
+                supersedes_id: None,
+            })
+            .unwrap()
+    };
 
-    // Detached entry (from a completed subtask under f1 that was deleted -> source_task_id == None).
-    let sub_del = board.task_new_given(&lead1, &project, "Temp sub", "b", "w1").unwrap();
+    // Detached entry (from a completed task that was deleted -> source_task_id == None).
+    let sub_del = board.task_new_given(&Caller::Person, &project, "Temp sub", "b", "w1").unwrap();
     board.inbox(&w1, &project).unwrap();
     let w1_del_scoped = board.caller(Some(&format!("pass-w1/{}", sub_del.id))).unwrap();
     let m_detached_w1 = save(&w1_del_scoped, None, "Detached w1 note", None).unwrap();
-    let m_detached_lead1 = save(&lead1, Some(sub_del.id), "Detached lead1 note", None).unwrap();
     board.task_finish(&w1_del_scoped, None, "done").unwrap();
-    board.inbox(&lead1, &project).unwrap();
+    board.inbox(&chief, &project).unwrap();
     board.accepted(sub_del.id).unwrap();
     board.task_delete(&you, &project, sub_del.id).unwrap();
 
@@ -1416,7 +1337,7 @@ fn oe11_m5044_unified_permission_matrix_for_supersede_and_withdraw_across_all_ro
         assert!(matches!(board.memory_withdraw(&counsel, &project, seq), Err(BoardError::NotAllowed(_))));
     }
 
-    // 2. Chief: CAN supersede & withdraw team-authored entries (Lead, Worker, detached), NEVER Owner-authored!
+    // 2. Chief: CAN supersede & withdraw team-authored entries (Chief, Worker, detached), NEVER Owner-authored!
     let chief_denied_owner_sup =
         save(&chief, None, "Chief override owner", Some(seq_of(&m_owner_proj.handle))).unwrap_err();
     let chief_denied_missing_sup = save(&chief, None, "Chief missing", Some(99_999)).unwrap_err();
@@ -1432,24 +1353,18 @@ fn oe11_m5044_unified_permission_matrix_for_supersede_and_withdraw_across_all_ro
         Err(BoardError::Refused(_))
     ));
 
-    // Chief succeeds on team-authored (including detached worker record and another Lead's record).
+    let previous = historical();
+    assert!(save(&chief, None, "Revised finding", Some(previous.seq)).is_ok());
     let chief_sup = save(&chief, None, "Chief supersedes detached w1", Some(seq_of(&m_detached_w1.handle))).unwrap();
     assert_eq!(chief_sup.supersedes.as_deref(), Some(m_detached_w1.handle.as_str()));
-    let chief_wd = board.memory_withdraw(&chief, &project, seq_of(&m_lead2_on_f2.handle)).unwrap();
+    let previous = historical();
+    let chief_wd = board.memory_withdraw(&chief, &project, previous.seq).unwrap();
     assert_eq!(
         (chief_wd.handle.as_str(), chief_wd.withdrawn_by_name.as_str(), chief_wd.withdrawn_by_role.as_str()),
-        (m_lead2_on_f2.handle.as_str(), "chief", "chief")
+        (format!("M-{}", previous.seq).as_str(), "chief", "chief")
     );
 
-    // 3. Lead (extended):
-    //    - Own entries on own open feature: OK for BOTH supersede & withdraw.
-    let l1_sup_own = save(&lead1, Some(f1.id), "Lead1 updates own", Some(seq_of(&m_lead1_own_sup.handle))).unwrap();
-    assert_eq!(l1_sup_own.supersedes.as_deref(), Some(m_lead1_own_sup.handle.as_str()));
-    let l1_wd_own = board.memory_withdraw(&lead1, &project, seq_of(&m_lead1_own_wd.handle)).unwrap();
-    assert_eq!((l1_wd_own.withdrawn_by_name.as_str(), l1_wd_own.withdrawn_by_role.as_str()), ("lead1", "lead"));
-
-    //    - Taking-role contributions under lead1's open feature: ALL 7 taking roles (Worker,
-    //      Frontend, Architect, legacy Advisor, Reviewer, Tester, Designer) OK for BOTH supersede & withdraw!
+    // The Chief can maintain contributions from every task-taking role, including legacy Advisor.
     for (name, role_word) in [
         ("w1", "worker"),
         ("fe1", "frontend"),
@@ -1458,7 +1373,7 @@ fn oe11_m5044_unified_permission_matrix_for_supersede_and_withdraw_across_all_ro
         ("test1", "tester"),
         ("des1", "designer"),
     ] {
-        let sub = board.task_new_given(&lead1, &project, &format!("Sub {name}"), "b", name).unwrap();
+        let sub = board.task_new_given(&Caller::Person, &project, &format!("Sub {name}"), "b", name).unwrap();
         let mem_caller = board.caller(Some(&format!("pass-{name}"))).unwrap();
         board.inbox(&mem_caller, &project).unwrap();
         let scoped = board.caller(Some(&format!("pass-{name}/{}", sub.id))).unwrap();
@@ -1466,18 +1381,18 @@ fn oe11_m5044_unified_permission_matrix_for_supersede_and_withdraw_across_all_ro
         let rec_wd = save(&scoped, None, &format!("{role_word} note to withdraw"), None).unwrap();
 
         let sup_ack =
-            save(&lead1, Some(sub.id), &format!("Lead supersedes {role_word}"), Some(seq_of(&rec_sup.handle))).unwrap();
+            save(&chief, Some(sub.id), &format!("Chief supersedes {role_word}"), Some(seq_of(&rec_sup.handle)))
+                .unwrap();
         assert_eq!(sup_ack.supersedes.as_deref(), Some(rec_sup.handle.as_str()));
-        let wd_ack = board.memory_withdraw(&lead1, &project, seq_of(&rec_wd.handle)).unwrap();
+        let wd_ack = board.memory_withdraw(&chief, &project, seq_of(&rec_wd.handle)).unwrap();
         assert_eq!(wd_ack.handle, rec_wd.handle);
-        assert_eq!(wd_ack.withdrawn_by_name, "lead1");
-        assert_eq!(wd_ack.withdrawn_by_role, "lead");
+        assert_eq!(wd_ack.withdrawn_by_name, "chief");
+        assert_eq!(wd_ack.withdrawn_by_role, "chief");
         board.task_finish(&scoped, None, "done").unwrap();
-        board.inbox(&lead1, &project).unwrap();
+        board.inbox(&chief, &project).unwrap();
         board.accepted(sub.id).unwrap();
     }
-    // Legacy stored `advisor` role word on a subtask under lead1's open feature.
-    let sub_adv = board.task_new(&lead1, &project, "Sub adv", "b").unwrap();
+    let sub_adv = board.task_new(&chief, &project, "Sub adv", "b").unwrap();
     let adv_rec_sup = board
         .ledger()
         .memory_add(&cf_ledger::NewMemoryRecord {
@@ -1528,74 +1443,11 @@ fn oe11_m5044_unified_permission_matrix_for_supersede_and_withdraw_across_all_ro
             supersedes_id: None,
         })
         .unwrap();
-    assert!(save(&lead1, Some(sub_adv.id), "Lead supersedes legacy advisor", Some(adv_rec_sup.seq)).is_ok());
-    assert!(board.memory_withdraw(&lead1, &project, adv_rec_wd.seq).is_ok());
-
-    //    - Lead MUST be REFUSED on: unlinked project-scope, detached (even own!), Chief-owned task,
-    //      Chief-authored (even on f1!), other Lead's entry (even on f1!), Owner-authored (even on f1!),
-    //      and entries under another Lead's feature!
-    let lead1_forbidden = [
-        ("owner-project", seq_of(&m_owner_proj.handle)),
-        ("owner-on-f1", seq_of(&m_owner_on_f1.handle)),
-        ("chief-project", seq_of(&m_chief_proj.handle)),
-        ("chief-on-f1", seq_of(&m_chief_on_f1.handle)),
-        ("other-lead-on-f1", m_lead2_on_f1.seq),
-        ("detached-own", seq_of(&m_detached_lead1.handle)),
-        ("chief-owned-worker-task", seq_of(&m_w2_on_chief_task.handle)),
-    ];
-    for (label, seq) in lead1_forbidden {
-        assert!(
-            matches!(save(&lead1, Some(f1.id), "Forbidden sup", Some(seq)), Err(BoardError::Refused(_))),
-            "lead1 must NOT supersede {label}"
-        );
-        assert!(
-            matches!(board.memory_withdraw(&lead1, &project, seq), Err(BoardError::Refused(_))),
-            "lead1 must NOT withdraw {label}"
-        );
-    }
-
-    //    - Reassigned feature NEVER leaks back to previous Lead!
-    let sub_reassign = board.task_new_given(&lead1, &project, "Sub reassign", "b", "w1").unwrap();
-    board.inbox(&w1, &project).unwrap();
-    let w1_re_scoped = board.caller(Some(&format!("pass-w1/{}", sub_reassign.id))).unwrap();
-    let m_lead1_pre_reassign = save(&lead1, Some(sub_reassign.id), "Lead1 pre-reassign", None).unwrap();
-    let m_w1_pre_reassign = save(&w1_re_scoped, None, "Worker pre-reassign", None).unwrap();
-    board.task_finish(&w1_re_scoped, None, "done").unwrap();
-    board.inbox(&lead1, &project).unwrap();
-    board.accepted(sub_reassign.id).unwrap();
-    // Reassign f1 from lead1 to lead2.
-    clock.advance(10);
-    board.ledger().task_set_assignee(f1.id, Some(member_of(&lead2).id), clock.now_ms()).unwrap();
-    for seq in [seq_of(&m_lead1_pre_reassign.handle), seq_of(&m_w1_pre_reassign.handle)] {
-        assert!(
-            matches!(board.memory_withdraw(&lead1, &project, seq), Err(BoardError::Refused(_))),
-            "previous lead1 must NOT withdraw entry after f1 reassigned to lead2"
-        );
-        assert!(
-            matches!(save(&lead1, Some(sub_reassign.id), "Leak sup", Some(seq)), Err(BoardError::Refused(_))),
-            "previous lead1 must NOT supersede entry after f1 reassigned to lead2"
-        );
-    }
-    // New owner lead2 CAN withdraw worker's entry under f1, but CANNOT touch lead1's entry!
-    assert!(matches!(
-        board.memory_withdraw(&lead2, &project, seq_of(&m_lead1_pre_reassign.handle)),
-        Err(BoardError::Refused(_))
-    ));
-    assert!(board.memory_withdraw(&lead2, &project, seq_of(&m_w1_pre_reassign.handle)).is_ok());
-    // Restore f1 to lead1, finish it -> closed feature denies lead1, reopening restores authority!
-    clock.advance(10);
-    board.ledger().task_set_assignee(f1.id, Some(member_of(&lead1).id), clock.now_ms()).unwrap();
-    let m_lead1_reopen = save(&lead1, Some(f1.id), "Reopen scope check", None).unwrap();
-    board.task_finish(&lead1, Some(f1.id), "F1 done").unwrap();
-    assert!(matches!(
-        board.memory_withdraw(&lead1, &project, seq_of(&m_lead1_reopen.handle)),
-        Err(BoardError::Refused(_))
-    ));
-    board.rework(&chief, &project, f1.id, "Reopen F1").unwrap();
-    assert!(board.memory_withdraw(&lead1, &project, seq_of(&m_lead1_reopen.handle)).is_ok());
+    assert!(save(&chief, Some(sub_adv.id), "Chief supersedes legacy advisor", Some(adv_rec_sup.seq)).is_ok());
+    assert!(board.memory_withdraw(&chief, &project, adv_rec_wd.seq).is_ok());
 
     // 4. Taking contributor: own entry in currently scoped task ONLY!
-    let t_a = board.task_new_given(&chief, &project, "Worker task A", "b", "w1").unwrap();
+    let t_a = board.task_new_given(&Caller::Person, &project, "Worker task A", "b", "w1").unwrap();
     let w1_a = board.caller(Some(&format!("pass-w1/{}", t_a.id))).unwrap();
     let m_w1_a_sup = save(&w1_a, None, "w1 own on A (sup)", None).unwrap();
     let m_w1_a_wd = save(&w1_a, None, "w1 own on A (wd)", None).unwrap();
@@ -1618,7 +1470,7 @@ fn oe11_m5044_unified_permission_matrix_for_supersede_and_withdraw_across_all_ro
     // Finish & accept A, start B -> w1 scoped to B CANNOT touch own entry from earlier task A!
     board.task_finish(&w1_a, None, "A done").unwrap();
     board.accepted(t_a.id).unwrap();
-    let t_b = board.task_new_given(&chief, &project, "Worker task B", "b", "w1").unwrap();
+    let t_b = board.task_new_given(&Caller::Person, &project, "Worker task B", "b", "w1").unwrap();
     let w1_b = board.caller(Some(&format!("pass-w1/{}", t_b.id))).unwrap();
     assert!(matches!(
         save(&w1_b, None, "cross-task sup", Some(seq_of(&m_w1_a_keep.handle))),
@@ -1632,7 +1484,7 @@ fn oe11_m5044_unified_permission_matrix_for_supersede_and_withdraw_across_all_ro
         Err(BoardError::NotAllowed(_))
     ));
 
-    // 5. Owner (`Caller::Person`): can supersede & withdraw ANY entry (including Owner, Chief, Lead, Worker);
+    // 5. Owner (`Caller::Person`): can supersede & withdraw ANY entry (including Owner, Chief, Worker);
     //    archived project refuses BOTH save/supersede AND withdraw even for Person!
     let p_sup = save(&you, None, "Person supersedes owner note", Some(seq_of(&m_owner_proj.handle))).unwrap();
     assert_eq!(p_sup.supersedes.as_deref(), Some(m_owner_proj.handle.as_str()));
@@ -1665,21 +1517,18 @@ fn oe11_m5044_unified_permission_matrix_for_supersede_and_withdraw_across_all_ro
 }
 
 #[test]
-fn oe11_atomic_task_finish_and_check_supersedes_conflicts_and_immutable_identities() {
+fn oe11_atomic_task_finish_supersedes_conflicts_and_immutable_identities() {
     let clock = Arc::new(ManualClock::at(200_000));
     let board = Board::new(Ledger::in_memory().unwrap(), clock.clone());
     let you = Caller::Person;
     let project = started(&board, "/work/oe11-atomic", Some("Atomic"), "pass-chief");
-    board.member_add_tiered(&you, &project, "lead1", MemberRole::Lead, None, "pi", None, &[], "pass-lead1").unwrap();
     board
         .member_add_tiered(&you, &project, "w1", MemberRole::Worker, Some(Tier::Standard), "pi", None, &[], "pass-w1")
         .unwrap();
     let chief = board.caller(Some("pass-chief")).unwrap();
-    let lead1 = board.caller(Some("pass-lead1")).unwrap();
     let w1 = board.caller(Some("pass-w1")).unwrap();
 
-    let f1 = give_feature(&board, &chief, &project, &lead1, "Feature 1", "Build");
-    let sub1 = board.task_new_given(&lead1, &project, "Sub 1", "Work", "w1").unwrap();
+    let sub1 = board.task_new_given(&Caller::Person, &project, "Sub 1", "Work", "w1").unwrap();
     board.inbox(&w1, &project).unwrap();
     let w1_scoped = board.caller(Some(&format!("pass-w1/{}", sub1.id))).unwrap();
 
@@ -1705,10 +1554,9 @@ fn oe11_atomic_task_finish_and_check_supersedes_conflicts_and_immutable_identiti
     };
 
     let m_owner = save(&you, None, "Owner baseline");
-    let m_chief = save(&chief, Some(f1.id), "Chief note on f1");
+    let m_chief = save(&chief, Some(sub1.id), "Chief note");
     let m_w1_own = save(&w1_scoped, None, "Initial worker finding");
     let m_w1_withdrawn = save(&w1_scoped, None, "Withdrawn worker finding");
-    let m_w1_for_lead = save(&w1_scoped, None, "Worker finding for lead finish");
     board.memory_withdraw(&w1_scoped, &project, cf_proto::parse_memory_label(&m_w1_withdrawn.handle).unwrap()).unwrap();
 
     // 1. Atomic `task_finish` rollback on invalid/no-echo, unauthorized, and already-withdrawn supersedes.
@@ -1758,67 +1606,8 @@ fn oe11_atomic_task_finish_and_check_supersedes_conflicts_and_immutable_identiti
         )
         .unwrap();
     assert_eq!(done_sub.state, TaskState::Done);
-    board.inbox(&lead1, &project).unwrap();
+    board.inbox(&chief, &project).unwrap();
     board.accepted(sub1.id).unwrap();
-
-    // Lead `task_finish` rollback on Chief's record & already-superseded `m_w1_own`, then succeeds on `m_w1_for_lead`!
-    let count_before_lead = board.ledger().memory_list_project(project.id).unwrap().len();
-    for bad_sup in [&m_chief.handle, &m_w1_own.handle] {
-        let err = board
-            .task_finish_with_memory(
-                &lead1,
-                Some(f1.id),
-                "F1 done",
-                Some(TaskOutcome::Success),
-                Some(&contrib(bad_sup, "Lead finish")),
-            )
-            .unwrap_err();
-        assert!(matches!(err, BoardError::Refused(_)));
-        assert_eq!(board.reread(f1.id).unwrap().state, TaskState::Working);
-        assert_eq!(board.ledger().memory_list_project(project.id).unwrap().len(), count_before_lead);
-    }
-    clock.advance(10);
-    let done_f1 = board
-        .task_finish_with_memory(
-            &lead1,
-            Some(f1.id),
-            "F1 ready",
-            Some(TaskOutcome::Success),
-            Some(&contrib(&m_w1_for_lead.handle, "Lead consolidated verification")),
-        )
-        .unwrap();
-    assert_eq!(done_f1.state, TaskState::Finished);
-
-    // 2. Atomic `task_check` rollback on Owner's entry (unauthorized for Chief) & already-superseded, then succeeds!
-    let count_before_check = board.ledger().memory_list_project(project.id).unwrap().len();
-    for bad_sup in [&m_owner.handle, &m_w1_for_lead.handle, "BAD_CHECK_CANARY"] {
-        let err = board
-            .task_check_with_memory(
-                &chief,
-                &project,
-                f1.id,
-                "Verified",
-                Some(TaskOutcome::Success),
-                Some(&contrib(bad_sup, "Check")),
-            )
-            .unwrap_err();
-        assert!(matches!(err, BoardError::Refused(_)));
-        assert!(!err.to_string().contains("BAD_CHECK_CANARY"));
-        assert_eq!(board.reread(f1.id).unwrap().state, TaskState::Finished);
-        assert_eq!(board.ledger().memory_list_project(project.id).unwrap().len(), count_before_check);
-    }
-    clock.advance(10);
-    let checked = board
-        .task_check_with_memory(
-            &chief,
-            &project,
-            f1.id,
-            "Verified end-to-end",
-            Some(TaskOutcome::Success),
-            Some(&contrib(&m_chief.handle, "Chief final check")),
-        )
-        .unwrap();
-    assert_eq!(checked.state, TaskState::Checked);
 
     // 3. State conflict matrix: double-withdraw, double-supersede, supersede-after-withdraw, withdraw-after-supersede!
     let m_target_wd = save(&chief, None, "Will withdraw");
@@ -1852,7 +1641,7 @@ fn oe11_atomic_task_finish_and_check_supersedes_conflicts_and_immutable_identiti
     );
 
     // Withdraw-after-supersede & double-supersede -> Refused("...already been superseded").
-    let seq_sup = cf_proto::parse_memory_label(&m_w1_for_lead.handle).unwrap();
+    let seq_sup = cf_proto::parse_memory_label(&m_w1_own.handle).unwrap();
     let err_wd_after_sup = board.memory_withdraw(&you, &project, seq_sup).unwrap_err();
     assert!(
         matches!(&err_wd_after_sup, BoardError::Refused(m) if m.contains("already been superseded")),
@@ -1888,14 +1677,13 @@ fn oe11_atomic_task_finish_and_check_supersedes_conflicts_and_immutable_identiti
 
     // 4. Preserved immutable original author + modifier identity (even after renaming members)!
     board.ledger().member_rename(member_of(&w1).id, "w1-new").unwrap();
-    board.ledger().member_rename(member_of(&lead1).id, "lead1-new").unwrap();
     let hist = board
         .memory_search(&you, &project, &MemorySearchQuery { history: true, limit: Some(20), ..Default::default() })
         .unwrap();
-    let sup_by_lead = &hist.hits.iter().find(|h| h.record.handle == m_w1_for_lead.handle).unwrap().record;
-    assert_eq!((sup_by_lead.author.as_str(), sup_by_lead.author_role.as_str()), ("w1", "worker"));
-    assert_eq!(sup_by_lead.superseded_by_author.as_deref(), Some("lead1"));
-    assert_eq!(sup_by_lead.superseded_by_role.as_deref(), Some("lead"));
+    let original = &hist.hits.iter().find(|h| h.record.handle == m_w1_own.handle).unwrap().record;
+    assert_eq!((original.author.as_str(), original.author_role.as_str()), ("w1", "worker"));
+    assert_eq!(original.superseded_by_author.as_deref(), Some("w1"));
+    assert_eq!(original.superseded_by_role.as_deref(), Some("worker"));
 
     let wd_by_owner = &hist.hits.iter().find(|h| h.record.handle == m_target_wd.handle).unwrap().record;
     assert_eq!((wd_by_owner.author.as_str(), wd_by_owner.author_role.as_str()), ("chief", "chief"));

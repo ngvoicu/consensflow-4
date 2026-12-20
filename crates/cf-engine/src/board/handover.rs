@@ -285,7 +285,7 @@ struct HeldMove {
 type HeldReply<'a> = Option<&'a dyn Fn(&Task) -> Result<String, BoardError>>;
 
 impl Board {
-    /// The person's Switch of a Chief, a lead or Counsel, done in one change once its terminal is
+    /// The person's Switch of a Chief or Counsel, done in one change once its terminal is
     /// ended: the conversation it leaves is kept for its history (by the harness's name for it,
     /// where it had one), it runs on what it is switched to from its next start, on a new
     /// conversation, and the first thing that conversation is brought is the board's hand-over. A
@@ -466,15 +466,10 @@ impl Board {
         Ok(())
     }
 
-    /// The last substantive thing a standing member's principal (the Chief for a lead; the user
-    /// for the Chief or Counsel) wrote to it on the board, walking back past short acknowledgments
+    /// Last substantive user request, walking back past short acknowledgments
     /// ("OK", "proceed", etc.) so they never erase the request before them (`SW-03`).
     fn last_words_to(&self, member: &Member, messages: &[Message]) -> Result<Option<OwnedBoardWords>, BoardError> {
-        let principal = if member.role == MemberRole::Lead {
-            Party::Member(self.chief_of(member.project_id)?.id)
-        } else {
-            Party::Person
-        };
+        let principal = Party::Person;
         let from_principal: Vec<&Message> = messages
             .iter()
             .filter(|message| {
@@ -511,11 +506,9 @@ impl Board {
     /// What is open on the board for a standing seat, prioritized, deduplicated, and bounded (`SW-03`):
     /// (1) unanswered questions to `member`,
     /// (2) `Done` tasks waiting on `member`'s decision,
-    /// (3) open tasks assigned to `member`,
-    /// (4) open tasks delegated by `member` (excluding self-assigned tasks already in #3),
-    /// (5) unread inbox count.
+    /// (3) other open work, then the unread inbox count.
     ///
-    /// Counsel owns no tasks and never sees Chief/Lead work or sibling Counsels' messages (`BFR-08`).
+    /// Counsel owns no tasks and never sees Chief work or sibling Counsels' messages (`BFR-08`).
     fn open_work_of(&self, member: &Member) -> Result<Vec<String>, BoardError> {
         let mut items = Vec::new();
         if !member.role.is_counsel() {
@@ -536,41 +529,21 @@ impl Board {
             }
             let tasks = self.ledger.tasks(member.project_id)?;
             // (2) `Done` tasks waiting on `member`'s decision.
-            for task in tasks.iter().filter(|task| task.given_by == Some(member.id) && task.state == TaskState::Done) {
+            for task in tasks.iter().filter(|task| task.state == TaskState::Done) {
                 let label = task_label(task.id);
                 let with = match task.assignee {
-                    Some(id) if id == member.id => "your".to_owned(),
                     Some(id) => format!("@{}'s", self.party_name(Party::Member(id))?),
                     None => "nobody yet's".to_owned(),
                 };
                 let title = compact_excerpt(&task.title, HANDOVER_ITEM_MAX);
                 items.push(format!("{label} \"{title}\": {with} result waits for your decision"));
             }
-            // (3) Open tasks assigned to `member` (including self-assigned tasks, listed once here).
+            // Other open tasks on this project.
             for task in tasks.iter().filter(|task| {
-                task.assignee == Some(member.id)
-                    && !matches!(
-                        task.state,
-                        TaskState::Finished | TaskState::Checked | TaskState::Cancelled | TaskState::Done
-                    )
-            }) {
-                let label = task_label(task.id);
-                let title = compact_excerpt(&task.title, HANDOVER_ITEM_MAX);
-                items.push(format!("{label} \"{title}\" is yours, {}", state_word(task.state)));
-            }
-            // (4) Open tasks delegated by `member` to someone else (deduplicates self-assigned tasks).
-            for task in tasks.iter().filter(|task| {
-                task.given_by == Some(member.id)
-                    && task.assignee != Some(member.id)
-                    && matches!(
-                        task.state,
-                        TaskState::Queued
-                            | TaskState::Working
-                            | TaskState::Waiting
-                            | TaskState::Lined
-                            | TaskState::Backlog
-                            | TaskState::Reopened
-                    )
+                matches!(
+                    task.state,
+                    TaskState::Queued | TaskState::Working | TaskState::Waiting | TaskState::Lined | TaskState::Backlog
+                )
             }) {
                 let with = match task.assignee {
                     Some(id) => format!("@{}", self.party_name(Party::Member(id))?),
@@ -589,7 +562,7 @@ impl Board {
                 if more == 1 { "" } else { "s" }
             ));
         }
-        // (5) Unread inbox count (strictly non-withheld messages addressed to `member`).
+        // Unread inbox count (strictly non-withheld messages addressed to `member`).
         let waiting = self.unread_in(member)?.into_iter().filter(|m| m.withheld.is_none()).count();
         if waiting > 0 {
             items.push(format!(
@@ -685,7 +658,7 @@ impl Board {
         &self,
         member_id: i64,
         task_id: i64,
-        make_body: impl Fn(&str, &str, text::Reader<'_>) -> String,
+        make_body: impl Fn(&str, &str, text::Reader) -> String,
     ) -> Result<(), BoardError> {
         self.ledger.atomic(|| {
             let Some(task) = self.ledger.task(task_id)? else {
@@ -695,40 +668,12 @@ impl Board {
                 return Ok(());
             };
             let label = task_label(task.id);
-            let now = self.now();
-            let owner = self.owner_of(&task)?;
-            // Single diagnostic note to `Party::Person` (never duplicated when Person owns it).
-            let person_body = make_body(&label, &member.name, text::Reader::Person);
-            self.send(
-                &NewMessage {
-                    project_id: task.project_id,
-                    to: Party::Person,
-                    from: Party::Board,
-                    task_id: Some(task.id),
-                    kind: MessageKind::Note,
-                    body: &person_body,
-                    reply_to: None,
-                    subject_member_id: Some(member.id),
-                },
-                now,
-            )?;
-            if owner != Party::Person {
-                let (reader_role, chief) = self.reader_of(owner, task.project_id)?;
-                let owner_body = make_body(&label, &member.name, reader(reader_role, &chief));
-                self.send(
-                    &NewMessage {
-                        project_id: task.project_id,
-                        to: owner,
-                        from: Party::Board,
-                        task_id: Some(task.id),
-                        kind: MessageKind::Note,
-                        body: &owner_body,
-                        reply_to: None,
-                        subject_member_id: Some(member.id),
-                    },
-                    now,
-                )?;
+            if member.project_id != task.project_id {
+                return Ok(());
             }
+            let owner_body = make_body(&label, &member.name, text::Reader::Chief);
+            let person_body = make_body(&label, &member.name, text::Reader::Person);
+            self.note_with_person_copy(&member, Some(task.id), self.owner_of(&task)?, &owner_body, Some(&person_body))?;
             Ok(())
         })
     }
@@ -980,7 +925,7 @@ impl Board {
     ///
     /// The move: what the held member had not read on the task is read (the re-brief carries
     /// it), its conversation of it kept for its history. The task keeps its ID, `given_by`,
-    /// feature and needs; its route is cleared and it goes to the end of the named member's line.
+    /// needs; its route is cleared and it goes to the end of the named member's line.
     /// The task's history keeps the move: the board's record of it, written to the held member
     /// (read: nothing is brought to it), about the task as that member was given it, saying who
     /// asked and whether it is given or waits in line. When the named member is available, its
@@ -988,8 +933,7 @@ impl Board {
     /// given at once, with the move's re-brief; otherwise it waits in that member's line, and the
     /// line's own pass gives it later to that member alone, with the same re-brief
     /// (`given_body`). An open question of a member that held it is answered to whoever holds it
-    /// by this move (`carried_to`). A member coordinator that owns the task is written the same
-    /// line, unless it moved the task itself; the person is written nothing. The held member stays
+    /// by this move (`carried_to`). The Chief receives a copy of the move notice. The held member stays
     /// blocked, with the rest of its work: nothing is given to it. Then
     /// [`cf_ledger::Ledger::pending_handoff_finish`] ends the stage `Moved`, and the ledger writes
     /// where the refused work went in that same change; the task leaves the block, and its
@@ -1008,6 +952,7 @@ impl Board {
         stage: i64,
         reply: HeldReply<'_>,
     ) -> Result<(Task, Option<String>), BoardError> {
+        Self::person_only(caller, "move a held task")?;
         self.ledger.atomic(|| {
             let HeldMove { task, from, to, stop } = self.held_move_current(caller, project, run, to_member, stage)?;
             let label = task_label(task.id);
@@ -1029,6 +974,7 @@ impl Board {
                 .collect();
             self.ledger.mark_read(&unread, now)?;
             self.ledger.reminder_clear(from.id, Some(task.id))?;
+            self.ledger.run_grant_revoke_for(from.id, Some(task.id), now)?;
             self.ledger.conversation_archive_one(from.id, task.id, now, true)?;
             if task.route.is_some() {
                 self.ledger.task_set_route(task.id, None)?;
@@ -1086,23 +1032,7 @@ impl Board {
                     now,
                 )?;
             }
-            // A member coordinator is written the one line, unless it moved the task itself; the
-            // person never is (QM-05).
-            if matches!(owner, Party::Member(_)) && owner != caller.party() {
-                self.send(
-                    &NewMessage {
-                        project_id: task.project_id,
-                        to: owner,
-                        from: Party::Board,
-                        task_id: Some(task.id),
-                        kind: MessageKind::Note,
-                        body: &line,
-                        reply_to: None,
-                        subject_member_id: Some(from.id),
-                    },
-                    now,
-                )?;
-            }
+            self.note_with_person_copy(&from, Some(task.id), owner, &line, None)?;
             let said = self.finish_held_stage(task.id, stage, HandoffOutcome::Moved, reply, now)?;
             Ok((self.reread(task.id)?, said))
         })
@@ -1124,6 +1054,7 @@ impl Board {
         stage: i64,
         reply: HeldReply<'_>,
     ) -> Result<(Task, Option<String>), BoardError> {
+        Self::person_only(caller, "move a held task")?;
         self.ledger.atomic(|| {
             let HeldMove { task, from, stop, .. } = self.held_move_current(caller, project, run, to_member, stage)?;
             if stop.proven_at_ms.is_some() {
@@ -1148,6 +1079,7 @@ impl Board {
         to_member: i64,
         stage: i64,
     ) -> Result<HeldMove, BoardError> {
+        Self::person_only(caller, "move a held task")?;
         let Some(task_id) = run.task_id else {
             return refused("a held task is moved from the run of its own terminal");
         };
@@ -1237,7 +1169,7 @@ impl Board {
             };
             let to = match self.held_task(&member)?.filter(|held| Some(held.id) == task) {
                 Some(held) => self.owner_of(&held)?,
-                None => self.answers_to(&member, None)?,
+                None => self.answers_to(&member)?,
             };
             self.send(
                 &NewMessage {
@@ -1263,9 +1195,8 @@ impl Board {
     }
 
     /// What was written to a member that holds no work under way (in the terminal of `task`)
-    /// did not get to it, and the board has stopped trying: the person is told of the Chief,
-    /// since whatever its workers report waits there; the Chief of a
-    /// worker. One note each time it is called: whoever calls keeps it to once for
+    /// did not get to it, and the board has stopped trying: the person is told about standing
+    /// seats and the Chief is told about workers. One note each time it is called: whoever calls keeps it to once for
     /// each message that did not arrive. Nothing for a member with work under way there,
     /// which is told of by its task.
     pub fn tell_of_member(
@@ -1294,9 +1225,8 @@ impl Board {
             if self.work_under_way(member.id, member.scope)? {
                 return Ok(false);
             }
-            let to = self.answers_to(&member, None)?;
+            let to = self.answers_to(&member)?;
             self.mark_what_did_not_arrive(&member)?;
-            let (reader_role, chief) = self.reader_of(to, member.project_id)?;
             self.send(
                 &NewMessage {
                     project_id: member.project_id,
@@ -1304,14 +1234,7 @@ impl Board {
                     from: Party::Board,
                     task_id: None,
                     kind: MessageKind::Note,
-                    body: &text::unread_body_with_hold(
-                        &member.name,
-                        member.role,
-                        why,
-                        gave_up,
-                        reader(reader_role, &chief),
-                        hold,
-                    ),
+                    body: &text::unread_body_with_hold(&member.name, member.role, why, gave_up, reader_of(to), hold),
                     reply_to: None,
                     subject_member_id: Some(member.id),
                 },
@@ -1319,20 +1242,6 @@ impl Board {
             )?;
             Ok(true)
         })
-    }
-
-    /// Who reads a notice sent `to`: the person, or a coordinator's role, with the project's
-    /// Chief's name for a lead to report to (`T-125 F-09`).
-    fn reader_of(&self, to: Party, project_id: i64) -> Result<(Option<MemberRole>, Option<String>), BoardError> {
-        let role = match to {
-            Party::Member(id) => self.ledger.member(id)?.map(|member| member.role),
-            Party::Person | Party::Board => None,
-        };
-        let chief = match role {
-            Some(MemberRole::Lead) => Some(self.chief_of(project_id)?.name),
-            _ => None,
-        };
-        Ok((role, chief))
     }
 
     /// The message that did not get to a member's terminal is the one it is to be brought
@@ -1346,7 +1255,7 @@ impl Board {
     }
 
     pub(super) fn read_after_all(&self, member: &Member, task: Option<&Task>) -> Result<(), BoardError> {
-        let to = self.answers_to(member, task)?;
+        let to = self.answers_to(member)?;
         self.send(
             &NewMessage {
                 project_id: member.project_id,
@@ -1397,13 +1306,12 @@ impl Board {
                     None => None,
                 };
                 let label = task_label(task.id);
-                let (reader_role, chief) = self.reader_of(to, member.project_id)?;
                 let body = |r| text::task_held_body(&label, &member.name, not_moved_to.as_deref(), cause, r);
                 self.note_with_person_copy(
                     member,
                     Some(task.id),
                     to,
-                    &body(reader(reader_role, &chief)),
+                    &body(reader_of(to)),
                     Some(&body(text::Reader::Person)),
                 )?;
                 return Ok(true);
@@ -1447,9 +1355,8 @@ impl Board {
                     ..
                 })
         );
-        let (reader_role, chief) = self.reader_of(to, member.project_id)?;
         let person = unrecovered.then(|| body(text::Reader::Person));
-        self.note_with_person_copy(member, Some(task.id), to, &body(reader(reader_role, &chief)), person.as_deref())?;
+        self.note_with_person_copy(member, Some(task.id), to, &body(reader_of(to)), person.as_deref())?;
         Ok(true)
     }
 
@@ -1495,7 +1402,7 @@ impl Board {
         Ok(())
     }
 
-    /// A member's turn ended, in the terminal of `task` (the Chief's or a lead's one terminal,
+    /// A member's turn ended, in the terminal of `task` (the Chief's or Counsel's one terminal,
     /// whatever `task` says; for a member that takes tasks, none is its oldest task's). A
     /// worker whose task there is being worked on, and who has nothing left to read there, is
     /// told once that the task is not finished; silent again after that, whoever decides on
@@ -1542,9 +1449,6 @@ impl Board {
         let Some(member) = self.in_terminal(member_id, task)? else {
             return Ok(false);
         };
-        if member.role == MemberRole::Lead {
-            return Ok(!self.to_ask_whether_finished(&member)?.is_empty());
-        }
         if !member.role.takes_tasks() {
             return Ok(false);
         }
@@ -1566,22 +1470,13 @@ impl Board {
             {
                 return Ok(false);
             }
-            let (task_id, body) = match (member.role, self.held_task(member)?) {
-                (_, Some(task)) if self.held_by_paused_spec(&task)? => return Ok(false),
-                (_, Some(task)) if task.state == TaskState::Working => {
-                    (Some(task.id), text::started_again_body(&task_label(task.id)))
+            let body = match member.role {
+                MemberRole::Chief => {
+                    "Your terminal restarted. Check the board and resume any interrupted work still open."
                 }
-                (MemberRole::Lead, Some(task)) if matches!(task.state, TaskState::Queued | TaskState::Waiting) => {
-                    (Some(task.id), format!("Your terminal restarted. Check the status of {}.", task_label(task.id)))
+                MemberRole::Counsel => {
+                    "Your terminal restarted. Review any pending requests for advice in read-only mode."
                 }
-                (MemberRole::Chief | MemberRole::Lead, None) => (
-                    None,
-                    "Your terminal restarted. Check the board and resume any interrupted work still open.".to_owned(),
-                ),
-                (MemberRole::Counsel, None) => (
-                    None,
-                    "Your terminal restarted. Review any pending requests for advice in read-only mode.".to_owned(),
-                ),
                 _ => return Ok(false),
             };
             self.send(
@@ -1589,9 +1484,9 @@ impl Board {
                     project_id: member.project_id,
                     to: Party::Member(member.id),
                     from: Party::Board,
-                    task_id,
+                    task_id: None,
                     kind: MessageKind::Nudge,
-                    body: &body,
+                    body,
                     reply_to: None,
                     subject_member_id: Some(member.id),
                 },
@@ -1663,38 +1558,14 @@ impl Board {
     /// Sends a durable "coordinator needs attention" note that a standing seat cannot continue,
     /// and why ([`Attention::Blocked`]). Whether it was sent: see [`Board::alert_coordinator`].
     pub fn tell_coordinator_attention(&self, member_id: i64, cause: Cause<'_>) -> Result<bool, BoardError> {
-        self.tell_coordinator_attention_with_person(member_id, cause, true)
+        Ok(self.alert_coordinator(member_id, Attention::Blocked(cause))?.is_some())
     }
 
-    /// Like [`Board::tell_coordinator_attention`], allowing the caller to suppress the companion
-    /// `Party::Person` diagnostic note when `Party::Person` was already notified for the same
-    /// incident (e.g. an earlier blocked-stop diagnostic note before late proof arrived).
-    pub fn tell_coordinator_attention_with_person(
-        &self,
-        member_id: i64,
-        cause: Cause<'_>,
-        notify_person: bool,
-    ) -> Result<bool, BoardError> {
-        Ok(self.alert_coordinator_inner(member_id, Attention::Blocked(cause), notify_person)?.is_some())
-    }
-
-    /// Sends a durable "coordinator needs attention" note about a standing seat (`ARCH-21`): to
-    /// the Chief for a Lead, and to the person for the Chief or Counsel. When a Lead has an
-    /// unrecovered failure (anything except a temporary rate limit), also sends ONE technical
-    /// diagnostic note to `Party::Person` (`m-4431`). A usage or credit refusal of a blocked
+    /// Tell the person when a standing seat cannot continue. A usage or credit refusal of a blocked
     /// member is told once for its incident ([`cf_ledger::Ledger::member_block_mark_told`], in this
     /// change): a later refusal of the same incident tells nobody again. Returns the primary
     /// note's id, or none where `member_id` is no standing member or its incident was told.
     pub fn alert_coordinator(&self, member_id: i64, attention: Attention<'_>) -> Result<Option<i64>, BoardError> {
-        self.alert_coordinator_inner(member_id, attention, true)
-    }
-
-    fn alert_coordinator_inner(
-        &self,
-        member_id: i64,
-        attention: Attention<'_>,
-        notify_person: bool,
-    ) -> Result<Option<i64>, BoardError> {
         self.ledger.atomic(|| {
             let Some(member) = self.ledger.member(member_id)?.filter(Member::standing) else {
                 return Ok(None);
@@ -1706,20 +1577,11 @@ impl Board {
                     }
                 }
             }
-            let to = if member.role == MemberRole::Lead {
-                Party::Member(self.chief_of(member.project_id)?.id)
-            } else {
-                Party::Person
+            let body = match &attention {
+                Attention::Blocked(cause) => text::coordinator_attention_body(member.role, &member.name, cause),
+                Attention::TurnFailed(cause) => text::coordinator_turn_failed_body(member.role, &member.name, cause),
             };
-            let body = |r: text::Reader<'_>| match &attention {
-                Attention::Blocked(cause) => text::coordinator_attention_body(member.role, &member.name, cause, r),
-                Attention::TurnFailed(cause) => text::coordinator_turn_failed_body(member.role, &member.name, cause, r),
-            };
-            let owner_reader = if to == Party::Person { text::Reader::Person } else { text::Reader::Chief };
-            let person = (notify_person
-                && !matches!(attention, Attention::Blocked(Cause::ProviderRefusal { kind: RefusalCause::Rate, .. })))
-            .then(|| body(text::Reader::Person));
-            Ok(Some(self.note_with_person_copy(&member, None, to, &body(owner_reader), person.as_deref())?))
+            Ok(Some(self.note_with_person_copy(&member, None, Party::Person, &body, None)?))
         })
     }
 
@@ -1852,81 +1714,6 @@ impl Board {
         })
     }
 
-    /// A lead's open features eligible for turn-end check (none unread, no delegated tasks still
-    /// running, no unanswered question on them).
-    fn lead_idle_features(&self, lead: &Member) -> Result<Vec<Task>, BoardError> {
-        if !self.unread_in(lead)?.is_empty() || !self.ledger.open_tasks_given_by(lead.id)?.is_empty() {
-            return Ok(Vec::new());
-        }
-        let in_hand = self.ledger.open_task_of(lead.id)?;
-        if in_hand.as_ref().is_some_and(|task| task.state != TaskState::Working) {
-            return Ok(Vec::new());
-        }
-        let mut open: Vec<Task> = in_hand.into_iter().collect();
-        open.extend(self.ledger.reopened_of(lead.id)?);
-        let pending = self.ledger.unanswered_questions_from(lead.id)?;
-        if pending.iter().any(|question| question.task_id.is_some_and(|id| open.iter().any(|task| task.id == id))) {
-            return Ok(Vec::new());
-        }
-        open.sort_by_key(|task| task.id);
-        Ok(open)
-    }
-
-    fn to_ask_whether_finished(&self, lead: &Member) -> Result<Vec<Task>, BoardError> {
-        Ok(self.lead_idle_features(lead)?.into_iter().filter(|task| !task.nudged || !task.told).collect())
-    }
-
-    /// A lead's turn ended with a feature open and nothing under it: on the first silence it is
-    /// nudged once (`finished_yet_body`); if it stays silent again after that nudge, escalates
-    /// once to the Chief (`ARCH-21`).
-    fn lead_turn_ended(&self, lead: &Member) -> Result<bool, BoardError> {
-        let open = self.lead_idle_features(lead)?;
-        let not_nudged: Vec<&Task> = open.iter().filter(|t| !t.nudged).collect();
-        if let Some(first) = not_nudged.first() {
-            for task in &not_nudged {
-                self.ledger.task_set_nudged(task.id, true)?;
-            }
-            let names: Vec<String> = not_nudged.iter().map(|task| task_label(task.id)).collect();
-            self.send(
-                &NewMessage {
-                    project_id: lead.project_id,
-                    to: Party::Member(lead.id),
-                    from: Party::Board,
-                    task_id: Some(first.id),
-                    kind: MessageKind::Nudge,
-                    body: &text::finished_yet_body(&names),
-                    reply_to: None,
-                    subject_member_id: Some(lead.id),
-                },
-                self.now(),
-            )?;
-            return Ok(true);
-        }
-        let to_escalate: Vec<&Task> = open.iter().filter(|t| t.nudged && !t.told).collect();
-        let Some(first) = to_escalate.first() else {
-            return Ok(false);
-        };
-        for task in &to_escalate {
-            self.ledger.task_set_told(task.id, true)?;
-        }
-        let owner = self.owner_of(first)?;
-        let names: Vec<String> = to_escalate.iter().map(|task| task_label(task.id)).collect();
-        self.send(
-            &NewMessage {
-                project_id: lead.project_id,
-                to: owner,
-                from: Party::Board,
-                task_id: Some(first.id),
-                kind: MessageKind::Note,
-                body: &text::lead_silent_escalation_body(&lead.name, &names),
-                reply_to: None,
-                subject_member_id: Some(lead.id),
-            },
-            self.now(),
-        )?;
-        Ok(true)
-    }
-
     fn turn_ended_as_one(
         &self,
         member_id: i64,
@@ -1937,9 +1724,6 @@ impl Board {
         let Some(member) = self.in_terminal(member_id, task)? else {
             return Ok(false);
         };
-        if member.role == MemberRole::Lead {
-            return self.lead_turn_ended(&member);
-        }
         if !member.role.takes_tasks() {
             return Ok(false);
         }
@@ -1988,11 +1772,9 @@ impl Board {
     }
 }
 
-/// The [`text::Reader`] of a notice whose recipient [`Board::reader_of`] found.
-fn reader(role: Option<MemberRole>, chief: &Option<String>) -> text::Reader<'_> {
-    match role {
-        None => text::Reader::Person,
-        Some(MemberRole::Lead) => text::Reader::Lead { chief: chief.as_deref() },
-        Some(_) => text::Reader::Chief,
+fn reader_of(to: Party) -> text::Reader {
+    match to {
+        Party::Member(_) => text::Reader::Chief,
+        Party::Person | Party::Board => text::Reader::Person,
     }
 }

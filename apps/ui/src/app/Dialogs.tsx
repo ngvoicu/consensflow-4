@@ -10,7 +10,7 @@ import { type ApprovalReviews, PendingApprovalStrip, TaskCard } from "./Board";
 import { useCardsNow } from "./hooks";
 import { LinkifiedText } from "./markdown";
 import { Dialog } from "./parts";
-import { takesTasks } from "./roles";
+import { outlivesTasks, takesTasks } from "./roles";
 import { restingCardWords, taskTerminals } from "./words";
 
 export interface InboxMessageActionTargets {
@@ -22,7 +22,7 @@ const CF4_SCREEN_REF = /\bcf4\s+screen\s+([A-Za-z0-9][A-Za-z0-9._-]*)(?:\s+(T-\d
 const TERMINAL_ACTION_HINT = /\b(waiting for permission|waiting for input|waiting for an answer|open its terminal|answer it there|cf4\s+screen)\b/i;
 
 function standingTerminal(member: MemberView): boolean {
-  return member.role === "chief" || member.role === "counsel" || (member.role === "lead");
+  return outlivesTasks(member.role);
 }
 
 function resolveMemberTerminal(member: MemberView, preferredTaskId: string | null): { member: string; taskId: string | null } | null {

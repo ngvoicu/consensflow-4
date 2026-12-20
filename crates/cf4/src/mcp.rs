@@ -37,7 +37,7 @@ fn answer_error(out: &mut dyn Write, code: i64, message: &str) -> bool {
 /// Whom the server serves, and what its harness needs of it.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct Served<'a> {
-    /// Whose tools are offered: the Chief's, a lead's or a worker's.
+    /// Whose tools are offered: the member's.
     pub role: MemberRole,
     /// What its harness names sessions by, with each tool call.
     pub session_keys: SessionKeys<'a>,
@@ -595,7 +595,7 @@ mod tests {
     }
 
     #[test]
-    fn a_coordinator_is_told_a_task_by_role_and_tier_goes_to_its_first_available_member_or_waits() {
+    fn the_chief_is_told_a_task_by_role_and_tier_goes_to_its_first_available_member_or_waits() {
         let tools = catalog::tools_for(MemberRole::Chief);
         let task_new = tools.as_array().unwrap().iter().find(|tool| tool["name"] == "task_new").unwrap();
         let told = task_new["description"].as_str().unwrap();
@@ -613,199 +613,29 @@ mod tests {
         );
     }
 
-    /// `TEAM-4`, `QM-14` (m-6321): `task assign` says, in the CLI help and in the tools each role is
-    /// served, only what the board accepts: by role and tier (its own route when neither is named),
-    /// a member named by the user alone; reassigned by its owner (`owner_of`: its giver while that
-    /// still coordinates, otherwise the Chief) or the user in line, or under way while its member's
-    /// block holds it or its stop was not confirmed. A coordinator's MCP call by role and tier is the
-    /// CLI's call; one naming a member, to `task_assign` or `task_new`, is refused and reaches no
-    /// board. No backup move is served, nor any of the person's recovery calls, to anyone.
     #[test]
-    fn assignment_help_and_calls_say_what_the_board_accepts_on_cli_and_mcp() {
-        let flat = |text: &str| text.split_whitespace().collect::<Vec<_>>().join(" ");
-        // A command's help: its own line and the lines continuing it.
-        let usage_of = |command: &str| {
-            let mut lines = crate::args::USAGE.lines().skip_while(|line| !line.starts_with(&format!("  {command} ")));
-            let first = lines.next().unwrap_or_default();
-            let rest =
-                lines.take_while(|line| line.starts_with(&" ".repeat(38)) || line.starts_with("  cf4 task assign"));
-            flat(&std::iter::once(first).chain(rest).collect::<Vec<_>>().join(" "))
-        };
-        let list = json!({"jsonrpc":"2.0","id":1,"method":"tools/list"});
-        let served = |role: MemberRole| -> Vec<Value> {
+    fn removed_tools_and_stale_task_fields_never_reach_the_board() {
+        let request = |name: &str, arguments: Value| json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":name,"arguments":arguments}});
+        for role in MemberRole::ALL {
+            let calls = ["task_assign", "task_check"]
+                .map(|tool| request(tool, json!({"task_id":"T-9","role":"worker","tier":"standard"})));
+            let answers = talk_as(role, &calls, &mut |_| panic!("unexpected dispatch"));
+            assert_eq!(answers.len(), calls.len());
+            for answer in answers {
+                assert_eq!(answer["result"]["_meta"]["errorCode"], CatalogError::UNKNOWN_TOOL);
+            }
+        }
+        for field in ["for_feature", "to", "assignee", "member"] {
+            let mut args = json!({"title":"Build","brief":"Details","role":"designer","tier":"complex"});
+            args[field] = json!("DO_NOT_ECHO");
             let answers =
-                talk_as(role, std::slice::from_ref(&list), &mut |call| panic!("a list calls no board: {call:?}"));
-            answers[0]["result"]["tools"].as_array().unwrap().clone()
-        };
-        let tool = |tools: &[Value], name: &str| tools.iter().find(|tool| tool["name"] == name).cloned();
-        let said = |tool: &Value| flat(tool["description"].as_str().unwrap());
-        // Plain prose, no rest, cooldown, pause, preference or backup, no bare "waiting task", and
-        // none of the old wording that tied ownership to the giver alone.
-        let promises_nothing_else = |text: &str| {
-            assert!(!text.contains(';'), "{text}");
-            let lower = text.to_lowercase();
-            for old in ["waiting task", "whoever gave it,", "if you gave it", "you only", "backup", "quota or credit"] {
-                assert!(!lower.contains(old), "{old:?}: {text}");
-            }
-            for word in lower.split(|c: char| !c.is_alphanumeric()) {
-                assert!(
-                    !["rest", "rests", "resting", "cooldown", "paused", "pause", "preference", "preferences"]
-                        .contains(&word),
-                    "{word:?}: {text}"
-                );
-            }
-        };
-
-        let assign = usage_of("cf4 task assign");
-        for says in [
-            "cf4 task assign <T-n> [--role <role>] [--tier <tier>]",
-            "give a task in the backlog to the first available member of a role and tier (its own route when neither is named)",
-            "Only the user names a member.",
-            "The task's owner (whoever gave it if still a coordinator, otherwise the Chief) or the user may also reassign it while it is still in line (lined),",
-            "or while it is under way (queued, working or waiting) and its member's block holds it (held) or its stop was not confirmed (blocked)",
-            "it moves only once its run's end is proven, and its member stays blocked.",
-            "A question asked or a rate limit alone never makes a task assignable",
-        ] {
-            assert!(assign.contains(says), "{says:?}: {assign}");
-        }
-        promises_nothing_else(&assign);
-        for gone in ["cf4 team use-backup", "cf4 team backup"] {
-            assert!(!crate::args::USAGE.contains(gone), "{gone}");
-        }
-
-        let chief = served(MemberRole::Chief);
-        let lead = served(MemberRole::Lead);
-        for (role, tools) in [(MemberRole::Chief, &chief), (MemberRole::Lead, &lead)] {
-            let assign = tool(tools, "task_assign").unwrap_or_else(|| panic!("{role:?} has no task_assign"));
-            let told = said(&assign);
-            // A lead owns only what it gave; the Chief also owns what no current lead gave.
-            let owner = if role == MemberRole::Chief {
-                "As the owner of a task (one you gave, or one no current lead gave), you may also"
-            } else {
-                "As the owner of a task you gave, you may also"
-            };
-            for says in [
-                "Give a task in the backlog to the first available member of a `role` and `tier`, in a stable order: its own route when neither is named.",
-                "Only the user gives a task to a member by name.",
-                owner,
-                "reassign it while it is still in line (`lined`),",
-                "or while it is under way (`queued`, `working` or `waiting`) and its member's block holds it (`held`) or its stop was not confirmed (`blocked`)",
-                "A question asked or a rate limit alone never makes a task assignable.",
-            ] {
-                assert!(told.contains(says), "{role:?} {says:?}: {told}");
-            }
-            assert_eq!(told.contains("no current lead gave"), role == MemberRole::Chief, "{told}");
-            promises_nothing_else(&told);
-            let roles = catalog::tools_for(role).as_array().unwrap().iter().find(|t| t["name"] == "task_new").unwrap()
-                ["inputSchema"]["properties"]["role"]["enum"]
-                .clone();
-            assert_eq!(
-                assign["inputSchema"],
-                json!({
-                    "type": "object",
-                    "properties": {
-                        "task_id": { "type": "string", "description": "The task (T-<n>)" },
-                        "role": { "type": "string", "enum": roles, "description": "The role to give it to; its own route's when left out" },
-                        "tier": {
-                            "type": "string", "enum": ["critical", "complex", "standard", "light"],
-                            "description": "The work tier to give it to; its own route's when left out"
-                        }
-                    },
-                    "required": ["task_id"]
-                }),
-                "{role:?}"
-            );
-            assert!(assign["inputSchema"]["properties"].get("member").is_none(), "{role:?}");
-            let task_new = tool(tools, "task_new").unwrap();
-            assert!(task_new["inputSchema"]["properties"].get("to").is_none(), "{role:?}: {task_new}");
-            let whole = assign.to_string();
-            assert!(!whole.contains("cf4 ") && !whole.contains("--"), "{role:?}: {whole}");
-        }
-
-        // By role and tier, served to a coordinator as the same call the CLI makes ...
-        let by_slot = json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"task_assign","arguments":{"task_id":"T-9","role":"reviewer","tier":"complex"}}});
-        let own_route = json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"task_assign","arguments":{"task_id":"T-9"}}});
-        let cli = |line: &[&str]| match crate::args::parse(
-            &line.iter().map(|word| (*word).to_owned()).collect::<Vec<_>>(),
-            std::path::Path::new("/work/demo"),
-        )
-        .unwrap()
-        .command
-        {
-            crate::args::Command::Call(call) => call,
-            other => panic!("{other:?}"),
-        };
-        for role in [MemberRole::Chief, MemberRole::Lead] {
-            let mut seen = Vec::new();
-            let answers = talk_as(role, &[by_slot.clone(), own_route.clone()], &mut |call| {
-                seen.push(call);
-                Ok("done".to_owned())
-            });
-            assert!(answers.iter().all(|answer| answer["result"]["isError"] == false), "{role:?}: {answers:?}");
-            assert_eq!(
-                seen,
-                vec![
-                    cli(&["task", "assign", "T-9", "--role", "reviewer", "--tier", "complex"]),
-                    cli(&["task", "assign", "T-9"]),
-                ],
-                "{role:?}"
-            );
-            assert_eq!(
-                seen[0],
-                BoardCall::TaskAssign {
-                    task_id: "T-9".to_owned(),
-                    member: None,
-                    role: Some(MemberRole::Reviewer),
-                    tier: Some(cf_proto::Tier::Complex),
-                }
-            );
-        }
-
-        // ... a member named, or a backup asked for, by an agent reaches no board, whatever else
-        // the call says: it is never sent on by role and tier instead.
-        let refused_calls = [
-            json!({"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"task_assign","arguments":{"task_id":"T-9","member":"w4"}}}),
-            json!({"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"task_assign","arguments":{"task_id":"T-9","member":"w4","role":"worker"}}}),
-            json!({"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"task_new","arguments":{"title":"t","brief":"b","to":"w4"}}}),
-            json!({"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"task_new","arguments":{"title":"t","brief":"b","to":"w4","tier":"light"}}}),
-            json!({"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"name":"team_use_backup","arguments":{"name":"w3","now":true}}}),
-        ];
-        for role in [MemberRole::Chief, MemberRole::Lead] {
-            let mut asked = 0;
-            let answers = talk_as(role, &refused_calls, &mut |_| {
-                asked += 1;
-                Ok("done".to_owned())
-            });
-            assert_eq!(asked, 0, "{role:?}: {answers:?}");
-            for answer in &answers[..4] {
-                assert_eq!(answer["result"]["isError"], true, "{role:?}: {answer}");
-                assert_eq!(answer["result"]["_meta"]["errorCode"], CatalogError::INVALID_ARGUMENT, "{answer}");
-                let text = answer["result"]["content"][0]["text"].as_str().unwrap();
-                assert!(
-                    text.contains("only the user gives a task to a member by name")
-                        && text.contains("Nothing was done."),
-                    "{text}"
-                );
-            }
-            assert_eq!(answers[4]["result"]["_meta"]["errorCode"], CatalogError::UNKNOWN_TOOL, "{role:?}");
-        }
-        // ... and to no other role: task_assign is not listed, and a call reaches no board.
-        for role in std::iter::once(MemberRole::Counsel).chain(MemberRole::TAKING.iter().copied()) {
-            let tools = served(role);
-            assert!(tool(&tools, "task_assign").is_none(), "{role:?}");
-            let mut asked = 0;
-            let answers = talk_as(role, &[by_slot.clone(), refused_calls[0].clone()], &mut |_| {
-                asked += 1;
-                Ok("done".to_owned())
-            });
-            assert!(answers.iter().all(|answer| answer["result"]["isError"] == true), "{role:?}: {answers:?}");
-            assert_eq!(asked, 0, "{role:?}");
+                talk_as(MemberRole::Chief, &[request("task_new", args)], &mut |_| panic!("unexpected dispatch"));
+            assert_eq!(answers[0]["result"]["_meta"]["errorCode"], CatalogError::INVALID_ARGUMENT);
+            assert!(!answers[0].to_string().contains("DO_NOT_ECHO"));
         }
         // No role is served a backup move, nor any of the person's recovery calls (Try again, Verify
         // access, Schedule retry, cancel, Retry all, Switch, Change).
-        let all_roles =
-            [MemberRole::Chief, MemberRole::Lead, MemberRole::Counsel].into_iter().chain(MemberRole::TAKING);
-        for role in all_roles {
+        for role in MemberRole::ALL {
             for listed in catalog::tool_names_for_capabilities(role, true, true) {
                 for gone in ["backup", "retry", "verify", "switch", "team_"] {
                     assert!(!listed.contains(gone), "{role:?}: {listed}");
@@ -834,7 +664,7 @@ mod tests {
                 json!({"jsonrpc":"2.0","id":id,"method":"tools/call","params":{"name":name,"arguments":{"name":"w1","key":{"incident":7,"version":3}}}})
             })
             .collect();
-        for role in [MemberRole::Chief, MemberRole::Lead, MemberRole::Counsel].into_iter().chain(MemberRole::TAKING) {
+        for role in MemberRole::ALL {
             let mut asked = 0;
             let answers = talk_as(role, &calls, &mut |_| {
                 asked += 1;
@@ -909,12 +739,10 @@ mod tests {
                 "board_show",
                 "history",
                 "task_new",
-                "task_assign",
                 "task_edit",
                 "task_show",
                 "task_accept",
                 "task_rework",
-                "task_check",
                 "task_cancel",
                 "answer",
                 "ask",
@@ -952,63 +780,11 @@ mod tests {
         assert_eq!(worker[1]["result"]["isError"], true);
         assert_eq!(asked, 0);
 
-        // A lead coordinates and holds its feature: the coordinator tools plus task_finish (no feature_open).
-        let open = json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"feature_open","arguments":{"title":"Say hi","brief":"hello.txt"}}});
-        let mut called = Vec::new();
-        let lead = talk_as(
-            MemberRole::Lead,
-            &[json!({"jsonrpc":"2.0","id":1,"method":"tools/list"}), open, finish],
-            &mut |call| {
-                called.push(call);
-                Ok("done".to_owned())
-            },
-        );
-        assert_eq!(
-            names(&lead[0]),
-            [
-                "inbox_read",
-                "role_read",
-                "board_show",
-                "history",
-                "task_new",
-                "task_assign",
-                "task_edit",
-                "task_show",
-                "task_finish",
-                "task_accept",
-                "task_rework",
-                "task_cancel",
-                "answer",
-                "ask",
-                "say",
-                "memory_search",
-                "memory_save",
-                "memory_withdraw",
-                "spec_list",
-                "spec_get",
-                "spec_create",
-                "spec_update",
-                "spec_pause",
-                "spec_resume",
-                "spec_status",
-                "spec_accept",
-                "spec_link_task",
-                "spec_unlink_task",
-                "spec_link_memory",
-                "spec_unlink_memory",
-                "spec_export",
-            ]
-        );
-        assert_eq!(lead[1]["result"]["isError"], true);
-        assert_eq!(
-            called,
-            vec![BoardCall::TaskFinish { task_id: None, result: "x".to_owned(), outcome: None, memory: None }]
-        );
-        // A lead's question names the feature it is about, and its finish names the feature.
+        // A taking member may assert its task ID when asking or reporting.
         let mut called = Vec::new();
         let ask = json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"ask","arguments":{"question":"Line end?","task_id":"T-1"}}});
         let finish = json!({"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"task_finish","arguments":{"result":"fixed","task_id":"T-1"}}});
-        talk_as(MemberRole::Lead, &[ask, finish], &mut |call| {
+        talk_as(MemberRole::Worker, &[ask, finish], &mut |call| {
             called.push(call);
             Ok("done".to_owned())
         });
@@ -1031,7 +807,7 @@ mod tests {
     /// `Initialized` on `notifications/initialized` after it, or after the first list answered
     /// after it. Nothing on a bare start, a ping, a line that is no request, a message out of
     /// order, or an answer not written. A call it refuses is answered so, neither read nor made;
-    /// with no role, no tools are offered and no call goes.
+    /// with no role, only `inbox_read` is offered and no call goes.
     #[test]
     fn the_handshake_is_told_once_each_in_order_once_answered() {
         use std::cell::RefCell;
@@ -1242,21 +1018,33 @@ mod tests {
         let told = run(&[initialize(1), initialized.clone(), list(2), inbox(3)], None, Fails::Never);
         assert!(told.calls.is_empty());
         let input: String = [list(1), inbox(2)].iter().map(|line| format!("{line}\n")).collect();
-        let mut out = Vec::new();
         struct Open;
         impl Board for Open {
             fn call(&mut self, _: ToolCall, _: Option<String>) -> Result<ToolOutput, CatalogError> {
                 panic!("no call goes with no role")
             }
         }
-        serve_board(&mut input.as_bytes(), &mut out, None, SessionKeys::default(), &mut Open);
-        let answers: Vec<Value> =
-            String::from_utf8(out).unwrap().lines().map(|line| serde_json::from_str(line).unwrap()).collect();
-        assert_eq!(answers[0]["result"]["tools"], json!([catalog::inbox_read_tool()]));
+        for browser_use in [false, true] {
+            for computer_use in [false, true] {
+                let mut out = Vec::new();
+                serve_board_with_capabilities(
+                    &mut input.as_bytes(),
+                    &mut out,
+                    None,
+                    SessionKeys::default(),
+                    browser_use,
+                    computer_use,
+                    &mut Open,
+                );
+                let answers: Vec<Value> =
+                    String::from_utf8(out).unwrap().lines().map(|line| serde_json::from_str(line).unwrap()).collect();
+                assert_eq!(answers[0]["result"]["tools"], json!([catalog::inbox_read_tool()]));
+                assert_eq!(answers[1]["result"]["_meta"]["errorCode"], CatalogError::MEMBER_CONTEXT_MISSING);
+            }
+        }
         for role in MemberRole::ALL {
             assert_eq!(catalog::tools_for(role)[0], catalog::inbox_read_tool(), "{role:?}");
         }
-        assert_eq!(answers[1]["result"]["_meta"]["errorCode"], CatalogError::MEMBER_CONTEXT_MISSING);
     }
 
     /// What a host or a connection may carry that no tool error may show.
@@ -1394,15 +1182,8 @@ mod tests {
         assert_eq!(answers[0]["result"]["content"][0]["text"], "[BOARD_REFUSED] this team member holds no such task");
     }
 
-    /// `QM-15`, `QM-14`, `QM-A19`: over MCP a coordinator is given the very words the command line
-    /// gives it for the same reply, read off the wire as a host sends it (`render::reply_for_call`,
-    /// as `cf4 mcp` and a member's own server make them): `task_assign` by role and tier, moved and
-    /// its old member still blocked; `task_assign` whose stop was not confirmed, as blocked and still
-    /// with its member; `board_show` with a blocked member, its next retry and a held task. None is
-    /// a tool error, nor names `cf4`, a provider's words, a key or the person's commands. A host's
-    /// refusal of a `task_assign` is one, with its words (`BOARD_REFUSED`), and says no move.
     #[test]
-    fn an_assign_and_the_board_over_mcp_say_what_the_command_line_says() {
+    fn a_held_task_on_the_board_over_mcp_keeps_diagnostics_private() {
         use cf_engine::text::Channel;
         use cf_proto::BoardReply;
 
@@ -1416,18 +1197,6 @@ mod tests {
             member
         };
         let reply = |wire: Value| serde_json::from_value::<BoardReply>(wire).unwrap();
-        let task = |assignee: &str, coverage: Value| {
-            reply(json!({
-                "reply": "task",
-                "task": {
-                    "id": "T-9", "title": "Fix", "state": "queued", "assignee": assignee, "result": null,
-                    "changedAtMs": 0, "checked": null, "routed": null,
-                    "refusal": {"member": "w3", "heading": "On hold", "atMs": 1_797_343_320_000_u64, "coverage": coverage}
-                }
-            }))
-        };
-        let moved = task("w4", json!({"state": "moved", "to": "w4", "by": "chief"}));
-        let blocked = task("w3", json!({"state": "blocked", "to": "w4"}));
         // A host never sends an agent the person's actions or limit; were it to, nothing of them is said.
         let board = reply(json!({
             "reply": "board",
@@ -1443,79 +1212,29 @@ mod tests {
                 ],
                 "tasks": [{
                     "id": "T-9", "title": "Fix", "state": "queued", "assignee": "w3", "result": null,
-                    "changedAtMs": 0, "checked": null, "routed": null,
+                    "changedAtMs": 0, "routed": null,
                     "refusal": {"member": "w3", "heading": "On hold", "atMs": 1_797_343_320_000_u64,
                                 "coverage": {"state": "held"}}
                 }],
                 "unreadForYou": 0, "change": 0
             }
         }));
-        let assign = json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"task_assign","arguments":{"task_id":"T-9","role":"worker","tier":"standard"}}});
-        let lines = [
-            assign.clone(),
-            assign.clone(),
-            json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"board_show","arguments":{}}}),
-            assign,
-        ];
-        let replies = [&moved, &blocked, &board];
-        let mut calls = Vec::new();
-        let answers = talk_as(MemberRole::Chief, &lines, &mut |call| {
-            // The fourth: the host refuses it, as it does a task whose run's end is not proven.
-            let Some(reply) = replies.get(calls.len()).map(|reply| (*reply).clone()) else {
-                calls.push(call);
-                return Err("its run's end is not proven".to_owned());
-            };
-            let text = crate::render::reply_for_call(Channel::Mcp, Some(MemberRole::Chief), &call, &reply);
-            calls.push(call);
-            if crate::not_done(&reply) {
-                Err(text)
-            } else {
-                Ok(text)
-            }
+        let show = json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"board_show","arguments":{}}});
+        let answers = talk_as(MemberRole::Chief, &[show], &mut |call| {
+            Ok(crate::render::reply_for_call(Channel::Mcp, Some(MemberRole::Chief), &call, &board))
         });
-        assert_eq!(answers.len(), 4, "{answers:?}");
-        let said: Vec<String> = calls
-            .iter()
-            .zip(replies)
-            .map(|(call, reply)| crate::render::reply_for_call(Channel::Mcp, Some(MemberRole::Chief), call, reply))
-            .collect();
-        for (answer, rendered) in answers.iter().zip(&said).take(3) {
-            assert_eq!(answer["result"]["isError"], false, "{answer}");
-            assert_eq!(answer["result"]["content"][0]["text"], rendered.as_str(), "{answer}");
-            for unsaid in ["cf4 ", "sk-SECRET", "quota exceeded", "--incident", "backup", "rests"] {
-                assert!(!rendered.contains(unsaid), "{unsaid}: {rendered}");
-            }
+        let said = answers[0]["result"]["content"][0]["text"].as_str().unwrap();
+        for hidden in ["cf4 ", "sk-SECRET", "quota exceeded", "--incident", "task_assign"] {
+            assert!(!said.contains(hidden), "{said}");
         }
-        assert!(said[0].starts_with("T-9  queued  w4  Fix  (moved from @w3 · moved by @chief)\n"), "{}", said[0]);
-        assert!(said[0].contains("@w3 stays blocked until the user retries it"), "{}", said[0]);
         assert!(
-            said[1].contains("Move of T-9 to @w4 blocked: its terminal did not confirm its stop")
-                && !said[1].contains("moved to"),
+            said.contains("  w3  standard worker  blocked: usage limit · holds T-9 · retry ")
+                && said.contains("T-9 · on hold with @w3 (@w3 is blocked)")
+                && said.contains("  w4  standard worker  available\n")
+                && !said.contains("  pi  "),
             "{}",
-            said[1]
+            said
         );
-        assert!(
-            said[2].contains("  w3  standard worker  blocked: usage limit · holds T-9 · retry ")
-                && said[2].contains("T-9 · on hold with @w3 (@w3 is blocked)")
-                && said[2].contains("  w4  standard worker  available\n")
-                && !said[2].contains("  pi  "),
-            "{}",
-            said[2]
-        );
-        assert_eq!(calls.len(), 4);
-        assert_eq!(
-            calls[3],
-            cf_proto::BoardCall::TaskAssign {
-                task_id: "T-9".to_owned(),
-                member: None,
-                role: Some(MemberRole::Worker),
-                tier: Some(cf_proto::Tier::Standard),
-            }
-        );
-        let refused = &answers[3]["result"];
-        assert_eq!(refused["isError"], true, "{refused}");
-        assert_eq!(refused["_meta"], json!({ "errorCode": CatalogError::BOARD_REFUSED }), "{refused}");
-        assert_eq!(refused["content"][0]["text"], "[BOARD_REFUSED] its run's end is not proven", "{refused}");
     }
 
     /// `QM-02`, `QM-13` (m-6321): a note to a blocked member is a note: its reply says it was sent,
@@ -1583,7 +1302,6 @@ mod tests {
             json!({"jsonrpc":"2.0","id":13,"method":"tools/call","params":{"name":"memory_withdraw","arguments":{"handle":"M-1","PRIVATE_KEY_CANARY":"VALUE_CANARY"}}}),
             json!({"jsonrpc":"2.0","id":14,"method":"tools/call","params":{"name":"memory_withdraw","arguments":["VALUE_CANARY"]}}),
             json!({"jsonrpc":"2.0","id":15,"method":"tools/call","params":{"name":"memory_withdraw","arguments":{}}}),
-            json!({"jsonrpc":"2.0","id":16,"method":"tools/call","params":{"name":"task_check","arguments":{"task_id":"T-1","what":"ok","memory":{"kind":"finding","topic":"risk","supersedes":"VALUE_CANARY"}}}}),
         ];
         let answers = talk_as(MemberRole::Chief, &lines, &mut |call| {
             panic!("invalid W2B MCP call should fail before reaching board: {call:?}");
@@ -1617,7 +1335,7 @@ mod tests {
         assert_eq!(counsel_answers[1]["result"]["_meta"]["errorCode"], json!("UNKNOWN_TOOL"));
 
         // Explicit `memory.supersedes: null` and misplaced top-level `supersedes` on BOTH
-        // `task_finish` and `task_check` MUST fail before reaching the board (0 calls) with zero echo.
+        // `task_finish` MUST fail before reaching the board (0 calls) with zero echo.
         let finish_rejected = talk_as(
             MemberRole::Worker,
             &[
@@ -1628,20 +1346,6 @@ mod tests {
             &mut |call| panic!("invalid task_finish supersedes must fail before reaching board: {call:?}"),
         );
         for ans in &finish_rejected {
-            assert_eq!(ans["result"]["isError"], json!(true), "{ans}");
-            assert_eq!(ans["result"]["_meta"]["errorCode"], json!("INVALID_ARGUMENT"), "{ans}");
-            assert!(!ans.to_string().contains("VALUE_CANARY"), "{ans}");
-        }
-        let check_rejected = talk_as(
-            MemberRole::Chief,
-            &[
-                json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"task_check","arguments":{"task_id":"T-1","what":"ok","memory":{"kind":"finding","topic":"risk","supersedes":null}}}}),
-                json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"task_check","arguments":{"task_id":"T-1","what":"ok","supersedes":"M-1","memory":{"kind":"finding","topic":"risk"}}}}),
-                json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"task_check","arguments":{"task_id":"T-1","what":"ok","supersedes":"VALUE_CANARY"}}}),
-            ],
-            &mut |call| panic!("invalid task_check supersedes must fail before reaching board: {call:?}"),
-        );
-        for ans in &check_rejected {
             assert_eq!(ans["result"]["isError"], json!(true), "{ans}");
             assert_eq!(ans["result"]["_meta"]["errorCode"], json!("INVALID_ARGUMENT"), "{ans}");
             assert!(!ans.to_string().contains("VALUE_CANARY"), "{ans}");

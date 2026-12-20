@@ -12,10 +12,8 @@ import { type Own, pickWaits, useModels } from "../models";
 import { Dialog } from "../parts";
 import {
   COUNSEL_CAP,
-  designerHarness,
   draftOf,
   expandInstanceNames,
-  hasTier,
   hiredAs,
   hireCountFor,
   looksModelDerivedName,
@@ -58,18 +56,9 @@ const runsOnLine = (member: MemberView) => {
 /** The host also checks work outside the current view, including unanswered questions. */
 function fireRefusal(board: BoardView, member: MemberView): string | null {
   const active = (task: TaskView) =>
-    task.state !== "backlog" && task.state !== "finished" && task.state !== "checked" && task.state !== "cancelled";
-  const own = board.tasks.filter((task) => task.assignee === member.name);
-  const held = own.find(active);
-  if (member.role !== "lead") {
-    return held ? `${member.name} still holds ${held.id}: accept or cancel it before firing` : null;
-  }
-  if (held) return `${member.name} holds ${held.id} still: a Lead is fired once it holds no active or queued work`;
-  const features = new Set(own.map((task) => task.id));
-  const delegated = board.tasks.find((task) =>
-    task.parentFeatureId !== undefined && features.has(task.parentFeatureId) && active(task),
-  );
-  return delegated ? `${member.name} owns ${delegated.id} still: a Lead is fired once its delegated tasks are finished or cancelled` : null;
+    task.state !== "backlog" && task.state !== "finished" && task.state !== "cancelled";
+  const held = board.tasks.find((task) => task.assignee === member.name && active(task));
+  return held ? `${member.name} still holds ${held.id}: accept or cancel it before firing` : null;
 }
 
 function teamStatus(member: MemberView, tasks: TaskView[]): string {
@@ -85,13 +74,12 @@ function teamStatus(member: MemberView, tasks: TaskView[]): string {
   if (task) return `busy on ${task.id}${member.held ? ` (${member.held})` : ""}`;
   if (member.running) return "running";
   if (member.off === "starting") return "starting";
-  if (member.role === "lead") return "ready on demand";
   return takesTasks(member.role) ? "ready" : "not started";
 }
 
 /**
  * Project settings dialog: Leadership (mandatory Chief + up to `COUNSEL_CAP` Counsels) and Team slots
- * (`1×–5×` tier-less Leads first, then task-taking roles).
+ * (`1×–5×` per role and tier across all six task-taking roles).
  */
 export function ProjectSettingsDialog({
   bridge,
@@ -128,8 +116,8 @@ export function ProjectSettingsDialog({
   const counsels = members.filter((member) => member.role === "counsel");
   const [confirmFireCounsel, setConfirmFireCounsel] = useState<string | null>(null);
 
-  const membersIn = (role: SlotRole, tier: Tier | null) =>
-    members.filter((member) => slotRoleOf(member.role) === role && (!hasTier(role) || member.tier === tier));
+  const membersIn = (role: SlotRole, tier: Tier) =>
+    members.filter((member) => slotRoleOf(member.role) === role && (member.tier ?? "standard") === tier);
 
   const slotEditor = (name: string) => {
     const member = members.find((one) => one.name === name);
@@ -137,7 +125,7 @@ export function ProjectSettingsDialog({
     if (!member || !slotRole) return null;
     const draft = draftOf(member);
     return {
-      member: name, draft, role: slotRole, slotRole, slotTier: member.tier,
+      member: name, draft, role: slotRole, slotRole, slotTier: member.tier ?? "standard",
       initialRuns: { harness: draft.harness, model: draft.model, effort: draft.effort },
     };
   };
@@ -147,7 +135,7 @@ export function ProjectSettingsDialog({
     draft: MemberDraft;
     role: MemberRole;
     slotRole?: SlotRole;
-    slotTier?: Tier | null;
+    slotTier?: Tier;
     count?: number;
     nameTouched?: boolean;
     initialRuns?: { harness: string; model: string; effort: string };
@@ -177,21 +165,6 @@ export function ProjectSettingsDialog({
     slotsRefusal.current?.scrollIntoView?.({ block: "center" });
   }, [refusal]);
   const [said, setSaid] = useState<{ where: "leadership" | "slots"; text: string; tone?: MoveWords["tone"] } | null>(null);
-  const teamMutated = useRef(false);
-  const flushRef = useRef({ bridge, slug: project.slug });
-  flushRef.current = { bridge, slug: project.slug };
-  const flushTeamNotice = () => {
-    if (!teamMutated.current) {
-      return;
-    }
-    teamMutated.current = false;
-    void ask(flushRef.current.bridge, flushRef.current.slug, { call: "teamNotify" });
-  };
-  const closeAndNotify = () => {
-    flushTeamNotice();
-    onClose();
-  };
-  useEffect(() => () => flushTeamNotice(), []);
 
   const [pendingRetry, setPendingRetry] = useState<string | null>(null);
   const retryFor = (member: MemberView, where: "leadership" | "slots") => {
@@ -243,12 +216,11 @@ export function ProjectSettingsDialog({
     return {
       name: member.name,
       role,
-      tier: hasTier(role) ? member.tier : null,
+      tier: member.tier ?? "standard",
       runsOn: runsOnLine(member),
       state: teamStatus(member, board.tasks),
       hiredAs: hiredAs(member),
       fireDisabledReason: fireRefusal(board, member),
-      canSwitch: role === "lead" && canSwitchMember(member),
       retry: retryFor(member, "slots"),
     };
   });
@@ -267,7 +239,7 @@ export function ProjectSettingsDialog({
       if (!was) {
         return null;
       }
-      const editingTaking = was.member !== null && takesTasks(was.role) && was.role !== "designer";
+      const editingTaking = was.member !== null && takesTasks(was.role);
       const runsChanged =
         draft.harness !== was.draft.harness || draft.model !== was.draft.model || draft.effort !== was.draft.effort;
       const baseRuns = was.initialRuns ?? was.draft;
@@ -292,18 +264,18 @@ export function ProjectSettingsDialog({
     : null;
   const isStandingEdit = open !== null && open.member !== null && outlivesTasks(open.role);
   const hiring = open?.member === null ? open.slotRole : undefined;
-  const existingInOpenSlot = hiring ? membersIn(hiring, open?.slotTier ?? null).length : 0;
+  const existingInOpenSlot = hiring && open?.slotTier ? membersIn(hiring, open.slotTier).length : 0;
   const isHiringMultiSlot = hiring !== undefined && slotCap(hiring) > 1;
   const waits = hiring && existingInOpenSlot >= slotCap(hiring)
     ? "This slot is full. Close the form and choose another slot."
-    : open && open.draft.role !== "designer"
+    : open
       ? pickWaits(open.draft, models.reads[open.draft.harness], own)
       : null;
 
   // Keep the current tier available even if a converted slot exceeds its hiring limit.
   const editedRole = edited && slotRoleOf(edited.role);
   const fullTiers =
-    edited && editedRole && hasTier(editedRole)
+    edited && editedRole
       ? TIERS.filter((tier) => tier !== edited.tier && membersIn(editedRole, tier).length >= slotCap(editedRole))
       : [];
   const { count: hireCount, most: maxHireCount } =
@@ -326,10 +298,7 @@ export function ProjectSettingsDialog({
         ? "taking"
         : open.role === "chief"
           ? "chief"
-          : open.role === "counsel"
-            ? "counsel"
-            : "lead",
-      designerHarness(harnesses),
+          : "counsel",
     );
     if (open.member === null && hireCount > 1) {
       const hired: string[] = [];
@@ -338,7 +307,6 @@ export function ProjectSettingsDialog({
         if (!step.ok) {
           setBusy(false);
           if (hired.length > 0) {
-            teamMutated.current = true;
             onChanged();
             setRefusal(`Hired ${hired.map((n) => `@${n}`).join(", ")}, then stopped at @${targetName}: ${step.why}`);
           } else {
@@ -348,7 +316,6 @@ export function ProjectSettingsDialog({
         }
         hired.push(targetName);
       }
-      teamMutated.current = true;
       setBusy(false);
       setSaid({
         where: open.slotRole ? "slots" : "leadership",
@@ -383,16 +350,6 @@ export function ProjectSettingsDialog({
     const renamedFrom = open.member !== null && effectiveName !== null && effectiveName !== open.member ? open.member : null;
     if (renamedFrom !== null && effectiveName !== null) {
       onRenamed?.(renamedFrom, effectiveName);
-      teamMutated.current = true;
-    }
-    if (
-      open.member === null ||
-      (was !== undefined &&
-        (was.harness !== spec.harness ||
-          (was.modelName ?? was.model ?? null) !== spec.model ||
-          (was.effort ?? null) !== spec.effort))
-    ) {
-      teamMutated.current = true;
     }
     if (effectiveName !== null && was !== undefined && spec.tier !== null && spec.tier !== (was.tier ?? null)) {
       const tier = await ask(bridge, project.slug, { call: "memberTier", name: effectiveName, tier: spec.tier });
@@ -402,7 +359,6 @@ export function ProjectSettingsDialog({
         onChanged();
         return;
       }
-      teamMutated.current = true;
     }
     setBusy(false);
     if (answer.reply.reply === "memberChanged") {
@@ -434,7 +390,6 @@ export function ProjectSettingsDialog({
       setRefusal(answer.why);
       return;
     }
-    teamMutated.current = true;
     setSaid({ where, text: `Removed @${name}${where === "leadership" ? " (Counsel)" : ""}.` });
     onChanged();
   };
@@ -444,7 +399,7 @@ export function ProjectSettingsDialog({
   const about = open?.member ?? "the new team member";
   const openSlotLabel =
     open !== null && open.slotRole
-      ? slotWords(open.slotRole, !hasTier(open.slotRole) || open.draft.tier === "" ? null : (open.draft.tier as Tier))
+      ? slotWords(open.slotRole, open.draft.tier === "" ? null : (open.draft.tier as Tier))
       : null;
 
   const form = open ? (
@@ -505,9 +460,7 @@ export function ProjectSettingsDialog({
       ) : !isStandingEdit ? (
         (() => {
           const otherTaken = board.members.filter((member) => member.name !== open.member).map((member) => member.name);
-          // An image designer draws with its harness's own image model: no model name to take.
-          const modelSuggestion =
-            open.role === "designer" ? "" : suggestedModelName(open.draft.harness, open.draft.model, open.draft.effort, otherTaken);
+          const modelSuggestion = suggestedModelName(open.draft.harness, open.draft.model, open.draft.effort, otherTaken);
           return (
             <label>
               Name
@@ -539,7 +492,7 @@ export function ProjectSettingsDialog({
           );
         })()
       ) : null}
-      {open.member !== null && hasTier(open.role) ? (
+      {open.member !== null && takesTasks(open.role) ? (
         <RoleAndTier draft={open.draft} onChange={setDraft} about={about} tierOnly fullTiers={fullTiers} />
       ) : null}
       <MemberFields
@@ -551,7 +504,6 @@ export function ProjectSettingsDialog({
         fresh={open.member === null}
         harnessLocked={isStandingEdit}
         onSwitch={isStandingEdit && edited && canSwitchMember(edited) ? () => setSwitching(edited.name) : undefined}
-        designer={open.role === "designer"}
         key={open.member ?? `${open.role}:${open.slotTier ?? ""}`}
       />
       {hirePreviewNames.length > 1 ? (
@@ -609,7 +561,7 @@ export function ProjectSettingsDialog({
   }
 
   return (
-    <Dialog kind="wide" labelledBy="project-settings-title" onClose={closeAndNotify}>
+    <Dialog kind="wide" labelledBy="project-settings-title" onClose={onClose}>
       <div className="dialog-form">
         <div className="dialog-header">
           <h2 id="project-settings-title">Project settings</h2>
@@ -753,7 +705,7 @@ export function ProjectSettingsDialog({
         <fieldset className="project-section">
           <legend>Team slots</legend>
           <p className="dialog-help">
-            Each multi-instance slot holds up to {SLOT_INSTANCES_MOST} instances (1 for image designer). Leads start on demand and share one feature queue. Each assigned task opens its own terminal.
+            Each slot holds up to {SLOT_INSTANCES_MOST} instances per tier. Each assigned task opens its own terminal.
           </p>
           <SlotGrid
             cards={cards}
@@ -765,7 +717,7 @@ export function ProjectSettingsDialog({
                 draft: {
                   ...emptyDraft(nextName(NAME_PREFIX[role], board.members.map((member) => member.name))),
                   role,
-                  tier: tier ?? "",
+                  tier,
                 },
                 role,
                 slotRole: role,
@@ -775,7 +727,6 @@ export function ProjectSettingsDialog({
             }
             onFire={(card) => void removeMember(card.name, "slots")}
             onEdit={editFromSlot}
-            onSwitch={(name) => setSwitching(name)}
           />
           {saidAt("slots")}
           {refusal && !open ? (
@@ -794,15 +745,12 @@ export function ProjectSettingsDialog({
             <button
               type="button"
               className="danger-button"
-              onClick={() => {
-                teamMutated.current = false;
-                onRemove();
-              }}
+              onClick={onRemove}
             >
               Remove project…
             </button>
           ) : null}
-          <button type="button" className="quiet-button" onClick={closeAndNotify}>
+          <button type="button" className="quiet-button" onClick={onClose}>
             Close
           </button>
         </div>
@@ -814,7 +762,7 @@ export function ProjectSettingsDialog({
           member={switchingMember}
           onSaid={(words, tone) => {
             setSaid({
-              where: switchingMember.role === "lead" ? "slots" : "leadership",
+              where: "leadership",
               text: words,
               tone: tone ?? "ok",
             });

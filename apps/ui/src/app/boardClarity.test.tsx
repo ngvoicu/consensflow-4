@@ -39,7 +39,7 @@ const member = (name: string, over: Partial<MemberView> = {}): MemberView => ({
   ...over,
 });
 const task = (n: number, state: TaskState, assignee: string | null, over: Partial<TaskView> = {}): TaskView => ({
-  id: `T-${n}`, title: `task ${n}`, brief: "", state, assignee, result: null, changedAtMs: 0, checked: null, routed: null, ...over,
+  id: `T-${n}`, title: `task ${n}`, brief: "", state, assignee, result: null, changedAtMs: 0, routed: null, ...over,
 });
 const board = (members: MemberView[], tasks: TaskView[] = []): BoardView => ({
   project: { slug: "p", name: "p", dir: "/p", description: null, paused: false }, members, tasks, unreadForYou: 0, change: 1,
@@ -154,29 +154,29 @@ describe("the line that several members share (BUC-A2)", () => {
       row.getAttribute("data-member") ?? text(row.querySelector(".row-name")),
       texts(row, ".card-number"),
     ]);
-  const lead = (name: string) => member(name, { role: "lead" });
-  const routed = (n: number, role: MemberView["role"], tier: MemberView["tier"]) => task(n, "lined", null, { routed: { role, tier, asked: null } });
+  const designer = (name: string, tier: NonNullable<MemberView["tier"]> = "standard") => member(name, { role: "designer", tier });
+  const routed = (n: number, role: MemberView["role"], tier: NonNullable<MemberView["tier"]>) => task(n, "lined", null, { routed: { role, tier, asked: null } });
 
-  it("puts a feature for the Leads above them, in neither's row, whichever lead the board lists first", () => {
-    const leads = [lead("lead1"), lead("lead2")];
-    const tasks = [task(1, "working", "lead1"), routed(2, "lead", null), task(3, "lined", "lead2")];
-    const first = page([member("chief", { role: "chief" }), ...leads], tasks);
-    expect(rows(first, "lead")).toEqual([["Leads queue", ["T-2"]], ["lead1", ["T-1"]], ["lead2", ["T-3"]]]);
+  it("puts a routed task for shared Image designers above them in their tier queue, whichever is listed first", () => {
+    const designers = [designer("d1", "complex"), designer("d2", "complex")];
+    const tasks = [task(1, "working", "d1"), routed(2, "designer", "complex"), task(3, "lined", "d2")];
+    const first = page([member("chief", { role: "chief" }), ...designers], tasks);
+    expect(rows(first, "designer")).toEqual([["Complex image designers queue", ["T-2"]], ["d1", ["T-1"]], ["d2", ["T-3"]]]);
     const queue = first.querySelector("tr.shared-queue");
-    expect(text(queue?.querySelector(".row-meta"))).toBe("First free of @lead1, @lead2");
-    expect(text(queue?.querySelector("td[data-state='queued'] .card-mark"))).toBe("Queued for lead");
+    expect(text(queue?.querySelector(".row-meta"))).toBe("First free of @d1, @d2");
+    expect(text(queue?.querySelector("td[data-state='queued'] .card-mark"))).toBe("Queued for complex designer");
     // No member's row: no lamp, no terminal to show, nothing to start, and the band still counts its two members.
     expect(queue?.querySelector(".lamp, .row-tools, .card-terminal, button:not(.card)")).toBeNull();
-    expect(text(first.querySelector("tbody[data-group='lead'] .group-count"))).toBe("2 members");
+    expect(text(first.querySelector("tbody[data-group='designer'] .group-count"))).toBe("2 members");
     expect(first.querySelector(".chief-lane .card")).toBeNull();
-    const reversed = page([member("chief", { role: "chief" }), ...leads].reverse(), tasks);
-    expect(rows(reversed, "lead")).toEqual([["Leads queue", ["T-2"]], ["lead2", ["T-3"]], ["lead1", ["T-1"]]]);
+    const reversed = page([member("chief", { role: "chief" }), ...designers].reverse(), tasks);
+    expect(rows(reversed, "designer")).toEqual([["Complex image designers queue", ["T-2"]], ["d2", ["T-3"]], ["d1", ["T-1"]]]);
   });
 
   it("keeps a lone holder's routed task on its row, and each shared tier's in that tier's line", () => {
-    const one = page([lead("lead1")], [routed(2, "lead", null)]);
+    const one = page([designer("d1", "standard")], [routed(2, "designer", "standard")]);
     expect(one.querySelector("tr.shared-queue")).toBeNull();
-    expect(rows(one, "lead")).toEqual([["lead1", ["T-2"]]]);
+    expect(rows(one, "designer")).toEqual([["d1", ["T-2"]]]);
     const workers = [member("w1", { tier: "light" }), member("w2", { tier: "light" }), member("w3", { tier: "complex" }), member("w4", { tier: "complex" }), member("w5", { tier: "critical" })];
     const tasks = [routed(1, "worker", "light"), routed(2, "worker", "complex"), routed(3, "worker", "critical"), task(4, "queued", "w2")];
     const expected = [["Complex workers queue", ["T-2"]], ["Light workers queue", ["T-1"]]];

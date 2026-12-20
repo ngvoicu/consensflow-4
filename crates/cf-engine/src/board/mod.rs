@@ -75,15 +75,6 @@ impl BoardError {
     }
 }
 
-/// Result of removing a team member, including any atomic coordinator handover (`LEAD-15`).
-#[derive(Debug, Clone)]
-pub struct MemberRemoval {
-    pub member: Member,
-    pub handed_over_to: Option<Member>,
-    pub handed_over_tasks: usize,
-    pub handed_over_messages: usize,
-}
-
 /// What a `say` did (`BFR-07`): a message written, or a task's brief told more before its
 /// member reads it.
 #[derive(Debug, Clone)]
@@ -115,10 +106,7 @@ fn slot_taken(role: MemberRole, tier: Option<Tier>, holders: &[cf_ledger::Member
             role.name(),
             holders.len()
         ),
-        (_, None) if cap == 1 => format!("a project has one {}: {names} holds its slot", role.name()),
-        (_, None) => {
-            format!("the {} slot is full ({}/{cap} instances: {names}). Remove one first", role.name(), holders.len())
-        }
+        (_, None) => unreachable!("taking roles always have a tier"),
     })
 }
 
@@ -343,39 +331,10 @@ fn member_name_is_plain(name: &str) -> bool {
         && name != "human"
 }
 
-/// The harnesses an image designer may run on: Codex and Antigravity, whose built-in image
-/// generation draws. Kept in step with `cf_harness::all()`'s `can_generate_images` by a
-/// drift-guard test in `cf-host`.
-pub const IMAGE_DESIGNER_HARNESSES: &[&str] = &["codex", "agy"];
-
-/// What an image designer runs on: Codex or Antigravity, whose built-in image generation
-/// draws, on its own default model; it is given no model or effort.
-pub fn image_designer_runs(harness: &str, model: Option<&str>, effort: Option<&str>) -> Result<(), BoardError> {
-    if !IMAGE_DESIGNER_HARNESSES.contains(&harness) {
-        return refused(format!(
-            "an image designer runs on Codex or Antigravity, whose built-in image generation draws: not on {harness}"
-        ));
-    }
-    if model.is_some() || effort.is_some() {
-        return refused(
-            "an image designer is given no model or effort: the harness draws with its own image generation",
-        );
-    }
-    Ok(())
-}
-
 /// Whether a task in this state is in its member's hand: given and not accepted/cancelled, as
 /// `Ledger::open_tasks_of` has it.
 fn in_hand(state: TaskState) -> bool {
-    !matches!(
-        state,
-        TaskState::Backlog
-            | TaskState::Lined
-            | TaskState::Finished
-            | TaskState::Checked
-            | TaskState::Reopened
-            | TaskState::Cancelled
-    )
+    matches!(state, TaskState::Queued | TaskState::Working | TaskState::Waiting | TaskState::Done)
 }
 
 /// A task's state as a hand-over says it.
@@ -388,22 +347,7 @@ fn state_word(state: TaskState) -> &'static str {
         TaskState::Lined => "waiting in line",
         TaskState::Done => "done, its result waiting",
         TaskState::Finished => "finished",
-        TaskState::Checked => "checked",
-        TaskState::Reopened => "sent back, to be fixed",
         TaskState::Cancelled => "cancelled",
-    }
-}
-
-/// A message's kind as a hand-over says it.
-fn kind_word(kind: MessageKind) -> &'static str {
-    match kind {
-        MessageKind::Task => "task",
-        MessageKind::Result => "result",
-        MessageKind::Question => "question",
-        MessageKind::Answer => "answer",
-        MessageKind::Note => "note",
-        MessageKind::Nudge => "reminder",
-        MessageKind::Handover => "hand-over",
     }
 }
 
@@ -412,7 +356,7 @@ pub fn is_person_target(name: &str) -> bool {
     name.eq_ignore_ascii_case(PERSON) || name.eq_ignore_ascii_case("person") || name.eq_ignore_ascii_case("human")
 }
 
-/// The person's Switch of a Chief, lead, or Counsel, as it is done: what it runs on next, and what
+/// The person's Switch of a Chief or Counsel, as it is done: what it runs on next, and what
 /// is known of the conversation it leaves.
 #[derive(Debug, Clone, Copy)]
 pub struct Switching<'a> {
@@ -541,7 +485,7 @@ impl Board {
     /// Who a call is from. A pass that no member holds is refused; it is never taken for the
     /// person. A task's terminal is handed its member's pass and the task's number
     /// (`<pass>/<n>`): its calls are that task's ([`Member::scope`]), which must be a task its
-    /// member holds open. The Chief's and a lead's terminal is its own, and no task's.
+    /// member holds open. The Chief's and Counsel's terminal is its own, and no task's.
     pub fn caller(&self, pass: Option<&str>) -> Result<Caller, BoardError> {
         self.caller_with_run_gen(pass).map(|(caller, _)| caller)
     }
@@ -600,8 +544,7 @@ impl Board {
     }
 
     /// Resolves the effective task ID for a member mutation, enforcing strict task-terminal
-    /// scoping (`ARCH-02`): a terminal scoped to `T-1` cannot name sibling `T-2`, while an
-    /// unscoped coordinator (Lead) keeps explicit choice between current and reopened features.
+    /// scoping: a terminal scoped to T-1 cannot act on T-2.
     fn resolve_scoped_task(&self, member: &Member, named_task: Option<i64>) -> Result<Option<i64>, BoardError> {
         match member.scope {
             Some(scoped) => {
@@ -621,9 +564,7 @@ impl Board {
     }
 
     /// The task the calling member holds: the task of the terminal its call came from
-    /// ([`Member::scope`]), for a member that takes tasks; else its oldest open task (a lead's
-    /// feature in hand, or the oldest task of a member whose call named no terminal). None
-    /// where that task is not open, or the member holds none.
+    /// or the oldest open task for an unscoped member.
     pub fn held_task(&self, member: &Member) -> Result<Option<Task>, BoardError> {
         match member.scope {
             Some(id) => {
@@ -634,7 +575,7 @@ impl Board {
     }
 
     /// A member as one of its terminals is: `task`'s, for a member that takes tasks (none: its
-    /// oldest open task's); the Chief's or a lead's one terminal, whatever `task` says.
+    /// oldest open task's); the Chief's or Counsel's one terminal, whatever `task` says.
     fn in_terminal(&self, member_id: i64, task: Option<i64>) -> Result<Option<Member>, BoardError> {
         Ok(self.ledger.member(member_id)?.map(|mut member| {
             member.scope = task.filter(|_| member.role.takes_tasks());
@@ -666,18 +607,16 @@ impl Board {
             let Some(prereq) = self.ledger.task(id)? else {
                 return Ok(false);
             };
-            if !matches!(prereq.state, TaskState::Finished | TaskState::Checked)
-                || prereq.effective_outcome() == TaskOutcome::Success
-            {
+            if !matches!(prereq.state, TaskState::Finished) || prereq.effective_outcome() == TaskOutcome::Success {
                 return Ok(false);
             }
-            return Ok(!self.waiting_dependents_for_owner(id, msg.to)?.is_empty());
+            return Ok(msg.to == self.owner_of(&prereq)? && !self.pending_dependents(id)?.is_empty());
         }
         Ok(true)
     }
 
     /// What waits for a member in one terminal of its, as it came: everything, for the Chief
-    /// and a lead, which have one terminal. For a member that takes tasks, what is about the
+    /// and Counsel, which have one terminal. For a member that takes tasks, what is about the
     /// task of that terminal ([`Member::scope`], else its oldest open task); and in its oldest
     /// task's terminal, what is about no task it holds (the person's line, one about a task
     /// accepted since). A member that holds no task has no terminal: all of it waits there.
@@ -700,13 +639,14 @@ impl Board {
         }
         let open = self.ledger.open_task_ids_of(member.id)?;
         let Some(&oldest) = open.first() else {
-            // Exclude stale messages tied to already finished/checked/cancelled tasks (`A1`).
+            // Exclude stale messages tied to already finished/cancelled tasks (`A1`).
             let mut active = Vec::with_capacity(all.len());
             for message in all {
                 let closed = match message.task_id {
-                    Some(tid) => self.ledger.task(tid)?.is_some_and(|t| {
-                        matches!(t.state, TaskState::Finished | TaskState::Checked | TaskState::Cancelled)
-                    }),
+                    Some(tid) => self
+                        .ledger
+                        .task(tid)?
+                        .is_some_and(|t| matches!(t.state, TaskState::Finished | TaskState::Cancelled)),
                     None => false,
                 };
                 if !closed && self.board_note_waits(&message)? {
@@ -729,33 +669,11 @@ impl Board {
         Ok(waiting)
     }
 
-    fn lead(&self, caller: &Caller, project: &Project, doing: &str) -> Result<(), BoardError> {
+    fn require_coordinator(&self, caller: &Caller, project: &Project, doing: &str) -> Result<(), BoardError> {
         match caller {
             Caller::Person => Ok(()),
-            Caller::Member(member)
-                if member.standing() && member.role.coordinates() && member.project_id == project.id =>
-            {
-                Ok(())
-            }
-            Caller::Member(_) => {
-                Err(BoardError::NotAllowed(format!("only the Chief, a lead or the person may {doing}")))
-            }
-        }
-    }
-
-    /// Whether the caller decides on a task: the person always, a coordinator on what it
-    /// owns ([`Board::owner_of`]) and on nothing else.
-    fn owns(&self, caller: &Caller, task: &Task, doing: &str) -> Result<(), BoardError> {
-        let Caller::Member(member) = caller else {
-            return Ok(());
-        };
-        match self.owner_of(task)? {
-            Party::Member(owner) if owner == member.id => Ok(()),
-            Party::Member(owner) => {
-                let name = self.party_name(Party::Member(owner))?;
-                refused(format!("{} is {name}'s to {doing}: its result goes to {name}", task_label(task.id)))
-            }
-            Party::Person | Party::Board => refused(format!("{} is the person's to {doing}", task_label(task.id))),
+            Caller::Member(member) if member.role == MemberRole::Chief && member.project_id == project.id => Ok(()),
+            Caller::Member(_) => Err(BoardError::NotAllowed(format!("only the Chief or the person may {doing}"))),
         }
     }
 

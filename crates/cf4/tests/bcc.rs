@@ -17,8 +17,7 @@ use serde_json::{json, Value};
 mod mini_host;
 use mini_host::{board_call, start_project, Hire, MiniHost};
 
-/// A project on its own host with `members` (name, role, tier, harness), each Chief, lead and
-/// Counsel started, and the grant of each: what its terminal's `cf4` and `cf4 mcp` are run with.
+/// A project on its own host with a live terminal grant per standing seat.
 struct Team {
     host: MiniHost,
     slug: String,
@@ -38,7 +37,7 @@ impl Team {
         for &(name, role, ..) in members {
             if !role.takes_tasks() {
                 board_call(&client, None, Some(&slug), BoardCall::MemberStart { name: name.to_owned() }).await;
-                grants.push((name.to_owned(), wait_live_grant(&host.home, &slug, name, None).await));
+                grants.push((name.to_owned(), host.live_grant(&slug, name, None).await));
             }
         }
         Self { host, slug, grants }
@@ -50,7 +49,7 @@ impl Team {
 
     /// The grant of `name`'s terminal for task `task_id`, once it is up.
     async fn task_grant(&self, name: &str, task_id: i64) -> String {
-        wait_live_grant(&self.host.home, &self.slug, name, Some(task_id)).await
+        self.host.live_grant(&self.slug, name, Some(task_id)).await
     }
 
     fn ledger(&self) -> Ledger {
@@ -89,6 +88,13 @@ impl Team {
         replies.into_iter().skip(1).map(|reply| reply["result"].clone()).collect()
     }
 
+    async fn mcp_tools(&self, grant: &str, role: &str) -> Vec<Value> {
+        let request = json!({"jsonrpc":"2.0","id":1,"method":"tools/list"});
+        let out = self.ok(Some((grant, role)), &["mcp"], &format!("{request}\n")).await;
+        let mut reply: Value = serde_json::from_str(&out).unwrap();
+        serde_json::from_value(reply["result"]["tools"].take()).unwrap()
+    }
+
     /// How many times `member` was given task `task_id`.
     fn deliveries(&self, member: &str, task_id: i64) -> usize {
         let ledger = self.ledger();
@@ -112,27 +118,6 @@ impl Team {
 /// The text of an MCP tool result, and whether it is an error.
 fn text_of(result: &Value) -> (&str, bool) {
     (result["content"][0]["text"].as_str().unwrap(), result["isError"].as_bool().unwrap())
-}
-
-/// Waits until `IdleHarness` has launched a terminal for `(member_name, task_id)` and written its
-/// live `rg-...` grant into `launches/<slug>/<member>[.T-n]/grant.txt`.
-async fn wait_live_grant(home: &Path, slug: &str, member_name: &str, task_id: Option<i64>) -> String {
-    let name = match task_id {
-        Some(tid) => format!("{member_name}.T-{tid}"),
-        None => member_name.to_owned(),
-    };
-    let grant_file = home.join("launches").join(slug).join(name).join("grant.txt");
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
-    loop {
-        if let Ok(token) = std::fs::read_to_string(&grant_file) {
-            let trimmed = token.trim();
-            if !trimmed.is_empty() {
-                return trimmed.to_owned();
-            }
-        }
-        assert!(tokio::time::Instant::now() < deadline, "timed out waiting for live grant at {}", grant_file.display());
-        tokio::time::sleep(Duration::from_millis(30)).await;
-    }
 }
 
 const STILL_NEEDED: &str = "T-1 was cancelled, but T-2 still needs it and will wait until cancelled or its \
@@ -172,7 +157,7 @@ async fn bcc_cli_corrects_a_task_blocked_on_a_cancelled_need_and_it_goes_once() 
         "{text}"
     );
     // Reassigned to w2, free: it moves, and is still held by T-1.
-    let out = team.ok(chief, &["task", "assign", "T-2", "--tier", "complex"], "").await;
+    let out = team.ok(None, &["task", "assign", "T-2", "--tier", "complex"], "").await;
     assert!(
         out.contains("T-2  in line  the complex workers") && out.contains("T-1 was cancelled, and T-2 cannot start"),
         "{out}"
@@ -219,25 +204,21 @@ async fn bcc_cli_corrects_a_task_blocked_on_a_cancelled_need_and_it_goes_once() 
     team.host.stop().await;
 }
 
-/// `BCC-A3` through `cf4 mcp`, as the CLI does it: a lead edits a task it owns, `needs: ["T-3"]`
-/// replacing the cancelled T-1, a brief alone with `needs` left out, and `needs: []` letting it
-/// go once. An edit of nothing is refused before the host is asked; a lead that does not own the
-/// task is refused alike on both channels, and nothing changes.
+/// The Chief can edit dependencies via MCP. Counsel cannot change them on either channel.
 #[tokio::test]
 async fn bcc_mcp_corrects_a_task_as_the_cli_does_and_refuses_alike() {
     let team = Team::new(&[
         ("chief", MemberRole::Chief, None, "mcp-idle"),
-        ("lead1", MemberRole::Lead, None, "mcp-idle"),
-        ("lead2", MemberRole::Lead, None, "cli-idle"),
+        ("c1", MemberRole::Counsel, None, "cli-idle"),
         ("w1", MemberRole::Worker, Some(Tier::Standard), "mcp-idle"),
         ("w2", MemberRole::Worker, Some(Tier::Complex), "mcp-idle"),
     ])
     .await;
-    let lead1 = team.grant("lead1").to_owned();
+    let chief = team.grant("chief").to_owned();
     let results = team
         .mcp(
-            &lead1,
-            "lead",
+            &chief,
+            "chief",
             &[
                 ("task_new", json!({"title": "Needed", "brief": "x"})),
                 ("task_new", json!({"title": "Depends", "brief": "Old.", "tier": "complex", "needs": ["T-1"]})),
@@ -267,48 +248,40 @@ async fn bcc_mcp_corrects_a_task_as_the_cli_does_and_refuses_alike() {
     assert_eq!(team.task(2), (TaskState::Lined, "Brief alone.".to_owned(), vec![3], None));
     assert_eq!(team.deliveries("w2", 2), 0);
 
-    // Not lead2's: refused alike on both channels, nothing changed.
-    let lead2 = team.grant("lead2").to_owned();
-    let (code, _, err) = team.cli(Some((&lead2, "lead")), &["task", "edit", "T-2", "--needs", "none"], "").await;
-    assert!(code != 0 && err.contains("T-2 is lead1's to edit"), "{err}");
-    let refused = team.mcp(&lead2, "lead", &[("task_edit", json!({"task_id": "T-2", "needs": []}))]).await;
-    let (text, is_error) = text_of(&refused[0]);
-    assert!(is_error && text.contains("T-2 is lead1's to edit"), "{text}");
+    let counsel = team.grant("c1");
+    let (code, _, err) = team.cli(Some((counsel, "counsel")), &["task", "edit", "T-2", "--needs", "none"], "").await;
+    assert_ne!(code, 0, "{err}");
+    let refused = team.mcp(counsel, "counsel", &[("task_edit", json!({"task_id":"T-2","needs":[]}))]).await;
+    assert_eq!(refused[0]["_meta"]["errorCode"], "UNKNOWN_TOOL", "{}", refused[0]);
     assert_eq!(team.task(2), (TaskState::Lined, "Brief alone.".to_owned(), vec![3], None));
 
     // `needs: []`: T-2 goes to w2 at once, once; the warning about T-1 is retired.
-    let cleared = team.mcp(&lead1, "lead", &[("task_edit", json!({"task_id": "T-2", "needs": []}))]).await;
+    let cleared = team.mcp(&chief, "chief", &[("task_edit", json!({"task_id": "T-2", "needs": []}))]).await;
     assert!(!text_of(&cleared[0]).1, "{}", cleared[0]);
     assert_eq!((team.task(2).0, team.task(2).2, team.deliveries("w2", 2)), (TaskState::Queued, vec![], 1));
-    let inbox = team.ok(Some((&lead1, "lead")), &["inbox"], "").await;
+    let inbox = team.ok(Some((&chief, "chief")), &["inbox"], "").await;
     assert!(!inbox.contains("still needs it"), "{inbox}");
     team.host.stop().await;
 }
 
-/// `BCC-A4` and `BCC-A2` through the real `cf4` and `cf4 mcp`: `task show` of T-2, which waits on
-/// the cancelled T-1, as each reader may see it: the person and its owning lead are shown how to
-/// edit its needs or cancel it; the Chief, not owning it, how to cancel it; another lead, a worker
-/// and Counsel only whose it is. No Counsel draft shows, the board says nothing of it, and the
-/// `task_cancel` help tells the two kinds of dependent apart on both channels.
+/// The user and Chief can resolve blocked needs. Other readers get no edit instructions.
 #[tokio::test]
 async fn bcc_task_show_explains_a_cancelled_need_for_each_reader_on_both_channels() {
     let team = Team::new(&[
         ("chief", MemberRole::Chief, None, "mcp-idle"),
-        ("lead1", MemberRole::Lead, None, "cli-idle"),
-        ("lead2", MemberRole::Lead, None, "cli-idle"),
         ("counsel", MemberRole::Counsel, None, "mcp-idle"),
         ("w1", MemberRole::Worker, Some(Tier::Standard), "cli-idle"),
         ("w2", MemberRole::Worker, Some(Tier::Complex), "cli-idle"),
     ])
     .await;
-    let lead1 = Some((team.grant("lead1"), "lead"));
-    team.ok(lead1, &["task", "new", "Needed", "--brief", "x"], "").await;
-    team.ok(lead1, &["task", "new", "Depends", "--brief", "The brief.", "--tier", "complex", "--needs", "T-1"], "")
+    let chief = Some((team.grant("chief"), "chief"));
+    team.ok(chief, &["task", "new", "Needed", "--brief", "x"], "").await;
+    team.ok(chief, &["task", "new", "Depends", "--brief", "The brief.", "--tier", "complex", "--needs", "T-1"], "")
         .await;
-    team.ok(lead1, &["task", "new", "Busy", "--brief", "z", "--tier", "standard"], "").await;
-    team.ok(lead1, &["task", "cancel", "T-1"], "").await;
+    team.ok(chief, &["task", "new", "Busy", "--brief", "z", "--tier", "standard"], "").await;
+    team.ok(chief, &["task", "cancel", "T-1"], "").await;
     // Its owner is told, in the new words.
-    let inbox = team.ok(lead1, &["inbox"], "").await;
+    let inbox = team.ok(chief, &["inbox"], "").await;
     assert!(inbox.contains(STILL_NEEDED), "{inbox}");
     // A draft of Counsel's about T-2, waiting for the person: never shown by `task show`.
     let counsel = Some((team.grant("counsel"), "counsel"));
@@ -325,17 +298,10 @@ async fn bcc_task_show_explains_a_cancelled_need_for_each_reader_on_both_channel
         )),
         "person: {shown}"
     );
-    let shown = team.ok(lead1, &show, "").await;
-    assert!(shown.contains(&format!("{reason}To go on without it: cf4 task edit T-2 --needs none")), "lead1: {shown}");
-    let shown = team.ok(Some((team.grant("chief"), "chief")), &show, "").await;
-    assert!(
-        shown.contains(&format!(
-            "{reason}Its owner, lead1, or the user may edit its needs. You may cancel T-2: cf4 task cancel T-2.\n"
-        )),
-        "chief: {shown}"
-    );
-    let not_theirs = format!("{reason}Its owner, lead1, or the user may edit its needs or cancel it.\n");
-    let others = [(team.grant("lead2"), "lead"), (team.grant("counsel"), "counsel"), (w1.as_str(), "worker")];
+    let shown = team.ok(chief, &show, "").await;
+    assert!(shown.contains(&format!("{reason}To go on without it: cf4 task edit T-2 --needs none")), "chief: {shown}");
+    let not_theirs = format!("{reason}The Chief or the user may edit its needs or cancel it.\n");
+    let others = [(team.grant("counsel"), "counsel"), (w1.as_str(), "worker")];
     for (grant, role) in others {
         let shown = team.ok(Some((grant, role)), &show, "").await;
         assert!(shown.contains(&not_theirs), "{role}: {shown}");
@@ -344,14 +310,8 @@ async fn bcc_task_show_explains_a_cancelled_need_for_each_reader_on_both_channel
 
     // The same through `cf4 mcp`, in its words.
     let ask = [("task_show", json!({"task_id": "T-2"}))];
-    let shown = team.mcp(team.grant("lead1"), "lead", &ask).await[0].clone();
-    assert!(text_of(&shown).0.contains("To go on without it: call `task_edit` with `task_id: \"T-2\"`"), "{shown}");
     let shown = team.mcp(team.grant("chief"), "chief", &ask).await[0].clone();
-    assert!(
-        text_of(&shown).0.contains("You may cancel T-2: call `task_cancel` with `task_id: \"T-2\"`.")
-            && !text_of(&shown).0.contains("task_edit"),
-        "{shown}"
-    );
+    assert!(text_of(&shown).0.contains("To go on without it: call `task_edit` with `task_id: \"T-2\"`"), "{shown}");
     for (grant, role) in others {
         let shown = team.mcp(grant, role, &ask).await[0].clone();
         let (text, is_error) = text_of(&shown);
@@ -372,22 +332,10 @@ async fn bcc_task_show_explains_a_cancelled_need_for_each_reader_on_both_channel
 
     // `task_cancel` help, alike on the command line and on MCP.
     let usage = team.ok(None, &["help"], "").await.split_whitespace().collect::<Vec<_>>().join(" ");
-    let listed = team
-        .host
-        .run_cf4(
-            &["mcp"],
-            &[("CF4_MEMBER", team.grant("chief")), ("CF4_ROLE", "chief")],
-            &format!("{}\n", json!({"jsonrpc":"2.0","id":1,"method":"tools/list"})),
-        )
-        .await
-        .1;
-    let tools: Value = serde_json::from_str(listed.trim()).unwrap();
-    let cancel = tools["result"]["tools"].as_array().unwrap().iter().find(|t| t["name"] == "task_cancel").unwrap();
+    let tools = team.mcp_tools(team.grant("chief"), "chief").await;
+    let cancel = tools.iter().find(|t| t["name"] == "task_cancel").unwrap();
     for text in [usage.as_str(), cancel["description"].as_str().unwrap()] {
-        for says in ["A feature's unfinished tasks are cancelled with it.", "reassigning that task does not release it"]
-        {
-            assert!(text.contains(says), "{says:?} not in {text}");
-        }
+        assert!(text.contains("reassigning that task does not release it"), "{text}");
     }
     team.host.stop().await;
 }
@@ -483,18 +431,78 @@ async fn wait_exhausted(ledger_path: &Path, task_id: i64, timeout_secs: u64) {
     }
 }
 
-/// `BCC-01` / `BCC-A1` through real `cf4` (CLI) and real `cf4 mcp` (MCP) against a real
-/// `HostServer`:
-/// - Ordinary `Queued` task is refused alike on CLI and MCP with zero deliveries to `w2`.
-/// - Exhausted live stuck terminal (`DoorNotTaken` -> `GaveUp::Stuck`) is reassigned via real
-///   `cf4 task assign` (CLI), retiring the live terminal and revoking its grant, delivering once
-///   to `w2` with a clean initial brief (no `"began this task"`).
-/// - Exhausted start-failed dispatch (`StartFailed`) is reassigned via real `cf4 mcp` `task_assign`,
-///   delivering once to `w2`.
-/// - `task_assign` help wording stays in parity between `cf4 help` and `cf4 mcp` `tools/list`.
+/// Members cannot move a task, even with a valid terminal grant. Only the person
+/// can turn this backlog item into a named assignment.
+#[tokio::test]
+async fn only_the_person_can_assign_tasks_on_a_board_with_every_role() {
+    let members: Vec<Hire<'_>> = MemberRole::ALL
+        .into_iter()
+        .map(|role| (role.word(), role, role.takes_tasks().then_some(Tier::Standard), "mcp-idle"))
+        .collect();
+    let team = Team::new(&members).await;
+    team.ok(None, &["task", "new", "Unassigned", "--brief", "Move me."], "").await;
+    let (client, _) = HostClient::connect(&team.host.socket, "person").await.unwrap();
+    let mut next = 2;
+    for role in MemberRole::ALL {
+        let name = role.word();
+        let grant = if role.takes_tasks() {
+            team.ok(
+                None,
+                &["task", "new", &format!("Start {name}"), "--brief", "Read.", "--role", name, "--tier", "standard"],
+                "",
+            )
+            .await;
+            let grant = team.task_grant(name, next).await;
+            next += 1;
+            grant
+        } else {
+            team.grant(name).to_owned()
+        };
+        let member = Some((grant.as_str(), name));
+        let help = team.ok(member, &["help"], "").await;
+        assert!(!help.contains("cf4 task assign"), "{name}: {help}");
+        for args in [
+            &["task", "assign", "T-1"][..],
+            &["task", "assign", "T-1", "designer"],
+            &["task", "assign", "T-1", "--role", "worker", "--tier", "standard"],
+        ] {
+            let (code, _, err) = team.cli(member, args, "").await;
+            assert!(code != 0 && err.contains("only the user may assign or move a task"), "{name}: {err}");
+        }
+        let tools = team.mcp_tools(&grant, name).await;
+        assert!(tools.iter().any(|t| t["name"] == "role_read"));
+        assert!(!tools.iter().any(|t| t["name"] == "task_assign"), "{name}");
+        let refused = team.mcp(&grant, name, &[("task_assign", json!({"task_id":"T-1","tier":"standard"}))]).await;
+        assert!(text_of(&refused[0]).1, "{name}: {refused:?}");
+        assert_eq!(refused[0]["_meta"]["errorCode"], "UNKNOWN_TOOL", "{name}: {refused:?}");
+        // A forged RPC cannot bypass the command and tool restrictions.
+        let call = BoardCall::TaskAssign {
+            task_id: "T-1".to_owned(),
+            member: None,
+            role: Some(MemberRole::Designer),
+            tier: Some(Tier::Standard),
+        };
+        let response = board_call(&client, Some(&grant), Some(&team.slug), call).await;
+        let cf_proto::HostResponse::Error { code, message, .. } = response else {
+            panic!("{name} could reassign work: {response:?}");
+        };
+        assert_eq!(code, "not-allowed", "{name}: {message}");
+        assert!(message.contains("only the person may reassign tasks"), "{name}: {message}");
+        assert_eq!(team.task(1).0, TaskState::Backlog);
+    }
+    team.ok(None, &["task", "assign", "T-1", "designer"], "").await;
+    assert_eq!(team.task(1).0, TaskState::Lined);
+    let ledger = team.ledger();
+    let task = ledger.task(1).unwrap().unwrap();
+    let designer = ledger.member_by_name(task.project_id, "designer").unwrap().unwrap();
+    assert_eq!(task.assignee, Some(designer.id));
+    team.host.stop().await;
+}
+
+/// The person can move both kinds of exhausted dispatch. Ordinary queued work stays put.
 #[cfg(unix)]
 #[tokio::test]
-async fn bcc_cli_and_mcp_reassign_exhausted_unread_queued_task_and_refuse_ordinary_queued() {
+async fn person_reassigns_exhausted_unread_work_and_is_refused_for_ordinary_queued_work() {
     use std::sync::Arc;
 
     let harnesses: Vec<Arc<dyn cf_harness::Harness>> = vec![
@@ -504,31 +512,20 @@ async fn bcc_cli_and_mcp_reassign_exhausted_unread_queued_task_and_refuse_ordina
         Arc::new(StuckDoorHarness("stuck-door")),
     ];
     let host = MiniHost::start_with_lines(tempfile::tempdir().unwrap(), harnesses).await;
-    let (client, _) = HostClient::connect(&host.socket, "person").await.unwrap();
     let members = [
         ("chief", MemberRole::Chief, None, "mcp-idle"),
-        ("lead1", MemberRole::Lead, None, "mcp-idle"),
         ("w-ok", MemberRole::Worker, Some(Tier::Standard), "cli-idle"),
         ("w-stuck", MemberRole::Worker, Some(Tier::Light), "stuck-door"),
         ("w-fail", MemberRole::Worker, Some(Tier::Critical), "fail-start"),
         ("w2", MemberRole::Worker, Some(Tier::Complex), "cli-idle"),
     ];
-    let slug = start_project(&client, &host.project_dir, "BCC01", &members).await;
-    let mut grants = Vec::new();
-    for (name, role, ..) in members {
-        if !role.takes_tasks() {
-            board_call(&client, None, Some(&slug), BoardCall::MemberStart { name: name.to_owned() }).await;
-            grants.push((name.to_owned(), wait_live_grant(&host.home, &slug, name, None).await));
-        }
-    }
-    let team = Team { host, slug, grants };
-    let lead1_grant = team.grant("lead1").to_owned();
-    let lead1 = Some((lead1_grant.as_str(), "lead"));
+    let team = Team::on(host, &members).await;
+    let chief = Some((team.grant("chief"), "chief"));
 
     // 1. Ordinary Queued task on healthy `w-ok`: wait until `w-ok` has settled and received its
     // first delivery pointer (`typed.log` non-empty, `Telling` in `Entered` — NOT exhausted),
-    // then verify CLI and MCP refuse identically with zero deliveries to w2.
-    team.ok(lead1, &["task", "new", "Ordinary", "--brief", "Wait.", "--tier", "standard"], "").await;
+    // then verify no deliveries reach w2.
+    team.ok(chief, &["task", "new", "Ordinary", "--brief", "Wait.", "--tier", "standard"], "").await;
     let _w_ok = team.task_grant("w-ok", 1).await;
     let typed_log = team.host.home.join("launches").join(&team.slug).join("w-ok.T-1").join("typed.log");
     let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
@@ -536,20 +533,16 @@ async fn bcc_cli_and_mcp_reassign_exhausted_unread_queued_task_and_refuse_ordina
         assert!(tokio::time::Instant::now() < deadline, "timed out waiting for w-ok first pointer");
         tokio::time::sleep(Duration::from_millis(30)).await;
     }
-    let (code, _, cli_err) = team.cli(lead1, &["task", "assign", "T-1", "--tier", "complex"], "").await;
+    let (code, _, cli_err) = team.cli(None, &["task", "assign", "T-1", "--tier", "complex"], "").await;
     assert!(code != 0 && cli_err.contains("not exhausted"), "CLI ordinary queued: {cli_err}");
-    let mcp_refused =
-        team.mcp(&lead1_grant, "lead", &[("task_assign", json!({"task_id": "T-1", "tier": "complex"}))]).await;
-    let (mcp_err, is_err) = text_of(&mcp_refused[0]);
-    assert!(is_err && mcp_err.contains("not exhausted"), "MCP ordinary queued: {mcp_err}");
     assert_eq!(team.deliveries("w2", 1), 0);
 
     // 2. Real CLI reassignment of a live stuck terminal (`StuckDoorHarness` -> `GaveUp::Stuck`).
-    team.ok(lead1, &["task", "new", "Stuck work", "--brief", "Deliver cleanly.", "--tier", "light"], "").await;
+    team.ok(chief, &["task", "new", "Stuck work", "--brief", "Deliver cleanly.", "--tier", "light"], "").await;
     let stuck_grant = team.task_grant("w-stuck", 2).await;
     wait_exhausted(&team.host.ledger_path, 2, 25).await;
 
-    let out = team.ok(lead1, &["task", "assign", "T-2", "--tier", "complex"], "").await;
+    let out = team.ok(None, &["task", "assign", "T-2", "--tier", "complex"], "").await;
     assert!(out.contains("T-2") && out.contains("w2"), "{out}");
     // Old live grant was revoked atomically; calling `cf4 inbox` with it must fail!
     let (code, _, err) = team.cli(Some((&stuck_grant, "worker")), &["inbox"], "").await;
@@ -567,47 +560,31 @@ async fn bcc_cli_and_mcp_reassign_exhausted_unread_queued_task_and_refuse_ordina
     assert_eq!(w_stuck_msgs[0].withheld, Some(cf_proto::Withheld::Replaced));
     assert_eq!(w_stuck_msgs[0].read_at_ms, None);
 
-    // w2 reads T-2 cleanly (NOT QM-05's "began this task"), finishes it, and lead1 accepts it.
+    // w2 reads T-2 cleanly (NOT QM-05's "began this task"), finishes it, and chief accepts it.
     let w2_t2 = team.task_grant("w2", 2).await;
     let inbox = team.ok(Some((&w2_t2, "worker")), &["inbox"], "").await;
     assert!(inbox.contains("Deliver cleanly.") && !inbox.contains("began this task"), "{inbox}");
     team.ok(Some((&w2_t2, "worker")), &["task", "finish", "Done by w2."], "").await;
-    team.ok(lead1, &["task", "accept", "T-2"], "").await;
+    team.ok(chief, &["task", "accept", "T-2"], "").await;
 
-    // 3. Real MCP reassignment of a `StartFailed` dispatch (`FailingHarness`).
-    team.ok(lead1, &["task", "new", "Failed start", "--brief", "Move via MCP.", "--tier", "critical"], "").await;
+    // Person moves the failed start by name.
+    team.ok(chief, &["task", "new", "Failed start", "--brief", "Move by name.", "--tier", "critical"], "").await;
     wait_exhausted(&team.host.ledger_path, 3, 15).await;
-    let mcp_moved =
-        team.mcp(&lead1_grant, "lead", &[("task_assign", json!({"task_id": "T-3", "tier": "complex"}))]).await;
-    let (text, is_err) = text_of(&mcp_moved[0]);
-    assert!(!is_err && text.contains("T-3") && text.contains("w2"), "{text}");
+    let text = team.ok(None, &["task", "assign", "T-3", "w2"], "").await;
+    assert!(text.contains("T-3") && text.contains("w2"), "{text}");
     assert_eq!(team.deliveries("w2", 3), 1);
     let w2_t3 = team.task_grant("w2", 3).await;
     let inbox = team.ok(Some((&w2_t3, "worker")), &["inbox"], "").await;
-    assert!(inbox.contains("Move via MCP.") && !inbox.contains("began this task"), "{inbox}");
+    assert!(inbox.contains("Move by name.") && !inbox.contains("began this task"), "{inbox}");
 
-    // 4. `task_assign` help parity between `cf4 help` (CLI) and `cf4 mcp` `tools/list` (MCP).
     let usage = team.ok(None, &["help"], "").await.split_whitespace().collect::<Vec<_>>().join(" ");
-    let listed = team
-        .host
-        .run_cf4(
-            &["mcp"],
-            &[("CF4_MEMBER", lead1_grant.as_str()), ("CF4_ROLE", "lead")],
-            &format!("{}\n", json!({"jsonrpc":"2.0","id":1,"method":"tools/list"})),
-        )
-        .await
-        .1;
-    let tools: Value = serde_json::from_str(listed.trim()).unwrap();
-    let assign_tool = tools["result"]["tools"].as_array().unwrap().iter().find(|t| t["name"] == "task_assign").unwrap();
-    let mcp_desc = assign_tool["description"].as_str().unwrap().replace('`', "");
-    for text in [usage.as_str(), mcp_desc.as_str()] {
-        for says in [
-            "reassign an unread queued task once automatic delivery is exhausted",
-            "only once its run's end is proven",
-            "stopped, in-progress, waiting, or protected-input tasks are refused",
-        ] {
-            assert!(text.contains(says), "{says:?} not in {text}");
-        }
+
+    for says in [
+        "reassign an unread queued task once automatic delivery is exhausted",
+        "only once its run's end is proven",
+        "stopped, in-progress, waiting, or protected-input tasks are refused",
+    ] {
+        assert!(usage.contains(says), "{says:?} not in {usage}");
     }
 
     team.host.stop().await;
@@ -643,7 +620,7 @@ impl cf_harness::Harness for KeptIdleHarness {
 async fn wait_new_grant(team: &Team, name: &str, old: &str) -> String {
     let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
     loop {
-        let grant = wait_live_grant(&team.host.home, &team.slug, name, None).await;
+        let grant = team.host.live_grant(&team.slug, name, None).await;
         if grant != old {
             return grant;
         }
@@ -703,18 +680,10 @@ async fn turn_news(team: &Team, grant: &str, event: &str) -> Option<String> {
     Some(news)
 }
 
-/// `BCC-05`, `m-3461`, through the built `cf4` against a real `HostServer`, for each shape a turn's
-/// hook prints its news in: Claude Code's and Muse Code's `UserPromptSubmit`, and agy's first
-/// `PreInvocation` of a turn. A Chief that already knows @lead1 sits idle while @lead1 is moved to
-/// another model and @lead2, a lead too, is hired (its roles staffed as they were): nothing is
-/// typed to it or written for it. The next turn the person starts, with no read, is handed both
-/// in one news with no roles line, exit 0, nothing on stderr; never again, by a turn's hook or
-/// `cf4 inbox`, which brings what waits in its order. @lead2 removed, alike. Stopped and started
-/// again on its conversation, it is handed nothing it was told, and what changed meanwhile alone:
-/// @lead1 switched to another harness.
+/// A direct input hook delivers additions and removals once, without waking an idle Chief.
 #[cfg(unix)]
 #[tokio::test]
-async fn bcc05_two_lead_direct_input_hook_end_to_end() {
+async fn bcc05_standing_seats_direct_input_hook_end_to_end() {
     use cf_proto::HostResponse;
 
     let claude = r#"{"hook_event_name":"UserPromptSubmit","session_id":"s-1","prompt":"hi"}"#;
@@ -728,7 +697,7 @@ async fn bcc05_two_lead_direct_input_hook_end_to_end() {
         let host = MiniHost::start_with_lines(tempfile::tempdir().unwrap(), harnesses).await;
         let team = Team::on(
             host,
-            &[("chief", MemberRole::Chief, None, "kept-idle"), ("lead1", MemberRole::Lead, None, "mcp-idle")],
+            &[("chief", MemberRole::Chief, None, "kept-idle"), ("c1", MemberRole::Counsel, None, "mcp-idle")],
         )
         .await;
         let (client, _) = HostClient::connect(&team.host.socket, "person").await.unwrap();
@@ -743,17 +712,17 @@ async fn bcc05_two_lead_direct_input_hook_end_to_end() {
         let typed = || std::fs::read_to_string(&typed_log).unwrap_or_default();
         let told_the_team = |text: &str| text.contains("Your team as it stands") || text.contains("The team changed");
 
-        // Its first turn: the team whole, @lead1 in it; the conversation it names written down.
+        // Its first turn: the team whole, @c1 in it; the conversation it names written down.
         let grant = team.grant("chief").to_owned();
         let whole = turn_news(&team, &grant, event).await.unwrap();
-        assert!(whole.starts_with("Your team as it stands:\n") && whole.contains("\n@lead1: lead"), "{whole}");
+        assert!(whole.starts_with("Your team as it stands:\n") && whole.contains("\n@c1: counsel"), "{whole}");
         assert_eq!(ledger.conversation_of(chief.id, None).unwrap(), Some(("kept-idle".to_owned(), "s-1".to_owned())));
 
-        // Idle: @lead1 moved to another model, @lead2 hired. Nothing is typed to it, written for
+        // Idle: @c1 moved to another model, @c2 hired. Nothing is typed to it, written for
         // it or left unread, over a while the board would have typed in.
         let before = (typed(), messages());
-        let lead1_on = |model: Option<&str>| BoardCall::MemberChange {
-            name: "lead1".to_owned(),
+        let c1_on = |model: Option<&str>| BoardCall::MemberChange {
+            name: "c1".to_owned(),
             new_name: None,
             harness: "mcp-idle".to_owned(),
             model: model.map(str::to_owned),
@@ -761,10 +730,10 @@ async fn bcc05_two_lead_direct_input_hook_end_to_end() {
             read: None,
             args: Vec::new(),
         };
-        answered(person(lead1_on(Some("m2"))).await);
+        answered(person(c1_on(Some("m2"))).await);
         let hire = BoardCall::MemberAdd {
-            name: "lead2".to_owned(),
-            role: MemberRole::Lead,
+            name: "c2".to_owned(),
+            role: MemberRole::Counsel,
             tier: None,
             harness: "mcp-idle".to_owned(),
             model: None,
@@ -778,8 +747,8 @@ async fn bcc05_two_lead_direct_input_hook_end_to_end() {
         assert_eq!(unread(), Vec::<i64>::new());
 
         // The person types: the turn's hook alone, no read.
-        let news = turn_news(&team, &grant, event).await.expect("@lead2, as the turn starts");
-        assert_eq!(news, "The team changed since you last saw it:\n+ @lead2: lead");
+        let news = turn_news(&team, &grant, event).await.expect("@c2, as the turn starts");
+        assert_eq!(news, "The team changed since you last saw it:\n+ @c2: counsel");
         assert!(!news.contains("Staffed roles now:"));
         assert_eq!(turn_news(&team, &grant, event).await, None, "never twice");
 
@@ -801,12 +770,12 @@ async fn bcc05_two_lead_direct_input_hook_end_to_end() {
         assert!(inbox.contains("First.") && !inbox.contains("Second."), "{inbox}");
         assert!(!told_the_team(&inbox), "told once: {inbox}");
 
-        // @lead2 removed while it is idle: its next turn's news, once.
-        let remove = BoardCall::MemberRemove { name: "lead2".to_owned(), handover_to: None };
+        // @c2 removed while it is idle: its next turn's news, once.
+        let remove = BoardCall::MemberRemove { name: "c2".to_owned() };
         answered(person(remove).await);
         assert_eq!(
             turn_news(&team, &grant, event).await.as_deref(),
-            Some("The team changed since you last saw it:\n- @lead2: lead")
+            Some("The team changed since you last saw it:\n- @c2: counsel")
         );
         assert_eq!(turn_news(&team, &grant, event).await, None);
         let (code, inbox, _) = cf4_program(&team, &grant, &["inbox"], "").await;
@@ -819,10 +788,10 @@ async fn bcc05_two_lead_direct_input_hook_end_to_end() {
         answered(start().await);
         let grant = wait_new_grant(&team, "chief", &grant).await;
         assert_eq!(turn_news(&team, &grant, event).await, None, "nothing it was told is told again");
-        // @lead1 switched to another harness while it was stopped: no news.
+        // @c1 switched to another harness while it was stopped: no news.
         answered(stop().await);
         let switch = BoardCall::MemberSwitch {
-            name: "lead1".to_owned(),
+            name: "c1".to_owned(),
             harness: "cli-idle".to_owned(),
             model: None,
             effort: None,
@@ -949,83 +918,6 @@ async fn to04_cli_and_mcp_worker_outcomes_hold_dependents_guard_delete_and_relea
         .await;
     assert!(!text_of(&mcp_acc[0]).1, "{}", mcp_acc[0]);
     assert_eq!((team.task(5).0, team.deliveries("w3", 5)), (TaskState::Queued, 1));
-
-    team.host.stop().await;
-}
-
-/// `TO-04`: Lead feature finished with `partial` via MCP holds dependents BEFORE `task check`
-/// runs, guards `task delete`, updates to `checked (blocked)` via MCP `task_check`, and releases
-/// dependents exactly once when Chief overrides `--outcome success` on CLI `task check`.
-#[tokio::test]
-async fn to04_lead_feature_outcome_holds_before_check_and_releases_on_check_override() {
-    let team = Team::new(&[
-        ("chief", MemberRole::Chief, None, "mcp-idle"),
-        ("lead1", MemberRole::Lead, None, "mcp-idle"),
-        ("w1", MemberRole::Worker, Some(Tier::Standard), "cli-idle"),
-        ("w2", MemberRole::Worker, Some(Tier::Complex), "cli-idle"),
-    ])
-    .await;
-    let chief = Some((team.grant("chief"), "chief"));
-    let lead1 = team.grant("lead1").to_owned();
-
-    team.ok(chief, &["task", "new", "Feature A", "--brief", "Build A.", "--role", "lead"], "").await;
-    team.ok(chief, &["task", "new", "After A", "--brief", "Follow A.", "--tier", "standard", "--needs", "T-1"], "")
-        .await;
-    team.ok(chief, &["task", "new", "Other", "--brief", "Independent.", "--tier", "complex"], "").await;
-
-    // Lead finishes feature T-1 with `outcome: "partial"` via MCP (before `task check` runs!).
-    let res = team
-        .mcp(
-            &lead1,
-            "lead",
-            &[
-                ("inbox_read", json!({})),
-                ("task_finish", json!({ "task_id": "T-1", "result": "Partial ship", "outcome": "partial" })),
-            ],
-        )
-        .await;
-    assert!(!text_of(&res[1]).1 && text_of(&res[1]).0.contains("finished by lead1 (partial)"), "{}", res[1]);
-
-    // T-2 stays held in Lined (0 deliveries), while independent T-3 is already Queued on w2.
-    assert_eq!((team.task(1).0, team.task(2).0, team.deliveries("w1", 2)), (TaskState::Finished, TaskState::Lined, 0));
-    assert_eq!(team.task(3).0, TaskState::Queued);
-
-    let board = team.ok(None, &["board"], "").await;
-    assert!(board.contains("T-1  finished by lead1 (partial)  lead1  Feature A"), "{board}");
-    assert!(board.contains("T-2  in line  the standard workers  After A  (needs T-1)"), "{board}");
-
-    // Single delete and delete-finished both guard T-1 while unfinished T-2 needs it.
-    let (code, _, err) = team.cli(None, &["task", "delete", "T-1"], "").await;
-    assert!(code != 0 && err.contains("cannot delete T-1: needed by unfinished T-2"), "{err}");
-    let del_fin = team.ok(None, &["task", "delete-finished"], "").await;
-    assert!(del_fin.contains("Kept T-1: needed by unfinished T-2."), "{del_fin}");
-
-    // Chief checks T-1 via MCP overriding outcome to `blocked`: still held & guarded.
-    let chk_block = team
-        .mcp(
-            team.grant("chief"),
-            "chief",
-            &[("task_check", json!({ "task_id": "T-1", "what": "Verified blocker", "outcome": "blocked" }))],
-        )
-        .await;
-    assert!(
-        !text_of(&chk_block[0]).1 && text_of(&chk_block[0]).0.contains("checked by chief (blocked)"),
-        "{}",
-        chk_block[0]
-    );
-    assert_eq!((team.task(2).0, team.deliveries("w1", 2)), (TaskState::Lined, 0));
-    let (code, _, err) = team.cli(None, &["task", "delete", "T-1"], "").await;
-    assert!(code != 0 && err.contains("cannot delete T-1: needed by unfinished T-2"), "{err}");
-
-    // Chief overrides `--outcome success` via CLI `task check`: T-2 releases ONCE and T-1 becomes deletable!
-    let chk_ok = team.ok(chief, &["task", "check", "T-1", "--outcome", "success", "Re-verified green"], "").await;
-    assert!(chk_ok.contains("T-1  checked by chief  lead1  Feature A\n") && !chk_ok.contains("(success)"), "{chk_ok}");
-    assert_eq!((team.task(2).0, team.deliveries("w1", 2)), (TaskState::Queued, 1));
-    let w1_t2 = team.task_grant("w1", 2).await;
-    assert!(team.ok(Some((&w1_t2, "worker")), &["inbox"], "").await.contains("Follow A."));
-
-    let del_ok = team.ok(None, &["task", "delete", "T-1"], "").await;
-    assert!(del_ok.contains("Deleted T-1."), "{del_ok}");
 
     team.host.stop().await;
 }

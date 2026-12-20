@@ -53,14 +53,12 @@ fn memory_search_call(query: Option<&str>) -> BoardCall {
     }
 }
 
-#[expect(clippy::too_many_arguments, reason = "concise test builder for BoardCall::TaskNew")]
 fn task_new_call(
     title: &str,
     brief: &str,
     assignee: Option<&str>,
     needs: Option<Vec<String>>,
     after: Option<String>,
-    for_feature: Option<String>,
     checks: Option<Vec<String>>,
     blind: bool,
 ) -> BoardCall {
@@ -72,7 +70,6 @@ fn task_new_call(
         role: None,
         needs,
         after,
-        for_feature,
         checks,
         blind,
     }
@@ -106,7 +103,7 @@ fn move_blind(
 fn route_task(mut call: BoardCall, target: MemberRole) -> BoardCall {
     let BoardCall::TaskNew { role, tier, .. } = &mut call else { panic!("expected TaskNew") };
     *role = Some(target);
-    *tier = target.has_tier().then_some(Tier::Standard);
+    *tier = target.takes_tasks().then_some(Tier::Standard);
     call
 }
 
@@ -289,7 +286,7 @@ async fn oe07_lexical_ranking_diacritics_partial_terms_filters_and_limits() {
     let _w1 = member_on(&rt, &p, "w1", MemberRole::Worker, "mock", None);
 
     let t1 = expect_task(
-        rt.handle(None, Some("rank"), None, None, task_new_call("Task 1", "Body", None, None, None, None, None, false))
+        rt.handle(None, Some("rank"), None, None, task_new_call("Task 1", "Body", None, None, None, None, false))
             .unwrap(),
     );
 
@@ -451,39 +448,19 @@ async fn oe07_locked_b1_permissions_secret_and_prose_validation_atomicity_and_hy
     let rt = make_runtime(tmp.path(), Arc::clone(&clock));
     let p = project_with_chief(&rt, tmp.path(), "b1");
     let chief = rt.board.ledger().member_by_name(p.id, "chief").unwrap().unwrap();
-    let lead = member_on(&rt, &p, "lead1", MemberRole::Lead, "mock", None);
     let w1 = member_on(&rt, &p, "w1", MemberRole::Worker, "mock", None);
     let counsel = member_on(&rt, &p, "counsel1", MemberRole::Counsel, "mock", None);
 
     let chief_grant = issue_grant(&rt, &chief, None, "chief");
-    let lead_grant = issue_grant(&rt, &lead, None, "lead");
     let counsel_grant = issue_grant(&rt, &counsel, None, "counsel");
 
-    // 1. Feature held by lead1, subtask on w1 under lead1, plus an unrelated task.
-    let feat = expect_task(
+    let w_task = expect_task(
         rt.handle(
             Some(&chief_grant),
             Some("b1"),
             None,
             None,
-            route_task(
-                task_new_call("Feature A", "Own feature", None, None, None, None, None, false),
-                MemberRole::Lead,
-            ),
-        )
-        .unwrap(),
-    );
-    let feat_id = parse_label('T', &feat.id).unwrap();
-    let w_task = expect_task(
-        rt.handle(
-            Some(&lead_grant),
-            Some("b1"),
-            None,
-            None,
-            route_task(
-                task_new_call("Work 1", "Do work", None, None, None, Some(feat.id.clone()), None, false),
-                MemberRole::Worker,
-            ),
+            route_task(task_new_call("Work 1", "Do work", None, None, None, None, false), MemberRole::Worker),
         )
         .unwrap(),
     );
@@ -496,12 +473,12 @@ async fn oe07_locked_b1_permissions_secret_and_prose_validation_atomicity_and_hy
             Some("b1"),
             None,
             None,
-            task_new_call("Other", "Chief-owned", None, None, None, None, None, false),
+            task_new_call("Other", "Chief-owned", None, None, None, None, false),
         )
         .unwrap(),
     );
 
-    // 2. Publisher permissions: Person, Chief, Lead (own feature/subtask), Worker (own task only).
+    // Project and task publication permissions.
     let ack_p = saved_ack(
         rt.handle(
             None,
@@ -529,28 +506,17 @@ async fn oe07_locked_b1_permissions_secret_and_prose_validation_atomicity_and_hy
 
     let ack_l = saved_ack(
         rt.handle(
-            Some(&lead_grant),
+            Some(&chief_grant),
             Some("b1"),
             None,
             None,
-            memory_save_call(MemoryKind::Finding, MemoryTopic::Risk, Some("Lead subtask note"), Some(&w_task.id), None),
+            memory_save_call(MemoryKind::Finding, MemoryTopic::Risk, Some("Chief task note"), Some(&w_task.id), None),
         )
         .unwrap(),
     );
     assert_eq!(ack_l.scope, MemoryScope::Task);
     assert_eq!(ack_l.source_task_id.as_deref(), Some(w_task.id.as_str()));
 
-    // Lead refused on unrelated task; Worker refused on unrelated task.
-    assert!(matches!(
-        rt.handle(
-            Some(&lead_grant),
-            Some("b1"),
-            None,
-            None,
-            memory_save_call(MemoryKind::Finding, MemoryTopic::Gap, Some("Nope"), Some(&unrelated.id), None),
-        ),
-        Err(BoardError::Refused(_))
-    ));
     assert!(matches!(
         rt.handle(
             Some(&w1_grant),
@@ -576,7 +542,7 @@ async fn oe07_locked_b1_permissions_secret_and_prose_validation_atomicity_and_hy
     assert_eq!(ack_w.scope, MemoryScope::Task);
     assert_eq!(ack_w.source_task_id.as_deref(), Some(w_task.id.as_str()));
 
-    // 3. Counsel hard-refused on MemorySave, TaskFinish(memory), and TaskCheck(memory), allowed on MemorySearch.
+    // 3. Counsel hard-refused on MemorySave, TaskFinish(memory), allowed on MemorySearch.
     assert!(matches!(
         rt.handle(
             Some(&counsel_grant),
@@ -608,21 +574,6 @@ async fn oe07_locked_b1_permissions_secret_and_prose_validation_atomicity_and_hy
                 result: "done".to_owned(),
                 outcome: Some(TaskOutcome::Success),
                 memory: Some(sample_mem.clone()),
-            },
-        ),
-        Err(BoardError::NotAllowed(_))
-    ));
-    assert!(matches!(
-        rt.handle(
-            Some(&counsel_grant),
-            Some("b1"),
-            None,
-            None,
-            BoardCall::TaskCheck {
-                task_id: feat.id.clone(),
-                what: "checked".to_owned(),
-                outcome: None,
-                memory: Some(sample_mem),
             },
         ),
         Err(BoardError::NotAllowed(_))
@@ -765,89 +716,21 @@ async fn oe07_locked_b1_permissions_secret_and_prose_validation_atomicity_and_hy
     assert_eq!(rt.board.ledger().task(w_task_id).unwrap().unwrap().state, TaskState::Done);
     assert_eq!(rt.board.ledger().memory_list_project(p.id).unwrap().len(), mem_count_before + 1);
 
-    // Lead accepts w_task and finishes its feature (`feat`) with outcome Partial, then Chief tests
-    // atomic TaskCheck rollback on invalid memory + commit + op_id dedup on valid memory!
     let _ = rt
         .handle(
-            Some(&lead_grant),
+            Some(&chief_grant),
             Some("b1"),
             None,
             None,
             BoardCall::TaskAccept { task_id: w_task.id.clone(), outcome: None },
         )
         .unwrap();
-    let _ = rt
-        .handle(
-            Some(&lead_grant),
-            Some("b1"),
-            None,
-            None,
-            BoardCall::TaskFinish {
-                task_id: Some(feat.id.clone()),
-                result: "feature ready".to_owned(),
-                outcome: Some(TaskOutcome::Partial),
-                memory: None,
-            },
-        )
-        .unwrap();
-
-    let mem_before_check = rt.board.ledger().memory_list_project(p.id).unwrap().len();
-    assert!(matches!(
-        rt.handle(
-            Some(&chief_grant),
-            Some("b1"),
-            None,
-            Some("op-bad-check"),
-            BoardCall::TaskCheck {
-                task_id: feat.id.clone(),
-                what: "ran tests".to_owned(),
-                outcome: None,
-                memory: Some(MemoryContribution {
-                    kind: MemoryKind::Finding,
-                    topic: MemoryTopic::Risk,
-                    summary: Some("password=leaked_secret_rollback".to_owned()),
-                    basis: None,
-                    limitation: None,
-                    attempt: None,
-                    verdict: None,
-                    supersedes: None,
-                }),
-            },
-        ),
-        Err(BoardError::Refused(_))
-    ));
-    assert_eq!(rt.board.ledger().task(feat_id).unwrap().unwrap().state, TaskState::Finished);
-    assert_eq!(rt.board.ledger().memory_list_project(p.id).unwrap().len(), mem_before_check);
-
-    let check_call = BoardCall::TaskCheck {
-        task_id: feat.id.clone(),
-        what: "verified retry pool under load".to_owned(),
-        outcome: None,
-        memory: Some(MemoryContribution {
-            kind: MemoryKind::Verification,
-            topic: MemoryTopic::Test,
-            summary: Some("Verified retry pool under load".to_owned()),
-            basis: Some(MemoryBasis::Observed),
-            limitation: Some(MemoryLimitation::Sample),
-            attempt: None,
-            verdict: Some(MemoryVerdict::Pass),
-            supersedes: None,
-        }),
-    };
-    let chk1 = rt.handle(Some(&chief_grant), Some("b1"), None, Some("op-good-check"), check_call.clone()).unwrap();
-    let chk2 = rt.handle(Some(&chief_grant), Some("b1"), None, Some("op-good-check"), check_call).unwrap();
-    assert_eq!(chk1, chk2, "op_id retry on TaskCheck(memory) must replay cleanly");
-    assert_eq!(rt.board.ledger().task(feat_id).unwrap().unwrap().state, TaskState::Checked);
-    assert_eq!(rt.board.ledger().memory_list_project(p.id).unwrap().len(), mem_before_check + 1);
-
-    // Verify separate `task_outcome` (Partial) vs `verdict` (Pass) on the top-ranked search hit
-    // (note: the earlier finish memory also matches 2/3 partial terms "retry" + "pool", ranked 2nd).
-    let (check_hits, _, _) =
-        search_hits(rt.handle(None, Some("b1"), None, None, memory_search_call(Some("Verified retry pool"))).unwrap());
-    assert_eq!(check_hits.len(), 2);
-    assert_eq!(check_hits[0].record.origin, MemoryOrigin::Check);
-    assert_eq!(check_hits[0].record.task_outcome, Some(TaskOutcome::Partial));
-    assert_eq!(check_hits[0].record.verdict, Some(MemoryVerdict::Pass));
+    let (hits, _, _) = search_hits(
+        rt.handle(None, Some("b1"), None, None, memory_search_call(Some("Implemented retry pool"))).unwrap(),
+    );
+    assert_eq!(hits[0].record.origin, MemoryOrigin::Finish);
+    assert_eq!(hits[0].record.task_outcome, Some(TaskOutcome::Partial));
+    assert_eq!(hits[0].record.attempt, Some(MemoryAttempt::Succeeded));
 
     // 7. Supersession, double-supersession rejection, and immutable author snapshot across rename + leave + rehire as Counsel.
     let w_mem_handle = ack_w.handle.clone();
@@ -941,7 +824,7 @@ async fn oe07_locked_b1_permissions_secret_and_prose_validation_atomicity_and_hy
         Err(BoardError::Refused(_))
     ));
 
-    // 8. Zero auto-ingestion from Say, CounselCopy, or plain TaskFinish/TaskCheck without `memory`.
+    // 8. Zero auto-ingestion from Say, CounselCopy, or plain TaskFinish without `memory`.
     let count_before_chatter = rt.board.ledger().memory_list_project(p.id).unwrap().len();
     let _ = rt
         .handle(
@@ -965,43 +848,31 @@ async fn oe07_locked_b1_permissions_secret_and_prose_validation_atomicity_and_hy
             },
         )
         .unwrap();
-    let plain_feat = expect_task(
+    let reviewer = member_on(&rt, &p, "reviewer", MemberRole::Reviewer, "mock", None);
+    let plain_task = expect_task(
         rt.handle(
             Some(&chief_grant),
             Some("b1"),
             None,
             None,
             route_task(
-                task_new_call("Plain", "No memory attached", None, None, None, None, None, false),
-                MemberRole::Lead,
+                task_new_call("Plain", "No memory attached", None, None, None, None, false),
+                MemberRole::Reviewer,
             ),
         )
         .unwrap(),
     );
+    let plain_grant = issue_grant(&rt, &reviewer, parse_label('T', &plain_task.id), "reviewer");
     let _ = rt
         .handle(
-            Some(&lead_grant),
+            Some(&plain_grant),
             Some("b1"),
             None,
             None,
             BoardCall::TaskFinish {
-                task_id: Some(plain_feat.id.clone()),
+                task_id: Some(plain_task.id.clone()),
                 result: "Finished without memory".to_owned(),
                 outcome: Some(TaskOutcome::Success),
-                memory: None,
-            },
-        )
-        .unwrap();
-    let _ = rt
-        .handle(
-            Some(&chief_grant),
-            Some("b1"),
-            None,
-            None,
-            BoardCall::TaskCheck {
-                task_id: plain_feat.id,
-                what: "Checked without memory".to_owned(),
-                outcome: None,
                 memory: None,
             },
         )
@@ -1009,7 +880,7 @@ async fn oe07_locked_b1_permissions_secret_and_prose_validation_atomicity_and_hy
     assert_eq!(
         rt.board.ledger().memory_list_project(p.id).unwrap().len(),
         count_before_chatter,
-        "chatter, CounselCopy, finish prose, and check prose must NEVER auto-ingest into memory"
+        "chatter, CounselCopy, and finish prose must NEVER auto-ingest into memory"
     );
 
     // 9. Archive: retains memory; Person CAN search; ALL saves (including Person) and ALL agent reads refused.
@@ -1028,7 +899,7 @@ async fn oe07_locked_b1_permissions_secret_and_prose_validation_atomicity_and_hy
             memory_save_call(MemoryKind::Finding, MemoryTopic::Gap, Some("Save while archived"), None, None),
         )
         .is_err());
-    for (label, grant) in [("chief", &chief_grant), ("lead", &lead_grant), ("counsel", &counsel_grant)] {
+    for (label, grant) in [("chief", &chief_grant), ("counsel", &counsel_grant)] {
         assert!(
             rt.handle(Some(grant), Some("b1"), None, None, memory_search_call(None)).is_err(),
             "{label} must be refused MemorySearch on archived project"
@@ -1082,14 +953,13 @@ async fn oe07_non_blocking_checks_dispatch_cascade_and_coordinator_only_visibili
     let p = project_with_chief(&rt, tmp.path(), "chk");
     let _p_other = project_with_chief(&rt, tmp.path(), "other");
     let chief = rt.board.ledger().member_by_name(p.id, "chief").unwrap().unwrap();
-    let lead = member_on(&rt, &p, "lead1", MemberRole::Lead, "mock", None);
+    let designer = member_on(&rt, &p, "designer", MemberRole::Designer, "mock", None);
     let _w1 = member_on(&rt, &p, "w1", MemberRole::Worker, "mock", None);
     let w2 = member_on(&rt, &p, "w2", MemberRole::Worker, "mock", None);
     let _w3 = member_on(&rt, &p, "w3", MemberRole::Worker, "mock", None);
     let counsel = member_on(&rt, &p, "counsel1", MemberRole::Counsel, "mock", None);
 
     let chief_grant = issue_grant(&rt, &chief, None, "chief");
-    let lead_grant = issue_grant(&rt, &lead, None, "lead");
     let counsel_grant = issue_grant(&rt, &counsel, None, "counsel");
 
     let foreign_task = expect_task(
@@ -1098,7 +968,7 @@ async fn oe07_non_blocking_checks_dispatch_cascade_and_coordinator_only_visibili
             Some("other"),
             None,
             None,
-            task_new_call("Foreign", "Other project", None, None, None, None, None, false),
+            task_new_call("Foreign", "Other project", None, None, None, None, false),
         )
         .unwrap(),
     );
@@ -1111,7 +981,7 @@ async fn oe07_non_blocking_checks_dispatch_cascade_and_coordinator_only_visibili
             None,
             None,
             route_task(
-                task_new_call("Open target", "Still working", None, None, None, None, None, false),
+                task_new_call("Open target", "Still working", None, None, None, None, false),
                 MemberRole::Worker,
             ),
         )
@@ -1125,7 +995,7 @@ async fn oe07_non_blocking_checks_dispatch_cascade_and_coordinator_only_visibili
             Some("chk"),
             None,
             None,
-            task_new_call("Cancelled target", "Will cancel", None, None, None, None, None, false),
+            task_new_call("Cancelled target", "Will cancel", None, None, None, None, false),
         )
         .unwrap(),
     );
@@ -1152,7 +1022,6 @@ async fn oe07_non_blocking_checks_dispatch_cascade_and_coordinator_only_visibili
                 None,
                 None,
                 None,
-                None,
                 Some(vec![foreign_task.id.clone()]),
                 false,
             ),
@@ -1167,7 +1036,6 @@ async fn oe07_non_blocking_checks_dispatch_cascade_and_coordinator_only_visibili
             task_new_call(
                 "Bad missing check",
                 "Should fail",
-                None,
                 None,
                 None,
                 None,
@@ -1194,7 +1062,6 @@ async fn oe07_non_blocking_checks_dispatch_cascade_and_coordinator_only_visibili
                     None,
                     None,
                     None,
-                    None,
                     Some(vec![t_open.id.clone(), t_cancelled.id.clone()]),
                     false,
                 ),
@@ -1211,11 +1078,11 @@ async fn oe07_non_blocking_checks_dispatch_cascade_and_coordinator_only_visibili
     let reply_json = &receipt.reply_json;
     assert!(!reply_json.contains("\"checks\""), "operation_receipt must NOT retain checks: {reply_json}");
 
-    // 3. Explicit Show / TaskShow visibility: Person, Chief, Lead see `checks` (IDs only); Counsel & Worker do NOT.
+    // 3. Explicit Show / TaskShow visibility: Person, Chief see `checks` (IDs only); Counsel & Worker do NOT.
     let w2_tid = parse_label('T', &t_check_reply.id).unwrap();
     let w2_grant = issue_grant(&rt, &w2, Some(w2_tid), "w2-t");
 
-    for (who, grant) in [("person", None), ("chief", Some(chief_grant.as_str())), ("lead", Some(lead_grant.as_str()))] {
+    for (who, grant) in [("person", None), ("chief", Some(chief_grant.as_str()))] {
         let shown = expect_task(
             rt.handle(grant, Some("chk"), None, None, BoardCall::TaskShow { task_id: Some(t_check_reply.id.clone()) })
                 .unwrap(),
@@ -1265,7 +1132,7 @@ async fn oe07_non_blocking_checks_dispatch_cascade_and_coordinator_only_visibili
             Some("chk"),
             None,
             None,
-            route_task(task_new_call("Dep", "Blocking dep", None, None, None, None, None, false), MemberRole::Lead),
+            route_task(task_new_call("Dep", "Blocking dep", None, None, None, None, false), MemberRole::Designer),
         )
         .unwrap(),
     );
@@ -1282,7 +1149,6 @@ async fn oe07_non_blocking_checks_dispatch_cascade_and_coordinator_only_visibili
                     None,
                     Some(vec![t_dep.id.clone()]),
                     None,
-                    None,
                     Some(vec![t_open.id.clone()]),
                     false,
                 ),
@@ -1292,10 +1158,11 @@ async fn oe07_non_blocking_checks_dispatch_cascade_and_coordinator_only_visibili
         .unwrap(),
     );
     assert_eq!(t_combo.state, TaskState::Lined, "must wait on --needs");
-    // Finish & check t_dep while t_open is STILL Working -> t_combo dispatches immediately!
+    // Accept the dependency while the check target is still open.
+    let dep_grant = issue_grant(&rt, &designer, parse_label('T', &t_dep.id), "dep");
     let _ = rt
         .handle(
-            Some(&lead_grant),
+            Some(&dep_grant),
             Some("chk"),
             None,
             None,
@@ -1313,7 +1180,7 @@ async fn oe07_non_blocking_checks_dispatch_cascade_and_coordinator_only_visibili
             Some("chk"),
             None,
             None,
-            BoardCall::TaskCheck { task_id: t_dep.id.clone(), what: "ok".to_owned(), outcome: None, memory: None },
+            BoardCall::TaskAccept { task_id: t_dep.id.clone(), outcome: None },
         )
         .unwrap();
     let combo_after = expect_task(
@@ -1336,7 +1203,7 @@ async fn oe07_non_blocking_checks_dispatch_cascade_and_coordinator_only_visibili
             Some("chk"),
             None,
             None,
-            task_new_call("Backlog", "Editable", None, None, None, None, Some(vec![t_cancelled.id.clone()]), false),
+            task_new_call("Backlog", "Editable", None, None, None, Some(vec![t_cancelled.id.clone()]), false),
         )
         .unwrap(),
     );
@@ -1400,16 +1267,14 @@ async fn oe07_non_blocking_checks_dispatch_cascade_and_coordinator_only_visibili
             Some("chk"),
             None,
             None,
-            route_task(
-                task_new_call("Done target", "Finish me", None, None, None, None, None, false),
-                MemberRole::Lead,
-            ),
+            route_task(task_new_call("Done target", "Finish me", None, None, None, None, false), MemberRole::Designer),
         )
         .unwrap(),
     );
+    let done_grant = issue_grant(&rt, &designer, parse_label('T', &t_done_target.id), "done");
     let _ = rt
         .handle(
-            Some(&lead_grant),
+            Some(&done_grant),
             Some("chk"),
             None,
             None,
@@ -1427,12 +1292,7 @@ async fn oe07_non_blocking_checks_dispatch_cascade_and_coordinator_only_visibili
             Some("chk"),
             None,
             None,
-            BoardCall::TaskCheck {
-                task_id: t_done_target.id.clone(),
-                what: "done".to_owned(),
-                outcome: None,
-                memory: None,
-            },
+            BoardCall::TaskAccept { task_id: t_done_target.id.clone(), outcome: None },
         )
         .unwrap();
     let _ = rt
@@ -1488,7 +1348,6 @@ async fn oe07_host_enforced_blind_isolation_persistence_fresh_session_and_rechec
 
     let p = project_with_chief(&rt, tmp.path(), "blindproj");
     let chief = rt.board.ledger().member_by_name(p.id, "chief").unwrap().unwrap();
-    let _lead = member_on(&rt, &p, "lead1", MemberRole::Lead, "mock", None);
     let w1 = member_on(&rt, &p, "w1", MemberRole::Worker, "mock", None);
     let rev1 = member_on(&rt, &p, "rev1", MemberRole::Worker, "claude", None);
     let rev2 = member_on(&rt, &p, "rev2", MemberRole::Worker, "mock", None);
@@ -1526,7 +1385,7 @@ async fn oe07_host_enforced_blind_isolation_persistence_fresh_session_and_rechec
             None,
             None,
             route_task(
-                task_new_call("Normal impl", "Build feature X", None, None, None, None, None, false),
+                task_new_call("Normal impl", "Build feature X", None, None, None, None, false),
                 MemberRole::Worker,
             ),
         )
@@ -1594,18 +1453,18 @@ async fn oe07_host_enforced_blind_isolation_persistence_fresh_session_and_rechec
     };
     let any_msg_id = messages[0].id.clone();
 
-    // 1. Creation guards: reject `--blind` + `--after`, standing/Lead/Counsel targets, and `--resume` harness args.
+    // 1. Creation guards: reject `--blind` + `--after`, standing targets, and `--resume` harness args.
     assert!(matches!(
         rt.handle(
             Some(&chief_grant),
             Some("blindproj"),
             None,
             None,
-            task_new_call("Bad blind after", "Cannot continue", None, None, Some(t1.id.clone()), None, None, true),
+            task_new_call("Bad blind after", "Cannot continue", None, None, Some(t1.id.clone()), None, true),
         ),
         Err(BoardError::Refused(_))
     ));
-    for bad_assignee in ["chief", "lead1", "counsel1", "resume-w"] {
+    for bad_assignee in ["chief", "counsel1", "resume-w"] {
         assert!(
             matches!(
                 rt.handle(
@@ -1613,16 +1472,7 @@ async fn oe07_host_enforced_blind_isolation_persistence_fresh_session_and_rechec
                     Some("blindproj"),
                     None,
                     None,
-                    task_new_call(
-                        "Bad blind target",
-                        "Should refuse",
-                        Some(bad_assignee),
-                        None,
-                        None,
-                        None,
-                        None,
-                        true,
-                    ),
+                    task_new_call("Bad blind target", "Should refuse", Some(bad_assignee), None, None, None, true,),
                 ),
                 Err(BoardError::Refused(_))
             ),
@@ -1643,7 +1493,6 @@ async fn oe07_host_enforced_blind_isolation_persistence_fresh_session_and_rechec
                 None,
                 None,
                 Some(t1.id.clone()),
-                None,
                 Some(vec![t1.id.clone()]),
                 false,
             ),
@@ -1663,7 +1512,6 @@ async fn oe07_host_enforced_blind_isolation_persistence_fresh_session_and_rechec
                 "Independent audit",
                 "Audit module M strictly from code.",
                 Some("rev1"),
-                None,
                 None,
                 None,
                 Some(vec![t1.id.clone()]),
@@ -1704,7 +1552,7 @@ async fn oe07_host_enforced_blind_isolation_persistence_fresh_session_and_rechec
             Some("blindproj"),
             None,
             None,
-            task_new_call("Unassigned blind", "Neutral brief", None, None, None, None, None, true),
+            task_new_call("Unassigned blind", "Neutral brief", None, None, None, None, true),
         )
         .unwrap(),
     );
@@ -2003,7 +1851,7 @@ async fn oe07_host_enforced_blind_isolation_persistence_fresh_session_and_rechec
             Some("blindproj"),
             None,
             None,
-            task_new_call("Legacy task", "Pre-upgrade", Some("w1"), None, None, None, None, false),
+            task_new_call("Legacy task", "Pre-upgrade", Some("w1"), None, None, None, false),
         )
         .unwrap(),
     );
@@ -2037,7 +1885,7 @@ async fn t1500_b1_memory_calls_and_blind_sessions_never_adopt_forged_sessions_or
             Some("b1sess"),
             None,
             None,
-            route_task(task_new_call("Normal", "Work", None, None, None, None, None, false), MemberRole::Worker),
+            route_task(task_new_call("Normal", "Work", None, None, None, None, false), MemberRole::Worker),
         )
         .unwrap(),
     );
@@ -2156,7 +2004,7 @@ async fn t1500_b1_memory_calls_and_blind_sessions_never_adopt_forged_sessions_or
             Some("b1sess"),
             None,
             None,
-            task_new_call("Blind", "Neutral criteria", Some("rev1"), None, None, None, None, true),
+            task_new_call("Blind", "Neutral criteria", Some("rev1"), None, None, None, true),
         )
         .unwrap(),
     );
@@ -2315,39 +2163,19 @@ async fn t1500_b2_blind_task_finish_reply_receipt_and_replay_return_strict_neutr
     let rt = make_runtime(tmp.path(), Arc::clone(&clock));
     let p = project_with_chief(&rt, tmp.path(), "b2fin");
     let chief = rt.board.ledger().member_by_name(p.id, "chief").unwrap().unwrap();
-    let lead = member_on(&rt, &p, "lead1", MemberRole::Lead, "mock", None);
     let w1 = member_on(&rt, &p, "w1", MemberRole::Worker, "mock", None);
     let rev1 = member_on(&rt, &p, "rev1", MemberRole::Reviewer, "mock", None);
     let rev2 = member_on(&rt, &p, "rev2", MemberRole::Reviewer, "mock", None);
 
     let chief_grant = issue_grant(&rt, &chief, None, "chief");
-    let lead_grant = issue_grant(&rt, &lead, None, "lead");
-
-    // Feature + finished prerequisite task so blind task has `parent_feature_id`, `needs`, `checks`,
-    // and prior movement.
-    let feat = expect_task(
+    // Blind task with a finished prerequisite, checks, and prior movement.
+    let dep = expect_task(
         rt.handle(
             Some(&chief_grant),
             Some("b2fin"),
             None,
             None,
-            route_task(
-                task_new_call("Parent Feature", "Feature brief", None, None, None, None, None, false),
-                MemberRole::Lead,
-            ),
-        )
-        .unwrap(),
-    );
-    let dep = expect_task(
-        rt.handle(
-            Some(&lead_grant),
-            Some("b2fin"),
-            None,
-            None,
-            route_task(
-                task_new_call("Prereq Dep", "Build it", None, None, None, Some(feat.id.clone()), None, false),
-                MemberRole::Worker,
-            ),
+            route_task(task_new_call("Prereq Dep", "Build it", None, None, None, None, false), MemberRole::Worker),
         )
         .unwrap(),
     );
@@ -2369,7 +2197,7 @@ async fn t1500_b2_blind_task_finish_reply_receipt_and_replay_return_strict_neutr
         .unwrap();
     let _ = rt
         .handle(
-            Some(&lead_grant),
+            Some(&chief_grant),
             Some("b2fin"),
             None,
             None,
@@ -2379,7 +2207,7 @@ async fn t1500_b2_blind_task_finish_reply_receipt_and_replay_return_strict_neutr
 
     let blind = expect_task(
         rt.handle(
-            Some(&lead_grant),
+            Some(&chief_grant),
             Some("b2fin"),
             None,
             None,
@@ -2390,7 +2218,6 @@ async fn t1500_b2_blind_task_finish_reply_receipt_and_replay_return_strict_neutr
                     None,
                     Some(vec![dep.id.clone()]),
                     None,
-                    Some(feat.id.clone()),
                     Some(vec![dep.id.clone()]),
                     true,
                 ),
@@ -2419,7 +2246,6 @@ async fn t1500_b2_blind_task_finish_reply_receipt_and_replay_return_strict_neutr
     assert_eq!(finished.id, blind.id);
     assert_eq!(finished.state, TaskState::Done);
     assert!(finished.needs.is_none(), "needs leaked in blind TaskFinish: {finished:?}");
-    assert!(finished.parent_feature_id.is_none(), "parent_feature_id leaked: {finished:?}");
     assert!(finished.checks.is_empty(), "checks leaked: {finished:?}");
     assert!(finished.refusal.is_none(), "refusal leaked: {finished:?}");
     assert!(finished.outcome.is_none(), "outcome leaked: {finished:?}");
@@ -2437,7 +2263,6 @@ async fn t1500_b2_blind_task_finish_reply_receipt_and_replay_return_strict_neutr
         "\"refusal\"",
         "\"outcome\"",
         "SECRET_BLIND_FINISH_RESULT",
-        &feat.id,
         &dep.id,
     ] {
         assert!(!raw_json.contains(forbidden), "stored blind TaskFinish receipt leaked {forbidden}: {raw_json}");
@@ -2490,7 +2315,6 @@ async fn t1500_b7_resume_arg_validation_on_routed_resting_peer_deferred_dispatch
                 role: Some(MemberRole::Worker),
                 needs: None,
                 after: None,
-                for_feature: None,
                 checks: None,
                 blind: true,
             },
@@ -2533,7 +2357,7 @@ async fn t1500_b7_resume_arg_validation_on_routed_resting_peer_deferred_dispatch
             Some("b7run"),
             None,
             None,
-            task_new_call("Direct resting blind", "Neutral", Some("w1"), None, None, None, None, true),
+            task_new_call("Direct resting blind", "Neutral", Some("w1"), None, None, None, true),
         )
         .unwrap(),
     );
@@ -2555,7 +2379,6 @@ async fn t1500_b7_resume_arg_validation_on_routed_resting_peer_deferred_dispatch
                 role: Some(MemberRole::Worker),
                 needs: None,
                 after: None,
-                for_feature: None,
                 checks: None,
                 blind: true,
             },
@@ -2598,7 +2421,7 @@ async fn t1500_b7_resume_arg_validation_on_routed_resting_peer_deferred_dispatch
             Some("b7run"),
             None,
             None,
-            task_new_call("Busy", "Keep w2 occupied", Some("w2"), None, None, None, None, false),
+            task_new_call("Busy", "Keep w2 occupied", Some("w2"), None, None, None, false),
         )
         .unwrap(),
     );
@@ -2616,7 +2439,6 @@ async fn t1500_b7_resume_arg_validation_on_routed_resting_peer_deferred_dispatch
                 role: Some(MemberRole::Worker),
                 needs: None,
                 after: None,
-                for_feature: None,
                 checks: None,
                 blind: true,
             },
@@ -2683,7 +2505,7 @@ async fn t1500_b7_resume_arg_validation_on_routed_resting_peer_deferred_dispatch
             Some("b7run"),
             None,
             None,
-            task_new_call("Exhausted blind", "Neutral", Some("w1"), None, None, None, None, true),
+            task_new_call("Exhausted blind", "Neutral", Some("w1"), None, None, None, true),
         )
         .unwrap(),
     );
@@ -2759,7 +2581,7 @@ async fn t1506_b7_blind_provider_refusal_claude_resume_peer_holds_without_moving
             Some("b7refusal"),
             None,
             None,
-            task_new_call("Blind refusal check", "Neutral blind brief.", Some("w1"), None, None, None, None, true),
+            task_new_call("Blind refusal check", "Neutral blind brief.", Some("w1"), None, None, None, true),
         )
         .unwrap(),
     );
@@ -2838,7 +2660,6 @@ async fn t1507_b5_host_w2b_string_handle_and_id_errors_never_echo_canaries() {
                 role: None,
                 needs: None,
                 after: None,
-                for_feature: None,
                 checks: None,
                 blind: false,
             },
@@ -2904,21 +2725,6 @@ async fn t1507_b5_host_w2b_string_handle_and_id_errors_never_echo_canaries() {
                 supersedes: Some(canary.to_owned()),
             }),
         },
-        BoardCall::TaskCheck {
-            task_id: existing.id.clone(),
-            what: "checked".to_owned(),
-            outcome: None,
-            memory: Some(MemoryContribution {
-                kind: MemoryKind::Finding,
-                topic: MemoryTopic::Risk,
-                summary: Some("safe note".to_owned()),
-                basis: None,
-                limitation: None,
-                attempt: None,
-                verdict: None,
-                supersedes: Some(canary.to_owned()),
-            }),
-        },
         BoardCall::TaskNew {
             title: "Check".to_owned(),
             brief: "Brief".to_owned(),
@@ -2927,7 +2733,6 @@ async fn t1507_b5_host_w2b_string_handle_and_id_errors_never_echo_canaries() {
             role: None,
             needs: None,
             after: None,
-            for_feature: None,
             checks: Some(vec![canary.to_owned()]),
             blind: false,
         },
@@ -2944,8 +2749,7 @@ async fn t1507_b5_host_w2b_string_handle_and_id_errors_never_echo_canaries() {
 }
 
 /// `[OE-11]` execution-safe deduplication invariants over real `BoardRuntime`:
-/// 1. Exact `op_id` retry of `MemorySave`, `MemoryWithdraw`, `TaskFinish(memory)`, and
-///    `TaskCheck(memory)` replays the exact same `M-n`/ack with zero duplicate rows.
+/// 1. Exact retries of MemorySave, MemoryWithdraw, TaskFinish(memory) replay without duplicate rows.
 /// 2. Rework re-run on the same `T-n` with identical author, task, summary, and verdict creates a
 ///    DISTINCT `M-n`.
 /// 3. Independent verification with identical summary and verdict creates a DISTINCT `M-n`.
@@ -2958,13 +2762,11 @@ async fn oe11_five_execution_safe_deduplication_invariants_over_board_runtime() 
     let rt = make_runtime(tmp.path(), Arc::clone(&clock));
     let p = project_with_chief(&rt, tmp.path(), "dedup");
     let chief = rt.board.ledger().member_by_name(p.id, "chief").unwrap().unwrap();
-    let lead = member_on(&rt, &p, "lead1", MemberRole::Lead, "mock", None);
     let w1 = member_on(&rt, &p, "w1", MemberRole::Worker, "mock", None);
     let rev1 = member_on(&rt, &p, "rev1", MemberRole::Reviewer, "mock", None);
     let chief_grant = issue_grant(&rt, &chief, None, "dedup-chief");
-    let lead_grant = issue_grant(&rt, &lead, None, "dedup-lead");
 
-    // Invariant 1: Exact `op_id` retry of MemorySave, MemoryWithdraw, TaskFinish(memory), TaskCheck(memory).
+    // Invariant 1: Exact `op_id` retry of MemorySave, MemoryWithdraw, TaskFinish(memory).
     let save_call =
         memory_save_call(MemoryKind::Decision, MemoryTopic::Choice, Some("Use deterministic op_id replay"), None, None);
     let s1 =
@@ -2982,26 +2784,13 @@ async fn oe11_five_execution_safe_deduplication_invariants_over_board_runtime() 
     assert_eq!(w_ack1, w_ack2, "MemoryWithdraw op_id retry must return identical ack instead of already-withdrawn");
 
     // Invariant 2: Rework re-run on same T-n with IDENTICAL author, task, summary, and verdict -> DISTINCT M-n!
-    let feat = expect_task(
+    let t1 = expect_task(
         rt.handle(
             Some(&chief_grant),
             Some("dedup"),
             None,
             None,
-            route_task(task_new_call("Feature", "Build", None, None, None, None, None, false), MemberRole::Lead),
-        )
-        .unwrap(),
-    );
-    let t1 = expect_task(
-        rt.handle(
-            Some(&lead_grant),
-            Some("dedup"),
-            None,
-            None,
-            route_task(
-                task_new_call("Run check", "Verify cache", None, None, None, None, None, false),
-                MemberRole::Worker,
-            ),
+            route_task(task_new_call("Run check", "Verify cache", None, None, None, None, false), MemberRole::Worker),
         )
         .unwrap(),
     );
@@ -3032,7 +2821,7 @@ async fn oe11_five_execution_safe_deduplication_invariants_over_board_runtime() 
     // Send T-1 back for rework and finish AGAIN with identical author, task, summary, and verdict!
     let _ = rt
         .handle(
-            Some(&lead_grant),
+            Some(&chief_grant),
             Some("dedup"),
             None,
             None,
@@ -3063,35 +2852,9 @@ async fn oe11_five_execution_safe_deduplication_invariants_over_board_runtime() 
     assert_eq!(rows_after_rework[0].summary, rows_after_rework[1].summary);
     assert_eq!(rows_after_rework[0].verdict, rows_after_rework[1].verdict);
 
-    // Finish feature + TaskCheck(memory) op_id retry.
     let _ = rt
-        .handle(Some(&lead_grant), Some("dedup"), None, None, BoardCall::TaskAccept { task_id: t1.id, outcome: None })
+        .handle(Some(&chief_grant), Some("dedup"), None, None, BoardCall::TaskAccept { task_id: t1.id, outcome: None })
         .unwrap();
-    let _ = rt
-        .handle(
-            Some(&lead_grant),
-            Some("dedup"),
-            None,
-            None,
-            BoardCall::TaskFinish {
-                task_id: Some(feat.id.clone()),
-                result: "Feature done".to_owned(),
-                outcome: Some(TaskOutcome::Success),
-                memory: None,
-            },
-        )
-        .unwrap();
-    let count_before_chk = rt.board.ledger().memory_list_project(p.id).unwrap().len();
-    let chk_call = BoardCall::TaskCheck {
-        task_id: feat.id.clone(),
-        what: "Verified feature".to_owned(),
-        outcome: Some(TaskOutcome::Success),
-        memory: Some(identical_contrib.clone()),
-    };
-    let chk1 = rt.handle(Some(&chief_grant), Some("dedup"), None, Some("op-chk-1"), chk_call.clone()).unwrap();
-    let chk2 = rt.handle(Some(&chief_grant), Some("dedup"), None, Some("op-chk-1"), chk_call).unwrap();
-    assert_eq!(chk1, chk2, "TaskCheck(memory) op_id retry must replay cleanly");
-    assert_eq!(rt.board.ledger().memory_list_project(p.id).unwrap().len(), count_before_chk + 1);
 
     // Invariant 3: Independent verification (distinct reviewer on its own task, identical summary & verdict) -> DISTINCT M-n!
     let t_rev = expect_task(
@@ -3101,7 +2864,7 @@ async fn oe11_five_execution_safe_deduplication_invariants_over_board_runtime() 
             None,
             None,
             route_task(
-                task_new_call("Independent verify", "Verify cache independently", None, None, None, None, None, false),
+                task_new_call("Independent verify", "Verify cache independently", None, None, None, None, false),
                 MemberRole::Reviewer,
             ),
         )
@@ -3195,23 +2958,6 @@ async fn oe11_five_execution_safe_deduplication_invariants_over_board_runtime() 
     assert_ne!(v_pass.handle, v_fail.handle);
     assert_ne!(v_pass.handle, v_env.handle);
     assert_ne!(v_fail.handle, v_env.handle);
-    // Also TaskCheck with changed outcome (`Partial` vs earlier `Success`) -> DISTINCT M-n!
-    let count_before_chk_outcome = rt.board.ledger().memory_list_project(p.id).unwrap().len();
-    let _ = rt
-        .handle(
-            Some(&chief_grant),
-            Some("dedup"),
-            None,
-            Some("op-chk-partial"),
-            BoardCall::TaskCheck {
-                task_id: feat.id,
-                what: "Re-checked with partial outcome".to_owned(),
-                outcome: Some(TaskOutcome::Partial),
-                memory: Some(identical_contrib),
-            },
-        )
-        .unwrap();
-    assert_eq!(rt.board.ledger().memory_list_project(p.id).unwrap().len(), count_before_chk_outcome + 1);
 
     // Invariant 5: Missing / uncertain `op_id` (`None`) creates DISTINCT M-n records!
     let no_op_1 = saved_ack(
@@ -3271,7 +3017,7 @@ async fn oe11_host_blind_pre_receipt_denial_and_withdraw_incarnation_receipt_iso
             None,
             None,
             route_task(
-                task_new_call("Blind audit", "Inspect neutrally", None, None, None, None, None, true),
+                task_new_call("Blind audit", "Inspect neutrally", None, None, None, None, true),
                 MemberRole::Reviewer,
             ),
         )

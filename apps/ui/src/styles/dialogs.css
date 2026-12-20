@@ -164,8 +164,6 @@ dialog.dialog-wide .project-section { padding: 14px 18px 16px; gap: 12px; }
   border-color: var(--line);
   background: rgba(255, 255, 255, .06);
 }
-.staff-add-lead-fire > .dialog-help { order: 0; }
-.staff-add-lead-fire > label { flex: 0 1 260px; }
 .staff-add label { display: grid; grid-template-columns: minmax(0, 1fr); gap: 5px; font-size: 12px; color: var(--muted); flex: 0 1 156px; min-width: 122px; max-width: 100%; }
 .staff-add label.model-filter { flex-basis: 210px; }
 .staff-add label.model-field { flex: 1 1 250px; min-width: 210px; max-width: min(440px, 100%); }
@@ -193,7 +191,7 @@ dialog.dialog-wide .project-section { padding: 14px 18px 16px; gap: 12px; }
 .staff-add .member-args { flex-basis: 100%; }
 .staff-add textarea { font: 12px/1.5 var(--mono); }
 .staff-tools { display: flex; gap: 8px; }
-/* Top Leadership section (the Chief + up to 3 color-striped Leads + optional Counsel). */
+/* Top Leadership section (the Chief + optional Counsel). */
 .leadership-grid {
   display: grid;
   grid-template-columns: repeat(auto-fit, minmax(min(100%, 236px), 1fr));
@@ -273,64 +271,14 @@ dialog.dialog-wide .project-section { padding: 14px 18px 16px; gap: 12px; }
 .leader-empty:hover { border-color: rgba(167, 139, 250, .55); background: rgba(124, 58, 237, .04); }
 .leader-empty-label { font: 600 11px var(--mono); color: var(--muted); letter-spacing: .06em; text-transform: uppercase; }
 .leader-fields { display: grid; grid-template-columns: minmax(0, 1fr); gap: 10px; min-width: 0; margin-top: 4px; }
-/* The team's slots, in three parts divided by a line: the roles without tiers each in a
-   section of their own (Leads above, image designer below), and between them the table with
-   a row for each tiered role and a column for each tier. A held slot is a raised card. */
+/* The team's slots: a single table with a row for each taking role and a column for each tier.
+   A held slot is a raised card. */
 .slot-grid {
   display: grid;
   grid-template-columns: minmax(0, 1fr);
   gap: 14px;
   min-width: 0;
 }
-.slot-grid > * + * { padding-top: 14px; border-top: 1px solid var(--line-soft); }
-/* A role without tiers: its heading with count and limit, then its cards, which wrap to the
-   section's own width and so line up with no tier column, at any width. */
-.slot-band {
-  display: grid;
-  grid-template-columns: minmax(0, 1fr);
-  gap: 8px;
-  min-width: 0;
-}
-.slot-band-head {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: baseline;
-  gap: 3px 12px;
-  min-width: 0;
-  padding: 0 4px;
-}
-.slot-band-title {
-  margin: 0;
-  font: 700 10px/1.35 var(--mono);
-  letter-spacing: .06em;
-  text-transform: uppercase;
-  color: var(--muted);
-}
-.slot-band-count {
-  margin-left: 5px;
-  color: var(--text);
-  font-variant-numeric: tabular-nums;
-  letter-spacing: .04em;
-}
-.slot-band-cards {
-  display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(min(100%, 236px), 1fr));
-  gap: 8px;
-  min-width: 0;
-}
-.slot-band-cards > .slot-card {
-  display: flex;
-  flex-direction: column;
-  margin-bottom: 0;
-}
-.slot-band-cards > .slot-card > :is(.slot-tools, .slot-fire-confirm) { margin-top: auto; }
-.slot-band-cards > .slot-card > .slot-tools { padding-top: 4px; }
-/* The role's next free place: an empty well the size of a card beside the cards, a slim one
-   where it wraps to a line of its own. */
-.slot-band-free { min-height: 52px; }
-.slot-band > .slot-open-row { min-width: 0; }
-.slot-band .slot-open-panel { margin-top: 2px; }
-.slot-band .slot-open-panel::before { display: none; }
 .slots-scroll {
   overflow-x: auto;
   overscroll-behavior-x: contain;
@@ -359,14 +307,6 @@ dialog.dialog-wide .project-section { padding: 14px 18px 16px; gap: 12px; }
 .slots td { padding: 7px 6px; border-top: 1px solid var(--line-soft); vertical-align: top; }
 .slots tbody tr:not(.slot-open-row):hover > td,
 .slots tbody tr:not(.slot-open-row):hover > th { background: rgba(255, 255, 255, .012); }
-.slot-role-hint {
-  font: 400 9.5px/1.35 var(--mono);
-  letter-spacing: .02em;
-  text-transform: none;
-  color: var(--muted);
-}
-.slot-card[data-role="lead"] { border-color: color-mix(in srgb, #34d399 35%, var(--line)); }
-.slot-card[data-role="lead"] .member-name { color: #34d399; }
 .slots .slot-open-row td { border-top: 0; padding: 2px 6px 14px; }
 .slot-open-panel {
   position: relative;

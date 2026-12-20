@@ -54,9 +54,9 @@ fn a_coordinators_model_changed_in_its_harness_starts_its_terminal_again_on_its_
 }
 
 #[test]
-fn a_lead_switched_after_its_turn_is_handed_what_is_open_on_a_new_conversation_and_is_switched_back() {
+fn counsel_switched_after_its_turn_is_handed_what_is_open_on_a_new_conversation_and_is_switched_back() {
     let scene = Scene::new(Door::TypedLine);
-    let steps = a_lead_with_steps(
+    let steps = counsel_with_steps(
         &scene,
         &[
             &format!("cf4 inbox > /dev/null && touch {} && sleep 2", scene.o("busy")),
@@ -67,14 +67,14 @@ fn a_lead_switched_after_its_turn_is_handed_what_is_open_on_a_new_conversation_a
         ],
     );
     let read = |what: &str| std::fs::read_to_string(format!("{steps}.{what}")).unwrap_or_default();
-    scene.cf4_as_chief(&["say", "lead1", "Think about it."]);
-    wait(20, "lead1 to be in its turn", || scene.out.join("busy").exists());
-    let said = scene.cf4(&["team", "switch", "lead1", "--harness", "other", "--model", "m-2", "--effort", "high"]);
+    scene.cf4(&["say", "counsel1", "Think about it."]);
+    wait(20, "counsel1 to be in its turn", || scene.out.join("busy").exists());
+    let said = scene.cf4(&["team", "switch", "counsel1", "--harness", "other", "--model", "m-2", "--effort", "high"]);
     assert!(said.contains("once its turn ends"), "{said}");
-    let lead1 = member_shown(&scene, "lead1");
-    assert_eq!((lead1.harness.as_str(), lead1.switching_to.as_deref()), ("scripted", Some("other (m-2 · high)")));
+    let counsel1 = member_shown(&scene, "counsel1");
+    assert_eq!((counsel1.harness.as_str(), counsel1.switching_to.as_deref()), ("scripted", Some("other (m-2 · high)")));
     // Its turn goes on to its end; then it is on the other harness, a new conversation.
-    wait(30, "lead1 to be switched", || !scene.out("handover-1.txt").is_empty());
+    wait(30, "counsel1 to be switched", || !scene.out("handover-1.txt").is_empty());
     assert_eq!(read("harnesses").lines().collect::<Vec<_>>(), ["scripted", "other"]);
     assert_eq!(read("models").lines().collect::<Vec<_>>(), ["m-1 low", "m-2 high"]);
     let conversations: Vec<String> = read("conversations").lines().map(str::to_owned).collect();
@@ -87,10 +87,10 @@ fn a_lead_switched_after_its_turn_is_handed_what_is_open_on_a_new_conversation_a
     assert_eq!(read("turn").trim(), "2", "its turn was not cut off");
     let handover = scene.out("handover-1.txt");
     for words in [
-        "You are lead @lead1 now. The user switched lead @lead1 from scripted (m-1 · low) to you, other (m-2 · high).",
+        "You are Counsel @counsel1 now. The user switched Counsel @counsel1 from scripted (m-1 · low) to you, other (m-2 · high).",
         "This handover is reference context only",
         "your board history",
-        "The Chief's last message to the earlier lead on the board, not answered on the board: \"Think about it.\"",
+        "The user's last message to the earlier Counsel on the board, not answered on the board: \"Think about it.\"",
         "Review the current board state and recent context above.",
         "continue from where the previous session left off.",
     ] {
@@ -98,29 +98,36 @@ fn a_lead_switched_after_its_turn_is_handed_what_is_open_on_a_new_conversation_a
     }
     assert!(!handover.contains("Then tell the Chief"), "{handover}");
     assert!(!handover.contains("cut off"), "{handover}");
-    let lead1 = member_shown(&scene, "lead1");
+    let counsel1 = member_shown(&scene, "counsel1");
     assert_eq!(
-        (lead1.harness.as_str(), lead1.model.as_deref(), lead1.effort.as_deref(), lead1.switching_to.as_deref()),
+        (
+            counsel1.harness.as_str(),
+            counsel1.model.as_deref(),
+            counsel1.effort.as_deref(),
+            counsel1.switching_to.as_deref()
+        ),
         ("other", Some("m-2"), Some("high"), None)
     );
     // Back, at once: the same, the other way.
-    scene.cf4(&["team", "switch", "lead1", "--harness", "scripted", "--model", "m-1", "--effort", "low", "--now"]);
-    wait(30, "lead1 to be switched back", || !scene.out("handover-2.txt").is_empty());
+    scene.cf4(&["team", "switch", "counsel1", "--harness", "scripted", "--model", "m-1", "--effort", "low", "--now"]);
+    wait(30, "counsel1 to be switched back", || !scene.out("handover-2.txt").is_empty());
     assert_eq!(read("harnesses").lines().collect::<Vec<_>>(), ["scripted", "other", "scripted"]);
     assert!(scene.out("handover-2.txt").contains("from other (m-2 · high) to you, scripted (m-1 · low)"));
     // Switched to what it runs on now: a new session on the same runs, handed what is open.
-    scene.cf4(&["team", "switch", "lead1", "--harness", "scripted", "--model", "m-1", "--effort", "low"]);
-    wait(30, "lead1 to begin a new session", || !scene.out("handover-3.txt").is_empty());
+    scene.cf4(&["team", "switch", "counsel1", "--harness", "scripted", "--model", "m-1", "--effort", "low"]);
+    wait(30, "counsel1 to begin a new session", || !scene.out("handover-3.txt").is_empty());
     assert!(
-        scene.out("handover-3.txt").contains("The user started a new session for lead @lead1 on scripted (m-1 · low)."),
+        scene
+            .out("handover-3.txt")
+            .contains("The user started a new session for Counsel @counsel1 on scripted (m-1 · low)."),
         "{}",
         scene.out("handover-3.txt")
     );
     assert_eq!(read("harnesses").lines().collect::<Vec<_>>(), ["scripted", "other", "scripted", "scripted"]);
     // And --fresh: a new session handed nothing. Its terminal is started again at once, idle,
     // and has no turn until it is told something.
-    scene.cf4(&["team", "switch", "lead1", "--harness", "scripted", "--model", "m-1", "--effort", "low", "--fresh"]);
-    wait(30, "lead1 to be started again", || read("starts").lines().count() == 5);
+    scene.cf4(&["team", "switch", "counsel1", "--harness", "scripted", "--model", "m-1", "--effort", "low", "--fresh"]);
+    wait(30, "counsel1 to be started again", || read("starts").lines().count() == 5);
     let conversations: Vec<String> = read("conversations").lines().map(str::to_owned).collect();
     let distinct: std::collections::HashSet<&String> = conversations.iter().collect();
     assert!(
@@ -130,18 +137,22 @@ fn a_lead_switched_after_its_turn_is_handed_what_is_open_on_a_new_conversation_a
     std::thread::sleep(Duration::from_millis(1500));
     assert_eq!(read("turn").trim(), "4", "no turn: nothing was brought to it");
     assert!(scene.out("after-fresh.txt").is_empty());
-    let lead1 = member_shown(&scene, "lead1");
-    assert!(lead1.running && lead1.unread == 0 && lead1.switching_to.is_none(), "{lead1:?}");
+    let counsel1 = member_shown(&scene, "counsel1");
+    assert!(counsel1.running && counsel1.unread == 0 && counsel1.switching_to.is_none(), "{counsel1:?}");
     // Told something, it reads it, on its new session.
-    scene.cf4_as_chief(&["say", "lead1", "Start over."]);
-    wait(30, "lead1 to read the Chief's message", || scene.out("after-fresh.txt").contains("Start over."));
-    assert!(!scene.out("after-fresh.txt").contains("You are lead @lead1 now"), "{}", scene.out("after-fresh.txt"));
+    scene.cf4(&["say", "counsel1", "Start over."]);
+    wait(30, "counsel1 to read the user's message", || scene.out("after-fresh.txt").contains("Start over."));
+    assert!(
+        !scene.out("after-fresh.txt").contains("You are Counsel @counsel1 now"),
+        "{}",
+        scene.out("after-fresh.txt")
+    );
 }
 
 #[test]
 fn a_switch_now_cuts_the_turn_off_and_the_message_read_in_it_is_brought_again_after_the_handover() {
     let scene = Scene::new(Door::TypedLine);
-    let steps = a_lead_with_steps(
+    let steps = counsel_with_steps(
         &scene,
         &[
             &format!("cf4 inbox > /dev/null && touch {} && sleep 60", scene.o("busy")),
@@ -149,17 +160,17 @@ fn a_switch_now_cuts_the_turn_off_and_the_message_read_in_it_is_brought_again_af
             &format!("cf4 inbox > {}", scene.o("again.txt")),
         ],
     );
-    scene.cf4_as_chief(&["say", "lead1", "Think about it."]);
-    wait(20, "lead1 to be in its turn", || scene.out.join("busy").exists());
-    let said = scene.cf4(&["team", "switch", "lead1", "--harness", "other", "--model", "m-2", "--now"]);
+    scene.cf4(&["say", "counsel1", "Think about it."]);
+    wait(20, "counsel1 to be in its turn", || scene.out.join("busy").exists());
+    let said = scene.cf4(&["team", "switch", "counsel1", "--harness", "other", "--model", "m-2", "--now"]);
     assert!(said.contains("is switched to other (m-2)"), "{said}");
     wait(30, "the hand-over to be read", || !scene.out("handover.txt").is_empty());
     let handover = scene.out("handover.txt");
     assert!(
-        handover.contains("The earlier lead was cut off in the middle of a turn (the turn that began 20"),
+        handover.contains("The earlier Counsel was cut off in the middle of a turn (the turn that began 20"),
         "{handover}"
     );
-    assert!(handover.contains("check what it left half done. The brief it was working on still needs your attention: m-1 from @chief, \"Think about it.\". You are brought it again after this."), "{handover}");
+    assert!(handover.contains("check what it left half done. The brief it was working on still needs your attention: m-1 from the user, \"Think about it.\". You are brought it again after this."), "{handover}");
     wait(30, "the message to be brought again", || !scene.out("again.txt").is_empty());
     assert!(scene.out("again.txt").contains("Think about it."), "{}", scene.out("again.txt"));
     let read = |what: &str| std::fs::read_to_string(format!("{steps}.{what}")).unwrap_or_default();
@@ -170,7 +181,7 @@ fn a_switch_now_cuts_the_turn_off_and_the_message_read_in_it_is_brought_again_af
 /// a crash ends it) or stopped as the person stops it.
 fn a_switch_waiting_for_a_cut_turn_is_done_by_a_host_started_again(crash: bool) {
     let mut scene = Scene::apart();
-    let steps = a_lead_with_steps(
+    let steps = counsel_with_steps(
         &scene,
         &[
             &format!("cf4 inbox > /dev/null && touch {} && sleep 60", scene.o("busy")),
@@ -178,9 +189,9 @@ fn a_switch_waiting_for_a_cut_turn_is_done_by_a_host_started_again(crash: bool) 
             &format!("cf4 inbox > {}", scene.o("again.txt")),
         ],
     );
-    scene.cf4_as_chief(&["say", "lead1", "Think about it."]);
-    wait(20, "lead1 to be in its turn", || scene.out.join("busy").exists());
-    scene.cf4(&["team", "switch", "lead1", "--harness", "other", "--model", "m-2"]);
+    scene.cf4(&["say", "counsel1", "Think about it."]);
+    wait(20, "counsel1 to be in its turn", || scene.out.join("busy").exists());
+    scene.cf4(&["team", "switch", "counsel1", "--harness", "other", "--model", "m-2"]);
     if crash {
         scene.kill_host();
     } else {
@@ -188,9 +199,9 @@ fn a_switch_waiting_for_a_cut_turn_is_done_by_a_host_started_again(crash: bool) 
     }
     scene.open_again(&Scripted { door: Door::TypedLine, start: Start::Normal, briefed: true, says: Says::Nothing });
     // The switch was kept, and done: the terminal it waited for is gone with the host.
-    let lead1 = member_shown(&scene, "lead1");
+    let counsel1 = member_shown(&scene, "counsel1");
     assert_eq!(
-        (lead1.harness.as_str(), lead1.model.as_deref(), lead1.switching_to.as_deref()),
+        (counsel1.harness.as_str(), counsel1.model.as_deref(), counsel1.switching_to.as_deref()),
         ("other", Some("m-2"), None)
     );
     scene.ensure_stopped_chief();
@@ -198,7 +209,7 @@ fn a_switch_waiting_for_a_cut_turn_is_done_by_a_host_started_again(crash: bool) 
     // Before Resume no terminal starts and nothing is delivered: only the first launch is there.
     let read = |what: &str| std::fs::read_to_string(format!("{steps}.{what}")).unwrap_or_default();
     assert!(scene.board().project.paused, "the host opened again with its project paused");
-    assert!(!member_shown(&scene, "lead1").running, "lead1 runs while paused");
+    assert!(!member_shown(&scene, "counsel1").running, "counsel1 runs while paused");
     assert_eq!(read("harnesses").lines().collect::<Vec<_>>(), ["scripted"], "a terminal started while paused");
     assert!(scene.out("handover.txt").is_empty() && scene.out("again.txt").is_empty(), "delivered while paused");
     scene.cf4(&["project", "resume"]);
@@ -212,9 +223,9 @@ fn a_switch_waiting_for_a_cut_turn_is_done_by_a_host_started_again(crash: bool) 
     // It is told which turn was cut, and which brief still needs it; and is brought that again.
     for words in [
         "from scripted (m-1 · low) to you, other (m-2)",
-        "The earlier lead was in the middle of a turn (the turn that began 20",
+        "The earlier Counsel was in the middle of a turn (the turn that began 20",
         "when ConsensFlow's host ended, and that turn was cut off: check what it left half done.",
-        "The brief it was working on still needs your attention: m-1 from @chief, \"Think about it.\". You are brought it again after this.",
+        "The brief it was working on still needs your attention: m-1 from the user, \"Think about it.\". You are brought it again after this.",
     ] {
         assert!(handover.contains(words), "{words:?} in {handover}");
     }
@@ -238,11 +249,11 @@ fn a_switch_that_waits_for_the_turn_is_done_by_a_host_started_again_after_it_was
     a_switch_waiting_for_a_cut_turn_is_done_by_a_host_started_again(false);
 }
 
-/// The host ended in the middle of a lead's turn with no Switch asked; opened again (paused),
-/// the lead is switched once or twice, then resumed.
+/// The host ended in the middle of a counsel's turn with no Switch asked; opened again (paused),
+/// the counsel is switched once or twice, then resumed.
 fn switched_after_the_host_ended_in_its_turn(times: usize) {
     let mut scene = Scene::apart();
-    a_lead_with_steps(
+    counsel_with_steps(
         &scene,
         &[
             &format!("cf4 inbox > /dev/null && touch {} && sleep 60", scene.o("busy")),
@@ -251,13 +262,13 @@ fn switched_after_the_host_ended_in_its_turn(times: usize) {
             &format!("cf4 inbox > {}", scene.o("more.txt")),
         ],
     );
-    scene.cf4_as_chief(&["say", "lead1", "Think about it."]);
-    wait(20, "lead1 to be in its turn", || scene.out.join("busy").exists());
+    scene.cf4(&["say", "counsel1", "Think about it."]);
+    wait(20, "counsel1 to be in its turn", || scene.out.join("busy").exists());
     scene.kill_host();
     scene.open_again(&Scripted { door: Door::TypedLine, start: Start::Normal, briefed: true, says: Says::Nothing });
-    scene.cf4(&["team", "switch", "lead1", "--harness", "other", "--model", "m-2"]);
+    scene.cf4(&["team", "switch", "counsel1", "--harness", "other", "--model", "m-2"]);
     if times == 2 {
-        scene.cf4(&["team", "switch", "lead1", "--harness", "scripted", "--model", "m-3"]);
+        scene.cf4(&["team", "switch", "counsel1", "--harness", "scripted", "--model", "m-3"]);
     }
     scene.ensure_stopped_chief();
     scene.cf4(&["project", "resume"]);
@@ -266,7 +277,7 @@ fn switched_after_the_host_ended_in_its_turn(times: usize) {
     for words in [
         "was in the middle of a turn (the turn that began 20",
         "when ConsensFlow's host ended, and that turn was cut off",
-        "The brief it was working on still needs your attention: m-1 from @chief, \"Think about it.\".",
+        "The brief it was working on still needs your attention: m-1 from the user, \"Think about it.\".",
     ] {
         assert!(handover.contains(words), "{words:?} in {handover}");
     }
@@ -276,13 +287,13 @@ fn switched_after_the_host_ended_in_its_turn(times: usize) {
     wait(30, "the brief to be brought again", || scene.out("again.txt").contains("Think about it."));
     // Brought once: nothing more waits.
     std::thread::sleep(Duration::from_millis(500));
-    assert_eq!(member_shown(&scene, "lead1").unread, 0);
+    assert_eq!(member_shown(&scene, "counsel1").unread, 0);
 }
 
 #[test]
-fn a_lead_closed_in_its_turn_then_switched_while_paused_is_told_of_the_cut_turn_and_its_brief() {
+fn counsel_closed_in_its_turn_then_switched_while_paused_is_told_of_the_cut_turn_and_its_brief() {
     let scene = Scene::new(Door::TypedLine);
-    a_lead_with_steps(
+    counsel_with_steps(
         &scene,
         &[
             &format!("cf4 inbox > /dev/null && touch {} && sleep 60", scene.o("busy")),
@@ -290,10 +301,10 @@ fn a_lead_closed_in_its_turn_then_switched_while_paused_is_told_of_the_cut_turn_
             &format!("cf4 inbox > {}", scene.o("again.txt")),
         ],
     );
-    scene.cf4_as_chief(&["say", "lead1", "Think about it."]);
-    wait(20, "lead1 to be in its turn", || scene.out.join("busy").exists());
+    scene.cf4(&["say", "counsel1", "Think about it."]);
+    wait(20, "counsel1 to be in its turn", || scene.out.join("busy").exists());
     scene.cf4(&["project", "close"]);
-    scene.cf4(&["team", "switch", "lead1", "--harness", "other", "--model", "m-2"]);
+    scene.cf4(&["team", "switch", "counsel1", "--harness", "other", "--model", "m-2"]);
     scene.ensure_stopped_chief();
     scene.cf4(&["project", "resume"]);
     wait(30, "the hand-over to be read", || !scene.out("handover.txt").is_empty());
@@ -301,7 +312,7 @@ fn a_lead_closed_in_its_turn_then_switched_while_paused_is_told_of_the_cut_turn_
     for words in [
         "was in the middle of a turn (the turn that began 20",
         "when the user stopped or closed it, and that turn was cut off",
-        "The brief it was working on still needs your attention: m-1 from @chief, \"Think about it.\".",
+        "The brief it was working on still needs your attention: m-1 from the user, \"Think about it.\".",
     ] {
         assert!(handover.contains(words), "{words:?} in {handover}");
     }
@@ -309,70 +320,85 @@ fn a_lead_closed_in_its_turn_then_switched_while_paused_is_told_of_the_cut_turn_
 }
 
 #[test]
-fn a_lead_switched_after_the_host_ended_in_its_turn_is_told_of_the_cut_turn_and_its_brief() {
+fn counsel_switched_after_the_host_ended_in_its_turn_is_told_of_the_cut_turn_and_its_brief() {
     switched_after_the_host_ended_in_its_turn(1);
 }
 
 #[test]
-fn a_lead_switched_twice_after_the_host_ended_in_its_turn_is_told_of_the_cut_turn_in_the_current_handover() {
+fn counsel_switched_twice_after_the_host_ended_in_its_turn_is_told_of_the_cut_turn_in_the_current_handover() {
     switched_after_the_host_ended_in_its_turn(2);
 }
 
 #[test]
 fn switched_twice_while_paused_only_the_last_handover_is_brought_and_the_first_is_kept_in_history() {
     let scene = Scene::new(Door::TypedLine);
-    a_lead_with_steps(
+    counsel_with_steps(
         &scene,
         &[&format!("cf4 inbox > {}", scene.o("first.txt")), &format!("cf4 inbox > {}", scene.o("second.txt"))],
     );
     scene.cf4(&["project", "close"]);
-    scene.cf4(&["team", "switch", "lead1", "--harness", "other", "--model", "m-2"]);
-    scene.cf4(&["team", "switch", "lead1", "--harness", "scripted", "--model", "m-3"]);
-    assert_eq!(member_shown(&scene, "lead1").unread, 1, "one hand-over waits, the last");
+    scene.cf4(&["team", "switch", "counsel1", "--harness", "other", "--model", "m-2"]);
+    scene.cf4(&["team", "switch", "counsel1", "--harness", "scripted", "--model", "m-3"]);
+    assert_eq!(member_shown(&scene, "counsel1").unread, 1, "one hand-over waits, the last");
     scene.ensure_stopped_chief();
     scene.cf4(&["project", "resume"]);
     wait(30, "the hand-over to be read", || !scene.out("first.txt").is_empty());
     assert!(scene.out("first.txt").contains("from other (m-2) to you, scripted (m-3)"), "{}", scene.out("first.txt"));
     // Nothing more waits: the first hand-over is not brought.
-    let lead1 = member_shown(&scene, "lead1");
-    assert_eq!(lead1.unread, 0, "{lead1:?}");
+    let counsel1 = member_shown(&scene, "counsel1");
+    assert_eq!(counsel1.unread, 0, "{counsel1:?}");
     assert!(scene.out("second.txt").is_empty());
-    let history = scene.cf4(&["history", "--of", "lead1"]);
+    let history = scene.cf4(&["history", "--of", "counsel1"]);
     for words in [
-        "── lead1 on other (m-2)",
-        "(a later Switch replaced this hand-over before it was read: never brought): You are lead @lead1 now. The user switched lead @lead1 from scripted (m-1 · low) to you, other (m-2).",
+        "── counsel1 on other (m-2)",
+        "(a later Switch replaced this hand-over before it was read: never brought): You are Counsel @counsel1 now. The user switched Counsel @counsel1 from scripted (m-1 · low) to you, other (m-2).",
     ] {
         assert!(history.contains(words), "{words:?} in {history}");
     }
 }
 
 #[test]
-fn a_chief_or_a_lead_goes_to_another_harness_by_a_switch_alone_and_a_worker_is_not_switched() {
+fn chief_or_counsel_goes_to_another_harness_by_a_switch_alone_and_a_worker_is_not_switched() {
     let scene = Scene::new(Door::TypedLine);
     // Its turn lasts long enough for what is asked while it runs, on a busy machine too.
     let steps =
-        a_lead_with_steps(&scene, &[&format!("cf4 inbox > /dev/null && touch {} && sleep 15", scene.o("busy"))]);
-    let refused = scene.cf4_fails(&["team", "change", "lead1", "--harness", "other", "--model", "m-2"]);
-    assert!(refused.contains("another harness is a Switch") && refused.contains("cf4 team switch lead1"), "{refused}");
+        counsel_with_steps(&scene, &[&format!("cf4 inbox > /dev/null && touch {} && sleep 15", scene.o("busy"))]);
+    let refused = scene.cf4_fails(&["team", "change", "counsel1", "--harness", "other", "--model", "m-2"]);
+    assert!(
+        refused.contains("another harness is a Switch") && refused.contains("cf4 team switch counsel1"),
+        "{refused}"
+    );
     scene.member("w1", "worker", &["cf4 inbox > /dev/null"]);
     let refused = scene.cf4_fails(&["team", "switch", "w1", "--harness", "other"]);
-    assert!(refused.contains("only the Chief, a lead, or Counsel is switched"), "{refused}");
+    assert!(refused.contains("only the Chief or Counsel is switched"), "{refused}");
     // A change within its harness while a Switch waits for the turn: the later act stands.
-    scene.cf4_as_chief(&["say", "lead1", "Think about it."]);
-    wait(20, "lead1 to be in its turn", || scene.out.join("busy").exists());
-    scene.cf4(&["team", "switch", "lead1", "--harness", "other", "--model", "m-2"]);
-    assert!(member_shown(&scene, "lead1").switching_to.is_some());
+    scene.cf4(&["say", "counsel1", "Think about it."]);
+    wait(20, "counsel1 to be in its turn", || scene.out.join("busy").exists());
+    scene.cf4(&["team", "switch", "counsel1", "--harness", "other", "--model", "m-2"]);
+    assert!(member_shown(&scene, "counsel1").switching_to.is_some());
     // A Save that changes nothing it runs on is a no-op.
-    scene.cf4(&["team", "change", "lead1", "--harness", "scripted", "--model", "m-1", "--effort", "low", "--", &steps]);
-    assert!(member_shown(&scene, "lead1").switching_to.is_some());
-    scene.cf4(&["team", "change", "lead1", "--harness", "scripted", "--model", "m-2", "--", &steps]);
-    let lead1 = member_shown(&scene, "lead1");
-    assert!(lead1.switching_to.is_none() && lead1.restarts_at_rest, "{lead1:?}");
+    scene.cf4(&[
+        "team",
+        "change",
+        "counsel1",
+        "--harness",
+        "scripted",
+        "--model",
+        "m-1",
+        "--effort",
+        "low",
+        "--",
+        &steps,
+    ]);
+    assert!(member_shown(&scene, "counsel1").switching_to.is_some());
+    scene.cf4(&["team", "change", "counsel1", "--harness", "scripted", "--model", "m-2", "--", &steps]);
+    let counsel1 = member_shown(&scene, "counsel1");
+    assert!(counsel1.switching_to.is_none() && counsel1.restarts_at_rest, "{counsel1:?}");
     // And the other way: a Switch asked for while a change waits for rest.
-    scene.cf4(&["team", "switch", "lead1", "--harness", "other", "--model", "m-2"]);
-    let lead1 = member_shown(&scene, "lead1");
-    assert!(lead1.switching_to.is_some() && !lead1.restarts_at_rest, "{lead1:?}");
-    wait(45, "lead1 to be switched", || {
+    scene.cf4(&["team", "switch", "counsel1", "--harness", "other", "--model", "m-2"]);
+    let counsel1 = member_shown(&scene, "counsel1");
+    assert!(counsel1.switching_to.is_some() && !counsel1.restarts_at_rest, "{counsel1:?}");
+    wait(45, "counsel1 to be switched", || {
         std::fs::read_to_string(format!("{steps}.harnesses")).is_ok_and(|on| on.lines().last() == Some("other"))
     });
 }
@@ -404,9 +430,9 @@ fn the_chief_is_switched_within_its_harness_and_its_old_model_in_its_arguments_d
 }
 
 #[test]
-fn history_tells_a_switched_leads_earlier_conversation_from_its_record_and_the_board() {
+fn history_tells_a_switched_counsels_earlier_conversation_from_its_record_and_the_board() {
     let scene = Scene::new(Door::TypedLine);
-    a_lead_with_steps(
+    counsel_with_steps(
         &scene,
         &[
             // It says something its record keeps, a password among it: told as it was said.
@@ -419,51 +445,54 @@ fn history_tells_a_switched_leads_earlier_conversation_from_its_record_and_the_b
             ),
         ],
     );
-    scene.cf4_as_chief(&["say", "lead1", "Think about it."]);
-    let steps = scene.root.join("lead1.steps").to_string_lossy().into_owned();
-    wait(20, "lead1's first turn to end", || {
+    scene.cf4(&["say", "counsel1", "Think about it."]);
+    let steps = scene.root.join("counsel1.steps").to_string_lossy().into_owned();
+    wait(20, "counsel1's first turn to end", || {
         std::fs::read_to_string(format!("{steps}.turn")).is_ok_and(|turn| turn.trim() == "1")
-            && member_shown(&scene, "lead1").status.as_ref().is_some_and(|s| s.state != cf_proto::ProgramState::Working)
+            && member_shown(&scene, "counsel1")
+                .status
+                .as_ref()
+                .is_some_and(|s| s.state != cf_proto::ProgramState::Working)
     });
-    scene.cf4(&["team", "switch", "lead1", "--harness", "other", "--model", "m-2", "--now"]);
-    wait(30, "lead1 to read its history", || {
+    scene.cf4(&["team", "switch", "counsel1", "--harness", "other", "--model", "m-2", "--now"]);
+    wait(30, "counsel1 to read its history", || {
         !scene.out("history.txt").is_empty() && !scene.out("no-page.txt").is_empty()
     });
     let history = scene.out("history.txt");
     for words in [
-        "The history of lead1, page 1 of 1: the most recent.",
-        "── lead1 on scripted (m-1 · low), ",
-        "On the board, m-1 from @chief: Think about it.",
-        "lead1: turn 1",
-        "lead1: the password: hunter2hunter2",
+        "The history of counsel1, page 1 of 1: the most recent.",
+        "── counsel1 on scripted (m-1 · low), ",
+        "On the board, m-1 from the user: Think about it.",
+        "counsel1: turn 1",
+        "counsel1: the password: hunter2hunter2",
     ] {
         assert!(history.contains(words), "{words:?} in {history}");
     }
     // The board's pointer, typed into its prompt, is not told as the person's words.
     assert!(!history.contains(cf_engine::text::POINTER) && !history.contains("[masked]"), "{history}");
     let said = history.find("On the board, m-1").unwrap();
-    assert!(said < history.find("lead1: turn 1").unwrap(), "in order of time: {history}");
+    assert!(said < history.find("counsel1: turn 1").unwrap(), "in order of time: {history}");
     assert!(
-        scene.out("found.txt").contains("Think about it.") && !scene.out("found.txt").contains("turn 1"),
+        scene.out("found.txt").contains("Think about it.") && !scene.out("found.txt").contains("counsel1: turn 1"),
         "{}",
         scene.out("found.txt")
     );
-    assert!(scene.out("no-page.txt").contains("lead1's history has 1 page"), "{}", scene.out("no-page.txt"));
-    // The person reads it by name, with what lead1 said in its conversation since (its
+    assert!(scene.out("no-page.txt").contains("counsel1's history has 1 page"), "{}", scene.out("no-page.txt"));
+    // The person reads it by name, with what counsel1 said in its conversation since (its
     // current one is told too); a member that takes tasks has none.
-    let person = scene.cf4(&["history", "--of", "lead1"]);
+    let person = scene.cf4(&["history", "--of", "counsel1"]);
     assert!(person.starts_with(history.as_str()), "{person}");
-    assert!(history.contains("── lead1 on other (m-2), now, since "), "{history}");
+    assert!(history.contains("── counsel1 on other (m-2), now, since "), "{history}");
     scene.member("w1", "worker", &["cf4 inbox > /dev/null"]);
     // Worker history is readable by the person (`A2-16`, `#9`).
     let worker_hist = scene.cf4(&["history", "--of", "w1"]);
     assert!(worker_hist.contains("w1"), "{worker_hist}");
     assert!(scene.cf4_fails(&["history"]).contains("say whose history"));
-    // A lead switched before its harness named any conversation (added while project is paused): its heading says why.
+    // Counsel switched before its harness named any conversation (added while project is paused): its heading says why.
     scene.cf4(&["project", "close"]);
-    scene.cf4(&["team", "add", "lead2", "--role", "lead", "--harness", "scripted", "--model", "m-1"]);
-    scene.cf4(&["team", "switch", "lead2", "--harness", "other", "--model", "m-2"]);
-    let none = scene.cf4(&["history", "--of", "lead2"]);
+    scene.cf4(&["team", "add", "counsel2", "--role", "counsel", "--harness", "scripted", "--model", "m-1"]);
+    scene.cf4(&["team", "switch", "counsel2", "--harness", "other", "--model", "m-2"]);
+    let none = scene.cf4(&["history", "--of", "counsel2"]);
     assert!(
         none.contains(
             "(nothing of what was said in it is told: its harness had not named it: no record of it can be looked for)"
@@ -474,14 +503,14 @@ fn history_tells_a_switched_leads_earlier_conversation_from_its_record_and_the_b
 
 /// The owner, 2026-12-03: what he typed into a coordinator's terminal and what it replied are
 /// kept on the board, so that the next one recovers a decision when the harness's own record is
-/// gone. A decision typed only into lead1's terminal, with a key in it, is answered; the record
-/// is then rewritten shorter by its harness, and removed; lead1 is switched, and the host
-/// stopped and opened again. The new lead and the person both read the decision as it was said,
+/// gone. A decision typed only into counsel1's terminal, with a key in it, is answered; the record
+/// is then rewritten shorter by its harness, and removed; counsel1 is switched, and the host
+/// stopped and opened again. The new counsel and the person both read the decision as it was said,
 /// and the history says the record is gone.
 #[test]
-fn a_decision_typed_to_a_lead_is_told_after_a_switch_and_a_restart_with_its_record_gone() {
+fn a_decision_typed_to_counsel_is_told_after_a_switch_and_a_restart_with_its_record_gone() {
     let mut scene = Scene::apart();
-    let steps = a_lead_with_steps(
+    let steps = counsel_with_steps(
         &scene,
         &[
             // The person typed it into the terminal; its harness's record keeps it, and the reply.
@@ -494,45 +523,45 @@ fn a_decision_typed_to_a_lead_is_told_after_a_switch_and_a_restart_with_its_reco
     // The stand-in numbers a turn before it starts. Wait for the board's automatic copy of
     // the final line instead: asking for history here would itself copy the record.
     let store = store_of(&scene);
-    let lead = store.member_by_name(store.projects().unwrap()[0].id, "lead1").unwrap().unwrap();
+    let counsel = store.member_by_name(store.projects().unwrap()[0].id, "counsel1").unwrap().unwrap();
     let copied = |turn: &str| {
-        store.said_of(lead.id).unwrap().iter().any(|c| c.lines.iter().any(|line| line.text == turn))
-            && member_shown(&scene, "lead1").status.is_some_and(|s| s.state == cf_proto::ProgramState::Done)
+        store.said_of(counsel.id).unwrap().iter().any(|c| c.lines.iter().any(|line| line.text == turn))
+            && member_shown(&scene, "counsel1").status.is_some_and(|s| s.state == cf_proto::ProgramState::Done)
     };
-    scene.cf4_as_chief(&["say", "lead1", "Think about it."]);
-    wait(20, "lead1's first turn to be copied", || copied("turn 1"));
-    scene.cf4_as_chief(&["say", "lead1", "Go on."]);
-    wait(20, "lead1's shorter record to be copied", || copied("turn 2"));
-    let (_, name) = store.conversation_of(lead.id, None).unwrap().unwrap();
+    scene.cf4(&["say", "counsel1", "Think about it."]);
+    wait(20, "counsel1's first turn to be copied", || copied("turn 1"));
+    scene.cf4(&["say", "counsel1", "Go on."]);
+    wait(20, "counsel1's shorter record to be copied", || copied("turn 2"));
+    let (_, name) = store.conversation_of(counsel.id, None).unwrap().unwrap();
     drop(store);
     let record = scene.root.join("home/records").join(format!("{name}.txt"));
     assert!(!std::fs::read_to_string(&record).unwrap().contains("quill"));
-    // Keep the new lead's hand-over pending. On a running project, turn 3 could start
+    // Keep the new counsel's hand-over pending. On a running project, turn 3 could start
     // before the host stops and the stand-in would resume at a nonexistent fourth step.
     scene.cf4(&["project", "close"]);
     std::fs::remove_dir_all(scene.root.join("home/records")).unwrap();
-    scene.cf4(&["team", "switch", "lead1", "--harness", "other", "--model", "m-2", "--now"]);
+    scene.cf4(&["team", "switch", "counsel1", "--harness", "other", "--model", "m-2", "--now"]);
     scene.host.stop();
-    assert_eq!(waiting_for(&scene, "lead1"), [(cf_proto::MessageKind::Handover, None)]);
+    assert_eq!(waiting_for(&scene, "counsel1"), [(cf_proto::MessageKind::Handover, None)]);
     scene.open_again(&Scripted { door: Door::TypedLine, start: Start::Normal, briefed: true, says: Says::Nothing });
     scene.ensure_stopped_chief();
     assert_eq!(std::fs::read_to_string(format!("{steps}.turn")).unwrap().trim(), "2");
     scene.cf4(&["project", "resume"]);
-    wait(30, "the new lead to read its history", || {
+    wait(30, "the new counsel to read its history", || {
         !scene.out("history.txt").is_empty()
-            && member_shown(&scene, "lead1").status.is_some_and(|s| s.state == cf_proto::ProgramState::Done)
+            && member_shown(&scene, "counsel1").status.is_some_and(|s| s.state == cf_proto::ProgramState::Done)
     });
     let handover = scene.out("handover.txt");
     assert!(handover.contains("from scripted (m-1 · low) to you, other (m-2)."), "{handover}");
     assert_eq!(std::fs::read_to_string(format!("{steps}.harnesses")).unwrap().lines().last(), Some("other"));
     assert!(!record.exists());
     let read = scene.out("history.txt");
-    let person = scene.cf4(&["history", "--of", "lead1"]);
+    let person = scene.cf4(&["history", "--of", "counsel1"]);
     for history in [&read, &person] {
         for words in [
             "The person: We decided: call it quill. The key is sk-live-abcdefghijklmnop1234.",
-            "lead1: Agreed: quill.",
-            "lead1: turn 1",
+            "counsel1: Agreed: quill.",
+            "counsel1: turn 1",
             "its record was not found",
         ] {
             assert!(history.contains(words), "{words:?} in {history}");
@@ -545,7 +574,7 @@ fn a_decision_typed_to_a_lead_is_told_after_a_switch_and_a_restart_with_its_reco
 #[test]
 fn a_handover_read_in_a_turn_cut_by_host_stop_is_brought_again_once_after_restart() {
     let mut scene = Scene::apart();
-    let steps = a_lead_with_steps(
+    let steps = counsel_with_steps(
         &scene,
         &[
             "cf4 inbox > /dev/null && printf 'agent\\t1\\tCall it quill.\\n' >> \"$STANDIN_RECORD\"",
@@ -555,26 +584,26 @@ fn a_handover_read_in_a_turn_cut_by_host_stop_is_brought_again_once_after_restar
         ],
     );
     let store = store_of(&scene);
-    let lead = store.member_by_name(store.projects().unwrap()[0].id, "lead1").unwrap().unwrap();
+    let counsel = store.member_by_name(store.projects().unwrap()[0].id, "counsel1").unwrap().unwrap();
     // The pane can show Done before the watcher processes the turn. Its final line is
     // copied after the watcher clears the marker, even if we missed the marker appearing.
     let done = |scene: &Scene, store: &cf_ledger::Ledger, line: &str| {
-        member_shown(scene, "lead1").status.is_some_and(|s| s.state == cf_proto::ProgramState::Done)
-            && store.said_of(lead.id).unwrap().iter().any(|c| c.lines.iter().any(|l| l.text == line))
-            && store.turn_under_way(lead.id).unwrap().is_none()
+        member_shown(scene, "counsel1").status.is_some_and(|s| s.state == cf_proto::ProgramState::Done)
+            && store.said_of(counsel.id).unwrap().iter().any(|c| c.lines.iter().any(|l| l.text == line))
+            && store.turn_under_way(counsel.id).unwrap().is_none()
     };
-    scene.cf4_as_chief(&["say", "lead1", "Name it."]);
-    wait(20, "the first lead's turn to end", || done(&scene, &store, "turn 1"));
-    scene.cf4(&["team", "switch", "lead1", "--harness", "other", "--model", "m-2"]);
-    wait(30, "the new lead to start its hand-over turn", || {
-        let shown = member_shown(&scene, "lead1");
+    scene.cf4(&["say", "counsel1", "Name it."]);
+    wait(20, "the first counsel's turn to end", || done(&scene, &store, "turn 1"));
+    scene.cf4(&["team", "switch", "counsel1", "--harness", "other", "--model", "m-2"]);
+    wait(30, "the new counsel to start its hand-over turn", || {
+        let shown = member_shown(&scene, "counsel1");
         shown.harness == "other"
             && shown.status.is_some_and(|s| s.state == cf_proto::ProgramState::Working)
-            && matches!(store.turn_under_way(lead.id).unwrap(), Some((_, None, 0)))
+            && matches!(store.turn_under_way(counsel.id).unwrap(), Some((_, None, 0)))
     });
     drop(store);
-    type_into(&scene, "lead1", b"go\r");
-    wait(20, "the new lead to finish reading", || scene.out.join("read").exists());
+    type_into(&scene, "counsel1", b"go\r");
+    wait(20, "the new counsel to finish reading", || scene.out.join("read").exists());
     let handover_id = |json: String| {
         let BoardReply::Inbox { messages, more: 0, .. } = serde_json::from_str(&json).unwrap() else {
             panic!("expected just the hand-over: {json}");
@@ -586,32 +615,32 @@ fn a_handover_read_in_a_turn_cut_by_host_stop_is_brought_again_once_after_restar
     let first = handover_id(scene.out("first"));
     scene.host.stop();
     let store = store_of(&scene);
-    let (_, read, cut_by) = store.turn_under_way(lead.id).unwrap().unwrap();
+    let (_, read, cut_by) = store.turn_under_way(counsel.id).unwrap().unwrap();
     assert_eq!(cut_by, 0, "cut by the host");
     assert_eq!(first, format!("m-{}", read.unwrap()));
-    assert!(store.unread_for_member(lead.id).unwrap().is_empty());
+    assert!(store.unread_for_member(counsel.id).unwrap().is_empty());
     drop(store);
 
     scene.open_again(&Scripted { door: Door::TypedLine, start: Start::Normal, briefed: true, says: Says::Nothing });
     scene.ensure_stopped_chief();
     scene.cf4(&["project", "resume"]);
     let store = store_of(&scene);
-    wait(30, "the resumed lead to read its history and finish", || {
+    wait(30, "the resumed counsel to read its history and finish", || {
         !scene.out("history").is_empty() && done(&scene, &store, "turn 3")
     });
     assert_eq!(handover_id(scene.out("again")), first);
     let history = scene.out("history");
-    assert!(history.contains("lead1: Call it quill."), "{history}");
+    assert!(history.contains("counsel1: Call it quill."), "{history}");
     assert_eq!(std::fs::read_to_string(format!("{steps}.turn")).unwrap().trim(), "3");
-    assert!(store.unread_for_member(lead.id).unwrap().is_empty());
-    assert_eq!(store.turn_under_way(lead.id).unwrap(), None);
+    assert!(store.unread_for_member(counsel.id).unwrap().is_empty());
+    assert_eq!(store.turn_under_way(counsel.id).unwrap(), None);
 }
 
-/// A lead's tool calls and reasoning are kept with what was said: its history tells its
+/// Counsel's tool calls and reasoning are kept with what was said: its history tells its
 /// reasoning where its harness wrote it, says once where it did not, and tells its tool calls
 /// when they are asked for, after its record is gone.
 #[test]
-fn a_leads_tool_calls_and_reasoning_are_kept_and_its_tool_calls_told_when_asked_for() {
+fn counsel_tool_calls_and_reasoning_are_kept_and_its_tool_calls_told_when_asked_for() {
     let scene = Scene::new(Door::TypedLine);
     let lines = [
         "person\t1\tName the package.",
@@ -622,36 +651,42 @@ fn a_leads_tool_calls_and_reasoning_are_kept_and_its_tool_calls_told_when_asked_
         "agent\t6\tquill",
     ];
     let step = format!("cf4 inbox > /dev/null && printf '{}\\n' >> \"$STANDIN_RECORD\"", lines.join("\\n"));
-    let steps = a_lead_with_steps(&scene, &[&step]);
-    scene.cf4_as_chief(&["say", "lead1", "Name it."]);
-    wait(20, "lead1's turn to end", || {
+    let steps = counsel_with_steps(&scene, &[&step]);
+    scene.cf4(&["say", "counsel1", "Name it."]);
+    wait(20, "counsel1's turn to end", || {
         std::fs::read_to_string(format!("{steps}.turn")).is_ok_and(|turn| turn.trim() == "1")
-            && member_shown(&scene, "lead1").status.as_ref().is_some_and(|s| s.state != cf_proto::ProgramState::Working)
+            && member_shown(&scene, "counsel1")
+                .status
+                .as_ref()
+                .is_some_and(|s| s.state != cf_proto::ProgramState::Working)
     });
     // Copied, then read from the board's copy alone.
-    scene.cf4(&["history", "--of", "lead1"]);
+    scene.cf4(&["history", "--of", "counsel1"]);
     std::fs::remove_dir_all(scene.root.join("home/records")).unwrap();
-    let told = scene.cf4(&["history", "--of", "lead1"]);
+    let told = scene.cf4(&["history", "--of", "counsel1"]);
     for words in [
         "(1 tool call of its is not told here: the history with tools included tells it)",
         "(its reasoning is not told where its harness kept it unreadable)",
         "The person: Name the package.",
-        "lead1's reasoning: A short word is best.",
-        "lead1: quill",
+        "counsel1's reasoning: A short word is best.",
+        "counsel1: quill",
     ] {
         assert!(told.contains(words), "{words:?} in {told}");
     }
     assert!(!told.contains("tool call: write"), "{told}");
-    let all = scene.cf4(&["history", "--of", "lead1", "--tools"]);
+    let all = scene.cf4(&["history", "--of", "counsel1", "--tools"]);
     assert!(
         all.contains(
-            "lead1's tool call: write path: name.txt; content: GH_TOKEN=ghp_A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8"
+            "counsel1's tool call: write path: name.txt; content: GH_TOKEN=ghp_A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8"
         ),
         "{all}"
     );
     assert!(!all.contains("tool calls of its are not told") && !all.contains("[masked]"), "{all}");
-    let (thought, call, said) =
-        (all.find("A short word").unwrap(), all.find("tool call: write").unwrap(), all.find("lead1: quill").unwrap());
+    let (thought, call, said) = (
+        all.find("A short word").unwrap(),
+        all.find("tool call: write").unwrap(),
+        all.find("counsel1: quill").unwrap(),
+    );
     assert!(thought < call && call < said, "in the order it was said: {all}");
 }
 
@@ -659,35 +694,38 @@ fn a_leads_tool_calls_and_reasoning_are_kept_and_its_tool_calls_told_when_asked_
 #[test]
 fn what_was_said_in_a_turn_a_switch_cut_off_is_kept() {
     let scene = Scene::new(Door::TypedLine);
-    let steps = a_lead_with_steps(
+    let steps = counsel_with_steps(
         &scene,
         &[&format!(
             "cf4 inbox > /dev/null && printf 'person\\t1\\tDecided: ship on Friday.\\n' >> \"$STANDIN_RECORD\" && printf 'agent\\t2\\tFriday it is.\\n' >> \"$STANDIN_RECORD\" && touch {} && sleep 60",
             scene.o("busy")
         )],
     );
-    scene.cf4_as_chief(&["say", "lead1", "Think about it."]);
-    wait(20, "lead1 to be in its turn", || scene.out.join("busy").exists());
-    scene.cf4(&["team", "switch", "lead1", "--harness", "other", "--model", "m-2", "--now"]);
+    scene.cf4(&["say", "counsel1", "Think about it."]);
+    wait(20, "counsel1 to be in its turn", || scene.out.join("busy").exists());
+    scene.cf4(&["team", "switch", "counsel1", "--harness", "other", "--model", "m-2", "--now"]);
     let read = |what: &str| std::fs::read_to_string(format!("{steps}.{what}")).unwrap_or_default();
-    wait(30, "the new lead to start", || read("harnesses").lines().last() == Some("other"));
+    wait(30, "the new counsel to start", || read("harnesses").lines().last() == Some("other"));
     std::fs::remove_dir_all(scene.root.join("home/records")).unwrap();
-    let history = scene.cf4(&["history", "--of", "lead1"]);
-    for words in ["The person: Decided: ship on Friday.", "lead1: Friday it is.", "its last turn was cut off"] {
+    let history = scene.cf4(&["history", "--of", "counsel1"]);
+    for words in ["The person: Decided: ship on Friday.", "counsel1: Friday it is.", "its last turn was cut off"] {
         assert!(history.contains(words), "{words:?} in {history}");
     }
 }
 
-/// What a lead said while no host ran (its record written on with the host gone) is copied as
+/// What Counsel said while no host ran (its record written on with the host gone) is copied as
 /// the host opens, before anyone reads a history.
 #[test]
 fn what_was_said_while_no_host_ran_is_copied_as_the_host_opens() {
     let mut scene = Scene::apart();
-    let steps = a_lead_with_steps(&scene, &["cf4 inbox > /dev/null"]);
-    scene.cf4_as_chief(&["say", "lead1", "Hello."]);
-    wait(20, "lead1's turn to end", || {
+    let steps = counsel_with_steps(&scene, &["cf4 inbox > /dev/null"]);
+    scene.cf4(&["say", "counsel1", "Hello."]);
+    wait(20, "counsel1's turn to end", || {
         std::fs::read_to_string(format!("{steps}.turn")).is_ok_and(|turn| turn.trim() == "1")
-            && member_shown(&scene, "lead1").status.as_ref().is_some_and(|s| s.state != cf_proto::ProgramState::Working)
+            && member_shown(&scene, "counsel1")
+                .status
+                .as_ref()
+                .is_some_and(|s| s.state != cf_proto::ProgramState::Working)
     });
     scene.host.stop();
     let records = scene.root.join("home/records");
@@ -699,30 +737,30 @@ fn what_was_said_while_no_host_ran_is_copied_as_the_host_opens() {
     // The copy as the host opens is under way at once; it is given a moment.
     std::thread::sleep(Duration::from_secs(2));
     std::fs::remove_dir_all(&records).unwrap();
-    let history = scene.cf4(&["history", "--of", "lead1"]);
-    for words in ["The person: Decided while you were away: keep the name.", "lead1: Kept."] {
+    let history = scene.cf4(&["history", "--of", "counsel1"]);
+    for words in ["The person: Decided while you were away: keep the name.", "counsel1: Kept."] {
         assert!(history.contains(words), "{words:?} in {history}");
     }
 }
 
-/// A lead whose step writes into its record the model the person picked in its terminal (its
+/// Counsel whose step writes into its record the model the person picked in its terminal (its
 /// harness's own /model) as the turn ends; then it is stopped and started again: a reopen.
-fn a_lead_reopened_after_its_own_model(
+fn counsel_reopened_after_its_own_model(
     picked: &str,
     before_the_reopen: impl FnOnce(&Scene, &str),
 ) -> (MemberViewOf, String) {
-    a_lead_on_reopened_after_its_own_model(&["--effort", "low"], picked, before_the_reopen)
+    counsel_on_reopened_after_its_own_model(&["--effort", "low"], picked, before_the_reopen)
 }
 
-fn a_lead_on_reopened_after_its_own_model(
+fn counsel_on_reopened_after_its_own_model(
     effort: &[&str],
     picked: &str,
     before_the_reopen: impl FnOnce(&Scene, &str),
 ) -> (MemberViewOf, String) {
-    a_lead_added_and_reopened(&["--model", "m-1"], effort, &[], picked, before_the_reopen)
+    counsel_added_and_reopened(&["--model", "m-1"], effort, &[], picked, before_the_reopen)
 }
 
-fn a_lead_added_and_reopened(
+fn counsel_added_and_reopened(
     model: &[&str],
     effort: &[&str],
     own_args: &[&str],
@@ -730,40 +768,43 @@ fn a_lead_added_and_reopened(
     before_the_reopen: impl FnOnce(&Scene, &str),
 ) -> (MemberViewOf, String) {
     let scene = Scene::new(Door::TypedLine);
-    let file = scene.root.join("lead1.steps");
+    let file = scene.root.join("counsel1.steps");
     std::fs::write(
         &file,
         format!("cf4 inbox > /dev/null && printf 'model\\t%s\\t{picked}\\n' \"$(perl -MTime::HiRes=time -e 'printf \"%d\", time*1000')\" >> \"$STANDIN_RECORD\"\n"),
     )
     .unwrap();
     let steps = file.to_string_lossy().into_owned();
-    let mut add = vec!["team", "add", "lead1", "--role", "lead", "--harness", "scripted"];
+    let mut add = vec!["team", "add", "counsel1", "--role", "counsel", "--harness", "scripted"];
     add.extend(model);
     add.extend(effort);
     add.extend(["--", &steps]);
     add.extend(own_args);
     scene.cf4(&add);
 
-    scene.cf4_as_chief(&["say", "lead1", "Hello."]);
-    wait(20, "lead1's turn to end", || {
+    scene.cf4(&["say", "counsel1", "Hello."]);
+    wait(20, "counsel1's turn to end", || {
         std::fs::read_to_string(format!("{steps}.turn")).is_ok_and(|turn| turn.trim() == "1")
-            && member_shown(&scene, "lead1").status.as_ref().is_some_and(|s| s.state != cf_proto::ProgramState::Working)
+            && member_shown(&scene, "counsel1")
+                .status
+                .as_ref()
+                .is_some_and(|s| s.state != cf_proto::ProgramState::Working)
     });
     before_the_reopen(&scene, &steps);
-    scene.cf4(&["team", "stop", "lead1"]);
+    scene.cf4(&["team", "stop", "counsel1"]);
     // The stand-in writes what it was started on just after it says it started: both are waited for.
     let started = std::fs::read_to_string(format!("{steps}.conversations")).unwrap_or_default().lines().count();
-    scene.cf4(&["team", "start", "lead1"]);
-    wait(20, "lead1 to be started again", || {
+    scene.cf4(&["team", "start", "counsel1"]);
+    wait(20, "counsel1 to be started again", || {
         std::fs::read_to_string(format!("{steps}.conversations")).is_ok_and(|on| on.lines().count() > started)
             && std::fs::read_to_string(format!("{steps}.models")).is_ok_and(|on| on.lines().count() > started)
     });
     let models = std::fs::read_to_string(format!("{steps}.models")).unwrap();
     let conversations = std::fs::read_to_string(format!("{steps}.conversations")).unwrap();
     assert!(conversations.lines().last().is_some_and(|last| last.starts_with("taken up ")), "{conversations}");
-    let lead1 = member_shown(&scene, "lead1");
+    let counsel1 = member_shown(&scene, "counsel1");
     (
-        MemberViewOf { model: lead1.model, effort: lead1.effort, note: lead1.note },
+        MemberViewOf { model: counsel1.model, effort: counsel1.effort, note: counsel1.note },
         models.lines().last().unwrap_or_default().to_owned(),
     )
 }
@@ -775,43 +816,43 @@ struct MemberViewOf {
 }
 
 #[test]
-fn a_reopened_lead_keeps_the_model_the_person_picked_in_its_terminal() {
-    let (lead1, launched) = a_lead_reopened_after_its_own_model("m-2 high", |_, _| {});
+fn a_reopened_counsel_keeps_the_model_the_person_picked_in_its_terminal() {
+    let (counsel1, launched) = counsel_reopened_after_its_own_model("m-2 high", |_, _| {});
     assert_eq!(
-        (lead1.model.as_deref(), lead1.effort.as_deref(), launched.as_str()),
+        (counsel1.model.as_deref(), counsel1.effort.as_deref(), launched.as_str()),
         (Some("m-2"), Some("high"), "m-2 high")
     );
     assert!(
-        lead1.note.as_deref().is_some_and(|note| note.contains("Kept model picked via /model:")),
+        counsel1.note.as_deref().is_some_and(|note| note.contains("Kept model picked via /model:")),
         "{:?}",
-        lead1.note
+        counsel1.note
     );
 }
 
 #[test]
 fn a_model_changed_on_the_board_after_the_persons_own_wins_at_the_reopen() {
-    let (lead1, launched) = a_lead_reopened_after_its_own_model("m-2 high", |scene, steps| {
-        scene.cf4(&["team", "change", "lead1", "--harness", "scripted", "--model", "m-3", "--", steps]);
+    let (counsel1, launched) = counsel_reopened_after_its_own_model("m-2 high", |scene, steps| {
+        scene.cf4(&["team", "change", "counsel1", "--harness", "scripted", "--model", "m-3", "--", steps]);
         wait(20, "the change to be taken at rest", || {
             std::fs::read_to_string(format!("{steps}.starts")).is_ok_and(|starts| starts.lines().count() == 2)
         });
     });
-    assert_eq!((lead1.model.as_deref(), launched.as_str()), (Some("m-3"), "m-3 "));
+    assert_eq!((counsel1.model.as_deref(), launched.as_str()), (Some("m-3"), "m-3 "));
 }
 
 #[test]
-fn a_lead_on_its_harnesss_own_effort_stays_on_it_at_the_reopen_though_the_record_names_one() {
+fn counsel_on_its_harnesss_own_effort_stays_on_it_at_the_reopen_though_the_record_names_one() {
     // Launched with no effort, the harness's own; its record names the effort it ran at.
-    let (lead1, launched) = a_lead_on_reopened_after_its_own_model(&[], "m-1 medium", |_, _| {});
-    assert_eq!((lead1.model.as_deref(), lead1.effort.as_deref(), launched.as_str()), (Some("m-1"), None, "m-1 "));
-    assert_eq!(lead1.note, None);
+    let (counsel1, launched) = counsel_on_reopened_after_its_own_model(&[], "m-1 medium", |_, _| {});
+    assert_eq!((counsel1.model.as_deref(), counsel1.effort.as_deref(), launched.as_str()), (Some("m-1"), None, "m-1 "));
+    assert_eq!(counsel1.note, None);
 }
 
 #[test]
 fn an_effort_the_person_picked_in_its_terminal_is_kept_at_the_reopen_where_the_launch_passed_one() {
-    let (lead1, launched) = a_lead_reopened_after_its_own_model("m-1 high", |_, _| {});
+    let (counsel1, launched) = counsel_reopened_after_its_own_model("m-1 high", |_, _| {});
     assert_eq!(
-        (lead1.model.as_deref(), lead1.effort.as_deref(), launched.as_str()),
+        (counsel1.model.as_deref(), counsel1.effort.as_deref(), launched.as_str()),
         (Some("m-1"), Some("high"), "m-1 high")
     );
 }
@@ -819,47 +860,38 @@ fn an_effort_the_person_picked_in_its_terminal_is_kept_at_the_reopen_where_the_l
 #[test]
 fn a_model_from_old_arguments_is_not_taken_for_the_persons_own_at_the_reopen() {
     // An alias the list does not hold, which the harness's record spells otherwise.
-    let (lead1, launched) = a_lead_added_and_reopened(&[], &[], &["--model", "alias"], "m-1", |_, _| {});
-    assert_eq!((lead1.model.as_deref(), launched.as_str()), (Some("alias"), "alias "));
-    assert_eq!(lead1.note, None);
+    let (counsel1, launched) = counsel_added_and_reopened(&[], &[], &["--model", "alias"], "m-1", |_, _| {});
+    assert_eq!((counsel1.model.as_deref(), launched.as_str()), (Some("alias"), "alias "));
+    assert_eq!(counsel1.note, None);
 }
 
 #[test]
 fn a_model_the_harness_moved_to_by_itself_is_not_kept_at_the_reopen() {
-    let (lead1, launched) = a_lead_reopened_after_its_own_model("m-2 high fallback", |_, _| {});
+    let (counsel1, launched) = counsel_reopened_after_its_own_model("m-2 high fallback", |_, _| {});
     assert_eq!(
-        (lead1.model.as_deref(), lead1.effort.as_deref(), launched.as_str()),
+        (counsel1.model.as_deref(), counsel1.effort.as_deref(), launched.as_str()),
         (Some("m-1"), Some("low"), "m-1 low")
     );
 }
 
 #[test]
-fn the_handover_says_what_is_open_for_the_lead_on_the_board() {
-    let scene = Scene::new(Door::TypedLine);
+fn the_chief_handover_includes_open_work_and_unanswered_questions() {
+    let scene = Scene::bare_new(Door::TypedLine);
+    scene.start_chief(&["cf4 inbox > /dev/null", &format!("cf4 inbox > {}", scene.o("handover.txt"))]);
     scene.member("w1", "worker", &["cf4 inbox > /dev/null && cf4 ask 'Which single word?'"]);
-    a_lead_with_steps(
-        &scene,
-        &[
-            "cf4 inbox > /dev/null && cf4 task new 'Say hi' --brief 'Write hi into hello.txt.' --tier standard",
-            // The worker's question is brought; it is not answered.
-            "cf4 inbox > /dev/null",
-            &format!("cf4 inbox > {}", scene.o("handover.txt")),
-        ],
-    );
-    scene.cf4_as_chief(&["task", "new", "Feature A", "--brief", "Greet.", "--role", "lead"]);
-    scene.wait_task("T-2", TaskState::Waiting);
-    wait(20, "lead1 to have read the question", || {
-        member_shown(&scene, "lead1").unread == 0
-            && member_shown(&scene, "lead1").status.as_ref().is_some_and(|s| s.state != cf_proto::ProgramState::Working)
+    scene.cf4_as_chief(&["task", "new", "Say hi", "--brief", "Write hi into hello.txt.", "--tier", "standard"]);
+    scene.wait_task("T-1", TaskState::Waiting);
+    wait(20, "Chief to have read the question", || {
+        let chief = member_shown(&scene, "chief");
+        chief.unread == 0 && chief.at_rest
     });
-    scene.cf4(&["team", "switch", "lead1", "--harness", "other", "--model", "m-2"]);
+    scene.cf4(&["team", "switch", "chief", "--harness", "other", "--model", "m-2"]);
     wait(30, "the hand-over to be read", || !scene.out("handover.txt").is_empty());
     let handover = scene.out("handover.txt");
     for words in [
         "What is open on the board now:",
-        "- @w1 asks on T-2: \"Which single word?\" (question m-",
-        "- T-2 \"Say hi\" is with @w1, waiting for an answer",
-        "- T-1 \"Feature A\" is yours, working",
+        "- @w1 asks on T-1: \"Which single word?\" (question m-",
+        "- T-1 \"Say hi\" is with @w1, waiting for an answer",
     ] {
         assert!(handover.contains(words), "{words:?} in {handover}");
     }

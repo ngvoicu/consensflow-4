@@ -815,8 +815,7 @@
 }
 
 .ns-task-state[data-state="done"],
-.ns-task-state[data-state="finished"],
-.ns-task-state[data-state="checked"] {
+.ns-task-state[data-state="finished"] {
   color: var(--ok);
   border-color: rgba(110, 231, 183, 0.4);
   background: rgba(110, 231, 183, 0.1);
@@ -824,8 +823,7 @@
 
 .ns-task-state[data-state="waiting"],
 .ns-task-state[data-state="queued"],
-.ns-task-state[data-state="lined"],
-.ns-task-state[data-state="reopened"] {
+.ns-task-state[data-state="lined"] {
   color: var(--sky);
   border-color: rgba(147, 197, 253, 0.35);
   background: rgba(147, 197, 253, 0.08);

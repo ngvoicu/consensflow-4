@@ -87,7 +87,7 @@ fn made(rt: &BoardRuntime) -> (Vec<(String, usize, usize)>, cf_ledger::GlobalRul
 }
 
 fn advisor_route(tier: Tier) -> Option<Route> {
-    Some(Route { role: MemberRole::Advisor, tier: Some(tier), asked: None })
+    Some(Route { role: MemberRole::Advisor, tier, asked: None })
 }
 
 /// Every surface a role is written on refuses `advisor` with where its work went, before anything
@@ -100,7 +100,7 @@ async fn architect_advisor_retired_word_is_refused_on_every_frame_while_saved_re
     let rt = make_runtime(tmp.path(), Arc::new(ManualClock::at(NOW)));
     let p = project_with_chief(&rt, tmp.path(), "p");
     let ar1 = seat(&rt, &p, "ar1", MemberRole::Architect, Tier::Standard);
-    let route = Some(Route { role: MemberRole::Architect, tier: Some(Tier::Standard), asked: None });
+    let route = Some(Route { role: MemberRole::Architect, tier: Tier::Standard, asked: None });
     let first = task_as_left(&rt, &p, "First", route, Some(ar1.id), TaskState::Working);
     let dir = tmp.path().join("p2");
     std::fs::create_dir_all(&dir).unwrap();
@@ -133,7 +133,6 @@ async fn architect_advisor_retired_word_is_refused_on_every_frame_while_saved_re
         role: Some(MemberRole::Architect),
         needs: None,
         after,
-        for_feature: None,
         checks: None,
         blind: false,
     };
@@ -186,7 +185,6 @@ async fn architect_advisor_retired_word_is_refused_on_every_frame_while_saved_re
         panic!("expected the saved task");
     };
     assert_eq!(replayed.routed.map(|route| route.role), Some(MemberRole::Advisor));
-    assert_eq!(replayed.assignee_role, Some(MemberRole::Advisor));
     assert_eq!(made(&rt), before);
     let fresh = rt.handle(None, Some("p"), None, Some("op-fresh"), legacy).unwrap_err();
     assert_eq!(fresh.to_string(), MERGED);
@@ -243,8 +241,6 @@ async fn architect_advisor_store_of_both_old_roles_reopens_whole() {
         ("finished", task_as_left(&rt, &p, "Finished", std_route, Some(ar3.id), TaskState::Finished)),
         ("cancelled", task_as_left(&rt, &p, "Cancelled", std_route, None, TaskState::Cancelled)),
         ("backlog", task_as_left(&rt, &p, "Backlog", std_route, None, TaskState::Backlog)),
-        ("checked", task_as_left(&rt, &p, "Checked", std_route, Some(ar3.id), TaskState::Checked)),
-        ("reopened", task_as_left(&rt, &p, "Reopened", std_route, Some(ad3.id), TaskState::Reopened)),
         ("named lined", task_as_left(&rt, &p, "Named", None, Some(ad1.id), TaskState::Lined)),
         ("held", task_as_left(&rt, &p, "Held", std_route, Some(ad4.id), TaskState::Working)),
         ("moved", task_as_left(&rt, &p, "Moved", std_route, Some(ad1_b.id), TaskState::Queued)),
@@ -303,7 +299,6 @@ async fn architect_advisor_store_of_both_old_roles_reopens_whole() {
     let queued = board.tasks.iter().find(|task| task.title == "Queued").unwrap();
     let routed = queued.routed.unwrap();
     assert_eq!((routed.role, routed.stored_role), (MemberRole::Architect, Some(MemberRole::Advisor)));
-    assert_eq!(queued.assignee_role, Some(MemberRole::Architect));
 
     // Ten members in standard (a stopped one among them) stay; an eleventh is refused, a move back
     // into the full tier too, while a save of the tier a seat has, and a move out of it, are allowed.
@@ -337,7 +332,7 @@ async fn architect_advisor_store_of_both_old_roles_reopens_whole() {
     };
     rt.handle(None, Some("p"), None, Some("op-edit"), edit).unwrap();
     assert_eq!(ledger.member(ad2.id).unwrap().unwrap().role, MemberRole::Advisor);
-    let leave = BoardCall::MemberRemove { name: "ad2".to_owned(), handover_to: None };
+    let leave = BoardCall::MemberRemove { name: "ad2".to_owned() };
     rt.handle(None, Some("p"), None, Some("op-leave"), leave).unwrap();
     let still = rt.handle(None, Some("p"), None, Some("op-hire-7"), hire.clone()).unwrap_err();
     assert_eq!(still.code(), "slot-taken", "{still}");
@@ -353,7 +348,6 @@ async fn architect_advisor_store_of_both_old_roles_reopens_whole() {
         role: Some(MemberRole::Architect),
         needs: None,
         after,
-        for_feature: None,
         checks: None,
         blind: false,
     };
@@ -368,7 +362,7 @@ async fn architect_advisor_store_of_both_old_roles_reopens_whole() {
     assert_eq!(task.assignee.as_deref(), Some(ad5.name.as_str()));
     assert_eq!(ledger.member(ad5.id).unwrap().unwrap().role, MemberRole::Advisor);
     let new_route = ledger.task(parse_label('T', &task.id).unwrap()).unwrap().unwrap().route;
-    assert_eq!(new_route, Some(Route { role: MemberRole::Architect, tier: Some(Tier::Complex), asked: None }));
+    assert_eq!(new_route, Some(Route { role: MemberRole::Architect, tier: Tier::Complex, asked: None }));
 
     // An old route waiting in line is given to the pool's free seat and keeps its stored word.
     let lined = task_as_left(&rt, &p, "Lined", advisor_route(Tier::Light), None, TaskState::Lined);
@@ -491,7 +485,6 @@ async fn architect_advisor_legacy_rules_transition_dispatches_immediately_and_pe
         role: Some(MemberRole::Architect),
         needs: None,
         after: None,
-        for_feature: None,
         checks: None,
         blind: false,
     };

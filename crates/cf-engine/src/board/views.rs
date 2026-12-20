@@ -1,12 +1,12 @@
 use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet};
 
-use cf_ledger::{Check, Member, MemberBlock, Message, Party, PendingHandoff, Project, Task};
+use cf_ledger::{Member, MemberBlock, Message, Party, PendingHandoff, Project, Task};
 use cf_ledger::{RefusalKind, RefusalProvenance, Resolution};
 use cf_proto::board::{message_label, task_label, BOARD, PERSON};
 use cf_proto::{
-    Availability, CheckView, Coverage, LimitKind, LimitView, MessageKind, MessageView, OutcomeNeed, ProjectView,
-    RetryKey, RouteView, SlotWait, TaskOutcome, TaskRefusalView, TaskState, TaskView,
+    Availability, Coverage, LimitKind, LimitView, MessageKind, MessageView, OutcomeNeed, ProjectView, RetryKey,
+    RouteView, SlotWait, TaskOutcome, TaskRefusalView, TaskState, TaskView,
 };
 
 use super::{Board, BoardError, Caller};
@@ -146,13 +146,13 @@ fn is_in_hand_task(state: TaskState) -> bool {
     matches!(state, TaskState::Queued | TaskState::Working | TaskState::Waiting | TaskState::Done)
 }
 
-/// Structured execution outcome shown on a task view (`TO-01`): present once reported/finished/checked.
+/// Structured execution outcome shown on a task view (`TO-01`): present once reported/finished.
 fn task_outcome_shown(task: &Task) -> Option<TaskOutcome> {
-    matches!(task.state, TaskState::Done | TaskState::Finished | TaskState::Checked).then(|| task.effective_outcome())
+    matches!(task.state, TaskState::Done | TaskState::Finished).then(|| task.effective_outcome())
 }
 
 /// Of a pre-dispatch (`Backlog` or `Lined`) `task`'s `needs`, those cancelled (`BCC-04`) and those
-/// finished/checked with a non-success outcome (`TO-01`); `info_of` gives each need's
+/// finished with a non-success outcome (`TO-01`); `info_of` gives each need's
 /// `(state, effective_outcome)`, or `None` where it is gone.
 fn held_needs(
     task: &Task,
@@ -167,7 +167,7 @@ fn held_needs(
     for &need in needs {
         match info_of(need)? {
             Some((TaskState::Cancelled, _)) => cancelled.push(task_label(need)),
-            Some((TaskState::Finished | TaskState::Checked, outcome)) if outcome != TaskOutcome::Success => {
+            Some((TaskState::Finished, outcome)) if outcome != TaskOutcome::Success => {
                 outcomes.push(OutcomeNeed { id: task_label(need), outcome });
             }
             _ => {}
@@ -203,7 +203,9 @@ fn slot_wait_from(
     }
     let holders: Vec<&Member> = match (task.assignee, task.route) {
         (Some(id), _) => active_members.iter().copied().filter(|m| m.id == id).collect(),
-        (None, Some(route)) => active_members.iter().copied().filter(|m| m.holds(route.role, route.tier)).collect(),
+        (None, Some(route)) => {
+            active_members.iter().copied().filter(|m| m.holds(route.role, Some(route.tier))).collect()
+        }
         (None, None) => Vec::new(),
     };
     if holders.is_empty() {
@@ -460,12 +462,9 @@ impl Board {
     }
 
     fn task_view_inner(&self, task: &Task, settling: Option<i64>) -> Result<TaskView, BoardError> {
-        let (assignee, assignee_role) = match task.assignee {
-            Some(id) => match self.ledger.member(id)? {
-                Some(member) => (Some(member.name), Some(member.role.effective())),
-                None => (Some(format!("member-{id}")), None),
-            },
-            None => (None, None),
+        let assignee = match task.assignee {
+            Some(id) => Some(self.party_name(Party::Member(id))?),
+            None => None,
         };
         let needs_ids = self.ledger.task_dependencies_of(task.id)?;
         let all_tasks = (task.state == TaskState::Lined).then(|| self.ledger.tasks(task.project_id)).transpose()?;
@@ -503,13 +502,7 @@ impl Board {
             assignee,
             result: task.result.clone(),
             changed_at_ms: task.changed_at_ms,
-            checked: match &task.check {
-                Some(Check { what, by }) => Some(CheckView { by: self.party_name(*by)?, what: what.clone() }),
-                None => None,
-            },
             routed: task.route.map(route_view),
-            assignee_role,
-            parent_feature_id: task.parent_feature_id.map(task_label),
             needs,
             continue_from: task.continue_from_task_id.map(task_label),
             slot_wait,
@@ -562,34 +555,14 @@ impl Board {
         if raw_tasks.is_empty() || !views.iter().any(|v| v.refusal.is_some()) {
             return Ok(());
         }
-        let members: HashMap<i64, Member> =
-            self.ledger.all_members_in_project(project_id)?.into_iter().map(|m| (m.id, m)).collect();
-        let chief_id =
-            members.values().find(|m| !m.left && m.standing() && m.role == cf_proto::MemberRole::Chief).map(|m| m.id);
-        let caller_party = caller.party();
+        let Some(chief) = self.ledger.chief(project_id)? else {
+            return Ok(());
+        };
+        let caller_owns = caller.party() == Party::Member(chief.id);
         for (task, view) in raw_tasks.iter().zip(views.iter_mut()) {
-            if view.refusal.is_none() {
-                continue;
-            }
-            let held_by_coord =
-                task.assignee.and_then(|id| members.get(&id)).filter(|m| m.standing() && m.role.coordinates());
-            let owner = if let Some(holder) = held_by_coord {
-                if holder.role == cf_proto::MemberRole::Chief {
-                    Some(Party::Person)
-                } else {
-                    chief_id.map(Party::Member)
-                }
-            } else if let Some(giver) = task
-                .given_by
-                .filter(|id| members.get(id).is_some_and(|m| !m.left && m.standing() && m.role.coordinates()))
-            {
-                Some(Party::Member(giver))
-            } else {
-                chief_id.map(Party::Member)
-            };
-            if let Some(owner) = owner {
-                view.owner = Some(party_name_from_map(owner, &members));
-                view.caller_owns = owner == caller_party;
+            if task.project_id == project_id && view.refusal.is_some() {
+                view.owner = Some(chief.name.clone());
+                view.caller_owns = caller_owns;
             }
         }
         Ok(())
@@ -633,13 +606,7 @@ impl Board {
         let name = |party: Party| party_name_from_map(party, &members);
         let mut out = Vec::with_capacity(tasks.len());
         for task in tasks {
-            let (assignee, assignee_role) = match task.assignee {
-                Some(id) => match members.get(&id) {
-                    Some(member) => (Some(member.name.clone()), Some(member.role.effective())),
-                    None => (Some(format!("member-{id}")), None),
-                },
-                None => (None, None),
-            };
+            let assignee = task.assignee.map(|id| party_name_from_map(Party::Member(id), &members));
             let need_ids = deps_by_task.remove(&task.id).unwrap_or_default();
             let mut unmet_needs = false;
             for &need_id in &need_ids {
@@ -680,13 +647,7 @@ impl Board {
                 assignee,
                 result: task.result.clone(),
                 changed_at_ms: task.changed_at_ms,
-                checked: task
-                    .check
-                    .as_ref()
-                    .map(|Check { what, by }| CheckView { by: party_name_from_map(*by, &members), what: what.clone() }),
                 routed: task.route.map(route_view),
-                assignee_role,
-                parent_feature_id: task.parent_feature_id.map(task_label),
                 needs,
                 continue_from: task.continue_from_task_id.map(task_label),
                 slot_wait,
@@ -809,7 +770,7 @@ mod tests {
                 model_name: None,
                 args: &[],
                 pass: &pass,
-                tier: role.has_tier().then_some(Tier::Standard),
+                tier: role.takes_tasks().then_some(Tier::Standard),
                 roles: &[],
             };
             self.ledger().member_add(&new, 1).unwrap()
@@ -889,7 +850,7 @@ mod tests {
 
         /// A task in line on `member`'s route, and why it waits, the same alone and batched.
         fn waits(&self, member: &Member) -> Option<SlotWait> {
-            let route = cf_ledger::Route { role: member.role, tier: member.tier, asked: None };
+            let route = cf_ledger::Route { role: member.role, tier: member.tier.unwrap(), asked: None };
             let lined = self.ledger().task_add(self.project.id, "Next", "Then this.", 4).unwrap();
             self.ledger().task_set_route(lined.id, Some(route)).unwrap();
             self.ledger().task_line_up(lined.id, 4).unwrap();
@@ -994,9 +955,9 @@ mod tests {
         assert!(team.ledger().record_stop_proof(&run, NOW).unwrap());
         assert_eq!(team.availability(&w1), moving, "until the move is made");
 
-        let lead = team.member("lead1", MemberRole::Lead);
-        team.ledger().protect_stop(&team.run(&lead, None)).unwrap();
-        assert_eq!(team.availability(&lead), Availability::Stopping { task: None, to: None });
+        let counsel = team.member("c1", MemberRole::Counsel);
+        team.ledger().protect_stop(&team.run(&counsel, None)).unwrap();
+        assert_eq!(team.availability(&counsel), Availability::Stopping { task: None, to: None });
     }
 
     /// `QM-03`, `QM-07`: a block's view names its retry target (the earliest held still in hand)
@@ -1039,7 +1000,6 @@ mod tests {
     #[test]
     fn a_tasks_refusal_is_held_moving_blocked_and_moved_with_fixed_words() {
         let team = Team::new();
-        let chief = team.member("chief", MemberRole::Chief);
         let (w1, w2, w3) = (
             team.member("w1", MemberRole::Worker),
             team.member("w2", MemberRole::Worker),
@@ -1069,7 +1029,7 @@ mod tests {
             ("Out of credit", Coverage::Held { not_moved_to: Some("w2".to_owned()) })
         );
 
-        // Moved by the Chief: provenance on the task, nothing on its new holder.
+        // Moved by the person: provenance on the task, nothing on its new holder.
         let t3 = team.task(&w3);
         let w4 = team.member("w4", MemberRole::Worker);
         team.refused(&w3, Some(t3), RefusalKind::Credit, NOW);
@@ -1079,7 +1039,7 @@ mod tests {
             from_member: w3.id,
             to_member: w4.id,
             why: "reassigned",
-            asked_by: Party::Member(chief.id),
+            asked_by: Party::Person,
             run: HandoffRun::Begin(&run),
             reservation: None,
         };
@@ -1090,7 +1050,7 @@ mod tests {
         let moved = team.shown(t3).unwrap();
         assert_eq!(
             (moved.member.as_str(), moved.coverage),
-            ("w3", Coverage::Moved { to: "w4".to_owned(), by: Some("chief".to_owned()) })
+            ("w3", Coverage::Moved { to: "w4".to_owned(), by: Some(PERSON.to_owned()) })
         );
         assert_eq!(team.availability(&w4), Availability::Available);
         assert!(matches!(team.availability(&w3), Availability::Blocked { task: Some(_), .. }), "t2 still held");

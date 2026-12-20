@@ -36,7 +36,6 @@ impl Board {
         Ok(())
     }
 
-    /// Leads run in their own terminal. Workers have one terminal per task.
     fn can_return_to_queue(&self, task: &Task, holder: &Member) -> Result<bool, BoardError> {
         let id = task.id;
         if task.state != TaskState::Queued
@@ -49,11 +48,10 @@ impl Board {
             || self.ledger.switch_of(holder.id)?.is_some()
             || self.held_by_paused_spec(task)?
             || !self.ledger.task_dependencies_unfinished(id)?.is_empty()
-            || !self.ledger.tasks_of_feature(task.project_id, id)?.is_empty()
         {
             return Ok(false);
         }
-        let target = (!holder.standing()).then_some(id);
+        let target = Some(id);
         if self.ledger.latest_stop(holder.id, target)?.is_none_or(|s| s.proven_at_ms.is_none())
             || self.ledger.stop_unproven(holder.id, target)?
         {

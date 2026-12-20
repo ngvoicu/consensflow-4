@@ -207,12 +207,11 @@ describe("what the window says of an accept and of a member it was asked to chan
     expect(off({ off: "ended", held: gone })).toEqual(["Terminal closed.", gone]);
     expect(off({ off: "ended", held: "no such folder" })).toEqual(["Terminal closed.", "no such folder"]);
     expect(off({ off: "ready" })).toEqual(["No active task.", "Starts automatically when assigned a task."]);
-    expect(off({ role: "lead", off: "ready" })).toEqual(["Ready on demand.", "Starts automatically on its first feature or message."]);
-    expect(off({ role: "lead", off: "ready" })[0]).toBe("Ready on demand.");
+    expect(off({ role: "designer", off: "ready" })).toEqual(["No active task.", "Starts automatically when assigned a task."]);
     expect(off({ role: "chief", off: "ready" })[0]).toBe("Terminal closed.");
     expect(off({ role: "counsel", off: "ready" })[0]).toBe("Terminal closed.");
     expect(off({ role: "counsel", off: "paused" }, true)[0]).toBe("Project paused.");
-    expect(off({ role: "lead", off: "ready" }, true)[0]).toBe("Ready on demand.");
+    expect(off({ role: "designer", off: "ready" }, true)[0]).toBe("No active task.");
     expect(off({ stopped: true, off: "stopped" }, true)[0]).toBe("Stopped.");
   });
 
@@ -269,7 +268,7 @@ describe("the window's words", () => {
     ]);
     expect(memberNow(member({ ...off, off: "ready" }))).toEqual({ text: "Ready", lamp: "ready" });
     expect(memberNow(member({ ...off, off: "ended" }))).toEqual({ text: "Terminal closed", lamp: "out" });
-    expect(memberNow(member({ ...off, role: "lead", off: "ready" }))).toEqual({ text: "Ready", lamp: "ready" });
+    expect(memberNow(member({ ...off, role: "designer", off: "ready" }))).toEqual({ text: "Ready", lamp: "ready" });
     expect(memberNow(member({ ...off, role: "chief", off: "ended" }))).toEqual({ text: "Terminal closed", lamp: "out" });
   });
 
@@ -394,7 +393,7 @@ describe("the window's words", () => {
 
   it("words the refused attempt a task carries: its origin on a moved task, its hold on a held one (QM-A22)", () => {
     const task = (over: Partial<TaskView>): TaskView => ({
-      id: "T-21", title: "t", brief: "", state: "working", assignee: "fe2-b", result: null, changedAtMs: 0, checked: null, routed: null, ...over,
+      id: "T-21", title: "t", brief: "", state: "working", assignee: "fe2-b", result: null, changedAtMs: 0, routed: null, ...over,
     });
     const refusal = (coverage: Coverage) => ({ member: "fe2", heading: "Fable limit reached", atMs: clockAt(13, 5), coverage });
     const moved = taskRefusalWords(task({ refusal: refusal({ state: "moved", to: "fe2-b" }) }), NOW)!;
@@ -417,7 +416,7 @@ describe("the window's words", () => {
     expect(taskRefusalWords(task({ assignee: "fe2", refusal: refusal({ state: "moving", to: "fe2-b" }) }), NOW)).toMatchObject({ onHold: false, canGive: false });
     expect(plain(taskRefusalWords(task({ refusal: { ...refusal({ state: "moved", to: "fe2-b" }), atMs: clockAt(13, 5, -1) } }), NOW)!.card)).toBe("from @fe2 · Fable limit reached Tue 13:05");
     // A task that is over is not on hold, and cannot be given: only its record is kept.
-    for (const state of ["cancelled", "finished", "checked"] as const) {
+    for (const state of ["cancelled", "finished"] as const) {
       expect(taskRefusalWords(task({ state, assignee: "fe2", refusal: refusal({ state: "held" }) }), NOW)).toMatchObject({ onHold: false, canGive: false });
     }
     // An older host sends none, and a rate limit never puts one on its task.
@@ -426,7 +425,7 @@ describe("the window's words", () => {
 
   it("names each member a slot's wait rests on by that member's own heading, one to a line", () => {
     const lined = (over: Partial<TaskView> = {}): TaskView => ({
-      id: "T-5", title: "t", brief: "", state: "lined", assignee: null, result: null, changedAtMs: 0, checked: null,
+      id: "T-5", title: "t", brief: "", state: "lined", assignee: null, result: null, changedAtMs: 0,
       routed: { role: "frontend", tier: "standard", asked: null }, slotWait: { reason: "resting", member: "fe2, fe3", until_ms: clockAt(15, 40) }, ...over,
     });
     const fe2 = member({ name: "fe2", availability: { state: "resting", kind: "model", untilMs: clockAt(15, 40) }, limit: { kind: "model", heading: "Model unavailable", pauseUntilMs: clockAt(15, 40) } });
@@ -473,7 +472,7 @@ describe("the window's words", () => {
     expect(runsNow(member({ harness: "pi", startedOn: "claude" }))).toBe("Running Claude Code");
     // A member that runs what it is set to says nothing of it.
     expect(runsNow(member({}))).toBeNull();
-    // A Chief or a lead changed within its harness: its terminal is started again once at rest.
+    // A Chief or Counsel changed within its harness: its terminal is started again once at rest.
     const atRest = member({ harness: "pi", model: "big", effort: "high", startedOn: "pi (small · low)", restartsAtRest: true });
     expect(memberLine(atRest)).toBe("Pi · big · high (restarts after turn)");
     expect(runsNow(atRest)).toBe("Running Pi · small · low");
@@ -489,11 +488,12 @@ describe("the window's words", () => {
 });
 
 describe("a task given by role and tier", () => {
-  const task = (over: Partial<TaskView>): TaskView => ({ id: "T-2", title: "Review B", brief: "", state: "lined", assignee: null, result: null, changedAtMs: 0, checked: null, routed: null, ...over });
+  const task = (over: Partial<TaskView>): TaskView => ({ id: "T-2", title: "Review B", brief: "", state: "lined", assignee: null, result: null, changedAtMs: 0, routed: null, ...over });
 
   it("waits, while its slot's member is busy, in the slot's line, and says whose: the one member of the slot", () => {
     expect(stateWords(task({ routed: { role: "reviewer", tier: "complex", asked: "critical" } }))).toBe("Queued for complex reviewer");
-    expect(stateWords(task({ routed: { role: "lead", tier: null, asked: null } }))).toBe("Queued for lead");
+    expect(stateWords(task({ routed: { role: "designer", tier: "standard", asked: null } }))).toBe("Queued for standard designer");
+    expect(stateWords(task({ routed: { role: "designer", tier: "complex", asked: "critical" } }))).toBe("Queued for complex designer");
     expect(stateWords(task({ assignee: "w1" }), member({ name: "w1" }))).toBe("Queued for @w1");
     expect(stateWords(task({}))).toBe("Queued");
   });
@@ -515,7 +515,7 @@ describe("a task given by role and tier", () => {
 });
 
 describe("a task waiting for an answer", () => {
-  const task = (over: Partial<TaskView>): TaskView => ({ id: "T-3", title: "Ask", brief: "", state: "waiting", assignee: "w1", result: null, changedAtMs: 0, checked: null, routed: null, ...over });
+  const task = (over: Partial<TaskView>): TaskView => ({ id: "T-3", title: "Ask", brief: "", state: "waiting", assignee: "w1", result: null, changedAtMs: 0, routed: null, ...over });
   const queued = task({ answerQueued: true });
   const terminal = { task: "T-3", paneId: "p3", running: true, status: { state: "idle", msg: "private details" }, held: null } as const;
 
@@ -550,7 +550,7 @@ describe("how long a task has been in its state", () => {
   const MIN = 60 * SEC;
   const HOUR = 60 * MIN;
   const DAY = 24 * HOUR;
-  const task = (over: Partial<TaskView>): TaskView => ({ id: "T-4", title: "t", brief: "", state: "working", assignee: "w1", result: null, changedAtMs: NOW, checked: null, routed: null, ...over });
+  const task = (over: Partial<TaskView>): TaskView => ({ id: "T-4", title: "t", brief: "", state: "working", assignee: "w1", result: null, changedAtMs: NOW, routed: null, ...over });
   /** The age said of a task that came to its state `ms` ago. */
   const aged = (ms: number) => taskAge(task({ changedAtMs: NOW - ms }), NOW)!;
 
@@ -588,18 +588,18 @@ describe("how long a task has been in its state", () => {
     const tip = (over: Partial<TaskView>) => taskAge(task(over), NOW)!.title;
     expect(tip({ changedAtMs: clockAt(14, 46) })).toBe("Working since 14:46");
     expect(tip({ state: "lined", changedAtMs: clockAt(13, 5, -1) })).toBe("Queued since Tue 13:05");
-    expect(tip({ state: "reopened", changedAtMs: clockAt(9, 30, -20) })).toBe("Reopened since 24 Dec 2026 09:30");
+    expect(tip({ state: "working", changedAtMs: clockAt(9, 30, -20) })).toBe("Working since 24 Dec 2026 09:30");
     expect((["backlog", "queued", "waiting", "done"] as const).map((state) => tip({ state, changedAtMs: clockAt(14, 46) }))).toEqual([
       "Backlog since 14:46", "Queued since 14:46", "Waiting since 14:46", "Done since 14:46",
     ]);
   });
 
-  it("says none of a finished, checked or cancelled task, nor of one whose time the host has not set", () => {
-    for (const state of ["finished", "checked", "cancelled"] as const) {
+  it("says none of a finished or cancelled task, nor of one whose time the host has not set", () => {
+    for (const state of ["finished", "cancelled"] as const) {
       expect([state, taskAge(task({ state, changedAtMs: NOW - HOUR }), NOW)]).toEqual([state, null]);
     }
     expect(taskAge(task({ changedAtMs: 0 }), NOW)).toBeNull();
-    for (const state of ["backlog", "lined", "queued", "working", "waiting", "done", "reopened"] as const) {
+    for (const state of ["backlog", "lined", "queued", "working", "waiting", "done"] as const) {
       expect([state, taskAge(task({ state, changedAtMs: NOW - HOUR }), NOW)?.text]).toEqual([state, "1h"]);
     }
   });

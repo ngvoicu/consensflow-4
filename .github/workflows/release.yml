@@ -1196,7 +1196,7 @@ jobs:
           cat > "$NOTES" <<EOF
           # ConsensFlow 4 ($TAG)
 
-          Decoupled Rust host (\`cf-host\` + \`cf4\`), real PTY terminals for six coding-agent harnesses (\`claude\`, \`codex\`, \`pi\`, \`devin\`, \`muse\`, \`agy\`) with zero screen-scraping and zero writes to user harness settings, multi-lead coordination with atomic handover, and SSH Remote Machines.
+          Decoupled Rust host (\`cf-host\` + \`cf4\`), real PTY terminals for six coding-agent harnesses (\`claude\`, \`codex\`, \`pi\`, \`devin\`, \`muse\`, \`agy\`) with zero screen-scraping and zero writes to user harness settings, Chief-led coordination with standing Counsel, and SSH Remote Machines.
 
           ## Desktop Downloads
 

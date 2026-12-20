@@ -1,12 +1,7 @@
-use cf_ledger::{Member, NewMember, NewMessage, Party, Project, Task};
-use cf_proto::board::{message_label, task_label, BOARD, PERSON};
-use cf_proto::{MemberRole, MessageKind, TaskState, Tier};
-
-use super::{
-    image_designer_runs, kind_word, member_name_is_plain, refused, require_selectable_role, slot_taken, state_word,
-    Board, BoardError, Caller, MemberRemoval, Runs,
-};
-use crate::text;
+use super::{member_name_is_plain, refused, require_selectable_role, slot_taken, Board, BoardError, Caller, Runs};
+use cf_ledger::{Member, NewMember, Project};
+use cf_proto::board::{task_label, BOARD, PERSON};
+use cf_proto::{MemberRole, TaskState, Tier};
 
 impl Board {
     /// The project's Chief. Every project is made with one and keeps it, whether or not its
@@ -95,9 +90,6 @@ impl Board {
                 }
                 self.ledger.member_rename(member.id, next)?;
             }
-            if member.role == MemberRole::Designer {
-                image_designer_runs(runs.harness, runs.model, runs.effort)?;
-            }
             self.ledger.member_change(member.id, runs.harness, runs.model, runs.effort, runs.model_name, runs.args)?;
             // On another harness it starts afresh: a conversation of the harness it ran before is
             // not taken up on the one it runs next. Within its harness, its conversations go on
@@ -112,17 +104,17 @@ impl Board {
         })
     }
 
-    /// The Chief or a lead the person asks to switch: by its name. A member that takes tasks
+    /// The Chief or Counsel the person asks to switch: by its name. A member that takes tasks
     /// is not switched: what it runs on is changed in Project settings.
     pub fn member_to_switch(&self, caller: &Caller, project: &Project, name: &str) -> Result<Member, BoardError> {
-        Self::person_only(caller, "switch a Chief, lead, or Counsel")?;
+        Self::person_only(caller, "switch a Chief or Counsel")?;
         let member = self
             .ledger
             .member_by_name(project.id, name)?
             .ok_or_else(|| BoardError::NotFound(format!("no team member is named {name}")))?;
         if !member.standing() {
             return Err(BoardError::Refused(format!(
-                "only the Chief, a lead, or Counsel is switched; {name} is not a standing seat: change what it runs on in Project settings \
+                "only the Chief or Counsel is switched; {name} is not a standing seat: change what it runs on in Project settings \
                  (cf4 team change {name} …)"
             )));
         }
@@ -152,9 +144,9 @@ impl Board {
                 .ledger
                 .member_by_name(project.id, name)?
                 .ok_or_else(|| BoardError::NotFound(format!("no team member is named {name}")))?;
-            if !member.role.has_tier() {
+            if !member.role.takes_tasks() {
                 return refused(format!(
-                    "a {} has no work tier: a tier is a member's that takes tasks ({}), but an image designer's",
+                    "a {} has no work tier: tiers apply to roles that take tasks ({})",
                     member.role.name(),
                     MemberRole::taking_words()
                 ));
@@ -189,7 +181,7 @@ impl Board {
     }
 
     /// Adds a member of a tier: one that takes tasks has one (standard when none is named), a
-    /// Chief or a lead none. A task that waits in the line of its role and tier goes to it at
+    /// Chief or Counsel none. A task that waits in the line of its role and tier goes to it at
     /// once.
     #[allow(clippy::too_many_arguments)]
     pub fn member_add_tiered(
@@ -224,17 +216,14 @@ impl Board {
         let Runs { harness, model, effort, model_name, args } = *runs;
         Self::person_only(caller, "add a team member")?;
         require_selectable_role(role)?;
-        if !role.has_tier() && tier.is_some() {
+        if !role.takes_tasks() && tier.is_some() {
             return refused(format!(
-                "a {} has no work tier: a tier is a member's that takes tasks ({}), but an image designer's",
+                "a {} has no work tier: tiers apply to roles that take tasks ({})",
                 role.name(),
                 MemberRole::taking_words()
             ));
         }
-        if role == MemberRole::Designer {
-            image_designer_runs(harness, model, effort)?;
-        }
-        let tier = role.has_tier().then(|| tier.unwrap_or_default());
+        let tier = role.takes_tasks().then(|| tier.unwrap_or_default());
         if !member_name_is_plain(name) {
             return refused(format!(
                 "a team member's name is lowercase letters, digits and dashes, and not {PERSON:?} or \
@@ -295,7 +284,6 @@ impl Board {
         role: MemberRole,
         tier: Option<Tier>,
     ) -> Result<Vec<Member>, BoardError> {
-        let tier = role.has_tier().then(|| tier.unwrap_or_default());
         Ok(self.ledger.members(project_id)?.into_iter().filter(|member| member.holds(role, tier)).collect())
     }
 
@@ -308,40 +296,18 @@ impl Board {
         tier: Option<Tier>,
     ) -> Result<(), BoardError> {
         let role = role.effective();
-        let at = role.has_tier().then(|| tier.unwrap_or_default());
         let limit = role.slot_cap();
         let others: Vec<Member> =
-            self.holders(project_id, role, at)?.into_iter().filter(|holder| Some(holder.id) != except).collect();
+            self.holders(project_id, role, tier)?.into_iter().filter(|holder| Some(holder.id) != except).collect();
         if others.len() >= limit {
-            return Err(slot_taken(role, at, &others));
+            return Err(slot_taken(role, tier, &others));
         }
         Ok(())
     }
 
     /// The person may remove one member once their active work is settled.
     pub fn member_remove(&self, caller: &Caller, project: &Project, name: &str) -> Result<Member, BoardError> {
-        Ok(self.member_remove_with(caller, project, name, None)?.member)
-    }
-
-    /// As [`Board::member_remove`]. Nothing is handed over on a fire (`LFG-02`): `handover_to`,
-    /// from an old app or `--handover`, is refused for every role, and a member that holds work
-    /// is not taken off while it holds it. One that takes tasks goes once what it holds is
-    /// accepted; a Lead once it holds no active or queued work, owns an open
-    /// task it gave, or has a question waiting on it. The person's alone.
-    pub fn member_remove_with(
-        &self,
-        caller: &Caller,
-        project: &Project,
-        name: &str,
-        handover_to: Option<&str>,
-    ) -> Result<MemberRemoval, BoardError> {
         Self::person_only(caller, "take a team member off the team")?;
-        if handover_to.is_some() {
-            return refused(
-                "handover on removal (--handover) is no longer supported: use Switch to change a Lead's model or \
-                 harness, or Vacation to drain a Lead before firing it",
-            );
-        }
         self.ledger.atomic(|| {
             let member = self
                 .ledger
@@ -349,9 +315,6 @@ impl Board {
                 .ok_or_else(|| BoardError::NotFound(format!("no team member is named {name}")))?;
             if member.role == MemberRole::Chief {
                 return refused("a project keeps its Chief: change what it runs on with cf4 team switch");
-            }
-            if member.role == MemberRole::Lead {
-                return self.remove_free_lead(project, member);
             }
             if let Some(task) = self.ledger.tasks(project.id)?.into_iter().find(|task| {
                 task.assignee == Some(member.id)
@@ -375,130 +338,8 @@ impl Board {
             }
             self.ledger.member_leave(member.id, self.now())?;
             self.place_waiting(project.id)?;
-            Ok(MemberRemoval { member, handed_over_to: None, handed_over_tasks: 0, handed_over_messages: 0 })
+            Ok(member)
         })
-    }
-
-    /// Give the departing Lead's backlog and pending mail to the Chief.
-    fn remove_free_lead(&self, project: &Project, member: Member) -> Result<MemberRemoval, BoardError> {
-        let tasks = self.ledger.tasks(project.id)?;
-        self.refuse_while_busy(&member, &tasks)?;
-        let backlog: Vec<&Task> =
-            tasks.iter().filter(|task| task.state == TaskState::Backlog && task.given_by == Some(member.id)).collect();
-        let mut read_here = Vec::new();
-        let mut waiting = Vec::new();
-        for message in self.ledger.unread_for_member(member.id)? {
-            if !self.board_note_waits(&message)?
-                || (message.kind == MessageKind::Question && !self.question_waits(&message)?)
-            {
-                read_here.push(message.id);
-            } else {
-                waiting.push(message);
-            }
-        }
-        waiting.sort_by_key(|message| message.id);
-
-        let now = self.now();
-        self.ledger.mark_read(&read_here, now)?;
-        if !backlog.is_empty() || !waiting.is_empty() {
-            self.leave_to_chief(project, &member, &backlog, &waiting)?;
-        }
-        self.ledger.switch_clear(member.id)?;
-        self.ledger.member_leave(member.id, now)?;
-        self.dispatch_all_free_slots(project.id)?;
-        Ok(MemberRemoval { member, handed_over_to: None, handed_over_tasks: 0, handed_over_messages: 0 })
-    }
-
-    /// Refuses removal while the Lead holds a task that is not
-    /// finished, owns an open task it gave, or has a question waiting on it: the first of them.
-    fn refuse_while_busy(&self, who: &Member, tasks: &[Task]) -> Result<(), BoardError> {
-        let holds = tasks.iter().find(|task| {
-            task.assignee == Some(who.id)
-                && matches!(
-                    task.state,
-                    TaskState::Queued
-                        | TaskState::Working
-                        | TaskState::Waiting
-                        | TaskState::Lined
-                        | TaskState::Reopened
-                        | TaskState::Done
-                )
-        });
-        if let Some(task) = holds {
-            return refused(format!(
-                "{} holds {} still: a Lead is fired once it holds no active or queued work",
-                who.name,
-                task_label(task.id)
-            ));
-        }
-        let owns = tasks.iter().find(|task| {
-            task.given_by == Some(who.id)
-                && !matches!(
-                    task.state,
-                    TaskState::Finished | TaskState::Checked | TaskState::Cancelled | TaskState::Backlog
-                )
-        });
-        if let Some(task) = owns {
-            return refused(format!(
-                "{} owns {} still: a Lead is fired once its delegated tasks are finished or cancelled",
-                who.name,
-                task_label(task.id)
-            ));
-        }
-        for question in self.ledger.unanswered_questions_to(who.id)? {
-            if self.question_waits(&question)? {
-                return refused(format!(
-                    "{} has unanswered question {}: answer it before firing",
-                    who.name,
-                    message_label(question.id)
-                ));
-            }
-        }
-        Ok(())
-    }
-
-    /// Gives what a fired Lead leaves, its backlog tasks and waiting messages, to the Chief, and
-    /// tells it so in one note.
-    fn leave_to_chief(
-        &self,
-        project: &Project,
-        member: &Member,
-        backlog: &[&Task],
-        waiting: &[cf_ledger::Message],
-    ) -> Result<(), BoardError> {
-        let chief = self.chief_of(project.id)?.id;
-        let mut task_lines = Vec::with_capacity(backlog.len());
-        for task in backlog {
-            self.ledger.task_set_given_by(task.id, Some(chief))?;
-            task_lines.push(format!("{} ({}): {}", task_label(task.id), state_word(task.state), task.title));
-        }
-        let ids: Vec<i64> = waiting.iter().map(|message| message.id).collect();
-        self.ledger.messages_transfer_to(&ids, Some(chief))?;
-        let mut message_lines = Vec::with_capacity(waiting.len());
-        for message in waiting {
-            let from = self.party_name(message.from)?;
-            let first = message.body.lines().next().unwrap_or("").trim();
-            message_lines.push(format!(
-                "{} ({} from {from}): {first}",
-                message_label(message.id),
-                kind_word(message.kind)
-            ));
-        }
-        let body = text::coordinator_removal_handover(member.role, &member.name, &[], &task_lines, &message_lines);
-        self.send(
-            &NewMessage {
-                project_id: project.id,
-                to: Party::Member(chief),
-                from: Party::Board,
-                task_id: None,
-                kind: MessageKind::Handover,
-                body: &body,
-                reply_to: None,
-                subject_member_id: Some(member.id),
-            },
-            self.now(),
-        )?;
-        Ok(())
     }
 
     /// A timed rest for model availability or repeated harness errors.

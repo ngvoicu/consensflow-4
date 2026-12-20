@@ -7,16 +7,11 @@ import type { RecoveryContext } from "./RecoveryActions";
 import { cardsOf, TerminalCard } from "./TerminalCard";
 
 /**
- * Far-right Terminals column for revealed Leads and task-taking workers.
- *
- * Stays mounted (with HTML `hidden` / `display: none` when closed) so running Leads that are
- * not currently revealed remain mounted in the exact same React list (`hidden` per card) —
- * preserving single-attach / zero-unmount across Show/Hide and column open/close (`#17`, `#30`).
+ * Far-right Terminals column for revealed task-taking workers.
  */
 export function TerminalsColumn({
   bridge,
   board,
-  leads = [],
   shown,
   workers,
   open = true,
@@ -37,13 +32,11 @@ export function TerminalsColumn({
 }: {
   bridge: Bridge;
   board: BoardView;
-  /** Standing Leads mounted in this column (hidden via CSS when not in `shown`). */
-  leads?: MemberView[];
   /** Member names explicitly revealed via the eye icon. */
   shown: readonly string[];
   /** Revealed taking-role members. */
   workers: MemberView[];
-  /** False while no member is revealed: hides the entire column without unmounting Lead panes. */
+  /** False while no worker is revealed: hides the entire column. */
   open?: boolean;
   since: number;
   hostId?: string | undefined;
@@ -62,16 +55,13 @@ export function TerminalsColumn({
 }) {
   const stackRef = useRef<HTMLDivElement>(null);
   const counsels = board.members.filter((m) => m.role === "counsel");
-  const shownSet = new Set(shown);
-  const mountedLeads = leads.filter((lead) => (shownSet.has(lead.name) || lead.paneId !== null));
-  const visibleLeadCount = mountedLeads.filter((lead) => shownSet.has(lead.name)).length;
   const workerCards = cardsOf(workers);
-  const visibleCount = visibleLeadCount + workerCards.length;
+  const visibleCount = workerCards.length;
 
   // Scroll revealed card into view without stealing keyboard focus (`#31`).
   useEffect(() => {
     if (!open || !reveal || collapsed) return;
-    if (!shownSet.has(reveal.member)) return;
+    if (!shown.includes(reveal.member)) return;
     const frame = requestAnimationFrame(() => {
       const sel = `.terminal-card[data-member="${CSS.escape(reveal.member)}"]${reveal.task !== null ? `[data-task="${CSS.escape(reveal.task)}"]` : ""}`;
       const card =
@@ -104,30 +94,6 @@ export function TerminalsColumn({
         </button>
       ) : null}
       <div className="col-body terminals-stack" ref={stackRef}>
-        {mountedLeads.map((lead) => (
-          <TerminalCard
-            key={lead.name}
-            bridge={bridge}
-            project={board.project.slug}
-            paused={board.project.paused}
-            archived={Boolean(board.project.archived)}
-            member={lead}
-            counsels={counsels}
-            hidden={!shownSet.has(lead.name)}
-            since={since}
-            hostId={hostId}
-            bootId={bootId}
-            isRemote={isRemote}
-            lit={lit === lead.name}
-            onKeys={() => {
-              onFocusColumn();
-              onLit(lead.name);
-            }}
-            onHide={() => onHide(lead.name)}
-            onChanged={onChanged}
-            recovery={recovery}
-          />
-        ))}
         {workerCards.map(({ key, member, terminal }) => (
           <TerminalCard
             key={key}

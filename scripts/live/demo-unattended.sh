@@ -21,8 +21,8 @@
 # The board does no git: nothing is copied, merged or committed by it. The scratch project
 # is a plain folder.
 #
-# There is no lead yet: the Chief does here what a lead will do for its feature (delegate,
-# review, check, accept), and nobody above it checks its work a second time.
+# The Chief coordinates directly (delegate, review, accept), and nobody above it checks its
+# work a second time.
 #
 # Everything happens in a scratch folder this script makes and names at the end. None of your
 # harness settings are read or changed. In the scratch folder only, both are started so

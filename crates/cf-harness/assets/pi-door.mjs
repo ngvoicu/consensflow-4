@@ -5,8 +5,8 @@
 // streaming. It also adds the board's MCP server for this session, beside the person's own,
 // and, where the board keeps the conversation (CF4_BIN), tells the host the session each
 // `session_start` is in: Pi 1.9.0 reloads its extensions on `/new`, `/resume` and `/fork`
-// and starts the session again, with no event of its own for a switch. For a Chief, a lead or a
-// Counsel (CF4_TURN), it hands each turn, as it starts, what changed of the team since the
+// and starts the session again, with no event of its own for a switch. For the Chief and Counsel
+// (CF4_TURN), each turn starts with a summary of team changes since the
 // session was last told (`cf4 session-role --turn`).
 // CF4_DOOR and CF4_MCP are taken out of Pi's environment as they are read: another Pi started
 // from this one (a sub-agent of an extension's) gets neither this door's lines nor the board's MCP

@@ -95,7 +95,7 @@ mod runs {
     #[tokio::test]
     async fn qm_a28_no_effect_and_stale_done_observed() {
         for why in ["stopped", "paused", "closing", "new turn"] {
-            let e = Ends::new(MemberRole::Lead);
+            let e = Ends::new(MemberRole::Counsel);
             let ledger = e.rt.board.ledger();
             let pane = e.pane(e.key);
             let before = [e.queue(e.key, "one"), e.queue(e.key, "two")];
@@ -151,13 +151,10 @@ mod runs {
 
     #[tokio::test]
     async fn one_automatic_attempt_at_reset_for_each_role_and_none_after_another_refusal() {
-        for role in [MemberRole::Chief, MemberRole::Lead, MemberRole::Worker] {
+        for role in [MemberRole::Chief, MemberRole::Counsel, MemberRole::Worker] {
             let clock = Arc::new(ManualClock::at(NOW));
             let e = Ends::by_clock(role, clock.clone());
             let ledger = e.rt.board.ledger();
-            if role == MemberRole::Lead {
-                routed_task_on(&e.rt, &e.project, &e.member());
-            }
             let pane = e.pane(e.key);
             fail(&e, &pane);
             let block = ledger.member_block(e.seat).unwrap().unwrap();
@@ -176,7 +173,10 @@ mod runs {
             let failed = ledger.member_block(e.seat).unwrap().unwrap();
             assert_eq!(failed.incident, block.incident);
             assert!(failed.attempt.is_none() && failed.scheduled.is_none());
-            assert_eq!(ledger.unread_for_person(e.project.id).unwrap().len(), 1);
+            // Automatic recovery alerts for Chief or a held task, never an idle Counsel.
+            let expected = usize::from(role != MemberRole::Counsel);
+            assert_eq!(ledger.unread_for_person(e.project.id).unwrap().len(), expected, "{role:?}");
+            assert_eq!(failed.told, expected == 1);
             clock.advance(2000);
             e.rt.run_due_retries();
             assert_eq!(e.launches().len(), 1);
@@ -694,20 +694,18 @@ mod runs {
     }
 
     #[tokio::test]
-    async fn a_lead_block_tracks_its_feature_and_preserves_every_unread_note() {
-        let e = Ends::new(MemberRole::Lead);
+    async fn a_counsel_block_has_no_task_and_preserves_every_unread_note() {
+        let e = Ends::new(MemberRole::Counsel);
         let l = e.rt.board.ledger();
-        let task = routed_task_on(&e.rt, &e.project, &e.member()).task.unwrap();
         let pane = e.pane(e.key);
         let before = [e.queue(e.key, "one"), e.queue(e.key, "two")];
         fail(&e, &pane);
         pane.assert_ended();
         let block = l.member_block(e.seat).unwrap().unwrap();
-        assert_eq!(block.task_id, Some(task));
+        assert_eq!(block.task_id, None);
         assert!(!block.told);
         assert_eq!(block.scheduled.unwrap().source, cf_ledger::RetrySource::Automatic);
         assert!(l.unread_for_person(e.project.id).unwrap().is_empty());
-        assert_eq!(l.task(task).unwrap().unwrap().assignee, Some(e.seat));
         assert!(l.latest_stop(e.seat, None).unwrap().unwrap().proven_at_ms.is_some());
         assert_eq!(queued(&e), before);
         let next = e.queue(e.key, "more context");
@@ -734,7 +732,7 @@ mod runs {
 
     #[tokio::test]
     async fn idle_standing_seats_can_read_a_retry_nudge_and_recover() {
-        for role in [MemberRole::Chief, MemberRole::Lead, MemberRole::Counsel] {
+        for role in [MemberRole::Chief, MemberRole::Counsel] {
             let e = Ends::new(role);
             let ledger = e.rt.board.ledger();
             block_on(ledger, e.key);
@@ -760,7 +758,7 @@ mod runs {
 
     #[tokio::test]
     async fn only_a_current_retry_turn_that_read_work_can_recover_the_member() {
-        for role in [MemberRole::Worker, MemberRole::Lead] {
+        for role in [MemberRole::Worker, MemberRole::Counsel] {
             let e = Ends::new(role);
             let ledger = e.rt.board.ledger();
             let original = e.pane(e.key);
@@ -928,7 +926,7 @@ mod runs {
 
     #[tokio::test]
     async fn a_clean_turn_from_a_retired_attempt_cannot_announce_recovery() {
-        let e = Ends::new(MemberRole::Lead);
+        let e = Ends::new(MemberRole::Counsel);
         let l = e.rt.board.ledger();
         let original = e.pane(e.key);
         e.queue(e.key, "resume");

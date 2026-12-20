@@ -20,7 +20,6 @@ read: string | null,
  */
 args: Array<string>, 
 /**
- * For a member that takes tasks: its work tier; standard when none is named. A Chief and
- * a lead have none.
+ * Work tier for a member that takes tasks. Defaults to Standard. Chief and Counsel have none.
  */
 tier: Tier | null, };

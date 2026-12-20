@@ -26,7 +26,7 @@ export const COLUMNS: Array<{ state: TaskState; title: string }> = [
 
 /** Maps fine-grained task state to its Kanban column. */
 export function columnOf(state: TaskState): TaskState {
-  return state === "checked" || state === "cancelled" ? "finished" : state === "reopened" ? "working" : state === "lined" ? "queued" : state;
+  return state === "cancelled" ? "finished" : state === "lined" ? "queued" : state;
 }
 
 /** How a task came out, when that was not a success (`TO-01`): what its badge says. */
@@ -35,9 +35,9 @@ export function shortfall(task: TaskView | undefined): Shortfall | null {
   return task?.outcome === "partial" || task?.outcome === "blocked" ? task.outcome : null;
 }
 
-/** Done still awaits acceptance. Only a finished or checked success satisfies a need, as the host has it. */
+/** Done still awaits acceptance. Only a finished success satisfies a need, as the host has it. */
 export function satisfiesNeed(task: TaskView | undefined): boolean {
-  return (task?.state === "finished" || task?.state === "checked") && !shortfall(task);
+  return task?.state === "finished" && !shortfall(task);
 }
 
 /**
@@ -46,7 +46,7 @@ export function satisfiesNeed(task: TaskView | undefined): boolean {
  */
 function needHold(task: TaskView | undefined): "cancelled" | Shortfall | null {
   if (task?.state === "cancelled") return "cancelled";
-  return task?.state === "finished" || task?.state === "checked" ? shortfall(task) : null;
+  return task?.state === "finished" ? shortfall(task) : null;
 }
 
 /** Keep a prerequisite that holds the task visible even when the list is shortened on a card. */
@@ -73,21 +73,17 @@ export function heldNeeds(task: TaskView): string[] {
   ];
 }
 
-/** Whether a task is currently held in hand (not lined, finished, checked, reopened, or cancelled). */
+/** Whether a task is currently held in hand (not lined, finished, or cancelled). */
 export function inHand(task: TaskView): boolean {
-  return task.state !== "lined" && task.state !== "finished" && task.state !== "checked" && task.state !== "reopened" && task.state !== "cancelled";
+  return task.state !== "lined" && task.state !== "finished" && task.state !== "cancelled";
 }
 
 /** Human-readable task state badge label. */
 export function stateWords(task: TaskView, holder?: MemberView | null, shownNeeds: readonly string[] = []): string {
   switch (task.state) {
-    case "checked":
-      return task.checked?.by === "you" ? "Checked by you" : "Checked by Chief";
-    case "reopened":
-      return "Reopened";
     case "lined": {
       // An unassigned route can already be in a worker's row. A route kept as `advisor` is the architects'.
-      const route = task.routed && [task.routed.tier, effectiveRole(task.routed.role)].filter(Boolean).join(" ");
+      const route = task.routed && `${task.routed.tier} ${effectiveRole(task.routed.role)}`;
       const target = task.assignee ? `@${task.assignee}` : route;
       const after = task.continueFrom && !shownNeeds.includes(task.continueFrom) ? ` (after ${task.continueFrom})` : "";
       return `Queued${target ? ` for ${target}` : ""}${after}`;
@@ -110,7 +106,7 @@ export function stateWords(task: TaskView, holder?: MemberView | null, shownNeed
       }
     }
     case "finished":
-      return holder?.role === "lead" ? "Finished by lead" : "Finished";
+      return "Finished";
     case "cancelled":
       return "Cancelled";
     default:
@@ -183,8 +179,8 @@ export interface TaskAge {
 /**
  * The age of an unfinished task's state, counted from `changedAtMs`, which the host sets anew
  * each time the task's state or its member changes. Minutes are told for a day and hours after
- * it, so the words change once a minute, then once an hour. None for a finished, checked or
- * cancelled task, nor for one whose time the host has not set.
+ * it, so the words change once a minute, then once an hour. None for a finished or cancelled
+ * task, nor for one whose time the host has not set.
  */
 export function taskAge(task: TaskView, nowMs: number): TaskAge | null {
   if (task.changedAtMs <= 0 || columnOf(task.state) === "finished") return null;
@@ -192,7 +188,7 @@ export function taskAge(task: TaskView, nowMs: number): TaskAge | null {
   const age = Math.max(0, nowMs - task.changedAtMs);
   const step = age < DAY_MS ? MINUTE_MS : HOUR_MS;
   const steps = Math.floor(age / step);
-  const state = task.state === "reopened" ? "Reopened" : (COLUMNS.find((column) => column.state === columnOf(task.state))?.title ?? task.state);
+  const state = COLUMNS.find((column) => column.state === columnOf(task.state))?.title ?? task.state;
   return {
     text: ageText(steps * step),
     title: `${state} since ${clockTime(task.changedAtMs, nowMs).text}`,
@@ -736,9 +732,7 @@ export function notRunningWords(member: MemberView, paused = false, whole = memb
       return ["Project paused.", heldBesideLink(member, whole) ?? ""];
     }
     if (member.off === "ready") {
-      return member.role === "lead"
-        ? ["Ready on demand.", "Resume the project; this lead starts on its first feature or message."]
-        : ["No active task.", "Resume the project; a terminal opens automatically when assigned a task."];
+      return ["No active task.", "Resume the project; a terminal opens automatically when assigned a task."];
     }
     return ["Project paused.", "Resume the project to start this terminal."];
   }
@@ -758,13 +752,8 @@ export function notRunningWords(member: MemberView, paused = false, whole = memb
   if (member.off === "starting") {
     return ["Starting…", member.held ?? "Waiting for terminal to start."];
   }
-  if (member.off === "ready") {
-    if (member.role === "lead") {
-      return ["Ready on demand.", member.held ?? "Starts automatically on its first feature or message."];
-    }
-    if (member.role !== "chief" && member.role !== "counsel") {
-      return ["No active task.", member.held ?? "Starts automatically when assigned a task."];
-    }
+  if (member.off === "ready" && member.role !== "chief" && member.role !== "counsel") {
+    return ["No active task.", member.held ?? "Starts automatically when assigned a task."];
   }
   return ["Terminal closed.", member.held ?? "Starts automatically when a message arrives."];
 }

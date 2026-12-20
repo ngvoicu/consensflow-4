@@ -1,4 +1,4 @@
-//! `BCC-05` / `BCC-A6`: a Chief, a lead or a Counsel sees the team it may see before it acts on
+//! `BCC-05` / `BCC-A6`: a Chief or a Counsel sees the team it may see before it acts on
 //! its next turn: told by the turn's own hook (`TeamNews`, `cf4 session-role --turn`) whether the
 //! person typed or the board did, or with its next read; once, in whichever order; the whole team
 //! in a conversation told none yet, and what changed since in one it was. An idle seat is never
@@ -130,7 +130,7 @@ fn add(name: &str, role: MemberRole) -> BoardCall {
     BoardCall::MemberAdd {
         name: name.into(),
         role,
-        tier: role.has_tier().then_some(Tier::Standard),
+        tier: role.takes_tasks().then_some(Tier::Standard),
         harness: "mock".into(),
         model: None,
         effort: None,
@@ -151,10 +151,10 @@ fn untouched(rt: &BoardRuntime, key: PaneKey) -> (Telling, bool, bool, Vec<i64>)
     (telling.0, telling.1, telling.2, unread)
 }
 
-/// Two Leads hired while the Chief sits idle: no message is written, nothing is typed and no
+/// Two Designers hired while the Chief sits idle: no message is written, nothing is typed and no
 /// turn is started for it. Its next turn's hook is handed both, in one news, once.
 #[tokio::test]
-async fn two_leads_hired_on_an_idle_chief_are_its_next_turns_news_and_wake_nothing() {
+async fn two_designers_hired_on_an_idle_chief_are_its_next_turns_news_and_wake_nothing() {
     let tmp = tempfile::tempdir().unwrap();
     let rt = make_runtime(tmp.path(), Arc::new(ManualClock::at(10_000)));
     let (p, chief, key) = told_chief(&rt, tmp.path());
@@ -162,17 +162,17 @@ async fn two_leads_hired_on_an_idle_chief_are_its_next_turns_news_and_wake_nothi
     let before = untouched(&rt, key);
     let messages = rt.board.ledger().messages_of(p.id).unwrap().len();
 
-    rt.handle(None, Some("p"), None, None, add("lead1", MemberRole::Lead)).unwrap();
-    rt.handle(None, Some("p"), None, None, add("lead2", MemberRole::Lead)).unwrap();
+    rt.handle(None, Some("p"), None, None, add("d1", MemberRole::Designer)).unwrap();
+    rt.handle(None, Some("p"), None, None, add("d2", MemberRole::Designer)).unwrap();
     rt.step(key);
     assert_eq!(untouched(&rt, key), before, "an idle Chief is neither woken nor typed to");
     assert_eq!(rt.board.ledger().messages_of(p.id).unwrap().len(), messages, "no message written");
     assert_eq!(rt.board.ledger().turn_under_way(chief.id).unwrap(), None);
 
-    let news = turn_starts(&rt, "rg-chief").expect("both Leads, told as the turn starts");
+    let news = turn_starts(&rt, "rg-chief").expect("both Designers, told as the turn starts");
     assert!(news.starts_with("The team changed since you last saw it:\n"), "{news}");
-    assert!(news.contains("\n+ @lead1: lead") && news.contains("\n+ @lead2: lead"), "{news}");
-    assert!(news.contains("Staffed roles now: chief, lead, worker."), "{news}");
+    assert!(news.contains("\n+ @d1: designer (standard)") && news.contains("\n+ @d2: designer (standard)"), "{news}");
+    assert!(news.contains("Staffed roles now:") && news.contains("designer"), "{news}");
     // Once: not by the next turn's hook, nor with its next read, nor its brief again.
     assert_eq!(asked(&rt, "rg-chief"), (None, None));
     let BoardReply::Inbox { brief, standing, .. } =
@@ -184,18 +184,18 @@ async fn two_leads_hired_on_an_idle_chief_are_its_next_turns_news_and_wake_nothi
     assert_eq!(untouched(&rt, key).3, before.3);
 }
 
-/// A project begun with its Chief alone: the Chief, and a Lead hired later, are each told in the
-/// terminals they run in of every change after it, with the roles staffed then: the Lead, the
-/// first worker from none, that worker gone, and the Lead gone.
+/// A project begun with its Chief alone: the Chief, and a Counsel hired later, are each told in the
+/// terminals they run in of every change after it, with the roles staffed then: the Counsel, the
+/// first worker from none, that worker gone, and the Counsel gone.
 #[tokio::test]
-async fn a_chief_alone_and_a_lead_hired_later_are_told_of_every_change_in_the_terminals_they_run_in() {
+async fn a_chief_alone_and_a_counsel_hired_later_are_told_of_every_change_in_the_terminals_they_run_in() {
     let tmp = tempfile::tempdir().unwrap();
     let rt = make_runtime(tmp.path(), Arc::new(ManualClock::at(10_000)));
     let p = project_with_chief(&rt, tmp.path(), "p");
     let chief = rt.board.ledger().chief(p.id).unwrap().unwrap();
     let chief_key = standing_seat(&rt, &p, &chief, "rg-chief", true);
     let change = |call: BoardCall| rt.handle(None, Some("p"), None, None, call).unwrap();
-    let remove = |name: &str| BoardCall::MemberRemove { name: name.into(), handover_to: None };
+    let remove = |name: &str| BoardCall::MemberRemove { name: name.into() };
     let news = |line: &str, roles: &str| {
         Some(format!(
             "The team changed since you last saw it:\n{line}\n\
@@ -203,25 +203,41 @@ async fn a_chief_alone_and_a_lead_hired_later_are_told_of_every_change_in_the_te
         ))
     };
 
-    change(add("lead1", MemberRole::Lead));
-    assert_eq!(turn_starts(&rt, "rg-chief"), news("+ @lead1: lead", "chief, lead"));
-    let lead = rt.board.ledger().member_by_name(p.id, "lead1").unwrap().unwrap();
-    let lead_key = standing_seat(&rt, &p, &lead, "rg-lead", true);
+    change(add("counsel1", MemberRole::Counsel));
+    assert_eq!(
+        turn_starts(&rt, "rg-chief"),
+        Some("The team changed since you last saw it:\n+ @counsel1: counsel".into())
+    );
+    let counsel = rt.board.ledger().member_by_name(p.id, "counsel1").unwrap().unwrap();
+    let counsel_key = standing_seat(&rt, &p, &counsel, "rg-counsel", true);
 
     change(add("w1", MemberRole::Worker));
-    for grant in ["rg-chief", "rg-lead"] {
-        assert_eq!(turn_starts(&rt, grant), news("+ @w1: worker (standard)", "chief, lead, worker"), "{grant}");
+    for grant in ["rg-chief", "rg-counsel"] {
+        let added = if grant == "rg-chief" {
+            news("+ @w1: worker (standard)", "chief, counsel, worker")
+        } else {
+            Some("The team changed since you last saw it:\n+ @w1: worker (standard)".into())
+        };
+        assert_eq!(turn_starts(&rt, grant), added, "{grant}");
     }
     change(remove("w1"));
-    for grant in ["rg-chief", "rg-lead"] {
-        assert_eq!(turn_starts(&rt, grant), news("- @w1: worker (standard)", "chief, lead"), "{grant}");
+    for grant in ["rg-chief", "rg-counsel"] {
+        let removed = if grant == "rg-chief" {
+            news("- @w1: worker (standard)", "chief, counsel")
+        } else {
+            Some("The team changed since you last saw it:\n- @w1: worker (standard)".into())
+        };
+        assert_eq!(turn_starts(&rt, grant), removed, "{grant}");
         assert_eq!(asked(&rt, grant), (None, None), "{grant}: told once");
     }
-    for (key, pane) in [(chief_key, "rg-chief"), (lead_key, "rg-lead")] {
+    for (key, pane) in [(chief_key, "rg-chief"), (counsel_key, "rg-counsel")] {
         assert_eq!(live_of(&rt, key, |live| live.pane_id.clone()), pane, "the terminal it began in");
     }
-    change(remove("lead1"));
-    assert_eq!(turn_starts(&rt, "rg-chief"), news("- @lead1: lead", "chief"));
+    change(remove("counsel1"));
+    assert_eq!(
+        turn_starts(&rt, "rg-chief"),
+        Some("The team changed since you last saw it:\n- @counsel1: counsel".into())
+    );
 }
 
 /// Asking and handing on the team news leaves what waits for the seat as it was: its unread
@@ -512,7 +528,7 @@ async fn removals_and_changes_made_together_are_told_as_one_news_of_what_differs
     tier("w1", Tier::Standard);
     tier("w2", Tier::Light);
     tier("w2", Tier::Complex);
-    rt.handle(None, Some("p"), None, None, BoardCall::MemberRemove { name: "w1".into(), handover_to: None }).unwrap();
+    rt.handle(None, Some("p"), None, None, BoardCall::MemberRemove { name: "w1".into() }).unwrap();
     rt.handle(None, Some("p"), None, None, add("w3", MemberRole::Worker)).unwrap();
     assert_eq!(
         turn_starts(&rt, "rg-chief").as_deref(),
@@ -543,8 +559,7 @@ async fn a_counsels_turn_is_handed_nothing_of_a_sibling_counsel() {
     let chief_told = turn_starts(&rt, "rg-chief").unwrap();
     assert!(chief_told.contains("+ @counsel1: counsel\n+ @counsel2: counsel"), "{chief_told}");
     // A sibling removed, another hired: nothing to the Counsel, each to the Chief.
-    rt.handle(None, Some("p"), None, None, BoardCall::MemberRemove { name: "counsel2".into(), handover_to: None })
-        .unwrap();
+    rt.handle(None, Some("p"), None, None, BoardCall::MemberRemove { name: "counsel2".into() }).unwrap();
     assert_eq!(asked(&rt, "rg-counsel1"), (None, None));
     assert!(turn_starts(&rt, "rg-chief").unwrap().ends_with("\n- @counsel2: counsel"));
     rt.handle(None, Some("p"), None, None, add("counsel3", MemberRole::Counsel)).unwrap();
@@ -583,26 +598,23 @@ async fn the_turns_news_is_of_the_members_own_project_wherever_its_hook_runs() {
     assert!(news.contains("+ @w2: worker (standard)"), "{news}");
 }
 
-/// `m-3461`: a Chief that already knows @lead1, and so holds the lead role in its brief, sits idle
-/// while @lead1 is changed and @lead2, a lead too, is hired: its roles staffed and its role brief
-/// stay as they were. Nothing wakes it, nothing is written to it, typed or left unread; the turn
-/// the person starts in its terminal, with no read, is told only about the new lead.
+/// Editing the model of one Counsel and adding another tells the idle Chief only about the new member.
 /// Model and harness changes stay private, even across a restart.
 /// Started again by this host on its conversation, it is told nothing it was told, and what changed
 /// while it was stopped alone.
 #[tokio::test]
-async fn two_lead_same_role_edit_and_addition_on_idle_chief_without_inbox_read() {
+async fn two_counsel_same_role_edit_and_addition_on_idle_chief_without_inbox_read() {
     let tmp = tempfile::tempdir().unwrap();
     let rt = kept_runtime(tmp.path());
     let p = project_of(&rt, tmp.path(), "p");
     let chief = member_on(&rt, &p, "chief", MemberRole::Chief, "kept", None);
-    member_on(&rt, &p, "lead1", MemberRole::Lead, "mock", None);
+    member_on(&rt, &p, "counsel1", MemberRole::Counsel, "mock", None);
     // The conversation it is in, written down, its record on disk: what a start again takes up.
     rt.board.ledger().conversation_set(chief.id, None, "kept", "c-1", 100).unwrap();
     std::fs::write(Path::new(&p.dir).join("c-1"), "said").unwrap();
     let key = standing_seat(&rt, &p, &chief, "rg-chief", false);
     let knows = turn_starts(&rt, "rg-chief").unwrap();
-    assert!(knows.starts_with("Your team as it stands:\n") && knows.contains("\n@lead1: lead"), "{knows}");
+    assert!(knows.starts_with("Your team as it stands:\n") && knows.contains("\n@counsel1: counsel"), "{knows}");
     rt.reported(key, "rg-chief", Some((ProgramState::Idle, None)));
     live_of(&rt, key, |live| live.had_person_input = true);
 
@@ -611,7 +623,7 @@ async fn two_lead_same_role_edit_and_addition_on_idle_chief_without_inbox_read()
         fnv1a_64(brief.as_bytes())
     };
     let staffed = (rt.roles_held(p.id), brief_now());
-    assert!(staffed.0.contains(&MemberRole::Lead));
+    assert!(staffed.0.contains(&MemberRole::Counsel));
     let messages = || {
         let all = rt.board.ledger().messages_of(p.id).unwrap();
         all.iter().filter(|m| m.to == cf_ledger::Party::Member(chief.id)).count()
@@ -627,8 +639,8 @@ async fn two_lead_same_role_edit_and_addition_on_idle_chief_without_inbox_read()
         assert_eq!(rt.board.ledger().turn_under_way(chief.id).unwrap(), None);
         assert!(live_of(&rt, key, |live| live.had_person_input && live.read_this_turn.is_none()));
     };
-    let lead1_on = |harness: &str, model: Option<&str>| BoardCall::MemberChange {
-        name: "lead1".into(),
+    let counsel1_on = |harness: &str, model: Option<&str>| BoardCall::MemberChange {
+        name: "counsel1".into(),
         new_name: None,
         harness: harness.into(),
         model: model.map(str::to_owned),
@@ -638,21 +650,21 @@ async fn two_lead_same_role_edit_and_addition_on_idle_chief_without_inbox_read()
     };
 
     let was = rt.roster_of(p.id, &chief);
-    while_idle(lead1_on("mock", Some("m2")));
-    while_idle(add("lead2", MemberRole::Lead));
+    while_idle(counsel1_on("mock", Some("m2")));
+    while_idle(add("counsel2", MemberRole::Counsel));
     assert_eq!((rt.roles_held(p.id), brief_now()), staffed, "its roles staffed and its brief are as they were");
     let now = rt.roster_of(p.id, &chief);
-    assert_eq!(was["lead1"], now["lead1"]);
-    let news = turn_starts(&rt, "rg-chief").expect("@lead2, told as the turn starts");
-    assert_eq!(news, "The team changed since you last saw it:\n+ @lead2: lead");
+    assert_eq!(was["counsel1"], now["counsel1"]);
+    let news = turn_starts(&rt, "rg-chief").expect("@counsel2, told as the turn starts");
+    assert_eq!(news, "The team changed since you last saw it:\n+ @counsel2: counsel");
     assert!(!news.contains("Staffed roles now:"), "{news}");
     assert_eq!(asked(&rt, "rg-chief"), (None, None));
     assert_eq!(read(&rt, key, "rg-chief"), (None, Vec::new()));
 
-    // @lead1 switched to another harness while it sits idle (its work handed over to it there):
+    // @counsel1 switched to another harness while it sits idle (its work handed over to it there):
     // no team news.
     let switch = BoardCall::MemberSwitch {
-        name: "lead1".into(),
+        name: "counsel1".into(),
         harness: "kept".into(),
         model: None,
         effort: None,
@@ -666,11 +678,11 @@ async fn two_lead_same_role_edit_and_addition_on_idle_chief_without_inbox_read()
     assert_eq!(turn_starts(&rt, "rg-chief"), None);
     assert_eq!(asked(&rt, "rg-chief"), (None, None));
 
-    // @lead2 removed while it sits idle: its next turn's news, once.
-    while_idle(BoardCall::MemberRemove { name: "lead2".into(), handover_to: None });
+    // @counsel2 removed while it sits idle: its next turn's news, once.
+    while_idle(BoardCall::MemberRemove { name: "counsel2".into() });
     assert_eq!(
         turn_starts(&rt, "rg-chief"),
-        Some(format!("The team changed since you last saw it:\n- @lead2: {}", now["lead2"]))
+        Some(format!("The team changed since you last saw it:\n- @counsel2: {}", now["counsel2"]))
     );
     assert_eq!(asked(&rt, "rg-chief"), (None, None));
     assert_eq!(read(&rt, key, "rg-chief"), (None, Vec::new()));
@@ -680,9 +692,9 @@ async fn two_lead_same_role_edit_and_addition_on_idle_chief_without_inbox_read()
     ended(&rt, key);
     let grant = started_again(&rt, key, "chief");
     assert_eq!(asked(&rt, &grant), (None, None));
-    // @lead1 changed model while it was stopped: no news.
+    // @counsel1 changed model while it was stopped: no news.
     ended(&rt, key);
-    rt.handle(None, Some("p"), None, None, lead1_on("kept", Some("m3"))).unwrap();
+    rt.handle(None, Some("p"), None, None, counsel1_on("kept", Some("m3"))).unwrap();
     let grant = started_again(&rt, key, "chief");
     assert_eq!(turn_starts(&rt, &grant), None);
     assert_eq!(asked(&rt, &grant), (None, None));
@@ -794,8 +806,7 @@ async fn an_offer_never_handed_on_is_old_once_the_team_is_back_to_what_was_told(
     let told = rt.roster_of(p.id, &chief);
     let offered = || live_of(&rt, key, |live| live.team_offered.as_ref().map(|offer| offer.revision.clone()));
     let remove = |name: &str| {
-        rt.handle(None, Some("p"), None, None, BoardCall::MemberRemove { name: name.into(), handover_to: None })
-            .unwrap();
+        rt.handle(None, Some("p"), None, None, BoardCall::MemberRemove { name: name.into() }).unwrap();
     };
 
     // Its next turn finds nothing to tell.

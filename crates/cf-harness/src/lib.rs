@@ -140,7 +140,6 @@ impl<'a> HostEnv<'a> {
 /// Static capabilities owned by each harness adapter (`ARCH-13`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct HarnessCapabilities {
-    pub can_generate_images: bool,
     pub supports_mcp: bool,
 }
 
@@ -284,11 +283,9 @@ pub struct MemberLaunch<'a> {
     /// `role_brief` safely on first inbox read. Claude Code is handed its role in a file, whose
     /// path alone is on the command line, and is briefed either way.
     pub via_batch_shim: bool,
-    /// A Chief's, a lead's or a Counsel's own terminal: where its harness has a hook that runs as
-    /// each turn starts, the launch adds one that hands the turn what changed of the team since
-    /// it was last told (`cf4 session-role --turn`, `BCC-05`), and a word to read its role brief
-    /// first where its session was not given it as it is now. Asks nothing of the board between
-    /// turns, so an idle seat stays idle.
+    /// For Chief and Counsel, install a turn-start hook where supported (`cf4 session-role --turn`,
+    /// `BCC-05`). It delivers team changes and prompts the member to read an updated role brief.
+    /// It makes no board requests between turns.
     pub pre_turn: bool,
 }
 
@@ -1021,7 +1018,7 @@ mod tests {
     fn each_adapter_reads_a_model_and_an_effort_out_of_a_members_own_arguments_and_keeps_the_rest() {
         let words = |line: &str| line.split(' ').map(str::to_owned).collect::<Vec<_>>();
         // As each harness's own --help spells them, and as members were given them before
-        // models were picked from lists (scripts/live/demo-lead.sh: Pi's --thinking, Codex's -c).
+        // models were picked from lists.
         for (harness, own, model, effort, rest) in [
             (
                 &claude::Claude as &dyn Harness,
@@ -1161,7 +1158,7 @@ mod tests {
                 id => {
                     assert_eq!(id, "devin");
                     assert!(at.as_ref().is_err_and(|why| why.contains("no launch folder was named")), "{at:?}");
-                    let launch = record::RecordPlace { launch_dir: Some(Path::new("/launch/demo/lead1")), ..place };
+                    let launch = record::RecordPlace { launch_dir: Some(Path::new("/launch/demo/w1")), ..place };
                     assert!(matches!(harness.record_at(&launch, name), Ok(record::RecordAt::File(_))));
                     assert_eq!(harness.record_entries("{\"type\":\"user\"}"), []);
                     for text in ["claude", "codex", "pi", "muse"].map(ran_on) {
@@ -1200,7 +1197,12 @@ mod tests {
             assert_eq!(meta.program, harness.program());
             assert!(!meta.display_name.is_empty());
             assert!(by_id(meta.id).is_some(), "by_id lookup failed for {}", meta.id);
-            assert_eq!(meta.capabilities.can_generate_images, matches!(meta.id, "codex" | "agy"));
+            assert_eq!(
+                meta.capabilities.supports_mcp,
+                matches!(meta.id, "claude" | "codex" | "muse" | "pi"),
+                "{}",
+                meta.id
+            );
             // Only Claude Code asks about a folder's trust where no launch can say so.
             assert_eq!(meta.asks_folder_trust, meta.id == "claude", "{}", meta.id);
             let login: &[&str] = match meta.id {

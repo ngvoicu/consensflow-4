@@ -237,8 +237,8 @@ fn a_line_sent_during_a_task_blocks_finish_until_read_and_never_leaks_past_accep
     demo.board.accepted(first.id).unwrap();
     read(&demo, &demo.chief);
     let second = demo.board.task_new(&demo.chief, &demo.project, "Say bye", "Write bye.").unwrap();
-    let (second, member) = demo.board.may_assign(&demo.chief, &demo.project, second.id, "w1").unwrap();
-    demo.board.assigned(&demo.chief, &second, &member).unwrap();
+    let (second, member) = demo.board.may_assign(&Caller::Person, &demo.project, second.id, "w1").unwrap();
+    demo.board.assigned(&Caller::Person, &second, &member).unwrap();
 
     // T-2 sees only its own brief — nothing leaked from T-1.
     assert_eq!(demo.board.inbox(&demo.worker, &demo.project).unwrap()[0].kind, MessageKind::Task);

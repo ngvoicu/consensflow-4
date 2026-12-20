@@ -117,8 +117,11 @@ use crate::quota::QuotaStatusView;
 // person's alone.
 // 28: `v4.0.0-alpha.42` adds per-host quota status, threshold settings and
 // `SlotWait::QuotaThreshold`. Both peers must understand the new wait reason.
-pub const PROTOCOL_VERSION: u32 = 28;
-pub const MIN_PROTOCOL_VERSION: u32 = 28;
+// 29: `v4.0.0-alpha.43` removes Leads, feature checks, removal handovers and TeamNotify.
+// Only the person can reassign tasks. Designer uses the same tiers as every other taking role.
+// Every route has a tier. Harnesses no longer advertise an image-generation flag.
+pub const PROTOCOL_VERSION: u32 = 29;
+pub const MIN_PROTOCOL_VERSION: u32 = 29;
 /// Only send quota requests to a host advertising this capability.
 pub const QUOTA_THRESHOLDS_CAPABILITY: &str = "quota-thresholds";
 /// Only send `MemberMcpBind` and `MemberMcpReady` to a host advertising this capability.
@@ -127,7 +130,7 @@ pub const MEMBER_MCP_CAPABILITY: &str = "member-mcp";
 /// this capability: one from before does not know them.
 pub const PROJECT_ARCHIVE_CAPABILITY: &str = "project-archive";
 /// Only send `BoardCall::MemorySearch`, `BoardCall::MemorySave`, or optional `memory` on
-/// `TaskFinish` / `TaskCheck` to a host advertising this capability.
+/// `TaskFinish` to a host advertising this capability.
 pub const PROJECT_MEMORY_CAPABILITY: &str = "project-memory";
 /// Only send non-blocking `checks` on `TaskNew` / `TaskEdit` or `blind: true` on `TaskNew`
 /// to a host advertising this capability.
@@ -278,7 +281,7 @@ pub struct UpdateBlocker {
     pub project_slug: String,
     pub project_name: String,
     pub member: String,
-    /// The task its terminal is for (`T-4`); none for a Chief's or a lead's own terminal.
+    /// The task its terminal is for (`T-4`); none for a standing member's own terminal.
     pub task: Option<String>,
     /// `"turn in progress"`, `"command running"` or `"settling / not at rest"`.
     pub reason: String,
@@ -781,11 +784,10 @@ mod tests {
     fn the_windows_pages_speak_the_wires_version() {
         let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../apps/ui/src/host/protocol.ts");
         let text = std::fs::read_to_string(path).unwrap();
-        let said = text
-            .lines()
-            .find_map(|line| line.strip_prefix("export const PROTOCOL_VERSION = "))
-            .and_then(|rest| rest.trim_end_matches(';').parse::<u32>().ok());
-        assert_eq!(said, Some(PROTOCOL_VERSION), "{path}");
+        for (name, value) in [("PROTOCOL_VERSION", PROTOCOL_VERSION), ("MIN_PROTOCOL_VERSION", MIN_PROTOCOL_VERSION)] {
+            let expected = format!("export const {name} = {value};");
+            assert!(text.lines().any(|line| line == expected), "missing {expected} in {path}");
+        }
     }
 
     #[test]
@@ -797,13 +799,13 @@ mod tests {
     }
 
     #[test]
-    fn protocol_28_refuses_a_27_peer_either_way() {
-        assert_eq!((MIN_PROTOCOL_VERSION, PROTOCOL_VERSION), (28, 28));
-        assert_eq!(negotiate_protocol(27, 27, MIN_PROTOCOL_VERSION, PROTOCOL_VERSION), None, "27 client, 28 host");
-        assert_eq!(negotiate_protocol(MIN_PROTOCOL_VERSION, PROTOCOL_VERSION, 27, 27), None, "28 client, 27 host");
+    fn protocol_29_refuses_a_28_peer_either_way() {
+        assert_eq!((MIN_PROTOCOL_VERSION, PROTOCOL_VERSION), (29, 29));
+        assert_eq!(negotiate_protocol(28, 28, MIN_PROTOCOL_VERSION, PROTOCOL_VERSION), None, "28 client, 29 host");
+        assert_eq!(negotiate_protocol(MIN_PROTOCOL_VERSION, PROTOCOL_VERSION, 28, 28), None, "29 client, 28 host");
         assert_eq!(
             negotiate_protocol(MIN_PROTOCOL_VERSION, PROTOCOL_VERSION, MIN_PROTOCOL_VERSION, PROTOCOL_VERSION),
-            Some(28)
+            Some(29)
         );
         assert_eq!(HostErrorCode::ProtocolMismatch.as_str(), "protocol-mismatch");
         assert_eq!(serde_json::to_value(HostErrorCode::ProtocolMismatch).unwrap(), "protocol-mismatch");
@@ -906,15 +908,15 @@ mod tests {
     fn member_mcp_wire_round_trips() {
         use serde_json::{from_value, json, to_value};
 
-        // A v28 Hello that names no capabilities negotiates, but grants no member MCP capability.
-        assert_eq!((MIN_PROTOCOL_VERSION, PROTOCOL_VERSION), (28, 28));
+        // A v29 Hello that names no capabilities negotiates, but grants no member MCP capability.
+        assert_eq!((MIN_PROTOCOL_VERSION, PROTOCOL_VERSION), (29, 29));
         assert_eq!(MEMBER_MCP_CAPABILITY, "member-mcp");
-        let hello = json!({"kind":"hello", "protocol_version":28, "host_version":"4", "host_pid":1});
+        let hello = json!({"kind":"hello", "protocol_version":29, "host_version":"4", "host_pid":1});
         assert!(matches!(
             from_value::<HostResponse>(hello).unwrap(),
             HostResponse::Hello { min_protocol, max_protocol, capabilities, .. }
                 if capabilities.is_empty()
-                    && negotiate_protocol(MIN_PROTOCOL_VERSION, PROTOCOL_VERSION, min_protocol, max_protocol) == Some(28)
+                    && negotiate_protocol(MIN_PROTOCOL_VERSION, PROTOCOL_VERSION, min_protocol, max_protocol) == Some(29)
         ));
 
         let empty = HostRequest::MemberMcpBind { member: None, role: None, prior: None };
@@ -925,7 +927,7 @@ mod tests {
             empty
         );
         for (role, prior, expected) in [
-            (MemberRole::Lead, None, json!({"op":"memberMcpBind", "member":"fixture", "role":"lead"})),
+            (MemberRole::Chief, None, json!({"op":"memberMcpBind", "member":"fixture", "role":"chief"})),
             (
                 MemberRole::Worker,
                 Some(u64::MAX),
@@ -1010,7 +1012,7 @@ mod tests {
         use crate::desktop::DesktopReadinessView;
         use crate::lease::{DesktopLeaseSnapshot, DesktopLeaseState};
 
-        assert_eq!((MIN_PROTOCOL_VERSION, PROTOCOL_VERSION), (28, 28));
+        assert_eq!((MIN_PROTOCOL_VERSION, PROTOCOL_VERSION), (29, 29));
         assert_eq!(HOST_CAPABILITIES_CAPABILITY, "host-capabilities");
         assert_eq!(BROWSER_USE_CAPABILITY, "browser-use");
         assert_eq!(NATIVE_SPECS_CAPABILITY, "native-specs");

@@ -63,8 +63,6 @@ pub(crate) fn state_word(state: TaskState) -> &'static str {
         TaskState::Lined => "in line",
         TaskState::Done => "done",
         TaskState::Finished => "finished",
-        TaskState::Checked => "checked",
-        TaskState::Reopened => "reopened",
         TaskState::Cancelled => "cancelled",
     }
 }
@@ -341,8 +339,8 @@ fn coverage_words(coverage: &Coverage, task: &str, reader: Reader) -> String {
 /// The refused attempt a task carries, on its line (`QM-07`, `QM-15`).
 ///
 /// The person reads the host's heading and refusal time with where it stands. Every team member
-/// reads where it stands alone ("On hold" is the host's heading to it), and a coordinator that owns
-/// it the exact calls of its own channel; never a provider's words or a time.
+/// reads its status without provider details or times. The Chief also sees the available calls
+/// for the current channel.
 fn task_refusal_words(task: &TaskView, refusal: &TaskRefusalView, reader: Reader, now_ms: u64) -> String {
     if reader.person {
         let when = clock_words(refusal.at_ms, now_ms);
@@ -362,7 +360,6 @@ fn task_refusal_words(task: &TaskView, refusal: &TaskRefusalView, reader: Reader
             ),
         };
     }
-    let coordinates = reader.role.is_some_and(MemberRole::coordinates);
     let who = at_member(&refusal.member);
     match &refusal.coverage {
         Coverage::Held { not_moved_to } => {
@@ -370,36 +367,22 @@ fn task_refusal_words(task: &TaskView, refusal: &TaskRefusalView, reader: Reader
                 Some(to) => format!("{} · on hold with {who} (its move to {} was interrupted)", task.id, at_member(to)),
                 None => format!("{} · on hold with {who} ({who} is blocked)", task.id),
             };
-            if coordinates {
-                if task.caller_owns {
-                    if let Some(actions) =
-                        held_task_actions(reader.channel, &task.id, &refusal.member, &refusal.coverage)
-                    {
-                        let _ = write!(words, " · {actions}");
-                    }
-                } else {
-                    if let Some(owner) = &task.owner {
-                        let owner_label = if owner == PERSON { "the user".to_owned() } else { at_member(owner) };
-                        let _ = write!(words, " · owned by {owner_label}");
-                    }
-                    if reader.role == Some(MemberRole::Chief) {
-                        let cancel = match reader.channel {
-                            Channel::Cli => format!("Cancel: cf4 task cancel {}.", task.id),
-                            Channel::Mcp => format!("Cancel: call `task_cancel` with `task_id: \"{}\"`.", task.id),
-                        };
-                        let _ = write!(words, " · {cancel}");
-                    }
-                }
+            if reader.role == Some(MemberRole::Chief) {
+                let cancel = match reader.channel {
+                    Channel::Cli => format!("Cancel: cf4 task cancel {}.", task.id),
+                    Channel::Mcp => format!("Cancel: call `task_cancel` with `task_id: \"{}\"`.", task.id),
+                };
+                let _ = write!(words, " · {cancel}");
             }
             words
         }
         Coverage::Blocked { to } => {
-            let mut words =
-                format!("Move of {} to {} blocked: its terminal did not confirm its stop", task.id, at_member(to));
-            if let Some(stop) = held_task_actions(reader.channel, &task.id, &refusal.member, &refusal.coverage) {
-                let _ = write!(words, " · {stop}");
-            }
-            words
+            format!(
+                "Move of {} to {} blocked: its terminal did not confirm its stop · Only the user can stop {}.",
+                task.id,
+                at_member(to),
+                if refusal.member.is_empty() { "it" } else { &refusal.member }
+            )
         }
         Coverage::Moving { to } => format!("Moving {} to {}", task.id, at_member(to)),
         Coverage::Moved { by, .. } => {
@@ -409,27 +392,6 @@ fn task_refusal_words(task: &TaskView, refusal: &TaskRefusalView, reader: Reader
             }
             words
         }
-    }
-}
-
-/// What a coordinator may do about a refused task it owns, in its own channel (`QM-14`): give it to
-/// another member by role and tier, its own route's by default, or cancel it while it is held; ask
-/// the user to stop its member while its stop is not confirmed; nothing while it moves or once moved.
-/// A message never retries it (`QM-02`), and only the user names a member (`TEAM-4`).
-fn held_task_actions(channel: Channel, task: &str, member: &str, coverage: &Coverage) -> Option<String> {
-    match coverage {
-        Coverage::Held { .. } => Some(match channel {
-            Channel::Cli => format!(
-                "Reassign: cf4 task assign {task} [--role <role>] [--tier <tier>]. Cancel: cf4 task cancel {task}."
-            ),
-            Channel::Mcp => format!(
-                "Reassign: call `task_assign` with `task_id: \"{task}\"` (and `role` or `tier` to change its route). \
-                 Cancel: call `task_cancel` with `task_id: \"{task}\"`."
-            ),
-        }),
-        Coverage::Blocked { .. } if member.is_empty() => Some("Only the user can stop it.".to_owned()),
-        Coverage::Blocked { .. } => Some(format!("Only the user can stop {member}.")),
-        Coverage::Moving { .. } | Coverage::Moved { .. } => None,
     }
 }
 
@@ -585,42 +547,25 @@ fn board_link_state_words(link: &BoardLinkView) -> String {
     words
 }
 
-/// A task's state as the board says it: a lead's feature is finished by its lead, and
-/// checked by whoever checked it. Non-success execution outcomes (`partial`/`blocked`) are shown
-/// discreetly; `success` stays quiet (`TO-03`).
-fn task_state(task: &TaskView, members: &[MemberView]) -> String {
-    let by_a_lead = task.assignee_role == Some(MemberRole::Lead)
-        || members
-            .iter()
-            .any(|member| Some(member.name.as_str()) == task.assignee.as_deref() && member.role == MemberRole::Lead);
-    let base = match (task.state, &task.checked) {
-        (TaskState::Checked, Some(check)) => format!("checked by {}", check.by),
-        (TaskState::Finished, _) if by_a_lead => {
-            format!("finished by {}", task.assignee.as_deref().unwrap_or("its lead"))
-        }
+/// Show partial and blocked outcomes alongside the state.
+fn task_state(task: &TaskView) -> String {
+    let base = match task.state {
         // Its answer is there, unread: it turns working once its worker reads it (`AAD-05`).
-        (TaskState::Waiting, _) if task.answer_queued => "waiting (answer queued)".to_owned(),
-        (state, _) => state_word(state).to_owned(),
+        TaskState::Waiting if task.answer_queued => "waiting (answer queued)".to_owned(),
+        state => state_word(state).to_owned(),
     };
     match (task.state, task.outcome) {
-        (TaskState::Done | TaskState::Finished | TaskState::Checked, Some(outcome))
-            if outcome != TaskOutcome::Success =>
-        {
+        (TaskState::Done | TaskState::Finished, Some(outcome)) if outcome != TaskOutcome::Success => {
             format!("{base} ({})", outcome.word())
         }
         _ => base,
     }
 }
 
-/// "complex reviewer" or "lead" (tier-less): singular label of a routed slot.
 fn route_slot_label(route: &RouteView) -> String {
-    match route.tier {
-        Some(tier) => format!("{} {}", tier.word(), route.role.word()),
-        None => route.role.word().to_owned(),
-    }
+    format!("{} {}", route.tier.word(), route.role.word())
 }
 
-/// "complex reviewers" or "leads": the members a routed task is for.
 fn route_words(route: &RouteView) -> String {
     format!("{}s", route_slot_label(route))
 }
@@ -633,7 +578,7 @@ fn task_line(task: &TaskView, members: &[MemberView], tasks: &[TaskView], reader
         // Nobody's until the task it continues is accepted: then whoever ran that one.
         (None, None) => task.continue_from.as_ref().map_or_else(|| "nobody".to_owned(), |prev| format!("after {prev}")),
     };
-    let mut line = format!("{}  {}  {}  {}", task.id, task_state(task, members), holder, task.title);
+    let mut line = format!("{}  {}  {}  {}", task.id, task_state(task), holder, task.title);
     if task.blind {
         line.push_str("  [blind]");
     }
@@ -641,8 +586,7 @@ fn task_line(task: &TaskView, members: &[MemberView], tasks: &[TaskView], reader
         let mut waits = Vec::new();
         if let Some(needs) = &task.needs {
             let satisfies_need = |t: &TaskView| {
-                matches!(t.state, TaskState::Finished | TaskState::Checked)
-                    && t.outcome.unwrap_or(TaskOutcome::Success) == TaskOutcome::Success
+                t.state == TaskState::Finished && t.outcome.unwrap_or(TaskOutcome::Success) == TaskOutcome::Success
             };
             let open_needs: Vec<&str> = needs
                 .iter()
@@ -682,9 +626,7 @@ fn task_line(task: &TaskView, members: &[MemberView], tasks: &[TaskView], reader
             } else if !members.is_empty() {
                 let slot_holder = match (&task.assignee, &task.routed) {
                     (Some(name), _) => members.iter().find(|m| m.name == *name),
-                    (None, Some(route)) => members
-                        .iter()
-                        .find(|m| m.role == route.role && (!route.role.has_tier() || m.tier == route.tier)),
+                    (None, Some(route)) => members.iter().find(|m| m.role == route.role && m.tier == Some(route.tier)),
                     (None, None) => None,
                 };
                 if let Some(m) = slot_holder {
@@ -777,13 +719,7 @@ fn route_line(task: &TaskView, reader: Reader, now_ms: u64) -> Option<String> {
                 "It waits for the {slot} slot: {}. It goes to the slot as soon as that pause ends.",
                 board_pause_on(member, *until_ms, now_ms)
             ),
-            Some(cf_proto::SlotWait::Blocked { member }) => {
-                let mut wait = format!("It waits for the {slot} slot with {member} blocked.");
-                if route.tier.is_some() {
-                    wait.push_str(" With automatic quota recovery enabled, it may move to the nearest available tier.");
-                }
-                wait
-            }
+Some(cf_proto::SlotWait::Blocked { member }) => format!("It waits for the {slot} slot with {member} blocked. With automatic quota recovery enabled, it may move to the nearest available tier."),
             Some(cf_proto::SlotWait::QuotaThreshold { member }) => quota_wait(member, reader),
             Some(cf_proto::SlotWait::Empty) => format!(
                 "It waits for the {slot} slot: no team member holds this slot yet. It goes to the slot's member as soon as one is added."
@@ -795,17 +731,14 @@ fn route_line(task: &TaskView, reader: Reader, now_ms: u64) -> Option<String> {
         },
         (None, _) => return None,
         (Some(name), TaskState::Lined) => waits_in_line_for(task, name, reader, now_ms),
-        (Some(name), _) => match route.tier {
-            Some(_) => format!("Given by role and tier to {name}, a {slot}."),
-            None => format!("Given by role to {name}, a {slot}."),
-        },
+(Some(name), _) => format!("Given by role and tier to {name}, a {slot}."),
     };
-    let went = match (route.asked, route.tier) {
-        (Some(asked), Some(tier)) => format!(
+    let went = match route.asked {
+        Some(asked) => format!(
             "{went} No {} is {}: it went to the nearest tier held, {}.",
             route.role.word(),
             asked.word(),
-            tier.word()
+            route.tier.word()
         ),
         _ => went,
     };
@@ -837,8 +770,8 @@ fn outcome_needs_clause(outcomes: &[OutcomeNeed]) -> String {
 /// Why a task before dispatch that needs a cancelled or non-success (`partial`/`blocked`) task
 /// cannot start, with what else it needs, in place of the route line that would say it waits on
 /// that task (`BCC-04`, `TO-03`); then, where `task show` said who owns it,
-/// the next step `reader` may take in `channel`: the person or its owner edits its needs or
-/// cancels it, a Chief that does not own it may cancel it, and anyone else is told whose it is.
+/// the next step for the current channel. The person or Chief can edit its needs or cancel it.
+/// Other members see who can act.
 fn held_needs_lines(task: &TaskView, channel: Channel, reader: Reader) -> String {
     let id = &task.id;
     let cancelled = &task.cancelled_needs;
@@ -870,14 +803,11 @@ fn held_needs_lines(task: &TaskView, channel: Channel, reader: Reader) -> String
         let _ = write!(out, " It also needs {}.", and_list(&others));
     }
     out.push('\n');
-    let Some(owner) = &task.owner else {
-        return out;
-    };
     let cancel = match channel {
         Channel::Cli => format!("cf4 task cancel {id}"),
         Channel::Mcp => format!("call `task_cancel` with `task_id: \"{id}\"`"),
     };
-    if reader.person || task.caller_owns {
+    if reader.person || reader.role == Some(MemberRole::Chief) {
         let edit = match channel {
             Channel::Cli => {
                 let kept = if others.is_empty() { "none".to_owned() } else { others.join(",") };
@@ -895,16 +825,7 @@ fn held_needs_lines(task: &TaskView, channel: Channel, reader: Reader) -> String
         let _ = writeln!(out, "To go on without {them}: {edit}. Or cancel {id}: {cancel}.");
         return out;
     }
-    // Who decides on it, as an agent says it: the person is the user. Any Chief may cancel a task.
-    let who = match owner.as_str() {
-        PERSON => "Its owner, the user,".to_owned(),
-        owner => format!("Its owner, {owner}, or the user"),
-    };
-    if reader.role == Some(MemberRole::Chief) {
-        let _ = writeln!(out, "{who} may edit its needs. You may cancel {id}: {cancel}.");
-    } else {
-        let _ = writeln!(out, "{who} may edit its needs or cancel it.");
-    }
+    out.push_str("The Chief or the user may edit its needs or cancel it.\n");
     out
 }
 
@@ -970,12 +891,7 @@ fn board_filtered(view: &BoardView, reader: Reader, now_ms: u64, task_filter: Op
                 task.assignee.as_deref() == Some(member.name.as_str())
                     && !matches!(
                         task.state,
-                        TaskState::Backlog
-                            | TaskState::Lined
-                            | TaskState::Finished
-                            | TaskState::Checked
-                            | TaskState::Reopened
-                            | TaskState::Cancelled
+                        TaskState::Backlog | TaskState::Lined | TaskState::Finished | TaskState::Cancelled
                     )
             })
             .collect();
@@ -1128,8 +1044,7 @@ fn message_for(channel: Channel, message: &MessageView) -> String {
     let _ = write!(out, "\n{}\n", message.body);
     // What to do next is said to an agent; the person knows their own commands.
     if to_agent {
-        let from_lead = message.from_role == Some(MemberRole::Lead);
-        if let Some(next) = guidance_for(channel, message.kind, message.task_id.as_deref(), &message.id, from_lead) {
+        if let Some(next) = guidance_for(channel, message.kind, message.task_id.as_deref(), &message.id) {
             let _ = write!(out, "\n{next}\n");
         } else if message.from == PERSON && message.kind == MessageKind::Note {
             let _ = write!(out, "\n{}\n", from_the_person(channel));
@@ -1260,7 +1175,7 @@ fn global_rules_set(view: &GlobalRulesView, block: RulesBlock, notified: &[Strin
 /// Who a save of the global rules told to read its role brief again.
 fn rules_told(notified: &[String]) -> String {
     if notified.is_empty() {
-        "No running Chief, lead or Counsel was sent a note now; each team member reads the rules with its role brief.\n"
+        "No running Chief or Counsel was sent a note now; each team member reads the rules with its role brief.\n"
             .to_owned()
     } else {
         format!("Told to read their role brief again: {}.\n", notified.join(", "))
@@ -1394,7 +1309,6 @@ fn changes_a_task(call: &BoardCall) -> bool {
             | BoardCall::TaskFinish { .. }
             | BoardCall::TaskAccept { .. }
             | BoardCall::TaskRework { .. }
-            | BoardCall::TaskCheck { .. }
     )
 }
 
@@ -1840,17 +1754,7 @@ fn render(channel: Channel, reader: Reader, task_in_full: bool, reply: &BoardRep
         }),
         BoardReply::Models { harness, listing, .. } => models(harness, listing),
         BoardReply::Member { member } => format!("Team member {} ({}) is on the board.\n", member.name, member.harness),
-        BoardReply::MemberRemoved { name, handed_over_to, handed_over_tasks, handed_over_messages } => {
-            match handed_over_to {
-                Some(to) => format!(
-                    "{name} is taken off the team; open work handed over to @{to} ({handed_over_tasks} task{}, \
-                     {handed_over_messages} message{}).\n",
-                    if *handed_over_tasks == 1 { "" } else { "s" },
-                    if *handed_over_messages == 1 { "" } else { "s" },
-                ),
-                None => format!("{name} is taken off the team.\n"),
-            }
-        }
+        BoardReply::MemberRemoved { name } => format!("{name} is taken off the team.\n"),
         BoardReply::History { text, .. } => text.clone(),
         BoardReply::MemberSwitched { member, start } => switch_reply(member, start.as_ref(), None, reader),
         BoardReply::MemberChanged { member } => {
@@ -1904,12 +1808,8 @@ fn render(channel: Channel, reader: Reader, task_in_full: bool, reply: &BoardRep
         }
         BoardReply::Board { board: view } => board_as(view, reader, now_ms),
         BoardReply::Task { task } => {
-            // Shown alone, without the team: `task.assignee_role` still preserves Lead labels.
             let mut out = task_line(task, &[], &[], reader, now_ms);
             out.push('\n');
-            if let Some(parent) = &task.parent_feature_id {
-                let _ = writeln!(out, "Feature: {parent}");
-            }
             if let Some(prev) = &task.continue_from {
                 let _ = writeln!(out, "Continues: {prev}");
             }
@@ -1951,24 +1851,9 @@ fn render(channel: Channel, reader: Reader, task_in_full: bool, reply: &BoardRep
             if let Some(result) = task.result.as_ref().filter(|_| task_in_full) {
                 let _ = writeln!(out, "Result: {result}");
             }
-            if let Some(check) = &task.checked {
-                let _ = writeln!(out, "Checked by {}: {}", check.by, check.what);
-            }
             out
         }
-        BoardReply::TaskCancelled { task, cascaded, already_cancelled } => {
-            match (cascaded.as_slice(), already_cancelled) {
-                ([], _) => format!("{} is cancelled.\n", task.id),
-                (_, false) => format!("{} is cancelled (along with subtasks: {}).\n", task.id, cascaded.join(", ")),
-                (_, true) => {
-                    format!(
-                        "{} was already cancelled; cancelled remaining subtasks: {}.\n",
-                        task.id,
-                        cascaded.join(", ")
-                    )
-                }
-            }
-        }
+        BoardReply::TaskCancelled { task } => format!("{} is cancelled.\n", task.id),
         BoardReply::TasksDeleted { deleted, kept } => {
             let mut out = match deleted.len() {
                 0 => "No finished tasks were deleted.\n".to_owned(),
@@ -1997,7 +1882,7 @@ fn render(channel: Channel, reader: Reader, task_in_full: bool, reply: &BoardRep
             out
         }
         BoardReply::Inbox { messages, brief, standing, more, again } => {
-            // A member is brought one message a turn (a coordinator, a member's notes about
+            // A member is brought one message a turn (the Chief, a member's notes about
             // one task with that task's result, together: each with its own next step, the
             // result's last): what waits is said, so that it ends its turn to be brought the
             // next, and does not read on for it.
@@ -2014,7 +1899,7 @@ fn render(channel: Channel, reader: Reader, task_in_full: bool, reply: &BoardRep
                     "You were brought this earlier in this turn; it is given again, and nothing \
                      new is with it.\n"
                 }
-                // A coordinator's notes about one task with its result, brought together (`T-415`).
+                // The Chief's notes about one task with its result, brought together (`T-415`).
                 (true, _) => {
                     "You were brought this earlier in this turn; these are given again, and nothing \
                      new is with them.\n"
@@ -2052,14 +1937,6 @@ fn render(channel: Channel, reader: Reader, task_in_full: bool, reply: &BoardRep
             ),
         },
         BoardReply::RoleBrief { brief, .. } => format!("{}\n", brief.trim_end()),
-        BoardReply::TeamNotified { notified } => {
-            if notified.is_empty() {
-                "No coordinator needed notifying.\n".to_owned()
-            } else {
-                let names: Vec<String> = notified.iter().map(|n| format!("@{n}")).collect();
-                format!("Notified {} of the team change.\n", names.join(", "))
-            }
-        }
         BoardReply::SpecsSettings { settings } => {
             let state = if settings.app.on { "on" } else { "off" };
             format!(
@@ -2522,7 +2399,7 @@ mod tests {
         assert!(first.starts_with("You are a worker.\n---\nm-4 · task from chief"), "{first}");
     }
 
-    /// `T-415`: a coordinator brought a worker's notes about one task with its result, in one
+    /// `T-415`: the Chief is brought a worker's notes about one task with its result, in one
     /// read, sees each in turn, and is told what to do about the result after them.
     #[test]
     fn notes_and_a_result_brought_together_are_each_shown_and_the_result_says_what_next() {
@@ -2587,7 +2464,7 @@ mod tests {
                 );
             }
 
-            for role in [MemberRole::Chief, MemberRole::Lead, MemberRole::Counsel] {
+            for role in [MemberRole::Chief, MemberRole::Counsel] {
                 let text = reply_for_call(channel, Some(role), &ask, &sent);
                 let mut lines = text.lines();
                 assert_eq!(lines.next(), Some("m-4 is sent to chief."));
@@ -2745,8 +2622,6 @@ mod tests {
                 brief: String::new(),
                 state: TaskState::Queued,
                 assignee: Some("w1".to_owned()),
-                assignee_role: Some(MemberRole::Worker),
-                parent_feature_id: None,
                 needs: None,
                 continue_from: None,
                 slot_wait: None,
@@ -2759,7 +2634,6 @@ mod tests {
                 outcome_needs: Vec::new(),
                 result: None,
                 changed_at_ms: 0,
-                checked: None,
                 checks: Vec::new(),
                 blind: false,
             }],
@@ -2822,8 +2696,6 @@ mod tests {
             brief: String::new(),
             state,
             assignee: Some("w1".to_owned()),
-            assignee_role: Some(MemberRole::Worker),
-            parent_feature_id: None,
             needs: None,
             continue_from: None,
             slot_wait: None,
@@ -2836,7 +2708,6 @@ mod tests {
             outcome_needs: Vec::new(),
             result: None,
             changed_at_ms: 0,
-            checked: None,
             checks: Vec::new(),
             blind: false,
         };
@@ -2881,12 +2752,8 @@ mod tests {
 
     #[test]
     fn a_task_waiting_for_a_slot_says_nobody_there_is_free_to_take_it() {
-        let route = RouteView {
-            role: MemberRole::Reviewer,
-            tier: Some(cf_proto::Tier::Complex),
-            asked: None,
-            stored_role: None,
-        };
+        let route =
+            RouteView { role: MemberRole::Reviewer, tier: cf_proto::Tier::Complex, asked: None, stored_role: None };
         let task = TaskView {
             routed: Some(route),
             id: "T-2".to_owned(),
@@ -2894,8 +2761,6 @@ mod tests {
             brief: String::new(),
             state: TaskState::Lined,
             assignee: None,
-            assignee_role: None,
-            parent_feature_id: None,
             needs: None,
             continue_from: None,
             slot_wait: None,
@@ -2908,7 +2773,6 @@ mod tests {
             outcome_needs: Vec::new(),
             result: None,
             changed_at_ms: 0,
-            checked: None,
             checks: Vec::new(),
             blind: false,
         };
@@ -2965,7 +2829,7 @@ mod tests {
     }
 
     #[test]
-    fn a_blocked_slot_describes_conditional_fallback_only_for_tiered_roles() {
+    fn all_taking_roles_show_their_tier_and_conditional_fallback() {
         let blocked = |role, tier| TaskView {
             assignee: None,
             state: TaskState::Lined,
@@ -2973,23 +2837,19 @@ mod tests {
             slot_wait: Some(cf_proto::SlotWait::Blocked { member: "r1".to_owned() }),
             ..a_task()
         };
-        let task = blocked(MemberRole::Reviewer, Some(cf_proto::Tier::Complex));
-        assert_eq!(
-            route_line(&task, Reader::PERSON, NOW).as_deref(),
-            Some("It waits for the complex reviewer slot with r1 blocked. With automatic quota recovery enabled, it may move to the nearest available tier.")
-        );
-        let task = blocked(MemberRole::Lead, None);
-        assert!(!route_line(&task, Reader::PERSON, NOW).unwrap().contains("tier"));
+        for role in MemberRole::TAKING {
+            for tier in cf_proto::Tier::ALL {
+                let task = blocked(role, tier);
+                let line = route_line(&task, Reader::PERSON, NOW).unwrap();
+                assert_eq!(line,format!("It waits for the {} {} slot with r1 blocked. With automatic quota recovery enabled, it may move to the nearest available tier.", tier.word(), role.word()));
+            }
+        }
     }
 
     #[test]
     fn a_task_waiting_for_a_resting_slot_says_its_board_pause() {
-        let route = RouteView {
-            role: MemberRole::Reviewer,
-            tier: Some(cf_proto::Tier::Complex),
-            asked: None,
-            stored_role: None,
-        };
+        let route =
+            RouteView { role: MemberRole::Reviewer, tier: cf_proto::Tier::Complex, asked: None, stored_role: None };
         let routed = TaskView {
             routed: Some(route),
             id: "T-2".to_owned(),
@@ -2997,8 +2857,6 @@ mod tests {
             brief: String::new(),
             state: TaskState::Lined,
             assignee: None,
-            assignee_role: None,
-            parent_feature_id: None,
             needs: None,
             continue_from: None,
             slot_wait: Some(cf_proto::SlotWait::Resting { member: "r1".to_owned(), until_ms: None }),
@@ -3011,7 +2869,6 @@ mod tests {
             outcome_needs: Vec::new(),
             result: None,
             changed_at_ms: 0,
-            checked: None,
             checks: Vec::new(),
             blind: false,
         };
@@ -3046,17 +2903,12 @@ mod tests {
     /// host said; no countdown, and no "cooling down".
     #[test]
     fn a_task_waiting_for_a_resting_slot_says_when_its_board_pause_ends_when_it_is_known() {
-        let route = RouteView {
-            role: MemberRole::Reviewer,
-            tier: Some(cf_proto::Tier::Complex),
-            asked: None,
-            stored_role: None,
-        };
+        let route =
+            RouteView { role: MemberRole::Reviewer, tier: cf_proto::Tier::Complex, asked: None, stored_role: None };
         let routed = TaskView {
             routed: Some(route),
             state: TaskState::Lined,
             assignee: None,
-            parent_feature_id: None,
             needs: None,
             slot_wait: Some(cf_proto::SlotWait::Resting { member: "r1".to_owned(), until_ms: Some(today(16, 45)) }),
             ..a_task()
@@ -3140,8 +2992,6 @@ mod tests {
             brief: "THE WHOLE BRIEF".to_owned(),
             state: TaskState::Done,
             assignee: Some("w1".to_owned()),
-            assignee_role: Some(MemberRole::Worker),
-            parent_feature_id: Some("T-9".to_owned()),
             needs: Some(vec!["T-0".to_owned()]),
             continue_from: None,
             slot_wait: None,
@@ -3154,7 +3004,6 @@ mod tests {
             outcome_needs: Vec::new(),
             result: Some("THE WHOLE RESULT".to_owned()),
             changed_at_ms: 0,
-            checked: None,
             checks: Vec::new(),
             blind: false,
         }
@@ -3238,7 +3087,6 @@ mod tests {
                 role: None,
                 needs: None,
                 after: None,
-                for_feature: None,
                 checks: None,
                 blind: false,
             },
@@ -3252,13 +3100,12 @@ mod tests {
             BoardCall::TaskFinish { task_id: None, result: "r".to_owned(), outcome: None, memory: None },
             BoardCall::TaskAccept { task_id: "T-1".to_owned(), outcome: None },
             BoardCall::TaskRework { task_id: "T-1".to_owned(), note: "n".to_owned() },
-            BoardCall::TaskCheck { task_id: "T-1".to_owned(), what: "w".to_owned(), outcome: None, memory: None },
         ];
         for call in &changes {
             for channel in [Channel::Cli, Channel::Mcp] {
                 let compact = reply_for_call(channel, Some(MemberRole::Chief), call, &reply);
                 assert!(compact.starts_with("T-1  done  w1  Say hi\n"), "{call:?}: {compact}");
-                assert!(compact.contains("Feature: T-9") && compact.contains("Needs: T-0"), "{call:?}: {compact}");
+                assert!(compact.contains("Needs: T-0"), "{call:?}: {compact}");
                 assert!(
                     !compact.contains("THE WHOLE BRIEF") && !compact.contains("THE WHOLE RESULT"),
                     "{call:?}: {compact}"
@@ -3268,7 +3115,7 @@ mod tests {
     }
 
     /// T-2, in w1's line, needing T-1 (cancelled) and T-3, as `task show` gives it to a caller
-    /// that does or does not own it, `lead1` owning it.
+    /// that does or does not own it, `chief` owning it.
     fn blocked_on_a_cancelled_need(caller_owns: bool) -> TaskView {
         TaskView {
             id: "T-2".to_owned(),
@@ -3276,10 +3123,9 @@ mod tests {
             brief: "The brief.".to_owned(),
             state: TaskState::Lined,
             result: None,
-            parent_feature_id: None,
             needs: Some(vec!["T-1".to_owned(), "T-3".to_owned()]),
             cancelled_needs: vec!["T-1".to_owned()],
-            owner: Some("lead1".to_owned()),
+            owner: Some("chief".to_owned()),
             caller_owns,
             ..a_task()
         }
@@ -3291,9 +3137,8 @@ mod tests {
     }
 
     /// `BCC-A4`: task detail says a cancelled need is why a task before dispatch cannot start,
-    /// never that it waits on it, and the next step its reader may take: the person and its owner
-    /// edit its needs (keeping the others) or cancel it, in their channel's words; a Chief that does
-    /// not own it may cancel it; any other reader is told whose it is, with no command to change it.
+    /// and gives the person and Chief the commands to edit its needs or cancel it.
+    /// Other members see who can act.
     #[test]
     fn task_detail_explains_a_cancelled_need_and_the_next_step_its_reader_may_take() {
         let head = "T-2  in line  w1  Depends  (needs T-1, T-3)\nNeeds: T-1, T-3\n\
@@ -3306,44 +3151,21 @@ mod tests {
                         `task_id: \"T-2\"`.\n";
         let whole = |steps: &str| format!("{head}{steps}The brief.\n");
 
-        // The person, whoever owns it; and a Chief or a lead that owns it.
+        // The person and Chief can edit dependencies.
         let not_owned = blocked_on_a_cancelled_need(false);
         let owned = blocked_on_a_cancelled_need(true);
         assert_eq!(shown_as(None, Channel::Cli, &not_owned), whole(cli_edit));
-        for role in [MemberRole::Chief, MemberRole::Lead] {
-            assert_eq!(shown_as(Some(role), Channel::Cli, &owned), whole(cli_edit), "{role:?}");
-            assert_eq!(shown_as(Some(role), Channel::Mcp, &owned), whole(mcp_edit), "{role:?}");
-        }
-        // A Chief that does not own it may cancel it, not edit it.
-        assert_eq!(
-            shown_as(Some(MemberRole::Chief), Channel::Cli, &not_owned),
-            whole("Its owner, lead1, or the user may edit its needs. You may cancel T-2: cf4 task cancel T-2.\n")
-        );
-        assert_eq!(
-            shown_as(Some(MemberRole::Chief), Channel::Mcp, &not_owned),
-            whole(
-                "Its owner, lead1, or the user may edit its needs. You may cancel T-2: call `task_cancel` with `task_id: \"T-2\"`.\n"
-            )
-        );
-        // Another lead, a worker, Counsel: whose it is, and nothing to run.
-        for role in [MemberRole::Lead, MemberRole::Worker, MemberRole::Counsel] {
+        let role = MemberRole::Chief;
+        assert_eq!(shown_as(Some(role), Channel::Cli, &owned), whole(cli_edit), "{role:?}");
+        assert_eq!(shown_as(Some(role), Channel::Mcp, &owned), whole(mcp_edit), "{role:?}");
+        for role in [MemberRole::Worker, MemberRole::Counsel] {
             for channel in [Channel::Cli, Channel::Mcp] {
                 let shown = shown_as(Some(role), channel, &not_owned);
-                assert_eq!(
-                    shown,
-                    whole("Its owner, lead1, or the user may edit its needs or cancel it.\n"),
-                    "{role:?}"
-                );
+                assert_eq!(shown, whole("The Chief or the user may edit its needs or cancel it.\n"), "{role:?}");
             }
         }
-        // Owned by the person, as an agent reads it.
-        let the_users = TaskView { owner: Some(PERSON.to_owned()), ..not_owned.clone() };
-        assert!(shown_as(Some(MemberRole::Worker), Channel::Cli, &the_users)
-            .contains("\nIts owner, the user, may edit its needs or cancel it.\n"));
-        assert!(shown_as(Some(MemberRole::Chief), Channel::Cli, &the_users)
-            .contains("\nIts owner, the user, may edit its needs. You may cancel T-2: cf4 task cancel T-2.\n"));
         // Never "It waits on T-1", for anyone.
-        for role in [None, Some(MemberRole::Chief), Some(MemberRole::Lead), Some(MemberRole::Worker)] {
+        for role in [None, Some(MemberRole::Chief), Some(MemberRole::Worker)] {
             assert!(!shown_as(role, Channel::Cli, &owned).contains("It waits on"), "{role:?}");
         }
     }
@@ -3369,22 +3191,15 @@ mod tests {
              too, if one is needed). Or cancel T-2: cf4 task cancel T-2.\nThe brief.\n"
         );
         assert!(
-            shown_as(Some(MemberRole::Lead), Channel::Mcp, &backlog).contains("and `needs: []` (name a replacement")
+            shown_as(Some(MemberRole::Chief), Channel::Mcp, &backlog).contains("and `needs: []` (name a replacement")
         );
 
-        // Not from `task show` (an assign moving it, a reply read whole): no owner said, so the
-        // reason alone.
-        let unowned = TaskView { owner: None, ..blocked_on_a_cancelled_need(false) };
-        let moved =
-            BoardCall::TaskAssign { task_id: "T-2".to_owned(), member: Some("w1".to_owned()), role: None, tier: None };
-        let reply = BoardReply::Task { task: unowned.clone() };
-        for shown in
-            [reply_for_call(Channel::Cli, Some(MemberRole::Chief), &moved, &reply), reply_for(Channel::Mcp, &reply)]
-        {
-            let reason = "\nT-1 was cancelled, and T-2 cannot start while it still needs it. It also needs T-3.\n";
-            assert!(shown.contains(reason), "{shown}");
-            assert!(!shown.contains("task edit") && !shown.contains("task_edit") && !shown.contains("It waits on"));
-        }
+        // The person may also edit the task after moving it.
+        let moved = BoardCall::TaskAssign { task_id: "T-2".into(), member: Some("w1".into()), role: None, tier: None };
+        let shown =
+            reply_for_call(Channel::Cli, None, &moved, &BoardReply::Task { task: blocked_on_a_cancelled_need(false) });
+        assert!(shown.contains("T-1 was cancelled, and T-2 cannot start while it still needs it."), "{shown}");
+        assert!(shown.contains("cf4 task edit T-2") && !shown.contains("It waits on"));
         // Given out already: as before, with no word of it.
         let working = TaskView { state: TaskState::Working, ..blocked_on_a_cancelled_need(true) };
         let plain = TaskView { cancelled_needs: Vec::new(), owner: None, caller_owns: false, ..working.clone() };
@@ -3395,7 +3210,7 @@ mod tests {
         let before = TaskView { cancelled_needs: Vec::new(), owner: None, caller_owns: false, ..backlog.clone() };
         let lined = blocked_on_a_cancelled_need(true);
         let lined_before = TaskView { cancelled_needs: Vec::new(), owner: None, caller_owns: false, ..lined.clone() };
-        for role in [None, Some(MemberRole::Chief), Some(MemberRole::Lead), Some(MemberRole::Counsel)] {
+        for role in [None, Some(MemberRole::Chief), Some(MemberRole::Counsel)] {
             for channel in [Channel::Cli, Channel::Mcp] {
                 let reader = Reader::of(role, channel);
                 for (now, was) in [(&backlog, &before), (&lined, &lined_before)] {
@@ -3429,7 +3244,7 @@ mod tests {
         let running = BoardView { project: ProjectView { paused: false, ..view.project.clone() }, ..view.clone() };
         assert!(board(&running).contains("cf4 team start chief"), "{}", board(&running));
         for channel in [Channel::Cli, Channel::Mcp] {
-            for role in [MemberRole::Chief, MemberRole::Lead, MemberRole::Worker, MemberRole::Counsel] {
+            for role in [MemberRole::Chief, MemberRole::Worker, MemberRole::Counsel] {
                 let agent = board_for(&view, Some(role), channel);
                 for hint in [
                     "cf4 project resume",
@@ -3452,43 +3267,24 @@ mod tests {
         }
     }
 
-    /// A feature's cancel says which of its tasks went with it, or, cancelled before, which
-    /// of them were left and are cancelled now.
     #[test]
-    fn a_cancel_names_the_subtasks_cancelled_with_it() {
-        let cancelled = |cascaded: &[&str], already_cancelled| {
-            reply(&BoardReply::TaskCancelled {
-                task: a_task(),
-                cascaded: cascaded.iter().map(|id| (*id).to_owned()).collect(),
-                already_cancelled,
-            })
-        };
-        assert_eq!(cancelled(&[], false), "T-1 is cancelled.\n");
-        assert_eq!(cancelled(&["T-2", "T-4"], false), "T-1 is cancelled (along with subtasks: T-2, T-4).\n");
-        assert_eq!(cancelled(&["T-4"], true), "T-1 was already cancelled; cancelled remaining subtasks: T-4.\n");
-        // Only what is cancelled is on the wire: a plain cancel reads as it always did.
-        let plain = serde_json::to_value(BoardReply::TaskCancelled {
-            task: a_task(),
-            cascaded: Vec::new(),
-            already_cancelled: false,
-        })
-        .unwrap();
-        assert!(plain.get("cascaded").is_none() && plain.get("already_cancelled").is_none(), "{plain}");
+    fn cancel_confirms_only_the_requested_task() {
+        let task = a_task();
+        let expected = format!("{} is cancelled.\n", task.id);
+        assert_eq!(reply(&BoardReply::TaskCancelled { task }), expected);
     }
 
     /// No reply an agent can be given over MCP tells it to run `cf4 …` (`T-123 F11`).
     #[test]
     fn no_reply_an_agent_reads_over_mcp_names_the_command_line() {
-        let switched = a_member("lead1", MemberRole::Lead);
+        let switched = a_member("chief", MemberRole::Chief);
         let worker_switched = a_member("w1", MemberRole::Worker);
         let mut message = note(MessageKind::Note, "chief", None);
         message.from = PERSON.to_owned();
         let replies = [
             BoardReply::Board { board: a_board() },
             BoardReply::Task { task: a_task() },
-            BoardReply::TaskCancelled { task: a_task(), cascaded: Vec::new(), already_cancelled: false },
-            BoardReply::TaskCancelled { task: a_task(), cascaded: vec!["T-2".to_owned()], already_cancelled: false },
-            BoardReply::TaskCancelled { task: a_task(), cascaded: vec!["T-2".to_owned()], already_cancelled: true },
+            BoardReply::TaskCancelled { task: a_task() },
             BoardReply::Accept { task: a_task() },
             BoardReply::MemberSwitched { member: switched.clone(), start: None },
             BoardReply::MemberSwitched { member: worker_switched, start: None },
@@ -3513,7 +3309,7 @@ mod tests {
             BoardReply::Message { message: note(MessageKind::Note, "chief", None), queued_while_working: false },
             BoardReply::RoleBrief { brief: "brief".to_owned(), revision: 1 },
         ];
-        for role in [MemberRole::Chief, MemberRole::Lead, MemberRole::Worker, MemberRole::Counsel] {
+        for role in [MemberRole::Chief, MemberRole::Worker, MemberRole::Counsel] {
             for reply in &replies {
                 let text = reply_for_call(Channel::Mcp, Some(role), &BoardCall::Show { tasks: None }, reply);
                 assert!(!text.contains("cf4 "), "{role:?} {reply:?}:\n{text}");
@@ -3523,7 +3319,7 @@ mod tests {
         // word reaches an agent over MCP (`QM-15`).
         let mut view = BoardView { project: ProjectView { paused: false, ..a_board().project }, ..a_board() };
         view.members[1].availability = blocked(Some("T-1"), Some(today(16, 0)), vec![BlockAction::TryAgain]);
-        for role in [MemberRole::Chief, MemberRole::Lead, MemberRole::Worker, MemberRole::Counsel] {
+        for role in [MemberRole::Chief, MemberRole::Worker, MemberRole::Counsel] {
             for reply in [BoardReply::Board { board: view.clone() }, BoardReply::QuotaRetries { requested: 2 }] {
                 let text = reply_for_call(Channel::Mcp, Some(role), &BoardCall::Show { tasks: None }, &reply);
                 assert!(!text.contains("cf4 ") && !text.contains("--incident"), "{role:?}:\n{text}");
@@ -3534,7 +3330,7 @@ mod tests {
     #[test]
     fn a_fresh_switch_is_said_to_hand_nothing_over() {
         let call = |skip_history| BoardCall::MemberSwitch {
-            name: "lead1".to_owned(),
+            name: "chief".to_owned(),
             harness: "claude".to_owned(),
             model: None,
             effort: None,
@@ -3542,7 +3338,7 @@ mod tests {
             now: false,
             skip_history,
         };
-        let done = a_member("lead1", MemberRole::Lead);
+        let done = a_member("chief", MemberRole::Chief);
         let waits = MemberView { switching_to: Some("claude".to_owned()), ..done.clone() };
         for member in [done, waits] {
             let reply = BoardReply::MemberSwitched { member, start: None };
@@ -3568,8 +3364,8 @@ mod tests {
             switching_to: None,
             at_rest: false,
             pending_switch: None,
-            name: "lead1".to_owned(),
-            role: MemberRole::Lead,
+            name: "chief".to_owned(),
+            role: MemberRole::Chief,
             stored_role: None,
             harness: "devin".to_owned(),
             model: model.map(str::to_owned),
@@ -3612,7 +3408,7 @@ mod tests {
 
     #[test]
     fn only_the_person_sees_launch_details_and_switch_targets_on_the_board() {
-        let lead = MemberView {
+        let chief = MemberView {
             harness: "codex".into(),
             model: Some("launch-id".into()),
             model_name: Some("listed-model".into()),
@@ -3625,7 +3421,7 @@ mod tests {
             }),
             note: Some("Kept model picked via /model: note-model".into()),
             status: Some(osc(ProgramState::Working, Some("status-model"))),
-            ..a_member("lead1", MemberRole::Lead)
+            ..a_member("chief", MemberRole::Chief)
         };
         let worker = MemberView {
             switching_to: Some("legacy-target".into()),
@@ -3634,7 +3430,7 @@ mod tests {
             ..worker_member()
         };
         let view = BoardView {
-            members: vec![lead, worker],
+            members: vec![chief, worker],
             tasks: vec![TaskView { state: TaskState::Working, ..a_task() }],
             ..a_board()
         };
@@ -3642,11 +3438,11 @@ mod tests {
         assert!(owner.contains("codex (listed-model · high), from its next start; its terminal runs old-model; changes to new-model after this turn (finishing a turn)"), "{owner}");
         assert!(owner.contains("pi (worker-id); changes to legacy-target after this turn"), "{owner}");
         assert!(owner.contains("note-model") && owner.contains("status-model") && owner.contains("worker-model"));
-        for role in [MemberRole::Chief, MemberRole::Lead, MemberRole::Counsel] {
+        for role in [MemberRole::Chief, MemberRole::Counsel] {
             for channel in [Channel::Cli, Channel::Mcp] {
                 let agent = board_filtered(&view, Reader::of(Some(role), channel), NOW, None);
                 let team = agent.split_once("Team\n").unwrap().1.split_once("Tasks\n").unwrap().0;
-                assert_eq!(team, "  lead1  lead  working\n  w1  standard worker  busy on T-1 (working)\n");
+                assert_eq!(team, "  chief  chief  working\n  w1  standard worker  busy on T-1 (working)\n");
             }
         }
     }
@@ -3663,7 +3459,7 @@ mod tests {
             assignee: None,
             routed: Some(RouteView {
                 role: MemberRole::Worker,
-                tier: Some(cf_proto::Tier::Standard),
+                tier: cf_proto::Tier::Standard,
                 asked: None,
                 stored_role: None,
             }),
@@ -3676,7 +3472,7 @@ mod tests {
             assert!(owner.contains("(w1 at quota threshold)"), "{owner}");
             let detail = render(Channel::Cli, Reader::PERSON, true, &reply, NOW);
             assert!(detail.contains("w1 reached the quota threshold"), "{detail}");
-            for role in [MemberRole::Chief, MemberRole::Lead, MemberRole::Counsel] {
+            for role in [MemberRole::Chief, MemberRole::Counsel] {
                 let reader = Reader::of(Some(role), Channel::Mcp);
                 for text in [board_filtered(&view, reader, NOW, None), render(Channel::Mcp, reader, true, &reply, NOW)]
                 {
@@ -3764,12 +3560,8 @@ mod tests {
 
     #[test]
     fn an_unassigned_routed_task_that_is_not_in_line_has_no_route_line() {
-        let route = RouteView {
-            role: MemberRole::Reviewer,
-            tier: Some(cf_proto::Tier::Complex),
-            asked: None,
-            stored_role: None,
-        };
+        let route =
+            RouteView { role: MemberRole::Reviewer, tier: cf_proto::Tier::Complex, asked: None, stored_role: None };
         let base = TaskView {
             routed: Some(route),
             id: "T-2".to_owned(),
@@ -3777,8 +3569,6 @@ mod tests {
             brief: String::new(),
             state: TaskState::Cancelled,
             assignee: None,
-            assignee_role: None,
-            parent_feature_id: None,
             needs: None,
             continue_from: None,
             slot_wait: None,
@@ -3791,7 +3581,6 @@ mod tests {
             outcome_needs: Vec::new(),
             result: None,
             changed_at_ms: 0,
-            checked: None,
             checks: Vec::new(),
             blind: false,
         };
@@ -3851,7 +3640,7 @@ mod tests {
                 MemberRole::Worker,
                 Availability::Stopping { task: Some("T-5".to_owned()), to: Some("w2".to_owned()) },
             ),
-            with("lead1", MemberRole::Lead, Availability::Stopping { task: None, to: None }),
+            with("c1", MemberRole::Counsel, Availability::Stopping { task: None, to: None }),
         ];
         view.members[1].limit = Some(LimitView {
             heading: "Fable limit reached: sk-SECRET provider text".to_owned(),
@@ -3867,10 +3656,10 @@ mod tests {
             ("w3", "  resting: after errors · until Thu 09:00 UTC"),
             ("w4", "  blocked: usage limit"),
             ("w5", "  stopping: T-5 moves to @w2 once its run's end is proven"),
-            ("lead1", "  stopping: waits for its run to end"),
+            ("c1", "  stopping: waits for its run to end"),
         ];
         let readers =
-            [(Channel::Cli, None), (Channel::Cli, Some(MemberRole::Lead)), (Channel::Mcp, Some(MemberRole::Chief))];
+            [(Channel::Cli, None), (Channel::Cli, Some(MemberRole::Chief)), (Channel::Mcp, Some(MemberRole::Chief))];
         for (channel, role) in readers {
             let shown = reply_at(
                 channel,
@@ -3894,27 +3683,6 @@ mod tests {
         }
         // Available: nothing is said of it.
         assert_eq!(availability_words(&Availability::Available, NOW), None);
-    }
-
-    #[test]
-    fn a_check_says_nobody_was_told_whoever_checked_it() {
-        let checked = TaskView {
-            state: TaskState::Checked,
-            checked: Some(cf_proto::CheckView { by: "chief".to_owned(), what: "ran it".to_owned() }),
-            ..a_task()
-        };
-        let call =
-            BoardCall::TaskCheck { task_id: "T-1".to_owned(), what: "ran it".to_owned(), outcome: None, memory: None };
-        let reply = BoardReply::Task { task: checked };
-        // The Chief tells the user itself, in its own terminal: the board writes nothing to anyone.
-        for channel in [Channel::Cli, Channel::Mcp] {
-            let chief = reply_at(channel, Some(MemberRole::Chief), &call, &reply, 0);
-            assert!(chief.ends_with("Checked by chief: ran it\n"), "{chief}");
-            assert!(!chief.contains("was told"), "{chief}");
-        }
-        let person = reply_at(Channel::Cli, None, &call, &reply, 0);
-        assert!(person.ends_with("Checked by chief: ran it\n"), "{person}");
-        assert!(!person.contains("was told"), "{person}");
     }
 
     /// `T-1819`: every call that changes a spec is answered in two lines, on the command line and
@@ -3989,7 +3757,6 @@ mod tests {
         let lined = TaskView {
             state: TaskState::Lined,
             assignee: Some("ar1".to_owned()),
-            parent_feature_id: None,
             needs: None,
             slot_wait: Some(cf_proto::SlotWait::Resting { member: "ar1".to_owned(), until_ms: None }),
             ..a_task()
@@ -4005,7 +3772,6 @@ mod tests {
         let after = TaskView {
             id: "T-2".to_owned(),
             assignee: None,
-            assignee_role: None,
             needs: Some(vec!["T-1".to_owned()]),
             continue_from: Some("T-1".to_owned()),
             slot_wait: None,
@@ -4059,25 +3825,25 @@ mod tests {
             "Global rules for designer (image designer) · 15 of 2500 bytes\nPNG only — é\n"
         );
         assert_eq!(
-            global_rules(&some, Some(RulesBlock::Role(MemberRole::Lead))),
-            "No global rules set for lead (a block holds at most 2500 bytes).\nSet them with: cf4 rules set lead \"<text>\"\n"
+            global_rules(&some, Some(RulesBlock::Role(MemberRole::Chief))),
+            "No global rules set for chief (a block holds at most 2500 bytes).\nSet them with: cf4 rules set chief \"<text>\"\n"
         );
         // Set: the block as the host keeps it, and who was told.
         let set = BoardReply::GlobalRules {
             settings: some.clone(),
-            notified: vec!["shop/@chief".to_owned(), "shop/@lead1".to_owned()],
+            notified: vec!["shop/@chief".to_owned(), "shop/@chief".to_owned()],
         };
         let worker = RulesBlock::Role(MemberRole::Worker);
         assert_eq!(
             reply_for_call(Channel::Cli, None, &worker.set("Write tests first.".to_owned()), &set),
             "Global rules for worker set · 18 of 2500 bytes\nWrite tests first.\n\
-             Told to read their role brief again: shop/@chief, shop/@lead1.\n"
+             Told to read their role brief again: shop/@chief, shop/@chief.\n"
         );
         // Cleared, and nobody running to tell.
         let cleared = BoardReply::GlobalRules { settings: none, notified: Vec::new() };
         assert_eq!(
             reply_for_call(Channel::Cli, None, &RulesBlock::All.set(String::new()), &cleared),
-            "Global rules for all (every role) cleared.\nNo running Chief, lead or Counsel was sent a note now; \
+            "Global rules for all (every role) cleared.\nNo running Chief or Counsel was sent a note now; \
              each team member reads the rules with its role brief.\n"
         );
     }
@@ -4138,7 +3904,7 @@ mod tests {
         let legacy = MemberView { stored_role: Some(MemberRole::Advisor), ..plain("ad1", MemberRole::Architect) };
         let route = RouteView {
             role: MemberRole::Architect,
-            tier: Some(cf_proto::Tier::Standard),
+            tier: cf_proto::Tier::Standard,
             asked: None,
             stored_role: Some(MemberRole::Advisor),
         };
@@ -4147,10 +3913,8 @@ mod tests {
             title: "Compare".to_owned(),
             state: TaskState::Lined,
             assignee: None,
-            assignee_role: None,
             routed: Some(route),
             slot_wait: Some(cf_proto::SlotWait::Empty),
-            parent_feature_id: None,
             needs: None,
             result: None,
             ..a_task()
@@ -4218,7 +3982,7 @@ mod tests {
     #[test]
     fn one_block_of_global_rules_is_given_as_json_alone() {
         let view =
-            rules_view("Be brief.", &[(MemberRole::Worker, "Write tests first."), (MemberRole::Lead, "Delegate.")]);
+            rules_view("Be brief.", &[(MemberRole::Worker, "Write tests first."), (MemberRole::Chief, "Delegate.")]);
         let one: serde_json::Value =
             serde_json::from_str(&global_rules_block_json(&view, RulesBlock::Role(MemberRole::Worker))).unwrap();
         assert_eq!(one, serde_json::json!({ "block": "worker", "text": "Write tests first.", "blockMaxBytes": 2500 }));
@@ -4464,7 +4228,7 @@ mod tests {
     /// being started again does not make a working member "held".
     #[test]
     fn board_link_words_leave_held_its_own_reason() {
-        let agent = Reader::of(Some(MemberRole::Lead), Channel::Cli);
+        let agent = Reader::of(Some(MemberRole::Chief), Channel::Cli);
         for reader in [Reader::PERSON, agent] {
             for (state, action, reason) in host_reasons("w1", Some("T-1"), reader.person) {
                 let link = a_board_link(Some("T-1"), state, action);
@@ -4508,7 +4272,7 @@ mod tests {
             ..a_task()
         };
         for person in [true, false] {
-            let reader = if person { Reader::PERSON } else { Reader::of(Some(MemberRole::Lead), Channel::Mcp) };
+            let reader = if person { Reader::PERSON } else { Reader::of(Some(MemberRole::Chief), Channel::Mcp) };
             // Whose line it is, how it begins, and of which task.
             for (name, line, of) in
                 [("w1", "  w1  ", Some("T-1")), ("chief", "  chief  ", None), ("w1", "    T-2's", Some("T-2"))]
@@ -4538,7 +4302,7 @@ mod tests {
                         }
                         let view = BoardView { members: vec![member], tasks, ..a_board() };
                         let text =
-                            if person { board(&view) } else { board_for(&view, Some(MemberRole::Lead), Channel::Mcp) };
+                            if person { board(&view) } else { board_for(&view, Some(MemberRole::Chief), Channel::Mcp) };
                         let case = format!("{state:?} {of:?} {own:?} person={person}: {text}");
                         let its = text.lines().find(|said| said.starts_with(line)).expect("its line");
                         let words = super::board_link_words(&link, &view.members[0], reader);
@@ -4567,7 +4331,7 @@ mod tests {
         let why = "codex is not installed";
         let task = |id: &str| TaskView { id: id.to_owned(), state: TaskState::Working, ..a_task() };
         for person in [true, false] {
-            let reader = if person { Reader::PERSON } else { Reader::of(Some(MemberRole::Lead), Channel::Mcp) };
+            let reader = if person { Reader::PERSON } else { Reader::of(Some(MemberRole::Chief), Channel::Mcp) };
             let none = if person { NO_SCREEN } else { NO_SCREEN_FOR_AN_AGENT };
             // Its state as its entry says it, after the word and its task too, and as `held` leads.
             for (state, word, more, head) in [
@@ -4665,7 +4429,7 @@ mod tests {
             ..a_task()
         };
         for person in [true, false] {
-            let reader = if person { Reader::PERSON } else { Reader::of(Some(MemberRole::Lead), Channel::Mcp) };
+            let reader = if person { Reader::PERSON } else { Reader::of(Some(MemberRole::Chief), Channel::Mcp) };
             let (none, runs, look) = if person {
                 (NO_SCREEN, "reports nothing; see: cf4 screen", "see: cf4 screen w2 T-3")
             } else {
@@ -4766,7 +4530,7 @@ mod tests {
             }
         };
         for person in [true, false] {
-            let reader = if person { Reader::PERSON } else { Reader::of(Some(MemberRole::Lead), Channel::Mcp) };
+            let reader = if person { Reader::PERSON } else { Reader::of(Some(MemberRole::Chief), Channel::Mcp) };
             let none = if person { NO_SCREEN } else { NO_SCREEN_FOR_AN_AGENT };
             let runs_on = if person { "  pi" } else { "" };
             let (reports, check) = if person {
@@ -5037,7 +4801,7 @@ mod tests {
             )
         };
         let for_agent = "only the user can stop it and start it".to_owned();
-        let agent = Reader::of(Some(MemberRole::Lead), Channel::Mcp);
+        let agent = Reader::of(Some(MemberRole::Chief), Channel::Mcp);
         for (reader, older, another_readers) in
             [(Reader::PERSON, for_person("w1"), &for_agent), (agent, for_agent.clone(), &for_person("w1"))]
         {
@@ -5080,7 +4844,7 @@ mod tests {
                 }
 
                 // On the board: today's words once, the terminal's own reason, and no more.
-                let role = if task.is_some() { MemberRole::Worker } else { MemberRole::Lead };
+                let role = if task.is_some() { MemberRole::Worker } else { MemberRole::Chief };
                 let member = MemberView {
                     held: Some(format!("{head}; {older}; {UNSENT}")),
                     board_links: Some(vec![link.clone()]),
@@ -5146,7 +4910,7 @@ mod tests {
             assert!(line("  w3").contains("  blocked: usage limit") && !line("  w3").contains("team start"), "{text}");
             line("  w1")
         };
-        let agent = Reader::of(Some(MemberRole::Lead), Channel::Cli);
+        let agent = Reader::of(Some(MemberRole::Chief), Channel::Cli);
         for (holds, stopped) in [(true, false), (false, false), (true, true), (false, true)] {
             for (state, action, _) in host_reasons("w1", None, true) {
                 for task in [Some("T-1"), Some("T-9"), None] {
@@ -5292,7 +5056,7 @@ mod tests {
             team.lines().map(str::to_owned).collect::<Vec<_>>()
         };
         let person = team(board(&view(true)));
-        let agent = team(board_for(&view(false), Some(MemberRole::Lead), Channel::Mcp));
+        let agent = team(board_for(&view(false), Some(MemberRole::Chief), Channel::Mcp));
         let restart = "the board starts its terminal again on the same task once, when nothing is in flight";
         assert_eq!(
             person,
@@ -5473,7 +5237,7 @@ mod tests {
         assert_eq!(member_limit_words(&plain("w3", MemberRole::Worker), Reader::PERSON, NOW), None);
         let limited = MemberView { limit: Some(fable), ..plain("fe2", MemberRole::Worker) };
         assert!(member_limit_words(&limited, Reader::PERSON, NOW).is_some());
-        for role in [MemberRole::Counsel, MemberRole::Chief, MemberRole::Lead, MemberRole::Worker] {
+        for role in [MemberRole::Counsel, MemberRole::Chief, MemberRole::Worker] {
             assert_eq!(member_limit_words(&limited, Reader::of(Some(role), Channel::Cli), NOW), None, "{role:?}");
         }
     }
@@ -5492,7 +5256,6 @@ mod tests {
             title: format!("Do {id}"),
             state,
             assignee: Some(assignee.to_owned()),
-            parent_feature_id: None,
             needs: None,
             result: None,
             ..a_task()
@@ -5544,10 +5307,10 @@ mod tests {
             terminals: vec![terminal("T-12")],
             ..plain("w5", MemberRole::Worker)
         };
-        let lead1 = MemberView {
+        let chief = MemberView {
             availability: blocked(None, None, vec![BlockAction::TryAgain, BlockAction::Switch]),
             limit: Some(LimitView { heading: "Fable limit reached".to_owned(), ..usage_limit(None, today(12, 0)) }),
-            ..plain("lead1", MemberRole::Lead)
+            ..plain("chief", MemberRole::Chief)
         };
         let w1 = MemberView {
             availability: Availability::Stopping { task: Some("T-6".to_owned()), to: Some("w4".to_owned()) },
@@ -5579,7 +5342,7 @@ mod tests {
         // A running project's: a paused one offers no Start (`QM-A28`).
         let view = BoardView {
             project: ProjectView { paused: false, ..a_board().project },
-            members: vec![fe2, w4, w3, w5, lead1, w1, w6],
+            members: vec![fe2, w4, w3, w5, chief, w1, w6],
             tasks: vec![
                 t21,
                 t9,
@@ -5622,9 +5385,9 @@ mod tests {
              again now, resuming T-12: cf4 team start w5)"
         );
         assert!(
-            line(&person, "  lead1  ").ends_with(&format!(
+            line(&person, "  chief  ").ends_with(&format!(
                 "  blocked: usage limit  limit: Fable limit reached · refused 12:00 UTC · provider gave no reset time  \
-                 (try again: cf4 team retry lead1 {key}; switch it: cf4 team switch lead1 --harness <harness>)"
+                 (try again: cf4 team retry chief {key}; switch it: cf4 team switch chief --harness <harness>)"
             )),
             "{person}"
         );
@@ -5653,13 +5416,10 @@ mod tests {
         assert_eq!(person.matches(&link_words).count(), 1, "{person}");
         assert!(!link_words.contains("limit") && !link_words.contains("blocked"), "{link_words}");
         // An agent reads every availability the same, with no detail, key, Start or command of the
-        // person's; a coordinator that owns a held task reads its own channel's calls.
-        for (channel, role) in [
-            (Channel::Cli, MemberRole::Chief),
-            (Channel::Mcp, MemberRole::Chief),
-            (Channel::Mcp, MemberRole::Lead),
-            (Channel::Mcp, MemberRole::Counsel),
-        ] {
+        // person's; the Chief reads the available calls for the current channel.
+        for (channel, role) in
+            [(Channel::Cli, MemberRole::Chief), (Channel::Mcp, MemberRole::Chief), (Channel::Mcp, MemberRole::Counsel)]
+        {
             let agent = reply_at(
                 channel,
                 Some(role),
@@ -5681,12 +5441,12 @@ mod tests {
                     && !t9.contains("UTC"),
                 "{channel:?}/{role:?}: {t9}"
             );
-            if role.coordinates() {
-                match channel {
-                    Channel::Cli => assert!(t9.contains("cf4 task assign T-9") && !t9.contains("task_assign"), "{t9}"),
-                    Channel::Mcp => assert!(t9.contains("`task_assign`") && !agent.contains("cf4 "), "{agent}"),
-                }
-            }
+            assert!(!t9.contains("task assign") && !t9.contains("task_assign"));
+            let cancel = match channel {
+                Channel::Cli => "cf4 task cancel",
+                Channel::Mcp => "`task_cancel`",
+            };
+            assert_eq!(t9.contains(cancel), role.coordinates());
             for unsaid in ["limit: ", "try @", "--incident", "Fable", "Usage limit", "Rate limited", "team retry"] {
                 assert!(!agent.contains(unsaid), "{channel:?}/{role:?} {unsaid}: {agent}");
             }
@@ -5735,7 +5495,6 @@ mod tests {
             title: format!("Do {id}"),
             state: TaskState::Queued,
             assignee: Some(assignee.to_owned()),
-            parent_feature_id: None,
             needs: None,
             result: None,
             ..a_task()
@@ -5801,7 +5560,7 @@ mod tests {
     /// whatever its role: a Chief's and a Counsel's standing seat (no task), a worker whose task
     /// was reassigned away, and two workers on the same harness blocked separately with the same
     /// time, each on its own row by its own name and task, never grouped. The person, the Chief on
-    /// the command line, and the Chief and a Lead over MCP read the same status; only the person
+    /// the command line, and the Chief over MCP read the same status; only the person
     /// reads the details and the host's recovery commands.
     #[test]
     fn each_blocked_members_row_says_its_own_block_once_whatever_its_role() {
@@ -5849,7 +5608,6 @@ mod tests {
             title: format!("Do {id}"),
             state: TaskState::Queued,
             assignee: Some(assignee.to_owned()),
-            parent_feature_id: None,
             needs: None,
             result: None,
             ..a_task()
@@ -5898,12 +5656,8 @@ mod tests {
                 format!("try again: cf4 team retry w4 {key}"),
             ),
         ];
-        let readers = [
-            (Channel::Cli, None),
-            (Channel::Cli, Some(MemberRole::Chief)),
-            (Channel::Mcp, Some(MemberRole::Chief)),
-            (Channel::Mcp, Some(MemberRole::Lead)),
-        ];
+        let readers =
+            [(Channel::Cli, None), (Channel::Cli, Some(MemberRole::Chief)), (Channel::Mcp, Some(MemberRole::Chief))];
         for (channel, role) in readers {
             let text = match role {
                 None => board_as(&view, Reader::PERSON, NOW),
@@ -5953,7 +5707,6 @@ mod tests {
             title: "Fix".to_owned(),
             state: TaskState::Queued,
             assignee: Some("w4".to_owned()),
-            parent_feature_id: None,
             needs: None,
             result: None,
             ..a_task()
@@ -6011,17 +5764,11 @@ mod tests {
                     && !held_out.contains("stays blocked until"),
                 "{channel:?}: {held_out}"
             );
-            match channel {
-                Channel::Cli => {
-                    assert!(
-                        held_out.contains("cf4 task assign T-9") && !held_out.contains("task_assign"),
-                        "{held_out}"
-                    );
-                }
-                Channel::Mcp => {
-                    assert!(held_out.contains("`task_assign`") && !held_out.contains("cf4 "), "{held_out}");
-                }
-            }
+            assert!(!held_out.contains("task assign") && !held_out.contains("task_assign"));
+            assert!(held_out.contains(match channel {
+                Channel::Cli => "cf4 task cancel",
+                Channel::Mcp => "`task_cancel`",
+            }));
             assert_eq!(
                 said(&by_person, channel, chief),
                 format!("T-9  queued  w4  Fix  (moved from @w3 · moved by the user)\n{moved_scope}")
@@ -6060,7 +5807,7 @@ mod tests {
         );
 
         // `m-6074`: pending (`Moving`), interrupted (`not_moved_to`), same-member move, and
-        // non-refused `task_assign` must NEVER emit the committed-move scope line; Lead, Chief and
+        // non-refused `task_assign` must NEVER emit the committed-move scope line; Chief and
         // the person get the exact same scope line on CLI and MCP when a move commits.
         let moving = TaskView {
             assignee: Some("w3".to_owned()),
@@ -6079,7 +5826,7 @@ mod tests {
             ..moved.clone()
         };
         for channel in [Channel::Cli, Channel::Mcp] {
-            for role in [Some(MemberRole::Chief), Some(MemberRole::Lead), None] {
+            for role in [Some(MemberRole::Chief), None] {
                 let committed = said(&moved, channel, role);
                 assert!(committed.ends_with(moved_scope), "{channel:?}/{role:?}: {committed}");
                 let lower = committed.to_ascii_lowercase();
@@ -6179,12 +5926,7 @@ mod tests {
             }
         }
         // A member removed, and a member added: no backup said.
-        let removed = BoardReply::MemberRemoved {
-            name: name(),
-            handed_over_to: None,
-            handed_over_tasks: 0,
-            handed_over_messages: 0,
-        };
+        let removed = BoardReply::MemberRemoved { name: name() };
         assert_eq!(reply(&removed), "w3 is taken off the team.\n");
         assert_eq!(
             reply(&BoardReply::Member { member: plain("w3", MemberRole::Worker) }),
@@ -6226,19 +5968,19 @@ mod tests {
             availability: blocked(None, None, vec![BlockAction::TryAgain]),
             limit: Some(usage_limit(None, today(14, 2))),
             running: false,
-            ..plain("lead1", MemberRole::Lead)
+            ..plain("chief", MemberRole::Chief)
         };
         let why = "its previous terminal could not be confirmed stopped; stop the whole member again and start only \
                    after the board confirms all terminals have stopped";
         let failed = BoardReply::MemberStarted { member: seat, failed: Some(why.to_owned()) };
-        let text = reply_at(Channel::Cli, None, &BoardCall::MemberStart { name: "lead1".to_owned() }, &failed, NOW);
-        assert_eq!(text, format!("lead1 could not be started: {why}\n"));
+        let text = reply_at(Channel::Cli, None, &BoardCall::MemberStart { name: "chief".to_owned() }, &failed, NOW);
+        assert_eq!(text, format!("chief could not be started: {why}\n"));
         assert!(!text.contains("T-") && !text.contains("is started") && !text.contains("try @"), "{text}");
         assert!(crate::not_done(&failed), "{failed:?}");
     }
 
     /// `TO-03`: `cf4 board` shows discreet non-success outcomes (`done (blocked)`,
-    /// `finished (partial)`, `finished by lead1 (blocked)`, `checked by chief (partial)`), stays
+    /// `finished (partial)`), stays
     /// quiet on `success`, and still displays `(needs T-...)` for lined dependents of non-success
     /// prerequisites; `cf4 task show` shows `Outcome: <word>` and explains `outcome_needs` (alone
     /// and combined with `cancelled_needs`) with channel- and role-appropriate next steps.
@@ -6265,16 +6007,6 @@ mod tests {
             outcome: Some(TaskOutcome::Success),
             ..a_task()
         };
-        let lead_checked = TaskView {
-            id: "T-4".to_owned(),
-            title: "Feature".to_owned(),
-            state: TaskState::Checked,
-            assignee: Some("lead1".to_owned()),
-            assignee_role: Some(MemberRole::Lead),
-            checked: Some(cf_proto::CheckView { by: "chief".to_owned(), what: "spot-checked".to_owned() }),
-            outcome: Some(TaskOutcome::Partial),
-            ..a_task()
-        };
         let lined_dep = TaskView {
             id: "T-5".to_owned(),
             title: "Followup".to_owned(),
@@ -6283,17 +6015,10 @@ mod tests {
             outcome_needs: vec![OutcomeNeed { id: "T-2".to_owned(), outcome: TaskOutcome::Partial }],
             outcome: None,
             result: None,
-            parent_feature_id: None,
             ..a_task()
         };
         let board_view = BoardView {
-            tasks: vec![
-                done_blocked.clone(),
-                finished_partial.clone(),
-                finished_success.clone(),
-                lead_checked.clone(),
-                lined_dep.clone(),
-            ],
+            tasks: vec![done_blocked.clone(), finished_partial.clone(), finished_success.clone(), lined_dep.clone()],
             ..a_board()
         };
         let rendered_board = board_as(&board_view, Reader::PERSON, NOW);
@@ -6301,7 +6026,6 @@ mod tests {
         assert!(rendered_board.contains("T-2  finished (partial)  w1  Docs\n"), "{rendered_board}");
         assert!(rendered_board.contains("T-3  finished  w1  Tests\n"), "success stays quiet: {rendered_board}");
         assert!(!rendered_board.contains("(success)"), "{rendered_board}");
-        assert!(rendered_board.contains("T-4  checked by chief (partial)  lead1  Feature\n"), "{rendered_board}");
         assert!(
             rendered_board.contains("T-5  in line  w1  Followup  (needs T-2)\n"),
             "T-3 (success) is satisfied, T-2 (partial) still blocks T-5: {rendered_board}"
@@ -6327,8 +6051,8 @@ mod tests {
         );
 
         // `task show` on a Lined task held by `outcome_needs` (owner vs non-owner, CLI vs MCP).
-        let held = TaskView { owner: Some("lead1".to_owned()), caller_owns: true, ..lined_dep };
-        let cli_owner = shown_as(Some(MemberRole::Lead), Channel::Cli, &held);
+        let held = TaskView { owner: Some("chief".to_owned()), caller_owns: true, ..lined_dep };
+        let cli_owner = shown_as(Some(MemberRole::Chief), Channel::Cli, &held);
         assert!(
             cli_owner.contains(
                 "T-2 finished with outcome partial, and T-5 cannot start while it still needs it. It also needs T-3.\n\
@@ -6337,24 +6061,14 @@ mod tests {
             ),
             "{cli_owner}"
         );
-        let mcp_owner = shown_as(Some(MemberRole::Lead), Channel::Mcp, &held);
+        let mcp_owner = shown_as(Some(MemberRole::Chief), Channel::Mcp, &held);
         assert!(
             mcp_owner.contains("To go on without it: call `task_edit` with `task_id: \"T-5\"` and `needs: [\"T-3\"]`"),
             "{mcp_owner}"
         );
         let not_owner = TaskView { caller_owns: false, ..held };
-        let chief_non_owner = shown_as(Some(MemberRole::Chief), Channel::Cli, &not_owner);
-        assert!(
-            chief_non_owner.contains(
-                "Its owner, lead1, or the user may edit its needs. You may cancel T-5: cf4 task cancel T-5.\n"
-            ),
-            "{chief_non_owner}"
-        );
         let worker_view = shown_as(Some(MemberRole::Worker), Channel::Cli, &not_owner);
-        assert!(
-            worker_view.contains("Its owner, lead1, or the user may edit its needs or cancel it.\n"),
-            "{worker_view}"
-        );
+        assert!(worker_view.contains("The Chief or the user may edit its needs or cancel it.\n"), "{worker_view}");
 
         // Combined `cancelled_needs` + mixed `outcome_needs` + remaining unmet need.
         let combined = TaskView {
@@ -6371,7 +6085,6 @@ mod tests {
             caller_owns: true,
             outcome: None,
             result: None,
-            parent_feature_id: None,
             ..a_task()
         };
         let shown_combined = shown_as(Some(MemberRole::Chief), Channel::Cli, &combined);
@@ -6430,30 +6143,30 @@ mod tests {
 
         // 2. `cf4 board` includes `pending_switch.waiting_on` concisely when present, and preserves
         // exact format when `pending_switch` is `None`.
-        let lead_waiting = MemberView {
+        let chief_waiting = MemberView {
             switching_to: Some("codex (gpt-6)".to_owned()),
             pending_switch: Some(cf_proto::PendingSwitchView {
                 to: "codex (gpt-6)".to_owned(),
                 skip_history: false,
                 waiting_on: Some("it is working on a turn".to_owned()),
             }),
-            ..plain("lead1", MemberRole::Lead)
+            ..plain("chief", MemberRole::Chief)
         };
-        let lead_no_reason = MemberView {
+        let counsel_no_reason = MemberView {
             switching_to: Some("claude".to_owned()),
             pending_switch: None,
-            ..plain("lead2", MemberRole::Lead)
+            ..plain("c1", MemberRole::Counsel)
         };
         let board_pending =
-            BoardView { members: vec![lead_waiting.clone(), lead_no_reason], tasks: Vec::new(), ..a_board() };
+            BoardView { members: vec![chief_waiting.clone(), counsel_no_reason], tasks: Vec::new(), ..a_board() };
         let rendered_pending = board_as(&board_pending, Reader::PERSON, NOW);
         assert!(
             rendered_pending
-                .contains("  lead1  lead  pi; changes to codex (gpt-6) after this turn (it is working on a turn)  "),
+                .contains("  chief  chief  pi; changes to codex (gpt-6) after this turn (it is working on a turn)  "),
             "{rendered_pending}"
         );
         assert!(
-            rendered_pending.contains("  lead2  lead  pi; changes to claude after this turn  "),
+            rendered_pending.contains("  c1  counsel  pi; changes to claude after this turn  "),
             "{rendered_pending}"
         );
 
@@ -6476,7 +6189,7 @@ mod tests {
 
         // 3a. Deferred: target, waiting reason, and immediate cut hint.
         let deferred_reply = BoardReply::MemberSwitched {
-            member: MemberView { name: "chief".to_owned(), role: MemberRole::Chief, ..lead_waiting.clone() },
+            member: MemberView { name: "chief".to_owned(), role: MemberRole::Chief, ..chief_waiting.clone() },
             start: Some(SwitchStart::Deferred),
         };
         let deferred_text = reply_at(Channel::Cli, None, &sw_call(false), &deferred_reply, NOW);
@@ -6492,7 +6205,7 @@ mod tests {
             agent_text.contains("Waiting on: it is working on a turn.") && !agent_text.contains("--now"),
             "{agent_text}"
         );
-        let _ = lead_waiting;
+        let _ = chief_waiting;
 
         // 3b. HandoverQueued (both `MemberSwitch` and `MemberSwitchNow`): honest progress, not running/ready.
         let queued = BoardReply::MemberSwitched {
@@ -6608,7 +6321,7 @@ mod tests {
         declined_msg.withheld = Some(cf_proto::Withheld::Declined);
         declined_msg.body = "Declined draft".to_owned();
 
-        let mut replaced_msg = note(MessageKind::Handover, "lead1", None);
+        let mut replaced_msg = note(MessageKind::Handover, "chief", None);
         replaced_msg.id = "m-15".to_owned();
         replaced_msg.withheld = Some(cf_proto::Withheld::Replaced);
         replaced_msg.body = "Old handover".to_owned();
@@ -6634,7 +6347,7 @@ mod tests {
                 "m-12 · task from chief to w2 · T-4 · unread (unreached)\nUnreached body\n---\n",
                 "m-13 · note from counsel to chief · pending approval\nPending draft\n---\n",
                 "m-14 · note from counsel to chief · declined\nDeclined draft\n---\n",
-                "m-15 · hand-over from chief to lead1 · replaced\nOld handover\n---\n",
+                "m-15 · hand-over from chief to chief · replaced\nOld handover\n---\n",
                 "Older messages remain before m-10.\n",
             ] {
                 assert!(full.contains(expected), "{channel:?} missing {expected:?} in:\n{full}");
@@ -6650,7 +6363,7 @@ mod tests {
                     "m-12 · task · chief -> w2 · T-4 · unread (unreached): Unreached body\n",
                     "m-13 · note · counsel -> chief · pending approval: Pending draft\n",
                     "m-14 · note · counsel -> chief · declined: Declined draft\n",
-                    "m-15 · hand-over · chief -> lead1 · replaced: Old handover\n",
+                    "m-15 · hand-over · chief -> chief · replaced: Old handover\n",
                     "Older messages remain before m-10.\n",
                 )
             );
@@ -6696,7 +6409,7 @@ mod tests {
         pending.withheld = Some(cf_proto::Withheld::Pending);
         let pending_reply = BoardReply::Message { message: pending, queued_while_working: true };
 
-        for (channel, role) in [(Channel::Cli, Some(MemberRole::Lead)), (Channel::Mcp, Some(MemberRole::Lead))] {
+        for (channel, role) in [(Channel::Cli, Some(MemberRole::Chief)), (Channel::Mcp, Some(MemberRole::Chief))] {
             assert_eq!(
                 reply_at(channel, role, &say_call, &queued, NOW),
                 "m-4 is sent to w1 (queued while working — delivered when its current turn ends or before finish).\n"
@@ -6719,7 +6432,7 @@ mod tests {
             task.id = "T-7".to_owned();
             task.state = TaskState::Working;
             task.assignee = Some("w1".to_owned());
-            task.owner = Some("lead1".to_owned());
+            task.owner = Some("chief".to_owned());
             task.caller_owns = true;
             task.refusal = Some(TaskRefusalView {
                 member: "w1".to_owned(),
@@ -6738,29 +6451,24 @@ mod tests {
                 (BoardCall::Show { tasks: None }, &board_reply),
                 (BoardCall::TaskShow { task_id: Some("T-7".to_owned()) }, &task_reply),
             ] {
-                // Coordinators (Chief, Lead): no heading, no clock time, channel-appropriate actions.
-                for role in [Some(MemberRole::Chief), Some(MemberRole::Lead)] {
-                    let cli = reply_at(Channel::Cli, role, &call, reply, NOW);
-                    assert!(cli.contains("on hold with @w1"), "{role:?} cli:\n{cli}");
-                    assert!(
-                        cli.contains("cf4 task assign T-7 [--role <role>] [--tier <tier>]"),
-                        "{role:?} cli:\n{cli}"
-                    );
-                    assert!(cli.contains("cf4 task cancel T-7"), "{role:?} cli:\n{cli}");
-                    assert!(!cli.contains("cf4 say") && !cli.contains("Retry:"), "a note never retries: {cli}");
-                    assert!(!cli.contains("<name>") && !cli.contains("<member>"), "only the user names one: {cli}");
-                    assert!(!cli.contains("Usage limit"), "{cli}");
-                    assert!(!cli.contains("task_assign") && !cli.contains("task_cancel"), "{cli}");
+                let role = Some(MemberRole::Chief);
+                let cli = reply_at(Channel::Cli, role, &call, reply, NOW);
+                assert!(cli.contains("on hold with @w1"), "{role:?} cli:\n{cli}");
+                assert!(!cli.contains("task assign"));
+                assert!(cli.contains("cf4 task cancel T-7"), "{role:?} cli:\n{cli}");
+                assert!(!cli.contains("cf4 say") && !cli.contains("Retry:"), "a note never retries: {cli}");
+                assert!(!cli.contains("<name>") && !cli.contains("<member>"), "only the user names one: {cli}");
+                assert!(!cli.contains("Usage limit"), "{cli}");
+                assert!(!cli.contains("task_assign") && !cli.contains("task_cancel"), "{cli}");
 
-                    let mcp = reply_at(Channel::Mcp, role, &call, reply, NOW);
-                    assert!(mcp.contains("on hold with @w1"), "{role:?} mcp:\n{mcp}");
-                    assert!(mcp.contains("`task_assign` with `task_id: \"T-7\"`"), "{role:?} mcp:\n{mcp}");
-                    assert!(mcp.contains("`task_cancel`"), "{role:?} mcp:\n{mcp}");
-                    assert!(!mcp.contains("`say`") && !mcp.contains("`member`"), "{role:?} mcp:\n{mcp}");
-                    assert!(!mcp.contains("cf4"), "MCP must never contain cf4 syntax:\n{mcp}");
-                    assert!(!mcp.contains("Usage limit"), "{mcp}");
-                }
-                // Worker and Counsel: state only, no heading, no coordinator actions (`QM-07`).
+                let mcp = reply_at(Channel::Mcp, role, &call, reply, NOW);
+                assert!(mcp.contains("on hold with @w1"), "{role:?} mcp:\n{mcp}");
+                assert!(!mcp.contains("task_assign"));
+                assert!(mcp.contains("`task_cancel`"), "{role:?} mcp:\n{mcp}");
+                assert!(!mcp.contains("`say`") && !mcp.contains("`member`"), "{role:?} mcp:\n{mcp}");
+                assert!(!mcp.contains("cf4"), "MCP must never contain cf4 syntax:\n{mcp}");
+                assert!(!mcp.contains("Usage limit"), "{mcp}");
+                // Worker and Counsel: state only, no heading, no Chief actions (`QM-07`).
                 for role in [MemberRole::Worker, MemberRole::Counsel] {
                     for channel in [Channel::Cli, Channel::Mcp] {
                         let agent = reply_at(channel, Some(role), &call, reply, NOW);
@@ -6788,54 +6496,13 @@ mod tests {
             assert!(!text.contains("cf4 ") && !text.contains("task_assign") && !text.contains("Usage limit"), "{text}");
         }
 
-        // Moving / Moved: no heading and no reassign prompt for coordinators.
+        // Moving / Moved: no heading and no reassign prompt for the Chief.
         for cov in [Coverage::Moving { to: "w2".to_owned() }, Coverage::Moved { to: "w2".to_owned(), by: None }] {
             let reply = BoardReply::Task { task: task_with(cov) };
             for channel in [Channel::Cli, Channel::Mcp] {
                 let text = reply_at(channel, Some(MemberRole::Chief), &call, &reply, NOW);
                 assert!(!text.contains("Usage limit"), "{channel:?}: {text}");
                 assert!(!text.contains("cf4 ") && !text.contains("task_assign"), "{channel:?}: {text}");
-            }
-        }
-
-        // Non-owner coordinators (`caller_owns: false`): Chief viewing a Lead-owned held task gets
-        // `owned by @lead1` and `Cancel:` ONLY (no Reassign); a sibling Lead gets `owned by @lead1`
-        // ONLY (no Reassign/Cancel).
-        let mut non_owned = task_with(Coverage::Held { not_moved_to: None });
-        non_owned.caller_owns = false;
-        let board_reply = BoardReply::Board { board: BoardView { tasks: vec![non_owned.clone()], ..a_board() } };
-        let task_reply = BoardReply::Task { task: non_owned };
-        for (call, reply) in [
-            (BoardCall::Show { tasks: None }, &board_reply),
-            (BoardCall::TaskShow { task_id: Some("T-7".to_owned()) }, &task_reply),
-        ] {
-            let chief_cli = reply_at(Channel::Cli, Some(MemberRole::Chief), &call, reply, NOW);
-            assert!(
-                chief_cli.contains("owned by @lead1") && chief_cli.contains("Cancel: cf4 task cancel T-7."),
-                "{chief_cli}"
-            );
-            assert!(!chief_cli.contains("Reassign:") && !chief_cli.contains("cf4 task assign"), "{chief_cli}");
-
-            let chief_mcp = reply_at(Channel::Mcp, Some(MemberRole::Chief), &call, reply, NOW);
-            assert!(
-                chief_mcp.contains("owned by @lead1") && chief_mcp.contains("Cancel: call `task_cancel`"),
-                "{chief_mcp}"
-            );
-            assert!(
-                !chief_mcp.contains("Reassign:") && !chief_mcp.contains("`task_assign`") && !chief_mcp.contains("cf4"),
-                "{chief_mcp}"
-            );
-
-            for channel in [Channel::Cli, Channel::Mcp] {
-                let other_lead = reply_at(channel, Some(MemberRole::Lead), &call, reply, NOW);
-                assert!(other_lead.contains("owned by @lead1"), "{channel:?}: {other_lead}");
-                assert!(
-                    !other_lead.contains("Reassign:")
-                        && !other_lead.contains("Cancel:")
-                        && !other_lead.contains("cf4 ")
-                        && !other_lead.contains("`task_"),
-                    "{channel:?}: {other_lead}"
-                );
             }
         }
 
@@ -6909,8 +6576,8 @@ mod tests {
                         verdict: None,
                         supersedes: None,
                         superseded_by: Some("M-4".to_owned()),
-                        superseded_by_author: Some("lead1".to_owned()),
-                        superseded_by_role: Some("lead".to_owned()),
+                        superseded_by_author: Some("chief".to_owned()),
+                        superseded_by_role: Some("chief".to_owned()),
                         withdrawn_at_ms: None,
                         withdrawn_by_name: None,
                         withdrawn_by_role: None,
@@ -6994,7 +6661,7 @@ mod tests {
         assert!(rendered.contains("Auth suite passed locally on macOS."), "{rendered}");
         assert!(rendered.contains("scope: detached (removed)"), "{rendered}");
         assert!(rendered.contains("basis: reported"), "{rendered}");
-        assert!(rendered.contains("superseded by: M-4 (lead1, lead)"), "{rendered}");
+        assert!(rendered.contains("superseded by: M-4 (chief, chief)"), "{rendered}");
         assert!(rendered.contains("scope: detached (cancelled task removed)"), "{rendered}");
         assert!(rendered.contains("withdrawn: 2025-12-02 10:42:00 UTC by you (person)"), "{rendered}");
         assert!(rendered.contains("M-6  decision · choice  by w2 (worker)  scope: detached\n"), "{rendered}");
@@ -7020,11 +6687,11 @@ mod tests {
             withdrawn: MemoryWithdrawnAck {
                 handle: "M-5".to_owned(),
                 withdrawn_at_ms: 1_764_672_120_000,
-                withdrawn_by_name: "lead1".to_owned(),
-                withdrawn_by_role: "lead".to_owned(),
+                withdrawn_by_name: "chief".to_owned(),
+                withdrawn_by_role: "chief".to_owned(),
             },
         };
-        assert_eq!(reply(&withdrawn_reply), "Withdrew M-5 (at 2025-12-02 10:42:00 UTC by lead1 (lead)).\n");
+        assert_eq!(reply(&withdrawn_reply), "Withdrew M-5 (at 2025-12-02 10:42:00 UTC by chief (chief)).\n");
 
         // `TaskView` keeps `Needs:` and `Checks:` distinct when an ID is in both, and shows blind status.
         let tv = TaskView {
@@ -7035,10 +6702,7 @@ mod tests {
             assignee: Some("r1".to_owned()),
             result: None,
             changed_at_ms: 0,
-            checked: None,
             routed: None,
-            assignee_role: Some(MemberRole::Reviewer),
-            parent_feature_id: None,
             needs: Some(vec!["T-1".to_owned()]),
             continue_from: None,
             slot_wait: None,

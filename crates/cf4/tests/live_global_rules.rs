@@ -201,7 +201,7 @@ fn isolated_rules_cli() {
     let _ = write!(std::io::stdout(), "{output}");
 
     let mut child = without_inherited_cf4(Program::new(env!("CARGO_BIN_EXE_cf4")))
-        .args(["rules", "set", "lead", "-"])
+        .args(["rules", "set", "designer", "-"])
         .env("CF4_SOCKET", &scene.host.socket)
         .cwd(&scene.project)
         .spawn_piped_all()
@@ -215,7 +215,7 @@ fn isolated_rules_cli() {
     std::fs::write(&source, format!("{file}\r\n")).unwrap();
     let output = scene.cf4(&["rules", "set", "all", "--file", &source.to_string_lossy()]);
     let _ = write!(std::io::stdout(), "{output}");
-    for (target, content) in [("worker", inline), ("lead", stdin), ("all", file)] {
+    for (target, content) in [("worker", inline), ("designer", stdin), ("all", file)] {
         let shown = scene.cf4(&["rules", "show", target]);
         assert_eq!(shown.lines().last(), Some(content));
         let _ = write!(std::io::stdout(), "{shown}");

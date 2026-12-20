@@ -69,9 +69,7 @@ fn task_matches_filter_covers_every_task_state() {
         (TaskState::Working, true, false),
         (TaskState::Waiting, true, true),
         (TaskState::Done, true, true),
-        (TaskState::Reopened, true, false),
         (TaskState::Finished, false, false),
-        (TaskState::Checked, false, false),
         (TaskState::Cancelled, false, false),
     ];
     for (state, active, waiting) in cases {
@@ -85,7 +83,7 @@ struct CounselTeam {
     project: Project,
     other_project: Project,
     chief: Caller,
-    lead: Caller,
+    designer: Caller,
     worker: Caller,
     counsel1: Caller,
     counsel2: Caller,
@@ -97,7 +95,7 @@ fn counsel_team() -> CounselTeam {
     let board = Board::new(Ledger::in_memory().unwrap(), Arc::new(ManualClock::at(1_000)));
     let you = Caller::Person;
     let project = started(&board, "/work/p1", Some("p1"), "p1-chief");
-    board.member_add(&you, &project, "lead1", MemberRole::Lead, "pi", None, &[], "p1-lead1").unwrap();
+    board.member_add(&you, &project, "designer1", MemberRole::Designer, "pi", None, &[], "p1-designer1").unwrap();
     board.member_add(&you, &project, "w1", MemberRole::Worker, "pi", None, &[], "p1-w1").unwrap();
     board.member_add(&you, &project, "counsel1", MemberRole::Counsel, "pi", None, &[], "p1-c1").unwrap();
     board.member_add(&you, &project, "counsel2", MemberRole::Counsel, "pi", None, &[], "p1-c2").unwrap();
@@ -108,7 +106,7 @@ fn counsel_team() -> CounselTeam {
 
     CounselTeam {
         chief: board.caller(Some("p1-chief")).unwrap(),
-        lead: board.caller(Some("p1-lead1")).unwrap(),
+        designer: board.caller(Some("p1-designer1")).unwrap(),
         worker: board.caller(Some("p1-w1")).unwrap(),
         counsel1: board.caller(Some("p1-c1")).unwrap(),
         counsel2: board.caller(Some("p1-c2")).unwrap(),
@@ -129,7 +127,7 @@ fn project_log_permission_allows_person_and_active_same_project_counsel_only() {
 
     // Operational roles cannot read the project-wide log.
     assert!(!Board::can_read_project_log(&t.chief, &t.project));
-    assert!(!Board::can_read_project_log(&t.lead, &t.project));
+    assert!(!Board::can_read_project_log(&t.designer, &t.project));
     assert!(!Board::can_read_project_log(&t.worker, &t.project));
 
     // Cross-project Counsel is denied.
@@ -151,7 +149,7 @@ fn sibling_counsel_ids_includes_active_renamed_and_removed_counsels() {
     // Person and non-Counsel members have no sibling Counsels.
     assert!(t.board.sibling_counsel_ids(&Caller::Person, t.project.id).unwrap().is_empty());
     assert!(t.board.sibling_counsel_ids(&t.chief, t.project.id).unwrap().is_empty());
-    assert!(t.board.sibling_counsel_ids(&t.lead, t.project.id).unwrap().is_empty());
+    assert!(t.board.sibling_counsel_ids(&t.designer, t.project.id).unwrap().is_empty());
     assert!(t.board.sibling_counsel_ids(&t.worker, t.project.id).unwrap().is_empty());
 
     // Active sibling Counsel is excluded from counsel1's view (and vice versa).
@@ -193,14 +191,14 @@ fn sibling_counsel_ids_includes_active_renamed_and_removed_counsels() {
 fn can_inspect_member_history_enforces_role_project_and_counsel_boundaries() {
     let t = counsel_team();
     let chief_m = member_of(&t.chief);
-    let lead_m = member_of(&t.lead);
+    let designer_m = member_of(&t.designer);
     let worker_m = member_of(&t.worker);
     let c1_m = member_of(&t.counsel1);
     let c2_m = member_of(&t.counsel2);
     let other_w = member_of(&t.other_worker);
 
     // Person: allowed in same project, NotFound for cross-project target.
-    for target in [chief_m, lead_m, worker_m, c1_m, c2_m] {
+    for target in [chief_m, designer_m, worker_m, c1_m, c2_m] {
         assert!(t.board.can_inspect_member_history(&Caller::Person, &t.project, target).is_ok());
     }
     assert!(matches!(
@@ -209,7 +207,7 @@ fn can_inspect_member_history_enforces_role_project_and_counsel_boundaries() {
     ));
 
     // Counsel: allowed for self and non-Counsels in same project; refused for active OR former sibling Counsel.
-    for target in [c1_m, chief_m, lead_m, worker_m] {
+    for target in [c1_m, chief_m, designer_m, worker_m] {
         assert!(t.board.can_inspect_member_history(&t.counsel1, &t.project, target).is_ok());
     }
     let err = t.board.can_inspect_member_history(&t.counsel1, &t.project, c2_m).unwrap_err();
@@ -228,7 +226,7 @@ fn can_inspect_member_history_enforces_role_project_and_counsel_boundaries() {
     // Operational roles: allowed for self only; refused for any other member.
     assert!(t.board.can_inspect_member_history(&t.chief, &t.project, chief_m).is_ok());
     assert!(t.board.can_inspect_member_history(&t.worker, &t.project, worker_m).is_ok());
-    for (caller, target) in [(&t.chief, worker_m), (&t.chief, c1_m), (&t.lead, chief_m), (&t.worker, chief_m)] {
+    for (caller, target) in [(&t.chief, worker_m), (&t.chief, c1_m), (&t.designer, chief_m), (&t.worker, chief_m)] {
         let err = t.board.can_inspect_member_history(caller, &t.project, target).unwrap_err();
         assert!(
             matches!(err, BoardError::Refused(ref why) if why == "a team member reads only its own history"),
@@ -255,7 +253,7 @@ fn authorize_message_by_id_enforces_direct_and_scoped_rules_with_counsel_isolati
     let c2_m = member_of(&t.counsel2);
 
     // Seed messages across parties, including a deleted task message and Counsel2 drafts/exchanges.
-    let task = t.board.task_new_given(&t.chief, &t.project, "Fix", "Fix bug", "w1").unwrap();
+    let task = t.board.task_new_given(&Caller::Person, &t.project, "Fix", "Fix bug", "w1").unwrap();
     t.board.inbox(&t.worker, &t.project).unwrap();
     let worker_q = t.board.ask(&t.worker, Some(task.id), "Which file?").unwrap();
     t.board.inbox(&t.chief, &t.project).unwrap();
@@ -317,8 +315,8 @@ fn authorize_message_by_id_enforces_direct_and_scoped_rules_with_counsel_isolati
         ));
     }
 
-    // Non-Counsel (Chief, Lead, Worker) calling unscoped direct by-ID is rejected BEFORE lookup with NotAllowed.
-    for caller in [&t.chief, &t.lead, &t.worker, &t.other_counsel] {
+    // Non-Counsel (Chief, Designer, Worker) calling unscoped direct by-ID is rejected BEFORE lookup with NotAllowed.
+    for caller in [&t.chief, &t.designer, &t.worker, &t.other_counsel] {
         assert!(matches!(
             t.board.authorize_message_by_id(caller, &t.project, None, 99_999, "the project"),
             Err(BoardError::NotAllowed(_))
@@ -396,7 +394,7 @@ fn counsel_copy_is_person_only_targets_counsel_and_preserves_isolation() {
     let t = counsel_team();
 
     // Every non-Person caller is rejected with NotAllowed BEFORE any member lookup or body validation.
-    for caller in [&t.chief, &t.lead, &t.worker, &t.counsel1, &t.counsel2] {
+    for caller in [&t.chief, &t.designer, &t.worker, &t.counsel1, &t.counsel2] {
         let err = t.board.counsel_copy(caller, &t.project, "nonexistent", "", None).unwrap_err();
         assert!(
             matches!(err, BoardError::NotAllowed(ref why) if why == "only the user may send a copy to Counsel"),
@@ -418,7 +416,7 @@ fn counsel_copy_is_person_only_targets_counsel_and_preserves_isolation() {
     ));
 
     // Non-Counsel targets are refused cleanly.
-    for non_counsel in ["chief", "lead1", "w1"] {
+    for non_counsel in ["chief", "designer1", "w1"] {
         let err = t.board.counsel_copy(&Caller::Person, &t.project, non_counsel, "Snippet", None).unwrap_err();
         assert!(matches!(err, BoardError::Refused(ref why) if why.contains("not a Counsel")), "{non_counsel}: {err:?}");
     }
@@ -488,7 +486,7 @@ fn visible_history_messages_hides_unread_and_withheld_incoming_for_non_counsel_m
     let worker_m = member_of(&t.worker);
     let c2_m = member_of(&t.counsel2);
 
-    let task = t.board.task_new_given(&t.chief, &t.project, "Build", "Do work", "w1").unwrap();
+    let task = t.board.task_new_given(&Caller::Person, &t.project, "Build", "Do work", "w1").unwrap();
     t.board.inbox(&t.worker, &t.project).unwrap();
     let m_a = t.board.say(&t.chief, &t.project, "w1", "Note A read").unwrap();
     t.board.ledger().mark_read(&[m_a.id], 2_000).unwrap();
@@ -548,7 +546,6 @@ fn board_to_person_alerts_isolate_sibling_counsels_across_three_seats_rename_rem
         .unwrap();
     let c3 = Caller::Member(c3_m.clone());
     let chief_m = member_of(&t.chief).clone();
-    let lead_m = member_of(&t.lead).clone();
     let worker_m = member_of(&t.worker).clone();
 
     // Public project traffic to interleave around Counsel alerts for paging tests.
@@ -609,23 +606,7 @@ fn board_to_person_alerts_isolate_sibling_counsels_across_three_seats_rename_rem
         .unwrap()
         .unwrap();
     assert_eq!(t.board.ledger().message(chief_alert).unwrap().unwrap().subject_member_id, Some(chief_m.id));
-    let _lead_alert = t
-        .board
-        .alert_coordinator(
-            lead_m.id,
-            Attention::TurnFailed(Cause::HarnessError { said: Some("LEAD HARNESS DIAGNOSTIC"), rested_note: None }),
-        )
-        .unwrap()
-        .unwrap();
-    let lead_person_diag = t
-        .board
-        .for_you(&Caller::Person, &t.project)
-        .unwrap()
-        .into_iter()
-        .find(|m| m.body.contains("LEAD HARNESS DIAGNOSTIC"))
-        .expect("Lead failure emits Person diagnostic");
-    assert_eq!(lead_person_diag.subject_member_id, Some(lead_m.id));
-    let w_task = t.board.task_new_given(&t.chief, &t.project, "Work", "Run it", "w1").unwrap();
+    let w_task = t.board.task_new_given(&Caller::Person, &t.project, "Work", "Run it", "w1").unwrap();
     t.board
         .tell_of(
             worker_m.id,
@@ -693,9 +674,7 @@ fn board_to_person_alerts_isolate_sibling_counsels_across_three_seats_rename_rem
         let sib_other = t.board.sibling_counsel_ids(sibling, t.project.id).unwrap();
         assert!(sib_other.contains(&c1_m.id));
         let (log_all, _) = t.board.log_page(sibling, &t.project, None, None, Some(50), None).unwrap();
-        for &hidden_id in
-            c1_alert_ids.iter().chain(&[legacy_unscoped.id, chief_alert, lead_person_diag.id, worker_person_diag.id])
-        {
+        for &hidden_id in c1_alert_ids.iter().chain(&[legacy_unscoped.id, chief_alert, worker_person_diag.id]) {
             assert!(!log_all.iter().any(|m| m.id == hidden_id), "sibling log leaked m-{hidden_id}");
             let msg_row = t.board.ledger().history_message(hidden_id).unwrap().unwrap();
             assert!(!Board::is_message_visible_in_log(sibling, &t.project, &msg_row, &sib_other));

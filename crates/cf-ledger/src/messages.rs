@@ -133,7 +133,7 @@ impl Ledger {
     }
 
     /// The questions put to a member that nobody has answered yet (whether already read or not),
-    /// oldest first (`LEAD-15`); none closed with its deleted task (`T-378`).
+    /// oldest first; none closed with its deleted task (`T-378`).
     pub fn unanswered_questions_to(&self, member_id: i64) -> Result<Vec<Message>, LedgerError> {
         self.many(
             &format!(
@@ -164,23 +164,6 @@ impl Ledger {
                 Ok(Ok(row.get::<_, bool>(0)?))
             })?
             .unwrap_or(false))
-    }
-
-    /// Reassigns pending inbox messages / unanswered questions to `to_member` (`None`: the
-    /// person, as every message to the person is stored) and marks them unread so whoever
-    /// inherits them receives and can answer them (`LEAD-15`).
-    pub fn messages_transfer_to(&self, ids: &[i64], to_member: Option<i64>) -> Result<(), LedgerError> {
-        if ids.is_empty() {
-            return Ok(());
-        }
-        let conn = self.conn();
-        let mut stmt = conn.prepare_cached(
-            "UPDATE messages SET to_member = ?2, read_at_ms = NULL, said_unreached = 0 WHERE id = ?1",
-        )?;
-        for &id in ids {
-            stmt.execute(params![id, to_member])?;
-        }
-        Ok(())
     }
 
     /// Everything any member was told to do about a task, oldest first: for each member, the
@@ -470,7 +453,7 @@ impl Ledger {
     }
 
     /// Marks every unread question about a task to any team member read, as of `now_ms`: the
-    /// task is finished or checked, and its asker is done with it (`T-378`). What waits for the
+    /// task is finished, and its asker is done with it (`T-378`). What waits for the
     /// person is left as it is: it is shown to the person once ([`Ledger::unread_for_person`]).
     pub fn mark_task_questions_read_by_members(&self, task_id: i64, now_ms: u64) -> Result<(), LedgerError> {
         self.exec(

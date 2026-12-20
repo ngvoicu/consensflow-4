@@ -607,16 +607,7 @@ impl BoardRuntime {
             return;
         }
         if key.task.is_none() && self.slots().get(&key).is_none_or(|s| s.retry_attempt.is_none()) {
-            let is_lead = self
-                .board
-                .ledger()
-                .member(key.member)
-                .ok()
-                .flatten()
-                .is_some_and(|m| m.standing() && m.role == MemberRole::Lead);
-            if !is_lead {
-                return;
-            }
+            return;
         }
         let (me, pane_id, pane) = (Arc::clone(self), pane_id.to_owned(), Arc::clone(pane));
         self.rt.spawn(async move {
@@ -940,7 +931,7 @@ impl BoardRuntime {
                 });
             }
             // A turn that ended well (idle or done), once it had read: two such, and a fresh
-            // conversation of a Chief's, a lead's or a Counsel's is shown to be well.
+            // conversation of a Chief's or a Counsel's is shown to be well.
             let mut clear_fresh_note = false;
             if was_in_turn
                 && !live.telling.in_turn()
@@ -1238,7 +1229,6 @@ impl BoardRuntime {
         }
         let mut named_in_record = None;
         let mut ended_turn = false;
-        let mut failed_turn = false;
         let mut submitted_after = None;
         {
             let mut slots = self.slots();
@@ -1263,7 +1253,6 @@ impl BoardRuntime {
                 }
                 ended_turn = was_in_turn || live.early_read.is_some() || live.submitted_after.is_some();
                 if ended_turn {
-                    failed_turn = live.failed_link_turn();
                     live.read_this_turn = None;
                     live.early_read = None;
                     submitted_after = live.submitted_after.take();
@@ -1280,10 +1269,6 @@ impl BoardRuntime {
             self.name_from_its_record_soon(key, of_task, harness, (model, effort), NamedIn::Record);
         } else if ended_turn && key.task.is_none() {
             self.copy_standing_soon(key.member);
-        }
-        if ended_turn && !failed_turn && key.task.is_none() && refused.is_none() {
-            // A lead holding a feature gets the same reminder as at a normal turn's end.
-            warn_err("board_turn_ended_on_error", self.board.turn_ended(key.member, None));
         }
         let desktop_rev = ended_turn.then(|| self.desktop.fence_member(key.member, key.task, "turn ended on error"));
         drop(turn);

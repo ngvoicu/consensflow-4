@@ -826,7 +826,6 @@ describe("App live sync, host switching, sidebar layout, and TaskDrawer SlotWait
       assignee: null,
       result: null,
       changedAtMs: NOW,
-      checked: null,
       routed: { role: "frontend", tier: "standard", asked: null },
       slotWait: { reason: "quotaThreshold", member: "fe2" },
     };

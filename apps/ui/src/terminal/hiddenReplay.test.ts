@@ -9,7 +9,7 @@ import type { PaneSummary } from "../bindings/PaneSummary";
 import { type Bridge, toBase64 } from "../host/bridge";
 import { PaneSession, type Screen, usableGrid } from "./paneSession";
 
-// A pane mounted hidden (Lead, Chief or Counsel not on screen) has no box to fit to: xterm.js
+// A pane mounted hidden (Chief or Counsel not on screen) has no box to fit to: xterm.js
 // keeps its 80 × 24 default. Its history was drawn at the pane's own size, and written into
 // 80 × 24 it wraps and scrolls into something the program never drew (`B1`).
 const claude = new Uint8Array(readFileSync(fileURLToPath(new URL("./replays/claude.bin", import.meta.url))));

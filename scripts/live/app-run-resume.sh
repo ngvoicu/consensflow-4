@@ -2,7 +2,6 @@
 # SCENARIO=resume in app-run.sh. Give a routed task to w1, send it back, stop
 # w1 while its question waits and check that another member cannot take it.
 # The explicit start must deliver the answer and preserve the correction.
-[ "$ROLE" != designer ] || fail "SCENARIO=resume requires a tiered role"
 
 json() { printf '%s' "$1" | python3 -c 'import json,sys; print(json.dumps(sys.stdin.read()))'; }
 # Every message, as JSON, in Python: ms.

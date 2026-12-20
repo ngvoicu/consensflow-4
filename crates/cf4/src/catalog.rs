@@ -211,19 +211,17 @@ pub fn host_reason(wire: &str) -> Option<HostReason> {
 /// Which team roles are offered an operation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Visibility {
-    /// Every team member (Chief, Lead, and all taking roles).
+    /// Every classified member.
     All,
-    /// Coordinators only (Chief and Lead).
-    Coordinators,
     /// Chief only.
     ChiefOnly,
-    /// Standing persistent seats (Chief, Lead, and Counsel).
+    /// Standing persistent seats (Chief and Counsel).
     Standing,
     /// Counsel only (read-only advisor: paged message history, its own drafts to the Chief).
     CounselOnly,
-    /// Members that hold a task or feature (Lead and all taking roles).
+    /// All task-taking roles.
     Holders,
-    /// Everyone except Counsel (Chief, Lead, and all taking roles).
+    /// Everyone except Counsel.
     NotCounsel,
 }
 
@@ -231,11 +229,10 @@ impl Visibility {
     pub fn allows(self, role: MemberRole) -> bool {
         match self {
             Self::All => true,
-            Self::Coordinators => role.coordinates(),
             Self::ChiefOnly => role == MemberRole::Chief,
             Self::Standing => role.outlives_tasks(),
             Self::CounselOnly => role.is_counsel(),
-            Self::Holders => role.holds_work(),
+            Self::Holders => role.takes_tasks(),
             Self::NotCounsel => !role.is_counsel(),
         }
     }
@@ -256,49 +253,38 @@ pub const OPERATIONS: &[Operation] = &[
     Operation { mcp_name: "board_show", cli_verb: &["board"], visibility: Visibility::Standing },
     Operation { mcp_name: "history", cli_verb: &["history"], visibility: Visibility::Standing },
     Operation { mcp_name: "messages_log", cli_verb: &["messages", "--all"], visibility: Visibility::CounselOnly },
-    Operation { mcp_name: "task_new", cli_verb: &["task", "new"], visibility: Visibility::Coordinators },
-    Operation { mcp_name: "task_assign", cli_verb: &["task", "assign"], visibility: Visibility::Coordinators },
-    Operation { mcp_name: "task_edit", cli_verb: &["task", "edit"], visibility: Visibility::Coordinators },
+    Operation { mcp_name: "task_new", cli_verb: &["task", "new"], visibility: Visibility::ChiefOnly },
+    Operation { mcp_name: "task_edit", cli_verb: &["task", "edit"], visibility: Visibility::ChiefOnly },
     Operation { mcp_name: "task_show", cli_verb: &["task", "show"], visibility: Visibility::All },
     Operation { mcp_name: "task_finish", cli_verb: &["task", "finish"], visibility: Visibility::Holders },
-    Operation { mcp_name: "task_accept", cli_verb: &["task", "accept"], visibility: Visibility::Coordinators },
-    Operation { mcp_name: "task_rework", cli_verb: &["task", "rework"], visibility: Visibility::Coordinators },
-    Operation { mcp_name: "task_check", cli_verb: &["task", "check"], visibility: Visibility::ChiefOnly },
-    Operation { mcp_name: "task_cancel", cli_verb: &["task", "cancel"], visibility: Visibility::Coordinators },
-    Operation { mcp_name: "answer", cli_verb: &["answer"], visibility: Visibility::Coordinators },
+    Operation { mcp_name: "task_accept", cli_verb: &["task", "accept"], visibility: Visibility::ChiefOnly },
+    Operation { mcp_name: "task_rework", cli_verb: &["task", "rework"], visibility: Visibility::ChiefOnly },
+    Operation { mcp_name: "task_cancel", cli_verb: &["task", "cancel"], visibility: Visibility::ChiefOnly },
+    Operation { mcp_name: "answer", cli_verb: &["answer"], visibility: Visibility::ChiefOnly },
     Operation { mcp_name: "ask", cli_verb: &["ask"], visibility: Visibility::NotCounsel },
     Operation { mcp_name: "say", cli_verb: &["say"], visibility: Visibility::All },
     Operation { mcp_name: "message_revise", cli_verb: &["message", "revise"], visibility: Visibility::CounselOnly },
     Operation { mcp_name: "memory_search", cli_verb: &["memory", "search"], visibility: Visibility::All },
     Operation { mcp_name: "memory_save", cli_verb: &["memory", "save"], visibility: Visibility::NotCounsel },
     Operation { mcp_name: "memory_withdraw", cli_verb: &["memory", "withdraw"], visibility: Visibility::NotCounsel },
-    // Native Specs (`[NS-02]`, `[NS-04]`): every member reads them on demand; the Chief and leads
-    // keep them. Their schemas and arguments are `specs_cmd`'s.
+    // Native Specs are visible to all roles and maintained by the Chief.
     Operation { mcp_name: "spec_list", cli_verb: &["spec", "list"], visibility: Visibility::All },
     Operation { mcp_name: "spec_get", cli_verb: &["spec", "get"], visibility: Visibility::All },
-    Operation { mcp_name: "spec_create", cli_verb: &["spec", "create"], visibility: Visibility::Coordinators },
-    Operation { mcp_name: "spec_update", cli_verb: &["spec", "update"], visibility: Visibility::Coordinators },
-    Operation { mcp_name: "spec_pause", cli_verb: &["spec", "pause"], visibility: Visibility::Coordinators },
-    Operation { mcp_name: "spec_resume", cli_verb: &["spec", "resume"], visibility: Visibility::Coordinators },
-    Operation { mcp_name: "spec_status", cli_verb: &["spec", "status"], visibility: Visibility::Coordinators },
-    Operation { mcp_name: "spec_accept", cli_verb: &["spec", "accept"], visibility: Visibility::Coordinators },
-    Operation { mcp_name: "spec_link_task", cli_verb: &["spec", "link-task"], visibility: Visibility::Coordinators },
-    Operation {
-        mcp_name: "spec_unlink_task",
-        cli_verb: &["spec", "unlink-task"],
-        visibility: Visibility::Coordinators,
-    },
-    Operation {
-        mcp_name: "spec_link_memory",
-        cli_verb: &["spec", "link-memory"],
-        visibility: Visibility::Coordinators,
-    },
+    Operation { mcp_name: "spec_create", cli_verb: &["spec", "create"], visibility: Visibility::ChiefOnly },
+    Operation { mcp_name: "spec_update", cli_verb: &["spec", "update"], visibility: Visibility::ChiefOnly },
+    Operation { mcp_name: "spec_pause", cli_verb: &["spec", "pause"], visibility: Visibility::ChiefOnly },
+    Operation { mcp_name: "spec_resume", cli_verb: &["spec", "resume"], visibility: Visibility::ChiefOnly },
+    Operation { mcp_name: "spec_status", cli_verb: &["spec", "status"], visibility: Visibility::ChiefOnly },
+    Operation { mcp_name: "spec_accept", cli_verb: &["spec", "accept"], visibility: Visibility::ChiefOnly },
+    Operation { mcp_name: "spec_link_task", cli_verb: &["spec", "link-task"], visibility: Visibility::ChiefOnly },
+    Operation { mcp_name: "spec_unlink_task", cli_verb: &["spec", "unlink-task"], visibility: Visibility::ChiefOnly },
+    Operation { mcp_name: "spec_link_memory", cli_verb: &["spec", "link-memory"], visibility: Visibility::ChiefOnly },
     Operation {
         mcp_name: "spec_unlink_memory",
         cli_verb: &["spec", "unlink-memory"],
-        visibility: Visibility::Coordinators,
+        visibility: Visibility::ChiefOnly,
     },
-    Operation { mcp_name: "spec_export", cli_verb: &["spec", "export"], visibility: Visibility::Coordinators },
+    Operation { mcp_name: "spec_export", cli_verb: &["spec", "export"], visibility: Visibility::ChiefOnly },
     // Single ConsensFlow Browser interface (`BCU-08`): exposed ONLY when `CF4_BROWSER_USE=consensflow`
     // and never to Counsel. Its schema, strict no-echo decoder, and rendering are `browser_cmd`'s.
     Operation { mcp_name: "browser", cli_verb: &["browser"], visibility: Visibility::NotCounsel },
@@ -346,11 +332,8 @@ pub fn tool_names_for_capabilities(role: MemberRole, browser_use: bool, computer
     operations_for_capabilities(role, browser_use, computer_use).into_iter().map(|op| op.mcp_name).collect()
 }
 
-/// The roles `task_new` and `task_assign` offer `role`, from the selectable ones that take tasks:
-/// the Chief also gives features to leads.
-fn task_role_words(role: MemberRole) -> Vec<&'static str> {
-    let lead = (role == MemberRole::Chief).then_some(MemberRole::Lead);
-    lead.into_iter().chain(MemberRole::TAKING).map(MemberRole::word).collect()
+fn task_role_words() -> Vec<&'static str> {
+    MemberRole::TAKING.into_iter().map(MemberRole::word).collect()
 }
 
 /// Every work tier's word, the most critical first.
@@ -521,62 +504,25 @@ fn tool_schema(role: MemberRole, name: &str) -> Value {
                 }
             }
         }),
-        "task_new" => {
-            // What goes with `after` (`T-415`): the feature a task is for only where it can be named.
-            let after = format!(
-                "Optional earlier task (e.g. \"T-1\") whose taking member and archived conversation this task continues: it is bound to that member, never another, and waits while that member is not available. Cannot be combined with `tier`: use it alone, with only the optional `role` and `needs`{}",
-                if role == MemberRole::Lead { " (and `for_feature`)." } else { "." }
-            );
-            let mut schema = json!({
-                "name": "task_new",
-                "description": "Create and route a task by `tier` and `role` (defaults to `worker`) to the first available member there, in a stable order (it waits in line while none is available), or as a tier-less feature to leads (`role: \"lead\"`, Chief only) or image designer (`role: \"designer\"`). Only the user gives a task to a member by name. Use `needs` for blocking prerequisite tasks, `checks` for up to 8 non-blocking review/inspection target IDs, `blind` for CF4 host/board/memory isolation only (shared workspace files, external tools, and personal harness memory lie outside CF4's host boundary), and `after` to continue a task's member and its archived session. Members work in the project's folder.",
-                "inputSchema": {
-                    "type": "object",
-                    "properties": {
-                        "title": text_prop("A short title"),
-                        "brief": text_prop("What to do, complete enough to be done alone"),
-                        "tier": { "type": "string", "enum": tier_words(), "description": "The work tier it needs. Cannot be combined with `after`." },
-                        "role": { "type": "string", "enum": task_role_words(role), "description": "Who does it: lead owns a feature end-to-end (Chief only, no tier); worker changes files; frontend builds UI; architect is the Architect / Advisor: research, option analysis, and advice are read-only by default; when assigned architectural or system design work, may write design documents, schemas, contracts, and module skeletons where useful; explicit task restrictions always win; Worker/Frontend handle implementation; reviewer reviews and reports; tester tests; designer generates images (no tier). Defaults to worker." },
-                        "needs": { "type": "array", "items": { "type": "string" }, "description": "Optional prerequisite tasks (e.g. [\"T-12\", \"T-19\"]) that must finish before this task starts: IDs returned by the board, which are not consecutive; create prerequisite tasks in an earlier call" },
-                        "checks": { "type": "array", "items": { "type": "string" }, "description": "Optional non-blocking review/inspection target task IDs (at most 8, e.g. [\"T-1\", \"T-2\"]); never holds dispatch" },
-                        "blind": { "type": "boolean", "description": "Optional blind-task isolation (default false). Enforces CF4 host/board/memory isolation only; shared workspace files, external tools, and personal harness memory lie outside CF4's host boundary. Cannot be combined with `after` or standing roles." },
-                        "after": text_prop(&after)
-                    },
-                    "required": ["title", "brief"]
-                }
-            });
-            // Only a lead names the feature a task is for, and only while it holds two or more.
-            if role == MemberRole::Lead {
-                schema["inputSchema"]["properties"]["for_feature"] = text_prop(
-                    "The feature (e.g. \"T-3\") this task is for: needed only while you hold two or more features at once",
-                );
+        "task_new" => json!({
+            "name": "task_new",
+            "description": "Route a task by `tier` and `role` (defaults to `worker`) to the first available member there, in a stable order. It waits in line while none is available. Omit the tier only when the role has one staffed tier. Use `after` to continue a session. Without a route or `after`, the task stays in Backlog until the user assigns it. Only the user gives a task to a member by name. Members work in the project's folder.",
+            "inputSchema": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                    "title": text_prop("A short title"),
+                    "brief": text_prop("What to do, complete enough to be done alone"),
+                    "tier": { "type": "string", "enum": tier_words(), "description": "The work tier it needs. Cannot be combined with `after`." },
+                    "role": { "type": "string", "enum": task_role_words(), "description": "Who does it: worker changes files; frontend builds UI; architect is the Architect / Advisor: research, option analysis, and advice are read-only by default; when assigned architectural or system design work, may write design documents, schemas, contracts, and module skeletons where useful; explicit task restrictions always win; Worker/Frontend handle implementation; reviewer reviews and reports; tester tests; designer generates images. Defaults to worker." },
+                    "needs": { "type": "array", "items": { "type": "string" }, "description": "Optional prerequisite tasks (e.g. [\"T-12\", \"T-19\"]) that must finish before this task starts: IDs returned by the board, which are not consecutive; create prerequisite tasks in an earlier call" },
+                    "checks": { "type": "array", "items": { "type": "string" }, "description": "Optional non-blocking review/inspection target task IDs (at most 8, e.g. [\"T-1\", \"T-2\"]); never holds dispatch" },
+                    "blind": { "type": "boolean", "description": "Optional blind-task isolation (default false). Enforces CF4 host/board/memory isolation only; shared workspace files, external tools, and personal harness memory lie outside CF4's host boundary. Cannot be combined with `after` or standing roles." },
+                    "after": text_prop("Optional earlier task (T-1) whose archived conversation this task continues. It is bound to that member, never another. Cannot be combined with `tier` or `blind`. Use optional `role` and `needs` as needed.")
+                },
+                "required": ["title", "brief"]
             }
-            schema
-        }
-        "task_assign" => {
-            // A task's owner (`owner_of`) is the coordinator that gave it while it still
-            // coordinates, otherwise the Chief: a lead owns only what it gave.
-            let owned = if role == MemberRole::Lead {
-                "a task you gave"
-            } else {
-                "a task (one you gave, or one no current lead gave)"
-            };
-            json!({
-                "name": "task_assign",
-                "description": format!(
-                    "Give a task in the backlog to the first available member of a `role` and `tier`, in a stable order: its own route when neither is named. Only the user gives a task to a member by name. As the owner of {owned}, you may also reassign it while it is still in line (`lined`), or while it is under way (`queued`, `working` or `waiting`) and its member's block holds it (`held`) or its stop was not confirmed (`blocked`): it moves only once its run's end is proven, and its member stays blocked. You may also reassign an unread `queued` task once automatic delivery is exhausted (stopped, in-progress, waiting, or protected-input tasks are refused). A question asked or a rate limit alone never makes a task assignable."
-                ),
-                "inputSchema": {
-                    "type": "object",
-                    "properties": {
-                        "task_id": text_prop("The task (T-<n>)"),
-                        "role": { "type": "string", "enum": task_role_words(role), "description": "The role to give it to; its own route's when left out" },
-                        "tier": { "type": "string", "enum": tier_words(), "description": "The work tier to give it to; its own route's when left out" }
-                    },
-                    "required": ["task_id"]
-                }
-            })
-        }
+        }),
         "task_edit" => json!({
             "name": "task_edit",
             "description": "Correct a task's brief, needs, or non-blocking checks, in one change, while it is in the backlog or in line (`lined`): a task you own only. `needs` and `checks` replace their whole list, and `[]` clears them; leave out what stays as it is. A task continuing another (`after`) keeps it in its needs while it is unfinished. To add to a brief instead, `say` to the task.",
@@ -609,14 +555,6 @@ fn tool_schema(role: MemberRole, name: &str) -> Value {
                     "required": ["task_id"]
                 }
             }),
-            MemberRole::Lead => json!({
-                "name": "task_show",
-                "description": "Read a task or your open feature: its brief, state, dependencies, and result. Omit `task_id` for the feature you hold.",
-                "inputSchema": {
-                    "type": "object",
-                    "properties": { "task_id": text_prop("The task or feature (T-<n>); omit for the feature you hold") }
-                }
-            }),
             _ => json!({
                 "name": "task_show",
                 "description": "Read the task you hold (or another task by id): its brief, state, dependencies, and result.",
@@ -626,35 +564,20 @@ fn tool_schema(role: MemberRole, name: &str) -> Value {
                 }
             }),
         },
-        "task_finish" => match role {
-            MemberRole::Lead => json!({
-                "name": "task_finish",
-                "description": "Finish a feature of yours: summarize what was asked, what changed, what you verified and how, and any remaining gap. Its single result goes to the Chief, freeing you for the next feature. Optional `outcome` records whether the work is `success` (default), `partial`, or `blocked`; non-success outcomes hold dependent tasks until resolved. Optional `memory` atomically saves a project-memory entry.",
-                "inputSchema": {
-                    "type": "object",
-                    "properties": {
-                        "task_id": text_prop("The feature (T-<n>): needed when one was sent back to you; omit for the one you hold"),
-                        "result": text_prop("Complete summary of what changed, what you verified, and any gap"),
-                        "outcome": outcome_prop("How the work came out: success (default), partial, or blocked. Partial and blocked hold dependent tasks until resolved."),
-                        "memory": memory_contribution_prop()
-                    },
-                    "required": ["result"]
-                }
-            }),
-            _ => json!({
-                "name": "task_finish",
-                "description": "Report the result of the task you hold: summarize what you changed or found, how you verified it, and any remaining gap. Optional `outcome` records whether the work is `success` (default), `partial`, or `blocked`. Optional `memory` atomically saves a project-memory entry.",
-                "inputSchema": {
-                    "type": "object",
-                    "properties": {
-                        "result": text_prop("Your complete task result (concise summary, verification, or findings)"),
-                        "outcome": outcome_prop("How the work came out: success (default), partial, or blocked."),
-                        "memory": memory_contribution_prop()
-                    },
-                    "required": ["result"]
-                }
-            }),
-        },
+        "task_finish" => json!({
+            "name": "task_finish",
+            "description": "Report the result of the task you hold: summarize what you changed or found, how you verified it, and any remaining gap. Optional `outcome` records whether the work is `success` (default), `partial`, or `blocked`. Optional `memory` atomically saves a project-memory entry.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "task_id": text_prop("Optional task ID (T-<n>) that must match the task you hold"),
+                    "result": text_prop("Your complete task result (concise summary, verification, or findings)"),
+                    "outcome": outcome_prop("How the work came out: success (default), partial, or blocked."),
+                    "memory": memory_contribution_prop()
+                },
+                "required": ["result"]
+            }
+        }),
         "task_accept" => json!({
             "name": "task_accept",
             "description": "Accept a done task's result: the task is finished. The work is in the project's folder already, and accepting changes nothing there. Optional `outcome` confirms or overrides what the worker reported (`success`, `partial`, or `blocked`); omit to preserve it. Partial and blocked hold dependent tasks until resolved.",
@@ -669,7 +592,7 @@ fn tool_schema(role: MemberRole, name: &str) -> Value {
         }),
         "task_rework" => json!({
             "name": "task_rework",
-            "description": "Send a done task back to its member with what to change; or, for the Chief, send a lead's finished feature back to its lead with the defect, beside what it holds now.",
+            "description": "Send a done task back to its member with what to change.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -679,27 +602,13 @@ fn tool_schema(role: MemberRole, name: &str) -> Value {
                 "required": ["task_id", "note"]
             }
         }),
-        "task_check" => json!({
-            "name": "task_check",
-            "description": "Record what you verified yourself of a lead's finished feature: it is shown checked. Optional `outcome` confirms or overrides the feature's outcome (`success`, `partial`, or `blocked`); omit to preserve what the lead reported. Setting `success` releases waiting dependents; `partial` or `blocked` holds them. Optional `memory` atomically saves a project-memory entry.",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "task_id": text_prop("The feature (T-<n>)"),
-                    "what": text_prop("What you verified yourself, and how"),
-                    "outcome": outcome_prop("Optional outcome override: success, partial, or blocked. Omit to preserve what the lead reported."),
-                    "memory": memory_contribution_prop()
-                },
-                "required": ["task_id", "what"]
-            }
-        }),
         "task_cancel" => json!({
             "name": "task_cancel",
-            "description": "Cancel an unfinished task or feature, revoking its terminal grant and freeing any blocked slot. A feature's unfinished tasks are cancelled with it. Any other task that needs it (`needs`) stays blocked, and reassigning that task does not release it, until its needs are edited (`task_edit`) or it is cancelled.",
+            "description": "Cancel an unfinished task, revoking its terminal grant and freeing any blocked slot. Any other task that needs it (`needs`) stays blocked, and reassigning that task does not release it, until its needs are edited (`task_edit`) or it is cancelled.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "task_id": text_prop("The task or feature (T-<n>)"),
+                    "task_id": text_prop("The task (T-<n>)"),
                     "reason": text_prop("Optional reason for cancelling")
                 },
                 "required": ["task_id"]
@@ -722,29 +631,17 @@ fn tool_schema(role: MemberRole, name: &str) -> Value {
                 MemberRole::Chief => {
                     "Ask the user a question. The reply arrives in your inbox after your current turn ends."
                 }
-                MemberRole::Lead => {
-                    "Ask the Chief a question when you are blocked. The reply arrives in your inbox after your current turn ends."
-                }
-                _ => {
-                    "Ask whoever gave you your task a question when you are blocked, then end your turn to wait for the answer."
-                }
+                _ => "Ask the Chief a question when you are blocked, then end your turn to wait for the answer.",
             };
-            let schema = if role == MemberRole::Lead {
-                json!({
-                    "type": "object",
-                    "properties": {
-                        "question": text_prop("Your question"),
-                        "task_id": text_prop("The feature it is about (T-<n>): needed when one was sent back to you; omit for the one you hold")
-                    },
-                    "required": ["question"]
-                })
-            } else {
-                json!({
-                    "type": "object",
-                    "properties": { "question": text_prop("Your question") },
-                    "required": ["question"]
-                })
-            };
+            let mut schema = json!({
+                "type": "object",
+                "properties": { "question": text_prop("Your question") },
+                "required": ["question"]
+            });
+            if role.takes_tasks() {
+                schema["properties"]["task_id"] =
+                    text_prop("Optional task ID (T-<n>) that must match the task you hold");
+            }
             json!({ "name": "ask", "description": description, "inputSchema": schema })
         }
         "say" => {
@@ -753,11 +650,9 @@ fn tool_schema(role: MemberRole, name: &str) -> Value {
                     "Write to a team member by its name (pass `task_id` when a taking member holds multiple open tasks), or to the user as \"person\" (\"you\" and \"human\" are accepted aliases). {} Write to a task as `to: \"T-<n>\"`: added to its brief until its member reads it, then to whoever holds it.",
                     cf_engine::text::SAY_PERSON_INBOX
                 )
-            } else if role == MemberRole::Lead {
-                "Write to the Chief, or to a worker holding a task you gave, by its name (pass `task_id` when that worker holds multiple open tasks). Write to a task you gave as `to: \"T-<n>\"`: added to its brief until its member reads it, then to whoever holds it.".to_owned()
             } else if role.is_counsel() {
                 format!(
-                    "Write directly to the user (\"person\" / \"you\"), or draft a note to the Chief — held pending user approval before delivery; its message id is returned, to revise it with `message_revise` while it waits. {} Cannot message leads, workers, or another Counsel.",
+                    "Write directly to the user (\"person\" / \"you\"), or draft a note to the Chief — held pending user approval before delivery; its message id is returned, to revise it with `message_revise` while it waits. {} Other team members cannot receive your messages.",
                     cf_engine::text::SAY_PERSON_INBOX
                 )
             } else {
@@ -768,9 +663,6 @@ fn tool_schema(role: MemberRole, name: &str) -> Value {
             };
             let to = match role {
                 MemberRole::Chief => "A team member's name, \"person\" for the user, or a task (T-<n>)",
-                MemberRole::Lead => {
-                    "The Chief's name, the name of a worker holding a task you gave, or a task you gave (T-<n>)"
-                }
                 MemberRole::Counsel => "\"person\" for the user, or the Chief's name",
                 _ => "Your delegator's name (your note goes to whoever gave you your task)",
             };
@@ -877,7 +769,7 @@ fn tool_schema(role: MemberRole, name: &str) -> Value {
                         "enum": ["pass", "fail", "inconclusive", "not_run"],
                         "description": "Verification verdict (required when kind is verification; omitted for other kinds)"
                     },
-                    "task_id": text_prop("Optional source task (T-<n>); defaults to project scope for Chief, sole open feature for Lead, or own scoped task for taking roles"),
+                    "task_id": text_prop("Optional source task (T-<n>); defaults to project scope for Chief, or own scoped task for taking roles"),
                     "supersedes": text_prop("Optional earlier memory handle (M-<n>) that this record supersedes")
                 },
                 "required": ["kind", "topic"]
@@ -1041,7 +933,7 @@ pub(crate) fn tool_call_for(
         )),
     };
     let may_string_list = |key: &str| may_string_list_keep_empty(key).map(|list| list.filter(|ids| !ids.is_empty()));
-    // A tier and a role as a task is given by them (`task_new`, `task_assign`).
+    // A tier and a role as a task is given by them (`task_new`).
     let may_tier = || {
         may("tier")?
             .map(|word| {
@@ -1057,24 +949,12 @@ pub(crate) fn tool_call_for(
     let may_task_role = || {
         may("role")?
             .map(|word| {
-                let unknown = || format!("a task's role is lead, {}, not {word}", MemberRole::taking_words());
+                let unknown = || format!("a task's role is {}, not {word}", MemberRole::taking_words());
                 crate::args::selectable_role(&word, unknown)
-                    .and_then(|role| if role.holds_work() { Ok(role) } else { Err(unknown()) })
+                    .and_then(|role| if role.takes_tasks() { Ok(role) } else { Err(unknown()) })
                     .map_err(|why| CatalogError::new(CatalogError::INVALID_ARGUMENT, why))
             })
             .transpose()
-    };
-    // Only the person gives a task to a member by name (`TEAM-4`): an agent's call that names one
-    // is refused here, with nothing sent, never sent on by its role and tier instead.
-    let named_by_the_person_alone = |key: &str| match arguments.get(key) {
-        None | Some(Value::Null) => Ok(()),
-        Some(_) => Err(CatalogError::new(
-            CatalogError::INVALID_ARGUMENT,
-            format!(
-                "{name}'s {key}: only the user gives a task to a member by name. Give it by `role` and `tier`. \
-                 Nothing was done."
-            ),
-        )),
     };
     let may_outcome = || {
         may("outcome")?
@@ -1376,7 +1256,25 @@ pub(crate) fn tool_call_for(
             BoardCall::LogPage { task_id, before_id, limit, find, compact, message_id }
         }
         "task_new" => {
-            named_by_the_person_alone("to")?;
+            if arguments.get("to").is_some() || arguments.get("assignee").is_some() {
+                return Err(CatalogError::new(
+                    CatalogError::INVALID_ARGUMENT,
+                    "only the user gives a task to a member by name. Give it by `role` and `tier`. Nothing was done.",
+                ));
+            }
+            if arguments.as_object().is_some_and(|args| {
+                args.keys().any(|key| {
+                    !matches!(
+                        key.as_str(),
+                        "title" | "brief" | "tier" | "role" | "needs" | "after" | "checks" | "blind"
+                    )
+                })
+            }) {
+                return Err(CatalogError::new(
+                    CatalogError::INVALID_ARGUMENT,
+                    "task_new has an unknown field. Nothing was done.",
+                ));
+            }
             BoardCall::TaskNew {
                 title: need("title")?,
                 brief: need("brief")?,
@@ -1385,14 +1283,9 @@ pub(crate) fn tool_call_for(
                 role: may_task_role()?,
                 needs: may_string_list("needs")?,
                 after: may("after")?,
-                for_feature: may("for_feature")?,
                 checks: may_string_list_no_echo("checks")?,
                 blind: may_bool_no_echo("blind")?,
             }
-        }
-        "task_assign" => {
-            named_by_the_person_alone("member")?;
-            BoardCall::TaskAssign { task_id: need("task_id")?, member: None, role: may_task_role()?, tier: may_tier()? }
         }
         "task_edit" => {
             let (task_id, brief, needs, checks) = (
@@ -1434,21 +1327,6 @@ pub(crate) fn tool_call_for(
         }
         "task_accept" => BoardCall::TaskAccept { task_id: need("task_id")?, outcome: may_outcome()? },
         "task_rework" => BoardCall::TaskRework { task_id: need("task_id")?, note: need("note")? },
-        "task_check" => {
-            if arguments.get("supersedes").is_some() {
-                return Err(CatalogError::new(
-                    CatalogError::INVALID_ARGUMENT,
-                    "task_check does not accept top-level supersedes; pass memory.supersedes inside the memory \
-                     object. Nothing was done.",
-                ));
-            }
-            BoardCall::TaskCheck {
-                task_id: need("task_id")?,
-                what: need("what")?,
-                outcome: may_outcome()?,
-                memory: may_memory_contribution()?,
-            }
-        }
         "task_cancel" => BoardCall::TaskCancel { task_id: need("task_id")?, reason: may("reason")? },
         "answer" => BoardCall::Answer { message_id: need("message_id")?, body: need("body")? },
         "ask" => BoardCall::Ask { question: need("question")?, task_id: may("task_id")? },
@@ -1574,19 +1452,6 @@ mod tests {
                 }),
             ),
             (
-                "task_new",
-                MemberRole::Lead,
-                vec!["task", "new", "Fix", "--brief", "Do", "--tier", "light", "--for", "T-3"],
-                json!({ "title": "Fix", "brief": "Do", "tier": "light", "for_feature": "T-3" }),
-            ),
-            (
-                "task_assign",
-                MemberRole::Chief,
-                vec!["task", "assign", "T-1", "--role", "reviewer", "--tier", "complex"],
-                json!({ "task_id": "T-1", "role": "reviewer", "tier": "complex" }),
-            ),
-            ("task_assign", MemberRole::Lead, vec!["task", "assign", "T-1"], json!({ "task_id": "T-1" })),
-            (
                 "task_edit",
                 MemberRole::Chief,
                 vec!["task", "edit", "T-2", "--brief", "Fixed", "--needs", "T-3,T-4"],
@@ -1595,13 +1460,13 @@ mod tests {
             // `none` and `[]` clear every need; a brief left out stays as it is.
             (
                 "task_edit",
-                MemberRole::Lead,
+                MemberRole::Chief,
                 vec!["task", "edit", "T-2", "--needs", "none"],
                 json!({ "task_id": "T-2", "needs": [] }),
             ),
             (
                 "task_edit",
-                MemberRole::Lead,
+                MemberRole::Chief,
                 vec!["task", "edit", "T-2", "--needs", ""],
                 json!({ "task_id": "T-2", "needs": [] }),
             ),
@@ -1628,7 +1493,7 @@ mod tests {
             ),
             (
                 "task_finish",
-                MemberRole::Lead,
+                MemberRole::Designer,
                 vec!["task", "finish", "T-2", "--outcome", "partial", "Core done"],
                 json!({ "task_id": "T-2", "result": "Core done", "outcome": "partial" }),
             ),
@@ -1644,18 +1509,6 @@ mod tests {
                 MemberRole::Chief,
                 vec!["task", "rework", "T-1", "Handle empty input"],
                 json!({ "task_id": "T-1", "note": "Handle empty input" }),
-            ),
-            (
-                "task_check",
-                MemberRole::Chief,
-                vec!["task", "check", "T-1", "Ran cargo test"],
-                json!({ "task_id": "T-1", "what": "Ran cargo test" }),
-            ),
-            (
-                "task_check",
-                MemberRole::Chief,
-                vec!["task", "check", "T-1", "--outcome", "success", "Verified all"],
-                json!({ "task_id": "T-1", "what": "Verified all", "outcome": "success" }),
             ),
             (
                 "task_cancel",
@@ -1789,7 +1642,7 @@ mod tests {
             ),
             (
                 "task_edit",
-                MemberRole::Lead,
+                MemberRole::Chief,
                 vec!["task", "edit", "T-2", "--checks", "none"],
                 json!({ "task_id": "T-2", "checks": [] }),
             ),
@@ -1828,46 +1681,6 @@ mod tests {
                         "limitation": "sample",
                         "attempt": "failed",
                         "supersedes": "M-2"
-                    }
-                }),
-            ),
-            (
-                "task_check",
-                MemberRole::Chief,
-                vec![
-                    "task",
-                    "check",
-                    "T-9",
-                    "--outcome",
-                    "success",
-                    "--memory",
-                    "verification",
-                    "--topic",
-                    "test",
-                    "--summary",
-                    "Integration tests green",
-                    "--basis",
-                    "observed",
-                    "--limitation",
-                    "none_stated",
-                    "--verdict",
-                    "pass",
-                    "--supersedes",
-                    "M-3",
-                    "Verified feature T-9",
-                ],
-                json!({
-                    "task_id": "T-9",
-                    "what": "Verified feature T-9",
-                    "outcome": "success",
-                    "memory": {
-                        "kind": "verification",
-                        "topic": "test",
-                        "summary": "Integration tests green",
-                        "basis": "observed",
-                        "limitation": "none_stated",
-                        "verdict": "pass",
-                        "supersedes": "M-3"
                     }
                 }),
             ),
@@ -1918,13 +1731,13 @@ mod tests {
             ),
             (
                 "spec_create",
-                MemberRole::Lead,
+                MemberRole::Chief,
                 vec!["spec", "create", "auth", "--title", "Auth"],
                 json!({ "slug": "auth", "title": "Auth" }),
             ),
             (
                 "spec_update",
-                MemberRole::Lead,
+                MemberRole::Chief,
                 vec![
                     "spec",
                     "update",
@@ -1961,7 +1774,7 @@ mod tests {
             ("spec_pause", MemberRole::Chief, vec!["spec", "pause", "native-specs"], json!({ "slug": "native-specs" })),
             (
                 "spec_resume",
-                MemberRole::Lead,
+                MemberRole::Chief,
                 vec!["spec", "resume", "native-specs"],
                 json!({ "slug": "native-specs" }),
             ),
@@ -1979,7 +1792,7 @@ mod tests {
             ),
             (
                 "spec_accept",
-                MemberRole::Lead,
+                MemberRole::Chief,
                 vec!["spec", "accept", "native-specs", "2", "--undo"],
                 json!({ "slug": "native-specs", "seq": 2, "accepted": false }),
             ),
@@ -1991,7 +1804,7 @@ mod tests {
             ),
             (
                 "spec_unlink_task",
-                MemberRole::Lead,
+                MemberRole::Chief,
                 vec!["spec", "unlink-task", "native-specs", "T-7"],
                 json!({ "slug": "native-specs", "task_id": "7" }),
             ),
@@ -2003,14 +1816,14 @@ mod tests {
             ),
             (
                 "spec_unlink_memory",
-                MemberRole::Lead,
+                MemberRole::Chief,
                 vec!["spec", "unlink-memory", "native-specs", "m-4"],
                 json!({ "slug": "native-specs", "handle": "M-4" }),
             ),
             ("spec_export", MemberRole::Chief, vec!["spec", "export"], json!({})),
             (
                 "spec_export",
-                MemberRole::Lead,
+                MemberRole::Chief,
                 vec!["spec", "export", "native-specs"],
                 json!({ "slug": "native-specs" }),
             ),
@@ -2149,7 +1962,7 @@ mod tests {
             ),
             (
                 "desktop",
-                MemberRole::Lead,
+                MemberRole::Chief,
                 vec!["desktop", "invoke", "el-2"],
                 json!({ "op": "invokeControl", "elementHandle": "el-2" }),
             ),
@@ -2347,36 +2160,29 @@ mod tests {
         }
     }
 
-    /// `BCC-02`: `task_cancel`'s help tells the two kinds of dependent apart, alike on the command
-    /// line and on MCP: a feature's unfinished tasks are cancelled with it; any other dependent
-    /// stays blocked, reassigning it does not release it, and editing its needs or cancelling it does.
     #[test]
-    fn task_cancel_help_tells_a_features_tasks_from_unrelated_dependents_on_both_channels() {
+    fn task_cancel_help_explains_blocked_dependents_on_both_channels() {
         let usage = crate::args::USAGE.split_whitespace().collect::<Vec<_>>().join(" ");
         let cli = usage.split("cf4 task cancel").nth(1).unwrap().split("cf4 spec create").next().unwrap();
-        for role in [MemberRole::Chief, MemberRole::Lead] {
-            let tools = tools_for(role);
-            let cancel = tools.as_array().unwrap().iter().find(|t| t["name"] == "task_cancel").unwrap();
-            let mcp = cancel["description"].as_str().unwrap();
-            for (channel, text, edit) in [("cli", cli, "cf4 task edit"), ("mcp", mcp, "`task_edit`")] {
-                for says in [
-                    "A feature's unfinished tasks are cancelled with it.",
-                    "stays blocked, and reassigning that task does not release it, until its needs are edited",
-                    "or it is cancelled",
-                    edit,
-                ] {
-                    assert!(text.contains(says), "{role:?} {channel} lacks {says:?}: {text}");
-                }
-                assert!(!text.contains("until cancelled or reassigned"), "{channel}: {text}");
+        let role = MemberRole::Chief;
+        let tools = tools_for(role);
+        let cancel = tools.as_array().unwrap().iter().find(|t| t["name"] == "task_cancel").unwrap();
+        let mcp = cancel["description"].as_str().unwrap();
+        for (channel, text, edit) in [("cli", cli, "cf4 task edit"), ("mcp", mcp, "`task_edit`")] {
+            for says in [
+                "stays blocked, and reassigning that task does not release it, until its needs are edited",
+                "or it is cancelled",
+                edit,
+            ] {
+                assert!(text.contains(says), "{role:?} {channel} lacks {says:?}: {text}");
             }
+            assert!(!text.contains("until cancelled or reassigned"), "{channel}: {text}");
         }
     }
 
     #[test]
     fn every_role_has_accurate_descriptions_without_stale_wording() {
-        let all_roles = [MemberRole::Chief, MemberRole::Lead, MemberRole::Counsel]
-            .into_iter()
-            .chain(MemberRole::TAKING.iter().copied());
+        let all_roles = MemberRole::ALL;
         for role in all_roles {
             let tools = tools_for(role);
             let list = tools.as_array().unwrap();
@@ -2385,10 +2191,6 @@ mod tests {
             if role.coordinates() {
                 assert!(list.iter().any(|t| t["name"] == "history"), "{role:?} missing history");
                 assert!(list.iter().any(|t| t["name"] == "task_cancel"), "{role:?} missing task_cancel");
-                // Only a lead names the feature a task is for.
-                let task_new = list.iter().find(|t| t["name"] == "task_new").unwrap();
-                let for_feature = &task_new["inputSchema"]["properties"]["for_feature"];
-                assert_eq!(!for_feature.is_null(), role == MemberRole::Lead, "{role:?}: {task_new}");
             }
             assert!(!list.iter().any(|t| t["name"] == "screen_read"), "{role:?} must not expose screen_read");
             if role.is_counsel() {
@@ -2434,12 +2236,7 @@ mod tests {
                     assert!(!whole.contains("the person"), "{role:?} {} says 'the person': {whole}", tool["name"]);
                 }
             }
-            // A lead cannot write to the user: its `say` never offers "person" (`T-118` #6).
             let say_desc = list.iter().find(|t| t["name"] == "say").unwrap()["description"].as_str().unwrap();
-            if role == MemberRole::Lead {
-                let say = list.iter().find(|t| t["name"] == "say").unwrap().to_string();
-                assert!(!say.contains("person"), "lead say offers person: {say}");
-            }
             // Chief and Counsel `say` explicitly link `person` to the user's Inbox (`m-4331`).
             assert_eq!(
                 say_desc.contains(cf_engine::text::SAY_PERSON_INBOX),
@@ -2449,15 +2246,15 @@ mod tests {
             if !role.is_counsel() {
                 let ask = list.iter().find(|t| t["name"] == "ask").unwrap()["description"].as_str().unwrap();
                 if role.takes_tasks() {
-                    assert!(ask.contains("whoever gave you your task"), "{role:?} ask desc: {ask}");
+                    assert!(ask.contains("the Chief"), "{role:?} ask desc: {ask}");
                 }
             }
         }
     }
 
-    /// Every member reads specs on demand; only the Chief and leads keep them (`[NS-02]`).
+    /// Every member reads specs on demand; only the Chief maintains them (`[NS-02]`).
     #[test]
-    fn every_member_reads_specs_and_only_coordinators_keep_them() {
+    fn every_member_reads_specs_and_only_the_chief_keeps_them() {
         const KEEP: [&str; 11] = [
             "spec_create",
             "spec_update",
@@ -2471,7 +2268,7 @@ mod tests {
             "spec_unlink_memory",
             "spec_export",
         ];
-        let roles = [MemberRole::Chief, MemberRole::Lead, MemberRole::Counsel].into_iter().chain(MemberRole::TAKING);
+        let roles = MemberRole::ALL;
         for role in roles {
             let specs: Vec<&str> = tool_names_for(role).into_iter().filter(|name| name.starts_with("spec_")).collect();
             if role.coordinates() {
@@ -2556,7 +2353,7 @@ mod tests {
         }
         // `accepted` defaults to true; an empty list is given as it is (it empties the spec's list).
         assert_eq!(
-            call_for(MemberRole::Lead, "spec_accept", &json!({ "slug": "ok", "seq": 3 })).unwrap(),
+            call_for(MemberRole::Chief, "spec_accept", &json!({ "slug": "ok", "seq": 3 })).unwrap(),
             BoardCall::NativeSpecCriterionAccept { slug: "ok".to_owned(), seq: 3, accepted: true }
         );
         assert!(matches!(
@@ -2620,52 +2417,39 @@ mod tests {
     }
 
     /// `task_new`'s schema says which of its fields go together (`T-415`), so that an MCP caller
-    /// learns it before a refusal; and `for_feature` is named only where the schema has it.
     #[test]
     fn task_new_schema_says_what_cannot_be_combined() {
-        for role in [MemberRole::Chief, MemberRole::Lead] {
-            let schema = tool_schema(role, "task_new");
-            let props = &schema["inputSchema"]["properties"];
-            let said = |field: &str| props[field]["description"].as_str().unwrap().to_owned();
-            // Only the person gives a task to a member by name (`TEAM-4`): no agent is offered `to`.
-            assert!(props.get("to").is_none(), "{role:?}: {schema}");
-            assert!(said("tier").contains("Cannot be combined with `after`."), "{}", said("tier"));
-            let after = said("after");
-            assert!(after.contains("Cannot be combined with `tier`"), "{after}");
-            assert!(after.contains("bound to that member, never another"), "{after}");
-            assert!(after.contains("optional `role` and `needs`"), "{after}");
-            let has_feature = props.get("for_feature").is_some();
-            assert_eq!(has_feature, role == MemberRole::Lead);
-            assert_eq!(after.contains("for_feature"), has_feature, "{role:?}: {after}");
-            // No CLI flag reaches the MCP schema.
-            assert!(!schema.to_string().contains("--"), "{schema}");
-        }
+        let role = MemberRole::Chief;
+        let schema = tool_schema(role, "task_new");
+        let props = &schema["inputSchema"]["properties"];
+        let said = |field: &str| props[field]["description"].as_str().unwrap().to_owned();
+        // Only the person gives a task to a member by name (`TEAM-4`): no agent is offered `to`.
+        assert!(props.get("to").is_none(), "{role:?}: {schema}");
+        assert!(said("tier").contains("Cannot be combined with `after`."), "{}", said("tier"));
+        let after = said("after");
+        assert!(after.contains("Cannot be combined with `tier`"), "{after}");
+        assert!(after.contains("bound to that member, never another"), "{after}");
+        assert!(after.contains("optional `role` and `needs`"), "{after}");
+        assert!(props.get("for_feature").is_none());
+        assert!(props.get("assignee").is_none());
+        // No CLI flag reaches the MCP schema.
+        assert!(!schema.to_string().contains("--"), "{schema}");
     }
 
     #[test]
     fn text_commands_match_catalog_operations_for_every_role() {
-        let all_roles = [MemberRole::Chief, MemberRole::Lead, MemberRole::Counsel]
-            .into_iter()
-            .chain(MemberRole::TAKING.iter().copied());
-        for role in all_roles {
-            for has_leads in [false, true] {
+        assert_eq!(OPERATIONS.len(), 34);
+        for role in MemberRole::ALL {
+            for computer_use in [false, true] {
                 for browser_use in [false, true] {
-                    let expected: Vec<&str> = operations_for_with(role, browser_use)
-                        .into_iter()
-                        .map(|op| op.mcp_name)
-                        .filter(|name| *name != "task_check" || has_leads)
-                        .collect();
-                    let commands = cf_engine::text::commands_for(role, has_leads, browser_use);
-                    let actual: Vec<&str> = commands.iter().map(|c| c.op).collect();
-                    assert_eq!(
-                        actual, expected,
-                        "prompt/catalog drift for {role:?} (has_leads={has_leads}, browser_use={browser_use})"
-                    );
-                    assert_eq!(
-                        actual.contains(&"browser"),
-                        browser_use && !role.is_counsel(),
-                        "browser tool must match (!counsel && browser_use) for {role:?}"
-                    );
+                    let expected = tool_names_for_capabilities(role, browser_use, computer_use);
+                    let commands = cf_engine::text::commands_for_capabilities(role, browser_use, computer_use);
+                    let actual: Vec<_> = commands.iter().map(|cmd| cmd.op).collect();
+                    assert_eq!(actual, expected, "{role:?} browser={browser_use} desktop={computer_use}");
+                    let tools = tools_for_capabilities(role, browser_use, computer_use);
+                    let served: Vec<_> =
+                        tools.as_array().unwrap().iter().map(|tool| tool["name"].as_str().unwrap()).collect();
+                    assert_eq!(served, expected);
                     // Each command's CLI form is `cf4 <cli_verb>` of its catalog operation (`T-118` #14c).
                     for cmd in &commands {
                         let op = OPERATIONS.iter().find(|op| op.mcp_name == cmd.op).unwrap();
@@ -2755,18 +2539,12 @@ mod tests {
         assert!(UNKNOWN_HOST_CODE.says.is_some());
     }
 
-    /// `TO-03`: MCP tool schemas for `task_finish`, `task_accept`, and `task_check` expose the
+    /// `TO-03`: MCP tool schemas for `task_finish` and `task_accept` expose the
     /// structured `outcome` enum and reject invalid values with `INVALID_ARGUMENT`.
     #[test]
     fn mcp_outcome_schema_and_validation_match_cli() {
         let expected_enum = json!(["success", "partial", "blocked"]);
-        for (role, tool) in [
-            (MemberRole::Worker, "task_finish"),
-            (MemberRole::Lead, "task_finish"),
-            (MemberRole::Chief, "task_accept"),
-            (MemberRole::Lead, "task_accept"),
-            (MemberRole::Chief, "task_check"),
-        ] {
+        for (role, tool) in [(MemberRole::Worker, "task_finish"), (MemberRole::Chief, "task_accept")] {
             let schema = tool_schema(role, tool);
             let outcome = &schema["inputSchema"]["properties"]["outcome"];
             assert_eq!(outcome["enum"], expected_enum, "{role:?} {tool}: {schema}");
@@ -2774,7 +2552,6 @@ mod tests {
         for (role, tool, args) in [
             (MemberRole::Worker, "task_finish", json!({ "result": "x", "outcome": "failed" })),
             (MemberRole::Chief, "task_accept", json!({ "task_id": "T-1", "outcome": "nope" })),
-            (MemberRole::Chief, "task_check", json!({ "task_id": "T-1", "what": "ok", "outcome": "bad" })),
         ] {
             let err = call_for(role, tool, &args).unwrap_err();
             assert_eq!(err.code, CatalogError::INVALID_ARGUMENT, "{tool}: {err:?}");
@@ -2788,7 +2565,7 @@ mod tests {
     #[test]
     fn mcp_inspection_tools_schemas_and_validation_match_cli() {
         // `board_show`: enum ["active", "waiting"] on every standing role, invalid value refused.
-        for role in [MemberRole::Chief, MemberRole::Lead, MemberRole::Counsel] {
+        for role in [MemberRole::Chief, MemberRole::Counsel] {
             let schema = tool_schema(role, "board_show");
             assert_eq!(schema["inputSchema"]["properties"]["tasks"]["enum"], json!(["active", "waiting"]), "{role:?}");
             assert_eq!(
@@ -2847,7 +2624,7 @@ mod tests {
 
         // `history`: `participant` and `dialogue` on BOTH Counsel and non-Counsel standing roles;
         // Counsel's `message_id` description says `of` is optional.
-        for role in [MemberRole::Chief, MemberRole::Lead, MemberRole::Counsel] {
+        for role in [MemberRole::Chief, MemberRole::Counsel] {
             let schema = tool_schema(role, "history");
             let props = &schema["inputSchema"]["properties"];
             assert_eq!(props["participant"]["type"], "string", "{role:?}");
@@ -2892,8 +2669,28 @@ mod tests {
         }
     }
 
+    #[test]
+    fn cli_and_mcp_route_every_task_role_at_every_tier() {
+        for role in MemberRole::TAKING {
+            for tier in Tier::ALL {
+                let args = ["task", "new", "Logo", "--brief", "Draw", "--role", role.word(), "--tier", tier.word()]
+                    .map(str::to_owned);
+                let cli = crate::args::parse(&args, Path::new("/work/demo")).unwrap().command;
+                let mcp = call_for(
+                    MemberRole::Chief,
+                    "task_new",
+                    &json!({
+                        "title":"Logo", "brief":"Draw", "role":role.word(), "tier":tier.word()
+                    }),
+                )
+                .unwrap();
+                assert_eq!(cli, crate::args::Command::Call(mcp));
+            }
+        }
+    }
+
     /// `task_new` offers the roles a task may be given by, from the selectable ones alone: the
-    /// Architect / Advisor once, as `architect`, and `lead` to the Chief. A call that names
+    /// Architect / Advisor once, as `architect`. A call that names
     /// `advisor` all the same is refused with where its work went, and nothing is sent.
     #[test]
     fn task_new_offers_the_selectable_roles_and_refuses_advisor_with_where_it_went() {
@@ -2908,8 +2705,7 @@ mod tests {
         };
         let taking: Vec<String> = MemberRole::TAKING.iter().map(|role| role.word().to_owned()).collect();
         assert_eq!(taking, ["worker", "frontend", "architect", "reviewer", "tester", "designer"]);
-        assert_eq!(offered(MemberRole::Chief), [vec!["lead".to_owned()], taking.clone()].concat());
-        assert_eq!(offered(MemberRole::Lead), taking);
+        assert_eq!(offered(MemberRole::Chief), taking);
 
         let asked =
             |role: &str| call_for(MemberRole::Chief, "task_new", &json!({"title": "t", "brief": "b", "role": role}));
@@ -2919,16 +2715,16 @@ mod tests {
             refused.message,
             "the `advisor` role has been merged into `architect` (Architect / Advisor): use `architect` instead"
         );
-        for not_a_task_role in ["chief", "counsel", "painter"] {
+        for not_a_task_role in ["chief", "counsel", "lead", "painter"] {
             let refused = asked(not_a_task_role).unwrap_err();
             assert_eq!(
                 refused.message,
-                format!("a task's role is lead, {}, not {not_a_task_role}", MemberRole::taking_words())
+                format!("a task's role is {}, not {not_a_task_role}", MemberRole::taking_words())
             );
         }
         assert!(matches!(asked("architect"), Ok(BoardCall::TaskNew { role: Some(MemberRole::Architect), .. })));
         // `@advisor` stays a name the person may give a task to; an agent names nobody (`TEAM-4`).
-        let named = call_for(MemberRole::Lead, "task_new", &json!({"title": "t", "brief": "b", "to": "advisor"}));
+        let named = call_for(MemberRole::Chief, "task_new", &json!({"title": "t", "brief": "b", "to": "advisor"}));
         assert_eq!(named.unwrap_err().code, CatalogError::INVALID_ARGUMENT);
         assert!(matches!(
             crate::args::parse(
@@ -2971,12 +2767,6 @@ mod tests {
                 "task_finish",
                 json!({ "result": "done", "memory": { "kind": "finding", "topic": "risk", "SECRET_KEY_CANARY": sentinel } }),
             ),
-            (MemberRole::Chief, "task_check", json!({ "task_id": "T-1", "what": "ok", "memory": [sentinel] })),
-            (
-                MemberRole::Chief,
-                "task_check",
-                json!({ "task_id": "T-1", "what": "ok", "memory": { "kind": "verification", "topic": "test", "verdict": sentinel } }),
-            ),
             (
                 MemberRole::Worker,
                 "task_finish",
@@ -2986,11 +2776,6 @@ mod tests {
                 MemberRole::Worker,
                 "task_finish",
                 json!({ "result": "done", "memory": { "kind": "finding", "topic": "risk", "supersedes": [sentinel] } }),
-            ),
-            (
-                MemberRole::Chief,
-                "task_check",
-                json!({ "task_id": "T-1", "what": "ok", "memory": { "kind": "verification", "topic": "test", "verdict": "pass", "supersedes": sentinel } }),
             ),
             (MemberRole::Chief, "memory_withdraw", json!(sentinel)),
             (MemberRole::Chief, "memory_withdraw", json!([sentinel])),
@@ -3029,8 +2814,7 @@ mod tests {
     }
 
     /// Finding 3 (`T-1506`): ALL W2B MCP arguments (`memory_search.{history,limit}`,
-    /// `task_new.{checks,blind}`, `task_edit.checks`, plus `memory_save`, `task_finish.memory`,
-    /// `task_check.memory`) must use type-only no-echo validation so malformed raw JSON keys/values
+    /// `task_new.{checks,blind}`, `task_edit.checks`, plus `memory_save`, `task_finish.memory`) must use type-only no-echo validation so malformed raw JSON keys/values
     /// never leak into MCP error messages.
     #[test]
     fn t1506_b5_all_w2b_mcp_arguments_validate_without_echoing_canaries() {
@@ -3080,19 +2864,9 @@ mod tests {
                 json!({ "result": "done", "memory": { "kind": "finding", "topic": "risk", "supersedes": "VALUE_CANARY" } }),
             ),
             (
-                MemberRole::Chief,
-                "task_check",
-                json!({ "task_id": "T-1", "what": "ok", "memory": { "kind": "finding", "topic": "risk", "supersedes": { "SECRET_KEY": "VALUE_CANARY" } } }),
-            ),
-            (
                 MemberRole::Worker,
                 "task_finish",
                 json!({ "result": "done", "memory": { "kind": "finding", "topic": "risk", "supersedes": null } }),
-            ),
-            (
-                MemberRole::Chief,
-                "task_check",
-                json!({ "task_id": "T-1", "what": "ok", "memory": { "kind": "finding", "topic": "risk", "supersedes": null } }),
             ),
             (
                 MemberRole::Worker,
@@ -3100,16 +2874,6 @@ mod tests {
                 json!({ "result": "done", "supersedes": "M-1", "memory": { "kind": "finding", "topic": "risk" } }),
             ),
             (MemberRole::Worker, "task_finish", json!({ "result": "done", "supersedes": "VALUE_CANARY" })),
-            (
-                MemberRole::Chief,
-                "task_check",
-                json!({ "task_id": "T-1", "what": "ok", "supersedes": "M-1", "memory": { "kind": "finding", "topic": "risk" } }),
-            ),
-            (
-                MemberRole::Chief,
-                "task_check",
-                json!({ "task_id": "T-1", "what": "ok", "supersedes": { "PRIVATE_KEY_CANARY": "VALUE_CANARY" } }),
-            ),
         ];
         for (role, tool, args) in bad_calls {
             let err = call_for(role, tool, &args).unwrap_err();
@@ -3122,9 +2886,7 @@ mod tests {
 
     #[test]
     fn browser_tool_is_strictly_one_tool_gated_on_browser_use_and_never_counsel() {
-        let all_roles = [MemberRole::Chief, MemberRole::Lead, MemberRole::Counsel]
-            .into_iter()
-            .chain(MemberRole::TAKING.iter().copied());
+        let all_roles = MemberRole::ALL;
         for role in all_roles {
             // Default (`browser_use = false`): NEVER present.
             assert!(!tool_names_for(role).contains(&"browser"), "{role:?} must hide browser by default");
@@ -3152,9 +2914,7 @@ mod tests {
 
     #[test]
     fn desktop_tool_is_strictly_one_tool_gated_on_computer_use_and_never_counsel() {
-        let all_roles = [MemberRole::Chief, MemberRole::Lead, MemberRole::Counsel]
-            .into_iter()
-            .chain(MemberRole::TAKING.iter().copied());
+        let all_roles = MemberRole::ALL;
         for role in all_roles {
             assert!(!tool_names_for(role).contains(&"desktop"), "{role:?} must hide desktop by default");
             assert!(!tool_names_for_capabilities(role, true, false).contains(&"desktop"), "{role:?}");
@@ -3185,12 +2945,11 @@ mod tests {
             "explicit task restrictions always win",
             "Worker/Frontend handle implementation",
         ];
-        for role in [MemberRole::Chief, MemberRole::Lead] {
-            let schema = tool_schema(role, "task_new");
-            let desc = schema["inputSchema"]["properties"]["role"]["description"].as_str().unwrap();
-            for snippet in snippets {
-                assert!(desc.contains(snippet), "{role:?} task_new role desc missing {snippet:?}: {desc}");
-            }
+        let role = MemberRole::Chief;
+        let schema = tool_schema(role, "task_new");
+        let desc = schema["inputSchema"]["properties"]["role"]["description"].as_str().unwrap();
+        for snippet in snippets {
+            assert!(desc.contains(snippet), "{role:?} task_new role desc missing {snippet:?}: {desc}");
         }
         let usage = crate::args::USAGE.split_whitespace().collect::<Vec<_>>().join(" ");
         for snippet in snippets {

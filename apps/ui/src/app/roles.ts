@@ -7,16 +7,13 @@ export interface RoleCapabilities {
   coordinates: boolean;
   outlivesTasks: boolean;
   takesTasks: boolean;
-  hasTier: boolean;
   slotCap: number;
-  holdsWork: boolean;
 }
 
 export type SelectableMemberRole = Exclude<MemberRole, "advisor">;
 
 export const SELECTABLE_ROLES: readonly SelectableMemberRole[] = [
   "chief",
-  "lead",
   "counsel",
   "worker",
   "frontend",
@@ -27,16 +24,15 @@ export const SELECTABLE_ROLES: readonly SelectableMemberRole[] = [
 ];
 
 export const ROLE_CAPABILITIES: Record<MemberRole, RoleCapabilities> = {
-  chief: { coordinates: true, outlivesTasks: true, takesTasks: false, hasTier: false, slotCap: 1, holdsWork: false },
-  lead: { coordinates: true, outlivesTasks: true, takesTasks: false, hasTier: false, slotCap: 5, holdsWork: true },
-  counsel: { coordinates: false, outlivesTasks: true, takesTasks: false, hasTier: false, slotCap: 3, holdsWork: false },
-  worker: { coordinates: false, outlivesTasks: false, takesTasks: true, hasTier: true, slotCap: 5, holdsWork: true },
-  frontend: { coordinates: false, outlivesTasks: false, takesTasks: true, hasTier: true, slotCap: 5, holdsWork: true },
-  architect: { coordinates: false, outlivesTasks: false, takesTasks: true, hasTier: true, slotCap: 5, holdsWork: true },
-  advisor: { coordinates: false, outlivesTasks: false, takesTasks: true, hasTier: true, slotCap: 5, holdsWork: true },
-  reviewer: { coordinates: false, outlivesTasks: false, takesTasks: true, hasTier: true, slotCap: 5, holdsWork: true },
-  tester: { coordinates: false, outlivesTasks: false, takesTasks: true, hasTier: true, slotCap: 5, holdsWork: true },
-  designer: { coordinates: false, outlivesTasks: false, takesTasks: true, hasTier: false, slotCap: 1, holdsWork: true },
+  chief: { coordinates: true, outlivesTasks: true, takesTasks: false, slotCap: 1 },
+  counsel: { coordinates: false, outlivesTasks: true, takesTasks: false, slotCap: 3 },
+  worker: { coordinates: false, outlivesTasks: false, takesTasks: true, slotCap: 5 },
+  frontend: { coordinates: false, outlivesTasks: false, takesTasks: true, slotCap: 5 },
+  architect: { coordinates: false, outlivesTasks: false, takesTasks: true, slotCap: 5 },
+  advisor: { coordinates: false, outlivesTasks: false, takesTasks: true, slotCap: 5 },
+  reviewer: { coordinates: false, outlivesTasks: false, takesTasks: true, slotCap: 5 },
+  tester: { coordinates: false, outlivesTasks: false, takesTasks: true, slotCap: 5 },
+  designer: { coordinates: false, outlivesTasks: false, takesTasks: true, slotCap: 5 },
 };
 
 export const COUNSEL_CAP = ROLE_CAPABILITIES.counsel.slotCap;
@@ -61,14 +57,6 @@ export function takesTasks(role: MemberRole): boolean {
   return ROLE_CAPABILITIES[role].takesTasks;
 }
 
-export function hasTier(role: MemberRole): boolean {
-  return ROLE_CAPABILITIES[role].hasTier;
-}
-
 export function slotCap(role: MemberRole): number {
   return ROLE_CAPABILITIES[role].slotCap;
-}
-
-export function holdsWork(role: MemberRole): boolean {
-  return ROLE_CAPABILITIES[role].holdsWork;
 }

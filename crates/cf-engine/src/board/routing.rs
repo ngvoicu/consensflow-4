@@ -10,7 +10,7 @@ use super::{Board, BoardError};
 impl Board {
     /// The slot a task asked of a role and tier goes to: that slot when a member holds it, or
     /// the nearest held non-Critical tier, falling back to `Critical` only when no non-Critical
-    /// tier holds the role (`A2-02`). Tier-less roles resolve directly to `tier: None`.
+    /// tier holds the role (`A2-02`).
     ///
     /// Compares effective role pools (`Advisor` pooled with `Architect`) while returning the
     /// **input `role`** so existing legacy `advisor` routes are never rewritten on dispatch.
@@ -18,14 +18,10 @@ impl Board {
         &self,
         project_id: i64,
         role: MemberRole,
-        asked: Option<Tier>,
+        asked: Tier,
         blind: bool,
     ) -> Result<Route, BoardError> {
         let effective = role.effective();
-        if !effective.has_tier() {
-            return Ok(Route { role, tier: None, asked: None });
-        }
-        let asked = asked.unwrap_or_default();
         let members = self.ledger.members(project_id)?;
         let held: Vec<Tier> = members
             .iter()
@@ -34,9 +30,9 @@ impl Board {
             .filter_map(|(_, tier)| tier)
             .collect();
         let Some(tier) = asked.nearest_first().into_iter().find(|tier| held.contains(tier)) else {
-            return Ok(Route { role, tier: Some(asked), asked: None });
+            return Ok(Route { role, tier: asked, asked: None });
         };
-        let route = Route { role, tier: Some(tier), asked: (tier != asked).then_some(asked) };
+        let route = Route { role, tier, asked: (tier != asked).then_some(asked) };
         // Only a hard block or a reservation on an otherwise available member allows fallback.
         for member in members.iter().filter(|m| m.holds(role, Some(tier))) {
             match self.availability(member)? {
@@ -52,7 +48,7 @@ impl Board {
             for fallback in asked.nearest_first().into_iter().filter(|candidate| *candidate != tier) {
                 for member in members.iter().filter(|m| m.holds(role, Some(fallback))) {
                     if self.can_take_work(member)? && !(blind && self.member_blocks_blind(member)) {
-                        return Ok(Route { role, tier: Some(fallback), asked: Some(asked) });
+                        return Ok(Route { role, tier: fallback, asked: Some(asked) });
                     }
                 }
             }
@@ -61,7 +57,7 @@ impl Board {
     }
 
     pub(super) fn waiting_route(&self, project: i64, was: Route, blind: bool) -> Result<Route, BoardError> {
-        self.route_for(project, was.role, was.asked.or(was.tier), blind)
+        self.route_for(project, was.role, was.asked.unwrap_or(was.tier), blind)
     }
 
     pub(super) fn slot_is_free(&self, member: &Member) -> Result<bool, BoardError> {
@@ -70,7 +66,7 @@ impl Board {
 
     pub(super) fn can_take_work(&self, member: &Member) -> Result<bool, BoardError> {
         Ok(!member.left
-            && member.role.holds_work()
+            && member.role.takes_tasks()
             && !self.is_quota_reserved(member)
             && self.slot_is_free(member)?
             && self.availability(member)? == Availability::Available)
@@ -98,7 +94,7 @@ impl Board {
         blind: bool,
     ) -> Result<(Option<Member>, Option<Member>), BoardError> {
         let mut blocked_runner = None;
-        for member in self.holders(project_id, route.role, route.tier)? {
+        for member in self.holders(project_id, route.role, Some(route.tier))? {
             if !self.can_take_work(&member)? {
                 continue;
             }
@@ -114,7 +110,7 @@ impl Board {
     /// Keep a blind route from acquiring a runner that would resume a conversation.
     pub fn member_holds_route_slot(&self, project_id: i64, member: &Member, was: Route) -> Result<bool, BoardError> {
         let resolved = self.waiting_route(project_id, was, true)?;
-        Ok(member.project_id == project_id && member.holds(resolved.role, resolved.tier))
+        Ok(member.project_id == project_id && member.holds(resolved.role, Some(resolved.tier)))
     }
 
     /// Named and routed tasks share one FIFO order on each eligible member.
@@ -142,7 +138,7 @@ impl Board {
             if task.assignee.is_none() {
                 let Some(was) = task.route else { continue };
                 let route = self.waiting_route(member.project_id, was, task.blind == Some(true))?;
-                if !member.holds(route.role, route.tier) {
+                if !member.holds(route.role, Some(route.tier)) {
                     continue;
                 }
                 if route != was {
@@ -176,7 +172,7 @@ impl Board {
             }
         }
         for member in self.ledger.members(project_id)? {
-            if member.role.holds_work() {
+            if member.role.takes_tasks() {
                 self.dispatch_next_for_slot(member.id)?;
             }
         }

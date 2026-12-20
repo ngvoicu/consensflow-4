@@ -1,7 +1,7 @@
 #!/bin/sh
 # ConsensFlow 4: builds and opens the app, on your own home (~/.consensflow4, or
 # CONSENSFLOW4_HOME when you set it). Everything is done from the window: New project (a
-# plain folder; a Chief, optional Counsel, leads, and workers), briefing a lead or the Chief in its
+# plain folder; a Chief, optional Counsel, and team members), briefing the Chief in its
 # terminal, and reading what comes to you.
 #
 #   scripts/app.sh

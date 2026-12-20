@@ -234,13 +234,9 @@ describe("stacked Counsel vertical splits and legacy key purge", () => {
     }
   });
 
-  it("purges legacy alpha.9 leads/workers localStorage keys while keeping current keys", () => {
+  it("purges legacy alpha.9 workers localStorage keys while keeping current keys", () => {
     const bag = new Map<string, string>([
-      ["cf4.layout.col.leads", "1"],
       ["cf4.layout.col.workers", "1"],
-      ["cf4.layout.lead-splits.demo", "[0.5,0.5]"],
-      ["cf4.layout.leads.folded.demo", "[\"lead1\"]"],
-      ["cf4.layout.shares.leads+chief+board", "{}"],
       ["cf4.layout.shares.chief+board+workers", "{}"],
       ["cf4.layout.shares.chief+board", "{\"chief\":0.5,\"board\":0.5}"],
       ["cf4.layout.counsel.split.demo", "[0.5,0.5]"],
