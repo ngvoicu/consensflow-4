@@ -71,6 +71,7 @@ fn task_new_call(
         needs,
         after,
         checks,
+        specs: None,
         blind,
     }
 }
@@ -132,6 +133,80 @@ fn expect_task(reply: BoardReply) -> cf_proto::TaskView {
     match reply {
         BoardReply::Task { task } => task,
         other => panic!("expected Task reply, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn task_new_links_before_dispatch_and_selects_context_on_the_first_inbox_read() {
+    use cf_proto::{NativeSpecPriority, NativeSpecStatus};
+
+    for (linked, blind) in [(true, false), (false, false), (true, true), (false, true)] {
+        let tmp = tempfile::tempdir().unwrap();
+        let rt = make_runtime(tmp.path(), Arc::new(ManualClock::at(NOW)));
+        let p = project_with_chief(&rt, tmp.path(), "delivery");
+        let worker = member_on(&rt, &p, "w1", MemberRole::Worker, "mock", None);
+        let person = |call| rt.handle(None, Some(&p.slug), None, None, call).unwrap();
+        person(BoardCall::NativeSpecCreate {
+            slug: "release".into(),
+            title: "Release checklist".into(),
+            priority: NativeSpecPriority::High,
+            objective: "Check upgrades".into(),
+            body_md: String::new(),
+            milestones: vec![],
+            criteria: vec![],
+        });
+        let new = |title: &str, link: bool, blind| BoardCall::TaskNew {
+            title: title.into(),
+            brief: "Do the work".into(),
+            assignee: None,
+            role: None,
+            tier: None,
+            needs: None,
+            after: None,
+            checks: None,
+            specs: link.then(|| vec!["release".into()]),
+            blind,
+        };
+        let prior = expect_task(person(new("Earlier", true, false)));
+        for (kind, summary) in [(MemoryKind::Finding, "Disk is slow"), (MemoryKind::Attempt, "Batch writes")] {
+            person(memory_save_call(kind, MemoryTopic::Test, Some(summary), Some(&prior.id), None));
+        }
+        person(memory_save_call(MemoryKind::Decision, MemoryTopic::Choice, Some("Project default"), None, None));
+
+        let status = |status| BoardCall::NativeSpecSetStatus { slug: "release".into(), status };
+        person(status(NativeSpecStatus::Paused));
+        let task = expect_task(person(route_task(new("New work", linked, blind), MemberRole::Worker)));
+        let id = parse_label('T', &task.id).unwrap();
+        let key = PaneKey { member: worker.id, task: Some(id) };
+        assert_eq!(rt.board.ledger().task_spec_ids(p.id, id).unwrap().len(), usize::from(linked));
+        if linked {
+            assert_eq!(task.state, TaskState::Lined);
+            assert!(rt.board.ledger().unread_for_member(worker.id).unwrap().is_empty());
+            rt.deliver();
+            assert!(rt.slots().get(&key).is_none_or(|slot| slot.live.is_none()));
+            person(status(NativeSpecStatus::Active));
+        }
+        assert_eq!(rt.board.ledger().task(id).unwrap().unwrap().state, TaskState::Queued);
+        assert!(rt.next_unread(key).is_some());
+        let grant = issue_grant(&rt, &worker, Some(id), "first");
+        let reply = rt.handle(Some(&grant), None, None, None, BoardCall::Inbox).unwrap();
+        let BoardReply::Inbox { messages, standing, again: false, .. } = reply else { panic!("{reply:?}") };
+        assert_eq!(messages.len(), 1);
+        assert_eq!(messages[0].kind, cf_proto::MessageKind::Task);
+        if blind {
+            assert_eq!(standing, None);
+        } else {
+            let context = standing.unwrap();
+            if linked {
+                assert!(context.starts_with("Linked spec context"), "{context}");
+                assert!(context.contains("Check upgrades") && !context.contains("Project default"), "{context}");
+            } else {
+                assert!(context.starts_with("Project memory context"), "{context}");
+                assert!(context.contains("Project default") && !context.contains("Check upgrades"), "{context}");
+            }
+            assert!(context.contains("[finding/test] Disk is slow"), "{context}");
+            assert!(context.contains("[attempt/test · tried] Batch writes"), "{context}");
+        }
     }
 }
 
@@ -2316,6 +2391,7 @@ async fn t1500_b7_resume_arg_validation_on_routed_resting_peer_deferred_dispatch
                 needs: None,
                 after: None,
                 checks: None,
+                specs: None,
                 blind: true,
             },
         ),
@@ -2380,6 +2456,7 @@ async fn t1500_b7_resume_arg_validation_on_routed_resting_peer_deferred_dispatch
                 needs: None,
                 after: None,
                 checks: None,
+                specs: None,
                 blind: true,
             },
         ),
@@ -2440,6 +2517,7 @@ async fn t1500_b7_resume_arg_validation_on_routed_resting_peer_deferred_dispatch
                 needs: None,
                 after: None,
                 checks: None,
+                specs: None,
                 blind: true,
             },
         )
@@ -2661,6 +2739,7 @@ async fn t1507_b5_host_w2b_string_handle_and_id_errors_never_echo_canaries() {
                 needs: None,
                 after: None,
                 checks: None,
+                specs: None,
                 blind: false,
             },
         )
@@ -2734,6 +2813,7 @@ async fn t1507_b5_host_w2b_string_handle_and_id_errors_never_echo_canaries() {
             needs: None,
             after: None,
             checks: Some(vec![canary.to_owned()]),
+            specs: None,
             blind: false,
         },
         BoardCall::TaskEdit { task_id: existing.id, brief: None, needs: None, checks: Some(vec![canary.to_owned()]) },
@@ -3315,4 +3395,76 @@ async fn oe11_host_blind_pre_receipt_denial_and_withdraw_incarnation_receipt_iso
     );
     let p2_m1 = rt.board.ledger().memory_get_by_seq(p2.id, 1).unwrap().unwrap();
     assert_eq!(p2_m1.withdrawn_at_ms, Some(inc2_wd.withdrawn_at_ms));
+}
+
+#[tokio::test]
+async fn task_new_with_specs_scopes_receipts_to_project_incarnation() {
+    let dir = tempfile::tempdir().unwrap();
+    let clock = Arc::new(ManualClock::at(NOW));
+    let rt = make_runtime(dir.path(), Arc::clone(&clock));
+    let proj_dir = dir.path().join("spec-reuse");
+    std::fs::create_dir_all(&proj_dir).unwrap();
+    let proj_path = proj_dir.to_string_lossy().to_string();
+
+    let create_spec = |rt: &Arc<BoardRuntime>| {
+        let _ = rt
+            .handle(
+                None,
+                Some("spec-reuse"),
+                None,
+                None,
+                BoardCall::NativeSpecCreate {
+                    slug: "demo".to_owned(),
+                    title: "Demo".to_owned(),
+                    priority: cf_proto::NativeSpecPriority::Medium,
+                    objective: String::new(),
+                    body_md: String::new(),
+                    criteria: vec![],
+                    milestones: vec![],
+                },
+            )
+            .unwrap();
+    };
+    let linked_task_call = || BoardCall::TaskNew {
+        title: "Linked work".to_owned(),
+        brief: "Do it.".to_owned(),
+        assignee: None,
+        tier: None,
+        role: None,
+        needs: None,
+        after: None,
+        checks: None,
+        specs: Some(vec!["demo".to_owned()]),
+        blind: false,
+    };
+
+    let _p1 = rt.board.ledger().project_add("spec-reuse", "Spec Reuse 1", &proj_path, clock.now_ms()).unwrap();
+    create_spec(&rt);
+    clock.advance(100);
+    let inc1_first =
+        expect_task(rt.handle(None, Some("spec-reuse"), None, Some("op-linked-new"), linked_task_call()).unwrap());
+    let inc1_retry =
+        expect_task(rt.handle(None, Some("spec-reuse"), None, Some("op-linked-new"), linked_task_call()).unwrap());
+    assert_eq!(inc1_first.id, inc1_retry.id, "same-incarnation retry must replay cleanly");
+
+    // Delete and recreate the project with the exact same slug and spec slug.
+    let _ = rt.handle(None, Some("spec-reuse"), None, None, BoardCall::ProjectRemove).unwrap();
+    clock.advance(500);
+    let p2 = rt.board.ledger().project_add("spec-reuse", "Spec Reuse 2", &proj_path, clock.now_ms()).unwrap();
+    create_spec(&rt);
+    clock.advance(500);
+    let inc2 =
+        expect_task(rt.handle(None, Some("spec-reuse"), None, Some("op-linked-new"), linked_task_call()).unwrap());
+    let tasks = rt.board.ledger().tasks(p2.id).unwrap();
+    assert_eq!(tasks.len(), 1, "recreated project must create a real task instead of replaying deleted incarnation");
+    assert_eq!(inc2.id, cf_proto::board::task_label(tasks[0].id));
+    let spec_view = match rt
+        .handle(None, Some("spec-reuse"), None, None, BoardCall::NativeSpecGet { slug: "demo".to_owned() })
+        .unwrap()
+    {
+        BoardReply::NativeSpec { spec } => spec,
+        other => panic!("expected NativeSpec, got {other:?}"),
+    };
+    assert_eq!(spec_view.linked_tasks.len(), 1);
+    assert_eq!(spec_view.linked_tasks[0].id, inc2.id);
 }

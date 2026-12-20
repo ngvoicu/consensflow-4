@@ -3249,6 +3249,7 @@ mod tests {
                         after: None,
                         needs: None,
                         checks: None,
+                        specs: None,
                         blind: false,
                     },
                 )

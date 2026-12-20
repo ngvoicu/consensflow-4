@@ -33,6 +33,7 @@ fn new_task(assignee: Option<&str>, needs: Option<Vec<String>>) -> BoardCall {
         needs,
         after: None,
         checks: None,
+        specs: None,
         blind: false,
     }
 }

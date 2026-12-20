@@ -207,6 +207,7 @@ async fn rm15_mandatory_hello_gate_protocol_negotiation_and_persisted_host_id() 
         "task-outcomes",
         "project-memory",
         "task-checks",
+        "task-spec-links",
         "computer-use",
     ] {
         assert!(info1.capabilities.iter().any(|c| c == capability), "missing {capability} in {:?}", info1.capabilities);

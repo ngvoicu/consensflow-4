@@ -689,7 +689,155 @@ fn only_the_chief_writes_specs_via_member_tools() {
     }
 }
 
-/// `T-1916`: a spec shows its linked tasks' Decisions and Verifications as it is read, beside what
+#[tokio::test]
+async fn task_new_links_specs_and_all_memory_kinds_before_first_cli_and_mcp_delivery() {
+    let host = MiniHost::start().await;
+    let (client, _) = HostClient::connect(&host.socket, "task-links").await.unwrap();
+    let slug = start_project(
+        &client,
+        &host.project_dir,
+        "task-links",
+        &[
+            ("chief", MemberRole::Chief, None, "cli-idle"),
+            ("w1", MemberRole::Worker, Some(Tier::Standard), "cli-idle"),
+            ("w2", MemberRole::Worker, Some(Tier::Standard), "cli-idle"),
+        ],
+    )
+    .await;
+    let chief = host.live_grant(&slug, "chief", None).await;
+    let chief_env = [("CF4_MEMBER", chief.as_str()), ("CF4_ROLE", "chief")];
+    for spec in ["evidence", "gate"] {
+        ok(&host, &slug, &[], &["spec", "create", spec, "--title", "Release evidence"], "").await;
+    }
+    ok(&host, &slug, &chief_env, &["task", "new", "Earlier", "--brief", "Record results", "--spec", "evidence"], "")
+        .await;
+    for (kind, summary, flags) in [
+        ("decision", "Use SQLite", &[][..]),
+        ("verification", "Tests passed", &["--verdict", "pass"]),
+        ("finding", "Disk is slow", &[]),
+        ("attempt", "Retry failed", &["--attempt", "failed"]),
+    ] {
+        let mut args = vec!["memory", "save", "--kind", kind, "--topic", "test", "--summary", summary, "--task", "T-1"];
+        args.extend_from_slice(flags);
+        ok(&host, &slug, &chief_env, &args, "").await;
+    }
+    let assert_context = |inbox: &str| {
+        for expected in [
+            "Linked spec context",
+            "evidence [active",
+            "[decision/test] Use SQLite",
+            "[verification/test · pass] Tests passed",
+            "[finding/test] Disk is slow",
+            "[attempt/test · failed] Retry failed",
+        ] {
+            assert_eq!(inbox.matches(expected).count(), 1, "missing or repeated {expected}: {inbox}");
+        }
+        assert!(!inbox.contains("Project memory context"), "{inbox}");
+    };
+
+    // The second spec is paused even though both workers are free.
+    ok(&host, &slug, &[], &["spec", "pause", "gate"], "").await;
+    let held = ok(
+        &host,
+        &slug,
+        &chief_env,
+        &[
+            "--json",
+            "task",
+            "new",
+            "CLI work",
+            "--brief",
+            "First read",
+            "--spec",
+            "evidence,gate",
+            "--spec",
+            "evidence",
+            "--role",
+            "worker",
+        ],
+        "",
+    )
+    .await;
+    let held: Value = serde_json::from_str(&held).unwrap();
+    assert_eq!(held["task"]["state"], "lined", "{held}");
+    assert!(held["task"]["assignee"].is_null(), "{held}");
+    ok(&host, &slug, &[], &["spec", "resume", "gate"], "").await;
+    let worker = host.live_grant(&slug, "w1", Some(2)).await;
+    let inbox = ok(&host, &slug, &[("CF4_MEMBER", &worker)], &["inbox"], "").await;
+    assert_context(&inbox);
+    assert!(inbox.contains("gate [active") && inbox.contains("CLI work"), "{inbox}");
+
+    let create = tool_call(
+        1,
+        "task_new",
+        json!({
+            "title":"MCP work", "brief":"Second read", "role":"worker", "specs":["evidence"]
+        }),
+    );
+    let created = mcp(&host, &slug, &chief, "chief", &[create]).await;
+    assert_eq!(created[0]["result"]["isError"], false, "{created:?}");
+    let worker = host.live_grant(&slug, "w2", Some(3)).await;
+    let answers = mcp(&host, &slug, &worker, "worker", &[tool_call(1, "inbox_read", json!({}))]).await;
+    assert_eq!(answers[0]["result"]["isError"], false, "{answers:?}");
+    let inbox = answers[0]["result"]["content"][0]["text"].as_str().unwrap();
+    assert_context(inbox);
+    assert!(!inbox.contains("gate [active") && inbox.contains("MCP work"), "{inbox}");
+    host.stop().await;
+}
+
+#[tokio::test]
+async fn blind_task_inboxes_and_searches_are_isolated_with_or_without_spec_links() {
+    for linked in [false, true] {
+        let (host, slug) = host_with_project().await;
+        let chief = host.live_grant(&slug, "chief", None).await;
+        let env = [("CF4_MEMBER", chief.as_str()), ("CF4_ROLE", "chief")];
+        ok(&host, &slug, &env, &["spec", "create", "private-spec", "--title", "Private title"], "").await;
+        ok(
+            &host,
+            &slug,
+            &env,
+            &["memory", "save", "--kind", "finding", "--topic", "test", "--summary", "Private result"],
+            "",
+        )
+        .await;
+        ok(&host, &slug, &env, &["spec", "link-memory", "private-spec", "M-1"], "").await;
+        let mut args = vec!["task", "new", "Audit", "--brief", "Review independently", "--role", "worker", "--blind"];
+        if linked {
+            args.extend(["--spec", "private-spec"]);
+        }
+        ok(&host, &slug, &env, &args, "").await;
+        let spec = spec_json(&host, &slug, "private-spec").await;
+        assert_eq!(spec["linkedTasks"].as_array().unwrap().len(), usize::from(linked));
+        let grant = host.live_grant(&slug, "w1", Some(1)).await;
+        let answers = mcp(
+            &host,
+            &slug,
+            &grant,
+            "worker",
+            &[
+                tool_call(1, "inbox_read", json!({})),
+                tool_call(2, "memory_search", json!({})),
+                tool_call(3, "spec_list", json!({})),
+            ],
+        )
+        .await;
+        assert_eq!(answers[0]["result"]["isError"], false, "{answers:?}");
+        let inbox = answers[0]["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(inbox.contains("Review independently"), "{inbox}");
+        for hidden in
+            ["Linked spec context", "Project memory context", "private-spec", "Private title", "Private result"]
+        {
+            assert!(!inbox.contains(hidden), "{inbox}");
+        }
+        for answer in [&answers[1], &answers[2]] {
+            assert_eq!(answer["result"]["_meta"]["errorCode"], "BOARD_REFUSED", "{answer}");
+            assert_eq!(answer["result"]["_meta"]["hostCode"], "not-allowed", "{answer}");
+        }
+        host.stop().await;
+    }
+}
+
+/// `T-1916`: a spec shows its linked tasks' memory as it is read, beside what
 /// is linked to it by hand — each entry once, saying which — on the command line and over MCP.
 #[tokio::test]
 async fn a_spec_shows_its_linked_tasks_decisions_beside_what_is_linked_by_hand() {
@@ -708,13 +856,13 @@ async fn a_spec_shows_its_linked_tasks_decisions_beside_what_is_linked_by_hand()
 
     ok(&host, &slug, person, &["spec", "link-task", "evidence", "T-1"], "").await;
     let derived = ok(&host, &slug, person, &["spec", "get", "evidence"], "").await;
-    assert!(derived.ends_with("Linked memory:\n  M-1  decision/choice  (via T-1)  Pick SQLite\n"), "{derived}");
+    assert!(derived.ends_with("Linked memory:\n  M-1  decision/choice  (via T-1)  Pick SQLite\n  M-2  finding/choice  (via T-1)  Disk is slow\n"), "{derived}");
 
     for handle in ["M-1", "M-2"] {
         ok(&host, &slug, person, &["spec", "link-memory", "evidence", handle], "").await;
     }
     let both = "Linked memory:\n  M-1  decision/choice  (linked, via T-1)  Pick SQLite\n  \
-                M-2  finding/choice  (linked)  Disk is slow\n";
+                M-2  finding/choice  (linked, via T-1)  Disk is slow\n";
     let shown = ok(&host, &slug, person, &["spec", "get", "evidence"], "").await;
     assert!(shown.ends_with(both), "{shown}");
     let answers =

@@ -128,6 +128,13 @@ pub(crate) const MEMORY_EDGE_GUARDS: &str = "
     AND (m.supersedes_id IS NULL OR prev.id IS NOT NULL)
 ";
 
+pub(crate) const MEMORY_CURRENT_GUARDS: &str = "
+    m.source_cancelled = 0
+    AND m.withdrawn_at_ms IS NULL
+    AND (src.id IS NULL OR src.state != 'cancelled')
+    AND next.id IS NULL
+";
+
 pub(crate) fn memory_row(row: &Row<'_>) -> Raw<MemoryRecord> {
     let id: i64 = row.get(0)?;
     let project_id: i64 = row.get(1)?;
@@ -391,6 +398,31 @@ impl Ledger {
             params![project_id, seq],
             memory_row,
         )
+    }
+
+    /// Current memory for task delivery, project scope first and newest first within each group.
+    pub fn memory_current_for_project(&self, project_id: i64, limit: usize) -> Result<Vec<MemoryRecord>, LedgerError> {
+        self.many(
+            &format!(
+                "SELECT {MEMORY_COLUMNS} {MEMORY_FROM}
+                 WHERE m.project_id = ?1 AND {MEMORY_EDGE_GUARDS} AND {MEMORY_CURRENT_GUARDS}
+                 ORDER BY CASE WHEN m.scope = 'project' THEN 0 ELSE 1 END, m.seq DESC LIMIT ?2"
+            ),
+            params![project_id, i64::try_from(limit).unwrap_or(i64::MAX)],
+            memory_row,
+        )
+    }
+
+    /// Total for the omission notice when the task delivery limit is exceeded.
+    pub fn memory_current_count(&self, project_id: i64) -> Result<usize, LedgerError> {
+        let count: i64 = self
+            .conn()
+            .prepare_cached(&format!(
+                "SELECT COUNT(*) {MEMORY_FROM}
+                 WHERE m.project_id = ?1 AND {MEMORY_EDGE_GUARDS} AND {MEMORY_CURRENT_GUARDS}"
+            ))?
+            .query_row([project_id], |row| row.get(0))?;
+        Ok(usize::try_from(count).unwrap_or(0))
     }
 
     /// Lists all memory records belonging strictly to `project_id`, newest first

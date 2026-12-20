@@ -281,6 +281,7 @@ async fn a2_no_abba_deadlock_between_task_new_and_pane_status_reports() {
             needs: None,
             after: None,
             checks: None,
+            specs: None,
             blind: false,
         },
     )
@@ -326,6 +327,7 @@ async fn a2_no_abba_deadlock_between_task_new_and_pane_status_reports() {
                     needs: None,
                     after: None,
                     checks: None,
+                    specs: None,
                     blind: false,
                 },
             )

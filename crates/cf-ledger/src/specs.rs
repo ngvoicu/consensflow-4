@@ -8,7 +8,7 @@ use std::collections::{HashMap, HashSet};
 use cf_proto::{NativeSpecPriority, NativeSpecStatus, SpecMilestoneView};
 use rusqlite::{params, ErrorCode, OptionalExtension as _, Row};
 
-use crate::memory::{memory_row, MEMORY_COLUMNS, MEMORY_EDGE_GUARDS, MEMORY_FROM};
+use crate::memory::{memory_row, MEMORY_COLUMNS, MEMORY_CURRENT_GUARDS, MEMORY_EDGE_GUARDS, MEMORY_FROM};
 use crate::schema::{from_ms, ms, Raw};
 use crate::{Ledger, LedgerError, MemoryRecord};
 
@@ -79,7 +79,7 @@ pub struct SpecMemoryEntry {
     pub record: MemoryRecord,
     /// Whether `spec_memory_links` links it to the spec.
     pub explicit_link: bool,
-    /// The linked task it is a Decision or Verification of.
+    /// The linked task that supplied this record.
     pub via_task_id: Option<i64>,
 }
 
@@ -789,7 +789,7 @@ impl Ledger {
     }
 
     /// The current CF4 Memory a spec shows, each record once, by `seq` ascending, strictly within
-    /// `project_id`: every record linked to it by hand, and every Decision or Verification whose
+    /// `project_id`: every record linked to it by hand, and every record whose
     /// source task is linked to it — derived as it is read, so linking or unlinking a task shows at
     /// once. Superseded and withdrawn records are left out, as are those of a cancelled task, deleted
     /// since or not (`[OE-10]`, `[OE-11]`).
@@ -801,7 +801,7 @@ impl Ledger {
                          EXISTS (
                              SELECT 1 FROM spec_memory_links AS l WHERE l.spec_id = s.id AND l.memory_id = m.id
                          ) AS explicit_link,
-                         CASE WHEN m.kind IN ('decision', 'verification') AND EXISTS (
+                         CASE WHEN EXISTS (
                              SELECT 1 FROM spec_task_links AS l WHERE l.spec_id = s.id AND l.task_id = src.id
                          ) THEN src.id END AS via_task_id
                      {MEMORY_FROM}
@@ -809,10 +809,7 @@ impl Ledger {
                      WHERE s.id = ?1
                        AND s.project_id = ?2
                        AND {MEMORY_EDGE_GUARDS}
-                       AND m.source_cancelled = 0
-                       AND m.withdrawn_at_ms IS NULL
-                       AND (src.id IS NULL OR src.state != 'cancelled')
-                       AND next.id IS NULL
+                       AND {MEMORY_CURRENT_GUARDS}
                  )
                  WHERE explicit_link OR via_task_id IS NOT NULL
                  ORDER BY seq ASC"

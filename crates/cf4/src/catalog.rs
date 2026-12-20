@@ -517,6 +517,7 @@ fn tool_schema(role: MemberRole, name: &str) -> Value {
                     "role": { "type": "string", "enum": task_role_words(), "description": "Who does it: worker changes files; frontend builds UI; architect is the Architect / Advisor: research, option analysis, and advice are read-only by default; when assigned architectural or system design work, may write design documents, schemas, contracts, and module skeletons where useful; explicit task restrictions always win; Worker/Frontend handle implementation; reviewer reviews and reports; tester tests; designer generates images. Defaults to worker." },
                     "needs": { "type": "array", "items": { "type": "string" }, "description": "Optional prerequisite tasks (e.g. [\"T-12\", \"T-19\"]) that must finish before this task starts: IDs returned by the board, which are not consecutive; create prerequisite tasks in an earlier call" },
                     "checks": { "type": "array", "items": { "type": "string" }, "description": "Optional non-blocking review/inspection target task IDs (at most 8, e.g. [\"T-1\", \"T-2\"]); never holds dispatch" },
+                    "specs": { "type": "array", "items": { "type": "string" }, "description": "Link up to 8 spec slugs at creation before dispatch. A paused spec holds the task in line." },
                     "blind": { "type": "boolean", "description": "Optional blind-task isolation (default false). Enforces CF4 host/board/memory isolation only; shared workspace files, external tools, and personal harness memory lie outside CF4's host boundary. Cannot be combined with `after` or standing roles." },
                     "after": text_prop("Optional earlier task (T-1) whose archived conversation this task continues. It is bound to that member, never another. Cannot be combined with `tier` or `blind`. Use optional `role` and `needs` as needed.")
                 },
@@ -1266,7 +1267,7 @@ pub(crate) fn tool_call_for(
                 args.keys().any(|key| {
                     !matches!(
                         key.as_str(),
-                        "title" | "brief" | "tier" | "role" | "needs" | "after" | "checks" | "blind"
+                        "title" | "brief" | "tier" | "role" | "needs" | "after" | "checks" | "specs" | "blind"
                     )
                 })
             }) {
@@ -1275,6 +1276,21 @@ pub(crate) fn tool_call_for(
                     "task_new has an unknown field. Nothing was done.",
                 ));
             }
+            let specs = match arguments.get("specs") {
+                None => None,
+                Some(value) => {
+                    let invalid = || {
+                        CatalogError::new(
+                            CatalogError::INVALID_ARGUMENT,
+                            "task_new's specs must be an array of spec slugs. Nothing was done.",
+                        )
+                    };
+                    let items = value.as_array().ok_or_else(invalid)?;
+                    let slugs = items.iter().map(Value::as_str).collect::<Option<Vec<_>>>().ok_or_else(invalid)?;
+                    crate::specs_cmd::task_specs(slugs.into_iter())
+                        .map_err(|why| CatalogError::new(CatalogError::INVALID_ARGUMENT, why))?
+                }
+            };
             BoardCall::TaskNew {
                 title: need("title")?,
                 brief: need("brief")?,
@@ -1284,6 +1300,7 @@ pub(crate) fn tool_call_for(
                 needs: may_string_list("needs")?,
                 after: may("after")?,
                 checks: may_string_list_no_echo("checks")?,
+                specs,
                 blind: may_bool_no_echo("blind")?,
             }
         }
@@ -1623,6 +1640,10 @@ mod tests {
                     "standard",
                     "--checks",
                     "T-1,T-2",
+                    "--spec",
+                    "release, gate",
+                    "--spec",
+                    "release",
                     "--blind",
                 ],
                 json!({
@@ -1631,6 +1652,7 @@ mod tests {
                     "role": "reviewer",
                     "tier": "standard",
                     "checks": ["T-1", "T-2"],
+                    "specs": ["release", "gate"],
                     "blind": true
                 }),
             ),
@@ -2416,6 +2438,20 @@ mod tests {
         );
     }
 
+    #[test]
+    fn task_new_specs_are_checked_without_echoing_input() {
+        let task =
+            |specs: Value| call_for(MemberRole::Chief, "task_new", &json!({"title":"t","brief":"b","specs":specs}));
+        assert!(
+            matches!(task(json!(["a"," b ", "a"])), Ok(BoardCall::TaskNew { specs: Some(v), .. }) if v == ["a","b"])
+        );
+        for malformed in [json!("CANARY"), json!([{"CANARY":1}]), json!(["a", " "]), json!(["CANARY"])] {
+            let error = task(malformed).unwrap_err();
+            assert_eq!(error.code, CatalogError::INVALID_ARGUMENT);
+            assert!(!error.message.contains("CANARY"), "{error:?}");
+        }
+    }
+
     /// `task_new`'s schema says which of its fields go together (`T-415`), so that an MCP caller
     #[test]
     fn task_new_schema_says_what_cannot_be_combined() {
@@ -2425,6 +2461,8 @@ mod tests {
         let said = |field: &str| props[field]["description"].as_str().unwrap().to_owned();
         // Only the person gives a task to a member by name (`TEAM-4`): no agent is offered `to`.
         assert!(props.get("to").is_none(), "{role:?}: {schema}");
+        assert_eq!(props["specs"]["type"], "array");
+        assert_eq!(props["specs"]["items"]["type"], "string");
         assert!(said("tier").contains("Cannot be combined with `after`."), "{}", said("tier"));
         let after = said("after");
         assert!(after.contains("Cannot be combined with `tier`"), "{after}");

@@ -56,6 +56,21 @@ pub(crate) fn slug_of(raw: &str) -> Result<String, String> {
     cf_proto::check_native_spec_slug(raw)
 }
 
+/// Both task creation channels omit empty lists and keep the first occurrence of each slug.
+pub(crate) fn task_specs<'a>(values: impl Iterator<Item = &'a str>) -> Result<Option<Vec<String>>, String> {
+    let mut specs = Vec::new();
+    for value in values {
+        let slug = slug_of(value)?;
+        if !specs.contains(&slug) {
+            if specs.len() == cf_engine::TASK_SPECS_MAX {
+                return Err(format!("a task may link at most {} specs", cf_engine::TASK_SPECS_MAX));
+            }
+            specs.push(slug);
+        }
+    }
+    Ok((!specs.is_empty()).then_some(specs))
+}
+
 pub(crate) fn title_of(raw: &str) -> Result<String, String> {
     let title = raw.trim();
     if title.is_empty() {

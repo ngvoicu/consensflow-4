@@ -120,6 +120,8 @@ use crate::quota::QuotaStatusView;
 // 29: `v4.0.0-alpha.43` removes Leads, feature checks, removal handovers and TeamNotify.
 // Only the person can reassign tasks. Designer uses the same tiers as every other taking role.
 // Every route has a tier. Harnesses no longer advertise an image-generation flag.
+// Additive under 29: "task-spec-links" allows optional TaskNew::specs to link Native Specs
+// in the task creation transaction before dispatch.
 pub const PROTOCOL_VERSION: u32 = 29;
 pub const MIN_PROTOCOL_VERSION: u32 = 29;
 /// Only send quota requests to a host advertising this capability.
@@ -135,6 +137,8 @@ pub const PROJECT_MEMORY_CAPABILITY: &str = "project-memory";
 /// Only send non-blocking `checks` on `TaskNew` / `TaskEdit` or `blind: true` on `TaskNew`
 /// to a host advertising this capability.
 pub const TASK_CHECKS_CAPABILITY: &str = "task-checks";
+/// Only send non-empty `TaskNew::specs` to a host advertising this capability.
+pub const TASK_SPEC_LINKS_CAPABILITY: &str = "task-spec-links";
 /// Only send `HostCapabilitiesGet` / `HostCapabilitiesSet` / `HostCapabilitiesVerify` to a host
 /// advertising this capability (`BCU-07`, additive on Protocol 24).
 pub const HOST_CAPABILITIES_CAPABILITY: &str = "host-capabilities";

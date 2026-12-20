@@ -13621,6 +13621,7 @@ mod login_handover_tests {
                         after: None,
                         needs: None,
                         checks: None,
+                        specs: None,
                         blind: true,
                     },
                 )

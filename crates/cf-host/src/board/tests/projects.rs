@@ -50,6 +50,7 @@ async fn project_remove_clears_all_rows_and_launches_without_touching_project_di
             needs: None,
             after: None,
             checks: None,
+            specs: None,
             blind: false,
         },
     )
@@ -90,6 +91,7 @@ async fn project_remove_clears_all_rows_and_launches_without_touching_project_di
             needs: None,
             after: Some("T-1".into()),
             checks: None,
+            specs: None,
             blind: false,
         },
     )
@@ -364,6 +366,7 @@ async fn reassigning_a_lined_task_starts_it_once_when_its_needs_are_met() {
                     needs,
                     after: None,
                     checks: None,
+                    specs: None,
                     blind: false,
                 },
             )
@@ -436,6 +439,7 @@ async fn an_accept_retried_with_its_op_id_while_the_first_holds_the_turn_gets_th
         needs: None,
         after: None,
         checks: None,
+        specs: None,
         blind: false,
     };
     rt.handle(None, Some("p"), None, None, task_new).unwrap();
@@ -708,6 +712,7 @@ async fn a_task_edit_retried_with_its_op_id_is_done_once_and_task_show_names_its
         needs,
         after: None,
         checks: None,
+        specs: None,
         blind: false,
     };
     rt.handle(None, Some("p"), None, None, task_new("Need", None, None)).unwrap();
@@ -804,6 +809,7 @@ fn project_task(title: &str, assignee: Option<&str>) -> BoardCall {
         needs: None,
         after: None,
         checks: None,
+        specs: None,
         blind: false,
     }
 }

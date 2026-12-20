@@ -115,6 +115,11 @@ after?: string,
  */
 checks?: Array<string>, 
 /**
+ * Optional Native Spec slugs (`--spec`) to link atomically when creating the task
+ * before routing/dispatch (additive under Protocol 29, gated by `"task-spec-links"`).
+ */
+specs?: Array<string>, 
+/**
  * Persisted blind-review isolation (`tasks.blind = 1`): fresh session only, incompatible
  * with `--after` or standing seats (`B2`).
  */

@@ -493,6 +493,10 @@ mod tests {
         let cli = role_brief("chief", MemberRole::Chief, held, Channel::Cli);
         assert!(cli.contains("[--tier <t>] [--role <r>] [--needs <T-12,T-19>] [--after <T-n>]"), "{cli}");
         let mcp = role_brief("chief", MemberRole::Chief, held, Channel::Mcp);
+        assert!(cli.contains("Pass `--spec <slug>` to link Native Specs before dispatch."));
+        assert!(cli.contains("[--spec <slug[,slug...]>]"));
+        assert!(mcp.contains("Pass `specs` to link Native Specs before dispatch."));
+        assert!(!mcp.contains("--spec"));
         assert!(mcp.contains("- `task_new` — "), "{mcp}");
         for brief in [&cli, &mcp] {
             for gone in [

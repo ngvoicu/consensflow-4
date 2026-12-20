@@ -456,8 +456,8 @@ pub struct SpecLinkedTaskView {
     pub blocked_by_paused_spec: bool,
 }
 
-/// Derived summary of one current CF4 Memory entry a Native Spec shows: linked to it by hand, a
-/// Decision or Verification of a task linked to it, or both — each entry once.
+/// Derived summary of one current CF4 Memory entry a Native Spec shows: linked by hand,
+/// derived from a linked task, or both. Each entry appears once.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
 #[ts(export)]
@@ -485,7 +485,7 @@ pub struct SpecLinkedMemoryView {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     #[ts(as = "Option<bool>", optional)]
     pub explicit_link: bool,
-    /// `T-<n>`: the linked task this entry is a Decision or Verification of.
+    /// `T-<n>`: the linked task that supplied this entry.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub via_task_id: Option<String>,

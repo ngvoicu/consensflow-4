@@ -179,11 +179,10 @@ fn board_reads_preserve_the_revision_and_announce_no_changes() {
         }
         tokio::time::sleep(Duration::from_millis(600)).await;
         // A window that refreshes on BoardChanged must not trigger its own next refresh.
-        // The same connection also receives idle desktop lease snapshots.
+        // The same connection also receives host-wide desktop lease snapshots from parallel processes.
         loop {
             match events.try_recv() {
-                Ok(cf_proto::HostEvent::DesktopLeaseChanged { snapshot })
-                    if !snapshot.enabled && snapshot.state == cf_proto::DesktopLeaseState::Idle => {}
+                Ok(cf_proto::HostEvent::DesktopLeaseChanged { .. }) => {}
                 Err(tokio::sync::broadcast::error::TryRecvError::Empty) => break,
                 other => panic!("unexpected event after board reads: {other:?}"),
             }

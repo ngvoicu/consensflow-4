@@ -442,16 +442,16 @@ export function SpecDetailPane({
           )}
         </section>
 
-        {/* 5. Decisions & Verification Evidence (derived from CF4 Memory) */}
+        {/* 5. Linked CF4 Memory */}
         <section className="ns-section" aria-labelledby="ns-sec-memory">
           <div className="ns-section-head">
             <h4 id="ns-sec-memory" className="ns-section-title">
-              Decisions &amp; verification evidence
+              Project memory
             </h4>
             <span className="ns-section-count">{spec.linkedMemory.length}</span>
           </div>
           {spec.linkedMemory.length === 0 ? (
-            <p className="ns-empty-line">No decisions or verifications from linked tasks, and no CF4 Memory linked yet.</p>
+            <p className="ns-empty-line">No memory from linked tasks, and no CF4 Memory linked yet.</p>
           ) : (
             <ul className="ns-memory-list" aria-label="Linked CF4 Memory entries">
               {spec.linkedMemory.map((entry) => (
@@ -468,7 +468,7 @@ export function SpecDetailPane({
                       <span
                         className="memory-chip"
                         data-provenance="task"
-                        title={`A decision or verification of linked task ${entry.viaTaskId}`}
+                        title={`Memory entry from linked task ${entry.viaTaskId}`}
                       >
                         via {entry.viaTaskId}
                       </span>

@@ -383,8 +383,20 @@ fn needs_of(call: &BoardCall) -> Vec<Need> {
         BoardCall::TaskAccept { outcome: Some(TaskOutcome::Partial | TaskOutcome::Blocked), .. } => {
             needs.push(task_outcomes());
         }
-        BoardCall::TaskNew { checks, blind, .. } if checks.is_some() || *blind => {
-            needs.push(task_checks());
+        BoardCall::TaskNew { checks, specs, blind, .. } => {
+            if checks.is_some() || *blind {
+                needs.push(task_checks());
+            }
+            if specs.is_some() {
+                needs.push(Need {
+                    capability: cf_proto::TASK_SPEC_LINKS_CAPABILITY,
+                    refused: "this host does not support task spec links at creation: nothing was sent. \
+                              Update ConsensFlow and restart its host, then try again",
+                    refused_again: "the host no longer supports task spec links at creation: nothing was sent again, \
+                                    and whether the first try was done is not known (see cf4 board). Update \
+                                    ConsensFlow and restart its host before trying again",
+                });
+            }
         }
         BoardCall::TaskEdit { checks: Some(_), .. } => {
             needs.push(task_checks());
@@ -466,6 +478,7 @@ fn check_host_identity_retry(
         | BoardCall::MemoryWithdraw { .. }
         | BoardCall::TaskFinish { memory: Some(_), .. }
         | BoardCall::TaskNew { checks: Some(_), .. }
+        | BoardCall::TaskNew { specs: Some(_), .. }
         | BoardCall::TaskNew { blind: true, .. }
         | BoardCall::TaskEdit { checks: Some(_), .. } => Kind::W2bWrite,
         BoardCall::NativeSpecList { .. } | BoardCall::NativeSpecGet { .. } | BoardCall::NativeSpecExport { .. } => {
@@ -2652,6 +2665,7 @@ mod tests {
             needs: None,
             after: None,
             checks: Some(vec!["T-1".to_owned()]),
+            specs: None,
             blind: false,
         };
         let task_new_blind = BoardCall::TaskNew {
@@ -2663,6 +2677,7 @@ mod tests {
             needs: None,
             after: None,
             checks: None,
+            specs: None,
             blind: true,
         };
         let task_edit_checks = BoardCall::TaskEdit {
@@ -2718,6 +2733,9 @@ mod tests {
             ]
         ));
 
+        let mut linked_blind = task_new_blind.clone();
+        let BoardCall::TaskNew { specs, .. } = &mut linked_blind else { unreachable!() };
+        *specs = Some(vec!["release".into()]);
         // 3. Reconnect downgrade dropping either `project-memory` OR `task-outcomes` blocks replay
         //    of combined `TaskFinish`, and dropping `project-memory` blocks `MemorySearch`/`MemorySave`/`MemoryWithdraw`,
         //    and dropping `task-checks` blocks `TaskNew(blind)`/`TaskEdit(checks)`.
@@ -2727,11 +2745,13 @@ mod tests {
             (mem_save.clone(), &[][..], "no longer supports project memory"),
             (mem_withdraw.clone(), &[][..], "no longer supports project memory"),
             (mem_search.clone(), &[][..], "no longer supports project memory"),
+            (linked_blind.clone(), &["task-checks"][..], "no longer supports task spec links"),
+            (linked_blind, &["task-spec-links"][..], "no longer supports task checks or blind tasks"),
             (task_new_blind.clone(), &["project-memory"][..], "no longer supports task checks or blind tasks"),
             (task_edit_checks.clone(), &["project-memory"][..], "no longer supports task checks or blind tasks"),
         ] {
             let (line, made, mut heard) = line_between(
-                (Does::Drops, "h1", "b1", &["task-outcomes", "project-memory", "task-checks"]),
+                (Does::Drops, "h1", "b1", &["task-outcomes", "project-memory", "task-checks", "task-spec-links"]),
                 (Does::Answers, "h1", "b2", after_caps),
             )
             .await;
@@ -2812,6 +2832,7 @@ mod tests {
                 needs: None,
                 after: None,
                 checks: Some(vec!["T-1".to_owned()]),
+                specs: None,
                 blind: false,
             },
             BoardCall::TaskNew {
@@ -2823,6 +2844,7 @@ mod tests {
                 needs: None,
                 after: None,
                 checks: None,
+                specs: None,
                 blind: true,
             },
             BoardCall::TaskEdit {
@@ -3029,6 +3051,7 @@ mod tests {
             needs: None,
             after: None,
             checks: None,
+            specs: None,
             blind: false,
         };
         let assign = |member: Option<&str>| BoardCall::TaskAssign {

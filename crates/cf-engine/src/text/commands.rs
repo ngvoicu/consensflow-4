@@ -72,8 +72,8 @@ pub fn commands_for_capabilities(role: MemberRole, browser_enabled: bool, comput
     if role.coordinates() {
         out.push(Command {
             op: "task_new",
-            cli: "cf4 task new \"<title>\" --brief \"<text>\" [--tier <t>] [--role <r>] [--needs <T-12,T-19>] [--after <T-n>] [--checks <T-1,T-2>] [--blind]",
-            what: "Create a task. Supply a route or after to start work. Otherwise the task stays in Backlog until the user assigns it. Optional checks link non-blocking review target IDs. Blind mode enforces CF4 host/board/memory isolation only (shared workspace files, external tools, and personal harness memory lie outside CF4's host boundary).",
+            cli: "cf4 task new \"<title>\" --brief \"<text>\" [--tier <t>] [--role <r>] [--needs <T-12,T-19>] [--after <T-n>] [--checks <T-1,T-2>] [--spec <slug[,slug...]>] [--blind]",
+            what: "Create a task. Supply a route or after to start work. Otherwise the task stays in Backlog until the user assigns it. Optional specs link Native Specs before dispatch. Optional checks link non-blocking review target IDs. Blind mode enforces CF4 host/board/memory isolation only (shared workspace files, external tools, and personal harness memory lie outside CF4's host boundary).",
         });
         out.push(Command {
             op: "task_edit",

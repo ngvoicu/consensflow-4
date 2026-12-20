@@ -77,7 +77,7 @@ fn is_incarnation_scoped_receipt(call: &BoardCall) -> bool {
             | BoardCall::NativeSpecUnlinkTask { .. }
             | BoardCall::NativeSpecLinkMemory { .. }
             | BoardCall::NativeSpecUnlinkMemory { .. }
-    )
+    ) || matches!(call, BoardCall::TaskNew { specs: Some(specs), .. } if !specs.is_empty())
 }
 
 /// Resolves and authorizes `BoardCall::History`'s optional `participant` filter BEFORE reading,
@@ -2772,7 +2772,7 @@ impl BoardRuntime {
                     cf_engine::Said::Brief(t) => task(t),
                 }
             }
-            BoardCall::TaskNew { title, brief, assignee, tier, role, needs, after, checks, blind } => {
+            BoardCall::TaskNew { title, brief, assignee, tier, role, needs, after, checks, specs, blind } => {
                 if let Some(role) = role {
                     cf_engine::require_selectable_role(role)?;
                 }
@@ -2783,7 +2783,8 @@ impl BoardRuntime {
                     .iter()
                     .map(|t| Self::task_id_no_echo(t, "check target task id"))
                     .collect::<Result<_, _>>()?;
-                let opts = cf_engine::TaskNewOptions { needs: &need_ids, checks: &check_ids, blind };
+                let specs: Vec<_> = specs.iter().flatten().map(String::as_str).collect();
+                let opts = cf_engine::TaskNewOptions { needs: &need_ids, checks: &check_ids, specs: &specs, blind };
                 if let Some(prev_label) = after {
                     if assignee.is_some() || tier.is_some() {
                         // Said in no channel's own words: an MCP caller has no `--` flags (`T-415`).

@@ -8,10 +8,10 @@ use super::{render_commands_for_capabilities, Channel};
 pub(super) fn route(channel: Channel) -> &'static str {
     match channel {
         Channel::Cli => {
-            "use `--role` and `--tier` to route work, `--needs` for dependencies and `--after` to continue a session"
+            "use `--role` and `--tier` to route work, `--needs` for dependencies and `--after` to continue a session. Pass `--spec <slug>`"
         }
         Channel::Mcp => {
-            "use `role` and `tier` to route work, `needs` for dependencies and `after` to continue a session"
+            "use `role` and `tier` to route work, `needs` for dependencies and `after` to continue a session. Pass `specs`"
         }
     }
 }

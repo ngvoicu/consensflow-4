@@ -327,6 +327,7 @@ async fn oe07_hello_capabilities_cli_memory_and_non_blocking_checks_end_to_end()
     assert!(help_flat.contains("memory withdraw"), "{help_out}");
     assert!(help_flat.contains("--supersedes"), "{help_out}");
     assert!(help_flat.contains("--checks"), "{help_out}");
+    assert!(help_flat.contains("--spec <slug[,slug...]>"), "{help_out}");
     assert!(help_flat.contains("--blind"), "{help_out}");
     assert!(
         help_flat.contains(
@@ -469,6 +470,28 @@ async fn oe07_hello_capabilities_cli_memory_and_non_blocking_checks_end_to_end()
     // T-2 is dispatched immediately (not blocked in line) and `w2` receives its live grant!
     let w2_grant = host.live_grant(&slug, "w2", Some(2)).await;
     let w2_env = [("CF4_MEMBER", w2_grant.as_str()), ("CF4_PROJECT", slug.as_str())];
+
+    let (c, inbox, err) = host.run_cf4(&["inbox"], &w2_env, "").await;
+    assert_eq!(c, 0, "{err}");
+    assert!(inbox.contains("Parallel check"), "{inbox}");
+    let context = inbox.split_once("Project memory context").unwrap().1.split_once("---").unwrap().0;
+    assert!(context.len() <= 1536 && context.contains("Superseding retry backoff choice"), "{inbox}");
+    assert!(!context.contains("Café ședință") && !inbox.contains("Linked spec context"), "{inbox}");
+
+    let (c, _, err) = host.run_cf4(&["spec", "create", "policy", "--title", "Project policy"], &chief_env, "").await;
+    assert_eq!(c, 0, "{err}");
+    for (args, expected) in [
+        (&["role"][..], "Native Specs and CF4 Memory"),
+        (&["spec", "list"], "Project policy"),
+        (&["spec", "get", "policy"], "Project policy"),
+        (&["memory", "search", "Superseding"], "Superseding retry backoff choice"),
+    ] {
+        let (c, out, err) = host.run_cf4(args, &counsel_env, "").await;
+        assert_eq!(c, 0, "{args:?} {err}");
+        assert!(out.contains(expected), "{out}");
+    }
+    let (c, _, err) = host.run_cf4(&["spec", "pause", "policy"], &counsel_env, "").await;
+    assert_ne!(c, 0, "Counsel must not change specs: {err}");
 
     // Person & Chief see `Checks: T-1` on `task show T-2`; Worker & Counsel do NOT!
     let (c, chief_show, err) = host.run_cf4(&["task", "show", "T-2"], &chief_env, "").await;
@@ -614,6 +637,7 @@ async fn oe07_mcp_counsel_and_blind_isolation_across_cli_mcp_remote_proxy_and_ra
             needs: None,
             after: None,
             checks: None,
+            specs: None,
             blind: false,
         },
     )
@@ -634,6 +658,7 @@ async fn oe07_mcp_counsel_and_blind_isolation_across_cli_mcp_remote_proxy_and_ra
             needs: None,
             after: None,
             checks: Some(vec!["T-1".to_owned()]),
+            specs: None,
             blind: true,
         },
     )
@@ -1070,6 +1095,7 @@ async fn global_host_events_never_leak_to_blind_cli_or_member_sessions_including
             after: None,
             needs: None,
             checks: None,
+            specs: None,
             blind: true,
         },
     )
@@ -1181,6 +1207,7 @@ async fn global_host_events_never_leak_to_blind_cli_or_member_sessions_including
                 after: None,
                 needs: None,
                 checks: None,
+                specs: None,
                 blind: false,
             },
         )
@@ -1277,6 +1304,7 @@ async fn remote_desktop_multiplexed_proxy_preserves_person_events_after_blind_me
             after: None,
             needs: None,
             checks: None,
+            specs: None,
             blind: true,
         },
     )
@@ -2506,10 +2534,10 @@ async fn oe11_memory_maintenance_lifecycle_permission_matrix_cli_and_mcp_e2e() {
     host.stop().await;
 }
 
-/// Capability gate (`[OE-11]`): a host that does NOT advertise `"project-memory"` causes
-/// `cf4 memory withdraw M-1` to refuse locally BEFORE sending any `Board` request over the wire.
+/// Older hosts accept plain task creation. Memory withdrawal and task spec links require
+/// their own capabilities before any Board request goes over the wire.
 #[tokio::test]
-async fn oe11_capability_gate_refuses_memory_withdraw_locally_without_project_memory() {
+async fn oe11_capability_gate_refuses_memory_withdraw_and_task_spec_links_locally() {
     use std::io::Cursor;
     use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader as TokioBufReader};
     use tokio::net::UnixListener;
@@ -2522,10 +2550,10 @@ async fn oe11_capability_gate_refuses_memory_withdraw_locally_without_project_me
     let sock = home.join("no-memory-host.sock");
 
     let listener = UnixListener::bind(&sock).unwrap();
-    let board_calls = Arc::new(AtomicUsize::new(0));
-    let seen = Arc::clone(&board_calls);
     let server = tokio::spawn(async move {
-        if let Ok((stream, _)) = listener.accept().await {
+        let mut calls = Vec::new();
+        for _ in 0..3 {
+            let (stream, _) = listener.accept().await.unwrap();
             let (rd, mut wr) = stream.into_split();
             let mut lines = TokioBufReader::new(rd).lines();
             while let Ok(Some(line)) = lines.next_line().await {
@@ -2542,11 +2570,11 @@ async fn oe11_capability_gate_refuses_memory_withdraw_locally_without_project_me
                         "boot_id": "legacy-boot",
                         "host_version": "4.0.0",
                         "host_pid": 1,
-                        "capabilities": ["task-outcomes", "task-checks"],
+                        "capabilities": ["task-outcomes", "task-checks", "native-specs"],
                     }))
                     .unwrap(),
-                    HostRequest::Board { .. } => {
-                        seen.fetch_add(1, Ordering::SeqCst);
+                    HostRequest::Board { call, .. } => {
+                        calls.push(call);
                         HostResponse::Board { reply: Box::new(BoardReply::Heard) }
                     }
                     other => HostResponse::Error { code: "unknown".to_owned(), message: format!("{other:?}") },
@@ -2557,6 +2585,7 @@ async fn oe11_capability_gate_refuses_memory_withdraw_locally_without_project_me
                 }
             }
         }
+        calls
     });
 
     let env = cf_base::env::Env::from_pairs([
@@ -2566,28 +2595,28 @@ async fn oe11_capability_gate_refuses_memory_withdraw_locally_without_project_me
         ("CF4_PROJECT", "demo"),
         ("PATH", "/usr/bin:/bin"),
     ]);
-    let args = vec!["memory".to_owned(), "withdraw".to_owned(), "M-1".to_owned()];
-    let (code, stdout, stderr) = tokio::task::spawn_blocking(move || {
-        let mut input = Cursor::new(Vec::new());
-        let mut out = Vec::new();
-        let mut err = Vec::new();
-        let code = cf4::run(&args, &env, &proj, &mut input, &mut out, &mut err);
-        (code, String::from_utf8(out).unwrap(), String::from_utf8(err).unwrap())
+    tokio::task::spawn_blocking(move || {
+        let run = |args: &[&str]| {
+            let args = args.iter().map(|arg| (*arg).to_owned()).collect::<Vec<_>>();
+            let mut err = Vec::new();
+            let code = cf4::run(&args, &env, &proj, &mut Cursor::new(Vec::new()), &mut Vec::new(), &mut err);
+            (code, String::from_utf8(err).unwrap())
+        };
+        for (args, reason) in [
+            (&["memory", "withdraw", "M-1"][..], "project memory"),
+            (&["task", "new", "Linked", "--spec", "evidence"], "task spec links"),
+        ] {
+            let (code, err) = run(args);
+            assert_eq!(code, 1, "{err}");
+            assert!(err.contains(reason) && err.contains("nothing was sent"), "{err}");
+        }
+        let (code, err) = run(&["task", "new", "Plain"]);
+        assert_eq!(code, 0, "{err}");
     })
     .await
     .unwrap();
-
-    server.abort();
-    assert_eq!(code, 1, "stdout={stdout} stderr={stderr}");
-    assert!(
-        stderr.contains("project memory") && stderr.contains("nothing was sent"),
-        "expected local capability-gate refusal, got stderr={stderr:?}"
-    );
-    assert_eq!(
-        board_calls.load(Ordering::SeqCst),
-        0,
-        "cf4 memory withdraw must NEVER send a Board request when host lacks project-memory capability"
-    );
+    let calls = within("legacy host requests", server).await.unwrap();
+    assert!(matches!(&calls[..], [BoardCall::TaskNew { title, specs: None, .. }] if title == "Plain"), "{calls:?}");
 
     // `cf4 memory withdraw` CLI parse errors MUST NEVER echo canary words on stderr (`T-1636` #1).
     const CANARY: &str = "VALUE_CANARY";

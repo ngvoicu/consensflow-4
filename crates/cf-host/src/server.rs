@@ -9,7 +9,7 @@ use cf_panes::{PaneConfig, PaneEvent, PaneHandle};
 use cf_proto::host::{
     BROWSER_USE_CAPABILITY, COMPUTER_USE_CAPABILITY, COMPUTER_USE_EXTENDED_CAPABILITY, HOST_CAPABILITIES_CAPABILITY,
     MEMBER_MCP_CAPABILITY, NATIVE_SPECS_CAPABILITY, PROJECT_ARCHIVE_CAPABILITY, PROJECT_MEMORY_CAPABILITY,
-    TASK_CHECKS_CAPABILITY,
+    TASK_CHECKS_CAPABILITY, TASK_SPEC_LINKS_CAPABILITY,
 };
 use cf_proto::{
     negotiate_protocol, BoardCall, HostErrorCode, HostEvent, HostRequest, HostResponse, SessionMode, MAX_FRAME_BYTES,
@@ -126,6 +126,7 @@ impl HostIdentity {
             MEMBER_MCP_CAPABILITY.to_owned(),
             PROJECT_MEMORY_CAPABILITY.to_owned(),
             TASK_CHECKS_CAPABILITY.to_owned(),
+            TASK_SPEC_LINKS_CAPABILITY.to_owned(),
             HOST_CAPABILITIES_CAPABILITY.to_owned(),
             cf_proto::QUOTA_THRESHOLDS_CAPABILITY.to_owned(),
             BROWSER_USE_CAPABILITY.to_owned(),

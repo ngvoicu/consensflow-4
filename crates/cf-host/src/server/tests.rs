@@ -725,6 +725,7 @@ async fn global_events_restricted_to_verified_person_sessions() {
                         after: None,
                         needs: None,
                         checks: None,
+                        specs: None,
                         blind: false,
                     },
                 )

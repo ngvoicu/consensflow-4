@@ -144,7 +144,7 @@ function requiresStrictHostId(call: BoardCall): boolean {
     case "nativeSpecUnlinkMemory":
       return true;
     case "taskNew":
-      return call.checks !== undefined || call.blind === true;
+      return call.checks !== undefined || call.blind === true || !!call.specs?.length;
     case "taskEdit":
       return call.checks !== undefined;
     case "taskFinish":
@@ -224,6 +224,13 @@ const taskChecksNeed = (done: "created" | "updated"): Need => ({
   refused: "This host does not support check references or blind tasks. Nothing was sent.",
   refusedAgain: `The reconnected host does not support check references or blind tasks. It was not sent again; we could not confirm whether the task was ${done}.`,
 });
+
+const TASK_SPEC_LINKS: Need = {
+  capability: "task-spec-links",
+  refused: "This host does not support linking specs at task creation. Nothing was sent.",
+  refusedAgain:
+    "The reconnected host does not support linking specs at task creation. It was not sent again. We could not confirm whether the task was created.",
+};
 
 const NATIVE_SPECS_READ: Need = {
   capability: "native-specs",
@@ -306,8 +313,16 @@ function needsOf(call: BoardCall): Need[] {
       return [PROJECT_MEMORY_SAVE];
     case "memoryWithdraw":
       return [PROJECT_MEMORY_WITHDRAW];
-    case "taskNew":
-      return call.checks !== undefined || call.blind === true ? [taskChecksNeed("created")] : [];
+    case "taskNew": {
+      const needs: Need[] = [];
+      if (call.checks !== undefined || call.blind === true) {
+        needs.push(taskChecksNeed("created"));
+      }
+      if (call.specs?.length) {
+        needs.push(TASK_SPEC_LINKS);
+      }
+      return needs;
+    }
     case "taskEdit":
       return call.checks !== undefined ? [taskChecksNeed("updated")] : [];
     case "taskAccept":
@@ -392,6 +407,14 @@ function nextOpId(): string {
 }
 
 /** A link through the desktop shell. It connects by itself, and again with bounded exponential backoff + jitter when gone. */
+function normalizeBoardCall(call: BoardCall): BoardCall {
+  if (call.call === "taskNew" && call.specs && call.specs.length === 0) {
+    const { specs: _omitted, ...rest } = call;
+    return rest;
+  }
+  return call;
+}
+
 export class ShellLink implements Link {
   private readonly shell: ShellCalls;
   private readonly retryMs: number | null;
@@ -432,11 +455,13 @@ export class ShellLink implements Link {
   }
 
   request(request: HostRequest, expectedConnectionGen?: number): Promise<HostResponse> {
-    const isNonReplayableBoard = request.op === "board" && NON_REPLAYABLE_BOARD_CALLS.has(request.call.call);
+    const normalized: HostRequest =
+      request.op === "board" ? { ...request, call: normalizeBoardCall(request.call) } : request;
+    const isNonReplayableBoard = normalized.op === "board" && NON_REPLAYABLE_BOARD_CALLS.has(normalized.call.call);
     const outgoing: HostRequest =
-      request.op === "board" && !request.op_id && DURABLE_BOARD_MUTATIONS.has(request.call.call)
-        ? { ...request, op_id: nextOpId() }
-        : request;
+      normalized.op === "board" && !normalized.op_id && DURABLE_BOARD_MUTATIONS.has(normalized.call.call)
+        ? { ...normalized, op_id: nextOpId() }
+        : normalized;
     const missingHost = this.missingHostNeed(outgoing);
     if (missingHost) {
       return Promise.reject(new Error(missingHost.refused));

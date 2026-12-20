@@ -144,6 +144,7 @@ async fn op_id_replays_after_reconnect_and_refuses_digest_mismatch() {
             needs: None,
             after: None,
             checks: None,
+            specs: None,
             blind: false,
         },
     )
@@ -174,6 +175,7 @@ async fn op_id_replays_after_reconnect_and_refuses_digest_mismatch() {
             needs: None,
             after: None,
             checks: None,
+            specs: None,
             blind: false,
         },
     )
@@ -201,6 +203,7 @@ async fn op_id_replays_after_reconnect_and_refuses_digest_mismatch() {
             needs: None,
             after: None,
             checks: None,
+            specs: None,
             blind: false,
         },
     )
@@ -276,6 +279,7 @@ async fn task_scoped_grant_blocks_sibling_mutation_and_rejects_after_revocation(
             needs: None,
             after: None,
             checks: None,
+            specs: None,
             blind: false,
         },
     )
@@ -295,6 +299,7 @@ async fn task_scoped_grant_blocks_sibling_mutation_and_rejects_after_revocation(
             needs: None,
             after: None,
             checks: None,
+            specs: None,
             blind: false,
         },
     )
@@ -366,6 +371,7 @@ async fn cf4_doctor_is_content_free_and_works_with_host_up_or_down() {
             needs: None,
             after: None,
             checks: None,
+            specs: None,
             blind: false,
         },
     )

@@ -1,8 +1,8 @@
 use cf_ledger::{HandoffOutcome, Member, MemberBlock, Message, NewMessage, Party, Project, Route, StopRun, Task};
 use cf_proto::board::task_label;
 use cf_proto::{
-    Availability, MemberRole, MemoryContribution, MemoryOrigin, MessageKind, TaskOutcome, TaskState, Tier, Withheld,
-    TASK_CHECKS_MAX,
+    check_native_spec_slug, Availability, MemberRole, MemoryContribution, MemoryOrigin, MessageKind, TaskOutcome,
+    TaskState, Tier, Withheld, TASK_CHECKS_MAX,
 };
 
 use super::{refused, require_selectable_role, state_word, Board, BoardError, Caller};
@@ -65,12 +65,15 @@ pub enum ExhaustedStage<'a> {
     ProvenRetry { stage_id: i64, run: &'a StopRun },
 }
 
-/// Optional dependencies, non-blocking check references, and blind-review
-/// isolation when creating a task (`[OE-06]`, `B2`).
+/// Maximum distinct Native Specs linked at task creation.
+pub const TASK_SPECS_MAX: usize = 8;
+
+/// Optional dependencies, non-blocking check references, spec links and blind-review isolation.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct TaskNewOptions<'a> {
     pub needs: &'a [i64],
     pub checks: &'a [i64],
+    pub specs: &'a [&'a str],
     pub blind: bool,
 }
 
@@ -114,7 +117,7 @@ impl Board {
         self.task_new_with_options(caller, project, title, brief, TaskNewOptions { needs, ..Default::default() })
     }
 
-    /// Creates a backlog task with optional `needs`, non-blocking `checks`, and
+    /// Creates a backlog task with optional `needs`, non-blocking `checks`, Native Spec links and
     /// persisted `blind` isolation (`[OE-06]`, `B2`).
     pub fn task_new_with_options(
         &self,
@@ -125,7 +128,7 @@ impl Board {
         opts: TaskNewOptions<'_>,
     ) -> Result<Task, BoardError> {
         self.require_coordinator(caller, project, "write a task")?;
-        let TaskNewOptions { needs, checks, blind } = opts;
+        let TaskNewOptions { needs, checks, specs, blind } = opts;
         self.ledger.atomic(|| {
             if title.trim().is_empty() {
                 return refused("a task needs a title");
@@ -140,6 +143,26 @@ impl Board {
             }
             if !unique_checks.is_empty() {
                 self.ledger.task_checks_set(project.id, task.id, &unique_checks)?;
+            }
+            if !specs.is_empty() {
+                self.begin_spec_write(caller, project)?;
+                let unavailable = || BoardError::Refused("spec is not available on this board".to_owned());
+                let mut unique = Vec::new();
+                for raw in specs {
+                    let slug = check_native_spec_slug(raw).map_err(|_| unavailable())?;
+                    if unique.contains(&slug) {
+                        continue;
+                    }
+                    if unique.len() == TASK_SPECS_MAX {
+                        return refused(format!("a task may link at most {TASK_SPECS_MAX} specs"));
+                    }
+                    let spec = self.ledger.spec_get_by_slug(project.id, &slug)?.ok_or_else(unavailable)?;
+                    if spec.status == cf_proto::NativeSpecStatus::Archived {
+                        return Err(unavailable());
+                    }
+                    self.ledger.spec_link_task(project.id, spec.id, task.id)?;
+                    unique.push(slug);
+                }
             }
             self.reread(task.id)
         })
@@ -729,7 +752,7 @@ impl Board {
             let task = self.task_new_with_options(caller, project, title, brief, opts)?;
             self.ledger.task_set_route(task.id, Some(route))?;
             let blocked = !self.ledger.task_dependencies_unfinished(task.id)?.is_empty();
-            if blocked {
+            if blocked || self.held_by_paused_spec(&task)? {
                 if opts.blind {
                     let holders = self.holders(project.id, route.role, Some(route.tier))?;
                     if !holders.is_empty() && holders.iter().all(|h| self.member_blocks_blind(h)) {

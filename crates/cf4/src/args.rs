@@ -116,7 +116,8 @@ For the Chief and for you
                                       tasks; --waiting shows tasks waiting on work or review)
   cf4 task new \"<title>\" [--brief \"<text>\"|- | --file <path>]
                [--role <role>] [--tier <tier>] [--to <name>]
-               [--needs <T-12,T-19>] [--checks <T-1,T-2>] [--blind] [--after <T-n>]
+               [--needs <T-12,T-19>] [--checks <T-1,T-2>] [--spec <slug[,slug...]>]
+               [--blind] [--after <T-n>]
                                       route by role (worker, frontend, architect for the Architect /
                                       Advisor, reviewer, tester, designer) and tier (critical,
                                       complex, standard, light). A tier alone means worker.
@@ -127,6 +128,8 @@ For the Chief and for you
                                       A task goes to the first available one in a stable order.
                                       If all are stopped, blocked or busy, tasks wait in line,
                                       oldest first.
+                                      Repeat --spec or separate slugs with commas to link up to
+                                      8 specs before dispatch. A paused spec holds the task in line.
                                       --needs holds the task until prerequisites finish (IDs
                                       returned by the board, which are not consecutive; create
                                       prerequisite tasks in an earlier call); --checks links up to
@@ -731,7 +734,8 @@ fn shape_of(verb: &[&str]) -> Shape {
         }
         ["task", "assign"] => Shape { values: &["--role", "--tier"], ..Shape::default() },
         ["task", "new"] => Shape {
-            values: &["--brief", "--file", "--to", "--tier", "--role", "--needs", "--checks", "--after"],
+            values: &["--brief", "--file", "--to", "--tier", "--role", "--needs", "--checks", "--spec", "--after"],
+            repeatable: &["--spec"],
             switches: &["--blind"],
             text_from: Some(2),
             ..Shape::default()
@@ -1936,6 +1940,7 @@ pub fn parse(args: &[String], cwd: &Path) -> Result<Invocation, String> {
             let role = line.option("--role").map(|word| role_of(Some(word))).transpose()?;
             let needs = parse_task_id_list(line.option("--needs"), "--needs")?;
             let checks = parse_task_id_list(line.option("--checks"), "--checks")?;
+            let specs = specs_cmd::task_specs(line.every("--spec").iter().flat_map(|value| value.split(',')))?;
             let blind = line.switch("--blind");
             let after = line.option("--after");
             Command::Call(BoardCall::TaskNew {
@@ -1947,6 +1952,7 @@ pub fn parse(args: &[String], cwd: &Path) -> Result<Invocation, String> {
                 needs,
                 after,
                 checks,
+                specs,
                 blind,
             })
         }
@@ -2687,6 +2693,7 @@ mod tests {
                 needs: None,
                 after: None,
                 checks: None,
+                specs: None,
                 blind: false,
             })
         );
@@ -2701,6 +2708,7 @@ mod tests {
                 needs: None,
                 after: None,
                 checks: None,
+                specs: None,
                 blind: false,
             }
         );
@@ -2715,6 +2723,7 @@ mod tests {
                 needs: None,
                 after: None,
                 checks: None,
+                specs: None,
                 blind: false,
             }
         );
@@ -2729,6 +2738,7 @@ mod tests {
                 needs: None,
                 after: None,
                 checks: None,
+                specs: None,
                 blind: false,
             }
         );
@@ -3237,6 +3247,7 @@ mod tests {
                 needs: None,
                 after: None,
                 checks: None,
+                specs: None,
                 blind: false,
             }
         );
@@ -3296,6 +3307,7 @@ mod tests {
                 needs: None,
                 after: None,
                 checks: None,
+                specs: None,
                 blind: false,
             }
         );

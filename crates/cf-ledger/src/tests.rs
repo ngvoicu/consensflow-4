@@ -3591,6 +3591,8 @@ fn memory_read_side_guards_suppress_cross_project_edges_while_keeping_detached_n
     // preserving the genuinely detached row (seq=1, source_task_id=NULL).
     let list_a = store.memory_list_project(a.id).unwrap();
     assert_eq!(list_a.len(), 1, "tampered cross-project edges must be suppressed: {list_a:?}");
+    assert_eq!(store.memory_current_for_project(a.id, 10).unwrap(), list_a);
+    assert_eq!(store.memory_current_count(a.id).unwrap(), 1);
     assert_eq!(list_a[0].seq, detached.seq);
     assert_eq!(list_a[0].source_task_id, None);
     assert_eq!(store.memory_get_by_seq(a.id, 1).unwrap().map(|r| r.seq), Some(1));
@@ -4411,13 +4413,15 @@ fn memory_cancel_delete_withdraw_conflicts_and_spec_current_memory_links() {
         .map(|entry| (entry.record.seq, entry.explicit_link, entry.via_task_id))
         .collect();
     assert_eq!(current, [(m_done.seq, true, None), (m_sup_new.seq, true, None)]);
+    let active = store.memory_current_for_project(p.id, 10).unwrap();
+    assert_eq!(active.iter().map(|m| m.seq).collect::<Vec<_>>(), [m_sup_new.seq, m_done.seq]);
 }
 
-/// A spec shows the current Decisions and Verifications of its directly linked tasks, derived as
+/// A spec shows the current records of its directly linked tasks, derived as
 /// it is read, beside what is linked to it by hand: each record once, with where it came from;
 /// never copied into `spec_memory_links`, never across projects (`T-1916`).
 #[test]
-fn spec_memory_derives_linked_tasks_decisions_and_verifications_at_read_time() {
+fn spec_memory_derives_all_linked_task_kinds_at_read_time() {
     use cf_proto::{
         MemoryAttempt, MemoryBasis, MemoryKind, MemoryLimitation, MemoryOrigin, MemoryScope, MemoryTopic,
         MemoryVerdict, NativeSpecPriority, NativeSpecStatus,
@@ -4493,18 +4497,46 @@ fn spec_memory_derives_linked_tasks_decisions_and_verifications_at_read_time() {
         assert!(store.spec_link_task(p.id, spec.id, task.id).unwrap());
     }
 
-    // Only the linked tasks' current Decisions and Verifications show: a finding or attempt does
-    // not, a superseded or withdrawn record does not, nor a replacement from no linked task.
+    // All four kinds show, excluding superseded or withdrawn records and unlinked replacements.
     let derived = |rec: &MemoryRecord| (rec.seq, false, rec.source_task_id);
     assert_eq!(
         shown(p.id, spec.id),
-        [&decision, &verification, &replacement, &from_dropped, &done_derived, &done_both].map(derived)
+        [&decision, &verification, &finding, &attempt, &replacement, &from_dropped, &done_derived, &done_both]
+            .map(derived)
     );
 
     // A cancelled task's records go while it is still linked, and stay gone once it is deleted.
     store.task_set_state(dropped.id, TaskState::Cancelled, 31).unwrap();
     assert_eq!(store.spec_task_ids(p.id, spec.id).unwrap(), [linked.id, dropped.id, done.id]);
-    assert_eq!(shown(p.id, spec.id), [&decision, &verification, &replacement, &done_derived, &done_both].map(derived));
+    assert_eq!(
+        shown(p.id, spec.id),
+        [&decision, &verification, &finding, &attempt, &replacement, &done_derived, &done_both].map(derived)
+    );
+    // Current project context includes unlinked rows. Project records outrank newer task
+    // records. Neither history, cancelled sources nor another project's rows count.
+    let rule = add(p.id, None, MemoryKind::Finding, None);
+    let recent = add(p.id, Some(late.id), MemoryKind::Attempt, None);
+    add(q.id, None, MemoryKind::Decision, None);
+    let current =
+        |limit| store.memory_current_for_project(p.id, limit).unwrap().into_iter().map(|r| r.id).collect::<Vec<_>>();
+    let expected = [
+        &rule,
+        &project_rule,
+        &recent,
+        &done_both,
+        &done_derived,
+        &from_late,
+        &replacement,
+        &attempt,
+        &finding,
+        &verification,
+        &decision,
+    ]
+    .map(|r| r.id);
+    assert_eq!(current(20), expected);
+    assert_eq!(store.memory_current_count(p.id).unwrap(), expected.len());
+    assert_eq!(current(3), expected[..3]);
+    assert!(current(0).is_empty());
     store.task_delete(dropped.id, 32).unwrap();
     // A finished task's deleted: its link goes with it, so only a record linked by hand stays.
     store.task_set_state(done.id, TaskState::Finished, 33).unwrap();
@@ -4512,7 +4544,14 @@ fn spec_memory_derives_linked_tasks_decisions_and_verifications_at_read_time() {
     store.task_delete(done.id, 34).unwrap();
     assert_eq!(
         shown(p.id, spec.id),
-        [derived(&decision), derived(&verification), derived(&replacement), (done_both.seq, true, None)]
+        [
+            derived(&decision),
+            derived(&verification),
+            derived(&finding),
+            derived(&attempt),
+            derived(&replacement),
+            (done_both.seq, true, None)
+        ]
     );
 
     // Linked by hand: any kind, each record once with both marks when it is also derived.
@@ -4525,8 +4564,8 @@ fn spec_memory_derives_linked_tasks_decisions_and_verifications_at_read_time() {
         [
             (decision.seq, true, via),
             (verification.seq, false, via),
-            (finding.seq, true, None),
-            (attempt.seq, true, None),
+            (finding.seq, true, via),
+            (attempt.seq, true, via),
             (replacement.seq, false, via),
             (project_rule.seq, true, None),
             (done_both.seq, true, None),

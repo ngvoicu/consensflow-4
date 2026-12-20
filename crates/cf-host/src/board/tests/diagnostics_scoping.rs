@@ -699,6 +699,7 @@ mod unix_behavior {
                     needs: None,
                     after: None,
                     checks: None,
+                    specs: None,
                     blind: false,
                 },
             )

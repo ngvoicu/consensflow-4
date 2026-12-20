@@ -8,8 +8,8 @@ use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
 
 use cf_ledger::{
-    decode_spec_milestones, encode_spec_milestones, LedgerError, Member, NewProjectSpec, Project, ProjectSpec,
-    SpecCriterion, SpecCriterionInputRow, SpecMemoryEntry, UpdateProjectSpec,
+    decode_spec_milestones, encode_spec_milestones, LedgerError, Member, MemoryRecord, NewProjectSpec, Project,
+    ProjectSpec, SpecCriterion, SpecCriterionInputRow, SpecMemoryEntry, UpdateProjectSpec,
 };
 use cf_proto::board::{task_label, PERSON};
 use cf_proto::memory::memory_label;
@@ -465,6 +465,8 @@ fn add_portable_warnings(
 
 /// UTF-8 byte budget for the entire context attached to one task delivery.
 pub const TASK_SPEC_CONTEXT_MAX_BYTES: usize = 2048;
+const PROJECT_MEMORY_CONTEXT_MAX_ENTRIES: usize = 8;
+const PROJECT_MEMORY_CONTEXT_MAX_BYTES: usize = 1_536;
 
 fn context_preview(text: &str, bytes: usize) -> String {
     let (mut preview, _) = compact_preview(text, bytes);
@@ -477,16 +479,32 @@ fn context_preview(text: &str, bytes: usize) -> String {
 }
 
 /// Keep complete rows and reserve the omission count before spending the last bytes.
-fn context_rows(out: &mut String, mut rows: impl ExactSizeIterator<Item = String>, label: &str, limit: usize) {
-    while let Some(row) = rows.next() {
-        let left = rows.len();
+fn context_rows(out: &mut String, rows: impl Iterator<Item = String>, mut remaining: usize, label: &str, limit: usize) {
+    for row in rows {
+        let left = remaining - 1;
         let reserve = if left == 0 { 0 } else { format!("\n    (+{left} more {label})").len() };
         if out.len() + row.len() + reserve > limit {
-            let _ = write!(out, "\n    (+{} more {label})", left + 1);
             break;
         }
         out.push_str(&row);
+        remaining = left;
     }
+    if remaining > 0 {
+        let _ = write!(out, "\n    (+{remaining} more {label})");
+    }
+}
+
+fn memory_context_row(record: &MemoryRecord) -> String {
+    let mut row = format!("\n    {} [{}/{}", memory_label(record.seq), record.kind.word(), record.topic.word());
+    if let Some(cue) = record.attempt.map(|a| a.word()).or_else(|| record.verdict.map(|v| v.word())) {
+        let _ = write!(row, " · {cue}");
+    }
+    row.push(']');
+    let summary = context_preview(record.summary.as_deref().unwrap_or_default(), 220 - row.len());
+    if !summary.is_empty() {
+        let _ = write!(row, " {summary}");
+    }
+    row
 }
 
 fn append_spec_context(
@@ -510,19 +528,7 @@ fn append_spec_context(
     }
 
     memory.sort_unstable_by_key(|m| std::cmp::Reverse((m.explicit_link, m.record.seq)));
-    let mut entries = memory
-        .iter()
-        .map(|m| {
-            let r = &m.record;
-            let prefix = format!("\n    {} [{}/{}]", memory_label(r.seq), r.kind.word(), r.topic.word());
-            let summary = context_preview(r.summary.as_deref().unwrap_or_default(), 220 - prefix.len());
-            if summary.is_empty() {
-                prefix
-            } else {
-                format!("{prefix} {summary}")
-            }
-        })
-        .peekable();
+    let mut entries = memory.iter().map(|m| memory_context_row(&m.record)).peekable();
     // Keep room for the highest-priority memory even on a spec with many open criteria.
     const MEMORY_HEADING: &str = "\n  Linked memory:";
     let mut reserve = entries.peek().map_or(0, |row| MEMORY_HEADING.len() + row.len());
@@ -540,13 +546,13 @@ fn append_spec_context(
             let text = context_preview(&c.text, 180 - prefix.len() - suffix.len());
             format!("{prefix}{text}{suffix}")
         });
-        context_rows(out, rows, "open criteria", limit.saturating_sub(reserve));
+        context_rows(out, rows, open.len(), "open criteria", limit.saturating_sub(reserve));
     } else if total > 0 {
         let _ = write!(out, "\n  Criteria: all {total} accepted.");
     }
     if !memory.is_empty() {
         out.push_str(MEMORY_HEADING);
-        context_rows(out, entries, "linked memory entries", limit);
+        context_rows(out, entries, memory.len(), "linked memory entries", limit);
     }
 }
 
@@ -559,20 +565,42 @@ impl Board {
         task_id: i64,
         channel: Channel,
     ) -> Result<Option<String>, BoardError> {
+        // Read classification, links, entries and omission counts from the same snapshot.
+        self.ledger.read_snapshot(|| self.task_spec_context_snapshot(project, task_id, channel))
+    }
+
+    fn task_spec_context_snapshot(
+        &self,
+        project: &Project,
+        task_id: i64,
+        channel: Channel,
+    ) -> Result<Option<String>, BoardError> {
         let Some(task) = self.ledger.task(task_id)? else { return Ok(None) };
         if task.project_id != project.id || task.blind != Some(false) {
             return Ok(None);
         }
         let ids = self.ledger.task_spec_ids(project.id, task.id)?;
+        let (spec_cmd, memory_cmd) = match channel {
+            Channel::Cli => ("`cf4 spec get <slug>`", "`cf4 memory search`"),
+            Channel::Mcp => ("`spec_get`", "`memory_search`"),
+        };
         if ids.is_empty() {
-            return Ok(None);
+            let memory = self.ledger.memory_current_for_project(project.id, PROJECT_MEMORY_CONTEXT_MAX_ENTRIES + 1)?;
+            if memory.is_empty() {
+                return Ok(None);
+            }
+            let total = if memory.len() > PROJECT_MEMORY_CONTEXT_MAX_ENTRIES {
+                self.ledger.memory_current_count(project.id)?
+            } else {
+                memory.len()
+            };
+            let mut out = format!("Project memory context (auto-attached; use {memory_cmd} for details):");
+            let entries = memory.iter().take(PROJECT_MEMORY_CONTEXT_MAX_ENTRIES).map(memory_context_row);
+            context_rows(&mut out, entries, total, "project memory entries", PROJECT_MEMORY_CONTEXT_MAX_BYTES);
+            return Ok(Some(out));
         }
 
-        let details = match channel {
-            Channel::Cli => "`cf4 spec get <slug>` or `cf4 memory search`",
-            Channel::Mcp => "`spec_get` or `memory_search`",
-        };
-        let mut out = format!("Linked spec context (auto-attached; use {details} for details):");
+        let mut out = format!("Linked spec context (auto-attached; use {spec_cmd} or {memory_cmd} for details):");
         // task_spec_ids returns links in spec ID order. Keep each heading together with
         // its sections, or roll back the entire spec and count it among those omitted.
         for (index, &id) in ids.iter().enumerate() {
@@ -627,7 +655,7 @@ impl Board {
     /// Re-reads `live_project` and `live_caller` inside an open `ledger.atomic` transaction,
     /// refuses writes on archived projects (even for `Caller::Person`), enforces writer role
     /// (Person or Chief).
-    fn begin_spec_write(&self, caller: &Caller, project: &Project) -> Result<(Project, Caller), BoardError> {
+    pub(super) fn begin_spec_write(&self, caller: &Caller, project: &Project) -> Result<(Project, Caller), BoardError> {
         let live_project = self
             .ledger
             .project(project.id)?
@@ -1214,7 +1242,7 @@ impl Board {
 mod tests {
     use std::sync::Arc;
 
-    use crate::text;
+    use crate::{text, TaskNewOptions};
     use cf_base::time::ManualClock;
     use cf_ledger::{Ledger, Message, NewMember, Task};
     use cf_proto::{
@@ -1377,6 +1405,155 @@ mod tests {
             let messages = self.board.ledger().task_messages(task.id).unwrap();
             messages.into_iter().filter(|msg| msg.kind == MessageKind::Task).collect()
         }
+    }
+
+    #[test]
+    fn new_task_spec_links_are_deduplicated_and_fail_atomically() {
+        let t = team();
+        let ledger = t.board.ledger();
+        let other = ledger.project_add("other", "Other", &t.project.dir, 1).unwrap();
+        t.board
+            .native_spec_create(
+                &Caller::Person,
+                &other,
+                &NativeSpecCreateInput {
+                    slug: "foreign",
+                    title: "Other",
+                    priority: NativeSpecPriority::Medium,
+                    objective: "",
+                    body_md: "",
+                    milestones: &[],
+                    criteria: &[],
+                },
+            )
+            .unwrap();
+        let slugs = ["a", "b", "c", "d", "e", "f", "g", "h", "i"];
+        for slug in slugs {
+            t.spec(slug);
+        }
+        let create = |specs: &[&str]| {
+            t.board.task_new_with_options(
+                &t.chief,
+                &t.project,
+                "Plan",
+                "Do it.",
+                TaskNewOptions { specs, ..Default::default() },
+            )
+        };
+        for slug in ["../bad", "missing", "foreign"] {
+            assert!(
+                matches!(create(&["a", slug]), Err(BoardError::Refused(msg)) if msg == "spec is not available on this board")
+            );
+        }
+        assert!(matches!(create(&slugs), Err(BoardError::Refused(msg)) if msg == "a task may link at most 8 specs"));
+        assert!(ledger.tasks(t.project.id).unwrap().is_empty());
+        assert!(t.board.native_spec_get(&t.chief, &t.project, "a").unwrap().linked_tasks.is_empty());
+        let task = create(&["a", "b", "c", "d", "e", "f", "g", "h", " a "]).unwrap();
+        assert_eq!(task.state, TaskState::Backlog);
+        assert_eq!(ledger.task_spec_ids(t.project.id, task.id).unwrap().len(), 8);
+    }
+
+    #[test]
+    fn paused_spec_holds_new_named_and_continuation_tasks_before_any_delivery() {
+        let t = team();
+        let previous = t.given("First", "w1");
+        t.board.inbox(&t.w1, &t.project).unwrap();
+        t.board.task_finish(&t.w1, Some(previous.id), "Done.").unwrap();
+        t.board.accepted(previous.id).unwrap();
+        t.spec("active");
+        t.spec("held");
+        t.set_status("held", NativeSpecStatus::Paused);
+        let opts = TaskNewOptions { specs: &["active", "held"], ..Default::default() };
+        let named = t
+            .board
+            .task_new_given_with_options(&Caller::Person, &t.project, "Named", "Do it.", "w2", None, opts)
+            .unwrap();
+        let after = t
+            .board
+            .task_new_after_with_options(&t.chief, &t.project, "Continue", "Next.", previous.id, None, opts)
+            .unwrap();
+        assert_eq!(after.continue_from_task_id, Some(previous.id));
+        for task in [&named, &after] {
+            assert!(t.board.ledger().task_dependencies_unfinished(task.id).unwrap().is_empty());
+            assert_eq!(t.board.ledger().task_spec_ids(t.project.id, task.id).unwrap().len(), 2);
+            assert_eq!(task.state, TaskState::Lined);
+            assert!(t.gives(task).is_empty());
+        }
+        t.set_status("held", NativeSpecStatus::Active);
+        for (task, holder) in [(&named, &t.w2), (&after, &t.w1)] {
+            let released = t.task(task);
+            assert_eq!((released.state, released.assignee), (TaskState::Queued, Some(Team::id_of(holder))));
+            assert_eq!(t.gives(task).len(), 1);
+        }
+    }
+
+    #[test]
+    fn blind_routed_creation_honours_pause_and_exposes_only_neutral_spec_details() {
+        let t = team();
+        let mut reviewer = add_member(&t.board, t.project.id, "review", MemberRole::Reviewer);
+        t.board
+            .native_spec_create(
+                &t.chief,
+                &t.project,
+                &NativeSpecCreateInput {
+                    slug: "review",
+                    title: "Review",
+                    priority: NativeSpecPriority::High,
+                    objective: "Verify.",
+                    body_md: "Secret body",
+                    milestones: &[],
+                    criteria: &[],
+                },
+            )
+            .unwrap();
+        let memory = seed_memory(&t.board, t.project.id, "Secret finding");
+        t.board.native_spec_link_memory(&t.chief, &t.project, "review", memory.seq).unwrap();
+        t.set_status("review", NativeSpecStatus::Paused);
+        let opts = TaskNewOptions { blind: true, specs: &["review"], ..Default::default() };
+        let task = t
+            .board
+            .task_new_routed_with_options(&t.chief, &t.project, "Review", "Check it.", MemberRole::Reviewer, None, opts)
+            .unwrap();
+        assert_eq!((task.state, task.assignee), (TaskState::Lined, None));
+        assert!(t.gives(&task).is_empty());
+        assert_eq!(t.board.task_spec_context(&t.project, task.id, Channel::Mcp).unwrap(), None);
+        t.set_status("review", NativeSpecStatus::Active);
+        let released = t.task(&task);
+        assert_eq!((released.state, released.assignee), (TaskState::Queued, Some(reviewer.id)));
+        reviewer.scope = Some(task.id);
+        let caller = Caller::Member(reviewer);
+        t.board.inbox(&caller, &t.project).unwrap();
+        let view = t.board.native_spec_get(&caller, &t.project, "review").unwrap();
+        assert!(view.blind_projected);
+        assert_eq!(view.objective, "Verify.");
+        assert!(view.body_md.is_empty() && view.linked_memory.is_empty() && view.linked_tasks.is_empty());
+        assert_eq!(t.board.task_spec_context(&t.project, task.id, Channel::Cli).unwrap(), None);
+    }
+
+    #[test]
+    fn paused_spec_does_not_bypass_blind_runner_validation() {
+        let mut t = team();
+        t.board = t.board.with_names_conversation(Arc::new(|_, args| args.iter().any(|arg| arg == "--resume")));
+        for name in ["w1", "w2"] {
+            t.board
+                .member_change(&Caller::Person, &t.project, name, "codex", None, &["--resume".into(), "old".into()])
+                .unwrap();
+        }
+        t.spec("held");
+        t.set_status("held", NativeSpecStatus::Paused);
+        let opts = TaskNewOptions { blind: true, specs: &["held"], ..Default::default() };
+        let result = t.board.task_new_routed_with_options(
+            &t.chief,
+            &t.project,
+            "Blind",
+            "Check it.",
+            MemberRole::Worker,
+            None,
+            opts,
+        );
+        assert!(matches!(result, Err(BoardError::Refused(msg)) if msg.contains("resume flag")));
+        assert!(t.board.ledger().tasks(t.project.id).unwrap().is_empty());
+        assert!(t.board.native_spec_get(&t.chief, &t.project, "held").unwrap().linked_tasks.is_empty());
     }
 
     #[test]
@@ -1555,7 +1732,8 @@ mod tests {
         let memory = seed_memory(&t.board, t.project.id, "Linked decision");
         t.board.native_spec_link_memory(&t.chief, &t.project, "linked", memory.seq).unwrap();
         assert!(context(&t.project, linked.id).unwrap().contains("Linked decision"));
-        assert_eq!(context(&t.project, other_task.id), None);
+        let fallback = context(&t.project, other_task.id).unwrap();
+        assert!(fallback.starts_with("Project memory context") && fallback.contains("Linked decision"));
         assert_eq!(context(&other, linked.id), None);
         let foreign = ledger.task_add(other.id, "Other", "b", 1).unwrap();
         assert_eq!(context(&other, foreign.id), None);
@@ -1570,6 +1748,65 @@ mod tests {
         let direct = context(&t.project, other_task.id).unwrap();
         assert!(direct.ends_with("\n- direct [active · medium] — direct"));
         assert!(!direct.contains("linked") && !direct.contains("Linked decision"));
+    }
+
+    #[test]
+    fn new_routed_task_sees_every_kind_from_the_linked_task_and_its_outcome() {
+        let t = team();
+        t.spec("shared");
+        let opts = TaskNewOptions { specs: &["shared"], ..Default::default() };
+        let source = t.board.task_new_with_options(&t.chief, &t.project, "Source", "Build.", opts).unwrap();
+        for kind in MemoryKind::ALL {
+            memory_of_kind(&t.board, t.project.id, kind, "Note", Some(source.id), None);
+        }
+        seed_memory(&t.board, t.project.id, "Unrelated");
+        let task = t
+            .board
+            .task_new_routed_with_options(&t.chief, &t.project, "Follow up", "Check.", MemberRole::Worker, None, opts)
+            .unwrap();
+        assert_eq!(task.state, TaskState::Queued);
+        let context = t.board.task_spec_context(&t.project, task.id, Channel::Mcp).unwrap().unwrap();
+        assert!(context.starts_with("Linked spec context"));
+        for tag in ["[decision/test]", "[finding/test]", "[attempt/test · tried]", "[verification/test · fail]"] {
+            assert!(context.contains(tag), "{context}");
+        }
+        assert!(!context.contains("Unrelated"));
+    }
+
+    #[test]
+    fn unlinked_context_prioritizes_project_scope_and_caps_rows_and_utf8_bytes() {
+        let t = team();
+        let task = t.given("Read", "w1");
+        let source = t.given("Source", "w2");
+        let context = |channel| t.board.task_spec_context(&t.project, task.id, channel).unwrap();
+        assert_eq!(context(Channel::Cli), None);
+        for summary in ["Older", "Newer"] {
+            seed_memory(&t.board, t.project.id, summary);
+        }
+        for i in 1..=10 {
+            memory_record(&t.board, t.project.id, &format!("Task {i}"), Some(source.id), None);
+        }
+        for (channel, hint) in [(Channel::Cli, "`cf4 memory search`"), (Channel::Mcp, "`memory_search`")] {
+            let text = context(channel).unwrap();
+            assert!(text.starts_with(&format!("Project memory context (auto-attached; use {hint} for details):")));
+            let rows: Vec<_> =
+                text.lines().filter_map(|row| row.split_once("] ").map(|(_, summary)| summary)).collect();
+            assert_eq!(rows, ["Newer", "Older", "Task 10", "Task 9", "Task 8", "Task 7", "Task 6", "Task 5"]);
+            assert!(text.ends_with("(+4 more project memory entries)"));
+        }
+
+        for _ in 0..8 {
+            seed_memory(&t.board, t.project.id, &"🦀".repeat(250));
+        }
+        let text = context(Channel::Cli).unwrap();
+        let shown = text.matches("\n    M-").count();
+        assert!((1..8).contains(&shown) && text.len() <= 1_536, "{text}");
+        assert_eq!(text.matches('…').count(), shown);
+        assert!(text.ends_with(&format!("(+{} more project memory entries)", 20 - shown)));
+        t.board.ledger().task_set_blind(task.id, true).unwrap();
+        assert_eq!(context(Channel::Cli), None);
+        t.board.ledger().task_clear_blind_for_test(task.id).unwrap();
+        assert_eq!(context(Channel::Mcp), None);
     }
 
     #[test]
@@ -1603,7 +1840,7 @@ mod tests {
             let shown = context.matches("\n    (").count() - context.matches("\n    (+").count();
             assert!(shown > 0);
             assert!(context.contains(&format!("(+{} more open criteria)", 20 - shown)), "{context}");
-            assert!(context.contains("M-10 [verification/test] 🦀"));
+            assert!(context.contains("M-10 [verification/test · fail] 🦀"));
             assert!(context.contains("(+9 more linked memory entries)"), "{context}");
             assert!(context.ends_with("(+2 more linked spec(s))"), "{context}");
             for line in context.lines().filter(|l| l.contains('🦀')) {
@@ -1676,9 +1913,9 @@ mod tests {
              \n    (2) Safe under load [recheck]\
              \n    (3) Small\
              \n  Linked memory:\
-             \n    M-{} [verification/test] Newer finding.\
-             \n    M-{} [verification/test] Current finding.\
-             \n    M-{} [verification/test] Task finding.",
+             \n    M-{} [verification/test · fail] Newer finding.\
+             \n    M-{} [verification/test · fail] Current finding.\
+             \n    M-{} [verification/test · fail] Task finding.",
             newer.seq, current.seq, derived.seq
         );
         for (channel, hint) in [
@@ -1694,7 +1931,7 @@ mod tests {
     }
 
     #[test]
-    fn linked_tasks_decisions_and_verifications_show_once_beside_hand_links_and_never_leak() {
+    fn linked_task_memory_shows_once_beside_hand_links_and_never_leaks() {
         let t = team();
         let criteria = [SpecCriterionInput { seq: None, text: "Holds".into() }];
         let input = NativeSpecCreateInput {
@@ -1721,16 +1958,21 @@ mod tests {
         let link_memory = |seq| t.board.native_spec_link_memory(&t.chief, &t.project, "evidence", seq).unwrap();
         assert!(get().linked_memory.is_empty());
 
-        // Linking the task shows its decision at once, in the link's own reply; its finding needs a hand link.
+        // The link reply already includes both records with their task provenance.
         let view = t.link("evidence", &built);
-        assert_eq!(provenance(&view), [(decision_handle.clone(), false, via_built.clone())]);
+        assert_eq!(
+            provenance(&view),
+            [(decision_handle.clone(), false, via_built.clone()), (finding_handle.clone(), false, via_built.clone())]
+        );
         link_memory(decision.seq);
-        let both = [(decision_handle.clone(), true, via_built.clone()), (finding_handle.clone(), true, None)];
+        let both =
+            [(decision_handle.clone(), true, via_built.clone()), (finding_handle.clone(), true, via_built.clone())];
         assert_eq!(provenance(&link_memory(finding.seq)), both);
 
         // Unlinking the record by hand keeps it derived; unlinking the task keeps it linked by hand.
         let view = t.board.native_spec_unlink_memory(&t.chief, &t.project, "evidence", decision.seq).unwrap();
-        let derived = [(decision_handle.clone(), false, via_built.clone()), (finding_handle.clone(), true, None)];
+        let derived =
+            [(decision_handle.clone(), false, via_built.clone()), (finding_handle.clone(), true, via_built.clone())];
         assert_eq!(provenance(&view), derived);
         link_memory(decision.seq);
         let by_hand = [(decision_handle.clone(), true, None), (finding_handle.clone(), true, None)];
@@ -2352,5 +2594,40 @@ graph TD; A[\"x\"] --> B; click A \"/in/fence\"
             "{}",
             native.content
         );
+    }
+
+    #[test]
+    fn task_new_rejects_archived_spec_and_rolls_back_mixed_list_without_delivery() {
+        let t = team();
+        t.spec("active-spec");
+        t.spec("archived-spec");
+        t.board.native_spec_set_status(&t.chief, &t.project, "archived-spec", NativeSpecStatus::Archived).unwrap();
+
+        let err = t
+            .board
+            .task_new_routed_with_options(
+                &t.chief,
+                &t.project,
+                "Mixed spec link",
+                "Must roll back completely.",
+                MemberRole::Worker,
+                Some(cf_proto::Tier::Standard),
+                crate::TaskNewOptions { specs: &["active-spec", "archived-spec"], ..Default::default() },
+            )
+            .unwrap_err();
+        assert!(
+            matches!(err, BoardError::Refused(ref msg) if msg == "spec is not available on this board"),
+            "expected Refused(spec unavailable), got {err:?}"
+        );
+        assert!(
+            t.board.ledger().tasks(t.project.id).unwrap().is_empty(),
+            "mixed [active, archived] must create 0 tasks"
+        );
+        assert!(
+            t.board.ledger().messages_of(t.project.id).unwrap().is_empty(),
+            "mixed [active, archived] must send 0 deliveries"
+        );
+        let active_view = t.board.native_spec_get(&t.chief, &t.project, "active-spec").unwrap();
+        assert!(active_view.linked_tasks.is_empty(), "active spec must keep 0 links after rollback");
     }
 }

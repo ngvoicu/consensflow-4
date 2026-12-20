@@ -18,7 +18,7 @@ mod routing;
 pub mod specs;
 pub use specs::{project_spec_blind, NativeSpecCreateInput, NativeSpecUpdateInput};
 mod tasks;
-pub use tasks::{ExhaustedDispatch, ExhaustedStage, TaskNewOptions};
+pub use tasks::{ExhaustedDispatch, ExhaustedStage, TaskNewOptions, TASK_SPECS_MAX};
 mod views;
 pub use views::retry_key_shown;
 

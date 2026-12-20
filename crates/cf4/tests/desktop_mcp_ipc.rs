@@ -303,6 +303,7 @@ async fn member_mcp_desktop_call_reaches_real_host_desktop_dispatch() {
         after: None,
         needs: None,
         checks: None,
+        specs: None,
         blind: false,
     };
     let given = board_call(&person, Some(&chief.launched.grant), Some(&slug), task).await;

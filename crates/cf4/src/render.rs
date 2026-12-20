@@ -3088,6 +3088,7 @@ mod tests {
                 needs: None,
                 after: None,
                 checks: None,
+                specs: None,
                 blind: false,
             },
             BoardCall::TaskAssign {

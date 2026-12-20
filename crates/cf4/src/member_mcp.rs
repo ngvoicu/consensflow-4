@@ -943,6 +943,36 @@ mod tests {
     }
 
     #[test]
+    fn member_mcp_sends_only_plain_tasks_to_a_host_without_task_spec_links() {
+        let host = FakeHost::new(vec![Conn {
+            advertises: &[MEMBER_MCP_CAPABILITY, cf_proto::NATIVE_SPECS_CAPABILITY],
+            ..YES_TO_ALL
+        }]);
+        let env = launch(&host, &[("CF4_ROLE", Some("chief".into()))]);
+        let (code, answers, err) = member_mcp(
+            &env,
+            &[
+                initialize(1),
+                initialized(),
+                tool(2, "task_new", json!({"title":"Linked","brief":"Build","specs":["release"]})),
+                tool(3, "task_new", json!({"title":"Plain","brief":"Build","specs":[]})),
+            ],
+        );
+        assert_eq!((code, err.as_str()), (0, ""));
+        assert_eq!(failed(&answers, 2).0, CatalogError::HOST_UNSUPPORTED);
+        went(&answers, 3);
+        let calls: Vec<_> = host
+            .heard()
+            .into_iter()
+            .filter_map(|(_, req)| match req {
+                HostRequest::Board { call, .. } => Some(call),
+                _ => None,
+            })
+            .collect();
+        assert!(matches!(&calls[..], [BoardCall::TaskNew { title, specs: None, .. }] if title == "Plain"), "{calls:?}");
+    }
+
+    #[test]
     fn member_spec_get_keeps_each_view_local_to_its_call() {
         let host = FakeHost::new(vec![Conn {
             advertises: &[MEMBER_MCP_CAPABILITY, cf_proto::NATIVE_SPECS_CAPABILITY],

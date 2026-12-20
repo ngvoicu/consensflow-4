@@ -22,6 +22,7 @@ async fn a2_16_worker_history_reads_archived_and_active_tasks_with_cursor_pagina
             needs: None,
             after: None,
             checks: None,
+            specs: None,
             blind: false,
         },
     )
@@ -145,6 +146,7 @@ async fn a2_worker_history_continued_tasks_via_after_never_duplicate_replies() {
             needs: None,
             after: None,
             checks: None,
+            specs: None,
             blind: false,
         },
     )
@@ -199,6 +201,7 @@ async fn a2_worker_history_continued_tasks_via_after_never_duplicate_replies() {
             needs: None,
             after: Some("T-1".into()),
             checks: None,
+            specs: None,
             blind: false,
         },
     )

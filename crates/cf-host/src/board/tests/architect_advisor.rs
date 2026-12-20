@@ -134,6 +134,7 @@ async fn architect_advisor_retired_word_is_refused_on_every_frame_while_saved_re
         needs: None,
         after,
         checks: None,
+        specs: None,
         blind: false,
     };
     let rules = BoardCall::GlobalRulesSet {
@@ -349,6 +350,7 @@ async fn architect_advisor_store_of_both_old_roles_reopens_whole() {
         needs: None,
         after,
         checks: None,
+        specs: None,
         blind: false,
     };
     let by_role = |title: &str, tier| as_architect(title, tier, None, None);
@@ -486,6 +488,7 @@ async fn architect_advisor_legacy_rules_transition_dispatches_immediately_and_pe
         needs: None,
         after: None,
         checks: None,
+        specs: None,
         blind: false,
     };
     assert!(rt.handle(None, Some("p"), None, Some("op-new-r"), new_task("Routed", None, Some(Tier::Complex))).is_ok());

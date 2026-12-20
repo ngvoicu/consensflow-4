@@ -1152,6 +1152,10 @@ pub struct NotStarted {
     pub why: String,
 }
 
+fn option_vec_empty<T>(value: &Option<Vec<T>>) -> bool {
+    value.as_deref().is_none_or(<[T]>::is_empty)
+}
+
 /// One call on the board. Who may make it is the board's rule, not the caller's claim.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 // Reject stale request fields before a mutation can run with a different meaning.
@@ -1413,6 +1417,11 @@ pub enum BoardCall {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         #[ts(optional)]
         checks: Option<Vec<String>>,
+        /// Optional Native Spec slugs (`--spec`) to link atomically when creating the task
+        /// before routing/dispatch (additive under Protocol 29, gated by `"task-spec-links"`).
+        #[serde(default, skip_serializing_if = "option_vec_empty")]
+        #[ts(optional)]
+        specs: Option<Vec<String>>,
         /// Persisted blind-review isolation (`tasks.blind = 1`): fresh session only, incompatible
         /// with `--after` or standing seats (`B2`).
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -2541,6 +2550,7 @@ mod tests {
                 needs: None,
                 after: None,
                 checks: None,
+                specs: None,
                 blind: false,
             },
             BoardCall::TaskAssign { task_id: s(), member: None, role: None, tier: None },
@@ -3798,14 +3808,28 @@ mod tests {
 
         assert_eq!(crate::host::PROJECT_MEMORY_CAPABILITY, "project-memory");
         assert_eq!(crate::host::TASK_CHECKS_CAPABILITY, "task-checks");
+        assert_eq!(crate::TASK_SPEC_LINKS_CAPABILITY, "task-spec-links");
 
         // Legacy TaskNew/TaskEdit/TaskFinish/TaskView omit new fields and parse cleanly.
         let old_new = json!({
             "call": "taskNew", "title": "Fix", "brief": "Do it", "assignee": null, "tier": null, "role": null, "needs": null
         });
         let parsed_new: BoardCall = from_value(old_new.clone()).unwrap();
-        assert!(matches!(parsed_new, BoardCall::TaskNew { checks: None, blind: false, .. }));
+        assert!(matches!(parsed_new, BoardCall::TaskNew { checks: None, specs: None, blind: false, .. }));
         assert_eq!(to_value(&parsed_new).unwrap(), old_new);
+        let empty_specs_new = BoardCall::TaskNew {
+            title: "Fix".to_owned(),
+            brief: "Do it".to_owned(),
+            assignee: None,
+            tier: None,
+            role: None,
+            needs: None,
+            after: None,
+            checks: None,
+            specs: Some(Vec::new()),
+            blind: false,
+        };
+        assert_eq!(to_value(&empty_specs_new).unwrap(), old_new, "empty specs vec must omit wire field");
 
         let blind_new = BoardCall::TaskNew {
             title: "Audit".to_owned(),
@@ -3816,10 +3840,12 @@ mod tests {
             needs: None,
             after: None,
             checks: Some(vec!["T-10".to_owned(), "T-11".to_owned()]),
+            specs: Some(vec!["demo".to_owned(), "other".to_owned()]),
             blind: true,
         };
         let blind_wire = to_value(&blind_new).unwrap();
         assert_eq!(blind_wire["checks"], json!(["T-10", "T-11"]));
+        assert_eq!(blind_wire["specs"], json!(["demo", "other"]));
         assert_eq!(blind_wire["blind"], json!(true));
         assert_eq!(from_value::<BoardCall>(blind_wire).unwrap(), blind_new);
 

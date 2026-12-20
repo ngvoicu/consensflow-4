@@ -874,6 +874,60 @@ describe("a board change cut off by a dropped connection", () => {
     link2.dispose();
   });
 
+  it("gates non-empty taskNew specs on task-spec-links before send and replay", async () => {
+    const plain: BoardCall = { call: "taskNew", title: "Work", brief: "Do it", assignee: null, tier: null, role: null };
+    const linked = { ...plain, specs: ["demo"] };
+    const fake = machine(["mac-a"]);
+    fake.advertise("task-checks", "native-specs");
+    const link = new ShellLink(fake.calls, 5);
+    await settle();
+    await expect(link.request(board(linked))).rejects.toThrow(/does not support linking specs/);
+    await expect(link.request(board({ ...linked, blind: true }))).rejects.toThrow(/does not support linking specs/);
+    expect(fake.sent).toEqual([]);
+    await link.request(board(plain));
+    await link.request(board({ ...plain, specs: [] }));
+    expect(fake.sent).toHaveLength(2);
+    for (const sent of fake.sent) {
+      expect(sent.op).toBe("board");
+      if (sent.op === "board" && sent.call.call === "taskNew") {
+        expect("specs" in sent.call).toBe(false);
+      }
+    }
+    link.dispose();
+
+    const replay = machine(["mac-a"]);
+    replay.advertise("task-spec-links");
+    const link2 = new ShellLink(replay.calls, 5);
+    await settle();
+    await expect(link2.request(board({ ...linked, blind: true }))).rejects.toThrow(/does not support check references/);
+    replay.answer(() => {
+      replay.advertise("native-specs");
+      replay.say({ kind: "gone" });
+      return Promise.reject(new Error("host connection closed"));
+    });
+    await expect(link2.request(board(linked))).rejects.toThrow(/could not confirm whether the task was created/i);
+    expect(replay.sent).toHaveLength(1);
+    link2.dispose();
+  });
+
+  it("does not replay a linked task when the reconnected host has no identity", async () => {
+    const fake = machine(["mac-a", ""]);
+    fake.advertise("task-spec-links");
+    const link = new ShellLink(fake.calls, 5);
+    await settle();
+    const drop = new Error("host connection closed");
+    fake.answer(() => {
+      fake.say({ kind: "gone" });
+      return Promise.reject(drop);
+    });
+    const call: BoardCall = {
+      call: "taskNew", title: "Work", brief: "Do it", assignee: null, tier: null, role: null, specs: ["demo"],
+    };
+    expect(await outcome(link.request(board(call)))).toEqual({ answer: undefined, error: drop });
+    expect(fake.sent).toHaveLength(1);
+    link.dispose();
+  });
+
   it("requires both capabilities before sending or replaying a taskFinish with an outcome and memory", async () => {
     const memory = { kind: "verification" as const, topic: "test" as const, verdict: "fail" as const };
     const calls: BoardCall[] = [
