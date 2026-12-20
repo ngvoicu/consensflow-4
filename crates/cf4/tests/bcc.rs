@@ -5,7 +5,9 @@
 //! `task_cancel` help, correcting a task's brief and needs before dispatch, and task detail that
 //! explains a cancelled need with the next step its reader may take.
 
+#[cfg(unix)]
 use std::path::Path;
+#[cfg(unix)]
 use std::time::Duration;
 
 use cf_host::HostClient;
