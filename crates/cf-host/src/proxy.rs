@@ -343,6 +343,21 @@ async fn handle_proxy_client(
 
         // Near-side caller authorization: never let a local team member terminal issue person-only
         // remote commands through the local CLI proxy (`RM-05`, T-84 Finding #1).
+        if member_scoped
+            && matches!(
+                req,
+                HostRequest::QuotaStatusGet | HostRequest::QuotaThresholdSet { .. } | HostRequest::QuotaRefresh { .. }
+            )
+        {
+            let res = HostResponse::Error {
+                code: HostErrorCode::NotAllowed.as_str().into(),
+                message: "Only the person can inspect quota.".into(),
+            };
+            if out_tx.send(WireFrame::Response { id, res }).await.is_err() {
+                break;
+            }
+            continue;
+        }
         if persons_alone(&req) && from_local_pane != Some(false) {
             let inside = local.peer_inside_pane(from_local_pane, peer_pid).await;
             if let Some(known) = inside {
@@ -438,6 +453,7 @@ async fn handle_proxy_client(
                             Ok(
                                 ev @ (HostEvent::BoardChanged { .. }
                                 | HostEvent::DesktopLeaseChanged { .. }
+                                | HostEvent::QuotaChanged { .. }
                                 | HostEvent::BrowserAuthChanged { .. }),
                             ) => {
                                 if events_out.send(WireFrame::Event { ev }).await.is_err() {
@@ -796,6 +812,9 @@ mod tests {
 
         let emit = || {
             let _ = push_tx.send(HostEvent::BoardChanged { project: "privatebeta".into(), change: 1, listed: true });
+            let _ = push_tx.send(HostEvent::QuotaChanged {
+                view: cf_proto::QuotaStatusView { sources: vec![], capabilities: vec![], updated_at_ms: 42 },
+            });
             let _ = push_tx.send(HostEvent::BrowserAuthChanged {
                 session: cf_proto::BrowserAuthSessionView {
                     state: cf_proto::BrowserAuthState::Idle,
@@ -870,7 +889,9 @@ mod tests {
         emit();
         let ev1 = tokio::time::timeout(Duration::from_secs(2), rx_person.recv()).await.unwrap().unwrap();
         let ev2 = tokio::time::timeout(Duration::from_secs(2), rx_person.recv()).await.unwrap().unwrap();
-        let events = [ev1, ev2];
+        let ev3 = tokio::time::timeout(Duration::from_secs(2), rx_person.recv()).await.unwrap().unwrap();
+        let events = [ev1, ev2, ev3];
+        assert!(events.iter().any(|ev| matches!(ev, HostEvent::QuotaChanged {view} if view.updated_at_ms == 42)));
         assert!(
             events.iter().any(
                 |ev| matches!(ev, HostEvent::BoardChanged { project, listed: true, .. } if project == "privatebeta")

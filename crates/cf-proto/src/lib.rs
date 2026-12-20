@@ -6,6 +6,7 @@ pub mod lease;
 pub mod memory;
 pub mod models;
 pub mod osc7501;
+pub mod quota;
 pub mod rules;
 pub mod specs;
 
@@ -37,7 +38,8 @@ pub use host::{
     negotiate_protocol, FsEntry, FsRoot, HostErrorCode, HostEvent, HostRequest, HostResponse, PaneSummary, SessionMode,
     UpdateBlocker, BROWSER_USE_CAPABILITY, COMPUTER_USE_CAPABILITY, COMPUTER_USE_EXTENDED_CAPABILITY,
     HOST_CAPABILITIES_CAPABILITY, MAX_FRAME_BYTES, MIN_PROTOCOL_VERSION, NATIVE_SPECS_CAPABILITY,
-    PROJECT_MEMORY_CAPABILITY, PROTOCOL_VERSION, REPLAY_CHUNK_BYTES, TASK_CHECKS_CAPABILITY,
+    PROJECT_MEMORY_CAPABILITY, PROTOCOL_VERSION, QUOTA_THRESHOLDS_CAPABILITY, REPLAY_CHUNK_BYTES,
+    TASK_CHECKS_CAPABILITY,
 };
 pub use lease::{DesktopLeaseHolder, DesktopLeaseSnapshot, DesktopLeaseState, DesktopLeaseWaiter};
 pub use memory::{
@@ -48,6 +50,10 @@ pub use memory::{
 };
 pub use models::{Freshness, ModelChoice, ModelListing};
 pub use osc7501::{BlockedKind, Osc7501Record, ProgramState};
+pub use quota::{
+    validate_quota_threshold, QuotaCapabilityView, QuotaFreshness, QuotaReadingStatus, QuotaSourceView,
+    QuotaStatusView, QuotaSupportKind, QuotaThresholdRule, QuotaWindowView,
+};
 pub use rules::{
     check_rules_block, GlobalRules, GlobalRulesView, RoleRules, RoleRulesArchive, GLOBAL_RULES_BLOCK_MAX_BYTES,
 };

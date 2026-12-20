@@ -198,6 +198,7 @@ impl BoardRuntime {
                 return true;
             }
         };
+        self.quota_refused(key, &member, refusal.scope, observed);
         if let Some(slot) = self.slots().get_mut(&key) {
             slot.retry_attempt = None;
             if let Some(message_id) = message {

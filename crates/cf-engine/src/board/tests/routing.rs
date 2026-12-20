@@ -1359,3 +1359,219 @@ fn resting_stopped_and_blocked_members_are_skipped_independently() {
     assert_eq!(board.reread(waiting.id).unwrap().assignee, Some(id("w2")));
     assert_eq!(board.reread(first.id).unwrap().assignee, Some(id("w1")));
 }
+
+#[test]
+fn quota_reservation_skips_a_sibling_but_keeps_named_assignments_in_its_line() {
+    use MemberRole::Worker;
+    use Tier::{Light, Standard};
+    let (board, project, lead) =
+        tiered(&[("a", Worker, Standard, "pi"), ("b", Worker, Standard, "codex"), ("c", Worker, Light, "pi")]);
+    let board = board.with_quota_reserved(Arc::new(|m| m.name == "a"));
+    let named = board.task_new_given(&lead, &project, "Named", "", "a").unwrap();
+    let backlog = board.task_new(&lead, &project, "Assigned", "").unwrap();
+    let (task, member) = board.may_assign(&Caller::Person, &project, backlog.id, "a").unwrap();
+    let assigned = board.assigned(&Caller::Person, &task, &member).unwrap();
+    for task in [&named, &assigned] {
+        assert_eq!((task.state, task.assignee), (TaskState::Lined, Some(member.id)));
+        assert_eq!(
+            board.task_view(task).unwrap().slot_wait,
+            Some(cf_proto::SlotWait::QuotaThreshold { member: "a".into() })
+        );
+        assert_eq!(briefs_to(&board, &project, task, member.id), 0);
+    }
+
+    let give = |title| board.task_new_routed(&lead, &project, title, "", Worker, Standard).unwrap();
+    let first = give("Routed");
+    assert_eq!(holder(&board, &first).as_deref(), Some("b"));
+    let next = give("Wait");
+    assert_eq!((next.state, next.assignee), (TaskState::Lined, None));
+    assert_eq!(
+        board.task_view(&next).unwrap().slot_wait,
+        Some(cf_proto::SlotWait::Busy { member: "b".into(), holding: vec![task_label(first.id)] })
+    );
+}
+
+#[test]
+fn quota_fallback_requires_the_whole_tier_and_owner_permission() {
+    use MemberRole::Worker;
+    use Tier::{Complex, Critical, Standard};
+    let (board, project, lead) = tiered(&[
+        ("a", Worker, Critical, "pi"),
+        ("b", Worker, Critical, "codex"),
+        ("c", Worker, Complex, "pi"),
+        ("d", Worker, Standard, "codex"),
+    ]);
+    let board = board.with_quota_reserved(Arc::new(|m| matches!(m.name.as_str(), "a" | "b")));
+    board.project_auto_quota_recovery(&Caller::Person, &project, false).unwrap();
+    let give = |title| board.task_new_routed(&lead, &project, title, "", Worker, Critical).unwrap();
+    let waiting = give("Wait");
+    assert_eq!((waiting.state, waiting.assignee), (TaskState::Lined, None));
+    let reason = Some(cf_proto::SlotWait::QuotaThreshold { member: "a, b".into() });
+    assert_eq!(board.task_view(&waiting).unwrap().slot_wait, reason);
+    assert_eq!(board.task_views(project.id, std::slice::from_ref(&waiting)).unwrap()[0].slot_wait, reason);
+
+    board.project_auto_quota_recovery(&Caller::Person, &project, true).unwrap();
+    let released = board.reread(waiting.id).unwrap();
+    assert_eq!(holder(&board, &released).as_deref(), Some("c"));
+    assert_eq!(released.route.unwrap().asked, Some(Critical));
+    let next = give("Next");
+    assert_eq!(holder(&board, &next).as_deref(), Some("d"));
+    assert_eq!(next.route.unwrap().asked, Some(Critical));
+}
+
+#[test]
+fn quota_fallback_skips_a_resume_runner_for_blind_work() {
+    use MemberRole::Worker;
+    use Tier::{Complex, Light, Standard};
+    let (board, project, lead) =
+        tiered(&[("a", Worker, Complex, "pi"), ("b", Worker, Standard, "codex"), ("c", Worker, Light, "pi")]);
+    let board = board
+        .with_quota_reserved(Arc::new(|m| m.name == "a"))
+        .with_names_conversation(Arc::new(|_, args| args.iter().any(|arg| arg == "--resume")));
+    board.member_change(&Caller::Person, &project, "b", "codex", None, &["--resume".into(), "old".into()]).unwrap();
+    let blind = board
+        .task_new_routed_with_options(
+            &lead,
+            &project,
+            "Fresh",
+            "",
+            Worker,
+            Some(Complex),
+            TaskNewOptions { blind: true, ..Default::default() },
+        )
+        .unwrap();
+    assert_eq!(holder(&board, &blind).as_deref(), Some("c"));
+    assert_eq!(blind.blind, Some(true));
+    let ordinary = board.task_new_routed(&lead, &project, "Ordinary", "", Worker, Complex).unwrap();
+    assert_eq!(holder(&board, &ordinary).as_deref(), Some("b"));
+}
+
+#[test]
+fn quota_reservation_preserves_in_hand_work_and_its_continuation() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let Demo { board, project, chief, worker } = demo();
+    let reserved = Arc::new(AtomicBool::new(false));
+    let flag = Arc::clone(&reserved);
+    let board = board.with_quota_reserved(Arc::new(move |_| flag.load(Ordering::Relaxed)));
+    let first = board.task_new_routed(&chief, &project, "Part 1", "", MemberRole::Worker, Tier::Standard).unwrap();
+    let id = member_of(&worker).id;
+    let ledger = board.ledger();
+    ledger.conversation_set(id, Some(first.id), "pi", "original", 1_000).unwrap();
+    let after = board.task_new_after(&chief, &project, "Part 2", "", first.id, None, &[], None).unwrap();
+    let check = |state| {
+        let task = board.reread(first.id).unwrap();
+        assert_eq!(task.state, state);
+        let messages = written_about(&board, &project, &task);
+        board.dispatch_all_free_slots(project.id).unwrap();
+        assert_eq!(board.reread(first.id).unwrap(), task);
+        assert_eq!(written_about(&board, &project, &task), messages);
+        assert_eq!(ledger.conversation_of(id, Some(first.id)).unwrap(), Some(("pi".into(), "original".into())));
+        assert_eq!(board.reread(after.id).unwrap(), after);
+        assert_eq!(ledger.task_dependencies_of(after.id).unwrap(), [first.id]);
+        assert_eq!(board.task_view(&after).unwrap().slot_wait, None);
+    };
+    reserved.store(true, Ordering::Relaxed);
+    check(TaskState::Queued);
+    board.inbox(&worker, &project).unwrap();
+    check(TaskState::Working);
+    let question = board.ask(&worker, Some(first.id), "Proceed?").unwrap();
+    check(TaskState::Waiting);
+    board.answer(&chief, &project, question.id, "Yes").unwrap();
+    board.inbox(&worker, &project).unwrap();
+    board.task_finish(&worker, Some(first.id), "Done").unwrap();
+    check(TaskState::Done);
+    board.accepted(first.id).unwrap();
+    let waiting = board.reread(after.id).unwrap();
+    assert_eq!((waiting.state, waiting.assignee), (TaskState::Lined, Some(id)));
+    assert_eq!(
+        board.task_view(&waiting).unwrap().slot_wait,
+        Some(cf_proto::SlotWait::QuotaThreshold { member: "w1".into() })
+    );
+    reserved.store(false, Ordering::Relaxed);
+    board.dispatch_all_free_slots(project.id).unwrap();
+    board.dispatch_all_free_slots(project.id).unwrap();
+    let resumed = board.reread(after.id).unwrap();
+    assert_eq!(
+        (resumed.state, resumed.assignee, resumed.continue_from_task_id),
+        (TaskState::Queued, Some(id), Some(first.id))
+    );
+    assert_eq!(ledger.earlier_conversation_for_task(id, first.id, "pi").unwrap().as_deref(), Some("original"));
+    assert_eq!(briefs_to(&board, &project, &resumed, id), 1);
+}
+
+#[test]
+fn quota_recovery_obeys_other_holds_and_dispatches_only_once() {
+    use cf_proto::{Availability, NativeSpecStatus, SlotWait};
+    let (board, project, lead) =
+        tiered(&["a", "b", "c", "d"].map(|name| (name, MemberRole::Worker, Tier::Standard, "pi")));
+    let board = board.with_quota_reserved(Arc::new(|_| true));
+    let give = |name| board.task_new_given(&lead, &project, name, "", name).unwrap();
+    let [stopped, blocked, paused] = ["b", "c", "d"].map(give);
+    // The dependency must be skipped before "a" has a task in hand.
+    let dependent = board.task_new_given_as(&lead, &project, "Dependent", "", "a", None, &[blocked.id], None).unwrap();
+    let ready = give("a");
+    let ledger = board.ledger();
+    ledger.member_set_stopped(stopped.assignee.unwrap(), true).unwrap();
+    let evidence = cf_ledger::BlockEvidence {
+        kind: cf_ledger::RefusalKind::Usage,
+        heading: "Usage limit reached",
+        at_ms: 1_000,
+        provider_reset_ms: None,
+    };
+    ledger.member_block_record(blocked.assignee.unwrap(), None, &evidence).unwrap();
+    assert_eq!(board.task_view(&blocked).unwrap().slot_wait, Some(SlotWait::Blocked { member: "c".into() }));
+    let spec = ledger
+        .spec_create(&cf_ledger::NewProjectSpec {
+            project_id: project.id,
+            slug: "paused",
+            title: "Paused",
+            status: NativeSpecStatus::Paused,
+            priority: cf_proto::NativeSpecPriority::High,
+            objective: "",
+            body_md: "",
+            milestones_json: "[]",
+            criteria: &[],
+            now_ms: 1_000,
+        })
+        .unwrap();
+    ledger.spec_link_task(project.id, spec.id, paused.id).unwrap();
+    let board =
+        board.with_quota_reserved(Arc::new(|_| false)).with_runtime_state(Arc::new(|_| Some(Availability::Paused)));
+    board.dispatch_all_free_slots(project.id).unwrap();
+    assert_eq!(board.reread(ready.id).unwrap(), ready);
+    board.ledger().project_set_archived(project.id, Some(1_000)).unwrap();
+    let board = board.with_runtime_state(Arc::new(|_| None));
+    board.dispatch_all_free_slots(project.id).unwrap();
+    assert_eq!(board.reread(ready.id).unwrap(), ready);
+    board.ledger().project_set_archived(project.id, None).unwrap();
+    board.dispatch_all_free_slots(project.id).unwrap();
+    board.dispatch_all_free_slots(project.id).unwrap();
+    assert_eq!(board.reread(ready.id).unwrap().state, TaskState::Queued);
+    assert_eq!(briefs_to(&board, &project, &ready, ready.assignee.unwrap()), 1);
+    for task in [stopped, blocked, paused, dependent] {
+        assert_eq!(board.reread(task.id).unwrap(), task);
+        assert_eq!(briefs_to(&board, &project, &task, task.assignee.unwrap()), 0);
+    }
+}
+
+#[test]
+fn quota_fallback_uses_nearest_tier_including_upward_when_no_lower_tier_exists() {
+    use MemberRole::Worker;
+    use Tier::{Critical, Standard};
+    let (board, project, lead) =
+        tiered(&[("w-std", Worker, Standard, "claude"), ("w-crit", Worker, Critical, "codex")]);
+    board.project_auto_quota_recovery(&Caller::Person, &project, true).unwrap();
+    let std_id = board.ledger().member_by_name(project.id, "w-std").unwrap().unwrap().id;
+    let evidence = cf_ledger::BlockEvidence {
+        kind: cf_ledger::RefusalKind::Usage,
+        heading: "Usage limit reached",
+        at_ms: 1_000,
+        provider_reset_ms: Some(10_000),
+    };
+    board.ledger().member_block_record(std_id, None, &evidence).unwrap();
+
+    // Standard is completely blocked and no lower tier exists: nearest fallback climbs to Critical.
+    let task = board.task_new_routed(&lead, &project, "Needs fallback", "", Worker, Standard).unwrap();
+    assert_eq!(holder(&board, &task).as_deref(), Some("w-crit"));
+    assert_eq!(task.route, Some(Route { role: Worker, tier: Some(Critical), asked: Some(Standard) }));
+}

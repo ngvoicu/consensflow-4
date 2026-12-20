@@ -1,5 +1,6 @@
 //! Resolve the requested role and tier against configured members before filtering
-//! for availability. Only unstarted work may move down when quota blocks an entire tier.
+//! for availability. Only unstarted work may move to the nearest available tier when
+//! quota blocks or reserves an entire tier.
 
 use cf_ledger::{Member, Party, Route, Task};
 use cf_proto::{Availability, MemberRole, Tier};
@@ -36,19 +37,22 @@ impl Board {
             return Ok(Route { role, tier: Some(asked), asked: None });
         };
         let route = Route { role, tier: Some(tier), asked: (tier != asked).then_some(asked) };
-        // A busy, stopped or temporarily resting member keeps work in the requested tier.
+        // Only a hard block or a reservation on an otherwise available member allows fallback.
         for member in members.iter().filter(|m| m.holds(role, Some(tier))) {
-            if !matches!(self.availability(member)?, Availability::Blocked { .. }) {
-                return Ok(route);
+            match self.availability(member)? {
+                Availability::Blocked { .. } => {}
+                Availability::Available if self.is_quota_reserved(member) => {}
+                _ => return Ok(route),
             }
         }
         if self.ledger.project(project_id)?.is_some_and(|p| p.auto_quota_recovery) {
-            // Search downward from both the requested and the resolved tier. A blind
-            // assignment must never resume another task's private conversation.
-            for lower in Tier::ALL.into_iter().skip(1 + (tier as usize).max(asked as usize)) {
-                for member in members.iter().filter(|m| m.holds(role, Some(lower))) {
+            // Try nearest tiers first (`Tier::nearest_first`: closest non-Critical tiers before
+            // falling back to Critical as a last resort). A blind assignment must never resume
+            // another task's private conversation.
+            for fallback in asked.nearest_first().into_iter().filter(|candidate| *candidate != tier) {
+                for member in members.iter().filter(|m| m.holds(role, Some(fallback))) {
                     if self.can_take_work(member)? && !(blind && self.member_blocks_blind(member)) {
-                        return Ok(Route { role, tier: Some(lower), asked: Some(asked) });
+                        return Ok(Route { role, tier: Some(fallback), asked: Some(asked) });
                     }
                 }
             }
@@ -67,6 +71,7 @@ impl Board {
     pub(super) fn can_take_work(&self, member: &Member) -> Result<bool, BoardError> {
         Ok(!member.left
             && member.role.holds_work()
+            && !self.is_quota_reserved(member)
             && self.slot_is_free(member)?
             && self.availability(member)? == Availability::Available)
     }
@@ -154,9 +159,12 @@ impl Board {
 
     /// Re-evaluates routes on all waiting routed tasks and dispatches at most one FIFO task
     /// to every free taking slot in `project_id` (`A2-01`).
-    pub(super) fn dispatch_all_free_slots(&self, project_id: i64) -> Result<(), BoardError> {
-        self.release_unstarted(project_id)?;
-        self.dispatch_waiting(project_id)
+    pub fn dispatch_all_free_slots(&self, project_id: i64) -> Result<(), BoardError> {
+        // Capacity updates can arrive outside a board mutation. Claim slots and send briefs together.
+        self.ledger.atomic(|| {
+            self.release_unstarted(project_id)?;
+            self.dispatch_waiting(project_id)
+        })
     }
 
     pub(super) fn dispatch_waiting(&self, project_id: i64) -> Result<(), BoardError> {

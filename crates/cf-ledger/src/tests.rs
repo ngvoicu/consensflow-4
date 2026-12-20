@@ -5111,6 +5111,67 @@ fn native_specs_crud_isolation_criteria_recheck_links_pause_wins_and_cleanup() {
     assert_eq!(store.conn().prepare("PRAGMA foreign_key_check").unwrap().query_map([], |_| Ok(())).unwrap().count(), 0);
 }
 
+#[test]
+fn quota_thresholds_are_sorted_independent_and_persistent_on_schema_47() {
+    use cf_proto::QuotaThresholdRule;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("quota.sqlite3");
+    let mut work = QuotaThresholdRule { scope_key: "codex:work".into(), enabled: true, threshold_pct: 90 };
+    let home = QuotaThresholdRule { scope_key: "codex:home".into(), enabled: true, threshold_pct: 80 };
+    {
+        let store = Ledger::open(&path).unwrap();
+        assert!(store.quota_thresholds().unwrap().is_empty());
+        assert_eq!(store.quota_threshold_set(&work).unwrap(), [work.clone()]);
+        assert_eq!(store.quota_threshold_set(&home).unwrap(), [home.clone(), work.clone()]);
+    }
+    {
+        let store = Ledger::open(&path).unwrap();
+        assert_eq!(store.quota_thresholds().unwrap(), [home.clone(), work.clone()]);
+        work.threshold_pct = 85;
+        assert_eq!(store.quota_threshold_set(&work).unwrap(), [home.clone(), work.clone()]);
+        work.enabled = false;
+        assert_eq!(store.quota_threshold_set(&work).unwrap(), [home.clone(), work.clone()]);
+        for (key, pct) in [("", 90), ("bad key", 80), ("codex:work", 0), ("codex:home", 100)] {
+            let invalid = QuotaThresholdRule { scope_key: key.into(), enabled: false, threshold_pct: pct };
+            assert!(store.quota_threshold_set(&invalid).is_err());
+        }
+    }
+    let store = Ledger::open(&path).unwrap();
+    assert_eq!(store.quota_thresholds().unwrap(), [home, work]);
+    assert_eq!(SCHEMA_VERSION, 47);
+    assert_eq!(store.conn().query_row("PRAGMA user_version", [], |row| row.get::<_, i64>(0)).unwrap(), 47);
+}
+
+#[test]
+fn damaged_quota_settings_are_never_echoed_or_overwritten() {
+    let tmp = tempfile::tempdir().unwrap();
+    let store = Ledger::open(&tmp.path().join("quota.sqlite3")).unwrap();
+    let rule = cf_proto::QuotaThresholdRule { scope_key: "codex:work".into(), enabled: true, threshold_pct: 90 };
+    for raw in [
+        "invalid JSON",
+        r#"[{"scopeKey":"private","enabled":true,"thresholdPct":100}]"#,
+        r#"[{"scopeKey":"private","thresholdPct":80},{"scopeKey":"private","thresholdPct":90}]"#,
+    ] {
+        store.exec("INSERT OR REPLACE INTO app_settings VALUES ('quota_thresholds', ?1)", [raw]).unwrap();
+        assert_eq!(store.quota_thresholds_for_startup().unwrap(), None);
+        for error in [store.quota_thresholds().unwrap_err(), store.quota_threshold_set(&rule).unwrap_err()] {
+            assert!(!error.to_string().contains(raw));
+            assert!(!error.to_string().contains("private"));
+        }
+        let saved: String = store
+            .conn()
+            .query_row("SELECT value FROM app_settings WHERE key = 'quota_thresholds'", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(saved, raw);
+    }
+    store.exec("UPDATE app_settings SET value = X'FF' WHERE key = 'quota_thresholds'", []).unwrap();
+    assert_eq!(store.quota_thresholds_for_startup().unwrap(), None);
+    assert!(store.quota_threshold_set(&rule).is_err());
+    store.exec("DROP TABLE app_settings", []).unwrap();
+    assert!(store.quota_thresholds_for_startup().is_err());
+}
+
 /// Per-host `app_settings['host_capabilities']`: defaults on missing row, atomic patch bumping
 /// `revision` only on change, unknown JSON key preservation, reopen persistence, and safe read /
 /// guarded write handling for malformed or non-text values.

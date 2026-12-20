@@ -127,6 +127,7 @@ impl HostIdentity {
             PROJECT_MEMORY_CAPABILITY.to_owned(),
             TASK_CHECKS_CAPABILITY.to_owned(),
             HOST_CAPABILITIES_CAPABILITY.to_owned(),
+            cf_proto::QUOTA_THRESHOLDS_CAPABILITY.to_owned(),
             BROWSER_USE_CAPABILITY.to_owned(),
             COMPUTER_USE_CAPABILITY.to_owned(),
             COMPUTER_USE_EXTENDED_CAPABILITY.to_owned(),
@@ -464,6 +465,7 @@ impl HostServer {
                         tokio::runtime::Handle::current(),
                     )
                     .map_err(|e| ServerError::Board(e.to_string()))?;
+                    tokio::spawn(Arc::clone(&runtime).monitor_quota(self.shutdown_tx.subscribe()));
                     tokio::spawn(Arc::clone(&runtime).run(self.shutdown_tx.subscribe()));
                     Some(runtime)
                 }
@@ -605,6 +607,9 @@ pub(crate) fn persons_alone(req: &HostRequest) -> bool {
         | HostRequest::FsCheck { .. }
         | HostRequest::LoginPaneSpawn { .. }
         | HostRequest::UpdateReadiness
+        | HostRequest::QuotaStatusGet
+        | HostRequest::QuotaThresholdSet { .. }
+        | HostRequest::QuotaRefresh { .. }
         | HostRequest::HostCapabilitiesGet
         | HostRequest::HostCapabilitiesSet { .. }
         | HostRequest::HostCapabilitiesVerify
@@ -1589,6 +1594,34 @@ async fn handle_client(stream: Accepted, mut principal: CallerPrincipal, ctx: Ar
                 });
                 continue;
             }
+            req @ (HostRequest::QuotaStatusGet
+            | HostRequest::QuotaThresholdSet { .. }
+            | HostRequest::QuotaRefresh { .. }) => {
+                if member_scoped {
+                    HostResponse::Error {
+                        code: HostErrorCode::NotAllowed.as_str().into(),
+                        message: "Only the person can inspect quota.".into(),
+                    }
+                } else if let Some(board) = board.clone() {
+                    let tx = ctrl_tx.clone();
+                    tokio::spawn(async move {
+                        let res =
+                            tokio::task::spawn_blocking(move || board.quota_request(req)).await.unwrap_or_else(|_| {
+                                HostResponse::Error {
+                                    code: HostErrorCode::BoardFailed.as_str().into(),
+                                    message: "Could not read quota.".into(),
+                                }
+                            });
+                        let _ = tx.send(WireFrame::Response { id, res }).await;
+                    });
+                    continue;
+                } else {
+                    HostResponse::Error {
+                        code: HostErrorCode::NoBoard.as_str().into(),
+                        message: "This host runs no board.".into(),
+                    }
+                }
+            }
             req @ (HostRequest::HostCapabilitiesGet
             | HostRequest::HostCapabilitiesSet { .. }
             | HostRequest::HostCapabilitiesVerify
@@ -1721,6 +1754,7 @@ async fn handle_client(stream: Accepted, mut principal: CallerPrincipal, ctx: Ar
 /// (`T-1512`, `m-5611`).
 #[derive(Default)]
 struct GlobalSubscriptions {
+    quota: Option<tokio::task::JoinHandle<()>>,
     lease: Option<tokio::task::JoinHandle<()>>,
     browser_auth: Option<tokio::task::JoinHandle<()>>,
     board: Option<tokio::task::JoinHandle<()>>,
@@ -1767,6 +1801,23 @@ impl GlobalSubscriptions {
                 }
             }
         }));
+        self.quota = board.map(|board| {
+            let mut changes = board.subscribe_quota();
+            let board = Arc::clone(board);
+            let out = ctrl_tx.clone();
+            tokio::spawn(async move {
+                loop {
+                    let view = match changes.recv().await {
+                        Ok(view) => view,
+                        Err(broadcast::error::RecvError::Lagged(_)) => board.current_quota(),
+                        Err(broadcast::error::RecvError::Closed) => break,
+                    };
+                    if out.send(WireFrame::Event { ev: HostEvent::QuotaChanged { view } }).await.is_err() {
+                        break;
+                    }
+                }
+            })
+        });
         self.board = board.map(|board| {
             let mut changes = board.subscribe();
             let board = Arc::clone(board);
@@ -1796,6 +1847,9 @@ impl GlobalSubscriptions {
             task.abort();
         }
         if let Some(task) = self.browser_auth.take() {
+            task.abort();
+        }
+        if let Some(task) = self.quota.take() {
             task.abort();
         }
         if let Some(task) = self.board.take() {

@@ -483,7 +483,7 @@ fn mid_session_staffing_team_news_and_grouped_coordinator_reads() {
     assert_eq!(member_shown(&scene, "chief").pane_id.as_deref(), Some(chief_pane.as_str()), "Chief must not restart");
     let c2 = scene.out("chief-t2.txt");
     assert!(c2.contains("The team changed since you last saw it:"), "{c2}");
-    assert!(c2.contains("+ @lead1: lead on scripted"), "{c2}");
+    assert!(c2.contains("+ @lead1: lead\n") && !c2.contains("scripted"), "{c2}");
     assert!(c2.contains("Your role brief changed with them: read it again."), "{c2}");
     let (ok, chief_role_with_lead, err) = scene.cf4_as_raw("chief", &["role"]);
     assert!(ok, "{err}");
@@ -519,10 +519,10 @@ fn mid_session_staffing_team_news_and_grouped_coordinator_reads() {
     assert_eq!(member_shown(&scene, "lead1").pane_id.as_deref(), Some(lead_pane.as_str()), "Lead must not restart");
 
     let l2 = scene.out("lead-t2.txt");
-    assert!(l2.contains("+ @w1: worker (standard) on scripted"), "{l2}");
+    assert!(l2.contains("+ @w1: worker (standard)\n") && !l2.contains("scripted"), "{l2}");
     assert!(l2.contains("Your role brief changed with them: read it again."), "{l2}");
     let c3 = scene.out("chief-t3.txt");
-    assert!(c3.contains("+ @w1: worker (standard) on scripted"), "{c3}");
+    assert!(c3.contains("+ @w1: worker (standard)\n") && !c3.contains("scripted"), "{c3}");
     assert!(c3.contains("Your role brief changed with them: read it again."), "{c3}");
     let (ok, lead_role_with_w1, err) = scene.cf4_as_raw("lead1", &["role"]);
     assert!(ok, "{err}");

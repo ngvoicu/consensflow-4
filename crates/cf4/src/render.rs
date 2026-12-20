@@ -104,7 +104,7 @@ fn member_status(member: &MemberView, held_tasks: &[&TaskView], reader: Reader, 
             let detail = if member.stopped {
                 "paused by person".to_owned()
             } else if let Some(status) = member.status.as_ref() {
-                osc_status_words(status)
+                osc_status_words(status, reader)
             } else if member.running {
                 reports_nothing(reader.screen_of(&member.name, None))
             } else if is_held {
@@ -449,7 +449,7 @@ fn reports_nothing(screen: Option<String>) -> String {
     }
 }
 
-fn osc_status_words(status: &cf_proto::Osc7501Record) -> String {
+fn osc_status_words(status: &cf_proto::Osc7501Record, reader: Reader) -> String {
     let mut word = match status.state {
         ProgramState::Idle => "idle",
         ProgramState::Working => "working",
@@ -460,7 +460,7 @@ fn osc_status_words(status: &cf_proto::Osc7501Record) -> String {
     .to_owned();
     // What it said while working stays behind once it is idle: said only while it stands (the app's words too).
     let stands = matches!(status.state, ProgramState::Working | ProgramState::Blocked | ProgramState::Error);
-    if let Some(msg) = status.msg.as_deref().filter(|msg| stands && !msg.is_empty()) {
+    if let Some(msg) = status.msg.as_deref().filter(|msg| reader.person && stands && !msg.is_empty()) {
         let _ = write!(word, ": {msg}");
     }
     word
@@ -490,7 +490,7 @@ fn terminal_status(
             "not started".to_owned()
         };
     };
-    osc_status_words(status)
+    osc_status_words(status, reader)
 }
 
 /// Said of a Stop that did not see everything end.
@@ -668,6 +668,11 @@ fn task_line(task: &TaskView, members: &[MemberView], tasks: &[TaskView], reader
                     cf_proto::SlotWait::Blocked { member } => {
                         waits.push(format!("{member} blocked"));
                     }
+                    cf_proto::SlotWait::QuotaThreshold { member } => waits.push(if reader.person {
+                        format!("{member} at quota threshold")
+                    } else {
+                        "waiting for an available slot".to_owned()
+                    }),
                     cf_proto::SlotWait::Empty => {
                         if let Some(route) = &task.routed {
                             waits.push(format!("empty {} slot", route_slot_label(route)));
@@ -719,8 +724,16 @@ fn task_line(task: &TaskView, members: &[MemberView], tasks: &[TaskView], reader
     line
 }
 
+fn quota_wait(member: &str, reader: Reader) -> String {
+    if reader.person {
+        format!("It waits because {member} reached the quota threshold.")
+    } else {
+        "It waits for an available slot.".to_owned()
+    }
+}
+
 /// Why a task in `name`'s line waits there.
-fn waits_in_line_for(task: &TaskView, name: &str, now_ms: u64) -> String {
+fn waits_in_line_for(task: &TaskView, name: &str, reader: Reader, now_ms: u64) -> String {
     match &task.slot_wait {
         Some(cf_proto::SlotWait::Busy { member, holding }) => {
             format!("It waits in line for {member} holding {}.", holding.join(", "))
@@ -736,16 +749,17 @@ fn waits_in_line_for(task: &TaskView, name: &str, now_ms: u64) -> String {
             Some(needs) => format!("It waits on {}, then goes to {name}.", needs.join(", ")),
             None => format!("It waits in line for {name}."),
         },
-        Some(_) => format!("It waits in line for {name}."),
+        Some(cf_proto::SlotWait::QuotaThreshold { member }) => quota_wait(member, reader),
+        Some(cf_proto::SlotWait::Empty) => format!("It waits in line for {name}."),
     }
 }
 
 /// How a task given by role and tier went: to whom, or into whose line; and the tier asked,
 /// when it went to the nearest one held. One given by name says only why it waits in line.
-fn route_line(task: &TaskView, now_ms: u64) -> Option<String> {
+fn route_line(task: &TaskView, reader: Reader, now_ms: u64) -> Option<String> {
     let Some(route) = task.routed.as_ref() else {
         return match (&task.assignee, task.state) {
-            (Some(name), TaskState::Lined) => Some(waits_in_line_for(task, name, now_ms)),
+            (Some(name), TaskState::Lined) => Some(waits_in_line_for(task, name, reader, now_ms)),
             _ => None,
         };
     };
@@ -763,9 +777,14 @@ fn route_line(task: &TaskView, now_ms: u64) -> Option<String> {
                 "It waits for the {slot} slot: {}. It goes to the slot as soon as that pause ends.",
                 board_pause_on(member, *until_ms, now_ms)
             ),
-            Some(cf_proto::SlotWait::Blocked { member }) => format!(
-                "It waits for the {slot} slot: {member} blocked. It goes to the first of them available again, or to another member added there; the tier is not relaxed."
-            ),
+            Some(cf_proto::SlotWait::Blocked { member }) => {
+                let mut wait = format!("It waits for the {slot} slot with {member} blocked.");
+                if route.tier.is_some() {
+                    wait.push_str(" With automatic quota recovery enabled, it may move to the nearest available tier.");
+                }
+                wait
+            }
+            Some(cf_proto::SlotWait::QuotaThreshold { member }) => quota_wait(member, reader),
             Some(cf_proto::SlotWait::Empty) => format!(
                 "It waits for the {slot} slot: no team member holds this slot yet. It goes to the slot's member as soon as one is added."
             ),
@@ -775,7 +794,7 @@ fn route_line(task: &TaskView, now_ms: u64) -> Option<String> {
             },
         },
         (None, _) => return None,
-        (Some(name), TaskState::Lined) => waits_in_line_for(task, name, now_ms),
+        (Some(name), TaskState::Lined) => waits_in_line_for(task, name, reader, now_ms),
         (Some(name), _) => match route.tier {
             Some(_) => format!("Given by role and tier to {name}, a {slot}."),
             None => format!("Given by role to {name}, a {slot}."),
@@ -965,35 +984,12 @@ fn board_filtered(view: &BoardView, reader: Reader, now_ms: u64, task_filter: Op
         } else {
             format!("  holds {}", task_ids(&held))
         };
-        // A member changed while its terminal runs: what is reported is that terminal's, and
-        // it runs what it was started on.
-        let runs_on = match &member.started_on {
-            None => runs_on(member),
-            Some(started_on) => {
-                let next = runs_on(member);
-                let when = if member.restarts_at_rest {
-                    "as soon as its terminal is at rest, on its own conversation"
-                } else {
-                    "from its next start"
-                };
-                format!("{next}, {when}; its terminal runs {started_on}")
-            }
-        };
-        // Pending, whatever asked for it: the change and its target, plus why it waits when known (`SW-02`).
-        let pending_to = member.pending_switch.as_ref().map(|p| p.to.as_str()).or(member.switching_to.as_deref());
-        let pending_why = member
-            .pending_switch
-            .as_ref()
-            .and_then(|p| p.waiting_on.as_deref())
-            .map(str::trim)
-            .filter(|why| !why.is_empty());
-        let runs_on = match (pending_to, pending_why) {
-            (Some(to), Some(why)) => format!("{runs_on}; changes to {to} after this turn ({why})"),
-            (Some(to), None) => format!("{runs_on}; changes to {to} after this turn"),
-            (None, _) => runs_on,
-        };
         let status = member_status(member, &held, reader, now_ms);
-        let _ = write!(out, "  {}  {}  {}  {status}{holds}", member.name, role, runs_on);
+        let _ = write!(out, "  {}  {role}", member.name);
+        if reader.person {
+            let _ = write!(out, "  {}", board_runs_on(member));
+        }
+        let _ = write!(out, "  {status}{holds}");
         // Whether it may be given work (`QM-15`), said once where it is not available: a free
         // worker's status says it already, a stop is said by its status and a paused project by
         // the board's first line.
@@ -1047,7 +1043,8 @@ fn board_filtered(view: &BoardView, reader: Reader, now_ms: u64, task_filter: Op
             let _ =
                 write!(out, "  (try @{name} again now, resuming {task}: cf4 team start {name})", name = member.name);
         }
-        if let Some(note) = &member.note {
+        // The host can include a model chosen in the terminal in this note.
+        if let Some(note) = member.note.as_ref().filter(|_| reader.person) {
             let _ = write!(out, "  note: {note}");
         }
         out.push('\n');
@@ -1313,6 +1310,37 @@ fn models(harness: &str, listing: &cf_proto::ModelListing) -> String {
         out.push('\n');
     }
     out
+}
+
+/// Launch configuration and pending changes shown only on the person's board.
+fn board_runs_on(member: &MemberView) -> String {
+    // A member changed while its terminal runs: what is reported is that terminal's, and
+    // it runs what it was started on.
+    let runs_on = match &member.started_on {
+        None => runs_on(member),
+        Some(started_on) => {
+            let next = runs_on(member);
+            let when = if member.restarts_at_rest {
+                "as soon as its terminal is at rest, on its own conversation"
+            } else {
+                "from its next start"
+            };
+            format!("{next}, {when}; its terminal runs {started_on}")
+        }
+    };
+    // Pending, whatever asked for it: the change and its target, plus why it waits when known (`SW-02`).
+    let pending_to = member.pending_switch.as_ref().map(|p| p.to.as_str()).or(member.switching_to.as_deref());
+    let pending_why = member
+        .pending_switch
+        .as_ref()
+        .and_then(|p| p.waiting_on.as_deref())
+        .map(str::trim)
+        .filter(|why| !why.is_empty());
+    match (pending_to, pending_why) {
+        (Some(to), Some(why)) => format!("{runs_on}; changes to {to} after this turn ({why})"),
+        (Some(to), None) => format!("{runs_on}; changes to {to} after this turn"),
+        (None, _) => runs_on,
+    }
 }
 
 /// What a member runs on: its harness, and its model as its list names it and its effort, where
@@ -1899,7 +1927,7 @@ fn render(channel: Channel, reader: Reader, task_in_full: bool, reply: &BoardRep
             let before_dispatch = matches!(task.state, TaskState::Backlog | TaskState::Lined);
             if before_dispatch && (!task.cancelled_needs.is_empty() || !task.outcome_needs.is_empty()) {
                 out.push_str(&held_needs_lines(task, channel, reader));
-            } else if let Some(route) = route_line(task, now_ms) {
+            } else if let Some(route) = route_line(task, reader, now_ms) {
                 let _ = writeln!(out, "{route}");
             }
             // A task held or blocked after a refusal may be given to another member (`QM-14`).
@@ -2937,6 +2965,24 @@ mod tests {
     }
 
     #[test]
+    fn a_blocked_slot_describes_conditional_fallback_only_for_tiered_roles() {
+        let blocked = |role, tier| TaskView {
+            assignee: None,
+            state: TaskState::Lined,
+            routed: Some(RouteView { role, tier, asked: None, stored_role: None }),
+            slot_wait: Some(cf_proto::SlotWait::Blocked { member: "r1".to_owned() }),
+            ..a_task()
+        };
+        let task = blocked(MemberRole::Reviewer, Some(cf_proto::Tier::Complex));
+        assert_eq!(
+            route_line(&task, Reader::PERSON, NOW).as_deref(),
+            Some("It waits for the complex reviewer slot with r1 blocked. With automatic quota recovery enabled, it may move to the nearest available tier.")
+        );
+        let task = blocked(MemberRole::Lead, None);
+        assert!(!route_line(&task, Reader::PERSON, NOW).unwrap().contains("tier"));
+    }
+
+    #[test]
     fn a_task_waiting_for_a_resting_slot_says_its_board_pause() {
         let route = RouteView {
             role: MemberRole::Reviewer,
@@ -3565,6 +3611,83 @@ mod tests {
     }
 
     #[test]
+    fn only_the_person_sees_launch_details_and_switch_targets_on_the_board() {
+        let lead = MemberView {
+            harness: "codex".into(),
+            model: Some("launch-id".into()),
+            model_name: Some("listed-model".into()),
+            effort: Some("high".into()),
+            started_on: Some("old-model".into()),
+            pending_switch: Some(cf_proto::PendingSwitchView {
+                to: "new-model".into(),
+                skip_history: false,
+                waiting_on: Some("finishing a turn".into()),
+            }),
+            note: Some("Kept model picked via /model: note-model".into()),
+            status: Some(osc(ProgramState::Working, Some("status-model"))),
+            ..a_member("lead1", MemberRole::Lead)
+        };
+        let worker = MemberView {
+            switching_to: Some("legacy-target".into()),
+            model: Some("worker-id".into()),
+            status: Some(osc(ProgramState::Working, Some("worker-model"))),
+            ..worker_member()
+        };
+        let view = BoardView {
+            members: vec![lead, worker],
+            tasks: vec![TaskView { state: TaskState::Working, ..a_task() }],
+            ..a_board()
+        };
+        let owner = board_filtered(&view, Reader::PERSON, NOW, None);
+        assert!(owner.contains("codex (listed-model · high), from its next start; its terminal runs old-model; changes to new-model after this turn (finishing a turn)"), "{owner}");
+        assert!(owner.contains("pi (worker-id); changes to legacy-target after this turn"), "{owner}");
+        assert!(owner.contains("note-model") && owner.contains("status-model") && owner.contains("worker-model"));
+        for role in [MemberRole::Chief, MemberRole::Lead, MemberRole::Counsel] {
+            for channel in [Channel::Cli, Channel::Mcp] {
+                let agent = board_filtered(&view, Reader::of(Some(role), channel), NOW, None);
+                let team = agent.split_once("Team\n").unwrap().1.split_once("Tasks\n").unwrap().0;
+                assert_eq!(team, "  lead1  lead  working\n  w1  standard worker  busy on T-1 (working)\n");
+            }
+        }
+    }
+
+    #[test]
+    fn quota_threshold_waits_are_neutral_for_agents_on_board_and_task_replies() {
+        let named = TaskView {
+            state: TaskState::Lined,
+            needs: None,
+            slot_wait: Some(cf_proto::SlotWait::QuotaThreshold { member: "w1".into() }),
+            ..a_task()
+        };
+        let routed = TaskView {
+            assignee: None,
+            routed: Some(RouteView {
+                role: MemberRole::Worker,
+                tier: Some(cf_proto::Tier::Standard),
+                asked: None,
+                stored_role: None,
+            }),
+            ..named.clone()
+        };
+        for task in [named, routed] {
+            let view = BoardView { tasks: vec![task.clone()], ..a_board() };
+            let reply = BoardReply::Task { task };
+            let owner = board_filtered(&view, Reader::PERSON, NOW, None);
+            assert!(owner.contains("(w1 at quota threshold)"), "{owner}");
+            let detail = render(Channel::Cli, Reader::PERSON, true, &reply, NOW);
+            assert!(detail.contains("w1 reached the quota threshold"), "{detail}");
+            for role in [MemberRole::Chief, MemberRole::Lead, MemberRole::Counsel] {
+                let reader = Reader::of(Some(role), Channel::Mcp);
+                for text in [board_filtered(&view, reader, NOW, None), render(Channel::Mcp, reader, true, &reply, NOW)]
+                {
+                    assert!(text.contains("(waiting for an available slot)"), "{text}");
+                    assert!(!text.contains("quota") && !text.contains("threshold"), "{text}");
+                }
+            }
+        }
+    }
+
+    #[test]
     fn a_waiting_task_says_waiting_for_answer() {
         assert_eq!(state_word(TaskState::Waiting), "waiting for answer");
         let shown = reply(&BoardReply::Task { task: TaskView { state: TaskState::Waiting, ..a_task() } });
@@ -3672,17 +3795,21 @@ mod tests {
             checks: Vec::new(),
             blind: false,
         };
-        assert_eq!(route_line(&base, 0), None);
-        assert_eq!(route_line(&TaskView { state: TaskState::Backlog, ..base.clone() }, 0), None);
+        assert_eq!(route_line(&base, Reader::PERSON, 0), None);
+        assert_eq!(route_line(&TaskView { state: TaskState::Backlog, ..base.clone() }, Reader::PERSON, 0), None);
         let cancelled = reply(&BoardReply::Task { task: base.clone() });
         assert!(!cancelled.contains("It waits in line"), "{cancelled}");
         assert_eq!(
-            route_line(&TaskView { state: TaskState::Lined, ..base.clone() }, 0).as_deref(),
+            route_line(&TaskView { state: TaskState::Lined, ..base.clone() }, Reader::PERSON, 0).as_deref(),
             Some("It waits in line for the complex reviewer slot.")
         );
         assert_eq!(
-            route_line(&TaskView { state: TaskState::Lined, needs: Some(vec!["T-1".to_owned()]), ..base }, 0)
-                .as_deref(),
+            route_line(
+                &TaskView { state: TaskState::Lined, needs: Some(vec!["T-1".to_owned()]), ..base },
+                Reader::PERSON,
+                0
+            )
+            .as_deref(),
             Some("It waits on T-1, then goes to the complex reviewer slot.")
         );
     }
@@ -3735,11 +3862,11 @@ mod tests {
         };
         let said = [
             ("chief", "  blocked: out of credit · retrying now"),
-            ("w1", "  pi  blocked: usage limit · holds T-1 · retry 16:25 UTC"),
-            ("w2", "  pi  resting: model unavailable · until 16:25 UTC"),
-            ("w3", "  pi  resting: after errors · until Thu 09:00 UTC"),
-            ("w4", "  pi  blocked: usage limit"),
-            ("w5", "  pi  stopping: T-5 moves to @w2 once its run's end is proven"),
+            ("w1", "  blocked: usage limit · holds T-1 · retry 16:25 UTC"),
+            ("w2", "  resting: model unavailable · until 16:25 UTC"),
+            ("w3", "  resting: after errors · until Thu 09:00 UTC"),
+            ("w4", "  blocked: usage limit"),
+            ("w5", "  stopping: T-5 moves to @w2 once its run's end is proven"),
             ("lead1", "  stopping: waits for its run to end"),
         ];
         let readers =
@@ -3853,7 +3980,7 @@ mod tests {
             (ProgramState::Idle, "idle"),
             (ProgramState::Done, "idle (turn ended)"),
         ] {
-            assert_eq!(osc_status_words(&osc(state, Some("building"))), shown);
+            assert_eq!(osc_status_words(&osc(state, Some("building")), Reader::PERSON), shown);
         }
     }
 
@@ -3870,7 +3997,10 @@ mod tests {
         let said = reply(&BoardReply::Task { task: lined.clone() });
         assert!(said.contains("T-1  in line  ar1  Say hi  (board pause on ar1)\n"), "{said}");
         assert!(said.contains("It waits in line for ar1 (board pause on ar1).\n"), "{said}");
-        assert_eq!(route_line(&TaskView { state: TaskState::Queued, slot_wait: None, ..lined.clone() }, 0), None);
+        assert_eq!(
+            route_line(&TaskView { state: TaskState::Queued, slot_wait: None, ..lined.clone() }, Reader::PERSON, 0),
+            None
+        );
 
         let after = TaskView {
             id: "T-2".to_owned(),
@@ -3884,7 +4014,7 @@ mod tests {
         let said = reply(&BoardReply::Task { task: after.clone() });
         assert!(said.starts_with("T-2  in line  after T-1  Say hi  (needs T-1)\n"), "{said}");
         assert!(said.contains("Continues: T-1\n") && !said.contains("nobody"), "{said}");
-        assert_eq!(route_line(&after, 0), None);
+        assert_eq!(route_line(&after, Reader::PERSON, 0), None);
     }
 
     fn rules_view(all: &str, roles: &[(MemberRole, &str)]) -> GlobalRulesView {
@@ -4574,9 +4704,10 @@ mod tests {
                         Some(own) => ("held", format!("held: {own}  ")),
                         None => ("busy", String::new()),
                     };
+                    let runs_on = if person { "  pi" } else { "" };
                     let want = format!(
-                        "  w1  standard worker  pi  {is} on T-1, T-2 ({})  {held}board link {word} on T-2{more} · {none}\n  \
-                         w2  standard worker  pi  held on T-3 ({})  board link {word} on T-3{more} · {look}\n",
+                        "  w1  standard worker{runs_on}  {is} on T-1, T-2 ({})  {held}board link {word} on T-2{more} · {none}\n  \
+                         w2  standard worker{runs_on}  held on T-3 ({})  board link {word} on T-3{more} · {look}\n",
                         runs("w1"),
                         runs("w2"),
                     );
@@ -4637,6 +4768,7 @@ mod tests {
         for person in [true, false] {
             let reader = if person { Reader::PERSON } else { Reader::of(Some(MemberRole::Lead), Channel::Mcp) };
             let none = if person { NO_SCREEN } else { NO_SCREEN_FOR_AN_AGENT };
+            let runs_on = if person { "  pi" } else { "" };
             let (reports, check) = if person {
                 ("reports nothing; see: cf4 screen w1 T-2", "check its prompt: cf4 screen w1 T-2")
             } else {
@@ -4706,7 +4838,8 @@ mod tests {
                         let mut second_line = format!(
                             "    T-2's terminal: {}",
                             match second {
-                                Second::Status => "blocked: approve the edit",
+                                Second::Status if person => "blocked: approve the edit",
+                                Second::Status => "blocked",
                                 // Listed with its pane, and not running: it ended, its last screen kept.
                                 Second::Exited => "ended",
                                 Second::Unsent | Second::Linked => reports,
@@ -4756,7 +4889,8 @@ mod tests {
                         } else {
                             format!("held: {}", board_link_reason(&first_link, "w1", person, false))
                         };
-                        let want = format!("  w1  standard worker  pi  held on T-1, T-2  {first_said}\n{second_line}");
+                        let want =
+                            format!("  w1  standard worker{runs_on}  held on T-1, T-2  {first_said}\n{second_line}");
                         assert_eq!(after, want, "{case}");
 
                         // Each thing is said once, of its own terminal; no screen of the first's.
@@ -4844,7 +4978,7 @@ mod tests {
             };
             let view = BoardView { members: vec![starting], tasks: vec![task("T-1")], ..a_board() };
             let team = team_of(&board_as(&view, reader, 0));
-            assert_eq!(team, "  w1  standard worker  pi  busy on T-1 (starting)\n", "person={person}");
+            assert_eq!(team, format!("  w1  standard worker{runs_on}  busy on T-1 (starting)\n"), "person={person}");
         }
     }
 
@@ -5005,14 +5139,11 @@ mod tests {
             let other = if reader.person {
                 "  limit: Rate limited by provider on T-2  (try @w2 again now, resuming T-2: cf4 team start w2)"
             } else {
-                "  pi  available"
+                "  available"
             };
             assert!(line("  w2").ends_with(other), "{text}");
             // A usage block beside it: no Start offered, to anyone.
-            assert!(
-                line("  w3").contains("  pi  blocked: usage limit") && !line("  w3").contains("team start"),
-                "{text}"
-            );
+            assert!(line("  w3").contains("  blocked: usage limit") && !line("  w3").contains("team start"), "{text}");
             line("  w1")
         };
         let agent = Reader::of(Some(MemberRole::Lead), Channel::Cli);
@@ -5189,20 +5320,20 @@ mod tests {
         assert_eq!(
             agent,
             [
-                "  chief  chief  pi  reports nothing  board link lost · only the user can inspect the \
+                "  chief  chief  reports nothing  board link lost · only the user can inspect the \
                  terminal",
-                "  w1  standard worker  pi  busy on T-1, T-2 (reports nothing)  board link connected on T-1: its first \
+                "  w1  standard worker  busy on T-1, T-2 (reports nothing)  board link connected on T-1: its first \
                  message is not read yet  board link restart held on T-2: its previous terminal could not be confirmed \
                  stopped · only the user can stop all its terminals and start it again after the board confirms all \
                  have stopped",
-                "  w2  standard worker  pi  held on T-3, T-4, T-5 (reports nothing)  2 unread  held: you have unsent \
+                "  w2  standard worker  held on T-3, T-4, T-5 (reports nothing)  2 unread  held: you have unsent \
                  text in its terminal  board link restart failed on T-5 · no screen is available; only the user can \
                  check this member's status and holds on the Board",
                 "    T-3's terminal: reports nothing  held: you have unsent text in its terminal  board link held on T-3: \
                  the board typed its first message but did not enter it · only the user can inspect the terminal",
                 "    T-4's terminal: reports nothing  board link lost on T-4 · only the user can inspect the terminal",
                 &format!(
-                    "  w3  standard worker  pi  held on T-6, T-7 (reports nothing)  held: you have unsent text in its \
+                    "  w3  standard worker  held on T-6, T-7 (reports nothing)  held: you have unsent text in its \
                      terminal  board link lost on T-7 · {restart}"
                 ),
             ]
@@ -5536,12 +5667,12 @@ mod tests {
                 &BoardReply::Board { board: view.clone() },
                 NOW,
             );
-            assert_eq!(line(&agent, "  fe2  "), "  fe2  standard worker  pi  blocked: usage limit · retry 16:25 UTC");
+            assert_eq!(line(&agent, "  fe2  "), "  fe2  standard worker  blocked: usage limit · retry 16:25 UTC");
             assert!(
                 line(&agent, "  w3  ").contains("  blocked: usage limit · holds T-9  board link lost on T-9"),
                 "{agent}"
             );
-            assert_eq!(line(&agent, "  w5  "), "  w5  standard worker  pi  error on T-12 (error: 429)");
+            assert_eq!(line(&agent, "  w5  "), "  w5  standard worker  error on T-12");
             assert_eq!(line(&agent, "  T-21  "), "  T-21  working  w4  Do T-21  (moved from @fe2 · moved by the user)");
             let t9 = line(&agent, "  T-9  ");
             assert!(

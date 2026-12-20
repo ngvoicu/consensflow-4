@@ -6,7 +6,7 @@
 //! project's own folder, which the person trusts in Claude Code once, as for their own use. A
 //! team member acts without asking first, in Claude Code's own mode for it.
 
-mod quota;
+pub mod quota;
 mod record;
 
 use crate::{
@@ -68,7 +68,9 @@ const FLAGS: &[Flag] = &[
               (the whole team, the first time), and a word to read its role brief first where its \
               session was not given it as it is now, whether the person typed or the board did; it asks \
               the board nothing between turns, so an idle member stays idle. For a task only, ask Claude Code to \
-              leave the session paused when a usage limit resets. No Stop hook (replies are read from \
+              leave the session paused when a usage limit resets. StopFailure reports refusals. The \
+              status line reads subscription usage and forwards an existing command when supported. \
+              No Stop hook (replies are read from \
               Claude Code's transcript). A file, so that a Windows batch launcher's `cmd.exe` sees \
               no JSON quotes. Claude Code takes one --settings, the last: the team member's own \
               (inline, or the file it names, read at each launch and never written) is these \
@@ -208,6 +210,56 @@ impl crate::models::Exchange for ModelsAsked {
     }
 }
 
+/// The CLI forwards the status-line input and output verbatim when this command is present.
+pub const USER_STATUSLINE_CMD: &str = "CF4_USER_STATUSLINE_CMD";
+
+fn status_line_command(cf4: &std::path::Path, windows: bool) -> Option<String> {
+    let path = cf4.to_str()?;
+    if !windows {
+        return Some(format!("{} session-role --status-line", crate::sh_quoted(path)));
+    }
+    // Claude may use either Git Bash or PowerShell. Use forward slashes and avoid interpolation
+    // by either outer shell. PowerShell needs its call operator for a quoted executable.
+    let path = path.replace('\\', "/");
+    if path.contains(['"', '$', '`', '!', '\r', '\n']) {
+        return None;
+    }
+    let path = path.replace('\'', "''");
+    Some(format!(r#"powershell.exe -NoProfile -NonInteractive -Command "& '{path}' session-role --status-line""#))
+}
+
+/// A member's explicit command takes precedence over the user's. Keep its presentation options.
+/// Leave unknown formats, unreadable settings and existing wrappers alone.
+fn wrap_status_line(
+    member: &MemberLaunch<'_>,
+    settings: &mut serde_json::Value,
+    env: &mut Vec<(String, String)>,
+) -> Option<()> {
+    let command = status_line_command(member.cf4, cfg!(windows))?;
+    let existing = match settings.get("statusLine") {
+        Some(own) => Some(own.clone()),
+        None => crate::session_role::own_object(member.global_settings, true)?.remove("statusLine"),
+    };
+    let mut line = match existing {
+        Some(line) => {
+            if line["type"] != "command" || line.get("args").is_some() {
+                return None;
+            }
+            let original = line["command"].as_str()?;
+            if original.trim().is_empty() || original.contains("session-role --status-line") || original.contains('\0')
+            {
+                return None;
+            }
+            env.push((USER_STATUSLINE_CMD.to_owned(), original.to_owned()));
+            line
+        }
+        None => serde_json::json!({"type": "command"}),
+    };
+    line["command"] = command.into();
+    settings["statusLine"] = line;
+    Some(())
+}
+
 /// The settings a launch adds (`--settings <launch folder>/settings.json`): bypassPermissions
 /// without its one-time acceptance dialog. A `PreToolUse` hook keeps the board's
 /// tools from Claude Code's sub-agents, which share this terminal's MCP servers (their events
@@ -270,6 +322,13 @@ fn settings_json(
     }
     let cf4 = member.cf4;
     let mut groups = Vec::new();
+    let failure = if windows {
+        serde_json::json!({"type":"command", "command":cf4.to_string_lossy(), "args":["session-role","--stop-failure"], "timeout":5})
+    } else {
+        let command = format!("{} session-role --stop-failure", crate::sh_quoted(&cf4.to_string_lossy()));
+        serde_json::json!({"type":"command", "command":command, "timeout":5})
+    };
+    groups.push(("StopFailure", serde_json::json!({"matcher":"", "hooks":[failure]})));
     let guard = if windows {
         Some(crate::session_role::exec_guard_group(cf4, BOARD_MCP_MATCHER))
     } else {
@@ -336,6 +395,11 @@ impl Harness for Claude {
 
     fn flags(&self) -> &'static [Flag] {
         FLAGS
+    }
+
+    fn global_settings(&self, env: &crate::HostEnv<'_>) -> Option<std::path::PathBuf> {
+        let dir = env.path("CLAUDE_CONFIG_DIR").unwrap_or_else(|| env.profile_or_home().join(".claude"));
+        Some(dir.join("settings.json"))
     }
 
     /// The file a member's own `--settings` names, merged with the launch's (`settings_json`).
@@ -495,10 +559,15 @@ impl Harness for Claude {
         if caps.claude.no_chrome {
             args.push("--no-chrome".to_owned());
         }
+        let mut env = member.agent_env.to_vec();
         let (theirs, own_args) = crate::own_settings_arg(&self.pick_flags(), member.args);
         {
-            let theirs = theirs.and_then(|value| crate::own_settings_object(&value, member.own_settings));
-            let settings = settings_json(member, cfg!(windows), theirs.unwrap_or_default(), &caps.claude);
+            let own = theirs.as_ref().and_then(|value| crate::own_settings_object(value, member.own_settings));
+            let readable = theirs.is_none() || own.is_some();
+            let mut settings = settings_json(member, cfg!(windows), own.unwrap_or_default(), &caps.claude);
+            if readable {
+                wrap_status_line(member, &mut settings, &mut env);
+            }
             // In a file of the launch's own, as `mcp.json` and `role.md` are: a Windows batch
             // launcher's `cmd.exe` sees no JSON quotes on the command line.
             let path = member.launch_dir.join("settings.json");
@@ -535,7 +604,7 @@ impl Harness for Claude {
             program: "claude".to_owned(),
             args,
             // Claude Code hands its own environment to the commands the agent runs.
-            env: member.agent_env.to_vec(),
+            env,
             files,
             door: DeliveryDoor::TypedLine { enter_after_ms: 300 },
             status: StatusSource { settle_ms: 500, first_turn_within_ms: 0, passive_permission_block: None },
@@ -680,16 +749,20 @@ mod tests {
     /// hooks injected so user hooks stay intact).
     fn bypass_settings(windows: bool) -> serde_json::Value {
         let mut guard = serde_json::json!({ "type": "command", "timeout": 5 });
+        let mut failure = serde_json::json!({ "type": "command", "timeout": 5 });
         let mut perm = serde_json::json!({
             "type": "command",
             "timeout": crate::session_role::PERMISSION_HOOK_TIMEOUT_SECS,
         });
         if windows {
+            failure["command"] = "/bin/cf4".into();
+            failure["args"] = serde_json::json!(["session-role", "--stop-failure"]);
             guard["command"] = "/bin/cf4".into();
             guard["args"] = serde_json::json!(["session-role", "--guard"]);
             perm["command"] = "/bin/cf4".into();
             perm["args"] = serde_json::json!(["session-role", "--permission-timeout"]);
         } else {
+            failure["command"] = "'/bin/cf4' session-role --stop-failure".into();
             guard["command"] = "'/bin/cf4' session-role --guard".into();
             perm["command"] = "'/bin/cf4' session-role --permission-timeout".into();
         }
@@ -697,10 +770,18 @@ mod tests {
             "permissions": { "defaultMode": "bypassPermissions" },
             "skipDangerousModePermissionPrompt": true,
             "hooks": {
+                "StopFailure": [{ "matcher": "", "hooks": [failure] }],
                 "PreToolUse": [{ "matcher": "^mcp__cf-board__", "hooks": [guard] }],
                 "PermissionRequest": [{ "matcher": "", "hooks": [perm] }],
             },
         })
+    }
+
+    fn wrapped_settings() -> serde_json::Value {
+        let mut settings = bypass_settings(cfg!(windows));
+        let command = status_line_command(Path::new("/bin/cf4"), cfg!(windows)).unwrap();
+        settings["statusLine"] = serde_json::json!({"type":"command","command":command});
+        settings
     }
 
     /// The events a launch's settings hook, in order of name.
@@ -728,7 +809,7 @@ mod tests {
         assert_eq!(mode, Some("bypassPermissions"), "{:?}", spec.args);
         let settings = spec.args.iter().position(|arg| arg == "--settings").map(|at| spec.args[at + 1].clone());
         assert_eq!(settings, Some(settings_path()));
-        assert_eq!(settings_of(&spec), bypass_settings(cfg!(windows)));
+        assert_eq!(settings_of(&spec), wrapped_settings());
         // A member's own old arguments that would make it ask, or replace the role's file, are
         // kept as they were given (`m-3434`), and dropped from its launch only.
         for own in [
@@ -775,6 +856,7 @@ mod tests {
                 "SessionStart": [his.clone()],
                 "UserPromptSubmit": [his_prompt.clone()],
                 "Stop": his_stop.clone(),
+                "StopFailure": his_stop.clone(),
             },
         })
         .to_string();
@@ -817,6 +899,7 @@ mod tests {
                     ("PreToolUse", ["session-role", "--guard"]),
                     ("PermissionRequest", ["session-role", "--permission-timeout"]),
                     ("SessionStart", ["session-role", "--quiet"]),
+                    ("StopFailure", ["session-role", "--stop-failure"]),
                     ("UserPromptSubmit", ["session-role", "--turn"]),
                 ] {
                     let ours = &hooks[event][0]["hooks"][0];
@@ -831,6 +914,7 @@ mod tests {
                 assert_eq!(hooks["SessionStart"][1], his);
                 assert_eq!(hooks["UserPromptSubmit"][1], his_prompt);
                 assert_eq!(hooks["Stop"], his_stop);
+                assert_eq!(hooks["StopFailure"][1], his_stop[0]);
             }
         }
         // Theirs where they cannot be read as settings: the board's alone, theirs not passed on.
@@ -890,7 +974,7 @@ mod tests {
             ]
         );
         assert_eq!(spec.files.len(), 3);
-        assert_eq!(settings_of(&spec), bypass_settings(cfg!(windows)));
+        assert_eq!(settings_of(&spec), wrapped_settings());
         assert_eq!(spec.files[0].path, Path::new("/launch/w1/mcp.json"));
         assert_eq!(
             spec.files[1],
@@ -999,12 +1083,69 @@ mod tests {
             let starts = settings["hooks"]["SessionStart"].as_array().expect("SessionStart hooks");
             assert_eq!(starts.len(), 1, "{settings}");
             assert!(settings.get("autoContinueAtUsageLimit").is_none());
-            // The guard, permission timeout, and SessionStart hook only: no Stop hook (`ARCH-14`).
-            assert_eq!(hook_events(&settings), ["PermissionRequest", "PreToolUse", "SessionStart"]);
+            // StopFailure reports API failures separately from the normal Stop event.
+            assert_eq!(hook_events(&settings), ["PermissionRequest", "PreToolUse", "SessionStart", "StopFailure"]);
         }
         let none = launched(None);
         assert_eq!(none.conversation, Named::NotKept);
-        assert_eq!(hook_events(&settings_of(&none)), ["PermissionRequest", "PreToolUse"]);
+        assert_eq!(hook_events(&settings_of(&none)), ["PermissionRequest", "PreToolUse", "StopFailure"]);
+    }
+
+    #[test]
+    fn status_line_quotes_executable_paths_for_each_shell() {
+        assert_eq!(
+            status_line_command(Path::new("/app/it's here/cf4"), false).unwrap(),
+            r"'/app/it'\''s here/cf4' session-role --status-line"
+        );
+        let windows = status_line_command(Path::new(r"C:\Program Files\it's here\cf4.exe"), true).unwrap();
+        assert!(windows.ends_with(r#""& 'C:/Program Files/it''s here/cf4.exe' session-role --status-line""#));
+        assert_eq!(status_line_command(Path::new(r"C:\$unsafe\cf4.exe"), true), None);
+    }
+
+    #[test]
+    fn status_line_preserves_the_original_command_and_member_settings_take_precedence() {
+        let home = Path::new("/home/user");
+        assert_eq!(Claude.global_settings(&crate::HostEnv::empty(home)), Some(home.join(".claude/settings.json")));
+        let lookup = |key: &str| (key == "CLAUDE_CONFIG_DIR").then(|| home.join("custom"));
+        assert_eq!(
+            Claude.global_settings(&crate::HostEnv::new(home, &lookup)),
+            Some(home.join("custom/settings.json"))
+        );
+        let global =
+            r#"{"statusLine":{"type":"command","command":"user | line","padding":2},"env":{"PRIVATE":"secret"}}"#;
+        let own = r#"{"statusLine":{"type":"command","command":"member | line","padding":1}}"#;
+        let args = ["--settings".to_owned(), own.to_owned()];
+        for (args, expected, padding) in [(&[][..], "user | line", 2), (&args[..], "member | line", 1)] {
+            let mut member = crate::tests::member_launch(args, false);
+            member.global_settings = crate::OwnSettings::Read(global);
+            let spec = Claude.launch(&member);
+            assert_eq!(spec.env, [(USER_STATUSLINE_CMD.to_owned(), expected.to_owned())]);
+            let settings = settings_of(&spec);
+            assert!(!settings.to_string().contains("secret"));
+            assert!(!settings.to_string().contains(expected));
+            assert_eq!(settings["statusLine"]["padding"], padding);
+            assert!(settings["statusLine"]["command"].as_str().unwrap().contains("session-role --status-line"));
+        }
+    }
+
+    #[test]
+    fn status_line_skips_unreadable_or_unsupported_commands() {
+        for global in [
+            crate::OwnSettings::Unread,
+            crate::OwnSettings::Read("{bad"),
+            crate::OwnSettings::Read(r#"{"statusLine":{"type":"other"}}"#),
+            crate::OwnSettings::Read(r#"{"statusLine":{"type":"command","command":"cf4 session-role --status-line"}}"#),
+        ] {
+            let mut member = crate::tests::member_launch(&[], false);
+            member.global_settings = global;
+            let spec = Claude.launch(&member);
+            assert!(settings_of(&spec).get("statusLine").is_none());
+            assert!(spec.env.is_empty());
+        }
+        let own = r#"{"statusLine":{"type":"command","command":"original","args":["arg"]}}"#;
+        let spec = launch(None, &["--settings".to_owned(), own.to_owned()], None);
+        assert_eq!(settings_of(&spec)["statusLine"]["command"], "original");
+        assert_eq!(settings_of(&spec)["statusLine"]["args"][0], "arg");
     }
 
     /// The hook is a shell's command off Windows, and Claude Code's exec form on Windows, where
@@ -1086,9 +1227,12 @@ mod tests {
                 "timeout": 5,
             }] }])
         );
-        assert_eq!(hook_events(&unkept), ["PermissionRequest", "PreToolUse", "UserPromptSubmit"]);
+        assert_eq!(hook_events(&unkept), ["PermissionRequest", "PreToolUse", "StopFailure", "UserPromptSubmit"]);
         let kept = settings(Some(Conversation::TakeUp { name: "kept" }), false);
-        assert_eq!(hook_events(&kept), ["PermissionRequest", "PreToolUse", "SessionStart", "UserPromptSubmit"]);
+        assert_eq!(
+            hook_events(&kept),
+            ["PermissionRequest", "PreToolUse", "SessionStart", "StopFailure", "UserPromptSubmit"]
+        );
         assert_eq!(turn(&kept), turn(&unkept));
         let windows = settings(None, true);
         assert_eq!(turn(&windows)[0]["hooks"][0]["command"], cf4.to_string_lossy().as_ref());

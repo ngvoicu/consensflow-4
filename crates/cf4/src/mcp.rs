@@ -1495,9 +1495,10 @@ mod tests {
             said[1]
         );
         assert!(
-            said[2].contains("  w3  standard worker  pi  blocked: usage limit · holds T-9 · retry ")
+            said[2].contains("  w3  standard worker  blocked: usage limit · holds T-9 · retry ")
                 && said[2].contains("T-9 · on hold with @w3 (@w3 is blocked)")
-                && said[2].contains("  w4  standard worker  pi  available\n"),
+                && said[2].contains("  w4  standard worker  available\n")
+                && !said[2].contains("  pi  "),
             "{}",
             said[2]
         );

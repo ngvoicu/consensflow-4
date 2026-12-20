@@ -14,6 +14,7 @@ use crate::{
 };
 
 pub mod record;
+pub mod usage;
 
 const FLAGS: &[Flag] = &[
     Flag {
@@ -261,18 +262,22 @@ fn result_of(answer: &serde_json::Value, method: &str) -> Result<serde_json::Val
     Ok(answer.get("result").cloned().unwrap_or(serde_json::Value::Null))
 }
 
+fn initialize_request() -> String {
+    serde_json::json!({
+        "id": INITIALIZE_ID,
+        "method": "initialize",
+        "params": {
+            "clientInfo": { "name": "consensflow", "version": env!("CARGO_PKG_VERSION") },
+            "capabilities": { "experimentalApi": true },
+        },
+    })
+    .to_string()
+}
+
 impl crate::models::Exchange for ModelsAsked {
     fn start(&mut self) -> Vec<String> {
         self.awaited = INITIALIZE_ID;
-        let initialize = serde_json::json!({
-            "id": INITIALIZE_ID,
-            "method": "initialize",
-            "params": {
-                "clientInfo": { "name": "consensflow", "version": env!("CARGO_PKG_VERSION") },
-                "capabilities": { "experimentalApi": true },
-            },
-        });
-        vec![initialize.to_string()]
+        vec![initialize_request()]
     }
 
     fn line(&mut self, line: &str, _at_ms: u64) -> Result<crate::models::Step, String> {

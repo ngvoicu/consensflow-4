@@ -1,12 +1,12 @@
-//! Per-host capability settings persisted in `app_settings['host_capabilities']` (`BCU-07`).
+//! Per-host capability and quota settings in `app_settings`.
 //!
-//! Reads use safe `ValueRef` decoding (defaulting to `Native` / `revision: 0` on missing, non-text,
+//! `host_capabilities` reads use safe `ValueRef` decoding (defaulting to `Native` / `revision: 0` on missing, non-text,
 //! or malformed values so host startup never fails). Writes patch atomically, preserve unknown JSON
 //! fields semantically via `serde_json::Map`, refuse to clobber malformed/non-text rows with a
 //! fixed no-echo error, and bump `revision` only when `browser_use` or `computer_use` actually
 //! changes.
 
-use cf_proto::{CapabilityMode, HostCapabilitiesSettings};
+use cf_proto::{validate_quota_threshold, CapabilityMode, HostCapabilitiesSettings, QuotaThresholdRule};
 use rusqlite::types::ValueRef;
 use rusqlite::{params, OptionalExtension as _};
 use serde_json::{Map, Value};
@@ -14,6 +14,7 @@ use serde_json::{Map, Value};
 use crate::{Ledger, LedgerError};
 
 const KEY: &str = "host_capabilities";
+const QUOTA_THRESHOLDS_KEY: &str = "quota_thresholds";
 const DESKTOP_CONTROL_ENABLED_KEY: &str = "desktop_control_enabled";
 
 enum StoredRow {
@@ -73,6 +74,53 @@ fn parse_revision_strict(obj: &Map<String, Value>) -> Result<u64, LedgerError> {
 }
 
 impl Ledger {
+    /// Returns one rule per scope in key order. Refuse damaged rows without echoing their contents.
+    pub fn quota_thresholds(&self) -> Result<Vec<QuotaThresholdRule>, LedgerError> {
+        self.quota_thresholds_for_startup()?
+            .ok_or_else(|| LedgerError::Unknown("app_settings.quota_thresholds contains invalid rules".into()))
+    }
+
+    /// Missing settings mean no rules. A damaged row disables routing rules until repaired,
+    /// while a database error must still fail startup. Writes always use the strict reader.
+    pub fn quota_thresholds_for_startup(&self) -> Result<Option<Vec<QuotaThresholdRule>>, LedgerError> {
+        let raw = match read_raw_row_for(&self.conn(), QUOTA_THRESHOLDS_KEY)? {
+            StoredRow::Missing => return Ok(Some(Vec::new())),
+            StoredRow::NonText => return Ok(None),
+            StoredRow::Text(raw) => raw,
+        };
+        let Ok(mut rules) = serde_json::from_str::<Vec<QuotaThresholdRule>>(&raw) else {
+            return Ok(None);
+        };
+        rules.sort_unstable_by(|a, b| a.scope_key.cmp(&b.scope_key));
+        if rules.windows(2).any(|pair| pair[0].scope_key == pair[1].scope_key)
+            || rules.iter().any(|rule| validate_quota_threshold(&rule.scope_key, rule.threshold_pct).is_err())
+        {
+            return Ok(None);
+        }
+        Ok(Some(rules))
+    }
+
+    /// Atomically replace one rule, keeping the owner's chosen percentage when disabled.
+    pub fn quota_threshold_set(&self, rule: &QuotaThresholdRule) -> Result<Vec<QuotaThresholdRule>, LedgerError> {
+        validate_quota_threshold(&rule.scope_key, rule.threshold_pct)
+            .map_err(|why| LedgerError::Unknown(why.into()))?;
+        self.atomic(|| {
+            let mut rules = self.quota_thresholds()?;
+            match rules.binary_search_by(|stored| stored.scope_key.cmp(&rule.scope_key)) {
+                Ok(index) => rules[index] = rule.clone(),
+                Err(index) => rules.insert(index, rule.clone()),
+            }
+            let json = serde_json::to_string(&rules)
+                .map_err(|_| LedgerError::Unknown("could not encode quota thresholds".into()))?;
+            self.exec(
+                "INSERT INTO app_settings (key, value) VALUES (?1, ?2)
+                 ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                params![QUOTA_THRESHOLDS_KEY, json],
+            )?;
+            Ok(rules)
+        })
+    }
+
     /// Reads the host-wide Browser Use / Computer Use settings from
     /// `app_settings['host_capabilities']`. Defaults to `{ Native, Native, revision: 0 }` when the
     /// row is missing, non-text, or malformed.

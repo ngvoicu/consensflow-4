@@ -7,6 +7,7 @@ use crate::capabilities::{
 };
 use crate::lease::DesktopLeaseSnapshot;
 use crate::osc7501::Osc7501Record;
+use crate::quota::QuotaStatusView;
 
 // Raised whenever an answer gains something a client must have: a client from before would
 // wait for ever for an answer it cannot read, and at hello it is told the reason instead.
@@ -114,8 +115,12 @@ use crate::osc7501::Osc7501Record;
 // `RetryKey` (incident and retry version) its view showed, and role and tier reassignment
 // (`TaskAssign::{role, tier}`, its `member` the person's alone). `MemberView::limit` is the
 // person's alone.
-pub const PROTOCOL_VERSION: u32 = 27;
-pub const MIN_PROTOCOL_VERSION: u32 = 27;
+// 28: `v4.0.0-alpha.42` adds per-host quota status, threshold settings and
+// `SlotWait::QuotaThreshold`. Both peers must understand the new wait reason.
+pub const PROTOCOL_VERSION: u32 = 28;
+pub const MIN_PROTOCOL_VERSION: u32 = 28;
+/// Only send quota requests to a host advertising this capability.
+pub const QUOTA_THRESHOLDS_CAPABILITY: &str = "quota-thresholds";
 /// Only send `MemberMcpBind` and `MemberMcpReady` to a host advertising this capability.
 pub const MEMBER_MCP_CAPABILITY: &str = "member-mcp";
 /// Only send `BoardCall::ProjectArchive` and `BoardCall::ProjectRestore` to a host advertising
@@ -462,6 +467,20 @@ pub enum HostRequest {
     /// person's updater only. Unconditional wire variant under protocol 17; supported when the
     /// host advertises `"update-readiness"` (an older host answers it with an error).
     UpdateReadiness,
+    /// Read the host's current usage and threshold settings (person only).
+    QuotaStatusGet,
+    /// Update one verified scope's threshold (person only).
+    QuotaThresholdSet {
+        scope_key: String,
+        enabled: bool,
+        threshold_pct: u8,
+    },
+    /// Refresh one scope, or all refreshable sources when omitted (person only).
+    QuotaRefresh {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        scope_key: Option<String>,
+    },
     /// Reads per-host Browser Use / Computer Use settings and 6-harness status rows (`BCU-07`).
     /// Person-only, additive on Protocol 24 (`"host-capabilities"`).
     HostCapabilitiesGet,
@@ -537,7 +556,7 @@ pub enum HostRequest {
     Shutdown,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
 #[serde(tag = "kind", rename_all = "camelCase")]
 #[ts(export)]
 pub enum HostResponse {
@@ -640,6 +659,9 @@ pub enum HostResponse {
         blockers: Vec<UpdateBlocker>,
         open_projects: Vec<String>,
     },
+    QuotaStatus {
+        view: QuotaStatusView,
+    },
     /// Per-host capability settings and 6-harness verification view (`BCU-07`).
     HostCapabilities {
         view: HostCapabilitiesView,
@@ -663,7 +685,7 @@ pub enum HostResponse {
     },
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
 #[serde(tag = "event", rename_all = "camelCase")]
 #[ts(export)]
 pub enum HostEvent {
@@ -726,6 +748,10 @@ pub enum HostEvent {
         #[serde(default)]
         listed: bool,
     },
+    /// Updated host usage and thresholds for person connections only.
+    QuotaChanged {
+        view: QuotaStatusView,
+    },
     /// Host-wide authenticated CF4 browser handover state or pending login request update
     /// (`m-5611`). Broadcast strictly to verified Person connections (never Counsel or members).
     BrowserAuthChanged {
@@ -770,17 +796,14 @@ mod tests {
         assert_eq!(negotiate_protocol(16, 14, 15, 16), None);
     }
 
-    /// m-6321: the independent team and owner recovery are one incompatible step. A client or a
-    /// host of 26, local or remote, meets a 27 one with an explicit protocol mismatch either way,
-    /// never a mode of the two; and two of 27 agree on it.
     #[test]
-    fn protocol_27_refuses_a_26_peer_either_way() {
-        assert_eq!((MIN_PROTOCOL_VERSION, PROTOCOL_VERSION), (27, 27));
-        assert_eq!(negotiate_protocol(26, 26, MIN_PROTOCOL_VERSION, PROTOCOL_VERSION), None, "26 client, 27 host");
-        assert_eq!(negotiate_protocol(MIN_PROTOCOL_VERSION, PROTOCOL_VERSION, 26, 26), None, "27 client, 26 host");
+    fn protocol_28_refuses_a_27_peer_either_way() {
+        assert_eq!((MIN_PROTOCOL_VERSION, PROTOCOL_VERSION), (28, 28));
+        assert_eq!(negotiate_protocol(27, 27, MIN_PROTOCOL_VERSION, PROTOCOL_VERSION), None, "27 client, 28 host");
+        assert_eq!(negotiate_protocol(MIN_PROTOCOL_VERSION, PROTOCOL_VERSION, 27, 27), None, "28 client, 27 host");
         assert_eq!(
             negotiate_protocol(MIN_PROTOCOL_VERSION, PROTOCOL_VERSION, MIN_PROTOCOL_VERSION, PROTOCOL_VERSION),
-            Some(27)
+            Some(28)
         );
         assert_eq!(HostErrorCode::ProtocolMismatch.as_str(), "protocol-mismatch");
         assert_eq!(serde_json::to_value(HostErrorCode::ProtocolMismatch).unwrap(), "protocol-mismatch");
@@ -826,18 +849,72 @@ mod tests {
     }
 
     #[test]
+    fn quota_frames_round_trip_with_percent_used_and_optional_fields() {
+        use super::{HostEvent, QuotaStatusView, QUOTA_THRESHOLDS_CAPABILITY};
+        use serde_json::{from_value, json, to_value};
+
+        assert_eq!(QUOTA_THRESHOLDS_CAPABILITY, "quota-thresholds");
+        for (request, wire) in [
+            (HostRequest::QuotaStatusGet, json!({"op":"quotaStatusGet"})),
+            (
+                HostRequest::QuotaThresholdSet { scope_key: "codex:work".into(), enabled: true, threshold_pct: 80 },
+                json!({"op":"quotaThresholdSet","scope_key":"codex:work","enabled":true,"threshold_pct":80}),
+            ),
+            (HostRequest::QuotaRefresh { scope_key: None }, json!({"op":"quotaRefresh"})),
+            (
+                HostRequest::QuotaRefresh { scope_key: Some("codex:work".into()) },
+                json!({"op":"quotaRefresh","scope_key":"codex:work"}),
+            ),
+        ] {
+            assert_eq!(to_value(&request).unwrap(), wire);
+            assert_eq!(from_value::<HostRequest>(wire).unwrap(), request);
+        }
+
+        let wire = json!({
+            "sources": [{
+                "scopeKey":"codex:work", "harness":"codex", "provider":"codex", "label":"Codex",
+                "billingMode":"subscription", "support":"activePoll", "status":"measured", "freshness":"fresh",
+                "usedPct":80.5, "windows":[{"id":"5h", "label":"5-hour", "usedPct":80.5, "resetsAtMs":1234}],
+                "threshold":{"scopeKey":"codex:work", "enabled":true, "thresholdPct":80},
+                "atThreshold":true, "canRefresh":true
+            }, {
+                "scopeKey":"claude:work", "harness":"claude", "provider":"claude", "label":"Claude Code",
+                "billingMode":"unknown", "support":"passiveLive", "status":"unknown", "freshness":"unknown",
+                "windows":[], "threshold":{"scopeKey":"claude:work", "enabled":false, "thresholdPct":90},
+                "atThreshold":false, "canRefresh":false
+            }],
+            "capabilities":[{
+                "harness":"codex", "displayName":"Codex", "support":"activePoll", "source":"app-server",
+                "accountModes":"subscription", "windows":"5-hour", "freshnessRule":"stale after reset"
+            }],
+            "updatedAtMs":1000
+        });
+        let view: QuotaStatusView = from_value(wire.clone()).unwrap();
+        assert_eq!(view.sources[0].used_pct, Some(80.5));
+        assert_eq!(view.sources[1].used_pct, None);
+        let response = HostResponse::QuotaStatus { view: view.clone() };
+        let event = HostEvent::QuotaChanged { view };
+        let reply = json!({"kind":"quotaStatus", "view":wire});
+        let change = json!({"event":"quotaChanged", "view":wire});
+        assert_eq!(to_value(&response).unwrap(), reply);
+        assert_eq!(from_value::<HostResponse>(reply).unwrap(), response);
+        assert_eq!(to_value(&event).unwrap(), change);
+        assert_eq!(from_value::<HostEvent>(change).unwrap(), event);
+    }
+
+    #[test]
     fn member_mcp_wire_round_trips() {
         use serde_json::{from_value, json, to_value};
 
-        // A v27 Hello that names no capabilities negotiates, but grants no member MCP capability.
-        assert_eq!((MIN_PROTOCOL_VERSION, PROTOCOL_VERSION), (27, 27));
+        // A v28 Hello that names no capabilities negotiates, but grants no member MCP capability.
+        assert_eq!((MIN_PROTOCOL_VERSION, PROTOCOL_VERSION), (28, 28));
         assert_eq!(MEMBER_MCP_CAPABILITY, "member-mcp");
-        let hello = json!({"kind":"hello", "protocol_version":27, "host_version":"4", "host_pid":1});
+        let hello = json!({"kind":"hello", "protocol_version":28, "host_version":"4", "host_pid":1});
         assert!(matches!(
             from_value::<HostResponse>(hello).unwrap(),
             HostResponse::Hello { min_protocol, max_protocol, capabilities, .. }
                 if capabilities.is_empty()
-                    && negotiate_protocol(MIN_PROTOCOL_VERSION, PROTOCOL_VERSION, min_protocol, max_protocol) == Some(27)
+                    && negotiate_protocol(MIN_PROTOCOL_VERSION, PROTOCOL_VERSION, min_protocol, max_protocol) == Some(28)
         ));
 
         let empty = HostRequest::MemberMcpBind { member: None, role: None, prior: None };
@@ -933,7 +1010,7 @@ mod tests {
         use crate::desktop::DesktopReadinessView;
         use crate::lease::{DesktopLeaseSnapshot, DesktopLeaseState};
 
-        assert_eq!((MIN_PROTOCOL_VERSION, PROTOCOL_VERSION), (27, 27));
+        assert_eq!((MIN_PROTOCOL_VERSION, PROTOCOL_VERSION), (28, 28));
         assert_eq!(HOST_CAPABILITIES_CAPABILITY, "host-capabilities");
         assert_eq!(BROWSER_USE_CAPABILITY, "browser-use");
         assert_eq!(NATIVE_SPECS_CAPABILITY, "native-specs");

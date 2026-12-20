@@ -400,6 +400,8 @@ pub enum SessionRoleMode {
     /// interactive prompts immediately, otherwise waits up to 120s (or test override in `1..=120s`)
     /// and prints a non-interrupting `deny` decision if still unattended. Asks no host.
     PermissionTimeout,
+    StatusLine,
+    StopFailure,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -716,7 +718,16 @@ fn shape_of(verb: &[&str]) -> Shape {
         [] => Shape { switches: &["--version"], ..Shape::default() },
         ["board" | "status", ..] => Shape { switches: &["--watch", "--active", "--waiting"], ..Shape::default() },
         ["session-role", ..] => Shape {
-            switches: &["--quiet", "--notify", "--turn", "--guard", "--stop", "--permission-timeout"],
+            switches: &[
+                "--quiet",
+                "--notify",
+                "--turn",
+                "--guard",
+                "--stop",
+                "--status-line",
+                "--stop-failure",
+                "--permission-timeout",
+            ],
             ..Shape::default()
         },
         ["messages", ..] => Shape {
@@ -1395,6 +1406,10 @@ pub fn parse(args: &[String], cwd: &Path) -> Result<Invocation, String> {
                 SessionRoleMode::Quiet
             } else if line.switch("--guard") {
                 SessionRoleMode::Guard
+            } else if line.switch("--status-line") {
+                SessionRoleMode::StatusLine
+            } else if line.switch("--stop-failure") {
+                SessionRoleMode::StopFailure
             } else if line.switch("--stop") {
                 SessionRoleMode::Stop
             } else if line.switch("--permission-timeout") {

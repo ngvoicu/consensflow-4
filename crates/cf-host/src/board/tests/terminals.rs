@@ -173,9 +173,9 @@ async fn a_team_change_is_told_with_a_coordinators_next_read_and_writes_no_messa
     assert_eq!(
         told,
         "The team changed since you last saw it:\n\
-         + @t1: tester (standard) on mock\n\
-         ~ @w1: worker (standard) on mock → worker (complex) on mock\n\
-         - @r1: reviewer (standard) on mock\n\
+         + @t1: tester (standard)\n\
+         ~ @w1: worker (standard) → worker (complex)\n\
+         - @r1: reviewer (standard)\n\
          Staffed roles now: chief, tester, worker. Your role brief changed with them: read it again."
     );
     // Asked again in the same turn: the same, again.
@@ -189,8 +189,7 @@ async fn a_team_change_is_told_with_a_coordinators_next_read_and_writes_no_messa
     rt.handle(None, Some("p"), None, None, BoardCall::MemberTier { name: "t1".into(), tier: Tier::Light }).unwrap();
     turn_ends();
     live(&|pane| pane.briefed = false);
-    let tier_moved =
-        "The team changed since you last saw it:\n~ @t1: tester (standard) on mock → tester (light) on mock";
+    let tier_moved = "The team changed since you last saw it:\n~ @t1: tester (standard) → tester (light)";
     let BoardReply::Inbox { brief, standing, .. } =
         rt.handle(Some("rg-chief"), Some("p"), None, None, BoardCall::Inbox).unwrap()
     else {
@@ -259,7 +258,7 @@ async fn a_counsel_is_told_nothing_of_a_sibling_counsel_when_the_team_changes() 
     rt.handle(None, Some("p"), None, None, hire("counsel2", MemberRole::Counsel)).unwrap();
     assert_eq!(counsel1_reads(), None);
     let told = chief_reads();
-    assert!(told.contains("+ @counsel2: counsel on mock"), "{told}");
+    assert!(told.contains("+ @counsel2: counsel") && !told.contains("mock"), "{told}");
 
     let rename = BoardCall::MemberChange {
         name: "counsel2".into(),
@@ -273,22 +272,25 @@ async fn a_counsel_is_told_nothing_of_a_sibling_counsel_when_the_team_changes() 
     rt.handle(None, Some("p"), None, None, rename).unwrap();
     assert_eq!(counsel1_reads(), None);
     let told = chief_reads();
-    assert!(told.contains("- @counsel2: counsel on mock") && told.contains("+ @counsel3: counsel on mock"), "{told}");
+    assert!(
+        told.contains("- @counsel2: counsel") && told.contains("+ @counsel3: counsel") && !told.contains("mock"),
+        "{told}"
+    );
 
     rt.handle(None, Some("p"), None, None, BoardCall::MemberRemove { name: "counsel3".into(), handover_to: None })
         .unwrap();
     assert_eq!(counsel1_reads(), None);
-    assert!(chief_reads().contains("- @counsel3: counsel on mock"));
+    assert!(chief_reads().contains("- @counsel3: counsel"));
 
     // A worker hired, then its tier moved: told to Counsel, without a sibling.
     rt.handle(None, Some("p"), None, None, hire("w1", MemberRole::Worker)).unwrap();
     let told = counsel1_reads().unwrap();
-    assert!(told.contains("+ @w1: worker (standard) on mock") && !told.contains("counsel"), "{told}");
-    assert!(chief_reads().contains("+ @w1: worker (standard) on mock"));
+    assert!(told.contains("+ @w1: worker (standard)") && !told.contains("counsel") && !told.contains("mock"), "{told}");
+    assert!(chief_reads().contains("+ @w1: worker (standard)"));
     rt.handle(None, Some("p"), None, None, BoardCall::MemberTier { name: "w1".into(), tier: Tier::Complex }).unwrap();
-    let moved = "~ @w1: worker (standard) on mock → worker (complex) on mock";
+    let moved = "~ @w1: worker (standard) → worker (complex)";
     let told = counsel1_reads().unwrap();
-    assert!(told.contains(moved) && !told.contains("counsel"), "{told}");
+    assert!(told.contains(moved) && !told.contains("counsel") && !told.contains("mock"), "{told}");
     assert!(chief_reads().contains(moved));
 }
 
@@ -328,7 +330,7 @@ async fn a_launch_brief_gone_stale_before_the_first_read_is_given_anew_with_it()
     let brief = brief.expect("the brief as it is now");
     assert_ne!(brief, launched);
     assert_eq!(brief, format!("{}\n\n{}", text::BRIEF_REPLACES_EARLIER, brief_now()));
-    assert_eq!(standing.as_deref(), Some("The team changed since you last saw it:\n+ @t1: tester (standard) on mock"));
+    assert_eq!(standing.as_deref(), Some("The team changed since you last saw it:\n+ @t1: tester (standard)"));
     assert_eq!(read(), (None, None), "nothing of the tester told again");
 }
 

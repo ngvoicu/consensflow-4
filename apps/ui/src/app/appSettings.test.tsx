@@ -416,7 +416,7 @@ describe("AppSettingsDialog", () => {
     expect(page.querySelector(".settings-host")?.textContent).toBe("Host: Local");
     expect(page.querySelector(".settings-host")?.getAttribute("data-remote")).toBeNull();
     expect(page.querySelector(".settings-head")?.textContent).toContain("Do not store secrets or tokens here");
-    expect([...page.querySelectorAll('[role="tab"]')].map((tab) => tab.textContent)).toEqual(["Global rules", "Capabilities"]);
+    expect([...page.querySelectorAll('[role="tab"]')].map((tab) => tab.textContent)).toEqual(["Global rules", "Capabilities", "Quota"]);
     expect(page.querySelector("#settings-tab-specs")).toBeNull();
     expect(page.querySelector("#settings-panel-specs")).toBeNull();
     expect(page.querySelector("#settings-tab-rules")?.getAttribute("aria-selected")).toBe("true");
@@ -782,6 +782,7 @@ describe("AppSettingsDialog", () => {
     expect(tabs.map((tab) => [tab.textContent, tab.getAttribute("aria-controls")])).toEqual([
       ["Global rules", "settings-panel-rules"],
       ["Capabilities", "settings-panel-capabilities"],
+      ["Quota", "settings-panel-quota"],
     ]);
     expect(page.querySelector("#settings-tab-specs")).toBeNull();
     expect(page.querySelector("#settings-panel-specs")).toBeNull();
@@ -808,7 +809,7 @@ describe("AppSettingsDialog", () => {
     await act(async () => {
       tablist.dispatchEvent(new KeyboardEvent("keydown", { key: "End", bubbles: true }));
     });
-    expect(capabilitiesTab(page)?.getAttribute("aria-selected")).toBe("true");
+    expect(page.querySelector<HTMLButtonElement>("#settings-tab-quota")?.getAttribute("aria-selected")).toBe("true");
 
     await act(async () => {
       tablist.dispatchEvent(new KeyboardEvent("keydown", { key: "Home", bubbles: true }));

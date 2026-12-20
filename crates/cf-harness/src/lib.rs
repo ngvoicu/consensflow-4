@@ -23,6 +23,7 @@ pub mod models;
 pub mod muse;
 pub mod pi;
 pub mod pick;
+pub mod quota;
 pub mod record;
 pub mod scan;
 pub mod session_role;

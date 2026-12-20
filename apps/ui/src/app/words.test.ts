@@ -437,6 +437,15 @@ describe("the window's words", () => {
     // Once the member's own pause is over, the wait no longer names it.
     expect(restingCardWords(lined(), [fe2, fe3], clockAt(15, 40))).toBeNull();
     expect(restingCardWords(lined({ slotWait: { reason: "busy", member: "fe2", holding: ["T-1"] } }), [fe2], NOW)).toBeNull();
+    // Quota threshold waits name the paused member(s) cleanly on cards and in the drawer.
+    const quotaWait = lined({ slotWait: { reason: "quotaThreshold", member: "fe2" } });
+    expect(restingCardWords(quotaWait, [fe2], NOW)).toBe("Paused at quota threshold (fe2)");
+    expect(restingSlotWords(quotaWait, [fe2], NOW)?.map(plain)).toEqual(["Paused at quota threshold (fe2)"]);
+    const multiQuotaWait = lined({ slotWait: { reason: "quotaThreshold", member: "fe2, fe3" } });
+    expect(restingCardWords(multiQuotaWait, [fe2, fe3], NOW)).toBe("Paused at quota threshold (fe2, fe3)");
+    expect(restingSlotWords(multiQuotaWait, [fe2, fe3], NOW)?.map(plain)).toEqual(["Paused at quota threshold (fe2, fe3)"]);
+    // Non-lined tasks do not show a card slot wait.
+    expect(restingCardWords(lined({ state: "working", slotWait: { reason: "quotaThreshold", member: "fe2" } }), [fe2], NOW)).toBeNull();
   });
 
   it("lights a lamp for each thing a member can be doing", () => {

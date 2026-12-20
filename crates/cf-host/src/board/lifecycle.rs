@@ -2881,8 +2881,14 @@ impl BoardRuntime {
                 .map(|path| cwd.join(path))
                 .as_deref(),
         );
+        let claude =
+            (member.harness == "claude").then(|| quota::ClaudeLayers::read(&self.cfg.env, Some(&cwd), &member.args));
         let global = crate::launch_files::OwnRead::of(
-            folders.as_ref().and_then(|folders| harness.global_settings(&folders.host_env())).as_deref(),
+            folders
+                .as_ref()
+                .filter(|_| claude.is_none())
+                .and_then(|folders| harness.global_settings(&folders.host_env()))
+                .as_deref(),
         );
         // Resolve the harness executable BEFORE calling `harness.launch` so launcher wrappers
         // (such as Muse Code's `muse.cmd` -> `muse-bin-<version>.exe`) resolve to their pinned
@@ -3011,7 +3017,7 @@ impl BoardRuntime {
             BriefOptions { role: role_in, channel: channel_of(supports_mcp), browser_enabled, computer_enabled },
         );
         let brief_revision = fnv1a_64(brief.as_bytes());
-        let spec = harness.launch_with_capabilities(
+        let mut spec = harness.launch_with_capabilities(
             &MemberLaunch {
                 conversation,
                 model: runs.model.as_deref(),
@@ -3025,7 +3031,7 @@ impl BoardRuntime {
                 role_brief: &brief,
                 board_only_ask: role_in.asks_on_board_only(),
                 own_settings: own.as_own(),
-                global_settings: global.as_own(),
+                global_settings: claude.as_ref().map_or(&global, |layers| &layers.status).as_own(),
                 via_batch_shim,
                 // A Chief's, a lead's or a Counsel's own terminal is told what changed of its team
                 // before each turn, where its harness has a hook for it (`BCC-05`).
@@ -3033,6 +3039,7 @@ impl BoardRuntime {
             },
             &cap_plan.launch,
         );
+        let launch_profile = claude.and_then(|layers| self.configure_claude_quota(&mut spec, &launch_dir, layers));
         let resolved = if spec.program == meta_program {
             pre_resolved.or_else(|| find_program(&self.cfg.env, &spec.program).map(|p| harness.resolve_executable(p)))
         } else {
@@ -3208,6 +3215,7 @@ impl BoardRuntime {
         // Started: its slot holds the folder until the pane is put in it, in the same lock
         // ([`Self::start_pane_with`]), and its recorded capabilities stay live with the pane.
         launching.started();
+        self.quota.register_launch(key, member, &own, launch_profile);
         recorded_caps.commit();
         let mut telling = Telling::new(way_of(&spec.door), spec.status.settle_ms, self.uptime_ms().as_u64())
             .with_first_turn_within_ms(spec.status.first_turn_within_ms);
@@ -3440,8 +3448,12 @@ fn pane_config_for_launch(
     let mut config = PaneConfig::new(program, cwd).with_env(host_env);
     if let Some(inherit) = config.inherit.as_mut() {
         inherit.retain(|(k, _)| {
-            !k.to_str()
-                .is_some_and(|n| is_browser_use_env_name(n) || is_computer_use_env_name(n) || is_machine_env_name(n))
+            !k.to_str().is_some_and(|n| {
+                is_browser_use_env_name(n)
+                    || is_computer_use_env_name(n)
+                    || is_machine_env_name(n)
+                    || quota::HOOK_ENV.iter().any(|key| is_env_var(n, key))
+            })
         });
     }
     if !browser_enabled {

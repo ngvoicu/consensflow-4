@@ -190,8 +190,9 @@ fn route_view(route: cf_ledger::Route) -> RouteView {
 /// run it (`QM-15`): its assignee alone (a continuation or named work waits for its own member),
 /// or every member holding its route. Nothing while one of them is free to take it (the task then
 /// waits on something else) or its project is paused (the project says so). Otherwise what frees
-/// it soonest: a busy member's work in hand, the earliest end of a rest, a block, a Stop.
+/// it soonest: a busy member's work in hand, the earliest end of a rest, a block, a reservation, a Stop.
 fn slot_wait_from(
+    board: &Board,
     task: &Task,
     active_members: &[&Member],
     all_tasks: &[Task],
@@ -218,6 +219,7 @@ fn slot_wait_from(
     let names = |members: &[&Member]| members.iter().map(|m| m.name.as_str()).collect::<Vec<_>>().join(", ");
     let (mut busy, mut holding, mut resting, mut blocked, mut stopped) =
         (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new());
+    let mut reserved = Vec::new();
     let mut resting_until: Option<u64> = None;
     for holder in holders {
         match availability(holder)? {
@@ -238,11 +240,14 @@ fn slot_wait_from(
             }
             Availability::Available => {
                 let held = in_hand(holder.id);
-                if held.is_empty() {
+                if !held.is_empty() {
+                    busy.push(holder);
+                    holding.extend(held);
+                } else if board.is_quota_reserved(holder) {
+                    reserved.push(holder);
+                } else {
                     return Ok(None);
                 }
-                busy.push(holder);
-                holding.extend(held);
             }
         }
     }
@@ -252,6 +257,8 @@ fn slot_wait_from(
         SlotWait::Resting { member: names(&resting), until_ms: resting_until }
     } else if !blocked.is_empty() {
         SlotWait::Blocked { member: names(&blocked) }
+    } else if !reserved.is_empty() {
+        SlotWait::QuotaThreshold { member: names(&reserved) }
     } else {
         SlotWait::Stopped { member: names(&stopped) }
     }))
@@ -272,9 +279,10 @@ impl Board {
     /// - `resting`: a timed rest after an error that is no exhaustion;
     /// - else `available`.
     ///
-    /// The same for every reader: what a reader may do about a block is the host's to add. Whether
-    /// it has room for more work is the router's to check. Never call it with the host's terminal
-    /// slots held: the host's own state is read through [`Board::with_runtime_state`].
+    /// The host adds actions for each reader. The router checks spare capacity and quota
+    /// reservations separately, so a reservation never interrupts a running task.
+    /// Never call this with the host's terminal slots held, since the host's own state is
+    /// read through [`Board::with_runtime_state`].
     pub fn availability(&self, member: &Member) -> Result<Availability, BoardError> {
         if member.stopped || member.left {
             return Ok(Availability::Stopped);
@@ -470,7 +478,7 @@ impl Board {
             } else {
                 let active = self.ledger.members(task.project_id)?;
                 let active_refs: Vec<&Member> = active.iter().collect();
-                slot_wait_from(task, &active_refs, all_tasks, |member| self.availability(member))?
+                slot_wait_from(self, task, &active_refs, all_tasks, |member| self.availability(member))?
             }
         } else {
             None
@@ -653,7 +661,7 @@ impl Board {
             let slot_wait = if unmet_needs {
                 None
             } else {
-                slot_wait_from(task, &active_sorted, tasks, |member| match availability.entry(member.id) {
+                slot_wait_from(self, task, &active_sorted, tasks, |member| match availability.entry(member.id) {
                     Entry::Occupied(known) => Ok(known.get().clone()),
                     Entry::Vacant(slot) => Ok(slot.insert(self.availability(member)?).clone()),
                 })?
@@ -1140,6 +1148,25 @@ mod tests {
         assert_eq!(team.waits(&w1), None, "w2 takes it: the block is w1's alone");
         team.runtime.lock().unwrap().insert(w2.id, Availability::Paused);
         assert_eq!(team.waits(&w1), None, "a paused project says why");
+    }
+
+    #[test]
+    fn quota_threshold_waits_take_precedence_only_over_stopped_members() {
+        let mut team = Team::new();
+        let w1 = team.member("w1", MemberRole::Worker);
+        let w2 = team.member("w2", MemberRole::Worker);
+        team.board = team.board.with_quota_reserved(Arc::new(|m| m.name == "w1"));
+        assert_eq!(team.waits(&w1), None, "w2 is free");
+        team.ledger().member_set_stopped(w2.id, true).unwrap();
+        assert_eq!(team.waits(&w1), Some(SlotWait::QuotaThreshold { member: "w1".into() }));
+        let held = team.task(&w1);
+        assert_eq!(team.waits(&w1), Some(SlotWait::Busy { member: "w1".into(), holding: vec![task_label(held)] }));
+        team.ledger().task_set_state(held, TaskState::Finished, NOW).unwrap();
+        team.ledger().member_set_stopped(w2.id, false).unwrap();
+        team.ledger().member_cooldown_set(w2.id, NOW + 100, "repeated harness errors").unwrap();
+        assert_eq!(team.waits(&w1), Some(SlotWait::Resting { member: "w2".into(), until_ms: Some(NOW + 100) }));
+        team.refused(&w2, None, RefusalKind::Usage, NOW);
+        assert_eq!(team.waits(&w1), Some(SlotWait::Blocked { member: "w2".into() }));
     }
 
     /// `QM-07`: the person's drawer details are the block's latest evidence by fixed words, then a

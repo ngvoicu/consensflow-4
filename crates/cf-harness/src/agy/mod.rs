@@ -11,7 +11,7 @@
 
 mod record;
 mod stop;
-mod usage;
+pub mod usage;
 
 pub use stop::stop_answer;
 
@@ -1247,7 +1247,7 @@ mod tests {
         };
         assert_eq!(Agy.global_settings(&crate::HostEnv::new(home, &lookup).with_windows(false)), file(home));
         assert_eq!(Agy.global_settings(&crate::HostEnv::new(home, &lookup).with_windows(true)), file(profile));
-        for harness in crate::all().into_iter().filter(|harness| harness.id() != "agy") {
+        for harness in crate::all().into_iter().filter(|harness| !matches!(harness.id(), "agy" | "claude")) {
             assert_eq!(harness.global_settings(&crate::HostEnv::empty(home)), None, "{}", harness.id());
         }
     }

@@ -8,4 +8,4 @@ export type SlotWait = { "reason": "empty" } | { "reason": "stopped", member: st
  * Milliseconds since epoch when the earliest of those pauses (the one that frees the slot
  * next) ends.
  */
-until_ms?: number, } | { "reason": "blocked", member: string, };
+until_ms?: number, } | { "reason": "blocked", member: string, } | { "reason": "quotaThreshold", member: string, };

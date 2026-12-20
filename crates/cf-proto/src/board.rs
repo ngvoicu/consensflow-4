@@ -1097,10 +1097,11 @@ pub enum SlotWait {
         #[ts(optional, type = "number")]
         until_ms: Option<u64>,
     },
-    /// The slot's members are blocked by a confirmed usage or credit exhaustion
-    /// ([`Availability::Blocked`]): it waits for a recovery, or for another eligible member. A
-    /// tier is never relaxed for it.
+    /// The slot's members have exhausted their usage or credit ([`Availability::Blocked`]).
+    /// With automatic quota recovery enabled, unstarted work may move to the nearest available tier.
     Blocked { member: String },
+    /// The owner's usage threshold pauses new assignments to these members.
+    QuotaThreshold { member: String },
 }
 
 /// The role and tier a task was given by.
@@ -3434,6 +3435,7 @@ mod tests {
                 SlotWait::Resting { member: "w1".to_owned(), until_ms: Some(1_765_586_400_000) },
                 json!({"reason": "resting", "member": "w1", "until_ms": 1_765_586_400_000_u64}),
             ),
+            (SlotWait::QuotaThreshold { member: "w1".to_owned() }, json!({"reason": "quotaThreshold", "member": "w1"})),
             (SlotWait::Blocked { member: "w1, w2".to_owned() }, json!({"reason": "blocked", "member": "w1, w2"})),
         ];
         for (wait, value) in &waits {

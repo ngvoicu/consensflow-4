@@ -563,12 +563,12 @@ async fn a_message_typed_first_in_a_new_session_is_preceded_by_the_brief_to_read
         let key = PaneKey::own(chief.id);
         set_rules(&rt, None, Some("BLUE"), &[]);
         seat(&rt, &p, &chief, "rg-chief", true);
-        let team = format!("Your team as it stands:\n@chief: {}", rt.roster_of(p.id, &chief)["chief"]);
+        let team = "Your team as it stands:\n@chief: chief";
         let read_first = text::read_role_brief_first(channel_of(supports_mcp));
         assert_eq!(read_first.contains("cf4 "), !supports_mcp, "{id}: {read_first}");
 
         rt.on_session_switched(key, "s-2");
-        assert_eq!(turn_starts(&rt, "rg-chief"), Some(team.clone()), "{id}: nothing changed");
+        assert_eq!(turn_starts(&rt, "rg-chief"), Some(team.to_owned()), "{id}: nothing changed");
 
         // A to B, its note read in the session it leaves.
         set_rules(&rt, None, Some("GREEN"), &[]);

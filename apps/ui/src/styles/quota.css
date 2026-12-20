@@ -1,0 +1,857 @@
+/* QuotaRail (narrow vertical usage rail beside ProjectsSidebar) and Settings → Quota.
+   All visual tokens use CSS custom properties with explicit dark and light theme values
+   (Criterion 9) and Forced Colors fallbacks so rings, tracks, icons, non-color cues,
+   and popovers maintain crisp WCAG contrast in both dark and light themes. */
+
+:root {
+  --quota-rail-width: 40px;
+  --quota-rail-bg: rgba(14, 14, 17, 0.56);
+  --quota-rail-border: var(--line-soft, #27272a);
+  --quota-surface: var(--panel, #18181b);
+  --quota-surface-raised: var(--panel-raised, #222226);
+  --quota-surface-inset: var(--ink, #09090b);
+  --quota-border: var(--line, #3f3f46);
+  --quota-border-soft: var(--line-soft, #27272a);
+  --quota-text: var(--text, #fafafa);
+  --quota-muted: var(--muted, #a1a1aa);
+  --quota-icon: #e4e4e7;
+  --quota-icon-muted: #71717a;
+  --quota-track: #2e2e36;
+  --quota-unknown-track: #52525b;
+  --quota-ok: #34d399;
+  --quota-high: #fbbf24;
+  --quota-limit: #f87171;
+  --quota-stale: #9ca3af;
+  --quota-tick: #fafafa;
+  --quota-accent: var(--violet, #a78bfa);
+  --quota-focus: var(--accent, #a5b4fc);
+  --quota-cue-ring: #18181b;
+  --quota-cue-limit-bg: #f87171;
+  --quota-cue-limit-fg: #09090b;
+  --quota-cue-stale-bg: #27272a;
+  --quota-cue-stale-border: #d4d4d8;
+  --quota-hover-bg: rgba(255, 255, 255, 0.06);
+  --quota-active-bg: rgba(167, 139, 250, 0.14);
+  --quota-shadow: 0 12px 32px rgba(0, 0, 0, 0.58);
+}
+
+@media (prefers-color-scheme: light) {
+  :root:not([data-theme="dark"]) {
+    --quota-rail-bg: #f4f4f5;
+    --quota-rail-border: #d4d4d8;
+    --quota-surface: #ffffff;
+    --quota-surface-raised: #f4f4f5;
+    --quota-surface-inset: #fafafa;
+    --quota-border: #d4d4d8;
+    --quota-border-soft: #e4e4e7;
+    --quota-text: #18181b;
+    --quota-muted: #52525b;
+    --quota-icon: #27272a;
+    --quota-icon-muted: #52525b;
+    --quota-track: #d4d4d8;
+    --quota-unknown-track: #71717a;
+    --quota-ok: #047857;
+    --quota-high: #b45309;
+    --quota-limit: #b91c1c;
+    --quota-stale: #52525b;
+    --quota-tick: #18181b;
+    --quota-accent: #6d28d9;
+    --quota-focus: #4f46e5;
+    --quota-cue-ring: #ffffff;
+    --quota-cue-limit-bg: #b91c1c;
+    --quota-cue-limit-fg: #ffffff;
+    --quota-cue-stale-bg: #e4e4e7;
+    --quota-cue-stale-border: #27272a;
+    --quota-hover-bg: rgba(24, 24, 27, 0.06);
+    --quota-active-bg: rgba(109, 40, 217, 0.12);
+    --quota-shadow: 0 12px 28px rgba(24, 24, 27, 0.16);
+  }
+}
+
+:root[data-theme="light"],
+[data-theme="light"] {
+  --quota-rail-bg: #f4f4f5;
+  --quota-rail-border: #d4d4d8;
+  --quota-surface: #ffffff;
+  --quota-surface-raised: #f4f4f5;
+  --quota-surface-inset: #fafafa;
+  --quota-border: #d4d4d8;
+  --quota-border-soft: #e4e4e7;
+  --quota-text: #18181b;
+  --quota-muted: #52525b;
+  --quota-icon: #27272a;
+  --quota-icon-muted: #52525b;
+  --quota-track: #d4d4d8;
+  --quota-unknown-track: #71717a;
+  --quota-ok: #047857;
+  --quota-high: #b45309;
+  --quota-limit: #b91c1c;
+  --quota-stale: #52525b;
+  --quota-tick: #18181b;
+  --quota-accent: #6d28d9;
+  --quota-focus: #4f46e5;
+  --quota-cue-ring: #ffffff;
+  --quota-cue-limit-bg: #b91c1c;
+  --quota-cue-limit-fg: #ffffff;
+  --quota-cue-stale-bg: #e4e4e7;
+  --quota-cue-stale-border: #27272a;
+  --quota-hover-bg: rgba(24, 24, 27, 0.06);
+  --quota-active-bg: rgba(109, 40, 217, 0.12);
+  --quota-shadow: 0 12px 28px rgba(24, 24, 27, 0.16);
+}
+
+/* Shell grid integration when QuotaRail is shown right beside ProjectsSidebar. */
+.shell[data-quota-rail="shown"] {
+  grid-template-columns: var(--quota-rail-width) var(--projects-width) minmax(0, 1fr);
+  grid-template-areas:
+    "bar bar bar"
+    "down down down"
+    "quota side main";
+}
+.shell[data-quota-rail="shown"][data-projects="hidden"] {
+  --projects-rail: 34px;
+  grid-template-columns: var(--quota-rail-width) var(--projects-rail) minmax(0, 1fr);
+}
+.shell[data-quota-rail="shown"][data-projects="hidden"] .sidebar .projects {
+  width: min(var(--projects-width), 100vw - var(--projects-rail) - var(--quota-rail-width));
+}
+
+/* Narrow vertical rail: quiet by design, one icon + ring per verified source. */
+.quota-rail {
+  grid-area: quota;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  min-width: 0;
+  min-height: 0;
+  padding: 10px 4px;
+  border-right: 1px solid var(--quota-rail-border);
+  background: var(--quota-rail-bg);
+  overflow-y: auto;
+  overflow-x: hidden;
+  scrollbar-width: none;
+}
+.quota-rail::-webkit-scrollbar {
+  display: none;
+}
+
+.quota-rail-list {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 8px;
+}
+
+.quota-rail-item {
+  position: relative;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.quota-trigger {
+  position: relative;
+  display: grid;
+  place-items: center;
+  width: 32px;
+  height: 32px;
+  padding: 0;
+  border: 0;
+  border-radius: 999px;
+  background: transparent;
+  color: var(--quota-icon);
+  cursor: pointer;
+  transition: background-color 0.14s ease, transform 0.12s ease;
+}
+.quota-trigger:hover {
+  background: var(--quota-hover-bg);
+}
+.quota-trigger[data-active="true"] {
+  background: var(--quota-active-bg);
+}
+.quota-trigger:focus-visible {
+  outline: 2px solid var(--quota-focus);
+  outline-offset: 2px;
+}
+.quota-trigger[data-status="unknown"],
+.quota-trigger[data-status="unsupported"] {
+  color: var(--quota-icon-muted);
+}
+
+.quota-ring {
+  display: block;
+  overflow: visible;
+}
+.quota-ring-track {
+  fill: none;
+  stroke: var(--quota-track);
+  stroke-width: 2.3;
+}
+.quota-ring-unknown {
+  stroke: var(--quota-unknown-track);
+  stroke-width: 2.1;
+}
+.quota-ring-arc {
+  fill: none;
+  stroke: var(--quota-ok);
+  stroke-width: 2.4;
+  stroke-linecap: round;
+  transition: stroke-dashoffset 0.2s ease, stroke 0.16s ease;
+}
+.quota-ring-arc[data-tone="high"] {
+  stroke: var(--quota-high);
+}
+.quota-ring-arc[data-tone="limit"] {
+  stroke: var(--quota-limit);
+}
+.quota-ring-arc[data-tone="stale"],
+.quota-ring-arc[data-stale="true"] {
+  stroke: var(--quota-stale);
+  stroke-dasharray: 3 2.5;
+  stroke-linecap: butt;
+}
+.quota-ring-tick {
+  stroke: var(--quota-tick);
+  stroke-width: 1.5;
+  stroke-linecap: round;
+}
+
+.quota-trigger-glyph {
+  position: absolute;
+  inset: 0;
+  display: grid;
+  place-items: center;
+  pointer-events: none;
+}
+.quota-provider-icon {
+  display: block;
+  flex: none;
+}
+
+/* Non-color cues for at-threshold (pause badge) and stale (hollow dot). */
+.quota-cue {
+  position: absolute;
+  display: grid;
+  place-items: center;
+  pointer-events: none;
+  box-shadow: 0 0 0 1.5px var(--quota-cue-ring);
+}
+.quota-cue-limit {
+  right: -1px;
+  bottom: -1px;
+  width: 12px;
+  height: 12px;
+  border-radius: 999px;
+  background: var(--quota-cue-limit-bg);
+  color: var(--quota-cue-limit-fg);
+}
+.quota-cue-stale {
+  top: 0;
+  right: 0;
+  width: 7px;
+  height: 7px;
+  border-radius: 999px;
+  background: var(--quota-cue-stale-bg);
+  border: 1.5px dashed var(--quota-cue-stale-border);
+}
+
+/* Hover / focus / click detail popover: viewport-clamped, fixed above sidebars & workspace. */
+.quota-popover {
+  position: fixed;
+  z-index: 25;
+  width: min(296px, calc(100vw - 16px));
+  max-height: calc(100dvh - 16px);
+  overflow-y: auto;
+  display: grid;
+  gap: 10px;
+  padding: 12px 13px;
+  border: 1px solid var(--quota-border);
+  border-radius: 10px;
+  background: var(--quota-surface);
+  color: var(--quota-text);
+  box-shadow: var(--quota-shadow);
+  font-size: 12px;
+  line-height: 1.45;
+  text-align: left;
+}
+
+.quota-popover-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 8px;
+}
+.quota-popover-title-wrap {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+.quota-popover-icon {
+  flex: none;
+  color: var(--quota-icon);
+}
+.quota-popover-titles {
+  display: grid;
+  gap: 2px;
+  min-width: 0;
+}
+.quota-popover-title {
+  margin: 0;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--quota-text);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.quota-popover-profile {
+  font: 11px/1.3 var(--mono);
+  color: var(--quota-muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.quota-billing-badge {
+  flex: none;
+  padding: 1px 7px;
+  border: 1px solid var(--quota-border);
+  border-radius: 999px;
+  font: 600 10px/1.6 var(--mono);
+  color: var(--quota-muted);
+  white-space: nowrap;
+}
+
+.quota-popover-summary {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+.quota-popover-overall {
+  font: 600 16px/1.2 var(--mono);
+  color: var(--quota-text);
+}
+.quota-popover-summary[data-tone="limit"] .quota-popover-overall {
+  color: var(--quota-limit);
+}
+.quota-popover-summary[data-tone="high"] .quota-popover-overall {
+  color: var(--quota-high);
+}
+.quota-popover-summary[data-tone="unknown"] .quota-popover-overall,
+.quota-popover-summary[data-tone="unsupported"] .quota-popover-overall,
+.quota-popover-summary[data-tone="stale"] .quota-popover-overall {
+  color: var(--quota-muted);
+}
+
+.quota-popover-cues {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+.quota-state-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 1px 7px;
+  border: 1px solid var(--quota-border);
+  border-radius: 999px;
+  font: 600 10.5px/1.55 var(--ui);
+  color: var(--quota-text);
+}
+.quota-state-pill[data-state="at-threshold"] {
+  border-color: var(--quota-limit);
+  color: var(--quota-limit);
+}
+.quota-state-pill[data-state="stale"] {
+  border-style: dashed;
+  color: var(--quota-muted);
+}
+.quota-state-mark {
+  flex: none;
+  display: inline-block;
+}
+.quota-state-mark-pause {
+  width: 6px;
+  height: 7px;
+  border-inline: 2px solid currentColor;
+}
+.quota-state-mark-stale {
+  width: 7px;
+  height: 7px;
+  border-radius: 999px;
+  border: 1.5px dashed currentColor;
+}
+
+.quota-windows {
+  list-style: none;
+  margin: 0;
+  padding: 8px 0;
+  border-block: 1px solid var(--quota-border-soft);
+  display: grid;
+  gap: 8px;
+}
+.quota-window {
+  display: grid;
+  gap: 4px;
+}
+.quota-window-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 8px;
+}
+.quota-window-label {
+  font-weight: 500;
+  color: var(--quota-text);
+}
+.quota-window-pct {
+  font: 600 11.5px/1.3 var(--mono);
+  color: var(--quota-text);
+}
+.quota-window-bar {
+  position: relative;
+  height: 5px;
+  border-radius: 999px;
+  background: var(--quota-track);
+  overflow: visible;
+}
+.quota-window-fill {
+  display: block;
+  height: 100%;
+  border-radius: 999px;
+  background: var(--quota-ok);
+}
+.quota-window-fill[data-tone="high"] {
+  background: var(--quota-high);
+}
+.quota-window-fill[data-tone="limit"] {
+  background: var(--quota-limit);
+}
+.quota-window-fill[data-tone="stale"] {
+  background: var(--quota-stale);
+}
+.quota-window-tick {
+  position: absolute;
+  top: -2px;
+  bottom: -2px;
+  width: 2px;
+  margin-left: -1px;
+  border-radius: 1px;
+  background: var(--quota-tick);
+}
+.quota-window-reset {
+  font: 11px/1.3 var(--mono);
+  color: var(--quota-muted);
+}
+
+.quota-popover-freshness,
+.quota-popover-detail,
+.quota-popover-error {
+  margin: 0;
+  font-size: 11.5px;
+  line-height: 1.45;
+}
+.quota-popover-freshness {
+  color: var(--quota-muted);
+}
+.quota-popover-detail {
+  color: var(--quota-text);
+  overflow-wrap: anywhere;
+}
+.quota-popover-error {
+  color: var(--quota-limit);
+  overflow-wrap: anywhere;
+}
+
+.quota-popover-threshold {
+  padding-top: 6px;
+  border-top: 1px solid var(--quota-border-soft);
+  font-size: 11.5px;
+  color: var(--quota-muted);
+}
+
+.quota-popover-actions {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.quota-popover-actions > .quiet-button {
+  color: var(--quota-text);
+  border-color: var(--quota-border);
+}
+.quota-popover-actions > .quiet-button:hover:not(:disabled) {
+  background: var(--quota-surface-raised);
+}
+
+/* Settings → Quota section: pairs its own surface and text tokens so dark and light themes both keep WCAG contrast. */
+.quota-section {
+  container-type: inline-size;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 16px;
+  min-height: 100%;
+  padding: 18px 24px 22px;
+  background: var(--quota-surface);
+  color: var(--quota-text);
+}
+.quota-section .settings-panel-title {
+  color: var(--quota-text);
+}
+.quota-section .quiet-button {
+  color: var(--quota-text);
+  border-color: var(--quota-border);
+}
+.quota-section .quiet-button:hover:not(:disabled) {
+  background: var(--quota-surface-raised);
+}
+
+.quota-section-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 8px 16px;
+}
+.quota-section-intro {
+  display: grid;
+  gap: 4px;
+  min-width: 0;
+  max-width: 72ch;
+}
+.quota-section-intro > p {
+  margin: 0;
+  font-size: 12.5px;
+  line-height: 1.5;
+  color: var(--quota-muted);
+}
+
+.quota-sources-list {
+  display: grid;
+  gap: 10px;
+}
+
+.quota-source-card {
+  display: grid;
+  gap: 10px;
+  padding: 12px 14px;
+  border: 1px solid var(--quota-border-soft);
+  border-radius: 10px;
+  background: var(--quota-surface-inset);
+  color: var(--quota-text);
+}
+.quota-source-card[data-at-threshold="true"] {
+  border-color: color-mix(in srgb, var(--quota-limit) 50%, var(--quota-border-soft));
+}
+.quota-source-card[data-highlighted="true"] {
+  border-color: var(--quota-accent);
+  box-shadow: inset 3px 0 0 var(--quota-accent);
+}
+
+.quota-source-top {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px 12px;
+}
+.quota-source-id {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+.quota-source-name {
+  margin: 0;
+  font-size: 14px;
+  font-weight: 600;
+  color: var(--quota-text);
+}
+.quota-source-profile {
+  padding: 1px 7px;
+  border: 1px solid var(--quota-border-soft);
+  border-radius: 999px;
+  font: 11px/1.5 var(--mono);
+  color: var(--quota-muted);
+}
+.quota-source-meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+.quota-source-reading {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 6px 12px;
+  font-size: 12.5px;
+}
+.quota-source-pct {
+  font: 600 13.5px/1.3 var(--mono);
+  color: var(--quota-text);
+}
+.quota-source-pct[data-tone="limit"] {
+  color: var(--quota-limit);
+}
+.quota-source-pct[data-tone="high"] {
+  color: var(--quota-high);
+}
+.quota-source-pct[data-tone="unknown"],
+.quota-source-pct[data-tone="unsupported"],
+.quota-source-pct[data-tone="stale"] {
+  color: var(--quota-muted);
+}
+.quota-source-freshness {
+  font-size: 12px;
+  color: var(--quota-muted);
+}
+.quota-source-windows {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px 14px;
+  font: 11.5px/1.4 var(--mono);
+  color: var(--quota-muted);
+}
+.quota-source-detail {
+  margin: 0;
+  font-size: 12px;
+  color: var(--quota-muted);
+  overflow-wrap: anywhere;
+}
+
+.quota-threshold-form {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 14px;
+  padding-top: 8px;
+  border-top: 1px solid var(--quota-border-soft);
+}
+.quota-toggle-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  font-size: 12.5px;
+  font-weight: 500;
+  color: var(--quota-text);
+  cursor: pointer;
+}
+.quota-toggle-label > input {
+  accent-color: var(--quota-accent);
+  width: 15px;
+  height: 15px;
+  margin: 0;
+}
+.quota-pct-field {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  color: var(--quota-muted);
+}
+.quota-pct-input {
+  width: 68px;
+  min-height: 29px;
+  padding: 4px 8px;
+  border: 1px solid var(--quota-border);
+  border-radius: 6px;
+  background: var(--quota-surface-inset);
+  color: var(--quota-text);
+  font: 600 12.5px/1.3 var(--mono);
+  text-align: right;
+}
+.quota-pct-input[aria-invalid="true"] {
+  border-color: var(--quota-limit);
+}
+.quota-threshold-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  margin-left: auto;
+}
+.quota-threshold-feedback {
+  flex: 1 0 100%;
+  margin: 0;
+  font-size: 12px;
+  line-height: 1.45;
+}
+.quota-threshold-feedback[data-tone="ok"] {
+  color: var(--quota-ok);
+}
+.quota-threshold-feedback[data-tone="error"] {
+  color: var(--quota-limit);
+}
+.quota-unsupported-note {
+  margin: 0;
+  padding-top: 8px;
+  border-top: 1px solid var(--quota-border-soft);
+  font-size: 12px;
+  color: var(--quota-muted);
+}
+
+.quota-empty {
+  margin: 0;
+  padding: 14px 16px;
+  border: 1px dashed var(--quota-border-soft);
+  border-radius: 10px;
+  font-size: 12.5px;
+  color: var(--quota-muted);
+}
+
+/* Read-only 6-harness capability matrix table */
+.quota-matrix-wrap {
+  display: grid;
+  gap: 8px;
+  min-width: 0;
+}
+.quota-matrix-heading {
+  margin: 0;
+  font-size: 14px;
+  font-weight: 600;
+  color: var(--quota-text);
+}
+.quota-matrix-scroll {
+  min-width: 0;
+  overflow-x: auto;
+  border: 1px solid var(--quota-border-soft);
+  border-radius: 10px;
+  background: var(--quota-surface);
+}
+.quota-matrix {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 12px;
+  line-height: 1.45;
+}
+.quota-matrix caption {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+}
+.quota-matrix th,
+.quota-matrix td {
+  padding: 8px 10px;
+  text-align: left;
+  vertical-align: top;
+  border-bottom: 1px solid var(--quota-border-soft);
+}
+.quota-matrix thead th {
+  font: 700 10px/1.4 var(--mono);
+  letter-spacing: 0.1em;
+  text-transform: uppercase;
+  color: var(--quota-muted);
+  background: color-mix(in srgb, var(--quota-text) 3%, transparent);
+  white-space: nowrap;
+}
+.quota-matrix tbody tr:last-child th,
+.quota-matrix tbody tr:last-child td {
+  border-bottom: 0;
+}
+.quota-matrix tbody th {
+  font-weight: 600;
+  color: var(--quota-text);
+  white-space: nowrap;
+}
+.quota-matrix td {
+  color: var(--quota-muted);
+}
+
+.quota-support-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 1px 7px;
+  border: 1px solid var(--quota-border);
+  border-radius: 999px;
+  font: 600 10.5px/1.5 var(--mono);
+  color: var(--quota-muted);
+  white-space: nowrap;
+}
+.quota-support-badge::before {
+  content: "";
+  flex: none;
+  width: 6px;
+  height: 6px;
+  border-radius: 999px;
+  background: currentColor;
+}
+.quota-support-badge[data-support="activePoll"] {
+  border-color: color-mix(in srgb, var(--quota-ok) 45%, transparent);
+  color: var(--quota-ok);
+}
+.quota-support-badge[data-support="passiveLive"] {
+  border-color: color-mix(in srgb, var(--quota-focus) 45%, transparent);
+  color: var(--quota-focus);
+}
+.quota-support-badge[data-support="unsupported"]::before {
+  background: transparent;
+  border: 1.5px solid currentColor;
+}
+
+/* Narrow windows (<= 760px): QuotaRail stacks horizontally cleanly above ProjectsSidebar. */
+@media (max-width: 760px) {
+  .shell[data-quota-rail="shown"],
+  .shell[data-quota-rail="shown"][data-projects="hidden"] {
+    grid-template-columns: 1fr;
+    grid-template-rows: auto auto auto minmax(0, auto) minmax(0, 1fr);
+    grid-template-areas:
+      "bar"
+      "down"
+      "quota"
+      "side"
+      "main";
+  }
+  .quota-rail {
+    flex-direction: row;
+    width: 100%;
+    height: 42px;
+    padding: 4px 10px;
+    border-right: 0;
+    border-bottom: 1px solid var(--quota-rail-border);
+    overflow-x: auto;
+    overflow-y: hidden;
+  }
+  .quota-rail-list {
+    flex-direction: row;
+    gap: 8px;
+  }
+  .quota-section {
+    padding: 16px;
+  }
+}
+
+/* High Contrast / Forced Colors fallback (WCAG). */
+@media (forced-colors: active) {
+  .quota-rail,
+  .quota-popover,
+  .quota-source-card,
+  .quota-matrix-scroll {
+    border-color: ButtonBorder;
+    background: Canvas;
+    color: CanvasText;
+  }
+  .quota-ring-track {
+    stroke: GrayText;
+  }
+  .quota-ring-arc {
+    stroke: Highlight;
+  }
+  .quota-ring-tick {
+    stroke: CanvasText;
+  }
+  .quota-cue-limit {
+    background: Highlight;
+    color: HighlightText;
+    outline: 1px solid ButtonBorder;
+  }
+  .quota-trigger:focus-visible {
+    outline: 2px solid Highlight;
+  }
+}

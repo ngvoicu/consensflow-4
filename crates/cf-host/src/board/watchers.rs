@@ -44,6 +44,25 @@ struct TerminalRecord {
     member: Member,
 }
 
+/// Only the last token count in the refused turn can identify a metered bucket.
+fn codex_limit_id(text: &str) -> Option<String> {
+    for line in text.lines().rev() {
+        let Ok(event) = serde_json::from_str::<serde_json::Value>(line) else { continue };
+        let payload = &event["payload"];
+        match (event["type"].as_str(), payload["type"].as_str()) {
+            (Some("event_msg"), Some("token_count")) => {
+                let limits = &payload["rate_limits"];
+                return limits.get("limit_id").or_else(|| limits.get("limitId"))?.as_str().map(str::to_owned);
+            }
+            (Some("event_msg"), Some("task_started" | "user_message" | "thread_settings_applied"))
+            | (Some("turn_context"), _) => break,
+            (Some("response_item"), Some("message")) if payload["role"] == "user" => break,
+            _ => {}
+        }
+    }
+    None
+}
+
 /// Whether what a record says was written at `at_ms` is of the turn that began at `since_ms`:
 /// not before it, by more than a harness's clock may be behind the host's. Either unknown: it is.
 fn of_this_turn(since_ms: Option<EpochMs>, at_ms: Option<u64>) -> bool {
@@ -1608,9 +1627,9 @@ impl BoardRuntime {
         if record.as_ref().is_some_and(|r| r.harness.supersedes_error(&r.text, said, earliest)) {
             return None;
         }
-        let refusal = record
-            .as_ref()
-            .and_then(|record| self.refusal_in(record, since_ms, true))
+        let refusal = self
+            .claude_failure(key, since_ms)
+            .or_else(|| record.as_ref().and_then(|record| self.refusal_in(key, record, since_ms, true)))
             .or_else(|| self.refusal_said(key, record.as_ref(), said?));
         let error = match (&refusal, &record) {
             (None, Some(record)) => {
@@ -1641,8 +1660,8 @@ impl BoardRuntime {
             }
         };
         let mut refusal = harness.status_refusal(said, self.board.now())?;
-        if refusal.refused == cf_harness::record::Refused::Usage && refusal.resets_at_ms.is_none() {
-            refusal.resets_at_ms = self.quota_reset_asked(harness.as_ref(), text, member);
+        if refusal.refused == cf_harness::record::Refused::Usage {
+            self.observe_quota(key, harness.as_ref(), text, member, &mut refusal);
         }
         Some(refusal)
     }
@@ -1653,7 +1672,8 @@ impl BoardRuntime {
         since_ms: Option<EpochMs>,
         ask_reset: bool,
     ) -> Option<cf_harness::record::Refusal> {
-        self.refusal_in(&self.terminal_record(key)?, since_ms, ask_reset)
+        self.claude_failure(key, since_ms)
+            .or_else(|| self.refusal_in(key, &self.terminal_record(key)?, since_ms, ask_reset))
     }
 
     /// The refusal `record` says its last turn ended in, where it was written since `since_ms`;
@@ -1661,6 +1681,7 @@ impl BoardRuntime {
     /// own command, where its adapter knows one.
     fn refusal_in(
         &self,
+        key: PaneKey,
         record: &TerminalRecord,
         since_ms: Option<EpochMs>,
         ask_reset: bool,
@@ -1671,8 +1692,8 @@ impl BoardRuntime {
         if !of_this_turn(since_ms, refusal.at_ms) {
             return None;
         }
-        if ask_reset && refusal.refused == cf_harness::record::Refused::Usage && refusal.resets_at_ms.is_none() {
-            refusal.resets_at_ms = self.quota_reset_asked(harness.as_ref(), Some(text), member);
+        if ask_reset && refusal.refused == cf_harness::record::Refused::Usage {
+            self.observe_quota(key, harness.as_ref(), Some(text), member, &mut refusal);
         }
         Some(refusal)
     }
@@ -1680,20 +1701,34 @@ impl BoardRuntime {
     /// When `member`'s spent quota resets, as `harness`'s own command says it, where its adapter
     /// knows one ([`cf_harness::Harness::quota_reset_probe`]), within [`QUOTA_PROBE_BOUND`]: for
     /// the model it ran on, as its record (`text`) says, else the one it was launched on.
-    fn quota_reset_asked(&self, harness: &dyn Harness, text: Option<&str>, member: &Member) -> Option<u64> {
-        let probe = harness.quota_reset_probe()?;
+    pub(super) fn observe_quota(
+        &self,
+        key: PaneKey,
+        harness: &dyn Harness,
+        text: Option<&str>,
+        member: &Member,
+        refusal: &mut cf_harness::record::Refusal,
+    ) {
         let model = text
             .and_then(|text| harness.record_last_used(text))
             .map(|used| used.model)
             .or_else(|| self.runs_on(member).model);
-        crate::models::quota_reset(
-            &self.cfg.env,
-            harness.program(),
-            probe,
-            model.as_deref(),
-            self.board.now(),
-            QUOTA_PROBE_BOUND,
-        )
+        if harness.id() == "codex" {
+            let limit = text.and_then(codex_limit_id);
+            self.observe_codex_quota(key, model.as_deref(), limit.as_deref(), refusal);
+        } else if harness.id() == "agy" {
+            self.observe_agy_quota(key, model.as_deref(), refusal);
+        } else if refusal.resets_at_ms.is_none() {
+            let Some(probe) = harness.quota_reset_probe() else { return };
+            refusal.resets_at_ms = crate::models::quota_reset(
+                &self.cfg.env,
+                harness.program(),
+                probe,
+                model.as_deref(),
+                self.board.now(),
+                QUOTA_PROBE_BOUND,
+            );
+        }
     }
 
     /// The record of the conversation `key`'s terminal is in, read once (the last

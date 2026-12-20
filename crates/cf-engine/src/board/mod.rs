@@ -163,11 +163,15 @@ pub type NamesConversation = Arc<dyn Fn(&str, &[String]) -> bool + Send + Sync>;
 /// [`Board::availability`]; it never reads the store.
 pub type RuntimeState = Arc<dyn Fn(&Member) -> Option<cf_proto::Availability> + Send + Sync>;
 
+/// Host's in-memory quota decision for new assignments only. Never reads the store.
+pub type QuotaReserved = Arc<dyn Fn(&Member) -> bool + Send + Sync>;
+
 pub struct Board {
     ledger: Ledger,
     clock: Arc<dyn Clock>,
     names_conversation: Option<NamesConversation>,
     runtime_state: Option<RuntimeState>,
+    quota_reserved: Option<QuotaReserved>,
     #[cfg(any(test, feature = "fault-inject"))]
     stop: Option<StopAt>,
 }
@@ -456,6 +460,7 @@ impl Board {
             clock,
             names_conversation: None,
             runtime_state: None,
+            quota_reserved: None,
             #[cfg(any(test, feature = "fault-inject"))]
             stop: None,
         }
@@ -467,6 +472,17 @@ impl Board {
     pub fn with_runtime_state(mut self, state: RuntimeState) -> Self {
         self.runtime_state = Some(state);
         self
+    }
+
+    /// Installs the host's reservation check without changing running members' availability.
+    #[must_use]
+    pub fn with_quota_reserved(mut self, reserved: QuotaReserved) -> Self {
+        self.quota_reserved = Some(reserved);
+        self
+    }
+
+    pub fn is_quota_reserved(&self, member: &Member) -> bool {
+        self.quota_reserved.as_ref().is_some_and(|reserved| reserved(member))
     }
 
     /// Installs the host's harness-level conversation/resume flag predicate so atomic task

@@ -40,6 +40,8 @@ mod held_recovery;
 mod input_owner;
 mod lifecycle;
 mod member_link;
+#[path = "../quota.rs"]
+pub mod quota;
 mod recovery;
 mod shared_folder;
 mod specs;
@@ -1448,6 +1450,7 @@ impl BoardLoginNotifier {
 }
 
 pub struct BoardRuntime {
+    quota: Arc<quota::QuotaService>,
     board: Arc<Board>,
     cfg: BoardConfig,
     socket_path: PathBuf,
@@ -1729,10 +1732,22 @@ impl BoardRuntime {
         let harnesses: HashMap<&'static str, Arc<dyn Harness>> =
             cfg.harnesses.iter().map(|harness| (harness.id(), Arc::clone(harness))).collect();
         let harnesses_for_board = harnesses.clone();
+        let rules = ledger.quota_thresholds_for_startup()?.unwrap_or_else(|| {
+            tracing::warn!("Invalid quota thresholds. Rules disabled and stored settings preserved until repaired.");
+            Vec::new()
+        });
+        let quota = Arc::new(quota::QuotaService::new(&cfg.env, clock.clone(), rules));
+        let quota_for_board = quota.clone();
+        let model_harnesses = harnesses.clone();
         #[cfg_attr(not(feature = "fault-inject"), allow(unused_mut))]
-        let mut board = Board::new(ledger, clock).with_names_conversation(Arc::new(move |harness_id, args| {
-            harnesses_for_board.get(harness_id).is_some_and(|h| h.names_a_conversation(args))
-        }));
+        let mut board = Board::new(ledger, clock)
+            .with_quota_reserved(Arc::new(move |member| {
+                let picked = model_harnesses.get(member.harness.as_str()).and_then(|h| h.own_pick(&member.args).model);
+                quota_for_board.reserved(member, picked.as_deref().or(member.model.as_deref()))
+            }))
+            .with_names_conversation(Arc::new(move |harness_id, args| {
+                harnesses_for_board.get(harness_id).is_some_and(|h| h.names_a_conversation(args))
+            }));
         #[cfg(feature = "fault-inject")]
         if let Some(at) = cfg.crash_at.clone() {
             // At once, with nothing run on the way out: a change not yet kept is not kept.
@@ -1753,6 +1768,7 @@ impl BoardRuntime {
         let mut initial_incarnations = HashMap::with_capacity(existing_projects.len());
         let mut next_incarnation = 0u64;
         for project in &existing_projects {
+            quota.project_profile(&cfg.env, project);
             next_incarnation = next_incarnation.saturating_add(1);
             initial_incarnations.insert(project.id, (project.created_at_ms, next_incarnation));
         }
@@ -1832,6 +1848,7 @@ impl BoardRuntime {
         desktop.load_persisted_enabled(persisted_desktop_enabled);
 
         let runtime = Self {
+            quota,
             board,
             cfg,
             socket_path: socket_path.to_path_buf(),
@@ -2094,6 +2111,7 @@ impl BoardRuntime {
     /// Allocates and registers a fresh monotonic in-memory incarnation token for a newly created
     /// `project` (called strictly on project creation in `ProjectStart`).
     pub(crate) fn register_project_incarnation(&self, project: &Project) -> u64 {
+        self.quota.project_profile(&self.cfg.env, project);
         let mut map = self.project_incarnations.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let token = self.next_project_incarnation.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
         map.insert(project.id, (project.created_at_ms, token));
@@ -2878,7 +2896,7 @@ impl BoardRuntime {
     }
 
     /// A project's team as a standing seat, `viewer`, is told it, by name: each member it may see,
-    /// with its role, tier and what it runs on, in one compact line (`BFR-08`).
+    /// with its role and tier, in one compact line (`BFR-08`).
     pub(super) fn roster_of(&self, project_id: i64, viewer: &Member) -> BTreeMap<String, String> {
         let members = self.board.ledger().members(project_id).unwrap_or_default();
         members
@@ -2886,10 +2904,11 @@ impl BoardRuntime {
             .filter(|member| !hidden_from(viewer, member))
             .map(|member| {
                 let mut line = member.role.effective().word().to_owned();
-                if let Some(tier) = member.tier {
-                    line.push_str(&format!(" ({})", tier.word()));
+                if member.role.effective().has_tier() {
+                    let tier = member.tier.unwrap_or_default().word();
+                    let legacy = if member.role == MemberRole::Advisor { ", added as advisor" } else { "" };
+                    line.push_str(&format!(" ({tier}{legacy})"));
                 }
-                line.push_str(&format!(" on {}", self.runs_on(member).words(&member.harness)));
                 (member.name.clone(), line)
             })
             .collect()

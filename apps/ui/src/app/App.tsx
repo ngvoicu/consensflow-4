@@ -60,10 +60,12 @@ import { PROJECT_ACTS, type ProjectAct, useProjectActs } from "./projectActs";
 import { nextProjectAfterArchive, type ProjectGroups, projectGroup, projectSaid, projectsInFolder, projectsNamed, projectToShow, takesTasks } from "./projectForms";
 import { type Back, type ProjectAction, ProjectMenu } from "./ProjectMenu";
 import { ProjectsSidebar } from "./ProjectsSidebar";
+import { QuotaRail } from "./QuotaRail";
 import type { RecoveryContext } from "./RecoveryActions";
 import { TaskDrawer } from "./TaskDrawer";
 import { cardAsked, cardsOf } from "./TerminalCard";
 import { TerminalsColumn } from "./TerminalsColumn";
+import { QUOTA_THRESHOLDS_CAPABILITY, useQuotaStatus } from "./useQuotaStatus";
 import { inUse, useRailPeek } from "./useRailPeek";
 import { useWorkspaceLayout } from "./useWorkspaceLayout";
 import { showsUpdatesBanners, UpdatesBanner } from "./UpdatesBanner";
@@ -74,7 +76,7 @@ type WindowDialog =
   | { kind: "newProject" }
   | { kind: "specs" }
   | { kind: "memory" }
-  | { kind: "appSettings"; section: SettingsSection }
+  | { kind: "appSettings"; section: SettingsSection; quotaScope?: string | undefined }
   | { kind: "addMachine" }
   | { kind: "machineSettings" }
   | { kind: "updates" }
@@ -192,11 +194,19 @@ export function App({
   // Kept through a brief drop, so terminals shown through it stay mounted and resume (`R1`).
   const latched = useLatchedConnection(state, connection);
   const sessionScope = `${connection}:${latched.hostId ?? ""}`;
-  // A host that keeps a shared CF4 browser profile, one that supports Computer Use, and one that can say whether it has a screen.
+  // A host that keeps a shared CF4 browser profile, one that supports Computer Use, one that can say whether it has a screen, and one with quota thresholds.
   const canBrowserUse = useHostCould(state, connection, "browser-use");
   const canComputerUse = useHostCould(state, connection, "computer-use");
   const canHostCapabilities = useHostCould(state, connection, "host-capabilities");
+  const canQuotaThresholds = useHostCould(state, connection, QUOTA_THRESHOLDS_CAPABILITY);
   const since = state.kind === "connected" ? state.since : null;
+  const quota = useQuotaStatus({
+    bridge: link,
+    supported: canQuotaThresholds && !leavingMachine,
+    since,
+    scope: sessionScope,
+  });
+  const showQuotaRail = canQuotaThresholds && (quota.status?.sources.length ?? 0) > 0;
   // The host's Desktop Lease, and the reach it was told on: one from before a drop or a lost heartbeat is unconfirmed.
   const desktopReach = useHostReach(state, connection);
   // Desktop control goes out pinned to the shell's connection it was pressed on, as to its host
@@ -977,7 +987,7 @@ export function App({
     : undefined;
 
   return (
-    <div className="shell" data-projects={folds.projects ? "hidden" : "shown"}>
+    <div className="shell" data-projects={folds.projects ? "hidden" : "shown"} data-quota-rail={showQuotaRail ? "shown" : undefined}>
       <header className="command-bar">
         <span className="brand">
           <svg className="brand-mark" viewBox="0 0 32 32" width="18" height="18" aria-hidden="true">
@@ -1133,6 +1143,15 @@ export function App({
           ) : null}
           <InboxBanner items={inboxItems} current={project} onOpen={openInboxOf} />
         </div>
+      ) : null}
+
+      {showQuotaRail && quota.status ? (
+        <QuotaRail
+          sources={quota.status.sources}
+          refreshingScope={quota.refreshingScope}
+          onRefresh={quota.refresh}
+          onConfigure={(scopeKey) => setDialog({ kind: "appSettings", section: "quota", quotaScope: scopeKey })}
+        />
       ) : null}
 
       <ProjectsSidebar
@@ -1542,6 +1561,8 @@ export function App({
           browserReach={browserReach}
           browserAuth={browserAuth}
           onBrowserAuth={tellBrowserAuth}
+          quota={quota}
+          initialQuotaScope={dialog.quotaScope}
           initialSection={dialog.section}
           onOpenMachineSettings={machines ? () => setDialog({ kind: "machineSettings" }) : undefined}
           onSaid={setSaid}

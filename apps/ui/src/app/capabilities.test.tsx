@@ -364,7 +364,7 @@ describe("Settings → Capabilities", () => {
   it("is not drawn, and the host not asked, before it is first shown", async () => {
     const host = capabilitiesHost();
     const page = await mount(<AppSettingsDialog bridge={host.bridge} hostLabel="Local" host={NEW_HOST} onClose={() => undefined} />);
-    expect([...page.querySelectorAll('[role="tab"]')].map((one) => one.textContent)).toEqual(["Global rules", "Capabilities"]);
+    expect([...page.querySelectorAll('[role="tab"]')].map((one) => one.textContent)).toEqual(["Global rules", "Capabilities", "Quota"]);
     expect(panel(page)?.hidden).toBe(true);
     expect(panel(page)?.childElementCount).toBe(0);
     expect(host.sent).toEqual([]);

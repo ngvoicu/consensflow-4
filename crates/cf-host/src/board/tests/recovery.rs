@@ -2255,10 +2255,7 @@ async fn early_read_survives_delivery_and_late_working_until_this_turn_ends() {
         };
         assert_eq!(messages[0].id, cf_proto::board::message_label(a));
         // What the empty first read carried, given again with this turn's first message.
-        assert_eq!(
-            standing.as_deref(),
-            Some("previous interruption\n\nYour team as it stands:\n@chief: chief on mock")
-        );
+        assert_eq!(standing.as_deref(), Some("previous interruption\n\nYour team as it stands:\n@chief: chief"));
         assert!(brief.is_some());
         assert_eq!(rt.next_unread(key), Some(b));
         assert_eq!(ledger.turn_under_way(chief.id).unwrap(), Some((10_000, Some(a), 0)));
@@ -4798,7 +4795,10 @@ mod lost_link {
         assert_eq!(incident(&e).unwrap().restart_failed, Some(reason));
         for viewer in [Viewer::Person, Viewer::Member] {
             let held = rt.member_view(&e.member(), viewer).unwrap().held.unwrap();
-            assert!(held.contains(reason), "{held}");
+            assert_eq!(held.contains(reason), viewer == Viewer::Person, "{held}");
+            if viewer == Viewer::Member {
+                assert!(held.contains("terminal could not be started"), "{held}");
+            }
         }
         assert_eq!(ledger.unread_for_member(owner).unwrap()[0].id, notice);
         assert_eq!(ledger.conversation_began(key.member, key.task).unwrap(), began);

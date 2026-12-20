@@ -3,6 +3,8 @@ use super::*;
 use cf_engine::text::{board_link_reason, start_waits_for_an_end};
 use cf_proto::{Availability, BlockAction, BoardLinkAction, BoardLinkState, BoardLinkView};
 
+const PRIVATE_START_ERROR: &str = "terminal could not be started";
+
 /// Who a member's view is shown to, for what it says of a terminal that is not getting on.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Viewer {
@@ -274,7 +276,7 @@ impl BoardRuntime {
         let held = link_first(first.task.map(cf_proto::board::task_label).as_deref(), held, pane_id.is_some());
         let effective_role = member.role.effective();
         let stored_role = (member.role != effective_role).then_some(member.role);
-        Ok(MemberView {
+        let shown = MemberView {
             name: member.name.clone(),
             role: effective_role,
             stored_role,
@@ -301,7 +303,8 @@ impl BoardRuntime {
             availability,
             board_links: (!links.is_empty()).then_some(links),
             limit,
-        })
+        };
+        Ok(if viewer.for_the_person() { shown } else { scope_member(shown) })
     }
 
     /// The board links of `member`'s terminals that have something to say ([`link_shown`]), in the
@@ -387,8 +390,15 @@ impl BoardRuntime {
             Some(screen) if for_the_person => format!("{why}; {at}: {screen}"),
             Some(_) => format!("{why}; only the user can inspect the terminal"),
         };
-        let start_error =
-            start_error.map(|why| if why == ENDED_AS_IT_STARTED { look(&why, "last screen") } else { why });
+        let start_error = start_error.map(|why| {
+            if !for_the_person {
+                PRIVATE_START_ERROR.to_owned()
+            } else if why == ENDED_AS_IT_STARTED {
+                look(&why, "last screen")
+            } else {
+                why
+            }
+        });
         let live = pane.filter(|snapshot| snapshot.alive);
         let running = live.is_some();
         // As the board takes it (`LivePane::taken`): a block that waits on nobody is none.
@@ -522,7 +532,7 @@ impl BoardRuntime {
                 )) => Some(look(reason(why), "see")),
                 Some(why) => why.map(|why| reason(why).to_owned()),
                 None => match start_error {
-                    Some(why) if ended_unread => Some(look(&why, "see")),
+                    Some(why) if ended_unread && for_the_person => Some(look(&why, "see")),
                     Some(why) => Some(why),
                     // Its board link's reason says what is: no start of it is on its way.
                     None if stopping || spent => None,
@@ -560,6 +570,9 @@ impl BoardRuntime {
         }
         self.board.stamp_task_owners(project.id, caller, &raw_tasks, &mut tasks)?;
         if matches!(caller, Caller::Member(_)) {
+            for task in &mut tasks {
+                task.slot_wait = task.slot_wait.take().and_then(scope_slot_wait);
+            }
             for member in &mut members {
                 if let Availability::Blocked { actions, retrying: false, .. } = &mut member.availability {
                     if member.role.takes_tasks()
@@ -666,9 +679,8 @@ pub(super) fn scope_reply_for_flag(reads_diagnostics: bool, reply: BoardReply) -
 }
 
 fn scope_status(status: cf_proto::Osc7501Record) -> cf_proto::Osc7501Record {
-    let cf_proto::Osc7501Record { state, kind, app, id, progress, msg, blocked_seq } = status;
-    let msg = if state == ProgramState::Error { None } else { msg };
-    cf_proto::Osc7501Record { state, kind, app, id, progress, msg, blocked_seq }
+    let cf_proto::Osc7501Record { state, kind, app: _, id, progress, msg: _, blocked_seq } = status;
+    cf_proto::Osc7501Record { state, kind, app: None, id, progress, msg: None, blocked_seq }
 }
 
 fn scope_terminal(terminal: TerminalView) -> TerminalView {
@@ -682,23 +694,23 @@ fn scope_member(member: MemberView) -> MemberView {
         role,
         stored_role,
         tier,
-        harness,
-        model,
-        effort,
-        model_name,
-        args,
+        harness: _,
+        model: _,
+        effort: _,
+        model_name: _,
+        args: _,
         pane_id,
         running,
         status,
         unread,
         held,
         stopped,
-        started_on,
+        started_on: _,
         restarts_at_rest,
-        switching_to,
+        switching_to: _,
         at_rest,
-        pending_switch,
-        note,
+        pending_switch: _,
+        note: _,
         terminals,
         off,
         mut availability,
@@ -713,23 +725,23 @@ fn scope_member(member: MemberView) -> MemberView {
         role,
         stored_role,
         tier,
-        harness,
-        model,
-        effort,
-        model_name,
-        args,
+        harness: String::new(),
+        model: None,
+        effort: None,
+        model_name: None,
+        args: Vec::new(),
         pane_id,
         running,
         status: status.map(scope_status),
         unread,
         held,
         stopped,
-        started_on,
+        started_on: None,
         restarts_at_rest,
-        switching_to,
+        switching_to: None,
         at_rest,
-        pending_switch,
-        note,
+        pending_switch: None,
+        note: None,
         terminals: terminals.into_iter().map(scope_terminal).collect(),
         off,
         availability,
@@ -753,15 +765,16 @@ fn scope_task_refusal(refusal: cf_proto::TaskRefusalView) -> cf_proto::TaskRefus
     cf_proto::TaskRefusalView { member, heading: "On hold".to_owned(), at_ms, coverage: scope_coverage(coverage) }
 }
 
-fn scope_slot_wait(wait: cf_proto::SlotWait) -> cf_proto::SlotWait {
+fn scope_slot_wait(wait: cf_proto::SlotWait) -> Option<cf_proto::SlotWait> {
     use cf_proto::SlotWait;
-    match wait {
+    Some(match wait {
         SlotWait::Empty => SlotWait::Empty,
         SlotWait::Blocked { member } => SlotWait::Blocked { member },
+        SlotWait::QuotaThreshold { .. } => return None,
         SlotWait::Stopped { member } => SlotWait::Stopped { member },
         SlotWait::Busy { member, holding } => SlotWait::Busy { member, holding },
         SlotWait::Resting { member, until_ms: _ } => SlotWait::Resting { member, until_ms: None },
-    }
+    })
 }
 
 fn scope_task(task: cf_proto::TaskView) -> cf_proto::TaskView {
@@ -804,7 +817,7 @@ fn scope_task(task: cf_proto::TaskView) -> cf_proto::TaskView {
         parent_feature_id,
         needs,
         continue_from,
-        slot_wait: slot_wait.map(scope_slot_wait),
+        slot_wait: slot_wait.and_then(scope_slot_wait),
         answer_queued,
         refusal: refusal.map(scope_task_refusal),
         cancelled_needs,
@@ -1244,7 +1257,13 @@ mod tests {
                         .collect();
                     assert_eq!(links, [(label(key), state, BoardLinkAction::PersonInspect)]);
                     assert_eq!((&view.pane_id, view.terminals.len()), (&None, 0));
-                    let why = if vetoed { String::new() } else { format!("; {NOT_INSTALLED}") };
+                    let why = if vetoed {
+                        String::new()
+                    } else if viewer == Viewer::Member {
+                        format!("; {PRIVATE_START_ERROR}")
+                    } else {
+                        format!("; {NOT_INSTALLED}")
+                    };
                     assert_eq!(view.held, Some(format!("{word}; {action}{why}")));
                 }
                 let refused = team.screen(&member, key).unwrap_err().to_string();
@@ -1315,7 +1334,8 @@ mod tests {
                 want.terminals.retain(|shown| shown.task != label(key));
                 if is_first {
                     want.pane_id = None;
-                    want.held = Some(format!("board link restart failed; {none}; {ENDED_AS_IT_STARTED}"));
+                    let why = if viewer == Viewer::Member { PRIVATE_START_ERROR } else { ENDED_AS_IT_STARTED };
+                    want.held = Some(format!("board link restart failed; {none}; {why}"));
                 }
                 let view = team.view(&member, viewer);
                 assert_eq!(view, want, "{case}");
@@ -1447,7 +1467,13 @@ mod tests {
                     // With nothing to read, what `ended_unread` adds was never said.
                     let says_where = kept && !person.is_empty() && (queued || !ended_unread);
                     for (viewer, action) in [(Viewer::Person, person.as_str()), (Viewer::Member, LOOK)] {
-                        let want = if says_where { format!("{why}; {action}") } else { why.to_owned() };
+                        let want = if viewer == Viewer::Member {
+                            PRIVATE_START_ERROR.to_owned()
+                        } else if says_where {
+                            format!("{why}; {action}")
+                        } else {
+                            why.to_owned()
+                        };
                         assert_eq!(team.view(&w1, viewer).held, Some(want), "queued: {queued}, kept: {kept}");
                     }
                 }
@@ -1466,6 +1492,47 @@ mod tests {
             let project = project_of(&rt, tmp.path(), "p");
             Self { rt, project, _tmp: tmp }
         }
+    }
+
+    #[tokio::test]
+    async fn quota_and_model_details_are_private_in_replayed_replies() {
+        let team = Team::new();
+        let worker = team.member("w1", MemberRole::Worker);
+        let key = team.task(&worker);
+        let mut board = team.rt.view(&team.project, &Caller::Person).unwrap();
+        let shown = &mut board.members[0];
+        let secret = "PRIVATE_MODEL";
+        shown.model = Some(secret.into());
+        shown.effort = Some(secret.into());
+        shown.model_name = Some(secret.into());
+        shown.args = vec![secret.into()];
+        shown.note = Some(secret.into());
+        shown.started_on = Some(secret.into());
+        shown.status = Some(cf_proto::Osc7501Record {
+            state: ProgramState::Working,
+            kind: None,
+            app: None,
+            id: None,
+            progress: None,
+            msg: Some(secret.into()),
+            blocked_seq: None,
+        });
+        shown.terminals.push(TerminalView {
+            task: label(key),
+            pane_id: "one".into(),
+            running: true,
+            status: shown.status.clone(),
+            held: None,
+        });
+        board.tasks[0].slot_wait = Some(cf_proto::SlotWait::QuotaThreshold { member: worker.name.clone() });
+        let reply = BoardReply::Board { board };
+        let person = scope_reply(&Caller::Person, reply.clone());
+        assert_eq!(person, reply);
+        let scoped = scope_reply(&Caller::Member(worker), reply);
+        assert!(!serde_json::to_string(&scoped).unwrap().contains(secret));
+        let BoardReply::Board { board } = scoped else { panic!() };
+        assert_eq!(board.tasks[0].slot_wait, None);
+        assert!(board.members[0].harness.is_empty());
     }
 
     #[tokio::test]
@@ -1568,6 +1635,9 @@ mod tests {
             )
             .unwrap();
 
+        let visible = team.view(&chief, Viewer::Member);
+        assert!(visible.harness.is_empty() && visible.model.is_none() && visible.note.is_none());
+        assert!(visible.switching_to.is_none() && visible.pending_switch.is_none() && visible.started_on.is_none());
         let busy = team.view(&chief, Viewer::Person);
         assert_eq!(busy.off, None);
         assert!(!busy.at_rest);

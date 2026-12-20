@@ -228,8 +228,8 @@ async fn scope_reply_strips_all_diagnostics_for_non_diagnostic_roles_and_round_t
                         );
                         assert_eq!(w1.status.as_ref().unwrap().msg, None);
                         assert_eq!(w1.terminals[0].status.as_ref().unwrap().msg, None);
-                        assert_eq!(w1.terminals[1].status.as_ref().unwrap().msg.as_deref(), Some("running build"));
-                        assert_eq!(board.members[1].status.as_ref().unwrap().msg.as_deref(), Some("compiling"));
+                        assert_eq!(w1.terminals[1].status.as_ref().unwrap().msg, None);
+                        assert_eq!(board.members[1].status.as_ref().unwrap().msg, None);
 
                         let t1 = &board.tasks[0];
                         let r1 = t1.refusal.as_ref().unwrap();
@@ -261,7 +261,7 @@ async fn scope_reply_strips_all_diagnostics_for_non_diagnostic_roles_and_round_t
                         assert_eq!(member.limit, None);
                         assert_eq!(member.status.as_ref().unwrap().msg, None);
                         assert_eq!(member.terminals[0].status.as_ref().unwrap().msg, None);
-                        assert_eq!(member.terminals[1].status.as_ref().unwrap().msg.as_deref(), Some("running build"));
+                        assert_eq!(member.terminals[1].status.as_ref().unwrap().msg, None);
                     }
                     other => panic!("unexpected variant: {other:?}"),
                 }

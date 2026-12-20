@@ -4,18 +4,21 @@ import type { HostCapabilitiesView } from "../../bindings/HostCapabilitiesView";
 import type { Bridge } from "../../host/bridge";
 import type { HostIdentityInfo } from "../../host/link";
 import { Dialog } from "../parts";
+import { QUOTA_THRESHOLDS_CAPABILITY, type QuotaStatusState } from "../useQuotaStatus";
 import { CapabilitiesSection, type SaveState } from "./CapabilitiesSection";
 import { GlobalRulesSection, useGlobalRules } from "./GlobalRulesSection";
+import { QuotaSection } from "./QuotaSection";
 
 /** A section of the app's settings. */
-export type SettingsSection = "rules" | "capabilities";
+export type SettingsSection = "rules" | "capabilities" | "quota";
 
 const SECTIONS: ReadonlyArray<{ id: SettingsSection; title: string }> = [
   { id: "rules", title: "Global rules" },
   { id: "capabilities", title: "Capabilities" },
+  { id: "quota", title: "Quota" },
 ];
 
-/** What a host says it can do when it keeps global rules, when it keeps capability settings, and when it keeps a CF4 browser. */
+/** What a host says it can do when it keeps global rules, capability settings, a CF4 browser, and quota thresholds. */
 const GLOBAL_RULES = "global-rules";
 const HOST_CAPABILITIES = "host-capabilities";
 const BROWSER_USE = "browser-use";
@@ -54,6 +57,8 @@ export function AppSettingsDialog({
   browserReach,
   browserAuth,
   onBrowserAuth,
+  quota,
+  initialQuotaScope,
   initialSection = "rules",
   onOpenMachineSettings,
   onSaid,
@@ -71,6 +76,8 @@ export function AppSettingsDialog({
   browserReach?: number | null | undefined;
   browserAuth?: BrowserAuthSessionView | null | undefined;
   onBrowserAuth?: ((reach: number, session: BrowserAuthSessionView) => void) | undefined;
+  quota?: QuotaStatusState | undefined;
+  initialQuotaScope?: string | undefined;
   initialSection?: SettingsSection | undefined;
   onOpenMachineSettings?: (() => void) | undefined;
   onSaid?: ((words: string) => void) | undefined;
@@ -82,6 +89,7 @@ export function AppSettingsDialog({
   const supported = useHostCan(host, connected, GLOBAL_RULES);
   const capabilitiesSupported = useHostCan(host, connected, HOST_CAPABILITIES);
   const canBrowserUse = useHostCan(host, connected, BROWSER_USE);
+  const quotaSupported = useHostCan(host, connected, QUOTA_THRESHOLDS_CAPABILITY);
 
   // Read when first shown, not while another section is looked at: an old read would be saved back.
   const [shown, setShown] = useState<ReadonlySet<SettingsSection>>(() => new Set([initialSection]));
@@ -92,9 +100,11 @@ export function AppSettingsDialog({
   const rules = useGlobalRules(bridge, supported);
   const unsaved = rules.dirty.length;
   const [capabilitiesSave, setCapabilitiesSave] = useState<SaveState>("idle");
+  const [quotaSave, setQuotaSave] = useState<SaveState>("idle");
   const saves: Record<SettingsSection, SaveState> = {
     rules: rules.busy ? "saving" : rules.refusal !== null ? "refused" : "idle",
     capabilities: capabilitiesSave,
+    quota: quotaSave,
   };
   const saveOf = (id: SettingsSection) => saves[id];
   const saving = SECTIONS.filter((one) => saveOf(one.id) === "saving");
@@ -285,6 +295,27 @@ export function AppSettingsDialog({
             onSaid={onSaid}
             onSaveState={setCapabilitiesSave}
             onCapabilitiesView={onCapabilitiesView}
+          />
+        ) : null}
+      </div>
+      <div
+        className="settings-tabpanel"
+        role="tabpanel"
+        id="settings-panel-quota"
+        aria-labelledby="settings-tab-quota"
+        hidden={section !== "quota"}
+      >
+        {shown.has("quota") ? (
+          <QuotaSection
+            bridge={bridge}
+            supported={quotaSupported}
+            connected={connected}
+            hostLabel={hostLabel}
+            quota={quota}
+            focusScope={initialQuotaScope}
+            onOpenMachineSettings={openMachineSettings}
+            onSaid={onSaid}
+            onSaveState={setQuotaSave}
           />
         ) : null}
       </div>

@@ -746,10 +746,7 @@ async fn bcc05_two_lead_direct_input_hook_end_to_end() {
         // Its first turn: the team whole, @lead1 in it; the conversation it names written down.
         let grant = team.grant("chief").to_owned();
         let whole = turn_news(&team, &grant, event).await.unwrap();
-        assert!(
-            whole.starts_with("Your team as it stands:\n") && whole.contains("\n@lead1: lead on mcp-idle"),
-            "{whole}"
-        );
+        assert!(whole.starts_with("Your team as it stands:\n") && whole.contains("\n@lead1: lead"), "{whole}");
         assert_eq!(ledger.conversation_of(chief.id, None).unwrap(), Some(("kept-idle".to_owned(), "s-1".to_owned())));
 
         // Idle: @lead1 moved to another model, @lead2 hired. Nothing is typed to it, written for
@@ -781,12 +778,8 @@ async fn bcc05_two_lead_direct_input_hook_end_to_end() {
         assert_eq!(unread(), Vec::<i64>::new());
 
         // The person types: the turn's hook alone, no read.
-        let news = turn_news(&team, &grant, event).await.expect("@lead1's change and @lead2, as the turn starts");
-        assert_eq!(
-            news,
-            "The team changed since you last saw it:\n~ @lead1: lead on mcp-idle → lead on mcp-idle (m2)\n\
-             + @lead2: lead on mcp-idle"
-        );
+        let news = turn_news(&team, &grant, event).await.expect("@lead2, as the turn starts");
+        assert_eq!(news, "The team changed since you last saw it:\n+ @lead2: lead");
         assert!(!news.contains("Staffed roles now:"));
         assert_eq!(turn_news(&team, &grant, event).await, None, "never twice");
 
@@ -813,7 +806,7 @@ async fn bcc05_two_lead_direct_input_hook_end_to_end() {
         answered(person(remove).await);
         assert_eq!(
             turn_news(&team, &grant, event).await.as_deref(),
-            Some("The team changed since you last saw it:\n- @lead2: lead on mcp-idle")
+            Some("The team changed since you last saw it:\n- @lead2: lead")
         );
         assert_eq!(turn_news(&team, &grant, event).await, None);
         let (code, inbox, _) = cf4_program(&team, &grant, &["inbox"], "").await;
@@ -826,7 +819,7 @@ async fn bcc05_two_lead_direct_input_hook_end_to_end() {
         answered(start().await);
         let grant = wait_new_grant(&team, "chief", &grant).await;
         assert_eq!(turn_news(&team, &grant, event).await, None, "nothing it was told is told again");
-        // @lead1 switched to another harness while it was stopped: that alone.
+        // @lead1 switched to another harness while it was stopped: no news.
         answered(stop().await);
         let switch = BoardCall::MemberSwitch {
             name: "lead1".to_owned(),
@@ -840,10 +833,6 @@ async fn bcc05_two_lead_direct_input_hook_end_to_end() {
         answered(person(switch).await);
         answered(start().await);
         let grant = wait_new_grant(&team, "chief", &grant).await;
-        assert_eq!(
-            turn_news(&team, &grant, event).await.as_deref(),
-            Some("The team changed since you last saw it:\n~ @lead1: lead on mcp-idle (m2) → lead on cli-idle")
-        );
         assert_eq!(turn_news(&team, &grant, event).await, None);
 
         team.host.stop().await;

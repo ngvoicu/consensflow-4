@@ -452,6 +452,9 @@ function restingMembers(task: TaskView, members: readonly MemberView[], nowMs: n
  */
 export function restingCardWords(task: TaskView, members: readonly MemberView[], nowMs: number): string | null {
   if (task.state === "lined" && task.slotWait?.reason === "blocked") return `Blocked · ${at(task.slotWait.member)}`;
+  if (task.state === "lined" && task.slotWait?.reason === "quotaThreshold") {
+    return task.slotWait.member ? `Paused at quota threshold (${task.slotWait.member})` : "Paused at quota threshold";
+  }
   if (task.state !== "lined" || task.slotWait?.reason !== "resting") return null;
   const lines = restingMembers(task, members, nowMs).map(({ name, heading }) => (name === task.assignee ? heading : `@${name} · ${heading}`));
   return lines.join("\n") || null;
@@ -461,6 +464,9 @@ export function restingCardWords(task: TaskView, members: readonly MemberView[],
 export function restingSlotWords(task: TaskView, members: readonly MemberView[], nowMs: number): Part[][] | null {
   const wait = task.slotWait;
   if (wait?.reason === "blocked") return [[`Waiting for blocked member ${at(wait.member)}`]];
+  if (wait?.reason === "quotaThreshold") {
+    return [[wait.member ? `Paused at quota threshold (${wait.member})` : "Paused at quota threshold"]];
+  }
   if (wait?.reason !== "resting") return null;
   const lines: Part[][] = [];
   for (const { name, member, heading } of restingMembers(task, members, nowMs)) {

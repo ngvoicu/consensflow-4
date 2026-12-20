@@ -966,6 +966,11 @@ fn say_the_role(input: &mut dyn BufRead, out: &mut dyn Write, env: &Env, invocat
         return;
     };
     let (role, mode, payload) = (role.as_deref(), *mode, payload.as_deref());
+    let limit = match mode {
+        SessionRoleMode::StatusLine => 256 * 1024,
+        SessionRoleMode::StopFailure => 64 * 1024,
+        _ => cf_harness::session_role::EVENT_MOST,
+    };
     let event = match payload {
         Some(raw) => {
             if raw.len() as u64 > cf_harness::session_role::EVENT_MOST {
@@ -976,14 +981,28 @@ fn say_the_role(input: &mut dyn BufRead, out: &mut dyn Write, env: &Env, invocat
         None => {
             let mut buf = Vec::new();
             let mut reader = input;
-            if std::io::Read::take(&mut reader, cf_harness::session_role::EVENT_MOST + 1).read_to_end(&mut buf).is_err()
-            {
+            if std::io::Read::take(&mut reader, limit + 1).read_to_end(&mut buf).is_err() || buf.len() as u64 > limit {
                 return;
             }
             buf
         }
     };
     match mode {
+        SessionRoleMode::StatusLine | SessionRoleMode::StopFailure => {
+            use cf_base::time::{Clock, SystemClock};
+            let now = SystemClock.now_ms();
+            if mode == SessionRoleMode::StatusLine {
+                if let Some(reading) = cf_harness::claude::quota::parse_status_line_quota(&event, now) {
+                    cf_host::quota::save_status_line(env, reading);
+                }
+                if let Some(cmd) = env.text(cf_harness::claude::USER_STATUSLINE_CMD) {
+                    cf_host::quota::forward_status_line(cmd, event, out);
+                }
+            } else if let Some(refusal) = cf_harness::claude::quota::parse_stop_failure_hook(&event, now) {
+                cf_host::quota::save_stop_failure(env, refusal);
+            }
+            return;
+        }
         SessionRoleMode::Guard => {
             return print_answer(out, cf_harness::session_role::pre_tool_use_answer(&event).as_deref());
         }
@@ -1024,8 +1043,12 @@ fn say_the_role(input: &mut dyn BufRead, out: &mut dyn Write, env: &Env, invocat
             }
             return;
         }
-        SessionRoleMode::Role | SessionRoleMode::Guard | SessionRoleMode::Stop | SessionRoleMode::PermissionTimeout => {
-        }
+        SessionRoleMode::Role
+        | SessionRoleMode::Guard
+        | SessionRoleMode::Stop
+        | SessionRoleMode::StatusLine
+        | SessionRoleMode::StopFailure
+        | SessionRoleMode::PermissionTimeout => {}
     }
     let live = live_role_brief(env, invocation, cwd, session, false);
     let text = match live {
@@ -1851,6 +1874,65 @@ mod tests {
     use cf_proto::{BoardView, MemberRole, ProjectView, TaskState, TaskView, Tier};
 
     use super::*;
+
+    #[test]
+    fn claude_quota_hooks_are_private_bounded_and_silent() {
+        let tmp = tempfile::tempdir().unwrap();
+        let status = tmp.path().join("statusline-quota.json");
+        let failure = tmp.path().join("stop-failure.json");
+        let mut env = Env::from_pairs([
+            ("CF4_QUOTA_SIDECAR", status.as_os_str()),
+            ("CF4_STOP_FAILURE_SIDECAR", failure.as_os_str()),
+        ]);
+        let profile = "claude:sub:0123456789abcdef";
+        env.set("CF4_CLAUDE_SCOPE_KEY", profile);
+        #[cfg(unix)]
+        env.set(cf_harness::claude::USER_STATUSLINE_CMD, "printf 'line: '; cat; printf 'ignored' >&2");
+        let invoke = |mode: &str, data: &[u8]| {
+            let (mut out, mut err) = (Vec::new(), Vec::new());
+            let code = run(
+                &["session-role".into(), mode.into()],
+                &env,
+                tmp.path(),
+                &mut std::io::Cursor::new(data),
+                &mut out,
+                &mut err,
+            );
+            assert_eq!(code, 0);
+            assert!(err.is_empty());
+            out
+        };
+        let input = br#"{"rate_limits":{"five_hour":{"used_percentage":93}},"prompt":"private!"}"#;
+        let output = invoke("--status-line", input);
+        #[cfg(unix)]
+        assert_eq!(output, [b"line: ".as_slice(), input].concat());
+        #[cfg(windows)]
+        assert!(output.is_empty());
+        let saved = std::fs::read_to_string(&status).unwrap();
+        let row: serde_json::Value = serde_json::from_str(&saved).unwrap();
+        assert_eq!(row["scope_key"], profile);
+        assert_eq!(row["windows"][0]["usedPct"], 93.0);
+        assert_eq!(row.as_object().unwrap().len(), 6);
+        assert!(!saved.contains("private!"));
+        let event = br#"{"hook_event_name":"StopFailure","error_type":"rate_limit","error_message":"You've hit your weekly limit |private!"}"#;
+        assert!(invoke("--stop-failure", event).is_empty());
+        let saved = std::fs::read_to_string(&failure).unwrap();
+        let row: serde_json::Value = serde_json::from_str(&saved).unwrap();
+        assert_eq!(row["refused"], "usage");
+        assert_eq!(row.as_object().unwrap().len(), 4);
+        assert!(!saved.contains("private!"));
+        #[cfg(unix)]
+        for file in [&status, &failure] {
+            use std::os::unix::fs::PermissionsExt as _;
+            assert_eq!(file.metadata().unwrap().permissions().mode() & 0o777, 0o600);
+        }
+        for (mode, file, n) in [("--status-line", status, 256), ("--stop-failure", failure, 64)] {
+            std::fs::remove_file(&file).unwrap();
+            assert!(invoke(mode, &vec![b' '; n * 1024 + 1]).is_empty());
+            assert!(!file.exists());
+        }
+        assert_eq!(std::fs::read_dir(tmp.path()).unwrap().count(), 0);
+    }
 
     /// `T-606`: the text of a draft revised, of the person's edit at approval and of a decline's
     /// reason, from stdin or a file, is what goes to the host; an approval given no text there
@@ -3090,7 +3172,7 @@ mod tests {
         }
     }
 
-    const TEAM_NEWS: &str = "The team changed since you last saw it:\n+ @lead2: lead on claude";
+    const TEAM_NEWS: &str = "The team changed since you last saw it:\n+ @lead2: lead";
 
     /// `BCC-05`: a turn's hook asks for its team news with its session, prints it as its harness
     /// reads it, and only then says it was handed on, by the revision it was given.

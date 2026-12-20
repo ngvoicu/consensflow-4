@@ -342,6 +342,7 @@ impl BoardRuntime {
         match result {
             Ok(()) => {
                 if success {
+                    self.quota_retry_succeeded_for(PaneKey { member: attempt.member_id, task: attempt.task_id });
                     if let Some(project) = self.project_of_member(attempt.member_id) {
                         warn_err("route_after_recovery", self.board.give_project_in_line(project.id));
                     }

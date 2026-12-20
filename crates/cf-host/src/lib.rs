@@ -15,6 +15,7 @@ pub mod login;
 pub mod machines;
 pub mod models;
 pub mod proxy;
+pub use board::quota;
 pub mod readiness;
 pub mod registry;
 pub mod relay;

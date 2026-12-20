@@ -304,7 +304,10 @@ export function TaskDrawer({
                 </span>
               </>
             ) : null}
-            {task.state === "lined" && (task.slotWait?.reason === "resting" || task.slotWait?.reason === "blocked") ? <RestingSlot task={task} board={board} /> : null}
+            {task.state === "lined" &&
+            (task.slotWait?.reason === "resting" || task.slotWait?.reason === "blocked" || task.slotWait?.reason === "quotaThreshold") ? (
+              <RestingSlot task={task} board={board} />
+            ) : null}
           </p>
           {held.length > 0 ? (
             <p className="drawer-held">

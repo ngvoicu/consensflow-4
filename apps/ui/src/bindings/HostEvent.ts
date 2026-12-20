@@ -2,6 +2,7 @@
 import type { BrowserAuthSessionView } from "./BrowserAuthSessionView";
 import type { DesktopLeaseSnapshot } from "./DesktopLeaseSnapshot";
 import type { Osc7501Record } from "./Osc7501Record";
+import type { QuotaStatusView } from "./QuotaStatusView";
 
 export type HostEvent = { "event": "paneOutput", pane_id: string, 
 /**
@@ -12,4 +13,4 @@ start_seq: number, seq: number, data_base64: string, } | { "event": "paneReplayC
  * The list of projects changed with it: a project was added, renamed or described.
  * A client that shows the list asks for it again.
  */
-listed: boolean, } | { "event": "browserAuthChanged", session: BrowserAuthSessionView, } | { "event": "browserViewerFrame", viewer_id: string, seq: number, width: number, height: number, mime: string, data_base64: string, };
+listed: boolean, } | { "event": "quotaChanged", view: QuotaStatusView, } | { "event": "browserAuthChanged", session: BrowserAuthSessionView, } | { "event": "browserViewerFrame", viewer_id: string, seq: number, width: number, height: number, mime: string, data_base64: string, };
