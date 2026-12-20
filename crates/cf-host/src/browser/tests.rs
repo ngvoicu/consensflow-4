@@ -5174,10 +5174,14 @@ done
         );
 
         // Case C: Normal exit 0 with initialized Chromium profile metadata -> Resume succeeds and grants Authenticated!
+        let clean_done = tmp.path().join("manual-exit-zero.done");
         let clean_script = tmp.path().join("manual-exit-zero.sh");
         std::fs::write(
             &clean_script,
-            "#!/bin/sh\nfor a in \"$@\"; do\n  case \"$a\" in\n    --user-data-dir=*) d=\"${a#--user-data-dir=}\"; mkdir -p \"$d\"; printf '{\"os_crypt\":{\"encrypted_key\":\"mock\"}}\\n' > \"$d/Local State\" ;;\n  esac\ndone\nexit 0\n",
+            format!(
+                "#!/bin/sh\ntrap 'exit 0' TERM\nfor a in \"$@\"; do\n  case \"$a\" in\n    --user-data-dir=*) d=\"${{a#--user-data-dir=}}\"; mkdir -p \"$d\"; printf '{{\"os_crypt\":{{\"encrypted_key\":\"mock\"}}}}\\n' > \"$d/Local State.tmp\"; mv \"$d/Local State.tmp\" \"$d/Local State\" ;;\n  esac\ndone\n: > '{}'\nexit 0\n",
+                clean_done.display()
+            ),
         )
         .unwrap();
         std::fs::set_permissions(&clean_script, std::fs::Permissions::from_mode(0o755)).unwrap();
@@ -5199,6 +5203,11 @@ done
             &env,
             None,
         );
+        let clean_deadline = Instant::now() + Duration::from_secs(5);
+        while !clean_done.exists() && Instant::now() < clean_deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(clean_done.exists(), "clean manual browser must finish initializing profile");
         let resume_ok = svc_clean.handle_host_request(HostRequest::BrowserAuthResume, &identity, &env, None);
         assert!(
             matches!(resume_ok, HostResponse::BrowserAuth { ref session } if session.state == BrowserAuthState::Authenticated),
@@ -7118,7 +7127,7 @@ export default {{ chromium }};
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         std::fs::write(
             &path,
-            "#!/bin/sh\nfor a in \"$@\"; do\n  case \"$a\" in\n    --user-data-dir=*) d=\"${a#--user-data-dir=}\"; mkdir -p \"$d\"; printf '{\"os_crypt\":{\"encrypted_key\":\"mock\"}}\\n' > \"$d/Local State\" ;;\n  esac\ndone\nexit 0\n",
+            "#!/bin/sh\ntrap 'exit 0' TERM\nfor a in \"$@\"; do\n  case \"$a\" in\n    --user-data-dir=*) d=\"${a#--user-data-dir=}\"; mkdir -p \"$d\"; printf '{\"os_crypt\":{\"encrypted_key\":\"mock\"}}\\n' > \"$d/Local State.tmp\"; mv \"$d/Local State.tmp\" \"$d/Local State\" ;;\n  esac\ndone\nexit 0\n",
         )
         .unwrap();
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
@@ -9948,11 +9957,16 @@ export default {{ chromium }};
 
         let cft_bin = create_fake_cft_revision(&browser_root.join("browsers"), "1259");
         let vendor_bin = tmp.path().join("mock-google-chrome");
+        let vendor_args_tmp = tmp.path().join("vendor-args.tmp");
+        let vendor_done = tmp.path().join("vendor-manual.done");
         std::fs::write(
             &vendor_bin,
             format!(
-                "#!/bin/sh\nprintf '%s\\n' \"$@\" > '{}'\nfor a in \"$@\"; do\n  case \"$a\" in\n    --user-data-dir=*) d=\"${{a#--user-data-dir=}}\"; mkdir -p \"$d\"; printf '{{\"os_crypt\":{{\"encrypted_key\":\"mock\"}}}}\\n' > \"$d/Local State\" ;;\n  esac\ndone\nexit 0\n",
-                vendor_args_log.display()
+                "#!/bin/sh\ntrap 'exit 0' TERM\nprintf '%s\\n' \"$@\" > '{}'\nmv '{}' '{}'\nfor a in \"$@\"; do\n  case \"$a\" in\n    --user-data-dir=*) d=\"${{a#--user-data-dir=}}\"; mkdir -p \"$d\"; printf '{{\"os_crypt\":{{\"encrypted_key\":\"mock\"}}}}\\n' > \"$d/Local State.tmp\"; mv \"$d/Local State.tmp\" \"$d/Local State\" ;;\n  esac\ndone\n: > '{}'\nexit 0\n",
+                vendor_args_tmp.display(),
+                vendor_args_tmp.display(),
+                vendor_args_log.display(),
+                vendor_done.display()
             ),
         )
         .unwrap();
@@ -10014,6 +10028,11 @@ export default {{ chromium }};
             matches!(opened, HostResponse::BrowserAuth { ref session } if session.state == BrowserAuthState::AwaitingLogin),
             "{opened:?}"
         );
+        let vendor_deadline = Instant::now() + Duration::from_secs(5);
+        while !vendor_done.exists() && Instant::now() < vendor_deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(vendor_done.exists(), "mock vendor browser must finish initializing profile");
         let resumed = svc.handle_host_request(HostRequest::BrowserAuthResume, &identity, &env, None);
         assert!(
             matches!(resumed, HostResponse::BrowserAuth { ref session } if session.state == BrowserAuthState::Authenticated),
@@ -10167,6 +10186,12 @@ export default {{ chromium }};
             &env,
             None,
         );
+        let cft_state = browser_root.join("host-profile").join("Local State");
+        let cft_deadline = Instant::now() + Duration::from_secs(5);
+        while !cft_state.exists() && Instant::now() < cft_deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(cft_state.exists(), "fake CfT manual browser must finish initializing Local State");
         let resumed = svc.handle_host_request(HostRequest::BrowserAuthResume, &identity, &env, None);
         assert!(
             matches!(resumed, HostResponse::BrowserAuth { ref session }
@@ -10266,10 +10291,14 @@ export default {{ chromium }};
 
         // Also prove unwritable persistent profile directory fails Resume with `browser-storage-unavailable`!
         let browser_root_ro = tmp.path().join("browser-ro");
+        let clean_ro_done = tmp.path().join("manual-clean.done");
         let clean_manual = tmp.path().join("manual-clean.sh");
         std::fs::write(
             &clean_manual,
-            "#!/bin/sh\nfor a in \"$@\"; do\n  case \"$a\" in\n    --user-data-dir=*) d=\"${a#--user-data-dir=}\"; mkdir -p \"$d\"; printf '{\"os_crypt\":{\"encrypted_key\":\"mock\"}}\\n' > \"$d/Local State\" ;;\n  esac\ndone\nexit 0\n",
+            format!(
+                "#!/bin/sh\ntrap 'exit 0' TERM\nfor a in \"$@\"; do\n  case \"$a\" in\n    --user-data-dir=*) d=\"${{a#--user-data-dir=}}\"; mkdir -p \"$d\"; printf '{{\"os_crypt\":{{\"encrypted_key\":\"mock\"}}}}\\n' > \"$d/Local State.tmp\"; mv \"$d/Local State.tmp\" \"$d/Local State\" ;;\n  esac\ndone\n: > '{}'\nexit 0\n",
+                clean_ro_done.display()
+            ),
         )
         .unwrap();
         std::fs::set_permissions(&clean_manual, std::fs::Permissions::from_mode(0o755)).unwrap();
@@ -10291,8 +10320,12 @@ export default {{ chromium }};
             &env,
             None,
         );
-        // Wait for clean_manual to exit, then make host-profile read-only (`0500`) to simulate storage failure.
-        std::thread::sleep(Duration::from_millis(60));
+        // Wait for clean_manual to initialize Local State, then make host-profile read-only (`0500`) to simulate storage failure.
+        let ro_deadline = Instant::now() + Duration::from_secs(5);
+        while !clean_ro_done.exists() && Instant::now() < ro_deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(clean_ro_done.exists(), "clean_manual must finish initializing profile");
         let profile_ro = browser_root_ro.join("host-profile");
         std::fs::set_permissions(&profile_ro, std::fs::Permissions::from_mode(0o500)).unwrap();
         let ro_resume = svc_ro.handle_host_request(HostRequest::BrowserAuthResume, &identity, &env, None);
