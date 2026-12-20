@@ -50,11 +50,51 @@ pub fn inspect_readonly(path: &Path) -> Result<LedgerHealth, LedgerError> {
     })
 }
 
+/// The one layout an older store is still brought up from: 47, the last before the Lead role
+/// was removed. Older alpha layouts are refused as before.
+const UPGRADABLE_FROM: i64 = 47;
+/// Layout 47 -> 48: deletes every Lead with its messages and drops the feature-check columns.
+const UPGRADE_TO_48: &str = include_str!("../upgrades/48.sql");
+
+/// Whether a store that says layout 47 is one: its tasks still have the feature-check columns.
+fn is_layout_47(conn: &Connection) -> Result<bool, LedgerError> {
+    let mut statement = conn.prepare("SELECT name FROM pragma_table_info('tasks')")?;
+    let columns = statement.query_map([], |row| row.get::<_, String>(0))?.collect::<Result<Vec<_>, _>>()?;
+    let has_members =
+        conn.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'members'")?.exists([])?;
+    Ok(has_members && ["checked", "checked_by", "parent_feature_id"].iter().all(|c| columns.iter().any(|x| x == c)))
+}
+
+/// Brings a layout-47 store up to [`SCHEMA_VERSION`] in one transaction, after copying it whole
+/// beside itself (`<file>.pre-48-<ms>`) when it lives in a file.
+fn upgrade_from_47(conn: &mut Connection, backup_of: Option<&Path>) -> Result<(), LedgerError> {
+    if let Some(path) = backup_of {
+        // SQLite's own clock names the copy: the host's time of day is not handed to the store.
+        let stamp: i64 = conn.query_row("SELECT CAST(unixepoch('subsec') * 1000 AS INTEGER)", [], |row| row.get(0))?;
+        let mut backup = path.as_os_str().to_owned();
+        backup.push(format!(".pre-48-{stamp}"));
+        conn.execute("VACUUM INTO ?1", [backup.to_string_lossy().as_ref()])?;
+    }
+    conn.pragma_update(None, "foreign_keys", "ON")?;
+    let tx = conn.transaction()?;
+    tx.execute_batch(UPGRADE_TO_48)?;
+    if tx.prepare("PRAGMA foreign_key_check")?.exists([])? {
+        return Err(LedgerError::Unknown("foreign key violation after upgrading the board to layout 48".into()));
+    }
+    tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
+    tx.commit()?;
+    Ok(())
+}
+
 /// Check compatibility before changing the journal mode. Even closing a rejected
 /// database can otherwise checkpoint an outstanding WAL into the database file.
-fn prepare_connection(conn: &mut Connection, allow_create: bool) -> Result<(), LedgerError> {
+fn prepare_connection(conn: &mut Connection, allow_create: bool, backup_of: Option<&Path>) -> Result<(), LedgerError> {
     conn.pragma_update(None, "busy_timeout", 5000)?;
-    let found: i64 = conn.query_row("PRAGMA user_version", [], |row| row.get(0))?;
+    let mut found: i64 = conn.query_row("PRAGMA user_version", [], |row| row.get(0))?;
+    if found == UPGRADABLE_FROM && allow_create && is_layout_47(conn)? {
+        upgrade_from_47(conn, backup_of)?;
+        found = SCHEMA_VERSION;
+    }
     let empty_schema = found == 0
         && !conn
             .prepare(
@@ -94,7 +134,7 @@ impl Ledger {
             // A folder that cannot be made shows as the open's own error just below.
             let _ = std::fs::create_dir_all(parent);
         }
-        Self::prepared(Connection::open(path)?)
+        Self::prepared(Connection::open(path)?, Some(path))
     }
 
     /// Opens the store at `path` beside the host that holds it open, as a test looks at a live
@@ -110,7 +150,7 @@ impl Ledger {
         let mut flags = rusqlite::OpenFlags::default();
         flags.remove(rusqlite::OpenFlags::SQLITE_OPEN_CREATE);
         let mut conn = Connection::open_with_flags(path, flags)?;
-        prepare_connection(&mut conn, false)?;
+        prepare_connection(&mut conn, false, None)?;
         let host_open =
             conn.query_row("SELECT host_open FROM host_generation WHERE singleton = 1", [], |row| row.get(0))?;
         Ok(Self { host_open, held: ReentrantMutex::new(Held { conn, tx_depth: Cell::new(0) }) })
@@ -118,11 +158,11 @@ impl Ledger {
 
     /// A store that lives in memory, for tests.
     pub fn in_memory() -> Result<Self, LedgerError> {
-        Self::prepared(Connection::open_in_memory()?)
+        Self::prepared(Connection::open_in_memory()?, None)
     }
 
-    fn prepared(mut conn: Connection) -> Result<Self, LedgerError> {
-        prepare_connection(&mut conn, true)?;
+    fn prepared(mut conn: Connection, backup_of: Option<&Path>) -> Result<Self, LedgerError> {
+        prepare_connection(&mut conn, true, backup_of)?;
         // A new host cannot resume the previous host's waits. Keep protected stages
         // for explicit recovery and consume their reservations in the same transaction.
         let tx = conn.transaction()?;

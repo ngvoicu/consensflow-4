@@ -445,6 +445,79 @@ fn incompatible_database_versions_are_rejected_without_changing_the_file_or_its_
     }
 }
 
+#[test]
+fn a_layout_47_board_is_upgraded_with_its_leads_and_their_messages_deleted() {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("board.sqlite3");
+    {
+        let conn = Connection::open(&path).unwrap();
+        conn.pragma_update(None, "journal_mode", "WAL").unwrap();
+        conn.execute_batch(include_str!("../tests/fixtures/layout-47.sql")).unwrap();
+        conn.execute_batch(
+            "INSERT INTO projects (id, slug, name, dir, created_at_ms) VALUES (1, 'one', 'One', '/one', 1);
+             INSERT INTO members (id, project_id, name, role, harness, args, pass, created_at_ms, tier, roles) VALUES
+                (1, 1, 'chief', 'chief', 'pi', '[]', 'p-1', 1, NULL, '[\"chief\"]'),
+                (2, 1, 'lead', 'lead', 'pi', '[]', 'p-2', 1, NULL, '[\"lead\"]'),
+                (3, 1, 'w1', 'worker', 'pi', '[]', 'p-3', 1, 'standard', '[\"worker\"]'),
+                (4, 1, 'img', 'designer', 'pi', '[]', 'p-4', 1, NULL, '[\"designer\"]');
+             INSERT INTO tasks (id, project_id, title, brief, state, assignee, created_at_ms, updated_at_ms,
+                                given_by, first_given_to, checked, checked_by, parent_feature_id) VALUES
+                (1, 1, 'Feature', '', 'checked', 2, 1, 1, 1, 2, 'verified', 1, NULL),
+                (2, 1, 'Subtask', '', 'finished', 3, 1, 1, 2, 3, NULL, 0, 1),
+                (3, 1, 'Held by lead', '', 'working', 2, 1, 1, 0, 2, NULL, 0, NULL);
+             INSERT INTO messages (id, project_id, to_member, from_member, task_id, kind, body, created_at_ms) VALUES
+                (1, 1, 2, 1, 1, 'task', 'to the lead', 1),
+                (2, 1, 1, 2, 1, 'result', 'from the lead', 2),
+                (3, 1, 3, 1, 2, 'task', 'to the worker', 3);
+             UPDATE messages SET reply_to = 2 WHERE id = 3;
+             INSERT INTO conversations (member_id, task_id, harness, name) VALUES (2, 0, 'pi', 'lead-chat');
+             INSERT INTO said (member_id, harness, conversation, who, text, copied_at_ms) VALUES (2, 'pi', 'lead-chat', 'agent', 'hi', 1);
+             INSERT INTO project_memory (project_id, seq, author_id, author_name, author_role, created_at_ms, origin, scope, kind, topic)
+                VALUES (1, 1, 2, 'lead', 'lead', 1, 'save', 'project', 'decision', 'choice');",
+        )
+        .unwrap();
+        conn.pragma_update(None, "user_version", 47).unwrap();
+    }
+
+    let store = Ledger::open(&path).unwrap();
+    let conn = store.conn();
+    assert_eq!(conn.query_row("PRAGMA user_version", [], |row| row.get::<_, i64>(0)).unwrap(), 48);
+    assert!(!conn.prepare("PRAGMA foreign_key_check").unwrap().exists([]).unwrap());
+    let count = |sql: &str| conn.query_row(sql, [], |row| row.get::<_, i64>(0)).unwrap();
+    assert_eq!(count("SELECT COUNT(*) FROM members WHERE role = 'lead'"), 0);
+    assert_eq!(count("SELECT COUNT(*) FROM messages"), 1);
+    assert_eq!(count("SELECT COUNT(*) FROM messages WHERE reply_to IS NOT NULL"), 0);
+    assert_eq!(count("SELECT COUNT(*) FROM conversations"), 0);
+    assert_eq!(count("SELECT COUNT(*) FROM said"), 0);
+    assert_eq!(count("SELECT COUNT(*) FROM project_memory WHERE author_id IS NULL AND author_name = 'lead'"), 1);
+    assert_eq!(count("SELECT COUNT(*) FROM pragma_table_info('tasks') WHERE name IN ('checked', 'checked_by', 'parent_feature_id')"), 0);
+    drop(conn);
+
+    let members = store.members(1).unwrap();
+    assert_eq!(members.iter().map(|m| m.name.as_str()).collect::<Vec<_>>(), ["chief", "w1", "img"]);
+    let tasks = store.tasks(1).unwrap();
+    assert_eq!(tasks.len(), 3);
+    let feature = store.task(1).unwrap().unwrap();
+    assert_eq!((feature.state, feature.assignee, feature.first_given_to), (TaskState::Finished, None, None));
+    let subtask = store.task(2).unwrap().unwrap();
+    assert_eq!((subtask.state, subtask.assignee, subtask.given_by), (TaskState::Finished, Some(3), None));
+    let held = store.task(3).unwrap().unwrap();
+    assert_eq!((held.state, held.assignee), (TaskState::Backlog, None));
+    assert_eq!(store.messages_of(1).unwrap().len(), 1);
+
+    let backups: Vec<_> = std::fs::read_dir(tmp.path())
+        .unwrap()
+        .filter_map(|entry| entry.ok().map(|e| e.file_name().to_string_lossy().into_owned()))
+        .filter(|name| name.starts_with("board.sqlite3.pre-48-"))
+        .collect();
+    assert_eq!(backups.len(), 1, "{backups:?}");
+    let backup = Connection::open(tmp.path().join(&backups[0])).unwrap();
+    assert_eq!(backup.query_row("PRAGMA user_version", [], |row| row.get::<_, i64>(0)).unwrap(), 47);
+    assert_eq!(backup.query_row("SELECT COUNT(*) FROM members", [], |row| row.get::<_, i64>(0)).unwrap(), 4);
+    drop(store);
+    assert!(Ledger::open(&path).is_ok(), "a second open of the upgraded board");
+}
+
 fn seed_work(store: &Ledger) {
     store.project_add("one", "One", "/one", 1).unwrap();
     let worker = NewMember { tier: Some(Tier::Standard), ..member(1, "w1", MemberRole::Worker, "p-1") };
