@@ -2443,7 +2443,7 @@ pub fn parse(args: &[String], cwd: &Path) -> Result<Invocation, String> {
                     text_source = Some(TextSource::Stdin);
                     String::new()
                 } else {
-                    desktop_cmd::text_of(&val)?
+                    desktop_cmd::text_of(&val, mode)?
                 }
             } else {
                 no_more_of_a_spec(&all, 4, &written)?;
@@ -2451,7 +2451,7 @@ pub fn parse(args: &[String], cwd: &Path) -> Result<Invocation, String> {
                     text_source = Some(TextSource::Stdin);
                     String::new()
                 } else if let Some(val) = all.get(3) {
-                    desktop_cmd::text_of(val)?
+                    desktop_cmd::text_of(val, mode)?
                 } else {
                     return Err("the text to set is missing".to_owned());
                 }
@@ -4749,6 +4749,22 @@ mod tests {
                 run(DesktopOp::PressKey { window_handle: "win-1".to_owned(), key: DesktopKey::Escape }),
             ),
             (
+                &["desktop", "press-key", "win-1", "backspace"],
+                run(DesktopOp::PressKey { window_handle: "win-1".to_owned(), key: DesktopKey::Backspace }),
+            ),
+            (
+                &["desktop", "press-key", "win-1", "delete"],
+                run(DesktopOp::PressKey { window_handle: "win-1".to_owned(), key: DesktopKey::Delete }),
+            ),
+            (
+                &["desktop", "hotkey", "win-1", "shift+cmd+z"],
+                run(DesktopOp::Hotkey {
+                    window_handle: "win-1".to_owned(),
+                    modifiers: vec![DesktopModifier::Cmd, DesktopModifier::Shift],
+                    key: DesktopKey::Z,
+                }),
+            ),
+            (
                 &["desktop", "hotkey", "win-1", "cmd+comma"],
                 run(DesktopOp::Hotkey {
                     window_handle: "win-1".to_owned(),
@@ -4856,6 +4872,10 @@ mod tests {
             &["desktop", "focus-window", "bad SECRET_DESKTOP_CANARY"],
             &["desktop", "press-key", "win-1", CANARY],
             &["desktop", "press-key", "win-1", "comma"],
+            &["desktop", "press-key", "win-1", "a"],
+            &["desktop", "press-key", "win-1", "f"],
+            &["desktop", "press-key", "win-1", "s"],
+            &["desktop", "press-key", "win-1", "z"],
             &["desktop", "press-key", "win-1"],
             &["desktop", "hotkey", "win-1", "cmd"],
             &["desktop", "hotkey", "win-1", "tab"],

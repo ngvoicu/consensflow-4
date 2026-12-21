@@ -12,6 +12,7 @@ import type { DesktopLeaseSnapshot } from "../bindings/DesktopLeaseSnapshot";
 import type { DesktopReadinessView } from "../bindings/DesktopReadinessView";
 import type { GlobalRulesView } from "../bindings/GlobalRulesView";
 import type { HarnessCapabilityRow } from "../bindings/HarnessCapabilityRow";
+import type { HarnessNativeSource } from "../bindings/HarnessNativeSource";
 import type { HostCapabilitiesView } from "../bindings/HostCapabilitiesView";
 import type { HostEvent } from "../bindings/HostEvent";
 import type { HostRequest } from "../bindings/HostRequest";
@@ -242,11 +243,48 @@ const NO_DESKTOP_ENGINE: DesktopReadinessView = {
  * The six harnesses as the made-up host finds them: four installed, and which of the two
  * capabilities each has an integration of its own for. Codex's own two come as one plugin.
  */
-const HARNESSES: ReadonlyArray<{ id: string; name: string; installed: boolean; native: readonly CapabilityKind[]; coupled?: true }> = [
-  { id: "claude", name: "Claude Code", installed: true, native: ["browserUse", "computerUse"] },
-  { id: "codex", name: "Codex", installed: true, native: ["browserUse", "computerUse"], coupled: true },
+const HARNESSES: ReadonlyArray<{
+  id: string;
+  name: string;
+  installed: boolean;
+  native: readonly CapabilityKind[];
+  nativeSources?: Partial<Record<CapabilityKind, readonly HarnessNativeSource[]>>;
+  coupled?: true;
+}> = [
+  {
+    id: "claude",
+    name: "Claude Code",
+    installed: true,
+    native: ["browserUse", "computerUse"],
+    nativeSources: {
+      browserUse: [{ name: "claude-in-chrome", kind: "builtInEnabledProject", configSource: "claudeProjectConfig", onSwitchToConsensflow: "autoDisabled" }],
+      computerUse: [{ name: "computer-use", kind: "builtInAvailable", configSource: "builtIn", onSwitchToConsensflow: "autoDisabled" }],
+    },
+  },
+  {
+    id: "codex",
+    name: "Codex",
+    installed: true,
+    native: ["browserUse", "computerUse"],
+    nativeSources: {
+      browserUse: [
+        { name: "chrome", kind: "plugin", configSource: "codexConfigToml", onSwitchToConsensflow: "autoDisabledWhenBothConsensFlow" },
+        { name: "cua_repl", kind: "builtInEnabledGlobal", configSource: "codexConfigToml", onSwitchToConsensflow: "autoDisabledWhenBothConsensFlow" },
+      ],
+      computerUse: [{ name: "cua_repl", kind: "builtInEnabledGlobal", configSource: "codexConfigToml", onSwitchToConsensflow: "autoDisabledWhenBothConsensFlow" }],
+    },
+    coupled: true,
+  },
   { id: "pi", name: "Pi", installed: true, native: [] },
-  { id: "devin", name: "Devin", installed: true, native: ["browserUse"] },
+  {
+    id: "devin",
+    name: "Devin",
+    installed: true,
+    native: ["browserUse"],
+    nativeSources: {
+      browserUse: [{ name: "playwright", classifier: "@playwright/mcp", kind: "personalMcp", configSource: "devinConfigJson", onSwitchToConsensflow: "manualDisableRequired" }],
+    },
+  },
   { id: "muse", name: "Muse Code", installed: false, native: [] },
   { id: "agy", name: "Antigravity", installed: false, native: [] },
 ];
@@ -474,6 +512,7 @@ class FixtureLink implements Link {
       const rows = CAPABILITY_KINDS.map((capability): HarnessCapabilityRow => {
         const chosen = this.capabilities[capability];
         const fallback = harness.native.includes(capability) ? "native" : "none";
+        const sources = harness.installed ? harness.nativeSources?.[capability] : undefined;
         const row = (over: Pick<HarnessCapabilityRow, "effectiveIntegration" | "state" | "reason"> & { remediation?: string }): HarnessCapabilityRow => ({
           harness: harness.id,
           capability,
@@ -481,6 +520,7 @@ class FixtureLink implements Link {
           machineLabel: MACHINE_LABEL,
           needsRelaunch: false,
           detectedConflicts: [],
+          ...(sources?.length ? { nativeSources: sources.map((one) => ({ ...one })) } : {}),
           ...over,
         });
         if (!harness.installed) {

@@ -23,7 +23,9 @@ use crate::catalog::CatalogError;
 
 const MAX_APP_NAME_BYTES: usize = 256;
 const MAX_HANDLE_BYTES: usize = 256;
-const MAX_TEXT_BYTES: usize = 64 * 1024;
+const MAX_REPLACE_BYTES: usize = 64 * 1024;
+// Match the guarded helper's `type` input limit.
+const MAX_INSERT_BYTES: usize = 10_000;
 /// The most `status` says, its lease and this host's actions together (`T-1929` §4.2).
 const MAX_STATUS_BYTES: usize = 2048;
 /// The most one line of the host's words takes (of a lease, or why a reply is incomplete), before
@@ -246,9 +248,13 @@ pub(crate) fn direction_of(raw: &str) -> Result<DesktopScrollDirection, String> 
         .ok_or_else(|| "a scroll direction must be up, down, left, or right".to_owned())
 }
 
-pub(crate) fn text_of(raw: &str) -> Result<String, String> {
-    if raw.len() > MAX_TEXT_BYTES {
-        return Err(format!("text exceeds maximum length of {MAX_TEXT_BYTES} bytes"));
+pub(crate) fn text_of(raw: &str, mode: DesktopTextMode) -> Result<String, String> {
+    let max = match mode {
+        DesktopTextMode::Replace => MAX_REPLACE_BYTES,
+        DesktopTextMode::Insert => MAX_INSERT_BYTES,
+    };
+    if raw.len() > max {
+        return Err(format!("{} mode accepts at most {max} bytes of text", mode.word()));
     }
     Ok(raw.to_owned())
 }
@@ -501,11 +507,14 @@ pub(crate) fn call_for(given: &Value) -> Result<BoardCall, CatalogError> {
         },
         DesktopOpKind::InvokeControl => DesktopOp::InvokeControl { element_handle: args.element()? },
         DesktopOpKind::FocusControl => DesktopOp::FocusControl { element_handle: args.element()? },
-        DesktopOpKind::SetText => DesktopOp::SetText {
-            element_handle: args.element()?,
-            text: args.req_parsed("text", text_of)?,
-            mode: args.opt_parsed("mode", text_mode_of)?.unwrap_or_default(),
-        },
+        DesktopOpKind::SetText => {
+            let mode = args.opt_parsed("mode", text_mode_of)?.unwrap_or_default();
+            DesktopOp::SetText {
+                element_handle: args.element()?,
+                text: args.req_parsed("text", |text| text_of(text, mode))?,
+                mode,
+            }
+        }
         DesktopOpKind::Scroll => DesktopOp::Scroll {
             element_handle: args.element()?,
             direction: args.req_parsed("direction", direction_of)?,
@@ -1267,6 +1276,30 @@ mod tests {
         }
     }
 
+    #[test]
+    fn set_text_limits_utf8_bytes_by_mode_on_all_inputs() {
+        let cwd = std::path::Path::new(".");
+        for (mode, limit) in [("insert", 10_000), ("replace", 65_536)] {
+            let exact = "é".repeat(limit / 2);
+            let over = format!("{exact}x");
+            let refusal = format!("{mode} mode accepts at most {limit} bytes of text");
+            for (text, valid) in [(&exact, true), (&over, false)] {
+                let mcp = call_for(&json!({"op":"setText","elementHandle":"el","text":text,"mode":mode}));
+                assert_eq!(mcp.is_ok(), valid);
+                if let Err(err) = mcp {
+                    assert!(err.message.contains(&refusal) && !err.message.contains('é'));
+                }
+                for value in [text.as_str(), "-"] {
+                    let args = ["desktop", "set-text", "el", "--mode", mode, "--text", value].map(str::to_owned);
+                    let result = crate::args::parse(&args, cwd).and_then(|mut invocation| {
+                        crate::apply_text_source(&mut invocation, cwd, &mut text.as_bytes())
+                    });
+                    assert_eq!(result, if valid { Ok(()) } else { Err(refusal.clone()) });
+                }
+            }
+        }
+    }
+
     /// The command line's `MOD+KEY`, and the rules a hotkey and a pointer keep, alike on both
     /// surfaces.
     #[test]
@@ -1533,6 +1566,27 @@ mod tests {
         }
     }
 
+    #[test]
+    fn macos_aqua_editing_choices_fit_in_status_without_truncation() {
+        let available = DesktopAvailability {
+            keys: cf_host::desktop::allowed_standalone_keys("macos-aqua"),
+            hotkeys: cf_host::desktop::allowed_hotkeys("macos-aqua"),
+            ..everything()
+        };
+        let keys = available.keys.iter().map(|key| key.word()).collect::<Vec<_>>().join(", ");
+        let chords = available.hotkeys.iter().map(DesktopChord::display_chord).collect::<Vec<_>>().join(", ");
+        for channel in [Channel::Cli, Channel::Mcp] {
+            let said = render_availability(channel, &available, MAX_STATUS_BYTES);
+            let status = render_desktop_status(channel, &snapshot(None, Some("Aqua")), Some(&available));
+            assert!(status.ends_with(&said) && status.len() <= MAX_STATUS_BYTES, "{status}");
+            assert!(!status.contains('…') && !status.contains("(more left out)"), "{status}");
+            for expected in [format!("Keys: {keys}"), format!("Hotkeys: {chords}")] {
+                assert!(expected.len() <= MAX_CHOICES_LINE_BYTES);
+                assert!(said.lines().any(|line| line == expected), "{said}");
+            }
+        }
+    }
+
     /// `T-1929` §4.2: `status` says the lease, then each action this host runs now with the
     /// choices it offers, in the caller's words, within 2 KiB however much the host offers; an
     /// older host's status claims nothing beyond its lease.
@@ -1554,7 +1608,7 @@ mod tests {
             assert!(said.contains("Gestures: click, rightClick, doubleClick, hover, move, drag\n"), "{said}");
             // Keys that are pressed alone, none that is only a hotkey's.
             assert!(
-                said.contains("Keys: tab, return, escape, space, up, down, left, right, home, end, pageUp, pageDown\n")
+                said.contains("Keys: tab, return, escape, space, up, down, left, right, home, end, pageUp, pageDown, backspace, delete\n")
             );
             let status = render_desktop_status(channel, &lease, Some(&everything()));
             assert_eq!(status, render_desktop_lease("Desktop", &lease) + &said);

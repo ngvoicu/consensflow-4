@@ -24,6 +24,7 @@ import type { BrowserRuntimeStatusView } from "../bindings/BrowserRuntimeStatusV
 import type { CapabilityKind } from "../bindings/CapabilityKind";
 import type { DesktopReadinessView } from "../bindings/DesktopReadinessView";
 import type { HarnessCapabilityRow } from "../bindings/HarnessCapabilityRow";
+import type { HarnessNativeSource } from "../bindings/HarnessNativeSource";
 import type { HostCapabilitiesView } from "../bindings/HostCapabilitiesView";
 import type { HostRequest } from "../bindings/HostRequest";
 import type { HostResponse } from "../bindings/HostResponse";
@@ -1993,5 +1994,415 @@ describe("CapabilitiesSection, by itself", () => {
     await press(option(page, "computerUse", "consensflow"));
     await press(button(page, "Repair runtime"));
     expect(states).toEqual(["saving", "idle", "saving", "idle"]);
+  });
+});
+
+describe("Settings → Capabilities: Native source tooltips", () => {
+  const triggerOf = (page: ParentNode, harness: string, kind: CapabilityKind) =>
+    cellOf(page, harness, kind)?.querySelector<HTMLSpanElement>(".capability-integration") ?? null;
+  const tipOf = (trigger: HTMLElement | null) => {
+    const id = trigger?.getAttribute("aria-describedby");
+    return id ? (document.getElementById(id) as HTMLElement | null) : null;
+  };
+  const rect = (left: number, top: number, width: number, height: number): DOMRect =>
+    ({ left, top, width, height, right: left + width, bottom: top + height, x: left, y: top, toJSON: () => ({}) }) as DOMRect;
+
+  it("renders a plain <span> untouched when nativeSources is absent, empty, or integration is not Native", async () => {
+    const host = capabilitiesHost({
+      rows: () => [
+        row("claude", "browserUse"),
+        row("claude", "computerUse", { nativeSources: [] }),
+        row("codex", "browserUse", {
+          chosen: "consensflow",
+          effectiveIntegration: "consensflow",
+          reason: "launchConfigured",
+          nativeSources: [{ name: "chrome", kind: "plugin", configSource: "codexConfigToml", onSwitchToConsensflow: "autoDisabled" }],
+        }),
+        row("codex", "computerUse", { chosen: "consensflow", effectiveIntegration: "consensflow", reason: "launchConfigured" }),
+      ],
+    });
+    const page = await openCapabilities(host);
+    for (const [harness, kind] of [
+      ["claude", "browserUse"],
+      ["claude", "computerUse"],
+      ["codex", "browserUse"],
+    ] as const) {
+      const trigger = triggerOf(page, harness, kind);
+      expect(trigger?.tagName).toBe("SPAN");
+      expect(trigger?.dataset.hasTip).toBeUndefined();
+      expect(trigger?.getAttribute("tabindex")).toBeNull();
+      expect(trigger?.getAttribute("aria-describedby")).toBeNull();
+    }
+    expect(page.querySelector(".capability-native-tips")).toBeNull();
+    expect(buttonsOf(page)).toEqual(["Run checks"]);
+  });
+
+  it("renders tooltips outside .capability-table and .capabilities as a direct .settings-panel child with upfront ARIA wiring and no extra buttons", async () => {
+    const source: HarnessNativeSource = {
+      name: "claude-in-chrome",
+      kind: "builtInEnabledProject",
+      configSource: "claudeProjectConfig",
+      onSwitchToConsensflow: "autoDisabled",
+    };
+    const host = capabilitiesHost({
+      rows: () => [row("claude", "browserUse", { nativeSources: [source] }), row("claude", "computerUse")],
+    });
+    const page = await openCapabilities(host);
+
+    const trigger = triggerOf(page, "claude", "browserUse");
+    expect(trigger?.tagName).toBe("SPAN");
+    expect(trigger?.textContent).toBe("Native");
+    expect(trigger?.dataset.integration).toBe("native");
+    expect(trigger?.dataset.hasTip).toBe("true");
+    expect(trigger?.tabIndex).toBe(0);
+    expect(buttonsOf(page)).toEqual(["Run checks"]);
+
+    const tip = tipOf(trigger);
+    expect(tip).not.toBeNull();
+    expect(tip?.getAttribute("role")).toBe("tooltip");
+    expect(tip?.className).toBe("capability-native-tip");
+    expect(tip?.dataset.open).toBeUndefined();
+
+    // Outside .capability-table and .capabilities, directly inside .settings-panel after footer, still in dialog.app-settings.
+    const tipsLayer = tip?.parentElement;
+    expect(tipsLayer?.className).toBe("capability-native-tips");
+    expect(tipsLayer?.parentElement?.className).toBe("settings-panel");
+    expect(tipsLayer?.previousElementSibling?.className).toBe("settings-foot");
+    expect(tipsLayer?.closest(".capabilities")).toBeNull();
+    expect(tipsLayer?.closest(".capability-table")).toBeNull();
+    expect(tipsLayer?.closest("dialog.app-settings")).not.toBeNull();
+
+    // Preserves existing table/panel copy invariants.
+    expect(panel(page)?.textContent).not.toContain(MACHINE);
+    expect(panel(page)?.textContent).not.toMatch(/verif/i);
+    expect(panel(page)?.textContent).not.toContain("What to do");
+    expect(panel(page)?.textContent).not.toMatch(/\bEnabled\b/);
+    expect(panel(page)?.textContent).not.toContain("bundles Browser Use and Computer Use together");
+
+    const sheet = readFileSync(resolve(dirname(fileURLToPath(import.meta.url)), "../styles/capabilities.css"), "utf8");
+    expect(sheet).toContain('.capability-integration[data-has-tip="true"]');
+    expect(sheet).toContain("text-decoration: underline dotted var(--line);");
+    expect(sheet).toContain("cursor: help;");
+    expect(sheet).toContain(".capability-native-tip");
+    expect(sheet).toContain("position: fixed;");
+  });
+
+  it("opens on hover, stays open across the 150 ms pointer-leave bridge into the tooltip, and closes after leaving the tooltip", async () => {
+    const host = capabilitiesHost({
+      rows: () => [
+        row("claude", "browserUse", {
+          nativeSources: [{ name: "claude-in-chrome", kind: "builtInEnabledGlobal", configSource: "claudeJson", onSwitchToConsensflow: "autoDisabled" }],
+        }),
+        row("claude", "computerUse"),
+      ],
+    });
+    const page = await openCapabilities(host);
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    const trigger = triggerOf(page, "claude", "browserUse")!;
+    const tip = tipOf(trigger)!;
+    expect(tip.dataset.open).toBeUndefined();
+
+    await act(async () => {
+      trigger.dispatchEvent(new MouseEvent("mouseover", { bubbles: true }));
+    });
+    expect(tip.dataset.open).toBe("true");
+
+    // Leave trigger toward the tooltip: stays open for the 150 ms bridge.
+    await act(async () => {
+      trigger.dispatchEvent(new MouseEvent("mouseout", { bubbles: true, relatedTarget: document.body }));
+    });
+    await act(async () => {
+      vi.advanceTimersByTime(100);
+    });
+    expect(tip.dataset.open).toBe("true");
+
+    // Enter tooltip before 150 ms expires: cancels timer and stays open indefinitely while hovered.
+    await act(async () => {
+      tip.dispatchEvent(new MouseEvent("mouseover", { bubbles: true }));
+    });
+    await act(async () => {
+      vi.advanceTimersByTime(500);
+    });
+    expect(tip.dataset.open).toBe("true");
+
+    // Leave tooltip: closes after 150 ms.
+    await act(async () => {
+      tip.dispatchEvent(new MouseEvent("mouseout", { bubbles: true, relatedTarget: document.body }));
+    });
+    await act(async () => {
+      vi.advanceTimersByTime(149);
+    });
+    expect(tip.dataset.open).toBe("true");
+    await act(async () => {
+      vi.advanceTimersByTime(1);
+    });
+    expect(tip.dataset.open).toBeUndefined();
+  });
+
+  it("opens on keyboard focus and click, and closes on blur", async () => {
+    const host = capabilitiesHost({
+      rows: () => [
+        row("claude", "browserUse", {
+          nativeSources: [{ name: "claude-in-chrome", kind: "builtInAvailable", configSource: "builtIn", onSwitchToConsensflow: "autoDisabled" }],
+        }),
+        row("claude", "computerUse"),
+      ],
+    });
+    const page = await openCapabilities(host);
+    const trigger = triggerOf(page, "claude", "browserUse")!;
+    const tip = tipOf(trigger)!;
+
+    await act(async () => {
+      trigger.focus();
+    });
+    expect(tip.dataset.open).toBe("true");
+
+    await act(async () => {
+      trigger.blur();
+    });
+    expect(tip.dataset.open).toBeUndefined();
+
+    // Tap/click focuses the trigger and opens the tooltip.
+    await act(async () => {
+      trigger.click();
+    });
+    expect(document.activeElement).toBe(trigger);
+    expect(tip.dataset.open).toBe("true");
+  });
+
+  it("dismisses only the open tooltip on first Escape without closing AppSettingsDialog, while keeping trigger focus", async () => {
+    let closed = 0;
+    const host = capabilitiesHost({
+      rows: () => [
+        row("claude", "browserUse", {
+          nativeSources: [{ name: "claude-in-chrome", kind: "builtInEnabledGlobal", configSource: "claudeJson", onSwitchToConsensflow: "autoDisabled" }],
+        }),
+        row("claude", "computerUse"),
+      ],
+    });
+    const page = await openCapabilities(host, { onClose: () => (closed += 1) });
+    const dialog = page.querySelector<HTMLDialogElement>("dialog.app-settings")!;
+    const trigger = triggerOf(page, "claude", "browserUse")!;
+    const tip = tipOf(trigger)!;
+
+    await act(async () => {
+      trigger.focus();
+    });
+    expect(tip.dataset.open).toBe("true");
+
+    let reachedDialog = 0;
+    const onDialogKey = () => {
+      reachedDialog += 1;
+    };
+    dialog.addEventListener("keydown", onDialogKey);
+
+    const firstEscape = new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true });
+    await act(async () => {
+      trigger.dispatchEvent(firstEscape);
+    });
+    expect(firstEscape.defaultPrevented).toBe(true);
+    expect(reachedDialog).toBe(0);
+    expect(tip.dataset.open).toBeUndefined();
+    expect(closed).toBe(0);
+    expect(dialog.open).toBe(true);
+    expect(document.activeElement).toBe(trigger);
+
+    // Once dismissed, a second Escape is not intercepted by the tooltip handler.
+    const secondEscape = new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true });
+    await act(async () => {
+      trigger.dispatchEvent(secondEscape);
+    });
+    expect(secondEscape.defaultPrevented).toBe(false);
+    expect(reachedDialog).toBe(1);
+    dialog.removeEventListener("keydown", onDialogKey);
+  });
+
+  it("positions the tooltip below by default, flips above near the bottom edge, clamps horizontally, and updates on scroll and resize", async () => {
+    const host = capabilitiesHost({
+      rows: () => [
+        row("claude", "browserUse", {
+          nativeSources: [{ name: "claude-in-chrome", kind: "builtInEnabledProject", configSource: "claudeProjectConfig", onSwitchToConsensflow: "autoDisabled" }],
+        }),
+        row("claude", "computerUse"),
+      ],
+    });
+    const page = await openCapabilities(host);
+    const dialog = page.querySelector<HTMLDialogElement>("dialog.app-settings")!;
+    const scrollBody = page.querySelector<HTMLElement>(".settings-panel-body")!;
+    const trigger = triggerOf(page, "claude", "browserUse")!;
+    const tip = tipOf(trigger)!;
+
+    let triggerRect = rect(400, 200, 48, 20);
+    vi.spyOn(dialog, "getBoundingClientRect").mockImplementation(() => rect(100, 50, 900, 700));
+    vi.spyOn(scrollBody, "getBoundingClientRect").mockImplementation(() => rect(100, 140, 900, 540));
+    vi.spyOn(trigger, "getBoundingClientRect").mockImplementation(() => triggerRect);
+    vi.spyOn(tip, "getBoundingClientRect").mockImplementation(() => rect(0, 0, 320, 90));
+
+    // Room below: opens below trigger at trigger.bottom + 8.
+    await act(async () => {
+      trigger.focus();
+    });
+    expect(tip.dataset.placement).toBe("below");
+    expect(tip.style.top).toBe("228px");
+    expect(tip.style.left).toBe("400px");
+
+    // Scroll near the bottom & right edge of dialog: flips above and clamps left inside dialog.
+    triggerRect = rect(820, 650, 48, 20);
+    await act(async () => {
+      scrollBody.dispatchEvent(new Event("scroll"));
+    });
+    expect(tip.dataset.placement).toBe("above");
+    expect(tip.style.top).toBe("552px");
+    // dialog.right (1000) - margin (12) - tipWidth (320) = 668
+    expect(tip.style.left).toBe("668px");
+
+    // Window resize re-clamps position.
+    triggerRect = rect(300, 300, 48, 20);
+    await act(async () => {
+      window.dispatchEvent(new Event("resize"));
+    });
+    expect(tip.dataset.placement).toBe("below");
+    expect(tip.style.top).toBe("328px");
+    expect(tip.style.left).toBe("300px");
+
+    // Scrolling the trigger out of the scroll viewport closes the tooltip.
+    triggerRect = rect(300, 90, 48, 20);
+    await act(async () => {
+      scrollBody.dispatchEvent(new Event("scroll"));
+    });
+    expect(tip.dataset.open).toBeUndefined();
+  });
+
+  it("renders accurate copy for all 6 NativeSourceKind values, config names, classifiers, and all 5 switch behaviors", async () => {
+    const host = capabilitiesHost({
+      rows: () => [
+        // builtInAvailable + autoDisabled
+        row("claude", "browserUse", {
+          nativeSources: [{ name: "claude-in-chrome", kind: "builtInAvailable", configSource: "builtIn", onSwitchToConsensflow: "autoDisabled" }],
+        }),
+        // builtInEnabledProject + builtInEnabledGlobal (claudeJson)
+        row("claude", "computerUse", {
+          nativeSources: [
+            { name: "computer-use", kind: "builtInEnabledProject", configSource: "claudeProjectConfig", onSwitchToConsensflow: "autoDisabled" },
+            { name: "plugin:playwright:playwright", classifier: "@playwright/mcp", kind: "plugin", configSource: "claudeSettingsJson", onSwitchToConsensflow: "autoDisabled" },
+          ],
+        }),
+        // Mixed switch behaviors on Codex: plugin (autoDisabled), node_repl (autoServiceStripped), personalMcp (manualDisableRequired)
+        row("codex", "browserUse", {
+          nativeSources: [
+            { name: "chrome", kind: "plugin", configSource: "codexConfigToml", onSwitchToConsensflow: "autoDisabled" },
+            { name: "node_repl", kind: "builtInEnabledGlobal", configSource: "codexConfigToml", onSwitchToConsensflow: "autoServiceStripped" },
+            { name: "my.pw", classifier: "@playwright/mcp", kind: "personalMcp", configSource: "codexConfigToml", onSwitchToConsensflow: "manualDisableRequired" },
+          ],
+        }),
+        row("codex", "computerUse", {
+          nativeSources: [{ name: "cua_repl", kind: "builtInEnabledGlobal", configSource: "codexConfigToml", onSwitchToConsensflow: "autoDisabledWhenBothConsensFlow" }],
+        }),
+        // Pi browser personalMcp with toolsExcludedServerStarts, Pi computer personalMcp with manualDisableRequired
+        row("pi", "browserUse", {
+          nativeSources: [{ name: "my-pw", classifier: "@playwright/mcp", kind: "personalMcp", configSource: "piMcpJson", onSwitchToConsensflow: "toolsExcludedServerStarts" }],
+        }),
+        row("pi", "computerUse", {
+          nativeSources: [{ name: "my-cua", classifier: "cua-driver", kind: "personalMcp", configSource: "piMcpJson", onSwitchToConsensflow: "manualDisableRequired" }],
+        }),
+        // Muse builtInEnabledEnv + builtInEnabledGlobal (settings.json) sharing autoDisabledWhenBothConsensFlow
+        row("muse", "browserUse", {
+          nativeSources: [
+            { name: "muse:browser", kind: "builtInEnabledEnv", configSource: "museEnv", onSwitchToConsensflow: "autoDisabledWhenBothConsensFlow" },
+            { name: "muse:browser", kind: "builtInEnabledGlobal", configSource: "museSettingsJson", onSwitchToConsensflow: "autoDisabledWhenBothConsensFlow" },
+          ],
+        }),
+        // Devin personalMcp in config.json
+        row("devin", "browserUse", {
+          nativeSources: [{ name: "devin-pw", kind: "personalMcp", configSource: "devinConfigJson", onSwitchToConsensflow: "manualDisableRequired" }],
+        }),
+        // Antigravity builtInEnabledGlobal (builtIn -> always included) + personalMcp in mcp_config.json
+        row("agy", "browserUse", {
+          nativeSources: [
+            { name: "subagent:browser", kind: "builtInEnabledGlobal", configSource: "builtIn", onSwitchToConsensflow: "autoDisabled" },
+            { name: "ext-pw", kind: "personalMcp", configSource: "agyMcpConfigJson", onSwitchToConsensflow: "manualDisableRequired" },
+          ],
+        }),
+        // Claude global in .claude.json via agy computer slot check
+        row("agy", "computerUse", {
+          nativeSources: [{ name: "claude-in-chrome", kind: "builtInEnabledGlobal", configSource: "claudeJson", onSwitchToConsensflow: "autoDisabled" }],
+        }),
+      ],
+    });
+    const page = await openCapabilities(host);
+
+    const tipText = (harness: string, kind: CapabilityKind) => tipOf(triggerOf(page, harness, kind))?.textContent ?? "";
+
+    // builtInAvailable + autoDisabled
+    const claudeBrowserTip = tipOf(triggerOf(page, "claude", "browserUse"))!;
+    expect(claudeBrowserTip.querySelector("code")?.textContent).toBe("claude-in-chrome");
+    expect(claudeBrowserTip.textContent).toContain("Built-in claude-in-chrome — available on demand, not enabled in config.");
+    expect(claudeBrowserTip.textContent).toContain("Switching to ConsensFlow turns it off automatically at launch.");
+
+    // builtInEnabledProject + plugin with classifier sharing one footer
+    const claudeComputerTip = tipOf(triggerOf(page, "claude", "computerUse"))!;
+    expect(claudeComputerTip.textContent).toContain("Built-in computer-use — enabled per-project in .claude.json.");
+    expect(claudeComputerTip.textContent).toContain("Plugin plugin:playwright:playwright (@playwright/mcp) — enabled in settings.json.");
+    expect(claudeComputerTip.querySelectorAll(".capability-native-tip-switch")).toHaveLength(1);
+    expect(claudeComputerTip.querySelector(".capability-native-tip-switch")?.textContent).toBe("Switching to ConsensFlow turns it off automatically at launch.");
+
+    // Mixed switch behaviors render concise per-source switch lines and no single shared footer
+    const codexBrowserTip = tipOf(triggerOf(page, "codex", "browserUse"))!;
+    expect(codexBrowserTip.querySelector(".capability-native-tip-switch")).toBeNull();
+    expect([...codexBrowserTip.querySelectorAll(".capability-native-tip-item-switch")].map((one) => one.textContent)).toEqual([
+      "Switching to ConsensFlow turns it off automatically at launch.",
+      "Switching to ConsensFlow strips its browser/desktop trusted services automatically at launch.",
+      "Switching to ConsensFlow cannot turn it off automatically — disable or remove it in config.toml first.",
+    ]);
+    expect(codexBrowserTip.textContent).toContain("Plugin chrome — enabled in config.toml.");
+    expect(codexBrowserTip.textContent).toContain("Built-in node_repl — enabled globally in config.toml.");
+    expect(codexBrowserTip.textContent).toContain("Personal MCP my.pw (@playwright/mcp) — enabled in config.toml.");
+
+    // Codex coupled switch behavior
+    expect(tipText("codex", "computerUse")).toContain("Built-in cua_repl — enabled globally in config.toml.");
+    expect(tipText("codex", "computerUse")).toContain("Switching both Browser Use and Computer Use to ConsensFlow turns it off automatically at launch.");
+
+    // Pi toolsExcludedServerStarts vs manualDisableRequired
+    expect(tipText("pi", "browserUse")).toContain("Personal MCP my-pw (@playwright/mcp) — enabled in mcp.json.");
+    expect(tipText("pi", "browserUse")).toContain("Switching to ConsensFlow excludes its tools automatically at launch (the server still starts passively, unused).");
+    expect(tipText("pi", "computerUse")).toContain("Personal MCP my-cua (cua-driver) — enabled in mcp.json.");
+    expect(tipText("pi", "computerUse")).toContain("Switching to ConsensFlow cannot turn it off automatically — disable or remove it in mcp.json first.");
+
+    // Muse builtInEnabledEnv + builtInEnabledGlobal (settings.json)
+    const museBrowserTip = tipOf(triggerOf(page, "muse", "browserUse"))!;
+    expect(museBrowserTip.textContent).toContain("Built-in muse:browser — enabled in environment (MUSE_EXPERIMENTAL_CUA).");
+    expect(museBrowserTip.textContent).toContain("Built-in muse:browser — enabled globally in settings.json.");
+    expect(museBrowserTip.querySelectorAll(".capability-native-tip-switch")).toHaveLength(1);
+
+    // Devin config.json
+    expect(tipText("devin", "browserUse")).toContain("Personal MCP devin-pw — enabled in config.json.");
+    expect(tipText("devin", "browserUse")).toContain("disable or remove it in config.json first.");
+
+    // Antigravity builtIn (always included) + mcp_config.json, and claudeJson global
+    expect(tipText("agy", "browserUse")).toContain("Built-in subagent:browser (always included).");
+    expect(tipText("agy", "browserUse")).toContain("Personal MCP ext-pw — enabled in mcp_config.json.");
+    expect(tipText("agy", "computerUse")).toContain("Built-in claude-in-chrome — enabled globally in .claude.json.");
+
+    // Global invariants still hold with all 6 kinds and 5 switch behaviors rendered.
+    expect(panel(page)?.textContent).not.toMatch(/verif/i);
+    expect(panel(page)?.textContent).not.toContain("What to do");
+    expect(panel(page)?.textContent).not.toMatch(/\bEnabled\b/);
+    expect(panel(page)?.textContent).not.toContain(MACHINE);
+  });
+
+  it("populates display-safe nativeSources examples in fixtureLink without changing existing table semantics", async () => {
+    const link = fixtureLink();
+    const page = await mount(<CapabilitiesSection bridge={link} supported hostLabel="Local" />);
+    const claudeBrowser = triggerOf(page, "claude", "browserUse");
+    const claudeComputer = triggerOf(page, "claude", "computerUse");
+    const codexBrowser = triggerOf(page, "codex", "browserUse");
+    const devinBrowser = triggerOf(page, "devin", "browserUse");
+
+    expect(claudeBrowser?.dataset.hasTip).toBe("true");
+    expect(tipOf(claudeBrowser)?.textContent).toContain("Built-in claude-in-chrome — enabled per-project in .claude.json.");
+    expect(tipOf(claudeComputer)?.textContent).toContain("Built-in computer-use — available on demand, not enabled in config.");
+    expect(tipOf(codexBrowser)?.textContent).toContain("Plugin chrome — enabled in config.toml.");
+    expect(tipOf(codexBrowser)?.textContent).toContain("Built-in cua_repl — enabled globally in config.toml.");
+    expect(tipOf(devinBrowser)?.textContent).toContain("Personal MCP playwright (@playwright/mcp) — enabled in config.json.");
   });
 });

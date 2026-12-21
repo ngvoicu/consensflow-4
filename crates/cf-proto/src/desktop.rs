@@ -197,6 +197,8 @@ pub enum DesktopKey {
     End,
     PageUp,
     PageDown,
+    Backspace,
+    Delete,
     Comma,
     Digit1,
     Digit2,
@@ -207,10 +209,14 @@ pub enum DesktopKey {
     Digit7,
     Digit8,
     Digit9,
+    A,
+    F,
+    S,
+    Z,
 }
 
 impl DesktopKey {
-    pub const ALL: [Self; 22] = [
+    pub const ALL: [Self; 28] = [
         Self::Tab,
         Self::Return,
         Self::Escape,
@@ -223,6 +229,8 @@ impl DesktopKey {
         Self::End,
         Self::PageUp,
         Self::PageDown,
+        Self::Backspace,
+        Self::Delete,
         Self::Comma,
         Self::Digit1,
         Self::Digit2,
@@ -233,10 +241,14 @@ impl DesktopKey {
         Self::Digit7,
         Self::Digit8,
         Self::Digit9,
+        Self::A,
+        Self::F,
+        Self::S,
+        Self::Z,
     ];
 
     /// Standalone keys allowed for [`DesktopOp::PressKey`] (`T-1929` §3.2).
-    pub const STANDALONE: [Self; 12] = [
+    pub const STANDALONE: [Self; 14] = [
         Self::Tab,
         Self::Return,
         Self::Escape,
@@ -249,6 +261,8 @@ impl DesktopKey {
         Self::End,
         Self::PageUp,
         Self::PageDown,
+        Self::Backspace,
+        Self::Delete,
     ];
 
     pub const fn word(self) -> &'static str {
@@ -265,6 +279,8 @@ impl DesktopKey {
             Self::End => "end",
             Self::PageUp => "pageUp",
             Self::PageDown => "pageDown",
+            Self::Backspace => "backspace",
+            Self::Delete => "delete",
             Self::Comma => "comma",
             Self::Digit1 => "digit1",
             Self::Digit2 => "digit2",
@@ -275,6 +291,10 @@ impl DesktopKey {
             Self::Digit7 => "digit7",
             Self::Digit8 => "digit8",
             Self::Digit9 => "digit9",
+            Self::A => "a",
+            Self::F => "f",
+            Self::S => "s",
+            Self::Z => "z",
         }
     }
 
@@ -292,6 +312,8 @@ impl DesktopKey {
             "end" => Some(Self::End),
             "pageUp" => Some(Self::PageUp),
             "pageDown" => Some(Self::PageDown),
+            "backspace" => Some(Self::Backspace),
+            "delete" => Some(Self::Delete),
             "comma" => Some(Self::Comma),
             "digit1" => Some(Self::Digit1),
             "digit2" => Some(Self::Digit2),
@@ -302,6 +324,10 @@ impl DesktopKey {
             "digit7" => Some(Self::Digit7),
             "digit8" => Some(Self::Digit8),
             "digit9" => Some(Self::Digit9),
+            "a" => Some(Self::A),
+            "f" => Some(Self::F),
+            "s" => Some(Self::S),
+            "z" => Some(Self::Z),
             _ => None,
         }
     }
@@ -322,6 +348,8 @@ impl DesktopKey {
                 | Self::End
                 | Self::PageUp
                 | Self::PageDown
+                | Self::Backspace
+                | Self::Delete
         )
     }
 }
@@ -880,6 +908,8 @@ mod tests {
         }
         for key in DesktopKey::ALL {
             assert_eq!(DesktopKey::from_word(key.word()), Some(key));
+            assert_eq!(key.is_standalone(), DesktopKey::STANDALONE.contains(&key));
+            assert_eq!(serde_json::from_value::<DesktopKey>(serde_json::json!(key.word())).unwrap(), key);
             assert_eq!(serde_json::to_value(key).unwrap(), serde_json::json!(key.word()));
         }
         for modifier in DesktopModifier::ALL {

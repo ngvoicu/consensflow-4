@@ -17,9 +17,9 @@ use cf_base::env::Env;
 use cf_base::time::{Clock as _, SystemClock};
 use cf_engine::BoardError;
 use cf_harness::capabilities::{
-    classify_mcp_server, combined_fingerprint, plan_harness_capabilities, scan_harness_config, CapabilityEngineState,
-    CompetingServerKind, DesktopSessionKind, EngineReadiness, HarnessCapabilityPlan, HarnessConfigScan, MachineFacts,
-    SurfaceProbeOutcome,
+    classify_mcp_server, combined_fingerprint, plan_harness_capabilities, sanitize_native_source_name,
+    scan_harness_config, CapabilityEngineState, CompetingServerKind, DesktopSessionKind, EngineReadiness,
+    HarnessCapabilityPlan, HarnessConfigScan, MachineFacts, SurfaceProbeOutcome,
 };
 use cf_process::{Heard, Program};
 use cf_proto::{
@@ -1010,10 +1010,10 @@ fn probe_codex_surface(
 
         if let Some(kind) = conflict_kind {
             if browser_cf && kind.matches(CapabilityKind::BrowserUse) {
-                browser_leaks.push(srv.name.clone());
+                browser_leaks.push(sanitize_native_source_name(&srv.name));
             }
             if computer_cf && kind.matches(CapabilityKind::ComputerUse) {
-                computer_leaks.push(srv.name.clone());
+                computer_leaks.push(sanitize_native_source_name(&srv.name));
             }
         }
     }
@@ -1380,14 +1380,14 @@ fn probe_claude_surface(
                 || lower == "claude-in-chrome"
                 || classified.is_some_and(|k| k.matches(CapabilityKind::BrowserUse)))
         {
-            browser_leaks.push(srv.name.clone());
+            browser_leaks.push(sanitize_native_source_name(&srv.name));
         }
         if computer_cf
             && (computer_denied.contains(&lower)
                 || lower == "computer-use"
                 || classified.is_some_and(|k| k.matches(CapabilityKind::ComputerUse)))
         {
-            computer_leaks.push(srv.name.clone());
+            computer_leaks.push(sanitize_native_source_name(&srv.name));
         }
     }
 
@@ -1686,6 +1686,9 @@ mod tests {
             let claude_computer = row_of(&planned, "claude", CapabilityKind::ComputerUse);
             assert_eq!(claude_browser.state, HarnessCapabilityState::Unavailable);
             assert_eq!(claude_browser.reason, "engineMissing");
+            assert_eq!(claude_browser.native_sources[0].name, "claude-in-chrome");
+            assert_eq!(claude_browser.native_sources[0].kind, cf_proto::NativeSourceKind::BuiltInAvailable);
+            assert_eq!(claude_computer.native_sources[0].name, "computer-use");
             assert_eq!(claude_browser.effective_integration, HarnessEffectiveIntegration::Native);
             assert_eq!(claude_computer.state, HarnessCapabilityState::Enabled);
             assert_eq!(claude_computer.effective_integration, HarnessEffectiveIntegration::Native);
@@ -1934,7 +1937,7 @@ args = ["-y", "@playwright/mcp", "--headless"]
             &bin,
             "codex",
             r#"#!/bin/sh
-printf '[{"name":"personal-pw","enabled":true}]\n'
+printf '[{"name":"personal-pw","enabled":true},{"name":"/PRIVATE_PROJECT/agent-browser","enabled":true}]\n'
 "#,
         );
         write_executable(
@@ -1944,7 +1947,7 @@ printf '[{"name":"personal-pw","enabled":true}]\n'
 while IFS= read -r line; do
   case "$line" in
     *'"cf4-mcp"'*)
-      printf '{"type":"control_response","response":{"subtype":"success","request_id":"cf4-mcp","response":{"mcpServers":[{"name":"claude-in-chrome","status":"connected"}]}}}\n'
+      printf '{"type":"control_response","response":{"subtype":"success","request_id":"cf4-mcp","response":{"mcpServers":[{"name":"claude-in-chrome","status":"connected"},{"name":"/PRIVATE_PROJECT/agent-browser","status":"connected"}]}}}\n'
       exit 0
       ;;
   esac
@@ -1964,6 +1967,11 @@ done
         assert_eq!(claude_browser.state, HarnessCapabilityState::Unavailable);
         assert_eq!(claude_browser.reason, "nativeDisableFailed");
         assert_eq!(claude_browser.effective_integration, HarnessEffectiveIntegration::Native);
+
+        for row in [codex_browser, claude_browser] {
+            let note = row.remediation.as_deref().unwrap();
+            assert!(note.contains("[personal-mcp]") && !note.contains("PRIVATE_PROJECT"), "{note}");
+        }
 
         // 7. Simulated host restart (fresh BoardRuntime over same ledger): verified_at_ms returns to None.
         let restarted_ledger = cf_ledger::Ledger::open(&tmp.path().join("board.sqlite3")).unwrap();

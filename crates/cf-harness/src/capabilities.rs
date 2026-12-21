@@ -14,7 +14,7 @@ use std::path::{Path, PathBuf};
 
 use cf_proto::{
     CapabilityKind, CapabilityMode, HarnessCapabilityRow, HarnessCapabilityState, HarnessEffectiveIntegration,
-    HostCapabilitiesSettings,
+    HarnessNativeSource, HostCapabilitiesSettings, NativeConfigSource, NativeSourceKind, NativeSwitchBehavior,
 };
 use serde_json::Value;
 use sha2::{Digest as _, Sha256};
@@ -85,6 +85,7 @@ pub struct DetectedServer {
     pub kind: CompetingServerKind,
     /// Short non-secret classifier label (e.g. `@playwright/mcp`, `cua-driver`, `node_repl`).
     pub classifier: String,
+    pub config_source: NativeConfigSource,
     /// True when defined by the user's own config rather than a vendor built-in/bundled plugin.
     pub is_personal: bool,
 }
@@ -118,8 +119,10 @@ pub struct HarnessConfigScan {
     /// Count of other enabled MCP servers not classified as browser/desktop control
     /// (`"N other servers, not classified"`, never leaking env vars or secrets).
     pub unclassified_server_count: usize,
-    /// Claude Code: `~/.claude.json` `claudeInChromeDefaultEnabled == true`.
+    /// Claude Code: Chrome enabled globally or by a matching project.
     pub claude_in_chrome_enabled: bool,
+    pub claude_in_chrome_default_enabled: bool,
+    pub claude_in_chrome_project_enabled: bool,
     /// Claude Code: `computer-use` listed in project `enabledMcpServers` (and not disabled).
     pub claude_computer_use_enabled: bool,
     /// Codex: enabled `[plugins]` entries that drive the browser or desktop, keyed by their exact
@@ -160,6 +163,8 @@ impl HarnessConfigScan {
             competing_servers: Vec::new(),
             unclassified_server_count: 0,
             claude_in_chrome_enabled: false,
+            claude_in_chrome_default_enabled: false,
+            claude_in_chrome_project_enabled: false,
             claude_computer_use_enabled: false,
             codex_plugins: BTreeMap::new(),
             codex_present_mcp_servers: Vec::new(),
@@ -203,7 +208,7 @@ impl HarnessConfigScan {
     }
 
     fn push_competing(&mut self, server: DetectedServer) {
-        if !self.competing_servers.iter().any(|existing| existing.name == server.name && existing.kind == server.kind) {
+        if !self.competing_servers.contains(&server) {
             self.competing_servers.push(server);
         }
     }
@@ -1036,26 +1041,7 @@ pub fn scan_harness_config(harness_id: &str, env: &HostEnv<'_>, project_dir: Opt
     hasher.update(harness_id.as_bytes());
     hasher.update(b":");
 
-    let mut scan = HarnessConfigScan {
-        harness_id: harness_id.to_owned(),
-        config_fingerprint: String::new(),
-        native_browser_paths: Vec::new(),
-        native_computer_paths: Vec::new(),
-        competing_servers: Vec::new(),
-        unclassified_server_count: 0,
-        claude_in_chrome_enabled: false,
-        claude_computer_use_enabled: false,
-        codex_plugins: BTreeMap::new(),
-        codex_present_mcp_servers: Vec::new(),
-        codex_mcp_servers: BTreeMap::new(),
-        codex_node_repl_present: false,
-        codex_node_repl_has_trusted_services: false,
-        codex_node_repl_services: Vec::new(),
-        muse_cua_gate_active: false,
-        muse_saved_start_on: false,
-        unreadable_configs: Vec::new(),
-        unreadable_oversized: Vec::new(),
-    };
+    let mut scan = HarnessConfigScan::empty(harness_id);
 
     match harness_id {
         "claude" => scan_claude(&mut scan, env, project_dir, &mut hasher),
@@ -1095,8 +1081,8 @@ fn scan_json_mcp_servers(
     scan: &mut HarnessConfigScan,
     servers: &serde_json::Map<String, Value>,
     disabled_names: &BTreeSet<String>,
-    name_prefix: Option<&str>,
-    is_personal: bool,
+    plugin_prefix: Option<&str>,
+    config_source: NativeConfigSource,
 ) {
     let mut keys: Vec<&String> = servers.keys().collect();
     keys.sort();
@@ -1110,7 +1096,7 @@ fn scan_json_mcp_servers(
         if !json_server_enabled(entry) {
             continue;
         }
-        let full_name = match name_prefix {
+        let full_name = match plugin_prefix {
             Some(prefix) => format!("{prefix}{name}"),
             None => name.clone(),
         };
@@ -1126,7 +1112,8 @@ fn scan_json_mcp_servers(
                 name: full_name,
                 kind,
                 classifier: classifier.to_owned(),
-                is_personal,
+                config_source,
+                is_personal: plugin_prefix.is_none(),
             });
         } else {
             scan.unclassified_server_count += 1;
@@ -1150,12 +1137,12 @@ fn scan_claude(scan: &mut HarnessConfigScan, env: &HostEnv<'_>, project_dir: Opt
         FileScan::Read(text) => match serde_json::from_str::<Value>(&text) {
             Ok(doc) if doc.is_object() => {
                 if doc.get("claudeInChromeDefaultEnabled") == Some(&Value::Bool(true)) {
-                    scan.claude_in_chrome_enabled = true;
+                    scan.claude_in_chrome_default_enabled = true;
                     scan.push_browser_path("claude-in-chrome");
                 }
                 let empty_disabled = BTreeSet::new();
                 if let Some(servers) = doc.get("mcpServers").and_then(Value::as_object) {
-                    scan_json_mcp_servers(scan, servers, &empty_disabled, None, true);
+                    scan_json_mcp_servers(scan, servers, &empty_disabled, None, NativeConfigSource::ClaudeJson);
                 }
                 if let Some(projects) = doc.get("projects").and_then(Value::as_object) {
                     let target_norm = project_dir.map(normalize_path_str);
@@ -1187,11 +1174,17 @@ fn scan_claude(scan: &mut HarnessConfigScan, env: &HostEnv<'_>, project_dir: Opt
                             scan.push_computer_path("computer-use");
                         }
                         if enabled.contains("claude-in-chrome") && !disabled.contains("claude-in-chrome") {
-                            scan.claude_in_chrome_enabled = true;
+                            scan.claude_in_chrome_project_enabled = true;
                             scan.push_browser_path("claude-in-chrome");
                         }
                         if let Some(servers) = proj.get("mcpServers").and_then(Value::as_object) {
-                            scan_json_mcp_servers(scan, servers, &disabled, None, true);
+                            scan_json_mcp_servers(
+                                scan,
+                                servers,
+                                &disabled,
+                                None,
+                                NativeConfigSource::ClaudeProjectConfig,
+                            );
                         }
                     }
                 }
@@ -1202,6 +1195,8 @@ fn scan_claude(scan: &mut HarnessConfigScan, env: &HostEnv<'_>, project_dir: Opt
         FileScan::Unreadable => scan.push_unreadable(&claude_json_path, false),
         FileScan::Missing => {}
     }
+
+    scan.claude_in_chrome_enabled = scan.claude_in_chrome_default_enabled || scan.claude_in_chrome_project_enabled;
 
     // 2. Inspect installed_plugins.json (if present) so enabled plugins can be resolved to manifests.
     let installed_paths: BTreeMap<String, PathBuf> =
@@ -1230,7 +1225,7 @@ fn scan_claude(scan: &mut HarnessConfigScan, env: &HostEnv<'_>, project_dir: Opt
             Ok(doc) if doc.is_object() => {
                 let empty_disabled = BTreeSet::new();
                 if let Some(servers) = doc.get("mcpServers").and_then(Value::as_object) {
-                    scan_json_mcp_servers(scan, servers, &empty_disabled, None, true);
+                    scan_json_mcp_servers(scan, servers, &empty_disabled, None, NativeConfigSource::ClaudeSettingsJson);
                 }
                 if let Some(enabled_plugins) = doc.get("enabledPlugins").and_then(Value::as_object) {
                     let mut keys: Vec<&String> = enabled_plugins.keys().collect();
@@ -1263,7 +1258,7 @@ fn scan_claude(scan: &mut HarnessConfigScan, env: &HostEnv<'_>, project_dir: Opt
                                                         servers,
                                                         &empty_disabled,
                                                         Some(&prefix),
-                                                        false,
+                                                        NativeConfigSource::ClaudeSettingsJson,
                                                     );
                                                     if scan.competing_servers.len() > before {
                                                         found_from_manifest = true;
@@ -1288,6 +1283,7 @@ fn scan_claude(scan: &mut HarnessConfigScan, env: &HostEnv<'_>, project_dir: Opt
                                         name: id,
                                         kind: CompetingServerKind::Browser,
                                         classifier: "@playwright/mcp".to_owned(),
+                                        config_source: NativeConfigSource::ClaudeSettingsJson,
                                         is_personal: false,
                                     });
                                 }
@@ -1298,6 +1294,7 @@ fn scan_claude(scan: &mut HarnessConfigScan, env: &HostEnv<'_>, project_dir: Opt
                                         name: id,
                                         kind: CompetingServerKind::Browser,
                                         classifier: "chrome-devtools-mcp".to_owned(),
+                                        config_source: NativeConfigSource::ClaudeSettingsJson,
                                         is_personal: false,
                                     });
                                 }
@@ -1437,6 +1434,7 @@ fn scan_codex(scan: &mut HarnessConfigScan, env: &HostEnv<'_>, hasher: &mut Sha2
                     name: name.clone(),
                     kind: CompetingServerKind::Both,
                     classifier: "cua_repl".to_owned(),
+                    config_source: NativeConfigSource::CodexConfigToml,
                     is_personal: false,
                 });
                 continue;
@@ -1453,6 +1451,7 @@ fn scan_codex(scan: &mut HarnessConfigScan, env: &HostEnv<'_>, hasher: &mut Sha2
                     name: name.clone(),
                     kind,
                     classifier: "computer-use".to_owned(),
+                    config_source: NativeConfigSource::CodexConfigToml,
                     is_personal: false,
                 });
                 continue;
@@ -1484,6 +1483,7 @@ fn scan_codex(scan: &mut HarnessConfigScan, env: &HostEnv<'_>, hasher: &mut Sha2
                         name: name.clone(),
                         kind,
                         classifier: "node_repl".to_owned(),
+                        config_source: NativeConfigSource::CodexConfigToml,
                         // Stripping `NODE_REPL_TRUSTED_SERVICES` cannot neutralize an independently
                         // conflicting `command`/`args`/`url` payload; mark `is_personal: true` so
                         // `populate_codex_launch` disables the server while preserving env-stripping
@@ -1507,6 +1507,7 @@ fn scan_codex(scan: &mut HarnessConfigScan, env: &HostEnv<'_>, hasher: &mut Sha2
                         name: name.clone(),
                         kind,
                         classifier: "node_repl".to_owned(),
+                        config_source: NativeConfigSource::CodexConfigToml,
                         is_personal: true,
                     });
                 }
@@ -1524,6 +1525,7 @@ fn scan_codex(scan: &mut HarnessConfigScan, env: &HostEnv<'_>, hasher: &mut Sha2
                     name: name.clone(),
                     kind,
                     classifier: classifier.to_owned(),
+                    config_source: NativeConfigSource::CodexConfigToml,
                     is_personal: true,
                 });
             } else {
@@ -1592,9 +1594,6 @@ fn parse_node_repl_trusted_services(entry: &toml::Table) -> Vec<String> {
 }
 
 fn scan_agy(scan: &mut HarnessConfigScan, env: &HostEnv<'_>, hasher: &mut Sha256) {
-    // Antigravity always ships its built-in `browser` subagent when installed.
-    scan.push_browser_path("subagent:browser");
-
     let home = env.profile_or_home();
     let mut candidates = Vec::new();
     if let Some(app_data) = env.path("ANTIGRAVITY_APP_DATA_DIR") {
@@ -1615,7 +1614,13 @@ fn scan_agy(scan: &mut HarnessConfigScan, env: &HostEnv<'_>, hasher: &mut Sha256
             FileScan::Read(text) => match serde_json::from_str::<Value>(&text) {
                 Ok(doc) if doc.is_object() => {
                     if let Some(servers) = doc.get("mcpServers").and_then(Value::as_object) {
-                        scan_json_mcp_servers(scan, servers, &empty_disabled, None, true);
+                        scan_json_mcp_servers(
+                            scan,
+                            servers,
+                            &empty_disabled,
+                            None,
+                            NativeConfigSource::AgyMcpConfigJson,
+                        );
                     }
                 }
                 Ok(_) | Err(_) => scan.push_unreadable(&path, false),
@@ -1641,7 +1646,7 @@ fn scan_pi(scan: &mut HarnessConfigScan, env: &HostEnv<'_>, hasher: &mut Sha256)
                     .and_then(Value::as_object)
                     .or_else(|| doc.get("servers").and_then(Value::as_object));
                 if let Some(servers) = servers {
-                    scan_json_mcp_servers(scan, servers, &empty_disabled, None, true);
+                    scan_json_mcp_servers(scan, servers, &empty_disabled, None, NativeConfigSource::PiMcpJson);
                 }
             }
             Ok(_) | Err(_) => scan.push_unreadable(&mcp_path, false),
@@ -1681,7 +1686,13 @@ fn scan_muse(scan: &mut HarnessConfigScan, env: &HostEnv<'_>, hasher: &mut Sha25
                         scan.push_computer_path("muse:cua");
                     }
                     if let Some(servers) = doc.get("mcpServers").and_then(Value::as_object) {
-                        scan_json_mcp_servers(scan, servers, &empty_disabled, None, true);
+                        scan_json_mcp_servers(
+                            scan,
+                            servers,
+                            &empty_disabled,
+                            None,
+                            NativeConfigSource::MuseSettingsJson,
+                        );
                     }
                 }
                 Ok(_) | Err(_) => scan.push_unreadable(&path, false),
@@ -1731,7 +1742,13 @@ fn scan_devin(scan: &mut HarnessConfigScan, env: &HostEnv<'_>, hasher: &mut Sha2
                         .and_then(Value::as_object)
                         .or_else(|| doc.get("mcp_servers").and_then(Value::as_object));
                     if let Some(servers) = servers {
-                        scan_json_mcp_servers(scan, servers, &empty_disabled, None, true);
+                        scan_json_mcp_servers(
+                            scan,
+                            servers,
+                            &empty_disabled,
+                            None,
+                            NativeConfigSource::DevinConfigJson,
+                        );
                     }
                 }
                 Ok(_) | Err(_) => scan.push_unreadable(&path, false),
@@ -1797,13 +1814,128 @@ fn has_native_integration(harness_id: &str, capability: CapabilityKind, scan: &H
     }
 }
 
+/// Server keys are user-controlled. Keep raw names for launch overrides only. Even a
+/// basename could identify a project, so hide path-like keys on both host platforms.
+pub fn sanitize_native_source_name(raw: &str) -> String {
+    if raw.contains(['/', '\\']) {
+        return "[personal-mcp]".to_owned();
+    }
+    let name: String = raw.chars().filter(|c| !c.is_control()).take(64).collect();
+    if name.trim().is_empty() {
+        return "[personal-mcp]".to_owned();
+    }
+    name
+}
+
+fn codex_switch_behavior(safe: bool, coupled: bool, strip_service: bool) -> NativeSwitchBehavior {
+    use NativeSwitchBehavior::*;
+    if !safe {
+        ManualDisableRequired
+    } else if coupled {
+        AutoDisabledWhenBothConsensFlow
+    } else if strip_service {
+        AutoServiceStripped
+    } else {
+        AutoDisabled
+    }
+}
+
+fn native_sources(
+    harness_id: &str,
+    capability: CapabilityKind,
+    scan: &HarnessConfigScan,
+    machine: &MachineFacts,
+    strip_failed: bool,
+) -> Vec<HarnessNativeSource> {
+    use NativeConfigSource as Config;
+    use NativeSourceKind as Kind;
+    use NativeSwitchBehavior::*;
+
+    let mut sources = Vec::new();
+    let mut add = |name: &str, classifier: Option<&str>, kind, config_source, on_switch_to_consensflow| {
+        let name = sanitize_native_source_name(name);
+        // Classifiers are fixed signature labels from the scanner, never payloads.
+        let classifier = classifier.filter(|label| *label != name).map(str::to_owned);
+        sources.push(HarnessNativeSource { name, classifier, kind, config_source, on_switch_to_consensflow });
+    };
+    let browser = capability == CapabilityKind::BrowserUse;
+    let codex_coupled = harness_id == "codex" && scan.is_codex_coupled();
+    match harness_id {
+        "claude" => {
+            let (name, global, project) = if browser {
+                ("claude-in-chrome", scan.claude_in_chrome_default_enabled, scan.claude_in_chrome_project_enabled)
+            } else {
+                ("computer-use", false, scan.claude_computer_use_enabled)
+            };
+            let (kind, config) = if global {
+                (Kind::BuiltInEnabledGlobal, Config::ClaudeJson)
+            } else if project {
+                (Kind::BuiltInEnabledProject, Config::ClaudeProjectConfig)
+            } else {
+                (Kind::BuiltInAvailable, Config::BuiltIn)
+            };
+            add(name, None, kind, config, AutoDisabled);
+        }
+        "codex" => {
+            for (id, kind) in &scan.codex_plugins {
+                if kind.matches(capability) {
+                    let behavior = codex_switch_behavior(codex_plugin_key_safe(id), codex_coupled, false);
+                    add(id, None, Kind::Plugin, Config::CodexConfigToml, behavior);
+                }
+            }
+        }
+        "agy" if browser => {
+            let behavior = if machine.launch_dir_has_percent { ManualDisableRequired } else { AutoDisabled };
+            add("subagent:browser", None, Kind::BuiltInEnabledGlobal, Config::BuiltIn, behavior);
+        }
+        "muse" => {
+            let name = if browser { "muse:browser" } else { "muse:cua" };
+            if scan.muse_cua_gate_active {
+                add(name, None, Kind::BuiltInEnabledEnv, Config::MuseEnv, AutoDisabledWhenBothConsensFlow);
+            }
+            if scan.muse_saved_start_on {
+                add(name, None, Kind::BuiltInEnabledGlobal, Config::MuseSettingsJson, AutoDisabledWhenBothConsensFlow);
+            }
+        }
+        _ => {}
+    }
+
+    // List the harness's own integrations before any personal servers, in scan order.
+    for personal in [false, true] {
+        for server in &scan.competing_servers {
+            if server.is_personal != personal || !server.kind.matches(capability) {
+                continue;
+            }
+            let kind = if personal {
+                Kind::PersonalMcp
+            } else if harness_id == "claude" {
+                Kind::Plugin
+            } else {
+                Kind::BuiltInEnabledGlobal
+            };
+            let behavior = match harness_id {
+                "claude" => AutoDisabled,
+                "codex" => codex_switch_behavior(
+                    codex_server_key_safe(&server.name),
+                    codex_coupled,
+                    !personal && server.name == "node_repl" && !strip_failed,
+                ),
+                "pi" if browser => ToolsExcludedServerStarts,
+                _ => ManualDisableRequired,
+            };
+            add(&server.name, Some(&server.classifier), kind, server.config_source, behavior);
+        }
+    }
+    sources
+}
+
 fn active_native_paths(harness_id: &str, capability: CapabilityKind, scan: &HarnessConfigScan) -> Vec<String> {
     let paths = match capability {
         CapabilityKind::BrowserUse => &scan.native_browser_paths,
         CapabilityKind::ComputerUse => &scan.native_computer_paths,
     };
     if !paths.is_empty() {
-        return paths.clone();
+        return paths.iter().map(|name| sanitize_native_source_name(name)).collect();
     }
     match (harness_id, capability) {
         ("claude", CapabilityKind::BrowserUse) => vec!["claude-in-chrome".to_owned()],
@@ -1944,6 +2076,17 @@ fn evaluate_row(
         remediation,
         needs_relaunch: false,
         detected_conflicts,
+        native_sources: if machine.harness_installed && has_native {
+            native_sources(
+                harness_id,
+                capability,
+                scan,
+                machine,
+                surface_probe.is_some_and(|p| p.codex_node_repl_strip_failed),
+            )
+        } else {
+            Vec::new()
+        },
     };
 
     // Rule 1: harness not installed on this machine.
@@ -2051,10 +2194,11 @@ fn evaluate_row(
             .unreadable_configs
             .iter()
             .map(|p| {
+                let file = p.rsplit(['/', '\\']).next().unwrap_or_default();
                 if scan.unreadable_oversized.contains(p) {
-                    format!("{p} (exceeds 4 MiB safety limit)")
+                    format!("{file} (exceeds 4 MiB safety limit)")
                 } else {
-                    p.clone()
+                    file.to_owned()
                 }
             })
             .collect();
@@ -2090,7 +2234,10 @@ fn evaluate_row(
     }
 
     // Rule 7: recognized personal competing server that cannot be switched off on this harness.
-    let blocked_servers = non_disableable_servers(harness_id, capability, scan);
+    let blocked_servers: Vec<_> = non_disableable_servers(harness_id, capability, scan)
+        .iter()
+        .map(|name| sanitize_native_source_name(name))
+        .collect();
     if !blocked_servers.is_empty() {
         let remediation = if harness_id == "pi"
             && capability == CapabilityKind::ComputerUse
@@ -2170,7 +2317,7 @@ fn evaluate_row(
             .competing_servers
             .iter()
             .filter(|s| s.kind.matches(CapabilityKind::BrowserUse))
-            .map(|s| s.name.clone())
+            .map(|s| sanitize_native_source_name(&s.name))
             .collect();
         if !excluded.is_empty() {
             let note = join_notes([
@@ -3121,6 +3268,220 @@ mod tests {
             classify_mcp_server("postgres", Some("npx"), &["@modelcontextprotocol/server-postgres".into()]),
             None
         );
+    }
+
+    fn source_summary(
+        row: &HarnessCapabilityRow,
+    ) -> Vec<(&str, NativeSourceKind, NativeConfigSource, NativeSwitchBehavior)> {
+        row.native_sources
+            .iter()
+            .map(|s| (s.name.as_str(), s.kind, s.config_source, s.on_switch_to_consensflow))
+            .collect()
+    }
+
+    #[test]
+    fn claude_native_sources_report_scope_without_project_paths_or_secrets() {
+        use NativeConfigSource::*;
+        use NativeSourceKind::*;
+        use NativeSwitchBehavior::AutoDisabled;
+        let home = tempfile::tempdir().unwrap();
+        let env = HostEnv::empty(home.path()).with_windows(false);
+        let project = Path::new("/private/SECRET/project");
+        let plan = |dir: &Path, installed| {
+            let scan = scan_harness_config("claude", &env, Some(dir));
+            plan_harness_capabilities(
+                "claude",
+                HostCapabilitiesSettings::default(),
+                &scan,
+                &mac_machine(installed),
+                &EngineReadiness::all_ready(),
+                None,
+            )
+        };
+        let empty = plan(project, true);
+        assert_eq!(source_summary(&empty.browser_row), [("claude-in-chrome", BuiltInAvailable, BuiltIn, AutoDisabled)]);
+        assert_eq!(source_summary(&empty.computer_row), [("computer-use", BuiltInAvailable, BuiltIn, AutoDisabled)]);
+        std::fs::create_dir(home.path().join(".claude")).unwrap();
+        std::fs::write(
+            home.path().join(".claude/settings.json"),
+            serde_json::json!({
+                "enabledPlugins": {"playwright@market": true},
+                "mcpServers": {"settings": {"command": "agent-browser"}}
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let mut config = serde_json::json!({
+            "mcpServers": {"same": {"command": "agent-browser", "env": {"TOKEN": "SECRET"}}},
+            "projects": {"/private/SECRET/project": {
+                "enabledMcpServers": ["claude-in-chrome", "computer-use"],
+                "mcpServers": {
+                    "same": {"command": "agent-browser"},
+                    "/private/SECRET/browser": {"command": "agent-browser"}
+                }
+            }}
+        });
+        let path = home.path().join(".claude.json");
+        std::fs::write(&path, config.to_string()).unwrap();
+        let scan = scan_harness_config("claude", &env, Some(project));
+        assert!(
+            scan.claude_in_chrome_enabled
+                && scan.claude_in_chrome_project_enabled
+                && !scan.claude_in_chrome_default_enabled
+        );
+        let enabled = plan(project, true);
+        assert_eq!(
+            source_summary(&enabled.browser_row),
+            [
+                ("claude-in-chrome", BuiltInEnabledProject, ClaudeProjectConfig, AutoDisabled),
+                ("plugin:playwright:playwright", Plugin, ClaudeSettingsJson, AutoDisabled),
+                ("same", PersonalMcp, ClaudeJson, AutoDisabled),
+                ("[personal-mcp]", PersonalMcp, ClaudeProjectConfig, AutoDisabled),
+                ("same", PersonalMcp, ClaudeProjectConfig, AutoDisabled),
+                ("settings", PersonalMcp, ClaudeSettingsJson, AutoDisabled),
+            ]
+        );
+        assert_eq!(enabled.browser_row.native_sources[1].classifier.as_deref(), Some("@playwright/mcp"));
+        assert_eq!(
+            source_summary(&enabled.computer_row),
+            [("computer-use", BuiltInEnabledProject, ClaudeProjectConfig, AutoDisabled)]
+        );
+        assert!(!serde_json::to_string(&enabled.browser_row).unwrap().contains("SECRET"));
+        assert_eq!(plan(Path::new("/other"), true).browser_row.native_sources[0].kind, BuiltInAvailable);
+        config["claudeInChromeDefaultEnabled"] = true.into();
+        std::fs::write(&path, config.to_string()).unwrap();
+        assert_eq!(
+            source_summary(&plan(project, true).browser_row)[0],
+            ("claude-in-chrome", BuiltInEnabledGlobal, ClaudeJson, AutoDisabled)
+        );
+        assert!(plan(project, false).browser_row.native_sources.is_empty());
+        assert_eq!(sanitize_native_source_name(r"C:\SECRET\pw"), "[personal-mcp]");
+        assert_eq!(sanitize_native_source_name(&format!("\0a\n{}", "é".repeat(75))), format!("a{}", "é".repeat(63)));
+    }
+
+    #[test]
+    fn codex_native_sources_follow_launch_switches_and_strip_fallback() {
+        use NativeConfigSource::CodexConfigToml;
+        use NativeSourceKind::*;
+        use NativeSwitchBehavior::*;
+        let config = r#"
+[plugins]
+chrome = true
+"browser@my.market" = true
+[mcp_servers.node_repl.env]
+NODE_REPL_TRUSTED_SERVICES = '{"browser":{"pipe":"/private/SECRET"}}'
+[mcp_servers.agent-browser]
+command = "agent-browser"
+[mcp_servers."my.pw"]
+command = "agent-browser"
+"#;
+        let plan = |config: &str, strip_failed| {
+            let scan = scan_codex_config(config);
+            let mut probe = SurfaceProbeOutcome::not_probed("test");
+            probe.codex_node_repl_strip_failed = strip_failed;
+            plan_harness_capabilities(
+                "codex",
+                HostCapabilitiesSettings::default(),
+                &scan,
+                &mac_machine(true),
+                &EngineReadiness::all_ready(),
+                Some(&probe),
+            )
+        };
+        let browser = plan(config, false).browser_row;
+        assert_eq!(
+            source_summary(&browser),
+            [
+                ("browser@my.market", Plugin, CodexConfigToml, ManualDisableRequired),
+                ("chrome", Plugin, CodexConfigToml, AutoDisabled),
+                ("node_repl", BuiltInEnabledGlobal, CodexConfigToml, AutoServiceStripped),
+                ("agent-browser", PersonalMcp, CodexConfigToml, AutoDisabled),
+                ("my.pw", PersonalMcp, CodexConfigToml, ManualDisableRequired),
+            ]
+        );
+        assert!(browser.native_sources[2].classifier.is_none());
+        assert!(browser.native_sources[3].classifier.is_none());
+        assert!(!serde_json::to_string(&browser).unwrap().contains("SECRET"));
+        assert_eq!(plan(config, true).browser_row.native_sources[2].on_switch_to_consensflow, AutoDisabled);
+        // Stripping services alone cannot disable a separate conflicting command.
+        let personal = plan(&format!("[mcp_servers.node_repl]\ncommand = \"agent-browser\"\n{config}"), false);
+        assert!(source_summary(&personal.browser_row).contains(&(
+            "node_repl",
+            PersonalMcp,
+            CodexConfigToml,
+            AutoDisabled
+        )));
+        let coupled = plan(&format!("{config}\n[mcp_servers.cua_repl]\n[mcp_servers.computer-use]"), false);
+        assert_eq!(
+            source_summary(&coupled.computer_row),
+            [
+                ("computer-use", BuiltInEnabledGlobal, CodexConfigToml, AutoDisabledWhenBothConsensFlow),
+                ("cua_repl", BuiltInEnabledGlobal, CodexConfigToml, AutoDisabledWhenBothConsensFlow),
+            ]
+        );
+        for source in &coupled.browser_row.native_sources {
+            let expected =
+                if source.name.contains('.') { ManualDisableRequired } else { AutoDisabledWhenBothConsensFlow };
+            assert_eq!(source.on_switch_to_consensflow, expected);
+        }
+    }
+
+    #[test]
+    fn native_sources_distinguish_muse_settings_and_env_and_personal_server_policies() {
+        use NativeConfigSource::*;
+        use NativeSourceKind::*;
+        use NativeSwitchBehavior::*;
+        let home = tempfile::tempdir().unwrap();
+        let lookup = |name: &str| (name == "MUSE_EXPERIMENTAL_CUA").then(|| PathBuf::from("1"));
+        let env = HostEnv::new(home.path(), &lookup).with_windows(false);
+        for (harness, path, config) in [
+            ("muse", ".muse/settings.json", MuseSettingsJson),
+            ("agy", ".gemini/antigravity/mcp_config.json", AgyMcpConfigJson),
+            ("pi", ".pi/agent/mcp.json", PiMcpJson),
+            ("devin", ".devin/config.json", DevinConfigJson),
+        ] {
+            let path = home.path().join(path);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(
+                path,
+                serde_json::json!({
+                    "computerUseStartOn": true,
+                    "mcpServers": {"pw": {"command": "agent-browser"}, "desk": {"command": "agent-desktop"}}
+                })
+                .to_string(),
+            )
+            .unwrap();
+            let scan = scan_harness_config(harness, &env, None);
+            let plan = plan_harness_capabilities(
+                harness,
+                settings(CapabilityMode::ConsensFlow, CapabilityMode::ConsensFlow),
+                &scan,
+                &mac_machine(true),
+                &EngineReadiness::all_ready(),
+                None,
+            );
+            for (row, server, muse_name) in
+                [(&plan.browser_row, "pw", "muse:browser"), (&plan.computer_row, "desk", "muse:cua")]
+            {
+                let mut expected = match harness {
+                    "muse" => vec![
+                        (muse_name, BuiltInEnabledEnv, MuseEnv, AutoDisabledWhenBothConsensFlow),
+                        (muse_name, BuiltInEnabledGlobal, MuseSettingsJson, AutoDisabledWhenBothConsensFlow),
+                    ],
+                    "agy" if row.capability == CapabilityKind::BrowserUse => {
+                        vec![("subagent:browser", BuiltInEnabledGlobal, BuiltIn, AutoDisabled)]
+                    }
+                    _ => vec![],
+                };
+                let behavior = if harness == "pi" && row.capability == CapabilityKind::BrowserUse {
+                    ToolsExcludedServerStarts
+                } else {
+                    ManualDisableRequired
+                };
+                expected.push((server, PersonalMcp, config, behavior));
+                assert_eq!(source_summary(row), expected, "{harness}");
+            }
+        }
     }
 
     #[test]
@@ -4193,6 +4554,7 @@ enabled = true
         );
         assert_eq!(nn.browser_row.state, HarnessCapabilityState::Unsupported);
         assert_eq!(nn.browser_row.reason, "noNativeIntegration");
+        assert!(nn.browser_row.native_sources.is_empty());
         let cc = plan_harness_capabilities(
             "devin",
             settings(CapabilityMode::ConsensFlow, CapabilityMode::ConsensFlow),
@@ -4422,6 +4784,10 @@ enabled = true
         assert_eq!(blocked.browser_row.effective_integration, HarnessEffectiveIntegration::Native);
         assert_eq!(blocked.browser_row.state, HarnessCapabilityState::Unavailable);
         assert_eq!(blocked.browser_row.reason, "hookPathUnsupported");
+        assert_eq!(
+            blocked.browser_row.native_sources[0].on_switch_to_consensflow,
+            NativeSwitchBehavior::ManualDisableRequired
+        );
         assert_eq!(blocked.launch.browser_effective, HarnessEffectiveIntegration::Native);
         assert!(!blocked.launch.agy.deny_browser_subagent);
 

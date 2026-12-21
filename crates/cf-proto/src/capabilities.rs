@@ -99,6 +99,62 @@ pub enum HarnessEffectiveIntegration {
     None,
 }
 
+/// How a harness provides a native capability.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub enum NativeSourceKind {
+    BuiltInAvailable,
+    BuiltInEnabledGlobal,
+    BuiltInEnabledProject,
+    BuiltInEnabledEnv,
+    Plugin,
+    PersonalMcp,
+}
+
+/// Where a native source was detected, without paths or environment values.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub enum NativeConfigSource {
+    BuiltIn,
+    ClaudeJson,
+    ClaudeProjectConfig,
+    ClaudeSettingsJson,
+    CodexConfigToml,
+    PiMcpJson,
+    AgyMcpConfigJson,
+    MuseSettingsJson,
+    MuseEnv,
+    DevinConfigJson,
+}
+
+/// What happens to this source when the owner selects ConsensFlow.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub enum NativeSwitchBehavior {
+    AutoDisabled,
+    AutoServiceStripped,
+    AutoDisabledWhenBothConsensFlow,
+    ToolsExcludedServerStarts,
+    ManualDisableRequired,
+}
+
+/// One display-safe native integration on a harness capability row.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct HarnessNativeSource {
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub classifier: Option<String>,
+    pub kind: NativeSourceKind,
+    pub config_source: NativeConfigSource,
+    pub on_switch_to_consensflow: NativeSwitchBehavior,
+}
+
 /// One row in the host's 6-harness × 2-capability (12-row) status table.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
@@ -118,6 +174,9 @@ pub struct HarnessCapabilityRow {
     pub needs_relaunch: bool,
     #[serde(default)]
     pub detected_conflicts: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[ts(as = "Option<Vec<HarnessNativeSource>>", optional)]
+    pub native_sources: Vec<HarnessNativeSource>,
 }
 
 /// Runtime provisioning & readiness state of ConsensFlow's host-private browser automation runtime
@@ -629,6 +688,31 @@ pub struct BrowserDiagnosticResult {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn native_sources_are_optional_on_protocol_29_rows() {
+        let mut wire = serde_json::json!({
+            "harness": "claude", "capability": "browserUse", "chosen": "native",
+            "effectiveIntegration": "native", "machineLabel": "local", "state": "enabled",
+            "reason": "enabled", "needsRelaunch": false, "detectedConflicts": []
+        });
+        let mut row: HarnessCapabilityRow = serde_json::from_value(wire.clone()).unwrap();
+        assert!(row.native_sources.is_empty());
+        assert_eq!(serde_json::to_value(&row).unwrap(), wire);
+        row.native_sources.push(HarnessNativeSource {
+            name: "claude-in-chrome".into(),
+            classifier: None,
+            kind: NativeSourceKind::BuiltInEnabledProject,
+            config_source: NativeConfigSource::ClaudeProjectConfig,
+            on_switch_to_consensflow: NativeSwitchBehavior::AutoDisabled,
+        });
+        wire["nativeSources"] = serde_json::json!([{
+            "name": "claude-in-chrome", "kind": "builtInEnabledProject",
+            "configSource": "claudeProjectConfig", "onSwitchToConsensflow": "autoDisabled"
+        }]);
+        assert_eq!(serde_json::to_value(&row).unwrap(), wire);
+        assert_eq!(serde_json::from_value::<HarnessCapabilityRow>(wire).unwrap(), row);
+    }
 
     #[test]
     fn capability_mode_and_settings_wire_round_trip() {

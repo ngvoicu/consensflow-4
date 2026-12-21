@@ -22,8 +22,9 @@ pub use capabilities::{
     BrowserDiagnosticResult, BrowserFailureDiagnostics, BrowserFillField, BrowserFillFieldResult,
     BrowserFillFieldStatus, BrowserLoginRequestView, BrowserLoginRequester, BrowserRuntimeState,
     BrowserRuntimeStatusView, BrowserTarget, BrowserViewerInputEvent, BrowserViewerView, CapabilityKind,
-    CapabilityMode, HarnessCapabilityRow, HarnessCapabilityState, HarnessEffectiveIntegration,
-    HostCapabilitiesSettings, HostCapabilitiesView, PersistentBrowserKind,
+    CapabilityMode, HarnessCapabilityRow, HarnessCapabilityState, HarnessEffectiveIntegration, HarnessNativeSource,
+    HostCapabilitiesSettings, HostCapabilitiesView, NativeConfigSource, NativeSourceKind, NativeSwitchBehavior,
+    PersistentBrowserKind,
 };
 pub use desktop::{
     DesktopActionDisposition, DesktopAppView, DesktopAvailability, DesktopChord, DesktopErrorCode, DesktopFrame,

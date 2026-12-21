@@ -10,6 +10,8 @@ mod contract_tests;
 pub mod handles;
 mod image;
 mod policy;
+#[cfg(feature = "fault-inject")]
+pub use policy::{allowed_hotkeys, allowed_standalone_keys};
 pub mod preflight;
 pub mod process;
 mod projection;

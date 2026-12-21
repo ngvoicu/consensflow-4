@@ -74,10 +74,16 @@ pub fn allowed_hotkeys(session_class: &str) -> Vec<DesktopChord> {
     if session_class != "macos-aqua" {
         return Vec::new();
     }
-    let primary_mod = DesktopModifier::Cmd;
+    use DesktopModifier::{Cmd, Shift};
     let mut chords = vec![
-        DesktopChord::new(vec![DesktopModifier::Shift], DesktopKey::Tab),
-        DesktopChord::new(vec![primary_mod], DesktopKey::Comma),
+        DesktopChord::new(vec![Shift], DesktopKey::Tab),
+        DesktopChord::new(vec![Shift], DesktopKey::Return),
+        DesktopChord::new(vec![Cmd], DesktopKey::Comma),
+        DesktopChord::new(vec![Cmd], DesktopKey::A),
+        DesktopChord::new(vec![Cmd], DesktopKey::Z),
+        DesktopChord::new(vec![Cmd, Shift], DesktopKey::Z),
+        DesktopChord::new(vec![Cmd], DesktopKey::F),
+        DesktopChord::new(vec![Cmd], DesktopKey::S),
     ];
     for digit in [
         DesktopKey::Digit1,
@@ -90,7 +96,7 @@ pub fn allowed_hotkeys(session_class: &str) -> Vec<DesktopChord> {
         DesktopKey::Digit8,
         DesktopKey::Digit9,
     ] {
-        chords.push(DesktopChord::new(vec![primary_mod], digit));
+        chords.push(DesktopChord::new(vec![Cmd], digit));
     }
     chords
 }
@@ -369,6 +375,13 @@ pub fn helper_key_token(key: DesktopKey) -> &'static str {
         DesktopKey::End => "end",
         DesktopKey::PageUp => "pageup",
         DesktopKey::PageDown => "pagedown",
+        DesktopKey::Backspace => "backspace",
+        // The helper aliases "delete" to backspace (51). Forward Delete is 117.
+        DesktopKey::Delete => "forwarddelete",
+        DesktopKey::A => "a",
+        DesktopKey::F => "f",
+        DesktopKey::S => "s",
+        DesktopKey::Z => "z",
         DesktopKey::Comma => ",",
         DesktopKey::Digit1 => "1",
         DesktopKey::Digit2 => "2",
@@ -552,11 +565,41 @@ mod tests {
     }
 
     #[test]
+    fn editing_keys_and_chords_use_the_correct_helper_tokens() {
+        let keys = allowed_standalone_keys("macos-aqua");
+        for (key, token) in [(DesktopKey::Backspace, "backspace"), (DesktopKey::Delete, "forwarddelete")] {
+            assert!(keys.contains(&key));
+            assert_eq!(helper_key_token(key), token);
+        }
+        let chords = allowed_hotkeys("macos-aqua");
+        for token in ["shift+return", "cmd+a", "cmd+z", "cmd+shift+z", "cmd+f", "cmd+s"] {
+            let chord = chords.iter().find(|c| c.display_chord() == token).unwrap();
+            assert_eq!(helper_chord_token(&chord.modifiers, chord.key), token);
+        }
+        assert!(allowed_hotkeys("windows-interactive").is_empty());
+        assert!(allowed_standalone_keys("linux-x11").is_empty());
+    }
+
+    #[test]
     fn hotkey_allowlist_excludes_dangerous_chords() {
         let chords = allowed_hotkeys("macos-aqua");
         assert!(chords.contains(&DesktopChord::new(vec![DesktopModifier::Cmd], DesktopKey::Comma)));
         assert!(chords.contains(&DesktopChord::new(vec![DesktopModifier::Shift], DesktopKey::Tab)));
-        assert!(!chords.contains(&DesktopChord::new(vec![DesktopModifier::Cmd], DesktopKey::Space)));
+        for forbidden in [
+            "cmd+c",
+            "cmd+v",
+            "cmd+x",
+            "cmd+n",
+            "cmd+q",
+            "cmd+w",
+            "cmd+h",
+            "cmd+m",
+            "cmd+backspace",
+            "cmd+delete",
+            "cmd+space",
+        ] {
+            assert!(!chords.iter().any(|c| c.display_chord() == forbidden), "{forbidden}");
+        }
         assert!(!chords.contains(&DesktopChord::new(vec![DesktopModifier::Ctrl], DesktopKey::Left)));
         assert_eq!(helper_chord_token(&[DesktopModifier::Cmd], DesktopKey::Comma), "cmd+,");
         assert_eq!(helper_chord_token(&[DesktopModifier::Shift], DesktopKey::Tab), "shift+tab");

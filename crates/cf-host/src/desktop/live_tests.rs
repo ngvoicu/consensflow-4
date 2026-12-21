@@ -218,6 +218,9 @@ impl Fixture {
             DesktopOp::PressKey { .. } => Some("plain"),
             DesktopOp::Hotkey { modifiers, .. } if modifiers == &[DesktopModifier::Shift] => Some("shifted"),
             DesktopOp::Hotkey { modifiers, .. } if modifiers == &[DesktopModifier::Cmd] => Some("commanded"),
+            DesktopOp::Hotkey { modifiers, .. } if modifiers == &[DesktopModifier::Cmd, DesktopModifier::Shift] => {
+                Some("command-shifted")
+            }
             DesktopOp::Hotkey { .. } => panic!("unsupported fixture chord"),
             _ => None,
         };
@@ -592,17 +595,20 @@ async fn live_guard_death_after_ack_prevents_down_and_blocks_rearm() {
 async fn live_shortcuts_stop_and_sigkill() {
     // Neutral modifiers are flags on the guarded down, with no separate
     // modifier key to release. Command-2 has no fixture menu binding.
-    for modifier in [None, Some(DesktopModifier::Shift), Some(DesktopModifier::Cmd)] {
+    use DesktopModifier::{Cmd, Shift};
+    for (modifiers, key) in [
+        (vec![], DesktopKey::Tab),
+        (vec![Shift], DesktopKey::Tab),
+        (vec![Cmd], DesktopKey::Digit2),
+        (vec![Cmd, Shift], DesktopKey::Z),
+    ] {
         for stop in [true, false] {
             let fixture = Fixture::open(true).await;
             let window_handle = fixture.window.clone();
-            let op = match modifier {
-                None => DesktopOp::PressKey { window_handle, key: DesktopKey::Tab },
-                Some(flag) => DesktopOp::Hotkey {
-                    window_handle,
-                    modifiers: vec![flag],
-                    key: if flag == DesktopModifier::Shift { DesktopKey::Tab } else { DesktopKey::Digit2 },
-                },
+            let op = if modifiers.is_empty() {
+                DesktopOp::PressKey { window_handle, key }
+            } else {
+                DesktopOp::Hotkey { window_handle, modifiers: modifiers.clone(), key }
             };
             fixture.interrupt(op, stop).await;
             if !stop {

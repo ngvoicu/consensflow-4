@@ -148,6 +148,7 @@ final class Fixture: NSObject, NSApplicationDelegate {
                 case []: record("plain")
                 case [.shift]: record("shifted")
                 case [.command]: record("commanded")
+                case [.command, .shift]: record("command-shifted")
                 default: record("unexpected")
                 }
                 record("key-down")

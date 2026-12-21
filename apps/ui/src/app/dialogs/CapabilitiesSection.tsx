@@ -1,4 +1,4 @@
-import { useEffect, useId, useRef, useState } from "react";
+import { useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from "react";
 import type { BrowserAuthSessionView } from "../../bindings/BrowserAuthSessionView";
 import type { BrowserRuntimeState } from "../../bindings/BrowserRuntimeState";
 import type { BrowserRuntimeStatusView } from "../../bindings/BrowserRuntimeStatusView";
@@ -8,8 +8,10 @@ import type { DesktopReadinessView } from "../../bindings/DesktopReadinessView";
 import type { HarnessCapabilityRow } from "../../bindings/HarnessCapabilityRow";
 import type { HarnessCapabilityState } from "../../bindings/HarnessCapabilityState";
 import type { HarnessEffectiveIntegration } from "../../bindings/HarnessEffectiveIntegration";
+import type { HarnessNativeSource } from "../../bindings/HarnessNativeSource";
 import type { HostCapabilitiesView } from "../../bindings/HostCapabilitiesView";
 import type { HostRequest } from "../../bindings/HostRequest";
+import type { NativeConfigSource } from "../../bindings/NativeConfigSource";
 import type { Bridge } from "../../host/bridge";
 import { insideTheShell, openDesktopControlSettings, openScreenRecordingSettings } from "../../host/tauriShell";
 import { BrowserAuthDialog } from "../browser/BrowserAuthDialog";
@@ -400,11 +402,427 @@ function CoupledNotices({ rows, idle, onSwitchBoth }: { rows: readonly HarnessCa
 }
 
 /**
+ * Display-safe config names for native integration sources, without host or project paths.
+ * `builtIn` has no config file of its own.
+ */
+const NATIVE_CONFIG_NAMES: Record<NativeConfigSource, string | null> = {
+  builtIn: null,
+  claudeJson: ".claude.json",
+  claudeProjectConfig: ".claude.json",
+  claudeSettingsJson: "settings.json",
+  codexConfigToml: "config.toml",
+  piMcpJson: "mcp.json",
+  agyMcpConfigJson: "mcp_config.json",
+  museSettingsJson: "settings.json",
+  museEnv: "MUSE_EXPERIMENTAL_CUA",
+  devinConfigJson: "config.json",
+};
+
+const configNameOf = (source: NativeConfigSource): string | null =>
+  source in NATIVE_CONFIG_NAMES ? NATIVE_CONFIG_NAMES[source] : source;
+
+function switchBehaviorText(source: HarnessNativeSource): string {
+  const config = configNameOf(source.configSource);
+  switch (source.onSwitchToConsensflow) {
+    case "autoDisabled":
+      return "Switching to ConsensFlow turns it off automatically at launch.";
+    case "autoServiceStripped":
+      return "Switching to ConsensFlow strips its browser/desktop trusted services automatically at launch.";
+    case "autoDisabledWhenBothConsensFlow":
+      return "Switching both Browser Use and Computer Use to ConsensFlow turns it off automatically at launch.";
+    case "toolsExcludedServerStarts":
+      return "Switching to ConsensFlow excludes its tools automatically at launch (the server still starts passively, unused).";
+    case "manualDisableRequired":
+      return config
+        ? `Switching to ConsensFlow cannot turn it off automatically — disable or remove it in ${config} first.`
+        : "Switching to ConsensFlow cannot turn it off automatically.";
+    default:
+      return "Switching to ConsensFlow turns it off automatically at launch.";
+  }
+}
+
+function NativeSourceLabel({ source }: { source: HarnessNativeSource }) {
+  const config = configNameOf(source.configSource);
+  const name = (
+    <>
+      <code>{source.name}</code>
+      {source.classifier && source.classifier !== source.name ? ` (${source.classifier})` : null}
+    </>
+  );
+  const configEl = config ? <code>{config}</code> : null;
+  switch (source.kind) {
+    case "builtInAvailable":
+      return (
+        <>
+          Built-in {name} — available on demand, not enabled in {configEl ?? "config"}.
+        </>
+      );
+    case "builtInEnabledGlobal":
+      return source.configSource === "builtIn" ? (
+        <>Built-in {name} (always included).</>
+      ) : (
+        <>
+          Built-in {name} — enabled globally in {configEl ?? "config"}.
+        </>
+      );
+    case "builtInEnabledProject":
+      return (
+        <>
+          Built-in {name} — enabled per-project in {configEl ?? "config"}.
+        </>
+      );
+    case "builtInEnabledEnv":
+      return (
+        <>
+          Built-in {name} — enabled in environment ({configEl ?? <code>MUSE_EXPERIMENTAL_CUA</code>}).
+        </>
+      );
+    case "plugin":
+      return (
+        <>
+          Plugin {name} — enabled in {configEl ?? "config"}.
+        </>
+      );
+    case "personalMcp":
+      return (
+        <>
+          Personal MCP {name} — enabled in {configEl ?? "config"}.
+        </>
+      );
+    default:
+      return name;
+  }
+}
+
+interface NativeTipEntry {
+  key: string;
+  id: string;
+  sources: readonly HarnessNativeSource[];
+}
+
+interface NativeTipPosition {
+  top: number;
+  left: number;
+  placement: "above" | "below";
+}
+
+interface NativeTipTriggerHandlers {
+  tipId: string;
+  setRef: (el: HTMLSpanElement | null) => void;
+  onEnter: () => void;
+  onLeave: () => void;
+  onFocus: () => void;
+  onBlur: () => void;
+  onClick: (target: HTMLSpanElement) => void;
+}
+
+const nativeTipKey = (harness: string, capability: CapabilityKind) => `${harness}:${capability}`;
+const TOOLTIP_LEAVE_MS = 150;
+const TOOLTIP_GAP_PX = 8;
+const TOOLTIP_MARGIN_PX = 12;
+
+function computeTipPosition(trigger: HTMLElement, tip: HTMLElement): NativeTipPosition | null {
+  const triggerRect = trigger.getBoundingClientRect();
+  const scrollBody = trigger.closest(".settings-panel-body");
+  if (scrollBody) {
+    const scrollRect = scrollBody.getBoundingClientRect();
+    if (scrollRect.height > 0 && (triggerRect.bottom < scrollRect.top || triggerRect.top > scrollRect.bottom)) {
+      return null;
+    }
+  }
+  const tipRect = tip.getBoundingClientRect();
+  const vw = window.innerWidth || 1024;
+  const vh = window.innerHeight || 768;
+  const dialogRect = trigger.closest("dialog")?.getBoundingClientRect();
+  const useDialog = dialogRect !== undefined && dialogRect.width > 0 && dialogRect.height > 0;
+  const minLeft = Math.max(TOOLTIP_MARGIN_PX, useDialog ? dialogRect.left + TOOLTIP_MARGIN_PX : TOOLTIP_MARGIN_PX);
+  const maxRight = Math.min(vw - TOOLTIP_MARGIN_PX, useDialog ? dialogRect.right - TOOLTIP_MARGIN_PX : vw - TOOLTIP_MARGIN_PX);
+  const minTop = Math.max(TOOLTIP_MARGIN_PX, useDialog ? dialogRect.top + TOOLTIP_MARGIN_PX : TOOLTIP_MARGIN_PX);
+  const maxBottom = Math.min(vh - TOOLTIP_MARGIN_PX, useDialog ? dialogRect.bottom - TOOLTIP_MARGIN_PX : vh - TOOLTIP_MARGIN_PX);
+
+  const spaceBelow = maxBottom - (triggerRect.bottom + TOOLTIP_GAP_PX);
+  const spaceAbove = triggerRect.top - TOOLTIP_GAP_PX - minTop;
+  const flipAbove = spaceBelow < tipRect.height && spaceAbove >= spaceBelow;
+  const placement: "above" | "below" = flipAbove ? "above" : "below";
+  const rawTop = flipAbove ? triggerRect.top - TOOLTIP_GAP_PX - tipRect.height : triggerRect.bottom + TOOLTIP_GAP_PX;
+  const top = Math.max(minTop, Math.min(rawTop, Math.max(minTop, maxBottom - tipRect.height)));
+  const left = Math.max(minLeft, Math.min(triggerRect.left, Math.max(minLeft, maxRight - tipRect.width)));
+  return { top: Math.round(top), left: Math.round(left), placement };
+}
+
+/**
+ * Manages WCAG 1.4.13 accessible tooltips for Native cells: hoverable (150 ms pointer-leave bridge
+ * into the tooltip), focusable, dismissible via capturing `Escape` before `AppSettingsDialog`, and
+ * positioned in viewport coordinates outside `.capabilities` and `.capability-table` clipping.
+ */
+function useNativeTooltips(entries: readonly NativeTipEntry[], suspended: boolean) {
+  const [openKey, setOpenKey] = useState<string | null>(null);
+  const [position, setPosition] = useState<NativeTipPosition | null>(null);
+  const triggerEls = useRef(new Map<string, HTMLElement>());
+  const tipEls = useRef(new Map<string, HTMLElement>());
+  const hoveredTrigger = useRef<string | null>(null);
+  const hoveredTip = useRef<string | null>(null);
+  const focusedTrigger = useRef<string | null>(null);
+  const leaveTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  const clearLeaveTimer = () => {
+    if (leaveTimer.current !== null) {
+      clearTimeout(leaveTimer.current);
+      leaveTimer.current = null;
+    }
+  };
+
+  const closeNow = () => {
+    hoveredTip.current = null;
+    clearLeaveTimer();
+    setOpenKey(null);
+  };
+
+  const scheduleClose = (key: string) => {
+    clearLeaveTimer();
+    leaveTimer.current = setTimeout(() => {
+      leaveTimer.current = null;
+      if (hoveredTrigger.current !== key && hoveredTip.current !== key && focusedTrigger.current !== key) {
+        setOpenKey((cur) => (cur === key ? null : cur));
+      }
+    }, TOOLTIP_LEAVE_MS);
+  };
+
+  useEffect(() => () => clearLeaveTimer(), []);
+
+  useEffect(() => {
+    if (openKey !== null && (suspended || !entries.some((one) => one.key === openKey))) {
+      hoveredTip.current = null;
+      clearLeaveTimer();
+      setOpenKey(null);
+    }
+  }, [openKey, suspended, entries]);
+
+  useEffect(() => {
+    if (openKey === null) {
+      return;
+    }
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key !== "Escape") {
+        return;
+      }
+      event.preventDefault();
+      event.stopPropagation();
+      hoveredTip.current = null;
+      clearLeaveTimer();
+      setOpenKey(null);
+    };
+    window.addEventListener("keydown", onKeyDown, true);
+    return () => window.removeEventListener("keydown", onKeyDown, true);
+  }, [openKey]);
+
+  useLayoutEffect(() => {
+    if (openKey === null) {
+      setPosition(null);
+      return;
+    }
+    const update = () => {
+      const trigger = triggerEls.current.get(openKey);
+      const tip = tipEls.current.get(openKey);
+      if (!trigger || !tip) {
+        return;
+      }
+      const next = computeTipPosition(trigger, tip);
+      if (next === null) {
+        hoveredTip.current = null;
+        clearLeaveTimer();
+        setOpenKey(null);
+        return;
+      }
+      setPosition((prev) => (prev && prev.top === next.top && prev.left === next.left && prev.placement === next.placement ? prev : next));
+    };
+    update();
+    window.addEventListener("scroll", update, true);
+    window.addEventListener("resize", update);
+    return () => {
+      window.removeEventListener("scroll", update, true);
+      window.removeEventListener("resize", update);
+    };
+  }, [openKey, entries]);
+
+  const entryMap = new Map(entries.map((one) => [one.key, one]));
+
+  const triggerPropsFor = (row: HarnessCapabilityRow | undefined): NativeTipTriggerHandlers | undefined => {
+    if (!row || row.effectiveIntegration !== "native" || !row.nativeSources?.length) {
+      return undefined;
+    }
+    const key = nativeTipKey(row.harness, row.capability);
+    const entry = entryMap.get(key);
+    if (!entry) {
+      return undefined;
+    }
+    return {
+      tipId: entry.id,
+      setRef: (el) => {
+        if (el) {
+          triggerEls.current.set(key, el);
+        } else {
+          triggerEls.current.delete(key);
+        }
+      },
+      onEnter: () => {
+        if (hoveredTip.current !== key) {
+          hoveredTip.current = null;
+        }
+        hoveredTrigger.current = key;
+        clearLeaveTimer();
+        setOpenKey(key);
+      },
+      onLeave: () => {
+        if (hoveredTrigger.current === key) {
+          hoveredTrigger.current = null;
+        }
+        scheduleClose(key);
+      },
+      onFocus: () => {
+        if (hoveredTip.current !== key) {
+          hoveredTip.current = null;
+        }
+        focusedTrigger.current = key;
+        clearLeaveTimer();
+        setOpenKey(key);
+      },
+      onBlur: () => {
+        if (focusedTrigger.current === key) {
+          focusedTrigger.current = null;
+        }
+        if (hoveredTrigger.current !== key && hoveredTip.current !== key) {
+          clearLeaveTimer();
+          setOpenKey((cur) => (cur === key ? null : cur));
+        }
+      },
+      onClick: (target) => {
+        if (hoveredTip.current !== key) {
+          hoveredTip.current = null;
+        }
+        target.focus();
+        clearLeaveTimer();
+        setOpenKey(key);
+      },
+    };
+  };
+
+  const tipPropsFor = (key: string) => ({
+    open: openKey === key,
+    position: openKey === key ? position : null,
+    setRef: (el: HTMLDivElement | null) => {
+      if (el) {
+        tipEls.current.set(key, el);
+      } else {
+        tipEls.current.delete(key);
+      }
+    },
+    onEnter: () => {
+      hoveredTip.current = key;
+      clearLeaveTimer();
+    },
+    onLeave: () => {
+      if (hoveredTip.current === key) {
+        hoveredTip.current = null;
+      }
+      scheduleClose(key);
+    },
+  });
+
+  return { triggerPropsFor, tipPropsFor, closeNow };
+}
+
+/**
+ * Tooltip layer for active Native cells, mounted as a direct child of `.settings-panel` outside
+ * `.capabilities` and `.capability-table`. Each tooltip is rendered upfront so `aria-describedby`
+ * always resolves for assistive technology.
+ */
+function NativeTooltips({
+  entries,
+  tipPropsFor,
+}: {
+  entries: readonly NativeTipEntry[];
+  tipPropsFor: (key: string) => {
+    open: boolean;
+    position: NativeTipPosition | null;
+    setRef: (el: HTMLDivElement | null) => void;
+    onEnter: () => void;
+    onLeave: () => void;
+  };
+}) {
+  if (entries.length === 0) {
+    return null;
+  }
+  return (
+    <div className="capability-native-tips">
+      {entries.map((entry) => {
+        const tip = tipPropsFor(entry.key);
+        const switchNotes = entry.sources.map((source) => switchBehaviorText(source));
+        const sharedSwitch = new Set(switchNotes).size === 1 ? switchNotes[0] : null;
+        const sharedBehavior = sharedSwitch !== null ? entry.sources[0]?.onSwitchToConsensflow : undefined;
+        return (
+          <div
+            key={entry.key}
+            ref={tip.setRef}
+            id={entry.id}
+            role="tooltip"
+            className="capability-native-tip"
+            data-open={tip.open ? "true" : undefined}
+            data-placement={tip.position?.placement}
+            style={tip.position ? { top: `${tip.position.top}px`, left: `${tip.position.left}px` } : undefined}
+            onPointerEnter={tip.onEnter}
+            onMouseEnter={tip.onEnter}
+            onPointerLeave={tip.onLeave}
+            onMouseLeave={tip.onLeave}
+          >
+            {entry.sources.length === 1 && entry.sources[0] ? (
+              <p className="capability-native-tip-item">
+                <span>
+                  <NativeSourceLabel source={entry.sources[0]} />
+                </span>
+              </p>
+            ) : (
+              <ul role="list" className="capability-native-tip-list">
+                {entry.sources.map((source, index) => (
+                  <li key={`${source.name}-${source.kind}-${source.configSource}-${index}`} className="capability-native-tip-item">
+                    <span>
+                      <NativeSourceLabel source={source} />
+                    </span>
+                    {sharedSwitch === null ? (
+                      <span className="capability-native-tip-item-switch" data-behavior={source.onSwitchToConsensflow}>
+                        {switchNotes[index]}
+                      </span>
+                    ) : null}
+                  </li>
+                ))}
+              </ul>
+            )}
+            {sharedSwitch !== null ? (
+              <p className="capability-native-tip-switch" data-behavior={sharedBehavior}>
+                {sharedSwitch}
+              </p>
+            ) : null}
+          </div>
+        );
+      })}
+    </div>
+  );
+}
+
+/**
  * What one harness gets for one capability: the integration, and where it is not what was chosen,
  * why and what to do. Never a mark that it was checked: the checks do not reach every harness
  * alike, so what they covered is said row by row under Details ({@link checkOf}).
  */
-function HarnessCell({ row, column }: { row: HarnessCapabilityRow | undefined; column: string }) {
+function HarnessCell({
+  row,
+  column,
+  tip,
+}: {
+  row: HarnessCapabilityRow | undefined;
+  column: string;
+  tip?: NativeTipTriggerHandlers | undefined;
+}) {
   const attention = row !== undefined && needsAttention(row);
   const fix = row === undefined ? undefined : fixOf(row);
   return (
@@ -414,9 +832,29 @@ function HarnessCell({ row, column }: { row: HarnessCapabilityRow | undefined; c
         {column}
       </span>
       <div className="capability-cell-body">
-        <span className="capability-integration" data-integration={row?.effectiveIntegration ?? "none"}>
-          {row ? integrationName(row.effectiveIntegration) : INTEGRATIONS.none}
-        </span>
+        {tip ? (
+          <span
+            ref={tip.setRef}
+            className="capability-integration"
+            data-integration="native"
+            data-has-tip="true"
+            tabIndex={0}
+            aria-describedby={tip.tipId}
+            onPointerEnter={tip.onEnter}
+            onMouseEnter={tip.onEnter}
+            onPointerLeave={tip.onLeave}
+            onMouseLeave={tip.onLeave}
+            onFocus={tip.onFocus}
+            onBlur={tip.onBlur}
+            onClick={(event) => tip.onClick(event.currentTarget)}
+          >
+            {row ? integrationName(row.effectiveIntegration) : INTEGRATIONS.none}
+          </span>
+        ) : (
+          <span className="capability-integration" data-integration={row?.effectiveIntegration ?? "none"}>
+            {row ? integrationName(row.effectiveIntegration) : INTEGRATIONS.none}
+          </span>
+        )}
         {row?.reason === NO_NATIVE ? <span className="capability-none">none of its own</span> : null}
         {attention ? <p className="capability-problem">{problemOf(row)}</p> : null}
         {fix !== undefined ? <p className="capability-fix">{fix}</p> : null}
@@ -426,7 +864,13 @@ function HarnessCell({ row, column }: { row: HarnessCapabilityRow | undefined; c
 }
 
 /** A row for each harness installed on the host: what it gets for Browser Use and for Computer Use. */
-function HarnessTable({ harnesses }: { harnesses: readonly Harness[] }) {
+function HarnessTable({
+  harnesses,
+  triggerPropsFor,
+}: {
+  harnesses: readonly Harness[];
+  triggerPropsFor: (row: HarnessCapabilityRow | undefined) => NativeTipTriggerHandlers | undefined;
+}) {
   return (
     <div className="capability-table" role="table" aria-label="What each harness uses">
       <div role="row" className="capability-row capability-head">
@@ -447,9 +891,10 @@ function HarnessTable({ harnesses }: { harnesses: readonly Harness[] }) {
               </span>
             ) : null}
           </div>
-          {CAPABILITIES.map((capability) => (
-            <HarnessCell key={capability.kind} row={rows.find((row) => row.capability === capability.kind)} column={capability.column} />
-          ))}
+          {CAPABILITIES.map((capability) => {
+            const cellRow = rows.find((row) => row.capability === capability.kind);
+            return <HarnessCell key={capability.kind} row={cellRow} column={capability.column} tip={triggerPropsFor(cellRow)} />;
+          })}
         </div>
       ))}
     </div>
@@ -700,6 +1145,26 @@ export function CapabilitiesSection({
   const [browserOpen, setBrowserOpen] = useState(false);
   const browserButton = useRef<HTMLButtonElement>(null);
   const probesId = useId();
+  const nativeTipPrefix = useId();
+  const harnesses = useMemo(() => (supported && view !== null ? byHarness(view.rows) : []), [supported, view]);
+  const installed = useMemo(() => harnesses.filter(([, rows]) => rows.some((row) => row.reason !== NOT_INSTALLED)), [harnesses]);
+  const nativeTips = useMemo<NativeTipEntry[]>(() => {
+    const tips: NativeTipEntry[] = [];
+    for (const [harness, rows] of installed) {
+      for (const { kind } of CAPABILITIES) {
+        const cellRow = rows.find((one) => one.capability === kind);
+        if (cellRow?.effectiveIntegration === "native" && cellRow.nativeSources && cellRow.nativeSources.length > 0) {
+          tips.push({
+            key: nativeTipKey(harness, kind),
+            id: `${nativeTipPrefix}-native-${harness}-${kind}`,
+            sources: cellRow.nativeSources,
+          });
+        }
+      }
+    }
+    return tips;
+  }, [installed, nativeTipPrefix]);
+  const { triggerPropsFor, tipPropsFor } = useNativeTooltips(nativeTips, browserOpen);
   /** Shows what the host answered, and tells whoever else goes by it. */
   const took = (answered: HostCapabilitiesView) => {
     setView(answered);
@@ -882,8 +1347,6 @@ export function CapabilitiesSection({
 
   const idle = busy === null && connected;
   const installing = busy?.act === "install" || hostInstalling;
-  const harnesses = byHarness(view.rows);
-  const installed = harnesses.filter(([, rows]) => rows.some((row) => row.reason !== NOT_INSTALLED));
   const absent = harnesses.filter((harness) => !installed.includes(harness)).map(([harness]) => harnessName(harness));
 
   const openLocalSettings = (override: (() => Promise<void>) | undefined, fallback: () => Promise<void>) =>
@@ -954,7 +1417,7 @@ export function CapabilitiesSection({
 
           <CoupledNotices rows={view.rows} idle={idle} onSwitchBoth={() => void save({ browserUse: "consensflow", computerUse: "consensflow" })} />
 
-          {installed.length > 0 ? <HarnessTable harnesses={installed} /> : <p className="dialog-note">{view.rows.length > 0 ? "No harness is installed on this host." : "The host reported no harnesses."}</p>}
+          {installed.length > 0 ? <HarnessTable harnesses={installed} triggerPropsFor={triggerPropsFor} /> : <p className="dialog-note">{view.rows.length > 0 ? "No harness is installed on this host." : "The host reported no harnesses."}</p>}
           {absent.length > 0 ? <p className="capability-absent">Not installed: {absent.join(", ")}</p> : null}
 
           <Diagnostics view={view} harnesses={installed} hostLabel={hostLabel} probesId={probesId} />
@@ -980,6 +1443,8 @@ export function CapabilitiesSection({
           </button>
         </div>
       </footer>
+
+      <NativeTooltips entries={nativeTips} tipPropsFor={tipPropsFor} />
 
       {browserOpen ? (
         <BrowserAuthDialog
