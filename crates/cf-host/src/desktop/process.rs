@@ -4467,7 +4467,10 @@ sleep 60
             }
             assert!(armed.exists(), "worker must receive guard acknowledgement");
             assert!(read_manifest_strict(&manifest).unwrap().unwrap().records[0].release_pending);
-            assert_eq!(cf_process::tree::active_job_processes(worker.kill.tree_root.as_ref().unwrap()), Some(1));
+            // `CREATE_NO_WINDOW` on a console binary may attach a hidden `conhost.exe` inside the
+            // worker's Job Object alongside the worker itself (`1..=2` active processes).
+            let active = cf_process::tree::active_job_processes(worker.kill.tree_root.as_ref().unwrap());
+            assert!(matches!(active, Some(1..=2)), "expected worker (+ optional conhost) in job, got {active:?}");
             if kill_guard {
                 let mut slot = worker.kill.release_guard.lock().unwrap();
                 let child = &mut slot.as_mut().unwrap().child;
@@ -4476,6 +4479,13 @@ sleep 60
             }
             worker.kill.kill_now();
             worker.child.wait().unwrap();
+            if result == "timeout" {
+                // Positively prove the release guard survived `TerminateJobObject` outside the
+                // worker's Job Object before `verify_tree_empty` times out and cleans it up.
+                let mut slot = worker.kill.release_guard.lock().unwrap();
+                let status = slot.as_mut().unwrap().child.try_wait().unwrap();
+                assert!(status.is_none(), "guard must survive worker job termination, exited with {status:?}");
+            }
             let cleared = worker.kill.verify_tree_empty(Duration::from_secs(2));
             if result == OK && !kill_guard {
                 cleared.unwrap();
