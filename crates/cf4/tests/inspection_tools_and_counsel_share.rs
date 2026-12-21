@@ -148,7 +148,9 @@ impl Harness for StandInHarness {
         let grant =
             launch.agent_env.iter().find(|(k, _)| k == "CF4_MEMBER").map(|(_, v)| v.clone()).unwrap_or_default();
         let (named, conversation) = match launch.conversation {
-            Some(Conversation::New { name } | Conversation::TakeUp { name }) => (Named::AsAsked, Some(name.to_owned())),
+            Some(
+                Conversation::New { name } | Conversation::TakeUp { name } | Conversation::TakeUpFile { name, .. },
+            ) => (Named::AsAsked, Some(name.to_owned())),
             None => (Named::NotKept, None),
         };
         let _ =

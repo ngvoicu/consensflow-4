@@ -256,6 +256,7 @@ async fn phase3_cli_mcp_and_workflows_end_to_end() {
         None,
         Some(&slug),
         BoardCall::MemberAdd {
+            session_id: None,
             name: "w2".to_owned(),
             role: MemberRole::Worker,
             tier: Some(Tier::Standard),

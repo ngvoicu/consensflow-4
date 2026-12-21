@@ -278,6 +278,7 @@ pub async fn start_project(client: &HostClient, dir: &Path, name: &str, members:
         args: Vec::new(),
     });
     let call = BoardCall::ProjectStart {
+        sessions: Vec::new(),
         dir: dir.to_string_lossy().into_owned(),
         name: Some(name.to_owned()),
         members: members.collect(),

@@ -131,6 +131,8 @@ pub const MEMBER_MCP_CAPABILITY: &str = "member-mcp";
 /// Only send `BoardCall::ProjectArchive` and `BoardCall::ProjectRestore` to a host advertising
 /// this capability: one from before does not know them.
 pub const PROJECT_ARCHIVE_CAPABILITY: &str = "project-archive";
+/// ProjectStart and MemberAdd accept existing session IDs for standing seats.
+pub const CONTINUE_SESSION_ID_CAPABILITY: &str = "continue-session-id";
 /// Only send `BoardCall::MemorySearch`, `BoardCall::MemorySave`, or optional `memory` on
 /// `TaskFinish` to a host advertising this capability.
 pub const PROJECT_MEMORY_CAPABILITY: &str = "project-memory";

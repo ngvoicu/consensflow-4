@@ -220,6 +220,7 @@ async fn a_save_tells_only_the_seats_whose_roles_rules_changed() {
     }
     // A role new to the team, not read of yet.
     let hire = BoardCall::MemberAdd {
+        session_id: None,
         name: "t1".into(),
         role: MemberRole::Tester,
         tier: Some(Tier::Standard),
@@ -970,6 +971,7 @@ async fn architect_advisor_unified_briefs_views_receipt_replay_and_transition() 
     // 1. Historical receipt with `MemberRole::Advisor` replays cleanly BEFORE retired-role rejection,
     //    while a fresh call with `MemberRole::Advisor` is refused!
     let legacy_call = BoardCall::MemberAdd {
+        session_id: None,
         name: "legacy-ad".to_owned(),
         role: MemberRole::Advisor,
         tier: Some(Tier::Standard),

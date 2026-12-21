@@ -419,6 +419,7 @@ class FixtureLink implements Link {
         "browser-use",
         "computer-use",
         "native-specs",
+        "continue-session-id",
       ],
     },
   };
@@ -749,6 +750,43 @@ class FixtureLink implements Link {
             const project = this.become(request.project, active ? "active" : "closed");
             return project ? { kind: "board", reply: { reply: "projectRestored", project } } : NO_PROJECT;
           }
+          case "harnesses":
+            return {
+              kind: "board",
+              reply: {
+                reply: "harnesses",
+                harnesses: HARNESSES.map((h) => ({
+                  id: h.id,
+                  displayName: h.name,
+                  installed: h.installed,
+                  supportsMcp: h.id !== "agy" && h.id !== "devin",
+                })),
+              },
+            };
+          case "models":
+            return {
+              kind: "board",
+              reply: {
+                reply: "models",
+                harness: request.call.harness,
+                listing: {
+                  models: [
+                    {
+                      id: request.call.harness === "pi" ? "gpt-5.6-luna" : "default",
+                      ...(request.call.harness === "pi" ? { provider: "openai" } : {}),
+                      label: "Default model",
+                      efforts: ["low", "high"],
+                      defaultEffort: "low",
+                      markedDefault: true,
+                    },
+                  ],
+                  readAt: Date.now(),
+                  freshness: { state: "fresh" },
+                  how: "preview",
+                },
+                read: `preview.${request.call.harness}`,
+              },
+            };
           case "globalRulesGet":
             return { kind: "board", reply: { reply: "globalRules", settings: RULES_VIEW } };
           case "inbox":

@@ -123,6 +123,7 @@ impl HostIdentity {
             "message-revise".to_owned(),
             "task-outcomes".to_owned(),
             PROJECT_ARCHIVE_CAPABILITY.to_owned(),
+            cf_proto::CONTINUE_SESSION_ID_CAPABILITY.to_owned(),
             MEMBER_MCP_CAPABILITY.to_owned(),
             PROJECT_MEMORY_CAPABILITY.to_owned(),
             TASK_CHECKS_CAPABILITY.to_owned(),

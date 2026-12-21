@@ -5,6 +5,7 @@ import type { BrowserDiagnosticKind } from "./BrowserDiagnosticKind";
 import type { BrowserTarget } from "./BrowserTarget";
 import type { DesktopOp } from "./DesktopOp";
 import type { MemberRole } from "./MemberRole";
+import type { MemberSessionSpec } from "./MemberSessionSpec";
 import type { MemberSpec } from "./MemberSpec";
 import type { MemoryAttempt } from "./MemoryAttempt";
 import type { MemoryBasis } from "./MemoryBasis";
@@ -27,7 +28,7 @@ import type { Tier } from "./Tier";
 /**
  * One call on the board. Who may make it is the board's rule, not the caller's claim.
  */
-export type BoardCall = { "call": "projectLookup", dir: string, } | { "call": "projectList" } | { "call": "projectResume" } | { "call": "projectClose" } | { "call": "projectArchive" } | { "call": "projectRestore" } | { "call": "projectStart", dir: string, name: string | null, members: Array<MemberSpec>, specs?: SpecsOverride, } | { "call": "projectRename", name: string, } | { "call": "projectDescribe", description: string, } | { "call": "projectAutoQuotaRecovery", enabled: boolean, } | { "call": "projectRemove" } | { "call": "harnesses" } | { "call": "models", harness: string, refresh: boolean, } | { "call": "memberAdd", name: string, role: MemberRole, 
+export type BoardCall = { "call": "projectLookup", dir: string, } | { "call": "projectList" } | { "call": "projectResume" } | { "call": "projectClose" } | { "call": "projectArchive" } | { "call": "projectRestore" } | { "call": "projectStart", dir: string, name: string | null, members: Array<MemberSpec>, sessions?: Array<MemberSessionSpec>, specs?: SpecsOverride, } | { "call": "projectRename", name: string, } | { "call": "projectDescribe", description: string, } | { "call": "projectAutoQuotaRecovery", enabled: boolean, } | { "call": "projectRemove" } | { "call": "harnesses" } | { "call": "models", harness: string, refresh: boolean, } | { "call": "memberAdd", name: string, role: MemberRole, 
 /**
  * For a member that takes tasks: its work tier; standard when none is named.
  */
@@ -39,7 +40,7 @@ effort: string | null,
 /**
  * The read of the harness's models the model was picked from.
  */
-read: string | null, args: Array<string>, } | { "call": "memberChange", name: string, 
+read: string | null, session_id?: string, args: Array<string>, } | { "call": "memberChange", name: string, 
 /**
  * Optional replacement handle when renaming a team member alongside (or without) a
  * harness/model change. Omitted / `None` leaves `name` unchanged.

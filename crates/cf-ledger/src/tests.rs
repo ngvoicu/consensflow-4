@@ -390,7 +390,7 @@ fn a_row_written_after_its_terminal_was_marked_ended_by_a_host_is_marked_too() {
 fn fresh_database_uses_the_current_schema_and_reopens_without_rewriting_rows() {
     let tmp = tempfile::tempdir().unwrap();
     let path = tmp.path().join("board.sqlite3");
-    assert_eq!(SCHEMA_VERSION, 48);
+    assert_eq!(SCHEMA_VERSION, 49);
     assert!(inspect_readonly(&path).is_err());
     assert!(!path.exists());
     let store = Ledger::open(&path).unwrap();
@@ -399,7 +399,7 @@ fn fresh_database_uses_the_current_schema_and_reopens_without_rewriting_rows() {
     drop(store);
     for generation in 2..=3 {
         let health = inspect_readonly(&path).unwrap();
-        assert_eq!((health.schema_version, health.expected_schema_version), (48, 48));
+        assert_eq!((health.schema_version, health.expected_schema_version), (49, 49));
         assert!(health.integrity_ok, "{}", health.integrity_detail);
         let store = Ledger::open(&path).unwrap();
         assert_eq!(store.host_open(), generation);
@@ -413,7 +413,7 @@ fn fresh_database_uses_the_current_schema_and_reopens_without_rewriting_rows() {
 #[test]
 fn incompatible_database_versions_are_rejected_without_changing_the_file_or_its_wal() {
     let tmp = tempfile::tempdir().unwrap();
-    for version in [0, 21, 46, 47, 49, 99] {
+    for version in [0, 21, 46, 47, 48, 50, 99] {
         for wal in [false, true] {
             let path = tmp.path().join(format!("board-{version}-{wal}.sqlite3"));
             let conn = Connection::open(&path).unwrap();
@@ -434,14 +434,146 @@ fn incompatible_database_versions_are_rejected_without_changing_the_file_or_its_
             for open in [Ledger::open, Ledger::open_beside_its_host] {
                 let error = open(&path).err().expect("opened an incompatible database");
                 if version < SCHEMA_VERSION {
-                    assert!(matches!(error, LedgerError::Older { found, known: 48 } if found == version));
+                    assert!(matches!(error, LedgerError::Older { found, known: 49 } if found == version));
                     assert!(error.to_string().contains("board.sqlite3"), "{error}");
                 } else {
-                    assert!(matches!(error, LedgerError::Newer { found, known: 48 } if found == version));
+                    assert!(matches!(error, LedgerError::Newer { found, known: 49 } if found == version));
                 }
                 assert!(contents() == before, "changed schema {version} database or WAL (wal={wal})");
             }
         }
+    }
+}
+
+#[test]
+fn layout_48_upgrades_once_and_preserves_every_existing_row() {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("board.sqlite3");
+    let conn = Connection::open(&path).unwrap();
+    conn.execute_batch(include_str!("../tests/fixtures/layout-48.sql")).unwrap();
+    conn.execute_batch(
+        "INSERT INTO projects (id, slug, name, dir, created_at_ms) VALUES (1, 'one', 'One', '/one', 1);
+         INSERT INTO members (id, project_id, name, role, harness, args, pass, created_at_ms)
+             VALUES (1, 1, 'chief', 'chief', 'pi', '[]', 'p-1', 1);
+         INSERT INTO conversations (member_id, task_id, harness, name) VALUES (1, 0, 'pi', 'kept');
+         PRAGMA user_version = 48;",
+    )
+    .unwrap();
+    let before = rows_of(&conn);
+    drop(conn);
+    assert!(matches!(Ledger::open_beside_its_host(&path), Err(LedgerError::Older { found: 48, .. })));
+    for _ in 0..2 {
+        let ledger = Ledger::open(&path).unwrap();
+        let conn = ledger.conn();
+        assert_eq!(conn.query_row("PRAGMA user_version", [], |row| row.get::<_, i64>(0)).unwrap(), 49);
+        assert_eq!(layout_of(&conn), layout_of(&Ledger::in_memory().unwrap().conn()));
+        assert!(!conn.prepare("PRAGMA foreign_key_check").unwrap().exists([]).unwrap());
+        assert!(!conn.prepare("SELECT 1 FROM external_sessions").unwrap().exists([]).unwrap());
+        let mut after = rows_of(&conn);
+        assert!(!conn.prepare("SELECT 1 FROM retired_session_boundaries").unwrap().exists([]).unwrap());
+        after.retain(|(table, _)| !matches!(table.as_str(), "external_sessions" | "retired_session_boundaries"));
+        assert_eq!(after, before);
+    }
+    let backups: Vec<_> = std::fs::read_dir(tmp.path())
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .filter(|p| p.file_name().unwrap().to_string_lossy().starts_with("board.sqlite3.pre-49-"))
+        .collect();
+    assert_eq!(backups.len(), 1);
+    assert_eq!(inspect_readonly(&backups[0]).unwrap().schema_version, 48);
+    assert_eq!(rows_of(&Connection::open(&backups[0]).unwrap()), before);
+}
+
+#[test]
+fn external_session_claim_survives_stop_archive_and_restart_until_released() {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("board.sqlite3");
+    let store = Ledger::open(&path).unwrap();
+    let project = store.project_add("one", "One", "/shared", 1).unwrap();
+    let other = store.project_add("two", "Two", "/shared", 2).unwrap();
+    let chief = store.member_add(&member(project.id, "chief", MemberRole::Chief, "one"), 3).unwrap().id;
+    let peer = store.member_add(&member(other.id, "peer", MemberRole::Counsel, "two"), 3).unwrap().id;
+    let session = ExternalSession {
+        harness: "pi".into(),
+        session_id: "abc".into(),
+        locator: Some("/sessions/one abc.jsonl".into()),
+        history_boundary: Some(r#"{"offset":100}"#.into()),
+        created_at_ms: 4,
+    };
+    assert!(store.external_session_set(999, &session).is_err());
+    store.external_session_set(chief, &session).unwrap();
+    assert_eq!(store.external_session_find_claim("pi", "abc").unwrap(), Some(chief));
+    store.conversation_set(chief, None, "pi", "abc", 4).unwrap();
+    for task in [Some(18), None] {
+        assert!(matches!(store.conversation_set(peer, task, "pi", "abc", 5), Err(LedgerError::SessionClaimed)));
+        assert!(store.conversation_of(peer, task).unwrap().is_none());
+    }
+    assert!(matches!(store.conversation_set(chief, None, "pi", "other", 5), Err(LedgerError::SessionClaimed)));
+    store.member_set_stopped(chief, true).unwrap();
+    store.project_set_archived(project.id, Some(5)).unwrap();
+    drop(store);
+
+    let store = Ledger::open(&path).unwrap();
+    assert_eq!(store.external_session_get(chief).unwrap().as_ref(), Some(&session));
+    assert_eq!(store.external_session_find_claim("pi", "abc").unwrap(), Some(chief));
+    assert_eq!(store.external_session_find_claim("devin", "abc").unwrap(), None);
+    assert!(matches!(store.external_session_set(peer, &session), Err(LedgerError::SessionClaimed)));
+    assert_eq!(store.external_session_get(peer).unwrap(), None);
+    store.project_set_archived(project.id, None).unwrap();
+    store.member_set_stopped(chief, false).unwrap();
+    store.switch_clear(chief).unwrap();
+    assert!(store.external_session_get(chief).unwrap().is_some());
+    store.conversations_forget_for_member(chief).unwrap();
+    assert_eq!(store.external_session_get(chief).unwrap(), None);
+    assert_eq!(store.session_boundary(chief, "pi", "abc").unwrap().as_ref(), Some(&session));
+    assert_eq!(store.external_session_find_claim("pi", "abc").unwrap(), None);
+
+    let task = store.task_add(other.id, "Work", "", 5).unwrap();
+    store.conversation_set(peer, Some(task.id), "pi", "task-record", 5).unwrap();
+    store.conversation_archive_for_task(task.id, 6, false).unwrap();
+    let task_record = ExternalSession { session_id: "task-record".into(), ..session.clone() };
+    assert_eq!(store.external_session_find_claim("pi", "task-record").unwrap(), Some(peer));
+    assert!(matches!(store.external_session_set(chief, &task_record), Err(LedgerError::SessionClaimed)));
+    store.conversation_set(chief, None, "pi", "abc", 6).unwrap();
+    assert!(matches!(store.external_session_set(peer, &session), Err(LedgerError::SessionClaimed)));
+    store.conversation_forget(chief, None).unwrap();
+    store.external_session_set(peer, &session).unwrap();
+    // A copy in flight from before the release cannot follow the new owner.
+    let lines = [said(Sayer::Agent, "peer only", None)];
+    let late = SaidCopy { conversation: "abc", ..copy(chief, Some(&lines), true, None) };
+    assert_eq!(store.said_copy(&late, 7).unwrap(), 0);
+    assert!(store.said_of(chief).unwrap().is_empty());
+    let updated = ExternalSession { locator: None, history_boundary: None, ..session.clone() };
+    assert!(matches!(store.external_session_set(peer, &updated), Err(LedgerError::SessionClaimed)));
+    assert_eq!(store.external_session_get(peer).unwrap().as_ref(), Some(&session));
+    store.member_leave(peer, 6).unwrap();
+    assert_eq!(store.external_session_get(peer).unwrap(), None);
+    let updated = ExternalSession { session_id: "new-id".into(), ..updated };
+    store.conversation_set(chief, None, "pi", "new-id", 7).unwrap();
+    assert!(matches!(store.external_session_set(chief, &updated), Err(LedgerError::SessionClaimed)));
+    store.conversation_forget(chief, None).unwrap();
+    store.external_session_set(chief, &updated).unwrap();
+    store.project_remove(project.id).unwrap();
+    assert_eq!(store.external_session_find_claim("pi", "abc").unwrap(), None);
+}
+
+#[test]
+fn imported_summaries_never_reach_the_database_on_full_or_partial_copies() {
+    let (store, chief) = a_chief();
+    let session = ExternalSession {
+        harness: "pi".into(),
+        session_id: "c1".into(),
+        locator: None,
+        history_boundary: Some("boundary".into()),
+        created_at_ms: 1,
+    };
+    store.external_session_set(chief, &session).unwrap();
+    let lines = [said(Sayer::Summary, "private", None), said(Sayer::Agent, "public", None)];
+    for from_start in [true, false] {
+        store.said_copy(&copy(chief, Some(&lines), from_start, None), 2).unwrap();
+        assert_eq!(words(&store, chief), ["public"]);
+        assert!(!store.conn().prepare("SELECT 1 FROM said WHERE text = 'private'").unwrap().exists([]).unwrap());
+        store.external_session_clear(chief).unwrap();
     }
 }
 
@@ -481,10 +613,10 @@ fn a_layout_47_board_is_upgraded_with_its_leads_and_their_messages_deleted() {
 
     let store = Ledger::open(&path).unwrap();
     let conn = store.conn();
-    assert_eq!(conn.query_row("PRAGMA user_version", [], |row| row.get::<_, i64>(0)).unwrap(), 48);
+    assert_eq!(conn.query_row("PRAGMA user_version", [], |row| row.get::<_, i64>(0)).unwrap(), 49);
     assert!(!conn.prepare("PRAGMA foreign_key_check").unwrap().exists([]).unwrap());
     let fresh = Ledger::in_memory().unwrap();
-    assert_eq!(layout_of(&conn), layout_of(&fresh.conn()), "upgraded 47 -> 48 DDL must match fresh layout 48");
+    assert_eq!(layout_of(&conn), layout_of(&fresh.conn()), "upgraded 47 -> 49 DDL must match fresh layout 49");
     let count = |sql: &str| conn.query_row(sql, [], |row| row.get::<_, i64>(0)).unwrap();
     assert_eq!(count("SELECT COUNT(*) FROM members WHERE role = 'lead'"), 0);
     assert_eq!(count("SELECT COUNT(*) FROM messages"), 1);
@@ -510,7 +642,7 @@ fn a_layout_47_board_is_upgraded_with_its_leads_and_their_messages_deleted() {
     let backups: Vec<_> = std::fs::read_dir(tmp.path())
         .unwrap()
         .filter_map(|entry| entry.ok().map(|e| e.file_name().to_string_lossy().into_owned()))
-        .filter(|name| name.starts_with("board.sqlite3.pre-48-"))
+        .filter(|name| name.starts_with("board.sqlite3.pre-49-"))
         .collect();
     assert_eq!(backups.len(), 1, "{backups:?}");
     let backup = Connection::open(tmp.path().join(&backups[0])).unwrap();
@@ -521,7 +653,7 @@ fn a_layout_47_board_is_upgraded_with_its_leads_and_their_messages_deleted() {
 }
 
 #[test]
-fn a_layout_46_board_upgrades_through_47_to_48_with_backup_blocks_and_exact_schema_objects() {
+fn a_layout_46_board_upgrades_through_47_and_48_to_49_with_backup_blocks_and_exact_schema_objects() {
     let tmp = tempfile::tempdir().unwrap();
     let path = tmp.path().join("board.sqlite3");
     {
@@ -581,7 +713,7 @@ fn a_layout_46_board_upgrades_through_47_to_48_with_backup_blocks_and_exact_sche
 
     let store = Ledger::open(&path).unwrap();
     let conn = store.conn();
-    assert_eq!(conn.query_row("PRAGMA user_version", [], |row| row.get::<_, i64>(0)).unwrap(), 48);
+    assert_eq!(conn.query_row("PRAGMA user_version", [], |row| row.get::<_, i64>(0)).unwrap(), 49);
     assert!(!conn.prepare("PRAGMA foreign_key_check").unwrap().exists([]).unwrap());
     assert_eq!(conn.query_row("PRAGMA integrity_check", [], |r| r.get::<_, String>(0)).unwrap(), "ok");
     let normalize_ddl = |ddl: Vec<String>| -> Vec<String> {
@@ -591,7 +723,7 @@ fn a_layout_46_board_upgrades_through_47_to_48_with_backup_blocks_and_exact_sche
     assert_eq!(
         normalize_ddl(layout_of(&conn)),
         normalize_ddl(layout_of(&fresh.conn())),
-        "upgraded 46 -> 48 DDL must match fresh layout 48"
+        "upgraded 46 -> 49 DDL must match fresh layout 49"
     );
     let count = |sql: &str| conn.query_row(sql, [], |row| row.get::<_, i64>(0)).unwrap();
     assert_eq!(count("SELECT COUNT(*) FROM members WHERE role = 'lead'"), 0);
@@ -615,9 +747,10 @@ fn a_layout_46_board_upgrades_through_47_to_48_with_backup_blocks_and_exact_sche
         ]
     );
     // Worker refusal and Chief standing refusal became active member_blocks incidents; backup's task was cancelled cleanly.
-    let block = store.member_block(4).unwrap().expect("worker block preserved across 46 -> 47 -> 48");
+    let block = store.member_block(4).unwrap().expect("worker block preserved across 46 -> 47 -> 48 -> 49");
     assert_eq!((block.task_id, block.provider_reset_ms), (Some(4), Some(9000)));
-    let chief_block = store.member_block(1).unwrap().expect("chief standing block preserved across 46 -> 47 -> 48");
+    let chief_block =
+        store.member_block(1).unwrap().expect("chief standing block preserved across 46 -> 47 -> 48 -> 49");
     assert_eq!((chief_block.task_id, chief_block.told), (None, true));
     assert_eq!(store.task(1).unwrap().unwrap().state, TaskState::Finished);
     assert_eq!(store.task(2).unwrap().unwrap().state, TaskState::Finished);
@@ -626,18 +759,18 @@ fn a_layout_46_board_upgrades_through_47_to_48_with_backup_blocks_and_exact_sche
     assert_eq!(store.specs_list(1, None).unwrap().len(), 1);
     assert_eq!(store.memory_current_for_project(1, 10).unwrap().len(), 1);
 
-    // Backup file captured pre-48 layout 46 intact.
+    // Backup file captured pre-49 layout 46 intact.
     let backups: Vec<_> = std::fs::read_dir(tmp.path())
         .unwrap()
         .filter_map(|entry| entry.ok().map(|e| e.file_name().to_string_lossy().into_owned()))
-        .filter(|name| name.starts_with("board.sqlite3.pre-48-"))
+        .filter(|name| name.starts_with("board.sqlite3.pre-49-"))
         .collect();
     assert_eq!(backups.len(), 1, "{backups:?}");
     let backup = Connection::open(tmp.path().join(&backups[0])).unwrap();
     assert_eq!(backup.query_row("PRAGMA user_version", [], |row| row.get::<_, i64>(0)).unwrap(), 46);
     assert_eq!(backup.query_row("SELECT COUNT(*) FROM members", [], |row| row.get::<_, i64>(0)).unwrap(), 8);
     drop(store);
-    assert!(Ledger::open(&path).is_ok(), "a second open of the upgraded 46 -> 48 board");
+    assert!(Ledger::open(&path).is_ok(), "a second open of the upgraded 46 -> 49 board");
 }
 
 #[test]
@@ -664,7 +797,7 @@ fn a_layout_46_board_with_backup_of_chief_fails_without_modifying_the_database_o
     let leftovers: Vec<_> = std::fs::read_dir(tmp.path())
         .unwrap()
         .filter_map(|e| e.ok().map(|e| e.file_name().to_string_lossy().into_owned()))
-        .filter(|name| name.starts_with("board.sqlite3.pre-48-"))
+        .filter(|name| name.starts_with("board.sqlite3.pre-49-"))
         .collect();
     assert!(leftovers.is_empty(), "failed upgrade must not leave backup behind: {leftovers:?}");
 }
@@ -790,16 +923,18 @@ fn upgrade_to_48_repairs_stranded_queued_and_waiting_worker_tasks_and_finalizes_
 }
 
 #[test]
-fn corrupt_or_incomplete_layout_46_and_47_and_vacuum_failure_leave_db_and_wal_untouched() {
+fn corrupt_or_incomplete_layouts_and_vacuum_failure_leave_db_and_wal_untouched() {
     let wal_seed = |path: &std::path::Path, from: i64, extra_sql: &str| {
         let conn = Connection::open(path).unwrap();
         conn.pragma_update(None, "journal_mode", "WAL").unwrap();
         conn.set_db_config(rusqlite::config::DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, true).unwrap();
-        if from == 46 {
-            conn.execute_batch(include_str!("../tests/fixtures/layout-46.sql")).unwrap();
-        } else {
-            conn.execute_batch(include_str!("../tests/fixtures/layout-47.sql")).unwrap();
-        }
+        conn.execute_batch(match from {
+            46 => include_str!("../tests/fixtures/layout-46.sql"),
+            47 => include_str!("../tests/fixtures/layout-47.sql"),
+            48 => include_str!("../tests/fixtures/layout-48.sql"),
+            _ => unreachable!(),
+        })
+        .unwrap();
         conn.execute_batch(extra_sql).unwrap();
         conn.pragma_update(None, "user_version", from).unwrap();
     };
@@ -808,7 +943,7 @@ fn corrupt_or_incomplete_layout_46_and_47_and_vacuum_failure_leave_db_and_wal_un
         (std::fs::read(path).unwrap(), std::fs::read(&wal).ok())
     };
 
-    for from in [46_i64, 47_i64] {
+    for from in [46_i64, 47_i64, 48_i64] {
         // 1) Missing required table (`task_checks`)
         let tmp = tempfile::tempdir().unwrap();
         let path = tmp.path().join("board.sqlite3");
@@ -906,7 +1041,7 @@ fn corrupt_or_incomplete_layout_46_and_47_and_vacuum_failure_leave_db_and_wal_un
         let stage_leftovers: Vec<_> = std::fs::read_dir(tmp.path())
             .unwrap()
             .filter_map(|e| e.ok().map(|e| e.file_name().to_string_lossy().into_owned()))
-            .filter(|name| name.contains(".cf4-pre48-stage-"))
+            .filter(|name| name.contains(".cf4-pre49-stage-"))
             .collect();
         assert!(stage_leftovers.is_empty(), "no staging leftovers: {stage_leftovers:?}");
     }
@@ -1944,7 +2079,7 @@ fn role_rules(role: MemberRole, text: &str) -> cf_proto::RoleRules {
 /// opened again, empty blocks left out of the row, and read back in canonical form.
 #[test]
 fn global_rules_read_empty_until_written_and_back_in_role_order() {
-    assert_eq!(crate::schema::SCHEMA_VERSION, 48);
+    assert_eq!(crate::schema::SCHEMA_VERSION, 49);
     let tmp = tempfile::tempdir().unwrap();
     let path = tmp.path().join("board.sqlite3");
     {
@@ -2900,7 +3035,7 @@ fn legacy_advisor_rows_reopen_without_rewrite_and_pool_in_slots_and_holds() {
     let path = tmp.path().join("board.sqlite3");
     {
         let store = Ledger::open(&path).unwrap();
-        assert_eq!(SCHEMA_VERSION, 48);
+        assert_eq!(SCHEMA_VERSION, 49);
         let project = store.project_add("demo", "Demo", "/demo", 1).unwrap();
         store
             .member_add(
@@ -3435,7 +3570,7 @@ fn mixed_architect_advisor_store_reopens_every_row_and_state_as_written() {
     };
 
     let store = Ledger::open(&path).unwrap();
-    assert_eq!(SCHEMA_VERSION, 48);
+    assert_eq!(SCHEMA_VERSION, 49);
     let members = store.all_members_in_project(project_id).unwrap();
     assert_eq!(members, written.0);
     for member in &members {
@@ -4315,7 +4450,7 @@ fn native_specs_crud_isolation_criteria_recheck_links_pause_wins_and_cleanup() {
 }
 
 #[test]
-fn quota_thresholds_are_sorted_independent_and_persistent_on_schema_48() {
+fn quota_thresholds_are_sorted_independent_and_persistent_on_schema_49() {
     use cf_proto::QuotaThresholdRule;
 
     let tmp = tempfile::tempdir().unwrap();
@@ -4342,8 +4477,8 @@ fn quota_thresholds_are_sorted_independent_and_persistent_on_schema_48() {
     }
     let store = Ledger::open(&path).unwrap();
     assert_eq!(store.quota_thresholds().unwrap(), [home, work]);
-    assert_eq!(SCHEMA_VERSION, 48);
-    assert_eq!(store.conn().query_row("PRAGMA user_version", [], |row| row.get::<_, i64>(0)).unwrap(), 48);
+    assert_eq!(SCHEMA_VERSION, 49);
+    assert_eq!(store.conn().query_row("PRAGMA user_version", [], |row| row.get::<_, i64>(0)).unwrap(), 49);
 }
 
 #[test]

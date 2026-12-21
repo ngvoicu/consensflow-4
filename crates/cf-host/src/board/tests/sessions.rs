@@ -36,6 +36,7 @@ async fn a2_04_a_switch_onto_the_same_runs_is_a_new_session_that_preserves_histo
     let rt = make_runtime(tmp.path(), Arc::clone(&clock));
 
     let start = BoardCall::ProjectStart {
+        sessions: Vec::new(),
         dir: tmp.path().to_string_lossy().into_owned(),
         name: Some("p".into()),
         members: vec![spec("chief", MemberRole::Chief, "mock")],
@@ -477,7 +478,7 @@ async fn a2_04_after_task_launch_takes_up_archived_conversation_and_persists_it_
         }
         fn launch(&self, member: &MemberLaunch<'_>) -> LaunchSpec {
             let tag = match member.conversation {
-                Some(Conversation::TakeUp { name }) => format!("takeup:{name}"),
+                Some(Conversation::TakeUp { name } | Conversation::TakeUpFile { name, .. }) => format!("takeup:{name}"),
                 Some(Conversation::New { name }) => format!("new:{name}"),
                 None => "none".to_owned(),
             };
@@ -984,6 +985,7 @@ async fn designer_model_validation_and_prefetch_match_other_task_takers() {
     designer.tier = Some(Tier::Standard);
     designer.model = Some("unknown".into());
     let start = BoardCall::ProjectStart {
+        sessions: Vec::new(),
         dir: tmp.path().to_string_lossy().into_owned(),
         name: None,
         members: vec![spec("chief", MemberRole::Chief, "mock"), designer],
@@ -1000,6 +1002,7 @@ async fn designer_model_validation_and_prefetch_match_other_task_takers() {
             None,
             None,
             BoardCall::MemberAdd {
+                session_id: None,
                 name: name.into(),
                 role: MemberRole::Designer,
                 tier: Some(Tier::Standard),
@@ -1918,10 +1921,14 @@ fn check_fresh_history(missing: bool) {
     ledger.said_copy(&copy, 130).unwrap();
     let record = Path::new(&p.dir).join("old");
     std::fs::write(&record, "Keep the amber label.\nAmber label retained.").unwrap();
-    assert_eq!(rt.check_conversation_off_turn(key), Some(("old".into(), true)));
+    assert!(
+        matches!(rt.check_conversation_off_turn(key),Some(lifecycle::ConvCheck::Checked(name,true)) if name=="old")
+    );
     if missing {
         std::fs::remove_file(record).unwrap();
-        assert_eq!(rt.check_conversation_off_turn(key), Some(("old".into(), false)));
+        assert!(
+            matches!(rt.check_conversation_off_turn(key),Some(lifecycle::ConvCheck::Checked(name,false)) if name=="old")
+        );
     }
 
     let check_history = |stage: &str| {
@@ -2450,6 +2457,7 @@ pub(super) mod standing_resume {
             let dir = tmp.path().join("replacement");
             std::fs::create_dir(&dir).unwrap();
             let call = BoardCall::ProjectStart {
+                sessions: Vec::new(),
                 dir: dir.to_string_lossy().into_owned(),
                 name: None,
                 specs: None,
@@ -2712,6 +2720,7 @@ pub(super) mod standing_resume {
             match case {
                 "rehired" => {
                     let add = BoardCall::MemberAdd {
+                        session_id: None,
                         name,
                         role: MemberRole::Worker,
                         tier: Some(Tier::Standard),

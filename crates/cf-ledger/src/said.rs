@@ -127,14 +127,23 @@ impl Ledger {
         name: &str,
         now_ms: u64,
     ) -> Result<(), LedgerError> {
-        self.exec(
-            "INSERT INTO conversations (member_id, task_id, harness, name, began_at_ms) VALUES (?1, ?2, ?3, ?4, ?5)
+        self.atomic(|| {
+            if self.imported_elsewhere(member_id, harness, name)?
+                || self
+                    .external_session_get(member_id)?
+                    .is_some_and(|session| task.is_some() || session.harness != harness || session.session_id != name)
+            {
+                return Err(LedgerError::SessionClaimed);
+            }
+            self.exec(
+                "INSERT INTO conversations (member_id, task_id, harness, name, began_at_ms) VALUES (?1, ?2, ?3, ?4, ?5)
              ON CONFLICT (member_id, task_id) DO UPDATE SET harness = excluded.harness,
                  name = excluded.name,
                  began_at_ms = CASE WHEN conversations.harness = excluded.harness AND conversations.name = excluded.name
                      THEN conversations.began_at_ms ELSE excluded.began_at_ms END",
-            params![member_id, task.unwrap_or(NO_TASK), harness, name, ms(now_ms)],
-        )
+                params![member_id, task.unwrap_or(NO_TASK), harness, name, ms(now_ms)],
+            )
+        })
     }
 
     /// What the terminal that took a member's conversation was last started on: its model and
@@ -307,7 +316,11 @@ impl Ledger {
     /// Forgets every conversation of a member: it is changed to another harness or model, and
     /// starts afresh.
     pub fn conversations_forget_for_member(&self, member_id: i64) -> Result<(), LedgerError> {
-        self.exec("DELETE FROM conversations WHERE member_id = ?1", [member_id])
+        // Release the import when a switch actually commits, never when one is merely queued.
+        self.atomic(|| {
+            self.external_session_clear(member_id)?;
+            self.exec("DELETE FROM conversations WHERE member_id = ?1", [member_id])
+        })
     }
 
     /// Keeps a conversation that ended (by a Switch, task accept/cancel, or failover), for History
@@ -372,10 +385,17 @@ impl Ledger {
     /// (`O(L log L)` instead of `O(L^2)` per-line SQL scans, `ARCH-25`).
     pub fn said_copy(&self, copy: &SaidCopy<'_>, now_ms: u64) -> Result<usize, LedgerError> {
         self.atomic(|| {
+            if self.imported_elsewhere(copy.member_id, copy.harness, copy.conversation)? {
+                return Ok(0);
+            }
             let conn = self.conn();
             let key = params![copy.member_id, copy.harness, copy.conversation];
             let mut changed = 0;
             if let Some(lines) = copy.lines {
+                // A compaction appended after import may summarize private turns from
+                // before it. This applies to every capture path, including late exports.
+                let imported = self.session_boundary(copy.member_id, copy.harness, copy.conversation)?.is_some();
+                let lines = lines.iter().filter(|line| !imported || line.who != Sayer::Summary);
                 // Single pass load of all existing rows for this conversation.
                 let rows: Vec<SaidRow> = conn
                     .prepare_cached(
@@ -409,7 +429,9 @@ impl Ledger {
                     held_pairs.sort_by_key(|(p, _)| *p);
                     let mut held_now = held_pairs.len();
 
-                    for (place, line) in lines.iter().enumerate() {
+                    let mut kept = 0;
+                    for (place, line) in lines.enumerate() {
+                        kept = place + 1;
                         let at_place = held_pairs.get(place).filter(|_| place < held_now);
                         match at_place {
                             Some((_, row)) if row.who == line.who.code() && row.text == line.text => {}
@@ -463,8 +485,8 @@ impl Ledger {
                             }
                         }
                     }
-                    if held_now > lines.len() {
-                        said_apart_from(&conn, copy, lines.len())?;
+                    if held_now > kept {
+                        said_apart_from(&conn, copy, kept)?;
                     }
                 } else {
                     let mut existing: HashSet<LineKey> =
@@ -525,11 +547,13 @@ impl Ledger {
             "SELECT id, who, text, at_ms FROM said WHERE member_id = ?1 AND harness = ?2 AND conversation = ?3 ORDER BY id",
         )?;
         for one in &mut conversations {
+            // Protect reads of copies saved before the import summary filter existed.
+            let imported = self.session_boundary(member_id, &one.harness, &one.conversation)?.is_some();
             one.lines = lines
                 .query_map(params![member_id, one.harness, one.conversation], |row| {
                     let id: i64 = row.get(0)?;
                     let who: String = row.get(1)?;
-                    Ok(Sayer::of_code(&who).map(|who| SaidLine {
+                    Ok(Sayer::of_code(&who).filter(|who| !imported || *who != Sayer::Summary).map(|who| SaidLine {
                         id,
                         who,
                         text: row.get(2).unwrap_or_default(),

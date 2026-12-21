@@ -106,6 +106,7 @@ async fn architect_advisor_retired_word_is_refused_on_every_frame_while_saved_re
     std::fs::create_dir_all(&dir).unwrap();
 
     let start = BoardCall::ProjectStart {
+        sessions: Vec::new(),
         dir: dir.to_string_lossy().into_owned(),
         name: Some("p2".to_owned()),
         members: vec![
@@ -116,6 +117,7 @@ async fn architect_advisor_retired_word_is_refused_on_every_frame_while_saved_re
         specs: None,
     };
     let hire = |name: &str, tier| BoardCall::MemberAdd {
+        session_id: None,
         name: name.to_owned(),
         role: MemberRole::Architect,
         tier: Some(tier),
@@ -304,6 +306,7 @@ async fn architect_advisor_store_of_both_old_roles_reopens_whole() {
     // Ten members in standard (a stopped one among them) stay; an eleventh is refused, a move back
     // into the full tier too, while a save of the tier a seat has, and a move out of it, are allowed.
     let hire = BoardCall::MemberAdd {
+        session_id: None,
         name: "ar9".to_owned(),
         role: MemberRole::Architect,
         tier: Some(Tier::Standard),

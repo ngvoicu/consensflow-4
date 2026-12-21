@@ -1253,4 +1253,118 @@ describe("a board change cut off by a dropped connection", () => {
     }
     cuLink.dispose();
   });
+
+  it("gates projectStart sessions and memberAdd session_id on continue-session-id before send and replay", async () => {
+    const plainStart: BoardCall = {
+      call: "projectStart",
+      dir: "/work/p",
+      name: "p",
+      members: [{ name: "chief", role: "chief", harness: "muse", model: null, effort: null, read: null, args: [], tier: null }],
+    };
+    const resumedStart: BoardCall = {
+      ...plainStart,
+      sessions: [{ member: "chief", sessionId: "019bca11-1234-7abc-8000-0123456789ab" }],
+    };
+    const plainHire: BoardCall = {
+      call: "memberAdd",
+      name: "counsel",
+      role: "counsel",
+      tier: null,
+      harness: "pi",
+      model: null,
+      effort: null,
+      read: null,
+      args: [],
+    };
+    const resumedHire: BoardCall = { ...plainHire, session_id: "sess-1" };
+
+    // Older host without continue-session-id rejects non-empty sessions and any defined session_id before sending.
+    const older = machine(["mac-a"]);
+    older.advertise("task-spec-links", "native-specs");
+    const link = new ShellLink(older.calls, 5);
+    await settle();
+    await expect(link.request(board(resumedStart))).rejects.toThrow(/does not support continuing an existing session ID/);
+    await expect(link.request(board(resumedHire))).rejects.toThrow(/does not support continuing an existing session ID/);
+    await expect(link.request(board({ ...plainHire, session_id: "" }))).rejects.toThrow(
+      /does not support continuing an existing session ID/,
+    );
+    expect(older.sent).toEqual([]);
+
+    // Plain calls and empty/undefined session fields pass through normalized without wire fields.
+    await link.request(board(plainStart));
+    await link.request(board({ ...plainStart, sessions: [] }));
+    await link.request(board(plainHire));
+    await link.request(board({ ...plainHire, session_id: undefined } as unknown as BoardCall));
+    expect(older.sent).toHaveLength(4);
+    for (const sent of older.sent) {
+      expect(sent.op).toBe("board");
+      if (sent.op === "board" && sent.call.call === "projectStart") {
+        expect("sessions" in sent.call).toBe(false);
+      }
+      if (sent.op === "board" && sent.call.call === "memberAdd") {
+        expect("session_id" in sent.call).toBe(false);
+      }
+    }
+    link.dispose();
+
+    // Same host keeping continue-session-id replays once with the same op_id.
+    const drop = new Error("host connection closed");
+    for (const call of [resumedStart, resumedHire]) {
+      const same = machine(["mac-a", "mac-a"]);
+      same.advertise("continue-session-id");
+      const okLink = new ShellLink(same.calls, 5);
+      await settle();
+      same.answer(
+        () => {
+          same.say({ kind: "gone" });
+          return Promise.reject(drop);
+        },
+        () => Promise.resolve({ kind: "ok" }),
+      );
+      expect(await okLink.request(board(call))).toEqual({ kind: "ok" });
+      expect(same.sent).toHaveLength(2);
+      expect(opIdOf(same.sent[0])).toMatch(/.+/);
+      expect(opIdOf(same.sent[1])).toBe(opIdOf(same.sent[0]));
+      okLink.dispose();
+    }
+
+    // Reconnecting without continue-session-id refuses replay cleanly for both projectStart and memberAdd.
+    for (const [call, pattern] of [
+      [resumedStart, /could not confirm whether the project was started/i],
+      [resumedHire, /could not confirm whether the member was hired/i],
+    ] as const) {
+      const downgraded = machine(["mac-a", "mac-a"]);
+      downgraded.advertise("continue-session-id");
+      const link2 = new ShellLink(downgraded.calls, 5);
+      await settle();
+      downgraded.answer(() => {
+        downgraded.advertise("task-spec-links");
+        downgraded.say({ kind: "gone" });
+        return Promise.reject(drop);
+      });
+      await expect(link2.request(board(call))).rejects.toThrow(pattern);
+      expect(downgraded.sent).toHaveLength(1);
+      link2.dispose();
+    }
+
+    // Reconnecting with missing or different hostId never replays.
+    for (const hosts of [
+      ["mac-a", ""],
+      ["mac-a", "mac-b"],
+    ]) {
+      for (const call of [resumedStart, resumedHire]) {
+        const strict = machine(hosts);
+        strict.advertise("continue-session-id");
+        const link3 = new ShellLink(strict.calls, 5);
+        await settle();
+        strict.answer(() => {
+          strict.say({ kind: "gone" });
+          return Promise.reject(drop);
+        });
+        expect(await outcome(link3.request(board(call)))).toEqual({ answer: undefined, error: drop });
+        expect(strict.sent).toHaveLength(1);
+        link3.dispose();
+      }
+    }
+  });
 });

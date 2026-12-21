@@ -179,17 +179,29 @@ pub enum BrowserProvisionError {
 #[derive(Debug)]
 pub struct ProvisionLockGuard {
     provisioning: Option<Arc<AtomicBool>>,
+    provision_detail: Option<Arc<Mutex<Option<String>>>>,
 }
 
 impl ProvisionLockGuard {
     /// Creates an inert unlocked guard for mock or non-provisioning engines.
     pub fn unlocked() -> Self {
-        Self { provisioning: None }
+        Self { provisioning: None, provision_detail: None }
     }
 
     /// Creates an armed guard that resets `provisioning` back to `false` on `Drop`.
     pub(crate) fn new(provisioning: Arc<AtomicBool>) -> Self {
-        Self { provisioning: Some(provisioning) }
+        Self { provisioning: Some(provisioning), provision_detail: None }
+    }
+
+    fn with_detail(mut self, detail: Arc<Mutex<Option<String>>>) -> Self {
+        self.provision_detail = Some(detail);
+        self
+    }
+
+    fn set_detail(&self, detail: Option<String>) {
+        if let Some(slot) = &self.provision_detail {
+            *slot.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = detail;
+        }
     }
 
     /// Returns `true` iff this guard holds the exact `provisioning` flag passed by the engine.
@@ -200,6 +212,8 @@ impl ProvisionLockGuard {
 
 impl Drop for ProvisionLockGuard {
     fn drop(&mut self) {
+        // Clear this run's progress before another installer can acquire the lock.
+        self.set_detail(None);
         if let Some(flag) = &self.provisioning {
             flag.store(false, Ordering::SeqCst);
         }

@@ -117,6 +117,31 @@ impl Ledger {
         Ok(())
     }
 
+    /// A hire commits before the terminal is started. Refresh its existing receipt
+    /// with the observed launch status without creating or replacing another operation.
+    pub fn operation_receipt_update_reply(
+        &self,
+        scope: &str,
+        id: &str,
+        digest: &str,
+        reply: &str,
+    ) -> Result<(), LedgerError> {
+        self.exec(
+            "UPDATE operation_receipts SET reply_json = ?4
+             WHERE caller_scope = ?1 AND op_id = ?2 AND request_digest = ?3 AND state = 'final'",
+            params![scope, id, digest, reply],
+        )
+    }
+
+    /// The latest standing run, including a revoked grant, to fence a slow session probe.
+    pub fn latest_standing_run(&self, member: i64) -> Result<Option<i64>, LedgerError> {
+        self.one(
+            "SELECT run_gen FROM run_grants WHERE member_id=?1 AND task_id IS NULL ORDER BY rowid DESC LIMIT 1",
+            [member],
+            |row| Ok(Ok(row.get(0)?)),
+        )
+    }
+
     /// Deletes every final receipt written before `before_ms`, returning how many were deleted:
     /// the TTL prune for `operation_receipts` (its `created_at_ms` index is layout 35's).
     pub fn operation_receipts_prune(&self, before_ms: u64) -> Result<usize, LedgerError> {

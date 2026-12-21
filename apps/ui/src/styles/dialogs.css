@@ -172,6 +172,55 @@ dialog.dialog-wide .project-section { padding: 14px 18px 16px; gap: 12px; }
 .staff-add label:has(.name-edit-row) { flex: 0 1 286px; min-width: 220px; max-width: 100%; }
 .staff-add > .model-read { order: 2; flex-basis: 100%; }
 .staff-add > .member-args { order: 2; flex-basis: 100%; margin: 0; font-size: 12px; color: var(--muted); }
+.session-id-field {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 5px;
+  min-width: 0;
+}
+.session-id-label {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 5px;
+}
+.field-optional {
+  font-size: 11px;
+  font-weight: 400;
+  color: var(--muted);
+}
+.session-id-input {
+  font: 12px var(--mono);
+}
+.session-id-input:disabled {
+  opacity: .55;
+  cursor: not-allowed;
+}
+.session-id-input[aria-invalid="true"] {
+  border-color: var(--danger);
+  background: rgba(248, 113, 113, .06);
+}
+.session-id-hint {
+  font-size: 11.5px;
+  line-height: 1.45;
+}
+.session-id-error {
+  font-size: 11.5px;
+  line-height: 1.4;
+}
+.staff-add > .session-id-field {
+  order: 3;
+  flex: 1 1 100%;
+}
+.staff-add > .session-id-field > label {
+  flex: none;
+  min-width: 0;
+}
+.staff-add > .session-id-field > .session-id-input {
+  max-width: 440px;
+}
+.staff-add > .session-id-field > .session-id-hint {
+  max-width: 78ch;
+}
 .staff-add > .dialog-note:not(.model-read):not(.slot-names-preview),
 .staff-add > .dialog-help,
 .staff-add > .dialog-refusal { order: 4; flex-basis: 100%; }

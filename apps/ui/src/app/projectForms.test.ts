@@ -2,10 +2,12 @@ import { describe, expect, it } from "vitest";
 import type { MemberView } from "../bindings/MemberView";
 import type { ProjectView } from "../bindings/ProjectView";
 import {
-  COUNSEL_CAP, draftOf, groupProjects, HIRED_AS_ADVISOR_TIP, hireCountFor, hiredAs, isMenuKey, menuItemAfter,
+  CONTINUE_SESSION_ID_CAPABILITY, COUNSEL_CAP, draftOf, groupProjects, HIRED_AS_ADVISOR_TIP, hireCountFor, hiredAs, isMenuKey, menuItemAfter,
   nameFromFolder, nextCounselName, nextProjectAfterArchive, placedWithin, projectSaid, projectToShow, roleGroupName, roleName, ROUTED_AS_ADVISOR_TIP,
-  routedAs, SLOT_ROLES, slotRoleOf, specOf, TAKING_ROLES, TIERS,
+  routedAs, SESSION_ID_HINT, sessionIdPlaceholder, sessionIdProblem, sessionSpecsOf, SLOT_ROLES, slotRoleOf, specOf, TAKING_ROLES, TIERS,
+  trimmedSessionId,
 } from "./projectForms";
+import { fixtureLink } from "../host/fixture";
 
 describe("a member in a dialog", () => {
   const member: MemberView = { name: "w1", role: "worker", harness: "codex", model: null, effort: null, modelName: null, args: ["-a", "never"], paneId: null, running: false, status: null, unread: 0, held: null, stopped: false, startedOn: null, restartsAtRest: false, switchingTo: null, atRest: false, note: null, availability: { state: "available" }, terminals: [], tier: "complex" };
@@ -250,5 +252,91 @@ describe("Architect / Advisor, one role under either word", () => {
     expect(routedAs({ role: "worker" })).toBeNull();
     expect(routedAs(null)).toBeNull();
     expect(ROUTED_AS_ADVISOR_TIP).toContain("is an Architect / Advisor task");
+  });
+});
+
+describe("optional Session ID helpers across all 6 harnesses", () => {
+  const UUID_V4 = "0d6f4f3e-1111-4222-8333-444455556666";
+  const UUID_V7 = "019bca11-1234-7abc-8000-0123456789ab";
+
+  it("trims outer whitespace, omits blanks, and builds clean ProjectStart.sessions entries", () => {
+    expect(trimmedSessionId(undefined)).toBeUndefined();
+    expect(trimmedSessionId("")).toBeUndefined();
+    expect(trimmedSessionId("   \t  ")).toBeUndefined();
+    expect(trimmedSessionId(`  ${UUID_V7}  `)).toBe(UUID_V7);
+
+    expect(
+      sessionSpecsOf([
+        { name: " chief ", sessionId: `  ${UUID_V7}  ` },
+        { name: "counsel", sessionId: "   " },
+        { name: " counsel2 ", sessionId: "  my.pi_session-1  " },
+      ]),
+    ).toEqual([
+      { member: "chief", sessionId: UUID_V7 },
+      { member: "counsel2", sessionId: "my.pi_session-1" },
+    ]);
+    expect(sessionSpecsOf([{ name: "chief", sessionId: "" }])).toEqual([]);
+  });
+
+  it("validates UUID harnesses (Claude Code, Codex, Antigravity, Muse) against host syntax rules", () => {
+    for (const harness of ["claude", "codex", "agy", "muse"]) {
+      expect(sessionIdPlaceholder(harness)).toMatch(/UUID/i);
+      expect(sessionIdProblem(harness, "")).toBeNull();
+      expect(sessionIdProblem(harness, "   ")).toBeNull();
+      for (const good of [UUID_V4, UUID_V7, ` ${UUID_V7.toUpperCase()} `]) {
+        expect(sessionIdProblem(harness, good), `${harness} ${good}`).toBeNull();
+      }
+      for (const bad of [
+        UUID_V4.replace(/-/g, ""),
+        UUID_V4.replace("1", "g"),
+        `${UUID_V4}-extra`,
+        "a/b",
+        "not-a-uuid",
+        `${UUID_V4.slice(0, 10)}\t${UUID_V4.slice(11)}`,
+      ]) {
+        expect(sessionIdProblem(harness, bad), `${harness} ${bad}`).not.toBeNull();
+      }
+    }
+  });
+
+  it("validates Pi and Devin with distinct host alphabets and rejects paths/files/shell chars", () => {
+    expect(sessionIdPlaceholder("pi")).toMatch(/Pi/i);
+    expect(sessionIdPlaceholder("devin")).toMatch(/Devin/i);
+    expect(sessionIdPlaceholder("")).toMatch(/Choose a harness/i);
+
+    for (const harness of ["pi", "devin"]) {
+      for (const good of ["X", "5", "Some_name-1", `  Some_name-1  `, "a".repeat(200)]) {
+        expect(sessionIdProblem(harness, good), `${harness} ${good}`).toBeNull();
+      }
+      expect(sessionIdProblem(harness, "a".repeat(201))).toMatch(/1 to 200/);
+      for (const bad of ["a\0b", "a\tb", "a b", "é", "a/b", "a\\b", "-x", "_x", ".x", "a..b", "x.", "a;$b", "a|b"]) {
+        expect(sessionIdProblem(harness, bad), `${harness} ${bad}`).not.toBeNull();
+      }
+    }
+    // Pi allows interior dots, rejects trailing hyphen/underscore and .jsonl filenames.
+    expect(sessionIdProblem("pi", "a.3_b-9")).toBeNull();
+    expect(sessionIdProblem("pi", "session.jsonl")).toMatch(/\.jsonl/i);
+    expect(sessionIdProblem("pi", "session.JsOnL")).toMatch(/\.jsonl/i);
+    expect(sessionIdProblem("pi", "a-")).not.toBeNull();
+    expect(sessionIdProblem("pi", "a_")).not.toBeNull();
+
+    // Devin allows trailing hyphen/underscore, rejects dots.
+    expect(sessionIdProblem("devin", "a-")).toBeNull();
+    expect(sessionIdProblem("devin", "a_")).toBeNull();
+    expect(sessionIdProblem("devin", "a.3_b-9")).not.toBeNull();
+
+    // Unselected harness refuses non-empty ID; hint describes blank, in-place folder, and history boundary.
+    expect(sessionIdProblem("", UUID_V7)).toMatch(/harness/i);
+    expect(SESSION_ID_HINT).toMatch(/blank.*new session/i);
+    expect(SESSION_ID_HINT).toMatch(/project folder/i);
+    expect(SESSION_ID_HINT).toMatch(/pre-CF4 history/i);
+  });
+
+  it("advertises continue-session-id in fixtureLink", () => {
+    const state = fixtureLink().state();
+    expect(state.kind).toBe("connected");
+    if (state.kind === "connected") {
+      expect(state.host?.capabilities).toContain(CONTINUE_SESSION_ID_CAPABILITY);
+    }
   });
 });

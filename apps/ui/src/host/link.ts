@@ -143,6 +143,10 @@ function requiresStrictHostId(call: BoardCall): boolean {
     case "nativeSpecLinkMemory":
     case "nativeSpecUnlinkMemory":
       return true;
+    case "projectStart":
+      return !!call.sessions?.length;
+    case "memberAdd":
+      return call.session_id !== undefined;
     case "taskNew":
       return call.checks !== undefined || call.blind === true || !!call.specs?.length;
     case "taskEdit":
@@ -232,6 +236,12 @@ const TASK_SPEC_LINKS: Need = {
     "The reconnected host does not support linking specs at task creation. It was not sent again. We could not confirm whether the task was created.",
 };
 
+const continueSessionIdNeed = (done: "project was started" | "member was hired"): Need => ({
+  capability: "continue-session-id",
+  refused: "This host does not support continuing an existing session ID. Nothing was sent.",
+  refusedAgain: `The reconnected host does not support continuing an existing session ID. It was not sent again; we could not confirm whether the ${done}.`,
+});
+
 const NATIVE_SPECS_READ: Need = {
   capability: "native-specs",
   refused: "This host does not support native specs. Nothing was sent.",
@@ -303,6 +313,10 @@ function needsOf(call: BoardCall): Need[] {
       return [REVISED_DRAFTS];
     case "messageApprove":
       return call.reviewed === undefined ? [] : [REVISED_DRAFTS];
+    case "projectStart":
+      return call.sessions?.length ? [continueSessionIdNeed("project was started")] : [];
+    case "memberAdd":
+      return call.session_id !== undefined ? [continueSessionIdNeed("member was hired")] : [];
     case "projectArchive":
       return [archivingProjects("archived")];
     case "projectRestore":
@@ -410,6 +424,14 @@ function nextOpId(): string {
 function normalizeBoardCall(call: BoardCall): BoardCall {
   if (call.call === "taskNew" && call.specs && call.specs.length === 0) {
     const { specs: _omitted, ...rest } = call;
+    return rest;
+  }
+  if (call.call === "projectStart" && call.sessions && call.sessions.length === 0) {
+    const { sessions: _omitted, ...rest } = call;
+    return rest;
+  }
+  if (call.call === "memberAdd" && "session_id" in call && call.session_id === undefined) {
+    const { session_id: _omitted, ...rest } = call;
     return rest;
   }
   return call;

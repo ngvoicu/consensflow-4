@@ -1279,6 +1279,212 @@ describe("Settings → Capabilities: ConsensFlow's browser runtime", () => {
     expect(opsOf(host)).not.toContain("hostBrowserProvision");
   });
 
+  it("hides stale pre-install detail at t=0 and polls every 1s for live step progress without overlapping polls", async () => {
+    vi.useFakeTimers({ toFake: ["setInterval", "clearInterval"] });
+    const host = capabilitiesHost({ runtime: { ...MISSING_RUNTIME, detail: HOST_NOT_INSTALLED } });
+    const page = await openCapabilities(host);
+    const letGoProvision = host.hold("hostBrowserProvision");
+
+    // Picking ConsensFlow starts install: t=0 hides stale missingRuntime detail while showing Installing.
+    await press(option(page, "browserUse", "consensflow"));
+    expect(chipOf(page, "browserUse")?.textContent).toBe("Installing");
+    expect(chipOf(page, "browserUse")?.dataset.state).toBe("provisioning");
+    expect(hostSaid(page, "browserUse")).toBeNull();
+    expect(statusOf(page)).toBe(INSTALLING);
+    expect(opsOf(host)).toEqual(["hostCapabilitiesGet", "hostCapabilitiesSet", "hostBrowserProvision"]);
+
+    // Step 1 arrives on the first 1s active poll while footer role="status" stays stable.
+    const step1 = "Step 1 of 3: Installing browser runtime (playwright-core 1.66.0)…";
+    host.become({ state: "provisioning", canAutoProvision: false, detail: step1 });
+    await act(async () => void vi.advanceTimersByTime(1000));
+    await settle();
+    expect(hostSaid(page, "browserUse")).toBe(step1);
+    expect(statusOf(page)).toBe(INSTALLING);
+    expect(host.sent.filter((req) => req.op === "hostCapabilitiesGet")).toHaveLength(2);
+
+    // Step 2 updates live on the next 1s poll.
+    const step2 = "Step 2 of 3: Downloading Chrome for Testing (40%)…";
+    host.become({ state: "provisioning", canAutoProvision: false, detail: step2 });
+    await act(async () => void vi.advanceTimersByTime(1000));
+    await settle();
+    expect(hostSaid(page, "browserUse")).toBe(step2);
+    expect(statusOf(page)).toBe(INSTALLING);
+    expect(host.sent.filter((req) => req.op === "hostCapabilitiesGet")).toHaveLength(3);
+
+    // Single-flight guard: a slow Step 3 poll blocks overlapping concurrent polls across multiple 1s ticks.
+    const step3 = "Step 3 of 3: Running browser self-test…";
+    host.become({ state: "provisioning", canAutoProvision: false, detail: step3 });
+    const letGoPoll = host.hold("hostCapabilitiesGet");
+    await act(async () => void vi.advanceTimersByTime(1000));
+    expect(host.sent.filter((req) => req.op === "hostCapabilitiesGet")).toHaveLength(4);
+    await act(async () => void vi.advanceTimersByTime(3000));
+    expect(host.sent.filter((req) => req.op === "hostCapabilitiesGet")).toHaveLength(4);
+    letGoPoll();
+    await settle();
+    expect(hostSaid(page, "browserUse")).toBe(step3);
+    expect(statusOf(page)).toBe(INSTALLING);
+
+    // A non-provisioning poll response before hostBrowserProvision resolves does not prematurely settle the view.
+    host.become({ ...READY_RUNTIME, disposableVerified: true });
+    await act(async () => void vi.advanceTimersByTime(1000));
+    await settle();
+    expect(chipOf(page, "browserUse")?.textContent).toBe("Installing");
+    expect(hostSaid(page, "browserUse")).toBe(step3);
+
+    // Once hostBrowserProvision settles, UI becomes Ready and polling stops.
+    letGoProvision();
+    await settle();
+    expect(chipOf(page, "browserUse")?.textContent).toBe("Ready");
+    expect(hostSaid(page, "browserUse")).toBeNull();
+    expect(readiness(page, "browserUse")?.querySelector(".capability-progress")).toBeNull();
+    expect(statusOf(page)).toBe("ConsensFlow browser runtime is ready on Local.");
+    expect(button(page, "Run checks")?.disabled).toBe(false);
+
+    const getsAtFinish = host.sent.filter((req) => req.op === "hostCapabilitiesGet").length;
+    await act(async () => void vi.advanceTimersByTime(10_000));
+    await settle();
+    expect(host.sent.filter((req) => req.op === "hostCapabilitiesGet")).toHaveLength(getsAtFinish);
+  });
+
+  it("ignores a late in-flight provisioning poll after hostBrowserProvision settles ready or failed", async () => {
+    vi.useFakeTimers({ toFake: ["setInterval", "clearInterval"] });
+
+    // Case 1: late in-flight "provisioning" poll resolves after hostBrowserProvision settles "ready"
+    // (including a same-tick race resolved immediately after hostBrowserProvision before React cleanup).
+    const step1 = "Step 1 of 3: Installing browser runtime (playwright-core 1.66.0)…";
+    const step3 = "Step 3 of 3: Running browser self-test…";
+    for (const sameTick of [false, true]) {
+      const host = capabilitiesHost({ runtime: { ...MISSING_RUNTIME, detail: HOST_NOT_INSTALLED }, settings: { browserUse: "consensflow" } });
+      const views: Array<BrowserRuntimeState | undefined> = [];
+      let getCount = 0;
+      let releaseLatePoll: (() => void) | null = null;
+      let provisionResolve: ((res: HostResponse) => void) | null = null;
+      const bridge: Bridge = {
+        onEvent: host.bridge.onEvent,
+        request: async (req) => {
+          if (req.op === "hostBrowserProvision") {
+            const settled = await host.bridge.request(req);
+            return new Promise<HostResponse>((resolve) => {
+              provisionResolve = () => resolve(settled);
+            });
+          }
+          if (req.op === "hostCapabilitiesGet") {
+            getCount += 1;
+            const res = await host.bridge.request(req);
+            if (getCount === 3) {
+              // Capture the in-flight "provisioning" payload before provision settles, and deliver it late.
+              expect(res.kind === "hostCapabilities" && res.view.browserRuntime?.state).toBe("provisioning");
+              return new Promise<HostResponse>((resolve) => {
+                releaseLatePoll = () => resolve(res);
+              });
+            }
+            return res;
+          }
+          return host.bridge.request(req);
+        },
+      };
+
+      const page = await mount(<CapabilitiesSection bridge={bridge} supported hostLabel="Local" onCapabilitiesView={(v) => views.push(v.browserRuntime?.state)} />);
+      await press(button(page, "Install runtime"));
+      expect(hostSaid(page, "browserUse")).toBeNull();
+
+      host.become({ state: "provisioning", canAutoProvision: false, detail: step1 });
+      await act(async () => void vi.advanceTimersByTime(1000));
+      await settle();
+      expect(hostSaid(page, "browserUse")).toBe(step1);
+
+      host.become({ state: "provisioning", canAutoProvision: false, detail: step3 });
+      await act(async () => void vi.advanceTimersByTime(1000));
+      expect(releaseLatePoll).not.toBeNull();
+
+      const resolveProvision = provisionResolve as (() => void) | null;
+      const resolveLatePoll = releaseLatePoll as (() => void) | null;
+      expect(resolveProvision).not.toBeNull();
+      expect(resolveLatePoll).not.toBeNull();
+
+      if (sameTick) {
+        // Resolve provision first, then let the late poll land in the very next microtask before React effect cleanup.
+        await act(async () => {
+          resolveProvision?.();
+          await Promise.resolve();
+          resolveLatePoll?.();
+        });
+        await settle();
+      } else {
+        await act(async () => {
+          resolveProvision?.();
+        });
+        await settle();
+        expect(chipOf(page, "browserUse")?.textContent).toBe("Ready");
+        await act(async () => {
+          resolveLatePoll?.();
+        });
+        await settle();
+      }
+
+      expect(chipOf(page, "browserUse")?.textContent).toBe("Ready");
+      expect(hostSaid(page, "browserUse")).toBeNull();
+      expect(readiness(page, "browserUse")?.querySelector(".capability-progress")).toBeNull();
+      expect(page.querySelector('.settings-foot [role="status"]')?.textContent).toBe("ConsensFlow browser runtime is ready on Local.");
+      expect(button(page, "Run checks")?.disabled).toBe(false);
+      expect(views.at(-1)).toBe("ready");
+      clear();
+    }
+
+    // Case 2: late in-flight "provisioning" poll resolves after hostBrowserProvision fails and recovery settles "failed".
+    const failedHost = capabilitiesHost({ runtime: { ...MISSING_RUNTIME, detail: HOST_NOT_INSTALLED }, settings: { browserUse: "consensflow" } });
+    let failedGetCount = 0;
+    let releaseLateFailedPoll: (() => void) | null = null;
+    const letGoFailedProvision = failedHost.hold("hostBrowserProvision");
+    const failedBridge: Bridge = {
+      onEvent: failedHost.bridge.onEvent,
+      request: async (req) => {
+        if (req.op === "hostCapabilitiesGet") {
+          failedGetCount += 1;
+          const res = await failedHost.bridge.request(req);
+          if (failedGetCount === 2) {
+            // Capture the in-flight "provisioning" response from t=1s and hold it past failure + recovery.
+            expect(res.kind === "hostCapabilities" && res.view.browserRuntime?.state).toBe("provisioning");
+            return new Promise<HostResponse>((resolve) => {
+              releaseLateFailedPoll = () => resolve(res);
+            });
+          }
+          return res;
+        }
+        return failedHost.bridge.request(req);
+      },
+    };
+    const failedPage = await mount(<CapabilitiesSection bridge={failedBridge} supported hostLabel="Local" />);
+    await press(button(failedPage, "Install runtime"));
+    expect(hostSaid(failedPage, "browserUse")).toBeNull();
+
+    failedHost.become({ state: "provisioning", canAutoProvision: false, detail: "Step 2 of 3: Downloading Chrome for Testing (40%)…" });
+    await act(async () => void vi.advanceTimersByTime(1000));
+    expect(releaseLateFailedPoll).not.toBeNull();
+
+    // Provision fails and host records "failed"; recovery hostCapabilitiesGet (failedGetCount === 3) reads "failed".
+    failedHost.refuseNext("hostBrowserProvision", "npm exited with code 1");
+    failedHost.become({ state: "failed", canAutoProvision: true, detail: "getaddrinfo ENOTFOUND registry.npmjs.org" });
+    letGoFailedProvision();
+    await settle();
+    expect(chipOf(failedPage, "browserUse")?.textContent).toBe("Install failed");
+    expect(hostSaid(failedPage, "browserUse")).toBe("getaddrinfo ENOTFOUND registry.npmjs.org");
+    expect(failedPage.querySelector('[role="alert"]')?.textContent).toBe("Not installed: npm exited with code 1");
+    expect(button(failedPage, "Repair runtime")?.disabled).toBe(false);
+
+    // Now the late in-flight "provisioning" poll resolves: it must be ignored and never revert the failed state.
+    const resolveLateFailed = releaseLateFailedPoll as (() => void) | null;
+    await act(async () => {
+      resolveLateFailed?.();
+    });
+    await settle();
+    expect(chipOf(failedPage, "browserUse")?.textContent).toBe("Install failed");
+    expect(hostSaid(failedPage, "browserUse")).toBe("getaddrinfo ENOTFOUND registry.npmjs.org");
+    expect(failedPage.querySelector('[role="alert"]')?.textContent).toBe("Not installed: npm exited with code 1");
+    expect(readiness(failedPage, "browserUse")?.querySelector(".capability-progress")).toBeNull();
+    expect(button(failedPage, "Repair runtime")?.disabled).toBe(false);
+  });
+
   it("does not hold Settings open for an install: the choice is saved once the host has answered it", async () => {
     const host = capabilitiesHost({ runtime: MISSING_RUNTIME });
     let closed = 0;

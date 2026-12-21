@@ -544,6 +544,7 @@ async fn notice_recipient_matrix() {
 /// A Counsel hire, as the person asks it.
 fn hire_counsel(name: &str) -> BoardCall {
     BoardCall::MemberAdd {
+        session_id: None,
         name: name.to_owned(),
         role: MemberRole::Counsel,
         tier: None,
@@ -579,6 +580,7 @@ async fn three_counsels_at_most_start_or_are_hired_and_a_fourth_is_refused() {
         let mut members = vec![spec("chief", MemberRole::Chief, "mock")];
         members.extend((1..=counsels).map(|n| spec(&format!("counsel{n}"), MemberRole::Counsel, "mock")));
         let call = BoardCall::ProjectStart {
+            sessions: Vec::new(),
             dir: dir.to_string_lossy().into_owned(),
             name: Some(slug.clone()),
             members,
@@ -887,6 +889,7 @@ async fn departed_counsel_cannot_be_rehired_as_worker_or_designer_preserving_iso
                 None,
                 Some(&format!("op-rehire-{role:?}")),
                 BoardCall::MemberAdd {
+                    session_id: None,
                     name: "c2".into(),
                     role,
                     tier: role.takes_tasks().then_some(Tier::Standard),
@@ -1016,6 +1019,7 @@ async fn departed_counsel_cannot_be_rehired_as_worker_or_designer_preserving_iso
         None,
         Some("op-rehire-counsel"),
         BoardCall::MemberAdd {
+            session_id: None,
             name: "c2".into(),
             role: MemberRole::Counsel,
             tier: None,

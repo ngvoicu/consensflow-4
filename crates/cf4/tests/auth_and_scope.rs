@@ -422,6 +422,7 @@ fn a_projects_folder_is_never_read_from_where_the_host_runs() {
         asked(
             &scene,
             cf_proto::BoardCall::ProjectStart {
+                sessions: Vec::new(),
                 dir: dir.to_owned(),
                 name: None,
                 members: vec![cf_proto::board::MemberSpec {

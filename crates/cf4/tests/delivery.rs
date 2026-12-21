@@ -388,6 +388,7 @@ fn a_chief_whose_harness_ends_as_it_starts_says_so_with_nothing_to_read() {
     let started = asked(
         &scene,
         cf_proto::BoardCall::ProjectStart {
+            sessions: Vec::new(),
             dir: folder.to_string_lossy().into_owned(),
             name: None,
             members: vec![cf_proto::board::MemberSpec {
@@ -1154,6 +1155,7 @@ fn what_the_person_writes_to_the_chief_is_brought_ahead_of_what_waited() {
     let started = asked(
         &scene,
         cf_proto::BoardCall::ProjectStart {
+            sessions: Vec::new(),
             dir: scene.project.to_string_lossy().into_owned(),
             name: None,
             members: vec![

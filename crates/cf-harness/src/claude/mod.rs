@@ -591,7 +591,7 @@ impl Harness for Claude {
                 args.extend(["--session-id".to_owned(), name.to_owned()]);
                 Named::AsAsked
             }
-            Some(Conversation::TakeUp { name }) => {
+            Some(Conversation::TakeUp { name } | Conversation::TakeUpFile { name, .. }) => {
                 args.extend(["--resume".to_owned(), name.to_owned()]);
                 Named::AsAsked
             }

@@ -389,6 +389,7 @@ dependencies = [
  "png",
  "reqwest 0.12.28",
  "ring",
+ "rusqlite",
  "rustix",
  "rustls",
  "ruzstd",

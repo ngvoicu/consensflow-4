@@ -76,6 +76,7 @@ impl MiniHost {
 /// Starts a project in `dir` with its Chief alone, whose harness is not installed here.
 fn start(dir: String, name: &str) -> BoardCall {
     BoardCall::ProjectStart {
+        sessions: Vec::new(),
         dir,
         name: Some(name.to_owned()),
         members: vec![MemberSpec {
@@ -251,6 +252,7 @@ async fn task_scoped_grant_blocks_sibling_mutation_and_rejects_after_revocation(
         Some(&slug),
         None,
         BoardCall::MemberAdd {
+            session_id: None,
             name: "w1".to_owned(),
             role: MemberRole::Worker,
             tier: Some(Tier::Standard),

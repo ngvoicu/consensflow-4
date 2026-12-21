@@ -37,6 +37,10 @@ const FLAGS: &[Flag] = &[
         why: "the session's name, given as it starts and again when the team member comes back to \
               it; left out when the team member's own arguments say which session it is to be in",
     },
+    Flag {
+        flag: "--session <existing file>",
+        why: "opens the verified Pi session file for an imported conversation. A bare ID can create a blank session",
+    },
     Flag { flag: "--model <model>", why: "only when the team member names a model" },
     Flag {
         flag: "--thinking <effort>",
@@ -187,6 +191,10 @@ impl Harness for Pi {
         // The conversation: Pi takes one name both to begin a session under and to come
         // back to it ("existing session with the ID, creating it otherwise").
         let named = match member.conversation {
+            Some(Conversation::TakeUpFile { path, .. }) => {
+                args.extend(["--session".to_owned(), path.to_owned()]);
+                Named::AsAsked
+            }
             Some(Conversation::New { name } | Conversation::TakeUp { name }) => {
                 args.extend(["--session-id".to_owned(), name.to_owned()]);
                 Named::AsAsked
@@ -290,6 +298,20 @@ mod tests {
 
     use super::*;
     use crate::McpServer;
+
+    #[test]
+    fn located_session_uses_the_exact_file_and_never_asks_pi_to_create_an_id() {
+        let path = "/home/person/.pi/agent/sessions/with spaces/when_abc.jsonl";
+        let spec = Pi.launch(&MemberLaunch {
+            conversation: Some(Conversation::TakeUpFile { name: "abc", path }),
+            pre_turn: true,
+            ..crate::tests::member_launch(&[], false)
+        });
+        assert_eq!(spec.conversation, Named::AsAsked);
+        assert!(spec.args.windows(2).any(|p| p == ["--session", path]));
+        assert!(!spec.args.iter().any(|arg| arg == "--session-id" || arg == "abc"));
+        assert!(spec.env.iter().any(|(name, _)| name == "CF4_TURN"));
+    }
 
     fn launch(model: Option<&str>, own: &[String], mcp: Option<&McpServer>) -> LaunchSpec {
         let agent_env = vec![("CF4_MEMBER".to_owned(), "pass".to_owned())];

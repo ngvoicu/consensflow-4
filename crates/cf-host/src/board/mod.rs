@@ -35,6 +35,7 @@ mod delivery_loop;
 mod dispatch;
 mod error_streak;
 mod exhausted_assignment;
+pub(crate) mod external_sessions;
 mod held_assignment;
 mod held_recovery;
 mod input_owner;
@@ -750,6 +751,7 @@ impl TakeUp {
     ) -> Result<bool, cf_ledger::LedgerError> {
         let ledger = runtime.board.ledger();
         ledger.atomic(|| {
+            if key.task.is_none() && ledger.external_session_get(key.member)?.is_some(){return Ok(false);}
             // A newer launch revokes the old pane's grant even if it resumes the same name.
             if let Some(token) = grant {
                 if ledger.run_grant_lookup(token)?.is_none_or(|run|
@@ -1954,6 +1956,12 @@ impl BoardRuntime {
                 }
                 for one in ledger.earlier_conversations(member_id)? {
                     let Some(name) = one.name else { continue };
+                    // A switched import may now belong to another board. Its saved history is final.
+                    if ledger.session_boundary(member_id, &one.harness, &name)?.is_some()
+                        || ledger.imported_elsewhere(member_id, &one.harness, &name)?
+                    {
+                        continue;
+                    }
                     if seen.insert((one.harness.clone(), name.clone())) {
                         let of = said::Conversation::new(&member, one.harness, name, one.task_id);
                         all.push(self.pending_copies.register(of, one.began_at_ms, false));
@@ -2793,13 +2801,32 @@ impl BoardRuntime {
         let _ = self.changed.send((project.slug.clone(), number, listed));
     }
 
+    fn recorded_model(&self, member: &Member, name: &str) -> Option<cf_harness::record::LastUsed> {
+        let ledger = self.board.ledger();
+        let harness = self.harnesses.get(member.harness.as_str())?;
+        let folders = crate::history::Folders::of(&self.cfg.env)?;
+        let project = ledger.project(member.project_id).ok().flatten()?;
+        let cwd = cf_base::paths::canonical(Path::new(&project.dir)).unwrap_or_else(|_| PathBuf::from(&project.dir));
+        let launch_dir = self.launch_dir(&project, member, PaneKey::own(member.id));
+        let (text, _) = external_sessions::member_record(
+            ledger,
+            member.id,
+            harness.as_ref(),
+            &folders.place(&cwd, Some(&launch_dir)),
+            name,
+            crate::history::LAST_USED_MOST,
+        )
+        .ok()?;
+        harness.record_last_used(&text)
+    }
+
     /// A Chief or a Counsel about to take its own conversation up, whose harness's record says the
     /// conversation last ran on another model than its last terminal was started on: the person
     /// picked that one in its terminal (the harness's own /model). It is kept: written as the
     /// member's model and effort, said on its line, and passed to the launch. Not where the
     /// board's own model was changed since that terminal started (the later act stands), nor a
     /// model the harness moved to by itself (a fallback), nor where the record cannot be read.
-    fn own_model_at_reopen(&self, member: &Member) -> Option<Member> {
+    fn own_model_at_reopen(&self, member: &Member, checked: &lifecycle::ConvCheck) -> Option<Member> {
         if !member.standing() {
             return None;
         }
@@ -2821,21 +2848,19 @@ impl BoardRuntime {
         if member.model_name.is_none() || harness.own_pick(&member.args).model.is_some() {
             return None;
         }
-        let folders = crate::history::Folders::of(&self.cfg.env)?;
-        let project = ledger.project(member.project_id).ok().flatten()?;
-        let cwd = cf_base::paths::canonical(Path::new(&project.dir)).unwrap_or_else(|_| PathBuf::from(&project.dir));
-        let launch_dir = self.launch_dir(&project, member, PaneKey::own(member.id));
-        let (text, _) = crate::history::record_text(
-            harness.as_ref(),
-            &folders.place(&cwd, Some(&launch_dir)),
-            &name,
-            crate::history::LAST_USED_MOST,
-        )
-        .ok()?;
+        let used = match checked {
+            lifecycle::ConvCheck::Imported(check) => {
+                let project = ledger.project(member.project_id).ok()??;
+                check.validate(ledger, member, Path::new(&project.dir)).ok()?;
+                check.last_used.clone()?
+            }
+            _ if ledger.external_session_get(member.id).ok()?.is_some() => return None,
+            _ => self.recorded_model(member, &name)?,
+        };
         // Launched on the harness's own model, any model its record names is the harness's own
         // as well as the person's: they cannot be told apart, and nothing is kept.
         let launched_as = launched_model.as_deref()?;
-        let used = harness.record_last_used(&text)?;
+
         // Only what the record says since that terminal started: before, its launch's own model
         // won over the conversation's.
         if used.at_ms.is_none_or(|at| at <= launched.at_ms) {

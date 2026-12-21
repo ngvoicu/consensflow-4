@@ -308,7 +308,9 @@ impl Harness for Devin {
         // own name for it; taken up by that name.
         let conversation = match (member.conversation, record::export_beside(member.launch_dir)) {
             (Some(conversation), Some(export)) => {
-                if let crate::Conversation::TakeUp { name } = conversation {
+                if let crate::Conversation::TakeUp { name } | crate::Conversation::TakeUpFile { name, .. } =
+                    conversation
+                {
                     args.extend(["--resume".to_owned(), name.to_owned()]);
                 }
                 args.extend(["--export".to_owned(), export.to_string_lossy().into_owned()]);
@@ -329,7 +331,7 @@ impl Harness for Devin {
             program: "devin".to_owned(),
             args,
             env,
-            // Devin has no additive per-launch instruction or hook flag (its `--config` replaces
+            // Devin 3000.17.20 has no additive per-launch instruction or hook flag (its `--config` replaces
             // the whole `~/.config/devin/config.json`, which must never be copied because it may
             // hold user credentials). Each session is therefore given the role brief with its first
             // inbox read: a turn the person starts by typing before that runs without it.

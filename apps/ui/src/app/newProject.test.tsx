@@ -414,3 +414,260 @@ describe("Project settings and a member's model", () => {
   });
 });
 
+describe("optional Session ID on New Project across all 6 harnesses", () => {
+  const ALL_SIX = [
+    { id: "claude", displayName: "Claude Code", sample: "0d6f4f3e-1111-4222-8333-444455556666" },
+    { id: "codex", displayName: "Codex", sample: "019bca11-1234-7abc-8000-0123456789ab" },
+    { id: "agy", displayName: "Antigravity", sample: "11111111-2222-4333-8444-555555555555" },
+    { id: "pi", displayName: "Pi", sample: "pi.session_1-ok" },
+    { id: "devin", displayName: "Devin", sample: "devin_session-42" },
+    { id: "muse", displayName: "Muse Code", sample: "019bca22-aaaa-7bbb-8ccc-dddddddddddd" },
+  ] as const;
+
+  function makeSixHarnessHost(onStart?: (call: Extract<BoardCall, { call: "projectStart" }>) => HostResponse) {
+    const recorded: BoardCall[] = [];
+    const sixBridge: Bridge = {
+      onEvent: () => () => undefined,
+      request: async (request): Promise<HostResponse> => {
+        if (request.op !== "board") return { kind: "ok" };
+        recorded.push(request.call);
+        if (request.call.call === "harnesses") {
+          return {
+            kind: "board",
+            reply: {
+              reply: "harnesses",
+              harnesses: ALL_SIX.map((h) => ({ id: h.id, displayName: h.displayName, installed: true, supportsMcp: true })),
+            },
+          };
+        }
+        if (request.call.call === "models") {
+          return {
+            kind: "board",
+            reply: {
+              reply: "models",
+              harness: request.call.harness,
+              listing: {
+                models: [{ id: `${request.call.harness}-default`, label: "Default", efforts: [], markedDefault: true }],
+                readAt: 1,
+                freshness: { state: "fresh" },
+                how: "test",
+              },
+              read: `r.${request.call.harness}`,
+            },
+          };
+        }
+        if (request.call.call === "projectStart" && onStart) {
+          return onStart(request.call);
+        }
+        return { kind: "error", code: "refused", message: "refused in test" };
+      },
+    };
+    return { recorded, sixBridge };
+  }
+
+  const hostWith = (hostId: string, capabilities: string[]) => ({
+    hostId,
+    bootId: "boot-1",
+    os: "macos",
+    arch: "aarch64",
+    hostname: hostId,
+    homeDir: "/Users/me",
+    pathSep: "/",
+    capabilities,
+  });
+
+  const blur = (el: HTMLElement) => {
+    act(() => {
+      el.dispatchEvent(new FocusEvent("blur", { bubbles: false }));
+      el.dispatchEvent(new FocusEvent("focusout", { bubbles: true }));
+    });
+  };
+
+  it("shows optional Session ID across all 6 harnesses (including Muse) on Chief and multiple Counsels, never on workers or with a Fork toggle", async () => {
+    const { recorded, sixBridge } = makeSixHarnessHost();
+    const page = document.createElement("div");
+    document.body.append(page);
+    root = createRoot(page);
+    await act(async () =>
+      root?.render(
+        <NewProjectDialog
+          bridge={sixBridge}
+          host={hostWith("host-a", ["continue-session-id"])}
+          onStarted={() => undefined}
+          onClose={() => undefined}
+        />,
+      ),
+    );
+    set(field(page, "directory"), "/work/p");
+
+    // Disabled until a harness is picked; no Fork toggle or wizard controls.
+    const chiefSession = () => field(page, "Session ID for the Chief") as HTMLInputElement;
+    expect(chiefSession().disabled).toBe(true);
+    expect(page.querySelector('input[type="checkbox"]')).toBeNull();
+    expect(page.textContent).not.toMatch(/\bfork\b/i);
+    expect(page.querySelector(".session-id-hint")?.textContent).toMatch(/pre-CF4 history/i);
+
+    // Every one of the 6 harnesses enables Session ID and resets it when switching to the next harness.
+    for (const h of ALL_SIX) {
+      set(field(page, "Harness for the Chief"), h.id);
+      expect(chiefSession().disabled, h.id).toBe(false);
+      expect(chiefSession().value, `reset on switch to ${h.id}`).toBe("");
+      set(chiefSession(), `  ${h.sample}  `);
+      expect(chiefSession().value).toBe(`  ${h.sample}  `);
+    }
+
+    // Add two Counsels independently (Muse on Chief, blank whitespace on Counsel 1, Pi on Counsel 2).
+    press(page, "Hire Counsel");
+    press(page, "Hire Counsel");
+    set(field(page, "Harness for Counsel 1"), "codex");
+    set(field(page, "Session ID for Counsel 1"), "   ");
+    set(field(page, "Harness for Counsel 2"), "pi");
+    set(field(page, "Session ID for Counsel 2"), "  pi.session_1-ok  ");
+
+    // Team slot (worker) NEVER shows a Session ID field.
+    byLabel(page, "Hire complex worker");
+    expect(page.querySelector('[aria-label="Session ID for worker 1"]')).toBeNull();
+    set(field(page, "Harness for worker 1"), "claude");
+    expect(page.querySelector('[aria-label="Session ID for worker 1"]')).toBeNull();
+
+    // Submit emits trimmed sessions for filled Chief & Counsel 2 and omits blank Counsel 1.
+    press(page, "Start project");
+    await act(async () => undefined);
+    const started = recorded.find((c) => c.call === "projectStart");
+    expect(started && started.call === "projectStart" ? started.sessions : null).toEqual([
+      { member: "chief", sessionId: "019bca22-aaaa-7bbb-8ccc-dddddddddddd" },
+      { member: "counsel2", sessionId: "pi.session_1-ok" },
+    ]);
+  });
+
+  it("omits ProjectStart.sessions when all Session IDs are blank or whitespace", async () => {
+    const { recorded, sixBridge } = makeSixHarnessHost();
+    const page = document.createElement("div");
+    document.body.append(page);
+    root = createRoot(page);
+    await act(async () =>
+      root?.render(<NewProjectDialog bridge={sixBridge} onStarted={() => undefined} onClose={() => undefined} />),
+    );
+    set(field(page, "directory"), "/work/p");
+    set(field(page, "Harness for the Chief"), "claude");
+    set(field(page, "Session ID for the Chief"), "   ");
+    press(page, "Hire Counsel");
+    set(field(page, "Harness for Counsel"), "devin");
+    press(page, "Start project");
+    await act(async () => undefined);
+    const started = recorded.find((c) => c.call === "projectStart");
+    expect(started?.call).toBe("projectStart");
+    expect(started && "sessions" in started).toBe(false);
+  });
+
+  it("resets Session IDs on Counsel removal and host switch, preserves across same-host reconnect, and hides on older hosts", async () => {
+    const { sixBridge } = makeSixHarnessHost();
+    const hostA = hostWith("host-a", ["continue-session-id"]);
+    const hostB = hostWith("host-b", ["continue-session-id"]);
+    const olderHost = hostWith("host-old", ["fs-browse"]);
+    const page = document.createElement("div");
+    document.body.append(page);
+    root = createRoot(page);
+    await act(async () =>
+      root?.render(<NewProjectDialog bridge={sixBridge} host={hostA} onStarted={() => undefined} onClose={() => undefined} />),
+    );
+    set(field(page, "Harness for the Chief"), "muse");
+    set(field(page, "Session ID for the Chief"), "019bca22-aaaa-7bbb-8ccc-dddddddddddd");
+    press(page, "Hire Counsel");
+    press(page, "Hire Counsel");
+    set(field(page, "Harness for Counsel 1"), "claude");
+    set(field(page, "Session ID for Counsel 1"), "0d6f4f3e-1111-4222-8333-444455556666");
+    set(field(page, "Harness for Counsel 2"), "devin");
+    set(field(page, "Session ID for Counsel 2"), "devin_session-42");
+
+    // Removing Counsel 1 drops its Session ID while Chief and remaining Counsel keep theirs; re-hiring starts blank.
+    byLabel(page, "Remove Counsel 1");
+    expect((field(page, "Session ID for the Chief") as HTMLInputElement).value).toBe("019bca22-aaaa-7bbb-8ccc-dddddddddddd");
+    expect((field(page, "Session ID for Counsel") as HTMLInputElement).value).toBe("devin_session-42");
+    press(page, "Hire Counsel");
+    expect((field(page, "Session ID for Counsel 2") as HTMLInputElement).value).toBe("");
+
+    // Brief disconnect and reconnect to the SAME host preserves Session IDs.
+    await act(async () =>
+      root?.render(<NewProjectDialog bridge={sixBridge} host={undefined} onStarted={() => undefined} onClose={() => undefined} />),
+    );
+    await act(async () =>
+      root?.render(<NewProjectDialog bridge={sixBridge} host={hostA} onStarted={() => undefined} onClose={() => undefined} />),
+    );
+    expect((field(page, "Session ID for the Chief") as HTMLInputElement).value).toBe("019bca22-aaaa-7bbb-8ccc-dddddddddddd");
+    expect((field(page, "Session ID for Counsel 1") as HTMLInputElement).value).toBe("devin_session-42");
+
+    // Switching to a DIFFERENT host resets every seat's Session ID.
+    await act(async () =>
+      root?.render(<NewProjectDialog bridge={sixBridge} host={hostB} onStarted={() => undefined} onClose={() => undefined} />),
+    );
+    expect((field(page, "Session ID for the Chief") as HTMLInputElement).value).toBe("");
+    expect((field(page, "Session ID for Counsel 1") as HTMLInputElement).value).toBe("");
+
+    // Older host without continue-session-id hides the Session ID input.
+    await act(async () =>
+      root?.render(<NewProjectDialog bridge={sixBridge} host={olderHost} onStarted={() => undefined} onClose={() => undefined} />),
+    );
+    expect(page.querySelector('[aria-label^="Session ID for"]')).toBeNull();
+  });
+
+  it("defers syntax feedback until blur/submit and surfaces host validation refusals cleanly without clearing the form", async () => {
+    const { recorded, sixBridge } = makeSixHarnessHost(() => ({
+      kind: "error",
+      code: "refused",
+      message: "chief: Muse session 019bca22-aaaa-7bbb-8ccc-dddddddddddd belongs to /work/other, not /work/p",
+    }));
+    let closed = false;
+    const page = document.createElement("div");
+    document.body.append(page);
+    root = createRoot(page);
+    await act(async () =>
+      root?.render(<NewProjectDialog bridge={sixBridge} onStarted={() => undefined} onClose={() => (closed = true)} />),
+    );
+    set(field(page, "directory"), "/work/p");
+    set(field(page, "name"), "My App");
+    set(field(page, "Harness for the Chief"), "muse");
+    press(page, "Hire Counsel");
+    set(field(page, "Harness for Counsel"), "pi");
+
+    // Typing an invalid UUID does not show an error until blur or submit.
+    const chiefInput = field(page, "Session ID for the Chief") as HTMLInputElement;
+    set(chiefInput, "not-a-uuid");
+    expect(chiefInput.getAttribute("aria-invalid")).toBe("false");
+    expect(page.querySelector(".session-id-error")).toBeNull();
+
+    // Blurring reveals the syntax error inline; submit is blocked without sending projectStart.
+    blur(chiefInput);
+    expect(chiefInput.getAttribute("aria-invalid")).toBe("true");
+    expect(page.querySelector(".session-id-error")?.textContent).toMatch(/hyphenated UUID/i);
+    press(page, "Start project");
+    await act(async () => undefined);
+    expect(recorded.some((c) => c.call === "projectStart")).toBe(false);
+
+    // Fixing the UUID clears the syntax error immediately; Pi rejects .jsonl filename on submit.
+    set(chiefInput, "019bca22-aaaa-7bbb-8ccc-dddddddddddd");
+    expect(chiefInput.getAttribute("aria-invalid")).toBe("false");
+    const counselInput = field(page, "Session ID for Counsel") as HTMLInputElement;
+    set(counselInput, "bad.jsonl");
+    press(page, "Start project");
+    await act(async () => undefined);
+    expect(recorded.some((c) => c.call === "projectStart")).toBe(false);
+    expect(counselInput.getAttribute("aria-invalid")).toBe("true");
+    expect(page.querySelector(".session-id-error")?.textContent).toMatch(/\.jsonl/i);
+
+    // Fixing Counsel allows submit; host refusal renders cleanly in place without clearing form or seats.
+    set(counselInput, "valid-pi-session");
+    press(page, "Start project");
+    await act(async () => undefined);
+    expect(recorded.filter((c) => c.call === "projectStart")).toHaveLength(1);
+    expect(closed).toBe(false);
+    expect(page.querySelector(".dialog-refusal")?.textContent).toBe(
+      "chief: Muse session 019bca22-aaaa-7bbb-8ccc-dddddddddddd belongs to /work/other, not /work/p",
+    );
+    expect((field(page, "directory") as HTMLInputElement).value).toBe("/work/p");
+    expect((field(page, "name") as HTMLInputElement).value).toBe("My App");
+    expect((field(page, "Session ID for the Chief") as HTMLInputElement).value).toBe("019bca22-aaaa-7bbb-8ccc-dddddddddddd");
+    expect((field(page, "Session ID for Counsel") as HTMLInputElement).value).toBe("valid-pi-session");
+  });
+});
+

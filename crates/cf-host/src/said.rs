@@ -228,7 +228,7 @@ impl Pending {
         };
         ledger.atomic(|| -> Result<(), LedgerError> {
             let member = of.member_id;
-            if of.owner.member(ledger, member)?.is_none() {
+            if of.owner.member(ledger, member)?.is_none() || ledger.imported_elsewhere(member, &of.harness, &of.name)? {
                 return Ok(());
             }
             if of.task_id.is_none() {
@@ -259,12 +259,23 @@ pub(crate) fn copy(
     now_ms: u64,
 ) -> Result<(), LedgerError> {
     let of = &pending.of;
-    let path = match harness {
-        None => Err(Unread::Why(format!("this host runs no harness named {}", of.harness))),
-        Some(harness) => crate::history::record_location(harness, place, &of.name),
+    let session = ledger.session_boundary(of.member_id, &of.harness, &of.name)?;
+    // Includes ordinary archived sessions, even when a pending reader predates the claim.
+    if ledger.imported_elsewhere(of.member_id, &of.harness, &of.name)? {
+        return Ok(());
+    }
+    let path = match (harness, &session) {
+        (Some(harness), None) => Some(crate::history::record_location(harness, place, &of.name)),
+        _ => None,
     };
     let snapshot = pending.capture(ledger, harness, || {
-        let record = path.and_then(|path| crate::history::record_bytes(&path, place, COPY_MOST));
+        let record = match (harness, session, path) {
+            (Some(harness), Some(session), _) => {
+                crate::board::external_sessions::imported_record(&session, harness, place)
+            }
+            (_, _, Some(path)) => path.and_then(|path| crate::history::record_bytes(&path, place, COPY_MOST)),
+            _ => Err(Unread::Why(format!("this host runs no harness named {}", of.harness))),
+        };
         Some(Arc::new(Snapshot { record, at_ms: now_ms, require_name: false }))
     })?;
     if let Some(snapshot) = snapshot {

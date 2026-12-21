@@ -677,6 +677,9 @@ impl BoardRuntime {
         }
         let SessionToKeep { named: (of_task, harness), runs, used: session_used, replaced_new } = heard;
         let ledger = self.board.ledger();
+        if of_task.is_none() && !matches!(ledger.external_session_get(member.id), Ok(None)) {
+            return;
+        }
         // Written down already under the same name (each call of an agent's carries it, and
         // agy's hook at each turn's first model call): nothing is written again, and the time
         // its terminal was started on it stays the launch's.
@@ -762,7 +765,7 @@ impl BoardRuntime {
         };
         match self.board.ledger().conversation_of(member.id, of_task) {
             Ok(Some((on, name))) if on == harness && name != session => {
-                lifecycle::ConvCheck::from(self.check_conversation_off_turn(key))
+                self.check_conversation_off_turn(key).unwrap_or_default()
             }
             _ => lifecycle::ConvCheck::Unchecked,
         }
@@ -849,9 +852,16 @@ impl BoardRuntime {
         let lock_turn = || self.turn.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let inbox = matches!(call, BoardCall::Inbox);
         let guarded = inbox || matches!(call, BoardCall::Ask { .. });
+        // A standing hire commits its receipt with the member, then updates it with the
+        // launch result before releasing the turn. Even fast replay must wait for that update.
+        let standing_hire = match &call {
+            BoardCall::MemberAdd { name, role, .. } if role.outlives_tasks() => Some(name.clone()),
+            _ => None,
+        };
+        let hire_receipt = standing_hire.is_some() && op_id.is_some();
         // A plain terminal can also call during launch, before installation.
         // Wait for that turn before pinning the pane its Ask or Inbox came from.
-        let auth = (bound.is_some() || guarded && pass.is_some()).then(lock_turn);
+        let auth = (bound.is_some() || guarded && pass.is_some() || hire_receipt).then(lock_turn);
         let (mut caller, validated_run_gen) = if let Some(scope) = bound {
             (Caller::Member(self.bound_caller(scope, pass)?), Some(scope.run_gen()))
         } else {
@@ -860,6 +870,13 @@ impl BoardRuntime {
             }
             self.board.caller_with_run_gen(pass)?
         };
+        if let (Caller::Member(member), Some(id)) = (&caller, session) {
+            if member.standing()
+                && self.board.ledger().external_session_get(member.id)?.is_some_and(|bound| bound.session_id != id)
+            {
+                return Err(refused("this terminal is not running its imported session"));
+            }
+        }
         let legacy = match (&caller, bound) {
             (Caller::Member(member), None) if guarded => {
                 let key = self.key_of_caller(member);
@@ -1021,6 +1038,7 @@ impl BoardRuntime {
         // subprocesses and disk checks never stall concurrent board calls.
         let prefetched = self.prefetch_models(&caller, project, &call);
         let pre_convs = self.prefetch_conversations(&caller, project, &call);
+        let imports = self.prepare_imports(&caller, project, &call);
         // A pre-turn refusal of a call that carries an `op_id`, held until the receipt is looked
         // at again under `self.turn`: the first try of the same call may hold the turn still.
         let mut refused_before_turn: Option<BoardError> = None;
@@ -1109,6 +1127,7 @@ impl BoardRuntime {
         if let Some(err) = refused_before_turn {
             return Err(err);
         }
+        let imports = imports?;
         if !looks {
             self.reprobe_unconfirmed_before_call(&mut _turn, &caller, project, &call);
         }
@@ -1229,13 +1248,14 @@ impl BoardRuntime {
                     let project = self.board.project_lookup(&caller, &self.project_folder(&dir)?)?;
                     Ok(BoardReply::Project { project: self.project_shown(&project, &caller) })
                 }
-                BoardCall::ProjectStart { dir, name, members, specs } => {
+                BoardCall::ProjectStart { dir, name, members, specs, sessions: _ } => {
                     if let Some(folder) =
                         specs.as_ref().and_then(|s| s.folder.as_deref()).map(str::trim).filter(|s| !s.is_empty())
                     {
                         cf_proto::check_specs_folder(folder).map_err(refused)?;
                     }
                     let dir = self.project_folder(&dir)?;
+                    imports.check_dir(&dir)?;
                     let mut checked = Vec::with_capacity(members.len());
                     let mut model_names = Vec::with_capacity(members.len());
                     for member in members {
@@ -1262,13 +1282,14 @@ impl BoardRuntime {
                     }
                     let members = checked;
                     let passes: Vec<String> = members.iter().map(|_| format!("s-{}", Uuid::new_v4())).collect();
-                    let (mut project, added) = self.board.project_start_named(
+                    let (mut project, added) = self.board.project_start_with_sessions(
                         &caller,
                         &dir,
                         name.as_deref(),
                         &members,
                         &passes,
                         &model_names,
+                        &imports.seats,
                     )?;
                     if let Some(override_specs) = specs.filter(|s| !s.is_empty()) {
                         let (updated, _) = self.board.project_specs_set(
@@ -1286,7 +1307,7 @@ impl BoardRuntime {
                     let mut chief_failed = None;
                     let mut not_started = Vec::new();
                     for coordinator in added.iter().filter(|member| member.standing()) {
-                        self.start_pane(coordinator, PaneKey::own(coordinator.id));
+                        self.start_added(coordinator, &imports);
                         let failed =
                             self.slots().get(&PaneKey::own(coordinator.id)).filter(|slot| slot.live.is_none()).map(
                                 |slot| {
@@ -1428,12 +1449,9 @@ impl BoardRuntime {
                             | BoardCall::ProjectArchive
                             | BoardCall::ProjectRestore
                     );
-                    let added_coord = match &other {
-                        BoardCall::MemberAdd { name, role, .. } if role.outlives_tasks() => Some(name.clone()),
-                        _ => None,
-                    };
-                    let reply = self.in_project((&caller, pass), &project, other, &prefetched, &pre_convs, changes)?;
-                    if let Some(coord_name) = added_coord {
+                    let reply =
+                        self.in_project((&caller, pass), &project, other, &prefetched, &pre_convs, &imports, changes)?;
+                    if let Some(coord_name) = standing_hire {
                         post_commit_start = Some((project.clone(), coord_name));
                     }
                     if in_the_list {
@@ -1449,7 +1467,7 @@ impl BoardRuntime {
                 }
             }
         };
-        let reply = if pure_ledger {
+        let mut reply = if pure_ledger {
             // Validate the run last, inside the same transaction as mark_read, the
             // turn marker and any op_id. A lost pane rolls all of them back.
             self.board.ledger().atomic(|| -> Result<BoardReply, BoardError> {
@@ -1609,8 +1627,15 @@ impl BoardRuntime {
             if !self.is_paused(proj.id) {
                 if let Ok(Some(member)) = self.board.ledger().member_by_name(proj.id, &coord_name) {
                     if member.standing() {
-                        self.start_pane(&member, PaneKey::own(member.id));
+                        self.start_added(&member, &imports);
                         self.touched(&proj);
+                        if let BoardReply::Member { member: shown } = &mut reply {
+                            *shown = self.member_view(&member, Viewer::Person)?;
+                            if let Some((scope, id, digest)) = &receipt_key {
+                                let json = serde_json::to_string(&reply).map_err(|e| refused(e.to_string()))?;
+                                self.board.ledger().operation_receipt_update_reply(scope, id, digest, &json)?;
+                            }
+                        }
                     }
                 }
             }
@@ -1852,13 +1877,15 @@ impl BoardRuntime {
         self.board.authorize_message_by_id(caller, project, member, id, who)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn in_project(
         self: &Arc<Self>,
         (caller, pass): (&Caller, Option<&str>),
         project: &Project,
         call: BoardCall,
         prefetched: &HashMap<String, cf_proto::ModelListing>,
-        pre_convs: &HashMap<PaneKey, (String, bool)>,
+        pre_convs: &HashMap<PaneKey, lifecycle::ConvCheck>,
+        imports: &external_sessions::Imports,
         changes: &mut Changes,
     ) -> Result<BoardReply, BoardError> {
         let board = &self.board;
@@ -1954,6 +1981,14 @@ impl BoardRuntime {
                 let was = board.ledger().member_by_name(project.id, &name)?;
                 if let Some(was) = &was {
                     let seat = was.id;
+                    if let Some(import) = board.ledger().external_session_get(seat)? {
+                        if import.harness != harness {
+                            return Err(refused("use Switch to leave an imported session"));
+                        }
+                        let adapter =
+                            self.harnesses.get(harness.as_str()).ok_or_else(|| refused("harness unavailable"))?;
+                        external_sessions::check_args(adapter.as_ref(), &args).map_err(refused)?;
+                    }
                     if board.ledger().member_block(seat)?.is_some() && self.member_start_blocked(was).is_some() {
                         return Err(refused("wait for the previous terminal to stop before changing this member"));
                     }
@@ -2338,7 +2373,7 @@ impl BoardRuntime {
                 // shared `slot_rest_blocker` checks stop guard, early read, command, and telling.
                 let waits = self.slot_rest_blocker(key, self.uptime_ms()).is_some();
                 let start = if now || !waits {
-                    let pre_conv = lifecycle::ConvCheck::from(pre_convs.get(&key).cloned());
+                    let pre_conv = pre_convs.get(&key).cloned().unwrap_or_default();
                     let taken = match self.take_person_switch(&member, request, true, pre_conv, false)? {
                         lifecycle::TakePersonSwitch::Taken(taken) => taken,
                         lifecycle::TakePersonSwitch::Contended => {
@@ -2392,7 +2427,7 @@ impl BoardRuntime {
                 if self.slots().get(&key).is_some_and(|s| s.person_switch.as_ref().is_some_and(|ps| ps.waiting)) {
                     return Err(refused(format!("{}: {}", member.name, lifecycle::STILL_ENDING)));
                 }
-                let pre_conv = lifecycle::ConvCheck::from(pre_convs.get(&key).cloned());
+                let pre_conv = pre_convs.get(&key).cloned().unwrap_or_default();
                 let taken = match self.take_person_switch(&member, saved, false, pre_conv, false)? {
                     lifecycle::TakePersonSwitch::Taken(taken) => taken,
                     lifecycle::TakePersonSwitch::Contended => {
@@ -2417,7 +2452,8 @@ impl BoardRuntime {
                 self.forget_slots_of(gone.id);
                 Ok(BoardReply::MemberRemoved { name: gone.name })
             }
-            BoardCall::MemberAdd { name, role, tier, harness, model, effort, read, args } => {
+            BoardCall::MemberAdd { name, role, tier, harness, model, effort, read, args, session_id: _ } => {
+                imports.check_dir(&project.dir)?;
                 cf_engine::require_selectable_role(role)?;
                 self.known_harness(&harness)?;
                 self.check_latest_in_shared_folder(&project.dir, Some(project.id), &harness, &args)
@@ -2438,7 +2474,12 @@ impl BoardRuntime {
                     model_name: model_name.as_deref(),
                     args: &args,
                 };
-                let member = board.member_add_runs(caller, project, &name, role, tier, &runs, &pass)?;
+                let member = match imports.seats.first() {
+                    Some((_, session)) => {
+                        board.member_add_with_session(caller, project, &name, role, tier, &runs, &pass, session)?
+                    }
+                    None => board.member_add_runs(caller, project, &name, role, tier, &runs, &pass)?,
+                };
                 Ok(BoardReply::Member { member: self.member_view(&member, Viewer::Person)? })
             }
             BoardCall::MemberStop { name } => {
@@ -2505,7 +2546,7 @@ impl BoardRuntime {
                         if let Some(why) = self.start_by_the_person(
                             &member,
                             key,
-                            lifecycle::ConvCheck::from(pre_convs.get(&key).cloned()),
+                            pre_convs.get(&key).cloned().unwrap_or_default(),
                             lifecycle::StartRequest::ProjectResume,
                         )? {
                             failures.push(why);
@@ -2659,7 +2700,7 @@ impl BoardRuntime {
                     } else if let Err(why) = self.known_harness(&saved.harness) {
                         failures.push(why.to_string());
                     } else {
-                        let pre_conv = lifecycle::ConvCheck::from(pre_convs.get(&key).cloned());
+                        let pre_conv = pre_convs.get(&key).cloned().unwrap_or_default();
                         match self.take_person_switch(&member, saved, false, pre_conv, false) {
                             Ok(lifecycle::TakePersonSwitch::Taken(taken)) => {
                                 changes.start_person_switch = Some(taken);
@@ -2675,7 +2716,7 @@ impl BoardRuntime {
                         if let Some(why) = self.start_by_the_person(
                             &member,
                             key,
-                            lifecycle::ConvCheck::from(pre_convs.get(&key).cloned()),
+                            pre_convs.get(&key).cloned().unwrap_or_default(),
                             lifecycle::StartRequest::MemberStart,
                         )? {
                             failures.push(why);

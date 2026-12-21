@@ -24,6 +24,7 @@ mod counsel;
 mod delivery;
 mod diagnostics_scoping;
 mod error_streaks;
+mod external_sessions;
 mod global_rules;
 mod held_assignment;
 mod history;

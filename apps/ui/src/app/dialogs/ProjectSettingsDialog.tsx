@@ -8,9 +8,11 @@ import type { TaskView } from "../../bindings/TaskView";
 import type { Tier } from "../../bindings/Tier";
 import { ask } from "../../host/board";
 import type { Bridge } from "../../host/bridge";
+import type { HostIdentityInfo } from "../../host/link";
 import { type Own, pickWaits, useModels } from "../models";
 import { Dialog } from "../parts";
 import {
+  CONTINUE_SESSION_ID_CAPABILITY,
   COUNSEL_CAP,
   draftOf,
   expandInstanceNames,
@@ -25,6 +27,7 @@ import {
   projectsInFolder,
   projectsNamed,
   roleName,
+  sessionIdProblem,
   SLOT_INSTANCES_MOST,
   SLOT_ROLES,
   slotCap,
@@ -34,10 +37,11 @@ import {
   suggestedModelName,
   takesTasks,
   TIERS,
+  trimmedSessionId,
 } from "../projectForms";
 import { InstanceCount, type SlotCard, SlotGrid, slotWords } from "../SlotGrid";
 import { recoveryStatus, harnessName, type MoveWords, restartPending, stoppedOrStartedBut, tryAgainWords } from "../words";
-import { emptyDraft, MemberFields, RoleAndTier, useHarnesses } from "./MemberFields";
+import { emptyDraft, MemberFields, RoleAndTier, useHarnesses, useResetOnHostChange } from "./MemberFields";
 import { canSwitchMember, SwitchDialog } from "./SwitchDialog";
 
 const runsOnLine = (member: MemberView) => {
@@ -86,6 +90,9 @@ export function ProjectSettingsDialog({
   board,
   initialMember,
   projects = [],
+  host,
+  hostLabel,
+  canContinueSessionId,
   onChanged,
   onRemove,
   onRenamed,
@@ -96,11 +103,17 @@ export function ProjectSettingsDialog({
   initialMember?: string | undefined;
   /** Every project listed: those in this one's folder are named. */
   projects?: readonly ProjectView[] | undefined;
+  host?: HostIdentityInfo | undefined;
+  hostLabel?: string | undefined;
+  /** Host `"continue-session-id"` capability when already tracked by the parent window. */
+  canContinueSessionId?: boolean | undefined;
   onChanged: () => void;
   onRemove?: (() => void) | undefined;
   onRenamed?: ((from: string, to: string) => void) | undefined;
   onClose: () => void;
 }) {
+  const canContinueSession =
+    canContinueSessionId ?? (host ? host.capabilities.includes(CONTINUE_SESSION_ID_CAPABILITY) : true);
   const { harnesses, problem: harnessProblem } = useHarnesses(bridge);
   const models = useModels(bridge, harnesses);
   const project = board.project;
@@ -158,6 +171,21 @@ export function ProjectSettingsDialog({
     }
   };
   const [refusal, setRefusal] = useState<string | null>(null);
+  const [sessionSubmitCount, setSessionSubmitCount] = useState(0);
+  // Reset any in-progress Hire Counsel Session ID if the host changes or loses support.
+  const clearSessionId = () => {
+    setOpen((was) => (was?.draft.sessionId ? { ...was, draft: { ...was.draft, sessionId: "" } } : was));
+    setSessionSubmitCount(0);
+  };
+  useResetOnHostChange(bridge, host?.hostId, hostLabel, () => {
+    clearSessionId();
+    setRefusal(null);
+  });
+  useEffect(() => {
+    if (!canContinueSession) {
+      clearSessionId();
+    }
+  }, [canContinueSession]);
   // A refusal in Team slots lands below the whole grid, far from the card that was pressed, and
   // nothing else changes: it is brought into view. (A plain test page has nothing to scroll.)
   const slotsRefusal = useRef<HTMLParagraphElement>(null);
@@ -231,6 +259,7 @@ export function ProjectSettingsDialog({
   const openForm = (next: typeof open) => {
     setRefusal(null);
     setSaid(null);
+    setSessionSubmitCount(0);
     setOpen(next);
   };
 
@@ -289,6 +318,15 @@ export function ProjectSettingsDialog({
     if (!open || waits) {
       return;
     }
+    const hiringCounsel = open.member === null && open.role === "counsel";
+    if (canContinueSession && hiringCounsel) {
+      if (sessionIdProblem(open.draft.harness, open.draft.sessionId) !== null) {
+        setSessionSubmitCount((count) => count + 1);
+        setRefusal(null);
+        editorForm.current?.querySelector<HTMLInputElement>("input[data-session-id-for]")?.focus();
+        return;
+      }
+    }
     setBusy(true);
     setRefusal(null);
     setSaid(null);
@@ -300,6 +338,8 @@ export function ProjectSettingsDialog({
           ? "chief"
           : "counsel",
     );
+    const sessionId =
+      canContinueSession && hiringCounsel ? trimmedSessionId(open.draft.sessionId) : undefined;
     if (open.member === null && hireCount > 1) {
       const hired: string[] = [];
       for (const targetName of hirePreviewNames) {
@@ -327,7 +367,11 @@ export function ProjectSettingsDialog({
     }
     const answer =
       open.member === null
-        ? await ask(bridge, project.slug, { call: "memberAdd", ...spec })
+        ? await ask(bridge, project.slug, {
+            call: "memberAdd",
+            ...spec,
+            ...(sessionId !== undefined ? { session_id: sessionId } : {}),
+          })
         : await ask(bridge, project.slug, {
             call: "memberChange",
             name: open.member,
@@ -373,10 +417,18 @@ export function ProjectSettingsDialog({
       });
     } else if (answer.reply.reply === "member") {
       const now = answer.reply.member;
-      setSaid({
-        where,
-        text: `Hired @${now.name}.`,
-      });
+      if (now.role === "counsel" && !project.paused && !now.running && now.held) {
+        setSaid({
+          where,
+          text: `Hired @${now.name}, but failed to start: ${now.held}`,
+          tone: "bad",
+        });
+      } else {
+        setSaid({
+          where,
+          text: `Hired @${now.name}.`,
+        });
+      }
     }
     setOpen(null);
     onChanged();
@@ -503,6 +555,8 @@ export function ProjectSettingsDialog({
         about={about}
         fresh={open.member === null}
         harnessLocked={isStandingEdit}
+        allowSessionId={canContinueSession && open.member === null && open.role === "counsel"}
+        sessionSubmitCount={sessionSubmitCount}
         onSwitch={isStandingEdit && edited && canSwitchMember(edited) ? () => setSwitching(edited.name) : undefined}
         key={open.member ?? `${open.role}:${open.slotTier ?? ""}`}
       />

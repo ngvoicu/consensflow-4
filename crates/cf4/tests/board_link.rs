@@ -789,6 +789,7 @@ impl Scene {
 
     async fn member(&self, harness: &str, name: &str, role: MemberRole, tier: Option<Tier>) -> i64 {
         let add = BoardCall::MemberAdd {
+            session_id: None,
             name: name.to_owned(),
             role,
             tier,

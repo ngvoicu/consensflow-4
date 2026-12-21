@@ -10438,6 +10438,13 @@ cat > "$pw_dir/cli.js" <<'EOF'
 const fs = require("node:fs");
 const path = require("node:path");
 fs.writeFileSync({cli_args_log}, JSON.stringify({{ argv: process.argv.slice(2), browsersPath: process.env.PLAYWRIGHT_BROWSERS_PATH }}) + "\n");
+console.log("Downloading Chrome for Testing from https://example.invalid/private");
+console.log("|■■■■      | 40% of 162.3 MiB");
+const deadline = Date.now() + 10000;
+while (!fs.existsSync({cli_args_log} + ".release")) {{
+  if (Date.now() > deadline) throw new Error("test did not release download");
+  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 20);
+}}
 const target = path.join(process.env.PLAYWRIGHT_BROWSERS_PATH, "chromium-1259", {cft_rel});
 fs.mkdirSync(path.dirname(target), {{ recursive: true }});
 fs.writeFileSync(target, "#!/bin/sh\nexit 0\n");
@@ -10473,7 +10480,25 @@ EOF
         assert_eq!(pre.state, BrowserRuntimeState::MissingRuntime, "{pre:?}");
         assert!(pre.can_auto_provision);
 
-        let prov_probe = svc_ok.provision_in_env(&env_ok).expect("offline provisioning must succeed");
+        let prov_probe = std::thread::scope(|scope| {
+            let install = scope.spawn(|| svc_ok.provision_in_env(&env_ok));
+            let deadline = Instant::now() + Duration::from_secs(8);
+            let progress = loop {
+                let status = svc_ok.runtime_status_in_env(&env_ok, false);
+                if status.detail.as_deref().is_some_and(|s| s.contains("40%"))
+                    || install.is_finished()
+                    || Instant::now() >= deadline
+                {
+                    break status;
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            };
+            std::fs::write(cli_args_log.with_extension("txt.release"), "").unwrap();
+            let probe = install.join().unwrap().expect("offline provisioning must succeed");
+            assert_eq!(progress.state, BrowserRuntimeState::Provisioning, "{progress:?}");
+            assert_eq!(progress.detail.as_deref(), Some("Step 2 of 3: Downloading Chrome for Testing (40%)…"));
+            probe
+        });
         assert!(prov_probe.available, "{prov_probe:?}");
         assert_eq!(prov_probe.browser_version.as_deref(), Some("chromium-rev-1259"));
 
@@ -10511,6 +10536,7 @@ EOF
 
         let post = svc_ok.runtime_status_in_env(&env_ok, true);
         assert_eq!(post.state, BrowserRuntimeState::Ready, "{post:?}");
+        assert_eq!(post.detail, None);
         assert!(!post.can_auto_provision);
         assert!(post.disposable_verified);
         assert_eq!(post.installed_playwright_version.as_deref(), Some("1.66.0"));
@@ -10525,7 +10551,7 @@ EOF
         std::fs::write(
             &fake_npm_blocking,
             format!(
-                "#!/bin/sh\n: > '{}'\nwhile [ ! -f '{}' ]; do sleep 0.02; done\necho 'simulated offline failure' >&2\nexit 1\n",
+                "#!/bin/sh\n: > '{}'\nwhile [ ! -f '{}' ]; do sleep 0.02; done\necho 'offline file:///private/npm-cache' >&2\nexit 1\n",
                 ready_flag.display(),
                 release_flag.display()
             ),
@@ -10558,6 +10584,10 @@ EOF
         // While active: status reports `Provisioning` (`can_auto_provision = false`) and concurrent call returns `Busy`!
         let mid_status = svc_busy.runtime_status_in_env(&env_ok, false);
         assert_eq!(mid_status.state, BrowserRuntimeState::Provisioning, "{mid_status:?}");
+        assert_eq!(
+            mid_status.detail.as_deref(),
+            Some("Step 1 of 3: Installing browser runtime (playwright-core 1.66.0)…")
+        );
         assert!(!mid_status.can_auto_provision);
         let busy_err = svc_busy.provision_in_env(&env_ok).unwrap_err();
         assert!(matches!(busy_err, BrowserProvisionError::Busy(_)), "{busy_err:?}");
@@ -10565,13 +10595,20 @@ EOF
         // Release -> exits 1 -> returns `Failed` and `runtime_status_in_env` reports `BrowserRuntimeState::Failed`!
         std::fs::write(&release_flag, "go\n").unwrap();
         let fail_err = t1.join().unwrap().unwrap_err();
-        assert!(matches!(fail_err, BrowserProvisionError::Failed(_)), "{fail_err:?}");
+        let BrowserProvisionError::Failed(message) = fail_err else { panic!("{fail_err:?}") };
+        assert!(message.ends_with("offline [redacted-url]"), "{message}");
 
         let fail_status = svc_busy.runtime_status_in_env(&env_ok, false);
         assert_eq!(fail_status.state, BrowserRuntimeState::Failed, "{fail_status:?}");
         assert!(fail_status.can_auto_provision, "Failed with Node+npm present should allow retry: {fail_status:?}");
-        assert!(fail_status.detail.is_some());
-        assert!(!fail_status.detail.as_deref().unwrap_or("").contains("npm install playwright-core"));
+        assert_eq!(fail_status.detail.as_deref(), Some(message.as_str()));
+        assert!(!message.contains("npm install playwright-core"));
+        assert!(!message.contains("Step 1"));
+        let _retry = svc_busy.acquire_provision_lock().unwrap();
+        assert_eq!(
+            svc_busy.runtime_status_in_env(&env_ok, false).detail.as_deref(),
+            Some("Browser runtime installation is currently in progress.")
+        );
     }
 
     #[test]
@@ -11146,7 +11183,9 @@ EOF
 
         // 1. Acquire RAII ProvisionLockGuard and prove lock stays held AFTER provision_in_env_locked returns.
         let guard = svc.acquire_provision_lock().expect("first provision lock must succeed");
-        assert_eq!(svc.runtime_status_in_env(&env, false).state, BrowserRuntimeState::Provisioning);
+        let initial = svc.runtime_status_in_env(&env, false);
+        assert_eq!(initial.state, BrowserRuntimeState::Provisioning);
+        assert_eq!(initial.detail.as_deref(), Some("Browser runtime installation is currently in progress."));
         assert!(matches!(svc.acquire_provision_lock(), Err(BrowserProvisionError::Busy(_))));
         assert!(matches!(svc.provision_in_env(&env), Err(BrowserProvisionError::Busy(_))));
 
@@ -11156,7 +11195,9 @@ EOF
         // While guard is still held (e.g. before capabilities.rs finishes cache publish):
         // external observers still see Provisioning and concurrent calls get Busy, while the lock
         // holder can inspect settled Ready status via runtime_status_after_provision!
-        assert_eq!(svc.runtime_status_in_env(&env, false).state, BrowserRuntimeState::Provisioning);
+        let active = svc.runtime_status_in_env(&env, false);
+        assert_eq!(active.state, BrowserRuntimeState::Provisioning);
+        assert_eq!(active.detail.as_deref(), Some("Step 3 of 3: Running browser self-test…"));
         assert!(matches!(svc.acquire_provision_lock(), Err(BrowserProvisionError::Busy(_))));
         let settled = svc.runtime_status_after_provision(&env, true, &guard);
         assert_eq!(settled.state, BrowserRuntimeState::Ready, "{settled:?}");
@@ -11166,7 +11207,9 @@ EOF
         drop(guard);
         let after_drop = svc.runtime_status_in_env(&env, true);
         assert_eq!(after_drop.state, BrowserRuntimeState::Ready, "{after_drop:?}");
+        assert_eq!(after_drop.detail, None);
         let guard2 = svc.acquire_provision_lock().expect("lock must be re-acquirable after drop");
+        assert_eq!(svc.runtime_status_in_env(&env, false).detail, initial.detail);
         drop(guard2);
 
         // 2. CleanupPending on a provisioning step that exited 0 MUST return Err("...cleanup is still pending...")!
@@ -13593,6 +13636,7 @@ mod login_handover_tests {
                     None,
                     None,
                     BoardCall::MemberAdd {
+                        session_id: None,
                         name: "w-blind".to_owned(),
                         role: MemberRole::Worker,
                         tier: Some(cf_proto::Tier::Standard),

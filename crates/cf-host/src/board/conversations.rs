@@ -262,6 +262,12 @@ impl BoardRuntime {
         else {
             return Ok(());
         };
+        if let Some(copy) = &work.known {
+            if ledger.session_boundary(member.id, &copy.of.harness, &copy.of.name)?.is_some() {
+                self.copy_said(std::slice::from_ref(copy));
+                return Ok(());
+            }
+        }
         let harness = harness.as_ref();
         let cwd = cf_base::paths::canonical(Path::new(&work.dir)).unwrap_or_else(|_| PathBuf::from(&work.dir));
         let place = folders.place(&cwd, Some(&launch.launch_dir));
@@ -326,6 +332,9 @@ impl BoardRuntime {
             }
         };
         let Some(name) = name else { return Ok(()) };
+        if ledger.session_boundary(member.id, &launch.harness, &name)?.is_some() {
+            return Ok(());
+        }
         if work.known.as_ref().is_some_and(|c| c.of.name == name && c.of.harness == launch.harness) {
             return Ok(());
         }

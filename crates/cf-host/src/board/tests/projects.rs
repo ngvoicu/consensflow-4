@@ -779,8 +779,13 @@ fn start_board(
         spec("w2", MemberRole::Worker, "mock"),
         spec("counsel", MemberRole::Counsel, "mock"),
     ];
-    let call =
-        BoardCall::ProjectStart { dir: dir.to_string_lossy().into_owned(), name: Some(slug.into()), members, specs };
+    let call = BoardCall::ProjectStart {
+        sessions: Vec::new(),
+        dir: dir.to_string_lossy().into_owned(),
+        name: Some(slug.into()),
+        members,
+        specs,
+    };
     let reply = rt.handle(None, None, None, None, call).unwrap();
     let BoardReply::ProjectStarted { project, chief_failed, not_started } = reply else { panic!("{reply:?}") };
     assert_eq!((project.slug.as_str(), chief_failed, not_started), (slug, None, Vec::new()));
@@ -1288,6 +1293,7 @@ fn args_of(words: &[&str]) -> Vec<String> {
 
 fn hired(name: &str, role: MemberRole, harness: &str, args: &[&str]) -> BoardCall {
     BoardCall::MemberAdd {
+        session_id: None,
         name: name.into(),
         role,
         tier: role.takes_tasks().then_some(Tier::Standard),
@@ -1332,6 +1338,7 @@ async fn the_latest_conversation_in_a_shared_folder_is_refused_and_one_named_by_
     // A second board started in the folder with them is refused whole.
     let chief = cf_proto::board::MemberSpec { args: args_of(&["-c"]), ..spec("chief", MemberRole::Chief, "claude") };
     let call = BoardCall::ProjectStart {
+        sessions: Vec::new(),
         dir: dir.to_string_lossy().into_owned(),
         name: Some("beta".into()),
         members: vec![chief],

@@ -734,6 +734,7 @@ async fn bcc05_standing_seats_direct_input_hook_end_to_end() {
         };
         answered(person(c1_on(Some("m2"))).await);
         let hire = BoardCall::MemberAdd {
+            session_id: None,
             name: "c2".to_owned(),
             role: MemberRole::Counsel,
             tier: None,

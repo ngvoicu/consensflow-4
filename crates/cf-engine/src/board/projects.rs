@@ -134,7 +134,29 @@ impl Board {
         passes: &[String],
         model_names: &[Option<String>],
     ) -> Result<(Project, Vec<Member>), BoardError> {
+        self.project_start_with_sessions(caller, dir, name, members, passes, model_names, &[])
+    }
+
+    /// The host has verified the sessions. Recheck ownership and bind each seat before
+    /// committing any part of the project, even when the last seat conflicts.
+    #[allow(clippy::too_many_arguments)]
+    pub fn project_start_with_sessions(
+        &self,
+        caller: &Caller,
+        dir: &str,
+        name: Option<&str>,
+        members: &[MemberSpec],
+        passes: &[String],
+        model_names: &[Option<String>],
+        sessions: &[(String, cf_ledger::ExternalSession)],
+    ) -> Result<(Project, Vec<Member>), BoardError> {
         Self::person_only(caller, "start a project")?;
+        let mut imports = std::collections::HashMap::new();
+        for (seat, session) in sessions {
+            if imports.insert(seat.as_str(), session).is_some() {
+                return refused("a member may continue only one session");
+            }
+        }
         if passes.len() != members.len() || model_names.len() != members.len() {
             return refused("a project is started with one pass for each of its team members");
         }
@@ -160,7 +182,13 @@ impl Board {
                 };
                 let new =
                     self.member_add_runs(caller, &project, &member.name, member.role, member.tier, &runs, pass)?;
+                if let Some(session) = imports.remove(new.name.as_str()) {
+                    self.bind_external_session(&new, session)?;
+                }
                 added.push(new);
+            }
+            if !imports.is_empty() {
+                return refused("a session ID names an unknown team member");
             }
             Ok((project, added))
         })

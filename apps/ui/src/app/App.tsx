@@ -57,7 +57,7 @@ import {
   TeamInboxDialog,
 } from "./ProjectDialogs";
 import { PROJECT_ACTS, type ProjectAct, useProjectActs } from "./projectActs";
-import { nextProjectAfterArchive, type ProjectGroups, projectGroup, projectSaid, projectsInFolder, projectsNamed, projectToShow, takesTasks } from "./projectForms";
+import { CONTINUE_SESSION_ID_CAPABILITY, nextProjectAfterArchive, type ProjectGroups, projectGroup, projectSaid, projectsInFolder, projectsNamed, projectToShow, takesTasks } from "./projectForms";
 import { type Back, type ProjectAction, ProjectMenu } from "./ProjectMenu";
 import { ProjectsSidebar } from "./ProjectsSidebar";
 import { QuotaRail } from "./QuotaRail";
@@ -199,6 +199,7 @@ export function App({
   const canComputerUse = useHostCould(state, connection, "computer-use");
   const canHostCapabilities = useHostCould(state, connection, "host-capabilities");
   const canQuotaThresholds = useHostCould(state, connection, QUOTA_THRESHOLDS_CAPABILITY);
+  const canContinueSessionId = useHostCould(state, connection, CONTINUE_SESSION_ID_CAPABILITY);
   const since = state.kind === "connected" ? state.since : null;
   const quota = useQuotaStatus({
     bridge: link,
@@ -1374,6 +1375,9 @@ export function App({
           bridge={link}
           board={board}
           projects={projects ?? []}
+          host={connectedHost}
+          hostLabel={activeMachineLabel}
+          canContinueSessionId={canContinueSessionId}
           onChanged={refresh}
           onRemove={() => setDialog({ kind: "remove", slug: board.project.slug, fromMenu: false })}
           onRenamed={(from, to) => {
@@ -1419,6 +1423,7 @@ export function App({
           host={connectedHost}
           isRemote={isRemote}
           hostLabel={activeMachineLabel}
+          canContinueSessionId={canContinueSessionId}
           onStarted={(started, words) => {
             justStarted.current = started.slug;
             setProject(started.slug);

@@ -140,6 +140,7 @@ fn test_override_vendor_browser(path: &Path) -> VerifiedVendorBrowser {
 pub struct PlaywrightLibraryEngine {
     config: PlaywrightEngineConfig,
     provisioning: Arc<AtomicBool>,
+    provision_detail: Arc<Mutex<Option<String>>>,
     /// Stores `(runtime_fingerprint, sanitized_error)` from the most recent failed provision run
     /// so `runtime_status_in_env` accurately reports `BrowserRuntimeState::Failed` until retry or
     /// runtime change clears it.
@@ -152,11 +153,15 @@ impl PlaywrightLibraryEngine {
     }
 
     pub fn with_config(config: PlaywrightEngineConfig) -> Self {
-        Self {
-            config,
-            provisioning: Arc::new(AtomicBool::new(false)),
-            last_provision_error: Arc::new(Mutex::new(None)),
-        }
+        Self { config, ..Self::default() }
+    }
+
+    fn current_provision_detail(&self) -> String {
+        self.provision_detail
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+            .unwrap_or_else(|| "Browser runtime installation is currently in progress.".to_owned())
     }
 
     /// Discovers local Node.js (`>= 20`), `npm`, CF4-provisioned Playwright library + `browsers.json`
@@ -486,13 +491,7 @@ impl PlaywrightLibraryEngine {
         };
 
         if !ignore_provisioning_flag && self.provisioning.load(Ordering::SeqCst) {
-            return build(
-                BrowserRuntimeState::Provisioning,
-                false,
-                false,
-                None,
-                Some("Installing ConsensFlow's host-private browser runtime and Chrome for Testing.".to_owned()),
-            );
+            return build(BrowserRuntimeState::Provisioning, false, false, None, Some(self.current_provision_detail()));
         }
 
         if let Some(failed_detail) = self.active_provision_failure(env) {
@@ -722,7 +721,7 @@ impl BrowserEngine for PlaywrightLibraryEngine {
                 "browser runtime setup is already running on this host".to_owned(),
             ));
         }
-        Ok(ProvisionLockGuard::new(Arc::clone(&self.provisioning)))
+        Ok(ProvisionLockGuard::new(Arc::clone(&self.provisioning)).with_detail(Arc::clone(&self.provision_detail)))
     }
 
     fn provision_in_env_locked(
@@ -730,7 +729,13 @@ impl BrowserEngine for PlaywrightLibraryEngine {
         env: &Env,
         guard: &ProvisionLockGuard,
     ) -> Result<BrowserEngineProbe, BrowserProvisionError> {
-        let _local_guard = if guard.holds(&self.provisioning) { None } else { Some(self.acquire_provision_lock()?) };
+        let local_guard;
+        let guard = if guard.holds(&self.provisioning) {
+            guard
+        } else {
+            local_guard = self.acquire_provision_lock()?;
+            &local_guard
+        };
 
         // Clear previous failure before starting a fresh attempt.
         *self.last_provision_error.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = None;
@@ -741,6 +746,7 @@ impl BrowserEngine for PlaywrightLibraryEngine {
             self.config.playwright_module_override.as_deref(),
             env,
             self.config.provision_timeout_override,
+            Some(&|detail| guard.set_detail(Some(detail))),
         ) {
             if let BrowserProvisionError::Failed(ref msg) = err {
                 self.record_provision_failure(env, msg.clone());
@@ -750,6 +756,7 @@ impl BrowserEngine for PlaywrightLibraryEngine {
 
         // Step 3: Run a real disposable self-test before declaring success, with the cold-start
         // budget: this is the freshly unpacked browser's first launch.
+        guard.set_detail(Some("Step 3 of 3: Running browser self-test…".to_owned()));
         let probe = self.self_test_in_env_with_timeout(env, self.provision_self_test_timeout());
         if probe.available {
             *self.last_provision_error.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = None;

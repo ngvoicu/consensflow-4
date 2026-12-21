@@ -22,8 +22,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use cf_harness::{
-    Conversation, DeliveryDoor, Flag, Harness, HarnessMeta, LaunchFile, LaunchSpec, McpServer, MemberLaunch, Named,
-    StatusSource,
+    DeliveryDoor, Flag, Harness, HarnessMeta, LaunchFile, LaunchSpec, McpServer, MemberLaunch, Named, StatusSource,
 };
 use cf_host::proxy::LocalCliProxy;
 use cf_host::session::{HelloOptions, HostSession};
@@ -104,7 +103,7 @@ impl Harness for StandInHarness {
         let grant =
             launch.agent_env.iter().find(|(k, _)| k == "CF4_MEMBER").map(|(_, v)| v.clone()).unwrap_or_default();
         let named = match launch.conversation {
-            Some(Conversation::New { .. } | Conversation::TakeUp { .. }) => Named::AsAsked,
+            Some(_) => Named::AsAsked,
             None => Named::NotKept,
         };
         let _ =

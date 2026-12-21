@@ -128,6 +128,7 @@ pub(super) fn started_again(rt: &Arc<BoardRuntime>, key: PaneKey, name: &str) ->
 
 fn add(name: &str, role: MemberRole) -> BoardCall {
     BoardCall::MemberAdd {
+        session_id: None,
         name: name.into(),
         role,
         tier: role.takes_tasks().then_some(Tier::Standard),

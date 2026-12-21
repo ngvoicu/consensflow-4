@@ -282,7 +282,9 @@ impl Harness for Agy {
         let conversation = match member.conversation {
             None => crate::Named::NotKept,
             Some(conversation) => {
-                if let crate::Conversation::TakeUp { name } = conversation {
+                if let crate::Conversation::TakeUp { name } | crate::Conversation::TakeUpFile { name, .. } =
+                    conversation
+                {
                     args.push("--conversation".to_owned());
                     args.push(name.to_owned());
                 }

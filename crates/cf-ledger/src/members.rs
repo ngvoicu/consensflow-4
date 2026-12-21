@@ -88,6 +88,7 @@ impl Ledger {
             let conn = self.conn();
             conn.prepare_cached("UPDATE members SET left_at_ms = ?2 WHERE id = ?1 AND left_at_ms IS NULL")?
                 .execute(params![id, ms(now_ms)])?;
+            self.external_session_clear(id)?;
             for table in ["conversations", "reminders", "member_blocks"] {
                 conn.prepare_cached(&format!("DELETE FROM {table} WHERE member_id = ?1"))?.execute([id])?;
             }

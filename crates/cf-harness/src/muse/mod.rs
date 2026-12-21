@@ -543,7 +543,7 @@ impl Harness for Muse {
         }
         match member.conversation {
             // Root options may stand on either side of `resume`; a prompt may not.
-            Some(crate::Conversation::TakeUp { name }) => {
+            Some(crate::Conversation::TakeUp { name } | crate::Conversation::TakeUpFile { name, .. }) => {
                 args.push("resume".to_owned());
                 args.push(name.to_owned());
                 args.extend(options_only(own_args));

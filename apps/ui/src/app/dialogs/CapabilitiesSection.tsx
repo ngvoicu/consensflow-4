@@ -123,6 +123,10 @@ const installingSaid = (hostLabel: string) => `Installing ConsensFlow browser ru
 
 /** While the host installs the runtime for someone else (another window, or this one before it was closed), it is read again this often. */
 const INSTALL_REREAD_MS = 3000;
+/** While this window waits for an install it started, it reads step progress from the host this often. */
+const INSTALL_ACTIVE_REREAD_MS = 1000;
+
+type Busy = { act: "save"; change: Partial<Record<CapabilityKind, CapabilityMode>> } | { act: "check" } | { act: "install" };
 
 type CapabilitiesRequest = Extract<HostRequest, { op: "hostCapabilitiesGet" | "hostCapabilitiesSet" | "hostCapabilitiesVerify" | "hostBrowserProvision" }>;
 
@@ -223,8 +227,13 @@ function BrowserReadiness({
   if (runtime === undefined && !openBrowser) {
     return null;
   }
-  // The host's own words where they tell what the window cannot: why an install failed, what it found of Node.js.
-  const means = runtime !== undefined && state === runtime.state && state !== "ready" && (act === undefined || state === "failed") ? runtime.detail : undefined;
+  // The host's own words where they tell what the window cannot: live install step detail once the
+  // host reports provisioning (hiding stale pre-install detail before the first poll answers), why
+  // an install failed, or what it found of Node.js.
+  const means =
+    runtime !== undefined && state === runtime.state && state !== "ready" && (state === "provisioning" || act === undefined || state === "failed")
+      ? runtime.detail
+      : undefined;
   return (
     <div className="capability-readiness" data-capability="browserUse">
       <div className="capability-readiness-line">
@@ -1139,7 +1148,13 @@ export function CapabilitiesSection({
   const [problem, setProblem] = useState<string | null>(null);
   const [asked, setAsked] = useState(0);
   /** What is sent and not answered. One at a time, so the host's answers are shown in the order it gave them. */
-  const [busy, setBusy] = useState<{ act: "save"; change: Partial<Record<CapabilityKind, CapabilityMode>> } | { act: "check" } | { act: "install" } | null>(null);
+  const [busy, setBusy] = useState<Busy | null>(null);
+  const busyRef = useRef<Busy | null>(null);
+  const installTokenRef = useRef(0);
+  const updateBusy = (next: Busy | null) => {
+    busyRef.current = next;
+    setBusy(next);
+  };
   /** What the last save, install or run of checks came to. */
   const [outcome, setOutcome] = useState<{ ok: boolean; words: string } | null>(null);
   const [browserOpen, setBrowserOpen] = useState(false);
@@ -1165,10 +1180,12 @@ export function CapabilitiesSection({
     return tips;
   }, [installed, nativeTipPrefix]);
   const { triggerPropsFor, tipPropsFor } = useNativeTooltips(nativeTips, browserOpen);
+  const onCapabilitiesViewRef = useRef(onCapabilitiesView);
+  onCapabilitiesViewRef.current = onCapabilitiesView;
   /** Shows what the host answered, and tells whoever else goes by it. */
   const took = (answered: HostCapabilitiesView) => {
     setView(answered);
-    onCapabilitiesView?.(answered);
+    onCapabilitiesViewRef.current?.(answered);
   };
   const here = useRef(true);
   useEffect(() => {
@@ -1209,6 +1226,36 @@ export function CapabilitiesSection({
     const timer = setInterval(() => setAsked((n) => n + 1), INSTALL_REREAD_MS);
     return () => clearInterval(timer);
   }, [hostInstalling, resting, connected]);
+
+  // While this window waits for an install it started, poll for live step progress every second.
+  const activeInstalling = busy?.act === "install";
+  useEffect(() => {
+    if (!supported || !activeInstalling || !connected) {
+      return;
+    }
+    const token = installTokenRef.current;
+    let alive = true;
+    let inFlight = false;
+    const timer = setInterval(() => {
+      if (!alive || inFlight || busyRef.current?.act !== "install" || installTokenRef.current !== token) {
+        return;
+      }
+      inFlight = true;
+      void tell(bridge, { op: "hostCapabilitiesGet" }).then((answer) => {
+        inFlight = false;
+        if (!alive || !here.current || busyRef.current?.act !== "install" || installTokenRef.current !== token) {
+          return;
+        }
+        if (answer.ok && answer.view.browserRuntime?.state === "provisioning") {
+          took(answer.view);
+        }
+      });
+    }, INSTALL_ACTIVE_REREAD_MS);
+    return () => {
+      alive = false;
+      clearInterval(timer);
+    };
+  }, [supported, activeInstalling, connected, bridge]);
 
   // The keyboard goes back to what opened the CF4 browser, once its dialog is gone.
   const browserWasOpen = useRef(false);
@@ -1262,9 +1309,13 @@ export function CapabilitiesSection({
 
   /** Has the host install, or repair, ConsensFlow's browser runtime, and shows what it then holds. */
   const install = async () => {
-    setBusy({ act: "install" });
+    const token = ++installTokenRef.current;
+    updateBusy({ act: "install" });
     setOutcome(null);
     const answer = await tell(bridge, { op: "hostBrowserProvision" });
+    if (installTokenRef.current === token) {
+      installTokenRef.current += 1;
+    }
     if (!here.current) {
       return;
     }
@@ -1274,7 +1325,7 @@ export function CapabilitiesSection({
     if (!here.current) {
       return;
     }
-    setBusy(null);
+    updateBusy(null);
     if (now.ok) {
       took(now.view);
     }
@@ -1295,7 +1346,7 @@ export function CapabilitiesSection({
     if (busy !== null || !connected || changed.length === 0) {
       return;
     }
-    setBusy({ act: "save", change });
+    updateBusy({ act: "save", change });
     setOutcome(null);
     onSaveState?.("saving");
     // Only what is named: a choice left out stays as the host holds it, whoever set it last.
@@ -1307,7 +1358,7 @@ export function CapabilitiesSection({
     if (!here.current) {
       return;
     }
-    setBusy(null);
+    updateBusy(null);
     if (!answer.ok) {
       setOutcome({ ok: false, words: `Not saved: ${answer.why}` });
       onSaveState?.("refused");
@@ -1329,13 +1380,13 @@ export function CapabilitiesSection({
     if (busy !== null) {
       return;
     }
-    setBusy({ act: "check" });
+    updateBusy({ act: "check" });
     setOutcome(null);
     const answer = await tell(bridge, { op: "hostCapabilitiesVerify" });
     if (!here.current) {
       return;
     }
-    setBusy(null);
+    updateBusy(null);
     if (!answer.ok) {
       setOutcome({ ok: false, words: `Checks did not run: ${answer.why}` });
       return;

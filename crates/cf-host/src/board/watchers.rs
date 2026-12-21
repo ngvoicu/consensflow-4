@@ -1499,7 +1499,9 @@ impl BoardRuntime {
         let Some(harness) = self.harnesses.get(harness_id.as_str()) else {
             return (None, prev);
         };
-        let Ok((text, cut)) = crate::history::record_text(harness.as_ref(), &place, &name, REFUSAL_MOST) else {
+        let Ok((text, cut)) =
+            external_sessions::member_record(ledger, member.id, harness.as_ref(), &place, &name, REFUSAL_MOST)
+        else {
             return (None, prev);
         };
         let entries = harness.record_entries(&text);
@@ -1734,7 +1736,8 @@ impl BoardRuntime {
             None => self.conversation_named_now(key, &place)?,
         };
         let harness = Arc::clone(self.harnesses.get(on.as_str())?);
-        let (text, _) = crate::history::record_text(harness.as_ref(), &place, &name, REFUSAL_MOST).ok()?;
+        let (text, _) =
+            external_sessions::member_record(ledger, member.id, harness.as_ref(), &place, &name, REFUSAL_MOST).ok()?;
         Some(TerminalRecord { harness, text, member })
     }
 
@@ -1787,6 +1790,7 @@ impl BoardRuntime {
         let replaced_ended: Option<String>;
         let revoked_grant: String;
         let turn = self.turn.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let imported = key.task.is_none() && !matches!(self.board.ledger().external_session_get(member_id), Ok(None));
         let mut restart_as_new = None;
         let suppressed;
         let unsaid;
@@ -1883,6 +1887,13 @@ impl BoardRuntime {
                 slot.ended_unread = reached;
                 slot.note = None;
                 // What its line and its first read were to say is still to be said.
+                slot.ended_before = live.ended_at_start;
+                slot.cut_turn_before = live.cut_turn_at_start.or(slot.cut_turn_before.take());
+                replaced_ended = slot.ended_pane.replace(live.pane_id);
+            } else if imported && live.took_up.is_some() && !live.telling.idle_seen() {
+                slot.start_error=Some("The harness exited before resuming the imported session. Check its availability and retry or switch explicitly.".into());
+                slot.failed_starts = START_TRIES;
+                slot.note = None;
                 slot.ended_before = live.ended_at_start;
                 slot.cut_turn_before = live.cut_turn_at_start.or(slot.cut_turn_before.take());
                 replaced_ended = slot.ended_pane.replace(live.pane_id);

@@ -15,6 +15,7 @@ use thiserror::Error;
 
 mod blocks;
 mod capabilities;
+mod external_sessions;
 mod members;
 mod memory;
 mod messages;
@@ -35,6 +36,7 @@ pub use blocks::{
     BlockEvidence, BlockedTask, MemberBlock, RefusalKind, RefusalProvenance, Resolution, RetryAttempt, RetryKey,
     RetrySchedule, RetrySource, RetryTrigger, RetryWhen,
 };
+pub use external_sessions::ExternalSession;
 pub use memory::{MemoryRecord, NewMemoryRecord};
 pub use migrate::{inspect_readonly, LedgerHealth};
 pub use projects::GlobalRulesState;
@@ -105,6 +107,8 @@ impl Closed {
 
 #[derive(Debug, Error)]
 pub enum LedgerError {
+    #[error("another team member already holds this session")]
+    SessionClaimed,
     #[error("the handoff or its protected run is no longer current")]
     StaleHandoff,
     #[error("the original terminal stop is unconfirmed")]

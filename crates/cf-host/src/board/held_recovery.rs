@@ -248,8 +248,8 @@ impl BoardRuntime {
 
     /// Only after the receipt transaction, under the turn. No retry is inferred from
     /// later messages, a launch failure, or the absence of a terminal.
-    pub(super) fn launch_retry(self: &Arc<Self>, attempt: RetryAttempt, checked: Option<(String, bool)>) {
-        if let Err(error) = self.start_retry(&attempt, lifecycle::ConvCheck::from(checked)) {
+    pub(super) fn launch_retry(self: &Arc<Self>, attempt: RetryAttempt, checked: Option<lifecycle::ConvCheck>) {
+        if let Err(error) = self.start_retry(&attempt, checked.unwrap_or_default()) {
             tracing::warn!(member = attempt.member_id, %error, "retry could not start");
             warn_err("retry_failed", self.board.ledger().member_retry_failed(&attempt, None));
             warn_err("quota_attention", self.board.quota_attention(attempt.member_id));

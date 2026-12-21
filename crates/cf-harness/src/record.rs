@@ -158,12 +158,7 @@ pub const CODEX_DEPTH: usize = 3;
 /// The creation time, in milliseconds since the epoch, of a hyphenated UUIDv7 (its first 48
 /// bits); `None` for any other text (a UUIDv4 among them).
 pub fn uuidv7_ms(id: &str) -> Option<u64> {
-    let bytes = id.as_bytes();
-    let shaped = id.len() == 36
-        && [8, 13, 18, 23].iter().all(|&at| bytes[at] == b'-')
-        && bytes.get(14) == Some(&b'7')
-        && bytes.iter().enumerate().all(|(at, b)| [8, 13, 18, 23].contains(&at) || b.is_ascii_hexdigit());
-    if !shaped {
+    if !crate::external_session::hyphenated_uuid(id) || id.as_bytes()[14] != b'7' {
         return None;
     }
     let hex = format!("{}{}", &id[..8], &id[9..13]);
@@ -241,7 +236,7 @@ const DAY_MS: i64 = 86_400_000;
 /// UTC), then a time of day (`THH:mm`, `:ss`, `.sss`) with `Z` or an offset (`+02:00`). A
 /// fraction past the milliseconds is cut. None for anything else: a time of day with no offset,
 /// a year written with more than four digits, a time before the epoch.
-pub(crate) fn iso_ms(text: &str) -> Option<u64> {
+pub fn iso_ms(text: &str) -> Option<u64> {
     parse_iso_ms(text, false).and_then(|ms| u64::try_from(ms).ok())
 }
 

@@ -19,6 +19,7 @@ pub mod capabilities;
 pub mod claude;
 pub mod codex;
 pub mod devin;
+mod external_session;
 pub mod models;
 pub mod muse;
 pub mod pi;
@@ -33,6 +34,7 @@ pub use agy::Agy;
 pub use claude::Claude;
 pub use codex::Codex;
 pub use devin::Devin;
+pub use external_session::validate_external_session_id;
 pub use muse::Muse;
 pub use pi::Pi;
 
@@ -318,6 +320,9 @@ pub enum Conversation<'a> {
     New { name: &'a str },
     /// The conversation of an earlier launch, by the name it is known by.
     TakeUp { name: &'a str },
+    /// A Pi session whose exact existing JSONL path was resolved by the host. Use the
+    /// validated UTF-8 locator verbatim, without a lossy filesystem path conversion.
+    TakeUpFile { name: &'a str, path: &'a str },
 }
 
 /// How the host knows what this launch's conversation is called, to take it up later.
@@ -931,10 +936,12 @@ mod tests {
             // seat's turn hook, and none of the person's own arguments; once on a new
             // conversation, once taking one up.
             let mut additions = Vec::new();
-            for conversation in [
-                Conversation::New { name: "0d6f4f3e-1111-4222-8333-444455556666" },
-                Conversation::TakeUp { name: "0d6f4f3e-1111-4222-8333-444455556666" },
-            ] {
+            let name = "0d6f4f3e-1111-4222-8333-444455556666";
+            let mut cases = vec![Conversation::New { name }, Conversation::TakeUp { name }];
+            if harness.id() == "pi" {
+                cases.push(Conversation::TakeUpFile { name, path: "/sessions/existing.jsonl" });
+            }
+            for conversation in cases {
                 let spec = harness.launch(&MemberLaunch {
                     conversation: Some(conversation),
                     model: Some("m"),

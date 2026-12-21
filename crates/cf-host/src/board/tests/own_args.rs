@@ -137,6 +137,7 @@ async fn a_members_own_arguments_are_kept_as_given_and_dropped_from_its_launch_o
     in_p(
         &rt,
         BoardCall::MemberAdd {
+            session_id: None,
             name: "w1".into(),
             role: MemberRole::Worker,
             tier: Some(Tier::Standard),

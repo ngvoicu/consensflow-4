@@ -146,6 +146,7 @@ async fn a_team_change_is_told_with_a_coordinators_next_read_and_writes_no_messa
     // Hire a tester (a role new to the team), move w1's tier, fire r1 (the last reviewer).
     let before = messages();
     let hire = BoardCall::MemberAdd {
+        session_id: None,
         name: "t1".into(),
         role: MemberRole::Tester,
         tier: Some(Tier::Standard),
@@ -227,6 +228,7 @@ fn inbox_beside(rt: &Arc<BoardRuntime>, member: &cf_ledger::Member, grant: &str)
 
 fn hire(name: &str, role: MemberRole) -> BoardCall {
     BoardCall::MemberAdd {
+        session_id: None,
         name: name.into(),
         role,
         tier: role.takes_tasks().then_some(Tier::Standard),

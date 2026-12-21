@@ -522,7 +522,7 @@ impl Harness for Scripted {
                 env.push(("STANDIN_CONVERSATION".to_owned(), format!("new {name}")));
                 kept_as
             }
-            Some(cf_harness::Conversation::TakeUp { name }) => {
+            Some(cf_harness::Conversation::TakeUp { name } | cf_harness::Conversation::TakeUpFile { name, .. }) => {
                 env.push(("STANDIN_CONVERSATION".to_owned(), format!("taken up {name}")));
                 kept_as
             }

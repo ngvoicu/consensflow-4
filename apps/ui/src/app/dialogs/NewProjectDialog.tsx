@@ -1,4 +1,4 @@
-import { useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import type { ProjectView } from "../../bindings/ProjectView";
 import type { Tier } from "../../bindings/Tier";
 import { ask } from "../../host/board";
@@ -7,6 +7,7 @@ import type { HostIdentityInfo } from "../../host/link";
 import { pickWaits, useModels } from "../models";
 import { Dialog } from "../parts";
 import {
+  CONTINUE_SESSION_ID_CAPABILITY,
   COUNSEL_CAP,
   expandInstanceNames,
   hireCountFor,
@@ -18,6 +19,8 @@ import {
   nextName,
   projectsInFolder,
   projectsNamed,
+  sessionIdProblem,
+  sessionSpecsOf,
   SLOT_INSTANCES_MOST,
   slotCap,
   type SlotRole,
@@ -26,7 +29,7 @@ import {
 import { InstanceCount, type SlotCard, SlotGrid, type SlotOpenForm, slotWords } from "../SlotGrid";
 import { harnessName } from "../words";
 import { FolderPickerDialog } from "./FolderPickerDialog";
-import { emptyDraft, MemberFields, useHarnesses } from "./MemberFields";
+import { emptyDraft, MemberFields, useHarnesses, useResetOnHostChange } from "./MemberFields";
 
 interface KeyedCounsel {
   id: number;
@@ -53,6 +56,7 @@ export function NewProjectDialog({
   host,
   isRemote,
   hostLabel,
+  canContinueSessionId,
   onStarted,
   onClose,
 }: {
@@ -63,6 +67,8 @@ export function NewProjectDialog({
   host?: HostIdentityInfo | undefined;
   isRemote?: boolean | undefined;
   hostLabel?: string | undefined;
+  /** Host `"continue-session-id"` capability when already tracked by the parent window. */
+  canContinueSessionId?: boolean | undefined;
   onStarted: (project: ProjectView, said: string) => void;
   onClose: () => void;
 }) {
@@ -74,8 +80,11 @@ export function NewProjectDialog({
         ? "/home/you/work/project"
         : "/Users/you/work/project";
   const canBrowseRemote = Boolean(isRemote && host?.capabilities.includes("fs-browse"));
+  const canContinueSession =
+    canContinueSessionId ?? (host ? host.capabilities.includes(CONTINUE_SESSION_ID_CAPABILITY) : true);
   const { harnesses, problem: harnessProblem } = useHarnesses(bridge);
   const models = useModels(bridge, harnesses);
+  const formRef = useRef<HTMLFormElement>(null);
   const nextIdRef = useRef(1);
   const allocId = () => {
     const id = nextIdRef.current;
@@ -93,6 +102,27 @@ export function NewProjectDialog({
     setSlots((was) => was.map((one) => (one.id === id ? change(one) : one)));
   const [busy, setBusy] = useState(false);
   const [refusal, setRefusal] = useState<string | null>(null);
+  const [sessionSubmitCount, setSessionSubmitCount] = useState(0);
+
+  // Reset every seat's Session ID if the target host changes or loses continue-session-id support.
+  const clearSessionIds = () => {
+    setChief((was) => (was.sessionId ? { ...was, sessionId: "" } : was));
+    setCounsels((was) =>
+      was.some((one) => Boolean(one.draft.sessionId))
+        ? was.map((one) => (one.draft.sessionId ? { ...one, draft: { ...one.draft, sessionId: "" } } : one))
+        : was,
+    );
+    setSessionSubmitCount(0);
+  };
+  useResetOnHostChange(bridge, host?.hostId, hostLabel, () => {
+    clearSessionIds();
+    setRefusal(null);
+  });
+  useEffect(() => {
+    if (!canContinueSession) {
+      clearSessionIds();
+    }
+  }, [canContinueSession]);
 
   const usedNamesSoFar: string[] = [
     chief.name.trim(),
@@ -231,8 +261,30 @@ export function NewProjectDialog({
     if (waits) {
       return;
     }
+    if (canContinueSession) {
+      const invalidSeat = [
+        { about: "the Chief", draft: chief },
+        ...counsels.map(({ draft }, at) => ({
+          about: counsels.length > 1 ? `Counsel ${at + 1}` : "Counsel",
+          draft,
+        })),
+      ].find(({ draft }) => sessionIdProblem(draft.harness, draft.sessionId) !== null);
+      if (invalidSeat) {
+        setSessionSubmitCount((count) => count + 1);
+        setRefusal(null);
+        const inputs = formRef.current?.querySelectorAll<HTMLInputElement>("input[data-session-id-for]");
+        const invalidInput = inputs
+          ? [...inputs].find((el) => el.dataset.sessionIdFor === invalidSeat.about)
+          : undefined;
+        invalidInput?.focus();
+        return;
+      }
+    }
     setBusy(true);
     setRefusal(null);
+    const sessions = canContinueSession
+      ? sessionSpecsOf([chief, ...counsels.map(({ draft }) => draft)])
+      : [];
     const answer = await ask(bridge, null, {
       call: "projectStart",
       dir: dir.trim(),
@@ -244,6 +296,7 @@ export function NewProjectDialog({
           names.map((memberName) => ({ ...specOf(draft, "taking"), name: memberName })),
         ),
       ],
+      ...(sessions.length > 0 ? { sessions } : {}),
     });
     setBusy(false);
     if (!answer.ok) {
@@ -267,6 +320,7 @@ export function NewProjectDialog({
   return (
     <Dialog kind="wide" labelledBy="new-project-title" onClose={onClose}>
       <form
+        ref={formRef}
         className="dialog-form"
         onSubmit={(event) => {
           event.preventDefault();
@@ -330,7 +384,15 @@ export function NewProjectDialog({
                 </div>
               </div>
               <div className="leader-fields">
-                <MemberFields draft={chief} harnesses={harnesses} models={models} onChange={setChief} about="the Chief" />
+                <MemberFields
+                  draft={chief}
+                  harnesses={harnesses}
+                  models={models}
+                  onChange={setChief}
+                  about="the Chief"
+                  allowSessionId={canContinueSession}
+                  sessionSubmitCount={sessionSubmitCount}
+                />
               </div>
             </div>
             {counsels.map(({ id, draft: counsel }, at) => {
@@ -375,6 +437,8 @@ export function NewProjectDialog({
                         setCounsels((was) => was.map((one) => (one.id === id ? { ...one, draft: now } : one)))
                       }
                       about={label}
+                      allowSessionId={canContinueSession}
+                      sessionSubmitCount={sessionSubmitCount}
                     />
                     <p className="dialog-help">Private advisor; project stays read-only. Drafts to Chief wait for your approval.</p>
                   </div>

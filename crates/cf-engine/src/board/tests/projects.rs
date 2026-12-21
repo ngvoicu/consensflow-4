@@ -625,3 +625,76 @@ fn even_the_person_cannot_remove_the_project_chief() {
     assert!(error.to_string().contains("a project keeps its Chief"));
     assert_eq!(board.ledger().members(project.id).unwrap(), [member_of(&chief).clone()]);
 }
+
+#[test]
+fn sessions_bind_only_to_owner_created_standing_seats_and_rollback_the_whole_request() {
+    let board = Board::new(Ledger::in_memory().unwrap(), Arc::new(ManualClock::at(1_000)));
+    let session = |name: &str, id: &str| {
+        (
+            name.to_owned(),
+            cf_ledger::ExternalSession {
+                harness: "pi".into(),
+                session_id: id.into(),
+                locator: Some(format!("/store/{id}.jsonl")),
+                history_boundary: Some("offset".into()),
+                created_at_ms: 1000,
+            },
+        )
+    };
+    let person = Caller::Person;
+    let team = [spec("chief", MemberRole::Chief), spec("peer", MemberRole::Counsel), spec("w1", MemberRole::Worker)];
+    let start = |sessions: &[_]| {
+        board.project_start_with_sessions(
+            &person,
+            "/work",
+            None,
+            &team,
+            &["pc".into(), "pp".into(), "pw".into()],
+            &[None, None, None],
+            sessions,
+        )
+    };
+    for invalid in [
+        vec![session("chief", "one"), session("peer", "one")],
+        vec![session("chief", "one"), session("chief", "two")],
+        vec![session("chief", "one"), session("absent", "two")],
+        vec![session("chief", "one"), session("w1", "two")],
+    ] {
+        assert!(start(&invalid).is_err());
+        assert!(board.ledger().projects().unwrap().is_empty());
+        assert!(board.ledger().external_session_find_claim("pi", "one").unwrap().is_none());
+    }
+    let imports = [session("chief", "one"), session("peer", "two")];
+    let (project, members) = start(&imports).unwrap();
+    let ledger = board.ledger();
+    for (member, (_, import)) in members.iter().zip(&imports) {
+        assert_eq!(ledger.external_session_get(member.id).unwrap().as_ref(), Some(import));
+        assert_eq!(ledger.conversation_of(member.id, None).unwrap(), Some(("pi".into(), import.session_id.clone())));
+    }
+    let runs = Runs { harness: "pi", model: None, model_name: None, effort: None, args: &[] };
+    let hire = |caller, role, id| {
+        board.member_add_with_session(caller, &project, "next", role, None, &runs, "next-pass", &session("next", id).1)
+    };
+    let chief = Caller::Member(members[0].clone());
+    assert!(hire(&chief, MemberRole::Counsel, "three").is_err());
+    assert!(hire(&person, MemberRole::Worker, "three").is_err());
+    assert!(hire(&person, MemberRole::Counsel, "one").is_err());
+    assert_eq!(ledger.members(project.id).unwrap().len(), 3);
+    let added = hire(&person, MemberRole::Counsel, "three").unwrap();
+    assert_eq!(ledger.conversation_of(added.id, None).unwrap(), Some(("pi".into(), "three".into())));
+    ledger.project_set_archived(project.id, Some(2000)).unwrap();
+    let another = started(&board, "/another", None, "another-pass");
+    assert!(board
+        .member_add_with_session(
+            &person,
+            &another,
+            "other",
+            MemberRole::Counsel,
+            None,
+            &runs,
+            "other-pass",
+            &imports[1].1
+        )
+        .is_err());
+    assert_eq!(ledger.members(another.id).unwrap().len(), 1);
+}

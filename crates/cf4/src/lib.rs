@@ -818,6 +818,7 @@ fn run_project_add(
     let has_chief_flags =
         harness.is_some() || model.is_some() || effort.is_some() || chief_name.is_some() || !chief_args.is_empty();
     let start_call = |harness: String| BoardCall::ProjectStart {
+        sessions: Vec::new(),
         dir: dir.clone(),
         name,
         members: vec![cf_proto::board::MemberSpec {
@@ -4131,11 +4132,12 @@ mod tests {
         assert!(matches!(
             call,
             BoardCall::ProjectStart {
+                ref sessions,
                 ref dir,
                 ref name,
                 ref members,
                 specs: None,
-            } if dir == "/work/demo"
+            } if sessions.is_empty() && dir == "/work/demo"
                 && name.as_deref() == Some("App")
                 && members.len() == 1
                 && members[0].name == "boss"

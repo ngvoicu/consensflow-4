@@ -5,9 +5,9 @@
 //! with verified process-tree teardown and recovery-manifest cleanup.
 
 use std::ffi::OsString;
-use std::io::Read as _;
+use std::io::{BufReader, Read};
 use std::path::Path;
-use std::sync::{Arc, Mutex};
+use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 use cf_base::env::Env;
@@ -19,7 +19,7 @@ use super::discovery::{
 use super::process::{
     ensure_private_dir, spawn_tracked, stop_tracked_child, OwnedProcessKind, SpawnStdio, TrackedSpawn,
 };
-use super::sanitize::{sanitize_error_message, sanitize_text};
+use super::sanitize::{sanitize_error_message, sanitize_installer_stderr};
 use super::{BrowserProvisionError, BrowserShutdownState};
 
 /// Pinned `playwright-core` npm package version installed by Choice B provisioning (`m-5361`).
@@ -31,6 +31,58 @@ const PROVISION_NPM_TIMEOUT: Duration = Duration::from_secs(180);
 const PROVISION_BROWSER_TIMEOUT: Duration = Duration::from_secs(300);
 /// Maximum stderr bytes buffered privately from a provisioning child for failure diagnostics.
 const MAX_PROVISION_STDERR_BYTES: usize = 2048;
+const MAX_PROGRESS_LINE_BYTES: usize = 512;
+
+fn installer_failure_hint(tail: &[u8]) -> Option<String> {
+    let text = String::from_utf8_lossy(tail);
+    let mut lines = text.lines();
+    if tail.len() == MAX_PROVISION_STDERR_BYTES {
+        // The first line may have lost its URL scheme or secret key at the tail boundary.
+        lines.next();
+    }
+    lines.rev().map(str::trim).find(|line| !line.is_empty()).map(|line| sanitize_installer_stderr(line, 180))
+}
+
+/// Only accept Playwright's piped progress rows, e.g. `|■■■     |  40% of 162.3 MiB`.
+fn download_percent(line: &str) -> Option<u8> {
+    let (_, value) = line.strip_prefix('|')?.split_once('|')?;
+    let (percent, size) = value.trim_start().split_once("% of ")?;
+    if !percent.bytes().all(|b| b.is_ascii_digit()) || !size.starts_with(|c: char| c.is_ascii_digit()) {
+        return None;
+    }
+    percent.parse().ok().filter(|&pct| pct <= 100)
+}
+
+/// Keep draining even for oversized or invalid lines. Only increasing percentages from the
+/// primary archive cross the thread boundary, never URLs, paths or other installer output.
+fn drain_download_progress(stdout: impl Read, mut report: impl FnMut(u8)) {
+    let mut line = [0; MAX_PROGRESS_LINE_BYTES];
+    let mut len = 0;
+    let mut primary = true;
+    let mut max_pct = None;
+    for byte in BufReader::new(stdout).bytes().map_while(Result::ok) {
+        if !matches!(byte, b'\r' | b'\n') {
+            if let Some(slot) = line.get_mut(len) {
+                *slot = byte;
+            }
+            len += 1;
+            continue;
+        }
+        let bytes = line.get(..len);
+        len = 0;
+        let Some(text) = bytes.and_then(|b| std::str::from_utf8(b).ok()).map(str::trim) else {
+            continue;
+        };
+        if let Some(archive) = text.strip_prefix("Downloading ") {
+            primary = archive.starts_with("Chrome for Testing") || archive.starts_with("Chromium");
+        } else if primary {
+            if let Some(pct) = download_percent(text).filter(|pct| Some(*pct) > max_pct) {
+                max_pct = Some(pct);
+                report(pct);
+            }
+        }
+    }
+}
 
 /// Installs pinned `playwright-core` into `<browser_root>/runtime` and its exact matching Chrome
 /// for Testing binary into `<browser_root>/browsers`. Caller runs disposable `self_test_in_env`
@@ -40,6 +92,7 @@ pub(crate) fn provision_runtime_and_browser(
     playwright_module_override: Option<&Path>,
     env: &Env,
     timeout_override: Option<Duration>,
+    on_progress: Option<&dyn Fn(String)>,
 ) -> Result<(), BrowserProvisionError> {
     let Some(ref node_bin) = rt.node_bin else {
         return Err(BrowserProvisionError::PrerequisiteMissing(node_manual_prerequisite(rt.node_issue.as_ref())));
@@ -69,6 +122,9 @@ pub(crate) fn provision_runtime_and_browser(
         OsString::from(format!("playwright-core@{PINNED_PLAYWRIGHT_VERSION}")),
     ];
     let (npm_program, npm_exec_args) = build_npm_invocation(node_bin, npm_runner, npm_args, env);
+    if let Some(report) = on_progress {
+        report(format!("Step 1 of 3: Installing browser runtime (playwright-core {PINNED_PLAYWRIGHT_VERSION})…"));
+    }
     run_tracked_provisioning_step(
         "npm runtime install",
         &npm_program,
@@ -78,6 +134,7 @@ pub(crate) fn provision_runtime_and_browser(
         node_bin.parent(),
         &[(OsString::from("PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD"), OsString::from("1"))],
         npm_timeout,
+        None,
     )
     .map_err(BrowserProvisionError::Failed)?;
 
@@ -95,6 +152,9 @@ pub(crate) fn provision_runtime_and_browser(
         OsString::from("chromium"),
         OsString::from("--no-shell"),
     ];
+    if let Some(report) = on_progress {
+        report("Step 2 of 3: Downloading Chrome for Testing…".to_owned());
+    }
     run_tracked_provisioning_step(
         "Chrome for Testing install",
         node_bin,
@@ -104,6 +164,7 @@ pub(crate) fn provision_runtime_and_browser(
         node_bin.parent(),
         &[(OsString::from("PLAYWRIGHT_BROWSERS_PATH"), browsers_dir.as_os_str().to_os_string())],
         browser_timeout,
+        on_progress,
     )
     .map_err(BrowserProvisionError::Failed)
 }
@@ -120,6 +181,7 @@ pub(crate) fn run_tracked_provisioning_step(
     prepend_path_dir: Option<&Path>,
     extra_env: &[(OsString, OsString)],
     timeout: Duration,
+    on_download_progress: Option<&dyn Fn(String)>,
 ) -> Result<(), String> {
     let step_temp = browser_root.join("tmp").join(format!("prov-{}", uuid::Uuid::new_v4().simple()));
     ensure_private_dir(&step_temp).map_err(|e| format!("{label} failed to create temp dir: {e}"))?;
@@ -153,37 +215,43 @@ pub(crate) fn run_tracked_provisioning_step(
     })
     .map_err(|e| sanitize_error_message(&format!("{label} failed to start: {e}")))?;
 
-    // Drain stdout completely to prevent pipe-buffer stalls.
+    // The detached reader can outlive a timed-out child. Publish only from the waiting
+    // thread so late output can never overwrite the self-test or a subsequent install.
+    let (tx, rx) = mpsc::channel();
+    let track_download = on_download_progress.is_some();
     if let Some(mut stdout) = tracked.child.stdout.take() {
         let _ = std::thread::Builder::new().name("cf-browser-prov-out".to_owned()).spawn(move || {
-            let mut buf = [0u8; 2048];
-            while let Ok(1..) = stdout.read(&mut buf) {}
+            if track_download {
+                drain_download_progress(stdout, |pct| {
+                    let _ = tx.send(pct);
+                });
+            } else {
+                let _ = std::io::copy(&mut stdout, &mut std::io::sink());
+            }
         });
     }
     // Drain stderr completely while retaining only a bounded tail for sanitized failure diagnosis.
-    let err_tail = Arc::new(Mutex::new(String::new()));
+    let (hint_tx, hint_rx) = mpsc::channel();
     if let Some(mut stderr) = tracked.child.stderr.take() {
-        let tail_ref = Arc::clone(&err_tail);
         let _ = std::thread::Builder::new().name("cf-browser-prov-err".to_owned()).spawn(move || {
             let mut buf = [0u8; 1024];
+            let mut tail = Vec::new();
             while let Ok(n @ 1..) = stderr.read(&mut buf) {
-                let piece = String::from_utf8_lossy(&buf[..n]);
-                let mut guard = tail_ref.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-                guard.push_str(&piece);
-                if guard.len() > MAX_PROVISION_STDERR_BYTES {
-                    let keep_from = guard.len() - MAX_PROVISION_STDERR_BYTES;
-                    let mut cut = keep_from;
-                    while cut < guard.len() && !guard.is_char_boundary(cut) {
-                        cut += 1;
-                    }
-                    guard.drain(..cut);
-                }
+                tail.extend_from_slice(&buf[..n]);
+                let excess = tail.len().saturating_sub(MAX_PROVISION_STDERR_BYTES);
+                tail.drain(..excess);
+            }
+            if let Some(hint) = installer_failure_hint(&tail) {
+                let _ = hint_tx.send(hint);
             }
         });
     }
 
     let deadline = Instant::now() + timeout;
     let status = loop {
+        if let (Some(report), Some(pct)) = (on_download_progress, rx.try_iter().last()) {
+            report(format!("Step 2 of 3: Downloading Chrome for Testing ({pct}%)…"));
+        }
         match tracked.child.try_wait() {
             Ok(Some(st)) => break Some(st),
             Ok(None) => {
@@ -226,12 +294,10 @@ pub(crate) fn run_tracked_provisioning_step(
                 }
                 Ok(())
             } else {
-                let hint = err_tail.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
-                let last_line = hint.lines().rev().map(str::trim).find(|l| !l.is_empty()).unwrap_or("");
-                let base = if last_line.is_empty() {
-                    format!("{label} failed ({st})")
-                } else {
-                    format!("{label} failed ({st}): {}", sanitize_text(last_line, 180))
+                // Never use a partial read or wait indefinitely for an inherited pipe to close.
+                let base = match hint_rx.recv_timeout(Duration::from_millis(100)) {
+                    Ok(hint) => format!("{label} failed ({st}): {hint}"),
+                    Err(_) => format!("{label} failed ({st})"),
                 };
                 if let Err(detail) = cleanup {
                     Err(sanitize_error_message(&format!("{base}; cleanup is still pending: {detail}")))
@@ -240,5 +306,63 @@ pub(crate) fn run_tracked_provisioning_step(
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn installer_hint_skips_a_url_cut_by_the_stderr_tail_boundary() {
+        let mut tail = vec![b'x'; MAX_PROVISION_STDERR_BYTES];
+        assert_eq!(installer_failure_hint(&tail), None);
+        let last = b"\nfailed https://example.invalid/private\n";
+        tail[MAX_PROVISION_STDERR_BYTES - last.len()..].copy_from_slice(last);
+        assert_eq!(installer_failure_hint(&tail).as_deref(), Some("failed [redacted-url]"));
+    }
+
+    #[test]
+    fn download_percent_accepts_only_progress_rows() {
+        assert_eq!(download_percent("|         |   0% of 162.3 MiB"), Some(0));
+        assert_eq!(download_percent("|■■■■     |  40% of 162.3 MiB"), Some(40));
+        assert_eq!(download_percent("|■■■■■■■■■| 100% of 162.3 MiB"), Some(100));
+        for line in [
+            "https://example.invalid/|■■| 20% of 162.3 MiB",
+            "Downloading Chrome for Testing from https://example.invalid",
+            "40% of 162.3 MiB",
+            "| 40% of 162.3 MiB",
+            "|■■|  50% of https://example.invalid",
+            "|■■| 101% of 162.3 MiB",
+            "|■■| -10% of 162.3 MiB",
+            "|■■|  +1% of 162.3 MiB",
+            "|■■|  20%",
+        ] {
+            assert_eq!(download_percent(line), None, "{line}");
+        }
+    }
+
+    #[test]
+    fn download_progress_ignores_noise_retries_and_helper_downloads() {
+        let stdout = format!(
+            "Downloading Chrome for Testing from https://example.invalid/private\r\n\
+             |    | 0% of 162.3 MiB\r\
+             |■■  | 40% of 162.3 MiB\n\
+             |■■  | 40% of 162.3 MiB\n\
+             |■■  | 90% of 162.3 MiB{}\n\
+             Downloading FFMPEG from https://example.invalid\n\
+             |■■■■| 100% of 1 MiB\n\
+             Downloading Chromium from https://example.invalid/retry\n\
+             |    | 0% of 162.3 MiB\n\
+             |■■■ | 70% of 162.3 MiB\n\
+             |■■■■| 100% of 162.3 MiB\n\
+             Downloading WinLDD from https://example.invalid\n\
+             |    | 0% of 2 MiB\n\
+             |■■■■| 100% of 2 MiB\n",
+            " ".repeat(MAX_PROGRESS_LINE_BYTES)
+        );
+        let mut updates = Vec::new();
+        drain_download_progress(stdout.as_bytes(), |pct| updates.push(pct));
+        assert_eq!(updates, [0, 40, 70, 100]);
     }
 }

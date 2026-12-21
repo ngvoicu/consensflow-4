@@ -1772,6 +1772,7 @@ pub fn parse(args: &[String], cwd: &Path) -> Result<Invocation, String> {
             // What comes after `--` is the harness's own arguments for this member.
             no_more(&words, 3, &written)?;
             Command::Call(BoardCall::MemberAdd {
+                session_id: None,
                 name: one(&words, 2, "the team member's name")?.to_owned(),
                 role,
                 tier,
@@ -3065,6 +3066,7 @@ mod tests {
                 "off"
             ]),
             BoardCall::MemberAdd {
+                session_id: None,
                 name: "w1".to_owned(),
                 role: MemberRole::Worker,
                 tier: None,

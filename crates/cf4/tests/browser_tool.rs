@@ -579,6 +579,7 @@ impl BrowserHost {
                 member: None,
                 project: None,
                 call: BoardCall::ProjectStart {
+                    sessions: Vec::new(),
                     dir: self.project_dir.to_string_lossy().into_owned(),
                     name: Some(name.to_owned()),
                     members: specs,

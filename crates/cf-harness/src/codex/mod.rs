@@ -13,6 +13,7 @@ use crate::{
     MemberLaunch, Named, StatusSource,
 };
 
+mod hooks;
 pub mod record;
 pub mod usage;
 
@@ -75,9 +76,9 @@ const FLAGS: &[Flag] = &[
               member's own -c, else their config.toml's), which a launch's take the place of. \
               Omitted, and the person's own left as they are, under Windows .cmd/.bat shims, \
               where their config.toml cannot be read, and where it would take the command line \
-              past ARGV_SAFE_BOUND: the brief is then delivered on first inbox read. So is it in a \
-              thread taken up, which keeps the instructions it began with until it is compacted \
-              (0.177.4)",
+              past ARGV_SAFE_BOUND. A resumed thread can keep its original instructions until \
+              compaction, so SessionStart also supplies the current role on Codex 0.179.0. The \
+              first inbox read remains a fallback",
     },
     Flag {
         flag: "-c shell_environment_policy.set.<NAME>=<value>",
@@ -97,11 +98,19 @@ const FLAGS: &[Flag] = &[
         why: "captures Codex's thread id on turn completion even when the person only talks in the \
               terminal before any board tool is called (not a sub-agent's, whose turn names no \
               `client`); added only when keeping the conversation \
-              and when the person's config.toml and own arguments define no notify command. No \
-              pre-turn hook is added because it would require bypassing hook trust or replacing \
-              the person's configuration. The Chief and Counsel receive the team list on their \
-              first inbox read and changes on later reads. Inbox reads also deliver the role \
-              brief when the thread lacks the current version",
+              and when the person's config.toml and own arguments define no notify command.",
+    },
+    Flag {
+        flag: "-c hooks.SessionStart=<role hook>",
+        why: "supplies the current role and rules on resumed conversations and standing seats, including before a typed first prompt",
+    },
+    Flag {
+        flag: "-c hooks.UserPromptSubmit=<team hook>",
+        why: "gives the Chief and Counsel team news as each turn starts",
+    },
+    Flag {
+        flag: "-c hooks.state=<per-command trust>",
+        why: "trusts only the board's exact inline hook commands for this launch",
     },
     Flag {
         flag: "-c shell_environment_policy.set.CF4_SESSION_FROM=\"CODEX_THREAD_ID\"",
@@ -350,7 +359,44 @@ fn instructions_after(own: crate::OwnSettings<'_>, theirs: &[crate::pick::Taken]
 
 pub struct Codex;
 
+/// Follow npm's codex.cmd to the same platform package as @openai/codex/bin/codex.js.
+/// A native launch preserves the inline TOML in one argv element. Leave unknown wrappers
+/// alone, even if an unrelated Codex installation is in the same folder.
+#[cfg(any(windows, test))]
+fn npm_executable(shim: &std::path::Path, arch: &str) -> Option<std::path::PathBuf> {
+    if !crate::is_batch_shim(shim) || !shim.file_stem()?.to_str()?.eq_ignore_ascii_case("codex") {
+        return None;
+    }
+    let platform = match arch {
+        "x86_64" => "x64",
+        "aarch64" => "arm64",
+        _ => return None,
+    };
+    let dir = shim.parent()?;
+    let (modules, entry) = if dir.ends_with(".bin") {
+        (dir.parent()?.to_owned(), "../@openai/codex/bin/codex.js")
+    } else {
+        (dir.join("node_modules"), "node_modules/@openai/codex/bin/codex.js")
+    };
+    let wrapper = std::fs::read_to_string(shim).ok()?.replace('\\', "/").to_ascii_lowercase();
+    if !wrapper.contains(&format!(r#"%dp0%/{entry}" %*"#)) || !dir.join(entry).is_file() {
+        return None;
+    }
+    let package = modules.join("@openai/codex");
+    let native = format!("@openai/codex-win32-{platform}");
+    let target = format!("vendor/{arch}-pc-windows-msvc/bin/codex.exe");
+    [package.join("node_modules").join(&native), modules.join(native), package]
+        .into_iter()
+        .map(|root| root.join(&target))
+        .find(|bin| bin.is_file())
+}
+
 impl Harness for Codex {
+    #[cfg(windows)]
+    fn resolve_executable(&self, found: std::path::PathBuf) -> Result<std::path::PathBuf, String> {
+        Ok(npm_executable(&found, std::env::consts::ARCH).unwrap_or(found))
+    }
+
     fn id(&self) -> &'static str {
         "codex"
     }
@@ -579,6 +625,9 @@ impl Harness for Codex {
                 format!("[{},\"session-role\",\"--notify\"]", toml_string(&member.cf4.to_string_lossy())),
             );
         }
+        // Session flags are separate from file-based hooks. A member's own explicit
+        // inline overrides still come last and cannot inherit trust for a changed command.
+        let files = hooks::install(member, &mut args).into_iter().collect();
         if let Some(model) = member.model {
             args.push("-m".to_owned());
             args.push(model.to_owned());
@@ -605,7 +654,7 @@ impl Harness for Codex {
         // option, the person's own too, which are options of Codex's and not of the command.
         let named = match member.conversation {
             Some(Conversation::New { .. }) => Named::FromTheAgent,
-            Some(Conversation::TakeUp { name }) => {
+            Some(Conversation::TakeUp { name } | Conversation::TakeUpFile { name, .. }) => {
                 args.extend(["resume".to_owned(), name.to_owned()]);
                 Named::FromTheAgent
             }
@@ -647,7 +696,7 @@ impl Harness for Codex {
             program: "codex".to_owned(),
             args,
             env,
-            files: Vec::new(),
+            files,
             door: DeliveryDoor::Command {
                 program: "codex".to_owned(),
                 args: ["queue", "--thread", "{session}", "--message", "{line}"].map(str::to_owned).to_vec(),
@@ -680,6 +729,43 @@ mod tests {
 
     use super::*;
     use crate::McpServer;
+
+    #[test]
+    fn npm_shim_selects_the_native_codex_for_inline_hooks() {
+        for (local, arch, package) in [
+            (false, "x86_64", "@openai/codex/node_modules/@openai/codex-win32-x64"),
+            (true, "aarch64", "@openai/codex-win32-arm64"),
+            (false, "x86_64", "@openai/codex"),
+        ] {
+            let tmp = tempfile::tempdir().unwrap();
+            let prefix = tmp.path().join("npm with spaces");
+            let modules = prefix.join("node_modules");
+            let entry = modules.join("@openai/codex/bin/codex.js");
+            std::fs::create_dir_all(entry.parent().unwrap()).unwrap();
+            std::fs::write(&entry, "").unwrap();
+            let shim = if local { modules.join(".bin/codex.cmd") } else { prefix.join("codex.cmd") };
+            std::fs::create_dir_all(shim.parent().unwrap()).unwrap();
+            let parent = if local { ".." } else { "node_modules" };
+            std::fs::write(&shim, format!(r#""%_prog%" "%dp0%\{parent}\@openai\codex\bin\codex.js" %*"#)).unwrap();
+            assert!(npm_executable(&shim, arch).is_none());
+            let bin = modules.join(package).join(format!("vendor/{arch}-pc-windows-msvc/bin/codex.exe"));
+            std::fs::create_dir_all(bin.parent().unwrap()).unwrap();
+            std::fs::write(&bin, "").unwrap();
+            let found = npm_executable(&shim, arch).unwrap();
+            assert_eq!(found, bin);
+            let launch = Codex.launch(&MemberLaunch {
+                via_batch_shim: crate::is_batch_shim(&found),
+                pre_turn: true,
+                conversation: Some(Conversation::TakeUp { name: "existing" }),
+                ..crate::tests::member_launch(&[], false)
+            });
+            assert!(launch.args.iter().any(|arg| arg.starts_with("hooks.SessionStart=")));
+            assert!(launch.args.iter().any(|arg| arg.starts_with("hooks.UserPromptSubmit=")));
+            assert_eq!(launch.files.len(), 1);
+            std::fs::write(&shim, "@echo custom launcher").unwrap();
+            assert!(npm_executable(&shim, arch).is_none());
+        }
+    }
 
     fn board() -> McpServer {
         McpServer {
@@ -775,7 +861,7 @@ mod tests {
         assert_eq!(spec.program, "codex");
         assert_eq!(spec.args[0], "--no-daemon");
         assert_eq!(config(&spec, "check_for_update_on_startup"), Some("false"));
-        // Nothing is written for a Codex launch: everything is on the command line.
+        // A fresh worker has no role hook or launch file.
         assert!(spec.files.is_empty());
     }
 

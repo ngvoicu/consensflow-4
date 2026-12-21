@@ -4662,7 +4662,9 @@ mod lost_link {
                 rt.board.ledger().task_set_said(task, Some("original decision")).unwrap();
             }
             let original = key.task.map(|task| rt.board.ledger().task(task).unwrap().unwrap());
-            assert_eq!(rt.check_conversation_off_turn(key), Some((e.conversation(key), false)));
+            assert!(
+                matches!(rt.check_conversation_off_turn(key),Some(lifecycle::ConvCheck::Checked(name,false)) if name==e.conversation(key))
+            );
             assert!(e.recover(&pane, at));
             pane.assert_ended();
             let before = Snapshot::of(rt, key);
@@ -4923,7 +4925,9 @@ mod lost_link {
             let (rt, key) = (&e.rt, e.key);
             if named {
                 std::fs::write(e.record_path(key), "original decision").unwrap();
-                assert_eq!(rt.check_conversation_off_turn(key), Some((e.conversation(key), true)));
+                assert!(
+                    matches!(rt.check_conversation_off_turn(key),Some(lifecycle::ConvCheck::Checked(name,true)) if name==e.conversation(key))
+                );
             } else {
                 change_conversation(rt, key, None);
             }

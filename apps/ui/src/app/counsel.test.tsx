@@ -15,6 +15,7 @@ import { type BoardActions, BoardPage } from "./Board";
 import { CounselColumn } from "./CounselColumn";
 import { CopyToCounselDialog } from "./dialogs/CopyToCounselDialog";
 import { ProjectSettingsDialog } from "./dialogs/ProjectSettingsDialog";
+import { SwitchDialog } from "./dialogs/SwitchDialog";
 import { COUNSEL_DIVIDER, COUNSEL_MIN_HEIGHT } from "./layout";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
@@ -632,5 +633,266 @@ describe("Copy to Counsel, with three Counsels", () => {
       root = null;
       document.body.replaceChildren();
     }
+  });
+});
+
+describe("optional Session ID on Hire Counsel, and hidden on workers, edits, and Switch", () => {
+  const ALL_SIX = [
+    { id: "claude", displayName: "Claude Code", sample: "0d6f4f3e-1111-4222-8333-444455556666" },
+    { id: "codex", displayName: "Codex", sample: "019bca11-1234-7abc-8000-0123456789ab" },
+    { id: "agy", displayName: "Antigravity", sample: "11111111-2222-4333-8444-555555555555" },
+    { id: "pi", displayName: "Pi", sample: "pi.session_1-ok" },
+    { id: "devin", displayName: "Devin", sample: "devin_session-42" },
+    { id: "muse", displayName: "Muse Code", sample: "019bca22-aaaa-7bbb-8ccc-dddddddddddd" },
+  ] as const;
+
+  function makeSixHost(onAdd?: (call: Extract<BoardCall, { call: "memberAdd" }>) => HostResponse) {
+    const calls: BoardCall[] = [];
+    const bridge: Bridge = {
+      onEvent: () => () => undefined,
+      request: async (req): Promise<HostResponse> => {
+        if (req.op !== "board") return { kind: "ok" };
+        calls.push(req.call);
+        if (req.call.call === "harnesses") {
+          return {
+            kind: "board",
+            reply: {
+              reply: "harnesses",
+              harnesses: ALL_SIX.map((h) => ({ id: h.id, displayName: h.displayName, installed: true, supportsMcp: true })),
+            },
+          };
+        }
+        if (req.call.call === "models") {
+          return {
+            kind: "board",
+            reply: {
+              reply: "models",
+              harness: req.call.harness,
+              listing: {
+                models: [{ id: `${req.call.harness}-default`, label: "Default", efforts: [], markedDefault: true }],
+                readAt: 1,
+                freshness: { state: "fresh" },
+                how: "test",
+              },
+              read: `r.${req.call.harness}`,
+            },
+          };
+        }
+        if (req.call.call === "memberAdd") {
+          if (onAdd) return onAdd(req.call);
+          return {
+            kind: "board",
+            reply: {
+              reply: "member",
+              member: makeMember(req.call.name, req.call.role, {
+                harness: req.call.harness,
+                model: req.call.model,
+                running: true,
+              }),
+            },
+          };
+        }
+        return { kind: "ok" };
+      },
+    };
+    return { calls, bridge };
+  }
+
+  const hostWith = (hostId: string, capabilities: string[]) => ({
+    hostId,
+    bootId: "boot-1",
+    os: "macos",
+    arch: "aarch64",
+    hostname: hostId,
+    homeDir: "/Users/me",
+    pathSep: "/",
+    capabilities,
+  });
+
+  const setField = (el: HTMLInputElement | HTMLSelectElement, value: string) => {
+    const proto = el instanceof HTMLSelectElement ? HTMLSelectElement.prototype : HTMLInputElement.prototype;
+    act(() => {
+      Object.getOwnPropertyDescriptor(proto, "value")?.set?.call(el, value);
+      el.dispatchEvent(new Event(el instanceof HTMLSelectElement ? "change" : "input", { bubbles: true }));
+    });
+  };
+
+  it("shows Session ID on Hire Counsel across all 6 harnesses, trims payload, omits blank, and resets on harness/host switch", async () => {
+    const { calls, bridge } = makeSixHost();
+    const board: BoardView = {
+      project: { slug: "p", name: "Proj", dir: "/work/p", description: null, paused: false },
+      members: [makeMember("chief", "chief"), makeMember("w1", "worker")],
+      tasks: [],
+      unreadForYou: 0,
+      change: 1,
+    };
+    const hostA = hostWith("host-a", ["continue-session-id"]);
+    const hostB = hostWith("host-b", ["continue-session-id"]);
+    const page = await mount(
+      <ProjectSettingsDialog bridge={bridge} board={board} host={hostA} onChanged={() => undefined} onClose={() => undefined} />,
+    );
+
+    // Open Hire Counsel: visible across all 6 harnesses (including Muse), no Fork toggle, resets on harness switch.
+    const hireBtn = () => [...page.querySelectorAll<HTMLButtonElement>(".leader-empty button")].find((b) => b.textContent === "Hire Counsel")!;
+    await act(async () => hireBtn().click());
+    const harnessSelect = () => page.querySelector<HTMLSelectElement>('select[aria-label="Harness for the new team member"]')!;
+    const sessionInput = () => page.querySelector<HTMLInputElement>('input[aria-label="Session ID for the new team member"]')!;
+    expect(sessionInput()).not.toBeNull();
+    expect(sessionInput().disabled).toBe(true);
+    expect(page.querySelector(".staff-add input[type='checkbox']")).toBeNull();
+    expect(page.querySelector(".staff-add")?.textContent).not.toMatch(/\bfork\b/i);
+    expect(page.querySelector(".session-id-hint")?.textContent).toMatch(/pre-CF4 history/i);
+
+    for (const h of ALL_SIX) {
+      setField(harnessSelect(), h.id);
+      expect(sessionInput().disabled, h.id).toBe(false);
+      expect(sessionInput().value, `reset on switch to ${h.id}`).toBe("");
+      setField(sessionInput(), `  ${h.sample}  `);
+    }
+
+    // Host switch resets the in-progress Session ID.
+    await act(async () =>
+      root?.render(
+        <ProjectSettingsDialog bridge={bridge} board={board} host={hostB} onChanged={() => undefined} onClose={() => undefined} />,
+      ),
+    );
+    expect(sessionInput().value).toBe("");
+
+    // Submit with padded Muse UUID -> emits trimmed session_id.
+    setField(sessionInput(), "  019bca22-aaaa-7bbb-8ccc-dddddddddddd  ");
+    await act(async () => {
+      page.querySelector<HTMLButtonElement>(".staff-add button[type='submit']")?.click();
+    });
+    const firstHire = calls.find((c) => c.call === "memberAdd");
+    expect(firstHire).toMatchObject({
+      call: "memberAdd",
+      name: "counsel",
+      role: "counsel",
+      harness: "muse",
+      session_id: "019bca22-aaaa-7bbb-8ccc-dddddddddddd",
+    });
+
+    // Hire again leaving Session ID whitespace-only -> omits session_id completely.
+    await act(async () => hireBtn().click());
+    setField(harnessSelect(), "devin");
+    setField(sessionInput(), "   ");
+    await act(async () => {
+      page.querySelector<HTMLButtonElement>(".staff-add button[type='submit']")?.click();
+    });
+    const secondHire = calls.filter((c) => c.call === "memberAdd")[1];
+    expect(secondHire?.call).toBe("memberAdd");
+    expect(secondHire && "session_id" in secondHire).toBe(false);
+  });
+
+  it("never shows Session ID on worker hire, member edits, SwitchDialog, or older hosts", async () => {
+    const { bridge } = makeSixHost();
+    const chief = makeMember("chief", "chief");
+    const counsel = makeMember("counsel", "counsel");
+    const worker = makeMember("w1", "worker");
+    const board: BoardView = {
+      project: { slug: "p", name: "Proj", dir: "/work/p", description: null, paused: false },
+      members: [chief, counsel, worker],
+      tasks: [],
+      unreadForYou: 0,
+      change: 1,
+    };
+    const page = await mount(
+      <ProjectSettingsDialog
+        bridge={bridge}
+        board={board}
+        host={hostWith("host-a", ["continue-session-id"])}
+        onChanged={() => undefined}
+        onClose={() => undefined}
+      />,
+    );
+
+    // Edit Chief -> no Session ID.
+    await act(async () => page.querySelector<HTMLButtonElement>('button[aria-label="Edit chief"]')?.click());
+    expect(page.querySelector('input[aria-label^="Session ID"]')).toBeNull();
+
+    // Edit Counsel -> no Session ID.
+    await act(async () => page.querySelector<HTMLButtonElement>('button[aria-label="Edit counsel"]')?.click());
+    expect(page.querySelector('input[aria-label^="Session ID"]')).toBeNull();
+
+    // Edit Worker -> no Session ID.
+    await act(async () => page.querySelector<HTMLButtonElement>('button[aria-label="Edit w1"]')?.click());
+    expect(page.querySelector('input[aria-label^="Session ID"]')).toBeNull();
+
+    // Hire Worker -> no Session ID.
+    await act(async () => page.querySelector<HTMLButtonElement>('button[aria-label="Hire complex worker"]')?.click());
+    expect(page.querySelector('input[aria-label^="Session ID"]')).toBeNull();
+
+    // Older host without continue-session-id -> hidden even on Hire Counsel.
+    await act(async () =>
+      root?.render(
+        <ProjectSettingsDialog
+          bridge={bridge}
+          board={board}
+          host={hostWith("host-old", [])}
+          onChanged={() => undefined}
+          onClose={() => undefined}
+        />,
+      ),
+    );
+    const hireCounsel = [...page.querySelectorAll<HTMLButtonElement>(".leader-empty button")].find((b) => b.textContent === "Hire Counsel")!;
+    await act(async () => hireCounsel.click());
+    expect(page.querySelector('input[aria-label^="Session ID"]')).toBeNull();
+
+    // SwitchDialog -> never shows Session ID (for Chief or Counsel).
+    for (const standing of [chief, counsel]) {
+      act(() => root?.unmount());
+      root = null;
+      document.body.replaceChildren();
+      const switchPage = await mount(
+        <SwitchDialog bridge={bridge} project="p" member={standing} onSaid={() => undefined} onClose={() => undefined} />,
+      );
+      expect(switchPage.querySelector('input[aria-label^="Session ID"]')).toBeNull();
+    }
+  });
+
+  it("blocks invalid syntax on submit and displays host refusal in place without clearing Hire Counsel", async () => {
+    const { calls, bridge } = makeSixHost(() => ({
+      kind: "error",
+      code: "refused",
+      message: "Pi session 'missing-pi-session' was not found for /work/p",
+    }));
+    let changed = 0;
+    const board: BoardView = {
+      project: { slug: "p", name: "Proj", dir: "/work/p", description: null, paused: false },
+      members: [makeMember("chief", "chief")],
+      tasks: [],
+      unreadForYou: 0,
+      change: 1,
+    };
+    const page = await mount(
+      <ProjectSettingsDialog bridge={bridge} board={board} onChanged={() => (changed += 1)} onClose={() => undefined} />,
+    );
+    const hireBtn = [...page.querySelectorAll<HTMLButtonElement>(".leader-empty button")].find((b) => b.textContent === "Hire Counsel")!;
+    await act(async () => hireBtn.click());
+    setField(page.querySelector<HTMLSelectElement>('select[aria-label="Harness for the new team member"]')!, "pi");
+    const sessionInput = page.querySelector<HTMLInputElement>('input[aria-label="Session ID for the new team member"]')!;
+
+    // Invalid Pi path syntax blocked client-side before sending.
+    setField(sessionInput, "../escape");
+    await act(async () => {
+      page.querySelector<HTMLButtonElement>(".staff-add button[type='submit']")?.click();
+    });
+    expect(calls.some((c) => c.call === "memberAdd")).toBe(false);
+    expect(sessionInput.getAttribute("aria-invalid")).toBe("true");
+    expect(page.querySelector(".session-id-error")?.textContent).toMatch(/file path/i);
+
+    // Valid syntax sent to host; host refusal stays visible in place without clearing form or calling onChanged.
+    setField(sessionInput, "missing-pi-session");
+    expect(sessionInput.getAttribute("aria-invalid")).toBe("false");
+    await act(async () => {
+      page.querySelector<HTMLButtonElement>(".staff-add button[type='submit']")?.click();
+    });
+    expect(calls.filter((c) => c.call === "memberAdd")).toHaveLength(1);
+    expect(changed).toBe(0);
+    expect(page.querySelector(".staff-add .dialog-refusal")?.textContent).toBe(
+      "Pi session 'missing-pi-session' was not found for /work/p",
+    );
+    expect(page.querySelector<HTMLInputElement>('input[aria-label="Name of the team member"]')?.value).toBe("counsel");
+    expect(sessionInput.value).toBe("missing-pi-session");
   });
 });

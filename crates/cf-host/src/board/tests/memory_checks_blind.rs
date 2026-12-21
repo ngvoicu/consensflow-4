@@ -2186,7 +2186,9 @@ async fn t1500_b1_memory_calls_and_blind_sessions_never_adopt_forged_sessions_or
         fn launch(&self, launch: &MemberLaunch<'_>) -> LaunchSpec {
             let label = match launch.conversation {
                 Some(cf_harness::Conversation::New { name }) => format!("new:{name}"),
-                Some(cf_harness::Conversation::TakeUp { name }) => format!("takeup:{name}"),
+                Some(cf_harness::Conversation::TakeUp { name } | cf_harness::Conversation::TakeUpFile { name, .. }) => {
+                    format!("takeup:{name}")
+                }
                 None => "none".to_owned(),
             };
             self.0.lock().unwrap().push(label);

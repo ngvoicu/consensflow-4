@@ -55,6 +55,8 @@ pub fn inspect_readonly(path: &Path) -> Result<LedgerHealth, LedgerError> {
 const UPGRADE_TO_47: &str = include_str!("../upgrades/47.sql");
 /// Layout 47 -> 48: deletes every Lead with its messages and drops the feature-check columns.
 const UPGRADE_TO_48: &str = include_str!("../upgrades/48.sql");
+/// Layout 48 -> 49: adds the same empty external session table as a fresh store.
+const UPGRADE_TO_49: &str = include_str!("../upgrades/49.sql");
 
 /// Structural schema fingerprint (order-independent per-table column sets plus triggers and
 /// explicit indexes), derived from [`SCHEMA`] so historical `ALTER TABLE` column positions remain
@@ -88,6 +90,11 @@ fn expected_shape(layout: i64) -> Result<SchemaShape, LedgerError> {
     mem.execute_batch(SCHEMA)?;
     let mut shape = schema_shape(&mem)?;
     if layout == SCHEMA_VERSION {
+        return Ok(shape);
+    }
+    shape.tables.remove("external_sessions");
+    shape.tables.remove("retired_session_boundaries");
+    if layout == 48 {
         return Ok(shape);
     }
     // Layout 47: layout 48 plus the feature-check columns and index on tasks.
@@ -318,13 +325,13 @@ fn ensure_path_absent(path: &Path) -> Result<(), LedgerError> {
 }
 
 /// Writes a consistent standalone backup of `conn` into an owned private sibling staging directory
-/// and publishes it atomically via `hard_link` to `<file>.pre-48-<stamp>` without clobbering any
+/// and publishes it atomically via `hard_link` to `<file>.pre-{SCHEMA_VERSION}-<stamp>` without clobbering any
 /// pre-existing file, symlink, or SQLite sidecar (`-journal`, `-wal`, `-shm`).
-fn create_pre48_backup(conn: &Connection, db_path: &Path) -> Result<PathBuf, LedgerError> {
+fn create_pre_upgrade_backup(conn: &Connection, db_path: &Path) -> Result<PathBuf, LedgerError> {
     // SQLite's own clock names the copy: the host's time of day is not handed to the store.
     let stamp: i64 = conn.query_row("SELECT CAST(unixepoch('subsec') * 1000 AS INTEGER)", [], |row| row.get(0))?;
     let mut final_os = db_path.as_os_str().to_owned();
-    final_os.push(format!(".pre-48-{stamp}"));
+    final_os.push(format!(".pre-{SCHEMA_VERSION}-{stamp}"));
     let final_path = PathBuf::from(&final_os);
 
     ensure_path_absent(&final_path)?;
@@ -337,7 +344,7 @@ fn create_pre48_backup(conn: &Connection, db_path: &Path) -> Result<PathBuf, Led
     let parent = db_path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."));
     static STAGE_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let seq = STAGE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let stage_dir = parent.join(format!(".cf4-pre48-stage-{}-{stamp}-{seq}", std::process::id()));
+    let stage_dir = parent.join(format!(".cf4-pre{SCHEMA_VERSION}-stage-{}-{stamp}-{seq}", std::process::id()));
     let builder = {
         #[cfg(unix)]
         {
@@ -364,17 +371,17 @@ fn create_pre48_backup(conn: &Connection, db_path: &Path) -> Result<PathBuf, Led
     let publish_result = std::fs::hard_link(&staged_file, &final_path);
     let _ = std::fs::remove_dir_all(&stage_dir);
     if let Err(err) = publish_result {
-        return Err(LedgerError::Unknown(format!("cannot publish pre-48 backup {}: {err}", final_path.display())));
+        return Err(LedgerError::Unknown(format!("cannot publish pre-upgrade backup {}: {err}", final_path.display())));
     }
     Ok(final_path)
 }
 
-/// Brings a layout-46 or layout-47 store up to [`SCHEMA_VERSION`] in one transaction, after
+/// Brings a layout 46–48 store up to [`SCHEMA_VERSION`] in one transaction, after
 /// validating pre-existing integrity and copying the store whole beside itself
-/// (`<file>.pre-48-<ms>`) when it lives in a file. Caller holds `NO_CKPT_ON_CLOSE = true`
+/// (`<file>.pre-{SCHEMA_VERSION}-<ms>`) when it lives in a file. Caller holds `NO_CKPT_ON_CLOSE = true`
 /// across this call so any preflight, backup, or transaction error leaves the original DB and
 /// WAL untouched.
-fn upgrade_to_48(conn: &mut Connection, from: i64, backup_of: Option<&Path>) -> Result<(), LedgerError> {
+fn upgrade_to_current(conn: &mut Connection, from: i64, backup_of: Option<&Path>) -> Result<(), LedgerError> {
     let host_open: i64 = conn
         .query_row("SELECT host_open FROM host_generation WHERE singleton = 1", [], |row| row.get(0))
         .map_err(|_| {
@@ -391,10 +398,10 @@ fn upgrade_to_48(conn: &mut Connection, from: i64, backup_of: Option<&Path>) -> 
         )));
     }
     let backup_plan = if from == 46 { Some(plan_independent_members(conn)?) } else { None };
-    let expected_48 = expected_shape(SCHEMA_VERSION)?;
+    let expected = expected_shape(SCHEMA_VERSION)?;
 
     let owned_backup = match backup_of {
-        Some(path) => Some(create_pre48_backup(conn, path)?),
+        Some(path) => Some(create_pre_upgrade_backup(conn, path)?),
         None => None,
     };
 
@@ -405,15 +412,18 @@ fn upgrade_to_48(conn: &mut Connection, from: i64, backup_of: Option<&Path>) -> 
             apply_independent_members(&tx, plan)?;
             tx.execute_batch(UPGRADE_TO_47)?;
         }
-        tx.execute_batch(UPGRADE_TO_48)?;
+        if from < 48 {
+            tx.execute_batch(UPGRADE_TO_48)?;
+        }
+        tx.execute_batch(UPGRADE_TO_49)?;
         if tx.prepare("PRAGMA foreign_key_check")?.exists([])? {
             return Err(LedgerError::Unknown(format!(
-                "foreign key violation after upgrading the board from layout {from} to layout 48"
+                "foreign key violation after upgrading the board from layout {from} to layout {SCHEMA_VERSION}"
             )));
         }
-        if schema_shape(&tx)? != expected_48 {
+        if schema_shape(&tx)? != expected {
             return Err(LedgerError::Unknown(format!(
-                "schema verification failed after upgrading the board from layout {from} to layout 48"
+                "schema verification failed after upgrading the board from layout {from} to layout {SCHEMA_VERSION}"
             )));
         }
         let post_host_open: i64 = tx
@@ -442,8 +452,8 @@ fn prepare_connection(conn: &mut Connection, allow_create: bool, backup_of: Opti
     conn.set_db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, true)?;
     conn.pragma_update(None, "busy_timeout", 5000)?;
     let mut found: i64 = conn.query_row("PRAGMA user_version", [], |row| row.get(0))?;
-    if allow_create && ((found == 46 && matches_layout(conn, 46)?) || (found == 47 && matches_layout(conn, 47)?)) {
-        upgrade_to_48(conn, found, backup_of)?;
+    if allow_create && (46..SCHEMA_VERSION).contains(&found) && matches_layout(conn, found)? {
+        upgrade_to_current(conn, found, backup_of)?;
         found = SCHEMA_VERSION;
     }
     let empty_schema = found == 0

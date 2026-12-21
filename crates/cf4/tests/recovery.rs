@@ -2208,3 +2208,102 @@ fn a_job_a_worker_left_in_a_group_of_its_own_is_still_its_members_and_ends_with_
     let accepted = scene.accept("T-1");
     assert!(accepted.contains("T-1 is accepted"), "{accepted}");
 }
+
+#[cfg(unix)]
+#[path = "common/mini_host.rs"]
+mod mini_host;
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn imported_counsel_keeps_its_exact_pi_file_brief_and_team_across_host_restart() {
+    use cf_harness::{Conversation, HarnessMeta, Named};
+    use cf_proto::{BoardCall, MemberRole};
+    use mini_host::{board_call, start_project, IdleHarness, MiniHost};
+    use std::fs;
+
+    struct SavedPi;
+    impl Harness for SavedPi {
+        fn id(&self) -> &'static str {
+            "pi"
+        }
+        fn meta(&self) -> HarnessMeta {
+            mini_host::sh_meta("pi", false)
+        }
+        fn flags(&self) -> &'static [Flag] {
+            &[]
+        }
+        fn launch(&self, launch: &MemberLaunch<'_>) -> LaunchSpec {
+            let mut spec = IdleHarness::boxed("pi", false).launch(launch);
+            let Some(Conversation::TakeUpFile { name, path }) = launch.conversation else {
+                panic!("unexpected fresh start")
+            };
+            spec.conversation = Named::AsAsked;
+            spec.files.push(LaunchFile {
+                path: launch.launch_dir.join("resume.txt"),
+                contents: format!("{name}\n{path}\n{}", launch.role_brief),
+            });
+            spec
+        }
+    }
+
+    let mut host = MiniHost::start_with_lines(
+        tempfile::tempdir().unwrap(),
+        vec![IdleHarness::boxed("stand", false), Arc::new(SavedPi)],
+    )
+    .await;
+    let (client, _) = HostClient::connect(&host.socket, "owner").await.unwrap();
+    let slug = start_project(
+        &client,
+        &host.project_dir,
+        "continuity",
+        &[("chief", MemberRole::Chief, None, "stand"), ("helper", MemberRole::Worker, None, "stand")],
+    )
+    .await;
+    let cwd = host.project_dir.canonicalize().unwrap();
+    let dir = host
+        .home
+        .join(".pi/agent/sessions")
+        .join(format!("--{}--", cwd.to_str().unwrap().trim_start_matches('/').replace('/', "-")));
+    fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("2026-01-02T03-04-05-000Z_saved.jsonl");
+    fs::write(&file, format!("{}\n", serde_json::json!({"type":"session","id":"saved","cwd":cwd}))).unwrap();
+    let hire = |role| BoardCall::MemberAdd {
+        name: "guide".into(),
+        role,
+        tier: None,
+        harness: "pi".into(),
+        model: None,
+        effort: None,
+        read: None,
+        args: vec![],
+        session_id: Some("saved".into()),
+    };
+    let refused = board_call(&client, None, Some(&slug), hire(MemberRole::Worker)).await;
+    assert!(matches!(refused, HostResponse::Error { .. }), "{refused:?}");
+    let added = board_call(&client, None, Some(&slug), hire(MemberRole::Counsel)).await;
+    assert!(matches!(added, HostResponse::Board { .. }), "{added:?}");
+    drop(client);
+    let launch = host.home.join("launches").join(&slug).join("guide");
+    let mut previous = None;
+    for restart in [false, true] {
+        if restart {
+            host.restart().await;
+        }
+        let (client, _) = HostClient::connect(&host.socket, "owner").await.unwrap();
+        if restart {
+            let response = board_call(&client, None, Some(&slug), BoardCall::ProjectResume).await;
+            assert!(matches!(response, HostResponse::Board { .. }), "{response:?}");
+        }
+        let grant = host.live_grant(&slug, "guide", None).await;
+        assert_ne!(previous.as_ref(), Some(&grant));
+        let role = fs::read_to_string(launch.join("resume.txt")).unwrap();
+        assert!(role.starts_with(&format!("saved\n{}\n", file.canonicalize().unwrap().display())));
+        assert!(role.contains("@chief") && role.contains("@guide") && role.contains("Counsel"));
+        assert!(!launch.join("typed.log").exists());
+        let reply = board_call(&client, Some(&grant), Some(&slug), BoardCall::TeamNews { told: None }).await;
+        let HostResponse::Board { reply } = reply else { panic!("{reply:?}") };
+        assert!(matches!(*reply,BoardReply::TeamNews{news:Some(ref news),..} if news.contains("@chief")), "{reply:?}");
+        previous = Some(grant);
+    }
+    host.stop().await;
+}

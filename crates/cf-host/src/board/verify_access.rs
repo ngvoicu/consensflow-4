@@ -113,7 +113,7 @@ impl BoardRuntime {
     }
 }
 
-fn private_variable(name: &std::ffi::OsStr) -> bool {
+pub(super) fn private_variable(name: &std::ffi::OsStr) -> bool {
     name.to_string_lossy().to_ascii_uppercase().starts_with("CF4_")
         || cf_panes::session_variables::is_session_variable(name)
 }

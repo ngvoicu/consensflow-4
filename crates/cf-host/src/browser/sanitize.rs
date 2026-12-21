@@ -978,6 +978,18 @@ pub fn sanitize_error_message(msg: &str) -> String {
     sanitize_text(msg, MAX_ERROR_BYTES)
 }
 
+/// Installer URLs can contain private registry hosts, download paths and local filenames.
+/// Scrub secrets with their full context, then remove entire URL tokens before truncation.
+pub(super) fn sanitize_installer_stderr(line: &str, max_bytes: usize) -> String {
+    let clean = sanitize_text(line, usize::MAX);
+    let redacted = clean
+        .split_whitespace()
+        .map(|word| if word.contains("://") { "[redacted-url]" } else { word })
+        .collect::<Vec<_>>()
+        .join(" ");
+    truncate_utf8(&redacted, max_bytes)
+}
+
 /// Sanitizes and bounds a [`BrowserActionResult`] before returning it to an agent.
 ///
 /// When `target == BrowserTarget::Authenticated`, strictly enforces `eval-bcu-04b` §4:
@@ -1410,6 +1422,16 @@ fn scan_kv_value_len(after: &str) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn installer_stderr_redacts_urls_before_limiting_the_hint() {
+        let line =
+            "failed https://example.invalid/private HTTP://[::1]:8080/a,b file:///Users/me/cache password=hidden";
+        assert_eq!(
+            sanitize_installer_stderr(line, 80),
+            "failed [redacted-url] [redacted-url] [redacted-url] password=[redacted]"
+        );
+    }
 
     #[test]
     fn sanitize_text_redacts_password_and_secret_aliases_in_kv_and_json() {

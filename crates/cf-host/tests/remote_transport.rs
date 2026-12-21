@@ -376,6 +376,7 @@ async fn rm15_durable_op_id_deduplicates_across_abrupt_transport_disconnect() {
         member: None,
         project: None,
         call: BoardCall::ProjectStart {
+            sessions: Vec::new(),
             dir: proj_dir.to_string_lossy().into_owned(),
             name: Some("Remote Demo".into()),
             members: vec![MemberSpec {

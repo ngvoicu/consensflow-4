@@ -1,11 +1,19 @@
-import { useEffect, useLayoutEffect, useRef, useState } from "react";
+import { useEffect, useId, useLayoutEffect, useRef, useState } from "react";
 import type { HarnessView } from "../../bindings/HarnessView";
 import type { MemberView } from "../../bindings/MemberView";
 import type { Tier } from "../../bindings/Tier";
 import { ask } from "../../host/board";
 import type { Bridge } from "../../host/bridge";
 import { CONTRIBUTOR_WARNING, defaultModel, modelOf, optionText, type Own, readWords, revalidated, useModels } from "../models";
-import { type MemberDraft, TAKING_ROLES, type TakingRole, TIERS } from "../projectForms";
+import {
+  type MemberDraft,
+  SESSION_ID_HINT,
+  sessionIdPlaceholder,
+  sessionIdProblem,
+  TAKING_ROLES,
+  type TakingRole,
+  TIERS,
+} from "../projectForms";
 import { harnessName } from "../words";
 
 /** Each harness's models as the dialog read them, and a Refresh of one. */
@@ -34,6 +42,37 @@ export function useHarnesses(bridge: Bridge): { harnesses: HarnessView[] | null;
   return { harnesses, problem };
 }
 
+/** Calls `onReset` whenever the dialog's target host changes (ignoring brief disconnects on the same host). */
+export function useResetOnHostChange(
+  bridge: Bridge,
+  hostId: string | undefined,
+  hostLabel: string | undefined,
+  onReset: () => void,
+): void {
+  const onResetRef = useRef(onReset);
+  onResetRef.current = onReset;
+  const prevBridgeRef = useRef(bridge);
+  const prevHostIdRef = useRef(hostId);
+  const prevHostLabelRef = useRef(hostLabel);
+  useEffect(() => {
+    const bridgeChanged = bridge !== prevBridgeRef.current;
+    const hostIdChanged =
+      hostId !== undefined && prevHostIdRef.current !== undefined && hostId !== prevHostIdRef.current;
+    const hostLabelChanged =
+      hostLabel !== undefined && prevHostLabelRef.current !== undefined && hostLabel !== prevHostLabelRef.current;
+    prevBridgeRef.current = bridge;
+    if (hostId !== undefined || bridgeChanged) {
+      prevHostIdRef.current = hostId;
+    }
+    if (hostLabel !== undefined || bridgeChanged) {
+      prevHostLabelRef.current = hostLabel;
+    }
+    if (bridgeChanged || hostIdChanged || hostLabelChanged) {
+      onResetRef.current();
+    }
+  }, [bridge, hostId, hostLabel]);
+}
+
 export const emptyDraft = (name: string): MemberDraft => ({ name, harness: "", model: "", effort: "", read: null, args: [], role: "worker", tier: "" });
 
 /** What a member runs on, as one line: "Pi · openai/gpt-5.6-luna · low". */
@@ -55,6 +94,8 @@ export function MemberFields({
   about,
   fresh = true,
   harnessLocked = false,
+  allowSessionId = false,
+  sessionSubmitCount = 0,
   onSwitch,
 }: {
   draft: MemberDraft;
@@ -66,6 +107,10 @@ export function MemberFields({
   fresh?: boolean;
   /** A Chief or Counsel being changed: another harness is a Switch, not a change. */
   harnessLocked?: boolean;
+  /** Shows the optional Session ID input for continuing an existing session in place (New Project Chief/Counsel and Hire Counsel only). */
+  allowSessionId?: boolean;
+  /** Incremented by the parent form when a submit attempt hits a Session ID syntax error. */
+  sessionSubmitCount?: number;
   onSwitch?: (() => void) | undefined;
 }) {
   const known = harnesses ?? [];
@@ -93,9 +138,32 @@ export function MemberFields({
   const fallbackEffort = fallback?.defaultEffort ?? "";
   const [filter, setFilter] = useState("");
   const modelSelect = useRef<HTMLSelectElement>(null);
+  const idPrefix = useId();
+  const [showSessionError, setShowSessionError] = useState(false);
+  const [dismissedSubmitCount, setDismissedSubmitCount] = useState(0);
+  const submitCountRef = useRef(sessionSubmitCount);
+  submitCountRef.current = sessionSubmitCount;
 
   // Clear before the new harness or refreshed list can appear under the old filter.
   useLayoutEffect(() => setFilter(""), [draft.harness, listing]);
+
+  // Reset deferred Session ID validation state on harness change, cleared input, or host reset.
+  useEffect(() => {
+    setShowSessionError(false);
+    setDismissedSubmitCount(submitCountRef.current);
+  }, [draft.harness]);
+  useEffect(() => {
+    if (!draft.sessionId) {
+      setShowSessionError(false);
+      setDismissedSubmitCount(submitCountRef.current);
+    }
+  }, [draft.sessionId]);
+  useEffect(() => {
+    if (sessionSubmitCount === 0) {
+      setShowSessionError(false);
+      setDismissedSubmitCount(0);
+    }
+  }, [sessionSubmitCount]);
 
   // A member with no model picked is given the harness's own default once its list is read.
   useEffect(() => {
@@ -167,8 +235,18 @@ export function MemberFields({
             value={draft.harness}
             onChange={(event) => {
               setChanged(null);
-              // A harness's arguments are its own: none goes to another.
-              onChange({ ...draft, harness: event.target.value, model: "", effort: "", read: null, args: [] });
+              setShowSessionError(false);
+              setDismissedSubmitCount(submitCountRef.current);
+              // A harness's arguments and session ID belong to that harness: neither carries over.
+              onChange({
+                ...draft,
+                harness: event.target.value,
+                model: "",
+                effort: "",
+                read: null,
+                args: [],
+                ...(draft.sessionId !== undefined || allowSessionId ? { sessionId: "" } : {}),
+              });
             }}
             required
           >
@@ -281,6 +359,61 @@ export function MemberFields({
         </select>
       </label>
       {argsLine}
+      {allowSessionId ? (() => {
+        const sessionInputId = `${idPrefix}-session-id`;
+        const sessionHintId = `${idPrefix}-session-hint`;
+        const sessionErrorId = `${idPrefix}-session-error`;
+        const sessionProblem = sessionIdProblem(draft.harness, draft.sessionId);
+        const sessionErrorVisible = Boolean(
+          sessionProblem && (showSessionError || sessionSubmitCount > dismissedSubmitCount),
+        );
+        return (
+          <div className="session-id-field">
+            <label htmlFor={sessionInputId}>
+              <span className="session-id-label">
+                Session ID <span className="field-optional">(optional)</span>
+              </span>
+            </label>
+            <input
+              id={sessionInputId}
+              type="text"
+              className="session-id-input"
+              aria-label={`Session ID for ${about}`}
+              aria-invalid={sessionErrorVisible ? "true" : "false"}
+              aria-describedby={sessionErrorVisible ? `${sessionHintId} ${sessionErrorId}` : sessionHintId}
+              data-session-id-for={about}
+              value={draft.sessionId ?? ""}
+              disabled={draft.harness === ""}
+              placeholder={sessionIdPlaceholder(draft.harness)}
+              autoComplete="off"
+              autoCorrect="off"
+              autoCapitalize="none"
+              spellCheck={false}
+              onChange={(event) => {
+                const nextSessionId = event.target.value;
+                if (sessionIdProblem(draft.harness, nextSessionId) === null) {
+                  setShowSessionError(false);
+                  setDismissedSubmitCount(submitCountRef.current);
+                }
+                onChange({ ...draft, sessionId: nextSessionId });
+              }}
+              onBlur={() => {
+                if (sessionIdProblem(draft.harness, draft.sessionId) !== null) {
+                  setShowSessionError(true);
+                }
+              }}
+            />
+            <p id={sessionHintId} className="dialog-help session-id-hint">
+              {SESSION_ID_HINT}
+            </p>
+            {sessionErrorVisible && sessionProblem ? (
+              <p id={sessionErrorId} className="dialog-refusal session-id-error" role="alert">
+                {sessionProblem}
+              </p>
+            ) : null}
+          </div>
+        );
+      })() : null}
     </>
   );
 }

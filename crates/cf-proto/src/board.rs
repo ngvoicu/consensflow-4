@@ -464,6 +464,15 @@ pub struct ProjectView {
     pub archived: bool,
 }
 
+/// An existing conversation to continue in place for one standing member.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[ts(export)]
+pub struct MemberSessionSpec {
+    pub member: String,
+    pub session_id: String,
+}
+
 /// A member to be added: who it is and what it runs on.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
@@ -1188,6 +1197,9 @@ pub enum BoardCall {
         dir: String,
         name: Option<String>,
         members: Vec<MemberSpec>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        #[ts(as = "Option<Vec<MemberSessionSpec>>", optional)]
+        sessions: Vec<MemberSessionSpec>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         #[ts(optional)]
         specs: Option<SpecsOverride>,
@@ -1233,6 +1245,9 @@ pub enum BoardCall {
         /// The read of the harness's models the model was picked from.
         #[serde(default)]
         read: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        session_id: Option<String>,
         args: Vec<String>,
     },
     /// What a member runs on from its next start: its harness, its model and effort, and the
@@ -2484,7 +2499,7 @@ mod tests {
             BoardCall::ProjectClose,
             BoardCall::ProjectArchive,
             BoardCall::ProjectRestore,
-            BoardCall::ProjectStart { dir: s(), name: None, members: Vec::new(), specs: None },
+            BoardCall::ProjectStart { sessions: Vec::new(), dir: s(), name: None, members: Vec::new(), specs: None },
             BoardCall::ProjectRename { name: s() },
             BoardCall::ProjectDescribe { description: s() },
             BoardCall::ProjectAutoQuotaRecovery { enabled: true },
@@ -2492,6 +2507,7 @@ mod tests {
             BoardCall::Harnesses,
             BoardCall::Models { harness: s(), refresh: false },
             BoardCall::MemberAdd {
+                session_id: None,
                 name: s(),
                 role: MemberRole::Worker,
                 tier: None,
@@ -3573,6 +3589,27 @@ mod tests {
         assert!(value.get("backupOf").is_none(), "{value}");
         assert_eq!(from_value::<MemberSpec>(value).unwrap(), spec);
         assert!(!MemberSpec::decl(&ts_rs::Config::new()).contains("backupOf"));
+    }
+
+    #[test]
+    fn continue_session_id_is_optional_on_protocol_29() {
+        use serde_json::{from_value, json, to_value};
+
+        assert_eq!((crate::MIN_PROTOCOL_VERSION, crate::PROTOCOL_VERSION), (29, 29));
+        assert_eq!(crate::CONTINUE_SESSION_ID_CAPABILITY, "continue-session-id");
+        let start = json!({"call":"projectStart","dir":"/work","name":null,"members":[]});
+        let hire = json!({"call":"memberAdd","name":"peer","role":"counsel","tier":null,
+                          "harness":"pi","model":null,"effort":null,"read":null,"args":[]});
+        let sessions = json!([{"member":"chief","sessionId":"one"},{"member":"peer","sessionId":"two"}]);
+        for (mut wire, field, value) in [(start, "sessions", sessions), (hire, "session_id", json!("two"))] {
+            let fresh = from_value::<BoardCall>(wire.clone()).unwrap();
+            assert_eq!(to_value(&fresh).unwrap(), wire);
+            wire[field] = value;
+            let resumed = from_value::<BoardCall>(wire.clone()).unwrap();
+            assert_ne!(fresh, resumed);
+            assert_eq!(to_value(&resumed).unwrap(), wire);
+        }
+        assert!(from_value::<MemberSessionSpec>(json!({"member":"chief","sessionId":"one","fork":true})).is_err());
     }
 
     /// Protocol 22 switch readiness/rest/outcomes: `Off::Starting`, `PendingSwitchView`,

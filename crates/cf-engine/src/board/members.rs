@@ -256,6 +256,51 @@ impl Board {
         })
     }
 
+    /// An existing project can only hire a Counsel onto an external conversation.
+    #[allow(clippy::too_many_arguments)]
+    pub fn member_add_with_session(
+        &self,
+        caller: &Caller,
+        project: &Project,
+        name: &str,
+        role: MemberRole,
+        tier: Option<Tier>,
+        runs: &Runs<'_>,
+        pass: &str,
+        session: &cf_ledger::ExternalSession,
+    ) -> Result<Member, BoardError> {
+        Self::person_only(caller, "continue a session")?;
+        if role != MemberRole::Counsel {
+            return refused("only a new Counsel may continue a session on this board");
+        }
+        self.ledger.atomic(|| {
+            let member = self.member_add_runs(caller, project, name, role, tier, runs, pass)?;
+            self.bind_external_session(&member, session)?;
+            Ok(member)
+        })
+    }
+
+    pub(super) fn bind_external_session(
+        &self,
+        member: &Member,
+        session: &cf_ledger::ExternalSession,
+    ) -> Result<(), BoardError> {
+        if !matches!(member.role, MemberRole::Chief | MemberRole::Counsel) {
+            return refused("only Chief and Counsel may continue an existing session");
+        }
+        if member.harness != session.harness || session.session_id.is_empty() || session.history_boundary.is_none() {
+            return refused("the session was not verified for this harness");
+        }
+        match self.ledger.external_session_set(member.id, session) {
+            Err(cf_ledger::LedgerError::SessionClaimed) => {
+                return refused("this session is already claimed by another member")
+            }
+            result => result?,
+        }
+        self.ledger.conversation_set(member.id, None, &session.harness, &session.session_id, session.created_at_ms)?;
+        Ok(())
+    }
+
     /// Refuses reusing a departed Counsel's name for any non-Counsel seat.
     /// `Ledger::member_add` revives a departed member row by `(project_id, name)` and rewrites its
     /// `role`, which would expose that former Counsel's private messages to sibling Counsels.

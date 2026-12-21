@@ -2,6 +2,7 @@
 // the board's: a name that is refused is refused there, and said where it was typed.
 
 import type { MemberRole } from "../bindings/MemberRole";
+import type { MemberSessionSpec } from "../bindings/MemberSessionSpec";
 import type { MemberSpec } from "../bindings/MemberSpec";
 import type { MemberView } from "../bindings/MemberView";
 import type { ProjectView } from "../bindings/ProjectView";
@@ -212,6 +213,8 @@ export interface MemberDraft {
   /** Role and tier for `SlotGrid` members (taking roles). */
   role: SlotRole;
   tier: Tier | "";
+  /** Optional existing CLI session ID to continue in place on New Project (Chief/Counsel) or Hire Counsel. */
+  sessionId?: string;
 }
 
 export function draftOf(member: MemberView): MemberDraft {
@@ -240,6 +243,102 @@ export function specOf(draft: MemberDraft, kind: "chief" | "counsel" | "taking")
     args: draft.args,
     tier: takesTasks(role) && draft.tier !== "" ? draft.tier : null,
   };
+}
+
+/** Host capability required to continue an existing CLI session ID on ProjectStart and MemberAdd. */
+export const CONTINUE_SESSION_ID_CAPABILITY = "continue-session-id";
+
+/** Maximum Session ID length enforced by `cf_harness::external_session::validate_external_session_id`. */
+export const SESSION_ID_MAX = 200;
+
+/** Concise guidance shown with the optional Session ID input. */
+export const SESSION_ID_HINT =
+  "Leave blank to start a new session, or enter an existing session ID for this project folder to continue in place. Keeps harness context; pre-CF4 history is not automatically published to the board.";
+
+const UUID_HARNESSES = new Set(["claude", "codex", "agy", "muse"]);
+const HYPHENATED_UUID = /^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$/;
+const CONTROL_CHAR = /[\x00-\x1f\x7f]/;
+const ASCII_PRINTABLE = /^[\x20-\x7e]+$/;
+const PI_SESSION_ID = /^[A-Za-z0-9](?:[A-Za-z0-9_.-]*[A-Za-z0-9])?$/;
+const DEVIN_SESSION_ID = /^[A-Za-z0-9][A-Za-z0-9_-]*$/;
+
+/** Format placeholder for a harness's optional Session ID field. */
+export function sessionIdPlaceholder(harness: string): string {
+  if (harness === "") {
+    return "Choose a harness first";
+  }
+  if (UUID_HARNESSES.has(harness)) {
+    return "Existing session UUID";
+  }
+  if (harness === "pi") {
+    return "Existing Pi session ID";
+  }
+  if (harness === "devin") {
+    return "Existing Devin session ID";
+  }
+  return "Existing session ID";
+}
+
+/** Trims outer whitespace from an optional Session ID; returns `undefined` when blank. */
+export function trimmedSessionId(raw: string | undefined): string | undefined {
+  const trimmed = raw?.trim() ?? "";
+  return trimmed === "" ? undefined : trimmed;
+}
+
+/**
+ * Client-side syntax guard mirroring `cf_harness::external_session::validate_external_session_id`.
+ * Blank values are valid (start a fresh session). Existence, project-folder ownership, and claims
+ * are validated by the host so real host errors are never hidden.
+ */
+export function sessionIdProblem(harness: string, raw: string | undefined): string | null {
+  const id = trimmedSessionId(raw);
+  if (id === undefined) {
+    return null;
+  }
+  if (harness === "") {
+    return "Choose a harness before entering a session ID.";
+  }
+  if (CONTROL_CHAR.test(id)) {
+    return "Session ID cannot contain control characters.";
+  }
+  if (id.length > SESSION_ID_MAX || !ASCII_PRINTABLE.test(id)) {
+    return `Session ID must be 1 to ${SESSION_ID_MAX} ASCII characters.`;
+  }
+  if (UUID_HARNESSES.has(harness)) {
+    return HYPHENATED_UUID.test(id)
+      ? null
+      : "Enter a full hyphenated UUID (for example, 019bca11-1234-7abc-8000-0123456789ab).";
+  }
+  if (harness === "pi") {
+    if (id.toLowerCase().endsWith(".jsonl")) {
+      return "Enter the Pi session ID, not the .jsonl filename.";
+    }
+    if (id.includes("/") || id.includes("\\") || id.includes("..")) {
+      return "Enter the Pi session ID, not a file path.";
+    }
+    return PI_SESSION_ID.test(id)
+      ? null
+      : "Pi session IDs use letters, digits, '.', '_' or '-', starting and ending with a letter or digit.";
+  }
+  if (harness === "devin") {
+    return DEVIN_SESSION_ID.test(id)
+      ? null
+      : "Devin session IDs start with a letter or digit and use only letters, digits, '_' or '-'.";
+  }
+  return null;
+}
+
+/** Builds the optional `ProjectStart.sessions` array from standing-seat drafts, omitting blanks. */
+export function sessionSpecsOf(drafts: readonly Pick<MemberDraft, "name" | "sessionId">[]): MemberSessionSpec[] {
+  const out: MemberSessionSpec[] = [];
+  for (const draft of drafts) {
+    const member = draft.name.trim();
+    const sessionId = trimmedSessionId(draft.sessionId);
+    if (member && sessionId) {
+      out.push({ member, sessionId });
+    }
+  }
+  return out;
 }
 
 /** Default handle prefix for each `SlotGrid` role. */

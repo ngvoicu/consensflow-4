@@ -87,7 +87,7 @@ const SESSION_ID_KEYS: &[&str] =
     &["conversation_id", "conversationId", "session_id", "sessionId", "thread_id", "threadId", "thread-id"];
 
 /// Maximum length of a captured session identifier.
-const SESSION_ID_MAX_LEN: usize = 200;
+pub(crate) const SESSION_ID_MAX_LEN: usize = 200;
 
 /// Whether `id` is a safe, plain harness session/thread identifier.
 fn valid_session_id(id: &str) -> bool {

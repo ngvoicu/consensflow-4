@@ -222,6 +222,7 @@ fn a_project_is_started_with_its_staff_and_its_chief_at_once_or_not_at_all() {
         asked(
             &scene,
             cf_proto::BoardCall::ProjectStart {
+                sessions: Vec::new(),
                 dir: dir.to_string_lossy().into_owned(),
                 name: Some("Fresh start".to_owned()),
                 members,
@@ -574,6 +575,7 @@ fn a_project_starts_its_mandatory_chief_and_counsel() {
     let no_chief = asked(
         &scene,
         cf_proto::BoardCall::ProjectStart {
+            sessions: Vec::new(),
             dir: folder.to_string_lossy().into_owned(),
             name: Some("Solo".to_owned()),
             members: vec![spec("counsel1", cf_proto::MemberRole::Counsel, &counsel_steps)],
@@ -587,6 +589,7 @@ fn a_project_starts_its_mandatory_chief_and_counsel() {
     let started = asked(
         &scene,
         cf_proto::BoardCall::ProjectStart {
+            sessions: Vec::new(),
             dir: folder.to_string_lossy().into_owned(),
             name: Some("Solo".to_owned()),
             members: vec![
@@ -1015,6 +1018,7 @@ fn a_slot_holds_five_independent_members_and_an_empty_slot_waits_for_a_hire() {
     let refused = scene.cf4_fails(&["team", "add", "w6", "--harness", "scripted"]);
     assert!(refused.contains("the standard worker slot is full (5/5 instances:"), "{refused}");
     let add = cf_proto::BoardCall::MemberAdd {
+        session_id: None,
         name: "w6".to_owned(),
         role: cf_proto::MemberRole::Worker,
         tier: None,

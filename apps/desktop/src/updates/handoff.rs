@@ -757,6 +757,7 @@ mod tests {
             session,
             None,
             BoardCall::ProjectStart {
+                sessions: Vec::new(),
                 dir: dir.to_string_lossy().into_owned(),
                 name: Some(name.into()),
                 members: vec![cf_proto::board::MemberSpec {

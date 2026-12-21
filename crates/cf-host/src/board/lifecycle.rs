@@ -1,12 +1,14 @@
 use super::*;
 
 /// Pre-checked conversation record status resolved outside `self.turn` (rules T1–T5).
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub(super) enum ConvCheck {
     /// Not pre-checked (falls back to `record_exists` only if no candidate check was done).
+    #[default]
     Unchecked,
     /// Pre-checked off-turn for `(conversation_name, exists_on_disk)`.
     Checked(String, bool),
+    Imported(Box<external_sessions::ImportCheck>),
     /// Skip resume and start a fresh conversation (`start_as_new` after an unresumable exit).
     ForceNew,
     /// The exact candidate rechecked for this lost run. No fallback or retirement.
@@ -307,15 +309,6 @@ impl Drop for RecordedCapabilities<'_> {
     fn drop(&mut self) {
         if let Some(key) = self.key.take() {
             self.runtime.clear_launched_capabilities(key);
-        }
-    }
-}
-
-impl From<Option<(String, bool)>> for ConvCheck {
-    fn from(value: Option<(String, bool)>) -> Self {
-        match value {
-            Some((name, ok)) => Self::Checked(name, ok),
-            None => Self::Unchecked,
         }
     }
 }
@@ -1797,7 +1790,7 @@ impl BoardRuntime {
             return;
         }
         // Whether its conversation's record is on disk, looked at outside `self.turn`.
-        let pre_conv = ConvCheck::from(self.check_conversation_off_turn(key));
+        let pre_conv = self.check_conversation_off_turn(key).unwrap_or_default();
         let Some(_turn) = self.turn_if_free() else { return };
         if self.slot_rest_blocker(key, self.uptime_ms()).is_some() {
             return;
@@ -1925,7 +1918,7 @@ impl BoardRuntime {
             return;
         }
         // Check saved record presence outside `self.turn` (rules T1–T5).
-        let pre_conv = ConvCheck::from(self.check_conversation_off_turn(key));
+        let pre_conv = self.check_conversation_off_turn(key).unwrap_or_default();
         let Some(turn) = self.turn_if_free() else { return };
         let now = self.uptime_ms();
         let ledger = self.board.ledger();
@@ -2017,7 +2010,7 @@ impl BoardRuntime {
 
     /// A later pass, its waiter done: what the end of its run came to, as it is now.
     fn change_after_its_end(self: &Arc<Self>, key: PaneKey) {
-        let pre_conv = ConvCheck::from(self.check_conversation_off_turn(key));
+        let pre_conv = self.check_conversation_off_turn(key).unwrap_or_default();
         let Some(_turn) = self.turn_if_free() else { return };
         self.complete_change(key, pre_conv);
     }
@@ -2170,7 +2163,7 @@ impl BoardRuntime {
         };
         // Clean up leftovers and check record existence OUTSIDE `self.turn` (`ARCH-09`, rules T1–T5).
         let seen_to = self.see_to_what_was_left(key.member).unwrap_or_default();
-        let pre_conv = ConvCheck::from(self.check_conversation_off_turn(key));
+        let pre_conv = self.check_conversation_off_turn(key).unwrap_or_default();
         let _turn = self.turn.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         // Looked at again, now that nothing else changes.
         let starts = can_start();
@@ -2356,7 +2349,7 @@ impl BoardRuntime {
         }
         // A Chief or a Counsel taking its conversation up keeps the model the person picked in its
         // terminal (the harness's own /model), as ConsensFlow 3 does.
-        let own = held.is_none().then(|| self.own_model_at_reopen(member)).flatten();
+        let own = held.is_none().then(|| self.own_model_at_reopen(member, &pre_conv)).flatten();
         let member = own.as_ref().unwrap_or(member);
         if self.slots().get(&key).is_some_and(|slot| slot.failed_starts >= START_TRIES) {
             return;
@@ -2516,7 +2509,7 @@ impl BoardRuntime {
         }
     }
 
-    fn previous_conversation(&self, key: PaneKey) -> Option<PreviousConversation> {
+    pub(super) fn previous_conversation(&self, key: PaneKey) -> Option<PreviousConversation> {
         let ledger = self.board.ledger();
         let member = ledger.member(key.member).ok()??;
         if ledger.conversation_of(key.member, key.task).ok()?.is_some_and(|(on, _)| on != member.harness) {
@@ -2550,6 +2543,12 @@ impl BoardRuntime {
                 if !exists {
                     return Err(RECORD_MISSING);
                 }
+            }
+            (Some((_, None)), ConvCheck::Imported(check)) => {
+                let ledger = self.board.ledger();
+                let project = ledger.project(member.project_id).ok().flatten().ok_or(CONVERSATION_CHANGED)?;
+                check.validate(ledger, member, Path::new(&project.dir))?;
+                return Ok(ConvCheck::Imported(check));
             }
             (None, ConvCheck::Unchecked) => {}
             _ => return Err(CONVERSATION_CHANGED),
@@ -2599,9 +2598,14 @@ impl BoardRuntime {
 
     /// Checks on disk whether `key`'s candidate conversation record exists, intended to be called
     /// **outside** `self.turn` so filesystem lookups never block concurrent board calls.
-    pub(super) fn check_conversation_off_turn(&self, key: PaneKey) -> Option<(String, bool)> {
+    pub(super) fn check_conversation_off_turn(&self, key: PaneKey) -> Option<ConvCheck> {
         let ledger = self.board.ledger();
         let member = ledger.member(key.member).ok().flatten()?;
+        if key.task.is_none() {
+            if let Some(session) = ledger.external_session_get(member.id).ok()? {
+                return self.check_import_off_turn(&member, session).map(|check| ConvCheck::Imported(Box::new(check)));
+            }
+        }
         let (name, prev_task) = self.candidate_conversation(&member, key.task).ok().flatten()?;
         let harness = self.harnesses.get(member.harness.as_str())?;
         if harness.names_a_conversation(&member.args) {
@@ -2613,7 +2617,7 @@ impl BoardRuntime {
         let record_key = PaneKey { member: member.id, task: prev_task.or(key.task) };
         let launch_dir = self.launch_dir(&project, &member, record_key);
         let exists = crate::history::record_exists(harness.as_ref(), &folders.place(&cwd, Some(&launch_dir)), &name);
-        Some((name, exists))
+        Some(ConvCheck::Checked(name, exists))
     }
 
     /// Prefetches on-disk conversation record existence outside `self.turn` for board calls that
@@ -2624,7 +2628,7 @@ impl BoardRuntime {
         caller: &Caller,
         project: Option<&str>,
         call: &BoardCall,
-    ) -> HashMap<PaneKey, (String, bool)> {
+    ) -> HashMap<PaneKey, ConvCheck> {
         let mut out = HashMap::new();
         let Ok(proj) = self.project_for(caller, project) else {
             return out;
@@ -2713,14 +2717,28 @@ impl BoardRuntime {
         if is_blind && matches!(pre_checked, ConvCheck::Recover(_)) {
             return Ok(None);
         }
-        let candidate = match pre_checked {
-            ConvCheck::ForceNew => None,
-            ConvCheck::Recover(prior) => prior.clone(),
-            _ => self.candidate_conversation(member, of_task)?,
+        let imported =
+            if of_task.is_none() { ledger.external_session_get(member.id).map_err(|e| e.to_string())? } else { None };
+        let candidate = if let Some(session) = &imported {
+            let ConvCheck::Imported(check) = pre_checked else {
+                return Err("Cannot resume imported session without a current check. Retry the start.".into());
+            };
+            check.validate(ledger, member, cwd).map_err(|why| format!("Cannot resume imported session. {why}"))?;
+            Some((session.session_id.clone(), None))
+        } else {
+            match pre_checked {
+                ConvCheck::Imported(_) => return Err(CONVERSATION_CHANGED.into()),
+                ConvCheck::ForceNew => None,
+                ConvCheck::Recover(prior) => prior.clone(),
+                _ => self.candidate_conversation(member, of_task)?,
+            }
         };
         let Some((name, prev_task)) = candidate else {
             return Ok(None);
         };
+        if ledger.imported_elsewhere(member.id, &member.harness, &name).map_err(|e| e.to_string())? {
+            return Err(CONVERSATION_CHANGED.into());
+        }
         if is_blind {
             let Some(tid) = of_task else { return Ok(None) };
             if prev_task.is_some()
@@ -2731,15 +2749,16 @@ impl BoardRuntime {
                 return Ok(None);
             }
         }
-        let exists = match pre_checked {
-            ConvCheck::Recover(_) => true,
-            ConvCheck::Checked(checked, ok) if *checked == name => *ok,
-            _ => crate::history::Folders::of(&self.cfg.env).is_none_or(|f| {
-                let record_key = PaneKey { member: member.id, task: prev_task.or(of_task) };
-                let record_dir = self.launch_dir(project, member, record_key);
-                crate::history::record_exists(harness, &f.place(cwd, Some(&record_dir)), &name)
-            }),
-        };
+        let exists = imported.is_some()
+            || match pre_checked {
+                ConvCheck::Recover(_) => true,
+                ConvCheck::Checked(checked, ok) if *checked == name => *ok,
+                _ => crate::history::Folders::of(&self.cfg.env).is_none_or(|f| {
+                    let record_key = PaneKey { member: member.id, task: prev_task.or(of_task) };
+                    let record_dir = self.launch_dir(project, member, record_key);
+                    crate::history::record_exists(harness, &f.place(cwd, Some(&record_dir)), &name)
+                }),
+            };
         if prev_task.is_some() {
             // Defense-in-depth (`B2`): a blind task never adopts an earlier task's archived conversation.
             if let Some(tid) = of_task {
@@ -2819,7 +2838,9 @@ impl BoardRuntime {
         // before launching so chained `--after` tasks need no chain walk.
         let of_task = key.task;
         let fresh = Uuid::new_v4().to_string();
-        let kept = if harness.names_a_conversation(&member.args) {
+        let imported =
+            if of_task.is_none() { ledger.external_session_get(member.id).map_err(|e| e.to_string())? } else { None };
+        let kept = if imported.is_none() && harness.names_a_conversation(&member.args) {
             None
         } else {
             self.conversation_to_take_up(&project, member, of_task, &cwd, harness.as_ref(), pre_checked)?
@@ -2827,7 +2848,18 @@ impl BoardRuntime {
         // Known once the conversation it takes up is: an agy one an earlier task began is taken
         // up in that task's launch folder.
         let launch_dir = self.launch_dir_for_start(&project, member, key, kept.as_ref().map(|old| old.name.as_str()));
-        let conversation = if harness.names_a_conversation(&member.args) {
+        let conversation = if let Some(session) = &imported {
+            let name = &kept
+                .as_ref()
+                .filter(|old| old.name == session.session_id)
+                .ok_or("cannot resume imported session")?
+                .name;
+            Some(if member.harness == "pi" {
+                Conversation::TakeUpFile { name, path: session.locator.as_deref().ok_or("missing Pi session locator")? }
+            } else {
+                Conversation::TakeUp { name }
+            })
+        } else if harness.names_a_conversation(&member.args) {
             None
         } else {
             Some(match &kept {
@@ -2868,6 +2900,9 @@ impl BoardRuntime {
         let found_program = (!meta_program.is_empty()).then(|| find_program(&self.cfg.env, meta_program)).flatten();
         let pre_resolved = found_program.clone().map(|p| harness.resolve_executable(p));
         let via_batch_shim = pre_resolved.as_ref().is_some_and(|p| p.as_deref().is_ok_and(cf_harness::is_batch_shim));
+        if imported.is_some() && harness.id() == "codex" && via_batch_shim {
+            return Err("Cannot resume imported Codex session through a batch wrapper. Put codex.exe on PATH so the current role and team hooks can run.".into());
+        }
         // Compute capability launch plan BEFORE building `agent_env`, `mcp`, and role brief so
         // `CF4_BROWSER_USE` and the `browser` command match the exact effective browser mode.
         let cap_settings = ledger.host_capabilities().unwrap_or_default();
@@ -2980,12 +3015,18 @@ impl BoardRuntime {
             args: mcp_args.iter().map(|&arg| arg.to_owned()).collect(),
             env: mcp_env,
         };
-        let (brief, rules_read) = self.role_brief_read_with(
+        let (mut brief, rules_read) = self.role_brief_read_with(
             member,
             &held,
             BriefOptions { role: role_in, channel: channel_of(supports_mcp), browser_enabled, computer_enabled },
         );
         let brief_revision = fnv1a_64(brief.as_bytes());
+        if imported.is_some() {
+            brief.push_str("\n\nCurrent team");
+            for (name, role) in self.roster_of(project.id, member) {
+                brief.push_str(&format!("\n@{name} ({role})"));
+            }
+        }
         let mut spec = harness.launch_with_capabilities(
             &MemberLaunch {
                 conversation,
@@ -3008,6 +3049,10 @@ impl BoardRuntime {
             },
             &cap_plan.launch,
         );
+        if imported.is_some() && spec.conversation == Named::NotKept {
+            warn_err("revoke_unresumable_import", ledger.run_grant_revoke_token(&grant, self.board.now()));
+            return Err("this harness cannot resume the imported session with these arguments".into());
+        }
         let launch_profile = claude.and_then(|layers| self.configure_claude_quota(&mut spec, &launch_dir, layers));
         let resolved = if spec.program == meta_program {
             pre_resolved.or_else(|| find_program(&self.cfg.env, &spec.program).map(|p| harness.resolve_executable(p)))
@@ -3155,7 +3200,7 @@ impl BoardRuntime {
         let took_up = kept.filter(|_| spec.conversation != Named::NotKept);
         // The team this host last told the conversation it takes up, where it does (`BCC-05`): a
         // new conversation, or one no pane here was told the team in, is told it whole.
-        let team_told = took_up.as_ref().and_then(|took| {
+        let team_told = took_up.as_ref().filter(|_| imported.is_none()).and_then(|took| {
             let slots = self.slots();
             let (name, roster) = slots.get(&key)?.last_team_told.as_ref()?;
             (*name == took.name).then(|| roster.clone())

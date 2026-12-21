@@ -3280,20 +3280,24 @@ cp -R '{template}' "$prefix/node_modules/playwright-core"
         assert!(!host.browser_root().join("runtime").exists(), "nothing is installed without the prerequisites");
 
         // A failing install step is reported as failed; Get then offers a repair from Host Settings.
-        let failing_npm =
-            write_executable(&host.path("tools"), "npm", "#!/bin/sh\necho 'simulated offline failure' >&2\nexit 1\n");
+        let failing_npm = write_executable(
+            &host.path("tools"),
+            "npm",
+            "#!/bin/sh\necho 'simulated offline failure https://example.invalid/private' >&2\nexit 1\n",
+        );
         env.set("CF4_BROWSER_NPM", failing_npm);
         let _ = handle_request(HostRequest::HostCapabilitiesVerify, Some(&board), board.browser(), &identity, &env);
         let failed = handle_request(HostRequest::HostBrowserProvision, Some(&board), board.browser(), &identity, &env);
-        assert!(
-            matches!(failed, HostResponse::Error { ref code, .. } if code == "browser-provision-failed"),
-            "{failed:?}"
-        );
+        let HostResponse::Error { code, message } = failed else { panic!("expected failure, got {failed:?}") };
+        assert_eq!(code, "browser-provision-failed");
+        assert!(message.ends_with("simulated offline failure [redacted-url]"), "{message}");
+        assert!(!message.contains("example.invalid"), "{message}");
         assert!(board.verified_capabilities_get().is_none(), "a failed install drops the verification");
         let after =
             view_from(handle_request(HostRequest::HostCapabilitiesGet, Some(&board), board.browser(), &identity, &env));
         let runtime = runtime_of(&after);
         assert_eq!(runtime.state, BrowserRuntimeState::Failed, "{runtime:?}");
+        assert_eq!(runtime.detail.as_deref(), Some(message.as_str()), "Get must preserve the redacted failure");
         assert!(runtime.can_auto_provision);
         let agy = row_of(&after, "agy", CapabilityKind::BrowserUse);
         assert_eq!(agy.reason, "engineMissing");
