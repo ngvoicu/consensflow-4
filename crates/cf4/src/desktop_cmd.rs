@@ -1567,6 +1567,36 @@ mod tests {
     }
 
     #[test]
+    fn windows_interactive_renders_rooted_window_actions_and_guarded_keys() {
+        let available = DesktopAvailability {
+            operations: DesktopOpKind::ALL.into_iter().filter(|op| !matches!(op, DesktopOpKind::Pointer)).collect(),
+            surfaces: vec![DesktopSurface::Window],
+            rooted: true,
+            keys: cf_host::desktop::allowed_standalone_keys("windows-interactive"),
+            hotkeys: cf_host::desktop::allowed_hotkeys("windows-interactive"),
+            ..Default::default()
+        };
+        assert_eq!(available.operations.len(), 12);
+        assert_eq!(available.keys.len(), 14);
+        assert_eq!(available.hotkeys.len(), 17);
+        for channel in [Channel::Cli, Channel::Mcp] {
+            let said = render_availability(channel, &available, MAX_STATUS_BYTES);
+            assert!(said.contains("Surfaces: window\nRooted: yes\n"), "{said}");
+            assert!(said.contains("  find ") && said.contains("  screenshot "), "{said}");
+            assert!(
+                said.contains("Keys:")
+                    && said.contains("Hotkeys:")
+                    && said.contains("ctrl+shift+z")
+                    && said.contains("ctrl+digit9"),
+                "{said}"
+            );
+            for unavailable in ["Gestures:", "pointer", "menubar", "cmd+", "alt+"] {
+                assert!(!said.contains(unavailable), "{said}");
+            }
+        }
+    }
+
+    #[test]
     fn macos_aqua_editing_choices_fit_in_status_without_truncation() {
         let available = DesktopAvailability {
             keys: cf_host::desktop::allowed_standalone_keys("macos-aqua"),

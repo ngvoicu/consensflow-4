@@ -5,7 +5,7 @@
 # Usage:
 #   scripts/build-agent-desktop.sh (--target <rust-target> | --arch arm64|x64) --out <path>
 #                                  [--manifest <path>] [--source-tarball <path>]
-#                                  [--cache-dir <dir>] [--target-dir <dir>]
+#                                  [--cache-dir <dir>] [--target-dir <dir>] [--windows-tests]
 #
 # Security & reproducibility guarantees:
 # - Hard-pins upstream commit e00ed7ab4b53e5dbbe2a01600783b33ca97fbd29 (v1.4.1) and verifies its
@@ -33,6 +33,7 @@ RUST_TARGET=""
 ARCH=""
 OUT_BIN=""
 OUT_MANIFEST=""
+WINDOWS_TESTS=0
 SOURCE_TARBALL="${CF4_AGENT_DESKTOP_TARBALL:-}"
 CACHE_DIR="$ROOT/.cache/agent-desktop"
 BUILD_TARGET_DIR="$ROOT/target/agent-desktop-build"
@@ -51,6 +52,7 @@ while [ $# -gt 0 ]; do
         --manifest) need_value "$1" "${2-}"; OUT_MANIFEST="$2"; shift 2 ;;
         --source-tarball) need_value "$1" "${2-}"; SOURCE_TARBALL="$2"; shift 2 ;;
         --cache-dir) need_value "$1" "${2-}"; CACHE_DIR="$2"; shift 2 ;;
+        --windows-tests) WINDOWS_TESTS=1; shift ;;
         --target-dir) need_value "$1" "${2-}"; BUILD_TARGET_DIR="$2"; shift 2 ;;
         *) echo "build-agent-desktop.sh: unknown option: $1" >&2; exit 2 ;;
     esac
@@ -94,11 +96,7 @@ case "$RUST_TARGET" in
     x86_64-pc-windows-msvc|x86_64-pc-windows-gnu) EXT=".exe" ;;
     *) echo "build-agent-desktop.sh: unsupported target: $RUST_TARGET" >&2; exit 2 ;;
 esac
-if [ -n "$MACOS_ARCH" ]; then
-    FEATURES='["safe-find-stdin", "target-verify", "contained-screenshot", "guarded-input"]'
-else
-    FEATURES='["safe-find-stdin"]'
-fi
+FEATURES='["safe-find-stdin", "target-verify", "contained-screenshot", "guarded-input"]'
 
 sha256_of() {
     # Hash stdin so checksum tools never escape a filename into the digest.
@@ -173,7 +171,17 @@ require_text crates/core/src/commands/version.rs '"cf4PatchRevision": 4'
 require_text src/cli_args/mod.rs 'name-stdin'
 require_text crates/core/src/commands/screenshot.rs 'CF4_DESKTOP_SCOPED_SCREENSHOT'
 require_text crates/macos/src/system/screenshot.rs 'run_with_deadline_in_current_group'
-require_text crates/macos/src/system/screenshot_image.rs 'fn strip_png_metadata'
+require_text crates/core/src/cf4_png.rs 'fn strip_png_metadata'
+require_text crates/windows/src/system/release_guard.rs 'CF4_DESKTOP_RELEASE_GUARD'
+require_text crates/windows/src/system/release_guard.rs 'baseline_held'
+require_text crates/windows/src/system/release_guard.rs 'post_state_held'
+require_text crates/windows/src/system/target_verify.rs 'GetWindowDisplayAffinity'
+require_text crates/windows/src/system/target_verify.rs 'capture_scan::scan_window'
+require_text crates/windows/src/system/capture_scan.rs 'TreeProperty::IsPassword'
+require_text crates/windows/src/system/capture/scoped_screenshot.rs 'target_verify::verify(Effect::Capture'
+require_text crates/windows/src/system/capture/scoped_screenshot.rs 'encode_scoped_frame'
+forbid_text crates/windows/src/system/capture/scoped_screenshot.rs 'capture_display'
+forbid_text crates/windows/src/system/capture/scoped_screenshot.rs 'BitBlt'
 require_text crates/macos/src/system/target_verify.rs 'CF4_DESKTOP_EXPECTED_TARGET'
 require_text crates/macos/src/system/target_verify.rs 'capture_scan::scan_window'
 require_text crates/core/src/commands/list_windows.rs 'CF4_DESKTOP_WINDOW_GEOMETRY'
@@ -211,6 +219,15 @@ echo "Building patched agent-desktop v${AGENT_DESKTOP_VERSION} for ${RUST_TARGET
         # Upstream Objective-C bridges compile with -Werror and default to 10.15 (<= 11.0 minos),
         # avoiding -Wdeprecated-declarations on macOS 11.0+ APIs while staying <= --max-minos 11.0.
         export MACOSX_DEPLOYMENT_TARGET="10.15"
+    fi
+    if [ "$WINDOWS_TESTS" = 1 ]; then
+        [ "$EXT" = ".exe" ] || { echo "--windows-tests requires a Windows target" >&2; exit 2; }
+        # Limit the helper suite to tests that do not require a signed-in desktop.
+        cargo test --locked -p agent-desktop-core -p agent-desktop-windows --lib \
+            --target-dir "$BUILD_TARGET_DIR" --target "$RUST_TARGET" -- \
+            cf4_png:: version_reports_package_version_target_and_os list_windows:: \
+            system::target_verify:: system::capture_scan:: system::capture::scoped_screenshot:: \
+            system::release_guard:: cf4_guarded
     fi
     cargo build --target-dir "$BUILD_TARGET_DIR" --locked --release --target "$RUST_TARGET" --bin agent-desktop
 )

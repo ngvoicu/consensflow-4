@@ -177,11 +177,11 @@ jobs:
           workspaces: |
             . -> target
             apps/desktop -> apps/desktop/target
-      - name: Build Windows Computer Use helper and smoke-test its version and features
+      - name: Test guarded Windows keyboard input and capture, build and smoke-test the helper
         shell: bash
         run: |
           set -eu
-          RUSTFLAGS="-D warnings" sh scripts/build-agent-desktop.sh --target x86_64-pc-windows-msvc \
+          RUSTFLAGS="-D warnings" sh scripts/build-agent-desktop.sh --windows-tests --target x86_64-pc-windows-msvc \
             --out target/windows-helper/agent-desktop.exe \
             --manifest target/windows-helper/agent-desktop.manifest.json
       - name: MSIX packager self-test
@@ -212,7 +212,7 @@ jobs:
           set -eu
           cargo clippy --workspace --all-targets -- -D warnings
           (cd apps/desktop && cargo clippy --all-targets --features pages-inside -- -D warnings)
-      - name: Workspace & desktop unit tests on Windows
+      - name: Workspace & desktop tests including Windows Job Object and release guard cleanup
         shell: bash
         run: |
           set -eu

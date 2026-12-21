@@ -654,8 +654,10 @@ impl Desktop for AgentDesktopEngine {
             };
             policy::validate_op_against_availability(&availability, &op)?;
 
-            let target_checks = preflight.session_class == "macos-aqua" && verified_bin.features.target_verify;
-            let prepared = prepare_command(&self.handles, &scope, &op, target_checks)?;
+            let target_checks = matches!(preflight.session_class.as_str(), "macos-aqua" | "windows-interactive")
+                && verified_bin.features.target_verify;
+            let prepared =
+                prepare_command(&self.handles, &scope, &op, target_checks.then_some(&verified_bin.features))?;
 
             // 4. Final pre-spawn cancellation & deadline fence.
             if *cx.cancel.borrow() {
@@ -1885,8 +1887,9 @@ fn prepare_command(
     handles: &HandleStore,
     scope: &HandleScope,
     op: &DesktopOp,
-    target_checks: bool,
+    target_features: Option<&HelperFeatures>,
 ) -> Result<PreparedCommand, DesktopEngineError> {
+    let target_checks = target_features.is_some();
     // Real `agent-desktop v1.4.1` always prints its structured JSON envelope on stdout and does
     // not accept a global `--json` flag (`T-1868`).
     let mut args = Vec::new();
@@ -2004,7 +2007,7 @@ fn prepare_command(
             stdin_payload = Some(text.as_bytes().to_vec());
             // Focused cell editors can use PID keyboard delivery in both modes.
             // Ordinary AX write failure must never redirect into another field.
-            use_release_guard = target_checks;
+            use_release_guard = target_features.is_some_and(|features| features.guarded_input);
             bound_target = Some(bound);
         }
         DesktopOp::Scroll { element_handle, direction, amount } => {
@@ -3353,8 +3356,9 @@ mod tests {
             assert!(!accepts(os, &manifest));
         }
         for (features, windows, macos) in [
-            (serde_json::json!(["safe-find-stdin"]), true, false),
-            (serde_json::json!(policy::ALL_REVIEWED_FEATURES), false, true),
+            (serde_json::json!(["safe-find-stdin"]), false, false),
+            (serde_json::json!(&policy::ALL_REVIEWED_FEATURES[..3]), false, false),
+            (serde_json::json!(policy::ALL_REVIEWED_FEATURES), true, true),
             (serde_json::json!([]), false, false),
             (serde_json::json!(["unreviewed"]), false, false),
             (serde_json::json!(["safe-find-stdin", "safe-find-stdin"]), false, false),
@@ -3373,7 +3377,7 @@ mod tests {
     }
 
     #[test]
-    fn windows_version_requires_reviewed_phase_one_features() {
+    fn windows_version_requires_all_four_reviewed_features() {
         let mut version = serde_json::json!({
             "ok": true, "command": "version",
             "data": {"version": "1.4.1", "os": "windows", "target": "x86_64"}
@@ -3390,10 +3394,12 @@ mod tests {
         assert!(verify(&version).is_err());
         version["data"]["cf4PatchRevision"] = 4.into();
         version["data"]["cf4Features"] = serde_json::json!(["safe-find-stdin"]);
-        let (_, actual) = verify(&version).unwrap();
-        assert_eq!(actual, HelperFeatures { patch_revision: Some(4), safe_find_stdin: true, ..Default::default() });
-        version["data"]["cf4Features"] = serde_json::json!(policy::ALL_REVIEWED_FEATURES);
         assert!(verify(&version).is_err());
+        version["data"]["cf4Features"] = serde_json::json!(&policy::ALL_REVIEWED_FEATURES[..3]);
+        assert!(verify(&version).is_err());
+        version["data"]["cf4Features"] = serde_json::json!(policy::ALL_REVIEWED_FEATURES);
+        let (_, actual) = verify(&version).unwrap();
+        assert!(actual.safe_find_stdin && actual.target_verify && actual.contained_screenshot && actual.guarded_input);
     }
 
     #[cfg(windows)]
@@ -3428,7 +3434,13 @@ mod tests {
         let verified = engine.self_test(cx).await.expect("Windows helper self-test");
         assert_eq!(verified.engine_version.as_deref(), Some("1.4.1"));
         assert_eq!(verified.availability, probe.availability);
-        assert_eq!(verified.availability.unwrap().operations.len(), 6);
+        let availability = verified.availability.unwrap();
+        assert_eq!(availability.operations.len(), 12);
+        assert_eq!(availability.surfaces, [DesktopSurface::Window]);
+        assert!(availability.rooted);
+        assert_eq!(availability.keys.len(), 14);
+        assert_eq!(availability.hotkeys.len(), 17);
+        assert!(availability.gestures.is_empty());
     }
 
     #[cfg(target_os = "macos")]
@@ -3488,6 +3500,57 @@ mod tests {
     }
 
     #[test]
+    fn windows_keyboard_commands_bind_the_window_and_request_a_release_guard() {
+        let handles = HandleStore::new();
+        let scope = HandleScope { host_id: "h".into(), boot_id: "b".into(), lease_generation: 1, controller_epoch: 1 };
+        let win = handles.mint_window(
+            &scope,
+            "42:windows-proc-v1:100:2".into(),
+            "w-12".into(),
+            "Fixture".into(),
+            Some(WindowGeometry { bounds: [0., 0., 400., 300.], scale: 1.5 }),
+        );
+        let window = handles.resolve(&scope, HandleKind::Window, &win).unwrap();
+        let (generation, _) =
+            handles.begin_window_observation(&scope, &window.pid_birth_tag, "w-12", Some("s1")).unwrap();
+        let element = handles.mint_element(
+            &scope,
+            &window,
+            (generation, "s1".into()),
+            "@e1".into(),
+            super::super::handles::BoundElementMeta {
+                surface: DesktopSurface::Window,
+                role: "textbox".into(),
+                actions: vec![],
+                protected: false,
+            },
+        );
+        let names = policy::ALL_REVIEWED_FEATURES.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>();
+        let features = HelperFeatures::from_manifest(Some(policy::REVIEWED_PATCH_REVISION), &names);
+        let keys = policy::allowed_standalone_keys("windows-interactive")
+            .into_iter()
+            .map(|key| DesktopOp::PressKey { window_handle: win.clone(), key });
+        let chords = policy::allowed_hotkeys("windows-interactive").into_iter().map(|chord| DesktopOp::Hotkey {
+            window_handle: win.clone(),
+            modifiers: chord.modifiers,
+            key: chord.key,
+        });
+        let text_ops = [cf_proto::DesktopTextMode::Replace, cf_proto::DesktopTextMode::Insert]
+            .map(|mode| DesktopOp::SetText { element_handle: element.clone(), text: "private".into(), mode });
+        for op in keys.chain(chords).chain(text_ops) {
+            let cmd = prepare_command(&handles, &scope, &op, Some(&features)).unwrap();
+            assert!(cmd.use_release_guard);
+            assert!(!cmd.args.iter().any(|arg| arg == "--headed"));
+            let (_, target) = cmd.extra_env.iter().find(|(key, _)| key == EXPECTED_TARGET_ENV).unwrap();
+            let target: Value = serde_json::from_str(target.to_str().unwrap()).unwrap();
+            assert_eq!(target["processInstance"], "windows-proc-v1:100:2");
+            assert_eq!(target["windowId"], "w-12");
+            assert_eq!(target["scaleFactor"], 1.5);
+            assert_eq!(target["requireFrontmost"], true);
+        }
+    }
+
+    #[test]
     fn guarded_click_uses_window_coordinates_and_consumes_only_its_frame() {
         let handles = HandleStore::new();
         let scope = HandleScope { host_id: "h".into(), boot_id: "b".into(), lease_generation: 1, controller_epoch: 1 };
@@ -3500,6 +3563,7 @@ mod tests {
             Some(geometry),
         );
         let window = handles.resolve(&scope, HandleKind::Window, &window_handle).unwrap();
+        let features = HelperFeatures { target_verify: true, guarded_input: true, ..Default::default() };
         for (gesture, button, count) in [
             (DesktopGesture::Click, "left", "1"),
             (DesktopGesture::RightClick, "right", "1"),
@@ -3530,7 +3594,7 @@ mod tests {
                 to_x: None,
                 to_y: None,
             };
-            let prepared = prepare_command(&handles, &scope, &op, true).unwrap();
+            let prepared = prepare_command(&handles, &scope, &op, Some(&features)).unwrap();
             assert!(prepared.use_release_guard);
             assert_eq!(
                 prepared.args,
@@ -3555,7 +3619,7 @@ mod tests {
             assert_eq!(target["requireFrontmost"], true);
             assert_eq!(target["windowId"], "w-7");
             assert_eq!(target["point"], serde_json::json!({"x": -69.75, "y":100.25}));
-            assert!(prepare_command(&handles, &scope, &op, true).is_err());
+            assert!(prepare_command(&handles, &scope, &op, Some(&features)).is_err());
 
             let receipt = serde_json::json!({
                 "action":"mouse-click", "count":count.parse::<u32>().unwrap(),
@@ -4138,7 +4202,7 @@ mod tests {
         // `agent-desktop v1.4.1` subcommand and snapshot-qualified ref `@helper-snap-xyz:e1`
         // without any `--json` flag!
         let invoke_argv: Vec<String> =
-            prepare_command(&handles, &scope, &DesktopOp::InvokeControl { element_handle: el_handle.clone() }, false)
+            prepare_command(&handles, &scope, &DesktopOp::InvokeControl { element_handle: el_handle.clone() }, None)
                 .unwrap()
                 .args
                 .iter()
@@ -4154,7 +4218,7 @@ mod tests {
                 text: "hi".into(),
                 mode: cf_proto::DesktopTextMode::Replace,
             },
-            false,
+            None,
         )
         .unwrap()
         .args
@@ -4171,7 +4235,7 @@ mod tests {
                 text: "hi".into(),
                 mode: cf_proto::DesktopTextMode::Insert,
             },
-            false,
+            None,
         )
         .unwrap()
         .args
@@ -4188,7 +4252,7 @@ mod tests {
                 direction: cf_proto::DesktopScrollDirection::Down,
                 amount: Some(1),
             },
-            false,
+            None,
         )
         .unwrap()
         .args
@@ -4882,7 +4946,7 @@ mod tests {
                 root_handle: None,
                 surface: None,
             },
-            false,
+            None,
         )
         .unwrap();
         let snap_argv: Vec<String> = snap_cmd.args.iter().map(|s| s.to_string_lossy().into_owned()).collect();
@@ -4913,7 +4977,7 @@ mod tests {
         assert_eq!(root.children[1].value, None, "dom_classes secret must be redacted");
         let btn_h = root.children[0].handle.clone();
         let click_argv: Vec<String> =
-            prepare_command(&handles, &scope, &DesktopOp::InvokeControl { element_handle: btn_h.clone() }, false)
+            prepare_command(&handles, &scope, &DesktopOp::InvokeControl { element_handle: btn_h.clone() }, None)
                 .unwrap()
                 .args
                 .iter()

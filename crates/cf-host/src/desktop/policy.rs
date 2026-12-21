@@ -28,14 +28,12 @@ pub const FEATURE_GUARDED_INPUT: &str = "guarded-input";
 pub const ALL_REVIEWED_FEATURES: &[&str] =
     &[FEATURE_SAFE_FIND_STDIN, FEATURE_TARGET_VERIFY, FEATURE_CONTAINED_SCREENSHOT, FEATURE_GUARDED_INPUT];
 
-/// Validate the exact platform feature set. Linux retains the existing externally provisioned
-/// helper contract. Windows Phase 1 has no reviewed target, capture or input guards.
+/// All supported platforms require the complete reviewed feature set.
 pub fn reviewed_features_for_os(os: &str, features: &[String]) -> bool {
-    let required = match os {
-        "macos" | "linux" => ALL_REVIEWED_FEATURES,
-        "windows" => &[FEATURE_SAFE_FIND_STDIN],
-        _ => return false,
-    };
+    if !matches!(os, "macos" | "windows" | "linux") {
+        return false;
+    }
+    let required = ALL_REVIEWED_FEATURES;
     features.len() == required.len() && required.iter().all(|expected| features.iter().any(|name| name == expected))
 }
 
@@ -67,7 +65,7 @@ impl HelperFeatures {
 
 /// Standalone keys allowed for [`DesktopOp::PressKey`] on interactive sessions (`T-1929` §3.2).
 pub fn allowed_standalone_keys(session_class: &str) -> Vec<DesktopKey> {
-    if session_class != "macos-aqua" {
+    if !matches!(session_class, "macos-aqua" | "windows-interactive") {
         return Vec::new();
     }
     DesktopKey::STANDALONE.to_vec()
@@ -77,19 +75,21 @@ pub fn allowed_standalone_keys(session_class: &str) -> Vec<DesktopKey> {
 /// Strictly excludes quit, close, clipboard, launcher, desktop-switching, power, and arbitrary
 /// text combos.
 pub fn allowed_hotkeys(session_class: &str) -> Vec<DesktopChord> {
-    if session_class != "macos-aqua" {
-        return Vec::new();
-    }
-    use DesktopModifier::{Cmd, Shift};
+    use DesktopModifier::{Cmd, Ctrl, Shift};
+    let primary = match session_class {
+        "macos-aqua" => Cmd,
+        "windows-interactive" => Ctrl,
+        _ => return Vec::new(),
+    };
     let mut chords = vec![
         DesktopChord::new(vec![Shift], DesktopKey::Tab),
         DesktopChord::new(vec![Shift], DesktopKey::Return),
-        DesktopChord::new(vec![Cmd], DesktopKey::Comma),
-        DesktopChord::new(vec![Cmd], DesktopKey::A),
-        DesktopChord::new(vec![Cmd], DesktopKey::Z),
-        DesktopChord::new(vec![Cmd, Shift], DesktopKey::Z),
-        DesktopChord::new(vec![Cmd], DesktopKey::F),
-        DesktopChord::new(vec![Cmd], DesktopKey::S),
+        DesktopChord::new(vec![primary], DesktopKey::Comma),
+        DesktopChord::new(vec![primary], DesktopKey::A),
+        DesktopChord::new(vec![primary], DesktopKey::Z),
+        DesktopChord::new(vec![primary, Shift], DesktopKey::Z),
+        DesktopChord::new(vec![primary], DesktopKey::F),
+        DesktopChord::new(vec![primary], DesktopKey::S),
     ];
     for digit in [
         DesktopKey::Digit1,
@@ -102,7 +102,7 @@ pub fn allowed_hotkeys(session_class: &str) -> Vec<DesktopChord> {
         DesktopKey::Digit8,
         DesktopKey::Digit9,
     ] {
-        chords.push(DesktopChord::new(vec![Cmd], digit));
+        chords.push(DesktopChord::new(vec![primary], digit));
     }
     chords
 }
@@ -151,6 +151,7 @@ pub(super) fn derive_with_evidence(
 ) -> DesktopAvailability {
     let session = preflight.session_class.as_str();
     let is_macos = session == "macos-aqua";
+    let is_windows = session == "windows-interactive";
     if !engine_available
         || browser_auth_active
         || !matches!(session, "macos-aqua" | "windows-interactive" | "linux-x11" | "linux-wayland")
@@ -166,20 +167,22 @@ pub(super) fn derive_with_evidence(
         DesktopOpKind::InspectWindow,
         DesktopOpKind::InvokeControl,
     ];
-    let extended = is_macos && features.patch_revision == Some(REVIEWED_PATCH_REVISION) && features.target_verify;
-    // Both text modes can type into a focused cell. A legacy macOS helper
-    // cannot bind these key events to the intended field at delivery.
-    if !is_macos || (extended && features.guarded_input) {
+    let extended =
+        (is_macos || is_windows) && features.patch_revision == Some(REVIEWED_PATCH_REVISION) && features.target_verify;
+    // A native text operation can fall back to focused keyboard delivery.
+    if !(is_macos || is_windows) || (extended && features.guarded_input) {
         operations.push(DesktopOpKind::SetText);
     }
-    if is_macos || session == "windows-interactive" {
+    if is_macos || is_windows {
         operations.push(DesktopOpKind::Scroll);
     }
     let mut surfaces = vec![DesktopSurface::Window];
     if extended {
         // This build proves application menubar ancestry only. Popup menu roots
         // cannot be tied to the supplied window reliably.
-        surfaces.push(DesktopSurface::Menubar);
+        if is_macos {
+            surfaces.push(DesktopSurface::Menubar);
+        }
         if features.safe_find_stdin {
             operations.push(DesktopOpKind::Find);
         }
@@ -203,10 +206,11 @@ pub(super) fn derive_with_evidence(
     if extended
         && features.contained_screenshot
         && verified.screenshot
-        && preflight.screen_recording_granted == Some(true)
+        && ((is_macos && preflight.screen_recording_granted == Some(true))
+            || (is_windows && preflight.screen_recording_granted != Some(false)))
     {
         operations.push(DesktopOpKind::Screenshot);
-        if features.guarded_input && !verified.gestures.is_empty() {
+        if is_macos && features.guarded_input && !verified.gestures.is_empty() {
             gestures.extend_from_slice(verified.gestures);
             operations.push(DesktopOpKind::Pointer);
         }
@@ -440,13 +444,18 @@ mod tests {
     }
 
     #[test]
-    fn windows_interactive_only_exposes_semantic_window_operations() {
-        let names = [FEATURE_SAFE_FIND_STDIN.to_owned()];
+    fn windows_interactive_exposes_twelve_window_operations_with_guarded_keys() {
+        let names = ALL_REVIEWED_FEATURES.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>();
         assert!(reviewed_features_for_os("windows", &names));
-        assert!(!reviewed_features_for_os("macos", &names));
+        assert!(!reviewed_features_for_os("windows", &names[..3]));
         let windows = OsPreflight { session_class: "windows-interactive".into(), ..mac_preflight(None, None) };
         let features = HelperFeatures::from_manifest(Some(REVIEWED_PATCH_REVISION), &names);
         let available = derive_availability(&windows, true, &features, false);
+        let unguarded =
+            derive_availability(&windows, true, &HelperFeatures { guarded_input: false, ..features.clone() }, false);
+        for op in [DesktopOpKind::PressKey, DesktopOpKind::Hotkey, DesktopOpKind::SetText] {
+            assert!(!unguarded.supports_op(op));
+        }
         assert_eq!(
             available.operations,
             [
@@ -456,11 +465,46 @@ mod tests {
                 DesktopOpKind::InvokeControl,
                 DesktopOpKind::SetText,
                 DesktopOpKind::Scroll,
+                DesktopOpKind::Find,
+                DesktopOpKind::FocusWindow,
+                DesktopOpKind::FocusControl,
+                DesktopOpKind::PressKey,
+                DesktopOpKind::Hotkey,
+                DesktopOpKind::Screenshot,
             ]
         );
         assert_eq!(available.surfaces, [DesktopSurface::Window]);
-        assert!(!available.rooted);
-        assert!(available.keys.is_empty() && available.hotkeys.is_empty() && available.gestures.is_empty());
+        assert!(available.rooted);
+        let denied = OsPreflight { screen_recording_granted: Some(false), ..windows.clone() };
+        assert!(!derive_availability(&denied, true, &features, false).supports_op(DesktopOpKind::Screenshot));
+        assert_eq!(available.keys, DesktopKey::STANDALONE);
+        assert!(available.gestures.is_empty());
+        let chords = available.hotkeys.iter().map(|c| helper_chord_token(&c.modifiers, c.key)).collect::<Vec<_>>();
+        assert_eq!(
+            chords,
+            [
+                "shift+tab",
+                "shift+return",
+                "ctrl+,",
+                "ctrl+a",
+                "ctrl+z",
+                "ctrl+shift+z",
+                "ctrl+f",
+                "ctrl+s",
+                "ctrl+1",
+                "ctrl+2",
+                "ctrl+3",
+                "ctrl+4",
+                "ctrl+5",
+                "ctrl+6",
+                "ctrl+7",
+                "ctrl+8",
+                "ctrl+9"
+            ]
+        );
+        for denied in ["alt+f4", "ctrl+w", "ctrl+q", "ctrl+c", "ctrl+v", "ctrl+x", "cmd+a", "alt+tab"] {
+            assert!(!chords.iter().any(|c| c == denied));
+        }
         assert!(derive_availability(&windows, true, &features, true).operations.is_empty());
     }
 
@@ -510,8 +554,10 @@ mod tests {
         for platform in ["windows-interactive", "linux-x11", "linux-wayland"] {
             let other = OsPreflight { session_class: platform.into(), ..mac_preflight(Some(true), Some(true)) };
             let ops = derive_availability(&other, true, &all, false);
-            assert!(!ops.supports_op(DesktopOpKind::Screenshot));
-            assert!(!ops.supports_op(DesktopOpKind::Hotkey));
+            assert_eq!(ops.supports_op(DesktopOpKind::Screenshot), platform == "windows-interactive");
+            assert!(!ops.supports_op(DesktopOpKind::Pointer));
+            assert_eq!(ops.supports_op(DesktopOpKind::PressKey), platform == "windows-interactive");
+            assert_eq!(ops.supports_op(DesktopOpKind::Hotkey), platform == "windows-interactive");
             assert!(!ops.supports_surface(DesktopSurface::Menu));
         }
         let headless = OsPreflight { session_class: "macos-headless".into(), ..mac_preflight(Some(true), Some(true)) };
@@ -607,7 +653,6 @@ mod tests {
             let chord = chords.iter().find(|c| c.display_chord() == token).unwrap();
             assert_eq!(helper_chord_token(&chord.modifiers, chord.key), token);
         }
-        assert!(allowed_hotkeys("windows-interactive").is_empty());
         assert!(allowed_standalone_keys("linux-x11").is_empty());
     }
 

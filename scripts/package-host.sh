@@ -201,9 +201,7 @@ if os.path.islink(bin_path) or not os.path.isfile(bin_path):
     sys.exit(f"package-host.sh: missing regular agent-desktop binary: {bin_path}")
 data = json.load(open(manifest_path, "rb"))
 actual = hashlib.sha256(open(bin_path, "rb").read()).hexdigest()
-want_features = ["safe-find-stdin"]
-if target.startswith("darwin-"):
-    want_features.extend(["target-verify", "contained-screenshot", "guarded-input"])
+want_features = ["safe-find-stdin", "target-verify", "contained-screenshot", "guarded-input"]
 features = data.get("features")
 if (
     data.get("schemaVersion") != 1

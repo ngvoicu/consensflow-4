@@ -44,6 +44,7 @@ $BuildDir = Join-Path $Root "target/windows-native-build"
 $StageRoot = Join-Path $Root "target/windows-native-stage"
 $AppDir = Join-Path $StageRoot "ConsensFlow4"
 
+$WindowsHelperFeatures = @("safe-find-stdin", "target-verify", "contained-screenshot", "guarded-input")
 $HelperFiles = @("agent-desktop.exe", "agent-desktop.manifest.json", "THIRD_PARTY_NOTICES.md")
 $DoBuild = $Mode -in @("All", "BuildOnly")
 $DoPackage = $Mode -in @("All", "PackageOnly")
@@ -158,7 +159,8 @@ if ($Mode -ne "ChecksumsAndSmoke") {
     $helperSha = (Get-FileHash -Algorithm SHA256 -LiteralPath (Join-Path $AppDir "agent-desktop.exe")).Hash
     if ($helperManifest.schemaVersion -ne 1 -or $helperManifest.cf4Reviewed -ne $true -or
         $helperManifest.macLegacySweepRemoved -ne $true -or $helperManifest.sha256 -ne $helperSha -or $helperManifest.cf4PatchRevision -ne 4 -or
-        $helperManifest.features.Count -ne 1 -or $helperManifest.features[0] -cne "safe-find-stdin") {
+        $helperManifest.features.Count -ne $WindowsHelperFeatures.Count -or
+        ($helperManifest.features -join ",") -cne ($WindowsHelperFeatures -join ",")) {
         throw "Staged agent-desktop.exe does not match the reviewed Windows manifest"
     }
 
@@ -289,7 +291,8 @@ try {
         $env:AGENT_DESKTOP_HOME, $env:DO_NOT_TRACK = $oldHome, $oldTracking
     }
     if ($LASTEXITCODE -ne 0 -or $versionReport.ok -ne $true -or $versionReport.data.cf4PatchRevision -ne 4 -or
-        $versionReport.data.cf4Features.Count -ne 1 -or $versionReport.data.cf4Features[0] -cne "safe-find-stdin") {
+        $versionReport.data.cf4Features.Count -ne $WindowsHelperFeatures.Count -or
+        ($versionReport.data.cf4Features -join ",") -cne ($WindowsHelperFeatures -join ",")) {
         throw "Extracted agent-desktop.exe failed the Windows version check"
     }
     $sock = Join-Path $SmokeHome "host.sock"

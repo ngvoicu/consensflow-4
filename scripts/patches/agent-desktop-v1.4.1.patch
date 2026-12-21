@@ -508,12 +508,12 @@ index 57f14c1..eb6c0a4 100644
      }
  
 diff --git a/crates/core/src/commands/list_windows.rs b/crates/core/src/commands/list_windows.rs
-index c98dede..99b5a96 100644
+index c98dede..25010f2 100644
 --- a/crates/core/src/commands/list_windows.rs
 +++ b/crates/core/src/commands/list_windows.rs
 @@ -1,9 +1,17 @@
 +// MODIFIED BY ConsensFlow 4 (Apache-2.0 Section 4(b) notice, 2026-12-19):
-+// Added macOS-only `CF4_DESKTOP_WINDOW_GEOMETRY=1` enrichment: each window
++// Added macOS and Windows `CF4_DESKTOP_WINDOW_GEOMETRY=1` enrichment: each window
 +// record gains `scale_factor` from the same live display inventory and
 +// `DisplayInfo::proven_scale` rule as exact-window capture; unproven scales
 +// are omitted and every upstream field is kept.
@@ -530,7 +530,7 @@ index c98dede..99b5a96 100644
  pub struct ListWindowsArgs {
      pub app: Option<String>,
      pub timeout_ms: Option<u64>,
-@@ -14,12 +22,33 @@ pub fn execute(args: ListWindowsArgs, adapter: &dyn PlatformAdapter) -> Result<V
+@@ -14,12 +22,35 @@ pub fn execute(args: ListWindowsArgs, adapter: &dyn PlatformAdapter) -> Result<V
          focused_only: false,
          app: args.app,
      };
@@ -547,7 +547,9 @@ index c98dede..99b5a96 100644
 -    Ok(serde_json::to_value(windows)?)
 +    let windows = adapter.list_windows(&filter, deadline)?;
 +    let mut value = serde_json::to_value(&windows)?;
-+    if cfg!(target_os = "macos") && std::env::var(WINDOW_GEOMETRY_ENV).as_deref() == Ok("1") {
++    if cfg!(any(target_os = "macos", target_os = "windows"))
++        && std::env::var(WINDOW_GEOMETRY_ENV).as_deref() == Ok("1")
++    {
 +        let displays = adapter.list_displays(deadline).unwrap_or_default();
 +        add_scale_factors(&mut value, &windows, &displays);
 +    }
@@ -741,7 +743,7 @@ index da47285..9eecfcc 100644
      let opts = tree_options(&args);
  
 diff --git a/crates/core/src/commands/tests/inventory/system.rs b/crates/core/src/commands/tests/inventory/system.rs
-index 8b89e66..b42ff1f 100644
+index 8b89e66..65f67bf 100644
 --- a/crates/core/src/commands/tests/inventory/system.rs
 +++ b/crates/core/src/commands/tests/inventory/system.rs
 @@ -1,3 +1,5 @@
@@ -750,7 +752,7 @@ index 8b89e66..b42ff1f 100644
  use super::stub::{PNG_BYTES, Stub};
  use crate::commands::{permissions, screenshot, version};
  use crate::refs::refs_test_support::TempDir;
-@@ -9,9 +11,15 @@ golden_test!(
+@@ -9,9 +11,20 @@ golden_test!(
      include_str!(
          "../../../../../../tests/fixtures/contract/inventory-version_reports_package_version_target_and_os.json"
      ),
@@ -758,8 +760,13 @@ index 8b89e66..b42ff1f 100644
 +    &["version", "target", "os", "cf4Features"],
      {
          let value = version::execute().unwrap();
-+        let features = if cfg!(target_os = "macos") {
-+            json!(["safe-find-stdin", "target-verify", "contained-screenshot", "guarded-input"])
++        let features = if cfg!(any(target_os = "macos", target_os = "windows")) {
++            json!([
++                "safe-find-stdin",
++                "target-verify",
++                "contained-screenshot",
++                "guarded-input"
++            ])
 +        } else {
 +            json!(["safe-find-stdin"])
 +        };
@@ -768,7 +775,7 @@ index 8b89e66..b42ff1f 100644
          value
      }
 diff --git a/crates/core/src/commands/version.rs b/crates/core/src/commands/version.rs
-index 180a3a4..9948fef 100644
+index 180a3a4..e9f2df7 100644
 --- a/crates/core/src/commands/version.rs
 +++ b/crates/core/src/commands/version.rs
 @@ -1,10 +1,26 @@
@@ -779,14 +786,14 @@ index 180a3a4..9948fef 100644
  use crate::AppError;
  use serde_json::{Value, json};
  
-+#[cfg(target_os = "macos")]
++#[cfg(any(target_os = "macos", target_os = "windows"))]
 +const CF4_FEATURES: &[&str] = &[
 +    "safe-find-stdin",
 +    "target-verify",
 +    "contained-screenshot",
 +    "guarded-input",
 +];
-+#[cfg(not(target_os = "macos"))]
++#[cfg(not(any(target_os = "macos", target_os = "windows")))]
 +const CF4_FEATURES: &[&str] = &["safe-find-stdin"];
 +
  pub fn execute() -> Result<Value, AppError> {
@@ -799,10 +806,10 @@ index 180a3a4..9948fef 100644
      }))
  }
 diff --git a/crates/core/src/lib.rs b/crates/core/src/lib.rs
-index da2ca30..24b4eb6 100644
+index da2ca30..c1b31aa 100644
 --- a/crates/core/src/lib.rs
 +++ b/crates/core/src/lib.rs
-@@ -1,8 +1,12 @@
+@@ -1,8 +1,13 @@
 +// MODIFIED BY ConsensFlow 4 (Apache-2.0 Section 4(b) notice, 2026-12-19):
 +// Registered the CF4 targeting module (`cf4`).
 +
@@ -812,6 +819,7 @@ index da2ca30..24b4eb6 100644
  pub mod actions;
  pub mod adapter;
 +pub(crate) mod cf4;
++pub mod cf4_png;
  pub mod commands;
  pub mod context;
  pub mod cursor_overlay;
@@ -5627,34 +5635,30 @@ index b127bf0..3a96674 100644
  
  #[cfg(all(test, target_os = "macos"))]
  #[path = "screenshot_tests.rs"]
-diff --git a/crates/macos/src/system/screenshot_image.rs b/crates/macos/src/system/screenshot_image.rs
+diff --git a/crates/core/src/cf4_png.rs b/crates/core/src/cf4_png.rs
 new file mode 100644
-index 0000000..c8c8c80
+index 0000000..d9eb0b2
 --- /dev/null
-+++ b/crates/macos/src/system/screenshot_image.rs
-@@ -0,0 +1,792 @@
-+// ADDED BY ConsensFlow 4 (Apache-2.0 Section 4(b) notice, 2026-12-19):
-+// Native macOS ImageIO + CoreGraphics bounded PNG validation, capture geometry
-+// confirmation, aspect-preserving downscaling, re-encoding with an explicit
-+// chunk filter (ImageIO adds eXIf even without properties), and iterative size
-+// budgeting for scoped exact-window screenshots.
-+
-+use agent_desktop_core::{
++++ b/crates/core/src/cf4_png.rs
+@@ -0,0 +1,336 @@
++// ADDED BY ConsensFlow 4 (Apache-2.0 Section 4(b) notice, 2026-12-21):
++// Shared metadata allowlist, source validation and bounded encoder for exact-window captures.
++use crate::{
 +    AdapterError, Deadline, ErrorCode, ImageBuffer, ImageFormat, Rect, parse_png_dimensions,
 +};
 +
-+pub(crate) const MAX_SCOPED_PNG_BYTES: u64 = 8 * 1024 * 1024;
-+pub(crate) const MAX_SCOPED_IMAGE_PIXELS: u64 = 16_000_000;
-+pub(crate) const MAX_SCOPED_LONGEST_EDGE: u32 = 1_600;
-+pub(crate) const MAX_SCOPED_OUTPUT_PNG_BYTES: usize = 327_680;
-+pub(crate) const MIN_SCOPED_EDGE: u32 = 320;
++pub const MAX_SCOPED_PNG_BYTES: u64 = 8 * 1024 * 1024;
++pub const MAX_SCOPED_IMAGE_PIXELS: u64 = 16_000_000;
++pub const MAX_SCOPED_LONGEST_EDGE: u32 = 1_600;
++pub const MAX_SCOPED_OUTPUT_PNG_BYTES: usize = 327_680;
++pub const MIN_SCOPED_EDGE: u32 = 320;
 +const STEP_DOWN_FACTOR: f64 = 0.85;
 +/// A shadowless exact-window capture is the frame at its display scale; one
 +/// pixel of rounding per edge is all the slack it gets.
 +const CAPTURE_GEOMETRY_TOLERANCE_PX: f64 = 2.0;
 +const MAX_STEP_ITERATIONS: usize = 32;
 +
-+pub(crate) fn validate_scoped_source_size(bytes: u64) -> Result<(), AdapterError> {
++pub fn validate_scoped_source_size(bytes: u64) -> Result<(), AdapterError> {
 +    if (24..=MAX_SCOPED_PNG_BYTES).contains(&bytes) {
 +        Ok(())
 +    } else {
@@ -5665,7 +5669,7 @@ index 0000000..c8c8c80
 +    }
 +}
 +
-+pub(crate) fn validate_scoped_source_pixels(width: u32, height: u32) -> Result<(), AdapterError> {
++pub fn validate_scoped_source_pixels(width: u32, height: u32) -> Result<(), AdapterError> {
 +    let pixels = u64::from(width)
 +        .checked_mul(u64::from(height))
 +        .ok_or_else(|| AdapterError::new(ErrorCode::ActionFailed, "pixel count overflowed"))?;
@@ -5681,14 +5685,14 @@ index 0000000..c8c8c80
 +
 +/// Whether captured pixels are exactly the logical window frame at `scale`,
 +/// so no shadow, crop or other surface is in the image.
-+pub(crate) fn matches_window_frame(width: u32, height: u32, frame: Rect, scale: f64) -> bool {
++pub fn matches_window_frame(width: u32, height: u32, frame: Rect, scale: f64) -> bool {
 +    let fits = |pixels: u32, points: f64| {
 +        pixels > 0 && (f64::from(pixels) - points * scale).abs() <= CAPTURE_GEOMETRY_TOLERANCE_PX
 +    };
 +    scale.is_finite() && scale > 0.0 && fits(width, frame.width) && fits(height, frame.height)
 +}
 +
-+const PNG_SIGNATURE: [u8; 8] = [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
++pub const PNG_SIGNATURE: [u8; 8] = [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
 +/// Image data chunks an output may carry.
 +const PNG_CRITICAL_CHUNKS: [&[u8; 4]; 4] = [b"IHDR", b"PLTE", b"IDAT", b"IEND"];
 +/// The only ancillary chunks kept: how to interpret the pixels, nothing else.
@@ -5698,7 +5702,7 @@ index 0000000..c8c8c80
 +/// Rewrites an encoded PNG with its image data and colour-space chunks only,
 +/// dropping every other ancillary chunk (eXIf, text, time, iCCP and so on).
 +/// An animated, malformed or unexpected-critical-chunk PNG is refused.
-+pub(crate) fn strip_png_metadata(png: &[u8]) -> Result<Vec<u8>, AdapterError> {
++pub fn strip_png_metadata(png: &[u8]) -> Result<Vec<u8>, AdapterError> {
 +    let refuse = |reason: &str| {
 +        AdapterError::new(
 +            ErrorCode::ActionFailed,
@@ -5751,7 +5755,7 @@ index 0000000..c8c8c80
 +    Ok(stripped)
 +}
 +
-+pub(crate) fn initial_target_dimensions(src_width: u32, src_height: u32) -> (u32, u32) {
++pub fn initial_target_dimensions(src_width: u32, src_height: u32) -> (u32, u32) {
 +    let longest = src_width.max(src_height);
 +    if longest <= MAX_SCOPED_LONGEST_EDGE {
 +        return (src_width, src_height);
@@ -5762,35 +5766,232 @@ index 0000000..c8c8c80
 +    (width, height)
 +}
 +
-+pub(crate) fn next_step_dimensions(
-+    cur_w: u32,
-+    cur_h: u32,
-+    src_w: u32,
-+    src_h: u32,
-+) -> Option<(u32, u32)> {
-+    let cur_min = cur_w.min(cur_h);
-+    if cur_min <= MIN_SCOPED_EDGE {
++pub fn next_step_dimensions(cur_w: u32, cur_h: u32, src_w: u32, src_h: u32) -> Option<(u32, u32)> {
++    if cur_w.min(cur_h) <= MIN_SCOPED_EDGE || src_w.min(src_h) == 0 {
 +        return None;
 +    }
-+    let scaled_w = ((f64::from(cur_w) * STEP_DOWN_FACTOR).floor() as u32).max(1);
-+    let scaled_h = ((f64::from(cur_h) * STEP_DOWN_FACTOR).floor() as u32).max(1);
-+    if scaled_w.min(scaled_h) >= MIN_SCOPED_EDGE && (scaled_w < cur_w || scaled_h < cur_h) {
-+        return Some((scaled_w, scaled_h));
++    // Step the longest edge, then project both axes from the original frame.
++    // Repeatedly truncating both axes accumulates drift on wide windows.
++    let longest = (f64::from(cur_w.max(cur_h)) * STEP_DOWN_FACTOR).floor();
++    let scale = (longest / f64::from(src_w.max(src_h)))
++        .max(f64::from(MIN_SCOPED_EDGE) / f64::from(src_w.min(src_h)));
++    let scaled = |source| (f64::from(source) * scale).round() as u32;
++    let (w, h) = (scaled(src_w), scaled(src_h));
++    (w <= cur_w && h <= cur_h && (w < cur_w || h < cur_h)).then_some((w, h))
++}
++
++/// Each pass renders from the original frame, never from a previous downscale.
++pub fn encode_scoped_frame(
++    width: u32,
++    height: u32,
++    scale_factor: f64,
++    deadline: Deadline,
++    mut render: impl FnMut(u32, u32) -> Result<Vec<u8>, AdapterError>,
++) -> Result<ImageBuffer, AdapterError> {
++    validate_scoped_source_pixels(width, height)?;
++    let (mut target_w, mut target_h) = initial_target_dimensions(width, height);
++
++    for _ in 0..MAX_STEP_ITERATIONS {
++        deadline.ensure_remaining()?;
++        let encoded = strip_png_metadata(&render(target_w, target_h)?)?;
++        if parse_png_dimensions(&encoded) != Some((target_w, target_h)) {
++            return Err(AdapterError::new(
++                ErrorCode::ActionFailed,
++                "Scoped screenshot re-encode produced unexpected dimensions",
++            ));
++        }
++        if encoded.len() <= MAX_SCOPED_OUTPUT_PNG_BYTES {
++            return Ok(ImageBuffer {
++                data: encoded,
++                format: ImageFormat::Png,
++                width: target_w,
++                height: target_h,
++                scale_factor,
++            });
++        }
++        let Some((next_w, next_h)) = next_step_dimensions(target_w, target_h, width, height) else {
++            break;
++        };
++        target_w = next_w;
++        target_h = next_h;
 +    }
-+    // Clamp once to exact `MIN_SCOPED_EDGE` on the shorter side while preserving aspect ratio.
-+    let src_min = src_w.min(src_h);
-+    if src_min == 0 {
-+        return None;
++
++    Err(AdapterError::new(
++        ErrorCode::ActionFailed,
++        "Scoped screenshot exceeds the 320 KiB PNG budget even after downscaling",
++    ))
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    #[test]
++    fn every_step_matches_the_host_window_aspect_checks() {
++        for (src_w, src_h) in [
++            (1440, 810),
++            (810, 1440),
++            (3840, 2160),
++            (1001, 999),
++            (703, 1541),
++            (1290, 430),
++            (842, 842),
++        ] {
++            let (mut w, mut h) = initial_target_dimensions(src_w, src_h);
++            let (x, y) = (f64::from(src_w), f64::from(src_h));
++            loop {
++                assert!(
++                    (w * src_h).abs_diff(h * src_w) <= src_w + src_h,
++                    "{w}x{h} from {src_w}x{src_h}"
++                );
++                assert!((f64::from(w) / x - f64::from(h) / y).abs() <= 1.0 / x + 1.0 / y);
++                let Some(next) = next_step_dimensions(w, h, src_w, src_h) else {
++                    break;
++                };
++                assert!(next.0.max(next.1) < w.max(h));
++                (w, h) = next;
++            }
++            assert_eq!(w.min(h), MIN_SCOPED_EDGE);
++        }
 +    }
-+    let scale = f64::from(MIN_SCOPED_EDGE) / f64::from(src_min);
-+    let clamped_w = ((f64::from(src_w) * scale).round() as u32).clamp(1, MAX_SCOPED_LONGEST_EDGE);
-+    let clamped_h = ((f64::from(src_h) * scale).round() as u32).clamp(1, MAX_SCOPED_LONGEST_EDGE);
-+    if clamped_w.min(clamped_h) >= MIN_SCOPED_EDGE && (clamped_w < cur_w || clamped_h < cur_h) {
-+        Some((clamped_w, clamped_h))
-+    } else {
-+        None
++
++    fn chunk(kind: &[u8; 4], data: &[u8]) -> Vec<u8> {
++        let mut out = (data.len() as u32).to_be_bytes().to_vec();
++        out.extend_from_slice(kind);
++        out.extend_from_slice(data);
++        out.extend_from_slice(&[0, 0, 0, 0]);
++        out
++    }
++
++    fn png_of(chunks: &[(&[u8; 4], &[u8])]) -> Vec<u8> {
++        let mut png = PNG_SIGNATURE.to_vec();
++        for (kind, data) in chunks {
++            png.extend(chunk(kind, data));
++        }
++        png
++    }
++
++    #[test]
++    fn large_intermediate_frame_can_still_step_down_to_the_output_budget() {
++        let over_limit = MAX_SCOPED_PNG_BYTES + 1;
++        assert!(validate_scoped_source_size(over_limit).is_err());
++        let image = encode_scoped_frame(1600, 1600, 1.0, Deadline::standard().unwrap(), |w, h| {
++            let mut header = [0; 13];
++            header[..4].copy_from_slice(&w.to_be_bytes());
++            header[4..8].copy_from_slice(&h.to_be_bytes());
++            header[8..10].copy_from_slice(&[8, 6]);
++            let data = vec![0; if w == 1600 { over_limit as usize } else { 1 }];
++            Ok(png_of(&[
++                (b"IHDR", &header),
++                (b"IDAT", &data),
++                (b"IEND", &[]),
++            ]))
++        })
++        .unwrap();
++        assert_eq!((image.width, image.height), (1360, 1360));
++        assert!(image.data.len() <= MAX_SCOPED_OUTPUT_PNG_BYTES);
++    }
++
++    #[test]
++    fn stripping_drops_exif_and_text_and_keeps_chunks_verbatim() {
++        let ihdr = [0, 0, 2, 208, 0, 0, 2, 72, 8, 6, 0, 0, 0];
++        let png = png_of(&[
++            (b"IHDR", &ihdr),
++            (b"sRGB", &[0]),
++            (b"eXIf", &[b'M'; 56]),
++            (b"tEXt", b"Comment\0secret"),
++            (b"iTXt", b"x"),
++            (b"zTXt", b"x"),
++            (b"tIME", &[0; 7]),
++            (b"iCCP", b"x"),
++            (b"pHYs", &[0; 9]),
++            (b"IDAT", b"a"),
++            (b"IDAT", b"b"),
++            (b"IDAT", b"c"),
++            (b"IEND", &[]),
++        ]);
++        let stripped = strip_png_metadata(&png).unwrap();
++        assert_eq!(
++            stripped,
++            png_of(&[
++                (b"IHDR", &ihdr),
++                (b"sRGB", &[0]),
++                (b"pHYs", &[0; 9]),
++                (b"IDAT", b"a"),
++                (b"IDAT", b"b"),
++                (b"IDAT", b"c"),
++                (b"IEND", &[]),
++            ])
++        );
++        assert_eq!(parse_png_dimensions(&stripped), Some((720, 584)));
++    }
++
++    #[test]
++    fn stripping_refuses_animated_malformed_or_unexpected_critical_pngs() {
++        let ihdr: &[u8] = &[0, 0, 0, 1, 0, 0, 0, 1, 8, 6, 0, 0, 0];
++        let refused = [
++            png_of(&[
++                (b"IHDR", ihdr),
++                (b"acTL", &[0; 8]),
++                (b"IDAT", b"a"),
++                (b"IEND", &[]),
++            ]),
++            png_of(&[
++                (b"IHDR", ihdr),
++                (b"IDAT", b"a"),
++                (b"fdAT", b"b"),
++                (b"IEND", &[]),
++            ]),
++            png_of(&[
++                (b"IHDR", ihdr),
++                (b"CgBI", b"x"),
++                (b"IDAT", b"a"),
++                (b"IEND", &[]),
++            ]),
++            png_of(&[
++                (b"sRGB", &[0]),
++                (b"IHDR", ihdr),
++                (b"IDAT", b"a"),
++                (b"IEND", &[]),
++            ]),
++            png_of(&[
++                (b"IHDR", ihdr),
++                (b"IHDR", ihdr),
++                (b"IDAT", b"a"),
++                (b"IEND", &[]),
++            ]),
++            png_of(&[(b"IHDR", ihdr), (b"IEND", &[])]),
++            png_of(&[(b"IHDR", ihdr), (b"IDAT", b"a")]),
++            png_of(&[
++                (b"IHDR", ihdr),
++                (b"IDAT", b"a"),
++                (b"IEND", &[]),
++                (b"tEXt", b"x"),
++            ]),
++            b"not a png".to_vec(),
++        ];
++        for png in refused {
++            assert!(strip_png_metadata(&png).is_err());
++        }
++        let mut truncated = png_of(&[(b"IHDR", ihdr), (b"IDAT", b"abc"), (b"IEND", &[])]);
++        truncated.truncate(truncated.len() - 20);
++        assert!(strip_png_metadata(&truncated).is_err());
 +    }
 +}
+diff --git a/crates/macos/src/system/screenshot_image.rs b/crates/macos/src/system/screenshot_image.rs
+new file mode 100644
+index 0000000..c904e70
+--- /dev/null
++++ b/crates/macos/src/system/screenshot_image.rs
+@@ -0,0 +1,516 @@
++// ADDED BY ConsensFlow 4 (Apache-2.0 Section 4(b) notice, 2026-12-19):
++// Native macOS ImageIO + CoreGraphics bounded PNG validation, capture geometry
++// confirmation, aspect-preserving downscaling, re-encoding with an explicit
++// chunk filter (ImageIO adds eXIf even without properties), and iterative size
++// budgeting for scoped exact-window screenshots.
++
++use agent_desktop_core::{AdapterError, Deadline, ErrorCode, ImageBuffer, parse_png_dimensions};
++
++pub(crate) use agent_desktop_core::cf4_png::*;
 +
 +#[cfg(target_os = "macos")]
 +pub(crate) fn transcode_scoped_png(
@@ -5809,39 +6010,13 @@ index 0000000..c8c8c80
 +    validate_scoped_source_pixels(header_w, header_h)?;
 +
 +    let decoded = imp::DecodedImage::from_png(source_png, header_w, header_h)?;
-+    let (mut target_w, mut target_h) = initial_target_dimensions(decoded.width, decoded.height);
-+
-+    for _ in 0..MAX_STEP_ITERATIONS {
-+        deadline.ensure_remaining()?;
-+        let encoded = strip_png_metadata(&decoded.render_and_encode_png(target_w, target_h)?)?;
-+        if parse_png_dimensions(&encoded) != Some((target_w, target_h)) {
-+            return Err(AdapterError::new(
-+                ErrorCode::ActionFailed,
-+                "Scoped screenshot re-encode produced unexpected dimensions",
-+            ));
-+        }
-+        if encoded.len() <= MAX_SCOPED_OUTPUT_PNG_BYTES {
-+            return Ok(ImageBuffer {
-+                data: encoded,
-+                format: ImageFormat::Png,
-+                width: target_w,
-+                height: target_h,
-+                scale_factor,
-+            });
-+        }
-+        let Some((next_w, next_h)) =
-+            next_step_dimensions(target_w, target_h, decoded.width, decoded.height)
-+        else {
-+            break;
-+        };
-+        target_w = next_w;
-+        target_h = next_h;
-+    }
-+
-+    Err(AdapterError::new(
-+        ErrorCode::ActionFailed,
-+        "Scoped screenshot exceeds the 320 KiB PNG budget even after downscaling",
-+    ))
++    encode_scoped_frame(
++        decoded.width,
++        decoded.height,
++        scale_factor,
++        deadline,
++        |w, h| decoded.render_and_encode_png(w, h),
++    )
 +}
 +
 +#[cfg(not(target_os = "macos"))]
@@ -6150,6 +6325,7 @@ index 0000000..c8c8c80
 +#[cfg(all(test, target_os = "macos"))]
 +mod tests {
 +    use super::*;
++    use agent_desktop_core::Rect;
 +    use std::time::Duration;
 +
 +    fn deadline() -> Deadline {
@@ -6253,22 +6429,6 @@ index 0000000..c8c8c80
 +        kinds
 +    }
 +
-+    fn chunk(kind: &[u8; 4], data: &[u8]) -> Vec<u8> {
-+        let mut out = (data.len() as u32).to_be_bytes().to_vec();
-+        out.extend_from_slice(kind);
-+        out.extend_from_slice(data);
-+        out.extend_from_slice(&[0, 0, 0, 0]);
-+        out
-+    }
-+
-+    fn png_of(chunks: &[(&[u8; 4], &[u8])]) -> Vec<u8> {
-+        let mut png = PNG_SIGNATURE.to_vec();
-+        for (kind, data) in chunks {
-+            png.extend(chunk(kind, data));
-+        }
-+        png
-+    }
-+
 +    #[test]
 +    fn a_real_macos_encode_keeps_only_image_and_colour_space_chunks() {
 +        let raw = imp::encode_rgba_png(120, 80, &noisy_rgba(120, 80));
@@ -6286,92 +6446,6 @@ index 0000000..c8c8c80
 +        );
 +        assert_eq!(kinds.first().map(String::as_str), Some("IHDR"));
 +        assert_eq!(kinds.last().map(String::as_str), Some("IEND"));
-+    }
-+
-+    #[test]
-+    fn stripping_drops_exif_and_text_and_keeps_chunks_verbatim() {
-+        let ihdr = [0, 0, 2, 208, 0, 0, 2, 72, 8, 6, 0, 0, 0];
-+        let png = png_of(&[
-+            (b"IHDR", &ihdr),
-+            (b"sRGB", &[0]),
-+            (b"eXIf", &[b'M'; 56]),
-+            (b"tEXt", b"Comment\0secret"),
-+            (b"iTXt", b"x"),
-+            (b"zTXt", b"x"),
-+            (b"tIME", &[0; 7]),
-+            (b"iCCP", b"x"),
-+            (b"pHYs", &[0; 9]),
-+            (b"IDAT", b"a"),
-+            (b"IDAT", b"b"),
-+            (b"IDAT", b"c"),
-+            (b"IEND", &[]),
-+        ]);
-+        let stripped = strip_png_metadata(&png).unwrap();
-+        assert_eq!(
-+            stripped,
-+            png_of(&[
-+                (b"IHDR", &ihdr),
-+                (b"sRGB", &[0]),
-+                (b"pHYs", &[0; 9]),
-+                (b"IDAT", b"a"),
-+                (b"IDAT", b"b"),
-+                (b"IDAT", b"c"),
-+                (b"IEND", &[]),
-+            ])
-+        );
-+        assert_eq!(parse_png_dimensions(&stripped), Some((720, 584)));
-+    }
-+
-+    #[test]
-+    fn stripping_refuses_animated_malformed_or_unexpected_critical_pngs() {
-+        let ihdr: &[u8] = &[0, 0, 0, 1, 0, 0, 0, 1, 8, 6, 0, 0, 0];
-+        let refused = [
-+            png_of(&[
-+                (b"IHDR", ihdr),
-+                (b"acTL", &[0; 8]),
-+                (b"IDAT", b"a"),
-+                (b"IEND", &[]),
-+            ]),
-+            png_of(&[
-+                (b"IHDR", ihdr),
-+                (b"IDAT", b"a"),
-+                (b"fdAT", b"b"),
-+                (b"IEND", &[]),
-+            ]),
-+            png_of(&[
-+                (b"IHDR", ihdr),
-+                (b"CgBI", b"x"),
-+                (b"IDAT", b"a"),
-+                (b"IEND", &[]),
-+            ]),
-+            png_of(&[
-+                (b"sRGB", &[0]),
-+                (b"IHDR", ihdr),
-+                (b"IDAT", b"a"),
-+                (b"IEND", &[]),
-+            ]),
-+            png_of(&[
-+                (b"IHDR", ihdr),
-+                (b"IHDR", ihdr),
-+                (b"IDAT", b"a"),
-+                (b"IEND", &[]),
-+            ]),
-+            png_of(&[(b"IHDR", ihdr), (b"IEND", &[])]),
-+            png_of(&[(b"IHDR", ihdr), (b"IDAT", b"a")]),
-+            png_of(&[
-+                (b"IHDR", ihdr),
-+                (b"IDAT", b"a"),
-+                (b"IEND", &[]),
-+                (b"tEXt", b"x"),
-+            ]),
-+            b"not a png".to_vec(),
-+        ];
-+        for png in refused {
-+            assert!(strip_png_metadata(&png).is_err());
-+        }
-+        let mut truncated = png_of(&[(b"IHDR", ihdr), (b"IDAT", b"abc"), (b"IEND", &[])]);
-+        truncated.truncate(truncated.len() - 20);
-+        assert!(strip_png_metadata(&truncated).is_err());
 +    }
 +
 +    #[test]
@@ -7682,6 +7756,2879 @@ index 66cacbb..6329195 100644
 +        }
 +    }
 +}
+diff --git a/crates/windows/src/actions/adapter.rs b/crates/windows/src/actions/adapter.rs
+index 682035c..a17d1e1 100644
+--- a/crates/windows/src/actions/adapter.rs
++++ b/crates/windows/src/actions/adapter.rs
+@@ -1,3 +1,6 @@
++// MODIFIED BY ConsensFlow 4 (Apache-2.0 Section 4(b) notice, 2026-12-21):
++// Check the bound UIA element and keep targeted dispatch semantic.
++
+ //! `ActionOps` for the Windows adapter: declared foreground effects, action
+ //! dispatch and scroll-into-view.
+
+@@ -9,6 +12,9 @@ use agent_desktop_core::{
+
+ use crate::adapter::WindowsAdapter;
+
++#[cfg(target_os = "windows")]
++use crate::system::target_verify::{self, Effect as TargetEffect};
++
+ impl ActionOps for WindowsAdapter {
+     fn foreground_effect(
+         &self,
+@@ -17,6 +23,8 @@ impl ActionOps for WindowsAdapter {
+         _deadline: Deadline,
+     ) -> Result<Option<DeclaredEffect>, AdapterError> {
+         Ok(match request.action {
++            #[cfg(target_os = "windows")]
++            Action::SetFocus if target_verify::is_active() => None,
+             Action::SetFocus => Some(DeclaredEffect {
+                 effect: Effect::FocusSteal,
+                 kind: "focus",
+@@ -31,6 +39,18 @@ impl ActionOps for WindowsAdapter {
+         request: ActionRequest,
+         lease: &InteractionLease,
+     ) -> Result<ActionResult, AdapterError> {
++        #[cfg(target_os = "windows")]
++        if target_verify::is_active() {
++            let element = crate::tree::element::uia_element(handle)?;
++            if request.policy != InteractionPolicy::headless() {
++                return Err(target_verify::stale("physical_input"));
++            }
++            let text = matches!(
++                request.action,
++                Action::SetValue(_) | Action::TypeText(_) | Action::Clear
++            );
++            target_verify::verify(TargetEffect::element(element, text), lease.deadline())?;
++        }
+         crate::actions::dispatch::execute_action_impl(handle, request, lease)
+     }
+
+@@ -40,6 +60,14 @@ impl ActionOps for WindowsAdapter {
+         policy: InteractionPolicy,
+         lease: &InteractionLease,
+     ) -> Result<(), AdapterError> {
++        #[cfg(target_os = "windows")]
++        if target_verify::is_active() {
++            let element = crate::tree::element::uia_element(handle)?;
++            if policy != InteractionPolicy::headless() {
++                return Err(target_verify::stale("physical_input"));
++            }
++            target_verify::verify(TargetEffect::element(element, false), lease.deadline())?;
++        }
+         crate::actions::scroll_into_view::scroll_into_view_outcome(handle, lease, policy)
+             .map(|_| ())
+     }
+diff --git a/crates/windows/src/actions/focus.rs b/crates/windows/src/actions/focus.rs
+index a25dd59..c459c6f 100644
+--- a/crates/windows/src/actions/focus.rs
++++ b/crates/windows/src/actions/focus.rs
+@@ -1,7 +1,10 @@
++// MODIFIED BY ConsensFlow 4 (Apache-2.0 Section 4(b) notice, 2026-12-21):
++// Allow focus within a verified foreground root.
++
+ //! `SetFocus` with focused-element verification.
+ //!
+ //! UIA `SetFocus` moves the desktop foreground window (A3-4, A19-5), so it is
+-//! a headed rung and headless dispatch is refused with `POLICY_DENIED`.
++//! normally a headed rung. CF4 rechecks the exact foreground root before delivery.
+ //! Headed dispatch verifies by comparing the automation client's focused
+ //! element to the target.
+
+@@ -30,7 +33,11 @@ mod imp {
+         request: &ActionRequest,
+         deadline: Deadline,
+     ) -> Result<ActionResult, AdapterError> {
++        use crate::system::target_verify::{self, Effect};
++        // Only an already foreground, verified root can focus a control headlessly.
++        let requires_focus_steal = !target_verify::is_active();
+         let mut set_focus = || {
++            target_verify::verify(Effect::element(element, false), deadline)?;
+             let delivered = invoke_focus(element)?;
+             Ok(DeliveryOutcome::from_delivery(
+                 delivered,
+@@ -38,7 +45,12 @@ mod imp {
+             ))
+         };
+         let steps = agent_desktop_core::execute_chain(
+-            &mut offered([rung(SET_FOCUS_API, true, true, &mut set_focus)]),
++            &mut offered([rung(
++                SET_FOCUS_API,
++                true,
++                requires_focus_steal,
++                &mut set_focus,
++            )]),
+             request.policy,
+             deadline,
+             FOCUS_SUGGESTION,
+diff --git a/crates/windows/src/actions/physical_keyboard.rs b/crates/windows/src/actions/physical_keyboard.rs
+index 484ad60..43d6426 100644
+--- a/crates/windows/src/actions/physical_keyboard.rs
++++ b/crates/windows/src/actions/physical_keyboard.rs
+@@ -1,3 +1,6 @@
++// MODIFIED BY ConsensFlow 4 (Apache-2.0 Section 4(b) notice, 2026-12-21):
++// Require existing keyboard focus for guarded Unicode fallback.
++
+ //! Physical keyboard legs for `TypeText` and `PressKey`: focus-fallback
+ //! policy, keyboard-focus verification, elevation gate, then `SendInput`
+ //! synthesis. Null-handle `PressKey` synthesizes globally with no element
+@@ -52,6 +55,15 @@ pub(crate) struct TypeTextExecution {
+     pub(crate) typing: TypingAttachment,
+ }
+
++#[cfg(target_os = "windows")]
++fn checked_insert(
++    verify: impl FnOnce() -> Result<(), AdapterError>,
++    write: impl FnOnce() -> Result<bool, AdapterError>,
++) -> Result<bool, AdapterError> {
++    verify()?;
++    write()
++}
++
+ /// Types `text` by the first route that delivers. Under a headless policy
+ /// that is an insert into a native edit control or an append through a writable
+ /// value, in that order, both of which leave the foreground alone;
+@@ -67,6 +79,12 @@ pub(crate) fn type_text_steps(
+     typing_mode: TypingMode,
+     deadline: Deadline,
+ ) -> Result<TypeTextExecution, AdapterError> {
++    use crate::system::{
++        release_guard,
++        target_verify::{self, Effect},
++    };
++    let guarded = target_verify::is_active() && release_guard::is_configured();
++    let verify_field = |budget| target_verify::verify(Effect::Keyboard(element), budget);
+     let background = !policy.allow_focus_steal;
+     let edit = native_edit(element);
+     let appendable = value_writable(element) && append_target(read_text(element).as_deref());
+@@ -78,7 +96,10 @@ pub(crate) fn type_text_steps(
+         };
+         ensure_elevation_allows(element)?;
+         let before = read_text(element);
+-        insert_text(edit, text, deadline)?;
++        checked_insert(
++            || verify_field(deadline),
++            || insert_text(edit, text, deadline),
++        )?;
+         Ok(DeliveryOutcome::observed(
+             before
+                 .zip(read_text(element))
+@@ -90,7 +111,14 @@ pub(crate) fn type_text_steps(
+         let Some(before) = read_text(element) else {
+             return Ok(DeliveryOutcome::NotDelivered);
+         };
+-        if !invoke_value_set(element, &format!("{before}{text}"))? {
++        if guarded && !before.is_empty() {
++            return Ok(DeliveryOutcome::NotDelivered);
++        }
++        let value = format!("{before}{text}");
++        if !checked_insert(
++            || verify_field(deadline),
++            || invoke_value_set(element, &value),
++        )? {
+             return Ok(DeliveryOutcome::NotDelivered);
+         }
+         let seen = poll_until(deadline, SETTLE, || {
+@@ -100,6 +128,19 @@ pub(crate) fn type_text_steps(
+     };
+     let mut physical = || {
+         preflight_text(text, deadline)?;
++        if release_guard::restricted() {
++            if !guarded {
++                return Err(target_verify::stale("guard_missing"));
++            }
++            // Never call ensure_keyboard_delivery_ready here: it can move focus.
++            type_text_from_gate(text, true, deadline, |budget| {
++                release_guard::check()?;
++                verify_field(budget)?;
++                release_guard::check_modifiers(&[])?;
++                release_guard::live()
++            })?;
++            return Ok(DeliveryOutcome::from_delivery(true, false));
++        }
+         if !ensure_keyboard_delivery_ready(element, deadline)? {
+             return Err(focus_lost_before_delivery());
+         }
+@@ -129,7 +170,7 @@ pub(crate) fn type_text_steps(
+         &mut offered([
+             rung(INSERT_LABEL, offer.insert, false, &mut insert),
+             rung(APPEND_LABEL, offer.append, false, &mut append),
+-            synthetic(rung(TYPE_TEXT_LABEL, true, true, &mut physical)),
++            synthetic(rung(TYPE_TEXT_LABEL, true, !guarded, &mut physical)),
+         ]),
+         policy,
+         deadline,
+@@ -219,6 +260,10 @@ pub(crate) fn press_key_global(
+     combo: &KeyCombo,
+     deadline: Deadline,
+ ) -> Result<ActionResult, AdapterError> {
++    #[cfg(target_os = "windows")]
++    if crate::system::release_guard::restricted() {
++        return Err(crate::system::target_verify::stale("global_input"));
++    }
+     deadline.ensure_remaining()?;
+     synthesize_key(combo, deadline)?;
+     Ok(ActionResult::from_execution(
+@@ -266,3 +311,32 @@ fn physical_step(label: &'static str) -> ActionStep {
+ #[cfg(all(test, target_os = "windows"))]
+ #[path = "physical_keyboard_tests.rs"]
+ mod tests;
++
++#[cfg(all(test, target_os = "windows"))]
++#[test]
++fn cf4_guarded_insert_refuses_a_sibling_field_on_every_route() {
++    use crate::{
++        input::keyboard_send_fake_sink as sink, system::target_verify::require_focused_field,
++    };
++    use agent_desktop_core::{DeliveryDisposition, ErrorCode};
++    let (target, focus) = (("window", "A"), ("window", "B"));
++    let verify = || require_focused_field(target == focus);
++    sink::reset();
++    for (native, writable) in [(true, false), (false, true), (false, false)] {
++        let routes = type_routes(true, native, writable);
++        let err = if routes.insert {
++            checked_insert(verify, || panic!("EM_REPLACESEL wrote to A")).unwrap_err()
++        } else if routes.append {
++            checked_insert(verify, || panic!("ValuePattern wrote to A")).unwrap_err()
++        } else {
++            type_text_from_gate("x", true, Deadline::standard().unwrap(), |_| verify()).unwrap_err()
++        };
++        assert_eq!(err.code, ErrorCode::StaleTarget);
++        assert_eq!(err.details.unwrap()["reason"], "focus_changed");
++        assert_eq!(
++            err.disposition.delivery(),
++            DeliveryDisposition::NotDelivered
++        );
++    }
++    assert!(sink::recorded().is_empty());
++}
+diff --git a/crates/windows/src/input/drag.rs b/crates/windows/src/input/drag.rs
+index c97ba46..372ef91 100644
+--- a/crates/windows/src/input/drag.rs
++++ b/crates/windows/src/input/drag.rs
+@@ -1,3 +1,6 @@
++// MODIFIED BY ConsensFlow 4 (Apache-2.0 Section 4(b) notice, 2026-12-21):
++// Block drag injection under CF4 targeting or guarding.
++
+ //! `InputOps::drag`: `SendInput` drag synthesis with a release guard.
+ //!
+ //! Bare-coordinate path like `mouse_event` - no window-identity gate,
+@@ -35,6 +38,10 @@ const MAX_DRAG_MS: u64 = 60_000;
+ const MAX_DROP_DELAY_MS: u64 = 30_000;
+
+ pub(crate) fn synthesize_drag(params: DragParams, deadline: Deadline) -> Result<(), AdapterError> {
++    #[cfg(target_os = "windows")]
++    if crate::system::release_guard::restricted() {
++        return Err(crate::system::target_verify::stale("mouse_input"));
++    }
+     validate_drag(&params)?;
+     preflight_drag(&params, deadline)?;
+     drag_sequence(params, deadline)
+diff --git a/crates/windows/src/input/keyboard/keyboard_event.rs b/crates/windows/src/input/keyboard/keyboard_event.rs
+index 0fee695..034c4cf 100644
+--- a/crates/windows/src/input/keyboard/keyboard_event.rs
++++ b/crates/windows/src/input/keyboard/keyboard_event.rs
+@@ -1,3 +1,6 @@
++// MODIFIED BY ConsensFlow 4 (Apache-2.0 Section 4(b) notice, 2026-12-21):
++// Arm and verify the foreground control before every guarded key-down.
++
+ //! Modifier chords: press modifiers down, press/release the key, release
+ //! modifiers - with a release guard that sweeps any key its own bookkeeping
+ //! still believes is held once the sequence ends, whether it ended cleanly
+@@ -55,6 +58,10 @@ const _: () = {
+
+ pub(crate) fn synthesize_key(combo: &KeyCombo, deadline: Deadline) -> Result<(), AdapterError> {
+     deadline.ensure_remaining()?;
++    #[cfg(target_os = "windows")]
++    if crate::system::release_guard::restricted() {
++        return guarded_press(combo, deadline);
++    }
+     let chord = Chord::plan(combo)?;
+
+     let mut guard = KeyReleaseGuard::new();
+@@ -232,3 +239,93 @@ impl Drop for KeyReleaseGuard {
+ #[cfg(all(test, target_os = "windows"))]
+ #[path = "keyboard_event_tests.rs"]
+ mod tests;
++
++#[cfg(target_os = "windows")]
++fn guarded_press(combo: &KeyCombo, deadline: Deadline) -> Result<(), AdapterError> {
++    use crate::system::{
++        release_guard as guard,
++        target_verify::{self, Effect, stale},
++    };
++    use agent_desktop_core::DeliverySemantics;
++    let chord = keyboard_map::guarded_chord(combo)?;
++    let field = target_verify::focused_element()?;
++    let mut pressed = Vec::new();
++    let mut modifiers = Vec::new();
++    let mut result = (|| {
++        for event in chord {
++            deadline.ensure_remaining()?;
++            let seq = guard::arm(event)?;
++            let verify = || {
++                target_verify::verify(Effect::Keyboard(&field), deadline)?;
++                guard::check_modifiers(&modifiers)?;
++                if guard::held(event.vk).map_err(stale)? {
++                    return Err(stale("baseline_held"));
++                }
++                guard::live()
++            };
++            post_armed_down(event, verify, || {
++                let _ = guard::cancel(seq);
++            })?;
++            pressed.push((seq, event));
++            modifiers.push(event.vk);
++            #[cfg(test)]
++            if let Some(ms) = std::env::var("CF4_DESKTOP_TEST_HOLD_AFTER_DOWN_MS")
++                .ok()
++                .and_then(|v| v.parse::<u64>().ok())
++            {
++                std::thread::sleep(Duration::from_millis(ms.min(10000)));
++            }
++        }
++        Ok(())
++    })();
++    // Never let a deadline, changed focus or lost acknowledgement suppress
++    // the remaining up events. Leave unconfirmed releases in the guard.
++    for (seq, mut event) in pressed.into_iter().rev() {
++        event.flags |= KEYEVENTF_KEYUP;
++        if post_keyboard_inputs(&[event]).accepted != 1 || guard::disarm(seq).is_err() {
++            result = Err(stale("release_unconfirmed")
++                .with_disposition(DeliverySemantics::delivered_unverified()));
++        }
++    }
++    result
++}
++
++#[cfg(target_os = "windows")]
++fn post_armed_down(
++    event: KeyboardInputEvent,
++    verify: impl FnOnce() -> Result<(), AdapterError>,
++    cancel: impl FnOnce(),
++) -> Result<(), AdapterError> {
++    let result = verify().and_then(|()| {
++        if post_keyboard_inputs(&[event]).accepted == 1 {
++            Ok(())
++        } else {
++            Err(crate::system::target_verify::stale("input_refused"))
++        }
++    });
++    if result.is_err() {
++        cancel();
++    }
++    result
++}
++
++#[cfg(all(test, target_os = "windows"))]
++#[test]
++fn cf4_guarded_focus_loss_after_arm_cancels_without_a_down() {
++    use super::keyboard_send::keyboard_send_fake_sink as sink;
++    use crate::system::target_verify::stale;
++    sink::reset();
++    let mut cancelled = false;
++    let err = post_armed_down(
++        key_input(VK_CONTROL, false),
++        || Err(stale("focus_changed")),
++        || cancelled = true,
++    )
++    .unwrap_err();
++    assert!(cancelled);
++    assert_eq!(
++        err.disposition,
++        agent_desktop_core::DeliverySemantics::not_delivered()
++    );
++    assert!(sink::recorded().is_empty());
++}
+diff --git a/crates/windows/src/input/keyboard/keyboard_map.rs b/crates/windows/src/input/keyboard/keyboard_map.rs
+index 5c3aa27..38c99dc 100644
+--- a/crates/windows/src/input/keyboard/keyboard_map.rs
++++ b/crates/windows/src/input/keyboard/keyboard_map.rs
+@@ -1,3 +1,6 @@
++// MODIFIED BY ConsensFlow 4 (Apache-2.0 Section 4(b) notice, 2026-12-21):
++// Resolve only reviewed shortcuts on the target thread layout.
++
+ //! Key-name to Windows virtual-key resolution.
+ //!
+ //! Key *names* are a shared contract with macOS: every name
+@@ -263,3 +266,94 @@ mod imp {
+ #[cfg(test)]
+ #[path = "keyboard_map_tests.rs"]
+ mod tests;
++
++#[cfg(target_os = "windows")]
++fn guarded_vk(combo: &agent_desktop_core::KeyCombo, scan: impl FnOnce(u16) -> i16) -> Option<u16> {
++    use agent_desktop_core::Modifier::{Ctrl, Shift};
++    let key = combo.key.as_str();
++    match (combo.modifiers.as_slice(), key) {
++        (
++            [],
++            "tab" | "return" | "escape" | "space" | "left" | "right" | "up" | "down" | "home"
++            | "end" | "pageup" | "pagedown" | "backspace" | "forwarddelete",
++        )
++        | ([Shift], "tab" | "return") => named_key_vk(key),
++        ([Ctrl], ",") => {
++            // A punctuation key on a different layout can resolve to a letter
++            // or require AltGr. Only the reviewed, unmodified OEM comma is safe.
++            (scan(u16::from(b',')) == 0xbc).then_some(0xbc)
++        }
++        ([Ctrl], "a" | "f" | "s" | "z" | "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9")
++        | ([Ctrl, Shift] | [Shift, Ctrl], "z") => {
++            // A Ctrl shortcut always addresses the bare virtual key, even
++            // when producing that character would require Shift or AltGr.
++            Some(u16::from(key.as_bytes()[0].to_ascii_uppercase()))
++        }
++        _ => None,
++    }
++}
++
++#[cfg(target_os = "windows")]
++pub(super) fn guarded_chord(
++    combo: &agent_desktop_core::KeyCombo,
++) -> Result<Vec<super::keyboard_send::KeyboardInputEvent>, AdapterError> {
++    use crate::system::target_verify::{Target, stale};
++    use windows_sys::Win32::UI::{
++        Input::KeyboardAndMouse::{
++            GetKeyboardLayout, MAPVK_VK_TO_VSC, MapVirtualKeyExW, VkKeyScanExW,
++        },
++        WindowsAndMessaging::GetWindowThreadProcessId,
++    };
++    let t = Target::from_env()?;
++    let thread = unsafe { GetWindowThreadProcessId(t.hwnd, std::ptr::null_mut()) };
++    if thread == 0 {
++        return Err(stale("layout"));
++    }
++    let layout = unsafe { GetKeyboardLayout(thread) };
++    if layout.is_null() {
++        return Err(stale("layout"));
++    }
++    let key = guarded_vk(combo, |ch| unsafe { VkKeyScanExW(ch, layout) })
++        .ok_or_else(|| stale("unsafe_chord"))?;
++    combo
++        .modifiers
++        .iter()
++        .map(super::keyboard_event::modifier_vk)
++        .chain([key])
++        .map(|vk| {
++            let mut event = super::keyboard_event::key_input(vk, false);
++            event.scan = unsafe { MapVirtualKeyExW(u32::from(vk), MAPVK_VK_TO_VSC, layout) } as u16;
++            if event.scan == 0 {
++                return Err(stale("layout"));
++            }
++            Ok(event)
++        })
++        .collect()
++}
++
++#[cfg(all(test, target_os = "windows"))]
++#[test]
++fn cf4_guarded_layout_never_adds_modifiers_or_changes_a_shortcut() {
++    use agent_desktop_core::{KeyCombo, Modifier::*};
++    let resolve = |mods, key: &str, scan| {
++        guarded_vk(
++            &KeyCombo {
++                key: key.into(),
++                modifiers: mods,
++            },
++            |_| scan,
++        )
++    };
++    for scan in [-1, 0x131, 0x641, 0x657, 0x65b, 0x612] {
++        assert_eq!(resolve(vec![Ctrl], "1", scan), Some(0x31));
++        assert_eq!(resolve(vec![Ctrl], "a", scan), Some(0x41));
++        assert_eq!(resolve(vec![Ctrl, Shift], "z", scan), Some(0x5a));
++        assert_eq!(resolve(vec![Ctrl], ",", scan), None);
++    }
++    assert_eq!(resolve(vec![Ctrl], ",", 0xbc), Some(0xbc));
++    assert_eq!(resolve(vec![Ctrl, Shift], "1", 0x131), None);
++    assert_eq!(resolve(vec![Alt], "tab", 0), None);
++    assert_eq!(resolve(vec![Meta], "a", 0), None);
++    assert_eq!(resolve(vec![Ctrl], "c", 0), None);
++    assert_eq!(resolve(vec![], "forwarddelete", 0), Some(VK_DELETE));
++}
+diff --git a/crates/windows/src/input/keyboard/keyboard_text.rs b/crates/windows/src/input/keyboard/keyboard_text.rs
+index e24596d..a579f28 100644
+--- a/crates/windows/src/input/keyboard/keyboard_text.rs
++++ b/crates/windows/src/input/keyboard/keyboard_text.rs
+@@ -1,3 +1,6 @@
++// MODIFIED BY ConsensFlow 4 (Apache-2.0 Section 4(b) notice, 2026-12-21):
++// Preserve pre-delivery refusal details and block unchecked echo typing.
++
+ //! UTF-16 `type_text` chunking and Unicode `SendInput` synthesis.
+ //!
+ //! The chunk boundary (<=32 UTF-16 units, never splitting a surrogate) is
+@@ -40,8 +43,13 @@ pub(crate) fn synthesize_text(
+     preflight_budget(total, deadline)?;
+     for (delivered_chunks, chunk) in chunks.into_iter().enumerate() {
+         ensure_chunk_budget(deadline, total, delivered_chunks)?;
+-        verify_target(deadline)
+-            .map_err(|error| with_progress(error, delivered_chunks, total, false))?;
++        verify_target(deadline).map_err(|error| {
++            if delivered_chunks == 0 && error.code == ErrorCode::StaleTarget {
++                error
++            } else {
++                with_progress(error, delivered_chunks, total, false)
++            }
++        })?;
+         post_events(&chunk_events(&chunk))
+             .map_err(|error| with_progress(error, delivered_chunks, total, true))?;
+     }
+@@ -63,6 +71,10 @@ pub(crate) fn planned_chunks(text: &str) -> Result<usize, AdapterError> {
+ /// Posts `text` as `SendInput` batches, minus the LF of a CR LF pair: each CR
+ /// or LF is a line break on its own, so posting both would type two.
+ pub(crate) fn post_chunk(text: &str) -> Result<(), AdapterError> {
++    #[cfg(target_os = "windows")]
++    if crate::system::release_guard::restricted() {
++        return Err(crate::system::target_verify::stale("unguarded_text"));
++    }
+     for chunk in text_chunks(text)? {
+         post_events(&chunk_events(&chunk))?;
+     }
+@@ -213,3 +225,31 @@ fn text_too_large() -> AdapterError {
+ #[cfg(all(test, target_os = "windows"))]
+ #[path = "keyboard_text_tests.rs"]
+ mod tests;
++
++#[cfg(all(test, target_os = "windows"))]
++#[test]
++fn cf4_guarded_text_rechecks_focus_before_each_unicode_chunk() {
++    use super::keyboard_send::keyboard_send_fake_sink as sink;
++    use crate::system::target_verify::stale;
++    for allowed in [0, 1] {
++        sink::reset();
++        let mut calls = 0;
++        let err = synthesize_text(&"x".repeat(33), Deadline::standard().unwrap(), |_| {
++            calls += 1;
++            if calls > allowed {
++                Err(stale("focus_changed"))
++            } else {
++                Ok(())
++            }
++        })
++        .unwrap_err();
++        assert_eq!(calls, allowed + 1);
++        assert_eq!(sink::recorded().len(), allowed * 32 * 2);
++        if allowed == 0 {
++            assert_eq!(err.details.unwrap()["reason"], "focus_changed");
++            assert_eq!(err.disposition, DeliverySemantics::not_delivered());
++        } else {
++            assert_eq!(err.disposition, DeliverySemantics::delivered_unverified());
++        }
++    }
++}
+diff --git a/crates/windows/src/input/keyboard/mod.rs b/crates/windows/src/input/keyboard/mod.rs
+index 2acfbf2..ad475e5 100644
+--- a/crates/windows/src/input/keyboard/mod.rs
++++ b/crates/windows/src/input/keyboard/mod.rs
+@@ -1,3 +1,6 @@
++// MODIFIED BY ConsensFlow 4 (Apache-2.0 Section 4(b) notice, 2026-12-21):
++// Share the Win32 keyboard seam with the release-only guard.
++
+ //! `InputOps::key_event` and the keyboard-synthesis primitives it composes
+ //! with: modifier chords (`keyboard_event`) and chunked UTF-16 text
+ //! (`keyboard_text`). A standalone key edge has no daemon to own the hold
+@@ -55,7 +58,7 @@ pub(crate) fn reject_standalone_key_state(
+
+ pub(super) mod keyboard_event;
+ pub(super) mod keyboard_map;
+-pub(super) mod keyboard_send;
++pub(crate) mod keyboard_send;
+ pub(super) mod keyboard_text;
+
+ pub(crate) use keyboard_text::{planned_chunks, post_chunk, with_progress};
+diff --git a/crates/windows/src/input/mouse/mod.rs b/crates/windows/src/input/mouse/mod.rs
+index db23b71..f146265 100644
+--- a/crates/windows/src/input/mouse/mod.rs
++++ b/crates/windows/src/input/mouse/mod.rs
+@@ -1,3 +1,6 @@
++// MODIFIED BY ConsensFlow 4 (Apache-2.0 Section 4(b) notice, 2026-12-21):
++// Block mouse injection under CF4 targeting or guarding.
++
+ //! `InputOps::mouse_event`: `SendInput` mouse synthesis.
+ //!
+ //! Bare-coordinate path: `hover`/`mouse-move`/`mouse-click`/
+@@ -41,6 +44,10 @@ const CLICK_GAP_DELAY: Duration = Duration::from_millis(20);
+
+ pub(crate) fn synthesize_mouse(event: MouseEvent, deadline: Deadline) -> Result<(), AdapterError> {
+     deadline.ensure_remaining()?;
++    #[cfg(target_os = "windows")]
++    if crate::system::release_guard::restricted() {
++        return Err(crate::system::target_verify::stale("mouse_input"));
++    }
+     event.point.validate()?;
+     match event.kind {
+         MouseEventKind::Down | MouseEventKind::Up => Err(standalone_state_error()),
+diff --git a/crates/windows/src/lib.rs b/crates/windows/src/lib.rs
+index 44d3f2c..6f6ec7e 100644
+--- a/crates/windows/src/lib.rs
++++ b/crates/windows/src/lib.rs
+@@ -1,3 +1,6 @@
++// MODIFIED BY ConsensFlow 4 (Apache-2.0 Section 4(b) notice, 2026-12-21):
++// Expose the expected-window checks at dispatch.
++
+ #![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used))]
+
+ mod actions;
+@@ -11,11 +14,15 @@ pub use adapter::WindowsAdapter;
+ #[cfg(target_os = "windows")]
+ pub use system::private_file::WindowsPrivateFile;
+ #[cfg(target_os = "windows")]
++pub use system::release_guard::{finish_release_guard, release_guard_from_env};
++#[cfg(target_os = "windows")]
+ pub use system::runtime::com_runtime::bootstrap_hosted_library;
+ pub use system::runtime::com_runtime::{
+     ensure_hosted_library_mta_and_dpi, ensure_owned_process_mta_and_dpi,
+     is_mta_established_for_new_threads,
+ };
++#[cfg(target_os = "windows")]
++pub use system::target_verify::{verify_expected_target_from_env, verify_selected_window};
+
+ /// The argv token the overlay's renderer carries.
+ ///
+diff --git a/crates/windows/src/system/adapter.rs b/crates/windows/src/system/adapter.rs
+index be6d1b6..25c85d1 100644
+--- a/crates/windows/src/system/adapter.rs
++++ b/crates/windows/src/system/adapter.rs
+@@ -1,3 +1,6 @@
++// MODIFIED BY ConsensFlow 4 (Apache-2.0 Section 4(b) notice, 2026-12-21):
++// Verify window focus and delegate scoped screenshot requests.
++
+ use agent_desktop_core::{
+     ActionResult, AdapterError, AdapterSession, AppInfo, Deadline, DeliverySemantics,
+     DismissAllNotificationsRequest, DismissNotificationRequest, DisplayInfo, FrontProcess,
+@@ -14,6 +17,9 @@ use crate::{adapter::WindowsAdapter, system::escape_popup, system::window::windo
+ #[path = "tcp_listener.rs"]
+ pub(crate) mod tcp_listener;
+
++#[cfg(target_os = "windows")]
++use crate::system::target_verify::{self, Effect};
++
+ impl SystemOps for WindowsAdapter {
+     fn update_cursor_overlay(
+         &self,
+@@ -243,7 +249,21 @@ impl SystemOps for WindowsAdapter {
+         win: &WindowInfo,
+         lease: &InteractionLease,
+     ) -> Result<DeliverySemantics, AdapterError> {
+-        crate::system::window::window_activate::focus_window(win, lease)
++        #[cfg(target_os = "windows")]
++        {
++            target_verify::verify_selected_window(Some(&win.id))?;
++            target_verify::verify(Effect::Window, lease.deadline())?;
++        }
++        let delivery = crate::system::window::window_activate::focus_window(win, lease)?;
++        #[cfg(target_os = "windows")]
++        target_verify::verify(Effect::Foreground, lease.deadline()).map_err(|error| {
++            if delivery == DeliverySemantics::not_delivered() {
++                error
++            } else {
++                error.with_disposition(DeliverySemantics::delivered_unverified())
++            }
++        })?;
++        Ok(delivery)
+     }
+
+     fn list_displays(&self, deadline: Deadline) -> Result<Vec<DisplayInfo>, AdapterError> {
+@@ -268,6 +288,15 @@ impl SystemOps for WindowsAdapter {
+         crate::system::capture::screenshot::capture_window(window, deadline)
+     }
+
++    #[cfg(target_os = "windows")]
++    fn screenshot_scoped_window_frame(
++        &self,
++        window: &WindowInfo,
++        deadline: Deadline,
++    ) -> Result<(ImageBuffer, agent_desktop_core::Rect), AdapterError> {
++        crate::system::capture::scoped_screenshot::capture_scoped_window_frame(window, deadline)
++    }
++
+     /// Verify-only key delivery; core's headed path already activated and this
+     /// never raises (A9-3: SendInput has no per-pid targeting).
+     fn press_key_for_app(
+@@ -287,6 +316,8 @@ impl SystemOps for WindowsAdapter {
+         policy: InteractionPolicy,
+         lease: &InteractionLease,
+     ) -> Result<Option<ActionResult>, AdapterError> {
++        #[cfg(target_os = "windows")]
++        target_verify::verify(Effect::Window, lease.deadline())?;
+         escape_popup::close_transient_surface(process, window, policy, lease.deadline())
+     }
+
+diff --git a/crates/windows/src/system/capture/capture_modern.rs b/crates/windows/src/system/capture/capture_modern.rs
+index 8c0f93a..b5aa722 100644
+--- a/crates/windows/src/system/capture/capture_modern.rs
++++ b/crates/windows/src/system/capture/capture_modern.rs
+@@ -1,3 +1,6 @@
++// MODIFIED BY ConsensFlow 4 (Apache-2.0 Section 4(b) notice, 2026-12-21):
++// Support bounded raw window frames without cursor or border.
++
+ //! Modern capture via `Windows.Graphics.Capture` (WGC).
+ //!
+ //! Availability is `GraphicsCaptureSession::IsSupported` only — never a build
+@@ -67,6 +70,34 @@ fn capture_item(
+     scale_factor: f64,
+     deadline: Deadline,
+ ) -> Result<ImageBuffer, AdapterError> {
++    let (pixels, width, height) = read_item(item, deadline, false)?;
++    let stride = width
++        .checked_mul(4)
++        .ok_or_else(|| AdapterError::internal("modern capture stride overflowed"))?;
++    let png = encode_bgra_to_png(&pixels, width, height, stride, deadline)?;
++    Ok(ImageBuffer {
++        data: png,
++        format: ImageFormat::Png,
++        width,
++        height,
++        scale_factor,
++    })
++}
++
++pub(super) fn scoped_pixels(
++    handle: WindowHandle,
++    deadline: Deadline,
++) -> Result<(Vec<u8>, u32, u32), AdapterError> {
++    deadline.ensure_remaining()?;
++    ensure_supported()?;
++    read_item(item_for_window(handle)?, deadline, true)
++}
++
++fn read_item(
++    item: GraphicsCaptureItem,
++    deadline: Deadline,
++    scoped: bool,
++) -> Result<(Vec<u8>, u32, u32), AdapterError> {
+     deadline.ensure_remaining()?;
+     let size = item
+         .Size()
+@@ -78,12 +109,23 @@ fn capture_item(
+         ));
+     }
+
++    if scoped {
++        agent_desktop_core::cf4_png::validate_scoped_source_pixels(
++            size.Width as u32,
++            size.Height as u32,
++        )?;
++    }
+     let device = CaptureDevice::create()?;
+     deadline.ensure_remaining()?;
+     let pool = PoolGuard::create(&device.winrt, size)?;
+     let session = SessionGuard::create(&pool, &item)?;
+-    let _ = session.0.SetIsCursorCaptureEnabled(false);
+-    let _ = session.0.SetIsBorderRequired(false);
++    let cursor = session.0.SetIsCursorCaptureEnabled(false);
++    let border = session.0.SetIsBorderRequired(false);
++    if scoped && (cursor.is_err() || border.is_err()) {
++        return Err(AdapterError::not_supported(
++            "cursor-free borderless window capture",
++        ));
++    }
+     session
+         .0
+         .StartCapture()
+@@ -96,6 +138,9 @@ fn capture_item(
+         .map_err(|error| wgc_error(error.code().0, "read the frame content size"))?;
+     let width = content.Width.max(0) as u32;
+     let height = content.Height.max(0) as u32;
++    if scoped && content != size {
++        return Err(crate::system::target_verify::stale("capture_geometry"));
++    }
+     let surface = frame
+         .0
+         .Surface()
+@@ -104,17 +149,7 @@ fn capture_item(
+     resource_balance::acquire();
+     let _texture_guard = TextureGuard;
+     let pixels = capture_d3d::read_texture_bgra(&device, &texture, width, height)?;
+-    let stride = width
+-        .checked_mul(4)
+-        .ok_or_else(|| AdapterError::internal("modern capture stride overflowed"))?;
+-    let png = encode_bgra_to_png(&pixels, width, height, stride, deadline)?;
+-    Ok(ImageBuffer {
+-        data: png,
+-        format: ImageFormat::Png,
+-        width,
+-        height,
+-        scale_factor,
+-    })
++    Ok((pixels, width, height))
+ }
+
+ fn wait_for_frame(pool: &PoolGuard, deadline: Deadline) -> Result<FrameGuard, AdapterError> {
+diff --git a/crates/windows/src/system/capture/capture_window.rs b/crates/windows/src/system/capture/capture_window.rs
+index 943be3a..b74a57e 100644
+--- a/crates/windows/src/system/capture/capture_window.rs
++++ b/crates/windows/src/system/capture/capture_window.rs
+@@ -1,3 +1,6 @@
++// MODIFIED BY ConsensFlow 4 (Apache-2.0 Section 4(b) notice, 2026-12-21):
++// Share the PrintWindow path with scoped capture.
++
+ //! Legacy window capture via `PrintWindow` and a pump-liveness pre-probe.
+ //!
+ //! Call order owned by the caller: corroborate window identity first, then
+@@ -123,7 +126,7 @@ fn window_capture_size(handle: WindowHandle) -> Result<(u32, u32), AdapterError>
+ /// Prefer [`PW_RENDERFULLCONTENT`] for a composited frame; when that yields an
+ /// empty buffer (common for WS_POPUP windows outside DWM redirection), retry
+ /// with bare flags so WM_PRINTCLIENT can paint the DC.
+-fn print_window_bgra(
++pub(super) fn print_window_bgra(
+     handle: WindowHandle,
+     width: u32,
+     height: u32,
+diff --git a/crates/windows/src/system/capture/mod.rs b/crates/windows/src/system/capture/mod.rs
+index 4ca56be..056f1eb 100644
+--- a/crates/windows/src/system/capture/mod.rs
++++ b/crates/windows/src/system/capture/mod.rs
+@@ -1,3 +1,6 @@
++// MODIFIED BY ConsensFlow 4 (Apache-2.0 Section 4(b) notice, 2026-12-21):
++// Register the scoped screenshot backend.
++
+ #[cfg(target_os = "windows")]
+ pub(crate) mod capture_backend;
+ #[cfg(target_os = "windows")]
+@@ -17,6 +20,8 @@ pub(crate) mod gdi_surface;
+ #[cfg(target_os = "windows")]
+ pub(crate) mod png_codec;
+ #[cfg(target_os = "windows")]
++pub(crate) mod scoped_screenshot;
++#[cfg(target_os = "windows")]
+ pub(crate) mod screenshot;
+
+ #[cfg(target_os = "windows")]
+diff --git a/crates/windows/src/system/capture/scoped_screenshot.rs b/crates/windows/src/system/capture/scoped_screenshot.rs
+new file mode 100644
+index 0000000..da888d1
+--- /dev/null
++++ b/crates/windows/src/system/capture/scoped_screenshot.rs
+@@ -0,0 +1,181 @@
++// ADDED BY ConsensFlow 4 (Apache-2.0 Section 4(b) notice, 2026-12-21):
++// Only window-owned frames may cross the CF4 boundary.
++use agent_desktop_core::{
++    AdapterError, Deadline, DisplayInfo, ImageBuffer, Rect, WindowInfo,
++    cf4_png::{encode_scoped_frame, matches_window_frame, validate_scoped_source_pixels},
++};
++use windows::Win32::{
++    Graphics::Imaging::{
++        CLSID_WICImagingFactory, GUID_WICPixelFormat32bppBGRA, IWICImagingFactory,
++        WICBitmapInterpolationModeFant,
++    },
++    System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance},
++};
++
++use super::{capture_modern, capture_window, png_codec::encode_bgra_to_png};
++use crate::system::{
++    display::list_displays_live,
++    target_verify::{self, Effect, stale},
++    window::{
++        window_enum::{visible_frame_rect, window_is_responsive, window_rect},
++        window_ops::parse_handle,
++        window_resolve::resolve_window_strict,
++    },
++};
++
++pub(crate) fn capture_scoped_window_frame(
++    window: &WindowInfo,
++    deadline: Deadline,
++) -> Result<(ImageBuffer, Rect), AdapterError> {
++    if !target_verify::is_active() || window.process_instance.is_none() {
++        return Err(stale("expectation"));
++    }
++    target_verify::verify_selected_window(Some(&window.id))?;
++    let verified = resolve_window_strict(window, deadline)?;
++    let hwnd = parse_handle(&verified.id);
++    target_verify::verify(Effect::Capture, deadline)?;
++    let bounds = visible_frame_rect(hwnd);
++    let scale = DisplayInfo::proven_scale(&list_displays_live(deadline)?, bounds)
++        .ok_or_else(|| stale("scale"))?;
++    validate_scoped_source_pixels(bounds.width as u32, bounds.height as u32)?;
++    let (pixels, width, height) = match capture_modern::scoped_pixels(hwnd, deadline) {
++        Ok(frame) => frame,
++        Err(error) if error.code == agent_desktop_core::ErrorCode::StaleTarget => {
++            return Err(error);
++        }
++        Err(_) => {
++            // WGC may have waited for a frame. Check again before asking the HWND to paint.
++            target_verify::verify(Effect::Capture, deadline)?;
++            if !window_is_responsive(hwnd) {
++                return Err(stale("window"));
++            }
++            let outer = window_rect(hwnd);
++            let (w, h) = (outer.width as u32, outer.height as u32);
++            validate_scoped_source_pixels(w, h)?;
++            deadline.ensure_remaining()?;
++            let frame = capture_window::print_window_bgra(hwnd, w, h)?;
++            if outer != window_rect(hwnd) {
++                return Err(stale("capture_geometry"));
++            }
++            (
++                crop_visible(&frame, outer, bounds)?,
++                bounds.width as u32,
++                bounds.height as u32,
++            )
++        }
++    };
++    target_verify::verify(Effect::Capture, deadline)?;
++    // Windows enumeration and capture both use physical pixels, including at high DPI.
++    if bounds != visible_frame_rect(hwnd)
++        || !matches_window_frame(width, height, bounds, 1.0)
++        || pixels.len() as u64 != u64::from(width) * u64::from(height) * 4
++    {
++        return Err(stale("capture_geometry"));
++    }
++    Ok((encode(&pixels, width, height, scale, deadline)?, bounds))
++}
++
++fn crop_visible(frame: &[u8], outer: Rect, visible: Rect) -> Result<Vec<u8>, AdapterError> {
++    let x = visible.x - outer.x;
++    let y = visible.y - outer.y;
++    if x < 0. || y < 0. || x + visible.width > outer.width || y + visible.height > outer.height {
++        return Err(stale("capture_geometry"));
++    }
++    let stride = outer.width as usize * 4;
++    let row = visible.width as usize * 4;
++    let mut result = Vec::with_capacity(row * visible.height as usize);
++    for line in 0..visible.height as usize {
++        let start = (y as usize + line) * stride + x as usize * 4;
++        result.extend_from_slice(
++            frame
++                .get(start..start + row)
++                .ok_or_else(|| stale("capture_geometry"))?,
++        );
++    }
++    for pixel in result.chunks_exact_mut(4) {
++        pixel[3] = 255;
++    }
++    Ok(result)
++}
++
++fn encode(
++    pixels: &[u8],
++    width: u32,
++    height: u32,
++    scale: f64,
++    deadline: Deadline,
++) -> Result<ImageBuffer, AdapterError> {
++    encode_scoped_frame(width, height, scale, deadline, |w, h| {
++        if (w, h) == (width, height) {
++            return encode_bgra_to_png(pixels, w, h, w * 4, deadline);
++        }
++        let scaled = scale_bgra(pixels, width, height, w, h)
++            .map_err(|_| AdapterError::internal("WIC window scaling failed"))?;
++        encode_bgra_to_png(&scaled, w, h, w * 4, deadline)
++    })
++}
++
++fn scale_bgra(
++    pixels: &[u8],
++    width: u32,
++    height: u32,
++    w: u32,
++    h: u32,
++) -> windows::core::Result<Vec<u8>> {
++    // The source is bounded to 16 MP and each target to 1600 px per dimension.
++    unsafe {
++        let factory: IWICImagingFactory =
++            CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER)?;
++        let bitmap = factory.CreateBitmapFromMemory(
++            width,
++            height,
++            &GUID_WICPixelFormat32bppBGRA,
++            width * 4,
++            pixels,
++        )?;
++        let scaler = factory.CreateBitmapScaler()?;
++        scaler.Initialize(&bitmap, w, h, WICBitmapInterpolationModeFant)?;
++        let mut out = vec![0; (w * h * 4) as usize];
++        scaler.CopyPixels(std::ptr::null(), w * 4, &mut out)?;
++        Ok(out)
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    #[test]
++    fn print_window_removes_borders_and_makes_gdi_pixels_opaque() {
++        let outer = Rect {
++            x: -20.,
++            y: 10.,
++            width: 3.,
++            height: 3.,
++        };
++        let visible = Rect {
++            x: -19.,
++            y: 11.,
++            width: 1.,
++            height: 1.,
++        };
++        let frame: Vec<u8> = (0..36).collect();
++        assert_eq!(
++            crop_visible(&frame, outer, visible).unwrap(),
++            [16, 17, 18, 255]
++        );
++        assert!(crop_visible(&frame, outer, Rect { x: -21., ..visible }).is_err());
++        assert!(crop_visible(&frame[..15], outer, visible).is_err());
++    }
++    #[test]
++    fn wic_scales_from_the_original_and_stays_within_the_png_budget() {
++        crate::system::test_support::apartment::bootstrap();
++        let pixels = vec![255; 2000 * 1000 * 4];
++        let image = encode(&pixels, 2000, 1000, 1.5, Deadline::standard().unwrap()).unwrap();
++        assert_eq!((image.width, image.height), (1600, 800));
++        assert!(image.data.len() <= 327680);
++        assert_eq!(
++            agent_desktop_core::cf4_png::strip_png_metadata(&image.data).unwrap(),
++            image.data
++        );
++    }
++}
+diff --git a/crates/windows/src/system/capture_scan.rs b/crates/windows/src/system/capture_scan.rs
+new file mode 100644
+index 0000000..6b04253
+--- /dev/null
++++ b/crates/windows/src/system/capture_scan.rs
+@@ -0,0 +1,225 @@
++// ADDED BY ConsensFlow 4 (Apache-2.0 Section 4(b) notice, 2026-12-21):
++// Scan the raw view without requesting text, names, values or label targets.
++use agent_desktop_core::{Deadline, ProcessId};
++use uiautomation::{
++    core::{UICacheRequest, UITreeWalker},
++    types::Handle,
++};
++use windows_sys::Win32::Foundation::HWND;
++
++use super::window::frame_identity::application_pid;
++use crate::tree::{
++    automation::{automation_client, failure_of},
++    element::UIAElement,
++    properties::property_ids::TreeProperty,
++    walk::cache::build_walk_cache_request,
++};
++
++const MAX_SCAN_NODES: usize = 4096;
++const MAX_SCAN_DEPTH: usize = 48;
++const SCAN_BUDGET: std::time::Duration = std::time::Duration::from_secs(2);
++const PROPERTIES: &[TreeProperty] = &[TreeProperty::ControlType, TreeProperty::IsPassword];
++
++#[derive(Debug, PartialEq, Eq)]
++pub(crate) enum Protection {
++    Clear,
++    Protected,
++    Unproven,
++}
++
++trait ProtectionTree {
++    type Node;
++    fn protected(&self, node: &Self::Node) -> Option<bool>;
++    fn first_child(&self, node: &Self::Node) -> Result<Option<Self::Node>, ()>;
++    fn next_sibling(&self, node: &Self::Node) -> Result<Option<Self::Node>, ()>;
++}
++
++fn scan<T: ProtectionTree>(tree: &T, root: T::Node, deadline: Deadline) -> Protection {
++    let mut ancestors = Vec::new();
++    let mut node = root;
++    for _ in 0..MAX_SCAN_NODES {
++        if ancestors.len() > MAX_SCAN_DEPTH || deadline.is_expired() {
++            return Protection::Unproven;
++        }
++        match tree.protected(&node) {
++            Some(true) => return Protection::Protected,
++            Some(false) => {}
++            None => return Protection::Unproven,
++        }
++        if deadline.is_expired() {
++            return Protection::Unproven;
++        }
++        match tree.first_child(&node) {
++            Ok(Some(child)) => {
++                ancestors.push(node);
++                node = child;
++                continue;
++            }
++            Ok(None) => {}
++            Err(()) => return Protection::Unproven,
++        }
++        loop {
++            if deadline.is_expired() {
++                return Protection::Unproven;
++            }
++            if ancestors.is_empty() {
++                return Protection::Clear;
++            }
++            match tree.next_sibling(&node) {
++                Ok(Some(sibling)) => {
++                    node = sibling;
++                    break;
++                }
++                Ok(None) => {
++                    if let Some(parent) = ancestors.pop() {
++                        node = parent;
++                    }
++                }
++                Err(()) => return Protection::Unproven,
++            }
++        }
++    }
++    Protection::Unproven
++}
++
++// A missing UIA property must not turn into a default false. Request the
++// NotSupported sentinel and accept only an explicit VT_BOOL.
++pub(super) fn password_flag(node: &UIAElement, cached: bool) -> Option<bool> {
++    use uiautomation::variants::{Value, Variant};
++    use windows::Win32::UI::Accessibility::{IUIAutomationElement, UIA_IsPasswordPropertyId};
++    let element: &IUIAutomationElement = node.0.as_ref();
++    let value = unsafe {
++        if cached {
++            element.GetCachedPropertyValueEx(UIA_IsPasswordPropertyId, true)
++        } else {
++            element.GetCurrentPropertyValueEx(UIA_IsPasswordPropertyId, true)
++        }
++    }
++    .ok()?;
++    match Variant::from(value).get_value().ok()? {
++        Value::BOOL(flag) => Some(flag),
++        _ => None,
++    }
++}
++
++struct LiveTree {
++    walker: UITreeWalker,
++    cache: UICacheRequest,
++}
++fn step(
++    result: Result<uiautomation::UIElement, uiautomation::Error>,
++) -> Result<Option<UIAElement>, ()> {
++    match result {
++        Ok(element) => Ok(Some(element.into())),
++        Err(e) if failure_of(&e).is_exhaustion() => Ok(None),
++        Err(_) => Err(()),
++    }
++}
++impl ProtectionTree for LiveTree {
++    type Node = UIAElement;
++    fn protected(&self, node: &UIAElement) -> Option<bool> {
++        node.0.get_cached_control_type().ok()?;
++        password_flag(node, true)
++    }
++    fn first_child(&self, node: &UIAElement) -> Result<Option<UIAElement>, ()> {
++        step(
++            self.walker
++                .get_first_child_build_cache(&node.0, &self.cache),
++        )
++    }
++    fn next_sibling(&self, node: &UIAElement) -> Result<Option<UIAElement>, ()> {
++        step(
++            self.walker
++                .get_next_sibling_build_cache(&node.0, &self.cache),
++        )
++    }
++}
++
++fn open_tree(hwnd: HWND) -> Option<(LiveTree, UIAElement)> {
++    let client = automation_client().ok()?;
++    // Cache one element per step: an unbounded sibling list must never be materialized.
++    let cache = build_walk_cache_request(&client, PROPERTIES).ok()?;
++    cache
++        .set_tree_filter(client.create_true_condition().ok()?)
++        .ok()?;
++    let walker = client.get_raw_view_walker().ok()?;
++    let root = client
++        .element_from_handle_build_cache(Handle::from(hwnd as isize), &cache)
++        .ok()?;
++    Some((LiveTree { walker, cache }, root.into()))
++}
++
++pub(crate) fn scan_window(pid: ProcessId, hwnd: HWND, deadline: Deadline) -> Protection {
++    let deadline = deadline.capped(SCAN_BUDGET);
++    if deadline.is_expired() || application_pid(hwnd) != Some(pid) {
++        return Protection::Unproven;
++    }
++    let Some((tree, root)) = open_tree(hwnd) else {
++        return Protection::Unproven;
++    };
++    scan(&tree, root, deadline)
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    struct Fixture {
++        width: usize,
++        depth: usize,
++        password: Option<bool>,
++    }
++    impl ProtectionTree for Fixture {
++        type Node = (usize, usize);
++        fn protected(&self, &(x, y): &Self::Node) -> Option<bool> {
++            if x == self.width && y == self.depth {
++                self.password
++            } else {
++                Some(false)
++            }
++        }
++        fn first_child(&self, &(_, y): &Self::Node) -> Result<Option<Self::Node>, ()> {
++            Ok((y < self.depth).then_some((1, y + 1)))
++        }
++        fn next_sibling(&self, &(x, y): &Self::Node) -> Result<Option<Self::Node>, ()> {
++            Ok((x < self.width).then_some((x + 1, y)))
++        }
++    }
++    #[test]
++    fn only_a_complete_clear_tree_is_safe() {
++        let run = |width, depth, password| {
++            scan(
++                &Fixture {
++                    width,
++                    depth,
++                    password,
++                },
++                (0, 0),
++                Deadline::standard().unwrap(),
++            )
++        };
++        assert_eq!(run(3, 2, Some(false)), Protection::Clear);
++        assert_eq!(run(3, 2, Some(true)), Protection::Protected);
++        assert_eq!(run(3, 2, None), Protection::Unproven);
++        assert_eq!(run(MAX_SCAN_NODES - 1, 1, Some(false)), Protection::Clear);
++        assert_eq!(run(MAX_SCAN_NODES, 1, Some(false)), Protection::Unproven);
++        assert_eq!(
++            run(1, MAX_SCAN_DEPTH + 1, Some(false)),
++            Protection::Unproven
++        );
++        let expired = Deadline::standard()
++            .unwrap()
++            .capped(std::time::Duration::ZERO);
++        assert_eq!(
++            scan(
++                &Fixture {
++                    width: 1,
++                    depth: 1,
++                    password: Some(false)
++                },
++                (0, 0),
++                expired
++            ),
++            Protection::Unproven
++        );
++    }
++}
+diff --git a/crates/windows/src/system/key_dispatch.rs b/crates/windows/src/system/key_dispatch.rs
+index abeab33..f3b2286 100644
+--- a/crates/windows/src/system/key_dispatch.rs
++++ b/crates/windows/src/system/key_dispatch.rs
+@@ -1,3 +1,6 @@
++// MODIFIED BY ConsensFlow 4 (Apache-2.0 Section 4(b) notice, 2026-12-21):
++// Verify the guarded target process before key delivery.
++
+ use std::time::{Duration, Instant};
+
+ use agent_desktop_core::{
+@@ -37,6 +40,13 @@ pub(crate) fn press_for_app_impl(
+         return Err(focus_lost_before_delivery(process.pid));
+     }
+     require_process(&process)?;
++    #[cfg(target_os = "windows")]
++    if super::release_guard::restricted() {
++        let target = super::target_verify::Target::from_env()?;
++        if !super::release_guard::is_configured() || target.pid != process.pid {
++            return Err(super::target_verify::stale("keyboard_target"));
++        }
++    }
+     synthesize_key(combo, deadline)?;
+     post_delivery_process_result(&process)
+ }
+diff --git a/crates/windows/src/system/mod.rs b/crates/windows/src/system/mod.rs
+index 665d23c..5be552c 100644
+--- a/crates/windows/src/system/mod.rs
++++ b/crates/windows/src/system/mod.rs
+@@ -1,6 +1,11 @@
++// MODIFIED BY ConsensFlow 4 (Apache-2.0 Section 4(b) notice, 2026-12-21):
++// Register CF4 target verification and capture protection.
++
+ mod adapter;
+ pub(crate) mod app_ops;
+ pub(crate) mod capture;
++#[cfg(target_os = "windows")]
++pub(crate) mod capture_scan;
+ pub(crate) mod close;
+ #[cfg(target_os = "windows")]
+ pub(crate) mod close_dispatch;
+@@ -26,9 +31,13 @@ pub(crate) mod process_identity;
+ pub(crate) mod process_state;
+ pub(crate) mod process_table;
+ pub(crate) mod process_table_scope;
++#[cfg(target_os = "windows")]
++pub(crate) mod release_guard;
+ pub(crate) mod runtime;
+ pub(crate) mod shell;
+ pub(crate) mod signal;
++#[cfg(target_os = "windows")]
++pub(crate) mod target_verify;
+ pub(crate) mod test_support;
+ pub(crate) mod wait;
+ pub(crate) mod window;
+diff --git a/crates/windows/src/system/release_guard.rs b/crates/windows/src/system/release_guard.rs
+new file mode 100644
+index 0000000..fd0f7e3
+--- /dev/null
++++ b/crates/windows/src/system/release_guard.rs
+@@ -0,0 +1,852 @@
++// ADDED BY ConsensFlow 4 (Apache-2.0 Section 4(b) notice, 2026-12-21):
++// Independent release-only guard. Only the worker can arm a key. The guard
++// never posts a down event, activates a window or receives text.
++use super::{
++    process_identity,
++    target_verify::{self, Target, stale},
++};
++use crate::input::keyboard::keyboard_send::{
++    KeyboardInputEvent, key_is_down, post_keyboard_inputs,
++};
++use agent_desktop_core::{AdapterError, ProcessId};
++use serde_json::{Value, json};
++use std::{
++    fs::File,
++    io::{Read, Write},
++    os::windows::io::{AsRawHandle, FromRawHandle},
++    sync::{Mutex, OnceLock},
++    time::{Duration, Instant},
++};
++use windows_sys::Win32::{
++    Foundation::{ERROR_BROKEN_PIPE, GetLastError, HANDLE_FLAG_INHERIT, SetHandleInformation},
++    Storage::FileSystem::{FILE_TYPE_PIPE, GetFileType},
++    System::Pipes::PeekNamedPipe,
++    UI::Input::KeyboardAndMouse::{
++        KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, VK_CONTROL, VK_LCONTROL, VK_LMENU, VK_LSHIFT,
++        VK_LWIN, VK_MENU, VK_RCONTROL, VK_RMENU, VK_RSHIFT, VK_RWIN, VK_SHIFT,
++    },
++};
++
++const MODE: &str = "CF4_DESKTOP_RELEASE_GUARD";
++const REQ: &str = "CF4_DESKTOP_GUARD_REQ_FD";
++const ACK: &str = "CF4_DESKTOP_GUARD_ACK_FD";
++const HOST: &str = "CF4_DESKTOP_GUARD_HOST_FD";
++const STATUS: &str = "CF4_DESKTOP_GUARD_STATUS_FD";
++const MAX_PENDING: usize = 16;
++const POLL: Duration = Duration::from_millis(5);
++const SETTLE: Duration = Duration::from_millis(10);
++
++pub(crate) fn is_configured() -> bool {
++    std::env::var_os(REQ).is_some() && std::env::var_os(ACK).is_some()
++}
++
++pub(crate) fn restricted() -> bool {
++    target_verify::is_active() || is_configured() || std::env::var_os(MODE).is_some()
++}
++
++fn pipes<const N: usize>(names: [&str; N]) -> Option<[File; N]> {
++    let mut handles = [0usize; N];
++    for (i, key) in names.into_iter().enumerate() {
++        let handle = std::env::var(key).ok()?.parse::<usize>().ok()?;
++        if handle == 0 || handles[..i].contains(&handle) {
++            return None;
++        }
++        // These are the anonymous pipe endpoints inherited at process start.
++        if unsafe {
++            GetFileType(handle as _) != FILE_TYPE_PIPE
++                || SetHandleInformation(handle as _, HANDLE_FLAG_INHERIT, 0) == 0
++        } {
++            return None;
++        }
++        handles[i] = handle;
++    }
++    // Each distinct endpoint is consumed once and closed with its File.
++    Some(handles.map(|raw| unsafe { File::from_raw_handle(raw as _) }))
++}
++
++fn available(pipe: &File) -> std::io::Result<usize> {
++    let mut bytes = 0;
++    if unsafe {
++        PeekNamedPipe(
++            pipe.as_raw_handle(),
++            std::ptr::null_mut(),
++            0,
++            std::ptr::null_mut(),
++            &mut bytes,
++            std::ptr::null_mut(),
++        )
++    } == 0
++    {
++        return Err(std::io::Error::from_raw_os_error(
++            unsafe { GetLastError() } as i32
++        ));
++    }
++    Ok(bytes as usize)
++}
++
++fn send(pipe: &mut File, msg: Value) -> Option<()> {
++    let mut bytes = serde_json::to_vec(&msg).ok()?;
++    bytes.push(b'\n');
++    pipe.write_all(&bytes).ok()
++}
++
++enum Next {
++    Message(Value),
++    Pending,
++    Closed,
++    ProtocolError(&'static str),
++}
++struct Reader {
++    pipe: File,
++    buffer: Vec<u8>,
++}
++impl Reader {
++    fn new(pipe: File) -> Self {
++        Self {
++            pipe,
++            buffer: vec![],
++        }
++    }
++
++    fn next(&mut self) -> Next {
++        // Drain every complete line before peeking again. A writer may have
++        // closed immediately after sending disarm and finish in one batch.
++        loop {
++            if let Some(end) = self.buffer.iter().position(|b| *b == b'\n') {
++                let line: Vec<_> = self.buffer.drain(..=end).collect();
++                return match serde_json::from_slice(&line) {
++                    Ok(msg @ Value::Object(_)) => Next::Message(msg),
++                    Ok(_) => Next::ProtocolError("invalid_request"),
++                    Err(_) => Next::ProtocolError("invalid_json"),
++                };
++            }
++            if self.buffer.len() >= 4096 {
++                return Next::ProtocolError("line_too_long");
++            }
++            let count = match available(&self.pipe) {
++                Ok(0) => return Next::Pending,
++                Ok(n) => n.min(4096 - self.buffer.len()),
++                Err(err) if err.raw_os_error() == Some(ERROR_BROKEN_PIPE as i32) => {
++                    return if self.buffer.is_empty() {
++                        Next::Closed
++                    } else {
++                        Next::ProtocolError("truncated_request")
++                    };
++                }
++                Err(_) => return Next::ProtocolError("read_failed"),
++            };
++            let mut chunk = [0; 4096];
++            if self.pipe.read_exact(&mut chunk[..count]).is_err() {
++                return Next::ProtocolError("read_failed");
++            }
++            self.buffer.extend_from_slice(&chunk[..count]);
++        }
++    }
++}
++
++// A zero from GetAsyncKeyState is ambiguous if access was denied. Require
++// the same accessible foreground on both sides of each individual read.
++fn held_with<T: Eq>(
++    vk: u16,
++    mut foreground: impl FnMut() -> Option<T>,
++) -> Result<bool, &'static str> {
++    let mut read = |key| {
++        let before = foreground().ok_or("foreground_inaccessible")?;
++        let down = key_is_down(key);
++        if foreground() != Some(before) {
++            return Err("foreground_inaccessible");
++        }
++        Ok(down)
++    };
++    Ok(read(vk)?
++        || match vk {
++            VK_CONTROL => read(VK_LCONTROL)? || read(VK_RCONTROL)?,
++            VK_SHIFT => read(VK_LSHIFT)? || read(VK_RSHIFT)?,
++            VK_MENU => read(VK_LMENU)? || read(VK_RMENU)?,
++            _ => false,
++        })
++}
++
++pub(crate) fn held(vk: u16) -> Result<bool, &'static str> {
++    held_with(vk, target_verify::accessible_foreground)
++}
++
++pub(crate) fn check_modifiers(ours: &[u16]) -> Result<(), AdapterError> {
++    for vk in [VK_CONTROL, VK_SHIFT, VK_MENU, VK_LWIN, VK_RWIN] {
++        if held(vk).map_err(stale)? != ours.contains(&vk) {
++            return Err(stale("baseline_held"));
++        }
++    }
++    Ok(())
++}
++
++type Probe = fn(u16) -> Result<bool, &'static str>;
++type Release = Result<usize, (&'static str, usize)>;
++
++struct Ledger {
++    probe: Probe,
++    stack: Vec<(u64, KeyboardInputEvent)>,
++    last: u64,
++}
++impl Ledger {
++    fn new(probe: Probe) -> Self {
++        Self {
++            probe,
++            stack: Vec::new(),
++            last: 0,
++        }
++    }
++
++    fn post_state(&self, vk: u16) -> Result<bool, &'static str> {
++        (self.probe)(vk).map_err(|_| "post_state_unproven")
++    }
++
++    fn arm(&mut self, seq: u64, event: KeyboardInputEvent) -> Result<(), &'static str> {
++        if self.stack.len() >= MAX_PENDING
++            || seq <= self.last
++            || event.scan == 0
++            || event.flags & !KEYEVENTF_EXTENDEDKEY != 0
++            || !matches!(event.vk,
++                0x08 | 0x09 | 0x0d | VK_CONTROL | VK_SHIFT | 0x1b | 0x20..=0x28 |
++                0x2e | 0x31..=0x39 | 0x41 | 0x46 | 0x53 | 0x5a | 0xbc)
++            || self.stack.iter().any(|(_, key)| key.vk == event.vk)
++        {
++            return Err("invalid_arm");
++        }
++        if (self.probe)(event.vk)? {
++            return Err("baseline_held");
++        }
++        self.last = seq;
++        self.stack.push((seq, event));
++        Ok(())
++    }
++
++    fn pop(&mut self, seq: u64, cancel: bool) -> Result<(), &'static str> {
++        let Some(&(top, event)) = self.stack.last() else {
++            return Err("no_arm");
++        };
++        if top != seq {
++            return Err("wrong_arm");
++        }
++        if !cancel && self.post_state(event.vk)? {
++            std::thread::sleep(SETTLE);
++            if self.post_state(event.vk)? {
++                return Err("post_state_held");
++            }
++        }
++        self.stack.pop();
++        Ok(())
++    }
++
++    fn handle(&mut self, msg: &Value, target: &Target) -> Result<(), &'static str> {
++        let seq = msg["seq"].as_u64().ok_or("sequence")?;
++        match msg["cmd"].as_str() {
++            Some("arm")
++                if msg["route"] == "foreground_verified"
++                    && msg["kind"] == "key"
++                    && msg["pid"] == target.pid.get()
++                    && msg["windowId"] == format!("w-{}", target.hwnd as usize) =>
++            {
++                let number = |key: &str| msg[key].as_u64().ok_or("invalid_arm");
++                let event = KeyboardInputEvent {
++                    vk: u16::try_from(number("vk")?).map_err(|_| "vk")?,
++                    scan: u16::try_from(number("scan")?).map_err(|_| "scan")?,
++                    flags: u32::try_from(number("flags")?).map_err(|_| "flags")?,
++                };
++                self.arm(seq, event)
++            }
++            Some("cancel") => self.pop(seq, true),
++            Some("disarm") => self.pop(seq, false),
++            Some("check") if self.stack.is_empty() => Ok(()),
++            _ => Err("request"),
++        }
++    }
++
++    fn release(
++        &self,
++        exited: impl FnOnce() -> bool,
++        desktop: impl Fn() -> bool,
++        mut up: impl FnMut(KeyboardInputEvent) -> bool,
++    ) -> Release {
++        if self.stack.is_empty() {
++            return Ok(0);
++        }
++        if !exited() {
++            return Err(("emitter_alive", 0));
++        }
++        let mut count = 0;
++        if !desktop() {
++            return Err(("input_desktop_unavailable", count));
++        }
++        let mut failed = false;
++        for &(_, key) in self.stack.iter().rev() {
++            if !(self.probe)(key.vk).map_err(|reason| (reason, count))? {
++                continue;
++            }
++            if !desktop() {
++                return Err(("input_desktop_unavailable", count));
++            }
++            if up(KeyboardInputEvent {
++                flags: key.flags | KEYEVENTF_KEYUP,
++                ..key
++            }) {
++                count += 1;
++            } else {
++                failed = true;
++            }
++        }
++        std::thread::sleep(SETTLE);
++        if !desktop() {
++            return Err(("input_desktop_unavailable", count));
++        }
++        if failed {
++            return Err(("release_failed", count));
++        }
++        for (_, key) in &self.stack {
++            if self.post_state(key.vk).map_err(|reason| (reason, count))? {
++                return Err(("post_state_held", count));
++            }
++        }
++        Ok(count)
++    }
++}
++
++pub fn release_guard_from_env() -> Option<u8> {
++    let mode = std::env::var_os(MODE)?;
++    Some(if mode == "1" {
++        run_guard().unwrap_or(1)
++    } else {
++        1
++    })
++}
++
++#[derive(Debug, PartialEq, Eq)]
++enum GuardEnd {
++    CleanFinish,
++    WorkerEofWithoutFinish,
++    HostClosed,
++    DeadlineExpired,
++    ProtocolError(&'static str),
++    Refused(&'static str),
++}
++
++fn read_request(reader: &mut Reader, deadline: Instant) -> Result<Option<Value>, GuardEnd> {
++    if Instant::now() >= deadline {
++        return Err(GuardEnd::DeadlineExpired);
++    }
++    match reader.next() {
++        Next::Pending => Ok(None),
++        Next::Closed => Err(GuardEnd::WorkerEofWithoutFinish),
++        Next::ProtocolError(reason) => Err(GuardEnd::ProtocolError(reason)),
++        Next::Message(msg) if msg["cmd"] == "finish" => {
++            if msg == json!({"cmd":"finish"})
++                && matches!(reader.next(), Next::Pending | Next::Closed)
++                && reader.buffer.is_empty()
++            {
++                Err(GuardEnd::CleanFinish)
++            } else {
++                Err(GuardEnd::ProtocolError("invalid_finish"))
++            }
++        }
++        Next::Message(msg)
++            if matches!(
++                msg["cmd"].as_str(),
++                Some("arm" | "cancel" | "disarm" | "check")
++            ) && msg["seq"].is_u64() =>
++        {
++            Ok(Some(msg))
++        }
++        Next::Message(_) => Err(GuardEnd::ProtocolError("invalid_request")),
++    }
++}
++
++fn receipt(end: GuardEnd, outcome: Release) -> Value {
++    let (released, error) = match outcome {
++        Ok(n) => (n, None),
++        Err((reason, n)) => (n, Some(reason)),
++    };
++    let reason = match end {
++        GuardEnd::DeadlineExpired => Some("deadline_expired"),
++        GuardEnd::ProtocolError(reason) | GuardEnd::Refused(reason) => Some(reason),
++        GuardEnd::CleanFinish | GuardEnd::WorkerEofWithoutFinish | GuardEnd::HostClosed => error,
++    };
++    match reason {
++        Some(reason) => json!({"cleared":false,"released":released,"reason":reason}),
++        None => json!({"cleared":true,"released":released}),
++    }
++}
++
++fn run_loop(
++    mut reader: Reader,
++    mut ack: File,
++    host: File,
++    end: Instant,
++    mut handle: impl FnMut(&Value) -> Result<Value, GuardEnd>,
++) -> GuardEnd {
++    // When either peer closes, keep validating queued frames without dispatching
++    // further requests or waiting for the writer to close its other endpoint.
++    let mut closing = None;
++    loop {
++        let live = matches!(available(&host), Ok(0));
++        let msg = match read_request(&mut reader, end) {
++            Err(reason) => return reason,
++            Ok(None) if closing.is_some() || !live => {
++                return if reader.buffer.is_empty() {
++                    closing.unwrap_or(GuardEnd::HostClosed)
++                } else {
++                    GuardEnd::ProtocolError("truncated_request")
++                };
++            }
++            Ok(None) => {
++                std::thread::sleep(POLL);
++                continue;
++            }
++            Ok(Some(_)) if closing.is_some() => continue,
++            Ok(Some(msg)) => msg,
++        };
++        if !live && msg["cmd"] != "disarm" && msg["cmd"] != "cancel" {
++            closing = Some(GuardEnd::HostClosed);
++            continue;
++        }
++        let reply = match handle(&msg) {
++            Ok(reply) => reply,
++            Err(reason) => return reason,
++        };
++        if send(&mut ack, reply).is_none() {
++            closing = Some(GuardEnd::WorkerEofWithoutFinish);
++        }
++    }
++}
++
++fn run_guard() -> Option<u8> {
++    let end = Instant::now() + Duration::from_secs(15);
++    let [req, ack, mut status, host] = pipes([REQ, ACK, STATUS, HOST])?;
++    let pid = ProcessId::new(
++        std::env::var("CF4_DESKTOP_GUARD_WORKER_PID")
++            .ok()?
++            .parse()
++            .ok()?,
++    );
++    // A worker can exit before the guard is scheduled. Without an arm
++    // acknowledgement it could not have posted a key-down.
++    let worker = process_identity::ProcessIdentity::capture(pid)
++        .ok()
++        .flatten();
++    let target = Target::from_env().ok()?;
++    let reader = Reader::new(req);
++    let mut ledger = Ledger::new(held);
++    let stopped = run_loop(reader, ack, host, end, |msg| {
++        if msg["cmd"] == "arm" && !worker.is_some_and(|id| id.still_matches().unwrap_or(false)) {
++            return Err(GuardEnd::Refused("worker_unavailable"));
++        }
++        if msg["cmd"] != "cancel" && !target_verify::interactive_session() {
++            return Err(GuardEnd::Refused("input_desktop_unavailable"));
++        }
++        match ledger.handle(msg, &target) {
++            Ok(()) => Ok(json!({"ok":true})),
++            Err("baseline_held") => Ok(json!({"ok":false,"reason":"baseline_held"})),
++            Err(reason) => Err(GuardEnd::ProtocolError(reason)),
++        }
++    });
++    let outcome = ledger.release(
++        || process_identity::wait_for_exit(pid, Duration::from_millis(400)),
++        target_verify::interactive_session,
++        |up| post_keyboard_inputs(&[up]).accepted == 1,
++    );
++    let status_msg = receipt(stopped, outcome);
++    let failed = status_msg["cleared"] != true;
++    send(&mut status, status_msg)?;
++    Some(u8::from(failed))
++}
++
++// One worker serves one command. Open the two endpoints once, even when UIA
++// runs on a different thread from the main completion hook.
++struct Client {
++    req: File,
++    ack: Reader,
++    next: u64,
++}
++static CLIENT: OnceLock<Mutex<Option<Client>>> = OnceLock::new();
++fn client() -> std::sync::MutexGuard<'static, Option<Client>> {
++    CLIENT
++        .get_or_init(|| {
++            Mutex::new(pipes([REQ, ACK]).map(|[req, ack]| Client {
++                req,
++                ack: Reader::new(ack),
++                next: 0,
++            }))
++        })
++        .lock()
++        .unwrap_or_else(std::sync::PoisonError::into_inner)
++}
++
++fn request(mut msg: Value) -> Result<u64, AdapterError> {
++    let mut slot = client();
++    let c = slot.as_mut().ok_or_else(|| stale("guard_missing"))?;
++    c.next += 1;
++    let seq = msg["seq"].as_u64().unwrap_or(c.next);
++    msg["seq"] = seq.into();
++    send(&mut c.req, msg).ok_or_else(|| stale("guard_closed"))?;
++    let end = Instant::now() + Duration::from_millis(500);
++    loop {
++        match c.ack.next() {
++            Next::Message(reply) if reply["ok"] == true => return Ok(seq),
++            Next::Message(reply) if reply["reason"] == "baseline_held" => {
++                return Err(stale("baseline_held"));
++            }
++            Next::Pending if Instant::now() < end => std::thread::sleep(POLL),
++            _ => return Err(stale("guard_unconfirmed")),
++        }
++    }
++}
++
++pub(crate) fn arm(key: KeyboardInputEvent) -> Result<u64, AdapterError> {
++    let t = Target::from_env()?;
++    request(
++        json!({"cmd":"arm","route":"foreground_verified","kind":"key","pid":t.pid.get(),
++        "windowId":format!("w-{}",t.hwnd as usize),"vk":key.vk,"scan":key.scan,"flags":key.flags}),
++    )
++}
++
++pub(crate) fn cancel(seq: u64) -> Result<(), AdapterError> {
++    request(json!({"cmd":"cancel","seq":seq})).map(drop)
++}
++
++pub(crate) fn disarm(seq: u64) -> Result<(), AdapterError> {
++    request(json!({"cmd":"disarm","seq":seq})).map(drop)
++}
++
++pub(crate) fn check() -> Result<(), AdapterError> {
++    request(json!({"cmd":"check"})).map(drop)
++}
++
++pub(crate) fn live() -> Result<(), AdapterError> {
++    if client()
++        .as_ref()
++        .is_some_and(|c| matches!(available(&c.ack.pipe), Ok(0)))
++    {
++        Ok(())
++    } else {
++        Err(stale("guard_closed"))
++    }
++}
++
++pub fn finish_release_guard() {
++    if is_configured()
++        && let Some(mut c) = client().take()
++    {
++        let _ = send(&mut c.req, json!({"cmd":"finish"}));
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use crate::input::keyboard::keyboard_send::key_state_fake_sink as keys;
++    fn test_held(vk: u16) -> Result<bool, &'static str> {
++        held_with(vk, || Some(42))
++    }
++    const CTRL: KeyboardInputEvent = KeyboardInputEvent {
++        vk: VK_CONTROL,
++        scan: 29,
++        flags: 0,
++    };
++    const RIGHT: KeyboardInputEvent = KeyboardInputEvent {
++        vk: 0x27,
++        scan: 77,
++        flags: KEYEVENTF_EXTENDEDKEY,
++    };
++
++    #[test]
++    fn baseline_and_lifo_disarm_leave_only_outstanding_keys() {
++        keys::reset();
++        let mut ledger = Ledger::new(test_held);
++        for side in [VK_CONTROL, VK_LCONTROL, VK_RCONTROL] {
++            keys::set_down(side);
++            assert_eq!(ledger.arm(1, CTRL), Err("baseline_held"));
++            keys::reset();
++        }
++        ledger.arm(1, CTRL).unwrap();
++        ledger.arm(2, RIGHT).unwrap();
++        assert_eq!(ledger.pop(1, false), Err("wrong_arm"));
++        ledger.pop(2, true).unwrap();
++        assert_eq!(ledger.stack, vec![(1, CTRL)]);
++        keys::set_down(VK_LCONTROL);
++        assert_eq!(ledger.pop(1, false), Err("post_state_held"));
++        keys::reset();
++        ledger.pop(1, false).unwrap();
++        assert_eq!(ledger.release(|| false, || false, |_| panic!()), Ok(0));
++        assert!(ledger.arm(2, RIGHT).is_err());
++        assert!(
++            ledger
++                .arm(
++                    3,
++                    KeyboardInputEvent {
++                        vk: VK_MENU,
++                        ..CTRL
++                    }
++                )
++                .is_err()
++        );
++        assert!(
++            ledger
++                .arm(
++                    3,
++                    KeyboardInputEvent {
++                        flags: KEYEVENTF_KEYUP,
++                        ..CTRL
++                    }
++                )
++                .is_err()
++        );
++    }
++    #[test]
++    fn release_requires_emitter_exit_and_desktop_and_proves_key_up() {
++        keys::reset();
++        let mut ledger = Ledger::new(test_held);
++        ledger.arm(1, CTRL).unwrap();
++        ledger.arm(2, RIGHT).unwrap();
++        keys::set_down(VK_LCONTROL);
++        keys::set_down(RIGHT.vk);
++        assert_eq!(
++            ledger.release(|| false, || true, |_| panic!()),
++            Err(("emitter_alive", 0))
++        );
++        assert_eq!(
++            ledger.release(|| true, || false, |_| panic!()),
++            Err(("input_desktop_unavailable", 0))
++        );
++        let mut sent = vec![];
++        assert_eq!(
++            ledger.release(
++                || true,
++                || true,
++                |key| {
++                    sent.push(key);
++                    true
++                }
++            ),
++            Err(("post_state_held", 2))
++        );
++        assert_eq!(
++            sent,
++            [
++                KeyboardInputEvent {
++                    flags: KEYEVENTF_KEYUP | KEYEVENTF_EXTENDEDKEY,
++                    ..RIGHT
++                },
++                KeyboardInputEvent {
++                    flags: KEYEVENTF_KEYUP,
++                    ..CTRL
++                }
++            ]
++        );
++        keys::reset();
++        keys::set_down(VK_CONTROL);
++        assert_eq!(
++            ledger.release(
++                || true,
++                || true,
++                |up| {
++                    assert_eq!(up.vk, VK_CONTROL);
++                    keys::reset();
++                    true
++                }
++            ),
++            Ok(1)
++        );
++    }
++    #[test]
++    fn inaccessible_foreground_never_certifies_an_armed_key() {
++        keys::reset();
++        for after in [None, Some(99)] {
++            let mut snapshots = [Some(42), after].into_iter();
++            assert_eq!(
++                held_with(RIGHT.vk, || snapshots.next().unwrap()),
++                Err("foreground_inaccessible")
++            );
++        }
++        let mut ledger = Ledger::new(test_held);
++        ledger.arm(1, RIGHT).unwrap();
++        keys::set_down(RIGHT.vk);
++        ledger.probe = |vk| held_with(vk, || None::<u32>);
++        assert_eq!(ledger.pop(1, false), Err("post_state_unproven"));
++        let cleanup = ledger.release(|| true, || true, |_| panic!("unproven key state"));
++        assert_eq!(
++            receipt(GuardEnd::WorkerEofWithoutFinish, cleanup),
++            json!({"cleared":false,"released":0,"reason":"foreground_inaccessible"})
++        );
++
++        // A successful post also needs an independently proven state after settle.
++        ledger.probe = |vk| {
++            if test_held(vk)? {
++                Ok(true)
++            } else {
++                Err("foreground_inaccessible")
++            }
++        };
++        let cleanup = ledger.release(
++            || true,
++            || true,
++            |_| {
++                keys::reset();
++                true
++            },
++        );
++        assert_eq!(
++            receipt(GuardEnd::CleanFinish, cleanup),
++            json!({"cleared":false,"released":1,"reason":"post_state_unproven"})
++        );
++    }
++
++    #[test]
++    fn deadline_and_bad_frames_fail_even_with_an_empty_ledger() {
++        use std::os::windows::io::OwnedHandle;
++        for (frame, reason) in [
++            ("", "deadline_expired"),
++            ("bad\n", "invalid_json"),
++            ("[]\n", "invalid_request"),
++            ("{\"cmd\":\"finish\"}", "truncated_request"),
++            ("{\"cmd\":\"finish\",\"extra\":1}\n", "invalid_finish"),
++            ("", "line_too_long"),
++        ] {
++            let (r, mut w) = std::io::pipe().unwrap();
++            let mut reader = Reader::new(File::from(OwnedHandle::from(r)));
++            if reason == "line_too_long" {
++                reader.buffer = vec![b'x'; 4096];
++            }
++            w.write_all(frame.as_bytes()).unwrap();
++            drop(w);
++            let deadline = if reason == "deadline_expired" {
++                Instant::now()
++            } else {
++                Instant::now() + Duration::from_secs(5)
++            };
++            let stopped = read_request(&mut reader, deadline).unwrap_err();
++            let cleanup = Ledger::new(test_held).release(|| panic!(), || panic!(), |_| panic!());
++            assert_eq!(
++                receipt(stopped, cleanup),
++                json!({"cleared":false,"released":0,"reason":reason})
++            );
++        }
++        assert_eq!(
++            receipt(GuardEnd::DeadlineExpired, Ok(1)),
++            json!({"cleared":false,"released":1,"reason":"deadline_expired"})
++        );
++        assert_eq!(
++            receipt(GuardEnd::WorkerEofWithoutFinish, Ok(1)),
++            json!({"cleared":true,"released":1})
++        );
++    }
++
++    fn closed_batch(
++        batch: &str,
++        host_closed: bool,
++        close_writer: bool,
++        handle: impl FnMut(&Value) -> Result<Value, GuardEnd>,
++    ) -> GuardEnd {
++        use std::os::windows::io::OwnedHandle;
++        let (req, mut writer) = std::io::pipe().unwrap();
++        let (ack_reader, ack) = std::io::pipe().unwrap();
++        let (host, host_writer) = std::io::pipe().unwrap();
++        writer.write_all(batch.as_bytes()).unwrap();
++        if close_writer {
++            drop(writer);
++        }
++        if host_closed {
++            drop(host_writer);
++        } else {
++            drop(ack_reader);
++        }
++        run_loop(
++            Reader::new(File::from(OwnedHandle::from(req))),
++            File::from(OwnedHandle::from(ack)),
++            File::from(OwnedHandle::from(host)),
++            Instant::now() + Duration::from_secs(5),
++            handle,
++        )
++    }
++
++    #[test]
++    fn ack_close_after_disarm_requires_a_complete_finish_frame_if_present() {
++        let batch = "{\"cmd\":\"disarm\",\"seq\":1}\n{\"cmd\":\"finish\"}";
++        for newline in ["\n", ""] {
++            keys::reset();
++            let mut ledger = Ledger::new(test_held);
++            ledger.arm(1, CTRL).unwrap();
++            let end = closed_batch(&format!("{batch}{newline}"), false, true, |msg| {
++                assert_eq!(msg["cmd"], "disarm");
++                ledger.pop(1, false).unwrap();
++                Ok(json!({"ok":true}))
++            });
++            let cleanup = ledger.release(|| panic!(), || panic!(), |_| panic!());
++            let expected = if newline.is_empty() {
++                json!({"cleared":false,"released":0,"reason":"truncated_request"})
++            } else {
++                json!({"cleared":true,"released":0})
++            };
++            assert_eq!(receipt(end, cleanup), expected);
++        }
++    }
++
++    #[test]
++    fn ack_close_with_a_partial_tail_still_releases_an_outstanding_key() {
++        keys::reset();
++        let mut ledger = Ledger::new(test_held);
++        ledger.arm(1, CTRL).unwrap();
++        keys::set_down(VK_CONTROL);
++        ledger.arm(2, RIGHT).unwrap();
++        let end = closed_batch("{\"cmd\":\"disarm\",\"seq\":2}\n ", false, false, |_| {
++            ledger.pop(2, false).unwrap();
++            Ok(json!({"ok":true}))
++        });
++        let cleanup = ledger.release(
++            || true,
++            || true,
++            |key| {
++                assert_eq!(key.vk, VK_CONTROL);
++                assert_eq!(key.flags, KEYEVENTF_KEYUP);
++                keys::reset();
++                true
++            },
++        );
++        assert_eq!(
++            receipt(end, cleanup),
++            json!({"cleared":false,"released":1,"reason":"truncated_request"})
++        );
++    }
++
++    #[test]
++    fn host_close_validates_all_queued_frames_without_dispatch() {
++        let checks = "{\"cmd\":\"check\",\"seq\":1}\n{\"cmd\":\"check\",\"seq\":2}\n";
++        for (tail, reason) in [
++            ("", None),
++            ("bad\n", Some("invalid_json")),
++            ("{}\n", Some("invalid_request")),
++            ("{\"cmd\":", Some("truncated_request")),
++        ] {
++            let end = closed_batch(&format!("{checks}{tail}"), true, false, |_| {
++                panic!("host closed")
++            });
++            let expected = match reason {
++                Some(reason) => json!({"cleared":false,"released":0,"reason":reason}),
++                None => json!({"cleared":true,"released":0}),
++            };
++            assert_eq!(receipt(end, Ok(0)), expected);
++        }
++    }
++
++    #[test]
++    fn drain_buffered_finish_even_after_writer_drops() {
++        use std::os::windows::io::OwnedHandle;
++        let (r, mut w) = std::io::pipe().unwrap();
++        let mut reader = Reader::new(File::from(OwnedHandle::from(r)));
++        assert!(matches!(reader.next(), Next::Pending));
++        w.write_all(b"{\"cmd\":\"disarm\",\"seq\":1}\n{\"cmd\":\"finish\"}\n")
++            .unwrap();
++        drop(w);
++        assert!(matches!(reader.next(),Next::Message(v) if v["cmd"]=="disarm"));
++        assert!(matches!(reader.next(),Next::Message(v) if v["cmd"]=="finish"));
++        assert!(matches!(reader.next(), Next::Closed));
++    }
++}
+diff --git a/crates/windows/src/system/shell/shell_surface_raise.rs b/crates/windows/src/system/shell/shell_surface_raise.rs
+index 6e4a814..399579b 100644
+--- a/crates/windows/src/system/shell/shell_surface_raise.rs
++++ b/crates/windows/src/system/shell/shell_surface_raise.rs
+@@ -1,3 +1,6 @@
++// MODIFIED BY ConsensFlow 4 (Apache-2.0 Section 4(b) notice, 2026-12-21):
++// Block shell shortcut injection during targeted actions.
++
+ use agent_desktop_core::{AdapterError, Deadline, DeliverySemantics, ErrorCode};
+
+ use super::shell_surface::{SurfaceKindRow, SurfaceRaise, shell_tray_handle};
+@@ -42,6 +45,10 @@ pub(in crate::system) fn send_chord(
+ ) -> Result<(), AdapterError> {
+     const SETTLE: std::time::Duration = std::time::Duration::from_millis(10);
+
++    #[cfg(target_os = "windows")]
++    if crate::system::release_guard::restricted() {
++        return Err(crate::system::target_verify::stale("shell_input"));
++    }
+     let mut guard = ShellKeyGuard::default();
+     for &vk in modifiers {
+         deadline.ensure_remaining()?;
+diff --git a/crates/windows/src/system/target_verify.rs b/crates/windows/src/system/target_verify.rs
+new file mode 100644
+index 0000000..22f0a7f
+--- /dev/null
++++ b/crates/windows/src/system/target_verify.rs
+@@ -0,0 +1,575 @@
++// ADDED BY ConsensFlow 4 (Apache-2.0 Section 4(b) notice, 2026-12-21):
++// Recheck a host-bound process, window and (for semantic actions) UIA element.
++use super::{
++    capture_scan::{self, Protection},
++    display::list_displays_live,
++    process_identity,
++    window::{
++        desktop_attach, frame_identity::application_pid, window_enum::*,
++        window_ops::parse_window_id,
++    },
++};
++use crate::tree::{
++    automation::automation_client,
++    element::UIAElement,
++    hit_test::corroborate::element_root_hwnd,
++    properties::{property_ids::TreeProperty, read_one},
++};
++use agent_desktop_core::{AdapterError, Deadline, DisplayInfo, ProcessId, Rect};
++use windows_sys::Win32::{
++    Foundation::HWND,
++    System::{RemoteDesktop::*, StationsAndDesktops::*},
++    UI::WindowsAndMessaging::*,
++};
++
++const EXPECTED: &str = "CF4_DESKTOP_EXPECTED_TARGET";
++
++pub(crate) fn stale(reason: &'static str) -> AdapterError {
++    AdapterError::stale_target("The requested Windows desktop target could not be verified")
++        .with_details(serde_json::json!({"kind":"cf4_target","reason":reason}))
++}
++
++pub(crate) fn is_active() -> bool {
++    std::env::var_os(EXPECTED).is_some()
++}
++
++pub(crate) struct Target {
++    pub(crate) pid: ProcessId,
++    instance: String,
++    pub(crate) hwnd: HWND,
++    bounds: Rect,
++    scale: f64,
++    frontmost: bool,
++}
++
++impl Target {
++    fn parse(raw: &str) -> Option<Self> {
++        if raw.is_empty() || raw.len() > 4096 {
++            return None;
++        }
++        let v: serde_json::Value = serde_json::from_str(raw).ok()?;
++        let pid = u32::try_from(v["pid"].as_u64()?).ok()?;
++        let instance = v["processInstance"].as_str()?;
++        let hwnd = parse_window_id(v["windowId"].as_str()?).ok()? as HWND;
++        let scale = v["scaleFactor"].as_f64()?;
++        let b = &v["bounds"];
++        let bounds = Rect {
++            x: b["x"].as_f64()?,
++            y: b["y"].as_f64()?,
++            width: b["width"].as_f64()?,
++            height: b["height"].as_f64()?,
++        }
++        .validate()
++        .ok()?;
++        if pid == 0
++            || !instance.starts_with("windows-proc-v1:")
++            || !(1.0..=8.0).contains(&scale)
++            || bounds.width <= 0.0
++            || bounds.height <= 0.0
++        {
++            return None;
++        }
++        Some(Self {
++            pid: pid.into(),
++            instance: instance.into(),
++            hwnd,
++            bounds,
++            scale,
++            frontmost: v["requireFrontmost"].as_bool()?,
++        })
++    }
++
++    pub(crate) fn from_env() -> Result<Self, AdapterError> {
++        std::env::var(EXPECTED)
++            .ok()
++            .and_then(|s| Self::parse(&s))
++            .ok_or_else(|| stale("expectation"))
++    }
++}
++
++pub fn verify_selected_window(id: Option<&str>) -> Result<(), AdapterError> {
++    if is_active()
++        && id.and_then(|id| parse_window_id(id).ok()) != Some(Target::from_env()?.hwnd as isize)
++    {
++        return Err(stale("window_selected"));
++    }
++    Ok(())
++}
++
++pub fn verify_expected_target_from_env() -> Result<(), AdapterError> {
++    verify(Effect::Window, Deadline::standard()?)
++}
++
++pub(crate) enum Effect<'a> {
++    Window,
++    Foreground,
++    Keyboard(&'a UIAElement),
++    Element(&'a UIAElement, bool),
++    Capture,
++}
++
++impl<'a> Effect<'a> {
++    pub(crate) fn element(element: &'a UIAElement, text: bool) -> Self {
++        Self::Element(element, text)
++    }
++}
++
++struct InputDesktop(HDESK);
++impl Drop for InputDesktop {
++    fn drop(&mut self) {
++        unsafe {
++            CloseDesktop(self.0);
++        }
++    }
++}
++
++pub(super) fn interactive_session() -> bool {
++    let context = desktop_attach::current_context();
++    if !context.is_interactive() {
++        return false;
++    }
++    let Some(sid) = context.session.filter(|s| *s != 0) else {
++        return false;
++    };
++    let mut buffer = std::ptr::null_mut();
++    let mut bytes = 0;
++    // The WTS buffer belongs to this query. Read the connection state before releasing it.
++    unsafe {
++        if WTSQuerySessionInformationW(
++            WTS_CURRENT_SERVER_HANDLE,
++            sid,
++            WTSConnectState,
++            &mut buffer,
++            &mut bytes,
++        ) == 0
++            || buffer.is_null()
++        {
++            return false;
++        }
++        let active = bytes as usize >= size_of::<WTS_CONNECTSTATE_CLASS>()
++            && buffer.cast::<WTS_CONNECTSTATE_CLASS>().read_unaligned() == WTSActive;
++        WTSFreeMemory(buffer.cast());
++        if !active {
++            return false;
++        }
++        let desk = OpenInputDesktop(0, 0, DESKTOP_READOBJECTS);
++        if desk.is_null() {
++            return false;
++        }
++        let desk = InputDesktop(desk);
++        desktop_attach::user_object_name(desk.0)
++            .is_some_and(|name| name.eq_ignore_ascii_case("Default"))
++    }
++}
++
++fn transparent(hwnd: HWND) -> bool {
++    let mut alpha = 0;
++    let mut flags = 0;
++    unsafe {
++        GetWindowLongW(hwnd, GWL_EXSTYLE) as u32 & WS_EX_LAYERED != 0
++            && GetLayeredWindowAttributes(hwnd, std::ptr::null_mut(), &mut alpha, &mut flags) != 0
++            && flags & LWA_ALPHA != 0
++            && alpha == 0
++    }
++}
++
++fn overlaps(a: Rect, b: Rect) -> bool {
++    a.x < b.x + b.width && b.x < a.x + a.width && a.y < b.y + b.height && b.y < a.y + a.height
++}
++
++fn visible(win: EnumeratedWindow) -> bool {
++    win.visible && !win.iconic && !win.cloaked && !win.is_zero_sized() && !transparent(win.handle)
++}
++
++struct Facts {
++    window: bool,
++    owner: bool,
++    visible: bool,
++    bounds: Rect,
++    scale: Option<f64>,
++    foreground_owner: bool,
++    foreground_root: bool,
++    covered: bool,
++    affinity: Option<u32>,
++}
++
++fn evaluate(t: &Target, f: &Facts, effect: &Effect<'_>) -> Result<(), AdapterError> {
++    let a = t.bounds;
++    let b = f.bounds;
++    let front = t.frontmost || !matches!(effect, Effect::Window);
++    let capture = matches!(effect, Effect::Capture);
++    for (ok, reason) in [
++        (f.window, "window"),
++        (f.owner, "window_owner"),
++        (f.visible, "window_hidden"),
++        (
++            [a.x - b.x, a.y - b.y, a.width - b.width, a.height - b.height]
++                .iter()
++                .all(|v| v.abs() <= 2.0),
++            "bounds",
++        ),
++        (
++            f.scale.is_some_and(|s| (s - t.scale).abs() <= 0.01),
++            "scale",
++        ),
++        (!front || f.foreground_owner, "frontmost"),
++        (!front || f.foreground_root, "key_window"),
++        (!capture || !f.covered, "window_covered"),
++        (!capture || f.affinity.is_some(), "protected_unproven"),
++        (!capture || f.affinity == Some(WDA_NONE), "protected"),
++    ] {
++        if !ok {
++            return Err(stale(reason));
++        }
++    }
++    Ok(())
++}
++
++fn read_facts(t: &Target, capture: bool, deadline: Deadline) -> Result<Facts, AdapterError> {
++    if deadline.is_expired() {
++        return Err(stale("timeout"));
++    }
++    if !interactive_session() {
++        return Err(stale("session"));
++    }
++    if !process_identity::matches_instance(t.pid, &t.instance).unwrap_or(false) {
++        return Err(stale("process"));
++    }
++    if unsafe { IsWindow(t.hwnd) } == 0 {
++        return Err(stale("window"));
++    }
++    let win = describe(t.hwnd);
++    let mut found = false;
++    let mut covered = false;
++    enumerate_handles(|hwnd| {
++        if hwnd == t.hwnd {
++            found = true;
++            return false;
++        }
++        if capture {
++            let other = describe(hwnd);
++            covered |= visible(other) && overlaps(other.rect, win.rect);
++        }
++        !deadline.is_expired()
++    })
++    .map_err(|_| stale("window"))?;
++    let displays = list_displays_live(deadline).map_err(|_| stale("scale"))?;
++    let fg = unsafe { GetForegroundWindow() };
++    let mut affinity = 0;
++    let known = capture && unsafe { GetWindowDisplayAffinity(t.hwnd, &mut affinity) } != 0;
++    Ok(Facts {
++        window: found && unsafe { IsWindow(t.hwnd) } != 0,
++        owner: application_pid(t.hwnd) == Some(t.pid),
++        visible: visible(win),
++        bounds: win.rect,
++        scale: DisplayInfo::proven_scale(&displays, win.rect),
++        foreground_owner: !fg.is_null() && application_pid(fg) == Some(t.pid),
++        foreground_root: fg == t.hwnd
++            || (!fg.is_null() && unsafe { GetAncestor(fg, GA_ROOT) } == t.hwnd),
++        covered,
++        affinity: known.then_some(affinity),
++    })
++}
++
++fn verify_element(
++    t: &Target,
++    element: &UIAElement,
++    text: bool,
++    deadline: Deadline,
++) -> Result<(), AdapterError> {
++    if element.0.get_process_id().ok() != Some(t.pid.get()) {
++        return Err(stale("element_owner"));
++    }
++    let client = automation_client().map_err(|_| stale("element_window"))?;
++    let walker = client
++        .get_raw_view_walker()
++        .map_err(|_| stale("element_window"))?;
++    if element_root_hwnd(element, &walker, deadline).ok().flatten() != Some(t.hwnd as isize) {
++        return Err(stale("element_window"));
++    }
++    if !read_one(element, TreeProperty::ControlType)
++        .number()
++        .is_some_and(|role| role > 0)
++    {
++        return Err(stale("role_unknown"));
++    }
++    if text {
++        match capture_scan::password_flag(element, false) {
++            Some(false) => {}
++            Some(true) => return Err(stale("element_protected")),
++            None => return Err(stale("protected_unproven")),
++        }
++    }
++    Ok(())
++}
++
++pub(crate) fn focused_element() -> Result<UIAElement, AdapterError> {
++    automation_client()?
++        .get_focused_element()
++        .map(UIAElement::from)
++        .map_err(|_| stale("focus_absent"))
++}
++
++fn compatible_integrity(caller: Option<u32>, other: Option<u32>) -> bool {
++    matches!((caller,other), (Some(own),Some(target)) if target <= own)
++}
++
++fn target_integrity_allows_input(pid: ProcessId) -> bool {
++    use crate::input::elevation::{current_process_integrity_rid, process_integrity_rid};
++    compatible_integrity(current_process_integrity_rid(), process_integrity_rid(pid))
++}
++
++// The current foreground can differ from the original target during cleanup.
++// Check the actual owner of the input window, even for a hosted application.
++pub(super) fn accessible_foreground() -> Option<(HWND, u32)> {
++    if !interactive_session() {
++        return None;
++    }
++    let hwnd = unsafe { GetForegroundWindow() };
++    let mut pid = 0;
++    if hwnd.is_null()
++        || unsafe { GetWindowThreadProcessId(hwnd, &mut pid) } == 0
++        || pid == 0
++        || !target_integrity_allows_input(pid.into())
++        || unsafe { GetForegroundWindow() } != hwnd
++    {
++        return None;
++    }
++    Some((hwnd, pid))
++}
++
++pub(crate) fn require_focused_field(matches: bool) -> Result<(), AdapterError> {
++    if matches {
++        Ok(())
++    } else {
++        Err(stale("focus_changed"))
++    }
++}
++
++fn verify_keyboard(t: &Target, field: &UIAElement, deadline: Deadline) -> Result<(), AdapterError> {
++    use crate::tree::walk::walker_source::same_element;
++    if !target_integrity_allows_input(t.pid) {
++        return Err(stale("integrity"));
++    }
++    let client = automation_client().map_err(|_| stale("focus_absent"))?;
++    let focused = focused_element()?;
++    require_focused_field(same_element(&client, field, &focused))?;
++    verify_element(t, &focused, false, deadline)?;
++    match capture_scan::password_flag(&focused, false) {
++        Some(false) => Ok(()),
++        Some(true) => Err(stale("focus_protected")),
++        None => Err(stale("protected_unproven")),
++    }
++}
++
++pub(crate) fn verify(effect: Effect<'_>, deadline: Deadline) -> Result<(), AdapterError> {
++    if !is_active() {
++        return Ok(());
++    }
++    let target = Target::from_env()?;
++    let capture = matches!(effect, Effect::Capture);
++    evaluate(&target, &read_facts(&target, capture, deadline)?, &effect)?;
++    match effect {
++        Effect::Keyboard(field) => verify_keyboard(&target, field, deadline)?,
++        Effect::Element(element, text) => verify_element(&target, element, text, deadline)?,
++        Effect::Capture => match capture_scan::scan_window(target.pid, target.hwnd, deadline) {
++            Protection::Clear => {}
++            Protection::Protected => return Err(stale("protected")),
++            Protection::Unproven => return Err(stale("protected_unproven")),
++        },
++        _ => return Ok(()),
++    }
++    // A provider can block for a significant fraction of the lease. Reconfirm after UIA.
++    if deadline.is_expired() {
++        return Err(stale("timeout"));
++    }
++    evaluate(&target, &read_facts(&target, capture, deadline)?, &effect)?;
++    if let Effect::Keyboard(field) = effect {
++        let client = automation_client().map_err(|_| stale("focus_absent"))?;
++        require_focused_field(crate::tree::walk::walker_source::same_element(
++            &client,
++            field,
++            &focused_element()?,
++        ))?;
++        if accessible_foreground().map(|(hwnd, _)| hwnd) != Some(target.hwnd) {
++            return Err(stale("foreground_inaccessible"));
++        }
++    }
++    deadline.ensure_remaining()
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    const EXPECTATION: &str = r#"{"pid":7,"windowId":"w-12","processInstance":"windows-proc-v1:1:2","requireFrontmost":false,"bounds":{"x":-5,"y":1,"width":200,"height":120},"scaleFactor":1.5}"#;
++    #[test]
++    fn input_requires_known_compatible_integrity() {
++        for (caller, target) in [
++            (None, None),
++            (None, Some(0x2000)),
++            (Some(0x2000), None),
++            (Some(0x2000), Some(0x3000)),
++        ] {
++            assert!(!compatible_integrity(caller, target));
++        }
++        assert!(compatible_integrity(Some(0x2000), Some(0x2000)));
++        assert!(compatible_integrity(Some(0x2000), Some(0x1000)));
++    }
++
++    #[test]
++    fn refuses_invalid_expectations() {
++        for (old, new) in [
++            ("w-12", "w-0"),
++            ("windows-", "macos-"),
++            ("1.5", "0.5"),
++            ("1.5", "9.0"),
++            ("200", "0"),
++            ("false", "null"),
++        ] {
++            assert!(Target::parse(&EXPECTATION.replace(old, new)).is_none());
++        }
++        assert!(Target::parse(&" ".repeat(4097)).is_none());
++    }
++    #[test]
++    fn capture_requires_all_live_evidence() {
++        let t = Target::parse(EXPECTATION).unwrap();
++        let facts = || Facts {
++            window: true,
++            owner: true,
++            visible: true,
++            bounds: t.bounds,
++            scale: Some(t.scale),
++            foreground_owner: true,
++            foreground_root: true,
++            covered: false,
++            affinity: Some(WDA_NONE),
++        };
++        assert!(evaluate(&t, &facts(), &Effect::Capture).is_ok());
++        for (reason, f) in [
++            (
++                "window",
++                Facts {
++                    window: false,
++                    ..facts()
++                },
++            ),
++            (
++                "window_owner",
++                Facts {
++                    owner: false,
++                    ..facts()
++                },
++            ),
++            (
++                "window_hidden",
++                Facts {
++                    visible: false,
++                    ..facts()
++                },
++            ),
++            (
++                "bounds",
++                Facts {
++                    bounds: Rect { x: 0., ..t.bounds },
++                    ..facts()
++                },
++            ),
++            (
++                "scale",
++                Facts {
++                    scale: None,
++                    ..facts()
++                },
++            ),
++            (
++                "frontmost",
++                Facts {
++                    foreground_owner: false,
++                    ..facts()
++                },
++            ),
++            (
++                "key_window",
++                Facts {
++                    foreground_root: false,
++                    ..facts()
++                },
++            ),
++            (
++                "window_covered",
++                Facts {
++                    covered: true,
++                    ..facts()
++                },
++            ),
++            (
++                "protected",
++                Facts {
++                    affinity: Some(1),
++                    ..facts()
++                },
++            ),
++            (
++                "protected_unproven",
++                Facts {
++                    affinity: None,
++                    ..facts()
++                },
++            ),
++        ] {
++            let err = evaluate(&t, &f, &Effect::Capture).unwrap_err();
++            assert_eq!(err.details.unwrap()["reason"], reason);
++        }
++        let background = Facts {
++            foreground_root: false,
++            ..facts()
++        };
++        assert!(evaluate(&t, &background, &Effect::Window).is_ok());
++        assert!(evaluate(&t, &background, &Effect::Foreground).is_err());
++    }
++    #[test]
++    fn visible_frame_uses_physical_window_coordinates_without_a_desktop_prompt() {
++        crate::system::test_support::apartment::bootstrap();
++        // A hidden borderless window is sufficient to test DWM or the non-composited fallback.
++        let hwnd = unsafe {
++            CreateWindowExW(
++                WS_EX_NOACTIVATE,
++                windows_sys::w!("STATIC"),
++                std::ptr::null(),
++                WS_POPUP,
++                12,
++                24,
++                160,
++                90,
++                std::ptr::null_mut(),
++                std::ptr::null_mut(),
++                std::ptr::null_mut(),
++                std::ptr::null(),
++            )
++        };
++        assert!(!hwnd.is_null());
++        let outer = window_rect(hwnd);
++        let visible = visible_frame_rect(hwnd);
++        unsafe {
++            DestroyWindow(hwnd);
++        }
++        assert_eq!(visible, outer);
++        assert!(visible.width > 0. && visible.height > 0.);
++        assert!(!overlaps(
++            outer,
++            Rect {
++                x: outer.x + outer.width,
++                ..outer
++            }
++        ));
++        assert!(overlaps(outer, visible));
++    }
++
++    #[test]
++    fn process_birth_matches_this_worker_only() {
++        let pid = ProcessId::new(std::process::id());
++        let token = process_identity::token_for_pid(pid).unwrap().unwrap();
++        assert!(process_identity::matches_instance(pid, &token).unwrap());
++        assert!(!process_identity::matches_instance(pid, "windows-proc-v1:0:1").unwrap());
++    }
++}
+diff --git a/crates/windows/src/system/window/desktop_attach.rs b/crates/windows/src/system/window/desktop_attach.rs
+index fe4fe40..4e0ef5f 100644
+--- a/crates/windows/src/system/window/desktop_attach.rs
++++ b/crates/windows/src/system/window/desktop_attach.rs
+@@ -1,3 +1,6 @@
++// MODIFIED BY ConsensFlow 4 (Apache-2.0 Section 4(b) notice, 2026-12-21):
++// Share input desktop checks with CF4 target verification.
++
+ //! Window enumeration from a thread that does not start on the interactive
+ //! desktop, and the diagnosis when it still sees nothing it can enumerate.
+
+@@ -90,7 +93,7 @@ pub(crate) struct DesktopContext {
+ }
+
+ impl DesktopContext {
+-    fn is_interactive(&self) -> bool {
++    pub(crate) fn is_interactive(&self) -> bool {
+         let named = |value: &Option<String>, expected: &str| {
+             value
+                 .as_deref()
+@@ -204,7 +207,9 @@ fn current_session() -> Option<u32> {
+ }
+
+ #[cfg(target_os = "windows")]
+-unsafe fn user_object_name(handle: windows_sys::Win32::Foundation::HANDLE) -> Option<String> {
++pub(crate) unsafe fn user_object_name(
++    handle: windows_sys::Win32::Foundation::HANDLE,
++) -> Option<String> {
+     use windows_sys::Win32::System::StationsAndDesktops::{GetUserObjectInformationW, UOI_NAME};
+
+     if handle.is_null() {
+diff --git a/crates/windows/src/system/window/window_enum.rs b/crates/windows/src/system/window/window_enum.rs
+index 03d872e..7ddc584 100644
+--- a/crates/windows/src/system/window/window_enum.rs
++++ b/crates/windows/src/system/window/window_enum.rs
+@@ -1,3 +1,6 @@
++// MODIFIED BY ConsensFlow 4 (Apache-2.0 Section 4(b) notice, 2026-12-21):
++// Use DWM frame bounds for targeted windows.
++
+ use agent_desktop_core::{AdapterError, Rect};
+
+ /// A top-level window handle, typed for the compiling platform.
+@@ -94,7 +97,34 @@ pub(crate) fn describe(window: HWND) -> EnumeratedWindow {
+         iconic: unsafe { IsIconic(window) != 0 },
+         cloaked: is_cloaked(window),
+         tool: is_tool_window(window),
+-        rect: window_rect(window),
++        rect: if std::env::var("CF4_DESKTOP_WINDOW_GEOMETRY").as_deref() == Ok("1")
++            || crate::system::target_verify::is_active()
++        {
++            visible_frame_rect(window)
++        } else {
++            window_rect(window)
++        },
++    }
++}
++
++/// DWM excludes the invisible resize margins which are absent from WGC frames.
++#[cfg(target_os = "windows")]
++pub(crate) fn visible_frame_rect(window: HWND) -> Rect {
++    use windows_sys::Win32::Foundation::RECT;
++    use windows_sys::Win32::Graphics::Dwm::{DWMWA_EXTENDED_FRAME_BOUNDS, DwmGetWindowAttribute};
++    let mut rect = RECT::default();
++    let result = unsafe {
++        DwmGetWindowAttribute(
++            window,
++            DWMWA_EXTENDED_FRAME_BOUNDS as u32,
++            (&mut rect as *mut RECT).cast(),
++            size_of::<RECT>() as u32,
++        )
++    };
++    if result == 0 && rect.right > rect.left && rect.bottom > rect.top {
++        crate::system::runtime::win_rect::rect_of(&rect)
++    } else {
++        window_rect(window)
+     }
+ }
+
+diff --git a/crates/windows/src/tree/name_evidence.rs b/crates/windows/src/tree/name_evidence.rs
+index 940c819..57d048b 100644
+--- a/crates/windows/src/tree/name_evidence.rs
++++ b/crates/windows/src/tree/name_evidence.rs
+@@ -1,3 +1,6 @@
++// MODIFIED BY ConsensFlow 4 (Apache-2.0 Section 4(b) notice, 2026-12-21):
++// Ignore external label references when targeted.
++
+ use agent_desktop_core::{
+     LocatorField, NameEvidence, NameSlotStatus, SlotStatus, resolve_description, resolve_name,
+ };
+@@ -236,6 +239,9 @@ mod imp {
+     /// The COM reads happen here; the policy on what they mean lives in
+     /// `label_from_target`, which this function only calls.
+     pub fn read_label(element: &UIAElement, cached: bool) -> LabelOutcome {
++        if crate::system::target_verify::is_active() {
++            return LabelOutcome::Unlabelled;
++        }
+         let property = uia_property(TreeProperty::LabeledBy);
+         let variant = if cached {
+             element.0.get_cached_property_value(property)
 diff --git a/src/cli_args/mod.rs b/src/cli_args/mod.rs
 index a6810f7..75f65d6 100644
 --- a/src/cli_args/mod.rs
@@ -7693,7 +10640,7 @@ index a6810f7..75f65d6 100644
 +
  use clap::{Args, Parser, ValueEnum};
  use serde::Deserialize;
- 
+
 @@ -133,6 +137,13 @@ pub(crate) struct FindFilterArgs {
      pub role: Option<String>,
      #[arg(long, help = "Match by accessible name or label")]
@@ -7720,10 +10667,10 @@ index 6738336..a75641c 100644
  use crate::Commands;
  use agent_desktop_core::AppError;
  use std::io::{IsTerminal, Read};
- 
+
  const MAX_STDIN_BYTES: usize = 128 * 1024;
 +const MAX_FIND_NAME_BYTES: usize = 256;
- 
+
  pub(crate) fn resolve_stdin_text(
      command: &mut Commands,
 @@ -15,6 +20,17 @@ pub(crate) fn resolve_stdin_text(
@@ -7747,7 +10694,7 @@ index 6738336..a75641c 100644
 @@ -81,6 +97,35 @@ pub(crate) fn validate_bytes(bytes: &[u8]) -> Result<(), AppError> {
      Ok(())
  }
- 
+
 +pub(crate) fn read_find_name(reader: impl Read) -> Result<String, AppError> {
 +    let mut bytes = Vec::new();
 +    reader
@@ -7792,7 +10739,7 @@ index 44e7958..fd4fabc 100644
 +
 +use super::{read_find_name, read_text};
  use std::io::Cursor;
- 
+
  #[test]
 @@ -63,3 +67,69 @@ fn stdin_flags_conflict_with_other_input_sources() {
          }
@@ -7865,10 +10812,10 @@ index 44e7958..fd4fabc 100644
 +    assert!(super::input(&mut crate::Commands::Find(args)).is_none());
 +}
 diff --git a/src/dispatch/mod.rs b/src/dispatch/mod.rs
-index fe1ada9..3850535 100644
+index fe1ada9..985ae34 100644
 --- a/src/dispatch/mod.rs
 +++ b/src/dispatch/mod.rs
-@@ -1,3 +1,11 @@
+@@ -1,3 +1,16 @@
 +// MODIFIED BY ConsensFlow 4 (Apache-2.0 Section 4(b) notice, 2026-12-19):
 +// Under CF4 targeting (`CF4_DESKTOP_EXPECTED_TARGET`) only the commands CF4
 +// verifies may mutate, a named window must be the expected one, a screenshot
@@ -7877,19 +10824,24 @@ index fe1ada9..3850535 100644
 +// discarded if the target changed meanwhile); the adapter rechecks at each
 +// effect.
 +
++#[cfg(target_os = "macos")]
++use agent_desktop_macos as cf4_platform;
++#[cfg(target_os = "windows")]
++use agent_desktop_windows as cf4_platform;
++
  mod app_window;
  mod clipboard;
  mod cursor_overlay;
-@@ -69,6 +77,63 @@ fn explain_failure(adapter: &dyn PlatformAdapter, error: AppError) -> AppError {
+@@ -69,6 +82,68 @@ fn explain_failure(adapter: &dyn PlatformAdapter, error: AppError) -> AppError {
      }
  }
  
 +/// The CF4 pre-dispatch gate: a closed set of verified commands, the window
 +/// they name, and the live expected target. True for an observation (snapshot
 +/// or find) whose target is checked again after it ran.
-+#[cfg(target_os = "macos")]
++#[cfg(any(target_os = "macos", target_os = "windows"))]
 +fn verify_cf4_target(cmd: &Commands) -> Result<bool, AppError> {
-+    use agent_desktop_macos::verify_selected_window;
++    use cf4_platform::verify_selected_window;
 +
 +    let mut observation = false;
 +    match cmd {
@@ -7907,6 +10859,7 @@ index fe1ada9..3850535 100644
 +        }
 +        Commands::FocusWindow(args) => verify_selected_window(args.window_id.as_deref())?,
 +        Commands::Press(args) => verify_selected_window(args.window_id.as_deref())?,
++        #[cfg(target_os = "macos")]
 +        Commands::MouseClick(args) => verify_selected_window(args.window_id.as_deref())?,
 +        Commands::Screenshot(args) => {
 +            if std::env::var("CF4_DESKTOP_SCOPED_SCREENSHOT").as_deref() != Ok("1") {
@@ -7918,19 +10871,23 @@ index fe1ada9..3850535 100644
 +        | Commands::Focus(_)
 +        | Commands::Type(_)
 +        | Commands::SetValue(_)
-+        | Commands::Scroll(_)
++        | Commands::Scroll(_) => {}
++        #[cfg(target_os = "macos")]
++        Commands::Hover(_) | Commands::MouseMove(_) | Commands::Drag(_) => {}
++        #[cfg(target_os = "windows")]
++        Commands::MouseClick(_)
 +        | Commands::Hover(_)
 +        | Commands::MouseMove(_)
-+        | Commands::Drag(_) => {}
++        | Commands::Drag(_) => return Err(cf4_refusal()),
 +        Commands::Batch(_) => return Err(cf4_refusal()),
 +        other if other.is_mutating() => return Err(cf4_refusal()),
 +        _ => return Ok(false),
 +    }
-+    agent_desktop_macos::verify_expected_target_from_env()?;
++    cf4_platform::verify_expected_target_from_env()?;
 +    Ok(observation)
 +}
 +
-+#[cfg(target_os = "macos")]
++#[cfg(any(target_os = "macos", target_os = "windows"))]
 +fn cf4_refusal() -> AppError {
 +    AppError::Adapter(
 +        agent_desktop_core::AdapterError::new(
@@ -7944,23 +10901,37 @@ index fe1ada9..3850535 100644
  fn dispatch_command(
      cmd: Commands,
      adapter: &dyn PlatformAdapter,
-@@ -94,6 +159,9 @@ fn dispatch_command(
+@@ -76,6 +151,13 @@ fn dispatch_command(
+     context: &CommandContext,
+ ) -> Result<Value, AppError> {
+     tracing::debug!("dispatch: {}", cmd.name());
++    #[cfg(target_os = "windows")]
++    if std::env::var_os("CF4_DESKTOP_EXPECTED_TARGET").is_some()
++        && context.is_headed()
++        && !matches!(&cmd, Commands::FocusWindow(_))
++    {
++        return Err(cf4_refusal());
++    }
+     let overlay_session =
+         if cmd.is_mutating() && context.is_headed() && context.cursor_overlay().is_enabled() {
+             context.session_id().map(str::to_owned)
+@@ -94,6 +176,9 @@ fn dispatch_command(
      if let Some(session_id) = overlay_session.as_ref() {
          let _ = adapter.update_cursor_overlay(&CursorOverlayControl::hide(session_id.clone()));
      }
-+    #[cfg(target_os = "macos")]
++    #[cfg(any(target_os = "macos", target_os = "windows"))]
 +    let observes_cf4_target =
 +        std::env::var_os("CF4_DESKTOP_EXPECTED_TARGET").is_some() && verify_cf4_target(&cmd)?;
      let result = match cmd {
          Commands::Snapshot(args) => observation::snapshot(args, adapter, context),
          Commands::Find(args) => observation::find(args, adapter, context),
-@@ -168,6 +236,13 @@ fn dispatch_command(
+@@ -168,6 +253,13 @@ fn dispatch_command(
      if let Some(session_id) = overlay_session {
          let _ = adapter.update_cursor_overlay(&CursorOverlayControl::show(session_id));
      }
-+    #[cfg(target_os = "macos")]
++    #[cfg(any(target_os = "macos", target_os = "windows"))]
 +    let result = match result {
-+        Ok(value) if observes_cf4_target => agent_desktop_macos::verify_expected_target_from_env()
++        Ok(value) if observes_cf4_target => cf4_platform::verify_expected_target_from_env()
 +            .map(|()| value)
 +            .map_err(AppError::from),
 +        other => other,
@@ -7969,7 +10940,7 @@ index fe1ada9..3850535 100644
      result
  }
 diff --git a/src/main.rs b/src/main.rs
-index 38dac7b..e07d277 100644
+index 38dac7b..24c4929 100644
 --- a/src/main.rs
 +++ b/src/main.rs
 @@ -1,3 +1,9 @@
@@ -7982,18 +10953,30 @@ index 38dac7b..e07d277 100644
  #![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used))]
  
  mod batch;
-@@ -40,6 +46,10 @@ fn main() -> ExitCode {
+@@ -30,6 +36,11 @@ use diagnostic::report_output_failure;
+ use std::io::{BufWriter, Write};
+ use std::process::ExitCode;
+
++#[cfg(target_os = "macos")]
++use agent_desktop_macos as cf4_platform;
++#[cfg(target_os = "windows")]
++use agent_desktop_windows as cf4_platform;
++
+ const EXIT_INVALID_ARGS: u8 = 2;
+
+ fn main() -> ExitCode {
+@@ -40,6 +51,10 @@ fn main() -> ExitCode {
  }
  
  fn run_command() -> ExitCode {
-+    #[cfg(target_os = "macos")]
-+    if let Some(exit_code) = agent_desktop_macos::release_guard_from_env() {
++    #[cfg(any(target_os = "macos", target_os = "windows"))]
++    if let Some(exit_code) = cf4_platform::release_guard_from_env() {
 +        return ExitCode::from(exit_code);
 +    }
      if let Some(result) = build_adapter().run_cursor_overlay_child() {
          return if result.is_ok() {
              ExitCode::SUCCESS
-@@ -55,8 +65,8 @@ fn run_command() -> ExitCode {
+@@ -55,8 +70,8 @@ fn run_command() -> ExitCode {
      if let Some(exit_code) = agent_desktop_macos::permission_guide_from_env() {
          return ExitCode::from(exit_code);
      }
@@ -8004,12 +10987,12 @@ index 38dac7b..e07d277 100644
      run()
  }
  
-@@ -113,12 +123,14 @@ fn run() -> ExitCode {
+@@ -113,12 +128,14 @@ fn run() -> ExitCode {
      }
      let stdin = cli_args::stdin::input(&mut cmd).is_some();
      if let Err(error) = cli_args::stdin::resolve_stdin_text(&mut cmd, std::io::stdin().lock()) {
-+        #[cfg(target_os = "macos")]
-+        agent_desktop_macos::finish_release_guard();
++        #[cfg(any(target_os = "macos", target_os = "windows"))]
++        cf4_platform::finish_release_guard();
          return finish(cmd_name, Err(error));
      }
 -    finish(
@@ -8017,8 +11000,8 @@ index 38dac7b..e07d277 100644
 -        cli_args::stdin::redact_result(execute(cli, cmd), stdin),
 -    )
 +    let result = cli_args::stdin::redact_result(execute(cli, cmd), stdin);
-+    #[cfg(target_os = "macos")]
-+    agent_desktop_macos::finish_release_guard();
++    #[cfg(any(target_os = "macos", target_os = "windows"))]
++    cf4_platform::finish_release_guard();
 +    finish(cmd_name, result)
  }
  

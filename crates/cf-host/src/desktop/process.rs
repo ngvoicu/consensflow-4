@@ -26,7 +26,7 @@
 //!   `CleanupFailed` and blocks admission).
 
 use std::ffi::OsString;
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 use std::io::Read as _;
 use std::io::Write as _;
 use std::path::{Component, Path, PathBuf};
@@ -286,21 +286,38 @@ impl Drop for UnixWatchdog {
     }
 }
 
+#[cfg(any(unix, windows))]
+fn valid_guard_receipt(bytes: &[u8]) -> bool {
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Receipt {
+        cleared: bool,
+        released: u8,
+    }
+    // A derived struct also accepts a positional sequence. Require an object and
+    // decode the original bytes so duplicate fields are still rejected.
+    bytes.len() < 1024
+        && matches!(serde_json::from_slice(bytes), Ok(serde_json::Value::Object(_)))
+        && serde_json::from_slice::<Receipt>(bytes).is_ok_and(|r| r.cleared && r.released <= 16)
+}
+
 /// Independent short-lived release-only held-input guard running in its OWN process group
 /// outside the worker kill group (`T-1929` §3.3). Survives worker `SIGKILL`, receives bounded
 /// arm/disarm release plans over private pipes before any button/key down, and issues pending
 /// ups in reverse order on Stop / SIGKILL / timeout / worker EOF / host EOF.
-#[cfg(unix)]
-struct UnixReleaseGuard {
+#[cfg(any(unix, windows))]
+struct ReleaseGuard {
     child: Child,
+    #[cfg(unix)]
     pgid: u32,
     host_write: Option<std::io::PipeWriter>,
     status_read: Option<std::io::PipeReader>,
     settled: Option<Result<(), String>>,
 }
 
-#[cfg(unix)]
-impl UnixReleaseGuard {
+#[cfg(any(unix, windows))]
+impl ReleaseGuard {
+    #[cfg(unix)]
     #[allow(
         clippy::disallowed_methods,
         clippy::too_many_arguments,
@@ -359,16 +376,22 @@ impl UnixReleaseGuard {
         Ok(Self { child, pgid, host_write: Some(host_write), status_read: Some(status_read), settled: None })
     }
 
+    fn terminate(&mut self) {
+        #[cfg(unix)]
+        kill_unix_group_now(self.pgid);
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+
     fn signal_cancel(&mut self) {
         self.host_write.take();
     }
 
+    #[cfg(unix)]
     fn abort_before_worker_start(&mut self) {
         self.host_write.take();
         self.status_read.take();
-        kill_unix_group_now(self.pgid);
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+        self.terminate();
         self.settled = Some(Ok(()));
     }
 
@@ -400,22 +423,12 @@ impl UnixReleaseGuard {
                         Ok(Some(status)) => break status.success(),
                         Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(5)),
                         _ => {
-                            kill_unix_group_now(self.pgid);
-                            let _ = self.child.kill();
-                            let _ = self.child.wait();
+                            self.terminate();
                             break false;
                         }
                     }
                 };
-                #[derive(Deserialize)]
-                #[serde(deny_unknown_fields)]
-                struct Receipt {
-                    cleared: bool,
-                    released: u8,
-                }
-                let cleared = exited_cleanly
-                    && bytes.len() < 1024
-                    && serde_json::from_slice::<Receipt>(&bytes).is_ok_and(|r| r.cleared && r.released <= 16);
+                let cleared = exited_cleanly && valid_guard_receipt(&bytes);
                 if cleared {
                     Ok(())
                 } else {
@@ -423,17 +436,14 @@ impl UnixReleaseGuard {
                 }
             }
             Ok(Err(io_err)) => {
-                kill_unix_group_now(self.pgid);
-                let _ = self.child.kill();
-                let _ = self.child.wait();
+                self.terminate();
                 let _ = reader.join();
                 Err(format!("Desktop held-input release guard status read failed: {io_err}"))
             }
             Err(_) => {
-                kill_unix_group_now(self.pgid);
-                let _ = self.child.kill();
-                let _ = self.child.wait();
-                let _ = reader.join();
+                self.terminate();
+                // A leaked writer cannot extend the cancellation deadline.
+                drop(reader);
                 Err(format!(
                     "Desktop held-input release guard did not confirm cleanup within {} ms.",
                     wait_budget.as_millis()
@@ -445,12 +455,100 @@ impl UnixReleaseGuard {
     }
 }
 
-#[cfg(unix)]
-impl Drop for UnixReleaseGuard {
+#[cfg(any(unix, windows))]
+impl Drop for ReleaseGuard {
     fn drop(&mut self) {
         if self.settled.is_none() {
             let _ = self.wait_cleared(Duration::from_millis(300));
         }
+    }
+}
+
+/// Only these endpoints cross the worker boundary. The release guard is a sibling of
+/// the suspended worker, so terminating the worker Job Object cannot terminate the guard.
+#[cfg(windows)]
+struct WindowsReleaseGuard {
+    requests: std::io::PipeReader,
+    acknowledgements: std::io::PipeWriter,
+}
+
+#[cfg(windows)]
+impl WindowsReleaseGuard {
+    // All callers hold cf_process::while_starting. The owners drop the child ends inside
+    // that lock even on failure. No handle remains inheritable across another spawn.
+    fn spawn_inheriting(
+        command: &mut std::process::Command,
+        pipes: &[(&str, std::os::windows::io::RawHandle)],
+    ) -> std::io::Result<Child> {
+        use windows_sys::Win32::Foundation::{SetHandleInformation, HANDLE_FLAG_INHERIT};
+        for &(name, handle) in pipes {
+            command.env(name, (handle as usize).to_string());
+        }
+        let result = pipes
+            .iter()
+            .try_for_each(|&(_, handle)| {
+                // SAFETY: each handle is borrowed from a live pipe exclusively held by the spawner.
+                if unsafe { SetHandleInformation(handle, HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT) } == 0 {
+                    Err(std::io::Error::last_os_error())
+                } else {
+                    Ok(())
+                }
+            })
+            .and_then(|()| command.spawn());
+        for &(_, handle) in pipes {
+            // SAFETY: same owners as above. Closing the pipe immediately also ends inheritance.
+            unsafe {
+                SetHandleInformation(handle, HANDLE_FLAG_INHERIT, 0);
+            }
+        }
+        result
+    }
+
+    fn spawn_worker(command: &mut std::process::Command) -> std::io::Result<(Child, Self)> {
+        use std::os::windows::io::AsRawHandle as _;
+        let (requests, send) = std::io::pipe()?;
+        let (receive, acknowledgements) = std::io::pipe()?;
+        let worker = Self::spawn_inheriting(
+            command,
+            &[(GUARD_REQ_FD_ENV, send.as_raw_handle()), (GUARD_ACK_FD_ENV, receive.as_raw_handle())],
+        )?;
+        Ok((worker, Self { requests, acknowledgements }))
+    }
+
+    #[allow(clippy::disallowed_methods, reason = "independent release guard under cf_process::while_starting")]
+    fn spawn(self, spec: &DesktopWorkerSpawn, pid: u32) -> std::io::Result<ReleaseGuard> {
+        use std::os::windows::{io::AsRawHandle as _, process::CommandExt as _};
+        use windows_sys::Win32::System::Threading::{CREATE_NEW_PROCESS_GROUP, CREATE_NO_WINDOW};
+        let (status_read, status_write) = std::io::pipe()?;
+        let (host_read, host_write) = std::io::pipe()?;
+        let mut command = std::process::Command::new(&spec.program);
+        command.env_clear();
+        for (key, value) in &spec.env {
+            if !key.to_string_lossy().starts_with("CF4_DESKTOP_") || key == "CF4_DESKTOP_EXPECTED_TARGET" {
+                command.env(key, value);
+            }
+        }
+        #[cfg(test)]
+        if spec.env.iter().any(|(key, _)| key == "CF4_FAKE_RELEASE_RESULT") {
+            command.args(&spec.args);
+        }
+        command
+            .env(RELEASE_GUARD_ENV, "1")
+            .env(GUARD_WORKER_PID_ENV, pid.to_string())
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .creation_flags(CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP);
+        let child = Self::spawn_inheriting(
+            &mut command,
+            &[
+                (GUARD_REQ_FD_ENV, self.requests.as_raw_handle()),
+                (GUARD_ACK_FD_ENV, self.acknowledgements.as_raw_handle()),
+                (GUARD_STATUS_FD_ENV, status_write.as_raw_handle()),
+                (GUARD_HOST_FD_ENV, host_read.as_raw_handle()),
+            ],
+        )?;
+        Ok(ReleaseGuard { child, host_write: Some(host_write), status_read: Some(status_read), settled: None })
     }
 }
 
@@ -473,8 +571,8 @@ pub struct WorkerKillControl {
     parent_liveness_write: Mutex<Option<std::io::PipeWriter>>,
     #[cfg(unix)]
     watchdog: Mutex<Option<UnixWatchdog>>,
-    #[cfg(unix)]
-    release_guard: Mutex<Option<UnixReleaseGuard>>,
+    #[cfg(any(unix, windows))]
+    release_guard: Mutex<Option<ReleaseGuard>>,
     #[cfg(windows)]
     windows_ending: Mutex<Option<cf_process::tree::Ending>>,
     #[cfg(windows)]
@@ -499,6 +597,9 @@ impl WorkerKillControl {
             if let Ok(mut slot) = self.parent_liveness_write.lock() {
                 slot.take();
             }
+        }
+        #[cfg(any(unix, windows))]
+        {
             if let Ok(mut slot) = self.release_guard.lock() {
                 if let Some(guard) = slot.as_mut() {
                     guard.signal_cancel();
@@ -507,7 +608,7 @@ impl WorkerKillControl {
         }
     }
 
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     fn wait_release_guard(&self, timeout: Duration) -> Result<(), String> {
         let mut guard_opt =
             self.release_guard.lock().map_err(|_| "Desktop held-input release guard lock was poisoned.".to_owned())?;
@@ -543,14 +644,7 @@ impl WorkerKillControl {
         #[cfg(windows)]
         {
             if let Some(root) = &self.tree_root {
-                let ending = cf_process::tree::end(root);
-                if matches!(ending, cf_process::tree::Ending::Nothing) {
-                    self.windows_end_confirmed.store(true, std::sync::atomic::Ordering::SeqCst);
-                } else if let Ok(mut slot) = self.windows_ending.lock() {
-                    if slot.is_none() {
-                        *slot = Some(ending);
-                    }
-                }
+                self.end_windows_job(root);
             }
             if let Some(id) = &self.identity {
                 let _ = cf_process::identity::end_now(id);
@@ -610,8 +704,9 @@ impl WorkerKillControl {
                 let end_status = self.poll_windows_end_status();
                 match classify_windows_job_verify_state(active_count, end_status) {
                     WindowsJobVerify::ConfirmedEmpty => {
+                        self.windows_end_confirmed.store(true, std::sync::atomic::Ordering::SeqCst);
                         cf_process::tree::forget_terminal(root);
-                        return Ok(());
+                        return self.wait_release_guard(deadline.saturating_duration_since(Instant::now()));
                     }
                     WindowsJobVerify::FailedClosed(reason) => {
                         return Err(format!(
@@ -628,14 +723,7 @@ impl WorkerKillControl {
                             ));
                         }
                         if active_count.is_some_and(|n| n > 0) {
-                            let ending = cf_process::tree::end(root);
-                            if matches!(ending, cf_process::tree::Ending::Nothing) {
-                                self.windows_end_confirmed.store(true, std::sync::atomic::Ordering::SeqCst);
-                            } else if let Ok(mut slot) = self.windows_ending.lock() {
-                                if slot.is_none() {
-                                    *slot = Some(ending);
-                                }
-                            }
+                            self.end_windows_job(root);
                         }
                     }
                 }
@@ -651,6 +739,20 @@ impl WorkerKillControl {
             let _ = deadline;
             Ok(())
         }
+    }
+
+    #[cfg(windows)]
+    fn end_windows_job(&self, root: &cf_process::tree::Root) {
+        use cf_process::tree::{self, Ending};
+        let mut slot = self.windows_ending.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if slot.is_some() || self.windows_end_confirmed.load(std::sync::atomic::Ordering::SeqCst) {
+            return;
+        }
+        // end() forgets a job once it has observed Some(0). A missing job
+        // before the call cannot supply that proof, even for Ending::Nothing.
+        let tracked = tree::active_job_processes(root).is_some();
+        let ending = tree::end(root);
+        *slot = Some(if tracked { ending } else { Ending::Unknown });
     }
 
     #[cfg(windows)]
@@ -711,8 +813,9 @@ impl WorkerKillControl {
             };
             // Strictly require `Some(0)`; `None` (query failure) MUST NOT be treated as empty!
             if cf_process::tree::active_job_processes(root) == Some(0) {
+                self.windows_end_confirmed.store(true, std::sync::atomic::Ordering::SeqCst);
                 cf_process::tree::forget_terminal(root);
-                return Ok(());
+                return self.wait_release_guard(timeout);
             }
             self.kill_now();
             self.verify_tree_empty(timeout)
@@ -729,6 +832,12 @@ impl WorkerKillControl {
     pub fn finalize_confirmed_exit(&self, remove_ad_home: bool) -> Result<(), String> {
         self.close_liveness_pipe();
         self.stop_watchdog();
+        #[cfg(windows)]
+        if let Some(guard) = self.release_guard.lock().map_err(|_| "release guard lock poisoned")?.as_ref() {
+            if !matches!(guard.settled, Some(Ok(()))) {
+                return Err("Cannot clear desktop ownership without verified key release.".into());
+            }
+        }
         if remove_ad_home {
             // Verify `state_dir` lives under `state_root` and remove ONLY `ad_home` inside `state_dir`
             // so sibling lease directories can never be touched (`[BCU-09]`, Blocker #11).
@@ -764,7 +873,7 @@ pub(crate) fn classify_windows_job_verify_state(
     end_status: WindowsEndStatus,
 ) -> WindowsJobVerify {
     match (active_job_processes, end_status) {
-        (Some(0), _) | (_, WindowsEndStatus::Confirmed(true)) => WindowsJobVerify::ConfirmedEmpty,
+        (Some(0), _) | (None, WindowsEndStatus::Confirmed(true)) => WindowsJobVerify::ConfirmedEmpty,
         (Some(_), _) | (None, WindowsEndStatus::InFlight) => WindowsJobVerify::StillActive,
         // `active_job_processes == None` (query failed / job handle missing) without positive
         // `tree::end` confirmation MUST fail closed to CleanupPending!
@@ -1315,7 +1424,7 @@ where
     //     process group BEFORE releasing the worker's start-gate (`T-1929` §3.3).
     let mut release_guard = if let Some((req_r, ack_w, status_r, status_w, host_r, host_w)) = guard_parent_pipes.take()
     {
-        match UnixReleaseGuard::spawn(&spec.program, &spec.env, pid, req_r, ack_w, status_w, host_r, status_r, host_w) {
+        match ReleaseGuard::spawn(&spec.program, &spec.env, pid, req_r, ack_w, status_w, host_r, status_r, host_w) {
             Ok(guard) => Some(guard),
             Err(err) => {
                 abort_pre_gate(
@@ -1554,14 +1663,36 @@ where
         .stderr(Stdio::piped())
         .creation_flags(CREATE_SUSPENDED | CREATE_NO_WINDOW);
 
-    let mut child = cf_process::while_starting(|| cmd.spawn()).map_err(|e| DesktopSpawnError::PreStart {
+    let (mut child, tree_root, release_guard) = cf_process::while_starting(|| -> std::io::Result<_> {
+        let (mut child, pipes) = if spec.use_release_guard {
+            let (worker, pipes) = WindowsReleaseGuard::spawn_worker(&mut cmd)?;
+            (worker, Some(pipes))
+        } else {
+            (cmd.spawn()?, None)
+        };
+        let pid = child.id();
+        let tree_root = cf_process::tree::known_contained(pid);
+        let guard = match (pipes, &tree_root) {
+            (Some(pipes), Some(root)) => match pipes.spawn(&spec, pid) {
+                Ok(guard) => Some(guard),
+                Err(err) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    cf_process::tree::forget_terminal(root);
+                    return Err(err);
+                }
+            },
+            _ => None,
+        };
+        Ok((child, tree_root, guard))
+    })
+    .map_err(|e| DesktopSpawnError::PreStart {
         code: DesktopErrorCode::Unsupported,
-        message: format!("failed to launch desktop worker: {e}"),
+        message: format!("failed to launch desktop worker or release guard: {e}"),
     })?;
 
     let pid = child.id();
     let identity = cf_process::identity::of(pid);
-    let tree_root = cf_process::tree::known_contained(pid);
     let boot_id = cf_process::identity::boot();
     let resolved_exe_path = live_executable_path(pid).or_else(|| resolve_expected_exe_path(&spec.program));
     let pgid = tree_root.as_ref().map_or(pid, |r| r.group);
@@ -1603,7 +1734,7 @@ where
 
     let record_id = format!("dw-{}", uuid::Uuid::new_v4().simple());
     let record = OwnedDesktopProcessRecord {
-        release_pending: false,
+        release_pending: spec.use_release_guard,
         record_id: record_id.clone(),
         pid,
         pgid,
@@ -1729,6 +1860,7 @@ where
         state_dir: spec.state_dir,
         ad_home: spec.ad_home,
         session_lock_path: spec.session_lock_path,
+        release_guard: Mutex::new(release_guard),
         windows_ending: Mutex::new(None),
         windows_end_confirmed: std::sync::atomic::AtomicBool::new(false),
     });
@@ -3587,15 +3719,29 @@ printf '%s %s\n' "$$" "$GRAND_PID" > '{}'
     }
 
     #[test]
+    fn release_receipt_requires_a_single_strict_object() {
+        assert!(valid_guard_receipt(br#"{"cleared":true,"released":16}"#));
+        for invalid in [
+            "[true,0]",
+            r#"{"cleared":false,"released":0,"reason":"foreground_inaccessible"}"#,
+            r#"{"cleared":false,"cleared":true,"released":0}"#,
+            r#"{"cleared":true,"released":0,"extra":false}"#,
+            r#"{"cleared":true,"released":17}"#,
+            r#"{"cleared":true,"released":0}{}"#,
+        ] {
+            assert!(!valid_guard_receipt(invalid.as_bytes()), "{invalid}");
+        }
+    }
+
+    #[test]
     fn windows_job_verify_classifier_never_treats_query_none_as_empty() {
         assert_eq!(
             classify_windows_job_verify_state(Some(0), WindowsEndStatus::NotStarted),
             WindowsJobVerify::ConfirmedEmpty
         );
-        assert_eq!(
-            classify_windows_job_verify_state(Some(2), WindowsEndStatus::NotStarted),
-            WindowsJobVerify::StillActive
-        );
+        for end in [WindowsEndStatus::NotStarted, WindowsEndStatus::Confirmed(true)] {
+            assert_eq!(classify_windows_job_verify_state(Some(2), end), WindowsJobVerify::StillActive);
+        }
         assert_eq!(classify_windows_job_verify_state(None, WindowsEndStatus::InFlight), WindowsJobVerify::StillActive);
         assert_eq!(
             classify_windows_job_verify_state(None, WindowsEndStatus::Confirmed(true)),
@@ -4230,6 +4376,116 @@ sleep 60
         for home in [&peer, &state_root, &peer] {
             let err = reconcile_owned_leftovers(&env, home).unwrap_err();
             assert!(err.contains("input release could not be verified"), "{err}");
+        }
+    }
+    // The same test executable plays worker and guard. No real desktop or input is needed.
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "only run by windows_guard_survives_job_termination"]
+    #[allow(clippy::disallowed_methods, reason = "child process fixture reads its inherited pipe handles")]
+    fn windows_guard_fixture() {
+        use std::os::windows::io::FromRawHandle as _;
+        let pipe = |name| {
+            let raw = std::env::var(name).unwrap().parse::<usize>().unwrap();
+            // SAFETY: this test process takes ownership of each inherited pipe exactly once.
+            unsafe { std::fs::File::from_raw_handle(raw as _) }
+        };
+        let mut req = pipe(GUARD_REQ_FD_ENV);
+        let mut ack = pipe(GUARD_ACK_FD_ENV);
+        if std::env::var_os(RELEASE_GUARD_ENV).is_some() {
+            let mut status = pipe(GUARD_STATUS_FD_ENV);
+            let mut host = pipe(GUARD_HOST_FD_ENV);
+            let mut byte = [0];
+            req.read_exact(&mut byte).unwrap();
+            assert_eq!(byte, [1]);
+            ack.write_all(&[1]).unwrap();
+            for pipe in [&mut host, &mut req] {
+                match pipe.read(&mut byte) {
+                    Ok(0) => {}
+                    Err(err) if err.kind() == std::io::ErrorKind::BrokenPipe => {}
+                    other => panic!("expected closed pipe, got {other:?}"),
+                }
+            }
+            let result = std::env::var("CF4_FAKE_RELEASE_RESULT").unwrap();
+            if result == "timeout" {
+                std::thread::park_timeout(Duration::from_secs(10));
+            } else {
+                status.write_all(result.as_bytes()).unwrap();
+            }
+        } else {
+            req.write_all(&[1]).unwrap();
+            ack.read_exact(&mut [0]).unwrap();
+            std::fs::write(std::env::var_os("CF4_ARMED").unwrap(), b"armed").unwrap();
+            std::thread::park_timeout(Duration::from_secs(15));
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_guard_survives_job_termination() {
+        const OK: &str = r#"{"cleared":true,"released":1}"#;
+        for (result, kill_guard) in [
+            (OK, false),
+            ("[true,0]", false),
+            (r#"{"cleared":false,"released":0,"reason":"foreground_inaccessible"}"#, false),
+            (r#"{"cleared":false,"released":1,"reason":"post_state_unproven"}"#, false),
+            (r#"{"cleared":false,"released":0}"#, false),
+            (r#"{"cleared":true,"released":17}"#, false),
+            ("malformed", false),
+            ("timeout", false),
+            (OK, true),
+        ] {
+            let tmp = tempfile::tempdir().unwrap();
+            let armed = tmp.path().join("armed");
+            let state_root = tmp.path().join("state");
+            let manifest = state_root.join(OWNED_DESKTOP_PROCESSES_FILE);
+            let state_dir = state_root.join("lease-g");
+            let ad_home = state_dir.join("ad-home");
+            ensure_private_dir(&ad_home).unwrap();
+            let mut worker = spawn_desktop_worker(DesktopWorkerSpawn {
+                program: std::env::current_exe().unwrap(),
+                args: ["--exact", "desktop::process::tests::windows_guard_fixture", "--ignored", "--nocapture"]
+                    .map(OsString::from)
+                    .to_vec(),
+                env: vec![
+                    ("CF4_FAKE_RELEASE_RESULT".into(), result.into()),
+                    ("CF4_ARMED".into(), armed.clone().into_os_string()),
+                ],
+                pipe_stdin: false,
+                host_id: "host-g".into(),
+                state_root,
+                state_dir,
+                ad_home,
+                session_lock_path: Some(tmp.path().join("test-session.lock")),
+                spawn_gate: None,
+                use_release_guard: true,
+            })
+            .unwrap();
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !armed.exists() && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            assert!(armed.exists(), "worker must receive guard acknowledgement");
+            assert!(read_manifest_strict(&manifest).unwrap().unwrap().records[0].release_pending);
+            assert_eq!(cf_process::tree::active_job_processes(worker.kill.tree_root.as_ref().unwrap()), Some(1));
+            if kill_guard {
+                let mut slot = worker.kill.release_guard.lock().unwrap();
+                let child = &mut slot.as_mut().unwrap().child;
+                child.kill().unwrap();
+                child.wait().unwrap();
+            }
+            worker.kill.kill_now();
+            worker.child.wait().unwrap();
+            let cleared = worker.kill.verify_tree_empty(Duration::from_secs(2));
+            if result == OK && !kill_guard {
+                cleared.unwrap();
+                worker.kill.finalize_confirmed_exit(true).unwrap();
+                assert!(read_manifest_strict(&manifest).unwrap().is_none_or(|m| m.records.is_empty()));
+            } else {
+                assert!(cleared.is_err());
+                assert!(worker.kill.finalize_confirmed_exit(true).is_err());
+                assert!(read_manifest_strict(&manifest).unwrap().unwrap().records[0].release_pending);
+            }
         }
     }
 }
