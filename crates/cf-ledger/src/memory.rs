@@ -413,6 +413,30 @@ impl Ledger {
         )
     }
 
+    /// Current memory for direct prerequisites, then project conventions with no spec link.
+    /// For a task without specs the caller already has the project fallback, so only fetch needs.
+    pub fn task_context_memory(
+        &self,
+        project_id: i64,
+        task_id: i64,
+        include_conventions: bool,
+    ) -> Result<Vec<MemoryRecord>, LedgerError> {
+        self.many(
+            &format!(
+                "SELECT {MEMORY_COLUMNS} {MEMORY_FROM}
+                 JOIN tasks AS t ON t.id = ?2 AND t.project_id = m.project_id
+                 LEFT JOIN task_dependencies AS d ON d.task_id = t.id AND d.needs_task_id = m.source_task_id
+                 WHERE m.project_id = ?1 AND {MEMORY_EDGE_GUARDS} AND {MEMORY_CURRENT_GUARDS}
+                   AND (d.needs_task_id IS NOT NULL OR (?3 AND m.scope = 'project' AND NOT EXISTS (
+                       SELECT 1 FROM spec_memory_links AS l WHERE l.memory_id = m.id
+                   )))
+                 ORDER BY d.needs_task_id IS NOT NULL DESC, m.seq DESC"
+            ),
+            params![project_id, task_id, include_conventions],
+            memory_row,
+        )
+    }
+
     /// Total for the omission notice when the task delivery limit is exceeded.
     pub fn memory_current_count(&self, project_id: i64) -> Result<usize, LedgerError> {
         let count: i64 = self

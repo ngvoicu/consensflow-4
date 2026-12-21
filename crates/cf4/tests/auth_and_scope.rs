@@ -904,7 +904,7 @@ fn session_role_hook_fetches_live_role_brief_from_host_when_reachable() {
     let before = std::fs::read_to_string(format!("{out_file}.before")).unwrap();
     assert!(!before.contains("STALE CACHED ROLE"), "must fetch live role from host: {before}");
     assert!(
-        before.contains("Handle work directly or delegate to suitable team members."),
+        before.contains("Fix low-risk issues in 1–2 files directly."),
         "SC-04 shared coordination guidance missing: {before}"
     );
     assert!(

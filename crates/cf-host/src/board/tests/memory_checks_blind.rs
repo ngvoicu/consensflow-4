@@ -199,7 +199,7 @@ async fn task_new_links_before_dispatch_and_selects_context_on_the_first_inbox_r
             let context = standing.unwrap();
             if linked {
                 assert!(context.starts_with("Linked spec context"), "{context}");
-                assert!(context.contains("Check upgrades") && !context.contains("Project default"), "{context}");
+                assert!(context.contains("Check upgrades") && context.contains("Project default"), "{context}");
             } else {
                 assert!(context.starts_with("Project memory context"), "{context}");
                 assert!(context.contains("Project default") && !context.contains("Check upgrades"), "{context}");
@@ -1394,6 +1394,43 @@ async fn oe07_non_blocking_checks_dispatch_cascade_and_coordinator_only_visibili
 }
 
 #[tokio::test]
+async fn role_read_limits_blind_task_hints_with_browser_enabled() {
+    let tmp = tempfile::tempdir().unwrap();
+    let rt = make_runtime(tmp.path(), Arc::new(ManualClock::at(NOW)));
+    let project = project_with_chief(&rt, tmp.path(), "p");
+    let reviewer = member_on(&rt, &project, "r1", MemberRole::Reviewer, "mock", None);
+    let key = routed_task_on(&rt, &project, &reviewer);
+    rt.board.ledger().task_set_blind(key.task.unwrap(), true).unwrap();
+    let grant = issue_grant(&rt, &reviewer, key.task, "blind-review");
+    rt.record_launched_capabilities(
+        key,
+        LaunchedCapabilities {
+            harness: reviewer.harness.clone(),
+            revision: 1,
+            run_gen: 1,
+            effective_browser: cf_proto::HarnessEffectiveIntegration::ConsensFlow,
+            effective_computer: cf_proto::HarnessEffectiveIntegration::None,
+            custom_args_browser_fallback: false,
+            custom_args_computer_fallback: false,
+        },
+    );
+    for mcp in [false, true] {
+        rt.slots().get_mut(&key).unwrap().live.as_mut().unwrap().supports_mcp = mcp;
+        let BoardReply::RoleBrief { brief, .. } =
+            rt.handle(Some(&grant), None, None, None, BoardCall::RoleBrief).unwrap()
+        else {
+            panic!("expected RoleBrief");
+        };
+        let spec = if mcp { "spec_get" } else { "cf4 spec get <slug>" };
+        assert!(brief.contains(&format!("- `{spec}` — Read linked spec's neutral objective and criteria.")), "{brief}");
+        assert!(brief.contains("Control the isolated CF4 browser."), "{brief}");
+        for denied in ["supersedes", "request-login", "diagnose", "request login", "--full", "--section"] {
+            assert!(!brief.contains(denied), "{denied} in {brief}");
+        }
+    }
+}
+
+#[tokio::test]
 async fn oe07_host_enforced_blind_isolation_persistence_fresh_session_and_rechecks() {
     let tmp = tempfile::tempdir().unwrap();
     let clock = Arc::new(ManualClock::at(NOW));
@@ -2311,13 +2348,34 @@ async fn t1500_b2_blind_task_finish_reply_receipt_and_replay_return_strict_neutr
         task_id: Some(blind.id.clone()),
         result: "SECRET_BLIND_FINISH_RESULT_DO_NOT_LEAK".to_owned(),
         outcome: Some(TaskOutcome::Partial),
-        memory: None,
+        memory: Some(MemoryContribution {
+            kind: MemoryKind::Finding,
+            topic: MemoryTopic::Test,
+            summary: Some("Review observation".into()),
+            basis: None,
+            limitation: None,
+            attempt: None,
+            verdict: None,
+            supersedes: None,
+        }),
     };
     let op_id = "op-blind-finish-neutral";
     let first_reply = rt.handle(Some(&rev2_grant), Some("b2fin"), None, Some(op_id), finish_call.clone()).unwrap();
     let replay_reply = rt.handle(Some(&rev2_grant), Some("b2fin"), None, Some(op_id), finish_call).unwrap();
     assert_eq!(first_reply, replay_reply, "op_id replay must return identical neutral reply");
 
+    let notice = rt
+        .board
+        .ledger()
+        .unread_for_member(chief.id)
+        .unwrap()
+        .into_iter()
+        .find(|m| m.task_id == Some(blind_id) && m.kind == cf_proto::MessageKind::Result)
+        .unwrap();
+    assert_eq!(
+        notice.body,
+        format!("{} is done (partial): SECRET_BLIND_FINISH_RESULT_DO_NOT_LEAK\nSaved memory: M-1", blind.id)
+    );
     let finished = expect_task(first_reply);
     assert!(finished.blind);
     assert_eq!(finished.id, blind.id);
@@ -2340,6 +2398,8 @@ async fn t1500_b2_blind_task_finish_reply_receipt_and_replay_return_strict_neutr
         "\"refusal\"",
         "\"outcome\"",
         "SECRET_BLIND_FINISH_RESULT",
+        "Review observation",
+        "M-1",
         &dep.id,
     ] {
         assert!(!raw_json.contains(forbidden), "stored blind TaskFinish receipt leaked {forbidden}: {raw_json}");

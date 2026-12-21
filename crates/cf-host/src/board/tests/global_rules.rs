@@ -304,6 +304,32 @@ async fn a_task_terminal_started_after_a_save_is_launched_with_the_rules() {
 }
 
 #[tokio::test]
+async fn blind_task_launch_and_live_briefs_hide_only_denied_commands() {
+    let tmp = tempfile::tempdir().unwrap();
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let rt = make_runtime_with(
+        tmp.path(),
+        Arc::new(ManualClock::at(10_000)),
+        vec![Arc::new(BriefSeen(Arc::clone(&seen))), Arc::new(MockHarness("mock"))],
+    );
+    let project = project_with_chief(&rt, tmp.path(), "p");
+    let worker = member_on(&rt, &project, "w1", MemberRole::Worker, "rec", None);
+    let key = routed_task_on(&rt, &project, &worker);
+    let normal = rt.brief_given(&worker, key).0;
+    rt.board.ledger().task_set_blind(key.task.unwrap(), true).unwrap();
+    rt.start_pane(&worker, key);
+    let (launch, _) = seen.lock().unwrap().pop().unwrap();
+    let (live, revision, _) = rt.brief_given(&worker, key);
+    assert_eq!(launch, live);
+    assert_eq!(revision, fnv1a_64(launch.as_bytes()));
+    let denied = ["cf4 memory search", "cf4 memory withdraw", "cf4 spec list"];
+    for command in denied {
+        assert!(normal.contains(command) && !launch.contains(command), "{launch}");
+    }
+    assert!(launch.contains("cf4 memory save") && launch.contains("cf4 spec get"));
+}
+
+#[tokio::test]
 async fn launches_require_board_questions_for_task_takers_only() {
     let tmp = tempfile::tempdir().unwrap();
     let seen = Arc::new(Mutex::new(Vec::new()));

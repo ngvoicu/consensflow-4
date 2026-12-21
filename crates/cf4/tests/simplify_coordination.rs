@@ -297,7 +297,7 @@ fn chief_delivers_alone_with_counsel_and_with_a_reviewer() {
     assert!(scene.board().tasks.is_empty(), "Chief alone should not need tasks");
     let solo_role = scene.out("chief-role-solo.txt");
     assert!(solo_role.contains("No delegatable team roles are staffed yet — handle work directly."), "{solo_role}");
-    assert!(solo_role.contains("Handle work directly or delegate to suitable team members."), "{solo_role}");
+    assert!(solo_role.contains("Fix low-risk issues in 1–2 files directly."), "{solo_role}");
     assert!(!solo_role.to_lowercase().contains("own hands"), "{solo_role}");
 
     // 2. Chief + Counsel: Counsel drafts to Chief, person approves, Chief implements directly.
@@ -397,9 +397,7 @@ fn mid_session_staffing_updates_the_chief_without_a_restart() {
         "{chief_role_solo}"
     );
     assert!(
-        chief_role_solo.contains(
-            "Read your inbox when notified (one read per turn; same-task notes and result may arrive together)."
-        ),
+        chief_role_solo.contains("Read once per turn. Same-task notes and result may arrive together."),
         "{chief_role_solo}"
     );
 
@@ -425,13 +423,13 @@ fn mid_session_staffing_updates_the_chief_without_a_restart() {
     assert!(c3.contains("Your role brief changed with them: read it again."), "{c3}");
     let (ok, chief_role_with_w1, err) = scene.cf4_as_raw("chief", &["role"]);
     assert!(ok, "{err}");
-    assert!(chief_role_with_w1.contains("- Worker — General implementation"), "{chief_role_with_w1}");
+    assert!(chief_role_with_w1.contains("- Worker — Implementation, fixes, integration and docs."), "{chief_role_with_w1}");
 
     // Confirm Worker's role brief keeps single-message inbox help.
     scene.cf4(&["task", "new", "Check worker role", "--brief", "Dump role.", "--to", "w1"]);
     scene.wait_task("T-1", TaskState::Finished);
     let wr = scene.out("w1-role.txt");
-    assert!(wr.contains("Read your next unread message (one per turn)."), "{wr}");
+    assert!(wr.contains("Read one message per turn."), "{wr}");
 
     scene.cf4(&["team", "remove", "w1"]);
     scene.cf4(&["say", "chief", "Check role after worker removal."]);

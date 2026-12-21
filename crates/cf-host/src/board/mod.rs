@@ -1293,6 +1293,7 @@ pub(crate) struct LaunchedCapabilities {
 /// Options controlling how a member's standing role brief is built for a launch or live pane.
 #[derive(Debug, Clone, Copy)]
 pub(super) struct BriefOptions {
+    pub(super) blind_task: bool,
     pub(super) role: MemberRole,
     pub(super) channel: text::Channel,
     pub(super) browser_enabled: bool,
@@ -2975,7 +2976,13 @@ impl BoardRuntime {
         let (brief, _) = self.role_brief_read_with(
             member,
             &held,
-            BriefOptions { role, channel: channel_of(supports_mcp), browser_enabled, computer_enabled },
+            BriefOptions {
+                role,
+                channel: channel_of(supports_mcp),
+                browser_enabled,
+                computer_enabled,
+                blind_task: false,
+            },
         );
         let now = fnv1a_64(brief.as_bytes());
         let roles = brief_revision.is_some_and(|given| given != now).then_some(held.as_slice());
@@ -3089,7 +3096,7 @@ impl BoardRuntime {
         self.role_brief_read_with(
             member,
             held,
-            BriefOptions { role, channel, browser_enabled: false, computer_enabled: false },
+            BriefOptions { role, channel, browser_enabled: false, computer_enabled: false, blind_task: false },
         )
     }
 
@@ -3102,13 +3109,14 @@ impl BoardRuntime {
         opts: BriefOptions,
     ) -> (String, bool) {
         let canonical = opts.role.effective();
-        let base = text::role_brief_for_capabilities(
+        let base = text::task_role_brief(
             &member.name,
             canonical,
             held,
             opts.channel,
             opts.browser_enabled,
             opts.computer_enabled,
+            opts.blind_task,
         );
         // A row that cannot be read leaves the rules out: a member is never kept from starting.
         let (rules, rules_read) = match self.board.ledger().global_rules() {
@@ -3141,7 +3149,13 @@ impl BoardRuntime {
         let (brief, rules_read) = self.role_brief_read_with(
             member,
             &held,
-            BriefOptions { role, channel: channel_of(supports_mcp), browser_enabled, computer_enabled },
+            BriefOptions {
+                role,
+                channel: channel_of(supports_mcp),
+                browser_enabled,
+                computer_enabled,
+                blind_task: self.key_is_blind_task(key.task),
+            },
         );
         let revision = fnv1a_64(brief.as_bytes());
         let replaces = rules_read
@@ -3207,7 +3221,13 @@ impl BoardRuntime {
             let (brief, _) = self.role_brief_read_with(
                 coord,
                 &held,
-                BriefOptions { role: coord.role, channel: channel_of(supports_mcp), browser_enabled, computer_enabled },
+                BriefOptions {
+                    role: coord.role,
+                    channel: channel_of(supports_mcp),
+                    browser_enabled,
+                    computer_enabled,
+                    blind_task: false,
+                },
             );
             let brief_rev = fnv1a_64(brief.as_bytes());
             if revision == brief_rev {

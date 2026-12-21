@@ -2475,6 +2475,20 @@ mod tests {
     }
 
     #[test]
+    fn memory_cli_hints_list_all_kinds_and_topics() {
+        let kinds = MemoryKind::ALL.map(MemoryKind::word).join("|");
+        let topics = MemoryTopic::ALL.map(MemoryTopic::word).join("|");
+        for (op, flag) in [("memory_search", "--kind"), ("memory_save", "--kind"), ("task_finish", "--memory")] {
+            let cmd = cf_engine::text::commands(MemberRole::Worker).into_iter().find(|c| c.op == op).unwrap();
+            let usage = crate::args::USAGE.split_once(&format!("  cf4 {} ", op.replace('_', " "))).unwrap().1;
+            let usage = usage.split("\n  cf4 ").next().unwrap();
+            for hint in [format!("{flag} {kinds}"), format!("--topic {topics}")] {
+                assert!(cmd.cli.contains(&hint) && usage.contains(&hint), "{op} missing {hint}");
+            }
+        }
+    }
+
+    #[test]
     fn text_commands_match_catalog_operations_for_every_role() {
         assert_eq!(OPERATIONS.len(), 34);
         for role in MemberRole::ALL {

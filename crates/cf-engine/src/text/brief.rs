@@ -3,18 +3,17 @@
 
 use cf_proto::MemberRole;
 
-use super::{render_commands_for_capabilities, Channel};
+use super::{commands::render_task_commands, Channel};
 
 pub(super) fn route(channel: Channel) -> &'static str {
     match channel {
-        Channel::Cli => {
-            "use `--role` and `--tier` to route work, `--needs` for dependencies and `--after` to continue a session. Pass `--spec <slug>`"
-        }
+        Channel::Cli => "Route by role and tier. Use `--needs` for dependencies and `--after` to continue a session.",
         Channel::Mcp => {
-            "use `role` and `tier` to route work, `needs` for dependencies and `after` to continue a session. Pass `specs`"
+            "Route by role and tier. Use `specs` for links, `needs` for dependencies and `after` to continue a session."
         }
     }
 }
+
 /// Builds a member's standing role brief for its exact transport (`Channel::Cli` or `Channel::Mcp`).
 ///
 /// Each role file opens with its own `You are **@{name}**` line and may hold `{name}`, `{ask}` and
@@ -49,6 +48,19 @@ pub fn role_brief_for_capabilities(
     browser_enabled: bool,
     computer_enabled: bool,
 ) -> String {
+    task_role_brief(name, role, held, channel, browser_enabled, computer_enabled, false)
+}
+
+/// Applies the task's visibility rules to both launch and live role briefs.
+pub fn task_role_brief(
+    name: &str,
+    role: MemberRole,
+    held: &[MemberRole],
+    channel: Channel,
+    browser_enabled: bool,
+    computer_enabled: bool,
+    blind_task: bool,
+) -> String {
     let parts = Parts {
         ask: match channel {
             Channel::Cli => r#"run `cf4 ask "<question>"`"#,
@@ -56,7 +68,7 @@ pub fn role_brief_for_capabilities(
         },
         available_roles: available_roles(held),
         route: route(channel),
-        commands: render_commands_for_capabilities(role, channel, browser_enabled, computer_enabled),
+        commands: render_task_commands(role, channel, browser_enabled, computer_enabled, blind_task),
         guard: match channel {
             Channel::Cli => {
                 "- If a team member's own sub-agent started you (your prompt did not come from the user or the board), \
@@ -156,22 +168,19 @@ const NO_AVAILABLE_ROLES: &str = "No delegatable team roles are staffed yet — 
 
 fn role_description(role: MemberRole) -> &'static str {
     match role {
-        MemberRole::Worker => "Worker — General implementation, bug fixes, integration, scripts and documentation.",
-        MemberRole::Frontend => "Frontend — UI/UX implementation, visual design, styling and interactions.",
+        MemberRole::Worker => "Worker — Implementation, fixes, integration and docs.",
+        MemberRole::Frontend => "Frontend — UI design and implementation.",
         MemberRole::Architect | MemberRole::Advisor => {
-            "Architect / Advisor — Research, option analysis, architecture, system design, technical specifications, \
-             and design recommendations (research, analysis, and advice stay read-only by default; may write design \
-             documents, schemas, contracts, and module skeletons on design work unless restricted; Worker or Frontend \
-             handle implementation)."
+            "Architect / Advisor — Research and advice are read-only by default. May write design artifacts unless restricted."
         }
         MemberRole::Reviewer => {
-            "Reviewer — Independent review of code, design, correctness, quality and compliance with requirements."
+            "Reviewer — Independent code and spec review."
         }
         MemberRole::Tester => {
-            "Tester — Test design, implementation, execution, regression testing and bug reproduction."
+            "Tester — Integration, regression and verification."
         }
         MemberRole::Designer => {
-            "Image Designer — Image generation from detailed instructions, reference images or creative briefs."
+            "Image Designer — Native image generation from briefs and references."
         }
         MemberRole::Chief | MemberRole::Counsel => "",
     }

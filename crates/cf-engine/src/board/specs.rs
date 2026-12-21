@@ -464,7 +464,7 @@ fn add_portable_warnings(
 }
 
 /// UTF-8 byte budget for the entire context attached to one task delivery.
-pub const TASK_SPEC_CONTEXT_MAX_BYTES: usize = 2048;
+pub const TASK_SPEC_CONTEXT_MAX_BYTES: usize = 2_560;
 const PROJECT_MEMORY_CONTEXT_MAX_ENTRIES: usize = 8;
 const PROJECT_MEMORY_CONTEXT_MAX_BYTES: usize = 1_536;
 
@@ -512,6 +512,7 @@ fn append_spec_context(
     spec: &ProjectSpec,
     criteria: &[SpecCriterion],
     memory: &mut [SpecMemoryEntry],
+    needs: &HashSet<i64>,
     limit: usize,
 ) {
     let _ = write!(
@@ -527,7 +528,10 @@ fn append_spec_context(
         let _ = write!(out, "\n  Objective: {objective}");
     }
 
-    memory.sort_unstable_by_key(|m| std::cmp::Reverse((m.explicit_link, m.record.seq)));
+    memory.sort_unstable_by_key(|m| {
+        let direct = m.record.source_task_id.is_some_and(|id| needs.contains(&id));
+        std::cmp::Reverse((direct, m.record.seq))
+    });
     let mut entries = memory.iter().map(|m| memory_context_row(&m.record)).peekable();
     // Keep room for the highest-priority memory even on a spec with many open criteria.
     const MEMORY_HEADING: &str = "\n  Linked memory:";
@@ -580,6 +584,12 @@ impl Board {
             return Ok(None);
         }
         let ids = self.ledger.task_spec_ids(project.id, task.id)?;
+        let needs: HashSet<_> = self.ledger.task_dependencies_of(task.id)?.into_iter().collect();
+        let mut extra = if !needs.is_empty() || !ids.is_empty() {
+            self.ledger.task_context_memory(project.id, task.id, !ids.is_empty())?
+        } else {
+            Vec::new()
+        };
         let (spec_cmd, memory_cmd) = match channel {
             Channel::Cli => ("`cf4 spec get <slug>`", "`cf4 memory search`"),
             Channel::Mcp => ("`spec_get`", "`memory_search`"),
@@ -595,27 +605,58 @@ impl Board {
                 memory.len()
             };
             let mut out = format!("Project memory context (auto-attached; use {memory_cmd} for details):");
-            let entries = memory.iter().take(PROJECT_MEMORY_CONTEXT_MAX_ENTRIES).map(memory_context_row);
+            let fallback = memory.iter().filter(|m| !m.source_task_id.is_some_and(|id| needs.contains(&id)));
+            let entries = extra.iter().chain(fallback).take(PROJECT_MEMORY_CONTEXT_MAX_ENTRIES).map(memory_context_row);
             context_rows(&mut out, entries, total, "project memory entries", PROJECT_MEMORY_CONTEXT_MAX_BYTES);
             return Ok(Some(out));
         }
 
+        // Assign each record to its first linked spec before counting omissions or reserving tail space.
+        let mut assigned = HashSet::new();
+        let mut linked = Vec::with_capacity(ids.len());
+        for id in ids {
+            let mut memory = self.ledger.spec_current_memory(project.id, id)?;
+            memory.retain(|m| assigned.insert(m.record.seq));
+            linked.push((id, memory));
+        }
+        extra.retain(|m| !assigned.contains(&m.seq));
+
+        // Reserve only what fits in the tail's initial allowance. It can use any spare space below.
+        const EXTRA_HEADING: &str = "\nDependency and project memory:";
+        const MAX_RESERVE: usize = 512;
+        let mut reserve = if extra.is_empty() { 0 } else { EXTRA_HEADING.len() };
+        for record in &extra {
+            reserve = (reserve + memory_context_row(record).len()).min(MAX_RESERVE);
+            if reserve == MAX_RESERVE {
+                break;
+            }
+        }
+
         let mut out = format!("Linked spec context (auto-attached; use {spec_cmd} or {memory_cmd} for details):");
-        // task_spec_ids returns links in spec ID order. Keep each heading together with
-        // its sections, or roll back the entire spec and count it among those omitted.
-        for (index, &id) in ids.iter().enumerate() {
+        // Keep each heading together with its sections or count the entire spec as omitted.
+        let total = linked.len();
+        for (index, (id, mut memory)) in linked.into_iter().enumerate() {
             let Some(spec) = self.ledger.spec_get(project.id, id)? else { continue };
             let criteria = self.ledger.spec_criteria_list(project.id, id)?;
-            let mut memory = self.ledger.spec_current_memory(project.id, id)?;
-            let more = format!("\n(+{} more linked spec(s))", ids.len() - index);
-            let limit = TASK_SPEC_CONTEXT_MAX_BYTES - if index + 1 < ids.len() { more.len() } else { 0 };
+            let more = format!("\n(+{} more linked spec(s))", total - index);
+            let limit = TASK_SPEC_CONTEXT_MAX_BYTES - reserve - if index + 1 < total { more.len() } else { 0 };
             let start = out.len();
-            append_spec_context(&mut out, &spec, &criteria, &mut memory, limit);
+            append_spec_context(&mut out, &spec, &criteria, &mut memory, &needs, limit);
             if out.len() > limit {
                 out.truncate(start);
                 out.push_str(&more);
                 break;
             }
+        }
+        if !extra.is_empty() {
+            out.push_str(EXTRA_HEADING);
+            context_rows(
+                &mut out,
+                extra.iter().map(memory_context_row),
+                extra.len(),
+                "entries",
+                TASK_SPEC_CONTEXT_MAX_BYTES,
+            );
         }
         Ok(Some(out))
     }
@@ -1759,7 +1800,7 @@ mod tests {
         for kind in MemoryKind::ALL {
             memory_of_kind(&t.board, t.project.id, kind, "Note", Some(source.id), None);
         }
-        seed_memory(&t.board, t.project.id, "Unrelated");
+        seed_memory(&t.board, t.project.id, "Repo convention");
         let task = t
             .board
             .task_new_routed_with_options(&t.chief, &t.project, "Follow up", "Check.", MemberRole::Worker, None, opts)
@@ -1770,7 +1811,143 @@ mod tests {
         for tag in ["[decision/test]", "[finding/test]", "[attempt/test · tried]", "[verification/test · fail]"] {
             assert!(context.contains(tag), "{context}");
         }
-        assert!(!context.contains("Unrelated"));
+        assert!(context.contains("Repo convention"));
+    }
+
+    fn shared_prerequisite(criteria_count: usize, records: usize) -> (Team, Task) {
+        let t = team();
+        let task = t.given("Verify", "w1");
+        let build = t.given("Build", "w2");
+        t.board.ledger().task_dependencies_add(task.id, &[build.id]).unwrap();
+        let long = "x".repeat(300);
+        let criteria = vec![SpecCriterionInput { seq: None, text: long.clone() }; criteria_count];
+        let input = NativeSpecCreateInput {
+            slug: "a",
+            title: "A",
+            priority: NativeSpecPriority::High,
+            objective: "",
+            body_md: "",
+            milestones: &[],
+            criteria: &criteria,
+        };
+        t.board.native_spec_create(&t.chief, &t.project, &input).unwrap();
+        t.link("a", &task);
+        t.link("a", &build);
+        for _ in 0..records {
+            memory_record(&t.board, t.project.id, &long, Some(build.id), None);
+        }
+        (t, task)
+    }
+
+    #[test]
+    fn shared_prerequisite_omissions_are_never_reprinted_in_the_tail() {
+        let (t, task) = shared_prerequisite(20, 3);
+        let text = t.board.task_spec_context(&t.project, task.id, Channel::Cli).unwrap().unwrap();
+        assert!(text.len() <= TASK_SPEC_CONTEXT_MAX_BYTES);
+        assert!(text.contains("Open criteria (20/20 remaining)") && text.contains("more open criteria"));
+        assert_eq!(text.matches("\n    M-").count(), 1, "{text}");
+        assert!(text.contains("M-3 [") && text.contains("(+2 more linked memory entries)"), "{text}");
+        assert!(!text.contains("Dependency and project memory:"), "{text}");
+    }
+
+    #[test]
+    fn shared_prerequisite_leaves_room_for_all_criteria_and_a_second_spec() {
+        let (t, task) = shared_prerequisite(10, 1);
+        let title = "B".repeat(180);
+        let input = NativeSpecCreateInput {
+            slug: "b",
+            title: &title,
+            priority: NativeSpecPriority::High,
+            objective: "",
+            body_md: "",
+            milestones: &[],
+            criteria: &[],
+        };
+        t.board.native_spec_create(&t.chief, &t.project, &input).unwrap();
+        t.link("b", &task);
+        let context = || t.board.task_spec_context(&t.project, task.id, Channel::Cli).unwrap().unwrap();
+        let text = context();
+        assert!(text.len() <= TASK_SPEC_CONTEXT_MAX_BYTES);
+        assert_eq!(text.matches("\n    (").count(), 10, "{text}");
+        assert_eq!(text.matches("M-1 [").count(), 1);
+        assert!(text.ends_with(&format!("- b [active · high] — {title}")), "{text}");
+        assert!(!text.contains("(+") && !text.contains("Dependency and project memory:"));
+
+        // The same memory linked again still belongs to a. A short convention only needs its own bytes.
+        t.board.native_spec_link_memory(&t.chief, &t.project, "b", 1).unwrap();
+        seed_memory(&t.board, t.project.id, "Use tabs.");
+        let with_note = context();
+        assert!(with_note.len() <= TASK_SPEC_CONTEXT_MAX_BYTES);
+        assert!(with_note.starts_with(&text) && with_note.ends_with("Use tabs."), "{with_note}");
+        assert_eq!(with_note.matches("M-1 [").count(), 1);
+    }
+
+    #[test]
+    fn linked_context_keeps_prerequisites_and_worker_updates_under_memory_pressure() {
+        let t = team();
+        let ledger = t.board.ledger();
+        let task = t.given("Verify", "w1");
+        let build = t.given("Build", "w2");
+        let prep = ledger.task_add(t.project.id, "Prepare", "b", 1).unwrap();
+        ledger.task_dependencies_add(task.id, &[build.id, prep.id]).unwrap();
+        t.spec("shared");
+        t.link("shared", &task);
+        t.link("shared", &build);
+        for _ in 0..15 {
+            let old = seed_memory(&t.board, t.project.id, &"🦀".repeat(240));
+            t.board.native_spec_link_memory(&t.chief, &t.project, "shared", old.seq).unwrap();
+        }
+        memory_record(&t.board, t.project.id, "Direct outside spec", Some(prep.id), None);
+        memory_record(&t.board, t.project.id, "Direct inside spec", Some(build.id), None);
+        memory_record(&t.board, t.project.id, "Latest linked task", Some(task.id), None);
+        seed_memory(&t.board, t.project.id, "Repository convention");
+        for channel in [Channel::Cli, Channel::Mcp] {
+            let text = t.board.task_spec_context(&t.project, task.id, channel).unwrap().unwrap();
+            assert!(text.len() <= TASK_SPEC_CONTEXT_MAX_BYTES);
+            for summary in ["Direct inside spec", "Direct outside spec", "Latest linked task", "Repository convention"]
+            {
+                assert_eq!(text.matches(summary).count(), 1, "{text}");
+            }
+            assert!(text.find("Direct inside spec").unwrap() < text.find("Latest linked task").unwrap());
+            assert!(text.find("Latest linked task").unwrap() < text.find('🦀').unwrap());
+            let omitted = 15 - text.lines().filter(|row| row.contains('🦀')).count();
+            assert!(omitted > 0 && text.contains(&format!("(+{omitted} more linked memory entries)")), "{text}");
+        }
+        ledger.task_set_blind(task.id, true).unwrap();
+        assert_eq!(t.board.task_spec_context(&t.project, task.id, Channel::Cli).unwrap(), None);
+        ledger.task_clear_blind_for_test(task.id).unwrap();
+        assert_eq!(t.board.task_spec_context(&t.project, task.id, Channel::Mcp).unwrap(), None);
+    }
+
+    #[test]
+    fn unlinked_context_promotes_older_direct_needs_before_project_scope_without_duplicates() {
+        let t = team();
+        let task = t.given("Verify", "w1");
+        let build = t.given("Build", "w2");
+        t.board.ledger().task_dependencies_add(task.id, &[build.id]).unwrap();
+        for summary in ["Older prerequisite", "Newer prerequisite"] {
+            memory_record(&t.board, t.project.id, summary, Some(build.id), None);
+        }
+        seed_memory(&t.board, t.project.id, "Project convention");
+        for i in 1..=12 {
+            memory_record(&t.board, t.project.id, &format!("Other {i}"), Some(task.id), None);
+        }
+        let text = t.board.task_spec_context(&t.project, task.id, Channel::Mcp).unwrap().unwrap();
+        let rows: Vec<_> = text.lines().filter_map(|row| row.split_once("] ").map(|(_, summary)| summary)).collect();
+        assert_eq!(
+            rows,
+            [
+                "Newer prerequisite",
+                "Older prerequisite",
+                "Project convention",
+                "Other 12",
+                "Other 11",
+                "Other 10",
+                "Other 9",
+                "Other 8"
+            ]
+        );
+        assert!(text.ends_with("(+7 more project memory entries)"));
     }
 
     #[test]
@@ -1836,7 +2013,7 @@ mod tests {
         }
         for channel in [Channel::Cli, Channel::Mcp] {
             let context = t.board.task_spec_context(&t.project, task.id, channel).unwrap().unwrap();
-            assert!(context.len() <= 2048, "{context}");
+            assert!(context.len() <= TASK_SPEC_CONTEXT_MAX_BYTES, "{context}");
             let shown = context.matches("\n    (").count() - context.matches("\n    (+").count();
             assert!(shown > 0);
             assert!(context.contains(&format!("(+{} more open criteria)", 20 - shown)), "{context}");
@@ -1848,6 +2025,15 @@ mod tests {
                 assert!(line.len() <= 240, "{line}");
             }
         }
+
+        for _ in 0..10 {
+            seed_memory(&t.board, t.project.id, &"🦊".repeat(250));
+        }
+        let text = t.board.task_spec_context(&t.project, task.id, Channel::Cli).unwrap().unwrap();
+        assert!(text.len() <= TASK_SPEC_CONTEXT_MAX_BYTES);
+        let shown = text.lines().filter(|row| row.contains('🦊')).count();
+        assert!((2..10).contains(&shown), "{text}");
+        assert!(text.ends_with(&format!("(+{} more entries)", 10 - shown)), "{text}");
     }
 
     #[test]
@@ -1906,17 +2092,17 @@ mod tests {
         t.board.memory_withdraw(&Caller::Person, &t.project, withdrawn.seq).unwrap();
         let derived = memory_record(&t.board, t.project.id, "Task\n finding.", Some(built.id), None);
         let context = |channel| t.board.task_spec_context(&t.project, built.id, channel).unwrap().unwrap();
-        // Only open criteria and current memory, newest explicit links before task-derived records.
+        // Only open criteria and current memory, newest first regardless of link provenance.
         let body = format!(
             "\n- evidence [active · high] — Evidence\
              \n  Open criteria (2/3 remaining):\
              \n    (2) Safe under load [recheck]\
              \n    (3) Small\
              \n  Linked memory:\
+             \n    M-{} [verification/test · fail] Task finding.\
              \n    M-{} [verification/test · fail] Newer finding.\
-             \n    M-{} [verification/test · fail] Current finding.\
-             \n    M-{} [verification/test · fail] Task finding.",
-            newer.seq, current.seq, derived.seq
+             \n    M-{} [verification/test · fail] Current finding.",
+            derived.seq, newer.seq, current.seq
         );
         for (channel, hint) in [
             (Channel::Cli, "`cf4 spec get <slug>` or `cf4 memory search`"),

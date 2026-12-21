@@ -105,6 +105,15 @@ pub fn result_body_with_outcome(task: &str, result: &str, outcome: TaskOutcome) 
     }
 }
 
+/// Only the owner's notice carries the saved handle. Keep the task result and finish reply unchanged.
+pub(crate) fn result_notice(task: &str, result: &str, outcome: TaskOutcome, memory_seq: Option<i64>) -> String {
+    let mut body = result_body_with_outcome(task, result, outcome);
+    if let Some(seq) = memory_seq {
+        body.push_str(&format!("\nSaved memory: {}", cf_proto::memory::memory_label(seq)));
+    }
+    body
+}
+
 const CANCELLED_BUT: &str = " was cancelled, but ";
 const FINISHED_PARTIAL_BUT: &str = " finished with outcome partial, but ";
 const FINISHED_BLOCKED_BUT: &str = " finished with outcome blocked, but ";

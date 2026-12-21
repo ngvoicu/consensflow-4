@@ -823,9 +823,9 @@ fn designer_reports_are_kept_as_written(scene: &Scene) {
 fn designer_is_told_to_generate_natively_or_ask(scene: &Scene) {
     let brief = scene.out("d1-role.txt");
     for told in [
-        "Use Codex's built-in image generation tool on Codex and the built-in\n`image-generator` subagent on Antigravity.",
-        "If native generation is unavailable or fails, stop, report the reason and\nask your delegator how to proceed.",
-        "Do not silently substitute code, SVG,\ncanvas or browser rendering, and never report success on failure.",
+        "Use only native image generation.",
+        "If unavailable or unsuccessful, stop, report why and ask your delegator how to proceed.",
+        "Never claim success or substitute code, SVG, canvas or browser rendering on failure.",
     ] {
         assert!(brief.contains(told), "{told:?} in {brief}");
     }

@@ -1784,10 +1784,7 @@ fn handover_preserves_quoted_past_reply_distinct_from_live_board_status() {
         ),
         "{handover}"
     );
-    assert!(
-        handover.contains("Quoted last reply from earlier session (historical, not current board status):"),
-        "{handover}"
-    );
+    assert!(handover.contains("Last reply from earlier session:"), "{handover}");
     assert!(handover.contains("check the live board for current task and member status"), "{handover}");
     let open_section = handover.split("What is open on the board now:\n").nth(1).expect("open section");
     assert!(open_section.contains("Polish bar") && open_section.contains("@fe1's result waits"), "{open_section}");

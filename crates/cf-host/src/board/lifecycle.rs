@@ -2960,8 +2960,9 @@ impl BoardRuntime {
         let channel = if supports_mcp { "mcp" } else { "cli" };
         let browser_enabled = !role_in.is_counsel()
             && cap_plan.launch.browser_effective == cf_proto::HarnessEffectiveIntegration::ConsensFlow;
+        let blind_task = self.key_is_blind_task(key.task);
         let computer_enabled = !role_in.is_counsel()
-            && !self.key_is_blind_task(key.task)
+            && !blind_task
             && cap_plan.launch.computer_effective == cf_proto::HarnessEffectiveIntegration::ConsensFlow;
         // Issue an opaque revocable per-run grant (`ARCH-02`) bound to `(member.id, key.task, gen)`
         // so a worker terminal can neither forge a sibling task's pass nor call the board after
@@ -3018,7 +3019,13 @@ impl BoardRuntime {
         let (mut brief, rules_read) = self.role_brief_read_with(
             member,
             &held,
-            BriefOptions { role: role_in, channel: channel_of(supports_mcp), browser_enabled, computer_enabled },
+            BriefOptions {
+                role: role_in,
+                channel: channel_of(supports_mcp),
+                browser_enabled,
+                computer_enabled,
+                blind_task,
+            },
         );
         let brief_revision = fnv1a_64(brief.as_bytes());
         if imported.is_some() {
@@ -3848,10 +3855,10 @@ mod tests {
             assert!(rec.agent_env.contains(&("CF4_BROWSER_USE".to_owned(), "consensflow".to_owned())));
             assert!(rec.mcp_env.contains(&("CF4_BROWSER_USE".to_owned(), "consensflow".to_owned())));
             assert_eq!(wait_dump(rec.env_dump).await, "consensflow");
-            assert!(rec.role_brief.contains("- `browser` — Control the host's CF4-managed browser"));
+            assert!(rec.role_brief.contains("- `browser` — Control the CF4 browser"));
             assert!(!rec.role_brief.contains("cf4 browser"));
             let live_brief = role_read_brief(&grant);
-            assert!(live_brief.contains("- `browser` — Control the host's CF4-managed browser"));
+            assert!(live_brief.contains("- `browser` — Control the CF4 browser"));
             assert!(!live_brief.contains(text::BRIEF_REPLACES_EARLIER));
             stop_pane(key, &pane_id);
         }
@@ -3945,7 +3952,7 @@ mod tests {
             assert!(rec.agent_env.contains(&("CF4_BROWSER_USE".to_owned(), "consensflow".to_owned())));
             assert!(rec.mcp_env.contains(&("CF4_BROWSER_USE".to_owned(), "consensflow".to_owned())));
             assert_eq!(wait_dump(rec.env_dump).await, "consensflow");
-            assert!(rec.role_brief.contains("- `browser` — Control the host's CF4-managed browser"));
+            assert!(rec.role_brief.contains("- `browser` — Control the CF4 browser"));
             assert_eq!(
                 rt.caller_effective_browser(codex_gh.id, key.task),
                 Some(cf_proto::HarnessEffectiveIntegration::ConsensFlow)

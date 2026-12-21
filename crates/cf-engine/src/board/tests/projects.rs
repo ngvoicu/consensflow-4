@@ -16,12 +16,9 @@ fn a_coordinator_is_told_only_of_the_roles_its_team_holds_and_when_to_ask_for_ea
     assert_eq!(
         available(&brief),
         [
-            "- Worker — General implementation, bug fixes, integration, scripts and documentation.",
-            "- Architect / Advisor — Research, option analysis, architecture, system design, technical \
-                 specifications, and design recommendations (research, analysis, and advice stay read-only by \
-                 default; may write design documents, schemas, contracts, and module skeletons on design work \
-                 unless restricted; Worker or Frontend handle implementation).",
-            "- Tester — Test design, implementation, execution, regression testing and bug reproduction.",
+            "- Worker — Implementation, fixes, integration and docs.",
+            "- Architect / Advisor — Research and advice are read-only by default. May write design artifacts unless restricted.",
+            "- Tester — Integration, regression and verification.",
         ],
         "{brief}"
     );

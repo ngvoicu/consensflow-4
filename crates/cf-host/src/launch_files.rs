@@ -238,8 +238,19 @@ mod tests {
                 }
             }
         }
-        // The escapes' longest briefs do pass it: both fallbacks are taken here, not only named.
-        assert!(past > 0, "{longest:?}");
+        // Even with worst-case escaped rules, built-in briefs may now fit inside `ANSWER_MOST`.
+        // Exercise both overflow fallback paths explicitly with a synthetic oversized brief too.
+        for channel in [cf_engine::text::Channel::Cli, cf_engine::text::Channel::Mcp] {
+            let oversized = "x".repeat(ANSWER_MOST + 64);
+            assert!(answer(&oversized).len() > ANSWER_MOST);
+            let instead = cf_engine::text::role_brief_too_long_for_a_hook(channel);
+            let live = answer_to(start, &oversized, instead).unwrap();
+            let muse = cf_harness::Muse.launch(&member_launch(cf_proto::MemberRole::Chief, &oversized, &server, &env));
+            let role_file = muse.files.iter().any(|file| file.path.ends_with("role.md"));
+            assert!(live.len() <= ANSWER_MOST);
+            assert_eq!(live, answer(instead));
+            assert!(!muse.briefed && !role_file);
+        }
         eprintln!("the longest role's hook answer by rules and channel (of {ANSWER_MOST}): {longest:?}; {past} past");
     }
 

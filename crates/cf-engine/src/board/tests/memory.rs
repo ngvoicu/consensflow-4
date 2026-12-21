@@ -365,6 +365,10 @@ fn atomic_task_finish_memory_contributions_validate_before_mutating() {
     assert_eq!(rows[0].verdict, Some(MemoryVerdict::Fail));
     assert_eq!(rows[0].basis, MemoryBasis::Observed);
     assert_eq!(rows[0].source_task_id, Some(t1.id));
+    assert_eq!(done.result.as_deref(), Some("Reproduced expiry failure."));
+    let notice =
+        l.board.inbox(&l.chief, &l.project).unwrap().into_iter().find(|m| m.kind == MessageKind::Result).unwrap();
+    assert_eq!(notice.body, format!("T-{} is done: Reproduced expiry failure.\nSaved memory: M-1", t1.id));
 
     l.board.accepted(t1.id).unwrap();
     assert_eq!(l.board.ledger().memory_list_project(l.project.id).unwrap().len(), 1);

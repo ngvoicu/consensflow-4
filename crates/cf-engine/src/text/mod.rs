@@ -150,6 +150,55 @@ mod tests {
     use crate::Trouble;
     use cf_proto::MessageKind;
 
+    #[test]
+    fn standard_cli_briefs_stay_compact() {
+        // Preserve the 25% reduction from the original fully staffed CLI briefs.
+        for (name, role, baseline) in [("chief", MemberRole::Chief, 7_583), ("w1", MemberRole::Worker, 3_866)] {
+            let brief = role_brief(name, role, &MemberRole::ALL, Channel::Cli);
+            assert!(brief.len() <= baseline * 3 / 4, "{name} brief is {} bytes", brief.len());
+            println!("{name} brief is {} bytes", brief.len());
+        }
+    }
+
+    #[test]
+    fn blind_briefs_describe_only_allowed_operations_and_options() {
+        for channel in [Channel::Cli, Channel::Mcp] {
+            for role in MemberRole::TAKING {
+                let brief = task_role_brief("m1", role, &[], channel, true, false, true);
+                for cmd in commands_for(role, true) {
+                    let name = match (channel, cmd.op) {
+                        (Channel::Mcp, _) => cmd.op,
+                        (Channel::Cli, "task_finish") => "cf4 task finish",
+                        (Channel::Cli, "memory_save") => "cf4 memory save",
+                        (Channel::Cli, "spec_get") => "cf4 spec get <slug>`",
+                        (Channel::Cli, "browser") => "cf4 browser <open|inspect|",
+                        (Channel::Cli, _) => cmd.cli,
+                    };
+                    let allowed = !matches!(cmd.op, "memory_search" | "memory_withdraw" | "spec_list");
+                    assert_eq!(brief.contains(&format!("- `{name}")), allowed, "{brief}");
+                }
+                for denied in [
+                    "memory_search",
+                    "memory_withdraw",
+                    "spec_list",
+                    "cf4 memory search",
+                    "cf4 memory withdraw",
+                    "cf4 spec list",
+                    "supersedes",
+                    "--section",
+                    "--full",
+                    "request-login",
+                    "diagnose",
+                    "request login",
+                ] {
+                    assert!(!brief.contains(denied), "unexpected {denied}: {brief}");
+                }
+                assert!(brief.contains("Read linked spec's neutral objective and criteria."), "{brief}");
+                assert!(brief.contains("Control the isolated CF4 browser."), "{brief}");
+            }
+        }
+    }
+
     /// Full rendered-prompt matrix covering every role × channel × team shape
     /// (`ARCH-20`, `ARCH-22`, `CCB-19`, single-interface A3).
     #[test]
@@ -493,9 +542,9 @@ mod tests {
         let cli = role_brief("chief", MemberRole::Chief, held, Channel::Cli);
         assert!(cli.contains("[--tier <t>] [--role <r>] [--needs <T-12,T-19>] [--after <T-n>]"), "{cli}");
         let mcp = role_brief("chief", MemberRole::Chief, held, Channel::Mcp);
-        assert!(cli.contains("Pass `--spec <slug>` to link Native Specs before dispatch."));
+        assert!(cli.contains("Link tasks before dispatch"));
         assert!(cli.contains("[--spec <slug[,slug...]>]"));
-        assert!(mcp.contains("Pass `specs` to link Native Specs before dispatch."));
+        assert!(mcp.contains("`specs` for links, `needs` for dependencies"));
         assert!(!mcp.contains("--spec"));
         assert!(mcp.contains("- `task_new` — "), "{mcp}");
         for brief in [&cli, &mcp] {
@@ -1142,11 +1191,9 @@ mod tests {
             let brief = role_brief("ad1", role, &[], Channel::Cli);
             for kept in [
                 "You are **@ad1**, an Architect / Advisor on this project.",
-                "Research the request independently using relevant code, documentation and external sources.",
-                "Compare options, challenge assumptions when warranted, and recommend a design with supporting evidence, trade-offs and risks.",
-                "Keep research, analysis, and advice read-only by default.",
-                "When assigned architectural or system design work, you may write design documents, schemas, contracts, and module skeletons where useful.",
-                "Explicit task restrictions always win, and Worker or Frontend handle implementation.",
+                "Research independently.",
+                "Compare options and recommend a design with evidence, trade-offs and risks.",
+                "Specify contracts, invariants and pitfalls.",
             ] {
                 assert!(brief.contains(kept), "{role:?} missing {kept:?}:\n{brief}");
             }
@@ -1158,12 +1205,18 @@ mod tests {
         for channel in [Channel::Cli, Channel::Mcp] {
             let brief = role_brief("chief", MemberRole::Chief, &MemberRole::ALL, channel);
             for phrase in [
-                "Handle work directly",
-                "Parallelize independent work",
-                "Review each Done result",
-                "accept it or request rework",
-                "Link tasks and CF4 Memory",
-                "accept criteria only after verification",
+                "Fix low-risk issues in 1–2 files directly",
+                "Use Architect only for unresolved design choices or risks",
+                "Split parallel work by exclusive paths",
+                "(on informed tasks) relevant memory handles",
+                "Give blind tasks neutral criteria and spec slugs only.",
+                "Linked tasks contribute memory automatically. Save only new decisions.",
+                "When review and testing are warranted, launch a blind Reviewer",
+                "static, read-only diff review in parallel with Tester",
+                "one full suite",
+                "Check each Done result, diff and evidence against the brief",
+                "Accept or request specific rework",
+                "verify criteria before acceptance",
             ] {
                 assert_eq!(brief.matches(phrase).count(), 1, "{brief}");
             }
@@ -1176,9 +1229,9 @@ mod tests {
     fn approved_inbox_help_tells_coordinators_of_grouped_reads() {
         for role in MemberRole::ALL {
             let what = if role.coordinates() {
-                "Read your inbox when notified (one read per turn; same-task notes and result may arrive together)."
+                "Read once per turn. Same-task notes and result may arrive together."
             } else {
-                "Read your next unread message (one per turn)."
+                "Read one message per turn."
             };
             for (channel, how) in [(Channel::Cli, "cf4 inbox"), (Channel::Mcp, "inbox_read")] {
                 let commands = render_commands(role, channel);
@@ -1205,15 +1258,12 @@ mod tests {
     #[test]
     fn approved_available_roles_name_only_the_staffed_roles_with_their_descriptions() {
         let approved = [
-            "- Worker — General implementation, bug fixes, integration, scripts and documentation.",
-            "- Frontend — UI/UX implementation, visual design, styling and interactions.",
-            "- Architect / Advisor — Research, option analysis, architecture, system design, technical specifications, \
-             and design recommendations (research, analysis, and advice stay read-only by default; may write design \
-             documents, schemas, contracts, and module skeletons on design work unless restricted; Worker or Frontend \
-             handle implementation).",
-            "- Reviewer — Independent review of code, design, correctness, quality and compliance with requirements.",
-            "- Tester — Test design, implementation, execution, regression testing and bug reproduction.",
-            "- Image Designer — Image generation from detailed instructions, reference images or creative briefs.",
+            "- Worker — Implementation, fixes, integration and docs.",
+            "- Frontend — UI design and implementation.",
+            "- Architect / Advisor — Research and advice are read-only by default. May write design artifacts unless restricted.",
+            "- Reviewer — Independent code and spec review.",
+            "- Tester — Integration, regression and verification.",
+            "- Image Designer — Native image generation from briefs and references.",
         ];
         let (worker, architect, tester) = (approved[0], approved[2], approved[4]);
         let full = approved.join("\n");
@@ -1263,33 +1313,13 @@ mod tests {
             }
         }
         let worker = role_brief("w1", MemberRole::Worker, &[], Channel::Cli);
-        assert!(
-            worker.starts_with(
-                "You are **@w1**, a Worker on this project.\n\
-                 - Complete the assigned task according to its requirements.\n\
-                 - Favor simple, maintainable solutions.\n\
-                 - Verify your work and report what changed, how you verified it and any remaining issues.\n\n\
-                 ## Workflow\n"
-            ),
-            "{worker}"
-        );
+        assert!(worker.contains("Run fast checks on touched crates or modules."), "{worker}");
+        assert!(worker.contains("Save full workspace suites for final verification unless asked."), "{worker}");
+        let reviewer = role_brief("r1", MemberRole::Reviewer, &[], Channel::Cli);
+        assert!(reviewer.contains("Run slow suites only to reproduce a specific suspected issue."));
+        let tester = role_brief("t1", MemberRole::Tester, &[], Channel::Cli);
+        assert!(tester.contains("When assigned final verification, run the full workspace suite once."));
     }
-
-    /// The Image Designer's approved prompt, its line breaks as approved. It names each harness's own
-    /// image generation and what to do without it: a shorter prompt that named neither had
-    /// Antigravity draw with code instead (m-3709).
-    const DESIGNER_PROMPT: &str = "the Image Designer on this project.\n\n\
-        Generate images according to the brief and provided references.\n\
-        Use your creative judgment for unspecified details.\n\n\
-        Use Codex's built-in image generation tool on Codex and the built-in\n\
-        `image-generator` subagent on Antigravity.\n\n\
-        If native generation is unavailable or fails, stop, report the reason and\n\
-        ask your delegator how to proceed. Do not silently substitute code, SVG,\n\
-        canvas or browser rendering, and never report success on failure.\n\n\
-        Save images to the requested paths or under `images/`\n\
-        by default. If the generator saves elsewhere, copy the result to the\n\
-        requested path. Converting the native result to a requested format\n\
-        (including WebP) is permitted. Report the saved file paths.\n\n## Workflow\n";
 
     /// In either channel and in the Settings preview.
     #[test]
@@ -1300,19 +1330,25 @@ mod tests {
             prompts.push(("img", role_brief("img", MemberRole::Designer, &[], channel)));
         }
         for (name, prompt) in prompts {
-            assert!(prompt.starts_with(&format!("You are **@{name}**, {DESIGNER_PROMPT}")), "{prompt}");
-            for gone in ["drawing order", "appends file type"] {
+            assert!(prompt.starts_with(&format!("You are **@{name}**, the Image Designer")), "{prompt}");
+            for required in [
+                "Use only native image generation",
+                "stop, report why and ask your delegator",
+                "Never claim success or substitute code, SVG, canvas or browser rendering on failure",
+                "Save or copy results to the requested paths (default `images/`)",
+                "including WebP. Report saved paths",
+            ] {
+                assert!(prompt.contains(required), "missing {required:?}: {prompt}");
+            }
+            for gone in ["Codex", "Antigravity", "drawing order", "appends file type"] {
                 assert!(!prompt.contains(gone), "{gone:?}:\n{prompt}");
             }
         }
     }
 
     const BRIEF_BULLET: &str = "Give each task a concise, self-contained brief";
-    /// Every task-taking role's finish bullet (updated per m-4330).
-    const FINISH_BULLET: &str = "\n- Keep the board result short and self-contained. Lead with the outcome, \
-        blockers and any decision needed. Include key evidence, what you verified and remaining risks. Put lengthy \
-        analysis, logs or tables in a scratch file accessible to the recipient and include its path. Keep everything \
-        needed for a decision in the message.\n";
+    const FINISH_BULLET: &str = "\n- Lead with the outcome, blockers and decisions needed. Summarize changes, \
+        evidence, checks and risks. Share a scratch file path for long contracts, tables or logs.\n";
 
     #[test]
     fn approved_briefs_are_concise_and_reports_lead_with_the_outcome() {
@@ -1326,14 +1362,12 @@ mod tests {
             let coordinates = matches!(role, MemberRole::Chief);
             for prompt in prompts {
                 assert_eq!(prompt.matches(BRIEF_BULLET).count(), usize::from(coordinates), "{role:?}:\n{prompt}");
-                for cue in ["to route work", "to continue a session", "Keep Native Specs current"] {
+                for cue in ["Route by role and tier", "to continue a session", "Keep Native Specs current"] {
                     assert_eq!(prompt.matches(cue).count(), usize::from(coordinates), "{role:?}:\n{prompt}");
                 }
                 let finishes = usize::from(role.takes_tasks());
                 assert_eq!(prompt.matches(FINISH_BULLET).count(), finishes, "{role:?}:\n{prompt}");
-                for cue in
-                    ["On non-blind tasks, check attached spec and memory context", "save a concise CF4 Memory note"]
-                {
+                for cue in ["On non-blind tasks, check attached specs and memory", "Save reusable decisions"] {
                     assert_eq!(prompt.matches(cue).count(), finishes, "{role:?}:\n{prompt}");
                 }
                 for gone in [
@@ -1360,15 +1394,9 @@ mod tests {
         }
     }
 
-    /// Counsel's last "How you work" bullets, as approved (m-3215): it keeps its own sources up to
-    /// date, and never changes the project.
     const COUNSEL_NEVER_MODIFIES: &str =
         "\n- Never modify the project's files, implementation, repository state, tasks or team configuration.\n";
 
-    /// Counsel's approved prompt in the Settings preview and in its real brief in either channel: its
-    /// opening, its own sources but never the project, the approval bullet last in Communication and
-    /// one sub-agent guard; with the shared rule in `built.all` (and in live briefs once, not in
-    /// Counsel's Settings preview).
     #[test]
     fn approved_counsel_prompt_ends_communication_with_the_approval_bullet() {
         let built = built_in_role_prompts();
@@ -1383,19 +1411,12 @@ mod tests {
             assert!(
                 prompt.starts_with(&format!(
                     "You are **@{name}**, the user's private and independent advisor on this project.\n\n\
-                     ## How you work\n\n- Help the user understand, evaluate and improve the project and the team's work.\n"
+                     ## How you work\n\n- Check Native Specs and CF4 Memory"
                 )),
                 "{prompt}"
             );
-            assert!(
-                prompt.contains(&format!(
-                    "\n- Proactively identify overlooked problems, risks and opportunities for improvement.\n\
-                     - Be candid, concise and constructive.\n\
-                     - You may independently maintain and synchronize your knowledge sources, reference repositories \
-                     and indexes as needed.{COUNSEL_NEVER_MODIFIES}\n## Communication\n"
-                )),
-                "{prompt}"
-            );
+            assert!(prompt.contains("Challenge assumptions") && prompt.contains(COUNSEL_NEVER_MODIFIES));
+            assert!(!prompt.contains("synchronize your knowledge sources"));
             assert_eq!(
                 prompt.matches(SHARED_ALL_RULE).count(),
                 usize::from(channel.is_some()),
@@ -1407,9 +1428,7 @@ mod tests {
             assert_eq!(
                 section(&prompt, "## Communication").as_deref(),
                 Some(
-                    "## Communication\n\n- Communicate directly with the user.\n\
-                     - The Chief may send you messages directly. Evaluate them independently and bring relevant \
-                     information to the user's attention.\n\
+                    "## Communication\n\n- Evaluate the Chief's messages independently and flag relevant information to the user.\n\
                      - All messages to the Chief, including replies, require user approval. Never report a draft as \
                      delivered before approval."
                 ),
@@ -1787,9 +1806,7 @@ mod tests {
         let available = section(&coord, "## Available roles").expect("Available roles section");
         assert!(
             available.contains("read-only by default")
-                && available.contains("design documents, schemas, contracts, and module skeletons")
-                && available.contains("unless restricted")
-                && available.contains("Worker or Frontend handle implementation"),
+                && available.contains("write design artifacts unless restricted"),
             "coordinator Available roles out of sync:\n{available}"
         );
     }
@@ -1798,16 +1815,12 @@ mod tests {
     /// command scoping render accurately across roles and both CLI and MCP channels.
     #[test]
     fn memory_when_to_use_cues_and_browser_command_scoping_across_roles_and_channels() {
-        const SEARCH_CUE: &str = "Search this project's CF4 Memory for prior decisions, conventions, failure causes, \
-            or earlier findings when relevant to your current work";
-        const SAVE_CUE: &str = "Save a project-scoped CF4 Memory entry for reusable decisions, verified findings, \
-            constraints, or failed attempts worth remembering across tasks";
+        const SEARCH_CUE: &str = "Search project memory, optionally including history.";
+        const SAVE_CUE: &str = "Save ≤1024 bytes. Exclude secrets and diagnostics.";
         const BROWSER_CLI: &str = "cf4 browser \
             <open|inspect|click|fill|fill-fields|press|wait|select-tab|close-tab|close-session|request-login|diagnose> ...";
-        const BROWSER_WHAT: &str = "Control the host's CF4-managed browser (isolated by default, or authenticated \
-            when opened by the user) and run allowlisted diagnostics; when a site needs the user's sign-in, request \
-            login (opens the CF4 browser for the user and returns at once; after the board note arrives, verify \
-            access with open and inspect before reporting success).";
+        const BROWSER_WHAT: &str =
+            "Control the CF4 browser (isolated by default) or run diagnostics. For sign-in, request login, await the board note, then verify access with open and inspect.";
 
         let held = &[MemberRole::Chief, MemberRole::Worker, MemberRole::Architect];
         let roles = [
@@ -1864,18 +1877,7 @@ mod tests {
                         usize::from(!is_counsel),
                         "{role:?}/{channel:?}/browser={browser_enabled} save cue count:\n{brief}"
                     );
-                    assert!(
-                        brief.contains("lexical search with strict filters")
-                            && brief.contains("superseded, withdrawn, and cancelled")
-                            && brief.contains("never raw board history")
-                            && brief.contains("denied on blind or unclassified tasks"),
-                        "{role:?}/{channel:?} lost memory_search facts:\n{brief}"
-                    );
                     if !is_counsel {
-                        assert!(
-                            brief.contains("plain-text summary <= 1024 bytes; keep secrets and diagnostics out"),
-                            "{role:?}/{channel:?} lost memory_save facts:\n{brief}"
-                        );
                         let withdraw_marker = match channel {
                             Channel::Cli => "cf4 memory withdraw <M-n>",
                             Channel::Mcp => "- `memory_withdraw` — ",

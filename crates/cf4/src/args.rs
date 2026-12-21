@@ -18,7 +18,9 @@ For an agent on the team
   cf4 role                            read your live role brief and team capabilities
   cf4 task show [T-n]                 read the task you hold (or a named task) again
   cf4 task finish [T-n] [--outcome success|partial|blocked]
-                  [--memory <kind> --topic <t> [--summary \"<text>\"] [--basis reported|observed]
+                  [--memory decision|finding|attempt|verification
+                   --topic requirement|choice|change|risk|test|gap
+                   [--summary \"<text>\"] [--basis reported|observed]
                    [--limitation unknown|partial|sample|environment|none_stated]
                    [--verdict pass|fail|inconclusive|not_run]
                    [--attempt tried|failed|succeeded|cancelled]
@@ -34,7 +36,9 @@ For an agent on the team
                                       max 20; --history includes superseded, withdrawn, and cancelled
                                       memory entries alongside current memory, never raw board history;
                                       denied on blind or unclassified tasks)
-  cf4 memory save --kind <k> --topic <t> [--summary \"<text>\" | --summary - | --file <path>]
+  cf4 memory save --kind decision|finding|attempt|verification
+                  --topic requirement|choice|change|risk|test|gap
+                  [--summary \"<text>\" | --summary - | --file <path>]
                   [--basis reported|observed]
                   [--limitation unknown|partial|sample|environment|none_stated]
                   [--verdict pass|fail|inconclusive|not_run]

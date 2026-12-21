@@ -177,9 +177,7 @@ pub fn handover_body(h: &Handover<'_>) -> String {
                 }
             }
             if let Some(reply) = term.last_reply {
-                out.push_str(&format!(
-                    "- Quoted last reply from earlier session (historical, not current board status): \"{reply}\"\n"
-                ));
+                out.push_str(&format!("- Last reply from earlier session: \"{reply}\"\n"));
             }
         }
     }
