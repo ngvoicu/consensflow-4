@@ -142,8 +142,8 @@ pub const MACOS_SCREEN_RECORDING_PANE_URL: &str =
     "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture";
 
 /// Parses a macOS `kern.osproductversion` string (e.g. `"27.3"` or `"15.4.1"`) into `(major, minor)`.
-#[cfg(any(target_os = "macos", test))]
-pub(crate) fn parse_macos_major_minor(raw: &str) -> Option<(u32, u32)> {
+#[cfg(target_os = "macos")]
+fn parse_macos_major_minor(raw: &str) -> Option<(u32, u32)> {
     let parts = crate::desktop_feed::parse_os_version(raw.trim()).ok()?;
     match parts.as_slice() {
         [major, minor, _] => Some((*major, *minor)),

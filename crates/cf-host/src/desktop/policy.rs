@@ -28,9 +28,15 @@ pub const FEATURE_GUARDED_INPUT: &str = "guarded-input";
 pub const ALL_REVIEWED_FEATURES: &[&str] =
     &[FEATURE_SAFE_FIND_STDIN, FEATURE_TARGET_VERIFY, FEATURE_CONTAINED_SCREENSHOT, FEATURE_GUARDED_INPUT];
 
-pub fn reviewed_features(features: &[String]) -> bool {
-    features.len() == ALL_REVIEWED_FEATURES.len()
-        && ALL_REVIEWED_FEATURES.iter().all(|expected| features.iter().any(|name| name == expected))
+/// Validate the exact platform feature set. Linux retains the existing externally provisioned
+/// helper contract. Windows Phase 1 has no reviewed target, capture or input guards.
+pub fn reviewed_features_for_os(os: &str, features: &[String]) -> bool {
+    let required = match os {
+        "macos" | "linux" => ALL_REVIEWED_FEATURES,
+        "windows" => &[FEATURE_SAFE_FIND_STDIN],
+        _ => return false,
+    };
+    features.len() == required.len() && required.iter().all(|expected| features.iter().any(|name| name == expected))
 }
 
 /// Parsed set of reviewed helper capabilities from `agent-desktop.manifest.json` (and self-test).
@@ -431,6 +437,31 @@ mod tests {
             reason: None,
             remediation: None,
         }
+    }
+
+    #[test]
+    fn windows_interactive_only_exposes_semantic_window_operations() {
+        let names = [FEATURE_SAFE_FIND_STDIN.to_owned()];
+        assert!(reviewed_features_for_os("windows", &names));
+        assert!(!reviewed_features_for_os("macos", &names));
+        let windows = OsPreflight { session_class: "windows-interactive".into(), ..mac_preflight(None, None) };
+        let features = HelperFeatures::from_manifest(Some(REVIEWED_PATCH_REVISION), &names);
+        let available = derive_availability(&windows, true, &features, false);
+        assert_eq!(
+            available.operations,
+            [
+                DesktopOpKind::ListApps,
+                DesktopOpKind::ListWindows,
+                DesktopOpKind::InspectWindow,
+                DesktopOpKind::InvokeControl,
+                DesktopOpKind::SetText,
+                DesktopOpKind::Scroll,
+            ]
+        );
+        assert_eq!(available.surfaces, [DesktopSurface::Window]);
+        assert!(!available.rooted);
+        assert!(available.keys.is_empty() && available.hotkeys.is_empty() && available.gestures.is_empty());
+        assert!(derive_availability(&windows, true, &features, true).operations.is_empty());
     }
 
     #[test]

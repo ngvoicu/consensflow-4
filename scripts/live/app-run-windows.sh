@@ -5,8 +5,9 @@
 #
 #   WINDOWS_HOST=zeewin2 scripts/live/app-run.sh pi
 #
-# It builds cf-desktop.exe (with the test door), cf-host.exe and cf4.exe here for 64-bit Windows
-# with mingw-w64, and copies them, WebView2Loader.dll, Microsoft's console host
+# It builds cf-desktop.exe (with the test door), cf-host.exe, cf4.exe and agent-desktop.exe here
+# for 64-bit Windows with mingw-w64, and copies them, the manifest and third-party notices,
+# WebView2Loader.dll, Microsoft's console host
 # (scripts/live/windows-conpty.sh) and scripts/live/windows-app/*.ps1 into
 # %LOCALAPPDATA%\Temp\cf4-win-app\bin there. Each run has a folder of its own beside it, with
 # the window's home and the project.
@@ -34,6 +35,7 @@
 
 WIN=$WINDOWS_HOST
 WTARGET=x86_64-pc-windows-gnu
+WREL=$ROOT/target/$WTARGET/release
 # A PowerShell command on the Windows machine; its output with Windows' line ends taken out, and
 # its exit code kept: without pipefail a pipeline ends with its last command's code (tr's 0), and
 # a host that was gone seemed to answer (scripts/live/tests/app-run-windows.sh). In a subshell, so
@@ -53,12 +55,17 @@ case "$HARNESS" in
   pi) EFFORT=${EFFORT:-low} ;;
 esac
 
-build_all() {
-  (cd "$ROOT" && CARGO_TARGET_X86_64_PC_WINDOWS_GNU_LINKER=x86_64-w64-mingw32-gcc cargo build -q --release --target "$WTARGET" -p cf-host -p cf4)
+build_all() (
+  export CARGO_TARGET_X86_64_PC_WINDOWS_GNU_LINKER=x86_64-w64-mingw32-gcc
+  export CC_x86_64_pc_windows_gnu=x86_64-w64-mingw32-gcc
+  export AR_x86_64_pc_windows_gnu=x86_64-w64-mingw32-ar
+  (cd "$ROOT" && cargo build -q --release --target "$WTARGET" -p cf-host -p cf4)
+  sh "$ROOT/scripts/build-agent-desktop.sh" --target "$WTARGET" \
+    --out "$WREL/agent-desktop.exe" --manifest "$WREL/agent-desktop.manifest.json"
   (cd "$ROOT/apps/ui" && pnpm build > /dev/null 2>&1)
-  (cd "$ROOT/apps/desktop" && CARGO_TARGET_X86_64_PC_WINDOWS_GNU_LINKER=x86_64-w64-mingw32-gcc CARGO_TARGET_DIR=target/test-door \
+  (cd "$ROOT/apps/desktop" && CARGO_TARGET_DIR=target/test-door \
     cargo build -q --release --target "$WTARGET" --features pages-inside,test-door)
-}
+)
 
 # The harnesses' settings files on the machine: names and times only.
 settings_times() {
@@ -69,7 +76,8 @@ settings_times() {
 make_project() {
   win "New-Item -ItemType Directory -Force '$WBIN', '$WRUN\\home', '$WRUN\\project' | Out-Null"
   wbin=$(printf '%s' "$WBIN" | tr '\\' '/')
-  scp -q "$ROOT/target/$WTARGET/release/cf-host.exe" "$ROOT/target/$WTARGET/release/cf4.exe" \
+  scp -q "$WREL/cf-host.exe" "$WREL/cf4.exe" \
+    "$WREL/agent-desktop.exe" "$WREL/agent-desktop.manifest.json" "$ROOT/THIRD_PARTY_NOTICES.md" \
     "$ROOT/apps/desktop/target/test-door/$WTARGET/release/cf-desktop.exe" \
     "$ROOT/apps/desktop/target/test-door/$WTARGET/release/WebView2Loader.dll" \
     "$ROOT/scripts/live/windows-app/door.ps1" "$ROOT/scripts/live/windows-app/ask-open.ps1" "$ROOT/scripts/live/windows-app/desktop-agent.ps1" "$WIN:$wbin/"

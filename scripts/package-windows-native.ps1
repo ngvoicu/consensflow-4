@@ -44,6 +44,7 @@ $BuildDir = Join-Path $Root "target/windows-native-build"
 $StageRoot = Join-Path $Root "target/windows-native-stage"
 $AppDir = Join-Path $StageRoot "ConsensFlow4"
 
+$HelperFiles = @("agent-desktop.exe", "agent-desktop.manifest.json", "THIRD_PARTY_NOTICES.md")
 $DoBuild = $Mode -in @("All", "BuildOnly")
 $DoPackage = $Mode -in @("All", "PackageOnly")
 $DoFinish = $Mode -in @("All", "ChecksumsAndSmoke")
@@ -135,9 +136,32 @@ if ($DoBuild) {
     if ($LASTEXITCODE -ne 0) { throw "cargo build cf-conpty failed" }
     & (Join-Path $BuildDir "host/debug/cf-conpty.exe") --cache (Join-Path $Root ".cache/conpty") --into $AppDir
     if ($LASTEXITCODE -ne 0) { throw "cf-conpty failed" }
+
+    # Use Git for Windows explicitly. System32/bash.exe starts WSL.
+    $GitRoot = Split-Path -Parent (Split-Path -Parent (Get-Command git.exe -CommandType Application).Source)
+    $GitBash = Join-Path $GitRoot "bin/bash.exe"
+    if (-not (Test-Path -LiteralPath $GitBash -PathType Leaf)) { throw "Git Bash not found at $GitBash" }
+    & $GitBash scripts/build-agent-desktop.sh --target x86_64-pc-windows-msvc `
+        --out (Join-Path $AppDir "agent-desktop.exe") --manifest (Join-Path $AppDir "agent-desktop.manifest.json") `
+        --target-dir (Join-Path $BuildDir "agent-desktop")
+    if ($LASTEXITCODE -ne 0) { throw "agent-desktop build or version check failed" }
+    Copy-Item -LiteralPath (Join-Path $Root "THIRD_PARTY_NOTICES.md") -Destination $AppDir
 }
 
 if ($Mode -ne "ChecksumsAndSmoke") {
+    foreach ($name in $HelperFiles) {
+        if (-not (Test-Path -LiteralPath (Join-Path $AppDir $name) -PathType Leaf)) {
+            throw "Missing $name in $AppDir"
+        }
+    }
+    $helperManifest = Get-Content -Raw -LiteralPath (Join-Path $AppDir "agent-desktop.manifest.json") | ConvertFrom-Json
+    $helperSha = (Get-FileHash -Algorithm SHA256 -LiteralPath (Join-Path $AppDir "agent-desktop.exe")).Hash
+    if ($helperManifest.schemaVersion -ne 1 -or $helperManifest.cf4Reviewed -ne $true -or
+        $helperManifest.macLegacySweepRemoved -ne $true -or $helperManifest.sha256 -ne $helperSha -or $helperManifest.cf4PatchRevision -ne 4 -or
+        $helperManifest.features.Count -ne 1 -or $helperManifest.features[0] -cne "safe-find-stdin") {
+        throw "Staged agent-desktop.exe does not match the reviewed Windows manifest"
+    }
+
     # Write RELEASE-INFO.json with per-file SHA-256 and sizes, of the bytes about to be packaged (signed ones
     # after a PackageOnly re-run). It never lists itself.
     $files = @()
@@ -245,6 +269,9 @@ if (-not (Test-Path (Join-Path $ExtractDir ".unpacked"))) {
 }
 Write-Host "Portable stale-folder pruning: PASSED"
 $extractedManifest = Get-Content -Raw (Join-Path $ExtractDir "RELEASE-INFO.json") | ConvertFrom-Json
+foreach ($name in $HelperFiles) {
+    if ($name -notin $extractedManifest.files.name) { throw "Portable RELEASE-INFO.json missing $name" }
+}
 foreach ($f in $extractedManifest.files) {
     $fp = Join-Path $ExtractDir $f.name
     $actual = (Get-FileHash -Algorithm SHA256 -LiteralPath $fp).Hash.ToLowerInvariant()
@@ -253,6 +280,18 @@ foreach ($f in $extractedManifest.files) {
 $SmokeHome = Join-Path ([IO.Path]::GetTempPath()) "cf4-portable-smoke-$([Guid]::NewGuid().ToString('N').Substring(0,8))"
 New-Item -ItemType Directory -Force $SmokeHome | Out-Null
 try {
+    $oldHome, $oldTracking = $env:AGENT_DESKTOP_HOME, $env:DO_NOT_TRACK
+    try {
+        $env:AGENT_DESKTOP_HOME = $SmokeHome
+        $env:DO_NOT_TRACK = "1"
+        $versionReport = & (Join-Path $ExtractDir "agent-desktop.exe") version | ConvertFrom-Json
+    } finally {
+        $env:AGENT_DESKTOP_HOME, $env:DO_NOT_TRACK = $oldHome, $oldTracking
+    }
+    if ($LASTEXITCODE -ne 0 -or $versionReport.ok -ne $true -or $versionReport.data.cf4PatchRevision -ne 4 -or
+        $versionReport.data.cf4Features.Count -ne 1 -or $versionReport.data.cf4Features[0] -cne "safe-find-stdin") {
+        throw "Extracted agent-desktop.exe failed the Windows version check"
+    }
     $sock = Join-Path $SmokeHome "host.sock"
     $env:CONSENSFLOW4_HOME = $SmokeHome
     $env:CF4_SOCKET = $sock

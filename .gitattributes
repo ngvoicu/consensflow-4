@@ -1,2 +1,4 @@
 # Role prompts are embedded in the program: keep them LF so every platform gives the same briefs.
 crates/cf-engine/roles/*.md text eol=lf
+scripts/patches/*.patch text eol=lf
+*.sh text eol=lf

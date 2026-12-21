@@ -8,8 +8,8 @@
 #                           [--verify-codesign] [--require-developer-id]
 #
 # --prebuilt-dir <dir>: reuse already-built (and, on macOS, already Developer ID-signed) cf-host,
-# cf4, and (on darwin-*) agent-desktop binaries from <dir> instead of recompiling them.
-# --agent-desktop-manifest <path>: explicit reviewed agent-desktop.manifest.json for darwin-*
+# cf4, and (on macOS and Windows) agent-desktop binaries from <dir> instead of recompiling them.
+# --agent-desktop-manifest <path>: explicit reviewed agent-desktop.manifest.json for macOS or Windows
 # (auto-discovered at <prebuilt-dir>/agent-desktop.manifest.json or ../Resources/agent-desktop.manifest.json).
 # --verify-codesign: verify macOS Mach-O signatures (`codesign --verify --strict`) before and after
 # archiving (enabled automatically on macOS when --prebuilt-dir is used).
@@ -72,8 +72,9 @@ detect_host_target() {
     esac
 }
 
+HOST_NATIVE=$(detect_host_target)
 if [ -z "$TARGET" ]; then
-    TARGET=$(detect_host_target)
+    TARGET=$HOST_NATIVE
 fi
 
 VERSION=$(sed -n 's/^version = "\([^"]*\)"/\1/p' Cargo.toml | head -n 1)
@@ -85,7 +86,11 @@ case "$TARGET" in
     darwin-x64)   RUST_TARGET="x86_64-apple-darwin"; EXT=""; ARCHIVE="consensflow4-host-darwin-x64.tar.gz" ;;
     linux-x64)    RUST_TARGET="x86_64-unknown-linux-musl"; EXT=""; ARCHIVE="consensflow4-host-linux-x64.tar.gz" ;;
     linux-arm64)  RUST_TARGET="aarch64-unknown-linux-musl"; EXT=""; ARCHIVE="consensflow4-host-linux-arm64.tar.gz" ;;
-    windows-x64)  RUST_TARGET="x86_64-pc-windows-gnu"; EXT=".exe"; ARCHIVE="consensflow4-host-windows-x64.zip" ;;
+    windows-x64)
+        RUST_TARGET="x86_64-pc-windows-gnu"
+        if [ "$HOST_NATIVE" = "windows-x64" ]; then RUST_TARGET="x86_64-pc-windows-msvc"; fi
+        EXT=".exe"
+        ARCHIVE="consensflow4-host-windows-x64.zip" ;;
     *) echo "unsupported target: $TARGET" >&2; exit 2 ;;
 esac
 
@@ -94,7 +99,6 @@ if ! python3 -c "import sys" >/dev/null 2>&1; then
     PYTHON=python
 fi
 
-HOST_NATIVE=$(detect_host_target)
 HOST_OS=$(uname -s | tr '[:upper:]' '[:lower:]')
 native_path() {
     if [ "$HOST_NATIVE" = "windows-x64" ] && command -v cygpath >/dev/null 2>&1; then
@@ -188,16 +192,18 @@ verify_agent_desktop_manifest() {
             exit 1
         fi
     fi
-    "$PYTHON" - "$_bin_path" "$_manifest_path" << 'PY'
+    "$PYTHON" - "$_bin_path" "$_manifest_path" "$TARGET" << 'PY'
 import hashlib, json, os, sys
-bin_path, manifest_path = sys.argv[1:]
+bin_path, manifest_path, target = sys.argv[1:]
 if os.path.islink(manifest_path) or not os.path.isfile(manifest_path):
     sys.exit(f"package-host.sh: missing regular agent-desktop manifest: {manifest_path}")
 if os.path.islink(bin_path) or not os.path.isfile(bin_path):
     sys.exit(f"package-host.sh: missing regular agent-desktop binary: {bin_path}")
 data = json.load(open(manifest_path, "rb"))
 actual = hashlib.sha256(open(bin_path, "rb").read()).hexdigest()
-want_features = ["safe-find-stdin", "target-verify", "contained-screenshot", "guarded-input"]
+want_features = ["safe-find-stdin"]
+if target.startswith("darwin-"):
+    want_features.extend(["target-verify", "contained-screenshot", "guarded-input"])
 features = data.get("features")
 if (
     data.get("schemaVersion") != 1
@@ -241,9 +247,9 @@ if [ -n "$PREBUILT_DIR" ]; then
             exit 1
         fi
     done
-    if [ -n "$MACOS_ARCH" ]; then
-        if [ ! -f "$BIN_DIR/agent-desktop" ] || [ ! -x "$BIN_DIR/agent-desktop" ]; then
-            echo "package-host.sh: missing executable agent-desktop in --prebuilt-dir $BIN_DIR" >&2
+    if [ -n "$MACOS_ARCH" ] || [ "$TARGET" = "windows-x64" ]; then
+        if [ ! -f "$BIN_DIR/agent-desktop$EXT" ] || { [ -n "$MACOS_ARCH" ] && [ ! -x "$BIN_DIR/agent-desktop" ]; }; then
+            echo "package-host.sh: missing executable agent-desktop$EXT in --prebuilt-dir $BIN_DIR" >&2
             exit 1
         fi
         if [ -n "$AGENT_DESKTOP_MANIFEST" ]; then
@@ -253,12 +259,12 @@ if [ -n "$PREBUILT_DIR" ]; then
             }
         elif [ -f "$BIN_DIR/agent-desktop.manifest.json" ]; then
             AGENT_DESKTOP_MANIFEST="$BIN_DIR/agent-desktop.manifest.json"
-        elif [ "$(basename "$BIN_DIR")" = "MacOS" ] \
+        elif [ -n "$MACOS_ARCH" ] && [ "$(basename "$BIN_DIR")" = "MacOS" ] \
             && [ "$(basename "$(dirname "$BIN_DIR")")" = "Contents" ] \
             && [ -f "$BIN_DIR/../Resources/agent-desktop.manifest.json" ]; then
             AGENT_DESKTOP_MANIFEST="$BIN_DIR/../Resources/agent-desktop.manifest.json"
         else
-            echo "package-host.sh: missing agent-desktop.manifest.json beside $BIN_DIR/agent-desktop or in ../Resources" >&2
+            echo "package-host.sh: missing agent-desktop.manifest.json for $BIN_DIR/agent-desktop$EXT" >&2
             exit 1
         fi
     fi
@@ -269,10 +275,10 @@ else
         cargo build --locked --release -p cf-host -p cf4 --bin cf-host --bin cf4
         BIN_DIR="$ROOT/target/release"
     elif [ "$TARGET" = "windows-x64" ]; then
-        CARGO_TARGET_X86_64_PC_WINDOWS_GNU_LINKER="${CARGO_TARGET_X86_64_PC_WINDOWS_GNU_LINKER:-x86_64-w64-mingw32-gcc}" \
-        CC_x86_64_pc_windows_gnu="${CC_x86_64_pc_windows_gnu:-x86_64-w64-mingw32-gcc}" \
-        AR_x86_64_pc_windows_gnu="${AR_x86_64_pc_windows_gnu:-x86_64-w64-mingw32-ar}" \
-            cargo build --locked --release --target "$RUST_TARGET" -p cf-host -p cf4 --bin cf-host --bin cf4
+        export CARGO_TARGET_X86_64_PC_WINDOWS_GNU_LINKER="${CARGO_TARGET_X86_64_PC_WINDOWS_GNU_LINKER:-x86_64-w64-mingw32-gcc}"
+        export CC_x86_64_pc_windows_gnu="${CC_x86_64_pc_windows_gnu:-x86_64-w64-mingw32-gcc}"
+        export AR_x86_64_pc_windows_gnu="${AR_x86_64_pc_windows_gnu:-x86_64-w64-mingw32-ar}"
+        cargo build --locked --release --target "$RUST_TARGET" -p cf-host -p cf4 --bin cf-host --bin cf4
         BIN_DIR="$ROOT/target/$RUST_TARGET/release"
     else
         cargo build --locked --release --target "$RUST_TARGET" -p cf-host -p cf4 --bin cf-host --bin cf4
@@ -301,31 +307,28 @@ mkdir -p "$STAGE"
 cp -p "$BIN_DIR/cf-host$EXT" "$STAGE/cf-host$EXT"
 cp -p "$BIN_DIR/cf4$EXT" "$STAGE/cf4$EXT"
 
-if [ -n "$MACOS_ARCH" ]; then
+if [ -n "$MACOS_ARCH" ] || [ "$TARGET" = "windows-x64" ]; then
+    NOTICES_SRC="$ROOT/THIRD_PARTY_NOTICES.md"
     if [ -n "$PREBUILT_DIR" ]; then
-        cp -p "$BIN_DIR/agent-desktop" "$STAGE/agent-desktop"
+        cp -p "$BIN_DIR/agent-desktop$EXT" "$STAGE/agent-desktop$EXT"
         cp -p "$AGENT_DESKTOP_MANIFEST" "$STAGE/agent-desktop.manifest.json"
         if [ -f "$BIN_DIR/THIRD_PARTY_NOTICES.md" ]; then
             NOTICES_SRC="$BIN_DIR/THIRD_PARTY_NOTICES.md"
-        elif [ "$(basename "$BIN_DIR")" = "MacOS" ] \
+        elif [ -n "$MACOS_ARCH" ] && [ "$(basename "$BIN_DIR")" = "MacOS" ] \
             && [ "$(basename "$(dirname "$BIN_DIR")")" = "Contents" ] \
             && [ -f "$BIN_DIR/../Resources/THIRD_PARTY_NOTICES.md" ]; then
             NOTICES_SRC="$BIN_DIR/../Resources/THIRD_PARTY_NOTICES.md"
-        else
-            NOTICES_SRC="$ROOT/THIRD_PARTY_NOTICES.md"
         fi
-        cp "$NOTICES_SRC" "$STAGE/THIRD_PARTY_NOTICES.md"
-        chmod 644 "$STAGE/THIRD_PARTY_NOTICES.md"
     else
         echo "── building patched agent-desktop for $TARGET ($RUST_TARGET)"
         sh "$ROOT/scripts/build-agent-desktop.sh" \
             --target "$RUST_TARGET" \
-            --out "$STAGE/agent-desktop" \
+            --out "$STAGE/agent-desktop$EXT" \
             --manifest "$STAGE/agent-desktop.manifest.json"
-        cp "$ROOT/THIRD_PARTY_NOTICES.md" "$STAGE/THIRD_PARTY_NOTICES.md"
-        chmod 644 "$STAGE/THIRD_PARTY_NOTICES.md"
     fi
-    verify_agent_desktop_manifest "$STAGE/agent-desktop" "$STAGE/agent-desktop.manifest.json"
+    cp "$NOTICES_SRC" "$STAGE/THIRD_PARTY_NOTICES.md"
+    chmod 644 "$STAGE/THIRD_PARTY_NOTICES.md"
+    verify_agent_desktop_manifest "$STAGE/agent-desktop$EXT" "$STAGE/agent-desktop.manifest.json"
     verify_third_party_notices "$STAGE/THIRD_PARTY_NOTICES.md"
 fi
 

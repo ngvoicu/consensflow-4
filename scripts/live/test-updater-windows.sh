@@ -307,9 +307,11 @@ EOF
   export TAURI_CONFIG
   (cd "$ROOT/apps/desktop" && CARGO_TARGET_DIR="$BUILD_DIR" cargo build -q --release --target "$WTARGET" --features pages-inside,test-door)
   unset TAURI_CONFIG CF4_HOME_FOLDER
+  sh "$ROOT/scripts/build-agent-desktop.sh" --target "$WTARGET" --target-dir "$BUILD_DIR/agent-desktop" \
+    --out "$REL/agent-desktop.exe" --manifest "$REL/agent-desktop.manifest.json"
   say "built in $(elapsed "$t0")s"
 fi
-for bin in cf-desktop.exe cf-host.exe cf4.exe WebView2Loader.dll; do
+for bin in cf-desktop.exe cf-host.exe cf4.exe WebView2Loader.dll agent-desktop.exe agent-desktop.manifest.json; do
   [ -f "$REL/$bin" ] || fail "no $REL/$bin (run without BUILD=0)"
 done
 [ -x "$BUILD_DIR/debug/cf-host" ] || fail "no $BUILD_DIR/debug/cf-host (run without BUILD=0)"
@@ -323,6 +325,7 @@ strings "$REL/cf-desktop.exe" | grep -q "$BUNDLE_ID" || fail "cf-desktop.exe doe
 BASE="$T/stage/base"
 mkdir -p "$BASE"
 cp "$REL/cf-desktop.exe" "$REL/cf-host.exe" "$REL/cf4.exe" "$REL/WebView2Loader.dll" "$BASE/"
+cp "$REL/agent-desktop.exe" "$REL/agent-desktop.manifest.json" "$ROOT/THIRD_PARTY_NOTICES.md" "$BASE/"
 (cd "$ROOT" && cargo build -q -p cf-conpty) || fail "cargo build -p cf-conpty"
 "$ROOT/target/debug/cf-conpty" --cache "$ROOT/.cache/conpty" --into "$BASE" \
   --seed "${CONPTY_SEED:-$ROOT/../consensflow/app/.cache/microsoft.windows.console.conpty.1.25.260930003.nupkg}" \
@@ -352,12 +355,13 @@ json.dump({"product": "ConsensFlow 4", "bundleId": bundle_id, "version": version
 EOF
 }
 # Matches apps/desktop/src/machines.rs (runtime_file_names + format_runtime_slot_name):
-# first 12 hex chars of SHA-256 over "<name>\0<len>\0<sha256>\n" for all 5 staged runtime files.
+# first 12 hex chars of SHA-256 over "<name>\0<len>\0<sha256>\n" for all 8 staged runtime files.
 slot_sha12() {
   python3 - "$1" <<'PY'
 import hashlib, os, sys
 stage_dir = sys.argv[1]
-names = ("cf-host.exe", "cf4.exe", "conpty.dll", "OpenConsole.exe", "OpenConsole-LICENSE.txt")
+names = ("cf-host.exe", "cf4.exe", "agent-desktop.exe", "agent-desktop.manifest.json",
+         "THIRD_PARTY_NOTICES.md", "conpty.dll", "OpenConsole.exe", "OpenConsole-LICENSE.txt")
 lines = []
 for name in names:
     path = os.path.join(stage_dir, name)

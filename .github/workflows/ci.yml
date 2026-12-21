@@ -177,6 +177,13 @@ jobs:
           workspaces: |
             . -> target
             apps/desktop -> apps/desktop/target
+      - name: Build Windows Computer Use helper and smoke-test its version and features
+        shell: bash
+        run: |
+          set -eu
+          RUSTFLAGS="-D warnings" sh scripts/build-agent-desktop.sh --target x86_64-pc-windows-msvc \
+            --out target/windows-helper/agent-desktop.exe \
+            --manifest target/windows-helper/agent-desktop.manifest.json
       - name: MSIX packager self-test
         shell: pwsh
         run: pwsh -NoProfile -File scripts/package-windows-msix.ps1 -SelfTest
@@ -227,3 +234,11 @@ jobs:
           cargo test --workspace --lib --no-fail-fast
           (cd apps/desktop && cargo test --features pages-inside)
           (cd apps/desktop && cargo test --features pages-inside,test-door -- test_door test_override)
+      - name: Check cf-host sibling discovery and supervised Windows helper self-test
+        shell: bash
+        run: |
+          set -eu
+          CF4_TEST_WINDOWS_HELPER_DIR="$(cygpath -w "$PWD/target/windows-helper")"
+          export CF4_TEST_WINDOWS_HELPER_DIR
+          cargo test -j 4 --locked -p cf-host --lib -- --ignored --exact \
+            desktop::agent_desktop::tests::real_windows_bundled_agent_desktop_smoke

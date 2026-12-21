@@ -174,13 +174,14 @@ pub fn record_machine_seen(cf_home: &Path, machine_id: &str, hello: &HostHelloIn
 /// Names of all required files staged next to the host: the host itself first, then every
 /// sibling payload it needs at run time.
 ///
-/// Adding a future bundled binary (such as a signed `agent-desktop.exe` helper and its manifest)
-/// requires only adding its filename here: slot key derivation, staging, and slot usability
-/// verification all follow this list.
+/// The slot hash covers this list in order. Keep scripts/live/test-updater-windows.sh in sync.
 fn runtime_file_names(host_file_name: &str) -> Vec<String> {
     vec![
         host_file_name.to_owned(),
         format!("cf4{}", std::env::consts::EXE_SUFFIX),
+        "agent-desktop.exe".to_owned(),
+        "agent-desktop.manifest.json".to_owned(),
+        "THIRD_PARTY_NOTICES.md".to_owned(),
         "conpty.dll".to_owned(),
         "OpenConsole.exe".to_owned(),
         "OpenConsole-LICENSE.txt".to_owned(),
@@ -748,6 +749,9 @@ mod tests {
         let host = install.join(format!("cf-host{}", std::env::consts::EXE_SUFFIX));
         std::fs::write(&host, host_bytes).unwrap();
         std::fs::write(install.join(format!("cf4{}", std::env::consts::EXE_SUFFIX)), b"cf4-bin").unwrap();
+        std::fs::write(install.join("agent-desktop.exe"), b"ad-bin").unwrap();
+        std::fs::write(install.join("agent-desktop.manifest.json"), b"ad-manifest").unwrap();
+        std::fs::write(install.join("THIRD_PARTY_NOTICES.md"), b"notices").unwrap();
         std::fs::write(install.join("conpty.dll"), b"dll").unwrap();
         std::fs::write(install.join("OpenConsole.exe"), b"oc").unwrap();
         std::fs::write(install.join("OpenConsole-LICENSE.txt"), b"lic").unwrap();
@@ -792,6 +796,9 @@ mod tests {
             "OpenConsole.exe".to_owned(),
             format!("cf-host{}", std::env::consts::EXE_SUFFIX),
             format!("cf4{}", std::env::consts::EXE_SUFFIX),
+            "agent-desktop.exe".to_owned(),
+            "agent-desktop.manifest.json".to_owned(),
+            "THIRD_PARTY_NOTICES.md".to_owned(),
             "conpty.dll".to_owned(),
         ];
         expected.sort();
@@ -846,18 +853,23 @@ mod tests {
         assert_eq!(std::fs::read(first.with_file_name(&cf4_name)).unwrap(), b"cf4-bin");
         assert_eq!(std::fs::read(second.with_file_name(&cf4_name)).unwrap(), b"cf4-NEW");
 
-        // Changing ConPTY payload files must also change the slot ID.
-        std::fs::write(host.with_file_name("conpty.dll"), b"DLL").unwrap();
-        let conpty_slot = runtime_slot_name("4.0.0", &host).unwrap();
-        assert_ne!(conpty_slot, cf4_slot, "changing conpty.dll must produce a distinct slot ID");
-
-        std::fs::write(host.with_file_name("OpenConsole.exe"), b"OC").unwrap();
-        let oc_slot = runtime_slot_name("4.0.0", &host).unwrap();
-        assert_ne!(oc_slot, conpty_slot, "changing OpenConsole.exe must produce a distinct slot ID");
-
-        std::fs::write(host.with_file_name("OpenConsole-LICENSE.txt"), b"LIC").unwrap();
-        let lic_slot = runtime_slot_name("4.0.0", &host).unwrap();
-        assert_ne!(lic_slot, oc_slot, "changing OpenConsole-LICENSE.txt must produce a distinct slot ID");
+        let mut previous = cf4_slot;
+        for file in [
+            "agent-desktop.exe",
+            "agent-desktop.manifest.json",
+            "THIRD_PARTY_NOTICES.md",
+            "conpty.dll",
+            "OpenConsole.exe",
+            "OpenConsole-LICENSE.txt",
+        ] {
+            let path = host.with_file_name(file);
+            let mut bytes = std::fs::read(&path).unwrap();
+            bytes[0] ^= 1;
+            std::fs::write(path, bytes).unwrap();
+            let slot = runtime_slot_name("4.0.0", &host).unwrap();
+            assert_ne!(slot, previous, "changing {file} must produce a distinct slot ID");
+            previous = slot;
+        }
     }
 
     #[test]
@@ -870,15 +882,18 @@ mod tests {
         let base = vec![
             entry("cf-host.exe", b"host-bin"),
             entry("cf4.exe", b"cf4-bin"),
+            entry("agent-desktop.exe", b"ad-bin"),
+            entry("agent-desktop.manifest.json", b"ad-manifest"),
+            entry("THIRD_PARTY_NOTICES.md", b"notices"),
             entry("conpty.dll", b"dll"),
             entry("OpenConsole.exe", b"oc"),
             entry("OpenConsole-LICENSE.txt", b"lic"),
         ];
-        assert_eq!(format_runtime_slot_name("4.0.0", &base).unwrap(), "4.0.0-529160efcca5");
+        assert_eq!(format_runtime_slot_name("4.0.0", &base).unwrap(), "4.0.0-9bca7bf67194");
 
         let mut overlaid = base;
         overlaid[0] = entry("cf-host.exe", b"host-binoverlay\n");
-        assert_eq!(format_runtime_slot_name("4.0.0", &overlaid).unwrap(), "4.0.0-adfa2d0cd1db");
+        assert_eq!(format_runtime_slot_name("4.0.0", &overlaid).unwrap(), "4.0.0-5c2948d6812d");
     }
 
     #[test]

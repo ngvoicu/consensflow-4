@@ -68,18 +68,41 @@ fi
 [ -n "$OUT_BIN" ] || { echo "build-agent-desktop.sh: --out is required" >&2; exit 2; }
 [ -f "$PATCH_FILE" ] || { echo "build-agent-desktop.sh: patch file missing: $PATCH_FILE" >&2; exit 1; }
 
+# Git Bash receives native paths from PowerShell. Keep tar and checksum inputs POSIX.
+if command -v cygpath >/dev/null 2>&1; then
+    OUT_BIN=$(cygpath -u "$OUT_BIN")
+    if [ -n "$OUT_MANIFEST" ]; then OUT_MANIFEST=$(cygpath -u "$OUT_MANIFEST"); fi
+    if [ -n "$SOURCE_TARBALL" ]; then SOURCE_TARBALL=$(cygpath -u "$SOURCE_TARBALL"); fi
+    CACHE_DIR=$(cygpath -u "$CACHE_DIR")
+    BUILD_TARGET_DIR=$(cygpath -u "$BUILD_TARGET_DIR")
+fi
+
+PYTHON=python3
+if ! python3 -c 'import sys; sys.exit(sys.version_info.major != 3)' >/dev/null 2>&1; then
+    PYTHON=python
+    python -c 'import sys; sys.exit(sys.version_info.major != 3)' >/dev/null 2>&1 || {
+        echo "build-agent-desktop.sh: Python 3 is required" >&2
+        exit 1
+    }
+fi
+
 MACOS_ARCH=""
+EXT=""
 case "$RUST_TARGET" in
     aarch64-apple-darwin) MACOS_ARCH="arm64" ;;
     x86_64-apple-darwin)  MACOS_ARCH="x86_64" ;;
+    x86_64-pc-windows-msvc|x86_64-pc-windows-gnu) EXT=".exe" ;;
+    *) echo "build-agent-desktop.sh: unsupported target: $RUST_TARGET" >&2; exit 2 ;;
 esac
+if [ -n "$MACOS_ARCH" ]; then
+    FEATURES='["safe-find-stdin", "target-verify", "contained-screenshot", "guarded-input"]'
+else
+    FEATURES='["safe-find-stdin"]'
+fi
 
 sha256_of() {
-    if command -v shasum >/dev/null 2>&1; then
-        shasum -a 256 "$1" | awk '{print $1}'
-    else
-        sha256sum "$1" | awk '{print $1}'
-    fi
+    # Hash stdin so checksum tools never escape a filename into the digest.
+    "$PYTHON" -c 'import hashlib,sys; print(hashlib.sha256(sys.stdin.buffer.read()).hexdigest(), end="")' < "$1"
 }
 
 verify_tarball_sha() {
@@ -189,13 +212,9 @@ echo "Building patched agent-desktop v${AGENT_DESKTOP_VERSION} for ${RUST_TARGET
         # avoiding -Wdeprecated-declarations on macOS 11.0+ APIs while staying <= --max-minos 11.0.
         export MACOSX_DEPLOYMENT_TARGET="10.15"
     fi
-    CARGO_TARGET_DIR="$BUILD_TARGET_DIR" cargo build --locked --release --target "$RUST_TARGET" --bin agent-desktop
+    cargo build --target-dir "$BUILD_TARGET_DIR" --locked --release --target "$RUST_TARGET" --bin agent-desktop
 )
 
-EXT=""
-case "$RUST_TARGET" in
-    *-windows-*) EXT=".exe" ;;
-esac
 BUILT="$BUILD_TARGET_DIR/$RUST_TARGET/release/agent-desktop$EXT"
 [ -f "$BUILT" ] || { echo "build-agent-desktop.sh: expected binary not produced: $BUILT" >&2; exit 1; }
 
@@ -224,28 +243,32 @@ if [ -n "$MACOS_ARCH" ] && command -v nm >/dev/null 2>&1; then
     fi
 fi
 
-# When running natively on macOS for the built architecture, verify `version` self-reports
-# version 1.4.1, cf4PatchRevision=4 and all 4 required cf4Features (zero-prompt read-only smoke
-# test).
-if [ -n "$MACOS_ARCH" ] && [ "$(uname -s)" = "Darwin" ] && [ "$(uname -m)" = "$MACOS_ARCH" ]; then
+# Check the actual binary when it can run on this host. Never touch the user's state.
+case "$(uname -s):$(uname -m):$RUST_TARGET" in
+    Darwin:arm64:aarch64-apple-darwin|Darwin:x86_64:x86_64-apple-darwin|\
+    MINGW*:x86_64:x86_64-pc-windows-*|MSYS*:x86_64:x86_64-pc-windows-*|CYGWIN*:x86_64:x86_64-pc-windows-*)
+        CAN_RUN_SMOKE=1 ;;
+    *) CAN_RUN_SMOKE=0 ;;
+esac
+if [ "$CAN_RUN_SMOKE" = 1 ]; then
     SMOKE_HOME="$WORK/version-smoke-home"
     mkdir -p "$SMOKE_HOME"
-    VER_JSON=$(AGENT_DESKTOP_HOME="$SMOKE_HOME" DO_NOT_TRACK=1 "$BUILT" version)
-    python3 - "$VER_JSON" "$AGENT_DESKTOP_VERSION" <<'PY'
+    if command -v cygpath >/dev/null 2>&1; then SMOKE_HOME=$(cygpath -w "$SMOKE_HOME"); fi
+    AGENT_DESKTOP_HOME="$SMOKE_HOME" DO_NOT_TRACK=1 "$BUILT" version > "$WORK/version.json"
+    "$PYTHON" - "$WORK/version.json" "$AGENT_DESKTOP_VERSION" "$FEATURES" <<'PY'
 import json, sys
-doc = json.loads(sys.argv[1])
+with open(sys.argv[1], "rb") as f:
+    doc = json.load(f)
 want_version = sys.argv[2]
 data = doc.get("data") or {}
-want = ["safe-find-stdin", "target-verify", "contained-screenshot", "guarded-input"]
+want = json.loads(sys.argv[3])
 got = data.get("cf4Features")
 if (
     doc.get("ok") is not True
     or doc.get("command") != "version"
     or data.get("version") != want_version
     or data.get("cf4PatchRevision") != 4
-    or not isinstance(got, list)
-    or len(got) != len(want)
-    or set(got) != set(want)
+    or got != want
 ):
     sys.exit(f"build-agent-desktop.sh: unexpected version capabilities from built binary: {doc!r}")
 PY
@@ -270,12 +293,7 @@ if [ -n "$OUT_MANIFEST" ]; then
   "cf4Reviewed": true,
   "macLegacySweepRemoved": true,
   "cf4PatchRevision": 4,
-  "features": [
-    "safe-find-stdin",
-    "target-verify",
-    "contained-screenshot",
-    "guarded-input"
-  ],
+  "features": $FEATURES,
   "sha256": "$OUT_SHA"
 }
 EOF

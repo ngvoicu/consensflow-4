@@ -62,11 +62,12 @@ $StoreListingLogo = Join-Path $Root "apps/desktop/msix/store-listing/StoreListin
 # The programs and files a staged ConsensFlow4 folder holds, each needed in the package.
 $RequiredPayload = @(
     "cf-desktop.exe", "cf-host.exe", "cf4.exe", "WebView2Loader.dll",
+    "agent-desktop.exe", "agent-desktop.manifest.json", "THIRD_PARTY_NOTICES.md",
     "conpty.dll", "OpenConsole.exe", "OpenConsole-LICENSE.txt"
 )
 # ConsensFlow-authored executables verified when -RequireSignedBinaries is passed (Microsoft
 # runtime components keep their own signatures and are never re-signed by ConsensFlow).
-$SignedPayloadBinaries = @("cf-desktop.exe", "cf-host.exe", "cf4.exe")
+$SignedPayloadBinaries = @("cf-desktop.exe", "cf-host.exe", "cf4.exe", "agent-desktop.exe")
 # HiDPI scaled and targetsize tile images indexed into resources.pri by makepri.exe (`REL-08`).
 $RequiredAssets = @(
     "StoreLogo.scale-100.png", "StoreLogo.scale-125.png", "StoreLogo.scale-150.png", "StoreLogo.scale-200.png", "StoreLogo.scale-400.png",
@@ -203,7 +204,7 @@ function Expand-ManifestTemplate([string]$Template, [hashtable]$Values) {
 }
 
 # Throws unless $Text is a manifest as this package needs it: runFullTrust and no other capability,
-# the window in the Start menu, cf4.exe and cf-host.exe declared and hidden (UPD-24).
+# one Start menu application, with the host and helpers shipped as sibling files.
 function Assert-RenderedManifest([string]$Text) {
     [xml]$doc = $Text
     $ns = New-Object System.Xml.XmlNamespaceManager($doc.NameTable)
