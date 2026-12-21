@@ -338,12 +338,19 @@ fn create_pre48_backup(conn: &Connection, db_path: &Path) -> Result<PathBuf, Led
     static STAGE_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let seq = STAGE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let stage_dir = parent.join(format!(".cf4-pre48-stage-{}-{stamp}-{seq}", std::process::id()));
-    let mut builder = std::fs::DirBuilder::new();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::DirBuilderExt as _;
-        builder.mode(0o700);
-    }
+    let builder = {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt as _;
+            let mut b = std::fs::DirBuilder::new();
+            b.mode(0o700);
+            b
+        }
+        #[cfg(not(unix))]
+        {
+            std::fs::DirBuilder::new()
+        }
+    };
     builder.create(&stage_dir).map_err(|err| {
         LedgerError::Unknown(format!("cannot create backup staging dir {}: {err}", stage_dir.display()))
     })?;
