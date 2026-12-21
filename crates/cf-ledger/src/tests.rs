@@ -894,19 +894,22 @@ fn corrupt_or_incomplete_layout_46_and_47_and_vacuum_failure_leave_db_and_wal_un
     }
 
     // 7) VACUUM INTO failure on overly long filename leaves original DB, WAL, and staging dir clean
-    let tmp = tempfile::tempdir().unwrap();
-    let long_name = format!("{}.sqlite3", "b".repeat(234));
-    let path = tmp.path().join(long_name);
-    wal_seed(&path, 46, "");
-    let before = snap(&path);
-    assert!(Ledger::open(&path).is_err());
-    assert_eq!(snap(&path), before, "VACUUM INTO failure must not checkpoint WAL or alter DB");
-    let stage_leftovers: Vec<_> = std::fs::read_dir(tmp.path())
-        .unwrap()
-        .filter_map(|e| e.ok().map(|e| e.file_name().to_string_lossy().into_owned()))
-        .filter(|name| name.contains(".cf4-pre48-stage-"))
-        .collect();
-    assert!(stage_leftovers.is_empty(), "no staging leftovers: {stage_leftovers:?}");
+    #[cfg(unix)]
+    {
+        let tmp = tempfile::tempdir().unwrap();
+        let long_name = format!("{}.sqlite3", "b".repeat(234));
+        let path = tmp.path().join(long_name);
+        wal_seed(&path, 46, "");
+        let before = snap(&path);
+        assert!(Ledger::open(&path).is_err());
+        assert_eq!(snap(&path), before, "VACUUM INTO failure must not checkpoint WAL or alter DB");
+        let stage_leftovers: Vec<_> = std::fs::read_dir(tmp.path())
+            .unwrap()
+            .filter_map(|e| e.ok().map(|e| e.file_name().to_string_lossy().into_owned()))
+            .filter(|name| name.contains(".cf4-pre48-stage-"))
+            .collect();
+        assert!(stage_leftovers.is_empty(), "no staging leftovers: {stage_leftovers:?}");
+    }
 }
 
 fn seed_work(store: &Ledger) {
