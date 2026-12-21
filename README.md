@@ -65,9 +65,9 @@ Install scripts are available at **[consensflow.ngvoicu.dev](https://consensflow
 To keep unattended background panes from stalling on hidden confirmation prompts, ConsensFlow launches harnesses in act-without-asking / trusted-workspace mode under your OS user, inheriting each harness's own tools, skills, and MCP servers. Use version control on your projects, and run untrusted repositories on an isolated host or VM over SSH Remote Machines.
 
 - [Privacy Policy](docs/PRIVACY.md) — zero app telemetry, local-first storage, and user-directed network activity.
-- [Code Signing Policy](docs/CODE_SIGNING_POLICY.md) — build provenance, verification keys, live macOS notarization and Microsoft Store (`9PN2QM9955QW`) status, and pending SignPath Foundation Windows onboarding (`REL-25`–`REL-28`).
+- [Code Signing Policy](docs/CODE_SIGNING_POLICY.md) — build provenance, Ed25519 release-manifest keys, macOS Developer ID notarization, and Microsoft Store (`9PN2QM9955QW`) distribution.
 
-Current GitHub alpha Windows `.exe` artifacts (including `consensflow4-host-windows-x64.zip` inner executables) are not Authenticode-signed while SignPath Foundation onboarding is pending; verify downloads against `SHA256SUMS.txt` attached to each release, or use the Microsoft Store (`9PN2QM9955QW`) for Store-managed signing and updates.
+Direct GitHub Windows `.exe` downloads (including `consensflow4-host-windows-x64.zip` inner executables) are not Authenticode-signed; verify downloads against `SHA256SUMS.txt` attached to each release, or install from the Microsoft Store (`9PN2QM9955QW`) for Microsoft-signed packages and automatic Store updates.
 
 ## Optional Companion Tools for Pi (MIT, same author)
 

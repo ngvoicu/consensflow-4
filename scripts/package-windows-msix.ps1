@@ -6,7 +6,7 @@
 # Usage:
 #   pwsh -File scripts/package-windows-msix.ps1 -StageDir target/windows-native-stage/ConsensFlow4 [-RequireSignedBinaries]
 #       Packages a folder staged by `package-windows-native.ps1 -Mode BuildOnly` (or PackageOnly, after
-#       SignPath Pass 1 signing): nothing is compiled. Pass -RequireSignedBinaries to assert every
+#       Authenticode signing of inner binaries): nothing is compiled. Pass -RequireSignedBinaries to assert every
 #       ConsensFlow executable inside the stage carries a Valid, RFC 3161-timestamped Authenticode
 #       signature while leaving the outer .msix unsigned for Partner Center. This is what release CI runs.
 #   pwsh -File scripts/package-windows-msix.ps1
