@@ -1,10 +1,11 @@
 //! Database initialization and read-only diagnostics (`ARCH-25`).
 
 use std::cell::Cell;
-use std::path::Path;
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Path, PathBuf};
 
 use parking_lot::ReentrantMutex;
-use rusqlite::{config::DbConfig, Connection};
+use rusqlite::{config::DbConfig, params, Connection};
 
 use crate::schema::{SCHEMA, SCHEMA_VERSION};
 use crate::{Held, Ledger, LedgerError};
@@ -50,49 +51,392 @@ pub fn inspect_readonly(path: &Path) -> Result<LedgerHealth, LedgerError> {
     })
 }
 
-/// The one layout an older store is still brought up from: 47, the last before the Lead role
-/// was removed. Older alpha layouts are refused as before.
-const UPGRADABLE_FROM: i64 = 47;
+/// Layout 46 -> 47: retires backup seats and converts unresolved quota refusals to `member_blocks`.
+const UPGRADE_TO_47: &str = include_str!("../upgrades/47.sql");
 /// Layout 47 -> 48: deletes every Lead with its messages and drops the feature-check columns.
 const UPGRADE_TO_48: &str = include_str!("../upgrades/48.sql");
 
-/// Whether a store that says layout 47 is one: its tasks still have the feature-check columns.
-fn is_layout_47(conn: &Connection) -> Result<bool, LedgerError> {
-    let mut statement = conn.prepare("SELECT name FROM pragma_table_info('tasks')")?;
-    let columns = statement.query_map([], |row| row.get::<_, String>(0))?.collect::<Result<Vec<_>, _>>()?;
-    let has_members =
-        conn.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'members'")?.exists([])?;
-    Ok(has_members && ["checked", "checked_by", "parent_feature_id"].iter().all(|c| columns.iter().any(|x| x == c)))
+/// Structural schema fingerprint (order-independent per-table column sets plus triggers and
+/// explicit indexes), derived from [`SCHEMA`] so historical `ALTER TABLE` column positions remain
+/// accepted while any dropped/renamed column, missing table, or dropped trigger/index is rejected.
+#[derive(Debug, PartialEq, Eq)]
+struct SchemaShape {
+    tables: BTreeMap<String, BTreeSet<String>>,
+    triggers: BTreeSet<String>,
+    indexes: BTreeSet<String>,
 }
 
-/// Brings a layout-47 store up to [`SCHEMA_VERSION`] in one transaction, after copying it whole
-/// beside itself (`<file>.pre-48-<ms>`) when it lives in a file.
-fn upgrade_from_47(conn: &mut Connection, backup_of: Option<&Path>) -> Result<(), LedgerError> {
-    if let Some(path) = backup_of {
-        // SQLite's own clock names the copy: the host's time of day is not handed to the store.
-        let stamp: i64 = conn.query_row("SELECT CAST(unixepoch('subsec') * 1000 AS INTEGER)", [], |row| row.get(0))?;
-        let mut backup = path.as_os_str().to_owned();
-        backup.push(format!(".pre-48-{stamp}"));
-        conn.execute("VACUUM INTO ?1", [backup.to_string_lossy().as_ref()])?;
+fn schema_shape(conn: &Connection) -> Result<SchemaShape, LedgerError> {
+    let mut tstmt = conn.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'")?;
+    let table_names: Vec<String> = tstmt.query_map([], |row| row.get(0))?.collect::<Result<_, _>>()?;
+    let mut tables = BTreeMap::new();
+    for table in table_names {
+        let escaped = table.replace('\'', "''");
+        let mut cstmt = conn.prepare(&format!("SELECT name FROM pragma_table_info('{escaped}')"))?;
+        let cols: BTreeSet<String> = cstmt.query_map([], |row| row.get(0))?.collect::<Result<_, _>>()?;
+        tables.insert(table, cols);
     }
-    conn.pragma_update(None, "foreign_keys", "ON")?;
-    let tx = conn.transaction()?;
-    tx.execute_batch(UPGRADE_TO_48)?;
-    if tx.prepare("PRAGMA foreign_key_check")?.exists([])? {
-        return Err(LedgerError::Unknown("foreign key violation after upgrading the board to layout 48".into()));
+    let mut trstmt = conn.prepare("SELECT name FROM sqlite_master WHERE type = 'trigger'")?;
+    let triggers: BTreeSet<String> = trstmt.query_map([], |row| row.get(0))?.collect::<Result<_, _>>()?;
+    let mut istmt = conn.prepare("SELECT name FROM sqlite_master WHERE type = 'index' AND name NOT LIKE 'sqlite_%'")?;
+    let indexes: BTreeSet<String> = istmt.query_map([], |row| row.get(0))?.collect::<Result<_, _>>()?;
+    Ok(SchemaShape { tables, triggers, indexes })
+}
+
+fn expected_shape(layout: i64) -> Result<SchemaShape, LedgerError> {
+    let mem = Connection::open_in_memory()?;
+    mem.execute_batch(SCHEMA)?;
+    let mut shape = schema_shape(&mem)?;
+    if layout == SCHEMA_VERSION {
+        return Ok(shape);
     }
-    tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
-    tx.commit()?;
+    // Layout 47: layout 48 plus the feature-check columns and index on tasks.
+    if let Some(tasks) = shape.tables.get_mut("tasks") {
+        for col in ["checked", "checked_by", "parent_feature_id"] {
+            tasks.insert(col.to_owned());
+        }
+    }
+    shape.indexes.insert("tasks_by_parent_feature".to_owned());
+    if layout == 47 {
+        return Ok(shape);
+    }
+    // Layout 46: layout 47 before member_blocks/refusal_provenance/auto_quota_recovery and before
+    // retiring backup_of, refusals, switches.{swap,why}, and pending_handoffs.guarded.
+    for tbl in ["member_blocks", "member_block_tasks", "refusal_provenance"] {
+        shape.tables.remove(tbl);
+    }
+    for trig in [
+        "member_block_verify_target",
+        "member_block_work_changed",
+        "member_block_work_deleted",
+        "member_block_runs_changed",
+    ] {
+        shape.triggers.remove(trig);
+    }
+    for idx in [
+        "member_blocks_by_target",
+        "member_blocks_by_attempt",
+        "member_block_tasks_by_task",
+        "member_block_tasks_by_not_moved_to",
+        "refusal_provenance_by_task",
+        "refusal_provenance_by_member",
+        "refusal_provenance_by_target",
+    ] {
+        shape.indexes.remove(idx);
+    }
+    if let Some(projects) = shape.tables.get_mut("projects") {
+        projects.remove("auto_quota_recovery");
+    }
+    if let Some(members) = shape.tables.get_mut("members") {
+        members.insert("backup_of".to_owned());
+    }
+    if let Some(switches) = shape.tables.get_mut("switches") {
+        switches.insert("swap".to_owned());
+        switches.insert("why".to_owned());
+    }
+    if let Some(handoffs) = shape.tables.get_mut("pending_handoffs") {
+        handoffs.insert("guarded".to_owned());
+    }
+    shape.tables.insert(
+        "refusals".to_owned(),
+        [
+            "member_id",
+            "task_id",
+            "kind",
+            "heading",
+            "at_ms",
+            "provider_reset_ms",
+            "coverage",
+            "held_why",
+            "why_task_id",
+            "to_member_id",
+            "moved_by",
+            "told",
+            "stage_id",
+        ]
+        .into_iter()
+        .map(str::to_owned)
+        .collect(),
+    );
+    for trig in ["refusal_stage_deleted", "refusal_rejoin"] {
+        shape.triggers.insert(trig.to_owned());
+    }
+    for idx in ["refusals_standing", "refusals_by_task", "refusals_by_target", "members_by_backup_of"] {
+        shape.indexes.insert(idx.to_owned());
+    }
+    Ok(shape)
+}
+
+fn matches_layout(conn: &Connection, layout: i64) -> Result<bool, LedgerError> {
+    Ok(schema_shape(conn)? == expected_shape(layout)?)
+}
+
+fn canonical_backup_roles(name: &str, role: &str, roles_raw: &str) -> Result<Vec<&'static str>, LedgerError> {
+    let parsed: Vec<String> = serde_json::from_str(roles_raw)
+        .map_err(|e| LedgerError::Unknown(format!("invalid roles json on backup @{name}: {e}")))?;
+    let held = if parsed.is_empty() { vec![role.to_owned()] } else { parsed };
+    let mut served: Vec<&'static str> = Vec::with_capacity(held.len());
+    for word in held {
+        let canonical = match word.as_str() {
+            "lead" => "lead",
+            "worker" => "worker",
+            "frontend" => "frontend",
+            "architect" | "advisor" => "architect",
+            "reviewer" => "reviewer",
+            "tester" => "tester",
+            "designer" => "designer",
+            other => {
+                return Err(LedgerError::Unknown(format!("@{name} is the backup of unsupported role {other}")));
+            }
+        };
+        if !served.contains(&canonical) {
+            served.push(canonical);
+        }
+    }
+    Ok(served)
+}
+
+struct IndependentMembersPlan {
+    updates: Vec<(i64, &'static str, String, Option<String>)>,
+    clear_cooldowns: Vec<i64>,
+}
+
+/// Strictly read-only preflight for layout 46 -> 47:
+/// - Validates every backup row (active pairings inherit from their current parent and reject
+///   unsupported roles like `chief`/`counsel`; already-departed backups preserve their own
+///   recorded role and tier, canonicalizing legacy `advisor` -> `architect`).
+/// - Collects pre-layout-38 quota-history cooldowns to clear.
+///
+/// Running this before `VACUUM INTO` and before starting any write transaction ensures a late
+/// invalid backup row never writes uncommitted WAL frames before rolling back.
+fn plan_independent_members(conn: &Connection) -> Result<IndependentMembersPlan, LedgerError> {
+    type BackupRow = (i64, String, Option<i64>, String, String, Option<String>, String, String, Option<String>);
+    let backups: Vec<BackupRow> = conn
+        .prepare(
+            "SELECT backup.id, backup.name, backup.left_at_ms,
+                    backup.role, backup.roles, backup.tier,
+                    member.role, member.roles, member.tier
+             FROM members AS backup JOIN members AS member ON member.id = backup.backup_of ORDER BY backup.id",
+        )?
+        .query_map([], |row| {
+            Ok((
+                row.get(0)?,
+                row.get(1)?,
+                row.get(2)?,
+                row.get(3)?,
+                row.get(4)?,
+                row.get(5)?,
+                row.get(6)?,
+                row.get(7)?,
+                row.get(8)?,
+            ))
+        })?
+        .collect::<Result<_, _>>()?;
+    let mut updates = Vec::with_capacity(backups.len());
+    for (id, name, left_at_ms, own_role, own_roles, own_tier, parent_role, parent_roles, parent_tier) in backups {
+        let (served, tier) = if left_at_ms.is_some() {
+            (canonical_backup_roles(&name, &own_role, &own_roles)?, own_tier)
+        } else {
+            (canonical_backup_roles(&name, &parent_role, &parent_roles)?, parent_tier)
+        };
+        let roles_json =
+            serde_json::to_string(&served).map_err(|e| LedgerError::Unknown(format!("encode roles: {e}")))?;
+        updates.push((id, served[0], roles_json, tier));
+    }
+    let rests: Vec<(i64, String)> = conn
+        .prepare("SELECT member_id, reason FROM member_cooldowns")?
+        .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
+        .collect::<Result<_, _>>()?;
+    let clear_cooldowns = rests.into_iter().filter(|(_, reason)| quota_history(reason)).map(|(id, _)| id).collect();
+    Ok(IndependentMembersPlan { updates, clear_cooldowns })
+}
+
+fn apply_independent_members(conn: &Connection, plan: &IndependentMembersPlan) -> Result<(), LedgerError> {
+    for (id, role, roles_json, tier) in &plan.updates {
+        conn.execute(
+            "UPDATE members SET role = ?2, roles = ?3, tier = ?4 WHERE id = ?1",
+            params![id, role, roles_json, tier],
+        )?;
+    }
+    for member in &plan.clear_cooldowns {
+        conn.execute("DELETE FROM member_cooldowns WHERE member_id = ?1", [member])?;
+    }
     Ok(())
 }
 
-/// Check compatibility before changing the journal mode. Even closing a rejected
-/// database can otherwise checkpoint an outstanding WAL into the database file.
+/// Pre-layout-38 quota/credit cooldown strings that layout 47 cleared before retiring backups.
+fn quota_history(reason: &str) -> bool {
+    fn pause(duration: &str) -> Option<u8> {
+        let (hours, minutes) = duration.strip_suffix(" min")?.split_once(" h ")?;
+        if hours.is_empty() || !hours.bytes().all(|b| b.is_ascii_digit()) || (hours.starts_with('0') && hours != "0") {
+            return None;
+        }
+        let m = minutes.parse::<u8>().ok()?;
+        if m > 59 || m.to_string() != minutes || (hours == "0" && m == 0) {
+            return None;
+        }
+        Some(if hours == "0" { m } else { 60 })
+    }
+
+    if matches!(reason, "its quota ran out" | "its account is out of credit")
+        || reason.strip_prefix("its quota ran out, and resets in about ").and_then(pause).is_some()
+    {
+        return true;
+    }
+    let head = reason.split_once(": ").map_or(reason, |(head, _)| head);
+    if matches!(head, "quota reached" | "account out of credit")
+        || head.strip_prefix("quota reached; resets in about ").and_then(pause).is_some()
+    {
+        return true;
+    }
+    let Some((heading, rest)) = reason.split_once(" · routing pause ") else { return false };
+    match heading {
+        "account out of credit" => rest == "60 min",
+        "quota reached"
+        | "account quota reached"
+        | "Fable limit reached"
+        | "Opus limit reached"
+        | "Sonnet limit reached"
+        | "Haiku limit reached" => {
+            if rest == "15 min" {
+                return true;
+            }
+            let Some((n, reset)) = rest.split_once(" min · provider reset about ") else { return false };
+            reset.strip_suffix(" after refusal").and_then(pause).is_some_and(|expected| n == expected.to_string())
+        }
+        _ => false,
+    }
+}
+
+/// Ensures `path` (including dangling symlinks) does not already exist and is valid for the OS.
+fn ensure_path_absent(path: &Path) -> Result<(), LedgerError> {
+    match std::fs::symlink_metadata(path) {
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Ok(_) => Err(LedgerError::Unknown(format!("refusing to overwrite existing path {}", path.display()))),
+        Err(err) => Err(LedgerError::Unknown(format!("cannot check backup path {}: {err}", path.display()))),
+    }
+}
+
+/// Writes a consistent standalone backup of `conn` into an owned private sibling staging directory
+/// and publishes it atomically via `hard_link` to `<file>.pre-48-<stamp>` without clobbering any
+/// pre-existing file, symlink, or SQLite sidecar (`-journal`, `-wal`, `-shm`).
+fn create_pre48_backup(conn: &Connection, db_path: &Path) -> Result<PathBuf, LedgerError> {
+    // SQLite's own clock names the copy: the host's time of day is not handed to the store.
+    let stamp: i64 = conn.query_row("SELECT CAST(unixepoch('subsec') * 1000 AS INTEGER)", [], |row| row.get(0))?;
+    let mut final_os = db_path.as_os_str().to_owned();
+    final_os.push(format!(".pre-48-{stamp}"));
+    let final_path = PathBuf::from(&final_os);
+
+    ensure_path_absent(&final_path)?;
+    for suffix in ["-journal", "-wal", "-shm"] {
+        let mut sidecar = final_os.clone();
+        sidecar.push(suffix);
+        ensure_path_absent(Path::new(&sidecar))?;
+    }
+
+    let parent = db_path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."));
+    static STAGE_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let seq = STAGE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let stage_dir = parent.join(format!(".cf4-pre48-stage-{}-{stamp}-{seq}", std::process::id()));
+    let mut builder = std::fs::DirBuilder::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt as _;
+        builder.mode(0o700);
+    }
+    builder.create(&stage_dir).map_err(|err| {
+        LedgerError::Unknown(format!("cannot create backup staging dir {}: {err}", stage_dir.display()))
+    })?;
+
+    let staged_file = stage_dir.join("backup.sqlite3");
+    let vacuum_result = conn.execute("VACUUM INTO ?1", [staged_file.to_string_lossy().as_ref()]);
+    if let Err(err) = vacuum_result {
+        let _ = std::fs::remove_dir_all(&stage_dir);
+        return Err(err.into());
+    }
+    let publish_result = std::fs::hard_link(&staged_file, &final_path);
+    let _ = std::fs::remove_dir_all(&stage_dir);
+    if let Err(err) = publish_result {
+        return Err(LedgerError::Unknown(format!("cannot publish pre-48 backup {}: {err}", final_path.display())));
+    }
+    Ok(final_path)
+}
+
+/// Brings a layout-46 or layout-47 store up to [`SCHEMA_VERSION`] in one transaction, after
+/// validating pre-existing integrity and copying the store whole beside itself
+/// (`<file>.pre-48-<ms>`) when it lives in a file. Caller holds `NO_CKPT_ON_CLOSE = true`
+/// across this call so any preflight, backup, or transaction error leaves the original DB and
+/// WAL untouched.
+fn upgrade_to_48(conn: &mut Connection, from: i64, backup_of: Option<&Path>) -> Result<(), LedgerError> {
+    let host_open: i64 = conn
+        .query_row("SELECT host_open FROM host_generation WHERE singleton = 1", [], |row| row.get(0))
+        .map_err(|_| {
+            LedgerError::Unknown(format!("cannot upgrade layout {from} board: missing host_generation singleton row"))
+        })?;
+    if host_open == i64::MAX {
+        return Err(LedgerError::Unknown(format!(
+            "cannot upgrade layout {from} board: host_generation counter cannot advance"
+        )));
+    }
+    if conn.prepare("PRAGMA foreign_key_check")?.exists([])? {
+        return Err(LedgerError::Unknown(format!(
+            "cannot upgrade layout {from} board: pre-existing foreign key violation"
+        )));
+    }
+    let backup_plan = if from == 46 { Some(plan_independent_members(conn)?) } else { None };
+    let expected_48 = expected_shape(SCHEMA_VERSION)?;
+
+    let owned_backup = match backup_of {
+        Some(path) => Some(create_pre48_backup(conn, path)?),
+        None => None,
+    };
+
+    let applied = (|| -> Result<(), LedgerError> {
+        conn.pragma_update(None, "foreign_keys", "ON")?;
+        let tx = conn.transaction()?;
+        if let Some(plan) = &backup_plan {
+            apply_independent_members(&tx, plan)?;
+            tx.execute_batch(UPGRADE_TO_47)?;
+        }
+        tx.execute_batch(UPGRADE_TO_48)?;
+        if tx.prepare("PRAGMA foreign_key_check")?.exists([])? {
+            return Err(LedgerError::Unknown(format!(
+                "foreign key violation after upgrading the board from layout {from} to layout 48"
+            )));
+        }
+        if schema_shape(&tx)? != expected_48 {
+            return Err(LedgerError::Unknown(format!(
+                "schema verification failed after upgrading the board from layout {from} to layout 48"
+            )));
+        }
+        let post_host_open: i64 = tx
+            .query_row("SELECT host_open FROM host_generation WHERE singleton = 1", [], |row| row.get(0))
+            .map_err(|_| LedgerError::Unknown("missing host_generation singleton after upgrade".into()))?;
+        if post_host_open == i64::MAX {
+            return Err(LedgerError::Unknown("host_generation counter cannot advance after upgrade".into()));
+        }
+        tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
+        tx.commit()?;
+        Ok(())
+    })();
+    if let Err(err) = applied {
+        if let Some(backup) = owned_backup {
+            let _ = std::fs::remove_file(backup);
+        }
+        return Err(err);
+    }
+    Ok(())
+}
+
+/// Check compatibility before changing the journal mode. Hold `NO_CKPT_ON_CLOSE` throughout
+/// preflight and upgrade so any rejected or failed open leaves the database file and any
+/// outstanding WAL byte-for-byte untouched.
 fn prepare_connection(conn: &mut Connection, allow_create: bool, backup_of: Option<&Path>) -> Result<(), LedgerError> {
+    conn.set_db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, true)?;
     conn.pragma_update(None, "busy_timeout", 5000)?;
     let mut found: i64 = conn.query_row("PRAGMA user_version", [], |row| row.get(0))?;
-    if found == UPGRADABLE_FROM && allow_create && is_layout_47(conn)? {
-        upgrade_from_47(conn, backup_of)?;
+    if allow_create && ((found == 46 && matches_layout(conn, 46)?) || (found == 47 && matches_layout(conn, 47)?)) {
+        upgrade_to_48(conn, found, backup_of)?;
         found = SCHEMA_VERSION;
     }
     let empty_schema = found == 0
@@ -103,7 +447,6 @@ fn prepare_connection(conn: &mut Connection, allow_create: bool, backup_of: Opti
             )?
             .exists([])?;
     if found != SCHEMA_VERSION && !(allow_create && empty_schema) {
-        conn.set_db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, true)?;
         return Err(if found < SCHEMA_VERSION {
             LedgerError::Older { found, known: SCHEMA_VERSION }
         } else {
@@ -124,6 +467,7 @@ fn prepare_connection(conn: &mut Connection, allow_create: bool, backup_of: Opti
         tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
         tx.commit()?;
     }
+    conn.set_db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, false)?;
     Ok(())
 }
 

@@ -413,7 +413,7 @@ fn fresh_database_uses_the_current_schema_and_reopens_without_rewriting_rows() {
 #[test]
 fn incompatible_database_versions_are_rejected_without_changing_the_file_or_its_wal() {
     let tmp = tempfile::tempdir().unwrap();
-    for version in [0, 21, 47, 49, 99] {
+    for version in [0, 21, 46, 47, 49, 99] {
         for wal in [false, true] {
             let path = tmp.path().join(format!("board-{version}-{wal}.sqlite3"));
             let conn = Connection::open(&path).unwrap();
@@ -483,6 +483,8 @@ fn a_layout_47_board_is_upgraded_with_its_leads_and_their_messages_deleted() {
     let conn = store.conn();
     assert_eq!(conn.query_row("PRAGMA user_version", [], |row| row.get::<_, i64>(0)).unwrap(), 48);
     assert!(!conn.prepare("PRAGMA foreign_key_check").unwrap().exists([]).unwrap());
+    let fresh = Ledger::in_memory().unwrap();
+    assert_eq!(layout_of(&conn), layout_of(&fresh.conn()), "upgraded 47 -> 48 DDL must match fresh layout 48");
     let count = |sql: &str| conn.query_row(sql, [], |row| row.get::<_, i64>(0)).unwrap();
     assert_eq!(count("SELECT COUNT(*) FROM members WHERE role = 'lead'"), 0);
     assert_eq!(count("SELECT COUNT(*) FROM messages"), 1);
@@ -516,6 +518,395 @@ fn a_layout_47_board_is_upgraded_with_its_leads_and_their_messages_deleted() {
     assert_eq!(backup.query_row("SELECT COUNT(*) FROM members", [], |row| row.get::<_, i64>(0)).unwrap(), 4);
     drop(store);
     assert!(Ledger::open(&path).is_ok(), "a second open of the upgraded board");
+}
+
+#[test]
+fn a_layout_46_board_upgrades_through_47_to_48_with_backup_blocks_and_exact_schema_objects() {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("board.sqlite3");
+    {
+        let conn = Connection::open(&path).unwrap();
+        conn.pragma_update(None, "journal_mode", "WAL").unwrap();
+        conn.execute_batch(include_str!("../tests/fixtures/layout-46.sql")).unwrap();
+        conn.execute_batch(
+            "INSERT INTO projects (id, slug, name, dir, created_at_ms) VALUES (1, 'one', 'One', '/one', 1);
+             INSERT INTO members (id, project_id, name, role, harness, args, pass, created_at_ms, tier, roles, backup_of) VALUES
+                (1, 1, 'chief', 'chief', 'pi', '[]', 'p-1', 1, NULL, '[\"chief\"]', NULL),
+                (2, 1, 'lead', 'lead', 'pi', '[]', 'p-2', 1, NULL, '[\"lead\"]', NULL),
+                (3, 1, 'lead-b', 'lead', 'pi', '[]', 'p-3', 1, NULL, '[]', 2),
+                (4, 1, 'w1', 'worker', 'pi', '[]', 'p-4', 1, 'standard', '[\"worker\"]', NULL),
+                (5, 1, 'w1-b', 'worker', 'pi', '[]', 'p-5', 1, 'standard', '[]', 4),
+                (6, 1, 'ad1', 'advisor', 'pi', '[]', 'p-6', 1, 'complex', '[\"advisor\"]', NULL),
+                (7, 1, 'ad1-b', 'advisor', 'pi', '[]', 'p-7', 1, 'complex', '[]', 6),
+                (8, 1, 'img', 'designer', 'pi', '[]', 'p-8', 1, NULL, '[\"designer\"]', NULL);
+             INSERT INTO tasks (id, project_id, title, brief, state, assignee, created_at_ms, updated_at_ms,
+                                given_by, first_given_to, checked, checked_by, parent_feature_id) VALUES
+                (1, 1, 'Feature', '', 'checked', 2, 1, 1, 1, 2, 'verified', 1, NULL),
+                (2, 1, 'Subtask', '', 'finished', 4, 1, 1, 2, 4, NULL, 0, 1),
+                (3, 1, 'Held by lead', '', 'working', 2, 1, 1, 0, 2, NULL, 0, NULL),
+                (4, 1, 'Blocked worker task', '', 'working', 4, 1, 1, 1, 4, NULL, 0, NULL),
+                (5, 1, 'Backup held task', '', 'working', 5, 1, 1, 1, 5, NULL, 0, NULL);
+             INSERT INTO refusals (member_id, task_id, kind, heading, at_ms, provider_reset_ms, coverage, held_why, told)
+                VALUES
+                (4, 4, 'usage', 'Usage limit reached', 100, 9000, 'held', 'no_backup', 0),
+                (1, NULL, 'credit', 'Out of credit', 120, NULL, 'held', 'no_backup', 1);
+             INSERT INTO refusals (member_id, task_id, kind, heading, at_ms, provider_reset_ms, coverage, to_member_id, moved_by, told)
+                VALUES (4, 2, 'usage', 'Moved usage', 90, 8000, 'moved', 5, 2, 0);
+             INSERT INTO member_cooldowns (member_id, reason, until_ms)
+                VALUES (4, 'its quota ran out', 5000);
+             INSERT INTO switches (member_id, harness, asked_at_ms, swap)
+                VALUES (4, 'pi', 100, 1);
+             INSERT INTO pending_handoffs (task_id, from_member, to_member, why, created_at_ms, asked_by, guarded)
+                VALUES (4, 4, 6, 'lead move', 100, 2, 1);
+             INSERT INTO messages (id, project_id, to_member, from_member, task_id, kind, body, created_at_ms) VALUES
+                (1, 1, 2, 1, 1, 'task', 'to the lead', 1),
+                (2, 1, 1, 2, 1, 'result', 'from the lead', 2),
+                (3, 1, 4, 1, 2, 'task', 'to the worker', 3);
+             UPDATE messages SET reply_to = 2 WHERE id = 3;
+             INSERT INTO conversations (member_id, task_id, harness, name) VALUES
+                (2, 0, 'pi', 'lead-chat'),
+                (5, 5, 'pi', 'backup-chat');
+             INSERT INTO said (member_id, harness, conversation, who, text, copied_at_ms) VALUES (2, 'pi', 'lead-chat', 'agent', 'hi', 1);
+             INSERT INTO project_memory (id, project_id, seq, author_id, author_name, author_role, created_at_ms, origin, scope, kind, topic, summary)
+                VALUES (1, 1, 1, 2, 'lead', 'lead', 1, 'save', 'project', 'decision', 'choice', 'keep this note');
+             INSERT INTO project_specs (id, project_id, slug, title, created_at_ms, updated_at_ms)
+                VALUES (1, 1, 'keep-spec', 'Keep Spec', 1, 1);
+             INSERT INTO spec_criteria (spec_id, seq, text, updated_at_ms) VALUES (1, 1, 'Criterion 1', 1);
+             INSERT INTO spec_task_links (spec_id, task_id) VALUES (1, 2);
+             INSERT INTO spec_memory_links (spec_id, memory_id) VALUES (1, 1);",
+        )
+        .unwrap();
+        conn.pragma_update(None, "user_version", 46).unwrap();
+    }
+
+    let store = Ledger::open(&path).unwrap();
+    let conn = store.conn();
+    assert_eq!(conn.query_row("PRAGMA user_version", [], |row| row.get::<_, i64>(0)).unwrap(), 48);
+    assert!(!conn.prepare("PRAGMA foreign_key_check").unwrap().exists([]).unwrap());
+    assert_eq!(conn.query_row("PRAGMA integrity_check", [], |r| r.get::<_, String>(0)).unwrap(), "ok");
+    let normalize_ddl = |ddl: Vec<String>| -> Vec<String> {
+        ddl.into_iter().map(|s| s.replace(" ,", ",").replace(" )", ")").replace("( ", "(")).collect()
+    };
+    let fresh = Ledger::in_memory().unwrap();
+    assert_eq!(
+        normalize_ddl(layout_of(&conn)),
+        normalize_ddl(layout_of(&fresh.conn())),
+        "upgraded 46 -> 48 DDL must match fresh layout 48"
+    );
+    let count = |sql: &str| conn.query_row(sql, [], |row| row.get::<_, i64>(0)).unwrap();
+    assert_eq!(count("SELECT COUNT(*) FROM members WHERE role = 'lead'"), 0);
+    assert_eq!(count("SELECT COUNT(*) FROM members WHERE name IN ('w1-b', 'ad1-b') AND left_at_ms IS NOT NULL"), 2);
+    assert_eq!(count("SELECT COUNT(*) FROM member_cooldowns"), 0);
+    assert_eq!(count("SELECT COUNT(*) FROM switches"), 0);
+    assert_eq!(count("SELECT COUNT(*) FROM refusal_provenance WHERE member_id = 4 AND moved_by IS NULL"), 1);
+    assert_eq!(count("SELECT COUNT(*) FROM pending_handoffs WHERE task_id = 4 AND asked_by = 0"), 1);
+    assert_eq!(count("SELECT COUNT(*) FROM project_memory WHERE author_id IS NULL AND author_name = 'lead'"), 1);
+    drop(conn);
+
+    // Active members: chief, w1, ad1, img (leads deleted, worker/advisor backups retired).
+    let active: Vec<_> = store.members(1).unwrap().into_iter().map(|m| (m.name, m.tier)).collect();
+    assert_eq!(
+        active,
+        vec![
+            ("chief".into(), None),
+            ("w1".into(), Some(Tier::Standard)),
+            ("ad1".into(), Some(Tier::Complex)),
+            ("img".into(), Some(Tier::Standard)),
+        ]
+    );
+    // Worker refusal and Chief standing refusal became active member_blocks incidents; backup's task was cancelled cleanly.
+    let block = store.member_block(4).unwrap().expect("worker block preserved across 46 -> 47 -> 48");
+    assert_eq!((block.task_id, block.provider_reset_ms), (Some(4), Some(9000)));
+    let chief_block = store.member_block(1).unwrap().expect("chief standing block preserved across 46 -> 47 -> 48");
+    assert_eq!((chief_block.task_id, chief_block.told), (None, true));
+    assert_eq!(store.task(1).unwrap().unwrap().state, TaskState::Finished);
+    assert_eq!(store.task(2).unwrap().unwrap().state, TaskState::Finished);
+    assert_eq!(store.task(3).unwrap().unwrap().state, TaskState::Backlog);
+    assert_eq!(store.task(5).unwrap().unwrap().state, TaskState::Cancelled);
+    assert_eq!(store.specs_list(1, None).unwrap().len(), 1);
+    assert_eq!(store.memory_current_for_project(1, 10).unwrap().len(), 1);
+
+    // Backup file captured pre-48 layout 46 intact.
+    let backups: Vec<_> = std::fs::read_dir(tmp.path())
+        .unwrap()
+        .filter_map(|entry| entry.ok().map(|e| e.file_name().to_string_lossy().into_owned()))
+        .filter(|name| name.starts_with("board.sqlite3.pre-48-"))
+        .collect();
+    assert_eq!(backups.len(), 1, "{backups:?}");
+    let backup = Connection::open(tmp.path().join(&backups[0])).unwrap();
+    assert_eq!(backup.query_row("PRAGMA user_version", [], |row| row.get::<_, i64>(0)).unwrap(), 46);
+    assert_eq!(backup.query_row("SELECT COUNT(*) FROM members", [], |row| row.get::<_, i64>(0)).unwrap(), 8);
+    drop(store);
+    assert!(Ledger::open(&path).is_ok(), "a second open of the upgraded 46 -> 48 board");
+}
+
+#[test]
+fn a_layout_46_board_with_backup_of_chief_fails_without_modifying_the_database_or_leaving_backup() {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("board.sqlite3");
+    {
+        let conn = Connection::open(&path).unwrap();
+        conn.pragma_update(None, "journal_mode", "WAL").unwrap();
+        conn.execute_batch(include_str!("../tests/fixtures/layout-46.sql")).unwrap();
+        conn.execute_batch(
+            "INSERT INTO projects (id, slug, name, dir, created_at_ms) VALUES (1, 'one', 'One', '/one', 1);
+             INSERT INTO members (id, project_id, name, role, harness, args, pass, created_at_ms, tier, roles, backup_of) VALUES
+                (1, 1, 'chief', 'chief', 'pi', '[]', 'p-1', 1, NULL, '[\"chief\"]', NULL),
+                (2, 1, 'chief-b', 'chief', 'pi', '[]', 'p-2', 1, NULL, '[]', 1);",
+        )
+        .unwrap();
+        conn.pragma_update(None, "user_version", 46).unwrap();
+    }
+    let before = std::fs::read(&path).unwrap();
+    let err = Ledger::open(&path).err().expect("backup of chief must fail upgrade");
+    assert!(err.to_string().contains("chief"), "{err}");
+    assert_eq!(std::fs::read(&path).unwrap(), before, "failed upgrade must leave database file untouched");
+    let leftovers: Vec<_> = std::fs::read_dir(tmp.path())
+        .unwrap()
+        .filter_map(|e| e.ok().map(|e| e.file_name().to_string_lossy().into_owned()))
+        .filter(|name| name.starts_with("board.sqlite3.pre-48-"))
+        .collect();
+    assert!(leftovers.is_empty(), "failed upgrade must not leave backup behind: {leftovers:?}");
+}
+
+#[test]
+fn departed_backup_keeps_its_own_role_when_primary_is_rehired_as_lead_counsel_or_reviewer() {
+    for (rehired_role, rehired_tier) in [("lead", None), ("counsel", None), ("reviewer", Some("complex"))] {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("board.sqlite3");
+        {
+            let conn = Connection::open(&path).unwrap();
+            conn.pragma_update(None, "journal_mode", "WAL").unwrap();
+            conn.execute_batch(include_str!("../tests/fixtures/layout-46.sql")).unwrap();
+            conn.execute_batch(
+                "INSERT INTO projects (id, slug, name, dir, created_at_ms) VALUES (1, 'one', 'One', '/one', 1);
+                 INSERT INTO members (id, project_id, name, role, harness, args, pass, created_at_ms, tier, roles, backup_of, left_at_ms) VALUES
+                    (1, 1, 'chief', 'chief', 'pi', '[]', 'p-1', 1, NULL, '[\"chief\"]', NULL, NULL),
+                    (2, 1, 'w1', 'worker', 'pi', '[]', 'p-2', 1, 'standard', '[\"worker\"]', NULL, NULL),
+                    (3, 1, 'w1-b', 'worker', 'pi', '[]', 'p-3', 1, 'standard', '[]', 2, 50);
+                 INSERT INTO tasks (id, project_id, title, brief, state, assignee, created_at_ms, updated_at_ms, given_by, first_given_to)
+                    VALUES (1, 1, 'Done by backup', 'brief', 'finished', 3, 1, 2, 1, 3);
+                 INSERT INTO messages (id, project_id, to_member, from_member, task_id, kind, body, created_at_ms) VALUES
+                    (1, 1, 3, 1, 1, 'task', 'please finish', 1),
+                    (2, 1, 1, 3, 1, 'result', 'all done', 2);",
+            )
+            .unwrap();
+            let rehired_roles = format!("[\"{rehired_role}\"]");
+            conn.execute(
+                "UPDATE members SET role = ?1, roles = ?2, tier = ?3 WHERE id = 2",
+                rusqlite::params![rehired_role, rehired_roles, rehired_tier],
+            )
+            .unwrap();
+            conn.pragma_update(None, "user_version", 46).unwrap();
+        }
+        let store = Ledger::open(&path).unwrap_or_else(|e| panic!("rehire={rehired_role} failed: {e}"));
+        let backup = store.member(3).unwrap().expect("departed worker backup must survive");
+        assert_eq!(backup.role, MemberRole::Worker, "rehire={rehired_role}");
+        assert_eq!(backup.tier, Some(Tier::Standard), "rehire={rehired_role}");
+        assert!(backup.left, "rehire={rehired_role}");
+        assert_eq!(store.task(1).unwrap().unwrap().assignee, Some(3), "rehire={rehired_role}");
+        assert_eq!(store.messages_of(1).unwrap().len(), 2, "rehire={rehired_role}");
+        if rehired_role == "lead" {
+            assert!(store.member(2).unwrap().is_none(), "rehired lead primary is deleted");
+        } else {
+            assert!(store.member(2).unwrap().is_some(), "non-lead primary survives");
+        }
+    }
+}
+
+#[test]
+fn upgrade_to_48_repairs_stranded_queued_and_waiting_worker_tasks_and_finalizes_lead_handoff_receipts() {
+    for from_version in [46_i64, 47_i64] {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("board.sqlite3");
+        {
+            let conn = Connection::open(&path).unwrap();
+            conn.pragma_update(None, "journal_mode", "WAL").unwrap();
+            if from_version == 46 {
+                conn.execute_batch(include_str!("../tests/fixtures/layout-46.sql")).unwrap();
+            } else {
+                conn.execute_batch(include_str!("../tests/fixtures/layout-47.sql")).unwrap();
+            }
+            conn.execute_batch(
+                "INSERT INTO projects (id, slug, name, dir, created_at_ms) VALUES (1, 'one', 'One', '/one', 1);
+                 INSERT INTO members (id, project_id, name, role, harness, args, pass, created_at_ms, tier, roles) VALUES
+                    (1, 1, 'chief', 'chief', 'pi', '[]', 'p-1', 1, NULL, '[\"chief\"]'),
+                    (2, 1, 'lead', 'lead', 'pi', '[]', 'p-2', 1, NULL, '[\"lead\"]'),
+                    (3, 1, 'w1', 'worker', 'pi', '[]', 'p-3', 1, 'standard', '[\"worker\"]'),
+                    (4, 1, 'w2', 'worker', 'pi', '[]', 'p-4', 1, 'standard', '[\"worker\"]'),
+                    (5, 1, 'w3', 'worker', 'pi', '[]', 'p-5', 1, 'standard', '[\"worker\"]');
+                 INSERT INTO tasks (id, project_id, title, brief, state, assignee, created_at_ms, updated_at_ms, given_by, first_given_to) VALUES
+                    (1, 1, 'Queued from lead', 'Do X carefully', 'queued', 3, 1, 1, 2, 3),
+                    (2, 1, 'Waiting unanswered', 'Build Y', 'waiting', 4, 1, 1, 2, 4),
+                    (3, 1, 'Waiting unread answer', 'Build Z', 'waiting', 5, 1, 1, 2, 5),
+                    (4, 1, 'Lead handoff task', '', 'working', 2, 1, 1, 1, 2);
+                 INSERT INTO messages (id, project_id, to_member, from_member, task_id, kind, body, reply_to, created_at_ms, read_at_ms) VALUES
+                    (1, 1, 3, 2, 1, 'task', 'T-1: Queued from lead', NULL, 10, NULL),
+                    (2, 1, 4, 2, 2, 'task', 'T-2: Waiting unanswered', NULL, 10, 11),
+                    (3, 1, 2, 4, 2, 'question', 'Which format for Y?', NULL, 12, 13),
+                    (4, 1, 5, 2, 3, 'task', 'T-3: Waiting unread answer', NULL, 10, 11),
+                    (5, 1, 2, 5, 3, 'question', 'Which port for Z?', NULL, 12, 13),
+                    (6, 1, 5, 2, 3, 'answer', 'Use 8080', 5, 14, NULL);
+                 INSERT INTO pending_handoffs (stage_id, task_id, from_member, to_member, why, created_at_ms, asked_by)
+                    VALUES (1, 4, 2, 3, 'person move', 20, 0);
+                 INSERT INTO operation_receipts (caller_scope, op_id, request_digest, interrupted_json, created_at_ms, state, stage_id)
+                    VALUES ('person', 'op-lead-move', 'd1', '{\"interrupted\":true}', 20, 'pending', 1);",
+            )
+            .unwrap();
+            if from_version == 46 {
+                conn.execute("UPDATE pending_handoffs SET guarded = 1 WHERE stage_id = 1", []).unwrap();
+            }
+            conn.pragma_update(None, "user_version", from_version).unwrap();
+        }
+        let store = Ledger::open(&path).unwrap();
+        // 1) Queued task T-1 got a regenerated unread board task dispatch for w1.
+        let w1_unread = store.unread_for_member(3).unwrap();
+        assert_eq!(w1_unread.len(), 1, "from={from_version}");
+        assert_eq!(
+            (w1_unread[0].kind, w1_unread[0].task_id, w1_unread[0].from),
+            (MessageKind::Task, Some(1), Party::Board)
+        );
+        assert!(w1_unread[0].body.contains("Do X carefully"), "from={from_version}: {}", w1_unread[0].body);
+        // 2) Waiting task T-2's unanswered question was re-homed unread to the person.
+        let person_msgs = store.messages_for_person(1).unwrap();
+        assert_eq!(person_msgs.len(), 1, "from={from_version}");
+        assert_eq!(
+            (person_msgs[0].kind, person_msgs[0].task_id, person_msgs[0].from, person_msgs[0].read_at_ms),
+            (MessageKind::Question, Some(2), Party::Member(4), None)
+        );
+        assert_eq!(person_msgs[0].body, "Which format for Y?");
+        // 3) Waiting task T-3 (whose unread Lead answer was deleted) got a board answer so w3 unblocks.
+        let w3_unread = store.unread_for_member(5).unwrap();
+        assert_eq!(w3_unread.len(), 1, "from={from_version}");
+        assert_eq!(
+            (w3_unread[0].kind, w3_unread[0].task_id, w3_unread[0].from),
+            (MessageKind::Answer, Some(3), Party::Board)
+        );
+        // 4) Pending operation receipt on a Lead-endpoint handoff was finalized rather than cascade-deleted.
+        let receipt = store.operation_receipt_get("person", "op-lead-move").unwrap().expect("receipt preserved");
+        assert_eq!(receipt.reply_json, "{\"interrupted\":true}");
+        assert_eq!(receipt.pending_stage, None);
+    }
+}
+
+#[test]
+fn corrupt_or_incomplete_layout_46_and_47_and_vacuum_failure_leave_db_and_wal_untouched() {
+    let wal_seed = |path: &std::path::Path, from: i64, extra_sql: &str| {
+        let conn = Connection::open(path).unwrap();
+        conn.pragma_update(None, "journal_mode", "WAL").unwrap();
+        conn.set_db_config(rusqlite::config::DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, true).unwrap();
+        if from == 46 {
+            conn.execute_batch(include_str!("../tests/fixtures/layout-46.sql")).unwrap();
+        } else {
+            conn.execute_batch(include_str!("../tests/fixtures/layout-47.sql")).unwrap();
+        }
+        conn.execute_batch(extra_sql).unwrap();
+        conn.pragma_update(None, "user_version", from).unwrap();
+    };
+    let snap = |path: &std::path::Path| {
+        let wal = path.with_file_name(format!("{}-wal", path.file_name().unwrap().to_string_lossy()));
+        (std::fs::read(path).unwrap(), std::fs::read(&wal).ok())
+    };
+
+    for from in [46_i64, 47_i64] {
+        // 1) Missing required table (`task_checks`)
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("board.sqlite3");
+        wal_seed(&path, from, "DROP TABLE task_checks;");
+        let before = snap(&path);
+        assert!(matches!(Ledger::open(&path), Err(LedgerError::Older { found, .. }) if found == from));
+        assert_eq!(snap(&path), before, "missing table must not alter db or WAL (from={from})");
+
+        // 2) Missing `host_generation` singleton
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("board.sqlite3");
+        wal_seed(&path, from, "DELETE FROM host_generation;");
+        let before = snap(&path);
+        assert!(Ledger::open(&path).is_err());
+        assert_eq!(snap(&path), before, "missing host_generation must not alter db or WAL (from={from})");
+
+        // 3) Pre-existing FK violation (orphaned member)
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("board.sqlite3");
+        wal_seed(
+            &path,
+            from,
+            "PRAGMA foreign_keys = OFF;
+             INSERT INTO members (id, project_id, name, role, harness, args, pass, created_at_ms, roles)
+                VALUES (1, 999, 'orphan', 'worker', 'pi', '[]', 'p-1', 1, '[\"worker\"]');",
+        );
+        let before = snap(&path);
+        assert!(Ledger::open(&path).is_err());
+        assert_eq!(snap(&path), before, "pre-existing FK violation must not alter db or WAL (from={from})");
+
+        // 4) Dropped/renamed columns and non-incrementable host_open counter
+        for (label, mutate_sql) in [
+            ("drop host_open", "ALTER TABLE host_generation DROP COLUMN host_open;"),
+            ("host_open max", "UPDATE host_generation SET host_open = 9223372036854775807 WHERE singleton = 1;"),
+            ("drop tasks.result", "ALTER TABLE tasks DROP COLUMN result;"),
+            ("drop tasks.brief", "ALTER TABLE tasks DROP COLUMN brief;"),
+            ("rename task_checks.target_id", "ALTER TABLE task_checks RENAME COLUMN target_id TO missing;"),
+        ] {
+            let tmp = tempfile::tempdir().unwrap();
+            let path = tmp.path().join("board.sqlite3");
+            wal_seed(&path, from, mutate_sql);
+            let before = snap(&path);
+            assert!(Ledger::open(&path).is_err(), "{label} (from={from}) must fail");
+            assert_eq!(snap(&path), before, "{label} (from={from}) must not alter db or WAL");
+        }
+    }
+
+    // 5) Missing trigger on 47 rejected cleanly without altering DB or WAL
+    {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("board.sqlite3");
+        wal_seed(&path, 47, "DROP TRIGGER member_block_work_changed;");
+        let before = snap(&path);
+        assert!(matches!(Ledger::open(&path), Err(LedgerError::Older { found: 47, .. })));
+        assert_eq!(snap(&path), before, "missing trigger on 47 must not alter db or WAL");
+    }
+
+    // 6) Large 46 board with valid backups followed by a late unsupported chief backup:
+    //    preflight rejects before any SQL writes, leaving DB and WAL byte-for-byte identical.
+    {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("board.sqlite3");
+        let mut seed = String::from(
+            "INSERT INTO projects (id, slug, name, dir, created_at_ms) VALUES (1, 'one', 'One', '/one', 1);
+             INSERT INTO members (id, project_id, name, role, harness, args, pass, created_at_ms, tier, roles, backup_of) VALUES
+                (1, 1, 'chief', 'chief', 'pi', '[]', 'p-1', 1, NULL, '[\"chief\"]', NULL),
+                (2, 1, 'w1', 'worker', 'pi', '[]', 'p-2', 1, 'standard', '[\"worker\"]', NULL);",
+        );
+        for i in 3..=40 {
+            seed.push_str(&format!(
+                "INSERT INTO members (id, project_id, name, role, harness, args, pass, created_at_ms, tier, roles, backup_of) \
+                 VALUES ({i}, 1, 'b{i}', 'worker', 'pi', '[]', 'p-{i}', 1, 'standard', '[]', 2);"
+            ));
+        }
+        seed.push_str(
+            "INSERT INTO members (id, project_id, name, role, harness, args, pass, created_at_ms, tier, roles, backup_of) \
+             VALUES (99, 1, 'bad-chief-b', 'chief', 'pi', '[]', 'p-99', 1, NULL, '[]', 1);",
+        );
+        wal_seed(&path, 46, &seed);
+        let before = snap(&path);
+        assert!(Ledger::open(&path).is_err());
+        assert_eq!(snap(&path), before, "late unsupported backup must not spill WAL frames");
+    }
+
+    // 7) VACUUM INTO failure on overly long filename leaves original DB, WAL, and staging dir clean
+    let tmp = tempfile::tempdir().unwrap();
+    let long_name = format!("{}.sqlite3", "b".repeat(234));
+    let path = tmp.path().join(long_name);
+    wal_seed(&path, 46, "");
+    let before = snap(&path);
+    assert!(Ledger::open(&path).is_err());
+    assert_eq!(snap(&path), before, "VACUUM INTO failure must not checkpoint WAL or alter DB");
+    let stage_leftovers: Vec<_> = std::fs::read_dir(tmp.path())
+        .unwrap()
+        .filter_map(|e| e.ok().map(|e| e.file_name().to_string_lossy().into_owned()))
+        .filter(|name| name.contains(".cf4-pre48-stage-"))
+        .collect();
+    assert!(stage_leftovers.is_empty(), "no staging leftovers: {stage_leftovers:?}");
 }
 
 fn seed_work(store: &Ledger) {
