@@ -23,7 +23,7 @@ use super::{compact_preview, refused, Board, BoardError, Caller};
 use crate::text::Channel;
 
 #[path = "specs_markdown.rs"]
-mod markdown;
+pub mod markdown;
 use markdown::{close_open_fence, split_related_markdown, Fences};
 
 /// Uniform content-free refusal used for all blind-task Native Spec denials so callers gain zero
@@ -507,6 +507,39 @@ fn memory_context_row(record: &MemoryRecord) -> String {
     row
 }
 
+/// Keep whole, searchable headings. Count any omitted suffix within the same byte allowance.
+fn section_line(body: &str, budget: usize) -> String {
+    const PREFIX: &str = "\n  Sections: ";
+    if budget <= PREFIX.len() {
+        return String::new();
+    }
+    let headings = markdown::headings(body);
+    let level = markdown::outline_level(&headings);
+    let titles = headings.iter().filter(|h| h.level == level && !h.title.is_empty() && !h.title.contains('\r'));
+    let total = titles.clone().count();
+    let mut line = PREFIX.to_owned();
+    let mut best = String::new();
+    for (index, heading) in titles.enumerate() {
+        if index > 0 {
+            line.push_str(", ");
+        }
+        if line.len() + heading.title.len() > budget {
+            break;
+        }
+        line.push_str(heading.title);
+        let left = total - index - 1;
+        if left == 0 {
+            return line;
+        }
+        let suffix = format!(", +{left} more");
+        if line.len() + suffix.len() <= budget {
+            best.clone_from(&line);
+            best.push_str(&suffix);
+        }
+    }
+    best
+}
+
 fn append_spec_context(
     out: &mut String,
     spec: &ProjectSpec,
@@ -591,8 +624,8 @@ impl Board {
             Vec::new()
         };
         let (spec_cmd, memory_cmd) = match channel {
-            Channel::Cli => ("`cf4 spec get <slug>`", "`cf4 memory search`"),
-            Channel::Mcp => ("`spec_get`", "`memory_search`"),
+            Channel::Cli => ("`cf4 spec get <slug> --section \"<heading>\"`", "`cf4 memory search`"),
+            Channel::Mcp => ("`spec_get` with `section`", "`memory_search`"),
         };
         if ids.is_empty() {
             let memory = self.ledger.memory_current_for_project(project.id, PROJECT_MEMORY_CONTEXT_MAX_ENTRIES + 1)?;
@@ -604,7 +637,7 @@ impl Board {
             } else {
                 memory.len()
             };
-            let mut out = format!("Project memory context (auto-attached; use {memory_cmd} for details):");
+            let mut out = format!("Project memory context (auto-attached; use {memory_cmd} only for missing details):");
             let fallback = memory.iter().filter(|m| !m.source_task_id.is_some_and(|id| needs.contains(&id)));
             let entries = extra.iter().chain(fallback).take(PROJECT_MEMORY_CONTEXT_MAX_ENTRIES).map(memory_context_row);
             context_rows(&mut out, entries, total, "project memory entries", PROJECT_MEMORY_CONTEXT_MAX_BYTES);
@@ -632,7 +665,9 @@ impl Board {
             }
         }
 
-        let mut out = format!("Linked spec context (auto-attached; use {spec_cmd} or {memory_cmd} for details):");
+        let mut out =
+            format!("Linked spec context (auto-attached; read missing details only via {spec_cmd} or {memory_cmd}):");
+        let mut outlines = Vec::new();
         // Keep each heading together with its sections or count the entire spec as omitted.
         let total = linked.len();
         for (index, (id, mut memory)) in linked.into_iter().enumerate() {
@@ -647,6 +682,7 @@ impl Board {
                 out.push_str(&more);
                 break;
             }
+            outlines.push((out.len(), spec.body_md));
         }
         if !extra.is_empty() {
             out.push_str(EXTRA_HEADING);
@@ -657,6 +693,13 @@ impl Board {
                 "entries",
                 TASK_SPEC_CONTEXT_MAX_BYTES,
             );
+        }
+        // Defer all outlines so even a later spec or a tail memory always takes priority.
+        let mut inserted = 0;
+        for (position, body) in outlines {
+            let line = section_line(&body, (TASK_SPEC_CONTEXT_MAX_BYTES - out.len()).min(200));
+            out.insert_str(position + inserted, &line);
+            inserted += line.len();
         }
         Ok(Some(out))
     }
@@ -1851,6 +1894,35 @@ mod tests {
     }
 
     #[test]
+    fn attached_sections_use_searchable_titles_outside_code_only_on_informed_tasks() {
+        let t = team();
+        let task = t.given("Build", "w1");
+        t.spec("contract");
+        t.link("contract", &task);
+        let body = "# Top\r\n## Inputs ##\r\n- ```md\n  ## fake\n  ```\n~~~\n## hidden\n~~~\n## Résumé\n### Nested";
+        let update = NativeSpecUpdateInput { body_md: Some(body), ..Default::default() };
+        t.board.native_spec_update(&t.chief, &t.project, "contract", &update).unwrap();
+        let context = |channel| t.board.task_spec_context(&t.project, task.id, channel).unwrap();
+        for channel in [Channel::Cli, Channel::Mcp] {
+            assert!(context(channel).unwrap().ends_with("\n  Sections: Inputs, Résumé"));
+        }
+        t.board.ledger().task_set_blind(task.id, true).unwrap();
+        assert_eq!(context(Channel::Cli), None);
+        t.board.ledger().task_clear_blind_for_test(task.id).unwrap();
+        assert_eq!(context(Channel::Mcp), None);
+    }
+
+    #[test]
+    fn section_line_counts_whole_titles_or_omits_the_line() {
+        let body = "# α\n# Longer title\n# Third";
+        let short = "\n  Sections: α, +2 more";
+        assert_eq!(section_line(body, short.len()), short);
+        assert_eq!(section_line(body, short.len() - 1), "");
+        assert_eq!(section_line("# α\n# B", short.len()), "\n  Sections: α, B");
+        assert_eq!(section_line("No headings", 200), "");
+    }
+
+    #[test]
     fn shared_prerequisite_leaves_room_for_all_criteria_and_a_second_spec() {
         let (t, task) = shared_prerequisite(10, 1);
         let title = "B".repeat(180);
@@ -1880,6 +1952,12 @@ mod tests {
         assert!(with_note.len() <= TASK_SPEC_CONTEXT_MAX_BYTES);
         assert!(with_note.starts_with(&text) && with_note.ends_with("Use tabs."), "{with_note}");
         assert_eq!(with_note.matches("M-1 [").count(), 1);
+
+        // A full outline in the first spec would displace the second spec and project memory.
+        let headings = format!("## {}\n## End", "é".repeat(85));
+        let update = NativeSpecUpdateInput { body_md: Some(&headings), ..Default::default() };
+        t.board.native_spec_update(&t.chief, &t.project, "a", &update).unwrap();
+        assert_eq!(context(), with_note);
     }
 
     #[test]
@@ -1965,7 +2043,8 @@ mod tests {
         }
         for (channel, hint) in [(Channel::Cli, "`cf4 memory search`"), (Channel::Mcp, "`memory_search`")] {
             let text = context(channel).unwrap();
-            assert!(text.starts_with(&format!("Project memory context (auto-attached; use {hint} for details):")));
+            assert!(text
+                .starts_with(&format!("Project memory context (auto-attached; use {hint} only for missing details):")));
             let rows: Vec<_> =
                 text.lines().filter_map(|row| row.split_once("] ").map(|(_, summary)| summary)).collect();
             assert_eq!(rows, ["Newer", "Older", "Task 10", "Task 9", "Task 8", "Task 7", "Task 6", "Task 5"]);
@@ -2105,10 +2184,13 @@ mod tests {
             derived.seq, newer.seq, current.seq
         );
         for (channel, hint) in [
-            (Channel::Cli, "`cf4 spec get <slug>` or `cf4 memory search`"),
-            (Channel::Mcp, "`spec_get` or `memory_search`"),
+            (Channel::Cli, "`cf4 spec get <slug> --section \"<heading>\"` or `cf4 memory search`"),
+            (Channel::Mcp, "`spec_get` with `section` or `memory_search`"),
         ] {
-            assert_eq!(context(channel), format!("Linked spec context (auto-attached; use {hint} for details):{body}"));
+            assert_eq!(
+                context(channel),
+                format!("Linked spec context (auto-attached; read missing details only via {hint}):{body}")
+            );
         }
         for seq in [2, 3] {
             t.board.native_spec_criterion_accept(&t.chief, &t.project, "evidence", seq, true).unwrap();
@@ -2699,6 +2781,34 @@ graph TD; A[\"x\"] --> B; click A \"/in/fence\"
                 "checked/SPEC.md: criterion 2 links to a local absolute path: /tmp/a.png",
             ]
         );
+    }
+
+    #[test]
+    fn list_blockquote_keeps_the_following_fence_in_the_list_for_outline_and_export() {
+        let body = "- Run\n  > note\n\n  ~~~md\n  code\n    ~~~\n\n## Related Markdown\n\n### a.md\nContent";
+        assert_eq!(section_line(body, 200), "\n  Sections: Related Markdown");
+        // A top-level quote ends the list, so four spaces no longer close the fence.
+        assert_eq!(section_line(&body.replace("  > note", "> note"), 200), "");
+        let (primary, related) = split_related_markdown(body).unwrap();
+        assert_eq!(primary, "- Run\n  > note\n\n  ~~~md\n  code\n    ~~~");
+        assert_eq!(related, [("a.md", "Content".to_owned())]);
+
+        let t = team();
+        let input = NativeSpecCreateInput {
+            slug: "run",
+            title: "Run",
+            priority: NativeSpecPriority::Medium,
+            objective: "",
+            body_md: body,
+            milestones: &[],
+            criteria: &[SpecCriterionInput { seq: None, text: "Ready".into() }],
+        };
+        t.board.native_spec_create(&t.chief, &t.project, &input).unwrap();
+        let bundle = t.board.native_spec_export(&t.chief, &t.project, Some("run")).unwrap();
+        let [spec, file] = bundle.files.as_slice() else { panic!("{:?}", bundle.files) };
+        assert_eq!(file.path, "run/a.md");
+        assert_eq!(file.content, "Content\n");
+        assert!(spec.content.ends_with(&format!("{primary}\n\n## Acceptance Criteria\n\n- [ ] (1) Ready\n")));
     }
 
     /// A body ending in `## Related Markdown` leaves as files of its own, so their links and the

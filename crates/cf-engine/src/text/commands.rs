@@ -39,7 +39,7 @@ pub fn commands_for_capabilities(role: MemberRole, browser_enabled: bool, comput
             cli: "cf4 inbox",
             // A coordinator's read may bring one member's notes and result on one task together.
             what: if role.coordinates() {
-                "Read once per turn. Same-task notes and result may arrive together."
+                "Read once per turn. Notes and result may be grouped by task."
             } else {
                 "Read one message per turn."
             },
@@ -47,7 +47,7 @@ pub fn commands_for_capabilities(role: MemberRole, browser_enabled: bool, comput
         Command { op: "role_read", cli: "cf4 role", what: "Reread your role and team." },
     ];
     if role.outlives_tasks() {
-        out.push(Command { op: "board_show", cli: "cf4 board", what: "Inspect team status and tasks." });
+        out.push(Command { op: "board_show", cli: "cf4 board", what: "See team status and tasks." });
         out.push(if role.is_counsel() {
             Command {
                 op: "history",
@@ -73,7 +73,7 @@ pub fn commands_for_capabilities(role: MemberRole, browser_enabled: bool, comput
         out.push(Command {
             op: "task_new",
             cli: "cf4 task new \"<title>\" --brief \"<text>\" [--tier <t>] [--role <r>] [--needs <T-12,T-19>] [--after <T-n>] [--checks <T-1,T-2>] [--spec <slug[,slug...]>] [--blind]",
-            what: "Create a task. Without a route or continuation, it stays in backlog. Checks never block. Blind mode isolates CF4 board/memory context.",
+            what: "Create a task. Unrouted tasks stay in backlog. Checks never block. Blind isolates CF4 board and memory.",
         });
         out.push(Command {
             op: "task_edit",
@@ -94,7 +94,7 @@ pub fn commands_for_capabilities(role: MemberRole, browser_enabled: bool, comput
                   [--memory decision|finding|attempt|verification --topic requirement|choice|change|risk|test|gap \
                   [--summary \"...\"] [--basis ...] [--limitation ...] [--verdict ...] [--attempt ...] \
                   [--supersedes M-n]] \"<result>\"",
-            what: "Report results and optionally save memory.",
+            what: "Report results with optional memory.",
         });
     }
     if role.coordinates() {
@@ -148,7 +148,7 @@ pub fn commands_for_capabilities(role: MemberRole, browser_enabled: bool, comput
         op: "memory_search",
         cli: "cf4 memory search [query] [--task T-n] [--kind decision|finding|attempt|verification] \
               [--topic requirement|choice|change|risk|test|gap] [--id M-n] [--history] [--limit N]",
-        what: "Search project memory, optionally including history.",
+        what: "Find memory by ID, task, topic or kind.",
     });
     if !role.is_counsel() {
         out.push(Command {
@@ -156,7 +156,7 @@ pub fn commands_for_capabilities(role: MemberRole, browser_enabled: bool, comput
             cli: "cf4 memory save --kind decision|finding|attempt|verification \
                   --topic requirement|choice|change|risk|test|gap [--summary \"<text>\" | --summary - | --file <path>] \
                   [--basis reported|observed] [--limitation <l>] [--verdict <v>] [--attempt <a>] [--task T-n] [--supersedes M-n]",
-            what: "Save ≤1024 bytes. Exclude secrets and diagnostics.",
+            what: "Save new reusable facts (≤1024 B). Exclude secrets and diagnostics.",
         });
         out.push(Command {
             op: "memory_withdraw",
@@ -173,7 +173,7 @@ pub fn commands_for_capabilities(role: MemberRole, browser_enabled: bool, comput
     out.push(Command {
         op: "spec_get",
         cli: "cf4 spec get <slug> [--section \"<heading>\" | --full]",
-        what: "Read outline, section or full spec.",
+        what: "Target a section. Read all only if needed.",
     });
     if role.coordinates() {
         out.extend([
@@ -205,7 +205,7 @@ pub fn commands_for_capabilities(role: MemberRole, browser_enabled: bool, comput
             Command {
                 op: "spec_accept",
                 cli: "cf4 spec accept <slug> <n[,n...]> [--undo]",
-                what: "Accept criteria or undo acceptance.",
+                what: "Batch accept verified criteria or undo.",
             },
             Command {
                 op: "spec_link_task",
@@ -220,7 +220,7 @@ pub fn commands_for_capabilities(role: MemberRole, browser_enabled: bool, comput
             Command {
                 op: "spec_link_memory",
                 cli: "cf4 spec link-memory <slug> <M-n[,M-n...]>",
-                what: "Link memory to spec.",
+                what: "Link extra memory. Linked tasks supply theirs.",
             },
             Command {
                 op: "spec_unlink_memory",
@@ -292,6 +292,7 @@ pub(super) fn render_task_commands(
                 blind_cli = cmd.cli.replace(" [--supersedes M-n]", "");
                 (blind_cli.as_str(), cmd.what)
             }
+            (false, "spec_accept") if channel == Channel::Mcp => (cmd.cli, "Accept a verified criterion or undo."),
             (true, "spec_get") => ("cf4 spec get <slug>", "Read linked spec's neutral objective and criteria."),
             (true, "browser") => (
                 "cf4 browser <open|inspect|click|fill|fill-fields|press|wait|select-tab|close-tab|close-session> ...",

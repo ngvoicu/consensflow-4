@@ -203,7 +203,7 @@ mod tests {
                         title: "Delivery",
                         priority: NativeSpecPriority::High,
                         objective: "Private objective",
-                        body_md: "Full details",
+                        body_md: "## Contract\nFull details",
                         milestones: &[],
                         criteria: &[],
                     },
@@ -241,7 +241,12 @@ mod tests {
             if allowed {
                 let context = standing.as_deref().unwrap();
                 assert_eq!(context.matches("Linked spec context").count(), 1);
-                assert!(context.contains(if warm { "`spec_get`" } else { "`cf4 spec get <slug>`" }));
+                assert!(context.contains(if warm {
+                    "`spec_get` with `section`"
+                } else {
+                    "`cf4 spec get <slug> --section \"<heading>\"`"
+                }));
+                assert!(context.contains("Sections: Contract"));
                 for expected in ["delivery-spec", "Private objective", "PRIOR VERDICT"] {
                     assert!(context.contains(expected), "{context}");
                 }

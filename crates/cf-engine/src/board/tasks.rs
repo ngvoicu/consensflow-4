@@ -1712,10 +1712,10 @@ impl Board {
         self.ledger.task_set_result(task.id, result.trim(), now)?;
         self.ledger.task_set_outcome(task.id, Some(recorded_outcome), now)?;
         self.ledger.task_set_state(task.id, TaskState::Done, now)?;
-        let saved_memory = prepared_memory
-            .as_ref()
-            .map(|prepared| self.persist_prepared_memory(prepared, task.id, recorded_outcome, now))
-            .transpose()?;
+        if let Some(prepared) = &prepared_memory {
+            self.persist_prepared_memory(prepared, task.id, recorded_outcome, now)?;
+        }
+        let memory_seqs = self.ledger.task_memory_seqs(task.project_id, task.id)?;
         self.step("a task reported, its result not yet queued");
         self.ledger.task_set_told(task.id, false)?;
         self.ledger.task_set_said(task.id, None)?;
@@ -1728,12 +1728,7 @@ impl Board {
                 from: Party::Member(member.id),
                 task_id: Some(task.id),
                 kind: MessageKind::Result,
-                body: &text::result_notice(
-                    &task_label(task.id),
-                    result.trim(),
-                    recorded_outcome,
-                    saved_memory.map(|record| record.seq),
-                ),
+                body: &text::result_notice(&task_label(task.id), result.trim(), recorded_outcome, &memory_seqs),
                 reply_to: None,
                 subject_member_id: None,
             },

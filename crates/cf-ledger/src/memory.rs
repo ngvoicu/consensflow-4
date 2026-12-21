@@ -400,6 +400,20 @@ impl Ledger {
         )
     }
 
+    /// Only the current handles for this task, in publication order, for the owner's result notice.
+    pub fn task_memory_seqs(&self, project_id: i64, task_id: i64) -> Result<Vec<i64>, LedgerError> {
+        self.many(
+            &format!(
+                "SELECT m.seq {MEMORY_FROM}
+                 WHERE m.project_id = ?1 AND m.source_task_id = ?2
+                   AND {MEMORY_EDGE_GUARDS} AND {MEMORY_CURRENT_GUARDS}
+                 ORDER BY m.seq ASC"
+            ),
+            params![project_id, task_id],
+            |row| row.get(0).map(Ok),
+        )
+    }
+
     /// Current memory for task delivery, project scope first and newest first within each group.
     pub fn memory_current_for_project(&self, project_id: i64, limit: usize) -> Result<Vec<MemoryRecord>, LedgerError> {
         self.many(

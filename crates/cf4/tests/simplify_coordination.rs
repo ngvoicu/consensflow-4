@@ -297,7 +297,7 @@ fn chief_delivers_alone_with_counsel_and_with_a_reviewer() {
     assert!(scene.board().tasks.is_empty(), "Chief alone should not need tasks");
     let solo_role = scene.out("chief-role-solo.txt");
     assert!(solo_role.contains("No delegatable team roles are staffed yet — handle work directly."), "{solo_role}");
-    assert!(solo_role.contains("Fix low-risk issues in 1–2 files directly."), "{solo_role}");
+    assert!(solo_role.contains("Handle simple, low-risk work directly."), "{solo_role}");
     assert!(!solo_role.to_lowercase().contains("own hands"), "{solo_role}");
 
     // 2. Chief + Counsel: Counsel drafts to Chief, person approves, Chief implements directly.
@@ -397,7 +397,7 @@ fn mid_session_staffing_updates_the_chief_without_a_restart() {
         "{chief_role_solo}"
     );
     assert!(
-        chief_role_solo.contains("Read once per turn. Same-task notes and result may arrive together."),
+        chief_role_solo.contains("Read once per turn. Notes and result may be grouped by task."),
         "{chief_role_solo}"
     );
 

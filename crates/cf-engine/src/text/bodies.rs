@@ -105,11 +105,12 @@ pub fn result_body_with_outcome(task: &str, result: &str, outcome: TaskOutcome) 
     }
 }
 
-/// Only the owner's notice carries the saved handle. Keep the task result and finish reply unchanged.
-pub(crate) fn result_notice(task: &str, result: &str, outcome: TaskOutcome, memory_seq: Option<i64>) -> String {
+/// Only the owner's notice carries saved handles. Keep the task result and finish reply unchanged.
+pub(crate) fn result_notice(task: &str, result: &str, outcome: TaskOutcome, memory_seqs: &[i64]) -> String {
     let mut body = result_body_with_outcome(task, result, outcome);
-    if let Some(seq) = memory_seq {
-        body.push_str(&format!("\nSaved memory: {}", cf_proto::memory::memory_label(seq)));
+    for (index, &seq) in memory_seqs.iter().enumerate() {
+        body.push_str(if index == 0 { "\nSaved memory: " } else { ", " });
+        body.push_str(&cf_proto::memory::memory_label(seq));
     }
     body
 }

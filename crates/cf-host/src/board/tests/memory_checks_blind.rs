@@ -2343,6 +2343,17 @@ async fn t1500_b2_blind_task_finish_reply_receipt_and_replay_return_strict_neutr
     let blind_id = parse_label('T', &blind.id).unwrap();
     move_blind(&rt, &p, &rev1, &rev2, blind_id);
     let rev2_grant = issue_grant(&rt, &rev2, Some(blind_id), "rev2-fin");
+    let saved = saved_ack(
+        rt.handle(
+            Some(&rev2_grant),
+            Some("b2fin"),
+            None,
+            None,
+            memory_save_call(MemoryKind::Finding, MemoryTopic::Gap, Some("Earlier note"), Some(&blind.id), None),
+        )
+        .unwrap(),
+    );
+    assert_eq!(saved.handle, "M-blind");
 
     let finish_call = BoardCall::TaskFinish {
         task_id: Some(blind.id.clone()),
@@ -2374,7 +2385,7 @@ async fn t1500_b2_blind_task_finish_reply_receipt_and_replay_return_strict_neutr
         .unwrap();
     assert_eq!(
         notice.body,
-        format!("{} is done (partial): SECRET_BLIND_FINISH_RESULT_DO_NOT_LEAK\nSaved memory: M-1", blind.id)
+        format!("{} is done (partial): SECRET_BLIND_FINISH_RESULT_DO_NOT_LEAK\nSaved memory: M-1, M-2", blind.id)
     );
     let finished = expect_task(first_reply);
     assert!(finished.blind);
@@ -2398,8 +2409,10 @@ async fn t1500_b2_blind_task_finish_reply_receipt_and_replay_return_strict_neutr
         "\"refusal\"",
         "\"outcome\"",
         "SECRET_BLIND_FINISH_RESULT",
+        "Earlier note",
         "Review observation",
         "M-1",
+        "M-2",
         &dep.id,
     ] {
         assert!(!raw_json.contains(forbidden), "stored blind TaskFinish receipt leaked {forbidden}: {raw_json}");

@@ -7,9 +7,9 @@ use super::{commands::render_task_commands, Channel};
 
 pub(super) fn route(channel: Channel) -> &'static str {
     match channel {
-        Channel::Cli => "Route by role and tier. Use `--needs` for dependencies and `--after` to continue a session.",
+        Channel::Cli => "Route by role and tier. Use `--needs` only for start dependencies. Reuse sessions via `--after` for related work and fixes. Never continue a blind task for informed work.",
         Channel::Mcp => {
-            "Route by role and tier. Use `specs` for links, `needs` for dependencies and `after` to continue a session."
+            "Route by role and tier. Use `specs` for links and `needs` only for start dependencies. Reuse sessions via `after` for related work and fixes. Never continue a blind task for informed work."
         }
     }
 }

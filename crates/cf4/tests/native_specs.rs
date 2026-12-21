@@ -709,6 +709,8 @@ async fn task_new_links_specs_and_all_memory_kinds_before_first_cli_and_mcp_deli
     for spec in ["evidence", "gate"] {
         ok(&host, &slug, &[], &["spec", "create", spec, "--title", "Release evidence"], "").await;
     }
+    let body = "## Inputs\n~~~md\n## Fake\n~~~\n## Résumé ##\nRelease details";
+    ok(&host, &slug, &[], &["spec", "update", "evidence", "--body", "-"], body).await;
     ok(&host, &slug, &chief_env, &["task", "new", "Earlier", "--brief", "Record results", "--spec", "evidence"], "")
         .await;
     for (kind, summary, flags) in [
@@ -725,6 +727,7 @@ async fn task_new_links_specs_and_all_memory_kinds_before_first_cli_and_mcp_deli
         for expected in [
             "Linked spec context",
             "evidence [active",
+            "Sections: Inputs, Résumé",
             "[decision/test] Use SQLite",
             "[verification/test · pass] Tests passed",
             "[finding/test] Disk is slow",
@@ -733,6 +736,7 @@ async fn task_new_links_specs_and_all_memory_kinds_before_first_cli_and_mcp_deli
             assert_eq!(inbox.matches(expected).count(), 1, "missing or repeated {expected}: {inbox}");
         }
         assert!(!inbox.contains("Project memory context"), "{inbox}");
+        assert!(!inbox.contains("Fake") && !inbox.contains("Release details"), "{inbox}");
     };
 
     // The second spec is paused even though both workers are free.
@@ -766,6 +770,7 @@ async fn task_new_links_specs_and_all_memory_kinds_before_first_cli_and_mcp_deli
     let inbox = ok(&host, &slug, &[("CF4_MEMBER", &worker)], &["inbox"], "").await;
     assert_context(&inbox);
     assert!(inbox.contains("gate [active") && inbox.contains("CLI work"), "{inbox}");
+    let heading = inbox.split_once("Sections: Inputs, ").unwrap().1.lines().next().unwrap();
 
     let create = tool_call(
         1,
@@ -776,9 +781,16 @@ async fn task_new_links_specs_and_all_memory_kinds_before_first_cli_and_mcp_deli
     );
     let created = mcp(&host, &slug, &chief, "chief", &[create]).await;
     assert_eq!(created[0]["result"]["isError"], false, "{created:?}");
+    // Both section reads must see the same linked task count in the progress header.
+    let section =
+        ok(&host, &slug, &[("CF4_MEMBER", &worker)], &["spec", "get", "evidence", "--section", heading], "").await;
+    assert!(section.ends_with("## Résumé ##\nRelease details\n") && !section.contains("Fake"), "{section}");
     let worker = host.live_grant(&slug, "w2", Some(3)).await;
-    let answers = mcp(&host, &slug, &worker, "worker", &[tool_call(1, "inbox_read", json!({}))]).await;
+    let reads =
+        [tool_call(1, "inbox_read", json!({})), tool_call(2, "spec_get", json!({"slug":"evidence","section":heading}))];
+    let answers = mcp(&host, &slug, &worker, "worker", &reads).await;
     assert_eq!(answers[0]["result"]["isError"], false, "{answers:?}");
+    assert_eq!(answers[1]["result"]["content"][0]["text"], section);
     let inbox = answers[0]["result"]["content"][0]["text"].as_str().unwrap();
     assert_context(inbox);
     assert!(!inbox.contains("gate [active") && inbox.contains("MCP work"), "{inbox}");

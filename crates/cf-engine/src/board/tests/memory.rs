@@ -309,6 +309,31 @@ fn memory_permissions_counsel_archive_supersession_and_immutable_author_snapshot
 }
 
 #[test]
+fn plain_finish_reports_standalone_task_memory_only_to_the_owner() {
+    let t = team();
+    let task = t.board.task_new_given(&Caller::Person, &t.project, "Build", "Build it.", "w1").unwrap();
+    t.board.inbox(&t.w1, &t.project).unwrap();
+    let worker = t.board.caller(Some(&format!("pass-w1/{}", task.id))).unwrap();
+    let input = MemorySaveInput {
+        kind: MemoryKind::Finding,
+        topic: MemoryTopic::Change,
+        summary: Some("Build detail"),
+        basis: None,
+        limitation: None,
+        attempt: None,
+        verdict: None,
+        task_id: Some(task.id),
+        supersedes_seq: None,
+    };
+    t.board.memory_save(&worker, &t.project, &input).unwrap();
+    let done = t.board.task_finish(&worker, None, "Built.").unwrap();
+    assert_eq!(done.result.as_deref(), Some("Built."));
+    let notice =
+        t.board.inbox(&t.chief, &t.project).unwrap().into_iter().find(|m| m.kind == MessageKind::Result).unwrap();
+    assert_eq!(notice.body, format!("T-{} is done: Built.\nSaved memory: M-1", task.id));
+}
+
+#[test]
 fn atomic_task_finish_memory_contributions_validate_before_mutating() {
     let l = team();
     let t1 = l.board.task_new_given(&Caller::Person, &l.project, "Verify auth", "Run auth suite.", "w1").unwrap();
@@ -444,6 +469,9 @@ fn memory_search_same_folder_isolation_diacritic_partial_ranking_and_history_fil
     }
     let after = board.memory_search(&a_chief, &a, &query).unwrap();
     assert_eq!(after, before, "adding notes to same-folder project B must never affect project A");
+    assert_eq!(board.ledger().task_memory_seqs(a.id, a_t1.id).unwrap(), [2]);
+    assert!(board.ledger().task_memory_seqs(a.id, a_t_cancel.id).unwrap().is_empty());
+    assert!(board.ledger().task_memory_seqs(a.id, b_t1.id).unwrap().is_empty());
 
     // Foreign task_id filter in project A yields empty result (no cross-project leak).
     let foreign =
@@ -1610,7 +1638,9 @@ fn oe11_atomic_task_finish_supersedes_conflicts_and_immutable_identities() {
         )
         .unwrap();
     assert_eq!(done_sub.state, TaskState::Done);
-    board.inbox(&chief, &project).unwrap();
+    // Omit the project note (1), superseded finding (3) and withdrawn finding (4).
+    let notice = board.inbox(&chief, &project).unwrap().into_iter().find(|m| m.kind == MessageKind::Result).unwrap();
+    assert_eq!(notice.body, format!("T-{} is done: Sub1 verified\nSaved memory: M-2, M-5", sub1.id));
     board.accepted(sub1.id).unwrap();
 
     // 3. State conflict matrix: double-withdraw, double-supersede, supersede-after-withdraw, withdraw-after-supersede!

@@ -425,7 +425,7 @@ fn memory_contribution_prop() -> Value {
 pub fn inbox_read_tool() -> Value {
     json!({
         "name": "inbox_read",
-        "description": "Read what is new for you on the ConsensFlow board. Call this when you are told to read your board inbox.",
+        "description": "Read your board inbox once when notified.",
         "inputSchema": { "type": "object", "properties": {} }
     })
 }
@@ -441,7 +441,7 @@ fn tool_schema(role: MemberRole, name: &str) -> Value {
         }),
         "board_show" => json!({
             "name": "board_show",
-            "description": "See the team members, their live status, and the tasks. Pass `tasks: \"active\"` for open tasks or `tasks: \"waiting\"` for tasks waiting on work or review.",
+            "description": "See live team status and tasks. Filter by `active` for open tasks or `waiting` for work or review.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -506,13 +506,13 @@ fn tool_schema(role: MemberRole, name: &str) -> Value {
         }),
         "task_new" => json!({
             "name": "task_new",
-            "description": "Route a task by `tier` and `role` (defaults to `worker`) to the first available member there, in a stable order. It waits in line while none is available. Omit the tier only when the role has one staffed tier. Use `after` to continue a session. Without a route or `after`, the task stays in Backlog until the user assigns it. Only the user gives a task to a member by name. Members work in the project's folder.",
+            "description": "Route by `tier` and `role` (defaults to `worker`) to the first available member there, in a stable order. Busy teams queue tasks. Omit tier only for a single staffed tier. Use `after` to continue a session. Without routing or `after`, work stays in backlog. Only the user gives a task to a member by name.",
             "inputSchema": {
                 "type": "object",
                 "additionalProperties": false,
                 "properties": {
                     "title": text_prop("A short title"),
-                    "brief": text_prop("What to do, complete enough to be done alone"),
+                    "brief": text_prop("Responsibility, paths, constraints and expected output"),
                     "tier": { "type": "string", "enum": tier_words(), "description": "The work tier it needs. Cannot be combined with `after`." },
                     "role": { "type": "string", "enum": task_role_words(), "description": "Who does it: worker changes files; frontend builds UI; architect is the Architect / Advisor: research, option analysis, and advice are read-only by default; when assigned architectural or system design work, may write design documents, schemas, contracts, and module skeletons where useful; explicit task restrictions always win; Worker/Frontend handle implementation; reviewer reviews and reports; tester tests; designer generates images. Defaults to worker." },
                     "needs": { "type": "array", "items": { "type": "string" }, "description": "Optional prerequisite tasks (e.g. [\"T-12\", \"T-19\"]) that must finish before this task starts: IDs returned by the board, which are not consecutive; create prerequisite tasks in an earlier call" },
@@ -567,7 +567,7 @@ fn tool_schema(role: MemberRole, name: &str) -> Value {
         },
         "task_finish" => json!({
             "name": "task_finish",
-            "description": "Report the result of the task you hold: summarize what you changed or found, how you verified it, and any remaining gap. Optional `outcome` records whether the work is `success` (default), `partial`, or `blocked`. Optional `memory` atomically saves a project-memory entry.",
+            "description": "Report your task result, verification and gaps. Optionally set `outcome` and save a new `memory` entry atomically.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -703,7 +703,7 @@ fn tool_schema(role: MemberRole, name: &str) -> Value {
         }),
         "memory_search" => json!({
             "name": "memory_search",
-            "description": "Search this project's CF4 Memory using diacritic- and case-normalized lexical search with strict filters (`task_id`, `kind`, `topic`, `id`, `history`). Default limit is 5 (max 20). Denied on blind or unclassified tasks.",
+            "description": "Find project memory by ID, task, topic, kind or keywords. Include history for superseded, withdrawn or cancelled entries. Unavailable on blind or unclassified tasks.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -735,7 +735,7 @@ fn tool_schema(role: MemberRole, name: &str) -> Value {
         }),
         "memory_save" => json!({
             "name": "memory_save",
-            "description": "Save an explicit project-scoped CF4 Memory entry (plain-text summary at most 1024 UTF-8 bytes; keep secrets, tokens, and provider quota/diagnostics out). Returns a non-sensitive confirmation handle without echoing summary.",
+            "description": "Save reusable knowledge once. Keep the summary within 1024 UTF-8 bytes and exclude secrets and diagnostics. Returns a handle without echoing the summary.",
             "inputSchema": {
                 "type": "object",
                 "properties": {

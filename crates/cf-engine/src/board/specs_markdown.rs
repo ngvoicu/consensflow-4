@@ -1,4 +1,4 @@
-//! The Markdown a portable export reads: fenced code, ATX headings, and the related Markdown a
+//! Native Spec sections and portable export: fenced code, ATX headings, and the related Markdown a
 //! spec's body may end in. Under `## Related Markdown`, each file sits under
 //! `### <path in the spec's folder>` with its headings three levels lower; an export writes each
 //! back out as a file of its own, its headings raised back.
@@ -8,57 +8,165 @@ use std::collections::HashSet;
 const SPEC_MD: &str = "SPEC.md";
 const RELATED_HEADING: &str = "## Related Markdown";
 
-/// Whether each line, read in order, is inside a fenced code block (fence lines included), as
-/// CommonMark reads fences: three or more backticks or tildes open one (backticks with no
-/// backtick after them), and only a run of the same character at least as long, with nothing
-/// after it and indented at most three more than the opening fence, closes it. A fence indented
-/// four or more sits in a list item, so a line indented less ends that item and its code.
-#[derive(Default)]
-pub(super) struct Fences(Option<Fence>);
-
-/// An open fence: its character, its length and its indent.
 #[derive(Clone, Copy)]
 struct Fence {
-    ch: char,
-    len: usize,
-    indent: usize,
+    marker: char,
+    width: usize,
+    quote_depth: usize,
+    content_indent: usize,
+}
+
+fn next_col(col: usize, ch: char) -> usize {
+    if ch == '\t' {
+        (col / 4 + 1) * 4
+    } else {
+        col + 1
+    }
+}
+
+/// Counts leading spaces/tabs in visual columns (4-column tab stops) and returns `(cols, rest)`.
+fn leading_indent(s: &str, start_col: usize) -> (usize, &str) {
+    let mut col = start_col;
+    let mut bytes = 0;
+    for ch in s.chars() {
+        if ch == ' ' || ch == '\t' {
+            col = next_col(col, ch);
+            bytes += ch.len_utf8();
+        } else {
+            break;
+        }
+    }
+    (col - start_col, &s[bytes..])
+}
+
+/// Strips up to `max_depth` leading CommonMark blockquote markers (`>` with up to 3 leading spaces).
+fn strip_blockquotes(mut s: &str, max_depth: usize) -> (usize, &str) {
+    let mut depth = 0;
+    while depth < max_depth {
+        let (indent, rest) = leading_indent(s, 0);
+        if indent > 3 || !rest.starts_with('>') {
+            break;
+        }
+        depth += 1;
+        s = &rest[1..];
+        if let Some(after) = s.strip_prefix(' ') {
+            s = after;
+        } else if let Some(after) = s.strip_prefix('\t') {
+            s = after;
+        }
+    }
+    (depth, s)
+}
+
+/// Parses one CommonMark list-item marker (`-`, `*`, `+`, or 1–9 digits + `.`/`)`) followed by
+/// whitespace or end-of-line. Returns `(content_indent_from_marker_start, rest_after_marker)`.
+fn strip_list_marker(s: &str, start_col: usize) -> Option<(usize, &str)> {
+    let bytes = s.as_bytes();
+    let marker_len = match *bytes.first()? {
+        b'-' | b'*' | b'+' => 1,
+        b'0'..=b'9' => {
+            let digits = bytes.iter().take_while(|b| b.is_ascii_digit()).count();
+            if digits > 9 || !matches!(bytes.get(digits), Some(b'.' | b')')) {
+                return None;
+            }
+            digits + 1
+        }
+        _ => return None,
+    };
+    let after_marker = &s[marker_len..];
+    if after_marker.is_empty() {
+        return Some((marker_len + 1, after_marker));
+    }
+    let first = after_marker.chars().next()?;
+    if first != ' ' && first != '\t' {
+        return None;
+    }
+    let marker_end_col = start_col + marker_len;
+    let (ws_cols, rest) = leading_indent(after_marker, marker_end_col);
+    // CommonMark: >4 spaces after marker starts an indented code block (content indent = marker + 1).
+    let (used_cols, rest) = if rest.is_empty() || ws_cols > 4 {
+        (1, after_marker.strip_prefix(' ').unwrap_or(after_marker))
+    } else {
+        (ws_cols, rest)
+    };
+    Some((marker_len + used_cols, rest))
+}
+
+fn parse_fence_opener(line: &str) -> Option<(char, usize)> {
+    let trimmed = line.trim_end_matches([' ', '\t']);
+    let marker @ ('`' | '~') = trimmed.chars().next()? else { return None };
+    let info = trimmed.trim_start_matches(marker);
+    let width = trimmed.len() - info.len();
+    (width >= 3 && (marker == '~' || !info.contains('`'))).then_some((marker, width))
+}
+
+/// Shared by spec outlines, section reads and Markdown export. A fence ends at a matching
+/// closer or when the line leaves the containing list item or blockquote.
+#[derive(Default)]
+pub(super) struct Fences {
+    open: Option<Fence>,
+    list_indents: Vec<usize>,
 }
 
 impl Fences {
     pub(super) fn in_code(&mut self, line: &str) -> bool {
-        let trimmed = line.trim_start();
-        let indent = line.len() - trimmed.len();
-        let run = trimmed.chars().next().filter(|ch| matches!(ch, '`' | '~')).and_then(|ch| {
-            let rest = trimmed.trim_start_matches(ch);
-            let len = trimmed.len() - rest.len();
-            (len >= 3).then_some((ch, len, rest))
-        });
-        if let Some(open) = self.0 {
-            let closes = run.is_some_and(|(ch, len, rest)| {
-                ch == open.ch && len >= open.len && rest.trim().is_empty() && indent <= open.indent + 3
-            });
-            if closes {
-                self.0 = None;
+        if let Some(active) = self.open {
+            // A literal '>' in code must not change the depth of the enclosing quote.
+            let (depth, after_quotes) = strip_blockquotes(line, active.quote_depth);
+            let (indent, rest) = leading_indent(after_quotes, 0);
+            if depth == active.quote_depth && (rest.is_empty() || indent >= active.content_indent) {
+                let candidate = rest.trim_end_matches([' ', '\t']);
+                if indent <= active.content_indent + 3
+                    && candidate.len() >= active.width
+                    && candidate.bytes().all(|b| b == active.marker as u8)
+                {
+                    self.open = None;
+                }
                 return true;
             }
-            if open.indent < 4 || trimmed.is_empty() || indent >= open.indent {
-                return true;
-            }
-            // Out of the list item: this line is read afresh.
-            self.0 = None;
+            self.open = None;
         }
-        match run {
-            Some((ch, len, info)) if ch == '~' || !info.contains('`') => {
-                self.0 = Some(Fence { ch, len, indent });
-                true
-            }
-            _ => false,
+
+        let (quote_depth, after_quotes) = strip_blockquotes(line, usize::MAX);
+        let (mut col, mut rest) = leading_indent(after_quotes, 0);
+        if quote_depth == 0 && rest.is_empty() {
+            return false;
         }
+        // The indentation before '>' determines which outer lists continue. Inside the
+        // quote, fence indentation is relative to the quote marker instead.
+        let outer_indent = if quote_depth == 0 { col } else { leading_indent(line, 0).0 };
+        while self.list_indents.last().is_some_and(|&required| outer_indent < required) {
+            self.list_indents.pop();
+        }
+        let mut content_indent = if quote_depth == 0 { self.list_indents.last().copied().unwrap_or(0) } else { 0 };
+        while col <= content_indent + 3 {
+            let Some((marker_cols, after_marker)) = strip_list_marker(rest, col) else {
+                if let Some((marker, width)) = parse_fence_opener(rest) {
+                    self.open = Some(Fence { marker, width, quote_depth, content_indent });
+                    return true;
+                }
+                break;
+            };
+            content_indent = col + marker_cols;
+            if quote_depth == 0 {
+                self.list_indents.push(content_indent);
+            }
+            let (spaces, after_spaces) = leading_indent(after_marker, content_indent);
+            col = content_indent + spaces;
+            rest = after_spaces;
+        }
+        false
     }
 
-    /// The line that closes the block still open, if any.
     fn closer(&self) -> Option<String> {
-        self.0.map(|open| format!("{}{}", " ".repeat(open.indent), open.ch.to_string().repeat(open.len)))
+        self.open.map(|open| {
+            format!(
+                "{}{}{}",
+                "> ".repeat(open.quote_depth),
+                " ".repeat(open.content_indent),
+                open.marker.to_string().repeat(open.width)
+            )
+        })
     }
 }
 
@@ -90,6 +198,54 @@ fn atx_heading(line: &str) -> Option<Heading<'_>> {
     let level = rest.len() - text.len();
     let heading = indent <= 3 && (1..=6).contains(&level) && (text.is_empty() || text.starts_with([' ', '\t']));
     heading.then_some(Heading { indent, level, text })
+}
+
+/// A searchable heading and its section's byte range in the original spec body.
+pub struct Section<'a> {
+    pub level: usize,
+    pub title: &'a str,
+    pub start: usize,
+    pub end: usize,
+}
+
+/// A new heading closes all open sections at its level or deeper.
+pub fn headings(body: &str) -> Vec<Section<'_>> {
+    let mut headings: Vec<Section<'_>> = Vec::new();
+    let mut open: Vec<usize> = Vec::new();
+    let mut fences = Fences::default();
+    let mut offset = 0;
+    for raw in body.split_inclusive('\n') {
+        let start = offset;
+        offset += raw.len();
+        let line = raw.trim_end_matches(['\n', '\r']);
+        if fences.in_code(line) {
+            continue;
+        }
+        let Some(Heading { level, text, .. }) = atx_heading(line) else { continue };
+        let text = text.trim_end_matches([' ', '\t']);
+        // Closing hashes are optional and require whitespace before them.
+        let without_hashes = text.trim_end_matches('#');
+        let title = if without_hashes.ends_with([' ', '\t']) { without_hashes } else { text }.trim();
+        while let Some(&index) = open.last() {
+            if headings[index].level < level {
+                break;
+            }
+            headings[index].end = start;
+            open.pop();
+        }
+        open.push(headings.len());
+        headings.push(Section { level, title, start, end: body.len() });
+    }
+    headings
+}
+
+/// Prefer second-level sections under the spec title, otherwise the shallowest headings.
+pub fn outline_level(headings: &[Section<'_>]) -> usize {
+    if headings.iter().any(|h| h.level == 2) {
+        2
+    } else {
+        headings.iter().map(|h| h.level).min().unwrap_or(1)
+    }
 }
 
 /// `markdown` with each ATX heading outside code `by` levels lower (negative: higher), kept
