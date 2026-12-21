@@ -634,7 +634,10 @@ pub fn render_desktop_reply(result: &DesktopReply) -> String {
             if let Some(bundle) = &app.bundle_or_exe {
                 let _ = write!(out, " ({bundle})");
             }
-            let _ = writeln!(out, " — {} window(s)", app.window_count);
+            if app.window_count > 0 {
+                let _ = write!(out, " — {} window(s)", app.window_count);
+            }
+            let _ = writeln!(out);
         }
     }
     if !result.windows.is_empty() {
@@ -1770,5 +1773,41 @@ mod tests {
                 assert!(!rendered.contains(id), "{id} shown: {rendered}");
             }
         }
+    }
+
+    #[test]
+    fn desktop_app_list_omits_fabricated_zero_window_count_and_keeps_nonzero() {
+        let reply = cf_proto::DesktopReply {
+            ok: true,
+            target_label: String::new(),
+            disposition: cf_proto::DesktopActionDisposition::DeliveredVerified,
+            apps: vec![
+                cf_proto::DesktopAppView {
+                    handle: "app_1".into(),
+                    name: "Slack".into(),
+                    bundle_or_exe: Some("com.tinyspeck.slackmacgap".into()),
+                    window_count: 0,
+                },
+                cf_proto::DesktopAppView {
+                    handle: "app_2".into(),
+                    name: "TextEdit".into(),
+                    bundle_or_exe: Some("com.apple.TextEdit".into()),
+                    window_count: 2,
+                },
+            ],
+            windows: Vec::new(),
+            root: None,
+            matches: None,
+            frame: None,
+            image: None,
+            truncated: false,
+            incomplete_reason: None,
+            message: "Listed 2 app(s).".into(),
+            error_code: None,
+        };
+        let rendered = render_desktop_reply(&reply);
+        assert!(rendered.contains("app_1  Slack (com.tinyspeck.slackmacgap)\n"), "{rendered}");
+        assert!(!rendered.contains("0 window(s)"), "{rendered}");
+        assert!(rendered.contains("app_2  TextEdit (com.apple.TextEdit) — 2 window(s)\n"), "{rendered}");
     }
 }

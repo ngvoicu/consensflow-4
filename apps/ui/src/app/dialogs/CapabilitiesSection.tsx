@@ -11,6 +11,7 @@ import type { HarnessEffectiveIntegration } from "../../bindings/HarnessEffectiv
 import type { HostCapabilitiesView } from "../../bindings/HostCapabilitiesView";
 import type { HostRequest } from "../../bindings/HostRequest";
 import type { Bridge } from "../../host/bridge";
+import { insideTheShell, openDesktopControlSettings, openScreenRecordingSettings } from "../../host/tauriShell";
 import { BrowserAuthDialog } from "../browser/BrowserAuthDialog";
 import { PersistentBrowserNotice } from "../browser/BrowserAuthPanel";
 import { harnessName } from "../words";
@@ -257,9 +258,38 @@ const SESSIONS: Record<string, { label: string; desktop: boolean }> = {
 };
 
 /**
+ * Names the macOS desktop-control permission from what the host reported, honoring Apple's
+ * macOS 27.3+ (`System & App Protection Override`), macOS 27.0–27.2 (`Device Control and Data
+ * Access`), and macOS <= 26 (`Accessibility`) naming without inventing a version the host did
+ * not report.
+ */
+function macosPermissionLabels(runtime: DesktopReadinessView): { chip: string; diagnostic: string; button: string } {
+  const hint = `${runtime.reason ?? ""} ${runtime.remediation ?? ""}`;
+  if (/System & App Protection Override/i.test(hint)) {
+    return {
+      chip: "Protection Override not granted",
+      diagnostic: "System & App Protection Override",
+      button: "Open Privacy & Security",
+    };
+  }
+  if (/Device Control and Data Access/i.test(hint)) {
+    return {
+      chip: "Device Control not granted",
+      diagnostic: "Device Control and Data Access",
+      button: "Open Privacy & Security",
+    };
+  }
+  return {
+    chip: "Accessibility not granted",
+    diagnostic: "Accessibility",
+    button: "Open Privacy & Security",
+  };
+}
+
+/**
  * What stands in the way of ConsensFlow's desktop control on this host, in a few words: `null`
  * only where the engine is there, can act, the session has a desktop, and macOS has not refused
- * it Accessibility. An engine that merely answers is not one that works.
+ * it desktop control permission. An engine that merely answers is not one that works.
  */
 function desktopProblem(runtime: DesktopReadinessView): string | null {
   if (SESSIONS[runtime.sessionClass]?.desktop === false) {
@@ -270,7 +300,7 @@ function desktopProblem(runtime: DesktopReadinessView): string | null {
     return runtime.engineName === "" || runtime.engineName === "none" ? "Desktop engine not installed" : "Desktop engine unavailable";
   }
   if (runtime.accessibilityGranted === false) {
-    return "Accessibility not granted";
+    return macosPermissionLabels(runtime).chip;
   }
   return runtime.semanticSupported || runtime.inputSupported ? null : "Desktop engine unavailable";
 }
@@ -280,11 +310,26 @@ function desktopProblem(runtime: DesktopReadinessView): string | null {
  * something is to be done: what is missing, the host's reason and what to do, and a relaunch
  * where one is needed. Nothing at all where it is ready.
  */
-function DesktopReadiness({ runtime }: { runtime: DesktopReadinessView }) {
+function DesktopReadiness({
+  runtime,
+  onOpenSettings,
+  onOpenScreenRecording,
+}: {
+  runtime: DesktopReadinessView;
+  /** Opens local macOS Privacy & Security settings on explicit click (never on remote hosts). */
+  onOpenSettings?: (() => void) | undefined;
+  /** Opens local macOS Screen Recording settings on explicit click (never on remote hosts). */
+  onOpenScreenRecording?: (() => void) | undefined;
+}) {
   const problem = desktopProblem(runtime);
-  if (problem === null && !runtime.relaunchRequired) {
+  const optionalScreenshots =
+    problem === null && !runtime.relaunchRequired && runtime.sessionClass.startsWith("macos-") && runtime.screenRecordingGranted === false;
+  if (problem === null && !runtime.relaunchRequired && !optionalScreenshots) {
     return null;
   }
+  const labels = macosPermissionLabels(runtime);
+  const canOpenSettings = onOpenSettings !== undefined && runtime.accessibilityGranted === false && runtime.sessionClass.startsWith("macos-");
+  const canOpenScreenRecording = onOpenScreenRecording !== undefined && optionalScreenshots;
   return (
     <div className="capability-readiness" data-capability="computerUse">
       {problem !== null ? (
@@ -292,10 +337,31 @@ function DesktopReadiness({ runtime }: { runtime: DesktopReadinessView }) {
           <span className="capability-chip" data-tone="warn">
             {problem}
           </span>
+          {canOpenSettings ? (
+            <button type="button" className="quiet-button" onClick={onOpenSettings}>
+              {labels.button}
+            </button>
+          ) : null}
+        </div>
+      ) : optionalScreenshots ? (
+        <div className="capability-readiness-line">
+          <span className="capability-chip" data-tone="ok">
+            Ready · screenshots optional
+          </span>
+          {canOpenScreenRecording ? (
+            <button type="button" className="quiet-button" onClick={onOpenScreenRecording}>
+              Open Screen Recording
+            </button>
+          ) : null}
         </div>
       ) : null}
       {problem !== null && runtime.reason !== undefined ? <p className="capability-said">{runtime.reason}</p> : null}
       {problem !== null && runtime.remediation !== undefined ? <p className="capability-fix">{runtime.remediation}</p> : null}
+      {optionalScreenshots ? (
+        <p className="capability-fix">
+          Screen Recording is optional (semantic control works without it). Turn on {runtime.responsibleApp ?? "ConsensFlow 4"} in System Settings &gt; Privacy &amp; Security &gt; Screen &amp; System Audio Recording to enable window screenshots, then click Run checks.
+        </p>
+      ) : null}
       {runtime.relaunchRequired ? (
         <p className="capability-fix">
           <b>Relaunch needed.</b> Quit and reopen {runtime.responsibleApp ?? "ConsensFlow"} on this host for the change to take effect.
@@ -495,7 +561,9 @@ function Diagnostics({ view, harnesses, hostLabel, probesId }: { view: HostCapab
               {desktop.accessibilityGranted !== undefined || desktop.screenRecordingGranted !== undefined ? (
                 <p data-diagnostic="permissions">
                   {[
-                    desktop.accessibilityGranted === undefined ? null : `Accessibility ${granted(desktop.accessibilityGranted, "not granted")}`,
+                    desktop.accessibilityGranted === undefined
+                      ? null
+                      : `${macosPermissionLabels(desktop).diagnostic} ${granted(desktop.accessibilityGranted, "not granted")}`,
                     // Only for reading the screen as an image: its absence takes nothing from semantic control.
                     desktop.screenRecordingGranted === undefined ? null : `Screen Recording ${granted(desktop.screenRecordingGranted, "not granted (optional)")}`,
                   ]
@@ -589,7 +657,10 @@ export function CapabilitiesSection({
   browserAuth,
   onBrowserAuth,
   hostLabel,
+  isRemote = false,
   onOpenMachineSettings,
+  onOpenDesktopPermissionSettings,
+  onOpenScreenRecordingSettings,
   onSaid,
   onSaveState,
   onCapabilitiesView,
@@ -605,7 +676,13 @@ export function CapabilitiesSection({
   browserAuth?: BrowserAuthSessionView | null | undefined;
   onBrowserAuth?: ((reach: number, session: BrowserAuthSessionView) => void) | undefined;
   hostLabel: string;
+  /** Whether this host is a remote machine (local OS settings buttons must never appear for remote hosts). */
+  isRemote?: boolean | undefined;
   onOpenMachineSettings?: (() => void) | undefined;
+  /** Override for opening local macOS Privacy & Security settings (defaults to Tauri shell command when local). */
+  onOpenDesktopPermissionSettings?: (() => Promise<void>) | undefined;
+  /** Override for opening local macOS Screen Recording settings (defaults to Tauri shell command when local). */
+  onOpenScreenRecordingSettings?: (() => Promise<void>) | undefined;
   onSaid?: ((words: string) => void) | undefined;
   /** Told of each save: sent, refused, or over. */
   onSaveState?: ((state: SaveState) => void) | undefined;
@@ -809,6 +886,24 @@ export function CapabilitiesSection({
   const installed = harnesses.filter(([, rows]) => rows.some((row) => row.reason !== NOT_INSTALLED));
   const absent = harnesses.filter((harness) => !installed.includes(harness)).map(([harness]) => harnessName(harness));
 
+  const openLocalSettings = (override: (() => Promise<void>) | undefined, fallback: () => Promise<void>) =>
+    !isRemote && (override !== undefined || insideTheShell())
+      ? () => {
+          const run = override ?? fallback;
+          setOutcome(null);
+          void run().catch((why: unknown) => {
+            if (!here.current) {
+              return;
+            }
+            const words = why instanceof Error ? why.message : String(why);
+            setOutcome({ ok: false, words });
+          });
+        }
+      : undefined;
+
+  const openDesktopSettings = openLocalSettings(onOpenDesktopPermissionSettings, openDesktopControlSettings);
+  const openScreenRecording = openLocalSettings(onOpenScreenRecordingSettings, openScreenRecordingSettings);
+
   return (
     <div className="settings-panel">
       <div className="settings-panel-body">
@@ -846,7 +941,11 @@ export function CapabilitiesSection({
                       }
                     />
                   ) : view.computerRuntime ? (
-                    <DesktopReadiness runtime={view.computerRuntime} />
+                    <DesktopReadiness
+                      runtime={view.computerRuntime}
+                      onOpenSettings={openDesktopSettings}
+                      onOpenScreenRecording={openScreenRecording}
+                    />
                   ) : null}
                 </CapabilityChoice>
               );

@@ -1598,6 +1598,9 @@ describe("persistent enable, recovering supervision, blockers and bounded backof
     expect(computerUseBlocker("Operating-system Accessibility permission is not granted.")).toBe("missingPermissions");
     expect(computerUseBlocker("desktop OS permission missing: Accessibility permission is not granted on this host.")).toBe("missingPermissions");
     expect(computerUseBlocker("macOS Accessibility permission is not granted for ConsensFlow.app.")).toBe("missingPermissions");
+    expect(computerUseBlocker("macOS System & App Protection Override permission is not granted for ConsensFlow 4.")).toBe("missingPermissions");
+    expect(computerUseBlocker("macOS Device Control and Data Access permission is not granted for ConsensFlow 4.")).toBe("missingPermissions");
+    expect(computerUseBlocker("System & App Protection Override not granted")).toBe("missingPermissions");
     expect(computerUseBlocker("Host is running in headless boot mode without an interactive macOS GUI session.")).toBe("noDesktopSession");
     expect(computerUseBlocker("desktop interactive session unavailable: interactive desktop session unavailable (linux-unknown)")).toBe("noDesktopSession");
     expect(computerUseBlocker("Windows Session 0 service has no interactive desktop.")).toBe("noDesktopSession");

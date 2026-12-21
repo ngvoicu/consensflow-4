@@ -193,7 +193,7 @@ export function computerUseBlocker(detail: string | null | undefined): ComputerU
   if (/\blocked\b|screen lock|secure prompt/i.test(detail)) {
     return "screenLocked";
   }
-  if (/accessibility|\bpermissions?\b/i.test(detail)) {
+  if (/accessibility|system & app protection override|device control and data access|\bpermissions?\b/i.test(detail)) {
     return "missingPermissions";
   }
   if (

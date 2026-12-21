@@ -118,15 +118,129 @@ fn apply_override(target: &mut OsPreflight, ov: &PreflightOverride) {
         target.reason = reason.clone();
     } else if target.accessibility_granted == Some(false) && target.reason.is_none() {
         let app = target.responsible_app.as_deref().unwrap_or("ConsensFlow");
-        target.reason = Some(format!("macOS Accessibility permission is not granted for {app}."));
+        let (reason, _) = macos_control_permission_copy(app, None);
+        target.reason = Some(reason);
     }
     if let Some(remediation) = &ov.remediation {
         target.remediation = remediation.clone();
     } else if target.accessibility_granted == Some(false) && target.remediation.is_none() {
         let app = target.responsible_app.as_deref().unwrap_or("ConsensFlow");
-        target.remediation = Some(format!(
-            "Turn on Accessibility for {app} in System Settings > Privacy & Security > Accessibility, then Verify."
-        ));
+        let (_, remediation) = macos_control_permission_copy(app, None);
+        target.remediation = Some(remediation);
+    }
+}
+
+/// System Settings URL for the legacy macOS Accessibility pane (macOS 26 and earlier).
+pub const MACOS_ACCESSIBILITY_PANE_URL: &str =
+    "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility";
+/// System Settings URL for the top-level Privacy & Security pane (macOS 27+, where non-assistive
+/// desktop control moved out of Accessibility into Device Control and Data Access / System & App
+/// Protection Override).
+pub const MACOS_SECURITY_PANE_URL: &str = "x-apple.systempreferences:com.apple.preference.security";
+/// System Settings URL for Screen & System Audio Recording (optional macOS window screenshots).
+pub const MACOS_SCREEN_RECORDING_PANE_URL: &str =
+    "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture";
+
+/// Parses a macOS `kern.osproductversion` string (e.g. `"27.3"` or `"15.4.1"`) into `(major, minor)`.
+pub(crate) fn parse_macos_major_minor(raw: &str) -> Option<(u32, u32)> {
+    let parts = crate::desktop_feed::parse_os_version(raw.trim()).ok()?;
+    match parts.as_slice() {
+        [major, minor, _] => Some((*major, *minor)),
+        _ => None,
+    }
+}
+
+/// The running Mac's `(major, minor)` OS version, read without a subprocess via `sysctlbyname`;
+/// `None` off macOS or when unreadable.
+pub fn current_macos_version() -> Option<(u32, u32)> {
+    #[cfg(target_os = "macos")]
+    {
+        macos::read_product_version().and_then(|raw| parse_macos_major_minor(&raw))
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        None
+    }
+}
+
+/// System Settings URL to open for macOS desktop-control permissions:
+/// - macOS 26 and earlier open `?Privacy_Accessibility`.
+/// - macOS 27+ (and unknown versions) open top-level Privacy & Security so macOS 27.3+ users are
+///   never sent into the empty assistive-only Accessibility screen.
+pub fn macos_control_permission_settings_url(version: Option<(u32, u32)>) -> &'static str {
+    match version {
+        Some((major, _)) if major <= 26 => MACOS_ACCESSIBILITY_PANE_URL,
+        _ => MACOS_SECURITY_PANE_URL,
+    }
+}
+
+/// Honest macOS version-aware `(reason, remediation)` copy when desktop-control permission
+/// (`AXIsProcessTrustedWithOptions`) is not granted:
+/// - macOS 27.3+: `System & App Protection Override` (Accessibility is assistive-only, no `+`).
+/// - macOS 27.0–27.2: `Device Control and Data Access`.
+/// - macOS 26 and earlier: `Accessibility`.
+/// - Unknown / simulated: names `System & App Protection Override` with fallback note for <= 26.
+pub fn macos_control_permission_copy(app_label: &str, version: Option<(u32, u32)>) -> (String, String) {
+    match version {
+        Some((major, minor)) if major > 27 || (major == 27 && minor >= 3) => (
+            format!("macOS System & App Protection Override permission is not granted for {app_label}."),
+            format!(
+                "Open System Settings > Privacy & Security > System & App Protection Override, click + to add and \
+                 allow {app_label} (not Accessibility, which macOS 27.3+ reserves for assistive tools), then click Run \
+                 checks."
+            ),
+        ),
+        Some((27, _)) => (
+            format!("macOS Device Control and Data Access permission is not granted for {app_label}."),
+            format!(
+                "Open System Settings > Privacy & Security > Device Control and Data Access, add and allow \
+                 {app_label}, then click Run checks."
+            ),
+        ),
+        Some(_) => (
+            format!("macOS Accessibility permission is not granted for {app_label}."),
+            format!(
+                "Open System Settings > Privacy & Security > Accessibility, turn on {app_label} (click + to add it if \
+                 not listed), then click Run checks."
+            ),
+        ),
+        None => (
+            format!("macOS desktop control permission is not granted for {app_label}."),
+            format!(
+                "Open System Settings > Privacy & Security > System & App Protection Override (or Accessibility on \
+                 macOS 26 and earlier), add and allow {app_label}, then click Run checks."
+            ),
+        ),
+    }
+}
+
+/// Explicitly triggers macOS's native desktop-control permission prompt
+/// (`AXIsProcessTrustedWithOptions({ kAXTrustedCheckOptionPrompt: true })`) when the user clicks
+/// the permission button in Settings. Never called automatically by preflight or `Run checks`.
+/// Returns whether permission is currently granted (`false` off macOS).
+pub fn request_macos_control_permission_prompt() -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        macos::request_ax_trusted_with_prompt()
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        false
+    }
+}
+
+/// Explicitly triggers macOS's native Screen Recording permission registration
+/// (`CGRequestScreenCaptureAccess`) when the user clicks `Open Screen Recording` in Settings.
+/// Never called automatically by preflight or `Run checks`. Returns whether permission is
+/// currently granted (`false` off macOS).
+pub fn request_macos_screen_recording_prompt() -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        macos::request_screen_recording_with_prompt()
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        false
     }
 }
 
@@ -460,6 +574,7 @@ pub(crate) fn classify_macos_session(
     login_done: Option<bool>,
     screen_locked: Option<bool>,
     responsible_app: Option<String>,
+    macos_version: Option<(u32, u32)>,
     ax_granted: impl FnOnce() -> bool,
     screen_granted: impl FnOnce() -> bool,
 ) -> OsPreflight {
@@ -523,12 +638,8 @@ pub(crate) fn classify_macos_session(
     let (reason, remediation) = if ax {
         (None, None)
     } else {
-        (
-            Some(format!("macOS Accessibility permission is not granted for {app_label}.")),
-            Some(format!(
-                "Turn on Accessibility for {app_label} in System Settings > Privacy & Security > Accessibility, then Verify."
-            )),
-        )
+        let (why, fix) = macos_control_permission_copy(app_label, macos_version);
+        (Some(why), Some(fix))
     };
 
     OsPreflight {
@@ -573,12 +684,14 @@ mod macos {
     #[link(name = "CoreGraphics", kind = "framework")]
     extern "C" {
         fn CGPreflightScreenCaptureAccess() -> bool;
+        fn CGRequestScreenCaptureAccess() -> bool;
         fn CGSessionCopyCurrentDictionary() -> CFDictionaryRef;
     }
 
     #[link(name = "CoreFoundation", kind = "framework")]
     extern "C" {
         static kCFBooleanFalse: CFTypeRef;
+        static kCFBooleanTrue: CFTypeRef;
         static kCFTypeDictionaryKeyCallBacks: CfOpaque;
         static kCFTypeDictionaryValueCallBacks: CfOpaque;
         fn CFDictionaryCreate(
@@ -603,6 +716,38 @@ mod macos {
         fn CFNumberGetTypeID() -> CFTypeID;
         fn CFNumberGetValue(number: CFTypeRef, the_type: isize, value_ptr: *mut c_void) -> u8;
         fn CFRelease(cf: CFTypeRef);
+    }
+
+    extern "C" {
+        fn sysctlbyname(
+            name: *const std::ffi::c_char,
+            oldp: *mut c_void,
+            oldlenp: *mut usize,
+            newp: *const c_void,
+            newlen: usize,
+        ) -> i32;
+    }
+
+    const MAX_SYSCTL_BYTES: usize = 128;
+
+    /// Reads `kern.osproductversion` without spawning a subprocess (e.g. `"27.3"` or `"15.4.1"`).
+    pub(super) fn read_product_version() -> Option<String> {
+        let name = c"kern.osproductversion";
+        let mut size: usize = 0;
+        // SAFETY: NUL-terminated sysctl name with null output buffer queries only the byte length.
+        let rc = unsafe { sysctlbyname(name.as_ptr(), std::ptr::null_mut(), &mut size, std::ptr::null(), 0) };
+        if rc != 0 || size == 0 || size > MAX_SYSCTL_BYTES {
+            return None;
+        }
+        let mut buf = [0u8; MAX_SYSCTL_BYTES];
+        let mut len = buf.len();
+        // SAFETY: `buf` is writable for `len` bytes and `len` is initialized to its capacity.
+        let rc = unsafe { sysctlbyname(name.as_ptr(), buf.as_mut_ptr().cast(), &mut len, std::ptr::null(), 0) };
+        if rc != 0 || len > buf.len() {
+            return None;
+        }
+        let raw = std::str::from_utf8(buf.get(..len)?).ok()?;
+        Some(raw.trim_end_matches(|c: char| c == '\0' || c.is_whitespace()).to_owned())
     }
 
     struct CfOwned(CFTypeRef);
@@ -649,15 +794,14 @@ mod macos {
         }
     }
 
-    /// Queries macOS Accessibility trust strictly with `{ kAXTrustedCheckOptionPrompt: false }`
-    /// so no system prompt is ever triggered.
-    fn check_ax_trusted_no_prompt() -> bool {
-        // SAFETY: `kAXTrustedCheckOptionPrompt` and `kCFBooleanFalse` are immutable framework-owned
-        // CoreFoundation constants; `CFDictionaryCreate` retains them and `CfOwned` releases the
-        // allocated dictionary unconditionally on drop.
+    /// Queries macOS desktop-control trust with `{ kAXTrustedCheckOptionPrompt: prompt }`.
+    fn ax_trusted(prompt: bool) -> bool {
+        // SAFETY: `kAXTrustedCheckOptionPrompt` and `kCFBooleanTrue`/`kCFBooleanFalse` are
+        // immutable framework-owned CoreFoundation constants; `CFDictionaryCreate` retains them
+        // and `CfOwned` releases the allocated dictionary unconditionally on drop.
         unsafe {
             let keys = [kAXTrustedCheckOptionPrompt];
-            let values = [kCFBooleanFalse];
+            let values = [if prompt { kCFBooleanTrue } else { kCFBooleanFalse }];
             let dict = CFDictionaryCreate(
                 std::ptr::null(),
                 keys.as_ptr(),
@@ -674,6 +818,16 @@ mod macos {
         }
     }
 
+    /// Queries macOS Accessibility / Protection Override trust strictly with no OS prompt.
+    fn check_ax_trusted_no_prompt() -> bool {
+        ax_trusted(false)
+    }
+
+    /// Explicitly prompts macOS to register this app for desktop-control permission.
+    pub(super) fn request_ax_trusted_with_prompt() -> bool {
+        ax_trusted(true)
+    }
+
     /// Queries macOS Screen Recording preflight with zero prompt and zero screenshot.
     fn check_screen_recording_no_prompt() -> bool {
         // SAFETY: `CGPreflightScreenCaptureAccess` is a pure read-only CoreGraphics preflight API
@@ -681,18 +835,45 @@ mod macos {
         unsafe { CGPreflightScreenCaptureAccess() }
     }
 
+    /// Explicitly registers this app for macOS Screen Recording permission on user click.
+    pub(super) fn request_screen_recording_with_prompt() -> bool {
+        // SAFETY: `CGRequestScreenCaptureAccess` takes no pointers and returns a plain boolean.
+        unsafe { CGRequestScreenCaptureAccess() }
+    }
+
     pub(super) fn probe(env: &Env) -> OsPreflight {
         let responsible_app = responsible_app_from_env_or_exe(env, true);
+        let macos_version = super::current_macos_version();
         let env_headless = crate::capabilities::is_headless("macos", env);
         if env_headless {
-            return classify_macos_session(true, false, None, None, None, responsible_app, || false, || false);
+            return classify_macos_session(
+                true,
+                false,
+                None,
+                None,
+                None,
+                responsible_app,
+                macos_version,
+                || false,
+                || false,
+            );
         }
 
         // SAFETY: `CGSessionCopyCurrentDictionary` is a pure read-only CoreGraphics session query
         // (zero TCC prompts, zero screenshots); non-null result is owned and released via `CfOwned`.
         let dict = unsafe { CGSessionCopyCurrentDictionary() };
         if dict.is_null() {
-            return classify_macos_session(false, false, None, None, None, responsible_app, || false, || false);
+            return classify_macos_session(
+                false,
+                false,
+                None,
+                None,
+                None,
+                responsible_app,
+                macos_version,
+                || false,
+                || false,
+            );
         }
         let _dict_guard = CfOwned(dict);
         // Official Apple `CGSession.h` key strings (`kCGSessionOnConsoleKey` = `"kCGSSessionOnConsoleKey"`,
@@ -708,6 +889,7 @@ mod macos {
             login_done,
             screen_locked,
             responsible_app,
+            macos_version,
             check_ax_trusted_no_prompt,
             check_screen_recording_no_prompt,
         )
@@ -944,8 +1126,17 @@ mod tests {
     #[test]
     fn macos_session_classifier_detects_locked_off_console_logged_out_and_aqua() {
         // No CGSession dictionary -> macos-headless (never infers Aqua from env alone!).
-        let no_dict =
-            classify_macos_session(false, false, None, None, None, Some("ConsensFlow".into()), || true, || true);
+        let no_dict = classify_macos_session(
+            false,
+            false,
+            None,
+            None,
+            None,
+            Some("ConsensFlow".into()),
+            Some((27, 3)),
+            || true,
+            || true,
+        );
         assert_eq!(no_dict.session_class, "macos-headless");
         assert!(no_dict.accessibility_granted.is_none());
 
@@ -957,6 +1148,7 @@ mod tests {
             Some(true),
             Some(true),
             Some("ConsensFlow".into()),
+            Some((27, 3)),
             || true,
             || true,
         );
@@ -971,13 +1163,23 @@ mod tests {
             Some(true),
             None,
             Some("ConsensFlow".into()),
+            Some((27, 3)),
             || true,
             || true,
         );
         assert_eq!(off_console.session_class, "macos-headless");
 
-        let absent_console =
-            classify_macos_session(false, true, None, Some(true), None, Some("ConsensFlow".into()), || true, || true);
+        let absent_console = classify_macos_session(
+            false,
+            true,
+            None,
+            Some(true),
+            None,
+            Some("ConsensFlow".into()),
+            Some((27, 3)),
+            || true,
+            || true,
+        );
         assert_eq!(absent_console.session_class, "macos-headless");
 
         // Logged out (`kCGSSessionLoginDoneKey == false`) -> macos-headless!
@@ -988,6 +1190,7 @@ mod tests {
             Some(false),
             None,
             Some("ConsensFlow".into()),
+            Some((27, 3)),
             || true,
             || true,
         );
@@ -1001,6 +1204,7 @@ mod tests {
             Some(true),
             Some(false),
             Some("ConsensFlow".into()),
+            Some((27, 3)),
             || true,
             || false,
         );
@@ -1008,6 +1212,61 @@ mod tests {
         assert_eq!(aqua.accessibility_granted, Some(true));
         assert_eq!(aqua.screen_recording_granted, Some(false));
         assert!(aqua.reason.is_none());
+    }
+
+    #[test]
+    fn macos_control_permission_copy_and_settings_url_match_os_version() {
+        // macOS 26 and earlier: Accessibility pane + Accessibility anchor.
+        for ver in [(15, 4), (26, 2)] {
+            let (reason, fix) = macos_control_permission_copy("ConsensFlow 4", Some(ver));
+            assert!(reason.contains("Accessibility permission"), "{ver:?}: {reason}");
+            assert!(fix.contains("Privacy & Security > Accessibility"), "{ver:?}: {fix}");
+            assert!(fix.contains("Run checks"), "{ver:?}: {fix}");
+            assert!(!fix.contains("then Verify"), "{ver:?}: {fix}");
+            assert_eq!(macos_control_permission_settings_url(Some(ver)), MACOS_ACCESSIBILITY_PANE_URL);
+        }
+
+        // macOS 27.0–27.2: Device Control and Data Access + top-level Privacy & Security URL.
+        for ver in [(27, 0), (27, 2)] {
+            let (reason, fix) = macos_control_permission_copy("ConsensFlow 4", Some(ver));
+            assert!(reason.contains("Device Control and Data Access permission"), "{ver:?}: {reason}");
+            assert!(fix.contains("Privacy & Security > Device Control and Data Access"), "{ver:?}: {fix}");
+            assert!(fix.contains("Run checks"), "{ver:?}: {fix}");
+            assert_eq!(macos_control_permission_settings_url(Some(ver)), MACOS_SECURITY_PANE_URL);
+        }
+
+        // macOS 27.3+: System & App Protection Override (explicitly warning off assistive-only Accessibility).
+        for ver in [(27, 3), (27, 5), (28, 0)] {
+            let (reason, fix) = macos_control_permission_copy("ConsensFlow 4", Some(ver));
+            assert!(reason.contains("System & App Protection Override permission"), "{ver:?}: {reason}");
+            assert!(fix.contains("Privacy & Security > System & App Protection Override"), "{ver:?}: {fix}");
+            assert!(fix.contains("not Accessibility"), "{ver:?}: {fix}");
+            assert!(fix.contains("Run checks"), "{ver:?}: {fix}");
+            assert_eq!(macos_control_permission_settings_url(Some(ver)), MACOS_SECURITY_PANE_URL);
+        }
+
+        // Unknown / simulated macOS version: version-neutral guidance naming Protection Override + <= 26 fallback.
+        let (reason, fix) = macos_control_permission_copy("ConsensFlow 4", None);
+        assert!(reason.contains("desktop control permission"), "{reason}");
+        assert!(fix.contains("System & App Protection Override"), "{fix}");
+        assert!(fix.contains("Run checks"), "{fix}");
+        assert_eq!(macos_control_permission_settings_url(None), MACOS_SECURITY_PANE_URL);
+
+        // Aqua denied on macOS 27.3 surfaces Protection Override copy through classify_macos_session.
+        let denied_273 = classify_macos_session(
+            false,
+            true,
+            Some(true),
+            Some(true),
+            Some(false),
+            Some("ConsensFlow 4".into()),
+            Some((27, 3)),
+            || false,
+            || false,
+        );
+        assert_eq!(denied_273.accessibility_granted, Some(false));
+        assert!(denied_273.reason.as_deref().unwrap_or("").contains("System & App Protection Override"));
+        assert!(denied_273.remediation.as_deref().unwrap_or("").contains("System & App Protection Override"));
     }
 
     #[cfg(target_os = "macos")]

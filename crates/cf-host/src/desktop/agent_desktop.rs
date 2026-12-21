@@ -260,7 +260,8 @@ impl AgentDesktopEngine {
                         .to_owned(),
                 ),
                 Some(
-                    "Install the CF4-reviewed agent-desktop runtime and matching manifest, then Verify.".to_owned(),
+                    "Install the CF4-reviewed agent-desktop runtime and matching manifest, then click Run checks."
+                        .to_owned(),
                 ),
             )
         } else if ax_denied {

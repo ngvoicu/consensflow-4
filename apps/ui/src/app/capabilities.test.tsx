@@ -1518,14 +1518,61 @@ describe("Settings → Capabilities: ConsensFlow's desktop control", () => {
   /** What is said under Computer Use: the state in a word, the host's reason, and what to do. */
   const desktopSays = (page: ParentNode) => ({ state: chipOf(page, "computerUse")?.textContent ?? null, tone: chipOf(page, "computerUse")?.dataset.tone ?? null, said: hostSaid(page, "computerUse"), fixes: fixesOf(page, "computerUse") });
 
-  it("says nothing under Computer Use where the desktop is ready, or the host tells of none", async () => {
-    const ready = await openCapabilities(capabilitiesHost({ ...chosen, runtime: READY_RUNTIME, computer: MAC_READY }));
-    expect(readiness(ready, "computerUse")).toBeNull();
-    // Screen Recording is optional: semantic control is ready with Accessibility alone.
-    expect(panel(ready)?.querySelector(".capabilities")?.textContent).not.toMatch(/Screen Recording not granted(?! \(optional\))/);
+  it("shows optional Screen Recording hint until granted, and says nothing once both are granted or host tells of none", async () => {
+    const readyNoScreen = await openCapabilities(capabilitiesHost({ ...chosen, runtime: READY_RUNTIME, computer: MAC_READY }));
+    // Screen Recording is optional: semantic control is ready (ok tone, never warn), with optional screenshot setup.
+    expect(desktopSays(readyNoScreen)).toEqual({
+      state: "Ready · screenshots optional",
+      tone: "ok",
+      said: null,
+      fixes: [
+        "Screen Recording is optional (semantic control works without it). Turn on ConsensFlow.app in System Settings > Privacy & Security > Screen & System Audio Recording to enable window screenshots, then click Run checks.",
+      ],
+    });
+    expect(panel(readyNoScreen)?.querySelector(".capabilities")?.textContent).not.toMatch(/Screen Recording not granted(?! \(optional\))/);
+    clear();
+    const fullyReady = await openCapabilities(
+      capabilitiesHost({ ...chosen, runtime: READY_RUNTIME, computer: { ...MAC_READY, screenRecordingGranted: true, imageSupported: true } }),
+    );
+    expect(readiness(fullyReady, "computerUse")).toBeNull();
     clear();
     const bare = await openCapabilities(capabilitiesHost({ ...chosen, runtime: READY_RUNTIME }));
     expect(readiness(bare, "computerUse")).toBeNull();
+  });
+
+  it("offers Open Screen Recording only locally when macOS Screen Recording is optional", async () => {
+    let opened = 0;
+    const localHost = capabilitiesHost({ ...chosen, runtime: READY_RUNTIME, computer: MAC_READY });
+    const localPage = await mount(
+      <CapabilitiesSection
+        bridge={localHost.bridge}
+        supported
+        hostLabel="Local"
+        isRemote={false}
+        onOpenScreenRecordingSettings={async () => {
+          opened += 1;
+        }}
+      />,
+    );
+    const btn = button(localPage, "Open Screen Recording");
+    expect(btn).not.toBeUndefined();
+    await press(btn);
+    expect(opened).toBe(1);
+
+    clear();
+    const remoteHost = capabilitiesHost({ ...chosen, runtime: READY_RUNTIME, computer: MAC_READY });
+    const remotePage = await mount(
+      <CapabilitiesSection
+        bridge={remoteHost.bridge}
+        supported
+        hostLabel="Build Mac"
+        isRemote
+        onOpenScreenRecordingSettings={async () => {
+          opened += 1;
+        }}
+      />,
+    );
+    expect(button(remotePage, "Open Screen Recording")).toBeUndefined();
   });
 
   it("says what is missing only while Computer Use is ConsensFlow: on Native nothing stands in the way", async () => {
@@ -1547,6 +1594,58 @@ describe("Settings → Capabilities: ConsensFlow's desktop control", () => {
       said: "Accessibility is not granted to ConsensFlow.app.",
       fixes: ["Open System Settings → Privacy & Security → Accessibility and switch on ConsensFlow.app."],
     });
+    // Never offer a local System Settings button when inspecting a remote host.
+    expect(button(page, "Open Privacy & Security")).toBeUndefined();
+  });
+
+  it("adapts macOS 27.3+ Protection Override and 27.0–27.2 Device Control labels and opens Privacy & Security only locally", async () => {
+    const protectionOverrideDenied = {
+      ...MAC_DENIED,
+      reason: "macOS System & App Protection Override permission is not granted for ConsensFlow 4.",
+      remediation:
+        "Open System Settings > Privacy & Security > System & App Protection Override, click + to add and allow ConsensFlow 4 (not Accessibility, which macOS 27.3+ reserves for assistive tools), then click Run checks.",
+    };
+    let opened = 0;
+    const localHost = capabilitiesHost({ ...chosen, computer: protectionOverrideDenied });
+    const localPage = await mount(
+      <CapabilitiesSection
+        bridge={localHost.bridge}
+        supported
+        hostLabel="Local"
+        isRemote={false}
+        onOpenDesktopPermissionSettings={async () => {
+          opened += 1;
+        }}
+      />,
+    );
+    expect(desktopSays(localPage).state).toBe("Protection Override not granted");
+    expect(linesOf(diagnostic(localPage, "desktop"))[2]).toContain("System & App Protection Override not granted");
+    const openBtn = button(localPage, "Open Privacy & Security");
+    expect(openBtn).not.toBeNull();
+    await press(openBtn);
+    expect(opened).toBe(1);
+
+    clear();
+    const deviceControlDenied = {
+      ...MAC_DENIED,
+      reason: "macOS Device Control and Data Access permission is not granted for ConsensFlow 4.",
+      remediation: "Open System Settings > Privacy & Security > Device Control and Data Access, add and allow ConsensFlow 4, then click Run checks.",
+    };
+    const remoteHost = capabilitiesHost({ ...chosen, computer: deviceControlDenied });
+    const remotePage = await mount(
+      <CapabilitiesSection
+        bridge={remoteHost.bridge}
+        supported
+        hostLabel="Build Mac"
+        isRemote
+        onOpenDesktopPermissionSettings={async () => {
+          opened += 1;
+        }}
+      />,
+    );
+    expect(desktopSays(remotePage).state).toBe("Device Control not granted");
+    expect(linesOf(diagnostic(remotePage, "desktop"))[2]).toContain("Device Control and Data Access not granted");
+    expect(button(remotePage, "Open Privacy & Security")).toBeUndefined();
   });
 
   it("is honest about Windows Session 0: no desktop, and what to do about it", async () => {
@@ -1635,7 +1734,7 @@ describe("Settings → Capabilities: ConsensFlow's desktop control", () => {
     expect(desktopSays(page).state).toBe("Accessibility not granted");
     granted = true;
     await press(button(page, "Run checks"));
-    expect(readiness(page, "computerUse")).toBeNull();
+    expect(desktopSays(page)).toMatchObject({ state: "Ready · screenshots optional", tone: "ok" });
     expect(linesOf(diagnostic(page, "desktop"))[2]).toContain("Accessibility granted");
   });
 });
@@ -1723,7 +1822,7 @@ describe("the preview's made-up host", () => {
     expect(page.querySelector('[data-attention="true"], .capability-coupled, .capability-problem')).toBeNull();
     expect(page.querySelector(".capability-absent")?.textContent).toBe("Not installed: Muse Code, Antigravity");
     expect(chipOf(page, "browserUse")?.textContent).toBe("Ready");
-    expect(readiness(page, "computerUse")).toBeNull();
+    expect(chipOf(page, "computerUse")?.textContent).toBe("Ready · screenshots optional");
     expect([...page.querySelectorAll("button")].map((one) => one.textContent)).toEqual(["Open CF4 browser", "Run checks"]);
   });
 

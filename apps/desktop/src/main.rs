@@ -1108,6 +1108,24 @@ async fn updates_open_local_network_settings(updates: tauri::State<'_, UpdatesSt
     .map_err(|why| format!("could not open System Settings: {why}"))?
 }
 
+/// Triggers macOS desktop-control permission registration and opens the matching Privacy &
+/// Security settings pane on this Mac. Only called on explicit user click for the local host.
+#[tauri::command]
+async fn desktop_open_control_permission_settings() -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(updates::local_network::open_desktop_control_settings)
+        .await
+        .map_err(|why| format!("could not open System Settings: {why}"))?
+}
+
+/// Triggers macOS Screen Recording registration and opens Screen & System Audio Recording in
+/// System Settings on this Mac. Only called on explicit user click for the local host.
+#[tauri::command]
+async fn desktop_open_screen_recording_settings() -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(updates::local_network::open_screen_recording_settings)
+        .await
+        .map_err(|why| format!("could not open System Settings: {why}"))?
+}
+
 /// The person has read the Local Network notice: it is not shown again for this version.
 #[tauri::command]
 async fn updates_dismiss_local_network_notice(
@@ -1321,6 +1339,8 @@ fn main() -> ExitCode {
                 updates_install,
                 updates_open_page,
                 updates_open_local_network_settings,
+                desktop_open_control_permission_settings,
+                desktop_open_screen_recording_settings,
                 updates_dismiss_local_network_notice,
                 updates_readiness,
                 updates_pause_and_install,
@@ -1365,6 +1385,8 @@ fn main() -> ExitCode {
             updates_install,
             updates_open_page,
             updates_open_local_network_settings,
+            desktop_open_control_permission_settings,
+            desktop_open_screen_recording_settings,
             updates_dismiss_local_network_notice,
             updates_readiness,
             updates_pause_and_install,

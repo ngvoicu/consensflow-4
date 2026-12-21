@@ -188,6 +188,22 @@ export function insideTheShell(): boolean {
 }
 
 /**
+ * Registers ConsensFlow 4 with macOS desktop-control permissions and opens Privacy & Security
+ * in System Settings on this Mac. Only called on explicit user click for the local host.
+ */
+export function openDesktopControlSettings(): Promise<void> {
+  return invoke<void>("desktop_open_control_permission_settings");
+}
+
+/**
+ * Registers ConsensFlow 4 with macOS Screen Recording permissions and opens Screen & System Audio
+ * Recording in System Settings on this Mac. Only called on explicit user click for the local host.
+ */
+export function openScreenRecordingSettings(): Promise<void> {
+  return invoke<void>("desktop_open_screen_recording_settings");
+}
+
+/**
  * Asks the person for a folder with the system's own dialog. The answer is the folder's
  * path, or nothing when they chose none.
  */

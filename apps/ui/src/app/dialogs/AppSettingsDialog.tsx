@@ -291,6 +291,7 @@ export function AppSettingsDialog({
             browserAuth={browserAuth}
             onBrowserAuth={onBrowserAuth}
             hostLabel={hostLabel}
+            isRemote={isRemote}
             onOpenMachineSettings={openMachineSettings}
             onSaid={onSaid}
             onSaveState={setCapabilitiesSave}
