@@ -139,9 +139,10 @@ if ($DoBuild) {
     if ($LASTEXITCODE -ne 0) { throw "cf-conpty failed" }
 
     # Use Git for Windows explicitly. System32/bash.exe starts WSL.
-    $GitRoot = Split-Path -Parent (Split-Path -Parent (Get-Command git.exe -CommandType Application).Source)
-    $GitBash = Join-Path $GitRoot "bin/bash.exe"
-    if (-not (Test-Path -LiteralPath $GitBash -PathType Leaf)) { throw "Git Bash not found at $GitBash" }
+    $GitBash = Get-Command git.exe -CommandType Application | ForEach-Object {
+        Join-Path (Split-Path -Parent (Split-Path -Parent $_.Source)) "bin/bash.exe"
+    } | Where-Object { Test-Path -LiteralPath $_ -PathType Leaf } | Select-Object -First 1
+    if (-not $GitBash) { throw "Git Bash not found beside git.exe on PATH" }
     & $GitBash scripts/build-agent-desktop.sh --target x86_64-pc-windows-msvc `
         --out (Join-Path $AppDir "agent-desktop.exe") --manifest (Join-Path $AppDir "agent-desktop.manifest.json") `
         --target-dir (Join-Path $BuildDir "agent-desktop")
