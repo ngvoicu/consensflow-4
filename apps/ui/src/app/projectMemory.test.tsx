@@ -56,7 +56,6 @@ const rec = (n: number, over: Partial<MemoryRecordView> = {}): MemoryRecordView 
   summary: `summary ${n}`,
   limitation: "none_stated",
   basis: "observed",
-  freshness: "unknown",
   ...over,
 });
 

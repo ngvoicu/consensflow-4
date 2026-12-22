@@ -295,23 +295,6 @@ impl MemoryScope {
     }
 }
 
-/// Freshness state of a memory record. Always `Unknown` in Variant A — never `"verified_current"`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize, TS)]
-#[serde(rename_all = "snake_case")]
-#[ts(export)]
-pub enum MemoryFreshness {
-    #[default]
-    Unknown,
-}
-
-impl MemoryFreshness {
-    pub const fn word(self) -> &'static str {
-        match self {
-            Self::Unknown => "unknown",
-        }
-    }
-}
-
 /// Optional memory contribution attached to `BoardCall::TaskFinish`.
 /// Unknown fields are rejected so callers never silently drop fields.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
@@ -419,9 +402,6 @@ pub struct MemoryRecordView {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub withdrawn_by_role: Option<String>,
-    /// Always `MemoryFreshness::Unknown` — never `"verified_current"`.
-    #[serde(default)]
-    pub freshness: MemoryFreshness,
 }
 
 /// One ranked search hit returned by `BoardCall::MemorySearch`, always reporting `matched_terms`.
@@ -531,9 +511,6 @@ mod tests {
             assert_eq!(MemoryVerdict::from_word(verdict.word()), Some(verdict));
             assert_eq!(serde_json::to_value(verdict).unwrap(), serde_json::json!(verdict.word()));
         }
-        assert_eq!(MemoryFreshness::default(), MemoryFreshness::Unknown);
-        assert_eq!(serde_json::to_value(MemoryFreshness::Unknown).unwrap(), serde_json::json!("unknown"));
-        assert!(serde_json::from_value::<MemoryFreshness>(serde_json::json!("verified_current")).is_err());
     }
 
     #[test]
@@ -629,7 +606,7 @@ mod tests {
     }
 
     #[test]
-    fn memory_search_hit_always_serializes_matched_terms() {
+    fn memory_search_hit_serializes_matched_terms_and_accepts_legacy_freshness() {
         let hit = MemorySearchHit {
             record: MemoryRecordView {
                 handle: "M-1".to_owned(),
@@ -656,17 +633,21 @@ mod tests {
                 withdrawn_at_ms: None,
                 withdrawn_by_name: None,
                 withdrawn_by_role: None,
-                freshness: MemoryFreshness::Unknown,
             },
             matched_terms: Vec::new(),
         };
         let val = serde_json::to_value(&hit).unwrap();
         assert_eq!(val["matchedTerms"], serde_json::json!([]));
-        assert_eq!(val["record"]["freshness"], serde_json::json!("unknown"));
+        assert!(val["record"].get("freshness").is_none());
         assert!(val["record"].get("sourceRemoved").is_none());
         assert!(val["record"].get("sourceCancelled").is_none());
         assert!(val["record"].get("supersededByAuthor").is_none());
         assert!(val["record"].get("withdrawnAtMs").is_none());
-        assert_eq!(serde_json::from_value::<MemorySearchHit>(val).unwrap(), hit);
+        assert_eq!(serde_json::from_value::<MemorySearchHit>(val.clone()).unwrap(), hit);
+
+        // Older Protocol 29 hosts always sent this field.
+        let mut legacy = val;
+        legacy["record"]["freshness"] = serde_json::json!("unknown");
+        assert_eq!(serde_json::from_value::<MemorySearchHit>(legacy).unwrap(), hit);
     }
 }

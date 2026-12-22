@@ -722,7 +722,7 @@ describe("a project's menu and its dialogs", () => {
     expect(texts(page, "select[aria-label='Role of worker 1'] option")).toEqual([
       "worker: edits project files, integrates work, and runs checks",
       "frontend designer: designs and builds UI layout, styles, and motion",
-      "architect / advisor: researches, analyzes, and advises, read-only by default; on design work, may write design documents, schemas, contracts, and module skeletons",
+      "architect / advisor: read-only by default. Writes design files only when asked. Worker and Frontend handle implementation",
       "reviewer: reviews finished work and reports numbered findings",
       "tester: runs checks and writes requested tests",
       "image designer: generates and iterates on images and visual assets",

@@ -2045,24 +2045,16 @@ fn render(channel: Channel, reader: Reader, task_in_full: bool, reply: &BoardRep
                     r.author_role,
                     scope_label,
                 );
-                let basis_label = match r.basis {
-                    cf_proto::MemoryBasis::Observed => "author observed",
-                    cf_proto::MemoryBasis::Reported => "reported",
-                };
                 let _ = writeln!(
                     out,
-                    "  saved: {} · origin: {} · basis: {basis_label} · limitation: {} · freshness: {}",
+                    "  saved: {} · origin: {} · limitation: {}",
                     cf_engine::history::utc_seconds(r.created_at_ms),
                     r.origin.word(),
                     r.limitation.word(),
-                    r.freshness.word(),
                 );
                 let mut status_parts = Vec::new();
                 if let Some(outcome) = r.task_outcome {
                     status_parts.push(format!("outcome: {}", outcome.word()));
-                }
-                if let Some(attempt) = r.attempt {
-                    status_parts.push(format!("attempt: {}", attempt.word()));
                 }
                 if let Some(verdict) = r.verdict {
                     status_parts.push(format!("verdict: {}", verdict.word()));
@@ -2098,12 +2090,21 @@ fn render(channel: Channel, reader: Reader, task_in_full: bool, reply: &BoardRep
                 }
             }
             if *truncated {
-                let _ = writeln!(
-                    out,
-                    "Showing {} of {total_matched} matching entries (pass --limit up to {} to see more).",
-                    hits.len(),
-                    cf_proto::MEMORY_SEARCH_MAX_LIMIT,
-                );
+                let max = cf_proto::MEMORY_SEARCH_MAX_LIMIT;
+                let _ = write!(out, "Showing {} of {total_matched} matching entries", hits.len());
+                if hits.len() >= max as usize {
+                    let filters = match channel {
+                        Channel::Cli => "--kind, --topic, --task, or more specific search terms",
+                        Channel::Mcp => "kind, topic, task_id, or a more specific query",
+                    };
+                    let _ = writeln!(out, ". Narrow the search with {filters}.");
+                } else {
+                    let limit = match channel {
+                        Channel::Cli => "--limit",
+                        Channel::Mcp => "limit",
+                    };
+                    let _ = writeln!(out, " (pass {limit} up to {max} to see more).");
+                }
             }
             out
         }
@@ -6520,8 +6521,8 @@ mod tests {
     #[test]
     fn memory_search_saved_ack_and_task_checks_blind_render_honestly() {
         use cf_proto::{
-            MemoryBasis, MemoryFreshness, MemoryKind, MemoryLimitation, MemoryOrigin, MemoryRecordView, MemorySavedAck,
-            MemoryScope, MemorySearchHit, MemoryTopic, MemoryVerdict, MemoryWithdrawnAck,
+            MemoryBasis, MemoryKind, MemoryLimitation, MemoryOrigin, MemoryRecordView, MemorySavedAck, MemoryScope,
+            MemorySearchHit, MemoryTopic, MemoryVerdict, MemoryWithdrawnAck,
         };
 
         let search_reply = BoardReply::MemorySearch {
@@ -6552,7 +6553,6 @@ mod tests {
                         withdrawn_at_ms: None,
                         withdrawn_by_name: None,
                         withdrawn_by_role: None,
-                        freshness: MemoryFreshness::Unknown,
                     },
                     matched_terms: vec!["auth".to_owned(), "suite".to_owned()],
                 },
@@ -6567,13 +6567,13 @@ mod tests {
                         source_task_id: None,
                         source_removed: true,
                         source_cancelled: false,
-                        kind: MemoryKind::Finding,
+                        kind: MemoryKind::Attempt,
                         topic: MemoryTopic::Risk,
                         summary: None,
                         limitation: MemoryLimitation::Unknown,
                         basis: MemoryBasis::Reported,
                         task_outcome: None,
-                        attempt: None,
+                        attempt: Some(cf_proto::MemoryAttempt::Failed),
                         verdict: None,
                         supersedes: None,
                         superseded_by: Some("M-4".to_owned()),
@@ -6582,7 +6582,6 @@ mod tests {
                         withdrawn_at_ms: None,
                         withdrawn_by_name: None,
                         withdrawn_by_role: None,
-                        freshness: MemoryFreshness::Unknown,
                     },
                     matched_terms: Vec::new(),
                 },
@@ -6612,7 +6611,6 @@ mod tests {
                         withdrawn_at_ms: Some(1_764_672_120_000),
                         withdrawn_by_name: Some("you".to_owned()),
                         withdrawn_by_role: Some("person".to_owned()),
-                        freshness: MemoryFreshness::Unknown,
                     },
                     matched_terms: Vec::new(),
                 },
@@ -6642,7 +6640,6 @@ mod tests {
                         withdrawn_at_ms: None,
                         withdrawn_by_name: None,
                         withdrawn_by_role: None,
-                        freshness: MemoryFreshness::Unknown,
                     },
                     matched_terms: Vec::new(),
                 },
@@ -6653,21 +6650,45 @@ mod tests {
         let rendered = reply(&search_reply);
         assert!(rendered.contains("M-3  verification · test  by r1 (reviewer)  scope: T-5 (cancelled)"), "{rendered}");
         assert!(rendered.contains("saved: 2025-12-02 10:41:09 UTC"), "{rendered}");
-        assert!(rendered.contains("basis: author observed"), "{rendered}");
+        let mcp = reply_for(Channel::Mcp, &search_reply);
+        assert!(rendered.contains("pass --limit up to 20"), "{rendered}");
+        assert!(mcp.contains("pass limit up to 20") && !mcp.contains("--limit"), "{mcp}");
+        for label in ["basis:", "attempt:", "freshness:"] {
+            assert!(!rendered.contains(label) && !mcp.contains(label), "{label}");
+        }
+        let owner = crate::json_of(&search_reply);
+        assert_eq!(serde_json::from_str::<BoardReply>(&owner).unwrap(), search_reply);
+        let json = crate::json_for(&search_reply, true);
+        for field in ["basis", "attempt", "freshness"] {
+            assert!(!json.contains(&format!("\"{field}\":")), "{json}");
+        }
         assert!(!rendered.to_ascii_lowercase().contains("host verified"), "{rendered}");
-        assert!(rendered.contains("freshness: unknown"), "{rendered}");
         assert!(!rendered.to_ascii_lowercase().contains("verified current"), "{rendered}");
         assert!(rendered.contains("outcome: partial · verdict: pass · supersedes: M-1"), "{rendered}");
         assert!(rendered.contains("matched: auth, suite"), "{rendered}");
         assert!(rendered.contains("Auth suite passed locally on macOS."), "{rendered}");
         assert!(rendered.contains("scope: detached (removed)"), "{rendered}");
-        assert!(rendered.contains("basis: reported"), "{rendered}");
         assert!(rendered.contains("superseded by: M-4 (chief, chief)"), "{rendered}");
         assert!(rendered.contains("scope: detached (cancelled task removed)"), "{rendered}");
         assert!(rendered.contains("withdrawn: 2025-12-02 10:42:00 UTC by you (person)"), "{rendered}");
         assert!(rendered.contains("M-6  decision · choice  by w2 (worker)  scope: detached\n"), "{rendered}");
         assert!(rendered.contains("saved: 1970-01-01 00:00:00 UTC"), "{rendered}");
         assert!(rendered.contains("Showing 4 of 7 matching entries"), "{rendered}");
+
+        let BoardReply::MemorySearch { hits, .. } = search_reply else { unreachable!() };
+        let capped = BoardReply::MemorySearch {
+            hits: hits.into_iter().cycle().take(cf_proto::MEMORY_SEARCH_MAX_LIMIT as usize).collect(),
+            total_matched: 30,
+            truncated: true,
+        };
+        for (channel, filters) in [
+            (Channel::Cli, "--kind, --topic, --task, or more specific search terms"),
+            (Channel::Mcp, "kind, topic, task_id, or a more specific query"),
+        ] {
+            let text = reply_for(channel, &capped);
+            let hint = text.lines().last().unwrap();
+            assert_eq!(hint, format!("Showing 20 of 30 matching entries. Narrow the search with {filters}."));
+        }
 
         // `MemorySaved` confirmation NEVER echoes any summary.
         let saved_reply = BoardReply::MemorySaved {

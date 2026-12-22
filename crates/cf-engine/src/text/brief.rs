@@ -7,9 +7,9 @@ use super::{commands::render_task_commands, Channel};
 
 pub(super) fn route(channel: Channel) -> &'static str {
     match channel {
-        Channel::Cli => "Route by role and tier. Use `--needs` only for start dependencies. Reuse sessions via `--after` for related work and fixes. Never continue a blind task for informed work.",
+        Channel::Cli => "Use `--needs` only for start dependencies. Reuse sessions via `--after` for related work and fixes. Never continue a blind task for informed work.",
         Channel::Mcp => {
-            "Route by role and tier. Use `specs` for links and `needs` only for start dependencies. Reuse sessions via `after` for related work and fixes. Never continue a blind task for informed work."
+            "Use `specs` for links and `needs` only for start dependencies. Reuse sessions via `after` for related work and fixes. Never continue a blind task for informed work."
         }
     }
 }
@@ -171,17 +171,11 @@ fn role_description(role: MemberRole) -> &'static str {
         MemberRole::Worker => "Worker — Implementation, fixes, integration and docs.",
         MemberRole::Frontend => "Frontend — UI design and implementation.",
         MemberRole::Architect | MemberRole::Advisor => {
-            "Architect / Advisor — Research and advice are read-only by default. May write design artifacts unless restricted."
+            "Architect / Advisor — Research and advice are read-only by default. Writes design files only when asked."
         }
-        MemberRole::Reviewer => {
-            "Reviewer — Independent code and spec review."
-        }
-        MemberRole::Tester => {
-            "Tester — Integration, regression and verification."
-        }
-        MemberRole::Designer => {
-            "Image Designer — Native image generation from briefs and references."
-        }
+        MemberRole::Reviewer => "Reviewer — Independent code and spec review.",
+        MemberRole::Tester => "Tester — Integration, regression and verification.",
+        MemberRole::Designer => "Image Designer — Native image generation from briefs and references.",
         MemberRole::Chief | MemberRole::Counsel => "",
     }
 }

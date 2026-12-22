@@ -89,18 +89,36 @@ pub(crate) fn priority_of(word: &str) -> Result<NativeSpecPriority, String> {
     NativeSpecPriority::from_word(word.trim()).ok_or_else(|| "a spec's priority is high, medium, or low".to_owned())
 }
 
-/// A task of the project, as the board names it (`T-12`; `t-12` and `12` read the same).
-pub(crate) fn task_id_of(raw: &str) -> Result<String, String> {
-    cf_proto::board::parse_label('T', raw)
-        .map(task_label)
-        .ok_or_else(|| "a task is named by its id, like T-12".to_owned())
+/// Both channels require an explicit prefix to distinguish task and memory IDs.
+#[derive(Debug, PartialEq)]
+pub(crate) enum LinkTarget {
+    Task(i64),
+    Memory(i64),
 }
 
-/// A CF4 Memory entry, as the board names it (`M-3`).
-pub(crate) fn memory_handle_of(raw: &str) -> Result<String, String> {
-    cf_proto::parse_memory_label(raw)
-        .map(memory_label)
-        .ok_or_else(|| "a memory entry is named by its handle, like M-3".to_owned())
+impl LinkTarget {
+    pub(crate) fn parse(raw: &str) -> Result<Self, String> {
+        let invalid = || "expected a task or memory ID like T-12 or M-3".to_owned();
+        let (prefix, digits) = raw.split_once('-').ok_or_else(invalid)?;
+        if digits.starts_with('0') || !digits.bytes().all(|b| b.is_ascii_digit()) {
+            return Err(invalid());
+        }
+        let id = digits.parse().map_err(|_| invalid())?;
+        match prefix {
+            "T" => Ok(Self::Task(id)),
+            "M" => Ok(Self::Memory(id)),
+            _ => Err(invalid()),
+        }
+    }
+
+    pub(crate) fn call(self, slug: String, remove: bool) -> BoardCall {
+        match (self, remove) {
+            (Self::Task(id), false) => BoardCall::NativeSpecLinkTask { slug, task_id: task_label(id) },
+            (Self::Task(id), true) => BoardCall::NativeSpecUnlinkTask { slug, task_id: task_label(id) },
+            (Self::Memory(id), false) => BoardCall::NativeSpecLinkMemory { slug, handle: memory_label(id) },
+            (Self::Memory(id), true) => BoardCall::NativeSpecUnlinkMemory { slug, handle: memory_label(id) },
+        }
+    }
 }
 
 /// A criterion's number: a positive integer.
@@ -234,26 +252,6 @@ pub(crate) fn tool_schema(name: &str) -> Value {
 }
 
 fn spec_tool(name: &str) -> Value {
-    let slug_only = |description: &str| {
-        json!({
-            "name": name,
-            "description": description,
-            "inputSchema": { "type": "object", "properties": { "slug": slug_prop() }, "required": ["slug"] }
-        })
-    };
-    let slug_and = |description: &str, key: &str, prop: Value| {
-        json!({
-            "name": name,
-            "description": description,
-            "inputSchema": {
-                "type": "object",
-                "properties": { "slug": slug_prop(), key: prop },
-                "required": ["slug", key]
-            }
-        })
-    };
-    let task_prop = || json!({ "type": "string", "description": "A task of this project (T-<n>)" });
-    let memory_prop = || json!({ "type": "string", "description": "A CF4 Memory entry of this project (M-<n>)" });
     match name {
         "spec_list" => json!({
             "name": name,
@@ -331,17 +329,15 @@ fn spec_tool(name: &str) -> Value {
                 "required": ["slug"]
             }
         }),
-        "spec_pause" => slug_only(
-            "Pause a spec: its linked tasks that have not started are held, queued ones included, while running work finishes. Planning and linking go on.",
-        ),
-        "spec_resume" => slug_only(
-            "Resume a paused spec: its held linked tasks start once their needs are met and no other linked spec is paused. Cancelled work stays cancelled.",
-        ),
-        "spec_status" => slug_and(
-            "Set a spec's status: active, paused, completed or archived.",
-            "status",
-            status_prop("The new status"),
-        ),
+        "spec_status" => json!({
+            "name": name,
+            "description": "Set a spec's status. Pausing holds unstarted linked tasks. Set active to resume.",
+            "inputSchema": {
+                "type": "object",
+                "properties": { "slug": slug_prop(), "status": status_prop("The new status") },
+                "required": ["slug", "status"]
+            }
+        }),
         "spec_accept" => json!({
             "name": name,
             "description": "Accept one verified criterion or undo with `accepted: false`. Task completion never accepts criteria.",
@@ -355,24 +351,17 @@ fn spec_tool(name: &str) -> Value {
                 "required": ["slug", "seq"]
             }
         }),
-        "spec_link_task" => slug_and(
-            "Link a task of this project to a spec: its state and assignee show in the spec, and while the spec is paused the task does not start.",
-            "task_id",
-            task_prop(),
-        ),
-        "spec_unlink_task" => slug_and("Unlink a task from a spec.", "task_id", task_prop()),
-        "spec_link_memory" => slug_and(
-            "Explicitly link extra memory. Linked tasks already contribute their current memory.",
-            "handle",
-            memory_prop(),
-        ),
-        "spec_unlink_memory" => slug_and("Unlink a CF4 Memory entry from a spec.", "handle", memory_prop()),
-        "spec_export" => json!({
+        "spec_link" => json!({
             "name": name,
-            "description": "Export one spec, or every spec of this project, as portable Markdown files, returned with their contents and any warning about content left out.",
+            "description": "Link a task or extra memory to a spec. Linked tasks already contribute their current memory.",
             "inputSchema": {
                 "type": "object",
-                "properties": { "slug": { "type": "string", "description": "Optional spec slug; omit to export every spec" } }
+                "properties": {
+                    "slug": slug_prop(),
+                    "id": { "type": "string", "pattern": "^[TM]-[1-9][0-9]*$", "description": "Task T-<n> or memory M-<n>" },
+                    "remove": { "type": "boolean", "default": false, "description": "Remove the link" }
+                },
+                "required": ["slug", "id"]
             }
         }),
         _ => Value::Null,
@@ -534,7 +523,6 @@ pub(crate) fn call_for(tool: &str, given: &Value) -> Result<ToolCall, CatalogErr
     };
     let args = ToolArgs::of(tool, takes, given)?;
     let slug = || args.need("slug", slug_of);
-    let set_status = |status| Ok::<_, CatalogError>(BoardCall::NativeSpecSetStatus { slug: slug()?, status });
     let mut spec_body = SpecBodyMode::Compact;
     let call = match tool {
         "spec_list" => BoardCall::NativeSpecList { status: args.read("status", status_of)? },
@@ -608,25 +596,16 @@ pub(crate) fn call_for(tool: &str, given: &Value) -> Result<ToolCall, CatalogErr
                 recheck_seqs,
             }
         }
-        "spec_pause" => set_status(NativeSpecStatus::Paused)?,
-        "spec_resume" => set_status(NativeSpecStatus::Active)?,
         "spec_status" => BoardCall::NativeSpecSetStatus { slug: slug()?, status: args.need("status", status_of)? },
         "spec_accept" => BoardCall::NativeSpecCriterionAccept {
             slug: slug()?,
             seq: args.need_seq("seq")?,
             accepted: args.flag("accepted")?.unwrap_or(true),
         },
-        "spec_link_task" => BoardCall::NativeSpecLinkTask { slug: slug()?, task_id: args.need("task_id", task_id_of)? },
-        "spec_unlink_task" => {
-            BoardCall::NativeSpecUnlinkTask { slug: slug()?, task_id: args.need("task_id", task_id_of)? }
+        "spec_link" => {
+            let slug = slug()?;
+            args.need("id", LinkTarget::parse)?.call(slug, args.flag("remove")?.unwrap_or(false))
         }
-        "spec_link_memory" => {
-            BoardCall::NativeSpecLinkMemory { slug: slug()?, handle: args.need("handle", memory_handle_of)? }
-        }
-        "spec_unlink_memory" => {
-            BoardCall::NativeSpecUnlinkMemory { slug: slug()?, handle: args.need("handle", memory_handle_of)? }
-        }
-        "spec_export" => BoardCall::NativeSpecExport { slug: args.read("slug", slug_of)? },
         other => unreachable!("{other} has a schema, so it is a spec tool"),
     };
     Ok(ToolCall { call, spec_body })
@@ -675,7 +654,7 @@ fn items_of(calls: &[BoardCall]) -> String {
     }
 }
 
-/// What `calls`, all of one kind, changed in a spec: `accepted criterion (4)`, `linked T-1, T-2`.
+/// What `calls`, issued by one command, changed in a spec: `accepted criterion (4)`, `linked T-1, T-2`.
 fn change_of(calls: &[BoardCall]) -> String {
     let items = items_of(calls);
     let criteria = if calls.len() == 1 { "criterion" } else { "criteria" };
@@ -927,9 +906,6 @@ pub(crate) fn render_spec_view_with(spec: &NativeSpecView, mode: &SpecBodyMode, 
             if let Some(verdict) = memory.verdict {
                 let _ = write!(line, "  [{}]", verdict.word());
             }
-            if let Some(attempt) = memory.attempt {
-                let _ = write!(line, "  [{}]", attempt.word());
-            }
             if let Some(summary) = memory.summary.as_deref().filter(|summary| !summary.trim().is_empty()) {
                 let _ = write!(line, "  {}", summary.trim());
             }
@@ -1105,8 +1081,8 @@ pub fn write_export(bundle: &SpecExportBundle, dir: &Path) -> Result<(), String>
 #[cfg(test)]
 pub(crate) mod tests {
     use cf_proto::{
-        BrowserAction, BrowserDiagnosticKind, BrowserTarget, MemoryAttempt, MemoryBasis, MemoryKind, MemoryLimitation,
-        MemoryTopic, MemoryVerdict, SpecExportFile, SpecLinkedMemoryView, SpecLinkedTaskView, TaskOutcome, TaskState,
+        BrowserAction, BrowserDiagnosticKind, BrowserTarget, MemoryBasis, MemoryKind, MemoryLimitation, MemoryTopic,
+        MemoryVerdict, SpecExportFile, SpecLinkedMemoryView, SpecLinkedTaskView, TaskOutcome, TaskState,
     };
 
     use super::*;
@@ -1162,7 +1138,7 @@ pub(crate) mod tests {
                 basis: MemoryBasis::Observed,
                 limitation: MemoryLimitation::NoneStated,
                 verdict: Some(MemoryVerdict::Pass),
-                attempt: Some(MemoryAttempt::Succeeded),
+                attempt: None,
                 explicit_link: false,
                 via_task_id: None,
             }],
@@ -1194,7 +1170,7 @@ pub(crate) mod tests {
             "  [ ] (3) Export is portable\n",
             "Body:\n## Design\n\n```mermaid\ngraph TD; A-->B\n```\n",
             "Linked tasks:\n  T-7  queued  w1  Build the guard  (outcome partial)  [paused spec]\n",
-            "Linked memory:\n  M-4  verification/test  [pass]  [succeeded]  Guard suite passes\n",
+            "Linked memory:\n  M-4  verification/test  [pass]  Guard suite passes\n",
         ] {
             assert!(shown.contains(says), "missing {says:?} in:\n{shown}");
         }
@@ -1508,9 +1484,15 @@ pub(crate) mod tests {
 
         assert_eq!(seqs_of("1,3").unwrap(), vec![1, 3]);
         assert!(seqs_of("1,,3").is_err() && seqs_of("0").is_err());
-        assert_eq!(task_id_of("t-12").unwrap(), "T-12");
-        assert_eq!(memory_handle_of("M-3").unwrap(), "M-3");
-        assert!(task_id_of("M-3").is_err() && memory_handle_of("T-3").is_err());
+    }
+
+    #[test]
+    fn link_targets_are_single_canonical_task_or_memory_handles() {
+        assert_eq!(LinkTarget::parse("T-12").unwrap(), LinkTarget::Task(12));
+        assert_eq!(LinkTarget::parse("M-3").unwrap(), LinkTarget::Memory(3));
+        for invalid in ["3", "M3", "t-1", "T-0", "M-01", "T-+1", "M-9223372036854775808", "M-2,T-1"] {
+            assert!(LinkTarget::parse(invalid).is_err(), "{invalid}");
+        }
     }
 
     /// `T-1819`: a list is read whole, each item once where it first comes; one empty item, or one
@@ -1518,8 +1500,6 @@ pub(crate) mod tests {
     #[test]
     fn a_list_reads_each_item_once_in_order_or_not_at_all() {
         assert_eq!(seqs_of(" 3, 1 ,3,2").unwrap(), vec![3, 1, 2]);
-        assert_eq!(list_of("t-1,T-2,1", task_id_of).unwrap(), ["T-1", "T-2"]);
-        assert_eq!(list_of("m-4", memory_handle_of).unwrap(), ["M-4"]);
         for (raw, says) in [
             ("", "none of them empty"),
             (",", "none of them empty"),
@@ -1530,7 +1510,6 @@ pub(crate) mod tests {
             let refused = seqs_of(raw).unwrap_err();
             assert!(refused.contains(says) && !refused.contains("PRIVATE_CANARY"), "{raw:?}: {refused}");
         }
-        assert!(list_of("T-1,M-2", task_id_of).is_err());
     }
 
     /// `T-1819`: a change is said in two lines, what it did and the progress since, never the body;

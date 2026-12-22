@@ -2,7 +2,7 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 //! Native Specs through `cf4` (`[NS-02]`, `[NS-04]`): every `cf4 spec` subcommand against a real
-//! host, `export --out` writing a bundle safely, the 11 `spec_*` MCP tools over a real `cf4 mcp`
+//! host, `export --out` writing a bundle safely, the seven `spec_*` MCP tools over a real `cf4 mcp`
 //! (each role offered its own, each call read strictly and never echoed), a blind view that shows
 //! nothing but the neutral objective and criteria, and which calls need `native-specs` and carry
 //! an `op_id`.
@@ -19,19 +19,7 @@ use serde_json::{json, Value};
 mod mini_host;
 use mini_host::{start_project, MiniHost};
 
-const WRITES: [&str; 11] = [
-    "spec_create",
-    "spec_update",
-    "spec_pause",
-    "spec_resume",
-    "spec_status",
-    "spec_accept",
-    "spec_link_task",
-    "spec_unlink_task",
-    "spec_link_memory",
-    "spec_unlink_memory",
-    "spec_export",
-];
+const WRITES: [&str; 5] = ["spec_create", "spec_update", "spec_status", "spec_accept", "spec_link"];
 
 /// A host with one project in its folder: a Chief (`chief`) and a worker (`w1`).
 async fn host_with_project() -> (MiniHost, String) {
@@ -191,7 +179,7 @@ async fn every_spec_subcommand_runs_against_a_real_host() {
 
     // Linked tasks and memory show in the spec, and go when unlinked.
     ok(&host, &slug, person, &["task", "new", "Build the guard", "--brief", "Hold paused work"], "").await;
-    let linked = ok(&host, &slug, person, &["spec", "link-task", "native-specs", "t-1"], "").await;
+    let linked = ok(&host, &slug, person, &["spec", "link", "native-specs", "T-1"], "").await;
     assert_eq!(
         linked,
         "native-specs [active · high] — linked T-1\nProgress: 0/3 criteria accepted, 1 to recheck · 0/1 tasks finished, 1 active\n"
@@ -208,21 +196,21 @@ async fn every_spec_subcommand_runs_against_a_real_host() {
         "",
     )
     .await;
-    let remembered = ok(&host, &slug, person, &["spec", "link-memory", "native-specs", "M-1"], "").await;
+    let remembered = ok(&host, &slug, person, &["spec", "link", "native-specs", "M-1"], "").await;
     assert!(remembered.starts_with("native-specs [active · high] — linked M-1\n"), "{remembered}");
     let remembered = ok(&host, &slug, person, &["spec", "get", "native-specs"], "").await;
     assert!(remembered.contains("Linked memory:\n  M-1  decision/choice"), "{remembered}");
-    let unlinked = ok(&host, &slug, person, &["spec", "unlink-task", "native-specs", "T-1"], "").await;
+    let unlinked = ok(&host, &slug, person, &["spec", "link", "native-specs", "T-1", "--remove"], "").await;
     assert!(unlinked.starts_with("native-specs [active · high] — unlinked T-1\n"), "{unlinked}");
-    let forgotten = ok(&host, &slug, person, &["spec", "unlink-memory", "native-specs", "M-1"], "").await;
+    let forgotten = ok(&host, &slug, person, &["spec", "link", "native-specs", "M-1", "--remove"], "").await;
     assert!(forgotten.starts_with("native-specs [active · high] — unlinked M-1\n"), "{forgotten}");
     let forgotten = ok(&host, &slug, person, &["spec", "get", "native-specs"], "").await;
     assert!(!forgotten.contains("Linked tasks:") && !forgotten.contains("Linked memory:"), "{forgotten}");
 
     // Pause, resume, and any status.
-    let paused = ok(&host, &slug, person, &["spec", "pause", "native-specs"], "").await;
+    let paused = ok(&host, &slug, person, &["spec", "status", "native-specs", "paused"], "").await;
     assert!(paused.starts_with("native-specs [paused · high] — paused\nProgress: "), "{paused}");
-    let resumed = ok(&host, &slug, person, &["spec", "resume", "native-specs"], "").await;
+    let resumed = ok(&host, &slug, person, &["spec", "status", "native-specs", "active"], "").await;
     assert!(resumed.starts_with("native-specs [active · high] — resumed\nProgress: "), "{resumed}");
     let completed = ok(&host, &slug, person, &["spec", "status", "export-guard", "completed"], "").await;
     assert!(completed.starts_with("export-guard [completed · medium] — status completed\n"), "{completed}");
@@ -405,8 +393,8 @@ async fn the_spec_tools_over_a_real_mcp_server_are_each_roles_own() {
             // `[T-1568 #8]`: a field the tool does not list, or one given as null, is refused.
             tool_call(7, "spec_accept", json!({ "slug": "mcp-spec", "seq": 1, "undo": true })),
             tool_call(8, "spec_accept", json!({ "slug": "mcp-spec", "seq": 1, "accepted": null })),
-            tool_call(9, "spec_export", json!({ "slgu": "mcp-spec" })),
-            tool_call(10, "spec_export", json!({ "slug": null })),
+            tool_call(9, "spec_link", json!({ "slug": "mcp-spec", "id": "T-1", "slgu": "mcp-spec" })),
+            tool_call(10, "spec_link", json!({ "slug": "mcp-spec", "id": "T-1", "remove": null })),
         ],
     )
     .await;
@@ -429,12 +417,12 @@ async fn the_spec_tools_over_a_real_mcp_server_are_each_roles_own() {
     assert_eq!(answers[4]["result"]["isError"], true);
     assert_eq!(answers[4]["result"]["_meta"]["errorCode"], "INVALID_ARGUMENT");
     assert!(!answers[4].to_string().contains("VALUE_CANARY"), "{}", answers[4]);
-    assert!(text(&answers[5]).starts_with(&format!("Exported 1 spec(s) from {slug}")), "{}", text(&answers[5]));
+    assert_eq!(answers[5]["result"]["_meta"]["errorCode"], "UNKNOWN_TOOL");
     for (answer, says) in [
         (&answers[6], "spec_accept takes no field but accepted, seq, slug"),
         (&answers[7], "spec_accept's accepted: must be a boolean, not null"),
-        (&answers[8], "spec_export takes no field but slug"),
-        (&answers[9], "spec_export's slug: must be a string, not null"),
+        (&answers[8], "spec_link takes no field but id, remove, slug"),
+        (&answers[9], "spec_link's remove: must be a boolean, not null"),
     ] {
         assert_eq!(answer["result"]["isError"], true, "{answer}");
         assert_eq!(answer["result"]["_meta"]["errorCode"], "INVALID_ARGUMENT", "{answer}");
@@ -452,6 +440,19 @@ async fn the_spec_tools_over_a_real_mcp_server_are_each_roles_own() {
         "",
     )
     .await;
+    let links = mcp(
+        &host,
+        &slug,
+        &chief,
+        "chief",
+        &[
+            tool_call(11, "spec_link", json!({"slug":"mcp-spec","id":"T-1"})),
+            tool_call(12, "spec_link", json!({"slug":"mcp-spec","id":"T-1","remove":true})),
+        ],
+    )
+    .await;
+    assert!(text(&links[0]).contains("— linked T-1"), "{links:?}");
+    assert!(text(&links[1]).contains("— unlinked T-1"), "{links:?}");
     let worker = host.live_grant(&slug, "w1", Some(1)).await;
     let answers = mcp(
         &host,
@@ -484,7 +485,66 @@ async fn spec_json(host: &MiniHost, slug: &str, spec: &str) -> Value {
     serde_json::from_str::<Value>(&got).unwrap()["spec"].clone()
 }
 
-/// `T-1819`: `accept`, `link-task`, `unlink-task`, `link-memory` and `unlink-memory` take a list
+#[tokio::test]
+async fn only_owner_json_preserves_legacy_memory_metadata() {
+    let (host, slug) = host_with_project().await;
+    let (client, _) = HostClient::connect(&host.socket, "legacy-memory").await.unwrap();
+    let chief = host.live_grant(&slug, "chief", None).await;
+    let member = [("CF4_MEMBER", chief.as_str()), ("CF4_ROLE", "chief")];
+
+    // Seed a legacy record over the wire. The CLI no longer offers these fields.
+    let saved = mini_host::board_call(
+        &client,
+        Some(&chief),
+        Some(&slug),
+        BoardCall::MemorySave {
+            kind: cf_proto::MemoryKind::Attempt,
+            topic: cf_proto::MemoryTopic::Test,
+            summary: Some("Test run failed".into()),
+            basis: Some(cf_proto::MemoryBasis::Observed),
+            limitation: None,
+            attempt: Some(cf_proto::MemoryAttempt::Failed),
+            verdict: None,
+            task_id: None,
+            supersedes: None,
+        },
+    )
+    .await;
+    assert!(matches!(saved, cf_proto::HostResponse::Board { .. }), "{saved:?}");
+    let create = ["spec", "create", "legacy", "--title", "Legacy", "--criterion", "One", "--criterion", "Two"];
+    ok(&host, &slug, &[], &create, "").await;
+    ok(&host, &slug, &[], &["spec", "link", "legacy", "M-1"], "").await;
+
+    for (args, path) in [
+        (&["memory", "search", "--json"][..], "/hits/0/record"),
+        (&["spec", "get", "legacy", "--json"], "/spec/linkedMemory/0"),
+        (&["spec", "accept", "legacy", "1,2", "--json"], "/spec/linkedMemory/0"),
+    ] {
+        let owner = ok(&host, &slug, &[], args, "").await;
+        let typed: cf_proto::BoardReply = serde_json::from_str(&owner).unwrap();
+        let reply: Value = serde_json::from_str(&owner).unwrap();
+        assert_eq!(serde_json::to_value(typed).unwrap(), reply);
+        let record = reply.pointer(path).unwrap();
+        assert_eq!(record["basis"], "observed");
+        assert_eq!(record["attempt"], "failed");
+
+        let agent = ok(&host, &slug, &member, args, "").await;
+        let reply: Value = serde_json::from_str(&agent).unwrap();
+        let record = reply.pointer(path).unwrap();
+        assert_eq!(record["handle"], "M-1");
+        assert!(record.get("basis").is_none() && record.get("attempt").is_none(), "{agent}");
+    }
+
+    let plain = ok(&host, &slug, &member, &["memory", "search"], "").await;
+    let answers = mcp(&host, &slug, &chief, "chief", &[tool_call(1, "memory_search", json!({}))]).await;
+    for text in [plain.as_str(), answers[0]["result"]["content"][0]["text"].as_str().unwrap()] {
+        assert!(text.contains("M-1"), "{text}");
+        assert!(!text.contains("basis:") && !text.contains("attempt:"), "{text}");
+    }
+    host.stop().await;
+}
+
+/// `accept` and `link` take a list
 /// `a,b,…`, read whole before anything is sent: each item once, in order, then one summary. A list
 /// that does not read changes nothing; one the host refuses part of stops there and says what was
 /// applied.
@@ -527,27 +587,26 @@ async fn spec_lists_apply_in_turn_and_stop_at_the_first_refusal() {
     );
     assert_eq!(accepted(&spec_json(&host, &slug, "batch").await), [2, 4]);
 
-    let said = ok(&host, &slug, person, &["spec", "link-task", "batch", "t-1,T-2,1"], "").await;
+    let said = ok(&host, &slug, person, &["spec", "link", "batch", "T-1,M-1,T-2,M-2,T-1"], "").await;
     assert_eq!(
         said,
-        "batch [active · medium] — linked T-1, T-2\nProgress: 2/4 criteria accepted · 0/2 tasks finished, 2 active\n"
+        "batch [active · medium] — linked T-1, M-1, T-2, M-2\nProgress: 2/4 criteria accepted · 0/2 tasks finished, 2 active\n"
     );
-    let said = ok(&host, &slug, person, &["spec", "link-memory", "batch", "M-1,m-2"], "").await;
-    assert!(said.starts_with("batch [active · medium] — linked M-1, M-2\nProgress: "), "{said}");
     let got = spec_json(&host, &slug, "batch").await;
     assert_eq!(
         (linked(&got, "linkedTasks", "id"), linked(&got, "linkedMemory", "handle")),
         (vec!["T-1".to_owned(), "T-2".to_owned()], vec!["M-1".to_owned(), "M-2".to_owned()])
     );
+    assert_eq!(got["linkedMemory"][0]["basis"], "reported");
     // With `--json`, the last reply, whole.
     let as_json: Value = serde_json::from_str(
-        &ok(&host, &slug, person, &["spec", "unlink-memory", "batch", "M-2,M-1", "--json"], "").await,
+        &ok(&host, &slug, person, &["spec", "link", "batch", "M-2,M-1", "--remove", "--json"], "").await,
     )
     .unwrap();
     assert_eq!(as_json["reply"], "nativeSpec");
     assert_eq!(as_json["spec"]["linkedMemory"], json!([]));
     assert_eq!(as_json["spec"]["bodyMd"], "BODY_NEVER_ON_A_CHANGE");
-    let said = ok(&host, &slug, person, &["spec", "unlink-task", "batch", "T-2,T-1"], "").await;
+    let said = ok(&host, &slug, person, &["spec", "link", "batch", "T-2,T-1", "--remove"], "").await;
     assert_eq!(
         said,
         "batch [active · medium] — unlinked T-2, T-1\nProgress: 2/4 criteria accepted · 0/0 tasks finished\n"
@@ -559,9 +618,9 @@ async fn spec_lists_apply_in_turn_and_stop_at_the_first_refusal() {
         &["spec", "accept", "batch", "1,,3"][..],
         &["spec", "accept", "batch", "1,0"],
         &["spec", "accept", "batch", ","],
-        &["spec", "link-task", "batch", "T-1,PRIVATE_CANARY"],
-        &["spec", "link-memory", "batch", "M-1,T-2"],
-        &["spec", "unlink-task", "batch", "T-1,"],
+        &["spec", "link", "batch", "T-1,M-1,PRIVATE_CANARY"],
+        &["spec", "link", "batch", "M-1,T-0"],
+        &["spec", "link", "batch", "T-1,", "--remove"],
     ] {
         let (code, out, err) = cf4(&host, &slug, person, line, "").await;
         assert!(code == 2 && out.is_empty() && err.starts_with("cf4: "), "{line:?}: {code} {out} {err}");
@@ -570,7 +629,7 @@ async fn spec_lists_apply_in_turn_and_stop_at_the_first_refusal() {
     assert_eq!(spec_json(&host, &slug, "batch").await, before, "a refused list changed the spec");
 
     // The host refuses one: those before it stay applied, the rest are not tried.
-    let (code, out, err) = cf4(&host, &slug, person, &["spec", "link-task", "batch", "T-1,T-99,T-2"], "").await;
+    let (code, out, err) = cf4(&host, &slug, person, &["spec", "link", "batch", "T-1,T-99,T-2"], "").await;
     assert!(code == 1 && out.is_empty(), "{code} {out} {err}");
     assert!(
         err.starts_with("cf4: stopped at T-99: ") && err.ends_with(". Already applied: T-1. Not tried: T-2.\n"),
@@ -604,7 +663,7 @@ fn only_the_chief_writes_specs_via_member_tools() {
             }
         }
     }
-    // Each tool goes as its own call, and every write but export changes the board.
+    // Each tool maps to existing host calls.
     let s = || "native-specs".to_owned();
     for (name, args, call) in [
         (
@@ -641,13 +700,13 @@ fn only_the_chief_writes_specs_via_member_tools() {
             },
         ),
         (
-            "spec_pause",
-            json!({ "slug": "native-specs" }),
+            "spec_status",
+            json!({ "slug": "native-specs", "status": "paused" }),
             BoardCall::NativeSpecSetStatus { slug: s(), status: NativeSpecStatus::Paused },
         ),
         (
-            "spec_resume",
-            json!({ "slug": "native-specs" }),
+            "spec_status",
+            json!({ "slug": "native-specs", "status": "active" }),
             BoardCall::NativeSpecSetStatus { slug: s(), status: NativeSpecStatus::Active },
         ),
         (
@@ -661,30 +720,29 @@ fn only_the_chief_writes_specs_via_member_tools() {
             BoardCall::NativeSpecCriterionAccept { slug: s(), seq: 1, accepted: false },
         ),
         (
-            "spec_link_task",
-            json!({ "slug": "native-specs", "task_id": "T-3" }),
+            "spec_link",
+            json!({ "slug": "native-specs", "id": "T-3" }),
             BoardCall::NativeSpecLinkTask { slug: s(), task_id: "T-3".into() },
         ),
         (
-            "spec_unlink_task",
-            json!({ "slug": "native-specs", "task_id": "T-3" }),
+            "spec_link",
+            json!({ "slug": "native-specs", "id": "T-3", "remove": true }),
             BoardCall::NativeSpecUnlinkTask { slug: s(), task_id: "T-3".into() },
         ),
         (
-            "spec_link_memory",
-            json!({ "slug": "native-specs", "handle": "M-2" }),
+            "spec_link",
+            json!({ "slug": "native-specs", "id": "M-2" }),
             BoardCall::NativeSpecLinkMemory { slug: s(), handle: "M-2".into() },
         ),
         (
-            "spec_unlink_memory",
-            json!({ "slug": "native-specs", "handle": "M-2" }),
+            "spec_link",
+            json!({ "slug": "native-specs", "id": "M-2", "remove": true }),
             BoardCall::NativeSpecUnlinkMemory { slug: s(), handle: "M-2".into() },
         ),
-        ("spec_export", json!({}), BoardCall::NativeSpecExport { slug: None }),
     ] {
         assert_eq!(cf4::catalog::call_for(MemberRole::Chief, name, &args).unwrap(), call, "{name}");
         // Mutations carry an `op_id`; read-only calls carry none.
-        let looks = matches!(name, "spec_list" | "spec_get" | "spec_export");
+        let looks = matches!(name, "spec_list" | "spec_get");
         assert_eq!((call.is_durable_mutation(), call.is_read_only()), (!looks, looks), "{name}");
     }
 }
@@ -717,7 +775,6 @@ async fn task_new_links_specs_and_all_memory_kinds_before_first_cli_and_mcp_deli
         ("decision", "Use SQLite", &[][..]),
         ("verification", "Tests passed", &["--verdict", "pass"]),
         ("finding", "Disk is slow", &[]),
-        ("attempt", "Retry failed", &["--attempt", "failed"]),
     ] {
         let mut args = vec!["memory", "save", "--kind", kind, "--topic", "test", "--summary", summary, "--task", "T-1"];
         args.extend_from_slice(flags);
@@ -731,7 +788,6 @@ async fn task_new_links_specs_and_all_memory_kinds_before_first_cli_and_mcp_deli
             "[decision/test] Use SQLite",
             "[verification/test · pass] Tests passed",
             "[finding/test] Disk is slow",
-            "[attempt/test · failed] Retry failed",
         ] {
             assert_eq!(inbox.matches(expected).count(), 1, "missing or repeated {expected}: {inbox}");
         }
@@ -740,7 +796,7 @@ async fn task_new_links_specs_and_all_memory_kinds_before_first_cli_and_mcp_deli
     };
 
     // The second spec is paused even though both workers are free.
-    ok(&host, &slug, &[], &["spec", "pause", "gate"], "").await;
+    ok(&host, &slug, &[], &["spec", "status", "gate", "paused"], "").await;
     let held = ok(
         &host,
         &slug,
@@ -765,7 +821,7 @@ async fn task_new_links_specs_and_all_memory_kinds_before_first_cli_and_mcp_deli
     let held: Value = serde_json::from_str(&held).unwrap();
     assert_eq!(held["task"]["state"], "lined", "{held}");
     assert!(held["task"]["assignee"].is_null(), "{held}");
-    ok(&host, &slug, &[], &["spec", "resume", "gate"], "").await;
+    ok(&host, &slug, &[], &["spec", "status", "gate", "active"], "").await;
     let worker = host.live_grant(&slug, "w1", Some(2)).await;
     let inbox = ok(&host, &slug, &[("CF4_MEMBER", &worker)], &["inbox"], "").await;
     assert_context(&inbox);
@@ -812,7 +868,7 @@ async fn blind_task_inboxes_and_searches_are_isolated_with_or_without_spec_links
             "",
         )
         .await;
-        ok(&host, &slug, &env, &["spec", "link-memory", "private-spec", "M-1"], "").await;
+        ok(&host, &slug, &env, &["spec", "link", "private-spec", "M-1"], "").await;
         let mut args = vec!["task", "new", "Audit", "--brief", "Review independently", "--role", "worker", "--blind"];
         if linked {
             args.extend(["--spec", "private-spec"]);
@@ -866,12 +922,12 @@ async fn a_spec_shows_its_linked_tasks_decisions_beside_what_is_linked_by_hand()
         ok(&host, &slug, &worker_env, &save, "").await;
     }
 
-    ok(&host, &slug, person, &["spec", "link-task", "evidence", "T-1"], "").await;
+    ok(&host, &slug, person, &["spec", "link", "evidence", "T-1"], "").await;
     let derived = ok(&host, &slug, person, &["spec", "get", "evidence"], "").await;
     assert!(derived.ends_with("Linked memory:\n  M-1  decision/choice  (via T-1)  Pick SQLite\n  M-2  finding/choice  (via T-1)  Disk is slow\n"), "{derived}");
 
     for handle in ["M-1", "M-2"] {
-        ok(&host, &slug, person, &["spec", "link-memory", "evidence", handle], "").await;
+        ok(&host, &slug, person, &["spec", "link", "evidence", handle], "").await;
     }
     let both = "Linked memory:\n  M-1  decision/choice  (linked, via T-1)  Pick SQLite\n  \
                 M-2  finding/choice  (linked, via T-1)  Disk is slow\n";
@@ -1063,7 +1119,7 @@ async fn ns06_lifecycle_restart_archive_restore_pause_resume_blind_and_shared_de
         "",
     )
     .await;
-    ok(&host, &proj_b, person, &["spec", "link-memory", "payments", "M-1"], "").await;
+    ok(&host, &proj_b, person, &["spec", "link", "payments", "M-1"], "").await;
 
     // 3. `--blind` task non-disclosure over real host (`cf4` CLI):
     // Create a blind review task (T-1) assigned to `r1`.
@@ -1096,7 +1152,9 @@ async fn ns06_lifecycle_restart_archive_restore_pause_resume_blind_and_shared_de
     assert_eq!(c_unlinked, c_missing);
     assert_eq!(err_unlinked, err_missing, "blind get must not leak slug existence oracle");
 
-    for denied in [&["spec", "list"][..], &["spec", "export", "payments"][..], &["spec", "pause", "payments"][..]] {
+    for denied in
+        [&["spec", "list"][..], &["spec", "export", "payments"][..], &["spec", "status", "payments", "paused"][..]]
+    {
         let (code, out, err) = cf4(&host, &proj_b, &blind_env, denied, "").await;
         assert_ne!(code, 0, "blind caller must be denied {denied:?}: out={out}");
         assert!(out.is_empty(), "{denied:?}: {out}");
@@ -1104,7 +1162,7 @@ async fn ns06_lifecycle_restart_archive_restore_pause_resume_blind_and_shared_de
     }
 
     // Link `payments` to blind task T-1 -> blind caller gets strictly neutral view!
-    ok(&host, &proj_b, person, &["spec", "link-task", "payments", "T-1"], "").await;
+    ok(&host, &proj_b, person, &["spec", "link", "payments", "T-1"], "").await;
     let blind_view = ok(&host, &proj_b, &blind_env, &["spec", "get", "payments"], "").await;
     assert_eq!(
         blind_view,
@@ -1142,8 +1200,8 @@ async fn ns06_lifecycle_restart_archive_restore_pause_resume_blind_and_shared_de
 
     // 4. Multi-spec Pause/Resume & cancelled-task non-revival on real host:
     // Pause both `payments` and `webhooks`, create T-2 (linked to both) & T-3 (linked and cancelled).
-    ok(&host, &proj_b, person, &["spec", "pause", "payments"], "").await;
-    ok(&host, &proj_b, person, &["spec", "pause", "webhooks"], "").await;
+    ok(&host, &proj_b, person, &["spec", "status", "payments", "paused"], "").await;
+    ok(&host, &proj_b, person, &["spec", "status", "webhooks", "paused"], "").await;
     ok(
         &host,
         &proj_b,
@@ -1152,8 +1210,8 @@ async fn ns06_lifecycle_restart_archive_restore_pause_resume_blind_and_shared_de
         "",
     )
     .await;
-    ok(&host, &proj_b, person, &["spec", "link-task", "payments", "T-2"], "").await;
-    ok(&host, &proj_b, person, &["spec", "link-task", "webhooks", "T-2"], "").await;
+    ok(&host, &proj_b, person, &["spec", "link", "payments", "T-2"], "").await;
+    ok(&host, &proj_b, person, &["spec", "link", "webhooks", "T-2"], "").await;
     ok(
         &host,
         &proj_b,
@@ -1162,11 +1220,11 @@ async fn ns06_lifecycle_restart_archive_restore_pause_resume_blind_and_shared_de
         "",
     )
     .await;
-    ok(&host, &proj_b, person, &["spec", "link-task", "payments", "T-3"], "").await;
+    ok(&host, &proj_b, person, &["spec", "link", "payments", "T-3"], "").await;
     ok(&host, &proj_b, person, &["task", "cancel", "T-3", "obsolete"], "").await;
 
     // Resume `payments` while `webhooks` stays paused -> pause wins for T-2; T-3 stays cancelled!
-    ok(&host, &proj_b, person, &["spec", "resume", "payments"], "").await;
+    ok(&host, &proj_b, person, &["spec", "status", "payments", "active"], "").await;
     let webhooks_view = ok(&host, &proj_b, person, &["spec", "get", "webhooks"], "").await;
     assert!(
         webhooks_view.contains("[paused spec]"),
@@ -1178,13 +1236,13 @@ async fn ns06_lifecycle_restart_archive_restore_pause_resume_blind_and_shared_de
         "cancelled task must never revive on resume:\n{payments_after_first_resume}"
     );
     // Resume `webhooks` -> T-2 unblocked while T-3 remains cancelled.
-    ok(&host, &proj_b, person, &["spec", "resume", "webhooks"], "").await;
+    ok(&host, &proj_b, person, &["spec", "status", "webhooks", "active"], "").await;
     let payments_after_both_resumed = ok(&host, &proj_b, person, &["spec", "get", "payments"], "").await;
     assert!(!payments_after_both_resumed.contains("[paused spec]"), "{payments_after_both_resumed}");
     assert!(payments_after_both_resumed.contains("T-3  cancelled"), "{payments_after_both_resumed}");
 
     // Pause `webhooks` again so we verify paused status also survives close/archive/restart/restore/switch.
-    ok(&host, &proj_b, person, &["spec", "pause", "webhooks"], "").await;
+    ok(&host, &proj_b, person, &["spec", "status", "webhooks", "paused"], "").await;
 
     // 5. Persistence across Close -> Archive (read/export allowed; writes refused) -> Restore ->
     // Full Host Restart (`host.restart()`) -> Resume -> Member Switch (`cli-idle` -> `mcp-idle`).

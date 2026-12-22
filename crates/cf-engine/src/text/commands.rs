@@ -91,8 +91,8 @@ pub fn commands_for_capabilities(role: MemberRole, browser_enabled: bool, comput
         out.push(Command {
             op: "task_finish",
             cli: "cf4 task finish [T-n] [--outcome success|partial|blocked] \
-                  [--memory decision|finding|attempt|verification --topic requirement|choice|change|risk|test|gap \
-                  [--summary \"...\"] [--basis ...] [--limitation ...] [--verdict ...] [--attempt ...] \
+                  [--memory decision|finding|verification --topic requirement|choice|change|risk|test|gap \
+                  [--summary \"...\"] [--limitation ...] [--verdict ...] \
                   [--supersedes M-n]] \"<result>\"",
             what: "Report results with optional memory.",
         });
@@ -146,17 +146,18 @@ pub fn commands_for_capabilities(role: MemberRole, browser_enabled: bool, comput
     }
     out.push(Command {
         op: "memory_search",
-        cli: "cf4 memory search [query] [--task T-n] [--kind decision|finding|attempt|verification] \
+        cli: "cf4 memory search [query] [--task T-n] [--kind decision|finding|verification] \
               [--topic requirement|choice|change|risk|test|gap] [--id M-n] [--history] [--limit N]",
         what: "Find memory by ID, task, topic or kind.",
     });
     if !role.is_counsel() {
         out.push(Command {
             op: "memory_save",
-            cli: "cf4 memory save --kind decision|finding|attempt|verification \
+            cli: "cf4 memory save --kind decision|finding|verification \
                   --topic requirement|choice|change|risk|test|gap [--summary \"<text>\" | --summary - | --file <path>] \
-                  [--basis reported|observed] [--limitation <l>] [--verdict <v>] [--attempt <a>] [--task T-n] [--supersedes M-n]",
-            what: "Save new reusable facts (≤1024 B). Exclude secrets and diagnostics.",
+                  [--limitation <l>] [--verdict <v>] [--task T-n] [--supersedes M-n]",
+            what:
+                "Save one lesson, stated first. Tasks see only about 200 characters. Exclude secrets and diagnostics.",
         });
         out.push(Command {
             op: "memory_withdraw",
@@ -188,19 +189,9 @@ pub fn commands_for_capabilities(role: MemberRole, browser_enabled: bool, comput
                 what: "Update a spec (criteria/milestones replace whole; changed criteria need recheck).",
             },
             Command {
-                op: "spec_pause",
-                cli: "cf4 spec pause <slug>",
-                what: "Pause a spec (holds unstarted linked tasks).",
-            },
-            Command {
-                op: "spec_resume",
-                cli: "cf4 spec resume <slug>",
-                what: "Resume a paused spec.",
-            },
-            Command {
                 op: "spec_status",
                 cli: "cf4 spec status <slug> <active|paused|completed|archived>",
-                what: "Set spec status.",
+                what: "Paused holds unstarted linked tasks.",
             },
             Command {
                 op: "spec_accept",
@@ -208,29 +199,9 @@ pub fn commands_for_capabilities(role: MemberRole, browser_enabled: bool, comput
                 what: "Batch accept verified criteria or undo.",
             },
             Command {
-                op: "spec_link_task",
-                cli: "cf4 spec link-task <slug> <T-n[,T-n...]>",
-                what: "Link tasks, respecting pauses.",
-            },
-            Command {
-                op: "spec_unlink_task",
-                cli: "cf4 spec unlink-task <slug> <T-n[,T-n...]>",
-                what: "Unlink tasks from spec.",
-            },
-            Command {
-                op: "spec_link_memory",
-                cli: "cf4 spec link-memory <slug> <M-n[,M-n...]>",
-                what: "Link extra memory. Linked tasks supply theirs.",
-            },
-            Command {
-                op: "spec_unlink_memory",
-                cli: "cf4 spec unlink-memory <slug> <M-n[,M-n...]>",
-                what: "Unlink memory from spec.",
-            },
-            Command {
-                op: "spec_export",
-                cli: "cf4 spec export [<slug>] [--out <dir>]",
-                what: "Export specs as Markdown.",
+                op: "spec_link",
+                cli: "cf4 spec link <slug> <T-n|M-n[,...]> [--remove]",
+                what: "Link or unlink tasks and memory.",
             },
         ]);
     }

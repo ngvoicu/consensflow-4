@@ -3,9 +3,8 @@
 use std::path::{Path, PathBuf};
 
 use cf_proto::{
-    BoardCall, BoardTaskFilter, BrowserAction, BrowserTarget, DesktopOp, MemberRole, MemoryAttempt, MemoryBasis,
-    MemoryContribution, MemoryKind, MemoryLimitation, MemoryTopic, MemoryVerdict, NativeSpecStatus, RetryKey,
-    TaskOutcome, Tier,
+    BoardCall, BoardTaskFilter, BrowserAction, BrowserTarget, DesktopOp, MemberRole, MemoryContribution, MemoryKind,
+    MemoryLimitation, MemoryTopic, MemoryVerdict, RetryKey, TaskOutcome, Tier,
 };
 
 use crate::{browser_cmd, desktop_cmd, specs_cmd};
@@ -18,31 +17,28 @@ For an agent on the team
   cf4 role                            read your live role brief and team capabilities
   cf4 task show [T-n]                 read the task you hold (or a named task) again
   cf4 task finish [T-n] [--outcome success|partial|blocked]
-                  [--memory decision|finding|attempt|verification
+                  [--memory decision|finding|verification
                    --topic requirement|choice|change|risk|test|gap
-                   [--summary \"<text>\"] [--basis reported|observed]
+                   [--summary \"<text>\"]
                    [--limitation unknown|partial|sample|environment|none_stated]
                    [--verdict pass|fail|inconclusive|not_run]
-                   [--attempt tried|failed|succeeded|cancelled]
                    [--supersedes <M-n>]]
                   [\"<result>\"|-|--file <path>]
                                       report your task's result (summary, verification, gaps);
                                       --outcome defaults to success (partial/blocked holds --needs dependents);
                                       optional --memory atomically records a project-memory entry
-  cf4 memory search [query] [--task <T-n>] [--kind decision|finding|attempt|verification]
+  cf4 memory search [query] [--task <T-n>] [--kind decision|finding|verification]
                     [--topic requirement|choice|change|risk|test|gap] [--id <M-n>]
                     [--history] [--limit <N>]
                                       search this project's CF4 Memory (lexical search; default limit 5,
                                       max 20; --history includes superseded, withdrawn, and cancelled
                                       memory entries alongside current memory, never raw board history;
                                       denied on blind or unclassified tasks)
-  cf4 memory save --kind decision|finding|attempt|verification
+  cf4 memory save --kind decision|finding|verification
                   --topic requirement|choice|change|risk|test|gap
                   [--summary \"<text>\" | --summary - | --file <path>]
-                  [--basis reported|observed]
                   [--limitation unknown|partial|sample|environment|none_stated]
                   [--verdict pass|fail|inconclusive|not_run]
-                  [--attempt tried|failed|succeeded|cancelled]
                   [--task <T-n>] [--supersedes <M-n>]
                                       save an explicit project-scoped CF4 Memory entry (plain-text summary
                                       at most 1024 UTF-8 bytes; keep secrets, tokens, and provider
@@ -124,7 +120,9 @@ For the Chief and for you
                [--blind] [--after <T-n>]
                                       route by role (worker, frontend, architect for the Architect /
                                       Advisor, reviewer, tester, designer) and tier (critical,
-                                      complex, standard, light). A tier alone means worker.
+                                      complex, standard, light). Choose the lowest tier that can
+                                      do the work well. Use critical when a mistake would be costly
+                                      or the work is unusually hard. A tier alone means worker.
                                       Omit the tier only when the role has one staffed tier.
                                       Only the user names a member (--to). Without a route,
                                       --to or --after, the task stays in the backlog.
@@ -177,29 +175,22 @@ For the Chief and for you
                                       out is removed); a changed text is flagged for recheck,
                                       others keep their acceptance; --recheck flags unchanged
                                       criteria the change affects
-  cf4 spec pause <slug>               hold its linked tasks that have not started (queued
-                                      ones too); running work finishes, planning goes on
-  cf4 spec resume <slug>              its held tasks start once their needs are met and no
-                                      other linked spec is paused; cancelled work stays so
   cf4 spec status <slug> <active|paused|completed|archived>
+                                      paused holds unstarted linked tasks, active resumes them
   cf4 spec accept <slug> <n[,n...]> [--undo|--unaccept]
                                       accept criteria explicitly (--undo withdraws them);
                                       finishing a task never accepts one
-  cf4 spec link-task <slug> <T-n[,T-n...]>
-                                      link tasks (a paused spec holds them); unlink-task
-                                      takes them off
-  cf4 spec link-memory <slug> <M-n[,M-n...]>
-                                      link CF4 Memory decisions or evidence; unlink-memory
-                                      takes them off. A list is applied in order and stops
-                                      at the first refusal, saying what was applied. Each
-                                      change prints a two-line summary. Use spec get --full for all
+  cf4 spec link <slug> <T-n|M-n[,...]> [--remove]
+                                      link tasks and memory, or unlink with --remove.
+                                      Lists are checked first, then applied in order until
+                                      the first refusal, reporting what was applied.
+
+You only, from a terminal of your own
   cf4 spec export [<slug>] [--out <dir>]
                                       one spec, or all, as portable Markdown: printed, or
                                       written under <dir> once every path in it is checked;
                                       never over a file or through a link already there, so
                                       export again into a fresh folder
-
-You only, from a terminal of your own
   cf4 task assign <T-n> [--role <role>] [--tier <tier>]
   cf4 task assign <T-n> <name>        give a task in the backlog to the first available member
                                       of a role and tier (its own route when neither is named).
@@ -276,13 +267,11 @@ You only, from a terminal of your own
   cf4 team add <name> --harness <harness> [--role <role>] [--tier <tier>] [--model <model>]
                [--effort <effort>] [-- <your own arguments for the harness>]
                                       role: chief, counsel (your read-only advisor; up to 3), worker (the default),
-                                      frontend, architect (the Architect / Advisor: research,
-                                      option analysis, and advice are read-only by default; when
-                                      assigned architectural or system design work, may write
-                                      design documents, schemas, contracts, and module skeletons
-                                      where useful; explicit task restrictions always win;
-                                      Worker/Frontend handle implementation),
-                                      reviewer, tester, designer (the image designer).
+                                      frontend, architect (Architect / Advisor), reviewer,
+                                      tester, designer (the image designer).
+                                      The Architect / Advisor is read-only by default and
+                                      writes design files only when asked. Worker and Frontend
+                                      handle implementation.
                                       All six task-taking roles use the same model, effort and
                                       tier options. The default work tier is standard
   cf4 team tier <name> <tier>         a member's work tier, from now; a role and tier holds up
@@ -448,7 +437,7 @@ pub enum Command {
         slug: Option<String>,
         dir: PathBuf,
     },
-    /// `cf4 spec accept|link-task|unlink-task|link-memory|unlink-memory <slug> <a,b,...>` with two
+    /// `cf4 spec accept|link <slug> <a,b,...>` with two
     /// or more items: one call each, sent in turn, stopping at the first that fails.
     SpecBatch {
         calls: Vec<BoardCall>,
@@ -592,21 +581,8 @@ struct Shape {
 }
 
 /// Every `cf4 spec` command, as it is named back in an error.
-const SPEC_COMMANDS: &[&str] = &[
-    "spec list",
-    "spec get",
-    "spec create",
-    "spec update",
-    "spec pause",
-    "spec resume",
-    "spec status",
-    "spec accept",
-    "spec link-task",
-    "spec unlink-task",
-    "spec link-memory",
-    "spec unlink-memory",
-    "spec export",
-];
+const SPEC_COMMANDS: &[&str] =
+    &["spec list", "spec get", "spec create", "spec update", "spec status", "spec accept", "spec link", "spec export"];
 
 /// What `cf4 spec <command>` takes. Named back as written only when it is one of
 /// [`SPEC_COMMANDS`]; as `spec` otherwise.
@@ -636,6 +612,7 @@ fn spec_shape(verb: &[&str]) -> Shape {
             ..Shape::default()
         },
         "spec accept" => Shape { switches: &["--undo", "--unaccept"], ..Shape::default() },
+        "spec link" => Shape { switches: &["--remove"], ..Shape::default() },
         "spec export" => Shape { values: &["--out"], ..Shape::default() },
         _ => Shape::default(),
     };
@@ -755,10 +732,8 @@ fn shape_of(verb: &[&str]) -> Shape {
                 "--memory",
                 "--topic",
                 "--summary",
-                "--basis",
                 "--limitation",
                 "--verdict",
-                "--attempt",
                 "--supersedes",
             ],
             text_from: Some(2),
@@ -779,10 +754,8 @@ fn shape_of(verb: &[&str]) -> Shape {
                 "--topic",
                 "--summary",
                 "--file",
-                "--basis",
                 "--limitation",
                 "--verdict",
-                "--attempt",
                 "--task",
                 "--supersedes",
             ],
@@ -1210,9 +1183,13 @@ fn parse_task_id_list(raw: Option<String>, flag: &str) -> Result<Option<Vec<Stri
     Ok(Some(ids))
 }
 
-fn memory_kind_of(word: &str) -> Result<MemoryKind, String> {
-    MemoryKind::from_word(word)
-        .ok_or_else(|| format!("a memory kind is decision, finding, attempt, or verification, not {word}"))
+pub(crate) const MEMORY_KINDS: [MemoryKind; 3] = [MemoryKind::Decision, MemoryKind::Finding, MemoryKind::Verification];
+
+pub(crate) fn memory_kind_of(word: &str) -> Result<MemoryKind, String> {
+    MEMORY_KINDS
+        .into_iter()
+        .find(|kind| kind.word() == word)
+        .ok_or_else(|| "a memory kind is decision, finding, or verification".to_owned())
 }
 
 fn memory_topic_of(word: &str) -> Result<MemoryTopic, String> {
@@ -1220,24 +1197,11 @@ fn memory_topic_of(word: &str) -> Result<MemoryTopic, String> {
         .ok_or_else(|| format!("a memory topic is requirement, choice, change, risk, test, or gap, not {word}"))
 }
 
-fn memory_basis_of(word: Option<String>) -> Result<Option<MemoryBasis>, String> {
-    word.map(|w| MemoryBasis::from_word(&w).ok_or_else(|| format!("a memory basis is reported or observed, not {w}")))
-        .transpose()
-}
-
 fn memory_limitation_of(word: Option<String>) -> Result<Option<MemoryLimitation>, String> {
     word.map(|w| {
         MemoryLimitation::from_word(&w).ok_or_else(|| {
             format!("a memory limitation is unknown, partial, sample, environment, or none_stated, not {w}")
         })
-    })
-    .transpose()
-}
-
-fn memory_attempt_of(word: Option<String>) -> Result<Option<MemoryAttempt>, String> {
-    word.map(|w| {
-        MemoryAttempt::from_word(&w)
-            .ok_or_else(|| format!("a memory attempt status is tried, failed, succeeded, or cancelled, not {w}"))
     })
     .transpose()
 }
@@ -1251,9 +1215,13 @@ fn memory_verdict_of(word: Option<String>) -> Result<Option<MemoryVerdict>, Stri
 }
 
 /// What `cf4 spec` takes after its name.
-fn spec_commands() -> String {
-    let commands = SPEC_COMMANDS.iter().map(|command| command.trim_start_matches("spec "));
-    commands.collect::<Vec<_>>().join(", ")
+fn spec_commands(member: bool) -> String {
+    SPEC_COMMANDS
+        .iter()
+        .map(|command| command.trim_start_matches("spec "))
+        .filter(|command| !member || *command != "export")
+        .collect::<Vec<_>>()
+        .join(", ")
 }
 
 /// What `cf4 browser` takes after its name.
@@ -1299,37 +1267,29 @@ fn parse_task_memory_flags(line: &mut Line) -> Result<Option<MemoryContribution>
     let memory_kind = line.option("--memory");
     let topic = line.option("--topic");
     let summary = line.option("--summary");
-    let basis = line.option("--basis");
     let limitation = line.option("--limitation");
     let verdict = line.option("--verdict");
-    let attempt = line.option("--attempt");
     let supersedes = line.option("--supersedes");
     let Some(kind_word) = memory_kind else {
-        if topic.is_some()
-            || summary.is_some()
-            || basis.is_some()
-            || limitation.is_some()
-            || verdict.is_some()
-            || attempt.is_some()
-            || supersedes.is_some()
-        {
+        if topic.is_some() || summary.is_some() || limitation.is_some() || verdict.is_some() || supersedes.is_some() {
             return Err(
-                "--topic, --summary, --basis, --limitation, --verdict, --attempt, and --supersedes require --memory <kind>"
-                    .to_owned(),
+                "--topic, --summary, --limitation, --verdict, and --supersedes require --memory <kind>".to_owned()
             );
         }
         return Ok(None);
     };
     let kind = memory_kind_of(&kind_word)?;
     let topic = memory_topic_of(&topic.ok_or("--memory requires --topic <requirement|choice|change|risk|test|gap>")?)?;
-    let basis = memory_basis_of(basis)?;
     let limitation = memory_limitation_of(limitation)?;
-    let attempt = memory_attempt_of(attempt)?;
     let verdict = memory_verdict_of(verdict)?;
-    Ok(Some(MemoryContribution { kind, topic, summary, basis, limitation, attempt, verdict, supersedes }))
+    Ok(Some(MemoryContribution { kind, topic, summary, basis: None, limitation, attempt: None, verdict, supersedes }))
 }
 
 pub fn parse(args: &[String], cwd: &Path) -> Result<Invocation, String> {
+    parse_for(args, cwd, false)
+}
+
+pub(crate) fn parse_for(args: &[String], cwd: &Path, member: bool) -> Result<Invocation, String> {
     let mut line = Line::read(args)?;
     let socket = line.option("--socket").map(PathBuf::from);
     let project = line.option("--project");
@@ -2083,7 +2043,7 @@ pub fn parse(args: &[String], cwd: &Path) -> Result<Invocation, String> {
             let kind = memory_kind_of(
                 &line
                     .option("--kind")
-                    .ok_or("say what kind of memory entry: --kind <decision|finding|attempt|verification>")?,
+                    .ok_or("say what kind of memory entry: --kind <decision|finding|verification>")?,
             )?;
             let topic = memory_topic_of(
                 &line
@@ -2092,9 +2052,7 @@ pub fn parse(args: &[String], cwd: &Path) -> Result<Invocation, String> {
             )?;
             let (summary, src) = text_option_or_source("--summary", line.option("--summary"), line.option("--file"))?;
             text_source = src;
-            let basis = memory_basis_of(line.option("--basis"))?;
             let limitation = memory_limitation_of(line.option("--limitation"))?;
-            let attempt = memory_attempt_of(line.option("--attempt"))?;
             let verdict = memory_verdict_of(line.option("--verdict"))?;
             let task_id = line.option("--task");
             let supersedes = line.option("--supersedes");
@@ -2102,9 +2060,9 @@ pub fn parse(args: &[String], cwd: &Path) -> Result<Invocation, String> {
                 kind,
                 topic,
                 summary,
-                basis,
+                basis: None,
                 limitation,
-                attempt,
+                attempt: None,
                 verdict,
                 task_id,
                 supersedes,
@@ -2115,7 +2073,7 @@ pub fn parse(args: &[String], cwd: &Path) -> Result<Invocation, String> {
             let handle = one(&all, 2, "which memory entry (M-<n>)")?.to_owned();
             Command::Call(BoardCall::MemoryWithdraw { handle })
         }
-        ["spec"] => return Err(format!("cf4 spec takes one of: {}", spec_commands())),
+        ["spec"] => return Err(format!("cf4 spec takes one of: {}", spec_commands(member))),
         ["spec", "list"] => {
             no_more_of_a_spec(&all, 2, &written)?;
             let status = line.option("--status").map(|word| specs_cmd::status_of(&word)).transpose()?;
@@ -2189,11 +2147,6 @@ pub fn parse(args: &[String], cwd: &Path) -> Result<Invocation, String> {
                 recheck_seqs: recheck_seqs.unwrap_or_default(),
             })
         }
-        ["spec", "pause" | "resume"] => {
-            no_more_of_a_spec(&all, 3, &written)?;
-            let status = if verb[1] == "pause" { NativeSpecStatus::Paused } else { NativeSpecStatus::Active };
-            Command::Call(BoardCall::NativeSpecSetStatus { slug: spec_slug(&all)?, status })
-        }
         ["spec", "status"] => {
             no_more_of_a_spec(&all, 4, &written)?;
             let slug = spec_slug(&all)?;
@@ -2209,33 +2162,13 @@ pub fn parse(args: &[String], cwd: &Path) -> Result<Invocation, String> {
             let accepted = !(undo || unaccept);
             spec_calls(seqs, |seq| BoardCall::NativeSpecCriterionAccept { slug: slug.clone(), seq, accepted })
         }
-        ["spec", "link-task" | "unlink-task"] => {
+        ["spec", "link"] => {
             no_more_of_a_spec(&all, 4, &written)?;
             let slug = spec_slug(&all)?;
-            let task_ids = specs_cmd::list_of(one(&all, 3, "which task (T-<n>)")?, specs_cmd::task_id_of)?;
-            let link = verb[1] == "link-task";
-            spec_calls(task_ids, |task_id| {
-                let slug = slug.clone();
-                if link {
-                    BoardCall::NativeSpecLinkTask { slug, task_id }
-                } else {
-                    BoardCall::NativeSpecUnlinkTask { slug, task_id }
-                }
-            })
-        }
-        ["spec", "link-memory" | "unlink-memory"] => {
-            no_more_of_a_spec(&all, 4, &written)?;
-            let slug = spec_slug(&all)?;
-            let handles = specs_cmd::list_of(one(&all, 3, "which memory entry (M-<n>)")?, specs_cmd::memory_handle_of)?;
-            let link = verb[1] == "link-memory";
-            spec_calls(handles, |handle| {
-                let slug = slug.clone();
-                if link {
-                    BoardCall::NativeSpecLinkMemory { slug, handle }
-                } else {
-                    BoardCall::NativeSpecUnlinkMemory { slug, handle }
-                }
-            })
+            let remove = line.switch("--remove");
+            let ids = one(&all, 3, "a task or memory ID (T-<n> or M-<n>)")?;
+            let targets = specs_cmd::list_of(ids, specs_cmd::LinkTarget::parse)?;
+            spec_calls(targets, |target| target.call(slug.clone(), remove))
         }
         ["spec", "export"] => {
             no_more_of_a_spec(&all, 3, &written)?;
@@ -2246,7 +2179,7 @@ pub fn parse(args: &[String], cwd: &Path) -> Result<Invocation, String> {
                 None => Command::Call(BoardCall::NativeSpecExport { slug }),
             }
         }
-        ["spec", _] => return Err(format!("cf4 spec has no such command. It takes one of: {}", spec_commands())),
+        ["spec", _] => return Err(format!("cf4 spec has no such command. It takes one of: {}", spec_commands(member))),
         ["browser"] => return Err(format!("cf4 browser takes one of: {}", browser_commands())),
         ["browser", "open"] => {
             no_more_of_a_spec(&all, 3, &written)?;
@@ -2544,6 +2477,7 @@ pub fn parse(args: &[String], cwd: &Path) -> Result<Invocation, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use cf_proto::NativeSpecStatus;
 
     fn parsed(line: &[&str]) -> Result<Invocation, String> {
         let args: Vec<String> = line.iter().map(|word| (*word).to_owned()).collect();
@@ -3964,14 +3898,29 @@ mod tests {
         ])
         .is_err());
 
+        for bad in [
+            &["memory", "save", "--kind", "attempt", "--topic", "test"][..],
+            &["memory", "search", "--kind", "attempt"],
+            &["task", "finish", "--memory", "attempt", "--topic", "test", "Done"],
+        ] {
+            assert!(parsed(bad).is_err(), "{bad:?}");
+        }
+        for flag in ["--basis", "--attempt"] {
+            for bad in [
+                &["memory", "save", "--kind", "finding", "--topic", "test", flag, "observed"][..],
+                &["memory", "search", flag, "observed"],
+                &["task", "finish", "--memory", "finding", "--topic", "test", flag, "observed", "Done"],
+            ] {
+                assert!(parsed(bad).is_err(), "{bad:?}");
+            }
+        }
+
         // Orphan memory companion flags on `task finish` without `--memory` are refused.
         for bad in [
             &["task", "finish", "--topic", "gap", "Done"][..],
             &["task", "finish", "--summary", "Note", "Done"],
-            &["task", "finish", "--basis", "observed", "Done"],
             &["task", "finish", "--limitation", "sample", "Done"],
             &["task", "finish", "--verdict", "pass", "Done"],
-            &["task", "finish", "--attempt", "tried", "Done"],
             &["task", "finish", "--supersedes", "M-2", "Done"],
         ] {
             let err = parsed(bad).unwrap_err();
@@ -4119,27 +4068,27 @@ mod tests {
             }
         );
         let status = |status| BoardCall::NativeSpecSetStatus { slug: slug(), status };
-        assert_eq!(call(&["spec", "pause", "native-specs"]), status(NativeSpecStatus::Paused));
-        assert_eq!(call(&["spec", "resume", "native-specs"]), status(NativeSpecStatus::Active));
+        assert_eq!(call(&["spec", "status", "native-specs", "paused"]), status(NativeSpecStatus::Paused));
+        assert_eq!(call(&["spec", "status", "native-specs", "active"]), status(NativeSpecStatus::Active));
         assert_eq!(call(&["spec", "status", "native-specs", "completed"]), status(NativeSpecStatus::Completed));
         let accept = |accepted| BoardCall::NativeSpecCriterionAccept { slug: slug(), seq: 2, accepted };
         assert_eq!(call(&["spec", "accept", "native-specs", "2"]), accept(true));
         assert_eq!(call(&["spec", "accept", "native-specs", "2", "--undo"]), accept(false));
         assert_eq!(call(&["spec", "accept", "--unaccept", "native-specs", "2"]), accept(false));
         assert_eq!(
-            call(&["spec", "link-task", "native-specs", "t-9"]),
+            call(&["spec", "link", "native-specs", "T-9"]),
             BoardCall::NativeSpecLinkTask { slug: slug(), task_id: "T-9".into() }
         );
         assert_eq!(
-            call(&["spec", "unlink-task", "native-specs", "T-9"]),
+            call(&["spec", "link", "native-specs", "T-9", "--remove"]),
             BoardCall::NativeSpecUnlinkTask { slug: slug(), task_id: "T-9".into() }
         );
         assert_eq!(
-            call(&["spec", "link-memory", "native-specs", "M-2"]),
+            call(&["spec", "link", "native-specs", "M-2"]),
             BoardCall::NativeSpecLinkMemory { slug: slug(), handle: "M-2".into() }
         );
         assert_eq!(
-            call(&["spec", "unlink-memory", "native-specs", "M-2"]),
+            call(&["spec", "link", "native-specs", "M-2", "--remove"]),
             BoardCall::NativeSpecUnlinkMemory { slug: slug(), handle: "M-2".into() }
         );
         assert_eq!(call(&["spec", "export"]), BoardCall::NativeSpecExport { slug: None });
@@ -4186,8 +4135,8 @@ mod tests {
             (&["spec", "accept", "native-specs"], "the criterion's number is missing"),
             (&["spec", "accept", "native-specs", "first"], "positive integer"),
             (&["spec", "status", "native-specs", "on-hold"], "active, paused, completed, or archived"),
-            (&["spec", "link-task", "native-specs", "M-3"], "like T-12"),
-            (&["spec", "link-memory", "native-specs", "T-3"], "like M-3"),
+            (&["spec", "link", "native-specs", "3"], "like T-12"),
+            (&["spec", "link", "native-specs", "M3"], "like T-12"),
             (&["spec", "export", "--out", " "], "--out needs a folder"),
             (&["spec", "remove", "native-specs"], "cf4 spec has no such command. It takes one of: list, get,"),
         ] {
@@ -4206,8 +4155,8 @@ mod tests {
             (&["spec", "PRIVATE_CANARY", "x"], "cf4 spec has no such command"),
             (&["spec", "PRIVATE_CANARY", "--bogus=PRIVATE_CANARY"], "cf4 spec has no option by that name"),
             (&["spec", "PRIVATE_CANARY", "--help=PRIVATE_CANARY"], "--help takes no value: cf4 spec takes"),
-            (&["spec", "link-task", "x", "PRIVATE_CANARY"], "like T-12"),
-            (&["spec", "link-memory", "x", "M-1", CANARY], "takes nothing more"),
+            (&["spec", "link", "x", "PRIVATE_CANARY"], "like T-12"),
+            (&["spec", "link", "x", "M-1", CANARY], "takes nothing more"),
             (&["spec", "status", "x", "PRIVATE_CANARY"], "active, paused, completed, or archived"),
             (&["spec", "list", "--status", CANARY], "active, paused, completed, or archived"),
             (&["spec", "update", "x", "--recheck", CANARY], "positive integer"),
@@ -4220,6 +4169,10 @@ mod tests {
             assert!(!why.contains(CANARY), "{line:?} repeats what was written: {why}");
         }
 
+        for retired in ["pause", "resume", "link-task", "unlink-task", "link-memory", "unlink-memory"] {
+            assert!(parsed(&["spec", retired, "slug", "T-1"]).unwrap_err().contains("no such command"));
+        }
+
         // Help is help, never the command.
         for line in [&["spec", "-h"][..], &["spec", "create", "-h"], &["spec", "accept", "--help"], &["task", "-h"]] {
             assert_eq!(parsed(line).unwrap().command, Command::Help, "{line:?}");
@@ -4227,13 +4180,11 @@ mod tests {
         let usage = USAGE.split_whitespace().collect::<Vec<_>>().join(" ");
         for verb in crate::catalog::OPERATIONS.iter().filter(|op| op.cli_verb[0] == "spec") {
             let written = format!("cf4 {}", verb.cli_verb.join(" "));
-            let named = usage.contains(&written)
-                || verb.cli_verb[1].starts_with("unlink-") && usage.contains(&verb.cli_verb[1].to_owned());
-            assert!(named, "USAGE lacks {written}");
+            assert!(usage.contains(&written), "USAGE lacks {written}");
         }
     }
 
-    /// `T-1819`: `accept`, `link-task`, `unlink-task`, `link-memory` and `unlink-memory` take a list
+    /// `accept` and `link` take a list
     /// `a,b,…`: read whole, each item once in its first place; one item is the call it always was,
     /// more a batch of them in order. A list that does not read whole is refused, unsent.
     #[test]
@@ -4248,23 +4199,25 @@ mod tests {
         assert_eq!(batch(&["spec", "accept", "s", "3, 1,3", "--undo"]), [accept(3, false), accept(1, false)]);
         assert_eq!(call(&["spec", "accept", "s", "2,2"]), accept(2, true), "one item, once: the call as ever");
         let task = |id: &str| BoardCall::NativeSpecLinkTask { slug: slug(), task_id: id.to_owned() };
-        assert_eq!(batch(&["spec", "link-task", "s", "t-1,T-2,1"]), [task("T-1"), task("T-2")]);
+        assert_eq!(batch(&["spec", "link", "s", "T-1,T-2,T-1"]), [task("T-1"), task("T-2")]);
         let untask = |id: &str| BoardCall::NativeSpecUnlinkTask { slug: slug(), task_id: id.to_owned() };
-        assert_eq!(batch(&["spec", "unlink-task", "s", "T-2,T-1"]), [untask("T-2"), untask("T-1")]);
+        assert_eq!(batch(&["spec", "link", "s", "T-2,T-1", "--remove"]), [untask("T-2"), untask("T-1")]);
         let memory = |handle: &str| BoardCall::NativeSpecLinkMemory { slug: slug(), handle: handle.to_owned() };
-        assert_eq!(batch(&["spec", "link-memory", "s", "M-1,m-2"]), [memory("M-1"), memory("M-2")]);
+        assert_eq!(batch(&["spec", "link", "s", "M-1,M-2"]), [memory("M-1"), memory("M-2")]);
         let unmemory = |handle: &str| BoardCall::NativeSpecUnlinkMemory { slug: slug(), handle: handle.to_owned() };
-        assert_eq!(batch(&["spec", "unlink-memory", "s", "M-2,M-1", "--json"]), [unmemory("M-2"), unmemory("M-1")]);
-        assert!(parsed(&["spec", "link-memory", "s", "M-1,M-2", "--json"]).unwrap().json);
+        assert_eq!(batch(&["spec", "link", "s", "M-2,M-1", "--remove", "--json"]), [unmemory("M-2"), unmemory("M-1")]);
+        assert_eq!(batch(&["spec", "link", "s", "M-1,T-1,M-1"]), [memory("M-1"), task("T-1")]);
+        assert_eq!(batch(&["spec", "link", "s", "T-2,M-1", "--remove"]), [untask("T-2"), unmemory("M-1")]);
+        assert!(parsed(&["spec", "link", "s", "M-1,M-2", "--json"]).unwrap().json);
 
         for (line, says) in [
             (&["spec", "accept", "s", "1,,2"][..], "none of them empty"),
             (&["spec", "accept", "s", ","], "none of them empty"),
             (&["spec", "accept", "s", "1,0"], "positive integer"),
-            (&["spec", "link-task", "s", "T-1,PRIVATE_CANARY"], "like T-12"),
-            (&["spec", "unlink-task", "s", "T-1,"], "none of them empty"),
-            (&["spec", "link-memory", "s", "M-1,T-2"], "like M-3"),
-            (&["spec", "unlink-memory", "s", "PRIVATE_CANARY,M-1"], "like M-3"),
+            (&["spec", "link", "s", "T-1,PRIVATE_CANARY"], "like T-12"),
+            (&["spec", "link", "s", "T-1,", "--remove"], "none of them empty"),
+            (&["spec", "link", "s", "M-1,T-0"], "like T-12"),
+            (&["spec", "link", "s", "PRIVATE_CANARY,M-1", "--remove"], "like T-12"),
         ] {
             let why = parsed(line).unwrap_err();
             assert!(why.contains(says) && !why.contains("PRIVATE_CANARY"), "{line:?}: {why}");

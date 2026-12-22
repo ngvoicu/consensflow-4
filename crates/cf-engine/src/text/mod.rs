@@ -501,15 +501,9 @@ mod tests {
             "answer",
             "spec_create",
             "spec_update",
-            "spec_pause",
-            "spec_resume",
             "spec_status",
             "spec_accept",
-            "spec_link_task",
-            "spec_unlink_task",
-            "spec_link_memory",
-            "spec_unlink_memory",
-            "spec_export",
+            "spec_link",
         ];
         let contributors = ["ask", "memory_save", "memory_withdraw", "browser", "desktop"];
         let mut all = std::collections::BTreeSet::new();
@@ -536,7 +530,7 @@ mod tests {
             assert_eq!(ops, expected, "{role:?}");
             all.extend(ops);
         }
-        assert_eq!(all.len(), 34);
+        assert_eq!(all.len(), 28);
     }
 
     #[test]
@@ -1227,14 +1221,16 @@ mod tests {
             let brief = role_brief("chief", MemberRole::Chief, &MemberRole::ALL, channel);
             for phrase in [
                 "Handle simple, low-risk work directly",
-                "Give each cohesive feature to one worker",
-                "Use Architect only for unclear design decisions or shared contracts",
-                "Have the contract owner write minimal compiling types and stubs so workers start in parallel",
+                "Give each feature, tests included, to one Worker or Frontend end to end.",
+                "name one member to run the full checks once.",
+                "Use Architect only for a decision you cannot settle yourself.",
+                "Use critical when a mistake would be costly or the work is unusually hard.",
                 "Point informed tasks to spec sections and memory IDs without copying the spec",
                 "Give blind tasks neutral criteria and spec slugs only.",
-                "Linked tasks contribute memory automatically. Save only new decisions.",
-                "Add a Tester based on complexity, integration and risk",
-                "Run blind review alongside final verification when possible",
+                "Linked tasks contribute memory automatically. Save only new lessons",
+                "Withdraw or supersede entries the work made wrong.",
+                "Follow non-trivial work with a blind review",
+                "Add a Tester only for risks their tests cannot cover.",
                 "Never continue a blind task for informed work.",
                 "Check each Done result, diff and evidence",
                 "Accept or request specific rework",
@@ -1282,7 +1278,7 @@ mod tests {
         let approved = [
             "- Worker — Implementation, fixes, integration and docs.",
             "- Frontend — UI design and implementation.",
-            "- Architect / Advisor — Research and advice are read-only by default. May write design artifacts unless restricted.",
+            "- Architect / Advisor — Research and advice are read-only by default. Writes design files only when asked.",
             "- Reviewer — Independent code and spec review.",
             "- Tester — Integration, regression and verification.",
             "- Image Designer — Native image generation from briefs and references.",
@@ -1334,13 +1330,15 @@ mod tests {
                 assert!(!brief.contains("on a ConsensFlow board. Each task runs"), "{brief}");
             }
         }
-        let worker = role_brief("w1", MemberRole::Worker, &[], Channel::Cli);
-        assert!(worker.contains("Own implementation and regression tests. Run targeted checks."), "{worker}");
-        assert!(worker.contains("Leave broad checks to the final verifier."), "{worker}");
+        for role in [MemberRole::Worker, MemberRole::Frontend] {
+            let brief = role_brief("m1", role, &[], Channel::Cli);
+            assert!(brief.contains("- Own implementation and tests. Run targeted checks as you work and the full checks once at the end, unless the brief names another verifier."), "{brief}");
+        }
         let reviewer = role_brief("r1", MemberRole::Reviewer, &[], Channel::Cli);
         assert!(reviewer.contains("Run slow suites only to reproduce a specific suspected issue."));
-        assert!(reviewer.contains("fail closed before scoped lookups"));
-        assert!(reviewer.contains("notifications, handovers, errors and logs"));
+        assert!(reviewer.contains(
+            "Check every requirement against code and tests, then look for failures and regressions beyond it."
+        ));
         let tester = role_brief("t1", MemberRole::Tester, &[], Channel::Cli);
         assert!(tester.contains("Coordinate full verification of the final code."));
         assert!(tester.contains("Start when the interface is testable."));
@@ -1387,15 +1385,19 @@ mod tests {
             let coordinates = matches!(role, MemberRole::Chief);
             for prompt in prompts {
                 assert_eq!(prompt.matches(BRIEF_BULLET).count(), usize::from(coordinates), "{role:?}:\n{prompt}");
-                for cue in ["Route by role and tier", "Reuse sessions via", "maintain Native Specs"] {
+                for cue in [
+                    "Route by role and the lowest tier",
+                    "Reuse sessions via",
+                    "Create a Native Spec only when work spans several tasks or sessions",
+                ] {
                     assert_eq!(prompt.matches(cue).count(), usize::from(coordinates), "{role:?}:\n{prompt}");
                 }
                 let finishes = usize::from(role.takes_tasks());
                 assert_eq!(prompt.matches(FINISH_BULLET).count(), finishes, "{role:?}:\n{prompt}");
                 for cue in [
                     "On informed tasks, use attached context first",
-                    "Save reusable knowledge once",
-                    "for Chief to save project-wide without a task ID, with `file:symbol` anchors.",
+                    "Save a reusable lesson once",
+                    "which conventions deserve project-wide memory.",
                 ] {
                     assert_eq!(prompt.matches(cue).count(), finishes, "{role:?}:\n{prompt}");
                 }
@@ -1788,9 +1790,8 @@ mod tests {
         assert!(person_tf.contains(MARKER), "{person_tf}");
     }
 
-    /// The Architect owns assigned contracts. Research and advice remain read-only by default.
     #[test]
-    fn architect_advisor_brief_covers_read_only_default_design_artifacts_restrictions_and_implementation_boundary() {
+    fn architect_advisor_brief_limits_design_files_to_explicit_requests() {
         let source = role_file("architect");
         let preview = built_in_role_prompts()
             .roles
@@ -1810,16 +1811,11 @@ mod tests {
                 "{label} missing read-only default:\n{text}"
             );
             assert!(
-                text.contains("When asked to unblock parallel workers on a shared contract")
-                    && text.contains("write minimal compiling types, interfaces and stubs directly"),
-                "{label} missing design-artifact authoring guidance:\n{text}"
+                text.contains("Write design files only when the brief asks."),
+                "{label} missing design file guidance:\n{text}"
             );
             assert!(
-                text.contains("within the brief's restrictions"),
-                "{label} missing explicit task restrictions rule:\n{text}"
-            );
-            assert!(
-                text.contains("Leave full implementation to Worker or Frontend"),
+                text.contains("Leave implementation to Worker or Frontend"),
                 "{label} missing implementation boundary:\n{text}"
             );
         }
@@ -1827,8 +1823,7 @@ mod tests {
         let coord = role_brief("chief", MemberRole::Chief, &[MemberRole::Chief, MemberRole::Architect], Channel::Cli);
         let available = section(&coord, "## Available roles").expect("Available roles section");
         assert!(
-            available.contains("read-only by default")
-                && available.contains("write design artifacts unless restricted"),
+            available.contains("read-only by default") && available.contains("Writes design files only when asked"),
             "coordinator Available roles out of sync:\n{available}"
         );
     }
@@ -1838,7 +1833,8 @@ mod tests {
     #[test]
     fn memory_when_to_use_cues_and_browser_command_scoping_across_roles_and_channels() {
         const SEARCH_CUE: &str = "Find memory by ID, task, topic or kind.";
-        const SAVE_CUE: &str = "Save new reusable facts (≤1024 B). Exclude secrets and diagnostics.";
+        const SAVE_CUE: &str =
+            "Save one lesson, stated first. Tasks see only about 200 characters. Exclude secrets and diagnostics.";
         const BROWSER_CLI: &str = "cf4 browser \
             <open|inspect|click|fill|fill-fields|press|wait|select-tab|close-tab|close-session|request-login|diagnose> ...";
         const BROWSER_WHAT: &str =

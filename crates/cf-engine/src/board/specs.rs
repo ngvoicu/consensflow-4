@@ -92,23 +92,21 @@ pub fn project_spec_blind(spec: NativeSpecView) -> NativeSpecView {
     }
 }
 
-/// The person or the Chief may `what` (modify, export) project specs; nobody else.
-fn require_spec_coordinator(caller: &Caller, what: &str) -> Result<(), BoardError> {
+fn require_spec_writer(caller: &Caller) -> Result<(), BoardError> {
     match caller {
         Caller::Person => Ok(()),
         Caller::Member(member) if member.role == MemberRole::Chief => Ok(()),
         Caller::Member(_) => {
-            Err(BoardError::NotAllowed(format!("only the user or the Chief may {what} project specs")))
+            Err(BoardError::NotAllowed("only the user or the Chief may modify project specs".to_owned()))
         }
     }
 }
 
-fn require_spec_writer(caller: &Caller) -> Result<(), BoardError> {
-    require_spec_coordinator(caller, "modify")
-}
-
 fn require_spec_exporter(caller: &Caller) -> Result<(), BoardError> {
-    require_spec_coordinator(caller, "export")
+    match caller {
+        Caller::Person => Ok(()),
+        Caller::Member(_) => Err(BoardError::NotAllowed("only the user may export project specs".to_owned())),
+    }
 }
 
 fn require_same_project(caller: &Caller, project: &Project) -> Result<(), BoardError> {
@@ -496,8 +494,8 @@ fn context_rows(out: &mut String, rows: impl Iterator<Item = String>, mut remain
 
 fn memory_context_row(record: &MemoryRecord) -> String {
     let mut row = format!("\n    {} [{}/{}", memory_label(record.seq), record.kind.word(), record.topic.word());
-    if let Some(cue) = record.attempt.map(|a| a.word()).or_else(|| record.verdict.map(|v| v.word())) {
-        let _ = write!(row, " · {cue}");
+    if let Some(verdict) = record.verdict {
+        let _ = write!(row, " · {}", verdict.word());
     }
     row.push(']');
     let summary = context_preview(record.summary.as_deref().unwrap_or_default(), 220 - row.len());
@@ -1252,18 +1250,17 @@ impl Board {
     /// in, each back at `<slug>/<path>`; and for a whole-project export an `INDEX.md` first.
     /// Carries no private Board tasks and no CF4 Memory. Each reference, from any file, that does
     /// not travel with the bundle (a local path or file, an attachment, Markdown outside it, an
-    /// HTML image, a `data:` URI) is kept as written and named in `warnings`. Permitted for
-    /// `Person` (even on archived projects) and `Chief`; hard-refused for `Counsel` and
-    /// taking roles.
+    /// HTML image, a `data:` URI) is kept as written and named in `warnings`. Only the user may
+    /// export specs, including on archived projects.
     pub fn native_spec_export(
         &self,
         caller: &Caller,
         project: &Project,
         slug: Option<&str>,
     ) -> Result<SpecExportBundle, BoardError> {
+        require_spec_exporter(caller)?;
         self.ledger.read_snapshot(|| {
-            let (live_project, live_caller) = self.begin_spec_read(caller, project)?;
-            require_spec_exporter(&live_caller)?;
+            let (live_project, _) = self.begin_spec_read(caller, project)?;
             let mut specs = match slug {
                 Some(raw) => {
                     let slug = check_native_spec_slug(raw).map_err(BoardError::Refused)?;
@@ -1851,7 +1848,7 @@ mod tests {
         assert_eq!(task.state, TaskState::Queued);
         let context = t.board.task_spec_context(&t.project, task.id, Channel::Mcp).unwrap().unwrap();
         assert!(context.starts_with("Linked spec context"));
-        for tag in ["[decision/test]", "[finding/test]", "[attempt/test · tried]", "[verification/test · fail]"] {
+        for tag in ["[decision/test]", "[finding/test]", "[attempt/test]", "[verification/test · fail]"] {
             assert!(context.contains(tag), "{context}");
         }
         assert!(context.contains("Repo convention"));
@@ -2257,7 +2254,7 @@ mod tests {
         assert_eq!(view.progress.criteria_accepted, 0);
 
         // The export carries no memory, derived or linked.
-        let bundle = t.board.native_spec_export(&t.chief, &t.project, None).unwrap();
+        let bundle = t.board.native_spec_export(&Caller::Person, &t.project, None).unwrap();
         for file in &bundle.files {
             for private_text in ["PRIVATE-DECISION", &decision_handle, &finding_handle] {
                 assert!(!file.content.contains(private_text), "{} carries {private_text}", file.path);
@@ -2384,8 +2381,8 @@ graph TD; A[\"x\"] --> B; click A \"/in/fence\"
             t.board.native_spec_link_memory(&t.chief, &t.project, slug, memory.seq).unwrap();
         }
 
-        let bundle = t.board.native_spec_export(&t.chief, &t.project, None).unwrap();
-        assert_eq!(bundle, t.board.native_spec_export(&t.chief, &t.project, None).unwrap(), "deterministic");
+        let bundle = t.board.native_spec_export(&Caller::Person, &t.project, None).unwrap();
+        assert_eq!(bundle, t.board.native_spec_export(&Caller::Person, &t.project, None).unwrap(), "deterministic");
         let paths: Vec<&str> = bundle.files.iter().map(|file| file.path.as_str()).collect();
         assert_eq!(paths, ["INDEX.md", "alpha/SPEC.md", "zeta/SPEC.md"]);
         assert_eq!(bundle.spec_count, 2);
@@ -2422,7 +2419,7 @@ graph TD; A[\"x\"] --> B; click A \"/in/fence\"
         );
 
         // One spec alone: no index, and a link to a spec left out is named.
-        let one = t.board.native_spec_export(&t.chief, &t.project, Some("alpha")).unwrap();
+        let one = t.board.native_spec_export(&Caller::Person, &t.project, Some("alpha")).unwrap();
         let paths: Vec<&str> = one.files.iter().map(|file| file.path.as_str()).collect();
         assert_eq!(paths, ["alpha/SPEC.md"]);
         assert_eq!(
@@ -2530,15 +2527,10 @@ graph TD; A[\"x\"] --> B; click A \"/in/fence\"
         assert_eq!(full.linked_memory.len(), 1);
         assert!(full.criteria[0].accepted);
 
-        // Counsel and taking roles are hard-refused on export as well as all writes.
-        assert!(matches!(
-            board.native_spec_export(&Caller::Member(counsel), &project, None),
-            Err(BoardError::NotAllowed(_))
-        ));
-        assert!(matches!(
-            board.native_spec_export(&Caller::Member(worker.clone()), &project, None),
-            Err(BoardError::NotAllowed(_))
-        ));
+        for caller in [&chief_caller, &Caller::Member(counsel), &Caller::Member(worker.clone())] {
+            assert!(matches!(board.native_spec_export(caller, &project, None), Err(BoardError::NotAllowed(_))));
+        }
+        assert_eq!(board.native_spec_export(&Caller::Person, &project, None).unwrap().spec_count, 1);
 
         // Blind task caller: unlinked spec AND nonexistent slug MUST return identical NotAllowed (zero oracle).
         let blind_task = board.ledger().task_add_with_blind(project.id, "Blind review", "b", true, 20).unwrap();
@@ -2773,7 +2765,7 @@ graph TD; A[\"x\"] --> B; click A \"/in/fence\"
             criteria: &criteria,
         };
         t.board.native_spec_create(&t.chief, &t.project, &input).unwrap();
-        let bundle = t.board.native_spec_export(&t.chief, &t.project, Some("checked")).unwrap();
+        let bundle = t.board.native_spec_export(&Caller::Person, &t.project, Some("checked")).unwrap();
         assert_eq!(
             bundle.warnings,
             [
@@ -2804,7 +2796,7 @@ graph TD; A[\"x\"] --> B; click A \"/in/fence\"
             criteria: &[SpecCriterionInput { seq: None, text: "Ready".into() }],
         };
         t.board.native_spec_create(&t.chief, &t.project, &input).unwrap();
-        let bundle = t.board.native_spec_export(&t.chief, &t.project, Some("run")).unwrap();
+        let bundle = t.board.native_spec_export(&Caller::Person, &t.project, Some("run")).unwrap();
         let [spec, file] = bundle.files.as_slice() else { panic!("{:?}", bundle.files) };
         assert_eq!(file.path, "run/a.md");
         assert_eq!(file.content, "Content\n");
@@ -2883,7 +2875,7 @@ graph TD; A[\"x\"] --> B; click A \"/in/fence\"
         // 2026-12-18T09:15:30.123Z
         let t = team_at(1_797_585_330_123);
         t.spec("native");
-        let bundle = t.board.native_spec_export(&t.chief, &t.project, None).unwrap();
+        let bundle = t.board.native_spec_export(&Caller::Person, &t.project, None).unwrap();
         let native = bundle.files.iter().find(|file| file.path == "native/SPEC.md").unwrap();
         assert!(
             native.content.contains("\ncreated: 2026-12-18T09:15:30.123Z\nupdated: 2026-12-18T09:15:30.123Z\n---\n"),

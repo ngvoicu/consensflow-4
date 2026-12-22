@@ -1,8 +1,8 @@
 use super::*;
 use cf_base::time::Clock as _;
 use cf_proto::memory::{
-    MemoryBasis, MemoryContribution, MemoryFreshness, MemoryKind, MemoryLimitation, MemoryOrigin, MemoryScope,
-    MemoryTopic, MemoryVerdict, MEMORY_SUMMARY_MAX_BYTES,
+    MemoryBasis, MemoryContribution, MemoryKind, MemoryLimitation, MemoryOrigin, MemoryScope, MemoryTopic,
+    MemoryVerdict, MEMORY_SUMMARY_MAX_BYTES,
 };
 use cf_proto::TaskOutcome;
 
@@ -246,7 +246,6 @@ fn memory_permissions_counsel_archive_supersession_and_immutable_author_snapshot
     assert_eq!(counsel_res.hits[0].record.handle, "M-1");
     assert_eq!(counsel_res.hits[0].record.author, "you");
     assert_eq!(counsel_res.hits[0].record.author_role, "person");
-    assert_eq!(counsel_res.hits[0].record.freshness, MemoryFreshness::Unknown);
 
     // 6. Supersession: worker cannot supersede another author's M-1; worker CAN supersede own M-5;
     //    double-supersession of M-5 fails; Person CAN supersede any record (M-2).

@@ -429,14 +429,17 @@ fn needs_of(call: &BoardCall) -> Vec<Need> {
     needs
 }
 
-/// Members cannot name an assignee on a new task, assign or move existing tasks, or recover
-/// blocked members. Refuse those calls before sending them to the host on either channel.
+/// Refuse owner-only operations before sending them to the host on either channel.
 fn persons_alone(call: &BoardCall) -> Option<&'static str> {
     match call {
         BoardCall::TaskNew { assignee: Some(_), .. } => Some(
             "only the user gives a task to a member by name: give it by --role and --tier instead. Nothing was sent.",
         ),
         BoardCall::TaskAssign { .. } => Some("only the user may assign or move a task. Nothing was sent."),
+        BoardCall::NativeSpecExport { .. } => Some("only the user may export project specs. Nothing was sent."),
+        BoardCall::Models { .. } | BoardCall::Harnesses => {
+            Some("only the user may list harnesses and models. Nothing was sent.")
+        }
         BoardCall::MemberRetry { .. }
         | BoardCall::MemberVerifyAccess { .. }
         | BoardCall::MemberRetrySchedule { .. }
@@ -1176,9 +1179,9 @@ fn export_written_json(bundle: &cf_proto::SpecExportBundle, dir: &Path) -> Strin
 
 /// A reply as `--json` prints it. The board leaves out each task's `brief` and `result`, which
 /// `cf4 task show <T-n>` gives in full: the whole board of a long project is otherwise hundreds of
-/// kilobytes (`btb` #1). What is left still reads as a [`BoardReply`].
+/// kilobytes (`btb` #1). The person's JSON can still be read as a [`BoardReply`].
 pub fn json_of(reply: &BoardReply) -> String {
-    let BoardReply::Board { .. } = reply else {
+    if !matches!(reply, BoardReply::Board { .. }) {
         return serde_json::to_string_pretty(reply).unwrap_or_default();
     };
     let Ok(mut value) = serde_json::to_value(reply) else {
@@ -1188,6 +1191,33 @@ pub fn json_of(reply: &BoardReply) -> String {
         for task in tasks.iter_mut().filter_map(serde_json::Value::as_object_mut) {
             task.remove("brief");
             task.remove("result");
+        }
+    }
+    serde_json::to_string_pretty(&value).unwrap_or_default()
+}
+
+/// Only member JSON omits legacy memory metadata. The host and owner keep the typed reply.
+fn json_for(reply: &BoardReply, member: bool) -> String {
+    if !member || !matches!(reply, BoardReply::MemorySearch { .. } | BoardReply::NativeSpec { .. }) {
+        return json_of(reply);
+    }
+    let Ok(mut value) = serde_json::to_value(reply) else {
+        return String::new();
+    };
+    let compact_memory = |record: &mut serde_json::Value| {
+        if let Some(fields) = record.as_object_mut() {
+            fields.remove("basis");
+            fields.remove("attempt");
+        }
+    };
+    if let Some(hits) = value.get_mut("hits").and_then(serde_json::Value::as_array_mut) {
+        for hit in hits {
+            compact_memory(&mut hit["record"]);
+        }
+    }
+    if let Some(linked) = value.pointer_mut("/spec/linkedMemory").and_then(serde_json::Value::as_array_mut) {
+        for record in linked {
+            compact_memory(record);
         }
     }
     serde_json::to_string_pretty(&value).unwrap_or_default()
@@ -1375,7 +1405,8 @@ pub fn run(
     out: &mut dyn Write,
     err: &mut dyn Write,
 ) -> u8 {
-    let mut invocation = match args::parse(args, cwd) {
+    let member = env.os("CF4_MEMBER").is_some();
+    let mut invocation = match args::parse_for(args, cwd, member) {
         Ok(invocation) => invocation,
         Err(why) => {
             let _ = writeln!(err, "cf4: {why}\nSee: cf4 help");
@@ -1401,13 +1432,16 @@ pub fn run(
         return 0;
     }
     // Refuse person-only calls from members before connecting or reading a brief.
-    if env.os("CF4_MEMBER").is_some() {
-        if let Command::Call(call) = &invocation.command {
-            if let Some(why) = persons_alone(call) {
-                let refused = catalog::CatalogError::new(catalog::CatalogError::BOARD_REFUSED, why);
-                let _ = write!(err, "{}", render::call_failed(&refused, true, invocation.json));
-                return 1;
-            }
+    if member {
+        let refusal = match &invocation.command {
+            Command::Call(call) => persons_alone(call),
+            Command::SpecExport { .. } => persons_alone(&BoardCall::NativeSpecExport { slug: None }),
+            _ => None,
+        };
+        if let Some(why) = refusal {
+            let refused = catalog::CatalogError::new(catalog::CatalogError::BOARD_REFUSED, why);
+            let _ = write!(err, "{}", render::call_failed(&refused, true, invocation.json));
+            return 1;
         }
     }
     // Agent `cf4 desktop` requires the issued local socket and member grant, and MUST reject
@@ -1452,7 +1486,7 @@ pub fn run(
         }
     }
     if invocation.command == Command::Help {
-        if env.os("CF4_MEMBER").is_some() {
+        if member {
             let help = match env.text("CF4_ROLE").and_then(cf_proto::MemberRole::from_stored_word) {
                 Some(role) => cf_engine::text::render_commands_for_capabilities(
                     role.effective(),
@@ -1614,7 +1648,7 @@ pub fn run(
     });
     let show = |call: &BoardCall, reply: &BoardReply| {
         if invocation.json {
-            json_of(reply) + "\n"
+            json_for(reply, member) + "\n"
         } else {
             render::reply_with_spec_body(cf_engine::text::Channel::Cli, caller_role, call, reply, &invocation.spec_body)
         }
@@ -1814,8 +1848,7 @@ pub fn run(
                 }
             }
             let shown = match &last {
-                Some(reply) if invocation.json => json_of(reply) + "\n",
-                Some(BoardReply::NativeSpec { spec }) => specs_cmd::render_spec_change(calls, spec),
+                Some(BoardReply::NativeSpec { spec }) if !invocation.json => specs_cmd::render_spec_change(calls, spec),
                 Some(reply) => show(&calls[calls.len() - 1], reply),
                 None => String::new(),
             };
@@ -2934,7 +2967,8 @@ mod tests {
         let (reads, writes) = native_spec_calls();
         let every = || reads.iter().chain(&writes);
         // A host from before native specs is sent nothing.
-        let (line, _, mut heard) = line_advertising((Does::Answers, &[]), (Does::Answers, &[])).await;
+        let (mut line, _, mut heard) = line_advertising((Does::Answers, &[]), (Does::Answers, &[])).await;
+        line.member = None;
         for call in every() {
             let err = within_typed(&line, call.clone()).await.unwrap_err();
             assert_eq!(err.code(), "HOST_UNSUPPORTED", "{call:?}");
@@ -2942,7 +2976,8 @@ mod tests {
         }
         assert!(all(&mut heard).is_empty());
         // A host that has them: a write with an `op_id`, a read with none.
-        let (line, _, mut heard) = line_advertising((Does::Answers, SPECS), (Does::Answers, SPECS)).await;
+        let (mut line, _, mut heard) = line_advertising((Does::Answers, SPECS), (Does::Answers, SPECS)).await;
+        line.member = None;
         for call in every() {
             assert_eq!(within(&line, call.clone()).await, Ok(BoardReply::Heard), "{call:?}");
             let sent = all(&mut heard);
@@ -2952,7 +2987,8 @@ mod tests {
         }
         // Closed under, and reached again on a host that no longer has them: not sent again.
         for call in every() {
-            let (line, made, mut heard) = line_advertising((Does::Drops, SPECS), (Does::Answers, &[])).await;
+            let (mut line, made, mut heard) = line_advertising((Does::Drops, SPECS), (Does::Answers, &[])).await;
+            line.member = None;
             let err = within_typed(&line, call.clone()).await.unwrap_err();
             assert_eq!(err.code(), "HOST_UNSUPPORTED", "{call:?}");
             assert!(err.message().contains("no longer supports native specs"), "{err:?}");
@@ -2960,7 +2996,8 @@ mod tests {
         }
         // Closed under, on the same host with them: sent once more, as it was.
         for call in every() {
-            let (line, _, mut heard) = line_advertising((Does::Drops, SPECS), (Does::Answers, SPECS)).await;
+            let (mut line, _, mut heard) = line_advertising((Does::Drops, SPECS), (Does::Answers, SPECS)).await;
+            line.member = None;
             assert_eq!(within(&line, call.clone()).await, Ok(BoardReply::Heard), "{call:?}");
             let sent = all(&mut heard);
             assert_eq!(sent.len(), 2, "{call:?}");
@@ -3599,12 +3636,33 @@ mod tests {
     }
 
     #[test]
-    fn member_assignment_is_refused_before_local_or_remote_connection() {
+    fn only_owner_spec_usage_errors_offer_export() {
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("no-host");
+        for args in [&["spec"][..], &["spec", "unknown"]] {
+            for vars in [
+                &[][..],
+                &[("CF4_MEMBER", "pass"), ("CF4_ROLE", "chief")],
+                &[("CF4_MEMBER", "pass")],
+                &[("CF4_MEMBER", "")],
+            ] {
+                let (code, out, err) = cf4_with(&socket, vars, args, "");
+                assert_eq!(code, 2, "{err}");
+                assert!(out.is_empty() && err.contains("status, accept, link"), "{err}");
+                assert_eq!(err.contains("export"), vars.is_empty(), "{err}");
+            }
+        }
+    }
+
+    #[test]
+    fn member_owner_only_calls_are_refused_before_local_or_remote_connection() {
         let dir = tempfile::tempdir().unwrap();
         let socket = dir.path().join("no-host");
         for vars in [
             &[("CF4_MEMBER", "pass")][..],
             &[("CF4_MEMBER", "pass"), ("CF4_ROLE", "chief")],
+            &[("CF4_MEMBER", "pass"), ("CF4_ROLE", "counsel")],
+            &[("CF4_MEMBER", "pass"), ("CF4_ROLE", "worker")],
             &[("CF4_MEMBER", "pass"), ("CF4_MACHINE", "unconfigured")],
         ] {
             for args in [
@@ -3614,6 +3672,10 @@ mod tests {
                 &["task", "assign", "T-1", "--role", "designer"],
                 &["task", "new", "Named", "--to", "w1"],
                 &["--machine", "unconfigured", "task", "assign", "T-1"],
+                &["models", "unknown", "--refresh"],
+                &["harnesses"],
+                &["spec", "export"],
+                &["spec", "export", "--out", "dir"],
             ] {
                 let (code, out, err) = cf4_with(&socket, vars, args, "");
                 assert_eq!(code, 1, "{args:?} {err}");

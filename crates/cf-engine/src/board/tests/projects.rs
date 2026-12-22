@@ -17,7 +17,7 @@ fn a_coordinator_is_told_only_of_the_roles_its_team_holds_and_when_to_ask_for_ea
         available(&brief),
         [
             "- Worker — Implementation, fixes, integration and docs.",
-            "- Architect / Advisor — Research and advice are read-only by default. May write design artifacts unless restricted.",
+            "- Architect / Advisor — Research and advice are read-only by default. Writes design files only when asked.",
             "- Tester — Integration, regression and verification.",
         ],
         "{brief}"

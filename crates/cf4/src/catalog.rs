@@ -5,8 +5,8 @@
 //! `cf4 mcp` and parity tests read from this single table so CLI and MCP can never drift apart.
 
 use cf_proto::{
-    BoardCall, BoardTaskFilter, MemberRole, MemoryAttempt, MemoryBasis, MemoryContribution, MemoryKind,
-    MemoryLimitation, MemoryTopic, MemoryVerdict, TaskOutcome, Tier,
+    BoardCall, BoardTaskFilter, MemberRole, MemoryContribution, MemoryKind, MemoryLimitation, MemoryTopic,
+    MemoryVerdict, TaskOutcome, Tier,
 };
 use serde_json::{json, Value};
 
@@ -272,19 +272,9 @@ pub const OPERATIONS: &[Operation] = &[
     Operation { mcp_name: "spec_get", cli_verb: &["spec", "get"], visibility: Visibility::All },
     Operation { mcp_name: "spec_create", cli_verb: &["spec", "create"], visibility: Visibility::ChiefOnly },
     Operation { mcp_name: "spec_update", cli_verb: &["spec", "update"], visibility: Visibility::ChiefOnly },
-    Operation { mcp_name: "spec_pause", cli_verb: &["spec", "pause"], visibility: Visibility::ChiefOnly },
-    Operation { mcp_name: "spec_resume", cli_verb: &["spec", "resume"], visibility: Visibility::ChiefOnly },
     Operation { mcp_name: "spec_status", cli_verb: &["spec", "status"], visibility: Visibility::ChiefOnly },
     Operation { mcp_name: "spec_accept", cli_verb: &["spec", "accept"], visibility: Visibility::ChiefOnly },
-    Operation { mcp_name: "spec_link_task", cli_verb: &["spec", "link-task"], visibility: Visibility::ChiefOnly },
-    Operation { mcp_name: "spec_unlink_task", cli_verb: &["spec", "unlink-task"], visibility: Visibility::ChiefOnly },
-    Operation { mcp_name: "spec_link_memory", cli_verb: &["spec", "link-memory"], visibility: Visibility::ChiefOnly },
-    Operation {
-        mcp_name: "spec_unlink_memory",
-        cli_verb: &["spec", "unlink-memory"],
-        visibility: Visibility::ChiefOnly,
-    },
-    Operation { mcp_name: "spec_export", cli_verb: &["spec", "export"], visibility: Visibility::ChiefOnly },
+    Operation { mcp_name: "spec_link", cli_verb: &["spec", "link"], visibility: Visibility::ChiefOnly },
     // Single ConsensFlow Browser interface (`BCU-08`): exposed ONLY when `CF4_BROWSER_USE=consensflow`
     // and never to Counsel. Its schema, strict no-echo decoder, and rendering are `browser_cmd`'s.
     Operation { mcp_name: "browser", cli_verb: &["browser"], visibility: Visibility::NotCounsel },
@@ -380,11 +370,11 @@ fn memory_contribution_prop() -> Value {
     json!({
         "type": "object",
         "additionalProperties": false,
-        "description": "Optional atomic project-memory entry recorded in the same transaction. Keep secrets, tokens, and provider quota/diagnostics out of summary.",
+        "description": "Save one lesson in the same transaction. State it first, as tasks see only about 200 characters.",
         "properties": {
             "kind": {
                 "type": "string",
-                "enum": ["decision", "finding", "attempt", "verification"],
+                "enum": crate::args::MEMORY_KINDS.map(MemoryKind::word),
                 "description": "Memory record kind"
             },
             "topic": {
@@ -393,20 +383,10 @@ fn memory_contribution_prop() -> Value {
                 "description": "Memory record topic"
             },
             "summary": text_prop("Optional plain-text summary (at most 1024 UTF-8 bytes; no secrets, tokens, or quota/diagnostic output)"),
-            "basis": {
-                "type": "string",
-                "enum": ["reported", "observed"],
-                "description": "Author-declared epistemic basis (default reported; observed means author-observed, never host-verified)"
-            },
             "limitation": {
                 "type": "string",
                 "enum": ["unknown", "partial", "sample", "environment", "none_stated"],
                 "description": "Known scope limitation (default unknown)"
-            },
-            "attempt": {
-                "type": "string",
-                "enum": ["tried", "failed", "succeeded", "cancelled"],
-                "description": "Attempt status (required when kind is attempt; omitted for other kinds)"
             },
             "verdict": {
                 "type": "string",
@@ -513,8 +493,8 @@ fn tool_schema(role: MemberRole, name: &str) -> Value {
                 "properties": {
                     "title": text_prop("A short title"),
                     "brief": text_prop("Responsibility, paths, constraints and expected output"),
-                    "tier": { "type": "string", "enum": tier_words(), "description": "The work tier it needs. Cannot be combined with `after`." },
-                    "role": { "type": "string", "enum": task_role_words(), "description": "Who does it: worker changes files; frontend builds UI; architect is the Architect / Advisor: research, option analysis, and advice are read-only by default; when assigned architectural or system design work, may write design documents, schemas, contracts, and module skeletons where useful; explicit task restrictions always win; Worker/Frontend handle implementation; reviewer reviews and reports; tester tests; designer generates images. Defaults to worker." },
+                    "tier": { "type": "string", "enum": tier_words(), "description": "Choose the lowest tier that can do the work well. Use critical when a mistake would be costly or the work is unusually hard. Cannot be combined with `after`." },
+                    "role": { "type": "string", "enum": task_role_words(), "description": "Worker implements features and tests. Frontend builds and tests UI. The Architect / Advisor is read-only by default and writes design files only when asked. Worker and Frontend handle implementation. Reviewer reviews and reports. Tester tests. Designer generates images. Defaults to worker." },
                     "needs": { "type": "array", "items": { "type": "string" }, "description": "Optional prerequisite tasks (e.g. [\"T-12\", \"T-19\"]) that must finish before this task starts: IDs returned by the board, which are not consecutive; create prerequisite tasks in an earlier call" },
                     "checks": { "type": "array", "items": { "type": "string" }, "description": "Optional non-blocking review/inspection target task IDs (at most 8, e.g. [\"T-1\", \"T-2\"]); never holds dispatch" },
                     "specs": { "type": "array", "items": { "type": "string" }, "description": "Link up to 8 spec slugs at creation before dispatch. A paused spec holds the task in line." },
@@ -569,6 +549,7 @@ fn tool_schema(role: MemberRole, name: &str) -> Value {
             "name": "task_finish",
             "description": "Report your task result, verification and gaps. Optionally set `outcome` and save a new `memory` entry atomically.",
             "inputSchema": {
+                "additionalProperties": false,
                 "type": "object",
                 "properties": {
                     "task_id": text_prop("Optional task ID (T-<n>) that must match the task you hold"),
@@ -705,13 +686,14 @@ fn tool_schema(role: MemberRole, name: &str) -> Value {
             "name": "memory_search",
             "description": "Find project memory by ID, task, topic, kind or keywords. Include history for superseded, withdrawn or cancelled entries. Unavailable on blind or unclassified tasks.",
             "inputSchema": {
+                "additionalProperties": false,
                 "type": "object",
                 "properties": {
                     "query": text_prop("Optional free-text search query (at most 256 bytes, 12 terms)"),
                     "task_id": text_prop("Optional source task filter (T-<n>)"),
                     "kind": {
                         "type": "string",
-                        "enum": ["decision", "finding", "attempt", "verification"],
+                        "enum": crate::args::MEMORY_KINDS.map(MemoryKind::word),
                         "description": "Optional memory kind filter"
                     },
                     "topic": {
@@ -733,49 +715,16 @@ fn tool_schema(role: MemberRole, name: &str) -> Value {
                 }
             }
         }),
-        "memory_save" => json!({
-            "name": "memory_save",
-            "description": "Save reusable knowledge once. Keep the summary within 1024 UTF-8 bytes and exclude secrets and diagnostics. Returns a handle without echoing the summary.",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "kind": {
-                        "type": "string",
-                        "enum": ["decision", "finding", "attempt", "verification"],
-                        "description": "Memory record kind"
-                    },
-                    "topic": {
-                        "type": "string",
-                        "enum": ["requirement", "choice", "change", "risk", "test", "gap"],
-                        "description": "Memory record topic"
-                    },
-                    "summary": text_prop("Optional plain-text summary (at most 1024 UTF-8 bytes; no secrets, tokens, or quota/diagnostic output)"),
-                    "basis": {
-                        "type": "string",
-                        "enum": ["reported", "observed"],
-                        "description": "Author-declared epistemic basis (default reported; observed means author-observed, never host-verified)"
-                    },
-                    "limitation": {
-                        "type": "string",
-                        "enum": ["unknown", "partial", "sample", "environment", "none_stated"],
-                        "description": "Known scope limitation (default unknown)"
-                    },
-                    "attempt": {
-                        "type": "string",
-                        "enum": ["tried", "failed", "succeeded", "cancelled"],
-                        "description": "Attempt status (required when kind is attempt; omitted for other kinds)"
-                    },
-                    "verdict": {
-                        "type": "string",
-                        "enum": ["pass", "fail", "inconclusive", "not_run"],
-                        "description": "Verification verdict (required when kind is verification; omitted for other kinds)"
-                    },
-                    "task_id": text_prop("Optional source task (T-<n>); defaults to project scope for Chief, or own scoped task for taking roles"),
-                    "supersedes": text_prop("Optional earlier memory handle (M-<n>) that this record supersedes")
-                },
-                "required": ["kind", "topic"]
-            }
-        }),
+        "memory_save" => {
+            let mut input = memory_contribution_prop();
+            input["properties"]["task_id"] =
+                text_prop("Optional source task (T-<n>), defaulting to project scope for Chief or the task you hold");
+            json!({
+                "name": "memory_save",
+                "description": "Save one lesson, stated first. Tasks see only about 200 characters. Keep the summary within 1024 UTF-8 bytes and exclude secrets and diagnostics. Returns a handle without echoing the summary.",
+                "inputSchema": input
+            })
+        }
         "memory_withdraw" => json!({
             "name": "memory_withdraw",
             "description": "Withdraw an outdated or mistaken CF4 Memory entry from default search while keeping it auditable in history (never deletes history; denied on blind or unclassified tasks).",
@@ -1086,12 +1035,7 @@ pub(crate) fn tool_call_for(
         }
     };
     let parse_kind = |word: &str| {
-        MemoryKind::from_word(word).ok_or_else(|| {
-            CatalogError::new(
-                CatalogError::INVALID_ARGUMENT,
-                "a memory kind must be one of: decision, finding, attempt, verification",
-            )
-        })
+        crate::args::memory_kind_of(word).map_err(|why| CatalogError::new(CatalogError::INVALID_ARGUMENT, why))
     };
     let parse_topic = |word: &str| {
         MemoryTopic::from_word(word).ok_or_else(|| {
@@ -1101,24 +1045,11 @@ pub(crate) fn tool_call_for(
             )
         })
     };
-    let parse_basis = |word: &str| {
-        MemoryBasis::from_word(word).ok_or_else(|| {
-            CatalogError::new(CatalogError::INVALID_ARGUMENT, "a memory basis must be one of: reported, observed")
-        })
-    };
     let parse_limitation = |word: &str| {
         MemoryLimitation::from_word(word).ok_or_else(|| {
             CatalogError::new(
                 CatalogError::INVALID_ARGUMENT,
                 "a memory limitation must be one of: unknown, partial, sample, environment, none_stated",
-            )
-        })
-    };
-    let parse_attempt = |word: &str| {
-        MemoryAttempt::from_word(word).ok_or_else(|| {
-            CatalogError::new(
-                CatalogError::INVALID_ARGUMENT,
-                "a memory attempt status must be one of: tried, failed, succeeded, cancelled",
             )
         })
     };
@@ -1141,20 +1072,6 @@ pub(crate) fn tool_call_for(
                 ));
             }
         };
-        for key in obj.keys() {
-            if !matches!(
-                key.as_str(),
-                "kind" | "topic" | "summary" | "basis" | "limitation" | "attempt" | "verdict" | "supersedes"
-            ) {
-                return Err(CatalogError::new(
-                    CatalogError::INVALID_ARGUMENT,
-                    format!(
-                        "{name}'s memory has an unknown field (allowed fields: kind, topic, summary, basis, \
-                         limitation, attempt, verdict, supersedes). Nothing was done."
-                    ),
-                ));
-            }
-        }
         let field_str = |key: &str| match obj.get(key) {
             None | Some(Value::Null) => Ok(None),
             Some(Value::String(text)) => Ok(Some(text.clone())),
@@ -1192,13 +1109,39 @@ pub(crate) fn tool_call_for(
             kind: parse_kind(&kind_word)?,
             topic: parse_topic(&topic_word)?,
             summary: field_str("summary")?,
-            basis: field_str("basis")?.as_deref().map(parse_basis).transpose()?,
+            basis: None,
             limitation: field_str("limitation")?.as_deref().map(parse_limitation).transpose()?,
-            attempt: field_str("attempt")?.as_deref().map(parse_attempt).transpose()?,
+            attempt: None,
             verdict: field_str("verdict")?.as_deref().map(parse_verdict).transpose()?,
             supersedes,
         }))
     };
+
+    // Reject retired and misspelled fields before saving a record or completing a task.
+    if matches!(name, "memory_save" | "memory_search" | "task_finish") {
+        if name == "task_finish" && arguments.get("supersedes").is_some() {
+            return Err(CatalogError::new(
+                CatalogError::INVALID_ARGUMENT,
+                "task_finish does not accept top-level supersedes; pass memory.supersedes inside the memory \
+                     object. Nothing was done.",
+            ));
+        }
+        let schema = tool_schema(role, name);
+        let properties = &schema["inputSchema"]["properties"];
+        let reject_unknown = |fields: &Value, allowed: &Value, label: &str| {
+            if fields.as_object().is_some_and(|obj| obj.keys().any(|key| allowed.get(key).is_none())) {
+                return Err(CatalogError::new(
+                    CatalogError::INVALID_ARGUMENT,
+                    format!("{label} has an unknown field. Nothing was done."),
+                ));
+            }
+            Ok(())
+        };
+        reject_unknown(arguments, properties, name)?;
+        if let Some(memory) = arguments.get("memory") {
+            reject_unknown(memory, &properties["memory"]["properties"], "task_finish's memory")?;
+        }
+    }
 
     let call = match name {
         "inbox_read" => BoardCall::Inbox,
@@ -1327,21 +1270,12 @@ pub(crate) fn tool_call_for(
             };
             BoardCall::TaskShow { task_id }
         }
-        "task_finish" => {
-            if arguments.get("supersedes").is_some() {
-                return Err(CatalogError::new(
-                    CatalogError::INVALID_ARGUMENT,
-                    "task_finish does not accept top-level supersedes; pass memory.supersedes inside the memory \
-                     object. Nothing was done.",
-                ));
-            }
-            BoardCall::TaskFinish {
-                task_id: may("task_id")?,
-                result: need("result")?,
-                outcome: may_outcome()?,
-                memory: may_memory_contribution()?,
-            }
-        }
+        "task_finish" => BoardCall::TaskFinish {
+            task_id: may("task_id")?,
+            result: need("result")?,
+            outcome: may_outcome()?,
+            memory: may_memory_contribution()?,
+        },
         "task_accept" => BoardCall::TaskAccept { task_id: need("task_id")?, outcome: may_outcome()? },
         "task_rework" => BoardCall::TaskRework { task_id: need("task_id")?, note: need("note")? },
         "task_cancel" => BoardCall::TaskCancel { task_id: need("task_id")?, reason: may("reason")? },
@@ -1362,9 +1296,9 @@ pub(crate) fn tool_call_for(
             kind: parse_kind(&need_no_echo("kind")?)?,
             topic: parse_topic(&need_no_echo("topic")?)?,
             summary: may_no_echo("summary")?,
-            basis: may_no_echo("basis")?.as_deref().map(parse_basis).transpose()?,
+            basis: None,
             limitation: may_no_echo("limitation")?.as_deref().map(parse_limitation).transpose()?,
-            attempt: may_no_echo("attempt")?.as_deref().map(parse_attempt).transpose()?,
+            attempt: None,
             verdict: may_no_echo("verdict")?.as_deref().map(parse_verdict).transpose()?,
             task_id: may_task_id_no_echo("task_id")?,
             supersedes: may_memory_handle_no_echo("supersedes")?,
@@ -1602,8 +1536,6 @@ mod tests {
                     "test",
                     "--summary",
                     "Auth suite passes on macOS",
-                    "--basis",
-                    "observed",
                     "--limitation",
                     "environment",
                     "--verdict",
@@ -1617,7 +1549,6 @@ mod tests {
                     "kind": "verification",
                     "topic": "test",
                     "summary": "Auth suite passes on macOS",
-                    "basis": "observed",
                     "limitation": "environment",
                     "verdict": "pass",
                     "task_id": "T-5",
@@ -1677,17 +1608,13 @@ mod tests {
                     "--outcome",
                     "partial",
                     "--memory",
-                    "attempt",
+                    "finding",
                     "--topic",
                     "gap",
                     "--summary",
                     "Retry loop timed out on mock",
-                    "--basis",
-                    "observed",
                     "--limitation",
                     "sample",
-                    "--attempt",
-                    "failed",
                     "--supersedes",
                     "M-2",
                     "Partial progress recorded",
@@ -1696,12 +1623,10 @@ mod tests {
                     "result": "Partial progress recorded",
                     "outcome": "partial",
                     "memory": {
-                        "kind": "attempt",
+                        "kind": "finding",
                         "topic": "gap",
                         "summary": "Retry loop timed out on mock",
-                        "basis": "observed",
                         "limitation": "sample",
-                        "attempt": "failed",
                         "supersedes": "M-2"
                     }
                 }),
@@ -1793,13 +1718,6 @@ mod tests {
                     "milestones": [{ "id": "m1", "title": "Schema", "status": "done" }]
                 }),
             ),
-            ("spec_pause", MemberRole::Chief, vec!["spec", "pause", "native-specs"], json!({ "slug": "native-specs" })),
-            (
-                "spec_resume",
-                MemberRole::Chief,
-                vec!["spec", "resume", "native-specs"],
-                json!({ "slug": "native-specs" }),
-            ),
             (
                 "spec_status",
                 MemberRole::Chief,
@@ -1819,35 +1737,28 @@ mod tests {
                 json!({ "slug": "native-specs", "seq": 2, "accepted": false }),
             ),
             (
-                "spec_link_task",
+                "spec_link",
                 MemberRole::Chief,
-                vec!["spec", "link-task", "native-specs", "t-7"],
-                json!({ "slug": "native-specs", "task_id": "T-7" }),
+                vec!["spec", "link", "native-specs", "T-7"],
+                json!({ "slug": "native-specs", "id": "T-7" }),
             ),
             (
-                "spec_unlink_task",
+                "spec_link",
                 MemberRole::Chief,
-                vec!["spec", "unlink-task", "native-specs", "T-7"],
-                json!({ "slug": "native-specs", "task_id": "7" }),
+                vec!["spec", "link", "native-specs", "T-7", "--remove"],
+                json!({ "slug": "native-specs", "id": "T-7", "remove": true }),
             ),
             (
-                "spec_link_memory",
+                "spec_link",
                 MemberRole::Chief,
-                vec!["spec", "link-memory", "native-specs", "M-4"],
-                json!({ "slug": "native-specs", "handle": "M-4" }),
+                vec!["spec", "link", "native-specs", "M-4"],
+                json!({ "slug": "native-specs", "id": "M-4" }),
             ),
             (
-                "spec_unlink_memory",
+                "spec_link",
                 MemberRole::Chief,
-                vec!["spec", "unlink-memory", "native-specs", "m-4"],
-                json!({ "slug": "native-specs", "handle": "M-4" }),
-            ),
-            ("spec_export", MemberRole::Chief, vec!["spec", "export"], json!({})),
-            (
-                "spec_export",
-                MemberRole::Chief,
-                vec!["spec", "export", "native-specs"],
-                json!({ "slug": "native-specs" }),
+                vec!["spec", "link", "native-specs", "M-4", "--remove"],
+                json!({ "slug": "native-specs", "id": "M-4", "remove": true }),
             ),
             (
                 "browser",
@@ -2277,19 +2188,7 @@ mod tests {
     /// Every member reads specs on demand; only the Chief maintains them (`[NS-02]`).
     #[test]
     fn every_member_reads_specs_and_only_the_chief_keeps_them() {
-        const KEEP: [&str; 11] = [
-            "spec_create",
-            "spec_update",
-            "spec_pause",
-            "spec_resume",
-            "spec_status",
-            "spec_accept",
-            "spec_link_task",
-            "spec_unlink_task",
-            "spec_link_memory",
-            "spec_unlink_memory",
-            "spec_export",
-        ];
+        const KEEP: [&str; 5] = ["spec_create", "spec_update", "spec_status", "spec_accept", "spec_link"];
         let roles = MemberRole::ALL;
         for role in roles {
             let specs: Vec<&str> = tool_names_for(role).into_iter().filter(|name| name.starts_with("spec_")).collect();
@@ -2354,11 +2253,9 @@ mod tests {
             ("spec_accept", json!({ "slug": "ok", "seq": -1 })),
             ("spec_accept", json!({ "slug": "ok", "seq": CANARY })),
             ("spec_accept", json!({ "slug": "ok", "seq": 1, "accepted": CANARY })),
-            ("spec_link_task", json!({ "slug": "ok", "task_id": CANARY })),
-            ("spec_unlink_task", json!({ "slug": "ok", "task_id": "M-1" })),
-            ("spec_link_memory", json!({ "slug": "ok", "handle": CANARY })),
-            ("spec_unlink_memory", json!({ "slug": "ok", "handle": "T-1" })),
-            ("spec_export", json!({ "slug": "VALUE CANARY" })),
+            ("spec_link", json!({ "slug": "ok", "id": CANARY })),
+            ("spec_link", json!({ "slug": "ok", "id": "T-1,M-2" })),
+            ("spec_link", json!({ "slug": "ok", "id": "T-1", "remove": CANARY })),
         ] {
             assert_eq!(refused(name, args.clone()).code, CatalogError::INVALID_ARGUMENT, "{name} {args}");
         }
@@ -2367,8 +2264,8 @@ mod tests {
             ("spec_create", json!({ "slug": "ok" })),
             ("spec_status", json!({ "slug": "ok" })),
             ("spec_accept", json!({ "slug": "ok" })),
-            ("spec_link_task", json!({ "slug": "ok" })),
-            ("spec_link_memory", json!({ "slug": "ok" })),
+            ("spec_link", json!({ "slug": "ok" })),
+            ("spec_link", json!({ "id": "T-1" })),
             ("spec_update", json!({ "slug": "ok" })),
         ] {
             assert_eq!(refused(name, args.clone()).code, CatalogError::MISSING_ARGUMENT, "{name} {args}");
@@ -2400,9 +2297,9 @@ mod tests {
                 json!({ "slug": "x", "seq": 1, "accepted": null }),
                 "accepted: must be a boolean, not null",
             ),
-            ("spec_export", json!({ "slgu": "x" }), "spec_export takes no field but slug"),
-            ("spec_export", json!({ "slug": null }), "slug: must be a string, not null (leave it out for none)"),
-            ("spec_export", json!({ "slug": 123 }), "slug: must be a string, not number"),
+            ("spec_link", slugged(json!({"id": null})), "id: must be a string, not null"),
+            ("spec_link", slugged(json!({"id": "M-3", "remove": null})), "remove: must be a boolean, not null"),
+            ("spec_link", slugged(json!({"id": 123})), "id: must be a string, not number"),
             ("spec_list", json!({ "status": null }), "status: must be a string, not null"),
             ("spec_list", json!(["active"]), "arguments must be an object, not array"),
             ("spec_get", json!({ "slug": null }), "slug: must be a string, not null"),
@@ -2428,10 +2325,20 @@ mod tests {
         for name in OPERATIONS.iter().map(|op| op.mcp_name).filter(|name| name.starts_with("spec_")) {
             assert_eq!(tool_schema(MemberRole::Chief, name)["inputSchema"]["additionalProperties"], false, "{name}");
         }
-        assert_eq!(
-            call_for(MemberRole::Chief, "spec_export", &Value::Null).unwrap(),
-            BoardCall::NativeSpecExport { slug: None }
-        );
+        for retired in [
+            "spec_export",
+            "spec_pause",
+            "spec_resume",
+            "spec_link_task",
+            "spec_unlink_task",
+            "spec_link_memory",
+            "spec_unlink_memory",
+        ] {
+            assert_eq!(
+                call_for(MemberRole::Chief, retired, &Value::Null).unwrap_err().code,
+                CatalogError::UNKNOWN_TOOL
+            );
+        }
         assert_eq!(
             call_for(MemberRole::Chief, "spec_list", &json!({})).unwrap(),
             BoardCall::NativeSpecList { status: None }
@@ -2475,8 +2382,41 @@ mod tests {
     }
 
     #[test]
+    fn memory_tools_offer_only_current_fields_and_reject_retired_inputs() {
+        for tool in ["memory_search", "memory_save", "task_finish"] {
+            let schema = tool_schema(MemberRole::Worker, tool);
+            let input = &schema["inputSchema"];
+            let nested = tool == "task_finish";
+            let memory = if nested { &input["properties"]["memory"] } else { input };
+            let props = &memory["properties"];
+            assert_eq!(props["kind"]["enum"], json!(["decision", "finding", "verification"]));
+            assert_eq!(memory["additionalProperties"], false);
+            if tool != "memory_search" {
+                assert_eq!(memory["required"], json!(["kind", "topic"]));
+            }
+            for (key, value) in [("kind", "attempt"), ("basis", "observed"), ("attempt", "failed")] {
+                if key != "kind" {
+                    assert!(props.get(key).is_none());
+                }
+                let mut args = json!({"kind":"finding", "topic":"risk"});
+                args[key] = json!(value);
+                if nested {
+                    let misplaced = json!({"result": "done", key: value});
+                    assert_eq!(
+                        call_for(MemberRole::Worker, tool, &misplaced).unwrap_err().code,
+                        CatalogError::INVALID_ARGUMENT
+                    );
+                    args = json!({"result":"done", "memory":args});
+                }
+                let error = call_for(MemberRole::Worker, tool, &args).unwrap_err();
+                assert_eq!(error.code, CatalogError::INVALID_ARGUMENT, "{tool}: {args}");
+            }
+        }
+    }
+
+    #[test]
     fn memory_cli_hints_list_all_kinds_and_topics() {
-        let kinds = MemoryKind::ALL.map(MemoryKind::word).join("|");
+        let kinds = "decision|finding|verification";
         let topics = MemoryTopic::ALL.map(MemoryTopic::word).join("|");
         for (op, flag) in [("memory_search", "--kind"), ("memory_save", "--kind"), ("task_finish", "--memory")] {
             let cmd = cf_engine::text::commands(MemberRole::Worker).into_iter().find(|c| c.op == op).unwrap();
@@ -2490,7 +2430,7 @@ mod tests {
 
     #[test]
     fn text_commands_match_catalog_operations_for_every_role() {
-        assert_eq!(OPERATIONS.len(), 34);
+        assert_eq!(OPERATIONS.len(), 28);
         for role in MemberRole::ALL {
             for computer_use in [false, true] {
                 for browser_use in [false, true] {
@@ -2751,7 +2691,7 @@ mod tests {
             let task_new = tools.as_array().unwrap().iter().find(|tool| tool["name"] == "task_new").unwrap().clone();
             let words = task_new["inputSchema"]["properties"]["role"]["enum"].as_array().unwrap().clone();
             let description = task_new["inputSchema"]["properties"]["role"]["description"].as_str().unwrap().to_owned();
-            assert!(description.contains("architect is the Architect / Advisor"), "{description}");
+            assert!(description.contains("Architect / Advisor is read-only by default"), "{description}");
             assert!(!description.contains("advisor researches"), "{description}");
             words.iter().map(|word| word.as_str().unwrap().to_owned()).collect()
         };
@@ -2992,13 +2932,13 @@ mod tests {
     #[test]
     fn m5019_architect_advisor_wording_is_synced_in_catalog_and_cli_help() {
         let snippets = [
-            "research, option analysis, and advice are read-only by default",
-            "when assigned architectural or system design work, may write design documents, schemas, contracts, and module skeletons where useful",
-            "explicit task restrictions always win",
-            "Worker/Frontend handle implementation",
+            "Architect / Advisor is read-only by default",
+            "writes design files only when asked.",
+            "Worker and Frontend handle implementation",
         ];
         let role = MemberRole::Chief;
         let schema = tool_schema(role, "task_new");
+        assert!(schema["inputSchema"]["properties"]["tier"]["description"].as_str().unwrap().contains("lowest tier"));
         let desc = schema["inputSchema"]["properties"]["role"]["description"].as_str().unwrap();
         for snippet in snippets {
             assert!(desc.contains(snippet), "{role:?} task_new role desc missing {snippet:?}: {desc}");

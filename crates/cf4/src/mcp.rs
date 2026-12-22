@@ -754,15 +754,9 @@ mod tests {
                 "spec_get",
                 "spec_create",
                 "spec_update",
-                "spec_pause",
-                "spec_resume",
                 "spec_status",
                 "spec_accept",
-                "spec_link_task",
-                "spec_unlink_task",
-                "spec_link_memory",
-                "spec_unlink_memory",
-                "spec_export",
+                "spec_link",
             ]
         );
         // The Chief holds no task: it is not offered a way to finish one.

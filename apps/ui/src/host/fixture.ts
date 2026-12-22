@@ -118,7 +118,7 @@ export function fixtureLogPage(call: { task_id?: string; before_id?: string; lim
 }
 
 /** What every made-up memory entry says of itself unless it says otherwise: saved by a team member at a task's finish. */
-const REMEMBERED = { origin: "finish", scope: "task", basis: "observed", limitation: "none_stated", freshness: "unknown" } as const;
+const REMEMBERED = { origin: "finish", scope: "task", basis: "observed", limitation: "none_stated" } as const;
 
 /**
  * The made-up board's memory, oldest first: current entries of each kind, and three no longer

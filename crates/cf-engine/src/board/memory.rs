@@ -10,9 +10,9 @@ use std::collections::HashSet;
 use cf_ledger::{Member, MemoryRecord, NewMemoryRecord, Party, Project, Task};
 use cf_proto::board::{task_label, PERSON};
 use cf_proto::memory::{
-    memory_label, parse_memory_label, MemoryAttempt, MemoryBasis, MemoryContribution, MemoryFreshness, MemoryKind,
-    MemoryLimitation, MemoryOrigin, MemoryRecordView, MemorySavedAck, MemoryScope, MemorySearchHit, MemoryTopic,
-    MemoryVerdict, MemoryWithdrawnAck, MEMORY_QUERY_MAX_BYTES, MEMORY_QUERY_MAX_TERMS, MEMORY_SEARCH_DEFAULT_LIMIT,
+    memory_label, parse_memory_label, MemoryAttempt, MemoryBasis, MemoryContribution, MemoryKind, MemoryLimitation,
+    MemoryOrigin, MemoryRecordView, MemorySavedAck, MemoryScope, MemorySearchHit, MemoryTopic, MemoryVerdict,
+    MemoryWithdrawnAck, MEMORY_QUERY_MAX_BYTES, MEMORY_QUERY_MAX_TERMS, MEMORY_SEARCH_DEFAULT_LIMIT,
     MEMORY_SEARCH_MAX_LIMIT, MEMORY_SUMMARY_MAX_BYTES,
 };
 use cf_proto::{BoardView, MemberRole, TaskOutcome, TaskView};
@@ -788,8 +788,7 @@ fn validate_kind_fields(
     Ok(())
 }
 
-/// Maps a persisted [`MemoryRecord`] to its wire [`MemoryRecordView`], always keeping
-/// `freshness == MemoryFreshness::Unknown`.
+/// Maps a persisted [`MemoryRecord`] to its wire [`MemoryRecordView`].
 pub fn memory_record_view(rec: &MemoryRecord) -> MemoryRecordView {
     MemoryRecordView {
         handle: memory_label(rec.seq),
@@ -816,7 +815,6 @@ pub fn memory_record_view(rec: &MemoryRecord) -> MemoryRecordView {
         withdrawn_at_ms: rec.withdrawn_at_ms,
         withdrawn_by_name: rec.withdrawn_by_name.clone(),
         withdrawn_by_role: rec.withdrawn_by_role.clone(),
-        freshness: MemoryFreshness::Unknown,
     }
 }
 

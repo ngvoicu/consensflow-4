@@ -135,6 +135,8 @@ fn harness_role_launch_matrix_with_and_without_batch_shim() {
             }
             assert!(!brief.to_ascii_lowercase().contains("git"), "{id}/{role:?}: brief must give no Git instructions");
             if role == MemberRole::Chief {
+                assert!(brief.contains("Route by role and the lowest tier"));
+                assert!(!brief.contains("spec_export") && !brief.contains("cf4 spec export"));
                 assert!(brief.contains("the Chief"), "{id}/chief: brief must name the Chief");
             }
 

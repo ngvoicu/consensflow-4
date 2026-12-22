@@ -366,8 +366,6 @@ async fn oe07_hello_capabilities_cli_memory_and_non_blocking_checks_end_to_end()
                 "decision",
                 "--topic",
                 "choice",
-                "--basis",
-                "observed",
                 "--limitation",
                 "none_stated",
                 "--summary",
@@ -383,7 +381,7 @@ async fn oe07_hello_capabilities_cli_memory_and_non_blocking_checks_end_to_end()
 
     let (c, out, err) = host
         .run_cf4(
-            &["memory", "save", "--kind", "finding", "--topic", "risk", "--basis", "reported", "--summary", "-"],
+            &["memory", "save", "--kind", "finding", "--topic", "risk", "--summary", "-"],
             &chief_env,
             "alpha beta partial match note via stdin\n",
         )
@@ -402,8 +400,6 @@ async fn oe07_hello_capabilities_cli_memory_and_non_blocking_checks_end_to_end()
                 "decision",
                 "--topic",
                 "choice",
-                "--basis",
-                "observed",
                 "--supersedes",
                 "M-1",
                 "--file",
@@ -416,13 +412,12 @@ async fn oe07_hello_capabilities_cli_memory_and_non_blocking_checks_end_to_end()
     assert_eq!(c, 0, "stderr: {err}");
     assert!(out.contains("M-3"), "{out}");
 
-    // 4. CLI `memory search` plain rendering & `--json` (diacritics, partial-term, history, epistemic labels).
+    // 4. CLI `memory search` plain rendering & `--json` (diacritics, partial-term, history, compact metadata).
     let (c, out, err) = host.run_cf4(&["memory", "search", "--history", "cafe sedinta"], &person_env, "").await;
     assert_eq!(c, 0, "stderr: {err}");
     assert!(out.contains("M-1"), "{out}");
     assert!(out.contains("saved: ") && out.contains(" UTC"), "must render UTC saved time: {out}");
-    assert!(out.contains("author observed"), "must label observed basis honestly: {out}");
-    assert!(out.contains("freshness: unknown"), "must label freshness unknown: {out}");
+    assert!(!out.contains("basis:") && !out.contains("freshness:") && !out.contains("attempt:"), "{out}");
     assert!(out.contains("superseded by: M-3 (chief, chief)"), "{out}");
     assert!(out.contains("matched:"), "{out}");
     assert!(!out.contains("host verified") && !out.contains("verified current"), "{out}");
@@ -434,6 +429,7 @@ async fn oe07_hello_capabilities_cli_memory_and_non_blocking_checks_end_to_end()
     let hits = parsed["hits"].as_array().unwrap();
     assert_eq!(hits.len(), 1, "M-1 is superseded so M-2 matches 2/3 partial terms: {parsed}");
     assert_eq!(hits[0]["record"]["handle"], "M-2");
+    assert_eq!(hits[0]["record"]["basis"], "reported");
     assert_eq!(hits[0]["matchedTerms"], json!(["alpha", "beta"]));
 
     // 5. Non-blocking `--checks` end-to-end via CLI + coordinator-only visibility + `task edit --checks`.
@@ -522,13 +518,9 @@ async fn oe07_hello_capabilities_cli_memory_and_non_blocking_checks_end_to_end()
                 "--outcome",
                 "partial",
                 "--memory",
-                "attempt",
+                "finding",
                 "--topic",
                 "change",
-                "--attempt",
-                "succeeded",
-                "--basis",
-                "observed",
                 "--limitation",
                 "partial",
                 "--summary",
@@ -554,8 +546,6 @@ async fn oe07_hello_capabilities_cli_memory_and_non_blocking_checks_end_to_end()
                 "test",
                 "--verdict",
                 "pass",
-                "--basis",
-                "observed",
                 "--summary",
                 "Logo integration check passed",
             ],
@@ -711,6 +701,7 @@ async fn oe07_mcp_counsel_and_blind_isolation_across_cli_mcp_remote_proxy_and_ra
         counsel_withdraw.text
     );
     let counsel_search = counsel_mcp.call("memory_search", json!({"query": "CANARY_ALPHA_FINDING"})).await;
+    assert!(!counsel_search.text.contains("basis:") && !counsel_search.text.contains("freshness:"));
     assert!(!counsel_search.is_error, "{:?}", counsel_search.text);
     assert!(counsel_search.text.contains("CANARY_ALPHA_FINDING_DO_NOT_LEAK"), "{}", counsel_search.text);
     let counsel_show_t2 = counsel_mcp.call("task_show", json!({"task_id": "T-2"})).await;
@@ -1009,8 +1000,6 @@ async fn oe07_mcp_counsel_and_blind_isolation_across_cli_mcp_remote_proxy_and_ra
                 "risk",
                 "--verdict",
                 "pass",
-                "--basis",
-                "observed",
                 "--summary",
                 "Independent blind audit passed after restart",
                 "Blind audit complete",
@@ -1516,11 +1505,9 @@ async fn oe10_cancelled_task_deletion_saved_time_provenance_and_rework_dedup_e2e
                 "memory",
                 "save",
                 "--kind",
-                "attempt",
+                "finding",
                 "--topic",
                 "change",
-                "--attempt",
-                "cancelled",
                 "--summary",
                 "CANCEL_BULK_TOKEN_BETA attempt from cancelled T-2",
             ],
@@ -1554,8 +1541,6 @@ async fn oe10_cancelled_task_deletion_saved_time_provenance_and_rework_dedup_e2e
                 "finding",
                 "--topic",
                 "gap",
-                "--basis",
-                "observed",
                 "--limitation",
                 "sample",
                 "--summary",
@@ -1641,8 +1626,6 @@ async fn oe10_cancelled_task_deletion_saved_time_provenance_and_rework_dedup_e2e
         "test",
         "--verdict",
         "pass",
-        "--basis",
-        "observed",
         "--limitation",
         "environment",
         "--summary",
@@ -1685,8 +1668,6 @@ async fn oe10_cancelled_task_deletion_saved_time_provenance_and_rework_dedup_e2e
                 "test",
                 "--verdict",
                 "pass",
-                "--basis",
-                "observed",
                 "--limitation",
                 "none_stated",
                 "--supersedes",
@@ -1720,9 +1701,9 @@ async fn oe10_cancelled_task_deletion_saved_time_provenance_and_rework_dedup_e2e
     }
     assert!(prov_text.contains("by w1 (worker)  scope: T-4"), "{prov_text}");
     assert!(prov_text.contains("origin: finish"), "{prov_text}");
-    assert!(prov_text.contains("basis: author observed"), "{prov_text}");
+    assert!(!prov_text.contains("basis:"), "{prov_text}");
     assert!(prov_text.contains("limitation: environment"), "{prov_text}");
-    assert!(prov_text.contains("freshness: unknown"), "{prov_text}");
+    assert!(!prov_text.contains("freshness:"), "{prov_text}");
     assert!(prov_text.contains("verdict: pass"), "{prov_text}");
     assert!(prov_text.contains(&format!("superseded by: {h_sup} (chief, chief)")), "{prov_text}");
     let withdrawn_line = prov_text.lines().find(|l| l.contains("withdrawn: ")).expect("missing withdrawn line");
@@ -2320,7 +2301,6 @@ async fn oe11_memory_maintenance_lifecycle_permission_matrix_cli_and_mcp_e2e() {
                     "kind": "verification",
                     "topic": "test",
                     "verdict": "pass",
-                    "basis": "observed",
                     "supersedes": m_w1_t6_c,
                     "summary": "w1 finished T-6 superseding own entry via MCP"
                 }

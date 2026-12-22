@@ -14,8 +14,8 @@
 
 use cf_base::time::Clock as _;
 use cf_proto::{
-    MemoryAttempt, MemoryBasis, MemoryContribution, MemoryFreshness, MemoryKind, MemoryLimitation, MemoryOrigin,
-    MemoryScope, MemoryTopic, MemoryVerdict, TaskOutcome, TaskState,
+    MemoryAttempt, MemoryBasis, MemoryContribution, MemoryKind, MemoryLimitation, MemoryOrigin, MemoryScope,
+    MemoryTopic, MemoryVerdict, TaskOutcome, TaskState,
 };
 
 use super::lifecycle::ConvCheck;
@@ -205,7 +205,7 @@ async fn task_new_links_before_dispatch_and_selects_context_on_the_first_inbox_r
                 assert!(context.contains("Project default") && !context.contains("Check upgrades"), "{context}");
             }
             assert!(context.contains("[finding/test] Disk is slow"), "{context}");
-            assert!(context.contains("[attempt/test · tried] Batch writes"), "{context}");
+            assert!(context.contains("[attempt/test] Batch writes"), "{context}");
         }
     }
 }
@@ -406,7 +406,6 @@ async fn oe07_lexical_ranking_diacritics_partial_terms_filters_and_limits() {
     assert_eq!(dia_total, 1);
     assert_eq!(dia_hits[0].record.handle, "M-4");
     assert_eq!(dia_hits[0].matched_terms, vec!["cafe", "sedinta", "tinta", "asta", "ancora", "inalta"]);
-    assert_eq!(dia_hits[0].record.freshness, MemoryFreshness::Unknown);
 
     // Strict filters: task_id, kind, topic, handle.
     let (by_task, _, _) = search_hits(
@@ -1424,7 +1423,17 @@ async fn role_read_limits_blind_task_hints_with_browser_enabled() {
         let spec = if mcp { "spec_get" } else { "cf4 spec get <slug>" };
         assert!(brief.contains(&format!("- `{spec}` — Read linked spec's neutral objective and criteria.")), "{brief}");
         assert!(brief.contains("Control the isolated CF4 browser."), "{brief}");
-        for denied in ["supersedes", "request-login", "diagnose", "request login", "--full", "--section"] {
+        for denied in [
+            "--basis",
+            "--attempt",
+            "|attempt|",
+            "supersedes",
+            "request-login",
+            "diagnose",
+            "request login",
+            "--full",
+            "--section",
+        ] {
             assert!(!brief.contains(denied), "{denied} in {brief}");
         }
     }

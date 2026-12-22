@@ -29,8 +29,7 @@ impl BoardRuntime {
                 Ok(BoardReply::NativeSpec { spec })
             }
             BoardCall::NativeSpecExport { slug } => {
-                let bundle =
-                    board.ledger().read_snapshot(|| board.native_spec_export(caller, project, slug.as_deref()))?;
+                let bundle = board.native_spec_export(caller, project, slug.as_deref())?;
                 Ok(BoardReply::NativeSpecExport { bundle })
             }
             BoardCall::NativeSpecCreate { slug, title, priority, objective, body_md, milestones, criteria } => {
@@ -163,6 +162,74 @@ mod tests {
                 supersedes_id: None,
             })
             .unwrap()
+    }
+
+    #[tokio::test]
+    async fn only_the_person_can_export_specs_or_list_harnesses_and_models() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (rt, _) = file_runtime_at(tmp.path(), Arc::new(ManualClock::at(TEST_NOW)));
+        let project = project_of(&rt, tmp.path(), "demo");
+        let models = |harness: &str| BoardCall::Models { harness: harness.into(), refresh: true };
+        let export = BoardCall::NativeSpecExport { slug: None };
+        for role in [MemberRole::Chief, MemberRole::Counsel, MemberRole::Worker] {
+            let member = member_on(&rt, &project, role.name(), role, "mock", None);
+            let grant = grant_live(&rt, &member, None, role.name());
+            for call in [BoardCall::Harnesses, models("mock"), models("missing"), export.clone()] {
+                let result = rt.handle(Some(&grant), None, None, None, call);
+                assert!(matches!(result, Err(BoardError::NotAllowed(_))), "{role:?}: {result:?}");
+            }
+        }
+        let owner = |call| rt.handle(None, Some(&project.slug), None, None, call);
+        assert!(matches!(owner(BoardCall::Harnesses), Ok(BoardReply::Harnesses { .. })));
+        assert!(matches!(owner(models("mock")), Ok(BoardReply::Models { .. })));
+        assert!(matches!(owner(export), Ok(BoardReply::NativeSpecExport { .. })));
+    }
+
+    #[tokio::test]
+    async fn export_refuses_members_before_session_checks_or_updates() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (rt, db_path) = file_runtime_at(tmp.path(), Arc::new(ManualClock::at(TEST_NOW)));
+        let project = project_of(&rt, tmp.path(), "demo");
+        let chief = member_on(&rt, &project, "chief", MemberRole::Chief, "mock", None);
+        let grant = grant_live(&rt, &chief, None, "chief");
+        let ledger = rt.board.ledger();
+        {
+            let mut slots = rt.slots();
+            let live = slots.get_mut(&PaneKey::own(chief.id)).unwrap().live.as_mut().unwrap();
+            live.session_slot = Some((None, "mock".into()));
+            live.named_by_the_agent = live.session_slot.clone();
+        }
+        let call = |session, request| rt.handle(Some(&grant), Some("missing"), Some(session), None, request);
+        let export = || BoardCall::NativeSpecExport { slug: Some("missing".into()) };
+
+        // This pane really records sessions on permitted reads.
+        call("original", BoardCall::Show { tasks: None }).unwrap();
+        let before = ledger.conversation_of(chief.id, None).unwrap();
+        assert_eq!(before, Some(("mock".into(), "original".into())));
+        assert!(matches!(call("replacement", export()), Err(BoardError::NotAllowed(_))));
+        assert_eq!(ledger.conversation_of(chief.id, None).unwrap(), before);
+
+        // A mismatched imported session normally fails earlier than project and spec lookup.
+        let imported = cf_ledger::ExternalSession {
+            harness: "mock".into(),
+            session_id: "imported".into(),
+            locator: None,
+            history_boundary: None,
+            created_at_ms: TEST_NOW,
+        };
+        ledger.external_session_set(chief.id, &imported).unwrap();
+        ledger.conversation_set(chief.id, None, "mock", "imported", TEST_NOW).unwrap();
+        let before = ledger.conversation_of(chief.id, None).unwrap();
+        assert!(matches!(call("other", BoardCall::Show { tasks: None }), Err(BoardError::Refused(_))));
+        assert!(matches!(call("other", export()), Err(BoardError::NotAllowed(_))));
+        assert_eq!(ledger.conversation_of(chief.id, None).unwrap(), before);
+
+        // Without a session, a permitted read reaches project lookup. Export must still stop earlier.
+        let conn = rusqlite::Connection::open(db_path).unwrap();
+        conn.execute("ALTER TABLE projects RENAME TO hidden_projects", []).unwrap();
+        let read = |request| rt.handle(Some(&grant), None, None, None, request);
+        assert!(matches!(read(BoardCall::Show { tasks: None }), Err(BoardError::Ledger(_))));
+        assert!(matches!(read(export()), Err(BoardError::NotAllowed(_))));
     }
 
     #[tokio::test]

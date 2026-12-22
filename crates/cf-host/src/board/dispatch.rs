@@ -871,6 +871,18 @@ impl BoardRuntime {
             }
             self.board.caller_with_run_gen(pass)?
         };
+        // Refuse owner-only reads before inspecting or recording a member's session.
+        if caller != Caller::Person {
+            match call {
+                BoardCall::Harnesses | BoardCall::Models { .. } => {
+                    return Err(BoardError::NotAllowed("only the user may list harnesses and models".into()));
+                }
+                BoardCall::NativeSpecExport { .. } => {
+                    return Err(BoardError::NotAllowed("only the user may export project specs".into()));
+                }
+                _ => {}
+            }
+        }
         if let (Caller::Member(member), Some(id)) = (&caller, session) {
             if member.standing()
                 && self.board.ledger().external_session_get(member.id)?.is_some_and(|bound| bound.session_id != id)

@@ -9,9 +9,9 @@ use crate::capabilities::{
 use crate::desktop::{DesktopOp, DesktopReply};
 use crate::lease::DesktopLeaseSnapshot;
 pub use crate::memory::{
-    memory_label, parse_memory_label, MemoryAttempt, MemoryBasis, MemoryContribution, MemoryFreshness, MemoryKind,
-    MemoryLimitation, MemoryOrigin, MemoryRecordView, MemorySavedAck, MemoryScope, MemorySearchHit, MemoryTopic,
-    MemoryVerdict, MemoryWithdrawnAck,
+    memory_label, parse_memory_label, MemoryAttempt, MemoryBasis, MemoryContribution, MemoryKind, MemoryLimitation,
+    MemoryOrigin, MemoryRecordView, MemorySavedAck, MemoryScope, MemorySearchHit, MemoryTopic, MemoryVerdict,
+    MemoryWithdrawnAck,
 };
 use crate::osc7501::Osc7501Record;
 use crate::rules::{GlobalRulesView, RoleRules};
