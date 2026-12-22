@@ -31,6 +31,7 @@ pub struct UpdatePrefs {
     pub backoff_until_ms: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub consecutive_429s: Option<u32>,
+    /// Legacy only. Startup notices consult this until notices.json has its own entry.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub local_network_notice_seen_version: Option<String>,
 }

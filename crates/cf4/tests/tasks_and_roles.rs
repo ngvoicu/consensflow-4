@@ -559,7 +559,7 @@ fn a_project_starts_its_mandatory_chief_and_counsel() {
     let chief_steps = scene.root.join("chief.steps");
     std::fs::write(&chief_steps, format!("cf4 inbox > {first}\ncf4 inbox > {told}\n")).unwrap();
     let counsel_steps = scene.root.join("counsel1.steps");
-    std::fs::write(&counsel_steps, "cf4 inbox > /dev/null\n").unwrap();
+    std::fs::write(&counsel_steps, format!("cf4 inbox > {}\n", scene.o("counsel-read.txt"))).unwrap();
     let worker_steps = scene.root.join("w1.steps");
     std::fs::write(&worker_steps, "cf4 inbox > /dev/null\n").unwrap();
     let spec = |name: &str, role, steps: &Path| cf_proto::board::MemberSpec {
@@ -617,10 +617,15 @@ fn a_project_starts_its_mandatory_chief_and_counsel() {
         assert!(done.success(), "{args:?}: {}", String::from_utf8_lossy(&done.stderr));
         String::from_utf8_lossy(&done.stdout).into_owned()
     };
-    wait(10, "Chief and Counsel terminals live", || {
-        let board = cf4(&["board"]);
-        board.contains("  chief  chief  scripted  idle") && board.contains("  counsel1  counsel  scripted  idle")
-    });
+    for (name, output) in [("chief", "first-read.txt"), ("counsel1", "counsel-read.txt")] {
+        wait(10, "first read with no mail", || scene.out(output).contains("Nothing new."));
+        let read = scene.out(output);
+        assert!(read.contains(&format!("You are **@{name}**")) && read.contains("@w1: worker"), "{read}");
+        assert_eq!(
+            std::fs::read_to_string(scene.root.join(format!("{name}.steps.lines"))).unwrap(),
+            format!("[{}]\n", cf_engine::text::role_boot(false))
+        );
+    }
     let json_board: BoardReply = serde_json::from_str(&cf4(&["--json", "board"])).unwrap();
     let BoardReply::Board { board } = json_board else { panic!("expected Board") };
     for name in ["chief", "counsel1"] {
@@ -629,7 +634,8 @@ fn a_project_starts_its_mandatory_chief_and_counsel() {
     }
     assert!(!board.members.iter().find(|m| m.name == "w1").unwrap().running);
     cf4(&["say", "chief", "Hello Chief."]);
-    wait(15, "chief first read", || scene.out("first-read.txt").contains("Hello Chief."));
+    wait(15, "first message after the role brief", || scene.out("told.txt").contains("Hello Chief."));
+    assert!(!scene.out("told.txt").contains("You are **@chief**"));
 }
 
 /// Through the host: a worker is given two tasks at once, one by tier and one by name. The first

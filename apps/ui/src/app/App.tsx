@@ -9,9 +9,12 @@ import type { ProjectView } from "../bindings/ProjectView";
 import type { TaskView } from "../bindings/TaskView";
 import type { Link, LinkState } from "../host/link";
 import type { MachinesApi, MachinesState } from "../host/machines";
+import type { NoticesApi, NoticesSnapshot } from "../host/notices";
 import { PROTOCOL_VERSION } from "../host/protocol";
+import { insideTheShell, noticesApi } from "../host/tauriShell";
 import {
   dismissVersion,
+  errorText,
   FIRST_QUIET_CHECK_MS,
   nextQuietDelay,
   updateBadge,
@@ -36,6 +39,7 @@ import {
 import { InboxDialog, StackDialog } from "./Dialogs";
 import { AddMachineDialog } from "./dialogs/AddMachineDialog";
 import { MachineSettingsDialog } from "./dialogs/MachineSettingsDialog";
+import { StartupNoticesDialog } from "./dialogs/StartupNoticesDialog";
 import { UpdatesDialog } from "./dialogs/UpdatesDialog";
 import { useBoard, useLatchedConnection, useLinkState, useProjects } from "./hooks";
 import { activeInboxItems, InboxBanner } from "./InboxBanner";
@@ -43,6 +47,7 @@ import { waitingForYou } from "./lanes";
 import { foldsTo, peekPlacement } from "./layout";
 import { CounselColumn } from "./CounselColumn";
 import { MachineSwitcher } from "./MachineSwitcher";
+import { type NoticeActionHandler, NoticesBanner } from "./NoticesBanner";
 import { FoldButton, Icon, ICONS, Problem } from "./parts";
 import {
   AppSettingsDialog,
@@ -68,7 +73,7 @@ import { TerminalsColumn } from "./TerminalsColumn";
 import { QUOTA_THRESHOLDS_CAPABILITY, useQuotaStatus } from "./useQuotaStatus";
 import { inUse, useRailPeek } from "./useRailPeek";
 import { useWorkspaceLayout } from "./useWorkspaceLayout";
-import { showsUpdatesBanners, UpdatesBanner } from "./UpdatesBanner";
+import { showsUpdateBanner, UpdatesBanner } from "./UpdatesBanner";
 
 /** A dialog open over the window. */
 type WindowDialog =
@@ -170,6 +175,7 @@ export function App({
   chooseFolder,
   machines,
   updates,
+  notices = insideTheShell() ? noticesApi : undefined,
 }: {
   link: Link;
   note?: string;
@@ -177,6 +183,7 @@ export function App({
   machines?: MachinesApi;
   /** The desktop shell's own updater; absent in a browser and in tests. */
   updates?: UpdatesApi | undefined;
+  notices?: NoticesApi | undefined;
 }) {
   const state = useLinkState(link);
   const [machinesState, setMachinesState] = useState(MACHINES_NOT_TOLD);
@@ -626,9 +633,73 @@ export function App({
     };
   }, [updates, quietPolling]);
   const updateDot = updates ? updateBadge(updateSnapshot) : null;
-  const showBanners = Boolean(updates && updateSnapshot && showsUpdatesBanners(updateSnapshot, dismissedUpdate));
+  const updateBanner = updates && showsUpdateBanner(updateSnapshot, dismissedUpdate) ? updateSnapshot : null;
+
+  const [noticeSnapshot, setNoticeSnapshot] = useState<NoticesSnapshot | null>(null);
+  const [noticesClosed, setNoticesClosed] = useState(false);
+  const [noticeFailures, setNoticeFailures] = useState<Array<{ id: string; text: string; inlineIfPresent: boolean }>>([]);
+  const acceptNotices = useCallback((next: NoticesSnapshot) => {
+    // Events, reads and command replies can arrive in any order, even after the last row is gone.
+    setNoticeSnapshot((current) => !current || next.revision > current.revision ? next : current);
+  }, []);
+  useEffect(() => {
+    if (!notices) return;
+    let live = true;
+    let unsubscribe: (() => void) | undefined;
+    const receive = (next: NoticesSnapshot) => {
+      if (live) acceptNotices(next);
+    };
+    // Listen first. If registration fails, still try the one-time read.
+    notices
+      .onChanged(receive)
+      .catch(() => undefined)
+      .then(async (stop) => {
+        if (!live) {
+          stop?.();
+          return;
+        }
+        unsubscribe = stop;
+        receive(await notices.snapshot());
+      })
+      .catch(() => undefined);
+    return () => {
+      live = false;
+      unsubscribe?.();
+    };
+  }, [notices, acceptNotices]);
+  // Settings may fail to open, or open successfully and fail to save the dismissal.
+  // Use the latest snapshot to place the error regardless of which message arrived first.
+  const startup = notices ? noticeSnapshot?.notices ?? [] : [];
+  const noticeWarnings = noticeFailures.filter(
+    (failure) => !failure.inlineIfPresent || !startup.some((notice) => notice.id === failure.id),
+  );
+  const visibleNotices = startup.map((notice) => {
+    const failure = noticeFailures.find((one) => one.inlineIfPresent && one.id === notice.id);
+    return failure ? { ...notice, error: failure.text } : notice;
+  });
+  const noticeBanners = visibleNotices.filter((notice) => notice.surface === "banner");
+  const modalNotices = visibleNotices.filter((notice) => notice.surface === "modal");
+  const clearNoticeFailure = (id: string) => {
+    if (noticeFailures.length) setNoticeFailures((current) => current.filter((failure) => failure.id !== id));
+  };
+  const runNoticeAction: NoticeActionHandler = async (id, kind) => {
+    if (!notices) return;
+    const dismiss = kind === "dismiss" || kind === "dismissForever";
+    clearNoticeFailure(id);
+    try {
+      const next = dismiss ? await notices.dismiss(id, kind === "dismissForever") : await notices.runAction(id, kind);
+      acceptNotices(next);
+    } catch (error) {
+      if (!dismiss && kind !== "openLocalNetworkSettings") throw error;
+      const failure = { id, text: errorText(error), inlineIfPresent: kind === "openLocalNetworkSettings" };
+      setNoticeFailures((current) => [...current, failure]);
+    }
+  };
   const hostLine = state.kind === "noHost" || state.kind === "connecting" || Boolean(state.health && state.health.status !== "connected");
   const inboxItems = activeInboxItems(projects, board, state.kind === "connected");
+  const hasBanners =
+    computerUse.warnings.length > 0 || browserWarning !== null || hostLine || updateBanner !== null ||
+    noticeWarnings.length > 0 || noticeBanners.length > 0 || inboxItems.length > 0;
   // Archived projects stay folded under their count until asked for, anew on each host.
   const [archivedOpen, setArchivedOpen] = useState(false);
   // An act on a project moves its card to another group. Where the keyboard was on that card:
@@ -1063,7 +1134,7 @@ export function App({
         </button>
       </header>
 
-      {computerUse.warnings.length > 0 || browserWarning !== null || hostLine || showBanners || inboxItems.length > 0 ? (
+      {hasBanners ? (
         <div className="shell-banners">
           {/* First in the stack: a warning of Computer Use is not pushed down by what else is said here. */}
           <ComputerUseWarnings warnings={computerUse.warnings} />
@@ -1116,11 +1187,10 @@ export function App({
                 : `Missed ${state.health.missedPongs} heartbeat(s).`}
             </p>
           ) : null}
-          {updates && updateSnapshot && showBanners ? (
+          {updates && updateBanner ? (
             <UpdatesBanner
               updates={updates}
-              snapshot={updateSnapshot}
-              dismissed={dismissedUpdate}
+              snapshot={updateBanner}
               onDismiss={(version) => {
                 dismissVersion(version);
                 setDismissedUpdate(version);
@@ -1128,6 +1198,22 @@ export function App({
               onOpenDialog={() => setDialog({ kind: "updates" })}
             />
           ) : null}
+          {noticeWarnings.map((noticeWarning) => (
+            <p key={noticeWarning.id} className="notice-warning" role="alert">
+              <span className="banner-text">{noticeWarning.text}</span>
+              <span className="banner-actions">
+                <button
+                  type="button"
+                  className="quiet-button"
+                  aria-label="Dismiss startup notice warning"
+                  onClick={() => clearNoticeFailure(noticeWarning.id)}
+                >
+                  Dismiss
+                </button>
+              </span>
+            </p>
+          ))}
+          <NoticesBanner items={noticeBanners} onAction={runNoticeAction} />
           <InboxBanner items={inboxItems} current={project} onOpen={openInboxOf} />
         </div>
       ) : null}
@@ -1474,6 +1560,13 @@ export function App({
       ) : null}
       {updates && dialog?.kind === "updates" ? (
         <UpdatesDialog updates={updates} snapshot={updateSnapshot} link={link} onSnapshot={setUpdateSnapshot} onClose={closeDialog} />
+      ) : null}
+      {notices && modalNotices.length > 0 && !noticesClosed && !dialog && !inboxShown && !browserViewerOpen ? (
+        <StartupNoticesDialog
+          items={modalNotices}
+          onAction={runNoticeAction}
+          onClose={() => setNoticesClosed(true)}
+        />
       ) : null}
 
       {inboxShown ? (

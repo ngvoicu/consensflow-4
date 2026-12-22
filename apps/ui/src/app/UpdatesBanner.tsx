@@ -1,6 +1,4 @@
-// The lines under the command bar about the window's own updates (`UPD-19`): an update on
-// offer, downloading, ready or installed, and the one-time macOS Local Network notice. They
-// stack with the host's own line in `.shell-banners`, at the density of `.host-down`.
+// The window's own update line under the command bar (`UPD-19`).
 
 import { type ReactNode, useState } from "react";
 import {
@@ -8,7 +6,6 @@ import {
   formatBytes,
   type InstallKind,
   isVersionDismissed,
-  type LocalNetworkNotice,
   type UpdateSnapshot,
   type UpdatesApi,
   updatesManagedElsewhere,
@@ -41,36 +38,7 @@ export function showsUpdateBanner(snapshot: UpdateSnapshot | null, dismissed: st
   }
 }
 
-/** Whether any line of `UpdatesBanner` shows. */
-export function showsUpdatesBanners(snapshot: UpdateSnapshot | null, dismissed: string | null): boolean {
-  return showsUpdateBanner(snapshot, dismissed) || Boolean(snapshot?.localNetworkNotice);
-}
-
 export function UpdatesBanner({
-  updates,
-  snapshot,
-  dismissed,
-  onDismiss,
-  onOpenDialog,
-}: {
-  updates: UpdatesApi;
-  snapshot: UpdateSnapshot;
-  /** The version dismissed in this window, when storage could not keep it. */
-  dismissed: string | null;
-  onDismiss: (version: string) => void;
-  onOpenDialog: () => void;
-}) {
-  return (
-    <>
-      {showsUpdateBanner(snapshot, dismissed) ? (
-        <UpdateLine updates={updates} snapshot={snapshot} onDismiss={onDismiss} onOpenDialog={onOpenDialog} />
-      ) : null}
-      {snapshot.localNetworkNotice ? <LocalNetworkLine updates={updates} notice={snapshot.localNetworkNotice} /> : null}
-    </>
-  );
-}
-
-function UpdateLine({
   updates,
   snapshot,
   onDismiss,
@@ -204,55 +172,16 @@ function UpdateLine({
 
   return (
     <div className="update-banner" role="status" data-tone={tone}>
-      <span className="update-banner-text">
+      <span className="banner-text">
         <strong>{headline}</strong>
-        {detail ? <span className="update-banner-detail">{detail}</span> : null}
+        {detail ? <span className="banner-detail">{detail}</span> : null}
         {error ? (
-          <span className="update-banner-error" role="alert">
+          <span className="banner-error" role="alert">
             {error}
           </span>
         ) : null}
       </span>
-      {actions ? <span className="update-banner-actions">{actions}</span> : null}
-    </div>
-  );
-}
-
-function LocalNetworkLine({ updates, notice }: { updates: UpdatesApi; notice: LocalNetworkNotice }) {
-  const [busy, setBusy] = useState(false);
-  const [error, setError] = useState<string | null>(null);
-  const act = async (what: () => Promise<unknown>) => {
-    setBusy(true);
-    setError(null);
-    try {
-      await what();
-    } catch (err) {
-      setError(errorText(err));
-    } finally {
-      setBusy(false);
-    }
-  };
-  return (
-    <div className="update-banner" role="status" data-tone="notice">
-      <span className="update-banner-text">
-        <strong>{notice.title}.</strong>
-        <span className="update-banner-detail">
-          If a machine on your network cannot be reached, allow ConsensFlow 4 in {notice.manualPath}.
-        </span>
-        {error ? (
-          <span className="update-banner-error" role="alert">
-            {error}
-          </span>
-        ) : null}
-      </span>
-      <span className="update-banner-actions">
-        <button type="button" className="quiet-button" disabled={busy} onClick={() => void act(() => updates.openLocalNetworkSettings())}>
-          Open System Settings
-        </button>
-        <button type="button" className="quiet-button" disabled={busy} onClick={() => void act(() => updates.dismissLocalNetworkNotice())}>
-          Dismiss
-        </button>
-      </span>
+      {actions ? <span className="banner-actions">{actions}</span> : null}
     </div>
   );
 }

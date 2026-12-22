@@ -72,15 +72,6 @@ export type UpdatePhase =
 
 export type UpdatePhaseKind = UpdatePhase["kind"];
 
-/** The one-time macOS Local Network notice (`local_network.rs`). */
-export interface LocalNetworkNotice {
-  version: string;
-  title: string;
-  body: string;
-  settingsUrl: string;
-  manualPath: string;
-}
-
 /** Everything the pages show about updates. */
 export interface UpdateSnapshot {
   installKind: InstallKind;
@@ -95,7 +86,6 @@ export interface UpdateSnapshot {
    */
   autoPoll?: boolean;
   inAppSupported: boolean;
-  localNetworkNotice: LocalNetworkNotice | null;
   lastCheckedMs: number | null;
   backoffUntilMs: number | null;
   /** Sticky once the app has been replaced. */
@@ -177,8 +167,6 @@ export interface UpdatesApi {
   takeResumeNotice(): Promise<ResumeNoticeView | null>;
   /** Opens the release page of `version` (or of the one on offer); the shell builds the address. */
   openPage(version?: string): Promise<void>;
-  openLocalNetworkSettings(): Promise<void>;
-  dismissLocalNetworkNotice(): Promise<UpdateSnapshot>;
   /** Every changed snapshot; returns the unsubscribe. */
   onChanged(listener: (snapshot: UpdateSnapshot) => void): () => void;
   /** The native menu's "Check for Updates…"; returns the unsubscribe. */
@@ -261,7 +249,7 @@ export function updatesManagedElsewhere(kind: InstallKind): boolean {
 }
 
 /** The status dot on the command bar's Updates button, or `null` for none. */
-export type UpdateBadge = "available" | "ready" | "error" | "notice";
+export type UpdateBadge = "available" | "ready" | "error";
 
 export function updateBadge(snapshot: UpdateSnapshot | null): UpdateBadge | null {
   if (!snapshot) {
@@ -277,9 +265,6 @@ export function updateBadge(snapshot: UpdateSnapshot | null): UpdateBadge | null
   if (phase === "available" || phase === "downloading") {
     return "available";
   }
-  if (snapshot.localNetworkNotice !== null) {
-    return "notice";
-  }
   return null;
 }
 
@@ -292,8 +277,6 @@ export function updateBadgeLabel(badge: UpdateBadge | null): string | null {
       return "update ready";
     case "error":
       return "update settings need attention";
-    case "notice":
-      return "notice";
     default:
       return null;
   }

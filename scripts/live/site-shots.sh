@@ -1146,9 +1146,8 @@ if [ "${BUILD:-1}" != 0 ]; then build_all; fi
 make_demo
 seed_machines
 open_window
-# The Local Network notice (shown once to a home that ran before: machines.json is there), read
-# and dismissed as you would.
-door "const n = [...document.querySelectorAll('.update-banner')].find((x) => x.textContent.includes('Local Network')); const b = n && [...n.querySelectorAll('button')].find((x) => x.textContent.trim() === 'Dismiss'); if (b) b.click(); return 1" > /dev/null
+# Startup notices (Local Network on a reused home, or ripgrep if absent), read and dismissed as you would.
+door "for (const n of document.querySelectorAll('.notice-banner')) { const b = [...n.querySelectorAll('button')].find((x) => x.textContent.trim() === 'Dismiss'); if (b) b.click(); } return 1" > /dev/null
 TITLE=0
 place_window "$CONTENT_W" $((MASTER_H + 60))
 TITLE=$(( $(window_info | cut -d' ' -f5) - $(door "return window.innerHeight") ))

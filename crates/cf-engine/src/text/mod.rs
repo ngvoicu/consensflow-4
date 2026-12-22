@@ -43,9 +43,18 @@ pub fn pointer(supports_mcp: bool) -> &'static str {
     }
 }
 
+/// First read for a new or imported session whose harness could not supply its role.
+pub fn role_boot(supports_mcp: bool) -> &'static str {
+    if supports_mcp {
+        "Call inbox_read once to load your role and team. Act on any messages. Only if the inbox is empty, briefly confirm you are ready and wait."
+    } else {
+        "Run cf4 inbox once to load your role and team. Act on any messages. Only if the inbox is empty, briefly confirm you are ready and wait."
+    }
+}
+
 /// Whether `line` (already trimmed) is one of the board's inbox pointer lines.
 pub fn is_pointer(line: &str) -> bool {
-    line == POINTER || line == POINTER_MCP
+    line == POINTER || line == POINTER_MCP || line == role_boot(false) || line == role_boot(true)
 }
 
 /// Delivery transport wired to an agent (`ARCH-18`, single-interface role briefs).
@@ -303,6 +312,11 @@ mod tests {
         assert_eq!(pointer(false), POINTER);
         assert_eq!(pointer(true), POINTER_MCP);
         assert!(is_pointer(POINTER) && is_pointer(POINTER_MCP) && !is_pointer("hello"));
+        assert!(is_pointer(role_boot(false)) && role_boot(false).starts_with("Run cf4 inbox once"));
+        assert!(is_pointer(role_boot(true)) && role_boot(true).starts_with("Call inbox_read once"));
+        for line in [role_boot(false), role_boot(true)] {
+            assert!(line.contains("Act on any messages. Only if the inbox is empty, briefly confirm"));
+        }
 
         let cli_task = guidance_for(Channel::Cli, MessageKind::Task, Some("T-1"), "m-1").unwrap();
         assert!(cli_task.contains("cf4 task finish") && cli_task.contains("cf4 ask"), "{cli_task}");
@@ -1213,8 +1227,9 @@ mod tests {
             let brief = role_brief("chief", MemberRole::Chief, &MemberRole::ALL, channel);
             for phrase in [
                 "Handle simple, low-risk work directly",
-                "Use Architect for design decisions",
-                "Set contracts early, then start independent workers in parallel on separate paths",
+                "Give each cohesive feature to one worker",
+                "Use Architect only for unclear design decisions or shared contracts",
+                "Have the contract owner write minimal compiling types and stubs so workers start in parallel",
                 "Point informed tasks to spec sections and memory IDs without copying the spec",
                 "Give blind tasks neutral criteria and spec slugs only.",
                 "Linked tasks contribute memory automatically. Save only new decisions.",
@@ -1795,16 +1810,16 @@ mod tests {
                 "{label} missing read-only default:\n{text}"
             );
             assert!(
-                text.contains("When assigned a shared contract")
-                    && text.contains("write the minimal types, interfaces and skeletons needed for parallel work"),
+                text.contains("When asked to unblock parallel workers on a shared contract")
+                    && text.contains("write minimal compiling types, interfaces and stubs directly"),
                 "{label} missing design-artifact authoring guidance:\n{text}"
             );
             assert!(
-                text.contains("Explicit task restrictions always win"),
+                text.contains("within the brief's restrictions"),
                 "{label} missing explicit task restrictions rule:\n{text}"
             );
             assert!(
-                text.contains("Leave implementation to Worker or Frontend"),
+                text.contains("Leave full implementation to Worker or Frontend"),
                 "{label} missing implementation boundary:\n{text}"
             );
         }

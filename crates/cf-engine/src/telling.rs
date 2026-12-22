@@ -12,6 +12,9 @@ use cf_proto::ProgramState;
 use crate::delivery::{may_point, turn_ended, GaveUp, Hold, PaneFacts};
 use crate::unsent::UnsentInput;
 
+/// Message IDs are positive. Zero identifies the one-shot role request without an inbox message.
+pub const ROLE_BOOT_HEAD: i64 = 0;
+
 /// How long a pane that was handed its line by a file has to start a turn.
 pub const DOOR_GRACE_MS: u64 = 10_000;
 /// How long a harness has to start a turn after Enter. All six report work within a second
@@ -141,6 +144,8 @@ enum DeliveryPhase {
     WritingFile { upto: i64, at_ms: u64 },
     /// Handed in via a file or command door; waiting `grace_ms` for a turn to start.
     HandedIn { upto: i64, at_ms: u64, grace_ms: u64, stuck: bool },
+    /// A role request was submitted. Wait for its turn, with no repeat line or Enter.
+    RoleBootSubmitted { until_ms: u64 },
     /// Exhausted Enter retries with no turn started; waiting for person intervention.
     NotStarted,
 }
@@ -673,6 +678,24 @@ impl Telling {
         matches!(self.phase, DeliveryPhase::LineInPrompt { person_entered: false, .. })
     }
 
+    /// The line itself survives mail arriving and cancelling the need for a new role request.
+    pub fn role_boot_in_prompt(&self) -> bool {
+        matches!(self.phase, DeliveryPhase::LineInPrompt { upto: ROLE_BOOT_HEAD, person_entered: false, .. })
+    }
+
+    pub fn role_boot_submitted(&self) -> bool {
+        matches!(self.phase, DeliveryPhase::RoleBootSubmitted { .. })
+    }
+
+    /// Expire even when the link is held. This retires only the wait for a turn, never
+    /// the command door's durable reminder or the need for a verified first read.
+    pub fn expire_role_boot(&mut self, now_ms: u64) {
+        if matches!(self.phase, DeliveryPhase::RoleBootSubmitted { until_ms } if now_ms >= until_ms) {
+            self.phase = DeliveryPhase::Idle;
+            self.forget_told();
+        }
+    }
+
     /// Whether the harness has reported idle, or the end of a turn, since it started.
     pub fn idle_seen(&self) -> bool {
         self.idle_seen
@@ -750,6 +773,7 @@ impl Telling {
     /// waits for it; the name is from when a member read everything at once), `None` when it
     /// has read everything. `door_full` says the door's file is still there, not yet taken.
     pub fn next(&mut self, now_ms: u64, newest: Option<i64>, door_full: bool) -> Step {
+        self.expire_role_boot(now_ms);
         if newest != self.told_upto {
             // Read, given to another, or behind something newer: no retry is owed for it.
             self.call_off_error_retry();
@@ -757,7 +781,9 @@ impl Telling {
         let command_touched = matches!(self.way, Way::Command { .. }) && self.person_touched;
         match self.phase {
             DeliveryPhase::Idle => {}
-            DeliveryPhase::WritingFile { .. } | DeliveryPhase::NotStarted => return Step::Nothing,
+            DeliveryPhase::WritingFile { .. } | DeliveryPhase::RoleBootSubmitted { .. } | DeliveryPhase::NotStarted => {
+                return Step::Nothing;
+            }
             DeliveryPhase::LineInPrompt { upto, at_ms, person_entered } => {
                 let since = now_ms.saturating_sub(at_ms);
                 if person_entered {
@@ -901,6 +927,10 @@ impl Telling {
 
     pub fn enter_pressed(&mut self, now_ms: u64) {
         self.phase = match self.phase {
+            DeliveryPhase::LineInPrompt { upto: ROLE_BOOT_HEAD, .. } => {
+                let grace = if self.turn_seen { TYPED_GRACE_MS } else { TYPED_GRACE_MS.max(self.first_turn_within_ms) };
+                DeliveryPhase::RoleBootSubmitted { until_ms: now_ms.saturating_add(grace) }
+            }
             DeliveryPhase::Entered { upto, first_at_ms, attempts, .. } => {
                 DeliveryPhase::Entered { upto, at_ms: now_ms, first_at_ms, attempts: attempts + 1 }
             }
@@ -969,7 +999,11 @@ impl Telling {
             Way::Typed { .. } | Way::File => DOOR_GRACE_MS,
         };
         self.record_told(upto);
-        self.phase = DeliveryPhase::HandedIn { upto, at_ms: now_ms, grace_ms, stuck: false };
+        self.phase = if upto == ROLE_BOOT_HEAD {
+            DeliveryPhase::RoleBootSubmitted { until_ms: now_ms.saturating_add(grace_ms) }
+        } else {
+            DeliveryPhase::HandedIn { upto, at_ms: now_ms, grace_ms, stuck: false }
+        };
     }
 
     /// Until when the board waits for the pane's first turn to begin, its Enters used up: set
@@ -993,7 +1027,9 @@ impl Telling {
         match self.phase {
             DeliveryPhase::NotStarted => return Some(Hold::ToldNotStarted),
             DeliveryPhase::HandedIn { stuck: true, .. } => return Some(Hold::DoorNotTaken),
-            DeliveryPhase::WritingFile { .. } | DeliveryPhase::HandedIn { stuck: false, .. } => return None,
+            DeliveryPhase::WritingFile { .. }
+            | DeliveryPhase::HandedIn { stuck: false, .. }
+            | DeliveryPhase::RoleBootSubmitted { .. } => return None,
             // Its first turn may still begin: starting, not stuck (whatever else holds it, a
             // question or the person at it, is said first).
             DeliveryPhase::Entered { .. } if !command_touched && self.first_turn_until_ms().is_some() => {
@@ -1112,6 +1148,7 @@ impl Telling {
             DeliveryPhase::HandedIn { at_ms, grace_ms, .. } => {
                 consider(at_ms.saturating_add(grace_ms));
             }
+            DeliveryPhase::RoleBootSubmitted { until_ms } => consider(until_ms),
             DeliveryPhase::Idle | DeliveryPhase::WritingFile { .. } | DeliveryPhase::NotStarted => {}
         }
         if matches!(self.state, Some(ProgramState::Idle | ProgramState::Done))
@@ -1216,6 +1253,37 @@ mod tests {
         let mut telling = Telling::new(way, SETTLE, 0);
         telling.status(0, Some(Idle));
         telling
+    }
+
+    #[test]
+    fn a_silent_role_boot_expires_once_with_the_grace_of_its_door() {
+        let command = Way::Command { enter_after_ms: 300, taken_within_ms: 20_000 };
+        for (way, grace) in [(TYPED, 180_000), (Way::File, DOOR_GRACE_MS), (command, 20_000)] {
+            let mut t = idle(way).with_first_turn_within_ms(180_000);
+            match way {
+                Way::Typed { .. } => {
+                    t.line_typed(700, ROLE_BOOT_HEAD);
+                    t.enter_pressed(1_000);
+                }
+                Way::File => {
+                    t.file_write_started(1_000, ROLE_BOOT_HEAD);
+                    assert!(t.file_write_ended(true));
+                }
+                Way::Command { .. } => {
+                    let token = t.command_started(ROLE_BOOT_HEAD);
+                    assert!(t.command_ended(1_000, token, Outcome::Exit(true)));
+                }
+            }
+            let until = 1_000 + grace;
+            assert_eq!(t.next_deadline_ms(1_000), Some(until));
+            assert_eq!(t.next(until - 1, Some(1), false), Step::Nothing);
+            assert!(!t.at_rest(until - 1));
+            assert_eq!(t.next(until, None, false), Step::Nothing);
+            assert!(t.at_rest(until));
+            assert_eq!(t.next_deadline_ms(until), None);
+            assert_eq!(t.reminder(), way == command);
+            assert_eq!(t.next(until + 1, None, false), Step::Nothing);
+        }
     }
 
     #[test]

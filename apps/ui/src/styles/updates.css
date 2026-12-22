@@ -1,9 +1,10 @@
-/* The window's own updates (`UPD-19`): the lines under the command bar, the menu status dot,
-   and the Updates dialog. Quiet by default, violet for the act. */
+/* Startup notices and the window's own updates (`UPD-19`). */
 
 /* A line under the command bar, at the density of `.host-down`: words, then its buttons,
    wrapping to a second row on a narrow window. */
-.update-banner {
+.update-banner,
+.notice-warning,
+.notice-banner {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
@@ -16,18 +17,24 @@
   font-size: 13px;
   min-width: 0;
 }
-.update-banner strong { color: var(--violet); font-weight: 600; }
+.banner-text strong { color: var(--violet); font-weight: 600; overflow-wrap: anywhere; }
 .update-banner[data-tone="ready"] { border-bottom-color: rgba(110, 231, 183, .3); border-left-color: var(--ok); background: rgba(110, 231, 183, .07); }
 .update-banner[data-tone="ready"] strong { color: var(--ok); }
 .update-banner[data-tone="progress"] { border-left-color: var(--accent); background: rgba(165, 180, 252, .07); border-bottom-color: rgba(165, 180, 252, .25); }
 .update-banner[data-tone="progress"] strong { color: var(--accent); }
-.update-banner[data-tone="notice"] { border-bottom-color: rgba(252, 211, 77, .35); border-left-color: var(--amber); background: rgba(252, 211, 77, .06); }
-.update-banner[data-tone="notice"] strong { color: var(--amber); }
-.update-banner-text { display: inline-flex; flex-wrap: wrap; align-items: baseline; gap: 4px 10px; flex: 1 1 280px; min-width: 0; }
-.update-banner-detail { color: var(--muted); font-size: 12px; overflow-wrap: anywhere; }
-.update-banner-error { color: var(--danger); font-size: 12px; overflow-wrap: anywhere; }
-.update-banner-actions { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 6px; }
-.update-banner-actions :is(.quiet-button, .primary-button) { padding: 3px 10px; }
+.banner-text { display: inline-flex; flex-wrap: wrap; align-items: baseline; gap: 4px 10px; flex: 1 1 280px; min-width: 0; }
+.banner-detail { color: var(--muted); font-size: 12px; overflow-wrap: anywhere; }
+.banner-error { color: var(--danger); font-size: 12px; overflow-wrap: anywhere; }
+.banner-actions { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+.banner-actions :is(.quiet-button, .primary-button) { padding: 3px 10px; }
+.notice-warning,
+.notice-banner[data-tone="notice"] { border-bottom-color: rgba(252, 211, 77, .35); border-left-color: var(--amber); background: rgba(252, 211, 77, .06); }
+.notice-warning .banner-text { color: var(--amber); overflow-wrap: anywhere; }
+:is(.notice-banner, .notice-panel)[data-tone="notice"] strong { color: var(--amber); }
+.notice-panel { gap: 10px; font-size: 13px; }
+.notice-panel .banner-text { display: grid; line-height: 1.48; }
+.notice-status { color: var(--accent); font-size: 12px; overflow-wrap: anywhere; }
+.notice-command { font: 12px var(--mono); color: var(--text); overflow-wrap: anywhere; -webkit-user-select: all; user-select: all; }
 .update-banner-dismiss {
   width: 24px;
   height: 24px;
@@ -54,7 +61,6 @@
 }
 .updates-dot[data-update-state="ready"] { background: var(--ok); box-shadow: 0 0 0 2px rgba(110, 231, 183, .18); }
 .updates-dot[data-update-state="error"] { background: var(--danger); box-shadow: 0 0 0 2px rgba(248, 113, 113, .18); }
-.updates-dot[data-update-state="notice"] { background: var(--amber); box-shadow: 0 0 0 2px rgba(252, 211, 77, .18); }
 
 /* The dialog. */
 .updates-head { display: flex; flex-wrap: wrap; align-items: baseline; gap: 8px 12px; }
@@ -121,7 +127,6 @@
 .updates-caution { margin: 0; font-size: 12px; color: var(--amber); }
 .updates-verified { margin: 0; font-size: 12px; color: var(--muted); }
 .updates-verified code { font: 11px var(--mono); color: var(--text); }
-.updates-path { font: 11px var(--mono); color: var(--text); }
 .updates-bytes { margin: 0; font: 12px var(--mono); color: var(--muted); }
 
 .updates-notes {
@@ -186,6 +191,4 @@
 .updates-blocker-task { font: 11px var(--mono); color: var(--accent); }
 .updates-blocker-reason { margin-left: auto; font: 11px var(--mono); color: var(--amber); }
 
-.updates-notice { gap: 8px; }
-.updates-notice > strong { color: var(--amber); font-size: 13px; }
 .updates-dialog .staff-tools { flex-wrap: wrap; align-items: center; }

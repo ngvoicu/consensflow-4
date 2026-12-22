@@ -16,6 +16,7 @@ import type {
   RemoteProbe,
   UpdateHostOutcome,
 } from "./machines";
+import type { NoticesApi, NoticesSnapshot } from "./notices";
 import type { LocalHostReadinessView, ResumeNoticeView, UpdateSnapshot, UpdatesApi } from "./updates";
 
 type Message = Parameters<Parameters<ShellCalls["connect"]>[0]>[0];
@@ -133,6 +134,21 @@ function subscribe<T>(event: string, onPayload: (payload: T) => void): () => voi
   };
 }
 
+export const noticesApi: NoticesApi = {
+  snapshot() {
+    return invoke<NoticesSnapshot>("notices_snapshot");
+  },
+  dismiss(id, forever) {
+    return invoke<NoticesSnapshot>("notices_dismiss", { id, forever });
+  },
+  runAction(id, action) {
+    return invoke<NoticesSnapshot>("notices_run_action", { id, action });
+  },
+  onChanged(listener) {
+    return listen<NoticesSnapshot>("notices://changed", ({ payload }) => listener(payload));
+  },
+};
+
 /** The window's own updater (`UPD-12`..`UPD-19`). */
 export const tauriUpdates: UpdatesApi = {
   snapshot() {
@@ -164,12 +180,6 @@ export const tauriUpdates: UpdatesApi = {
   },
   openPage(version) {
     return invoke<void>("updates_open_page", { version: version ?? null });
-  },
-  openLocalNetworkSettings() {
-    return invoke<void>("updates_open_local_network_settings");
-  },
-  dismissLocalNetworkNotice() {
-    return invoke<UpdateSnapshot>("updates_dismiss_local_network_notice");
   },
   onChanged(listener) {
     return subscribe<UpdateSnapshot>("updates://changed", listener);

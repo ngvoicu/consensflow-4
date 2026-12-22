@@ -779,6 +779,7 @@ async fn a_conversation_taken_up_without_the_launchs_brief_is_given_it_with_its_
         let briefed = like == "Claude Code";
         live(&rt, key, |pane| {
             assert_eq!((pane.briefed, pane.role_in_harness), (briefed, carries_role), "{like}");
+            assert!(!pane.needs_role_boot, "{like} resumed a board-owned conversation");
             // Its program ends at once: the pane stands for one still running.
             pane.pane_id = "p-stands-for-it".to_owned();
         });

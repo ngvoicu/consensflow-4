@@ -30,6 +30,7 @@ use tokio::sync::{watch, Mutex};
 
 mod link;
 mod machines;
+mod notices;
 #[cfg(feature = "test-door")]
 mod test_door;
 mod updates;
@@ -1095,19 +1096,6 @@ async fn updates_open_page(updates: tauri::State<'_, UpdatesState>, version: Opt
     link::open_link(url).await
 }
 
-/// Opens the macOS settings pane where Local Network access is granted. Once it has opened,
-/// the Local Network notice is taken as seen for this version.
-#[tauri::command]
-async fn updates_open_local_network_settings(updates: tauri::State<'_, UpdatesState>) -> Result<(), String> {
-    let manager = updates.manager()?.clone();
-    tauri::async_runtime::spawn_blocking(move || {
-        updates::local_network::open_local_network_settings(updates::floor::current_macos_major())?;
-        manager.dismiss_local_network_notice().map(drop)
-    })
-    .await
-    .map_err(|why| format!("could not open System Settings: {why}"))?
-}
-
 /// Triggers macOS desktop-control permission registration and opens the matching Privacy &
 /// Security settings pane on this Mac. Only called on explicit user click for the local host.
 #[tauri::command]
@@ -1124,17 +1112,6 @@ async fn desktop_open_screen_recording_settings() -> Result<(), String> {
     tauri::async_runtime::spawn_blocking(updates::local_network::open_screen_recording_settings)
         .await
         .map_err(|why| format!("could not open System Settings: {why}"))?
-}
-
-/// The person has read the Local Network notice: it is not shown again for this version.
-#[tauri::command]
-async fn updates_dismiss_local_network_notice(
-    updates: tauri::State<'_, UpdatesState>,
-) -> Result<UpdateSnapshot, String> {
-    let manager = updates.manager()?.clone();
-    tauri::async_runtime::spawn_blocking(move || manager.dismiss_local_network_notice())
-        .await
-        .map_err(|why| format!("the notice could not be dismissed: {why}"))?
 }
 
 /// Emits every changed update snapshot to the pages. A closed window is not an error worth more
@@ -1276,7 +1253,7 @@ fn main() -> ExitCode {
     let host_program = env
         .path("CF4_HOST_BIN")
         .or_else(|| host_beside(std::env::current_exe().ok()?.parent()?, std::env::consts::EXE_SUFFIX));
-    let updates_state = UpdatesState::start(&env, cf_home.clone(), earlier_run);
+    let updates_state = UpdatesState::start(&env, cf_home.clone());
     if let Err(why) = updates_state.manager() {
         let _ = writeln!(std::io::stderr(), "consensflow4: {why}");
     }
@@ -1298,6 +1275,7 @@ fn main() -> ExitCode {
         .plugin(tauri_plugin_dialog::init())
         .manage(shell)
         .manage(updates_state)
+        .manage(notices::NoticesState::new(env.clone(), earlier_run))
         .on_menu_event(move |app, event| match event.id().as_ref() {
             "stop_local_host" => {
                 let sock = menu_socket.clone();
@@ -1338,10 +1316,11 @@ fn main() -> ExitCode {
                 updates_download,
                 updates_install,
                 updates_open_page,
-                updates_open_local_network_settings,
+                notices::notices_snapshot,
+                notices::notices_dismiss,
+                notices::notices_run_action,
                 desktop_open_control_permission_settings,
                 desktop_open_screen_recording_settings,
-                updates_dismiss_local_network_notice,
                 updates_readiness,
                 updates_pause_and_install,
                 updates_take_resume_notice,
@@ -1351,6 +1330,7 @@ fn main() -> ExitCode {
             .setup(move |app| {
                 let _ = attach_host_menu(app);
                 attach_updates_listener(app);
+                notices::start(app);
                 #[cfg(windows)]
                 attach_windows_session_end(app);
                 if let Some(at) = at {
@@ -1384,10 +1364,11 @@ fn main() -> ExitCode {
             updates_download,
             updates_install,
             updates_open_page,
-            updates_open_local_network_settings,
+            notices::notices_snapshot,
+            notices::notices_dismiss,
+            notices::notices_run_action,
             desktop_open_control_permission_settings,
             desktop_open_screen_recording_settings,
-            updates_dismiss_local_network_notice,
             updates_readiness,
             updates_pause_and_install,
             updates_take_resume_notice,
@@ -1396,6 +1377,7 @@ fn main() -> ExitCode {
         .setup(|app| {
             let _ = attach_host_menu(app);
             attach_updates_listener(app);
+            notices::start(app);
             #[cfg(windows)]
             attach_windows_session_end(app);
             Ok(())

@@ -4,8 +4,7 @@
 //!
 //! What the window's commands (`UPD-12`, in `main.rs`) need and is tested without a window lives
 //! here: the [`UpdatesState`] they share, the release page of a version, and the channels a
-//! person may choose. The Mac installer, its relaunch and the Local Network notice have modules
-//! of their own.
+//! person may choose. The Mac installer and its relaunch have modules of their own.
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -58,21 +57,9 @@ pub struct UpdatesState {
 impl UpdatesState {
     /// The updater of the running window, reading the `test-door` fixture from `env` in
     /// `test-door` builds only. A window with no home folder, a refused fixture, or no TLS has
-    /// no updater; it says why on every command. `earlier_run` is
-    /// [`local_network::detect_earlier_run`], read before the host could create its board: with
-    /// it, the macOS Local Network notice is shown once for this version.
-    pub fn start(env: &Env, cf_home: Option<PathBuf>, earlier_run: bool) -> Self {
+    /// no updater; it says why on every command.
+    pub fn start(env: &Env, cf_home: Option<PathBuf>) -> Self {
         let manager = config_for(env, cf_home).and_then(UpdateManager::with_https);
-        if let Ok(manager) = &manager {
-            let current = manager.snapshot().current_version;
-            let seen = manager.local_network_notice_seen_version();
-            manager.set_local_network_notice(local_network::local_network_notice_for(
-                floor::current_macos_major(),
-                earlier_run,
-                &current,
-                seen.as_deref(),
-            ));
-        }
         Self::with_manager(manager)
     }
 
@@ -314,7 +301,6 @@ mod tests {
             polling_enabled: false,
             auto_poll: false,
             in_app_supported: false,
-            local_network_notice: None,
             last_checked_ms: None,
             backoff_until_ms: None,
             swapped: false,

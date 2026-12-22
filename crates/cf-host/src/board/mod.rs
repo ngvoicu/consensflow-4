@@ -265,6 +265,8 @@ struct LivePane {
     error_seq: u64,
     /// Whether the session it is in has been given the member's role text.
     briefed: bool,
+    /// Ask for one inbox read if this new or imported session starts without a role or mail.
+    needs_role_boot: bool,
     /// Whether its harness carries the role text itself, from its launch, into every session it
     /// begins in this terminal (`LaunchSpec::briefed`): set as it starts, and kept while it runs.
     /// A terminal whose harness does not is briefed again with its first read after a session

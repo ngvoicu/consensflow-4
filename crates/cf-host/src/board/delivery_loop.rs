@@ -1,4 +1,5 @@
 use super::*;
+use cf_engine::telling::ROLE_BOOT_HEAD;
 use member_link::{FirstEvent, LinkState};
 
 /// Bound under the turn when a lost link is taken. The cleanup job cannot
@@ -19,10 +20,10 @@ enum MayStep {
 /// The same read-only gate protects reservation, timers and missed-read accounting.
 /// Telling::next can retire a delivery even when it returns Nothing.
 fn may_step(live: &LivePane) -> MayStep {
-    let Some(link) = &live.link else { return MayStep::Ordinary };
     if live.telling.prompt_held() {
         return MayStep::Hold;
     }
+    let Some(link) = &live.link else { return MayStep::Ordinary };
     match live.first {
         FirstAttempt::NotNeeded | FirstAttempt::Done if link.ready() => MayStep::Ordinary,
         FirstAttempt::Unused if link.state == LinkState::Pending => MayStep::FirstOnly,
@@ -47,10 +48,11 @@ fn first_step_fits(first: FirstAttempt, step: &Step) -> bool {
 /// abandon an owed line. A retired grant or task can never authorize it.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Launch {
-    Current,
-    /// Of what the store says, its member's rest alone is in the way: until then, by the
-    /// board's clock.
-    Resting(EpochMs),
+    /// A deferred switch waits for an untouched boot line. A cooldown always holds it.
+    Current {
+        switch_pending: bool,
+        rests_until: Option<EpochMs>,
+    },
     Held,
     Invalid,
 }
@@ -63,9 +65,8 @@ pub(super) struct RecordedWrites {
 }
 
 impl LivePane {
-    fn first_eligible(&self, now: UptimeMs, head: i64) -> bool {
-        self.supports_mcp
-            && !self.has_read
+    fn idle_before_first_read(&self) -> bool {
+        !self.has_read
             && self.read_this_turn.is_none()
             && self.early_read.is_none()
             && self.submitted_after.is_none()
@@ -73,7 +74,14 @@ impl LivePane {
             && !self.quota_recover_on_unread
             && !self.telling.in_turn()
             && matches!(self.telling.state(), Some(ProgramState::Idle | ProgramState::Done))
-            && self.telling.held(now.as_u64(), Some(head)).is_none()
+    }
+
+    fn first_eligible(&self, now: UptimeMs, head: i64) -> bool {
+        self.supports_mcp && self.idle_before_first_read() && self.telling.held(now.as_u64(), Some(head)).is_none()
+    }
+
+    fn role_boot_ready(&self, now: UptimeMs) -> bool {
+        self.needs_role_boot && !self.had_person_input && self.idle_before_first_read() && self.is_at_rest(now)
     }
 
     /// Whether its board link is lost, and ending this terminal now would cut nothing: its
@@ -106,6 +114,13 @@ impl LivePane {
     fn person_keys(&mut self, now: UptimeMs, bytes: &[u8]) -> Option<EarlyRead> {
         self.had_person_input = true;
         let waiting = self.telling.line_waits_for_enter();
+        let enter_alone = cf_engine::unsent::is_enter_alone(bytes);
+        let untouched_boot = self.telling.role_boot_in_prompt() && !self.telling.prompt_held();
+        if untouched_boot && !enter_alone {
+            // The person now owns the partially edited line, even after the quiet period.
+            self.telling.hold_prompt();
+        }
+        self.needs_role_boot = false;
         let early = self.early_read.filter(|read| read.next_line && waiting);
         let prompt = self.telling.state() != Some(ProgramState::Blocked);
         let first = match self.first {
@@ -117,7 +132,11 @@ impl LivePane {
             self.telling.hold_prompt();
         }
         self.telling.keys(now.as_u64(), bytes);
-        let entered = waiting && !self.telling.line_waits_for_enter() && cf_engine::unsent::is_enter_alone(bytes);
+        let entered = waiting && !self.telling.line_waits_for_enter() && enter_alone;
+        if untouched_boot && entered {
+            // The person's Enter starts the same one-shot grace as the board's.
+            self.telling.enter_pressed(now.as_u64());
+        }
         if let Some((line, owned)) = first {
             let submitted = owned && entered;
             self.first_event(FirstEvent::PromptWrite { line, entered: submitted.then_some(now) });
@@ -228,7 +247,7 @@ impl BoardRuntime {
                 let may_restart = live.link.as_ref().is_some_and(|link| matches!(link.state, LinkState::Lost(_)))
                     && slot.link_incident.is_some_and(|incident| !incident.relaunched);
                 let wants_rest = slot.change_at_rest || may_restart || pending_rest_keys.contains(key);
-                if held && !wants_rest {
+                if held && !wants_rest && !live.telling.role_boot_submitted() {
                     continue;
                 }
                 if let Some(deadline_ms) = live.telling.next_deadline_ms(pass_now.as_u64()) {
@@ -782,6 +801,9 @@ impl BoardRuntime {
         let run = {
             let mut slots = self.slots();
             let slot = slots.entry(key).or_default();
+            if let Some(live) = slot.live.as_mut().filter(|_| newest.is_some()) {
+                live.needs_role_boot = false;
+            }
             if newest <= slot.newest_seen || waiting(slot) {
                 return;
             }
@@ -831,6 +853,11 @@ impl BoardRuntime {
         self.run_due_retries();
         self.write_down_those_in_a_turn();
         let now = self.uptime_ms();
+        // A lost link can already be due when this wait expires. Both recovery and
+        // deferred changes must see the pane at rest on this same pass.
+        for live in self.slots().values_mut().filter_map(|slot| slot.live.as_mut()) {
+            live.telling.expire_role_boot(now.as_u64());
+        }
         self.links_due(now);
         // Expired operation receipts: on the first pass, then once an hour of uptime.
         self.prune_receipts_when_due();
@@ -921,6 +948,21 @@ impl BoardRuntime {
                     self.start_for(key);
                 }
                 self.tell_of_what_did_not_arrive(key);
+            }
+        }
+        // A new pane may need its first read even with no mail. The normal delivery
+        // path above cancels this request as soon as it sees a queued message.
+        let boots: Vec<_> = self
+            .slots()
+            .iter()
+            .filter_map(|(&key, slot)| {
+                let live = slot.live.as_ref()?;
+                (live.needs_role_boot || live.telling.role_boot_in_prompt()).then_some(key)
+            })
+            .collect();
+        for key in boots {
+            if !recovering.contains(&key) {
+                self.step(key);
             }
         }
     }
@@ -1035,15 +1077,15 @@ impl BoardRuntime {
             || !matches!(ledger.project(member.project_id), Ok(Some(_)))
             || self.task_awaits_recovery(key)
             || ledger.stop_unproven(key.member, key.task).unwrap_or(true)
-            || !matches!(ledger.switch_of(key.member), Ok(None))
             || !matches!(ledger.turn_under_way(key.member), Ok(None))
         {
             return Launch::Held;
         }
-        match self.board.active_cooldown(key.member) {
-            Ok(None) => Launch::Current,
-            Ok(Some(rest)) => Launch::Resting(EpochMs::from_raw(rest.until_ms)),
-            Err(_) => Launch::Held,
+        let Ok(switch) = ledger.switch_of(key.member) else { return Launch::Held };
+        let Ok(rest) = self.board.active_cooldown(key.member) else { return Launch::Held };
+        Launch::Current {
+            switch_pending: switch.is_some(),
+            rests_until: rest.map(|rest| EpochMs::from_raw(rest.until_ms)),
         }
     }
 
@@ -1158,7 +1200,9 @@ impl BoardRuntime {
             return;
         }
         let sibling = self.sibling_owns_turn(key).unwrap_or(true);
-        let newest = if sibling { None } else { self.next_unread(key) };
+        // A failed lookup is not evidence that the inbox is empty.
+        let Ok(head) = self.board.next_unread(key.member, key.task) else { return };
+        let mut newest = if sibling { None } else { head };
         let reminder_standing = match self.board.ledger().reminder_of(key.member, key.task) {
             Ok(row) => row.is_some(),
             Err(err) => {
@@ -1193,20 +1237,37 @@ impl BoardRuntime {
                 }
                 return;
             }
+            // A change waits for rest. Finish the untouched line already in the prompt
+            // before that change, even if real mail has since taken priority.
+            let boot_in_prompt = live.telling.role_boot_in_prompt();
+            let first_held = self.closing.load(std::sync::atomic::Ordering::SeqCst)
+                || slot.stop_guard.is_some()
+                || slot.start_as_new
+                || (slot.change_at_rest && !boot_in_prompt)
+                || sibling;
+            if head.is_some() {
+                live.needs_role_boot = false;
+            }
+            if boot_in_prompt {
+                if first_held || live.had_person_input || live.telling.reminder() {
+                    return;
+                }
+                newest = Some(ROLE_BOOT_HEAD);
+            } else if live.needs_role_boot {
+                if first_held || !live.role_boot_ready(now) || live.telling.reminder() {
+                    return;
+                }
+                newest = Some(ROLE_BOOT_HEAD);
+            }
             let first = match may_step(live) {
                 MayStep::Hold => return,
                 MayStep::Ordinary => false,
                 MayStep::FirstOnly => {
-                    let rests_until = match launch {
-                        Some(Launch::Current) => None,
-                        Some(Launch::Resting(until)) => Some(until),
-                        _ => return,
+                    let Some(Launch::Current { switch_pending, rests_until }) = launch else {
+                        return;
                     };
-                    if self.closing.load(std::sync::atomic::Ordering::SeqCst)
-                        || slot.stop_guard.is_some()
-                        || slot.start_as_new
-                        || slot.change_at_rest
-                        || sibling
+                    if first_held
+                        || (switch_pending && !boot_in_prompt)
                         || !newest.is_some_and(|head| live.first_eligible(now, head))
                     {
                         return;
@@ -1225,7 +1286,11 @@ impl BoardRuntime {
             if sibling && !live.telling.line_waits_for_enter() {
                 return;
             }
-            let pointer = text::pointer(live.supports_mcp);
+            let pointer = if newest == Some(ROLE_BOOT_HEAD) {
+                text::role_boot(live.supports_mcp)
+            } else {
+                text::pointer(live.supports_mcp)
+            };
             let before = live.telling.clone();
             let read_before = live.read_this_turn.clone();
             let early_before = live.early_read;
@@ -1305,6 +1370,7 @@ impl BoardRuntime {
                     }
                     Step::PressEnter => {
                         live.telling.enter_pressed(now.as_u64());
+                        live.needs_role_boot = false;
                         Write::Enter(self.panes.get(&live.pane_id))
                     }
                     Step::HandIn { upto } => {
@@ -1313,6 +1379,7 @@ impl BoardRuntime {
                         };
                         let path = path.clone();
                         live.telling.file_write_started(now.as_u64(), upto);
+                        live.needs_role_boot = false;
                         if early_before.is_none() {
                             live.read_this_turn = None;
                         }
@@ -1379,6 +1446,7 @@ impl BoardRuntime {
                         || live.telling.selection() != pending.selection
                         || !live.telling.thread_fresh()
                         || live.telling.reminder()
+                        || (pending.upto == ROLE_BOOT_HEAD && !live.role_boot_ready(now))
                         || !run_link_ok(live, pending.first)
                     {
                         return None;
@@ -1410,6 +1478,7 @@ impl BoardRuntime {
                         !writes.fail
                     });
                     let token = live.telling.command_started(pending.upto);
+                    live.needs_role_boot = false;
                     live.telling.reminder_unresolved(true);
                     live.dispatch = Some(Dispatch {
                         token,

@@ -348,6 +348,7 @@ impl InboxRead {
         live.session_used = true;
         live.has_read = true;
         live.briefed = true;
+        live.needs_role_boot = false;
         live.brief_revision = self.brief_revision;
         live.rules_owed = self.rules_owed;
         if self.brought.as_ref().and_then(Brought::kept).is_some() {
@@ -1586,6 +1587,7 @@ impl BoardRuntime {
                 if let Some(live) = live.filter(|live| Some(live.grant.as_str()) == pass) {
                     live.brief_revision = *revision;
                     live.briefed = true;
+                    live.needs_role_boot = false;
                     live.rules_owed = changes.rules_owed;
                 }
             }

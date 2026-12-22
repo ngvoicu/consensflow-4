@@ -3255,6 +3255,7 @@ impl BoardRuntime {
                 error_check: false,
                 error_seq: 0,
                 briefed: spec.briefed && !(took_up.is_some() && harness.keeps_first_role_when_taken_up()),
+                needs_role_boot: !spec.briefed && (took_up.is_none() || imported.is_some()),
                 role_in_harness: spec.briefed,
                 brief_revision,
                 launch_revision: brief_revision,

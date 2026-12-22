@@ -1,14 +1,6 @@
-//! The macOS Local Network notice (`UPD-14`): once per version, after the window has been
-//! updated on macOS 15 or later, it says that macOS may ask again before ConsensFlow 4 reaches
-//! machines on the local network (an SSH host on the LAN), and where that is turned on.
-//!
-//! [`local_network_notice_for`] decides, purely, from the Mac's major version, whether this
-//! home folder was used before ([`detect_earlier_run`], read before the host can create its
-//! board), the running version and the version the notice was last seen for.
+//! The macOS privacy panes and the earlier-run markers used by startup notices.
 
 use std::path::Path;
-
-use super::manager::LocalNetworkNotice;
 
 /// The Local Network privacy pane, on macOS 15 to 26.
 pub const LOCAL_NETWORK_PANE: &str = "x-apple.systempreferences:com.apple.preference.security?Privacy_LocalNetwork";
@@ -18,7 +10,7 @@ pub const SECURITY_PANE: &str = "x-apple.systempreferences:com.apple.preference.
 pub const MANUAL_PATH: &str = "System Settings → Privacy & Security → Local Network";
 
 /// The first macOS with Local Network privacy for apps.
-const FIRST_LOCAL_NETWORK_MACOS: u32 = 15;
+pub const FIRST_LOCAL_NETWORK_MACOS: u32 = 15;
 /// The last macOS whose `Privacy_LocalNetwork` anchor is known to open the right list.
 const LAST_ANCHORED_MACOS: u32 = 26;
 
@@ -32,38 +24,6 @@ pub fn local_network_settings_url(macos_major: Option<u32>) -> &'static str {
         Some(major) if (FIRST_LOCAL_NETWORK_MACOS..=LAST_ANCHORED_MACOS).contains(&major) => LOCAL_NETWORK_PANE,
         _ => SECURITY_PANE,
     }
-}
-
-/// The notice to show, if any: only on macOS 15 or later, only when this home folder was used
-/// before (a first install is not an upgrade), and only until it has been seen for
-/// `current_version`.
-pub fn local_network_notice_for(
-    macos_major: Option<u32>,
-    earlier_run: bool,
-    current_version: &str,
-    seen_version: Option<&str>,
-) -> Option<LocalNetworkNotice> {
-    let major = macos_major.filter(|major| *major >= FIRST_LOCAL_NETWORK_MACOS)?;
-    if !earlier_run || seen_version == Some(current_version) {
-        return None;
-    }
-    let settings_url = local_network_settings_url(Some(major));
-    let where_to = if settings_url == LOCAL_NETWORK_PANE {
-        format!("turn ConsensFlow 4 on in {MANUAL_PATH}")
-    } else {
-        format!("open Privacy & Security, choose Local Network, and turn ConsensFlow 4 on ({MANUAL_PATH})")
-    };
-    Some(LocalNetworkNotice {
-        version: current_version.to_owned(),
-        title: "Local Network access after this update".to_owned(),
-        body: format!(
-            "ConsensFlow 4 was updated to {current_version}. macOS may ask again, or quietly refuse, before \
-             ConsensFlow 4 reaches machines on your local network, such as an SSH host on your LAN. If a \
-             connection to one fails, {where_to}."
-        ),
-        settings_url: settings_url.to_owned(),
-        manual_path: MANUAL_PATH.to_owned(),
-    })
 }
 
 /// Whether ConsensFlow 4 has run with `cf_home` before. Read it before anything (the host
@@ -152,8 +112,6 @@ pub fn open_screen_recording_settings() -> Result<(), String> {
 mod tests {
     use super::*;
 
-    const V: &str = "4.0.0-alpha.7";
-
     #[test]
     fn the_pane_depends_on_the_macos_version() {
         assert_eq!(local_network_settings_url(Some(15)), LOCAL_NETWORK_PANE);
@@ -161,50 +119,6 @@ mod tests {
         assert_eq!(local_network_settings_url(Some(27)), SECURITY_PANE);
         assert_eq!(local_network_settings_url(Some(14)), SECURITY_PANE);
         assert_eq!(local_network_settings_url(None), SECURITY_PANE);
-    }
-
-    #[test]
-    fn no_notice_before_macos_15_or_when_unknown() {
-        assert_eq!(local_network_notice_for(Some(14), true, V, None), None);
-        assert_eq!(local_network_notice_for(Some(11), true, V, None), None);
-        assert_eq!(local_network_notice_for(None, true, V, None), None);
-    }
-
-    #[test]
-    fn no_notice_on_a_first_install() {
-        assert_eq!(local_network_notice_for(Some(15), false, V, None), None);
-        assert_eq!(local_network_notice_for(Some(27), false, V, Some("4.0.0-alpha.6")), None);
-    }
-
-    #[test]
-    fn macos_15_to_26_open_the_local_network_list() {
-        for major in [15, 20, 26] {
-            let notice = local_network_notice_for(Some(major), true, V, None).expect("a notice");
-            assert!(notice.settings_url.ends_with("?Privacy_LocalNetwork"), "{major}");
-            assert_eq!(notice.settings_url, LOCAL_NETWORK_PANE);
-            assert_eq!(notice.version, V);
-            assert_eq!(notice.manual_path, MANUAL_PATH);
-            assert!(notice.body.contains(MANUAL_PATH));
-            assert!(notice.body.contains("SSH"));
-        }
-    }
-
-    #[test]
-    fn macos_27_and_later_open_privacy_and_security_and_say_the_way() {
-        for major in [27, 30] {
-            let notice = local_network_notice_for(Some(major), true, V, None).expect("a notice");
-            assert_eq!(notice.settings_url, "x-apple.systempreferences:com.apple.preference.security");
-            assert!(!notice.settings_url.contains("Privacy_LocalNetwork"));
-            assert_eq!(notice.manual_path, "System Settings → Privacy & Security → Local Network");
-            assert!(notice.body.contains("choose Local Network"));
-        }
-    }
-
-    #[test]
-    fn the_notice_is_shown_once_per_version() {
-        assert_eq!(local_network_notice_for(Some(15), true, V, Some(V)), None);
-        assert!(local_network_notice_for(Some(15), true, V, Some("4.0.0-alpha.6")).is_some());
-        assert!(local_network_notice_for(Some(27), true, V, Some("4.0.0-alpha.6")).is_some());
     }
 
     #[test]

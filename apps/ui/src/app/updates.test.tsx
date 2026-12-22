@@ -2,8 +2,7 @@
 // The window's own updater UI (`UPD-19`, tested by `UPD-20`): every phase of the Updates dialog
 // and the banner, channel switching and a broken preference, per-version dismissal (with and
 // without session storage), the `.shell-banners` stack, the host handoff and its blockers, every
-// install kind, the quiet polling timers, the local "Restart local host" control, the macOS
-// Local Network notice and the resume toast.
+// install kind, the quiet polling timers, the local "Restart local host" control and the resume toast.
 
 import { act, type ReactNode, useState } from "react";
 import { createRoot, type Root } from "react-dom/client";
@@ -11,6 +10,7 @@ import { afterEach, beforeEach, describe, expect, it, type Mock, vi } from "vite
 import type { HostResponse } from "../bindings/HostResponse";
 import type { Link, LinkState } from "../host/link";
 import type { LocalHostRestartOutcome, MachinesApi, MachinesState } from "../host/machines";
+import type { NoticesApi } from "../host/notices";
 import {
   dismissVersion,
   FIRST_QUIET_CHECK_MS,
@@ -19,7 +19,6 @@ import {
   type InstallKind,
   isVersionDismissed,
   type LocalHostReadinessView,
-  type LocalNetworkNotice,
   nextQuietDelay,
   QUIET_CHECK_INTERVAL_MS,
   type ResumeNoticeView,
@@ -31,7 +30,7 @@ import {
 import { App } from "./App";
 import { MachineSettingsDialog } from "./dialogs/MachineSettingsDialog";
 import { UpdatesDialog, versionFromPageUrl } from "./dialogs/UpdatesDialog";
-import { osFamily, showsUpdateBanner, showsUpdatesBanners, UpdatesBanner } from "./UpdatesBanner";
+import { osFamily, showsUpdateBanner, UpdatesBanner } from "./UpdatesBanner";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 HTMLDialogElement.prototype.showModal ??= function (this: HTMLDialogElement) {
@@ -117,13 +116,6 @@ function button(within: ParentNode, text: string): HTMLButtonElement {
 const SHA = "3f9a2c7d1e5b8a0f4c6d2e9b7a1c3e5f7092d4b6a8c0e2f4a6b8c0d2e4f6a8b0";
 const PAGE = "https://github.com/ngvoicu/consensflow-4/releases/tag/v4.0.0-alpha.7";
 const MAC: InstallKind = { kind: "macAppWritable", bundlePath: "/Applications/ConsensFlow 4.app" };
-const NOTICE: LocalNetworkNotice = {
-  version: "4.0.0-alpha.6",
-  title: "Allow ConsensFlow 4 on your local network",
-  body: "macOS asks once whether ConsensFlow 4 may reach machines on your network.",
-  settingsUrl: "x-apple.systempreferences:com.apple.preference.security?Privacy_LocalNetwork",
-  manualPath: "Privacy & Security › Local Network",
-};
 
 function available(over: Partial<Extract<UpdatePhase, { kind: "available" }>> = {}): UpdatePhase {
   return {
@@ -166,7 +158,6 @@ function snap(over: Partial<UpdateSnapshot> = {}): UpdateSnapshot {
     pollingEnabled: true,
     autoPoll: true,
     inAppSupported: true,
-    localNetworkNotice: null,
     lastCheckedMs: Date.UTC(2026, 11, 6, 9, 30),
     backoffUntilMs: null,
     swapped: false,
@@ -218,8 +209,6 @@ function stubUpdates(first: UpdateSnapshot, over: Partial<UpdatesApi> = {}): Stu
     readiness: vi.fn(async () => readinessView()),
     takeResumeNotice: vi.fn(async () => null),
     openPage: vi.fn(async () => undefined),
-    openLocalNetworkSettings: vi.fn(async () => undefined),
-    dismissLocalNetworkNotice: vi.fn(async () => keep({ ...current, localNetworkNotice: null })),
     onChanged: vi.fn((listener: (s: UpdateSnapshot) => void) => {
       changed.add(listener);
       return () => changed.delete(listener);
@@ -369,7 +358,6 @@ describe("update helpers", () => {
     expect(updateBadge(snap({ phase: ready() }))).toBe("ready");
     expect(updateBadge(snap({ swapped: true }))).toBe("ready");
     expect(updateBadge(snap({ preferenceProblem: "bad JSON", phase: available() }))).toBe("error");
-    expect(updateBadge(snap({ localNetworkNotice: NOTICE }))).toBe("notice");
   });
 
   it("waits 10 s first, then about 6 h with jitter, longer when the feed backs off, never past a timer's limit", () => {
@@ -448,7 +436,7 @@ describe("Updates dialog phases", () => {
     expect(updates.openPage).toHaveBeenCalledWith("4.0.0-alpha.7");
 
     const banner = await mount(
-      <UpdatesBanner updates={updates} snapshot={snap({ phase })} dismissed={null} onDismiss={() => undefined} onOpenDialog={() => undefined} />,
+      <UpdatesBanner updates={updates} snapshot={snap({ phase })} onDismiss={() => undefined} onOpenDialog={() => undefined} />,
     );
     expect(banner.textContent).toContain("Requires macOS 14.0.");
     expect(buttons(banner, "Download update")).toHaveLength(0);
@@ -475,7 +463,7 @@ describe("Updates dialog phases", () => {
     expect(buttons(el, "Check for updates")).toHaveLength(0);
 
     const banner = await mount(
-      <UpdatesBanner updates={updates} snapshot={snap({ phase })} dismissed={null} onDismiss={() => undefined} onOpenDialog={() => undefined} />,
+      <UpdatesBanner updates={updates} snapshot={snap({ phase })} onDismiss={() => undefined} onOpenDialog={() => undefined} />,
     );
     expect(banner.querySelector(".update-banner")?.getAttribute("data-tone")).toBe("progress");
     expect(banner.textContent).toContain("Downloading 4.0.0-alpha.7…");
@@ -525,7 +513,6 @@ describe("Updates dialog phases", () => {
       <UpdatesBanner
         updates={updates}
         snapshot={snap({ phase: ready({ installError: "The disk is full." }) })}
-        dismissed={null}
         onDismiss={() => undefined}
         onOpenDialog={() => undefined}
       />,
@@ -545,7 +532,7 @@ describe("Updates dialog phases", () => {
     expect(buttons(el, "Install and restart")).toHaveLength(0);
 
     const banner = await mount(
-      <UpdatesBanner updates={updates} snapshot={snap({ phase })} dismissed={null} onDismiss={() => undefined} onOpenDialog={() => undefined} />,
+      <UpdatesBanner updates={updates} snapshot={snap({ phase })} onDismiss={() => undefined} onOpenDialog={() => undefined} />,
     );
     expect(banner.textContent).toContain("Replacing the app bundle…");
     expect(banner.querySelector("button")).toBeNull();
@@ -564,7 +551,7 @@ describe("Updates dialog phases", () => {
     expect(buttons(el, "Download update")).toHaveLength(0);
 
     const banner = await mount(
-      <UpdatesBanner updates={updates} snapshot={swapped} dismissed={null} onDismiss={() => undefined} onOpenDialog={() => undefined} />,
+      <UpdatesBanner updates={updates} snapshot={swapped} onDismiss={() => undefined} onOpenDialog={() => undefined} />,
     );
     expect(banner.textContent).toContain("Update 4.0.0-alpha.7 installed — restart ConsensFlow 4.");
     expect(banner.querySelector(".update-banner")?.getAttribute("data-tone")).toBe("ready");
@@ -663,7 +650,7 @@ async function mountApp(updates: UpdatesApi | undefined, link: StubLink = stubLi
 }
 
 function updateLine(el: ParentNode): HTMLElement | null {
-  return el.querySelector<HTMLElement>('.update-banner:not([data-tone="notice"])');
+  return el.querySelector<HTMLElement>(".update-banner");
 }
 
 describe("per-version dismissal", () => {
@@ -716,9 +703,8 @@ describe("per-version dismissal", () => {
   });
 
   it("the helpers agree with the banner rules", () => {
-    expect(showsUpdatesBanners(null, null)).toBe(false);
-    expect(showsUpdatesBanners(snap(), null)).toBe(false);
-    expect(showsUpdatesBanners(snap({ localNetworkNotice: NOTICE }), null)).toBe(true);
+    expect(showsUpdateBanner(null, null)).toBe(false);
+    expect(showsUpdateBanner(snap(), null)).toBe(false);
     expect(showsUpdateBanner(snap({ phase: available() }), null)).toBe(true);
     expect(showsUpdateBanner(snap({ phase: available() }), "4.0.0-alpha.7")).toBe(false);
     expect(showsUpdateBanner(snap({ phase: ready() }), "4.0.0-alpha.7")).toBe(true);
@@ -731,8 +717,21 @@ describe("per-version dismissal", () => {
 describe(".shell-banners", () => {
   it("stacks the host line, the update line and the Local Network notice in one container", async () => {
     const link = stubLink({ kind: "noHost", why: "Nothing answers on the socket.", reason: "stopped" });
-    const updates = stubUpdates(snap({ phase: available(), localNetworkNotice: NOTICE }));
-    const el = await mountApp(updates, link);
+    const updates = stubUpdates(snap({ phase: available() }));
+    const notices: NoticesApi = {
+      snapshot: async () => ({
+        revision: 0,
+        notices: [{
+          id: "macos-local-network", surface: "banner", cadence: "oncePerVersion", tone: "notice",
+          title: "Local Network", detail: "Allow access in System Settings.", commandHint: null,
+          busy: false, statusText: null, error: null, actions: [],
+        }],
+      }),
+      onChanged: async () => () => undefined,
+      dismiss: vi.fn(),
+      runAction: vi.fn(),
+    };
+    const el = await mount(<App link={link} updates={updates} notices={notices} />);
     const stacks = el.querySelectorAll(".shell-banners");
     expect(stacks).toHaveLength(1);
     const children = [...(stacks[0] as HTMLElement).children];
@@ -741,8 +740,10 @@ describe(".shell-banners", () => {
     expect(children[0]?.textContent).toContain("The host is not running.");
     expect(children[1]?.matches('.update-banner[data-tone="offer"]')).toBe(true);
     expect(children[1]?.textContent).toContain("4.0.0-alpha.7 is available");
-    expect(children[2]?.matches('.update-banner[data-tone="notice"]')).toBe(true);
-    expect(children[2]?.textContent).toContain(NOTICE.title);
+    expect(children[2]?.matches('.notice-banner[data-tone="notice"]')).toBe(true);
+    expect(children[2]?.textContent).toContain("Local Network");
+    await act(async () => updates.emitOpenDialog());
+    expect(el.querySelector(".updates-dialog")?.textContent).not.toContain("Local Network");
   });
 
   it("is absent when nothing is to be said", async () => {
@@ -794,7 +795,7 @@ describe("host handoff", () => {
     // The banner sends the person to the dialog rather than installing blind.
     const opened = vi.fn();
     const banner = await mount(
-      <UpdatesBanner updates={updates} snapshot={incompatible} dismissed={null} onDismiss={() => undefined} onOpenDialog={opened} />,
+      <UpdatesBanner updates={updates} snapshot={incompatible} onDismiss={() => undefined} onOpenDialog={opened} />,
     );
     await click(button(banner, "Pause projects, update & restart"));
     expect(opened).toHaveBeenCalledTimes(1);
@@ -883,7 +884,7 @@ describe("install kinds", () => {
     expect(updates.openPage).toHaveBeenCalledWith("4.0.0-alpha.7");
 
     const banner = await mount(
-      <UpdatesBanner updates={updates} snapshot={s} dismissed={null} onDismiss={() => undefined} onOpenDialog={() => undefined} />,
+      <UpdatesBanner updates={updates} snapshot={s} onDismiss={() => undefined} onOpenDialog={() => undefined} />,
     );
     expect(banner.textContent).toContain("Move ConsensFlow 4 to Applications to update it here.");
     expect(buttons(banner, "Download update")).toHaveLength(0);
@@ -1147,43 +1148,8 @@ describe("Restart local host", () => {
 });
 
 // ---------------------------------------------------------------------------------------------
-// 10. Local Network notice, resume toast, entry points
+// 10. Resume toast, entry points
 // ---------------------------------------------------------------------------------------------
-
-describe("Local Network notice", () => {
-  it("the banner opens System Settings, shows a refusal inline, and dismisses", async () => {
-    const updates = stubUpdates(snap({ localNetworkNotice: NOTICE }), {
-      openLocalNetworkSettings: async () => Promise.reject("System Settings did not open."),
-    });
-    const el = await mountApp(updates);
-    const line = el.querySelector<HTMLElement>('.update-banner[data-tone="notice"]');
-    expect(line?.textContent).toContain(`${NOTICE.title}.`);
-    expect(line?.textContent).toContain(NOTICE.manualPath);
-    await click(button(line as HTMLElement, "Open System Settings"));
-    expect(updates.openLocalNetworkSettings).toHaveBeenCalledTimes(1);
-    expect(line?.querySelector('[role="alert"]')?.textContent).toBe("System Settings did not open.");
-    await click(button(line as HTMLElement, "Dismiss"));
-    expect(updates.dismissLocalNetworkNotice).toHaveBeenCalledTimes(1);
-    expect(line?.querySelector('[role="alert"]')).toBeNull();
-  });
-
-  it("the dialog shows title, body and path, opens System Settings and dismisses", async () => {
-    const s = snap({ localNetworkNotice: NOTICE });
-    const updates = stubUpdates(s, { openLocalNetworkSettings: async () => Promise.reject(new Error("blocked")) });
-    const { el } = await mountDialog(s, updates);
-    const section = el.querySelector<HTMLElement>(".updates-notice");
-    expect(section?.getAttribute("aria-label")).toBe(NOTICE.title);
-    expect(section?.textContent).toContain(NOTICE.body);
-    expect(section?.querySelector(".updates-path")?.textContent).toBe(NOTICE.manualPath);
-    await click(button(section as HTMLElement, "Open System Settings"));
-    expect(updates.openLocalNetworkSettings).toHaveBeenCalledTimes(1);
-    expect(el.querySelector('p.dialog-refusal[role="alert"]')?.textContent).toBe("blocked");
-    await click(button(section as HTMLElement, "Dismiss"));
-    expect(updates.dismissLocalNetworkNotice).toHaveBeenCalledTimes(1);
-    // The answer had no notice: the section is gone.
-    expect(el.querySelector(".updates-notice")).toBeNull();
-  });
-});
 
 describe("App entry points and the resume toast", () => {
   it("shows the resume notice taken at start, and one that arrives later", async () => {
@@ -1222,11 +1188,11 @@ describe("App entry points and the resume toast", () => {
   });
 
   it("the machine menu's Check for updates… opens the dialog", async () => {
-    const updates = stubUpdates(snap({ localNetworkNotice: NOTICE }));
+    const updates = stubUpdates(snap({ phase: available() }));
     const el = await mountApp(updates, stubLink(), stubMachines());
     await click(el.querySelector<HTMLButtonElement>(".machine-trigger"));
     const item = [...el.querySelectorAll<HTMLButtonElement>('[role="menuitem"]')].find((b) => b.textContent?.includes("Check for updates…"));
-    expect(item?.querySelector(".updates-dot")?.getAttribute("data-update-state")).toBe("notice");
+    expect(item?.querySelector(".updates-dot")?.getAttribute("data-update-state")).toBe("available");
     await click(item);
     expect(el.querySelector("#updates-dialog-title")).not.toBeNull();
   });

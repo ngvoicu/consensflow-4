@@ -84,6 +84,8 @@ fi
 printf '%s\n' "$@" > "$HOME/$CF4_ROLE.args"
 printf 'ready' > "$HOME/$CF4_ROLE.ready"
 read -r line
+printf '%s' "$line" > "$HOME/$CF4_ROLE.boot"
+read -r line
 "#,
     );
     let mut start = project_start(home, id);
@@ -101,6 +103,7 @@ read -r line
         let slot = &slots[&key];
         let live = slot.live.as_ref().unwrap_or_else(|| panic!("{harness} {:?}", slot.start_error));
         assert_eq!(live.took_up.as_ref().unwrap().name, id);
+        assert_eq!(live.needs_role_boot, !live.role_in_harness, "{harness}");
         (live.grant.clone(), live.role_in_harness)
     };
     let until = Instant::now() + Duration::from_secs(5);
@@ -116,6 +119,16 @@ read -r line
     }
     assert!(rt.handle(Some(&grant), Some(&project.slug), Some("different"), None, BoardCall::Inbox).is_err());
     if harness == "devin" {
+        rt.slots().get_mut(&key).unwrap().live.as_mut().unwrap().telling.status(0, Some(ProgramState::Idle));
+        rt.step_at(key, || UptimeMs(500));
+        rt.step_at(key, || UptimeMs(800));
+        let boot = home.join("chief.boot");
+        let until = Instant::now() + Duration::from_secs(5);
+        while fs::read_to_string(&boot).unwrap_or_default().is_empty() && Instant::now() < until {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(fs::read_to_string(boot).unwrap(), text::role_boot(false));
+        assert!(!rt.slots()[&key].live.as_ref().unwrap().needs_role_boot);
         let reply = rt.handle(Some(&grant), Some(&project.slug), None, None, BoardCall::Inbox).unwrap();
         assert!(
             matches!(reply,BoardReply::Inbox{brief:Some(ref text),standing:Some(ref team),..} if text.contains("Chief") && team.contains("@helper"))

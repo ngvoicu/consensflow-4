@@ -1760,6 +1760,11 @@ fn an_agent_that_was_not_handed_its_place_at_launch_reads_it_with_its_first_inbo
     );
     unbriefed.cf4(&["task", "new", "Say hi", "--brief", "Write hi.", "--to", "w1"]);
     unbriefed.wait_task("T-1", TaskState::Done);
+    // Exactly the task and its nudge, both ordinary inbox pointers.
+    assert_eq!(
+        std::fs::read_to_string(unbriefed.root.join("w1.steps.lines")).unwrap(),
+        format!("[{}]\n", cf_engine::text::POINTER).repeat(2)
+    );
     let first = unbriefed.out("first.txt");
     assert!(first.starts_with("You are **@w1**, a Worker on this project."), "{first}");
     assert!(first.contains("T-1: Say hi"), "{first}");

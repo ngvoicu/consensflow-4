@@ -21,7 +21,7 @@ import {
 import { Dialog } from "../parts";
 import { osFamily } from "../UpdatesBanner";
 
-type Busy = "check" | "channel" | "keep" | "download" | "install" | "pauseInstall" | "page" | "settings" | "notice";
+type Busy = "check" | "channel" | "keep" | "download" | "install" | "pauseInstall" | "page";
 
 /** The version a release page address names (`…/tag/v4.0.1` → `4.0.1`); the shell checks it. */
 export function versionFromPageUrl(pageUrl: string | null): string | undefined {
@@ -304,34 +304,6 @@ export function UpdatesDialog({
               : "This build does not check for updates."}
           </p>
         )}
-
-        {snapshot.localNetworkNotice ? (
-          <section className="project-section updates-notice" aria-label={snapshot.localNetworkNotice.title}>
-            <strong>{snapshot.localNetworkNotice.title}</strong>
-            <p className="dialog-help">{snapshot.localNetworkNotice.body}</p>
-            <p className="dialog-help">
-              In System Settings: <span className="updates-path">{snapshot.localNetworkNotice.manualPath}</span>
-            </p>
-            <div className="staff-tools">
-              <button
-                type="button"
-                className="quiet-button"
-                disabled={busy !== null}
-                onClick={() => void run("settings", () => updates.openLocalNetworkSettings())}
-              >
-                Open System Settings
-              </button>
-              <button
-                type="button"
-                className="quiet-button"
-                disabled={busy !== null}
-                onClick={() => void run("notice", () => updates.dismissLocalNetworkNotice())}
-              >
-                Dismiss
-              </button>
-            </div>
-          </section>
-        ) : null}
 
         {error ? (
           <p className="dialog-refusal" role="alert">

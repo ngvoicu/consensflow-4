@@ -52,17 +52,6 @@ const MAX_ASSET_NAME_BYTES: usize = 255;
 // What the pages see
 // ---------------------------------------------------------------------------------------------
 
-/// A one-time notice about macOS Local Network access (`super::local_network`).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct LocalNetworkNotice {
-    pub version: String,
-    pub title: String,
-    pub body: String,
-    pub settings_url: String,
-    pub manual_path: String,
-}
-
 /// Why a newer release is not offered for this machine: its OS is older than the release needs.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -167,7 +156,6 @@ pub struct UpdateSnapshot {
     /// 6 h). Never in a `test-door` build, where a test asks for every check itself.
     pub auto_poll: bool,
     pub in_app_supported: bool,
-    pub local_network_notice: Option<LocalNetworkNotice>,
     pub last_checked_ms: Option<u64>,
     pub backoff_until_ms: Option<u64>,
     /// Sticky once the app has been replaced.
@@ -417,8 +405,6 @@ struct Inner {
     /// Moved on by every channel change, so a check that started before one is ignored.
     channel_epoch: u64,
     last_progress_emit: Option<Instant>,
-    /// The macOS Local Network notice, until it is dismissed or its settings opened.
-    local_network_notice: Option<LocalNetworkNotice>,
 }
 
 struct Shared {
@@ -491,7 +477,6 @@ impl UpdateManager {
             feed_seen: false,
             channel_epoch: 0,
             last_progress_emit: None,
-            local_network_notice: None,
         };
         Self {
             shared: Arc::new(Shared {
@@ -525,37 +510,6 @@ impl UpdateManager {
         &self.shared.config
     }
 
-    // -----------------------------------------------------------------------------------------
-    // The Local Network notice
-    // -----------------------------------------------------------------------------------------
-
-    /// The version the Local Network notice was last seen for, as `updates.json` says.
-    pub fn local_network_notice_seen_version(&self) -> Option<String> {
-        self.lock().prefs.prefs.local_network_notice_seen_version.clone()
-    }
-
-    /// Shows `notice` (or none) in every snapshot from now on.
-    pub fn set_local_network_notice(&self, notice: Option<LocalNetworkNotice>) -> UpdateSnapshot {
-        let ((), snapshot) = self.update(|inner| inner.local_network_notice = notice);
-        snapshot
-    }
-
-    /// The person has seen the notice: it is cleared, and remembered in `updates.json` as seen
-    /// for the running version (unless that file has a problem the person has not answered:
-    /// then only this window forgets it).
-    pub fn dismiss_local_network_notice(&self) -> Result<UpdateSnapshot, String> {
-        let version = self.shared.config.current_version.clone();
-        let (saved, snapshot) = self.update(|inner| {
-            inner.local_network_notice = None;
-            if inner.prefs.prefs.local_network_notice_seen_version.as_deref() == Some(version.as_str()) {
-                return Ok(());
-            }
-            inner.prefs.prefs.local_network_notice_seen_version = Some(version);
-            save_runtime_metadata_if_clean(&mut inner.prefs)
-        });
-        saved.map(|()| snapshot).map_err(|why| format!("The notice could not be remembered as seen: {why}"))
-    }
-
     fn lock(&self) -> MutexGuard<'_, Inner> {
         self.shared.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
@@ -570,7 +524,6 @@ impl UpdateManager {
             polling_enabled: config.install_kind.polling_enabled(),
             auto_poll: config.install_kind.polling_enabled() && cfg!(not(feature = "test-door")),
             in_app_supported: config.install_kind.in_app_install_supported(),
-            local_network_notice: inner.local_network_notice.clone(),
             last_checked_ms: inner.prefs.prefs.last_checked_ms,
             backoff_until_ms: inner.prefs.prefs.backoff_until_ms,
             swapped: self.is_swapped(),
@@ -1589,7 +1542,7 @@ mod tests {
         assert_eq!(json["pollingEnabled"], true);
         assert_eq!(json["autoPoll"], cfg!(not(feature = "test-door")));
         assert_eq!(json["inAppSupported"], true);
-        assert_eq!(json["localNetworkNotice"], serde_json::Value::Null);
+        assert!(json.get("localNetworkNotice").is_none());
         assert_eq!(json["lastCheckedMs"], T0);
         assert_eq!(json["backoffUntilMs"], serde_json::Value::Null);
         assert_eq!(json["swapped"], false);
@@ -1754,43 +1707,6 @@ mod tests {
         let saved: serde_json::Value = serde_json::from_slice(&rig.prefs_bytes().unwrap()).unwrap();
         assert_eq!(saved["channel"], "alpha");
         assert_eq!(saved["schema"], 1);
-    }
-
-    #[test]
-    fn the_local_network_notice_is_shown_until_dismissed_and_remembered_per_version() {
-        let rig = Rig::new("ln-notice");
-        assert_eq!(rig.manager.local_network_notice_seen_version(), None);
-        let notice = super::super::local_network::local_network_notice_for(Some(15), true, CURRENT, None);
-        assert!(notice.is_some());
-        let snap = rig.manager.set_local_network_notice(notice.clone());
-        assert_eq!(snap.local_network_notice, notice);
-        assert_eq!(rig.seen.lock().unwrap().last().unwrap().local_network_notice, notice, "the change was emitted");
-
-        let snap = rig.manager.dismiss_local_network_notice().unwrap();
-        assert_eq!(snap.local_network_notice, None);
-        assert_eq!(rig.manager.snapshot().local_network_notice, None);
-        let saved: serde_json::Value = serde_json::from_slice(&rig.prefs_bytes().unwrap()).unwrap();
-        assert_eq!(saved["localNetworkNoticeSeenVersion"], CURRENT);
-        // The next window reads it as seen for this version.
-        let later = rig.reopen();
-        assert_eq!(later.local_network_notice_seen_version().as_deref(), Some(CURRENT));
-    }
-
-    #[test]
-    fn dismissing_the_notice_leaves_a_corrupt_preferences_file_alone() {
-        let rig = Rig::new("ln-notice-corrupt");
-        std::fs::create_dir_all(prefs_path(&rig.home).parent().unwrap()).unwrap();
-        std::fs::write(prefs_path(&rig.home), b"{ not json").unwrap();
-        let manager = rig.reopen();
-        manager.set_local_network_notice(super::super::local_network::local_network_notice_for(
-            Some(26),
-            true,
-            CURRENT,
-            None,
-        ));
-        let snap = manager.dismiss_local_network_notice().unwrap();
-        assert_eq!(snap.local_network_notice, None);
-        assert_eq!(rig.prefs_bytes().unwrap(), b"{ not json");
     }
 
     #[test]

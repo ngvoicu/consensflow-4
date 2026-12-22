@@ -161,6 +161,7 @@ pub(super) fn dummy_live_pane(pane_id: &str, grant: &str, telling: Telling) -> L
         error_check: false,
         error_seq: 0,
         briefed: true,
+        needs_role_boot: false,
         role_in_harness: true,
         rules_owed: false,
         began_elsewhere: false,

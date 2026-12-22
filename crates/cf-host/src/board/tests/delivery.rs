@@ -1013,9 +1013,13 @@ mod links {
 
     impl Run {
         fn new(role: MemberRole) -> Self {
+            Self::with_harnesses(role, vec![])
+        }
+
+        fn with_harnesses(role: MemberRole, harnesses: Vec<Arc<dyn Harness>>) -> Self {
             let tmp = member_calls::project_scratch();
             let clock = Arc::new(ManualClock::at(10_000));
-            let mut rt = make_runtime_with(tmp.path(), clock.clone(), vec![]);
+            let mut rt = make_runtime_with(tmp.path(), clock.clone(), harnesses);
             // Leave room for an older, expired 180s deadline before a current loss.
             Arc::get_mut(&mut rt).unwrap().began = Instant::now() - Duration::from_secs(300);
             let team = fixture::Team::with_runtime(tmp.path(), rt.clone());
@@ -1086,6 +1090,18 @@ mod links {
             run
         }
 
+        fn unbriefed(&self) {
+            self.live(|live| {
+                live.briefed = false;
+                live.role_in_harness = false;
+                live.needs_role_boot = true;
+            });
+        }
+
+        fn writes(&self) -> Vec<(Step, &'static str)> {
+            self.live(|live| live.link.as_ref().unwrap().writes.as_ref().unwrap().actions.clone())
+        }
+
         fn live<T>(&self, f: impl FnOnce(&mut LivePane) -> T) -> T {
             f(self.rt.slots().get_mut(&self.key).unwrap().live.as_mut().unwrap())
         }
@@ -1113,21 +1129,13 @@ mod links {
         }
 
         fn actions(&self) -> Vec<Step> {
-            self.live(|live| {
-                live.link
-                    .as_ref()
-                    .unwrap()
-                    .writes
-                    .as_ref()
-                    .unwrap()
-                    .actions
-                    .iter()
-                    .map(|(step, pointer)| {
-                        assert_eq!(*pointer, text::POINTER_MCP);
-                        step.clone()
-                    })
-                    .collect()
-            })
+            self.writes()
+                .into_iter()
+                .map(|(step, pointer)| {
+                    assert_eq!(pointer, text::POINTER_MCP);
+                    step
+                })
+                .collect()
         }
 
         fn note(&self, key: PaneKey, from: Party, body: &str) -> i64 {
@@ -1314,6 +1322,290 @@ mod links {
             });
             self.rt.command_ended(self.key, &self.pane, run_gen, token, outcome, None);
         }
+    }
+
+    #[tokio::test]
+    async fn role_boot_once_then_empty_inbox_commits_role_rules_and_team() {
+        for role in [MemberRole::Chief, MemberRole::Counsel] {
+            let r = Run::new(role);
+            r.unbriefed();
+            let ledger = r.rt.board.ledger();
+            ledger.global_rules_patch_state(Some("Follow project conventions."), &[]).unwrap();
+            member_on(&r.rt, &r.project, "w1", MemberRole::Worker, "mock", None);
+            assert!(r.unread().is_empty());
+            r.step(1_000);
+            r.step(1_299);
+            assert!(r.telling().line_waits_for_enter());
+            // The delivery loop must find this pane for Enter even with no mail.
+            r.rt.deliver();
+            r.rt.deliver();
+            let boot = text::role_boot(true);
+            assert_eq!(r.writes(), [(Step::TypeLine { upto: 0 }, boot), (Step::PressEnter, boot)]);
+            assert!(!r.live(|live| live.needs_role_boot));
+            let conn = r.ready();
+            r.status(Working);
+            let BoardReply::Inbox { messages, brief: Some(brief), standing: Some(team), more: 0, .. } =
+                r.call(&conn.0, "boot", BoardCall::Inbox).unwrap()
+            else {
+                panic!("expected brief and team with the first empty inbox");
+            };
+            assert!(messages.is_empty());
+            let member = ledger.member(r.key.member).unwrap().unwrap();
+            assert_eq!(brief, r.rt.role_brief_for(&member, role, &r.rt.roles_held(r.project.id), text::Channel::Mcp));
+            assert!(brief.contains("Follow project conventions.") && team.contains("@w1: worker"));
+            r.live(|live| {
+                assert!(live.briefed && live.has_read && !live.needs_role_boot);
+                assert_eq!(live.brief_revision, fnv1a_64(brief.as_bytes()));
+                assert!(live.team_told.is_some());
+            });
+            let end = r.done();
+            r.callback(end, None);
+            r.rt.deliver();
+            assert_eq!(r.writes().len(), 2);
+        }
+    }
+
+    #[tokio::test]
+    async fn role_boot_handles_mail_arriving_before_enter_or_before_the_read() {
+        for before_enter in [true, false] {
+            let r = Run::new(MemberRole::Chief);
+            r.unbriefed();
+            r.step(1_000);
+            let send = || r.note(r.key, Party::Person, "Please start work.");
+            if before_enter {
+                send();
+            }
+            r.pass(1_300);
+            if !before_enter {
+                send();
+            }
+            let boot = text::role_boot(true);
+            assert!(boot.contains("Act on any messages. Only if the inbox is empty"));
+            assert_eq!(r.writes(), [(Step::TypeLine { upto: 0 }, boot), (Step::PressEnter, boot)]);
+            let conn = r.ready();
+            r.status(Working);
+            let message = r.read(&conn.0, "boot", false);
+            assert_eq!(message.body, "Please start work.");
+            assert!(r.unread().is_empty());
+            r.callback(r.done(), None);
+            r.rt.deliver();
+            assert_eq!(r.writes().len(), 2);
+        }
+    }
+
+    #[tokio::test]
+    async fn role_boot_finishes_its_line_before_a_pending_change_at_rest() {
+        for connected in [false, true] {
+            let r = Run::new(MemberRole::Chief);
+            let _conn = connected.then(|| r.ready());
+            r.unbriefed();
+            r.step(1_000);
+            assert!(r.telling().role_boot_in_prompt());
+            r.rt.slots().get_mut(&r.key).unwrap().change_at_rest = true;
+            r.rt.deliver();
+            assert_eq!(r.writes()[1].0, Step::PressEnter);
+            assert!(r.rt.slots()[&r.key].change_at_rest);
+            let conn = _conn.unwrap_or_else(|| r.ready());
+            r.status(Working);
+            r.call(&conn.0, "boot", BoardCall::Inbox).unwrap();
+            r.callback(r.done(), None);
+            r.rt.deliver();
+            assert!(!r.rt.slots()[&r.key].change_at_rest);
+            assert!(r.live(|live| live.is_at_rest(r.rt.uptime_ms())));
+            assert_eq!(r.writes().len(), 2);
+        }
+    }
+
+    #[tokio::test]
+    async fn role_boot_finishes_a_pending_first_line_before_a_deferred_switch() {
+        for ready_before_enter in [false, true] {
+            let r = Run::with_harnesses(MemberRole::Chief, vec![Arc::new(MockHarness("mock"))]);
+            r.unbriefed();
+            r.step(1_000);
+            assert!(matches!(r.first(), LineAwaitingEnter { .. }));
+            let switch = BoardCall::MemberSwitch {
+                name: "chief".into(),
+                harness: "mock".into(),
+                model: Some("next-model".into()),
+                effort: None,
+                read: None,
+                now: false,
+                skip_history: true,
+            };
+            let reply = r.rt.handle(None, Some(&r.project.slug), None, None, switch).unwrap();
+            assert!(matches!(reply, BoardReply::MemberSwitched { start: Some(cf_proto::SwitchStart::Deferred), .. }));
+            let connection = ready_before_enter.then(|| r.ready());
+            r.rt.deliver();
+            assert!(matches!(r.first(), Submitted { .. }));
+            assert_eq!(r.writes().len(), 2);
+            assert_eq!(r.writes()[1].0, Step::PressEnter);
+            let ledger = r.rt.board.ledger();
+            assert!(ledger.switch_of(r.key.member).unwrap().is_some());
+            let conn = connection.unwrap_or_else(|| r.ready());
+            r.status(Working);
+            r.call(&conn.0, "boot", BoardCall::Inbox).unwrap();
+            r.callback(r.done(), None);
+            r.rt.deliver();
+            assert!(ledger.switch_of(r.key.member).unwrap().is_none());
+            assert_eq!(ledger.member(r.key.member).unwrap().unwrap().model.as_deref(), Some("next-model"));
+        }
+    }
+
+    #[tokio::test]
+    async fn role_boot_expiry_recovers_a_lost_link_in_the_same_pass() {
+        let r = Run::new(MemberRole::Chief);
+        r.unbriefed();
+        let conn = r.ready();
+        let at = r.rt.uptime_ms().as_u64() - 10_000;
+        r.step(at - 300);
+        r.step(at);
+        r.close(&conn);
+        // Backdate the real loss so its deadline precedes boot expiry.
+        r.live(|live| live.link.as_mut().unwrap().lost_at = Some(UptimeMs(at + 100)));
+        let mail = r.note(r.key, Party::Person, "Please start work.");
+        let loss_due = UptimeMs(at + 2_100);
+        r.rt.links_due(loss_due);
+        assert!(r.rt.lost_links_due(loss_due).is_empty());
+        assert_eq!(r.deadline(loss_due.as_u64()), Some(at + cf_engine::telling::TYPED_GRACE_MS));
+        r.rt.deliver();
+        assert!(r.incident().unwrap().relaunched);
+        assert!(r.rt.board.ledger().run_grant_lookup(r.grant).unwrap().unwrap().revoked_at_ms.is_some());
+        assert_eq!(r.unread(), [mail]);
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while r.rt.slots()[&r.key].stop_guard.is_some() {
+                r.rt.wake.notified().await;
+            }
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn role_boot_silent_pane_returns_to_rest_without_resending() {
+        for connected in [false, true] {
+            let r = Run::new(MemberRole::Counsel);
+            let _conn = connected.then(|| r.ready());
+            r.unbriefed();
+            // Put submission in the past, well inside the pending link's own timeout.
+            let at = r.rt.uptime_ms().as_u64() - 10_000;
+            r.step(at - 300);
+            r.step(at);
+            let until = at + cf_engine::telling::TYPED_GRACE_MS;
+            assert_eq!(r.deadline(at), Some(until));
+            assert!(!r.live(|live| live.is_at_rest(UptimeMs(until - 1))));
+            r.rt.deliver();
+            r.rt.deliver();
+            assert!(r.live(|live| live.is_at_rest(r.rt.uptime_ms()) && !live.has_read && !live.needs_role_boot));
+            assert_eq!(r.writes().len(), 2);
+        }
+    }
+
+    #[tokio::test]
+    async fn role_boot_yields_to_mail_person_input_or_an_early_read() {
+        let worker = Run::worker();
+        worker.unbriefed();
+        worker.submitted();
+        assert!(!worker.live(|live| live.needs_role_boot));
+        worker.attempts_frozen(1_300);
+
+        let native = Run::new(MemberRole::Chief);
+        native.rt.deliver();
+        assert!(native.writes().is_empty());
+
+        let r = Run::new(MemberRole::Counsel);
+        r.unbriefed();
+        r.live(|live| {
+            live.telling = Telling::new(Way::Typed { enter_after_ms: 300 }, 500, 0);
+            live.telling.status(0, Some(Idle));
+        });
+        r.step(499);
+        r.keys(499, b"\x1b[B");
+        assert!(!r.live(|live| live.needs_role_boot));
+        r.step(60_000);
+        assert!(r.writes().is_empty());
+
+        let r = Run::new(MemberRole::Chief);
+        r.unbriefed();
+        let conn = r.ready();
+        r.call(&conn.0, "early", BoardCall::Inbox).unwrap();
+        assert!(!r.live(|live| live.needs_role_boot));
+        r.rt.deliver();
+        assert!(r.writes().is_empty());
+    }
+
+    #[tokio::test]
+    async fn role_boot_standalone_person_enter_preserves_submission_grace() {
+        for enter in [b"\r".as_slice(), b"\x1b[13u", b"\x1b[13;1u"] {
+            let r = Run::new(MemberRole::Chief);
+            r.unbriefed();
+            r.step(1_000);
+            r.keys(1_100, enter);
+            assert_eq!(r.first(), Submitted { at: UptimeMs(1_100) });
+            assert!(r.telling().role_boot_submitted());
+            assert!(!r.telling().prompt_held());
+            assert_eq!(r.deadline(1_100), Some(1_100 + cf_engine::telling::TYPED_GRACE_MS));
+            r.step(1_300);
+            assert_eq!(r.writes().len(), 1);
+        }
+    }
+
+    #[tokio::test]
+    async fn role_boot_never_enters_a_line_the_person_has_touched() {
+        let r = Run::new(MemberRole::Chief);
+        r.unbriefed();
+        let _conn = r.ready();
+        r.step(1_000);
+        assert!(r.telling().line_waits_for_enter());
+        r.keys(1_100, b"\x1b[D");
+        assert!(!r.live(|live| live.needs_role_boot));
+        assert!(!r.telling().role_boot_submitted());
+        assert!(r.telling().prompt_held());
+        // Even a new message after the quiet period cannot enter the person's line.
+        r.note(r.key, Party::Person, "new mail");
+        r.rt.deliver();
+        assert_eq!(r.writes().len(), 1);
+        r.keys(60_000, b"\x03");
+        r.rt.deliver();
+        assert_eq!(r.writes()[1], (Step::TypeLine { upto: r.unread()[0] }, text::POINTER_MCP));
+    }
+
+    #[tokio::test]
+    async fn role_boot_respects_command_reminders_and_uses_a_proven_thread_once() {
+        let r = Run::new(MemberRole::Chief);
+        r.unbriefed();
+        r.unproven_command(2_000);
+        let ledger = r.rt.board.ledger();
+        let result = ledger
+            .reminder_set(&cf_ledger::Reminder {
+                member_id: r.key.member,
+                task_id: None,
+                head: 1,
+                run_gen: 1,
+                thread: "prior".into(),
+                sent_at_ms: 100,
+            })
+            .unwrap();
+        assert_eq!(result, cf_ledger::ReminderSet::Written);
+        r.rt.deliver();
+        assert!(r.writes().is_empty());
+
+        let run = Run::new(MemberRole::Chief);
+        run.unbriefed();
+        run.command();
+        run.rt.deliver();
+        run.rt.deliver();
+        assert_eq!(
+            run.writes(),
+            [(
+                Step::Run { session: "current".into(), upto: 0, selection: run.telling().selection() },
+                text::role_boot(true)
+            )]
+        );
+        assert!(!run.live(|live| live.needs_role_boot));
+        run.command_ended(cf_engine::Outcome::Exit(true));
+        let conn = run.ready();
+        run.call(&conn.0, "boot", BoardCall::Inbox).unwrap();
+        assert!(run.rt.board.ledger().reminder_of(run.key.member, None).unwrap().is_none());
     }
 
     #[tokio::test]
