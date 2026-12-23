@@ -1578,7 +1578,7 @@ mod tests {
         };
         assert_eq!(available.operations.len(), 12);
         assert_eq!(available.keys.len(), 14);
-        assert_eq!(available.hotkeys.len(), 17);
+        assert_eq!(available.hotkeys.len(), 20);
         for channel in [Channel::Cli, Channel::Mcp] {
             let said = render_availability(channel, &available, MAX_STATUS_BYTES);
             assert!(said.contains("Surfaces: window\nRooted: yes\n"), "{said}");

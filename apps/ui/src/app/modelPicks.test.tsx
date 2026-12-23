@@ -242,7 +242,7 @@ describe("filtering a member's models", () => {
 
   it("hires in Project settings with the filtered choice's full launch value, default effort and read", async () => {
     const pi = host([catalog]);
-    const board: BoardView = { project: { slug: "p", name: "P", dir: "/work/p", description: null, paused: false }, members: [], tasks: [], unreadForYou: 0, change: 0 };
+    const board: BoardView = { project: { slug: "p", name: "P", dir: "/work/p", description: null, paused: false }, members: [], tasks: [], unreadForYou: 0, defaultTeamDiffering: [], change: 0 };
     const at = await page(() => <ProjectSettingsDialog bridge={pi.bridge} board={board} onChanged={() => undefined} onClose={() => undefined} />);
     await act(async () => button(at, "Hire light worker").click());
     set(field(at, "Harness for the new team member"), "pi");
@@ -286,7 +286,7 @@ describe("a new member waits for a usable list of its harness's models", () => {
   });
 
   it("is not added in Project settings while its list is read, and a member's own model is saved meanwhile", async () => {
-    const board = (members: MemberView[]): BoardView => ({ project: { slug: "p", name: "P", dir: "/work/p", description: null, paused: false }, members, tasks: [], unreadForYou: 0, change: 0 });
+    const board = (members: MemberView[]): BoardView => ({ project: { slug: "p", name: "P", dir: "/work/p", description: null, paused: false }, members, tasks: [], unreadForYou: 0, defaultTeamDiffering: [], change: 0 });
     const w1: MemberView = { name: "w1", role: "worker", harness: "pi", model: null, effort: null, modelName: null, args: [], paneId: null, running: false, status: null, unread: 0, held: null, stopped: false, startedOn: null, restartsAtRest: false, switchingTo: null, atRest: false, note: null, availability: { state: "available" }, terminals: [], tier: "standard" };
     const pi = host([[luna]], { held: true });
     const at = await page(() => <ProjectSettingsDialog bridge={pi.bridge} board={board([w1])} onChanged={() => undefined} onClose={() => undefined} />);
@@ -333,6 +333,7 @@ describe("a new member waits for a usable list of its harness's models", () => {
       ],
       tasks: [],
       unreadForYou: 0,
+      defaultTeamDiffering: [],
       change: 0,
     };
     const pi = host([[luna, fable]]);
@@ -722,7 +723,7 @@ describe("Switch: the Chief or Counsel, to another harness or model", () => {
       switchingTo: "pi (anthropic/fable)",
       pendingSwitch: { to: "pi (anthropic/fable)", skipHistory: false, waitingOn: "working" },
     };
-    const board: BoardView = { project: { slug: "p", name: "P", dir: "/work/p", description: null, paused: false }, members: [waiting], tasks: [], unreadForYou: 0, change: 0 };
+    const board: BoardView = { project: { slug: "p", name: "P", dir: "/work/p", description: null, paused: false }, members: [waiting], tasks: [], unreadForYou: 0, defaultTeamDiffering: [], change: 0 };
     const at = await page(() => <ProjectSettingsDialog bridge={pi.bridge} board={board} onChanged={() => undefined} onClose={() => undefined} />);
     const cardText = at.querySelector(".leader-card[data-member='counsel']")?.textContent ?? "";
     expect(cardText).toContain("switching to pi (anthropic/fable) after turn (working)");
@@ -732,7 +733,7 @@ describe("Switch: the Chief or Counsel, to another harness or model", () => {
 
   it("defaults to automatic quota recovery and keeps the current value on a refused change", async () => {
     const pi = host([[luna]]);
-    const board: BoardView = { project: { slug: "p", name: "P", dir: "/work/p", description: null, paused: false }, members: [counsel], tasks: [], unreadForYou: 0, change: 0 };
+    const board: BoardView = { project: { slug: "p", name: "P", dir: "/work/p", description: null, paused: false }, members: [counsel], tasks: [], unreadForYou: 0, defaultTeamDiffering: [], change: 0 };
     const at = await page(() => <ProjectSettingsDialog bridge={pi.bridge} board={board} onChanged={() => undefined} onClose={() => undefined} />);
     const recovery = [...at.querySelectorAll("label")].find((label) => label.textContent?.includes("Automatic quota recovery"))!.querySelector("input")!;
     expect(recovery.checked).toBe(true);
@@ -744,7 +745,7 @@ describe("Switch: the Chief or Counsel, to another harness or model", () => {
 
   it("is where Counsel's harness would be changed in Project settings, which keeps its harness", async () => {
     const pi = host([[luna, fable]]);
-    const board: BoardView = { project: { slug: "p", name: "P", dir: "/work/p", description: null, paused: false }, members: [counsel], tasks: [], unreadForYou: 0, change: 0 };
+    const board: BoardView = { project: { slug: "p", name: "P", dir: "/work/p", description: null, paused: false }, members: [counsel], tasks: [], unreadForYou: 0, defaultTeamDiffering: [], change: 0 };
     const at = await page(() => <ProjectSettingsDialog bridge={pi.bridge} board={board} onChanged={() => undefined} onClose={() => undefined} />);
     await act(async () => button(at, "Edit counsel").click());
     expect(at.querySelector('select[aria-label="Harness for counsel"]')).toBeNull();
@@ -755,7 +756,7 @@ describe("Switch: the Chief or Counsel, to another harness or model", () => {
 
   it("closes only itself when it is closed (Esc) inside Project settings", async () => {
     const pi = host([[luna, fable]]);
-    const board: BoardView = { project: { slug: "p", name: "P", dir: "/work/p", description: null, paused: false }, members: [counsel], tasks: [], unreadForYou: 0, change: 0 };
+    const board: BoardView = { project: { slug: "p", name: "P", dir: "/work/p", description: null, paused: false }, members: [counsel], tasks: [], unreadForYou: 0, defaultTeamDiffering: [], change: 0 };
     let closed = 0;
     const at = await page(() => <ProjectSettingsDialog bridge={pi.bridge} board={board} onChanged={() => undefined} onClose={() => (closed += 1)} />);
     await act(async () => button(at, "Edit counsel").click());
@@ -773,7 +774,7 @@ describe("the image designer uses the exact same harness, model, effort and tier
   const allHarnesses = [PI, harness("claude", "Claude Code"), harness("codex", "Codex"), harness("agy", "Antigravity")];
   const options = (at: HTMLElement, label: string) => [...(field(at, label) as HTMLSelectElement).options].map((one) => [one.value, one.textContent]);
   const card = (at: HTMLElement, name: string) => at.querySelector(`.slot-card[data-member='${name}'] .member-meta`)?.textContent;
-  const board = (members: MemberView[]): BoardView => ({ project: { slug: "p", name: "P", dir: "/work/p", description: null, paused: false }, members, tasks: [], unreadForYou: 0, change: 0 });
+  const board = (members: MemberView[]): BoardView => ({ project: { slug: "p", name: "P", dir: "/work/p", description: null, paused: false }, members, tasks: [], unreadForYou: 0, defaultTeamDiffering: [], change: 0 });
   const d1: MemberView = {
     name: "d1",
     role: "designer",
@@ -805,7 +806,7 @@ describe("the image designer uses the exact same harness, model, effort and tier
     set(field(at, "Harness for the Chief"), "pi");
 
     await act(async () => button(at, "Hire standard image designer").click());
-    expect(options(at, "Harness for worker 1")).toEqual([
+    expect(options(at, "Harness for image designer 1")).toEqual([
       ["", "choose one"],
       ["pi", "Pi"],
       ["claude", "Claude Code"],
@@ -814,16 +815,16 @@ describe("the image designer uses the exact same harness, model, effort and tier
     ]);
     // Unpicked harness waits just like Worker; picking Codex waits on Codex's model read.
     expect(at.textContent).not.toContain("draws with its own image model");
-    set(field(at, "Harness for worker 1"), "codex");
+    set(field(at, "Harness for image designer 1"), "codex");
     expect(said(at).join(" ")).toContain("Reading Codex's models…");
     expect(button(at, "Start project").disabled).toBe(true);
     await pi.answer();
 
-    expect(value(at, "Model for worker 1")).toBe("openai/gpt-5.6-luna");
-    expect(value(at, "Effort for worker 1")).toBe("low");
-    expect(at.querySelector("button[aria-label='Refresh the models for worker 1']")).not.toBeNull();
-    set(field(at, "Model for worker 1"), "anthropic/fable");
-    set(field(at, "Effort for worker 1"), "high");
+    expect(value(at, "Model for image designer 1")).toBe("openai/gpt-5.6-luna");
+    expect(value(at, "Effort for image designer 1")).toBe("low");
+    expect(at.querySelector("button[aria-label='Refresh the models for image designer 1']")).not.toBeNull();
+    set(field(at, "Model for image designer 1"), "anthropic/fable");
+    set(field(at, "Effort for image designer 1"), "high");
     expect(card(at, "d1")).toBe("Codex · anthropic/fable · high");
 
     await send(at);
@@ -860,7 +861,7 @@ describe("the image designer uses the exact same harness, model, effort and tier
     ]);
   });
 
-  it("keeps a designer's harness, model, effort and args when edited, offers Use model name, and edits legacy null-model Standard records cleanly", async () => {
+  it("keeps a designer's harness, model, effort and args when edited without offering Use model name, and edits legacy null-model Standard records cleanly", async () => {
     const legacy: MemberView = { ...d1, name: "d-old", model: null, modelName: null, effort: null, args: [], tier: "standard" };
     const pi = host([[luna, fable]], { harnesses: allHarnesses });
     const at = await page(() => <ProjectSettingsDialog bridge={pi.bridge} board={board([d1, legacy])} onChanged={() => undefined} onClose={() => undefined} />);
@@ -871,7 +872,7 @@ describe("the image designer uses the exact same harness, model, effort and tier
     expect(value(at, "Effort for d1")).toBe("low");
     expect(value(at, "Tier of d1")).toBe("standard");
     expect(at.querySelector(".member-args code")?.textContent).toBe("--image-size 1024");
-    expect([...at.querySelectorAll("button")].filter((one) => one.textContent === "Use model name")).toHaveLength(1);
+    expect([...at.querySelectorAll("button")].filter((one) => one.textContent === "Use model name")).toHaveLength(0);
     await send(at);
     expect(sent(pi.calls, "memberChange")).toMatchObject([
       { name: "d1", harness: "codex", model: "openai/gpt-5.6-luna", effort: "low", args: ["--image-size", "1024"] },

@@ -70,13 +70,28 @@ For an agent on the team
   cf4 browser open <url> [--target isolated|authenticated] [--viewport <WxH|desktop|tablet|mobile>]
                   [--color-scheme light|dark]
   cf4 browser inspect [--target isolated|authenticated]
+  cf4 browser screenshot [--full-page] --png [--target isolated|authenticated]
+                                      the page as a PNG to a file or a pipe, with password and other
+                                      sensitive fields covered (cf4 --json browser screenshot for the
+                                      reply as JSON). --full-page takes the whole page, scaled down
+                                      when it is long
   cf4 browser click <element-ref> [--target isolated|authenticated]
+  cf4 browser hover <element-ref> [--target isolated|authenticated]
+  cf4 browser scroll <up|down|left|right> [--amount <pixels>] [--element-ref <element-ref>]
+                  [--target isolated|authenticated]
+                                      scroll the page, or the area under an element (most of one screen
+                                      unless --amount says how far)
   cf4 browser fill <element-ref> (<value>|--value <text>|-) [--target isolated|authenticated]
   cf4 browser fill-fields (--fields '<json>'|--fields -|--file <path>) [--target isolated]
-                                      batch-fill 1..16 unique main-frame fields on an isolated session
+                                      batch-fill 1..16 unique fields on an isolated session
                                       from JSON array of {\"elementRef\",\"value\"} objects (element_ref
                                       alias accepted; total value bytes <= 16384; pre-validated before
                                       mutating any field)
+  cf4 browser upload <element-ref> <path>... [--target isolated|authenticated]
+                                      give local files to a file input, or to the button that opens a
+                                      file chooser
+  cf4 browser download <element-ref> [--target isolated|authenticated]
+                                      click an element and save the file it downloads on this host
   cf4 browser press <key> [--element-ref <element-ref>] [--target isolated|authenticated]
                                       navigation and page-level keys (Escape, Tab, Arrow*, Home, End,
                                       PageUp, PageDown) need no target. An activating key (Enter,
@@ -92,17 +107,18 @@ For an agent on the team
   cf4 browser request-login --url <url> --reason \"<text>\"
   cf4 browser diagnose <lighthouse|trace-metrics> [--url <url>] [--target isolated|authenticated]
                                       control the host-managed ConsensFlow browser or run allowlisted
-                                      diagnostics (when Browser Use is set to ConsensFlow; not Counsel;
-                                      default target is isolated). request-login opens the CF4 browser
-                                      for the host's owner to sign in and returns at once; a board note
+                                      diagnostics (when Browser Use is set to ConsensFlow; default
+                                      target is isolated; on authenticated you see and control only
+                                      the tabs you opened). request-login opens the CF4 browser for
+                                      the host's owner to sign in and returns at once; a board note
                                       follows when sign-in completes, is dismissed, or expires (then
-                                      verify access with open and inspect; not on blind tasks)
+                                      verify access with open and inspect)
   cf4 desktop status                  the desktop lease, and the actions this host runs now: how each
                                       is written and the choices it takes
   cf4 desktop done                    release the desktop
                                       control this host's interactive desktop session under the host
-                                      desktop lease (when Computer Use is set to ConsensFlow; not Counsel
-                                      or blind; never accepts --machine, CF4_MACHINE, or --socket)
+                                      desktop lease (when Computer Use is set to ConsensFlow; never
+                                      accepts --machine, CF4_MACHINE, or --socket)
 
 For Counsel
   cf4 message revise <m-n> [\"<text>\"|-|--file <path>]
@@ -280,10 +296,11 @@ You only, from a terminal of your own
                                       or queued work
   cf4 team change <name> --harness <harness> [--model <model>] [--effort <effort>]
                [-- <your own arguments>]
-                                      what it runs on from its next start, said whole; a Chief's
-                                      or a Counsel's terminal is started again on its conversation,
-                                      on the new model, once it is at rest. Another harness for
-                                      either is a Switch
+                                      what it runs on, said whole: from its next task (one it has
+                                      begun goes on as it was started, unless a limit holds it); a
+                                      Chief's or a Counsel's terminal is started again on its
+                                      conversation, on the new model, once it is at rest. Another
+                                      harness for either is a Switch
   cf4 history --message <m-n> [--of <name>]
                                       read one board message in full (Counsel and the user may
                                       omit --of for any permitted project log message)
@@ -358,6 +375,8 @@ pub enum SessionRoleMode {
     /// `--turn`: as a turn starts, tell the host the session and print what changed of the team
     /// since the terminal was last told (`BCC-05`).
     Turn,
+    /// `--mid-turn`: between the tool calls of a turn, print how many messages wait (`m-8191`).
+    MidTurn,
     /// `--guard`: before a call of one of the board's tools, print that it is denied where a
     /// sub-agent makes it, and nothing where the terminal's own agent does. Asks no host.
     Guard,
@@ -442,11 +461,9 @@ pub enum Command {
     SpecBatch {
         calls: Vec<BoardCall>,
     },
-    /// `cf4 desktop screenshot <window> --png`: the frame's PNG bytes to stdout, never a terminal,
-    /// with its handle and size on stderr (`T-1929` §3.4).
-    DesktopPng {
-        window_handle: String,
-    },
+    /// `cf4 desktop screenshot <window> --png` and `cf4 browser screenshot --png`: the PNG bytes to
+    /// stdout, never a terminal, with what they show on stderr (`T-1929` §3.4).
+    Png(BoardCall),
     Call(BoardCall),
 }
 
@@ -455,7 +472,7 @@ impl Command {
     pub fn is_desktop(&self) -> bool {
         matches!(
             self,
-            Self::DesktopPng { .. }
+            Self::Png(BoardCall::DesktopRun { .. })
                 | Self::Call(BoardCall::DesktopRun { .. } | BoardCall::DesktopStatus | BoardCall::DesktopDone)
         )
     }
@@ -661,9 +678,18 @@ fn browser_shape(verb: &[&str]) -> Shape {
         "browser wait" => Shape { values: &["--target", "--text", "--selector", "--timeout-ms"], ..Shape::default() },
         "browser diagnose" => Shape { values: &["--target", "--url"], ..Shape::default() },
         "browser request-login" => Shape { values: &["--url", "--reason"], ..Shape::default() },
-        "browser inspect" | "browser click" | "browser select-tab" | "browser close-tab" | "browser close-session" => {
-            Shape { values: &["--target"], ..Shape::default() }
+        "browser screenshot" => {
+            Shape { values: &["--target"], switches: &["--full-page", "--png"], ..Shape::default() }
         }
+        "browser scroll" => Shape { values: &["--target", "--amount", "--element-ref"], ..Shape::default() },
+        "browser inspect"
+        | "browser click"
+        | "browser hover"
+        | "browser upload"
+        | "browser download"
+        | "browser select-tab"
+        | "browser close-tab"
+        | "browser close-session" => Shape { values: &["--target"], ..Shape::default() },
         _ => Shape::default(),
     };
     Shape { said_as: Some(said_as), ..shape }
@@ -678,6 +704,7 @@ fn shape_of(verb: &[&str]) -> Shape {
                 "--quiet",
                 "--notify",
                 "--turn",
+                "--mid-turn",
                 "--guard",
                 "--stop",
                 "--status-line",
@@ -1325,6 +1352,8 @@ pub(crate) fn parse_for(args: &[String], cwd: &Path, member: bool) -> Result<Inv
                 SessionRoleMode::Notify
             } else if line.switch("--turn") {
                 SessionRoleMode::Turn
+            } else if line.switch("--mid-turn") {
+                SessionRoleMode::MidTurn
             } else if line.switch("--quiet") {
                 SessionRoleMode::Quiet
             } else if line.switch("--guard") {
@@ -2197,12 +2226,57 @@ pub(crate) fn parse_for(args: &[String], cwd: &Path, member: bool) -> Result<Inv
                 line.option("--target").map(|word| browser_cmd::target_of(&word)).transpose()?.unwrap_or_default();
             Command::Call(BoardCall::BrowserRun { target, action: BrowserAction::Inspect })
         }
-        ["browser", "click"] => {
+        ["browser", "screenshot"] => {
+            no_more_of_a_spec(&all, 2, &written)?;
+            let target =
+                line.option("--target").map(|word| browser_cmd::target_of(&word)).transpose()?.unwrap_or_default();
+            let call = BoardCall::BrowserRun {
+                target,
+                action: BrowserAction::Screenshot { full_page: line.switch("--full-page") },
+            };
+            match (line.switch("--png"), json) {
+                (true, true) => return Err("cf4 browser screenshot takes --png or --json, not both".to_owned()),
+                (true, false) => Command::Png(call),
+                (false, true) => Command::Call(call),
+                (false, false) => {
+                    return Err("cf4 browser screenshot needs --png (binary PNG to a file or a pipe) or the reply as \
+                                JSON: cf4 --json browser screenshot"
+                        .to_owned())
+                }
+            }
+        }
+        ["browser", "click" | "hover" | "download"] => {
             no_more_of_a_spec(&all, 3, &written)?;
             let target =
                 line.option("--target").map(|word| browser_cmd::target_of(&word)).transpose()?.unwrap_or_default();
             let element_ref = browser_cmd::element_ref_of(one(&all, 2, "the element reference")?)?;
-            Command::Call(BoardCall::BrowserRun { target, action: BrowserAction::Click { element_ref } })
+            let action = match verb[1] {
+                "click" => BrowserAction::Click { element_ref },
+                "hover" => BrowserAction::Hover { element_ref },
+                _ => BrowserAction::Download { element_ref },
+            };
+            Command::Call(BoardCall::BrowserRun { target, action })
+        }
+        ["browser", "scroll"] => {
+            no_more_of_a_spec(&all, 3, &written)?;
+            let target =
+                line.option("--target").map(|word| browser_cmd::target_of(&word)).transpose()?.unwrap_or_default();
+            let amount = line.option("--amount").map(|word| browser_cmd::scroll_amount_of(&word)).transpose()?;
+            let element_ref =
+                line.option("--element-ref").map(|word| browser_cmd::element_ref_of(&word)).transpose()?;
+            let direction = browser_cmd::scroll_direction_of(one(&all, 2, "the scroll direction")?)?;
+            Command::Call(BoardCall::BrowserRun {
+                target,
+                action: BrowserAction::Scroll { direction, amount, element_ref },
+            })
+        }
+        ["browser", "upload"] => {
+            let target =
+                line.option("--target").map(|word| browser_cmd::target_of(&word)).transpose()?.unwrap_or_default();
+            let element_ref = browser_cmd::element_ref_of(one(&all, 2, "the element reference")?)?;
+            one(&all, 3, "the file to upload")?;
+            let paths = browser_cmd::cli_upload_paths_of(&all[3..], cwd)?;
+            Command::Call(BoardCall::BrowserRun { target, action: BrowserAction::Upload { element_ref, paths } })
         }
         ["browser", "fill"] => {
             let target =
@@ -2431,7 +2505,7 @@ pub(crate) fn parse_for(args: &[String], cwd: &Path, member: bool) -> Result<Inv
             let window_handle = desktop_cmd::handle_of(one(&all, 2, "the window handle")?, "a window handle")?;
             match (line.switch("--png"), json) {
                 (true, true) => return Err("cf4 desktop screenshot takes --png or --json, not both".to_owned()),
-                (true, false) => Command::DesktopPng { window_handle },
+                (true, false) => Command::Png(BoardCall::DesktopRun { op: DesktopOp::Screenshot { window_handle } }),
                 (false, true) => desktop_run(DesktopOp::Screenshot { window_handle })?,
                 (false, false) => {
                     return Err("cf4 desktop screenshot needs --png (binary PNG to a file or a pipe) or the reply \
@@ -2477,11 +2551,19 @@ pub(crate) fn parse_for(args: &[String], cwd: &Path, member: bool) -> Result<Inv
 #[cfg(test)]
 mod tests {
     use super::*;
-    use cf_proto::NativeSpecStatus;
+    use cf_proto::{BrowserScrollDirection, NativeSpecStatus};
+
+    /// The folder each command is given in: a whole path on this system.
+    const HERE: &str = if cfg!(windows) { r"C:\work\demo" } else { "/work/demo" };
+
+    /// `path` as a command given [`HERE`] makes it whole.
+    fn whole(path: &str) -> String {
+        Path::new(HERE).join(path).to_string_lossy().into_owned()
+    }
 
     fn parsed(line: &[&str]) -> Result<Invocation, String> {
         let args: Vec<String> = line.iter().map(|word| (*word).to_owned()).collect();
-        parse(&args, Path::new("/work/demo"))
+        parse(&args, Path::new(HERE))
     }
 
     fn call(line: &[&str]) -> BoardCall {
@@ -2498,16 +2580,13 @@ mod tests {
             Command::ProjectAdd { dir, chief_args, .. } => (dir, chief_args),
             other => panic!("{other:?}"),
         };
-        assert_eq!(added(&["project", "add"]), ("/work/demo".to_owned(), Vec::new()));
-        assert_eq!(added(&["project", "add", "/src/new"]), ("/src/new".to_owned(), Vec::new()));
-        assert_eq!(
-            added(&["project", "add", "-odd"]),
-            (Path::new("/work/demo").join("-odd").to_string_lossy().into_owned(), Vec::new())
-        );
+        assert_eq!(added(&["project", "add"]), (HERE.to_owned(), Vec::new()));
+        assert_eq!(added(&["project", "add", "/src/new"]), (whole("/src/new"), Vec::new()));
+        assert_eq!(added(&["project", "add", "-odd"]), (whole("-odd"), Vec::new()));
         assert_eq!(added(&["project", "add", "~/Fresh Repo"]), ("~/Fresh Repo".to_owned(), Vec::new()));
         assert_eq!(
             added(&["project", "add", "/src/new", "--harness", "codex", "--", "--sandbox", "workspace-write"]),
-            ("/src/new".to_owned(), vec!["--sandbox".to_owned(), "workspace-write".to_owned()])
+            (whole("/src/new"), vec!["--sandbox".to_owned(), "workspace-write".to_owned()])
         );
         assert_eq!(parsed(&["project", "add", "/a", "/b"]).unwrap_err(), "project add takes one folder");
         assert_eq!(
@@ -2573,6 +2652,7 @@ mod tests {
         assert_eq!(hook(&["session-role", "/r.md"]), (Some(PathBuf::from("/r.md")), SessionRoleMode::Role, None));
         assert_eq!(hook(&["session-role", "--quiet"]), (None, SessionRoleMode::Quiet, None));
         assert_eq!(hook(&["session-role", "--turn"]), (None, SessionRoleMode::Turn, None));
+        assert_eq!(hook(&["session-role", "--mid-turn"]), (None, SessionRoleMode::MidTurn, None));
         assert_eq!(hook(&["session-role", "--guard"]), (None, SessionRoleMode::Guard, None));
         assert_eq!(hook(&["session-role", "--stop"]), (None, SessionRoleMode::Stop, None));
         assert_eq!(hook(&["session-role", "--permission-timeout"]), (None, SessionRoleMode::PermissionTimeout, None));
@@ -2928,7 +3008,7 @@ mod tests {
         assert_eq!(
             project_add(&["project", "add"]),
             Command::ProjectAdd {
-                dir: "/work/demo".to_owned(),
+                dir: HERE.to_owned(),
                 name: None,
                 new_project: false,
                 harness: None,
@@ -2941,7 +3021,7 @@ mod tests {
         assert_eq!(
             project_add(&["project", "add", "sub"]),
             Command::ProjectAdd {
-                dir: Path::new("/work/demo").join("sub").to_string_lossy().into_owned(),
+                dir: whole("sub"),
                 name: None,
                 new_project: false,
                 harness: None,
@@ -2972,7 +3052,7 @@ mod tests {
                 "v",
             ]),
             Command::ProjectAdd {
-                dir: Path::new("/work/demo").join("./shared").to_string_lossy().into_owned(),
+                dir: whole("./shared"),
                 name: Some("App 2".to_owned()),
                 new_project: true,
                 harness: Some("agy".to_owned()),
@@ -3875,7 +3955,7 @@ mod tests {
 
     #[test]
     fn memory_checks_and_blind_cli_flags_validate_and_reject_orphan_companion_flags() {
-        let cwd = Path::new("/work/demo");
+        let cwd = Path::new(HERE);
         let parsed = |words: &[&str]| parse(&words.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>(), cwd);
 
         // `memory save` supports `--summary -` (stdin) and `--file <path>`, refusing both together.
@@ -4225,6 +4305,20 @@ mod tests {
     }
 
     #[test]
+    fn a_browser_screenshot_is_a_png_or_json_and_never_plain_text() {
+        let shot = |full_page| BoardCall::BrowserRun {
+            target: BrowserTarget::Authenticated,
+            action: BrowserAction::Screenshot { full_page },
+        };
+        let png = parsed(&["browser", "screenshot", "--target", "authenticated", "--full-page", "--png"]).unwrap();
+        assert_eq!(png.command, Command::Png(shot(true)));
+        assert!(!png.command.is_desktop() && !png.json);
+        let json = parsed(&["--json", "browser", "screenshot", "--target", "authenticated"]).unwrap();
+        assert_eq!((json.command, json.json), (Command::Call(shot(false)), true));
+        assert!(parsed(&["browser", "screenshot"]).unwrap_err().contains("--png"));
+    }
+
+    #[test]
     fn browser_commands_parse_validate_and_never_echo_inputs() {
         assert_eq!(
             call(&[
@@ -4258,6 +4352,29 @@ mod tests {
                 action: BrowserAction::Click { element_ref: "el-1".to_owned() },
             }
         );
+        let element_ref = || "el-1".to_owned();
+        for (line, action) in [
+            (&["browser", "hover", "el-1"][..], BrowserAction::Hover { element_ref: element_ref() }),
+            (&["browser", "download", "el-1"], BrowserAction::Download { element_ref: element_ref() }),
+            (
+                &["browser", "scroll", "down"],
+                BrowserAction::Scroll { direction: BrowserScrollDirection::Down, amount: None, element_ref: None },
+            ),
+            (
+                &["browser", "scroll", "left", "--amount", "300", "--element-ref", "el-1"],
+                BrowserAction::Scroll {
+                    direction: BrowserScrollDirection::Left,
+                    amount: Some(300),
+                    element_ref: Some(element_ref()),
+                },
+            ),
+            (
+                &["browser", "upload", "el-1", "a.csv", "b.csv"],
+                BrowserAction::Upload { element_ref: element_ref(), paths: vec![whole("a.csv"), whole("b.csv")] },
+            ),
+        ] {
+            assert_eq!(call(line), BoardCall::BrowserRun { target: BrowserTarget::Isolated, action }, "{line:?}");
+        }
         assert_eq!(
             call(&["browser", "fill", "el-2", "hello world"]),
             BoardCall::BrowserRun {
@@ -4516,6 +4633,19 @@ mod tests {
             &["browser", "wait", "--timeout-ms", "0"],
             &["browser", "wait", "--timeout-ms", CANARY],
             &["browser", "diagnose"],
+            &["browser", "screenshot"],
+            &["browser", "screenshot", CANARY, "--png"],
+            &["browser", "screenshot", "--png", "--target", CANARY],
+            &["--json", "browser", "screenshot", "--png"],
+            &["browser", "hover"],
+            &["browser", "download", "el-1", CANARY],
+            &["browser", "scroll"],
+            &["browser", "scroll", CANARY],
+            &["browser", "scroll", "down", "--amount", CANARY],
+            &["browser", "scroll", "down", "--amount", "0"],
+            &["browser", "upload", "el-1"],
+            &["browser", "upload", "el-1", ""],
+            &["browser", "upload", "el-1", "SECRET_FILL_CANARY\n"],
             &["browser", "diagnose", CANARY],
             &["browser", "diagnose", "lighthouse", "--url", "file:///SECRET_FILL_CANARY"],
             &["browser", "request-login"],
@@ -4774,7 +4904,10 @@ mod tests {
         }
         // `--png`: the frame's bytes, for a file or a pipe; the call is the very screenshot.
         let png = parsed(&["desktop", "screenshot", "win-1", "--png"]).unwrap();
-        assert_eq!(png.command, Command::DesktopPng { window_handle: "win-1".to_owned() });
+        assert_eq!(
+            png.command,
+            Command::Png(BoardCall::DesktopRun { op: DesktopOp::Screenshot { window_handle: "win-1".to_owned() } })
+        );
         assert!(png.command.is_desktop() && !png.json);
         for line in [
             &["desktop", "-h"][..],
@@ -4879,7 +5012,7 @@ mod tests {
         for cmd in actions.copied().chain(["desktop inspect", "desktop invoke"]) {
             assert!(!usage.contains(&format!("cf4 {cmd}")), "USAGE names `cf4 {cmd}`");
         }
-        for word in ["screenshot", "pointer", "hotkey", "press-key", "set-text", "--png", "--to-x", "--surface"] {
+        for word in ["pointer", "hotkey", "press-key", "set-text", "--to-x", "--surface"] {
             assert!(!usage.contains(word), "USAGE says {word}");
         }
     }

@@ -1644,10 +1644,62 @@ fn task_conversation_archive_and_continuation_preserve_the_model_and_harness() {
     assert_eq!(earlier[0].model.as_deref(), Some("gpt-5.4"));
     assert_eq!(earlier[0].effort.as_deref(), Some("high"));
 
+    // One a task left before is not the one it ended in.
+    store.conversation_set(1, Some(1), "claude", "sess-t1-b", 300).unwrap();
+    store.conversation_archive_for_task(1, 350, false).unwrap();
+    assert_eq!(store.earlier_conversation_for_task(1, 1, "claude").unwrap().as_deref(), Some("sess-t1-b"));
+    assert_eq!(store.earlier_conversation_for_task(1, 1, "codex").unwrap(), None);
+
     // Task `continue_from_task_id` round-trips cleanly.
     store.task_set_continue_from(2, Some(1)).unwrap();
     assert_eq!(store.task(2).unwrap().unwrap().continue_from_task_id, Some(1));
     assert_eq!(store.tasks_continuing_from(1, 1).unwrap().iter().map(|t| t.id).collect::<Vec<_>>(), vec![2]);
+}
+
+/// A conversation is kept with what it was last started on, its harness's own model included, and
+/// never with what its member was given since for another harness. A member's own keeps no task.
+#[test]
+fn a_conversation_kept_for_its_history_says_what_it_ran_on() {
+    let store = Ledger::in_memory().unwrap();
+    seed_work(&store);
+    store.member_change(1, "codex", Some("gpt-new"), Some("low"), Some("GPT New"), &[]).unwrap();
+    for (task, name) in [(None, "own"), (Some(1), "on-default"), (Some(2), "unsaid")] {
+        store.conversation_set(1, task, "codex", name, 100).unwrap();
+    }
+    store.conversation_launched(1, None, Some("gpt-old"), Some("high"), 100).unwrap();
+    store.conversation_launched(1, Some(1), None, None, 100).unwrap();
+    let launched = store.conversation_active(1, Some(1)).unwrap().unwrap().launched;
+    assert_eq!(launched, Some(Launched { model: None, effort: None, at_ms: 100 }));
+    let archive = |task| store.conversation_archive_one(1, task, 200, true).unwrap();
+    archive(None);
+    archive(Some(1));
+    archive(Some(2));
+    store.conversation_set(1, Some(2), "claude", "elsewhere", 300).unwrap();
+    archive(Some(2));
+    let mut kept: Vec<_> = store
+        .earlier_conversations(1)
+        .unwrap()
+        .into_iter()
+        .map(|one| (one.name.unwrap(), one.task_id, one.model, one.effort, one.cut))
+        .collect();
+    kept.sort();
+    let said = |text: &str| Some(text.to_owned());
+    assert_eq!(
+        kept,
+        [
+            ("elsewhere".to_owned(), Some(2), None, None, true),
+            ("on-default".to_owned(), Some(1), None, None, true),
+            ("own".to_owned(), None, said("gpt-old"), said("high"), true),
+            ("unsaid".to_owned(), Some(2), said("GPT New"), said("low"), true),
+        ]
+    );
+    assert!(store.conversations_of_member(1).unwrap().is_empty());
+
+    store.conversation_set(1, Some(1), "codex", "again", 400).unwrap();
+    store.conversation_launched(1, Some(1), Some("gpt-old"), None, 400).unwrap();
+    store.conversation_launch_forget(1, 1).unwrap();
+    let again = store.conversation_active(1, Some(1)).unwrap().unwrap();
+    assert_eq!((again.name.as_str(), again.launched), ("again", None));
 }
 
 #[test]

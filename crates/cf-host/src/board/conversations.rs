@@ -32,6 +32,12 @@ pub(super) struct LogName {
     previous: Option<Arc<said::Snapshot>>,
 }
 
+/// Whether `key`'s terminal may still run on `harness`: a task's goes on there whatever its member
+/// was changed to since, for as long as its run is granted.
+fn may_run_on(member: &Member, key: PaneKey, harness: &str) -> bool {
+    key.task.is_some() || member.harness == harness
+}
+
 struct Naming {
     launch: Arc<Launch>,
     generation: u64,
@@ -79,6 +85,32 @@ impl BoardRuntime {
             })
             .ok()
             .flatten()
+    }
+
+    /// Before members are changed to another harness, copies what was said in their tasks'
+    /// conversations on the one they leave, off the turn: one that begins again there is started
+    /// in the same launch folder, where the record of the conversation it left may be.
+    pub(super) fn copy_before_leaving_harness(&self, caller: &Caller, project: Option<&str>, call: &BoardCall) {
+        if *caller != Caller::Person {
+            return;
+        }
+        let ledger = self.board.ledger();
+        let changed = match call {
+            BoardCall::MemberChange { name, harness, .. } => self
+                .project_for(caller, project)
+                .and_then(|project| Ok(ledger.member_by_name(project.id, name)?))
+                .map(|member| member.map(|member| (member.id, vec![harness.clone()])).into_iter().collect()),
+            _ => self.members_to_change(caller, project, call),
+        };
+        let mut left = Vec::new();
+        for (member, to) in changed.unwrap_or_default() {
+            for one in ledger.conversations_of_member(member).unwrap_or_default() {
+                if one.task_id.is_some() && to.iter().any(|harness| *harness != one.harness) {
+                    left.extend(self.active_copy(PaneKey { member, task: one.task_id }));
+                }
+            }
+        }
+        self.copy_said(&left);
     }
 
     pub(super) fn copy_standing_soon(self: &Arc<Self>, member_id: i64) {
@@ -189,7 +221,7 @@ impl BoardRuntime {
         };
         let ledger = self.board.ledger();
         let start = ledger.atomic(|| -> Result<_, cf_ledger::LedgerError> {
-            let Some(member) = ledger.member(key.member)?.filter(|m| !m.left && m.harness == harness) else {
+            let Some(member) = ledger.member(key.member)?.filter(|m| !m.left && may_run_on(m, key, &harness)) else {
                 return Ok(None);
             };
             let Some(project) = ledger.project(member.project_id)? else { return Ok(None) };
@@ -376,7 +408,7 @@ impl BoardRuntime {
         let key = launch.key;
         let change = ledger.atomic(|| -> Result<_, cf_ledger::LedgerError> {
             let Some(member) = launch.owner.member(ledger, key.member)? else { return Ok(None) };
-            if member.harness != launch.harness || !launch.granted(ledger)? {
+            if !may_run_on(&member, key, &launch.harness) || !launch.granted(ledger)? {
                 return Ok(None);
             }
             // Persisted `--blind` (`B2` / T-1500): NEVER adopt an externally discovered record
@@ -487,12 +519,12 @@ impl BoardRuntime {
     /// Best-effort read-only discovery of the session the terminal of `key` (launched at
     /// `launched_at_ms`) is in, where its harness names its own and the board has not heard the
     /// name: Codex paused mid-turn before `-c notify` fires, or the person kept their own
-    /// `notify`; Muse Code on Windows, where no `SessionStart` hook is added. Whose a session is
-    /// is the adapter's to say ([`cf_harness::scan::SessionOwner`]): by the folder it runs in,
-    /// unsure while another unnamed terminal of the harness runs in the same folder (across all
-    /// projects sharing that folder); or by the harness's process, exact anywhere on the host. A
-    /// name heard from the agent, or from its hook, always wins. Says whether there is nothing
-    /// more to look for.
+    /// `notify`; Muse Code whose own settings name a file of hooks, which leaves the board's out.
+    /// Whose a session is is the adapter's to say ([`cf_harness::scan::SessionOwner`]): by the
+    /// folder it runs in, unsure while another unnamed terminal of the harness runs in the same
+    /// folder (across all projects sharing that folder); or by the harness's process, exact
+    /// anywhere on the host. A name heard from the agent, or from its hook, always wins. Says
+    /// whether there is nothing more to look for.
     pub(super) fn discover_session(
         &self,
         key: PaneKey,
@@ -504,7 +536,7 @@ impl BoardRuntime {
         use cf_harness::scan::SessionOwner;
         let ledger = self.board.ledger();
         let Ok(Some(member)) = ledger.member(key.member) else { return true };
-        if member.harness != harness_id {
+        if !may_run_on(&member, key, harness_id) {
             return true;
         }
         if self.key_is_blind_task(of_task) {

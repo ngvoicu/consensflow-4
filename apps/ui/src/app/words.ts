@@ -794,7 +794,20 @@ export function memberLine(member: MemberView): string {
   if (member.startedOn === null) {
     return runsOn;
   }
-  return member.restartsAtRest ? `${runsOn} (restarts after turn)` : `${runsOn} (from next start)`;
+  if (member.restartsAtRest) {
+    return `${runsOn} (restarts after turn)`;
+  }
+  return `${runsOn} (from next ${takesTasks(member.role) ? "task" : "start"})`;
+}
+
+/** From when a member changed just now runs on what it was changed to. */
+export function changeStarts(member: MemberView): string {
+  if (!takesTasks(member.role)) {
+    return "from its next start";
+  }
+  return member.availability.state === "blocked"
+    ? "from now, its held work included, except a turn under way"
+    : "from its next task";
 }
 
 /** What the currently running terminal started on when settings changed mid-run. */

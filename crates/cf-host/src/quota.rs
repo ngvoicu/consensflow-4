@@ -2,13 +2,13 @@
 //! Only the engine predicate runs inside routing. It never calls the ledger or starts a process.
 use super::*;
 use crate::capabilities::ProbeTempDir;
-use crate::launch_files::OwnRead;
 use cf_harness::claude::quota::{
     claude_quota_probe_args, parse_stream_json_quota, ClaudeQuotaProbe, CLAUDE_QUOTA_PROBE_SETTINGS,
 };
 use cf_harness::codex::usage::CodexQuotaProbe;
 use cf_harness::quota::{BillingMode, QuotaSourceReading, QuotaSupport, CAPABILITY_MATRIX};
 use cf_harness::record::{Refusal, Refused as Kind};
+use cf_harness::OwnRead;
 use cf_proto::{
     HostRequest, HostResponse, QuotaCapabilityView, QuotaFreshness, QuotaReadingStatus, QuotaSourceView,
     QuotaStatusView, QuotaSupportKind, QuotaThresholdRule, QuotaWindowView,
@@ -1628,7 +1628,7 @@ impl BoardRuntime {
     }
 
     pub(super) fn quota_retry_succeeded_for(&self, key: PaneKey) {
-        let Ok(Some(member)) = self.board.ledger().member(key.member) else { return };
+        let Some(member) = self.member_running(key) else { return };
         let (_, freed) = self.quota.update(false, |state| {
             // Release shared exhaustion only when the successful attempt itself ran on the
             // matching verified account/profile; an isolated API/local retry never clears peers.
@@ -2790,7 +2790,7 @@ echo '{"status":"SUCCESS","command":{"data":{"groups":[{"buckets":[{"bucket_id":
         let refusal = cf_harness::Codex
             .record_refusal(include_str!("../../cf-harness/tests/fixtures/records/quota/codex.jsonl"))
             .unwrap();
-        let scope = rt.refused(first.id, &refusal, rt.wall_now()).scope;
+        let scope = rt.refused(PaneKey::own(first.id), &refusal, rt.wall_now()).scope;
         assert_eq!(refusal.refused, Kind::Usage);
         rt.quota_refused(PaneKey::own(first.id), &first, scope, &refusal);
         assert!(
@@ -2953,7 +2953,12 @@ echo '{"status":"SUCCESS","command":{"data":{"groups":[{"buckets":[{"bucket_id":
         let reason =
             rt.settled_failure_of(PaneKey::own(first.id), None, Some("Individual quota reached.")).unwrap().0.unwrap();
         assert_eq!(reason.resets_at_ms, Some(60000));
-        rt.quota_refused(PaneKey::own(first.id), &first, rt.refused(first.id, &reason, rt.wall_now()).scope, &reason);
+        rt.quota_refused(
+            PaneKey::own(first.id),
+            &first,
+            rt.refused(PaneKey::own(first.id), &reason, rt.wall_now()).scope,
+            &reason,
+        );
         assert!(rt.board.is_quota_reserved(&peer), "verified usage probe data lost before first poll");
         let third = member_on(&rt, &p, "w2", MemberRole::Worker, "agy", Some("opus"));
         let unknown = member_on(&rt, &p, "w3", MemberRole::Worker, "agy", Some("future-family"));
@@ -3123,6 +3128,7 @@ echo '{"status":"SUCCESS","command":{"data":{"groups":[{"buckets":[{"bucket_id":
             global_settings: layers.status.as_own(),
             via_batch_shim: false,
             pre_turn: false,
+            role_boot: None,
         });
         let profile = rt.configure_claude_quota(&mut spec, &dir, layers);
         rt.quota.register_launch(PaneKey::own(member.id), member, &own, profile);
@@ -3278,7 +3284,7 @@ echo '{"status":"SUCCESS","command":{"data":{"groups":[{"buckets":[{"bucket_id":
         let key = PaneKey::own(m.id);
         let reason = rt.settled_failure_of(key, None, None).unwrap().0.unwrap();
         assert_eq!(reason.refused, Kind::Usage);
-        rt.quota_refused(key, &m, rt.refused(m.id, &reason, rt.wall_now()).scope, &reason);
+        rt.quota_refused(key, &m, rt.refused(PaneKey::own(m.id), &reason, rt.wall_now()).scope, &reason);
         assert_eq!(
             (rt.board.is_quota_reserved(&peer), rt.board.is_quota_reserved(&other)),
             (true, false),
@@ -3546,7 +3552,7 @@ echo '{"status":"SUCCESS","command":{"data":{"groups":[{"buckets":[{"bucket_id":
             rt.quota_refused(
                 PaneKey::own(member.id),
                 member,
-                rt.refused(member.id, &observed, rt.wall_now()).scope,
+                rt.refused(PaneKey::own(member.id), &observed, rt.wall_now()).scope,
                 &observed,
             );
         };
@@ -3706,7 +3712,7 @@ echo '{"status":"SUCCESS","command":{"data":{"groups":[{"buckets":[{"bucket_id":
             at_ms: Some(NOW),
             resets_at_ms: Some(NOW + 2 * TTL),
         };
-        assert_eq!(rt.refused(counsel.id, &refusal, rt.wall_now()).scope, QuotaScope::Account);
+        assert_eq!(rt.refused(PaneKey::own(counsel.id), &refusal, rt.wall_now()).scope, QuotaScope::Account);
         let evidence = cf_ledger::BlockEvidence {
             kind: cf_ledger::RefusalKind::Usage,
             heading: &refusal.said,
@@ -3798,7 +3804,7 @@ echo '{"status":"SUCCESS","command":{"data":{"groups":[{"buckets":[{"bucket_id":
         let reason = rt.settled_failure_of(key, None, None).unwrap().0.unwrap();
         assert_eq!(reason.refused, Kind::Usage);
         assert_eq!(reason.at_ms, Some(rt.board.now()));
-        rt.quota_refused(key, &m, rt.refused(m.id, &reason, rt.wall_now()).scope, &reason);
+        rt.quota_refused(key, &m, rt.refused(PaneKey::own(m.id), &reason, rt.wall_now()).scope, &reason);
         assert_eq!(
             (rt.board.is_quota_reserved(&peer), rt.board.is_quota_reserved(&other)),
             (false, true),

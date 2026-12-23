@@ -1,85 +1,58 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import type { BoardCall } from "../../bindings/BoardCall";
 import type { BoardView } from "../../bindings/BoardView";
-import type { MemberRole } from "../../bindings/MemberRole";
+import type { MemberSpec } from "../../bindings/MemberSpec";
 import type { MemberView } from "../../bindings/MemberView";
 import type { ProjectView } from "../../bindings/ProjectView";
-import type { TaskView } from "../../bindings/TaskView";
+import type { TeamSlot } from "../../bindings/TeamSlot";
 import type { Tier } from "../../bindings/Tier";
 import { ask } from "../../host/board";
 import type { Bridge } from "../../host/bridge";
 import type { HostIdentityInfo } from "../../host/link";
+import { defaultSlotPreview, differingSlotSet, slotKey } from "../defaultTeam";
 import { type Own, pickWaits, useModels } from "../models";
 import { Dialog } from "../parts";
 import {
+  capitalize,
   CONTINUE_SESSION_ID_CAPABILITY,
   COUNSEL_CAP,
   draftOf,
-  expandInstanceNames,
-  hiredAs,
-  hireCountFor,
-  looksModelDerivedName,
+  formatRunsOn,
   type MemberDraft,
-  NAME_PREFIX,
   nextCounselName,
-  nextName,
-  outlivesTasks,
   projectsInFolder,
   projectsNamed,
-  roleName,
   sessionIdProblem,
   SLOT_INSTANCES_MOST,
   SLOT_ROLES,
-  slotCap,
   type SlotRole,
   slotRoleOf,
   specOf,
-  suggestedModelName,
-  takesTasks,
   TIERS,
   trimmedSessionId,
 } from "../projectForms";
-import { InstanceCount, type SlotCard, SlotGrid, slotWords } from "../SlotGrid";
-import { recoveryStatus, harnessName, type MoveWords, restartPending, stoppedOrStartedBut, tryAgainWords } from "../words";
-import { emptyDraft, MemberFields, RoleAndTier, useHarnesses, useResetOnHostChange } from "./MemberFields";
+import { slotWords } from "../SlotGrid";
+import { changeStarts, type MoveWords, restartPending, stoppedOrStartedBut, tryAgainWords } from "../words";
+import { emptyDraft, useHarnesses, useResetOnHostChange } from "./MemberFields";
+import { SlotMemberForm } from "./SlotMemberForm";
 import { canSwitchMember, SwitchDialog } from "./SwitchDialog";
+import {
+  type LiveSlotEditorState,
+  liveSlotEditorFor,
+  type LiveSlotSubmit,
+  memberStatusText,
+  TeamSlotsEditor,
+} from "./TeamSlotsEditor";
 
-const runsOnLine = (member: MemberView) => {
-  const model = member.modelName ?? member.model;
-  const pendingTo = member.pendingSwitch?.to || member.switchingTo;
-  const waitingOn = member.pendingSwitch?.waitingOn;
-  return [
-    harnessName(member.harness),
-    model ? ` · ${model}` : " · default model",
-    member.effort ? ` · ${member.effort}` : "",
-    member.args.length > 0 ? ` · args: ${member.args.join(" ")}` : "",
-    pendingTo ? ` · switching to ${pendingTo} after turn${waitingOn ? ` (${waitingOn})` : ""}` : "",
-  ].join("");
-};
-
-/** The host also checks work outside the current view, including unanswered questions. */
-function fireRefusal(board: BoardView, member: MemberView): string | null {
-  const active = (task: TaskView) =>
-    task.state !== "backlog" && task.state !== "finished" && task.state !== "cancelled";
-  const held = board.tasks.find((task) => task.assignee === member.name && active(task));
-  return held ? `${member.name} still holds ${held.id}: accept or cancel it before firing` : null;
+interface OpenLeaderEditor {
+  member: string | null;
+  role: "chief" | "counsel";
+  draft: MemberDraft;
 }
 
-function teamStatus(member: MemberView, tasks: TaskView[]): string {
-  const status = member.availability;
-  const recovery = recoveryStatus(status, Date.now());
-  if (recovery) return recovery;
-  if (status.state === "paused" || status.state === "stopped") return status.state;
-  if (member.limit?.kind === "rate") {
-    return ["Rate limited", member.limit.task].filter(Boolean).join(" · ");
-  }
-  const task = tasks.find((t) => t.assignee === member.name &&
-    (t.state === "working" || t.state === "queued" || t.state === "waiting" || t.state === "done"));
-  if (task) return `busy on ${task.id}${member.held ? ` (${member.held})` : ""}`;
-  if (member.running) return "running";
-  if (member.off === "starting") return "starting";
-  return takesTasks(member.role) ? "ready" : "not started";
-}
+type ApplyDefaultConfirm =
+  | { kind: "team" }
+  | { kind: "slot"; role: SlotRole; tier: Tier; occupiedCount: number; clearsSlot: boolean };
 
 /**
  * Project settings dialog: Leadership (mandatory Chief + up to `COUNSEL_CAP` Counsels) and Team slots
@@ -129,35 +102,58 @@ export function ProjectSettingsDialog({
   const counsels = members.filter((member) => member.role === "counsel");
   const [confirmFireCounsel, setConfirmFireCounsel] = useState<string | null>(null);
 
-  const membersIn = (role: SlotRole, tier: Tier) =>
-    members.filter((member) => slotRoleOf(member.role) === role && (member.tier ?? "standard") === tier);
-
-  const slotEditor = (name: string) => {
-    const member = members.find((one) => one.name === name);
-    const slotRole = member && slotRoleOf(member.role);
-    if (!member || !slotRole) return null;
-    const draft = draftOf(member);
-    return {
-      member: name, draft, role: slotRole, slotRole, slotTier: member.tier ?? "standard",
-      initialRuns: { harness: draft.harness, model: draft.model, effort: draft.effort },
-    };
-  };
-
-  const [open, setOpen] = useState<{
-    member: string | null;
-    draft: MemberDraft;
-    role: MemberRole;
-    slotRole?: SlotRole;
-    slotTier?: Tier;
-    count?: number;
-    nameTouched?: boolean;
-    initialRuns?: { harness: string; model: string; effort: string };
-  } | null>(() => initialMember ? slotEditor(initialMember) : null);
-  const editorForm = useRef<HTMLFormElement>(null);
+  const [openSlot, setOpenSlot] = useState<LiveSlotEditorState | null>(() =>
+    initialMember ? liveSlotEditorFor(members, initialMember) : null,
+  );
+  const [openLeader, setOpenLeader] = useState<OpenLeaderEditor | null>(null);
+  const slotFormRef = useRef<HTMLFormElement>(null);
+  const leaderFormRef = useRef<HTMLFormElement>(null);
   useEffect(() => {
-    if (open?.member) editorForm.current?.scrollIntoView?.({ block: "nearest" });
-  }, [open?.member]);
+    if (openSlot?.member) slotFormRef.current?.scrollIntoView?.({ block: "nearest" });
+  }, [openSlot?.member]);
+
   const [busy, setBusy] = useState(false);
+  const [applyingDefault, setApplyingDefault] = useState<string | null>(null);
+  const [confirmApply, setConfirmApply] = useState<ApplyDefaultConfirm | null>(null);
+  const applyTeamButtonRef = useRef<HTMLButtonElement>(null);
+  const slotApplyButtonRefs = useRef(new Map<string, HTMLButtonElement | null>());
+  const [defaultTeamState, setDefaultTeamState] = useState<"unknown" | "none" | "saved">("unknown");
+  const [savedDefaultMembers, setSavedDefaultMembers] = useState<MemberSpec[] | null>(null);
+
+  useEffect(() => {
+    let alive = true;
+    void ask(bridge, null, { call: "defaultTeamGet" }).then((answer) => {
+      if (!alive) return;
+      if (answer.ok && answer.reply.reply === "defaultTeam") {
+        setSavedDefaultMembers(answer.reply.members);
+        setDefaultTeamState(answer.reply.members === null ? "none" : "saved");
+      }
+    });
+    return () => {
+      alive = false;
+    };
+  }, [bridge]);
+
+  const differingSlots = board.defaultTeamDiffering ?? [];
+  const differingKeys = useMemo(() => differingSlotSet(differingSlots), [differingSlots]);
+  const differingOccupiedCount = useMemo(
+    () =>
+      differingSlots.filter(({ role, tier }) => {
+        const sr = slotRoleOf(role);
+        return sr !== null && members.some((m) => slotRoleOf(m.role) === sr && (m.tier ?? "standard") === tier);
+      }).length,
+    [differingSlots, members],
+  );
+  const showDefaultTeamControls = defaultTeamState !== "unknown" || differingSlots.length > 0;
+
+  useEffect(() => {
+    if (differingSlots.length === 0 || busy || applyingDefault !== null) {
+      setConfirmApply(null);
+    } else if (confirmApply?.kind === "slot" && !differingKeys.has(slotKey(confirmApply.role, confirmApply.tier))) {
+      setConfirmApply(null);
+    }
+  }, [differingSlots.length, differingKeys, confirmApply, busy, applyingDefault]);
+
   const [recoveryProblem, setRecoveryProblem] = useState("");
   const changeRecovery = async (enabled: boolean) => {
     setBusy(true);
@@ -172,9 +168,10 @@ export function ProjectSettingsDialog({
   };
   const [refusal, setRefusal] = useState<string | null>(null);
   const [sessionSubmitCount, setSessionSubmitCount] = useState(0);
+
   // Reset any in-progress Hire Counsel Session ID if the host changes or loses support.
   const clearSessionId = () => {
-    setOpen((was) => (was?.draft.sessionId ? { ...was, draft: { ...was.draft, sessionId: "" } } : was));
+    setOpenLeader((was) => (was?.draft.sessionId ? { ...was, draft: { ...was.draft, sessionId: "" } } : was));
     setSessionSubmitCount(0);
   };
   useResetOnHostChange(bridge, host?.hostId, hostLabel, () => {
@@ -186,6 +183,7 @@ export function ProjectSettingsDialog({
       clearSessionId();
     }
   }, [canContinueSession]);
+
   // A refusal in Team slots lands below the whole grid, far from the card that was pressed, and
   // nothing else changes: it is brought into view. (A plain test page has nothing to scroll.)
   const slotsRefusal = useRef<HTMLParagraphElement>(null);
@@ -216,9 +214,11 @@ export function ProjectSettingsDialog({
           setSaid({ where, text: answer.why, tone: "bad" });
         } else {
           const failure = stoppedOrStartedBut(answer.reply);
-          setSaid(failure
-            ? { where, text: `@${name} ${failure}`, tone: "bad" }
-            : { where, text: `Retry requested for @${name}.` });
+          setSaid(
+            failure
+              ? { where, text: `@${name} ${failure}`, tone: "bad" }
+              : { where, text: `Retry requested for @${name}.` },
+          );
         }
         onChanged();
       } finally {
@@ -238,144 +238,66 @@ export function ProjectSettingsDialog({
     );
   };
 
-  const cards: SlotCard[] = members.flatMap((member) => {
-    const role = slotRoleOf(member.role);
-    if (role === null) return [];
-    return {
-      name: member.name,
-      role,
-      tier: member.tier ?? "standard",
-      runsOn: runsOnLine(member),
-      state: teamStatus(member, board.tasks),
-      hiredAs: hiredAs(member),
-      fireDisabledReason: fireRefusal(board, member),
-      retry: retryFor(member, "slots"),
-    };
-  });
-
   const [switching, setSwitching] = useState<string | null>(null);
   const switchingMember = board.members.find((member) => member.name === switching);
 
-  const openForm = (next: typeof open) => {
+  const openSlotForm = (next: LiveSlotEditorState | null) => {
     setRefusal(null);
     setSaid(null);
     setSessionSubmitCount(0);
-    setOpen(next);
+    if (next) setOpenLeader(null);
+    setOpenSlot(next);
   };
 
-  const setDraft = (draft: MemberDraft) =>
-    setOpen((was) => {
-      if (!was) {
-        return null;
-      }
-      const editingTaking = was.member !== null && takesTasks(was.role);
-      const runsChanged =
-        draft.harness !== was.draft.harness || draft.model !== was.draft.model || draft.effort !== was.draft.effort;
-      const baseRuns = was.initialRuns ?? was.draft;
-      if (
-        editingTaking &&
-        !was.nameTouched &&
-        runsChanged &&
-        looksModelDerivedName(was.draft.name, baseRuns.harness, baseRuns.model, baseRuns.effort)
-      ) {
-        const otherTaken = board.members.filter((member) => member.name !== was.member).map((member) => member.name);
-        const autoName = suggestedModelName(draft.harness, draft.model, draft.effort, otherTaken);
-        if (autoName) {
-          return { ...was, draft: { ...draft, name: autoName } };
-        }
-      }
-      return { ...was, draft };
+  const openLeaderForm = (next: OpenLeaderEditor | null) => {
+    setRefusal(null);
+    setSaid(null);
+    setSessionSubmitCount(0);
+    if (next) setOpenSlot(null);
+    setOpenLeader(next);
+  };
+
+  const reportMemberChange = (where: "leadership" | "slots", now: MemberView, renamedFrom: string | null) => {
+    const on = formatRunsOn(now);
+    const renameNote = renamedFrom ? ` (renamed from @${renamedFrom})` : "";
+    setSaid({
+      where,
+      text: now.restartsAtRest
+        ? `Updated @${now.name}${renameNote} to ${on}; terminal will restart once its turn ends.`
+        : `Updated @${now.name}${renameNote} to ${on} ${changeStarts(now)}.`,
     });
+  };
 
-  const edited = board.members.find((member) => member.name === open?.member);
-  const own: Own = edited
-    ? { harness: edited.harness, model: edited.modelName ?? edited.model ?? "", effort: edited.effort ?? "", read: null }
-    : null;
-  const isStandingEdit = open !== null && open.member !== null && outlivesTasks(open.role);
-  const hiring = open?.member === null ? open.slotRole : undefined;
-  const existingInOpenSlot = hiring && open?.slotTier ? membersIn(hiring, open.slotTier).length : 0;
-  const isHiringMultiSlot = hiring !== undefined && slotCap(hiring) > 1;
-  const waits = hiring && existingInOpenSlot >= slotCap(hiring)
-    ? "This slot is full. Close the form and choose another slot."
-    : open
-      ? pickWaits(open.draft, models.reads[open.draft.harness], own)
-      : null;
-
-  // Keep the current tier available even if a converted slot exceeds its hiring limit.
-  const editedRole = edited && slotRoleOf(edited.role);
-  const fullTiers =
-    edited && editedRole
-      ? TIERS.filter((tier) => tier !== edited.tier && membersIn(editedRole, tier).length >= slotCap(editedRole))
-      : [];
-  const { count: hireCount, most: maxHireCount } =
-    isHiringMultiSlot ? hireCountFor(hiring, open?.count, existingInOpenSlot) : { count: 1, most: 1 };
-  const hirePreviewNames =
-    open && isHiringMultiSlot && hireCount > 1
-      ? expandInstanceNames(open.draft.name, hireCount, board.members.map((member) => member.name))
-      : [];
-
-  const save = async () => {
-    if (!open || waits) {
-      return;
-    }
-    const hiringCounsel = open.member === null && open.role === "counsel";
-    if (canContinueSession && hiringCounsel) {
-      if (sessionIdProblem(open.draft.harness, open.draft.sessionId) !== null) {
-        setSessionSubmitCount((count) => count + 1);
-        setRefusal(null);
-        editorForm.current?.querySelector<HTMLInputElement>("input[data-session-id-for]")?.focus();
-        return;
-      }
-    }
+  const saveSlot = async ({ member, nameCustomized, draft, names }: LiveSlotSubmit) => {
     setBusy(true);
     setRefusal(null);
     setSaid(null);
-    const spec = specOf(
-      open.draft,
-      takesTasks(open.role)
-        ? "taking"
-        : open.role === "chief"
-          ? "chief"
-          : "counsel",
-    );
-    const sessionId =
-      canContinueSession && hiringCounsel ? trimmedSessionId(open.draft.sessionId) : undefined;
-    if (open.member === null && hireCount > 1) {
-      const hired: string[] = [];
-      for (const targetName of hirePreviewNames) {
-        const step = await ask(bridge, project.slug, { call: "memberAdd", ...spec, name: targetName });
-        if (!step.ok) {
-          setBusy(false);
-          if (hired.length > 0) {
-            onChanged();
-            setRefusal(`Hired ${hired.map((n) => `@${n}`).join(", ")}, then stopped at @${targetName}: ${step.why}`);
-          } else {
-            setRefusal(step.why);
-          }
-          return;
-        }
-        hired.push(targetName);
-      }
+    const spec = specOf(draft, "taking");
+    if (member === null && names.length > 1) {
+      const membersToAdd: MemberSpec[] = nameCustomized
+        ? names.map((targetName) => ({ ...spec, name: targetName }))
+        : Array.from({ length: names.length }, () => ({ ...spec, name: "" }));
+      const answer = await ask(bridge, project.slug, { call: "membersAdd", members: membersToAdd });
       setBusy(false);
-      setSaid({
-        where: open.slotRole ? "slots" : "leadership",
-        text: `Hired ${hired.length} instances: ${hired.map((n) => `@${n}`).join(", ")}.`,
-      });
-      setOpen(null);
+      if (!answer.ok) {
+        setRefusal(answer.why);
+        return;
+      }
+      if (answer.reply.reply === "members") {
+        const hired = answer.reply.members;
+        setSaid({ where: "slots", text: `Hired ${hired.length} instances: ${hired.map((m) => `@${m.name}`).join(", ")}.` });
+      }
+      setOpenSlot(null);
       onChanged();
       return;
     }
     const answer =
-      open.member === null
-        ? await ask(bridge, project.slug, {
-            call: "memberAdd",
-            ...spec,
-            ...(sessionId !== undefined ? { session_id: sessionId } : {}),
-          })
+      member === null
+        ? await ask(bridge, project.slug, { call: "memberAdd", ...spec })
         : await ask(bridge, project.slug, {
             call: "memberChange",
-            name: open.member,
-            ...(spec.name !== "" && spec.name !== open.member ? { new_name: spec.name } : {}),
+            name: member,
+            ...(spec.name !== "" && spec.name !== member ? { new_name: spec.name } : {}),
             harness: spec.harness,
             model: spec.model,
             effort: spec.effort,
@@ -387,11 +309,10 @@ export function ProjectSettingsDialog({
       setRefusal(answer.why);
       return;
     }
-    const where: "leadership" | "slots" = open.slotRole ? "slots" : "leadership";
-    const was = edited;
+    const was = member !== null ? board.members.find((one) => one.name === member) : undefined;
     const effectiveName =
-      open.member !== null && answer.reply.reply === "memberChanged" ? answer.reply.member.name : open.member;
-    const renamedFrom = open.member !== null && effectiveName !== null && effectiveName !== open.member ? open.member : null;
+      member !== null && answer.reply.reply === "memberChanged" ? answer.reply.member.name : member;
+    const renamedFrom = member !== null && effectiveName !== null && effectiveName !== member ? member : null;
     if (renamedFrom !== null && effectiveName !== null) {
       onRenamed?.(renamedFrom, effectiveName);
     }
@@ -406,32 +327,131 @@ export function ProjectSettingsDialog({
     }
     setBusy(false);
     if (answer.reply.reply === "memberChanged") {
-      const now = answer.reply.member;
-      const on = [harnessName(now.harness), now.modelName ?? now.model, now.effort].filter(Boolean).join(" · ");
-      const renameNote = renamedFrom ? ` (renamed from @${renamedFrom})` : "";
-      setSaid({
-        where,
-        text: now.restartsAtRest
-          ? `Updated @${now.name}${renameNote} to ${on}; terminal will restart once its turn ends.`
-          : `Updated @${now.name}${renameNote} to ${on} from its next start.`,
-      });
+      reportMemberChange("slots", answer.reply.member, renamedFrom);
+    } else if (answer.reply.reply === "member") {
+      setSaid({ where: "slots", text: `Hired @${answer.reply.member.name}.` });
+    }
+    setOpenSlot(null);
+    onChanged();
+  };
+
+  const editedLeader = openLeader?.member !== null ? board.members.find((m) => m.name === openLeader?.member) : undefined;
+  const leaderOwn: Own = editedLeader
+    ? { harness: editedLeader.harness, model: editedLeader.modelName ?? editedLeader.model ?? "", effort: editedLeader.effort ?? "", read: null }
+    : null;
+  const rawLeaderWaits = openLeader ? pickWaits(openLeader.draft, models.reads[openLeader.draft.harness], leaderOwn) : null;
+  const leaderWaits = rawLeaderWaits ? capitalize(rawLeaderWaits) : null;
+
+  const saveLeader = async () => {
+    if (!openLeader || leaderWaits) {
+      return;
+    }
+    const hiringCounsel = openLeader.member === null && openLeader.role === "counsel";
+    if (canContinueSession && hiringCounsel && sessionIdProblem(openLeader.draft.harness, openLeader.draft.sessionId) !== null) {
+      setSessionSubmitCount((count) => count + 1);
+      setRefusal(null);
+      leaderFormRef.current?.querySelector<HTMLInputElement>("input[data-session-id-for]")?.focus();
+      return;
+    }
+    setBusy(true);
+    setRefusal(null);
+    setSaid(null);
+    const spec = specOf(openLeader.draft, openLeader.role);
+    const sessionId = canContinueSession && hiringCounsel ? trimmedSessionId(openLeader.draft.sessionId) : undefined;
+    const answer =
+      openLeader.member === null
+        ? await ask(bridge, project.slug, {
+            call: "memberAdd",
+            ...spec,
+            ...(sessionId !== undefined ? { session_id: sessionId } : {}),
+          })
+        : await ask(bridge, project.slug, {
+            call: "memberChange",
+            name: openLeader.member,
+            ...(spec.name !== "" && spec.name !== openLeader.member ? { new_name: spec.name } : {}),
+            harness: spec.harness,
+            model: spec.model,
+            effort: spec.effort,
+            read: spec.read,
+            args: spec.args,
+          });
+    setBusy(false);
+    if (!answer.ok) {
+      setRefusal(answer.why);
+      return;
+    }
+    if (answer.reply.reply === "memberChanged") {
+      reportMemberChange("leadership", answer.reply.member, null);
     } else if (answer.reply.reply === "member") {
       const now = answer.reply.member;
       if (now.role === "counsel" && !project.paused && !now.running && now.held) {
-        setSaid({
-          where,
-          text: `Hired @${now.name}, but failed to start: ${now.held}`,
-          tone: "bad",
-        });
+        setSaid({ where: "leadership", text: `Hired @${now.name}, but failed to start: ${now.held}`, tone: "bad" });
       } else {
-        setSaid({
-          where,
-          text: `Hired @${now.name}.`,
-        });
+        setSaid({ where: "leadership", text: `Hired @${now.name}.` });
       }
     }
-    setOpen(null);
+    setOpenLeader(null);
     onChanged();
+  };
+
+  const applyDefaultSlots = async (slots: TeamSlot[] | null) => {
+    const key = slots === null ? "all" : slots[0] ? slotKey(slotRoleOf(slots[0].role) ?? "worker", slots[0].tier) : "all";
+    setApplyingDefault(key);
+    setConfirmApply(null);
+    setRefusal(null);
+    setSaid(null);
+    setOpenSlot(null);
+    setOpenLeader(null);
+    try {
+      const answer = await ask(bridge, project.slug, { call: "teamApplyDefault", slots });
+      if (!answer.ok) {
+        setRefusal(answer.why);
+        return;
+      }
+      if (slots === null) {
+        setSaid({ where: "slots", text: "Applied default team to all differing slots." });
+      } else if (slots.length === 1 && slots[0]) {
+        const role = slotRoleOf(slots[0].role);
+        setSaid({
+          where: "slots",
+          text: role ? `Applied default to ${slotWords(role, slots[0].tier)}.` : "Applied default to slot.",
+        });
+      } else {
+        setSaid({ where: "slots", text: `Applied default to ${slots.length} slots.` });
+      }
+      onChanged();
+    } finally {
+      setApplyingDefault(null);
+    }
+  };
+
+  const defaultButtonFor = (role: SlotRole, tier: Tier, occupiedCount: number) => {
+    const key = slotKey(role, tier);
+    const slotLabel = slotWords(role, tier);
+    const preview = defaultSlotPreview(savedDefaultMembers, role, tier, harnesses ?? undefined);
+    const clearsSlot = preview === "clear slot";
+    return (
+      <button
+        ref={(el) => {
+          if (el) slotApplyButtonRefs.current.set(key, el);
+          else slotApplyButtonRefs.current.delete(key);
+        }}
+        type="button"
+        className="quiet-button slot-apply-default"
+        aria-label={`Apply default to ${slotLabel}`}
+        title={preview ? `Apply default: ${preview}` : `Apply default to ${slotLabel}`}
+        disabled={busy || applyingDefault !== null}
+        onClick={() => {
+          if (occupiedCount > 0) {
+            setConfirmApply({ kind: "slot", role, tier, occupiedCount, clearsSlot });
+          } else {
+            void applyDefaultSlots([{ role, tier }]);
+          }
+        }}
+      >
+        {applyingDefault === key ? "Applying…" : "Apply default"}
+      </button>
+    );
   };
 
   const removeMember = async (name: string, where: "leadership" | "slots") => {
@@ -446,162 +466,7 @@ export function ProjectSettingsDialog({
     onChanged();
   };
 
-  const editFromSlot = (name: string) => openForm(slotEditor(name));
-
-  const about = open?.member ?? "the new team member";
-  const openSlotLabel =
-    open !== null && open.slotRole
-      ? slotWords(open.slotRole, open.draft.tier === "" ? null : (open.draft.tier as Tier))
-      : null;
-
-  const form = open ? (
-    <form
-      ref={editorForm}
-      className="staff-add"
-      onSubmit={(event) => {
-        event.preventDefault();
-        void save();
-      }}
-    >
-      <div className="staff-add-head">
-        <span className="staff-add-title">
-          {open.member === null
-            ? open.role === "counsel" ? "Hire Counsel" : `Hire ${openSlotLabel ?? roleName(open.draft.role)}`
-            : `Edit @${open.member}`}
-        </span>
-        {open.member === null && openSlotLabel ? <span className="slot-badge">Slot: {openSlotLabel}</span> : null}
-        {open.member !== null && open.slotRole ? (
-          <span className="slot-badge">Role: {roleName(open.slotRole)}</span>
-        ) : null}
-        <button
-          type="button"
-          className="slot-panel-close"
-          aria-label="Close panel"
-          title="Close"
-          onClick={() => {
-            setRefusal(null);
-            setOpen(null);
-          }}
-        >
-          ×
-        </button>
-      </div>
-      {open.member === null ? (
-        <>
-          <label>
-            Name
-            <input
-              aria-label="Name of the team member"
-              value={open.draft.name}
-              onChange={(event) =>
-                setOpen((was) => (was ? { ...was, nameTouched: true, draft: { ...was.draft, name: event.target.value } } : null))
-              }
-              required
-              autoComplete="off"
-              spellCheck={false}
-              autoFocus
-            />
-          </label>
-          <InstanceCount
-            count={hireCount}
-            most={maxHireCount}
-            label="Instances to hire"
-            onCount={(n) => setOpen((was) => (was ? { ...was, count: n } : null))}
-          />
-        </>
-      ) : !isStandingEdit ? (
-        (() => {
-          const otherTaken = board.members.filter((member) => member.name !== open.member).map((member) => member.name);
-          const modelSuggestion = suggestedModelName(open.draft.harness, open.draft.model, open.draft.effort, otherTaken);
-          return (
-            <label>
-              Name
-              <span className="name-edit-row">
-                <input
-                  aria-label={`Name for ${about}`}
-                  value={open.draft.name}
-                  onChange={(event) =>
-                    setOpen((was) => (was ? { ...was, nameTouched: true, draft: { ...was.draft, name: event.target.value } } : null))
-                  }
-                  required
-                  autoComplete="off"
-                  spellCheck={false}
-                />
-                {modelSuggestion && open.draft.name !== modelSuggestion ? (
-                  <button
-                    type="button"
-                    className="quiet-button name-suggest-btn"
-                    title={`Rename to @${modelSuggestion}`}
-                    onClick={() =>
-                      setOpen((was) => (was ? { ...was, nameTouched: false, draft: { ...was.draft, name: modelSuggestion } } : null))
-                    }
-                  >
-                    Use model name
-                  </button>
-                ) : null}
-              </span>
-            </label>
-          );
-        })()
-      ) : null}
-      {open.member !== null && takesTasks(open.role) ? (
-        <RoleAndTier draft={open.draft} onChange={setDraft} about={about} tierOnly fullTiers={fullTiers} />
-      ) : null}
-      <MemberFields
-        draft={open.draft}
-        harnesses={harnesses}
-        models={models}
-        onChange={setDraft}
-        about={about}
-        fresh={open.member === null}
-        harnessLocked={isStandingEdit}
-        allowSessionId={canContinueSession && open.member === null && open.role === "counsel"}
-        sessionSubmitCount={sessionSubmitCount}
-        onSwitch={isStandingEdit && edited && canSwitchMember(edited) ? () => setSwitching(edited.name) : undefined}
-        key={open.member ?? `${open.role}:${open.slotTier ?? ""}`}
-      />
-      {hirePreviewNames.length > 1 ? (
-        <p className="dialog-note slot-names-preview">Creates: {hirePreviewNames.map((n) => `@${n}`).join(", ")}</p>
-      ) : null}
-      {edited?.availability.state === "blocked" && !isStandingEdit ? (
-        <p className="dialog-note">Changing the harness or model keeps @{edited.name} blocked until recovery is confirmed.</p>
-      ) : null}
-      {isStandingEdit && (
-        <p className="dialog-note">Changing the model restarts the session after the current turn.</p>
-      )}
-      {open.role === "counsel" ? (
-        <p className="dialog-help">Private advisor: inspects board, history, and live terminals; project stays read-only. Drafts to Chief wait for your approval.</p>
-      ) : null}
-      {waits ? (
-        <p className="dialog-note model-wait" role="status">
-          {waits[0]?.toUpperCase()}
-          {waits.slice(1)}
-        </p>
-      ) : null}
-      {refusal ? (
-        <p className="dialog-refusal" role="alert">
-          {refusal}
-        </p>
-      ) : null}
-      <div className="staff-add-actions">
-        <button type="submit" className="primary-button" disabled={busy || waits !== null}>
-          {busy ? (open.member === null ? "Hiring…" : "Saving…") : open.member === null ? (hireCount > 1 ? `Hire ${hireCount}×` : "Hire") : "Save"}
-        </button>
-        <button
-          type="button"
-          className="quiet-button"
-          onClick={() => {
-            setRefusal(null);
-            setOpen(null);
-          }}
-        >
-          Cancel
-        </button>
-      </div>
-    </form>
-  ) : null;
-
-  const coordStatus = (member: MemberView) => <span className="member-meta">{teamStatus(member, board.tasks)}</span>;
+  const coordStatus = (member: MemberView) => <span className="member-meta">{memberStatusText(member, board.tasks)}</span>;
   const saidAt = (where: "leadership" | "slots") =>
     said?.where !== where ? null : said.tone === "bad" ? (
       <p className="dialog-refusal" role="alert">{said.text}</p>
@@ -609,10 +474,7 @@ export function ProjectSettingsDialog({
       <p className="dialog-note" role="status" data-tone={said.tone}>{said.text}</p>
     );
 
-  const slotForms: Partial<Record<SlotRole, { content: React.ReactNode; tier?: Tier | null }>> = {};
-  if (open?.slotRole) {
-    slotForms[open.slotRole] = { content: form, tier: open.slotTier ?? null };
-  }
+  const isStandingEdit = openLeader !== null && openLeader.member !== null;
 
   return (
     <Dialog kind="wide" labelledBy="project-settings-title" onClose={onClose}>
@@ -631,8 +493,12 @@ export function ProjectSettingsDialog({
           ) : null}
         </div>
         <label className="choice-row">
-          <input type="checkbox" checked={project.autoQuotaRecovery ?? true} disabled={busy}
-            onChange={(event) => void changeRecovery(event.currentTarget.checked)} />
+          <input
+            type="checkbox"
+            checked={project.autoQuotaRecovery ?? true}
+            disabled={busy}
+            onChange={(event) => void changeRecovery(event.currentTarget.checked)}
+          />
           <strong>Automatic quota recovery</strong>
           <span className="dialog-help">
             Retry once at a confirmed reset. Unstarted work may move to a lower tier if quota blocks the entire tier.
@@ -654,7 +520,7 @@ export function ProjectSettingsDialog({
                   </div>
                 </div>
                 <span className="member-meta">@{chief.name}</span>
-                <span className="member-meta">{runsOnLine(chief)}</span>
+                <span className="member-meta">{formatRunsOn(chief, { showDefaultModel: true })}</span>
                 {coordStatus(chief)}
                 <span className="slot-tools">
                   {retryFor(chief, "leadership")}
@@ -662,7 +528,7 @@ export function ProjectSettingsDialog({
                     type="button"
                     className="quiet-button"
                     aria-label={`Edit ${chief.name}`}
-                    onClick={() => openForm({ member: chief.name, draft: draftOf(chief), role: chief.role })}
+                    onClick={() => openLeaderForm({ member: chief.name, role: "chief", draft: draftOf(chief) })}
                   >
                     Edit
                   </button>
@@ -693,7 +559,7 @@ export function ProjectSettingsDialog({
                     </button>
                   </div>
                   <span className="member-meta">project read-only · approval-gated drafts to Chief</span>
-                  <span className="member-meta">{runsOnLine(counsel)}</span>
+                  <span className="member-meta">{formatRunsOn(counsel, { showDefaultModel: true })}</span>
                   {coordStatus(counsel)}
                   {confirmingThis ? (
                     <div className="slot-fire-confirm" role="group" aria-label={`Confirm firing ${counsel.name}`}>
@@ -720,7 +586,7 @@ export function ProjectSettingsDialog({
                         type="button"
                         className="quiet-button"
                         aria-label={`Edit ${counsel.name}`}
-                        onClick={() => openForm({ member: counsel.name, draft: draftOf(counsel), role: counsel.role })}
+                        onClick={() => openLeaderForm({ member: counsel.name, role: "counsel", draft: draftOf(counsel) })}
                       >
                         Edit
                       </button>
@@ -741,10 +607,10 @@ export function ProjectSettingsDialog({
                   type="button"
                   className="quiet-button"
                   onClick={() =>
-                    openForm({
+                    openLeaderForm({
                       member: null,
-                      draft: emptyDraft(nextCounselName(members.map((m) => m.name))),
                       role: "counsel",
+                      draft: emptyDraft(nextCounselName(members.map((m) => m.name))),
                     })
                   }
                 >
@@ -753,38 +619,213 @@ export function ProjectSettingsDialog({
               </div>
             ) : null}
           </div>
-          {open && !open.slotRole ? form : null}
+          {openLeader ? (
+            <SlotMemberForm
+              as="form"
+              formRef={leaderFormRef}
+              onSubmit={() => void saveLeader()}
+              title={openLeader.member === null ? "Hire Counsel" : `Edit @${openLeader.member}`}
+              closeLabel="Close panel"
+              onClose={() => openLeaderForm(null)}
+              draft={openLeader.draft}
+              onDraftChange={(draft) => setOpenLeader((was) => (was ? { ...was, draft } : null))}
+              harnesses={harnesses}
+              models={models}
+              about={openLeader.member ?? "the new team member"}
+              fieldsKey={openLeader.member ?? `${openLeader.role}:`}
+              fresh={openLeader.member === null}
+              harnessLocked={isStandingEdit}
+              allowSessionId={canContinueSession && openLeader.member === null && openLeader.role === "counsel"}
+              sessionSubmitCount={sessionSubmitCount}
+              onSwitch={isStandingEdit && editedLeader && canSwitchMember(editedLeader) ? () => setSwitching(editedLeader.name) : undefined}
+              nameField={
+                openLeader.member === null
+                  ? {
+                      label: "Name of the team member",
+                      autoFocus: true,
+                      onChange: (name) => setOpenLeader((was) => (was ? { ...was, draft: { ...was.draft, name } } : null)),
+                    }
+                  : null
+              }
+              notes={
+                <>
+                  {isStandingEdit ? (
+                    <p className="dialog-note">Changing the model restarts the session after the current turn.</p>
+                  ) : null}
+                  {openLeader.role === "counsel" ? (
+                    <p className="dialog-help">
+                      Private advisor: inspects board, history, and live terminals; project stays read-only. Drafts to Chief wait for your approval.
+                    </p>
+                  ) : null}
+                </>
+              }
+              waits={leaderWaits}
+              refusal={refusal}
+              actions={
+                <>
+                  <button type="submit" className="primary-button" disabled={busy || leaderWaits !== null}>
+                    {busy ? (openLeader.member === null ? "Hiring…" : "Saving…") : openLeader.member === null ? "Hire" : "Save"}
+                  </button>
+                  <button type="button" className="quiet-button" onClick={() => openLeaderForm(null)}>
+                    Cancel
+                  </button>
+                </>
+              }
+            />
+          ) : null}
           {saidAt("leadership")}
         </fieldset>
         <fieldset className="project-section">
           <legend>Team slots</legend>
-          <p className="dialog-help">
-            Each slot holds up to {SLOT_INSTANCES_MOST} instances per tier. Each assigned task opens its own terminal.
-          </p>
-          <SlotGrid
-            cards={cards}
-            forms={slotForms}
-            confirmFire
-            onHire={(role, tier) =>
-              openForm({
-                member: null,
-                draft: {
-                  ...emptyDraft(nextName(NAME_PREFIX[role], board.members.map((member) => member.name))),
-                  role,
-                  tier,
-                },
-                role,
-                slotRole: role,
-                slotTier: tier,
-                count: 1,
-              })
-            }
+          <div className="team-section-head">
+            <div className="team-section-copy">
+              <p className="dialog-help">
+                Each slot holds up to {SLOT_INSTANCES_MOST} instances per tier. Each assigned task opens its own terminal.
+              </p>
+              {showDefaultTeamControls ? (
+                <p className="dialog-note">
+                  {differingSlots.length > 0
+                    ? `${differingSlots.length} ${differingSlots.length === 1 ? "slot differs" : "slots differ"} from this host's default team.`
+                    : defaultTeamState === "saved"
+                      ? "Matches this host's default team."
+                      : "No default team saved in Settings yet."}
+                </p>
+              ) : null}
+            </div>
+            {showDefaultTeamControls ? (
+              <button
+                ref={applyTeamButtonRef}
+                type="button"
+                className="quiet-button team-apply-default-btn"
+                disabled={busy || applyingDefault !== null || differingSlots.length === 0}
+                onClick={() => {
+                  if (differingOccupiedCount > 0) {
+                    setConfirmApply({ kind: "team" });
+                  } else {
+                    void applyDefaultSlots(null);
+                  }
+                }}
+              >
+                {applyingDefault === "all" ? "Applying…" : "Apply default to team"}
+              </button>
+            ) : null}
+            {confirmApply?.kind === "team" ? (
+              <div
+                className="team-apply-confirm"
+                role="alert"
+                onKeyDown={(event) => {
+                  if (event.key === "Escape") {
+                    event.preventDefault();
+                    event.stopPropagation();
+                    setConfirmApply(null);
+                    applyTeamButtonRef.current?.focus();
+                  }
+                }}
+              >
+                <span>
+                  Update {differingSlots.length} {differingSlots.length === 1 ? "slot" : "slots"} to match this host's default team? Existing members
+                  in {differingOccupiedCount === 1 ? "1 occupied slot" : `${differingOccupiedCount} occupied slots`} will be updated or removed to
+                  match.
+                </span>
+                <button
+                  type="button"
+                  className="quiet-button"
+                  autoFocus
+                  onClick={() => {
+                    setConfirmApply(null);
+                    applyTeamButtonRef.current?.focus();
+                  }}
+                >
+                  Cancel
+                </button>
+                <button
+                  type="button"
+                  className="danger-button"
+                  onClick={() => {
+                    setConfirmApply(null);
+                    void applyDefaultSlots(null);
+                  }}
+                >
+                  Apply default
+                </button>
+              </div>
+            ) : null}
+          </div>
+          <TeamSlotsEditor
+            mode="live"
+            board={board}
+            members={members}
+            harnesses={harnesses}
+            models={models}
+            openSlot={openSlot}
+            onOpenSlot={openSlotForm}
+            onUpdateSlot={setOpenSlot}
+            busy={busy || applyingDefault !== null}
+            refusal={refusal}
+            editorFormRef={slotFormRef}
+            onSubmitSlot={(submit) => void saveSlot(submit)}
             onFire={(card) => void removeMember(card.name, "slots")}
-            onEdit={editFromSlot}
+            retryFor={(member) => retryFor(member, "slots")}
+            emptyAction={(role, tier) => (differingKeys.has(slotKey(role, tier)) ? defaultButtonFor(role, tier, 0) : null)}
+            slotFooter={(role, tier) => {
+              const key = slotKey(role, tier);
+              if (!differingKeys.has(key)) return null;
+              const occupiedCount = members.filter((m) => slotRoleOf(m.role) === role && (m.tier ?? "standard") === tier).length;
+              if (occupiedCount === 0) return null;
+              const confirmingThis = confirmApply?.kind === "slot" && confirmApply.role === role && confirmApply.tier === tier;
+              const slotLabel = slotWords(role, tier);
+              const preview = defaultSlotPreview(savedDefaultMembers, role, tier, harnesses ?? undefined);
+              return (
+                <div className="slot-default-footer">
+                  {defaultButtonFor(role, tier, occupiedCount)}
+                  {confirmingThis ? (
+                    <div
+                      className="slot-apply-confirm"
+                      role="alert"
+                      onKeyDown={(event) => {
+                        if (event.key === "Escape") {
+                          event.preventDefault();
+                          event.stopPropagation();
+                          setConfirmApply(null);
+                          slotApplyButtonRefs.current.get(key)?.focus();
+                        }
+                      }}
+                    >
+                      <span>
+                        {confirmApply.clearsSlot
+                          ? `Clear ${slotLabel} (${occupiedCount === 1 ? "removes 1 member" : `removes ${occupiedCount} members`}) to match default?`
+                          : `Replace ${slotLabel} (${occupiedCount === 1 ? "1 member" : `${occupiedCount} members`}) with default${preview ? ` (${preview})` : ""}?`}
+                      </span>
+                      <button
+                        type="button"
+                        className="quiet-button"
+                        autoFocus
+                        onClick={() => {
+                          setConfirmApply(null);
+                          slotApplyButtonRefs.current.get(key)?.focus();
+                        }}
+                      >
+                        Cancel
+                      </button>
+                      <button
+                        type="button"
+                        className="danger-button"
+                        onClick={() => {
+                          setConfirmApply(null);
+                          void applyDefaultSlots([{ role, tier }]);
+                        }}
+                      >
+                        Apply default
+                      </button>
+                    </div>
+                  ) : null}
+                </div>
+              );
+            }}
           />
           {saidAt("slots")}
-          {refusal && !open ? (
-            <p ref={slotsRefusal} className="dialog-refusal" role="alert">
+          {refusal && !openSlot && !openLeader ? (
+            <p ref={slotsRefusal} className="dialog-refusal default-team-refusal" role="alert">
               {refusal}
             </p>
           ) : null}
@@ -796,11 +837,7 @@ export function ProjectSettingsDialog({
         </fieldset>
         <div className="dialog-actions">
           {onRemove ? (
-            <button
-              type="button"
-              className="danger-button"
-              onClick={onRemove}
-            >
+            <button type="button" className="danger-button" onClick={onRemove}>
               Remove project…
             </button>
           ) : null}
@@ -820,7 +857,8 @@ export function ProjectSettingsDialog({
               text: words,
               tone: tone ?? "ok",
             });
-            setOpen(null);
+            setOpenLeader(null);
+            setOpenSlot(null);
             onChanged();
           }}
           onClose={() => setSwitching(null)}

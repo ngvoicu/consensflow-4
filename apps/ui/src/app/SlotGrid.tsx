@@ -5,7 +5,13 @@ import { slotCap } from "./roles";
 
 /** One member card inside `SlotGrid` (all six task-taking roles). */
 export interface SlotCard {
+  /** Stable unique key for React rendering and draft-group disambiguation (defaults to `name`). */
+  cardKey?: string | undefined;
+  /** Optional owning draft-group ID for draft slots (`TeamSlotsEditor` draft mode). */
+  groupId?: number | undefined;
   name: string;
+  /** Optional display heading in `.member-name` (defaults to `@${name}`). */
+  label?: string | undefined;
   role: SlotRole;
   tier: Tier;
   runsOn: string;
@@ -69,32 +75,42 @@ export function SlotGrid({
   confirmFire = false,
   onEdit,
   drafts = false,
+  hireLabel = "Hire",
+  emptyAction,
+  slotFooter,
 }: {
   cards: SlotCard[];
   forms: Partial<Record<SlotRole, SlotOpenForm>>;
   onHire: (role: SlotRole, tier: Tier) => void;
   onFire: (card: SlotCard) => void;
   confirmFire?: boolean;
-  onEdit?: (name: string) => void;
+  onEdit?: ((name: string, card: SlotCard) => void) | undefined;
   /** Cards of a project not started yet: their members are removed from the form, not fired. */
   drafts?: boolean;
+  /** Action label for adding into a slot (defaults to `"Hire"`). */
+  hireLabel?: string | undefined;
+  /** Optional companion action inside an empty `(role, tier)` well. */
+  emptyAction?: ((role: SlotRole, tier: Tier) => ReactNode) | undefined;
+  /** Optional footer rendered at the bottom of a `(role, tier)` cell. */
+  slotFooter?: ((role: SlotRole, tier: Tier) => ReactNode) | undefined;
 }) {
   const fireWord = drafts ? "Remove" : "Fire";
   const [confirming, setConfirming] = useState<string | null>(null);
 
   const renderCard = (card: SlotCard, role: SlotRole, tier: Tier) => {
-    const cardKey = `${role}:${tier}:${card.name}`;
+    const key = card.cardKey ?? card.name;
+    const cardKey = `${role}:${tier}:${key}`;
     const isConfirming = confirmFire && confirming === cardKey;
     return (
-      <div key={card.name} className="slot-card slot-holder" data-member={card.name} data-role={role}>
+      <div key={key} className="slot-card slot-holder" data-member={card.name} data-role={role}>
         <div className="slot-card-head">
-          <span className="member-name">@{card.name}</span>
+          <span className="member-name">{card.label ?? `@${card.name}`}</span>
           <button
             type="button"
             className="slot-fire"
             aria-label={`${fireWord} ${card.name}`}
             disabled={Boolean(card.fireDisabledReason)}
-            title={card.fireDisabledReason ?? `${fireWord} @${card.name}`}
+            title={card.fireDisabledReason ?? `${fireWord} ${card.label ?? `@${card.name}`}`}
             onClick={() => {
               if (confirmFire) {
                 setConfirming((was) => (was === cardKey ? null : cardKey));
@@ -136,7 +152,7 @@ export function SlotGrid({
           <span className="slot-tools">
             {card.retry}
             {onEdit ? (
-              <button type="button" className="quiet-button" aria-label={`Edit ${card.name}`} onClick={() => onEdit(card.name)}>
+              <button type="button" className="quiet-button" aria-label={`Edit ${card.name}`} onClick={() => onEdit(card.name, card)}>
                 Edit
               </button>
             ) : null}
@@ -175,15 +191,17 @@ export function SlotGrid({
         {overLimit(here.length, limit)}
         {here.length === 0 ? (
           <div className="slot-empty">
-            <button type="button" className="quiet-button" aria-label={`Hire ${slot}`} onClick={() => onHire(role, tier)}>
-              Hire
+            <button type="button" className="quiet-button" aria-label={`${hireLabel} ${slot}`} onClick={() => onHire(role, tier)}>
+              {hireLabel}
             </button>
+            {emptyAction?.(role, tier)}
           </div>
         ) : here.length < limit ? (
-          <button type="button" className="quiet-button slot-add-more" aria-label={`Hire another ${slot}`} onClick={() => onHire(role, tier)}>
-            + Hire ({here.length}/{limit})
+          <button type="button" className="quiet-button slot-add-more" aria-label={`${hireLabel} another ${slot}`} onClick={() => onHire(role, tier)}>
+            + {hireLabel} ({here.length}/{limit})
           </button>
         ) : null}
+        {slotFooter?.(role, tier)}
       </td>
     );
   };

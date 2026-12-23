@@ -1,16 +1,23 @@
-//! Codex resumes with the original developer instructions. SessionStart can supply the
-//! current brief before the first prompt, including one typed directly in the terminal.
+//! The board's hooks in a Codex launch, each trusted by its own hash. Codex resumes with the
+//! original developer instructions: SessionStart can supply the current brief before the first
+//! prompt, including one typed directly in the terminal.
 
 use sha2::{Digest as _, Sha256};
 
 use super::toml_string;
-use crate::{session_role, Conversation, LaunchFile, MemberLaunch};
+use crate::hook::{self, Asked, Syntax};
+use crate::{Conversation, LaunchFile, MemberLaunch};
 
 /// Codex 0.179.0, hooks/src/engine/discovery.rs (hook_hash) and config/src/fingerprint.rs.
 /// The session flag layer has its own synthetic path. Trust is per event, group, handler
 /// and normalized declaration. A different command or a new format fails closed. Never
 /// bypass hook trust or write to the user's or the project's Codex configuration.
-fn add_command(args: &mut Vec<String>, event: &str, label: &str, command: &str) -> String {
+fn add_command(args: &mut Vec<String>, event: &str, command: &str) -> String {
+    let label = match event {
+        "SessionStart" => "session_start",
+        "UserPromptSubmit" => "user_prompt_submit",
+        _ => "post_tool_use",
+    };
     let source = if cfg!(windows) { r"C:\<session-flags>\config.toml" } else { "/<session-flags>/config.toml" };
     let key = toml_string(&format!("{source}:{label}:0:0"));
     // Codex includes the default synchronous mode and omits unset fields, then sorts JSON keys.
@@ -30,35 +37,31 @@ fn add_command(args: &mut Vec<String>, event: &str, label: &str, command: &str) 
     format!(r#"{key}={{trusted_hash="sha256:{hash:x}"}}"#)
 }
 
-/// A standing seat receives team news before each prompt. A resumed task also gets its
-/// current role, without asking for the team's roster. Even with a native cf4.exe,
+/// Every launch has the hook of its turns ([`hook::of_turns`]). A standing seat and a resumed task
+/// also get their current role as the session starts, from the file given back. Even with a native cf4.exe,
 /// an unresolved batch shim sends -c through cmd.exe before Codex can read commandWindows.
 /// The nested quotes and <session-flags> redirection characters are unsafe there.
 /// Known npm shims have already been resolved to codex.exe by this point.
 pub(super) fn install(member: &MemberLaunch<'_>, args: &mut Vec<String>) -> Option<LaunchFile> {
-    let resumed = matches!(member.conversation, Some(Conversation::TakeUp { .. } | Conversation::TakeUpFile { .. }));
-    if member.via_batch_shim || !(member.pre_turn || resumed) {
+    if member.via_batch_shim {
         return None;
     }
-    let path = member.launch_dir.join("role.md");
-    let start = if cfg!(windows) {
-        let bin = member.cf4.to_str()?;
-        let file = path.to_str()?;
-        if bin.contains(['"', '%']) || file.contains(['"', '%']) {
-            return None;
-        }
-        format!(r#""{bin}" session-role "{file}""#)
-    } else {
-        session_role::command(member.cf4, &path)
-    };
-    let mut trust = add_command(args, "SessionStart", "session_start", &start);
-    if member.pre_turn {
-        let turn = session_role::turn_command(member.cf4, cfg!(windows))?;
-        trust.push(',');
-        trust.push_str(&add_command(args, "UserPromptSubmit", "user_prompt_submit", &turn));
+    let syntax = if cfg!(windows) { Syntax::PowerShell } else { Syntax::Posix };
+    let resumed = matches!(member.conversation, Some(Conversation::TakeUp { .. } | Conversation::TakeUpFile { .. }));
+    let role = LaunchFile::role(member.launch_dir, member.role_brief);
+    let start = (member.pre_turn || resumed)
+        .then(|| syntax.command(member.cf4, Asked::Role(&role.path)))
+        .flatten()
+        .map(|command| ("SessionStart", command));
+    let tells_role = start.is_some();
+    let (event, asked) = hook::of_turns(member);
+    let turns = syntax.command(member.cf4, asked).map(|command| (event, command));
+    let trust: Vec<_> =
+        start.into_iter().chain(turns).map(|(event, command)| add_command(args, event, &command)).collect();
+    if !trust.is_empty() {
+        args.extend(["-c".into(), format!("hooks.state={{{}}}", trust.join(","))]);
     }
-    args.extend(["-c".into(), format!("hooks.state={{{trust}}}")]);
-    Some(LaunchFile { path, contents: member.role_brief.to_owned() })
+    tells_role.then_some(role)
 }
 
 #[cfg(test)]
@@ -96,6 +99,13 @@ mod tests {
                 )
             );
             assert!(!spec.args.iter().any(|a| a.contains("bypass-hook-trust")));
+            let taking_tasks = Codex.launch(&MemberLaunch { pre_turn: false, ..member });
+            assert!(taking_tasks.args.iter().any(|a| a.contains("'/app/cf4' session-role --mid-turn")));
+            assert!(taking_tasks.args.iter().any(|a| a.starts_with("hooks.state=")
+                && a.ends_with(concat!(
+                    r#""/<session-flags>/config.toml:post_tool_use:0:0"={trusted_hash="#,
+                    r#""sha256:8ddac95d17dc70e03b54a79b516d8f7b7eb8d6ec65df8c05b82fbc5bd0710062"}}"#
+                ))));
             if matches!(conversation, Conversation::TakeUp { .. }) {
                 assert!(spec.args.ends_with(&["resume".into(), "existing".into()]));
             }
@@ -105,17 +115,48 @@ mod tests {
     }
 
     #[test]
-    fn resumed_task_gets_its_role_only_and_batch_shims_keep_the_inbox_fallback() {
-        let member = MemberLaunch {
-            conversation: Some(Conversation::TakeUp { name: "existing" }),
-            role_brief: "worker",
-            ..crate::tests::member_launch(&[], false)
+    fn a_task_hears_of_messages_and_has_its_role_again_when_resumed_and_a_batch_shim_has_no_hook() {
+        let member = MemberLaunch { role_brief: "worker", ..crate::tests::member_launch(&[], false) };
+        let events = |member: &MemberLaunch<'_>| {
+            let args = Codex.launch(member).args;
+            let events = args.iter().filter_map(|arg| arg.strip_prefix("hooks.")?.split_once('='));
+            events.map(|(event, _)| event.to_owned()).collect::<Vec<_>>()
         };
-        let spec = Codex.launch(&member);
-        assert!(spec.args.iter().any(|arg| arg.starts_with("hooks.SessionStart=")));
-        assert!(!spec.args.iter().any(|arg| arg.starts_with("hooks.UserPromptSubmit=")));
+        assert_eq!(events(&member), ["PostToolUse", "state"]);
+        assert!(Codex.launch(&member).files.is_empty());
+        let member = MemberLaunch { conversation: Some(Conversation::TakeUp { name: "existing" }), ..member };
+        assert_eq!(events(&member), ["SessionStart", "PostToolUse", "state"]);
         let shim = Codex.launch(&MemberLaunch { via_batch_shim: true, pre_turn: true, ..member });
         assert!(!shim.args.iter().any(|arg| arg.starts_with("hooks.")));
         assert!(shim.files.is_empty());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_hooks_use_powershell_syntax_for_codex_0_179() {
+        let member = MemberLaunch {
+            conversation: Some(Conversation::New { name: "fresh" }),
+            cf4: r"C:\Program Files\ConsensFlow 4\cf4.exe".as_ref(),
+            launch_dir: r"C:\launch\O'Neil".as_ref(),
+            pre_turn: true,
+            role_brief: "Current role",
+            ..crate::tests::member_launch(&[], false)
+        };
+        let spec = Codex.launch(&member);
+        let settings: Vec<_> = spec.args.iter().filter(|a| a.starts_with("hooks.")).collect();
+        assert_eq!(settings.len(), 3);
+        assert!(
+            settings[0]
+                .contains(r"& 'C:\\Program Files\\ConsensFlow 4\\cf4.exe' session-role 'C:\\launch\\O''Neil\\role.md'"),
+            "{}",
+            settings[0]
+        );
+        assert!(
+            settings[1].contains(r"& 'C:\\Program Files\\ConsensFlow 4\\cf4.exe' session-role --turn"),
+            "{}",
+            settings[1]
+        );
+        assert!(settings[2].contains(r"C:\\<session-flags>\\config.toml:session_start:0:0"), "{}", settings[2]);
+        assert!(settings[2].contains(r"C:\\<session-flags>\\config.toml:user_prompt_submit:0:0"), "{}", settings[2]);
     }
 }

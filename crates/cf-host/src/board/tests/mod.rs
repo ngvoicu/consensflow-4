@@ -19,18 +19,23 @@ mod attention;
 mod auto_answer;
 #[cfg(unix)]
 mod bcc;
+#[cfg(unix)]
+mod begun_tasks;
 mod blocks;
 mod counsel;
+mod default_team;
 mod delivery;
 mod diagnostics_scoping;
 mod error_streaks;
 mod external_sessions;
 mod global_rules;
+mod grouped_notes;
 mod held_assignment;
 mod history;
 mod inspection;
 mod member_retries;
 mod memory_checks_blind;
+mod mid_turn;
 mod move_receipts;
 mod own_args;
 #[cfg(unix)]
@@ -169,6 +174,8 @@ pub(super) fn dummy_live_pane(pane_id: &str, grant: &str, telling: Telling) -> L
         launch_revision: 0,
         team_told: None,
         team_offered: None,
+        mid_turn_hook_seen: false,
+        announced: None,
         has_read: false,
         healthy_turns: 0,
         had_person_input: false,
@@ -185,6 +192,7 @@ pub(super) fn dummy_live_pane(pane_id: &str, grant: &str, telling: Telling) -> L
         session_slot: None,
         session_used: false,
         named_by_its_record: None,
+        hook_session: HookSession::default(),
         launched_at_ms: EpochMs::from_raw(0),
         launch_dir: PathBuf::new(),
         turn_began_ms: None,

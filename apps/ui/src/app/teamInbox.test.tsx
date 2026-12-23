@@ -99,6 +99,7 @@ const makeBoard = (tasks: TaskView[], change = 1, members: MemberView[] = [membe
   members,
   tasks,
   unreadForYou: 0,
+  defaultTeamDiffering: [],
   change,
 });
 

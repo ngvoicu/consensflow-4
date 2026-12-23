@@ -278,8 +278,8 @@ fn unread_before_finish_wording_distinguishes_single_and_multiple_notes() {
         "{single:?}"
     );
 
-    // Multiple unread follow-up notes clarify one-per-turn delivery so the worker ends its turn
-    // after reading the first note without retrying task finish prematurely.
+    // Multiple unread follow-up messages: the notes come together, and the worker ends its turn
+    // for what still waits after them without retrying task finish prematurely.
     let second = demo.board.say(&demo.chief, &demo.project, "w1", "Second correction.").unwrap();
     let multi = demo.board.task_finish(&demo.worker, None, "done").unwrap_err();
     assert_eq!(multi.code(), "refused");
@@ -288,7 +288,7 @@ fn unread_before_finish_wording_distinguishes_single_and_multiple_notes() {
             &multi,
             BoardError::UnreadBeforeFinish(msg)
                 if msg == &format!(
-                    "{} has 2 unread messages ({}, {}) — read your inbox before finishing. Notes are delivered one per turn: after reading the first note, end your turn without calling task finish so the next note arrives cleanly",
+                    "{} has 2 unread messages ({}, {}) — read your inbox before finishing. Notes about one task arrive together: if any message still waits after that read, end your turn without calling task finish so it arrives cleanly",
                     task_label(task.id),
                     message_label(first.id),
                     message_label(second.id),
@@ -297,21 +297,10 @@ fn unread_before_finish_wording_distinguishes_single_and_multiple_notes() {
         "{multi:?}"
     );
 
-    // Reading the first note drops back to the single-note wording for the remaining second note.
-    assert_eq!(demo.board.inbox(&demo.worker, &demo.project).unwrap()[0].id, first.id);
-    let remaining = demo.board.task_finish(&demo.worker, None, "done").unwrap_err();
-    assert!(
-        matches!(
-            &remaining,
-            BoardError::UnreadBeforeFinish(msg)
-                if msg.starts_with(&format!(
-                    "{} has 1 unread message ({}) — read your inbox before finishing",
-                    task_label(task.id),
-                    message_label(second.id),
-                ))
-        ),
-        "{remaining:?}"
-    );
+    // One read brings both, and leaves nothing to hold the finish back.
+    let read = demo.board.inbox(&demo.worker, &demo.project).unwrap();
+    assert_eq!(read.iter().map(|m| m.id).collect::<Vec<_>>(), [first.id, second.id]);
+    demo.board.task_finish(&demo.worker, None, "done").unwrap();
 }
 
 #[test]

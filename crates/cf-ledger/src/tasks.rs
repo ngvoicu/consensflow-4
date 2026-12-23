@@ -178,6 +178,18 @@ impl Ledger {
         )
     }
 
+    /// IDs of every task that keeps a member on the team, oldest first: those it holds in hand and
+    /// those lined up for it by name.
+    pub fn held_task_ids_of(&self, member_id: i64) -> Result<Vec<i64>, LedgerError> {
+        self.many(
+            "SELECT id FROM tasks
+             WHERE assignee = ?1 AND state NOT IN ('backlog', 'finished', 'cancelled')
+             ORDER BY id",
+            [member_id],
+            |row| row.get(0).map(Ok),
+        )
+    }
+
     /// Puts a task at the end of its worker's line: in line, after every task that went into
     /// a line before it.
     pub fn task_line_up(&self, id: i64, now_ms: u64) -> Result<(), LedgerError> {

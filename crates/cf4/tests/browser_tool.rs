@@ -41,21 +41,25 @@ use cf_host::browser::{
     BrowserEngine, BrowserEngineError, BrowserEngineProbe, BrowserLaunchRequest, BrowserService, BrowserShutdownState,
     OwnedBrowserSession,
 };
+use cf_host::desktop::session_lock::DESKTOP_LOCK_PATH_ENV;
 use cf_host::server::WireFrame;
 use cf_host::{BoardConfig, HostClient, HostServer, Leftovers};
+use cf_process::Program;
 use cf_proto::board::MemberSpec;
 use cf_proto::host::MEMBER_MCP_CAPABILITY;
 use cf_proto::{
     BoardCall, BoardReply, BrowserAction, BrowserActionResult, BrowserAuthSessionView, BrowserAuthState,
-    BrowserDiagnosticKind, BrowserDiagnosticResult, BrowserFailureDiagnostics, BrowserFillField,
-    BrowserFillFieldResult, BrowserFillFieldStatus, BrowserTarget, CapabilityMode, HostEvent, HostRequest,
-    HostResponse, MemberRole, Tier,
+    BrowserDiagnosticKind, BrowserDiagnosticResult, BrowserDownload, BrowserFailureDiagnostics, BrowserFillField,
+    BrowserFillFieldResult, BrowserFillFieldStatus, BrowserScrollDirection, BrowserTarget, CapabilityMode,
+    DesktopImage, DesktopImageMime, HostEvent, HostRequest, HostResponse, MemberRole, Tier,
 };
 use serde_json::{json, Value};
 use tokio::sync::watch;
 use tokio::time::timeout;
 
 const UP_WITHIN: Duration = Duration::from_secs(30);
+const PNG_1X1: &str =
+    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==";
 
 // ---------------------------------------------------------------------------------------------
 // Recording mock BrowserEngine injected into real HostServer.
@@ -110,10 +114,7 @@ impl OwnedBrowserSession for RecordingSession {
                     failed_requests: vec!["500 POST http://127.0.0.1:3000/api/pay".to_owned()],
                     dom_changes: vec!["added .error-toast".to_owned()],
                 }),
-                completed_count: None,
-                failed_index: None,
-                failed_ref: None,
-                field_results: None,
+                ..BrowserActionResult::default()
             }),
             BrowserAction::Open { url, viewport, color_scheme } => Ok(BrowserActionResult {
                 ok: true,
@@ -127,11 +128,7 @@ impl OwnedBrowserSession for RecordingSession {
                     viewport.as_deref().unwrap_or("default"),
                     color_scheme.as_deref().unwrap_or("default"),
                 ),
-                failure: None,
-                completed_count: None,
-                failed_index: None,
-                failed_ref: None,
-                field_results: None,
+                ..BrowserActionResult::default()
             }),
             BrowserAction::Inspect => Ok(BrowserActionResult {
                 ok: true,
@@ -141,11 +138,7 @@ impl OwnedBrowserSession for RecordingSession {
                 url: Some("http://127.0.0.1:3000/".to_owned()),
                 title: Some("Demo App".to_owned()),
                 observation: "[el-1] button \"Sign in\"\n[el-2] input \"Email\"".to_owned(),
-                failure: None,
-                completed_count: None,
-                failed_index: None,
-                failed_ref: None,
-                field_results: None,
+                ..BrowserActionResult::default()
             }),
             BrowserAction::Click { element_ref } => Ok(BrowserActionResult {
                 ok: true,
@@ -155,11 +148,7 @@ impl OwnedBrowserSession for RecordingSession {
                 url: Some("http://127.0.0.1:3000/clicked".to_owned()),
                 title: Some("Clicked".to_owned()),
                 observation: format!("Clicked {element_ref}."),
-                failure: None,
-                completed_count: None,
-                failed_index: None,
-                failed_ref: None,
-                field_results: None,
+                ..BrowserActionResult::default()
             }),
             BrowserAction::Fill { element_ref, .. } => Ok(BrowserActionResult {
                 ok: true,
@@ -169,11 +158,7 @@ impl OwnedBrowserSession for RecordingSession {
                 url: Some("http://127.0.0.1:3000/".to_owned()),
                 title: Some("Demo App".to_owned()),
                 observation: format!("Filled {element_ref}."),
-                failure: None,
-                completed_count: None,
-                failed_index: None,
-                failed_ref: None,
-                field_results: None,
+                ..BrowserActionResult::default()
             }),
             BrowserAction::FillFields { fields } => {
                 if let Some((fail_idx, fail_field)) =
@@ -216,6 +201,7 @@ impl OwnedBrowserSession for RecordingSession {
                         failed_index: Some(fail_idx as u32),
                         failed_ref: Some(fail_field.element_ref.clone()),
                         field_results: Some(results),
+                        ..BrowserActionResult::default()
                     });
                 }
                 let results = fields
@@ -241,6 +227,7 @@ impl OwnedBrowserSession for RecordingSession {
                     failed_index: None,
                     failed_ref: None,
                     field_results: Some(results),
+                    ..BrowserActionResult::default()
                 })
             }
             BrowserAction::Press { key, element_ref } => Ok(BrowserActionResult {
@@ -254,11 +241,7 @@ impl OwnedBrowserSession for RecordingSession {
                     Some(element_ref) => format!("Pressed {key:?} on {element_ref}."),
                     None => format!("Pressed {key:?}."),
                 },
-                failure: None,
-                completed_count: None,
-                failed_index: None,
-                failed_ref: None,
-                field_results: None,
+                ..BrowserActionResult::default()
             }),
             BrowserAction::Wait { text, selector, timeout_ms } => Ok(BrowserActionResult {
                 ok: true,
@@ -271,11 +254,7 @@ impl OwnedBrowserSession for RecordingSession {
                     "Wait satisfied (text={:?}, selector={:?}, timeoutMs={:?}).",
                     text, selector, timeout_ms
                 ),
-                failure: None,
-                completed_count: None,
-                failed_index: None,
-                failed_ref: None,
-                field_results: None,
+                ..BrowserActionResult::default()
             }),
             BrowserAction::SelectTab { tab_ref } => Ok(BrowserActionResult {
                 ok: true,
@@ -285,11 +264,28 @@ impl OwnedBrowserSession for RecordingSession {
                 url: Some("http://127.0.0.1:3000/tab".to_owned()),
                 title: Some("Second Tab".to_owned()),
                 observation: format!("Selected {tab_ref}."),
-                failure: None,
-                completed_count: None,
-                failed_index: None,
-                failed_ref: None,
-                field_results: None,
+                ..BrowserActionResult::default()
+            }),
+            BrowserAction::Screenshot { full_page } => Ok(BrowserActionResult {
+                ok: true,
+                tab_ref: Some("tab-1".to_owned()),
+                open_tabs: vec!["tab-1".to_owned()],
+                observation: format!("Screenshot (full page: {full_page})."),
+                image: Some(DesktopImage { mime_type: DesktopImageMime::ImagePng, data_base64: PNG_1X1.to_owned() }),
+                ..BrowserActionResult::default()
+            }),
+            BrowserAction::Hover { .. } | BrowserAction::Scroll { .. } | BrowserAction::Upload { .. } => {
+                Ok(BrowserActionResult { ok: true, observation: "Done.".to_owned(), ..BrowserActionResult::default() })
+            }
+            BrowserAction::Download { element_ref } => Ok(BrowserActionResult {
+                ok: true,
+                observation: format!("Clicked {element_ref}."),
+                download: Some(BrowserDownload {
+                    file_name: "report.csv".to_owned(),
+                    path: "/browser/downloads/1/report.csv".to_owned(),
+                    size_bytes: 1234,
+                }),
+                ..BrowserActionResult::default()
             }),
             BrowserAction::CloseTab { tab_ref } => Ok(BrowserActionResult {
                 ok: true,
@@ -299,11 +295,7 @@ impl OwnedBrowserSession for RecordingSession {
                 url: None,
                 title: None,
                 observation: format!("Closed {tab_ref}."),
-                failure: None,
-                completed_count: None,
-                failed_index: None,
-                failed_ref: None,
-                field_results: None,
+                ..BrowserActionResult::default()
             }),
             BrowserAction::CloseSession => Ok(BrowserActionResult {
                 ok: true,
@@ -313,11 +305,7 @@ impl OwnedBrowserSession for RecordingSession {
                 url: None,
                 title: None,
                 observation: "Browser session closed.".to_owned(),
-                failure: None,
-                completed_count: None,
-                failed_index: None,
-                failed_ref: None,
-                field_results: None,
+                ..BrowserActionResult::default()
             }),
             // The host answers a sign-in request itself; one reaching the engine is recorded and failed.
             BrowserAction::RequestLogin { .. } => {
@@ -516,7 +504,11 @@ impl BrowserHost {
         let service = Arc::new(BrowserService::with_engine(Arc::clone(&engine) as Arc<dyn BrowserEngine>));
 
         let home_text = home.to_string_lossy().into_owned();
+        // The sign-in interlock is one per machine: a test that fails mid sign-in would leave its
+        // marker there and refuse every later sign-in, the installed app's too.
+        let lock_text = home.join("desktop.lock").to_string_lossy().into_owned();
         let mut env_pairs = vec![("HOME", home_text.as_str()), ("CONSENSFLOW4_HOME", home_text.as_str())];
+        env_pairs.push((DESKTOP_LOCK_PATH_ENV, lock_text.as_str()));
         env_pairs.push(("PATH", "/usr/bin:/bin"));
         env_pairs.extend_from_slice(extra_env);
         let env = Env::from_pairs(env_pairs);
@@ -559,8 +551,17 @@ impl BrowserHost {
         let _ = self.task.await;
     }
 
+    /// The answer to a `call` of the person's.
+    async fn ask(&self, project: Option<&str>, call: BoardCall) -> BoardReply {
+        let (client, _) = HostClient::connect(&self.socket, "person").await.unwrap();
+        let project = project.map(str::to_owned);
+        let request = HostRequest::Board { member: None, project, call, session: None, op_id: None };
+        let answer = client.request(request).await.unwrap();
+        let HostResponse::Board { reply, .. } = answer else { panic!("{answer:?}") };
+        *reply
+    }
+
     async fn start_project(&self, name: &str, members: &[(&str, MemberRole, Option<Tier>)]) -> String {
-        let (client, _) = HostClient::connect(&self.socket, "start-project").await.unwrap();
         let specs = members
             .iter()
             .map(|&(member, role, tier)| MemberSpec {
@@ -574,30 +575,31 @@ impl BrowserHost {
                 args: Vec::new(),
             })
             .collect();
-        let resp = client
-            .request(HostRequest::Board {
-                member: None,
-                project: None,
-                call: BoardCall::ProjectStart {
-                    sessions: Vec::new(),
-                    dir: self.project_dir.to_string_lossy().into_owned(),
-                    name: Some(name.to_owned()),
-                    members: specs,
-                    specs: None,
-                },
-                session: None,
-                op_id: None,
-            })
-            .await
-            .unwrap();
-        let HostResponse::Board { reply } = resp else { panic!("{resp:?}") };
-        let BoardReply::ProjectStarted { project, .. } = *reply else { panic!("{reply:?}") };
+        let start = BoardCall::ProjectStart {
+            sessions: Vec::new(),
+            dir: self.project_dir.to_string_lossy().into_owned(),
+            name: Some(name.to_owned()),
+            members: specs,
+            specs: None,
+        };
+        let reply = self.ask(None, start).await;
+        let BoardReply::ProjectStarted { project, .. } = reply else { panic!("{reply:?}") };
         project.slug
     }
 
     fn launch_dir(&self, slug: &str, member: &str, task_id: Option<i64>) -> PathBuf {
         let launch = task_id.map_or_else(|| member.to_owned(), |id| format!("{member}.T-{id}"));
         self.home.join("launches").join(slug).join(launch)
+    }
+
+    /// Whether the board knows `member`'s terminal (of a task of its) to run: one it does not know
+    /// yet may have started, and is refused as gone.
+    async fn runs_on_the_board(&self, slug: &str, member: &str, task_id: Option<i64>) -> bool {
+        let reply = self.ask(Some(slug), BoardCall::Show { tasks: None }).await;
+        let BoardReply::Board { board } = reply else { panic!("{reply:?}") };
+        let task = task_id.map(|id| format!("T-{id}"));
+        let mut terminals = board.members.iter().filter(|one| one.name == member).flat_map(|one| &one.terminals);
+        terminals.any(|terminal| terminal.task == task && terminal.running)
     }
 
     async fn wait_pane_ready(&self, slug: &str, member: &str, task_id: Option<i64>) -> String {
@@ -609,7 +611,7 @@ impl BrowserHost {
             if ready_file.is_file() {
                 if let Ok(grant) = std::fs::read_to_string(&grant_file) {
                     let trimmed = grant.trim();
-                    if !trimmed.is_empty() {
+                    if !trimmed.is_empty() && self.runs_on_the_board(slug, member, task_id).await {
                         return trimmed.to_owned();
                     }
                 }
@@ -828,95 +830,49 @@ async fn native_session_hides_browser_tool_and_host_refuses_spoofed_env() {
 }
 
 // ---------------------------------------------------------------------------------------------
-// 2. Counsel session: NEVER sees browser in MCP tools/list and direct host calls return NotAllowed.
+// 2. Counsel session: the same single `browser` tool as any member, over MCP, member MCP & CLI.
 // ---------------------------------------------------------------------------------------------
 
 #[tokio::test]
-async fn counsel_never_sees_browser_tool_and_direct_host_calls_return_not_allowed() {
+async fn counsel_has_the_browser_tool_over_mcp_member_mcp_and_cli() {
     let host = BrowserHost::start(CapabilityMode::ConsensFlow).await;
     let slug = host
         .start_project("counsel-proj", &[("chief", MemberRole::Chief, None), ("counsel", MemberRole::Counsel, None)])
         .await;
     let counsel = host.wait_pane_ready(&slug, "counsel", None).await;
+    let open = json!({ "action": "open", "url": "http://127.0.0.1:3000" });
 
-    // 2a. `cf4 mcp` with spoofed `CF4_BROWSER_USE=consensflow`: zero browser tool & local refusal.
     let answers = host
         .run_mcp(
             &slug,
             &counsel,
             "counsel",
             Some("consensflow"),
-            &[list_tools(1), tool_call(2, "browser", json!({ "action": "inspect" }))],
+            &[list_tools(1), tool_call(2, "browser", open.clone())],
         )
         .await;
     let names = listed_names(&answers[0]);
-    assert!(!names.iter().any(|n| n.contains("browser") || n.contains("devtools")), "counsel saw {names:?}");
-    assert_eq!(answers[1]["result"]["isError"], true);
-    assert_eq!(answers[1]["result"]["_meta"]["errorCode"], "UNKNOWN_TOOL");
+    assert_eq!(names.iter().filter(|n| n.contains("browser")).count(), 1, "{names:?}");
+    assert_eq!(answers[1]["result"]["isError"], false, "{}", answers[1]);
 
-    // 2b. Real `cf4 mcp member` inside Counsel's terminal pane with `CF4_BROWSER_USE=consensflow`.
+    // Real `cf4 mcp member` inside Counsel's terminal pane.
     let member_answers = host
         .run_member_mcp_in_pane(
             &slug,
             "counsel",
             None,
             "consensflow",
-            &[initialize(1), initialized(), list_tools(2), tool_call(3, "browser", json!({ "action": "inspect" }))],
+            &[initialize(1), initialized(), list_tools(2), tool_call(3, "browser", open)],
         )
         .await;
-    let member_list = member_answers.iter().find(|a| a["id"] == 2).unwrap();
-    assert!(!listed_names(member_list).iter().any(|n| n.contains("browser")), "{member_list}");
     let member_call = member_answers.iter().find(|a| a["id"] == 3).unwrap();
-    assert_eq!(member_call["result"]["isError"], true);
-    assert_eq!(member_call["result"]["_meta"]["errorCode"], "UNKNOWN_TOOL");
+    assert_eq!(member_call["result"]["isError"], false, "{member_call}");
 
-    // 2c. Direct host calls over `HostClient` return `NotAllowed` (`code == "not-allowed"`).
-    let (client, _) = HostClient::connect(&host.socket, "counsel-direct").await.unwrap();
-    for call in [
-        BoardCall::BrowserRun { target: BrowserTarget::Isolated, action: BrowserAction::Inspect },
-        BoardCall::BrowserDiagnose {
-            target: BrowserTarget::Isolated,
-            kind: BrowserDiagnosticKind::LighthousePerformanceSeo,
-            url: Some("http://127.0.0.1:3000".to_owned()),
-        },
-        BoardCall::BrowserRun {
-            target: BrowserTarget::Authenticated,
-            action: BrowserAction::RequestLogin {
-                url: "http://127.0.0.1:3000/login".to_owned(),
-                reason: "Sign in".to_owned(),
-            },
-        },
-    ] {
-        let resp = client
-            .request(HostRequest::Board {
-                member: Some(counsel.clone()),
-                project: Some(slug.clone()),
-                call,
-                session: None,
-                op_id: None,
-            })
-            .await
-            .unwrap();
-        match resp {
-            HostResponse::Error { code, .. } => assert_eq!(code, "not-allowed"),
-            other => panic!("expected not-allowed for Counsel, got {other:?}"),
-        }
-    }
-
-    // 2d. CLI `cf4 browser` as Counsel returns exit 1 with `hostCode: "not-allowed"`.
     let counsel_env = [("CF4_MEMBER", counsel.as_str()), ("CF4_ROLE", "counsel"), ("CF4_BROWSER_USE", "consensflow")];
-    for args in [
-        &["browser", "inspect", "--json"][..],
-        &["browser", "request-login", "--url", "http://127.0.0.1:3000/login", "--reason", "Sign in", "--json"],
-    ] {
-        let (code, _, err) = host.run_cf4(&slug, &counsel_env, args, "").await;
-        assert_eq!(code, 1, "{args:?}: {err}");
-        let parsed: Value = serde_json::from_str(&err).unwrap();
-        assert_eq!(parsed["error"]["code"], "BOARD_REFUSED", "{args:?}: {parsed}");
-        assert_eq!(parsed["error"]["hostCode"], "not-allowed", "{args:?}: {parsed}");
-    }
+    let (code, out, err) = host.run_cf4(&slug, &counsel_env, &["browser", "inspect", "--json"], "").await;
+    assert_eq!(code, 0, "out={out} err={err}");
 
-    assert!(host.engine.snapshot().is_empty(), "Counsel must never reach BrowserEngine");
+    assert!(!host.engine.snapshot().is_empty(), "Counsel's actions reach the BrowserEngine");
     host.stop().await;
 }
 
@@ -1393,6 +1349,89 @@ async fn consensflow_non_counsel_runs_actions_and_diagnostics_end_to_end_via_mcp
     host.stop().await;
 }
 
+/// Pictures reach MCP as an image and the command line as bytes, never as text; files go in by
+/// whole path and come out named, with their size.
+#[tokio::test]
+async fn pictures_and_files_cross_the_browser_tool_in_mcp_and_cli() {
+    let host = BrowserHost::start(CapabilityMode::ConsensFlow).await;
+    let slug = host.start_project("browser-files", &[("chief", MemberRole::Chief, None)]).await;
+    let chief = host.wait_pane_ready(&slug, "chief", None).await;
+    let upload = host.project_dir.join("a.csv");
+    std::fs::write(&upload, "a,b").unwrap();
+    let upload = upload.canonicalize().unwrap().to_string_lossy().into_owned();
+
+    let answers = host
+        .run_mcp(
+            &slug,
+            &chief,
+            "chief",
+            Some("consensflow"),
+            &[
+                tool_call(1, "browser", json!({ "action": "screenshot", "fullPage": true })),
+                tool_call(2, "browser", json!({ "action": "upload", "elementRef": "el-1", "paths": [upload] })),
+                tool_call(3, "browser", json!({ "action": "download", "elementRef": "el-1" })),
+                tool_call(
+                    4,
+                    "browser",
+                    json!({ "action": "upload", "elementRef": "el-1", "paths": ["/no/such/CANARY"] }),
+                ),
+            ],
+        )
+        .await;
+    let shown = tool_text(&answers[0]);
+    assert!(shown.contains("Screenshot (full page: true).") && shown.contains("Picture: 1x1 PNG, 70 bytes"), "{shown}");
+    assert!(!shown.contains(PNG_1X1));
+    let image = json!({ "type": "image", "data": PNG_1X1, "mimeType": "image/png" });
+    assert_eq!(answers[0]["result"]["content"][1], image);
+    assert_eq!(answers[1]["result"]["isError"], false, "{}", answers[1]);
+    let saved = tool_text(&answers[2]);
+    assert!(
+        saved.contains("Downloaded: report.csv (1234 bytes)\nSaved to: /browser/downloads/1/report.csv"),
+        "{saved}"
+    );
+    let refused = tool_text(&answers[3]);
+    assert!(refused.contains("path[0] does not exist") && !refused.contains("CANARY"), "{refused}");
+
+    let env = [("CF4_MEMBER", chief.as_str()), ("CF4_ROLE", "chief")];
+    let (code, out, err) = host.run_cf4(&slug, &env, &["--json", "browser", "screenshot"], "").await;
+    assert_eq!(code, 0, "{err}");
+    let reply: Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(reply["result"]["image"]["dataBase64"], PNG_1X1);
+    for args in [
+        &["browser", "scroll", "down", "--amount", "300"][..],
+        &["browser", "hover", "el-1"],
+        &["browser", "upload", "el-1", "a.csv"],
+    ] {
+        let (code, _, err) = host.run_cf4(&slug, &env, args, "").await;
+        assert_eq!(code, 0, "{args:?}: {err}");
+    }
+
+    // The bytes themselves, from a real `cf4` whose output is a pipe.
+    let png = Program::new(env!("CARGO_BIN_EXE_cf4"))
+        .args(["--project", &slug, "browser", "screenshot", "--png"])
+        .clear_env()
+        .cwd(&host.project_dir);
+    let png = [("HOME", &host.home), ("CONSENSFLOW4_HOME", &host.home), ("CF4_SOCKET", &host.socket)]
+        .into_iter()
+        .fold(png, |png, (name, path)| png.env(name, path))
+        .env("CF4_MEMBER", &chief)
+        .env("CF4_ROLE", "chief");
+    let png = tokio::task::spawn_blocking(move || png.output()).await.unwrap().unwrap();
+    assert!(png.success() && png.stdout.starts_with(b"\x89PNG\r\n\x1a\n"), "{png:?}");
+    assert_eq!((png.stdout.len(), String::from_utf8_lossy(&png.stderr).as_ref()), (70, "Picture: 1x1 PNG, 70 bytes\n"));
+
+    let recorded = host.engine.snapshot();
+    let scroll =
+        BrowserAction::Scroll { direction: BrowserScrollDirection::Down, amount: Some(300), element_ref: None };
+    assert!(recorded.contains(&RecordedCall::Action(scroll)), "{recorded:?}");
+    let uploads: Vec<_> =
+        recorded.iter().filter(|call| matches!(call, RecordedCall::Action(BrowserAction::Upload { .. }))).collect();
+    let upload = RecordedCall::Action(BrowserAction::Upload { element_ref: "el-1".to_owned(), paths: vec![upload] });
+    assert_eq!(uploads, [&upload, &upload], "both ways give the page the same whole path");
+
+    host.stop().await;
+}
+
 // ---------------------------------------------------------------------------------------------
 // 4. Schema & no-echo security tests end-to-end through real MCP and CLI.
 // ---------------------------------------------------------------------------------------------
@@ -1667,7 +1706,7 @@ async fn auth_change(
 }
 
 #[tokio::test]
-async fn request_login_returns_at_once_and_owner_sign_in_wakes_the_requester() {
+async fn request_login_returns_at_once_and_owner_sign_in_wakes_every_requester() {
     // An interactive display, so a Linux host takes the sign-in handover too (macOS needs none).
     let host = BrowserHost::start_with_env(CapabilityMode::ConsensFlow, &[("DISPLAY", ":0")]).await;
     let slug = host
@@ -1677,6 +1716,7 @@ async fn request_login_returns_at_once_and_owner_sign_in_wakes_the_requester() {
                 ("chief", MemberRole::Chief, None),
                 ("w1", MemberRole::Worker, Some(Tier::Standard)),
                 ("r1", MemberRole::Reviewer, Some(Tier::Standard)),
+                ("counsel", MemberRole::Counsel, None),
             ],
         )
         .await;
@@ -1702,6 +1742,7 @@ async fn request_login_returns_at_once_and_owner_sign_in_wakes_the_requester() {
     }
     let worker = host.wait_pane_ready(&slug, "w1", Some(1)).await;
     let blind = host.wait_pane_ready(&slug, "r1", Some(2)).await;
+    let counsel = host.wait_pane_ready(&slug, "counsel", None).await;
 
     let (owner, _) = HostClient::connect(&host.socket, "owner").await.unwrap();
     let mut owner_events = owner.subscribe();
@@ -1794,7 +1835,7 @@ async fn request_login_returns_at_once_and_owner_sign_in_wakes_the_requester() {
     assert_eq!(reply["result"]["target"], "authenticated", "{reply}");
     assert_eq!(reply["result"]["url"], "http://127.0.0.1:3000", "{reply}");
 
-    // 6c. A blind task is refused by the host, over MCP and the command line alike.
+    // 6c. A blind task and a Counsel ask like anyone else, over MCP and the command line.
     let blind_answers = host
         .run_mcp(
             &slug,
@@ -1808,35 +1849,36 @@ async fn request_login_returns_at_once_and_owner_sign_in_wakes_the_requester() {
             )],
         )
         .await;
-    assert_eq!(blind_answers[0]["result"]["isError"], true, "{}", blind_answers[0]);
-    assert_eq!(blind_answers[0]["result"]["_meta"]["hostCode"], "not-allowed", "{}", blind_answers[0]);
-    let blind_env = [("CF4_MEMBER", blind.as_str()), ("CF4_ROLE", "reviewer"), ("CF4_BROWSER_USE", "consensflow")];
-    let (code, _, err) = host
+    assert_eq!(blind_answers[0]["result"]["isError"], false, "{}", blind_answers[0]);
+    let counsel_env = [("CF4_MEMBER", counsel.as_str()), ("CF4_ROLE", "counsel"), ("CF4_BROWSER_USE", "consensflow")];
+    let (code, out, err) = host
         .run_cf4(
             &slug,
-            &blind_env,
-            &["browser", "request-login", "--url", "http://127.0.0.1:3000/", "--reason", "Blind sign-in", "--json"],
+            &counsel_env,
+            &["browser", "request-login", "--url", "http://127.0.0.1:3000/", "--reason", "Counsel sign-in", "--json"],
             "",
         )
         .await;
-    assert_eq!(code, 1, "{err}");
-    let refused: Value = serde_json::from_str(&err).unwrap();
-    assert_eq!(refused["error"]["code"], "BOARD_REFUSED", "{refused}");
-    assert_eq!(refused["error"]["hostCode"], "not-allowed", "{refused}");
+    assert_eq!(code, 0, "out={out} err={err}");
 
-    // The owner sees one pending request: one requester, its latest page and reason.
+    // The owner sees one pending request for the origin, each requester with its latest reason.
     let pending = auth_view(owner.request(HostRequest::BrowserAuthStatus).await.unwrap()).pending_login_requests;
     assert_eq!(pending.len(), 1, "{pending:?}");
     let request = &pending[0];
     assert_eq!(request.origin, "http://127.0.0.1:3000");
-    assert_eq!(request.url, "http://127.0.0.1:3000/account");
-    assert_eq!(request.requesters.len(), 1, "{request:?}");
-    let requester = &request.requesters[0];
+    let asked: Vec<_> = request
+        .requesters
+        .iter()
+        .map(|r| (r.project_slug.as_str(), r.member.as_str(), r.task_id.as_deref(), r.reason.as_str()))
+        .collect();
     assert_eq!(
-        (requester.project_slug.as_str(), requester.member.as_str(), requester.task_id.as_deref()),
-        (slug.as_str(), "w1", Some("T-1"))
+        asked,
+        [
+            (slug.as_str(), "w1", Some("T-1"), "Check the account page"),
+            (slug.as_str(), "r1", Some("T-2"), "Blind sign-in"),
+            (slug.as_str(), "counsel", None, "Counsel sign-in"),
+        ]
     );
-    assert_eq!(requester.reason, "Check the account page");
     assert!(
         !host
             .engine
@@ -1849,7 +1891,7 @@ async fn request_login_returns_at_once_and_owner_sign_in_wakes_the_requester() {
     // 6d. `request-login` already auto-opened the host CF4 browser (`AwaitingLogin`); clicking
     //     `Show browser` (`focus_if_open: true`) keeps the active sign-in intact without calling
     //     `RequestLogin` on the engine, and single-click `Done` (`BrowserAuthResume`) hands back
-    //     to `Authenticated`, clears the pending request, and wakes w1 with verification guidance!
+    //     to `Authenticated`, clears the pending request, and wakes every requester with verification guidance!
     let status_before = auth_view(owner.request(HostRequest::BrowserAuthStatus).await.unwrap());
     assert_eq!(status_before.state, BrowserAuthState::AwaitingLogin, "{status_before:?}");
     assert_eq!(status_before.active_login_origin.as_deref(), Some("http://127.0.0.1:3000"));
@@ -1881,16 +1923,58 @@ async fn request_login_returns_at_once_and_owner_sign_in_wakes_the_requester() {
     let until = tokio::time::Instant::now() + UP_WITHIN;
     loop {
         // Read as the owner, who may read every message of the project.
-        let (code, out, err) = host.run_cf4(&slug, &[], &["messages", "--all", "--task", "T-1"], "").await;
+        let (code, out, err) = host.run_cf4(&slug, &[], &["messages", "--all"], "").await;
         assert_eq!(code, 0, "{err}");
-        if out.split("\n---").any(|message| {
-            message.contains("note from board to w1 · T-1") && message.contains(WOKEN) && message.contains(VERIFY_HINT)
-        }) {
+        let told = |who: &str| {
+            out.split("\n---").any(|message| {
+                message.contains(&format!("note from board to {who}"))
+                    && message.contains(WOKEN)
+                    && message.contains(VERIFY_HINT)
+            })
+        };
+        if ["w1 · T-1", "r1 · T-2", "counsel"].into_iter().all(told) {
             break;
         }
-        assert!(tokio::time::Instant::now() < until, "w1 was never told sign-in completed:\n{out}");
+        assert!(tokio::time::Instant::now() < until, "a requester was never told sign-in completed:\n{out}");
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
+
+    // 6e. Signed in: a blind task and a Counsel drive the authenticated browser, and a blind
+    //     task runs diagnostics.
+    for (grant, role) in [(&blind, "reviewer"), (&counsel, "counsel")] {
+        let answers = host
+            .run_mcp(
+                &slug,
+                grant,
+                role,
+                Some("consensflow"),
+                &[tool_call(
+                    1,
+                    "browser",
+                    json!({ "action": "open", "target": "authenticated", "url": "http://127.0.0.1:3000/account" }),
+                )],
+            )
+            .await;
+        assert_eq!(answers[0]["result"]["isError"], false, "{role}: {}", answers[0]);
+    }
+    let diagnosed = host
+        .run_mcp(
+            &slug,
+            &blind,
+            "reviewer",
+            Some("consensflow"),
+            &[tool_call(
+                1,
+                "browser",
+                json!({
+                    "action": "diagnose",
+                    "diagnosticKind": "internalTraceMetrics",
+                    "url": "http://127.0.0.1:3000/"
+                }),
+            )],
+        )
+        .await;
+    assert_eq!(diagnosed[0]["result"]["isError"], false, "{}", diagnosed[0]);
 
     host.stop().await;
 }

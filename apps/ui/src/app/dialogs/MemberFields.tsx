@@ -1,6 +1,5 @@
 import { useEffect, useId, useLayoutEffect, useRef, useState } from "react";
 import type { HarnessView } from "../../bindings/HarnessView";
-import type { MemberView } from "../../bindings/MemberView";
 import type { Tier } from "../../bindings/Tier";
 import { ask } from "../../host/board";
 import type { Bridge } from "../../host/bridge";
@@ -75,10 +74,6 @@ export function useResetOnHostChange(
 
 export const emptyDraft = (name: string): MemberDraft => ({ name, harness: "", model: "", effort: "", read: null, args: [], role: "worker", tier: "" });
 
-/** What a member runs on, as one line: "Pi · openai/gpt-5.6-luna · low". */
-export const runsOnWords = (member: MemberView) => [harnessName(member.harness), member.modelName ?? member.model, member.effort].filter(Boolean).join(" · ");
-
-/** The next free name of the form `<prefix><n>`. */
 /**
  * What a member runs on: its harness, then a model from the list that harness itself gives
  * (read as the dialog opens; Refresh reads it again, and the pick is checked against the new

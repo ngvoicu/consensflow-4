@@ -9,6 +9,6 @@ import type { DesktopTextMode } from "./DesktopTextMode";
 /**
  * Typed desktop operation accepted by the single CF4 Desktop control interface (`BCU-09`,
  * `T-1929`). Never exposes arbitrary vendor schemas, browser navigation/CDP, raw screen
- * coordinates, clipboard reads, or arbitrary process launches.
+ * coordinates, or arbitrary process launches.
  */
 export type DesktopOp = { "op": "listApps" } | { "op": "listWindows", app?: string, } | { "op": "inspectWindow", window_handle: string, max_depth?: number, max_nodes?: number, root_handle?: string, surface?: DesktopSurface, } | { "op": "find", window_handle: string, root_handle?: string, surface?: DesktopSurface, role?: string, name?: string, exact?: boolean, limit?: number, } | { "op": "invokeControl", element_handle: string, } | { "op": "focusControl", element_handle: string, } | { "op": "setText", element_handle: string, text: string, mode: DesktopTextMode, } | { "op": "scroll", element_handle: string, direction: DesktopScrollDirection, amount?: number, } | { "op": "focusWindow", window_handle: string, } | { "op": "pressKey", window_handle: string, key: DesktopKey, } | { "op": "hotkey", window_handle: string, modifiers: Array<DesktopModifier>, key: DesktopKey, } | { "op": "screenshot", window_handle: string, } | { "op": "pointer", window_handle: string, frame_handle: string, gesture: DesktopGesture, x: number, y: number, to_x?: number, to_y?: number, };

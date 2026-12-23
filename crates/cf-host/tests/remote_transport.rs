@@ -418,7 +418,7 @@ async fn rm15_durable_op_id_deduplicates_across_abrupt_transport_disconnect() {
         })
         .await
         .unwrap();
-    let HostResponse::Board { reply } = listed else {
+    let HostResponse::Board { reply, .. } = listed else {
         panic!("expected board reply");
     };
     let BoardReply::Projects { projects } = *reply else {
@@ -746,7 +746,7 @@ async fn remote_retry_receipts_and_replaced_deadlines_survive_reconnect() {
         }
     }
     fn blocked(response: HostResponse, expected: Option<u64>) -> RetryKey {
-        let HostResponse::Board { reply } = response else { panic!("{response:?}") };
+        let HostResponse::Board { reply, .. } = response else { panic!("{response:?}") };
         let member = match *reply {
             BoardReply::Member { member } => member,
             BoardReply::Board { board } => board.members.into_iter().find(|m| m.name == "chief").unwrap(),

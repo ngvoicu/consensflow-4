@@ -4,7 +4,7 @@ import type { Coverage } from "../bindings/Coverage";
 import type { MemberView } from "../bindings/MemberView";
 import type { TaskView } from "../bindings/TaskView";
 import {
-  acceptedAs, asTerminal, blockedTimingWords, boardLinkWords, COLUMNS, coverageWords, heldBesideLink, limitWords, memberLine, memberNow,
+  acceptedAs, asTerminal, blockedTimingWords, boardLinkWords, changeStarts, COLUMNS, coverageWords, heldBesideLink, limitWords, memberLine, memberNow,
   notRunningWords, pauseEndsMs, pendingSwitchWords, plain, restingCardWords, restingSlotWords,
   runsNow,
   stateWords, stoppedOrStartedBut, switchOutcomeWords, taskAge, taskRefusalWords, taskTerminalSlots, unsaid,
@@ -467,7 +467,7 @@ describe("the window's words", () => {
     // What it reports is the running terminal's: beside the new harness alone it would say
     // that one is idle before it has run.
     const changed = member({ harness: "pi", model: "big", startedOn: "codex (small)", status: { state: "idle" } });
-    expect(memberLine(changed)).toBe("Pi · big (from next start)");
+    expect(memberLine(changed)).toBe("Pi · big (from next task)");
     expect(runsNow(changed)).toBe("Running Codex · small");
     expect(runsNow(member({ harness: "pi", startedOn: "claude" }))).toBe("Running Claude Code");
     // A member that runs what it is set to says nothing of it.
@@ -477,6 +477,13 @@ describe("the window's words", () => {
     expect(memberLine(atRest)).toBe("Pi · big · high (restarts after turn)");
     expect(runsNow(atRest)).toBe("Running Pi · small · low");
     expect(memberLine(member({ harness: "pi", model: "big" }))).toBe("Pi · big");
+  });
+
+  it("says from when a changed member runs on that: its next task, or now where a limit holds its work", () => {
+    const blocked = { state: "blocked", kind: "usage", key: { incident: 2, version: 1 }, sinceMs: 1, actions: [] } as const;
+    expect(changeStarts(member({}))).toBe("from its next task");
+    expect(changeStarts(member({ availability: { ...blocked, actions: [] } }))).toBe("from now, its held work included, except a turn under way");
+    expect(changeStarts(member({ role: "chief" }))).toBe("from its next start");
   });
 
   it("says of an accept that the task is finished and that nothing in the project's folder was changed", () => {

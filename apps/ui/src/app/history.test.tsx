@@ -57,6 +57,7 @@ const board = (members: MemberView[]): BoardView => ({
   members,
   tasks: [],
   unreadForYou: 0,
+  defaultTeamDiffering: [],
   change: 1,
 });
 

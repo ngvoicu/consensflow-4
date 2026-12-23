@@ -108,6 +108,7 @@ const board = (members: MemberView[], isPaused = false, tasks: TaskView[] = []):
   members,
   tasks,
   unreadForYou: 0,
+  defaultTeamDiffering: [],
   change: 1,
 });
 

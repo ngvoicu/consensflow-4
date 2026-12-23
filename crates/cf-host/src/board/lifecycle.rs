@@ -1080,6 +1080,8 @@ impl BoardRuntime {
         let ended = self.end_guarded_tree(pane_id, true).or_else(|| self.panes.kill_and_wait(pane_id));
         if ended == Some(true) {
             self.forget_program(pane_id);
+        } else {
+            self.delete_settings_copy(pane_id);
         }
         self.ended_by_the_host(key.member, ends_now);
         ended
@@ -1112,6 +1114,7 @@ impl BoardRuntime {
                     panes.push(pane_id);
                 }
                 Some(false) => {
+                    self.delete_settings_copy(&pane_id);
                     gone = false;
                     done_with = Some(pane_id);
                 }
@@ -1142,6 +1145,7 @@ impl BoardRuntime {
                 self.forget_program(&pane_id);
                 panes.push(pane_id);
             } else {
+                self.delete_settings_copy(&pane_id);
                 gone = false;
             }
         }
@@ -1174,6 +1178,8 @@ impl BoardRuntime {
                 let _turn = self.turn.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
                 self.stop_guard_end(end.key, pane.pane_id(), end.run_gen, true);
             }
+        } else {
+            self.delete_settings_copy(pane.pane_id());
         }
         gone
     }
@@ -2147,7 +2153,7 @@ impl BoardRuntime {
                 && self.has_place_for(&member, key)
                 && !self.is_paused(member.project_id)
                 && (recovery.is_none() || self.may_recover(&member, key)))
-            .then_some((member, recovery))
+            .then(|| (self.member_at(&member, key), recovery))
         };
         // Claim start eligibility under a quick `self.turn.try_lock()` first so we NEVER race
         // with `ProjectResume` / `MemberStart` (which hold `self.turn` while starting members),
@@ -2329,6 +2335,7 @@ impl BoardRuntime {
         pre_conv: ConvCheck,
         held: Option<&cf_ledger::RetryAttempt>,
     ) {
+        let member = &self.member_at(member, key);
         let awaits = match held {
             Some(hold) => !self.held_start_allowed(key, hold),
             None => self.task_awaits_recovery(key) || !self.available_for_pane(member, key),
@@ -2511,7 +2518,7 @@ impl BoardRuntime {
 
     pub(super) fn previous_conversation(&self, key: PaneKey) -> Option<PreviousConversation> {
         let ledger = self.board.ledger();
-        let member = ledger.member(key.member).ok()??;
+        let member = self.member_at(&ledger.member(key.member).ok()??, key);
         if ledger.conversation_of(key.member, key.task).ok()?.is_some_and(|(on, _)| on != member.harness) {
             return None;
         }
@@ -2533,7 +2540,8 @@ impl BoardRuntime {
         }
         // A same-harness change during the record lookup can leave the ledger
         // untouched but make try_start defer to the arguments. Even an unnamed
-        // recovery must not let those arguments choose another conversation.
+        // recovery must not let those arguments choose another conversation. A
+        // task with a conversation of its own is started without them (`member_at`).
         let harness = self.harnesses.get(member.harness.as_str()).ok_or(CONVERSATION_CHANGED)?;
         if harness.names_a_conversation(&member.args) {
             return Err(CONVERSATION_OVERRIDE);
@@ -2600,7 +2608,7 @@ impl BoardRuntime {
     /// **outside** `self.turn` so filesystem lookups never block concurrent board calls.
     pub(super) fn check_conversation_off_turn(&self, key: PaneKey) -> Option<ConvCheck> {
         let ledger = self.board.ledger();
-        let member = ledger.member(key.member).ok().flatten()?;
+        let member = self.member_at(&ledger.member(key.member).ok().flatten()?, key);
         if key.task.is_none() {
             if let Some(session) = ledger.external_session_get(member.id).ok()? {
                 return self.check_import_off_turn(&member, session).map(|check| ConvCheck::Imported(Box::new(check)));
@@ -2875,7 +2883,7 @@ impl BoardRuntime {
         // that says: read now, never written. A file the member's own arguments name is the
         // harness's, from `cwd`.
         let folders = crate::history::Folders::of(&self.cfg.env);
-        let own = crate::launch_files::OwnRead::of(
+        let own = cf_harness::OwnRead::of(
             folders
                 .as_ref()
                 .and_then(|folders| harness.own_settings(&folders.host_env(), &own_args))
@@ -2884,7 +2892,7 @@ impl BoardRuntime {
         );
         let claude =
             (member.harness == "claude").then(|| quota::ClaudeLayers::read(&self.cfg.env, Some(&cwd), &member.args));
-        let global = crate::launch_files::OwnRead::of(
+        let global = cf_harness::OwnRead::of(
             folders
                 .as_ref()
                 .filter(|_| claude.is_none())
@@ -2920,21 +2928,27 @@ impl BoardRuntime {
                 && cache.per_harness_fingerprints.get(harness.id()).is_some_and(|fp| fp == &cap_fp)
         });
         let cap_surface = cached_verify.as_ref().and_then(|cache| cache.probe_outcomes.get(harness.id()).cloned());
-        let cap_engine = match cached_verify.as_ref().and_then(|cache| cache.browser_self_test.as_ref()) {
-            Some(self_test_probe) => crate::capabilities::engine_readiness(
+        let (cap_engine, cap_desktop) = match cached_verify.as_ref().and_then(|cache| cache.browser_self_test.as_ref())
+        {
+            Some(self_test_probe) => crate::capabilities::launch_engine_and_desktop(
                 std::env::consts::OS,
                 &self.cfg.env,
+                self.desktop.as_ref(),
                 self_test_probe,
                 self_test_probe.available,
             ),
-            None => {
-                crate::capabilities::engine_readiness(std::env::consts::OS, &self.cfg.env, &cap_browser_probe, false)
-            }
+            None => crate::capabilities::launch_engine_and_desktop(
+                std::env::consts::OS,
+                &self.cfg.env,
+                self.desktop.as_ref(),
+                &cap_browser_probe,
+                false,
+            ),
         };
         let cap_machine = cf_harness::capabilities::MachineFacts {
             os: std::env::consts::OS.to_owned(),
             arch: std::env::consts::ARCH.to_owned(),
-            desktop: crate::capabilities::desktop_session_kind(std::env::consts::OS, &self.cfg.env),
+            desktop: cap_desktop,
             harness_installed: true,
             machine_label: format!("{}/{}", std::env::consts::OS, std::env::consts::ARCH),
             launch_dir_has_percent: cf_harness::agy::hook_path_unsupported(&launch_dir, cfg!(windows)),
@@ -2958,12 +2972,9 @@ impl BoardRuntime {
         let (supports_mcp, linked) = board_channels(harness.as_ref());
         // Which of the board's interfaces this terminal gets, for `cf4` to word what it says.
         let channel = if supports_mcp { "mcp" } else { "cli" };
-        let browser_enabled = !role_in.is_counsel()
-            && cap_plan.launch.browser_effective == cf_proto::HarnessEffectiveIntegration::ConsensFlow;
+        let browser_enabled = cap_plan.launch.browser_effective == cf_proto::HarnessEffectiveIntegration::ConsensFlow;
+        let computer_enabled = cap_plan.launch.computer_effective == cf_proto::HarnessEffectiveIntegration::ConsensFlow;
         let blind_task = self.key_is_blind_task(key.task);
-        let computer_enabled = !role_in.is_counsel()
-            && !blind_task
-            && cap_plan.launch.computer_effective == cf_proto::HarnessEffectiveIntegration::ConsensFlow;
         // Issue an opaque revocable per-run grant (`ARCH-02`) bound to `(member.id, key.task, gen)`
         // so a worker terminal can neither forge a sibling task's pass nor call the board after
         // its terminal is accepted, stopped, or failed over.
@@ -2993,7 +3004,6 @@ impl BoardRuntime {
         if computer_enabled {
             agent_env.push(("CF4_COMPUTER_USE".to_owned(), "consensflow".to_owned()));
         }
-        let held = self.roles_held(member.project_id);
         // A harness that opts in starts the board's MCP server in member mode, and its run is
         // held as unproven until that server shows it reaches the board. The run's grant reaches
         // it in its environment, as for every other harness, and never in its arguments.
@@ -3018,7 +3028,6 @@ impl BoardRuntime {
         };
         let (mut brief, rules_read) = self.role_brief_read_with(
             member,
-            &held,
             BriefOptions {
                 role: role_in,
                 channel: channel_of(supports_mcp),
@@ -3034,6 +3043,11 @@ impl BoardRuntime {
                 brief.push_str(&format!("\n@{name} ({role})"));
             }
         }
+        // A Chief or Counsel is started on its role where the launch cannot tell it otherwise. A
+        // task's terminal has its task to read, and its role comes with it.
+        let standing_terminal = member.standing() && key.task.is_none();
+        let role_untold = kept.is_none() || imported.is_some();
+        let role_boot = (standing_terminal && role_untold).then(|| text::role_boot(supports_mcp));
         let mut spec = harness.launch_with_capabilities(
             &MemberLaunch {
                 conversation,
@@ -3052,7 +3066,8 @@ impl BoardRuntime {
                 via_batch_shim,
                 // A Chief's or a Counsel's own terminal is told what changed of its team
                 // before each turn, where its harness has a hook for it (`BCC-05`).
-                pre_turn: member.standing() && key.task.is_none(),
+                pre_turn: standing_terminal,
+                role_boot,
             },
             &cap_plan.launch,
         );
@@ -3091,6 +3106,9 @@ impl BoardRuntime {
             warn_err("revoke_grant_make_folder", ledger.run_grant_revoke_token(&grant, self.board.now()));
             return Err(format!("its launch folder could not be made: {e}"));
         }
+        // A copy in it is this launch's from here: the end of an earlier terminal deletes none of it.
+        self.programs().settings_copies.retain(|_, copy| !copy.is_in(&launch_dir));
+        let settings_copy = crate::launch_files::SettingsCopy::among(&spec.files, &**harness, &launch_dir);
         for file in &spec.files {
             if let Err(e) = crate::launch_files::write_file(&file.path, &file.contents) {
                 warn_err("revoke_grant_write_file", ledger.run_grant_revoke_token(&grant, self.board.now()));
@@ -3098,6 +3116,7 @@ impl BoardRuntime {
             }
         }
 
+        let boot_launched = role_boot.is_some_and(|line| spec.starts_on(line));
         let config = pane_config_for_launch(
             program.to_string_lossy().into_owned(),
             cwd.to_string_lossy().into_owned(),
@@ -3172,6 +3191,7 @@ impl BoardRuntime {
             }
             None => programs.unknown.push((member.id, pane_id.clone())),
         }
+        programs.settings_copies.extend(settings_copy.map(|copy| (pane_id.clone(), copy)));
         drop(programs);
         // Written down in the store as it starts: everything it starts is known by it, to
         // this host and to one that comes after it.
@@ -3241,6 +3261,9 @@ impl BoardRuntime {
         let mut telling = Telling::new(way_of(&spec.door), spec.status.settle_ms, self.uptime_ms().as_u64())
             .with_first_turn_within_ms(spec.status.first_turn_within_ms);
         telling.reminder_unresolved(reminder_standing);
+        if boot_launched {
+            telling.role_boot_launched(self.uptime_ms().as_u64());
+        }
         let launched_at_ms = self.wall_now();
         Ok((
             LivePane {
@@ -3255,7 +3278,7 @@ impl BoardRuntime {
                 error_check: false,
                 error_seq: 0,
                 briefed: spec.briefed && !(took_up.is_some() && harness.keeps_first_role_when_taken_up()),
-                needs_role_boot: !spec.briefed && (took_up.is_none() || imported.is_some()),
+                needs_role_boot: !spec.briefed && !boot_launched && (took_up.is_none() || imported.is_some()),
                 role_in_harness: spec.briefed,
                 brief_revision,
                 launch_revision: brief_revision,
@@ -3263,6 +3286,8 @@ impl BoardRuntime {
                 began_elsewhere: took_up.is_some(),
                 team_told,
                 team_offered: None,
+                mid_turn_hook_seen: false,
+                announced: None,
                 has_read: false,
                 healthy_turns: 0,
                 had_person_input: false,
@@ -3283,6 +3308,7 @@ impl BoardRuntime {
                 session_used: took_up.is_some(),
                 named_by_its_record: (!is_blind_task && spec.conversation == Named::FromItsRecord && named)
                     .then(|| (of_task, member.harness.clone())),
+                hook_session: HookSession::default(),
                 launched_at_ms,
                 launch_dir,
                 took_up,
@@ -3316,8 +3342,8 @@ impl BoardRuntime {
 /// (`CutBy::Host`, `REL-04`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum CutTurnRecovery {
-    /// No unread message was waiting on this pane, so the cut message was marked unread for direct
-    /// re-delivery once.
+    /// No unread message was waiting on this pane, so the cut message, and the notes read together
+    /// with it, were marked unread for direct re-delivery once.
     Requeued(i64),
     /// An unread message is already queued on this pane, so the cut message was NOT pushed ahead
     /// of it; instead, a single notice is attached to the terminal's first inbox `standing` block.
@@ -3327,11 +3353,11 @@ pub(super) enum CutTurnRecovery {
 /// Recovers an unacted message read immediately before a host crash or restart (`CutBy::Host`)
 /// and consumes the `turns_under_way` marker atomically so it never loops twice (`REL-04`).
 ///
-/// - When no unread message is waiting on `task`, marks the cut message unread so the reopened
-///   terminal receives it automatically.
+/// - When no unread message is waiting on `task`, marks the cut message, and the notes read
+///   together with it, unread so the reopened terminal receives them automatically.
 /// - When an unread message is already waiting (e.g. a newer message from the person or a worker's
 ///   `started_again` nudge), keeps FIFO order intact and returns a single deduplicated notice
-///   referencing `m-<n>` to attach to the terminal's first `cf4 inbox` `standing` output.
+///   referencing each `m-<n>` to attach to the terminal's first `cf4 inbox` `standing` output.
 pub(super) fn recover_cut_turn(
     board: &Board,
     member_id: i64,
@@ -3367,15 +3393,16 @@ pub(super) fn recover_cut_turn(
                         Some(tid) => ledger.unread_for_member(member_id)?.iter().any(|m| m.task_id == Some(tid)),
                         None => board.waiting_for(member_id, None)? > 0,
                     };
-                    if has_unread {
-                        recovery = Some(CutTurnRecovery::StandingNotice {
-                            message_id: msg.id,
-                            notice: cut_turn_notice_body(&msg),
-                        });
+                    let message_id = msg.id;
+                    let read = board.read_together(msg)?;
+                    recovery = Some(if has_unread {
+                        CutTurnRecovery::StandingNotice { message_id, notice: cut_turn_notice_body(&read) }
                     } else {
-                        ledger.mark_unread(msg.id)?;
-                        recovery = Some(CutTurnRecovery::Requeued(msg.id));
-                    }
+                        for message in &read {
+                            ledger.mark_unread(message.id)?;
+                        }
+                        CutTurnRecovery::Requeued(message_id)
+                    });
                 }
             }
         }
@@ -3384,20 +3411,22 @@ pub(super) fn recover_cut_turn(
     })
 }
 
-fn cut_turn_notice_body(msg: &cf_ledger::Message) -> String {
-    let label = cf_proto::board::message_label(msg.id);
-    let preview: String = msg.body.lines().next().unwrap_or_default().trim().chars().take(160).collect();
-    if preview.is_empty() {
-        format!(
-            "Your earlier terminal stopped before finishing its turn on {label}. \
-             Check whether anything from {label} still needs your attention."
-        )
-    } else {
-        format!(
-            "Your earlier terminal stopped before finishing its turn on {label} ({preview:?}). \
-             Check whether anything from {label} still needs your attention."
-        )
-    }
+fn cut_turn_notice_body(read: &[cf_ledger::Message]) -> String {
+    let label = |msg: &cf_ledger::Message| cf_proto::board::message_label(msg.id);
+    let previewed = |msg: &cf_ledger::Message| {
+        let preview: String = msg.body.lines().next().unwrap_or_default().trim().chars().take(160).collect();
+        if preview.is_empty() {
+            label(msg)
+        } else {
+            format!("{} ({preview:?})", label(msg))
+        }
+    };
+    format!(
+        "Your earlier terminal stopped before finishing its turn on {}. \
+         Check whether anything from {} still needs your attention.",
+        read.iter().map(previewed).collect::<Vec<_>>().join(", "),
+        read.iter().map(label).collect::<Vec<_>>().join(", "),
+    )
 }
 
 fn message_still_needs_turn(
@@ -3454,8 +3483,8 @@ fn is_machine_env_name(name: &str) -> bool {
 
 /// Builds the [`PaneConfig`] for launching a member terminal, always stripping any inherited
 /// `CF4_BROWSER_USE`, `CF4_COMPUTER_USE`, and `CF4_MACHINE` from the host process environment so
-/// `Native`, `None`, `Counsel`, and `--blind` terminals never inherit capability overrides or
-/// conflicting remote machine defaults (`BCU-08`, `BCU-09`).
+/// `Native` and `None` terminals never inherit capability overrides, nor any terminal a conflicting
+/// remote machine default (`BCU-08`, `BCU-09`).
 fn pane_config_for_launch(
     program: String,
     cwd: String,
@@ -3502,7 +3531,7 @@ mod tests {
             ("CF4_MACHINE", "remote-box"),
         ]);
 
-        // Disabled (`Native`, `None`, or `Counsel`): stripped from BOTH `inherit` and `env`.
+        // Disabled (`Native` or `None`): stripped from BOTH `inherit` and `env`.
         let disabled = pane_config_for_launch(
             "/bin/sh".to_owned(),
             "/tmp".to_owned(),
@@ -3534,7 +3563,7 @@ mod tests {
             disabled.env
         );
 
-        // Enabled (`ConsensFlow` non-Counsel): stale inherited values stripped; explicit
+        // Enabled (`ConsensFlow`): stale inherited values stripped; explicit
         // capability vars kept while `CF4_MACHINE` is always stripped.
         let enabled = pane_config_for_launch(
             "/bin/sh".to_owned(),
@@ -3689,8 +3718,8 @@ mod tests {
         std::fs::create_dir_all(&proj_dir).unwrap();
         std::fs::create_dir_all(&dump_dir).unwrap();
 
-        // Host env intentionally carries `CF4_BROWSER_USE=consensflow` to prove `Native` and
-        // `Counsel` terminals strip it instead of inheriting it from the host process.
+        // Host env intentionally carries `CF4_BROWSER_USE=consensflow` to prove `Native`
+        // terminals strip it instead of inheriting it from the host process.
         let host_env = Env::from_pairs([
             ("HOME", home.to_string_lossy().as_ref()),
             ("PATH", "/usr/bin:/bin"),
@@ -3766,6 +3795,9 @@ mod tests {
         let worker_task = ledger.task_add(project.id, "Check page", "Inspect it.", 10_000).unwrap();
         ledger.task_set_assignee(worker_task.id, Some(worker.id), 10_000).unwrap();
         ledger.task_set_state(worker_task.id, cf_proto::TaskState::Queued, 10_000).unwrap();
+        let blind_task = ledger.task_add_with_blind(project.id, "Review page", "Inspect it.", true, 10_000).unwrap();
+        ledger.task_set_assignee(blind_task.id, Some(worker.id), 10_000).unwrap();
+        ledger.task_set_state(blind_task.id, cf_proto::TaskState::Queued, 10_000).unwrap();
 
         let cfg = BoardConfig {
             ledger_path: tmp.path().join("unused.sqlite3"),
@@ -3844,9 +3876,8 @@ mod tests {
         }
 
         // 2. Switch BrowserUse to `ConsensFlow`:
-        //    - Non-Counsel gets `CF4_BROWSER_USE=consensflow` in `agent_env`, `mcp.env`, and
-        //      spawned child env, PLUS the `browser` command in both launch brief and `cf4 role`.
-        //    - Counsel NEVER gets `CF4_BROWSER_USE` or `browser` (even with host env set!).
+        //    every member, Counsel included, gets `CF4_BROWSER_USE=consensflow` in `agent_env`,
+        //    `mcp.env`, and spawned child env, plus the `browser` command in its brief.
         rt.host_capabilities_set(Some(CapabilityMode::ConsensFlow), Some(CapabilityMode::Native)).unwrap();
 
         // 2a. Chief (MCP) under ConsensFlow.
@@ -3871,31 +3902,38 @@ mod tests {
             assert!(rec.agent_env.contains(&("CF4_BROWSER_USE".to_owned(), "consensflow".to_owned())));
             assert!(rec.mcp_env.contains(&("CF4_BROWSER_USE".to_owned(), "consensflow".to_owned())));
             assert_eq!(wait_dump(rec.env_dump).await, "consensflow");
-            assert!(rec.role_brief.contains("- `cf4 browser <open|inspect|click|fill|fill-fields|press|wait|select-tab|close-tab|close-session|request-login|diagnose> ...` — "));
+            assert!(rec.role_brief.contains("- `cf4 browser <open|inspect|screenshot|click|hover|scroll|fill|fill-fields|upload|download|press|wait|select-tab|close-tab|close-session|request-login|diagnose> ...` — "));
             let live_brief = role_read_brief(&grant);
-            assert!(live_brief.contains("- `cf4 browser <open|inspect|click|fill|fill-fields|press|wait|select-tab|close-tab|close-session|request-login|diagnose> ...` — "));
+            assert!(live_brief.contains("- `cf4 browser <open|inspect|screenshot|click|hover|scroll|fill|fill-fields|upload|download|press|wait|select-tab|close-tab|close-session|request-login|diagnose> ...` — "));
             assert!(!live_brief.contains(text::BRIEF_REPLACES_EARLIER));
             stop_pane(key, &pane_id);
         }
 
-        // 2c. Counsel (both MCP and CLI) under ConsensFlow: NEVER receives CF4_BROWSER_USE or browser.
+        // 2b'. The same worker on a `--blind` task: the same browser, request-login included.
+        {
+            let key = PaneKey { member: worker.id, task: Some(blind_task.id) };
+            let (grant, pane_id, rec) = launch_member(&worker, key);
+            assert!(rec.agent_env.contains(&("CF4_BROWSER_USE".to_owned(), "consensflow".to_owned())));
+            assert_eq!(wait_dump(rec.env_dump).await, "consensflow");
+            for brief in [rec.role_brief, role_read_brief(&grant)] {
+                assert!(brief.contains("|request-login|diagnose> ...` — "), "{brief}");
+            }
+            stop_pane(key, &pane_id);
+        }
+
+        // 2c. Counsel (both MCP and CLI) under ConsensFlow: the browser like any other member, its
+        //     role still read-only towards the project's files.
         for counsel in [&counsel_mcp, &counsel_cli] {
             let key = PaneKey::own(counsel.id);
             let (grant, pane_id, rec) = launch_member(counsel, key);
-            assert!(rec.agent_env.iter().all(|(k, _)| k != "CF4_BROWSER_USE"), "Counsel agent_env leaked");
-            assert!(rec.mcp_env.iter().all(|(k, _)| k != "CF4_BROWSER_USE"), "Counsel mcp.env leaked");
-            assert_eq!(rec.mcp_env.len(), 4, "Counsel mcp.env must stay strictly 4 baseline vars");
-            assert_eq!(wait_dump(rec.env_dump).await, "UNSET", "Counsel child must not inherit CF4_BROWSER_USE");
-            assert!(
-                !rec.role_brief.contains("cf4 browser") && !rec.role_brief.contains("- `browser` — "),
-                "Counsel launch brief must never include browser:\n{}",
-                rec.role_brief
-            );
-            let live_brief = role_read_brief(&grant);
-            assert!(
-                !live_brief.contains("cf4 browser") && !live_brief.contains("- `browser` — "),
-                "Counsel role_read brief must never include browser:\n{live_brief}"
-            );
+            assert!(rec.agent_env.contains(&("CF4_BROWSER_USE".to_owned(), "consensflow".to_owned())));
+            assert!(rec.mcp_env.contains(&("CF4_BROWSER_USE".to_owned(), "consensflow".to_owned())));
+            assert_eq!(wait_dump(rec.env_dump).await, "consensflow");
+            let command = if rec.harness == "codex" { "- `browser` — " } else { "- `cf4 browser <open|" };
+            for brief in [rec.role_brief, role_read_brief(&grant)] {
+                assert!(brief.contains(command), "Counsel brief must name the browser:\n{brief}");
+                assert!(brief.contains("Never modify the project's files"), "{brief}");
+            }
             stop_pane(key, &pane_id);
         }
 
@@ -3997,11 +4035,7 @@ mod tests {
                     url: Some("about:blank".to_owned()),
                     title: Some("ok".to_owned()),
                     observation: "ok".to_owned(),
-                    failure: None,
-                    completed_count: None,
-                    failed_index: None,
-                    failed_ref: None,
-                    field_results: None,
+                    ..BrowserActionResult::default()
                 })
             }
             fn diagnose(

@@ -111,10 +111,10 @@ describe("the New project form and hiring from a slot", () => {
     expect(hireTester).not.toBeNull();
     act(() => hireTester!.click());
     // Role and tier are locked by the clicked slot: no dropdowns, badge shown.
-    expect(page.querySelector("select[aria-label='Role of worker 1']")).toBeNull();
-    expect(page.querySelector("select[aria-label='Tier of worker 1']")).toBeNull();
+    expect(page.querySelector("select[aria-label='Role of tester 1']")).toBeNull();
+    expect(page.querySelector("select[aria-label='Tier of tester 1']")).toBeNull();
     expect(page.querySelector(".slot-open-row .slot-badge")?.textContent).toBe("Slot: complex tester");
-    set(field(page, "Harness for worker 1"), "pi");
+    set(field(page, "Harness for tester 1"), "pi");
     press(page, "Start project");
     await act(async () => undefined);
     const started = calls.find((call) => call.call === "projectStart");
@@ -167,8 +167,8 @@ describe("the New project form and hiring from a slot", () => {
 
     // Image designer uses the same tier table, model picker, and multi-instance count as any other taking role.
     act(() => page.querySelector<HTMLButtonElement>("button[aria-label='Hire complex image designer']")!.click());
-    set(field(page, "Harness for worker 1"), "pi");
-    const countBtns = page.querySelectorAll<HTMLButtonElement>('[aria-label="Instances for worker 1"] .slot-count-btn');
+    set(field(page, "Harness for image designer 1"), "pi");
+    const countBtns = page.querySelectorAll<HTMLButtonElement>('[aria-label="Instances for image designer 1"] .slot-count-btn');
     act(() => countBtns[1]!.click());
     expect(page.textContent).not.toMatch(/backup/i);
 
@@ -218,8 +218,8 @@ describe("independent groups of members", () => {
   it("removes one instance and keeps the remaining Image designers configured", async () => {
     const page = await opened();
     byLabel(page, "Hire standard image designer");
-    set(field(page, "Harness for worker 1"), "pi");
-    instances(page, "worker 1", 3);
+    set(field(page, "Harness for image designer 1"), "pi");
+    instances(page, "image designer 1", 3);
     byLabel(page, "Remove d2");
     expect([...page.querySelectorAll(".slot-card .member-name")].map((one) => one.textContent)).toEqual(["@d1", "@d2"]);
     expect(await startedTeam(page)).toEqual(["chief", "d1", "d2"]);
@@ -228,49 +228,49 @@ describe("independent groups of members", () => {
   it("regenerates unique member names when a group is renamed", async () => {
     const page = await opened();
     byLabel(page, "Hire standard image designer");
-    set(field(page, "Harness for worker 1"), "pi");
-    instances(page, "worker 1", 2);
+    set(field(page, "Harness for image designer 1"), "pi");
+    instances(page, "image designer 1", 2);
     byLabel(page, "Edit d1");
-    set(field(page, "Name of worker 1"), "art1");
+    set(field(page, "Name of image designer 1"), "art1");
     expect(await startedTeam(page)).toEqual(["chief", "art1", "art2"]);
   });
 
   it("keeps the second group distinct when an earlier group grows", async () => {
     const page = await opened();
     byLabel(page, "Hire standard image designer");
-    set(field(page, "Harness for worker 1"), "pi");
+    set(field(page, "Harness for image designer 1"), "pi");
     byLabel(page, "Hire another standard image designer");
-    set(field(page, "Harness for worker 2"), "pi");
-    instances(page, "worker 2", 2);
+    set(field(page, "Harness for image designer 2"), "pi");
+    instances(page, "image designer 2", 2);
     byLabel(page, "Edit d1");
-    instances(page, "worker 1", 3);
+    instances(page, "image designer 1", 3);
     expect(await startedTeam(page)).toEqual(["chief", "d1", "d2", "d3", "d4", "d5"]);
   });
 
-  it("numbers each taking group sequentially in the open editor", async () => {
+  it("numbers each taking group by its role in the open editor", async () => {
     const page = await opened();
     byLabel(page, "Hire standard worker");
     byLabel(page, "Hire standard image designer");
     // Only the newly opened hire panel stays open.
     expect(page.querySelectorAll(".slot-open-row").length).toBe(1);
-    expect(page.querySelector("[aria-label='Name of worker 2']")).not.toBeNull();
+    expect(page.querySelector("[aria-label='Name of image designer 1']")).not.toBeNull();
     expect(page.querySelector("[aria-label='Name of worker 1']")).toBeNull();
     byLabel(page, "Edit w1");
     expect(page.querySelector("[aria-label='Name of worker 1']")).not.toBeNull();
-    expect(page.querySelector("[aria-label='Name of worker 2']")).toBeNull();
+    expect(page.querySelector("[aria-label='Name of image designer 1']")).toBeNull();
   });
 
   it("closes the open hire panel on another hire or the top-right × button without removing the draft", async () => {
     const page = await opened();
     byLabel(page, "Hire standard image designer");
-    set(field(page, "Harness for worker 1"), "pi");
+    set(field(page, "Harness for image designer 1"), "pi");
     expect(page.querySelectorAll(".slot-open-row").length).toBe(1);
 
     byLabel(page, "Hire critical worker");
     expect(page.querySelectorAll(".slot-open-row").length).toBe(1);
-    expect(page.querySelector("[aria-label='Name of worker 1']")).toBeNull();
-    expect(page.querySelector("[aria-label='Name of worker 2']")).not.toBeNull();
-    set(field(page, "Harness for worker 2"), "pi");
+    expect(page.querySelector("[aria-label='Name of image designer 1']")).toBeNull();
+    expect(page.querySelector("[aria-label='Name of worker 1']")).not.toBeNull();
+    set(field(page, "Harness for worker 1"), "pi");
 
     // Top-right × closes the editor while keeping both drafted cards intact.
     byLabel(page, "Close critical worker panel");
@@ -380,7 +380,7 @@ describe("the New project form and each harness's models", () => {
 
 describe("Project settings and a member's model", () => {
   const member = (over: Partial<MemberView>): MemberView => ({ name: "w1", role: "worker", harness: "pi", model: null, effort: null, modelName: null, args: [], paneId: null, running: false, status: null, unread: 0, held: null, stopped: false, startedOn: null, restartsAtRest: false, switchingTo: null, atRest: false, note: null, availability: { state: "available" }, terminals: [], tier: "standard", ...over });
-  const board = (members: MemberView[]): BoardView => ({ project: { slug: "p", name: "P", dir: "/work/p", description: null, paused: false }, members, tasks: [], unreadForYou: 0, change: 0 });
+  const board = (members: MemberView[]): BoardView => ({ project: { slug: "p", name: "P", dir: "/work/p", description: null, paused: false }, members, tasks: [], unreadForYou: 0, defaultTeamDiffering: [], change: 0 });
 
   it("keeps a member on the harness's own model as it is, and sends it so", async () => {
     const page = document.createElement("div");

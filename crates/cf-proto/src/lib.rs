@@ -15,16 +15,16 @@ pub use board::{
     BoardView, Coverage, HarnessReadiness, HistoryItemKind, HistoryItemMeta, HistoryItemView, KeptTask, LimitKind,
     LimitView, MemberRole, MemberSessionSpec, MemberView, MessageKind, MessageView, Off, OutcomeNeed,
     PendingSwitchView, ProjectView, RetryKey, RouteView, SlotWait, SwitchStart, TaskOutcome, TaskRefusalView,
-    TaskState, TaskView, TerminalView, Tier, Withheld,
+    TaskState, TaskView, TeamSlot, TerminalView, Tier, Withheld,
 };
 pub use capabilities::{
     BrowserAction, BrowserActionResult, BrowserAuthSessionView, BrowserAuthState, BrowserDiagnosticKind,
-    BrowserDiagnosticResult, BrowserFailureDiagnostics, BrowserFillField, BrowserFillFieldResult,
+    BrowserDiagnosticResult, BrowserDownload, BrowserFailureDiagnostics, BrowserFillField, BrowserFillFieldResult,
     BrowserFillFieldStatus, BrowserLoginRequestView, BrowserLoginRequester, BrowserRuntimeState,
-    BrowserRuntimeStatusView, BrowserTarget, BrowserViewerInputEvent, BrowserViewerView, CapabilityKind,
-    CapabilityMode, HarnessCapabilityRow, HarnessCapabilityState, HarnessEffectiveIntegration, HarnessNativeSource,
-    HostCapabilitiesSettings, HostCapabilitiesView, NativeConfigSource, NativeSourceKind, NativeSwitchBehavior,
-    PersistentBrowserKind,
+    BrowserRuntimeStatusView, BrowserScrollDirection, BrowserTarget, BrowserViewerInputEvent, BrowserViewerView,
+    CapabilityKind, CapabilityMode, HarnessCapabilityRow, HarnessCapabilityState, HarnessEffectiveIntegration,
+    HarnessNativeSource, HostCapabilitiesSettings, HostCapabilitiesView, NativeConfigSource, NativeSourceKind,
+    NativeSwitchBehavior, PersistentBrowserKind,
 };
 pub use desktop::{
     DesktopActionDisposition, DesktopAppView, DesktopAvailability, DesktopChord, DesktopErrorCode, DesktopFrame,

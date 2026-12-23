@@ -621,7 +621,7 @@ pub async fn bootstrap_remote(
         })
         .await?
     {
-        HostResponse::Board { reply } => match *reply {
+        HostResponse::Board { reply, .. } => match *reply {
             BoardReply::Projects { projects } => projects.len(),
             _ => 0,
         },
@@ -644,7 +644,7 @@ pub async fn bootstrap_remote(
         })
         .await?
     {
-        HostResponse::Board { reply } => match *reply {
+        HostResponse::Board { reply, .. } => match *reply {
             BoardReply::Harnesses { harnesses } => harnesses,
             _ => Vec::new(),
         },

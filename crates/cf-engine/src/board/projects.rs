@@ -4,7 +4,7 @@ use cf_ledger::{GlobalRulesState, LedgerError, Member, Project};
 use cf_proto::board::MemberSpec;
 use cf_proto::MemberRole;
 
-use super::{refused, require_selectable_role, slug_of, Board, BoardError, Caller, Runs, DESCRIPTION_MOST, NAME_MOST};
+use super::{refused, require_selectable_role, slug_of, Board, BoardError, Caller, DESCRIPTION_MOST, NAME_MOST};
 
 impl Board {
     /// The project a call is about: a member's own; for the person, the one named by its short
@@ -157,9 +157,6 @@ impl Board {
                 return refused("a member may continue only one session");
             }
         }
-        if passes.len() != members.len() || model_names.len() != members.len() {
-            return refused("a project is started with one pass for each of its team members");
-        }
         // Reject retired roles across all members before mutating anything.
         for member in members {
             require_selectable_role(member.role)?;
@@ -171,21 +168,11 @@ impl Board {
         }
         self.ledger.atomic(|| {
             let project = self.project_added(dir, name)?;
-            let mut added = Vec::with_capacity(members.len());
-            for ((member, pass), model_name) in members.iter().zip(passes).zip(model_names) {
-                let runs = Runs {
-                    harness: &member.harness,
-                    model: member.model.as_deref(),
-                    effort: member.effort.as_deref(),
-                    model_name: model_name.as_deref(),
-                    args: &member.args,
-                };
-                let new =
-                    self.member_add_runs(caller, &project, &member.name, member.role, member.tier, &runs, pass)?;
+            let added = self.members_hire(caller, &project, members, passes, model_names)?;
+            for new in &added {
                 if let Some(session) = imports.remove(new.name.as_str()) {
-                    self.bind_external_session(&new, session)?;
+                    self.bind_external_session(new, session)?;
                 }
-                added.push(new);
             }
             if !imports.is_empty() {
                 return refused("a session ID names an unknown team member");

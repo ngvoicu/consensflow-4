@@ -19,7 +19,7 @@ pub(super) const BATCH_BODY_LIMIT: usize = 2 * 1024 * 1024;
 /// The most messages one read brings together (`T-415`).
 pub(super) const BATCH_MESSAGES_LIMIT: usize = 32;
 
-/// How many of the messages at the head of a coordinator's queue are brought in one read
+/// How many of the messages at the head of a member's queue are brought in one read
 /// (`T-415`): one, or a run of notes from the team about one task with the result of that
 /// task that comes right after them, if one does. Nothing else is brought with another: not
 /// a note about no task, nor one about another task, nor what the person wrote (it has a
@@ -372,9 +372,9 @@ impl Board {
 
     /// What the caller has not read, now read. Reading a task is what starts it.
     /// What is new for the caller, read now: for the person, everything; for a member, the
-    /// one message it is brought next (see [`Board::next_unread`]), or nothing. A coordinator
-    /// is brought a run of notes about one task, with that task's result right after them,
-    /// together (`T-415`).
+    /// message it is brought next (see [`Board::next_unread`]) with those brought together with
+    /// it: a run of the team's notes about one task, and that task's result right after them
+    /// (`T-415`).
     pub fn inbox(&self, caller: &Caller, project: &Project) -> Result<Vec<Message>, BoardError> {
         // One change: kept whole, or not at all.
         self.ledger.atomic(|| self.inbox_as_one(caller, project))
@@ -417,33 +417,47 @@ impl Board {
 
     /// The newest message that waits in the terminal of `task`.
     pub fn newest_unread(&self, member_id: i64, task: Option<i64>) -> Result<Option<i64>, BoardError> {
-        let Some(member) = self.in_terminal(member_id, task)? else {
-            return Ok(None);
-        };
-        Ok(self.unread_in(&member)?.iter().map(|message| message.id).max())
+        Ok(self.what_waits(member_id, task)?.1)
     }
 
     /// How many messages wait in the terminal of `task`.
     pub fn waiting_for(&self, member_id: i64, task: Option<i64>) -> Result<usize, BoardError> {
+        Ok(self.what_waits(member_id, task)?.0)
+    }
+
+    /// How many messages wait in the terminal of `task`, and the newest of them.
+    pub fn what_waits(&self, member_id: i64, task: Option<i64>) -> Result<(usize, Option<i64>), BoardError> {
         let Some(member) = self.in_terminal(member_id, task)? else {
-            return Ok(0);
+            return Ok((0, None));
         };
-        Ok(self.unread_in(&member)?.len())
+        let unread = self.unread_in(&member)?;
+        Ok((unread.len(), unread.iter().map(|message| message.id).max()))
+    }
+
+    /// All that the read which brought `last` last brought ([`brought_together`]), in the order
+    /// brought. The store keeps the last message alone for a turn: this is what a turn cut short
+    /// is brought again, so that no note before the last is lost with it.
+    pub fn read_together(&self, last: Message) -> Result<Vec<Message>, BoardError> {
+        let ends_a_run =
+            matches!(last.kind, MessageKind::Note | MessageKind::Result) && matches!(last.from, Party::Member(_));
+        let mut read = if ends_a_run { self.ledger.notes_read_with(&last)? } else { Vec::new() };
+        read.push(last);
+        Ok(read)
     }
 
     fn inbox_as_one(&self, caller: &Caller, project: &Project) -> Result<Vec<Message>, BoardError> {
         let now = self.now();
         let unread: Vec<Message> = match caller {
             Caller::Person => self.ledger.unread_for_person(project.id)?,
-            // A member is brought one message at a time: each gets a turn of its own, and
-            // none is skimmed past in a pile. The rest wait, and stay unread. A member that
-            // takes tasks reads in each task's terminal what is that task's. A coordinator is
-            // brought the notes a member sent about one task, and the result of that task
-            // that follows them, in one turn: a turn for each would only wake it to read on
-            // (`T-415`).
+            // A member's messages each get a turn of their own, so that none is skimmed past in
+            // a pile: the rest wait, and stay unread. Only the team's notes about one task, and
+            // the result that follows them, come in one turn (`T-415`): a turn for each would
+            // wake a coordinator only to read on, and have a worker act on a note that a later
+            // one already changed. A member that takes tasks reads in each task's terminal what
+            // is that task's.
             Caller::Member(member) => {
                 let queue = self.queue_of(member)?;
-                let take = if member.role.takes_tasks() { 1 } else { brought_together(&queue) };
+                let take = brought_together(&queue);
                 queue.into_iter().take(take).collect()
             }
         };
@@ -490,9 +504,9 @@ impl Board {
             }
             // Somebody was told that this very message did not get to the member, and it is
             // read now: they are told that as well, so that nobody looks into what is over.
-            // Said of the message that had not arrived, and of no other: a member is brought
-            // one message at a time, and what it reads first may be the person's line that
-            // went ahead, with the one that did not arrive still waiting.
+            // Said of the message that had not arrived, and of no other: what a member reads
+            // first may be the person's line that went ahead, with the one that did not arrive
+            // still waiting.
             for message in messages.iter().filter(|message| message.said_unreached) {
                 self.ledger.message_set_said_unreached(message.id, false)?;
                 // The task named is the one the message is about, when it is about one (a

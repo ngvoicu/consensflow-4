@@ -570,6 +570,7 @@ describe("Remote Machines Phase 4 UI (RM-14)", () => {
                 members: [],
                 tasks: [],
                 unreadForYou: 0,
+                defaultTeamDiffering: [],
               },
             },
           };

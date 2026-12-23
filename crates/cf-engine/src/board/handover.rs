@@ -352,15 +352,19 @@ impl Board {
             // A hand-over an earlier Switch wrote and nobody read (switched twice while the
             // project was paused): this one is brought in its place; that one stays on the board.
             self.ledger.handovers_supersede(member.id)?;
-            // What it read in the turn cut is brought again, unless it is a question that waits
-            // no more: answered, or its task over or deleted (`T-378`).
+            // What it read in the turn cut is brought again, with the notes brought with it,
+            // unless it is a question that waits no more: answered, or its task over or deleted
+            // (`T-378`).
             let brought_again = match cut_read {
-                Some(read) if read.kind != MessageKind::Question || self.question_waits(&read)? => Some(read.id),
+                Some(read) if read.kind != MessageKind::Question || self.question_waits(&read)? => {
+                    let last = read.id;
+                    for message in self.read_together(read)? {
+                        self.ledger.mark_unread(message.id)?;
+                    }
+                    Some(last)
+                }
                 _ => None,
             };
-            if let Some(read) = brought_again {
-                self.ledger.mark_unread(read)?;
-            }
             if !switching.skip_history {
                 self.send_handover(&member, switching, kept.as_ref(), brought_again, now)?;
             }
@@ -566,7 +570,7 @@ impl Board {
         let waiting = self.unread_in(member)?.into_iter().filter(|m| m.withheld.is_none()).count();
         if waiting > 0 {
             items.push(format!(
-                "{waiting} message{} wait{} for you in your board inbox, brought one at a time",
+                "{waiting} message{} wait{} for you in your board inbox",
                 if waiting == 1 { "" } else { "s" },
                 if waiting == 1 { "s" } else { "" }
             ));
@@ -965,17 +969,8 @@ impl Board {
             let now = self.now();
             let owner = self.owner_of(&task)?;
             // Nothing of it is the held member's any more: what it had not read, and its conversation.
-            let unread: Vec<i64> = self
-                .ledger
-                .unread_for_member(from.id)?
-                .into_iter()
-                .filter(|message| message.task_id == Some(task.id))
-                .map(|message| message.id)
-                .collect();
-            self.ledger.mark_read(&unread, now)?;
-            self.ledger.reminder_clear(from.id, Some(task.id))?;
-            self.ledger.run_grant_revoke_for(from.id, Some(task.id), now)?;
-            self.ledger.conversation_archive_one(from.id, task.id, now, true)?;
+            self.end_conversation_of(from.id, task.id, now)?;
+            self.unread_taken_over(from.id, task.id, now)?;
             if task.route.is_some() {
                 self.ledger.task_set_route(task.id, None)?;
             }
@@ -998,44 +993,145 @@ impl Board {
                 self.writer_name(caller.party())?,
                 from.name,
             );
-            // The task's history keeps the move, whoever is told of it: the board's record, to
-            // the member it was held on, about the task as that member was given it. Read as it
-            // is written: that member's terminal of it is ended, and nothing is brought to it.
-            let record = self.send(
-                &NewMessage {
-                    project_id: task.project_id,
-                    to: Party::Member(from.id),
-                    from: Party::Board,
-                    task_id: Some(task.id),
-                    kind: MessageKind::Note,
-                    body: &line,
-                    reply_to: self.ledger.instructions(from.id, task.id)?.last().map(|told| told.id),
-                    subject_member_id: Some(from.id),
-                },
-                now,
-            )?;
-            self.ledger.mark_read(&[record.id], now)?;
+            let record = self.record_held_move(&task, &from, &line, now)?;
             if given {
-                self.ledger.task_set_state(task.id, TaskState::Queued, now)?;
-                let task = self.reread(task.id)?;
-                self.send(
-                    &NewMessage {
-                        project_id: task.project_id,
-                        to: Party::Member(to.id),
-                        from: task.given_by.map_or(Party::Person, Party::Member),
-                        task_id: Some(task.id),
-                        kind: MessageKind::Task,
-                        body: &self.held_moved_brief(&task, &from, record.id)?,
-                        reply_to: None,
-                        subject_member_id: None,
-                    },
-                    now,
-                )?;
+                self.give_held_move(task.id, &to, &from, record, now)?;
             }
             self.note_with_person_copy(&from, Some(task.id), owner, &line, None)?;
             let said = self.finish_held_stage(task.id, stage, HandoffOutcome::Moved, reply, now)?;
             Ok((self.reread(task.id)?, said))
         })
+    }
+
+    /// A task's terminal of `member_id`'s is over: its conversation is kept for its history, with
+    /// no reminder and no grant of it left standing.
+    fn end_conversation_of(&self, member_id: i64, task_id: i64, now: u64) -> Result<(), BoardError> {
+        self.ledger.reminder_clear(member_id, Some(task_id))?;
+        self.ledger.run_grant_revoke_for(member_id, Some(task_id), now)?;
+        Ok(self.ledger.conversation_archive_one(member_id, Some(task_id), now, true)?)
+    }
+
+    /// What `member_id` had not read of a task is read: the move's re-brief carries it.
+    fn unread_taken_over(&self, member_id: i64, task_id: i64, now: u64) -> Result<(), BoardError> {
+        let unread: Vec<i64> = self
+            .ledger
+            .unread_for_member(member_id)?
+            .into_iter()
+            .filter(|message| message.task_id == Some(task_id))
+            .map(|message| message.id)
+            .collect();
+        Ok(self.ledger.mark_read(&unread, now)?)
+    }
+
+    /// The board's record of a held move ([`is_move_record`]), which the task's history keeps
+    /// whoever is told of it: `line`, to `from`, about the task as that member was given it. Read
+    /// as it is written: its terminal of the task is ended, and nothing is brought to it.
+    fn record_held_move(&self, task: &Task, from: &Member, line: &str, now: u64) -> Result<i64, BoardError> {
+        let record = self.send(
+            &NewMessage {
+                project_id: task.project_id,
+                to: Party::Member(from.id),
+                from: Party::Board,
+                task_id: Some(task.id),
+                kind: MessageKind::Note,
+                body: line,
+                reply_to: self.ledger.instructions(from.id, task.id)?.last().map(|told| told.id),
+                subject_member_id: Some(from.id),
+            },
+            now,
+        )?;
+        self.ledger.mark_read(&[record.id], now)?;
+        Ok(record.id)
+    }
+
+    /// Gives `to` a task moved from `from`, with the move's re-brief ([`Board::held_moved_brief`]).
+    fn give_held_move(
+        &self,
+        task_id: i64,
+        to: &Member,
+        from: &Member,
+        record: i64,
+        now: u64,
+    ) -> Result<(), BoardError> {
+        self.ledger.task_set_state(task_id, TaskState::Queued, now)?;
+        let task = self.reread(task_id)?;
+        self.send(
+            &NewMessage {
+                project_id: task.project_id,
+                to: Party::Member(to.id),
+                from: task.given_by.map_or(Party::Person, Party::Member),
+                task_id: Some(task.id),
+                kind: MessageKind::Task,
+                body: &self.held_moved_brief(&task, from, record)?,
+                reply_to: None,
+                subject_member_id: None,
+            },
+            now,
+        )?;
+        Ok(())
+    }
+
+    /// What becomes of the tasks `member` has under way as what it runs on is about to change to
+    /// `harness`. A task begun goes on in its own conversation, on what that was started on,
+    /// whatever its member is changed to. Only one that cannot go on there follows the change:
+    /// one of `stuck`, where the host says which (it alone knows a terminal in the middle of a
+    /// turn, or one whose end is not confirmed), else each its member's usage or credit block holds:
+    ///
+    /// - on the same harness it keeps its conversation, whose next terminal runs what the member
+    ///   runs on then;
+    /// - on another its conversation is kept for its history and it begins a new one there, first
+    ///   given the re-brief of a held move ([`Board::held_moved_brief`]), or, where its member had
+    ///   read nothing of it, the task as it waits unread.
+    ///
+    /// One not begun at all, which no block holds, is left as it is: it starts on what its member
+    /// runs on then. A failed move of any task that follows the change is over with it, and holds
+    /// that task back no longer.
+    ///
+    /// Returns the tasks that go to the other harness. The member keeps every task, and stays
+    /// blocked until an attempt succeeds.
+    pub(super) fn tasks_follow_change(
+        &self,
+        member: &Member,
+        harness: &str,
+        stuck: Option<&[i64]>,
+    ) -> Result<Vec<i64>, BoardError> {
+        let blocked: Vec<i64> = match self.ledger.member_block(member.id)? {
+            Some(block) => block.tasks.iter().map(|held| held.task_id).collect(),
+            None => Vec::new(),
+        };
+        let following = stuck.unwrap_or(&blocked);
+        let now = self.now();
+        let mut moved = Vec::new();
+        for task in self.ledger.open_tasks_of(member.id)? {
+            // One reported done has nothing to go on with.
+            if task.state == TaskState::Done || !following.contains(&task.id) {
+                continue;
+            }
+            if let Some(stage) = self.ledger.pending_handoff_get(task.id)?.filter(|stage| stage.blocked) {
+                self.ledger.pending_handoff_discard(task.id, stage.stage_id)?;
+            }
+            let on = self.ledger.conversation_of(member.id, Some(task.id))?.map(|(on, _)| on);
+            let read = self.ledger.instructions(member.id, task.id)?.iter().any(|told| told.read_at_ms.is_some());
+            if !blocked.contains(&task.id) && !read && on.is_none() {
+                continue;
+            }
+            let on = on.as_deref().unwrap_or(&member.harness);
+            if on == harness {
+                self.ledger.conversation_launch_forget(member.id, task.id)?;
+                continue;
+            }
+            self.end_conversation_of(member.id, task.id, now)?;
+            if read {
+                self.unread_taken_over(member.id, task.id, now)?;
+                let label = task_label(task.id);
+                let line = format!("{label} begins again in a new conversation on {harness}: it was held up on {on}.");
+                let record = self.record_held_move(&task, member, &line, now)?;
+                self.new_round(task.id)?;
+                self.give_held_move(task.id, member, member, record, now)?;
+            }
+            moved.push(task.id);
+        }
+        Ok(moved)
     }
 
     /// Records a held task's reassignment as blocked (QM-A33): the hold's stop did not confirm

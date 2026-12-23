@@ -637,7 +637,7 @@ async fn sibling_conflict_leaves_an_enter_owed_before_the_hold() {
 mod member_calls {
     use super::*;
     use crate::board::fixture::{Pane, State, Team};
-    use crate::server::{board_response, WireFrame};
+    use crate::server::{board_refusal, WireFrame};
     use cf_proto::HostResponse;
 
     pub(super) fn project_scratch() -> tempfile::TempDir {
@@ -668,7 +668,7 @@ mod member_calls {
         let pane = team.spawn("worker", MemberRole::Worker);
         let (scope, _) = team.ready(&pane);
         let check = |action, expected: &str| {
-            let res = board_response(call(&team, &scope, &pane, "fixture-op", action));
+            let res = board_refusal(call(&team, &scope, &pane, "fixture-op", action).unwrap_err());
             let bytes = serde_json::to_vec(&WireFrame::Response { id: 21, res }).unwrap();
             let WireFrame::Response { id: 21, res: HostResponse::Error { code, message } } =
                 serde_json::from_slice(&bytes).unwrap()
@@ -1159,8 +1159,10 @@ mod links {
                 .id
         }
 
+        /// A message it reads in a turn of its own, in its place in line: the board's, as the
+        /// team's about one task come together (`T-415`).
         fn queue(&self, body: &str) -> i64 {
-            self.note(self.key, Party::Member(self.owner), body)
+            self.note(self.key, Party::Board, body)
         }
 
         fn owner_inbox(&self) -> Vec<cf_ledger::Message> {
@@ -1351,7 +1353,7 @@ mod links {
             };
             assert!(messages.is_empty());
             let member = ledger.member(r.key.member).unwrap().unwrap();
-            assert_eq!(brief, r.rt.role_brief_for(&member, role, &r.rt.roles_held(r.project.id), text::Channel::Mcp));
+            assert_eq!(brief, r.rt.role_brief_for(&member, role, text::Channel::Mcp));
             assert!(brief.contains("Follow project conventions.") && team.contains("@w1: worker"));
             r.live(|live| {
                 assert!(live.briefed && live.has_read && !live.needs_role_boot);
@@ -1362,6 +1364,42 @@ mod links {
             r.callback(end, None);
             r.rt.deliver();
             assert_eq!(r.writes().len(), 2);
+        }
+    }
+
+    /// Mail that waited through the launch is read in the turn the harness starts on: no line is
+    /// typed before that turn, nor after it.
+    #[tokio::test]
+    async fn role_boot_at_launch_types_no_second_line_for_waiting_mail() {
+        for turn_begins in [true, false] {
+            let r = Run::new(MemberRole::Chief);
+            r.unbriefed();
+            r.live(|live| {
+                live.needs_role_boot = false;
+                live.telling.role_boot_launched(1_000);
+            });
+            let mail = r.note(r.key, Party::Person, "waiting since before the launch");
+            let until = 1_000 + cf_engine::telling::DOOR_GRACE_MS;
+            assert_eq!(r.deadline(1_000), Some(until));
+            r.step(until - 1);
+            assert!(r.writes().is_empty());
+            if turn_begins {
+                let conn = r.ready();
+                r.status(Working);
+                let BoardReply::Inbox { messages, brief: Some(_), .. } =
+                    r.call(&conn.0, "boot", BoardCall::Inbox).unwrap()
+                else {
+                    panic!("expected the mail and the brief in the first turn");
+                };
+                assert_eq!(messages.len(), 1);
+                let end = r.done();
+                r.callback(end, None);
+                r.rt.deliver();
+                assert!(r.writes().is_empty());
+            } else {
+                r.step(until);
+                assert_eq!(r.writes(), [(Step::TypeLine { upto: mail }, text::POINTER_MCP)]);
+            }
         }
     }
 
@@ -5061,11 +5099,11 @@ mod links {
         }
 
         #[tokio::test]
-        async fn cid_m07_five_senders_are_told_of_one_turn_each_in_queue_order() {
-            let c = Codex::proven(Run::worker());
+        async fn cid_m07_the_persons_line_goes_ahead_alone_and_four_team_notes_come_together() {
+            let c = Codex::proven(Run::new(MemberRole::Worker));
             let r = &c.r;
             let sent = |from, body| (r.note(r.key, from, body), body);
-            let mut queue = vec![(r.unread()[0], "m1")];
+            let mut queue = vec![sent(Party::Member(r.owner), "m1")];
             for (name, body) in [("counsel2", "m2"), ("counsel3", "m3"), ("counsel4", "m4")] {
                 let counsel = member_on(&r.rt, &r.project, name, MemberRole::Counsel, "mock", None);
                 queue.push(sent(Party::Member(counsel.id), body));
@@ -5075,15 +5113,17 @@ mod links {
             assert_eq!(r.unread().len(), 5);
 
             let (mut froms, mut left) = (HashSet::new(), Vec::new());
-            for (turn, (id, body)) in (0..).zip(&queue) {
+            for (turn, together) in (0..).zip([&queue[..1], &queue[1..]]) {
                 let read = c.brought(LATER + turn * DAY, &format!("read {turn}"));
-                let [message] = read.as_slice() else { panic!("{read:?}") };
-                assert_eq!((&message.id, message.body.as_str()), (&cf_proto::board::message_label(*id), *body));
-                assert!(froms.insert(message.from.clone()), "{}", message.from);
+                assert_eq!(read.len(), together.len());
+                for (message, (id, body)) in read.iter().zip(together) {
+                    assert_eq!((&message.id, message.body.as_str()), (&cf_proto::board::message_label(*id), *body));
+                    assert!(froms.insert(message.from.clone()), "{}", message.from);
+                }
                 left.push(queue.iter().filter(|(id, _)| r.unread().contains(id)).count());
             }
-            assert_eq!(left, [4, 3, 2, 1, 0]);
-            c.only_ran(&queue.iter().map(|(id, _)| *id).collect::<Vec<_>>());
+            assert_eq!(left, [4, 0]);
+            c.only_ran(&[queue[0].0, queue[1].0]);
             assert!(r.owner_inbox().is_empty(), "{:?}", r.owner_inbox());
         }
 
@@ -5264,7 +5304,7 @@ mod links {
                     c.only_ran(&[]);
                 }
                 assert_eq!(r.telling().next_deadline_ms(LATER), None);
-                r.queue("next");
+                r.note(r.key, Party::Member(r.owner), "next");
                 r.pass(LATER + DAY);
                 c.only_ran(&[head]);
                 assert_eq!(c.reminder(), Some(head));
@@ -5273,10 +5313,12 @@ mod links {
 
         #[tokio::test]
         async fn cid_m19_nothing_is_run_in_a_turn_a_question_or_before_it_settles_and_the_queue_keeps_its_order() {
-            let c = Codex::proven(Run::worker());
+            let c = Codex::proven(Run::new(MemberRole::Worker));
             let r = &c.r;
             let owner = Party::Member(r.owner);
-            let mut order = vec![r.unread()[0], r.queue("m2")];
+            // Two notes of the team's, brought together and told of by the first.
+            let mut order = vec![r.note(r.key, owner, "m1")];
+            r.note(r.key, owner, "m2");
             for (state, hold) in [(Working, Hold::Working), (Blocked, Hold::Blocked)] {
                 r.status(state);
                 for at in [LATER, LATER + DAY] {

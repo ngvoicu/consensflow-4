@@ -1237,6 +1237,8 @@ fn board_runs_on(member: &MemberView) -> String {
             let next = runs_on(member);
             let when = if member.restarts_at_rest {
                 "as soon as its terminal is at rest, on its own conversation"
+            } else if member.role.takes_tasks() {
+                "from its next task"
             } else {
                 "from its next start"
             };
@@ -1261,11 +1263,29 @@ fn board_runs_on(member: &MemberView) -> String {
 /// What a member runs on: its harness, and its model as its list names it and its effort, where
 /// they were picked (`pi (openai/gpt-5.6-luna · low)`).
 fn runs_on(member: &cf_proto::MemberView) -> String {
-    match (member.model_name.as_deref().or(member.model.as_deref()), member.effort.as_deref()) {
-        (Some(model), Some(effort)) => format!("{} ({model} · {effort})", member.harness),
-        (Some(model), None) => format!("{} ({model})", member.harness),
-        (None, _) => member.harness.clone(),
+    let model = member.model_name.as_deref().or(member.model.as_deref());
+    on_harness(&member.harness, model, member.effort.as_deref())
+}
+
+fn on_harness(harness: &str, model: Option<&str>, effort: Option<&str>) -> String {
+    match (model, effort) {
+        (Some(model), Some(effort)) => format!("{harness} ({model} · {effort})"),
+        (Some(model), None) => format!("{harness} ({model})"),
+        (None, _) => harness.to_owned(),
     }
+}
+
+/// The person's Default Team: a line for each member, its tier, its role and what it runs on.
+fn default_team(members: &[cf_proto::board::MemberSpec]) -> String {
+    if members.is_empty() {
+        return "The Default Team on this host has no members.\n".to_owned();
+    }
+    let line = |member: &cf_proto::board::MemberSpec| {
+        let tier = member.tier.unwrap_or_default().word();
+        let on = on_harness(&member.harness, member.model.as_deref(), member.effort.as_deref());
+        format!("  {tier} {}: {on}\n", member.role.word())
+    };
+    format!("Default Team on this host\n{}", members.iter().map(line).collect::<String>())
 }
 
 pub fn reply(reply: &BoardReply) -> String {
@@ -1322,6 +1342,12 @@ pub fn reply_for_call(
     reply: &BoardReply,
 ) -> String {
     reply_at(channel, caller_role, call, reply, SystemClock.now_ms())
+}
+
+/// What stands after a reply's own words where the host said beside it that `waiting` messages
+/// wait. None for none.
+pub(crate) fn what_waits(waiting: u32) -> Option<String> {
+    cf_harness::session_role::mid_turn_text(waiting.into()).map(|said| format!("---\n{said}\n"))
 }
 
 /// Apply local display options only to a successful read. Changes keep their two-line summary.
@@ -1636,6 +1662,9 @@ fn render(channel: Channel, reader: Reader, task_in_full: bool, reply: &BoardRep
     match reply {
         BoardReply::Heard => String::new(),
         BoardReply::TeamNews { news, .. } => news.clone().unwrap_or_default(),
+        BoardReply::MidTurn { count } => {
+            cf_harness::session_role::mid_turn_text((*count).into()).map_or_else(String::new, |said| said + "\n")
+        }
         BoardReply::ForYou { messages } if messages.is_empty() => "Nothing was written to you here.\n".to_owned(),
         BoardReply::ForYou { messages } => {
             messages.iter().map(|m| message_for(channel, m)).collect::<Vec<_>>().join("\n---\n")
@@ -1765,9 +1794,16 @@ fn render(channel: Channel, reader: Reader, task_in_full: bool, reply: &BoardRep
                      rest (between turns, nothing being told to it, nobody typing in it).\n",
                     member.name
                 )
-            } else {
+            } else if !member.role.takes_tasks() {
                 let still = if member.running { " The terminal it has now goes on as it was started." } else { "" };
                 format!("{} runs on {on} from its next start.{still}\n", member.name)
+            } else if matches!(member.availability, Availability::Blocked { .. }) {
+                format!("{} runs on {on} from now, its held work included, except a turn under way.\n", member.name)
+            } else {
+                format!(
+                    "{} runs on {on} from its next task. One it has begun goes on as it was started.\n",
+                    member.name
+                )
             }
         }
         // An end of its is still awaited, whatever this Stop found to end: what to do is its
@@ -1882,10 +1918,10 @@ fn render(channel: Channel, reader: Reader, task_in_full: bool, reply: &BoardRep
             out
         }
         BoardReply::Inbox { messages, brief, standing, more, again } => {
-            // A member is brought one message a turn (the Chief, a member's notes about
-            // one task with that task's result, together: each with its own next step, the
-            // result's last): what waits is said, so that it ends its turn to be brought the
-            // next, and does not read on for it.
+            // A member is brought one message a turn, or the team's notes about one task with
+            // that task's result, together (each with its own next step, the result's last):
+            // what waits is said, so that it ends its turn to be brought the next, and does
+            // not read on for it.
             let waits = match more {
                 0 => String::new(),
                 1 => "1 more waits for you: end your turn, and you are brought it.\n".to_owned(),
@@ -1899,7 +1935,7 @@ fn render(channel: Channel, reader: Reader, task_in_full: bool, reply: &BoardRep
                     "You were brought this earlier in this turn; it is given again, and nothing \
                      new is with it.\n"
                 }
-                // The Chief's notes about one task with its result, brought together (`T-415`).
+                // Notes about one task, with its result, brought together (`T-415`).
                 (true, _) => {
                     "You were brought this earlier in this turn; these are given again, and nothing \
                      new is with them.\n"
@@ -1920,6 +1956,16 @@ fn render(channel: Channel, reader: Reader, task_in_full: bool, reply: &BoardRep
             let mut out = String::new();
             for first in [brief, standing].into_iter().flatten() {
                 let _ = write!(out, "{}\n---\n", first.trim_end());
+            }
+            // Said ahead of them, so that a member does not act on a note a later one changes.
+            // The person's own inbox brings all that waits, about anything.
+            if messages.len() > 1 && messages.iter().all(|message| message.to != PERSON) {
+                let _ = write!(
+                    out,
+                    "{} messages came together. Read all of them before acting. Where they differ, the latest \
+                     takes precedence.\n---\n",
+                    messages.len()
+                );
             }
             out + &read
         }
@@ -1953,6 +1999,18 @@ fn render(channel: Channel, reader: Reader, task_in_full: bool, reply: &BoardRep
                 out.push_str(&rules_told(notified));
             }
             out
+        }
+        BoardReply::DefaultTeam { members: None, .. } => "No Default Team is saved on this host.\n".to_owned(),
+        BoardReply::DefaultTeam { members: Some(members), .. } => default_team(members),
+        BoardReply::DefaultTeamSaved { members, updated_projects, .. } => {
+            let mut out = default_team(members);
+            if !updated_projects.is_empty() {
+                let _ = writeln!(out, "Teams changed to it: {}.", updated_projects.join(", "));
+            }
+            out
+        }
+        BoardReply::Members { members } => {
+            members.iter().map(|member| format!("{} runs on {}.\n", member.name, runs_on(member))).collect()
         }
         BoardReply::ProjectSpecs { project, effective } => {
             let state = if effective.on { "on" } else { "off" };
@@ -2148,6 +2206,35 @@ mod tests {
         }
     }
 
+    #[test]
+    fn the_default_team_says_what_each_member_runs_on_and_which_teams_were_changed() {
+        let members = [(cf_proto::Tier::Critical, Some("opus"), Some("high")), (cf_proto::Tier::Light, None, None)]
+            .map(|(tier, model, effort)| cf_proto::board::MemberSpec {
+                name: String::new(),
+                role: MemberRole::Worker,
+                harness: "claude".to_owned(),
+                model: model.map(str::to_owned),
+                effort: effort.map(str::to_owned),
+                read: None,
+                args: Vec::new(),
+                tier: Some(tier),
+            })
+            .to_vec();
+        let team = "Default Team on this host\n  critical worker: claude (opus · high)\n  light worker: claude\n";
+        let revision = "r1".to_owned();
+        let saved = |updated_projects: &[&str]| BoardReply::DefaultTeamSaved {
+            members: members.clone(),
+            revision: revision.clone(),
+            updated_projects: updated_projects.iter().map(|&slug| slug.to_owned()).collect(),
+        };
+        let got = |members| BoardReply::DefaultTeam { members, revision: None };
+        assert_eq!(reply(&got(None)), "No Default Team is saved on this host.\n");
+        assert_eq!(reply(&got(Some(Vec::new()))), "The Default Team on this host has no members.\n");
+        assert_eq!(reply(&got(Some(members.clone()))), team);
+        assert_eq!(reply(&saved(&[])), team);
+        assert_eq!(reply(&saved(&["shop", "site"])), format!("{team}Teams changed to it: shop, site.\n"));
+    }
+
     /// `MPSF-04`: the list is as before where each project has a folder of its own; where two
     /// share one, it says once that the short name tells them apart.
     #[test]
@@ -2302,6 +2389,7 @@ mod tests {
             unread_for_you: 0,
             change: 0,
             pending_approvals: Some(pending),
+            default_team_differing: Vec::new(),
         };
         // All of a draft on its line: approved from there, as of the revision on the line.
         let one_line = |id: &str, revision: u32| MessageView {
@@ -2429,6 +2517,11 @@ mod tests {
                 assert!(at("m-6 · result from w1") < at(accept), "{text}");
                 assert_eq!(text.matches(accept).count(), 1, "{text}");
                 assert!(text.contains("Tests next.\n\n---\nm-6"), "{text}");
+                // Ahead of them all: none is acted on before the last is read.
+                assert!(text.starts_with(
+                    "3 messages came together. Read all of them before acting. Where they differ, the latest \
+                     takes precedence.\n---\nm-4"
+                ));
                 if again {
                     assert!(text.contains("these are given again, and nothing new is with them"), "{text}");
                 } else {
@@ -2448,6 +2541,11 @@ mod tests {
             again: true,
         });
         assert!(one.contains("You were brought this earlier in this turn; it is given again"), "{one}");
+        assert!(!one.contains("came together"), "{one}");
+        // The person reads all that waits at once: no message there replaces another.
+        let to_you = messages.into_iter().map(|message| MessageView { to: PERSON.to_owned(), ..message }).collect();
+        let yours = reply(&BoardReply::Inbox { messages: to_you, brief: None, standing: None, more: 0, again: false });
+        assert!(yours.starts_with("m-4") && !yours.contains("came together"), "{yours}");
     }
 
     #[test]
@@ -2641,6 +2739,7 @@ mod tests {
             unread_for_you: 2,
             change: 0,
             pending_approvals: None,
+            default_team_differing: Vec::new(),
         });
         assert!(text.contains("  chief  chief  pi  not started\n"), "{text}");
         assert!(
@@ -2679,6 +2778,7 @@ mod tests {
             unread_for_you: 0,
             change: 0,
             pending_approvals: None,
+            default_team_differing: Vec::new(),
         });
         assert!(statuses.contains("  w2  standard worker  pi  available\n"), "{statuses}");
         assert!(statuses.contains("  w3  standard worker  pi  paused by person\n"), "{statuses}");
@@ -2740,6 +2840,7 @@ mod tests {
             unread_for_you: 0,
             change: 0,
             pending_approvals: None,
+            default_team_differing: Vec::new(),
         });
         assert!(
             text.contains("  w1  standard worker  pi  busy on T-1, T-2 (reports nothing; see: cf4 screen w1)\n"),
@@ -3028,6 +3129,7 @@ mod tests {
             unread_for_you: 3,
             change: 0,
             pending_approvals: None,
+            default_team_differing: Vec::new(),
         }
     }
 
@@ -5845,6 +5947,27 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// A change of what a member runs on says from when: a task-taking one's next task, now where a
+    /// limit holds its work, and a standing seat's next start.
+    #[test]
+    fn a_changed_member_says_from_when_it_runs_on_that() {
+        let said = |member: MemberView| {
+            let call = BoardCall::Inbox;
+            reply_at(Channel::Cli, None, &call, &BoardReply::MemberChanged { member }, NOW)
+        };
+        let worker = plain("w3", MemberRole::Worker);
+        assert_eq!(
+            said(worker.clone()),
+            "w3 runs on pi from its next task. One it has begun goes on as it was started.\n"
+        );
+        let held = MemberView { availability: blocked(Some("T-9"), None, Vec::new()), ..worker };
+        assert_eq!(said(held), "w3 runs on pi from now, its held work included, except a turn under way.\n");
+        assert_eq!(
+            said(plain("chief", MemberRole::Chief)),
+            "chief runs on pi from its next start. The terminal it has now goes on as it was started.\n"
+        );
     }
 
     /// `QM-05`..`QM-07`, `QM-10`, m-6485: the reply to the person's Try again, access check,

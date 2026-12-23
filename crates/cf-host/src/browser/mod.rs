@@ -10,10 +10,12 @@
 pub mod auth;
 pub mod diagnostics;
 pub mod discovery;
+mod files;
 pub mod playwright;
 pub mod process;
 pub mod provision;
 pub mod sanitize;
+mod screenshot;
 pub mod viewer;
 
 #[cfg(test)]
@@ -41,20 +43,21 @@ pub use auth::DEFAULT_LOGIN_REQUEST_TTL;
 pub use playwright::{PlaywrightEngineConfig, PlaywrightLibraryEngine, PINNED_PLAYWRIGHT_VERSION};
 
 use crate::board::BoardRuntime;
-use crate::capabilities::{auth_browser_supported, is_headless};
+use crate::capabilities::{auth_browser_supported, is_headless_for_host};
 use crate::desktop::session_lock::{DesktopSessionLock, SignInInterlock};
 use crate::server::HostIdentity;
 
 use auth::{
     clear_host_profile_dir, close_all_and_partition, close_and_confirm, ensure_host_profile_dir,
     verify_profile_storage_initialized, verify_profile_storage_writable, verify_profile_unlocked, ActiveManualHandover,
-    AuthRegistry, AuthenticatedHolder, AutoOpenClaim, ControlledAcquire, ControlledSessionSlot, LoginResolution,
-    PendingLoginRequest, PendingLoginRequester, CONTROLLED_CLOSE_DEADLINE_MS, MANUAL_CLOSE_DEADLINE_MS,
+    AuthRegistry, AuthenticatedHolder, AutoOpenClaim, ControlledAccess, ControlledAcquire, ControlledRelease,
+    LoginResolution, PendingLoginRequest, PendingLoginRequester, CONTROLLED_CLOSE_DEADLINE_MS,
+    MANUAL_CLOSE_DEADLINE_MS,
 };
 use diagnostics::DIAG_CLOSE_DEADLINE_MS;
 use process::{resolve_browser_root, ActiveDiagnosticRegistry, StartGate, StartScope};
 use sanitize::{
-    sanitize_action_result, sanitize_error_message, sanitize_login_reason, validate_http_url,
+    sanitize_action_result, sanitize_error_message, sanitize_login_reason, typed_inputs, validate_http_url,
     validate_login_request_url,
 };
 use viewer::{interactive_viewer_available, ViewerManager, DEFAULT_VIEWER_HEIGHT, DEFAULT_VIEWER_WIDTH};
@@ -73,6 +76,8 @@ pub const DEFAULT_AWAITING_LOGIN_TIMEOUT: Duration = Duration::from_secs(300);
 const DISPOSABLE_CLOSE_DEADLINE_MS: u64 = 4_000;
 /// Bounded wait for in-flight `engine.start_in_env` reservations to self-close on `Stop`/`AuthOpen`.
 const START_DRAIN_WAIT: Duration = Duration::from_secs(2);
+const STOPPED_WHILE_STARTING: &str =
+    "authenticated browser session was stopped or entered manual sign-in while starting";
 /// Maximum sleep interval between background reaper ticks while active sessions exist.
 const MAX_REAPER_SLEEP: Duration = Duration::from_secs(30);
 
@@ -225,6 +230,16 @@ impl Drop for ProvisionLockGuard {
 pub trait OwnedBrowserSession: Send + Sync {
     /// Executes one vendor-neutral browser action and returns a compact bounded result.
     fn perform(&self, action: &BrowserAction) -> Result<BrowserActionResult, BrowserEngineError>;
+
+    /// [`Self::perform`] on the tabs opened under `scope` only, for a session several runs share.
+    fn perform_in_scope(&self, _scope: u64, action: &BrowserAction) -> Result<BrowserActionResult, BrowserEngineError> {
+        self.perform(action)
+    }
+
+    /// Closes the tabs opened under `scope` for good, stopping whatever runs in them.
+    fn close_scope(&self, _scope: u64, _deadline_ms: u64) -> Result<(), BrowserEngineError> {
+        Ok(())
+    }
 
     /// Executes one allowlisted host-private diagnostic operation with verified child teardown.
     fn diagnose(
@@ -1349,17 +1364,13 @@ impl BrowserService {
     }
 
     /// Authorizes a caller against its launched effective `BrowserUse` integration:
-    /// - Counsel is always read-only -> `Err(BoardError::NotAllowed(...))`.
-    /// - Any other `Caller::Member` MUST have launched with `Some(HarnessEffectiveIntegration::ConsensFlow)`;
+    /// - A `Caller::Member` MUST have launched with `Some(HarnessEffectiveIntegration::ConsensFlow)`;
     ///   otherwise returns `Err(BoardError::Refused(...))`.
     /// - `Caller::Person` is allowed directly.
     pub(crate) fn authorize_member_effective_browser(
         caller: &Caller,
         effective_browser: Option<HarnessEffectiveIntegration>,
     ) -> Result<(), BoardError> {
-        if matches!(caller, Caller::Member(member) if member.role.is_counsel()) {
-            return Err(BoardError::NotAllowed("Counsel is read-only and cannot invoke browser tools".to_owned()));
-        }
         if matches!(caller, Caller::Member(_)) && effective_browser != Some(HarnessEffectiveIntegration::ConsensFlow) {
             return Err(BoardError::Refused(
                 "Browser Use is not enabled under ConsensFlow for this terminal's launch; switch Browser Use to ConsensFlow in host Settings and relaunch."
@@ -1408,8 +1419,8 @@ impl BrowserService {
     /// removed project incarnation (`project_incarnation`), fencing any in-flight starts for that
     /// incarnation.
     ///
-    /// Preserves `<browser_root>/host-profile` on disk, never interrupts another project's
-    /// legitimate active `ControlledPersistent` holder, and never interrupts an owner's active
+    /// Preserves `<browser_root>/host-profile` on disk, never touches another project's tabs in the
+    /// shared signed-in browser, and never interrupts an owner's active
     /// `AwaitingLogin` manual browser or remote viewer (`m-5229`).
     pub(crate) fn invalidate_project_incarnation(&self, project_incarnation: u64) {
         self.core.start_gate.bump_project_incarnation(project_incarnation);
@@ -1445,15 +1456,12 @@ impl BrowserService {
         }
 
         let mut auth_changed = false;
-        if let Some((slot, close_res, close_guard)) =
-            self.core.auth.detach_controlled_for_project_incarnation(project_incarnation, &self.core.start_gate)
+        if let Some(release) = self
+            .core
+            .auth
+            .release_controlled(&self.core.start_gate, |holder| holder.project_incarnation == project_incarnation)
         {
-            if close_and_confirm(slot.session.as_ref(), CONTROLLED_CLOSE_DEADLINE_MS).is_err() {
-                self.core.auth.retain_pending_cleanup(vec![Arc::clone(&slot.session)], self.core.now_ms());
-                auth_changed = true;
-            }
-            drop(close_guard);
-            drop(close_res);
+            auth_changed = self.finish_release(release).is_err();
         }
 
         let (removed_any, removed_origins) = self
@@ -1476,6 +1484,47 @@ impl BrowserService {
         if let Some(detail) = diag_pending {
             tracing::warn!(project_incarnation, %detail, "diagnostic teardown still pending while removing project");
         }
+    }
+
+    /// Closes what runs that left the shared signed-in browser no longer need. `Err` when that could
+    /// not be confirmed; an unclosed browser is then kept in `pending_cleanup`, for the caller to
+    /// publish.
+    fn finish_release(&self, release: ControlledRelease) -> Result<(), String> {
+        match release {
+            ControlledRelease::Tabs { session, scopes } => {
+                // Nobody asks for these tabs again, so one that fails to close must not spare the rest.
+                let failures: Vec<String> = scopes
+                    .into_iter()
+                    .filter_map(|scope| match session.close_scope(scope, CONTROLLED_CLOSE_DEADLINE_MS) {
+                        Ok(()) | Err(BrowserEngineError::SessionClosed(_) | BrowserEngineError::Cancelled(_)) => None,
+                        Err(err) => Some(err.to_string()),
+                    })
+                    .collect();
+                if failures.is_empty() {
+                    Ok(())
+                } else {
+                    Err(failures.join("; "))
+                }
+            }
+            ControlledRelease::Browser { session, lease, reservation } => {
+                let closed = close_and_confirm(session.as_ref(), CONTROLLED_CLOSE_DEADLINE_MS);
+                if closed.is_err() {
+                    self.core.auth.retain_pending_cleanup(vec![session], self.core.now_ms());
+                }
+                drop(lease);
+                drop(reservation);
+                closed
+            }
+        }
+    }
+
+    /// [`Self::finish_release`], telling the owner's screens when cleanup is still pending.
+    fn finish_release_and_publish(&self, release: Option<ControlledRelease>) -> Result<(), String> {
+        let closed = release.map_or(Ok(()), |release| self.finish_release(release));
+        if closed.is_err() {
+            let _ = self.core.publish_auth_changed_current();
+        }
+        closed
     }
 
     /// Reaps any disposable browser sessions that have exceeded the configured idle timeout.
@@ -1523,15 +1572,11 @@ impl BrowserService {
         }
 
         let mut auth_changed = false;
-        if let Some((slot, close_res, close_guard)) =
-            self.core.auth.detach_controlled_for_member(member_id, task_id, &self.core.start_gate)
-        {
-            if close_and_confirm(slot.session.as_ref(), CONTROLLED_CLOSE_DEADLINE_MS).is_err() {
-                self.core.auth.retain_pending_cleanup(vec![Arc::clone(&slot.session)], self.core.now_ms());
-                auth_changed = true;
-            }
-            drop(close_guard);
-            drop(close_res);
+        let release = self.core.auth.release_controlled(&self.core.start_gate, |holder| {
+            holder.member_id == Some(member_id) && (task_id.is_none() || holder.task_id == task_id)
+        });
+        if let Some(release) = release {
+            auth_changed = self.finish_release(release).is_err();
             stopped += 1;
         }
 
@@ -1812,7 +1857,7 @@ impl BrowserService {
                 false,
             ));
         }
-        let headless = is_headless(host_os, env);
+        let headless = is_headless_for_host(host_os, env);
         // Step 1: Atomically fence & drain all active controlled/manual/pending sessions,
         // host diagnostics, and in-flight `HostAuth` starts FIRST, then re-sweep.
         let generation = self
@@ -2049,7 +2094,7 @@ impl BrowserService {
                     None
                 };
 
-                let headless = is_headless(&identity.os, env);
+                let headless = is_headless_for_host(&identity.os, env);
                 let has_explicit_xvnc = env.path("CF4_XVNC_BIN").is_some_and(|p| p.is_file());
                 if !auth_browser_supported(&identity.os, headless) && !has_explicit_xvnc {
                     return HostResponse::Error {
@@ -2496,7 +2541,14 @@ impl BrowserService {
                                     } else {
                                         self.core.auth.clear_handover_interrupted(&browser_root);
                                         let cleared = self.core.auth.clear_profile_and_resolve_all(self.core.now_ms());
-                                        (None, true, cleared)
+                                        let kept_files =
+                                            files::clear_downloads(&browser_root).err().map(|why| HostResponse::Error {
+                                                code: "browser-downloads-kept".to_owned(),
+                                                message: format!(
+                                                    "the saved sign-ins were cleared, but files downloaded in the CF4 browser are still there: {why}"
+                                                ),
+                                            });
+                                        (kept_files, true, cleared)
                                     }
                                 }
                             }
@@ -2505,18 +2557,11 @@ impl BrowserService {
                 };
 
                 match err_resp {
-                    None => {
+                    Some(resp) if !changed => resp,
+                    err_resp => {
                         let session = self.publish_auth_changed(&browser_root, env, viewer_avail);
-                        if !cleared.is_empty() {
-                            self.core.notify_login_requests(cleared, LoginResolution::Cleared);
-                        }
-                        HostResponse::BrowserAuth { session }
-                    }
-                    Some(resp) => {
-                        if changed {
-                            let _ = self.publish_auth_changed(&browser_root, env, viewer_avail);
-                        }
-                        resp
+                        self.core.notify_login_requests(cleared, LoginResolution::Cleared);
+                        err_resp.unwrap_or(HostResponse::BrowserAuth { session })
                     }
                 }
             }
@@ -2598,7 +2643,7 @@ impl BrowserService {
                         (HostResponse::Error { code: code.to_owned(), message }, false)
                     } else {
                         // 2. Remote Xvnc viewer is only used on headless Linux hosts.
-                        let headless = is_headless(&identity.os, env);
+                        let headless = is_headless_for_host(&identity.os, env);
                         if identity.os != "linux" || !headless {
                             (
                                 HostResponse::Error {
@@ -2716,10 +2761,6 @@ impl BrowserService {
         live_check: &dyn Fn() -> bool,
         call: BoardCall,
     ) -> Result<BoardReply, BoardError> {
-        if matches!(caller, Caller::Member(member) if member.role.is_counsel()) {
-            return Err(BoardError::NotAllowed("Counsel is read-only and cannot invoke browser tools".to_owned()));
-        }
-
         let _ = self.reap_idle_sessions();
         let (member_id, task_id) = match caller {
             Caller::Person => (None, None),
@@ -2743,25 +2784,7 @@ impl BrowserService {
                     reason,
                 ),
             BoardCall::BrowserRun { target, action } => {
-                match &action {
-                    BrowserAction::Open { url, .. } => {
-                        validate_http_url(url).map_err(BoardError::Refused)?;
-                    }
-                    BrowserAction::Press { key, element_ref } => {
-                        validate_press_action(key, element_ref.as_deref()).map_err(BoardError::Refused)?;
-                    }
-                    BrowserAction::FillFields { fields } => {
-                        if target == BrowserTarget::Authenticated {
-                            return Err(BoardError::Refused(
-                                "fillFields is only supported on isolated browser sessions; use single-field fill on \
-                                 authenticated sessions"
-                                    .to_owned(),
-                            ));
-                        }
-                        cf_proto::capabilities::validate_browser_fill_fields(fields).map_err(BoardError::Refused)?;
-                    }
-                    _ => {}
-                }
+                let action = validated_action(action, target, &browser_root).map_err(BoardError::Refused)?;
                 match target {
                     BrowserTarget::Isolated => self.run_isolated(
                         project_incarnation,
@@ -2846,23 +2869,17 @@ impl BrowserService {
         };
         let holder = AuthenticatedHolder { project_incarnation, member_id, task_id, run_gen };
 
-        // Yield ONLY this requester's own ControlledPersistent session so the host profile is ready
-        // for owner sign-in — NEVER close another agent's controlled session and NEVER touch any
+        // Yield ONLY this requester's own place in the shared signed-in browser so the host profile is
+        // ready for owner sign-in — NEVER close another agent's tabs there and NEVER touch any
         // Isolated disposable session! If yielding fails with `CleanupPending`, STILL register the
         // login request with an actionable `open_error` so the owner sees it in `For You` and can
         // retry `Show browser` or Stop/Clear safely (`T-1961` Blocker #6).
-        let mut yield_cleanup_error: Option<String> = None;
-        let _close_res = self.core.start_gate.reserve_close(StartScope::HostAuth, Some(project_incarnation));
-        if let Some((slot, close_guard)) = self.core.auth.take_controlled_if_held_by(holder) {
-            if let Err(detail) = close_and_confirm(slot.session.as_ref(), CONTROLLED_CLOSE_DEADLINE_MS) {
-                self.core.auth.retain_pending_cleanup(vec![Arc::clone(&slot.session)], self.core.now_ms());
-                yield_cleanup_error = Some(sanitize_error_message(&format!(
-                    "authenticated browser session cleanup is still pending ({detail}); retry Show browser or Stop/Clear in Settings"
-                )));
-            }
-            drop(close_guard);
-        }
-        drop(_close_res);
+        let release = self.core.auth.release_controlled(&self.core.start_gate, |current| *current == holder);
+        let yield_cleanup_error = release.and_then(|release| self.finish_release(release).err()).map(|detail| {
+            sanitize_error_message(&format!(
+                "authenticated browser session cleanup is still pending ({detail}); retry Show browser or Stop/Clear in Settings"
+            ))
+        });
 
         // Collect any pending login requests that expired since the pre-reservation reap WITHOUT
         // invoking `login_notifier` while `reservation` is alive; notify ONLY after `drop(reservation)`.
@@ -3050,16 +3067,9 @@ impl BrowserService {
             result: BrowserActionResult {
                 ok: true,
                 target: BrowserTarget::Authenticated,
-                tab_ref: None,
-                open_tabs: Vec::new(),
                 url: Some(origin),
-                title: None,
                 observation,
-                failure: None,
-                completed_count: None,
-                failed_index: None,
-                failed_ref: None,
-                field_results: None,
+                ..BrowserActionResult::default()
             },
         })
     }
@@ -3104,27 +3114,13 @@ impl BrowserService {
                 result: BrowserActionResult {
                     ok: true,
                     target: BrowserTarget::Isolated,
-                    tab_ref: None,
-                    open_tabs: Vec::new(),
-                    url: None,
-                    title: None,
                     observation: "Isolated browser session closed.".to_owned(),
-                    failure: None,
-                    completed_count: None,
-                    failed_index: None,
-                    failed_ref: None,
-                    field_results: None,
+                    ..BrowserActionResult::default()
                 },
             });
         }
 
         let slot = self.get_or_start_disposable(&key, reservation, live_check, env)?;
-        let redacted_inputs: Vec<&str> = match &action {
-            BrowserAction::Fill { value, .. } => vec![value.as_str()],
-            BrowserAction::FillFields { fields } => fields.iter().map(|f| f.value.as_str()).collect(),
-            _ => Vec::new(),
-        };
-
         let perform_res = {
             let _op = slot.op_lock.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
             *slot.last_used.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Instant::now();
@@ -3134,7 +3130,7 @@ impl BrowserService {
 
         match perform_res {
             Ok(result) => {
-                let clean = sanitize_action_result(result, BrowserTarget::Isolated, &redacted_inputs);
+                let clean = sanitize_action_result(result, BrowserTarget::Isolated, &typed_inputs(&action));
                 if clean.ok {
                     if let Some(url) = &clean.url {
                         if validate_http_url(url).is_ok() {
@@ -3279,201 +3275,39 @@ impl BrowserService {
     ) -> Result<BoardReply, BoardError> {
         if matches!(action, BrowserAction::CloseSession) {
             drop(reservation);
-            // Reserve StartGate close BEFORE detaching so concurrent `AuthOpen`/`Clear`/`ProjectRemove`
-            // drains wait until `close_and_confirm` finishes AND any `CleanupPending` handle lands
-            // in `pending_cleanup`; hold `ControlledCloseGuard` so NO second holder can launch on
-            // `<browser_root>/host-profile` while close is in flight (`T-1660` #1).
-            let _close_res = self.core.start_gate.reserve_close(StartScope::HostAuth, Some(holder.project_incarnation));
-            if let Some((slot, close_guard)) =
-                self.core.auth.take_controlled_for_close(browser_root, holder).map_err(BoardError::Refused)?
-            {
-                if close_and_confirm(slot.session.as_ref(), CONTROLLED_CLOSE_DEADLINE_MS).is_err() {
-                    self.core.auth.retain_pending_cleanup(vec![Arc::clone(&slot.session)], self.core.now_ms());
-                    drop(close_guard);
-                    drop(_close_res);
-                    let _ = self.core.publish_auth_changed_current();
-                    return Err(BoardError::Refused(
-                        "authenticated browser session cleanup is pending; ask the owner to retry Stop or Clear"
-                            .to_owned(),
-                    ));
-                }
-                drop(close_guard);
-            }
-            drop(_close_res);
+            let release = self
+                .core
+                .auth
+                .release_controlled_for_close(browser_root, &self.core.start_gate, holder)
+                .map_err(BoardError::Refused)?;
+            self.finish_release_and_publish(release).map_err(|_| {
+                BoardError::Refused(
+                    "authenticated browser session cleanup is pending; ask the owner to retry Stop or Clear".to_owned(),
+                )
+            })?;
             return Ok(BoardReply::BrowserAction {
                 result: BrowserActionResult {
                     ok: true,
                     target: BrowserTarget::Authenticated,
-                    tab_ref: None,
-                    open_tabs: Vec::new(),
-                    url: None,
-                    title: None,
                     observation: "Authenticated browser session closed (saved login preserved).".to_owned(),
-                    failure: None,
-                    completed_count: None,
-                    failed_index: None,
-                    failed_ref: None,
-                    field_results: None,
+                    ..BrowserActionResult::default()
                 },
             });
         }
 
-        // Atomically return the caller's existing `Active` slot OR reserve exclusive `Launching`
-        // ownership BEFORE `probe_in_env` / `engine.start_in_env` (`T-1660` #1).
-        let (generation, slot) =
-            match self.core.auth.acquire_or_reserve_controlled(browser_root, holder).map_err(BoardError::Refused)? {
-                ControlledAcquire::Existing { generation, slot } => {
-                    if !reservation.is_valid() || !live_check() {
-                        return Err(BoardError::Refused(
-                            "authenticated browser session was stopped before command ran".to_owned(),
-                        ));
-                    }
-                    drop(reservation);
-                    (generation, slot)
-                }
-                ControlledAcquire::ReservedLaunch { generation, guard: launch_guard } => {
-                    let profile_dir = AuthRegistry::host_profile_dir(browser_root).map_err(BoardError::Refused)?;
-                    if !AuthRegistry::host_profile_exists_on_disk(browser_root).map_err(BoardError::Refused)? {
-                        drop(launch_guard);
-                        drop(reservation);
-                        self.core.auth.set_state(BrowserAuthState::Idle, self.core.now_ms());
-                        let _ = self.core.publish_auth_changed_current();
-                        return Err(BoardError::Refused(
-                            "saved browser profile is missing; ask the owner to reopen the CF4 browser".to_owned(),
-                        ));
-                    }
-                    if !reservation.is_valid() || !live_check() {
-                        return Err(BoardError::Refused(
-                            "authenticated browser session was stopped or switched before launch".to_owned(),
-                        ));
-                    }
-                    // `reservation` AND `launch_guard` are BOTH held across readiness check and
-                    // `start_in_env`: `Stop`/`AuthOpen` invalidates `reservation`, and any competing
-                    // agent holder is immediately refused BEFORE touching `<browser_root>/host-profile`.
-                    let ready = self.persistent_runtime_ready(env);
-                    if !reservation.is_valid() || !live_check() || !self.core.auth.is_generation_current(generation) {
-                        return Err(BoardError::Refused(
-                            "authenticated browser session was stopped or switched during probe".to_owned(),
-                        ));
-                    }
-                    if let Err(detail) = ready {
-                        return Err(BoardError::Refused(sanitize_error_message(&detail)));
-                    }
-
-                    let launch = BrowserLaunchRequest {
-                        mode: BrowserLaunchMode::ControlledPersistent,
-                        session_key: format!(
-                            "auth-p{}-{generation}-{}",
-                            holder.project_incarnation,
-                            uuid::Uuid::new_v4().simple()
-                        ),
-                        profile_dir: Some(profile_dir),
-                        url: None,
-                    };
-                    let started = self
-                        .core
-                        .engine
-                        .start_in_env(launch, env, None)
-                        .map_err(|err| BoardError::Refused(safe_authenticated_engine_error(&err).to_owned()))?;
-
-                    if !reservation.is_valid() || !live_check() || !self.core.auth.is_generation_current(generation) {
-                        let sess: Arc<dyn OwnedBrowserSession> = Arc::from(started);
-                        let mut changed = false;
-                        if close_and_confirm(sess.as_ref(), CONTROLLED_CLOSE_DEADLINE_MS).is_err() {
-                            self.core.auth.retain_pending_cleanup(vec![sess], self.core.now_ms());
-                            changed = true;
-                        }
-                        drop(launch_guard);
-                        drop(reservation);
-                        if changed {
-                            let _ = self.core.publish_auth_changed_current();
-                        }
-                        return Err(BoardError::Refused(
-                            "authenticated browser session was stopped or entered manual sign-in while starting"
-                                .to_owned(),
-                        ));
-                    }
-
-                    let candidate = Arc::new(ControlledSessionSlot {
-                        session: Arc::from(started),
-                        holder,
-                        generation,
-                        op_lock: Mutex::new(()),
-                    });
-                    let installed = self.core.auth.install_controlled_session(
-                        generation,
-                        launch_guard,
-                        Arc::clone(&candidate),
-                        self.core.now_ms(),
-                    );
-
-                    match installed {
-                        Ok(installed) => {
-                            if !reservation.is_valid() || !live_check() {
-                                let mut changed = false;
-                                if let Ok(Some((detached, close_guard))) =
-                                    self.core.auth.take_controlled_if_owner(generation, holder)
-                                {
-                                    if close_and_confirm(detached.session.as_ref(), CONTROLLED_CLOSE_DEADLINE_MS)
-                                        .is_err()
-                                    {
-                                        self.core.auth.retain_pending_cleanup(
-                                            vec![Arc::clone(&detached.session)],
-                                            self.core.now_ms(),
-                                        );
-                                        changed = true;
-                                    }
-                                    drop(close_guard);
-                                }
-                                drop(reservation);
-                                if changed {
-                                    let _ = self.core.publish_auth_changed_current();
-                                }
-                                return Err(BoardError::Refused(
-                                "authenticated browser session was stopped or entered manual sign-in while starting"
-                                    .to_owned(),
-                            ));
-                            }
-                            drop(reservation);
-                            (generation, installed)
-                        }
-                        Err((rejected, rejected_guard, reason)) => {
-                            let mut changed = false;
-                            if close_and_confirm(rejected.session.as_ref(), CONTROLLED_CLOSE_DEADLINE_MS).is_err() {
-                                self.core
-                                    .auth
-                                    .retain_pending_cleanup(vec![Arc::clone(&rejected.session)], self.core.now_ms());
-                                changed = true;
-                            }
-                            drop(rejected_guard);
-                            drop(reservation);
-                            if changed {
-                                let _ = self.core.publish_auth_changed_current();
-                            }
-                            return Err(BoardError::Refused(reason));
-                        }
-                    }
-                }
-            };
-
-        let redacted_inputs: Vec<&str> = match &action {
-            BrowserAction::Fill { value, .. } => vec![value.as_str()],
-            BrowserAction::FillFields { fields } => fields.iter().map(|f| f.value.as_str()).collect(),
-            _ => Vec::new(),
-        };
-
+        let access = self.join_or_start_authenticated(holder, reservation, live_check, browser_root, env)?;
         let perform_res = {
-            let _op = slot.op_lock.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-            if !self.core.auth.is_generation_current(generation) {
+            let _op = access.op_lock.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            if !self.core.auth.is_access_current(&access) {
                 return Err(BoardError::Refused(
                     "authenticated browser session was stopped or switched before command ran".to_owned(),
                 ));
             }
-            slot.session.perform(&action)
+            access.session.perform_in_scope(access.scope, &action)
         };
 
-        // Fence late replies if owner called Stop/Open/Clear or project was removed while action was in flight.
-        if !self.core.auth.is_generation_current(generation) {
+        // Fence late replies if the owner stopped the browser or this run was stopped meanwhile.
+        if !self.core.auth.is_access_current(&access) {
             return Err(BoardError::Refused(
                 "authenticated browser session was stopped while command was in flight".to_owned(),
             ));
@@ -3481,79 +3315,102 @@ impl BrowserService {
 
         match perform_res {
             Ok(result) => {
-                let clean = sanitize_action_result(result, BrowserTarget::Authenticated, &redacted_inputs);
-                if is_auth_expired_result(&clean) {
-                    let _close_res =
-                        self.core.start_gate.reserve_close(StartScope::HostAuth, Some(holder.project_incarnation));
-                    let (expired_now, detached_opt) =
-                        self.core.auth.mark_expired_if_current(generation, self.core.now_ms());
-                    if let Some((detached, close_guard)) = detached_opt {
-                        if close_and_confirm(detached.session.as_ref(), CONTROLLED_CLOSE_DEADLINE_MS).is_err() {
-                            self.core
-                                .auth
-                                .retain_pending_cleanup(vec![Arc::clone(&detached.session)], self.core.now_ms());
-                        }
-                        drop(close_guard);
-                    }
-                    drop(_close_res);
-                    if expired_now {
-                        let _ = self.core.publish_auth_changed_current();
-                    }
-                }
+                let clean = sanitize_action_result(result, BrowserTarget::Authenticated, &typed_inputs(&action));
                 Ok(BoardReply::BrowserAction { result: clean })
             }
             Err(err) => {
-                if is_auth_expired_error(&err) {
-                    let _close_res =
-                        self.core.start_gate.reserve_close(StartScope::HostAuth, Some(holder.project_incarnation));
-                    let (expired_now, detached_opt) =
-                        self.core.auth.mark_expired_if_current(generation, self.core.now_ms());
-                    if let Some((detached, close_guard)) = detached_opt {
-                        if close_and_confirm(detached.session.as_ref(), CONTROLLED_CLOSE_DEADLINE_MS).is_err() {
-                            self.core
-                                .auth
-                                .retain_pending_cleanup(vec![Arc::clone(&detached.session)], self.core.now_ms());
-                        }
-                        drop(close_guard);
-                    }
-                    drop(_close_res);
-                    if expired_now {
-                        let _ = self.core.publish_auth_changed_current();
-                    }
-                    return Err(BoardError::Refused(
-                        "authenticated browser session expired; ask the owner to reopen the CF4 browser to sign in again"
-                            .to_owned(),
-                    ));
-                }
                 if matches!(err, BrowserEngineError::SessionClosed(_) | BrowserEngineError::Cancelled(_)) {
-                    let _close_res =
-                        self.core.start_gate.reserve_close(StartScope::HostAuth, Some(holder.project_incarnation));
-                    let mut changed = false;
-                    if let Ok(Some((detached, close_guard))) =
-                        self.core.auth.take_controlled_if_owner(generation, holder)
-                    {
-                        if close_and_confirm(detached.session.as_ref(), CONTROLLED_CLOSE_DEADLINE_MS).is_err() {
-                            self.core
-                                .auth
-                                .retain_pending_cleanup(vec![Arc::clone(&detached.session)], self.core.now_ms());
-                            changed = true;
-                        }
-                        drop(close_guard);
-                    }
-                    drop(_close_res);
-                    if changed {
-                        let _ = self.core.publish_auth_changed_current();
-                    }
+                    let release = self.core.auth.release_ended_browser(&self.core.start_gate, &access);
+                    let _ = self.finish_release_and_publish(release);
                 }
                 // Fixed safe error messages only in authenticated mode (zero raw vendor error relay).
                 Err(BoardError::Refused(safe_authenticated_engine_error(&err).to_owned()))
             }
         }
     }
+
+    /// Joins the shared signed-in browser, or starts it when no run is using it yet. `reservation`
+    /// and the launch lease are both held until the browser is installed or closed again, so `Stop`
+    /// and `AuthOpen` wait for it and no second browser starts on the profile (`T-1660` #1).
+    fn join_or_start_authenticated(
+        &self,
+        holder: AuthenticatedHolder,
+        reservation: process::StartReservation,
+        live_check: &dyn Fn() -> bool,
+        browser_root: &Path,
+        env: &Env,
+    ) -> Result<ControlledAccess, BoardError> {
+        let still_wanted = || reservation.is_valid() && live_check();
+        let acquired = self
+            .core
+            .auth
+            .acquire_or_reserve_controlled(browser_root, holder, &still_wanted)
+            .map_err(BoardError::Refused)?;
+        let (generation, lease) = match acquired {
+            ControlledAcquire::Joined(access) => return self.keep_if_wanted(access, holder, &still_wanted),
+            ControlledAcquire::ReservedLaunch { generation, lease } => (generation, lease),
+        };
+
+        let profile_dir = AuthRegistry::host_profile_dir(browser_root).map_err(BoardError::Refused)?;
+        if !AuthRegistry::host_profile_exists_on_disk(browser_root).map_err(BoardError::Refused)? {
+            drop(lease);
+            drop(reservation);
+            self.core.auth.set_state(BrowserAuthState::Idle, self.core.now_ms());
+            let _ = self.core.publish_auth_changed_current();
+            return Err(BoardError::Refused(
+                "saved browser profile is missing; ask the owner to reopen the CF4 browser".to_owned(),
+            ));
+        }
+        let ready = self.persistent_runtime_ready(env);
+        if !still_wanted() || !self.core.auth.is_generation_current(generation) {
+            return Err(BoardError::Refused(
+                "authenticated browser session was stopped or switched during probe".to_owned(),
+            ));
+        }
+        ready.map_err(|detail| BoardError::Refused(sanitize_error_message(&detail)))?;
+
+        let launch = BrowserLaunchRequest {
+            mode: BrowserLaunchMode::ControlledPersistent,
+            session_key: format!("auth-p{}-{generation}-{}", holder.project_incarnation, uuid::Uuid::new_v4().simple()),
+            profile_dir: Some(profile_dir),
+            url: None,
+        };
+        let started = self
+            .core
+            .engine
+            .start_in_env(launch, env, None)
+            .map_err(|err| BoardError::Refused(safe_authenticated_engine_error(&err).to_owned()))?;
+
+        let installed =
+            self.core.auth.install_controlled_session(generation, lease, Arc::from(started), self.core.now_ms());
+        match installed {
+            Ok(access) => self.keep_if_wanted(access, holder, &still_wanted),
+            Err((session, lease)) => {
+                let _ =
+                    self.finish_release_and_publish(Some(ControlledRelease::Browser { session, lease, reservation }));
+                Err(BoardError::Refused(STOPPED_WHILE_STARTING.to_owned()))
+            }
+        }
+    }
+
+    /// Hands over `access` unless its run was stopped while it was being given.
+    fn keep_if_wanted(
+        &self,
+        access: ControlledAccess,
+        holder: AuthenticatedHolder,
+        still_wanted: &dyn Fn() -> bool,
+    ) -> Result<ControlledAccess, BoardError> {
+        if still_wanted() {
+            return Ok(access);
+        }
+        let release = self.core.auth.release_controlled(&self.core.start_gate, |current| *current == holder);
+        let _ = self.finish_release_and_publish(release);
+        Err(BoardError::Refused(STOPPED_WHILE_STARTING.to_owned()))
+    }
 }
 
 fn check_login_handover_supported(os: &str, env: &Env) -> Result<(), String> {
-    let headless = is_headless(os, env);
+    let headless = is_headless_for_host(os, env);
     if !auth_browser_supported(os, headless) {
         return match os {
             "windows" => Err(
@@ -3597,19 +3454,35 @@ fn validate_press_action(key: &str, element_ref: Option<&str>) -> Result<(), Str
     Ok(())
 }
 
-fn is_auth_expired_result(result: &BrowserActionResult) -> bool {
-    !result.ok
-        && result.failure.as_ref().is_some_and(|f| {
-            let step = f.failing_step.to_ascii_lowercase();
-            step == "auth_expired" || step.starts_with("auth_expired:") || step == "session_expired"
-        })
-}
-
-fn is_auth_expired_error(err: &BrowserEngineError) -> bool {
-    matches!(err, BrowserEngineError::Refused(msg) if {
-        let lower = msg.to_ascii_lowercase();
-        lower.contains("auth_expired") || lower.contains("session_expired")
-    })
+/// Refuses an action this host should not start, and makes upload paths whole.
+fn validated_action(
+    action: BrowserAction,
+    target: BrowserTarget,
+    browser_root: &Path,
+) -> Result<BrowserAction, String> {
+    match &action {
+        BrowserAction::Open { url, .. } => {
+            validate_http_url(url)?;
+        }
+        BrowserAction::Press { key, element_ref } => validate_press_action(key, element_ref.as_deref())?,
+        BrowserAction::FillFields { fields } => {
+            if target == BrowserTarget::Authenticated {
+                return Err("fillFields is only supported on isolated browser sessions; use single-field fill on \
+                            authenticated sessions"
+                    .to_owned());
+            }
+            cf_proto::capabilities::validate_browser_fill_fields(fields)?;
+        }
+        BrowserAction::Scroll { amount: Some(amount), .. } => {
+            cf_proto::capabilities::validate_browser_scroll_amount(*amount)?;
+        }
+        BrowserAction::Upload { element_ref, paths } => {
+            let paths = files::readable_upload_paths(paths, browser_root)?;
+            return Ok(BrowserAction::Upload { element_ref: element_ref.clone(), paths });
+        }
+        _ => {}
+    }
+    Ok(action)
 }
 
 impl BoardRuntime {

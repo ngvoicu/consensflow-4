@@ -558,6 +558,9 @@ pub(crate) struct DesktopCallContext {
     pub task_label: Option<String>,
     pub run_gen: i64,
     pub turn_epoch: u64,
+    /// The caller holds a `--blind` task, so it is never told who else holds or waits for the
+    /// desktop.
+    pub blind_task: bool,
     pub revalidate: Arc<dyn Fn() -> Result<(), BoardError> + Send + Sync>,
 }
 
@@ -572,7 +575,38 @@ impl DesktopCallContext {
             turn_epoch: self.turn_epoch,
         }
     }
+
+    /// The lease as this caller may see it: a blind task learns that others hold or wait for the
+    /// desktop, never which project, member or task they are.
+    fn lease_view(&self, mut snapshot: DesktopLeaseSnapshot) -> DesktopLeaseSnapshot {
+        if !self.blind_task {
+            return snapshot;
+        }
+        let other = |project_id: i64, member: &str, task_id: &Option<String>| {
+            (project_id, member, task_id) != (self.project_id, self.member_name.as_str(), &self.task_label)
+        };
+        if let Some(holder) = &mut snapshot.holder {
+            if other(holder.project_id, &holder.member, &holder.task_id) {
+                holder.project_id = 0;
+                holder.project_slug = HIDDEN_PARTY.to_owned();
+                holder.member = HIDDEN_PARTY.to_owned();
+                holder.task_id = None;
+            }
+        }
+        for waiter in &mut snapshot.queue {
+            if other(waiter.project_id, &waiter.member, &waiter.task_id) {
+                waiter.project_id = 0;
+                waiter.project_slug = HIDDEN_PARTY.to_owned();
+                waiter.member = HIDDEN_PARTY.to_owned();
+                waiter.task_id = None;
+            }
+        }
+        snapshot
+    }
 }
+
+/// What a blind task reads in place of another party's project and member name.
+const HIDDEN_PARTY: &str = "hidden";
 
 /// Identifies the exact active lease held on return from a `DesktopRun` so `HostServer` can
 /// revoke an unobserved hold if delivering the response to the client fails (`[BCU-09]`, Blocker #7).
@@ -1048,9 +1082,8 @@ impl DesktopService {
         true
     }
 
-    /// Executes `DesktopStatus`, `DesktopDone`, or `DesktopRun` asynchronously with full enqueue
-    /// and pre-dispatch revalidation, OS session readiness checks, single-in-flight serialization,
-    /// teardown confirmation, and bounded replies (`[BCU-09]`).
+    /// [`Self::handle_call_with_disconnect`] for a test with no client connection.
+    #[cfg(test)]
     pub(crate) async fn handle_call_async(
         &self,
         ctx: DesktopCallContext,
@@ -1059,10 +1092,12 @@ impl DesktopService {
         self.handle_call_with_disconnect(ctx, call, None).await.map(|outcome| outcome.reply)
     }
 
-    /// Executes `DesktopStatus`, `DesktopDone`, or `DesktopRun` tied to a client connection's
-    /// disconnect watch (`conn_closed`), cancelling queued or running work immediately on EOF /
-    /// control writer loss and returning any active [`DesktopHoldRef`] so `HostServer` can revoke
-    /// an unobserved hold if delivering the reply fails (`[BCU-09]`, Blocker #7).
+    /// Executes `DesktopStatus`, `DesktopDone`, or `DesktopRun` with full enqueue and pre-dispatch
+    /// revalidation, OS session readiness checks, single-in-flight serialization, teardown
+    /// confirmation, and bounded replies. Tied to a client connection's disconnect watch
+    /// (`conn_closed`), it cancels queued or running work immediately on EOF / control writer loss
+    /// and returns any active [`DesktopHoldRef`] so `HostServer` can revoke an unobserved hold if
+    /// delivering the reply fails (`[BCU-09]`, Blocker #7).
     pub(crate) async fn handle_call_with_disconnect(
         &self,
         ctx: DesktopCallContext,
@@ -1079,51 +1114,23 @@ impl DesktopService {
                     availability = Some(Default::default());
                 }
                 Ok(DesktopCallOutcome {
-                    reply: BoardReply::DesktopStatus { snapshot: self.snapshot(), availability },
+                    reply: BoardReply::DesktopStatus { snapshot: ctx.lease_view(self.snapshot()), availability },
                     hold: None,
                 })
             }
             BoardCall::DesktopDone => {
                 run_revalidate(&ctx.revalidate, &mut conn_closed).await?;
                 let snapshot = self.controller.release_for_holder(&ctx.holder_key()).await;
-                Ok(DesktopCallOutcome { reply: BoardReply::DesktopDone { snapshot }, hold: None })
+                Ok(DesktopCallOutcome {
+                    reply: BoardReply::DesktopDone { snapshot: ctx.lease_view(snapshot) },
+                    hold: None,
+                })
             }
             BoardCall::DesktopRun { op } => {
                 let (result, hold) = self.execute_desktop_run_with_disconnect(ctx, op, conn_closed).await?;
                 Ok(DesktopCallOutcome { reply: BoardReply::DesktopRun { result }, hold })
             }
             _ => Err(BoardError::Refused("unexpected call routed to desktop service".to_owned())),
-        }
-    }
-
-    /// Synchronous entry point for internal/test callers running outside `self.turn`.
-    #[cfg_attr(not(test), allow(dead_code))]
-    pub(crate) fn handle_board_call_sync(
-        self: &Arc<Self>,
-        rt: &tokio::runtime::Handle,
-        ctx: DesktopCallContext,
-        call: BoardCall,
-    ) -> Result<BoardReply, BoardError> {
-        let svc = Arc::clone(self);
-        let fut = async move { svc.handle_call_async(ctx, call).await };
-        match tokio::runtime::Handle::try_current() {
-            Ok(handle) if handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread => {
-                tokio::task::block_in_place(|| handle.block_on(fut))
-            }
-            Ok(_) => {
-                // Current-thread Tokio runtime: drive on a dedicated helper thread with a local
-                // runtime so blocking never panics.
-                std::thread::spawn(move || {
-                    tokio::runtime::Builder::new_current_thread()
-                        .enable_all()
-                        .build()
-                        .map_err(|e| BoardError::Refused(format!("desktop runtime failed: {e}")))?
-                        .block_on(fut)
-                })
-                .join()
-                .map_err(|_| BoardError::Refused("desktop execution thread panicked".to_owned()))?
-            }
-            Err(_) => rt.block_on(fut),
         }
     }
 
@@ -1219,7 +1226,7 @@ impl DesktopService {
                         target_label,
                         DesktopActionDisposition::NotDelivered,
                         err.desktop_error_code(),
-                        sanitize_lease_error(&err),
+                        sanitize_lease_error(&err, ctx.blind_task),
                     ),
                     None,
                 ));
@@ -1247,7 +1254,7 @@ impl DesktopService {
                             target_label,
                             DesktopActionDisposition::NotDelivered,
                             err.desktop_error_code(),
-                            sanitize_lease_error(&err),
+                            sanitize_lease_error(&err, ctx.blind_task),
                         ),
                         None,
                     ));
@@ -1260,7 +1267,7 @@ impl DesktopService {
                     target_label,
                     DesktopActionDisposition::NotDelivered,
                     DesktopErrorCode::Busy,
-                    sanitize_lease_error(&LeaseError::SupervisionRecovering),
+                    sanitize_lease_error(&LeaseError::SupervisionRecovering, ctx.blind_task),
                 ),
                 None,
             ));
@@ -1374,7 +1381,7 @@ impl DesktopService {
                         target_label,
                         DesktopActionDisposition::NotDelivered,
                         err.desktop_error_code(),
-                        sanitize_lease_error(&err),
+                        sanitize_lease_error(&err, ctx.blind_task),
                     ),
                     None,
                 ));
@@ -1738,8 +1745,9 @@ fn error_reply(
     }
 }
 
-fn sanitize_lease_error(err: &LeaseError) -> String {
+fn sanitize_lease_error(err: &LeaseError, blind_task: bool) -> String {
     match err {
+        LeaseError::ExternalBusy(Some(_)) if blind_task => "Desktop is currently held by another host.".to_owned(),
         LeaseError::ExternalBusy(Some(meta)) => {
             format!(
                 "Desktop is currently held by another host ({}, project {}, member {}).",
@@ -1902,15 +1910,7 @@ fn remove_lease_state_dir(state_root: &Path, dir: &Path) -> Result<(), String> {
 }
 
 fn ensure_private_state_dir(dir: &Path) -> std::io::Result<()> {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::DirBuilderExt as _;
-        std::fs::DirBuilder::new().recursive(true).mode(0o700).create(dir)
-    }
-    #[cfg(not(unix))]
-    {
-        std::fs::create_dir_all(dir)
-    }
+    process::ensure_private_dir(dir)
 }
 
 /// Host-startup sweep used strictly inside `reconcile_on_open` when no local lease is active.
@@ -2220,6 +2220,7 @@ mod tests {
             task_label: Some("T-1".to_owned()),
             run_gen,
             turn_epoch: 0,
+            blind_task: false,
             revalidate: Arc::new(|| Ok(())),
         }
     }
@@ -2952,6 +2953,7 @@ mod tests {
             chief_a: cf_ledger::Member,
             worker_a: cf_ledger::Member,
             chief_b: cf_ledger::Member,
+            counsel_a: cf_ledger::Member,
         }
 
         impl BoardFixture {
@@ -2990,6 +2992,7 @@ mod tests {
                 let chief_a = add_member(proj_a.id, "chief-a", MemberRole::Chief);
                 let worker_a = add_member(proj_a.id, "w-a", MemberRole::Worker);
                 let chief_b = add_member(proj_b.id, "chief-b", MemberRole::Chief);
+                let counsel_a = add_member(proj_a.id, "counsel-a", MemberRole::Counsel);
 
                 let fake = Arc::new(FakeAdapter::new(behavior));
                 let desktop = make_service(&tmp, Arc::clone(&fake) as Arc<dyn Desktop>, teardown_timeout);
@@ -3025,12 +3028,16 @@ mod tests {
                 // Resume both projects so standing seats start and acquire live grants.
                 rt.handle(None, Some(&proj_a.slug), None, None, BoardCall::ProjectResume).unwrap();
                 rt.handle(None, Some(&proj_b.slug), None, None, BoardCall::ProjectResume).unwrap();
+                let start_counsel = BoardCall::MemberStart { name: counsel_a.name.clone() };
+                rt.handle(None, Some(&proj_a.slug), None, None, start_counsel).unwrap();
                 rt.set_launched_computer_for_test(chief_a.id, None, HarnessEffectiveIntegration::ConsensFlow);
                 rt.set_launched_computer_for_test(chief_b.id, None, HarnessEffectiveIntegration::ConsensFlow);
+                rt.set_launched_computer_for_test(counsel_a.id, None, HarnessEffectiveIntegration::ConsensFlow);
                 rt.set_desktop_in_turn_for_test(chief_a.id, None, true);
                 rt.set_desktop_in_turn_for_test(chief_b.id, None, true);
+                rt.set_desktop_in_turn_for_test(counsel_a.id, None, true);
 
-                Self { _tmp: tmp, rt, desktop, fake, proj_a, proj_b, chief_a, worker_a, chief_b }
+                Self { _tmp: tmp, rt, desktop, fake, proj_a, proj_b, chief_a, worker_a, chief_b, counsel_a }
             }
 
             fn pane_pid(&self, member_id: i64, task_id: Option<i64>) -> u32 {
@@ -3514,6 +3521,102 @@ mod tests {
                 "queued desktop call from a previous turn_epoch must be refused before dispatch: {q_res:?}"
             );
             assert_eq!(fix.fake.total_calls.load(Ordering::SeqCst), calls_before);
+        }
+
+        /// Computer Use is the same for a Counsel and for a `--blind` task as for anyone. A blind
+        /// task is told that others hold or wait for the desktop, never who they are.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+        async fn counsel_and_blind_tasks_use_the_desktop_and_a_blind_task_sees_no_other_party() {
+            let fix = BoardFixture::new(FakeBehavior::ImmediateOk, Duration::from_millis(120));
+            fix.desktop.controller().supervise_arm(1, Some("host-a"), Some("boot-1"), Some(15_000)).unwrap();
+            let reply = fix
+                .rt
+                .handle(
+                    None,
+                    Some(&fix.proj_a.slug),
+                    None,
+                    None,
+                    BoardCall::TaskNew {
+                        title: "Review".to_owned(),
+                        brief: "Neutral review".to_owned(),
+                        assignee: Some(fix.worker_a.name.clone()),
+                        role: None,
+                        tier: None,
+                        after: None,
+                        needs: None,
+                        checks: None,
+                        specs: None,
+                        blind: true,
+                    },
+                )
+                .unwrap();
+            let BoardReply::Task { task } = reply else { panic!("expected Task") };
+            let task = cf_proto::board::parse_label('T', &task.id).unwrap();
+            let start = BoardCall::MemberStart { name: fix.worker_a.name.clone() };
+            fix.rt.handle(None, Some(&fix.proj_a.slug), None, None, start).unwrap();
+            fix.rt.set_launched_computer_for_test(
+                fix.worker_a.id,
+                Some(task),
+                HarnessEffectiveIntegration::ConsensFlow,
+            );
+            fix.rt.set_desktop_in_turn_for_test(fix.worker_a.id, Some(task), true);
+            let blind = fix.active_grant(fix.worker_a.id, Some(task));
+            let blind_pid = fix.pane_pid(fix.worker_a.id, Some(task));
+            let counsel = fix.active_grant(fix.counsel_a.id, None);
+            let counsel_pid = fix.pane_pid(fix.counsel_a.id, None);
+            let list_apps = || BoardCall::DesktopRun { op: DesktopOp::ListApps };
+            let holder_of = |reply: BoardReply| match reply {
+                BoardReply::DesktopStatus { snapshot, .. } | BoardReply::DesktopDone { snapshot } => snapshot,
+                other => panic!("expected a lease, got {other:?}"),
+            };
+            let named = |holder: &cf_proto::DesktopLeaseHolder| {
+                (holder.project_slug.clone(), holder.member.clone(), holder.task_id.clone())
+            };
+            let hidden = ("hidden".to_owned(), "hidden".to_owned(), None);
+
+            // The Counsel takes the desktop; a blind task sees it held, not by whom.
+            let ran = fix.desktop_call(Some(counsel_pid), &counsel, list_apps()).await.unwrap();
+            assert!(matches!(ran, BoardReply::DesktopRun { ref result } if result.ok), "{ran:?}");
+            let own = holder_of(fix.desktop_call(Some(counsel_pid), &counsel, BoardCall::DesktopStatus).await.unwrap());
+            assert_eq!(own.holder.as_ref().unwrap().member, "counsel-a");
+            let seen = holder_of(fix.desktop_call(Some(blind_pid), &blind, BoardCall::DesktopStatus).await.unwrap());
+            assert_eq!(seen.holder.as_ref().map(named), Some(hidden.clone()));
+            fix.desktop_call(Some(counsel_pid), &counsel, BoardCall::DesktopDone).await.unwrap();
+
+            // The blind task takes it and reads itself; who waits behind it stays hidden.
+            let ran = fix.desktop_call(Some(blind_pid), &blind, list_apps()).await.unwrap();
+            assert!(matches!(ran, BoardReply::DesktopRun { ref result } if result.ok), "{ran:?}");
+            let (rt, grant, pid) =
+                (Arc::clone(&fix.rt), fix.active_grant(fix.chief_a.id, None), fix.pane_pid(fix.chief_a.id, None));
+            let waiting =
+                tokio::spawn(
+                    async move { rt.call_for_desktop(Some(pid), Some(&grant), None, list_apps(), None).await },
+                );
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+            while fix.desktop.snapshot().queue.is_empty() {
+                assert!(tokio::time::Instant::now() < deadline, "chief-a never entered the queue");
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            let seen = holder_of(fix.desktop_call(Some(blind_pid), &blind, BoardCall::DesktopStatus).await.unwrap());
+            assert_eq!(seen.holder.as_ref().unwrap().member, fix.worker_a.name);
+            assert_eq!(seen.queue.len(), 1);
+            assert_eq!((seen.queue[0].member.as_str(), seen.queue[0].project_slug.as_str()), ("hidden", "hidden"));
+            holder_of(fix.desktop_call(Some(blind_pid), &blind, BoardCall::DesktopDone).await.unwrap());
+            waiting.await.unwrap().unwrap();
+
+            // Another host's holder is not named to a blind task either.
+            let meta = session_lock::SessionLockMetadata {
+                host_id: "host-b".to_owned(),
+                boot_id: "boot-2".to_owned(),
+                host_label: "other".to_owned(),
+                pid: 1,
+                session_label: None,
+                project_slug: "secret-project".to_owned(),
+                member: "secret-member".to_owned(),
+                acquired_at_ms: 1,
+            };
+            let said = sanitize_lease_error(&LeaseError::ExternalBusy(Some(Box::new(meta))), true);
+            assert_eq!(said, "Desktop is currently held by another host.");
         }
 
         /// Blocker #7 regression: caller disconnect while queued, while Running, or on lost reply

@@ -51,6 +51,8 @@ fn in_error(rt: &BoardRuntime, key: PaneKey, pane_id: &str) {
     let mut live = dummy_live_pane(pane_id, "rg-e", telling);
     live.has_read = true;
     live.turn_began_ms = Some(NOW_EPOCH);
+    let member = rt.board.ledger().member(key.member).unwrap().unwrap();
+    live.started_on = (member.harness.clone(), rt.runs_on(&member));
     rt.slots().insert(key, TerminalSlot { live: Some(live), ..Default::default() });
 }
 

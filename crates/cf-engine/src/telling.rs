@@ -181,6 +181,8 @@ pub struct Telling {
     /// handed in (or being handed in). Not a turn the person or the harness began with nothing
     /// of the board's in hand. Decided as the turn begins.
     turn_took_telling: bool,
+    /// That turn has not asked for its inbox yet, as the line that began it says to.
+    turn_to_read: bool,
     state: Option<ProgramState>,
     changed_at_ms: u64,
     draft: UnsentInput,
@@ -244,6 +246,7 @@ impl Telling {
             idle_seen: false,
             in_turn: false,
             turn_took_telling: false,
+            turn_to_read: false,
             state: None,
             changed_at_ms: now_ms,
             draft: UnsentInput::default(),
@@ -299,8 +302,7 @@ impl Telling {
                 _ => {}
             }
         }
-        // Something of the board's was entered or handed in, and no turn has taken it yet.
-        let told_not_taken = self.phase != DeliveryPhase::Idle && !self.line_waits_for_enter();
+        let told_not_taken = self.told_not_taken();
         match state {
             Some(ProgramState::Idle | ProgramState::Done) => self.idle_seen = true,
             Some(ProgramState::Working) => {
@@ -327,6 +329,7 @@ impl Telling {
         };
         if self.in_turn && !was_in_turn {
             self.turn_took_telling = told_not_taken;
+            self.turn_to_read = told_not_taken;
             self.turn_selection = self.selection;
         }
         state.is_some_and(|now| turn_ended(was_in_turn, now))
@@ -335,6 +338,22 @@ impl Telling {
     /// Whether a turn of the agent's is under way: see the field.
     pub fn in_turn(&self) -> bool {
         self.in_turn
+    }
+
+    /// Something of the board's was entered or handed in, and no turn has taken it yet.
+    fn told_not_taken(&self) -> bool {
+        self.phase != DeliveryPhase::Idle && !self.line_waits_for_enter()
+    }
+
+    /// Whether the agent has the board's line in hand and has not read its inbox by it yet: it is
+    /// about to, and needs no other word of what waits. What is handed in during a turn is for the
+    /// next one.
+    pub fn about_to_read(&self) -> bool {
+        if self.in_turn {
+            self.turn_to_read
+        } else {
+            self.told_not_taken()
+        }
     }
 
     /// The harness's error has stood: it did not recover by itself, and the host's look at it
@@ -633,10 +652,17 @@ impl Telling {
         }
     }
 
+    /// The agent asked for its inbox and was given what it had read already: no receipt, but the
+    /// line it was told by is answered.
+    pub fn read_again(&mut self) {
+        self.turn_to_read = false;
+    }
+
     /// The agent read its inbox: the receipt.
     pub fn read(&mut self) {
         self.pending_command = None;
         self.reminder = false;
+        self.turn_to_read = false;
         // A line nobody pressed Enter on is in the prompt still, whoever read meanwhile: it
         // is owed its Enter, and is not forgotten for another line to be typed on top of it.
         if !self.line_waits_for_enter() {
@@ -681,6 +707,13 @@ impl Telling {
     /// The line itself survives mail arriving and cancelling the need for a new role request.
     pub fn role_boot_in_prompt(&self) -> bool {
         matches!(self.phase, DeliveryPhase::LineInPrompt { upto: ROLE_BOOT_HEAD, person_entered: false, .. })
+    }
+
+    /// The harness was started on the role request as its initial prompt: nothing goes in until
+    /// that turn begins, or the harness has had its time to begin it.
+    pub fn role_boot_launched(&mut self, now_ms: u64) {
+        let grace = DOOR_GRACE_MS.max(self.first_turn_within_ms);
+        self.phase = DeliveryPhase::RoleBootSubmitted { until_ms: now_ms.saturating_add(grace) };
     }
 
     pub fn role_boot_submitted(&self) -> bool {
@@ -1284,6 +1317,87 @@ mod tests {
             assert_eq!(t.reminder(), way == command);
             assert_eq!(t.next(until + 1, None, false), Step::Nothing);
         }
+    }
+
+    #[test]
+    fn a_role_boot_at_launch_holds_everything_until_its_turn_or_its_grace_is_over() {
+        for (first_turn, grace) in [(0, DOOR_GRACE_MS), (180_000, 180_000)] {
+            let mut t = idle(TYPED).with_first_turn_within_ms(first_turn);
+            t.role_boot_launched(0);
+            assert_eq!(t.next(grace - 1, Some(1), false), Step::Nothing);
+            assert!(!t.at_rest(grace - 1));
+            let mut begun = t.clone();
+            begun.status(grace - 1, Some(Working));
+            begun.status(grace, Some(Done));
+            assert_eq!(begun.next(grace + SETTLE, None, false), Step::Nothing);
+            assert!(begun.at_rest(grace + SETTLE));
+            assert_eq!(t.next_deadline_ms(SETTLE), Some(grace));
+            assert_eq!(t.next(grace, Some(1), false), Step::TypeLine { upto: 1 });
+        }
+    }
+
+    /// From the board's line going in to the read it asks for. Not in a turn begun without one,
+    /// nor for what comes after the read.
+    #[test]
+    fn an_agent_told_to_read_its_inbox_is_about_to_until_it_does() {
+        let mut t = idle(TYPED);
+        t.status(100, Some(Working));
+        assert!(!t.about_to_read());
+        t.status(200, Some(Idle));
+        assert!(!t.about_to_read());
+        tell(&mut t, 1000, 1);
+        assert!(t.about_to_read());
+        t.read();
+        t.more_arrived();
+        assert!(!t.about_to_read());
+        t.status(2000, Some(Idle));
+        tell(&mut t, 3000, 2);
+        assert!(t.about_to_read());
+        // Given again what it had read: it did as it was told.
+        t.read_again();
+        assert!(!t.about_to_read());
+        assert_eq!(t.told(), (Some(2), 0));
+    }
+
+    /// Nothing the board does during a turn that has read makes it look about to, by any door.
+    #[test]
+    fn a_turn_that_has_read_is_not_about_to_again_whatever_comes_meanwhile() {
+        for way in [TYPED, Way::File, CODEX] {
+            let mut t = idle(way);
+            t.session("s-1");
+            t.thread_proved("s-1", Proof::Call);
+            let handed_in = |t: &mut Telling, at: u64, upto: i64| match t.next(at, Some(upto), false) {
+                Step::TypeLine { upto } => {
+                    t.line_typed(at, upto);
+                    t.enter_pressed(at);
+                }
+                Step::HandIn { upto } => {
+                    t.file_write_started(at, upto);
+                    assert!(t.file_write_ended(true));
+                }
+                Step::Run { upto, .. } => {
+                    let token = t.command_started(upto);
+                    assert!(t.command_ended(at, token, Outcome::Exit(true)));
+                }
+                other => panic!("{way:?}: {other:?}"),
+            };
+            handed_in(&mut t, 1000, 1);
+            assert!(t.about_to_read(), "{way:?}");
+            t.status(1100, Some(Working));
+            assert!(t.about_to_read(), "{way:?}");
+            t.read();
+            t.more_arrived();
+            for at in (1200..200_000).step_by(1000) {
+                assert_eq!(t.next(at, Some(2), false), Step::Nothing, "{way:?}");
+                assert!(!t.about_to_read(), "{way:?} at {at}");
+            }
+        }
+        // Queued by Codex's command as a turn of the person's goes on: for the turn after it.
+        let mut t = idle(CODEX);
+        let token = t.command_started(1);
+        t.status(1010, Some(Working));
+        assert!(t.command_ended(1020, token, Outcome::Exit(true)));
+        assert!(!t.about_to_read());
     }
 
     #[test]

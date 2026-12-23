@@ -42,7 +42,7 @@ const task = (n: number, state: TaskState, assignee: string | null, over: Partia
   id: `T-${n}`, title: `task ${n}`, brief: "", state, assignee, result: null, changedAtMs: 0, routed: null, ...over,
 });
 const board = (members: MemberView[], tasks: TaskView[] = []): BoardView => ({
-  project: { slug: "p", name: "p", dir: "/p", description: null, paused: false }, members, tasks, unreadForYou: 0, change: 1,
+  project: { slug: "p", name: "p", dir: "/p", description: null, paused: false }, members, tasks, unreadForYou: 0, defaultTeamDiffering: [], change: 1,
 });
 /** A worker as the host shows it with one task's live terminal: the member's own `held` is that terminal's. */
 const live = (name: string, held: string | null, state: string): MemberView => {

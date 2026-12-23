@@ -1,7 +1,23 @@
+use std::collections::HashSet;
+
 use super::{member_name_is_plain, refused, require_selectable_role, slot_taken, Board, BoardError, Caller, Runs};
 use cf_ledger::{Member, NewMember, Project};
-use cf_proto::board::{task_label, BOARD, PERSON};
+use cf_proto::board::{task_label, MemberSpec, BOARD, PERSON};
 use cf_proto::{MemberRole, TaskState, Tier};
+
+/// What a name made for a member of `role` begins with; none for a Chief or Counsel, whose name is
+/// the person's to give.
+fn name_stem(role: MemberRole) -> Option<&'static str> {
+    match role.effective() {
+        MemberRole::Worker => Some("w"),
+        MemberRole::Frontend => Some("fe"),
+        MemberRole::Architect | MemberRole::Advisor => Some("ar"),
+        MemberRole::Reviewer => Some("r"),
+        MemberRole::Tester => Some("t"),
+        MemberRole::Designer => Some("d"),
+        MemberRole::Chief | MemberRole::Counsel => None,
+    }
+}
 
 impl Board {
     /// The project's Chief. Every project is made with one and keeps it, whether or not its
@@ -26,8 +42,9 @@ impl Board {
         }
     }
 
-    /// What a member runs on from its next start. Who it is stays: its name, its role, its
-    /// pass, and what it holds.
+    /// What a member runs on from its next start: of a task's terminal, for the tasks it begins
+    /// from now ([`Board::member_change_with_stuck`]). Who it is stays: its name, its role, its pass,
+    /// and what it holds.
     pub fn member_change(
         &self,
         caller: &Caller,
@@ -52,8 +69,7 @@ impl Board {
         self.member_change_runs_named(caller, project, name, None, runs)
     }
 
-    /// As [`Board::member_change_runs`], optionally renaming the member atomically in the same
-    /// transaction when `new_name` differs from `name`.
+    /// As [`Board::member_change_with_stuck`], where no host says which tasks are stuck.
     pub fn member_change_runs_named(
         &self,
         caller: &Caller,
@@ -62,6 +78,24 @@ impl Board {
         new_name: Option<&str>,
         runs: &Runs<'_>,
     ) -> Result<Member, BoardError> {
+        Ok(self.member_change_with_stuck(caller, project, name, new_name, runs, None)?.0)
+    }
+
+    /// Changes what a member runs on and what becomes of its tasks under way
+    /// ([`Board::tasks_follow_change`]: one begun stays in its conversation, on what that was started
+    /// on, unless it cannot go on there), and renames it where `new_name` differs from `name`, in
+    /// one change. `stuck`: the tasks that cannot go on where they are, as the host sees them; None
+    /// for those the member's block holds. Returns the member, and the tasks that now begin a new
+    /// conversation on the harness it was changed to.
+    pub fn member_change_with_stuck(
+        &self,
+        caller: &Caller,
+        project: &Project,
+        name: &str,
+        new_name: Option<&str>,
+        runs: &Runs<'_>,
+        stuck: Option<&[i64]>,
+    ) -> Result<(Member, Vec<i64>), BoardError> {
         Self::person_only(caller, "change a team member")?;
         let trimmed_rename = new_name.map(str::trim).filter(|candidate| !candidate.is_empty());
         self.ledger.atomic(|| {
@@ -90,17 +124,29 @@ impl Board {
                 }
                 self.ledger.member_rename(member.id, next)?;
             }
-            self.ledger.member_change(member.id, runs.harness, runs.model, runs.effort, runs.model_name, runs.args)?;
-            // On another harness it starts afresh: a conversation of the harness it ran before is
-            // not taken up on the one it runs next. Within its harness, its conversations go on
-            // with the model and effort it is given now (a flag wins over the conversation's own
-            // model: ConsensFlow 3's probe), and a Save that changed nothing loses none.
+            // Before the change: a conversation kept for its history is kept with what it ran on. A
+            // new name alone moves nothing.
+            let same_runs = member.harness == runs.harness
+                && member.model.as_deref() == runs.model
+                && member.effort.as_deref() == runs.effort
+                && member.args == runs.args;
+            let renamed_alone = same_runs && trimmed_rename.is_some_and(|next| next != member.name);
+            let moved =
+                if renamed_alone { Vec::new() } else { self.tasks_follow_change(&member, runs.harness, stuck)? };
+            // A standing seat's own conversation is not taken up on another harness: it is kept for
+            // its history. Within its harness it goes on with the model and effort given now (a flag
+            // wins over the conversation's own model: ConsensFlow 3's probe).
             if member.harness != runs.harness {
-                self.ledger.conversations_forget_for_member(member.id)?;
+                let cut = self.ledger.turn_under_way(member.id)?.is_some();
+                self.ledger.external_session_clear(member.id)?;
+                self.ledger.conversation_archive_one(member.id, None, self.now(), cut)?;
             }
-            self.ledger
+            self.ledger.member_change(member.id, runs.harness, runs.model, runs.effort, runs.model_name, runs.args)?;
+            let member = self
+                .ledger
                 .member(member.id)?
-                .ok_or_else(|| BoardError::NotFound(format!("no team member is named {name}")))
+                .ok_or_else(|| BoardError::NotFound(format!("no team member is named {name}")))?;
+            Ok((member, moved))
         })
     }
 
@@ -213,6 +259,62 @@ impl Board {
         runs: &Runs<'_>,
         pass: &str,
     ) -> Result<Member, BoardError> {
+        self.ledger.atomic(|| {
+            let member = self.member_written(caller, project, name, role, tier, runs, pass)?;
+            self.give_next_in_line(member.id)?;
+            Ok(member)
+        })
+    }
+
+    /// Adds `members`, all of them or none, each with its own of `passes` and `model_names`. One
+    /// that takes tasks and has a blank name is given the first free one of its role: `w1`, `fe1`.
+    /// Nothing that waits is given to them: that is the caller's to do, once, when its whole change
+    /// is made ([`Board::dispatch_all_free_slots`]).
+    pub fn members_hire(
+        &self,
+        caller: &Caller,
+        project: &Project,
+        members: &[MemberSpec],
+        passes: &[String],
+        model_names: &[Option<String>],
+    ) -> Result<Vec<Member>, BoardError> {
+        if passes.len() != members.len() || model_names.len() != members.len() {
+            return refused("each team member is added with a pass of its own");
+        }
+        self.ledger.atomic(|| {
+            // A former member's name too: adding one under it would bring that member back.
+            let mut taken: HashSet<String> =
+                self.ledger.all_members_in_project(project.id)?.into_iter().map(|member| member.name).collect();
+            taken.extend(members.iter().map(|member| member.name.clone()));
+            let mut added = Vec::with_capacity(members.len());
+            for ((member, pass), model_name) in members.iter().zip(passes).zip(model_names) {
+                let runs = Runs::of_spec(member, model_name.as_deref());
+                let name = match name_stem(member.role) {
+                    Some(stem) if member.name.trim().is_empty() => {
+                        let free = (1..).map(|n| format!("{stem}{n}")).find(|name| !taken.contains(name));
+                        free.unwrap_or_default()
+                    }
+                    _ => member.name.clone(),
+                };
+                added.push(self.member_written(caller, project, &name, member.role, member.tier, &runs, pass)?);
+                taken.insert(name);
+            }
+            Ok(added)
+        })
+    }
+
+    /// Writes a new member down. Nothing that waits is given to it.
+    #[allow(clippy::too_many_arguments)]
+    fn member_written(
+        &self,
+        caller: &Caller,
+        project: &Project,
+        name: &str,
+        role: MemberRole,
+        tier: Option<Tier>,
+        runs: &Runs<'_>,
+        pass: &str,
+    ) -> Result<Member, BoardError> {
         let Runs { harness, model, effort, model_name, args } = *runs;
         Self::person_only(caller, "add a team member")?;
         require_selectable_role(role)?;
@@ -250,9 +352,7 @@ impl Board {
             }
             self.forbid_former_counsel_reuse(project.id, name, role)?;
             self.require_free(project.id, None, role, tier)?;
-            let member = self.ledger.member_add(&member, self.now())?;
-            self.give_next_in_line(member.id)?;
-            Ok(member)
+            Ok(self.ledger.member_add(&member, self.now())?)
         })
     }
 
@@ -352,6 +452,16 @@ impl Board {
 
     /// The person may remove one member once their active work is settled.
     pub fn member_remove(&self, caller: &Caller, project: &Project, name: &str) -> Result<Member, BoardError> {
+        self.ledger.atomic(|| {
+            let member = self.member_taken_off(caller, project, name)?;
+            self.place_waiting(project.id)?;
+            Ok(member)
+        })
+    }
+
+    /// As [`Board::member_remove`], with what waits in line left there: that is the caller's to give,
+    /// once, when its whole change is made ([`Board::dispatch_all_free_slots`]).
+    pub fn member_taken_off(&self, caller: &Caller, project: &Project, name: &str) -> Result<Member, BoardError> {
         Self::person_only(caller, "take a team member off the team")?;
         self.ledger.atomic(|| {
             let member = self
@@ -361,28 +471,17 @@ impl Board {
             if member.role == MemberRole::Chief {
                 return refused("a project keeps its Chief: change what it runs on with cf4 team switch");
             }
-            if let Some(task) = self.ledger.tasks(project.id)?.into_iter().find(|task| {
-                task.assignee == Some(member.id)
-                    && matches!(
-                        task.state,
-                        TaskState::Queued
-                            | TaskState::Working
-                            | TaskState::Waiting
-                            | TaskState::Lined
-                            | TaskState::Done
-                    )
-            }) {
+            if let Some(task) = self.ledger.held_task_ids_of(member.id)?.first() {
                 return refused(format!(
                     "{} holds {} still: a team member is taken off once what it holds is accepted",
                     member.name,
-                    task_label(task.id)
+                    task_label(*task)
                 ));
             }
             if member.role.is_counsel() {
                 self.ledger.pending_messages_decline_from(member.id)?;
             }
             self.ledger.member_leave(member.id, self.now())?;
-            self.place_waiting(project.id)?;
             Ok(member)
         })
     }

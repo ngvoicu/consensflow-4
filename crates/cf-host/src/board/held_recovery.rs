@@ -59,8 +59,7 @@ impl BoardRuntime {
         }
         // A refusal may predate stop tracking. start_blocked checks the in-memory guard
         // and every unproven stop, including older runs on this pane.
-        let latest = ledger.latest_stop(member.id, key.task)?;
-        if latest.as_ref().is_some_and(|stop| stop.proven_at_ms.is_none())
+        if ledger.latest_stop(member.id, key.task)?.is_some_and(|stop| stop.proven_at_ms.is_none())
             || self.start_blocked(key).is_some()
             || self.slots().get(&key).is_some_and(|slot| {
                 slot.live.is_some()
@@ -80,18 +79,24 @@ impl BoardRuntime {
                 || task.assignee != Some(member.id)
                 || !matches!(task.state, TaskState::Queued | TaskState::Working | TaskState::Waiting)
                 || !ledger.project_task_blocked_by_paused_spec(member.project_id, id)?.is_empty()
+                || self.held_by_move(member.id, id)?
             {
                 return Ok(false);
             }
-            if let Some(stage) = ledger.pending_handoff_get(id)? {
-                // A proven stop can release a failed move, never a move still in flight.
-                let Some(proof) = latest else { return Ok(false) };
-                if !stage.blocked || stage.from_member != member.id || stage.protection_id != Some(proof.id) {
-                    return Ok(false);
-                }
-            }
         }
         Ok(true)
+    }
+
+    /// Whether a move of `task` off `member` still holds it. A proven stop can release a failed
+    /// move, never a move still in flight.
+    fn held_by_move(&self, member: i64, task: i64) -> Result<bool, BoardError> {
+        let ledger = self.board.ledger();
+        let Some(stage) = ledger.pending_handoff_get(task)? else { return Ok(false) };
+        let proof = ledger.latest_stop(member, Some(task))?.filter(|stop| stop.proven_at_ms.is_some());
+        let released = stage.blocked
+            && stage.from_member == member
+            && proof.is_some_and(|proof| stage.protection_id == Some(proof.id));
+        Ok(!released)
     }
 
     /// Called inside the receipt transaction, after owner authentication and replay.
@@ -207,19 +212,115 @@ impl BoardRuntime {
             let Ok(Some(key)) = self.retry_candidate(&block) else { continue };
             let checked = self.check_conversation_off_turn(key);
             let Some(_turn) = self.turn_if_free() else { break };
-            let claim = ledger.atomic(|| -> Result<Option<RetryAttempt>, BoardError> {
-                if self.retry_candidate(&block)? != Some(key) {
-                    return Ok(None);
-                }
-                Ok(Some(ledger.member_retry_claim(block.key(), RetryTrigger::Scheduled, self.board.now())?))
-            });
-            match claim {
+            match self.claim_if_eligible(&block, RetryTrigger::Scheduled) {
                 Ok(Some(attempt)) => self.launch_retry(attempt, checked),
                 Ok(None) | Err(BoardError::Ledger(LedgerError::StaleBlock)) => (),
                 Err(error) => tracing::warn!(%error, "could not claim scheduled retry"),
             }
         }
         *self.retry_at.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = next;
+    }
+
+    fn claim_if_eligible(
+        &self,
+        block: &MemberBlock,
+        trigger: RetryTrigger,
+    ) -> Result<Option<RetryAttempt>, BoardError> {
+        let ledger = self.board.ledger();
+        ledger.atomic(|| {
+            if self.retry_candidate(block)?.is_none() {
+                return Ok(None);
+            }
+            Ok(Some(ledger.member_retry_claim(block.key(), trigger, self.board.now())?))
+        })
+    }
+
+    /// The tasks of `member` that cannot go on where they are, and may leave it now: their terminal
+    /// did not start, their member rests (its model is unavailable, or errors in a row), or they are
+    /// on the harness its usage or credit block is of. Not one whose terminal's end would cut
+    /// something ([`LivePane::ends_with_nothing_cut`]), its block's own retry included, nor one a
+    /// move still holds, nor one whose terminal is being started or ended, or was not seen to end.
+    pub(super) fn stuck_tasks(&self, member: &Member) -> Result<Vec<i64>, BoardError> {
+        let ledger = self.board.ledger();
+        let key_of = |task: i64| PaneKey { member: member.id, task: Some(task) };
+        let harness_of = |task: i64| self.member_at(member, key_of(task)).harness;
+        let resting = self.board.active_cooldown(member.id)?.is_some();
+        let blocked_on = ledger.member_block(member.id)?.map(|block| match &block.tasks[..] {
+            [] => vec![member.harness.clone()],
+            held => held.iter().map(|held| harness_of(held.task_id)).collect(),
+        });
+        let mut tasks: Vec<(i64, bool)> = Vec::new();
+        for task in ledger.open_task_ids_of(member.id)? {
+            if !ledger.stop_unproven(member.id, Some(task))? && !self.held_by_move(member.id, task)? {
+                let blocked = blocked_on.as_ref().is_some_and(|on| on.contains(&harness_of(task)));
+                tasks.push((task, resting || blocked));
+            }
+        }
+        let now = self.uptime_ms();
+        let slots = self.slots();
+        let stuck = |&(task, held_up): &(i64, bool)| match slots.get(&key_of(task)) {
+            None => held_up,
+            Some(slot)
+                if slot.start_blocked().is_some()
+                    || slot.ends_unconfirmed
+                    || slot.launching_dir.is_some()
+                    || slot.pending_exit.is_some() =>
+            {
+                false
+            }
+            Some(slot) => match &slot.live {
+                Some(live) => held_up && live.ends_with_nothing_cut(now),
+                None => held_up || slot.start_error.is_some(),
+            },
+        };
+        Ok(tasks.into_iter().filter(stuck).map(|(task, _)| task).collect())
+    }
+
+    /// Starts `tasks` of a member changed to another harness there, each in a new conversation, once
+    /// that change is committed ([`Board::member_change_with_stuck`]) and under the same turn: a
+    /// blocked member's by one attempt, as its Try again. One that may not start now (its project
+    /// is paused, say, or the end of its last terminal is not confirmed) waits for what lets it.
+    pub(super) fn relaunch_moved(self: &Arc<Self>, member_id: i64, tasks: &[i64]) {
+        let ledger = self.board.ledger();
+        let keys: Vec<PaneKey> = tasks.iter().map(|&task| PaneKey { member: member_id, task: Some(task) }).collect();
+        for &key in &keys {
+            let (unconfirmed, attempt) =
+                self.slots().get(&key).map_or((false, None), |slot| (slot.ends_unconfirmed, slot.retry_attempt));
+            // Its terminal may be gone and have left something running all the same.
+            if unconfirmed || !self.end_pane(key) {
+                // What it started may still run in the project's folder: nothing starts beside it.
+                let mut slots = self.slots();
+                let slot = slots.entry(key).or_default();
+                slot.ends_unconfirmed = true;
+                slot.start_error = Some(lifecycle::STOP_NOT_CONFIRMED.to_owned());
+                slot.retry_attempt = None;
+                drop(slots);
+                self.announce(member_id);
+            } else {
+                self.forget_slot(key);
+            }
+            // An attempt under way where it was is over; most often the change itself ended it.
+            match attempt.map(|attempt| ledger.member_retry_failed(&attempt, None)) {
+                None | Some(Ok(_) | Err(LedgerError::StaleBlock)) => (),
+                Some(Err(error)) => tracing::warn!(member = member_id, %error, "could not end the moved task's retry"),
+            }
+        }
+        let (Ok(Some(member)), Ok(block)) = (ledger.member(member_id), ledger.member_block(member_id)) else { return };
+        let Some(block) = block else {
+            for key in keys.into_iter().filter(|&key| self.has_place_for(&member, key)) {
+                self.start_pane_with(&member, key, None, lifecycle::ConvCheck::ForceNew);
+            }
+            self.announce(member_id);
+            return;
+        };
+        match self.claim_if_eligible(&block, RetryTrigger::Manual) {
+            Ok(Some(attempt)) => {
+                let moved = attempt.task_id.is_some_and(|task| tasks.contains(&task));
+                self.launch_retry(attempt, moved.then_some(lifecycle::ConvCheck::ForceNew));
+            }
+            Ok(None) => (),
+            Err(error) => tracing::warn!(member = member_id, %error, "could not claim the moved task's retry"),
+        }
     }
 
     pub(super) fn next_retry_at(&self) -> Option<u64> {

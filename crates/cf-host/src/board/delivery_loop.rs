@@ -84,6 +84,24 @@ impl LivePane {
         self.needs_role_boot && !self.had_person_input && self.idle_before_first_read() && self.is_at_rest(now)
     }
 
+    /// Whether nothing of the board's is under way in it: no read, no command, no look at its
+    /// record, and nothing submitted that waits for its turn to begin.
+    fn nothing_in_flight(&self) -> bool {
+        !self.command_running()
+            && !self.refusal_check
+            && !self.error_check
+            && self.early_read.is_none()
+            && self.read_this_turn.is_none()
+            && self.submitted_after.is_none()
+    }
+
+    /// Whether this terminal may be ended now with nothing cut: nothing in flight, no turn, and at
+    /// rest ([`Self::is_at_rest`]) or not come as far as its first prompt, where it was told
+    /// nothing yet.
+    pub(super) fn ends_with_nothing_cut(&self, now: UptimeMs) -> bool {
+        self.nothing_in_flight() && !self.telling.in_turn() && (!self.telling.idle_seen() || self.is_at_rest(now))
+    }
+
     /// Whether its board link is lost, and ending this terminal now would cut nothing: its
     /// harness waits at its prompt, with no turn, read, command or look at its record under way
     /// and no quota to wait for; nothing of the board's was submitted, though a line nobody
@@ -99,12 +117,7 @@ impl LivePane {
         };
         self.link.as_ref().is_some_and(|link| matches!(link.state, LinkState::Lost(_)))
             && matches!(self.first, FirstAttempt::Unused | FirstAttempt::NotNeeded | FirstAttempt::Done)
-            && !self.command_running()
-            && !self.refusal_check
-            && !self.error_check
-            && self.early_read.is_none()
-            && self.read_this_turn.is_none()
-            && self.submitted_after.is_none()
+            && self.nothing_in_flight()
             && !self.quota_recover_now
             && !self.quota_recover_on_unread
             && matches!(telling.state(), Some(ProgramState::Idle | ProgramState::Done))

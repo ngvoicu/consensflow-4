@@ -122,8 +122,12 @@ use crate::quota::QuotaStatusView;
 // Every route has a tier. Harnesses no longer advertise an image-generation flag.
 // Additive under 29: "task-spec-links" allows optional TaskNew::specs to link Native Specs
 // in the task creation transaction before dispatch.
-pub const PROTOCOL_VERSION: u32 = 29;
-pub const MIN_PROTOCOL_VERSION: u32 = 29;
+// 30: the person's Default Team, one per host: `BoardCall::DefaultTeamGet` / `DefaultTeamSet` and
+// `BoardReply::DefaultTeam` / `DefaultTeamSaved`, both about no project; a project's
+// `BoardCall::TeamApplyDefault` and `BoardView::default_team_differing` (`TeamSlot`); and
+// `BoardCall::MembersAdd` / `BoardReply::Members`, which adds several members or none.
+pub const PROTOCOL_VERSION: u32 = 30;
+pub const MIN_PROTOCOL_VERSION: u32 = 30;
 /// Only send quota requests to a host advertising this capability.
 pub const QUOTA_THRESHOLDS_CAPABILITY: &str = "quota-thresholds";
 /// Only send `MemberMcpBind` and `MemberMcpReady` to a host advertising this capability.
@@ -173,6 +177,10 @@ fn default_path_sep() -> String {
 
 fn default_max_frame_bytes() -> u64 {
     MAX_FRAME_BYTES as u64
+}
+
+fn is_zero(count: &u32) -> bool {
+    *count == 0
 }
 
 /// How the connecting client is reaching this host (`RM-01`/`RM-03`).
@@ -639,6 +647,12 @@ pub enum HostResponse {
     Board {
         // In a box: a board's answer is several times the size of any other.
         reply: Box<BoardReply>,
+        /// How many messages to say wait, beside the reply: for a terminal whose hook between tool
+        /// calls has not asked yet ([`crate::BoardCall::MidTurnCheck`]), or that has none, and once
+        /// for each new one. No part of the reply, which is kept and given again without it.
+        #[serde(default, skip_serializing_if = "is_zero")]
+        #[ts(as = "Option<u32>", optional)]
+        waiting: u32,
     },
     FsRoots {
         home: String,
@@ -805,13 +819,13 @@ mod tests {
     }
 
     #[test]
-    fn protocol_29_refuses_a_28_peer_either_way() {
-        assert_eq!((MIN_PROTOCOL_VERSION, PROTOCOL_VERSION), (29, 29));
-        assert_eq!(negotiate_protocol(28, 28, MIN_PROTOCOL_VERSION, PROTOCOL_VERSION), None, "28 client, 29 host");
-        assert_eq!(negotiate_protocol(MIN_PROTOCOL_VERSION, PROTOCOL_VERSION, 28, 28), None, "29 client, 28 host");
+    fn protocol_30_refuses_a_29_peer_either_way() {
+        assert_eq!((MIN_PROTOCOL_VERSION, PROTOCOL_VERSION), (30, 30));
+        assert_eq!(negotiate_protocol(29, 29, MIN_PROTOCOL_VERSION, PROTOCOL_VERSION), None, "29 client, 30 host");
+        assert_eq!(negotiate_protocol(MIN_PROTOCOL_VERSION, PROTOCOL_VERSION, 29, 29), None, "30 client, 29 host");
         assert_eq!(
             negotiate_protocol(MIN_PROTOCOL_VERSION, PROTOCOL_VERSION, MIN_PROTOCOL_VERSION, PROTOCOL_VERSION),
-            Some(29)
+            Some(30)
         );
         assert_eq!(HostErrorCode::ProtocolMismatch.as_str(), "protocol-mismatch");
         assert_eq!(serde_json::to_value(HostErrorCode::ProtocolMismatch).unwrap(), "protocol-mismatch");
@@ -914,15 +928,15 @@ mod tests {
     fn member_mcp_wire_round_trips() {
         use serde_json::{from_value, json, to_value};
 
-        // A v29 Hello that names no capabilities negotiates, but grants no member MCP capability.
-        assert_eq!((MIN_PROTOCOL_VERSION, PROTOCOL_VERSION), (29, 29));
+        // A v30 Hello that names no capabilities negotiates, but grants no member MCP capability.
+        assert_eq!((MIN_PROTOCOL_VERSION, PROTOCOL_VERSION), (30, 30));
         assert_eq!(MEMBER_MCP_CAPABILITY, "member-mcp");
-        let hello = json!({"kind":"hello", "protocol_version":29, "host_version":"4", "host_pid":1});
+        let hello = json!({"kind":"hello", "protocol_version":30, "host_version":"4", "host_pid":1});
         assert!(matches!(
             from_value::<HostResponse>(hello).unwrap(),
             HostResponse::Hello { min_protocol, max_protocol, capabilities, .. }
                 if capabilities.is_empty()
-                    && negotiate_protocol(MIN_PROTOCOL_VERSION, PROTOCOL_VERSION, min_protocol, max_protocol) == Some(29)
+                    && negotiate_protocol(MIN_PROTOCOL_VERSION, PROTOCOL_VERSION, min_protocol, max_protocol) == Some(30)
         ));
 
         let empty = HostRequest::MemberMcpBind { member: None, role: None, prior: None };
@@ -1018,7 +1032,7 @@ mod tests {
         use crate::desktop::DesktopReadinessView;
         use crate::lease::{DesktopLeaseSnapshot, DesktopLeaseState};
 
-        assert_eq!((MIN_PROTOCOL_VERSION, PROTOCOL_VERSION), (29, 29));
+        assert_eq!((MIN_PROTOCOL_VERSION, PROTOCOL_VERSION), (30, 30));
         assert_eq!(HOST_CAPABILITIES_CAPABILITY, "host-capabilities");
         assert_eq!(BROWSER_USE_CAPABILITY, "browser-use");
         assert_eq!(NATIVE_SPECS_CAPABILITY, "native-specs");

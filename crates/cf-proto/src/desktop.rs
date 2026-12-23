@@ -210,13 +210,16 @@ pub enum DesktopKey {
     Digit8,
     Digit9,
     A,
+    C,
     F,
     S,
+    V,
+    X,
     Z,
 }
 
 impl DesktopKey {
-    pub const ALL: [Self; 28] = [
+    pub const ALL: [Self; 31] = [
         Self::Tab,
         Self::Return,
         Self::Escape,
@@ -242,8 +245,11 @@ impl DesktopKey {
         Self::Digit8,
         Self::Digit9,
         Self::A,
+        Self::C,
         Self::F,
         Self::S,
+        Self::V,
+        Self::X,
         Self::Z,
     ];
 
@@ -292,8 +298,11 @@ impl DesktopKey {
             Self::Digit8 => "digit8",
             Self::Digit9 => "digit9",
             Self::A => "a",
+            Self::C => "c",
             Self::F => "f",
             Self::S => "s",
+            Self::V => "v",
+            Self::X => "x",
             Self::Z => "z",
         }
     }
@@ -325,8 +334,11 @@ impl DesktopKey {
             "digit8" => Some(Self::Digit8),
             "digit9" => Some(Self::Digit9),
             "a" => Some(Self::A),
+            "c" => Some(Self::C),
             "f" => Some(Self::F),
             "s" => Some(Self::S),
+            "v" => Some(Self::V),
+            "x" => Some(Self::X),
             "z" => Some(Self::Z),
             _ => None,
         }
@@ -600,7 +612,7 @@ impl fmt::Debug for DesktopImage {
 
 /// Typed desktop operation accepted by the single CF4 Desktop control interface (`BCU-09`,
 /// `T-1929`). Never exposes arbitrary vendor schemas, browser navigation/CDP, raw screen
-/// coordinates, clipboard reads, or arbitrary process launches.
+/// coordinates, or arbitrary process launches.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(tag = "op", rename_all = "camelCase")]
 #[ts(export)]

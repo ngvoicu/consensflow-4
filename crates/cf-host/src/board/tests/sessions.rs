@@ -916,9 +916,9 @@ async fn fresh_switch_starts_counsel_with_and_without_prior_history() {
 /// A harness whose list is read by `/bin/sh`, leaving `marker` as it runs: it lists `m-listed`
 /// alone.
 #[cfg(unix)]
-struct ListedHarness {
-    marker: PathBuf,
-    turn: std::sync::OnceLock<Arc<Mutex<()>>>,
+pub(super) struct ListedHarness {
+    pub marker: PathBuf,
+    pub turn: std::sync::OnceLock<Arc<Mutex<()>>>,
 }
 
 #[cfg(unix)]
@@ -2835,13 +2835,13 @@ pub(super) mod standing_resume {
 /// CID-06: conversation proof on the command door (`Proof::Call`, `Proof::TurnEnd`, root rollout
 /// validation, non-proving sources, newer link connection voiding, and A -> B -> A).
 #[cfg(unix)]
-mod codex_thread_proof {
+pub(super) mod codex_thread_proof {
     use super::*;
     use crate::board::member_link::fixture;
     use cf_engine::telling::PERSON_QUIET_MS;
     use cf_engine::{Hold, Outcome, Step};
 
-    fn write_rollout(home: &Path, id: &str, cwd: &str, extra_payload: &str) -> PathBuf {
+    pub fn write_rollout(home: &Path, id: &str, cwd: &str, extra_payload: &str) -> PathBuf {
         let day = home.join(".codex/sessions/2026/12/15");
         std::fs::create_dir_all(&day).unwrap();
         let path = day.join(format!("rollout-2026-12-15T10-00-00-{id}.jsonl"));

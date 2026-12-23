@@ -104,6 +104,11 @@ impl Stand {
         release
     }
 
+    /// Its records are read as `person|agent|tool\t<ms>\t<text>` lines.
+    pub fn records_say(&self) {
+        self.parse_tsv_entries.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
     pub fn on_launch(&self, hook: impl Fn() + Send + Sync + 'static) {
         *self.on_launch.lock().unwrap() = Some(Box::new(hook));
     }
@@ -401,10 +406,16 @@ impl Ends {
 
     /// Something to read in `key`'s terminal, from its owner.
     pub fn queue(&self, key: PaneKey, body: &str) -> i64 {
+        self.queue_from(Party::Member(self.owner), key, body)
+    }
+
+    /// As [`Self::queue`], from `from`: the board's are each read in a turn of their own, in their
+    /// place in line, where its owner's about one task come together (`T-415`).
+    pub fn queue_from(&self, from: Party, key: PaneKey, body: &str) -> i64 {
         let message = cf_ledger::NewMessage {
             project_id: self.project.id,
             to: Party::Member(key.member),
-            from: Party::Member(self.owner),
+            from,
             task_id: key.task,
             kind: cf_proto::MessageKind::Note,
             body,
@@ -456,24 +467,30 @@ impl Ends {
         let run_gen = rt.run_gen.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
         let pass = format!("{GRANT_PREFIX}{}", Uuid::new_v4());
         rt.board.ledger().run_grant_issue(&pass, key.member, key.task, run_gen, 1).unwrap();
-        rt.board.ledger().conversation_set(key.member, key.task, "stand", &self.conversation(key), 1).unwrap();
+        let ledger = rt.board.ledger();
+        let member = ledger.member(key.member).unwrap().unwrap();
+        let runs = rt.runs_on(&member);
+        let (model, effort) = (runs.model.as_deref(), runs.effort.as_deref());
+        ledger.conversation_set(key.member, key.task, &member.harness, &self.conversation(key), 1).unwrap();
+        ledger.conversation_launched(key.member, key.task, model, effort, 1).unwrap();
         let role = rt.role_in(&self.member(), Some(key));
         let mut live = dummy_live_pane(&id, &pass, Telling::new(Way::Typed { enter_after_ms: 250 }, 0, 0));
         live.supports_mcp = true;
         live.telling.status(0, Some(ProgramState::Idle));
         live.link = Some(MemberLink::pending(run_gen, role, rt.wall_now()));
-        live.started_on.0 = "stand".to_owned();
+        live.started_on = (member.harness, runs);
         rt.slots().entry(key).or_default().live = Some(live);
         ControlledPane::new(key, run_gen, pass, role, handle)
     }
 
     /// The one the board itself started in `key`.
     pub fn started(&self, key: PaneKey) -> ControlledPane {
-        let (id, pass, run_gen) = {
+        let (id, pass) = {
             let slots = self.rt.slots();
             let live = slots[&key].live.as_ref().expect("a terminal the board started");
-            (live.pane_id.clone(), live.grant.clone(), live.run_gen().unwrap())
+            (live.pane_id.clone(), live.grant.clone())
         };
+        let run_gen = self.rt.board.ledger().run_grant_lookup(&pass).unwrap().unwrap().run_gen;
         let handle = self.rt.panes.get(&id).unwrap();
         self.programs.lock().unwrap().push(handle.program().unwrap());
         let member = self.rt.board.ledger().member(key.member).unwrap().unwrap();
@@ -1097,7 +1114,7 @@ mod sw01_person_switch {
         let peer = member_on(&e.rt, &e.project, "peer", MemberRole::Counsel, "stand", Some("m-peer"));
         let peer_run = e.pane(PaneKey::own(peer.id));
         let peer_state = Snapshot::of(&e.rt, peer_run.key);
-        e.stand.parse_tsv_entries.store(true, Ordering::SeqCst);
+        e.stand.records_say();
         let record = e.record_path(e.key);
         std::fs::write(
             &record,

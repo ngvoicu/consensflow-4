@@ -98,7 +98,7 @@ impl Ledger {
 
     /// What a member runs on from its next start: its harness, its model, its effort, the
     /// model's listed name, and the person's own arguments. Its name, its role and its pass
-    /// stay.
+    /// stay, and so do its conversations, each with what it was last started on.
     pub fn member_change(
         &self,
         id: i64,

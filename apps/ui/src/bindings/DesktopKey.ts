@@ -4,4 +4,4 @@
  * Closed allowlisted key tokens accepted by [`DesktopOp::PressKey`] and [`DesktopOp::Hotkey`]
  * (`T-1929` §3.2, §4.1).
  */
-export type DesktopKey = "tab" | "return" | "escape" | "space" | "up" | "down" | "left" | "right" | "home" | "end" | "pageUp" | "pageDown" | "backspace" | "delete" | "comma" | "digit1" | "digit2" | "digit3" | "digit4" | "digit5" | "digit6" | "digit7" | "digit8" | "digit9" | "a" | "f" | "s" | "z";
+export type DesktopKey = "tab" | "return" | "escape" | "space" | "up" | "down" | "left" | "right" | "home" | "end" | "pageUp" | "pageDown" | "backspace" | "delete" | "comma" | "digit1" | "digit2" | "digit3" | "digit4" | "digit5" | "digit6" | "digit7" | "digit8" | "digit9" | "a" | "c" | "f" | "s" | "v" | "x" | "z";

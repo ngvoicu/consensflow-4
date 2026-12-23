@@ -414,6 +414,7 @@ async fn desktop_call(
         project: None,
         session: bound_line.session.clone(),
         capabilities: std::cell::RefCell::new(capabilities),
+        waiting: Rc::clone(&bound_line.waiting),
         ..Line::new(client, None)
     };
     line.call_from(call, session).await
@@ -436,7 +437,7 @@ impl mcp::Board for Member<'_> {
             runtime.block_on(line.call_from(call.clone(), session))
         }
         .map_err(|why| why.tool_error())?;
-        crate::tool_output(role, &request, reply)
+        crate::tool_output(role, &request, reply, line.waiting.take())
     }
 
     fn handshake(&mut self, reached: Handshake) {
@@ -520,6 +521,8 @@ mod tests {
         Ok,
         /// The board's reply.
         Board,
+        /// The board's reply, with this many messages said to wait beside it.
+        Waits(u32),
         Spec,
         /// The board's reply to a desktop action that was not done.
         DesktopNotDone,
@@ -575,11 +578,12 @@ mod tests {
         Some(match answer {
             Answer::Bound(link) => HostResponse::MemberMcpBound { link },
             Answer::Ok => HostResponse::Ok,
-            Answer::Board => HostResponse::Board { reply: Box::new(BoardReply::Heard) },
+            Answer::Board => HostResponse::Board { reply: Box::new(BoardReply::Heard), waiting: 0 },
+            Answer::Waits(waiting) => HostResponse::Board { reply: Box::new(BoardReply::Heard), waiting },
             Answer::Spec => {
                 let mut spec = crate::specs_cmd::tests::full_view();
                 spec.body_md = format!("## Plan\nRead this\n## Appendix\n{}", "rest".repeat(1600));
-                HostResponse::Board { reply: Box::new(BoardReply::NativeSpec { spec }) }
+                HostResponse::Board { reply: Box::new(BoardReply::NativeSpec { spec }), waiting: 0 }
             }
             Answer::DesktopNotDone => HostResponse::Board {
                 reply: Box::new(BoardReply::DesktopRun {
@@ -599,6 +603,7 @@ mod tests {
                         error_code: Some(cf_proto::DesktopErrorCode::Busy),
                     },
                 }),
+                waiting: 0,
             },
             Answer::Err(code) => HostResponse::Error { code: code.to_owned(), message: SECRET.to_owned() },
             Answer::Pong => HostResponse::Pong,
@@ -1742,23 +1747,7 @@ mod tests {
             no_board_frame(&host.heard());
         }
 
-        // 2. Counsel even with `CF4_BROWSER_USE=consensflow`: hidden and refused unsent.
-        let host = FakeHost::new(vec![Conn { advertises: MEMBER_AND_BROWSER, ..YES_TO_ALL }]);
-        let env =
-            launch(&host, &[("CF4_ROLE", Some("counsel".into())), ("CF4_BROWSER_USE", Some("consensflow".into()))]);
-        let (code, answers, err) = member_mcp(&env, &lines);
-        assert_eq!((code, err.as_str()), (0, ""));
-        let names: Vec<&str> = by_id(&answers, 2)["result"]["tools"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|t| t["name"].as_str().unwrap())
-            .collect();
-        assert!(!names.contains(&"browser"), "counsel saw browser: {names:?}");
-        assert_eq!(failed(&answers, 3).0, CatalogError::UNKNOWN_TOOL);
-        no_board_frame(&host.heard());
-
-        // 3. Worker with `CF4_BROWSER_USE=consensflow` on older host lacking `browser-use`:
+        // 2. Worker with `CF4_BROWSER_USE=consensflow` on older host lacking `browser-use`:
         //    listed, then refused locally with HOST_UNSUPPORTED before sending any board frame.
         let host = FakeHost::new(vec![YES_TO_ALL]);
         let env = launch(&host, &[("CF4_BROWSER_USE", Some("consensflow".into()))]);
@@ -1774,23 +1763,26 @@ mod tests {
         assert_eq!(failed(&answers, 3).0, CatalogError::HOST_UNSUPPORTED);
         no_board_frame(&host.heard());
 
-        // 4. Worker with `CF4_BROWSER_USE=consensflow` on host advertising `browser-use`: sent!
-        let host = FakeHost::new(vec![Conn { advertises: MEMBER_AND_BROWSER, ..YES_TO_ALL }]);
-        let env = launch(&host, &[("CF4_BROWSER_USE", Some("consensflow".into()))]);
-        let (code, answers, err) = member_mcp(&env, &lines);
-        assert_eq!((code, err.as_str()), (0, ""));
-        went(&answers, 3);
-        let heard = host.heard();
-        assert!(heard.iter().any(|(_, req)| matches!(
-            req,
-            HostRequest::Board {
-                call: BoardCall::BrowserRun {
-                    target: cf_proto::BrowserTarget::Isolated,
-                    action: cf_proto::BrowserAction::Inspect,
-                },
-                ..
-            }
-        )));
+        // 3. `CF4_BROWSER_USE=consensflow` on host advertising `browser-use`: sent, for Counsel too.
+        for role in ["worker", "counsel"] {
+            let host = FakeHost::new(vec![Conn { advertises: MEMBER_AND_BROWSER, ..YES_TO_ALL }]);
+            let env =
+                launch(&host, &[("CF4_ROLE", Some(role.into())), ("CF4_BROWSER_USE", Some("consensflow".into()))]);
+            let (code, answers, err) = member_mcp(&env, &lines);
+            assert_eq!((code, err.as_str()), (0, ""));
+            went(&answers, 3);
+            let heard = host.heard();
+            assert!(heard.iter().any(|(_, req)| matches!(
+                req,
+                HostRequest::Board {
+                    call: BoardCall::BrowserRun {
+                        target: cf_proto::BrowserTarget::Isolated,
+                        action: cf_proto::BrowserAction::Inspect,
+                    },
+                    ..
+                }
+            )));
+        }
     }
 
     fn tool_names(answers: &[Value], id: i64) -> Vec<String> {
@@ -1806,19 +1798,15 @@ mod tests {
         tool(id, "desktop", json!({ "op": op }))
     }
 
-    /// `[BCU-09]`: the `desktop` tool is offered, alone of its kind, only to a member that is not
-    /// Counsel and whose launch set `CF4_COMPUTER_USE=consensflow` (the word the host's launch
-    /// writes); otherwise it is neither listed nor sent.
+    /// `[BCU-09]`: the `desktop` tool is offered, alone of its kind, only to a member whose launch
+    /// set `CF4_COMPUTER_USE=consensflow` (the word the host's launch writes), Counsel included;
+    /// otherwise it is neither listed nor sent.
     #[test]
     fn computer_use_env_controls_a_single_desktop_tool_in_member_mcp() {
         let lines = [initialize(1), initialized(), list(2), desktop(3, "status")];
-        for (role, value) in [
-            ("worker", None),
-            ("worker", Some("0")),
-            ("worker", Some("1")),
-            ("worker", Some("native")),
-            ("counsel", Some("consensflow")),
-        ] {
+        for (role, value) in
+            [("worker", None), ("worker", Some("0")), ("worker", Some("1")), ("worker", Some("native"))]
+        {
             let host = FakeHost::new(vec![Conn { advertises: MEMBER_AND_DESKTOP, ..YES_TO_ALL }]);
             let env =
                 launch(&host, &[("CF4_ROLE", Some(role.into())), ("CF4_COMPUTER_USE", value.map(OsString::from))]);
@@ -1830,14 +1818,17 @@ mod tests {
             no_board_frame(&host.heard());
         }
 
-        let host = FakeHost::new(vec![healthy(7), DESKTOP]);
-        let env = launch(&host, &[("CF4_COMPUTER_USE", Some("consensflow".into()))]);
-        let (code, answers, err) = member_mcp(&env, &lines);
-        assert_eq!((code, err.as_str()), (0, ""));
-        let names = tool_names(&answers, 2);
-        let desktop_tools: Vec<&String> = names.iter().filter(|name| name.contains("desktop")).collect();
-        assert_eq!(desktop_tools, ["desktop"], "{names:?}");
-        went(&answers, 3);
+        for role in ["worker", "counsel"] {
+            let host = FakeHost::new(vec![healthy(7), DESKTOP]);
+            let env =
+                launch(&host, &[("CF4_ROLE", Some(role.into())), ("CF4_COMPUTER_USE", Some("consensflow".into()))]);
+            let (code, answers, err) = member_mcp(&env, &lines);
+            assert_eq!((code, err.as_str()), (0, ""));
+            let names = tool_names(&answers, 2);
+            let desktop_tools: Vec<&String> = names.iter().filter(|name| name.contains("desktop")).collect();
+            assert_eq!(desktop_tools, ["desktop"], "{role}: {names:?}");
+            went(&answers, 3);
+        }
     }
 
     /// `eval-bcu-05`: a desktop call never goes on the member's bound connection, whose host
@@ -1897,6 +1888,26 @@ mod tests {
         let heard = host.heard();
         no_board_frame(&heard);
         assert_eq!(greeted_as(&heard), [(0, CLIENT_NAME.to_owned()), (1, DESKTOP_CLIENT_NAME.to_owned())]);
+    }
+
+    /// `m-8191`: what the host says waits stands after a tool's own words, on the bound connection
+    /// and on a desktop call's own.
+    #[test]
+    fn a_tools_reply_is_followed_by_what_the_host_says_waits() {
+        const WAIT: &str = "\n---\n2 new messages wait for you. End your turn at the next safe step to read them.\n";
+        let texts = |board: Answer| {
+            let host = FakeHost::new(vec![Conn { board, ..healthy(7) }, Conn { board, ..DESKTOP }]);
+            let env = launch(&host, &[("CF4_COMPUTER_USE", Some("consensflow".into()))]);
+            let lines = [initialize(1), initialized(), tool(2, "task_show", json!({})), desktop(3, "status")];
+            let (code, answers, err) = member_mcp(&env, &lines);
+            assert_eq!((code, err.as_str()), (0, ""));
+            [2, 3].map(|id| {
+                went(&answers, id);
+                by_id(&answers, id)["result"]["content"][0]["text"].as_str().unwrap().to_owned()
+            })
+        };
+        let followed = texts(Answer::Board).map(|plain| plain.trim_end().to_owned() + WAIT);
+        assert_eq!(texts(Answer::Waits(2)), followed);
     }
 
     /// `eval-bcu-05`: a desktop call whose own connection closes under it, or is never greeted,

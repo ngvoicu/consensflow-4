@@ -275,23 +275,23 @@ pub const OPERATIONS: &[Operation] = &[
     Operation { mcp_name: "spec_status", cli_verb: &["spec", "status"], visibility: Visibility::ChiefOnly },
     Operation { mcp_name: "spec_accept", cli_verb: &["spec", "accept"], visibility: Visibility::ChiefOnly },
     Operation { mcp_name: "spec_link", cli_verb: &["spec", "link"], visibility: Visibility::ChiefOnly },
-    // Single ConsensFlow Browser interface (`BCU-08`): exposed ONLY when `CF4_BROWSER_USE=consensflow`
-    // and never to Counsel. Its schema, strict no-echo decoder, and rendering are `browser_cmd`'s.
-    Operation { mcp_name: "browser", cli_verb: &["browser"], visibility: Visibility::NotCounsel },
+    // Single ConsensFlow Browser interface (`BCU-08`): exposed ONLY when `CF4_BROWSER_USE=consensflow`.
+    // Its schema, strict no-echo decoder, and rendering are `browser_cmd`'s.
+    Operation { mcp_name: "browser", cli_verb: &["browser"], visibility: Visibility::All },
     // Single ConsensFlow Computer Use interface (`BCU-09`): exposed ONLY when
-    // `CF4_COMPUTER_USE=consensflow` and never to Counsel. Its schema, strict no-echo decoder, and
-    // rendering are `desktop_cmd`'s.
-    Operation { mcp_name: "desktop", cli_verb: &["desktop"], visibility: Visibility::NotCounsel },
+    // `CF4_COMPUTER_USE=consensflow`. Its schema, strict no-echo decoder, and rendering are
+    // `desktop_cmd`'s.
+    Operation { mcp_name: "desktop", cli_verb: &["desktop"], visibility: Visibility::All },
 ];
 
 /// Returns every operation visible to `role`, including the single `browser` tool ONLY when
-/// `browser_use` is `true` and `!role.is_counsel()` (with `desktop` disabled).
+/// `browser_use` is `true` (with `desktop` disabled).
 pub fn operations_for_with(role: MemberRole, browser_use: bool) -> Vec<Operation> {
     operations_for_capabilities(role, browser_use, false)
 }
 
-/// Returns every operation visible to `role`, conditionally including `browser` and/or `desktop`
-/// ONLY when enabled and `!role.is_counsel()`.
+/// Returns every operation visible to `role`, including `browser` and/or `desktop` ONLY when
+/// enabled.
 pub fn operations_for_capabilities(role: MemberRole, browser_use: bool, computer_use: bool) -> Vec<Operation> {
     OPERATIONS
         .iter()
@@ -311,13 +311,13 @@ pub fn tool_names_for(role: MemberRole) -> Vec<&'static str> {
 }
 
 /// Returns the MCP tool names visible to `role`, including `browser` ONLY when `browser_use` is
-/// `true` and `!role.is_counsel()`.
+/// `true`.
 pub fn tool_names_for_with(role: MemberRole, browser_use: bool) -> Vec<&'static str> {
     tool_names_for_capabilities(role, browser_use, false)
 }
 
-/// Returns the MCP tool names visible to `role`, conditionally including `browser` and/or
-/// `desktop` ONLY when enabled and `!role.is_counsel()`.
+/// Returns the MCP tool names visible to `role`, including `browser` and/or `desktop` ONLY when
+/// enabled.
 pub fn tool_names_for_capabilities(role: MemberRole, browser_use: bool, computer_use: bool) -> Vec<&'static str> {
     operations_for_capabilities(role, browser_use, computer_use).into_iter().map(|op| op.mcp_name).collect()
 }
@@ -338,13 +338,13 @@ pub fn tools_for(role: MemberRole) -> Value {
 }
 
 /// Returns the JSON array of MCP tool definitions visible to `role`, including the single
-/// `browser` tool ONLY when `browser_use` is `true` and `!role.is_counsel()`.
+/// `browser` tool ONLY when `browser_use` is `true`.
 pub fn tools_for_with(role: MemberRole, browser_use: bool) -> Value {
     tools_for_capabilities(role, browser_use, false)
 }
 
-/// Returns the JSON array of MCP tool definitions visible to `role`, conditionally including
-/// `browser` and/or `desktop` ONLY when enabled and `!role.is_counsel()`.
+/// Returns the JSON array of MCP tool definitions visible to `role`, including `browser` and/or
+/// `desktop` ONLY when enabled.
 pub fn tools_for_capabilities(role: MemberRole, browser_use: bool, computer_use: bool) -> Value {
     Value::Array(
         operations_for_capabilities(role, browser_use, computer_use)
@@ -796,20 +796,16 @@ pub(crate) fn tool_call_for(
     });
     if !offered {
         if name == "browser" {
-            let message = if role.is_counsel() {
-                "the browser tool is not available for Counsel (read-only advisor)"
-            } else {
-                "the browser tool is not enabled for this session (ConsensFlow Browser Use is not active)"
-            };
-            return Err(CatalogError::new(CatalogError::UNKNOWN_TOOL, message));
+            return Err(CatalogError::new(
+                CatalogError::UNKNOWN_TOOL,
+                "the browser tool is not enabled for this session (ConsensFlow Browser Use is not active)",
+            ));
         }
         if name == "desktop" {
-            let message = if role.is_counsel() {
-                "the desktop tool is not available for Counsel (read-only advisor)"
-            } else {
-                "the desktop tool is not enabled for this session (ConsensFlow Computer Use is not active)"
-            };
-            return Err(CatalogError::new(CatalogError::UNKNOWN_TOOL, message));
+            return Err(CatalogError::new(
+                CatalogError::UNKNOWN_TOOL,
+                "the desktop tool is not enabled for this session (ConsensFlow Computer Use is not active)",
+            ));
         }
         return Err(CatalogError::new(
             CatalogError::UNKNOWN_TOOL,
@@ -2877,7 +2873,7 @@ mod tests {
     }
 
     #[test]
-    fn browser_tool_is_strictly_one_tool_gated_on_browser_use_and_never_counsel() {
+    fn browser_tool_is_strictly_one_tool_gated_on_browser_use_for_every_role() {
         let all_roles = MemberRole::ALL;
         for role in all_roles {
             // Default (`browser_use = false`): NEVER present.
@@ -2886,26 +2882,20 @@ mod tests {
             let err = call_for_with(role, false, "browser", &json!({ "action": "inspect" })).unwrap_err();
             assert_eq!(err.code, CatalogError::UNKNOWN_TOOL, "{role:?}: {err:?}");
 
-            // Enabled (`browser_use = true`): strictly ONE `browser` tool for non-Counsel, ZERO for Counsel.
+            // Enabled (`browser_use = true`): strictly ONE `browser` tool.
             let names = tool_names_for_with(role, true);
             let browser_tools: Vec<&str> = names
                 .iter()
                 .copied()
                 .filter(|name| name.contains("browser") || name.contains("devtools") || name.contains("cdp"))
                 .collect();
-            if role.is_counsel() {
-                assert!(browser_tools.is_empty(), "Counsel must never see browser tools: {browser_tools:?}");
-                let err = call_for_with(role, true, "browser", &json!({ "action": "inspect" })).unwrap_err();
-                assert_eq!(err.code, CatalogError::UNKNOWN_TOOL, "{err:?}");
-            } else {
-                assert_eq!(browser_tools, vec!["browser"], "{role:?} must see strictly one `browser` tool");
-                assert!(call_for_with(role, true, "browser", &json!({ "action": "inspect" })).is_ok(), "{role:?}");
-            }
+            assert_eq!(browser_tools, vec!["browser"], "{role:?} must see strictly one `browser` tool");
+            assert!(call_for_with(role, true, "browser", &json!({ "action": "inspect" })).is_ok(), "{role:?}");
         }
     }
 
     #[test]
-    fn desktop_tool_is_strictly_one_tool_gated_on_computer_use_and_never_counsel() {
+    fn desktop_tool_is_strictly_one_tool_gated_on_computer_use_for_every_role() {
         let all_roles = MemberRole::ALL;
         for role in all_roles {
             assert!(!tool_names_for(role).contains(&"desktop"), "{role:?} must hide desktop by default");
@@ -2915,17 +2905,11 @@ mod tests {
 
             let names = tool_names_for_capabilities(role, false, true);
             let desktop_tools: Vec<&str> = names.iter().copied().filter(|name| name.contains("desktop")).collect();
-            if role.is_counsel() {
-                assert!(desktop_tools.is_empty(), "Counsel must never see desktop tool: {desktop_tools:?}");
-                let err = call_for_capabilities(role, false, true, "desktop", &json!({ "op": "status" })).unwrap_err();
-                assert_eq!(err.code, CatalogError::UNKNOWN_TOOL, "{err:?}");
-            } else {
-                assert_eq!(desktop_tools, vec!["desktop"], "{role:?} must see strictly one `desktop` tool");
-                assert!(
-                    call_for_capabilities(role, false, true, "desktop", &json!({ "op": "status" })).is_ok(),
-                    "{role:?}"
-                );
-            }
+            assert_eq!(desktop_tools, vec!["desktop"], "{role:?} must see strictly one `desktop` tool");
+            assert!(
+                call_for_capabilities(role, false, true, "desktop", &json!({ "op": "status" })).is_ok(),
+                "{role:?}"
+            );
         }
     }
 

@@ -2,9 +2,9 @@
 //! messages, conversations and what a terminal was seen to run. It keeps what is so; the rules
 //! about what may happen are `cf-engine`'s.
 //!
-//! Organized into domain submodules (`schema`, `migrate`, `projects`, `members`, `blocks`, `tasks`,
-//! `stops`, `messages`, `reminders`, `said`, `processes`, `receipts`) with `prepare_cached()` on hot
-//! queries (`ARCH-25`).
+//! Organized into domain submodules (`schema`, `migrate`, `projects`, `members`, `default_team`,
+//! `blocks`, `tasks`, `stops`, `messages`, `reminders`, `said`, `processes`, `receipts`) with
+//! `prepare_cached()` on hot queries (`ARCH-25`).
 
 use std::cell::Cell;
 
@@ -15,6 +15,7 @@ use thiserror::Error;
 
 mod blocks;
 mod capabilities;
+mod default_team;
 mod external_sessions;
 mod members;
 mod memory;
@@ -36,6 +37,7 @@ pub use blocks::{
     BlockEvidence, BlockedTask, MemberBlock, RefusalKind, RefusalProvenance, Resolution, RetryAttempt, RetryKey,
     RetrySchedule, RetrySource, RetryTrigger, RetryWhen,
 };
+pub use default_team::{DefaultMember, DefaultTeam};
 pub use external_sessions::ExternalSession;
 pub use memory::{MemoryRecord, NewMemoryRecord};
 pub use migrate::{inspect_readonly, LedgerHealth};
@@ -460,6 +462,8 @@ pub struct ActiveConversation {
     pub harness: String,
     pub name: String,
     pub began_at_ms: Option<u64>,
+    /// What its last terminal was started on, where that was written down.
+    pub launched: Option<Launched>,
 }
 
 /// Who said a line of a conversation, as its harness's record has it.

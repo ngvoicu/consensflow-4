@@ -1394,7 +1394,7 @@ impl Board {
                 }
             }
             self.ledger.run_grant_revoke_for(holder.id, Some(task.id), now)?;
-            self.ledger.conversation_archive_one(holder.id, task.id, now, false)?;
+            self.ledger.conversation_archive_one(holder.id, Some(task.id), now, false)?;
             self.ledger.reminder_clear(holder.id, Some(task.id))?;
             if task.route.is_some() {
                 self.ledger.task_set_route(task.id, None)?;
@@ -1521,7 +1521,7 @@ impl Board {
             self.ledger.message_set_said_unreached(msg.id, false)?;
         }
         self.ledger.run_grant_revoke_for(holder, Some(task.id), now)?;
-        self.ledger.conversation_archive_one(holder, task.id, now, false)?;
+        self.ledger.conversation_archive_one(holder, Some(task.id), now, false)?;
         self.ledger.reminder_clear(holder, Some(task.id))?;
         self.new_round(task.id)?;
         self.ledger.task_line_up_head(task.id, now)?;
@@ -1698,7 +1698,7 @@ impl Board {
                 )
             } else {
                 format!(
-                    "{label} has {} unread messages ({ids}) — read your inbox before finishing. Notes are delivered one per turn: after reading the first note, end your turn without calling task finish so the next note arrives cleanly",
+                    "{label} has {} unread messages ({ids}) — read your inbox before finishing. Notes about one task arrive together: if any message still waits after that read, end your turn without calling task finish so it arrives cleanly",
                     unread_followups.len(),
                 )
             };

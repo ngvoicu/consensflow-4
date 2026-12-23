@@ -26,9 +26,12 @@
 //! 6. Stage 1 mid-turn queue visibility (`say` queued-while-working vs idle wording on CLI
 //!    and MCP; `read`/`unread` status in `history --message` and `messages --all`).
 //! 7. Two consecutive mid-turn notes (`m-A`, `m-B`) with mid-turn re-read (`again: true`),
-//!    multi-note `UnreadBeforeFinish` guidance intact, single-note pop + same-turn re-read,
-//!    second `UnreadBeforeFinish` block while `m-B` stays unread, clean turn end delivery of
-//!    `m-B`, and final `task finish` success.
+//!    multi-note `UnreadBeforeFinish` guidance intact, both notes in one read + same-turn
+//!    re-read, second `UnreadBeforeFinish` block while a later `m-C` stays unread, clean turn end
+//!    delivery of `m-C`, and final `task finish` success.
+//!
+//! And for `m-8191`: a member at work is told once that a new message waits, beside a reply of the
+//! board's (CLI and MCP) or by the hook between tool calls.
 
 use std::fs::File;
 use std::io::{BufRead as _, BufReader, Read, Write};
@@ -464,7 +467,7 @@ impl Lab {
 
     async fn board(&self) -> BoardView {
         let res = board_call(&self.client, None, Some(&self.slug), BoardCall::Show { tasks: None }).await;
-        let HostResponse::Board { reply } = res else { panic!("board show failed: {res:?}") };
+        let HostResponse::Board { reply, .. } = res else { panic!("board show failed: {res:?}") };
         let BoardReply::Board { board } = *reply else { panic!("unexpected reply: {reply:?}") };
         board
     }
@@ -868,7 +871,7 @@ async fn itcs04_direct_by_id_without_of_and_strict_cross_counsel_isolation() {
             )
             .await;
         match raw_find {
-            HostResponse::Board { reply } => match *reply {
+            HostResponse::Board { reply, .. } => match *reply {
                 BoardReply::LogPage { messages, has_more } => {
                     assert!(messages.is_empty() && !has_more, "{messages:?}");
                 }
@@ -1186,7 +1189,7 @@ async fn itcs04_explicit_user_only_counsel_copy_and_isolation() {
         )
         .await;
     let copy_msg = match copy_res {
-        HostResponse::Board { reply } => match *reply {
+        HostResponse::Board { reply, .. } => match *reply {
             BoardReply::Message { message, queued_while_working, .. } => {
                 assert!(!queued_while_working, "counsel2 is idle");
                 message
@@ -1257,8 +1260,8 @@ async fn itcs04_explicit_user_only_counsel_copy_and_isolation() {
 /// 6 & 7. Stage 1 mid-turn queue visibility (`say` queued-while-working vs idle on CLI & MCP,
 /// `read`/`unread` in `history --message` & `messages --all`) AND two consecutive mid-turn
 /// notes (`m-A`, `m-B`) with mid-turn re-read (`again: true`), multi-note `UnreadBeforeFinish`
-/// guidance intact, single-note pop + same-turn re-read, second `UnreadBeforeFinish` block,
-/// clean turn end delivery of `m-B`, and final `task finish` success.
+/// guidance intact, both notes in one read + same-turn re-read, second `UnreadBeforeFinish` block
+/// for a later `m-C`, clean turn end delivery of `m-C`, and final `task finish` success.
 #[tokio::test]
 async fn itcs04_mid_turn_queue_visibility_and_two_consecutive_notes() {
     let mut lab = Lab::start(&[
@@ -1348,99 +1351,106 @@ async fn itcs04_mid_turn_queue_visibility_and_two_consecutive_notes() {
     assert!(lab.cli_ok(c1_as, &["history", "--message", &m_b]).await.contains("(unread): "));
 
     // Step 7b: Worker calls `task finish` #1 -> fails with `UnreadBeforeFinish` containing the
-    // clearer multi-note guidance naming both `m-A` and `m-B`.
+    // multi-note guidance naming both `m-A` and `m-B`.
     let (code1, _, err1) = lab.cli(w1_as, &["task", "finish", "Attempt 1 before reading notes"]).await;
     assert_ne!(code1, 0, "task finish #1 must be blocked by UnreadBeforeFinish");
     for expected in [
         "T-1 has 2 unread messages",
         m_a.as_str(),
         m_b.as_str(),
-        "Notes are delivered one per turn",
+        "Notes about one task arrive together",
         "end your turn without calling task finish",
     ] {
         assert!(err1.contains(expected), "missing {expected:?} in UnreadBeforeFinish #1:\n{err1}");
     }
 
-    // Step 7c: Worker calls `inbox` #1 (same turn) -> `again: false, more: 1`, pops `m-A` ONLY!
+    // Step 7c: Worker calls `inbox` #1 (same turn) -> `again: false, more: 0`, and `m-A` and `m-B`
+    // come together.
     let (pop1_msgs, pop1_more, pop1_again) = w1_inbox_json(&lab, w1_as).await;
-    assert_eq!(pop1_msgs.len(), 1);
-    assert_eq!((pop1_msgs[0].id.as_str(), pop1_more, pop1_again), (m_a.as_str(), 1, false));
+    assert_eq!(pop1_msgs.iter().map(|m| m.id.as_str()).collect::<Vec<_>>(), [m_a.as_str(), m_b.as_str()]);
+    assert_eq!((pop1_more, pop1_again), (0, false));
     assert!(pop1_msgs[0].body.contains("Note A: add input validation."));
+    assert!(pop1_msgs[1].body.contains("Note B: update docs too."));
 
-    // `m-A` is now `read` while `m-B` remains `unread` in both `history --message` and `messages --all`.
-    assert!(lab.cli_ok(c1_as, &["history", "--message", &m_a]).await.contains("(read): "));
-    assert!(lab.cli_ok(c1_as, &["history", "--message", &m_b]).await.contains("(unread): "));
-    let log_mid = lab.cli_ok(c1_as, &["messages", "--all", "--task", "T-1"]).await;
-    assert!(log_mid.contains(&format!("{m_a} · note from chief to w1 · T-1 · read\n")), "{log_mid}");
-    assert!(log_mid.contains(&format!("{m_b} · note from chief to w1 · T-1 · unread\n")), "{log_mid}");
-
-    // Step 7d: Worker calls `inbox` #2 immediately in same turn -> `again: true, more: 1`
-    // (re-reads `m-A` ONLY; `m-B` stays unread!).
+    // Step 7d: a third note, `m-C`, comes in the same turn. `inbox` #2 -> `again: true, more: 1`
+    // (re-reads `m-A` and `m-B` ONLY; `m-C` stays unread!).
+    let say_c_cli = lab.cli_ok(chief_as, &["say", "w1", "--task", "T-1", "Note C: add a changelog line."]).await;
+    let m_c = sent_message_id(&say_c_cli);
     let (reread_msgs, reread_more, reread_again) = w1_inbox_json(&lab, w1_as).await;
-    assert_eq!(reread_msgs.len(), 1);
-    assert_eq!((reread_msgs[0].id.as_str(), reread_more, reread_again), (m_a.as_str(), 1, true));
-    assert!(lab.cli_ok(c1_as, &["history", "--message", &m_b]).await.contains("(unread): "));
+    assert_eq!(reread_msgs.iter().map(|m| m.id.as_str()).collect::<Vec<_>>(), [m_a.as_str(), m_b.as_str()]);
+    assert_eq!((reread_more, reread_again), (1, true));
 
-    // Blocker 1 (`T-1380`): While `m-B` is STILL unread, worker self-history (`text`, `items`,
-    // `find`, and `--participant chief --dialogue`) MUST NOT leak `m-B`, while `Person` and
-    // `Counsel1` still see `m-B` cleanly. Also verify NB-1: non-Counsel MCP `history({ of })`
+    // `m-A` and `m-B` are now `read` while `m-C` remains `unread` in both `history --message` and
+    // `messages --all`.
+    let log_mid = lab.cli_ok(c1_as, &["messages", "--all", "--task", "T-1"]).await;
+    for (id, state) in [(&m_a, "read"), (&m_b, "read"), (&m_c, "unread")] {
+        assert!(lab.cli_ok(c1_as, &["history", "--message", id]).await.contains(&format!("({state}): ")), "{id}");
+        assert!(log_mid.contains(&format!("{id} · note from chief to w1 · T-1 · {state}\n")), "{log_mid}");
+    }
+
+    // Blocker 1 (`T-1380`): While `m-C` is STILL unread, worker self-history (`text`, `items`,
+    // `find`, and `--participant chief --dialogue`) MUST NOT leak `m-C`, while `Person` and
+    // `Counsel1` still see `m-C` cleanly. Also verify NB-1: non-Counsel MCP `history({ of })`
     // is refused by the host instead of silently returning self-history.
     let w1_hist_dlg = lab.cli_ok(w1_as, &["history", "--participant", "chief", "--dialogue"]).await;
     assert!(w1_hist_dlg.contains("Note A: add input validation."), "{w1_hist_dlg}");
-    assert!(!w1_hist_dlg.contains("Note B: update docs too."), "unread m-B leaked in worker history:\n{w1_hist_dlg}");
+    assert!(
+        !w1_hist_dlg.contains("Note C: add a changelog line."),
+        "unread m-C leaked in worker history:\n{w1_hist_dlg}"
+    );
     let w1_hist_json = lab.cli_ok(w1_as, &["--json", "history", "--participant", "chief", "--dialogue"]).await;
     let BoardReply::History { text: w1_jtext, items: w1_jitems, .. } = serde_json::from_str(&w1_hist_json).unwrap()
     else {
         panic!("expected History JSON");
     };
-    assert!(!w1_jtext.contains("Note B: update docs too."), "{w1_jtext}");
-    assert!(!w1_jitems.iter().any(|i| i.text.contains("Note B: update docs too.")), "{w1_jitems:?}");
-    let w1_find_b = lab.cli_ok(w1_as, &["history", "--find", "update docs too"]).await;
-    assert!(w1_find_b.contains("Nothing in w1's history says"), "unread m-B matched worker find:\n{w1_find_b}");
+    assert!(!w1_jtext.contains("Note C: add a changelog line."), "{w1_jtext}");
+    assert!(!w1_jitems.iter().any(|i| i.text.contains("Note C: add a changelog line.")), "{w1_jitems:?}");
+    let w1_find_c = lab.cli_ok(w1_as, &["history", "--find", "add a changelog line"]).await;
+    assert!(w1_find_c.contains("Nothing in w1's history says"), "unread m-C matched worker find:\n{w1_find_c}");
     assert!(lab
         .cli_ok(None, &["history", "--of", "w1", "--participant", "chief", "--dialogue"])
         .await
-        .contains("Note B: update docs too."));
+        .contains("Note C: add a changelog line."));
     assert!(c1_mcp
         .call("history", json!({ "of": "w1", "participant": "chief", "dialogue": true }))
         .await
         .ok_text()
-        .contains("Note B: update docs too."));
+        .contains("Note C: add a changelog line."));
     let denied = chief_mcp.call("history", json!({"of":"w1"})).await.assert_board_refused("refused");
     assert!(denied.contains("a team member reads only its own history"), "{denied}");
 
-    // Step 7e: Worker calls `task finish` #2 while `m-B` is still unread -> `UnreadBeforeFinish`
-    // STILL blocks finishing (intact!), naming `m-B`.
-    let (code2, _, err2) = lab.cli(w1_as, &["task", "finish", "Attempt 2 while m-B unread"]).await;
+    // Step 7e: Worker calls `task finish` #2 while `m-C` is still unread -> `UnreadBeforeFinish`
+    // STILL blocks finishing (intact!), naming `m-C`.
+    let (code2, _, err2) = lab.cli(w1_as, &["task", "finish", "Attempt 2 while m-C unread"]).await;
     assert_ne!(code2, 0, "task finish #2 must STILL be blocked by UnreadBeforeFinish");
-    assert!(err2.contains("T-1 has 1 unread message") && err2.contains(&m_b), "{err2}");
+    assert!(err2.contains("T-1 has 1 unread message") && err2.contains(&m_c), "{err2}");
 
-    // Step 7f: Clean turn end (`state done`) -> host delivers `m-B` pointer -> worker starts
-    // Turn 2 (`state working`) and reads `m-B` (`again: false, more: 0`).
+    // Step 7f: Clean turn end (`state done`) -> host delivers `m-C` pointer -> worker starts
+    // Turn 2 (`state working`) and reads `m-C` (`again: false, more: 0`).
     {
         let w1_pane = lab.pane_mut("w1.T-1");
         w1_pane.set_state("done");
-        w1_pane.wait_typed("turn-2 m-B pointer", &ptr).await;
+        w1_pane.wait_typed("turn-2 m-C pointer", &ptr).await;
         w1_pane.set_state("working");
     }
     lab.wait_member_state("w1", ProgramState::Working).await;
 
     let (pop2_msgs, pop2_more, pop2_again) = w1_inbox_json(&lab, w1_as).await;
     assert_eq!(pop2_msgs.len(), 1);
-    assert_eq!((pop2_msgs[0].id.as_str(), pop2_more, pop2_again), (m_b.as_str(), 0, false));
-    assert!(pop2_msgs[0].body.contains("Note B: update docs too."));
+    assert_eq!((pop2_msgs[0].id.as_str(), pop2_more, pop2_again), (m_c.as_str(), 0, false));
+    assert!(pop2_msgs[0].body.contains("Note C: add a changelog line."));
 
-    // Once `m-B` is read via inbox, worker self-history now includes `m-B` cleanly.
+    // Once `m-C` is read via inbox, worker self-history now includes `m-C` cleanly.
     let w1_hist_after = lab.cli_ok(w1_as, &["history", "--participant", "chief", "--dialogue"]).await;
-    assert!(w1_hist_after.contains("Note B: update docs too."), "{w1_hist_after}");
+    assert!(w1_hist_after.contains("Note C: add a changelog line."), "{w1_hist_after}");
 
-    // `m-B` is now `(read)` in `history --message` and `read` in `messages --all` (CLI & MCP).
-    let h_b_cli = lab.cli_ok(c1_as, &["history", "--message", &m_b]).await;
-    let h_b_mcp = c1_mcp.call("history", json!({ "message_id": m_b })).await.ok_text();
-    assert_eq!(h_b_cli, h_b_mcp);
-    assert!(h_b_cli.contains("(read): "), "{h_b_cli}");
+    // `m-C` is now `(read)` in `history --message` and `read` in `messages --all` (CLI & MCP).
+    let h_c_cli = lab.cli_ok(c1_as, &["history", "--message", &m_c]).await;
+    let h_c_mcp = c1_mcp.call("history", json!({ "message_id": m_c })).await.ok_text();
+    assert_eq!(h_c_cli, h_c_mcp);
+    assert!(h_c_cli.contains("(read): "), "{h_c_cli}");
     let log_after = c1_mcp.call("messages_log", json!({ "task_id": "T-1", "compact": true })).await.ok_text();
-    assert!(log_after.contains(&format!("{m_b} · note · chief -> w1 · T-1 · read:")), "{log_after}");
+    assert!(log_after.contains(&format!("{m_c} · note · chief -> w1 · T-1 · read:")), "{log_after}");
 
     // Step 6 (idle transition): when worker goes idle (`state done`), `say` uses the normal sent
     // wording (NO `"queued while working"`) on both CLI and MCP!
@@ -1472,5 +1482,75 @@ async fn itcs04_mid_turn_queue_visibility_and_two_consecutive_notes() {
 
     drop(chief_mcp);
     drop(c1_mcp);
+    lab.stop().await;
+}
+
+/// A member at work, whose harness runs no hook of the board's, is told beside the reply to its
+/// next call that a message waits, on the command line and by its tools, once for each new one; the
+/// same host answers `cf4 session-role --mid-turn`, which shares what was told. The message stays
+/// unread, and is brought to it as its turn ends.
+#[tokio::test]
+async fn a_member_at_work_is_told_once_that_a_new_message_waits() {
+    const ONE: &str = "\n---\n1 new message waits for you. End your turn at the next safe step to read it.\n";
+    const TWO: &str = "2 new messages wait for you. End your turn at the next safe step to read them.";
+    let mut lab = Lab::start(&[
+        ("chief", MemberRole::Chief, None, "mcp-standin"),
+        ("w1", MemberRole::Worker, Some(Tier::Standard), "cli-standin"),
+        ("w2", MemberRole::Worker, Some(Tier::Standard), "mcp-standin"),
+    ])
+    .await;
+    let chief_grant = lab.grant("chief");
+    let chief_as = Some((chief_grant.as_str(), "chief"));
+    // The board's line, and the Enter it presses after it.
+    let entered = "\r";
+    for (task, member) in [("T-1", "w1"), ("T-2", "w2")] {
+        lab.cli_ok(chief_as, &["task", "new", task, "--brief", "Build it", "--tier", "standard"]).await;
+        let pane = lab.wait_launch(&format!("{member}.{task}")).await;
+        pane.set_state("idle");
+        pane.wait_typed("the task", entered).await;
+        pane.set_state("working");
+        lab.wait_member_state(member, ProgramState::Working).await;
+    }
+    let grant = lab.grant("w1.T-1");
+    let w1 = Some((grant.as_str(), "worker"));
+    let mut w2 = lab.pane_mut("w2.T-2").spawn_mcp_member().await;
+
+    // Told to read its inbox and about to: no word of what waits there.
+    let shown = lab.cli_ok(w1, &["task", "show"]).await;
+    assert!(!shown.contains("waits for you"), "{shown}");
+    lab.cli_ok(w1, &["inbox"]).await;
+    w2.call("inbox_read", json!({})).await.ok_text();
+
+    for task in ["T-1", "T-2"] {
+        lab.cli_ok(chief_as, &["say", task, "Use tabs."]).await;
+    }
+    let shown = [lab.cli_ok(w1, &["task", "show"]).await, w2.call("task_show", json!({})).await.ok_text()];
+    let after = [lab.cli_ok(w1, &["task", "show"]).await, w2.call("task_show", json!({})).await.ok_text()];
+    for (shown, after) in shown.iter().zip(&after) {
+        assert_eq!(*shown, format!("{}{ONE}", after.trim_end()));
+    }
+
+    let hook = async || {
+        let env = [("CF4_MEMBER", grant.as_str()), ("CF4_ROLE", "worker")];
+        let event = r#"{"hook_event_name":"PostToolUse","session_id":"s-1","tool_name":"Bash"}"#;
+        let (code, out, err) = lab.host.run_cf4(&["session-role", "--mid-turn"], &env, event).await;
+        assert_eq!((code, err.as_str()), (0, ""));
+        out
+    };
+    assert_eq!(hook().await, "", "told already");
+    lab.cli_ok(chief_as, &["say", "T-1", "And a test."]).await;
+    assert!(hook().await.contains(TWO));
+    assert_eq!(hook().await, "");
+    // Its hook has asked: that alone tells of the next.
+    lab.cli_ok(chief_as, &["say", "T-1", "And one more."]).await;
+    let shown = lab.cli_ok(w1, &["task", "show"]).await;
+    assert!(!shown.contains("waits for you") && !shown.contains("wait for you"), "{shown}");
+    assert!(hook().await.contains("3 new messages wait for you."));
+
+    lab.pane("w1.T-1").set_state("idle");
+    lab.pane_mut("w1.T-1").wait_typed("the notes", entered).await;
+    let read = lab.cli_ok(w1, &["inbox"]).await;
+    assert!(read.contains("Use tabs.") && read.contains("And a test."), "{read}");
+    drop(w2);
     lab.stop().await;
 }

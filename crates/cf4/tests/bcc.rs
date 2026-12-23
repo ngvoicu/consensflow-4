@@ -752,7 +752,6 @@ async fn bcc05_standing_seats_direct_input_hook_end_to_end() {
         // The person types: the turn's hook alone, no read.
         let news = turn_news(&team, &grant, event).await.expect("@c2, as the turn starts");
         assert_eq!(news, "The team changed since you last saw it:\n+ @c2: counsel");
-        assert!(!news.contains("Staffed roles now:"));
         assert_eq!(turn_news(&team, &grant, event).await, None, "never twice");
 
         // What waits for it: typed to it as ever (the log catches typing), left unread in its

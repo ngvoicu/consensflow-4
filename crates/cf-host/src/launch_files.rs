@@ -2,46 +2,57 @@
 //! harness carries along ([`cf_harness::Harness::own_settings`]), and the launch's folder and
 //! files, which are its owner's alone, as a copy of those settings may be among them.
 
-use std::io::Read as _;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
-/// The most of the person's settings file read: past it, the launch carries none of it.
-pub(crate) const OWN_SETTINGS_MOST: u64 = 1 << 20;
+/// The copy of the person's settings a launch writes ([`cf_harness::Harness::settings_copy`]),
+/// deleted as this is dropped: with the start that failed, or once nothing of its terminal runs, as
+/// its harness may write it again as it ends.
+#[derive(Debug)]
+pub(crate) struct SettingsCopy(PathBuf);
 
-/// The person's own settings as read at a launch.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum OwnRead {
-    /// No file is named, or none is there.
-    None,
-    Read(String),
-    /// It is there and could not be read whole as text.
-    Unread,
-}
-
-impl OwnRead {
-    pub(crate) fn of(file: Option<&Path>) -> Self {
-        let Some(file) = file else {
-            return Self::None;
-        };
-        let opened = match std::fs::File::open(file) {
-            Ok(opened) => opened,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Self::None,
-            Err(_) => return Self::Unread,
-        };
-        let mut bytes = Vec::new();
-        match opened.take(OWN_SETTINGS_MOST + 1).read_to_end(&mut bytes) {
-            Ok(read) if read as u64 <= OWN_SETTINGS_MOST => {}
-            _ => return Self::Unread,
-        }
-        String::from_utf8(bytes).map_or(Self::Unread, Self::Read)
+impl SettingsCopy {
+    /// The copy among `files`, those the launch in `launch_dir` is about to write.
+    pub(crate) fn among(
+        files: &[cf_harness::LaunchFile],
+        harness: &dyn cf_harness::Harness,
+        launch_dir: &Path,
+    ) -> Option<Self> {
+        harness.settings_copy(launch_dir).filter(|copy| files.iter().any(|file| file.path == *copy)).map(Self)
     }
 
-    pub(crate) fn as_own(&self) -> cf_harness::OwnSettings<'_> {
-        match self {
-            Self::None => cf_harness::OwnSettings::None,
-            Self::Read(text) => cf_harness::OwnSettings::Read(text),
-            Self::Unread => cf_harness::OwnSettings::Unread,
+    pub(crate) fn is_in(&self, launch_dir: &Path) -> bool {
+        self.0.parent() == Some(launch_dir)
+    }
+
+    pub(crate) fn delete(&self) {
+        delete_copy(&self.0);
+    }
+}
+
+impl Drop for SettingsCopy {
+    fn drop(&mut self) {
+        self.delete();
+    }
+}
+
+fn delete_copy(copy: &Path) {
+    if let Err(err) = std::fs::remove_file(copy) {
+        if err.kind() != std::io::ErrorKind::NotFound {
+            tracing::warn!(op = "delete_settings_copy", error = %err, "board side-effect failed");
         }
+    }
+}
+
+/// Deletes each settings copy left in a launch folder (`<launches_root>/<project>/<terminal>`):
+/// by a host that was killed, or by a harness that wrote its settings as it ended. For when no
+/// terminal runs.
+pub(crate) fn delete_settings_copies<'a>(
+    launches_root: &Path,
+    harnesses: impl Iterator<Item = &'a dyn cf_harness::Harness> + Clone,
+) {
+    let folders = |of: &Path| std::fs::read_dir(of).into_iter().flatten().flatten().map(|entry| entry.path());
+    for launch_dir in folders(launches_root).flat_map(|project| folders(&project)) {
+        harnesses.clone().filter_map(|harness| harness.settings_copy(&launch_dir)).for_each(|copy| delete_copy(&copy));
     }
 }
 
@@ -52,49 +63,139 @@ pub(crate) fn make_folder(folder: &Path) -> std::io::Result<()> {
     #[cfg(unix)]
     std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
     builder.create(folder)?;
-    // A folder that was there already keeps its mode: the launch's is made private all the same.
+    // A folder that was there already lets in whom it did: the launch's is made private all the same.
     #[cfg(unix)]
     std::fs::set_permissions(folder, std::os::unix::fs::PermissionsExt::from_mode(0o700))?;
+    #[cfg(windows)]
+    windows_private::make_private(&windows_private::open_folder(folder)?)?;
     Ok(())
 }
 
-/// A launch's file, its owner's alone.
+/// A launch's file, its owner's alone before anything is written in it.
 pub(crate) fn write_file(path: &Path, contents: &str) -> std::io::Result<()> {
     if let Some(folder) = path.parent() {
         make_folder(folder)?;
     }
     let mut options = std::fs::OpenOptions::new();
-    options.write(true).create(true).truncate(true);
+    options.write(true).create(true).truncate(false);
     #[cfg(unix)]
     std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    #[cfg(windows)]
+    windows_private::to_write(&mut options);
     let mut file = options.open(path)?;
-    // A file that was there already keeps its mode: it is made private all the same.
+    // A file that was there already lets in whom it did: it is made private all the same.
     #[cfg(unix)]
     file.set_permissions(std::os::unix::fs::PermissionsExt::from_mode(0o600))?;
+    #[cfg(windows)]
+    windows_private::make_private(&file)?;
+    file.set_len(0)?;
     std::io::Write::write_all(&mut file, contents.as_bytes())
+}
+
+/// What `0o700` and `0o600` are to a launch's folder and files elsewhere.
+#[cfg(windows)]
+mod windows_private {
+    use std::fs::{File, OpenOptions};
+    use std::io;
+    use std::os::windows::fs::{MetadataExt as _, OpenOptionsExt as _};
+    use std::os::windows::io::AsRawHandle as _;
+    use std::path::Path;
+    use std::ptr;
+
+    use windows_sys::Win32::Foundation::{LocalFree, ERROR_SUCCESS, GENERIC_WRITE};
+    use windows_sys::Win32::Security::Authorization::{
+        ConvertStringSecurityDescriptorToSecurityDescriptorW, SetSecurityInfo, SDDL_REVISION_1, SE_FILE_OBJECT,
+    };
+    use windows_sys::Win32::Security::{
+        GetSecurityDescriptorDacl, ACL, DACL_SECURITY_INFORMATION, PROTECTED_DACL_SECURITY_INFORMATION,
+        PSECURITY_DESCRIPTOR,
+    };
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, READ_CONTROL, WRITE_DAC,
+    };
+
+    /// `folder` itself, a link not followed, to be [made private](make_private).
+    pub(super) fn open_folder(folder: &Path) -> io::Result<File> {
+        OpenOptions::new()
+            .access_mode(READ_CONTROL | WRITE_DAC)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(folder)
+    }
+
+    /// Opens a file to write in and to be [made private](make_private), a link not followed.
+    pub(super) fn to_write(options: &mut OpenOptions) {
+        options.access_mode(GENERIC_WRITE | READ_CONTROL | WRITE_DAC).custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+    }
+
+    /// Lets in the person, the system and administrators alone, whoever it let in before, and so
+    /// whatever is made in it where it is a folder. A link is refused: what it leads to is not the
+    /// launch's.
+    pub(super) fn make_private(opened: &File) -> io::Result<()> {
+        let its = opened.metadata()?;
+        if its.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return Err(io::Error::other("it is a link to another place"));
+        }
+        // By name and not as its owner: what an elevated host made is owned by all administrators.
+        let person = crate::desktop::session_lock::current_user_sid_string()?;
+        let within = if its.is_dir() { "OICI" } else { "" };
+        let sddl: Vec<u16> =
+            format!("D:P(A;{within};FA;;;{person})(A;{within};FA;;;SY)(A;{within};FA;;;BA)\0").encode_utf16().collect();
+        let mut sd: PSECURITY_DESCRIPTOR = ptr::null_mut();
+        // SAFETY: `sddl` is NUL-terminated UTF-16 and `sd` an out-pointer valid for this call.
+        let read = unsafe {
+            ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                sddl.as_ptr(),
+                SDDL_REVISION_1,
+                &mut sd,
+                ptr::null_mut(),
+            )
+        };
+        if read == 0 || sd.is_null() {
+            return Err(io::Error::last_os_error());
+        }
+        let made = set_dacl_of(opened, sd);
+        // SAFETY: `sd` was allocated by the conversion above and is not used again.
+        unsafe {
+            let _ = LocalFree(sd);
+        }
+        made
+    }
+
+    /// Gives `opened` the access list of `sd`, a valid descriptor, with none of its folder's.
+    fn set_dacl_of(opened: &File, sd: PSECURITY_DESCRIPTOR) -> io::Result<()> {
+        let (mut given, mut dacl, mut defaulted) = (0, ptr::null_mut::<ACL>(), 0);
+        // SAFETY: `sd` is valid, and the rest are out-pointers valid for this call.
+        if unsafe { GetSecurityDescriptorDacl(sd, &mut given, &mut dacl, &mut defaulted) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // An object with no list at all lets everyone in.
+        if given == 0 || dacl.is_null() {
+            return Err(io::Error::other("no access list was made for it"));
+        }
+        // SAFETY: the handle is open with `WRITE_DAC`, and `dacl` is inside `sd`, which outlives the call.
+        let set = unsafe {
+            SetSecurityInfo(
+                opened.as_raw_handle(),
+                SE_FILE_OBJECT,
+                DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
+                ptr::null_mut(),
+                ptr::null_mut(),
+                dacl,
+                ptr::null(),
+            )
+        };
+        // It answers with the error itself, and sets no last error.
+        if set == ERROR_SUCCESS {
+            Ok(())
+        } else {
+            Err(io::Error::from_raw_os_error(i32::from_ne_bytes(set.to_ne_bytes())))
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn the_persons_settings_are_read_whole_as_text_or_not_at_all() {
-        let tmp = tempfile::tempdir().unwrap();
-        let file = tmp.path().join("settings.json");
-        assert_eq!(OwnRead::of(None), OwnRead::None);
-        assert_eq!(OwnRead::of(Some(&file)), OwnRead::None);
-        std::fs::write(&file, r#"{"hooks":{}}"#).unwrap();
-        assert_eq!(OwnRead::of(Some(&file)), OwnRead::Read(r#"{"hooks":{}}"#.to_owned()));
-        assert_eq!(OwnRead::of(Some(&file)).as_own(), cf_harness::OwnSettings::Read(r#"{"hooks":{}}"#));
-        // Not text, past what is read, or a folder: none of it is carried.
-        std::fs::write(&file, [0x7b, 0xff, 0x7d]).unwrap();
-        assert_eq!(OwnRead::of(Some(&file)), OwnRead::Unread);
-        std::fs::write(&file, " ".repeat(OWN_SETTINGS_MOST as usize + 1)).unwrap();
-        assert_eq!(OwnRead::of(Some(&file)), OwnRead::Unread);
-        assert_eq!(OwnRead::of(Some(tmp.path())), OwnRead::Unread);
-        assert_eq!(OwnRead::Unread.as_own(), cf_harness::OwnSettings::Unread);
-    }
 
     /// The most of the role's rule agy reads whole: past 24,000 bytes its body is cut at a line
     /// (agy 1.5.29, `[GR-01]`). The role's rule is written as it is, unescaped.
@@ -132,15 +233,15 @@ mod tests {
         ]
     }
 
-    /// Every role's brief at its longest, in both channels: every role held on the team, and
-    /// `rules` filling both global-rules blocks.
+    /// Every role's brief at its longest, in both channels: `rules` filling both global-rules
+    /// blocks.
     fn worst_briefs(rules: &str) -> Vec<(cf_proto::MemberRole, cf_engine::text::Channel, String)> {
         use cf_engine::text::{self, Channel};
         use cf_proto::MemberRole;
         let mut briefs = Vec::new();
         for role in MemberRole::ALL {
             for channel in [Channel::Cli, Channel::Mcp] {
-                let brief = text::role_brief(role.word(), role, &MemberRole::ALL, channel);
+                let brief = text::role_brief(role.word(), role, channel);
                 briefs.push((role, channel, text::with_global_rules(brief, role, rules, rules)));
             }
         }
@@ -197,6 +298,7 @@ mod tests {
             conversation: Some(cf_harness::Conversation::New { name: "0b9e6c1e-7d2f-4a8b-9c3d-5e6f7a8b9c0d" }),
             via_batch_shim: false,
             pre_turn: false,
+            role_boot: None,
         }
     }
 
@@ -226,10 +328,7 @@ mod tests {
                 assert!(live.len() <= ANSWER_MOST, "{at}");
                 if said <= ANSWER_MOST {
                     assert_eq!(live, answer(&brief), "{at}");
-                    // On Windows Muse Code runs no role hook (cmd.exe quotes no word of it): it
-                    // is briefed with its first inbox there, its role file never written.
-                    let hooked = !cfg!(windows);
-                    assert_eq!((muse.briefed, role_file), (hooked, hooked), "{at}");
+                    assert!(muse.briefed && role_file, "{at}");
                 } else {
                     assert_eq!(kind, "escapes", "rules a person writes fit: {at}");
                     assert_eq!(live, answer(instead), "{at}");
@@ -329,12 +428,10 @@ mod tests {
                 for (kind, rules) in rules_kinds() {
                     for role in MemberRole::ALL {
                         for channel in [Channel::Cli, Channel::Mcp] {
-                            for (blind, custom) in [(false, false), (true, false), (false, true)] {
-                                let browser = !role.is_counsel()
-                                    && plan.launch.browser_effective == HarnessEffectiveIntegration::ConsensFlow;
-                                let desktop = !role.is_counsel()
-                                    && !blind
-                                    && plan.launch.computer_effective == HarnessEffectiveIntegration::ConsensFlow;
+                            for custom in [false, true] {
+                                let browser = plan.launch.browser_effective == HarnessEffectiveIntegration::ConsensFlow;
+                                let desktop =
+                                    plan.launch.computer_effective == HarnessEffectiveIntegration::ConsensFlow;
                                 let (mut server, mut env) = board_server();
                                 server.args.push("member".into());
                                 for (enabled, key) in [(browser, "CF4_BROWSER_USE"), (desktop, "CF4_COMPUTER_USE")] {
@@ -343,14 +440,8 @@ mod tests {
                                         server.env.push((key.into(), "consensflow".into()));
                                     }
                                 }
-                                let brief = text::role_brief_for_capabilities(
-                                    role.word(),
-                                    role,
-                                    &MemberRole::ALL,
-                                    channel,
-                                    browser,
-                                    desktop,
-                                );
+                                let brief =
+                                    text::role_brief_for_capabilities(role.word(), role, channel, browser, desktop);
                                 assert_eq!(brief.contains("Host desktop only."), desktop);
                                 let full = text::with_global_rules(brief, role, &rules, &rules);
                                 if custom {
@@ -371,7 +462,7 @@ mod tests {
                                 }
                                 let spec = harness.launch_with_capabilities(&launch, &plan.launch);
                                 let bytes = argv_bytes(&spec.program, &spec.args);
-                                let at = format!("{} {kind} {role:?} {channel:?} {browser_use:?} {computer_use:?} blind={blind} custom={custom}: {bytes}", harness.id());
+                                let at = format!("{} {kind} {role:?} {channel:?} {browser_use:?} {computer_use:?} custom={custom}: {bytes}", harness.id());
                                 assert!(bytes <= ARGV_SAFE_BOUND, "{at}");
                                 longest = longest.max(bytes);
                                 if !spec.briefed {
@@ -436,10 +527,51 @@ mod tests {
         for folder in [&launch, &launch.join("role"), &launch.join("role/.agents/rules")] {
             assert_eq!(mode(folder), 0o700, "{}", folder.display());
         }
-        // Written again over one that was open to others: its owner's alone.
+        // Written again over one that was open to others, in a folder that was: its owner's alone,
+        // with nothing left of what it held.
+        let folder = file.parent().unwrap();
+        std::fs::set_permissions(folder, std::fs::Permissions::from_mode(0o755)).unwrap();
         std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o644)).unwrap();
-        write_file(&file, "You are a worker.").unwrap();
-        assert_eq!(mode(&file), 0o600);
-        assert_eq!(std::fs::read_to_string(&file).unwrap(), "You are a worker.");
+        write_file(&file, "A chief.").unwrap();
+        assert_eq!((mode(folder), mode(&file)), (0o700, 0o600));
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "A chief.");
+    }
+
+    /// The same on Windows, over a folder and a file everyone was let in: the person, the system and
+    /// administrators alone, and nothing from the folder above. Nothing is written through a link.
+    #[cfg(windows)]
+    #[test]
+    #[allow(clippy::disallowed_methods, reason = "Windows' own programs read and set the access lists")]
+    fn a_launchs_folders_and_files_are_its_owners_alone_on_windows() {
+        let tmp = tempfile::tempdir().unwrap();
+        let run = |program: &str, args: &[&str]| {
+            let output = std::process::Command::new(program).args(args).output().unwrap();
+            let said = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+            assert!(output.status.success(), "{program}: {said} {}", String::from_utf8_lossy(&output.stderr));
+            said
+        };
+        let launch = tmp.path().join("launches");
+        let file = launch.join("devin-config.json");
+        std::fs::create_dir_all(&launch).unwrap();
+        run("icacls", &[launch.to_str().unwrap(), "/grant", "*S-1-1-0:(OI)(CI)F"]);
+        std::fs::write(&file, "what was there, longer than what is written").unwrap();
+        write_file(&file, "{}").unwrap();
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "{}");
+        for (path, within) in [(&launch, "OICI"), (&file, "")] {
+            let read = format!("(Get-Acl -LiteralPath '{}').Sddl", path.display());
+            let sddl = run("powershell", &["-NoProfile", "-NonInteractive", "-Command", &read]);
+            let list = sddl.split_once("D:").unwrap().1;
+            assert!(list.starts_with('P') && list.matches("(A;").count() == 3, "{sddl}");
+            for let_in in [";;;SY)", ";;;BA)"] {
+                assert!(list.contains(&format!("(A;{within};FA{let_in}")), "{sddl}");
+            }
+            assert!(!list.contains(";;;WD)"), "{sddl}");
+        }
+
+        let (elsewhere, link) = (tmp.path().join("elsewhere"), tmp.path().join("link"));
+        std::fs::create_dir(&elsewhere).unwrap();
+        run("cmd", &["/c", "mklink", "/J", link.to_str().unwrap(), elsewhere.to_str().unwrap()]);
+        assert!(write_file(&link.join("devin-config.json"), "{}").is_err());
+        assert_eq!(std::fs::read_dir(&elsewhere).unwrap().count(), 0);
     }
 }

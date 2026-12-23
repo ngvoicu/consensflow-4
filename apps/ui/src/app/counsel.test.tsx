@@ -460,6 +460,7 @@ describe("Counsel approval gate in ForYou", () => {
       members: [makeMember("chief", "chief"), makeMember("counsel", "counsel")],
       tasks: [],
       unreadForYou: 0,
+      defaultTeamDiffering: [],
       change: 1,
       pendingApprovals: [
         pendingMsg("m-10", "chief", "Review auth.rs before release."),
@@ -512,6 +513,7 @@ describe("Counsel in ProjectSettingsDialog", () => {
       members: [makeMember("chief", "chief"), makeMember("counsel", "counsel")],
       tasks: [],
       unreadForYou: 0,
+      defaultTeamDiffering: [],
       change: 1,
     };
     const page = await mount(<ProjectSettingsDialog bridge={bridge} board={board} onChanged={() => undefined} onClose={() => undefined} />);
@@ -533,6 +535,7 @@ describe("Counsel in ProjectSettingsDialog", () => {
       members: [makeMember("chief", "chief"), makeMember("counsel", "counsel")],
       tasks: [],
       unreadForYou: 0,
+      defaultTeamDiffering: [],
       change: 1,
     };
     const page = await mount(<ProjectSettingsDialog bridge={bridge} board={board} onChanged={() => undefined} onClose={() => undefined} />);
@@ -561,6 +564,7 @@ describe("Counsel in ProjectSettingsDialog", () => {
         members: [makeMember("chief", "chief"), ...hired.slice(0, count).map((name) => makeMember(name, "counsel"))],
         tasks: [],
         unreadForYou: 0,
+        defaultTeamDiffering: [],
         change: 1,
       };
       const page = await mount(<ProjectSettingsDialog bridge={bridge} board={board} onChanged={() => undefined} onClose={() => undefined} />);
@@ -724,6 +728,7 @@ describe("optional Session ID on Hire Counsel, and hidden on workers, edits, and
       members: [makeMember("chief", "chief"), makeMember("w1", "worker")],
       tasks: [],
       unreadForYou: 0,
+      defaultTeamDiffering: [],
       change: 1,
     };
     const hostA = hostWith("host-a", ["continue-session-id"]);
@@ -794,6 +799,7 @@ describe("optional Session ID on Hire Counsel, and hidden on workers, edits, and
       members: [chief, counsel, worker],
       tasks: [],
       unreadForYou: 0,
+      defaultTeamDiffering: [],
       change: 1,
     };
     const page = await mount(
@@ -862,6 +868,7 @@ describe("optional Session ID on Hire Counsel, and hidden on workers, edits, and
       members: [makeMember("chief", "chief")],
       tasks: [],
       unreadForYou: 0,
+      defaultTeamDiffering: [],
       change: 1,
     };
     const page = await mount(

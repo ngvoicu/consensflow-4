@@ -1,21 +1,23 @@
-//! The member's role text as standing instructions, by a hook of the harness's own that runs
-//! as a session starts: `cf4 session-role <role file>`, for Devin and Muse Code, which take
-//! no instructions for a run any other way.
+//! What `cf4 session-role` answers a harness's hook, and how a launch carries the person's own
+//! settings where its hooks would stand in for them. The hooks themselves are [`crate::hook`]'s.
 //!
-//! Each takes the hook for one run only in a way that replaces the person's own settings for
-//! that run (Devin's `--config <file>`, Muse Code's `-c hooks=<json>`), so the launch carries
-//! the person's own with it: read at each launch, never written (the owner's yes of
-//! 2026-12-03). What cannot be read as it is meant, the launch does not replace: the role
-//! is then read with the first inbox, as before.
+//! As a session starts it answers with the member's role, for the harnesses that take no
+//! instructions for a run any other way (Devin, Muse Code) or resume with the old ones (Codex).
+//! They read the answer Claude Code's hooks give (`hookSpecificOutput.additionalContext`): a word
+//! only such a hook held was answered by Devin 3000.16.11, and Muse Code 1.4.25 kept the text alone
+//! as a developer block of the session (2026-12-03).
 //!
-//! Both read the answer Claude Code's hooks give (`hookSpecificOutput.additionalContext`): a
-//! word only such a hook held was answered by Devin 3000.16.11, and Muse Code 1.4.25 kept
-//! the text alone as a developer block of the session (2026-12-03).
+//! A session that was just compacted lost what it was told of its team ([`is_compaction`]): the
+//! same hook, `--quiet` too, then hands the Chief and Counsel the whole team again (Muse Code 1.5.1
+//! gave it to its model, seen live 2026-12-22; Codex says it does, by its hooks docs). Devin runs none
+//! as it compacts, and gives its model nothing its `PostCompaction` hook prints (3000.18.2, seen
+//! live 2026-12-22): that one only tells the board, and the next turn's hands them their team.
 //!
-//! For the Chief and Counsel, `cf4 session-role --turn` delivers team changes and prompts the
-//! member to read an updated role brief (`BCC-05`). Supported hooks are Claude Code's and Muse
-//! Code's `UserPromptSubmit`, agy's `PreInvocation` and the Pi extension's `before_agent_start`.
-//! The hook makes no board requests between turns.
+//! In a turn it answers with the board's word. For the Chief and Counsel, `--turn` tells what
+//! changed of the team, and to read an updated role brief, as the turn starts (`BCC-05`). For
+//! whoever takes tasks, `--mid-turn` tells how many messages wait, after a tool call. Each is a
+//! `UserPromptSubmit` or `PostToolUse` hook, agy's `PreInvocation` or the Pi extension's own event.
+//! None asks the board anything between turns.
 //!
 //! An agy terminal has one that runs as each turn ends, `cf4 session-role --stop`
 //! ([`crate::agy::stop_answer`]), which asks no host.
@@ -23,8 +25,11 @@
 //! The board is the team member's alone, not its sub-agents'. Claude Code and Muse Code let the
 //! sub-agents of a terminal call the MCP servers of that terminal, and say whose call each is to a
 //! `PreToolUse` hook alone: `cf4 session-role --guard` denies a sub-agent's, and asks no host.
-
-use std::path::Path;
+//!
+//! Devin takes a hook for one run only in place of the person's own settings, and Claude Code a
+//! `--settings` in place of another: the launch carries the person's own with it, read at each
+//! launch and never written (the owner's yes of 2026-12-03). What cannot be read as it is meant,
+//! the launch does not replace.
 
 use serde_json::{Map, Value};
 
@@ -37,9 +42,6 @@ pub const EVENT_MOST: u64 = 1 << 20;
 /// one byte more (ConsensFlow 3, measured on Muse 1.4.14); a little under, for a Muse that
 /// counts a byte more.
 pub const ANSWER_MOST: usize = 16_000;
-
-/// The seconds a harness gives quick hooks (`SessionStart`, `UserPromptSubmit`, `PreToolUse`).
-const HOOK_SECONDS: u64 = 5;
 
 /// Default unattended tool-permission timeout in seconds (`m-5570`), matching Claude Code's
 /// documented 120s countdown for interactive `auto`/`bypassPermissions` prompts while closing the
@@ -124,6 +126,20 @@ fn object_is_helper(object: &Value) -> bool {
     false
 }
 
+/// The event a hook was handed, where it is one of the terminal's own session: none for a helper
+/// agent's, for what is no JSON, or past [`EVENT_MOST`].
+fn own_event(event: &[u8]) -> Option<Value> {
+    if event.len() as u64 > EVENT_MOST {
+        return None;
+    }
+    let event: Value = serde_json::from_slice(event).ok()?;
+    (!of_a_helper(&event)).then_some(event)
+}
+
+fn of_a_helper(event: &Value) -> bool {
+    object_is_helper(event) || event.get("payload").is_some_and(object_is_helper)
+}
+
 /// Whether `event` belongs to a helper/sub-agent spawned inside the terminal rather than the
 /// terminal's own root session. Such events must never inject role text or overwrite the pane's
 /// stored conversation ID.
@@ -131,10 +147,7 @@ pub fn is_helper_event(event: &[u8]) -> bool {
     if event.len() as u64 > EVENT_MOST {
         return false;
     }
-    let Ok(parsed) = serde_json::from_slice::<Value>(event) else {
-        return false;
-    };
-    object_is_helper(&parsed) || parsed.get("payload").is_some_and(object_is_helper)
+    serde_json::from_slice::<Value>(event).is_ok_and(|event| of_a_helper(&event))
 }
 
 /// Whether `event` is agy's `PreInvocation` for a model call after the first of a turn (its
@@ -154,33 +167,69 @@ fn invocation_after_first(event: &Value) -> bool {
     number.unwrap_or(0) > 0
 }
 
-/// What `cf4 session-role --turn` prints to hand `news` to the turn that starts (`BCC-05`). agy's
-/// `PreInvocation` (agy 1.5.30, its own hooks guide) takes injected steps alone, read strictly: an
-/// unknown key would lose them all. Claude Code's and Muse Code's `UserPromptSubmit`, and Pi's
-/// door, read Claude Code's answer. Nothing for empty news, a helper agent's event, a later model
-/// call of an agy turn, an event that is no JSON, or an answer past [`ANSWER_MOST`]: the news is
-/// then told with the next read.
-pub fn turn_answer(event: &[u8], news: &str) -> Option<String> {
-    if news.trim().is_empty() || event.len() as u64 > EVENT_MOST {
-        return None;
-    }
-    let event: Value = serde_json::from_slice(event).ok()?;
-    if object_is_helper(&event) || event.get("payload").is_some_and(object_is_helper) || invocation_after_first(&event)
-    {
-        return None;
-    }
-    let pre_invocation = ["hookEventName", "hook_event_name"]
+/// Whether `event` is agy's `PreInvocation`, before each call of its model.
+fn before_a_model_call(event: &Value) -> bool {
+    ["hookEventName", "hook_event_name"]
         .iter()
-        .any(|key| event.get(*key).and_then(Value::as_str) == Some("PreInvocation"));
-    let said = if pre_invocation {
-        serde_json::json!({ "injectSteps": [{ "systemMessage": { "systemMessage": news } }] })
+        .any(|key| event.get(*key).and_then(Value::as_str) == Some("PreInvocation"))
+}
+
+/// The answer that adds `text` to what the model reads. agy's `PreInvocation` (agy 1.5.30, its own
+/// hooks guide) takes injected steps alone, read strictly: an unknown key would lose them all. The
+/// others, and Pi's door, read Claude Code's answer, which names the event it is for (`answers`).
+fn adding(event: &Value, answers: &str, text: &str) -> String {
+    if before_a_model_call(event) {
+        serde_json::json!({ "injectSteps": [{ "systemMessage": { "systemMessage": text } }] })
     } else {
-        serde_json::json!({
-            "hookSpecificOutput": { "hookEventName": "UserPromptSubmit", "additionalContext": news }
-        })
+        serde_json::json!({ "hookSpecificOutput": { "hookEventName": answers, "additionalContext": text } })
     }
-    .to_string();
+    .to_string()
+}
+
+/// What `cf4 session-role --turn` prints to hand `news` to the turn that starts (`BCC-05`). Nothing
+/// for empty news, a helper agent's event, a later model call of an agy turn, an event that is no
+/// JSON, or an answer past [`ANSWER_MOST`]: the news is then told with the next read.
+pub fn turn_answer(event: &[u8], news: &str) -> Option<String> {
+    let event = own_event(event)?;
+    if news.trim().is_empty() || invocation_after_first(&event) {
+        return None;
+    }
+    let said = adding(&event, "UserPromptSubmit", news);
     (said.len() <= ANSWER_MOST).then_some(said)
+}
+
+/// Whether `event` is for a step inside a turn of the terminal's own agent: after a tool call, or
+/// before a model call of agy's past the turn's first. The only events [`mid_turn_answer`] answers,
+/// and so the only ones to ask the host how many messages wait for.
+pub fn is_mid_turn(event: &[u8]) -> bool {
+    own_event(event).is_some_and(|event| within_a_turn(&event))
+}
+
+/// What the harness calls the tool call a hook's `event` is of, where it names it.
+pub fn tool_call_id(event: &[u8]) -> Option<String> {
+    let event = own_event(event)?;
+    event.get("tool_use_id")?.as_str().filter(|id| !id.is_empty()).map(str::to_owned)
+}
+
+fn within_a_turn(event: &Value) -> bool {
+    !before_a_model_call(event) || invocation_after_first(event)
+}
+
+/// What an agent at work is told of the messages that wait: how many there are and never what they
+/// say. None where none wait.
+pub fn mid_turn_text(count: u64) -> Option<String> {
+    match count {
+        0 => None,
+        1 => Some("1 new message waits for you. End your turn at the next safe step to read it.".to_owned()),
+        _ => Some(format!("{count} new messages wait for you. End your turn at the next safe step to read them.")),
+    }
+}
+
+/// What `cf4 session-role --mid-turn` prints where `count` messages wait: nothing for none, or for
+/// an event of no such step ([`is_mid_turn`]).
+pub fn mid_turn_answer(event: &[u8], count: u64) -> Option<String> {
+    let event = own_event(event).filter(within_a_turn)?;
+    Some(adding(&event, "PostToolUse", &mid_turn_text(count)?))
 }
 
 /// What `cf4 session-role --guard` prints before a call of one of the board's tools: that it is
@@ -254,20 +303,14 @@ pub fn permission_timeout_answer(event: &[u8], timeout_secs: u64) -> Option<Stri
 /// payload (`SessionStart`, Codex `notify`, etc.), ignoring malformed payloads, oversized input,
 /// invalid IDs, and helper/sub-agent events.
 pub fn session_id_of(event: &[u8]) -> Option<String> {
-    if event.len() as u64 > EVENT_MOST {
-        return None;
-    }
-    let parsed: Value = serde_json::from_slice(event).ok()?;
-    if object_is_helper(&parsed) || parsed.get("payload").is_some_and(object_is_helper) {
-        return None;
-    }
+    let event = own_event(event)?;
     let read = |object: &Value| {
         SESSION_ID_KEYS.iter().find_map(|key| {
             let id = object.get(*key).and_then(Value::as_str)?.trim();
             valid_session_id(id).then(|| id.to_owned())
         })
     };
-    read(&parsed).or_else(|| read(parsed.get("payload")?))
+    read(&event).or_else(|| read(event.get("payload")?))
 }
 
 /// What the hook prints for the event it was handed: the role's answer for a session of the
@@ -279,144 +322,36 @@ pub fn session_id_of(event: &[u8]) -> Option<String> {
 /// it, with the user's global rules) is answered with `instead`, a short pointer to where the
 /// agent reads its role: never an answer its harness refuses (`GR-06`).
 pub fn answer_to(event: &[u8], role: &str, instead: &str) -> Option<String> {
-    if role.trim().is_empty() || event.len() as u64 > EVENT_MOST {
+    if role.trim().is_empty() {
         return None;
     }
-    let event: Value = serde_json::from_slice(event).ok()?;
-    let starts = event.get("hook_event_name").and_then(Value::as_str) == Some("SessionStart");
-    if !starts || object_is_helper(&event) || event.get("payload").is_some_and(object_is_helper) {
+    start_answer(event, role).or_else(|| start_answer(event, instead))
+}
+
+/// What the hook prints to give `text` to a session of the terminal's own as it starts, comes back,
+/// is cleared or compacted. Nothing for any other event ([`answer_to`]), for no text, or for an
+/// answer past [`ANSWER_MOST`].
+pub fn start_answer(event: &[u8], text: &str) -> Option<String> {
+    if !starts_a_session(&own_event(event)?) || text.trim().is_empty() {
         return None;
     }
-    let said = answer(role);
-    if said.len() <= ANSWER_MOST {
-        return Some(said);
-    }
-    let instead = answer(instead);
-    (instead.len() <= ANSWER_MOST).then_some(instead)
+    Some(answer(text)).filter(|said| said.len() <= ANSWER_MOST)
 }
 
-/// The hook's command, as a shell reads it: this launch's `cf4`, and the role's file.
-pub fn command(cf4: &Path, role_file: &Path) -> String {
-    format!(
-        "{} session-role {}",
-        crate::sh_quoted(&cf4.to_string_lossy()),
-        crate::sh_quoted(&role_file.to_string_lossy())
-    )
+fn starts_a_session(event: &Value) -> bool {
+    event.get("hook_event_name").and_then(Value::as_str) == Some("SessionStart")
 }
 
-/// Quiet session-ID capture command (`cf4 session-role --quiet`), quoted as [`hook_command`]
-/// quotes it.
-pub fn capture_command(cf4: &Path, windows: bool) -> Option<String> {
-    hook_command(cf4, windows, "--quiet")
-}
-
-/// The command that hands a turn what changed of its team as it starts (`cf4 session-role
-/// --turn`, `BCC-05`), quoted as [`hook_command`] quotes it.
-pub fn turn_command(cf4: &Path, windows: bool) -> Option<String> {
-    hook_command(cf4, windows, "--turn")
-}
-
-/// The command agy runs as a turn ends (`cf4 session-role --stop`, `ITR-04`), quoted as
-/// [`hook_command`] quotes it.
-pub fn stop_command(cf4: &Path, windows: bool) -> Option<String> {
-    hook_command(cf4, windows, "--stop")
-}
-
-/// `cf4 session-role <switch>` as a hook's shell reads it: single-quoted for POSIX shells or
-/// double-quoted for Windows `cmd /s /c` (refusing `"` or `%`, which `cmd.exe` interprets even
-/// inside double quotes).
-fn hook_command(cf4: &Path, windows: bool, switch: &str) -> Option<String> {
-    let raw = cf4.to_string_lossy();
-    if windows {
-        if raw.contains(['"', '%']) {
-            return None;
-        }
-        Some(format!("\"{raw}\" session-role {switch}"))
-    } else {
-        Some(format!("{} session-role {switch}", crate::sh_quoted(&raw)))
-    }
-}
-
-/// The hook's group, as both harnesses read a SessionStart hook.
-pub fn group(cf4: &Path, role_file: &Path) -> Value {
-    shell_group("", command(cf4, role_file))
-}
-
-/// Quiet SessionStart hook group (captures the session ID without printing a role brief), its
-/// command quoted as [`capture_command`] quotes it; none where `cf4`'s path cannot be quoted
-/// for Windows `cmd.exe`.
-pub fn quiet_group(cf4: &Path, windows: bool) -> Option<Value> {
-    capture_command(cf4, windows).map(|command| shell_group("", command))
-}
-
-/// The turn's hook group (`UserPromptSubmit`), its command quoted as [`turn_command`] quotes it;
-/// none where `cf4`'s path cannot be quoted for Windows `cmd.exe`.
-pub fn turn_group(cf4: &Path, windows: bool) -> Option<Value> {
-    turn_command(cf4, windows).map(|command| shell_group("", command))
-}
-
-/// The hook group (`PreToolUse`) that keeps the board's tools, those `board_tools` matches as the
-/// harness names them, from sub-agents ([`pre_tool_use_answer`]), its command quoted as
-/// [`hook_command`] quotes it; none where `cf4`'s path cannot be quoted for Windows `cmd.exe`.
-pub fn guard_group(cf4: &Path, windows: bool, board_tools: &str) -> Option<Value> {
-    hook_command(cf4, windows, "--guard").map(|command| shell_group(board_tools, command))
-}
-
-/// The hook group (`PermissionRequest`) that bounds unattended Claude Code tool permission prompts
-/// (`m-5570`) in shell form (POSIX) with [`PERMISSION_HOOK_TIMEOUT_SECS`].
-pub fn permission_timeout_group(cf4: &Path, windows: bool) -> Option<Value> {
-    hook_command(cf4, windows, "--permission-timeout")
-        .map(|command| shell_group_with_timeout("", command, PERMISSION_HOOK_TIMEOUT_SECS))
-}
-
-/// A hook group that runs `command` through the harness's shell, for what `matcher` matches.
-fn shell_group(matcher: &str, command: String) -> Value {
-    shell_group_with_timeout(matcher, command, HOOK_SECONDS)
-}
-
-fn shell_group_with_timeout(matcher: &str, command: String, timeout_secs: u64) -> Value {
-    serde_json::json!({
-        "matcher": matcher,
-        "hooks": [{ "type": "command", "command": command, "timeout": timeout_secs }],
-    })
-}
-
-/// Quiet SessionStart hook group in Claude Code's exec form: `cf4` is run as it is, with its
-/// words as arguments, and no shell reads either (PowerShell or Git Bash on Windows alike), so
-/// that a path with a space, `"` or `%` in it needs no quoting.
-pub fn exec_quiet_group(cf4: &Path) -> Value {
-    exec_group("", cf4, "--quiet")
-}
-
-/// The turn's hook group in Claude Code's exec form, as [`exec_quiet_group`] is.
-pub fn exec_turn_group(cf4: &Path) -> Value {
-    exec_group("", cf4, "--turn")
-}
-
-/// The board's guard ([`guard_group`]) in Claude Code's exec form, as [`exec_quiet_group`] is.
-pub fn exec_guard_group(cf4: &Path, board_tools: &str) -> Value {
-    exec_group(board_tools, cf4, "--guard")
-}
-
-/// The unattended tool-permission timeout hook ([`permission_timeout_group`]) in Claude Code's exec
-/// form on Windows (`m-5570`), with [`PERMISSION_HOOK_TIMEOUT_SECS`].
-pub fn exec_permission_timeout_group(cf4: &Path) -> Value {
-    exec_group_with_timeout("", cf4, "--permission-timeout", PERMISSION_HOOK_TIMEOUT_SECS)
-}
-
-fn exec_group(matcher: &str, cf4: &Path, switch: &str) -> Value {
-    exec_group_with_timeout(matcher, cf4, switch, HOOK_SECONDS)
-}
-
-fn exec_group_with_timeout(matcher: &str, cf4: &Path, switch: &str, timeout_secs: u64) -> Value {
-    serde_json::json!({
-        "matcher": matcher,
-        "hooks": [{
-            "type": "command",
-            "command": cf4.to_string_lossy(),
-            "args": ["session-role", switch],
-            "timeout": timeout_secs,
-        }],
+/// Whether `event` says the terminal's own session was just compacted: a `SessionStart` whose
+/// `source` is `compact`, Devin's `PostCompaction`, or Pi's door saying so (`compacted`). agy says
+/// it nowhere: by its own hooks guide (1.6.2), its `SessionStart` is a new conversation's alone and
+/// names no source.
+pub fn is_compaction(event: &[u8]) -> bool {
+    own_event(event).is_some_and(|event| {
+        let source = event.get("source").and_then(Value::as_str);
+        (starts_a_session(&event) && source == Some("compact"))
+            || event.get("hook_event_name").and_then(Value::as_str) == Some("PostCompaction")
+            || event.get("compacted").and_then(Value::as_bool) == Some(true)
     })
 }
 
@@ -429,6 +364,9 @@ pub fn own_object(own: OwnSettings<'_>, commented: bool) -> Option<Map<String, V
         OwnSettings::Unread => None,
         OwnSettings::Read(text) => {
             let text = if commented { uncommented(text) } else { text.to_owned() };
+            if commented && text.trim().is_empty() {
+                return Some(Map::new());
+            }
             match serde_json::from_str(&text).ok()? {
                 Value::Object(settings) => Some(settings),
                 _ => None,
@@ -608,21 +546,53 @@ mod tests {
         assert_eq!(answer_to(stop.as_bytes(), &past, INSTEAD), None);
     }
 
+    /// A compaction is told by a `SessionStart` of the terminal's own whose source says so, by
+    /// Devin's `PostCompaction`, or by Pi's door: not by another start, another event, or a helper agent's.
     #[test]
-    fn the_hook_is_this_launchs_cf4_with_the_roles_file_each_quoted() {
-        assert_eq!(
-            command(Path::new("/Applications/ConsensFlow 4.app/cf4"), Path::new("/launch/it's/role.md")),
-            r"'/Applications/ConsensFlow 4.app/cf4' session-role '/launch/it'\''s/role.md'"
-        );
-        let group = group(Path::new("/bin/cf4"), Path::new("/launch/w1/role.md"));
-        assert_eq!(
-            group,
-            json!({ "matcher": "", "hooks": [{ "type": "command", "command": "'/bin/cf4' session-role '/launch/w1/role.md'", "timeout": 5 }] })
-        );
+    fn a_compaction_is_told_from_every_other_event() {
+        let start = |source: &str| json!({ "hook_event_name": "SessionStart", "source": source, "session_id": "s-1" });
+        for event in [
+            start("compact"),
+            json!({ "hook_event_name": "PostCompaction", "summary": "s", "session_id": "d-1" }),
+            json!({ "session_id": "pi-1", "compacted": true }),
+            json!({ "compacted": true }),
+        ] {
+            assert!(is_compaction(event.to_string().as_bytes()), "{event}");
+        }
+        let mut helper = start("compact");
+        helper["agent_id"] = json!("a-1");
+        for event in [
+            start("startup"),
+            start("resume"),
+            start("clear"),
+            helper,
+            json!({ "hook_event_name": "SessionStart", "session_id": "s-1" }),
+            json!({ "hook_event_name": "UserPromptSubmit", "source": "compact", "session_id": "s-1" }),
+            json!({ "hook_event_name": "PreCompact", "trigger": "manual", "session_id": "d-1" }),
+            json!({ "hookEventName": "SessionStart", "conversationId": "agy-1" }),
+            json!({ "session_id": "pi-1", "compacted": false }),
+            json!({ "session_id": "pi-1", "compacted": "true" }),
+            json!({ "session_id": "s-2", "agent_id": "a-1", "compacted": true }),
+        ] {
+            assert!(!is_compaction(event.to_string().as_bytes()), "{event}");
+        }
+        assert!(!is_compaction(b"not json") && !is_compaction(b""));
     }
 
-    /// Only the hooks of the person's settings, with the board's `groups` in them, as a launch
-    /// carries them (Muse Code's `run_hooks`).
+    /// The team handed to a compacted session fits what a hook may print, or is not handed at all.
+    #[test]
+    fn a_start_is_answered_with_a_text_that_fits_and_with_nothing_past_it() {
+        let start = json!({ "hook_event_name": "SessionStart", "source": "compact", "session_id": "s-1" }).to_string();
+        let room = ANSWER_MOST - answer("").len();
+        assert_eq!(start_answer(start.as_bytes(), &"a".repeat(room)).map(|said| said.len()), Some(ANSWER_MOST));
+        assert_eq!(start_answer(start.as_bytes(), &"a".repeat(room + 1)), None);
+        assert_eq!(start_answer(start.as_bytes(), " \n"), None);
+        // agy's own answer to its start is another: none is given.
+        assert_eq!(start_answer(br#"{"hookEventName":"SessionStart","conversationId":"c1"}"#, "news"), None);
+    }
+
+    /// The hooks of the person's settings, with the board's `groups` in them, as a launch carries
+    /// them.
     fn hooks_only_with(
         own: OwnSettings<'_>,
         groups: Vec<(&str, Value)>,
@@ -731,25 +701,50 @@ mod tests {
     }
 
     #[test]
-    fn the_turns_hook_runs_cf4_session_role_turn_in_each_form() {
-        let posix = turn_group(Path::new("/Applications/ConsensFlow 4.app/it's/cf4"), false).unwrap();
+    fn a_word_within_a_turn_says_how_many_messages_wait_and_nothing_of_them() {
+        const ONE: &str = "1 new message waits for you. End your turn at the next safe step to read it.";
+        const THREE: &str = "3 new messages wait for you. End your turn at the next safe step to read them.";
+        assert_eq!([0, 1, 3].map(mid_turn_text), [None, Some(ONE.to_owned()), Some(THREE.to_owned())]);
+
+        let said = |event: &Value, count| {
+            let event = event.to_string();
+            assert!(is_mid_turn(event.as_bytes()), "{event}");
+            let said = mid_turn_answer(event.as_bytes(), count).unwrap();
+            serde_json::from_str::<Value>(&said).unwrap()
+        };
+        // After a tool call, and as Pi's door asks: with its session alone, or with nothing.
+        for event in [
+            json!({ "hook_event_name": "PostToolUse", "session_id": "s-1", "tool_name": "Bash", "agent_id": null }),
+            json!({ "session_id": "pi-1" }),
+            json!({}),
+        ] {
+            assert_eq!(
+                said(&event, 1),
+                json!({ "hookSpecificOutput": { "hookEventName": "PostToolUse", "additionalContext": ONE } }),
+                "{event}"
+            );
+            assert_eq!(mid_turn_answer(event.to_string().as_bytes(), 0), None);
+        }
+        // agy says it before a later model call of the turn, and leaves the first to the turn's own.
+        let agy = |number: Value| json!({ "hookEventName": "PreInvocation", "conversationId": "c1", "invocationNum": number });
         assert_eq!(
-            posix,
-            json!({ "matcher": "", "hooks": [{
-                "type": "command",
-                "command": r"'/Applications/ConsensFlow 4.app/it'\''s/cf4' session-role --turn",
-                "timeout": HOOK_SECONDS,
-            }] })
+            said(&agy(json!(2)), 3),
+            json!({ "injectSteps": [{ "systemMessage": { "systemMessage": THREE } }] })
         );
-        assert_eq!(
-            turn_command(Path::new(r"C:\Program Files\ConsensFlow 4\cf4.exe"), true).as_deref(),
-            Some(r#""C:\Program Files\ConsensFlow 4\cf4.exe" session-role --turn"#)
-        );
-        assert_eq!(turn_group(Path::new(r"C:\bad%PATH%\cf4.exe"), true), None);
-        assert_eq!(
-            exec_turn_group(Path::new(r"C:\odd%PATH%\cf4.exe"))["hooks"][0]["args"],
-            json!(["session-role", "--turn"])
-        );
+        // Nothing for a turn's start, a helper agent's step, or what is no JSON.
+        for event in [
+            agy(json!(0)).to_string(),
+            agy(Value::Null).to_string(),
+            json!({ "hook_event_name": "PostToolUse", "session_id": "s-1", "agent_id": "a-1" }).to_string(),
+            json!({ "hookEventName": "PreInvocation", "conversationId": "child", "rootConversationId": "root",
+                "invocationNum": 2 })
+            .to_string(),
+            "not json".to_owned(),
+            String::new(),
+        ] {
+            assert!(!is_mid_turn(event.as_bytes()), "{event}");
+            assert_eq!(mid_turn_answer(event.as_bytes(), 1), None, "{event}");
+        }
     }
 
     /// The events as Claude Code 2.1.347 and Muse Code 1.4.28 handed them (2026-12-15), before a
@@ -786,24 +781,6 @@ mod tests {
         for event in ["", "not json", "{}", oversized.as_str()] {
             assert_eq!(pre_tool_use_answer(event.as_bytes()), None, "{:.40}", event);
         }
-    }
-
-    #[test]
-    fn the_guards_hook_runs_for_the_boards_tools_alone_in_each_form() {
-        let hook = |command: &str| json!({ "type": "command", "command": command, "timeout": HOOK_SECONDS });
-        assert_eq!(
-            guard_group(Path::new("/a b/cf4"), false, "^mcp__cf-board__"),
-            Some(json!({ "matcher": "^mcp__cf-board__", "hooks": [hook("'/a b/cf4' session-role --guard")] }))
-        );
-        assert_eq!(
-            guard_group(Path::new(r"C:\a b\cf4.exe"), true, "^mcp__cf-board__"),
-            Some(json!({ "matcher": "^mcp__cf-board__", "hooks": [hook(r#""C:\a b\cf4.exe" session-role --guard"#)] }))
-        );
-        assert_eq!(guard_group(Path::new(r"C:\bad%PATH%\cf4.exe"), true, "^mcp__cf-board__"), None);
-        let exec = exec_guard_group(Path::new(r"C:\odd%PATH%\cf4.exe"), "^mcp__cf-board__");
-        assert_eq!(exec["matcher"], "^mcp__cf-board__");
-        assert_eq!(exec["hooks"][0]["command"], r"C:\odd%PATH%\cf4.exe");
-        assert_eq!(exec["hooks"][0]["args"], json!(["session-role", "--guard"]));
     }
 
     #[test]
@@ -853,57 +830,6 @@ mod tests {
             ),
             None
         );
-    }
-
-    #[test]
-    fn capture_command_quotes_posix_and_windows_paths_safely() {
-        assert_eq!(
-            capture_command(Path::new("/Applications/ConsensFlow 4.app/it's/cf4"), false).as_deref(),
-            Some(r"'/Applications/ConsensFlow 4.app/it'\''s/cf4' session-role --quiet")
-        );
-        assert_eq!(
-            capture_command(Path::new(r"C:\Program Files\ConsensFlow 4\cf4.exe"), true).as_deref(),
-            Some(r#""C:\Program Files\ConsensFlow 4\cf4.exe" session-role --quiet"#)
-        );
-        assert_eq!(capture_command(Path::new(r"C:\bad%PATH%\cf4.exe"), true), None);
-        assert_eq!(capture_command(Path::new("C:\\bad\"quote\\cf4.exe"), true), None);
-    }
-
-    #[test]
-    fn the_quiet_group_quotes_its_command_as_the_capture_command_does() {
-        let command = |group: Value| group["hooks"][0]["command"].as_str().map(str::to_owned);
-        let posix = quiet_group(Path::new("/Applications/ConsensFlow 4.app/it's/cf4"), false).unwrap();
-        assert_eq!(posix["matcher"], "");
-        assert_eq!(posix["hooks"][0]["type"], "command");
-        assert_eq!(posix["hooks"][0]["timeout"], HOOK_SECONDS);
-        assert_eq!(
-            command(posix).as_deref(),
-            Some(r"'/Applications/ConsensFlow 4.app/it'\''s/cf4' session-role --quiet")
-        );
-        let windows = quiet_group(Path::new(r"C:\Program Files\ConsensFlow 4\cf4.exe"), true).unwrap();
-        assert_eq!(
-            command(windows).as_deref(),
-            Some(r#""C:\Program Files\ConsensFlow 4\cf4.exe" session-role --quiet"#)
-        );
-        // What `cmd.exe` would read otherwise than meant: no group at all.
-        assert_eq!(quiet_group(Path::new(r"C:\bad%PATH%\cf4.exe"), true), None);
-        assert_eq!(quiet_group(Path::new("C:\\bad\"quote\\cf4.exe"), true), None);
-    }
-
-    #[test]
-    fn the_exec_form_quiet_group_names_cf4_as_it_is_with_its_words_apart() {
-        for raw in [r"C:\Program Files\ConsensFlow 4\cf4.exe", r"C:\odd%PATH%\cf4.exe", "C:\\odd\"quote\\cf4.exe"] {
-            assert_eq!(
-                exec_quiet_group(Path::new(raw)),
-                json!({ "matcher": "", "hooks": [{
-                    "type": "command",
-                    "command": raw,
-                    "args": ["session-role", "--quiet"],
-                    "timeout": HOOK_SECONDS,
-                }] }),
-                "{raw}"
-            );
-        }
     }
 
     /// `m-5570`: unattended tool-permission timeout answers tool prompts (main session and
@@ -990,21 +916,5 @@ mod tests {
         ] {
             assert_eq!(permission_timeout_answer(skipped.as_bytes(), 120), None, "{skipped}");
         }
-
-        // Group builders carry the 135s hook timeout (> 120s wait).
-        let posix = permission_timeout_group(Path::new("/a b/cf4"), false).unwrap();
-        assert_eq!(posix["matcher"], "");
-        assert_eq!(posix["hooks"][0]["command"], "'/a b/cf4' session-role --permission-timeout");
-        assert_eq!(posix["hooks"][0]["timeout"], PERMISSION_HOOK_TIMEOUT_SECS);
-        let win = exec_permission_timeout_group(Path::new(r"C:\Program Files\CF4\cf4.exe"));
-        assert_eq!(
-            win,
-            json!({ "matcher": "", "hooks": [{
-                "type": "command",
-                "command": r"C:\Program Files\CF4\cf4.exe",
-                "args": ["session-role", "--permission-timeout"],
-                "timeout": PERMISSION_HOOK_TIMEOUT_SECS,
-            }] })
-        );
     }
 }

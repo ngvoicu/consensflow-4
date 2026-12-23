@@ -11,7 +11,7 @@
 # - Hard-pins upstream commit e00ed7ab4b53e5dbbe2a01600783b33ca97fbd29 (v1.4.1) and verifies its
 #   SHA-256 checksum strictly before extracting (failing closed on any mismatch).
 # - Applies `scripts/patches/agent-desktop-v1.4.1.patch` strictly (zero fuzz) to remove the
-#   unscoped macOS `stop_legacy_command_hosts()` SIGKILL sweep, add CF4 patch revision 4 desktop
+#   unscoped macOS `stop_legacy_command_hosts()` SIGKILL sweep, add CF4 patch revision 5 desktop
 #   safety features (`safe-find-stdin`, `target-verify`, `contained-screenshot`, `guarded-input`,
 #   plus `CF4_DESKTOP_WINDOW_GEOMETRY` list-windows scale enrichment), and embed Apache-2.0
 #   Section 4(b) modification notices.
@@ -151,7 +151,7 @@ fi
 
 # Belt-and-suspenders post-patch audit: the legacy process sweep and its libc::kill stay removed,
 # the release guard posts only through the PID route (never a global HID tap), and every CF4 patch
-# revision 4 capability is present.
+# revision 5 capability is present.
 audit_failed() {
     echo "build-agent-desktop.sh: post-patch check failed: $1" >&2
     exit 1
@@ -167,7 +167,7 @@ if grep -Eq '^[[:space:]]*agent_desktop_macos::stop_legacy_command_hosts\(' "$SR
 fi
 forbid_text crates/macos/src/system/process/legacy_host.rs 'libc::kill'
 forbid_text crates/macos/src/system/release_guard.rs 'CGEventTapLocation'
-require_text crates/core/src/commands/version.rs '"cf4PatchRevision": 4'
+require_text crates/core/src/commands/version.rs '"cf4PatchRevision": 5'
 require_text src/cli_args/mod.rs 'name-stdin'
 require_text crates/core/src/commands/screenshot.rs 'CF4_DESKTOP_SCOPED_SCREENSHOT'
 require_text crates/macos/src/system/screenshot.rs 'run_with_deadline_in_current_group'
@@ -284,7 +284,7 @@ if (
     doc.get("ok") is not True
     or doc.get("command") != "version"
     or data.get("version") != want_version
-    or data.get("cf4PatchRevision") != 4
+    or data.get("cf4PatchRevision") != 5
     or got != want
 ):
     sys.exit(f"build-agent-desktop.sh: unexpected version capabilities from built binary: {doc!r}")
@@ -309,7 +309,7 @@ if [ -n "$OUT_MANIFEST" ]; then
   "schemaVersion": 1,
   "cf4Reviewed": true,
   "macLegacySweepRemoved": true,
-  "cf4PatchRevision": 4,
+  "cf4PatchRevision": 5,
   "features": $FEATURES,
   "sha256": "$OUT_SHA"
 }

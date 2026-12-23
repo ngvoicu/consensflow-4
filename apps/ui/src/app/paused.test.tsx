@@ -44,6 +44,7 @@ const board = (paused: boolean): BoardView => ({
   members: [chiefMember],
   tasks: [],
   unreadForYou: 0,
+  defaultTeamDiffering: [],
   change: 1,
 });
 

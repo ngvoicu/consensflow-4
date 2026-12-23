@@ -3,33 +3,11 @@
 use super::*;
 
 #[test]
-fn a_coordinator_is_told_only_of_the_roles_its_team_holds_and_when_to_ask_for_each() {
-    let held = [MemberRole::Chief, MemberRole::Worker, MemberRole::Advisor, MemberRole::Tester];
-    let available = |brief: &str| -> Vec<String> {
-        let at = brief.find("## Available roles\n").expect("an available roles section");
-        let section = &brief[at + "## Available roles\n".len()..];
-        let section = &section[..section.find("\n## ").unwrap_or(section.len())];
-        section.lines().filter(|line| !line.is_empty()).map(str::to_owned).collect()
-    };
-    let role = MemberRole::Chief;
-    let brief = text::role_brief("coord", role, &held, text::Channel::Cli);
-    assert_eq!(
-        available(&brief),
-        [
-            "- Worker — Implementation, fixes, integration and docs.",
-            "- Architect / Advisor — Research and advice are read-only by default. Writes design files only when asked.",
-            "- Tester — Integration, regression and verification.",
-        ],
-        "{brief}"
-    );
-    assert!(!brief.contains("- Advisor —") && !brief.contains("- Reviewer —") && !brief.contains('{'), "{brief}");
-    // With nobody to give work to, the Chief is told to handle it directly.
-    let alone = text::role_brief("chief", MemberRole::Chief, &[MemberRole::Chief], text::Channel::Cli);
-    assert_eq!(available(&alone), ["No delegatable team roles are staffed yet — handle work directly."], "{alone}");
+fn each_taking_role_opens_with_its_own_prompt_and_asks_on_the_board() {
     // Each role that takes tasks opens with its own prompt, asks on the board when blocked, and is
     // given no shared-folder or Git rule.
     for role in MemberRole::TAKING {
-        let brief = text::role_brief(role.word(), role, &[], text::Channel::Cli);
+        let brief = text::role_brief(role.word(), role, text::Channel::Cli);
         let opening = brief.lines().next().unwrap();
         assert!(
             opening.starts_with(&format!("You are **@{}**, ", role.word())) && opening.ends_with(" on this project."),
@@ -158,6 +136,39 @@ fn a_member_is_changed_by_the_person_alone_and_keeps_who_it_is() {
         demo.board.member_change(&you, &demo.project, "nobody", "pi", None, &[]),
         Err(BoardError::NotFound(_))
     ));
+}
+
+/// A Save of what a member runs on takes no task begun out of its conversation, and keeps a
+/// standing seat's own for its history when it goes to another harness.
+#[test]
+fn a_member_changed_keeps_its_begun_tasks_and_its_history() {
+    let demo = demo();
+    let (you, ledger) = (Caller::Person, demo.board.ledger());
+    let (w1, chief) = (member_of(&demo.worker).id, member_of(&demo.chief).id);
+    let task = given(&demo);
+    demo.board.inbox(&demo.worker, &demo.project).unwrap();
+    ledger.conversation_set(w1, Some(task.id), "pi", "task-1", 5).unwrap();
+    ledger.conversation_launched(w1, Some(task.id), Some("m-1"), None, 5).unwrap();
+    let before = (ledger.conversation_active(w1, Some(task.id)).unwrap(), ledger.messages_of(demo.project.id).unwrap());
+    for (harness, model) in [("codex", "small"), ("codex", "large"), ("pi", "m-2")] {
+        let change = demo.board.member_change(&you, &demo.project, "w1", harness, Some(model), &[]).unwrap();
+        assert_eq!((change.harness.as_str(), change.model.as_deref()), (harness, Some(model)));
+        let after =
+            (ledger.conversation_active(w1, Some(task.id)).unwrap(), ledger.messages_of(demo.project.id).unwrap());
+        assert_eq!(after, before);
+    }
+    assert!(ledger.earlier_conversations(w1).unwrap().is_empty());
+
+    ledger.conversation_set(chief, None, "pi", "own-1", 5).unwrap();
+    ledger.conversation_launched(chief, None, Some("m-1"), Some("high"), 5).unwrap();
+    demo.board.member_change(&you, &demo.project, "chief", "pi", Some("m-2"), &[]).unwrap();
+    assert_eq!(ledger.conversation_of(chief, None).unwrap(), Some(("pi".into(), "own-1".into())));
+    demo.board.member_change(&you, &demo.project, "chief", "codex", None, &[]).unwrap();
+    assert_eq!(ledger.conversation_of(chief, None).unwrap(), None);
+    let kept = ledger.earlier_conversations(chief).unwrap();
+    let [kept] = &kept[..] else { panic!("{kept:?}") };
+    assert_eq!((kept.harness.as_str(), kept.name.as_deref(), kept.task_id), ("pi", Some("own-1"), None));
+    assert_eq!((kept.model.as_deref(), kept.effort.as_deref(), kept.cut), (Some("m-1"), Some("high"), false));
 }
 
 #[test]

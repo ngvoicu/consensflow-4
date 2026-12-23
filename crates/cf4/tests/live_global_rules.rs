@@ -22,14 +22,6 @@ fn add_chief(scene: &Scene, harness: &str) {
     scene.cf4(&["project", "add", "--harness", harness]);
 }
 
-fn messages(scene: &Scene) -> Vec<MessageView> {
-    let output = scene.cf4(&["--json", "messages", "--all"]);
-    let BoardReply::LogPage { messages, .. } = serde_json::from_str(&output).unwrap() else {
-        panic!("unexpected message log: {output}");
-    };
-    messages
-}
-
 fn wait_for_chief<T>(
     scene: &Scene,
     id: &str,
@@ -92,12 +84,8 @@ fn live_rules(harness: Arc<dyn Harness>) {
     // Claude needs an already-trusted workspace. As in live_roles, use a temporary worktree
     // of this project, with every host file and the socket under the Scene's temporary root.
     let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..").canonicalize().unwrap();
-    let mut scene = Scene::make((id == "claude").then_some(repo.as_path()), |root| {
-        let process = Env::from_process();
-        let mut env = Env::from_pairs(process.iter().filter(|(name, _)| !name.to_string_lossy().starts_with("CF4_")));
-        env.set("CONSENSFLOW4_HOME", root.join("cf4-home"));
-        Host::start_with(root, harness, env)
-    });
+    let mut scene =
+        Scene::make((id == "claude").then_some(repo.as_path()), |root| Host::start_with(root, harness, live_env(root)));
     scene.cf4(&["rules", "set", "all", &rule("PLUM-42")]);
     add_chief(&scene, id);
 

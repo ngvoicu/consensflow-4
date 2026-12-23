@@ -224,7 +224,7 @@ async fn board_call(
     let request =
         HostRequest::Board { member: None, project: project.map(str::to_owned), call, session: None, op_id: None };
     match session.request_timeout(request, timeout).await {
-        Ok(HostResponse::Board { reply }) => Ok(*reply),
+        Ok(HostResponse::Board { reply, .. }) => Ok(*reply),
         Ok(HostResponse::Error { message, .. }) => Err(message),
         Ok(_) => Err("the host gave an unexpected answer".to_owned()),
         Err(SessionError::Timeout(_)) => Err(format!("no answer within {}s", timeout.as_secs())),

@@ -657,7 +657,7 @@ async fn oe07_mcp_counsel_and_blind_isolation_across_cli_mcp_remote_proxy_and_ra
     let rev1_grant = rev1_pane.launch.grant.clone();
 
     // Grab one real message id from the board log to test direct by-ID history probes.
-    let HostResponse::Board { reply: log_reply } = board_call(
+    let HostResponse::Board { reply: log_reply, .. } = board_call(
         &client,
         None,
         Some(&slug),
@@ -852,7 +852,7 @@ async fn oe07_mcp_counsel_and_blind_isolation_across_cli_mcp_remote_proxy_and_ra
         },
         BoardCall::TaskShow { task_id: Some("T-1".to_owned()) },
         BoardCall::ForYou,
-        BoardCall::TeamNews { told: None },
+        BoardCall::TeamNews { told: None, compacted: false, role_given: false },
         BoardCall::ProjectList,
     ] {
         let resp = remote_cli
@@ -877,7 +877,7 @@ async fn oe07_mcp_counsel_and_blind_isolation_across_cli_mcp_remote_proxy_and_ra
         })
         .await
         .unwrap();
-    let HostResponse::Board { reply: proxy_show_reply } = proxy_show else { panic!("{proxy_show:?}") };
+    let HostResponse::Board { reply: proxy_show_reply, .. } = proxy_show else { panic!("{proxy_show:?}") };
     let BoardReply::Board { board: proxy_board } = *proxy_show_reply else { panic!("expected Board") };
     assert!(proxy_board.members.is_empty());
     assert_eq!(proxy_board.tasks.len(), 1);
@@ -1104,7 +1104,7 @@ async fn global_host_events_never_leak_to_blind_cli_or_member_sessions_including
         })
         .await
         .unwrap();
-    let HostResponse::Board { reply } = show else { panic!("expected Show reply, got {show:?}") };
+    let HostResponse::Board { reply, .. } = show else { panic!("expected Show reply, got {show:?}") };
     let BoardReply::Board { board } = *reply else { panic!("expected Board, got {reply:?}") };
     assert!(board.tasks[0].blind && board.members.is_empty());
     let plist = cli
@@ -1365,7 +1365,7 @@ async fn remote_desktop_multiplexed_proxy_preserves_person_events_after_blind_me
         })
         .await
         .unwrap();
-    let HostResponse::Board { reply } = show else { panic!("expected Show reply, got {show:?}") };
+    let HostResponse::Board { reply, .. } = show else { panic!("expected Show reply, got {show:?}") };
     let BoardReply::Board { board } = *reply else { panic!("expected Board, got {reply:?}") };
     assert_eq!(board.tasks.len(), 1);
     assert!(board.tasks[0].blind && board.members.is_empty());
@@ -2554,7 +2554,7 @@ async fn oe11_capability_gate_refuses_memory_withdraw_and_task_spec_links_locall
                     .unwrap(),
                     HostRequest::Board { call, .. } => {
                         calls.push(call);
-                        HostResponse::Board { reply: Box::new(BoardReply::Heard) }
+                        HostResponse::Board { reply: Box::new(BoardReply::Heard), waiting: 0 }
                     }
                     other => HostResponse::Error { code: "unknown".to_owned(), message: format!("{other:?}") },
                 };

@@ -63,6 +63,7 @@ const makeBoard = (tasks: TaskView[], paused = false): BoardView => ({
   members: [worker()],
   tasks,
   unreadForYou: 0,
+  defaultTeamDiffering: [],
   change: 1,
 });
 

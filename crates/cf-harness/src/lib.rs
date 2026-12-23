@@ -20,8 +20,10 @@ pub mod claude;
 pub mod codex;
 pub mod devin;
 mod external_session;
+mod hook;
 pub mod models;
 pub mod muse;
+mod own_read;
 pub mod pi;
 pub mod pick;
 pub mod quota;
@@ -36,6 +38,7 @@ pub use codex::Codex;
 pub use devin::Devin;
 pub use external_session::validate_external_session_id;
 pub use muse::Muse;
+pub use own_read::OwnRead;
 pub use pi::Pi;
 
 /// Every harness there is an adapter for.
@@ -285,10 +288,16 @@ pub struct MemberLaunch<'a> {
     /// `role_brief` safely on first inbox read. Claude Code is handed its role in a file, whose
     /// path alone is on the command line, and is briefed either way.
     pub via_batch_shim: bool,
-    /// For Chief and Counsel, install a turn-start hook where supported (`cf4 session-role --turn`,
-    /// `BCC-05`). It delivers team changes and prompts the member to read an updated role brief.
-    /// It makes no board requests between turns.
+    /// Whether the terminal is a standing one of the Chief's or Counsel's: the hook of its turns then
+    /// tells them what changed of the team as each starts, and to read an updated role brief (`cf4
+    /// session-role --turn`, `BCC-05`). Any other terminal takes tasks: the hook of its turns says
+    /// after a tool call how many messages wait (`--mid-turn`). Neither asks the board anything
+    /// between turns.
     pub pre_turn: bool,
+    /// The line that has the Chief or Counsel read its role, where nothing in the launch's
+    /// conversation told it yet. A launch that is not briefed gives it to the harness as its
+    /// initial prompt, which runs ahead of whatever the person types ([`LaunchSpec::starts_on`]).
+    pub role_boot: Option<&'a str>,
 }
 
 /// The most bytes a launch's command line may take with a role brief on it. Windows'
@@ -350,6 +359,13 @@ pub enum Named {
 pub struct LaunchFile {
     pub path: PathBuf,
     pub contents: String,
+}
+
+impl LaunchFile {
+    /// `role.md` of the launch in `launch_dir`: the role text as it is.
+    pub(crate) fn role(launch_dir: &Path, brief: &str) -> Self {
+        Self { path: launch_dir.join("role.md"), contents: brief.to_owned() }
+    }
 }
 
 /// How the board's one line gets into the harness.
@@ -438,6 +454,13 @@ pub struct LaunchSpec {
     pub conversation: Named,
 }
 
+impl LaunchSpec {
+    /// Whether the harness starts on `line` as its initial prompt: the command line's last word.
+    pub fn starts_on(&self, line: &str) -> bool {
+        self.args.last().is_some_and(|last| last == line)
+    }
+}
+
 /// Whether `arg` is `option`, written alone or with its value after an equals sign.
 pub(crate) fn is_option(arg: &str, option: &str) -> bool {
     arg == option || arg.strip_prefix(option).is_some_and(|rest| rest.starts_with('='))
@@ -450,6 +473,22 @@ pub(crate) fn any_option(own_args: &[String], options: &[&str]) -> bool {
         .iter()
         .take_while(|arg| arg.as_str() != "--")
         .any(|arg| options.iter().any(|option| is_option(arg, option)))
+}
+
+/// Whether a member's own arguments may hold a startup prompt: a bare `--`, or a word that is not
+/// the value of an option in `valued`. An option not listed there counts as taking none, so that a
+/// harness is never given a second prompt, which it refuses.
+pub(crate) fn may_hold_a_prompt(own_args: &[String], valued: &[&str]) -> bool {
+    let mut args = own_args.iter();
+    while let Some(arg) = args.next() {
+        if arg == "--" || !arg.starts_with('-') {
+            return true;
+        }
+        if valued.contains(&arg.as_str()) {
+            args.next();
+        }
+    }
+    false
 }
 
 /// A word for a shell, taken as it is whatever is in it: a folder with a space in its name,
@@ -587,6 +626,16 @@ pub trait Harness: Send + Sync {
     fn own_settings(&self, _env: &HostEnv<'_>, _own_args: &[String]) -> Option<PathBuf> {
         None
     }
+    /// The file in the launch folder `launch_dir` that a launch in `cwd` writes the role text
+    /// `brief` in, where it writes one: written again by the host as the brief changes.
+    fn role_file(&self, launch_dir: &Path, _cwd: &Path, brief: &str) -> LaunchFile {
+        LaunchFile::role(launch_dir, brief)
+    }
+    /// The copy of the person's own settings that a launch leaves in its folder `launch_dir`, where
+    /// it makes one: it may hold what they sign in with, and the host deletes it as the terminal ends.
+    fn settings_copy(&self, _launch_dir: &Path) -> Option<PathBuf> {
+        None
+    }
     /// The settings file the harness reads for every session of the person's, where a launch
     /// needs to know what it says so as not to say otherwise over it (agy's `settings.json`).
     /// The host reads it at each launch ([`MemberLaunch::global_settings`]), never writes it.
@@ -603,6 +652,11 @@ pub trait Harness: Send + Sync {
     /// carries now: its agent is then given the role brief with its first inbox read. A session
     /// begun anew in that terminal has the launch's.
     fn keeps_first_role_when_taken_up(&self) -> bool {
+        false
+    }
+    /// Whether a session it compacts loses the role text its launch gave it, and no hook gives it
+    /// again: its agent is then told to read the role brief as its next turn starts.
+    fn drops_role_when_compacted(&self) -> bool {
         false
     }
     /// When the session `name` began, in epoch milliseconds, where its name alone says so. A
@@ -750,6 +804,7 @@ mod tests {
             global_settings: OwnSettings::None,
             via_batch_shim: false,
             pre_turn: false,
+            role_boot: None,
         }
     }
 
@@ -759,6 +814,51 @@ mod tests {
     fn codex_alone_keeps_its_first_role_text_in_a_conversation_taken_up() {
         let keep: Vec<_> = all().iter().filter(|h| h.keeps_first_role_when_taken_up()).map(|h| h.id()).collect();
         assert_eq!(keep, ["codex"]);
+    }
+
+    /// A new conversation has the role from its launch, or starts on the board's request to read
+    /// it: never both, and never beside a prompt of the member's own.
+    #[test]
+    fn a_launch_that_is_not_briefed_starts_on_the_role_request() {
+        const BOOT: &str = "Read your role.";
+        let name = "0d6f4f3e-1111-4222-8333-444455556666";
+        let own = |words: &[&str]| words.iter().map(|&word| word.to_owned()).collect::<Vec<String>>();
+        // Past what Codex's command line and Muse Code's hooks carry.
+        let long = "x".repeat(ARGV_SAFE_BOUND);
+        let launch = |harness: &dyn Harness, args: &[String], role_brief: &str, conversation| {
+            harness.launch(&MemberLaunch {
+                conversation: Some(conversation),
+                role_brief,
+                role_boot: Some(BOOT),
+                ..member_launch(args, false)
+            })
+        };
+        for harness in all() {
+            for role_brief in ["You are the Chief.", &long] {
+                let spec = launch(harness.as_ref(), &[], role_brief, Conversation::New { name });
+                assert_ne!(spec.briefed, spec.starts_on(BOOT), "{}: {:?}", harness.id(), spec.args);
+            }
+        }
+        let starts_on = |harness: &dyn Harness, args: &[&str], conversation| {
+            let spec = launch(harness, &own(args), &long, conversation);
+            assert!(!spec.briefed);
+            spec.starts_on(BOOT)
+        };
+        let new = Conversation::New { name };
+        for (harness, options, prompts) in [
+            (&Devin as &dyn Harness, &["--verbosity", "2"][..], &[&["--", "Hi"][..], &["--prompt-file", "hi.txt"]][..]),
+            (&Codex, &["-p", "work", "--search"], &[&["--", "Hi"], &["Hi"], &["--image", "a.png"]]),
+            (&Muse, &["--preset", "empty", "--worktree"], &[&["--", "Hi"], &["Hi"], &["--unknown", "Hi"]]),
+        ] {
+            assert!(starts_on(harness, options, new), "{} {options:?}", harness.id());
+            for prompt in prompts {
+                assert!(!starts_on(harness, prompt, new), "{} {prompt:?}", harness.id());
+            }
+        }
+        // An imported conversation: `muse resume` takes no prompt.
+        let imported = Conversation::TakeUp { name };
+        assert!(starts_on(&Devin, &[], imported) && starts_on(&Codex, &[], imported));
+        assert!(!starts_on(&Muse, &[], imported));
     }
 
     /// What a launch adds, each in full: an option with its value, a `-c` setting whole, a
@@ -830,6 +930,7 @@ mod tests {
                 global_settings: crate::OwnSettings::None,
                 via_batch_shim: false,
                 pre_turn: false,
+                role_boot: None,
             })
         };
         let with = |spec: &LaunchSpec, option: &str| {
@@ -932,16 +1033,16 @@ mod tests {
         let ids: Vec<&str> = harnesses.iter().map(|harness| harness.id()).collect();
         assert_eq!(ids, ["claude", "codex", "pi", "devin", "muse", "agy"]);
         for harness in &harnesses {
-            // The fullest launch: in a copy, with a model and the board's server, a standing
-            // seat's turn hook, and none of the person's own arguments; once on a new
-            // conversation, once taking one up.
+            // The fullest launch: in a copy, with a model and the board's server, and none of the
+            // person's own arguments; once on a new conversation, once taking one up, each as a
+            // standing seat and as one that takes tasks.
             let mut additions = Vec::new();
             let name = "0d6f4f3e-1111-4222-8333-444455556666";
             let mut cases = vec![Conversation::New { name }, Conversation::TakeUp { name }];
             if harness.id() == "pi" {
                 cases.push(Conversation::TakeUpFile { name, path: "/sessions/existing.jsonl" });
             }
-            for conversation in cases {
+            for (conversation, pre_turn) in cases.into_iter().flat_map(|case| [(case, true), (case, false)]) {
                 let spec = harness.launch(&MemberLaunch {
                     conversation: Some(conversation),
                     model: Some("m"),
@@ -957,7 +1058,8 @@ mod tests {
                     own_settings: crate::OwnSettings::None,
                     global_settings: crate::OwnSettings::None,
                     via_batch_shim: false,
-                    pre_turn: true,
+                    pre_turn,
+                    role_boot: Some("Read your role."),
                 });
                 // Only Codex's first turn may take minutes to begin (`T-417`).
                 let first_turn = if harness.id() == "codex" { 180_000 } else { 0 };
@@ -1080,6 +1182,7 @@ mod tests {
                 global_settings: crate::OwnSettings::None,
                 via_batch_shim: false,
                 pre_turn: false,
+                role_boot: None,
             });
             let once = |option: &str| spec.args.iter().filter(|arg| arg.as_str() == option).count() <= 1;
             assert!(once("--model") && once("--effort") && once("--thinking"), "{}: {:?}", harness.id(), spec.args);
@@ -1106,8 +1209,7 @@ mod tests {
             ),
             ("agy", "--settings {} --settings={} --mode plan", &["--settings", "--mode"], 1),
             ("codex", "-c developer_instructions=a --config=developer_instructions=b", &["developer_instructions="], 1),
-            // On Windows Muse Code is given no hooks of the board's: theirs are passed on.
-            ("muse", "-c hooks={} -c hooks.Stop=[]", &["hooks"], if cfg!(windows) { 2 } else { 1 }),
+            ("muse", "--config=managed_hooks_path=\"x\"", &["managed_hooks_path=", "--config"], 1),
             ("devin", "--export --export=x --permission-mode normal", &["--export", "--permission-mode"], 2),
             ("pi", "-na --no-approve --approve", &["--no-approve", "-na", "--approve", "-a"], 1),
         ] {

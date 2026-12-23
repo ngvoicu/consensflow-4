@@ -51,7 +51,7 @@ const task = (n: number, state: TaskState, assignee: string | null, over: Partia
   routed: null,
   ...over,
 });
-const board = (members: MemberView[], tasks: TaskView[] = [], unreadForYou = 0): BoardView => ({ project: { slug: "p", name: "p", dir: "/p", description: null, paused: false }, members, tasks, unreadForYou, change: 1 });
+const board = (members: MemberView[], tasks: TaskView[] = [], unreadForYou = 0): BoardView => ({ project: { slug: "p", name: "p", dir: "/p", description: null, paused: false }, members, tasks, unreadForYou, defaultTeamDiffering: [], change: 1 });
 
 const nothing = () => undefined;
 const actions = (shown: string[] = []): BoardActions => ({ shown, onShowTerminal: nothing, onHideTerminal: nothing, onOpenTask: nothing, onOpenStack: nothing, onInbox: nothing, onChanged: nothing });
@@ -329,7 +329,7 @@ describe("the board", () => {
     const changed = member("w1", { harness: "pi", model: "big", running: true, paneId: "p1", status: { state: "idle" }, startedOn: "codex (small)" });
     const page = drawn(<BoardPage bridge={bridge} board={board([changed, member("w2")], [task(1, "working", "w1")])} actions={actions()} />);
     const row = page.querySelector("tr[data-member='w1']");
-    expect(text(row?.querySelector(".row-meta"))).toBe("standard worker · Pi · big (from next start)");
+    expect(text(row?.querySelector(".row-meta"))).toBe("standard worker · Pi · big (from next task)");
     expect(text(row?.querySelector(".row-runs"))).toBe("Running Codex · small");
     expect(text(row?.querySelector(".row-status"))).toBe("Idle");
     expect(page.querySelector("tr[data-member='w2'] .row-runs")).toBeNull();

@@ -113,11 +113,11 @@ fn harness_role_launch_matrix_with_and_without_batch_shim() {
         } else {
             cf_engine::text::Channel::Cli
         };
-        let counsel = cf_engine::text::role_brief("counsel", MemberRole::Counsel, &MemberRole::ALL, channel);
+        let counsel = cf_engine::text::role_brief("counsel", MemberRole::Counsel, channel);
         assert_eq!(counsel.matches(shared_rule).count(), 1, "{id}/counsel:\n{counsel}");
         for &role in &roles {
             let name = if role == MemberRole::Chief { "chief".to_owned() } else { format!("{}-m1", role.word()) };
-            let brief = cf_engine::text::role_brief(&name, role, &roles, channel);
+            let brief = cf_engine::text::role_brief(&name, role, channel);
 
             // 1. Prompt invariants: exact identity, single shared built-in rule once, and no
             //    shared-folder or Git rule.
@@ -179,6 +179,7 @@ fn harness_role_launch_matrix_with_and_without_batch_shim() {
                     conversation: Some(Conversation::New { name: "conv-1" }),
                     via_batch_shim,
                     pre_turn: false,
+                    role_boot: None,
                 };
                 let spec = harness.launch(&req);
                 total_launches += 1;

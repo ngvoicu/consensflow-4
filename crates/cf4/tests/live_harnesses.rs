@@ -544,7 +544,7 @@ fn live_queue_codex() {
 #[test]
 #[ignore = "real Devin turns on the owner's login; run by name"]
 fn live_queue_devin() {
-    let model = live_model("CF4_LIVE_DEVIN_MODEL", "swe-2-1-low");
+    let model = live_model("CF4_LIVE_DEVIN_MODEL", "swe-2-1");
     live_chief_brought_one_at_a_time_in(
         None,
         Arc::new(cf_harness::Devin),
@@ -740,7 +740,7 @@ fn live_accept_codex() {
 #[test]
 #[ignore = "real Devin turns on the owner's login; run by name"]
 fn live_accept_devin() {
-    let model = live_model("CF4_LIVE_DEVIN_MODEL", "swe-2-1-low");
+    let model = live_model("CF4_LIVE_DEVIN_MODEL", "swe-2-1");
     live_chief_accepts_in(
         None,
         Arc::new(cf_harness::Devin),
@@ -816,7 +816,7 @@ fn live_send_back_codex() {
 #[test]
 #[ignore = "real Devin turns on the owner's login; run by name"]
 fn live_send_back_devin() {
-    let model = live_model("CF4_LIVE_DEVIN_MODEL", "swe-2-1-low");
+    let model = live_model("CF4_LIVE_DEVIN_MODEL", "swe-2-1");
     live_chief_sends_back_in(
         None,
         Arc::new(cf_harness::Devin),
@@ -987,7 +987,7 @@ fn live_same_message_across_a_prompt(
 #[test]
 #[ignore = "real Devin turns on the owner's login; run by name"]
 fn live_prompt_devin() {
-    let model = live_model("CF4_LIVE_DEVIN_MODEL", "swe-2-1-low");
+    let model = live_model("CF4_LIVE_DEVIN_MODEL", "swe-2-1");
     live_same_message_across_a_prompt(
         Arc::new(cf_harness::Devin),
         Some(&model),
@@ -1316,7 +1316,7 @@ fn live_resume_codex() {
 #[test]
 #[ignore = "real Devin turns on the owner's login; run by name"]
 fn live_left_devin() {
-    let model = live_model("CF4_LIVE_DEVIN_MODEL", "swe-2-1-low");
+    let model = live_model("CF4_LIVE_DEVIN_MODEL", "swe-2-1");
     live_a_worker_comes_back(None, "devin", Some(&model), &["--permission-mode", "dangerous"], false);
 }
 
@@ -1389,7 +1389,7 @@ fn live_silent_claude_beside_a_hook_of_the_projects_own() {
 #[test]
 #[ignore = "real Devin turns on the owner's login; run by name"]
 fn live_silent_devin() {
-    let model = live_model("CF4_LIVE_DEVIN_MODEL", "swe-2-1-low");
+    let model = live_model("CF4_LIVE_DEVIN_MODEL", "swe-2-1");
     live_silent_worker_in(
         None,
         Arc::new(cf_harness::Devin),
@@ -1599,7 +1599,7 @@ fn live_timing_other_codex() {
 #[test]
 #[ignore = "real Devin turns on the owner's login; run by name"]
 fn live_timing_other_devin() {
-    time_a_question_on(Arc::new(cf_harness::Devin), Some(live_model("CF4_LIVE_DEVIN_MODEL", "swe-2-1-low")));
+    time_a_question_on(Arc::new(cf_harness::Devin), Some(live_model("CF4_LIVE_DEVIN_MODEL", "swe-2-1")));
 }
 
 #[test]
@@ -1618,7 +1618,7 @@ fn live_timing_other_agy() {
 #[ignore = "real Devin turns on the owner's login; run by name"]
 fn live_devin_a_worker_takes_a_task_by_a_typed_line_and_it_is_accepted() {
     // A model that costs nothing on the owner's plan. Never asks, in the scratch copy only.
-    let model = live_model("CF4_LIVE_DEVIN_MODEL", "swe-2-1-low");
+    let model = live_model("CF4_LIVE_DEVIN_MODEL", "swe-2-1");
     live_worker(Arc::new(cf_harness::Devin), Some(&model), &["--permission-mode", "dangerous"]);
 }
 
@@ -1648,7 +1648,7 @@ fn file_named_under(dir: &Path, name: &str) -> Option<PathBuf> {
 #[test]
 #[ignore = "real Devin turns on the owner's login; run by name after Devin CLI updates"]
 fn devin_add_workspace_dir_auto_answer() {
-    let model = live_model("CF4_LIVE_DEVIN_MODEL", "swe-2-1-low");
+    let model = live_model("CF4_LIVE_DEVIN_MODEL", "swe-2-1");
     let stand_in: Arc<dyn Harness> =
         Arc::new(Scripted { door: Door::TypedLine, start: Start::Normal, briefed: true, says: Says::Nothing });
     let scene = Scene::make(None, |root| {
@@ -1830,7 +1830,7 @@ fn live_newline_pi() {
 #[test]
 #[ignore = "starts real Devin on the owner's login, and asks it for no turn; run by name"]
 fn live_newline_devin() {
-    let model = live_model("CF4_LIVE_DEVIN_MODEL", "swe-2-1-low");
+    let model = live_model("CF4_LIVE_DEVIN_MODEL", "swe-2-1");
     a_new_line_in_the_prompt(None, Arc::new(cf_harness::Devin), Some(&model), &[], &|_| {
         vec!["--respect-workspace-trust".to_owned(), "false".to_owned()]
     });

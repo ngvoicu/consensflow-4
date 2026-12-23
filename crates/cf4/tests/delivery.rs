@@ -118,6 +118,8 @@ fn a_turn_that_ends_with_the_task_unfinished_is_nudged_and_the_mcp_server_finish
     scene.cf4(&["task", "new", "Say hi", "--to", "w1"]);
     scene.wait_task("T-1", TaskState::Done);
 
+    // The task is done before the server has written that it is.
+    wait(10, "both answers of the MCP server", || scene.out("mcp.jsonl").matches('\n').count() >= 2);
     let answers = scene.out("mcp.jsonl");
     let mut lines = answers.lines();
     let read: serde_json::Value = serde_json::from_str(lines.next().unwrap()).unwrap();

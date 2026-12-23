@@ -579,6 +579,9 @@ pub(crate) fn decode_shm_metadata(buf: &[u8]) -> Option<SessionLockMetadata> {
 }
 
 #[cfg(windows)]
+pub(crate) use win_kernel::current_user_sid_string;
+
+#[cfg(windows)]
 mod win_kernel {
     use std::ffi::c_void;
     use std::io;
@@ -689,7 +692,7 @@ mod win_kernel {
         }
     }
 
-    fn current_user_sid_string() -> io::Result<String> {
+    pub(crate) fn current_user_sid_string() -> io::Result<String> {
         let mut raw_token: HANDLE = ptr::null_mut();
         // SAFETY: queries current process token with `TOKEN_QUERY`; closed via `OwnedHandle`.
         if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut raw_token) } == 0 {

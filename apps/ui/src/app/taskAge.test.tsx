@@ -62,6 +62,7 @@ const board = (tasks: TaskView[], members: MemberView[] = [member("w1")]): Board
   members,
   tasks,
   unreadForYou: 0,
+  defaultTeamDiffering: [],
   change: 1,
 });
 

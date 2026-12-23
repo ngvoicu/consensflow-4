@@ -3,7 +3,7 @@
 //! Who is calling is said by `CF4_MEMBER`, the pass a member's pane is handed at launch; without
 //! it the caller is the person. Every command is one call on the host over its socket.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::future::Future;
 use std::io::{BufRead, IsTerminal as _, Read as _, Write};
 use std::path::{Path, PathBuf};
@@ -587,6 +587,8 @@ struct Line {
     /// A team member's own MCP line's binding (`BC-04`): the link its connection was Ready as,
     /// none before; nothing goes to the board without it. `None` for every other line.
     bound: Option<member_mcp::Bound>,
+    /// How many messages the host said wait, beside a reply, not yet passed on to the agent.
+    waiting: Rc<Cell<u32>>,
 }
 
 impl Line {
@@ -599,6 +601,7 @@ impl Line {
             session: None,
             capabilities: RefCell::new(Vec::new()),
             bound: None,
+            waiting: Rc::default(),
         }
     }
 
@@ -631,7 +634,12 @@ impl Line {
             op_id,
         };
         match self.send(request).await? {
-            HostResponse::Board { reply } => Ok(*reply),
+            HostResponse::Board { reply, waiting } => {
+                if waiting > 0 {
+                    self.waiting.set(waiting);
+                }
+                Ok(*reply)
+            }
             HostResponse::Error { code, message } => Err(CallError::from_host(&code, message)),
             // What it was is not said: an answer of another kind can carry anything.
             _ => Err(CallError::transport(
@@ -870,29 +878,51 @@ fn run_project_add(
     }
 }
 
-/// A board reply as an MCP tool answers it (`ARCH-18`): its words in the MCP channel and, for a
-/// desktop screenshot, its PNG beside them as an image, never as text (`T-1929` §3.4). A reply
-/// that says the work was not done is a refusal, in those words alone.
+/// A board reply as an MCP tool answers it (`ARCH-18`): its words in the MCP channel, that
+/// `waiting` messages wait where some do and, for a screenshot, its PNG beside them as an image,
+/// never as text (`T-1929` §3.4). A reply that says the work was not done is a refusal, in those
+/// words alone.
 pub(crate) fn tool_output(
     role: cf_proto::MemberRole,
     request: &catalog::ToolCall,
     reply: BoardReply,
+    waiting: u32,
 ) -> Result<mcp::ToolOutput, catalog::CatalogError> {
-    let text = render::reply_with_spec_body(
+    let mut text = render::reply_with_spec_body(
         cf_engine::text::Channel::Mcp,
         Some(role),
         &request.call,
         &reply,
         &request.spec_body,
     );
+    if let Some(waits) = render::what_waits(waiting) {
+        text = format!("{}\n{waits}", text.trim_end());
+    }
     if not_done(&reply) {
         return Err(catalog::CatalogError::new(catalog::CatalogError::BOARD_REFUSED, text));
     }
     let image = match reply {
         BoardReply::DesktopRun { result } => result.image,
+        BoardReply::BrowserAction { result } => result.image,
         _ => None,
     };
     Ok(mcp::ToolOutput { text, image })
+}
+
+/// The PNG bytes of a screenshot reply, and what is said beside them on stderr.
+fn png_of(reply: &BoardReply) -> Result<(Vec<u8>, String), &'static str> {
+    match reply {
+        BoardReply::DesktopRun { result } => desktop_cmd::png_of(result),
+        BoardReply::BrowserAction { result } => browser_cmd::png_of(result),
+        _ => Err("the host's reply was not a screenshot"),
+    }
+}
+
+fn png_output_refused(call: &BoardCall, stdout_is_terminal: bool) -> Option<&'static str> {
+    match call {
+        BoardCall::BrowserRun { .. } => stdout_is_terminal.then_some(browser_cmd::PNG_TO_TERMINAL_REFUSED),
+        _ => desktop_cmd::png_output_refused(stdout_is_terminal),
+    }
 }
 
 /// Whether a reply says the board did not do what was asked: a member whose terminal could
@@ -966,6 +996,17 @@ fn is_a_sub_agents(own: Option<&str>, root: Option<&str>) -> bool {
     own.zip(root).is_some_and(|(own, root)| own != root)
 }
 
+/// Whether the step a hook's `event` is of is a sub-agent's, not the team member's itself. In a Devin
+/// terminal its wire log tells, and a call it does not tell of is taken for a sub-agent's: one told
+/// that messages wait would end its turn, and the team member would not hear of them.
+fn of_a_sub_agent(env: &Env, event: &[u8]) -> bool {
+    run_by_a_sub_agent(env)
+        || env.path(cf_harness::devin::WIRE_LOG_IN_ENV).is_some_and(|log| {
+            !cf_harness::session_role::tool_call_id(event)
+                .is_some_and(|call| cf_host::history::own_agents_call(&log, &call))
+        })
+}
+
 /// What a sub-agent's call is answered with, here: the host is asked nothing.
 fn sub_agent_refused() -> catalog::CatalogError {
     catalog::CatalogError::new(catalog::CatalogError::BOARD_REFUSED, cf_harness::session_role::SUB_AGENT_REFUSED)
@@ -996,7 +1037,12 @@ fn say_the_role(input: &mut dyn BufRead, out: &mut dyn Write, env: &Env, invocat
         None => {
             let mut buf = Vec::new();
             let mut reader = input;
-            if std::io::Read::take(&mut reader, limit + 1).read_to_end(&mut buf).is_err() || buf.len() as u64 > limit {
+            if std::io::Read::take(&mut reader, limit + 1).read_to_end(&mut buf).is_err() {
+                return;
+            }
+            if buf.len() as u64 > limit {
+                // Read to its end all the same: a harness still writing it would find its pipe broken.
+                let _ = std::io::copy(&mut reader, &mut std::io::sink());
                 return;
             }
             buf
@@ -1022,6 +1068,20 @@ fn say_the_role(input: &mut dyn BufRead, out: &mut dyn Write, env: &Env, invocat
             return print_answer(out, cf_harness::session_role::pre_tool_use_answer(&event).as_deref());
         }
         SessionRoleMode::Stop => return print_answer(out, cf_harness::agy::stop_answer(&event)),
+        // Before agy's later model calls are passed over below: they are what it answers. The host
+        // is told no session: it hears of one by the hooks of a turn's start.
+        SessionRoleMode::MidTurn => {
+            if cf_harness::session_role::is_mid_turn(&event) && !of_a_sub_agent(env, &event) {
+                let said = on_the_hooks_line(env, invocation, cwd, None, async |line| {
+                    let BoardReply::MidTurn { count } = line.call(BoardCall::MidTurnCheck).await.ok()? else {
+                        return None;
+                    };
+                    cf_harness::session_role::mid_turn_answer(&event, count.into())
+                });
+                print_answer(out, said.as_deref());
+            }
+            return;
+        }
         SessionRoleMode::PermissionTimeout => {
             let secs = cf_harness::session_role::permission_timeout_secs(
                 env.text(cf_harness::session_role::PERMISSION_TIMEOUT_ENV),
@@ -1043,29 +1103,70 @@ fn say_the_role(input: &mut dyn BufRead, out: &mut dyn Write, env: &Env, invocat
         return;
     }
     let session = cf_harness::session_role::session_id_of(&event).or_else(|| session_from_env(env));
+    let compacted = cf_harness::session_role::is_compaction(&event);
     match mode {
         // What a turn of a Chief's or a Counsel's terminal is handed as it starts
         // (`BCC-05`). Nothing is printed where there is no news, no host is reached, or the news
         // would not fit a hook's answer; news printed and not said to have been handed on is
         // given again, by the next turn's hook or with the next read.
         SessionRoleMode::Turn => {
-            on_the_hooks_line(env, invocation, cwd, session, async |line| turn_news_handed(line, &event, out).await);
+            on_the_hooks_line(env, invocation, cwd, session, async |line| {
+                let asks = BoardCall::TeamNews { told: None, compacted, role_given: false };
+                let answer = |news: &str| cf_harness::session_role::turn_answer(&event, news);
+                team_news_handed(line, asks, answer, out).await
+            });
             return;
         }
+        // The host is told the session, where the harness names it, and nothing is printed but to a
+        // Chief or a Counsel whose session was compacted, named or not: the team it was told is
+        // handed to it again.
         SessionRoleMode::Quiet | SessionRoleMode::Notify => {
-            if session.is_some() {
-                let _ = live_role_brief(env, invocation, cwd, session, true);
+            let named = session.is_some();
+            if named || compacted {
+                on_the_hooks_line(env, invocation, cwd, session, async |line| {
+                    if named {
+                        hook_asks(line, true).await;
+                    }
+                    if compacted {
+                        let asks = BoardCall::TeamNews { told: None, compacted, role_given: false };
+                        let answer = |news: &str| cf_harness::session_role::start_answer(&event, news);
+                        team_news_handed(line, asks, answer, out).await?;
+                    }
+                    Some(())
+                });
             }
             return;
         }
         SessionRoleMode::Role
+        | SessionRoleMode::MidTurn
         | SessionRoleMode::Guard
         | SessionRoleMode::Stop
         | SessionRoleMode::StatusLine
         | SessionRoleMode::StopFailure
         | SessionRoleMode::PermissionTimeout => {}
     }
-    let live = live_role_brief(env, invocation, cwd, session, false);
+    // A compacted session is handed the team with its role, in the one answer its harness reads.
+    // Where the two are too long together it is given the role alone, and the team, not said to have
+    // been handed on, with its next turn; as its role is, where that alone is too long. Kept out
+    // here, what the host said and what was printed of it stand, however late the rest is.
+    let (mut live, mut handed) = (None, false);
+    on_the_hooks_line(env, invocation, cwd, session, async |line| {
+        let brief = live.insert(hook_asks(line, false).await?);
+        let answer = |news: &str| {
+            let said = cf_harness::session_role::start_answer(&event, &format!("{brief}\n\n{news}"));
+            handed = said.is_some();
+            said
+        };
+        if compacted {
+            let role_given = cf_harness::session_role::start_answer(&event, brief).is_some();
+            let asks = BoardCall::TeamNews { told: None, compacted, role_given };
+            team_news_handed(line, asks, answer, out).await?;
+        }
+        Some(())
+    });
+    if handed {
+        return;
+    }
     let text = match live {
         Some(brief) => brief,
         None => {
@@ -1129,31 +1230,21 @@ fn on_the_hooks_line<T>(
     })
 }
 
-/// The calling member's live role brief from the host; a `quiet` hook only tells the session
-/// ([`hook_asks`]) and gets none.
-fn live_role_brief(
-    env: &Env,
-    invocation: &Invocation,
-    cwd: &Path,
-    session: Option<String>,
-    quiet: bool,
-) -> Option<String> {
-    on_the_hooks_line(env, invocation, cwd, session, async |line| hook_asks(line, quiet).await)
-}
-
-/// Asks `line`'s host for the team news of the turn that starts, writes it to `out` as the
-/// harness that handed `event` reads it, and says it was handed on (`BCC-05`). None where any
-/// of it was not done.
-async fn turn_news_handed(line: &Line, event: &[u8], out: &mut dyn Write) -> Option<()> {
-    let BoardReply::TeamNews { news: Some(news), revision: Some(revision) } =
-        line.call(BoardCall::TeamNews { told: None }).await.ok()?
-    else {
+/// `asks` `line`'s host for the news its terminal has not been told, writes it to `out` as `answer`
+/// words it for the harness, and says it was handed on (`BCC-05`). None where any of it was not done.
+async fn team_news_handed(
+    line: &Line,
+    asks: BoardCall,
+    answer: impl FnOnce(&str) -> Option<String>,
+    out: &mut dyn Write,
+) -> Option<()> {
+    let BoardReply::TeamNews { news: Some(news), revision: Some(revision) } = line.call(asks).await.ok()? else {
         return None;
     };
-    let said = cf_harness::session_role::turn_answer(event, &news)?;
+    let said = answer(&news)?;
     out.write_all(said.as_bytes()).ok()?;
     out.flush().ok()?;
-    line.call(BoardCall::TeamNews { told: Some(revision) }).await.ok().map(drop)
+    line.call(BoardCall::TeamNews { told: Some(revision), compacted: false, role_given: false }).await.ok().map(drop)
 }
 
 /// What a hook asks the host on `line`, which carries its session. A quiet one (`--quiet`,
@@ -1466,13 +1557,14 @@ pub fn run(
             let _ = write!(err, "{}", render::call_failed(&refused, true, invocation.json));
             return 1;
         }
-        // Binary PNG is never written to a terminal: refused before a frame is taken.
-        if let Command::DesktopPng { .. } = invocation.command {
-            if let Some(why) = desktop_cmd::png_output_refused(std::io::stdout().is_terminal()) {
-                let refused = catalog::CatalogError::new(catalog::CatalogError::INVALID_ARGUMENT, why);
-                let _ = write!(err, "{}", render::call_failed(&refused, true, invocation.json));
-                return 1;
-            }
+    }
+    // Binary PNG is never written to a terminal: refused before a picture is taken.
+    if let Command::Png(call) = &invocation.command {
+        if let Some(why) = png_output_refused(call, std::io::stdout().is_terminal()) {
+            let refused = catalog::CatalogError::new(catalog::CatalogError::INVALID_ARGUMENT, why);
+            let member = env.text("CF4_MEMBER").is_some();
+            let _ = write!(err, "{}", render::call_failed(&refused, member, invocation.json));
+            return 1;
         }
     }
     let remote_machine = invocation.machine.clone().or_else(|| env.text("CF4_MACHINE").map(str::to_owned));
@@ -1638,7 +1730,30 @@ pub fn run(
             return 2;
         }
     };
+    // Beside JSON or a picture, what waits is said on stderr, so that stdout stays whole; not where
+    // the JSON is a failure's, which stderr is given.
+    let json = invocation.json;
+    let apart = json || matches!(invocation.command, Command::Png(_));
+    let code = carry_out(invocation, &line, &runtime, env, cwd, input, out, err);
+    let failed = code != 0;
+    if let Some(waits) = render::what_waits(line.waiting.take()).filter(|_| !(json && failed)) {
+        let _ = if apart || failed { write!(err, "{waits}") } else { write!(out, "{waits}") };
+    }
+    code
+}
 
+/// Does what `invocation` asks on `line`, its host's connection: what [`run`] ends with.
+#[allow(clippy::too_many_arguments, reason = "the command, its connection and where it reads and writes")]
+fn carry_out(
+    invocation: Invocation,
+    line: &Line,
+    runtime: &tokio::runtime::Runtime,
+    env: &Env,
+    cwd: &Path,
+    input: &mut dyn BufRead,
+    out: &mut dyn Write,
+    err: &mut dyn Write,
+) -> u8 {
     // An agent's replies are worded for an agent on the command line; the person's for the person.
     let caller_role = line.member.as_ref().map(|_| {
         env.text("CF4_ROLE")
@@ -1648,7 +1763,7 @@ pub fn run(
     });
     let show = |call: &BoardCall, reply: &BoardReply| {
         if invocation.json {
-            json_for(reply, member) + "\n"
+            json_for(reply, line.member.is_some()) + "\n"
         } else {
             render::reply_with_spec_body(cf_engine::text::Channel::Cli, caller_role, call, reply, &invocation.spec_body)
         }
@@ -1686,7 +1801,7 @@ pub fn run(
             }
             mcp::serve_typed(input, out, &served, &mut |request, session| {
                 let reply = ask(request.call.clone(), session).map_err(|why| why.tool_error())?;
-                tool_output(role, &request, reply)
+                tool_output(role, &request, reply, line.waiting.take())
             })
         }
         Command::HostStop => match runtime.block_on(line.client().request(HostRequest::Shutdown)) {
@@ -1855,36 +1970,33 @@ pub fn run(
             let _ = write!(out, "{shown}");
             0
         }
-        // The frame's PNG bytes to stdout, checked to be one (never to a terminal: refused above),
-        // its handle and size to stderr; anything else as any reply is said, with no image bytes.
-        Command::DesktopPng { window_handle } => {
-            let call = BoardCall::DesktopRun { op: cf_proto::DesktopOp::Screenshot { window_handle } };
-            match ask(call.clone(), None) {
-                Ok(BoardReply::DesktopRun { result }) if result.ok => match desktop_cmd::png_of(&result) {
-                    Ok((png, receipt)) => {
-                        if out.write_all(&png).and_then(|()| out.flush()).is_err() {
-                            let _ = writeln!(err, "cf4: the PNG could not be written");
-                            return 1;
-                        }
-                        let _ = write!(err, "{receipt}");
-                        0
+        // The picture's PNG bytes to stdout, checked to be one (never to a terminal: refused above),
+        // what it shows to stderr; anything else as any reply is said, with no image bytes.
+        Command::Png(call) => match ask(call.clone(), None) {
+            Ok(reply) if !not_done(&reply) => match png_of(&reply) {
+                Ok((png, receipt)) => {
+                    if out.write_all(&png).and_then(|()| out.flush()).is_err() {
+                        let _ = writeln!(err, "cf4: the PNG could not be written");
+                        return 1;
                     }
-                    Err(why) => {
-                        let unread = catalog::CatalogError::new(catalog::CatalogError::BOARD_FAILED, why);
-                        let _ = write!(err, "{}", render::call_failed(&unread, caller_role.is_some(), false));
-                        1
-                    }
-                },
-                Ok(reply) => {
-                    let _ = write!(err, "{}", show(&call, &reply));
-                    1
+                    let _ = write!(err, "{receipt}");
+                    0
                 }
                 Err(why) => {
-                    let _ = write!(err, "{}", failed(&why));
+                    let unread = catalog::CatalogError::new(catalog::CatalogError::BOARD_FAILED, why);
+                    let _ = write!(err, "{}", render::call_failed(&unread, caller_role.is_some(), false));
                     1
                 }
+            },
+            Ok(reply) => {
+                let _ = write!(err, "{}", show(&call, &reply));
+                1
             }
-        }
+            Err(why) => {
+                let _ = write!(err, "{}", failed(&why));
+                1
+            }
+        },
         Command::Call(ref call) => match ask(call.clone(), None) {
             Ok(reply) if not_done(&reply) => {
                 let _ = write!(err, "{}", show(call, &reply));
@@ -2228,6 +2340,21 @@ mod tests {
         News {
             news: &'static str,
         },
+        /// As `News`, and gives this role brief to whoever asks for it.
+        #[cfg(unix)]
+        Briefs {
+            brief: &'static str,
+            news: &'static str,
+        },
+        /// Answers the hook between tool calls that this many messages wait, and says it beside any
+        /// other call's reply: for an action of the browser's, that it was not done.
+        #[cfg(unix)]
+        Waits {
+            count: u32,
+        },
+        /// Greets, and answers no call.
+        #[cfg(unix)]
+        Hangs,
         /// Answers with a page of the log whose one message has this id, older ones remaining.
         /// Only the socket tests use it, and they run on Unix alone.
         #[cfg(unix)]
@@ -2309,14 +2436,20 @@ mod tests {
             }))
             .unwrap(),
             req @ HostRequest::Board { .. } => {
-                let asks_news = matches!(&req, HostRequest::Board { call: BoardCall::TeamNews { told: None }, .. });
+                let asks_news = matches!(&req, HostRequest::Board { call: BoardCall::TeamNews { told: None, .. }, .. });
+                #[cfg(unix)]
+                let asks_role = matches!(&req, HostRequest::Board { call: BoardCall::RoleBrief, .. });
+                #[cfg(unix)]
+                let mid_turn = matches!(&req, HostRequest::Board { call: BoardCall::MidTurnCheck, .. });
+                #[cfg(unix)]
+                let browses = matches!(&req, HostRequest::Board { call: BoardCall::BrowserRun { .. }, .. });
                 let _ = heard.send(req);
                 match does {
                     Does::Drops => return None,
                     Does::Refuses => {
                         HostResponse::Error { code: "refused".to_owned(), message: "not yours".to_owned() }
                     }
-                    Does::Answers => HostResponse::Board { reply: Box::new(BoardReply::Heard) },
+                    Does::Answers => HostResponse::Board { reply: Box::new(BoardReply::Heard), waiting: 0 },
                     Does::Errs { code, message } => {
                         HostResponse::Error { code: code.to_owned(), message: message.to_owned() }
                     }
@@ -2326,13 +2459,44 @@ mod tests {
                             news: asks_news.then(|| news.to_owned()),
                             revision: asks_news.then(|| "r-1".to_owned()),
                         }),
+                        waiting: 0,
                     },
+                    #[cfg(unix)]
+                    Does::Briefs { brief, .. } if asks_role => HostResponse::Board {
+                        reply: Box::new(BoardReply::RoleBrief { brief: brief.to_owned(), revision: 1 }),
+                        waiting: 0,
+                    },
+                    #[cfg(unix)]
+                    Does::Briefs { news, .. } => HostResponse::Board {
+                        reply: Box::new(BoardReply::TeamNews {
+                            news: asks_news.then(|| news.to_owned()),
+                            revision: asks_news.then(|| "r-1".to_owned()),
+                        }),
+                        waiting: 0,
+                    },
+                    #[cfg(unix)]
+                    Does::Waits { count } if mid_turn => {
+                        HostResponse::Board { reply: Box::new(BoardReply::MidTurn { count }), waiting: 0 }
+                    }
+                    #[cfg(unix)]
+                    Does::Waits { count } => {
+                        let reply = if browses {
+                            BoardReply::BrowserAction { result: cf_proto::BrowserActionResult::default() }
+                        } else {
+                            BoardReply::Heard
+                        };
+                        HostResponse::Board { reply: Box::new(reply), waiting: count }
+                    }
+                    // An empty line, which a client passes over.
+                    #[cfg(unix)]
+                    Does::Hangs => return Some("\n".to_owned()),
                     #[cfg(unix)]
                     Does::Pages { id } => HostResponse::Board {
                         reply: Box::new(BoardReply::LogPage {
                             messages: vec![cf_proto::MessageView { id: id.to_owned(), ..message(1) }],
                             has_more: true,
                         }),
+                        waiting: 0,
                     },
                 }
             }
@@ -3248,7 +3412,10 @@ mod tests {
         };
         let event = br#"{"hook_event_name":"UserPromptSubmit","session_id":"s-1","prompt":"hi"}"#;
         let mut out = Vec::new();
-        let handed = tokio::time::timeout(std::time::Duration::from_secs(5), turn_news_handed(&line, event, &mut out));
+        let answer = |news: &str| cf_harness::session_role::turn_answer(event, news);
+        let asks = BoardCall::TeamNews { told: None, compacted: false, role_given: false };
+        let handed = team_news_handed(&line, asks.clone(), answer, &mut out);
+        let handed = tokio::time::timeout(std::time::Duration::from_secs(5), handed);
         assert_eq!(handed.await.unwrap(), Some(()));
         assert_eq!(String::from_utf8(out).unwrap(), cf_harness::session_role::turn_answer(event, TEAM_NEWS).unwrap());
         let asked: Vec<(BoardCall, Option<String>)> = all(&mut heard)
@@ -3262,8 +3429,8 @@ mod tests {
         assert_eq!(
             asked,
             [
-                (BoardCall::TeamNews { told: None }, session.clone()),
-                (BoardCall::TeamNews { told: Some("r-1".to_owned()) }, session)
+                (BoardCall::TeamNews { told: None, compacted: false, role_given: false }, session.clone()),
+                (BoardCall::TeamNews { told: Some("r-1".to_owned()), compacted: false, role_given: false }, session)
             ]
         );
         // No news: nothing printed, and nothing said back.
@@ -3271,7 +3438,7 @@ mod tests {
         let client = made_up_host(Does::Answers, tell).await.unwrap();
         let line = Line { member: Some("rg-chief".to_owned()), ..Line::new(client, None) };
         let mut out = Vec::new();
-        assert_eq!(turn_news_handed(&line, event, &mut out).await, None);
+        assert_eq!(team_news_handed(&line, asks, answer, &mut out).await, None);
         assert!(out.is_empty());
         assert_eq!(all(&mut heard).len(), 1);
     }
@@ -3298,7 +3465,10 @@ mod tests {
             (ran, calls)
         };
         let news = Does::News { news: TEAM_NEWS };
-        let asked_and_told = [BoardCall::TeamNews { told: None }, BoardCall::TeamNews { told: Some("r-1".to_owned()) }];
+        let asked_and_told = [
+            BoardCall::TeamNews { told: None, compacted: false, role_given: false },
+            BoardCall::TeamNews { told: Some("r-1".to_owned()), compacted: false, role_given: false },
+        ];
         let claude = r#"{"hook_event_name":"UserPromptSubmit","session_id":"s-1","prompt":"hi"}"#;
         let ((code, out, err), calls) = turn(news, claude);
         assert_eq!((code, err.as_str()), (0, ""));
@@ -3322,7 +3492,10 @@ mod tests {
         // No news: asked, nothing printed, nothing said back.
         assert_eq!(
             turn(Does::Answers, claude),
-            ((0, String::new(), String::new()), vec![BoardCall::TeamNews { told: None }])
+            (
+                (0, String::new(), String::new()),
+                vec![BoardCall::TeamNews { told: None, compacted: false, role_given: false }]
+            )
         );
         // No host there: nothing, at once.
         let home = tempfile::tempdir().unwrap();
@@ -3337,6 +3510,228 @@ mod tests {
         assert_eq!(run(&args, &env, home.path(), &mut claude.as_bytes(), &mut out, &mut err), 0);
         assert!(out.is_empty() && err.is_empty());
         assert!(started.elapsed() < std::time::Duration::from_secs(2));
+    }
+
+    /// A `SessionStart` hook after a compaction hands the whole team again, and only then says it was
+    /// handed on: a quiet hook (Claude Code's) the team alone, its event naming a session or not, one
+    /// that tells the role (Codex's, Muse Code's) both in its one answer, the host told that it
+    /// gives the role. Where they are too long together the role goes alone and the team is not said
+    /// to have been handed on, for the next turn to give; where the role alone is too long, the host
+    /// is told it was not given; without a host, the role kept on disk. Any other start asks for no team, and a quiet hook then prints
+    /// nothing, as it does for a helper agent's compaction, asking nothing at all.
+    #[cfg(unix)]
+    #[test]
+    fn a_compacted_sessions_start_hook_hands_the_team_again_with_the_role_where_it_tells_it() {
+        const BRIEF: &str = "You are **@chief**.";
+        let folder = tempfile::tempdir().unwrap();
+        let role = folder.path().join("role.md");
+        std::fs::write(&role, "The role kept on disk.").unwrap();
+        let role = role.to_string_lossy().into_owned();
+        let start =
+            |source: &str| format!(r#"{{"hook_event_name":"SessionStart","source":"{source}","session_id":"s-1"}}"#);
+        let ran = |does: Does, hook: &str, event: &str| {
+            let (tell, mut heard) = tokio::sync::mpsc::unbounded_channel();
+            let host = socket_host_telling(does, 1, tell);
+            let (code, out, err) = cf4_on(&host, Some("rg-chief"), &["session-role", hook], event);
+            let named = event.contains("session_id").then_some("s-1");
+            assert_eq!((code, err.as_str()), (0, ""), "{event}");
+            let calls: Vec<BoardCall> = all(&mut heard)
+                .into_iter()
+                .map(|request| match request {
+                    HostRequest::Board { call, session, .. } => {
+                        assert_eq!(session.as_deref(), named);
+                        call
+                    }
+                    other => panic!("{other:?}"),
+                })
+                .collect();
+            (out, calls)
+        };
+        let added = |out: &str| {
+            let said: serde_json::Value = serde_json::from_str(out).unwrap();
+            assert_eq!(said["hookSpecificOutput"]["hookEventName"], "SessionStart");
+            said["hookSpecificOutput"]["additionalContext"].as_str().unwrap().to_owned()
+        };
+        let asks = BoardCall::TeamNews { told: None, compacted: true, role_given: false };
+        let with_role = BoardCall::TeamNews { told: None, compacted: true, role_given: true };
+        let handed_on = BoardCall::TeamNews { told: Some("r-1".to_owned()), compacted: false, role_given: false };
+        let host = Does::Briefs { brief: BRIEF, news: TEAM_NEWS };
+
+        let (out, calls) = ran(host, "--quiet", &start("compact"));
+        assert_eq!(added(&out), TEAM_NEWS);
+        assert_eq!(calls, [BoardCall::Started, asks.clone(), handed_on.clone()]);
+        for source in ["startup", "resume", "clear"] {
+            assert_eq!(ran(host, "--quiet", &start(source)), (String::new(), vec![BoardCall::Started]), "{source}");
+        }
+        let helper = start("compact").replace('}', r#","agent_id":"a-1"}"#);
+        assert_eq!(ran(host, "--quiet", &helper), (String::new(), Vec::new()));
+        // Devin gives its model nothing this hook prints: the board is told, and the team is not said
+        // to have been handed on, for the next turn to give.
+        let devin = r#"{"hook_event_name":"PostCompaction","summary":"So far.","session_id":"s-1"}"#;
+        assert_eq!(ran(host, "--quiet", devin), (String::new(), vec![BoardCall::Started, asks.clone()]));
+        // An event that names no session: the board is told of the compaction all the same, and of
+        // no session; and nothing at all of another start.
+        let unnamed = |event: &str| event.replace(r#","session_id":"s-1""#, "");
+        let (out, calls) = ran(host, "--quiet", &unnamed(&start("compact")));
+        assert_eq!((added(&out).as_str(), calls), (TEAM_NEWS, vec![asks.clone(), handed_on.clone()]));
+        assert_eq!(ran(host, "--quiet", &unnamed(devin)), (String::new(), vec![asks.clone()]));
+        assert_eq!(ran(host, "--quiet", &unnamed(&start("startup"))), (String::new(), Vec::new()));
+        // A member that takes tasks is given no news: nothing is printed.
+        let (out, calls) = ran(Does::Answers, "--quiet", &start("compact"));
+        assert_eq!((out.as_str(), calls), ("", vec![BoardCall::Started, asks.clone()]));
+
+        let (out, calls) = ran(host, &role, &start("compact"));
+        assert_eq!(added(&out), format!("{BRIEF}\n\n{TEAM_NEWS}"));
+        assert_eq!(calls, [BoardCall::RoleBrief, with_role.clone(), handed_on]);
+        let (out, calls) = ran(host, &role, &start("startup"));
+        assert_eq!((added(&out).as_str(), calls), (BRIEF, vec![BoardCall::RoleBrief]));
+
+        let long: &'static str = "x".repeat(cf_harness::session_role::ANSWER_MOST - 200).leak();
+        let (out, calls) = ran(Does::Briefs { brief: long, news: long }, &role, &start("compact"));
+        assert_eq!(added(&out), long, "the role alone");
+        assert_eq!(calls, [BoardCall::RoleBrief, with_role], "not said to have been handed on");
+        let past: &'static str = "x".repeat(cf_harness::session_role::ANSWER_MOST).leak();
+        let (out, calls) = ran(Does::Briefs { brief: past, news: TEAM_NEWS }, &role, &start("compact"));
+        let instead = cf_engine::text::role_brief_too_long_for_a_hook(cf_engine::text::Channel::Mcp);
+        assert_eq!((added(&out).as_str(), calls), (instead, vec![BoardCall::RoleBrief, asks]));
+        let (out, _) = ran(Does::Refuses, &role, &start("compact"));
+        assert_eq!(added(&out), "The role kept on disk.");
+    }
+
+    /// `m-8191`: `cf4 session-role --mid-turn` prints how many messages wait as its harness adds it
+    /// to the agent's context. Nothing where none do, for a turn's first model call or a helper
+    /// agent's step (asking nothing), and with a host that refuses, fails, is slow or is not
+    /// there: never an error, and nothing on stderr.
+    #[cfg(unix)]
+    #[test]
+    fn session_role_mid_turn_says_what_waits_and_is_silent_whatever_else_happens() {
+        const TWO: &str = "2 new messages wait for you. End your turn at the next safe step to read them.";
+        const SILENT: (u8, String, String) = (0, String::new(), String::new());
+        let hook = ["session-role", "--mid-turn"];
+        let ran = |does: Does, event: &str| {
+            let (tell, mut heard) = tokio::sync::mpsc::unbounded_channel();
+            let host = socket_host_telling(does, 1, tell);
+            let ran = cf4_on(&host, Some("rg-w1"), &hook, event);
+            (ran, all(&mut heard))
+        };
+        let after_a_call = r#"{"hook_event_name":"PostToolUse","session_id":"s-1","tool_name":"Bash"}"#;
+        let agy = |number: u32| {
+            format!(r#"{{"hookEventName":"PreInvocation","conversationId":"c-1","invocationNum":{number}}}"#)
+        };
+        for event in [after_a_call, &agy(3)] {
+            let ((code, out, err), asked) = ran(Does::Waits { count: 2 }, event);
+            assert_eq!((code, err.as_str()), (0, ""), "{event}");
+            assert_eq!(out, cf_harness::session_role::mid_turn_answer(event.as_bytes(), 2).unwrap());
+            assert!(out.contains(TWO), "{out}");
+            // It tells no session: that is for the hooks of a turn's start.
+            assert!(
+                matches!(&asked[..], [HostRequest::Board { call: BoardCall::MidTurnCheck, session: None, .. }]),
+                "{asked:?}"
+            );
+        }
+        let helper = r#"{"hook_event_name":"PostToolUse","session_id":"s-1","agent_id":"a-1"}"#;
+        for event in [agy(0).as_str(), helper, "", "not json"] {
+            assert_eq!(ran(Does::Waits { count: 2 }, event), (SILENT, Vec::new()), "{event}");
+        }
+        for does in [
+            Does::Waits { count: 0 },
+            Does::Refuses,
+            Does::Errs { code: "store-failed", message: "board store failed" },
+            Does::Answers,
+            Does::Pongs,
+            Does::Drops,
+        ] {
+            assert_eq!(ran(does, after_a_call).0, SILENT);
+        }
+        let started = std::time::Instant::now();
+        assert_eq!(ran(Does::Hangs, after_a_call).0, SILENT);
+        assert!(started.elapsed() < HOOK_WITHIN * 2, "{:?}", started.elapsed());
+        let home = tempfile::tempdir().unwrap();
+        assert_eq!(cf4_with(&home.path().join("none.sock"), &[("CF4_MEMBER", "rg-w1")], &hook, after_a_call), SILENT);
+        // A sub-agent known by its session alone.
+        let named = [
+            ("CF4_MEMBER", "rg-w1"),
+            ("CF4_SESSION_FROM", "OWN"),
+            ("CF4_ROOT_SESSION_FROM", "ROOT"),
+            ("OWN", "s-2"),
+            ("ROOT", "s-1"),
+        ];
+        let (tell, mut heard) = tokio::sync::mpsc::unbounded_channel();
+        let host = socket_host_telling(Does::Waits { count: 2 }, 1, tell);
+        assert_eq!(cf4_with(&host.socket, &named, &hook, after_a_call), SILENT);
+        assert!(all(&mut heard).is_empty());
+    }
+
+    /// `m-8191`: what the host says waits stands after a command's own words; beside JSON, on
+    /// stderr, so that stdout stays whole.
+    #[cfg(unix)]
+    #[test]
+    fn a_commands_reply_is_followed_by_what_the_host_says_waits() {
+        const ONE: &str = "---\n1 new message waits for you. End your turn at the next safe step to read it.\n";
+        let ran = |does: Does, args: &[&str]| {
+            let (tell, _heard) = tokio::sync::mpsc::unbounded_channel();
+            cf4_on(&socket_host_telling(does, 1, tell), Some("rg-w1"), args, "")
+        };
+        for args in [&["board"][..], &["--json", "board"]] {
+            let (code, plain, err) = ran(Does::Answers, args);
+            assert_eq!((code, err.as_str()), (0, ""), "{args:?}");
+            let beside = if args.len() == 1 { (0, plain + ONE, String::new()) } else { (0, plain, ONE.to_owned()) };
+            assert_eq!(ran(Does::Waits { count: 1 }, args), beside, "{args:?}");
+        }
+        // A failure stands on stderr, what waits after it: not after one that is JSON.
+        let (code, out, err) = ran(Does::Waits { count: 1 }, &["browser", "inspect"]);
+        assert!((code, out.as_str()) == (1, "") && err.ends_with(ONE) && err.len() > ONE.len(), "{err}");
+        let (code, out, err) = ran(Does::Waits { count: 1 }, &["--json", "browser", "inspect"]);
+        assert_eq!((code, out.as_str()), (1, ""));
+        assert!(serde_json::from_str::<serde_json::Value>(&err).is_ok(), "{err}");
+    }
+
+    /// Devin runs the hook for its sub-agents' tool calls too: its wire log tells whose each is.
+    #[cfg(unix)]
+    #[test]
+    fn session_role_mid_turn_asks_nothing_for_a_step_devins_wire_log_does_not_call_the_members_own() {
+        let home = tempfile::tempdir().unwrap();
+        let log = home.path().join("devin-wire.jsonl");
+        let ran = |event: &str| {
+            let (tell, mut heard) = tokio::sync::mpsc::unbounded_channel();
+            let host = socket_host_telling(Does::Waits { count: 1 }, 1, tell);
+            let pairs = [("CF4_MEMBER", "rg-w1"), (cf_harness::devin::WIRE_LOG_IN_ENV, log.to_str().unwrap())];
+            let (code, out, err) = cf4_with(&host.socket, &pairs, &["session-role", "--mid-turn"], event);
+            assert_eq!((code, err.as_str()), (0, ""), "{event}");
+            (out.contains("1 new message waits for you."), all(&mut heard).len())
+        };
+        let call = |id: &str| format!(r#"{{"hook_event_name":"PostToolUse","session_id":"s-1","tool_use_id":"{id}"}}"#);
+        // No log there to tell by.
+        assert_eq!(ran(&call("own")), (false, 0));
+        std::fs::write(
+            &log,
+            concat!(
+                r#"{"update":{"toolCallId":"own","_meta":{}}}"#,
+                "\n",
+                r#"{"update":{"toolCallId":"its","_meta":{"cognition.ai/subagent_context":{"parentAgentId":"a-1"}}}}"#,
+                "\n",
+            ),
+        )
+        .unwrap();
+        assert_eq!(ran(&call("own")), (true, 1));
+        for event in [&call("its"), &call("unsaid"), r#"{"hook_event_name":"PostToolUse","session_id":"s-1"}"#] {
+            assert_eq!(ran(event), (false, 0), "{event}");
+        }
+    }
+
+    /// A harness writes its hook the whole event: a hook that stopped reading it would break its pipe.
+    #[test]
+    fn a_hook_reads_an_event_past_what_it_takes_to_its_end_and_says_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let env = Env::from_pairs([("CF4_MEMBER", "rg-w1".to_owned()), ("HOME", dir.path().to_string_lossy().into())]);
+        let output = "x".repeat(3 << 20);
+        let event = format!(r#"{{"hook_event_name":"PostToolUse","tool_name":"Bash","tool_response":"{output}"}}"#);
+        for mode in ["--mid-turn", "--turn", "--guard", "--stop-failure", "--status-line"] {
+            let args = ["session-role", mode].map(str::to_owned);
+            let (mut unread, mut out, mut err) = (event.as_bytes(), Vec::new(), Vec::new());
+            assert_eq!(run(&args, &env, dir.path(), &mut unread, &mut out, &mut err), 0, "{mode}");
+            assert_eq!((unread.len(), out.len(), err.len()), (0, 0, 0), "{mode}");
+        }
     }
 
     #[test]
@@ -3381,6 +3776,7 @@ mod tests {
                 unread_for_you: 0,
                 change: 0,
                 pending_approvals: None,
+                default_team_differing: Vec::new(),
             },
         };
         let json = json_of(&board);
@@ -3571,7 +3967,11 @@ mod tests {
                 let mut write = stream.try_clone().unwrap();
                 for line in std::io::BufReader::new(stream).lines() {
                     let Ok(line) = line else { break };
-                    let Some(frame) = made_up_answer(&line, does, "h1", "b1", &[], &heard) else { break };
+                    let Some(frame) =
+                        made_up_answer(&line, does, "h1", "b1", &[cf_proto::BROWSER_USE_CAPABILITY], &heard)
+                    else {
+                        break;
+                    };
                     if write.write_all(frame.as_bytes()).is_err() {
                         break;
                     }
@@ -4391,7 +4791,7 @@ mod tests {
         let role = cf_proto::MemberRole::Worker;
         let request = |call| catalog::ToolCall { call, spec_body: specs_cmd::SpecBodyMode::Compact };
         let screenshot = request(call);
-        let output = tool_output(role, &screenshot, BoardReply::DesktopRun { result: result.clone() }).unwrap();
+        let output = tool_output(role, &screenshot, BoardReply::DesktopRun { result: result.clone() }, 0).unwrap();
         assert_eq!(output.image, Some(image));
         assert!(output.text.contains("Frame: f-1 (640x480, image/png attached)"), "{}", output.text);
         assert!(!output.text.contains(DATA), "{}", output.text);
@@ -4402,11 +4802,11 @@ mod tests {
             disposition: cf_proto::DesktopActionDisposition::NotDelivered,
             ..result
         };
-        let refused = tool_output(role, &screenshot, BoardReply::DesktopRun { result: failed }).unwrap_err();
+        let refused = tool_output(role, &screenshot, BoardReply::DesktopRun { result: failed }, 0).unwrap_err();
         assert_eq!(refused.code, catalog::CatalogError::BOARD_REFUSED);
         assert!(!refused.message.contains(DATA), "{}", refused.message);
         assert_eq!(
-            tool_output(role, &request(BoardCall::Show { tasks: None }), BoardReply::Heard).unwrap().image,
+            tool_output(role, &request(BoardCall::Show { tasks: None }), BoardReply::Heard, 0).unwrap().image,
             None
         );
     }

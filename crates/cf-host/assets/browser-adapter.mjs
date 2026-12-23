@@ -10,7 +10,7 @@
 //   zero direct `.value` setters or synthetic `input`/`change` events, and zero prototype patching.
 // - Minimal, explicitly scoped read-only supplements cover ONLY demonstrated gaps absent from
 //   `ariaSnapshotJSON`:
-//     1. HTML sensitive-field / readOnly / input-type / maxlength / main-frame / non-editable
+//     1. HTML sensitive-field / readOnly / input-type / maxlength / non-editable
 //        target attributes and off-DOM constrained `<input>` representability probes (never
 //        reading editable `.value` and never falling back to ancestor `innerText`/`textContent`).
 //     2. Owning `<form>` live object identity (`WeakMap`), resolved `action`/`formaction`
@@ -20,13 +20,15 @@
 //        (`context.newCDPSession(page)` + `DOM.describeNode`), catching both JS `attachShadow` and
 //        declarative `<template shadowrootmode="closed">`.
 //     4. Read-only `elementFromPoint` occlusion checks (including scaled/transformed ancestor
-//        iframes), post-hover stability verification, temporary non-mutating capture-phase fill
+//        iframes, checked parent by parent across origins), post-hover stability verification, temporary non-mutating capture-phase fill
 //        focus guard, and in-page edit-outcome verification (`fill_not_applied`).
 // - Authenticated (`controlledPersistent`) mode emits ONLY strict structured metadata
 //   (`origin+pathname`, redacted safe title, structural element catalog with short strictly
 //   sanitized non-sensitive control labels — NEVER body text, container text, form input values,
 //   password/OTP fields, tokens/secrets, query strings, fragments, console errors, or raw vendor
 //   errors).
+// - Screenshots cover sensitive fields before the capture. Pixels are otherwise unredacted.
+// - A site that refuses or challenges this browser is reported, never worked around.
 // - Layer 3 diagnostics invoke real local `lighthouse` when installed (returning `unavailable`
 //   instead of synthetic scores when absent) and real `largest-contentful-paint` entries only.
 // - Exits cleanly on stdin EOF (parent-death containment) or SIGTERM/SIGINT/SIGHUP.
@@ -35,7 +37,7 @@
 //   1. Constants, Reason Tables & Session State
 //   2. Wire, Redaction & No-Echo Helpers
 //   3. Input Parameter Parsing & Validation
-//   4. Browser Lifecycle, Page Tracking & Auth Expiry
+//   4. Browser Lifecycle, Page Tracking & Sign-In Detection
 //   5. Public ARIA Snapshot Indexing, Control Metadata & Observation Builder
 //   6. Shared Live-Target Binding, Geometry, Hover, Fill & Chord Primitives
 //   7. Per-Action Handlers & Thin `handlePerform` Dispatcher
@@ -113,8 +115,21 @@ const CANONICAL_MODIFIERS = new Map([
 ]);
 const ACTIVATING_BASE_KEYS = new Set(["enter", "numpadenter", "return", "space", "spacebar"]);
 const KNOWN_ACTION_KINDS = new Set([
-  "open", "inspect", "click", "fill", "fillFields", "press", "wait", "selectTab", "closeTab",
+  "open", "inspect", "screenshot", "click", "hover", "scroll", "fill", "fillFields", "upload",
+  "download", "press", "wait", "selectTab", "closeTab",
 ]);
+const FILE_CHOOSER_WAIT_MS = 5000;
+const DOWNLOAD_START_WAIT_MS = 6000;
+const DOWNLOAD_FINISH_WAIT_MS = 15000;
+/** Linux allows 255 bytes, and Windows 260 characters for the whole path. */
+const MAX_DOWNLOAD_NAME_BYTES = 160;
+const MAX_DOWNLOAD_EXTENSION_BYTES = 16;
+/** How long a frame may take to say what it holds before a picture covers it whole. */
+const FRAME_ANSWER_WAIT_MS = 5000;
+/** How long a tab may still arrive after the key press that opened it, or after its opener closed. */
+const NEW_TAB_ARRIVAL_MS = 30000;
+/** A full-page picture stops at this many widths; anything taller shrinks past reading. */
+const FULL_PAGE_MAX_ASPECT = 4;
 
 const HTML_NUMBER_RE = /^-?(?:\d+(?:\.\d+)?|\.\d+)(?:[eE][+-]?\d+)?$/;
 const HTML_DATE_RE = /^(\d{4,})-(\d{2})-(\d{2})$/;
@@ -142,7 +157,6 @@ const STALE_REASON_MESSAGES = Object.freeze({
   element_not_editable: "Target element is not editable; run inspect to refresh.",
   element_readonly: "Target element is read-only; run inspect to refresh.",
   file_input_not_allowed: "Target element is a file input; fillFields only supports ordinary fillable controls.",
-  iframe_not_allowed: "Target element is inside an iframe; fillFields only supports main-frame controls.",
   maxlength_exceeded: "Provided value exceeds the target input's maxlength constraint.",
   not_unique_target: "Target element reference did not match a unique live control; run inspect to refresh.",
   overlay_occluded: "Target element is obscured or covered by an overlay; run inspect to refresh.",
@@ -153,6 +167,13 @@ const STALE_REASON_MESSAGES = Object.freeze({
   no_focused_control: "No verified focused control for activating key; run inspect or pass element_ref.",
   pre_dispatch_failed: "Target element could not be interacted with before dispatch; run inspect to refresh.",
   verify_failed: "Target element could not be verified on the current page; run inspect to refresh.",
+});
+
+const POST_CLICK_REASON_MESSAGES = Object.freeze({
+  no_file_chooser: "The control was clicked but did not ask for a file.",
+  single_file_only: "This control takes one file at a time; nothing was uploaded.",
+  no_download: "The control was clicked but no download started.",
+  download_failed: "The download started but did not finish in time; nothing was saved.",
 });
 
 const PRESS_FOCUS_REASON_MESSAGES = Object.freeze({
@@ -185,13 +206,19 @@ let allowNoSandbox = false;
 let browser = null;
 let context = null;
 let tabCounter = 0;
-let activeTabRef = null;
 let generation = 0;
 const liveObjIdSymbolKey = `cf4_obj_id_${crypto.randomBytes(16).toString("hex")}`;
 const fillGuardSymbolKey = `cf4_fill_guard_${crypto.randomBytes(16).toString("hex")}`;
 const tabs = new Map(); // tabRef -> Page
-const tabState = new Map(); // tabRef -> per-tab telemetry & reload/CDP state
-let activeObservation = null;
+const tabState = new Map(); // tabRef -> per-tab owner scope, observation, telemetry & CDP state
+// A scope is the set of tabs one holder of a shared session may see. The host picks the ID and
+// never reuses it.
+const activeTabByScope = new Map(); // scope -> tabRef
+const closedScopes = new Set();
+let sparePage = null; // blank page a persistent context starts with, until a scope takes it
+const ownPages = new WeakSet(); // pages this adapter opened itself
+const openingPages = new Set(); // its `newPage` calls still under way
+let tabSources = []; // { scope, urls, isPress, at } of what may yet have opened a tab that names no opener
 
 // Prevent EPIPE on stdout from leaving orphaned browser children on sudden host kill.
 process.stdout.on("error", () => {
@@ -206,7 +233,9 @@ process.stderr.on("error", () => {});
 function writeResponse(payload) {
   if (shuttingDown) return;
   try {
-    process.stdout.write(JSON.stringify(payload) + "\n");
+    // Half of a surrogate pair, from a cut or from the page itself, is JSON the host cannot read.
+    const wellFormed = (_, value) => (typeof value === "string" ? value.toWellFormed() : value);
+    process.stdout.write(JSON.stringify(payload, wellFormed) + "\n");
   } catch {
     void shutdownAndExit(0);
   }
@@ -216,6 +245,19 @@ function makeTypedError(code, message) {
   const err = new Error(message);
   err.cf4Code = code;
   return err;
+}
+
+/** Resolves to what `work` gives, or to null when it fails or takes longer than `ms`. */
+async function orNullWithin(ms, work) {
+  let timer;
+  const late = new Promise((resolve) => {
+    timer = setTimeout(resolve, ms, null);
+  });
+  try {
+    return await Promise.race([work.catch(() => null), late]);
+  } finally {
+    clearTimeout(timer);
+  }
 }
 
 function sha256(text) {
@@ -586,18 +628,17 @@ function makeActionFailure(tabRef, url, observation, failure, extra = {}) {
   return {
     ok: false,
     tabRef,
-    openTabs: [...tabs.keys()],
+    openTabs: tabRef ? openTabsInScope(tabState.get(tabRef)?.scope) : [],
     url,
     title: null,
     observation,
     failure,
-    authExpired: false,
     ...extra,
   };
 }
 
 function makeDispatchUncertainResult(kind, tabRef, page, st, isAuth) {
-  clearActiveObservation();
+  st.observation = null;
   const safeStep = KNOWN_ACTION_KINDS.has(kind) ? kind : "action";
   return makeActionFailure(
     tabRef,
@@ -611,9 +652,9 @@ function makeDispatchUncertainResult(kind, tabRef, page, st, isAuth) {
 
 function makeStaleTargetResult(kind, reason, tabRef, page, st) {
   const isAuth = mode === "controlledPersistent";
-  if (reason === "document_changed") clearActiveObservation();
+  if (reason === "document_changed") st.observation = null;
   const safeReason = Object.prototype.hasOwnProperty.call(STALE_REASON_MESSAGES, reason) ? reason : "verify_failed";
-  const safeStep = ["click", "fill", "press"].includes(kind) ? kind : "action";
+  const safeStep = KNOWN_ACTION_KINDS.has(kind) ? kind : "action";
   return makeActionFailure(
     tabRef,
     currentPageSafeUrl(page, isAuth),
@@ -624,7 +665,7 @@ function makeStaleTargetResult(kind, reason, tabRef, page, st) {
 
 function makePressFocusRefusal(reason, tabRef, page, st) {
   const isAuth = mode === "controlledPersistent";
-  if (reason === "document_changed") clearActiveObservation();
+  if (reason === "document_changed") st.observation = null;
   const safeReason = Object.prototype.hasOwnProperty.call(PRESS_FOCUS_REASON_MESSAGES, reason)
     ? reason
     : "focus_drifted";
@@ -872,7 +913,7 @@ function isValidHtmlConstrainedInputValue(inputType, raw) {
 }
 
 // =============================================================================
-// 4. Browser Lifecycle, Page Tracking & Auth Expiry
+// 4. Browser Lifecycle, Page Tracking & Sign-In Detection
 // =============================================================================
 
 function launchChromiumOptions(extra = {}, launchMode = mode) {
@@ -966,17 +1007,29 @@ function allocateLoopbackPort() {
   });
 }
 
-function clearActiveObservation() {
-  activeObservation = null;
+function openTabsInScope(scope) {
+  return [...tabs.keys()].filter((ref) => tabState.get(ref)?.scope === scope);
 }
 
-function attachPageListeners(tabRef, page) {
+/** Files `page` under `scope` and returns its new tab reference. */
+function registerTab(page, scope) {
+  tabCounter += 1;
+  const tabRef = `tab-${tabCounter}`;
+  tabs.set(tabRef, page);
+  attachPageListeners(tabRef, page, scope);
+  return tabRef;
+}
+
+function attachPageListeners(tabRef, page, scope) {
   const st = {
+    scope,
+    observation: null,
     consoleErrors: [],
     failedRequests: [],
     domChanges: [],
     structuralChangeCount: 0,
     lastMainStatus: null,
+    siteBlock: null,
     lastNavUrl: "",
     docLoadSeq: 0,
     lastClearedByReload: false,
@@ -986,11 +1039,15 @@ function attachPageListeners(tabRef, page) {
 
   page.on("domcontentloaded", () => {
     st.docLoadSeq += 1;
-    if (activeObservation && activeObservation.tabRef === tabRef) {
+    if (st.observation) {
       st.lastClearedByReload = true;
-      activeObservation = null;
+      st.observation = null;
     }
   });
+  const visited = new Set([page.url()]);
+  page.on("framenavigated", (frame) => visited.add(frame.url()));
+  // A tab the page opens belongs to whoever holds the page.
+  page.on("popup", (popup) => adoptTab(popup, scope));
   page.on("console", (msg) => {
     if (mode === "controlledPersistent") return;
     if (msg.type() === "error") pushBounded(st.consoleErrors, sanitizeText(msg.text()));
@@ -1015,6 +1072,7 @@ function attachPageListeners(tabRef, page) {
     const req = res.request();
     if (req.isNavigationRequest() && req.frame() === page.mainFrame()) {
       st.lastMainStatus = status;
+      st.siteBlock = classifySiteBlock(status, typeof res.headers === "function" ? res.headers() : {});
     }
     if (status >= 400) {
       const method = String(req.method() || "GET").toUpperCase();
@@ -1023,32 +1081,138 @@ function attachPageListeners(tabRef, page) {
     }
   });
   page.on("close", () => {
-    if (activeObservation && activeObservation.tabRef === tabRef) activeObservation = null;
     if (st.cdpSession) {
       const cdp = st.cdpSession;
       st.cdpSession = null;
       cdp.detach?.().catch(() => {});
     }
+    rememberTabSource({ scope, urls: [...visited], isPress: false });
     tabs.delete(tabRef);
     tabState.delete(tabRef);
-    if (activeTabRef === tabRef) {
-      const remaining = [...tabs.keys()];
-      activeTabRef = remaining.length > 0 ? remaining[remaining.length - 1] : null;
+    if (activeTabByScope.get(scope) === tabRef) {
+      const next = openTabsInScope(scope).at(-1);
+      if (next) activeTabByScope.set(scope, next);
+      else activeTabByScope.delete(scope);
     }
   });
 }
 
-async function ensureActivePage() {
-  if (activeTabRef && tabs.has(activeTabRef)) {
-    return { tabRef: activeTabRef, page: tabs.get(activeTabRef) };
+/** Files a tab that a page opened under `scope`, or closes it when no holder is there to have it. */
+function adoptTab(page, scope) {
+  if (page.isClosed()) return;
+  if (scope === null || closedScopes.has(scope)) {
+    void page.close().catch(() => {});
+    return;
   }
-  const page = await context.newPage();
-  tabCounter += 1;
-  const tabRef = `tab-${tabCounter}`;
-  tabs.set(tabRef, page);
-  activeTabRef = tabRef;
-  attachPageListeners(tabRef, page);
+  const st = tabState.get(registerTab(page, scope));
+  // The tab is announced only after its first response, which the listener above has then missed.
+  page
+    .evaluate(() => performance.getEntriesByType("navigation")[0]?.responseStatus)
+    .then((status) => {
+      if (!status || st.lastMainStatus !== null) return;
+      st.lastMainStatus = status;
+      st.siteBlock = classifySiteBlock(status, {});
+    })
+    .catch(() => {});
+}
+
+/**
+ * Remembers what may have opened a tab that names no opener: Enter with a modifier on a link, or a
+ * page that has closed since. Such a tab is announced only once it has loaded.
+ */
+function rememberTabSource(source) {
+  tabSources = [...recentTabSources(), { ...source, at: Date.now() }];
+}
+
+function recentTabSources() {
+  return tabSources.filter((source) => Date.now() - source.at < NEW_TAB_ARRIVAL_MS);
+}
+
+/** Whether a page at `url` names itself as `referrer`: in full to its own site, by its origin to others. */
+function isReferrerOf(url, referrer) {
+  return Boolean(referrer) && URL.canParse(url) && [url.split("#")[0], `${new URL(url).origin}/`].includes(referrer);
+}
+
+/** The scope that opened `page`, which names no opener, or null when that is not certain. */
+async function scopeThatOpened(page) {
+  if (mode !== "controlledPersistent") return 0;
+  const referrer = await orNullWithin(FRAME_ANSWER_WAIT_MS, page.evaluate(() => document.referrer));
+  const recent = recentTabSources();
+  // With several holders among them, the page the tab came from may tell them apart.
+  const named = recent.filter(({ urls }) => urls.some((url) => isReferrerOf(url, referrer)));
+  const sources = [recent, named].find((some) => new Set(some.map(({ scope }) => scope)).size === 1);
+  if (!sources) return null;
+  // A key opens one tab. A page may have opened several before it closed.
+  const press = sources.find(({ isPress }) => isPress);
+  tabSources = recent.filter((source) => source !== press);
+  return sources[0].scope;
+}
+
+/** Finds the holder of a tab that has just opened, unless it is ours or its opener's "popup" event did. */
+async function claimTab(page) {
+  await Promise.allSettled([...openingPages]);
+  const opener = await page.opener();
+  if (opener || ownPages.has(page) || [...tabs.values()].includes(page)) return;
+  adoptTab(page, await scopeThatOpened(page));
+}
+
+/** Follows what the browser does by itself. */
+function watchContext() {
+  const watched = context;
+  watched.on("page", (page) => void claimTab(page).catch(() => {}));
+  // A browser that ended takes this process along, so that the host starts a new one.
+  watched.on("close", () => {
+    if (context === watched) void shutdownAndExit(0);
+  });
+}
+
+async function openOwnPage() {
+  const opening = context.newPage().then((page) => {
+    ownPages.add(page);
+    return page;
+  });
+  openingPages.add(opening);
+  try {
+    return await opening;
+  } finally {
+    openingPages.delete(opening);
+  }
+}
+
+/** Returns the scope's active tab, opening its first one when it has none. */
+async function ensureActivePage(scope) {
+  const active = activeTabByScope.get(scope);
+  if (active) return { tabRef: active, page: tabs.get(active) };
+  let page = sparePage;
+  sparePage = null;
+  if (!page || page.isClosed?.()) page = await openOwnPage();
+  if (closedScopes.has(scope)) {
+    await page.close().catch(() => {});
+    throw makeTypedError("refused", "browser tabs were closed");
+  }
+  const tabRef = registerTab(page, scope);
+  activeTabByScope.set(scope, tabRef);
   return { tabRef, page };
+}
+
+/** Closes every tab of one scope for good, leaving the rest of the session running. */
+async function closeScope(scope) {
+  closedScopes.add(scope);
+  await Promise.all(openTabsInScope(scope).map((ref) => tabs.get(ref).close().catch(() => {})));
+}
+
+/** Classifies the main document's answer from its status and the headers bot-check vendors document. */
+function classifySiteBlock(status, headers) {
+  const mitigation = String(headers["cf-mitigated"] || headers["x-amzn-waf-action"] || "").toLowerCase();
+  if (mitigation === "challenge" || mitigation === "captcha") return { challenge: true };
+  return status === 403 || status === 429 ? { challenge: false, status } : null;
+}
+
+function siteBlockNotice(block) {
+  const what = block.challenge
+    ? "the site put a bot check in front of this automated browser."
+    : `the site refused this page (HTTP ${block.status}). It may reject automated browsers or need access this one lacks.`;
+  return `Blocked: ${what} ConsensFlow does not get past such checks. Use another source or ask the owner.`;
 }
 
 function isLoginLikeUrl(rawUrl) {
@@ -1070,7 +1234,8 @@ function isLoginLikeUrl(rawUrl) {
   }
 }
 
-async function detectAuthExpiry(page, st, requestedUrl) {
+/** Whether the page in this tab wants the owner to sign in. Says nothing about any other site. */
+async function needsSignIn(page, st, requestedUrl) {
   if (mode !== "controlledPersistent") return false;
   if (st.lastMainStatus === 401) return true;
   if (requestedUrl && !isLoginLikeUrl(requestedUrl) && isLoginLikeUrl(page.url())) {
@@ -1108,7 +1273,8 @@ async function handleInit(params) {
     await installFillGuardDispatcher(context);
     // Clean session boundary (`T-1660`): open one fresh blank page and close every restored page.
     const preexisting = [...context.pages()];
-    const freshPage = await context.newPage();
+    watchContext();
+    sparePage = await openOwnPage();
     for (const oldPage of preexisting) {
       try {
         if (!oldPage.isClosed?.()) await oldPage.close();
@@ -1116,21 +1282,16 @@ async function handleInit(params) {
         // Ignore already-closed restored pages.
       }
     }
-    tabCounter += 1;
-    const tabRef = `tab-${tabCounter}`;
-    tabs.set(tabRef, freshPage);
-    activeTabRef = tabRef;
-    attachPageListeners(tabRef, freshPage);
   } else {
     browser = await pw.chromium.launch(launchChromiumOptions({}, "disposable"));
     context = await browser.newContext({ viewport, colorScheme });
     await installFillGuardDispatcher(context);
+    watchContext();
   }
   return { ready: true, mode };
 }
 
 async function closeBrowserResources() {
-  clearActiveObservation();
   for (const st of tabState.values()) {
     if (st?.cdpSession) {
       await st.cdpSession.detach?.().catch(() => {});
@@ -1139,7 +1300,8 @@ async function closeBrowserResources() {
   }
   tabs.clear();
   tabState.clear();
-  activeTabRef = null;
+  activeTabByScope.clear();
+  sparePage = null;
   if (context) {
     const c = context;
     context = null;
@@ -1362,16 +1524,19 @@ function buildAncestorRecords(ancestors, targetRef) {
   return records;
 }
 
-function indexAriaTree(rawTree) {
+function indexAriaTree(rawTree, viewport = null) {
   const roots = Array.isArray(rawTree) ? rawTree : rawTree && typeof rawTree === "object" ? [rawTree] : [];
   const byRef = new Map();
   const duplicateRefs = new Set();
   const ordered = [];
   const activeNodes = [];
 
-  const visit = (node, parent, ancestors) => {
+  // `boxes` are relative to their own frame, so everything inside an iframe counts as in view
+  // exactly when the outermost iframe is.
+  const visit = (node, parent, ancestors, frameInView) => {
     if (!node || typeof node !== "object") return;
     const role = String(node.role || "");
+    const inView = frameInView ?? isBoxInView(node.box, viewport);
     const ref = typeof node.ref === "string" && node.ref ? node.ref : null;
     if (ref && INTERACTIVE_ARIA_ROLES.has(role)) {
       if (byRef.has(ref)) duplicateRefs.add(ref);
@@ -1387,7 +1552,7 @@ function indexAriaTree(rawTree) {
         urlDigest: sha256(node.url || ""),
         disabled: Boolean(node.disabled),
         active: Boolean(node.active),
-        editableRole: EDITABLE_ARIA_ROLES.has(role),
+        inView,
         // `node.text` carries input values in Playwright ARIA snapshots: NEVER used in authenticated mode!
         text: typeof node.text === "string" ? node.text : "",
         ancestors: buildAncestorRecords(ancestors, ref),
@@ -1399,13 +1564,27 @@ function indexAriaTree(rawTree) {
     if (Array.isArray(node.children)) {
       const nextAncestors = [...ancestors, { node, parent }];
       for (const ch of node.children) {
-        if (ch && typeof ch === "object") visit(ch, node, nextAncestors);
+        if (ch && typeof ch === "object") visit(ch, node, nextAncestors, role === "iframe" ? inView : frameInView);
       }
     }
   };
 
-  for (const r of roots) visit(r, null, []);
+  for (const r of roots) visit(r, null, [], null);
   return { byRef, duplicateRefs, ordered, activeNodes };
+}
+
+function isBoxInView(box, viewport) {
+  return Boolean(
+    box && viewport && box.x < viewport.width && box.y < viewport.height && box.x + box.width > 0 && box.y + box.height > 0,
+  );
+}
+
+/** Picks the controls to list, in document order. Those in view win when there are too many. */
+function selectObservedControls(ordered) {
+  if (ordered.length <= MAX_OBSERVATION_CONTROLS) return ordered;
+  const byPriority = [...ordered.filter((n) => n.inView), ...ordered.filter((n) => !n.inView)];
+  const chosen = new Set(byPriority.slice(0, MAX_OBSERVATION_CONTROLS));
+  return ordered.filter((n) => chosen.has(n));
 }
 
 /**
@@ -1415,6 +1594,10 @@ function indexAriaTree(rawTree) {
  */
 function readMinimalControlMeta(el, arg) {
   if (!el || el.nodeType !== 1 || !el.isConnected) return { connected: false };
+  if (arg?.frameContentPoint) {
+    // `el` is an iframe whose cross-origin child asks where one of its points lands.
+    return { connected: true, projected: projectThroughFrames(el, arg.frameContentPoint, arg.expectedTopPoint || null) };
+  }
 
   const EDITABLE_TAGS = new Set(["input", "textarea", "select"]);
   const EDITABLE_ROLES = new Set(["textbox", "searchbox", "combobox", "spinbutton"]);
@@ -1439,12 +1622,12 @@ function readMinimalControlMeta(el, arg) {
   const explicitRole = norm(attr(el, "role") || "").toLowerCase();
 
   const { sensitive, authLabelCandidate, name } = readLabelAndSensitivity();
-  const { readOnly, disabled, editable, maxLength, inMainFrame, inert, targetMetaRaw } = readControlState();
+  const { readOnly, disabled, editable, maxLength, inert, targetMetaRaw } = readControlState();
   const { formSigRaw, formDestSigRaw, formLabel } = readFormSignatures();
   const { hasDomActive, isFocused } = readDeepFocus();
-  const { occluded, hitPoint, topPoint } = arg?.checkOcclusion
+  const { occluded, hitPoint, topPoint, originBoundary } = arg?.checkOcclusion
     ? readOcclusionState()
-    : { occluded: false, hitPoint: null, topPoint: null };
+    : { occluded: false, hitPoint: null, topPoint: null, originBoundary: null };
   const probeFillAccepted =
     typeof arg?.probeFillValue === "string" && tag === "input" && PROBE_INPUT_TYPES.has(inputType)
       ? probeConstrainedFillValue(arg.probeFillValue)
@@ -1462,7 +1645,6 @@ function readMinimalControlMeta(el, arg) {
     editable,
     maxLength,
     probeFillAccepted,
-    inMainFrame,
     inert,
     hasClosedShadow: false,
     hasDomActive,
@@ -1470,6 +1652,7 @@ function readMinimalControlMeta(el, arg) {
     occluded,
     hitPoint,
     topPoint,
+    originBoundary,
     // Sent back to Node for immediate SHA-256 hashing; never emitted to callers.
     targetMetaRaw,
     formSigRaw,
@@ -1675,12 +1858,6 @@ function readMinimalControlMeta(el, arg) {
         }
       }
     }
-    let inMainFrame = true;
-    try {
-      if (win && ((win.parent && win.parent !== win) || (win.top && win.top !== win))) inMainFrame = false;
-    } catch {
-      inMainFrame = false;
-    }
     let inert = false;
     for (let c = el, d = 0; c && d < 48; d += 1) {
       if (c.inert === true || hasA(c, "inert")) {
@@ -1701,7 +1878,7 @@ function readMinimalControlMeta(el, arg) {
       `fenc:${norm(attr(el, "formenctype") || "").toLowerCase()}`,
       `fnv:${hasA(el, "formnovalidate") ? "1" : "0"}`,
     ].join("\u001f");
-    return { readOnly, disabled, editable, maxLength, inMainFrame, inert, targetMetaRaw };
+    return { readOnly, disabled, editable, maxLength, inert, targetMetaRaw };
   }
 
   function readFormSignatures() {
@@ -1799,6 +1976,102 @@ function readMinimalControlMeta(el, arg) {
     return { hasDomActive: true, isFocused: Boolean(deepAe === el) };
   }
 
+  function hitInDoc(targetDoc, x, y) {
+    let h = targetDoc.elementFromPoint(x, y);
+    for (let sd = 0; h && h.shadowRoot && typeof h.shadowRoot.elementFromPoint === "function" && sd < 8; sd += 1) {
+      const inner = h.shadowRoot.elementFromPoint(x, y);
+      if (!inner || inner === h) break;
+      h = inner;
+    }
+    return h;
+  }
+  function matchesExpectedTop(px, py, maxW, maxH, expectedTop, hitCheck) {
+    if (!expectedTop) return true;
+    const topX = expectedTop.x;
+    const topY = expectedTop.y;
+    return (
+      typeof topX === "number" &&
+      typeof topY === "number" &&
+      Math.abs(px - topX) <= 1 &&
+      Math.abs(py - topY) <= 1 &&
+      topX >= 0 &&
+      topX <= maxW &&
+      topY >= 0 &&
+      topY <= maxH &&
+      hitCheck(topX, topY)
+    );
+  }
+  function hasUnsupportedTransform(pWin, frameEl) {
+    if (!pWin || typeof pWin.getComputedStyle !== "function") return false;
+    const matrix2d = /^matrix\(\s*([-+eE0-9.]+)\s*,\s*([-+eE0-9.]+)\s*,\s*([-+eE0-9.]+)\s*,\s*([-+eE0-9.]+)\s*,/;
+    for (let anc = frameEl, ad = 0; anc && anc.nodeType === 1 && ad < 48; ad += 1) {
+      const acs = pWin.getComputedStyle(anc);
+      if (acs) {
+        if (acs.zoom && acs.zoom !== "normal" && acs.zoom !== "1") {
+          const z = parseFloat(acs.zoom);
+          if (!Number.isFinite(z) || Math.abs(z - 1) > 1e-4) return true;
+        }
+        if (acs.rotate && acs.rotate !== "none" && !/^[+-]?0(?:\.0+)?(?:deg|rad|grad|turn)?$/i.test(acs.rotate.trim())) {
+          return true;
+        }
+        if (acs.scale && acs.scale !== "none") {
+          const parts = acs.scale.trim().split(/\s+/).map(Number);
+          if (parts.length === 0 || parts.some((n) => !Number.isFinite(n) || !(n > 0))) return true;
+        }
+        if (acs.transform && acs.transform !== "none") {
+          const m = matrix2d.exec(acs.transform);
+          if (!m) return true;
+          const [a, b, c, d] = [Number(m[1]), Number(m[2]), Number(m[3]), Number(m[4])];
+          if (!(a > 0) || !(d > 0) || Math.abs(b) > 1e-4 || Math.abs(c) > 1e-4) return true;
+        }
+      }
+      anc = nextAncestor(anc);
+    }
+    return false;
+  }
+  /** The `<iframe>` holding `childWin`, or null when its parent is another origin. */
+  function readableFrameElement(childWin) {
+    try {
+      return childWin.frameElement || null;
+    } catch {
+      return null;
+    }
+  }
+  /**
+   * Carries a point inside `startFrameEl`'s content up through every ancestor frame this document
+   * may read, checking at each one that the frame itself is what the point hits. `atTop` is false
+   * when a cross-origin parent stops it, and Node resumes there (`projectAcrossOrigins`). Null means
+   * covered, off screen, zoomed, or a transform that is not axis-aligned.
+   */
+  function projectThroughFrames(startFrameEl, point, expectedTop) {
+    let frameEl = startFrameEl;
+    let { x, y } = point;
+    for (let levels = 1; levels <= 8; levels += 1) {
+      const parentDoc = frameEl.ownerDocument;
+      if (!parentDoc || typeof parentDoc.elementFromPoint !== "function") return null;
+      const pWin = parentDoc.defaultView || null;
+      if (hasUnsupportedTransform(pWin, frameEl)) return null;
+      const fRect = frameEl.getBoundingClientRect();
+      const fCs = pWin && typeof pWin.getComputedStyle === "function" ? pWin.getComputedStyle(frameEl) : null;
+      const numCss = (prop) => (fCs ? parseFloat(fCs[prop]) || 0 : 0);
+      const { offsetWidth, offsetHeight } = frameEl;
+      if (!(offsetWidth > 0) || !(offsetHeight > 0) || !(fRect.width > 0) || !(fRect.height > 0)) return null;
+      x = fRect.left + (numCss("borderLeftWidth") + numCss("paddingLeft") + x) * (fRect.width / offsetWidth);
+      y = fRect.top + (numCss("borderTopWidth") + numCss("paddingTop") + y) * (fRect.height / offsetHeight);
+      const pvw = pWin && pWin.innerWidth ? pWin.innerWidth : fRect.right;
+      const pvh = pWin && pWin.innerHeight ? pWin.innerHeight : fRect.bottom;
+      if (x < 0 || x > pvw || y < 0 || y > pvh || hitInDoc(parentDoc, x, y) !== frameEl) return null;
+      if (!pWin || !pWin.parent || pWin.parent === pWin) {
+        const reached = matchesExpectedTop(x, y, pvw, pvh, expectedTop, (tx, ty) => hitInDoc(parentDoc, tx, ty) === frameEl);
+        return reached ? { x, y, levels, atTop: true } : null;
+      }
+      const next = readableFrameElement(pWin);
+      if (!next) return { x, y, levels, atTop: false };
+      frameEl = next;
+    }
+    return null;
+  }
+
   function readOcclusionState() {
     const rect = typeof el.getBoundingClientRect === "function" ? el.getBoundingClientRect() : null;
     if (!rect || rect.width <= 0 || rect.height <= 0) {
@@ -1817,16 +2090,6 @@ function readMinimalControlMeta(el, arg) {
       return { occluded: true, hitPoint: null, topPoint: null };
     }
 
-    const MATRIX2D_RE = /^matrix\(\s*([-+eE0-9.]+)\s*,\s*([-+eE0-9.]+)\s*,\s*([-+eE0-9.]+)\s*,\s*([-+eE0-9.]+)\s*,/;
-    const hitInDoc = (targetDoc, x, y) => {
-      let h = targetDoc.elementFromPoint(x, y);
-      for (let sd = 0; h && h.shadowRoot && typeof h.shadowRoot.elementFromPoint === "function" && sd < 8; sd += 1) {
-        const inner = h.shadowRoot.elementFromPoint(x, y);
-        if (!inner || inner === h) break;
-        h = inner;
-      }
-      return h;
-    };
     const hitsTargetEl = (targetDoc, x, y) => {
       for (let cur = hitInDoc(targetDoc, x, y), d = 0; cur && d < 48; d += 1) {
         if (cur === el) return true;
@@ -1834,100 +2097,27 @@ function readMinimalControlMeta(el, arg) {
       }
       return false;
     };
-    const matchesExpectedTop = (px, py, maxW, maxH, expectedTop, hitCheck) => {
-      if (!expectedTop) return true;
-      const topX = expectedTop.x;
-      const topY = expectedTop.y;
-      return (
-        typeof topX === "number" &&
-        typeof topY === "number" &&
-        Math.abs(px - topX) <= 1 &&
-        Math.abs(py - topY) <= 1 &&
-        topX >= 0 &&
-        topX <= maxW &&
-        topY >= 0 &&
-        topY <= maxH &&
-        hitCheck(topX, topY)
-      );
-    };
-    const hasUnsupportedTransform = (pWin, frameEl) => {
-      if (!pWin || typeof pWin.getComputedStyle !== "function") return false;
-      for (let anc = frameEl, ad = 0; anc && anc.nodeType === 1 && ad < 48; ad += 1) {
-        const acs = pWin.getComputedStyle(anc);
-        if (acs) {
-          if (acs.zoom && acs.zoom !== "normal" && acs.zoom !== "1") {
-            const z = parseFloat(acs.zoom);
-            if (!Number.isFinite(z) || Math.abs(z - 1) > 1e-4) return true;
-          }
-          if (acs.rotate && acs.rotate !== "none" && !/^[+-]?0(?:\.0+)?(?:deg|rad|grad|turn)?$/i.test(acs.rotate.trim())) {
-            return true;
-          }
-          if (acs.scale && acs.scale !== "none") {
-            const parts = acs.scale.trim().split(/\s+/).map(Number);
-            if (parts.length === 0 || parts.some((n) => !Number.isFinite(n) || !(n > 0))) return true;
-          }
-          if (acs.transform && acs.transform !== "none") {
-            const m = MATRIX2D_RE.exec(acs.transform);
-            if (!m) return true;
-            const [a, b, c, d] = [Number(m[1]), Number(m[2]), Number(m[3]), Number(m[4])];
-            if (!(a > 0) || !(d > 0) || Math.abs(b) > 1e-4 || Math.abs(c) > 1e-4) return true;
-          }
-        }
-        anc = nextAncestor(anc);
-      }
-      return false;
-    };
     const verifyPoint = (cx, cy, expectedTop) => {
       if (cx < bLeft || cx > bRight || cy < bTop || cy > bBottom || !hitsTargetEl(doc, cx, cy)) return null;
+      const hitPoint = { cx, cy };
       if (!win || !win.parent || win.parent === win) {
         if (!matchesExpectedTop(cx, cy, vw, vh, expectedTop, (tx, ty) => hitsTargetEl(doc, tx, ty))) return null;
-        return { hitPoint: { cx, cy }, topPoint: { x: cx, y: cy } };
+        return { hitPoint, topPoint: { x: cx, y: cy }, originBoundary: null };
       }
-      // Walk ancestor frames to top viewport, failing closed on cross-origin, zoom !== 1, or non-axis-aligned transforms.
-      let curWin = win;
-      let px = cx;
-      let py = cy;
-      for (let fd = 0; curWin && curWin.parent && curWin.parent !== curWin && fd < 8; fd += 1) {
-        let frameEl = null;
-        let parentDoc = null;
-        try {
-          frameEl = curWin.frameElement;
-          parentDoc = frameEl?.ownerDocument || null;
-        } catch {
-          return null;
-        }
-        if (!frameEl || !parentDoc || typeof parentDoc.elementFromPoint !== "function") return null;
-        const pWin = parentDoc.defaultView || null;
-        if (hasUnsupportedTransform(pWin, frameEl)) return null;
-        const fRect = frameEl.getBoundingClientRect();
-        const fCs = pWin && typeof pWin.getComputedStyle === "function" ? pWin.getComputedStyle(frameEl) : null;
-        const numCss = (prop) => (fCs ? parseFloat(fCs[prop]) || 0 : 0);
-        const [bl, br, bt, bb] = [numCss("borderLeftWidth"), numCss("borderRightWidth"), numCss("borderTopWidth"), numCss("borderBottomWidth")];
-        const [pl, pr, pt, pb] = [numCss("paddingLeft"), numCss("paddingRight"), numCss("paddingTop"), numCss("paddingBottom")];
-        const layoutW = frameEl.offsetWidth || bl + br + pl + pr + (curWin.innerWidth || 0);
-        const layoutH = frameEl.offsetHeight || bt + bb + pt + pb + (curWin.innerHeight || 0);
-        if (!(layoutW > 0) || !(layoutH > 0) || !(fRect.width > 0) || !(fRect.height > 0)) return null;
-        px = fRect.left + (bl + pl + px) * (fRect.width / layoutW);
-        py = fRect.top + (bt + pt + py) * (fRect.height / layoutH);
-        const pvw = pWin && pWin.innerWidth ? pWin.innerWidth : fRect.right;
-        const pvh = pWin && pWin.innerHeight ? pWin.innerHeight : fRect.bottom;
-        if (px < 0 || px > pvw || py < 0 || py > pvh || hitInDoc(parentDoc, px, py) !== frameEl) return null;
-        if (pWin && pWin.parent === pWin) {
-          if (!matchesExpectedTop(px, py, pvw, pvh, expectedTop, (tx, ty) => hitInDoc(parentDoc, tx, ty) === frameEl)) {
-            return null;
-          }
-        }
-        curWin = pWin;
-      }
-      if (curWin && curWin.parent && curWin.parent !== curWin) return null;
-      return { hitPoint: { cx, cy }, topPoint: { x: px, y: py } };
+      const frameEl = readableFrameElement(win);
+      if (!frameEl) return { hitPoint, topPoint: null, originBoundary: { x: cx, y: cy, levels: 0 } };
+      const projected = projectThroughFrames(frameEl, { x: cx, y: cy }, expectedTop);
+      if (!projected) return null;
+      return projected.atTop
+        ? { hitPoint, topPoint: { x: projected.x, y: projected.y }, originBoundary: null }
+        : { hitPoint, topPoint: null, originBoundary: projected };
     };
 
     const expectedPt = arg?.expectedHitPoint;
     if (expectedPt && typeof expectedPt.cx === "number" && typeof expectedPt.cy === "number") {
       const verified = verifyPoint(expectedPt.cx, expectedPt.cy, arg?.expectedTopPoint || null);
       return verified
-        ? { occluded: false, hitPoint: verified.hitPoint, topPoint: verified.topPoint }
+        ? { occluded: false, ...verified }
         : { occluded: true, hitPoint: { cx: expectedPt.cx, cy: expectedPt.cy }, topPoint: null };
     }
 
@@ -1950,7 +2140,7 @@ function readMinimalControlMeta(el, arg) {
     pushRectCenter(rect);
     for (const cand of candidates) {
       const verified = verifyPoint(cand.cx, cand.cy, null);
-      if (verified) return { occluded: false, hitPoint: verified.hitPoint, topPoint: verified.topPoint };
+      if (verified) return { occluded: false, ...verified };
     }
     return {
       occluded: true,
@@ -2026,6 +2216,32 @@ function readMinimalControlMeta(el, arg) {
   }
 }
 
+/**
+ * Finishes an occlusion check a page could not: a cross-origin parent hides its layout from the
+ * child, so each such parent checks its own `<iframe>` through Playwright's frame handles.
+ * Returns the point in top-level viewport coordinates, or null when a parent covers it.
+ */
+async function projectAcrossOrigins(loc, boundary, expectedTopPoint) {
+  const target = await loc.elementHandle({ timeout: 1000 });
+  let frame = await target.ownerFrame();
+  await target.dispose();
+  let point = boundary;
+  for (let hop = 0; hop < 8; hop += 1) {
+    for (let i = 0; frame && i < point.levels; i += 1) frame = frame.parentFrame();
+    if (!frame) return null;
+    const frameEl = await frame.frameElement();
+    const answer = await frameEl.evaluate(readMinimalControlMeta, {
+      frameContentPoint: { x: point.x, y: point.y },
+      expectedTopPoint,
+    });
+    await frameEl.dispose();
+    point = answer.projected;
+    if (!point) return null;
+    if (point.atTop) return { x: point.x, y: point.y };
+  }
+  return null;
+}
+
 async function fetchControlMeta(page, pwRef, options = {}) {
   try {
     const loc = page.getByRef(pwRef);
@@ -2043,6 +2259,10 @@ async function fetchControlMeta(page, pwRef, options = {}) {
       { timeout: options.timeout ?? 1500 },
     );
     if (!meta || !meta.connected) return null;
+    if (meta.originBoundary) {
+      meta.topPoint = await projectAcrossOrigins(loc, meta.originBoundary, options.expectedTopPoint || null);
+      meta.occluded = !meta.topPoint;
+    }
     return {
       tag: meta.tag,
       rawType: meta.rawType,
@@ -2054,7 +2274,6 @@ async function fetchControlMeta(page, pwRef, options = {}) {
       editable: Boolean(meta.editable),
       maxLength: typeof meta.maxLength === "number" ? meta.maxLength : -1,
       probeFillAccepted: meta.probeFillAccepted !== false,
-      inMainFrame: meta.inMainFrame !== false,
       inert: Boolean(meta.inert),
       hasClosedShadow: Boolean(meta.hasClosedShadow),
       hasDomActive: Boolean(meta.hasDomActive),
@@ -2106,26 +2325,43 @@ async function ensureCdpSession(tabRef, page) {
  * JS `attachShadow({ mode: "closed" })` and declarative `<template shadowrootmode="closed">`) via
  * Playwright's public `context.newCDPSession`. Fails closed (`true`) if CDP inspection errors.
  */
-async function activeElementHasClosedShadow(tabRef, page) {
+function activeElementHasClosedShadow(tabRef, page) {
+  const expression =
+    "(() => { let d = document; let a = d.activeElement; for (let i = 0; i < 8 && a; i++) { if (a.shadowRoot && a.shadowRoot.activeElement) { a = a.shadowRoot.activeElement; continue; } if (a.tagName === 'IFRAME') { try { if (a.contentDocument && a.contentDocument.activeElement) { d = a.contentDocument; a = d.activeElement; continue; } } catch { break; } } break; } return a; })()";
+  return checkOverCdp(tabRef, page, expression, async (cdp, objectId) => {
+    const desc = await cdp.send("DOM.describeNode", { objectId, depth: 8, pierce: true });
+    return cdpNodeHasClosedShadow(desc?.node);
+  });
+}
+
+/** Whether a closed shadow root keeps from view what is under `point`, and may scroll there. */
+function isClosedShadowAt(tabRef, page, point) {
+  const expression = `(${readScrollOffsetsAt})(${JSON.stringify({ ...point, asElements: true })})`;
+  return checkOverCdp(tabRef, page, expression, async (cdp, objectId) => {
+    const listed = await cdp.send("Runtime.getProperties", { objectId, ownProperties: true });
+    const elements = listed.result.filter(({ value }) => value?.subtype === "node");
+    const described = await Promise.all(
+      elements.map(({ value }) => cdp.send("DOM.describeNode", { objectId: value.objectId })),
+    );
+    return described.some(({ node }) => node.shadowRoots?.some((root) => root.shadowRootType === "closed"));
+  });
+}
+
+/** Answers `check` on the object that `expression` gives in the page. True when it cannot be checked. */
+async function checkOverCdp(tabRef, page, expression, check) {
   if (!context || typeof context.newCDPSession !== "function") return false;
   const cdp = await ensureCdpSession(tabRef, page);
   if (!cdp) return true;
-  const group = "cf4_closed_shadow_chk";
+  const objectGroup = "cf4_closed_shadow_chk";
   try {
-    const evalRes = await cdp.send("Runtime.evaluate", {
-      expression:
-        "(() => { let d = document; let a = d.activeElement; for (let i = 0; i < 8 && a; i++) { if (a.shadowRoot && a.shadowRoot.activeElement) { a = a.shadowRoot.activeElement; continue; } if (a.tagName === 'IFRAME') { try { if (a.contentDocument && a.contentDocument.activeElement) { d = a.contentDocument; a = d.activeElement; continue; } } catch { break; } } break; } return a; })()",
-      objectGroup: group,
-    });
-    if (evalRes?.exceptionDetails) return true;
-    const objectId = evalRes?.result?.objectId;
-    if (!objectId) return false;
-    const desc = await cdp.send("DOM.describeNode", { objectId, depth: 8, pierce: true });
-    return cdpNodeHasClosedShadow(desc?.node);
+    const evaluated = await cdp.send("Runtime.evaluate", { expression, objectGroup });
+    if (evaluated?.exceptionDetails) return true;
+    const objectId = evaluated?.result?.objectId;
+    return objectId ? await check(cdp, objectId) : false;
   } catch {
     return true;
   } finally {
-    await cdp.send("Runtime.releaseObjectGroup", { objectGroup: group }).catch(() => {});
+    await cdp.send("Runtime.releaseObjectGroup", { objectGroup }).catch(() => {});
   }
 }
 
@@ -2221,7 +2457,9 @@ function formatObservationRow(entry, { isAuth, verifiedFocusedRef, suppressValue
 
 async function buildObservation(tabRef, page, options = {}) {
   const st = tabState.get(tabRef);
-  const startDocLoadSeq = st ? st.docLoadSeq : 0;
+  if (!st) throw new Error("browser tab was closed");
+  const startDocLoadSeq = st.docLoadSeq;
+  st.observation = null;
   generation += 1;
   const currentGen = generation;
 
@@ -2247,13 +2485,13 @@ async function buildObservation(tabRef, page, options = {}) {
 
   let ariaTree = [];
   try {
-    ariaTree = await page.ariaSnapshotJSON({ mode: "ai", timeout: 3000 });
+    ariaTree = await page.ariaSnapshotJSON({ mode: "ai", boxes: true, timeout: 3000 });
   } catch {
     ariaTree = [];
   }
 
-  const indexed = indexAriaTree(ariaTree);
-  const selected = indexed.ordered.slice(0, MAX_OBSERVATION_CONTROLS);
+  const indexed = indexAriaTree(ariaTree, page.viewportSize?.());
+  const selected = selectObservedControls(indexed.ordered);
   const metas = await Promise.all(selected.map((node) => fetchControlMeta(page, node.pwRef, { authMode: isAuth, timeout: 1500 })));
 
   // If the active interactive control lies past MAX_OBSERVATION_CONTROLS, fetch its meta too.
@@ -2279,7 +2517,6 @@ async function buildObservation(tabRef, page, options = {}) {
     }
   }
 
-  const navRaced = Boolean(st && st.docLoadSeq !== startDocLoadSeq);
   const entries = new Map();
   const catalogEntries = [];
   for (let idx = 0; idx < selected.length; idx += 1) {
@@ -2287,7 +2524,7 @@ async function buildObservation(tabRef, page, options = {}) {
     if (!meta) continue;
     const aria = selected[idx];
     const ref = `el-${currentGen}-${catalogEntries.length + 1}`;
-    const entry = { ref, pwRef: aria.pwRef, generation: currentGen, tabRef, docLoadSeq: startDocLoadSeq, aria, meta };
+    const entry = { ref, pwRef: aria.pwRef, aria, meta };
     catalogEntries.push(entry);
     entries.set(ref, entry);
   }
@@ -2299,15 +2536,7 @@ async function buildObservation(tabRef, page, options = {}) {
     if (matched) {
       if (!matched.meta.hasDomActive || matched.meta.isFocused) activeCandidate = matched;
     } else if (extraActiveNode && extraActiveMeta && (!extraActiveMeta.hasDomActive || extraActiveMeta.isFocused)) {
-      activeCandidate = {
-        ref: null,
-        pwRef: extraActiveNode.pwRef,
-        generation: currentGen,
-        tabRef,
-        docLoadSeq: startDocLoadSeq,
-        aria: extraActiveNode,
-        meta: extraActiveMeta,
-      };
+      activeCandidate = { ref: null, pwRef: extraActiveNode.pwRef, aria: extraActiveNode, meta: extraActiveMeta };
     }
   }
   if (activeCandidate && !activeCandidate.meta.hasClosedShadow && (await activeElementHasClosedShadow(tabRef, page))) {
@@ -2315,14 +2544,16 @@ async function buildObservation(tabRef, page, options = {}) {
   }
 
   const { focusedTarget, verifiedFocusedRef, focusDrifted } = resolveObservationFocus(activeCandidate, options);
-  if (!navRaced) {
-    activeObservation = { generation: currentGen, tabRef, docLoadSeq: startDocLoadSeq, entries, focusedTarget, focusDrifted };
-    if (st) st.lastClearedByReload = false;
-  } else {
-    activeObservation = null;
+  if (st.docLoadSeq === startDocLoadSeq) {
+    st.observation = { tabRef, docLoadSeq: startDocLoadSeq, entries, focusedTarget, focusDrifted };
+    st.lastClearedByReload = false;
   }
 
-  const lines = [`Page: ${title || "(untitled)"} (${safeUrl || "about:blank"}) [gen ${currentGen}]`];
+  const lines = [
+    ...(options.notice ? [options.notice] : []),
+    ...(st.siteBlock ? [siteBlockNotice(st.siteBlock)] : []),
+    `Page: ${title || "(untitled)"} (${safeUrl || "about:blank"}) [gen ${currentGen}]`,
+  ];
   for (const entry of catalogEntries) {
     lines.push(formatObservationRow(entry, { isAuth, verifiedFocusedRef, suppressValueRefs, sanitizeNoEcho }));
   }
@@ -2332,7 +2563,7 @@ async function buildObservation(tabRef, page, options = {}) {
   }
   return {
     tabRef,
-    openTabs: [...tabs.keys()],
+    openTabs: openTabsInScope(st.scope),
     url: safeUrl || null,
     title: title || null,
     observation: clipMultiline(lines.join("\n"), MAX_OBSERVATION_CHARS),
@@ -2343,18 +2574,13 @@ async function buildObservation(tabRef, page, options = {}) {
 // 6. Shared Live-Target Binding, Geometry, Hover, Fill & Chord Primitives
 // =============================================================================
 
-function resolveEntry(tabRef, elRef, st) {
+function resolveEntry(elRef, st) {
   if (!elRef || typeof elRef !== "string") return { ok: false, reason: "stale_ref" };
-  const obs = activeObservation;
-  if (!obs || obs.tabRef !== tabRef) {
-    return { ok: false, reason: st?.lastClearedByReload ? "document_changed" : "stale_ref" };
-  }
-  if (st && obs.docLoadSeq !== st.docLoadSeq) return { ok: false, reason: "document_changed" };
+  const obs = st.observation;
+  if (!obs) return { ok: false, reason: st.lastClearedByReload ? "document_changed" : "stale_ref" };
+  if (obs.docLoadSeq !== st.docLoadSeq) return { ok: false, reason: "document_changed" };
   const entry = obs.entries.get(elRef);
-  if (!entry || entry.generation !== generation || entry.tabRef !== tabRef) {
-    return { ok: false, reason: "stale_ref" };
-  }
-  return { ok: true, obs, entry };
+  return entry ? { ok: true, obs, entry } : { ok: false, reason: "stale_ref" };
 }
 
 function compareEntries(expected, actualNode, actualMeta, opts = {}) {
@@ -2379,7 +2605,6 @@ function compareEntries(expected, actualNode, actualMeta, opts = {}) {
     ? actualMeta.formDestDigest !== expected.meta.formDestDigest
     : actualMeta.formDigest !== expected.meta.formDigest;
   if (formChanged) return { ok: false, reason: "form_changed" };
-  if (opts.requireMainFrame && !actualMeta.inMainFrame) return { ok: false, reason: "iframe_not_allowed" };
   if (opts.rejectFileInput && actualMeta.tag === "input" && actualMeta.inputType === "file") {
     return { ok: false, reason: "file_input_not_allowed" };
   }
@@ -2858,7 +3083,6 @@ async function executeNativeVerifiedFill(page, obs, entry, val, opts, setDispatc
   const verifyOptsBase = {
     requireEditable: true,
     requireActionable: true,
-    requireMainFrame: Boolean(opts.requireMainFrame),
     rejectFileInput: Boolean(opts.rejectFileInput),
     requireUniqueLocator: Boolean(opts.requireUniqueLocator),
     allowSubmitterDisabledChange: Boolean(opts.allowSubmitterDisabledChange),
@@ -3014,29 +3238,35 @@ async function handleCloseSession() {
     title: null,
     observation: "Browser session closed.",
     failure: null,
-    authExpired: false,
   };
 }
 
-async function handleSelectTab(action, isAuth) {
+/** Looks a tab up in the caller's own scope; another holder's tab reads exactly like a missing one. */
+function findTabInScope(ref, scope) {
+  return tabState.get(ref)?.scope === scope ? { page: tabs.get(ref), st: tabState.get(ref) } : null;
+}
+
+function makeTabNotFound(kind, ref, scope, isAuth) {
+  const active = activeTabByScope.get(scope) ?? null;
+  return makeActionFailure(
+    active,
+    null,
+    isAuth ? "authenticated browser tab not found" : `Unknown tab reference ${ref}.`,
+    makeFailure(isAuth ? kind : `${kind}(${ref})`, tabState.get(active)),
+  );
+}
+
+async function handleSelectTab(action, scope, isAuth) {
   const ref = action.tab_ref ?? action.tabRef;
-  if (!tabs.has(ref)) {
-    const st = activeTabRef ? tabState.get(activeTabRef) : null;
-    return makeActionFailure(
-      activeTabRef,
-      null,
-      isAuth ? "authenticated browser tab not found" : `Unknown tab reference ${ref}.`,
-      makeFailure(isAuth ? "selectTab" : `selectTab(${ref})`, st),
-    );
-  }
-  activeTabRef = ref;
-  const page = tabs.get(ref);
-  const st = tabState.get(ref);
+  const found = findTabInScope(ref, scope);
+  if (!found) return makeTabNotFound("selectTab", ref, scope, isAuth);
+  const { page, st } = found;
+  activeTabByScope.set(scope, ref);
   try {
-    clearActiveObservation();
+    st.observation = null;
     await page.bringToFront();
     const obs = await buildObservation(ref, page);
-    return { ok: true, ...obs, failure: null, authExpired: false };
+    return { ok: true, ...obs, failure: null };
   } catch (err) {
     if (isAuth) {
       return makeActionFailure(ref, strictAuthOriginPath(page.url()) || null, "authenticated browser action failed", makeFailure("selectTab", st));
@@ -3045,35 +3275,26 @@ async function handleSelectTab(action, isAuth) {
   }
 }
 
-async function handleCloseTab(action, isAuth) {
+async function handleCloseTab(action, scope, isAuth) {
   const ref = action.tab_ref ?? action.tabRef;
-  const page = tabs.get(ref);
-  if (!page) {
-    const st = activeTabRef ? tabState.get(activeTabRef) : null;
-    return makeActionFailure(
-      activeTabRef,
-      null,
-      isAuth ? "authenticated browser tab not found" : `Unknown tab reference ${ref}.`,
-      makeFailure(isAuth ? "closeTab" : `closeTab(${ref})`, st),
-    );
-  }
-  const st = tabState.get(ref);
+  const found = findTabInScope(ref, scope);
+  if (!found) return makeTabNotFound("closeTab", ref, scope, isAuth);
+  const { page, st } = found;
   try {
-    if (activeObservation && activeObservation.tabRef === ref) clearActiveObservation();
+    st.observation = null;
     await page.close();
     return {
       ok: true,
-      tabRef: activeTabRef,
-      openTabs: [...tabs.keys()],
+      tabRef: activeTabByScope.get(scope) ?? null,
+      openTabs: openTabsInScope(scope),
       url: null,
       title: null,
       observation: `Closed ${ref}.`,
       failure: null,
-      authExpired: false,
     };
   } catch (err) {
     if (isAuth) {
-      return makeActionFailure(activeTabRef, null, "authenticated browser action failed", makeFailure("closeTab", st));
+      return makeActionFailure(ref, null, "authenticated browser action failed", makeFailure("closeTab", st));
     }
     throw err;
   }
@@ -3081,7 +3302,7 @@ async function handleCloseTab(action, isAuth) {
 
 async function handleOpen(action, page, st, isAuth) {
   const requestedUrl = action.url;
-  clearActiveObservation();
+  st.observation = null;
   st.docLoadSeq += 1;
   st.lastClearedByReload = false;
   const vp = parseViewport(action.viewport);
@@ -3093,6 +3314,7 @@ async function handleOpen(action, page, st, isAuth) {
   st.domChanges = [];
   st.structuralChangeCount = 0;
   st.lastMainStatus = null;
+  st.siteBlock = null;
   st.lastNavUrl = requestedUrl;
   const beforeUrl = currentPageSafeUrl(page, isAuth) || "about:blank";
   await page.goto(requestedUrl, { waitUntil: "domcontentloaded", timeout: 25000 });
@@ -3102,44 +3324,323 @@ async function handleOpen(action, page, st, isAuth) {
   return { done: false, requestedUrl, observeOptions: {} };
 }
 
-async function handleClick(action, tabRef, page, st, isAuth, setDispatched) {
-  const elRef = action.element_ref ?? action.elementRef;
-  const resolved = resolveEntry(tabRef, elRef, st);
-  if (!resolved.ok) return { done: true, result: makeStaleTargetResult("click", resolved.reason, tabRef, page, st) };
+const POINTER_VERIFY_OPTS = Object.freeze({ requireEditable: false, requireFocused: false, requireActionable: true });
+
+/** Verifies `elRef`, brings it into view and waits until nothing covers it. */
+async function preparePointerTarget(kind, elRef, tabRef, page, st) {
+  const refuse = (reason) => ({ ok: false, result: makeStaleTargetResult(kind, reason, tabRef, page, st) });
+  const resolved = resolveEntry(elRef, st);
+  if (!resolved.ok) return refuse(resolved.reason);
   const { obs, entry } = resolved;
-  const clickVerifyOpts = { requireEditable: false, requireFocused: false, requireActionable: true };
-
-  const v1 = await verifyTargetFresh(page, obs, entry, clickVerifyOpts);
-  if (!v1.ok) return { done: true, result: makeStaleTargetResult("click", v1.reason, tabRef, page, st) };
-
+  const fresh = await verifyTargetFresh(page, obs, entry, POINTER_VERIFY_OPTS);
+  if (!fresh.ok) return refuse(fresh.reason);
   const scrolled = await scrollIntoViewVerified(page, obs, entry, { requireActionable: true });
-  if (!scrolled.ok) return { done: true, result: makeStaleTargetResult("click", scrolled.reason, tabRef, page, st) };
-
+  if (!scrolled.ok) return refuse(scrolled.reason);
   const ready = await waitUnoccludedAndVerified(page, obs, entry, 2000);
-  if (!ready.ok) return { done: true, result: makeStaleTargetResult("click", ready.reason, tabRef, page, st) };
+  return ready.ok ? { ok: true, obs, entry, ready } : refuse(ready.reason);
+}
 
+/** Clicks a prepared target at its verified point, or refuses if hovering it changed what is there. */
+async function clickPrepared(kind, target, tabRef, page, st, setDispatched) {
   if (hasExplicitMouse(page)) {
-    const hover = await verifyPointHoverStability(page, obs, entry, ready, {
-      verifyOpts: clickVerifyOpts,
+    const hover = await verifyPointHoverStability(page, target.obs, target.entry, target.ready, {
+      verifyOpts: POINTER_VERIFY_OPTS,
       occludedReason: "pre_dispatch_failed",
     });
-    if (!hover.ok) return { done: true, result: makeStaleTargetResult("click", hover.reason, tabRef, page, st) };
+    if (!hover.ok) return { ok: false, result: makeStaleTargetResult(kind, hover.reason, tabRef, page, st) };
     setDispatched(true);
     await page.mouse.down();
     await page.mouse.up();
   } else {
     setDispatched(true);
-    await page.getByRef(entry.pwRef).click({ timeout: 2000 });
+    await page.getByRef(target.entry.pwRef).click({ timeout: 2000 });
   }
   setDispatched(false);
+  return { ok: true };
+}
+
+function recordChange(st, isAuth, what) {
   st.structuralChangeCount += 1;
-  if (!isAuth) pushBounded(st.domChanges, `clicked ${elRef}`);
-  return { done: false, observeOptions: { expectedTarget: entry } };
+  if (!isAuth) pushBounded(st.domChanges, what);
+}
+
+/** Reports that the click went through but what it was for did not happen, with the page as it is now. */
+async function failAfterClick(kind, reason, tabRef, page, st) {
+  const obs = await buildObservation(tabRef, page, { notice: POST_CLICK_REASON_MESSAGES[reason] });
+  return { done: true, result: { ...obs, ok: false, failure: makeFailure(`${kind}: ${reason}`, st) } };
+}
+
+async function handleClick(action, tabRef, page, st, isAuth, setDispatched) {
+  const elRef = action.element_ref ?? action.elementRef;
+  const target = await preparePointerTarget("click", elRef, tabRef, page, st);
+  if (!target.ok) return { done: true, result: target.result };
+  const clicked = await clickPrepared("click", target, tabRef, page, st, setDispatched);
+  if (!clicked.ok) return { done: true, result: clicked.result };
+  recordChange(st, isAuth, `clicked ${elRef}`);
+  return { done: false, observeOptions: { expectedTarget: target.entry } };
+}
+
+async function handleHover(action, tabRef, page, st, isAuth) {
+  const elRef = action.element_ref ?? action.elementRef;
+  const target = await preparePointerTarget("hover", elRef, tabRef, page, st);
+  if (!target.ok) return { done: true, result: target.result };
+  await page.mouse.move(target.ready.topPoint.x, target.ready.topPoint.y);
+  await waitTwoAnimationFrames(page);
+  recordChange(st, isAuth, `hovered ${elRef}`);
+  return { done: false, observeOptions: {} };
+}
+
+/**
+ * Self-contained page callback. Reads the scroll offsets of everything under a viewport point, or
+ * lists the elements themselves, through shadow roots and frames. Null when a frame is from another
+ * site. What is inside a closed shadow root is left out, see `isClosedShadowAt`.
+ */
+function readScrollOffsetsAt({ x, y, asElements }) {
+  const elements = [];
+  const offsets = [];
+  const topmostAt = (doc, px, py) => {
+    let hit = doc.elementFromPoint(px, py);
+    for (let depth = 0; depth < 16; depth += 1) {
+      const inner = hit?.shadowRoot?.elementFromPoint(px, py);
+      if (!inner || inner === hit) break;
+      hit = inner;
+    }
+    return hit;
+  };
+  const canReadAll = (doc, px, py) => {
+    offsets.push(doc.defaultView.scrollX, doc.defaultView.scrollY);
+    const hit = topmostAt(doc, px, py);
+    // Slotted content scrolls with the box around its slot, not with the element it is written in.
+    for (let el = hit; el; el = el.assignedSlot || el.parentElement || el.getRootNode().host) {
+      elements.push(el);
+      offsets.push(el.scrollLeft, el.scrollTop);
+    }
+    if (hit?.tagName !== "IFRAME") return true;
+    const box = hit.getBoundingClientRect();
+    const [innerX, innerY] = [px - box.left - hit.clientLeft, py - box.top - hit.clientTop];
+    return Boolean(hit.contentDocument) && canReadAll(hit.contentDocument, innerX, innerY);
+  };
+  if (!canReadAll(document, x, y)) return null;
+  return asElements ? elements : offsets.join(",");
+}
+
+/** Waits for a wheel scroll to come to rest. Returns whether anything moved, or null when unknown. */
+async function waitForScrollRest(page, point, before) {
+  if (before === null) {
+    await page.waitForTimeout(300);
+    return null;
+  }
+  let last = before;
+  for (let i = 0; i < 12; i += 1) {
+    await page.waitForTimeout(50);
+    const now = await page.evaluate(readScrollOffsetsAt, point);
+    if (now !== before && now === last) return true;
+    last = now;
+  }
+  return last !== before;
+}
+
+async function handleScroll(action, tabRef, page, st, isAuth, setDispatched) {
+  const { direction } = action;
+  const viewport = page.viewportSize() || { width: 1280, height: 800 };
+  const horizontal = direction === "left" || direction === "right";
+  const distance = action.amount ?? Math.round((horizontal ? viewport.width : viewport.height) * 0.8);
+  const delta = direction === "up" || direction === "left" ? -distance : distance;
+  const elRef = action.element_ref ?? action.elementRef ?? null;
+  let point = { x: viewport.width / 2, y: viewport.height / 2 };
+  if (elRef !== null) {
+    const target = await preparePointerTarget("scroll", elRef, tabRef, page, st);
+    if (!target.ok) return { done: true, result: target.result };
+    point = target.ready.topPoint;
+  }
+  await page.mouse.move(point.x, point.y);
+  const before = await page.evaluate(readScrollOffsetsAt, point);
+  setDispatched(true);
+  await page.mouse.wheel(horizontal ? delta : 0, horizontal ? 0 : delta);
+  setDispatched(false);
+  const moved = await waitForScrollRest(page, point, before);
+  recordChange(st, isAuth, `scrolled ${direction}`);
+  const isStill = moved === false && !(await isClosedShadowAt(tabRef, page, point));
+  const notice = isStill ? "Nothing scrolled: this may be the end, or the area does not scroll." : null;
+  return { done: false, observeOptions: { notice } };
+}
+
+async function handleUpload(action, tabRef, page, st, isAuth, setDispatched) {
+  const elRef = action.element_ref ?? action.elementRef;
+  const { paths } = action;
+  const resolved = resolveEntry(elRef, st);
+  if (!resolved.ok) return { done: true, result: makeStaleTargetResult("upload", resolved.reason, tabRef, page, st) };
+  const { obs, entry } = resolved;
+  if (entry.meta.tag === "input" && entry.meta.inputType === "file") {
+    const fresh = await verifyTargetFresh(page, obs, entry, POINTER_VERIFY_OPTS);
+    if (!fresh.ok) return { done: true, result: makeStaleTargetResult("upload", fresh.reason, tabRef, page, st) };
+    const input = page.getByRef(entry.pwRef);
+    if (paths.length > 1 && !(await input.evaluate((el) => el.multiple))) {
+      return failAfterClick("upload", "single_file_only", tabRef, page, st);
+    }
+    setDispatched(true);
+    await input.setInputFiles(paths, { timeout: FILE_CHOOSER_WAIT_MS });
+  } else {
+    // Most sites hide the real file input behind a button, so answer the chooser the button opens.
+    const target = await preparePointerTarget("upload", elRef, tabRef, page, st);
+    if (!target.ok) return { done: true, result: target.result };
+    const chooserOpened = page.waitForEvent("filechooser", { timeout: FILE_CHOOSER_WAIT_MS }).catch(() => null);
+    const clicked = await clickPrepared("upload", target, tabRef, page, st, setDispatched);
+    if (!clicked.ok) return { done: true, result: clicked.result };
+    const chooser = await chooserOpened;
+    if (!chooser) return failAfterClick("upload", "no_file_chooser", tabRef, page, st);
+    if (paths.length > 1 && !chooser.isMultiple()) return failAfterClick("upload", "single_file_only", tabRef, page, st);
+    setDispatched(true);
+    await chooser.setFiles(paths, { timeout: FILE_CHOOSER_WAIT_MS });
+  }
+  setDispatched(false);
+  recordChange(st, isAuth, `uploaded ${paths.length} file(s) to ${elRef}`);
+  return { done: false, observeOptions: {} };
+}
+
+/** The longest start of `text` that fits in `maxBytes` of UTF-8, never cut inside a character. */
+function clipUtf8(text, maxBytes) {
+  let kept = "";
+  let left = maxBytes;
+  for (const char of text) {
+    left -= Buffer.byteLength(char);
+    if (left < 0) break;
+    kept += char;
+  }
+  return kept;
+}
+
+/** Reduces a site-chosen file name to one plain, visible path component. */
+function safeDownloadName(suggested) {
+  const base = String(suggested || "").toWellFormed().split(/[\\/]/).pop();
+  const clean = base.replace(/[\x00-\x1f\x7f<>:"|?*]/g, "_").replace(/^[.\s]+|[.\s]+$/g, "");
+  const { name, ext } = path.parse(clean);
+  const shortExt = clipUtf8(ext, MAX_DOWNLOAD_EXTENSION_BYTES);
+  const shortName = clipUtf8(name, MAX_DOWNLOAD_NAME_BYTES - Buffer.byteLength(shortExt));
+  return (shortName + shortExt).replace(/[.\s]+$/, "") || "download";
+}
+
+async function saveDownload(download, target) {
+  const saved = await orNullWithin(DOWNLOAD_FINISH_WAIT_MS, download.saveAs(target).then(() => true));
+  await (saved ? download.delete() : download.cancel()).catch(() => {});
+  return Boolean(saved);
+}
+
+async function handleDownload(action, tabRef, page, st, isAuth, setDispatched, downloadDir) {
+  const elRef = action.element_ref ?? action.elementRef;
+  const target = await preparePointerTarget("download", elRef, tabRef, page, st);
+  if (!target.ok) return { done: true, result: target.result };
+  const started = page.waitForEvent("download", { timeout: DOWNLOAD_START_WAIT_MS }).catch(() => null);
+  const clicked = await clickPrepared("download", target, tabRef, page, st, setDispatched);
+  if (!clicked.ok) return { done: true, result: clicked.result };
+  recordChange(st, isAuth, `downloaded from ${elRef}`);
+  const download = await started;
+  if (!download) return failAfterClick("download", "no_download", tabRef, page, st);
+  const fileName = safeDownloadName(download.suggestedFilename());
+  if (!(await saveDownload(download, path.join(downloadDir, fileName)))) {
+    return failAfterClick("download", "download_failed", tabRef, page, st);
+  }
+  return { done: false, observeOptions: {}, extra: { downloadName: fileName } };
+}
+
+/** Locators for the fields of `frame` whose values must not appear in a picture. One that cannot be read counts. */
+async function sensitiveFieldsIn(frame) {
+  const fields = await frame.locator("input, textarea, select, [contenteditable]").all();
+  const flags = await Promise.all(
+    fields.map((field) =>
+      field
+        .evaluate(readMinimalControlMeta, { sensitiveReSource: AUTH_SENSITIVE_FIELD_RE.source }, { timeout: 1500 })
+        .then((meta) => meta.sensitive !== false, () => true),
+    ),
+  );
+  return [frame.locator('input[type="password"]'), ...fields.filter((_, i) => flags[i])];
+}
+
+/** Locates the element that shows `frame` in its parent page. */
+async function locateFrameElement(frame) {
+  const own = await frame.frameElement();
+  for (const candidate of await frame.parentFrame().locator("iframe, frame, object, embed").all()) {
+    if (await candidate.evaluate((el, target) => el === target, own)) return candidate;
+  }
+  return null;
+}
+
+/** Says that `frame` stands in the way of a picture: the page itself, or something shown in it. */
+function noPictureError(frame, isAuth) {
+  const from = currentPageSafeUrl(frame, isAuth);
+  const embedded = from ? `the frame from ${from}` : "a frame that has not loaded";
+  const what = frame.parentFrame() ? embedded : "this page";
+  return makeTypedError("no-picture", `No picture: ${what} does not respond. Try again, or open the page anew.`);
+}
+
+/**
+ * Finds what a picture must not show: `masks` for sensitive fields and for the whole of every frame
+ * that is too slow to say what it holds. Those are the `silent` ones, and the picture succeeds only
+ * if they respond before its own time is up.
+ */
+async function pictureMasks(page, isAuth) {
+  const fieldsByFrame = new Map();
+  const ask = async (frame) => {
+    fieldsByFrame.set(frame, await orNullWithin(FRAME_ANSWER_WAIT_MS, sensitiveFieldsIn(frame)));
+  };
+  await Promise.all(page.frames().map(ask));
+  const isCovered = (frame) => frame !== null && (fieldsByFrame.get(frame) === null || isCovered(frame.parentFrame()));
+  if (isCovered(page.mainFrame())) throw noPictureError(page.mainFrame(), isAuth);
+
+  const masks = [];
+  const silent = [];
+  for (const [frame, fields] of fieldsByFrame) {
+    if (frame.isDetached() || isCovered(frame.parentFrame())) continue;
+    if (fields) {
+      masks.push(...fields);
+      continue;
+    }
+    const cover = await orNullWithin(FRAME_ANSWER_WAIT_MS, locateFrameElement(frame));
+    if (cover) {
+      masks.push(cover);
+      silent.push(frame);
+    } else if (!frame.isDetached()) {
+      throw noPictureError(frame, isAuth);
+    }
+  }
+  return { masks, silent };
+}
+
+/** Writes the picture to the host's private `imagePath`; the host bounds it and deletes the file. */
+async function captureScreenshot(action, tabRef, page, st, isAuth, imagePath) {
+  const { masks, silent } = await pictureMasks(page, isAuth);
+  const fullPage = Boolean(action.full_page ?? action.fullPage);
+  const { width } = page.viewportSize() || { width: 1280 };
+  const maxHeight = width * FULL_PAGE_MAX_ASPECT;
+  const cut = fullPage && (await page.evaluate(() => document.documentElement.scrollHeight)) > maxHeight;
+  const taken = page.screenshot({
+    path: imagePath,
+    type: "png",
+    fullPage,
+    ...(fullPage ? { clip: { x: 0, y: 0, width, height: maxHeight } } : {}),
+    scale: "css",
+    animations: "disabled",
+    mask: masks,
+    maskColor: "#000000",
+    timeout: 15000,
+  });
+  await taken.catch((err) => {
+    throw silent.length > 0 ? noPictureError(silent[0], isAuth) : err;
+  });
+  const rawTitle = await page.title().catch(() => "");
+  const title = isAuth ? sanitizeAuthenticatedTitle(rawTitle) : sanitizeText(rawTitle, 256);
+  const url = currentPageSafeUrl(page, isAuth);
+  const lines = [
+    ...(st.siteBlock ? [siteBlockNotice(st.siteBlock)] : []),
+    `Screenshot: ${title || "(untitled)"} (${url || "about:blank"})`,
+    ...(cut ? ["The page is longer than the picture. Scroll and capture again for the rest."] : []),
+  ];
+  return { tabRef, openTabs: openTabsInScope(st.scope), url, title: title || null, observation: lines.join("\n") };
 }
 
 async function handleFill(action, tabRef, page, st, isAuth, setDispatched) {
   const elRef = action.element_ref ?? action.elementRef;
-  const resolved = resolveEntry(tabRef, elRef, st);
+  const resolved = resolveEntry(elRef, st);
   if (!resolved.ok) return { done: true, result: makeStaleTargetResult("fill", resolved.reason, tabRef, page, st) };
   const { obs, entry } = resolved;
   const fillRes = await executeNativeVerifiedFill(
@@ -3148,7 +3649,6 @@ async function handleFill(action, tabRef, page, st, isAuth, setDispatched) {
     entry,
     String(action.value ?? ""),
     {
-      requireMainFrame: false,
       rejectFileInput: false,
       requireUniqueLocator: false,
       allowSubmitterDisabledChange: false,
@@ -3162,13 +3662,11 @@ async function handleFill(action, tabRef, page, st, isAuth, setDispatched) {
     if (fillRes.uncertain) return { done: true, result: makeDispatchUncertainResult("fill", tabRef, page, st, isAuth) };
     return { done: true, result: makeStaleTargetResult("fill", fillRes.reason, tabRef, page, st) };
   }
-  st.structuralChangeCount += 1;
-  if (!isAuth) pushBounded(st.domChanges, `filled ${elRef}`);
+  recordChange(st, isAuth, `filled ${elRef}`);
   return { done: false, observeOptions: { expectedTarget: entry } };
 }
 
 function findStaticFillFieldViolation(entry, val) {
-  if (!entry.meta.inMainFrame) return "iframe_not_allowed";
   if (entry.meta.tag === "input" && entry.meta.inputType === "file") return "file_input_not_allowed";
   if (entry.meta.inert) return "element_inert";
   if (entry.meta.disabled || entry.aria.disabled) return "element_disabled";
@@ -3251,7 +3749,7 @@ async function handleFillFields(action, tabRef, page, st, isAuth, setDispatched)
         ? reason
         : "verify_failed";
     fieldResults[failedIndex] = { index: failedIndex, elementRef: failedRef, status: "failed", reason: safeReason };
-    if (safeReason === "document_changed" || safeReason === "dispatch_uncertain") clearActiveObservation();
+    if (safeReason === "document_changed" || safeReason === "dispatch_uncertain") st.observation = null;
     const detail =
       safeReason === "dispatch_uncertain"
         ? "Action dispatch was attempted and its outcome is uncertain; run inspect before retrying."
@@ -3273,7 +3771,7 @@ async function handleFillFields(action, tabRef, page, st, isAuth, setDispatched)
         title = snap.title ?? null;
         observation = snap.observation ? `${prefix}\n${snap.observation}` : prefix;
       } catch {
-        clearActiveObservation();
+        st.observation = null;
       }
     }
     return {
@@ -3294,7 +3792,7 @@ async function handleFillFields(action, tabRef, page, st, isAuth, setDispatched)
   const resolvedItems = [];
   for (let i = 0; i < batchFields.length; i += 1) {
     const { elementRef: elRef, value: val } = batchFields[i];
-    const resolved = resolveEntry(tabRef, elRef, st);
+    const resolved = resolveEntry(elRef, st);
     if (!resolved.ok) return failPreflight(i, elRef, resolved.reason);
     const staticReason = findStaticFillFieldViolation(resolved.entry, val);
     if (staticReason) return failPreflight(i, elRef, staticReason);
@@ -3306,7 +3804,6 @@ async function handleFillFields(action, tabRef, page, st, isAuth, setDispatched)
     requireEditable: true,
     requireFocused: false,
     requireActionable: true,
-    requireMainFrame: true,
     rejectFileInput: true,
     requireUniqueLocator: true,
     allowSubmitterDisabledChange: true,
@@ -3354,7 +3851,6 @@ async function handleFillFields(action, tabRef, page, st, isAuth, setDispatched)
       entry,
       val,
       {
-        requireMainFrame: true,
         rejectFileInput: true,
         requireUniqueLocator: true,
         allowSubmitterDisabledChange: true,
@@ -3393,7 +3889,7 @@ async function handleFillFields(action, tabRef, page, st, isAuth, setDispatched)
   });
   return {
     done: true,
-    result: { ok: true, ...freshObs, failure: null, completedCount, fieldResults, authExpired: false },
+    result: { ok: true, ...freshObs, failure: null, completedCount, fieldResults },
   };
 }
 
@@ -3413,9 +3909,12 @@ async function handlePress(action, tabRef, page, st, isAuth, setDispatched) {
     };
   }
 
+  if (parsedKey.activating && parsedKey.modifiers.length > 0) {
+    rememberTabSource({ scope: st.scope, urls: [page.url()], isPress: true });
+  }
   let observeOptions = {};
   if (elRef !== null) {
-    const resolved = resolveEntry(tabRef, elRef, st);
+    const resolved = resolveEntry(elRef, st);
     if (!resolved.ok) return { done: true, result: makeStaleTargetResult("press", resolved.reason, tabRef, page, st) };
     const { obs, entry } = resolved;
     const pressOpts = { requireEditable: false, requireActionable: true, rejectAmbiguousFocus: parsedKey.activating };
@@ -3435,8 +3934,8 @@ async function handlePress(action, tabRef, page, st, isAuth, setDispatched) {
     if (!chordRes.ok) return { done: true, result: makeStaleTargetResult("press", chordRes.reason, tabRef, page, st) };
     if (parsedKey.activating) observeOptions = { expectedTarget: entry };
   } else if (parsedKey.activating) {
-    const obs = activeObservation;
-    if (!obs || obs.tabRef !== tabRef || obs.docLoadSeq !== st.docLoadSeq) {
+    const obs = st.observation;
+    if (!obs || obs.docLoadSeq !== st.docLoadSeq) {
       return {
         done: true,
         result: makePressFocusRefusal(st.lastClearedByReload ? "document_changed" : "no_focused_control", tabRef, page, st),
@@ -3464,13 +3963,12 @@ async function handlePress(action, tabRef, page, st, isAuth, setDispatched) {
     });
   }
 
-  st.structuralChangeCount += 1;
-  if (!isAuth) pushBounded(st.domChanges, "pressed key");
+  recordChange(st, isAuth, "pressed key");
   return { done: false, observeOptions };
 }
 
-async function handleWait(action, tabRef, page) {
-  const prevObs = activeObservation && activeObservation.tabRef === tabRef ? activeObservation : null;
+async function handleWait(action, page, st) {
+  const prevObs = st.observation;
   const prevFocused = prevObs?.focusedTarget ?? null;
   const parsedTimeout = Number(action.timeout_ms ?? action.timeoutMs ?? 5000);
   const timeout = Math.min(30000, Math.max(100, Number.isFinite(parsedTimeout) ? parsedTimeout : 5000));
@@ -3498,6 +3996,7 @@ async function handleWait(action, tabRef, page) {
 async function handlePerformError(kind, tabRef, page, st, isAuth, dispatched, err) {
   if (dispatched) return makeDispatchUncertainResult(kind, tabRef, page, st, isAuth);
   const safeUrl = currentPageSafeUrl(page, isAuth);
+  if (err?.cf4Code === "no-picture") return makeActionFailure(tabRef, safeUrl, err.message, makeFailure(kind, st));
   if (isAuth) {
     const safeStep = KNOWN_ACTION_KINDS.has(kind) ? kind : "action";
     return makeActionFailure(tabRef, safeUrl, "authenticated browser action failed", makeFailure(safeStep, st));
@@ -3516,13 +4015,14 @@ async function handlePerform(params) {
   const action = params?.action;
   if (!action || typeof action !== "object") throw new Error("missing action payload");
   const kind = action.action;
+  const scope = scopeOf(params);
   const isAuth = mode === "controlledPersistent";
 
   if (kind === "closeSession") return handleCloseSession();
-  if (kind === "selectTab") return handleSelectTab(action, isAuth);
-  if (kind === "closeTab") return handleCloseTab(action, isAuth);
+  if (kind === "selectTab") return handleSelectTab(action, scope, isAuth);
+  if (kind === "closeTab") return handleCloseTab(action, scope, isAuth);
 
-  const { tabRef, page } = await ensureActivePage();
+  const { tabRef, page } = await ensureActivePage(scope);
   const st = tabState.get(tabRef);
   let dispatched = false;
   const setDispatched = (v) => {
@@ -3538,8 +4038,23 @@ async function handlePerform(params) {
       case "inspect":
         outcome = { done: false, observeOptions: {} };
         break;
+      case "screenshot":
+        outcome = { done: false };
+        break;
       case "click":
         outcome = await handleClick(action, tabRef, page, st, isAuth, setDispatched);
+        break;
+      case "hover":
+        outcome = await handleHover(action, tabRef, page, st, isAuth);
+        break;
+      case "scroll":
+        outcome = await handleScroll(action, tabRef, page, st, isAuth, setDispatched);
+        break;
+      case "upload":
+        outcome = await handleUpload(action, tabRef, page, st, isAuth, setDispatched);
+        break;
+      case "download":
+        outcome = await handleDownload(action, tabRef, page, st, isAuth, setDispatched, params.downloadDir);
         break;
       case "fill":
         outcome = await handleFill(action, tabRef, page, st, isAuth, setDispatched);
@@ -3551,25 +4066,27 @@ async function handlePerform(params) {
         outcome = await handlePress(action, tabRef, page, st, isAuth, setDispatched);
         break;
       case "wait":
-        outcome = await handleWait(action, tabRef, page);
+        outcome = await handleWait(action, page, st);
         break;
       default:
         throw new Error(`unsupported browser action ${kind}`);
     }
     if (outcome.done) return outcome.result;
 
-    if (await detectAuthExpiry(page, st, outcome.requestedUrl || null)) {
-      clearActiveObservation();
+    if (await needsSignIn(page, st, outcome.requestedUrl || null)) {
+      st.observation = null;
       return makeActionFailure(
         tabRef,
         strictAuthOriginPath(page.url()) || null,
-        "Authenticated browser session expired; ask the owner to reopen the CF4 browser and sign in again.",
-        makeFailure("auth_expired", st),
-        { authExpired: true },
+        "The owner is not signed in here. Use request-login (MCP requestLogin) with this site's URL and a reason. Other sites and tabs keep working.",
+        makeFailure("sign_in_required", st),
       );
     }
-    const obs = await buildObservation(tabRef, page, outcome.observeOptions || {});
-    return { ok: true, ...obs, failure: null, authExpired: false };
+    const obs =
+      kind === "screenshot"
+        ? await captureScreenshot(action, tabRef, page, st, isAuth, params.imagePath)
+        : await buildObservation(tabRef, page, outcome.observeOptions || {});
+    return { ok: true, ...obs, ...outcome.extra, failure: null };
   } catch (err) {
     return handlePerformError(kind, tabRef, page, st, isAuth, dispatched, err);
   }
@@ -3722,19 +4239,27 @@ for (const sig of ["SIGTERM", "SIGINT", "SIGHUP"]) {
   });
 }
 
+function scopeOf(params) {
+  return params?.scope ?? 0;
+}
+
 const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
-let chain = Promise.resolve();
+// Calls run in order within a scope; one holder's slow action never holds up another's.
+const chainByScope = new Map();
 
 rl.on("line", (rawLine) => {
   const line = rawLine.trim();
   if (!line) return;
-  chain = chain.then(async () => {
-    let req;
-    try {
-      req = JSON.parse(line);
-    } catch {
-      return;
-    }
+  let req;
+  try {
+    req = JSON.parse(line);
+  } catch {
+    return;
+  }
+  const scope = scopeOf(req.params);
+  // Closing a scope must not wait for the action it is cutting short.
+  const before = req.method === "closeScope" ? Promise.resolve() : (chainByScope.get(scope) ?? Promise.resolve());
+  const run = before.then(async () => {
     const id = req.id;
     try {
       let result;
@@ -3742,6 +4267,10 @@ rl.on("line", (rawLine) => {
         result = await handleInit(req.params || {});
       } else if (req.method === "perform") {
         result = await handlePerform(req.params || {});
+      } else if (req.method === "closeScope") {
+        await closeScope(scope);
+        chainByScope.delete(scope);
+        result = { closed: true };
       } else if (req.method === "diagnose") {
         result = await handleDiagnose(req.params || {});
       } else if (req.method === "close") {
@@ -3768,6 +4297,7 @@ rl.on("line", (rawLine) => {
       });
     }
   });
+  if (req.method !== "closeScope") chainByScope.set(scope, run);
 });
 
 rl.on("close", () => {

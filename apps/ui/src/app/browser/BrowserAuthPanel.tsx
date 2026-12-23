@@ -9,11 +9,10 @@ import { newerBrowserAuth } from "./browserAuth";
 import { BrowserViewerModal } from "./BrowserViewerModal";
 import "../../styles/capabilities.css";
 
-const STATES: Record<BrowserAuthState, string> = {
+const STATES: Record<Exclude<BrowserAuthState, "expired">, string> = {
   idle: "Idle",
   awaitingLogin: "Awaiting sign-in",
   authenticated: "Authenticated",
-  expired: "Expired",
   stopped: "Stopped",
 };
 
@@ -271,10 +270,12 @@ export function BrowserAuthPanel({
   );
 
   const session = liveReach === null ? null : hostSession !== undefined && hostSession !== null ? (localSession === null ? hostSession : newerBrowserAuth(localSession, hostSession)) : localSession;
-  const state = session?.state ?? null;
+  const rawState = session?.state ?? null;
+  // Host no longer emits `expired`; fall back cleanly to `stopped` so legacy snapshots never stall on "Reading…".
+  const state = rawState === "expired" ? "stopped" : rawState;
   const idle = liveReach !== null && busy === null && session !== null;
   const awaiting = state === "awaitingLogin";
-  const running = awaiting || state === "authenticated" || state === "expired" || session?.viewerTokenActive === true;
+  const running = awaiting || state === "authenticated" || session?.viewerTokenActive === true;
 
   // Unmount the remote viewer immediately whenever sign-in ends or the host disconnects.
   useEffect(() => {
@@ -368,10 +369,6 @@ export function BrowserAuthPanel({
             ) : null}
           </div>
         </div>
-      ) : state === "expired" ? (
-        <p className="browser-auth-line" data-tone="warn" role="status">
-          <strong>The saved sign-in has expired.</strong> Open the CF4 browser again and sign in to renew it. Until then agents work signed out.
-        </p>
       ) : state === "authenticated" ? (
         <p className="browser-auth-line" data-tone="ok">
           Signed in. Saved logins are shared across projects on {hostLabel} for as long as each site allows.
@@ -452,7 +449,7 @@ export function BrowserAuthPanel({
           }}
         >
           <span>
-            Delete the saved CF4 browser profile on {hostLabel}? The browser is stopped and saved sign-ins are removed for all projects on this host.
+            Delete the saved CF4 browser profile on {hostLabel}? The browser is stopped, and saved sign-ins and saved browser downloads are removed for all projects on this host.
           </span>
           <button
             type="button"

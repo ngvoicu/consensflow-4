@@ -19,7 +19,7 @@ use cf_proto::{
 use serde_json::Value;
 use sha2::{Digest as _, Sha256};
 
-use crate::HostEnv;
+use crate::{HostEnv, OwnRead};
 
 /// Maximum bytes read from any single personal config file during read-only scanning.
 const MAX_SCAN_FILE_BYTES: u64 = 4 * 1024 * 1024;
@@ -146,6 +146,9 @@ pub struct HarnessConfigScan {
     pub muse_cua_gate_active: bool,
     /// Muse Code: saved computer-use start-on preference in `settings.json`.
     pub muse_saved_start_on: bool,
+    /// Devin: a launch cannot carry the person's `config.json`, and so cannot switch off Devin's
+    /// own browser and computer tools ([`crate::devin::config::can_be_carried`]).
+    pub devin_config_not_carried: bool,
     /// Config files that existed on disk but could not be read or parsed cleanly.
     pub unreadable_configs: Vec<String>,
     /// Subset of `unreadable_configs` that exceeded [`MAX_SCAN_FILE_BYTES`] (4 MiB).
@@ -174,6 +177,7 @@ impl HarnessConfigScan {
             codex_node_repl_services: Vec::new(),
             muse_cua_gate_active: false,
             muse_saved_start_on: false,
+            devin_config_not_carried: false,
             unreadable_configs: Vec::new(),
             unreadable_oversized: Vec::new(),
         };
@@ -1049,7 +1053,7 @@ pub fn scan_harness_config(harness_id: &str, env: &HostEnv<'_>, project_dir: Opt
         "agy" => scan_agy(&mut scan, env, &mut hasher),
         "pi" => scan_pi(&mut scan, env, &mut hasher),
         "muse" => scan_muse(&mut scan, env, &mut hasher),
-        "devin" => scan_devin(&mut scan, env, &mut hasher),
+        "devin" => scan_devin(&mut scan, env, project_dir, &mut hasher),
         _ => {}
     }
 
@@ -1057,14 +1061,19 @@ pub fn scan_harness_config(harness_id: &str, env: &HostEnv<'_>, project_dir: Opt
     scan
 }
 
+/// A server's program and its arguments: `command` and `args`, or `command` as the whole line in
+/// one list (OpenCode), or as an object of `path` and `args` (Zed).
 fn json_command_and_args(entry: &Value) -> (Option<&str>, Vec<String>) {
-    let command = entry.get("command").and_then(Value::as_str);
-    let args = entry
-        .get("args")
-        .and_then(Value::as_array)
-        .map(|arr| arr.iter().filter_map(|v| v.as_str().map(str::to_owned)).collect())
-        .unwrap_or_default();
-    (command, args)
+    let words = |list: Option<&Value>| -> Vec<String> {
+        list.and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str).map(str::to_owned).collect()
+    };
+    match entry.get("command") {
+        Some(line @ Value::Array(all)) => {
+            (all.first().and_then(Value::as_str), words(Some(line)).into_iter().skip(1).collect())
+        }
+        Some(Value::Object(run)) => (run.get("path").and_then(Value::as_str), words(run.get("args"))),
+        command => (command.and_then(Value::as_str), words(entry.get("args"))),
+    }
 }
 
 fn json_server_enabled(entry: &Value) -> bool {
@@ -1724,38 +1733,124 @@ fn muse_has_saved_cua_start_on(doc: &Value) -> bool {
     false
 }
 
-fn scan_devin(scan: &mut HarnessConfigScan, env: &HostEnv<'_>, hasher: &mut Sha256) {
+/// A config file Devin reads MCP servers from: its own, or another tool's it imports from.
+struct DevinSource {
+    path: PathBuf,
+    /// The key the servers are under.
+    key: &'static str,
+    /// Under the project's own entry in it, as Claude Code keeps a project's servers.
+    of_project: bool,
+    /// The switch of `read_config_from` that turns the import off; none for Devin's own.
+    import: Option<&'static str>,
+    config_source: NativeConfigSource,
+}
+
+/// The files Devin takes MCP servers from: its own, those that win for a name first (the
+/// project's local, the project's, the person's; `config.json` held them before Devin 3000.3), then
+/// the ones it imports from (docs.devin.ai/cli/reference/configuration/read-config-from). The
+/// project's are left out where no project is asked about.
+fn devin_sources(env: &HostEnv<'_>, project_dir: Option<&Path>) -> Vec<DevinSource> {
+    use NativeConfigSource::{ClaudeJson, ClaudeProjectConfig, ClaudeSettingsJson, DevinConfigJson};
+
     let home = env.profile_or_home();
-    let candidates = [env.config_home().join("devin").join("config.json"), home.join(".devin").join("config.json")];
-    let mut seen = BTreeSet::new();
-    let empty_disabled = BTreeSet::new();
-    for (idx, path) in candidates.into_iter().enumerate() {
-        if !seen.insert(path.clone()) {
+    let root = crate::devin::config::config_root(env);
+    let codeium = env.path("WINDSURF_CODEIUM_DIR").unwrap_or_else(|| home.join(".codeium"));
+    // Where Claude Code keeps its own, its `.claude.json` and its folder. Devin's docs name only the
+    // home's: a `CLAUDE_CONFIG_DIR` is looked in as well, not instead.
+    let claude: Vec<_> = std::iter::once((home.join(".claude.json"), home.join(".claude")))
+        .chain(env.path("CLAUDE_CONFIG_DIR").map(|dir| (dir.join(".claude.json"), dir)))
+        .collect();
+    let mut sources = Vec::new();
+    let mut add = |path: PathBuf, key, import, config_source| {
+        let of_project = config_source == ClaudeProjectConfig && path.ends_with(".claude.json");
+        sources.push(DevinSource { path, key, of_project, import, config_source });
+    };
+    let own = |dir: PathBuf, names: &[&str], add: &mut dyn FnMut(PathBuf, &'static str, _, _)| {
+        for name in names {
+            for key in ["mcpServers", "mcp_servers"] {
+                add(dir.join(name), key, None, DevinConfigJson);
+            }
+        }
+    };
+    if let Some(project) = project_dir {
+        let names = ["mcp_config.local.json", "config.local.json", "mcp_config.json", "config.json"];
+        own(project.join(".devin"), &names, &mut add);
+    }
+    own(root.join("devin"), &["mcp_config.json", "config.json"], &mut add);
+    own(home.join(".devin"), &["config.json"], &mut add);
+    if let Some(project) = project_dir {
+        for (claude_json, _) in &claude {
+            add(claude_json.clone(), "mcpServers", Some("claude"), ClaudeProjectConfig);
+        }
+        add(project.join(".cursor/mcp.json"), "mcpServers", Some("cursor"), DevinConfigJson);
+        add(project.join(".mcp.json"), "mcpServers", Some("claude"), ClaudeProjectConfig);
+        for name in ["settings.local.json", "settings.json"] {
+            add(project.join(".claude").join(name), "mcpServers", Some("claude"), ClaudeSettingsJson);
+        }
+        add(project.join("opencode.json"), "mcp", Some("opencode"), DevinConfigJson);
+        add(project.join(".zed/settings.json"), "context_servers", Some("zed"), DevinConfigJson);
+    }
+    add(codeium.join("windsurf").join("mcp_config.json"), "mcpServers", Some("windsurf"), DevinConfigJson);
+    for (claude_json, folder) in &claude {
+        add(claude_json.clone(), "mcpServers", Some("claude"), ClaudeJson);
+        for name in ["settings.local.json", "settings.json", "mcp_servers.json"] {
+            add(folder.join(name), "mcpServers", Some("claude"), ClaudeSettingsJson);
+        }
+    }
+    add(root.join("opencode").join("opencode.json"), "mcp", Some("opencode"), DevinConfigJson);
+    add(root.join("zed").join("settings.json"), "context_servers", Some("zed"), DevinConfigJson);
+    sources
+}
+
+fn scan_devin(scan: &mut HarnessConfigScan, env: &HostEnv<'_>, project_dir: Option<&Path>, hasher: &mut Sha256) {
+    let carried = OwnRead::of(Some(&crate::devin::config::persons(env)));
+    scan.devin_config_not_carried = !crate::devin::config::can_be_carried(carried.as_own());
+    // Each file once, however many of its keys are looked at. None where it holds no object.
+    let mut files: BTreeMap<PathBuf, Option<serde_json::Map<String, Value>>> = BTreeMap::new();
+    // The import switches named, by the config that wins for each.
+    let mut imports: BTreeMap<String, bool> = BTreeMap::new();
+    // Devin's own are one by name. Whether one of those also stands in for an imported server of
+    // its name is not documented: each imported one counts. So does one the person switched off in
+    // Claude Code alone (`disabledMcpServers`, `disabledMcpjsonServers`): nothing in Devin 3000.18.2's
+    // import reads those lists.
+    let mut own = BTreeSet::new();
+    let project = project_dir.map(normalize_path_str);
+    for source in devin_sources(env, project_dir) {
+        if source.import.is_some_and(|tool| imports.get(tool) == Some(&false)) {
             continue;
         }
-        let label = format!("devin.config.{idx}");
-        match read_config_file(&path, &label, hasher) {
-            FileScan::Read(text) => match serde_json::from_str::<Value>(&text) {
-                Ok(doc) if doc.is_object() => {
-                    let servers = doc
-                        .get("mcpServers")
-                        .and_then(Value::as_object)
-                        .or_else(|| doc.get("mcp_servers").and_then(Value::as_object));
-                    if let Some(servers) = servers {
-                        scan_json_mcp_servers(
-                            scan,
-                            servers,
-                            &empty_disabled,
-                            None,
-                            NativeConfigSource::DevinConfigJson,
-                        );
-                    }
+        if !files.contains_key(&source.path) {
+            let label = format!("devin.{}", files.len());
+            let read = read_config_file(&source.path, &label, hasher);
+            let doc = match &read {
+                // As Devin reads its own and those it imports: comments and all.
+                FileScan::Read(text) => crate::session_role::own_object(crate::OwnSettings::Read(text), true),
+                _ => None,
+            };
+            if doc.is_none() && !matches!(read, FileScan::Missing) {
+                scan.push_unreadable(&source.path, matches!(read, FileScan::Oversized));
+            }
+            if source.import.is_none() {
+                let switches = doc.as_ref().and_then(|doc| doc.get("read_config_from")).and_then(Value::as_object);
+                for (tool, on) in switches.into_iter().flatten() {
+                    imports.entry(tool.clone()).or_insert(on != &Value::Bool(false));
                 }
-                Ok(_) | Err(_) => scan.push_unreadable(&path, false),
-            },
-            FileScan::Oversized => scan.push_unreadable(&path, true),
-            FileScan::Unreadable => scan.push_unreadable(&path, false),
-            FileScan::Missing => {}
+            }
+            files.insert(source.path.clone(), doc);
+        }
+        let Some(doc) = files.get(&source.path).and_then(Option::as_ref) else { continue };
+        let entry = |projects: &Value| {
+            // By its path, which Claude Code writes with `/` on Windows too.
+            let mut entries = projects.as_object()?.iter();
+            let ours = |path: &str| project.as_deref() == Some(&normalize_path_str(Path::new(path)));
+            entries.find(|(path, _)| ours(path)).and_then(|(_, entry)| entry.get(source.key)).cloned()
+        };
+        let found = if source.of_project { doc.get("projects").and_then(entry) } else { doc.get(source.key).cloned() };
+        for (name, entry) in found.iter().filter_map(Value::as_object).flatten() {
+            if source.import.is_some() || own.insert(name.clone()) {
+                let one = serde_json::Map::from_iter([(name.clone(), entry.clone())]);
+                scan_json_mcp_servers(scan, &one, &BTreeSet::new(), None, source.config_source);
+            }
         }
     }
 }
@@ -1805,10 +1900,12 @@ fn has_native_integration(harness_id: &str, capability: CapabilityKind, scan: &H
     match (harness_id, capability) {
         // Claude Code ships built-in `claude-in-chrome` and `computer-use`.
         ("claude", CapabilityKind::BrowserUse | CapabilityKind::ComputerUse) => true,
+        // Devin ships built-in `browser_preview`, `browser_tab` and `computer` tools.
+        ("devin", CapabilityKind::BrowserUse | CapabilityKind::ComputerUse) => true,
         // Antigravity ships built-in `browser` subagent; Computer Use only if personal server exists.
         ("agy", CapabilityKind::BrowserUse) => true,
         ("agy", CapabilityKind::ComputerUse) => !scan.native_computer_paths.is_empty(),
-        // Codex, Pi, Muse, Devin: native paths exist only where detected in config/env.
+        // Codex, Pi, Muse: native paths exist only where detected in config/env.
         (_, CapabilityKind::BrowserUse) => !scan.native_browser_paths.is_empty(),
         (_, CapabilityKind::ComputerUse) => !scan.native_computer_paths.is_empty(),
     }
@@ -1888,6 +1985,11 @@ fn native_sources(
             let behavior = if machine.launch_dir_has_percent { ManualDisableRequired } else { AutoDisabled };
             add("subagent:browser", None, Kind::BuiltInEnabledGlobal, Config::BuiltIn, behavior);
         }
+        "devin" => {
+            let name = if browser { "browser_preview" } else { "computer" };
+            let behavior = if scan.devin_config_not_carried { ManualDisableRequired } else { AutoDisabled };
+            add(name, None, Kind::BuiltInAvailable, Config::BuiltIn, behavior);
+        }
         "muse" => {
             let name = if browser { "muse:browser" } else { "muse:cua" };
             if scan.muse_cua_gate_active {
@@ -1941,6 +2043,8 @@ fn active_native_paths(harness_id: &str, capability: CapabilityKind, scan: &Harn
         ("claude", CapabilityKind::BrowserUse) => vec!["claude-in-chrome".to_owned()],
         ("claude", CapabilityKind::ComputerUse) => vec!["computer-use".to_owned()],
         ("agy", CapabilityKind::BrowserUse) => vec!["subagent:browser".to_owned()],
+        ("devin", CapabilityKind::BrowserUse) => vec!["browser_preview".to_owned()],
+        ("devin", CapabilityKind::ComputerUse) => vec!["computer".to_owned()],
         _ => Vec::new(),
     }
 }
@@ -2246,6 +2350,11 @@ fn evaluate_row(
             "Set enabled: false for cua-driver in Pi's mcp.json, or keep Native.".to_owned()
         } else if harness_id == "pi" {
             format!("Set enabled: false for {} in Pi's mcp.json, or keep Native.", blocked_servers.join(", "))
+        } else if harness_id == "devin" {
+            format!(
+                "Remove {} from Devin's own settings, or from the tool Devin imports it from (Claude Code, Cursor, Windsurf, OpenCode or Zed), or keep Native.",
+                blocked_servers.join(", ")
+            )
         } else {
             format!("Remove {} from {display_name}'s own settings, or keep Native.", blocked_servers.join(", "))
         };
@@ -2255,6 +2364,21 @@ fn evaluate_row(
             "personalServerNotDisableable",
             Some(remediation),
             blocked_servers,
+        );
+    }
+
+    // Devin's own tools are switched off in the launch's copy of its config alone: with no copy, the
+    // board's would stand beside them.
+    if harness_id == "devin" && scan.devin_config_not_carried {
+        let tools = if capability == CapabilityKind::BrowserUse { "browser tools" } else { "computer tool" };
+        return make_row(
+            HarnessEffectiveIntegration::Native,
+            HarnessCapabilityState::Unavailable,
+            "configUnreadable",
+            Some(format!(
+                "Devin's own {tools} cannot be switched off: its config.json is over 1 MiB, still holds MCP servers, or is not in the shape Devin documents. Start Devin once by itself, which moves its MCP servers to mcp_config.json, correct config.json, or keep Native."
+            )),
+            Vec::new(),
         );
     }
 
@@ -2538,7 +2662,8 @@ pub fn inspect_member_launch_args_with_scan(
         "claude" => inspect_claude_member_args(opts, cwd),
         "muse" => inspect_muse_member_args(opts),
         "pi" => inspect_json_flag_member_args(opts, &["--mcp-config", "--config"], cwd),
-        "agy" | "devin" => inspect_json_flag_member_args(opts, &["--mcp-config"], cwd),
+        "agy" => inspect_json_flag_member_args(opts, &["--mcp-config"], cwd),
+        "devin" => inspect_devin_member_args(opts, cwd),
         _ => MemberArgsConflicts::default(),
     }
 }
@@ -3070,6 +3195,18 @@ fn inspect_json_flag_member_args(args: &[String], flags: &[&str], cwd: Option<&P
     conflicts
 }
 
+/// As [`inspect_json_flag_member_args`], with the config the member's own `--config` names, which is
+/// the one the launch carries. One it cannot carry leaves Devin's own tools on.
+fn inspect_devin_member_args(args: &[String], cwd: Option<&Path>) -> MemberArgsConflicts {
+    if let Some(named) = crate::devin::own_config(args) {
+        let own = OwnRead::of(Some(&cwd.map_or_else(|| named.clone(), |cwd| cwd.join(&named))));
+        if !crate::devin::config::can_be_carried(own.as_own()) {
+            return MemberArgsConflicts::both();
+        }
+    }
+    inspect_json_flag_member_args(args, &["--mcp-config"], cwd)
+}
+
 fn push_unique(list: &mut Vec<String>, item: String) {
     if !list.contains(&item) {
         list.push(item);
@@ -3095,7 +3232,11 @@ fn populate_claude_launch(
         }
     }
     if computer_cf {
-        push_unique(&mut claude.denied_mcp_servers, "computer-use".to_owned());
+        // Claude Code's own: only its tools are denied. Among `deniedMcpServers` it would have each
+        // terminal say that an enterprise policy blocks it.
+        for pattern in claude_deny_patterns("computer-use") {
+            push_unique(&mut claude.permissions_deny, pattern);
+        }
         for server in &scan.competing_servers {
             if server.kind.matches(CapabilityKind::ComputerUse) {
                 push_unique(&mut claude.denied_mcp_servers, server.name.clone());
@@ -3426,6 +3567,210 @@ command = "agent-browser"
         }
     }
 
+    /// Every file Devin takes MCP servers from, each tool's in its own shape, by
+    /// docs.devin.ai/cli/reference/configuration/read-config-from.
+    #[test]
+    fn devin_servers_are_found_in_its_own_files_and_in_those_it_imports_from() {
+        let std_shape = r#"{"mcpServers": {"pw": {"command": "npx", "args": ["-y", "@playwright/mcp"]}}}"#;
+        let opencode =
+            r#"{"mcp": {"pw": {"type": "local", "command": ["npx", "-y", "@playwright/mcp"], "enabled": true}}}"#;
+        let zed = "{\n  // mine\n  \"context_servers\": {\"pw\": {\"command\": \"npx\", \"args\": [\"@playwright/mcp\"]}},\n}";
+        let zed_path = r#"{"context_servers": {"pw": {"command": {"path": "npx", "args": ["@playwright/mcp"]}}}}"#;
+        let in_home = [
+            (".config/devin/mcp_config.json", std_shape, None),
+            (".config/devin/config.json", std_shape, None),
+            (".codeium/windsurf/mcp_config.json", std_shape, Some("windsurf")),
+            (".claude.json", std_shape, Some("claude")),
+            (".claude/settings.json", std_shape, Some("claude")),
+            (".claude/settings.local.json", std_shape, Some("claude")),
+            (".claude/mcp_servers.json", std_shape, Some("claude")),
+            (".config/opencode/opencode.json", opencode, Some("opencode")),
+            (".config/zed/settings.json", zed, Some("zed")),
+            (".config/zed/settings.json", zed_path, Some("zed")),
+        ];
+        let in_project = [
+            (".devin/mcp_config.json", std_shape, None),
+            (".devin/mcp_config.local.json", std_shape, None),
+            (".devin/config.json", std_shape, None),
+            (".cursor/mcp.json", std_shape, Some("cursor")),
+            (".mcp.json", std_shape, Some("claude")),
+            (".claude/settings.json", std_shape, Some("claude")),
+            ("opencode.json", opencode, Some("opencode")),
+            (".zed/settings.json", zed, Some("zed")),
+        ];
+        let cases = in_home.map(|case| (false, case)).into_iter().chain(in_project.map(|case| (true, case)));
+        for (of_project, (file, text, import)) in cases {
+            let tmp = tempfile::tempdir().unwrap();
+            let (home, project) = (tmp.path().join("home"), tmp.path().join("demo"));
+            let env = HostEnv::empty(&home).with_windows(false);
+            let write = |path: PathBuf, text: &str| {
+                std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+                std::fs::write(path, text).unwrap();
+            };
+            write(if of_project { &project } else { &home }.join(file), text);
+            let scan = scan_harness_config("devin", &env, Some(&project));
+            assert_eq!(scan.native_browser_paths, ["pw"], "{file}");
+            assert!(scan.unreadable_configs.is_empty(), "{file}: {:?}", scan.unreadable_configs);
+            // The settings' row is of the machine: no project's servers are in it.
+            let of_the_machine = scan_harness_config("devin", &env, None);
+            assert_eq!(of_the_machine.native_browser_paths.is_empty(), of_project, "{file}");
+
+            // The person may have Devin import nothing from that tool.
+            if let Some(tool) = import {
+                write(
+                    home.join(".config/devin/config.json"),
+                    &format!("{{\"read_config_from\": {{\"{tool}\": false}}, // off\n}}"),
+                );
+                let off = scan_harness_config("devin", &env, Some(&project));
+                assert!(off.native_browser_paths.is_empty(), "{file}");
+                assert_ne!(off.config_fingerprint, scan.config_fingerprint, "{file}");
+            }
+        }
+    }
+
+    #[test]
+    fn devins_own_servers_are_one_by_name_and_what_may_hold_a_browser_fails_closed() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (home, project) = (tmp.path().join("home"), tmp.path().join("demo"));
+        let env = HostEnv::empty(&home).with_windows(false);
+        let write = |path: PathBuf, text: &str| {
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, text).unwrap();
+        };
+        let found = || scan_harness_config("devin", &env, Some(&project));
+        // Claude Code's, for this project alone.
+        let of_project = serde_json::json!({"projects": {
+            project.to_string_lossy(): {"mcpServers": {"pw": {"command": "npx", "args": ["@playwright/mcp"]}}},
+            "/another": {"mcpServers": {"other": {"command": "agent-browser"}}},
+        }});
+        write(home.join(".claude.json"), &of_project.to_string());
+        assert_eq!(found().native_browser_paths, ["pw"]);
+        let row = plan_harness_capabilities(
+            "devin",
+            settings(CapabilityMode::ConsensFlow, CapabilityMode::Native),
+            &found(),
+            &mac_machine(true),
+            &EngineReadiness::all_ready(),
+            None,
+        )
+        .browser_row;
+        assert_eq!(row.reason, "personalServerNotDisableable");
+        assert!(row.remediation.unwrap().contains("the tool Devin imports it from"));
+        // Switched off in Claude Code alone, Devin starts it all the same.
+        let mut off_in_claude = of_project.clone();
+        off_in_claude["projects"][project.to_str().unwrap()]["disabledMcpServers"] = serde_json::json!(["pw"]);
+        write(home.join(".claude.json"), &off_in_claude.to_string());
+        assert_eq!(found().native_browser_paths, ["pw"]);
+        // Switched off for the project in Devin's own: its own of that name, not an imported one.
+        let server = |off: &str| format!(r#"{{"mcpServers": {{"pw": {{"command": "agent-browser"{off}}}}}}}"#);
+        write(home.join(".config/devin/mcp_config.json"), &server(""));
+        write(project.join(".devin/mcp_config.local.json"), &server(r#", "disabled": true"#));
+        assert_eq!(found().native_browser_paths, ["pw"]);
+        std::fs::remove_file(home.join(".claude.json")).unwrap();
+        assert!(found().native_browser_paths.is_empty());
+        let off = r#"{"mcp": {"pw": {"command": ["agent-browser"], "enabled": false}}}"#;
+        write(project.join("opencode.json"), off);
+        assert!(found().native_browser_paths.is_empty());
+        // Comments alone hold nothing; what cannot be read may hold a browser.
+        write(home.join(".config/zed/settings.json"), "// nothing set\n");
+        assert!(found().unreadable_configs.is_empty());
+        write(home.join(".config/zed/settings.json"), "{ not json");
+        assert_eq!(found().unreadable_configs.len(), 1);
+    }
+
+    /// Claude Code's files are looked for in the folder it is set to use, and in the home's too, which
+    /// are those Devin's docs name.
+    #[test]
+    fn devin_servers_are_found_wherever_claude_code_keeps_its_own() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (home, custom) = (tmp.path().join("home"), tmp.path().join("claude"));
+        let project = tmp.path().join("demo");
+        let lookup = |name: &str| (name == "CLAUDE_CONFIG_DIR").then(|| custom.clone());
+        let env = HostEnv::new(&home, &lookup).with_windows(false);
+        let server = |name: &str| serde_json::json!({name: {"command": "agent-browser"}});
+        let write = |path: PathBuf, holds: Value| {
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, holds.to_string()).unwrap();
+        };
+        let of_project = serde_json::json!({project.to_str().unwrap(): {"mcpServers": server("a")}});
+        write(custom.join(".claude.json"), serde_json::json!({"mcpServers": server("b"), "projects": of_project}));
+        write(custom.join("settings.json"), serde_json::json!({"mcpServers": server("c")}));
+        write(home.join(".claude.json"), serde_json::json!({"mcpServers": server("d")}));
+        write(home.join(".claude/settings.json"), serde_json::json!({"mcpServers": server("e")}));
+        let mut found = scan_harness_config("devin", &env, Some(&project)).native_browser_paths;
+        found.sort();
+        assert_eq!(found, ["a", "b", "c", "d", "e"]);
+    }
+
+    /// Devin's own browser and computer tools are switched off in the launch's copy of the person's
+    /// config alone: where that cannot be made, the board's are not for that launch, whatever else is
+    /// well.
+    #[test]
+    fn devin_keeps_its_own_browser_and_computer_where_its_config_cannot_be_carried() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join("home");
+        let env = HostEnv::empty(&home).with_windows(false);
+        let config = home.join(".config/devin/config.json");
+        std::fs::create_dir_all(config.parent().unwrap()).unwrap();
+        let plan = |args: &[&str]| {
+            let args: Vec<String> = args.iter().map(|arg| (*arg).to_owned()).collect();
+            plan_member_launch_capabilities(
+                "devin",
+                settings(CapabilityMode::ConsensFlow, CapabilityMode::ConsensFlow),
+                &scan_harness_config("devin", &env, None),
+                &args,
+                Some(tmp.path()),
+                &mac_machine(true),
+                &EngineReadiness::all_ready(),
+                None,
+            )
+        };
+        let over_what_is_read = format!("{{}}{}", " ".repeat(1 << 20));
+        let not_carried = [
+            over_what_is_read.as_str(),
+            r#"{"mcpServers": {"docs": {"command": "docs-mcp"}}}"#,
+            r#"{"mcp_servers": {"docs": {"command": "docs-mcp"}}}"#,
+            r#"{"disabled_tools": "webfetch"}"#,
+            r#"{"hooks": {"UserPromptSubmit": {}}}"#,
+        ];
+        let carried = "{\n  // mine\n  \"theme_mode\": \"dark\",\n}";
+
+        let all: Vec<_> = not_carried.map(|holds| (holds, false)).into_iter().chain([(carried, true)]).collect();
+        let stands_in = |plan: &HarnessCapabilityPlan| {
+            [plan.launch.browser_effective, plan.launch.computer_effective]
+                .map(|effective| effective == HarnessEffectiveIntegration::ConsensFlow)
+        };
+
+        for &(holds, switched_off) in &all {
+            std::fs::write(&config, holds).unwrap();
+            let plan = plan(&[]);
+            assert_eq!(stands_in(&plan), [switched_off; 2], "{}", &holds[..holds.len().min(60)]);
+            for (row, tools) in [(plan.browser_row, "browser tools"), (plan.computer_row, "computer tool")] {
+                let sources: Vec<_> = row.native_sources.iter().map(|its| its.on_switch_to_consensflow).collect();
+                if switched_off {
+                    assert_eq!(sources, [NativeSwitchBehavior::AutoDisabled]);
+                } else {
+                    assert_eq!(row.reason, "configUnreadable");
+                    assert_eq!(sources[0], NativeSwitchBehavior::ManualDisableRequired);
+                    let remedy = row.remediation.unwrap();
+                    assert!(remedy.contains(tools) && remedy.contains("Start Devin once by itself"), "{remedy}");
+                }
+            }
+        }
+
+        // The one a member's own `--config` names is the one carried, the last of them.
+        let theirs = tmp.path().join("theirs.json");
+        for &(holds, switched_off) in all.iter().chain(&[("{ not json", false)]) {
+            std::fs::write(&theirs, holds).unwrap();
+            for args in [&["--config", "theirs.json"][..], &["--config=gone.json", "--config=theirs.json"][..]] {
+                let plan = plan(args);
+                assert_eq!(stands_in(&plan), [switched_off; 2], "{args:?}");
+                assert_eq!(plan.browser_row.reason == "memberCustomArgsConflict", !switched_off, "{args:?}");
+            }
+            assert_eq!(stands_in(&plan(&["--", "--config", "theirs.json"])), [true; 2]);
+        }
+    }
+
     #[test]
     fn native_sources_distinguish_muse_settings_and_env_and_personal_server_policies() {
         use NativeConfigSource::*;
@@ -3471,6 +3816,10 @@ command = "agent-browser"
                     "agy" if row.capability == CapabilityKind::BrowserUse => {
                         vec![("subagent:browser", BuiltInEnabledGlobal, BuiltIn, AutoDisabled)]
                     }
+                    "devin" if row.capability == CapabilityKind::BrowserUse => {
+                        vec![("browser_preview", BuiltInAvailable, BuiltIn, AutoDisabled)]
+                    }
+                    "devin" => vec![("computer", BuiltInAvailable, BuiltIn, AutoDisabled)],
                     _ => vec![],
                 };
                 let behavior = if harness == "pi" && row.capability == CapabilityKind::BrowserUse {
@@ -3585,7 +3934,8 @@ command = "agent-browser"
         assert_eq!(cn.browser_row.effective_integration, HarnessEffectiveIntegration::ConsensFlow);
         assert_eq!(cn.computer_row.effective_integration, HarnessEffectiveIntegration::Native);
 
-        // 3. Native / CF: suppresses computer-use + personal-desk only; leaves chrome/browser untouched.
+        // 3. Native / CF: suppresses the built-in computer-use, by its tools alone, + personal-desk
+        // only; leaves chrome/browser untouched.
         let nc = plan_harness_capabilities(
             "claude",
             settings(CapabilityMode::Native, CapabilityMode::ConsensFlow),
@@ -3595,8 +3945,11 @@ command = "agent-browser"
             None,
         );
         assert!(!nc.launch.claude.no_chrome);
-        assert!(nc.launch.claude.denied_mcp_servers.contains(&"computer-use".to_owned()));
-        assert!(nc.launch.claude.denied_mcp_servers.contains(&"personal-desk".to_owned()));
+        assert_eq!(nc.launch.claude.denied_mcp_servers, ["personal-desk"]);
+        assert_eq!(
+            nc.launch.claude.permissions_deny,
+            ["mcp__computer-use", "mcp__computer-use__*", "mcp__personal-desk", "mcp__personal-desk__*"]
+        );
         assert!(!nc.launch.claude.denied_mcp_servers.contains(&"claude-in-chrome".to_owned()));
         assert_eq!(nc.browser_row.effective_integration, HarnessEffectiveIntegration::Native);
         assert_eq!(nc.computer_row.effective_integration, HarnessEffectiveIntegration::ConsensFlow);
@@ -3612,10 +3965,27 @@ command = "agent-browser"
         );
         assert!(cc.launch.claude.no_chrome);
         assert!(cc.launch.claude.denied_mcp_servers.contains(&"claude-in-chrome".to_owned()));
-        assert!(cc.launch.claude.denied_mcp_servers.contains(&"computer-use".to_owned()));
+        assert!(!cc.launch.claude.denied_mcp_servers.contains(&"computer-use".to_owned()));
         assert!(cc.launch.claude.permissions_deny.contains(&"mcp__claude-in-chrome".to_owned()));
         assert!(cc.launch.claude.permissions_deny.contains(&"mcp__plugin_playwright_playwright__*".to_owned()));
         assert!(cc.launch.claude.permissions_deny.contains(&"mcp__computer-use".to_owned()));
+
+        // A server of the person's own by that name is denied as any other of theirs.
+        std::fs::write(
+            home.join(".claude.json"),
+            r#"{"mcpServers":{"computer-use":{"command":"agent-desktop","args":["mcp"]}}}"#,
+        )
+        .unwrap();
+        let theirs = plan_harness_capabilities(
+            "claude",
+            settings(CapabilityMode::Native, CapabilityMode::ConsensFlow),
+            &scan_harness_config("claude", &env, Some(&proj)),
+            &machine,
+            &ready,
+            None,
+        );
+        assert_eq!(theirs.launch.claude.denied_mcp_servers, ["computer-use"]);
+        assert_eq!(theirs.launch.claude.permissions_deny, ["mcp__computer-use", "mcp__computer-use__*"]);
     }
 
     #[test]
@@ -4403,7 +4773,10 @@ enabled = true
                 assert!(!plan.browser_row.reason.starts_with("nativeCoupled"), "{id} {computer_choice:?}");
                 match id {
                     "claude" => {
-                        assert!(plan.launch.claude.denied_mcp_servers.contains(&"computer-use".to_owned()), "{id}")
+                        assert!(
+                            plan.launch.claude.permissions_deny.contains(&"mcp__computer-use__*".to_owned()),
+                            "{id}"
+                        )
                     }
                     "codex" => assert!(
                         plan.launch.codex.config_overrides.contains(&"plugins.computer-use.enabled=false".to_owned()),
@@ -4542,7 +4915,7 @@ enabled = true
         let env = HostEnv::empty(home).with_windows(false);
         let ready = EngineReadiness::all_ready();
 
-        // Clean Devin -> Native Unsupported (noNativeIntegration); ConsensFlow Enabled -> Unverified after Verify.
+        // Clean Devin -> its own built-in tools under Native; ConsensFlow Enabled -> Unverified after Verify.
         let devin_clean = scan_harness_config("devin", &env, None);
         let nn = plan_harness_capabilities(
             "devin",
@@ -4552,9 +4925,12 @@ enabled = true
             &ready,
             None,
         );
-        assert_eq!(nn.browser_row.state, HarnessCapabilityState::Unsupported);
-        assert_eq!(nn.browser_row.reason, "noNativeIntegration");
-        assert!(nn.browser_row.native_sources.is_empty());
+        for (row, tool) in [(&nn.browser_row, "browser_preview"), (&nn.computer_row, "computer")] {
+            assert_eq!(row.effective_integration, HarnessEffectiveIntegration::Native);
+            assert_eq!(row.reason, "nativeNotProbed");
+            assert_eq!(row.native_sources.len(), 1);
+            assert_eq!(row.native_sources[0].name, tool);
+        }
         let cc = plan_harness_capabilities(
             "devin",
             settings(CapabilityMode::ConsensFlow, CapabilityMode::ConsensFlow),
@@ -4563,20 +4939,18 @@ enabled = true
             &ready,
             None,
         );
-        assert_eq!(cc.browser_row.effective_integration, HarnessEffectiveIntegration::ConsensFlow);
-        assert_eq!(cc.browser_row.state, HarnessCapabilityState::Enabled);
+        for row in [&cc.browser_row, &cc.computer_row] {
+            assert_eq!(row.effective_integration, HarnessEffectiveIntegration::ConsensFlow);
+            assert_eq!(row.state, HarnessCapabilityState::Enabled);
+        }
 
         // Devin with personal browser MCP -> personalServerNotDisableable under ConsensFlow.
-        std::fs::create_dir_all(home.join(".config/devin")).unwrap();
+        let own = home.join(".config/devin");
+        std::fs::create_dir_all(&own).unwrap();
+        std::fs::write(own.join("config.json"), r#"{"api_key": "secret-devin-key"}"#).unwrap();
         std::fs::write(
-            home.join(".config/devin/config.json"),
-            serde_json::json!({
-                "api_key": "secret-devin-key",
-                "mcpServers": {
-                    "pw": { "command": "npx", "args": ["-y", "@playwright/mcp"] }
-                }
-            })
-            .to_string(),
+            own.join("mcp_config.json"),
+            r#"{"mcpServers": {"pw": {"command": "npx", "args": ["-y", "@playwright/mcp"]}}}"#,
         )
         .unwrap();
         let devin_conflict = scan_harness_config("devin", &env, None);
@@ -5590,12 +5964,12 @@ url = "https://example.test/mcp"
         ] {
             let path = tmp.path().join(config);
             std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-            std::fs::write(
-                &path,
-                serde_json::json!({ "mcpServers": { "my-web": { "command": "sh", "args": ["-c", "browse mcp"] } } })
-                    .to_string(),
-            )
-            .unwrap();
+            // Devin would import Claude Code's servers, those above, too.
+            let own = serde_json::json!({
+                "read_config_from": { "claude": false },
+                "mcpServers": { "my-web": { "command": "sh", "args": ["-c", "browse mcp"] } }
+            });
+            std::fs::write(&path, own.to_string()).unwrap();
             let scan = scan_harness_config(harness, &env, None);
             assert_eq!(browse_names(&scan), ["my-web"], "{harness}");
             let plan = plan_harness_capabilities(harness, cf_native, &scan, &mac, &ready, None);

@@ -25,24 +25,19 @@ pub fn commands(role: MemberRole) -> Vec<Command> {
 }
 
 /// Canonical ordered command list visible to `role`, appending the `browser` command strictly when
-/// `browser_enabled` is `true` and `role` is not `Counsel`.
+/// `browser_enabled` is `true`.
 pub fn commands_for(role: MemberRole, browser_enabled: bool) -> Vec<Command> {
     commands_for_capabilities(role, browser_enabled, false)
 }
 
-/// Canonical ordered command list visible to `role`, conditionally appending `browser` and/or
-/// `desktop` strictly when enabled and `role` is not `Counsel`.
+/// Canonical ordered command list visible to `role`, appending `browser` and/or `desktop` strictly
+/// when enabled.
 pub fn commands_for_capabilities(role: MemberRole, browser_enabled: bool, computer_enabled: bool) -> Vec<Command> {
     let mut out = vec![
         Command {
             op: "inbox_read",
             cli: "cf4 inbox",
-            // A coordinator's read may bring one member's notes and result on one task together.
-            what: if role.coordinates() {
-                "Read once per turn. Notes and result may be grouped by task."
-            } else {
-                "Read one message per turn."
-            },
+            what: "Read once per turn. Notes and result may be grouped by task.",
         },
         Command { op: "role_read", cli: "cf4 role", what: "Reread your role and team." },
     ];
@@ -205,16 +200,16 @@ pub fn commands_for_capabilities(role: MemberRole, browser_enabled: bool, comput
             },
         ]);
     }
-    if !role.is_counsel() && browser_enabled {
+    if browser_enabled {
         out.push(Command {
             op: "browser",
-            cli: "cf4 browser <open|inspect|click|fill|fill-fields|press|wait|select-tab|close-tab|close-session|request-login|diagnose> ...",
-            what: "Control the CF4 browser (isolated by default) or run diagnostics. For sign-in, request login, await the board note, then verify access with open and inspect.",
+            cli: "cf4 browser <open|inspect|screenshot|click|hover|scroll|fill|fill-fields|upload|download|press|wait|select-tab|close-tab|close-session|request-login|diagnose> ...",
+            what: "Control the CF4 browser (isolated by default) or run diagnostics. Use it instead of your harness's own browser tools. For sign-in, request login, await the board note, then verify access with open and inspect.",
         });
     }
     // The live actions are the host's to say (`cf4 desktop status`): no operation list here, so a
     // launch's argv stays within its bound (`T-1929` §4.3).
-    if !role.is_counsel() && computer_enabled {
+    if computer_enabled {
         out.push(Command {
             op: "desktop",
             cli: "cf4 desktop status",
@@ -230,13 +225,13 @@ pub fn render_commands(role: MemberRole, channel: Channel) -> String {
 }
 
 /// Renders `{commands}` strictly for `channel`, appending the `browser` command strictly when
-/// `browser_enabled` is `true` and `role` is not `Counsel`.
+/// `browser_enabled` is `true`.
 pub fn render_commands_for(role: MemberRole, channel: Channel, browser_enabled: bool) -> String {
     render_commands_for_capabilities(role, channel, browser_enabled, false)
 }
 
-/// Renders `{commands}` strictly for `channel`, conditionally appending `browser` and/or
-/// `desktop` strictly when enabled and `role` is not `Counsel`.
+/// Renders `{commands}` strictly for `channel`, appending `browser` and/or `desktop` strictly when
+/// enabled.
 pub fn render_commands_for_capabilities(
     role: MemberRole,
     channel: Channel,
@@ -265,10 +260,6 @@ pub(super) fn render_task_commands(
             }
             (false, "spec_accept") if channel == Channel::Mcp => (cmd.cli, "Accept a verified criterion or undo."),
             (true, "spec_get") => ("cf4 spec get <slug>", "Read linked spec's neutral objective and criteria."),
-            (true, "browser") => (
-                "cf4 browser <open|inspect|click|fill|fill-fields|press|wait|select-tab|close-tab|close-session> ...",
-                "Control the isolated CF4 browser.",
-            ),
             _ => (cmd.cli, cmd.what),
         };
         let name = match channel {
@@ -583,8 +574,8 @@ mod tests {
     }
 
     /// `T-1929` §4.3: the desktop hint is these short words on either channel, listing no action
-    /// (the host's status says which it runs), and is given to no Counsel and to no terminal
-    /// launched without Computer Use.
+    /// (the host's status says which it runs), and is given to every role, only where its terminal
+    /// was launched with Computer Use.
     #[test]
     fn desktop_hint_is_short_and_lists_no_operation() {
         const HINT: &str = "Host desktop only. See status for actions. Use done to release.";
@@ -592,10 +583,6 @@ mod tests {
             assert!(commands_for_capabilities(role, true, false).iter().all(|cmd| cmd.op != "desktop"));
             let mcp = render_commands_for_capabilities(role, Channel::Mcp, false, true);
             let cli = render_commands_for_capabilities(role, Channel::Cli, false, true);
-            if role.is_counsel() {
-                assert!(!mcp.contains("desktop") && !cli.contains("desktop"), "{role:?}");
-                continue;
-            }
             assert!(mcp.lines().any(|line| line == format!("- `desktop` — {HINT}")), "{mcp}");
             assert!(cli.lines().any(|line| line == format!("- `cf4 desktop status` — {HINT}")), "{cli}");
             for action in ["list-apps", "inspect", "invoke", "set-text", "screenshot", "pointer", "hotkey"] {

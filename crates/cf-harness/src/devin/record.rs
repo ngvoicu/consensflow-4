@@ -17,7 +17,7 @@ pub(super) const WIRE_LOG: &str = "devin-wire.jsonl";
 
 /// The variable Devin writes its wire log to the file of (ConsensFlow 3's way of learning the
 /// session; still so on 3000.16.11).
-pub(super) const WIRE_LOG_IN_ENV: &str = "CHISEL_PURE_ACP_WIRE_LOG";
+pub const WIRE_LOG_IN_ENV: &str = "CHISEL_PURE_ACP_WIRE_LOG";
 
 /// Where Devin is told to export the conversation of the terminal whose launch folder is
 /// `launch_dir`: beside the folder, which is made fresh at each start, so that what was said
@@ -54,6 +54,18 @@ pub(super) fn last_session(text: &str) -> Option<String> {
         }
     }
     None
+}
+
+/// Whether the terminal's own agent made the tool call `id`, as `log`, the end of Devin's wire log,
+/// tells: each update of a call a sub-agent made names that agent. None where no whole line of it is
+/// of that call.
+pub fn own_agents_call(log: &str, id: &str) -> Option<bool> {
+    log.lines().rev().filter(|line| line.contains(id)).find_map(|line| {
+        let line: Value = serde_json::from_str(line).ok()?;
+        let update = line.get("update").filter(|update| update["toolCallId"] == id)?;
+        let caller = &update.get("_meta")?["cognition.ai/subagent_context"]["parentAgentId"];
+        Some(caller.is_null() || caller == "root")
+    })
 }
 
 /// Devin's export, read whole: what it calls the conversation, and its steps.
@@ -173,6 +185,27 @@ mod tests {
     use super::*;
     use crate::record::Refused;
     use serde_json::json;
+
+    /// Updates as Devin 3000.18.2 wrote them (2026-12-22), their other fields left out.
+    #[test]
+    fn a_tool_call_is_the_terminals_own_agents_where_no_sub_agent_is_named_with_it() {
+        const LOG: &str = concat!(
+            r#"{"sessionId":"s-1","update":{"sessionUpdate":"tool_call","toolCallId":"call-1#a","title":"Running command","_meta":{"cognition.ai/inferenceToolName":"exec"}}}"#,
+            "\n",
+            r#"{"sessionId":"s-1","update":{"sessionUpdate":"tool_call","toolCallId":"call-2#b","title":"Running command","_meta":{"cognition.ai/inferenceToolName":"exec","cognition.ai/subagent_context":{"parentAgentId":"fa590099"}}}}"#,
+            "\n",
+            r#"{"sessionId":"s-1","update":{"sessionUpdate":"tool_call_update","toolCallId":"call-3#c","status":"in_progress","_meta":{"cognition.ai/subagent_context":{"parentAgentId":"root"}}}}"#,
+            "\n",
+            r#"{"sessionId":"s-1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"call-4#d"},"_meta":{}}}"#,
+            "\n",
+            // Not all written yet: the line before tells.
+            r#"{"sessionId":"s-1","update":{"sessionUpdate":"tool_call_update","toolCallId":"call-2#b","#,
+        );
+        let calls = ["call-1#a", "call-2#b", "call-3#c", "call-4#d", "call-1", "call-5#e"];
+        let told = [Some(true), Some(false), Some(true), None, None, None];
+        assert_eq!(calls.map(|call| own_agents_call(LOG, call)), told);
+        assert_eq!(own_agents_call("", "call-1#a"), None);
+    }
 
     #[test]
     fn refusal_reads_rate_and_credits_from_atif_export_and_clears_after_agent_reply() {

@@ -73,6 +73,7 @@ const boardOf = (of: ProjectView): BoardView => ({
   members: [member("chief", "chief"), member("w1", "worker")],
   tasks: [],
   unreadForYou: 0,
+  defaultTeamDiffering: [],
   change: 1,
 });
 

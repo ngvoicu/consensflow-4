@@ -1318,6 +1318,7 @@ fn make_ctx(
         task_label: Some("T-1".to_owned()),
         run_gen,
         turn_epoch,
+        blind_task: false,
         revalidate: Arc::new(|| Ok(())),
     }
 }

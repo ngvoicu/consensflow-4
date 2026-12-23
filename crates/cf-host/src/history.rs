@@ -425,6 +425,17 @@ pub(crate) fn name_in_log(harness: &dyn Harness, launch_dir: &Path) -> Option<St
     harness.session_in_log(&text)
 }
 
+/// The most of Devin's wire log read for a tool call its last [`LOG_END_MOST`] does not name: a call
+/// that started a sub-agent is named before all that one wrote.
+const LOG_CALL_MOST: u64 = 64 * LOG_END_MOST;
+
+/// Whether the terminal's own agent, not a sub-agent of it, made the tool call `id`, as Devin's wire
+/// log at `log` tells. Not where it does not tell.
+pub fn own_agents_call(log: &Path, id: &str) -> bool {
+    let ends = [LOG_END_MOST, LOG_CALL_MOST].into_iter().filter_map(|most| read_end(log, most).ok());
+    ends.filter_map(|(end, _)| cf_harness::devin::own_agents_call(&end, id)).next().unwrap_or(false)
+}
+
 /// The most of the beginning of a session's file read to tell whose the session is.
 const SESSION_HEAD_MOST: u64 = 64 * 1024;
 /// How much earlier than its terminal's launch a session may say it began, for a clock that
@@ -521,7 +532,7 @@ pub(crate) enum Owner<'a> {
 /// Read-only discovery of the session an unnamed terminal's harness began on its own
 /// ([`cf_harness::Harness::session_scan`]), for a terminal still with no name for its
 /// conversation (a turn paused before Codex's `notify` ran, or the person's own `notify` kept;
-/// Muse Code on Windows, which is given no `SessionStart` hook).
+/// Muse Code whose own settings name a file of hooks, which leaves the board's out).
 ///
 /// Walks the harness's day folders from the day before `since_ms` on (UTC), never further down
 /// than a day's own entries (a child agent's session is not looked at), for a session begun at or
@@ -1789,6 +1800,20 @@ mod tests {
             why,
             format!("its record was not found under ~{}", &looked[tmp.path().display().to_string().len()..])
         );
+    }
+
+    /// A call that started a sub-agent is named before all that one wrote.
+    #[test]
+    fn whose_a_devin_tool_call_is_is_read_from_the_end_of_its_wire_log_or_further_back() {
+        let tmp = tempfile::tempdir().unwrap();
+        let log = tmp.path().join("devin-wire.jsonl");
+        assert!(!own_agents_call(&log, "own"));
+        let update = |id: &str, meta: &str| format!("{{\"update\":{{\"toolCallId\":\"{id}\",\"_meta\":{meta}}}}}\n");
+        let of_a_sub_agent = r#"{"cognition.ai/subagent_context":{"parentAgentId":"fa590099"}}"#;
+        let one_past_the_end = update("other", "{}").repeat(1 << 15);
+        assert!(one_past_the_end.len() as u64 > LOG_END_MOST);
+        std::fs::write(&log, update("own", "{}") + &one_past_the_end + &update("its", of_a_sub_agent)).unwrap();
+        assert_eq!(["own", "its", "unsaid"].map(|id| own_agents_call(&log, id)), [true, false, false]);
     }
 
     /// Where Devin writes no wire log (`CHISEL_PURE_ACP_WIRE_LOG` not taken, or the file not

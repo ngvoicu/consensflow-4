@@ -151,7 +151,7 @@ async fn rm16_live_install_a_fs_login_and_mid_run_ssh_drop() {
 
     // Step 3: Optional private in-app harness login PTY check (excluded from board ledger/history).
     if let Some(harness) = login_harness {
-        let HostResponse::Board { reply } = session
+        let HostResponse::Board { reply, .. } = session
             .request(HostRequest::Board {
                 member: None,
                 project: None,
@@ -179,7 +179,7 @@ async fn rm16_live_install_a_fs_login_and_mid_run_ssh_drop() {
             .await
             .expect("attach login pane");
         let _ = session.request(HostRequest::PaneKill { pane_id: login_pane.clone() }).await.expect("kill login pane");
-        let HostResponse::Board { reply } = session
+        let HostResponse::Board { reply, .. } = session
             .request(HostRequest::Board {
                 member: None,
                 project: None,

@@ -14,7 +14,8 @@ use std::path::Path;
 
 use cf_proto::capabilities::{MAX_BROWSER_ELEMENT_REF_BYTES, MAX_BROWSER_FILL_FIELDS};
 use cf_proto::{
-    BrowserActionResult, BrowserDiagnosticResult, BrowserFailureDiagnostics, BrowserFillFieldResult, BrowserTarget,
+    BrowserAction, BrowserActionResult, BrowserDiagnosticResult, BrowserFailureDiagnostics, BrowserFillFieldResult,
+    BrowserTarget,
 };
 
 /// Maximum UTF-8 byte size for a single browser observation string.
@@ -990,7 +991,17 @@ pub(super) fn sanitize_installer_stderr(line: &str, max_bytes: usize) -> String 
     truncate_utf8(&redacted, max_bytes)
 }
 
-/// Sanitizes and bounds a [`BrowserActionResult`] before returning it to an agent.
+/// What `action` types into the page, to be scrubbed from anything said about it.
+pub(super) fn typed_inputs(action: &BrowserAction) -> Vec<&str> {
+    match action {
+        BrowserAction::Fill { value, .. } => vec![value.as_str()],
+        BrowserAction::FillFields { fields } => fields.iter().map(|field| field.value.as_str()).collect(),
+        _ => Vec::new(),
+    }
+}
+
+/// Sanitizes and bounds a [`BrowserActionResult`] before returning it to an agent. The host makes
+/// `image` and `download` itself, already bounded, so they pass as they are.
 ///
 /// When `target == BrowserTarget::Authenticated`, strictly enforces `eval-bcu-04b` §4:
 /// - `url` reduced strictly to `origin + pathname`

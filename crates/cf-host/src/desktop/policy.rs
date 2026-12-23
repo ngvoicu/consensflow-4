@@ -12,8 +12,9 @@ use super::handles::BoundFrameMeta;
 use super::preflight::OsPreflight;
 use super::DesktopEngineError;
 
-/// Earlier revisions lack exact field verification after the keyboard guard acknowledges input.
-pub(super) const REVIEWED_PATCH_REVISION: u32 = 4;
+/// The helper patch this host reviewed. Revision 4 added exact field verification after the keyboard
+/// guard acknowledges input; revision 5 added Ctrl+C/X/V to the Windows key map and release guard.
+pub(super) const REVIEWED_PATCH_REVISION: u32 = 5;
 
 /// Reviewed helper feature token proving `find --name-stdin` is compiled into the helper.
 pub const FEATURE_SAFE_FIND_STDIN: &str = "safe-find-stdin";
@@ -72,8 +73,7 @@ pub fn allowed_standalone_keys(session_class: &str) -> Vec<DesktopKey> {
 }
 
 /// Per-platform canonical allowlist of [`DesktopChord`] hotkeys (`T-1929` §3.2).
-/// Strictly excludes quit, close, clipboard, launcher, desktop-switching, power, and arbitrary
-/// text combos.
+/// Strictly excludes quit, close, launcher, desktop-switching, power, and arbitrary text combos.
 pub fn allowed_hotkeys(session_class: &str) -> Vec<DesktopChord> {
     use DesktopModifier::{Cmd, Ctrl, Shift};
     let primary = match session_class {
@@ -86,6 +86,9 @@ pub fn allowed_hotkeys(session_class: &str) -> Vec<DesktopChord> {
         DesktopChord::new(vec![Shift], DesktopKey::Return),
         DesktopChord::new(vec![primary], DesktopKey::Comma),
         DesktopChord::new(vec![primary], DesktopKey::A),
+        DesktopChord::new(vec![primary], DesktopKey::C),
+        DesktopChord::new(vec![primary], DesktopKey::X),
+        DesktopChord::new(vec![primary], DesktopKey::V),
         DesktopChord::new(vec![primary], DesktopKey::Z),
         DesktopChord::new(vec![primary, Shift], DesktopKey::Z),
         DesktopChord::new(vec![primary], DesktopKey::F),
@@ -389,8 +392,11 @@ pub fn helper_key_token(key: DesktopKey) -> &'static str {
         // The helper aliases "delete" to backspace (51). Forward Delete is 117.
         DesktopKey::Delete => "forwarddelete",
         DesktopKey::A => "a",
+        DesktopKey::C => "c",
         DesktopKey::F => "f",
         DesktopKey::S => "s",
+        DesktopKey::V => "v",
+        DesktopKey::X => "x",
         DesktopKey::Z => "z",
         DesktopKey::Comma => ",",
         DesktopKey::Digit1 => "1",
@@ -487,6 +493,9 @@ mod tests {
                 "shift+return",
                 "ctrl+,",
                 "ctrl+a",
+                "ctrl+c",
+                "ctrl+x",
+                "ctrl+v",
                 "ctrl+z",
                 "ctrl+shift+z",
                 "ctrl+f",
@@ -502,7 +511,7 @@ mod tests {
                 "ctrl+9"
             ]
         );
-        for denied in ["alt+f4", "ctrl+w", "ctrl+q", "ctrl+c", "ctrl+v", "ctrl+x", "cmd+a", "alt+tab"] {
+        for denied in ["alt+f4", "ctrl+w", "ctrl+q", "cmd+a", "cmd+c", "alt+tab"] {
             assert!(!chords.iter().any(|c| c == denied));
         }
         assert!(derive_availability(&windows, true, &features, true).operations.is_empty());
@@ -513,7 +522,7 @@ mod tests {
         let names = ALL_REVIEWED_FEATURES.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>();
         let all = HelperFeatures::from_manifest(Some(REVIEWED_PATCH_REVISION), &names);
         let legacy = HelperFeatures::default();
-        assert_eq!(HelperFeatures::from_manifest(Some(2), &names), legacy);
+        assert_eq!(HelperFeatures::from_manifest(Some(REVIEWED_PATCH_REVISION - 1), &names), legacy);
 
         // 1. Legacy v1.4.1 build without v2 features never advertises find/focus/keys/screenshot/pointer.
         let avail_legacy = derive_availability(&mac_preflight(Some(true), Some(true)), true, &legacy, false);
@@ -649,7 +658,7 @@ mod tests {
             assert_eq!(helper_key_token(key), token);
         }
         let chords = allowed_hotkeys("macos-aqua");
-        for token in ["shift+return", "cmd+a", "cmd+z", "cmd+shift+z", "cmd+f", "cmd+s"] {
+        for token in ["shift+return", "cmd+a", "cmd+c", "cmd+x", "cmd+v", "cmd+z", "cmd+shift+z", "cmd+f", "cmd+s"] {
             let chord = chords.iter().find(|c| c.display_chord() == token).unwrap();
             assert_eq!(helper_chord_token(&chord.modifiers, chord.key), token);
         }
@@ -661,19 +670,10 @@ mod tests {
         let chords = allowed_hotkeys("macos-aqua");
         assert!(chords.contains(&DesktopChord::new(vec![DesktopModifier::Cmd], DesktopKey::Comma)));
         assert!(chords.contains(&DesktopChord::new(vec![DesktopModifier::Shift], DesktopKey::Tab)));
-        for forbidden in [
-            "cmd+c",
-            "cmd+v",
-            "cmd+x",
-            "cmd+n",
-            "cmd+q",
-            "cmd+w",
-            "cmd+h",
-            "cmd+m",
-            "cmd+backspace",
-            "cmd+delete",
-            "cmd+space",
-        ] {
+        for allowed in ["cmd+c", "cmd+v", "cmd+x"] {
+            assert!(chords.iter().any(|c| c.display_chord() == allowed), "{allowed}");
+        }
+        for forbidden in ["cmd+n", "cmd+q", "cmd+w", "cmd+h", "cmd+m", "cmd+backspace", "cmd+delete", "cmd+space"] {
             assert!(!chords.iter().any(|c| c.display_chord() == forbidden), "{forbidden}");
         }
         assert!(!chords.contains(&DesktopChord::new(vec![DesktopModifier::Ctrl], DesktopKey::Left)));

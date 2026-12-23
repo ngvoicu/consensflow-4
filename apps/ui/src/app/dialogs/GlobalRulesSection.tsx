@@ -8,6 +8,7 @@ import {
   builtInByKey,
   bytesWords,
   noRules,
+  RECOMMENDED_RULES,
   recommendedDiff,
   RULE_ENTRIES,
   RULE_GROUPS,
@@ -263,14 +264,19 @@ function appliedWords(applied: AppliedRecommended): string {
   return `Filled ${empty} empty ${fieldWord(empty)} and replaced ${replaced} ${fieldWord(replaced)} as drafts, not saved yet.`;
 }
 
-/** Inline confirmation text when pressing "Use recommended rules" would replace existing text. */
+/**
+ * Inline confirmation text when pressing "Use recommended rules" would replace existing text. A
+ * block with no recommended text is named too: replacing it clears it.
+ */
 function confirmWords(empty: RuleKey[], replacing: RuleKey[]): string {
   const replacePart =
     replacing.length === 1 && replacing[0] !== undefined
       ? `Replace existing text in ${labelOf(replacing[0])}`
       : `Replace existing text in ${replacing.length} fields`;
   const emptyPart = empty.length === 0 ? "" : ` and fill ${empty.length} empty ${fieldWord(empty.length)}`;
-  return `${replacePart}${emptyPart} with recommended rules? Changes stay as drafts until you Save.`;
+  const cleared = replacing.filter((key) => RECOMMENDED_RULES[key] === "").map(labelOf);
+  const clearPart = cleared.length === 0 ? "" : ` ${cleared.join(" and ")} will be cleared: the shared rules cover it.`;
+  return `${replacePart}${emptyPart} with recommended rules?${clearPart} Changes stay as drafts until you Save.`;
 }
 
 /** Who a save told to read their role brief again, each as the board names it. */

@@ -5,6 +5,8 @@
 use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 
+use crate::desktop::DesktopImage;
+
 /// The two per-host agent capabilities configured in host Settings.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
@@ -413,6 +415,34 @@ pub struct BrowserFillField {
     pub value: String,
 }
 
+/// Which way [`BrowserAction::Scroll`] moves the page or the area under an element.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub enum BrowserScrollDirection {
+    Up,
+    Down,
+    Left,
+    Right,
+}
+
+impl BrowserScrollDirection {
+    pub const ALL: [Self; 4] = [Self::Up, Self::Down, Self::Left, Self::Right];
+
+    pub const fn word(self) -> &'static str {
+        match self {
+            Self::Up => "up",
+            Self::Down => "down",
+            Self::Left => "left",
+            Self::Right => "right",
+        }
+    }
+
+    pub fn from_word(text: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|direction| direction.word() == text)
+    }
+}
+
 /// Vendor-neutral operation accepted by the single CF4 Browser control interface (`eval-bcu-04`).
 /// Never exposes arbitrary script execution, raw CDP endpoints, or host profile paths.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
@@ -429,16 +459,44 @@ pub enum BrowserAction {
         color_scheme: Option<String>,
     },
     Inspect,
+    /// Captures the tab as a PNG with sensitive fields covered.
+    Screenshot {
+        #[serde(default)]
+        full_page: bool,
+    },
     Click {
         element_ref: String,
+    },
+    Hover {
+        element_ref: String,
+    },
+    /// Turns the mouse wheel over an element, or over the middle of the page.
+    Scroll {
+        direction: BrowserScrollDirection,
+        /// CSS pixels. Most of one screen when left out.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        amount: Option<u32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        element_ref: Option<String>,
     },
     Fill {
         element_ref: String,
         value: String,
     },
-    /// Batch-fills 1..=16 main-frame fillable fields in an isolated session (`T-1869`).
+    /// Batch-fills 1..=16 fillable fields in an isolated session (`T-1869`).
     FillFields {
         fields: Vec<BrowserFillField>,
+    },
+    /// Gives local files to a file input, or to the file chooser a button opens.
+    Upload {
+        element_ref: String,
+        paths: Vec<String>,
+    },
+    /// Clicks an element and saves the file it downloads on this host.
+    Download {
+        element_ref: String,
     },
     Press {
         key: String,
@@ -471,6 +529,12 @@ pub enum BrowserAction {
     },
 }
 
+/// Furthest one [`BrowserAction::Scroll`] goes, in CSS pixels.
+pub const MAX_BROWSER_SCROLL_PIXELS: u32 = 20_000;
+/// Most files one [`BrowserAction::Upload`] takes.
+pub const MAX_BROWSER_UPLOAD_FILES: usize = 10;
+/// Maximum UTF-8 byte length of one [`BrowserAction::Upload`] path.
+pub const MAX_BROWSER_UPLOAD_PATH_BYTES: usize = 4096;
 /// Maximum UTF-8 byte length of a `BrowserAction::Press` key / chord.
 pub const MAX_BROWSER_PRESS_KEY_BYTES: usize = 64;
 /// Maximum UTF-8 byte length of a browser `element_ref`.
@@ -570,6 +634,43 @@ pub fn validate_browser_fill_fields(fields: &[BrowserFillField]) -> Result<(), S
     Ok(())
 }
 
+/// Validates a [`BrowserAction::Scroll`] distance.
+pub fn validate_browser_scroll_amount(amount: u32) -> Result<(), String> {
+    if (1..=MAX_BROWSER_SCROLL_PIXELS).contains(&amount) {
+        Ok(())
+    } else {
+        Err(format!("a scroll amount is 1 to {MAX_BROWSER_SCROLL_PIXELS} pixels"))
+    }
+}
+
+/// Validates the shape of [`BrowserAction::Upload`] paths without echoing them. Whether each one is
+/// a readable regular file is the host's to check.
+pub fn validate_browser_upload_paths(paths: &[String]) -> Result<(), String> {
+    if paths.is_empty() || paths.len() > MAX_BROWSER_UPLOAD_FILES {
+        return Err(format!("upload takes 1 to {MAX_BROWSER_UPLOAD_FILES} files"));
+    }
+    for (idx, path) in paths.iter().enumerate() {
+        if path.len() > MAX_BROWSER_UPLOAD_PATH_BYTES || path.chars().any(char::is_control) {
+            return Err(format!("path[{idx}] is too long or contains control characters"));
+        }
+        if !std::path::Path::new(path).is_absolute() {
+            return Err(format!("path[{idx}] must be an absolute path"));
+        }
+    }
+    Ok(())
+}
+
+/// A file one [`BrowserAction::Download`] saved in this host's managed download folder.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct BrowserDownload {
+    pub file_name: String,
+    pub path: String,
+    #[ts(type = "number")]
+    pub size_bytes: u64,
+}
+
 /// Per-field execution outcome inside a [`BrowserAction::FillFields`] batch receipt (`T-1869`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
@@ -609,7 +710,7 @@ pub struct BrowserFailureDiagnostics {
 }
 
 /// Bounded typed reply returned by `BoardCall::BrowserRun`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
 #[ts(export)]
 pub struct BrowserActionResult {
@@ -643,6 +744,13 @@ pub struct BrowserActionResult {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub field_results: Option<Vec<BrowserFillFieldResult>>,
+    /// The picture a [`BrowserAction::Screenshot`] took.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub image: Option<DesktopImage>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub download: Option<BrowserDownload>,
 }
 
 /// Strictly allowlisted diagnostic operation run privately inside `cf-host` (`m-4533`).
@@ -905,6 +1013,8 @@ mod tests {
 
         // Single-action BrowserActionResult omits all optional batch receipt fields.
         let single = BrowserActionResult {
+            image: None,
+            download: None,
             ok: true,
             target: BrowserTarget::Isolated,
             tab_ref: Some("tab-1".to_owned()),
@@ -926,6 +1036,8 @@ mod tests {
 
         // Batch receipt round-trips cleanly.
         let batch = BrowserActionResult {
+            image: None,
+            download: None,
             ok: false,
             completed_count: Some(1),
             failed_index: Some(1),
@@ -1001,5 +1113,50 @@ mod tests {
         }])
         .unwrap_err();
         assert!(bad_ref_err.contains("field[0]") && !bad_ref_err.contains(CANARY), "{bad_ref_err}");
+    }
+
+    #[test]
+    fn page_actions_round_trip_and_leave_unset_options_off_the_wire() {
+        let cases = [
+            (BrowserAction::Screenshot { full_page: true }, r#"{"action":"screenshot","full_page":true}"#),
+            (BrowserAction::Hover { element_ref: "el-1-2".to_owned() }, r#"{"action":"hover","element_ref":"el-1-2"}"#),
+            (
+                BrowserAction::Scroll { direction: BrowserScrollDirection::Down, amount: None, element_ref: None },
+                r#"{"action":"scroll","direction":"down"}"#,
+            ),
+            (
+                BrowserAction::Upload { element_ref: "el-1-2".to_owned(), paths: vec!["/a.txt".to_owned()] },
+                r#"{"action":"upload","element_ref":"el-1-2","paths":["/a.txt"]}"#,
+            ),
+            (
+                BrowserAction::Download { element_ref: "el-1-2".to_owned() },
+                r#"{"action":"download","element_ref":"el-1-2"}"#,
+            ),
+        ];
+        for (action, wire) in cases {
+            assert_eq!(serde_json::to_string(&action).unwrap(), wire);
+            assert_eq!(serde_json::from_str::<BrowserAction>(wire).unwrap(), action);
+        }
+        let plain: BrowserAction = serde_json::from_str(r#"{"action":"screenshot"}"#).unwrap();
+        assert_eq!(plain, BrowserAction::Screenshot { full_page: false });
+        for direction in BrowserScrollDirection::ALL {
+            assert_eq!(BrowserScrollDirection::from_word(direction.word()), Some(direction));
+        }
+    }
+
+    #[test]
+    fn scroll_and_upload_limits_are_checked_without_echoing_paths() {
+        assert!(validate_browser_scroll_amount(0).is_err());
+        assert!(validate_browser_scroll_amount(MAX_BROWSER_SCROLL_PIXELS).is_ok());
+        assert!(validate_browser_scroll_amount(MAX_BROWSER_SCROLL_PIXELS + 1).is_err());
+
+        let absolute = std::env::temp_dir().join("report.csv").to_string_lossy().into_owned();
+        assert!(validate_browser_upload_paths(std::slice::from_ref(&absolute)).is_ok());
+        assert!(validate_browser_upload_paths(&[]).is_err());
+        assert!(validate_browser_upload_paths(&vec![absolute.clone(); MAX_BROWSER_UPLOAD_FILES + 1]).is_err());
+        for bad in ["CANARY-relative.txt".to_owned(), format!("{absolute}\nCANARY")] {
+            let why = validate_browser_upload_paths(&[absolute.clone(), bad]).unwrap_err();
+            assert!(why.starts_with("path[1]") && !why.contains("CANARY"), "{why}");
+        }
     }
 }

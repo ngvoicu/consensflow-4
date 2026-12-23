@@ -35,7 +35,9 @@ dialog.dialog-wide > .dialog-form { gap: 18px; padding: 24px 28px 26px; }
 /* A checkbox or a radio with its words beside it, and what it means under them. */
 .dialog-form label.choice-row { grid-template-columns: auto minmax(0, 1fr); column-gap: 8px; align-items: center; }
 .dialog-form label.choice-row > .dialog-help { grid-column: 2; }
-.dialog-form input, .dialog-form select, .dialog-form textarea {
+:is(.dialog-form, .staff-add) input,
+:is(.dialog-form, .staff-add) select,
+:is(.dialog-form, .staff-add) textarea {
   padding: 6px 10px;
   border-radius: 6px;
   border: 1px solid var(--line);
@@ -44,8 +46,8 @@ dialog.dialog-wide > .dialog-form { gap: 18px; padding: 24px 28px 26px; }
   min-width: 0;
   max-width: 100%;
 }
-.dialog-form input:not([type="checkbox"]):not([type="radio"]) { min-height: 33px; }
-.dialog-form select {
+:is(.dialog-form, .staff-add) input:not([type="checkbox"]):not([type="radio"]) { min-height: 33px; }
+:is(.dialog-form, .staff-add) select {
   width: 100%;
   height: 33px;
   overflow: hidden;
@@ -68,7 +70,7 @@ dialog.dialog-wide .project-section > .dialog-help { max-width: 96ch; }
 /* A project's folder: the field, and the button that asks the system for one. */
 .folder-pick { display: flex; gap: 8px; align-items: stretch; min-width: 0; width: 100%; }
 .folder-pick input { flex: 1; min-width: 0; }
-.folder-pick > button, .model-pick > button, .name-edit-row > button { flex: none; min-height: 33px; }
+.folder-pick > button, .model-pick > button { flex: none; min-height: 33px; }
 /* A model picked from its harness's own list, with Refresh beside it; what the read said under it.
    Explicit `minmax(0, 1fr) auto` grid stops WKWebView native <select> options from overflowing cards. */
 .model-filter-label { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 0 8px; }
@@ -169,7 +171,6 @@ dialog.dialog-wide .project-section { padding: 14px 18px 16px; gap: 12px; }
 .staff-add label.model-field { flex: 1 1 250px; min-width: 210px; max-width: min(440px, 100%); }
 .fixed-harness { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; min-height: 34px; font-size: 12px; color: var(--muted); }
 .fixed-harness strong { color: var(--text); overflow-wrap: anywhere; }
-.staff-add label:has(.name-edit-row) { flex: 0 1 286px; min-width: 220px; max-width: 100%; }
 .staff-add > .model-read { order: 2; flex-basis: 100%; }
 .staff-add > .member-args { order: 2; flex-basis: 100%; margin: 0; font-size: 12px; color: var(--muted); }
 .session-id-field {
@@ -391,8 +392,10 @@ dialog.dialog-wide .project-section { padding: 14px 18px 16px; gap: 12px; }
 }
 .slot-empty {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   justify-content: center;
+  gap: 6px;
   min-height: 60px;
   padding: 8px;
   border: 1px dashed var(--line);
@@ -528,7 +531,58 @@ dialog.dialog-wide .project-section { padding: 14px 18px 16px; gap: 12px; }
   color: var(--muted);
 }
 .slot-tools { display: flex; flex-wrap: wrap; gap: 5px; margin-top: 4px; }
-.slot-tools .quiet-button, .slot-empty .quiet-button, .slot-fire-confirm .quiet-button, .slot-fire-confirm .danger-button { padding: 3px 9px; font-size: 11px; }
+.slot-tools .quiet-button, .slot-empty .quiet-button, .slot-fire-confirm .quiet-button, .slot-fire-confirm .danger-button, .slot-default-footer .quiet-button { padding: 3px 9px; font-size: 11px; }
+.slot-default-footer { display: grid; gap: 6px; margin-top: 6px; }
+.slot-default-footer > .slot-apply-default { width: 100%; justify-content: center; }
+.slot-apply-confirm {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 8px;
+  border: 1px solid rgba(252, 211, 77, .3);
+  border-radius: 6px;
+  background: rgba(252, 211, 77, .07);
+  font-size: 11px;
+  line-height: 1.4;
+  color: var(--amber);
+}
+.slot-apply-confirm > span { flex: 1 1 100%; min-width: 0; }
+.slot-apply-confirm .quiet-button, .slot-apply-confirm .danger-button { padding: 3px 9px; font-size: 11px; }
+.slot-apply-default { border-color: rgba(167, 139, 250, .42); color: var(--violet); }
+.slot-apply-default:hover:not(:disabled) { border-color: var(--violet); background: rgba(124, 58, 237, .12); color: var(--text); }
+.team-section-head {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: start;
+  gap: 8px 16px;
+}
+.team-section-copy { display: grid; gap: 4px; min-width: 0; }
+.team-apply-default-btn { padding: 6px 13px; border-color: rgba(167, 139, 250, .5); }
+.team-apply-default-btn:hover:not(:disabled) { border-color: var(--violet); background: rgba(124, 58, 237, .14); }
+.team-apply-default-btn:disabled { border-color: var(--line); }
+.team-apply-confirm {
+  grid-column: 1 / -1;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 12px;
+  border: 1px solid rgba(252, 211, 77, .3);
+  border-radius: 7px;
+  background: rgba(252, 211, 77, .07);
+  font-size: 12.5px;
+  color: var(--amber);
+}
+.team-apply-confirm > span { flex: 1 1 240px; min-width: 0; }
+/* Settings → Default team tab body and multi-line refusal list. */
+.default-team-body { display: grid; align-content: start; gap: 14px; padding: 16px 24px 20px; }
+.default-team-head { display: grid; gap: 4px; }
+.default-team-head > .dialog-help { max-width: 96ch; }
+.default-team-fieldset { border: 0; margin: 0; padding: 0; min-width: 0; }
+.default-team-fieldset:disabled { opacity: .72; }
+.default-team-refusal { white-space: pre-line; }
+.default-team-refusal-row { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 10px; }
 .member-cooldown {
   display: grid;
   gap: 1px;
@@ -712,9 +766,6 @@ dialog.dialog-wide > .dialog-form > .dialog-actions {
   font: 600 10px/1.4 var(--mono);
   color: var(--muted);
 }
-.name-edit-row { display: flex; align-items: center; gap: 6px; }
-.name-edit-row input { flex: 1; min-width: 140px; font: 12px var(--mono); }
-.name-suggest-btn { padding: 5px 8px; font-size: 11px; }
 /* CF3-style Specs viewer: registry rows, status chips, progress bars, frontmatter pills,
    document-scale Markdown typography, inline images, and sandboxed HTML preview. */
 .specs-viewer { display: flex; flex-direction: column; height: min(86vh, 880px); min-height: 0; }
@@ -1518,5 +1569,7 @@ dialog.app-settings[open] { display: flex; flex-direction: column; }
   .rules-rail { max-height: 168px; border-right: 0; border-bottom: 1px solid var(--line-soft); }
   .rules-editor { padding: 14px 16px 12px; }
   .rules-editor-head { flex-wrap: wrap; }
+  .default-team-body { padding: 14px 16px 16px; }
+  .team-section-head { grid-template-columns: minmax(0, 1fr); }
   .settings-state { padding: 24px 16px; }
 }

@@ -12,13 +12,13 @@
 //!   completely independent.
 //! - Fail-closed `verify_profile_unlocked`: NEVER deletes live or unverified Chromium profile locks.
 //! - Retains unclosed session handles on `CleanupPending` so subsequent `Stop`/`Clear` retries.
-//! - Host-wide single-agent exclusivity via [`AuthenticatedHolder`] (`project_incarnation`,
-//!   `member_id`, `task_id`, `run_gen`) so switching projects reuses saved logins in a fresh
-//!   browser process/context with zero inherited working tabs, viewer, or in-flight commands.
+//! - One browser process on the shared profile for every run that uses it. Each run, named by its
+//!   [`AuthenticatedHolder`], sees and controls only the tabs it opened, and the browser closes when
+//!   the last run leaves.
 
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use cf_proto::{
@@ -45,10 +45,16 @@ pub const SAME_USER_NOTICE: &str = "Saved logins in the CF4 browser are shared a
 pub const MANUAL_CLOSE_DEADLINE_MS: u64 = 5_000;
 /// Bounded shutdown deadline when closing a controlled persistent browser session.
 pub const CONTROLLED_CLOSE_DEADLINE_MS: u64 = 4_000;
+/// How long a run waits for the shared browser to finish starting or closing before it is told to
+/// retry.
+const CONTROLLED_SETTLE_WAIT: Duration = Duration::from_secs(25);
+/// How often a waiting run checks that it is still wanted.
+const CONTROLLED_SETTLE_STEP: Duration = Duration::from_millis(100);
 /// Default TTL after which an unresolved agent-requested login handover expires automatically (`m-5611`).
 pub const DEFAULT_LOGIN_REQUEST_TTL: Duration = Duration::from_secs(15 * 60);
 /// Maximum number of distinct origins with pending agent login requests per host (`m-5611`).
 pub const MAX_PENDING_LOGIN_REQUESTS: usize = 32;
+const NOT_READY: &str = "authenticated browser session is not ready";
 /// Error returned when a profile directory still carries a live or unverified lock entry.
 pub const PROFILE_LOCKED_ERR: &str =
     "browser profile is still locked by a live or unverified process; close the browser cleanly before resuming or clearing";
@@ -133,9 +139,7 @@ impl PendingLoginRequest {
     }
 }
 
-/// Identifies the single active run across this host holding the host-shared
-/// `ControlledPersistent` browser session, ensuring host-wide single-agent exclusivity and clean
-/// session boundaries across projects, incarnations, members, tasks, and run generations.
+/// One run using the host's shared signed-in browser.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct AuthenticatedHolder {
     pub project_incarnation: u64,
@@ -144,32 +148,33 @@ pub struct AuthenticatedHolder {
     pub run_gen: Option<i64>,
 }
 
-/// Active controlled persistent session on this host, strictly bound to its owning
-/// [`AuthenticatedHolder`] so sibling agents, tasks, or projects never silently inherit open tabs
-/// or close another holder's live browser session.
-pub struct ControlledSessionSlot {
+/// One holder's use of the shared browser. The engine keeps the tabs opened under `scope` apart
+/// from every other holder's. A scope is never used again, so a holder that comes back starts with
+/// no tabs.
+#[derive(Clone)]
+pub struct ControlledAccess {
     pub session: Arc<dyn OwnedBrowserSession>,
-    pub holder: AuthenticatedHolder,
     pub generation: u64,
-    /// Serializes operations against the host-shared persistent profile without blocking `Stop`
-    /// (which fences `generation` and calls `session.close()` out of band).
-    pub op_lock: Mutex<()>,
+    pub scope: u64,
+    /// Runs one holder's actions one at a time. Holders do not wait for each other, and `Stop`
+    /// closes the session without taking this lock.
+    pub op_lock: Arc<Mutex<()>>,
+    holder: AuthenticatedHolder,
 }
 
-impl ControlledSessionSlot {
-    pub fn owned_by(&self, holder: AuthenticatedHolder) -> bool {
-        self.holder == holder
-    }
-}
-
-/// Lifecycle state of the single host-wide `ControlledPersistent` browser slot so two holders can
-/// NEVER launch concurrently on `<browser_root>/host-profile` and no second holder can start while
-/// a detached controlled session is still closing (`T-1660` #1).
+/// Lifecycle of the one browser allowed on `<browser_root>/host-profile`: nothing starts there
+/// while another browser is starting or still closing (`T-1660` #1).
 enum ControlledSlotState {
     Vacant,
-    Launching { holder: AuthenticatedHolder, lease_id: u64 },
-    Active(Arc<ControlledSessionSlot>),
-    Closing { lease_id: u64 },
+    Launching {
+        holder: AuthenticatedHolder,
+        lease_id: u64,
+    },
+    /// Never empty: the last holder to leave takes the browser down.
+    Active(Vec<ControlledAccess>),
+    Closing {
+        lease_id: u64,
+    },
 }
 
 /// Identity + exact URL of a pending `For You` login request that authorized a `ManualOnly` launch
@@ -189,60 +194,44 @@ pub enum InstallManualError {
     LoginRequestCancelled(Arc<dyn OwnedBrowserSession>),
 }
 
-/// Result of atomically checking or reserving exclusive `ControlledPersistent` ownership before
-/// `probe_in_env` / `engine.start_in_env`.
+/// A holder's way into the shared browser: join the running one, or start it.
 pub enum ControlledAcquire {
-    Existing { generation: u64, slot: Arc<ControlledSessionSlot> },
-    ReservedLaunch { generation: u64, guard: ControlledLaunchGuard },
+    Joined(ControlledAccess),
+    ReservedLaunch { generation: u64, lease: ControlledSlotLease },
 }
 
-/// RAII guard holding exclusive `Launching` ownership of `<browser_root>/host-profile` until
-/// either promoted to `Active` via [`AuthRegistry::install_controlled_session`] or dropped (after
-/// any failed/fenced session is closed and any `CleanupPending` handle retained).
-pub struct ControlledLaunchGuard {
+/// Exclusive ownership of `<browser_root>/host-profile` while its browser starts or closes. Drop it
+/// only once the browser is confirmed closed or retained in `pending_cleanup`.
+pub struct ControlledSlotLease {
     entry: Arc<Mutex<Option<HostAuthEntry>>>,
-    lease_id: u64,
-    armed: bool,
-}
-
-impl ControlledLaunchGuard {
-    fn disarm(&mut self) {
-        self.armed = false;
-    }
-}
-
-impl Drop for ControlledLaunchGuard {
-    fn drop(&mut self) {
-        if !self.armed {
-            return;
-        }
-        let mut guard = self.entry.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(entry) = guard.as_mut() {
-            if matches!(entry.controlled, ControlledSlotState::Launching { lease_id, .. } if lease_id == self.lease_id)
-            {
-                entry.controlled = ControlledSlotState::Vacant;
-            }
-        }
-    }
-}
-
-/// RAII guard holding exclusive `Closing` ownership of `<browser_root>/host-profile` while a
-/// detached `ControlledPersistent` session runs `close_and_confirm` (and until any
-/// `CleanupPending` handle is published into `pending_cleanup`).
-pub struct ControlledCloseGuard {
-    entry: Arc<Mutex<Option<HostAuthEntry>>>,
+    settled: Arc<Condvar>,
     lease_id: u64,
 }
 
-impl Drop for ControlledCloseGuard {
+impl Drop for ControlledSlotLease {
     fn drop(&mut self) {
         let mut guard = self.entry.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         if let Some(entry) = guard.as_mut() {
-            if matches!(entry.controlled, ControlledSlotState::Closing { lease_id } if lease_id == self.lease_id) {
+            if matches!(
+                entry.controlled,
+                ControlledSlotState::Launching { lease_id, .. } | ControlledSlotState::Closing { lease_id }
+                    if lease_id == self.lease_id
+            ) {
                 entry.controlled = ControlledSlotState::Vacant;
             }
         }
+        drop(guard);
+        self.settled.notify_all();
     }
+}
+
+/// What to close after holders left the shared browser.
+pub enum ControlledRelease {
+    /// Others still use the browser: close only these tabs.
+    Tabs { session: Arc<dyn OwnedBrowserSession>, scopes: Vec<u64> },
+    /// The last holder left: close the browser. The reservation keeps `AuthOpen` and `Clear`
+    /// waiting until that is confirmed.
+    Browser { session: Arc<dyn OwnedBrowserSession>, lease: ControlledSlotLease, reservation: StartReservation },
 }
 
 /// Host-scoped authentication handover state held in memory by `BrowserService`.
@@ -310,6 +299,22 @@ impl HostAuthEntry {
         id
     }
 
+    fn has_access(&self, access: &ControlledAccess) -> bool {
+        self.generation == access.generation
+            && matches!(&self.controlled, ControlledSlotState::Active(holders)
+                if holders.iter().any(|current| current.scope == access.scope))
+    }
+
+    /// Takes the running shared browser away from all its holders, leaving `next` in its place.
+    fn take_active_session(&mut self, next: ControlledSlotState) -> Option<Arc<dyn OwnedBrowserSession>> {
+        let ControlledSlotState::Active(holders) = &self.controlled else {
+            return None;
+        };
+        let session = holders.first().map(|access| Arc::clone(&access.session));
+        self.controlled = next;
+        session
+    }
+
     fn alloc_login_request_id(&mut self) -> u64 {
         let id = self.next_login_request_id;
         self.next_login_request_id = self.next_login_request_id.saturating_add(1).max(1);
@@ -322,6 +327,8 @@ impl HostAuthEntry {
 #[derive(Default)]
 pub struct AuthRegistry {
     entry: Arc<Mutex<Option<HostAuthEntry>>>,
+    /// Signalled when the shared browser finishes starting or closing.
+    controlled_settled: Arc<Condvar>,
 }
 
 /// Snapshot of an active `AwaitingLogin` manual session and its handover target (`m-6131`).
@@ -340,7 +347,7 @@ pub enum AutoOpenClaim {
     NotPending,
     /// Host is already in `AwaitingLogin` (never interrupt!).
     AlreadyAwaitingLogin { same_origin: bool },
-    /// Another agent currently holds/launches/closes `ControlledPersistent` (defer without interrupting!).
+    /// Another agent is using `ControlledPersistent`, or it is starting or closing (defer without interrupting!).
     ControlledBusy,
 }
 
@@ -828,13 +835,7 @@ impl AuthRegistry {
             }
         }
         let mut sessions = std::mem::take(&mut entry.pending_cleanup);
-        if matches!(entry.controlled, ControlledSlotState::Active(_)) {
-            if let ControlledSlotState::Active(ctrl) =
-                std::mem::replace(&mut entry.controlled, ControlledSlotState::Vacant)
-            {
-                sessions.push(Arc::clone(&ctrl.session));
-            }
-        }
+        sessions.extend(entry.take_active_session(ControlledSlotState::Vacant));
         if let Some(manual) = entry.manual_session.take() {
             entry.active_handover = None;
             entry.opened_for_login_request = false;
@@ -1143,35 +1144,32 @@ impl AuthRegistry {
         Some(timeout.saturating_sub(now.saturating_duration_since(since)))
     }
 
-    /// Transitions the host session to `Expired` (fencing & detaching its controlled session while
-    /// holding a [`ControlledCloseGuard`] until confirmed closed) only if it is currently at
-    /// `expected_generation`.
-    pub fn mark_expired_if_current(
-        &self,
-        expected_generation: u64,
-        now_ms: u64,
-    ) -> (bool, Option<(Arc<ControlledSessionSlot>, ControlledCloseGuard)>) {
-        let mut guard = self.entry.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        let Some(entry) = guard.as_mut() else {
-            return (false, None);
+    /// Moves the running shared browser into `Closing` for all its holders.
+    fn close_browser(&self, entry: &mut HostAuthEntry, start_gate: &Arc<StartGate>) -> Option<ControlledRelease> {
+        let ControlledSlotState::Active(holders) = &entry.controlled else {
+            return None;
         };
-        if entry.generation != expected_generation {
-            return (false, None);
-        }
-        entry.state = BrowserAuthState::Expired;
-        entry.generation = entry.generation.saturating_add(1);
-        entry.touch_updated_at(now_ms);
-        entry.active_handover = None;
-        if !matches!(entry.controlled, ControlledSlotState::Active(_)) {
-            return (true, None);
-        }
+        let project_incarnation = holders.first().map(|access| access.holder.project_incarnation);
+        let reservation = start_gate.reserve_close(StartScope::HostAuth, project_incarnation);
         let lease_id = entry.alloc_lease_id();
-        let ControlledSlotState::Active(slot) =
-            std::mem::replace(&mut entry.controlled, ControlledSlotState::Closing { lease_id })
-        else {
-            return (true, None);
-        };
-        (true, Some((slot, ControlledCloseGuard { entry: Arc::clone(&self.entry), lease_id })))
+        let session = entry.take_active_session(ControlledSlotState::Closing { lease_id })?;
+        Some(ControlledRelease::Browser { session, lease: self.lease(lease_id), reservation })
+    }
+
+    fn lease(&self, lease_id: u64) -> ControlledSlotLease {
+        ControlledSlotLease { entry: Arc::clone(&self.entry), settled: Arc::clone(&self.controlled_settled), lease_id }
+    }
+
+    /// Refuses unless the owner's saved sign-in may be used right now.
+    fn check_authenticated(entry: Option<&HostAuthEntry>, browser_root: &Path) -> Result<(), String> {
+        if entry.is_some_and(|e| !e.pending_cleanup.is_empty()) {
+            return Err("authenticated browser cleanup is pending on this host; ask the owner to retry Stop or Clear"
+                .to_owned());
+        }
+        match entry.map(|e| e.state) {
+            Some(BrowserAuthState::Authenticated) => Ok(()),
+            state => Err(Self::refuse_inactive_auth_state(state, browser_root)),
+        }
     }
 
     fn refuse_inactive_auth_state(state: Option<BrowserAuthState>, browser_root: &Path) -> String {
@@ -1179,11 +1177,7 @@ impl AuthRegistry {
             Some(BrowserAuthState::AwaitingLogin) => {
                 "authenticated browser access is suspended on this host while the owner signs in manually".to_owned()
             }
-            Some(BrowserAuthState::Expired) => {
-                "authenticated browser session has expired; ask the owner to reopen the CF4 browser to sign in again"
-                    .to_owned()
-            }
-            Some(BrowserAuthState::Stopped) => {
+            Some(BrowserAuthState::Stopped | BrowserAuthState::Expired) => {
                 "authenticated browser session is stopped; ask the owner to resume or reopen the CF4 browser".to_owned()
             }
             Some(BrowserAuthState::Idle) | None => {
@@ -1193,276 +1187,164 @@ impl AuthRegistry {
                     "no authenticated CF4 browser session is active on this host; ask the owner to click 'Open CF4 browser' to sign in".to_owned()
                 }
             }
-            Some(BrowserAuthState::Authenticated) => "authenticated browser session is not ready".to_owned(),
+            Some(BrowserAuthState::Authenticated) => NOT_READY.to_owned(),
         }
     }
 
-    /// Atomically returns the existing `ControlledPersistent` slot owned by `holder` OR reserves
-    /// exclusive launch ownership (`ControlledSlotState::Launching`) BEFORE `probe_in_env` /
-    /// `engine.start_in_env` so two holders can NEVER launch simultaneously on
-    /// `<browser_root>/host-profile` and no second holder can start while a previous controlled
-    /// session is still closing (`T-1660` #1).
+    /// Gives `holder` its place in the shared browser, or reserves the launch when none is running.
+    /// While another run starts or closes the browser this waits, as long as `still_wanted`, which
+    /// is called with no lock held.
     pub fn acquire_or_reserve_controlled(
         &self,
         browser_root: &Path,
         holder: AuthenticatedHolder,
+        still_wanted: &dyn Fn() -> bool,
     ) -> Result<ControlledAcquire, String> {
-        let mut guard = self.entry.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        if guard.as_ref().is_some_and(|e| !e.pending_cleanup.is_empty()) {
-            return Err("authenticated browser cleanup is pending on this host; ask the owner to retry Stop or Clear"
-                .to_owned());
-        }
-        let state = guard.as_ref().map(|e| e.state);
-        if state != Some(BrowserAuthState::Authenticated) {
-            drop(guard);
-            return Err(Self::refuse_inactive_auth_state(state, browser_root));
-        }
-        let Some(entry) = guard.as_mut() else {
-            return Err("authenticated browser session is not ready".to_owned());
-        };
-        match &entry.controlled {
-            ControlledSlotState::Active(slot) => {
-                if !slot.owned_by(holder) {
-                    return Err(
-                        "authenticated browser session on this host is currently held by another active run".to_owned()
-                    );
+        let deadline = Instant::now() + CONTROLLED_SETTLE_WAIT;
+        loop {
+            if !still_wanted() {
+                return Err("authenticated browser session was stopped before command ran".to_owned());
+            }
+            let mut guard = self.entry.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            Self::check_authenticated(guard.as_ref(), browser_root)?;
+            let entry = guard.as_mut().ok_or(NOT_READY)?;
+            let lease_id = entry.alloc_lease_id();
+            match &mut entry.controlled {
+                ControlledSlotState::Active(holders) => {
+                    if let Some(access) = holders.iter().find(|access| access.holder == holder) {
+                        return Ok(ControlledAcquire::Joined(access.clone()));
+                    }
+                    let first = holders.first().ok_or(NOT_READY)?;
+                    let access = ControlledAccess {
+                        session: Arc::clone(&first.session),
+                        generation: entry.generation,
+                        scope: lease_id,
+                        op_lock: Arc::default(),
+                        holder,
+                    };
+                    holders.push(access.clone());
+                    return Ok(ControlledAcquire::Joined(access));
                 }
-                Ok(ControlledAcquire::Existing { generation: entry.generation, slot: Arc::clone(slot) })
-            }
-            ControlledSlotState::Launching { holder: current, .. } => {
-                if *current != holder {
-                    Err("authenticated browser session on this host is currently held by another active run".to_owned())
-                } else {
-                    Err("authenticated browser session for this run is already starting; retry shortly".to_owned())
+                ControlledSlotState::Vacant => {
+                    entry.controlled = ControlledSlotState::Launching { holder, lease_id };
+                    return Ok(ControlledAcquire::ReservedLaunch {
+                        generation: entry.generation,
+                        lease: self.lease(lease_id),
+                    });
                 }
+                ControlledSlotState::Launching { .. } | ControlledSlotState::Closing { .. } => {}
             }
-            ControlledSlotState::Closing { .. } => {
-                Err("authenticated browser session on this host is closing; retry shortly".to_owned())
+            if Instant::now() >= deadline {
+                return Err(
+                    "authenticated browser session on this host is still starting or closing; retry shortly".to_owned()
+                );
             }
-            ControlledSlotState::Vacant => {
-                let lease_id = entry.alloc_lease_id();
-                entry.controlled = ControlledSlotState::Launching { holder, lease_id };
-                Ok(ControlledAcquire::ReservedLaunch {
-                    generation: entry.generation,
-                    guard: ControlledLaunchGuard { entry: Arc::clone(&self.entry), lease_id, armed: true },
-                })
-            }
+            drop(self.controlled_settled.wait_timeout(guard, CONTROLLED_SETTLE_STEP));
         }
     }
 
-    /// Promotes a reserved `ControlledSlotState::Launching` lease into `Active(slot)` if the host
-    /// is still `Authenticated` at `expected_generation` and owns `launch_guard.lease_id`.
+    /// Makes a started browser the shared one, with the run that launched it as its first holder,
+    /// if the host is still `Authenticated` at `expected_generation`.
     pub fn install_controlled_session(
         &self,
         expected_generation: u64,
-        mut launch_guard: ControlledLaunchGuard,
-        slot: Arc<ControlledSessionSlot>,
+        lease: ControlledSlotLease,
+        session: Arc<dyn OwnedBrowserSession>,
         now_ms: u64,
-    ) -> Result<Arc<ControlledSessionSlot>, (Arc<ControlledSessionSlot>, ControlledLaunchGuard, String)> {
+    ) -> Result<ControlledAccess, (Arc<dyn OwnedBrowserSession>, ControlledSlotLease)> {
         let mut guard = self.entry.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        let Some(entry) = guard.as_mut() else {
-            return Err((
-                slot,
-                launch_guard,
-                "authenticated browser session was stopped before launch completed".to_owned(),
-            ));
+        let current = guard.as_mut().filter(|entry| {
+            entry.state == BrowserAuthState::Authenticated
+                && entry.generation == expected_generation
+                && entry.pending_cleanup.is_empty()
+        });
+        let Some(entry) = current else {
+            drop(guard);
+            return Err((session, lease));
         };
-        if entry.state != BrowserAuthState::Authenticated
-            || entry.generation != expected_generation
-            || !entry.pending_cleanup.is_empty()
-        {
-            return Err((
-                slot,
-                launch_guard,
-                "authenticated browser session was stopped before launch completed".to_owned(),
-            ));
-        }
-        let lease_matches = matches!(
-            entry.controlled,
-            ControlledSlotState::Launching { lease_id, .. } if lease_id == launch_guard.lease_id
-        );
-        if !lease_matches {
-            return Err((
-                slot,
-                launch_guard,
-                "authenticated browser session on this host is currently held by another active run".to_owned(),
-            ));
-        }
-        entry.controlled = ControlledSlotState::Active(Arc::clone(&slot));
+        let holder = match entry.controlled {
+            ControlledSlotState::Launching { holder, lease_id } if lease_id == lease.lease_id => holder,
+            _ => {
+                drop(guard);
+                return Err((session, lease));
+            }
+        };
+        let access = ControlledAccess {
+            session,
+            generation: entry.generation,
+            scope: lease.lease_id,
+            op_lock: Arc::default(),
+            holder,
+        };
+        entry.controlled = ControlledSlotState::Active(vec![access.clone()]);
         entry.touch_updated_at(now_ms);
-        launch_guard.disarm();
-        Ok(slot)
+        drop(guard);
+        drop(lease);
+        Ok(access)
     }
 
-    /// Yields and transitions the host's `Active` `ControlledPersistent` session into `Closing`
-    /// ONLY if it is currently owned by `holder` (used by `BrowserAction::RequestLogin` so the
-    /// requester releases the shared profile without disturbing any other agent's controlled
-    /// session).
-    pub fn take_controlled_if_held_by(
+    /// Takes every holder that `leaves` off the shared browser.
+    pub fn release_controlled(
         &self,
-        holder: AuthenticatedHolder,
-    ) -> Option<(Arc<ControlledSessionSlot>, ControlledCloseGuard)> {
+        start_gate: &Arc<StartGate>,
+        leaves: impl Fn(&AuthenticatedHolder) -> bool,
+    ) -> Option<ControlledRelease> {
         let mut guard = self.entry.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let entry = guard.as_mut()?;
-        let matches = matches!(&entry.controlled, ControlledSlotState::Active(slot) if slot.owned_by(holder));
-        if !matches {
-            return None;
-        }
-        let lease_id = entry.alloc_lease_id();
-        let ControlledSlotState::Active(slot) =
-            std::mem::replace(&mut entry.controlled, ControlledSlotState::Closing { lease_id })
-        else {
+        let ControlledSlotState::Active(holders) = &mut entry.controlled else {
             return None;
         };
-        entry.generation = entry.generation.saturating_add(1);
-        Some((slot, ControlledCloseGuard { entry: Arc::clone(&self.entry), lease_id }))
+        if holders.iter().all(|access| leaves(&access.holder)) {
+            return self.close_browser(entry, start_gate);
+        }
+        let gone: Vec<ControlledAccess> = holders.extract_if(.., |access| leaves(&access.holder)).collect();
+        let session = Arc::clone(&gone.first()?.session);
+        Some(ControlledRelease::Tabs { session, scopes: gone.iter().map(|access| access.scope).collect() })
     }
 
-    /// Atomically validates host auth state & holder ownership for `CloseSession` and transitions
-    /// `Active(slot)` -> `Closing { lease_id }` with a [`ControlledCloseGuard`] so NO second
-    /// holder can launch on `<browser_root>/host-profile` while `close_and_confirm` is in flight.
-    pub fn take_controlled_for_close(
+    /// Takes the shared browser away from all its holders after its process ended under `access`.
+    pub fn release_ended_browser(
+        &self,
+        start_gate: &Arc<StartGate>,
+        access: &ControlledAccess,
+    ) -> Option<ControlledRelease> {
+        let mut guard = self.entry.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let entry = guard.as_mut().filter(|entry| entry.has_access(access))?;
+        self.close_browser(entry, start_gate)
+    }
+
+    /// `CloseSession`: takes `holder` off the shared browser, if it is on it.
+    pub fn release_controlled_for_close(
         &self,
         browser_root: &Path,
+        start_gate: &Arc<StartGate>,
         holder: AuthenticatedHolder,
-    ) -> Result<Option<(Arc<ControlledSessionSlot>, ControlledCloseGuard)>, String> {
-        let mut guard = self.entry.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        if guard.as_ref().is_some_and(|e| !e.pending_cleanup.is_empty()) {
-            return Err("authenticated browser cleanup is pending on this host; ask the owner to retry Stop or Clear"
-                .to_owned());
-        }
-        let state = guard.as_ref().map(|e| e.state);
-        if state != Some(BrowserAuthState::Authenticated) {
-            drop(guard);
-            return Err(Self::refuse_inactive_auth_state(state, browser_root));
-        }
-        let Some(entry) = guard.as_mut() else {
-            return Err("authenticated browser session is not ready".to_owned());
-        };
-        match &entry.controlled {
-            ControlledSlotState::Active(slot) => {
-                if !slot.owned_by(holder) {
-                    return Err(
-                        "authenticated browser session on this host is currently held by another active run".to_owned()
-                    );
-                }
-                let lease_id = entry.alloc_lease_id();
-                let ControlledSlotState::Active(slot) =
-                    std::mem::replace(&mut entry.controlled, ControlledSlotState::Closing { lease_id })
-                else {
-                    return Ok(None);
-                };
-                Ok(Some((slot, ControlledCloseGuard { entry: Arc::clone(&self.entry), lease_id })))
+    ) -> Result<Option<ControlledRelease>, String> {
+        {
+            let guard = self.entry.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            Self::check_authenticated(guard.as_ref(), browser_root)?;
+            if guard.as_ref().is_some_and(|entry| {
+                matches!(entry.controlled, ControlledSlotState::Launching { holder: starting, .. } if starting == holder)
+            }) {
+                return Err("authenticated browser session for this run is still starting; retry CloseSession shortly"
+                    .to_owned());
             }
-            ControlledSlotState::Launching { holder: current, .. } => {
-                if *current != holder {
-                    Err("authenticated browser session on this host is currently held by another active run".to_owned())
-                } else {
-                    Err("authenticated browser session for this run is still starting; retry CloseSession shortly"
-                        .to_owned())
-                }
-            }
-            ControlledSlotState::Closing { .. } => {
-                Err("authenticated browser session on this host is closing; retry shortly".to_owned())
-            }
-            ControlledSlotState::Vacant => Ok(None),
         }
+        Ok(self.release_controlled(start_gate, |current| *current == holder))
     }
 
-    /// Removes and transitions the host's `Active` `ControlledPersistent` session into `Closing`
-    /// ONLY if its generation AND owning [`AuthenticatedHolder`] match (used for post-install
-    /// fencing and unexpected session-closed cleanup).
-    pub fn take_controlled_if_owner(
-        &self,
-        expected_generation: u64,
-        holder: AuthenticatedHolder,
-    ) -> Result<Option<(Arc<ControlledSessionSlot>, ControlledCloseGuard)>, String> {
-        let mut guard = self.entry.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        let Some(entry) = guard.as_mut() else {
-            return Ok(None);
-        };
-        if entry.generation != expected_generation {
-            return Ok(None);
-        }
-        let ControlledSlotState::Active(slot) = &entry.controlled else {
-            return Ok(None);
-        };
-        if !slot.owned_by(holder) {
-            return Err("authenticated browser session on this host is currently held by another active run".to_owned());
-        }
-        let lease_id = entry.alloc_lease_id();
-        let ControlledSlotState::Active(slot) =
-            std::mem::replace(&mut entry.controlled, ControlledSlotState::Closing { lease_id })
-        else {
-            return Ok(None);
-        };
-        Ok(Some((slot, ControlledCloseGuard { entry: Arc::clone(&self.entry), lease_id })))
-    }
-
-    /// Checks whether the host auth entry is still at `expected_generation` (for late-reply fencing).
+    /// Whether the host auth entry is still at `expected_generation`: false once the owner has
+    /// stopped, cleared or reopened the browser.
     pub fn is_generation_current(&self, expected_generation: u64) -> bool {
         let guard = self.entry.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         guard.as_ref().is_some_and(|e| e.generation == expected_generation)
     }
 
-    /// Detaches the host's `ControlledPersistent` session ONLY if owned by `(member_id, task_id)`,
-    /// preserving `<browser_root>/host-profile` and `BrowserAuthState`, reserving a
-    /// [`StartGate::reserve_close`] slot AND a [`ControlledCloseGuard`] BEFORE detachment so
-    /// neither `AuthOpen`/`Clear` nor another agent holder can race with `close_and_confirm`.
-    pub fn detach_controlled_for_member(
-        &self,
-        member_id: i64,
-        task_id: Option<i64>,
-        start_gate: &Arc<StartGate>,
-    ) -> Option<(Arc<ControlledSessionSlot>, StartReservation, ControlledCloseGuard)> {
-        let mut guard = self.entry.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        let entry = guard.as_mut()?;
-        let matches = matches!(
-            &entry.controlled,
-            ControlledSlotState::Active(slot)
-                if slot.holder.member_id == Some(member_id) && (task_id.is_none() || slot.holder.task_id == task_id)
-        );
-        if !matches {
-            return None;
-        }
-        let lease_id = entry.alloc_lease_id();
-        let ControlledSlotState::Active(slot) =
-            std::mem::replace(&mut entry.controlled, ControlledSlotState::Closing { lease_id })
-        else {
-            return None;
-        };
-        let close_res = start_gate.reserve_close(StartScope::HostAuth, Some(slot.holder.project_incarnation));
-        entry.generation = entry.generation.saturating_add(1);
-        Some((slot, close_res, ControlledCloseGuard { entry: Arc::clone(&self.entry), lease_id }))
-    }
-
-    /// Detaches the host's `ControlledPersistent` session ONLY if owned by removed
-    /// `project_incarnation`, leaving another project's holder and any owner `AwaitingLogin`
-    /// manual session completely untouched, preserving `<browser_root>/host-profile`, and holding
-    /// a [`ControlledCloseGuard`] through confirmed close.
-    pub fn detach_controlled_for_project_incarnation(
-        &self,
-        project_incarnation: u64,
-        start_gate: &Arc<StartGate>,
-    ) -> Option<(Arc<ControlledSessionSlot>, StartReservation, ControlledCloseGuard)> {
-        let mut guard = self.entry.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        let entry = guard.as_mut()?;
-        let matches = matches!(
-            &entry.controlled,
-            ControlledSlotState::Active(slot) if slot.holder.project_incarnation == project_incarnation
-        );
-        if !matches {
-            return None;
-        }
-        let lease_id = entry.alloc_lease_id();
-        let ControlledSlotState::Active(slot) =
-            std::mem::replace(&mut entry.controlled, ControlledSlotState::Closing { lease_id })
-        else {
-            return None;
-        };
-        let close_res = start_gate.reserve_close(StartScope::HostAuth, Some(project_incarnation));
-        entry.generation = entry.generation.saturating_add(1);
-        Some((slot, close_res, ControlledCloseGuard { entry: Arc::clone(&self.entry), lease_id }))
+    /// Whether `access` still stands, so that a reply that comes after its run was stopped is
+    /// dropped.
+    pub fn is_access_current(&self, access: &ControlledAccess) -> bool {
+        let guard = self.entry.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.as_ref().is_some_and(|entry| entry.has_access(access))
     }
 
     /// Detaches ALL live manual, controlled, and pending-cleanup sessions on this host.
@@ -1479,13 +1361,7 @@ impl AuthRegistry {
             if let Some(manual) = entry.manual_session.take() {
                 sessions.push(manual);
             }
-            if matches!(entry.controlled, ControlledSlotState::Active(_)) {
-                if let ControlledSlotState::Active(ctrl) =
-                    std::mem::replace(&mut entry.controlled, ControlledSlotState::Vacant)
-                {
-                    sessions.push(Arc::clone(&ctrl.session));
-                }
-            }
+            sessions.extend(entry.take_active_session(ControlledSlotState::Vacant));
             if entry.state == BrowserAuthState::AwaitingLogin || entry.state == BrowserAuthState::Authenticated {
                 entry.state = BrowserAuthState::Stopped;
             }

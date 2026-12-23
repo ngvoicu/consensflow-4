@@ -13,6 +13,7 @@ use super::*;
 
 mod architect_advisor_merge;
 mod blocks;
+mod default_team;
 mod delivery;
 mod inspection;
 mod memory;

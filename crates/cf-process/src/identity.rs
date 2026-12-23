@@ -576,16 +576,15 @@ pub fn of(pid: u32) -> Option<Identity> {
 }
 
 #[cfg(windows)]
-pub fn of(pid: u32) -> Option<Identity> {
+fn windows_identity(pid: u32, ppid: u32, started: impl Fn(u32) -> Option<u64>) -> Option<Identity> {
     if pid == 0 {
         return None;
     }
-    let creation = crate::windows::started(pid)?;
+    let creation = started(pid)?;
     let unique = encode_time_unique(creation >> 10, pid);
     let version = (creation & 0xffff_ffff) as u32;
-    let ppid = crate::windows::listed()?.into_iter().find(|(p, _)| *p == pid).map(|(_, ppid)| ppid).unwrap_or(0);
     let (starter, forker_version) = if ppid > 0 && ppid != pid {
-        crate::windows::started(ppid)
+        started(ppid)
             .filter(|&parent_creation| parent_creation <= creation)
             .map(|parent_creation| {
                 (encode_time_unique(parent_creation >> 10, ppid), (parent_creation & 0xffff_ffff) as u32)
@@ -596,6 +595,15 @@ pub fn of(pid: u32) -> Option<Identity> {
         (0, 0)
     };
     Some(Identity { pid, unique, starter, version, forker_version })
+}
+
+#[cfg(windows)]
+pub fn of(pid: u32) -> Option<Identity> {
+    if pid == 0 {
+        return None;
+    }
+    let ppid = crate::windows::listed()?.into_iter().find(|(p, _)| *p == pid).map(|(_, ppid)| ppid).unwrap_or(0);
+    windows_identity(pid, ppid, crate::windows::started)
 }
 
 #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
@@ -655,8 +663,27 @@ pub fn numbers() -> Option<Vec<u32>> {
 /// Every process there is now, each as the system tells it from every other. Each one's
 /// number, ids and versions are read in one asking: they are of one process, whichever
 /// has the number at that moment.
+#[cfg(not(windows))]
 pub fn all() -> Option<Vec<Identity>> {
     Some(numbers()?.into_iter().filter_map(of).collect())
+}
+
+/// Every process there is now, read from one process-list snapshot on Windows so callers do not
+/// pay O(N^2) `CreateToolhelp32Snapshot` calls on busy machines.
+#[cfg(windows)]
+pub fn all() -> Option<Vec<Identity>> {
+    let entries: Vec<(u32, u32)> = crate::windows::listed()?.into_iter().filter(|(pid, _)| *pid > 0).collect();
+    if entries.is_empty() {
+        return None;
+    }
+    let starts: std::collections::HashMap<u32, u64> =
+        entries.iter().filter_map(|&(pid, _)| Some((pid, crate::windows::started(pid)?))).collect();
+    Some(
+        entries
+            .into_iter()
+            .filter_map(|(pid, ppid)| windows_identity(pid, ppid, |p| starts.get(&p).copied()))
+            .collect(),
+    )
 }
 
 /// The processes in the session `leader` leads, while it lives: what runs on a terminal

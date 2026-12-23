@@ -17,6 +17,10 @@ use super::sanitize::{sanitize_action_result, sanitize_text, validate_http_url};
 use super::viewer::{encode_bounded_rgb24_png, interactive_viewer_available};
 use super::*;
 
+#[cfg(unix)]
+mod adapter;
+mod shared_session;
+
 fn test_identity(os: &str) -> HostIdentity {
     HostIdentity {
         host_id: "host-test-1".to_owned(),
@@ -67,31 +71,15 @@ fn test_worker(id: i64, project_id: i64, name: &str, scope: Option<i64>) -> Call
     })
 }
 
-fn test_counsel(id: i64, project_id: i64) -> Caller {
-    Caller::Member(Member {
-        id,
-        project_id,
-        name: "counsel1".to_owned(),
-        role: MemberRole::Counsel,
-        harness: "claude".to_owned(),
-        model: None,
-        args: Vec::new(),
-        pass: format!("rg-counsel-{id}"),
-        stopped: false,
-        tier: None,
-        effort: None,
-        model_name: None,
-        scope: None,
-        roles: vec![MemberRole::Counsel],
-        left: false,
-    })
-}
-
 // ---------------------------------------------------------------------------
 // Deterministic In-Process MockEngine (cross-platform)
 // ---------------------------------------------------------------------------
 
+/// What the adapter answers for a page that wants the owner to sign in.
+const SIGN_IN_REQUIRED: &str = "The owner is not signed in here. Use request-login (MCP requestLogin) with this site's URL and a reason. Other sites and tabs keep working.";
+
 type StartHook = Arc<dyn Fn(&BrowserLaunchRequest) + Send + Sync>;
+type TabHook = Arc<dyn Fn(&str) + Send + Sync>;
 
 struct MockEngineState {
     starts: Mutex<Vec<BrowserLaunchRequest>>,
@@ -99,7 +87,7 @@ struct MockEngineState {
     perform_calls: AtomicUsize,
     diagnose_calls: AtomicUsize,
     focus_calls: AtomicUsize,
-    expire_next_auth: AtomicBool,
+    sign_in_needed_next: AtomicBool,
     fail_next_with_canaries: AtomicBool,
     fail_auth_with_otp_canaries: AtomicBool,
     fail_next_perform_err: Mutex<Option<BrowserEngineError>>,
@@ -111,6 +99,11 @@ struct MockEngineState {
     start_hook: Mutex<Option<StartHook>>,
     close_hook: Mutex<Option<StartHook>>,
     probe_hook: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
+    /// Called with the holder's tab before each action in the shared browser.
+    shared_action_hook: Mutex<Option<TabHook>>,
+    /// Tabs that [`OwnedBrowserSession::close_scope`] was asked to close.
+    closed_tabs: Mutex<Vec<String>>,
+    fail_next_tab_close: AtomicBool,
 }
 
 impl Default for MockEngineState {
@@ -121,7 +114,7 @@ impl Default for MockEngineState {
             perform_calls: AtomicUsize::new(0),
             diagnose_calls: AtomicUsize::new(0),
             focus_calls: AtomicUsize::new(0),
-            expire_next_auth: AtomicBool::new(false),
+            sign_in_needed_next: AtomicBool::new(false),
             fail_next_with_canaries: AtomicBool::new(false),
             fail_auth_with_otp_canaries: AtomicBool::new(false),
             fail_next_perform_err: Mutex::new(None),
@@ -133,6 +126,9 @@ impl Default for MockEngineState {
             start_hook: Mutex::new(None),
             close_hook: Mutex::new(None),
             probe_hook: Mutex::new(None),
+            shared_action_hook: Mutex::new(None),
+            closed_tabs: Mutex::new(Vec::new()),
+            fail_next_tab_close: AtomicBool::new(false),
         }
     }
 }
@@ -152,7 +148,20 @@ struct MockSession {
     launch: BrowserLaunchRequest,
     state: Arc<MockEngineState>,
     current_url: Mutex<Option<String>>,
+    /// Every scope seen, in order: each has one tab, named by its place here.
+    scopes: Mutex<Vec<u64>>,
     closed: AtomicBool,
+}
+
+impl MockSession {
+    fn tab_of(&self, scope: u64) -> String {
+        let mut scopes = self.scopes.lock().unwrap();
+        let at = scopes.iter().position(|seen| *seen == scope).unwrap_or_else(|| {
+            scopes.push(scope);
+            scopes.len() - 1
+        });
+        format!("tab-{}", at + 1)
+    }
 }
 
 impl OwnedBrowserSession for MockSession {
@@ -200,14 +209,11 @@ impl OwnedBrowserSession for MockSession {
                     ],
                     dom_changes: vec!["2 structural change(s) ?code=OAUTH_CODE_CANARY otp 654321".to_owned()],
                 }),
-                completed_count: None,
-                failed_index: None,
-                failed_ref: None,
-                field_results: None,
+                ..BrowserActionResult::default()
             });
         }
 
-        if target == BrowserTarget::Authenticated && self.state.expire_next_auth.swap(false, Ordering::SeqCst) {
+        if target == BrowserTarget::Authenticated && self.state.sign_in_needed_next.swap(false, Ordering::SeqCst) {
             return Ok(BrowserActionResult {
                 ok: false,
                 target,
@@ -215,17 +221,14 @@ impl OwnedBrowserSession for MockSession {
                 open_tabs: vec!["tab-1".to_owned()],
                 url: Some("https://app.example.test/login".to_owned()),
                 title: Some("Sign in".to_owned()),
-                observation: "Session expired (HTTP 401)".to_owned(),
+                observation: SIGN_IN_REQUIRED.to_owned(),
                 failure: Some(BrowserFailureDiagnostics {
-                    failing_step: "auth_expired".to_owned(),
+                    failing_step: "sign_in_required".to_owned(),
                     console_errors: Vec::new(),
                     failed_requests: vec!["401 GET https://app.example.test/api/me".to_owned()],
                     dom_changes: vec!["redirected to /login".to_owned()],
                 }),
-                completed_count: None,
-                failed_index: None,
-                failed_ref: None,
-                field_results: None,
+                ..BrowserActionResult::default()
             });
         }
 
@@ -249,10 +252,7 @@ impl OwnedBrowserSession for MockSession {
                     ],
                     dom_changes: vec!["removed #submit-btn --user-data-dir=/tmp/secret".to_owned()],
                 }),
-                completed_count: None,
-                failed_index: None,
-                failed_ref: None,
-                field_results: None,
+                ..BrowserActionResult::default()
             });
         }
 
@@ -267,11 +267,7 @@ impl OwnedBrowserSession for MockSession {
                     url: Some(url.clone()),
                     title: Some(format!("Session {}", self.launch.session_key)),
                     observation: format!("Opened {url} in {}", self.launch.session_key),
-                    failure: None,
-                    completed_count: None,
-                    failed_index: None,
-                    failed_ref: None,
-                    field_results: None,
+                    ..BrowserActionResult::default()
                 })
             }
             BrowserAction::Inspect => {
@@ -284,11 +280,7 @@ impl OwnedBrowserSession for MockSession {
                     url,
                     title: Some(format!("Session {}", self.launch.session_key)),
                     observation: format!("Observed {}", self.launch.session_key),
-                    failure: None,
-                    completed_count: None,
-                    failed_index: None,
-                    failed_ref: None,
-                    field_results: None,
+                    ..BrowserActionResult::default()
                 })
             }
             BrowserAction::Fill { element_ref, value } => Ok(BrowserActionResult {
@@ -300,11 +292,7 @@ impl OwnedBrowserSession for MockSession {
                 title: None,
                 // Intentionally echo `value` from the mock to prove BrowserService scrubs Fill values!
                 observation: format!("Filled {element_ref} with {value}"),
-                failure: None,
-                completed_count: None,
-                failed_index: None,
-                failed_ref: None,
-                field_results: None,
+                ..BrowserActionResult::default()
             }),
             BrowserAction::FillFields { fields } => {
                 // Intentionally echo all submitted values to prove BrowserService scrubs every FillFields value!
@@ -332,6 +320,7 @@ impl OwnedBrowserSession for MockSession {
                     failed_index: None,
                     failed_ref: None,
                     field_results: Some(results),
+                    ..BrowserActionResult::default()
                 })
             }
             _ => Ok(BrowserActionResult {
@@ -342,13 +331,30 @@ impl OwnedBrowserSession for MockSession {
                 url: self.current_url.lock().unwrap().clone(),
                 title: None,
                 observation: format!("Action ok in {}", self.launch.session_key),
-                failure: None,
-                completed_count: None,
-                failed_index: None,
-                failed_ref: None,
-                field_results: None,
+                ..BrowserActionResult::default()
             }),
         }
+    }
+
+    fn perform_in_scope(&self, scope: u64, action: &BrowserAction) -> Result<BrowserActionResult, BrowserEngineError> {
+        let tab = self.tab_of(scope);
+        let hook = self.state.shared_action_hook.lock().unwrap().clone();
+        if let Some(hook) = hook {
+            hook(&tab);
+        }
+        self.perform(action).map(|result| BrowserActionResult {
+            tab_ref: Some(tab.clone()),
+            open_tabs: vec![tab],
+            ..result
+        })
+    }
+
+    fn close_scope(&self, scope: u64, _deadline_ms: u64) -> Result<(), BrowserEngineError> {
+        self.state.closed_tabs.lock().unwrap().push(self.tab_of(scope));
+        if self.state.fail_next_tab_close.swap(false, Ordering::SeqCst) {
+            return Err(BrowserEngineError::Timeout("simulated tab close timeout".to_owned()));
+        }
+        Ok(())
     }
 
     fn diagnose(
@@ -456,6 +462,7 @@ impl BrowserEngine for MockEngine {
             launch,
             state: Arc::clone(&self.state),
             current_url: Mutex::new(None),
+            scopes: Mutex::new(Vec::new()),
             closed: AtomicBool::new(false),
         }))
     }
@@ -623,15 +630,6 @@ fn parallel_isolated_sessions_idle_cleanup_and_member_stop() {
     let proj = test_project(1, "demo");
     let w1 = test_worker(10, 1, "w1", Some(100));
     let w2 = test_worker(20, 1, "w2", Some(200));
-
-    // Counsel is strictly read-only and refused before touching the engine.
-    let counsel = test_counsel(99, 1);
-    let denied = svc.handle_board_call(
-        &counsel,
-        &proj,
-        BoardCall::BrowserRun { target: BrowserTarget::Isolated, action: BrowserAction::Inspect },
-    );
-    assert!(matches!(denied, Err(BoardError::NotAllowed(_))));
 
     // Two parallel Disposable sessions open distinct URLs simultaneously.
     let BoardReply::BrowserAction { result: r1 } = svc
@@ -1353,16 +1351,8 @@ fn cleanup_pending_retains_handles_blocks_resume_clear_and_retries_cleanly() {
 }
 
 #[test]
-fn per_run_capability_gate_and_scoped_authenticated_ownership() {
-    let counsel = test_counsel(99, 1);
+fn a_member_may_use_the_browser_only_when_its_run_was_launched_with_it() {
     let w1 = test_worker(10, 1, "w1", Some(100));
-    let w2 = test_worker(20, 1, "w2", Some(200));
-
-    // 1. Per-run launched effective BrowserUse gate:
-    assert!(matches!(
-        BrowserService::authorize_member_effective_browser(&counsel, Some(HarnessEffectiveIntegration::ConsensFlow)),
-        Err(BoardError::NotAllowed(_))
-    ));
     assert!(matches!(BrowserService::authorize_member_effective_browser(&w1, None), Err(BoardError::Refused(_))));
     assert!(matches!(
         BrowserService::authorize_member_effective_browser(&w1, Some(HarnessEffectiveIntegration::None)),
@@ -1376,85 +1366,6 @@ fn per_run_capability_gate_and_scoped_authenticated_ownership() {
         BrowserService::authorize_member_effective_browser(&w1, Some(HarnessEffectiveIntegration::ConsensFlow)).is_ok()
     );
     assert!(BrowserService::authorize_member_effective_browser(&Caller::Person, None).is_ok());
-
-    // 2. Scoped (member_id, task_id) ownership on ControlledPersistent session:
-    let tmp = tempfile::tempdir().unwrap();
-    let browser_root = tmp.path().join("browser");
-    let (mock, state) = MockEngine::new();
-    let env = Env::from_pairs([("HOME", tmp.path().to_string_lossy().as_ref()), ("TERM_PROGRAM", "iTerm.app")]);
-    let identity = test_identity("macos");
-    let svc = BrowserService::with_engine(Arc::new(mock)).with_env(env.clone()).with_browser_root(browser_root);
-    let proj = test_project(1, "project-a");
-
-    let _ = svc.handle_host_request(
-        HostRequest::BrowserAuthOpen { url: None, focus_if_open: false },
-        &identity,
-        &env,
-        None,
-    );
-    let resumed = svc.handle_host_request(HostRequest::BrowserAuthResume, &identity, &env, None);
-    assert!(
-        matches!(resumed, HostResponse::BrowserAuth { ref session } if session.state == BrowserAuthState::Authenticated)
-    );
-
-    // Worker 1 opens the authenticated session.
-    let w1_open = svc.handle_board_call(
-        &w1,
-        &proj,
-        BoardCall::BrowserRun {
-            target: BrowserTarget::Authenticated,
-            action: BrowserAction::Open {
-                url: "https://app.example.test/home".to_owned(),
-                viewport: None,
-                color_scheme: None,
-            },
-        },
-    );
-    assert!(matches!(w1_open, Ok(BoardReply::BrowserAction { result }) if result.ok));
-    let starts_after_w1 = state.starts.lock().unwrap().len();
-
-    // Worker 2 on the same project MUST be refused both Inspect AND CloseSession!
-    let w2_inspect = svc.handle_board_call(
-        &w2,
-        &proj,
-        BoardCall::BrowserRun { target: BrowserTarget::Authenticated, action: BrowserAction::Inspect },
-    );
-    assert!(
-        matches!(w2_inspect, Err(BoardError::Refused(ref msg)) if msg.contains("another active run")),
-        "{w2_inspect:?}"
-    );
-    let w2_close = svc.handle_board_call(
-        &w2,
-        &proj,
-        BoardCall::BrowserRun { target: BrowserTarget::Authenticated, action: BrowserAction::CloseSession },
-    );
-    assert!(
-        matches!(w2_close, Err(BoardError::Refused(ref msg)) if msg.contains("another active run")),
-        "{w2_close:?}"
-    );
-
-    // Worker 1's session is still alive and unaffected (no restart occurred).
-    let w1_still = svc.handle_board_call(
-        &w1,
-        &proj,
-        BoardCall::BrowserRun { target: BrowserTarget::Authenticated, action: BrowserAction::Inspect },
-    );
-    assert!(matches!(w1_still, Ok(BoardReply::BrowserAction { result }) if result.ok));
-    assert_eq!(state.starts.lock().unwrap().len(), starts_after_w1);
-
-    // Once Worker 1 explicitly closes its session, Worker 2 can acquire a fresh authenticated session.
-    let w1_close = svc.handle_board_call(
-        &w1,
-        &proj,
-        BoardCall::BrowserRun { target: BrowserTarget::Authenticated, action: BrowserAction::CloseSession },
-    );
-    assert!(w1_close.is_ok());
-    let w2_ok = svc.handle_board_call(
-        &w2,
-        &proj,
-        BoardCall::BrowserRun { target: BrowserTarget::Authenticated, action: BrowserAction::Inspect },
-    );
-    assert!(matches!(w2_ok, Ok(BoardReply::BrowserAction { result }) if result.ok));
 }
 
 #[test]
@@ -1533,10 +1444,7 @@ fn authenticated_encoded_path_tokens_and_chained_markers_redacted() {
                 failed_requests: vec!["403 GET https://example.test/invite/Q2FuYXJ5VGlja2V0MTIzNA%3D%3D?x=1".to_owned()],
                 dom_changes: Vec::new(),
             }),
-            completed_count: None,
-            failed_index: None,
-            failed_ref: None,
-            field_results: None,
+            ..BrowserActionResult::default()
         },
         BrowserTarget::Authenticated,
         &[],
@@ -1567,10 +1475,7 @@ fn authenticated_encoded_path_tokens_and_chained_markers_redacted() {
                 failed_requests: vec!["401 GET https://example.test/auth/callback/AbC123".to_owned()],
                 dom_changes: Vec::new(),
             }),
-            completed_count: None,
-            failed_index: None,
-            failed_ref: None,
-            field_results: None,
+            ..BrowserActionResult::default()
         },
         BrowserTarget::Authenticated,
         &[],
@@ -1593,11 +1498,7 @@ fn authenticated_encoded_path_tokens_and_chained_markers_redacted() {
             url: Some("https://example.test/invite/%ZZsecret".to_owned()),
             title: None,
             observation: String::new(),
-            failure: None,
-            completed_count: None,
-            failed_index: None,
-            failed_ref: None,
-            field_results: None,
+            ..BrowserActionResult::default()
         },
         BrowserTarget::Authenticated,
         &[],
@@ -2101,11 +2002,7 @@ fn structured_failure_diagnostics_and_secret_canary_scrubbing() {
             url: Some("https://portal.example.test/home?safe=visible&code=secret#frag".to_owned()),
             title: None,
             observation: sanitize_text("Bearer supersecret", 128),
-            failure: None,
-            completed_count: None,
-            failed_index: None,
-            failed_ref: None,
-            field_results: None,
+            ..BrowserActionResult::default()
         },
         BrowserTarget::Authenticated,
         &[],
@@ -2230,6 +2127,7 @@ fn sanitize_action_result_scrubs_clipped_short_and_overlapping_fill_fields_input
         failed_index: Some(2),
         failed_ref: Some("el-1-3".to_owned()),
         field_results: None,
+        ..BrowserActionResult::default()
     };
     let clean_long = sanitize_action_result(raw_long, BrowserTarget::Isolated, &["first", long_secret]);
     let wire_long = serde_json::to_string(&clean_long).unwrap();
@@ -2255,6 +2153,7 @@ fn sanitize_action_result_scrubs_clipped_short_and_overlapping_fill_fields_input
         failed_index: Some(2),
         failed_ref: Some("el-1-762".to_owned()),
         field_results: None,
+        ..BrowserActionResult::default()
     };
     let clean_short = sanitize_action_result(raw_short, BrowserTarget::Isolated, &["first", "762"]);
     assert!(!clean_short.title.as_deref().unwrap_or("").contains("762"), "{clean_short:?}");
@@ -2290,6 +2189,7 @@ fn sanitize_action_result_scrubs_clipped_short_and_overlapping_fill_fields_input
         failed_index: Some(2),
         failed_ref: Some("el-1-3".to_owned()),
         field_results: None,
+        ..BrowserActionResult::default()
     };
     let clean_overlap = sanitize_action_result(raw_overlap, BrowserTarget::Isolated, &["first", "firstCANARYsuffix"]);
     let wire_overlap = serde_json::to_string(&clean_overlap).unwrap();
@@ -2314,6 +2214,7 @@ fn sanitize_action_result_scrubs_clipped_short_and_overlapping_fill_fields_input
         failed_index: Some(1),
         failed_ref: Some("el-1-2".to_owned()),
         field_results: None,
+        ..BrowserActionResult::default()
     };
     let clean_bare = sanitize_action_result(raw_bare, BrowserTarget::Isolated, &["first", long_secret]);
     let wire_bare = serde_json::to_string(&clean_bare).unwrap();
@@ -2338,6 +2239,7 @@ fn sanitize_action_result_scrubs_clipped_short_and_overlapping_fill_fields_input
         failed_index: Some(2),
         failed_ref: Some("el-1-762".to_owned()),
         field_results: None,
+        ..BrowserActionResult::default()
     };
     let clean_hyphen = sanitize_action_result(raw_hyphen, BrowserTarget::Isolated, &["first", "762"]);
     assert!(!clean_hyphen.title.as_deref().unwrap_or("").contains("762"), "{clean_hyphen:?}");
@@ -2485,20 +2387,8 @@ fn full_browser_auth_lifecycle_host_shared_profile_exclusivity_and_diagnostics_r
     };
     assert!(auth_a.ok && auth_a.target == BrowserTarget::Authenticated);
 
-    // Host-wide single-agent exclusivity: while worker_a on project-a holds ControlledPersistent,
-    // worker_b on project-b is refused (`another active run`) and CANNOT share live tabs/session!
-    let proj_b_busy = svc.handle_board_call(
-        &worker_b,
-        &proj_b,
-        BoardCall::BrowserRun { target: BrowserTarget::Authenticated, action: BrowserAction::Inspect },
-    );
-    assert!(
-        matches!(proj_b_busy, Err(BoardError::Refused(ref msg)) if msg.contains("another active run")),
-        "concurrent second project must be refused while project-a holds host profile: {proj_b_busy:?}"
-    );
-
-    // Once worker_a closes its session, worker_b on project-b acquires a FRESH ControlledPersistent
-    // session (distinct session_key, zero inherited tabs) backed by the SAME `<browser_root>/host-profile`!
+    // Once worker_a, the only one on the shared browser, closes its session, worker_b on project-b
+    // starts a fresh browser on the SAME `<browser_root>/host-profile`.
     assert!(svc
         .handle_board_call(
             &worker_a,
@@ -2610,44 +2500,7 @@ fn full_browser_auth_lifecycle_host_shared_profile_exclusivity_and_diagnostics_r
     assert!(diag_err.is_err());
     assert_eq!(state.closes.load(Ordering::SeqCst), closes_before_diag + 2, "failed diagnostic child must close");
 
-    // 6. Expiry detected -> transitions to Expired without retrying credentials!
-    state.expire_next_auth.store(true, Ordering::SeqCst);
-    let BoardReply::BrowserAction { result: exp_res } = svc
-        .handle_board_call(
-            &worker_a,
-            &proj_a,
-            BoardCall::BrowserRun { target: BrowserTarget::Authenticated, action: BrowserAction::Inspect },
-        )
-        .unwrap()
-    else {
-        panic!("expected BrowserAction");
-    };
-    assert!(!exp_res.ok);
-    assert_eq!(exp_res.failure.as_ref().map(|f| f.failing_step.as_str()), Some("auth_expired"));
-
-    let HostResponse::BrowserAuth { session: expired_status } =
-        svc.handle_host_request(HostRequest::BrowserAuthStatus, &identity, &env, None)
-    else {
-        panic!("expected BrowserAuth");
-    };
-    assert_eq!(expired_status.state, BrowserAuthState::Expired);
-    // Follow-up Authenticated call is refused while Expired (for BOTH projects!).
-    assert!(svc
-        .handle_board_call(
-            &worker_a,
-            &proj_a,
-            BoardCall::BrowserRun { target: BrowserTarget::Authenticated, action: BrowserAction::Inspect },
-        )
-        .is_err());
-    assert!(svc
-        .handle_board_call(
-            &worker_b,
-            &proj_b,
-            BoardCall::BrowserRun { target: BrowserTarget::Authenticated, action: BrowserAction::Inspect },
-        )
-        .is_err());
-
-    // 7. BrowserAuthStop -> Stopped, saved host profile PRESERVED on disk!
+    // 6. BrowserAuthStop -> Stopped, saved host profile PRESERVED on disk!
     let HostResponse::BrowserAuth { session: stopped } =
         svc.handle_host_request(HostRequest::BrowserAuthStop, &identity, &env, None)
     else {
@@ -2656,7 +2509,10 @@ fn full_browser_auth_lifecycle_host_shared_profile_exclusivity_and_diagnostics_r
     assert_eq!(stopped.state, BrowserAuthState::Stopped);
     assert!(host_profile.join("cookies.db").is_file(), "Stop MUST preserve saved host profile on disk");
 
-    // 8. BrowserAuthClear -> Idle, `<browser_root>/host-profile` DELETED, legacy `profiles/` untouched!
+    // 7. BrowserAuthClear -> Idle, `<browser_root>/host-profile` and downloads DELETED, legacy `profiles/` untouched!
+    let downloads = browser_root.join("downloads");
+    std::fs::create_dir_all(downloads.join("one")).unwrap();
+    std::fs::write(downloads.join("one").join("statement.pdf"), b"private").unwrap();
     let HostResponse::BrowserAuth { session: cleared } =
         svc.handle_host_request(HostRequest::BrowserAuthClear, &identity, &env, None)
     else {
@@ -2664,6 +2520,7 @@ fn full_browser_auth_lifecycle_host_shared_profile_exclusivity_and_diagnostics_r
     };
     assert_eq!(cleared.state, BrowserAuthState::Idle);
     assert!(!host_profile.exists(), "Clear MUST remove saved host profile directory");
+    assert!(!downloads.exists(), "Clear must remove what was downloaded while signed in");
     assert_eq!(
         std::fs::read(&legacy_cookie).unwrap(),
         b"legacy-untouched",
@@ -2686,6 +2543,7 @@ fn active_diagnostic_stop_all_retains_cleanup_pending_and_pending_disposable_res
         },
         state: Arc::clone(&state),
         current_url: Mutex::new(None),
+        scopes: Mutex::new(Vec::new()),
         closed: AtomicBool::new(false),
     });
     let registry = ActiveDiagnosticRegistry::default();
@@ -2839,175 +2697,6 @@ fn active_diagnostic_stop_all_retains_cleanup_pending_and_pending_disposable_res
         matches!(resume_after_abort, HostResponse::Error { ref code, .. } if code == "browser-handover-interrupted"),
         "failed reopen after interrupted sign-in must NEVER clear interrupted marker: {resume_after_abort:?}"
     );
-}
-
-/// Regression for `T-1660` #1: exclusive `ControlledPersistent` ownership MUST be reserved BEFORE
-/// `engine.start_in_env` and held through confirmed close (`ControlledSlotState::Launching` and
-/// `ControlledSlotState::Closing`) so two holders NEVER start concurrently on `<browser_root>/host-profile`
-/// and no second holder starts while a first holder's close or detached project-remove close is in flight.
-#[test]
-fn concurrent_authenticated_starts_and_in_flight_close_prevent_dual_profile_launch() {
-    let tmp = tempfile::tempdir().unwrap();
-    let browser_root = tmp.path().join("browser");
-    let (mock, state) = MockEngine::new();
-    let env = Env::from_pairs([("HOME", tmp.path().to_string_lossy().as_ref()), ("TERM_PROGRAM", "iTerm.app")]);
-    let identity = test_identity("macos");
-    let svc =
-        Arc::new(BrowserService::with_engine(Arc::new(mock)).with_env(env.clone()).with_browser_root(browser_root));
-    let proj_a = test_project(1, "proj-a");
-    let proj_b = test_project(2, "proj-b");
-    let worker_a = test_worker(10, 1, "wa", Some(100));
-    let worker_b = test_worker(20, 2, "wb", Some(200));
-
-    let _ = svc.handle_host_request(
-        HostRequest::BrowserAuthOpen { url: None, focus_if_open: false },
-        &identity,
-        &env,
-        None,
-    );
-    let resumed = svc.handle_host_request(HostRequest::BrowserAuthResume, &identity, &env, None);
-    assert!(
-        matches!(resumed, HostResponse::BrowserAuth { ref session } if session.state == BrowserAuthState::Authenticated)
-    );
-    let ctrl_starts =
-        || state.starts.lock().unwrap().iter().filter(|r| r.mode == BrowserLaunchMode::ControlledPersistent).count();
-
-    // 1. Pause Project A inside `engine.start_in_env`; concurrent Project B MUST be refused
-    //    immediately WITHOUT calling `engine.start_in_env` a second time!
-    let (start_entered_tx, start_entered_rx) = std::sync::mpsc::channel::<()>();
-    let (start_release_tx, start_release_rx) = std::sync::mpsc::channel::<()>();
-    let start_entered_tx = Arc::new(Mutex::new(Some(start_entered_tx)));
-    let start_release_rx = Arc::new(Mutex::new(start_release_rx));
-    *state.start_hook.lock().unwrap() = Some(Arc::new(move |req: &BrowserLaunchRequest| {
-        if req.mode == BrowserLaunchMode::ControlledPersistent {
-            if let Some(tx) = start_entered_tx.lock().unwrap().take() {
-                let _ = tx.send(());
-                let _ = start_release_rx.lock().unwrap().recv_timeout(Duration::from_secs(3));
-            }
-        }
-    }));
-
-    let svc_a = Arc::clone(&svc);
-    let p_a = proj_a.clone();
-    let w_a = worker_a.clone();
-    let t_a = std::thread::spawn(move || {
-        svc_a.handle_board_call(
-            &w_a,
-            &p_a,
-            BoardCall::BrowserRun { target: BrowserTarget::Authenticated, action: BrowserAction::Inspect },
-        )
-    });
-    start_entered_rx.recv_timeout(Duration::from_secs(2)).expect("Project A must enter start_hook");
-
-    let b_during_launch = svc.handle_board_call(
-        &worker_b,
-        &proj_b,
-        BoardCall::BrowserRun { target: BrowserTarget::Authenticated, action: BrowserAction::Inspect },
-    );
-    assert!(
-        matches!(b_during_launch, Err(BoardError::Refused(ref msg)) if msg.contains("another active run")),
-        "concurrent Project B during Project A launch must be refused before engine.start: {b_during_launch:?}"
-    );
-
-    let _ = start_release_tx.send(());
-    assert!(t_a.join().unwrap().is_ok());
-    assert_eq!(ctrl_starts(), 1, "second holder MUST NOT launch a second Chrome on host-profile");
-    *state.start_hook.lock().unwrap() = None;
-
-    // 2. Pause Project A's `CloseSession` inside `close_hook`; concurrent Project B MUST be
-    //    refused (`closing`) with ZERO `engine.start_in_env` calls until close completes!
-    let (close_entered_tx, close_entered_rx) = std::sync::mpsc::channel::<()>();
-    let (close_release_tx, close_release_rx) = std::sync::mpsc::channel::<()>();
-    let close_entered_tx = Arc::new(Mutex::new(Some(close_entered_tx)));
-    let close_release_rx = Arc::new(Mutex::new(close_release_rx));
-    *state.close_hook.lock().unwrap() = Some(Arc::new(move |req: &BrowserLaunchRequest| {
-        if req.mode == BrowserLaunchMode::ControlledPersistent {
-            if let Some(tx) = close_entered_tx.lock().unwrap().take() {
-                let _ = tx.send(());
-                let _ = close_release_rx.lock().unwrap().recv_timeout(Duration::from_secs(3));
-            }
-        }
-    }));
-
-    let svc_close = Arc::clone(&svc);
-    let p_a2 = proj_a.clone();
-    let w_a2 = worker_a.clone();
-    let t_close = std::thread::spawn(move || {
-        svc_close.handle_board_call(
-            &w_a2,
-            &p_a2,
-            BoardCall::BrowserRun { target: BrowserTarget::Authenticated, action: BrowserAction::CloseSession },
-        )
-    });
-    close_entered_rx.recv_timeout(Duration::from_secs(2)).expect("CloseSession must enter close_hook");
-
-    let b_during_close = svc.handle_board_call(
-        &worker_b,
-        &proj_b,
-        BoardCall::BrowserRun { target: BrowserTarget::Authenticated, action: BrowserAction::Inspect },
-    );
-    assert!(
-        matches!(b_during_close, Err(BoardError::Refused(ref msg)) if msg.contains("closing")),
-        "Project B must be refused while Project A's CloseSession is in flight: {b_during_close:?}"
-    );
-    assert_eq!(ctrl_starts(), 1, "no second holder may launch while detached close is in flight");
-
-    let _ = close_release_tx.send(());
-    assert!(t_close.join().unwrap().is_ok());
-
-    // After Project A's close completes, Project B launches cleanly!
-    *state.close_hook.lock().unwrap() = None;
-    assert!(svc
-        .handle_board_call(
-            &worker_b,
-            &proj_b,
-            BoardCall::BrowserRun { target: BrowserTarget::Authenticated, action: BrowserAction::Inspect },
-        )
-        .is_ok());
-    assert_eq!(ctrl_starts(), 2);
-
-    // 3. Pause detached `invalidate_project_incarnation(2)` close of Project B; concurrent Project A
-    //    MUST ALSO be refused (`closing`) until Project B's detached close finishes!
-    let (inv_entered_tx, inv_entered_rx) = std::sync::mpsc::channel::<()>();
-    let (inv_release_tx, inv_release_rx) = std::sync::mpsc::channel::<()>();
-    let inv_entered_tx = Arc::new(Mutex::new(Some(inv_entered_tx)));
-    let inv_release_rx = Arc::new(Mutex::new(inv_release_rx));
-    *state.close_hook.lock().unwrap() = Some(Arc::new(move |req: &BrowserLaunchRequest| {
-        if req.mode == BrowserLaunchMode::ControlledPersistent {
-            if let Some(tx) = inv_entered_tx.lock().unwrap().take() {
-                let _ = tx.send(());
-                let _ = inv_release_rx.lock().unwrap().recv_timeout(Duration::from_secs(3));
-            }
-        }
-    }));
-
-    let svc_inv = Arc::clone(&svc);
-    let t_inv = std::thread::spawn(move || svc_inv.invalidate_project_incarnation(2));
-    inv_entered_rx.recv_timeout(Duration::from_secs(2)).expect("invalidate_project_incarnation must enter close_hook");
-
-    let a_during_inv = svc.handle_board_call(
-        &worker_a,
-        &proj_a,
-        BoardCall::BrowserRun { target: BrowserTarget::Authenticated, action: BrowserAction::Inspect },
-    );
-    assert!(
-        matches!(a_during_inv, Err(BoardError::Refused(ref msg)) if msg.contains("closing")),
-        "Project A must be refused while Project B's detached ProjectRemove close is in flight: {a_during_inv:?}"
-    );
-    assert_eq!(ctrl_starts(), 2);
-
-    let _ = inv_release_tx.send(());
-    t_inv.join().unwrap();
-    *state.close_hook.lock().unwrap() = None;
-
-    assert!(svc
-        .handle_board_call(
-            &worker_a,
-            &proj_a,
-            BoardCall::BrowserRun { target: BrowserTarget::Authenticated, action: BrowserAction::Inspect },
-        )
-        .is_ok());
-    assert_eq!(ctrl_starts(), 3);
 }
 
 #[test]
@@ -3624,22 +3313,22 @@ while IFS= read -r line; do
       printf '{"id":%s,"ok":true,"result":{"ok":true,"observation":"late"}}\n' "$id"
       ;;
     *'"action":"open"'*'fail-canary'*)
-      printf '{"id":%s,"ok":true,"result":{"ok":false,"tabRef":"tab-1","openTabs":["tab-1"],"url":"https://app.test/x?token=PIPE_CANARY_QTOK#PIPE_FRAG","title":"Err","observation":"ws://127.0.0.1:9222/devtools/browser/PIPE_CDP","failure":{"failingStep":"open","consoleErrors":["TypeError Authorization: Bearer PIPE_BEARER"],"failedRequests":["500 GET https://app.test/api?secret=PIPE_SECRET"],"domChanges":["added .err"]},"authExpired":false}}\n' "$id"
+      printf '{"id":%s,"ok":true,"result":{"ok":false,"tabRef":"tab-1","openTabs":["tab-1"],"url":"https://app.test/x?token=PIPE_CANARY_QTOK#PIPE_FRAG","title":"Err","observation":"ws://127.0.0.1:9222/devtools/browser/PIPE_CDP","failure":{"failingStep":"open","consoleErrors":["TypeError Authorization: Bearer PIPE_BEARER"],"failedRequests":["500 GET https://app.test/api?secret=PIPE_SECRET"],"domChanges":["added .err"]}}}\n' "$id"
       ;;
     *'"action":"open"'*)
       url=$(printf '%s\n' "$line" | sed -n 's/.*"url":"\([^"]*\)".*/\1/p')
       printf '%s' "$url" > "$STATE_FILE"
-      printf '{"id":%s,"ok":true,"result":{"ok":true,"tabRef":"tab-1","openTabs":["tab-1"],"url":"%s","title":"Mock","observation":"opened %s in %s","failure":null,"authExpired":false}}\n' "$id" "$url" "$url" "$CF4_SESSION_KEY"
+      printf '{"id":%s,"ok":true,"result":{"ok":true,"tabRef":"tab-1","openTabs":["tab-1"],"url":"%s","title":"Mock","observation":"opened %s in %s","failure":null}}\n' "$id" "$url" "$url" "$CF4_SESSION_KEY"
       ;;
     *'"action":"inspect"'*)
       cur=$(cat "$STATE_FILE" 2>/dev/null || echo "")
-      printf '{"id":%s,"ok":true,"result":{"ok":true,"tabRef":"tab-1","openTabs":["tab-1"],"url":"%s","title":"Mock","observation":"state=%s env_ext=%s","failure":null,"authExpired":false}}\n' "$id" "$cur" "$cur" "${PLAYWRIGHT_MCP_EXTENSION_TOKEN:-none}"
+      printf '{"id":%s,"ok":true,"result":{"ok":true,"tabRef":"tab-1","openTabs":["tab-1"],"url":"%s","title":"Mock","observation":"state=%s env_ext=%s","failure":null}}\n' "$id" "$cur" "$cur" "${PLAYWRIGHT_MCP_EXTENSION_TOKEN:-none}"
       ;;
     *'"method":"diagnose"'*)
       printf '{"id":%s,"ok":true,"result":{"kind":"lighthousePerformanceSeo","ok":true,"url":"http://127.0.0.1:3000","performanceScore":94,"seoScore":91,"accessibilityScore":95,"bestPracticesScore":100,"lcpMs":120,"summary":"Pipe diag ok","issues":[]}}\n' "$id"
       ;;
     *)
-      printf '{"id":%s,"ok":true,"result":{"ok":true,"observation":"ok","openTabs":[],"failure":null,"authExpired":false}}\n' "$id"
+      printf '{"id":%s,"ok":true,"result":{"ok":true,"observation":"ok","openTabs":[],"failure":null}}\n' "$id"
       ;;
   esac
 done
@@ -5838,6 +5527,7 @@ export const chromium = {{
         record({{ op: "newContext", ctxOpts }});
         let pageSeq = 0;
         return {{
+          on() {{}},
           async addInitScript() {{}},
           async newPage() {{
             pageSeq += 1;
@@ -5992,8 +5682,7 @@ export default {{ chromium }};
     /// 1. Legacy `<browser_root>/profiles/<slug>` directories are NEVER auto-imported or deleted.
     /// 2. `AwaitingLogin` suspends `BrowserRun(Authenticated)` and `BrowserDiagnose` host-wide
     ///    across all projects while `BrowserRun(Isolated)` stays independent on every project.
-    /// 3. Strictly one agent across the host holds `ControlledPersistent` at a time; switching
-    ///    projects reuses `<browser_root>/host-profile` logins in a fresh process/session boundary.
+    /// 3. Agents of every project share one `ControlledPersistent` browser on the host profile.
     /// 4. Host restart restores `Stopped` (never implicit `Authenticated`); explicit Owner
     ///    `Resume` re-enables shared profile access.
     /// 5. `Stop` preserves `<browser_root>/host-profile`; explicit Owner `Clear` deletes
@@ -6136,7 +5825,7 @@ export default {{ chromium }};
                 .await
                 .unwrap();
             assert!(
-                matches!(iso_ok, HostResponse::Board { ref reply } if matches!(**reply, BoardReply::BrowserAction { ref result } if result.ok)),
+                matches!(iso_ok, HostResponse::Board { ref reply, .. } if matches!(**reply, BoardReply::BrowserAction { ref result } if result.ok)),
                 "Isolated must stay independent during AwaitingLogin on {slug}: {iso_ok:?}"
             );
         }
@@ -6147,8 +5836,7 @@ export default {{ chromium }};
             assert!(iso_starts.iter().all(|s| s.profile_dir.is_none()), "Isolated must never mount host-profile");
         }
 
-        // 3. Resume -> Authenticated; alpha acquires ControlledPersistent; concurrent beta is refused;
-        //    after alpha closes, beta launches a FRESH ControlledPersistent on the SAME host-profile!
+        // 3. Resume -> Authenticated; alpha starts ControlledPersistent and beta joins the same browser.
         let resumed = client.request(HostRequest::BrowserAuthResume).await.unwrap();
         assert!(
             matches!(resumed, HostResponse::BrowserAuth { ref session } if session.state == BrowserAuthState::Authenticated),
@@ -6173,44 +5861,12 @@ export default {{ chromium }};
             .await
             .unwrap();
         let alpha_title = match alpha_run {
-            HostResponse::Board { reply } => match *reply {
+            HostResponse::Board { reply, .. } => match *reply {
                 BoardReply::BrowserAction { result } if result.ok => result.title.unwrap_or_default(),
                 other => panic!("expected ok BrowserAction on alpha, got {other:?}"),
             },
             other => panic!("expected Board reply on alpha, got {other:?}"),
         };
-
-        let beta_busy = client
-            .request(HostRequest::Board {
-                member: None,
-                project: Some("beta".into()),
-                call: BoardCall::BrowserRun { target: BrowserTarget::Authenticated, action: BrowserAction::Inspect },
-                session: None,
-                op_id: None,
-            })
-            .await
-            .unwrap();
-        assert!(
-            matches!(beta_busy, HostResponse::Error { ref message, .. } if message.contains("another active run")),
-            "host-wide exclusivity must refuse beta while alpha holds host profile: {beta_busy:?}"
-        );
-
-        let alpha_close = client
-            .request(HostRequest::Board {
-                member: None,
-                project: Some("alpha".into()),
-                call: BoardCall::BrowserRun {
-                    target: BrowserTarget::Authenticated,
-                    action: BrowserAction::CloseSession,
-                },
-                session: None,
-                op_id: None,
-            })
-            .await
-            .unwrap();
-        assert!(
-            matches!(alpha_close, HostResponse::Board { ref reply } if matches!(**reply, BoardReply::BrowserAction { ref result } if result.ok))
-        );
 
         let beta_run = client
             .request(HostRequest::Board {
@@ -6230,20 +5886,18 @@ export default {{ chromium }};
             .await
             .unwrap();
         let beta_title = match beta_run {
-            HostResponse::Board { reply } => match *reply {
+            HostResponse::Board { reply, .. } => match *reply {
                 BoardReply::BrowserAction { result } if result.ok => result.title.unwrap_or_default(),
                 other => panic!("expected ok BrowserAction on beta, got {other:?}"),
             },
             other => panic!("expected Board reply on beta, got {other:?}"),
         };
-        assert_ne!(alpha_title, beta_title, "beta must get a fresh ControlledPersistent session boundary");
+        assert_eq!(alpha_title, beta_title, "beta must join the browser alpha started");
         {
             let starts = state1.starts.lock().unwrap();
             let ctrl: Vec<_> = starts.iter().filter(|s| s.mode == BrowserLaunchMode::ControlledPersistent).collect();
-            assert_eq!(ctrl.len(), 2);
+            assert_eq!(ctrl.len(), 1);
             assert_eq!(ctrl[0].profile_dir.as_deref(), Some(host_profile.as_path()));
-            assert_eq!(ctrl[1].profile_dir.as_deref(), Some(host_profile.as_path()));
-            assert_ne!(ctrl[0].session_key, ctrl[1].session_key);
         }
 
         drop(client);
@@ -6311,7 +5965,7 @@ export default {{ chromium }};
             .await
             .unwrap();
         assert!(
-            matches!(run_after_resume, HostResponse::Board { ref reply } if matches!(**reply, BoardReply::BrowserAction { ref result } if result.ok)),
+            matches!(run_after_resume, HostResponse::Board { ref reply, .. } if matches!(**reply, BoardReply::BrowserAction { ref result } if result.ok)),
             "{run_after_resume:?}"
         );
         assert_eq!(
@@ -6441,7 +6095,7 @@ export default {{ chromium }};
             .await
             .unwrap();
         let auth_title_a = match run_a_auth {
-            HostResponse::Board { reply } => match *reply {
+            HostResponse::Board { reply, .. } => match *reply {
                 BoardReply::BrowserAction { result } if result.ok => result.title.unwrap_or_default(),
                 other => panic!("expected ok auth action, got {other:?}"),
             },
@@ -6465,7 +6119,7 @@ export default {{ chromium }};
             .await
             .unwrap();
         let iso_title_a = match run_a_iso {
-            HostResponse::Board { reply } => match *reply {
+            HostResponse::Board { reply, .. } => match *reply {
                 BoardReply::BrowserAction { result } if result.ok => result.title.unwrap_or_default(),
                 other => panic!("expected ok iso action, got {other:?}"),
             },
@@ -6484,7 +6138,7 @@ export default {{ chromium }};
             .await
             .unwrap();
         assert!(
-            matches!(removed_a, HostResponse::Board { ref reply } if matches!(**reply, BoardReply::ProjectRemoved { .. })),
+            matches!(removed_a, HostResponse::Board { ref reply, .. } if matches!(**reply, BoardReply::ProjectRemoved { .. })),
             "{removed_a:?}"
         );
         assert_eq!(
@@ -6528,7 +6182,7 @@ export default {{ chromium }};
             .await
             .unwrap();
         let auth_title_a2 = match run_a2_auth {
-            HostResponse::Board { reply } => match *reply {
+            HostResponse::Board { reply, .. } => match *reply {
                 BoardReply::BrowserAction { result } if result.ok => result.title.unwrap_or_default(),
                 other => panic!("expected ok auth action on recreated demo, got {other:?}"),
             },
@@ -6554,7 +6208,7 @@ export default {{ chromium }};
             .await
             .unwrap();
         let iso_title_a2 = match run_a2_iso {
-            HostResponse::Board { reply } => match *reply {
+            HostResponse::Board { reply, .. } => match *reply {
                 BoardReply::BrowserAction { result } if result.ok => result.title.unwrap_or_default(),
                 other => panic!("expected ok iso action on recreated demo, got {other:?}"),
             },
@@ -6601,7 +6255,7 @@ export default {{ chromium }};
             .await
             .unwrap();
         let keep_title = match keep_open {
-            HostResponse::Board { reply } => match *reply {
+            HostResponse::Board { reply, .. } => match *reply {
                 BoardReply::BrowserAction { result } if result.ok => result.title.unwrap_or_default(),
                 other => panic!("expected ok auth action on keep, got {other:?}"),
             },
@@ -6621,7 +6275,7 @@ export default {{ chromium }};
             .await
             .unwrap();
         assert!(
-            matches!(removed_drop, HostResponse::Board { ref reply } if matches!(**reply, BoardReply::ProjectRemoved { .. }))
+            matches!(removed_drop, HostResponse::Board { ref reply, .. } if matches!(**reply, BoardReply::ProjectRemoved { .. }))
         );
         assert_eq!(
             state.closes.load(Ordering::SeqCst),
@@ -6639,7 +6293,7 @@ export default {{ chromium }};
             .await
             .unwrap();
         let keep_still_title = match keep_still {
-            HostResponse::Board { reply } => match *reply {
+            HostResponse::Board { reply, .. } => match *reply {
                 BoardReply::BrowserAction { result } if result.ok => result.title.unwrap_or_default(),
                 other => panic!("expected ok Inspect on keep, got {other:?}"),
             },
@@ -6667,7 +6321,7 @@ export default {{ chromium }};
             .await
             .unwrap();
         assert!(
-            matches!(removed_keep, HostResponse::Board { ref reply } if matches!(**reply, BoardReply::ProjectRemoved { .. }))
+            matches!(removed_keep, HostResponse::Board { ref reply, .. } if matches!(**reply, BoardReply::ProjectRemoved { .. }))
         );
         assert_eq!(
             state.closes.load(Ordering::SeqCst),
@@ -7049,6 +6703,7 @@ export const chromium = {{
     const livePages = [restored1, restored2];
     let freshSeq = 0;
     return {{
+      on() {{}},
       pages() {{ return livePages.filter((p) => !p.isClosed()); }},
       async newPage() {{
         freshSeq += 1;
@@ -7539,6 +7194,7 @@ export const chromium = {{
     record({{ op: "launchPersistentContext", userDataDir, opts }});
     const pages = [];
     return {{
+      on() {{}},
       async addInitScript() {{}},
       pages() {{ return pages.filter((p) => !p.isClosed()); }},
       async newPage() {{
@@ -8319,6 +7975,7 @@ export const chromium = {{
     return {{
       async newContext() {{
         return {{
+          on() {{}},
           async newCDPSession(page) {{ return makeCdpSession(page); }},
           async newPage() {{ return makePage(); }},
           async close() {{}},
@@ -8330,6 +7987,7 @@ export const chromium = {{
   async launchPersistentContext() {{
     const pages = [];
     return {{
+      on() {{}},
       async newCDPSession(page) {{ return makeCdpSession(page); }},
       pages() {{ return pages.filter((p) => !p.isClosed()); }},
       async newPage() {{
@@ -8831,7 +8489,7 @@ function makePage() {{
     getElementById() {{ return null; }},
     querySelector() {{ return null; }},
   }};
-  const frameEl = {{ nodeType: 1, tagName: "IFRAME", ownerDocument: doc }};
+  const frameEl = {{ nodeType: 1, tagName: "IFRAME", ownerDocument: doc, offsetWidth: 300, offsetHeight: 200, clientLeft: 0, clientTop: 0, getBoundingClientRect() {{ return {{ left: 20, top: 300, right: 320, bottom: 500, width: 300, height: 200 }}; }} }};
   const iframeWin = {{ innerWidth: 300, innerHeight: 200, parent: topWin, top: topWin, frameElement: frameEl }};
   const iframeDoc = {{ baseURI: "http://127.0.0.1:4200/inner", defaultView: iframeWin, elementFromPoint() {{ return hitEl; }} }};
 
@@ -9032,6 +8690,7 @@ export const chromium = {{
       async newContext() {{
         const pages = [];
         return {{
+          on() {{}},
           async addInitScript() {{}},
           pages() {{ return pages; }},
           async newPage() {{ const p = makePage(); pages.push(p); return p; }},
@@ -9160,7 +8819,7 @@ export default {{ chromium }};
         assert!(bad_file.failure.as_ref().unwrap().failing_step.contains("file_input_not_allowed"));
         assert_eq!(fill_count(), 0, "file input must mutate 0 fields");
 
-        // 1e. Iframe input at field[2]
+        // 1e. Field inside an iframe that the page around it covers, at field[2]
         let bad_iframe = session
             .perform(&BrowserAction::FillFields {
                 fields: vec![
@@ -9171,8 +8830,8 @@ export default {{ chromium }};
             })
             .unwrap();
         assert!(!bad_iframe.ok && bad_iframe.completed_count == Some(0) && bad_iframe.failed_index == Some(2));
-        assert!(bad_iframe.failure.as_ref().unwrap().failing_step.contains("iframe_not_allowed"));
-        assert_eq!(fill_count(), 0, "iframe field must mutate 0 fields");
+        assert!(bad_iframe.failure.as_ref().unwrap().failing_step.contains("overlay_occluded"));
+        assert_eq!(fill_count(), 0, "covered iframe field must mutate 0 fields");
 
         // 1f. Hover overlay revealed on field[2] during pre-validation -> 0 mutations!
         set_mode("hover-overlay-f3");
@@ -9672,6 +9331,7 @@ export const chromium = {{
     return {{
       async newContext() {{
         return {{
+          on() {{}},
           async newPage() {{ return makePage(); }},
           async close() {{}},
         }};
@@ -9682,6 +9342,7 @@ export const chromium = {{
   async launchPersistentContext(userDataDir, opts) {{
     record({{ op: "launchPersistentContext", userDataDir, opts }});
     return {{
+      on() {{}},
       pages() {{ return []; }},
       async newPage() {{ return makePage(); }},
       async close() {{}},
@@ -9935,13 +9596,14 @@ export const chromium = {{
   async launch(opts) {{
     record({{ op: "launch", executablePath: opts.executablePath }});
     return {{
-      async newContext() {{ return {{ async newPage() {{ return makePage(); }}, async close() {{}} }}; }},
+      async newContext() {{ return {{ on() {{}}, async newPage() {{ return makePage(); }}, async close() {{}} }}; }},
       async close() {{}},
     }};
   }},
   async launchPersistentContext(userDataDir, opts) {{
     record({{ op: "launchPersistentContext", userDataDir, executablePath: opts.executablePath }});
     return {{
+      on() {{}},
       pages() {{ return []; }},
       async newPage() {{ return makePage(); }},
       async close() {{}},
@@ -10136,7 +9798,7 @@ function makePage() {{
 export const chromium = {{
   async launchPersistentContext(userDataDir, opts) {{
     fs.appendFileSync(LOG, JSON.stringify({{ op: "launchPersistentContext", userDataDir, executablePath: opts.executablePath }}) + "\n");
-    return {{ pages() {{ return []; }}, async newPage() {{ return makePage(); }}, async close() {{}} }};
+    return {{ on() {{}}, pages() {{ return []; }}, async newPage() {{ return makePage(); }}, async close() {{}} }};
   }},
 }};
 export default {{ chromium }};
@@ -10427,7 +10089,7 @@ function makePage() {{
 export const chromium = {{
   async launch() {{
     return {{
-      async newContext() {{ return {{ async newPage() {{ return makePage(); }}, async close() {{}} }}; }},
+      async newContext() {{ return {{ on() {{}}, async newPage() {{ return makePage(); }}, async close() {{}} }}; }},
       async close() {{}},
     }};
   }},
@@ -10651,7 +10313,7 @@ fs.writeFileSync(
   export const chromium = {{
     async launch() {{
       return {{
-        async newContext() {{ return {{ async newPage() {{ return makePage(); }}, async close() {{}} }}; }},
+        async newContext() {{ return {{ on() {{}}, async newPage() {{ return makePage(); }}, async close() {{}} }}; }},
         async close() {{}},
       }};
     }},
@@ -11144,7 +10806,7 @@ cat > "$pw_dir/index.mjs" <<'EOF'
 export const chromium = {{
   async launch() {{
     return {{
-      async newContext() {{ return {{ async newPage() {{ return {{ on() {{}}, isClosed() {{ return false; }}, url() {{ return "about:blank"; }}, async title() {{ return ""; }}, async close() {{}}, async evaluate() {{ return {{ items: [], textPreview: "" }}; }} }}; }}, async close() {{}} }}; }},
+      async newContext() {{ return {{ on() {{}}, async newPage() {{ return {{ on() {{}}, isClosed() {{ return false; }}, url() {{ return "about:blank"; }}, async title() {{ return ""; }}, async close() {{}}, async evaluate() {{ return {{ items: [], textPreview: "" }}; }} }}; }}, async close() {{}} }}; }},
       async close() {{}},
     }};
   }},
@@ -11501,6 +11163,7 @@ export const chromium = {{
     return {{
       async newContext() {{
         return {{
+          on() {{}},
           async close() {{
             record("closeContextStart");
             await new Promise((r) => setTimeout(r, 250));
@@ -12835,7 +12498,6 @@ mod login_handover_tests {
             w2_b: Member,
             w3_a: Member,
             w4_iso: Member,
-            counsel_a: Member,
             t1_a: cf_ledger::Task,
             t2_b: cf_ledger::Task,
             t3_a: cf_ledger::Task,
@@ -12885,7 +12547,6 @@ mod login_handover_tests {
                 let w1_a = add_member(proj_a.id, "w1", MemberRole::Worker);
                 let w3_a = add_member(proj_a.id, "w3", MemberRole::Worker);
                 let w4_iso = add_member(proj_a.id, "w4", MemberRole::Worker);
-                let counsel_a = add_member(proj_a.id, "counsel1", MemberRole::Counsel);
                 let w2_b = add_member(proj_b.id, "w2", MemberRole::Worker);
 
                 let add_task = |project_id: i64, title: &str, member_id: i64| {
@@ -12945,13 +12606,9 @@ mod login_handover_tests {
                 // with `effective_browser == ConsensFlow`.
                 rt.handle(None, Some(&proj_a.slug), None, None, BoardCall::ProjectResume).unwrap();
                 rt.handle(None, Some(&proj_b.slug), None, None, BoardCall::ProjectResume).unwrap();
-                for (slug, name) in [
-                    (&proj_a.slug, "w1"),
-                    (&proj_a.slug, "w3"),
-                    (&proj_a.slug, "w4"),
-                    (&proj_a.slug, "counsel1"),
-                    (&proj_b.slug, "w2"),
-                ] {
+                for (slug, name) in
+                    [(&proj_a.slug, "w1"), (&proj_a.slug, "w3"), (&proj_a.slug, "w4"), (&proj_b.slug, "w2")]
+                {
                     rt.handle(None, Some(slug), None, None, BoardCall::MemberStart { name: name.to_owned() }).unwrap();
                 }
 
@@ -12972,7 +12629,6 @@ mod login_handover_tests {
                     w2_b,
                     w3_a,
                     w4_iso,
-                    counsel_a,
                     t1_a,
                     t2_b,
                     t3_a,
@@ -13595,7 +13251,7 @@ mod login_handover_tests {
         }
 
         #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-        async fn login_request_denies_blind_and_counsel_and_cleans_up_on_lifecycle_events() {
+        async fn login_requests_are_cleaned_up_on_lifecycle_events() {
             let clock = Arc::new(ManualClock::at(40_000));
             let fx = HandoverBoardFixture::new_with(
                 Arc::clone(&clock) as Arc<dyn cf_base::time::Clock>,
@@ -13605,109 +13261,7 @@ mod login_handover_tests {
             );
             let mut auth_rx = fx.browser.subscribe_auth();
 
-            // 1. Counsel is strictly denied RequestLogin.
-            let g_counsel = fx.active_grant(fx.counsel_a.id, None);
-            for target in [BrowserTarget::Isolated, BrowserTarget::Authenticated] {
-                let err = fx
-                    .rt
-                    .handle(
-                        Some(&g_counsel),
-                        None,
-                        None,
-                        None,
-                        BoardCall::BrowserRun {
-                            target,
-                            action: BrowserAction::RequestLogin {
-                                url: "https://counsel-denied.example.test/login".to_owned(),
-                                reason: "Counsel must be denied".to_owned(),
-                            },
-                        },
-                    )
-                    .expect_err("Counsel must be denied RequestLogin");
-                assert!(matches!(err, BoardError::NotAllowed(_)), "{err:?}");
-            }
-
-            // 2. Blind task is strictly hard-denied RequestLogin on BOTH Isolated AND Authenticated!
-            let blind_worker = fx
-                .rt
-                .handle(
-                    None,
-                    Some(&fx.proj_a.slug),
-                    None,
-                    None,
-                    BoardCall::MemberAdd {
-                        session_id: None,
-                        name: "w-blind".to_owned(),
-                        role: MemberRole::Worker,
-                        tier: Some(cf_proto::Tier::Standard),
-                        harness: "claude".to_owned(),
-                        model: None,
-                        effort: None,
-                        read: None,
-                        args: Vec::new(),
-                    },
-                )
-                .unwrap();
-            let BoardReply::Member { .. } = blind_worker else { panic!("expected Member") };
-            let blind_task_reply = fx
-                .rt
-                .handle(
-                    None,
-                    Some(&fx.proj_a.slug),
-                    None,
-                    None,
-                    BoardCall::TaskNew {
-                        title: "Blind task".to_owned(),
-                        brief: "Isolated blind task".to_owned(),
-                        assignee: Some("w-blind".to_owned()),
-                        role: None,
-                        tier: None,
-                        after: None,
-                        needs: None,
-                        checks: None,
-                        specs: None,
-                        blind: true,
-                    },
-                )
-                .unwrap();
-            let BoardReply::Task { task: blind_task_view } = blind_task_reply else { panic!("expected Task") };
-            let blind_tid = cf_proto::board::parse_label('T', &blind_task_view.id).unwrap();
-            fx.rt
-                .handle(None, Some(&fx.proj_a.slug), None, None, BoardCall::MemberStart { name: "w-blind".to_owned() })
-                .unwrap();
-            let blind_member_id: i64 = {
-                let conn = rusqlite::Connection::open(&fx.ledger_path).unwrap();
-                conn.query_row(
-                    "SELECT id FROM members WHERE project_id = ?1 AND name = 'w-blind'",
-                    rusqlite::params![fx.proj_a.id],
-                    |r| r.get(0),
-                )
-                .unwrap()
-            };
-            let g_blind = fx.active_grant(blind_member_id, Some(blind_tid));
-
-            for target in [BrowserTarget::Isolated, BrowserTarget::Authenticated] {
-                let err = fx
-                    .rt
-                    .handle(
-                        Some(&g_blind),
-                        None,
-                        None,
-                        None,
-                        BoardCall::BrowserRun {
-                            target,
-                            action: BrowserAction::RequestLogin {
-                                url: "https://blind-denied.example.test/login".to_owned(),
-                                reason: "Blind task must be denied".to_owned(),
-                            },
-                        },
-                    )
-                    .expect_err("blind task must be denied RequestLogin on every target");
-                assert!(matches!(err, BoardError::NotAllowed(_)), "target={target:?} err={err:?}");
-            }
-            assert!(fx.browser.current_auth_status().pending_login_requests.is_empty());
-
-            // 3. Stale requester cleanup on TaskCancel (zero wake notes, broadcasts removal!).
+            // 1. Stale requester cleanup on TaskCancel (zero wake notes, broadcasts removal!).
             let g_w1 = fx.active_grant(fx.w1_a.id, Some(fx.t1_a.id));
             let g_w3 = fx.active_grant(fx.w3_a.id, Some(fx.t3_a.id));
             let g_w2 = fx.active_grant(fx.w2_b.id, Some(fx.t2_b.id));
@@ -13751,7 +13305,7 @@ mod login_handover_tests {
             assert!(auth_rx.try_recv().is_ok(), "TaskCancel cleanup must broadcast BrowserAuthChanged");
             assert!(fx.board_notes_for(fx.proj_a.id, fx.w1_a.id, Some(fx.t1_a.id)).is_empty());
 
-            // 4. Stale requester cleanup on TaskAccept (zero wake notes, tears down auto-opened browser!).
+            // 2. Stale requester cleanup on TaskAccept (zero wake notes, tears down auto-opened browser!).
             let _ = fx
                 .rt
                 .handle(
@@ -13803,7 +13357,7 @@ mod login_handover_tests {
             assert!(auth_rx.try_recv().is_ok(), "TaskAccept cleanup must broadcast BrowserAuthChanged");
             assert!(fx.board_notes_for(fx.proj_a.id, fx.w3_a.id, Some(fx.t3_a.id)).is_empty());
 
-            // 4b. Stale requester cleanup on MemberStop (zero wake notes!).
+            // 2b. Stale requester cleanup on MemberStop (zero wake notes!).
             let g_w4 = fx.active_grant(fx.w4_iso.id, Some(fx.t4_iso.id));
             let _ = fx
                 .rt
@@ -13834,7 +13388,7 @@ mod login_handover_tests {
                 .unwrap();
             let g_w4 = fx.active_grant(fx.w4_iso.id, Some(fx.t4_iso.id));
 
-            // 5. Stale requester cleanup on ProjectClose (preserves sibling project's requester!)
+            // 3. Stale requester cleanup on ProjectClose (preserves sibling project's requester!)
             //    and ProjectArchive, then ProjectRemove!
             for (grant, url) in [(&g_w4, "https://shared.example.test/a"), (&g_w2, "https://shared.example.test/b")] {
                 let _ = fx

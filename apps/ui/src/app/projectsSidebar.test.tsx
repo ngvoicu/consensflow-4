@@ -91,7 +91,7 @@ function host(initial: ProjectView[], capabilities: string[] = ["project-archive
       if (call === "projectList") return { kind: "board", reply: { reply: "projects", projects: on.projects } };
       if (call === "show") {
         if (!of) return refused("no such project");
-        const board: BoardView = { project: of, change, unreadForYou: 0, tasks: [{ ...task, assignee: null }], members: [chief] };
+        const board: BoardView = { project: of, change, unreadForYou: 0, defaultTeamDiffering: [], tasks: [{ ...task, assignee: null }], members: [chief] };
         return { kind: "board", reply: { reply: "board", board } };
       }
       if (!call.startsWith("project") || !of) return { kind: "ok" };
@@ -694,7 +694,7 @@ describe("an archived project, shown", () => {
     const projects = [listed("live", "active", waits), listed("shut", "closed", waits), listed("old", "archived", waits)];
     expect(activeInboxItems(projects, null, true).map((one) => one.slug)).toEqual(["live"]);
     // Counted from its loaded board, and told archived by it before the list is.
-    const board: BoardView = { project: listed("live", "archived"), change: 2, unreadForYou: 3, tasks: [], members: [] };
+    const board: BoardView = { project: listed("live", "archived"), change: 2, unreadForYou: 3, defaultTeamDiffering: [], tasks: [], members: [] };
     expect(activeInboxItems(projects, board, true)).toEqual([]);
     // A host that said archived without paused is still not asked about.
     expect(activeInboxItems([{ ...listed("odd", "active", waits), archived: true }], null, true)).toEqual([]);

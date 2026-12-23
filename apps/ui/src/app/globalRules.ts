@@ -167,39 +167,26 @@ export function rulesSetCall(saved: RulesByKey, drafts: Partial<RulesByKey>): Ru
 /**
  * Software Engineering Best Practices: the text "Use recommended rules" offers for a block, in
  * the owner's approved wording, character for character. What all roles share stands once, in
- * the block for all roles; each other block adds only what applies to its role. Once in a
- * block the text is the person's own, like any they typed: nothing here is read again for it.
+ * the block for all roles; each other block adds only what applies to its role. Worker adds
+ * nothing, as the shared rules cover it, so the button clears what it holds. Once in a block the
+ * text is the person's own, like any they typed: nothing here is read again for it.
  */
 export const RECOMMENDED_RULES: Readonly<RulesByKey> = {
   all: [
-    "- Favor simplicity, clarity and maintainability.",
-    "- Design modular, reusable and cohesive components with clear responsibilities.",
-    "- Prefer consistent patterns and standardized solutions across the project.",
-    "- Treat refactoring, simplification and optimization as part of everyday development.",
-    "- Eliminate duplication, dead code, obsolete implementations and unnecessary abstractions.",
-    "- Improve existing solutions whenever better approaches emerge.",
-    "- Focus on realistic use cases and failure scenarios. Avoid speculative complexity, unnecessary defensive programming and theoretical edge cases with no practical relevance. Account for rare failures when their impact is significant.",
-    "- Optimize where there is a tangible benefit.",
-    "- Write code that reads naturally and expresses its intent clearly.",
-    "- Leave the codebase cleaner, simpler and easier to understand than you found it.",
-    "- Independently investigate and verify information using available tools, documentation, knowledge bases and web search when useful. Respect explicit task restrictions.",
+    "- Prefer the simplest solution that works. Follow the project's existing patterns.",
+    "- Remove duplication and dead code in what you touch. Propose larger refactors instead of doing them.",
+    "- Handle realistic failures. Skip theoretical edge cases unless the impact is serious.",
+    "- Write code that reads naturally and states its intent.",
+    "- Verify facts with available tools and sources. Respect explicit task restrictions.",
   ].join("\n"),
-  chief:
-    "Maintain architectural and engineering consistency across the entire project. Identify systemic problems and initiate improvements when they provide lasting value.",
-  counsel:
-    "Challenge unnecessary complexity, technical debt and flawed assumptions, including those of the user and the team. Recommend simpler and more effective alternatives.",
-  worker:
-    "Use meaningful names, straightforward control flow and well-structured code. Simplify existing implementations and remove obsolete code as part of your work.",
-  frontend: "Build reusable components and consistent interaction patterns. Continuously improve usability, accessibility, visual quality and responsiveness.",
-  // One role, one text: what was approved for the Advisor (weigh the options), then what was
-  // approved for the Architect (design), each sentence as it was.
-  architect:
-    "Consider existing solutions before proposing new ones. Evaluate alternatives against simplicity, effectiveness, maintainability and long-term cost. Design cohesive modules with clear boundaries and minimal coupling. Favor extensible designs grounded in actual requirements. Avoid premature abstractions.",
-  reviewer:
-    "Identify unnecessary complexity, duplication, obsolete code and opportunities for simplification. Distinguish meaningful improvements from personal preferences.",
-  tester:
-    "Prioritize realistic workflows, regressions and meaningful failure scenarios. Write clear, reliable tests that verify observable behavior and survive internal refactoring.",
-  designer: "Maintain visual consistency, clarity and attention to detail across related assets.",
+  chief: "Keep the project consistent. Report systemic problems to the user before starting work on them.",
+  counsel: "Challenge unnecessary complexity, including the user's and the team's. Recommend simpler alternatives.",
+  worker: "",
+  frontend: "Check accessibility, responsiveness and consistency with existing screens.",
+  architect: "Consider existing solutions first. Prefer clear boundaries grounded in actual requirements. Avoid premature abstractions.",
+  reviewer: "Flag unnecessary complexity and duplication. Separate real problems from personal preferences.",
+  tester: "Write tests that verify observable behavior and survive refactoring.",
+  designer: "Keep related assets visually consistent.",
 };
 
 /**

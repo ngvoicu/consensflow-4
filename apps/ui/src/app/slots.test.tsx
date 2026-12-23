@@ -4,7 +4,7 @@
 // reason when busy or sole coordinator) + inline confirmation, locked Role/Tier on Hire,
 // editable Tier on Edit, and zero Give-to or Suggest-a-team controls.
 
-import { act } from "react";
+import { act, useState } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { BoardCall } from "../bindings/BoardCall";
@@ -13,8 +13,10 @@ import type { HostResponse } from "../bindings/HostResponse";
 import type { MemberView } from "../bindings/MemberView";
 import type { TaskView } from "../bindings/TaskView";
 import type { Bridge } from "../host/bridge";
-import { NewProjectDialog, ProjectSettingsDialog } from "./ProjectDialogs";
-import { expandInstanceNames, roleWords, takesTasks } from "./projectForms";
+import { NewProjectDialog, ProjectSettingsDialog, TeamSlotsEditor } from "./ProjectDialogs";
+import { type DraftSlot } from "./dialogs/TeamSlotsEditor";
+import { expandInstanceNames, formatRunsOn, roleWords, takesTasks } from "./projectForms";
+import { SlotGrid } from "./SlotGrid";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 HTMLDialogElement.prototype.showModal ??= function (this: HTMLDialogElement) {
@@ -128,6 +130,7 @@ const board = (members: MemberView[], tasks: TaskView[] = []): BoardView => ({
   members,
   tasks,
   unreadForYou: 0,
+  defaultTeamDiffering: [],
   change: 0,
 });
 
@@ -641,10 +644,10 @@ describe("New project: the team's slots", () => {
     await press(page, "Hire complex reviewer");
     expect(page.querySelector("tr[data-role='reviewer'] + tr.slot-open-row fieldset")).not.toBeNull();
     expect(words(page.querySelector(".slot-open-row .slot-badge"))).toBe("Slot: complex reviewer");
-    set(field(page, "Harness for worker 1"), "pi");
+    set(field(page, "Harness for reviewer 1"), "pi");
     expect(words(cell(page, "complex reviewer"))).toContain("@r1");
     await press(page, "Hire another complex reviewer");
-    set(field(page, "Harness for worker 2"), "codex");
+    set(field(page, "Harness for reviewer 2"), "codex");
     await press(page, "Start project");
     const started = calls.find((call) => call.call === "projectStart");
     expect(started && started.call === "projectStart" ? started.members.map((one) => [one.name, one.role, one.tier]) : null).toEqual([
@@ -671,16 +674,16 @@ describe("New project: the team's slots", () => {
     await press(page, "Hire standard image designer");
     expect(page.querySelector("tr[data-role='designer'] + tr.slot-open-row fieldset")).not.toBeNull();
     expect(words(page.querySelector(".slot-open-row .slot-badge"))).toBe("Slot: standard image designer");
-    expect(page.querySelector("select[aria-label='Tier of worker 1']")).toBeNull();
-    set(field(page, "Harness for worker 1"), "pi");
-    const counts = page.querySelectorAll<HTMLButtonElement>('[aria-label="Instances for worker 1"] .slot-count-btn');
+    expect(page.querySelector("select[aria-label='Tier of image designer 1']")).toBeNull();
+    set(field(page, "Harness for image designer 1"), "pi");
+    const counts = page.querySelectorAll<HTMLButtonElement>('[aria-label="Instances for image designer 1"] .slot-count-btn');
     expect([...counts].map(words)).toEqual(["1×", "2×", "3×", "4×", "5×"]);
     await act(async () => counts[1]!.click());
     expect(words(cell(page, "standard image designer").querySelector(".slot-count"))).toBe("2× 2/5");
     expect([...cell(page, "standard image designer").querySelectorAll(".slot-holder .member-name")].map(words)).toEqual(["@d1", "@d2"]);
 
     await press(page, "Hire critical image designer");
-    set(field(page, "Harness for worker 2"), "codex");
+    set(field(page, "Harness for image designer 2"), "codex");
     await press(page, "Start project");
     const started = calls.find((call) => call.call === "projectStart");
     expect(started && started.call === "projectStart" ? started.members.map((one) => [one.name, one.role, one.tier, one.harness, one.model, one.effort]) : null).toEqual([
@@ -796,24 +799,27 @@ describe("multi-instance role × tier slots (1×–5×)", () => {
     expect(new Set(expanded).size).toBe(3);
   });
 
-  it("hires 3× instances at once in ProjectSettingsDialog, caps remaining choices, and hides + Hire at 5/5", async () => {
+  it("hires 3× instances atomically via membersAdd in ProjectSettingsDialog, caps remaining choices, and hides + Hire at 5/5", async () => {
     const sent: BoardCall[] = [];
     const customBridge: Bridge = {
       onEvent: () => () => undefined,
       request: async (req): Promise<HostResponse> => {
         if (req.op === "board") {
           sent.push(req.call);
-          if (req.call.call === "memberAdd") {
+          if (req.call.call === "membersAdd") {
+            let next = 3;
             return {
               kind: "board",
               reply: {
-                reply: "member",
-                member: member(req.call.name, {
-                  role: req.call.role,
-                  tier: req.call.tier,
-                  harness: req.call.harness,
-                  model: req.call.model,
-                }),
+                reply: "members",
+                members: req.call.members.map((spec) =>
+                  member(spec.name || `w${next++}`, {
+                    role: spec.role,
+                    tier: spec.tier,
+                    harness: spec.harness,
+                    model: spec.model,
+                  }),
+                ),
               },
             };
           }
@@ -837,9 +843,14 @@ describe("multi-instance role × tier slots (1×–5×)", () => {
       submit.form?.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }));
     });
     await flush();
-    const added = sent.filter((c): c is Extract<BoardCall, { call: "memberAdd" }> => c.call === "memberAdd");
-    expect(added.map((c) => c.name)).toEqual(["w3", "w4", "w5"]);
-    expect(added.every((c) => c.role === "worker" && c.tier === "standard")).toBe(true);
+    expect(sent.filter((c) => c.call === "memberAdd")).toEqual([]);
+    const batch = sent.filter((c): c is Extract<BoardCall, { call: "membersAdd" }> => c.call === "membersAdd");
+    expect(batch).toHaveLength(1);
+    expect(batch[0]!.members.map((m) => [m.name, m.role, m.tier])).toEqual([
+      ["", "worker", "standard"],
+      ["", "worker", "standard"],
+      ["", "worker", "standard"],
+    ]);
     expect(words(page)).toContain("Hired 3 instances: @w3, @w4, @w5.");
 
     // Full slot (5/5) hides + Hire button.
@@ -956,5 +967,102 @@ describe("multi-instance role × tier slots (1×–5×)", () => {
     await flush();
     const startCall = sent.find((c): c is Extract<BoardCall, { call: "projectStart" }> => c.call === "projectStart");
     expect(startCall?.members.filter((m) => m.role === "worker").map((m) => m.name)).toEqual(["w1", "w2", "w3"]);
+  });
+});
+
+describe("shared SlotGrid hooks, TeamSlotsEditor draft mode, and formatRunsOn", () => {
+  it("supports custom hireLabel, emptyAction, slotFooter, and card label on SlotGrid", async () => {
+    const hired: Array<[string, string]> = [];
+    const page = await drawn(
+      <SlotGrid
+        cards={[
+          { name: "w1", label: "Pi", role: "worker", tier: "standard", runsOn: "openai/luna · low", state: "" },
+        ]}
+        forms={{}}
+        hireLabel="Add"
+        onHire={(role, tier) => hired.push([role, tier])}
+        onFire={() => undefined}
+        emptyAction={(role, tier) =>
+          role === "reviewer" && tier === "complex" ? (
+            <button type="button" className="quiet-button">
+              Apply default
+            </button>
+          ) : null
+        }
+        slotFooter={(role, tier) =>
+          role === "worker" && tier === "standard" ? <span className="test-slot-footer">slot action</span> : null
+        }
+        drafts
+      />,
+    );
+    const stdWorker = cell(page, "standard worker");
+    expect(words(stdWorker.querySelector(".slot-card .member-name"))).toBe("Pi");
+    expect(words(button(stdWorker, "Add another standard worker"))).toBe("+ Add (1/5)");
+    expect(words(stdWorker.querySelector(".test-slot-footer"))).toBe("slot action");
+
+    const complexRev = cell(page, "complex reviewer");
+    expect(words(button(complexRev, "Add complex reviewer"))).toBe("Add");
+    expect(words(button(complexRev, "Apply default"))).toBe("Apply default");
+    await press(complexRev, "Add complex reviewer");
+    expect(hired).toEqual([["reviewer", "complex"]]);
+  });
+
+  it("supports handle-less draft editing via TeamSlotsEditor(showNames=false) using the same 1×–5× slot model", async () => {
+    function HarnessedDraftEditor() {
+      const [slots, setSlots] = useState<DraftSlot[]>([]);
+      return (
+        <TeamSlotsEditor
+          mode="draft"
+          slots={slots}
+          onSlotsChange={setSlots}
+          harnesses={[{ id: "pi", displayName: "Pi", installed: true, supportsMcp: true }]}
+          models={{
+            reads: {
+              pi: {
+                state: "read",
+                listing: {
+                  models: [{ id: "luna", provider: "openai", label: "Luna", efforts: ["low"], defaultEffort: "low", markedDefault: true }],
+                  readAt: 1,
+                  freshness: { state: "fresh" },
+                  how: "",
+                },
+                read: "r.1",
+              },
+            },
+            refresh: () => undefined,
+          }}
+          showNames={false}
+          hireLabel="Add"
+          cardState=""
+        />
+      );
+    }
+    const page = await drawn(<HarnessedDraftEditor />);
+    await press(page, "Add standard frontend designer");
+    const open = page.querySelector("tr[data-role='frontend'] + tr.slot-open-row fieldset.staff-add")!;
+    expect(open).not.toBeNull();
+    expect(open.querySelector("input[aria-label^='Name']")).toBeNull();
+    set(field(page, "Harness for frontend designer 1"), "pi");
+    const countBtns = open.querySelectorAll<HTMLButtonElement>('[aria-label="Instances for frontend designer 1"] .slot-count-btn');
+    expect([...countBtns].map(words)).toEqual(["1×", "2×", "3×", "4×", "5×"]);
+    await act(async () => countBtns[1]!.click());
+    expect(open.querySelector(".slot-names-preview")).toBeNull();
+    expect([...cell(page, "standard frontend designer").querySelectorAll(".slot-holder .member-name")].map(words)).toEqual(["Pi", "Pi"]);
+    expect([...cell(page, "standard frontend designer").querySelectorAll(".slot-holder .member-meta")].map(words)).toEqual([
+      "openai/luna · low",
+      "openai/luna · low",
+    ]);
+  });
+
+  it("formats runtime summaries consistently with formatRunsOn", () => {
+    expect(formatRunsOn({ harness: "pi", model: "openai/luna", effort: "low" })).toBe("Pi · openai/luna · low");
+    expect(formatRunsOn({ harness: "pi", model: null }, { showDefaultModel: true })).toBe("Pi · default model");
+    expect(formatRunsOn({ harness: "codex", model: "small", args: ["-a", "never"] }, { showDefaultModel: true })).toBe(
+      "Codex · small · args: -a never",
+    );
+    expect(
+      formatRunsOn({ harness: "claude", model: "opus", pendingSwitch: { to: "codex", waitingOn: "T-7" } }),
+    ).toBe("Claude Code · opus · switching to codex after turn (T-7)");
+    expect(formatRunsOn({ harness: "" })).toBe("");
   });
 });

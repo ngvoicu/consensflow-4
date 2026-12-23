@@ -23,6 +23,7 @@ import type { SpecMilestoneView } from "./SpecMilestoneView";
 import type { SpecVariant } from "./SpecVariant";
 import type { SpecsOverride } from "./SpecsOverride";
 import type { TaskOutcome } from "./TaskOutcome";
+import type { TeamSlot } from "./TeamSlot";
 import type { Tier } from "./Tier";
 
 /**
@@ -40,7 +41,7 @@ effort: string | null,
 /**
  * The read of the harness's models the model was picked from.
  */
-read: string | null, session_id?: string, args: Array<string>, } | { "call": "memberChange", name: string, 
+read: string | null, session_id?: string, args: Array<string>, } | { "call": "membersAdd", members: Array<MemberSpec>, } | { "call": "memberChange", name: string, 
 /**
  * Optional replacement handle when renaming a team member alongside (or without) a
  * harness/model change. Omitted / `None` leaves `name` unchanged.
@@ -136,7 +137,7 @@ outcome?: TaskOutcome,
 /**
  * Optional structured CF4 Memory contribution saved atomically with the finish (`[OE-06]`).
  */
-memory?: MemoryContribution, } | { "call": "taskCancel", task_id: string, reason?: string, } | { "call": "inbox" } | { "call": "forYou" } | { "call": "started" } | { "call": "teamNews", told?: string, } | { "call": "logPage", task_id?: string, before_id?: string, limit?: number, find?: string, 
+memory?: MemoryContribution, } | { "call": "taskCancel", task_id: string, reason?: string, } | { "call": "inbox" } | { "call": "forYou" } | { "call": "started" } | { "call": "teamNews", told?: string, compacted?: boolean, role_given?: boolean, } | { "call": "midTurnCheck" } | { "call": "logPage", task_id?: string, before_id?: string, limit?: number, find?: string, 
 /**
  * Return compact single-line previews instead of full message bodies (`ITCS-01`).
  */
@@ -152,7 +153,7 @@ all?: string,
 /**
  * Blocks for single roles, each role at most once; a role left out stays as it is.
  */
-roles?: Array<RoleRules>, } | { "call": "questionDismiss", message_id: string, } | { "call": "messageApprove", message_id: string, body?: string, 
+roles?: Array<RoleRules>, } | { "call": "defaultTeamGet" } | { "call": "defaultTeamSet", expected_revision: string | null, members: Array<MemberSpec>, } | { "call": "teamApplyDefault", slots: Array<TeamSlot> | null, } | { "call": "questionDismiss", message_id: string, } | { "call": "messageApprove", message_id: string, body?: string, 
 /**
  * The revision of the draft the person reviewed ([`MessageView::revision`]); left out,
  * the draft as first written. Approval of any other revision is refused, and nothing is

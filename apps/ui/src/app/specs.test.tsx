@@ -69,11 +69,12 @@ const EMPTY_BOARD: BoardView = {
   members: [],
   tasks: [],
   unreadForYou: 0,
+  defaultTeamDiffering: [],
   change: 1,
 };
 
 describe("Retired Specmint settings controls ([NS-05])", () => {
-  it("AppSettingsDialog has Global rules, Capabilities, and Quota tabs, with no Specmint controls", async () => {
+  it("AppSettingsDialog has Global rules, Default team, Capabilities, and Quota tabs, with no Specmint controls", async () => {
     const calls: BoardCall[] = [];
     const bridge: Bridge = {
       onEvent: () => () => undefined,
@@ -90,7 +91,7 @@ describe("Retired Specmint settings controls ([NS-05])", () => {
     const page = await mount(<AppSettingsDialog bridge={bridge} hostLabel="Local" host={HOST} onClose={() => undefined} />);
 
     const tabs = [...page.querySelectorAll<HTMLButtonElement>('[role="tab"]')].map((tab) => tab.textContent?.trim());
-    expect(tabs).toEqual(["Global rules", "Capabilities", "Quota"]);
+    expect(tabs).toEqual(["Global rules", "Default team", "Capabilities", "Quota"]);
     expect(page.querySelector("#settings-tab-specs")).toBeNull();
     expect(page.querySelector("#settings-panel-specs")).toBeNull();
     expect(page.querySelector('input[name="appSpecsFolder"]')).toBeNull();

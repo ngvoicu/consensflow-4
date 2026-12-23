@@ -156,8 +156,36 @@ pub(crate) fn browser_engine_state_key(probe: &BrowserEngineProbe, runtime_finge
     )
 }
 
+/// Whether this host is currently headless, preferring authoritative `os-preflight` session
+/// classification over env heuristics (`SESSIONNAME` is often absent in Windows GUI and
+/// interactive Scheduled Task launches even inside an active Session 1 desktop).
+pub(crate) fn is_headless_for_runtime(os: &str, env: &Env, computer_runtime: &cf_proto::DesktopReadinessView) -> bool {
+    if env.text("CF4_RUN_MODE") == Some("boot") {
+        return is_headless(os, env) || crate::desktop::is_headless_session_class(&computer_runtime.session_class);
+    }
+    if computer_runtime.evidence_level == "os-preflight" {
+        return crate::desktop::is_headless_session_class(&computer_runtime.session_class);
+    }
+    is_headless(os, env) || crate::desktop::is_headless_session_class(&computer_runtime.session_class)
+}
+
+/// Whether a host running `os` with `env` is headless, consulting the live OS preflight when `os`
+/// matches the current platform and falling back to [`is_headless`] for boot mode or cross-OS
+/// simulation.
+pub(crate) fn is_headless_for_host(os: &str, env: &Env) -> bool {
+    if env.text("CF4_RUN_MODE") == Some("boot") || os != std::env::consts::OS {
+        return is_headless(os, env);
+    }
+    let preflight = crate::desktop::preflight::probe_os_preflight(os, env, None);
+    if preflight.evidence_level == "os-preflight" {
+        return crate::desktop::is_headless_session_class(&preflight.session_class);
+    }
+    is_headless(os, env)
+}
+
 /// Maps the local [`BrowserEngineProbe`] and desktop session facts into the planner's
 /// [`EngineReadiness`] for a member launch, which acts on readiness alone.
+#[cfg(all(test, unix))]
 pub(crate) fn engine_readiness(
     os: &str,
     env: &Env,
@@ -167,6 +195,31 @@ pub(crate) fn engine_readiness(
     let computer_runtime =
         crate::desktop::agent_desktop::probe_local_readiness(os, std::env::consts::ARCH, env, "", "Local");
     runtime_engine_readiness(os, env, browser_probe, None, Some(&computer_runtime), browser_self_test_passed, false)
+}
+
+/// Computes both [`EngineReadiness`] and [`DesktopSessionKind`] for a member launch from the exact
+/// same [`DesktopService`] OS preflight used by `HostCapabilitiesGet` / `HostCapabilitiesVerify`,
+/// so member launches never disagree with Settings (e.g. interactive Windows processes without
+/// `SESSIONNAME`).
+pub(crate) fn launch_engine_and_desktop(
+    os: &str,
+    env: &Env,
+    desktop: &crate::desktop::DesktopService,
+    browser_probe: &BrowserEngineProbe,
+    browser_self_test_passed: bool,
+) -> (EngineReadiness, DesktopSessionKind) {
+    let computer_runtime = desktop.probe_in_env_for_platform(env, "", "Local", os, std::env::consts::ARCH);
+    let desktop_kind = desktop_session_kind_for_class(&computer_runtime.session_class);
+    let engine = runtime_engine_readiness(
+        os,
+        env,
+        browser_probe,
+        None,
+        Some(&computer_runtime),
+        browser_self_test_passed,
+        false,
+    );
+    (engine, desktop_kind)
 }
 
 /// [`engine_readiness`], with an unavailable browser engine explained by the host's browser
@@ -481,8 +534,7 @@ fn view_of(
     live_launched: &[LaunchedCapabilities],
 ) -> HostCapabilitiesView {
     let host_platform = format!("{}/{}", identity.os, identity.arch);
-    let headless = is_headless(&identity.os, env)
-        || crate::desktop::is_headless_session_class(&snapshot.computer_runtime.session_class);
+    let headless = is_headless_for_runtime(&identity.os, env, &snapshot.computer_runtime);
     let machine_label = format!("{} ({host_platform})", identity.hostname);
     let browser_self_test = verified.and_then(|v| v.browser_self_test.as_ref());
     let computer_self_test_passed = verified.is_some_and(|v| v.computer_self_test_passed);
@@ -1325,8 +1377,10 @@ fn probe_claude_surface(
         );
     }
     let denied = &pre_plan.launch.claude.denied_mcp_servers;
+    // Claude Code's own `computer-use` has its tools denied, and is not among the denied servers.
+    let computer_use_denied = pre_plan.launch.claude.permissions_deny.iter().any(|rule| rule == "mcp__computer-use__*");
     let all_known_denied = denied.iter().any(|s| s == "claude-in-chrome")
-        && (!scan.claude_computer_use_enabled || denied.iter().any(|s| s == "computer-use"))
+        && (!scan.claude_computer_use_enabled || computer_use_denied)
         && scan.competing_servers.iter().all(|srv| denied.iter().any(|d| d == &srv.name));
     if !all_known_denied {
         return SurfaceProbeOutcome::not_probed(
@@ -1370,10 +1424,12 @@ fn probe_claude_surface(
     let mut browser_leaks = Vec::new();
     let mut computer_leaks = Vec::new();
     for srv in &servers {
-        if !srv.active {
+        let lower = srv.name.to_ascii_lowercase();
+        // The built-in may be up: none of its tools can be called.
+        let only_tools_denied = lower == "computer-use" && computer_use_denied && !denied.contains(&srv.name);
+        if !srv.active || only_tools_denied {
             continue;
         }
-        let lower = srv.name.to_ascii_lowercase();
         let classified = classify_mcp_server(&srv.name, None, &[]).map(|(k, _)| k);
         if browser_cf
             && (browser_denied.contains(&lower)
@@ -1730,10 +1786,11 @@ args = ["-y", "@playwright/mcp"]
         let codex_log = log_dir.join("codex.log");
 
         // Fake `claude`: logs args, fails loudly if `mcp list` is ever called, answers `stream-json`
-        // control_requests with a clean `mcp_status` (no competing server active).
+        // control_requests with a clean `mcp_status` (no competing server active but the built-in
+        // `computer-use`, whose tools the launch denies).
         let claude_init_resp =
             r#"{"type":"control_response","response":{"subtype":"success","request_id":"cf4-init","response":{}}}"#;
-        let claude_mcp_resp = r#"{"type":"control_response","response":{"subtype":"success","request_id":"cf4-mcp","response":{"mcpServers":[{"name":"cf-board","status":"connected"},{"name":"claude-in-chrome","status":"disabled"}]}}}"#;
+        let claude_mcp_resp = r#"{"type":"control_response","response":{"subtype":"success","request_id":"cf4-mcp","response":{"mcpServers":[{"name":"cf-board","status":"connected"},{"name":"claude-in-chrome","status":"disabled"},{"name":"computer-use","status":"connected"}]}}}"#;
         write_executable(
             &bin,
             "claude",
@@ -4116,7 +4173,7 @@ exit 1
             )
         };
         // A matching manifest cannot attest the older release-guard behavior.
-        for revision in [2, 3] {
+        for revision in [2, 3, 4] {
             write_executable(&runtime_dir, "agent-desktop", &report(revision));
             let old_path = write_reviewed_manifest(&ad_bin);
             let mut old: serde_json::Value = serde_json::from_slice(&std::fs::read(&old_path).unwrap()).unwrap();
@@ -4132,13 +4189,13 @@ exit 1
             assert!(!stale.computer_runtime.as_ref().unwrap().engine_available);
             assert!(!board.verified_capabilities_get().unwrap().computer_self_test_passed);
         }
-        let rebuilt = report(4);
+        let rebuilt = report(5);
         write_executable(&runtime_dir, "agent-desktop", &rebuilt);
         let manifest_path = write_reviewed_manifest(&ad_bin);
         let mismatch = verify();
         assert_eq!(row_of(&mismatch, "claude", CapabilityKind::ComputerUse).state, HarnessCapabilityState::Unverified);
         let mut manifest: serde_json::Value = serde_json::from_slice(&std::fs::read(&manifest_path).unwrap()).unwrap();
-        manifest["cf4PatchRevision"] = serde_json::json!(4);
+        manifest["cf4PatchRevision"] = serde_json::json!(5);
         manifest["features"] = features;
         std::fs::write(manifest_path, serde_json::to_vec(&manifest).unwrap()).unwrap();
         let re_verified = verify();
@@ -4221,6 +4278,102 @@ exit 1
         assert!(
             cu_locked.remediation.as_deref().unwrap_or("").contains("Unlock the Windows desktop"),
             "locked desktop must preserve honest remediation note: {cu_locked:?}"
+        );
+    }
+
+    /// Windows interactive processes launched from Explorer / Tauri / interactive Scheduled Tasks
+    /// often lack `SESSIONNAME`. When real `os-preflight` confirms `windows-interactive`, both the
+    /// Settings view (`is_headless` / `auth_browser_supported`) and member launches
+    /// (`launch_engine_and_desktop`) MUST treat the desktop as interactive instead of falling back
+    /// to `Session0` and silently stripping Computer Use from member terminals.
+    #[test]
+    fn windows_os_preflight_interactive_without_sessionname_enables_launch_and_view() {
+        use crate::desktop::agent_desktop::{AgentDesktopConfig, AgentDesktopEngine};
+        use crate::desktop::preflight::PreflightOverride;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let ad_bin = tmp.path().join("agent-desktop");
+        std::fs::write(&ad_bin, b"#!/bin/sh\nexit 0\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(&ad_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let manifest = ad_bin.with_file_name("agent-desktop.manifest.json");
+        let digest = {
+            use sha2::{Digest as _, Sha256};
+            let mut h = Sha256::new();
+            h.update(std::fs::read(&ad_bin).unwrap());
+            format!("{:x}", h.finalize())
+        };
+        std::fs::write(
+            &manifest,
+            serde_json::json!({
+                "schemaVersion": 1,
+                "cf4Reviewed": true,
+                "macLegacySweepRemoved": true,
+                "cf4PatchRevision": 5,
+                "features": ["safe-find-stdin", "target-verify", "contained-screenshot", "guarded-input"],
+                "sha256": digest,
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let env = Env::from_pairs([("USERPROFILE", tmp.path().to_string_lossy().as_ref())]);
+        assert!(is_headless("windows", &env), "raw env heuristic without SESSIONNAME stays conservative");
+
+        let preflight = PreflightOverride {
+            session_class: Some("windows-interactive".to_owned()),
+            accessibility_granted: Some(None),
+            screen_recording_granted: Some(None),
+            responsible_app: Some(Some("cf-host.exe".to_owned())),
+            evidence_level: Some("os-preflight".to_owned()),
+            relaunch_required: Some(false),
+            reason: Some(None),
+            remediation: Some(None),
+        };
+        let desktop = crate::desktop::DesktopService::with_adapter(Arc::new(AgentDesktopEngine::with_config(
+            AgentDesktopConfig {
+                binary_override: Some(ad_bin),
+                preflight_override: Some(preflight),
+                ..AgentDesktopConfig::default()
+            },
+        )));
+        let browser = BrowserService::new();
+        let browser_probe = browser.probe_in_env(&env);
+        let (engine, desktop_kind) = launch_engine_and_desktop("windows", &env, &desktop, &browser_probe, false);
+        assert_eq!(desktop_kind, DesktopSessionKind::Interactive);
+        assert_eq!(engine.computer, CapabilityEngineState::Ready);
+
+        let win_id = HostIdentity {
+            os: "windows".into(),
+            arch: "x86_64".into(),
+            hostname: "zeewin2".into(),
+            home_dir: tmp.path().to_string_lossy().into_owned(),
+            path_sep: r"\".into(),
+            ..mac_identity()
+        };
+        let snapshot = collect_host_scan(None, &browser, Some(&desktop), &win_id, &env, None);
+        let view = view_of(
+            HostCapabilitiesSettings {
+                browser_use: CapabilityMode::ConsensFlow,
+                computer_use: CapabilityMode::ConsensFlow,
+                revision: 1,
+            },
+            &win_id,
+            &env,
+            &snapshot,
+            None,
+            &[],
+        );
+        assert!(!view.is_headless, "os-preflight windows-interactive must not report headless");
+        assert!(view.auth_browser_supported, "os-preflight windows-interactive must allow auth browser");
+        let boot_env =
+            Env::from_pairs([("USERPROFILE", tmp.path().to_string_lossy().as_ref()), ("CF4_RUN_MODE", "boot")]);
+        assert!(
+            is_headless_for_runtime("windows", &boot_env, &snapshot.computer_runtime),
+            "CF4_RUN_MODE=boot must remain headless"
         );
     }
 }

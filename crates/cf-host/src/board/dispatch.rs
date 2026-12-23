@@ -1,4 +1,5 @@
 use super::*;
+use crate::desktop::board_bridge::desktop_needs_peer_pid;
 use cf_proto::HostErrorCode as Code;
 use member_link::route;
 
@@ -26,9 +27,12 @@ fn is_pure_ledger_mutation(call: &BoardCall) -> bool {
             | BoardCall::SpecsSet { .. }
             | BoardCall::ProjectSpecsSet { .. }
             | BoardCall::GlobalRulesSet { .. }
+            | BoardCall::DefaultTeamSet { .. }
+            | BoardCall::TeamApplyDefault { .. }
             | BoardCall::MemberChange { .. }
             | BoardCall::MemberTier { .. }
             | BoardCall::MemberAdd { .. }
+            | BoardCall::MembersAdd { .. }
             | BoardCall::Say { .. }
             | BoardCall::TaskNew { .. }
             | BoardCall::TaskAssign { .. }
@@ -242,7 +246,7 @@ fn used_for_another(op_id: &str) -> BoardError {
 
 /// Changes published only after the ledger commits.
 #[derive(Default)]
-struct Changes {
+pub(super) struct Changes {
     /// An immediate person Switch (`MemberSwitch` / `MemberSwitchNow`) detached under the
     /// turn whose outgoing terminal is stopped and synced off-turn before committing (`SW-01`).
     person_switch: Option<Box<lifecycle::TakenPersonSwitch>>,
@@ -250,6 +254,13 @@ struct Changes {
     /// completed off the board turn.
     start_person_switch: Option<Box<lifecycle::TakenPersonSwitch>>,
     quota_retries: Vec<cf_ledger::RetryAttempt>,
+    /// Members changed to another harness, each with its tasks that begin a new conversation there
+    /// ([`BoardRuntime::relaunch_moved`]).
+    moved_tasks: Vec<(i64, Vec<i64>)>,
+    /// Members taken off with their slot ([`BoardRuntime::clear_after_removal`]).
+    pub(super) removed: Vec<i64>,
+    /// Members whose terminals that failed to start may be tried again.
+    pub(super) rearmed: HashSet<i64>,
     /// A `task assign` of a task held for a usage or credit limit, given on through the hold's
     /// own stop (`QM-05`): one that waits for that stop is finished with the turn again.
     held: Option<super::held_assignment::HeldAsk>,
@@ -264,9 +275,9 @@ struct Changes {
     /// read ([`LivePane::rules_owed`]).
     rules_owed: bool,
     inbox: Option<InboxRead>,
-    /// A project whose change is announced only once it is committed with its receipt: a
-    /// question dismissed, a Counsel's draft revised.
-    touched_after_commit: Option<Project>,
+    /// The projects whose change is announced only once it is committed with its receipt: a
+    /// question dismissed, a Counsel's draft revised, the Default Team saved.
+    pub(super) touched_after_commit: Vec<Project>,
     /// Desktop revocations fenced under `self.turn` whose worker exit confirmation runs off-turn
     /// (`BCU-09`).
     desktop_revocations: Vec<crate::lease::DesktopRevocation>,
@@ -344,6 +355,9 @@ impl InboxRead {
             // What it is told of the team now, or that there is nothing to tell: news its hook
             // was offered before and did not hand on is old.
             live.team_offered = None;
+            live.announced = None;
+        } else {
+            live.telling.read_again();
         }
         live.session_used = true;
         live.has_read = true;
@@ -416,14 +430,19 @@ impl BoardRuntime {
         let own_task_ok =
             |task_id: &Option<String>| task_id.as_deref().is_none_or(|raw| parse_label('T', raw) == Some(own_blind.id));
         match call {
-            // Hard-deny RequestLogin for blind tasks regardless of target (Isolated OR Authenticated) (`m-5611`).
-            BoardCall::BrowserRun { action: cf_proto::BrowserAction::RequestLogin { .. }, .. } => deny(),
+            // Browser Use and Computer Use are the same for a blind task as for any other: what
+            // they are set to on this host decides, not the board's isolation of its records.
             BoardCall::Inbox
             | BoardCall::Started
+            | BoardCall::MidTurnCheck
             | BoardCall::RoleBrief
             | BoardCall::Show { .. }
             | BoardCall::NativeSpecGet { .. }
-            | BoardCall::BrowserRun { target: cf_proto::BrowserTarget::Isolated, .. } => Ok(Some(own_blind)),
+            | BoardCall::BrowserRun { .. }
+            | BoardCall::BrowserDiagnose { .. }
+            | BoardCall::DesktopRun { .. }
+            | BoardCall::DesktopStatus
+            | BoardCall::DesktopDone => Ok(Some(own_blind)),
             BoardCall::TaskShow { task_id } | BoardCall::Ask { task_id, .. } => {
                 if !own_task_ok(task_id) {
                     return deny();
@@ -487,6 +506,9 @@ impl BoardRuntime {
             | BoardCall::SpecsFile { .. }
             | BoardCall::GlobalRulesGet
             | BoardCall::GlobalRulesSet { .. }
+            | BoardCall::DefaultTeamGet
+            | BoardCall::DefaultTeamSet { .. }
+            | BoardCall::TeamApplyDefault { .. }
             | BoardCall::ProjectStart { .. }
             | BoardCall::ProjectRename { .. }
             | BoardCall::ProjectDescribe { .. }
@@ -502,6 +524,7 @@ impl BoardRuntime {
             | BoardCall::ProjectArchive
             | BoardCall::ProjectRestore
             | BoardCall::MemberAdd { .. }
+            | BoardCall::MembersAdd { .. }
             | BoardCall::MemberChange { .. }
             | BoardCall::MemberSwitch { .. }
             | BoardCall::MemberSwitchNow { .. }
@@ -523,11 +546,6 @@ impl BoardRuntime {
             | BoardCall::MessageRevise { .. }
             | BoardCall::MessageDecline { .. }
             | BoardCall::CounselCopy { .. }
-            | BoardCall::BrowserRun { target: cf_proto::BrowserTarget::Authenticated, .. }
-            | BoardCall::BrowserDiagnose { .. }
-            | BoardCall::DesktopRun { .. }
-            | BoardCall::DesktopStatus
-            | BoardCall::DesktopDone
             | BoardCall::NativeSpecList { .. }
             | BoardCall::NativeSpecExport { .. }
             | BoardCall::NativeSpecCreate { .. }
@@ -658,7 +676,7 @@ impl BoardRuntime {
     }
 
     /// Returns `true` when `task_id` names a persisted blind task (`tasks.blind == Some(true)`).
-    pub(super) fn key_is_blind_task(&self, task_id: Option<i64>) -> bool {
+    pub(crate) fn key_is_blind_task(&self, task_id: Option<i64>) -> bool {
         task_id.is_some_and(|tid| self.board.ledger().task(tid).ok().flatten().is_some_and(|t| t.blind == Some(true)))
     }
 
@@ -926,13 +944,19 @@ impl BoardRuntime {
                         | BoardCall::MemberSwitchNow { .. }
                         | BoardCall::MemberChange { .. }
                         | BoardCall::MemberAdd { .. }
+                        | BoardCall::MembersAdd { .. }
+                        | BoardCall::DefaultTeamGet
+                        | BoardCall::DefaultTeamSet { .. }
+                        | BoardCall::TeamApplyDefault { .. }
                         | BoardCall::ProjectStart { .. }
                 )
             {
-                let reason = if matches!(call, BoardCall::ProjectStart { .. }) {
-                    "only the person may start a project"
-                } else {
-                    "only the person may change or retry a team member"
+                let reason = match call {
+                    BoardCall::ProjectStart { .. } => "only the person may start a project",
+                    BoardCall::DefaultTeamGet
+                    | BoardCall::DefaultTeamSet { .. }
+                    | BoardCall::TeamApplyDefault { .. } => "only the person may use the Default Team",
+                    _ => "only the person may change or retry a team member",
                 };
                 return Err(BoardError::NotAllowed(reason.into()));
             }
@@ -958,9 +982,6 @@ impl BoardRuntime {
         }
         let is_browser_call = matches!(call, BoardCall::BrowserRun { .. } | BoardCall::BrowserDiagnose { .. });
         if is_browser_call {
-            if matches!(&caller, Caller::Member(member) if member.role.is_counsel()) {
-                return Err(BoardError::NotAllowed("Counsel is read-only and cannot invoke browser tools".to_owned()));
-            }
             if let Caller::Member(member) = &caller {
                 let key = self.key_of_caller(member);
                 let has_live = self.slots().get(&key).and_then(|slot| slot.live.as_ref()).is_some();
@@ -984,40 +1005,16 @@ impl BoardRuntime {
             let reply = self.handle_browser_call(&caller, validated_run_gen, &in_project, call)?;
             return Ok((caller, reply));
         }
-        let is_desktop_call =
-            matches!(call, BoardCall::DesktopRun { .. } | BoardCall::DesktopStatus | BoardCall::DesktopDone);
-        if is_desktop_call {
+        if matches!(call, BoardCall::DesktopRun { .. } | BoardCall::DesktopStatus | BoardCall::DesktopDone) {
             if bound.is_some() {
                 return Err(BoardError::NotAllowed(
                     "desktop tools are isolated from the member MCP connection; use the local cf4 desktop CLI"
                         .to_owned(),
                 ));
             }
-            if matches!(&caller, Caller::Member(member) if member.role.is_counsel()) {
-                return Err(BoardError::NotAllowed("Counsel is read-only and cannot invoke desktop tools".to_owned()));
-            }
-            if let Caller::Member(member) = &caller {
-                let key = self.key_of_caller(member);
-                let has_live = self.slots().get(&key).and_then(|slot| slot.live.as_ref()).is_some();
-                if !has_live {
-                    return Err(BoardError::Refused(format!(
-                        "{}'s terminal is gone: what was asked from it is not carried out",
-                        member.name
-                    )));
-                }
-            }
-            // Dispatch desktop actions completely OUTSIDE `self.turn` so slow desktop operations
-            // never block `Stop` or concurrent board calls, and skip receipts/replay, session
-            // proofs, `rearm_failed_starts`, `touched`, and `wake.notify_one()` (`BCU-09`).
-            drop(auth);
-            let in_project = self.project_for(&caller, project)?;
-            if in_project.archived {
-                return Err(BoardError::Refused(
-                    "this project is archived: desktop tools cannot run on an archived project".to_owned(),
-                ));
-            }
-            let reply = self.handle_desktop(&caller, pass, validated_run_gen, None, &in_project, call)?;
-            return Ok((caller, reply));
+            // Agents reach the desktop only through `call_for_desktop`, which holds the caller's
+            // OS-verified peer PID. No call on this path has one (`BCU-09`).
+            return Err(desktop_needs_peer_pid());
         }
         let looks = only_looks(&call);
         let is_explicit_task_read = matches!(call, BoardCall::Show { .. } | BoardCall::TaskShow { .. });
@@ -1051,6 +1048,7 @@ impl BoardRuntime {
         // subprocesses and disk checks never stall concurrent board calls.
         let prefetched = self.prefetch_models(&caller, project, &call);
         let pre_convs = self.prefetch_conversations(&caller, project, &call);
+        self.copy_before_leaving_harness(&caller, project, &call);
         let imports = self.prepare_imports(&caller, project, &call);
         // A pre-turn refusal of a call that carries an `op_id`, held until the receipt is looked
         // at again under `self.turn`: the first try of the same call may hold the turn still.
@@ -1249,7 +1247,6 @@ impl BoardRuntime {
         // An approval refused (of a draft revised since it was read, or one already sent) sends
         // nothing: its project's failed starts are rearmed only once it is saved (`T-669`).
         let approving = matches!(call, BoardCall::MessageApprove { .. });
-        let mut rearm_after_commit: Option<HashSet<i64>> = None;
         let execute = |changes: &mut Changes| -> Result<BoardReply, BoardError> {
             // Socket cancellation is independent of the turn, including while
             // waiting to enter the ledger transaction.
@@ -1269,39 +1266,15 @@ impl BoardRuntime {
                     }
                     let dir = self.project_folder(&dir)?;
                     imports.check_dir(&dir)?;
-                    let mut checked = Vec::with_capacity(members.len());
-                    let mut model_names = Vec::with_capacity(members.len());
-                    for member in members {
-                        cf_engine::require_selectable_role(member.role)?;
-                        self.known_harness(&member.harness)?;
-                        // Any board already in the folder is another one.
-                        self.check_latest_in_shared_folder(&dir, None, &member.harness, &member.args)
-                            .map_err(|why| refused(format!("{}: {why}", member.name)))?;
-                        let (model, effort, model_name) = self
-                            .checked(
-                                &member.harness,
-                                member.model.as_deref(),
-                                member.effort.as_deref(),
-                                member.read.as_deref(),
-                                None,
-                                prefetched.get(&member.harness),
-                            )
-                            .map_err(|why| match why {
-                                BoardError::Refused(why) => refused(format!("{}: {why}", member.name)),
-                                other => other,
-                            })?;
-                        model_names.push(model_name);
-                        checked.push(cf_proto::board::MemberSpec { model, effort, ..member });
-                    }
-                    let members = checked;
-                    let passes: Vec<String> = members.iter().map(|_| format!("s-{}", Uuid::new_v4())).collect();
+                    // Any board already in the folder is another one.
+                    let hires = self.checked_hires(&dir, None, members, &prefetched)?;
                     let (mut project, added) = self.board.project_start_with_sessions(
                         &caller,
                         &dir,
                         name.as_deref(),
-                        &members,
-                        &passes,
-                        &model_names,
+                        &hires.members,
+                        &hires.passes,
+                        &hires.model_names,
                         &imports.seats,
                     )?;
                     if let Some(override_specs) = specs.filter(|s| !s.is_empty()) {
@@ -1413,6 +1386,16 @@ impl BoardRuntime {
                         self.notify_global_rules_changed(&before.rules, &after.rules, &mut changes.briefs)?;
                     Ok(BoardReply::GlobalRules { settings: global_rules_view(after), notified })
                 }
+                BoardCall::DefaultTeamGet => {
+                    let team = self.board.default_team(&caller)?;
+                    Ok(BoardReply::DefaultTeam {
+                        members: team.as_ref().map(team::default_specs),
+                        revision: team.as_ref().map(cf_ledger::DefaultTeam::revision),
+                    })
+                }
+                BoardCall::DefaultTeamSet { expected_revision, members } => {
+                    self.default_team_save(&caller, expected_revision.as_deref(), &members, &prefetched, changes)
+                }
                 other => {
                     let named = project.map(str::to_owned);
                     let project = self.project_for(&caller, named.as_deref())?;
@@ -1445,7 +1428,7 @@ impl BoardRuntime {
                         let member_ids: HashSet<i64> =
                             self.board.ledger().members(project.id)?.into_iter().map(|member| member.id).collect();
                         if approving {
-                            rearm_after_commit = Some(member_ids);
+                            changes.rearmed = member_ids;
                         } else {
                             self.rearm_failed_starts(&member_ids);
                         }
@@ -1472,7 +1455,7 @@ impl BoardRuntime {
                     } else if dismissing || revising || guarded || recovery {
                         // Publish the new unread count, or the draft's new text, only once its
                         // receipt is saved.
-                        changes.touched_after_commit = Some(project);
+                        changes.touched_after_commit.push(project);
                     } else if !looks && !mutating_memory {
                         self.touched(&project);
                     }
@@ -1617,16 +1600,17 @@ impl BoardRuntime {
         if guarded && bound.is_none_or(|scope| self.check_member_line(scope, pass).is_ok()) {
             hear_session();
         }
-        // The approval and its receipt are saved. Rearmed before the turn is released, so the
-        // pass it wakes may start a terminal that had given up, to bring the draft.
-        if let Some(member_ids) = rearm_after_commit {
-            self.rearm_failed_starts(&member_ids);
-        }
+        // The change and its receipt are saved. Rearmed before the turn is released, so the
+        // pass it wakes may start a terminal that had given up, to bring an approved draft say.
+        self.rearm_failed_starts(&changes.rearmed);
         if let Some(read) = changes.inbox {
             read.committed(self, matches!(reply, BoardReply::Inbox { again: true, .. }), bound.is_some());
         }
-        if let Some(project) = changes.touched_after_commit {
-            self.touched(&project);
+        for member_id in changes.removed {
+            changes.desktop_revocations.push(self.clear_after_removal(member_id));
+        }
+        for project in &changes.touched_after_commit {
+            self.touched(project);
         }
         self.briefs_changed(changes.briefs);
         // A process may only start after the entire claim and its receipt commit.
@@ -1634,6 +1618,10 @@ impl BoardRuntime {
             let key = PaneKey { member: attempt.member_id, task: attempt.task_id };
             let checked = pre_convs.get(&key).cloned();
             self.launch_retry(attempt, checked);
+        }
+        for (member_id, tasks) in changes.moved_tasks {
+            self.relaunch_moved(member_id, &tasks);
+            self.show_member_again(&mut reply, member_id, receipt_key.as_ref());
         }
         if let Some((proj, coord_name)) = post_commit_start {
             // Start newly hired standing seats AFTER SQLite commit so no process spawn ever runs
@@ -1643,19 +1631,20 @@ impl BoardRuntime {
                     if member.standing() {
                         self.start_added(&member, &imports);
                         self.touched(&proj);
-                        if let BoardReply::Member { member: shown } = &mut reply {
-                            *shown = self.member_view(&member, Viewer::Person)?;
-                            if let Some((scope, id, digest)) = &receipt_key {
-                                let json = serde_json::to_string(&reply).map_err(|e| refused(e.to_string()))?;
-                                self.board.ledger().operation_receipt_update_reply(scope, id, digest, &json)?;
-                            }
-                        }
+                        self.show_member_again(&mut reply, member.id, receipt_key.as_ref());
                     }
                 }
             }
         }
         if task_given_step {
             self.board.step("a task given, not yet answered");
+        }
+        if !changes.desktop_revocations.is_empty() {
+            self.off_turn(&mut _turn, || {
+                for revocation in changes.desktop_revocations {
+                    revocation.wait_sync(Some(&self.rt));
+                }
+            });
         }
         // Its receipt is saved: the `op_id` is given up while the turn is still held.
         drop(claim);
@@ -1668,6 +1657,30 @@ impl BoardRuntime {
             self.wake.notify_one();
         }
         Ok((caller, reply))
+    }
+
+    /// Shows a member as it is once what its call's commit let be started is, in the reply to that
+    /// call and in its receipt. The change stands: a view that fails leaves both as they were.
+    fn show_member_again(&self, reply: &mut BoardReply, member_id: i64, receipt: Option<&(String, String, String)>) {
+        let shown = match reply {
+            BoardReply::Member { member } | BoardReply::MemberChanged { member } => std::slice::from_mut(member),
+            BoardReply::Members { members } => members,
+            _ => return,
+        };
+        let ledger = self.board.ledger();
+        let again = || -> Result<Option<cf_proto::MemberView>, BoardError> {
+            ledger.member(member_id)?.map(|member| self.member_view(&member, Viewer::Person)).transpose()
+        };
+        let now = match again() {
+            Ok(now) => now,
+            Err(error) => return tracing::warn!(member = member_id, %error, "could not show the member again"),
+        };
+        let Some(now) = now else { return };
+        let Some(shown) = shown.iter_mut().find(|shown| shown.name == now.name) else { return };
+        *shown = now;
+        if let (Some((scope, id, digest)), Ok(json)) = (receipt, serde_json::to_string(reply)) {
+            warn_err("receipt_member_again", ledger.operation_receipt_update_reply(scope, id, digest, &json));
+        }
     }
 
     /// Before `execute` checks `start_blocked` / `ends_unconfirmed` on explicit person recovery
@@ -1778,6 +1791,44 @@ impl BoardRuntime {
             }
             _ => {}
         }
+    }
+
+    /// Changes what a member runs on, with everything that follows from it: what becomes of its
+    /// tasks under way is [`Board::member_change_with_stuck`]'s to say, and those that begin again
+    /// on another harness are started there once the change is committed. What waits in line is the
+    /// caller's to give, once its whole change is made.
+    pub(super) fn change_member(
+        &self,
+        caller: &Caller,
+        project: &Project,
+        name: &str,
+        new_name: Option<&str>,
+        runs: &cf_engine::Runs<'_>,
+        changes: &mut Changes,
+    ) -> Result<Member, BoardError> {
+        let board = &self.board;
+        let was = board.ledger().member_by_name(project.id, name)?;
+        let stuck = was.as_ref().map(|was| self.stuck_tasks(was)).transpose()?.unwrap_or_default();
+        let (member, moved) = board.member_change_with_stuck(caller, project, name, new_name, runs, Some(&stuck))?;
+        if !moved.is_empty() {
+            changes.moved_tasks.push((member.id, moved));
+        }
+        // The later of the two acts stands: a Switch that waited is not done, where what the
+        // member runs on was changed (a Save of its name alone is no such change). Changing
+        // harness/model/effort also clears any active cooldown (`TEAM-34`).
+        let on = |member: &Member| (member.harness.clone(), self.runs_on(member));
+        if was.as_ref().map(on) != Some(on(&member)) {
+            board.ledger().switch_clear(member.id)?;
+            if let Some(slot) = self.slots().get_mut(&PaneKey::own(member.id)) {
+                if slot.person_switch.as_ref().is_some_and(|ps| !ps.waiting) {
+                    slot.person_switch = None;
+                }
+            }
+            board.ledger().member_cooldown_clear(member.id)?;
+            self.error_streaks.clear(member.id);
+        }
+        self.change_when_at_rest(&member);
+        Ok(member)
     }
 
     /// The person's act lets these members' terminals that failed to start be tried again
@@ -1933,7 +1984,13 @@ impl BoardRuntime {
             | BoardCall::SpecsGet
             | BoardCall::SpecsSet { .. }
             | BoardCall::GlobalRulesGet
-            | BoardCall::GlobalRulesSet { .. } => Err(refused("this call is not about one project")),
+            | BoardCall::GlobalRulesSet { .. }
+            | BoardCall::DefaultTeamGet
+            | BoardCall::DefaultTeamSet { .. } => Err(refused("this call is not about one project")),
+            BoardCall::TeamApplyDefault { slots } => {
+                self.default_team_apply(caller, project, slots.as_deref(), prefetched, changes)
+            }
+            BoardCall::MembersAdd { members } => self.members_add(caller, project, members, prefetched),
             BoardCall::ProjectRename { name } => Ok(BoardReply::ProjectRenamed {
                 project: self.project_shown(&board.project_rename(caller, project, &name)?, caller),
                 was: project.name.clone(),
@@ -2089,24 +2146,8 @@ impl BoardRuntime {
                     model_name: model_name.as_deref(),
                     args: &args,
                 };
-                let before = was.as_ref().map(|was| (was.harness.clone(), self.runs_on(was)));
-                let member = board.member_change_runs_named(caller, project, &name, new_name.as_deref(), &runs)?;
-                // The later of the two acts stands: a Switch that waited is not done, where
-                // what the member runs on was changed (a Save of its name alone is no such
-                // change). Changing harness/model/effort also clears any active cooldown
-                // (`TEAM-34`).
-                let runs_changed = before != Some((member.harness.clone(), self.runs_on(&member)));
-                if runs_changed {
-                    board.ledger().switch_clear(member.id)?;
-                    if let Some(slot) = self.slots().get_mut(&PaneKey::own(member.id)) {
-                        if slot.person_switch.as_ref().is_some_and(|ps| !ps.waiting) {
-                            slot.person_switch = None;
-                        }
-                    }
-                    warn_err("clear_cooldown_change", board.clear_cooldown(member.id));
-                    self.error_streaks.clear(member.id);
-                }
-                self.change_when_at_rest(&member);
+                let member = self.change_member(caller, project, &name, new_name.as_deref(), &runs, changes)?;
+                warn_err("dispatch_change", board.dispatch_all_free_slots(project.id));
                 Ok(BoardReply::MemberChanged { member: self.member_view(&member, Viewer::Person)? })
             }
             BoardCall::History { of, page, find, tools, before, limit, message_id, participant, dialogue } => {
@@ -2266,6 +2307,12 @@ impl BoardRuntime {
                 let runs = self.runs_on(member);
                 let model = runs.model_name.as_deref().or(runs.model.as_deref());
                 let effort = runs.effort.as_deref();
+                // A task's is shown on what it goes on on, not on what its member was changed to.
+                let active_runs: Vec<RunsOn> = active_convs
+                    .iter()
+                    .map(|active| PaneKey { member: member.id, task: active.task_id })
+                    .map(|key| self.runs_on(&self.member_at(member, key)))
+                    .collect();
                 let currents: Vec<crate::history::Current<'_>> = if active_convs.is_empty() {
                     if member.standing() {
                         vec![crate::history::Current {
@@ -2282,11 +2329,12 @@ impl BoardRuntime {
                 } else {
                     active_convs
                         .iter()
-                        .map(|active| crate::history::Current {
+                        .zip(&active_runs)
+                        .map(|(active, runs)| crate::history::Current {
                             harness: active.harness.as_str(),
                             name: Some(active.name.as_str()),
-                            model,
-                            effort,
+                            model: runs.model_name.as_deref().or(runs.model.as_deref()),
+                            effort: runs.effort.as_deref(),
                             began_at_ms: active.began_at_ms,
                             task_id: active.task_id,
                         })
@@ -2458,41 +2506,21 @@ impl BoardRuntime {
             }),
             BoardCall::MemberRemove { name } => {
                 let gone = board.member_remove(caller, project, &name)?;
-                // What its terminals left on the screen goes with it, and all grants are revoked.
-                let now = self.board.now();
-                changes.desktop_revocations.push(self.desktop.fence_member(gone.id, None, "member removed"));
-                warn_err("revoke_member_grants", board.ledger().run_grant_revoke_all_for_member(gone.id, now));
-                self.end_panes_of(gone.id);
-                self.forget_slots_of(gone.id);
+                changes.desktop_revocations.push(self.clear_after_removal(gone.id));
                 Ok(BoardReply::MemberRemoved { name: gone.name })
             }
             BoardCall::MemberAdd { name, role, tier, harness, model, effort, read, args, session_id: _ } => {
                 imports.check_dir(&project.dir)?;
-                cf_engine::require_selectable_role(role)?;
-                self.known_harness(&harness)?;
-                self.check_latest_in_shared_folder(&project.dir, Some(project.id), &harness, &args)
-                    .map_err(|why| refused(format!("{name}: {why}")))?;
-                let (model, effort, model_name) = self.checked(
-                    &harness,
-                    model.as_deref(),
-                    effort.as_deref(),
-                    read.as_deref(),
-                    None,
-                    prefetched.get(&harness),
-                )?;
+                let member = cf_proto::board::MemberSpec { name, role, harness, model, effort, read, args, tier };
+                let (member, model_name) = self.checked_hire(&project.dir, Some(project.id), member, prefetched)?;
                 let pass = format!("s-{}", Uuid::new_v4());
-                let runs = cf_engine::Runs {
-                    harness: &harness,
-                    model: model.as_deref(),
-                    effort: effort.as_deref(),
-                    model_name: model_name.as_deref(),
-                    args: &args,
-                };
+                let runs = cf_engine::Runs::of_spec(&member, model_name.as_deref());
+                let name = &member.name;
                 let member = match imports.seats.first() {
                     Some((_, session)) => {
-                        board.member_add_with_session(caller, project, &name, role, tier, &runs, &pass, session)?
+                        board.member_add_with_session(caller, project, name, role, tier, &runs, &pass, session)?
                     }
-                    None => board.member_add_runs(caller, project, &name, role, tier, &runs, &pass)?,
+                    None => board.member_add_runs(caller, project, name, role, tier, &runs, &pass)?,
                 };
                 Ok(BoardReply::Member { member: self.member_view(&member, Viewer::Person)? })
             }
@@ -2756,8 +2784,9 @@ impl BoardRuntime {
             // team that terminal has not been told, given and kept as offered; then, once its hook
             // handed it to the turn, told (`BCC-05`). A team change wakes nobody: an idle seat is
             // told with its next turn, whatever changed meanwhile, at once. The session it names
-            // was heard above, with the call: a `/clear` or `/new` first (`on_session_switched`).
-            BoardCall::TeamNews { told } => {
+            // was heard above, with the call: a `/clear` or `/new` first (`on_session_switched`). A
+            // session just compacted is told anew as one begun anew is ([`TerminalSlot::compacted`]).
+            BoardCall::TeamNews { told, compacted, role_given } => {
                 let Caller::Member(member) = caller else {
                     return Err(BoardError::NotAllowed("team news is for a team member's own terminal".to_owned()));
                 };
@@ -2774,12 +2803,13 @@ impl BoardRuntime {
                     // The brief its session was given, if any. One not given it as it is now is told
                     // to read it before it acts on the turn, at each turn until it has it, with
                     // news of its team or with none.
-                    let state = self
-                        .slots()
-                        .get(&key)
-                        .filter(|slot| own(slot))
-                        .and_then(|slot| slot.live.as_ref())
-                        .map(|live| (live.briefed.then_some(live.brief_revision), live.supports_mcp));
+                    let state = self.slots().get_mut(&key).filter(|slot| own(slot)).and_then(|slot| {
+                        if compacted {
+                            slot.compacted(role_given, |harness| self.drops_role_when_compacted(harness));
+                        }
+                        let live = slot.live.as_ref()?;
+                        Some((live.briefed.then_some(live.brief_revision), live.supports_mcp))
+                    });
                     let Some((given, supports_mcp)) = state else { return Ok(nothing) };
                     let read_first = given.is_none().then(|| text::read_role_brief_first(channel_of(supports_mcp)));
                     let news = self.team_news(project, member, key, given);
@@ -2817,6 +2847,13 @@ impl BoardRuntime {
                 }
                 Ok(nothing)
             }
+            // Between the tool calls of a turn: how many messages wait, and no more (`m-8191`).
+            BoardCall::MidTurnCheck => match caller {
+                Caller::Member(member) => self.waits_mid_turn(member, pass),
+                Caller::Person => Err(BoardError::NotAllowed(
+                    "what waits in a turn is for a team member's own terminal to ask".to_owned(),
+                )),
+            },
             BoardCall::Say { to, body, task_id } => {
                 let tid = task_id.as_deref().map(Self::task_id).transpose()?;
                 match board.say_or_tell(caller, project, &to, &body, tid)? {
@@ -3133,8 +3170,8 @@ impl BoardRuntime {
                 Ok(BoardReply::LogPage { messages, has_more })
             }
             BoardCall::Inbox => {
-                // A member is brought one message a turn (a coordinator, a member's notes
-                // about one task with that task's result after them, together: `T-415`).
+                // A member is brought one message a turn (the team's notes about one task,
+                // with that task's result after them, together: `T-415`).
                 // One that has read in this turn and asks again is brought nothing more for
                 // now, and told how many wait: an agent that reads until nothing is left
                 // would have the lot in one turn.
@@ -3505,11 +3542,8 @@ impl BoardRuntime {
                     .map(|grant| grant.run_gen);
                 self.handle_browser_call(caller, run_gen, project, call)
             }
-            call @ (BoardCall::DesktopRun { .. } | BoardCall::DesktopStatus | BoardCall::DesktopDone) => {
-                let run_gen = pass
-                    .and_then(|token| self.board.ledger().run_grant_lookup(token).ok().flatten())
-                    .map(|grant| grant.run_gen);
-                self.handle_desktop(caller, pass, run_gen, None, project, call)
+            BoardCall::DesktopRun { .. } | BoardCall::DesktopStatus | BoardCall::DesktopDone => {
+                Err(desktop_needs_peer_pid())
             }
             call @ (BoardCall::NativeSpecList { .. }
             | BoardCall::NativeSpecGet { .. }

@@ -6,14 +6,16 @@ import type { HostIdentityInfo } from "../../host/link";
 import { Dialog } from "../parts";
 import { QUOTA_THRESHOLDS_CAPABILITY, type QuotaStatusState } from "../useQuotaStatus";
 import { CapabilitiesSection, type SaveState } from "./CapabilitiesSection";
+import { DefaultTeamSection } from "./DefaultTeamSection";
 import { GlobalRulesSection, useGlobalRules } from "./GlobalRulesSection";
 import { QuotaSection } from "./QuotaSection";
 
 /** A section of the app's settings. */
-export type SettingsSection = "rules" | "capabilities" | "quota";
+export type SettingsSection = "rules" | "defaultTeam" | "capabilities" | "quota";
 
 const SECTIONS: ReadonlyArray<{ id: SettingsSection; title: string }> = [
   { id: "rules", title: "Global rules" },
+  { id: "defaultTeam", title: "Default team" },
   { id: "capabilities", title: "Capabilities" },
   { id: "quota", title: "Quota" },
 ];
@@ -98,11 +100,15 @@ export function AppSettingsDialog({
   }
 
   const rules = useGlobalRules(bridge, supported);
-  const unsaved = rules.dirty.length;
+  const rulesUnsaved = rules.dirty.length;
+  const [defaultTeamUnsaved, setDefaultTeamUnsaved] = useState(0);
+  const unsaved = rulesUnsaved + defaultTeamUnsaved;
+  const [defaultTeamSave, setDefaultTeamSave] = useState<SaveState>("idle");
   const [capabilitiesSave, setCapabilitiesSave] = useState<SaveState>("idle");
   const [quotaSave, setQuotaSave] = useState<SaveState>("idle");
   const saves: Record<SettingsSection, SaveState> = {
     rules: rules.busy ? "saving" : rules.refusal !== null ? "refused" : "idle",
+    defaultTeam: defaultTeamSave,
     capabilities: capabilitiesSave,
     quota: quotaSave,
   };
@@ -222,7 +228,11 @@ export function AppSettingsDialog({
       ) : leaving === "ask" && unsaved > 0 && !pending ? (
         <div className="settings-leave" role="alert">
           <span>
-            {unsaved} global rules {unsaved === 1 ? "block is" : "blocks are"} edited and not saved.
+            {rulesUnsaved > 0 && defaultTeamUnsaved > 0
+              ? `Global rules (${rulesUnsaved}) and Default team (${defaultTeamUnsaved}) have unsaved changes.`
+              : rulesUnsaved > 0
+                ? `${rulesUnsaved} global rules ${rulesUnsaved === 1 ? "block is" : "blocks are"} edited and not saved.`
+                : `Default team has ${defaultTeamUnsaved} unsaved ${defaultTeamUnsaved === 1 ? "slot change" : "slot changes"}.`}
           </span>
           <button
             type="button"
@@ -230,7 +240,9 @@ export function AppSettingsDialog({
             autoFocus
             onClick={() => {
               setLeaving(null);
-              setSection("rules");
+              if (section === "rules" && rulesUnsaved > 0) return;
+              if (section === "defaultTeam" && defaultTeamUnsaved > 0) return;
+              setSection(rulesUnsaved > 0 ? "rules" : "defaultTeam");
             }}
           >
             Keep editing
@@ -266,13 +278,34 @@ export function AppSettingsDialog({
             onClick={() => setSection(one.id)}
           >
             {one.title}
-            {one.id === "rules" && unsaved > 0 ? <span className="settings-tab-flag">{unsaved} unsaved</span> : null}
+            {one.id === "rules" && rulesUnsaved > 0 ? <span className="settings-tab-flag">{rulesUnsaved} unsaved</span> : null}
+            {one.id === "defaultTeam" && defaultTeamUnsaved > 0 ? (
+              <span className="settings-tab-flag">{defaultTeamUnsaved} unsaved</span>
+            ) : null}
           </button>
         ))}
       </div>
 
       <div className="settings-tabpanel" role="tabpanel" id="settings-panel-rules" aria-labelledby="settings-tab-rules" hidden={section !== "rules"}>
         <GlobalRulesSection model={rules} supported={supported} connected={connected} hostLabel={hostLabel} onOpenMachineSettings={openMachineSettings} />
+      </div>
+      <div
+        className="settings-tabpanel"
+        role="tabpanel"
+        id="settings-panel-defaultTeam"
+        aria-labelledby="settings-tab-defaultTeam"
+        hidden={section !== "defaultTeam"}
+      >
+        {shown.has("defaultTeam") ? (
+          <DefaultTeamSection
+            bridge={bridge}
+            connected={connected}
+            hostLabel={hostLabel}
+            onDirtyCount={setDefaultTeamUnsaved}
+            onSaveState={setDefaultTeamSave}
+            onSaid={onSaid}
+          />
+        ) : null}
       </div>
       <div
         className="settings-tabpanel"

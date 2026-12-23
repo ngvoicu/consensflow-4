@@ -10,6 +10,7 @@ import type { GlobalRulesView } from "./GlobalRulesView";
 import type { HarnessView } from "./HarnessView";
 import type { HistoryItemView } from "./HistoryItemView";
 import type { KeptTask } from "./KeptTask";
+import type { MemberSpec } from "./MemberSpec";
 import type { MemberView } from "./MemberView";
 import type { MemorySavedAck } from "./MemorySavedAck";
 import type { MemorySearchHit } from "./MemorySearchHit";
@@ -62,7 +63,7 @@ all_ended: boolean, } | { "reply": "memberRemoved", name: string, } | { "reply":
  * Transient send-time indicator that the recipient was mid-turn (`Hold::Working`),
  * so the message is queued until the current turn ends or before finish (`ITCS-01`).
  */
-queued_while_working?: boolean, } | { "reply": "forYou", messages: Array<MessageView>, } | { "reply": "heard" } | { "reply": "teamNews", news?: string, revision?: string, } | { "reply": "logPage", messages: Array<MessageView>, has_more: boolean, } | { "reply": "inbox", messages: Array<MessageView>, 
+queued_while_working?: boolean, } | { "reply": "forYou", messages: Array<MessageView>, } | { "reply": "heard" } | { "reply": "teamNews", news?: string, revision?: string, } | { "reply": "midTurn", count: number, } | { "reply": "logPage", messages: Array<MessageView>, has_more: boolean, } | { "reply": "inbox", messages: Array<MessageView>, 
 /**
  * The member's place on the board, given with the first read of a pane whose harness
  * could not be handed it at launch.
@@ -88,4 +89,4 @@ again: boolean, } | { "reply": "accept", task: TaskView, } | { "reply": "taskCan
 /**
  * Each standing member told to read its role brief again (`<project-slug>/@<member>`).
  */
-notified?: Array<string>, } | { "reply": "screen", member: string, task?: string, text: string, } | { "reply": "memorySearch", hits: Array<MemorySearchHit>, total_matched: number, truncated: boolean, } | { "reply": "memorySaved", saved: MemorySavedAck, } | { "reply": "memoryWithdrawn", withdrawn: MemoryWithdrawnAck, } | { "reply": "browserAction", result: BrowserActionResult, } | { "reply": "browserDiagnostic", result: BrowserDiagnosticResult, } | { "reply": "desktopRun", result: DesktopReply, } | { "reply": "desktopStatus", snapshot: DesktopLeaseSnapshot, availability?: DesktopAvailability, } | { "reply": "desktopDone", snapshot: DesktopLeaseSnapshot, } | { "reply": "nativeSpecs", specs: Array<NativeSpecSummary>, } | { "reply": "nativeSpec", spec: NativeSpecView, } | { "reply": "nativeSpecExport", bundle: SpecExportBundle, } | { "reply": "quotaRetries", requested: number, };
+notified?: Array<string>, } | { "reply": "defaultTeam", members: Array<MemberSpec> | null, revision: string | null, } | { "reply": "defaultTeamSaved", members: Array<MemberSpec>, revision: string, updated_projects: Array<string>, } | { "reply": "members", members: Array<MemberView>, } | { "reply": "screen", member: string, task?: string, text: string, } | { "reply": "memorySearch", hits: Array<MemorySearchHit>, total_matched: number, truncated: boolean, } | { "reply": "memorySaved", saved: MemorySavedAck, } | { "reply": "memoryWithdrawn", withdrawn: MemoryWithdrawnAck, } | { "reply": "browserAction", result: BrowserActionResult, } | { "reply": "browserDiagnostic", result: BrowserDiagnosticResult, } | { "reply": "desktopRun", result: DesktopReply, } | { "reply": "desktopStatus", snapshot: DesktopLeaseSnapshot, availability?: DesktopAvailability, } | { "reply": "desktopDone", snapshot: DesktopLeaseSnapshot, } | { "reply": "nativeSpecs", specs: Array<NativeSpecSummary>, } | { "reply": "nativeSpec", spec: NativeSpecView, } | { "reply": "nativeSpecExport", bundle: SpecExportBundle, } | { "reply": "quotaRetries", requested: number, };

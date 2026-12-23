@@ -44,6 +44,7 @@ const board = (blocked: boolean): BoardView => ({
   members: [worker(blocked)],
   tasks: [],
   unreadForYou: 0,
+  defaultTeamDiffering: [],
   change: 1,
 });
 

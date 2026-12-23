@@ -2,22 +2,21 @@
 //! blocking validation waits behind launch. No route back to legacy request dispatch.
 
 use super::*;
-use crate::board::{BoundMember, LinkConn};
+use crate::board::{agent_reads_reply, BoundMember, LinkConn};
 use cf_proto::HostErrorCode as Code;
 
 pub(super) fn refusal(code: Code) -> HostResponse {
     HostResponse::Error { code: code.as_str().into(), message: "member board connection refused".into() }
 }
 
-pub(crate) fn board_response(result: Result<cf_proto::BoardReply, cf_engine::BoardError>) -> HostResponse {
-    match result {
-        Ok(reply) => HostResponse::Board { reply: Box::new(reply) },
-        Err(error) => HostResponse::Error {
-            code: error.code().to_owned(),
-            message: match error {
-                cf_engine::BoardError::Ledger(_) => "board store failed".to_owned(),
-                _ => error.to_string(),
-            },
+/// A board call's refusal as a member's own connection is answered: a failure of the store in no
+/// words of its own.
+pub(crate) fn board_refusal(error: cf_engine::BoardError) -> HostResponse {
+    HostResponse::Error {
+        code: error.code().to_owned(),
+        message: match error {
+            cf_engine::BoardError::Ledger(_) => "board store failed".to_owned(),
+            _ => error.to_string(),
         },
     }
 }
@@ -76,15 +75,11 @@ impl Socket<'_> {
                 let board = Arc::clone(self.board);
                 let scope = scope.clone();
                 validate(move || {
-                    let result = board.handle_member(
-                        &scope,
-                        member.as_deref(),
-                        project.as_deref(),
-                        session.as_deref(),
-                        op_id.as_deref(),
-                        call,
-                    );
-                    Ok(board_response(result))
+                    let pass = member.as_deref();
+                    let agent_reads = agent_reads_reply(&call);
+                    Ok(board
+                        .handle_member(&scope, pass, project.as_deref(), session.as_deref(), op_id.as_deref(), call)
+                        .map_or_else(board_refusal, |reply| board.answered(pass, agent_reads, reply)))
                 })
                 .await
             }

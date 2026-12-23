@@ -332,6 +332,7 @@ impl AgentDesktopEngine {
 
 /// Convenience local readiness probe for `capabilities::engine_readiness` (zero subprocesses,
 /// zero OS prompts, never runs `agent-desktop version`).
+#[cfg(all(test, unix))]
 pub(crate) fn probe_local_readiness(
     os: &str,
     arch: &str,
@@ -3347,7 +3348,7 @@ mod tests {
         let sha = "a".repeat(64);
         let mut manifest = serde_json::json!({
             "schemaVersion": 1, "cf4Reviewed": true, "macLegacySweepRemoved": true,
-            "cf4PatchRevision": 4, "sha256": sha,
+            "cf4PatchRevision": policy::REVIEWED_PATCH_REVISION, "sha256": sha,
         });
         let accepts = |os, data: &Value| {
             validate_agent_desktop_manifest_bytes_for_os(os, &serde_json::to_vec(data).unwrap(), &sha).is_ok()
@@ -3392,7 +3393,7 @@ mod tests {
             validate_self_test_output_with_features(&io, "windows", "x86_64")
         };
         assert!(verify(&version).is_err());
-        version["data"]["cf4PatchRevision"] = 4.into();
+        version["data"]["cf4PatchRevision"] = policy::REVIEWED_PATCH_REVISION.into();
         version["data"]["cf4Features"] = serde_json::json!(["safe-find-stdin"]);
         assert!(verify(&version).is_err());
         version["data"]["cf4Features"] = serde_json::json!(&policy::ALL_REVIEWED_FEATURES[..3]);
@@ -3439,7 +3440,7 @@ mod tests {
         assert_eq!(availability.surfaces, [DesktopSurface::Window]);
         assert!(availability.rooted);
         assert_eq!(availability.keys.len(), 14);
-        assert_eq!(availability.hotkeys.len(), 17);
+        assert_eq!(availability.hotkeys.len(), 20);
         assert!(availability.gestures.is_empty());
     }
 

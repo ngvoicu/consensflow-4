@@ -1,10 +1,11 @@
 //! Devin.
 //!
 //! Devin reports its status itself and hands its own environment to the commands the agent
-//! runs. It has no door of its own, so the board's one line is typed. It has no additive flag
-//! for per-launch instructions, hooks, or MCP servers (its `--config` replaces the person's
-//! whole `config.json`, which may contain user secrets and must never be copied), so Devin
-//! reads its role with its first inbox and reaches the board by the `cf4` command.
+//! runs. It has no door of its own, so the board's one line is typed, and it reaches the board by
+//! the `cf4` command. Its role is told by a hook, in a config of the launch's own ([`config`]).
+//! Where there is none, it reads its role with its first inbox. A Chief or Counsel is then started
+//! on that read as its initial prompt: Devin 3000.18.2 runs it before anything typed meanwhile,
+//! with `--resume` too, and stays open after it.
 //!
 //! Its conversation is kept by its export. Devin names each session itself and hands the name
 //! to no command; with `--export <file>` it writes the conversation it is in to that file,
@@ -15,6 +16,7 @@
 //! export is written by the time Devin reports the turn ended; a resumed launch exports the
 //! earlier turns too, and comes back in the mode it was started with.
 
+pub(crate) mod config;
 mod prompts;
 mod record;
 
@@ -23,6 +25,11 @@ use std::path::{Path, PathBuf};
 use cf_proto::models::{ModelChoice, ModelListing};
 use serde_json::Value;
 
+/// Devin 3000.18.2 runs a terminal's hooks for the tool calls of its sub-agents too, one in the
+/// background among them, and nothing it hands a hook tells whose a call is: its wire log does.
+pub use record::{own_agents_call, WIRE_LOG_IN_ENV};
+
+use crate::pick::Options;
 use crate::{
     DeliveryDoor, Flag, Harness, HarnessCapabilities, HarnessMeta, InstallPaths, LaunchSpec, MemberLaunch,
     PromptSignal, StatusSource,
@@ -155,10 +162,27 @@ const FLAGS: &[Flag] = &[
               end: the board reads the id to come back to it, and what was said for the history, \
               and never opens Devin's own store. Beside the launch folder, which is made fresh at \
               each start. Only where the board keeps the conversation: the team member's own \
-              --export is dropped then, as Devin refuses a second, and passed on where not. No hook is added that runs before a turn: Devin takes hooks for \
-              a launch only from a --config that replaces the person's own, so each session is given \
-              the team member's role brief with its first inbox read. The Chief and Counsel also \
-              receive the team list on that read and changes on later reads",
+              --export is dropped then, as Devin refuses a second, and passed on where not",
+    },
+    Flag {
+        flag: "--config <its launch folder>/devin-config.json",
+        why: "a private copy of the person's config, made for this launch and deleted as its \
+              terminal ends, with the board's hooks after the person's own: one tells each session \
+              the team member's role, one the Chief and Counsel what changed of the team as a turn \
+              starts, one the board that a session of theirs was compacted (its next turn then tells \
+              the whole team, and to read the role), one whoever takes tasks how many messages wait after a tool call. Where Browser Use is ConsensFlow's, it switches off Devin's browser_preview, \
+              close_browser_preview and browser_tab tools too, and where Computer Use is, its \
+              computer tool. The person's own file is never written, and a team member's own --config \
+              is the one copied. Not where that file cannot be read, or still holds MCP servers, \
+              which Devin moves to its mcp_config.json as it starts on it: the role is then read with \
+              the first inbox, and both are Devin's own",
+    },
+    Flag {
+        flag: "-- <the board's request to read the role>",
+        why: "for the Chief and Counsel whose role no hook tells, in a conversation that is new or \
+              was imported: Devin's initial prompt, run before anything typed meanwhile. Not where \
+              the team member's own arguments hold a prompt: the board then types the request once \
+              Devin is idle",
     },
     Flag { flag: "--resume <the id its export named>", why: "when the team member comes back to its conversation" },
     Flag {
@@ -167,9 +191,21 @@ const FLAGS: &[Flag] = &[
               it, and each question it asks in its terminal: where the board keeps the \
               conversation, it reads the name as each turn begins, so that a terminal stopped in \
               the middle of its first turn comes back to it (as ConsensFlow 3 learns it); always, \
-              it reads there the question its add_workspace_directory tool asks, and answers it",
+              it reads there the question its add_workspace_directory tool asks, and answers it, and \
+              the hook that says how many messages wait reads there whether the team member or a \
+              sub-agent of it made the tool call",
     },
 ];
+
+/// A member's own options that a launch with its own of them takes the place of.
+const OWN_CONFIG: Options = Options { valued: &["--config"], optional: &[], flags: &[], settings: &[] };
+const OWN_EXPORT: Options = Options { valued: &[], optional: &["--export"], flags: &[], settings: &[] };
+
+/// The config a member's own `--config` names, the last where there is more than one.
+pub(crate) fn own_config(own_args: &[String]) -> Option<PathBuf> {
+    let (theirs, _) = crate::pick::take_out(&Devin.pick_flags(), &OWN_CONFIG, own_args);
+    theirs.into_iter().filter_map(|option| option.value).next_back().map(PathBuf::from)
+}
 
 pub struct Devin;
 
@@ -197,6 +233,11 @@ impl Harness for Devin {
     }
     fn record_turn_error(&self, text: &str) -> Option<crate::record::TurnError> {
         record::turn_error(text)
+    }
+    /// Its role is told by a `SessionStart` hook, which Devin 3000.18.2 does not run as it compacts;
+    /// what a hook it does run then prints is not given to the model.
+    fn drops_role_when_compacted(&self) -> bool {
+        true
     }
     fn session_log(&self, launch_dir: &Path) -> Option<PathBuf> {
         Some(launch_dir.join(record::WIRE_LOG))
@@ -251,16 +292,26 @@ impl Harness for Devin {
             model: &["--model"],
             // `--respect-workspace-trust [<BOOL>]` and `--export [<PATH>]` take their value only
             // where one follows (`devin --help`).
-            fixed: crate::pick::Options {
+            fixed: Options {
                 valued: &["--permission-mode", "--process-model"],
                 optional: &["--respect-workspace-trust"],
                 ..Default::default()
             },
-            // Devin refuses a second `--export`: theirs is dropped only where the board exports.
-            merged: crate::pick::Options { optional: &["--export"], ..Default::default() },
+            // Theirs is dropped only where the launch has its own: Devin refuses a second.
+            merged: Options { valued: OWN_CONFIG.valued, optional: OWN_EXPORT.optional, ..Default::default() },
             ..Default::default()
         }
     }
+
+    /// The config a member's own `--config` names, or `config.json` in Devin's folder.
+    fn own_settings(&self, env: &crate::HostEnv<'_>, own_args: &[String]) -> Option<PathBuf> {
+        Some(own_config(own_args).unwrap_or_else(|| config::persons(env)))
+    }
+
+    fn settings_copy(&self, launch_dir: &Path) -> Option<PathBuf> {
+        Some(config::copy_in(launch_dir))
+    }
+
     /// `devin models --process-model in-process list --format json` ([`MODELS_HOW`]): printed
     /// whole, then parsed. Signed out it fails in its own words ("Not logged in. Run `devin auth
     /// login` to authenticate.").
@@ -286,7 +337,7 @@ impl Harness for Devin {
     fn launch_with_capabilities(
         &self,
         member: &MemberLaunch<'_>,
-        _caps: &crate::capabilities::LaunchCapabilities,
+        caps: &crate::capabilities::LaunchCapabilities,
     ) -> LaunchSpec {
         let mut args = vec!["--process-model".to_owned(), "in-process".to_owned()];
         // Without asking first, the folder trusted, always: a member's own mode or trust is
@@ -318,12 +369,25 @@ impl Harness for Devin {
             }
             _ => crate::Named::NotKept,
         };
-        // A member's own `--export` where the board's is none: Devin refuses a second.
+        let flags = self.pick_flags();
+        let mut own_args = member.args.to_vec();
         if conversation == crate::Named::FromItsRecord {
-            let flags = self.pick_flags();
-            args.extend(crate::pick::take_out(&flags, &flags.merged, member.args).1);
-        } else {
-            args.extend(member.args.iter().cloned());
+            own_args = crate::pick::take_out(&flags, &OWN_EXPORT, &own_args).1;
+        }
+        let (files, briefed) = match config::of_launch(member, cfg!(windows), &config::tools_off(caps)) {
+            Some(own) => {
+                own_args = crate::pick::take_out(&flags, &OWN_CONFIG, &own_args).1;
+                let file = config::copy_in(member.launch_dir);
+                args.extend(["--config".to_owned(), file.to_string_lossy().into_owned()]);
+                (own.files, own.briefed)
+            }
+            None => (Vec::new(), false),
+        };
+        args.extend(own_args);
+        let own_prompt = member.args.iter().any(|arg| arg == "--")
+            || crate::any_option(member.args, &["-p", "--print", "--prompt-file"]);
+        if let Some(line) = member.role_boot.filter(|_| !briefed && !own_prompt) {
+            args.extend(["--".to_owned(), line.to_owned()]);
         }
 
         LaunchSpec {
@@ -331,12 +395,8 @@ impl Harness for Devin {
             program: "devin".to_owned(),
             args,
             env,
-            // Devin 3000.17.20 has no additive per-launch instruction or hook flag (its `--config` replaces
-            // the whole `~/.config/devin/config.json`, which must never be copied because it may
-            // hold user credentials). Each session is therefore given the role brief with its first
-            // inbox read: a turn the person starts by typing before that runs without it.
-            briefed: false,
-            files: Vec::new(),
+            briefed,
+            files,
             door: DeliveryDoor::TypedLine { enter_after_ms: 300 },
             status: StatusSource { settle_ms: 500, first_turn_within_ms: 0, passive_permission_block: None },
         }
@@ -456,6 +516,7 @@ mod tests {
             global_settings: crate::OwnSettings::None,
             via_batch_shim: false,
             pre_turn: false,
+            role_boot: None,
         })
     }
 
@@ -571,6 +632,7 @@ mod tests {
             global_settings: crate::OwnSettings::None,
             via_batch_shim: false,
             pre_turn: false,
+            role_boot: None,
         })
     }
 
@@ -580,9 +642,19 @@ mod tests {
         // launch, and saves nothing (the six-harness probes, 2026-11-26).
         let plain = launch(None, &[]);
         assert_eq!(plain.program, "devin");
+        let config = config::copy_in(Path::new("/launch/w1")).to_string_lossy().into_owned();
         assert_eq!(
             plain.args,
-            ["--process-model", "in-process", "--permission-mode", "dangerous", "--respect-workspace-trust", "false"]
+            [
+                "--process-model",
+                "in-process",
+                "--permission-mode",
+                "dangerous",
+                "--respect-workspace-trust",
+                "false",
+                "--config",
+                config.as_str(),
+            ]
         );
         // A member's own mode or trust is kept as it was given (`m-3434`), and dropped from its
         // launch: it never asks. The trust's value is its own only where one follows (`m-3430`
@@ -612,6 +684,8 @@ mod tests {
                 "false",
                 "--model",
                 "swe-2-1",
+                "--config",
+                config.as_str(),
                 "--verbose"
             ]
         );
@@ -674,22 +748,54 @@ mod tests {
             global_settings: crate::OwnSettings::None,
             via_batch_shim: false,
             pre_turn: false,
+            role_boot: None,
         })
     }
 
+    /// The launch's copy may hold what the person signs in with: in its file alone, never on the
+    /// command line or in the environment. A member's own `--config` is the one copied.
     #[test]
-    fn devin_never_reads_or_copies_the_persons_config_even_if_it_holds_credentials() {
-        assert_eq!(Devin.own_settings(&crate::HostEnv::empty(Path::new("/home/me")), &[]), None);
-        let secret_config = r#"{"api_key":"sk-ant-api03-secret-token-value-1234567890","model":"m"}"#;
-        let spec = launch_own(crate::OwnSettings::Read(secret_config), &[]);
-        assert!(!spec.args.iter().any(|arg| arg == "--config"), "{:?}", spec.args);
-        assert!(spec.files.is_empty(), "Devin must not copy user config into launch files: {:?}", spec.files);
-        assert!(spec.args.iter().all(|arg| !arg.contains("sk-ant-api03")), "{:?}", spec.args);
-        assert!(!spec.briefed, "Devin falls back cleanly to first-inbox role delivery");
-        assert_eq!(spec.door, DeliveryDoor::TypedLine { enter_after_ms: 300 });
-        // A user's own --config is preserved untouched since ConsensFlow does not pass --config.
+    fn it_runs_on_a_private_copy_of_the_persons_config_that_tells_the_role() {
+        let env = crate::HostEnv::empty(Path::new("/home/me")).with_windows(false);
         let own: Vec<String> = ["--config", "/x.json", "--verbose"].map(str::to_owned).to_vec();
-        assert_eq!(Devin.own_pick(&own).rest, ["--config", "/x.json", "--verbose"]);
+        assert_eq!(Devin.own_settings(&env, &[]), Some(PathBuf::from("/home/me/.config/devin/config.json")));
+        assert_eq!(Devin.own_settings(&env, &own), Some(PathBuf::from("/x.json")));
+        assert_eq!(Devin.own_pick(&own).rest, own);
+
+        let copy = Devin.settings_copy(Path::new("/launch/w1")).unwrap();
+        let theirs = crate::OwnSettings::Read(r#"{"api_key":"sk-secret"}"#);
+        let spec = launch_own(theirs, &own);
+        assert!(spec.briefed);
+        let ours = ["--config".to_owned(), copy.to_string_lossy().into_owned()];
+        assert!(spec.args.windows(2).any(|pair| pair == ours), "{:?}", spec.args);
+        assert_eq!(spec.args.iter().filter(|arg| *arg == "--config").count(), 1);
+        assert!(spec.files.iter().any(|file| file.path == copy && file.contents.contains("sk-secret")));
+        assert!(!format!("{:?} {:?}", spec.args, spec.env).contains("sk-secret"));
+
+        // Not read as a config: nothing is copied, and theirs is passed on as it was given.
+        let spec = launch_own(crate::OwnSettings::Read("not json"), &own);
+        assert!(!spec.briefed && spec.files.is_empty());
+        assert_eq!(spec.args[spec.args.len() - own.len()..], own);
+    }
+
+    #[test]
+    fn devins_own_tools_are_off_only_where_consensflows_stand_in_for_them() {
+        use cf_proto::HarnessEffectiveIntegration::{ConsensFlow, Native};
+        let pages = ["browser_preview", "close_browser_preview", "browser_tab"];
+        for (browser_effective, computer_effective, off) in [
+            (ConsensFlow, ConsensFlow, serde_json::json!([pages[0], pages[1], pages[2], "computer"])),
+            (ConsensFlow, Native, serde_json::json!(pages)),
+            (Native, ConsensFlow, serde_json::json!(["computer"])),
+            (Native, Native, serde_json::Value::Null),
+        ] {
+            let caps =
+                crate::capabilities::LaunchCapabilities { browser_effective, computer_effective, ..Default::default() };
+            let mut member = crate::tests::member_launch(&[], false);
+            member.own_settings = crate::OwnSettings::Read("{}");
+            let spec = Devin.launch_with_capabilities(&member, &caps);
+            let config: serde_json::Value = serde_json::from_str(&spec.files[0].contents).unwrap();
+            assert_eq!(config["disabled_tools"], off);
+        }
     }
 
     /// When a test's list is read.

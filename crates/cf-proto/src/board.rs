@@ -25,7 +25,7 @@ pub const PERSON: &str = "you";
 /// The name a message carries when the board itself wrote it.
 pub const BOARD: &str = "board";
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, TS)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default, Serialize, Deserialize, TS)]
 #[serde(rename_all = "lowercase")]
 #[ts(export)]
 pub enum MemberRole {
@@ -494,6 +494,16 @@ pub struct MemberSpec {
     /// Work tier for a member that takes tasks. Defaults to Standard. Chief and Counsel have none.
     #[serde(default)]
     pub tier: Option<Tier>,
+}
+
+/// One place in a team, by what fills it: the unit a project's team is compared with the person's
+/// Default Team by, and changed to it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct TeamSlot {
+    pub role: MemberRole,
+    pub tier: Tier,
 }
 
 /// Auth/login readiness of a harness on this host, probed without reading credentials (`RM-08`).
@@ -1151,6 +1161,10 @@ pub struct BoardView {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub pending_approvals: Option<Vec<MessageView>>,
+    /// The slots of this project's team that differ from the host's saved Default Team
+    /// ([`BoardCall::TeamApplyDefault`]). Empty where none differs or none is saved.
+    #[serde(default)]
+    pub default_team_differing: Vec<TeamSlot>,
 }
 
 /// A member that a Resume did not bring back, and why.
@@ -1250,9 +1264,15 @@ pub enum BoardCall {
         session_id: Option<String>,
         args: Vec<String>,
     },
-    /// What a member runs on from its next start: its harness, its model and effort, and the
-    /// person's own arguments. A terminal that is running keeps what it was started with. The
-    /// person's alone.
+    /// Adds several members at once: all of them, or none where one is refused. One with a blank
+    /// `name` is given a free one by its role (`w1`, `fe1`). The person's alone.
+    MembersAdd {
+        members: Vec<MemberSpec>,
+    },
+    /// What a member runs on from its next start, or its next task where it takes tasks: its
+    /// harness, its model and effort, and the person's own arguments. A terminal that is running
+    /// keeps what it was started with, and a task begun goes on in its conversation on what that
+    /// was started on; only one that cannot go on there follows the change. The person's alone.
     MemberChange {
         name: String,
         /// Optional replacement handle when renaming a team member alongside (or without) a
@@ -1521,13 +1541,25 @@ pub enum BoardCall {
     /// A standing member's harness asks, by its own hook as a turn starts, what of
     /// the team it may see its terminal has not been told (`BCC-05`). Without `told`, the news is
     /// given with its revision and is told nobody yet; with `told`, that revision is said to have
-    /// been handed to the turn, and the terminal has seen it from then on. Marks nothing read and
+    /// been handed to the turn, and the terminal has seen it from then on. `compacted`: the session
+    /// was just compacted, and what it was told is gone with it: the whole team is given again, and
+    /// where to read its role brief if its harness does not bring that as it is now, but where the
+    /// hook that asks gives the session the brief itself (`role_given`). Marks nothing read and
     /// changes nothing on the board: only looks.
     TeamNews {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         #[ts(optional)]
         told: Option<String>,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        #[ts(as = "Option<bool>", optional)]
+        compacted: bool,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        #[ts(as = "Option<bool>", optional)]
+        role_given: bool,
     },
+    /// The harness of a member that takes tasks asks, by its own hook between the tool calls of a
+    /// turn, how many messages wait for it (`m-8191`). Only looks: nothing is marked read.
+    MidTurnCheck,
     /// One page of project messages, oldest first within the page, reading backwards from
     /// `before_id` (exclusive) and optionally restricted to `task_id` and to messages whose
     /// body contains `find` (case-insensitive substring). Marks nothing read.
@@ -1618,6 +1650,22 @@ pub enum BoardCall {
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         #[ts(as = "Option<Vec<RoleRules>>", optional)]
         roles: Vec<RoleRules>,
+    },
+    /// Reads the person's Default Team on this host. Project-less. The person's alone.
+    DefaultTeamGet,
+    /// Saves the person's Default Team on this host; its members' `name`s are ignored. Refused
+    /// where `expected_revision` is not that of the team saved now. Project-less. The person's
+    /// alone.
+    DefaultTeamSet {
+        #[serde(default)]
+        expected_revision: Option<String>,
+        members: Vec<MemberSpec>,
+    },
+    /// Changes this project's team to the Default Team: in the `slots` listed, or in every one that
+    /// differs ([`BoardView::default_team_differing`]) where none are. The person's alone.
+    TeamApplyDefault {
+        #[serde(default)]
+        slots: Option<Vec<TeamSlot>>,
     },
     /// Marks one open question in the person's Inbox read without answering it. The person's alone.
     QuestionDismiss {
@@ -1873,7 +1921,10 @@ impl BoardCall {
             | Self::SpecsSet { .. }
             | Self::ProjectSpecsSet { .. }
             | Self::GlobalRulesSet { .. }
+            | Self::DefaultTeamSet { .. }
+            | Self::TeamApplyDefault { .. }
             | Self::MemberAdd { .. }
+            | Self::MembersAdd { .. }
             | Self::MemberChange { .. }
             | Self::MemberSwitch { .. }
             | Self::MemberRetry { .. }
@@ -1931,12 +1982,14 @@ impl BoardCall {
             | Self::ForYou
             | Self::Started
             | Self::TeamNews { .. }
+            | Self::MidTurnCheck
             | Self::LogPage { .. }
             | Self::RoleBrief
             | Self::SpecsGet
             | Self::SpecsTree
             | Self::SpecsFile { .. }
             | Self::GlobalRulesGet
+            | Self::DefaultTeamGet
             | Self::Screen { .. }
             | Self::MemorySearch { .. }
             | Self::DesktopStatus
@@ -1961,6 +2014,7 @@ impl BoardCall {
             | Self::ForYou
             | Self::Started
             | Self::TeamNews { .. }
+            | Self::MidTurnCheck
             | Self::LogPage { .. }
             | Self::History { .. }
             | Self::RoleBrief
@@ -1968,6 +2022,7 @@ impl BoardCall {
             | Self::SpecsTree
             | Self::SpecsFile { .. }
             | Self::GlobalRulesGet
+            | Self::DefaultTeamGet
             | Self::Screen { .. }
             | Self::MemorySearch { .. }
             | Self::DesktopStatus
@@ -1987,7 +2042,10 @@ impl BoardCall {
             | Self::SpecsSet { .. }
             | Self::ProjectSpecsSet { .. }
             | Self::GlobalRulesSet { .. }
+            | Self::DefaultTeamSet { .. }
+            | Self::TeamApplyDefault { .. }
             | Self::MemberAdd { .. }
+            | Self::MembersAdd { .. }
             | Self::MemberChange { .. }
             | Self::MemberSwitch { .. }
             | Self::MemberSwitchNow { .. }
@@ -2092,8 +2150,8 @@ pub enum BoardReply {
         #[ts(optional)]
         start: Option<SwitchStart>,
     },
-    /// What a member runs on was changed. It runs on it from its next start: `member.running`
-    /// says whether a terminal started before is still up, and `member.restarts_at_rest`
+    /// What a member runs on was changed. It runs on it from its next start, or its next task where
+    /// it takes tasks: `member.running` says whether a terminal started before is still up, and `member.restarts_at_rest`
     /// whether that terminal is started again on its conversation as soon as it is at rest.
     MemberChanged {
         member: MemberView,
@@ -2190,6 +2248,11 @@ pub enum BoardReply {
         #[ts(optional)]
         revision: Option<String>,
     },
+    /// What [`BoardCall::MidTurnCheck`] gives: how many messages wait, once for each new one. 0
+    /// where the terminal was told of the newest already, and always for the Chief and Counsel.
+    MidTurn {
+        count: u32,
+    },
     /// What [`BoardCall::LogPage`] lists: messages in chronological (oldest-first) order, and
     /// whether older matching messages exist before the first item returned.
     LogPage {
@@ -2263,6 +2326,24 @@ pub enum BoardReply {
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         #[ts(as = "Option<Vec<String>>", optional)]
         notified: Vec<String>,
+    },
+    /// The person's Default Team on this host, and the revision a save of it names; no `members`
+    /// where none was ever saved.
+    DefaultTeam {
+        members: Option<Vec<MemberSpec>>,
+        #[serde(default)]
+        revision: Option<String>,
+    },
+    /// The Default Team as it was saved, and each project whose team was changed with it.
+    DefaultTeamSaved {
+        members: Vec<MemberSpec>,
+        revision: String,
+        #[serde(default)]
+        updated_projects: Vec<String>,
+    },
+    /// The members a call added or changed.
+    Members {
+        members: Vec<MemberView>,
     },
     /// Rendered plain-text screen of a member's live or kept ended terminal (unmasked).
     Screen {
@@ -2579,7 +2660,8 @@ mod tests {
             BoardCall::Inbox,
             BoardCall::ForYou,
             BoardCall::Started,
-            BoardCall::TeamNews { told: None },
+            BoardCall::TeamNews { told: None, compacted: false, role_given: false },
+            BoardCall::MidTurnCheck,
             BoardCall::LogPage {
                 task_id: None,
                 before_id: None,
@@ -2600,6 +2682,10 @@ mod tests {
             BoardCall::SpecsFile { path: s() },
             BoardCall::GlobalRulesGet,
             BoardCall::GlobalRulesSet { all: Some(s()), roles: Vec::new() },
+            BoardCall::DefaultTeamGet,
+            BoardCall::DefaultTeamSet { expected_revision: None, members: Vec::new() },
+            BoardCall::TeamApplyDefault { slots: None },
+            BoardCall::MembersAdd { members: Vec::new() },
             BoardCall::QuestionDismiss { message_id: s() },
             BoardCall::MessageApprove { message_id: s(), body: None, reviewed: None },
             BoardCall::MessageRevise { message_id: s(), body: s() },
@@ -2684,17 +2770,53 @@ mod tests {
         assert!(call.is_durable_mutation() && !call.is_read_only());
     }
 
+    /// The words the window and the host say the Default Team in, and what may be left out.
+    #[test]
+    fn the_default_team_is_said_in_these_words() {
+        use serde_json::{from_value, json, to_value};
+
+        let slot = TeamSlot { role: MemberRole::Frontend, tier: Tier::Complex };
+        let slots = json!([{"role": "frontend", "tier": "complex"}]);
+        let apply = BoardCall::TeamApplyDefault { slots: Some(vec![slot]) };
+        assert_eq!(to_value(&apply).unwrap(), json!({"call": "teamApplyDefault", "slots": slots}));
+        for (short, call) in [
+            (json!({"call": "teamApplyDefault"}), BoardCall::TeamApplyDefault { slots: None }),
+            (
+                json!({"call": "defaultTeamSet", "members": []}),
+                BoardCall::DefaultTeamSet { expected_revision: None, members: Vec::new() },
+            ),
+        ] {
+            assert_eq!(from_value::<BoardCall>(short).unwrap(), call);
+        }
+        let never = BoardReply::DefaultTeam { members: None, revision: None };
+        assert_eq!(to_value(&never).unwrap(), json!({"reply": "defaultTeam", "members": null, "revision": null}));
+        let saved =
+            BoardReply::DefaultTeamSaved { members: Vec::new(), revision: "r1".to_owned(), updated_projects: vec![] };
+        let wire = json!({"reply": "defaultTeamSaved", "members": [], "revision": "r1", "updated_projects": []});
+        assert_eq!(to_value(&saved).unwrap(), wire);
+    }
+
     /// `BCC-05`: a hook asks for its team news with no revision, and says it handed one on with
     /// it; its revision is a word, so that no reader loses a digit of it. Only looks, either way.
     #[test]
     fn team_news_is_asked_and_told_by_its_revision_and_only_looks() {
-        let asked = BoardCall::TeamNews { told: None };
-        assert_eq!(serde_json::to_value(&asked).unwrap(), serde_json::json!({"call": "teamNews"}));
-        let told = BoardCall::TeamNews { told: Some("00ab".to_owned()) };
+        let asked = BoardCall::TeamNews { told: None, compacted: false, role_given: false };
+        let wire = serde_json::json!({"call": "teamNews"});
+        assert_eq!(serde_json::to_value(&asked).unwrap(), wire);
+        assert_eq!(serde_json::from_value::<BoardCall>(wire).unwrap(), asked);
+        let compacted = BoardCall::TeamNews { told: None, compacted: true, role_given: false };
+        let wire = serde_json::json!({"call": "teamNews", "compacted": true});
+        assert_eq!(serde_json::to_value(&compacted).unwrap(), wire);
+        assert_eq!(serde_json::from_value::<BoardCall>(wire).unwrap(), compacted);
+        let with_role = BoardCall::TeamNews { told: None, compacted: true, role_given: true };
+        let wire = serde_json::json!({"call": "teamNews", "compacted": true, "role_given": true});
+        assert_eq!(serde_json::to_value(&with_role).unwrap(), wire);
+        assert_eq!(serde_json::from_value::<BoardCall>(wire).unwrap(), with_role);
+        let told = BoardCall::TeamNews { told: Some("00ab".to_owned()), compacted: false, role_given: false };
         let wire = serde_json::json!({"call": "teamNews", "told": "00ab"});
         assert_eq!(serde_json::to_value(&told).unwrap(), wire);
         assert_eq!(serde_json::from_value::<BoardCall>(wire).unwrap(), told);
-        for call in [asked, told] {
+        for call in [asked, compacted, with_role, told] {
             assert!(call.is_read_only() && !call.is_durable_mutation(), "{call:?}");
         }
         let news = BoardReply::TeamNews { news: Some("Your team".to_owned()), revision: Some("00ab".to_owned()) };
@@ -2703,6 +2825,18 @@ mod tests {
         assert_eq!(serde_json::from_value::<BoardReply>(wire).unwrap(), news);
         let none = BoardReply::TeamNews { news: None, revision: None };
         assert_eq!(serde_json::to_value(&none).unwrap(), serde_json::json!({"reply": "teamNews"}));
+    }
+
+    /// `m-8191`: a hook asks how many messages wait and is given the number alone. Only looks.
+    #[test]
+    fn what_waits_in_a_turn_is_asked_and_told_as_a_number_and_only_looks() {
+        let wire = serde_json::json!({"call": "midTurnCheck"});
+        assert_eq!(serde_json::to_value(BoardCall::MidTurnCheck).unwrap(), wire);
+        assert_eq!(serde_json::from_value::<BoardCall>(wire).unwrap(), BoardCall::MidTurnCheck);
+        assert!(BoardCall::MidTurnCheck.is_read_only() && !BoardCall::MidTurnCheck.is_durable_mutation());
+        let wire = serde_json::json!({"reply": "midTurn", "count": 2});
+        assert_eq!(serde_json::to_value(BoardReply::MidTurn { count: 2 }).unwrap(), wire);
+        assert_eq!(serde_json::from_value::<BoardReply>(wire).unwrap(), BoardReply::MidTurn { count: 2 });
     }
 
     /// `BCC-03`: an edit's `needs` absent leaves them as they are, and empty clears them: the two
@@ -2814,7 +2948,7 @@ mod tests {
                 "desktopDone",
             ]
         );
-        assert_eq!(calls.iter().filter(|call| call.is_read_only()).count(), 22);
+        assert_eq!(calls.iter().filter(|call| call.is_read_only()).count(), 24);
     }
 
     #[test]
@@ -3592,10 +3726,10 @@ mod tests {
     }
 
     #[test]
-    fn continue_session_id_is_optional_on_protocol_29() {
+    fn continue_session_id_is_optional_on_the_wire() {
         use serde_json::{from_value, json, to_value};
 
-        assert_eq!((crate::MIN_PROTOCOL_VERSION, crate::PROTOCOL_VERSION), (29, 29));
+        assert_eq!((crate::MIN_PROTOCOL_VERSION, crate::PROTOCOL_VERSION), (30, 30));
         assert_eq!(crate::CONTINUE_SESSION_ID_CAPABILITY, "continue-session-id");
         let start = json!({"call":"projectStart","dir":"/work","name":null,"members":[]});
         let hire = json!({"call":"memberAdd","name":"peer","role":"counsel","tier":null,

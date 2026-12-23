@@ -834,6 +834,7 @@ describe("App live sync, host switching, sidebar layout, and TaskDrawer SlotWait
       members: [member],
       tasks: [waitingTask],
       unreadForYou: 0,
+      defaultTeamDiffering: [],
       change: 1,
     };
     const bridge: Bridge = {

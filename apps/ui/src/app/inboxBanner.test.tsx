@@ -55,6 +55,7 @@ const board = (of: ProjectView, unreadForYou = 0, pendingApprovals: MessageView[
   members: [],
   tasks: [],
   unreadForYou,
+  defaultTeamDiffering: [],
   ...(pendingApprovals.length > 0 ? { pendingApprovals } : {}),
   change,
 });

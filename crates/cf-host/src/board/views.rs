@@ -530,12 +530,13 @@ impl BoardRuntime {
         // costs one more asking, and never older.
         let change = self.changes.load(std::sync::atomic::Ordering::SeqCst);
         let ledger = self.board.ledger();
+        let team = ledger.members(project.id)?;
         let mut members = Vec::new();
-        for member in ledger.members(project.id)? {
-            if matches!(caller, Caller::Member(viewer) if hidden_from(viewer, &member)) {
+        for member in &team {
+            if matches!(caller, Caller::Member(viewer) if hidden_from(viewer, member)) {
                 continue;
             }
-            members.push(self.member_view(&member, Viewer::of(caller, &member))?);
+            members.push(self.member_view(member, Viewer::of(caller, member))?);
         }
         let raw_tasks = ledger.tasks(project.id)?;
         let mut tasks = self.board.task_views(project.id, &raw_tasks)?;
@@ -571,6 +572,11 @@ impl BoardRuntime {
             },
             change,
             pending_approvals,
+            // The Default Team is the person's: a member is told nothing of it.
+            default_team_differing: match caller {
+                Caller::Person => self.default_team_differing(&team),
+                Caller::Member(_) => Vec::new(),
+            },
         })
     }
 }
@@ -783,7 +789,8 @@ fn scope_task(task: cf_proto::TaskView) -> cf_proto::TaskView {
 }
 
 fn scope_board(board: BoardView) -> BoardView {
-    let BoardView { project, members, tasks, unread_for_you, change, pending_approvals } = board;
+    let BoardView { project, members, tasks, unread_for_you, change, pending_approvals, default_team_differing } =
+        board;
     BoardView {
         project,
         members: members.into_iter().map(scope_member).collect(),
@@ -791,6 +798,7 @@ fn scope_board(board: BoardView) -> BoardView {
         unread_for_you,
         change,
         pending_approvals,
+        default_team_differing,
     }
 }
 
@@ -859,6 +867,7 @@ fn scope_reply_non_diagnostic(reply: BoardReply) -> BoardReply {
         BoardReply::ForYou { messages } => BoardReply::ForYou { messages },
         BoardReply::Heard => BoardReply::Heard,
         BoardReply::TeamNews { news, revision } => BoardReply::TeamNews { news, revision },
+        BoardReply::MidTurn { count } => BoardReply::MidTurn { count },
         BoardReply::LogPage { messages, has_more } => {
             BoardReply::LogPage { messages: scope_messages(messages), has_more }
         }
@@ -874,6 +883,13 @@ fn scope_reply_non_diagnostic(reply: BoardReply) -> BoardReply {
         BoardReply::SpecsTree { tree } => BoardReply::SpecsTree { tree },
         BoardReply::SpecsFile { file } => BoardReply::SpecsFile { file },
         BoardReply::GlobalRules { settings, notified } => BoardReply::GlobalRules { settings, notified },
+        BoardReply::DefaultTeam { members, revision } => BoardReply::DefaultTeam { members, revision },
+        BoardReply::DefaultTeamSaved { members, revision, updated_projects } => {
+            BoardReply::DefaultTeamSaved { members, revision, updated_projects }
+        }
+        BoardReply::Members { members } => {
+            BoardReply::Members { members: members.into_iter().map(scope_member).collect() }
+        }
         BoardReply::Screen { member, task, text } => BoardReply::Screen { member, task, text },
         BoardReply::MemorySearch { hits, total_matched, truncated } => {
             BoardReply::MemorySearch { hits, total_matched, truncated }

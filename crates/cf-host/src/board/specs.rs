@@ -415,13 +415,11 @@ mod tests {
         let project = project_of(&rt, tmp.path(), "demo");
         let chief = member_on(&rt, &project, "chief", MemberRole::Chief, "claude", None);
         let architect = member_on(&rt, &project, "architect", MemberRole::Architect, "claude", None);
-        let counsel = member_on(&rt, &project, "counsel", MemberRole::Counsel, "claude", None);
         let reviewer = member_on(&rt, &project, "r1", MemberRole::Reviewer, "codex", None);
         let worker = member_on(&rt, &project, "w1", MemberRole::Worker, "codex", None);
 
         let chief_grant = grant_live(&rt, &chief, None, "chief");
         let architect_grant = grant_live(&rt, &architect, None, "architect");
-        let counsel_grant = grant_live(&rt, &counsel, None, "counsel");
 
         // Create spec via op_id and verify idempotent replay.
         let create_call = BoardCall::NativeSpecCreate {
@@ -488,8 +486,8 @@ mod tests {
             Err(BoardError::NotAllowed(_))
         ));
 
-        // Blind task caller: denied list/export/writes, Authenticated browser, AND unlinked/missing
-        // NativeSpecGet with identical content-free NotAllowed (zero oracle!).
+        // Blind task caller: denied list/export/writes AND unlinked/missing NativeSpecGet with
+        // identical content-free NotAllowed (zero oracle!).
         let blind_task =
             rt.board.ledger().task_add_with_blind(project.id, "Blind review", "b", true, TEST_NOW).unwrap();
         rt.board.ledger().task_set_assignee(blind_task.id, Some(reviewer.id), TEST_NOW).unwrap();
@@ -501,22 +499,6 @@ mod tests {
             BoardCall::NativeSpecExport { slug: None },
             BoardCall::NativeSpecSetStatus { slug: "native-specs".into(), status: NativeSpecStatus::Paused },
             BoardCall::NativeSpecCriterionAccept { slug: "native-specs".into(), seq: 1, accepted: false },
-            BoardCall::BrowserRun { target: BrowserTarget::Authenticated, action: BrowserAction::Inspect },
-            BoardCall::BrowserDiagnose {
-                target: BrowserTarget::Authenticated,
-                kind: BrowserDiagnosticKind::LighthousePerformanceSeo,
-                url: None,
-            },
-            BoardCall::BrowserDiagnose {
-                target: BrowserTarget::Isolated,
-                kind: BrowserDiagnosticKind::LighthousePerformanceSeo,
-                url: None,
-            },
-            BoardCall::BrowserDiagnose {
-                target: BrowserTarget::Isolated,
-                kind: BrowserDiagnosticKind::InternalTraceMetrics,
-                url: Some("http://127.0.0.1:4000".into()),
-            },
         ] {
             assert!(
                 matches!(rt.handle(Some(&blind_grant), None, None, None, denied), Err(BoardError::NotAllowed(_))),
@@ -583,18 +565,6 @@ mod tests {
         };
         assert!(!legacy_spec.blind_projected);
         assert!(legacy_spec.linked_memory.is_empty());
-
-        // Counsel is refused BrowserRun / BrowserDiagnose with NotAllowed.
-        assert!(matches!(
-            rt.handle(
-                Some(&counsel_grant),
-                None,
-                None,
-                None,
-                BoardCall::BrowserRun { target: BrowserTarget::Isolated, action: BrowserAction::Inspect },
-            ),
-            Err(BoardError::NotAllowed(_))
-        ));
 
         // BrowserRun/BrowserDiagnose execute OUTSIDE `self.turn`, NEVER write/replay operation_receipts
         // even with manual `op_id`, NEVER rearm failed_starts, NEVER touch board change, NEVER persist session.

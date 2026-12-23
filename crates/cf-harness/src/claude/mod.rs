@@ -9,6 +9,7 @@
 pub mod quota;
 mod record;
 
+use crate::hook::{self, Asked, Syntax};
 use crate::{
     Conversation, DeliveryDoor, Flag, Harness, HarnessCapabilities, HarnessMeta, InstallPaths, LaunchFile, LaunchSpec,
     MemberLaunch, Named, StatusSource,
@@ -59,15 +60,18 @@ const FLAGS: &[Flag] = &[
               immediately, skips AskUserQuestion/ExitPlanMode/EnterPlanMode, and denies only a \
               still-pending unattended tool call without interrupting the agent (closing the missing \
               countdown on background subagents / async forks in bypassPermissions); where the \
-              conversation is kept, \
+              conversation is kept, and for the Chief or Counsel, \
               a quiet SessionStart hook (`cf4 session-role --quiet`; each hook in Claude Code's exec form on Windows, \
               read by no shell) beside the person's own hooks, so that the board hears \
-              the session a `/clear` begins in the terminal; for the Chief or Counsel, a \
+              the session a `/clear` begins in the terminal, and hands the Chief or Counsel the whole \
+              team again after a compaction; for the Chief or Counsel, a \
               UserPromptSubmit hook (`cf4 session-role --turn`, in the same form) that hands each \
               turn, as it starts, what changed of the team since its conversation was last told \
               (the whole team, the first time), and a word to read its role brief first where its \
-              session was not given it as it is now, whether the person typed or the board did; it asks \
-              the board nothing between turns, so an idle member stays idle. For a task only, ask Claude Code to \
+              session was not given it as it is now, whether the person typed or the board did; for \
+              whoever takes tasks, a PostToolUse hook (`cf4 session-role --mid-turn`, in the same \
+              form) that says after a tool call how many messages wait; neither asks \
+              the board anything between turns, so an idle member stays idle. For a task only, ask Claude Code to \
               leave the session paused when a usage limit resets. StopFailure reports refusals. The \
               status line reads subscription usage and forwards an existing command when supported. \
               No Stop hook (replies are read from \
@@ -265,8 +269,8 @@ fn wrap_status_line(
 /// tools from Claude Code's sub-agents, which share this terminal's MCP servers (their events
 /// alone name an `agent_id`; 2.1.347). A kept conversation gets a quiet
 /// SessionStart hook that tells the host the session each start, resume and `/clear` is in
-/// (`ARCH-13`); a launch that asks for it (`MemberLaunch::pre_turn`), a UserPromptSubmit hook that hands each turn what
-/// changed of the team as it starts (`BCC-05`), whether its conversation is kept or not.
+/// (`ARCH-13`), and each launch the hook of its turns ([`hook::of_turns`]), whether its conversation
+/// is kept or not.
 /// Claude Code 2.1.341 merges `--settings` hooks with the person's own user and project hooks:
 /// none of theirs is read, replaced or copied. It reads one `--settings` of a launch, the last
 /// (2.1.346, fresh and resumed): a member's own (`theirs`, `m-3430`) are these settings, with
@@ -320,43 +324,19 @@ fn settings_json(
     if member.agent_env.iter().any(|(key, _)| key == "CF4_TASK") {
         settings.insert("autoContinueAtUsageLimit".to_owned(), false.into());
     }
-    let cf4 = member.cf4;
-    let mut groups = Vec::new();
-    let failure = if windows {
-        serde_json::json!({"type":"command", "command":cf4.to_string_lossy(), "args":["session-role","--stop-failure"], "timeout":5})
-    } else {
-        let command = format!("{} session-role --stop-failure", crate::sh_quoted(&cf4.to_string_lossy()));
-        serde_json::json!({"type":"command", "command":command, "timeout":5})
-    };
-    groups.push(("StopFailure", serde_json::json!({"matcher":"", "hooks":[failure]})));
-    let guard = if windows {
-        Some(crate::session_role::exec_guard_group(cf4, BOARD_MCP_MATCHER))
-    } else {
-        crate::session_role::guard_group(cf4, false, BOARD_MCP_MATCHER)
-    };
-    groups.extend(guard.map(|group| ("PreToolUse", group)));
-    let permission_timeout = if windows {
-        Some(crate::session_role::exec_permission_timeout_group(cf4))
-    } else {
-        crate::session_role::permission_timeout_group(cf4, false)
-    };
-    groups.extend(permission_timeout.map(|group| ("PermissionRequest", group)));
-    if member.conversation.is_some() {
-        let group = if windows {
-            Some(crate::session_role::exec_quiet_group(cf4))
-        } else {
-            crate::session_role::quiet_group(cf4, false)
-        };
-        groups.extend(group.map(|group| ("SessionStart", group)));
-    }
-    if member.pre_turn {
-        let group = if windows {
-            Some(crate::session_role::exec_turn_group(cf4))
-        } else {
-            crate::session_role::turn_group(cf4, false)
-        };
-        groups.extend(group.map(|group| ("UserPromptSubmit", group)));
-    }
+    let quiet = (member.conversation.is_some() || member.pre_turn).then_some(("SessionStart", "", Asked::Quiet));
+    let (event, turns) = hook::of_turns(member);
+    let syntax = if windows { Syntax::Exec } else { Syntax::Posix };
+    let groups: Vec<_> = [
+        ("StopFailure", "", Asked::StopFailure),
+        ("PreToolUse", BOARD_MCP_MATCHER, Asked::Guard),
+        ("PermissionRequest", "", Asked::PermissionTimeout),
+        (event, "", turns),
+    ]
+    .into_iter()
+    .chain(quiet)
+    .filter_map(|(event, matcher, asked)| Some((event, syntax.group(matcher, member.cf4, asked)?)))
+    .collect();
     // Their hooks where Claude Code would read them so, the board's alone where not.
     let hooks = crate::session_role::with_groups(settings.remove("hooks"), groups.clone(), true)
         .or_else(|| crate::session_role::with_groups(None, groups, true))
@@ -541,10 +521,10 @@ impl Harness for Claude {
         // a Windows batch launcher's `cmd.exe` sees no long text and none of its metacharacters.
         let briefed = !member.role_brief.is_empty();
         if briefed {
-            let role = member.launch_dir.join("role.md");
+            let role = LaunchFile::role(member.launch_dir, member.role_brief);
             args.push("--append-system-prompt-file".to_owned());
-            args.push(role.to_string_lossy().into_owned());
-            files.push(LaunchFile { path: role, contents: member.role_brief.to_owned() });
+            args.push(role.path.to_string_lossy().into_owned());
+            files.push(role);
             // Disable system prompt snapshotting so an updated role file (team changes)
             // takes effect on --resume (`ARCH-15`); proven live on a fresh start, `-p --resume`
             // and an interactive `--resume` (`T-125`).
@@ -638,6 +618,7 @@ mod tests {
             global_settings: crate::OwnSettings::None,
             via_batch_shim: false,
             pre_turn: false,
+            role_boot: None,
         })
     }
 
@@ -671,6 +652,7 @@ mod tests {
             global_settings: crate::OwnSettings::None,
             via_batch_shim: true,
             pre_turn: false,
+            role_boot: None,
         });
         // Only the file's path is on the command line, which `cmd.exe` reads as it is.
         assert!(shim.briefed);
@@ -698,6 +680,7 @@ mod tests {
             global_settings: crate::OwnSettings::None,
             via_batch_shim: false,
             pre_turn: false,
+            role_boot: None,
         });
         assert!(!spec.briefed);
         // The launch's settings alone: no role file.
@@ -729,6 +712,7 @@ mod tests {
                 global_settings: crate::OwnSettings::None,
                 via_batch_shim: false,
                 pre_turn: false,
+                role_boot: None,
             })
         };
         let spec = launched(&["do the thing".to_owned()]);
@@ -745,34 +729,27 @@ mod tests {
 
     /// The settings added for one launch with no conversation kept: Claude Code's
     /// bypassPermissions mode with its one-time acceptance dialog skipped, the hook that keeps
-    /// the board's tools from sub-agents, and the unattended tool-permission timeout hook (no Stop
-    /// hooks injected so user hooks stay intact).
+    /// the board's tools from sub-agents, the one that says how many messages wait, and the
+    /// unattended tool-permission timeout hook (no Stop hooks injected so user hooks stay intact).
     fn bypass_settings(windows: bool) -> serde_json::Value {
-        let mut guard = serde_json::json!({ "type": "command", "timeout": 5 });
-        let mut failure = serde_json::json!({ "type": "command", "timeout": 5 });
-        let mut perm = serde_json::json!({
-            "type": "command",
-            "timeout": crate::session_role::PERMISSION_HOOK_TIMEOUT_SECS,
-        });
-        if windows {
-            failure["command"] = "/bin/cf4".into();
-            failure["args"] = serde_json::json!(["session-role", "--stop-failure"]);
-            guard["command"] = "/bin/cf4".into();
-            guard["args"] = serde_json::json!(["session-role", "--guard"]);
-            perm["command"] = "/bin/cf4".into();
-            perm["args"] = serde_json::json!(["session-role", "--permission-timeout"]);
-        } else {
-            failure["command"] = "'/bin/cf4' session-role --stop-failure".into();
-            guard["command"] = "'/bin/cf4' session-role --guard".into();
-            perm["command"] = "'/bin/cf4' session-role --permission-timeout".into();
-        }
+        let hook = |matcher: &str, switch: &str, seconds: u64| {
+            let mut hook = serde_json::json!({ "type": "command", "timeout": seconds });
+            if windows {
+                hook["command"] = "/bin/cf4".into();
+                hook["args"] = serde_json::json!(["session-role", switch]);
+            } else {
+                hook["command"] = format!("'/bin/cf4' session-role {switch}").into();
+            }
+            serde_json::json!([{ "matcher": matcher, "hooks": [hook] }])
+        };
         serde_json::json!({
             "permissions": { "defaultMode": "bypassPermissions" },
             "skipDangerousModePermissionPrompt": true,
             "hooks": {
-                "StopFailure": [{ "matcher": "", "hooks": [failure] }],
-                "PreToolUse": [{ "matcher": "^mcp__cf-board__", "hooks": [guard] }],
-                "PermissionRequest": [{ "matcher": "", "hooks": [perm] }],
+                "StopFailure": hook("", "--stop-failure", 5),
+                "PreToolUse": hook("^mcp__cf-board__", "--guard", 5),
+                "PermissionRequest": hook("", "--permission-timeout", 135),
+                "PostToolUse": hook("", "--mid-turn", 5),
             },
         })
     }
@@ -1070,6 +1047,7 @@ mod tests {
                 global_settings: crate::OwnSettings::None,
                 via_batch_shim: false,
                 pre_turn: false,
+                role_boot: None,
             })
         };
         let name = "0d6f4f3e-1111-4222-8333-444455556666";
@@ -1084,11 +1062,14 @@ mod tests {
             assert_eq!(starts.len(), 1, "{settings}");
             assert!(settings.get("autoContinueAtUsageLimit").is_none());
             // StopFailure reports API failures separately from the normal Stop event.
-            assert_eq!(hook_events(&settings), ["PermissionRequest", "PreToolUse", "SessionStart", "StopFailure"]);
+            assert_eq!(
+                hook_events(&settings),
+                ["PermissionRequest", "PostToolUse", "PreToolUse", "SessionStart", "StopFailure"]
+            );
         }
         let none = launched(None);
         assert_eq!(none.conversation, Named::NotKept);
-        assert_eq!(hook_events(&settings_of(&none)), ["PermissionRequest", "PreToolUse", "StopFailure"]);
+        assert_eq!(hook_events(&settings_of(&none)), ["PermissionRequest", "PostToolUse", "PreToolUse", "StopFailure"]);
     }
 
     #[test]
@@ -1191,7 +1172,7 @@ mod tests {
             assert_eq!(windows["hooks"]["SessionStart"][0]["matcher"], "");
             assert_eq!(windows["permissions"]["defaultMode"], "bypassPermissions");
         }
-        // No conversation kept: the guard alone, on either.
+        // No conversation kept: no such hook, on either.
         for windows in [false, true] {
             let settings = settings_json(
                 &crate::tests::member_launch(&[], false),
@@ -1205,8 +1186,8 @@ mod tests {
 
     /// `BCC-05`: a standing terminal (`pre_turn`) gets a
     /// UserPromptSubmit hook, `cf4 session-role --turn`, kept conversation or not: a shell's
-    /// command off Windows, the exec form on Windows. Beside the guard and a kept conversation's
-    /// SessionStart hook, and no other.
+    /// command off Windows, the exec form on Windows. Beside the guard and the SessionStart hook
+    /// that hands it the team again after a compaction, kept or not, and no other.
     #[test]
     fn a_standing_seats_launch_adds_the_turns_hook_whether_its_conversation_is_kept_or_not() {
         let cf4 = Path::new("/Applications/ConsensFlow 4.app/cf4");
@@ -1227,12 +1208,13 @@ mod tests {
                 "timeout": 5,
             }] }])
         );
-        assert_eq!(hook_events(&unkept), ["PermissionRequest", "PreToolUse", "StopFailure", "UserPromptSubmit"]);
         let kept = settings(Some(Conversation::TakeUp { name: "kept" }), false);
-        assert_eq!(
-            hook_events(&kept),
-            ["PermissionRequest", "PreToolUse", "SessionStart", "StopFailure", "UserPromptSubmit"]
-        );
+        for settings in [&unkept, &kept] {
+            assert_eq!(
+                hook_events(settings),
+                ["PermissionRequest", "PreToolUse", "SessionStart", "StopFailure", "UserPromptSubmit"]
+            );
+        }
         assert_eq!(turn(&kept), turn(&unkept));
         let windows = settings(None, true);
         assert_eq!(turn(&windows)[0]["hooks"][0]["command"], cf4.to_string_lossy().as_ref());

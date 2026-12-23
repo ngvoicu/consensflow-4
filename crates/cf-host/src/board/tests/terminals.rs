@@ -117,7 +117,7 @@ async fn a_counsel_hired_on_a_running_project_is_started_once_committed_and_a_de
 
 /// A team change writes no message and wakes nobody (`BFR-08`): a coordinator that has read is
 /// told what changed with its next read, beside what it reads, a line a member (`+` joined, `~`
-/// changed, `-` left), and the roles staffed now where its role brief changed with them. Asked
+/// changed, `-` left), and the roles staffed now where that changed. Asked
 /// again in the same turn, it is given the same again; read once more, nothing is repeated.
 #[tokio::test]
 async fn a_team_change_is_told_with_a_coordinators_next_read_and_writes_no_message() {
@@ -128,7 +128,7 @@ async fn a_team_change_is_told_with_a_coordinators_next_read_and_writes_no_messa
     member_on(&rt, &p, "w1", MemberRole::Worker, "mock", None);
     member_on(&rt, &p, "r1", MemberRole::Reviewer, "mock", None);
     rt.board.ledger().run_grant_issue("rg-chief", chief.id, None, 1, 10_000).unwrap();
-    let brief = rt.role_brief_for(&chief, MemberRole::Chief, &rt.roles_held(p.id), text::Channel::Cli);
+    let brief = rt.role_brief_for(&chief, MemberRole::Chief, text::Channel::Cli);
     let mut live = dummy_live_pane("p-chief", "rg-chief", Telling::new(Way::Typed { enter_after_ms: 100 }, 0, 0));
     live.has_read = true;
     live.brief_revision = fnv1a_64(brief.as_bytes());
@@ -175,7 +175,7 @@ async fn a_team_change_is_told_with_a_coordinators_next_read_and_writes_no_messa
          + @t1: tester (standard)\n\
          ~ @w1: worker (standard) → worker (complex)\n\
          - @r1: reviewer (standard)\n\
-         Staffed roles now: chief, tester, worker. Your role brief changed with them: read it again."
+         Staffed delegatable roles now: tester, worker."
     );
     // Asked again in the same turn: the same, again.
     assert_eq!(read(), (Some(told), true, 1));
@@ -208,7 +208,7 @@ async fn a_team_change_is_told_with_a_coordinators_next_read_and_writes_no_messa
 /// it is now.
 fn read_once(rt: &BoardRuntime, p: &cf_ledger::Project, member: &cf_ledger::Member, grant: &str) {
     rt.board.ledger().run_grant_issue(grant, member.id, None, 1, 10_000).unwrap();
-    let brief = rt.role_brief_for(member, member.role, &rt.roles_held(p.id), text::Channel::Cli);
+    let brief = rt.role_brief_for(member, member.role, text::Channel::Cli);
     let mut live = dummy_live_pane(grant, grant, Telling::new(Way::Typed { enter_after_ms: 100 }, 0, 0));
     live.has_read = true;
     live.brief_revision = fnv1a_64(brief.as_bytes());
@@ -293,19 +293,19 @@ async fn a_counsel_is_told_nothing_of_a_sibling_counsel_when_the_team_changes() 
     assert!(chief_reads().contains(moved));
 }
 
-/// A terminal handed its role brief at launch, whose team changed before its first read, is
-/// given its brief as it is now with that read, and what changed of the team its conversation was
-/// told beside it, once: not with its next read (`BFR-08`, `BCC-05`). The brief is said to replace
-/// the launch's, which its harness still carries. With nothing changed, its first read gives neither.
+/// A terminal handed its role brief at launch, whose team changed before its first read, is told
+/// what changed of it with that read, once, and not given its brief again: no brief says who is on
+/// the team. One whose brief changed meanwhile is given it as it is now, said to replace the
+/// launch's, which its harness still carries. With nothing changed, its first read gives neither.
 #[tokio::test]
-async fn a_launch_brief_gone_stale_before_the_first_read_is_given_anew_with_it() {
+async fn a_first_read_gives_the_brief_anew_only_where_the_launch_brief_has_gone_stale() {
     let tmp = tempfile::tempdir().unwrap();
     let rt = make_runtime(tmp.path(), Arc::new(ManualClock::at(10_000)));
     let p = project_of(&rt, tmp.path(), "p");
     let chief = member_on(&rt, &p, "chief", MemberRole::Chief, "mock", None);
     member_on(&rt, &p, "w1", MemberRole::Worker, "mock", None);
     rt.board.ledger().run_grant_issue("rg-chief", chief.id, None, 1, 10_000).unwrap();
-    let brief_now = || rt.role_brief_for(&chief, MemberRole::Chief, &rt.roles_held(p.id), text::Channel::Cli);
+    let brief_now = || rt.role_brief_for(&chief, MemberRole::Chief, text::Channel::Cli);
     // Launched briefed, not read yet.
     let launch = || {
         let brief = brief_now();
@@ -325,12 +325,18 @@ async fn a_launch_brief_gone_stale_before_the_first_read_is_given_anew_with_it()
     // The first tester hired after launch, before the first read.
     let launched = launch();
     rt.handle(None, Some("p"), None, None, hire("t1", MemberRole::Tester)).unwrap();
-    let (brief, standing) = read();
-    let brief = brief.expect("the brief as it is now");
-    assert_ne!(brief, launched);
-    assert_eq!(brief, format!("{}\n\n{}", text::BRIEF_REPLACES_EARLIER, brief_now()));
-    assert_eq!(standing.as_deref(), Some("The team changed since you last saw it:\n+ @t1: tester (standard)"));
+    assert_eq!(brief_now(), launched);
+    let hired = "The team changed since you last saw it:\n+ @t1: tester (standard)\n\
+                 Staffed delegatable roles now: tester, worker.";
+    assert_eq!(read(), (None, Some(hired.to_owned())));
     assert_eq!(read(), (None, None), "nothing of the tester told again");
+
+    // The global rules changed after launch, before the first read.
+    launch();
+    let rules = BoardCall::GlobalRulesSet { all: Some("Answer in English.".to_owned()), roles: Vec::new() };
+    rt.handle(None, None, None, None, rules).unwrap();
+    assert_eq!(read(), (Some(format!("{}\n\n{}", text::BRIEF_REPLACES_EARLIER, brief_now())), None));
+    assert_eq!(read(), (None, None));
 }
 
 /// A task's terminal running now, as a start leaves it: its pane, and the grant it was issued.

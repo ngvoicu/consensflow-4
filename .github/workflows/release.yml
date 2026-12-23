@@ -606,7 +606,7 @@ jobs:
                           if len(data) != entry["size"] or hashlib.sha256(data).hexdigest() != entry["sha256"]:
                               sys.exit(f"::error::Windows host ZIP mismatch for {entry['name']}")
                       helper = json.loads(z.read("agent-desktop.manifest.json"))
-                      if (helper.get("cf4PatchRevision") != 4 or helper.get("features") != ["safe-find-stdin", "target-verify", "contained-screenshot", "guarded-input"]
+                      if (helper.get("cf4PatchRevision") != 5 or helper.get("features") != ["safe-find-stdin", "target-verify", "contained-screenshot", "guarded-input"]
                               or helper.get("sha256") != hashlib.sha256(z.read("agent-desktop.exe")).hexdigest()):
                           sys.exit("::error::Invalid Windows agent-desktop manifest")
               print(f"manifest ok: {target}")

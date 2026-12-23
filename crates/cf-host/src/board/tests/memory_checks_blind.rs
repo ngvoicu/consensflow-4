@@ -1393,7 +1393,7 @@ async fn oe07_non_blocking_checks_dispatch_cascade_and_coordinator_only_visibili
 }
 
 #[tokio::test]
-async fn role_read_limits_blind_task_hints_with_browser_enabled() {
+async fn role_read_limits_blind_task_hints_with_browser_and_computer_enabled() {
     let tmp = tempfile::tempdir().unwrap();
     let rt = make_runtime(tmp.path(), Arc::new(ManualClock::at(NOW)));
     let project = project_with_chief(&rt, tmp.path(), "p");
@@ -1408,7 +1408,7 @@ async fn role_read_limits_blind_task_hints_with_browser_enabled() {
             revision: 1,
             run_gen: 1,
             effective_browser: cf_proto::HarnessEffectiveIntegration::ConsensFlow,
-            effective_computer: cf_proto::HarnessEffectiveIntegration::None,
+            effective_computer: cf_proto::HarnessEffectiveIntegration::ConsensFlow,
             custom_args_browser_fallback: false,
             custom_args_computer_fallback: false,
         },
@@ -1422,18 +1422,10 @@ async fn role_read_limits_blind_task_hints_with_browser_enabled() {
         };
         let spec = if mcp { "spec_get" } else { "cf4 spec get <slug>" };
         assert!(brief.contains(&format!("- `{spec}` — Read linked spec's neutral objective and criteria.")), "{brief}");
-        assert!(brief.contains("Control the isolated CF4 browser."), "{brief}");
-        for denied in [
-            "--basis",
-            "--attempt",
-            "|attempt|",
-            "supersedes",
-            "request-login",
-            "diagnose",
-            "request login",
-            "--full",
-            "--section",
-        ] {
+        // The browser and the desktop are described as to any task, sign-in and diagnostics included.
+        assert!(brief.contains("Control the CF4 browser (isolated by default) or run diagnostics."), "{brief}");
+        assert!(brief.contains("Host desktop only. See status for actions. Use done to release."), "{brief}");
+        for denied in ["--basis", "--attempt", "|attempt|", "supersedes", "--full", "--section"] {
             assert!(!brief.contains(denied), "{denied} in {brief}");
         }
     }
@@ -1738,7 +1730,7 @@ async fn oe07_host_enforced_blind_isolation_persistence_fresh_session_and_rechec
         },
         BoardCall::Screen { member: "w1".to_owned(), task_id: None },
         BoardCall::ForYou,
-        BoardCall::TeamNews { told: None },
+        BoardCall::TeamNews { told: None, compacted: false, role_given: false },
         BoardCall::ProjectLookup { dir: tmp.path().to_string_lossy().into_owned() },
         BoardCall::ProjectList,
         BoardCall::SpecsGet,
@@ -3274,9 +3266,7 @@ async fn oe11_host_blind_pre_receipt_denial_and_withdraw_incarnation_receipt_iso
     assert_eq!(chief_hits.len(), 1);
     assert_eq!(chief_hits[0].record.handle, "M-2");
 
-    // Blind `Show` MUST return neutralized `change: 0` even after host activity increments `changes`,
-    // and blind `BrowserDiagnose` MUST return uniform `NotAllowed(BLIND_DENIED)` regardless of URL
-    // or sign-in state (zero sign-in-state oracle!).
+    // Blind `Show` MUST return neutralized `change: 0` even after host activity increments `changes`.
     let BoardReply::Board { board: chief_view } =
         rt.handle(Some(&chief_grant), Some("oe11host"), None, None, BoardCall::Show { tasks: None }).unwrap()
     else {
@@ -3289,35 +3279,6 @@ async fn oe11_host_blind_pre_receipt_denial_and_withdraw_incarnation_receipt_iso
         panic!("expected Board reply");
     };
     assert_eq!(blind_show.change, 0, "blind Show must neutralize host-wide change counter");
-
-    let diag_no_url = rt
-        .handle(
-            Some(&rev1_grant),
-            Some("oe11host"),
-            None,
-            None,
-            BoardCall::BrowserDiagnose {
-                target: cf_proto::BrowserTarget::Isolated,
-                kind: cf_proto::BrowserDiagnosticKind::LighthousePerformanceSeo,
-                url: None,
-            },
-        )
-        .expect_err("blind BrowserDiagnose without URL must be uniformly denied");
-    let diag_with_url = rt
-        .handle(
-            Some(&rev1_grant),
-            Some("oe11host"),
-            None,
-            None,
-            BoardCall::BrowserDiagnose {
-                target: cf_proto::BrowserTarget::Isolated,
-                kind: cf_proto::BrowserDiagnosticKind::InternalTraceMetrics,
-                url: Some("http://127.0.0.1:4000".to_owned()),
-            },
-        )
-        .expect_err("blind BrowserDiagnose with URL must be uniformly denied");
-    assert!(matches!(diag_no_url, BoardError::NotAllowed(_)), "{diag_no_url:?}");
-    assert_eq!(diag_no_url.to_string(), diag_with_url.to_string());
 
     // Every blind maintenance call — across M-1 (other), M-2 (own!), M-99999 (missing), and a
     // malformed canary — MUST return the EXACT SAME uniform `NotAllowed(BLIND_DENIED)` BEFORE

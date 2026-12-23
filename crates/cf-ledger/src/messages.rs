@@ -69,6 +69,25 @@ impl Ledger {
         self.exec("UPDATE messages SET said_unreached = ?2 WHERE id = ?1", params![id, i64::from(said)])
     }
 
+    /// The team's notes about `message`'s task that its member read at the very time it read
+    /// `message`, and that came before it, oldest first: a read marks all it brings at one time.
+    pub fn notes_read_with(&self, message: &Message) -> Result<Vec<Message>, LedgerError> {
+        let (Party::Member(reader), Some(task), Some(read_at)) = (message.to, message.task_id, message.read_at_ms)
+        else {
+            return Ok(Vec::new());
+        };
+        self.many(
+            &format!(
+                "SELECT {MESSAGE_COLS} FROM messages
+                 WHERE to_member = ?1 AND read_at_ms = ?2 AND task_id = ?3 AND id < ?4 AND kind = ?5
+                   AND from_member IS NOT NULL AND withheld = 0
+                 ORDER BY id"
+            ),
+            params![reader, ms(read_at), task, message.id, kind_text(cf_proto::MessageKind::Note)],
+            message_row,
+        )
+    }
+
     /// What a member has not read, oldest first.
     pub fn unread_for_member(&self, member_id: i64) -> Result<Vec<Message>, LedgerError> {
         self.many(

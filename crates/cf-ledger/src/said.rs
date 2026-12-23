@@ -4,9 +4,9 @@
 use std::cmp::Reverse;
 use std::collections::{BinaryHeap, HashMap, HashSet};
 
-use rusqlite::{params, Connection};
+use rusqlite::{params, Connection, Row};
 
-use crate::schema::{from_ms, ms, NO_TASK};
+use crate::schema::{from_ms, ms, Raw, NO_TASK};
 use crate::{
     ActiveConversation, EarlierConversation, Launched, Ledger, LedgerError, SaidConversation, SaidCopy, SaidLine, Sayer,
 };
@@ -115,6 +115,33 @@ fn heal_masked(
     Some(rows.swap_remove(at))
 }
 
+const ACTIVE: &str = "SELECT task_id, harness, name, began_at_ms, launched_model, launched_effort, launched_at_ms
+    FROM conversations";
+
+fn active_row(row: &Row<'_>) -> Raw<ActiveConversation> {
+    let task: i64 = row.get(0)?;
+    let (model, effort) = (row.get(4)?, row.get(5)?);
+    Ok(Ok(ActiveConversation {
+        task_id: (task != NO_TASK).then_some(task),
+        harness: row.get(1)?,
+        name: row.get(2)?,
+        began_at_ms: row.get::<_, Option<i64>>(3)?.map(from_ms),
+        launched: row.get::<_, Option<i64>>(6)?.map(|at| Launched { model, effort, at_ms: from_ms(at) }),
+    }))
+}
+
+/// Keeps active conversations, ended at `?1` and cut or not (`?2`), as earlier ones: each with what
+/// its last terminal was started on, or, where that is not known, what its member runs on there.
+const ARCHIVE: &str = "INSERT INTO earlier_conversations
+    (member_id, harness, name, model, effort, began_at_ms, ended_at_ms, cut, task_id)
+    SELECT c.member_id, c.harness, c.name,
+        CASE WHEN c.launched_at_ms IS NOT NULL THEN c.launched_model
+             WHEN c.harness = m.harness THEN COALESCE(m.model_name, m.model) END,
+        CASE WHEN c.launched_at_ms IS NOT NULL THEN c.launched_effort
+             WHEN c.harness = m.harness THEN m.effort END,
+        c.began_at_ms, ?1, ?2, NULLIF(c.task_id, 0)
+    FROM conversations c JOIN members m ON m.id = c.member_id";
+
 impl Ledger {
     /// Writes down what a harness calls the conversation a member is in: the member's own
     /// (`task` is `None`) or the one it has for a task it holds. `now_ms`: when it began, kept
@@ -162,22 +189,20 @@ impl Ledger {
         )
     }
 
+    /// Forgets what the terminal that took a member's conversation of a task was last started on:
+    /// the conversation goes on, and its next terminal runs what the member runs on then.
+    pub fn conversation_launch_forget(&self, member_id: i64, task_id: i64) -> Result<(), LedgerError> {
+        self.exec(
+            "UPDATE conversations SET launched_model = NULL, launched_effort = NULL, launched_at_ms = NULL
+              WHERE member_id = ?1 AND task_id = ?2",
+            params![member_id, task_id],
+        )
+    }
+
     /// What the terminal that took a member's conversation was last started on, and when,
     /// where that was written down (from layout 26).
     pub fn conversation_launched_on(&self, member_id: i64, task: Option<i64>) -> Result<Option<Launched>, LedgerError> {
-        Ok(self
-            .one(
-                "SELECT launched_model, launched_effort, launched_at_ms FROM conversations WHERE member_id = ?1 AND task_id = ?2",
-                params![member_id, task.unwrap_or(NO_TASK)],
-                |row| {
-                    Ok(Ok(row.get::<_, Option<i64>>(2)?.map(|at| Launched {
-                        model: row.get(0).ok().flatten(),
-                        effort: row.get(1).ok().flatten(),
-                        at_ms: from_ms(at),
-                    })))
-                },
-            )?
-            .flatten())
+        Ok(self.conversation_active(member_id, task)?.and_then(|active| active.launched))
     }
 
     /// When the conversation a member is in was written down under its name: none for one
@@ -202,24 +227,27 @@ impl Ledger {
         )
     }
 
+    /// The conversation a member is in, its own or a task's, with what its last terminal was
+    /// started on.
+    pub fn conversation_active(
+        &self,
+        member_id: i64,
+        task: Option<i64>,
+    ) -> Result<Option<ActiveConversation>, LedgerError> {
+        self.one(
+            &format!("{ACTIVE} WHERE member_id = ?1 AND task_id = ?2"),
+            params![member_id, task.unwrap_or(NO_TASK)],
+            active_row,
+        )
+    }
+
     /// All active conversations of `member_id` (coordinator `task_id = None` and any active worker
     /// task conversations `task_id = Some(id)`), oldest first (`A2-16`).
     pub fn conversations_of_member(&self, member_id: i64) -> Result<Vec<ActiveConversation>, LedgerError> {
         self.many(
-            "SELECT task_id, harness, name, began_at_ms FROM conversations
-              WHERE member_id = ?1
-              ORDER BY COALESCE(began_at_ms, 0) ASC, task_id ASC",
+            &format!("{ACTIVE} WHERE member_id = ?1 ORDER BY COALESCE(began_at_ms, 0) ASC, task_id ASC"),
             [member_id],
-            |row| {
-                let raw_task: i64 = row.get(0)?;
-                let task_id = (raw_task != NO_TASK).then_some(raw_task);
-                Ok(Ok(ActiveConversation {
-                    task_id,
-                    harness: row.get(1)?,
-                    name: row.get(2)?,
-                    began_at_ms: row.get::<_, Option<i64>>(3)?.map(from_ms),
-                }))
-            },
+            active_row,
         )
     }
 
@@ -251,29 +279,21 @@ impl Ledger {
         self.exec("DELETE FROM conversations WHERE task_id = ?1", [task_id])
     }
 
-    /// Archives one member's active task conversation into `earlier_conversations` (with `task_id`)
-    /// and removes the active pointer from `conversations` (`A2-04`).
+    /// Archives one active conversation of a member, its own or a task's, into
+    /// `earlier_conversations` and removes the active pointer from `conversations` (`A2-04`).
     pub fn conversation_archive_one(
         &self,
         member_id: i64,
-        task_id: i64,
+        task: Option<i64>,
         ended_at_ms: u64,
         cut: bool,
     ) -> Result<(), LedgerError> {
         self.atomic(|| {
-            let conn = self.conn();
-            conn.prepare_cached(
-                "INSERT INTO earlier_conversations (member_id, harness, name, model, effort, began_at_ms, ended_at_ms, cut, task_id)
-                 SELECT c.member_id, c.harness, c.name, COALESCE(c.launched_model, m.model_name, m.model),
-                        COALESCE(c.launched_effort, m.effort), c.began_at_ms, ?3, ?4, c.task_id
-                   FROM conversations c
-                   JOIN members m ON m.id = c.member_id
-                  WHERE c.member_id = ?1 AND c.task_id = ?2",
-            )?
-            .execute(params![member_id, task_id, ms(ended_at_ms), i64::from(cut)])?;
-            conn.prepare_cached("DELETE FROM conversations WHERE member_id = ?1 AND task_id = ?2")?
-                .execute(params![member_id, task_id])?;
-            Ok(())
+            self.exec(
+                &format!("{ARCHIVE} WHERE c.task_id = ?3 AND c.member_id = ?4"),
+                params![ms(ended_at_ms), cut, task.unwrap_or(NO_TASK), member_id],
+            )?;
+            self.conversation_forget(member_id, task)
         })
     }
 
@@ -281,23 +301,14 @@ impl Ledger {
     /// and removes its active rows from `conversations` (`A2-04`).
     pub fn conversation_archive_for_task(&self, task_id: i64, ended_at_ms: u64, cut: bool) -> Result<(), LedgerError> {
         self.atomic(|| {
-            let conn = self.conn();
-            conn.prepare_cached(
-                "INSERT INTO earlier_conversations (member_id, harness, name, model, effort, began_at_ms, ended_at_ms, cut, task_id)
-                 SELECT c.member_id, c.harness, c.name, COALESCE(c.launched_model, m.model_name, m.model),
-                        COALESCE(c.launched_effort, m.effort), c.began_at_ms, ?2, ?3, c.task_id
-                   FROM conversations c
-                   JOIN members m ON m.id = c.member_id
-                  WHERE c.task_id = ?1",
-            )?
-            .execute(params![task_id, ms(ended_at_ms), i64::from(cut)])?;
-            conn.prepare_cached("DELETE FROM conversations WHERE task_id = ?1")?.execute([task_id])?;
-            Ok(())
+            self.exec(&format!("{ARCHIVE} WHERE c.task_id = ?3"), params![ms(ended_at_ms), cut, task_id])?;
+            self.conversations_forget_for_task(task_id)
         })
     }
 
-    /// Most recently archived conversation name for `(member_id, task_id, harness)`, used by
-    /// `--after <T-n>` to resume the previous task's worker session (`A2-04`).
+    /// The conversation `(member_id, task_id)` ended in, where that was on `harness`: the one
+    /// `--after <T-n>` resumes (`A2-04`). One the task left before, on another harness or for a new
+    /// one, is not it: the task went on without it.
     pub fn earlier_conversation_for_task(
         &self,
         member_id: i64,
@@ -305,16 +316,16 @@ impl Ledger {
         harness: &str,
     ) -> Result<Option<String>, LedgerError> {
         self.one(
-            "SELECT name FROM earlier_conversations
-              WHERE member_id = ?1 AND task_id = ?2 AND harness = ?3 AND name IS NOT NULL
-              ORDER BY id DESC LIMIT 1",
+            "SELECT name FROM (SELECT harness, name FROM earlier_conversations
+                                WHERE member_id = ?1 AND task_id = ?2 AND name IS NOT NULL
+                                ORDER BY id DESC LIMIT 1)
+              WHERE harness = ?3",
             params![member_id, task_id, harness],
             |row| Ok(Ok(row.get(0)?)),
         )
     }
 
-    /// Forgets every conversation of a member: it is changed to another harness or model, and
-    /// starts afresh.
+    /// Forgets every conversation of a member: it is switched, and starts afresh.
     pub fn conversations_forget_for_member(&self, member_id: i64) -> Result<(), LedgerError> {
         // Release the import when a switch actually commits, never when one is merely queued.
         self.atomic(|| {

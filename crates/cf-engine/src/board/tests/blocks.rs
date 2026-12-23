@@ -479,6 +479,104 @@ fn a_task_given_back_from_the_line_to_the_member_it_was_moved_from_is_told_it_is
     assert_eq!(ledger.refusal_provenance_of_task(task.id).unwrap().len(), 2, "one provenance for each move");
 }
 
+/// A blocked member changed to another harness keeps its task, which begins again there with the
+/// re-brief of a held move; one stuck as only the host knows does the same; one unread is still the
+/// task as it was given. On the same harness, or by a new name alone, none leaves its conversation.
+#[test]
+fn a_blocked_members_task_begins_again_on_the_harness_it_is_changed_to() {
+    let team = team();
+    let (board, ledger, w1) = (&team.board, team.board.ledger(), member_of(&team.w1).id);
+    let you = Caller::Person;
+    let task = board.task_new_given(&you, &team.project, "Build", "Write it.", "w1").unwrap();
+    board.inbox(&team.w1, &team.project).unwrap();
+    let asked = board.ask(&team.w1, Some(task.id), "Which file?").unwrap();
+    board.answer(&team.chief, &team.project, asked.id, "a.txt").unwrap();
+    board.inbox(&team.w1, &team.project).unwrap();
+    board.say_about(&team.chief, &team.project, "w1", "Use tabs.", Some(task.id)).unwrap();
+    let begin = |name: &str, harness: &str| {
+        ledger.conversation_set(w1, Some(task.id), harness, name, 5).unwrap();
+        ledger.conversation_launched(w1, Some(task.id), Some("m-1"), None, 5).unwrap();
+    };
+    begin("on-pi", "pi");
+    blocked(board, &run_of(board, w1, task.id, "p1"));
+    let change = |name: &str, new_name: Option<&str>, harness: &str, stuck: Option<&[i64]>| {
+        let (member, moved) =
+            board.member_change_with_stuck(&you, &team.project, name, new_name, &runs_on(harness), stuck).unwrap();
+        (member.harness, moved)
+    };
+    let given = || briefs(board, &team.project, task.id, w1);
+    let active = || ledger.conversation_active(w1, Some(task.id)).unwrap();
+
+    // Renamed alone, then saved again on its harness: its conversation goes on, on what is given now.
+    let before = active();
+    assert_eq!(change("w1", Some("w1-b"), "pi", None), ("pi".to_owned(), vec![]));
+    assert_eq!(active(), before);
+    assert_eq!(change("w1-b", Some("w1"), "pi", None).1, [0; 0]);
+    assert_eq!(change("w1", None, "pi", None).1, [0; 0]);
+    assert_eq!(active().map(|on| (on.name, on.launched)), Some(("on-pi".to_owned(), None)));
+    assert_eq!(given().len(), 1);
+
+    begin("on-pi", "pi");
+    // The host sees that it is in the middle of a turn there: held or not, it goes on as it was.
+    let before = active();
+    for harness in ["pi", "codex", "pi"] {
+        assert_eq!(change("w1", None, harness, Some(&[])).1, [0; 0]);
+        assert_eq!(active(), before);
+    }
+    assert_eq!(given().len(), 1);
+    assert_eq!(change("w1", None, "codex", None), ("codex".to_owned(), vec![task.id]));
+    let now = board.reread(task.id).unwrap();
+    assert_eq!((now.state, now.assignee), (TaskState::Queued, Some(w1)));
+    assert_eq!(active(), None);
+    let kept = ledger.earlier_conversations(w1).unwrap();
+    assert_eq!((kept.len(), kept[0].name.as_deref(), kept[0].task_id), (1, Some("on-pi"), Some(task.id)));
+    let label = task_label(task.id);
+    let mut brief = format!("Given back to you — same task, same coordinator.\n\n{label}: Build\n\nWrite it.");
+    brief.push_str("\n\nSince it was given to @w1, it was told, the latest last:\n- @chief wrote: Use tabs.");
+    brief.push_str("\n\nYou began this task and could not go on: look in the project's folder for changes you made, keep what is right, and go on from there.");
+    brief.push_str(&format!("\n\n@w1 asked {}: \"Which file?\"; it was answered: a.txt", message_label(asked.id)));
+    assert_eq!(given()[1..], [brief]);
+    let unread = ledger.unread_for_member(w1).unwrap();
+    assert_eq!((unread.len(), unread[0].kind), (1, MessageKind::Task));
+    let block = ledger.member_block(w1).unwrap().expect("blocked until an attempt succeeds");
+    assert_eq!(block.task_id, Some(task.id));
+
+    // Recovered there, it stays where it began again, until the host says that it is stuck: told
+    // anew, each decision once.
+    begin("on-codex", "codex");
+    ledger
+        .member_block_recovered(&ledger.member_retry_claim(block.key(), cf_ledger::RetryTrigger::Manual, 6).unwrap())
+        .unwrap();
+    board.inbox(&team.w1, &team.project).unwrap();
+    assert_eq!(change("w1", None, "pi", None).1, [0; 0]);
+    assert_eq!(active().map(|on| on.harness), Some("codex".to_owned()));
+    assert_eq!(change("w1", None, "pi", Some(&[task.id])).1, [task.id]);
+    assert_eq!(given().len(), 3);
+    assert_eq!(given()[2].matches("Use tabs.").count(), 1);
+    assert_eq!(ledger.earlier_conversations(w1).unwrap().len(), 2);
+
+    // Nothing of it read: what waits is still the task as it was given. Not begun, one its member's
+    // rest alone holds up is no move at all, though a failed move of it to another is over.
+    let unread = board.task_new_given(&you, &team.project, "Next", "Later.", "w2").unwrap();
+    let w2 = member_of(&team.w2).id;
+    let told = ledger.unread_for_member(w2).unwrap();
+    let run = run_of(board, w2, unread.id, "p0");
+    ledger.protect_stop(&run).unwrap();
+    assert!(ledger.record_stop_proof(&run, 1_000).unwrap());
+    let stage = staged(board, &run, w1, Party::Person, None);
+    let move_of = || ledger.pending_handoff_get(unread.id).unwrap().map(|one| (one.stage_id, one.blocked));
+    assert_eq!(change("w2", None, "codex", Some(&[unread.id])).1, [0; 0]);
+    assert_eq!(move_of(), Some((stage, false)), "in flight");
+    ledger.pending_handoff_finish(unread.id, stage, cf_ledger::HandoffOutcome::Blocked, None, 1_000).unwrap();
+    assert_eq!(change("w2", None, "pi", Some(&[])).1, [0; 0]);
+    assert_eq!(move_of(), Some((stage, true)), "not one that follows the change");
+    assert_eq!(change("w2", None, "muse", Some(&[unread.id])).1, [0; 0]);
+    assert_eq!(move_of(), None);
+    blocked(board, &run_of(board, w2, unread.id, "p2"));
+    assert_eq!(change("w2", None, "codex", None).1, [unread.id]);
+    assert_eq!(ledger.unread_for_member(w2).unwrap(), told);
+}
+
 fn pause_task(ledger: &Ledger, project_id: i64, task: i64) -> i64 {
     let spec = ledger
         .spec_create(&cf_ledger::NewProjectSpec {

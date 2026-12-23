@@ -775,7 +775,7 @@ index 8b89e66..65f67bf 100644
          value
      }
 diff --git a/crates/core/src/commands/version.rs b/crates/core/src/commands/version.rs
-index 180a3a4..e9f2df7 100644
+index 180a3a4..c886511 100644
 --- a/crates/core/src/commands/version.rs
 +++ b/crates/core/src/commands/version.rs
 @@ -1,10 +1,26 @@
@@ -801,7 +801,7 @@ index 180a3a4..e9f2df7 100644
          "version": env!("CARGO_PKG_VERSION"),
          "target": std::env::consts::ARCH,
          "os": std::env::consts::OS,
-+        "cf4PatchRevision": 4,
++        "cf4PatchRevision": 5,
 +        "cf4Features": CF4_FEATURES,
      }))
  }
@@ -8142,7 +8142,7 @@ index 0fee695..034c4cf 100644
 +    assert!(sink::recorded().is_empty());
 +}
 diff --git a/crates/windows/src/input/keyboard/keyboard_map.rs b/crates/windows/src/input/keyboard/keyboard_map.rs
-index 5c3aa27..38c99dc 100644
+index 5c3aa27..fd3c1fa 100644
 --- a/crates/windows/src/input/keyboard/keyboard_map.rs
 +++ b/crates/windows/src/input/keyboard/keyboard_map.rs
 @@ -1,3 +1,6 @@
@@ -8152,7 +8152,7 @@ index 5c3aa27..38c99dc 100644
  //! Key-name to Windows virtual-key resolution.
  //!
  //! Key *names* are a shared contract with macOS: every name
-@@ -263,3 +266,94 @@ mod imp {
+@@ -263,3 +266,102 @@ mod imp {
  #[cfg(test)]
  #[path = "keyboard_map_tests.rs"]
  mod tests;
@@ -8173,7 +8173,11 @@ index 5c3aa27..38c99dc 100644
 +            // or require AltGr. Only the reviewed, unmodified OEM comma is safe.
 +            (scan(u16::from(b',')) == 0xbc).then_some(0xbc)
 +        }
-+        ([Ctrl], "a" | "f" | "s" | "z" | "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9")
++        (
++            [Ctrl],
++            "a" | "c" | "f" | "s" | "v" | "x" | "z" | "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8"
++            | "9",
++        )
 +        | ([Ctrl, Shift] | [Shift, Ctrl], "z") => {
 +            // A Ctrl shortcut always addresses the bare virtual key, even
 +            // when producing that character would require Shift or AltGr.
@@ -8237,6 +8241,9 @@ index 5c3aa27..38c99dc 100644
 +    for scan in [-1, 0x131, 0x641, 0x657, 0x65b, 0x612] {
 +        assert_eq!(resolve(vec![Ctrl], "1", scan), Some(0x31));
 +        assert_eq!(resolve(vec![Ctrl], "a", scan), Some(0x41));
++        assert_eq!(resolve(vec![Ctrl], "c", scan), Some(0x43));
++        assert_eq!(resolve(vec![Ctrl], "v", scan), Some(0x56));
++        assert_eq!(resolve(vec![Ctrl], "x", scan), Some(0x58));
 +        assert_eq!(resolve(vec![Ctrl, Shift], "z", scan), Some(0x5a));
 +        assert_eq!(resolve(vec![Ctrl], ",", scan), None);
 +    }
@@ -8244,7 +8251,8 @@ index 5c3aa27..38c99dc 100644
 +    assert_eq!(resolve(vec![Ctrl, Shift], "1", 0x131), None);
 +    assert_eq!(resolve(vec![Alt], "tab", 0), None);
 +    assert_eq!(resolve(vec![Meta], "a", 0), None);
-+    assert_eq!(resolve(vec![Ctrl], "c", 0), None);
++    assert_eq!(resolve(vec![Ctrl], "w", 0), None);
++    assert_eq!(resolve(vec![Ctrl, Shift], "v", 0), None);
 +    assert_eq!(resolve(vec![], "forwarddelete", 0), Some(VK_DELETE));
 +}
 diff --git a/crates/windows/src/input/keyboard/keyboard_text.rs b/crates/windows/src/input/keyboard/keyboard_text.rs
@@ -9071,10 +9079,10 @@ index 665d23c..5be552c 100644
  pub(crate) mod window;
 diff --git a/crates/windows/src/system/release_guard.rs b/crates/windows/src/system/release_guard.rs
 new file mode 100644
-index 0000000..fd0f7e3
+index 0000000..2203ce2
 --- /dev/null
 +++ b/crates/windows/src/system/release_guard.rs
-@@ -0,0 +1,852 @@
+@@ -0,0 +1,863 @@
 +// ADDED BY ConsensFlow 4 (Apache-2.0 Section 4(b) notice, 2026-12-21):
 +// Independent release-only guard. Only the worker can arm a key. The guard
 +// never posts a down event, activates a window or receives text.
@@ -9285,7 +9293,7 @@ index 0000000..fd0f7e3
 +            || event.flags & !KEYEVENTF_EXTENDEDKEY != 0
 +            || !matches!(event.vk,
 +                0x08 | 0x09 | 0x0d | VK_CONTROL | VK_SHIFT | 0x1b | 0x20..=0x28 |
-+                0x2e | 0x31..=0x39 | 0x41 | 0x46 | 0x53 | 0x5a | 0xbc)
++                0x2e | 0x31..=0x39 | 0x41 | 0x43 | 0x46 | 0x53 | 0x56 | 0x58 | 0x5a | 0xbc)
 +            || self.stack.iter().any(|(_, key)| key.vk == event.vk)
 +        {
 +            return Err("invalid_arm");
@@ -9633,6 +9641,17 @@ index 0000000..fd0f7e3
 +        scan: 77,
 +        flags: KEYEVENTF_EXTENDEDKEY,
 +    };
++
++    #[test]
++    fn arm_accepts_the_copy_cut_and_paste_keys() {
++        keys::reset();
++        let mut ledger = Ledger::new(test_held);
++        for (seq, vk) in (1..).zip([0x43, 0x56, 0x58]) {
++            ledger.arm(seq, KeyboardInputEvent { vk, ..CTRL }).unwrap();
++        }
++        let close_window = KeyboardInputEvent { vk: 0x57, ..CTRL };
++        assert_eq!(ledger.arm(4, close_window), Err("invalid_arm"));
++    }
 +
 +    #[test]
 +    fn baseline_and_lifo_disarm_leave_only_outstanding_keys() {
@@ -11101,9 +11120,9 @@ index 3ba2bc8..e1b01d5 100644
          exit_within(&mut unmarked, Duration::from_secs(1)).is_none(),
          "a process without the marker was stopped"
 diff --git a/tests/fixtures/contract/inventory-version_reports_package_version_target_and_os.json b/tests/fixtures/contract/inventory-version_reports_package_version_target_and_os.json
-index 7f403a2..5c59690 100644
+index 7f403a2..c7ecea5 100644
 --- a/tests/fixtures/contract/inventory-version_reports_package_version_target_and_os.json
 +++ b/tests/fixtures/contract/inventory-version_reports_package_version_target_and_os.json
 @@ -1 +1 @@
 -{"os":"<varies>","target":"<varies>","version":"<varies>"}
-+{"cf4Features":[],"cf4PatchRevision":4,"os":"<varies>","target":"<varies>","version":"<varies>"}
++{"cf4Features":[],"cf4PatchRevision":5,"os":"<varies>","target":"<varies>","version":"<varies>"}

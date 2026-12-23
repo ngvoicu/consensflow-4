@@ -8,13 +8,19 @@
 
 use std::sync::Arc;
 
-use cf_engine::{BoardError, Caller};
-use cf_ledger::Project;
-use cf_proto::{BoardCall, BoardReply};
+use cf_engine::BoardError;
+use cf_proto::BoardCall;
 use tokio::sync::watch;
 
 use crate::board::BoardRuntime;
 use crate::desktop::{DesktopCallContext, DesktopCallOutcome};
+
+/// The refusal of a desktop call that carries no OS-verified peer PID (`[BCU-09]`, Blocker #1).
+pub(crate) fn desktop_needs_peer_pid() -> BoardError {
+    BoardError::NotAllowed(
+        "desktop tool calls require an authenticated local peer PID inside a team member terminal".to_owned(),
+    )
+}
 
 /// Initialized caller/project metadata resolved under a brief `self.turn` snapshot before the OS
 /// peer-ancestry walk runs (`[BCU-09]`, Blocker #1).
@@ -49,9 +55,7 @@ impl BoardRuntime {
         mut conn_closed: Option<watch::Receiver<bool>>,
     ) -> Result<DesktopCallOutcome, BoardError> {
         let Some(peer_pid) = peer_pid else {
-            return Err(BoardError::NotAllowed(
-                "desktop tool calls require an authenticated local peer PID inside a team member terminal".to_owned(),
-            ));
+            return Err(desktop_needs_peer_pid());
         };
         let Some(grant_token) = pass.map(str::to_owned) else {
             return Err(BoardError::NotAllowed(
@@ -109,82 +113,6 @@ impl BoardRuntime {
         self.desktop().handle_call_with_disconnect(ctx, call, conn_closed).await
     }
 
-    /// Synchronous entry point called from `board/dispatch.rs` outside `self.turn`.
-    /// Fails closed whenever `peer_pid` is `None` so no caller without OS peer-ancestry proof can
-    /// invoke desktop tools (`[BCU-09]`, Blocker #1).
-    pub(crate) fn handle_desktop(
-        self: &Arc<Self>,
-        caller: &Caller,
-        pass: Option<&str>,
-        validated_run_gen: Option<i64>,
-        peer_pid: Option<u32>,
-        project: &Project,
-        call: BoardCall,
-    ) -> Result<BoardReply, BoardError> {
-        let Some(peer_pid) = peer_pid else {
-            return Err(BoardError::NotAllowed(
-                "desktop tool calls require an authenticated local peer PID inside a team member terminal".to_owned(),
-            ));
-        };
-        let Some(project_incarnation) = self.lookup_live_project_incarnation(project) else {
-            return Err(BoardError::NotFound(format!("unknown project {:?}", project.slug)));
-        };
-
-        let member = match caller {
-            Caller::Person => {
-                return Err(BoardError::NotAllowed(
-                    "desktop tool calls require an authenticated local team member terminal; use desktop control status/stop instead"
-                        .to_owned(),
-                ));
-            }
-            Caller::Member(member) => {
-                if member.role.is_counsel() {
-                    return Err(BoardError::NotAllowed(
-                        "Counsel is read-only and cannot invoke desktop tools".to_owned(),
-                    ));
-                }
-                member
-            }
-        };
-
-        let Some(grant_run_gen) = validated_run_gen else {
-            return Err(BoardError::NotAllowed(
-                "a team member must invoke desktop tools with a live terminal run grant".to_owned(),
-            ));
-        };
-        let Some(grant_token) = pass.map(str::to_owned) else {
-            return Err(BoardError::NotAllowed(
-                "a team member must invoke desktop tools with a live terminal run grant".to_owned(),
-            ));
-        };
-
-        let init = DesktopCallInit {
-            project_id: project.id,
-            project_slug: project.slug.clone(),
-            project_incarnation,
-            member_id: member.id,
-            member_name: member.name.clone(),
-            task_db_id: member.scope,
-            grant_run_gen,
-        };
-        let auth = self.verify_desktop_peer_and_live_turn(
-            init.project_id,
-            &init.project_slug,
-            init.project_incarnation,
-            init.member_id,
-            &init.member_name,
-            init.task_db_id,
-            init.grant_run_gen,
-            &grant_token,
-            peer_pid,
-            None,
-            None,
-        )?;
-        let ctx = self.build_desktop_call_context(init, auth, grant_token, peer_pid);
-        self.desktop().seed_host_env(self.env());
-        self.desktop().handle_board_call_sync(self.rt_handle(), ctx, call)
-    }
-
     fn build_desktop_call_context(
         self: &Arc<Self>,
         init: DesktopCallInit,
@@ -233,6 +161,7 @@ impl BoardRuntime {
             task_label,
             run_gen: grant_run_gen,
             turn_epoch,
+            blind_task: self.key_is_blind_task(task_db_id),
             revalidate,
         }
     }

@@ -1170,7 +1170,7 @@ impl BoardRuntime {
             return;
         }
         let now_ms = self.wall_now();
-        let refused = refusal.as_ref().map(|refusal| self.refused(key.member, refusal, now_ms));
+        let refused = refusal.as_ref().map(|refusal| self.refused(key, refusal, now_ms));
         let cooldown = refused.as_ref().and_then(Refused::cooldown);
         let rate = refusal.as_ref().is_some_and(|r| r.refused == cf_harness::record::Refused::Rate);
         // What its harness said of it (its terminal's status line), else what its record says the
@@ -1392,7 +1392,7 @@ impl BoardRuntime {
         let _ = desktop_rev.wait_sync(Some(&self.rt));
         if let Some(refusal) = refusal {
             let now_ms = self.wall_now();
-            let refused = self.refused(key.member, &refusal, now_ms);
+            let refused = self.refused(key, &refusal, now_ms);
             if !self.on_refusal(key, pane_id, &refusal, |live| end.current(live) && !live.telling.in_turn()) {
                 if key.task.is_none() {
                     self.notify_coordinator_attention(
@@ -1470,7 +1470,7 @@ impl BoardRuntime {
         prev: Option<ReplyCursor>,
     ) -> (Option<String>, Option<ReplyCursor>) {
         let ledger = self.board.ledger();
-        let Some(member) = ledger.member(key.member).ok().flatten() else {
+        let Some(member) = self.member_running(key) else {
             return (None, prev);
         };
         let Some(folders) = crate::history::Folders::of(&self.cfg.env) else {
@@ -1631,7 +1631,7 @@ impl BoardRuntime {
     /// ([`cf_harness::Harness::status_refusal`]): a spent quota's reset where its words say it, else
     /// as its harness's own command says it, where its adapter knows one, as
     /// [`Self::refusal_in`] asks it. The harness is the one `record` was read of, else the one
-    /// `key`'s member runs. None where it is no refusal.
+    /// `key`'s terminal runs. None where it is no refusal.
     fn refusal_said(
         &self,
         key: PaneKey,
@@ -1642,7 +1642,7 @@ impl BoardRuntime {
         let (harness, text, member) = match record {
             Some(TerminalRecord { harness, text, member }) => (harness, Some(text.as_str()), member),
             None => {
-                current = self.board.ledger().member(key.member).ok().flatten()?;
+                current = self.member_running(key)?;
                 (self.harnesses.get(current.harness.as_str())?, None, &current)
             }
         };
@@ -1725,7 +1725,7 @@ impl BoardRuntime {
     /// ([`Self::conversation_named_now`]).
     fn terminal_record(&self, key: PaneKey) -> Option<TerminalRecord> {
         let ledger = self.board.ledger();
-        let member = ledger.member(key.member).ok().flatten()?;
+        let member = self.member_running(key)?;
         let folders = crate::history::Folders::of(&self.cfg.env)?;
         let project = ledger.project(member.project_id).ok().flatten()?;
         let cwd = cf_base::paths::canonical(Path::new(&project.dir)).unwrap_or_else(|_| PathBuf::from(&project.dir));

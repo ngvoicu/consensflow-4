@@ -285,7 +285,7 @@ pub async fn start_project(client: &HostClient, dir: &Path, name: &str, members:
         specs: None,
     };
     let started = board_call(client, None, None, call).await;
-    let HostResponse::Board { reply } = started else { panic!("{started:?}") };
+    let HostResponse::Board { reply, .. } = started else { panic!("{started:?}") };
     let BoardReply::ProjectStarted { project, .. } = *reply else { panic!("{reply:?}") };
     project.slug
 }

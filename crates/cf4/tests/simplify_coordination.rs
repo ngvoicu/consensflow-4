@@ -296,7 +296,7 @@ fn chief_delivers_alone_with_counsel_and_with_a_reviewer() {
     assert_eq!(std::fs::read_to_string(scene.project.join("solo.txt")).unwrap(), "solo-ok\n");
     assert!(scene.board().tasks.is_empty(), "Chief alone should not need tasks");
     let solo_role = scene.out("chief-role-solo.txt");
-    assert!(solo_role.contains("No delegatable team roles are staffed yet — handle work directly."), "{solo_role}");
+    assert!(solo_role.contains("if none are staffed, handle work directly."), "{solo_role}");
     assert!(solo_role.contains("Handle simple, low-risk work directly."), "{solo_role}");
     assert!(!solo_role.to_lowercase().contains("own hands"), "{solo_role}");
 
@@ -392,10 +392,7 @@ fn mid_session_staffing_updates_the_chief_without_a_restart() {
     assert!(scene.cf4(&["inbox"]).contains("t1"));
     let (ok, chief_role_solo, err) = scene.cf4_as_raw("chief", &["role"]);
     assert!(ok, "{err}");
-    assert!(
-        chief_role_solo.contains("No delegatable team roles are staffed yet — handle work directly."),
-        "{chief_role_solo}"
-    );
+    assert!(chief_role_solo.contains("if none are staffed, handle work directly."), "{chief_role_solo}");
     assert!(
         chief_role_solo.contains("Read once per turn. Notes and result may be grouped by task."),
         "{chief_role_solo}"
@@ -420,7 +417,8 @@ fn mid_session_staffing_updates_the_chief_without_a_restart() {
     assert_eq!(member_shown(&scene, "chief").pane_id.as_deref(), Some(chief_pane.as_str()), "Chief must not restart");
     let c3 = scene.out("chief-t3.txt");
     assert!(c3.contains("+ @w1: worker (standard)\n") && !c3.contains("scripted"), "{c3}");
-    assert!(c3.contains("Your role brief changed with them: read it again."), "{c3}");
+    assert!(c3.contains("Staffed delegatable roles now: designer, worker."), "{c3}");
+    assert!(!c3.contains("Your role brief changed"), "{c3}");
     let (ok, chief_role_with_w1, err) = scene.cf4_as_raw("chief", &["role"]);
     assert!(ok, "{err}");
     assert!(
@@ -428,19 +426,20 @@ fn mid_session_staffing_updates_the_chief_without_a_restart() {
         "{chief_role_with_w1}"
     );
 
-    // Confirm Worker's role brief keeps single-message inbox help.
+    // Confirm Worker's role brief has the same inbox help.
     scene.cf4(&["task", "new", "Check worker role", "--brief", "Dump role.", "--to", "w1"]);
     scene.wait_task("T-1", TaskState::Finished);
     let wr = scene.out("w1-role.txt");
-    assert!(wr.contains("Read one message per turn."), "{wr}");
+    assert!(wr.contains("Read once per turn. Notes and result may be grouped by task."), "{wr}");
 
     scene.cf4(&["team", "remove", "w1"]);
     scene.cf4(&["say", "chief", "Check role after worker removal."]);
     wait(20, "Chief reads its updated role", || !scene.out("chief-role-final.txt").is_empty());
     assert_eq!(member_shown(&scene, "chief").pane_id.as_deref(), Some(chief_pane.as_str()));
     let final_role = scene.out("chief-role-final.txt");
-    assert!(final_role.contains("- Image Designer —") && !final_role.contains("- Worker —"), "{final_role}");
-    assert!(scene.out("chief-t4.txt").contains("- @w1: worker (standard)"));
+    assert!(final_role.contains("- Image Designer —") && final_role.contains("- Worker —"), "{final_role}");
+    let c4 = scene.out("chief-t4.txt");
+    assert!(c4.contains("- @w1: worker (standard)\nStaffed delegatable roles now: designer."), "{c4}");
 }
 
 #[test]

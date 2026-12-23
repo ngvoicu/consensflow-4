@@ -118,7 +118,7 @@ impl BoardRuntime {
             return true;
         }
         let now = self.wall_now();
-        let refusal = self.refused(key.member, observed, now);
+        let refusal = self.refused(key, observed, now);
         let kind = match observed.refused {
             Kind::Rate | Kind::ModelUnavailable => {
                 if let Some(cooldown) = refusal.cooldown() {
@@ -151,6 +151,8 @@ impl BoardRuntime {
             Kind::Usage => RefusalKind::Usage,
             Kind::Credits => RefusalKind::Credit,
         };
+        // Read before its terminal is detached.
+        let ran = self.member_running(key);
         let heading = Refused::heading(observed.refused, refusal.scope);
         let detail = refusal.diagnostic_detail(&heading);
         let evidence = BlockEvidence {
@@ -193,7 +195,7 @@ impl BoardRuntime {
                 return true;
             }
         };
-        self.quota_refused(key, &member, refusal.scope, observed);
+        self.quota_refused(key, ran.as_ref().unwrap_or(&member), refusal.scope, observed);
         if let Some(slot) = self.slots().get_mut(&key) {
             slot.retry_attempt = None;
             if let Some(message_id) = message {

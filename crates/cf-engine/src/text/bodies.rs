@@ -887,39 +887,33 @@ pub fn ended_at_start_body(ended: &str) -> String {
 }
 
 /// Told a standing seat beside what it reads, when the team changed since it saw it (`BFR-08`):
-/// a line a member (`+` joined, `~` changed, `-` left), and the roles staffed now when its role
-/// brief changed with them.
-pub fn team_changed_body(lines: &[String], roles: Option<&[MemberRole]>) -> String {
-    team_body("The team changed since you last saw it:", lines, roles)
+/// a line a member (`+` joined, `~` changed, `-` left), the roles staffed now where the change
+/// was one of them (`staffed`), and that its role brief changed, where it did.
+pub fn team_changed_body(lines: &[String], staffed: Option<&[MemberRole]>, brief_changed: bool) -> String {
+    team_body("The team changed since you last saw it:", lines, staffed, brief_changed)
 }
 
 /// Told a standing seat that has not seen its team in the conversation it is in (`BCC-05`): the
-/// team as it may see it now, a line a member (`@name: what it is`), and the roles staffed now
-/// when its role brief changed with them.
-pub fn team_now_body(lines: &[String], roles: Option<&[MemberRole]>) -> String {
-    team_body("Your team as it stands:", lines, roles)
+/// team as it may see it now, a line a member (`@name: what it is`), the roles staffed now where it
+/// delegates to them (`staffed`), and that its role brief changed, where it did.
+pub fn team_now_body(lines: &[String], staffed: Option<&[MemberRole]>, brief_changed: bool) -> String {
+    team_body("Your team as it stands:", lines, staffed, brief_changed)
 }
 
-/// `heading` with its lines under it, where there are any, and the roles staffed now, where given.
-fn team_body(heading: &str, lines: &[String], roles: Option<&[MemberRole]>) -> String {
-    let mut parts = Vec::new();
-    if !lines.is_empty() {
-        parts.push(format!("{heading}\n{}", lines.join("\n")));
-    }
-    if let Some(roles) = roles {
-        let mut words: Vec<&str> = Vec::with_capacity(roles.len());
-        for role in roles {
-            let word = role.effective().word();
-            if !words.contains(&word) {
-                words.push(word);
-            }
+fn team_body(heading: &str, lines: &[String], staffed: Option<&[MemberRole]>, brief_changed: bool) -> String {
+    let mut body = format!("{heading}\n{}", lines.join("\n"));
+    match staffed {
+        None => {}
+        Some([]) => body.push_str("\nNo delegatable roles are staffed right now — handle work directly."),
+        Some(roles) => {
+            let words: Vec<&str> = roles.iter().map(|role| role.word()).collect();
+            body.push_str(&format!("\nStaffed delegatable roles now: {}.", words.join(", ")));
         }
-        parts.push(format!(
-            "Staffed roles now: {}. Your role brief changed with them: read it again.",
-            words.join(", ")
-        ));
     }
-    parts.join("\n")
+    if brief_changed {
+        body.push_str("\nYour role brief changed: read it again.");
+    }
+    body
 }
 
 /// Board note to a standing seat whose role brief changed with the user's global rules. One constant

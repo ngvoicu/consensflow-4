@@ -15,6 +15,7 @@ pub mod usage;
 
 pub use stop::stop_answer;
 
+use crate::hook::{self, Asked, Syntax};
 use crate::{
     DeliveryDoor, Flag, Harness, HarnessCapabilities, HarnessMeta, InstallPaths, LaunchSpec, MemberLaunch, StatusSource,
 };
@@ -49,7 +50,9 @@ const FLAGS: &[Flag] = &[
               conversation was last told (the whole team, the first time), and a word to read its \
               role brief first where its session was not given it as it is now, whether the person \
               typed or the board did, as a step injected the way agy 1.5.30's own hooks guide says \
-              (read there, not yet seen in a run); it asks the board nothing between turns, so an \
+              (read there, not yet seen in a run). For whoever takes tasks, a `PreInvocation` hook \
+              runs `cf4 session-role --mid-turn`, which says at the turn's later model calls how \
+              many messages wait. Neither asks the board anything between turns, so an \
               idle member stays idle. News past what a hook may print (16,000 bytes) is not \
               printed, and on Windows no hooks are written where the cf4 command's path holds `\"` \
               or `%`: the team is then told with the next inbox read, and a 404 ends the turn",
@@ -197,6 +200,14 @@ impl Harness for Agy {
         Some(env.profile_or_home().join(".gemini").join("antigravity-cli").join("settings.json"))
     }
 
+    /// The role's rule, in the folder of the launch's own handed as an extra workspace folder.
+    fn role_file(&self, launch_dir: &std::path::Path, cwd: &std::path::Path, role_brief: &str) -> crate::LaunchFile {
+        crate::LaunchFile {
+            path: role_folder(launch_dir).join(".agents").join("rules").join("consensflow-role.md"),
+            contents: rule_text(cwd, role_brief),
+        }
+    }
+
     fn pick_flags(&self) -> crate::pick::PickFlags {
         crate::pick::PickFlags {
             model: &["--model"],
@@ -295,8 +306,7 @@ impl Harness for Agy {
         // agy then lists that folder among its workspaces before the one it was started in, and
         // may start a command in it (seen live, agy 1.5.26): the rule names the project's folder
         // first. `cwd` itself is not handed again.
-        let role = member.launch_dir.join("role");
-        let rule = role.join(".agents").join("rules").join("consensflow-role.md");
+        let role = role_folder(member.launch_dir);
         args.extend(["--add-dir".to_owned(), role.to_string_lossy().into_owned()]);
         let trusted_dirs = vec![member.cwd.to_string_lossy().into_owned(), role.to_string_lossy().into_owned()];
         // Without asking first, in the project's folder trusted for this launch, always: a
@@ -323,10 +333,9 @@ impl Harness for Agy {
         args.extend(own_args);
 
         let mut files = vec![
-            crate::LaunchFile { path: rule, contents: rule_text(member.cwd, member.role_brief) },
+            self.role_file(member.launch_dir, member.cwd, member.role_brief),
             crate::LaunchFile { path: settings, contents: settings_with(theirs, trusted_dirs) },
         ];
-        let tells_session = member.conversation.is_some() || member.pre_turn;
         let deny_browser_cmd = if caps.agy.deny_browser_subagent {
             let script_path = member.launch_dir.join(deny_browser_hook_filename(cfg!(windows)));
             if let Some(cmd) = deny_browser_hook_command(&script_path, cfg!(windows)) {
@@ -341,9 +350,7 @@ impl Harness for Agy {
         } else {
             None
         };
-        if let Some(contents) =
-            hooks_json(member.cf4, cfg!(windows), tells_session, member.pre_turn, deny_browser_cmd.as_deref())
-        {
+        if let Some(contents) = hooks_json(member, cfg!(windows), deny_browser_cmd.as_deref()) {
             files.push(crate::LaunchFile { path: role.join(".agents").join("hooks.json"), contents });
         }
 
@@ -405,6 +412,11 @@ fn settings_with(theirs: serde_json::Map<String, serde_json::Value>, trusted_dir
     }
     settings.insert("trustedWorkspaces".to_owned(), trusted.into());
     serde_json::Value::Object(settings).to_string()
+}
+
+/// The folder of the launch's own that agy is handed beside the project's.
+fn role_folder(launch_dir: &std::path::Path) -> std::path::PathBuf {
+    launch_dir.join("role")
 }
 
 /// The role's rule: always on, as agy reads a rule's front matter. It says first where the agent
@@ -689,39 +701,33 @@ try {
 "#;
 
 /// Per-launch `.agents/hooks.json` in `<launch>/role`. Every launch's runs `cf4 session-role
-/// --stop` on `Stop` ([`stop_answer`], `ITR-04`). With `tells_session`, it runs `cf4 session-role
-/// --quiet` on `SessionStart` and on each turn's first `PreInvocation`, so the board learns agy's
-/// `conversation_id` as soon as the window opens (and again on `/new`), before any board command
-/// is called. With `turn` (`MemberLaunch::pre_turn`, `BCC-05`), `PreInvocation` runs `cf4
-/// session-role --turn` instead, which tells the session too and hands the turn what changed of
-/// the team as it starts. With `deny_browser_cmd`, adds a `PreToolUse` deny group matching
-/// `invoke_subagent` (`BCU-07`). Never writes to `~/.gemini` or the project's own `.agents`.
-fn hooks_json(
-    cf4: &std::path::Path,
-    windows: bool,
-    tells_session: bool,
-    turn: bool,
-    deny_browser_cmd: Option<&str>,
-) -> Option<String> {
-    // agy's own hooks guide: each of these events takes its handlers in a flat list.
-    let handler =
-        |command: String| serde_json::json!([{ "type": "command", "command": command, "timeout": HOOK_SECONDS }]);
+/// --stop` on `Stop` ([`stop_answer`], `ITR-04`). A standing seat's or a kept conversation's runs it
+/// with `--quiet` on `SessionStart` and at each turn's first `PreInvocation`, so the board learns
+/// agy's `conversation_id` as soon as the window opens (and again on `/new`), before any board
+/// command is called. `PreInvocation`, which comes before each model call of a turn, is where agy
+/// takes the word of the member's turns too ([`hook::of_turns`]): `--turn`, which tells the session
+/// itself, and `--mid-turn` answer each the calls that are theirs. With `deny_browser_cmd`, adds a
+/// `PreToolUse` deny group matching `invoke_subagent` (`BCU-07`). Never writes to `~/.gemini` or the
+/// project's own `.agents`.
+fn hooks_json(member: &MemberLaunch<'_>, windows: bool, deny_browser_cmd: Option<&str>) -> Option<String> {
+    let syntax = if windows { Syntax::Cmd } else { Syntax::Posix };
+    let quiet = (member.conversation.is_some() || member.pre_turn).then_some(Asked::Quiet);
+    let (_, turns) = hook::of_turns(member);
+    let before_a_model_call = quiet.filter(|_| turns != Asked::Turn).into_iter().chain([turns]);
     let mut hooks = serde_json::Map::new();
-    if let Some(stop_cmd) = crate::session_role::stop_command(cf4, windows) {
-        hooks.insert("Stop".to_owned(), handler(stop_cmd));
-        if tells_session {
-            if let Some(quiet_cmd) = crate::session_role::capture_command(cf4, windows) {
-                let quiet = handler(quiet_cmd);
-                let pre = if turn {
-                    crate::session_role::turn_command(cf4, windows).map(handler)
-                } else {
-                    Some(quiet.clone())
-                };
-                if let Some(pre) = pre {
-                    hooks.insert("PreInvocation".to_owned(), pre);
-                    hooks.insert("SessionStart".to_owned(), quiet);
-                }
-            }
+    // agy's own hooks guide: each of these events takes its handlers in a flat list.
+    for (event, asked) in [
+        ("Stop", vec![Asked::Stop]),
+        ("SessionStart", quiet.into_iter().collect()),
+        ("PreInvocation", before_a_model_call.collect()),
+    ] {
+        let handlers: Vec<_> = asked
+            .into_iter()
+            .filter_map(|asked| syntax.command(member.cf4, asked))
+            .map(|command| serde_json::json!({ "type": "command", "command": command, "timeout": HOOK_SECONDS }))
+            .collect();
+        if !handlers.is_empty() {
+            hooks.insert(event.to_owned(), handlers.into());
         }
     }
     if let Some(deny_cmd) = deny_browser_cmd {
@@ -1001,6 +1007,7 @@ mod tests {
             global_settings: crate::OwnSettings::None,
             via_batch_shim: false,
             pre_turn: false,
+            role_boot: None,
         })
     }
 
@@ -1035,6 +1042,7 @@ mod tests {
             global_settings: crate::OwnSettings::None,
             via_batch_shim: false,
             pre_turn: false,
+            role_boot: None,
         })
     }
 
@@ -1272,6 +1280,7 @@ mod tests {
             global_settings: crate::OwnSettings::None,
             via_batch_shim: false,
             pre_turn: false,
+            role_boot: None,
         })
     }
 
@@ -1362,8 +1371,7 @@ gemini-3.6-flash-medium        Gemini 3.6 Flash (Medium)\n\
 
     #[test]
     fn the_list_agy_printed_for_a_signed_in_account_names_gpt_oss_120b() {
-        let file = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/agy/live/models.txt");
-        let listing = models_listed(&std::fs::read_to_string(file).unwrap(), 1).unwrap();
+        let listing = models_listed(include_str!("../../tests/fixtures/agy/live/models.txt"), 1).unwrap();
         assert_eq!(listing.models.len(), 6);
         let oss = listing.models.iter().find(|model| model.id == "gpt-oss-120b-medium").unwrap();
         assert_eq!(oss.label, "GPT-OSS 120B (Medium)");
@@ -1419,102 +1427,72 @@ gemini-3.6-flash-medium        Gemini 3.6 Flash (Medium)\n\
         serde_json::from_str(&file.contents).unwrap()
     }
 
+    /// Each event's hooks, by the words they hand `cf4`, off Windows and on it.
+    fn words_of(member: &MemberLaunch<'_>, windows: bool) -> serde_json::Value {
+        let cf4 = if windows { r"C:\a b\cf4.exe" } else { "/a b/cf4" };
+        let member = MemberLaunch { cf4: Path::new(cf4), ..*member };
+        let called = if windows { r#""C:\a b\cf4.exe" session-role "# } else { "'/a b/cf4' session-role " };
+        let hooks: serde_json::Value = serde_json::from_str(&hooks_json(&member, windows, None).unwrap()).unwrap();
+        let events = hooks["consensflow"].as_object().unwrap().iter();
+        events
+            .map(|(event, handlers)| {
+                let words = handlers.as_array().unwrap().iter().map(|handler| {
+                    assert_eq!((&handler["type"], &handler["timeout"]), (&"command".into(), &10.into()));
+                    handler["command"].as_str().unwrap().strip_prefix(called).unwrap().to_owned()
+                });
+                (event.clone(), words.collect::<serde_json::Value>())
+            })
+            .collect()
+    }
+
+    /// agy has one event before each model call of a turn: the first call's hook tells the session
+    /// (`--quiet`, or `--turn` with a standing seat's team news, `BCC-05`), and a later one's says how
+    /// many messages wait (`--mid-turn`). The board is told no session where none is kept, but for a
+    /// standing seat's.
     #[test]
-    fn session_start_hook_is_written_in_role_folder_only_when_keeping_conversation() {
-        let new = launched(Some(crate::Conversation::New { name: "ignored" }), &[]);
-        let parsed = hooks_of(&new);
-        let entry = &parsed["consensflow"]["SessionStart"][0];
-        assert_eq!(entry["type"], "command");
-        assert_eq!(entry["timeout"], 10);
-        assert!(entry["command"].as_str().unwrap().contains("session-role --quiet"), "{entry}");
-        assert_eq!(parsed["consensflow"]["PreInvocation"][0], *entry);
-
-        // Asked for none, the board is told no session.
-        let none = hooks_of(&launched(None, &[]));
-        assert_eq!(none["consensflow"].as_object().unwrap().keys().collect::<Vec<_>>(), ["Stop"]);
-
-        // Explicit Unix and Windows formatting (same binary logic on every OS).
-        let unix: serde_json::Value =
-            serde_json::from_str(&hooks_json(Path::new("/a b/cf4"), false, true, false, None).unwrap()).unwrap();
-        assert_eq!(unix["consensflow"]["SessionStart"][0]["command"], "'/a b/cf4' session-role --quiet");
-        let win: serde_json::Value =
-            serde_json::from_str(&hooks_json(Path::new(r"C:\a b\cf4.exe"), true, true, false, None).unwrap()).unwrap();
-        assert_eq!(win["consensflow"]["SessionStart"][0]["command"], r#""C:\a b\cf4.exe" session-role --quiet"#);
-        assert_eq!(hooks_json(Path::new(r"C:\bad%dir\cf4.exe"), true, true, false, None), None);
+    fn its_hooks_tell_the_session_the_turns_news_and_the_messages_that_wait() {
+        for windows in [false, true] {
+            for conversation in [None, Some(crate::Conversation::New { name: "ignored" })] {
+                let words = |pre_turn| {
+                    let member = MemberLaunch { conversation, pre_turn, ..crate::tests::member_launch(&[], false) };
+                    words_of(&member, windows)
+                };
+                assert_eq!(
+                    words(true),
+                    serde_json::json!({ "Stop": ["--stop"], "SessionStart": ["--quiet"], "PreInvocation": ["--turn"] })
+                );
+                let taking_tasks = if conversation.is_some() {
+                    serde_json::json!({
+                        "Stop": ["--stop"], "SessionStart": ["--quiet"], "PreInvocation": ["--quiet", "--mid-turn"],
+                    })
+                } else {
+                    serde_json::json!({ "Stop": ["--stop"], "PreInvocation": ["--mid-turn"] })
+                };
+                assert_eq!(words(false), taking_tasks);
+            }
+        }
+        // What `cmd.exe` would read otherwise than meant: no hooks at all.
+        let odd = MemberLaunch { cf4: Path::new(r"C:\bad%dir\cf4.exe"), ..crate::tests::member_launch(&[], false) };
+        assert_eq!(hooks_json(&odd, true, None), None);
     }
 
     /// `ITR-04`: a 404 of the model service can end a turn in any agy terminal, so each launch
     /// has the `Stop` hook: a conversation kept, taken up, or named by the member's own
     /// arguments (none is kept then), a standing seat's or not.
     #[test]
-    fn every_launch_has_the_hook_that_goes_on_after_a_404_in_the_flat_form_of_each_system() {
-        let stop = |command: &str| serde_json::json!([{ "type": "command", "command": command, "timeout": 10 }]);
+    fn every_launch_has_the_hook_that_goes_on_after_a_404() {
+        let syntax = if cfg!(windows) { Syntax::Cmd } else { Syntax::Posix };
+        let command = syntax.command(Path::new("/bin/cf4"), Asked::Stop).unwrap();
+        let stop = serde_json::json!([{ "type": "command", "command": command, "timeout": 10 }]);
         let conversations =
             [None, Some(crate::Conversation::New { name: "n" }), Some(crate::Conversation::TakeUp { name: "c-1" })];
         for conversation in conversations {
             for pre_turn in [false, true] {
-                let spec = Agy.launch(&MemberLaunch {
-                    conversation,
-                    pre_turn,
-                    launch_dir: Path::new("/launch/w1"),
-                    cf4: Path::new("/bin/cf4"),
-                    ..crate::tests::member_launch(&[], false)
-                });
-                let command = crate::session_role::stop_command(Path::new("/bin/cf4"), cfg!(windows)).unwrap();
-                assert_eq!(hooks_of(&spec)["consensflow"]["Stop"], stop(&command), "{conversation:?} {pre_turn}");
+                let spec =
+                    Agy.launch(&MemberLaunch { conversation, pre_turn, ..crate::tests::member_launch(&[], false) });
+                assert_eq!(hooks_of(&spec)["consensflow"]["Stop"], stop, "{conversation:?} {pre_turn}");
             }
         }
-        for tells_session in [false, true] {
-            let hooks = |cf4, windows| -> Option<serde_json::Value> {
-                hooks_json(Path::new(cf4), windows, tells_session, false, None)
-                    .map(|text| serde_json::from_str(&text).unwrap())
-            };
-            let unix = hooks("/Applications/ConsensFlow 4.app/it's/cf4", false).unwrap();
-            assert_eq!(
-                unix["consensflow"]["Stop"],
-                stop(r"'/Applications/ConsensFlow 4.app/it'\''s/cf4' session-role --stop")
-            );
-            let windows = hooks(r"C:\Program Files\ConsensFlow 4\cf4.exe", true).unwrap();
-            assert_eq!(
-                windows["consensflow"]["Stop"],
-                stop(r#""C:\Program Files\ConsensFlow 4\cf4.exe" session-role --stop"#)
-            );
-            // What `cmd.exe` would read otherwise than meant: no hooks at all.
-            assert_eq!(hooks(r"C:\bad%dir\cf4.exe", true), None);
-        }
-    }
-
-    /// `BCC-05`: a standing terminal (`pre_turn`) has hooks.json
-    /// written, kept conversation or not, its `PreInvocation` running `cf4 session-role --turn`
-    /// (which tells the session too) and its `SessionStart` still the quiet capture.
-    #[cfg(unix)]
-    #[test]
-    fn a_standing_seats_hooks_hand_each_turn_its_team_news_before_its_first_model_call() {
-        let standing = |conversation| {
-            let agent_env = vec![("CF4_MEMBER".to_owned(), "pass".to_owned())];
-            Agy.launch(&MemberLaunch {
-                conversation,
-                pre_turn: true,
-                agent_env: &agent_env,
-                cf4: Path::new("/a b/cf4"),
-                launch_dir: Path::new("/launch/w1"),
-                ..crate::tests::member_launch(&[], false)
-            })
-        };
-        for conversation in [None, Some(crate::Conversation::New { name: "ignored" })] {
-            assert_eq!(
-                hooks_of(&standing(conversation)),
-                serde_json::json!({ "consensflow": {
-                    "SessionStart": [{ "type": "command", "command": "'/a b/cf4' session-role --quiet", "timeout": 10 }],
-                    "PreInvocation": [{ "type": "command", "command": "'/a b/cf4' session-role --turn", "timeout": 10 }],
-                    "Stop": [{ "type": "command", "command": "'/a b/cf4' session-role --stop", "timeout": 10 }],
-                } }),
-                "{conversation:?}"
-            );
-        }
-        let win: serde_json::Value =
-            serde_json::from_str(&hooks_json(Path::new(r"C:\a b\cf4.exe"), true, true, true, None).unwrap()).unwrap();
-        assert_eq!(win["consensflow"]["PreInvocation"][0]["command"], r#""C:\a b\cf4.exe" session-role --turn"#);
     }
 
     #[test]

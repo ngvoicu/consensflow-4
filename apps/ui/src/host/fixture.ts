@@ -18,11 +18,17 @@ import type { HostEvent } from "../bindings/HostEvent";
 import type { HostRequest } from "../bindings/HostRequest";
 import type { HostResponse } from "../bindings/HostResponse";
 import type { BoardCall } from "../bindings/BoardCall";
+import type { MemberRole } from "../bindings/MemberRole";
+import type { MemberSpec } from "../bindings/MemberSpec";
 import type { MemberView } from "../bindings/MemberView";
 import type { MemoryRecordView } from "../bindings/MemoryRecordView";
 import type { MemorySearchHit } from "../bindings/MemorySearchHit";
 import type { MessageView } from "../bindings/MessageView";
 import type { ProjectView } from "../bindings/ProjectView";
+import type { TeamSlot } from "../bindings/TeamSlot";
+import type { Tier } from "../bindings/Tier";
+import { memberSignature } from "../app/defaultTeam";
+import { NAME_PREFIX, nextName, SLOT_ROLES, slotRoleOf, TIERS } from "../app/projectForms";
 import claudeUrl from "../terminal/replays/claude.bin?url";
 import codexUrl from "../terminal/replays/codex.bin?url";
 import piUrl from "../terminal/replays/pi.bin?url";
@@ -51,6 +57,7 @@ const BOARD: BoardView = {
   project: { slug: "pantry", name: "pantry", dir: "/Users/demo/projects/pantry", description: "the household app", paused: false },
   change: 1,
   unreadForYou: 1,
+  defaultTeamDiffering: [],
   members: [
     { name: "chief", role: "chief", harness: "claude", model: "opus", effort: null, modelName: null, args: [], paneId: "pane-chief", running: true, status: { state: "working", msg: "Reading board inbox" }, unread: 0, held: null, stopped: false, startedOn: null, restartsAtRest: false, switchingTo: null, atRest: false, note: null, availability: { state: "available" as const }, tier: null, terminals: [{ task: null, paneId: "pane-chief", running: true, status: { state: "working", msg: "Reading board inbox" }, held: null }] },
     counsel("counsel", "claude", "opus"),
@@ -178,6 +185,34 @@ const RULES_VIEW: GlobalRulesView = {
   blockMaxBytes: 2500,
 };
 
+/** A newly hired or default-applied member on the made-up board. */
+function fixtureMemberFromSpec(name: string, role: MemberRole, tier: Tier | null, spec: MemberSpec): MemberView {
+  return {
+    name,
+    role,
+    harness: spec.harness,
+    model: spec.model,
+    effort: spec.effort,
+    modelName: spec.model,
+    args: [...spec.args],
+    paneId: null,
+    running: false,
+    status: null,
+    unread: 0,
+    held: null,
+    off: "ready",
+    stopped: false,
+    startedOn: null,
+    restartsAtRest: false,
+    switchingTo: null,
+    atRest: true,
+    note: null,
+    availability: { state: "available" },
+    tier,
+    terminals: [],
+  };
+}
+
 /** A member of a project that is not at work: no terminal, for the reason the host gives. */
 const atRest = (member: MemberView, project: ProjectView): MemberView => ({
   ...member,
@@ -280,9 +315,13 @@ const HARNESSES: ReadonlyArray<{
     id: "devin",
     name: "Devin",
     installed: true,
-    native: ["browserUse"],
+    native: ["browserUse", "computerUse"],
     nativeSources: {
-      browserUse: [{ name: "playwright", classifier: "@playwright/mcp", kind: "personalMcp", configSource: "devinConfigJson", onSwitchToConsensflow: "manualDisableRequired" }],
+      browserUse: [
+        { name: "browser_preview", kind: "builtInAvailable", configSource: "builtIn", onSwitchToConsensflow: "autoDisabled" },
+        { name: "playwright", classifier: "@playwright/mcp", kind: "personalMcp", configSource: "devinConfigJson", onSwitchToConsensflow: "manualDisableRequired" },
+      ],
+      computerUse: [{ name: "computer", kind: "builtInAvailable", configSource: "builtIn", onSwitchToConsensflow: "autoDisabled" }],
     },
   },
   { id: "muse", name: "Muse Code", installed: false, native: [] },
@@ -427,6 +466,9 @@ class FixtureLink implements Link {
   /** Each made-up project's memory: the board's own to start with, and what the preview saves and withdraws since. */
   private memories = new Map([[BOARD.project.slug, MEMORY.map((one) => ({ ...one }))]]);
   private projects = PROJECTS.map((one) => ({ ...one }));
+  private boardMembers: MemberView[] = BOARD.members.map((one) => ({ ...one }));
+  private defaultTeam: MemberSpec[] | null = null;
+  private defaultTeamRevision = 0;
   private change = BOARD.change;
   /** The made-up host's two choices, kept as the host keeps them: a save changes the one it names. */
   private capabilities: HostCapabilitiesView["settings"];
@@ -655,12 +697,37 @@ class FixtureLink implements Link {
     return { kind: "board", reply: { reply: "memorySaved", saved: { handle, origin, scope, kind, topic, ...(supersedes ? { supersedes } : {}) } } };
   }
 
+  private differingSlotsFor(members: readonly MemberView[]): TeamSlot[] {
+    if (this.defaultTeam === null) return [];
+    const out: TeamSlot[] = [];
+    for (const { role } of SLOT_ROLES) {
+      for (const tier of TIERS) {
+        const expected = this.defaultTeam
+          .filter((spec) => slotRoleOf(spec.role) === role && (spec.tier ?? "standard") === tier)
+          .map(memberSignature)
+          .sort();
+        const actual = members
+          .filter((member) => slotRoleOf(member.role) === role && (member.tier ?? "standard") === tier)
+          .map((member) =>
+            memberSignature({ harness: member.harness, model: member.modelName ?? member.model, effort: member.effort, args: member.args }),
+          )
+          .sort();
+        if (expected.length !== actual.length || expected.some((v, idx) => v !== actual[idx])) {
+          out.push({ role, tier });
+        }
+      }
+    }
+    return out;
+  }
+
   /** The board of a made-up project: the recorded one while it is at work, and its team at rest otherwise. */
   private boardOf(project: ProjectView): BoardView {
     const atWork = project.slug === BOARD.project.slug && !project.paused;
+    const members = atWork ? this.boardMembers : this.boardMembers.map((member) => atRest(member, project));
+    const defaultTeamDiffering = this.differingSlotsFor(this.boardMembers);
     return atWork
-      ? { ...BOARD, project, change: this.change }
-      : { ...BOARD, project, change: this.change, unreadForYou: 0, tasks: project.slug === BOARD.project.slug ? BOARD.tasks : [], members: BOARD.members.map((member) => atRest(member, project)) };
+      ? { ...BOARD, project, change: this.change, members, defaultTeamDiffering }
+      : { ...BOARD, project, change: this.change, unreadForYou: 0, tasks: project.slug === BOARD.project.slug ? BOARD.tasks : [], members, defaultTeamDiffering };
   }
 
   /** Changes a made-up project and says so, as the host does: the list and its board are asked for again. */
@@ -789,6 +856,70 @@ class FixtureLink implements Link {
             };
           case "globalRulesGet":
             return { kind: "board", reply: { reply: "globalRules", settings: RULES_VIEW } };
+          case "defaultTeamGet":
+            return {
+              kind: "board",
+              reply: {
+                reply: "defaultTeam",
+                members: this.defaultTeam ? this.defaultTeam.map((one) => ({ ...one, args: [...one.args] })) : null,
+                revision: this.defaultTeam === null ? null : `r${this.defaultTeamRevision}`,
+              },
+            };
+          case "defaultTeamSet": {
+            const currentRev = this.defaultTeam === null ? null : `r${this.defaultTeamRevision}`;
+            if (request.call.expected_revision !== currentRev) {
+              return { kind: "error", code: "refused", message: "default team changed since you read it; reload and try again" };
+            }
+            const firstSave = this.defaultTeam === null;
+            this.defaultTeam = request.call.members.map((one) => ({ ...one, name: "", args: [...one.args] }));
+            this.defaultTeamRevision += 1;
+            return {
+              kind: "board",
+              reply: {
+                reply: "defaultTeamSaved",
+                members: this.defaultTeam.map((one) => ({ ...one, args: [...one.args] })),
+                revision: `r${this.defaultTeamRevision}`,
+                updated_projects: firstSave ? [] : [BOARD.project.slug],
+              },
+            };
+          }
+          case "teamApplyDefault": {
+            if (this.defaultTeam === null) {
+              return { kind: "error", code: "refused", message: "no default team is saved on this host" };
+            }
+            const targets = request.call.slots ?? this.differingSlotsFor(this.boardMembers);
+            const targetKeys = new Set(targets.map((slot) => `${slotRoleOf(slot.role) ?? slot.role}:${slot.tier}`));
+            const kept = this.boardMembers.filter((member) => {
+              const sr = slotRoleOf(member.role);
+              return sr === null || !targetKeys.has(`${sr}:${member.tier ?? "standard"}`);
+            });
+            const taken = kept.map((member) => member.name);
+            const added: MemberView[] = [];
+            for (const spec of this.defaultTeam) {
+              const sr = slotRoleOf(spec.role);
+              const tier = spec.tier ?? "standard";
+              if (sr === null || !targetKeys.has(`${sr}:${tier}`)) continue;
+              const name = nextName(NAME_PREFIX[sr], taken);
+              taken.push(name);
+              added.push(fixtureMemberFromSpec(name, sr, tier, spec));
+            }
+            this.boardMembers = [...kept, ...added];
+            this.change += 1;
+            return { kind: "board", reply: { reply: "members", members: [...this.boardMembers] } };
+          }
+          case "membersAdd": {
+            const taken = this.boardMembers.map((member) => member.name);
+            const added: MemberView[] = request.call.members.map((spec) => {
+              const sr = slotRoleOf(spec.role);
+              const trimmed = spec.name.trim();
+              const name = trimmed !== "" ? trimmed : nextName(sr ? NAME_PREFIX[sr] : "m", taken);
+              taken.push(name);
+              return fixtureMemberFromSpec(name, spec.role, spec.tier ?? (sr ? "standard" : null), spec);
+            });
+            this.boardMembers = [...this.boardMembers, ...added];
+            this.change += 1;
+            return { kind: "board", reply: { reply: "members", members: added } };
+          }
           case "inbox":
             return {
               kind: "board",

@@ -900,7 +900,7 @@ impl Scene {
 
     async fn board(&self) -> BoardView {
         let shown = board_call(&self.person, None, Some("demo"), BoardCall::Show { tasks: None }).await;
-        let HostResponse::Board { reply } = shown else { panic!("{shown:?}") };
+        let HostResponse::Board { reply, .. } = shown else { panic!("{shown:?}") };
         let BoardReply::Board { board } = *reply else { panic!("{reply:?}") };
         board
     }

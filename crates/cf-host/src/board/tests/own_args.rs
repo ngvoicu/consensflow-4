@@ -11,7 +11,7 @@ use super::*;
 const NOW: u64 = 10_000;
 
 /// What a recorded launch was: the arguments and files of its harness's own adapter.
-type Launched = Arc<Mutex<Vec<(Vec<String>, Vec<LaunchFile>)>>>;
+pub(super) type Launched = Arc<Mutex<Vec<(Vec<String>, Vec<LaunchFile>)>>>;
 
 /// A harness's own adapter as the board reads a member's arguments for it and launches it,
 /// whose launches are recorded; its terminal is the mock's.
@@ -60,7 +60,7 @@ impl Harness for Seen {
 }
 
 /// A runtime whose harnesses are `ids`' own adapters, recorded ([`Seen`]), and the mock.
-fn seen_runtime(tmp: &Path, ids: &[&str]) -> (Arc<BoardRuntime>, Launched) {
+pub(super) fn seen_runtime(tmp: &Path, ids: &[&str]) -> (Arc<BoardRuntime>, Launched) {
     let launched = Launched::default();
     let mut harnesses: Vec<Arc<dyn Harness>> = ids
         .iter()
@@ -91,7 +91,7 @@ fn member(rt: &BoardRuntime, p: &cf_ledger::Project, name: &str) -> cf_ledger::M
 }
 
 /// Its own arguments, set as the person's: a member's row changed as the board changes it.
-fn set_args(rt: &BoardRuntime, member: &cf_ledger::Member, args: &[String]) {
+pub(super) fn set_args(rt: &BoardRuntime, member: &cf_ledger::Member, args: &[String]) {
     let ledger = rt.board.ledger();
     ledger
         .member_change(
@@ -315,7 +315,9 @@ async fn every_devin_launch_is_in_bypass_mode_whatever_its_own_arguments_say() {
     set_args(&rt, &counsel, &own);
     let counsel = member(&rt, &p, "counsel1");
     rt.start_pane(&counsel, PaneKey::own(counsel.id));
-    assert_eq!(bypassed("fresh").last().map(String::as_str), Some("--verbose"));
+    let fresh = bypassed("fresh");
+    assert_eq!(fresh.last().map(String::as_str), Some("--verbose"));
+    assert_eq!(given(&fresh, "--config").len(), 1);
     rt.end_pane(PaneKey::own(counsel.id));
     ledger.conversation_set(counsel.id, None, "devin", "four-fall", 1_000).unwrap();
     rt.start_pane(&counsel, PaneKey::own(counsel.id));

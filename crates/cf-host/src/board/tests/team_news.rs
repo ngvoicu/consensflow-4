@@ -25,7 +25,7 @@ fn standing_seat(
     told: bool,
 ) -> PaneKey {
     rt.board.ledger().run_grant_issue(grant, member.id, None, 1, 10_000).unwrap();
-    let brief = rt.role_brief_for(member, member.role, &rt.roles_held(p.id), text::Channel::Cli);
+    let brief = rt.role_brief_for(member, member.role, text::Channel::Cli);
     let mut live = dummy_live_pane(grant, grant, Telling::new(Way::Typed { enter_after_ms: 100 }, 0, 0));
     live.has_read = true;
     live.brief_revision = fnv1a_64(brief.as_bytes());
@@ -39,7 +39,16 @@ fn standing_seat(
 /// What the turn's hook is told by `grant`'s terminal's host: its news and the revision to say
 /// it was handed on by.
 fn asked(rt: &Arc<BoardRuntime>, grant: &str) -> (Option<String>, Option<String>) {
-    match rt.handle(Some(grant), Some("p"), None, None, BoardCall::TeamNews { told: None }).unwrap() {
+    match rt
+        .handle(
+            Some(grant),
+            Some("p"),
+            None,
+            None,
+            BoardCall::TeamNews { told: None, compacted: false, role_given: false },
+        )
+        .unwrap()
+    {
         BoardReply::TeamNews { news, revision } => (news, revision),
         other => panic!("expected TeamNews, got {other:?}"),
     }
@@ -47,7 +56,7 @@ fn asked(rt: &Arc<BoardRuntime>, grant: &str) -> (Option<String>, Option<String>
 
 /// The turn's hook saying it handed on the news of `revision`: nothing is answered.
 fn handed_on(rt: &Arc<BoardRuntime>, grant: &str, revision: &str) {
-    let told = BoardCall::TeamNews { told: Some(revision.to_owned()) };
+    let told = BoardCall::TeamNews { told: Some(revision.to_owned()), compacted: false, role_given: false };
     let reply = rt.handle(Some(grant), Some("p"), None, None, told).unwrap();
     assert_eq!(reply, BoardReply::TeamNews { news: None, revision: None });
 }
@@ -173,7 +182,7 @@ async fn two_designers_hired_on_an_idle_chief_are_its_next_turns_news_and_wake_n
     let news = turn_starts(&rt, "rg-chief").expect("both Designers, told as the turn starts");
     assert!(news.starts_with("The team changed since you last saw it:\n"), "{news}");
     assert!(news.contains("\n+ @d1: designer (standard)") && news.contains("\n+ @d2: designer (standard)"), "{news}");
-    assert!(news.contains("Staffed roles now:") && news.contains("designer"), "{news}");
+    assert!(news.ends_with("\nStaffed delegatable roles now: designer, worker."), "{news}");
     // Once: not by the next turn's hook, nor with its next read, nor its brief again.
     assert_eq!(asked(&rt, "rg-chief"), (None, None));
     let BoardReply::Inbox { brief, standing, .. } =
@@ -197,12 +206,7 @@ async fn a_chief_alone_and_a_counsel_hired_later_are_told_of_every_change_in_the
     let chief_key = standing_seat(&rt, &p, &chief, "rg-chief", true);
     let change = |call: BoardCall| rt.handle(None, Some("p"), None, None, call).unwrap();
     let remove = |name: &str| BoardCall::MemberRemove { name: name.into() };
-    let news = |line: &str, roles: &str| {
-        Some(format!(
-            "The team changed since you last saw it:\n{line}\n\
-             Staffed roles now: {roles}. Your role brief changed with them: read it again."
-        ))
-    };
+    let news = |line: &str, staffed: &str| Some(format!("The team changed since you last saw it:\n{line}\n{staffed}"));
 
     change(add("counsel1", MemberRole::Counsel));
     assert_eq!(
@@ -215,7 +219,7 @@ async fn a_chief_alone_and_a_counsel_hired_later_are_told_of_every_change_in_the
     change(add("w1", MemberRole::Worker));
     for grant in ["rg-chief", "rg-counsel"] {
         let added = if grant == "rg-chief" {
-            news("+ @w1: worker (standard)", "chief, counsel, worker")
+            news("+ @w1: worker (standard)", "Staffed delegatable roles now: worker.")
         } else {
             Some("The team changed since you last saw it:\n+ @w1: worker (standard)".into())
         };
@@ -224,7 +228,7 @@ async fn a_chief_alone_and_a_counsel_hired_later_are_told_of_every_change_in_the
     change(remove("w1"));
     for grant in ["rg-chief", "rg-counsel"] {
         let removed = if grant == "rg-chief" {
-            news("- @w1: worker (standard)", "chief, counsel")
+            news("- @w1: worker (standard)", "No delegatable roles are staffed right now — handle work directly.")
         } else {
             Some("The team changed since you last saw it:\n- @w1: worker (standard)".into())
         };
@@ -323,7 +327,8 @@ async fn a_conversation_told_no_team_yet_is_told_it_whole_once() {
     let p = project_of(&rt, tmp.path(), "p");
     let chief = member_on(&rt, &p, "chief", MemberRole::Chief, "mock", None);
     member_on(&rt, &p, "w1", MemberRole::Worker, "mock", None);
-    let whole = "Your team as it stands:\n@chief: chief\n@w1: worker (standard)";
+    let whole = "Your team as it stands:\n@chief: chief\n@w1: worker (standard)\n\
+                 Staffed delegatable roles now: worker.";
 
     // The first read after launch: after where it left off, the team whole.
     let key = standing_seat(&rt, &p, &chief, "rg-chief", false);
@@ -389,9 +394,9 @@ async fn the_team_a_conversation_was_told_is_kept_with_its_name() {
 }
 
 /// The person types in a new terminal before its first read, the team having changed since its
-/// launch: the turn's hook hands it the team whole, and that its brief changed with it, to read
-/// again; its first read then gives neither again. A terminal launched with no brief is told by
-/// the hook to read it first, before the team: its first read brings it all the same.
+/// launch: the turn's hook hands it the team whole, and says its brief is to be read again only
+/// where that changed; its first read then gives neither again. A terminal launched with no brief is
+/// told by the hook to read it first, before the team: its first read brings it all the same.
 #[tokio::test]
 async fn a_turn_before_the_first_read_is_told_the_team_whole_and_whether_its_brief_changed() {
     let tmp = tempfile::tempdir().unwrap();
@@ -419,20 +424,19 @@ async fn a_turn_before_the_first_read_is_told_the_team_whole_and_whether_its_bri
         (brief.is_some(), standing)
     };
     launched("rg-chief", true, None);
-    let stale = live_of(&rt, key, |live| live.brief_revision);
     rt.handle(None, Some("p"), None, None, add("t1", MemberRole::Tester)).unwrap();
     let whole = "Your team as it stands:\n@chief: chief\n@t1: tester (standard)\n\
-                 @w1: worker (standard)";
-    assert_eq!(
-        turn_starts(&rt, "rg-chief"),
-        Some(format!(
-            "{whole}\nStaffed roles now: chief, tester, worker. Your role brief changed with them: read it again."
-        ))
-    );
+                 @w1: worker (standard)\nStaffed delegatable roles now: tester, worker.";
+    assert_eq!(turn_starts(&rt, "rg-chief").as_deref(), Some(whole));
     assert_eq!(first_read(key, "rg-chief"), (false, None));
 
-    // Launched with no brief, before the tester was hired.
-    launched("rg-chief-2", false, Some(stale));
+    // Launched with a brief that is not the one it has now.
+    launched("rg-chief-1", true, Some(1));
+    assert_eq!(turn_starts(&rt, "rg-chief-1"), Some(format!("{whole}\nYour role brief changed: read it again.")));
+    assert_eq!(first_read(key, "rg-chief-1"), (false, None));
+
+    // Launched with no brief.
+    launched("rg-chief-2", false, None);
     let read_first = text::read_role_brief_first(text::Channel::Cli);
     assert_eq!(turn_starts(&rt, "rg-chief-2"), Some(format!("{read_first}\n\n{whole}")));
     assert_eq!(first_read(key, "rg-chief-2"), (true, None));
@@ -448,7 +452,13 @@ async fn the_turns_hook_names_its_session_and_one_begun_anew_is_told_the_team_wh
     let (p, chief, key) = told_chief(&rt, tmp.path());
     live_of(&rt, key, |live| live.session_slot = Some((None, "mock".to_owned())));
     let in_session = |session: &str, told: Option<String>| match rt
-        .handle(Some("rg-chief"), Some("p"), Some(session), None, BoardCall::TeamNews { told })
+        .handle(
+            Some("rg-chief"),
+            Some("p"),
+            Some(session),
+            None,
+            BoardCall::TeamNews { told, compacted: false, role_given: false },
+        )
         .unwrap()
     {
         BoardReply::TeamNews { news, revision } => (news, revision),
@@ -470,7 +480,10 @@ async fn the_turns_hook_names_its_session_and_one_begun_anew_is_told_the_team_wh
     assert_eq!(written().as_deref(), Some("s-2"));
     assert_eq!(
         news.as_deref(),
-        Some("Your team as it stands:\n@chief: chief\n@w1: worker (standard)\n@w2: worker (standard)")
+        Some(
+            "Your team as it stands:\n@chief: chief\n@w1: worker (standard)\n@w2: worker (standard)\n\
+             Staffed delegatable roles now: worker."
+        )
     );
     in_session("s-2", revision);
     assert_eq!(rt.slots()[&key].last_team_told, Some(("s-2".to_owned(), roster)));
@@ -571,7 +584,8 @@ async fn a_counsels_turn_is_handed_nothing_of_a_sibling_counsel() {
     assert!(told.contains("+ @w2: worker (standard)") && !told.contains("counsel"), "{told}");
 
     // The person: not for it. A worker, and a seat with no terminal: no news.
-    let person = rt.handle(None, Some("p"), None, None, BoardCall::TeamNews { told: None });
+    let person =
+        rt.handle(None, Some("p"), None, None, BoardCall::TeamNews { told: None, compacted: false, role_given: false });
     assert!(matches!(person, Err(BoardError::NotAllowed(_))), "{person:?}");
     let w1 = rt.board.ledger().member_by_name(p.id, "w1").unwrap().unwrap();
     standing_seat(&rt, &p, &w1, "rg-w1", false);
@@ -591,7 +605,7 @@ async fn the_turns_news_is_of_the_members_own_project_wherever_its_hook_runs() {
     let (_p, _chief, _) = told_chief(&rt, tmp.path());
     rt.handle(None, Some("p"), None, None, add("w2", MemberRole::Worker)).unwrap();
     let launch_folder = tmp.path().join("launches/chief/role");
-    let call = BoardCall::TeamNews { told: None };
+    let call = BoardCall::TeamNews { told: None, compacted: false, role_given: false };
     let reply = rt.handle(Some("rg-chief"), Some(&launch_folder.to_string_lossy()), Some("c-1"), None, call).unwrap();
     let BoardReply::TeamNews { news: Some(news), revision: Some(_) } = reply else {
         panic!("expected news, got {reply:?}");
@@ -620,11 +634,10 @@ async fn two_counsel_same_role_edit_and_addition_on_idle_chief_without_inbox_rea
     live_of(&rt, key, |live| live.had_person_input = true);
 
     let brief_now = || {
-        let brief = rt.role_brief_for(&chief, chief.role, &rt.roles_held(p.id), text::Channel::Cli);
+        let brief = rt.role_brief_for(&chief, chief.role, text::Channel::Cli);
         fnv1a_64(brief.as_bytes())
     };
-    let staffed = (rt.roles_held(p.id), brief_now());
-    assert!(staffed.0.contains(&MemberRole::Counsel));
+    let brief = brief_now();
     let messages = || {
         let all = rt.board.ledger().messages_of(p.id).unwrap();
         all.iter().filter(|m| m.to == cf_ledger::Party::Member(chief.id)).count()
@@ -653,12 +666,11 @@ async fn two_counsel_same_role_edit_and_addition_on_idle_chief_without_inbox_rea
     let was = rt.roster_of(p.id, &chief);
     while_idle(counsel1_on("mock", Some("m2")));
     while_idle(add("counsel2", MemberRole::Counsel));
-    assert_eq!((rt.roles_held(p.id), brief_now()), staffed, "its roles staffed and its brief are as they were");
+    assert_eq!(brief_now(), brief, "its brief is as it was");
     let now = rt.roster_of(p.id, &chief);
     assert_eq!(was["counsel1"], now["counsel1"]);
     let news = turn_starts(&rt, "rg-chief").expect("@counsel2, told as the turn starts");
     assert_eq!(news, "The team changed since you last saw it:\n+ @counsel2: counsel");
-    assert!(!news.contains("Staffed roles now:"), "{news}");
     assert_eq!(asked(&rt, "rg-chief"), (None, None));
     assert_eq!(read(&rt, key, "rg-chief"), (None, Vec::new()));
 
@@ -674,7 +686,7 @@ async fn two_counsel_same_role_edit_and_addition_on_idle_chief_without_inbox_rea
         skip_history: false,
     };
     while_idle(switch);
-    assert_eq!((rt.roles_held(p.id), brief_now()), staffed);
+    assert_eq!(brief_now(), brief);
     assert_eq!(now, rt.roster_of(p.id, &chief));
     assert_eq!(turn_starts(&rt, "rg-chief"), None);
     assert_eq!(asked(&rt, "rg-chief"), (None, None));
@@ -770,13 +782,20 @@ async fn a_session_begun_anew_before_the_first_idle_is_told_the_team_whole() {
         live.to_keep = Some((None, "mock".to_owned(), "uuid-1".to_owned()));
     });
     let in_session = |session: &str, told: Option<String>| match rt
-        .handle(Some("rg-chief"), Some("p"), Some(session), None, BoardCall::TeamNews { told })
+        .handle(
+            Some("rg-chief"),
+            Some("p"),
+            Some(session),
+            None,
+            BoardCall::TeamNews { told, compacted: false, role_given: false },
+        )
         .unwrap()
     {
         BoardReply::TeamNews { news, revision } => (news, revision),
         other => panic!("expected TeamNews, got {other:?}"),
     };
-    let whole = "Your team as it stands:\n@chief: chief\n@w1: worker (standard)";
+    let whole = "Your team as it stands:\n@chief: chief\n@w1: worker (standard)\n\
+                 Staffed delegatable roles now: worker.";
     let roster = rt.roster_of(p.id, &chief);
     let written = || rt.board.ledger().conversation_of(chief.id, None).unwrap().map(|(_, name)| name);
 
@@ -844,4 +863,84 @@ async fn an_offer_never_handed_on_is_old_once_the_team_is_back_to_what_was_told(
     assert_eq!(offered(), Some(revision.clone()), "still the Chief's own terminal's to hand on");
     handed_on(&rt, "rg-chief", &revision);
     assert_eq!(asked(&rt, "rg-chief"), (None, None));
+}
+
+/// A session just compacted has lost what it was told of its team: it is told it whole again,
+/// though nothing changed, once handed on and not before. What was kept with its conversation goes
+/// too, for a start on it. Not for an ended terminal's hook, nor for a member that is no standing
+/// seat; and a Counsel is not told what it may delegate to.
+#[tokio::test]
+async fn a_compacted_session_is_told_the_team_whole_again_though_nothing_changed() {
+    let tmp = tempfile::tempdir().unwrap();
+    let rt = make_runtime(tmp.path(), Arc::new(ManualClock::at(10_000)));
+    let (p, chief, key) = told_chief(&rt, tmp.path());
+    rt.board.ledger().conversation_set(chief.id, None, "mock", "c-1", 1_000).unwrap();
+    rt.team_told_kept(key);
+    let compacted = |grant: &str| {
+        let call = BoardCall::TeamNews { told: None, compacted: true, role_given: false };
+        match rt.handle(Some(grant), Some("p"), None, None, call).unwrap() {
+            BoardReply::TeamNews { news, revision } => (news, revision),
+            other => panic!("expected TeamNews, got {other:?}"),
+        }
+    };
+    let whole = "Your team as it stands:\n@chief: chief\n@w1: worker (standard)\n\
+                 Staffed delegatable roles now: worker.";
+    assert_eq!(asked(&rt, "rg-chief"), (None, None), "told before, and nothing changed");
+
+    // An ended terminal's hook takes nothing from the one running now.
+    rt.board.ledger().run_grant_issue("rg-chief-old", chief.id, None, 1, 10_000).unwrap();
+    assert_eq!(compacted("rg-chief-old"), (None, None));
+    assert_eq!(asked(&rt, "rg-chief"), (None, None));
+
+    let (news, revision) = compacted("rg-chief");
+    assert_eq!(news.as_deref(), Some(whole));
+    assert_eq!(rt.slots()[&key].last_team_told, None);
+    // Not said to be handed on: the next turn's hook is given it too.
+    assert_eq!(asked(&rt, "rg-chief"), (Some(whole.to_owned()), revision.clone()));
+    handed_on(&rt, "rg-chief", &revision.unwrap());
+    assert_eq!(asked(&rt, "rg-chief"), (None, None));
+    assert_eq!(rt.slots()[&key].last_team_told, Some(("c-1".to_owned(), rt.roster_of(p.id, &chief))));
+    // Its read tells it where its hook did not.
+    assert!(compacted("rg-chief").0.is_some());
+    assert_eq!(read(&rt, key, "rg-chief").0.as_deref(), Some(whole));
+    assert_eq!(asked(&rt, "rg-chief"), (None, None));
+
+    let counsel = member_on(&rt, &p, "counsel1", MemberRole::Counsel, "mock", None);
+    standing_seat(&rt, &p, &counsel, "rg-counsel", true);
+    assert_eq!(
+        compacted("rg-counsel").0.as_deref(),
+        Some("Your team as it stands:\n@chief: chief\n@counsel1: counsel\n@w1: worker (standard)")
+    );
+    let w1 = rt.board.ledger().member_by_name(p.id, "w1").unwrap().unwrap();
+    standing_seat(&rt, &p, &w1, "rg-w1", false);
+    assert_eq!(compacted("rg-w1"), (None, None));
+}
+
+/// Devin loses the role with the team as it compacts, and its hook can hand its model neither: its
+/// next turn is told to read the role first, with the team whole, until it has read it.
+#[tokio::test]
+async fn a_compacted_devin_session_is_told_to_read_its_role_with_the_team_whole() {
+    let tmp = tempfile::tempdir().unwrap();
+    let harness: Arc<dyn Harness> = Arc::new(cf_harness::Devin);
+    let rt = make_runtime_with(tmp.path(), Arc::new(ManualClock::at(10_000)), vec![harness]);
+    let p = project_of(&rt, tmp.path(), "p");
+    let chief = member_on(&rt, &p, "chief", MemberRole::Chief, "devin", None);
+    let key = PaneKey::own(chief.id);
+    standing_seat(&rt, &p, &chief, "rg-chief", true);
+    live_of(&rt, key, |live| {
+        live.started_on.0 = "devin".to_owned();
+        live.role_in_harness = true;
+    });
+    assert_eq!(asked(&rt, "rg-chief"), (None, None));
+
+    // Its hook prints nothing of the answer, and so says nothing was handed on.
+    let compacted = BoardCall::TeamNews { told: None, compacted: true, role_given: false };
+    rt.handle(Some("rg-chief"), Some("p"), None, None, compacted).unwrap();
+    let read_first = text::read_role_brief_first(text::Channel::Cli);
+    let team = "Your team as it stands:\n@chief: chief\n\
+                No delegatable roles are staffed right now — handle work directly.";
+    assert_eq!(turn_starts(&rt, "rg-chief"), Some(format!("{read_first}\n\n{team}")));
+    assert_eq!(turn_starts(&rt, "rg-chief").as_deref(), Some(read_first), "the team told, its role not read yet");
+    rt.handle(Some("rg-chief"), None, None, None, BoardCall::RoleBrief).unwrap();
+    assert_eq!(turn_starts(&rt, "rg-chief"), None);
 }

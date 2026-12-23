@@ -159,7 +159,7 @@ if ($Mode -ne "ChecksumsAndSmoke") {
     $helperManifest = Get-Content -Raw -LiteralPath (Join-Path $AppDir "agent-desktop.manifest.json") | ConvertFrom-Json
     $helperSha = (Get-FileHash -Algorithm SHA256 -LiteralPath (Join-Path $AppDir "agent-desktop.exe")).Hash
     if ($helperManifest.schemaVersion -ne 1 -or $helperManifest.cf4Reviewed -ne $true -or
-        $helperManifest.macLegacySweepRemoved -ne $true -or $helperManifest.sha256 -ne $helperSha -or $helperManifest.cf4PatchRevision -ne 4 -or
+        $helperManifest.macLegacySweepRemoved -ne $true -or $helperManifest.sha256 -ne $helperSha -or $helperManifest.cf4PatchRevision -ne 5 -or
         $helperManifest.features.Count -ne $WindowsHelperFeatures.Count -or
         ($helperManifest.features -join ",") -cne ($WindowsHelperFeatures -join ",")) {
         throw "Staged agent-desktop.exe does not match the reviewed Windows manifest"
@@ -291,7 +291,7 @@ try {
     } finally {
         $env:AGENT_DESKTOP_HOME, $env:DO_NOT_TRACK = $oldHome, $oldTracking
     }
-    if ($LASTEXITCODE -ne 0 -or $versionReport.ok -ne $true -or $versionReport.data.cf4PatchRevision -ne 4 -or
+    if ($LASTEXITCODE -ne 0 -or $versionReport.ok -ne $true -or $versionReport.data.cf4PatchRevision -ne 5 -or
         $versionReport.data.cf4Features.Count -ne $WindowsHelperFeatures.Count -or
         ($versionReport.data.cf4Features -join ",") -cne ($WindowsHelperFeatures -join ",")) {
         throw "Extracted agent-desktop.exe failed the Windows version check"

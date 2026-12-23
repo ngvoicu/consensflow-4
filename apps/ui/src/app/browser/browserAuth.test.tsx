@@ -269,12 +269,11 @@ describe("BrowserAuthPanel", () => {
     expect(button(page, "Resume agent")).toBeUndefined();
   });
 
-  it("names each of the five states", async () => {
-    const names: Array<[BrowserAuthSessionView["state"], string]> = [
+  it("names each active state", async () => {
+    const names: Array<[Exclude<BrowserAuthSessionView["state"], "expired">, string]> = [
       ["idle", "Idle"],
       ["awaitingLogin", "Awaiting sign-in"],
       ["authenticated", "Authenticated"],
-      ["expired", "Expired"],
       ["stopped", "Stopped"],
     ];
     for (const [state, name] of names) {
@@ -477,7 +476,7 @@ describe("BrowserAuthPanel", () => {
     expect(host.of("browserAuthClear")).toEqual([]);
     expect(confirm()?.getAttribute("role")).toBe("alert");
     expect(confirm()?.textContent).toContain("Delete the saved CF4 browser profile on Linux Box?");
-    expect(confirm()?.textContent).toContain("saved sign-ins are removed for all projects on this host");
+    expect(confirm()?.textContent).toContain("saved sign-ins and saved browser downloads are removed for all projects on this host");
     // The safe answer has the keyboard, and the first press cannot be pressed through to the second.
     expect(document.activeElement).toBe(button(page, "Cancel"));
     expect(button(page, "Clear saved profile")?.disabled).toBe(true);
@@ -501,13 +500,16 @@ describe("BrowserAuthPanel", () => {
     expect(stateOf(page)?.textContent).toBe("Idle");
   });
 
-  it("tells the owner to open the browser again when the saved sign-in has expired", async () => {
+  it("treats any legacy expired state cleanly as Stopped instead of stalling on Reading", async () => {
     const host = browserHost({ state: "expired" });
     const page = await mount(<BrowserAuthPanel bridge={host.bridge} hostLabel="Local" />);
-    expect(stateOf(page)?.textContent).toBe("Expired");
-    expect(page.querySelector('.browser-auth-line[data-tone="warn"]')?.textContent).toBe(
-      "The saved sign-in has expired. Open the CF4 browser again and sign in to renew it. Until then agents work signed out.",
-    );
+    expect(stateOf(page)?.dataset.state).toBe("stopped");
+    expect(stateOf(page)?.textContent).toBe("Stopped");
+    expect(page.textContent).toContain("Not running. The saved profile is kept on Local.");
+    expect(page.textContent).not.toContain("Reading the CF4 browser's state");
+    expect(page.textContent).not.toContain("The saved sign-in has expired.");
+    expect(page.querySelector('.browser-auth-line[data-tone="warn"]')).toBeNull();
+    expect(button(page, "Stop")?.disabled).toBe(true);
     await press(button(page, "Open CF4 browser"));
     expect(stateOf(page)?.textContent).toBe("Awaiting sign-in");
   });
@@ -515,10 +517,10 @@ describe("BrowserAuthPanel", () => {
   it("reads the state again at Refresh: what the host changed by itself is then shown", async () => {
     const host = browserHost({ state: "authenticated" });
     const page = await mount(<BrowserAuthPanel bridge={host.bridge} hostLabel="Local" />);
-    host.become({ state: "expired" });
+    host.become({ state: "stopped" });
     expect(stateOf(page)?.textContent).toBe("Authenticated");
     await press(button(page, "Refresh"));
-    expect(stateOf(page)?.textContent).toBe("Expired");
+    expect(stateOf(page)?.textContent).toBe("Stopped");
     expect(host.of("browserAuthStatus")).toHaveLength(2);
   });
 
@@ -663,8 +665,8 @@ describe("BrowserAuthPanel", () => {
     await host.late(before);
     expect(stateOf(page)?.textContent).toBe("Authenticated");
     // What is newer is taken as before.
-    await host.tell({ state: "expired" });
-    expect(stateOf(page)?.textContent).toBe("Expired");
+    await host.tell({ state: "stopped" });
+    expect(stateOf(page)?.textContent).toBe("Stopped");
   });
 });
 

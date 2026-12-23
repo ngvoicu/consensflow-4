@@ -4,9 +4,9 @@ import { ask } from "../../host/board";
 import type { Bridge } from "../../host/bridge";
 import { Dialog } from "../parts";
 import { type Own, pickWaits, useModels } from "../models";
-import type { MemberDraft } from "../projectForms";
+import { formatRunsOn, type MemberDraft } from "../projectForms";
 import { type MoveWords, SWITCH_NOW_CONSEQUENCES, switchOutcomeWords } from "../words";
-import { emptyDraft, MemberFields, runsOnWords, useHarnesses } from "./MemberFields";
+import { emptyDraft, MemberFields, useHarnesses } from "./MemberFields";
 
 export function canSwitchMember(member: MemberView): boolean {
   const status = member.availability;
@@ -143,7 +143,7 @@ export function SwitchDialog({
       >
         <h2 id="switch-title">Switch {who}</h2>
         <p className="dialog-help">
-          @{member.name} currently runs {runsOnWords(member)}.{" "}
+          @{member.name} currently runs {formatRunsOn(member)}.{" "}
           {blocked
             ? "Switch changes the configuration. The member stays blocked until a retry succeeds. Earlier conversations stay in History."
             : "Keep that for a new session on it, or pick another harness or model to switch. Either way it starts a fresh session, and earlier conversations stay in History."}

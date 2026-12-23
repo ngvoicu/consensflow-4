@@ -81,6 +81,13 @@ const FLAGS: &[Flag] = &[
               first inbox read remains a fallback",
     },
     Flag {
+        flag: "-- <the board's request to read the role>",
+        why: "for a Chief or Counsel whose launch leaves developer_instructions out, in a \
+              conversation that is new or was imported: Codex's initial prompt, run before anything \
+              typed meanwhile. Not where the team member's own arguments may hold a prompt: the \
+              board then types the request once Codex is idle",
+    },
+    Flag {
         flag: "-c shell_environment_policy.set.<NAME>=<value>",
         why: "hands the board's settings (the host's socket, the member's role) to the commands \
               the agent runs; Codex does not pass the pane's own environment on when the person's \
@@ -102,11 +109,17 @@ const FLAGS: &[Flag] = &[
     },
     Flag {
         flag: "-c hooks.SessionStart=<role hook>",
-        why: "supplies the current role and rules on resumed conversations and standing seats, including before a typed first prompt",
+        why:
+            "supplies the current role and rules on resumed conversations and standing seats, including before a typed \
+              first prompt; after a compaction, with the whole team again for the Chief and Counsel",
     },
     Flag {
         flag: "-c hooks.UserPromptSubmit=<team hook>",
         why: "gives the Chief and Counsel team news as each turn starts",
+    },
+    Flag {
+        flag: "-c hooks.PostToolUse=<waiting messages hook>",
+        why: "tells whoever takes tasks, after a tool call, how many messages wait",
     },
     Flag {
         flag: "-c hooks.state=<per-command trust>",
@@ -124,6 +137,29 @@ const FLAGS: &[Flag] = &[
               thread, so that it refuses a sub-agent's and the sub-agent does not use the board as \
               the team member",
     },
+];
+
+/// Codex's options that are followed by their one value, as `codex --help` lists them (0.179.0).
+/// `--image` takes every word after it.
+const TAKES_A_VALUE: &[&str] = &[
+    "-c",
+    "--config",
+    "--enable",
+    "--disable",
+    "--remote",
+    "--remote-auth-token-env",
+    "-m",
+    "--model",
+    "--local-provider",
+    "-p",
+    "--profile",
+    "-s",
+    "--sandbox",
+    "-C",
+    "--cd",
+    "--add-dir",
+    "-a",
+    "--ask-for-approval",
 ];
 
 /// How Codex names the thread with each MCP tool call, in the call's `_meta`.
@@ -690,6 +726,12 @@ impl Harness for Codex {
             }
         }
         args.splice(brief_at..brief_at, put);
+        // Last, after `resume <thread>` too: Codex runs it once its thread and the board's server
+        // are up, ahead of a line typed meanwhile (0.179.0). It is plain words to `cmd.exe`.
+        let boot = member.role_boot.filter(|_| !briefed && !crate::may_hold_a_prompt(&own_args, TAKES_A_VALUE));
+        if let Some(line) = boot {
+            args.extend(["--".to_owned(), line.to_owned()]);
+        }
 
         LaunchSpec {
             conversation: named,
@@ -798,6 +840,7 @@ mod tests {
             global_settings: crate::OwnSettings::None,
             via_batch_shim: false,
             pre_turn: false,
+            role_boot: None,
         })
     }
 
@@ -887,6 +930,7 @@ mod tests {
             global_settings: crate::OwnSettings::None,
             via_batch_shim: false,
             pre_turn: false,
+            role_boot: None,
         });
         let at = taken_up.args.iter().position(|arg| arg == bypass).unwrap();
         assert!(at < taken_up.args.len() - 2, "an option of Codex's, before its resume: {:?}", taken_up.args);
@@ -993,6 +1037,7 @@ mod tests {
             global_settings: crate::OwnSettings::None,
             via_batch_shim: false,
             pre_turn: false,
+            role_boot: None,
         })
     }
 
@@ -1094,6 +1139,7 @@ mod tests {
             global_settings: crate::OwnSettings::None,
             via_batch_shim: true,
             pre_turn: false,
+            role_boot: None,
         });
         assert!(!shim.briefed);
         assert_eq!(config(&shim, "developer_instructions"), None);
@@ -1116,6 +1162,7 @@ mod tests {
             global_settings: crate::OwnSettings::None,
             via_batch_shim: false,
             pre_turn: false,
+            role_boot: None,
         })
     }
 
@@ -1211,6 +1258,7 @@ mod tests {
                     global_settings: crate::OwnSettings::None,
                     via_batch_shim: false,
                     pre_turn: false,
+                    role_boot: None,
                 });
                 assert!(!spec.args.iter().any(|arg| arg.contains(secret)), "{:?}", spec.args);
                 assert!(!spec.args.iter().any(|arg| arg.contains("include_only")), "{:?}", spec.args);
@@ -1280,6 +1328,7 @@ mod tests {
                 global_settings: crate::OwnSettings::None,
                 via_batch_shim: false,
                 pre_turn: false,
+                role_boot: None,
             })
         };
         let added = with_conv(crate::OwnSettings::None, &[]);
@@ -1300,7 +1349,7 @@ mod tests {
         {
             let spec = with_conv(crate::OwnSettings::None, &own_args);
             assert!(
-                !spec.args.iter().any(|a| a.contains("session-role")),
+                !spec.args.iter().any(|a| a.contains("--notify")),
                 "must not inject notify when user passed {own_args:?}: {:?}",
                 spec.args
             );

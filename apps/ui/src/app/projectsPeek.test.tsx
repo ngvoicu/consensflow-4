@@ -23,7 +23,7 @@ const link: Link = {
     }
     if (req.op === "board" && req.call.call === "show") {
       const project = projects.find((one) => one.slug === req.project)!;
-      const board = { project, change: 1, unreadForYou: 0, tasks: [], members: [] };
+      const board = { project, change: 1, unreadForYou: 0, defaultTeamDiffering: [], tasks: [], members: [] };
       return { kind: "board", reply: { reply: "board", board } };
     }
     return { kind: "ok" };

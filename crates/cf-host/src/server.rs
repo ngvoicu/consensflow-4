@@ -20,7 +20,7 @@ use thiserror::Error;
 use tokio::io::{AsyncWriteExt, BufReader};
 use tokio::sync::{broadcast, mpsc, watch};
 
-use crate::board::{BoardConfig, BoardRuntime, LinkConn};
+use crate::board::{agent_reads_reply, BoardConfig, BoardRuntime, LinkConn};
 use crate::desktop::{DesktopCallOutcome, DesktopService};
 use crate::lease::LEASE_REAP_INTERVAL;
 use crate::registry::PaneRegistry;
@@ -28,7 +28,7 @@ use crate::wire::{self, Accepted, LineRead, Listener};
 
 mod member;
 #[cfg(all(test, unix))]
-pub(crate) use member::board_response;
+pub(crate) use member::board_refusal;
 
 /// The client's name can restrict the line before Bind. It never authenticates a caller.
 pub(crate) const MEMBER_CLIENT: &str = "cf4 mcp member";
@@ -1406,6 +1406,7 @@ async fn handle_client(stream: Accepted, mut principal: CallerPrincipal, ctx: Ar
                     let ack_tx_lane = ack_ctrl_tx.clone();
                     let conn_closed = conn_closed_rx.clone();
                     let desktop_ref = Arc::clone(&desktop);
+                    let agent_reads = agent_reads_reply(&call);
                     desktop_tasks.retain(|h| !h.is_finished());
                     desktop_tasks.push(tokio::spawn(async move {
                         let outcome = board
@@ -1419,7 +1420,14 @@ async fn handle_client(stream: Accepted, mut principal: CallerPrincipal, ctx: Ar
                             .await;
                         let (res, hold) = match outcome {
                             Ok(DesktopCallOutcome { reply, hold }) => {
-                                (HostResponse::Board { reply: Box::new(reply) }, hold)
+                                let answered = tokio::task::spawn_blocking(move || {
+                                    board.answered(member.as_deref(), agent_reads, reply)
+                                });
+                                let res = answered.await.unwrap_or_else(|e| HostResponse::Error {
+                                    code: HostErrorCode::BoardFailed.as_str().to_owned(),
+                                    message: e.to_string(),
+                                });
+                                (res, hold)
                             }
                             Err(e) => (HostResponse::Error { code: e.code().to_owned(), message: e.to_string() }, None),
                         };
@@ -1470,11 +1478,15 @@ async fn handle_client(stream: Accepted, mut principal: CallerPrincipal, ctx: Ar
                 let tx_clone = ctrl_tx.clone();
                 tokio::spawn(async move {
                     let done = tokio::task::spawn_blocking(move || {
-                        board.handle(member.as_deref(), project.as_deref(), session.as_deref(), op_id.as_deref(), call)
+                        let pass = member.as_deref();
+                        let agent_reads = agent_reads_reply(&call);
+                        board
+                            .handle(pass, project.as_deref(), session.as_deref(), op_id.as_deref(), call)
+                            .map(|reply| board.answered(pass, agent_reads, reply))
                     })
                     .await;
                     let res = match done {
-                        Ok(Ok(reply)) => HostResponse::Board { reply: Box::new(reply) },
+                        Ok(Ok(answered)) => answered,
                         Ok(Err(e)) => HostResponse::Error { code: e.code().to_owned(), message: e.to_string() },
                         Err(e) => HostResponse::Error {
                             code: HostErrorCode::BoardFailed.as_str().to_owned(),

@@ -1347,7 +1347,7 @@ mod tests {
     }
 
     #[test]
-    fn browser_tool_is_only_served_when_enabled_and_never_to_counsel() {
+    fn browser_tool_is_only_served_when_enabled() {
         let list = json!({"jsonrpc":"2.0","id":1,"method":"tools/list"});
         let inspect = json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"browser","arguments":{"action":"inspect"}}});
         let diag = json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"browser","arguments":{"action":"diagnose","diagnosticKind":"internalTraceMetrics"}}});
@@ -1382,15 +1382,8 @@ mod tests {
             assert!(seen.is_empty(), "{role:?}");
         }
 
-        // Counsel with `browser_use: true`: STILL hidden & refused locally before board call.
-        let (answers, seen) = run(MemberRole::Counsel, true, &[list.clone(), inspect.clone()]);
-        assert!(!tool_names(&answers[0]).contains(&"browser".to_owned()));
-        assert_eq!(answers[1]["result"]["isError"], true);
-        assert_eq!(answers[1]["result"]["_meta"]["errorCode"], CatalogError::UNKNOWN_TOOL);
-        assert!(seen.is_empty());
-
-        // Non-Counsel with `browser_use: true`: strictly ONE `browser` tool and both calls decode.
-        for role in [MemberRole::Chief, MemberRole::Worker] {
+        // `browser_use: true`: strictly ONE `browser` tool and both calls decode.
+        for role in [MemberRole::Chief, MemberRole::Worker, MemberRole::Counsel] {
             let (answers, seen) = run(role, true, &[list.clone(), inspect.clone(), diag.clone()]);
             let names = tool_names(&answers[0]);
             let browser_count = names.iter().filter(|n| n.contains("browser") || n.contains("devtools")).count();

@@ -105,7 +105,8 @@ fn a_taking_members_note_goes_to_whoever_gave_its_task() {
 }
 
 // One at a time: what waits for a member is brought to it one message at a time, oldest
-// first, each in a turn of its own; the rest wait unread.
+// first, each in a turn of its own; the rest wait unread. Notes about one task are the
+// exception (`T-415`), below.
 
 #[test]
 fn a_member_is_brought_one_message_at_a_time_oldest_first_and_the_rest_wait() {
@@ -233,6 +234,23 @@ fn a_switch_after_a_host_cut_brings_the_note_again_before_later_notes() {
     assert_chief_inbox(&demo, &[]);
 }
 
+#[test]
+fn a_switch_after_a_host_cut_brings_again_every_note_read_together() {
+    let demo = demo();
+    given(&demo);
+    read(&demo, &demo.worker);
+    let chief = member_of(&demo.chief).id;
+    let ledger = demo.board.ledger();
+    let notes = ["Halfway there.", "Tests next."]
+        .map(|words| demo.board.say(&demo.worker, &demo.project, "chief", words).unwrap().id);
+    ledger.turn_began(chief, 900).unwrap();
+    assert_chief_inbox(&demo, &notes);
+    ledger.turn_read(chief, notes[1]).unwrap();
+    switch_paused_chief(&demo, "codex", true);
+    assert_chief_inbox(&demo, &notes);
+    assert_chief_inbox(&demo, &[]);
+}
+
 // Together (`T-415`): a coordinator is brought the notes a member sent about one task, and
 // that task's result right after them, in one read; a turn each only woke it to read on.
 
@@ -277,7 +295,7 @@ fn a_question_has_a_turn_of_its_own_after_the_notes_before_it() {
 }
 
 #[test]
-fn nothing_is_brought_together_across_tasks_about_no_task_from_the_person_or_to_a_worker() {
+fn nothing_is_brought_together_across_tasks_about_no_task_or_from_the_person() {
     let demo = demo();
     let chief = member_of(&demo.chief).id;
     let w1 = member_of(&demo.worker).id;
@@ -346,13 +364,54 @@ fn nothing_is_brought_together_across_tasks_about_no_task_from_the_person_or_to_
     send(w, chief, Some(one.id), MessageKind::Note, "r");
     send(Party::Board, chief, Some(one.id), MessageKind::Note, "board");
     assert_eq!(reads(&demo.chief), ["r", "board"]);
+}
 
-    // A worker is still brought one message at a time, notes about its task too.
-    let held = given(&demo);
-    read(&demo, &demo.worker);
-    send(Party::Member(chief), w1, Some(held.id), MessageKind::Note, "n");
-    send(Party::Member(chief), w1, Some(held.id), MessageKind::Note, "o");
-    assert_eq!(reads(&demo.worker), ["n", "o"]);
+/// A member that takes tasks is brought the notes about its task in one read, as a coordinator
+/// is, and all it is not told in a plain note keeps a read of its own: its task, the person's
+/// words, and the answer that alone has it work on.
+#[test]
+fn a_worker_is_brought_the_notes_about_its_task_together_and_everything_else_alone() {
+    let demo = demo();
+    let task = given(&demo);
+    let label = |message: &Message| (message.kind, message.body.clone());
+    let reads = || {
+        let mut reads = Vec::new();
+        loop {
+            let brought = demo.board.inbox(&demo.worker, &demo.project).unwrap();
+            if brought.is_empty() {
+                return reads;
+            }
+            reads.push(brought.iter().map(label).collect::<Vec<_>>());
+        }
+    };
+    let say = |who: &Caller, body: &str| demo.board.say(who, &demo.project, "w1", body).unwrap();
+    let note = |body: &str| (MessageKind::Note, body.to_owned());
+
+    // Written before it read its task: the task comes alone, and the notes together after it.
+    say(&demo.chief, "Use tabs.");
+    say(&demo.chief, "No, spaces.");
+    let first = demo.board.inbox(&demo.worker, &demo.project).unwrap();
+    assert_eq!(first.iter().map(|m| m.kind).collect::<Vec<_>>(), [MessageKind::Task]);
+    assert_eq!(reads(), [vec![note("Use tabs."), note("No, spaces.")]]);
+
+    // The person's words go ahead, each alone, though they are about the same task.
+    say(&demo.chief, "a");
+    say(&Caller::Person, "from the person");
+    say(&demo.chief, "b");
+    say(&Caller::Person, "and again");
+    assert_eq!(reads(), [vec![note("from the person")], vec![note("and again")], vec![note("a"), note("b")]]);
+
+    // Waiting for an answer, it reads the notes and goes on waiting: the answer comes alone.
+    let asked = demo.board.ask(&demo.worker, None, "Tabs or spaces?").unwrap();
+    say(&demo.chief, "c");
+    say(&demo.chief, "d");
+    assert_eq!(reads(), [vec![note("c"), note("d")]]);
+    assert_eq!(demo.board.ledger().task(task.id).unwrap().unwrap().state, TaskState::Waiting);
+    say(&demo.chief, "e");
+    demo.board.answer(&demo.chief, &demo.project, asked.id, "Spaces.").unwrap();
+    say(&demo.chief, "f");
+    assert_eq!(reads(), [vec![(MessageKind::Answer, "Spaces.".to_owned())], vec![note("e"), note("f")]]);
+    assert_eq!(demo.board.ledger().task(task.id).unwrap().unwrap().state, TaskState::Working);
 }
 
 /// A run brought together is bounded (`T-415`): by its body bytes, so that the reply that
@@ -912,7 +971,7 @@ fn a_task_records_who_gave_it_and_what_comes_of_it_goes_to_its_owner() {
 #[test]
 fn each_taking_role_is_told_its_notes_go_to_whoever_gave_its_task() {
     for role in MemberRole::TAKING {
-        let brief = text::role_brief(role.word(), role, &[], text::Channel::Cli);
+        let brief = text::role_brief(role.word(), role, text::Channel::Cli);
         assert!(brief.contains(text::NOTES_GO), "{role:?}: {brief}");
     }
 }

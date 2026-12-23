@@ -84,8 +84,6 @@ fi
 printf '%s\n' "$@" > "$HOME/$CF4_ROLE.args"
 printf 'ready' > "$HOME/$CF4_ROLE.ready"
 read -r line
-printf '%s' "$line" > "$HOME/$CF4_ROLE.boot"
-read -r line
 "#,
     );
     let mut start = project_start(home, id);
@@ -103,7 +101,8 @@ read -r line
         let slot = &slots[&key];
         let live = slot.live.as_ref().unwrap_or_else(|| panic!("{harness} {:?}", slot.start_error));
         assert_eq!(live.took_up.as_ref().unwrap().name, id);
-        assert_eq!(live.needs_role_boot, !live.role_in_harness, "{harness}");
+        assert!(!live.needs_role_boot, "{harness}");
+        assert_eq!(live.telling.role_boot_submitted(), !live.role_in_harness, "{harness}");
         (live.grant.clone(), live.role_in_harness)
     };
     let until = Instant::now() + Duration::from_secs(5);
@@ -118,27 +117,17 @@ read -r line
         assert!(args.contains("trusted_hash") && args.contains("@helper"));
     }
     assert!(rt.handle(Some(&grant), Some(&project.slug), Some("different"), None, BoardCall::Inbox).is_err());
-    if harness == "devin" {
-        rt.slots().get_mut(&key).unwrap().live.as_mut().unwrap().telling.status(0, Some(ProgramState::Idle));
-        rt.step_at(key, || UptimeMs(500));
-        rt.step_at(key, || UptimeMs(800));
-        let boot = home.join("chief.boot");
-        let until = Instant::now() + Duration::from_secs(5);
-        while fs::read_to_string(&boot).unwrap_or_default().is_empty() && Instant::now() < until {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-        assert_eq!(fs::read_to_string(boot).unwrap(), text::role_boot(false));
-        assert!(!rt.slots()[&key].live.as_ref().unwrap().needs_role_boot);
-        let reply = rt.handle(Some(&grant), Some(&project.slug), None, None, BoardCall::Inbox).unwrap();
-        assert!(
-            matches!(reply,BoardReply::Inbox{brief:Some(ref text),standing:Some(ref team),..} if text.contains("Chief") && team.contains("@helper"))
-        );
-    } else {
-        assert!(briefed, "{harness}");
-        let reply =
-            rt.handle(Some(&grant), Some(&project.slug), None, None, BoardCall::TeamNews { told: None }).unwrap();
-        assert!(matches!(reply,BoardReply::TeamNews{news:Some(ref text),..} if text.contains("@helper")));
-    }
+    assert!(briefed, "{harness}");
+    let reply = rt
+        .handle(
+            Some(&grant),
+            Some(&project.slug),
+            None,
+            None,
+            BoardCall::TeamNews { told: None, compacted: false, role_given: false },
+        )
+        .unwrap();
+    assert!(matches!(reply,BoardReply::TeamNews{news:Some(ref text),..} if text.contains("@helper")));
     rt.handle(None, Some(&project.slug), None, None, BoardCall::MemberStop { name: "chief".into() }).unwrap();
 }
 
@@ -254,6 +243,350 @@ async fn devin_excludes_old_steps_even_when_a_full_export_is_rewritten() {
     assert!(text.contains("new") && !text.contains("old") && !text.contains("undated"));
     write(&export, r#"{"session_id":"other","steps":[]}"#);
     assert!(imported_record(&devin, rt.harnesses["devin"].as_ref(), &place).is_err());
+}
+
+/// A `devin` that writes down what it was started with, and stays open.
+#[cfg(unix)]
+const DEVIN: &str = r#"printf '%s\n' "$@" > "$HOME/$CF4_ROLE.args"
+printf 'ready' > "$HOME/$CF4_ROLE.ready"
+read -r line"#;
+
+/// Where the person's config cannot be carried, no hook tells the role: Devin's Chief and Counsel
+/// start a conversation on the request to read it. A worker is told of its task instead, and
+/// nobody is asked again in a conversation of their own.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_new_devin_chief_and_counsel_start_on_their_role_and_no_worker_or_resume_does() {
+    let tmp = tempfile::tempdir().unwrap();
+    let home = cf_base::paths::canonical(tmp.path()).unwrap();
+    script(&home, "devin", DEVIN);
+    write(&home.join(".config/devin/config.json"), "not json");
+    let rt = runtime(&home);
+    let mut start = project_start(&home, "unused");
+    let BoardCall::ProjectStart { members, sessions, .. } = &mut start else { unreachable!() };
+    sessions.clear();
+    *members = [("chief", MemberRole::Chief), ("counsel1", MemberRole::Counsel), ("w1", MemberRole::Worker)]
+        .map(|(name, role)| spec(name, role, "devin"))
+        .to_vec();
+    rt.handle(None, None, None, None, start).unwrap();
+    let ledger = rt.board.ledger();
+    let project = ledger.project(1).unwrap().unwrap();
+    let person = |call| rt.handle(None, Some(&project.slug), None, None, call).unwrap();
+    let started_with = async |role: &str| {
+        let ready = home.join(format!("{role}.ready"));
+        let until = Instant::now() + Duration::from_secs(5);
+        while !ready.exists() && Instant::now() < until {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        fs::remove_file(ready).unwrap_or_else(|_| panic!("{role} did not start"));
+        fs::read_to_string(home.join(format!("{role}.args"))).unwrap()
+    };
+    let boot = format!("--\n{}\n", text::role_boot(false));
+    for role in ["chief", "counsel"] {
+        assert!(started_with(role).await.ends_with(&boot), "{role}");
+    }
+    let worker = ledger.member_by_name(project.id, "w1").unwrap().unwrap();
+    rt.start_pane(&worker, routed_task_on(&rt, &project, &worker));
+    assert!(!started_with("worker").await.contains("inbox"));
+
+    let chief = ledger.member_by_name(project.id, "chief").unwrap().unwrap();
+    person(BoardCall::MemberStop { name: "chief".into() });
+    ledger.conversation_set(chief.id, None, "devin", "quiet-heron", 1).unwrap();
+    write(&home.join("launches/demo/chief.devin-conversation.json"), r#"{"session_id":"quiet-heron","steps":[]}"#);
+    person(BoardCall::MemberStart { name: "chief".into() });
+    let args = started_with("chief").await;
+    assert!(args.contains("--resume\nquiet-heron\n") && !args.contains("inbox"), "{args}");
+    let slots = rt.slots();
+    let live = slots[&PaneKey::own(chief.id)].live.as_ref().unwrap();
+    assert!(!live.needs_role_boot && !live.telling.role_boot_submitted());
+}
+
+/// Devin's Chief runs on a copy of the person's config that only its owner may read, there while
+/// its terminal is: its hook tells the role, so nothing is typed or asked for it. What the hook
+/// calls the session is not taken for a switch from the one Devin's export names.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_devin_chief_runs_on_a_private_copy_of_the_config_deleted_with_its_terminal() {
+    let tmp = tempfile::tempdir().unwrap();
+    let home = cf_base::paths::canonical(tmp.path()).unwrap();
+    script(&home, "devin", DEVIN);
+    let (theirs, copy) = (home.join(".config/devin/config.json"), home.join("launches/demo/chief/devin-config.json"));
+    write(&theirs, r#"{"api_key": "sk-secret"}"#);
+    // Left by a host that was killed: gone as this one starts, and no other file with it.
+    let left = home.join("launches/demo/w9/devin-config.json");
+    let role = home.join("launches/demo/w9/role.md");
+    write(&left, "{}");
+    write(&role, "You are a worker.");
+    let rt = runtime(&home);
+    assert!(!left.exists() && role.exists());
+
+    let mut start = project_start(&home, "unused");
+    let BoardCall::ProjectStart { members, sessions, .. } = &mut start else { unreachable!() };
+    sessions.clear();
+    members[0].harness = "devin".into();
+    rt.handle(None, None, None, None, start).unwrap();
+    let chief = rt.board.ledger().member_by_name(1, "chief").unwrap().unwrap();
+    let key = PaneKey::own(chief.id);
+    let grant = {
+        let slots = rt.slots();
+        let live = slots[&key].live.as_ref().unwrap();
+        assert!(live.briefed && !live.needs_role_boot && !live.telling.role_boot_submitted());
+        assert!(live.named_by_its_record.is_some());
+        live.grant.clone()
+    };
+    assert_eq!(fs::metadata(&copy).unwrap().permissions().mode() & 0o777, 0o600);
+    let copied: serde_json::Value = serde_json::from_str(&fs::read_to_string(&copy).unwrap()).unwrap();
+    assert_eq!(copied["api_key"], "sk-secret");
+    assert!(copied["hooks"]["SessionStart"].is_array() && copied["hooks"]["UserPromptSubmit"].is_array());
+    assert_eq!(fs::read_to_string(&theirs).unwrap(), r#"{"api_key": "sk-secret"}"#);
+
+    let selection = || rt.slots()[&key].live.as_ref().unwrap().telling.selection();
+    let before = selection();
+    for hooked in ["a-hooks-name", "another"] {
+        rt.handle(
+            Some(&grant),
+            Some("demo"),
+            Some(hooked),
+            None,
+            BoardCall::TeamNews { told: None, compacted: false, role_given: false },
+        )
+        .unwrap();
+        assert_eq!(selection(), before);
+    }
+    assert_eq!(rt.board.ledger().conversation_of(chief.id, None).unwrap(), None);
+
+    rt.handle(None, Some("demo"), None, None, BoardCall::MemberStop { name: "chief".into() }).unwrap();
+    assert!(!copy.exists() && theirs.exists());
+}
+
+/// The copy at `path`, as a launch of Devin holds it.
+#[cfg(unix)]
+fn settings_copy(path: &Path) -> crate::launch_files::SettingsCopy {
+    let files = [cf_harness::LaunchFile { path: path.to_owned(), contents: String::new() }];
+    crate::launch_files::SettingsCopy::among(&files, &cf_harness::Devin, path.parent().unwrap()).unwrap()
+}
+
+/// A `devin` that saves its config once more as it ends, told to or by itself.
+#[cfg(unix)]
+const DEVIN_SAVING: &str = r#"save() {
+  printf 'saved' > "$HOME/launches/demo/chief/devin-config.json"
+  printf 'x' >> "$HOME/saves"
+  exit 0
+}
+trap save TERM
+printf 'ready' > "$HOME/chief.ready"
+while [ ! -e "$HOME/end" ]; do /bin/sleep 0.02; done
+save"#;
+
+/// The copy goes once nothing of its terminal runs, however that ended: Devin may save it again
+/// until then. Each start writes one of its own in the same place, which no earlier terminal's end
+/// takes away.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_config_devin_saves_as_it_ends_is_deleted_all_the_same() {
+    let tmp = tempfile::tempdir().unwrap();
+    let home = cf_base::paths::canonical(tmp.path()).unwrap();
+    script(&home, "devin", DEVIN_SAVING);
+    let copy = home.join("launches/demo/chief/devin-config.json");
+    write(&home.join(".config/devin/config.json"), r#"{"api_key": "sk-secret"}"#);
+    let rt = runtime(&home);
+    let mut start = project_start(&home, "unused");
+    let BoardCall::ProjectStart { members, sessions, .. } = &mut start else { unreachable!() };
+    sessions.clear();
+    members[0].harness = "devin".into();
+    rt.handle(None, None, None, None, start).unwrap();
+    let chief = rt.board.ledger().member_by_name(1, "chief").unwrap().unwrap();
+    let key = PaneKey::own(chief.id);
+    let person = |call| rt.handle(None, Some("demo"), None, None, call).unwrap();
+    let stop = || person(BoardCall::MemberStop { name: "chief".into() });
+    let within = async |what: &str, holds: &dyn Fn() -> bool| {
+        let until = Instant::now() + Duration::from_secs(10);
+        while !holds() {
+            assert!(Instant::now() < until, "{what}");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    };
+    let ready = home.join("chief.ready");
+    let running = async || {
+        within("the chief did not start", &|| ready.exists()).await;
+        fs::remove_file(&ready).unwrap();
+        assert!(fs::read_to_string(&copy).unwrap().contains("sk-secret"));
+    };
+    let saves = || fs::read_to_string(home.join("saves")).map_or(0, |saves| saves.len());
+
+    running().await;
+    stop();
+    assert!(saves() == 1 && !copy.exists(), "stopped by the person");
+
+    person(BoardCall::MemberStart { name: "chief".into() });
+    running().await;
+    let live = rt.slots().get_mut(&key).unwrap().live.take();
+    let detached = rt.detach_pane(key, live).unwrap();
+    assert!(rt.end_detached_run(key, &detached));
+    assert!(saves() == 2 && !copy.exists(), "detached first, ended after");
+
+    // An earlier terminal, seen to be gone only once the next launch runs in its folder.
+    rt.programs().settings_copies.insert("earlier".into(), settings_copy(&copy));
+    person(BoardCall::MemberStart { name: "chief".into() });
+    running().await;
+    rt.forget_program("earlier");
+    assert!(copy.exists(), "the next launch's own");
+    write(&home.join("end"), "");
+    within("not deleted once it ended by itself", &|| saves() == 3 && !copy.exists()).await;
+}
+
+/// Where a terminal's end is not confirmed, its copy is deleted at each look at it, and for the last
+/// time once it is seen to be gone, whichever of the person's calls looks.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_config_saved_after_an_end_not_confirmed_is_deleted_as_it_is_looked_at_again() {
+    let switch = || BoardCall::MemberSwitch {
+        name: "seat".into(),
+        harness: "stand".into(),
+        model: Some("m-next".into()),
+        effort: None,
+        read: None,
+        now: true,
+        skip_history: false,
+    };
+    let look = |via| match via {
+        "start" => BoardCall::MemberStart { name: "seat".into() },
+        "stop" => BoardCall::MemberStop { name: "seat".into() },
+        _ => BoardCall::ProjectClose,
+    };
+    for via in ["start", "stop", "close"] {
+        let tmp = tempfile::tempdir().unwrap();
+        let copy = tmp.path().join("devin-config.json");
+        let e = teardown::Ends::new(MemberRole::Counsel);
+        let (pane, _) = e.tree(e.key).await;
+        e.rt.programs().settings_copies.insert(pane.id.clone(), settings_copy(&copy));
+        let held = || e.rt.programs().settings_copies.contains_key(&pane.id);
+        let unconfirmed = |call| {
+            write(&copy, "saved");
+            teardown::inject_unconfirmed(&e.rt, &pane.id, pane.run_gen);
+            let _ = e.call(call);
+            assert!(e.rt.unconfirmed_ends.lock().unwrap().is_empty(), "{via}: no end was reported unconfirmed");
+            assert!(!copy.exists() && held(), "{via}");
+        };
+        unconfirmed(switch());
+        unconfirmed(look(via));
+        write(&copy, "saved");
+        e.call(look(via)).unwrap();
+        assert!(!copy.exists() && !held(), "{via}: seen to be gone");
+    }
+}
+
+/// A `/new` in Devin's Chief: its hooks name the new session before its first turn, Devin's export
+/// only after. The new session is told the whole team with that turn, and nothing again once the
+/// export names it, however the hooks call it.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_session_begun_anew_in_devin_is_told_the_team_with_its_first_turn_and_once() {
+    new_sessions_in_devin(false).await;
+}
+
+/// The same where the export of the session left is only read once the new one began.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_late_export_of_the_session_left_does_not_have_the_new_one_told_twice() {
+    new_sessions_in_devin(true).await;
+}
+
+#[cfg(unix)]
+async fn new_sessions_in_devin(late: bool) {
+    let tmp = tempfile::tempdir().unwrap();
+    let home = cf_base::paths::canonical(tmp.path()).unwrap();
+    script(&home, "devin", DEVIN);
+    let rt = runtime(&home);
+    let mut start = project_start(&home, "unused");
+    let BoardCall::ProjectStart { members, sessions, .. } = &mut start else { unreachable!() };
+    sessions.clear();
+    members[0].harness = "devin".into();
+    rt.handle(None, None, None, None, start).unwrap();
+    let chief = rt.board.ledger().member_by_name(1, "chief").unwrap().unwrap();
+    let key = PaneKey::own(chief.id);
+    let grant = rt.slots()[&key].live.as_ref().unwrap().grant.clone();
+    let hook = |session: &str, call| rt.handle(Some(&grant), Some("demo"), Some(session), None, call).unwrap();
+    let begins = |session: &str| drop(hook(session, BoardCall::RoleBrief));
+    let turn = |session: &str| {
+        let BoardReply::TeamNews { news, revision } =
+            hook(session, BoardCall::TeamNews { told: None, compacted: false, role_given: false })
+        else {
+            panic!("no team news");
+        };
+        (news, revision)
+    };
+    let handed_on = |session: &str, revision| {
+        drop(hook(session, BoardCall::TeamNews { told: revision, compacted: false, role_given: false }))
+    };
+    let export = home.join("launches/demo/chief.devin-conversation.json");
+    let recorded = async |name: &str| {
+        write(&export, &json!({"session_id": name, "steps": []}).to_string());
+        rt.name_from_its_record_soon(key, None, "devin".into(), (None, None), NamedIn::Record);
+        let written = || rt.board.ledger().conversation_of(chief.id, None).unwrap().map(|(_, name)| name);
+        let until = Instant::now() + Duration::from_secs(10);
+        while written().as_deref() != Some(name) {
+            assert!(Instant::now() < until, "{name} was not named");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        // Its pane is told under the board's turn, after the name is written.
+        drop(rt.turn.lock().unwrap());
+    };
+    let told = |name: &str| Some((name.to_owned(), rt.roster_of(1, &chief)));
+    let whole = |news: &Option<String>| news.as_ref().is_some_and(|news| news.starts_with("Your team as it stands:\n"));
+
+    begins("hook-1");
+    let (news, revision) = turn("hook-1");
+    assert!(whole(&news), "{news:?}");
+    handed_on("hook-1", revision);
+    if !late {
+        recorded("one").await;
+        assert_eq!(rt.slots()[&key].last_team_told, told("one"));
+    }
+
+    // The team changed since the launch, and so did the brief a launch would give.
+    let hired = BoardCall::MemberAdd {
+        session_id: None,
+        name: "counsel1".into(),
+        role: MemberRole::Counsel,
+        tier: None,
+        harness: "pi".into(),
+        model: None,
+        effort: None,
+        read: None,
+        args: Vec::new(),
+    };
+    rt.handle(None, Some("demo"), None, None, hired).unwrap();
+    let (news, revision) = turn("hook-1");
+    assert!(news.is_some_and(|news| news.contains("+ @counsel1")));
+    handed_on("hook-1", revision);
+
+    if late {
+        begins("hook-2");
+        recorded("one").await;
+    }
+    // Named by the export before what its first turn was given is said to be handed on, or after.
+    for (session, name, named_first) in [("hook-2", "two", false), ("hook-3", "three", true)] {
+        begins(session);
+        let (news, revision) = turn(session);
+        assert!(whole(&news), "{session}: {news:?}");
+        if named_first {
+            recorded(name).await;
+        }
+        handed_on(session, revision);
+        if !named_first {
+            // Not the team the session left was told, whose name is still the one written down.
+            assert_eq!(rt.slots()[&key].last_team_told, None);
+            recorded(name).await;
+        }
+        assert_eq!(turn(session), (None, None), "{session}");
+        let slots = rt.slots();
+        assert!(slots[&key].live.as_ref().unwrap().briefed, "{session}");
+        assert_eq!(
+            slots[&key].last_team_told,
+            Some((name.to_owned(), slots[&key].live.as_ref().unwrap().team_told.clone().unwrap()))
+        );
+    }
 }
 
 #[tokio::test]

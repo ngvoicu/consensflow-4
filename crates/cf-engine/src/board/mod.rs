@@ -1,5 +1,7 @@
 //! The board: who may do what, and what each step does to a task.
 
+mod default_team;
+pub use default_team::SlotPlan;
 mod handover;
 pub mod inspection;
 pub use inspection::{
@@ -146,6 +148,20 @@ impl Caller {
 /// inside atomic board mutations and deferred slot dispatch, `B2` / T-1500).
 pub type NamesConversation = Arc<dyn Fn(&str, &[String]) -> bool + Send + Sync>;
 
+/// What a member's harness runs on, as it is told apart from what another's does: its model as it
+/// is listed, where it is.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub struct RunsAs {
+    pub harness: String,
+    pub model: Option<String>,
+    pub effort: Option<String>,
+    pub args: Vec<String>,
+}
+
+/// Host-supplied reading of what a harness given `Runs` runs on: a model or an effort that the
+/// person's own arguments pick is its own, and only the rest are arguments.
+pub type ReadsRuns = Arc<dyn Fn(Runs<'_>) -> RunsAs + Send + Sync>;
+
 /// Host-supplied transient state of a member that the store does not hold (`QM-15`): `Paused` or
 /// `Stopping` while the host's own terminals say so, none otherwise. Read by
 /// [`Board::availability`]; it never reads the store.
@@ -158,6 +174,7 @@ pub struct Board {
     ledger: Ledger,
     clock: Arc<dyn Clock>,
     names_conversation: Option<NamesConversation>,
+    reads_runs: Option<ReadsRuns>,
     runtime_state: Option<RuntimeState>,
     quota_reserved: Option<QuotaReserved>,
     #[cfg(any(test, feature = "fault-inject"))]
@@ -397,12 +414,60 @@ pub struct Runs<'a> {
     pub args: &'a [String],
 }
 
+impl<'a> Runs<'a> {
+    /// What `member` is to run on, with its model's listed name.
+    pub fn of_spec(member: &'a cf_proto::board::MemberSpec, model_name: Option<&'a str>) -> Self {
+        Self {
+            harness: &member.harness,
+            model: member.model.as_deref(),
+            effort: member.effort.as_deref(),
+            model_name,
+            args: &member.args,
+        }
+    }
+
+    /// As given, with nothing read out of the arguments.
+    fn as_given(&self) -> RunsAs {
+        RunsAs {
+            harness: self.harness.to_owned(),
+            model: self.model_name.or(self.model).map(str::to_owned),
+            effort: self.effort.map(str::to_owned),
+            args: self.args.to_vec(),
+        }
+    }
+}
+
+impl<'a> From<&'a Member> for Runs<'a> {
+    fn from(member: &'a Member) -> Self {
+        Self {
+            harness: &member.harness,
+            model: member.model.as_deref(),
+            effort: member.effort.as_deref(),
+            model_name: member.model_name.as_deref(),
+            args: &member.args,
+        }
+    }
+}
+
+impl<'a> From<&'a cf_ledger::DefaultMember> for Runs<'a> {
+    fn from(member: &'a cf_ledger::DefaultMember) -> Self {
+        Self {
+            harness: &member.harness,
+            model: member.model.as_deref(),
+            effort: member.effort.as_deref(),
+            model_name: member.model_name.as_deref(),
+            args: &member.args,
+        }
+    }
+}
+
 impl Board {
     pub fn new(ledger: Ledger, clock: Arc<dyn Clock>) -> Self {
         Self {
             ledger,
             clock,
             names_conversation: None,
+            reads_runs: None,
             runtime_state: None,
             quota_reserved: None,
             #[cfg(any(test, feature = "fault-inject"))]
@@ -437,6 +502,20 @@ impl Board {
     pub fn with_names_conversation(mut self, check: NamesConversation) -> Self {
         self.names_conversation = Some(check);
         self
+    }
+
+    /// Installs the host's reading of what a harness runs on ([`ReadsRuns`]), by which the Default
+    /// Team is compared with a project's.
+    #[must_use]
+    pub fn with_reads_runs(mut self, reads: ReadsRuns) -> Self {
+        self.reads_runs = Some(reads);
+        self
+    }
+
+    /// What two members are told apart by, however each was given it.
+    fn runs_as<'a>(&self, runs: impl Into<Runs<'a>>) -> RunsAs {
+        let runs = runs.into();
+        self.reads_runs.as_ref().map_or_else(|| runs.as_given(), |read| read(runs))
     }
 
     /// Returns `true` when `member`'s persisted harness arguments explicitly name or resume a

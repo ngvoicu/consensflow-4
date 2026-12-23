@@ -168,6 +168,7 @@ async fn scope_reply_strips_all_diagnostics_for_non_diagnostic_roles_and_round_t
         unread_for_you: 0,
         change: 1,
         pending_approvals: None,
+        default_team_differing: Vec::new(),
     };
 
     let replies = vec![

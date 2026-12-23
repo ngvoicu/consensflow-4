@@ -17,7 +17,7 @@ fn seat(rt: &BoardRuntime, p: &cf_ledger::Project, member: &cf_ledger::Member, g
     let mut live = dummy_live_pane(grant, grant, Telling::new(Way::Typed { enter_after_ms: 100 }, 0, 0));
     live.has_read = has_read;
     live.supports_mcp = rt.harness_supports_mcp(&member.harness);
-    live.brief_revision = fnv1a_64(brief_now(rt, p, member).as_bytes());
+    live.brief_revision = fnv1a_64(brief_now(rt, member).as_bytes());
     live.launch_revision = live.brief_revision;
     live.team_told = Some(rt.roster_of(p.id, member));
     rt.slots().insert(PaneKey::own(member.id), TerminalSlot { live: Some(live), ..Default::default() });
@@ -64,9 +64,9 @@ fn notes_to(rt: &BoardRuntime, member: &cf_ledger::Member) -> Vec<String> {
 }
 
 /// `member`'s role brief as it is now, in its harness's channel.
-fn brief_now(rt: &BoardRuntime, p: &cf_ledger::Project, member: &cf_ledger::Member) -> String {
+fn brief_now(rt: &BoardRuntime, member: &cf_ledger::Member) -> String {
     let channel = channel_of(rt.harness_supports_mcp(&member.harness));
-    rt.role_brief_for(member, member.role, &rt.roles_held(p.id), channel)
+    rt.role_brief_for(member, member.role, channel)
 }
 
 /// `brief` as a terminal that may hold an older one is given it.
@@ -94,24 +94,19 @@ async fn with_no_global_rules_every_brief_is_byte_for_byte_as_before() {
     rt.board.ledger().app_specs_set(&cf_proto::AppSpecs { on: true, folder: None, variant: None }).unwrap();
     let chief = member_on(&rt, &p, "chief", MemberRole::Chief, "claude", None);
     let w1 = member_on(&rt, &p, "w1", MemberRole::Worker, "mock", None);
-    let held = rt.roles_held(p.id);
     let check = |case: &str| {
         for role in MemberRole::ALL {
             for channel in [text::Channel::Cli, text::Channel::Mcp] {
                 let member = if role.outlives_tasks() { &chief } else { &w1 };
-                let brief = rt.role_brief_for(member, role, &held, channel);
-                assert_eq!(
-                    brief,
-                    text::role_brief(&member.name, role, &held, channel),
-                    "{case}: {role:?} on {channel:?}"
-                );
+                let brief = rt.role_brief_for(member, role, channel);
+                assert_eq!(brief, text::role_brief(&member.name, role, channel), "{case}: {role:?} on {channel:?}");
                 assert!(!brief.contains("<user_rules>"), "{case}: {role:?} on {channel:?}");
             }
         }
     };
     check("no rules saved");
     set_rules(&rt, None, Some("Answer in English."), &[(MemberRole::Chief, "Plan first.")]);
-    assert!(brief_now(&rt, &p, &chief).ends_with("<user_rules>\nPlan first.\n</user_rules>\n"));
+    assert!(brief_now(&rt, &chief).ends_with("<user_rules>\nPlan first.\n</user_rules>\n"));
     let (cleared, _) = set_rules(&rt, None, Some(" "), &[(MemberRole::Chief, "")]);
     assert!(cleared.is_empty());
     check("all rules cleared");
@@ -141,7 +136,7 @@ async fn saving_global_rules_tells_each_standing_seat_once_in_every_project() {
     // A worker's task terminal at work.
     let task_key = routed_task_on(&rt, &p, &w1);
     rt.board.ledger().run_grant_issue("rg-w1", w1.id, task_key.task, 1, 10_000).unwrap();
-    let w1_brief = rt.role_brief_for(&w1, MemberRole::Worker, &rt.roles_held(p.id), text::Channel::Cli);
+    let w1_brief = rt.role_brief_for(&w1, MemberRole::Worker, text::Channel::Cli);
     let mut pane = dummy_live_pane("rg-w1", "rg-w1", Telling::new(Way::Typed { enter_after_ms: 100 }, 0, 0));
     pane.has_read = true;
     pane.brief_revision = fnv1a_64(w1_brief.as_bytes());
@@ -158,9 +153,9 @@ async fn saving_global_rules_tells_each_standing_seat_once_in_every_project() {
     assert_eq!(notified, &["p/@chief", "p/@second1", "p/@counsel", "q/@chief"]);
     assert_eq!(messages(), before + 4);
     let body = text::global_rules_changed_body();
-    for (project, member) in [(&p, &chief), (&p, &second), (&p, &counsel), (&q, &q_chief)] {
+    for member in [&chief, &second, &counsel, &q_chief] {
         assert_eq!(notes_to(&rt, member), [body], "{}", member.name);
-        let brief = brief_now(&rt, project, member);
+        let brief = brief_now(&rt, member);
         assert!(brief.ends_with("### For all roles\n<user_rules>\nAnswer in English.\n</user_rules>\n"), "{brief}");
         assert_eq!(live(&rt, PaneKey::own(member.id), |pane| pane.brief_revision), fnv1a_64(brief.as_bytes()));
     }
@@ -176,7 +171,7 @@ async fn saving_global_rules_tells_each_standing_seat_once_in_every_project() {
     assert!(again.is_empty(), "{again:?}");
     assert_eq!(messages(), before + 4);
     assert_eq!(notes_to(&rt, &chief), [body]);
-    let brief = brief_now(&rt, &p, &chief);
+    let brief = brief_now(&rt, &chief);
     assert!(brief.contains("<user_rules>\nAnswer in English, briefly.\n</user_rules>"), "{brief}");
     assert_eq!(live(&rt, PaneKey::own(chief.id), |pane| pane.brief_revision), fnv1a_64(brief.as_bytes()));
 }
@@ -233,7 +228,7 @@ async fn a_save_tells_only_the_seats_whose_roles_rules_changed() {
     rt.handle(None, Some("p"), None, None, hire).unwrap();
     let revision = |member: &cf_ledger::Member| live(&rt, PaneKey::own(member.id), |pane| pane.brief_revision);
     let chief_rev = revision(&chief);
-    assert_ne!(chief_rev, fnv1a_64(brief_now(&rt, &p, &chief).as_bytes()), "its brief changed with the team");
+    assert_eq!(chief_rev, fnv1a_64(brief_now(&rt, &chief).as_bytes()), "no brief changes with the team");
 
     let (_, notified) = set_rules(&rt, None, None, &[(MemberRole::Worker, "Run the tests.")]);
     assert!(notified.is_empty(), "{notified:?}");
@@ -247,8 +242,13 @@ async fn a_save_tells_only_the_seats_whose_roles_rules_changed() {
     else {
         panic!("expected Inbox");
     };
-    let standing = standing.expect("the team change");
-    assert!(standing.contains("Your role brief changed with them: read it again."), "{standing}");
+    assert_eq!(
+        standing.as_deref(),
+        Some(
+            "The team changed since you last saw it:\n+ @t1: tester (standard)\n\
+             Staffed delegatable roles now: tester, worker."
+        )
+    );
 
     let (_, notified) = set_rules(&rt, None, None, &[(MemberRole::Counsel, "Only advise.")]);
     assert_eq!(notified, ["p/@second1", "p/@counsel"]);
@@ -256,6 +256,67 @@ async fn a_save_tells_only_the_seats_whose_roles_rules_changed() {
     assert_eq!(notified, ["p/@chief"]);
     assert_eq!(notes_to(&rt, &counsel).len(), 1);
     assert_eq!(notes_to(&rt, &second).len(), 1);
+}
+
+/// A save writes the role file of each standing seat it changed again, as its harness's launch
+/// writes it (agy's rule keeps its front matter and names the project's folder), and no other: none
+/// where there was none, and not a seat's whose rules stay. One that cannot be written fails no save.
+#[tokio::test]
+async fn a_save_writes_the_role_files_of_the_seats_it_changed_again() {
+    let harnesses: [Arc<dyn Harness>; 6] = [
+        Arc::new(cf_harness::Agy),
+        Arc::new(cf_harness::Claude),
+        Arc::new(cf_harness::Codex),
+        Arc::new(cf_harness::Devin),
+        Arc::new(cf_harness::Muse),
+        Arc::new(cf_harness::Pi),
+    ];
+    for harness in harnesses {
+        let id = harness.id();
+        let tmp = tempfile::tempdir().unwrap();
+        let rt = make_runtime_with(tmp.path(), Arc::new(ManualClock::at(10_000)), vec![Arc::clone(&harness)]);
+        let p = project_of(&rt, tmp.path(), "p");
+        let chief = member_on(&rt, &p, "chief", MemberRole::Chief, id, None);
+        let counsel = member_on(&rt, &p, "counsel", MemberRole::Counsel, id, None);
+        let name = if id == "agy" { "role/.agents/rules/consensflow-role.md" } else { "role.md" };
+        let file = |member: &cf_ledger::Member| tmp.path().join("launches/p").join(&member.name).join(name);
+        for (member, grant) in [(&chief, "rg-chief"), (&counsel, "rg-counsel")] {
+            seat(&rt, &p, member, grant, true);
+            live(&rt, PaneKey::own(member.id), |pane| {
+                pane.launch_dir = tmp.path().join("launches/p").join(&member.name);
+                pane.started_on.0 = id.to_owned();
+            });
+        }
+
+        set_rules(&rt, None, None, &[(MemberRole::Chief, "Plan first.")]);
+        assert!(!file(&chief).exists(), "{id}: its launch wrote none");
+
+        for member in [&chief, &counsel] {
+            crate::launch_files::write_file(&file(member), "as launched").unwrap();
+        }
+        set_rules(&rt, None, None, &[(MemberRole::Chief, "Plan twice.")]);
+        let written = std::fs::read_to_string(file(&chief)).unwrap();
+        let brief = brief_now(&rt, &chief);
+        assert!(brief.contains("Plan twice."), "{id}: {brief}");
+        if id == "agy" {
+            let cwd = cf_base::paths::canonical(Path::new(&p.dir)).unwrap();
+            assert!(written.starts_with("---\ntrigger: always_on\n"), "{written}");
+            assert!(written.contains(&format!("You work in `{}`", cwd.display())), "{written}");
+            assert!(written.ends_with(&format!("\n\n{brief}\n")), "{written}");
+        } else {
+            assert_eq!(written, brief, "{id}");
+        }
+        assert_eq!(std::fs::read_to_string(file(&counsel)).unwrap(), "as launched", "{id}: its rules stayed");
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(file(&chief), std::fs::Permissions::from_mode(0o400)).unwrap();
+            let (rules, _) = set_rules(&rt, None, None, &[(MemberRole::Chief, "Plan last.")]);
+            assert_eq!(rules.for_role(MemberRole::Chief).1, "Plan last.", "{id}: saved all the same");
+            assert_eq!(std::fs::read_to_string(file(&chief)).unwrap(), written, "{id}: not written");
+        }
+    }
 }
 
 /// What a harness was handed as the role brief at each launch.
@@ -514,9 +575,9 @@ async fn a_new_session_in_a_terminal_briefed_at_launch_is_given_the_brief_as_it_
     rt.on_session_switched(PaneKey::own(chief.id), "chief-c");
     let brief = brief_with_read(&rt, &chief, "rg-chief").expect("the brief as it is now");
     assert!(brief.contains("<user_rules>\nGREEN\n</user_rules>") && !brief.contains("BLUE"), "{brief}");
-    assert_eq!(brief, replacing(&brief_now(&rt, &p, &chief)));
+    assert_eq!(brief, replacing(&brief_now(&rt, &chief)));
     assert_eq!(live(&rt, PaneKey::own(chief.id), |pane| pane.brief_revision), {
-        fnv1a_64(brief_now(&rt, &p, &chief).as_bytes())
+        fnv1a_64(brief_now(&rt, &chief).as_bytes())
     });
     // And each session after it, its harness still bringing the launch's.
     rt.on_session_switched(PaneKey::own(chief.id), "chief-d");
@@ -524,12 +585,12 @@ async fn a_new_session_in_a_terminal_briefed_at_launch_is_given_the_brief_as_it_
 
     // A legacy specs setting turned on changes no brief (`[NS-05]`): no note, the same brief and
     // revision, and a new session's brief names no specs skill.
-    let (second_notes, second_brief) = (notes_to(&rt, &second), brief_now(&rt, &p, &second));
+    let (second_notes, second_brief) = (notes_to(&rt, &second), brief_now(&rt, &second));
     let second_revision = live(&rt, PaneKey::own(second.id), |pane| pane.brief_revision);
     let specs_on = BoardCall::ProjectSpecsSet { on: Some(true), folder: Some("docs/specs".into()), variant: None };
     rt.handle(None, Some("p"), None, None, specs_on).unwrap();
     assert_eq!(notes_to(&rt, &second), second_notes);
-    assert_eq!(brief_now(&rt, &p, &second), second_brief);
+    assert_eq!(brief_now(&rt, &second), second_brief);
     assert_eq!(live(&rt, PaneKey::own(second.id), |pane| pane.brief_revision), second_revision);
     rt.on_session_switched(PaneKey::own(second.id), "second-b");
     let given = brief_with_read(&rt, &second, "rg-second").unwrap_or_default();
@@ -569,7 +630,98 @@ async fn a_rules_save_that_fails_changes_no_terminal_and_its_retry_tells_them() 
     assert_eq!(rules.all, "GREEN");
     assert_eq!(notified, ["p/@chief"]);
     assert_eq!(notes_to(&rt, &chief), [text::global_rules_changed_body()]);
-    assert_eq!(live(&rt, key, |pane| pane.brief_revision), fnv1a_64(brief_now(&rt, &p, &chief).as_bytes()));
+    assert_eq!(live(&rt, key, |pane| pane.brief_revision), fnv1a_64(brief_now(&rt, &chief).as_bytes()));
+}
+
+/// What the hook of `grant`'s terminal is given as its session was compacted, not said to have been
+/// handed on; `role_given` where that hook gives the session its role brief itself.
+fn compacted(rt: &Arc<BoardRuntime>, grant: &str, role_given: bool) -> String {
+    let call = BoardCall::TeamNews { told: None, compacted: true, role_given };
+    match rt.handle(Some(grant), None, None, None, call).unwrap() {
+        BoardReply::TeamNews { news: Some(news), revision: Some(_) } => news,
+        other => panic!("expected news, got {other:?}"),
+    }
+}
+
+const TEAM_ALONE: &str = "Your team as it stands:\n@chief: chief\n\
+                          No delegatable roles are staffed right now — handle work directly.";
+
+/// Codex's and Muse Code's start hook gives a compacted session the brief as it is now, and its team
+/// after it: with the rules changed since the launch, that team does not send it to read the brief
+/// it was just given. Where the hook could not give the brief (too long for it), it does, and the
+/// next turn too.
+#[tokio::test]
+async fn a_compacted_session_given_its_brief_by_the_hook_is_not_told_to_read_it_again() {
+    let hooked: [Arc<dyn Harness>; 2] = [Arc::new(cf_harness::Codex), Arc::new(cf_harness::Muse)];
+    for harness in hooked {
+        let id = harness.id();
+        let tmp = tempfile::tempdir().unwrap();
+        let rt = make_runtime_with(tmp.path(), Arc::new(ManualClock::at(10_000)), vec![harness]);
+        let p = project_of(&rt, tmp.path(), "p");
+        let chief = member_on(&rt, &p, "chief", MemberRole::Chief, id, None);
+        set_rules(&rt, None, Some("BLUE"), &[]);
+        seat(&rt, &p, &chief, "rg-chief", true);
+        set_rules(&rt, None, Some("GREEN"), &[]);
+
+        let (brief, _) = brief_asked(&rt, "rg-chief", None);
+        assert!(brief.contains("<user_rules>\nGREEN\n</user_rules>"), "{id}: {brief}");
+        assert_eq!(compacted(&rt, "rg-chief", true), TEAM_ALONE, "{id}");
+        assert_eq!(turn_starts(&rt, "rg-chief").as_deref(), Some(TEAM_ALONE), "{id}: not handed on yet");
+        assert_eq!(turn_starts(&rt, "rg-chief"), None, "{id}");
+
+        brief_asked(&rt, "rg-chief", None);
+        let both = format!("{}\n\n{TEAM_ALONE}", text::read_role_brief_first(text::Channel::Mcp));
+        assert_eq!(compacted(&rt, "rg-chief", false), both, "{id}: too long for the hook");
+        assert_eq!(turn_starts(&rt, "rg-chief"), Some(both), "{id}");
+    }
+}
+
+/// What a compacted session's hook did not hand on is not lost: where its harness brings a brief
+/// older than the one it has now, or none at all, its next turn is told to read the brief, with the
+/// team whole, and its next read brings both; a session begun anew before either is given the brief
+/// too. Where its harness brings the brief as it is now, the team alone is told.
+#[tokio::test]
+async fn what_a_compacted_sessions_hook_did_not_hand_on_is_told_with_the_next_turn_or_read() {
+    for (role_in_harness, rules_changed) in [(true, true), (false, true), (false, false), (true, false)] {
+        let case = format!("role in harness: {role_in_harness}, rules changed: {rules_changed}");
+        let told = |then: &dyn Fn(&Arc<BoardRuntime>, &cf_ledger::Member, &str)| {
+            let tmp = tempfile::tempdir().unwrap();
+            let rt = make_runtime(tmp.path(), Arc::new(ManualClock::at(10_000)));
+            let p = project_of(&rt, tmp.path(), "p");
+            let chief = member_on(&rt, &p, "chief", MemberRole::Chief, "mock", None);
+            seat(&rt, &p, &chief, "rg-chief", true);
+            live(&rt, PaneKey::own(chief.id), |pane| pane.role_in_harness = role_in_harness);
+            if rules_changed {
+                set_rules(&rt, None, Some("GREEN"), &[]);
+                assert_eq!(brief_with_read(&rt, &chief, "rg-chief"), None, "{case}: the note is read");
+            }
+            let said = compacted(&rt, "rg-chief", false);
+            then(&rt, &chief, &said);
+        };
+        let stale = !role_in_harness || rules_changed;
+        let read_first = text::read_role_brief_first(text::Channel::Cli);
+        told(&|rt, _, said| {
+            let expected = if stale { format!("{read_first}\n\n{TEAM_ALONE}") } else { TEAM_ALONE.to_owned() };
+            assert_eq!(said, expected, "{case}");
+            assert_eq!(turn_starts(rt, "rg-chief"), Some(expected), "{case}");
+            // The team was handed on; the brief is asked for until it is read.
+            assert_eq!(turn_starts(rt, "rg-chief").as_deref(), stale.then_some(read_first), "{case}");
+            brief_asked(rt, "rg-chief", None);
+            assert_eq!(turn_starts(rt, "rg-chief"), None, "{case}");
+        });
+        told(&|rt, chief, _| {
+            let reply = rt.handle(Some("rg-chief"), None, None, None, BoardCall::Inbox).unwrap();
+            let BoardReply::Inbox { brief, standing, .. } = reply else { panic!("{case}: {reply:?}") };
+            assert_eq!(brief.is_some(), stale, "{case}");
+            assert!(brief.is_none_or(|brief| brief.ends_with(&brief_now(rt, chief))), "{case}");
+            assert_eq!(standing.as_deref(), Some(TEAM_ALONE), "{case}");
+            assert_eq!(turn_starts(rt, "rg-chief"), None, "{case}");
+        });
+        told(&|rt, chief, _| {
+            rt.on_session_switched(PaneKey::own(chief.id), "s-anew");
+            assert_eq!(brief_with_read(rt, chief, "rg-chief").is_some(), stale, "{case}: begun anew");
+        });
+    }
 }
 
 /// On each harness with a hook that runs before a turn: a message the person types first in a
@@ -590,7 +742,8 @@ async fn a_message_typed_first_in_a_new_session_is_preceded_by_the_brief_to_read
         let key = PaneKey::own(chief.id);
         set_rules(&rt, None, Some("BLUE"), &[]);
         seat(&rt, &p, &chief, "rg-chief", true);
-        let team = "Your team as it stands:\n@chief: chief";
+        let team = "Your team as it stands:\n@chief: chief\n\
+                    No delegatable roles are staffed right now — handle work directly.";
         let read_first = text::read_role_brief_first(channel_of(supports_mcp));
         assert_eq!(read_first.contains("cf4 "), !supports_mcp, "{id}: {read_first}");
 
@@ -605,7 +758,7 @@ async fn a_message_typed_first_in_a_new_session_is_preceded_by_the_brief_to_read
         assert_eq!(turn_starts(&rt, "rg-chief"), Some(format!("{read_first}\n\n{team}")), "{id}");
         assert_eq!(turn_starts(&rt, "rg-chief").as_deref(), Some(read_first), "{id}: again, the team told");
         // Read as it was told to: the brief in full, and not again with its first inbox read.
-        let now = brief_now(&rt, &p, &chief);
+        let now = brief_now(&rt, &chief);
         assert!(now.contains("<user_rules>\nGREEN\n</user_rules>"), "{id}: {now}");
         assert_eq!(brief_asked(&rt, "rg-chief", None), (replacing(&now), fnv1a_64(now.as_bytes())), "{id}");
         assert_eq!(live(&rt, key, |pane| (pane.briefed, pane.brief_revision)), (true, fnv1a_64(now.as_bytes())));
@@ -617,7 +770,7 @@ async fn a_message_typed_first_in_a_new_session_is_preceded_by_the_brief_to_read
         assert_eq!(brief_with_read(&rt, &chief, "rg-chief"), None, "{id}");
         rt.on_session_switched(key, "s-4");
         assert_eq!(turn_starts(&rt, "rg-chief"), Some(format!("{read_first}\n\n{team}")), "{id}");
-        let now = brief_now(&rt, &p, &chief);
+        let now = brief_now(&rt, &chief);
         assert!(!now.contains("user_rules"), "{id}: {now}");
         let given = brief_with_read(&rt, &chief, "rg-chief");
         assert_eq!(given, Some(replacing(&now)), "{id}");
@@ -639,7 +792,7 @@ async fn a_message_typed_first_in_a_seat_that_has_not_read_is_preceded_by_the_br
     set_rules(&rt, None, Some("GREEN"), &[]);
     assert!(notes_to(&rt, &chief).is_empty());
     assert_eq!(turn_starts(&rt, "rg-chief").as_deref(), Some(text::read_role_brief_first(text::Channel::Mcp)));
-    assert_eq!(brief_with_read(&rt, &chief, "rg-chief"), Some(replacing(&brief_now(&rt, &p, &chief))));
+    assert_eq!(brief_with_read(&rt, &chief, "rg-chief"), Some(replacing(&brief_now(&rt, &chief))));
 }
 
 /// Muse Code's hook asks for the role brief as each session starts, before the turn's own: that
@@ -656,12 +809,12 @@ async fn a_brief_given_as_a_session_starts_is_not_given_again_with_its_first_rea
     seat(&rt, &p, &chief, "rg-chief", true);
     live(&rt, key, |pane| pane.session_slot = Some((None, "muse".to_owned())));
     // At its launch, the brief it was launched with: nothing to replace.
-    assert_eq!(brief_asked(&rt, "rg-chief", Some("m-1")).0, brief_now(&rt, &p, &chief));
+    assert_eq!(brief_asked(&rt, "rg-chief", Some("m-1")).0, brief_now(&rt, &chief));
 
     set_rules(&rt, None, Some("GREEN"), &[]);
     assert_eq!(brief_with_read(&rt, &chief, "rg-chief"), None, "the note alone");
     // `/new`: its hook names the new session as it asks.
-    assert_eq!(brief_asked(&rt, "rg-chief", Some("m-2")).0, replacing(&brief_now(&rt, &p, &chief)));
+    assert_eq!(brief_asked(&rt, "rg-chief", Some("m-2")).0, replacing(&brief_now(&rt, &chief)));
     assert_eq!(rt.board.ledger().conversation_of(chief.id, None).unwrap().unwrap().1, "m-2");
     let news = turn_starts(&rt, "rg-chief").unwrap();
     assert!(news.starts_with("Your team as it stands:\n"), "the team alone: {news}");
@@ -707,7 +860,7 @@ async fn rules_that_cannot_be_read_are_never_said_to_be_gone() {
 
     keep("{not json");
     assert!(rt.board.ledger().global_rules().is_err());
-    let without_rules = brief_now(&rt, &p, &chief);
+    let without_rules = brief_now(&rt, &chief);
     assert!(!without_rules.contains("user_rules"));
     assert_eq!(read_both_ways(), [without_rules.clone(), without_rules.clone()]);
 
@@ -784,7 +937,7 @@ async fn a_conversation_taken_up_without_the_launchs_brief_is_given_it_with_its_
             pane.pane_id = "p-stands-for-it".to_owned();
         });
 
-        let now = brief_now(&rt, &p, &chief);
+        let now = brief_now(&rt, &chief);
         assert_eq!(brief_with_read(&rt, &chief, &grant), (!briefed).then(|| replacing(&now)), "{like}");
         assert_eq!(brief_with_read(&rt, &chief, &grant), None, "{like}: once");
         rt.on_session_switched(key, "thread-2");
@@ -793,7 +946,7 @@ async fn a_conversation_taken_up_without_the_launchs_brief_is_given_it_with_its_
         set_rules(&rt, None, Some(""), &[]);
         assert_eq!(brief_with_read(&rt, &chief, &grant), None, "{like}: the note alone");
         rt.on_session_switched(key, "thread-3");
-        let now = brief_now(&rt, &p, &chief);
+        let now = brief_now(&rt, &chief);
         assert!(!now.contains("user_rules"), "{now}");
         let given = if carries_role { replacing(&now) } else { now };
         assert_eq!(brief_with_read(&rt, &chief, &grant), Some(given), "{like}");
@@ -820,7 +973,7 @@ async fn a_thread_taken_up_inside_a_terminal_is_given_the_brief_with_its_first_r
             pane.started_on.0 = "kept".to_owned();
             pane.launched_at_ms = EpochMs::from_raw(10_000);
         });
-        let now = brief_now(&rt, &p, &chief);
+        let now = brief_now(&rt, &chief);
 
         // `/new`: begun in this terminal, with the launch's role text.
         rt.on_session_switched(key, "began-20000");
@@ -855,7 +1008,7 @@ async fn a_brief_built_without_rules_that_could_not_be_read_is_given_anew_once_t
         let key = PaneKey::own(chief.id);
         set_rules(&rt, None, Some("BLUE"), &[]);
         seat(&rt, &p, &chief, "rg-chief", true);
-        let with_rules = brief_now(&rt, &p, &chief);
+        let with_rules = brief_now(&rt, &chief);
         let sql = rusqlite::Connection::open(&db).unwrap();
         let good: String =
             sql.query_row("SELECT value FROM app_settings WHERE key = 'global_rules'", [], |row| row.get(0)).unwrap();
@@ -872,7 +1025,7 @@ async fn a_brief_built_without_rules_that_could_not_be_read_is_given_anew_once_t
 
         // A session that has its brief: its read brings none built without the rules.
         keep("{not json");
-        let without_rules = brief_now(&rt, &p, &chief);
+        let without_rules = brief_now(&rt, &chief);
         assert!(!without_rules.contains("user_rules"));
         assert_eq!(brief_with_read(&rt, &chief, "rg-chief"), None, "it has one with the rules");
         keep(&good);
@@ -909,7 +1062,7 @@ async fn a_brief_built_without_rules_that_could_not_be_read_is_given_anew_once_t
     let chief = member_on(&rt, &p, "chief", MemberRole::Chief, "mock", None);
     let key = PaneKey::own(chief.id);
     set_rules(&rt, None, Some("BLUE"), &[]);
-    let with_rules = brief_now(&rt, &p, &chief);
+    let with_rules = brief_now(&rt, &chief);
     let sql = rusqlite::Connection::open(&db).unwrap();
     let good: String =
         sql.query_row("SELECT value FROM app_settings WHERE key = 'global_rules'", [], |row| row.get(0)).unwrap();
@@ -990,6 +1143,7 @@ async fn architect_advisor_unified_briefs_views_receipt_replay_and_transition() 
     let (rt, _db) = file_runtime_at(tmp.path(), Arc::clone(&clock));
     rt.board.ledger().run_grant_issue("rg-chief", chief_id, None, 2, 10_000).unwrap();
     let active_p = rt.board.ledger().project(active_p_id).unwrap().unwrap();
+    let chief = rt.board.ledger().member(chief_id).unwrap().unwrap();
     let ar1 = rt.board.ledger().member(ar1_id).unwrap().unwrap();
     let ar2 = rt.board.ledger().member(ar2_id).unwrap().unwrap();
     let ad1 = rt.board.ledger().member(ad1_id).unwrap().unwrap();
@@ -1038,10 +1192,12 @@ async fn architect_advisor_unified_briefs_views_receipt_replay_and_transition() 
 
     // 3. Right after transition, BOTH `architect` and legacy `advisor` seats receive
     //    the shared `all` rule and NO stale old role-specific block.
-    let held = rt.roles_held(active_p.id);
-    assert!(held.contains(&MemberRole::Architect) && !held.contains(&MemberRole::Advisor));
+    // A legacy `advisor` alone staffs the Architect's role.
+    let mut roster = rt.roster_of(active_p.id, &chief);
+    roster.retain(|name, _| name.starts_with("ad"));
+    assert_eq!((roster.len(), staffed_in(&roster)), (2, vec![MemberRole::Architect]));
     for member in [&ar1, &ar2, &ad1, &ad2] {
-        let (brief, ok) = rt.role_brief_read(member, rt.role_in(member, None), &held, text::Channel::Cli);
+        let (brief, ok) = rt.role_brief_read(member, rt.role_in(member, None), text::Channel::Cli);
         assert!(ok, "{}", member.name);
         assert!(brief.contains("Shared rule."), "{}", member.name);
         assert!(!brief.contains("OLD_ARCH_RULE") && !brief.contains("OLD_ADV_RULE"), "{}", member.name);
@@ -1067,7 +1223,7 @@ async fn architect_advisor_unified_briefs_views_receipt_replay_and_transition() 
     assert_eq!(settings.rules.for_role(MemberRole::Architect), ("Shared rule.", "UNIFIED_ARCH_ADV_RULE"));
     assert!(settings.architect_archive.is_some());
     for member in [&ar1, &ar2, &ad1, &ad2] {
-        let (brief, ok) = rt.role_brief_read(member, rt.role_in(member, None), &held, text::Channel::Cli);
+        let (brief, ok) = rt.role_brief_read(member, rt.role_in(member, None), text::Channel::Cli);
         assert!(ok, "{}", member.name);
         assert!(brief.contains("Shared rule.") && brief.contains("UNIFIED_ARCH_ADV_RULE"), "{}", member.name);
     }

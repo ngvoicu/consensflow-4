@@ -3,6 +3,7 @@ import type { MemberView } from "./MemberView";
 import type { MessageView } from "./MessageView";
 import type { ProjectView } from "./ProjectView";
 import type { TaskView } from "./TaskView";
+import type { TeamSlot } from "./TeamSlot";
 
 export type BoardView = { project: ProjectView, members: Array<MemberView>, tasks: Array<TaskView>, 
 /**
@@ -19,4 +20,9 @@ change: number,
  * Counsel draft messages awaiting the person's approval before delivery to the Chief.
  * Populated for the person only; omitted when empty.
  */
-pendingApprovals?: Array<MessageView>, };
+pendingApprovals?: Array<MessageView>, 
+/**
+ * The slots of this project's team that differ from the host's saved Default Team
+ * ([`BoardCall::TeamApplyDefault`]). Empty where none differs or none is saved.
+ */
+defaultTeamDiffering: Array<TeamSlot>, };

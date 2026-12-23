@@ -9,7 +9,6 @@ import type { MemberView } from "../bindings/MemberView";
 import type { Bridge } from "../host/bridge";
 import { ProjectSettingsDialog } from "./dialogs/ProjectSettingsDialog";
 import { SpecsDialog } from "./dialogs/SpecsDialog";
-import { looksModelDerivedName, suggestedModelName } from "./projectForms";
 import {
   MAX_SPEC_DIAGRAMS,
   quietCss,
@@ -230,24 +229,12 @@ describe("CF3-style Specs viewer & helpers", () => {
   });
 });
 
-describe("Model-derived member auto-rename", () => {
-  it("detects model-derived handles without touching short custom handles", () => {
-    expect(looksModelDerivedName("gpt-6-1-terra-max", "codex", "gpt-6-1-terra", "max")).toBe(true);
-    expect(looksModelDerivedName("codex-gpt-6-2-astra-xhigh", "claude", "claude-fable-5-2", "high")).toBe(true);
-    expect(looksModelDerivedName("w1", "codex", "gpt-6-1-terra", "max")).toBe(false);
-    expect(looksModelDerivedName("alice", "claude", "claude-opus-5-5", "high")).toBe(false);
-
-    expect(suggestedModelName("claude", "claude-opus-5-5", "high", [])).toBe("claude-opus-5-5-high");
-    expect(suggestedModelName("claude", "claude-opus-5-5", "high", ["claude-opus-5-5-high"])).toBe("claude-opus-5-5-high-2");
-    expect(suggestedModelName("agy", "gemini-4-neon-xhigh", "xhigh", [])).toBe("gemini-4-neon-xhigh");
-    expect(suggestedModelName("codex", "", "", [])).toBe("codex-default");
-  });
-
-  it("auto-updates a model-derived worker name when changing harness/model in ProjectSettingsDialog", async () => {
+describe("Neutral member names on harness/model change", () => {
+  it("preserves a worker's existing handle without model-based auto-renaming or Use model name suggestions", async () => {
     const calls: BoardCall[] = [];
     const onRenamed = vi.fn();
     const worker: MemberView = {
-      name: "gpt-6-1-terra-max",
+      name: "w1",
       role: "worker",
       tier: "standard",
       availability: { state: "available" as const },
@@ -285,6 +272,7 @@ describe("Model-derived member auto-rename", () => {
       members: [chief, worker],
       tasks: [],
       unreadForYou: 0,
+      defaultTeamDiffering: [],
       change: 1,
     };
     const bridge: Bridge = {
@@ -346,13 +334,15 @@ describe("Model-derived member auto-rename", () => {
     const page = await mount(
       <ProjectSettingsDialog bridge={bridge} board={board} onChanged={() => undefined} onRenamed={onRenamed} onClose={() => undefined} />,
     );
-    const editBtn = page.querySelector<HTMLButtonElement>('button[aria-label="Edit gpt-6-1-terra-max"]');
+    const editBtn = page.querySelector<HTMLButtonElement>('button[aria-label="Edit w1"]');
     await act(async () => {
       editBtn?.click();
     });
     await flush();
 
-    const harnessSelect = page.querySelector<HTMLSelectElement>('select[aria-label="Harness for gpt-6-1-terra-max"]');
+    expect([...page.querySelectorAll("button")].some((one) => one.textContent === "Use model name")).toBe(false);
+
+    const harnessSelect = page.querySelector<HTMLSelectElement>('select[aria-label="Harness for w1"]');
     expect(harnessSelect).not.toBeNull();
     const setSelect = Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, "value")?.set;
     await act(async () => {
@@ -361,23 +351,24 @@ describe("Model-derived member auto-rename", () => {
     });
     await flush(6);
 
-    const nameInput = page.querySelector<HTMLInputElement>('input[aria-label="Name for gpt-6-1-terra-max"]');
-    expect(nameInput?.value).toBe("claude-opus-5-5-high");
+    const nameInput = page.querySelector<HTMLInputElement>('input[aria-label="Name for w1"]');
+    expect(nameInput?.value).toBe("w1");
 
     const form = page.querySelector<HTMLFormElement>("form.staff-add");
     await act(async () => {
       form?.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }));
     });
     await flush();
-    expect(calls.find((c) => c.call === "memberChange")).toMatchObject({
+    const changeCall = calls.find((c) => c.call === "memberChange");
+    expect(changeCall).toMatchObject({
       call: "memberChange",
-      name: "gpt-6-1-terra-max",
-      new_name: "claude-opus-5-5-high",
+      name: "w1",
       harness: "claude",
       model: "claude-opus-5-5",
       effort: "high",
     });
-    expect(onRenamed).toHaveBeenCalledWith("gpt-6-1-terra-max", "claude-opus-5-5-high");
+    expect(changeCall && "new_name" in changeCall).toBe(false);
+    expect(onRenamed).not.toHaveBeenCalled();
     expect(calls.some((c) => c.call === "specsGet")).toBe(false);
   });
 });

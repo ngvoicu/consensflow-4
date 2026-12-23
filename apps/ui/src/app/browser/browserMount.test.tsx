@@ -131,7 +131,7 @@ const chiefOf = (project: ProjectView): MemberView => {
     terminals: [{ task: null, paneId, running: true, status: { state: "idle" }, held: null }],
   };
 };
-const boardOf = (project: ProjectView): BoardView => ({ project, members: [chiefOf(project)], tasks: [], unreadForYou: 0, change: 1 });
+const boardOf = (project: ProjectView): BoardView => ({ project, members: [chiefOf(project)], tasks: [], unreadForYou: 0, defaultTeamDiffering: [], change: 1 });
 
 const BROWSER_HOST = ["browser-use", "host-capabilities"];
 

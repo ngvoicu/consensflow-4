@@ -462,11 +462,11 @@ fn a_projects_folder_is_never_read_from_where_the_host_runs() {
     let home = scene.root.join("home");
     a_folder(&home.join("fresh"));
     let started = start("~//fresh");
-    let HostResponse::Board { reply } = started else { panic!("{started:?}") };
+    let HostResponse::Board { reply, .. } = started else { panic!("{started:?}") };
     let BoardReply::ProjectStarted { project, .. } = *reply else { panic!("{reply:?}") };
     assert_eq!(Path::new(&project.dir), std::fs::canonicalize(home.join("fresh")).unwrap());
     let looked_up = asked(&scene, cf_proto::BoardCall::ProjectLookup { dir: "~/fresh".to_owned() });
-    let HostResponse::Board { reply } = looked_up else { panic!("{looked_up:?}") };
+    let HostResponse::Board { reply, .. } = looked_up else { panic!("{looked_up:?}") };
     let BoardReply::Project { project: found } = *reply else { panic!("{reply:?}") };
     assert_eq!(found.slug, project.slug);
 }
@@ -884,9 +884,9 @@ fn rules_text_is_checked_before_it_is_sent_and_one_block_is_shown_alone_as_json(
 
 #[test]
 fn session_role_hook_fetches_live_role_brief_from_host_when_reachable() {
-    // Live session-role refresh (`ARCH-16`, `SC-04`): staffing changes update the role text
-    // returned by `cf4 session-role` without restarting the harness, even when the cached
-    // `role.md` on disk still contains stale text.
+    // Live session-role refresh (`ARCH-16`, `SC-04`): `cf4 session-role` returns the role text as it
+    // is now, even when the cached `role.md` on disk still contains stale text; and that text stays
+    // the same when the team is staffed under it.
     let scene = Scene::bare_new(Door::TypedLine);
     let out_file = scene.o("session-role-live.txt");
     let stale_role = scene.o("stale-role.md");
@@ -907,10 +907,8 @@ fn session_role_hook_fetches_live_role_brief_from_host_when_reachable() {
         before.contains("Handle simple, low-risk work directly."),
         "SC-04 shared coordination guidance missing: {before}"
     );
-    assert!(
-        before.contains("No delegatable team roles are staffed yet — handle work directly."),
-        "solo Chief should see empty delegatable roles notice: {before}"
-    );
+    let delegate = "Delegate only to roles currently staffed on your team";
+    assert!(before.contains(delegate) && before.contains("if none are staffed, handle work directly."), "{before}");
 
     scene.member("d1", "designer", &["cf4 inbox > /dev/null"]);
     scene.member("w1", "worker", &["cf4 inbox > /dev/null"]);
@@ -920,9 +918,37 @@ fn session_role_hook_fetches_live_role_brief_from_host_when_reachable() {
     });
     let after = std::fs::read_to_string(format!("{out_file}.after")).unwrap();
     assert!(!after.contains("STALE CACHED ROLE"), "must fetch live role from host: {after}");
-    assert!(after.contains("- Image Designer —"), "live role brief must include staffed Designer: {after}");
-    assert!(after.contains("- Worker —"), "live role brief must include staffed Worker: {after}");
-    assert!(!after.contains("No delegatable team roles are staffed yet"), "{after}");
+    assert_eq!(after, before, "the role text says nothing of who is staffed");
+}
+
+/// The start hook of a session just compacted, on a real host, the global rules changed since the
+/// launch: its one answer is the brief with the rules as they are now and the team whole, and does
+/// not send the agent to read that brief again.
+#[test]
+fn a_compacted_sessions_hook_gives_the_new_rules_and_the_team_and_never_says_to_read_them_again() {
+    let scene = Scene::bare_new(Door::TypedLine);
+    let event = scene.o("compacted.json");
+    std::fs::write(&event, r#"{"hook_event_name":"SessionStart","source":"compact","session_id":"s-1"}"#).unwrap();
+    let hook = |out: &str| {
+        let out = scene.o(out);
+        format!("cf4 session-role none.md < '{event}' > '{out}.tmp' && mv '{out}.tmp' '{out}'")
+    };
+    scene.start_chief(&[
+        &format!("cf4 inbox > '{}'", scene.o("read.txt")),
+        &format!("cf4 inbox > /dev/null; {}", hook("compacted.out")),
+    ]);
+    scene.cf4(&["say", "chief", "Read your brief."]);
+    wait(20, "the Chief's first read", || !scene.out("read.txt").is_empty());
+    scene.cf4(&["rules", "set", "all", "Answer in GREEN."]);
+    wait(20, "the hook's answer", || !scene.out("compacted.out").is_empty());
+
+    let said: serde_json::Value = serde_json::from_str(&scene.out("compacted.out")).unwrap();
+    let said = said["hookSpecificOutput"]["additionalContext"].as_str().unwrap();
+    assert!(said.contains("<user_rules>\nAnswer in GREEN.\n</user_rules>"), "{said}");
+    assert!(said.contains("Your team as it stands:\n@chief: chief"), "{said}");
+    for again in ["Your role brief changed", "has not been given your role brief"] {
+        assert!(!said.contains(again), "{said}");
+    }
 }
 
 /// A sub-agent of a team member (`T-1102`), on a real host, as Codex 0.177.4 names its sessions: its
@@ -1254,8 +1280,10 @@ fn a_chief_is_never_started_anywhere_but_in_its_projects_folder() {
     std::fs::rename(&away, &scene.project).unwrap();
     let (ok, out, why) = cf4(&["team", "start", "chief"]);
     assert!(ok, "{out}{why}");
-    wait(10, "the Chief to run in its project's folder", || std::path::Path::new(&where_it_ran).exists());
-    let ran_in = std::fs::read_to_string(&where_it_ran).unwrap();
+    // The shell makes the file before it writes the folder in it.
+    let ran_in = || std::fs::read_to_string(&where_it_ran).unwrap_or_default();
+    wait(10, "the Chief to run in its project's folder", || ran_in().ends_with('\n'));
+    let ran_in = ran_in();
     assert_eq!(std::fs::canonicalize(ran_in.trim()).unwrap(), std::fs::canonicalize(&scene.project).unwrap());
 }
 

@@ -123,7 +123,7 @@ async fn op_id_replays_after_reconnect_and_refuses_digest_mismatch() {
     let (client1, _) = HostClient::connect(&host.socket, "c1").await.unwrap();
     let added = board_call(&client1, None, None, Some("op-proj-1"), start(dir.clone(), "Demo")).await;
     let slug = match added {
-        HostResponse::Board { reply } => match *reply {
+        HostResponse::Board { reply, .. } => match *reply {
             BoardReply::ProjectStarted { project, .. } => project.slug,
             other => panic!("unexpected reply: {other:?}"),
         },
@@ -151,7 +151,7 @@ async fn op_id_replays_after_reconnect_and_refuses_digest_mismatch() {
     )
     .await;
     let first_id = match first {
-        HostResponse::Board { reply } => match *reply {
+        HostResponse::Board { reply, .. } => match *reply {
             BoardReply::Task { task } => task.id,
             other => panic!("unexpected reply: {other:?}"),
         },
@@ -182,7 +182,7 @@ async fn op_id_replays_after_reconnect_and_refuses_digest_mismatch() {
     )
     .await;
     match replayed {
-        HostResponse::Board { reply } => match *reply {
+        HostResponse::Board { reply, .. } => match *reply {
             BoardReply::Task { task } => assert_eq!(task.id, "T-1"),
             other => panic!("unexpected replay: {other:?}"),
         },
@@ -219,7 +219,7 @@ async fn op_id_replays_after_reconnect_and_refuses_digest_mismatch() {
     // Verify only one task exists on the board.
     let shown = board_call(&client2, None, Some(&slug), None, BoardCall::Show { tasks: None }).await;
     match shown {
-        HostResponse::Board { reply } => match *reply {
+        HostResponse::Board { reply, .. } => match *reply {
             BoardReply::Board { board } => assert_eq!(board.tasks.len(), 1),
             other => panic!("unexpected board reply: {other:?}"),
         },
@@ -238,7 +238,7 @@ async fn task_scoped_grant_blocks_sibling_mutation_and_rejects_after_revocation(
     let (client, _) = HostClient::connect(&host.socket, "person").await.unwrap();
 
     let slug = match board_call(&client, None, None, None, start(dir, "Grants")).await {
-        HostResponse::Board { reply } => match *reply {
+        HostResponse::Board { reply, .. } => match *reply {
             BoardReply::ProjectStarted { project, .. } => project.slug,
             other => panic!("unexpected reply: {other:?}"),
         },
@@ -321,7 +321,7 @@ async fn task_scoped_grant_blocks_sibling_mutation_and_rejects_after_revocation(
     let before =
         board_call(&client, Some("rg-test-t1"), Some(&slug), None, BoardCall::TaskShow { task_id: None }).await;
     match before {
-        HostResponse::Board { reply } => match *reply {
+        HostResponse::Board { reply, .. } => match *reply {
             BoardReply::Task { task } => assert_eq!(task.id, "T-1"),
             other => panic!("unexpected task show: {other:?}"),
         },
@@ -353,7 +353,7 @@ async fn cf4_doctor_is_content_free_and_works_with_host_up_or_down() {
     let secret_title = "TOP_SECRET_PROJECT_ALPHA_TITLE_999";
     let secret_brief = "SUPER_SECRET_BRIEF_TOKEN_XYZ123";
     let slug = match board_call(&client, None, None, None, start(dir, "DoctorDemo")).await {
-        HostResponse::Board { reply } => match *reply {
+        HostResponse::Board { reply, .. } => match *reply {
             BoardReply::ProjectStarted { project, .. } => project.slug,
             other => panic!("unexpected: {other:?}"),
         },

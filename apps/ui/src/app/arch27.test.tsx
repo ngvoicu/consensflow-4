@@ -79,6 +79,7 @@ describe("ARCH-27 UI hardening", () => {
       ],
       tasks: [backlogTask],
       unreadForYou: 0,
+      defaultTeamDiffering: [],
       change: 1,
     };
     await act(async () => {

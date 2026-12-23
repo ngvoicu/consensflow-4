@@ -1,45 +1,33 @@
-import { useEffect, useRef, useState } from "react";
+import { type Dispatch, type SetStateAction, useCallback, useEffect, useRef, useState } from "react";
 import type { ProjectView } from "../../bindings/ProjectView";
-import type { Tier } from "../../bindings/Tier";
 import { ask } from "../../host/board";
 import type { Bridge } from "../../host/bridge";
 import type { HostIdentityInfo } from "../../host/link";
+import { draftSlotsFromSpecs, revalidateDraftSlots } from "../defaultTeam";
 import { pickWaits, useModels } from "../models";
 import { Dialog } from "../parts";
 import {
+  capitalize,
   CONTINUE_SESSION_ID_CAPABILITY,
   COUNSEL_CAP,
-  expandInstanceNames,
-  hireCountFor,
   type MemberDraft,
   NAME_MOST,
-  NAME_PREFIX,
   nameFromFolder,
   nextCounselName,
-  nextName,
   projectsInFolder,
   projectsNamed,
   sessionIdProblem,
   sessionSpecsOf,
   SLOT_INSTANCES_MOST,
-  slotCap,
-  type SlotRole,
   specOf,
 } from "../projectForms";
-import { InstanceCount, type SlotCard, SlotGrid, type SlotOpenForm, slotWords } from "../SlotGrid";
-import { harnessName } from "../words";
 import { FolderPickerDialog } from "./FolderPickerDialog";
 import { emptyDraft, MemberFields, useHarnesses, useResetOnHostChange } from "./MemberFields";
+import { type DraftSlot, expandDraftSlots, TeamSlotsEditor } from "./TeamSlotsEditor";
 
 interface KeyedCounsel {
   id: number;
   draft: MemberDraft;
-}
-
-interface KeyedSlot {
-  id: number;
-  draft: MemberDraft;
-  count: number;
 }
 
 /**
@@ -85,24 +73,65 @@ export function NewProjectDialog({
   const { harnesses, problem: harnessProblem } = useHarnesses(bridge);
   const models = useModels(bridge, harnesses);
   const formRef = useRef<HTMLFormElement>(null);
-  const nextIdRef = useRef(1);
-  const allocId = () => {
-    const id = nextIdRef.current;
-    nextIdRef.current += 1;
-    return id;
-  };
+  const nextCounselIdRef = useRef(1);
   const [dir, setDir] = useState("");
   const [name, setName] = useState("");
   const sameFolderPeers = projectsInFolder(existingProjects, dir);
   const [chief, setChief] = useState<MemberDraft>(emptyDraft("chief"));
   const [counsels, setCounsels] = useState<KeyedCounsel[]>([]);
-  const [slots, setSlots] = useState<KeyedSlot[]>([]);
-  const [openEditor, setOpenEditor] = useState<number | null>(null);
-  const setSlotById = (id: number, change: (was: KeyedSlot) => KeyedSlot) =>
-    setSlots((was) => was.map((one) => (one.id === id ? change(one) : one)));
+  const [slots, setSlots] = useState<DraftSlot[]>([]);
+  const slotsRef = useRef(slots);
+  slotsRef.current = slots;
+  const modelsReadsRef = useRef(models.reads);
+  modelsReadsRef.current = models.reads;
+  const [prefilledFromDefault, setPrefilledFromDefault] = useState(false);
+  const [revalidationNotes, setRevalidationNotes] = useState<string[]>([]);
+  const slotsTouchedRef = useRef(false);
   const [busy, setBusy] = useState(false);
   const [refusal, setRefusal] = useState<string | null>(null);
   const [sessionSubmitCount, setSessionSubmitCount] = useState(0);
+
+  const updateSlots = useCallback<Dispatch<SetStateAction<DraftSlot[]>>>((next) => {
+    slotsTouchedRef.current = true;
+    setSlots(next);
+  }, []);
+
+  const leaderNames = [chief.name.trim(), ...counsels.map(({ draft }) => draft.name.trim())].filter(Boolean);
+  const leaderNamesRef = useRef(leaderNames);
+  leaderNamesRef.current = leaderNames;
+
+  // Prefill team slots from this host's saved Default Team unless the person already edited slots.
+  useEffect(() => {
+    let alive = true;
+    void ask(bridge, null, { call: "defaultTeamGet" }).then((answer) => {
+      if (!alive || slotsTouchedRef.current) return;
+      if (answer.ok && answer.reply.reply === "defaultTeam" && answer.reply.members && answer.reply.members.length > 0) {
+        const prefilled = draftSlotsFromSpecs(answer.reply.members, leaderNamesRef.current);
+        const checked = revalidateDraftSlots(prefilled, modelsReadsRef.current);
+        const finalSlots = checked ? checked.slots : prefilled;
+        slotsRef.current = finalSlots;
+        setSlots(finalSlots);
+        if (checked && checked.notes.length > 0) {
+          setRevalidationNotes(checked.notes);
+        }
+        setPrefilledFromDefault(true);
+      }
+    });
+    return () => {
+      alive = false;
+    };
+  }, [bridge]);
+
+  // Stamp fresh model-list `read` tokens onto prefilled slots whenever model reads or prefill state arrive.
+  useEffect(() => {
+    const checked = revalidateDraftSlots(slotsRef.current, models.reads);
+    if (!checked) return;
+    slotsRef.current = checked.slots;
+    setSlots(checked.slots);
+    if (checked.notes.length > 0) {
+      setRevalidationNotes((was) => [...new Set([...was, ...checked.notes])]);
+    }
+  }, [models.reads, prefilledFromDefault]);
 
   // Reset every seat's Session ID if the target host changes or loses continue-session-id support.
   const clearSessionIds = () => {
@@ -124,21 +153,7 @@ export function NewProjectDialog({
     }
   }, [canContinueSession]);
 
-  const usedNamesSoFar: string[] = [
-    chief.name.trim(),
-    ...counsels.map(({ draft }) => draft.name.trim()),
-  ].filter(Boolean);
-  const expandedSlots = slots.map((entry) => {
-    const { count } = hireCountFor(entry.draft.role, entry.count, 0);
-    const names = expandInstanceNames(entry.draft.name, count, usedNamesSoFar);
-    usedNamesSoFar.push(...names);
-    return { ...entry, count, names };
-  });
-  // The form's own words for each group ("worker 1", "worker 2", …); the members' names are generated apart from these.
-  const aboutOf = new Map<number, string>();
-  expandedSlots.forEach(({ id }, at) => {
-    aboutOf.set(id, `worker ${at + 1}`);
-  });
+  const expandedSlots = expandDraftSlots(slots, leaderNames);
 
   const waits =
     [
@@ -147,115 +162,13 @@ export function NewProjectDialog({
         about: counsels.length > 1 ? `Counsel ${at + 1}` : "Counsel",
         draft,
       })),
-      ...expandedSlots.map(({ id, draft }) => ({ about: aboutOf.get(id) ?? "worker", draft })),
+      ...expandedSlots.map(({ about, draft }) => ({ about, draft })),
     ]
       .map(({ about, draft }) => {
         const why = pickWaits(draft, models.reads[draft.harness], null);
-        return why ? `${about[0]?.toUpperCase()}${about.slice(1)}: ${why}` : null;
+        return why ? `${capitalize(about)}: ${why}` : null;
       })
       .find((why) => why !== null) ?? null;
-
-  const newCards: SlotCard[] = expandedSlots.flatMap(({ draft, names }) =>
-    draft.tier === ""
-      ? []
-      : names.map((instanceName) => ({
-          name: instanceName,
-          role: draft.role,
-          tier: draft.tier as Tier,
-          runsOn: [harnessName(draft.harness, harnesses ?? undefined), draft.model, draft.effort]
-            .filter(Boolean)
-            .join(" · "),
-          state: "ready for tasks",
-        })),
-  );
-
-  const groupOf = (name: string) => expandedSlots.find((slot) => slot.names.includes(name));
-  const fireNew = (card: SlotCard) => {
-    const group = groupOf(card.name);
-    if (!group) return;
-    if (group.count > 1) {
-      setSlotById(group.id, (slot) => ({ ...slot, count: slot.count - 1 }));
-    } else {
-      setSlots((was) => was.filter((slot) => slot.id !== group.id));
-      setOpenEditor((cur) => (cur === group.id ? null : cur));
-    }
-  };
-
-  const newForms: Partial<Record<SlotRole, SlotOpenForm>> = {};
-  if (openEditor !== null) {
-    const entry = expandedSlots.find((one) => one.id === openEditor);
-    if (entry) {
-      const { id, draft, count, names } = entry;
-      const slotTier = draft.tier !== "" ? (draft.tier as Tier) : null;
-      const slot = slotWords(draft.role, slotTier);
-      const otherInSlot = expandedSlots
-        .filter((w) => w.id !== id && w.draft.role === draft.role && w.draft.tier === draft.tier)
-        .reduce((sum, w) => sum + w.count, 0);
-      const { most } = hireCountFor(draft.role, count, otherInSlot);
-      const aboutLabel = aboutOf.get(id) ?? "worker";
-      newForms[draft.role] = {
-        tier: slotTier,
-        content: (
-          <fieldset key={id} className="staff-add">
-            <legend>Hire {slot}</legend>
-            <div className="staff-add-head">
-              <span className="slot-badge">Slot: {slot}</span>
-              <button
-                type="button"
-                className="slot-panel-close"
-                aria-label={`Close ${slot} panel`}
-                title="Close"
-                onClick={() => setOpenEditor(null)}
-              >
-                ×
-              </button>
-            </div>
-            <label>
-              Name
-              <input
-                aria-label={`Name of ${aboutLabel}`}
-                value={draft.name}
-                onChange={(event) =>
-                  setSlotById(id, (one) => ({ ...one, draft: { ...one.draft, name: event.target.value } }))
-                }
-                required
-                autoComplete="off"
-                spellCheck={false}
-              />
-            </label>
-            <InstanceCount
-              count={count}
-              most={most}
-              label={`Instances for ${aboutLabel}`}
-              onCount={(n) => setSlotById(id, (one) => ({ ...one, count: n }))}
-            />
-            <MemberFields
-              draft={draft}
-              harnesses={harnesses}
-              models={models}
-              onChange={(now) => setSlotById(id, (one) => ({ ...one, draft: now }))}
-              about={aboutLabel}
-            />
-            {names.length > 1 ? (
-              <p className="dialog-note slot-names-preview">Creates: {names.map((n) => `@${n}`).join(", ")}</p>
-            ) : null}
-            <div className="staff-add-actions">
-              <button
-                type="button"
-                className="quiet-button"
-                onClick={() => {
-                  setSlots((was) => was.filter((one) => one.id !== id));
-                  setOpenEditor((cur) => (cur === id ? null : cur));
-                }}
-              >
-                Remove
-              </button>
-            </div>
-          </fieldset>
-        ),
-      };
-    }
-  }
 
   const start = async () => {
     if (waits) {
@@ -452,8 +365,10 @@ export function NewProjectDialog({
                   type="button"
                   className="quiet-button"
                   onClick={() => {
+                    const id = nextCounselIdRef.current;
+                    nextCounselIdRef.current += 1;
                     const suggested = nextCounselName(counsels.map((c) => c.draft.name));
-                    setCounsels((was) => [...was, { id: allocId(), draft: emptyDraft(suggested) }]);
+                    setCounsels((was) => [...was, { id, draft: emptyDraft(suggested) }]);
                   }}
                 >
                   Hire Counsel
@@ -466,42 +381,23 @@ export function NewProjectDialog({
           <legend>Team slots</legend>
           <p className="dialog-help">
             Each slot holds up to {SLOT_INSTANCES_MOST} instances per tier. Each assigned task opens its own terminal.
+            {prefilledFromDefault
+              ? ` Prefilled from ${hostLabel ? `${hostLabel}'s` : "this host's"} default team — edit any slot below.`
+              : ""}
           </p>
-          <SlotGrid
-            cards={newCards}
-            forms={newForms}
-            onHire={(role, tier) => {
-              const limit = slotCap(role);
-              const countIn = (list: KeyedSlot[]) =>
-                list
-                  .filter((one) => one.draft.role === role && one.draft.tier === tier)
-                  .reduce((sum, one) => sum + one.count, 0);
-              if (countIn(slots) >= limit) {
-                return;
-              }
-              const id = allocId();
-              setSlots((was) =>
-                countIn(was) >= limit
-                  ? was
-                  : [
-                      ...was,
-                      {
-                        id,
-                        draft: {
-                          ...emptyDraft(nextName(NAME_PREFIX[role], usedNamesSoFar)),
-                          role,
-                          tier,
-                        },
-                        count: 1,
-                      },
-                    ],
-              );
-              setOpenEditor(id);
-            }}
-            onEdit={(memberName) => setOpenEditor(groupOf(memberName)?.id ?? null)}
-            onFire={fireNew}
-            drafts
+          <TeamSlotsEditor
+            mode="draft"
+            slots={slots}
+            onSlotsChange={updateSlots}
+            reservedNames={leaderNames}
+            harnesses={harnesses}
+            models={models}
           />
+          {revalidationNotes.length > 0 ? (
+            <p className="dialog-note" role="status" data-tone="pending">
+              {revalidationNotes.join(" ")}
+            </p>
+          ) : null}
         </fieldset>
         {harnessProblem ? (
           <p className="dialog-refusal" role="alert">

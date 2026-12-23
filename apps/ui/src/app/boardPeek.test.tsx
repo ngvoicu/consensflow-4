@@ -33,6 +33,7 @@ const view: BoardView = {
   project: { slug: "p", name: "p", dir: "/p", description: null, paused: false },
   change: 1,
   unreadForYou: 0,
+  defaultTeamDiffering: [],
   members: [member("chief", "chief"), member("w1", "worker")],
   tasks: [task(1, "working"), task(2, "finished")],
   pendingApprovals: [

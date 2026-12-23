@@ -68,6 +68,7 @@ const makeBoard = (slug: string, members: MemberView[], tasks: TaskView[]): Boar
   tasks,
   pendingApprovals: [],
   unreadForYou: 0,
+  defaultTeamDiffering: [],
   change: 1,
 });
 

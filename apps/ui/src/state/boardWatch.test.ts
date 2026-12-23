@@ -36,6 +36,7 @@ const board = (change: number): BoardView => ({
   members: [],
   tasks: [],
   unreadForYou: 0,
+  defaultTeamDiffering: [],
   change,
 });
 const boardAsOf = (change: number): HostResponse => ({

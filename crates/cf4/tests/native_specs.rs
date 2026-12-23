@@ -1144,6 +1144,8 @@ async fn ns06_lifecycle_restart_archive_restore_pause_resume_blind_and_shared_de
     .await;
     let blind_grant = host.live_grant(&proj_b, "r1", Some(1)).await;
     let blind_env = [("CF4_MEMBER", blind_grant.as_str()), ("CF4_ROLE", "reviewer")];
+    // Its task read, so that no reply below says it waits.
+    ok(&host, &proj_b, &blind_env, &["inbox"], "").await;
 
     // Denied export, list, writes, and unlinked/missing get with identical non-oracle refusal error!
     let (c_unlinked, _, err_unlinked) = cf4(&host, &proj_b, &blind_env, &["spec", "get", "payments"], "").await;

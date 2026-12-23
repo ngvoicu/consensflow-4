@@ -1267,7 +1267,7 @@ impl Scene {
                     session: None,
                     op_id: None,
                 };
-                if let Ok(HostResponse::Board { reply }) = client.request(req).await {
+                if let Ok(HostResponse::Board { reply, .. }) = client.request(req).await {
                     if let BoardReply::Board { board } = *reply {
                         if ready(&board) {
                             return board;
@@ -1436,6 +1436,24 @@ pub fn a_worker_resting_in_the_middle_of_its_task() -> Scene {
     scene
 }
 
+/// The person's environment for a real harness: their logins, with nothing of the board this test
+/// may itself run under, and a ConsensFlow home of the scene's own.
+pub fn live_env(root: &Path) -> Env {
+    let process = Env::from_process();
+    let mut env = Env::from_pairs(process.iter().filter(|(name, _)| !name.to_string_lossy().starts_with("CF4_")));
+    env.set("CONSENSFLOW4_HOME", root.join("cf4-home"));
+    env
+}
+
+/// Everything written on the board, oldest first.
+pub fn messages(scene: &Scene) -> Vec<cf_proto::MessageView> {
+    let output = scene.cf4(&["--json", "messages", "--all"]);
+    let BoardReply::LogPage { messages, .. } = serde_json::from_str(&output).unwrap() else {
+        panic!("unexpected message log: {output}");
+    };
+    messages
+}
+
 /// Types into a member's terminal as the person does from the window.
 pub fn type_into(scene: &Scene, member: &str, text: &[u8]) {
     use base64::Engine as _;
@@ -1443,11 +1461,16 @@ pub fn type_into(scene: &Scene, member: &str, text: &[u8]) {
         scene.board().members.into_iter().find(|shown| shown.name == member).and_then(|shown| shown.pane_id).unwrap();
     let request =
         HostRequest::PaneInput { pane_id, data_base64: base64::engine::general_purpose::STANDARD.encode(text) };
+    assert_eq!(from_the_window(scene, request), HostResponse::Ok);
+}
+
+/// Asks the host as the person's window does.
+pub fn from_the_window(scene: &Scene, request: HostRequest) -> HostResponse {
     let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
     runtime.block_on(async {
         let (client, _) = HostClient::connect(&scene.host.socket, "the person's window").await.unwrap();
-        assert_eq!(client.request(request).await.unwrap(), HostResponse::Ok);
-    });
+        client.request(request).await.unwrap()
+    })
 }
 
 pub fn member_shown(scene: &Scene, name: &str) -> cf_proto::MemberView {

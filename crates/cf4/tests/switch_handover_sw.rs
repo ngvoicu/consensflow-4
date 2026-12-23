@@ -255,7 +255,7 @@ fn sw_a7_1_silent_outgoing_model_defers_with_waiting_reason_then_promotes_with_s
         Some(scene.project.to_string_lossy().into_owned()),
         BoardCall::MemberSwitchNow { name: "counsel1".to_owned() },
     );
-    let HostResponse::Board { reply } = wire_resp else { panic!("expected Board reply: {wire_resp:?}") };
+    let HostResponse::Board { reply, .. } = wire_resp else { panic!("expected Board reply: {wire_resp:?}") };
     let BoardReply::MemberSwitched { member: counsel_now, start: counsel_start, .. } = *reply else {
         panic!("expected MemberSwitched: {reply:?}");
     };

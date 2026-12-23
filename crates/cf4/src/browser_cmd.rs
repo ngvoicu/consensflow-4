@@ -6,11 +6,14 @@
 //! untrusted input, unknown keys, URLs, or `fill` values.
 
 use std::fmt::Write as _;
+use std::path::Path;
 
+use base64::Engine as _;
 use cf_host::browser::sanitize::{validate_login_request_url, MAX_LOGIN_REASON_CHARS, MAX_LOGIN_URL_BYTES};
+use cf_proto::capabilities::{MAX_BROWSER_SCROLL_PIXELS, MAX_BROWSER_UPLOAD_FILES};
 use cf_proto::{
     BoardCall, BrowserAction, BrowserActionResult, BrowserDiagnosticKind, BrowserDiagnosticResult, BrowserFillField,
-    BrowserFillFieldStatus, BrowserTarget,
+    BrowserFillFieldStatus, BrowserScrollDirection, BrowserTarget,
 };
 use serde_json::{json, Map, Value};
 
@@ -29,9 +32,14 @@ const MAX_SELECTOR_BYTES: usize = 512;
 pub(crate) const BROWSER_COMMANDS: &[&str] = &[
     "browser open",
     "browser inspect",
+    "browser screenshot",
     "browser click",
+    "browser hover",
+    "browser scroll",
     "browser fill",
     "browser fill-fields",
+    "browser upload",
+    "browser download",
     "browser press",
     "browser wait",
     "browser select-tab",
@@ -45,9 +53,14 @@ pub(crate) const BROWSER_COMMANDS: &[&str] = &[
 const MCP_ACTIONS: &[&str] = &[
     "open",
     "inspect",
+    "screenshot",
     "click",
+    "hover",
+    "scroll",
     "fill",
     "fillFields",
+    "upload",
+    "download",
     "press",
     "wait",
     "selectTab",
@@ -64,9 +77,13 @@ const MCP_FIELDS: &[&str] = &[
     "url",
     "viewport",
     "colorScheme",
+    "fullPage",
     "elementRef",
+    "direction",
+    "amount",
     "value",
     "fields",
+    "paths",
     "key",
     "text",
     "selector",
@@ -247,6 +264,27 @@ pub(crate) fn cli_fill_fields_of(raw_json: &str) -> Result<Vec<BrowserFillField>
     parse_fill_fields_value(&parsed, true)
 }
 
+pub(crate) fn scroll_direction_of(raw: &str) -> Result<BrowserScrollDirection, String> {
+    BrowserScrollDirection::from_word(raw.trim())
+        .ok_or_else(|| "a scroll direction is up, down, left, or right".to_owned())
+}
+
+pub(crate) fn scroll_amount_of(raw: &str) -> Result<u32, String> {
+    // What is not a number is as far out of range as 0.
+    let amount = raw.trim().parse().unwrap_or(0);
+    cf_proto::capabilities::validate_browser_scroll_amount(amount).map(|()| amount)
+}
+
+/// Upload paths as written on the command line, made whole from the folder `cf4` runs in.
+pub(crate) fn cli_upload_paths_of(raw: &[String], cwd: &Path) -> Result<Vec<String>, String> {
+    if raw.iter().any(String::is_empty) {
+        return Err("an upload path must not be empty".to_owned());
+    }
+    let paths: Vec<String> = raw.iter().map(|path| cwd.join(path).to_string_lossy().into_owned()).collect();
+    cf_proto::capabilities::validate_browser_upload_paths(&paths)?;
+    Ok(paths)
+}
+
 pub(crate) fn tab_ref_of(raw: &str) -> Result<String, String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() || trimmed.len() > MAX_TAB_REF_BYTES || trimmed.bytes().any(|b| b < 0x21 || b == 0x7f) {
@@ -308,7 +346,7 @@ fn mcp_diagnostic_kind_of(raw: &str) -> Result<BrowserDiagnosticKind, String> {
 pub(crate) fn tool_schema() -> Value {
     json!({
         "name": "browser",
-        "description": "Control the host-managed ConsensFlow browser or run allowlisted browser diagnostics. Uses an isolated browser by default (`target: \"isolated\"`); pass `target: \"authenticated\"` only for owner-signed-in persistent sessions (actions only; diagnostics always use `isolated`). When an authenticated site needs the owner to sign in, call `requestLogin` with `url` and `reason`: it opens the CF4 browser for the owner and returns at once, and a board note follows when sign-in completes, is dismissed, or expires (then verify the intended page is accessible via `open` and `inspect` before reporting success). `press` sends navigation and page-level keys (Escape, Tab, Arrow keys, Home, End, PageUp, PageDown) without a control target; an activating key (Enter, NumpadEnter, or Space sent as key \" \") needs a verified focus target: pass `elementRef` from `inspect`, or keep focus unchanged on the control you last inspected. Otherwise `press` refuses without sending the key and asks you to run `inspect`. Never runs arbitrary scripts.",
+        "description": "Control the host-managed ConsensFlow browser or run allowlisted browser diagnostics. Use it instead of your harness's own browser tools. Uses an isolated browser by default (`target: \"isolated\"`); pass `target: \"authenticated\"` only for owner-signed-in persistent sessions (actions only; diagnostics always use `isolated`), where you see and control only the tabs you opened. When an authenticated site needs the owner to sign in, call `requestLogin` with `url` and `reason`: it opens the CF4 browser for the owner and returns at once, and a board note follows when sign-in completes, is dismissed, or expires (then verify the intended page is accessible via `open` and `inspect` before reporting success). `press` sends navigation and page-level keys (Escape, Tab, Arrow keys, Home, End, PageUp, PageDown) without a control target; an activating key (Enter, NumpadEnter, or Space sent as key \" \") needs a verified focus target: pass `elementRef` from `inspect`, or keep focus unchanged on the control you last inspected. Otherwise `press` refuses without sending the key and asks you to run `inspect`. Never runs arbitrary scripts.",
         "inputSchema": {
             "type": "object",
             "additionalProperties": false,
@@ -316,7 +354,7 @@ pub(crate) fn tool_schema() -> Value {
                 "action": {
                     "type": "string",
                     "enum": MCP_ACTIONS,
-                    "description": "Browser operation to run: open, inspect, click, fill, fillFields, press, wait, selectTab, closeTab, closeSession, requestLogin, or diagnose"
+                    "description": "Browser operation to run. inspect lists the page's controls and, on the isolated browser, its text; screenshot returns a picture with password and other sensitive fields covered; upload gives local files to a file input or to the button that opens a file chooser; download clicks an element and saves the file it downloads on this host"
                 },
                 "target": {
                     "type": "string",
@@ -336,13 +374,35 @@ pub(crate) fn tool_schema() -> Value {
                     "enum": ["light", "dark"],
                     "description": "Optional color scheme emulation for open: \"light\" or \"dark\""
                 },
+                "fullPage": {
+                    "type": "boolean",
+                    "description": "Capture the whole page instead of what is in view (screenshot action only). A long page is scaled down, so scroll and capture again to read details"
+                },
                 "elementRef": {
                     "type": "string",
-                    "description": "Element reference returned by inspect (required for click and fill). Optional for press: the control an activating key (Enter, NumpadEnter, or Space as \" \") acts on; leave it out to act on unchanged focus from your last inspect"
+                    "description": "Element reference returned by inspect (required for click, hover, fill, upload, and download). Optional for scroll: the element to scroll over, when it is not the page itself. Optional for press: the control an activating key (Enter, NumpadEnter, or Space as \" \") acts on; leave it out to act on unchanged focus from your last inspect"
+                },
+                "direction": {
+                    "type": "string",
+                    "enum": BrowserScrollDirection::ALL.map(BrowserScrollDirection::word),
+                    "description": "Which way to scroll (required for scroll)"
+                },
+                "amount": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": MAX_BROWSER_SCROLL_PIXELS,
+                    "description": "Optional scroll distance in pixels (scroll action only; most of one screen by default)"
                 },
                 "value": {
                     "type": "string",
                     "description": "Text value to enter into the element (required for fill)"
+                },
+                "paths": {
+                    "type": "array",
+                    "minItems": 1,
+                    "maxItems": MAX_BROWSER_UPLOAD_FILES,
+                    "items": { "type": "string" },
+                    "description": "Absolute paths of the local files to give to the page (required for upload)"
                 },
                 "fields": {
                     "type": "array",
@@ -354,7 +414,7 @@ pub(crate) fn tool_schema() -> Value {
                         "properties": {
                             "elementRef": {
                                 "type": "string",
-                                "description": "Main-frame fillable element reference returned by inspect"
+                                "description": "Fillable element reference returned by inspect"
                             },
                             "value": {
                                 "type": "string",
@@ -363,7 +423,7 @@ pub(crate) fn tool_schema() -> Value {
                         },
                         "required": ["elementRef", "value"]
                     },
-                    "description": "Ordered list of 1 to 16 unique main-frame fields to fill in one batch (required for fillFields; isolated target only; total UTF-8 value bytes at most 16384; pre-validated before mutating any field)"
+                    "description": "Ordered list of 1 to 16 unique fields to fill in one batch (required for fillFields; isolated target only; total UTF-8 value bytes at most 16384; pre-validated before mutating any field)"
                 },
                 "key": {
                     "type": "string",
@@ -489,6 +549,23 @@ impl<'a> BrowserArgs<'a> {
         parse(raw).map_err(|why| self.invalid(key, &why))
     }
 
+    fn flag(&self, key: &str) -> Result<bool, CatalogError> {
+        match self.fields.get(key) {
+            None => Ok(false),
+            Some(Value::Bool(on)) => Ok(*on),
+            Some(other) => Err(self.wrong_type(key, "a boolean", other)),
+        }
+    }
+
+    fn upload_paths(&self) -> Result<Vec<String>, CatalogError> {
+        let given = self.fields.get("paths").ok_or_else(|| self.missing("paths"))?;
+        let paths: Option<Vec<String>> =
+            given.as_array().and_then(|items| items.iter().map(|item| item.as_str().map(str::to_owned)).collect());
+        let paths = paths.ok_or_else(|| self.invalid("paths", "must be an array of strings"))?;
+        cf_proto::capabilities::validate_browser_upload_paths(&paths).map_err(|why| self.invalid("paths", &why))?;
+        Ok(paths)
+    }
+
     fn opt_positive_u32(&self, key: &str) -> Result<Option<u32>, CatalogError> {
         match self.fields.get(key) {
             None => Ok(None),
@@ -514,16 +591,16 @@ pub(crate) fn call_for(given: &Value) -> Result<BoardCall, CatalogError> {
         Some(other) => return Err(args.wrong_type("action", "a string", other)),
     };
     if !MCP_ACTIONS.contains(&action_word) {
-        return Err(args.invalid(
-            "action",
-            "must be one of open, inspect, click, fill, fillFields, press, wait, selectTab, closeTab, closeSession, requestLogin, or diagnose",
-        ));
+        return Err(args.invalid("action", &format!("must be one of {}", MCP_ACTIONS.join(", "))));
     }
 
     let allowed: &[&str] = match action_word {
         "open" => &["url", "viewport", "colorScheme"],
         "inspect" | "closeSession" => &[],
-        "click" => &["elementRef"],
+        "screenshot" => &["fullPage"],
+        "click" | "hover" | "download" => &["elementRef"],
+        "scroll" => &["direction", "amount", "elementRef"],
+        "upload" => &["elementRef", "paths"],
         "fill" => &["elementRef", "value"],
         "fillFields" => &["fields"],
         "press" => &["key", "elementRef"],
@@ -548,9 +625,42 @@ pub(crate) fn call_for(given: &Value) -> Result<BoardCall, CatalogError> {
             },
         }),
         "inspect" => Ok(BoardCall::BrowserRun { target, action: BrowserAction::Inspect }),
+        "screenshot" => Ok(BoardCall::BrowserRun {
+            target,
+            action: BrowserAction::Screenshot { full_page: args.flag("fullPage")? },
+        }),
         "click" => Ok(BoardCall::BrowserRun {
             target,
             action: BrowserAction::Click { element_ref: args.req_parsed("elementRef", element_ref_of)? },
+        }),
+        "hover" => Ok(BoardCall::BrowserRun {
+            target,
+            action: BrowserAction::Hover { element_ref: args.req_parsed("elementRef", element_ref_of)? },
+        }),
+        "scroll" => {
+            let amount = args.opt_positive_u32("amount")?;
+            amount
+                .map_or(Ok(()), cf_proto::capabilities::validate_browser_scroll_amount)
+                .map_err(|why| args.invalid("amount", &why))?;
+            Ok(BoardCall::BrowserRun {
+                target,
+                action: BrowserAction::Scroll {
+                    direction: args.req_parsed("direction", scroll_direction_of)?,
+                    amount,
+                    element_ref: args.opt_parsed("elementRef", element_ref_of)?,
+                },
+            })
+        }
+        "upload" => Ok(BoardCall::BrowserRun {
+            target,
+            action: BrowserAction::Upload {
+                element_ref: args.req_parsed("elementRef", element_ref_of)?,
+                paths: args.upload_paths()?,
+            },
+        }),
+        "download" => Ok(BoardCall::BrowserRun {
+            target,
+            action: BrowserAction::Download { element_ref: args.req_parsed("elementRef", element_ref_of)? },
         }),
         "fill" => Ok(BoardCall::BrowserRun {
             target,
@@ -633,6 +743,23 @@ fn diagnostic_kind_label(kind: BrowserDiagnosticKind) -> &'static str {
     }
 }
 
+/// Refuses `cf4 browser screenshot --png` to a terminal before anything is asked of the host.
+pub(crate) const PNG_TO_TERMINAL_REFUSED: &str =
+    "cf4 browser screenshot --png writes binary PNG, not for a terminal: redirect it to a file or a pipe, or use \
+     cf4 --json browser screenshot";
+
+/// The PNG bytes of a successful screenshot, and the receipt said beside them on stderr.
+pub(crate) fn png_of(result: &BrowserActionResult) -> Result<(Vec<u8>, String), &'static str> {
+    const HEADER: &[u8] = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR";
+    let image = result.image.as_ref().ok_or("the host's screenshot reply carried no image")?;
+    let bytes = base64::engine::general_purpose::STANDARD.decode(&image.data_base64).unwrap_or_default();
+    let edges = bytes.strip_prefix(HEADER).and_then(|rest| rest.first_chunk::<8>());
+    let [w1, w2, w3, w4, height @ ..] = *edges.ok_or("the host's screenshot image is not a PNG that can be read")?;
+    let (width, height) = (u32::from_be_bytes([w1, w2, w3, w4]), u32::from_be_bytes(height));
+    let receipt = format!("Picture: {width}x{height} PNG, {} bytes\n", bytes.len());
+    Ok((bytes, receipt))
+}
+
 /// Renders a `BoardReply::BrowserAction { result }` concisely with status, target, tab/tabs,
 /// URL, title, observation, and structured failure diagnostics when present.
 pub fn render_browser_action(result: &BrowserActionResult) -> String {
@@ -691,6 +818,13 @@ pub fn render_browser_action(result: &BrowserActionResult) -> String {
     }
     if !result.observation.trim().is_empty() {
         let _ = writeln!(out, "{}", result.observation.trim_end());
+    }
+    if let Ok((_, receipt)) = png_of(result) {
+        out.push_str(&receipt);
+    }
+    if let Some(download) = &result.download {
+        let _ = writeln!(out, "Downloaded: {} ({} bytes)", download.file_name, download.size_bytes);
+        let _ = writeln!(out, "Saved to: {}", download.path);
     }
     if let Some(failure) = &result.failure {
         let step = if failure.failing_step.trim().is_empty() { "unknown" } else { failure.failing_step.trim() };
@@ -762,6 +896,44 @@ mod tests {
     use cf_proto::BrowserFailureDiagnostics;
 
     use super::*;
+    use cf_proto::{BrowserDownload, DesktopImage, DesktopImageMime};
+
+    fn whole_path(name: &str) -> String {
+        std::env::temp_dir().join(name).to_string_lossy().into_owned()
+    }
+
+    #[test]
+    fn a_picture_and_a_download_are_said_in_words_and_the_picture_never_as_text() {
+        const PNG: &str =
+            "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==";
+        let picture = |data: &str| BrowserActionResult {
+            ok: true,
+            observation: "Screenshot: Checkout".to_owned(),
+            image: Some(DesktopImage { mime_type: DesktopImageMime::ImagePng, data_base64: data.to_owned() }),
+            ..BrowserActionResult::default()
+        };
+        let said = render_browser_action(&picture(PNG));
+        assert!(said.contains("Picture: 1x1 PNG, 70 bytes") && !said.contains(PNG), "{said}");
+        let (bytes, receipt) = png_of(&picture(PNG)).unwrap();
+        assert_eq!((bytes.len(), receipt.as_str()), (70, "Picture: 1x1 PNG, 70 bytes\n"));
+        for unread in [picture("CANARY"), picture("Q0FOQVJZ"), BrowserActionResult::default()] {
+            assert!(!png_of(&unread).unwrap_err().contains("CANARY"));
+        }
+
+        let said = render_browser_action(&BrowserActionResult {
+            ok: true,
+            download: Some(BrowserDownload {
+                file_name: "report.csv".to_owned(),
+                path: "/browser/downloads/1/report.csv".to_owned(),
+                size_bytes: 1234,
+            }),
+            ..BrowserActionResult::default()
+        });
+        assert!(
+            said.contains("Downloaded: report.csv (1234 bytes)\nSaved to: /browser/downloads/1/report.csv\n"),
+            "{said}"
+        );
+    }
 
     #[test]
     fn mcp_schema_is_strict_and_mentions_no_cli_flags() {
@@ -807,7 +979,7 @@ mod tests {
         }
         let element_ref = described(&props["elementRef"]["description"]);
         for says in [
-            "required for click and fill",
+            "required for click, hover, fill, upload, and download",
             "Optional for press: the control an activating key (Enter, NumpadEnter, or Space as \" \") acts on",
         ] {
             assert!(element_ref.contains(says), "elementRef description lacks {says:?}: {element_ref}");
@@ -920,6 +1092,35 @@ mod tests {
                 action: BrowserAction::Click { element_ref: "el-4".to_owned() },
             }
         );
+        let element_ref = || "el-4".to_owned();
+        for (args, action) in [
+            (json!({ "action": "screenshot" }), BrowserAction::Screenshot { full_page: false }),
+            (json!({ "action": "screenshot", "fullPage": true }), BrowserAction::Screenshot { full_page: true }),
+            (json!({ "action": "hover", "elementRef": "el-4" }), BrowserAction::Hover { element_ref: element_ref() }),
+            (
+                json!({ "action": "scroll", "direction": "up" }),
+                BrowserAction::Scroll { direction: BrowserScrollDirection::Up, amount: None, element_ref: None },
+            ),
+            (
+                json!({ "action": "scroll", "direction": "right", "amount": 40, "elementRef": "el-4" }),
+                BrowserAction::Scroll {
+                    direction: BrowserScrollDirection::Right,
+                    amount: Some(40),
+                    element_ref: Some(element_ref()),
+                },
+            ),
+            (
+                json!({ "action": "upload", "elementRef": "el-4", "paths": [whole_path("a.csv")] }),
+                BrowserAction::Upload { element_ref: element_ref(), paths: vec![whole_path("a.csv")] },
+            ),
+            (
+                json!({ "action": "download", "elementRef": "el-4" }),
+                BrowserAction::Download { element_ref: element_ref() },
+            ),
+        ] {
+            let call = BoardCall::BrowserRun { target: BrowserTarget::Isolated, action };
+            assert_eq!(call_for(&args).unwrap(), call, "{args}");
+        }
         assert_eq!(
             call_for(&json!({ "action": "fill", "elementRef": "el-5", "value": "" })).unwrap(),
             BoardCall::BrowserRun {
@@ -1038,6 +1239,11 @@ mod tests {
             json!({}),
             json!({ "action": "open" }),
             json!({ "action": "click" }),
+            json!({ "action": "hover" }),
+            json!({ "action": "scroll" }),
+            json!({ "action": "upload", "paths": [whole_path(CANARY)] }),
+            json!({ "action": "upload", "elementRef": "el-1" }),
+            json!({ "action": "download" }),
             json!({ "action": "fill", "elementRef": "el-1" }),
             json!({ "action": "fill", "value": CANARY }),
             json!({ "action": "press" }),
@@ -1061,6 +1267,15 @@ mod tests {
             json!({ "action": CANARY }),
             json!({ "action": "select-tab", "tabRef": "tab-1" }),
             json!({ "action": "inspect", "target": null }),
+            json!({ "action": "screenshot", "fullPage": CANARY }),
+            json!({ "action": "inspect", "fullPage": true }),
+            json!({ "action": "scroll", "direction": CANARY }),
+            json!({ "action": "scroll", "direction": "down", "amount": 0 }),
+            json!({ "action": "scroll", "direction": "down", "amount": MAX_BROWSER_SCROLL_PIXELS + 1 }),
+            json!({ "action": "upload", "elementRef": "el-1", "paths": [] }),
+            json!({ "action": "upload", "elementRef": "el-1", "paths": CANARY }),
+            json!({ "action": "upload", "elementRef": "el-1", "paths": [CANARY] }),
+            json!({ "action": "upload", "elementRef": "el-1", "paths": [whole_path(CANARY), 7] }),
             json!({ "action": "inspect", "target": CANARY }),
             json!({ "action": "open", "url": "http://127.0.0.1:3000", "viewport": null }),
             json!({ "action": "open", "url": "http://127.0.0.1:3000", "colorScheme": null }),
@@ -1233,10 +1448,7 @@ mod tests {
                 failed_requests: vec!["500 POST http://127.0.0.1:3000/api/login".to_owned()],
                 dom_changes: vec!["added .alert".to_owned()],
             }),
-            completed_count: None,
-            failed_index: None,
-            failed_ref: None,
-            field_results: None,
+            ..BrowserActionResult::default()
         };
         let rendered = render_browser_action(&failed);
         for snippet in [
@@ -1394,6 +1606,7 @@ mod tests {
                     reason: None,
                 },
             ]),
+            ..BrowserActionResult::default()
         };
         let ok_text = render_browser_action(&ok_batch);
         assert!(ok_text.contains("Filled: 2 field(s)"), "{ok_text}");

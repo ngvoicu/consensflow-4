@@ -199,7 +199,7 @@ async fn valid_child_binds() {
         assert_eq!(s.team.state(&pane), (State::Ready, Some(id)));
         s.team.untouched(&pane);
         let read = child.request(inbox(Some(&pane.pass))).await;
-        let HostResponse::Board { reply } = &read else { panic!("expected Inbox") };
+        let HostResponse::Board { reply, .. } = &read else { panic!("expected Inbox") };
         assert!(matches!(reply.as_ref(), BoardReply::Inbox { messages, again: false, .. } if messages.len() == 1));
         assert_eq!(child.request(inbox(Some(&pane.pass))).await, read);
         s.team.read(&pane);
@@ -547,7 +547,7 @@ async fn dedicated_line_never_falls_back_to_person_or_dispatch() {
         *call = BoardCall::Started;
     }
     s.team.untouched(&pane);
-    assert_eq!(child.request(started).await, HostResponse::Board { reply: Box::new(BoardReply::Heard) });
+    assert_eq!(child.request(started).await, HostResponse::Board { reply: Box::new(BoardReply::Heard), waiting: 0 });
     assert!(matches!(child.request(inbox(Some(&pane.pass))).await, HostResponse::Board { .. }));
     assert_eq!(s.team.state(&pane).0, State::Ready);
     s.team.read(&pane);

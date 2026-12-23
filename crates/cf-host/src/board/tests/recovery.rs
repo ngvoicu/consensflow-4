@@ -740,18 +740,22 @@ mod held_work {
         let told = (l.unread_for_member(e.owner).unwrap().len(), l.unread_for_person(e.project.id).unwrap().len());
         assert_eq!(told, notes);
         let (scope, _conn) = e.connect(&next);
-        // Inbox prioritizes the person's note. A chief's notes keep their original order.
-        let order = if from_chief { [old, fresh.id] } else { [fresh.id, old] };
-        for (index, id) in order.into_iter().enumerate() {
+        // Inbox prioritizes the person's note, read alone. A chief's notes come together, in
+        // their original order.
+        let reads = if from_chief { vec![vec![old, fresh.id]] } else { vec![vec![fresh.id], vec![old]] };
+        for (index, ids) in reads.into_iter().enumerate() {
             e.rt.record_report(e.key, &next.id, Some((ProgramState::Working, None)));
             let op = format!("read-{index}");
             let read =
                 || e.rt.handle_member(&scope, Some(&next.pass), None, None, Some(&op), BoardCall::Inbox).unwrap();
             let reply = read();
             let BoardReply::Inbox { ref messages, .. } = reply else { panic!("{reply:?}") };
-            assert_eq!(messages.iter().map(|m| m.id.as_str()).collect::<Vec<_>>(), [format!("m-{id}")]);
+            let labels: Vec<_> = ids.iter().copied().map(cf_proto::board::message_label).collect();
+            assert_eq!(messages.iter().map(|m| m.id.clone()).collect::<Vec<_>>(), labels);
             assert_eq!(read(), reply);
-            assert!(l.message(id).unwrap().unwrap().read_at_ms.is_some());
+            for id in ids {
+                assert!(l.message(id).unwrap().unwrap().read_at_ms.is_some());
+            }
             if let Some(done) = e.rt.record_report(e.key, &next.id, Some((ProgramState::Done, None))) {
                 e.rt.turn_ended_as_known(done, None, None, None);
             }
@@ -2063,9 +2067,9 @@ async fn a_question_left_unread_on_an_accepted_task_is_not_counted_nor_holds_bac
 
 /// `T-415`: a coordinator brought a worker's notes about one task with that task's result in
 /// one read is given all of them again if it reads again in the same turn; the ledger keeps the
-/// result as what the turn read, so that a turn cut short by the host brings the result again.
+/// result as what the turn read, and a turn cut short by the host brings all of them again.
 #[tokio::test]
-async fn notes_and_a_result_read_together_are_given_again_together_and_a_cut_turn_keeps_the_result() {
+async fn notes_and_a_result_read_together_are_given_again_together_and_after_a_cut_turn() {
     let tmp = tempfile::tempdir().unwrap();
     let rt = make_runtime(tmp.path(), Arc::new(ManualClock::at(10_000)));
     let p = project_of(&rt, tmp.path(), "p");
@@ -2131,15 +2135,14 @@ async fn notes_and_a_result_read_together_are_given_again_together_and_a_cut_tur
     assert_eq!(kept, Some(result.id));
     assert_eq!(ledger.turn_under_way(chief.id).unwrap().map(|(_, read, _)| read), Some(Some(result.id)));
 
-    // The host ends in the middle of the turn: its next start brings the result again; the
-    // notes, read with it, stay read.
+    // The host ends in the middle of the turn: its next start brings the result again, with the
+    // notes read with it.
     assert_eq!(
         lifecycle::recover_cut_turn(&rt.board, chief.id, None).unwrap(),
         Some(lifecycle::CutTurnRecovery::Requeued(result.id))
     );
-    assert!(ledger.message(result.id).unwrap().unwrap().read_at_ms.is_none());
-    for note in &notes {
-        assert!(ledger.message(note.id).unwrap().unwrap().read_at_ms.is_some());
+    for id in [notes[0].id, notes[1].id, result.id] {
+        assert!(ledger.message(id).unwrap().unwrap().read_at_ms.is_none());
     }
 }
 
@@ -2249,7 +2252,13 @@ async fn early_read_survives_delivery_and_late_working_until_this_turn_ends() {
         };
         assert_eq!(messages[0].id, cf_proto::board::message_label(a));
         // What the empty first read carried, given again with this turn's first message.
-        assert_eq!(standing.as_deref(), Some("previous interruption\n\nYour team as it stands:\n@chief: chief"));
+        assert_eq!(
+            standing.as_deref(),
+            Some(
+                "previous interruption\n\nYour team as it stands:\n@chief: chief\n\
+                 No delegatable roles are staffed right now — handle work directly."
+            )
+        );
         assert!(brief.is_some());
         assert_eq!(rt.next_unread(key), Some(b));
         assert_eq!(ledger.turn_under_way(chief.id).unwrap(), Some((10_000, Some(a), 0)));
@@ -4828,9 +4837,38 @@ mod lost_link {
         e.started(key).assert_runs();
     }
 
+    /// A task begun has its own conversation, which arguments given to its member since do not
+    /// replace: its one start again takes it up, without them.
+    fn override_passed_over(command: &'static str, during: bool) {
+        let (e, pane, at) = due(MemberRole::Worker);
+        let (rt, key) = (&e.rt, e.key);
+        e.single_record(key);
+        assert!(e.recover(&pane, at));
+        pane.assert_ended();
+        if during {
+            let of = Arc::clone(rt);
+            e.between_looks(move || change_args(&of, key, command));
+        } else {
+            change_args(rt, key, command);
+        }
+        rt.start_for(key);
+        assert!(e.looked_between());
+        assert_eq!(e.member().args[0], command);
+        let takes_up = Some(e.conversation(key));
+        assert_eq!(e.launches(), [Launched { task: key.task.map(|id| id.to_string()), takes_up }]);
+        e.live(key, |live| assert_eq!(live.started_on.1.args, [""; 0]));
+        assert_eq!(incident(&e).unwrap().restart_failed, None);
+        e.started(key).assert_runs();
+    }
+
     #[tokio::test]
-    async fn pinned_record_override_during_worker_lookup() {
-        override_held(MemberRole::Worker, "pick-up", true, true);
+    async fn pinned_record_wins_over_an_override_during_worker_lookup() {
+        override_passed_over("pick-up", true);
+    }
+
+    #[tokio::test]
+    async fn pinned_record_wins_over_an_override_before_worker_lookup() {
+        override_passed_over("branch-off", false);
     }
 
     #[tokio::test]
@@ -4840,7 +4878,7 @@ mod lost_link {
 
     #[tokio::test]
     async fn pinned_record_override_before_lookup() {
-        override_held(MemberRole::Worker, "branch-off", true, false);
+        override_held(MemberRole::Counsel, "pick-up", true, false);
     }
 
     #[tokio::test]
@@ -5013,8 +5051,8 @@ mod lost_link {
         let (rt, key) = (&e.rt, e.key);
         let spare = member_on(rt, &e.project, "spare", MemberRole::Worker, "stand", None).id;
         rt.board.ledger().conversation_set(e.seat, key.task, "stand", &e.conversation(key), 1).unwrap();
-        e.queue(key, "First.");
-        e.queue(key, "Second.");
+        e.queue_from(Party::Board, key, "First.");
+        e.queue_from(Party::Board, key, "Second.");
         e.not_installed(true);
         rt.start_for(key);
         e.not_installed(false);
@@ -6955,7 +6993,7 @@ mod cid08_reminder_lifecycle {
             let e = Ends::new(MemberRole::Worker);
             let (rt, key) = (&e.rt, e.key);
             e.stand.hands_in_by_command();
-            let (first, second) = (e.queue(key, "First."), e.queue(key, "Second."));
+            let [first, second] = ["First.", "Second."].map(|body| e.queue_from(Party::Board, key, body));
             let (lost, _) = e.lost(key);
             seed_reminder(rt.board.ledger(), key.member, key.task);
             e.live(key, |live| live.link.as_mut().unwrap().lost_at = Some(UptimeMs::from_raw(1)));

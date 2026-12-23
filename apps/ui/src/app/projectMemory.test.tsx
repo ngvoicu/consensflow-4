@@ -116,7 +116,7 @@ function makeHost(options: { memory?: MemoryRecordView[]; projects?: ProjectView
       case "projectList":
         return board({ reply: "projects", projects });
       case "show": {
-        const view: BoardView = { project: of ?? projects[0]!, members: [chief], tasks: [], unreadForYou: 0, change: 1 };
+        const view: BoardView = { project: of ?? projects[0]!, members: [chief], tasks: [], unreadForYou: 0, defaultTeamDiffering: [], change: 1 };
         return of ? board({ reply: "board", board: view }) : { kind: "error", code: "refused", message: "no such project" };
       }
       case "memorySearch": {

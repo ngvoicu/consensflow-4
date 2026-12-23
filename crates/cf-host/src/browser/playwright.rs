@@ -43,6 +43,7 @@ pub use super::discovery::{
     BrowserProfileBinding, VerifiedVendorBrowser, BROWSER_BINDING_FILE, CFT_PERSISTENT_LABEL, CFT_PERSISTENT_NOTICE,
     MIN_NODE_MAJOR_VERSION,
 };
+use super::files::{create_download_dir, prune_downloads, saved_download};
 use super::process::{
     check_tracked_child_clean_exit, ensure_private_dir, focus_tracked_child_window, graceful_close_tracked_child,
     is_tracked_child_running, remove_owned_temp_dir, resolve_browser_root, spawn_tracked, stop_tracked_child,
@@ -51,7 +52,10 @@ use super::process::{
 };
 use super::provision::provision_runtime_and_browser;
 pub use super::provision::PINNED_PLAYWRIGHT_VERSION;
-use super::sanitize::{sanitize_action_result, sanitize_diagnostic_result, sanitize_error_message, sanitize_text};
+use super::sanitize::{
+    sanitize_action_result, sanitize_diagnostic_result, sanitize_error_message, sanitize_text, typed_inputs,
+};
+use super::screenshot::bounded_image;
 use super::{
     BrowserEngine, BrowserEngineError, BrowserEngineProbe, BrowserLaunchMode, BrowserLaunchRequest,
     BrowserProvisionError, BrowserShutdownState, CleanExitStatus, OwnedBrowserSession, ProvisionLockGuard,
@@ -1034,8 +1038,9 @@ struct AdapterPerformReply {
     failed_ref: Option<String>,
     #[serde(default)]
     field_results: Option<Vec<BrowserFillFieldResult>>,
+    /// Name of the file a download saved in the folder it was given.
     #[serde(default)]
-    auth_expired: bool,
+    download_name: Option<String>,
 }
 
 enum RpcOutcome {
@@ -1047,6 +1052,9 @@ enum RpcOutcome {
 /// Live host-private stdio JSON-RPC session with non-blocking out-of-band cancellation.
 pub struct PipeBrowserSession {
     target: BrowserTarget,
+    browser_root: PathBuf,
+    /// Private to this session, and removed when it closes.
+    temp_dir: PathBuf,
     next_id: AtomicU64,
     closed: Arc<AtomicBool>,
     stdin: Mutex<Option<ChildStdin>>,
@@ -1147,6 +1155,7 @@ impl PipeBrowserSession {
         allow_no_sandbox: bool,
         init_timeout: Duration,
     ) -> Result<Self, BrowserEngineError> {
+        prune_downloads(browser_root);
         let temp_dir = create_session_temp_dir(browser_root)
             .map_err(|e| BrowserEngineError::Internal(format!("failed to create session temp directory: {e}")))?;
 
@@ -1268,6 +1277,8 @@ impl PipeBrowserSession {
 
         let session = Self {
             target,
+            browser_root: browser_root.to_path_buf(),
+            temp_dir,
             next_id: AtomicU64::new(1),
             closed,
             stdin: Mutex::new(stdin),
@@ -1425,45 +1436,91 @@ impl PipeBrowserSession {
     }
 }
 
-impl OwnedBrowserSession for PipeBrowserSession {
-    fn perform(&self, action: &BrowserAction) -> Result<BrowserActionResult, BrowserEngineError> {
-        let redacted_inputs: Vec<&str> = match action {
-            BrowserAction::Fill { value, .. } => vec![value.as_str()],
-            BrowserAction::FillFields { fields } => fields.iter().map(|f| f.value.as_str()).collect(),
-            _ => Vec::new(),
-        };
-        let result_val = self.call_rpc("perform", serde_json::json!({ "action": action }), PERFORM_TIMEOUT)?;
-        let parsed: AdapterPerformReply = serde_json::from_value(result_val).map_err(|e| {
-            if self.target == BrowserTarget::Authenticated {
-                BrowserEngineError::Internal("authenticated browser action failed".to_owned())
-            } else {
-                BrowserEngineError::Internal(format!("invalid adapter action reply: {e}"))
-            }
-        })?;
+impl PipeBrowserSession {
+    /// `detail` for an isolated session; fixed words for a signed-in one.
+    fn internal_error(&self, detail: impl std::fmt::Display) -> BrowserEngineError {
+        BrowserEngineError::Internal(match self.target {
+            BrowserTarget::Authenticated => "authenticated browser action failed".to_owned(),
+            BrowserTarget::Isolated => detail.to_string(),
+        })
+    }
 
-        let failure = if parsed.auth_expired {
-            let mut diag = parsed.failure.unwrap_or_default();
-            diag.failing_step = "auth_expired".to_owned();
-            Some(diag)
-        } else {
-            parsed.failure
-        };
+    fn take_screenshot(&self, scope: u64, action: &BrowserAction) -> Result<BrowserActionResult, BrowserEngineError> {
+        let path = self.temp_dir.join(format!("page-{}.png", uuid::Uuid::new_v4().simple()));
+        let params = serde_json::json!({ "scope": scope, "action": action, "imagePath": path });
+        let taken = self.call_perform(params, action);
+        let file = std::fs::File::open(&path);
+        let _ = std::fs::remove_file(&path);
+        let (mut result, _) = taken?;
+        if result.ok {
+            let image = file.map_err(|_| "the page picture was not saved".to_owned());
+            let image = image.and_then(|file| bounded_image(BufReader::new(file)));
+            result.image = Some(image.map_err(|why| self.internal_error(why))?);
+        }
+        Ok(result)
+    }
+
+    fn download(&self, scope: u64, action: &BrowserAction) -> Result<BrowserActionResult, BrowserEngineError> {
+        let dir = create_download_dir(&self.browser_root)
+            .map_err(|_| self.internal_error("the download folder could not be created"))?;
+        let params = serde_json::json!({ "scope": scope, "action": action, "downloadDir": dir });
+        let saved = self.call_perform(params, action).map(|(mut result, file_name)| {
+            result.download = file_name.and_then(|name| saved_download(&dir, &name));
+            result
+        });
+        if !saved.as_ref().is_ok_and(|result| result.download.is_some()) {
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+        saved
+    }
+
+    /// Runs `perform` in the adapter: its result, and the name of the file it saved, if any.
+    fn call_perform(
+        &self,
+        params: serde_json::Value,
+        action: &BrowserAction,
+    ) -> Result<(BrowserActionResult, Option<String>), BrowserEngineError> {
+        let reply = self.call_rpc("perform", params, PERFORM_TIMEOUT)?;
+        let parsed: AdapterPerformReply = serde_json::from_value(reply)
+            .map_err(|e| self.internal_error(format_args!("invalid adapter action reply: {e}")))?;
 
         let raw = BrowserActionResult {
-            ok: parsed.ok && !parsed.auth_expired,
+            ok: parsed.ok,
             target: self.target,
             tab_ref: parsed.tab_ref,
             open_tabs: parsed.open_tabs,
             url: parsed.url,
             title: parsed.title,
             observation: parsed.observation,
-            failure,
+            failure: parsed.failure,
             completed_count: parsed.completed_count,
             failed_index: parsed.failed_index,
             failed_ref: parsed.failed_ref,
             field_results: parsed.field_results,
+            image: None,
+            download: None,
         };
-        Ok(sanitize_action_result(raw, self.target, &redacted_inputs))
+        Ok((sanitize_action_result(raw, self.target, &typed_inputs(action)), parsed.download_name))
+    }
+}
+
+impl OwnedBrowserSession for PipeBrowserSession {
+    fn perform(&self, action: &BrowserAction) -> Result<BrowserActionResult, BrowserEngineError> {
+        self.perform_in_scope(0, action)
+    }
+
+    fn perform_in_scope(&self, scope: u64, action: &BrowserAction) -> Result<BrowserActionResult, BrowserEngineError> {
+        match action {
+            BrowserAction::Screenshot { .. } => self.take_screenshot(scope, action),
+            BrowserAction::Download { .. } => self.download(scope, action),
+            _ => self
+                .call_perform(serde_json::json!({ "scope": scope, "action": action }), action)
+                .map(|(result, _)| result),
+        }
+    }
+
+    fn close_scope(&self, scope: u64, deadline_ms: u64) -> Result<(), BrowserEngineError> {
+        self.call_rpc("closeScope", serde_json::json!({ "scope": scope }), Duration::from_millis(deadline_ms)).map(drop)
     }
 
     fn diagnose(

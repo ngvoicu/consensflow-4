@@ -59,10 +59,11 @@ const FLAGS: &[Flag] = &[
     },
     Flag {
         flag: "CF4_BIN=<the cf4 program>",
-        why: "where the conversation is kept, or for the Chief or Counsel: the door \
-              extension runs `cf4 session-role --quiet` with the session each `session_start` is in \
-              (startup, `/new`, `/resume`, `/fork`), so that the board hears a session begun in the \
-              terminal",
+        why: "the door extension runs `cf4 session-role --quiet` with the session each \
+              `session_start` is in (startup, `/new`, `/resume`, `/fork`), so that the board hears a \
+              session begun in the terminal; and, but for the Chief or Counsel, `--mid-turn` after \
+              the tool calls of a turn (`turn_end`), adding how many messages wait to the model's \
+              next call, as a message the screen does not show",
     },
     Flag {
         flag: "CF4_TURN=1",
@@ -71,7 +72,8 @@ const FLAGS: &[Flag] = &[
               its conversation was last told (the whole team, the first time), and a word to read \
               its role brief first where its session was not given it as it is now, to the turn, as a \
               message the model reads and the screen does not show, whether the person typed or \
-              the board did. It asks the board nothing between turns, so an idle member stays idle",
+              the board did. After a compaction (`session_compact`) it adds the whole team again: to \
+              the model's next call within a run, else as the next turn starts. It asks the board nothing between turns, so an idle member stays idle",
     },
 ];
 
@@ -167,12 +169,12 @@ impl Harness for Pi {
         let extension = member.launch_dir.join("cf4-door.mjs");
         let door = member.launch_dir.join("door.txt");
 
-        let role = member.launch_dir.join("role.md");
+        let role = LaunchFile::role(member.launch_dir, member.role_brief);
         let mut args = vec![
             "--extension".to_owned(),
             extension.to_string_lossy().into_owned(),
             "--append-system-prompt".to_owned(),
-            role.to_string_lossy().into_owned(),
+            role.path.to_string_lossy().into_owned(),
         ];
         // The project's files trusted for this run, unless the person leaves them out: a
         // member's own `--approve` is dropped before the launch (`pick_flags`), and its own
@@ -263,12 +265,10 @@ impl Harness for Pi {
             });
             env.push(("CF4_MCP".to_owned(), config.to_string()));
         }
-        // Where the conversation is kept, the door tells the host each session Pi starts on,
-        // `/new` included (`ARCH-13`). A standing terminal for the Chief or Counsel has each
-        // turn told what changed of its team as it starts (`BCC-05`).
-        if member.conversation.is_some() || member.pre_turn {
-            env.push(("CF4_BIN".to_owned(), member.cf4.to_string_lossy().into_owned()));
-        }
+        // The door tells the host each session Pi starts on, `/new` included (`ARCH-13`), and
+        // whoever takes tasks that messages wait. A standing terminal for the Chief or Counsel has
+        // each turn told what changed of its team as it starts instead (`BCC-05`).
+        env.push(("CF4_BIN".to_owned(), member.cf4.to_string_lossy().into_owned()));
         if member.pre_turn {
             env.push(("CF4_TURN".to_owned(), "1".to_owned()));
         }
@@ -280,10 +280,7 @@ impl Harness for Pi {
             program: "pi".to_owned(),
             args,
             env,
-            files: vec![
-                LaunchFile { path: extension, contents: DOOR_EXTENSION.to_owned() },
-                LaunchFile { path: role, contents: member.role_brief.to_owned() },
-            ],
+            files: vec![LaunchFile { path: extension, contents: DOOR_EXTENSION.to_owned() }, role],
             door: DeliveryDoor::File { path: door },
             status: StatusSource { settle_ms: 500, first_turn_within_ms: 0, passive_permission_block: None },
             briefed: true,
@@ -331,6 +328,7 @@ mod tests {
             global_settings: crate::OwnSettings::None,
             via_batch_shim: false,
             pre_turn: false,
+            role_boot: None,
         })
     }
 
@@ -643,61 +641,18 @@ console.log('done')
         assert_eq!(String::from_utf8_lossy(&ran.stdout).trim(), "done");
     }
 
-    /// `CF4_BIN` (the cf4 the door runs to tell the host the session) is set where the
-    /// conversation is kept, and only there.
+    /// The door has the cf4 to ask in every launch, and is told which of a turn's words are the
+    /// member's: a standing terminal's (`pre_turn`) are its team news (`CF4_TURN=1`, `BCC-05`).
     #[test]
-    fn cf4_is_handed_to_the_door_only_where_the_conversation_is_kept() {
-        let launched = |conversation: Option<Conversation<'_>>| {
-            Pi.launch(&MemberLaunch {
-                conversation,
-                model: None,
-                effort: None,
-                args: &[],
-                cwd: Path::new("/work/demo"),
-                launch_dir: Path::new("/launch/w1"),
-                cf4: Path::new("/Applications/ConsensFlow 4.app/cf4"),
-                agent_env: &[],
-                mcp: None,
-                role_brief: "",
-                board_only_ask: false,
-                own_settings: crate::OwnSettings::None,
-                global_settings: crate::OwnSettings::None,
-                via_batch_shim: false,
-                pre_turn: false,
-            })
-        };
-        let bin = |spec: &LaunchSpec| spec.env.iter().find(|(key, _)| key == "CF4_BIN").map(|(_, value)| value.clone());
-        let name = "0d6f4f3e-1111-4222-8333-444455556666";
-        for conversation in [Conversation::New { name }, Conversation::TakeUp { name }] {
-            let spec = launched(Some(conversation));
-            assert_eq!(spec.conversation, Named::AsAsked);
-            assert_eq!(bin(&spec).as_deref(), Some("/Applications/ConsensFlow 4.app/cf4"));
+    fn the_door_is_told_the_cf4_to_ask_and_whose_turns_are_a_standing_seats() {
+        for conversation in [None, Some(Conversation::New { name: "s" }), Some(Conversation::TakeUp { name: "s" })] {
+            for pre_turn in [false, true] {
+                let member = MemberLaunch { conversation, pre_turn, ..crate::tests::member_launch(&[], false) };
+                let spec = Pi.launch(&member);
+                let read = |name: &str| spec.env.iter().find(|(key, _)| key == name).map(|(_, value)| value.as_str());
+                assert_eq!((read("CF4_BIN"), read("CF4_TURN")), (Some("/bin/cf4"), pre_turn.then_some("1")));
+            }
         }
-        let none = launched(None);
-        assert_eq!(none.conversation, Named::NotKept);
-        assert_eq!(bin(&none), None);
-    }
-
-    /// `BCC-05`: a standing terminal (`pre_turn`) has the door hand
-    /// each turn its team news (`CF4_TURN=1`), with the cf4 to ask, whether its conversation is
-    /// kept or not; any other terminal, neither.
-    #[test]
-    fn a_standing_seats_door_is_told_to_hand_each_turn_its_team_news() {
-        let env = |pre_turn, conversation| {
-            let spec = Pi.launch(&MemberLaunch {
-                conversation,
-                pre_turn,
-                cf4: Path::new("/bin/cf4"),
-                ..crate::tests::member_launch(&[], false)
-            });
-            let read = |name: &str| spec.env.iter().find(|(key, _)| key == name).map(|(_, value)| value.clone());
-            (read("CF4_TURN"), read("CF4_BIN"))
-        };
-        let bin = Some("/bin/cf4".to_owned());
-        assert_eq!(env(true, None), (Some("1".to_owned()), bin.clone()));
-        assert_eq!(env(true, Some(Conversation::TakeUp { name: "s" })), (Some("1".to_owned()), bin.clone()));
-        assert_eq!(env(false, Some(Conversation::New { name: "s" })), (None, bin));
-        assert_eq!(env(false, None), (None, None));
     }
 
     /// `BCC-05`: the extension itself, run by Node with a stand-in for Pi and one for cf4. As each
@@ -705,10 +660,14 @@ console.log('done')
     /// session's id (`{}` for one that is not kept), and adds what it answers as a message the
     /// model reads and the screen does not show (Pi 1.9.1's docs/extensions.md). Nothing for no
     /// answer, an answer that is no JSON, a cf4 that is not there, or one too slow: Pi goes on,
-    /// within the door's wait. Without CF4_TURN, it hands nothing at all.
+    /// within the door's wait.
+    ///
+    /// Without CF4_TURN it asks `--mid-turn` instead, once the tool calls of a model's answer are done
+    /// (`turn_end`), and steers the model's next call with the answer. After an answer with no tool
+    /// call it asks nothing: Pi 1.11.0 would call the model again for what steers it there.
     #[cfg(unix)]
     #[test]
-    fn the_extension_hands_each_turn_its_team_news_and_never_holds_pi_up() {
+    fn the_extension_hands_a_turn_the_boards_word_and_never_holds_pi_up() {
         use std::os::unix::fs::PermissionsExt as _;
         let Ok(node) = cf_process::Program::new("node").arg("--version").output() else {
             eprintln!("node is not installed: the extension was not run");
@@ -735,17 +694,22 @@ console.log('done')
         let news = r#"printf '%s' '{"hookSpecificOutput":{"hookEventName":"UserPromptSubmit","additionalContext":"Your team as it stands:\n@chief: chief on pi"}}'"#;
         let script = r#"
 const handlers = {}
-const pi = { on: (name, handler) => { handlers[name] = handler }, registerMcpServer() {}, sendUserMessage() {} }
+const steered = []
+const pi = {
+  on: (name, handler) => { handlers[name] = handler },
+  registerMcpServer() {},
+  sendUserMessage() {},
+  sendMessage: (message, options) => { steered.push([message, options]) },
+}
 const { default: loadDoor } = await import(process.env.THE_EXTENSION)
 loadDoor(pi)
-const ctx = (id, persisted) => ({ sessionManager: { getSessionId: () => id, isPersisted: () => persisted } })
+const ctx = { sessionManager: { getSessionId: () => 'sess-a', isPersisted: () => process.env.PERSISTED === '1' } }
 const started = Date.now()
-const said = handlers.before_agent_start
-  ? await handlers.before_agent_start({ messageType: 'user', prompt: 'hi' }, ctx('sess-a', process.env.PERSISTED === '1'))
-  : 'no handler'
-console.log(JSON.stringify({ said: said ?? null, waited: Date.now() - started }))
+const said = await handlers.before_agent_start?.({ messageType: 'user', prompt: 'hi' }, ctx)
+await handlers.turn_end?.({ toolResults: JSON.parse(process.env.TOOL_RESULTS) }, ctx)
+console.log(JSON.stringify({ said: said ?? null, steered, waited: Date.now() - started }))
 "#;
-        let run = |bin: &Path, persisted: bool, turn: bool| {
+        let run = |bin: &Path, persisted: bool, turn: bool, tool_results: &str| {
             let mut program = cf_process::Program::new("node")
                 .args(["--input-type=module", "-e", script])
                 .env("THE_EXTENSION", format!("file://{}", extension.display()))
@@ -753,6 +717,7 @@ console.log(JSON.stringify({ said: said ?? null, waited: Date.now() - started })
                 .env("CF4_MCP", "")
                 .env("CF4_BIN", bin)
                 .env("CF4_MEMBER", "rg-pass")
+                .env("TOOL_RESULTS", tool_results)
                 .env("PERSISTED", if persisted { "1" } else { "0" });
             program = if turn { program.env("CF4_TURN", "1") } else { program.without("CF4_TURN") };
             let ran = program.output().unwrap();
@@ -762,7 +727,7 @@ console.log(JSON.stringify({ said: said ?? null, waited: Date.now() - started })
         let read = |name: &str| std::fs::read_to_string(told.join(name)).unwrap_or_default();
 
         let answering = stand_in("news", news);
-        let ran = run(&answering, true, true);
+        let ran = run(&answering, true, true, "[{}]");
         assert_eq!(
             ran["said"],
             serde_json::json!({ "message": {
@@ -771,24 +736,141 @@ console.log(JSON.stringify({ said: said ?? null, waited: Date.now() - started })
                 "display": false,
             } })
         );
+        assert_eq!(ran["steered"], serde_json::json!([]));
         assert_eq!(
             (read("args-news"), read("in-news")),
             ("session-role --turn".to_owned(), r#"{"session_id":"sess-a"}"#.to_owned())
         );
-        run(&answering, false, true);
+        run(&answering, false, true, "[{}]");
         assert_eq!(read("in-news"), "{}", "a session that is not kept is not named");
 
         for (name, answer) in [("silent", ""), ("garbled", "printf 'not json'"), ("slow", "exec sleep 6")] {
-            let ran = run(&stand_in(name, answer), true, true);
+            let ran = run(&stand_in(name, answer), true, true, "[]");
             assert_eq!(ran["said"], serde_json::Value::Null, "{name}");
             assert!(ran["waited"].as_u64().unwrap() < 5_000, "{name}: {ran}");
         }
-        let ran = run(&tmp.path().join("no-such-cf4"), true, true);
+        let ran = run(&tmp.path().join("no-such-cf4"), true, true, "[]");
         assert_eq!(ran["said"], serde_json::Value::Null);
-        // Not asked for: no handler, and no cf4 run.
-        let ran = run(&stand_in("unasked", news), true, false);
-        assert_eq!(ran["said"], "no handler");
-        assert_eq!(read("args-unasked"), "");
+
+        let waiting = r#"printf '%s' '{"hookSpecificOutput":{"hookEventName":"PostToolUse","additionalContext":"1 new message waits for you."}}'"#;
+        let ran = run(&stand_in("waiting", waiting), true, false, "[{}]");
+        assert_eq!(ran["said"], serde_json::Value::Null);
+        assert_eq!(
+            ran["steered"],
+            serde_json::json!([[
+                { "customType": "consensflow-mid-turn", "content": "1 new message waits for you.", "display": false },
+                { "deliverAs": "steer" },
+            ]])
+        );
+        assert_eq!(
+            (read("args-waiting"), read("in-waiting")),
+            ("session-role --mid-turn".to_owned(), r#"{"session_id":"sess-a"}"#.to_owned())
+        );
+        let ran = run(&stand_in("none", ""), true, false, "[{}]");
+        assert_eq!((&ran["steered"], read("args-none").as_str()), (&serde_json::json!([]), "session-role --mid-turn"));
+        let ran = run(&stand_in("answered", waiting), true, false, "[]");
+        assert_eq!((&ran["steered"], read("args-answered").as_str()), (&serde_json::json!([]), ""));
+    }
+
+    /// After a compaction the door has the board tell the whole team again (`compacted` beside the
+    /// session), and is answered once. Within a run, or where Pi answers again (`willRetry`), the
+    /// model's next call is steered with it; outside one nothing is asked until the next turn
+    /// starts, as Pi 1.11.0 would have the model answer once more for what steers it after its last
+    /// answer. `ctx.isIdle()` is false at every compaction, as Pi's is. Where cf4 gives no answer,
+    /// the next turn says it was compacted again; whoever takes tasks is told nothing.
+    #[cfg(unix)]
+    #[test]
+    fn the_extension_has_a_compacted_session_told_the_team_again() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let Ok(node) = cf_process::Program::new("node").arg("--version").output() else {
+            eprintln!("node is not installed: the extension was not run");
+            return;
+        };
+        assert!(node.success());
+        let tmp = tempfile::tempdir().unwrap();
+        let extension = tmp.path().join("cf4-door.mjs");
+        std::fs::write(&extension, DOOR_EXTENSION).unwrap();
+        // Stand-ins for cf4: each keeps what it was handed, a line a run; one gives the news, one none.
+        let stand_in = |name: &str, answer: &str| {
+            let path = tmp.path().join(name);
+            let kept = tmp.path().join(format!("{name}.in"));
+            let script = format!("#!/bin/sh\n(cat; echo) >> '{}'\n{answer}\n", kept.display());
+            std::fs::write(&path, script).unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+            path
+        };
+        let news = stand_in(
+            "news",
+            r#"printf '%s' '{"hookSpecificOutput":{"hookEventName":"UserPromptSubmit","additionalContext":"Your team."}}'"#,
+        );
+        let silent = stand_in("silent", "");
+        let script = r#"
+const handlers = {}
+const steered = []
+const { default: loadDoor } = await import(process.env.THE_EXTENSION)
+loadDoor({
+  on: (name, handler) => { handlers[name] = handler },
+  registerMcpServer() {},
+  sendUserMessage() {},
+  sendMessage: (message, options) => { steered.push([message, options]) },
+})
+const ctx = { isIdle: () => false, sessionManager: { getSessionId: () => 's', isPersisted: () => true } }
+const said = []
+for (const step of process.env.STEPS.split(' ')) {
+  const [name, retry] = step.split(':')
+  const answer = await handlers[name]?.({ reason: 'threshold', willRetry: retry === 'retry' }, ctx)
+  if (name === 'before_agent_start') said.push(answer?.message?.content ?? null)
+}
+console.log(JSON.stringify({ said, steered }))
+"#;
+        let run = |bin: &Path, standing: bool, steps: &str| {
+            let kept = bin.with_extension("in");
+            let _ = std::fs::remove_file(&kept);
+            let mut program = cf_process::Program::new("node")
+                .args(["--input-type=module", "-e", script])
+                .env("THE_EXTENSION", format!("file://{}", extension.display()))
+                .env("CF4_DOOR", tmp.path().join("door.txt"))
+                .env("CF4_MCP", "")
+                .env("CF4_BIN", bin)
+                .env("CF4_MEMBER", "rg-pass")
+                .env("STEPS", steps);
+            program = if standing { program.env("CF4_TURN", "1") } else { program.without("CF4_TURN") };
+            let ran = program.output().unwrap();
+            assert!(ran.success(), "{}", String::from_utf8_lossy(&ran.stderr));
+            let ran: serde_json::Value = serde_json::from_slice(&ran.stdout).unwrap();
+            let asked = std::fs::read_to_string(&kept).unwrap_or_default();
+            (ran["said"].clone(), ran["steered"].clone(), asked.lines().map(str::to_owned).collect::<Vec<_>>())
+        };
+        const PLAIN: &str = r#"{"session_id":"s"}"#;
+        const COMPACTED: &str = r#"{"session_id":"s","compacted":true}"#;
+        let steer = serde_json::json!([[
+            { "customType": "consensflow-team", "content": "Your team.", "display": false },
+            { "deliverAs": "steer" },
+        ]]);
+        let none = serde_json::json!([]);
+        let team = "Your team.";
+
+        // Within a run: steered at once, and the next turn is an ordinary one.
+        let (said, steered, asked) = run(&news, true, "agent_start session_compact agent_end before_agent_start");
+        assert_eq!((said, steered), (serde_json::json!([team]), steer.clone()));
+        assert_eq!(asked, [COMPACTED, PLAIN]);
+        // After its last answer, or before any: the next turn's start tells it, once.
+        for before in ["agent_start agent_end ", ""] {
+            let steps = format!("{before}session_compact before_agent_start before_agent_start");
+            let (said, steered, asked) = run(&news, true, &steps);
+            assert_eq!((said, &steered), (serde_json::json!([team, team]), &none), "{steps}");
+            assert_eq!(asked, [COMPACTED, PLAIN], "{steps}");
+        }
+        // After an answer cut short that Pi asks for again.
+        let (_, steered, asked) = run(&news, true, "agent_start agent_end session_compact:retry");
+        assert_eq!((steered, asked), (steer, vec![COMPACTED.to_owned()]));
+        // No answer: said again as the next turn starts.
+        let (said, steered, asked) =
+            run(&silent, true, "agent_start session_compact agent_end before_agent_start before_agent_start");
+        assert_eq!((said, &steered), (serde_json::json!([null, null]), &none));
+        assert_eq!(asked, [COMPACTED, COMPACTED, COMPACTED]);
+        let (_, steered, asked) = run(&news, false, "agent_start session_compact agent_end");
+        assert_eq!((steered, asked), (none, Vec::new()));
     }
 
     #[test]
@@ -833,6 +915,7 @@ console.log(JSON.stringify({ said: said ?? null, waited: Date.now() - started })
             global_settings: crate::OwnSettings::None,
             via_batch_shim: false,
             pre_turn: false,
+            role_boot: None,
         });
         let listed = |what: &str| Pi.flags().iter().any(|flag| flag.flag.starts_with(what));
         for arg in spec.args.iter().filter(|arg| arg.starts_with("--")) {

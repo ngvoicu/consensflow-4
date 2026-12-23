@@ -321,7 +321,6 @@
 .browser-auth-state[data-state="idle"]::before { background: transparent; box-shadow: inset 0 0 0 1.5px currentColor; }
 .browser-auth-state[data-state="awaitingLogin"] { --state: var(--amber); }
 .browser-auth-state[data-state="authenticated"] { --state: var(--ok); }
-.browser-auth-state[data-state="expired"] { --state: var(--danger); }
 /* What is and is not kept from the owner's other programs: always there, and read as plainly as the rest. */
 .browser-auth-notice {
   display: grid;

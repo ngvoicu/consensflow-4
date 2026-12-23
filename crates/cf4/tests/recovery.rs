@@ -2300,8 +2300,14 @@ async fn imported_counsel_keeps_its_exact_pi_file_brief_and_team_across_host_res
         assert!(role.starts_with(&format!("saved\n{}\n", file.canonicalize().unwrap().display())));
         assert!(role.contains("@chief") && role.contains("@guide") && role.contains("Counsel"));
         assert!(!launch.join("typed.log").exists());
-        let reply = board_call(&client, Some(&grant), Some(&slug), BoardCall::TeamNews { told: None }).await;
-        let HostResponse::Board { reply } = reply else { panic!("{reply:?}") };
+        let reply = board_call(
+            &client,
+            Some(&grant),
+            Some(&slug),
+            BoardCall::TeamNews { told: None, compacted: false, role_given: false },
+        )
+        .await;
+        let HostResponse::Board { reply, .. } = reply else { panic!("{reply:?}") };
         assert!(matches!(*reply,BoardReply::TeamNews{news:Some(ref news),..} if news.contains("@chief")), "{reply:?}");
         previous = Some(grant);
     }

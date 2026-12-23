@@ -1,6 +1,7 @@
 // What the project dialogs and the project's menu work out for themselves. The rules are
 // the board's: a name that is refused is refused there, and said where it was typed.
 
+import type { HarnessView } from "../bindings/HarnessView";
 import type { MemberRole } from "../bindings/MemberRole";
 import type { MemberSessionSpec } from "../bindings/MemberSessionSpec";
 import type { MemberSpec } from "../bindings/MemberSpec";
@@ -9,6 +10,7 @@ import type { ProjectView } from "../bindings/ProjectView";
 import type { RouteView } from "../bindings/RouteView";
 import type { Tier } from "../bindings/Tier";
 import { effectiveRole, type SelectableMemberRole, slotCap, takesTasks } from "./roles";
+import { harnessName } from "./words";
 
 export { COUNSEL_CAP, isCoordinator, outlivesTasks, slotCap, takesTasks } from "./roles";
 
@@ -352,99 +354,39 @@ export const NAME_PREFIX: Record<SlotRole, string> = {
 };
 
 const MEMBER_NAME_MAX = 32;
-const MODEL_NAME_PREFIXES = [
-  "gpt-",
-  "claude-",
-  "gemini-",
-  "codex-",
-  "agy-",
-  "pi-",
-  "devin-",
-  "muse-",
-  "opus-",
-  "sonnet-",
-  "haiku-",
-  "o1-",
-  "o3-",
-  "o4-",
-  "deepseek-",
-  "qwen-",
-  "llama-",
-  "mistral-",
-  "grok-",
-];
 
-/** Normalizes arbitrary harness/model words into a valid plain member handle (`[a-z0-9-]`, <= 32). */
-export function sanitizeMemberHandle(raw: string, maxLen = MEMBER_NAME_MAX): string {
-  const cleaned = raw
-    .toLowerCase()
-    .replace(/[^a-z0-9]+/g, "-")
-    .replace(/^-+|-+$/g, "");
-  return cleaned.slice(0, maxLen).replace(/-+$/g, "");
-}
+/** Capitalizes the first character of a sentence fragment. */
+export const capitalize = (text: string): string =>
+  text === "" ? "" : `${text[0]!.toUpperCase()}${text.slice(1)}`;
 
-function baseModelHandle(harness: string, model: string, effort: string): string {
-  const trimmedModel = model.trim();
-  const tailModel = trimmedModel.includes("/") ? (trimmedModel.split("/").at(-1) ?? trimmedModel) : trimmedModel;
-  const modelSlug = sanitizeMemberHandle(tailModel);
-  const effortSlug = sanitizeMemberHandle(effort);
-  if (modelSlug) {
-    if (effortSlug && !modelSlug.endsWith(`-${effortSlug}`)) {
-      return sanitizeMemberHandle(`${modelSlug}-${effortSlug}`);
-    }
-    return modelSlug;
-  }
-  const harnessSlug = sanitizeMemberHandle(harness);
-  return harnessSlug ? sanitizeMemberHandle(`${harnessSlug}-default`) : "";
-}
-
-/**
- * Whether `currentName` looks auto-derived from a harness/model (e.g. CF3-imported handles like
- * `gpt-6-1-terra-max`, `codex-gpt-6-2-astra-xhigh`, or `claude-opus-5-5-high`) rather than a
- * short seat/custom name (`w1`, `r1`, `alice`, `chief`, `counsel`).
- */
-export function looksModelDerivedName(currentName: string, oldHarness: string, oldModel: string, oldEffort: string): boolean {
-  const normalized = currentName.trim().toLowerCase().replace(/-\d+$/, "");
-  if (!normalized) {
-    return false;
-  }
-  const oldBase = baseModelHandle(oldHarness, oldModel, oldEffort);
-  const oldWithoutEffort = baseModelHandle(oldHarness, oldModel, "");
-  const oldHarnessSlug = sanitizeMemberHandle(oldHarness);
-  if (
-    (oldBase && normalized === oldBase) ||
-    (oldWithoutEffort && normalized === oldWithoutEffort) ||
-    (oldHarnessSlug && oldBase && normalized === sanitizeMemberHandle(`${oldHarnessSlug}-${oldBase}`)) ||
-    (oldHarnessSlug && normalized === sanitizeMemberHandle(`${oldHarnessSlug}-default`))
-  ) {
-    return true;
-  }
-  return MODEL_NAME_PREFIXES.some((prefix) => normalized.startsWith(prefix));
-}
-
-/** Suggest a unique handle for a member, reserving room for a numeric suffix on collisions. */
-export function suggestedModelName(
-  harness: string,
-  model: string,
-  effort: string,
-  taken: readonly string[],
+/** Single-line runtime summary: `"Pi · openai/luna · low"`, with optional default-model, args, and pending-switch notes. */
+export function formatRunsOn(
+  target: {
+    harness: string;
+    model?: string | null;
+    modelName?: string | null;
+    effort?: string | null;
+    args?: readonly string[];
+    pendingSwitch?: { to: string; waitingOn?: string | null } | null;
+    switchingTo?: string | null;
+  },
+  options?: {
+    harnesses?: readonly HarnessView[] | undefined;
+    showDefaultModel?: boolean;
+  },
 ): string {
-  const rawBase = baseModelHandle(harness, model, effort);
-  if (!rawBase) {
-    return "";
-  }
-  const takenSet = new Set(taken.map((name) => name.toLowerCase()));
-  if (rawBase !== "person" && rawBase !== "board" && !takenSet.has(rawBase)) {
-    return rawBase;
-  }
-  for (let n = 2; n < 1000; n += 1) {
-    const num = `-${n}`;
-    const candidate = `${rawBase.slice(0, MEMBER_NAME_MAX - num.length).replace(/-+$/g, "") || "m"}${num}`;
-    if (!takenSet.has(candidate)) {
-      return candidate;
-    }
-  }
-  return "";
+  const model = target.modelName ?? target.model ?? "";
+  const pendingTo = target.pendingSwitch?.to || target.switchingTo;
+  const waitingOn = target.pendingSwitch?.waitingOn;
+  return [
+    harnessName(target.harness, options?.harnesses),
+    model || (options?.showDefaultModel ? "default model" : ""),
+    target.effort ?? "",
+    target.args && target.args.length > 0 ? `args: ${target.args.join(" ")}` : "",
+    pendingTo ? `switching to ${pendingTo} after turn${waitingOn ? ` (${waitingOn})` : ""}` : "",
+  ]
+    .filter(Boolean)
+    .join(" · ");
 }
 
 export function roleWords(member: Pick<MemberView, "role" | "tier">): string {
@@ -480,10 +422,10 @@ export const SLOT_INSTANCES_MOST = 5;
 export function expandInstanceNames(baseName: string, count: number, taken: readonly string[]): string[] {
   const cleanBase = baseName.trim() || "m";
   const wanted = Math.max(1, Math.min(SLOT_INSTANCES_MOST, Math.floor(count)));
-  if (wanted === 1) {
+  const used = new Set(taken);
+  if (wanted === 1 && !used.has(cleanBase)) {
     return [cleanBase];
   }
-  const used = new Set(taken);
   const out: string[] = [];
   const numbered = /^([a-z][a-z0-9-]*?[a-z-])(\d+)$/.exec(cleanBase) ?? /^([a-z]+)(\d+)$/.exec(cleanBase);
   if (numbered) {

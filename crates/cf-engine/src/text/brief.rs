@@ -1,4 +1,4 @@
-//! Role brief assembly (`roles/*.md`), the staffed roles a coordinator is told of, and the user's
+//! Role brief assembly (`roles/*.md`), the roles a coordinator may delegate to, and the user's
 //! global rules.
 
 use cf_proto::MemberRole;
@@ -17,45 +17,39 @@ pub(super) fn route(channel: Channel) -> &'static str {
 /// Builds a member's standing role brief for its exact transport (`Channel::Cli` or `Channel::Mcp`).
 ///
 /// Each role file opens with its own `You are **@{name}**` line and may hold `{name}`, `{ask}` and
-/// `{commands}`. The Chief's file includes `{route}` and is followed by the staffed roles and commands. Task takers get the
-/// shared workflow (`roles/shared-taking.md`). Every brief then includes the shared rule common to
-/// all roles (`roles/shared-all.md`) and ends with the sub-agent rule.
-pub fn role_brief(name: &str, role: MemberRole, held: &[MemberRole], channel: Channel) -> String {
-    role_brief_for_capabilities(name, role, held, channel, false, false)
+/// `{commands}`. The Chief's file includes `{route}` and is followed by the roles it may delegate to
+/// and its commands. Task takers get the shared workflow (`roles/shared-taking.md`). Every brief then
+/// includes the shared rule common to all roles (`roles/shared-all.md`) and ends with the sub-agent
+/// rule.
+///
+/// It says nothing of who is on the team now: most harnesses keep it for as long as they run, while
+/// the team changes. That is told apart (`team_now_body`, `team_changed_body`).
+pub fn role_brief(name: &str, role: MemberRole, channel: Channel) -> String {
+    role_brief_for_capabilities(name, role, channel, false, false)
 }
 
 /// Builds a member's standing role brief for its exact transport (`Channel::Cli` or `Channel::Mcp`),
-/// conditionally including the `browser` command when `browser_enabled` is `true` and `role` is not
-/// `Counsel`.
-pub fn role_brief_for(
-    name: &str,
-    role: MemberRole,
-    held: &[MemberRole],
-    channel: Channel,
-    browser_enabled: bool,
-) -> String {
-    role_brief_for_capabilities(name, role, held, channel, browser_enabled, false)
+/// including the `browser` command when `browser_enabled` is `true`.
+pub fn role_brief_for(name: &str, role: MemberRole, channel: Channel, browser_enabled: bool) -> String {
+    role_brief_for_capabilities(name, role, channel, browser_enabled, false)
 }
 
 /// Builds a member's standing role brief for its exact transport (`Channel::Cli` or `Channel::Mcp`),
-/// conditionally including `browser` and/or `desktop` commands strictly when enabled and `role` is
-/// not `Counsel`.
+/// including the `browser` and/or `desktop` commands strictly when enabled.
 pub fn role_brief_for_capabilities(
     name: &str,
     role: MemberRole,
-    held: &[MemberRole],
     channel: Channel,
     browser_enabled: bool,
     computer_enabled: bool,
 ) -> String {
-    task_role_brief(name, role, held, channel, browser_enabled, computer_enabled, false)
+    task_role_brief(name, role, channel, browser_enabled, computer_enabled, false)
 }
 
 /// Applies the task's visibility rules to both launch and live role briefs.
 pub fn task_role_brief(
     name: &str,
     role: MemberRole,
-    held: &[MemberRole],
     channel: Channel,
     browser_enabled: bool,
     computer_enabled: bool,
@@ -66,7 +60,10 @@ pub fn task_role_brief(
             Channel::Cli => r#"run `cf4 ask "<question>"`"#,
             Channel::Mcp => "call the board's `ask` tool",
         },
-        available_roles: available_roles(held),
+        available_roles: available_roles(match channel {
+            Channel::Cli => "`cf4 board`",
+            Channel::Mcp => "`board_show`",
+        }),
         route: route(channel),
         commands: render_task_commands(role, channel, browser_enabled, computer_enabled, blind_task),
         guard: match channel {
@@ -151,20 +148,19 @@ fn role_template(role: MemberRole) -> &'static str {
     }
 }
 
-fn available_roles(held: &[MemberRole]) -> String {
-    let lines: Vec<String> = MemberRole::TAKING
-        .into_iter()
-        .filter(|available| held.iter().any(|h| h.effective() == *available))
-        .map(|available| format!("- {}", role_description(available)))
-        .collect();
-    if lines.is_empty() {
-        NO_AVAILABLE_ROLES.to_owned()
-    } else {
-        lines.join("\n")
+/// Every role that takes tasks, whoever is staffed, and where to see who is: `board`, the reader's
+/// own command for it.
+fn available_roles(board: &str) -> String {
+    let mut section = format!(
+        "Delegate only to roles currently staffed on your team (shown in team updates or {board}); if none are \
+         staffed, handle work directly."
+    );
+    for role in MemberRole::TAKING {
+        section.push_str("\n- ");
+        section.push_str(role_description(role));
     }
+    section
 }
-
-const NO_AVAILABLE_ROLES: &str = "No delegatable team roles are staffed yet — handle work directly.";
 
 fn role_description(role: MemberRole) -> &'static str {
     match role {
@@ -203,11 +199,7 @@ fn built_in_role_prompt(role: MemberRole) -> String {
     let parts = Parts {
         route: route(Channel::Mcp),
         ask: "use the board's `ask` command (`ask` tool or `cf4 ask`)",
-        available_roles: format!(
-            "[Only the roles staffed in this project; with none: \"{}\"]\n{}",
-            NO_AVAILABLE_ROLES,
-            available_roles(&MemberRole::ALL)
-        ),
+        available_roles: available_roles("`board_show` / `cf4 board`"),
         commands: "[This role's board commands: MCP tools or `cf4` commands, whichever its harness is given.]"
             .to_owned(),
         guard: "- If a team member's own sub-agent started you (your prompt did not come from the user or the board), \

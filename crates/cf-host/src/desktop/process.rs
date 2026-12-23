@@ -1054,7 +1054,10 @@ pub struct SupervisedWorker {
     pub record: OwnedDesktopProcessRecord,
 }
 
-/// Ensures a private host-owned directory exists with `0o700` permissions on Unix.
+/// Ensures a private host-owned directory exists with `0o700` permissions on Unix and a protected
+/// owner-only DACL (`current user`, `SYSTEM`, `Administrators`) on Windows so `agent-desktop`
+/// accepts `AGENT_DESKTOP_HOME` even when `%USERPROFILE%` / `%TEMP%` carries inherited group ACEs
+/// (such as `CodexSandboxUsers`).
 pub fn ensure_private_dir(path: &Path) -> std::io::Result<()> {
     let mut builder = std::fs::DirBuilder::new();
     builder.recursive(true);
@@ -1074,6 +1077,10 @@ pub fn ensure_private_dir(path: &Path) -> std::io::Result<()> {
         if meta.permissions().mode() & 0o077 != 0 {
             std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700))?;
         }
+    }
+    #[cfg(windows)]
+    {
+        crate::launch_files::make_folder(path)?;
     }
     Ok(())
 }

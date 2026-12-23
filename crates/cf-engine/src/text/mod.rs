@@ -161,9 +161,9 @@ mod tests {
 
     #[test]
     fn standard_cli_briefs_stay_compact() {
-        // Keep fully staffed CLI briefs within their alpha.48 byte budgets.
-        for (name, role, limit) in [("chief", MemberRole::Chief, 5_675), ("w1", MemberRole::Worker, 2_842)] {
-            let brief = role_brief(name, role, &MemberRole::ALL, Channel::Cli);
+        // Keep CLI briefs within their byte budgets.
+        for (name, role, limit) in [("chief", MemberRole::Chief, 5_792), ("w1", MemberRole::Worker, 2_959)] {
+            let brief = role_brief(name, role, Channel::Cli);
             assert!(brief.len() <= limit, "{name} brief is {} bytes", brief.len());
             println!("{name} brief is {} bytes", brief.len());
         }
@@ -173,8 +173,8 @@ mod tests {
     fn blind_briefs_describe_only_allowed_operations_and_options() {
         for channel in [Channel::Cli, Channel::Mcp] {
             for role in MemberRole::TAKING {
-                let brief = task_role_brief("m1", role, &[], channel, true, false, true);
-                for cmd in commands_for(role, true) {
+                let brief = task_role_brief("m1", role, channel, true, true, true);
+                for cmd in commands_for_capabilities(role, true, true) {
                     let name = match (channel, cmd.op) {
                         (Channel::Mcp, _) => cmd.op,
                         (Channel::Cli, "task_finish") => "cf4 task finish",
@@ -196,112 +196,96 @@ mod tests {
                     "supersedes",
                     "--section",
                     "--full",
-                    "request-login",
-                    "diagnose",
-                    "request login",
                 ] {
                     assert!(!brief.contains(denied), "unexpected {denied}: {brief}");
                 }
                 assert!(brief.contains("Read linked spec's neutral objective and criteria."), "{brief}");
-                assert!(brief.contains("Control the isolated CF4 browser."), "{brief}");
+                // A blind task's browser and desktop are the same as any other task's.
+                let informed = task_role_brief("m1", role, channel, true, true, false);
+                for tool in ["browser", "desktop"] {
+                    let line = |of: &str| {
+                        of.lines()
+                            .find(|line| {
+                                line.contains(&format!("`{tool}`")) || line.starts_with(&format!("- `cf4 {tool} "))
+                            })
+                            .map(str::to_owned)
+                    };
+                    assert!(line(&brief).is_some(), "{brief}");
+                    assert_eq!(line(&brief), line(&informed), "{role:?}/{channel:?}");
+                }
             }
         }
     }
 
-    /// Full rendered-prompt matrix covering every role × channel × team shape
+    /// Full rendered-prompt matrix covering every role × channel
     /// (`ARCH-20`, `ARCH-22`, `CCB-19`, single-interface A3).
     #[test]
     fn prompt_matrix_renders_cleanly_for_every_role_and_configuration() {
-        let team_shapes: &[(&str, &[MemberRole])] = &[
-            ("empty", &[]),
-            ("chief_only", &[MemberRole::Chief]),
-            (
-                "full_team_with_designer",
-                &[MemberRole::Chief, MemberRole::Worker, MemberRole::Reviewer, MemberRole::Designer],
-            ),
-        ];
         let all_roles = [MemberRole::Chief, MemberRole::Counsel].into_iter().chain(MemberRole::TAKING.iter().copied());
         for role in all_roles {
             for channel in [Channel::Cli, Channel::Mcp] {
-                for &(shape, held) in team_shapes {
-                    let handle = match role {
-                        MemberRole::Chief => "chief",
-                        other => other.word(),
-                    };
-                    let rendered = role_brief(handle, role, held, channel);
-                    assert!(!rendered.is_empty(), "{role:?}/{channel:?}/{shape}");
-                    assert!(rendered.contains(&format!("@{handle}")), "{role:?} missing @{handle}:\n{rendered}");
-                    for bad in [
-                        "{",
-                        "}",
-                        "in one line",
-                        "one task at a time",
-                        "cf4 say you",
-                        "cf4 role brief",
-                        "or the person",
-                    ] {
+                let handle = match role {
+                    MemberRole::Chief => "chief",
+                    other => other.word(),
+                };
+                let rendered = role_brief(handle, role, channel);
+                assert!(!rendered.is_empty(), "{role:?}/{channel:?}");
+                assert!(rendered.contains(&format!("@{handle}")), "{role:?} missing @{handle}:\n{rendered}");
+                for bad in
+                    ["{", "}", "in one line", "one task at a time", "cf4 say you", "cf4 role brief", "or the person"]
+                {
+                    assert!(!rendered.contains(bad), "{role:?}/{channel:?} contained {bad:?}:\n{rendered}");
+                }
+                // Single-interface guarantee (A3): CLI briefs never mention `cf-board`
+                // MCP; MCP briefs never tell the agent to run `cf4 ` commands.
+                match channel {
+                    Channel::Cli => {
                         assert!(
-                            !rendered.contains(bad),
-                            "{role:?}/{channel:?} ({shape}) contained {bad:?}:\n{rendered}"
+                            !rendered.contains("cf-board") && !rendered.contains("inbox_read"),
+                            "{role:?} CLI brief leaked MCP:\n{rendered}"
+                        );
+                        assert!(
+                            rendered.contains("cf4 inbox") && rendered.contains("--file <path>"),
+                            "{role:?} CLI brief missing cf4/stdin guidance:\n{rendered}"
                         );
                     }
-                    // Single-interface guarantee (A3): CLI briefs never mention `cf-board`
-                    // MCP; MCP briefs never tell the agent to run `cf4 ` commands.
-                    match channel {
-                        Channel::Cli => {
+                    Channel::Mcp => {
+                        assert!(!rendered.contains("cf4 "), "{role:?} MCP brief leaked CLI command:\n{rendered}");
+                        for cli_flag in ["--find", "--recheck", "--section", "--full", "--memory", "--after"] {
                             assert!(
-                                !rendered.contains("cf-board") && !rendered.contains("inbox_read"),
-                                "{role:?} CLI brief leaked MCP:\n{rendered}"
-                            );
-                            assert!(
-                                rendered.contains("cf4 inbox") && rendered.contains("--file <path>"),
-                                "{role:?} CLI brief missing cf4/stdin guidance:\n{rendered}"
+                                !rendered.contains(cli_flag),
+                                "{role:?} MCP brief leaked CLI flag {cli_flag:?}:\n{rendered}"
                             );
                         }
-                        Channel::Mcp => {
-                            assert!(!rendered.contains("cf4 "), "{role:?} MCP brief leaked CLI command:\n{rendered}");
-                            for cli_flag in ["--find", "--recheck", "--section", "--full", "--memory", "--after"] {
-                                assert!(
-                                    !rendered.contains(cli_flag),
-                                    "{role:?} MCP brief leaked CLI flag {cli_flag:?}:\n{rendered}"
-                                );
-                            }
-                            assert!(
-                                rendered.contains("`inbox_read`"),
-                                "{role:?} MCP brief missing inbox_read:\n{rendered}"
-                            );
-                        }
-                    }
-                    // Role-specific forbidden phrases (`CCB-19`).
-                    if role.takes_tasks() {
                         assert!(
-                            !rendered.contains("the person"),
-                            "{role:?} must not mention 'the person':\n{rendered}"
+                            rendered.contains("`inbox_read`"),
+                            "{role:?} MCP brief missing inbox_read:\n{rendered}"
                         );
                     }
-                    if role == MemberRole::Counsel {
-                        assert!(
-                            !rendered.contains("`ask`") && !rendered.contains("cf4 ask"),
-                            "counsel must not be given ask:\n{rendered}"
-                        );
-                        assert!(
-                            rendered.contains(COUNSEL_NEVER_MODIFIES) && !rendered.contains("Remain read-only"),
-                            "counsel must never modify the project:\n{rendered}"
-                        );
-                    }
-                    // No role is given a shared-folder or Git rule (the shared paragraph is gone).
+                }
+                // Role-specific forbidden phrases (`CCB-19`).
+                if role.takes_tasks() {
+                    assert!(!rendered.contains("the person"), "{role:?} must not mention 'the person':\n{rendered}");
+                }
+                if role == MemberRole::Counsel {
                     assert!(
-                        !rendered.contains("## Shared folder") && !rendered.to_lowercase().contains("git"),
-                        "{role:?} ({shape}) holds a folder or Git rule:\n{rendered}"
+                        !rendered.contains("`ask`") && !rendered.contains("cf4 ask"),
+                        "counsel must not be given ask:\n{rendered}"
                     );
-                    if role.coordinates() {
-                        assert!(
-                            !rendered.contains("yourself or with"),
-                            "{role:?} said 'yourself or with':\n{rendered}"
-                        );
-                        let rule_pos = rendered.find("\n\n## How you work").expect("missing How you work");
-                        assert!(rule_pos < rendered.find("## Commands").unwrap(), "{rendered}");
-                    }
+                    assert!(
+                        rendered.contains(COUNSEL_NEVER_MODIFIES) && !rendered.contains("Remain read-only"),
+                        "counsel must never modify the project:\n{rendered}"
+                    );
+                }
+                // No role is given a shared-folder or Git rule (the shared paragraph is gone).
+                assert!(
+                    !rendered.contains("## Shared folder") && !rendered.to_lowercase().contains("git"),
+                    "{role:?} holds a folder or Git rule:\n{rendered}"
+                );
+                if role.coordinates() {
+                    assert!(!rendered.contains("yourself or with"), "{role:?} said 'yourself or with':\n{rendered}");
+                    let rule_pos = rendered.find("\n\n## How you work").expect("missing How you work");
+                    assert!(rule_pos < rendered.find("## Commands").unwrap(), "{rendered}");
                 }
             }
         }
@@ -489,7 +473,17 @@ mod tests {
 
     #[test]
     fn member_commands_match_the_role_visibility_matrix() {
-        let common = ["inbox_read", "role_read", "task_show", "say", "memory_search", "spec_list", "spec_get"];
+        let common = [
+            "inbox_read",
+            "role_read",
+            "task_show",
+            "say",
+            "memory_search",
+            "spec_list",
+            "spec_get",
+            "browser",
+            "desktop",
+        ];
         let standing = ["board_show", "history"];
         let counsel = ["messages_log", "message_revise"];
         let chief = [
@@ -505,7 +499,7 @@ mod tests {
             "spec_accept",
             "spec_link",
         ];
-        let contributors = ["ask", "memory_save", "memory_withdraw", "browser", "desktop"];
+        let contributors = ["ask", "memory_save", "memory_withdraw"];
         let mut all = std::collections::BTreeSet::new();
         for role in MemberRole::ALL {
             let mut expected = common.to_vec();
@@ -535,10 +529,9 @@ mod tests {
 
     #[test]
     fn coordinators_route_by_their_commands_and_handovers_mention_an_open_terminal_message() {
-        let held = &[MemberRole::Chief, MemberRole::Worker];
         for channel in [Channel::Cli, Channel::Mcp] {
             let role = MemberRole::Chief;
-            let brief = role_brief("c1", role, held, channel);
+            let brief = role_brief("c1", role, channel);
             assert!(brief.contains(&render_commands(role, channel)), "{brief}");
             for gone in ["at most 5", "FIFO", "~3 rounds", "Nearest non-critical", "## Team & routing"] {
                 assert!(!brief.contains(gone), "{role:?}/{channel:?} holds {gone:?}:\n{brief}");
@@ -547,9 +540,9 @@ mod tests {
         }
         // A coordinator routes by role and tier, and continues by --after: only the person names a
         // member (`TEAM-4`), and no backup command is left.
-        let cli = role_brief("chief", MemberRole::Chief, held, Channel::Cli);
+        let cli = role_brief("chief", MemberRole::Chief, Channel::Cli);
         assert!(cli.contains("[--tier <t>] [--role <r>] [--needs <T-12,T-19>] [--after <T-n>]"), "{cli}");
-        let mcp = role_brief("chief", MemberRole::Chief, held, Channel::Mcp);
+        let mcp = role_brief("chief", MemberRole::Chief, Channel::Mcp);
         assert!(cli.contains("Link tasks before dispatch"));
         assert!(cli.contains("Reuse sessions via `--after`"));
         assert!(mcp.contains("Reuse sessions via `after`"));
@@ -697,9 +690,9 @@ mod tests {
         add("started_again_body", started_again_body("T-1"));
         add("ended_at_start_body", ended_at_start_body("npm test"));
         let lines = ["+ @w2: worker (standard) on pi".to_owned(), "- @r1: reviewer (light) on codex".to_owned()];
-        add("team_changed_body", team_changed_body(&lines, Some(&[MemberRole::Chief, MemberRole::Worker])));
+        add("team_changed_body", team_changed_body(&lines, Some(&[MemberRole::Worker]), true));
         let team = ["@chief: chief on claude".to_owned(), "@w2: worker (standard) on pi".to_owned()];
-        add("team_now_body", team_now_body(&team, Some(&[MemberRole::Chief, MemberRole::Worker])));
+        add("team_now_body", team_now_body(&team, Some(&[]), false));
         for role in [MemberRole::Chief, MemberRole::Counsel] {
             for (by, brief) in
                 [(CutBy::Host, None), (CutBy::Person, Some(("m-1", "the user", "do it"))), (CutBy::Switch, None)]
@@ -804,11 +797,10 @@ mod tests {
 
     /// Every role's brief, in both channels.
     fn every_brief() -> Vec<(MemberRole, Channel, String)> {
-        let held = &[MemberRole::Chief, MemberRole::Worker, MemberRole::Designer];
         let mut briefs = Vec::new();
         for role in MemberRole::ALL {
             for channel in [Channel::Cli, Channel::Mcp] {
-                briefs.push((role, channel, role_brief("m1", role, held, channel)));
+                briefs.push((role, channel, role_brief("m1", role, channel)));
             }
         }
         briefs
@@ -893,7 +885,7 @@ mod tests {
     /// One block or the other alone: only its own heading and tags.
     #[test]
     fn global_rules_for_all_roles_or_one_role_alone_leave_the_other_out() {
-        let brief = role_brief("w1", MemberRole::Worker, &[MemberRole::Worker], Channel::Cli);
+        let brief = role_brief("w1", MemberRole::Worker, Channel::Cli);
         let all_only = with_global_rules(brief.clone(), MemberRole::Worker, "  Use British spelling.\n", "");
         assert_eq!(
             all_only.strip_prefix(brief.as_str()).unwrap(),
@@ -1203,7 +1195,7 @@ mod tests {
         }
         // Both Architect and legacy Advisor resolve to the single unified Architect / Advisor brief.
         for role in [MemberRole::Architect, MemberRole::Advisor] {
-            let brief = role_brief("ad1", role, &[], Channel::Cli);
+            let brief = role_brief("ad1", role, Channel::Cli);
             for kept in [
                 "You are **@ad1**, an Architect / Advisor on this project.",
                 "Research independently.",
@@ -1218,7 +1210,7 @@ mod tests {
     #[test]
     fn chief_delegates_directly_and_reviews_done_results() {
         for channel in [Channel::Cli, Channel::Mcp] {
-            let brief = role_brief("chief", MemberRole::Chief, &MemberRole::ALL, channel);
+            let brief = role_brief("chief", MemberRole::Chief, channel);
             for phrase in [
                 "Handle simple, low-risk work directly",
                 "Give each feature, tests included, to one Worker or Frontend end to end.",
@@ -1227,7 +1219,8 @@ mod tests {
                 "Use critical when a mistake would be costly or the work is unusually hard.",
                 "Point informed tasks to spec sections and memory IDs without copying the spec",
                 "Give blind tasks neutral criteria and spec slugs only.",
-                "Linked tasks contribute memory automatically. Save only new lessons",
+                "Linked tasks contribute memory automatically. Save only new lessons, one per entry",
+                "Before deleting data that cannot be recreated, tell the user so and wait for their OK.",
                 "Withdraw or supersede entries the work made wrong.",
                 "Follow non-trivial work with a blind review",
                 "Add a Tester only for risks their tests cannot cover.",
@@ -1241,16 +1234,11 @@ mod tests {
         }
     }
 
-    /// A coordinator's read may bring one member's notes and result on one task together; every
-    /// other role reads one message a turn.
+    /// Any member's read may bring the notes on one task together (`T-415`).
     #[test]
-    fn approved_inbox_help_tells_coordinators_of_grouped_reads() {
+    fn approved_inbox_help_tells_every_role_of_grouped_reads() {
         for role in MemberRole::ALL {
-            let what = if role.coordinates() {
-                "Read once per turn. Notes and result may be grouped by task."
-            } else {
-                "Read one message per turn."
-            };
+            let what = "Read once per turn. Notes and result may be grouped by task.";
             for (channel, how) in [(Channel::Cli, "cf4 inbox"), (Channel::Mcp, "inbox_read")] {
                 let commands = render_commands(role, channel);
                 assert_eq!(commands.lines().next(), Some(format!("- `{how}` — {what}").as_str()), "{role:?}");
@@ -1271,48 +1259,59 @@ mod tests {
         }
     }
 
-    const CHIEF_ALONE: &str = "No delegatable team roles are staffed yet — handle work directly.";
-
+    /// The Chief is told of every role it may delegate to, and where to see which are staffed:
+    /// never which are, as the team changes under a brief its harness keeps.
     #[test]
-    fn approved_available_roles_name_only_the_staffed_roles_with_their_descriptions() {
-        let approved = [
-            "- Worker — Implementation, fixes, integration and docs.",
-            "- Frontend — UI design and implementation.",
-            "- Architect / Advisor — Research and advice are read-only by default. Writes design files only when asked.",
-            "- Reviewer — Independent code and spec review.",
-            "- Tester — Integration, regression and verification.",
-            "- Image Designer — Native image generation from briefs and references.",
-        ];
-        let (worker, architect, tester) = (approved[0], approved[2], approved[4]);
-        let full = approved.join("\n");
-        let some = [worker, architect, tester].join("\n");
-        use MemberRole::{Advisor, Architect, Chief, Counsel, Tester, Worker};
-        let teams: [(&[MemberRole], String); 5] = [
-            (&MemberRole::ALL, full),
-            (&[Chief, Worker, Advisor, Tester], some.clone()),
-            (&[Chief, Worker, Architect, Advisor, Tester], some),
-            (&[Chief, Counsel], CHIEF_ALONE.to_owned()),
-            (&[Chief], CHIEF_ALONE.to_owned()),
-        ];
-        let role = Chief;
-        for (held, told) in &teams {
-            for channel in [Channel::Cli, Channel::Mcp] {
-                let brief = role_brief("c1", role, held, channel);
-                assert_eq!(
-                    section(&brief, "## Available roles"),
-                    Some(format!("## Available roles\n{told}")),
-                    "{role:?}/{channel:?} of {held:?}:\n{brief}"
-                );
-            }
+    fn approved_available_roles_are_every_role_and_where_to_see_who_is_staffed() {
+        let told = |board: &str| {
+            format!(
+                "## Available roles\n\
+                 Delegate only to roles currently staffed on your team (shown in team updates or {board}); if none \
+                 are staffed, handle work directly.\n\
+                 - Worker — Implementation, fixes, integration and docs.\n\
+                 - Frontend — UI design and implementation.\n\
+                 - Architect / Advisor — Research and advice are read-only by default. Writes design files only when \
+                 asked.\n\
+                 - Reviewer — Independent code and spec review.\n\
+                 - Tester — Integration, regression and verification.\n\
+                 - Image Designer — Native image generation from briefs and references."
+            )
+        };
+        let preview = built_in_role_prompts().roles.into_iter().find(|rules| rules.role == MemberRole::Chief);
+        for (prompt, board) in [
+            (role_brief("c1", MemberRole::Chief, Channel::Cli), "`cf4 board`"),
+            (role_brief("c1", MemberRole::Chief, Channel::Mcp), "`board_show`"),
+            (preview.unwrap().text, "`board_show` / `cf4 board`"),
+        ] {
+            assert_eq!(section(&prompt, "## Available roles"), Some(told(board)), "{prompt}");
         }
+    }
+
+    /// The team news names the roles staffed where it is given them, says so where there are none,
+    /// and tells of the brief only where it changed.
+    #[test]
+    fn approved_team_news_names_the_staffed_roles_and_a_changed_brief_apart() {
+        let lines = ["+ @w1: worker (standard)".to_owned()];
+        let changed = "The team changed since you last saw it:\n+ @w1: worker (standard)";
+        let staffed = "Staffed delegatable roles now: architect, worker.";
+        let none = "No delegatable roles are staffed right now — handle work directly.";
+        let brief = "Your role brief changed: read it again.";
+        let two = [MemberRole::Architect, MemberRole::Worker];
+        assert_eq!(team_changed_body(&lines, None, false), changed);
+        assert_eq!(team_changed_body(&lines, Some(&two), false), format!("{changed}\n{staffed}"));
+        assert_eq!(team_changed_body(&lines, Some(&[]), false), format!("{changed}\n{none}"));
+        assert_eq!(team_changed_body(&lines, None, true), format!("{changed}\n{brief}"));
+        let now = "Your team as it stands:\n@chief: chief";
+        let team = ["@chief: chief".to_owned()];
+        assert_eq!(team_now_body(&team, Some(&[]), true), format!("{now}\n{none}\n{brief}"));
+        assert_eq!(team_now_body(&team, Some(&two), false), format!("{now}\n{staffed}"));
     }
 
     #[test]
     fn approved_task_taking_roles_open_with_their_prompt_then_the_shared_workflow() {
-        let held = [MemberRole::Chief, MemberRole::Worker];
         for role in MemberRole::TAKING {
             for channel in [Channel::Cli, Channel::Mcp] {
-                let brief = role_brief("m1", role, &held, channel);
+                let brief = role_brief("m1", role, channel);
                 let blocked = format!(
                     "\n- When blocked or in need of a decision, {} and end your turn.\n",
                     expected_ask(channel)
@@ -1320,8 +1319,9 @@ mod tests {
                 assert_eq!(brief.matches(&blocked).count(), 1, "{role:?}/{channel:?}:\n{brief}");
                 assert!(
                     brief.contains(
-                        "\n\n## Workflow\n- Read your inbox when notified, one message per turn. Act on it and end \
-                         your turn.\n"
+                        "\n\n## Workflow\n- Read your inbox when notified. Read every note, then act. The latest \
+                         wins. End your turn.\n- The board tells you when a new message waits: then stop at \
+                         a safe step and end your turn, so that you can read it.\n"
                     ),
                     "{role:?}/{channel:?}:\n{brief}"
                 );
@@ -1331,15 +1331,15 @@ mod tests {
             }
         }
         for role in [MemberRole::Worker, MemberRole::Frontend] {
-            let brief = role_brief("m1", role, &[], Channel::Cli);
+            let brief = role_brief("m1", role, Channel::Cli);
             assert!(brief.contains("- Own implementation and tests. Run targeted checks as you work and the full checks once at the end, unless the brief names another verifier."), "{brief}");
         }
-        let reviewer = role_brief("r1", MemberRole::Reviewer, &[], Channel::Cli);
+        let reviewer = role_brief("r1", MemberRole::Reviewer, Channel::Cli);
         assert!(reviewer.contains("Run slow suites only to reproduce a specific suspected issue."));
         assert!(reviewer.contains(
             "Check every requirement against code and tests, then look for failures and regressions beyond it."
         ));
-        let tester = role_brief("t1", MemberRole::Tester, &[], Channel::Cli);
+        let tester = role_brief("t1", MemberRole::Tester, Channel::Cli);
         assert!(tester.contains("Coordinate full verification of the final code."));
         assert!(tester.contains("Start when the interface is testable."));
     }
@@ -1350,7 +1350,7 @@ mod tests {
         let preview = built_in_role_prompts().roles.into_iter().find(|rules| rules.role == MemberRole::Designer);
         let mut prompts = vec![(BUILT_IN_NAME, preview.unwrap().text)];
         for channel in [Channel::Cli, Channel::Mcp] {
-            prompts.push(("img", role_brief("img", MemberRole::Designer, &[], channel)));
+            prompts.push(("img", role_brief("img", MemberRole::Designer, channel)));
         }
         for (name, prompt) in prompts {
             assert!(prompt.starts_with(&format!("You are **@{name}**, the Image Designer")), "{prompt}");
@@ -1375,12 +1375,11 @@ mod tests {
 
     #[test]
     fn approved_briefs_are_concise_and_reports_lead_with_the_outcome() {
-        let held = [MemberRole::Chief, MemberRole::Worker];
         let previews = built_in_role_prompts().roles;
         for role in MemberRole::ALL {
             let mut prompts = vec![previews.iter().find(|rules| rules.role == role).unwrap().text.clone()];
             for channel in [Channel::Cli, Channel::Mcp] {
-                prompts.push(role_brief("m1", role, &held, channel));
+                prompts.push(role_brief("m1", role, channel));
             }
             let coordinates = matches!(role, MemberRole::Chief);
             for prompt in prompts {
@@ -1396,7 +1395,7 @@ mod tests {
                 assert_eq!(prompt.matches(FINISH_BULLET).count(), finishes, "{role:?}:\n{prompt}");
                 for cue in [
                     "On informed tasks, use attached context first",
-                    "Save a reusable lesson once",
+                    "Save one reusable lesson per entry",
                     "which conventions deserve project-wide memory.",
                 ] {
                     assert_eq!(prompt.matches(cue).count(), finishes, "{role:?}:\n{prompt}");
@@ -1435,8 +1434,7 @@ mod tests {
         let preview = built.roles.iter().find(|rules| rules.role == MemberRole::Counsel).unwrap().text.clone();
         let mut prompts = vec![(BUILT_IN_NAME, None, preview)];
         for channel in [Channel::Cli, Channel::Mcp] {
-            let held = [MemberRole::Chief, MemberRole::Counsel];
-            prompts.push(("c1", Some(channel), role_brief("c1", MemberRole::Counsel, &held, channel)));
+            prompts.push(("c1", Some(channel), role_brief("c1", MemberRole::Counsel, channel)));
         }
         for (name, channel, prompt) in prompts {
             assert!(
@@ -1520,12 +1518,13 @@ mod tests {
                 }
             }
             assert_eq!(text.contains(NEUTRAL_ASK), role.asks_on_board_only(), "{role:?}:\n{text}");
-            for channel in [Channel::Cli, Channel::Mcp] {
+            for (channel, board) in [(Channel::Cli, "`cf4 board`"), (Channel::Mcp, "`board_show`")] {
                 let text = text
+                    .replace("`board_show` / `cf4 board`", board)
                     .replace(NEUTRAL_ASK, expected_ask(channel))
                     .replace(NEUTRAL_GUARD, guard(channel))
                     .replace(brief::route(Channel::Mcp), brief::route(channel));
-                let brief = role_brief(BUILT_IN_NAME, role, &MemberRole::ALL, channel);
+                let brief = role_brief(BUILT_IN_NAME, role, channel);
                 let mut expected_headings = headings(&text);
                 let sub_agents_at = expected_headings.iter().position(|h| *h == "## Sub-agents").unwrap();
                 expected_headings.insert(sub_agents_at, "## Facts & evidence");
@@ -1542,21 +1541,14 @@ mod tests {
     }
 
     /// What a Settings preview says in brackets, where a real brief has what its project, member or
-    /// channel makes of it: the staffed roles (and what is said with none), the commands.
+    /// channel makes of it: the commands.
     #[test]
     fn approved_previews_say_in_brackets_what_differs_in_a_real_brief() {
         for rules in built_in_role_prompts().roles {
             let (role, text) = (rules.role, rules.text.as_str());
             let bracketed: Vec<&str> = text.lines().filter(|line| line.starts_with('[')).collect();
-            let commands =
-                "[This role's board commands: MCP tools or `cf4` commands, whichever its harness is given.]".to_owned();
-            let expected = if role.coordinates() {
-                let alone = CHIEF_ALONE;
-                vec![format!("[Only the roles staffed in this project; with none: \"{alone}\"]"), commands]
-            } else {
-                vec![commands]
-            };
-            assert_eq!(bracketed, expected, "{role:?}:\n{text}");
+            let commands = "[This role's board commands: MCP tools or `cf4` commands, whichever its harness is given.]";
+            assert_eq!(bracketed, [commands], "{role:?}:\n{text}");
         }
     }
 
@@ -1802,7 +1794,7 @@ mod tests {
         let mut surfaces = vec![("architect.md", source), ("settings_preview", preview)];
         for role in [MemberRole::Architect, MemberRole::Advisor] {
             for channel in [Channel::Cli, Channel::Mcp] {
-                surfaces.push(("rendered", role_brief("ar1", role, &[], channel)));
+                surfaces.push(("rendered", role_brief("ar1", role, channel)));
             }
         }
         for (label, text) in surfaces {
@@ -1820,7 +1812,7 @@ mod tests {
             );
         }
         // Coordinator `Available roles` summary stays in sync.
-        let coord = role_brief("chief", MemberRole::Chief, &[MemberRole::Chief, MemberRole::Architect], Channel::Cli);
+        let coord = role_brief("chief", MemberRole::Chief, Channel::Cli);
         let available = section(&coord, "## Available roles").expect("Available roles section");
         assert!(
             available.contains("read-only by default") && available.contains("Writes design files only when asked"),
@@ -1836,11 +1828,10 @@ mod tests {
         const SAVE_CUE: &str =
             "Save one lesson, stated first. Tasks see only about 200 characters. Exclude secrets and diagnostics.";
         const BROWSER_CLI: &str = "cf4 browser \
-            <open|inspect|click|fill|fill-fields|press|wait|select-tab|close-tab|close-session|request-login|diagnose> ...";
+            <open|inspect|screenshot|click|hover|scroll|fill|fill-fields|upload|download|press|wait|select-tab|close-tab|close-session|request-login|diagnose> ...";
         const BROWSER_WHAT: &str =
-            "Control the CF4 browser (isolated by default) or run diagnostics. For sign-in, request login, await the board note, then verify access with open and inspect.";
+            "Control the CF4 browser (isolated by default) or run diagnostics. Use it instead of your harness's own browser tools. For sign-in, request login, await the board note, then verify access with open and inspect.";
 
-        let held = &[MemberRole::Chief, MemberRole::Worker, MemberRole::Architect];
         let roles = [
             MemberRole::Chief,
             MemberRole::Worker,
@@ -1859,15 +1850,11 @@ mod tests {
                 let cmds_off = commands_for(role, false);
                 let cmds_on = commands_for(role, true);
                 assert!(!cmds_off.iter().any(|c| c.op == "browser"), "{role:?} off must omit browser");
-                if is_counsel {
-                    assert_eq!(cmds_on, cmds_off, "Counsel must never receive browser command");
-                } else {
-                    assert_eq!(cmds_on.len(), cmds_off.len() + 1, "{role:?} on must append exactly one browser entry");
-                    let last = cmds_on.last().unwrap();
-                    assert_eq!(last.op, "browser");
-                    assert_eq!(last.cli, BROWSER_CLI);
-                    assert_eq!(last.what, BROWSER_WHAT);
-                }
+                assert_eq!(cmds_on.len(), cmds_off.len() + 1, "{role:?} on must append exactly one browser entry");
+                let last = cmds_on.last().unwrap();
+                assert_eq!(last.op, "browser");
+                assert_eq!(last.cli, BROWSER_CLI);
+                assert_eq!(last.what, BROWSER_WHAT);
             }
 
             for channel in [Channel::Cli, Channel::Mcp] {
@@ -1877,13 +1864,13 @@ mod tests {
                     "{role:?}/{channel:?}"
                 );
                 assert_eq!(
-                    role_brief("m1", role, held, channel),
-                    role_brief_for("m1", role, held, channel, false),
+                    role_brief("m1", role, channel),
+                    role_brief_for("m1", role, channel, false),
                     "{role:?}/{channel:?}"
                 );
 
                 for browser_enabled in [false, true] {
-                    let brief = role_brief_for("m1", role, held, channel, browser_enabled);
+                    let brief = role_brief_for("m1", role, channel, browser_enabled);
                     // Memory cues: search once for every role; save once for non-Counsel, zero for Counsel.
                     assert_eq!(
                         brief.matches(SEARCH_CUE).count(),
@@ -1923,19 +1910,18 @@ mod tests {
                     }
 
                     // Browser command scoping & single-interface guarantee.
-                    let expect_browser = browser_enabled && !is_counsel;
                     let browser_line = match channel {
                         Channel::Cli => format!("- `{BROWSER_CLI}` — {BROWSER_WHAT}"),
                         Channel::Mcp => format!("- `browser` — {BROWSER_WHAT}"),
                     };
                     assert_eq!(
                         brief.matches(&browser_line).count(),
-                        usize::from(expect_browser),
+                        usize::from(browser_enabled),
                         "{role:?}/{channel:?}/browser={browser_enabled}:\n{brief}"
                     );
                     assert_eq!(
                         brief.contains(BROWSER_WHAT),
-                        expect_browser,
+                        browser_enabled,
                         "{role:?}/{channel:?}/browser={browser_enabled}:\n{brief}"
                     );
                     match channel {
@@ -1944,11 +1930,11 @@ mod tests {
                                 !brief.contains("cf-board") && !brief.contains("inbox_read"),
                                 "{role:?} CLI brief leaked MCP:\n{brief}"
                             );
-                            assert_eq!(brief.contains("cf4 browser"), expect_browser, "{role:?}:\n{brief}");
+                            assert_eq!(brief.contains("cf4 browser"), browser_enabled, "{role:?}:\n{brief}");
                         }
                         Channel::Mcp => {
                             assert!(!brief.contains("cf4 "), "{role:?} MCP brief leaked CLI:\n{brief}");
-                            assert_eq!(brief.contains("- `browser` — "), expect_browser, "{role:?}:\n{brief}");
+                            assert_eq!(brief.contains("- `browser` — "), browser_enabled, "{role:?}:\n{brief}");
                         }
                     }
                 }

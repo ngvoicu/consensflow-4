@@ -166,7 +166,7 @@ fn a_change_of_the_list_of_projects_is_announced_as_one() {
 }
 
 #[test]
-fn a_member_is_changed_and_runs_on_what_it_was_changed_to_from_its_next_start() {
+fn a_member_is_changed_and_runs_on_what_it_was_changed_to_from_its_next_task() {
     let scene = Scene::new(Door::TypedLine);
     let first = scene.o("first.txt");
     let second = scene.o("second.txt");
@@ -182,7 +182,7 @@ fn a_member_is_changed_and_runs_on_what_it_was_changed_to_from_its_next_start() 
     std::fs::write(&steps, format!("cf4 inbox > /dev/null; echo ran > {second}; cf4 task finish two\n")).unwrap();
     assert_eq!(
         scene.cf4(&["team", "change", "w1", "--harness", "scripted", "--model", "m-2", "--", &steps.to_string_lossy()]),
-        "w1 runs on scripted (m-2) from its next start.\n"
+        "w1 runs on scripted (m-2) from its next task. One it has begun goes on as it was started.\n"
     );
     let now = member_shown(&scene, "w1");
     assert_eq!((now.harness.as_str(), now.model.as_deref()), ("scripted", Some("m-2")));
@@ -247,7 +247,7 @@ fn a_project_is_started_with_its_staff_and_its_chief_at_once_or_not_at_all() {
 
     // All of it: the project, its members, and its Chief's terminal up with nothing sent to it.
     let started = start(vec![member("chief", Chief, "scripted"), member("w1", Worker, "scripted")], &folder);
-    let HostResponse::Board { reply } = started else { panic!("{started:?}") };
+    let HostResponse::Board { reply, .. } = started else { panic!("{started:?}") };
     let BoardReply::ProjectStarted { project, chief_failed, .. } = *reply else { panic!("{reply:?}") };
     assert_eq!((project.slug.as_str(), project.name.as_str()), ("fresh-start", "Fresh start"));
     assert_eq!(chief_failed, None);
@@ -279,7 +279,7 @@ fn a_project_is_started_with_its_staff_and_its_chief_at_once_or_not_at_all() {
     // `MPSF-02`: the same folder started again is another project beside the first, under a
     // short name of its own, with a Chief of the same name; the first keeps its staff.
     let again = start(vec![member("chief", Chief, "scripted")], &folder);
-    let HostResponse::Board { reply } = again else { panic!("{again:?}") };
+    let HostResponse::Board { reply, .. } = again else { panic!("{again:?}") };
     let BoardReply::ProjectStarted { project: second, .. } = *reply else { panic!("{reply:?}") };
     assert_eq!((second.slug.as_str(), second.dir.as_str()), ("fresh-start-2", project.dir.as_str()));
     assert_eq!(names("fresh-start"), ["chief", "w1"]);
@@ -304,7 +304,7 @@ fn the_harnesses_a_host_runs_are_listed_with_whether_each_is_installed() {
     let scene = Scene::new(Door::TypedLine);
     assert_eq!(scene.cf4(&["harnesses"]), "agy  installed\ncodex  installed\nother  installed\nscripted  installed\n");
     let listed = asked(&scene, cf_proto::BoardCall::Harnesses);
-    let HostResponse::Board { reply } = listed else { panic!("{listed:?}") };
+    let HostResponse::Board { reply, .. } = listed else { panic!("{listed:?}") };
     assert_eq!(
         *reply,
         BoardReply::Harnesses {
@@ -359,7 +359,7 @@ fn a_harness_lists_its_models_and_a_pick_it_does_not_list_is_refused() {
         "m-1 (m-1 low,high) · default · effort low, high\nm-2 (m-2 low,high) · effort low, high\nm-3\n"
     );
     let listed = asked(&scene, cf_proto::BoardCall::Models { harness: "scripted".to_owned(), refresh: false });
-    let HostResponse::Board { reply } = listed else { panic!("{listed:?}") };
+    let HostResponse::Board { reply, .. } = listed else { panic!("{listed:?}") };
     let BoardReply::Models { listing, read, .. } = *reply else { panic!("{reply:?}") };
     assert_eq!(listing.models.len(), 3);
     assert!(read.is_some());
@@ -525,7 +525,7 @@ fn a_member_changed_while_its_terminal_runs_says_what_that_terminal_was_started_
     change.extend(args.iter().map(String::as_str));
     assert_eq!(
         scene.cf4(&change),
-        "w1 runs on scripted (m-3) from its next start. The terminal it has now goes on as it was started.\n"
+        "w1 runs on scripted (m-3) from its next task. One it has begun goes on as it was started.\n"
     );
     let now = member_shown(&scene, "w1");
     assert!(now.running);
@@ -533,18 +533,20 @@ fn a_member_changed_while_its_terminal_runs_says_what_that_terminal_was_started_
     assert_eq!(now.started_on.as_deref(), Some("scripted"));
     let board = scene.cf4(&["board"]);
     assert!(
-        board.contains("w1  standard worker  scripted (m-3), from its next start; its terminal runs scripted  "),
+        board.contains("w1  standard worker  scripted (m-3), from its next task; its terminal runs scripted  "),
         "{board}"
     );
 
-    // Its next terminal is started on what it was changed to, and the board says only that.
+    // Its task was begun: the next terminal of it is started on what that began on, and the board
+    // still says both.
     scene.cf4(&["team", "stop", "w1"]);
     wait(10, "its terminal to be ended", || !member_shown(&scene, "w1").running);
     assert_eq!(member_shown(&scene, "w1").started_on, None);
     assert_eq!(scene.cf4(&["team", "start", "w1"]), "w1 is started.\n");
     let again = member_shown(&scene, "w1");
     assert!(again.running);
-    assert_eq!(again.started_on, None);
+    assert_eq!(again.model.as_deref(), Some("m-3"));
+    assert_eq!(again.started_on.as_deref(), Some("scripted"));
 }
 
 /// Project start requires a Chief and starts both standing seats.
@@ -600,7 +602,7 @@ fn a_project_starts_its_mandatory_chief_and_counsel() {
             specs: None,
         },
     );
-    let HostResponse::Board { reply } = started else { panic!("{started:?}") };
+    let HostResponse::Board { reply, .. } = started else { panic!("{started:?}") };
     let BoardReply::ProjectStarted { chief_failed, not_started, .. } = *reply else { panic!("{reply:?}") };
     assert_eq!((chief_failed, not_started), (None, Vec::new()));
     let cf4_raw = |args: &[&str]| {
