@@ -6,6 +6,10 @@
 //! disk: a harness that waits to be signed in says so itself (OSC 7501 `Blocked(Auth)`), and
 //! "Log in" is always there to use.
 
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
+
 use cf_base::env::Env;
 use cf_proto::HarnessReadiness;
 
@@ -71,9 +75,55 @@ pub fn probe_harness(env: &Env, program: &str) -> HarnessProbe {
     HarnessProbe { installed: true, version: None, readiness: HarnessReadiness::Unknown, detail: None }
 }
 
+/// How long a program may take to say its version: past it, a launch goes on without.
+const VERSION_BOUND: Duration = Duration::from_secs(2);
+/// How long what a program said is good for. The file at its path may only start another (a link,
+/// npm's shim), and says nothing of when that one changes.
+const VERSION_KEPT: Duration = Duration::from_secs(60);
+
+/// The last answers to `--version`, each with when it was given.
+static VERSIONS: Mutex<Vec<(PathBuf, Instant, String)>> = Mutex::new(Vec::new());
+
+/// What the program at `path` prints for `--version`. None where it fails or takes too long, which
+/// is not kept: the next launch asks again.
+pub(crate) fn version_said(env: &Env, path: &Path) -> Option<String> {
+    let versions = || VERSIONS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let kept = versions().iter().find(|(of, at, _)| of == path && at.elapsed() < VERSION_KEPT).cloned();
+    if let Some((_, _, said)) = kept {
+        return Some(said);
+    }
+    let done = crate::quota::program_at(env, path).arg("--version").printed_within(VERSION_BOUND).ok()??;
+    let said = done.success().then(|| String::from_utf8_lossy(&done.stdout).trim().to_owned())?;
+    let mut versions = versions();
+    versions.retain(|(of, at, _)| of != path && at.elapsed() < VERSION_KEPT);
+    versions.push((path.to_owned(), Instant::now(), said.clone()));
+    Some(said)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Asked once while its answer is kept; asked again where it failed or gave none.
+    #[cfg(unix)]
+    #[test]
+    fn a_programs_version_is_kept_and_a_failure_is_not() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let tmp = tempfile::tempdir().unwrap();
+        let env = Env::from_pairs([("PATH", "/usr/bin:/bin")]);
+        let program = tmp.path().join("claude");
+        let says = |script: &str| {
+            std::fs::write(&program, format!("#!/bin/sh\n{script}\n")).unwrap();
+            std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+        };
+        assert_eq!(version_said(&env, &program), None, "no such program");
+        says("echo '2.1.318 (Claude Code)'; exit 1");
+        assert_eq!(version_said(&env, &program), None, "it failed");
+        says("[ \"$1\" = --version ] && echo '2.1.357 (Claude Code)'");
+        assert_eq!(version_said(&env, &program).as_deref(), Some("2.1.357 (Claude Code)"));
+        says("exit 1");
+        assert_eq!(version_said(&env, &program).as_deref(), Some("2.1.357 (Claude Code)"), "kept");
+    }
 
     #[test]
     fn login_commands_come_from_each_harness_and_none_for_an_unknown_one() {

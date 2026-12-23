@@ -521,11 +521,16 @@ fn probe_env(env: &Env) -> impl Iterator<Item = (&std::ffi::OsStr, &std::ffi::Os
 
 fn program(env: &Env, name: &str) -> Option<cf_process::Program> {
     let path = cf_harness::resolve_executable(name, crate::found::program(env, name)?).ok()?;
+    Some(program_at(env, &path))
+}
+
+/// A harness's program at `path`, with none of a harness session's own variables, as a probe runs it.
+pub(crate) fn program_at(env: &Env, path: &Path) -> cf_process::Program {
     let mut command = cf_process::Program::new(path).clear_env();
     for (key, value) in probe_env(env) {
         command = command.env(key, value);
     }
-    Some(command.env("PATH", crate::found::programs_path(env)))
+    command.env("PATH", crate::found::programs_path(env))
 }
 
 const PROBE_LINE_LIMIT: usize = 256 * 1024;

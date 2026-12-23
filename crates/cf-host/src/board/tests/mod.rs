@@ -25,6 +25,8 @@ mod blocks;
 mod counsel;
 mod default_team;
 mod delivery;
+#[cfg(unix)]
+mod denied_prompts;
 mod diagnostics_scoping;
 mod error_streaks;
 mod external_sessions;

@@ -609,6 +609,19 @@ pub trait Harness: Send + Sync {
         let _ = caps;
         self.launch(member)
     }
+    /// [`Harness::launch_with_capabilities`] for the version installed here, where an adapter's
+    /// launch uses what only some versions have. `version` runs the program the launch will start
+    /// and gives what it prints for `--version`, or none: only an adapter that needs it asks, and
+    /// takes a version it cannot read for one that has none of it.
+    fn launch_on_installed(
+        &self,
+        member: &MemberLaunch<'_>,
+        caps: &capabilities::LaunchCapabilities,
+        version: &dyn Fn() -> Option<String>,
+    ) -> LaunchSpec {
+        let _ = version;
+        self.launch_with_capabilities(member, caps)
+    }
     /// Whether the board's MCP server is started in member mode for this harness, so that the
     /// host holds each run as unproven until that server shows it reaches the board. Honoured
     /// only for a harness with MCP support. Off unless an adapter opts in. How long the host

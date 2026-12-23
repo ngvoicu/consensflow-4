@@ -3048,7 +3048,12 @@ impl BoardRuntime {
         let standing_terminal = member.standing() && key.task.is_none();
         let role_untold = kept.is_none() || imported.is_some();
         let role_boot = (standing_terminal && role_untold).then(|| text::role_boot(supports_mcp));
-        let mut spec = harness.launch_with_capabilities(
+        // Asked of the very program the launch starts, and only where its adapter wants to know.
+        let version = || {
+            let program = pre_resolved.as_ref()?.as_ref().ok()?;
+            crate::readiness::version_said(&self.cfg.env, program)
+        };
+        let mut spec = harness.launch_on_installed(
             &MemberLaunch {
                 conversation,
                 model: runs.model.as_deref(),
@@ -3070,6 +3075,7 @@ impl BoardRuntime {
                 role_boot,
             },
             &cap_plan.launch,
+            &version,
         );
         if imported.is_some() && spec.conversation == Named::NotKept {
             warn_err("revoke_unresumable_import", ledger.run_grant_revoke_token(&grant, self.board.now()));

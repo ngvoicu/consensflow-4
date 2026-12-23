@@ -54,7 +54,10 @@ const FLAGS: &[Flag] = &[
               the person's own user and project settings: bypassPermissions without its one-time \
               acceptance dialog; a PreToolUse hook on the board's \
               own tools alone (`cf4 session-role --guard`), which denies them to Claude Code's \
-              sub-agents: they would otherwise read and write the board as the team member; a \
+              sub-agents: they would otherwise read and write the board as the team member; for a \
+              task on Claude Code 2.1.319 or later, permissions.denyInsteadOfPrompting, which denies \
+              at once what would wait for an approval (an `ask` rule, a removal its safety check \
+              stops), and leaves out its question and plan tools; for any other launch or version, a \
               PermissionRequest hook (`cf4 session-role --permission-timeout`, 120s default with \
               135s hook timeout) that runs concurrently with the TUI so timely human decisions win \
               immediately, skips AskUserQuestion/ExitPlanMode/EnterPlanMode, and denies only a \
@@ -264,8 +267,36 @@ fn wrap_status_line(
     Some(())
 }
 
+/// The first version that takes `permissions.denyInsteadOfPrompting` (its changelog; seen live on
+/// 2.1.357).
+const DENIES_PROMPTS_SINCE: [u32; 3] = [2, 1, 319];
+
+/// What a task's role ends with where Claude Code denies what would prompt. Its own denial says the
+/// call was not made and to tell the user: here that is whoever reads the task's result.
+const DENIED_CALLS: &str = "\n\n## Denied calls\n\nNobody approves tool calls in this terminal: Claude Code \
+     denies at once what would need it. Name each step that stayed undone so once in your task result, \
+     and never report its check as passed.";
+
+/// Whether the launch is a task's: the host adds `CF4_TASK` only for those.
+fn is_task(member: &MemberLaunch<'_>) -> bool {
+    member.agent_env.iter().any(|(key, _)| key == "CF4_TASK")
+}
+
+/// Whether the Claude Code that printed `said` for `--version` (`2.1.357 (Claude Code)`) denies
+/// what would prompt. Anything else it may print proves nothing.
+fn denies_prompts(said: &str) -> bool {
+    let version = || {
+        let numbers = said.trim().strip_suffix("(Claude Code)")?.trim_end().split('.');
+        let numbers: Vec<u32> = numbers.map(|number| number.parse().ok()).collect::<Option<_>>()?;
+        <[u32; 3]>::try_from(numbers).ok()
+    };
+    version().is_some_and(|version| version >= DENIES_PROMPTS_SINCE)
+}
+
 /// The settings a launch adds (`--settings <launch folder>/settings.json`): bypassPermissions
-/// without its one-time acceptance dialog. A `PreToolUse` hook keeps the board's
+/// without its one-time acceptance dialog. What would still wait for an approval is denied: at once
+/// by Claude Code itself (`deny_prompts`), or else by a `PermissionRequest` hook once nobody
+/// answered it. A `PreToolUse` hook keeps the board's
 /// tools from Claude Code's sub-agents, which share this terminal's MCP servers (their events
 /// alone name an `agent_id`; 2.1.347). A kept conversation gets a quiet
 /// SessionStart hook that tells the host the session each start, resume and `/clear` is in
@@ -282,6 +313,7 @@ fn settings_json(
     windows: bool,
     theirs: serde_json::Map<String, serde_json::Value>,
     claude_caps: &crate::capabilities::ClaudeLaunchCapabilities,
+    deny_prompts: bool,
 ) -> serde_json::Value {
     let mut settings = theirs;
     let mut permissions = match settings.remove("permissions") {
@@ -289,6 +321,9 @@ fn settings_json(
         _ => serde_json::Map::new(),
     };
     permissions.insert("defaultMode".to_owned(), "bypassPermissions".into());
+    if deny_prompts {
+        permissions.insert("denyInsteadOfPrompting".to_owned(), true.into());
+    }
     if !claude_caps.permissions_deny.is_empty() {
         let mut deny = match permissions.remove("deny") {
             Some(serde_json::Value::Array(deny)) => deny,
@@ -319,24 +354,22 @@ fn settings_json(
         settings.insert("deniedMcpServers".to_owned(), denied.into());
     }
     settings.insert("skipDangerousModePermissionPrompt".to_owned(), true.into());
-    // The host adds CF4_TASK only for a task pane. This launch preference cannot guarantee a
-    // stop: an older client or managed policy may ignore it.
-    if member.agent_env.iter().any(|(key, _)| key == "CF4_TASK") {
+    // This launch preference cannot guarantee a stop: an older client or managed policy may
+    // ignore it.
+    if is_task(member) {
         settings.insert("autoContinueAtUsageLimit".to_owned(), false.into());
     }
     let quiet = (member.conversation.is_some() || member.pre_turn).then_some(("SessionStart", "", Asked::Quiet));
+    let unanswered = (!deny_prompts).then_some(("PermissionRequest", "", Asked::PermissionTimeout));
     let (event, turns) = hook::of_turns(member);
     let syntax = if windows { Syntax::Exec } else { Syntax::Posix };
-    let groups: Vec<_> = [
-        ("StopFailure", "", Asked::StopFailure),
-        ("PreToolUse", BOARD_MCP_MATCHER, Asked::Guard),
-        ("PermissionRequest", "", Asked::PermissionTimeout),
-        (event, "", turns),
-    ]
-    .into_iter()
-    .chain(quiet)
-    .filter_map(|(event, matcher, asked)| Some((event, syntax.group(matcher, member.cf4, asked)?)))
-    .collect();
+    let groups: Vec<_> =
+        [("StopFailure", "", Asked::StopFailure), ("PreToolUse", BOARD_MCP_MATCHER, Asked::Guard), (event, "", turns)]
+            .into_iter()
+            .chain(unanswered)
+            .chain(quiet)
+            .filter_map(|(event, matcher, asked)| Some((event, syntax.group(matcher, member.cf4, asked)?)))
+            .collect();
     // Their hooks where Claude Code would read them so, the board's alone where not.
     let hooks = crate::session_role::with_groups(settings.remove("hooks"), groups.clone(), true)
         .or_else(|| crate::session_role::with_groups(None, groups, true))
@@ -486,6 +519,18 @@ impl Harness for Claude {
         member: &MemberLaunch<'_>,
         caps: &crate::capabilities::LaunchCapabilities,
     ) -> LaunchSpec {
+        self.launch_on_installed(member, caps, &|| None)
+    }
+
+    /// A task's terminal has nobody to answer a prompt: Claude Code denies it, where its version
+    /// can (`DENIES_PROMPTS_SINCE`).
+    fn launch_on_installed(
+        &self,
+        member: &MemberLaunch<'_>,
+        caps: &crate::capabilities::LaunchCapabilities,
+        version: &dyn Fn() -> Option<String>,
+    ) -> LaunchSpec {
+        let deny_prompts = is_task(member) && version().is_some_and(|said| denies_prompts(&said));
         let mut args = Vec::new();
         let mut files = Vec::new();
         // The commands a member has, one by one: `cf4 *` would also name what is the person's
@@ -521,7 +566,10 @@ impl Harness for Claude {
         // a Windows batch launcher's `cmd.exe` sees no long text and none of its metacharacters.
         let briefed = !member.role_brief.is_empty();
         if briefed {
-            let role = LaunchFile::role(member.launch_dir, member.role_brief);
+            let mut role = LaunchFile::role(member.launch_dir, member.role_brief);
+            if deny_prompts {
+                role.contents.push_str(DENIED_CALLS);
+            }
             args.push("--append-system-prompt-file".to_owned());
             args.push(role.path.to_string_lossy().into_owned());
             files.push(role);
@@ -544,7 +592,8 @@ impl Harness for Claude {
         {
             let own = theirs.as_ref().and_then(|value| crate::own_settings_object(value, member.own_settings));
             let readable = theirs.is_none() || own.is_some();
-            let mut settings = settings_json(member, cfg!(windows), own.unwrap_or_default(), &caps.claude);
+            let mut settings =
+                settings_json(member, cfg!(windows), own.unwrap_or_default(), &caps.claude, deny_prompts);
             if readable {
                 wrap_status_line(member, &mut settings, &mut env);
             }
@@ -1025,6 +1074,110 @@ mod tests {
         }
     }
 
+    /// A launch with their settings, for a task or not, on a Claude Code that prints `version`.
+    fn launch_on(version: Option<&str>, env: &[(String, String)], own: &[String]) -> LaunchSpec {
+        let mut member = crate::tests::member_launch(own, true);
+        member.agent_env = env;
+        member.role_brief = "You are a worker.";
+        let version = version.map(str::to_owned);
+        Claude.launch_on_installed(&member, &Default::default(), &|| version.clone())
+    }
+
+    #[test]
+    fn only_a_version_proven_to_deny_prompts_is_taken_for_one() {
+        for said in ["2.1.319 (Claude Code)", "2.1.357 (Claude Code)\n", "2.2.0 (Claude Code)", "3.0.0 (Claude Code)"] {
+            assert!(denies_prompts(said), "{said:?}");
+        }
+        for said in [
+            "2.1.318 (Claude Code)",
+            "2.0.400 (Claude Code)",
+            "1.9.999 (Claude Code)",
+            "2.1.319-beta.1 (Claude Code)",
+            "2.1 (Claude Code)",
+            "2.1.319.1 (Claude Code)",
+            "2.1.x (Claude Code)",
+            "a notice\n2.1.357 (Claude Code)",
+            "2.1.357",
+            "22.4.1 (another program)",
+            "(Claude Code)",
+            "",
+        ] {
+            assert!(!denies_prompts(said), "{said:?}");
+        }
+    }
+
+    /// Only a task's launch, on a version that can, denies what would prompt, and then has no hook
+    /// that waits; each other is as it was, and is not even asked its version where it has no task.
+    #[test]
+    fn a_task_denies_prompts_at_once_where_its_version_can_and_waits_for_an_answer_where_not() {
+        let task = [("CF4_TASK".to_owned(), "7".to_owned())];
+        let new = Some("2.1.319 (Claude Code)");
+        let spec = launch_on(new, &task, &[]);
+        let settings = settings_of(&spec);
+        assert_eq!(
+            settings["permissions"],
+            serde_json::json!({ "defaultMode": "bypassPermissions", "denyInsteadOfPrompting": true })
+        );
+        assert_eq!(hook_events(&settings), ["PostToolUse", "PreToolUse", "StopFailure"]);
+        assert_eq!(settings["hooks"]["PreToolUse"][0]["matcher"], BOARD_MCP_MATCHER);
+        let role =
+            |spec: &LaunchSpec| spec.files.iter().find(|f| f.path.ends_with("role.md")).unwrap().contents.clone();
+        assert_eq!(role(&spec), format!("You are a worker.{DENIED_CALLS}"));
+
+        let mut member = crate::tests::member_launch(&[], true);
+        member.agent_env = &task;
+        member.role_brief = "You are a worker.";
+        let before = Claude.launch(&member);
+        assert_eq!(
+            hook_events(&settings_of(&before)),
+            ["PermissionRequest", "PostToolUse", "PreToolUse", "StopFailure"]
+        );
+        assert!(settings_of(&before)["permissions"].get("denyInsteadOfPrompting").is_none());
+        assert_eq!(role(&before), "You are a worker.");
+        for old in [Some("2.1.318 (Claude Code)"), Some("not a version"), None] {
+            assert_eq!(launch_on(old, &task, &[]), before, "{old:?}");
+        }
+        for pre_turn in [false, true] {
+            // The Chief, Counsel, and any terminal with no task.
+            member.agent_env = &[];
+            member.pre_turn = pre_turn;
+            let asked = || -> Option<String> { panic!("no task: its version is not asked") };
+            assert_eq!(Claude.launch_on_installed(&member, &Default::default(), &asked), Claude.launch(&member));
+        }
+    }
+
+    /// Their own hooks and rules stay where Claude Code denies what would prompt: a hook of theirs
+    /// may still allow a call. Their `false` for the setting is the board's `true`.
+    #[test]
+    fn a_task_that_denies_prompts_keeps_their_hooks_and_rules() {
+        let hook = |command: &str| serde_json::json!({ "matcher": "Bash", "hooks": [{ "type": "command", "command": command }] });
+        let theirs = serde_json::json!({
+            "permissions": { "deny": ["Read(./.env)"], "ask": ["Bash(git push *)"], "denyInsteadOfPrompting": false },
+            "deniedMcpServers": [{ "serverName": "theirs" }],
+            "hooks": { "PermissionRequest": [hook("his perm")], "PreToolUse": [hook("his guard")] },
+        });
+        let own = ["--settings".to_owned(), theirs.to_string()];
+        let task = [("CF4_TASK".to_owned(), "7".to_owned())];
+        let settings = settings_of(&launch_on(Some("2.1.357 (Claude Code)"), &task, &own));
+        assert_eq!(
+            settings["permissions"],
+            serde_json::json!({
+                "deny": ["Read(./.env)"],
+                "ask": ["Bash(git push *)"],
+                "defaultMode": "bypassPermissions",
+                "denyInsteadOfPrompting": true,
+            })
+        );
+        assert_eq!(settings["deniedMcpServers"], theirs["deniedMcpServers"]);
+        assert_eq!(settings["hooks"]["PermissionRequest"], theirs["hooks"]["PermissionRequest"]);
+        assert_eq!(settings["hooks"]["PreToolUse"][0]["matcher"], BOARD_MCP_MATCHER);
+        assert_eq!(settings["hooks"]["PreToolUse"][1], theirs["hooks"]["PreToolUse"][0]);
+        // On an older version their own setting is as they gave it.
+        let settings = settings_of(&launch_on(Some("2.1.318 (Claude Code)"), &task, &own));
+        assert_eq!(settings["permissions"]["denyInsteadOfPrompting"], false);
+        assert_eq!(settings["hooks"]["PermissionRequest"].as_array().map(Vec::len), Some(2));
+    }
+
     /// Where the conversation is kept (started on a name, or taken up by it), the launch's
     /// settings carry a quiet SessionStart hook, so that a `/clear` in the terminal is heard
     /// (`ARCH-13`); with none kept, none.
@@ -1140,11 +1293,11 @@ mod tests {
             let mut member = crate::tests::member_launch(&[], true);
             member.cf4 = cf4;
             member.conversation = Some(Conversation::TakeUp { name: "kept" });
-            let mut expected = settings_json(&member, windows, Default::default(), &Default::default());
+            let mut expected = settings_json(&member, windows, Default::default(), &Default::default(), false);
             assert!(expected.get("autoContinueAtUsageLimit").is_none());
             expected["autoContinueAtUsageLimit"] = serde_json::json!(false);
             member.agent_env = &env;
-            let settings = settings_json(&member, windows, Default::default(), &Default::default());
+            let settings = settings_json(&member, windows, Default::default(), &Default::default(), false);
             assert_eq!(settings, expected);
             settings
         };
@@ -1179,6 +1332,7 @@ mod tests {
                 windows,
                 Default::default(),
                 &Default::default(),
+                false,
             );
             assert_eq!(settings, bypass_settings(windows));
         }
@@ -1196,7 +1350,7 @@ mod tests {
             member.cf4 = cf4;
             member.conversation = conversation;
             member.pre_turn = true;
-            settings_json(&member, windows, Default::default(), &Default::default())
+            settings_json(&member, windows, Default::default(), &Default::default(), false)
         };
         let turn = |settings: &serde_json::Value| settings["hooks"]["UserPromptSubmit"].clone();
         let unkept = settings(None, false);
