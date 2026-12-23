@@ -1286,6 +1286,7 @@ export function App({
                   paused={board.project.paused}
                   archived={Boolean(board.project.archived)}
                   counsels={counsels}
+                  consensus={board.consensus}
                   since={latched.since}
                   hostId={latched.hostId}
                   bootId={latched.bootId}

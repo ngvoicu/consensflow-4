@@ -40,6 +40,8 @@ const worker = (): MemberView => ({
   stopped: false,
   startedOn: null,
   restartsAtRest: false,
+  isConsensusCoordinator: false,
+  inConsensus: false,
   switchingTo: null,
   atRest: false,
   note: null,

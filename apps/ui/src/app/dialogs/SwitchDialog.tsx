@@ -4,9 +4,9 @@ import { ask } from "../../host/board";
 import type { Bridge } from "../../host/bridge";
 import { Dialog } from "../parts";
 import { type Own, pickWaits, useModels } from "../models";
-import { formatRunsOn, type MemberDraft } from "../projectForms";
+import { emptyDraft, formatRunsOn, type MemberDraft } from "../projectForms";
 import { type MoveWords, SWITCH_NOW_CONSEQUENCES, switchOutcomeWords } from "../words";
-import { emptyDraft, MemberFields, useHarnesses } from "./MemberFields";
+import { MemberFields, useHarnesses } from "./MemberFields";
 
 export function canSwitchMember(member: MemberView): boolean {
   const status = member.availability;

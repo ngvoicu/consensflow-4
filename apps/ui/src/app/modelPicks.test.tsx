@@ -287,7 +287,7 @@ describe("a new member waits for a usable list of its harness's models", () => {
 
   it("is not added in Project settings while its list is read, and a member's own model is saved meanwhile", async () => {
     const board = (members: MemberView[]): BoardView => ({ project: { slug: "p", name: "P", dir: "/work/p", description: null, paused: false }, members, tasks: [], unreadForYou: 0, defaultTeamDiffering: [], change: 0 });
-    const w1: MemberView = { name: "w1", role: "worker", harness: "pi", model: null, effort: null, modelName: null, args: [], paneId: null, running: false, status: null, unread: 0, held: null, stopped: false, startedOn: null, restartsAtRest: false, switchingTo: null, atRest: false, note: null, availability: { state: "available" }, terminals: [], tier: "standard" };
+    const w1: MemberView = { name: "w1", role: "worker", harness: "pi", model: null, effort: null, modelName: null, args: [], paneId: null, running: false, status: null, unread: 0, held: null, stopped: false, startedOn: null, restartsAtRest: false, isConsensusCoordinator: false, inConsensus: false, switchingTo: null, atRest: false, note: null, availability: { state: "available" }, terminals: [], tier: "standard" };
     const pi = host([[luna]], { held: true });
     const at = await page(() => <ProjectSettingsDialog bridge={pi.bridge} board={board([w1])} onChanged={() => undefined} onClose={() => undefined} />);
     await act(async () => button(at, "Hire light worker").click());
@@ -323,6 +323,8 @@ describe("a new member waits for a usable list of its harness's models", () => {
           stopped: false,
           startedOn: null,
           restartsAtRest: false,
+          isConsensusCoordinator: false,
+          inConsensus: false,
           switchingTo: null,
           atRest: false,
           note: null,
@@ -407,7 +409,7 @@ describe("a Refresh checks every pick on that harness against the new list", () 
 });
 
 describe("Switch: the Chief or Counsel, to another harness or model", () => {
-  const counsel: MemberView = { name: "counsel", role: "counsel", harness: "pi", model: "openai/gpt-5.6-luna", effort: "low", modelName: "openai/gpt-5.6-luna", args: [], paneId: null, running: true, status: null, unread: 0, held: null, stopped: false, startedOn: null, restartsAtRest: false, switchingTo: null, atRest: false, note: null, availability: { state: "available" }, terminals: [], tier: null };
+  const counsel: MemberView = { name: "counsel", role: "counsel", harness: "pi", model: "openai/gpt-5.6-luna", effort: "low", modelName: "openai/gpt-5.6-luna", args: [], paneId: null, running: true, status: null, unread: 0, held: null, stopped: false, startedOn: null, restartsAtRest: false, isConsensusCoordinator: false, inConsensus: false, switchingTo: null, atRest: false, note: null, availability: { state: "available" }, terminals: [], tier: null };
 
   const submit = (at: HTMLElement) => at.querySelector<HTMLButtonElement>("button[type=submit]");
   const switches = (calls: BoardCall[]) => sent(calls, "memberSwitch");
@@ -791,6 +793,8 @@ describe("the image designer uses the exact same harness, model, effort and tier
     stopped: false,
     startedOn: null,
     restartsAtRest: false,
+    isConsensusCoordinator: false,
+    inConsensus: false,
     switchingTo: null,
     atRest: false,
     note: null,

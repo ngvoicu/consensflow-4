@@ -959,6 +959,7 @@ impl Board {
             change: 0,
             pending_approvals: None,
             default_team_differing: Vec::new(),
+            consensus: None,
         })
     }
 

@@ -388,6 +388,8 @@ async fn rm15_durable_op_id_deduplicates_across_abrupt_transport_disconnect() {
                 read: None,
                 args: Vec::new(),
                 tier: None,
+                is_consensus_coordinator: false,
+                in_consensus: false,
             }],
             specs: None,
         },

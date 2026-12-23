@@ -198,7 +198,9 @@ fn parse_global_rules_state(stored: &serde_json::Value) -> GlobalRulesState {
         })
     };
 
-    GlobalRulesState { rules: GlobalRules { all, roles }.canonical(), architect_archive }
+    let consensus_coordinator =
+        stored.get("consensus_coordinator").and_then(serde_json::Value::as_str).unwrap_or_default().to_owned();
+    GlobalRulesState { rules: GlobalRules { all, roles, consensus_coordinator }.canonical(), architect_archive }
 }
 
 impl Ledger {
@@ -299,6 +301,7 @@ impl Ledger {
         &self,
         all: Option<&str>,
         roles: &[cf_proto::RoleRules],
+        consensus_coordinator: Option<&str>,
     ) -> Result<GlobalRulesState, LedgerError> {
         use serde_json::{Map, Value};
         fn put(blocks: &mut Map<String, Value>, key: &str, text: &str) {
@@ -318,15 +321,15 @@ impl Ledger {
                 Some(Value::Object(stored)) => stored,
                 Some(_) => return Err(not_patched("is not a JSON object")),
             };
-            if let Some(all) = all {
-                if stored.get("all").is_some_and(|v| !v.is_string()) {
-                    return Err(LedgerError::RulesRepairRequired(
-                        "app_settings.global_rules has a non-string `all` block: it is left as it is, not overwritten; \
-                         repair the row before editing it"
-                            .to_owned(),
-                    ));
+            for (key, text) in [("all", all), ("consensus_coordinator", consensus_coordinator)] {
+                let Some(text) = text else { continue };
+                if stored.get(key).is_some_and(|v| !v.is_string()) {
+                    return Err(LedgerError::RulesRepairRequired(format!(
+                        "app_settings.global_rules has a non-string `{key}` block: it is left as it is, not \
+                         overwritten; repair the row before editing it"
+                    )));
                 }
-                put(&mut stored, "all", all);
+                put(&mut stored, key, text);
             }
             if !roles.is_empty() {
                 let mut blocks = match stored.remove("roles") {
@@ -367,7 +370,7 @@ impl Ledger {
         all: Option<&str>,
         roles: &[cf_proto::RoleRules],
     ) -> Result<cf_proto::GlobalRules, LedgerError> {
-        Ok(self.global_rules_patch_state(all, roles)?.rules)
+        Ok(self.global_rules_patch_state(all, roles, None)?.rules)
     }
 
     /// The `'global_rules'` row as JSON, or `None` with no row.
@@ -440,6 +443,8 @@ impl Ledger {
             conn.prepare_cached("DELETE FROM app_settings WHERE key >= ?1 AND key < ?2")?
                 .execute(params![blind_low, blind_high])?;
             conn.prepare_cached("DELETE FROM project_specs WHERE project_id = ?1")?.execute([id])?;
+            // With their participants, who name the members deleted below.
+            conn.prepare_cached("DELETE FROM consensus_rounds WHERE project_id = ?1")?.execute([id])?;
             conn.prepare_cached("UPDATE project_memory SET supersedes_id = NULL WHERE project_id = ?1")?
                 .execute([id])?;
             conn.prepare_cached("DELETE FROM project_memory WHERE project_id = ?1")?.execute([id])?;

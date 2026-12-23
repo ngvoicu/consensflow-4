@@ -1,5 +1,8 @@
 //! The board: who may do what, and what each step does to a task.
 
+mod consensus;
+pub use consensus::ConsensusAsk;
+mod default_counsel;
 mod default_team;
 pub use default_team::SlotPlan;
 mod handover;
@@ -348,6 +351,16 @@ fn member_name_is_plain(name: &str) -> bool {
         && name != "human"
 }
 
+fn check_member_name(name: &str) -> Result<(), BoardError> {
+    if member_name_is_plain(name) {
+        return Ok(());
+    }
+    refused(format!(
+        "a team member's name is lowercase letters, digits and hyphens, up to 32 characters, not starting with a \
+         hyphen, and not one that means the user or the board: {name:?}"
+    ))
+}
+
 /// Whether a task in this state is in its member's hand: given and not accepted/cancelled, as
 /// `Ledger::open_tasks_of` has it.
 fn in_hand(state: TaskState) -> bool {
@@ -671,8 +684,12 @@ impl Board {
     }
 
     /// Older boards may have left a warning unread after the last dependent was cancelled or a
-    /// prerequisite's non-success outcome was resolved.
+    /// prerequisite's non-success outcome was resolved. What the board wrote of a consensus round
+    /// waits only as long as the round does.
     fn board_note_waits(&self, msg: &Message) -> Result<bool, BoardError> {
+        if let Some(head) = text::ConsensusHead::of(&msg.body).filter(|_| msg.from == Party::Board) {
+            return self.consensus_note_waits(msg, head);
+        }
         if Self::is_cancel_note(msg) {
             return match msg.task_id {
                 Some(id) => Ok(!self.waiting_dependents(id)?.is_empty()),
@@ -772,6 +789,9 @@ impl Board {
 
     /// Writes a message.
     fn send(&self, new: &NewMessage<'_>, now_ms: u64) -> Result<Message, BoardError> {
+        if let (Party::Person, Party::Member(to)) = (new.from, new.to) {
+            self.consensus_person_wrote(to)?;
+        }
         Ok(self.ledger.message_add(new, now_ms)?)
     }
 

@@ -5,7 +5,7 @@
 
 use cf_proto::{BoardLinkAction, BoardLinkState, BoardLinkView, MemberRole, MessageKind};
 
-use super::Channel;
+use super::{BriefRole, Channel};
 
 /// One member-facing board operation rendered inside `{commands}`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -32,7 +32,13 @@ pub fn commands_for(role: MemberRole, browser_enabled: bool) -> Vec<Command> {
 
 /// Canonical ordered command list visible to `role`, appending `browser` and/or `desktop` strictly
 /// when enabled.
-pub fn commands_for_capabilities(role: MemberRole, browser_enabled: bool, computer_enabled: bool) -> Vec<Command> {
+pub fn commands_for_capabilities(
+    role: impl Into<BriefRole>,
+    browser_enabled: bool,
+    computer_enabled: bool,
+) -> Vec<Command> {
+    let place = role.into();
+    let role = place.role();
     let mut out = vec![
         Command {
             op: "inbox_read",
@@ -139,6 +145,7 @@ pub fn commands_for_capabilities(role: MemberRole, browser_enabled: bool, comput
             what: "Revise a pending Chief draft.",
         });
     }
+    out.extend(consensus_commands(place));
     out.push(Command {
         op: "memory_search",
         cli: "cf4 memory search [query] [--task T-n] [--kind decision|finding|verification] \
@@ -219,6 +226,62 @@ pub fn commands_for_capabilities(role: MemberRole, browser_enabled: bool, comput
     out
 }
 
+/// The Consensus Group's commands of a Counsel with a place in it.
+fn consensus_commands(place: BriefRole) -> Vec<Command> {
+    match place {
+        BriefRole::Member(_) => Vec::new(),
+        BriefRole::ConsensusCoordinator => vec![
+            Command {
+                op: "consensus_ask",
+                cli: "cf4 consensus ask \"<question>\" [--title \"<t>\"] [--context \"<text>\"] [--to <c1,c2>] [--round <n>] [--parent <n>] [--replace] | --followup|--verify \"<question>\" [--to <c1,c2>]",
+                what: "Ask the group, or start a noted round. A follow-up or a claim to verify goes on with the open round.",
+            },
+            Command {
+                op: "consensus_amend",
+                cli: "cf4 consensus amend \"<text>\" [--round <n>]",
+                what: "Add to the active question. Only those who have not replied are told.",
+            },
+            Command {
+                op: "consensus_note",
+                cli: "cf4 consensus note \"<title>\" --question \"<question>\" [--context \"<text>\"]",
+                what: "Note a topic for later. Starts nothing.",
+            },
+            Command {
+                op: "consensus_close",
+                cli: "cf4 consensus close \"<synthesis>\" [--round <n>]",
+                what: "End the active round and save its synthesis.",
+            },
+            Command {
+                op: "consensus_list",
+                cli: "cf4 consensus list",
+                what: "List rounds and noted topics.",
+            },
+            Command {
+                op: "consensus_show",
+                cli: "cf4 consensus show [<n>]",
+                what: "Read a round, its status and what is open of it.",
+            },
+        ],
+        BriefRole::ConsensusParticipant => vec![
+            Command {
+                op: "consensus_show",
+                cli: "cf4 consensus show [<n>]",
+                what: "Reread a Consensus round you are in.",
+            },
+            Command {
+                op: "consensus_reply",
+                cli: "cf4 consensus reply \"<text>\" [--round <n>]",
+                what: "Reply to what the board asked you for a Consensus round.",
+            },
+            Command {
+                op: "consensus_clarify",
+                cli: "cf4 consensus clarify \"<question>\" [--round <n>]",
+                what: "Ask the user what you need to know before you can reply.",
+            },
+        ],
+    }
+}
+
 /// Renders `{commands}` strictly for `channel` (never mixing CLI and MCP in the same brief).
 pub fn render_commands(role: MemberRole, channel: Channel) -> String {
     render_commands_for_capabilities(role, channel, false, false)
@@ -233,17 +296,17 @@ pub fn render_commands_for(role: MemberRole, channel: Channel, browser_enabled: 
 /// Renders `{commands}` strictly for `channel`, appending `browser` and/or `desktop` strictly when
 /// enabled.
 pub fn render_commands_for_capabilities(
-    role: MemberRole,
+    role: impl Into<BriefRole>,
     channel: Channel,
     browser_enabled: bool,
     computer_enabled: bool,
 ) -> String {
-    render_task_commands(role, channel, browser_enabled, computer_enabled, false)
+    render_task_commands(role.into(), channel, browser_enabled, computer_enabled, false)
 }
 
 /// Filter only the rendered brief. The catalog still describes all operations for this role.
 pub(super) fn render_task_commands(
-    role: MemberRole,
+    role: BriefRole,
     channel: Channel,
     browser_enabled: bool,
     computer_enabled: bool,

@@ -138,6 +138,8 @@ mod tests {
             availability: cf_proto::Availability::Available,
             board_links: None,
             limit: None,
+            is_consensus_coordinator: false,
+            in_consensus: false,
         }
     }
 
@@ -181,6 +183,7 @@ mod tests {
             change: 1,
             pending_approvals: None,
             default_team_differing: Vec::new(),
+            consensus: None,
         }
     }
 

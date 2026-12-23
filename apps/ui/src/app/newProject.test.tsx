@@ -145,7 +145,7 @@ describe("the New project form and hiring from a slot", () => {
     expect(counselNames()).toEqual(["counsel", "counsel2"]);
     press(page, "Hire Counsel");
     expect(counselNames()).toEqual(["counsel", "counsel2", "counsel3"]);
-    expect([...page.querySelectorAll(".leader-empty button")].length).toBe(0);
+    expect([...page.querySelectorAll(".leader-empty button")].map((one) => one.textContent)).toEqual(["Add Consensus Coordinator"]);
     // Each says what stays read-only: the project, not all the Counsel may keep.
     const counselCards = [...page.querySelectorAll('.leader-card[data-role="counsel"]')];
     expect(counselCards.map((one) => one.querySelector(".leader-badge")?.textContent)).toEqual(Array(3).fill("project read-only"));
@@ -379,7 +379,7 @@ describe("the New project form and each harness's models", () => {
 });
 
 describe("Project settings and a member's model", () => {
-  const member = (over: Partial<MemberView>): MemberView => ({ name: "w1", role: "worker", harness: "pi", model: null, effort: null, modelName: null, args: [], paneId: null, running: false, status: null, unread: 0, held: null, stopped: false, startedOn: null, restartsAtRest: false, switchingTo: null, atRest: false, note: null, availability: { state: "available" }, terminals: [], tier: "standard", ...over });
+  const member = (over: Partial<MemberView>): MemberView => ({ name: "w1", role: "worker", harness: "pi", model: null, effort: null, modelName: null, args: [], paneId: null, running: false, status: null, unread: 0, held: null, stopped: false, startedOn: null, restartsAtRest: false, isConsensusCoordinator: false, inConsensus: false, switchingTo: null, atRest: false, note: null, availability: { state: "available" }, terminals: [], tier: "standard", ...over });
   const board = (members: MemberView[]): BoardView => ({ project: { slug: "p", name: "P", dir: "/work/p", description: null, paused: false }, members, tasks: [], unreadForYou: 0, defaultTeamDiffering: [], change: 0 });
 
   it("keeps a member on the harness's own model as it is, and sends it so", async () => {

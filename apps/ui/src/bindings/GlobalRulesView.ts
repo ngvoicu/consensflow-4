@@ -7,9 +7,10 @@ import type { RoleRulesArchive } from "./RoleRulesArchive";
  */
 export type GlobalRulesView = { rules: GlobalRules, blockMaxBytes: number, 
 /**
- * Built-in default instructions ConsensFlow injects for all roles (`all`) and for each
- * individual role (`roles`), shown read-only in Settings so users know what is already
- * injected before writing global rules. Additive: a host before it leaves it out.
+ * Built-in default instructions ConsensFlow injects for all roles (`all`), for each
+ * individual role (`roles`) and for the Consensus Coordinator, shown read-only in Settings so
+ * users know what is already injected before writing global rules. Additive: a host before it
+ * leaves it out.
  */
 builtIn?: GlobalRules, 
 /**

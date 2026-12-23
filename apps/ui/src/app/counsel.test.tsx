@@ -61,6 +61,8 @@ const makeMember = (name: string, role: MemberRole, extra: Partial<MemberView> =
   stopped: false,
   startedOn: null,
   restartsAtRest: false,
+  isConsensusCoordinator: false,
+  inConsensus: false,
   switchingTo: null,
   atRest: false,
   note: null,
@@ -573,7 +575,7 @@ describe("Counsel in ProjectSettingsDialog", () => {
       for (const name of hired.slice(0, count)) {
         expect(page.querySelector<HTMLButtonElement>(`button[aria-label="Fire ${name}"]`)?.disabled).toBe(false);
       }
-      const well = page.querySelector('.leader-empty[data-role="counsel"]');
+      const well = page.querySelector('.leader-empty[data-role="counsel"]:not([data-coordinator])');
       if (count === 3) {
         expect(well).toBeNull();
         expect([...page.querySelectorAll("button")].some((one) => one.textContent === "Hire Counsel")).toBe(false);

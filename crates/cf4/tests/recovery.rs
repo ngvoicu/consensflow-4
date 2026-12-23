@@ -2277,6 +2277,8 @@ async fn imported_counsel_keeps_its_exact_pi_file_brief_and_team_across_host_res
         read: None,
         args: vec![],
         session_id: Some("saved".into()),
+        is_consensus_coordinator: false,
+        in_consensus: false,
     };
     let refused = board_call(&client, None, Some(&slug), hire(MemberRole::Worker)).await;
     assert!(matches!(refused, HostResponse::Error { .. }), "{refused:?}");

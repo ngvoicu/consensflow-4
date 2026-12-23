@@ -31,6 +31,7 @@ fn set_call(all: Option<&str>, roles: &[(MemberRole, &str)]) -> BoardCall {
     BoardCall::GlobalRulesSet {
         all: all.map(str::to_owned),
         roles: roles.iter().map(|(role, text)| RoleRules { role: *role, text: (*text).to_owned() }).collect(),
+        consensus_coordinator: None,
     }
 }
 
@@ -176,6 +177,50 @@ async fn saving_global_rules_tells_each_standing_seat_once_in_every_project() {
     assert_eq!(live(&rt, PaneKey::own(chief.id), |pane| pane.brief_revision), fnv1a_64(brief.as_bytes()));
 }
 
+/// The Consensus Coordinator is told when the shared block or its own changes, and a Counsel's
+/// block is none of its own: each is told only of what its brief holds.
+#[tokio::test]
+async fn the_coordinator_and_a_counsel_are_each_told_of_their_own_rules_alone() {
+    let tmp = tempfile::tempdir().unwrap();
+    let rt = make_runtime(tmp.path(), Arc::new(ManualClock::at(10_000)));
+    let p = project_of(&rt, tmp.path(), "p");
+    let lead = member_on(&rt, &p, "lead", MemberRole::Counsel, "mock", None);
+    rt.board.ledger().member_set_consensus(lead.id, true, false).unwrap();
+    let lead = rt.board.ledger().member(lead.id).unwrap().unwrap();
+    let counsel = member_on(&rt, &p, "counsel", MemberRole::Counsel, "mock", None);
+    seat(&rt, &p, &lead, "rg-lead", true);
+    seat(&rt, &p, &counsel, "rg-counsel", true);
+    let told = |call: BoardCall| {
+        let BoardReply::GlobalRules { settings, notified } = rt.handle(None, None, None, None, call).unwrap() else {
+            panic!("expected GlobalRules");
+        };
+        // Read, so that the next change is told again.
+        for member in [&lead, &counsel] {
+            let unread = rt.board.ledger().unread_for_member(member.id).unwrap();
+            rt.board.ledger().mark_read(&unread.iter().map(|m| m.id).collect::<Vec<_>>(), 10_000).unwrap();
+        }
+        (settings.rules, notified)
+    };
+    let coordinators = |text: &str| BoardCall::GlobalRulesSet {
+        all: None,
+        roles: Vec::new(),
+        consensus_coordinator: Some(text.to_owned()),
+    };
+
+    let (rules, notified) = told(coordinators("Say who agreed."));
+    assert_eq!((rules.consensus_coordinator.as_str(), notified), ("Say who agreed.", vec!["p/@lead".to_owned()]));
+    let own = "### For your role (consensus-coordinator)\n<user_rules>\nSay who agreed.\n</user_rules>\n";
+    assert!(brief_now(&rt, &lead).ends_with(own), "{}", brief_now(&rt, &lead));
+    assert_eq!(brief_now(&rt, &counsel), text::role_brief("counsel", MemberRole::Counsel, text::Channel::Cli));
+
+    let (rules, notified) = told(set_call(None, &[(MemberRole::Counsel, "Name the risk.")]));
+    assert_eq!(notified, ["p/@counsel"]);
+    assert_eq!(rules.consensus_coordinator, "Say who agreed.");
+    assert!(!brief_now(&rt, &lead).contains("Name the risk."));
+    let (_, notified) = told(set_call(Some("Be brief."), &[]));
+    assert_eq!(notified, ["p/@lead", "p/@counsel"]);
+}
+
 /// A seat that has neither read nor been typed to is written no note: it is given its brief,
 /// with the rules, with its first read.
 #[tokio::test]
@@ -224,6 +269,8 @@ async fn a_save_tells_only_the_seats_whose_roles_rules_changed() {
         effort: None,
         read: None,
         args: Vec::new(),
+        is_consensus_coordinator: false,
+        in_consensus: false,
     };
     rt.handle(None, Some("p"), None, None, hire).unwrap();
     let revision = |member: &cf_ledger::Member| live(&rt, PaneKey::own(member.id), |pane| pane.brief_revision);
@@ -1161,6 +1208,8 @@ async fn architect_advisor_unified_briefs_views_receipt_replay_and_transition() 
         effort: None,
         read: None,
         args: Vec::new(),
+        is_consensus_coordinator: false,
+        in_consensus: false,
     };
     let digest = dispatch::request_digest(Some("active"), &legacy_call);
     let stored_reply =
@@ -1214,6 +1263,7 @@ async fn architect_advisor_unified_briefs_views_receipt_replay_and_transition() 
             BoardCall::GlobalRulesSet {
                 all: None,
                 roles: vec![RoleRules { role: MemberRole::Architect, text: "UNIFIED_ARCH_ADV_RULE".to_owned() }],
+                consensus_coordinator: None,
             },
         )
         .unwrap()
@@ -1332,6 +1382,7 @@ async fn closed_archived_resume_and_historical_global_rules_receipt() {
             RoleRules { role: MemberRole::Architect, text: "Write specs.".to_owned() },
             RoleRules { role: MemberRole::Advisor, text: "Review architecture.".to_owned() },
         ],
+        consensus_coordinator: None,
     };
     let historical_reply = BoardReply::GlobalRules {
         settings: GlobalRulesView {
@@ -1341,6 +1392,7 @@ async fn closed_archived_resume_and_historical_global_rules_receipt() {
                     RoleRules { role: MemberRole::Architect, text: "Write specs.".to_owned() },
                     RoleRules { role: MemberRole::Advisor, text: "Review architecture.".to_owned() },
                 ],
+                consensus_coordinator: String::new(),
             },
             block_max_bytes: cf_proto::GLOBAL_RULES_BLOCK_MAX_BYTES as u32,
             built_in: Some(GlobalRules {
@@ -1349,6 +1401,7 @@ async fn closed_archived_resume_and_historical_global_rules_receipt() {
                     RoleRules { role: MemberRole::Architect, text: "Built-in arch.".to_owned() },
                     RoleRules { role: MemberRole::Advisor, text: "Built-in adv.".to_owned() },
                 ],
+                consensus_coordinator: String::new(),
             }),
             architect_archive: None,
         },

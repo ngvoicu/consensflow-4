@@ -1,7 +1,11 @@
 use super::member_link::LinkState;
 use super::*;
 use cf_engine::text::{board_link_reason, start_waits_for_an_end};
-use cf_proto::{Availability, BlockAction, BoardLinkAction, BoardLinkState, BoardLinkView};
+use cf_proto::{
+    Availability, BlockAction, BoardLinkAction, BoardLinkState, BoardLinkView, ConsensusParticipantLiveState,
+    ConsensusParticipantStatus, ConsensusParticipantView, ConsensusRoundState, ConsensusRoundView, ConsensusView,
+    LimitKind,
+};
 
 const PRIVATE_START_ERROR: &str = "terminal could not be started";
 
@@ -289,6 +293,8 @@ impl BoardRuntime {
             availability,
             board_links: (!links.is_empty()).then_some(links),
             limit,
+            is_consensus_coordinator: member.is_consensus_coordinator,
+            in_consensus: member.in_consensus,
         };
         Ok(if viewer.for_the_person() { shown } else { scope_member(shown) })
     }
@@ -577,7 +583,96 @@ impl BoardRuntime {
                 Caller::Person => self.default_team_differing(&team),
                 Caller::Member(_) => Vec::new(),
             },
+            // The person's, sealed positions and all, and no member's.
+            consensus: match caller {
+                Caller::Person => Some(ConsensusView { rounds: self.consensus_rounds(caller, project)? }),
+                Caller::Member(_) => None,
+            },
         })
+    }
+
+    /// Every Consensus round the caller may read.
+    pub(super) fn consensus_rounds(
+        &self,
+        caller: &Caller,
+        project: &Project,
+    ) -> Result<Vec<ConsensusRoundView>, BoardError> {
+        let mut rounds = self.board.consensus_list(caller, project)?;
+        for round in &mut rounds {
+            self.stamp_consensus_live(caller, project, round)?;
+        }
+        Ok(rounds)
+    }
+
+    /// The reply to a call about one Consensus round.
+    pub(super) fn consensus_round(
+        &self,
+        caller: &Caller,
+        project: &Project,
+        mut round: ConsensusRoundView,
+        amended: bool,
+    ) -> Result<BoardReply, BoardError> {
+        self.stamp_consensus_live(caller, project, &mut round)?;
+        Ok(BoardReply::ConsensusRound { round, amended })
+    }
+
+    /// Adds, for the person alone, what the terminal of each participant whose reply the active
+    /// round awaits does now.
+    fn stamp_consensus_live(
+        &self,
+        caller: &Caller,
+        project: &Project,
+        round: &mut ConsensusRoundView,
+    ) -> Result<(), BoardError> {
+        if *caller != Caller::Person || round.state != ConsensusRoundState::Active {
+            return Ok(());
+        }
+        let awaited = |part: &&mut ConsensusParticipantView| part.status == ConsensusParticipantStatus::Pending;
+        for part in round.participants.iter_mut().filter(awaited) {
+            if let Some(member) = self.board.ledger().member_by_name(project.id, &part.member)? {
+                (part.live_state, part.block_reason) = self.consensus_live(&member)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// What a participant whose reply is awaited does now, and why where it waits for the person.
+    fn consensus_live(&self, member: &Member) -> Result<(ConsensusParticipantLiveState, Option<String>), BoardError> {
+        let shown = self.member_view(member, Viewer::Person)?;
+        let slots = self.slots();
+        let slot = slots.get(&PaneKey::own(member.id));
+        let unsent = slot.and_then(|slot| slot.live.as_ref()).is_some_and(|live| live.telling.unsent_input());
+        let start_error = slot.and_then(|slot| slot.start_error.as_deref());
+        Ok(live_state_of(&shown, unsent, start_error))
+    }
+}
+
+/// What a terminal shown as `shown`, with something of the person's `unsent` in its prompt, says of a
+/// participant whose reply is awaited. One that nothing starts again but the person waits for the
+/// person.
+fn live_state_of(
+    shown: &MemberView,
+    unsent: bool,
+    start_error: Option<&str>,
+) -> (ConsensusParticipantLiveState, Option<String>) {
+    let blocked = |why: &str| (ConsensusParticipantLiveState::Blocked, Some(why.to_owned()));
+    let status = shown.status.as_ref();
+    let state = status.map(|status| status.state);
+    match (&shown.availability, state) {
+        (Availability::Blocked { kind: LimitKind::Credit, .. }, _) => blocked("out of credit"),
+        (Availability::Blocked { .. }, _) => blocked("usage limit reached"),
+        (Availability::Stopped, _) => blocked("stopped by you"),
+        (Availability::Paused, _) => blocked("the project is paused"),
+        (_, Some(ProgramState::Blocked)) => {
+            blocked(status.and_then(|status| status.msg.as_deref()).unwrap_or(Hold::Blocked.reason()))
+        }
+        (_, Some(ProgramState::Error)) => blocked(Hold::Errored.reason()),
+        _ if unsent => (ConsensusParticipantLiveState::UnsentDraft, None),
+        (_, Some(ProgramState::Working)) => (ConsensusParticipantLiveState::Working, None),
+        _ => match start_error {
+            Some(why) => blocked(why),
+            None => (ConsensusParticipantLiveState::Idle, None),
+        },
     }
 }
 
@@ -680,6 +775,8 @@ fn scope_member(member: MemberView) -> MemberView {
         mut availability,
         board_links,
         limit: _,
+        is_consensus_coordinator: _,
+        in_consensus: _,
     } = member;
     if let Availability::Blocked { actions, .. } = &mut availability {
         actions.clear();
@@ -711,6 +808,8 @@ fn scope_member(member: MemberView) -> MemberView {
         availability,
         board_links,
         limit: None,
+        is_consensus_coordinator: false,
+        in_consensus: false,
     }
 }
 
@@ -789,8 +888,16 @@ fn scope_task(task: cf_proto::TaskView) -> cf_proto::TaskView {
 }
 
 fn scope_board(board: BoardView) -> BoardView {
-    let BoardView { project, members, tasks, unread_for_you, change, pending_approvals, default_team_differing } =
-        board;
+    let BoardView {
+        project,
+        members,
+        tasks,
+        unread_for_you,
+        change,
+        pending_approvals,
+        default_team_differing,
+        consensus: _,
+    } = board;
     BoardView {
         project,
         members: members.into_iter().map(scope_member).collect(),
@@ -799,6 +906,7 @@ fn scope_board(board: BoardView) -> BoardView {
         change,
         pending_approvals,
         default_team_differing,
+        consensus: None,
     }
 }
 
@@ -887,6 +995,7 @@ fn scope_reply_non_diagnostic(reply: BoardReply) -> BoardReply {
         BoardReply::DefaultTeamSaved { members, revision, updated_projects } => {
             BoardReply::DefaultTeamSaved { members, revision, updated_projects }
         }
+        BoardReply::DefaultCounsel { config } => BoardReply::DefaultCounsel { config },
         BoardReply::Members { members } => {
             BoardReply::Members { members: members.into_iter().map(scope_member).collect() }
         }
@@ -904,6 +1013,8 @@ fn scope_reply_non_diagnostic(reply: BoardReply) -> BoardReply {
         BoardReply::NativeSpecs { specs } => BoardReply::NativeSpecs { specs },
         BoardReply::NativeSpec { spec } => BoardReply::NativeSpec { spec },
         BoardReply::NativeSpecExport { bundle } => BoardReply::NativeSpecExport { bundle },
+        BoardReply::ConsensusRounds { rounds } => BoardReply::ConsensusRounds { rounds },
+        BoardReply::ConsensusRound { round, amended } => BoardReply::ConsensusRound { round, amended },
     }
 }
 
@@ -1519,6 +1630,63 @@ mod tests {
         let BoardReply::Board { board } = scoped else { panic!() };
         assert_eq!(board.tasks[0].slot_wait, None);
         assert!(board.members[0].harness.is_empty());
+    }
+
+    /// What the person is shown of a participant whose reply is awaited: what its terminal does, and
+    /// first what only the person can do something about.
+    #[tokio::test]
+    async fn a_participants_state_is_its_terminals() {
+        use cf_proto::{BlockedKind, ConsensusParticipantLiveState as Live, Osc7501Record, RetryKey};
+
+        let team = Team::private();
+        let c1 = team.member("c1", MemberRole::Counsel);
+        let shown = team.view(&c1, Viewer::Person);
+        let state_of = |change: &dyn Fn(&mut MemberView), unsent, start_error| {
+            let mut shown = shown.clone();
+            shown.availability = Availability::Available;
+            change(&mut shown);
+            live_state_of(&shown, unsent, start_error)
+        };
+        let says = |state, msg: Option<&str>| {
+            let msg = msg.map(str::to_owned);
+            let kind = (state == ProgramState::Blocked).then_some(BlockedKind::Permission);
+            Osc7501Record { state, kind, app: None, id: None, progress: None, msg, blocked_seq: None }
+        };
+        let reports = |state, msg, unsent| state_of(&|shown| shown.status = Some(says(state, msg)), unsent, None);
+        let blocked = |why: &str| (Live::Blocked, Some(why.to_owned()));
+
+        assert_eq!(reports(ProgramState::Idle, None, false), (Live::Idle, None));
+        assert_eq!(reports(ProgramState::Done, None, false), (Live::Idle, None));
+        assert_eq!(reports(ProgramState::Working, None, false), (Live::Working, None));
+        for state in [ProgramState::Idle, ProgramState::Done, ProgramState::Working] {
+            assert_eq!(reports(state, None, true), (Live::UnsentDraft, None), "{state:?}");
+        }
+        for unsent in [false, true] {
+            assert_eq!(reports(ProgramState::Blocked, Some("approve Bash"), unsent), blocked("approve Bash"));
+            assert_eq!(reports(ProgramState::Error, None, unsent), blocked("harness reported an error"));
+        }
+        assert_eq!(reports(ProgramState::Blocked, None, false), blocked("waiting for input in its terminal"));
+        assert_eq!(state_of(&|_| (), false, Some(NOT_INSTALLED)), blocked(NOT_INSTALLED));
+        for (availability, why) in
+            [(Availability::Stopped, "stopped by you"), (Availability::Paused, "the project is paused")]
+        {
+            assert_eq!(state_of(&|shown| shown.availability = availability.clone(), false, None), blocked(why));
+        }
+        for (kind, why) in [(LimitKind::Usage, "usage limit reached"), (LimitKind::Credit, "out of credit")] {
+            let limit = |shown: &mut MemberView| {
+                shown.status = Some(says(ProgramState::Idle, None));
+                shown.availability = Availability::Blocked {
+                    kind,
+                    key: RetryKey { incident: 1, version: 1 },
+                    task: None,
+                    since_ms: AT,
+                    retry_at_ms: None,
+                    retrying: false,
+                    actions: Vec::new(),
+                };
+            };
+            assert_eq!(state_of(&limit, false, None), blocked(why));
+        }
     }
 
     #[tokio::test]

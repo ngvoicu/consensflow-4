@@ -3,6 +3,13 @@
 import { type ReactNode, useEffect, useRef } from "react";
 import type { Lamp as LampState, Shortfall } from "./words";
 
+/** What a tab shows, as it is tied to that tab: its own id, the tab's, and whether another is looked at. */
+export interface TabPanel {
+  id: string;
+  labelledBy: string;
+  hidden: boolean;
+}
+
 /** A member's lamp: decorative status dot paired with visible text. */
 export function Lamp({ state }: { state: LampState }) {
   return <span className="lamp" data-state={state} aria-hidden="true" />;

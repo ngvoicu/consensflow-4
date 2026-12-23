@@ -38,7 +38,7 @@ const listed = (slug: string, group: Group = "active", more: Partial<ProjectView
 
 const chief: MemberView = {
   name: "chief", role: "chief", harness: "claude", model: null, effort: null, modelName: null, args: [], paneId: null, running: false, status: null,
-  unread: 0, held: null, off: "paused", stopped: false, startedOn: null, restartsAtRest: false, switchingTo: null, atRest: false, note: null,
+  unread: 0, held: null, off: "paused", stopped: false, startedOn: null, restartsAtRest: false, isConsensusCoordinator: false, inConsensus: false, switchingTo: null, atRest: false, note: null,
   availability: { state: "available" as const }, tier: null, terminals: [],
 };
 const task: TaskView = { id: "T-1", title: "a task", brief: "", state: "backlog", assignee: null, result: null, changedAtMs: 0, routed: null };

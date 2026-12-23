@@ -477,7 +477,7 @@ pub(crate) fn serve_within(env: &Env, input: &mut dyn BufRead, out: &mut dyn Wri
     // The tools of its own role are offered. With no usable role, `inbox_read` alone, for
     // diagnosis only: every call, that one too, is refused and not sent to the board. No default
     // role stands in.
-    let role = context.role.ok();
+    let role = context.role.ok().map(|role| crate::seat_from_env(env, role));
     let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(1).enable_all().build().ok();
     let mut member =
         Member { env, context, bounds, runtime, line: None, bound: Rc::new(Cell::new(None)), stage: Stage::Waiting };

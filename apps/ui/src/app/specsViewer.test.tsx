@@ -249,6 +249,8 @@ describe("Neutral member names on harness/model change", () => {
       paneId: null,
       startedOn: null,
       restartsAtRest: false,
+      isConsensusCoordinator: false,
+      inConsensus: false,
       switchingTo: null,
       atRest: false,
       unread: 0,

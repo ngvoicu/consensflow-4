@@ -4,6 +4,7 @@
 //! CLI verb, role visibility, JSON schema, argument validation, and structured error code. Both
 //! `cf4 mcp` and parity tests read from this single table so CLI and MCP can never drift apart.
 
+use cf_engine::text::BriefRole;
 use cf_proto::{
     BoardCall, BoardTaskFilter, MemberRole, MemoryContribution, MemoryKind, MemoryLimitation, MemoryTopic,
     MemoryVerdict, TaskOutcome, Tier,
@@ -223,10 +224,18 @@ pub enum Visibility {
     Holders,
     /// Everyone except Counsel.
     NotCounsel,
+    /// The Consensus Coordinator only.
+    ConsensusCoordinator,
+    /// A Counsel that takes part in the Consensus Group only.
+    ConsensusParticipant,
+    /// The Consensus Coordinator, and each Counsel that takes part in the group.
+    ConsensusGroup,
 }
 
 impl Visibility {
-    pub fn allows(self, role: MemberRole) -> bool {
+    pub fn allows(self, seat: impl Into<BriefRole>) -> bool {
+        let seat = seat.into();
+        let role = seat.role();
         match self {
             Self::All => true,
             Self::ChiefOnly => role == MemberRole::Chief,
@@ -234,6 +243,9 @@ impl Visibility {
             Self::CounselOnly => role.is_counsel(),
             Self::Holders => role.takes_tasks(),
             Self::NotCounsel => !role.is_counsel(),
+            Self::ConsensusCoordinator => seat == BriefRole::ConsensusCoordinator,
+            Self::ConsensusParticipant => seat == BriefRole::ConsensusParticipant,
+            Self::ConsensusGroup => seat.consensus_word().is_some(),
         }
     }
 }
@@ -264,6 +276,43 @@ pub const OPERATIONS: &[Operation] = &[
     Operation { mcp_name: "ask", cli_verb: &["ask"], visibility: Visibility::NotCounsel },
     Operation { mcp_name: "say", cli_verb: &["say"], visibility: Visibility::All },
     Operation { mcp_name: "message_revise", cli_verb: &["message", "revise"], visibility: Visibility::CounselOnly },
+    // The Consensus Group's: its Coordinator asks, its participants reply.
+    Operation {
+        mcp_name: "consensus_ask",
+        cli_verb: &["consensus", "ask"],
+        visibility: Visibility::ConsensusCoordinator,
+    },
+    Operation {
+        mcp_name: "consensus_amend",
+        cli_verb: &["consensus", "amend"],
+        visibility: Visibility::ConsensusCoordinator,
+    },
+    Operation {
+        mcp_name: "consensus_note",
+        cli_verb: &["consensus", "note"],
+        visibility: Visibility::ConsensusCoordinator,
+    },
+    Operation {
+        mcp_name: "consensus_close",
+        cli_verb: &["consensus", "close"],
+        visibility: Visibility::ConsensusCoordinator,
+    },
+    Operation {
+        mcp_name: "consensus_list",
+        cli_verb: &["consensus", "list"],
+        visibility: Visibility::ConsensusCoordinator,
+    },
+    Operation { mcp_name: "consensus_show", cli_verb: &["consensus", "show"], visibility: Visibility::ConsensusGroup },
+    Operation {
+        mcp_name: "consensus_reply",
+        cli_verb: &["consensus", "reply"],
+        visibility: Visibility::ConsensusParticipant,
+    },
+    Operation {
+        mcp_name: "consensus_clarify",
+        cli_verb: &["consensus", "clarify"],
+        visibility: Visibility::ConsensusParticipant,
+    },
     Operation { mcp_name: "memory_search", cli_verb: &["memory", "search"], visibility: Visibility::All },
     Operation { mcp_name: "memory_save", cli_verb: &["memory", "save"], visibility: Visibility::NotCounsel },
     Operation { mcp_name: "memory_withdraw", cli_verb: &["memory", "withdraw"], visibility: Visibility::NotCounsel },
@@ -286,13 +335,18 @@ pub const OPERATIONS: &[Operation] = &[
 
 /// Returns every operation visible to `role`, including the single `browser` tool ONLY when
 /// `browser_use` is `true` (with `desktop` disabled).
-pub fn operations_for_with(role: MemberRole, browser_use: bool) -> Vec<Operation> {
+pub fn operations_for_with(role: impl Into<BriefRole>, browser_use: bool) -> Vec<Operation> {
     operations_for_capabilities(role, browser_use, false)
 }
 
 /// Returns every operation visible to `role`, including `browser` and/or `desktop` ONLY when
 /// enabled.
-pub fn operations_for_capabilities(role: MemberRole, browser_use: bool, computer_use: bool) -> Vec<Operation> {
+pub fn operations_for_capabilities(
+    role: impl Into<BriefRole>,
+    browser_use: bool,
+    computer_use: bool,
+) -> Vec<Operation> {
+    let role = role.into();
     OPERATIONS
         .iter()
         .copied()
@@ -306,19 +360,23 @@ pub fn operations_for_capabilities(role: MemberRole, browser_use: bool, computer
 
 /// Returns the MCP tool names visible to `role`, in canonical order (excluding conditional
 /// `browser` and `desktop`; see [`tool_names_for_capabilities`]).
-pub fn tool_names_for(role: MemberRole) -> Vec<&'static str> {
+pub fn tool_names_for(role: impl Into<BriefRole>) -> Vec<&'static str> {
     tool_names_for_capabilities(role, false, false)
 }
 
 /// Returns the MCP tool names visible to `role`, including `browser` ONLY when `browser_use` is
 /// `true`.
-pub fn tool_names_for_with(role: MemberRole, browser_use: bool) -> Vec<&'static str> {
+pub fn tool_names_for_with(role: impl Into<BriefRole>, browser_use: bool) -> Vec<&'static str> {
     tool_names_for_capabilities(role, browser_use, false)
 }
 
 /// Returns the MCP tool names visible to `role`, including `browser` and/or `desktop` ONLY when
 /// enabled.
-pub fn tool_names_for_capabilities(role: MemberRole, browser_use: bool, computer_use: bool) -> Vec<&'static str> {
+pub fn tool_names_for_capabilities(
+    role: impl Into<BriefRole>,
+    browser_use: bool,
+    computer_use: bool,
+) -> Vec<&'static str> {
     operations_for_capabilities(role, browser_use, computer_use).into_iter().map(|op| op.mcp_name).collect()
 }
 
@@ -333,23 +391,24 @@ fn tier_words() -> Vec<&'static str> {
 
 /// Returns the JSON array of MCP tool definitions visible to `role` (excluding conditional
 /// `browser`; see [`tools_for_with`]).
-pub fn tools_for(role: MemberRole) -> Value {
+pub fn tools_for(role: impl Into<BriefRole>) -> Value {
     tools_for_with(role, false)
 }
 
 /// Returns the JSON array of MCP tool definitions visible to `role`, including the single
 /// `browser` tool ONLY when `browser_use` is `true`.
-pub fn tools_for_with(role: MemberRole, browser_use: bool) -> Value {
+pub fn tools_for_with(role: impl Into<BriefRole>, browser_use: bool) -> Value {
     tools_for_capabilities(role, browser_use, false)
 }
 
 /// Returns the JSON array of MCP tool definitions visible to `role`, including `browser` and/or
 /// `desktop` ONLY when enabled.
-pub fn tools_for_capabilities(role: MemberRole, browser_use: bool, computer_use: bool) -> Value {
+pub fn tools_for_capabilities(role: impl Into<BriefRole>, browser_use: bool, computer_use: bool) -> Value {
+    let role = role.into();
     Value::Array(
         operations_for_capabilities(role, browser_use, computer_use)
             .into_iter()
-            .map(|op| tool_schema(role, op.mcp_name))
+            .map(|op| tool_schema(role.role(), op.mcp_name))
             .collect(),
     )
 }
@@ -737,6 +796,7 @@ fn tool_schema(role: MemberRole, name: &str) -> Value {
                 "required": ["handle"]
             }
         }),
+        consensus if consensus.starts_with("consensus_") => crate::consensus_cmd::tool_schema(consensus),
         spec if spec.starts_with("spec_") => crate::specs_cmd::tool_schema(spec),
         "browser" => crate::browser_cmd::tool_schema(),
         "desktop" => crate::desktop_cmd::tool_schema(),
@@ -747,14 +807,14 @@ fn tool_schema(role: MemberRole, name: &str) -> Value {
 /// Validates and converts an MCP tool call into a [`BoardCall`], enforcing role visibility and
 /// strict argument typing (with conditional `browser` and `desktop` disabled; see
 /// [`call_for_capabilities`]).
-pub fn call_for(role: MemberRole, name: &str, arguments: &Value) -> Result<BoardCall, CatalogError> {
+pub fn call_for(role: impl Into<BriefRole>, name: &str, arguments: &Value) -> Result<BoardCall, CatalogError> {
     call_for_capabilities(role, false, false, name, arguments)
 }
 
 /// Validates and converts an MCP tool call into a [`BoardCall`], enforcing role visibility,
 /// per-session ConsensFlow Browser Use gating (`browser_use`), and strict argument typing.
 pub fn call_for_with(
-    role: MemberRole,
+    role: impl Into<BriefRole>,
     browser_use: bool,
     name: &str,
     arguments: &Value,
@@ -766,7 +826,7 @@ pub fn call_for_with(
 /// per-session ConsensFlow Browser Use (`browser_use`) and Computer Use (`computer_use`) gating,
 /// and strict argument typing.
 pub fn call_for_capabilities(
-    role: MemberRole,
+    role: impl Into<BriefRole>,
     browser_use: bool,
     computer_use: bool,
     name: &str,
@@ -782,15 +842,17 @@ pub struct ToolCall {
 }
 
 pub(crate) fn tool_call_for(
-    role: MemberRole,
+    role: impl Into<BriefRole>,
     browser_use: bool,
     computer_use: bool,
     name: &str,
     arguments: &Value,
 ) -> Result<ToolCall, CatalogError> {
+    let seat = role.into();
+    let role = seat.role();
     let offered = OPERATIONS.iter().any(|op| {
         op.mcp_name == name
-            && op.visibility.allows(role)
+            && op.visibility.allows(seat)
             && (op.mcp_name != "browser" || browser_use)
             && (op.mcp_name != "desktop" || computer_use)
     });
@@ -1319,6 +1381,7 @@ pub(crate) fn tool_call_for(
             }
             BoardCall::MemoryWithdraw { handle: need_memory_handle_no_echo("handle")? }
         }
+        consensus if consensus.starts_with("consensus_") => crate::consensus_cmd::call_for(consensus, arguments)?,
         spec if spec.starts_with("spec_") => return crate::specs_cmd::call_for(spec, arguments),
         "browser" => crate::browser_cmd::call_for(arguments)?,
         "desktop" => crate::desktop_cmd::call_for(arguments)?,
@@ -1965,6 +2028,79 @@ mod tests {
             ("desktop", MemberRole::Worker, vec!["desktop", "done"], json!({ "op": "done" })),
         ];
 
+        let (coordinator, participant) = (BriefRole::ConsensusCoordinator, BriefRole::ConsensusParticipant);
+        let of_the_group: Vec<(&str, BriefRole, Vec<&str>, Value)> = vec![
+            (
+                "consensus_ask",
+                coordinator,
+                vec![
+                    "consensus",
+                    "ask",
+                    "Which store?",
+                    "--title",
+                    "Store",
+                    "--context",
+                    "Offline",
+                    "--to",
+                    "c1, c2",
+                    "--parent",
+                    "1",
+                    "--replace",
+                ],
+                json!({
+                    "kind": "first", "question": "Which store?", "title": "Store", "context": "Offline",
+                    "to": ["c1", "c2"], "parent": 1, "replace": true
+                }),
+            ),
+            ("consensus_ask", coordinator, vec!["consensus", "ask", "--round", "#3"], json!({ "round": 3 })),
+            (
+                "consensus_ask",
+                coordinator,
+                vec!["consensus", "ask", "--followup", "And", "backups?"],
+                json!({ "kind": "followup", "question": "And backups?" }),
+            ),
+            (
+                "consensus_ask",
+                coordinator,
+                vec!["consensus", "ask", "--verify", "It works offline", "--to", "c3"],
+                json!({ "kind": "verify", "question": "It works offline", "to": ["c3"] }),
+            ),
+            (
+                "consensus_amend",
+                coordinator,
+                vec!["consensus", "amend", "Two users at most", "--round", "2"],
+                json!({ "body": "Two users at most", "round": 2 }),
+            ),
+            (
+                "consensus_note",
+                coordinator,
+                vec!["consensus", "note", "Backups", "--question", "How often?", "--context", "Offline"],
+                json!({ "title": "Backups", "question": "How often?", "context": "Offline" }),
+            ),
+            ("consensus_close", coordinator, vec!["consensus", "close", "SQLite."], json!({ "synthesis": "SQLite." })),
+            ("consensus_close", coordinator, vec!["consensus", "close"], json!({})),
+            ("consensus_list", coordinator, vec!["consensus", "list"], json!({})),
+            ("consensus_show", coordinator, vec!["consensus", "show"], json!({})),
+            ("consensus_show", participant, vec!["consensus", "show", "2"], json!({ "round": 2 })),
+            (
+                "consensus_reply",
+                participant,
+                vec!["consensus", "reply", "--round", "2", "SQLite"],
+                json!({ "body": "SQLite", "round": 2 }),
+            ),
+            (
+                "consensus_clarify",
+                participant,
+                vec!["consensus", "clarify", "How many users?"],
+                json!({ "body": "How many users?" }),
+            ),
+        ];
+        let cases: Vec<_> = cases
+            .into_iter()
+            .map(|(name, role, words, args)| (name, BriefRole::from(role), words, args))
+            .chain(of_the_group)
+            .collect();
+
         // Every operation declared in OPERATIONS must be covered in the parity matrix above.
         for op in OPERATIONS {
             assert!(
@@ -2426,8 +2562,9 @@ mod tests {
 
     #[test]
     fn text_commands_match_catalog_operations_for_every_role() {
-        assert_eq!(OPERATIONS.len(), 28);
-        for role in MemberRole::ALL {
+        assert_eq!(OPERATIONS.len(), 36);
+        let of_the_group = [BriefRole::ConsensusCoordinator, BriefRole::ConsensusParticipant];
+        for role in MemberRole::ALL.into_iter().map(BriefRole::from).chain(of_the_group) {
             for computer_use in [false, true] {
                 for browser_use in [false, true] {
                     let expected = tool_names_for_capabilities(role, browser_use, computer_use);
@@ -2452,6 +2589,37 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// The Consensus Group's tools are its Coordinator's and its participants': any other team member,
+    /// another Counsel included, is neither offered one nor served it, on either channel.
+    #[test]
+    fn consensus_tools_are_offered_to_the_group_alone() {
+        let of = |seat: BriefRole| {
+            let names = tool_names_for_capabilities(seat, true, true);
+            names.into_iter().filter(|name| name.starts_with("consensus_")).collect::<Vec<_>>()
+        };
+        assert_eq!(
+            of(BriefRole::ConsensusCoordinator),
+            [
+                "consensus_ask",
+                "consensus_amend",
+                "consensus_note",
+                "consensus_close",
+                "consensus_list",
+                "consensus_show"
+            ]
+        );
+        assert_eq!(of(BriefRole::ConsensusParticipant), ["consensus_show", "consensus_reply", "consensus_clarify"]);
+        for role in MemberRole::ALL {
+            assert!(of(role.into()).is_empty(), "{role:?}");
+            for op in OPERATIONS.iter().filter(|op| op.mcp_name.starts_with("consensus_")) {
+                let refused = call_for(role, op.mcp_name, &json!({})).unwrap_err();
+                assert_eq!(refused.code, CatalogError::UNKNOWN_TOOL, "{role:?} {}", op.mcp_name);
+            }
+        }
+        // Whom to go on without is the person's to say: no tool does it.
+        assert!(!OPERATIONS.iter().any(|op| op.mcp_name.contains("skip") || op.mcp_name.contains("summarize")));
     }
 
     /// `BC-01`: each code the host may give a board call is served by its own code, matched

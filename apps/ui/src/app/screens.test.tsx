@@ -35,7 +35,7 @@ const member = (name: string, over: Partial<MemberView> = {}): MemberView => ({
   status: null,
   unread: 0,
   held: null,
-  stopped: false, startedOn: null, restartsAtRest: false, switchingTo: null, atRest: false, note: null, availability: { state: "available" as const }, terminals: [],
+  stopped: false, startedOn: null, restartsAtRest: false, isConsensusCoordinator: false, inConsensus: false, switchingTo: null, atRest: false, note: null, availability: { state: "available" as const }, terminals: [],
   tier: over.role === "chief" || over.role === "counsel" ? null : "standard",
   ...over,
 });
@@ -670,7 +670,7 @@ describe("a project's menu and its dialogs", () => {
     expect(texts(page, "td[aria-label='the standard worker slot'] .slot-card .member-meta")).toEqual(["Codex · small · args: -a never", "ready"]);
     expect(texts(page, "td[aria-label='the complex worker slot'] .slot-card .member-meta")).toEqual(["Pi · default model", "ready"]);
     expect(page.querySelector("button[aria-label='Edit w1']")).not.toBeNull();
-    expect(texts(page, ".leader-empty button")).toEqual(["Hire Counsel"]);
+    expect(texts(page, ".leader-empty button")).toEqual(["Hire Counsel", "Add Consensus Coordinator"]);
     expect([...page.querySelectorAll("button")].some((one) => one.textContent === "Add a worker" || one.textContent === "Suggest a team")).toBe(false);
     // Up to 3 Counsels are allowed: a third is still offered at two, and with 3 hired the Counsel empty well hides.
     const counsels = (count: number) =>
@@ -682,8 +682,8 @@ describe("a project's menu and its dialogs", () => {
           onClose={nothing}
         />,
       );
-    expect(texts(counsels(2), ".leader-empty")).toEqual(["Counsel (2/3)Hire Counsel"]);
-    expect(texts(counsels(3), ".leader-empty button")).toEqual([]);
+    expect(texts(counsels(2), ".leader-empty")).toEqual(["Counsel (2/3)Hire Counsel", "Consensus (optional)Add Consensus Coordinator"]);
+    expect(texts(counsels(3), ".leader-empty button")).toEqual(["Add Consensus Coordinator"]);
   });
 
   it("asks for a new project's folder, mandatory Chief + optional Counsels, and all six taking roles below", () => {
@@ -696,7 +696,7 @@ describe("a project's menu and its dialogs", () => {
     expect(texts(page, "legend")).toEqual(["Leadership", "Team slots"]);
     // Mandatory Chief cannot be removed; Counsel empty well offers Hire Counsel (0/3).
     expect(page.querySelector(".leader-card[data-role='chief'] .slot-fire")).toBeNull();
-    expect(texts(page, ".leader-empty button")).toEqual(["Hire Counsel"]);
+    expect(texts(page, ".leader-empty button")).toEqual(["Hire Counsel", "Add Consensus Coordinator"]);
     // Team slots open in one uniform 6-role × 4-tier table, with zero tier-less bands.
     expect(page.querySelector(".slot-band, [data-role='lead'], table.slots [colspan='4']")).toBeNull();
     expect([...page.querySelectorAll(".slot-grid > *")].map((one) => one.getAttribute("data-role") ?? one.className)).toEqual(["slots-scroll"]);

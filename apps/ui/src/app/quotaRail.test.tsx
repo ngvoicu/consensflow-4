@@ -810,6 +810,8 @@ describe("App live sync, host switching, sidebar layout, and TaskDrawer SlotWait
       stopped: false,
       startedOn: null,
       restartsAtRest: false,
+      isConsensusCoordinator: false,
+      inConsensus: false,
       switchingTo: null,
       atRest: false,
       note: null,

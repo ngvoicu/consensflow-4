@@ -1,14 +1,14 @@
-// The person's global rules as the Settings dialog holds them: nine blocks (one for all roles,
-// one for each role a person can pick), what the host keeps of each, and what the person has
-// typed since. Architect / Advisor is one role with one block, kept under `architect`.
+// The person's global rules as the Settings dialog holds them: ten blocks (one for all roles, one
+// for each role a person can pick, and the Consensus Coordinator's, a Counsel with rules of its
+// own), what the host keeps of each, and what the person has typed since. Architect / Advisor is one role with one block, kept under `architect`.
 
 import type { BoardCall } from "../bindings/BoardCall";
 import type { GlobalRules } from "../bindings/GlobalRules";
 import type { RoleRules } from "../bindings/RoleRules";
 import { isSelectableRole, type SelectableMemberRole } from "./roles";
 
-/** One rules block: the one shared by all roles, or a role's own. */
-export type RuleKey = "all" | SelectableMemberRole;
+/** One rules block: the one shared by all roles, a role's own, or the Consensus Coordinator's. */
+export type RuleKey = "all" | "consensusCoordinator" | SelectableMemberRole;
 
 export interface RuleEntry {
   key: RuleKey;
@@ -26,6 +26,7 @@ export const RULE_GROUPS: ReadonlyArray<{ title: string; entries: readonly RuleE
     entries: [
       { key: "chief", label: "Chief" },
       { key: "counsel", label: "Counsel" },
+      { key: "consensusCoordinator", label: "Consensus Coordinator" },
     ],
   },
   {
@@ -58,6 +59,7 @@ export function noRules(): RulesByKey {
 export function rulesByKey(rules: GlobalRules): RulesByKey {
   const out = noRules();
   out.all = rules.all;
+  out.consensusCoordinator = rules.consensusCoordinator ?? "";
   for (const one of rules.roles) {
     if (isSelectableRole(one.role) && one.role in out) {
       out[one.role] = one.text;
@@ -76,7 +78,11 @@ export function builtInByKey(builtIn: GlobalRules | null | undefined): Partial<R
   if (!builtIn) {
     return out;
   }
-  const given: Array<[string, unknown]> = [["all", builtIn.all], ...(builtIn.roles ?? []).map((one): [string, unknown] => [one.role, one.text])];
+  const given: Array<[string, unknown]> = [
+    ["all", builtIn.all],
+    ["consensusCoordinator", builtIn.consensusCoordinator],
+    ...(builtIn.roles ?? []).map((one): [string, unknown] => [one.role, one.text]),
+  ];
   for (const [key, text] of given) {
     const entry = RULE_ENTRIES.find((one) => one.key === key);
     if (entry && typeof text === "string" && text.trim() !== "") {
@@ -154,6 +160,8 @@ export function rulesSetCall(saved: RulesByKey, drafts: Partial<RulesByKey>): Ru
     }
     if (key === "all") {
       call.all = kept;
+    } else if (key === "consensusCoordinator") {
+      call.consensus_coordinator = kept;
     } else {
       roles.push({ role: key, text: kept });
     }
@@ -161,7 +169,12 @@ export function rulesSetCall(saved: RulesByKey, drafts: Partial<RulesByKey>): Ru
   if (roles.length > 0) {
     call.roles = roles;
   }
-  return call.all === undefined && roles.length === 0 ? null : call;
+  return blocksIn(call) === 0 ? null : call;
+}
+
+/** How many blocks a save changes. */
+export function blocksIn(call: RulesSetCall): number {
+  return (call.all === undefined ? 0 : 1) + (call.consensus_coordinator === undefined ? 0 : 1) + (call.roles?.length ?? 0);
 }
 
 /**
@@ -169,9 +182,10 @@ export function rulesSetCall(saved: RulesByKey, drafts: Partial<RulesByKey>): Ru
  * the owner's approved wording, character for character. What all roles share stands once, in
  * the block for all roles; each other block adds only what applies to its role. Worker adds
  * nothing, as the shared rules cover it, so the button clears what it holds. Once in a block the
- * text is the person's own, like any they typed: nothing here is read again for it.
+ * text is the person's own, like any they typed: nothing here is read again for it. The Consensus
+ * Coordinator's block has none approved: the button leaves it as it is.
  */
-export const RECOMMENDED_RULES: Readonly<RulesByKey> = {
+export const RECOMMENDED_RULES: Readonly<Omit<RulesByKey, "consensusCoordinator"> & Partial<RulesByKey>> = {
   all: [
     "- Prefer the simplest solution that works. Follow the project's existing patterns.",
     "- Remove duplication and dead code in what you touch. Propose larger refactors instead of doing them.",
@@ -208,7 +222,7 @@ export function recommendedDiff(saved: RulesByKey, drafts: Partial<RulesByKey>):
     const draft = drafts[key];
     const current = draft === undefined ? saved[key] : normalizeRules(draft);
     const target = RECOMMENDED_RULES[key];
-    if (current === target) {
+    if (target === undefined || current === target) {
       continue;
     }
     next[key] = target;

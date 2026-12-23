@@ -88,6 +88,8 @@ fn start(dir: String, name: &str) -> BoardCall {
             effort: None,
             read: None,
             args: Vec::new(),
+            is_consensus_coordinator: false,
+            in_consensus: false,
         }],
         specs: None,
     }
@@ -261,6 +263,8 @@ async fn task_scoped_grant_blocks_sibling_mutation_and_rejects_after_revocation(
             effort: None,
             read: None,
             args: Vec::new(),
+            is_consensus_coordinator: false,
+            in_consensus: false,
         },
     )
     .await;

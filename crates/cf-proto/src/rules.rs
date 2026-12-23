@@ -1,5 +1,6 @@
 //! The person's global rules: standing instructions for every project on this host, one block
-//! shared by all roles and one block for each role, added last to each member's role brief.
+//! shared by all roles, one block for each role, and one for the Consensus Coordinator, added
+//! last to each member's role brief.
 //!
 //! Each block is plain text the person writes, normalized and capped by [`check_rules_block`].
 //! Only the person reads or changes them; no agent has a call for either.
@@ -12,6 +13,9 @@ use crate::board::MemberRole;
 /// The most one rules block may hold, in UTF-8 bytes after [`check_rules_block`] normalizes it.
 pub const GLOBAL_RULES_BLOCK_MAX_BYTES: usize = 2_500;
 
+/// The word the Consensus Coordinator's block is named by, beside the roles' own words.
+pub const CONSENSUS_COORDINATOR: &str = "consensus-coordinator";
+
 /// The rules block for one role.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
@@ -21,18 +25,23 @@ pub struct RoleRules {
     pub text: String,
 }
 
-/// The global rules: the block for all roles, and a block for each role that has one. Its
-/// canonical form ([`GlobalRules::canonical`]) holds only non-empty blocks, roles in
-/// [`MemberRole::ALL`] order, each role once.
+/// The global rules: the block for all roles, a block for each role that has one, and the
+/// Consensus Coordinator's, which is no role of its own. Its canonical form
+/// ([`GlobalRules::canonical`]) holds only non-empty blocks, roles in [`MemberRole::ALL`] order,
+/// each role once.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, TS)]
 #[serde(rename_all = "camelCase")]
 #[ts(export)]
 pub struct GlobalRules {
     pub all: String,
     pub roles: Vec<RoleRules>,
+    /// The Consensus Coordinator's own block, in place of the Counsel's.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    #[ts(as = "Option<String>", optional)]
+    pub consensus_coordinator: String,
 }
 
-/// Either block may be left out. A role this build does not know is skipped, not refused: a host
+/// Any block may be left out. A role this build does not know is skipped, not refused: a host
 /// of another build on the same protocol may still name one. Stored legacy roles (`advisor`) are
 /// kept via [`MemberRole::from_stored_word`] so saved historical `GlobalRules` receipts replay
 /// intact. A malformed block is refused.
@@ -45,6 +54,8 @@ impl<'de> Deserialize<'de> for GlobalRules {
             all: String,
             #[serde(default)]
             roles: Vec<SentRole>,
+            #[serde(default)]
+            consensus_coordinator: String,
         }
         #[derive(Deserialize)]
         #[serde(rename_all = "camelCase")]
@@ -52,14 +63,14 @@ impl<'de> Deserialize<'de> for GlobalRules {
             role: String,
             text: String,
         }
-        let SentRules { all, roles } = SentRules::deserialize(deserializer)?;
+        let SentRules { all, roles, consensus_coordinator } = SentRules::deserialize(deserializer)?;
         let roles = roles
             .into_iter()
             .filter_map(|SentRole { role, text }| {
                 MemberRole::from_stored_word(&role).map(|role| RoleRules { role, text })
             })
             .collect();
-        Ok(Self { all, roles })
+        Ok(Self { all, roles, consensus_coordinator })
     }
 }
 
@@ -72,16 +83,23 @@ impl GlobalRules {
         (self.all.as_str(), own)
     }
 
+    /// The two blocks the Consensus Coordinator is given: the one for all roles, and its own.
+    pub fn for_consensus_coordinator(&self) -> (&str, &str) {
+        (&self.all, &self.consensus_coordinator)
+    }
+
     /// Whether no block holds any text.
     pub fn is_empty(&self) -> bool {
-        self.all.is_empty() && self.roles.iter().all(|rules| rules.text.is_empty())
+        self.all.is_empty()
+            && self.consensus_coordinator.is_empty()
+            && self.roles.iter().all(|rules| rules.text.is_empty())
     }
 
     /// The same rules in canonical form: empty blocks left out, roles in [`MemberRole::ALL`]
     /// order, and a role named twice kept once, with its later text.
-    pub fn canonical(self) -> Self {
+    pub fn canonical(mut self) -> Self {
         let mut by_role: [Option<String>; MemberRole::ALL.len()] = Default::default();
-        for rules in self.roles {
+        for rules in std::mem::take(&mut self.roles) {
             if let Some(at) = MemberRole::ALL.iter().position(|role| *role == rules.role) {
                 by_role[at] = Some(rules.text);
             }
@@ -91,7 +109,7 @@ impl GlobalRules {
             .zip(by_role)
             .filter_map(|(role, text)| text.filter(|text| !text.is_empty()).map(|text| RoleRules { role, text }))
             .collect();
-        Self { all: self.all, roles }
+        Self { roles, ..self }
     }
 }
 
@@ -114,9 +132,10 @@ pub struct RoleRulesArchive {
 pub struct GlobalRulesView {
     pub rules: GlobalRules,
     pub block_max_bytes: u32,
-    /// Built-in default instructions ConsensFlow injects for all roles (`all`) and for each
-    /// individual role (`roles`), shown read-only in Settings so users know what is already
-    /// injected before writing global rules. Additive: a host before it leaves it out.
+    /// Built-in default instructions ConsensFlow injects for all roles (`all`), for each
+    /// individual role (`roles`) and for the Consensus Coordinator, shown read-only in Settings so
+    /// users know what is already injected before writing global rules. Additive: a host before it
+    /// leaves it out.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub built_in: Option<GlobalRules>,
@@ -200,6 +219,7 @@ mod tests {
                 RoleRules { role: MemberRole::Chief, text: "Plan first.".to_owned() },
                 RoleRules { role: MemberRole::Worker, text: "Run the tests.".to_owned() },
             ],
+            consensus_coordinator: String::new(),
         };
         assert_eq!(rules.for_role(MemberRole::Chief), ("Answer in English.", "Plan first."));
         assert_eq!(rules.for_role(MemberRole::Worker), ("Answer in English.", "Run the tests."));
@@ -208,12 +228,16 @@ mod tests {
 
         assert_eq!(GlobalRules::default().for_role(MemberRole::Architect), ("", ""));
         assert!(GlobalRules::default().is_empty());
-        let blank =
-            GlobalRules { all: String::new(), roles: vec![RoleRules { role: MemberRole::Chief, text: String::new() }] };
+        let blank = GlobalRules {
+            all: String::new(),
+            roles: vec![RoleRules { role: MemberRole::Chief, text: String::new() }],
+            consensus_coordinator: String::new(),
+        };
         assert!(blank.is_empty());
         let only_role = GlobalRules {
             all: String::new(),
             roles: vec![RoleRules { role: MemberRole::Designer, text: "x".to_owned() }],
+            consensus_coordinator: String::new(),
         };
         assert!(!only_role.is_empty());
         assert_eq!(only_role.for_role(MemberRole::Designer), ("", "x"));
@@ -230,6 +254,7 @@ mod tests {
                 RoleRules { role: MemberRole::Chief, text: "coordinate".to_owned() },
                 RoleRules { role: MemberRole::Counsel, text: "second".to_owned() },
             ],
+            consensus_coordinator: String::new(),
         };
         let canonical = rules.canonical();
         assert_eq!(
@@ -241,14 +266,45 @@ mod tests {
                     RoleRules { role: MemberRole::Counsel, text: "second".to_owned() },
                     RoleRules { role: MemberRole::Designer, text: "draw".to_owned() },
                 ],
+                consensus_coordinator: String::new(),
             }
         );
         assert_eq!(canonical.clone().canonical(), canonical);
         let cleared = GlobalRules {
             all: String::new(),
             roles: vec![RoleRules { role: MemberRole::Tester, text: String::new() }],
+            consensus_coordinator: String::new(),
         };
         assert_eq!(cleared.canonical(), GlobalRules::default());
+    }
+
+    /// The Consensus Coordinator's block stands beside the Counsel's: each is given its own, the
+    /// rules are not empty with it alone, and rules from before it read as without one.
+    #[test]
+    fn the_consensus_coordinators_block_is_its_own() {
+        let rules = GlobalRules {
+            all: "Answer in English.".to_owned(),
+            roles: vec![RoleRules { role: MemberRole::Counsel, text: "Name the risk.".to_owned() }],
+            consensus_coordinator: "Quote each position.".to_owned(),
+        };
+        assert_eq!(rules.for_consensus_coordinator(), ("Answer in English.", "Quote each position."));
+        assert_eq!(rules.for_role(MemberRole::Counsel), ("Answer in English.", "Name the risk."));
+        assert_eq!(rules.clone().canonical(), rules);
+        let alone = GlobalRules { consensus_coordinator: "Quote each position.".to_owned(), ..Default::default() };
+        assert!(!alone.is_empty());
+        assert_eq!(alone.clone().canonical(), alone);
+
+        let wire = serde_json::json!({ "all": "", "roles": [], "consensusCoordinator": "Quote each position." });
+        assert_eq!(serde_json::to_value(&alone).unwrap(), wire);
+        assert_eq!(serde_json::from_value::<GlobalRules>(wire).unwrap(), alone);
+        let before = serde_json::json!({ "all": "", "roles": [] });
+        assert_eq!(serde_json::to_value(GlobalRules::default()).unwrap(), before);
+        assert_eq!(serde_json::from_value::<GlobalRules>(before).unwrap(), GlobalRules::default());
+        // Kept beside a role this build does not know, which is skipped.
+        let newer = serde_json::json!({ "roles": [{ "role": "retired", "text": "x" }], "consensusCoordinator": "Y." });
+        let read = serde_json::from_value::<GlobalRules>(newer).unwrap();
+        assert_eq!((read.roles.len(), read.consensus_coordinator.as_str()), (0, "Y."));
+        assert!(serde_json::from_value::<GlobalRules>(serde_json::json!({ "consensusCoordinator": 7 })).is_err());
     }
 
     #[test]
@@ -257,6 +313,7 @@ mod tests {
             rules: GlobalRules {
                 all: "Be brief.".to_owned(),
                 roles: vec![RoleRules { role: MemberRole::Reviewer, text: "Cite lines.".to_owned() }],
+                consensus_coordinator: String::new(),
             },
             block_max_bytes: GLOBAL_RULES_BLOCK_MAX_BYTES as u32,
             built_in: None,
@@ -280,6 +337,7 @@ mod tests {
             built_in: Some(GlobalRules {
                 all: "Shared folder.".to_owned(),
                 roles: vec![RoleRules { role: MemberRole::Worker, text: "Complete the task.".to_owned() }],
+                consensus_coordinator: String::new(),
             }),
             ..view.clone()
         };
@@ -317,9 +375,17 @@ mod tests {
             }
         });
         let settings = GlobalRulesView {
-            rules: GlobalRules { all: "Be brief.".to_owned(), roles: known.clone() },
+            rules: GlobalRules {
+                all: "Be brief.".to_owned(),
+                roles: known.clone(),
+                consensus_coordinator: String::new(),
+            },
             block_max_bytes: GLOBAL_RULES_BLOCK_MAX_BYTES as u32,
-            built_in: Some(GlobalRules { all: "Shared folder.".to_owned(), roles: known }),
+            built_in: Some(GlobalRules {
+                all: "Shared folder.".to_owned(),
+                roles: known,
+                consensus_coordinator: String::new(),
+            }),
             architect_archive: None,
         };
         assert_eq!(serde_json::from_value::<GlobalRulesView>(reply["settings"].clone()).unwrap(), settings);

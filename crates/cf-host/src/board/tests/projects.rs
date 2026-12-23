@@ -1302,6 +1302,8 @@ fn hired(name: &str, role: MemberRole, harness: &str, args: &[&str]) -> BoardCal
         effort: None,
         read: None,
         args: args_of(args),
+        is_consensus_coordinator: false,
+        in_consensus: false,
     }
 }
 

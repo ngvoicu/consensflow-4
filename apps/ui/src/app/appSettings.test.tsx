@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 // Settings (the gear, GR-08/GR-09): reachable with no project open, keyed by machine and
-// connection, says which host it edits, and holds Global rules (nine blocks, one editor,
+// connection, says which host it edits, and holds Global rules (ten blocks, one editor,
 // one Save of what changed) beside Capabilities.
 
 import { act } from "react";
@@ -316,8 +316,12 @@ const APPROVED = {
 const VERIFY = "- Verify facts with available tools and sources. Respect explicit task restrictions.";
 /** What the host keeps of one block at most, in UTF-8 bytes (`GLOBAL_RULES_BLOCK_MAX_BYTES` in `cf-proto`). */
 const HOST_BLOCK_MAX = 2500;
-/** The 9 blocks, in the order the dialog lists them. */
+/** The 9 blocks with an approved text of their own, in the order the dialog lists them. */
 const NINE = ["all", "chief", "counsel", "worker", "frontend", "architect", "reviewer", "tester", "designer"] as const;
+/** Every block: the Consensus Coordinator's has no approved text, and Use recommended leaves it alone. */
+const BLOCKS = ["all", "chief", "counsel", "consensusCoordinator", ...NINE.slice(3)] as const;
+/** What the page holds once the recommended rules are saved where nothing was. */
+const RECOMMENDED_HELD = { ...APPROVED, consensusCoordinator: "" };
 /** The blocks with an approved text, which a press fills where they are empty. */
 const FILLED = NINE.filter((key) => APPROVED[key] !== "");
 /** Roles as a save names them, each with its approved text. */
@@ -328,10 +332,10 @@ const FILLED_ROLES = approvedRoles(...FILLED.filter((key) => key !== "all"));
 const FIELD_NAMES = [...RULE_ENTRIES.map((one) => one.label), "Image Designer"];
 
 describe("the recommended rules, as approved", () => {
-  it("are the 9 approved texts, character for character, one for every block, Worker's empty, and none for Lead or Advisor apart", () => {
+  it("are the 9 approved texts, character for character, one for all and for every role, Worker's empty, and none for Lead, Advisor or the Consensus Coordinator", () => {
     expect(RECOMMENDED_RULES).toEqual(APPROVED);
     expect(Object.keys(RECOMMENDED_RULES).sort()).toEqual([...NINE].sort());
-    expect(RULE_ENTRIES.map((one) => one.key)).toEqual([...NINE]);
+    expect(RULE_ENTRIES.map((one) => one.key)).toEqual([...BLOCKS]);
     expect("advisor" in RECOMMENDED_RULES).toBe(false);
     expect("lead" in RECOMMENDED_RULES).toBe(false);
     expect(FILLED).toEqual(NINE.filter((key) => key !== "worker"));
@@ -363,7 +367,7 @@ describe("the recommended rules, as approved", () => {
     expect(freshDiff.empty).toEqual(FILLED);
     expect(freshDiff.replacing).toEqual([]);
     expect(Object.keys(freshDiff.drafts)).toEqual(FILLED);
-    expect({ ...noRules(), ...freshDiff.drafts }).toEqual(APPROVED);
+    expect({ ...noRules(), ...freshDiff.drafts }).toEqual(RECOMMENDED_HELD);
     expect(recommendedDrafts(noRules(), {})).toEqual(freshDiff.drafts);
     expect(rulesSetCall(noRules(), freshDiff.drafts)).toEqual({ call: "globalRulesSet", all: APPROVED.all, roles: FILLED_ROLES });
     expect(recommendedDiff(noRules(), freshDiff.drafts)).toEqual({ drafts: {}, empty: [], replacing: [] });
@@ -411,6 +415,7 @@ describe("AppSettingsDialog", () => {
     expect([...page.querySelectorAll('[role="tab"]')].map((tab) => tab.textContent)).toEqual([
       "Global rules",
       "Default team",
+      "Default Counsel & Consensus",
       "Capabilities",
       "Quota",
     ]);
@@ -440,12 +445,12 @@ describe("AppSettingsDialog", () => {
     ]);
     expect(groups).toEqual([
       ["Shared", ["All roles"]],
-      ["Leadership", ["Chief", "Counsel"]],
+      ["Leadership", ["Chief", "Counsel", "Consensus Coordinator"]],
       ["Taking roles", ["Worker", "Frontend", "Architect / Advisor", "Reviewer", "Tester"]],
       ["Media", ["Image designer"]],
     ]);
     const keys = [...page.querySelectorAll<HTMLElement>(".rules-entry")].map((one) => one.dataset.key);
-    expect(keys).toEqual(["all", "chief", "counsel", "worker", "frontend", "architect", "reviewer", "tester", "designer"]);
+    expect(keys).toEqual(["all", "chief", "counsel", "consensusCoordinator", "worker", "frontend", "architect", "reviewer", "tester", "designer"]);
     expect(entry(page, "lead")).toBeNull();
     expect(keys).toEqual(RULE_ENTRIES.map((one) => one.key));
 
@@ -780,6 +785,7 @@ describe("AppSettingsDialog", () => {
     expect(tabs.map((tab) => [tab.textContent, tab.getAttribute("aria-controls")])).toEqual([
       ["Global rules", "settings-panel-rules"],
       ["Default team", "settings-panel-defaultTeam"],
+      ["Default Counsel & Consensus", "settings-panel-defaultCounsel"],
       ["Capabilities", "settings-panel-capabilities"],
       ["Quota", "settings-panel-quota"],
     ]);
@@ -802,10 +808,16 @@ describe("AppSettingsDialog", () => {
     await act(async () => {
       tablist.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowRight", bubbles: true }));
     });
+    await act(async () => {
+      tablist.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowRight", bubbles: true }));
+    });
     await settle();
     expect(capabilitiesTab(page)?.getAttribute("aria-selected")).toBe("true");
     expect(page.querySelector<HTMLElement>("#settings-panel-capabilities")?.hidden).toBe(false);
 
+    await act(async () => {
+      tablist.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowLeft", bubbles: true }));
+    });
     await act(async () => {
       tablist.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowLeft", bubbles: true }));
     });
@@ -1293,7 +1305,7 @@ describe("Software Engineering Best Practices, above the blocks", () => {
     await press(button(page, "Save"));
 
     expect(host.sets()).toEqual([{ call: "globalRulesSet", all: APPROVED.all, roles: FILLED_ROLES }]);
-    expect(rulesByKey(host.rules())).toEqual(APPROVED);
+    expect(rulesByKey(host.rules())).toEqual(RECOMMENDED_HELD);
     const sent = JSON.stringify(host.sets());
     for (const words of [HEADING, HELP, USE, "Apply recommended"]) {
       expect(sent).not.toContain(words);
@@ -1409,7 +1421,7 @@ describe("Software Engineering Best Practices, above the blocks", () => {
         roles: approvedRoles("chief", "worker", "frontend", "architect", "reviewer", "tester", "designer"),
       },
     ]);
-    expect(rulesByKey(host.rules())).toEqual(APPROVED);
+    expect(rulesByKey(host.rules())).toEqual(RECOMMENDED_HELD);
     expect(useRecommended(page)?.disabled).toBe(true);
     expect(recommendSays(page)).toBe(ALREADY_RECOMMENDED);
   });
@@ -1636,7 +1648,7 @@ describe("Software Engineering Best Practices, above the blocks", () => {
     expect(host.sets()).toEqual([
       { call: "globalRulesSet", all: APPROVED.all, roles: approvedRoles("chief", "counsel", "worker", "frontend", "architect", "reviewer", "tester", "designer") },
     ]);
-    expect(rulesByKey(host.rules())).toEqual(APPROVED);
+    expect(rulesByKey(host.rules())).toEqual(RECOMMENDED_HELD);
     expect(recommendSays(page)).toBe(ALREADY_RECOMMENDED);
   });
 
@@ -1808,13 +1820,13 @@ describe("[OE-09] Architect / Advisor rules: one ordinary block", () => {
     for (const [name, archive] of [["plain", undefined], ["backup", EARLIER]] as const) {
       const host = rulesHost(rules, { builtIn: ROLE_BUILT_IN, ...(archive ? { archive } : {}) });
       const page = await mount(<AppSettingsDialog key={name} bridge={host.bridge} hostLabel="Local" host={NEW_HOST} onClose={() => undefined} />);
-      // The list: nine blocks, each line made of the same parts, and nothing on the page above them but the offer.
-      expect([...page.querySelectorAll<HTMLElement>(".rules-entry")].map((one) => one.dataset.key)).toEqual([...NINE]);
+      // The list: ten blocks, each line made of the same parts, and nothing on the page above them but the offer.
+      expect([...page.querySelectorAll<HTMLElement>(".rules-entry")].map((one) => one.dataset.key)).toEqual([...BLOCKS]);
       expect(entryShape(page, "architect")).toEqual(entryShape(page, "reviewer"));
       expect(rulesPanel(page)?.querySelector(".settings-panel")?.firstElementChild).toBe(recommend(page));
 
       // Whichever block is shown: nothing to choose between, nothing dated, nothing said aloud, and no word of the earlier texts.
-      for (const key of NINE) {
+      for (const key of BLOCKS) {
         await press(entry(page, key));
         expect(rulesPanel(page)?.querySelector('input, fieldset, time, [role="alert"], [role="note"]'), key).toBeNull();
         expect(page.textContent, key).not.toContain(EARLIER.architect);

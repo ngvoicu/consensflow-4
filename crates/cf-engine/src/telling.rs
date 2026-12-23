@@ -438,8 +438,8 @@ impl Telling {
         self.rest_blocker(now_ms).is_none()
     }
 
-    /// Keys the person typed into the pane.
-    pub fn keys(&mut self, now_ms: u64, bytes: &[u8]) {
+    /// Keys the person typed into the pane. Says whether they sent the agent something of theirs.
+    pub fn keys(&mut self, now_ms: u64, bytes: &[u8]) -> bool {
         self.person_touched = true;
         self.door_failed = false;
         self.keys_at_ms = Some(now_ms);
@@ -503,6 +503,12 @@ impl Telling {
             self.phase = DeliveryPhase::Idle;
             self.forget_told();
         }
+        self.draft.take_text_sent()
+    }
+
+    /// Whether the person typed something into the prompt and did not send it.
+    pub fn unsent_input(&self) -> bool {
+        self.draft.pending()
     }
 
     /// Whatever comes to the head next is told anew, and once more.
@@ -2730,13 +2736,19 @@ mod tests {
         use ProgramState::Error;
         type Happens = fn(&mut Telling, u64);
         let cases: [(&str, Happens); 8] = [
-            ("a key", |t, at| t.keys(at, b"\x1b[B")),
-            ("a draft", |t, at| t.keys(at, b"half a")),
+            ("a key", |t, at| {
+                t.keys(at, b"\x1b[B");
+            }),
+            ("a draft", |t, at| {
+                t.keys(at, b"half a");
+            }),
             ("a draft cleared", |t, at| {
                 t.keys(at, b"a");
                 t.keys(at, b"\x03");
             }),
-            ("a screen opened", |t, at| t.keys(at, b"/model\r")),
+            ("a screen opened", |t, at| {
+                t.keys(at, b"/model\r");
+            }),
             ("something ahead of it, gone again", |t, at| {
                 // The person is asked something just then, so it is not told of either.
                 t.status(at, Some(Blocked));

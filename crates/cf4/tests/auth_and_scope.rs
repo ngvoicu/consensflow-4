@@ -434,6 +434,8 @@ fn a_projects_folder_is_never_read_from_where_the_host_runs() {
                     effort: None,
                     read: None,
                     args: vec![steps.to_string_lossy().into_owned()],
+                    is_consensus_coordinator: false,
+                    in_consensus: false,
                 }],
                 specs: None,
             },
@@ -1659,6 +1661,7 @@ fn the_architect_advisor_legacy_rules_transition_and_backup_work_through_cf4() {
         .global_rules_patch_state(
             None,
             &[block(MemberRole::Architect, "Design first."), block(MemberRole::Advisor, "Advise only.")],
+            None,
         )
         .unwrap();
 

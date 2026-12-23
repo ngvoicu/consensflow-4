@@ -126,8 +126,13 @@ use crate::quota::QuotaStatusView;
 // `BoardReply::DefaultTeam` / `DefaultTeamSaved`, both about no project; a project's
 // `BoardCall::TeamApplyDefault` and `BoardView::default_team_differing` (`TeamSlot`); and
 // `BoardCall::MembersAdd` / `BoardReply::Members`, which adds several members or none.
-pub const PROTOCOL_VERSION: u32 = 30;
-pub const MIN_PROTOCOL_VERSION: u32 = 30;
+// 31: `v4.0.0-alpha.52` adds the Counsel Consensus Group (`crate::consensus`): the Coordinator and
+// participant marks of `MemberSpec`, `MemberAdd` and `MemberView`, `BoardCall::MemberConsensusSet`,
+// the `BoardCall::Consensus*` calls and `BoardView::consensus`, the person's alone; the
+// `consensus_coordinator` block of `GlobalRules`; and the Default Counsel a new project's form
+// starts with (`BoardCall::DefaultCounselGet` / `DefaultCounselSet`).
+pub const PROTOCOL_VERSION: u32 = 31;
+pub const MIN_PROTOCOL_VERSION: u32 = 31;
 /// Only send quota requests to a host advertising this capability.
 pub const QUOTA_THRESHOLDS_CAPABILITY: &str = "quota-thresholds";
 /// Only send `MemberMcpBind` and `MemberMcpReady` to a host advertising this capability.
@@ -162,6 +167,9 @@ pub const COMPUTER_USE_CAPABILITY: &str = "computer-use";
 /// `surface`) to a host advertising this capability alongside [`COMPUTER_USE_CAPABILITY`]
 /// (`T-1929`, additive on Protocol 26).
 pub const COMPUTER_USE_EXTENDED_CAPABILITY: &str = "computer-use-v2";
+/// The host has the Counsel Consensus Group: `BoardCall::Consensus*`, `MemberConsensusSet`, the
+/// consensus marks of `MemberAdd` and `ProjectStart`, and the Default Counsel (Protocol 31).
+pub const CONSENSUS_GROUP_CAPABILITY: &str = "consensus-group";
 /// Hard ceiling on a single client request or chunked replay wire frame (1 MiB, `RM-01`/`RM-02`).
 pub const MAX_FRAME_BYTES: usize = 1024 * 1024;
 /// Maximum raw byte payload inside a single `PaneAttached` / `PaneReplayChunk` replay frame (256 KiB).
@@ -796,7 +804,7 @@ pub enum HostEvent {
 mod tests {
     use super::{
         negotiate_protocol, HostErrorCode, HostRequest, HostResponse, MemberRole, SessionMode, UpdateBlocker,
-        MEMBER_MCP_CAPABILITY, MIN_PROTOCOL_VERSION, PROTOCOL_VERSION,
+        CONSENSUS_GROUP_CAPABILITY, MEMBER_MCP_CAPABILITY, MIN_PROTOCOL_VERSION, PROTOCOL_VERSION,
     };
 
     /// The window's pages say the wire's version in one place of their own; it is this one.
@@ -819,13 +827,13 @@ mod tests {
     }
 
     #[test]
-    fn protocol_30_refuses_a_29_peer_either_way() {
-        assert_eq!((MIN_PROTOCOL_VERSION, PROTOCOL_VERSION), (30, 30));
-        assert_eq!(negotiate_protocol(29, 29, MIN_PROTOCOL_VERSION, PROTOCOL_VERSION), None, "29 client, 30 host");
-        assert_eq!(negotiate_protocol(MIN_PROTOCOL_VERSION, PROTOCOL_VERSION, 29, 29), None, "30 client, 29 host");
+    fn protocol_31_refuses_a_30_peer_either_way() {
+        assert_eq!((MIN_PROTOCOL_VERSION, PROTOCOL_VERSION), (31, 31));
+        assert_eq!(negotiate_protocol(30, 30, MIN_PROTOCOL_VERSION, PROTOCOL_VERSION), None, "30 client, 31 host");
+        assert_eq!(negotiate_protocol(MIN_PROTOCOL_VERSION, PROTOCOL_VERSION, 30, 30), None, "31 client, 30 host");
         assert_eq!(
             negotiate_protocol(MIN_PROTOCOL_VERSION, PROTOCOL_VERSION, MIN_PROTOCOL_VERSION, PROTOCOL_VERSION),
-            Some(30)
+            Some(31)
         );
         assert_eq!(HostErrorCode::ProtocolMismatch.as_str(), "protocol-mismatch");
         assert_eq!(serde_json::to_value(HostErrorCode::ProtocolMismatch).unwrap(), "protocol-mismatch");
@@ -928,15 +936,15 @@ mod tests {
     fn member_mcp_wire_round_trips() {
         use serde_json::{from_value, json, to_value};
 
-        // A v30 Hello that names no capabilities negotiates, but grants no member MCP capability.
-        assert_eq!((MIN_PROTOCOL_VERSION, PROTOCOL_VERSION), (30, 30));
+        // A v31 Hello that names no capabilities negotiates, but grants no member MCP capability.
+        assert_eq!((MIN_PROTOCOL_VERSION, PROTOCOL_VERSION), (31, 31));
         assert_eq!(MEMBER_MCP_CAPABILITY, "member-mcp");
-        let hello = json!({"kind":"hello", "protocol_version":30, "host_version":"4", "host_pid":1});
+        let hello = json!({"kind":"hello", "protocol_version":31, "host_version":"4", "host_pid":1});
         assert!(matches!(
             from_value::<HostResponse>(hello).unwrap(),
             HostResponse::Hello { min_protocol, max_protocol, capabilities, .. }
                 if capabilities.is_empty()
-                    && negotiate_protocol(MIN_PROTOCOL_VERSION, PROTOCOL_VERSION, min_protocol, max_protocol) == Some(30)
+                    && negotiate_protocol(MIN_PROTOCOL_VERSION, PROTOCOL_VERSION, min_protocol, max_protocol) == Some(31)
         ));
 
         let empty = HostRequest::MemberMcpBind { member: None, role: None, prior: None };
@@ -1032,12 +1040,13 @@ mod tests {
         use crate::desktop::DesktopReadinessView;
         use crate::lease::{DesktopLeaseSnapshot, DesktopLeaseState};
 
-        assert_eq!((MIN_PROTOCOL_VERSION, PROTOCOL_VERSION), (30, 30));
+        assert_eq!((MIN_PROTOCOL_VERSION, PROTOCOL_VERSION), (31, 31));
         assert_eq!(HOST_CAPABILITIES_CAPABILITY, "host-capabilities");
         assert_eq!(BROWSER_USE_CAPABILITY, "browser-use");
         assert_eq!(NATIVE_SPECS_CAPABILITY, "native-specs");
         assert_eq!(COMPUTER_USE_CAPABILITY, "computer-use");
         assert_eq!(COMPUTER_USE_EXTENDED_CAPABILITY, "computer-use-v2");
+        assert_eq!(CONSENSUS_GROUP_CAPABILITY, "consensus-group");
 
         // Legacy unauthenticated DesktopLeaseAcquire / Renew / Release and DesktopLeaseGranted are retired.
         for retired in [

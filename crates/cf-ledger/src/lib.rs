@@ -2,8 +2,8 @@
 //! messages, conversations and what a terminal was seen to run. It keeps what is so; the rules
 //! about what may happen are `cf-engine`'s.
 //!
-//! Organized into domain submodules (`schema`, `migrate`, `projects`, `members`, `default_team`,
-//! `blocks`, `tasks`, `stops`, `messages`, `reminders`, `said`, `processes`, `receipts`) with
+//! Organized into domain submodules (`schema`, `migrate`, `projects`, `members`, `consensus`,
+//! `default_team`, `default_counsel`, `blocks`, `tasks`, `stops`, `messages`, `reminders`, `said`, `processes`, `receipts`) with
 //! `prepare_cached()` on hot queries (`ARCH-25`).
 
 use std::cell::Cell;
@@ -15,6 +15,8 @@ use thiserror::Error;
 
 mod blocks;
 mod capabilities;
+mod consensus;
+mod default_counsel;
 mod default_team;
 mod external_sessions;
 mod members;
@@ -37,6 +39,7 @@ pub use blocks::{
     BlockEvidence, BlockedTask, MemberBlock, RefusalKind, RefusalProvenance, Resolution, RetryAttempt, RetryKey,
     RetrySchedule, RetrySource, RetryTrigger, RetryWhen,
 };
+pub use consensus::{ConsensusEntry, ConsensusParticipant, ConsensusRound, NewConsensusRound};
 pub use default_team::{DefaultMember, DefaultTeam};
 pub use external_sessions::ExternalSession;
 pub use memory::{MemoryRecord, NewMemoryRecord};
@@ -141,6 +144,10 @@ pub enum LedgerError {
     SpecSlugExists,
     #[error("spec {0} does not belong to this project")]
     SpecCrossProject(&'static str),
+    #[error("{0}")]
+    ConsensusMember(&'static str),
+    #[error("this project already has an active consensus round")]
+    ConsensusRoundActive,
     #[error("the board's store failed: {0}")]
     Sqlite(#[from] rusqlite::Error),
     #[error("the board's store file operation failed: {0}")]
@@ -219,6 +226,10 @@ pub struct Member {
     pub roles: Vec<MemberRole>,
     /// The person removed it from the team. Its row stays, for what it did on the board.
     pub left: bool,
+    /// The project's Consensus Coordinator: a Counsel beside its Counsels, at most one on a team.
+    pub is_consensus_coordinator: bool,
+    /// A Counsel the Coordinator's questions go to ([`Ledger::member_set_consensus`]).
+    pub in_consensus: bool,
 }
 
 impl Member {

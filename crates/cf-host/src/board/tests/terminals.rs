@@ -155,6 +155,8 @@ async fn a_team_change_is_told_with_a_coordinators_next_read_and_writes_no_messa
         effort: None,
         read: None,
         args: Vec::new(),
+        is_consensus_coordinator: false,
+        in_consensus: false,
     };
     rt.handle(None, Some("p"), None, None, hire).unwrap();
     rt.handle(None, Some("p"), None, None, BoardCall::MemberTier { name: "w1".into(), tier: Tier::Complex }).unwrap();
@@ -237,6 +239,8 @@ fn hire(name: &str, role: MemberRole) -> BoardCall {
         effort: None,
         read: None,
         args: Vec::new(),
+        is_consensus_coordinator: false,
+        in_consensus: false,
     }
 }
 
@@ -333,7 +337,11 @@ async fn a_first_read_gives_the_brief_anew_only_where_the_launch_brief_has_gone_
 
     // The global rules changed after launch, before the first read.
     launch();
-    let rules = BoardCall::GlobalRulesSet { all: Some("Answer in English.".to_owned()), roles: Vec::new() };
+    let rules = BoardCall::GlobalRulesSet {
+        all: Some("Answer in English.".to_owned()),
+        roles: Vec::new(),
+        consensus_coordinator: None,
+    };
     rt.handle(None, None, None, None, rules).unwrap();
     assert_eq!(read(), (Some(format!("{}\n\n{}", text::BRIEF_REPLACES_EARLIER, brief_now())), None));
     assert_eq!(read(), (None, None));
@@ -897,13 +905,17 @@ async fn a_given_up_first_line_stays_held_until_the_person_clears_it() {
                 assert_eq!((live.first, live.telling.prompt_held()), (FirstAttempt::Done, true));
             });
             assert_eq!(said(), Some(Shown::PromptHeld), "read, and still in the prompt");
-            with(&|live| live.telling.keys(2, b"\x1b[D"));
+            with(&|live| {
+                live.telling.keys(2, b"\x1b[D");
+            });
             assert_eq!(said(), Some(Shown::PromptHeld), "a cursor key clears nothing");
             with(&|live| live.link.as_mut().unwrap().state = LinkState::Lost(LinkLoss::ConnectionClosed));
             assert_eq!(said(), Some(Shown::Lost));
             with(&|live| live.link.as_mut().unwrap().state = LinkState::Ready);
             assert_eq!(said(), Some(Shown::PromptHeld));
-            with(&|live| live.telling.keys(3, clears));
+            with(&|live| {
+                live.telling.keys(3, clears);
+            });
             assert_eq!(said(), None, "{clears:?}");
         }
     }

@@ -21,10 +21,11 @@ import {
   slotRoleOf,
   takesTasks,
   TIERS,
+  emptyDraft,
 } from "../projectForms";
 import { type SlotCard, SlotGrid, type SlotOpenForm, slotWords } from "../SlotGrid";
 import { harnessName, recoveryStatus } from "../words";
-import { emptyDraft, type Models } from "./MemberFields";
+import type { Models } from "./MemberFields";
 import { SlotMemberForm } from "./SlotMemberForm";
 
 /** One drafted team slot group (`1×–5×` instances) in New Project or Default Team. */

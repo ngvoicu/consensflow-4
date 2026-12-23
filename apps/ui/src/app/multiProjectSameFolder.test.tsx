@@ -61,6 +61,8 @@ const member = (name: string, role: MemberView["role"]): MemberView => ({
   stopped: false,
   startedOn: null,
   restartsAtRest: false,
+  isConsensusCoordinator: false,
+  inConsensus: false,
   switchingTo: null,
   atRest: false,
   note: null,

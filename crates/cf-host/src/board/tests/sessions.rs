@@ -1011,6 +1011,8 @@ async fn designer_model_validation_and_prefetch_match_other_task_takers() {
                 effort: effort.map(str::to_owned),
                 read: None,
                 args: vec![],
+                is_consensus_coordinator: false,
+                in_consensus: false,
             },
         )
     };
@@ -2470,6 +2472,8 @@ pub(super) mod standing_resume {
                     read: None,
                     args: vec![],
                     tier: None,
+                    is_consensus_coordinator: false,
+                    in_consensus: false,
                 }],
             };
             rt.handle(None, None, None, None, call).unwrap();
@@ -2729,6 +2733,8 @@ pub(super) mod standing_resume {
                         effort: None,
                         read: None,
                         args: Vec::new(),
+                        is_consensus_coordinator: false,
+                        in_consensus: false,
                     };
                     rt.handle(None, Some("p"), None, None, add).unwrap();
                     let new = ledger.member(w.id).unwrap().unwrap();

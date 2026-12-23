@@ -729,6 +729,8 @@ fn live_devin_imported_chief_knows_its_role_and_its_earlier_conversation() {
             read: None,
             args: Vec::new(),
             tier: None,
+            is_consensus_coordinator: false,
+            in_consensus: false,
         }],
         sessions: vec![cf_proto::MemberSessionSpec { member: "chief".to_owned(), session_id }],
     };

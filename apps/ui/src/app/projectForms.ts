@@ -185,8 +185,12 @@ export function nextProjectAfterArchive(projects: readonly ProjectView[], slug: 
 
 /** "Alpha (alpha)", "Alpha (alpha) and Beta (beta)": projects by name, told apart by their slugs. */
 export function projectsNamed(projects: readonly ProjectView[]): string {
-  const said = projects.map((one) => `${one.name} (${one.slug})`);
-  return said.length <= 2 ? said.join(" and ") : `${said.slice(0, -1).join(", ")} and ${said.at(-1)}`;
+  return listed(projects.map((one) => `${one.name} (${one.slug})`));
+}
+
+/** Names as a sentence lists them: `A`, `A and B`, `A, B and C`. */
+export function listed(names: readonly string[]): string {
+  return names.length < 2 ? names.join("") : `${names.slice(0, -1).join(", ")} and ${names.at(-1)}`;
 }
 
 /** The room a menu keeps between itself and the window's edge. */
@@ -218,6 +222,8 @@ export interface MemberDraft {
   /** Optional existing CLI session ID to continue in place on New Project (Chief/Counsel) or Hire Counsel. */
   sessionId?: string;
 }
+
+export const emptyDraft = (name: string): MemberDraft => ({ name, harness: "", model: "", effort: "", read: null, args: [], role: "worker", tier: "" });
 
 export function draftOf(member: MemberView): MemberDraft {
   return {

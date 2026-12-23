@@ -112,7 +112,7 @@ fn recording_pane(rt: &BoardRuntime, dir: &Path) -> (String, Arc<PaneHandle>, Pa
 }
 
 /// A real terminal that runs on and reads nothing: its status is what the test injects.
-fn quiet_pane(rt: &BoardRuntime, dir: &Path) -> (String, Arc<PaneHandle>) {
+pub(super) fn quiet_pane(rt: &BoardRuntime, dir: &Path) -> (String, Arc<PaneHandle>) {
     let mut cfg = PaneConfig::new("/bin/sh", dir.to_string_lossy().into_owned());
     cfg.args = vec!["-c".to_owned(), "exec /bin/sleep 60".to_owned()];
     cfg.inherit = Some(Vec::new());

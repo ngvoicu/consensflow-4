@@ -196,6 +196,7 @@ mod windows_private {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use cf_engine::text::BriefRole;
 
     /// The most of the role's rule agy reads whole: past 24,000 bytes its body is cut at a line
     /// (agy 1.5.29, `[GR-01]`). The role's rule is written as it is, unescaped.
@@ -233,15 +234,19 @@ mod tests {
         ]
     }
 
-    /// Every role's brief at its longest, in both channels: `rules` filling both global-rules
-    /// blocks.
-    fn worst_briefs(rules: &str) -> Vec<(cf_proto::MemberRole, cf_engine::text::Channel, String)> {
+    /// Everyone a brief is made for: each role, and a Counsel with a place in the Consensus Group.
+    fn brief_roles() -> impl Iterator<Item = BriefRole> {
+        let of_the_group = [BriefRole::ConsensusCoordinator, BriefRole::ConsensusParticipant];
+        cf_proto::MemberRole::ALL.into_iter().map(BriefRole::from).chain(of_the_group)
+    }
+
+    /// Every brief at its longest, in both channels: `rules` filling both global-rules blocks.
+    fn worst_briefs(rules: &str) -> Vec<(BriefRole, cf_engine::text::Channel, String)> {
         use cf_engine::text::{self, Channel};
-        use cf_proto::MemberRole;
         let mut briefs = Vec::new();
-        for role in MemberRole::ALL {
+        for role in brief_roles() {
             for channel in [Channel::Cli, Channel::Mcp] {
-                let brief = text::role_brief(role.word(), role, channel);
+                let brief = text::task_role_brief(role.word(), role, channel, false, false, false);
                 briefs.push((role, channel, text::with_global_rules(brief, role, rules, rules)));
             }
         }
@@ -323,7 +328,7 @@ mod tests {
                 *most = (*most).max(said);
                 let instead = cf_engine::text::role_brief_too_long_for_a_hook(channel);
                 let live = answer_to(start, &brief, instead).unwrap();
-                let muse = cf_harness::Muse.launch(&member_launch(role, &brief, &server, &env));
+                let muse = cf_harness::Muse.launch(&member_launch(role.role(), &brief, &server, &env));
                 let role_file = muse.files.iter().any(|file| file.path.ends_with("role.md"));
                 assert!(live.len() <= ANSWER_MOST, "{at}");
                 if said <= ANSWER_MOST {
@@ -366,7 +371,7 @@ mod tests {
         let mut past = 0;
         for (kind, rules) in rules_kinds() {
             for (role, channel, brief) in worst_briefs(&rules) {
-                let launch = member_launch(role, &brief, &server, &env);
+                let launch = member_launch(role.role(), &brief, &server, &env);
                 for harness in [&Codex as &dyn Harness, &Claude as &dyn Harness] {
                     let spec = harness.launch(&launch);
                     let bytes = argv_bytes(&spec.program, &spec.args);
@@ -400,7 +405,7 @@ mod tests {
         use cf_harness::{argv_bytes, Claude, Codex, Harness, ARGV_SAFE_BOUND};
         use cf_proto::{
             CapabilityMode::{ConsensFlow, Native},
-            HarnessEffectiveIntegration, HostCapabilitiesSettings, MemberRole,
+            HarnessEffectiveIntegration, HostCapabilitiesSettings,
         };
 
         let machine = MachineFacts {
@@ -426,7 +431,7 @@ mod tests {
                 let mut longest = 0;
                 let mut fallbacks = 0;
                 for (kind, rules) in rules_kinds() {
-                    for role in MemberRole::ALL {
+                    for role in brief_roles() {
                         for channel in [Channel::Cli, Channel::Mcp] {
                             for custom in [false, true] {
                                 let browser = plan.launch.browser_effective == HarnessEffectiveIntegration::ConsensFlow;
@@ -440,8 +445,7 @@ mod tests {
                                         server.env.push((key.into(), "consensflow".into()));
                                     }
                                 }
-                                let brief =
-                                    text::role_brief_for_capabilities(role.word(), role, channel, browser, desktop);
+                                let brief = text::task_role_brief(role.word(), role, channel, browser, desktop, false);
                                 assert_eq!(brief.contains("Host desktop only."), desktop);
                                 let full = text::with_global_rules(brief, role, &rules, &rules);
                                 if custom {
@@ -455,7 +459,7 @@ mod tests {
                                 } else {
                                     vec!["--verbose".to_owned()]
                                 };
-                                let mut launch = member_launch(role, &full, &server, &env);
+                                let mut launch = member_launch(role.role(), &full, &server, &env);
                                 if custom {
                                     launch.cf4 = Path::new(&server.command);
                                     launch.args = &options;
@@ -502,7 +506,7 @@ mod tests {
         let mut longest = 0;
         for (kind, rules) in rules_kinds() {
             for (role, channel, brief) in worst_briefs(&rules) {
-                let spec = cf_harness::Agy.launch(&member_launch(role, &brief, &server, &env));
+                let spec = cf_harness::Agy.launch(&member_launch(role.role(), &brief, &server, &env));
                 let rule = spec.files.iter().find(|file| file.path.ends_with("consensflow-role.md")).unwrap();
                 let at = format!("{kind} {role:?} {channel:?}: {} bytes", rule.contents.len());
                 assert!(spec.briefed && rule.contents.len() <= AGY_RULE_MOST, "{at}");

@@ -3,6 +3,8 @@ import type { BoardTaskFilter } from "./BoardTaskFilter";
 import type { BrowserAction } from "./BrowserAction";
 import type { BrowserDiagnosticKind } from "./BrowserDiagnosticKind";
 import type { BrowserTarget } from "./BrowserTarget";
+import type { ConsensusCallKind } from "./ConsensusCallKind";
+import type { DefaultCounsel } from "./DefaultCounsel";
 import type { DesktopOp } from "./DesktopOp";
 import type { MemberRole } from "./MemberRole";
 import type { MemberSessionSpec } from "./MemberSessionSpec";
@@ -41,7 +43,16 @@ effort: string | null,
 /**
  * The read of the harness's models the model was picked from.
  */
-read: string | null, session_id?: string, args: Array<string>, } | { "call": "membersAdd", members: Array<MemberSpec>, } | { "call": "memberChange", name: string, 
+read: string | null, session_id?: string, args: Array<string>, 
+/**
+ * Adds the project's Consensus Coordinator ([`MemberSpec::is_consensus_coordinator`]);
+ * [`BoardCall::MemberRemove`] takes it off again.
+ */
+is_consensus_coordinator?: boolean, 
+/**
+ * Adds a Counsel that takes part in the Consensus Group ([`MemberSpec::in_consensus`]).
+ */
+in_consensus?: boolean, } | { "call": "memberConsensusSet", name: string, in_consensus: boolean, } | { "call": "membersAdd", members: Array<MemberSpec>, } | { "call": "memberChange", name: string, 
 /**
  * Optional replacement handle when renaming a team member alongside (or without) a
  * harness/model change. Omitted / `None` leaves `name` unchanged.
@@ -153,10 +164,40 @@ all?: string,
 /**
  * Blocks for single roles, each role at most once; a role left out stays as it is.
  */
-roles?: Array<RoleRules>, } | { "call": "defaultTeamGet" } | { "call": "defaultTeamSet", expected_revision: string | null, members: Array<MemberSpec>, } | { "call": "teamApplyDefault", slots: Array<TeamSlot> | null, } | { "call": "questionDismiss", message_id: string, } | { "call": "messageApprove", message_id: string, body?: string, 
+roles?: Array<RoleRules>, 
+/**
+ * The Consensus Coordinator's block: left out, it stays as it is; empty, it is cleared.
+ */
+consensus_coordinator?: string, } | { "call": "defaultTeamGet" } | { "call": "defaultTeamSet", expected_revision: string | null, members: Array<MemberSpec>, } | { "call": "teamApplyDefault", slots: Array<TeamSlot> | null, } | { "call": "defaultCounselGet" } | { "call": "defaultCounselSet", config: DefaultCounsel, } | { "call": "questionDismiss", message_id: string, } | { "call": "messageApprove", message_id: string, body?: string, 
 /**
  * The revision of the draft the person reviewed ([`MessageView::revision`]); left out,
  * the draft as first written. Approval of any other revision is refused, and nothing is
  * sent, even with `body` (`T-606`).
  */
-reviewed?: number, } | { "call": "messageRevise", message_id: string, body: string, } | { "call": "messageDecline", message_id: string, reason?: string, } | { "call": "screen", member: string, task_id?: string, } | { "call": "counselCopy", to: string, body: string, source?: string, } | { "call": "memorySearch", query?: string, task_id?: string, kind?: MemoryKind, topic?: MemoryTopic, handle?: string, history?: boolean, limit?: number, } | { "call": "memorySave", kind: MemoryKind, topic: MemoryTopic, summary?: string, basis?: MemoryBasis, limitation?: MemoryLimitation, attempt?: MemoryAttempt, verdict?: MemoryVerdict, task_id?: string, supersedes?: string, } | { "call": "memoryWithdraw", handle: string, } | { "call": "browserRun", target: BrowserTarget, action: BrowserAction, } | { "call": "browserDiagnose", target: BrowserTarget, kind: BrowserDiagnosticKind, url?: string, } | { "call": "desktopRun", op: DesktopOp, } | { "call": "desktopStatus" } | { "call": "desktopDone" } | { "call": "nativeSpecList", status?: NativeSpecStatus, } | { "call": "nativeSpecGet", slug: string, } | { "call": "nativeSpecExport", slug?: string, } | { "call": "nativeSpecCreate", slug: string, title: string, priority: NativeSpecPriority, objective: string, body_md: string, milestones?: Array<SpecMilestoneView>, criteria?: Array<SpecCriterionInput>, } | { "call": "nativeSpecUpdate", slug: string, title?: string, priority?: NativeSpecPriority, objective?: string, body_md?: string, milestones?: Array<SpecMilestoneView>, criteria?: Array<SpecCriterionInput>, recheck_seqs?: Array<number>, } | { "call": "nativeSpecSetStatus", slug: string, status: NativeSpecStatus, } | { "call": "nativeSpecCriterionAccept", slug: string, seq: number, accepted: boolean, } | { "call": "nativeSpecLinkTask", slug: string, task_id: string, } | { "call": "nativeSpecUnlinkTask", slug: string, task_id: string, } | { "call": "nativeSpecLinkMemory", slug: string, handle: string, } | { "call": "nativeSpecUnlinkMemory", slug: string, handle: string, } | { "call": "projectRetryQuota" };
+reviewed?: number, } | { "call": "messageRevise", message_id: string, body: string, } | { "call": "messageDecline", message_id: string, reason?: string, } | { "call": "screen", member: string, task_id?: string, } | { "call": "counselCopy", to: string, body: string, source?: string, } | { "call": "memorySearch", query?: string, task_id?: string, kind?: MemoryKind, topic?: MemoryTopic, handle?: string, history?: boolean, limit?: number, } | { "call": "memorySave", kind: MemoryKind, topic: MemoryTopic, summary?: string, basis?: MemoryBasis, limitation?: MemoryLimitation, attempt?: MemoryAttempt, verdict?: MemoryVerdict, task_id?: string, supersedes?: string, } | { "call": "memoryWithdraw", handle: string, } | { "call": "browserRun", target: BrowserTarget, action: BrowserAction, } | { "call": "browserDiagnose", target: BrowserTarget, kind: BrowserDiagnosticKind, url?: string, } | { "call": "desktopRun", op: DesktopOp, } | { "call": "desktopStatus" } | { "call": "desktopDone" } | { "call": "nativeSpecList", status?: NativeSpecStatus, } | { "call": "nativeSpecGet", slug: string, } | { "call": "nativeSpecExport", slug?: string, } | { "call": "nativeSpecCreate", slug: string, title: string, priority: NativeSpecPriority, objective: string, body_md: string, milestones?: Array<SpecMilestoneView>, criteria?: Array<SpecCriterionInput>, } | { "call": "nativeSpecUpdate", slug: string, title?: string, priority?: NativeSpecPriority, objective?: string, body_md?: string, milestones?: Array<SpecMilestoneView>, criteria?: Array<SpecCriterionInput>, recheck_seqs?: Array<number>, } | { "call": "nativeSpecSetStatus", slug: string, status: NativeSpecStatus, } | { "call": "nativeSpecCriterionAccept", slug: string, seq: number, accepted: boolean, } | { "call": "nativeSpecLinkTask", slug: string, task_id: string, } | { "call": "nativeSpecUnlinkTask", slug: string, task_id: string, } | { "call": "nativeSpecLinkMemory", slug: string, handle: string, } | { "call": "nativeSpecUnlinkMemory", slug: string, handle: string, } | { "call": "projectRetryQuota" } | { "call": "consensusAsk", kind?: ConsensusCallKind, 
+/**
+ * The noted topic a `first` ask starts, or the round a `followup` or `verify` goes on
+ * with; left out, a new round or the active one.
+ */
+round?: number, title?: string, 
+/**
+ * Left out only where a noted topic is asked as it was noted.
+ */
+question?: string, context?: string, 
+/**
+ * The participants who are to reply, by name. Where none is named: the whole group, or for
+ * a follow-up or a check all who were asked before and owe no reply.
+ */
+to?: Array<string>, 
+/**
+ * The earlier round a new one takes up again: its saved synthesis goes along.
+ */
+parent?: number, 
+/**
+ * Leaves the round that is active for this one. Refused without it while one is.
+ */
+replace?: boolean, } | { "call": "consensusAmend", 
+/**
+ * The active round where none is named, here and in every call below.
+ */
+round?: number, body: string, } | { "call": "consensusNote", title: string, question: string, context?: string, } | { "call": "consensusClose", round?: number, synthesis?: string, } | { "call": "consensusList" } | { "call": "consensusShow", round?: number, } | { "call": "consensusReply", round?: number, body: string, } | { "call": "consensusClarify", round?: number, body: string, } | { "call": "consensusSkip", round?: number, member: string, } | { "call": "consensusSummarizeNow", round?: number, };

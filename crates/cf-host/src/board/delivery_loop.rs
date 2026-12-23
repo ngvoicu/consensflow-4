@@ -64,6 +64,14 @@ pub(super) struct RecordedWrites {
     pub(super) fail: bool,
 }
 
+/// What the person's keys did in a terminal.
+struct PersonKeys {
+    /// They entered the line a read of the board's was waiting on.
+    submitted: Option<EarlyRead>,
+    /// They sent the agent something of theirs: a turn of the person's.
+    wrote: bool,
+}
+
 impl LivePane {
     fn idle_before_first_read(&self) -> bool {
         !self.has_read
@@ -124,7 +132,7 @@ impl LivePane {
             && (telling.at_rest(now) || line_waits())
     }
 
-    fn person_keys(&mut self, now: UptimeMs, bytes: &[u8]) -> Option<EarlyRead> {
+    fn person_keys(&mut self, now: UptimeMs, bytes: &[u8]) -> PersonKeys {
         self.had_person_input = true;
         let waiting = self.telling.line_waits_for_enter();
         let enter_alone = cf_engine::unsent::is_enter_alone(bytes);
@@ -144,7 +152,7 @@ impl LivePane {
             // Let keys distinguish clearing the original prompt from paste data.
             self.telling.hold_prompt();
         }
-        self.telling.keys(now.as_u64(), bytes);
+        let wrote = self.telling.keys(now.as_u64(), bytes);
         let entered = waiting && !self.telling.line_waits_for_enter() && enter_alone;
         if untouched_boot && entered {
             // The person's Enter starts the same one-shot grace as the board's.
@@ -157,7 +165,7 @@ impl LivePane {
                 self.telling.hold_prompt();
             }
         }
-        early.filter(|_| entered)
+        PersonKeys { submitted: early.filter(|_| entered), wrote }
     }
 }
 
@@ -733,6 +741,7 @@ impl BoardRuntime {
         // that asked for it, and is not the person typing.
         if !cf_engine::is_report(bytes) {
             let mut changed = None;
+            let mut turn_of = None;
             let submitted = {
                 let mut slots = self.slots();
                 slots
@@ -741,14 +750,21 @@ impl BoardRuntime {
                         slot.live.as_mut().filter(|live| live.pane_id == pane_id).map(|live| (key, live))
                     })
                     .and_then(|(key, live)| {
-                        let before = (live.first, live.telling.prompt_held());
-                        let read = live.person_keys(now(), bytes);
-                        if before != (live.first, live.telling.prompt_held()) {
+                        // What the board shows of the terminal: a draft of theirs as well.
+                        let shown =
+                            |live: &LivePane| (live.first, live.telling.prompt_held(), live.telling.unsent_input());
+                        let before = shown(live);
+                        let keys = live.person_keys(now(), bytes);
+                        if before != shown(live) {
                             changed = Some(key.member);
                         }
-                        read
+                        turn_of = keys.wrote.then_some(key.member);
+                        keys.submitted
                     })
             };
+            if let Some(member) = turn_of {
+                warn_err("consensus_person_wrote", self.board.consensus_person_wrote(member));
+            }
             if let Some(read) = submitted {
                 let _turn = self.turn.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
                 if let Some(live) =

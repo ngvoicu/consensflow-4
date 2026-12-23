@@ -2,8 +2,13 @@
 import type { RoleRules } from "./RoleRules";
 
 /**
- * The global rules: the block for all roles, and a block for each role that has one. Its
- * canonical form ([`GlobalRules::canonical`]) holds only non-empty blocks, roles in
- * [`MemberRole::ALL`] order, each role once.
+ * The global rules: the block for all roles, a block for each role that has one, and the
+ * Consensus Coordinator's, which is no role of its own. Its canonical form
+ * ([`GlobalRules::canonical`]) holds only non-empty blocks, roles in [`MemberRole::ALL`] order,
+ * each role once.
  */
-export type GlobalRules = { all: string, roles: Array<RoleRules>, };
+export type GlobalRules = { all: string, roles: Array<RoleRules>, 
+/**
+ * The Consensus Coordinator's own block, in place of the Counsel's.
+ */
+consensusCoordinator?: string, };

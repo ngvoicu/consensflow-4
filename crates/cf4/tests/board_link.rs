@@ -798,6 +798,8 @@ impl Scene {
             effort: None,
             read: None,
             args: Vec::new(),
+            is_consensus_coordinator: false,
+            in_consensus: false,
         };
         let added = board_call(&self.person, None, Some("demo"), add).await;
         assert!(matches!(added, HostResponse::Board { .. }), "{added:?}");

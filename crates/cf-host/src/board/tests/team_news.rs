@@ -146,6 +146,8 @@ fn add(name: &str, role: MemberRole) -> BoardCall {
         effort: None,
         read: None,
         args: Vec::new(),
+        is_consensus_coordinator: false,
+        in_consensus: false,
     }
 }
 

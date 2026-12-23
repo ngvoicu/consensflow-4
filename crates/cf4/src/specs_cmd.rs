@@ -385,10 +385,10 @@ fn positive(value: &Value) -> Option<u32> {
     value.as_u64().and_then(|n| u32::try_from(n).ok()).filter(|n| *n > 0)
 }
 
-/// One `spec_*` tool's arguments, read strictly: a field the tool does not list, or a wrong type
+/// One `spec_*` or `consensus_*` tool's arguments, read strictly: a field the tool does not list, or a wrong type
 /// or value (`null` included: only a field left out takes its default) is refused in fixed words
 /// that name the field the tool lists, never what was given.
-struct ToolArgs<'a> {
+pub(crate) struct ToolArgs<'a> {
     tool: &'a str,
     fields: Option<&'a Map<String, Value>>,
 }
@@ -396,7 +396,7 @@ struct ToolArgs<'a> {
 impl<'a> ToolArgs<'a> {
     /// `given` as the arguments of `tool`, whose schema lists the fields it takes; none given
     /// at all (`null`) is no field.
-    fn of(tool: &'a str, schema: &Map<String, Value>, given: &'a Value) -> Result<Self, CatalogError> {
+    pub(crate) fn of(tool: &'a str, schema: &Map<String, Value>, given: &'a Value) -> Result<Self, CatalogError> {
         let fields = match given {
             Value::Null => None,
             Value::Object(fields) => Some(fields),
@@ -435,7 +435,7 @@ impl<'a> ToolArgs<'a> {
         CatalogError::new(CatalogError::MISSING_ARGUMENT, format!("{} needs {key}", self.tool))
     }
 
-    fn text(&self, key: &str) -> Result<Option<String>, CatalogError> {
+    pub(crate) fn text(&self, key: &str) -> Result<Option<String>, CatalogError> {
         match self.get(key) {
             None => Ok(None),
             Some(Value::String(text)) => Ok(Some(text.clone())),
@@ -444,15 +444,19 @@ impl<'a> ToolArgs<'a> {
     }
 
     /// The text at `key`, read by `parse` when given.
-    fn read<T>(&self, key: &str, parse: impl Fn(&str) -> Result<T, String>) -> Result<Option<T>, CatalogError> {
+    pub(crate) fn read<T>(
+        &self,
+        key: &str,
+        parse: impl Fn(&str) -> Result<T, String>,
+    ) -> Result<Option<T>, CatalogError> {
         self.text(key)?.map(|text| parse(&text).map_err(|why| self.invalid(key, &why))).transpose()
     }
 
-    fn need<T>(&self, key: &str, parse: impl Fn(&str) -> Result<T, String>) -> Result<T, CatalogError> {
+    pub(crate) fn need<T>(&self, key: &str, parse: impl Fn(&str) -> Result<T, String>) -> Result<T, CatalogError> {
         self.read(key, parse)?.ok_or_else(|| self.missing(key))
     }
 
-    fn flag(&self, key: &str) -> Result<Option<bool>, CatalogError> {
+    pub(crate) fn flag(&self, key: &str) -> Result<Option<bool>, CatalogError> {
         match self.get(key) {
             None => Ok(None),
             Some(Value::Bool(flag)) => Ok(Some(*flag)),
@@ -460,13 +464,21 @@ impl<'a> ToolArgs<'a> {
         }
     }
 
+    pub(crate) fn seq(&self, key: &str) -> Result<Option<u32>, CatalogError> {
+        let read = |value| positive(value).ok_or_else(|| self.invalid(key, "must be a positive integer"));
+        self.get(key).map(read).transpose()
+    }
+
     fn need_seq(&self, key: &str) -> Result<u32, CatalogError> {
-        let value = self.get(key).ok_or_else(|| self.missing(key))?;
-        positive(value).ok_or_else(|| self.invalid(key, "must be a positive integer"))
+        self.seq(key)?.ok_or_else(|| self.missing(key))
     }
 
     /// Each item of the list at `key`, read by `item`, when the list is given.
-    fn list<T>(&self, key: &str, item: impl Fn(&Value) -> Result<T, String>) -> Result<Option<Vec<T>>, CatalogError> {
+    pub(crate) fn list<T>(
+        &self,
+        key: &str,
+        item: impl Fn(&Value) -> Result<T, String>,
+    ) -> Result<Option<Vec<T>>, CatalogError> {
         match self.get(key) {
             None => Ok(None),
             Some(Value::Array(items)) => items

@@ -85,6 +85,8 @@ fn member_with_diagnostics(role: MemberRole) -> MemberView {
             provider_reset_ms: Some(NOW + 888_888),
             pause_until_ms: Some(NOW + 777_777),
         }),
+        is_consensus_coordinator: false,
+        in_consensus: false,
     }
 }
 
@@ -169,6 +171,7 @@ async fn scope_reply_strips_all_diagnostics_for_non_diagnostic_roles_and_round_t
         change: 1,
         pending_approvals: None,
         default_team_differing: Vec::new(),
+        consensus: None,
     };
 
     let replies = vec![

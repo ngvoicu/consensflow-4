@@ -483,6 +483,7 @@ impl Board {
         self.ledger.mark_read(&ids, now)?;
         if let Caller::Member(member) = caller {
             for message in &messages {
+                self.consensus_prompt_read(member, message)?;
                 let starts = match message.kind {
                     MessageKind::Task => Some(TaskState::Queued),
                     MessageKind::Answer => Some(TaskState::Waiting),

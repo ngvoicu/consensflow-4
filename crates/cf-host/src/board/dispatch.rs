@@ -28,9 +28,11 @@ fn is_pure_ledger_mutation(call: &BoardCall) -> bool {
             | BoardCall::ProjectSpecsSet { .. }
             | BoardCall::GlobalRulesSet { .. }
             | BoardCall::DefaultTeamSet { .. }
+            | BoardCall::DefaultCounselSet { .. }
             | BoardCall::TeamApplyDefault { .. }
             | BoardCall::MemberChange { .. }
             | BoardCall::MemberTier { .. }
+            | BoardCall::MemberConsensusSet { .. }
             | BoardCall::MemberAdd { .. }
             | BoardCall::MembersAdd { .. }
             | BoardCall::Say { .. }
@@ -59,6 +61,14 @@ fn is_pure_ledger_mutation(call: &BoardCall) -> bool {
             | BoardCall::NativeSpecUnlinkTask { .. }
             | BoardCall::NativeSpecLinkMemory { .. }
             | BoardCall::NativeSpecUnlinkMemory { .. }
+            | BoardCall::ConsensusAsk { .. }
+            | BoardCall::ConsensusAmend { .. }
+            | BoardCall::ConsensusNote { .. }
+            | BoardCall::ConsensusClose { .. }
+            | BoardCall::ConsensusReply { .. }
+            | BoardCall::ConsensusClarify { .. }
+            | BoardCall::ConsensusSkip { .. }
+            | BoardCall::ConsensusSummarizeNow { .. }
     )
 }
 
@@ -508,6 +518,8 @@ impl BoardRuntime {
             | BoardCall::GlobalRulesSet { .. }
             | BoardCall::DefaultTeamGet
             | BoardCall::DefaultTeamSet { .. }
+            | BoardCall::DefaultCounselGet
+            | BoardCall::DefaultCounselSet { .. }
             | BoardCall::TeamApplyDefault { .. }
             | BoardCall::ProjectStart { .. }
             | BoardCall::ProjectRename { .. }
@@ -529,6 +541,7 @@ impl BoardRuntime {
             | BoardCall::MemberSwitch { .. }
             | BoardCall::MemberSwitchNow { .. }
             | BoardCall::MemberTier { .. }
+            | BoardCall::MemberConsensusSet { .. }
             | BoardCall::MemberRemove { .. }
             | BoardCall::MemberStop { .. }
             | BoardCall::MemberStart { .. }
@@ -555,7 +568,17 @@ impl BoardRuntime {
             | BoardCall::NativeSpecLinkTask { .. }
             | BoardCall::NativeSpecUnlinkTask { .. }
             | BoardCall::NativeSpecLinkMemory { .. }
-            | BoardCall::NativeSpecUnlinkMemory { .. } => deny(),
+            | BoardCall::NativeSpecUnlinkMemory { .. }
+            | BoardCall::ConsensusAsk { .. }
+            | BoardCall::ConsensusAmend { .. }
+            | BoardCall::ConsensusNote { .. }
+            | BoardCall::ConsensusClose { .. }
+            | BoardCall::ConsensusList
+            | BoardCall::ConsensusShow { .. }
+            | BoardCall::ConsensusReply { .. }
+            | BoardCall::ConsensusClarify { .. }
+            | BoardCall::ConsensusSkip { .. }
+            | BoardCall::ConsensusSummarizeNow { .. } => deny(),
         }
     }
 
@@ -943,10 +966,13 @@ impl BoardRuntime {
                     BoardCall::MemberSwitch { .. }
                         | BoardCall::MemberSwitchNow { .. }
                         | BoardCall::MemberChange { .. }
+                        | BoardCall::MemberConsensusSet { .. }
                         | BoardCall::MemberAdd { .. }
                         | BoardCall::MembersAdd { .. }
                         | BoardCall::DefaultTeamGet
                         | BoardCall::DefaultTeamSet { .. }
+                        | BoardCall::DefaultCounselGet
+                        | BoardCall::DefaultCounselSet { .. }
                         | BoardCall::TeamApplyDefault { .. }
                         | BoardCall::ProjectStart { .. }
                 )
@@ -956,6 +982,12 @@ impl BoardRuntime {
                     BoardCall::DefaultTeamGet
                     | BoardCall::DefaultTeamSet { .. }
                     | BoardCall::TeamApplyDefault { .. } => "only the person may use the Default Team",
+                    BoardCall::DefaultCounselGet | BoardCall::DefaultCounselSet { .. } => {
+                        "only the person may use the Default Counsel"
+                    }
+                    BoardCall::MemberConsensusSet { .. } => {
+                        "only the person may change who takes part in the Consensus Group"
+                    }
                     _ => "only the person may change or retry a team member",
                 };
                 return Err(BoardError::NotAllowed(reason.into()));
@@ -1378,10 +1410,15 @@ impl BoardRuntime {
                     let state = self.board.global_rules_state(&caller)?;
                     Ok(BoardReply::GlobalRules { settings: global_rules_view(state), notified: Vec::new() })
                 }
-                BoardCall::GlobalRulesSet { all, roles } => {
+                BoardCall::GlobalRulesSet { all, roles, consensus_coordinator } => {
                     // Only compared with what is saved, which the board saves for the person alone.
                     let before = self.board.ledger().global_rules_state().unwrap_or_default();
-                    let after = self.board.global_rules_set_state(&caller, all.as_deref(), &roles)?;
+                    let after = self.board.global_rules_set_state(
+                        &caller,
+                        all.as_deref(),
+                        &roles,
+                        consensus_coordinator.as_deref(),
+                    )?;
                     let notified =
                         self.notify_global_rules_changed(&before.rules, &after.rules, &mut changes.briefs)?;
                     Ok(BoardReply::GlobalRules { settings: global_rules_view(after), notified })
@@ -1396,6 +1433,10 @@ impl BoardRuntime {
                 BoardCall::DefaultTeamSet { expected_revision, members } => {
                     self.default_team_save(&caller, expected_revision.as_deref(), &members, &prefetched, changes)
                 }
+                BoardCall::DefaultCounselGet => {
+                    Ok(BoardReply::DefaultCounsel { config: self.board.default_counsel(&caller)? })
+                }
+                BoardCall::DefaultCounselSet { config } => self.default_counsel_save(&caller, config),
                 other => {
                     let named = project.map(str::to_owned);
                     let project = self.project_for(&caller, named.as_deref())?;
@@ -1986,7 +2027,44 @@ impl BoardRuntime {
             | BoardCall::GlobalRulesGet
             | BoardCall::GlobalRulesSet { .. }
             | BoardCall::DefaultTeamGet
-            | BoardCall::DefaultTeamSet { .. } => Err(refused("this call is not about one project")),
+            | BoardCall::DefaultTeamSet { .. }
+            | BoardCall::DefaultCounselGet
+            | BoardCall::DefaultCounselSet { .. } => Err(refused("this call is not about one project")),
+            BoardCall::ConsensusAsk { kind, round, title, question, context, to, parent, replace } => {
+                let ask = cf_engine::ConsensusAsk { kind, round, title, question, context, to, parent, replace };
+                self.consensus_round(caller, project, board.consensus_ask(caller, project, &ask)?, false)
+            }
+            BoardCall::ConsensusAmend { round, body } => {
+                self.consensus_round(caller, project, board.consensus_amend(caller, project, round, &body)?, false)
+            }
+            BoardCall::ConsensusNote { title, question, context } => {
+                let noted = board.consensus_note(caller, project, &title, &question, context.as_deref())?;
+                self.consensus_round(caller, project, noted, false)
+            }
+            BoardCall::ConsensusClose { round, synthesis } => {
+                let closed = board.consensus_close(caller, project, round, synthesis.as_deref())?;
+                self.consensus_round(caller, project, closed, false)
+            }
+            BoardCall::ConsensusReply { round, body } => {
+                let (round, amended) = board.consensus_reply(caller, project, round, &body)?;
+                self.consensus_round(caller, project, round, amended)
+            }
+            BoardCall::ConsensusClarify { round, body } => {
+                let (round, amended) = board.consensus_clarify(caller, project, round, &body)?;
+                self.consensus_round(caller, project, round, amended)
+            }
+            BoardCall::ConsensusSkip { round, member } => {
+                self.consensus_round(caller, project, board.consensus_skip(caller, project, round, &member)?, false)
+            }
+            BoardCall::ConsensusSummarizeNow { round } => {
+                self.consensus_round(caller, project, board.consensus_summarize_now(caller, project, round)?, false)
+            }
+            BoardCall::ConsensusShow { round } => {
+                self.consensus_round(caller, project, board.consensus_show(caller, project, round)?, false)
+            }
+            BoardCall::ConsensusList => {
+                Ok(BoardReply::ConsensusRounds { rounds: self.consensus_rounds(caller, project)? })
+            }
             BoardCall::TeamApplyDefault { slots } => {
                 self.default_team_apply(caller, project, slots.as_deref(), prefetched, changes)
             }
@@ -2504,24 +2582,47 @@ impl BoardRuntime {
             BoardCall::MemberTier { name, tier } => Ok(BoardReply::Member {
                 member: self.member_view(&board.member_tier(caller, project, &name, tier)?, Viewer::Person)?,
             }),
+            BoardCall::MemberConsensusSet { name, in_consensus } => {
+                let member = board.member_consensus_set(caller, project, &name, in_consensus)?;
+                // Its running terminal gets the group's tools, or loses them, as it is next at rest.
+                self.change_when_at_rest(&member);
+                Ok(BoardReply::Member { member: self.member_view(&member, Viewer::Person)? })
+            }
             BoardCall::MemberRemove { name } => {
                 let gone = board.member_remove(caller, project, &name)?;
                 changes.desktop_revocations.push(self.clear_after_removal(gone.id));
                 Ok(BoardReply::MemberRemoved { name: gone.name })
             }
-            BoardCall::MemberAdd { name, role, tier, harness, model, effort, read, args, session_id: _ } => {
+            BoardCall::MemberAdd {
+                name,
+                role,
+                tier,
+                harness,
+                model,
+                effort,
+                read,
+                args,
+                session_id: _,
+                is_consensus_coordinator,
+                in_consensus,
+            } => {
                 imports.check_dir(&project.dir)?;
-                let member = cf_proto::board::MemberSpec { name, role, harness, model, effort, read, args, tier };
+                let member = cf_proto::board::MemberSpec {
+                    name,
+                    role,
+                    harness,
+                    model,
+                    effort,
+                    read,
+                    args,
+                    tier,
+                    is_consensus_coordinator,
+                    in_consensus,
+                };
                 let (member, model_name) = self.checked_hire(&project.dir, Some(project.id), member, prefetched)?;
                 let pass = format!("s-{}", Uuid::new_v4());
-                let runs = cf_engine::Runs::of_spec(&member, model_name.as_deref());
-                let name = &member.name;
-                let member = match imports.seats.first() {
-                    Some((_, session)) => {
-                        board.member_add_with_session(caller, project, name, role, tier, &runs, &pass, session)?
-                    }
-                    None => board.member_add_runs(caller, project, name, role, tier, &runs, &pass)?,
-                };
+                let session = imports.seats.first().map(|(_, session)| session);
+                let member = board.member_hire(caller, project, &member, model_name.as_deref(), &pass, session)?;
                 Ok(BoardReply::Member { member: self.member_view(&member, Viewer::Person)? })
             }
             BoardCall::MemberStop { name } => {

@@ -41,6 +41,8 @@ fn to_plain(e: &Ends, way: &str) -> BoardCall {
         read: None,
         args: vec![args.to_owned()],
         tier: Some(Tier::Standard),
+        is_consensus_coordinator: false,
+        in_consensus: false,
     };
     let save = |expected_revision, one| BoardCall::DefaultTeamSet { expected_revision, members: vec![one] };
     let first = |one| match e.rt.handle(None, None, None, None, save(None, one)).unwrap() {

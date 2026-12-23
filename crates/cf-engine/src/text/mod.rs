@@ -19,11 +19,13 @@ pub const SAY_PERSON_INBOX: &str = with_say_person_inbox!();
 mod bodies;
 mod brief;
 mod commands;
+mod consensus;
 mod handover;
 
 pub use bodies::*;
 pub use brief::*;
 pub use commands::*;
+pub use consensus::*;
 pub use handover::*;
 
 use cf_proto::MemberRole;
@@ -1477,6 +1479,146 @@ mod tests {
                 );
             }
         }
+    }
+
+    fn coordinator_brief(channel: Channel) -> String {
+        task_role_brief("lead", BriefRole::ConsensusCoordinator, channel, false, false, false)
+    }
+
+    /// The Coordinator is a Counsel with a role file of its own: a Counsel's commands and its own,
+    /// the shared rule and the sub-agent guard, in the same order.
+    #[test]
+    fn the_consensus_coordinators_brief_is_its_own_with_a_counsels_commands() {
+        let role_file = role_file("consensus-coordinator");
+        let preview = built_in_role_prompts().consensus_coordinator;
+        for channel in [Channel::Cli, Channel::Mcp] {
+            let brief = coordinator_brief(channel);
+            assert!(brief.starts_with("You are **@lead**, the Consensus Coordinator: "), "{brief}");
+            let own = ["## How you work", "## Synthesis", "## Boundaries", "## Commands"];
+            assert_eq!(headings(&brief), [&own[..], &["## Facts & evidence", "## Sub-agents"]].concat(), "{brief}");
+            assert_eq!(with_consensus_commands_dropped(&brief), role_commands(MemberRole::Counsel, channel));
+            assert_eq!(consensus_ops(&brief, channel), COORDINATOR_OPS);
+            assert_eq!(brief.matches(SHARED_ALL_RULE).count(), 1, "{brief}");
+            assert_eq!(brief.matches(guard(channel)).count(), 1, "{brief}");
+            assert!(!brief.contains(['{', '}']) && !brief.to_lowercase().contains("git"), "{brief}");
+            match channel {
+                Channel::Cli => assert!(!brief.contains("cf-board") && !brief.contains("inbox_read"), "{brief}"),
+                Channel::Mcp => assert!(!brief.contains("cf4 "), "{brief}"),
+            }
+            for text in [&brief, &preview] {
+                for line in role_file.lines().filter(|line| !line.trim().is_empty() && !line.contains('{')) {
+                    assert!(text.lines().any(|said| said == line), "{line:?} is not in:\n{text}");
+                }
+            }
+        }
+        assert!(preview.starts_with("You are **@<name>**, the Consensus Coordinator: "), "{preview}");
+        assert!(preview.ends_with(NEUTRAL_GUARD) && !preview.contains(['{', '}']), "{preview}");
+        assert!(!preview.contains(SHARED_ALL_RULE), "{preview}");
+    }
+
+    const COORDINATOR_OPS: [&str; 6] = ["ask", "amend", "note", "close", "list", "show"];
+    const PARTICIPANT_OPS: [&str; 3] = ["show", "reply", "clarify"];
+
+    fn role_commands(role: MemberRole, channel: Channel) -> Vec<String> {
+        with_consensus_commands_dropped(&role_brief("lead", role, channel))
+    }
+
+    fn is_consensus_command(line: &str) -> bool {
+        line.starts_with("- `consensus_") || line.starts_with("- `cf4 consensus ")
+    }
+
+    /// The lines of a brief's commands but those of the Consensus Group.
+    fn with_consensus_commands_dropped(brief: &str) -> Vec<String> {
+        let commands = section(brief, "## Commands").unwrap();
+        commands.lines().filter(|line| !is_consensus_command(line)).map(str::to_owned).collect()
+    }
+
+    /// The Consensus commands a brief names, in order.
+    fn consensus_ops(brief: &str, channel: Channel) -> Vec<String> {
+        let start = match channel {
+            Channel::Cli => "- `cf4 consensus ",
+            Channel::Mcp => "- `consensus_",
+        };
+        let named = brief.lines().filter_map(|line| line.strip_prefix(start));
+        named.map(|rest| rest.split([' ', '`']).next().unwrap().to_owned()).collect()
+    }
+
+    /// A Counsel that takes part in the group has a Counsel's brief and rules, and three commands
+    /// more; what a round asks of it comes with the round.
+    #[test]
+    fn a_consensus_participants_brief_is_a_counsels_with_its_consensus_commands() {
+        for channel in [Channel::Cli, Channel::Mcp] {
+            let brief = task_role_brief("c1", BriefRole::ConsensusParticipant, channel, false, false, false);
+            let counsel = role_brief("c1", MemberRole::Counsel, channel);
+            assert_eq!(consensus_ops(&brief, channel), PARTICIPANT_OPS);
+            let rest: Vec<_> = brief.lines().filter(|line| !is_consensus_command(line)).collect();
+            assert_eq!(rest, counsel.lines().collect::<Vec<_>>());
+        }
+        assert_eq!(BriefRole::ConsensusParticipant.word(), "counsel");
+    }
+
+    /// A terminal is told its member's place by a word, which makes nobody but a Counsel one.
+    #[test]
+    fn a_place_in_the_group_is_read_back_from_its_word() {
+        for place in [BriefRole::ConsensusCoordinator, BriefRole::ConsensusParticipant] {
+            let word = place.consensus_word();
+            assert_eq!(BriefRole::with_consensus_word(MemberRole::Counsel, word), place);
+            assert_eq!(BriefRole::with_consensus_word(MemberRole::Chief, word), MemberRole::Chief.into());
+        }
+        for word in [None, Some(""), Some("chief")] {
+            assert_eq!(BriefRole::with_consensus_word(MemberRole::Counsel, word), MemberRole::Counsel.into());
+        }
+    }
+
+    #[test]
+    fn approved_consensus_coordinator_prompt_holds_every_rule_of_its_role() {
+        let brief = coordinator_brief(Channel::Cli);
+        for rule in [
+            "you have no vote",
+            "Never add an opinion of your own",
+            "never average the positions into a diplomatic middle",
+            "Preserve the user's intent",
+            "quoted faithfully and without your view",
+            "Never split it into roles or sub-tasks",
+            "2 of 3 is not proof. Verify contradictions, shared assumptions and unique findings directly in the code",
+            "at most once per user turn, and only with the Counsels concerned",
+            "Account for every numbered point of every Counsel",
+            "Show participation, agreement, the recommendation and the user's decision apart",
+            "Never write CF4 Memory",
+            "never assign work",
+        ] {
+            assert!(brief.contains(rule), "lacks {rule:?}:\n{brief}");
+        }
+        assert!(brief.contains(COUNSEL_NEVER_MODIFIES.trim_matches('\n').trim_end_matches('.')), "{brief}");
+        let approval = "- All messages to the Chief, including replies, require user approval. Never report a draft \
+                        as delivered before approval.";
+        assert!(brief.contains(approval), "{brief}");
+    }
+
+    /// The Coordinator's instructions and rules reach no other member, a regular Counsel least.
+    #[test]
+    fn no_other_brief_or_preview_says_a_word_of_the_consensus_group() {
+        for (role, channel, brief) in every_brief() {
+            assert!(!brief.to_lowercase().contains("consensus"), "{role:?}/{channel:?}:\n{brief}");
+        }
+        for rules in built_in_role_prompts().roles {
+            assert!(!rules.text.to_lowercase().contains("consensus"), "{:?}:\n{}", rules.role, rules.text);
+        }
+        let rules = cf_proto::GlobalRules {
+            all: "Be brief.".to_owned(),
+            roles: vec![cf_proto::RoleRules { role: MemberRole::Counsel, text: "Name the risk.".to_owned() }],
+            consensus_coordinator: "Say who agreed.".to_owned(),
+        };
+        assert_eq!(BriefRole::from(MemberRole::Counsel).rules(&rules), ("Be brief.", "Name the risk."));
+        let (all, own) = BriefRole::ConsensusCoordinator.rules(&rules);
+        let ruled = with_global_rules(coordinator_brief(Channel::Cli), BriefRole::ConsensusCoordinator, all, own);
+        assert!(
+            ruled.ends_with(
+                "\n## User's global rules\n\n### For all roles\n<user_rules>\nBe brief.\n</user_rules>\n\n\
+                 ### For your role (consensus-coordinator)\n<user_rules>\nSay who agreed.\n</user_rules>\n"
+            ),
+            "{ruled}"
+        );
     }
 
     #[test]

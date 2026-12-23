@@ -1820,6 +1820,9 @@ impl Board {
         let Some(member) = self.in_terminal(member_id, task)? else {
             return Ok(false);
         };
+        if member.role.is_counsel() {
+            return self.consensus_remind(&member);
+        }
         if !member.role.takes_tasks() {
             return Ok(false);
         }

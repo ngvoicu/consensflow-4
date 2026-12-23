@@ -112,6 +112,8 @@ pub struct UnsentInput {
     /// An Enter key (plain `\r` or Kitty `\x1b[13u`/`\x1b[13;1u`, outside paste and not part
     /// of a multi-byte paste) was processed since the last `take_enter_sent()` (`ARCH-26`).
     enter_sent: bool,
+    /// Such an Enter sent something the person wrote, since the last `take_text_sent()`.
+    text_sent: bool,
     /// The up arrow was pressed in the prompt since the last Enter or line clear: an earlier
     /// line may be back in it, which no key says.
     recalled: bool,
@@ -243,6 +245,7 @@ impl UnsentInput {
             self.command_sent = true;
         }
         self.enter_sent = true;
+        self.text_sent |= self.recalled || self.overflow_chars > 0 || self.text.iter().any(|c| !c.ch.is_whitespace());
         self.clear();
     }
 
@@ -415,6 +418,13 @@ impl UnsentInput {
     pub fn take_enter_sent(&mut self) -> bool {
         std::mem::take(&mut self.enter_sent)
     }
+
+    /// Whether an Enter sent something the person wrote, or an earlier line of theirs, since this was
+    /// last asked. One in an empty prompt sends nothing, and one on a line of the board's nothing of
+    /// theirs.
+    pub fn take_text_sent(&mut self) -> bool {
+        std::mem::take(&mut self.text_sent)
+    }
 }
 
 #[cfg(test)]
@@ -455,6 +465,29 @@ mod tests {
         let mut input = UnsentInput::default();
         input.feed_elsewhere(b"\x1b[A");
         assert!(!input.pending());
+    }
+
+    /// An Enter sends something of the person's only where the prompt held some, or may have an
+    /// earlier line of theirs back.
+    #[test]
+    fn an_enter_in_an_empty_prompt_sends_no_text() {
+        let sent = |keys: &[&[u8]]| {
+            let mut input = UnsentInput::default();
+            keys.iter().for_each(|key| input.feed(key));
+            input.take_text_sent()
+        };
+        for keys in [&[&b"\r"[..]][..], &[b" ", b"\r"], &[b"a", b"\x7f", b"\r"], &[b"a", b"\x15", b"\x1b[13u"], &[b"a"]]
+        {
+            assert!(!sent(keys), "{keys:?}");
+        }
+        for keys in [&[&b"a"[..], b"\r"][..], &[b"two words", b"\x1b[13u"], &[b"\x1b[A", b"\r"], &[b"a", b"\r", b"\r"]]
+        {
+            assert!(sent(keys), "{keys:?}");
+        }
+        let mut input = UnsentInput::default();
+        input.feed_elsewhere(b"y");
+        input.feed_elsewhere(b"\r");
+        assert!(!input.take_text_sent(), "an answer to the harness");
     }
 
     #[test]

@@ -6,6 +6,7 @@
 
 use std::io::{BufRead, Write};
 
+use cf_engine::text::BriefRole;
 use cf_proto::{BoardCall, MemberRole};
 use serde_json::{json, Value};
 
@@ -38,7 +39,7 @@ fn answer_error(out: &mut dyn Write, code: i64, message: &str) -> bool {
 #[derive(Debug, Clone, Copy, Default)]
 pub struct Served<'a> {
     /// Whose tools are offered: the member's.
-    pub role: MemberRole,
+    pub role: BriefRole,
     /// What its harness names sessions by, with each tool call.
     pub session_keys: SessionKeys<'a>,
     /// Whether this session was launched with ConsensFlow Browser Use (`CF4_BROWSER_USE=consensflow`).
@@ -97,7 +98,7 @@ pub fn serve(
     role: MemberRole,
     board: &mut dyn FnMut(BoardCall) -> Result<String, String>,
 ) -> u8 {
-    let served = Served { role, ..Served::default() };
+    let served = Served { role: role.into(), ..Served::default() };
     serve_as(input, out, &served, &mut |call, _session| board(call))
 }
 
@@ -205,7 +206,7 @@ pub fn serve_board_with(
     browser_use: bool,
     board: &mut dyn Board,
 ) -> u8 {
-    serve_board_with_capabilities(input, out, role, session_keys, browser_use, false, board)
+    serve_board_with_capabilities(input, out, role.map(BriefRole::from), session_keys, browser_use, false, board)
 }
 
 /// As [`serve_board`], with per-session ConsensFlow Browser Use (`browser_use`) and Computer Use
@@ -213,7 +214,7 @@ pub fn serve_board_with(
 pub fn serve_board_with_capabilities(
     input: &mut dyn BufRead,
     out: &mut dyn Write,
-    role: Option<MemberRole>,
+    role: Option<BriefRole>,
     session_keys: SessionKeys<'_>,
     browser_use: bool,
     computer_use: bool,
@@ -1355,7 +1356,7 @@ mod tests {
             let input: String = reqs.iter().map(|line| format!("{line}\n")).collect();
             let mut out = Vec::new();
             let mut seen = Vec::new();
-            let served = Served { role, browser_use, ..Served::default() };
+            let served = Served { role: role.into(), browser_use, ..Served::default() };
             serve_typed(&mut input.as_bytes(), &mut out, &served, &mut |request, _| {
                 seen.push(request.call);
                 Ok("ok".to_owned().into())
@@ -1423,7 +1424,7 @@ mod tests {
         let lines = [call(1, "screenshot", json!({ "windowHandle": "win-1" })), call(2, "status", json!({}))];
         let input: String = lines.iter().map(|line| format!("{line}\n")).collect();
         let mut out = Vec::new();
-        let served = Served { role: MemberRole::Worker, computer_use: true, ..Served::default() };
+        let served = Served { role: MemberRole::Worker.into(), computer_use: true, ..Served::default() };
         serve_typed(&mut input.as_bytes(), &mut out, &served, &mut |request, _| match request.call {
             BoardCall::DesktopRun { op: cf_proto::DesktopOp::Screenshot { .. } } => Ok(ToolOutput {
                 text: "Frame: f-1 (1x1, image/png attached)\n".to_owned(),

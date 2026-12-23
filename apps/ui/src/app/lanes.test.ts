@@ -18,7 +18,7 @@ const member = (name: string, role: MemberView["role"]): MemberView => ({
   status: null,
   unread: 0,
   held: null,
-  stopped: false, startedOn: null, restartsAtRest: false, switchingTo: null, atRest: false, note: null, availability: { state: "available" as const }, terminals: [],
+  stopped: false, startedOn: null, restartsAtRest: false, isConsensusCoordinator: false, inConsensus: false, switchingTo: null, atRest: false, note: null, availability: { state: "available" as const }, terminals: [],
   tier: role === "chief" || role === "counsel" ? null : "standard",
 });
 

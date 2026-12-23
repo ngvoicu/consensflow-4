@@ -3,6 +3,7 @@ import type { ProjectView } from "../../bindings/ProjectView";
 import { ask } from "../../host/board";
 import type { Bridge } from "../../host/bridge";
 import type { HostIdentityInfo } from "../../host/link";
+import { type CounselDrafts, draftsFromDefault, NO_COUNSELS } from "../defaultCounsel";
 import { draftSlotsFromSpecs, revalidateDraftSlots } from "../defaultTeam";
 import { pickWaits, useModels } from "../models";
 import { Dialog } from "../parts";
@@ -10,10 +11,10 @@ import {
   capitalize,
   CONTINUE_SESSION_ID_CAPABILITY,
   COUNSEL_CAP,
+  emptyDraft,
   type MemberDraft,
   NAME_MOST,
   nameFromFolder,
-  nextCounselName,
   projectsInFolder,
   projectsNamed,
   sessionIdProblem,
@@ -21,18 +22,16 @@ import {
   SLOT_INSTANCES_MOST,
   specOf,
 } from "../projectForms";
+import { ConsensusPrivacyNote, CounselDraftsEditor, labelledDrafts } from "./CounselDraftsEditor";
 import { FolderPickerDialog } from "./FolderPickerDialog";
-import { emptyDraft, MemberFields, useHarnesses, useResetOnHostChange } from "./MemberFields";
+import { MemberFields, useHarnesses, useResetOnHostChange } from "./MemberFields";
 import { type DraftSlot, expandDraftSlots, TeamSlotsEditor } from "./TeamSlotsEditor";
 
-interface KeyedCounsel {
-  id: number;
-  draft: MemberDraft;
-}
-
 /**
- * New project dialog: folder, name, Leadership (mandatory Chief + up to `COUNSEL_CAP` Counsels), and Team slots
- * (`1×–5×` per role and tier across all six task-taking roles).
+ * New project dialog: folder, name, Leadership (mandatory Chief, up to `COUNSEL_CAP` Counsels and
+ * an optional Consensus Coordinator), and Team slots (`1×–5×` per role and tier across all six
+ * task-taking roles). It starts filled in from the host's Default Team and Default Counsel, each on
+ * its own: what the person touched first stays as they left it.
  *
  * A folder another project works in is not refused: the new project is a board of its own there,
  * and the form says whose folder it shares.
@@ -73,12 +72,14 @@ export function NewProjectDialog({
   const { harnesses, problem: harnessProblem } = useHarnesses(bridge);
   const models = useModels(bridge, harnesses);
   const formRef = useRef<HTMLFormElement>(null);
-  const nextCounselIdRef = useRef(1);
   const [dir, setDir] = useState("");
   const [name, setName] = useState("");
   const sameFolderPeers = projectsInFolder(existingProjects, dir);
   const [chief, setChief] = useState<MemberDraft>(emptyDraft("chief"));
-  const [counsels, setCounsels] = useState<KeyedCounsel[]>([]);
+  const [advisors, setAdvisors] = useState<CounselDrafts>(NO_COUNSELS);
+  const { coordinator, counsels } = advisors;
+  const advisorsTouchedRef = useRef(false);
+  const [advisorsPrefilled, setAdvisorsPrefilled] = useState(false);
   const [slots, setSlots] = useState<DraftSlot[]>([]);
   const slotsRef = useRef(slots);
   slotsRef.current = slots;
@@ -96,7 +97,12 @@ export function NewProjectDialog({
     setSlots(next);
   }, []);
 
-  const leaderNames = [chief.name.trim(), ...counsels.map(({ draft }) => draft.name.trim())].filter(Boolean);
+  const updateAdvisors = useCallback((update: (was: CounselDrafts) => CounselDrafts) => {
+    advisorsTouchedRef.current = true;
+    setAdvisors(update);
+  }, []);
+
+  const leaderNames = [chief, ...labelledDrafts(advisors).map(({ draft }) => draft)].map(({ name: one }) => one.trim()).filter(Boolean);
   const leaderNamesRef = useRef(leaderNames);
   leaderNamesRef.current = leaderNames;
 
@@ -122,6 +128,22 @@ export function NewProjectDialog({
     };
   }, [bridge]);
 
+  // Prefill the Counsels and the Coordinator from this host's Default Counsel, unless the person was there first.
+  useEffect(() => {
+    let alive = true;
+    void ask(bridge, null, { call: "defaultCounselGet" }).then((answer) => {
+      if (!alive || advisorsTouchedRef.current) return;
+      if (answer.ok && answer.reply.reply === "defaultCounsel" && answer.reply.config) {
+        const drafts = draftsFromDefault(answer.reply.config);
+        setAdvisors(drafts);
+        setAdvisorsPrefilled(drafts.coordinator !== null || drafts.counsels.length > 0);
+      }
+    });
+    return () => {
+      alive = false;
+    };
+  }, [bridge]);
+
   // Stamp fresh model-list `read` tokens onto prefilled slots whenever model reads or prefill state arrive.
   useEffect(() => {
     const checked = revalidateDraftSlots(slotsRef.current, models.reads);
@@ -136,9 +158,9 @@ export function NewProjectDialog({
   // Reset every seat's Session ID if the target host changes or loses continue-session-id support.
   const clearSessionIds = () => {
     setChief((was) => (was.sessionId ? { ...was, sessionId: "" } : was));
-    setCounsels((was) =>
-      was.some((one) => Boolean(one.draft.sessionId))
-        ? was.map((one) => (one.draft.sessionId ? { ...one, draft: { ...one.draft, sessionId: "" } } : one))
+    setAdvisors((was) =>
+      was.counsels.some((one) => Boolean(one.draft.sessionId))
+        ? { ...was, counsels: was.counsels.map((one) => (one.draft.sessionId ? { ...one, draft: { ...one.draft, sessionId: "" } } : one)) }
         : was,
     );
     setSessionSubmitCount(0);
@@ -158,10 +180,7 @@ export function NewProjectDialog({
   const waits =
     [
       { about: "the Chief", draft: chief },
-      ...counsels.map(({ draft }, at) => ({
-        about: counsels.length > 1 ? `Counsel ${at + 1}` : "Counsel",
-        draft,
-      })),
+      ...labelledDrafts(advisors),
       ...expandedSlots.map(({ about, draft }) => ({ about, draft })),
     ]
       .map(({ about, draft }) => {
@@ -177,10 +196,7 @@ export function NewProjectDialog({
     if (canContinueSession) {
       const invalidSeat = [
         { about: "the Chief", draft: chief },
-        ...counsels.map(({ draft }, at) => ({
-          about: counsels.length > 1 ? `Counsel ${at + 1}` : "Counsel",
-          draft,
-        })),
+        ...labelledDrafts(advisors),
       ].find(({ draft }) => sessionIdProblem(draft.harness, draft.sessionId) !== null);
       if (invalidSeat) {
         setSessionSubmitCount((count) => count + 1);
@@ -204,7 +220,8 @@ export function NewProjectDialog({
       name: name.trim() === "" ? null : name.trim(),
       members: [
         specOf(chief, "chief"),
-        ...counsels.map(({ draft }) => specOf(draft, "counsel")),
+        ...counsels.map(({ draft, inConsensus }) => ({ ...specOf(draft, "counsel"), ...(coordinator && inConsensus ? { inConsensus } : {}) })),
+        ...(coordinator ? [{ ...specOf(coordinator, "counsel"), isConsensusCoordinator: true }] : []),
         ...expandedSlots.flatMap(({ draft, names }) =>
           names.map((memberName) => ({ ...specOf(draft, "taking"), name: memberName })),
         ),
@@ -287,6 +304,7 @@ export function NewProjectDialog({
           <legend>Leadership</legend>
           <p className="dialog-help">
             Every project has one Chief of Staff and up to {COUNSEL_CAP} optional Counsels (private advisors; project stays read-only; drafts to Chief wait for your approval).
+            {advisorsPrefilled ? ` Prefilled from ${hostLabel ? `${hostLabel}'s` : "this host's"} default Counsel & Consensus: edit any of it below.` : ""}
           </p>
           <div className="leadership-grid leadership-grid-edit">
             <div className="leader-card" data-role="chief">
@@ -308,74 +326,17 @@ export function NewProjectDialog({
                 />
               </div>
             </div>
-            {counsels.map(({ id, draft: counsel }, at) => {
-              const label = counsels.length > 1 ? `Counsel ${at + 1}` : "Counsel";
-              return (
-                <div key={id} className="leader-card" data-role="counsel">
-                  <div className="leader-card-head">
-                    <div className="leader-card-title">
-                      <span className="member-name">{label}</span>
-                      <span className="leader-badge">project read-only</span>
-                    </div>
-                    <button
-                      type="button"
-                      className="slot-fire"
-                      aria-label={`Remove ${label}`}
-                      onClick={() => setCounsels((was) => was.filter((one) => one.id !== id))}
-                    >
-                      Remove
-                    </button>
-                  </div>
-                  <div className="leader-fields">
-                    <label>
-                      Name
-                      <input
-                        aria-label={`Name of ${label}`}
-                        value={counsel.name}
-                        onChange={(event) =>
-                          setCounsels((was) =>
-                            was.map((one) => (one.id === id ? { ...one, draft: { ...one.draft, name: event.target.value } } : one)),
-                          )
-                        }
-                        required
-                        autoComplete="off"
-                        spellCheck={false}
-                      />
-                    </label>
-                    <MemberFields
-                      draft={counsel}
-                      harnesses={harnesses}
-                      models={models}
-                      onChange={(now) =>
-                        setCounsels((was) => was.map((one) => (one.id === id ? { ...one, draft: now } : one)))
-                      }
-                      about={label}
-                      allowSessionId={canContinueSession}
-                      sessionSubmitCount={sessionSubmitCount}
-                    />
-                    <p className="dialog-help">Private advisor; project stays read-only. Drafts to Chief wait for your approval.</p>
-                  </div>
-                </div>
-              );
-            })}
-            {counsels.length < COUNSEL_CAP ? (
-              <div className="leader-empty" data-role="counsel">
-                <span className="leader-empty-label">Counsel ({counsels.length}/{COUNSEL_CAP})</span>
-                <button
-                  type="button"
-                  className="quiet-button"
-                  onClick={() => {
-                    const id = nextCounselIdRef.current;
-                    nextCounselIdRef.current += 1;
-                    const suggested = nextCounselName(counsels.map((c) => c.draft.name));
-                    setCounsels((was) => [...was, { id, draft: emptyDraft(suggested) }]);
-                  }}
-                >
-                  Hire Counsel
-                </button>
-              </div>
-            ) : null}
+            <CounselDraftsEditor
+              drafts={advisors}
+              onChange={updateAdvisors}
+              harnesses={harnesses}
+              models={models}
+              takenNames={[chief.name]}
+              allowSessionId={canContinueSession}
+              sessionSubmitCount={sessionSubmitCount}
+            />
           </div>
+          {coordinator ? <ConsensusPrivacyNote /> : null}
         </fieldset>
         <fieldset className="project-section">
           <legend>Team slots</legend>

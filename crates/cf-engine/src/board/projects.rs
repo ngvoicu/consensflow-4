@@ -344,21 +344,25 @@ impl Board {
         all: Option<&str>,
         roles: &[cf_proto::RoleRules],
     ) -> Result<cf_proto::GlobalRules, BoardError> {
-        Ok(self.global_rules_set_state(caller, all, roles)?.rules)
+        Ok(self.global_rules_set_state(caller, all, roles, None)?.rules)
     }
 
-    /// As [`Board::global_rules_set`], returning the full [`GlobalRulesState`].
+    /// As [`Board::global_rules_set`], with the Consensus Coordinator's block, returning the full
+    /// [`GlobalRulesState`].
     pub fn global_rules_set_state(
         &self,
         caller: &Caller,
         all: Option<&str>,
         roles: &[cf_proto::RoleRules],
+        consensus_coordinator: Option<&str>,
     ) -> Result<GlobalRulesState, BoardError> {
         Self::person_only(caller, "change the global rules")?;
         let checked = |whose: &str, raw: &str| {
             cf_proto::check_rules_block(raw).map_err(|why| BoardError::Refused(format!("Rules for {whose}: {why}")))
         };
         let all = all.map(|raw| checked("all roles", raw)).transpose()?;
+        let consensus_coordinator =
+            consensus_coordinator.map(|raw| checked(cf_proto::CONSENSUS_COORDINATOR, raw)).transpose()?;
         let mut given: Vec<cf_proto::RoleRules> = Vec::with_capacity(roles.len());
         for block in roles {
             require_selectable_role(block.role)?;
@@ -369,9 +373,11 @@ impl Board {
             given.push(cf_proto::RoleRules { role: block.role, text: checked(word, &block.text)? });
         }
         // Only the blocks given are written; what a later build stored beside them stays.
-        self.ledger.global_rules_patch_state(all.as_deref(), &given).map_err(|err| match err {
-            LedgerError::RulesRepairRequired(why) => BoardError::Refused(why),
-            other => BoardError::Ledger(other),
+        self.ledger.global_rules_patch_state(all.as_deref(), &given, consensus_coordinator.as_deref()).map_err(|err| {
+            match err {
+                LedgerError::RulesRepairRequired(why) => BoardError::Refused(why),
+                other => BoardError::Ledger(other),
+            }
         })
     }
 

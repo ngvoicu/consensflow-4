@@ -217,6 +217,8 @@ fn a_project_is_started_with_its_staff_and_its_chief_at_once_or_not_at_all() {
         effort: None,
         read: None,
         args: vec![steps.to_string_lossy().into_owned()],
+        is_consensus_coordinator: false,
+        in_consensus: false,
     };
     let start = |members: Vec<cf_proto::board::MemberSpec>, dir: &Path| {
         asked(
@@ -573,6 +575,8 @@ fn a_project_starts_its_mandatory_chief_and_counsel() {
         effort: None,
         read: None,
         args: vec![steps.to_string_lossy().into_owned()],
+        is_consensus_coordinator: false,
+        in_consensus: false,
     };
     let no_chief = asked(
         &scene,
@@ -1035,6 +1039,8 @@ fn a_slot_holds_five_independent_members_and_an_empty_slot_waits_for_a_hire() {
         effort: None,
         read: None,
         args: Vec::new(),
+        is_consensus_coordinator: false,
+        in_consensus: false,
     };
     let HostResponse::Error { code, .. } = asked_of(&scene, Some("demo".to_owned()), add) else {
         panic!("w6 was added")

@@ -4,8 +4,9 @@ use std::fmt::Write as _;
 
 use cf_base::time::{Clock as _, SystemClock};
 use cf_engine::text::{
-    and_list, board_link_action, board_link_reason, board_link_state, from_the_person, global_rules_changed_body,
-    guidance_for, older_board_link_reason, reread_role_brief, start_waits_for_an_end, Channel,
+    and_list, board_link_action, board_link_reason, board_link_state, consensus_guidance, from_the_person,
+    global_rules_changed_body, guidance_for, older_board_link_reason, reread_role_brief, start_waits_for_an_end,
+    Channel,
 };
 use cf_proto::board::{BOARD, PERSON};
 use cf_proto::{
@@ -15,6 +16,7 @@ use cf_proto::{
 };
 
 use crate::args::RulesBlock;
+use crate::consensus_cmd;
 
 /// Who reads a reply, for the hints it carries: only the person reads how to see a screen
 /// (`cf4 screen <member>`); any agent reads neither screen hint.
@@ -1044,7 +1046,9 @@ fn message_for(channel: Channel, message: &MessageView) -> String {
     let _ = write!(out, "\n{}\n", message.body);
     // What to do next is said to an agent; the person knows their own commands.
     if to_agent {
-        if let Some(next) = guidance_for(channel, message.kind, message.task_id.as_deref(), &message.id) {
+        let of_a_round = (message.from == BOARD).then(|| consensus_guidance(channel, &message.body)).flatten();
+        let next = of_a_round.or_else(|| guidance_for(channel, message.kind, message.task_id.as_deref(), &message.id));
+        if let Some(next) = next {
             let _ = write!(out, "\n{next}\n");
         } else if message.from == PERSON && message.kind == MessageKind::Note {
             let _ = write!(out, "\n{}\n", from_the_person(channel));
@@ -1070,7 +1074,7 @@ fn rules_label(block: RulesBlock) -> String {
         RulesBlock::All => "all (every role)".to_owned(),
         RulesBlock::Role(MemberRole::Architect) => "architect (Architect / Advisor)".to_owned(),
         RulesBlock::Role(role) if role.name() != role.word() => format!("{} ({})", role.word(), role.name()),
-        RulesBlock::Role(role) => role.word().to_owned(),
+        RulesBlock::Role(_) | RulesBlock::ConsensusCoordinator => block.word().to_owned(),
     }
 }
 
@@ -1144,7 +1148,9 @@ pub fn global_rules(view: &GlobalRulesView, only: Option<RulesBlock>) -> String 
         "Global rules on this host: each team member of every project reads the block for all roles and its \
          role's with its role brief (a block holds at most {most} bytes; keep secrets and tokens out).\n"
     );
-    let blocks = std::iter::once(RulesBlock::All).chain(rules.roles.iter().map(|block| RulesBlock::Role(block.role)));
+    let blocks = std::iter::once(RulesBlock::All)
+        .chain(rules.roles.iter().map(|block| RulesBlock::Role(block.role)))
+        .chain([RulesBlock::ConsensusCoordinator]);
     for block in blocks {
         let text = block.text_in(rules);
         if !text.is_empty() {
@@ -1288,6 +1294,24 @@ fn default_team(members: &[cf_proto::board::MemberSpec]) -> String {
     format!("Default Team on this host\n{}", members.iter().map(line).collect::<String>())
 }
 
+/// The person's Default Counsel: a line for the Consensus Coordinator, and one for each Counsel.
+fn default_counsel(config: &cf_proto::DefaultCounsel) -> String {
+    if config.coordinator.is_none() && config.counsels.is_empty() {
+        return "The Default Counsel on this host has no members.\n".to_owned();
+    }
+    let mut out = "Default Counsel on this host\n".to_owned();
+    if let Some(one) = &config.coordinator {
+        let on = on_harness(&one.harness, one.model.as_deref(), one.effort.as_deref());
+        let _ = writeln!(out, "  Consensus Coordinator: {on}");
+    }
+    for one in &config.counsels {
+        let on = on_harness(&one.harness, one.model.as_deref(), one.effort.as_deref());
+        let group = if one.in_consensus { ", in the Consensus Group" } else { "" };
+        let _ = writeln!(out, "  {}: {on}{group}", one.name);
+    }
+    out
+}
+
 pub fn reply(reply: &BoardReply) -> String {
     reply_for(Channel::Cli, reply)
 }
@@ -1422,6 +1446,9 @@ fn reply_at(
                 message.revision.unwrap_or_default(),
                 message.to
             )
+        }
+        (call, BoardReply::ConsensusRound { round, amended }) => {
+            consensus_cmd::render_round_change(call, round, *amended)
         }
         // A spec changed: what changed and its progress, in two lines.
         (call, BoardReply::NativeSpec { spec }) if !matches!(call, BoardCall::NativeSpecGet { .. }) => {
@@ -2009,6 +2036,10 @@ fn render(channel: Channel, reader: Reader, task_in_full: bool, reply: &BoardRep
             }
             out
         }
+        BoardReply::DefaultCounsel { config: None } => "No Default Counsel is saved on this host.\n".to_owned(),
+        BoardReply::DefaultCounsel { config: Some(config) } => default_counsel(config),
+        BoardReply::ConsensusRounds { rounds } => consensus_cmd::render_rounds(rounds),
+        BoardReply::ConsensusRound { round, .. } => consensus_cmd::render_round(round),
         BoardReply::Members { members } => {
             members.iter().map(|member| format!("{} runs on {}.\n", member.name, runs_on(member))).collect()
         }
@@ -2207,6 +2238,26 @@ mod tests {
     }
 
     #[test]
+    fn the_default_counsel_says_who_takes_part_and_a_round_names_itself() {
+        let config: cf_proto::DefaultCounsel = serde_json::from_value(serde_json::json!({
+            "coordinator": { "harness": "claude", "model": "opus", "effort": "high" },
+            "counsels": [
+                { "name": "c1", "harness": "codex", "inConsensus": true },
+                { "name": "c2", "harness": "pi" },
+            ],
+        }))
+        .unwrap();
+        let got = |config| reply(&BoardReply::DefaultCounsel { config });
+        assert_eq!(got(None), "No Default Counsel is saved on this host.\n");
+        assert_eq!(got(Some(Default::default())), "The Default Counsel on this host has no members.\n");
+        assert_eq!(
+            got(Some(config)),
+            "Default Counsel on this host\n  Consensus Coordinator: claude (opus · high)\n  c1: codex, in the \
+             Consensus Group\n  c2: pi\n"
+        );
+    }
+
+    #[test]
     fn the_default_team_says_what_each_member_runs_on_and_which_teams_were_changed() {
         let members = [(cf_proto::Tier::Critical, Some("opus"), Some("high")), (cf_proto::Tier::Light, None, None)]
             .map(|(tier, model, effort)| cf_proto::board::MemberSpec {
@@ -2218,6 +2269,8 @@ mod tests {
                 read: None,
                 args: Vec::new(),
                 tier: Some(tier),
+                is_consensus_coordinator: false,
+                in_consensus: false,
             })
             .to_vec();
         let team = "Default Team on this host\n  critical worker: claude (opus · high)\n  light worker: claude\n";
@@ -2320,6 +2373,23 @@ mod tests {
         }
     }
 
+    /// What the board asks of a Counsel for a Consensus round says how to reply, in the reader's
+    /// channel; the same words from anybody else are only words.
+    #[test]
+    fn a_consensus_round_in_the_inbox_says_how_to_reply() {
+        let first = cf_proto::ConsensusCallKind::First;
+        let body = cf_engine::text::consensus_ask_body(2, 1, first, "Store", "Which store?", "");
+        let of = |from: &str| MessageView {
+            from: from.to_owned(),
+            from_role: None,
+            body: body.clone(),
+            ..note(MessageKind::Note, "c1", None)
+        };
+        assert!(message_for(Channel::Cli, &of(BOARD)).contains("cf4 consensus reply --round 2"));
+        assert!(message_for(Channel::Mcp, &of(BOARD)).contains("`consensus_reply`"));
+        assert!(!message_for(Channel::Cli, &of("chief")).contains("cf4 consensus reply"));
+    }
+
     /// `T-606`: a Counsel's draft, first written or written again, says its id, that it still
     /// waits, and how it is changed while it waits, in the Counsel's own channel; the person's
     /// board lists a revised draft with the revision to approve.
@@ -2390,6 +2460,7 @@ mod tests {
             change: 0,
             pending_approvals: Some(pending),
             default_team_differing: Vec::new(),
+            consensus: None,
         };
         // All of a draft on its line: approved from there, as of the revision on the line.
         let one_line = |id: &str, revision: u32| MessageView {
@@ -2652,6 +2723,8 @@ mod tests {
             availability: Availability::Available,
             board_links: None,
             limit: None,
+            is_consensus_coordinator: false,
+            in_consensus: false,
         };
         // A stop that could not end everything does not say the terminal is ended.
         let stopped = |all_ended| reply(&BoardReply::MemberStopped { member: member(false), all_ended });
@@ -2697,6 +2770,8 @@ mod tests {
             availability: Availability::Available,
             board_links: None,
             limit: None,
+            is_consensus_coordinator: false,
+            in_consensus: false,
         };
         let text = board(&BoardView {
             project: ProjectView {
@@ -2740,6 +2815,7 @@ mod tests {
             change: 0,
             pending_approvals: None,
             default_team_differing: Vec::new(),
+            consensus: None,
         });
         assert!(text.contains("  chief  chief  pi  not started\n"), "{text}");
         assert!(
@@ -2779,6 +2855,7 @@ mod tests {
             change: 0,
             pending_approvals: None,
             default_team_differing: Vec::new(),
+            consensus: None,
         });
         assert!(statuses.contains("  w2  standard worker  pi  available\n"), "{statuses}");
         assert!(statuses.contains("  w3  standard worker  pi  paused by person\n"), "{statuses}");
@@ -2841,6 +2918,7 @@ mod tests {
             change: 0,
             pending_approvals: None,
             default_team_differing: Vec::new(),
+            consensus: None,
         });
         assert!(
             text.contains("  w1  standard worker  pi  busy on T-1, T-2 (reports nothing; see: cf4 screen w1)\n"),
@@ -3083,6 +3161,8 @@ mod tests {
             availability: Availability::Available,
             board_links: None,
             limit: None,
+            is_consensus_coordinator: false,
+            in_consensus: false,
         }
     }
 
@@ -3130,6 +3210,7 @@ mod tests {
             change: 0,
             pending_approvals: None,
             default_team_differing: Vec::new(),
+            consensus: None,
         }
     }
 
@@ -3485,6 +3566,8 @@ mod tests {
             availability: Availability::Available,
             board_links: None,
             limit: None,
+            is_consensus_coordinator: false,
+            in_consensus: false,
         };
         // Devin's launch id holds the effort: the model is shown as Devin lists it.
         assert_eq!(runs_on(&member(Some("swe-2-1-low"), Some("swe-2-1"), Some("low"))), "devin (swe-2-1 · low)");
@@ -3891,11 +3974,29 @@ mod tests {
         let roles =
             roles.iter().map(|(role, text)| cf_proto::RoleRules { role: *role, text: (*text).to_owned() }).collect();
         GlobalRulesView {
-            rules: cf_proto::GlobalRules { all: all.to_owned(), roles },
+            rules: cf_proto::GlobalRules { all: all.to_owned(), roles, consensus_coordinator: String::new() },
             block_max_bytes: 2500,
             built_in: None,
             architect_archive: None,
         }
+    }
+
+    /// The Consensus Coordinator's block is shown after the roles', set alone or beside them.
+    #[test]
+    fn the_consensus_coordinators_rules_are_shown_as_a_block_of_their_own() {
+        let mut view = rules_view("", &[]);
+        view.rules.consensus_coordinator = "Say who agreed.".to_owned();
+        let block = "consensus-coordinator · 15 bytes\nSay who agreed.\n";
+        assert!(global_rules(&view, None).ends_with(&format!("\n\n{block}")), "{}", global_rules(&view, None));
+        view.rules.all = "Be brief.".to_owned();
+        assert!(global_rules(&view, None).ends_with(&format!("Be brief.\n\n{block}")));
+        let own = RulesBlock::ConsensusCoordinator;
+        assert_eq!(
+            global_rules(&view, Some(own)),
+            "Global rules for consensus-coordinator · 15 of 2500 bytes\nSay who agreed.\n"
+        );
+        let one: serde_json::Value = serde_json::from_str(&global_rules_block_json(&view, own)).unwrap();
+        assert_eq!((&one["block"], &one["text"]), (&"consensus-coordinator".into(), &"Say who agreed.".into()));
     }
 
     /// `cf4 rules`: each block with its size and what one may hold; one block alone; none at all

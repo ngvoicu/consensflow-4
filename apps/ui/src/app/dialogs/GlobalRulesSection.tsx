@@ -4,6 +4,7 @@ import { ask } from "../../host/board";
 import type { Bridge } from "../../host/bridge";
 import {
   type BlockState,
+  blocksIn,
   blockState,
   builtInByKey,
   bytesWords,
@@ -185,7 +186,7 @@ export function useGlobalRules(bridge: Bridge, supported: boolean): RulesModel {
     if (phase !== "ready" || busy || over.length > 0 || call === null) {
       return;
     }
-    const blocks = (call.all === undefined ? 0 : 1) + (call.roles?.length ?? 0);
+    const blocks = blocksIn(call);
     setBusy(true);
     setRefusal(null);
     setSaved(null);
@@ -315,7 +316,7 @@ function BuiltInLines({ text }: { text: string }) {
 }
 
 /**
- * Settings → Global rules: nine blocks in a grouped list (which hold text, how large each
+ * Settings → Global rules: ten blocks in a grouped list (which hold text, how large each
  * is, which are edited or too large), one editor for the block picked, and one Save for all
  * that changed. Drafts live in the model, so picking another block loses none of them. Above
  * the editor, folded until asked for, ConsensFlow's own instructions for the block picked:

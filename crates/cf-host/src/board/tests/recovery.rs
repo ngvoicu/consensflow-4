@@ -3440,12 +3440,16 @@ mod lost_link {
                 t.line_typed(1, 1);
                 t.keys(2, b"\r");
             }),
-            ("a draft of the person's", |t| t.keys(1, b"half a")),
+            ("a draft of the person's", |t| {
+                t.keys(1, b"half a");
+            }),
             ("a draft beside the board's line", |t| {
                 t.line_typed(1, 1);
                 t.keys(2, b"half a");
             }),
-            ("a screen the person opened", |t| t.keys(1, b"/status\r")),
+            ("a screen the person opened", |t| {
+                t.keys(1, b"/status\r");
+            }),
             ("a prompt held", |t| t.hold_prompt()),
             ("the person at it", |t| {
                 t.keys(u64::MAX, b"a");

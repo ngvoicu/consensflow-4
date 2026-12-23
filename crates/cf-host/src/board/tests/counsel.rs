@@ -553,6 +553,8 @@ fn hire_counsel(name: &str) -> BoardCall {
         effort: None,
         read: None,
         args: Vec::new(),
+        is_consensus_coordinator: false,
+        in_consensus: false,
     }
 }
 
@@ -898,6 +900,8 @@ async fn departed_counsel_cannot_be_rehired_as_worker_or_designer_preserving_iso
                     effort: None,
                     read: None,
                     args: Vec::new(),
+                    is_consensus_coordinator: false,
+                    in_consensus: false,
                 },
             )
             .unwrap_err();
@@ -1028,6 +1032,8 @@ async fn departed_counsel_cannot_be_rehired_as_worker_or_designer_preserving_iso
             effort: None,
             read: None,
             args: Vec::new(),
+            is_consensus_coordinator: false,
+            in_consensus: false,
         },
     )
     .unwrap();

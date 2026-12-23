@@ -6,7 +6,7 @@ import { TerminalPane } from "../terminal/TerminalPane";
 import { LimitLines, TryAgain } from "./Cooldowns";
 import { useCooldownNow, useStopStart } from "./hooks";
 import { MemberNote } from "./MemberNote";
-import { Icon, ICONS, IconButton, Lamp } from "./parts";
+import { Icon, ICONS, IconButton, Lamp, type TabPanel } from "./parts";
 import { HistoryDialog, SwitchDialog } from "./ProjectDialogs";
 import { RecoveryActions, type RecoveryContext } from "./RecoveryActions";
 import { effectiveRole, outlivesTasks, takesTasks } from "./roles";
@@ -74,6 +74,7 @@ export function TerminalCard({
   isRemote,
   lit,
   collapsed = false,
+  panel,
   onToggleCollapse,
   onKeys,
   onHide,
@@ -95,6 +96,8 @@ export function TerminalCard({
   isRemote?: boolean | undefined;
   lit: boolean;
   collapsed?: boolean | undefined;
+  /** Shown by a tab: while another is looked at it is not drawn, and its terminal stays mounted and attached. */
+  panel?: TabPanel | undefined;
   onToggleCollapse?: (() => void) | undefined;
   onKeys: () => void;
   onHide?: (() => void) | undefined;
@@ -221,7 +224,9 @@ export function TerminalCard({
       data-task={task ?? undefined}
       data-focused={lit ? "true" : undefined}
       data-collapsed={collapsed ? "true" : undefined}
-      aria-label={`${title}'s terminal`}
+      style={panel?.hidden ? { display: "none" } : undefined}
+      aria-label={panel ? undefined : `${title}'s terminal`}
+      {...(panel ? { role: "tabpanel", id: panel.id, "aria-labelledby": panel.labelledBy } : {})}
       onFocusCapture={onKeys}
     >
       <header
@@ -250,8 +255,8 @@ export function TerminalCard({
         <Lamp state={now.lamp} />
         <span className="terminal-name">{title}</span>
         {isCounsel ? (
-          <span className="terminal-chip" data-tone="counsel" title="Private advisor; project stays read-only. Drafts to Chief wait for your approval.">
-            Counsel
+          <span className="terminal-chip" data-tone="counsel" title={`${member.isConsensusCoordinator ? "Consensus Coordinator" : "Private advisor"}; project stays read-only. Drafts to Chief wait for your approval.`}>
+            {member.isConsensusCoordinator ? "Coordinator" : "Counsel"}
           </span>
         ) : null}
         {onToggleCollapse ? (

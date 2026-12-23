@@ -239,6 +239,7 @@ fn oe09_upgraded_store_with_legacy_rules_dispatches_architect_work_immediately_a
                     RoleRules { role: MemberRole::Advisor, text: "Old adv.".to_owned() },
                     RoleRules { role: MemberRole::Worker, text: "Run tests.".to_owned() },
                 ],
+                None,
             )
             .unwrap();
         (project.id, waiting.id, running.id, ad1.id, ar1.id)
@@ -285,13 +286,14 @@ fn oe09_upgraded_store_with_legacy_rules_dispatches_architect_work_immediately_a
             &you,
             None,
             &[RoleRules { role: MemberRole::Architect, text: "Unified architect guidance.".to_owned() }],
+            None,
         )
         .unwrap();
     assert_eq!(saved.rules.for_role(MemberRole::Architect), ("Be concise.", "Unified architect guidance."));
     assert_eq!(saved.architect_archive, Some(archive.clone()));
 
     let cleared = board
-        .global_rules_set_state(&you, None, &[RoleRules { role: MemberRole::Architect, text: String::new() }])
+        .global_rules_set_state(&you, None, &[RoleRules { role: MemberRole::Architect, text: String::new() }], None)
         .unwrap();
     assert_eq!(cleared.rules.for_role(MemberRole::Architect), ("Be concise.", ""));
     assert_eq!(cleared.architect_archive, Some(archive));

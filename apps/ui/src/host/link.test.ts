@@ -578,7 +578,7 @@ describe("a board change cut off by a dropped connection", () => {
     { call: "memberRetrySchedule", name: "w1", key: { incident: 2, version: 3 } },
     { call: "memberRetryCancel", name: "w1", key: { incident: 2, version: 3 } },
     { call: "memberVerifyAccess", name: "w1", key: { incident: 2, version: 3 } },
-  ] as const)("sends $call on protocol 30 without a legacy capability", async (call) => {
+  ] as const)("sends $call on protocol 31 without a legacy capability", async (call) => {
     const fake = machine(["mac-a"]);
     const link = new ShellLink(fake.calls, 5);
     await settle();

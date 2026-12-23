@@ -2,6 +2,8 @@
 // no harness. Nothing here is real: the board is made up, and the terminals show what a
 // harness wrote in one recorded task. The window says so in its top bar.
 
+import type { ConsensusView } from "../bindings/ConsensusView";
+import type { DefaultCounsel } from "../bindings/DefaultCounsel";
 import type { BoardView } from "../bindings/BoardView";
 import type { BrowserAuthSessionView } from "../bindings/BrowserAuthSessionView";
 import type { BrowserLoginRequestView } from "../bindings/BrowserLoginRequestView";
@@ -47,7 +49,7 @@ const RECORDINGS: Record<string, string> = {
 /** A made-up Counsel at its terminal: three of them stack in the Counsel column. */
 const counsel = (name: string, harness: string, model: string): MemberView => {
   const paneId = `pane-${name}`;
-  return { name, role: "counsel", harness, model, effort: null, modelName: null, args: [], paneId, running: true, status: { state: "idle" }, unread: 0, held: null, stopped: false, startedOn: null, restartsAtRest: false, switchingTo: null, atRest: false, note: null, availability: { state: "available" as const }, tier: null, terminals: [{ task: null, paneId, running: true, status: { state: "idle" }, held: null }] };
+  return { name, role: "counsel", harness, model, effort: null, modelName: null, args: [], paneId, running: true, status: { state: "idle" }, unread: 0, held: null, stopped: false, startedOn: null, restartsAtRest: false, isConsensusCoordinator: false, inConsensus: false, switchingTo: null, atRest: false, note: null, availability: { state: "available" as const }, tier: null, terminals: [{ task: null, paneId, running: true, status: { state: "idle" }, held: null }] };
 };
 
 /** So many minutes before the preview opened: when a made-up task came to its state, so its card tells an age. */
@@ -59,15 +61,15 @@ const BOARD: BoardView = {
   unreadForYou: 1,
   defaultTeamDiffering: [],
   members: [
-    { name: "chief", role: "chief", harness: "claude", model: "opus", effort: null, modelName: null, args: [], paneId: "pane-chief", running: true, status: { state: "working", msg: "Reading board inbox" }, unread: 0, held: null, stopped: false, startedOn: null, restartsAtRest: false, switchingTo: null, atRest: false, note: null, availability: { state: "available" as const }, tier: null, terminals: [{ task: null, paneId: "pane-chief", running: true, status: { state: "working", msg: "Reading board inbox" }, held: null }] },
+    { name: "chief", role: "chief", harness: "claude", model: "opus", effort: null, modelName: null, args: [], paneId: "pane-chief", running: true, status: { state: "working", msg: "Reading board inbox" }, unread: 0, held: null, stopped: false, startedOn: null, restartsAtRest: false, isConsensusCoordinator: false, inConsensus: false, switchingTo: null, atRest: false, note: null, availability: { state: "available" as const }, tier: null, terminals: [{ task: null, paneId: "pane-chief", running: true, status: { state: "working", msg: "Reading board inbox" }, held: null }] },
     counsel("counsel", "claude", "opus"),
     counsel("counsel2", "codex", "gpt-5.6-luna"),
     counsel("counsel3", "pi", "openai/gpt-5.6-luna"),
-    { name: "w1", role: "worker", harness: "codex", model: "gpt-5.6-luna", effort: null, modelName: null, args: [], paneId: "pane-w1", running: true, status: { state: "blocked", kind: "permission", msg: "approve Bash: npm test" }, unread: 1, held: "it waits for an answer in its terminal", stopped: false, startedOn: null, restartsAtRest: false, switchingTo: null, atRest: false, note: null, availability: { state: "available" as const }, tier: "complex", terminals: [{ task: "T-4", paneId: "pane-w1", running: true, status: { state: "blocked", kind: "permission", msg: "approve Bash: npm test" }, held: "it waits for an answer in its terminal" }] },
-    { name: "w2", role: "worker", harness: "pi", model: "openai/gpt-5.6-luna", effort: null, modelName: null, args: [], paneId: "pane-w2", running: true, status: { state: "done" }, unread: 0, held: null, stopped: false, startedOn: null, restartsAtRest: false, switchingTo: null, atRest: true, note: null, availability: { state: "available" as const }, tier: "standard", terminals: [{ task: "T-5", paneId: "pane-w2", running: true, status: { state: "done" }, held: null }] },
-    { name: "w3", role: "worker", harness: "devin", model: null, effort: null, modelName: null, args: [], paneId: null, running: false, status: null, unread: 0, held: null, off: "ready", stopped: false, startedOn: null, restartsAtRest: false, switchingTo: null, atRest: true, note: null, availability: { state: "available" as const }, tier: "light", terminals: [] },
+    { name: "w1", role: "worker", harness: "codex", model: "gpt-5.6-luna", effort: null, modelName: null, args: [], paneId: "pane-w1", running: true, status: { state: "blocked", kind: "permission", msg: "approve Bash: npm test" }, unread: 1, held: "it waits for an answer in its terminal", stopped: false, startedOn: null, restartsAtRest: false, isConsensusCoordinator: false, inConsensus: false, switchingTo: null, atRest: false, note: null, availability: { state: "available" as const }, tier: "complex", terminals: [{ task: "T-4", paneId: "pane-w1", running: true, status: { state: "blocked", kind: "permission", msg: "approve Bash: npm test" }, held: "it waits for an answer in its terminal" }] },
+    { name: "w2", role: "worker", harness: "pi", model: "openai/gpt-5.6-luna", effort: null, modelName: null, args: [], paneId: "pane-w2", running: true, status: { state: "done" }, unread: 0, held: null, stopped: false, startedOn: null, restartsAtRest: false, isConsensusCoordinator: false, inConsensus: false, switchingTo: null, atRest: true, note: null, availability: { state: "available" as const }, tier: "standard", terminals: [{ task: "T-5", paneId: "pane-w2", running: true, status: { state: "done" }, held: null }] },
+    { name: "w3", role: "worker", harness: "devin", model: null, effort: null, modelName: null, args: [], paneId: null, running: false, status: null, unread: 0, held: null, off: "ready", stopped: false, startedOn: null, restartsAtRest: false, isConsensusCoordinator: false, inConsensus: false, switchingTo: null, atRest: true, note: null, availability: { state: "available" as const }, tier: "light", terminals: [] },
     // Hired as an Advisor before Architect and Advisor were one role: an Architect / Advisor like any other.
-    { name: "ar1", role: "architect", storedRole: "advisor", harness: "claude", model: "opus", effort: null, modelName: null, args: [], paneId: null, running: false, status: null, unread: 0, held: null, off: "ready", stopped: false, startedOn: null, restartsAtRest: false, switchingTo: null, atRest: true, note: null, availability: { state: "available" as const }, tier: "complex", terminals: [] },
+    { name: "ar1", role: "architect", storedRole: "advisor", harness: "claude", model: "opus", effort: null, modelName: null, args: [], paneId: null, running: false, status: null, unread: 0, held: null, off: "ready", stopped: false, startedOn: null, restartsAtRest: false, isConsensusCoordinator: false, inConsensus: false, switchingTo: null, atRest: true, note: null, availability: { state: "available" as const }, tier: "complex", terminals: [] },
   ],
   tasks: [
     { id: "T-7", title: "Expiry reminders by email", brief: "Send at 08:00 in each household's own time zone, the day before an item expires.", state: "backlog", assignee: null, result: null, changedAtMs: minutesAgo(3 * 24 * 60 + 130), routed: null },
@@ -185,6 +187,84 @@ const RULES_VIEW: GlobalRulesView = {
   blockMaxBytes: 2500,
 };
 
+/**
+ * The rounds a made-up Consensus Group has behind it once a Coordinator is on the team: one closed
+ * with its synthesis, the active one with each state that waits for the person, and one noted.
+ */
+function fixtureConsensus(members: readonly MemberView[]): ConsensusView | null {
+  const [first, second, third] = members.filter((one) => one.role === "counsel" && !one.isConsensusCoordinator && one.inConsensus).map((one) => one.name);
+  if (!first || !members.some((one) => one.isConsensusCoordinator)) {
+    return null;
+  }
+  const group = [first, second, third].filter((name) => name !== undefined);
+  return {
+    rounds: [
+      {
+        number: 1,
+        title: "Offline list sync",
+        question: "Should shopping lists sync through a **local queue** or a CRDT?",
+        context: "Two phones per household on average. Edits are add, check off and clear.",
+        version: 1,
+        state: "closed",
+        followupCount: 0,
+        openedAtMs: minute(20),
+        synthesis: "**Recommendation: a local queue.**\n\n1. Adopted from all: edits commute except *clear*.\n2. Rejected: a CRDT costs a schema change for no case we have.\n\nParticipation 3 of 3. Agreement 2 of 3. The decision is yours.",
+        createdAtMs: minute(0),
+        updatedAtMs: minute(30),
+        closedAtMs: minute(30),
+        participants: group.map((member) => ({ member, role: "targeted", status: "answered", liveState: "answered", seenVersion: 1, answeredVersion: 1 })),
+        entries: group.map((member, at) => ({
+          member,
+          kind: "position",
+          version: 1,
+          body: [
+            "1. **Local queue.** Every edit but *clear* commutes, so replaying in order is enough.\n2. Verified in `lists/api.ts`: each item has a stable id.\n3. What would change my mind: shared editing of item text.",
+            "1. Local queue, with a tombstone for *clear*.\n2. Assumption: clocks differ by minutes, not hours.",
+            "1. A CRDT, for the day item notes become editable.\n2. The queue fails when two phones clear and add at once.",
+          ][at] ?? "",
+          createdAtMs: minute(10 + at),
+        })),
+      },
+      {
+        number: 2,
+        title: "When expiry reminders go out",
+        question: "Should reminders go out at **08:00 local time**, or at one fixed hour for everyone?",
+        context: "Amended: households may span two time zones.",
+        version: 2,
+        state: "active",
+        followupCount: 0,
+        parent: 1,
+        createdAtMs: minute(140),
+        updatedAtMs: minute(150),
+        participants: group.map((member, at) =>
+          at === 0
+            ? { member, role: "targeted", status: "answered", liveState: "answered", seenVersion: 2, answeredVersion: 1 }
+            : at === 1
+              ? { member, role: "targeted", status: "pending", liveState: "blocked", blockReason: "approve Bash: git log", seenVersion: 2 }
+              : { member, role: "targeted", status: "waiting_for_owner", liveState: "waiting_for_owner", seenVersion: 1 },
+        ),
+        entries: [
+          { member: first, kind: "position", version: 1, body: "1. 08:00 local. A fixed hour wakes half the users at night.\n2. Verified: `households.time_zone` exists since T-6.", createdAtMs: minute(145) },
+          ...(third ? [{ member: third, kind: "clarification" as const, version: 1, body: "Whose zone counts when a household spans two?", createdAtMs: minute(147) }] : []),
+        ],
+      },
+      {
+        number: 3,
+        title: "Photo storage",
+        question: "Keep item photos on the device or upload them?",
+        context: "",
+        version: 1,
+        state: "noted",
+        followupCount: 0,
+        createdAtMs: minute(151),
+        updatedAtMs: minute(151),
+        participants: [],
+        entries: [],
+      },
+    ],
+  };
+}
+
 /** A newly hired or default-applied member on the made-up board. */
 function fixtureMemberFromSpec(name: string, role: MemberRole, tier: Tier | null, spec: MemberSpec): MemberView {
   return {
@@ -204,6 +284,8 @@ function fixtureMemberFromSpec(name: string, role: MemberRole, tier: Tier | null
     stopped: false,
     startedOn: null,
     restartsAtRest: false,
+    isConsensusCoordinator: spec.isConsensusCoordinator ?? false,
+    inConsensus: spec.inConsensus ?? false,
     switchingTo: null,
     atRest: true,
     note: null,
@@ -469,6 +551,7 @@ class FixtureLink implements Link {
   private boardMembers: MemberView[] = BOARD.members.map((one) => ({ ...one }));
   private defaultTeam: MemberSpec[] | null = null;
   private defaultTeamRevision = 0;
+  private defaultCounsel: DefaultCounsel | null = null;
   private change = BOARD.change;
   /** The made-up host's two choices, kept as the host keeps them: a save changes the one it names. */
   private capabilities: HostCapabilitiesView["settings"];
@@ -725,8 +808,9 @@ class FixtureLink implements Link {
     const atWork = project.slug === BOARD.project.slug && !project.paused;
     const members = atWork ? this.boardMembers : this.boardMembers.map((member) => atRest(member, project));
     const defaultTeamDiffering = this.differingSlotsFor(this.boardMembers);
+    const consensus = fixtureConsensus(members);
     return atWork
-      ? { ...BOARD, project, change: this.change, members, defaultTeamDiffering }
+      ? { ...BOARD, project, change: this.change, members, defaultTeamDiffering, ...(consensus ? { consensus } : {}) }
       : { ...BOARD, project, change: this.change, unreadForYou: 0, tasks: project.slug === BOARD.project.slug ? BOARD.tasks : [], members, defaultTeamDiffering };
   }
 
@@ -882,6 +966,40 @@ class FixtureLink implements Link {
                 updated_projects: firstSave ? [] : [BOARD.project.slug],
               },
             };
+          }
+          case "defaultCounselGet":
+            return { kind: "board", reply: { reply: "defaultCounsel", config: this.defaultCounsel } };
+          case "defaultCounselSet":
+            this.defaultCounsel = request.call.config;
+            return { kind: "board", reply: { reply: "defaultCounsel", config: this.defaultCounsel } };
+          // A Counsel or the Coordinator added at rest, one taken off, and who takes part in Consensus.
+          case "memberAdd": {
+            const { name, role, harness, model, effort, read, args, tier, is_consensus_coordinator, in_consensus } = request.call;
+            const member = fixtureMemberFromSpec(name, role, tier ?? null, {
+              name, role, harness, model, effort, read, args, tier: tier ?? null,
+              isConsensusCoordinator: is_consensus_coordinator ?? false,
+              inConsensus: in_consensus ?? false,
+            });
+            this.boardMembers = [...this.boardMembers, member];
+            this.change += 1;
+            return { kind: "board", reply: { reply: "member", member } };
+          }
+          case "memberRemove": {
+            const { name } = request.call;
+            this.boardMembers = this.boardMembers.filter((one) => one.name !== name);
+            this.change += 1;
+            return { kind: "board", reply: { reply: "memberRemoved", name } };
+          }
+          case "memberConsensusSet": {
+            const { name, in_consensus } = request.call;
+            const was = this.boardMembers.find((one) => one.name === name);
+            if (!was) {
+              return { kind: "error", code: "refused", message: `no team member is named ${name}` };
+            }
+            const member = { ...was, inConsensus: in_consensus };
+            this.boardMembers = this.boardMembers.map((one) => (one === was ? member : one));
+            this.change += 1;
+            return { kind: "board", reply: { reply: "member", member } };
           }
           case "teamApplyDefault": {
             if (this.defaultTeam === null) {

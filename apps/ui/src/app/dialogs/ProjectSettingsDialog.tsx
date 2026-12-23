@@ -9,6 +9,8 @@ import type { Tier } from "../../bindings/Tier";
 import { ask } from "../../host/board";
 import type { Bridge } from "../../host/bridge";
 import type { HostIdentityInfo } from "../../host/link";
+import { splitCounsels } from "../consensus";
+import { nextCoordinatorName } from "../defaultCounsel";
 import { defaultSlotPreview, differingSlotSet, slotKey } from "../defaultTeam";
 import { type Own, pickWaits, useModels } from "../models";
 import { Dialog } from "../parts";
@@ -17,6 +19,7 @@ import {
   CONTINUE_SESSION_ID_CAPABILITY,
   COUNSEL_CAP,
   draftOf,
+  emptyDraft,
   formatRunsOn,
   type MemberDraft,
   nextCounselName,
@@ -33,7 +36,8 @@ import {
 } from "../projectForms";
 import { slotWords } from "../SlotGrid";
 import { changeStarts, type MoveWords, restartPending, stoppedOrStartedBut, tryAgainWords } from "../words";
-import { emptyDraft, useHarnesses, useResetOnHostChange } from "./MemberFields";
+import { ConsensusPrivacyNote, COORDINATOR_HELP, InConsensus } from "./CounselDraftsEditor";
+import { useHarnesses, useResetOnHostChange } from "./MemberFields";
 import { SlotMemberForm } from "./SlotMemberForm";
 import { canSwitchMember, SwitchDialog } from "./SwitchDialog";
 import {
@@ -47,6 +51,8 @@ import {
 interface OpenLeaderEditor {
   member: string | null;
   role: "chief" | "counsel";
+  /** The Consensus Coordinator: a Counsel with that mark. */
+  coordinator?: boolean;
   draft: MemberDraft;
 }
 
@@ -55,8 +61,10 @@ type ApplyDefaultConfirm =
   | { kind: "slot"; role: SlotRole; tier: Tier; occupiedCount: number; clearsSlot: boolean };
 
 /**
- * Project settings dialog: Leadership (mandatory Chief + up to `COUNSEL_CAP` Counsels) and Team slots
- * (`1×–5×` per role and tier across all six task-taking roles).
+ * Project settings dialog: Leadership (mandatory Chief, up to `COUNSEL_CAP` Counsels and an
+ * optional Consensus Coordinator) and Team slots (`1×–5×` per role and tier across all six
+ * task-taking roles). Which Counsels take part in Consensus is asked only while there is a
+ * Coordinator: without one they are independent, as ever.
  */
 export function ProjectSettingsDialog({
   bridge,
@@ -99,7 +107,7 @@ export function ProjectSettingsDialog({
         : 2 + SLOT_ROLES.findIndex((one) => one.role === slotRoleOf(member.role)) * 4 + TIERS.indexOf(member.tier ?? "standard");
   const members = [...board.members].sort((a, b) => order(a) - order(b));
   const chief = members.find((member) => member.role === "chief") ?? null;
-  const counsels = members.filter((member) => member.role === "counsel");
+  const { coordinator, regular: counsels } = splitCounsels(members.filter((member) => member.role === "counsel"));
   const [confirmFireCounsel, setConfirmFireCounsel] = useState<string | null>(null);
 
   const [openSlot, setOpenSlot] = useState<LiveSlotEditorState | null>(() =>
@@ -346,7 +354,7 @@ export function ProjectSettingsDialog({
     if (!openLeader || leaderWaits) {
       return;
     }
-    const hiringCounsel = openLeader.member === null && openLeader.role === "counsel";
+    const hiringCounsel = openLeader.member === null && openLeader.role === "counsel" && !openLeader.coordinator;
     if (canContinueSession && hiringCounsel && sessionIdProblem(openLeader.draft.harness, openLeader.draft.sessionId) !== null) {
       setSessionSubmitCount((count) => count + 1);
       setRefusal(null);
@@ -364,6 +372,7 @@ export function ProjectSettingsDialog({
             call: "memberAdd",
             ...spec,
             ...(sessionId !== undefined ? { session_id: sessionId } : {}),
+            ...(openLeader.coordinator ? { is_consensus_coordinator: true } : {}),
           })
         : await ask(bridge, project.slug, {
             call: "memberChange",
@@ -384,13 +393,28 @@ export function ProjectSettingsDialog({
       reportMemberChange("leadership", answer.reply.member, null);
     } else if (answer.reply.reply === "member") {
       const now = answer.reply.member;
+      const done = openLeader.coordinator ? `Added @${now.name} as Consensus Coordinator` : `Hired @${now.name}`;
       if (now.role === "counsel" && !project.paused && !now.running && now.held) {
-        setSaid({ where: "leadership", text: `Hired @${now.name}, but failed to start: ${now.held}`, tone: "bad" });
+        setSaid({ where: "leadership", text: `${done}, but failed to start: ${now.held}`, tone: "bad" });
       } else {
-        setSaid({ where: "leadership", text: `Hired @${now.name}.` });
+        setSaid({ where: "leadership", text: `${done}.` });
       }
     }
     setOpenLeader(null);
+    onChanged();
+  };
+
+  const setInConsensus = async (name: string, inConsensus: boolean) => {
+    setBusy(true);
+    setRefusal(null);
+    setSaid(null);
+    const answer = await ask(bridge, project.slug, { call: "memberConsensusSet", name, in_consensus: inConsensus });
+    setBusy(false);
+    if (!answer.ok) {
+      setSaid({ where: "leadership", text: answer.why, tone: "bad" });
+      return;
+    }
+    setSaid({ where: "leadership", text: inConsensus ? `@${name} takes part in Consensus.` : `@${name} is private again.` });
     onChanged();
   };
 
@@ -454,7 +478,7 @@ export function ProjectSettingsDialog({
     );
   };
 
-  const removeMember = async (name: string, where: "leadership" | "slots") => {
+  const removeMember = async (name: string, where: "leadership" | "slots", what = where === "leadership" ? " (Counsel)" : "") => {
     setRefusal(null);
     setSaid(null);
     const answer = await ask(bridge, project.slug, { call: "memberRemove", name });
@@ -462,7 +486,7 @@ export function ProjectSettingsDialog({
       setRefusal(answer.why);
       return;
     }
-    setSaid({ where, text: `Removed @${name}${where === "leadership" ? " (Counsel)" : ""}.` });
+    setSaid({ where, text: `Removed @${name}${what}.` });
     onChanged();
   };
 
@@ -473,6 +497,88 @@ export function ProjectSettingsDialog({
     ) : (
       <p className="dialog-note" role="status" data-tone={said.tone}>{said.text}</p>
     );
+
+  /** One Counsel, or the Coordinator: the same card, with its own words. */
+  const counselCard = (counsel: MemberView) => {
+    const isCoordinator = counsel.isConsensusCoordinator;
+    const fire = isCoordinator ? "Remove" : "Fire";
+    const confirmingThis = confirmFireCounsel === counsel.name;
+    return (
+      <div
+        key={counsel.name}
+        className="leader-card"
+        data-role="counsel"
+        data-coordinator={isCoordinator ? "true" : undefined}
+        data-member={counsel.name}
+      >
+        <div className="leader-card-head">
+          <div className="leader-card-title">
+            <span className="member-name">@{counsel.name}</span>
+            <span className="leader-badge">{isCoordinator ? "Consensus Coordinator" : "Counsel"}</span>
+          </div>
+          <button
+            type="button"
+            className="slot-fire"
+            aria-label={`${fire} ${counsel.name}`}
+            onClick={() => setConfirmFireCounsel((was) => (was === counsel.name ? null : counsel.name))}
+          >
+            {isCoordinator ? "Remove" : "Fire Counsel"}
+          </button>
+        </div>
+        <span className="member-meta">project read-only · approval-gated drafts to Chief</span>
+        <span className="member-meta">{formatRunsOn(counsel, { showDefaultModel: true })}</span>
+        {coordStatus(counsel)}
+        {coordinator && !isCoordinator ? (
+          <InConsensus
+            about={`@${counsel.name}`}
+            checked={counsel.inConsensus}
+            disabled={busy}
+            onChange={(checked) => void setInConsensus(counsel.name, checked)}
+          />
+        ) : null}
+        {confirmingThis ? (
+          <div className="slot-fire-confirm" role="group" aria-label={isCoordinator ? `Confirm removing ${counsel.name}` : `Confirm firing ${counsel.name}`}>
+            <span>
+              {isCoordinator
+                ? `Remove @${counsel.name}? Consensus ends, and every Counsel is independent again. Pending drafts will be declined.`
+                : `Fire @${counsel.name}? Pending drafts will be declined.`}
+            </span>
+            <button
+              type="button"
+              className="danger-button"
+              aria-label={`Confirm ${fire.toLowerCase()} ${counsel.name}`}
+              onClick={() => {
+                setConfirmFireCounsel(null);
+                void removeMember(counsel.name, "leadership", isCoordinator ? " (Consensus Coordinator)" : undefined);
+              }}
+            >
+              {`Yes, ${fire.toLowerCase()}`}
+            </button>
+            <button type="button" className="quiet-button" onClick={() => setConfirmFireCounsel(null)}>
+              Cancel
+            </button>
+          </div>
+        ) : (
+          <span className="slot-tools">
+            {retryFor(counsel, "leadership")}
+            <button
+              type="button"
+              className="quiet-button"
+              aria-label={`Edit ${counsel.name}`}
+              onClick={() => openLeaderForm({ member: counsel.name, role: "counsel", coordinator: isCoordinator, draft: draftOf(counsel) })}
+            >
+              Edit
+            </button>
+            {canSwitchMember(counsel) ? (
+              <button type="button" className="primary-button" aria-label={`Switch ${counsel.name}`} onClick={() => setSwitching(counsel.name)}>
+                Switch harness
+              </button>
+            ) : null}
+          </span>
+        )}
+      </div>
+    );
+  };
 
   const isStandingEdit = openLeader !== null && openLeader.member !== null;
 
@@ -540,66 +646,7 @@ export function ProjectSettingsDialog({
                 </span>
               </div>
             ) : null}
-            {counsels.map((counsel) => {
-              const confirmingThis = confirmFireCounsel === counsel.name;
-              return (
-                <div key={counsel.name} className="leader-card" data-role="counsel" data-member={counsel.name}>
-                  <div className="leader-card-head">
-                    <div className="leader-card-title">
-                      <span className="member-name">@{counsel.name}</span>
-                      <span className="leader-badge">Counsel</span>
-                    </div>
-                    <button
-                      type="button"
-                      className="slot-fire"
-                      aria-label={`Fire ${counsel.name}`}
-                      onClick={() => setConfirmFireCounsel((was) => (was === counsel.name ? null : counsel.name))}
-                    >
-                      Fire Counsel
-                    </button>
-                  </div>
-                  <span className="member-meta">project read-only · approval-gated drafts to Chief</span>
-                  <span className="member-meta">{formatRunsOn(counsel, { showDefaultModel: true })}</span>
-                  {coordStatus(counsel)}
-                  {confirmingThis ? (
-                    <div className="slot-fire-confirm" role="group" aria-label={`Confirm firing ${counsel.name}`}>
-                      <span>Fire @{counsel.name}? Pending drafts will be declined.</span>
-                      <button
-                        type="button"
-                        className="danger-button"
-                        aria-label={`Confirm fire ${counsel.name}`}
-                        onClick={() => {
-                          setConfirmFireCounsel(null);
-                          void removeMember(counsel.name, "leadership");
-                        }}
-                      >
-                        Yes, fire
-                      </button>
-                      <button type="button" className="quiet-button" onClick={() => setConfirmFireCounsel(null)}>
-                        Cancel
-                      </button>
-                    </div>
-                  ) : (
-                    <span className="slot-tools">
-                      {retryFor(counsel, "leadership")}
-                      <button
-                        type="button"
-                        className="quiet-button"
-                        aria-label={`Edit ${counsel.name}`}
-                        onClick={() => openLeaderForm({ member: counsel.name, role: "counsel", draft: draftOf(counsel) })}
-                      >
-                        Edit
-                      </button>
-                      {canSwitchMember(counsel) ? (
-                        <button type="button" className="primary-button" aria-label={`Switch ${counsel.name}`} onClick={() => setSwitching(counsel.name)}>
-                          Switch harness
-                        </button>
-                      ) : null}
-                    </span>
-                  )}
-                </div>
-              );
-            })}
+            {counsels.map(counselCard)}
             {counsels.length < COUNSEL_CAP ? (
               <div className="leader-empty" data-role="counsel">
                 <span className="leader-empty-label">Counsel ({counsels.length}/{COUNSEL_CAP})</span>
@@ -618,13 +665,35 @@ export function ProjectSettingsDialog({
                 </button>
               </div>
             ) : null}
+            {coordinator ? (
+              counselCard(coordinator)
+            ) : (
+              <div className="leader-empty" data-role="counsel" data-coordinator="true">
+                <span className="leader-empty-label">Consensus (optional)</span>
+                <button
+                  type="button"
+                  className="quiet-button"
+                  onClick={() =>
+                    openLeaderForm({
+                      member: null,
+                      role: "counsel",
+                      coordinator: true,
+                      draft: emptyDraft(nextCoordinatorName(members.map((m) => m.name))),
+                    })
+                  }
+                >
+                  Add Consensus Coordinator
+                </button>
+              </div>
+            )}
           </div>
+          {coordinator || openLeader?.coordinator ? <ConsensusPrivacyNote /> : null}
           {openLeader ? (
             <SlotMemberForm
               as="form"
               formRef={leaderFormRef}
               onSubmit={() => void saveLeader()}
-              title={openLeader.member === null ? "Hire Counsel" : `Edit @${openLeader.member}`}
+              title={openLeader.member === null ? (openLeader.coordinator ? "Add Consensus Coordinator" : "Hire Counsel") : `Edit @${openLeader.member}`}
               closeLabel="Close panel"
               onClose={() => openLeaderForm(null)}
               draft={openLeader.draft}
@@ -632,10 +701,10 @@ export function ProjectSettingsDialog({
               harnesses={harnesses}
               models={models}
               about={openLeader.member ?? "the new team member"}
-              fieldsKey={openLeader.member ?? `${openLeader.role}:`}
+              fieldsKey={openLeader.member ?? `${openLeader.coordinator ? "coordinator" : openLeader.role}:`}
               fresh={openLeader.member === null}
               harnessLocked={isStandingEdit}
-              allowSessionId={canContinueSession && openLeader.member === null && openLeader.role === "counsel"}
+              allowSessionId={canContinueSession && openLeader.member === null && openLeader.role === "counsel" && !openLeader.coordinator}
               sessionSubmitCount={sessionSubmitCount}
               onSwitch={isStandingEdit && editedLeader && canSwitchMember(editedLeader) ? () => setSwitching(editedLeader.name) : undefined}
               nameField={
@@ -654,7 +723,9 @@ export function ProjectSettingsDialog({
                   ) : null}
                   {openLeader.role === "counsel" ? (
                     <p className="dialog-help">
-                      Private advisor: inspects board, history, and live terminals; project stays read-only. Drafts to Chief wait for your approval.
+                      {openLeader.coordinator
+                        ? COORDINATOR_HELP
+                        : "Private advisor: inspects board, history, and live terminals; project stays read-only. Drafts to Chief wait for your approval."}
                     </p>
                   ) : null}
                 </>
@@ -664,7 +735,7 @@ export function ProjectSettingsDialog({
               actions={
                 <>
                   <button type="submit" className="primary-button" disabled={busy || leaderWaits !== null}>
-                    {busy ? (openLeader.member === null ? "Hiring…" : "Saving…") : openLeader.member === null ? "Hire" : "Save"}
+                    {openLeader.member !== null ? (busy ? "Saving…" : "Save") : openLeader.coordinator ? (busy ? "Adding…" : "Add") : busy ? "Hiring…" : "Hire"}
                   </button>
                   <button type="button" className="quiet-button" onClick={() => openLeaderForm(null)}>
                     Cancel

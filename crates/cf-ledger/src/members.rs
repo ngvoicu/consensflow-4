@@ -8,7 +8,8 @@ use crate::{Ledger, LedgerError, Member, MemberCooldown, NewMember, Switch};
 
 impl Ledger {
     /// Writes a member down. One of the same name that the person removed comes back as itself,
-    /// on what it is given now: what it did on the board stays its.
+    /// on what it is given now: what it did on the board stays its. Neither has a consensus mark
+    /// ([`Self::member_set_consensus`]).
     pub fn member_add(&self, member: &NewMember<'_>, now_ms: u64) -> Result<Member, LedgerError> {
         let conn = self.conn();
         let roles = member.roles_held();
@@ -21,7 +22,8 @@ impl Ledger {
             Some(id) => {
                 conn.prepare_cached(
                     "UPDATE members SET role = ?2, harness = ?3, model = ?4, args = ?5, pass = ?6, tier = ?7, effort = ?8,
-                         model_name = ?9, roles = ?10, stopped = 0, left_at_ms = NULL
+                         model_name = ?9, roles = ?10, stopped = 0, left_at_ms = NULL,
+                         is_consensus_coordinator = 0, in_consensus = 0
                      WHERE id = ?1",
                 )?
                 .execute(params![
@@ -78,6 +80,31 @@ impl Ledger {
     /// A member's work tier.
     pub fn member_set_tier(&self, id: i64, tier: Tier) -> Result<(), LedgerError> {
         self.exec("UPDATE members SET tier = ?2 WHERE id = ?1", params![id, tier.word()])
+    }
+
+    /// Gives a Counsel its place in the Consensus Group: its Coordinator, one whose opinion is
+    /// asked, or neither. Refused for another role, for both at once, and for a second Coordinator.
+    pub fn member_set_consensus(&self, id: i64, coordinator: bool, in_consensus: bool) -> Result<(), LedgerError> {
+        let refused = |why| Err(LedgerError::ConsensusMember(why));
+        if coordinator && in_consensus {
+            return refused("the Consensus Coordinator asks the group and takes no part in it");
+        }
+        self.atomic(|| {
+            let Some(member) = self.member(id)?.filter(|member| !member.left) else {
+                return Err(LedgerError::Unknown(format!("no team member {id}")));
+            };
+            if (coordinator || in_consensus) && !member.role.is_counsel() {
+                return refused("only a Counsel has a place in the Consensus Group");
+            }
+            let taken = |other: &Member| other.is_consensus_coordinator && other.id != id;
+            if coordinator && self.members(member.project_id)?.iter().any(taken) {
+                return refused("this project already has a Consensus Coordinator");
+            }
+            self.exec(
+                "UPDATE members SET is_consensus_coordinator = ?2, in_consensus = ?3 WHERE id = ?1",
+                params![id, coordinator, in_consensus],
+            )
+        })
     }
 
     /// The person removes a member from the team. Its row stays, for what it did on the board;

@@ -10,7 +10,7 @@ import {
 import { fixtureLink } from "../host/fixture";
 
 describe("a member in a dialog", () => {
-  const member: MemberView = { name: "w1", role: "worker", harness: "codex", model: null, effort: null, modelName: null, args: ["-a", "never"], paneId: null, running: false, status: null, unread: 0, held: null, stopped: false, startedOn: null, restartsAtRest: false, switchingTo: null, atRest: false, note: null, availability: { state: "available" }, terminals: [], tier: "complex" };
+  const member: MemberView = { name: "w1", role: "worker", harness: "codex", model: null, effort: null, modelName: null, args: ["-a", "never"], paneId: null, running: false, status: null, unread: 0, held: null, stopped: false, startedOn: null, restartsAtRest: false, isConsensusCoordinator: false, inConsensus: false, switchingTo: null, atRest: false, note: null, availability: { state: "available" }, terminals: [], tier: "complex" };
 
   it("is shown with what it runs on: its model as its list names it, its effort, and the arguments it was given before", () => {
     expect(draftOf(member)).toEqual({ name: "w1", harness: "codex", model: "", effort: "", read: null, args: ["-a", "never"], role: "worker", tier: "complex" });
@@ -233,7 +233,7 @@ describe("Architect / Advisor, one role under either word", () => {
     expect(slotRoleOf("architect")).toBe("architect");
     // Reviewer and Tester stay themselves; a Chief and a Counsel hold no slot.
     expect([slotRoleOf("reviewer"), slotRoleOf("tester"), slotRoleOf("chief"), slotRoleOf("counsel")]).toEqual(["reviewer", "tester", null, null]);
-    const advisor: MemberView = { name: "ad1", role: "advisor", harness: "codex", model: null, effort: null, modelName: null, args: [], paneId: null, running: false, status: null, unread: 0, held: null, stopped: false, startedOn: null, restartsAtRest: false, switchingTo: null, atRest: false, note: null, availability: { state: "available" }, terminals: [], tier: "complex" };
+    const advisor: MemberView = { name: "ad1", role: "advisor", harness: "codex", model: null, effort: null, modelName: null, args: [], paneId: null, running: false, status: null, unread: 0, held: null, stopped: false, startedOn: null, restartsAtRest: false, isConsensusCoordinator: false, inConsensus: false, switchingTo: null, atRest: false, note: null, availability: { state: "available" }, terminals: [], tier: "complex" };
     expect(draftOf(advisor)).toMatchObject({ name: "ad1", role: "architect", tier: "complex" });
   });
 

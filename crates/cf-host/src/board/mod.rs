@@ -328,6 +328,8 @@ struct LivePane {
     /// What it was started on: the member's harness, and what that runs on, at that moment.
     /// A member changed since runs this until its next start.
     started_on: (String, RunsOn),
+    /// Whose tools and role it was started with: a Counsel's place in the Consensus Group decides them.
+    seat: text::BriefRole,
     /// Whether this terminal's harness has the `cf-board` MCP server attached, selecting the
     /// MCP-aware inbox pointer (`ARCH-19`).
     supports_mcp: bool,
@@ -3173,10 +3175,10 @@ impl BoardRuntime {
     /// [`Self::role_brief_read`] with explicit launch/pane options (including whether CF4-managed
     /// Browser Use / Computer Use are enabled for this terminal).
     pub(super) fn role_brief_read_with(&self, member: &Member, opts: BriefOptions) -> (String, bool) {
-        let canonical = opts.role.effective();
+        let role = text::BriefRole::of(member, opts.role);
         let base = text::task_role_brief(
             &member.name,
-            canonical,
+            role,
             opts.channel,
             opts.browser_enabled,
             opts.computer_enabled,
@@ -3190,8 +3192,8 @@ impl BoardRuntime {
                 (cf_proto::GlobalRules::default(), false)
             }
         };
-        let (all, own) = rules.for_role(canonical);
-        (text::with_global_rules(base, canonical, all, own), rules_read)
+        let (all, own) = role.rules(&rules);
+        (text::with_global_rules(base, role, all, own), rules_read)
     }
 
     /// The role brief given to `member`'s terminal `key`, with its read or as it asks for it, in that
@@ -3231,7 +3233,7 @@ impl BoardRuntime {
     }
 
     /// Tells the standing members of every project whose role brief the person's global rules
-    /// changed: a seat counts when its role's two blocks (`all` and its own) differ between
+    /// changed: a seat counts when the two blocks its brief holds (`all` and its own) differ between
     /// `before` and `after`. Gives `<project-slug>/@<member>` for each seat a note was written
     /// to. A task's terminal is left as it runs; the next one started is briefed with the rules.
     pub(super) fn notify_global_rules_changed(
@@ -3240,7 +3242,7 @@ impl BoardRuntime {
         after: &cf_proto::GlobalRules,
         changes: &mut BriefChanges,
     ) -> Result<Vec<String>, BoardError> {
-        let changed = |role: MemberRole| role.outlives_tasks() && before.for_role(role) != after.for_role(role);
+        let changed = |role: text::BriefRole| role.rules(before) != role.rules(after);
         let mut notified = Vec::new();
         for project in &self.board.ledger().projects()? {
             let told = self.notify_brief_changed(project, changed, text::global_rules_changed_body(), changes)?;
@@ -3249,8 +3251,8 @@ impl BoardRuntime {
         Ok(notified)
     }
 
-    /// Tells each running standing seat of `project` that `seat_filter` takes (by its role) that
-    /// its role brief changed, once its brief really did (`brief_revision`): with a board note
+    /// Tells each running standing seat of `project` that `seat_filter` takes (by whose brief it has)
+    /// that its role brief changed, once its brief really did (`brief_revision`): with a board note
     /// whose body is `body`, when it has read or the person typed to it, and not again while one
     /// the same waits unread; else it is given its brief anew with its first read. Gives the name
     /// of each seat a note was written to now. The notes are written in the caller's change, and fail
@@ -3260,14 +3262,15 @@ impl BoardRuntime {
     pub(super) fn notify_brief_changed(
         &self,
         project: &Project,
-        seat_filter: impl Fn(MemberRole) -> bool,
+        seat_filter: impl Fn(text::BriefRole) -> bool,
         body: &str,
         changes: &mut BriefChanges,
     ) -> Result<Vec<String>, BoardError> {
         let members = self.board.ledger().members(project.id)?;
         let cwd = cf_base::paths::canonical(Path::new(&project.dir)).unwrap_or_else(|_| PathBuf::from(&project.dir));
         let mut to_notify: Vec<(i64, String)> = Vec::new();
-        for coord in members.iter().filter(|m| m.standing() && !m.stopped && seat_filter(m.role)) {
+        let briefed = |m: &&Member| m.standing() && !m.stopped && seat_filter(text::BriefRole::of(m, m.role));
+        for coord in members.iter().filter(briefed) {
             let key = PaneKey::own(coord.id);
             // Its running terminal as it stands, read and let go before its brief is built.
             let Some((supports_mcp, revision, noted, harness, launch_dir)) =

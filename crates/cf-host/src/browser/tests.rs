@@ -68,6 +68,8 @@ fn test_worker(id: i64, project_id: i64, name: &str, scope: Option<i64>) -> Call
         scope,
         roles: vec![MemberRole::Worker],
         left: false,
+        is_consensus_coordinator: false,
+        in_consensus: false,
     })
 }
 
@@ -1506,6 +1508,36 @@ fn authenticated_encoded_path_tokens_and_chained_markers_redacted() {
     assert_eq!(bad_pct.url.as_deref(), Some("https://example.test/invite/[redacted]"));
 }
 
+/// Starts `BrowserAuthOpen` on its own thread and returns once it has raised the host-auth fence and
+/// is waiting for the start or close that the caller still holds paused.
+///
+/// A sleep cannot stand in for this: `BrowserAuthOpen` runs a native OS preflight before it fences.
+fn spawn_auth_open_until_it_waits(
+    svc: &Arc<BrowserService>,
+    identity: &HostIdentity,
+    env: &Env,
+) -> std::thread::JoinHandle<HostResponse> {
+    let generation_before = svc.core.start_gate.host_auth_gen();
+    let (svc_open, identity, env) = (Arc::clone(svc), identity.clone(), env.clone());
+    let handle = std::thread::spawn(move || {
+        svc_open.handle_host_request(
+            HostRequest::BrowserAuthOpen { url: None, focus_if_open: false },
+            &identity,
+            &env,
+            None,
+        )
+    });
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while svc.core.start_gate.host_auth_gen() == generation_before {
+        assert!(Instant::now() < deadline, "BrowserAuthOpen must raise the host-auth fence");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    // With the mock engine, only in-memory work lies between the fence and the drain wait.
+    std::thread::sleep(Duration::from_millis(50));
+    assert!(!handle.is_finished(), "BrowserAuthOpen must wait for the paused start or close");
+    handle
+}
+
 #[test]
 fn close_reservation_prevents_auth_open_from_bypassing_in_flight_close_session() {
     let tmp = tempfile::tempdir().unwrap();
@@ -1566,18 +1598,7 @@ fn close_reservation_prevents_auth_open_from_bypassing_in_flight_close_session()
     });
 
     entered_rx.recv_timeout(Duration::from_secs(2)).expect("CloseSession must enter close_hook");
-    let svc_open = Arc::clone(&svc);
-    let env_open = env.clone();
-    let id_open = identity.clone();
-    let open_handle = std::thread::spawn(move || {
-        svc_open.handle_host_request(
-            HostRequest::BrowserAuthOpen { url: None, focus_if_open: false },
-            &id_open,
-            &env_open,
-            None,
-        )
-    });
-    std::thread::sleep(Duration::from_millis(60));
+    let open_handle = spawn_auth_open_until_it_waits(&svc, &identity, &env);
     let _ = release_tx.send(());
 
     let close_res = close_handle.join().unwrap();
@@ -1696,18 +1717,7 @@ fn start_gate_post_drain_resweep_catches_late_cleanup_pending_diagnostic() {
     });
 
     entered_rx.recv_timeout(Duration::from_secs(2)).expect("diagnostic start must enter hook");
-    let svc_open = Arc::clone(&svc);
-    let env_open = env.clone();
-    let id_open = identity.clone();
-    let open_handle = std::thread::spawn(move || {
-        svc_open.handle_host_request(
-            HostRequest::BrowserAuthOpen { url: None, focus_if_open: false },
-            &id_open,
-            &env_open,
-            None,
-        )
-    });
-    std::thread::sleep(Duration::from_millis(60));
+    let open_handle = spawn_auth_open_until_it_waits(&svc, &identity, &env);
     let _ = release_tx.send(());
 
     let diag_res = diag_handle.join().unwrap();
@@ -1769,24 +1779,7 @@ fn start_gate_fences_in_flight_diagnostic_and_authenticated_starts() {
     });
 
     entered_rx.recv_timeout(Duration::from_secs(2)).expect("diagnostic start must enter hook");
-    let gen_before = svc.core.start_gate.host_auth_gen();
-    let svc_open = Arc::clone(&svc);
-    let env_open = env.clone();
-    let id_open = identity.clone();
-    let open_handle = std::thread::spawn(move || {
-        svc_open.handle_host_request(
-            HostRequest::BrowserAuthOpen { url: None, focus_if_open: false },
-            &id_open,
-            &env_open,
-            None,
-        )
-    });
-    // Wait until BrowserAuthOpen actually bumps the fence before releasing the paused diagnostic start.
-    let deadline = Instant::now() + Duration::from_secs(2);
-    while svc.core.start_gate.host_auth_gen() == gen_before && Instant::now() < deadline {
-        std::thread::sleep(Duration::from_millis(5));
-    }
-    assert!(svc.core.start_gate.host_auth_gen() > gen_before, "BrowserAuthOpen must bump host_auth_gen");
+    let open_handle = spawn_auth_open_until_it_waits(&svc, &identity, &env);
     let _ = release_tx.send(());
 
     let diag_res = diag_handle.join().unwrap();
@@ -1831,23 +1824,7 @@ fn start_gate_fences_in_flight_diagnostic_and_authenticated_starts() {
     });
 
     entered_rx2.recv_timeout(Duration::from_secs(2)).expect("auth start must enter hook");
-    let gen_before2 = svc.core.start_gate.host_auth_gen();
-    let svc_open2 = Arc::clone(&svc);
-    let env_open2 = env.clone();
-    let id_open2 = identity.clone();
-    let open_handle2 = std::thread::spawn(move || {
-        svc_open2.handle_host_request(
-            HostRequest::BrowserAuthOpen { url: None, focus_if_open: false },
-            &id_open2,
-            &env_open2,
-            None,
-        )
-    });
-    let deadline2 = Instant::now() + Duration::from_secs(2);
-    while svc.core.start_gate.host_auth_gen() == gen_before2 && Instant::now() < deadline2 {
-        std::thread::sleep(Duration::from_millis(5));
-    }
-    assert!(svc.core.start_gate.host_auth_gen() > gen_before2, "BrowserAuthOpen must bump host_auth_gen");
+    let open_handle2 = spawn_auth_open_until_it_waits(&svc, &identity, &env);
     let _ = release_tx2.send(());
 
     let auth_res = auth_handle.join().unwrap();

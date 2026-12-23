@@ -265,6 +265,8 @@ async fn phase3_cli_mcp_and_workflows_end_to_end() {
             effort: None,
             read: None,
             args: Vec::new(),
+            is_consensus_coordinator: false,
+            in_consensus: false,
         },
     )
     .await;
@@ -336,6 +338,8 @@ fn started(board: &cf_engine::Board, dir: &str) -> (cf_ledger::Project, cf_ledge
         effort: None,
         read: None,
         args: Vec::new(),
+        is_consensus_coordinator: false,
+        in_consensus: false,
     };
     let (project, mut members) =
         board.project_start(&cf_engine::Caller::Person, dir, None, &[chief], &["p-c".to_owned()]).unwrap();

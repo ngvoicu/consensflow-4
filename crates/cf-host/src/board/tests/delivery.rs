@@ -1332,7 +1332,7 @@ mod links {
             let r = Run::new(role);
             r.unbriefed();
             let ledger = r.rt.board.ledger();
-            ledger.global_rules_patch_state(Some("Follow project conventions."), &[]).unwrap();
+            ledger.global_rules_patch_state(Some("Follow project conventions."), &[], None).unwrap();
             member_on(&r.rt, &r.project, "w1", MemberRole::Worker, "mock", None);
             assert!(r.unread().is_empty());
             r.step(1_000);

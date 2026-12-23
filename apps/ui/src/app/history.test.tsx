@@ -41,6 +41,8 @@ const member = (name: string, over: Partial<MemberView> = {}): MemberView => ({
   stopped: false,
   startedOn: null,
   restartsAtRest: false,
+  isConsensusCoordinator: false,
+  inConsensus: false,
   switchingTo: null,
   atRest: false,
   note: null,

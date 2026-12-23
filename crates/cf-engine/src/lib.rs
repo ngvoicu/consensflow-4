@@ -12,9 +12,9 @@ pub mod unsent;
 pub use board::{
     compact_preview, memory_record_view, normalize_search_text, project_spec_blind, reads_diagnostics,
     require_selectable_role, retry_key_shown, task_matches_filter, tokenize_query, validate_memory_summary, Attention,
-    Board, BoardError, Caller, Cause, ExhaustedDispatch, ExhaustedStage, MemorySaveInput, MemorySearchQuery,
-    MemorySearchResult, NamesConversation, NativeSpecCreateInput, NativeSpecUpdateInput, ReadsRuns, RefusalCause, Runs,
-    RunsAs, RuntimeState, Said, SlotPlan, Switching, TaskNewOptions, Trouble, BLIND_MEMORY_HANDLE,
+    Board, BoardError, Caller, Cause, ConsensusAsk, ExhaustedDispatch, ExhaustedStage, MemorySaveInput,
+    MemorySearchQuery, MemorySearchResult, NamesConversation, NativeSpecCreateInput, NativeSpecUpdateInput, ReadsRuns,
+    RefusalCause, Runs, RunsAs, RuntimeState, Said, SlotPlan, Switching, TaskNewOptions, Trouble, BLIND_MEMORY_HANDLE,
     COMPACT_PREVIEW_CHARS, COUNSEL_COPY_MAX_BYTES, TASK_SPECS_MAX,
 };
 pub use delivery::{may_point, turn_ended, GaveUp, Hold, PaneFacts};

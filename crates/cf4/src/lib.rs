@@ -11,12 +11,14 @@ use std::pin::Pin;
 use std::rc::Rc;
 
 use cf_base::env::Env;
+use cf_engine::text::BriefRole;
 use cf_host::{HelloOptions, HostClient, HostSession, LocalCliProxy, MachineRegistry, SshConfig};
 use cf_proto::{BoardCall, BoardReply, HostEvent, HostRequest, HostResponse, TaskOutcome};
 
 pub mod args;
 pub mod browser_cmd;
 pub mod catalog;
+mod consensus_cmd;
 pub mod demo;
 pub mod desktop_cmd;
 pub mod doctor;
@@ -88,10 +90,16 @@ fn apply_text_source(invocation: &mut Invocation, cwd: &Path, input: &mut dyn Bu
             BoardCall::MessageRevise { body, .. } => *body = require_non_empty("the revised text")?,
             // `cf4 rules set <all|role> -` (or `--file`): the one block it sets, normalized and
             // checked here as inline text is, so that only that goes to the host.
-            BoardCall::GlobalRulesSet { all, roles } => match roles.first_mut() {
-                Some(block) => block.text = RulesBlock::Role(block.role).checked_text(&text)?,
-                None => *all = Some(RulesBlock::All.checked_text(&text)?),
-            },
+            BoardCall::GlobalRulesSet { .. } => {
+                if let Some(block) = RulesBlock::set_by(call) {
+                    *call = block.set(block.checked_text(&text)?);
+                }
+            }
+            BoardCall::ConsensusAsk { question, .. } => *question = Some(require_non_empty("the question")?),
+            BoardCall::ConsensusAmend { body, .. } => *body = require_non_empty("the amendment")?,
+            BoardCall::ConsensusClose { synthesis, .. } => *synthesis = Some(require_non_empty("the synthesis")?),
+            BoardCall::ConsensusReply { body, .. } => *body = require_non_empty("the reply")?,
+            BoardCall::ConsensusClarify { body, .. } => *body = require_non_empty("the question")?,
             BoardCall::MemorySave { summary, .. } => {
                 *summary = Some(require_non_empty("the memory summary")?);
             }
@@ -841,6 +849,8 @@ fn run_project_add(
             effort,
             read: None,
             args: chief_args,
+            is_consensus_coordinator: false,
+            in_consensus: false,
         }],
         specs: None,
     };
@@ -969,6 +979,12 @@ pub(crate) fn browser_use_from_env(env: &Env) -> bool {
 /// Reads whether the terminal's launch enabled ConsensFlow Computer Use (`CF4_COMPUTER_USE=consensflow`).
 pub(crate) fn computer_use_from_env(env: &Env) -> bool {
     env.text("CF4_COMPUTER_USE") == Some("consensflow")
+}
+
+/// Whose tools and commands a terminal of a member of `role` has: a Counsel's place in the Consensus
+/// Group is told it at launch (`CF4_CONSENSUS`).
+pub(crate) fn seat_from_env(env: &Env, role: cf_proto::MemberRole) -> BriefRole {
+    BriefRole::with_consensus_word(role, env.text("CF4_CONSENSUS"))
 }
 
 /// Reads the harness-assigned session/conversation/thread ID from the environment variable named
@@ -1581,7 +1597,7 @@ pub fn run(
         if member {
             let help = match env.text("CF4_ROLE").and_then(cf_proto::MemberRole::from_stored_word) {
                 Some(role) => cf_engine::text::render_commands_for_capabilities(
-                    role.effective(),
+                    seat_from_env(env, role.effective()),
                     cf_engine::text::Channel::Cli,
                     browser_use_from_env(env),
                     computer_use_from_env(env),
@@ -1713,7 +1729,8 @@ pub fn run(
                 let computer_use = computer_use_from_env(env);
                 format!(
                     " Use the tools of cf-board instead: {}.",
-                    catalog::tool_names_for_capabilities(role, browser_use, computer_use).join(", ")
+                    catalog::tool_names_for_capabilities(seat_from_env(env, role), browser_use, computer_use)
+                        .join(", ")
                 )
             } else {
                 String::new()
@@ -1788,7 +1805,7 @@ fn carry_out(
                 .map(cf_proto::MemberRole::effective)
                 .unwrap_or(cf_proto::MemberRole::Worker);
             let served = mcp::Served {
-                role,
+                role: seat_from_env(env, role),
                 session_keys: mcp::SessionKeys::of(env),
                 browser_use: browser_use_from_env(env),
                 computer_use: computer_use_from_env(env),
@@ -2157,6 +2174,24 @@ mod tests {
             read(&["message", "decline", "m-4", "-"], "").unwrap(),
             BoardCall::MessageDecline { message_id: id(), reason: None }
         );
+        // What the Consensus Group writes, as its guidance tells a terminal without the tools to.
+        let (round, body) = (Some(2), || "The person's edit.".to_owned());
+        for (line, call) in [
+            (vec!["reply", "--round", "2"], BoardCall::ConsensusReply { round, body: body() }),
+            (vec!["clarify", "--round", "2"], BoardCall::ConsensusClarify { round, body: body() }),
+            (vec!["amend", "--round", "2"], BoardCall::ConsensusAmend { round, body: body() }),
+            (vec!["close", "--round", "2"], BoardCall::ConsensusClose { round, synthesis: Some(body()) }),
+        ] {
+            let with = |source: &[&'static str]| [&["consensus"], line.as_slice(), source].concat();
+            assert_eq!(read(&with(&["-"]), "The person's edit.\n").unwrap(), call);
+            assert_eq!(read(&with(&["--file", "edit.txt"]), "").unwrap(), call);
+            assert!(read(&with(&["-"]), "\n").unwrap_err().contains("empty"), "{line:?}");
+        }
+        let BoardCall::ConsensusAsk { question, .. } = read(&["consensus", "ask", "-"], "Which store?\n").unwrap()
+        else {
+            panic!("not an ask")
+        };
+        assert_eq!(question.as_deref(), Some("Which store?"));
     }
 
     fn message(n: i64) -> cf_proto::MessageView {
@@ -2270,7 +2305,7 @@ mod tests {
             BoardCall::ProjectRemove,
             BoardCall::SpecsSet { on: true, folder: None, variant: None },
             BoardCall::ProjectSpecsSet { on: None, folder: None, variant: None },
-            BoardCall::GlobalRulesSet { all: Some(String::new()), roles: Vec::new() },
+            BoardCall::GlobalRulesSet { all: Some(String::new()), roles: Vec::new(), consensus_coordinator: None },
             BoardCall::MemberChange {
                 name: name(),
                 new_name: None,
@@ -3777,6 +3812,7 @@ mod tests {
                 change: 0,
                 pending_approvals: None,
                 default_team_differing: Vec::new(),
+                consensus: None,
             },
         };
         let json = json_of(&board);

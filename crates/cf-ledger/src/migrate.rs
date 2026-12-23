@@ -57,6 +57,8 @@ const UPGRADE_TO_47: &str = include_str!("../upgrades/47.sql");
 const UPGRADE_TO_48: &str = include_str!("../upgrades/48.sql");
 /// Layout 48 -> 49: adds the same empty external session table as a fresh store.
 const UPGRADE_TO_49: &str = include_str!("../upgrades/49.sql");
+/// Layout 49 -> 50: adds the consensus marks of a member and the empty tables of its rounds.
+const UPGRADE_TO_50: &str = include_str!("../upgrades/50.sql");
 
 /// Structural schema fingerprint (order-independent per-table column sets plus triggers and
 /// explicit indexes), derived from [`SCHEMA`] so historical `ALTER TABLE` column positions remain
@@ -90,6 +92,26 @@ fn expected_shape(layout: i64) -> Result<SchemaShape, LedgerError> {
     mem.execute_batch(SCHEMA)?;
     let mut shape = schema_shape(&mem)?;
     if layout == SCHEMA_VERSION {
+        return Ok(shape);
+    }
+    // Layout 49: layout 50 before the Counsel Consensus Group.
+    for table in ["consensus_rounds", "consensus_participants", "consensus_entries"] {
+        shape.tables.remove(table);
+    }
+    for index in [
+        "members_one_consensus_coordinator",
+        "consensus_rounds_one_active",
+        "consensus_rounds_by_parent",
+        "consensus_participants_by_member",
+        "consensus_entries_by_round",
+    ] {
+        shape.indexes.remove(index);
+    }
+    if let Some(members) = shape.tables.get_mut("members") {
+        members.remove("is_consensus_coordinator");
+        members.remove("in_consensus");
+    }
+    if layout == 49 {
         return Ok(shape);
     }
     shape.tables.remove("external_sessions");
@@ -376,7 +398,7 @@ fn create_pre_upgrade_backup(conn: &Connection, db_path: &Path) -> Result<PathBu
     Ok(final_path)
 }
 
-/// Brings a layout 46–48 store up to [`SCHEMA_VERSION`] in one transaction, after
+/// Brings a layout 46–49 store up to [`SCHEMA_VERSION`] in one transaction, after
 /// validating pre-existing integrity and copying the store whole beside itself
 /// (`<file>.pre-{SCHEMA_VERSION}-<ms>`) when it lives in a file. Caller holds `NO_CKPT_ON_CLOSE = true`
 /// across this call so any preflight, backup, or transaction error leaves the original DB and
@@ -415,7 +437,10 @@ fn upgrade_to_current(conn: &mut Connection, from: i64, backup_of: Option<&Path>
         if from < 48 {
             tx.execute_batch(UPGRADE_TO_48)?;
         }
-        tx.execute_batch(UPGRADE_TO_49)?;
+        if from < 49 {
+            tx.execute_batch(UPGRADE_TO_49)?;
+        }
+        tx.execute_batch(UPGRADE_TO_50)?;
         if tx.prepare("PRAGMA foreign_key_check")?.exists([])? {
             return Err(LedgerError::Unknown(format!(
                 "foreign key violation after upgrading the board from layout {from} to layout {SCHEMA_VERSION}"

@@ -1857,14 +1857,15 @@ impl BoardRuntime {
     }
 
     /// A Chief or a Counsel changed within its harness while its terminal runs (its model, its
-    /// effort, or the arguments it runs with): that terminal is to be started again on its own
-    /// conversation, which goes on with what the harness is given now (a flag wins over the
-    /// conversation's own model: ConsensFlow 3's probe), as soon as it is at rest. Not where
-    /// its conversation is not kept (a new terminal would begin a new one), nor for another
-    /// harness (that is a Switch), nor for a member that takes tasks (each task's terminal is
-    /// started on what its member runs on then).
+    /// effort, the arguments it runs with, or its place in the Consensus Group, which its tools go
+    /// by): that terminal is to be started again on its own conversation, which goes on with what the
+    /// harness is given now (a flag wins over the conversation's own model: ConsensFlow 3's probe), as
+    /// soon as it is at rest. Not where its conversation is not kept (a new terminal would begin a new
+    /// one), nor for another harness (that is a Switch), nor for a member that takes tasks (each
+    /// task's terminal is started on what its member runs on then).
     pub(super) fn change_when_at_rest(&self, member: &Member) {
         let runs = self.runs_on(member);
+        let seat = text::BriefRole::of(member, member.role);
         // Its conversation is written down once its harness has reported idle; until then the
         // terminal holds its name.
         let written = self
@@ -1882,7 +1883,7 @@ impl BoardRuntime {
             && slot.live.as_ref().is_some_and(|live| {
                 let (harness, was) = &live.started_on;
                 *harness == member.harness
-                    && *was != runs
+                    && (*was != runs || live.seat != seat)
                     && (written
                         || live.to_keep.is_some()
                         || live.named_by_the_agent.is_some()
@@ -2969,6 +2970,7 @@ impl BoardRuntime {
         let path = cf_base::paths::with_first(cf4_dir, Some(&crate::found::programs_path(&self.cfg.env)));
         let role_in = self.role_in(member, Some(key));
         let role = role_in.word();
+        let seat = text::BriefRole::of(member, role_in);
         let (supports_mcp, linked) = board_channels(harness.as_ref());
         // Which of the board's interfaces this terminal gets, for `cf4` to word what it says.
         let channel = if supports_mcp { "mcp" } else { "cli" };
@@ -3004,6 +3006,9 @@ impl BoardRuntime {
         if computer_enabled {
             agent_env.push(("CF4_COMPUTER_USE".to_owned(), "consensflow".to_owned()));
         }
+        // A Counsel's place in the Consensus Group, which decides the tools `cf4` offers it.
+        let consensus_env = seat.consensus_word().map(|place| (CONSENSUS_ENV.to_owned(), place.to_owned()));
+        agent_env.extend(consensus_env.clone());
         // A harness that opts in starts the board's MCP server in member mode, and its run is
         // held as unproven until that server shows it reaches the board. The run's grant reaches
         // it in its environment, as for every other harness, and never in its arguments.
@@ -3020,6 +3025,7 @@ impl BoardRuntime {
         if computer_enabled {
             mcp_env.push(("CF4_COMPUTER_USE".to_owned(), "consensflow".to_owned()));
         }
+        mcp_env.extend(consensus_env);
         let mcp = McpServer {
             name: "cf-board".to_owned(),
             command: self.cfg.cf4.to_string_lossy().into_owned(),
@@ -3298,6 +3304,7 @@ impl BoardRuntime {
                 healthy_turns: 0,
                 had_person_input: false,
                 started_on: (member.harness.clone(), runs),
+                seat,
                 supports_mcp,
                 said_with_its_report: false,
                 last_seen_reply: None,
@@ -3483,14 +3490,18 @@ fn is_computer_use_env_name(name: &str) -> bool {
     is_env_var(name, "CF4_COMPUTER_USE")
 }
 
+/// What tells a terminal its member's place in the Consensus Group ([`text::BriefRole::consensus_word`]).
+const CONSENSUS_ENV: &str = "CF4_CONSENSUS";
+
 fn is_machine_env_name(name: &str) -> bool {
     is_env_var(name, "CF4_MACHINE")
 }
 
 /// Builds the [`PaneConfig`] for launching a member terminal, always stripping any inherited
-/// `CF4_BROWSER_USE`, `CF4_COMPUTER_USE`, and `CF4_MACHINE` from the host process environment so
-/// `Native` and `None` terminals never inherit capability overrides, nor any terminal a conflicting
-/// remote machine default (`BCU-08`, `BCU-09`).
+/// `CF4_BROWSER_USE`, `CF4_COMPUTER_USE`, `CF4_CONSENSUS`, and `CF4_MACHINE` from the host process
+/// environment so `Native` and `None` terminals never inherit capability overrides, nor any terminal
+/// a place in the Consensus Group that is not its own or a conflicting remote machine default
+/// (`BCU-08`, `BCU-09`).
 fn pane_config_for_launch(
     program: String,
     cwd: String,
@@ -3507,6 +3518,7 @@ fn pane_config_for_launch(
                 is_browser_use_env_name(n)
                     || is_computer_use_env_name(n)
                     || is_machine_env_name(n)
+                    || is_env_var(n, CONSENSUS_ENV)
                     || quota::HOOK_ENV.iter().any(|key| is_env_var(n, key))
             })
         });
@@ -3534,6 +3546,7 @@ mod tests {
             ("HOME", "/tmp/home"),
             ("CF4_BROWSER_USE", "consensflow"),
             ("CF4_COMPUTER_USE", "consensflow"),
+            ("CF4_CONSENSUS", "coordinator"),
             ("CF4_MACHINE", "remote-box"),
         ]);
 
@@ -3558,6 +3571,10 @@ mod tests {
                 .all(|(k, _)| k != "CF4_BROWSER_USE" && k != "CF4_COMPUTER_USE" && k != "CF4_MACHINE")),
             "disabled launch must never inherit capability or machine overrides: {:?}",
             disabled.inherit
+        );
+        assert!(
+            disabled.inherit.as_ref().is_some_and(|vars| vars.iter().all(|(k, _)| k != "CF4_CONSENSUS")),
+            "a place in the Consensus Group is the launch's own to give"
         );
         assert!(
             disabled.inherit.as_ref().is_some_and(|vars| vars.iter().any(|(k, _)| k == "HOME")),

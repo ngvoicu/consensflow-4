@@ -16,6 +16,7 @@ import type { Bridge } from "../../host/bridge";
 import { insideTheShell, openDesktopControlSettings, openScreenRecordingSettings } from "../../host/tauriShell";
 import { BrowserAuthDialog } from "../browser/BrowserAuthDialog";
 import { PersistentBrowserNotice } from "../browser/BrowserAuthPanel";
+import { listed } from "../projectForms";
 import { harnessName } from "../words";
 import "../../styles/capabilities.css";
 
@@ -160,8 +161,6 @@ function byHarness(rows: readonly HarnessCapabilityRow[]): Harness[] {
   return [...groups];
 }
 
-/** "Codex", "Codex and Pi", "Codex, Pi and Devin". */
-const listed = (names: readonly string[]) => (names.length < 2 ? names.join("") : `${names.slice(0, -1).join(", ")} and ${names.at(-1)}`);
 const namesOf = (rows: readonly HarnessCapabilityRow[]) => [...new Set(rows.map((row) => harnessName(row.harness)))];
 
 /** One capability's two choices, side by side, and under them what the choice made needs on this host. Picking one saves it. */

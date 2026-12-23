@@ -743,6 +743,8 @@ async fn bcc05_standing_seats_direct_input_hook_end_to_end() {
             effort: None,
             read: None,
             args: Vec::new(),
+            is_consensus_coordinator: false,
+            in_consensus: false,
         };
         answered(person(hire).await);
         tokio::time::sleep(Duration::from_millis(1_500)).await;

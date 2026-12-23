@@ -72,8 +72,6 @@ export function useResetOnHostChange(
   }, [bridge, hostId, hostLabel]);
 }
 
-export const emptyDraft = (name: string): MemberDraft => ({ name, harness: "", model: "", effort: "", read: null, args: [], role: "worker", tier: "" });
-
 /**
  * What a member runs on: its harness, then a model from the list that harness itself gives
  * (read as the dialog opens; Refresh reads it again, and the pick is checked against the new

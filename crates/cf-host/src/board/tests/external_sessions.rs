@@ -555,6 +555,8 @@ async fn new_sessions_in_devin(late: bool) {
         effort: None,
         read: None,
         args: Vec::new(),
+        is_consensus_coordinator: false,
+        in_consensus: false,
     };
     rt.handle(None, Some("demo"), None, None, hired).unwrap();
     let (news, revision) = turn("hook-1");
@@ -906,6 +908,8 @@ async fn hire_and_concurrent_retry_wait_for_the_same_spawn_error() {
                 effort: None,
                 read: None,
                 args: vec![],
+                is_consensus_coordinator: false,
+                in_consensus: false,
             },
         )
         .unwrap()

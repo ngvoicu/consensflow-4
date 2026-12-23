@@ -238,8 +238,10 @@ impl BoardRuntime {
                     return Err(BoardError::NotAllowed("only the owner can import a session".into()));
                 }
                 let dir = self.project_folder(dir)?;
-                if sessions.len() > 4 {
-                    return Err(refused("a project supports one Chief and up to three Counsel sessions"));
+                if sessions.len() > 5 {
+                    return Err(refused(
+                        "a project supports a session for its Chief, up to three Counsels and the Consensus Coordinator",
+                    ));
                 }
                 for spec in sessions {
                     let member = members

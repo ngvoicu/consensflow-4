@@ -529,6 +529,7 @@ fn global_rules(all: &str, roles: &[(MemberRole, &str)]) -> cf_proto::GlobalRule
     cf_proto::GlobalRules {
         all: all.to_owned(),
         roles: roles.iter().map(|(role, text)| role_rules(*role, text)).collect(),
+        consensus_coordinator: String::new(),
     }
 }
 
@@ -679,9 +680,8 @@ fn sessions_bind_only_to_owner_created_standing_seats_and_rollback_the_whole_req
         assert_eq!(ledger.external_session_get(member.id).unwrap().as_ref(), Some(import));
         assert_eq!(ledger.conversation_of(member.id, None).unwrap(), Some(("pi".into(), import.session_id.clone())));
     }
-    let runs = Runs { harness: "pi", model: None, model_name: None, effort: None, args: &[] };
     let hire = |caller, role, id| {
-        board.member_add_with_session(caller, &project, "next", role, None, &runs, "next-pass", &session("next", id).1)
+        board.member_hire(caller, &project, &spec("next", role), None, "next-pass", Some(&session("next", id).1))
     };
     let chief = Caller::Member(members[0].clone());
     assert!(hire(&chief, MemberRole::Counsel, "three").is_err());
@@ -693,16 +693,7 @@ fn sessions_bind_only_to_owner_created_standing_seats_and_rollback_the_whole_req
     ledger.project_set_archived(project.id, Some(2000)).unwrap();
     let another = started(&board, "/another", None, "another-pass");
     assert!(board
-        .member_add_with_session(
-            &person,
-            &another,
-            "other",
-            MemberRole::Counsel,
-            None,
-            &runs,
-            "other-pass",
-            &imports[1].1
-        )
+        .member_hire(&person, &another, &spec("other", MemberRole::Counsel), None, "other-pass", Some(&imports[1].1))
         .is_err());
     assert_eq!(ledger.members(another.id).unwrap().len(), 1);
 }

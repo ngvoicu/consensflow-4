@@ -368,6 +368,7 @@ describe("Settings → Capabilities", () => {
     expect([...page.querySelectorAll('[role="tab"]')].map((one) => one.textContent)).toEqual([
       "Global rules",
       "Default team",
+      "Default Counsel & Consensus",
       "Capabilities",
       "Quota",
     ]);

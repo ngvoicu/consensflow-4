@@ -146,6 +146,8 @@ async fn a_members_own_arguments_are_kept_as_given_and_dropped_from_its_launch_o
             effort: None,
             read: None,
             args: own.clone(),
+            is_consensus_coordinator: false,
+            in_consensus: false,
         },
     );
     assert_eq!(view_of(&rt, "w1").args, own);

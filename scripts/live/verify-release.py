@@ -59,7 +59,7 @@ import threading
 import time
 from pathlib import Path
 
-PROTOCOL_VERSION = 30  # crates/cf-proto/src/host.rs
+PROTOCOL_VERSION = 31  # crates/cf-proto/src/host.rs
 HARNESSES = ("claude", "codex", "pi", "devin", "muse", "agy")
 ROLES = ("chief", "counsel", "worker", "blind_reviewer")
 OSES = ("macOS", "Windows")

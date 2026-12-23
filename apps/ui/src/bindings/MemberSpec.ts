@@ -22,4 +22,12 @@ args: Array<string>,
 /**
  * Work tier for a member that takes tasks. Defaults to Standard. Chief and Counsel have none.
  */
-tier: Tier | null, };
+tier: Tier | null, 
+/**
+ * The project's Consensus Coordinator, a Counsel ([`MemberView::is_consensus_coordinator`]).
+ */
+isConsensusCoordinator?: boolean, 
+/**
+ * A Counsel that takes part in the Consensus Group ([`MemberView::in_consensus`]).
+ */
+inConsensus?: boolean, };

@@ -4,18 +4,21 @@ import type { HostCapabilitiesView } from "../../bindings/HostCapabilitiesView";
 import type { Bridge } from "../../host/bridge";
 import type { HostIdentityInfo } from "../../host/link";
 import { Dialog } from "../parts";
+import { listed } from "../projectForms";
 import { QUOTA_THRESHOLDS_CAPABILITY, type QuotaStatusState } from "../useQuotaStatus";
 import { CapabilitiesSection, type SaveState } from "./CapabilitiesSection";
+import { DefaultCounselSection } from "./DefaultCounselSection";
 import { DefaultTeamSection } from "./DefaultTeamSection";
 import { GlobalRulesSection, useGlobalRules } from "./GlobalRulesSection";
 import { QuotaSection } from "./QuotaSection";
 
 /** A section of the app's settings. */
-export type SettingsSection = "rules" | "defaultTeam" | "capabilities" | "quota";
+export type SettingsSection = "rules" | "defaultTeam" | "defaultCounsel" | "capabilities" | "quota";
 
 const SECTIONS: ReadonlyArray<{ id: SettingsSection; title: string }> = [
   { id: "rules", title: "Global rules" },
   { id: "defaultTeam", title: "Default team" },
+  { id: "defaultCounsel", title: "Default Counsel & Consensus" },
   { id: "capabilities", title: "Capabilities" },
   { id: "quota", title: "Quota" },
 ];
@@ -39,7 +42,7 @@ function useHostCan(host: HostIdentityInfo | undefined, connected: boolean, capa
 
 /**
  * Settings (the gear): what the person sets once for a whole host, whatever project is open
- * or none. Two sections, both kept on the host named in the head: Global rules and Capabilities.
+ * or none. Each section is kept on the host named in the head.
  * The window keys it by machine and connection, so another host starts it afresh.
  *
  * A section stays mounted once it has been shown, and the rules' drafts are held here, so
@@ -102,13 +105,19 @@ export function AppSettingsDialog({
   const rules = useGlobalRules(bridge, supported);
   const rulesUnsaved = rules.dirty.length;
   const [defaultTeamUnsaved, setDefaultTeamUnsaved] = useState(0);
-  const unsaved = rulesUnsaved + defaultTeamUnsaved;
+  const [defaultCounselUnsaved, setDefaultCounselUnsaved] = useState(0);
+  const unsaved = rulesUnsaved + defaultTeamUnsaved + defaultCounselUnsaved;
+  /** How much each section holds typed and not sent. */
+  const unsent: Partial<Record<SettingsSection, number>> = { rules: rulesUnsaved, defaultTeam: defaultTeamUnsaved, defaultCounsel: defaultCounselUnsaved };
+  const edited = SECTIONS.filter((one) => unsent[one.id]);
   const [defaultTeamSave, setDefaultTeamSave] = useState<SaveState>("idle");
+  const [defaultCounselSave, setDefaultCounselSave] = useState<SaveState>("idle");
   const [capabilitiesSave, setCapabilitiesSave] = useState<SaveState>("idle");
   const [quotaSave, setQuotaSave] = useState<SaveState>("idle");
   const saves: Record<SettingsSection, SaveState> = {
     rules: rules.busy ? "saving" : rules.refusal !== null ? "refused" : "idle",
     defaultTeam: defaultTeamSave,
+    defaultCounsel: defaultCounselSave,
     capabilities: capabilitiesSave,
     quota: quotaSave,
   };
@@ -222,17 +231,19 @@ export function AppSettingsDialog({
       {leaving === "wait" && pending ? (
         <div className="settings-leave" data-saving="true" role="status">
           <span>
-            Saving the {saving.map((one) => one.title.toLowerCase()).join(" and ")}… Settings closes as soon as the host has answered.
+            Saving the {listed(saving.map((one) => one.title.toLowerCase()))}… Settings closes as soon as the host has answered.
           </span>
         </div>
       ) : leaving === "ask" && unsaved > 0 && !pending ? (
         <div className="settings-leave" role="alert">
           <span>
-            {rulesUnsaved > 0 && defaultTeamUnsaved > 0
-              ? `Global rules (${rulesUnsaved}) and Default team (${defaultTeamUnsaved}) have unsaved changes.`
+            {edited.length > 1
+              ? `${listed(edited.map(({ id, title }) => `${title} (${unsent[id]})`))} have unsaved changes.`
               : rulesUnsaved > 0
                 ? `${rulesUnsaved} global rules ${rulesUnsaved === 1 ? "block is" : "blocks are"} edited and not saved.`
-                : `Default team has ${defaultTeamUnsaved} unsaved ${defaultTeamUnsaved === 1 ? "slot change" : "slot changes"}.`}
+                : defaultTeamUnsaved > 0
+                  ? `Default team has ${defaultTeamUnsaved} unsaved ${defaultTeamUnsaved === 1 ? "slot change" : "slot changes"}.`
+                  : `Default Counsel & Consensus has ${defaultCounselUnsaved} unsaved ${defaultCounselUnsaved === 1 ? "change" : "changes"}.`}
           </span>
           <button
             type="button"
@@ -240,9 +251,9 @@ export function AppSettingsDialog({
             autoFocus
             onClick={() => {
               setLeaving(null);
-              if (section === "rules" && rulesUnsaved > 0) return;
-              if (section === "defaultTeam" && defaultTeamUnsaved > 0) return;
-              setSection(rulesUnsaved > 0 ? "rules" : "defaultTeam");
+              if (edited[0] && !edited.some((one) => one.id === section)) {
+                setSection(edited[0].id);
+              }
             }}
           >
             Keep editing
@@ -278,10 +289,7 @@ export function AppSettingsDialog({
             onClick={() => setSection(one.id)}
           >
             {one.title}
-            {one.id === "rules" && rulesUnsaved > 0 ? <span className="settings-tab-flag">{rulesUnsaved} unsaved</span> : null}
-            {one.id === "defaultTeam" && defaultTeamUnsaved > 0 ? (
-              <span className="settings-tab-flag">{defaultTeamUnsaved} unsaved</span>
-            ) : null}
+            {unsent[one.id] ? <span className="settings-tab-flag">{unsent[one.id]} unsaved</span> : null}
           </button>
         ))}
       </div>
@@ -303,6 +311,24 @@ export function AppSettingsDialog({
             hostLabel={hostLabel}
             onDirtyCount={setDefaultTeamUnsaved}
             onSaveState={setDefaultTeamSave}
+            onSaid={onSaid}
+          />
+        ) : null}
+      </div>
+      <div
+        className="settings-tabpanel"
+        role="tabpanel"
+        id="settings-panel-defaultCounsel"
+        aria-labelledby="settings-tab-defaultCounsel"
+        hidden={section !== "defaultCounsel"}
+      >
+        {shown.has("defaultCounsel") ? (
+          <DefaultCounselSection
+            bridge={bridge}
+            connected={connected}
+            hostLabel={hostLabel}
+            onDirtyCount={setDefaultCounselUnsaved}
+            onSaveState={setDefaultCounselSave}
             onSaid={onSaid}
           />
         ) : null}

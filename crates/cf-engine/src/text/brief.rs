@@ -1,7 +1,8 @@
 //! Role brief assembly (`roles/*.md`), the roles a coordinator may delegate to, and the user's
 //! global rules.
 
-use cf_proto::MemberRole;
+use cf_ledger::Member;
+use cf_proto::{GlobalRules, MemberRole, CONSENSUS_COORDINATOR};
 
 use super::{commands::render_task_commands, Channel};
 
@@ -10,6 +11,100 @@ pub(super) fn route(channel: Channel) -> &'static str {
         Channel::Cli => "Use `--needs` only for start dependencies. Reuse sessions via `--after` for related work and fixes. Never continue a blind task for informed work.",
         Channel::Mcp => {
             "Use `specs` for links and `needs` only for start dependencies. Reuse sessions via `after` for related work and fixes. Never continue a blind task for informed work."
+        }
+    }
+}
+
+/// Whose brief, commands and tools they are: a role's, or those of a Counsel with a place in the
+/// Consensus Group. The Coordinator has a brief and global rules of its own; one who takes part has
+/// a Counsel's, with its Consensus commands beside the others.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BriefRole {
+    Member(MemberRole),
+    ConsensusCoordinator,
+    ConsensusParticipant,
+}
+
+impl Default for BriefRole {
+    fn default() -> Self {
+        MemberRole::default().into()
+    }
+}
+
+impl From<MemberRole> for BriefRole {
+    fn from(role: MemberRole) -> Self {
+        Self::Member(role.effective())
+    }
+}
+
+impl BriefRole {
+    /// What `member` is briefed as where it works as `role`.
+    pub fn of(member: &Member, role: MemberRole) -> Self {
+        if member.is_consensus_coordinator {
+            Self::ConsensusCoordinator
+        } else if member.in_consensus {
+            Self::ConsensusParticipant
+        } else {
+            role.into()
+        }
+    }
+
+    /// The word a terminal is told its member's place in the Consensus Group by (`CF4_CONSENSUS`);
+    /// none for a member that has none.
+    pub fn consensus_word(self) -> Option<&'static str> {
+        match self {
+            Self::Member(_) => None,
+            Self::ConsensusCoordinator => Some("coordinator"),
+            Self::ConsensusParticipant => Some("participant"),
+        }
+    }
+
+    /// What a member of `role` is whose terminal was told `word` ([`BriefRole::consensus_word`]).
+    pub fn with_consensus_word(role: MemberRole, word: Option<&str>) -> Self {
+        [Self::ConsensusCoordinator, Self::ConsensusParticipant]
+            .into_iter()
+            .find(|place| role.is_counsel() && word.is_some() && place.consensus_word() == word)
+            .unwrap_or_else(|| role.into())
+    }
+
+    /// The role whose commands and place on the board it has.
+    pub fn role(self) -> MemberRole {
+        match self {
+            Self::Member(role) => role,
+            Self::ConsensusCoordinator | Self::ConsensusParticipant => MemberRole::Counsel,
+        }
+    }
+
+    /// The word its global rules are changed by (`cf4 rules set <word>`).
+    pub fn word(self) -> &'static str {
+        match self {
+            Self::Member(_) | Self::ConsensusParticipant => self.role().word(),
+            Self::ConsensusCoordinator => CONSENSUS_COORDINATOR,
+        }
+    }
+
+    /// The two blocks of the user's global rules it is given: the one for all roles, and its own.
+    pub fn rules(self, rules: &GlobalRules) -> (&str, &str) {
+        match self {
+            Self::Member(_) | Self::ConsensusParticipant => rules.for_role(self.role()),
+            Self::ConsensusCoordinator => rules.for_consensus_coordinator(),
+        }
+    }
+
+    /// Its own role file (`roles/<role>.md`), placeholders unfilled.
+    fn template(self) -> &'static str {
+        match self {
+            Self::ConsensusCoordinator => include_str!("../../roles/consensus-coordinator.md"),
+            Self::Member(_) | Self::ConsensusParticipant => match self.role() {
+                MemberRole::Chief => include_str!("../../roles/chief.md"),
+                MemberRole::Counsel => include_str!("../../roles/counsel.md"),
+                MemberRole::Worker => include_str!("../../roles/worker.md"),
+                MemberRole::Frontend => include_str!("../../roles/frontend.md"),
+                MemberRole::Architect | MemberRole::Advisor => include_str!("../../roles/architect.md"),
+                MemberRole::Reviewer => include_str!("../../roles/reviewer.md"),
+                MemberRole::Tester => include_str!("../../roles/tester.md"),
+                MemberRole::Designer => include_str!("../../roles/designer.md"),
+            },
         }
     }
 }
@@ -49,12 +144,13 @@ pub fn role_brief_for_capabilities(
 /// Applies the task's visibility rules to both launch and live role briefs.
 pub fn task_role_brief(
     name: &str,
-    role: MemberRole,
+    role: impl Into<BriefRole>,
     channel: Channel,
     browser_enabled: bool,
     computer_enabled: bool,
     blind_task: bool,
 ) -> String {
+    let role = role.into();
     let parts = Parts {
         ask: match channel {
             Channel::Cli => r#"run `cf4 ask "<question>"`"#,
@@ -94,8 +190,9 @@ struct Parts {
 /// rule given to all roles (`include_shared_all`: true for live briefs, false for Settings per-role
 /// previews where `builtIn.all` already displays it once), then the sub-agent rule under its own
 /// heading, after the commands it names.
-fn assemble(name: &str, role: MemberRole, parts: &Parts, include_shared_all: bool) -> String {
-    let mut brief = fill(role_template(role), name, parts).trim_end().to_owned();
+fn assemble(name: &str, brief_role: BriefRole, parts: &Parts, include_shared_all: bool) -> String {
+    let role = brief_role.role();
+    let mut brief = fill(brief_role.template(), name, parts).trim_end().to_owned();
     if role.coordinates() {
         push_part(&mut brief, &format!("## Available roles\n{}", parts.available_roles));
         push_part(&mut brief, &format!("## Commands\n{}", parts.commands));
@@ -134,20 +231,6 @@ const SHARED_ALL: &str = include_str!("../../roles/shared-all.md");
 /// The workflow and commands every task-taking role is given after its own role file.
 const SHARED_TAKING: &str = include_str!("../../roles/shared-taking.md");
 
-/// `role`'s own role file (`roles/<role>.md`), placeholders unfilled.
-fn role_template(role: MemberRole) -> &'static str {
-    match role {
-        MemberRole::Chief => include_str!("../../roles/chief.md"),
-        MemberRole::Counsel => include_str!("../../roles/counsel.md"),
-        MemberRole::Worker => include_str!("../../roles/worker.md"),
-        MemberRole::Frontend => include_str!("../../roles/frontend.md"),
-        MemberRole::Architect | MemberRole::Advisor => include_str!("../../roles/architect.md"),
-        MemberRole::Reviewer => include_str!("../../roles/reviewer.md"),
-        MemberRole::Tester => include_str!("../../roles/tester.md"),
-        MemberRole::Designer => include_str!("../../roles/designer.md"),
-    }
-}
-
 /// Every role that takes tasks, whoever is staffed, and where to see who is: `board`, the reader's
 /// own command for it.
 fn available_roles(board: &str) -> String {
@@ -184,18 +267,18 @@ pub const BUILT_IN_NAME: &str = "<name>";
 /// once so it is not repeated in any role's own preview. `roles` holds every role in
 /// [`MemberRole::ALL`] order, assembled as [`role_brief`] assembles it (without `SHARED_ALL`), with
 /// what differs per project, member or channel said in brackets in its place, so no placeholder is
-/// left.
-pub fn built_in_role_prompts() -> cf_proto::GlobalRules {
+/// left. The Consensus Coordinator's stands beside them, as its rules do.
+pub fn built_in_role_prompts() -> GlobalRules {
     let all = SHARED_ALL.replace("\r\n", "\n").trim().to_owned();
     let roles = MemberRole::ALL
         .into_iter()
-        .map(|role| cf_proto::RoleRules { role, text: built_in_role_prompt(role) })
+        .map(|role| cf_proto::RoleRules { role, text: built_in_role_prompt(role.into()) })
         .collect();
-    cf_proto::GlobalRules { all, roles }
+    GlobalRules { all, roles, consensus_coordinator: built_in_role_prompt(BriefRole::ConsensusCoordinator) }
 }
 
 /// One role's brief as [`built_in_role_prompts`] shows it.
-fn built_in_role_prompt(role: MemberRole) -> String {
+fn built_in_role_prompt(role: BriefRole) -> String {
     let parts = Parts {
         route: route(Channel::Mcp),
         ask: "use the board's `ask` command (`ask` tool or `cf4 ask`)",
@@ -214,7 +297,7 @@ fn built_in_role_prompt(role: MemberRole) -> String {
 ///
 /// A block with no text is left out; with neither, `brief` is returned byte for byte, so a host
 /// without global rules gives every member the brief it gave before (no `brief_revision` change).
-pub fn with_global_rules(mut brief: String, role: MemberRole, all: &str, role_text: &str) -> String {
+pub fn with_global_rules(mut brief: String, role: impl Into<BriefRole>, all: &str, role_text: &str) -> String {
     let (all, role_text) = (all.trim(), role_text.trim());
     if all.is_empty() && role_text.is_empty() {
         return brief;
@@ -227,7 +310,8 @@ pub fn with_global_rules(mut brief: String, role: MemberRole, all: &str, role_te
         brief.push_str(&format!("\n### For all roles\n<user_rules>\n{all}\n</user_rules>\n"));
     }
     if !role_text.is_empty() {
-        brief.push_str(&format!("\n### For your role ({})\n<user_rules>\n{role_text}\n</user_rules>\n", role.word()));
+        let word = role.into().word();
+        brief.push_str(&format!("\n### For your role ({word})\n<user_rules>\n{role_text}\n</user_rules>\n"));
     }
     brief
 }
@@ -245,7 +329,8 @@ mod tests {
             commands: "- `ask`".to_owned(),
             guard: "",
         };
-        for template in MemberRole::ALL.into_iter().map(role_template).chain([SHARED_ALL, SHARED_TAKING]) {
+        let roles = MemberRole::ALL.into_iter().map(BriefRole::from).chain([BriefRole::ConsensusCoordinator]);
+        for template in roles.map(BriefRole::template).chain([SHARED_ALL, SHARED_TAKING]) {
             let lf = template.replace("\r\n", "\n");
             let crlf = lf.replace('\n', "\r\n");
             assert_ne!(crlf, lf);

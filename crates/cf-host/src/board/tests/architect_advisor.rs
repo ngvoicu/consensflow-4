@@ -126,6 +126,8 @@ async fn architect_advisor_retired_word_is_refused_on_every_frame_while_saved_re
         effort: None,
         read: None,
         args: Vec::new(),
+        is_consensus_coordinator: false,
+        in_consensus: false,
     };
     let task = |assignee: Option<&str>, tier: Option<Tier>, after: Option<String>| BoardCall::TaskNew {
         title: "Compare".to_owned(),
@@ -142,6 +144,7 @@ async fn architect_advisor_retired_word_is_refused_on_every_frame_while_saved_re
     let rules = BoardCall::GlobalRulesSet {
         all: None,
         roles: vec![RoleRules { role: MemberRole::Architect, text: "Stay read-only.".to_owned() }],
+        consensus_coordinator: None,
     };
     let role_word = |w: &mut serde_json::Value| w["role"] = json!("advisor");
     let frames = [
@@ -315,6 +318,8 @@ async fn architect_advisor_store_of_both_old_roles_reopens_whole() {
         effort: None,
         read: None,
         args: Vec::new(),
+        is_consensus_coordinator: false,
+        in_consensus: false,
     };
     let full = rt.handle(None, Some("p"), None, Some("op-hire"), hire.clone()).unwrap_err();
     assert_eq!(full.code(), "slot-taken", "{full}");
@@ -502,6 +507,7 @@ async fn architect_advisor_legacy_rules_transition_dispatches_immediately_and_pe
     let set_arch = |text: &str| BoardCall::GlobalRulesSet {
         all: None,
         roles: vec![RoleRules { role: MemberRole::Architect, text: text.to_owned() }],
+        consensus_coordinator: None,
     };
     let BoardReply::GlobalRules { settings: saved, .. } =
         rt.handle(None, None, None, Some("op-save"), set_arch("Unified rules.")).unwrap()

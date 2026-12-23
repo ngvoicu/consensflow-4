@@ -1,12 +1,13 @@
 //! A project's team changed as a whole: several members hired at once, and the person's Default
-//! Team saved, followed and applied. Every change is planned and checked before a row is written,
-//! and is made in the transaction of its call: all of it or nothing.
+//! Team saved, followed and applied; and the Default Counsel saved, which no project follows. Every
+//! change is planned and checked before a row is written, and is made in the transaction of its
+//! call: all of it or nothing.
 
 use std::collections::HashMap;
 
 use cf_ledger::{DefaultMember, DefaultTeam};
 use cf_proto::board::{task_label, MemberSpec};
-use cf_proto::{ModelListing, TeamSlot};
+use cf_proto::{DefaultCounsel, ModelListing, TeamSlot};
 
 use super::dispatch::Changes;
 use super::*;
@@ -39,6 +40,8 @@ fn spec_of(member: &DefaultMember, model: Option<&str>) -> MemberSpec {
         read: None,
         args: member.args.clone(),
         tier: Some(member.tier),
+        is_consensus_coordinator: false,
+        in_consensus: false,
     }
 }
 
@@ -148,6 +151,34 @@ impl BoardRuntime {
         self.members_shown(&added)
     }
 
+    /// Refuses arguments that name a conversation in a `default` of the person's: one cannot be taken
+    /// up by a member of every project.
+    fn refuse_a_conversation(&self, harness: &str, args: &[String], default: &str) -> Result<(), BoardError> {
+        if self.harness_names_a_conversation(harness, args) {
+            let args = args.join(" ");
+            return Err(refused(format!("a member of the {default} cannot name a conversation: {args}")));
+        }
+        Ok(())
+    }
+
+    /// Saves the Default Counsel. Its models are checked as a project is started with it, as the
+    /// person may still change them there.
+    pub(super) fn default_counsel_save(
+        &self,
+        caller: &Caller,
+        config: DefaultCounsel,
+    ) -> Result<BoardReply, BoardError> {
+        let coordinator = config.coordinator.iter().map(|one| ("Consensus Coordinator", &one.harness, &one.args));
+        let counsels = config.counsels.iter().map(|one| (one.name.as_str(), &one.harness, &one.args));
+        for (whom, harness, args) in coordinator.chain(counsels) {
+            self.known_harness(harness)
+                .and_then(|()| self.refuse_a_conversation(harness, args, "Default Counsel"))
+                .map_err(|why| refusal_of(whom, why))?;
+        }
+        self.board.default_counsel_set(caller, &config)?;
+        Ok(BoardReply::DefaultCounsel { config: Some(config) })
+    }
+
     /// `members` as a Default Team, with what `check` says of each that `saved` does not have.
     fn default_team_of(
         &self,
@@ -159,13 +190,8 @@ impl BoardRuntime {
         for member in members {
             let tier = member.tier.unwrap_or_default();
             let slot = format!("{} {}", tier.word(), member.role.name());
-            // One conversation cannot be taken up by a member of every project.
-            if self.harness_names_a_conversation(&member.harness, &member.args) {
-                let args = member.args.join(" ");
-                return Err(refused(format!(
-                    "{slot}: a member of the Default Team cannot name a conversation: {args}"
-                )));
-            }
+            self.refuse_a_conversation(&member.harness, &member.args, "Default Team")
+                .map_err(|why| refusal_of(&slot, why))?;
             let (model, effort, model_name) =
                 kept_runs(saved, member).map_or_else(|| check(member), Ok).map_err(|why| refusal_of(&slot, why))?;
             checked.push(DefaultMember {

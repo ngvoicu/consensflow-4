@@ -2,6 +2,8 @@
 import type { BoardView } from "./BoardView";
 import type { BrowserActionResult } from "./BrowserActionResult";
 import type { BrowserDiagnosticResult } from "./BrowserDiagnosticResult";
+import type { ConsensusRoundView } from "./ConsensusRoundView";
+import type { DefaultCounsel } from "./DefaultCounsel";
 import type { DesktopAvailability } from "./DesktopAvailability";
 import type { DesktopLeaseSnapshot } from "./DesktopLeaseSnapshot";
 import type { DesktopReply } from "./DesktopReply";
@@ -89,4 +91,11 @@ again: boolean, } | { "reply": "accept", task: TaskView, } | { "reply": "taskCan
 /**
  * Each standing member told to read its role brief again (`<project-slug>/@<member>`).
  */
-notified?: Array<string>, } | { "reply": "defaultTeam", members: Array<MemberSpec> | null, revision: string | null, } | { "reply": "defaultTeamSaved", members: Array<MemberSpec>, revision: string, updated_projects: Array<string>, } | { "reply": "members", members: Array<MemberView>, } | { "reply": "screen", member: string, task?: string, text: string, } | { "reply": "memorySearch", hits: Array<MemorySearchHit>, total_matched: number, truncated: boolean, } | { "reply": "memorySaved", saved: MemorySavedAck, } | { "reply": "memoryWithdrawn", withdrawn: MemoryWithdrawnAck, } | { "reply": "browserAction", result: BrowserActionResult, } | { "reply": "browserDiagnostic", result: BrowserDiagnosticResult, } | { "reply": "desktopRun", result: DesktopReply, } | { "reply": "desktopStatus", snapshot: DesktopLeaseSnapshot, availability?: DesktopAvailability, } | { "reply": "desktopDone", snapshot: DesktopLeaseSnapshot, } | { "reply": "nativeSpecs", specs: Array<NativeSpecSummary>, } | { "reply": "nativeSpec", spec: NativeSpecView, } | { "reply": "nativeSpecExport", bundle: SpecExportBundle, } | { "reply": "quotaRetries", requested: number, };
+notified?: Array<string>, } | { "reply": "defaultTeam", members: Array<MemberSpec> | null, revision: string | null, } | { "reply": "defaultTeamSaved", members: Array<MemberSpec>, revision: string, updated_projects: Array<string>, } | { "reply": "defaultCounsel", config: DefaultCounsel | null, } | { "reply": "members", members: Array<MemberView>, } | { "reply": "screen", member: string, task?: string, text: string, } | { "reply": "memorySearch", hits: Array<MemorySearchHit>, total_matched: number, truncated: boolean, } | { "reply": "memorySaved", saved: MemorySavedAck, } | { "reply": "memoryWithdrawn", withdrawn: MemoryWithdrawnAck, } | { "reply": "browserAction", result: BrowserActionResult, } | { "reply": "browserDiagnostic", result: BrowserDiagnosticResult, } | { "reply": "desktopRun", result: DesktopReply, } | { "reply": "desktopStatus", snapshot: DesktopLeaseSnapshot, availability?: DesktopAvailability, } | { "reply": "desktopDone", snapshot: DesktopLeaseSnapshot, } | { "reply": "nativeSpecs", specs: Array<NativeSpecSummary>, } | { "reply": "nativeSpec", spec: NativeSpecView, } | { "reply": "nativeSpecExport", bundle: SpecExportBundle, } | { "reply": "quotaRetries", requested: number, } | { "reply": "consensusRounds", rounds: Array<ConsensusRoundView>, } | { "reply": "consensusRound", round: ConsensusRoundView, 
+/**
+ * Nothing was recorded, as the round asks something the caller had not read yet: `round`
+ * holds the question and context as they are now. After an amendment that is the round's
+ * question; for a follow-up or a check, `round.question` is the further question or the
+ * claim.
+ */
+amended?: boolean, };

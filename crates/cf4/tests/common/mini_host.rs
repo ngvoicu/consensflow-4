@@ -276,6 +276,8 @@ pub async fn start_project(client: &HostClient, dir: &Path, name: &str, members:
         effort: None,
         read: None,
         args: Vec::new(),
+        is_consensus_coordinator: false,
+        in_consensus: false,
     });
     let call = BoardCall::ProjectStart {
         sessions: Vec::new(),

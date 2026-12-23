@@ -573,6 +573,8 @@ impl BrowserHost {
                 effort: None,
                 read: None,
                 args: Vec::new(),
+                is_consensus_coordinator: false,
+                in_consensus: false,
             })
             .collect();
         let start = BoardCall::ProjectStart {

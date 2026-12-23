@@ -22,6 +22,7 @@ mod bcc;
 #[cfg(unix)]
 mod begun_tasks;
 mod blocks;
+mod consensus;
 mod counsel;
 mod default_team;
 mod delivery;
@@ -182,6 +183,7 @@ pub(super) fn dummy_live_pane(pane_id: &str, grant: &str, telling: Telling) -> L
         healthy_turns: 0,
         had_person_input: false,
         started_on: ("mock".to_owned(), RunsOn { model: None, model_name: None, effort: None, args: Vec::new() }),
+        seat: MemberRole::Worker.into(),
         supports_mcp: false,
         said_with_its_report: false,
         last_seen_reply: None,
@@ -291,6 +293,8 @@ fn spec(name: &str, role: MemberRole, harness: &str) -> cf_proto::board::MemberS
         read: None,
         args: Vec::new(),
         tier: None,
+        is_consensus_coordinator: false,
+        in_consensus: false,
     }
 }
 

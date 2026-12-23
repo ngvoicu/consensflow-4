@@ -26,6 +26,8 @@ fn on(slot: TeamSlot, harness: &str) -> MemberSpec {
         read: None,
         args: Vec::new(),
         tier: Some(slot.tier),
+        is_consensus_coordinator: false,
+        in_consensus: false,
     }
 }
 

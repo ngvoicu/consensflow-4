@@ -6,6 +6,8 @@ use ts_rs::TS;
 use crate::capabilities::{
     BrowserAction, BrowserActionResult, BrowserDiagnosticKind, BrowserDiagnosticResult, BrowserTarget,
 };
+use crate::consensus::{ConsensusCallKind, ConsensusRoundView, ConsensusView};
+use crate::default_counsel::DefaultCounsel;
 use crate::desktop::{DesktopOp, DesktopReply};
 use crate::lease::DesktopLeaseSnapshot;
 pub use crate::memory::{
@@ -494,6 +496,14 @@ pub struct MemberSpec {
     /// Work tier for a member that takes tasks. Defaults to Standard. Chief and Counsel have none.
     #[serde(default)]
     pub tier: Option<Tier>,
+    /// The project's Consensus Coordinator, a Counsel ([`MemberView::is_consensus_coordinator`]).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    #[ts(as = "Option<bool>", optional)]
+    pub is_consensus_coordinator: bool,
+    /// A Counsel that takes part in the Consensus Group ([`MemberView::in_consensus`]).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    #[ts(as = "Option<bool>", optional)]
+    pub in_consensus: bool,
 }
 
 /// One place in a team, by what fills it: the unit a project's team is compared with the person's
@@ -560,6 +570,14 @@ pub struct MemberView {
     pub stored_role: Option<MemberRole>,
     /// Work tier for a member that takes tasks. Chief and Counsel have none.
     pub tier: Option<Tier>,
+    /// The project's Consensus Coordinator: a Counsel that asks the group, compares what came back
+    /// and has no vote. At most one in a project, beside its Counsels and not one of them. The
+    /// person's to see, as is who takes part: a member is told false of both.
+    #[serde(default)]
+    pub is_consensus_coordinator: bool,
+    /// A Counsel the Coordinator's questions go to. Never the Coordinator itself.
+    #[serde(default)]
+    pub in_consensus: bool,
     pub harness: String,
     pub model: Option<String>,
     /// The effort it runs at; the harness's own when none.
@@ -1165,6 +1183,11 @@ pub struct BoardView {
     /// ([`BoardCall::TeamApplyDefault`]). Empty where none differs or none is saved.
     #[serde(default)]
     pub default_team_differing: Vec<TeamSlot>,
+    /// The project's consensus rounds, sealed positions included. `Caller::Person`-only: left out
+    /// for every member, the Chief and the Consensus Coordinator among them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub consensus: Option<ConsensusView>,
 }
 
 /// A member that a Resume did not bring back, and why.
@@ -1263,6 +1286,22 @@ pub enum BoardCall {
         #[ts(optional)]
         session_id: Option<String>,
         args: Vec<String>,
+        /// Adds the project's Consensus Coordinator ([`MemberSpec::is_consensus_coordinator`]);
+        /// [`BoardCall::MemberRemove`] takes it off again.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        #[ts(as = "Option<bool>", optional)]
+        is_consensus_coordinator: bool,
+        /// Adds a Counsel that takes part in the Consensus Group ([`MemberSpec::in_consensus`]).
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        #[ts(as = "Option<bool>", optional)]
+        in_consensus: bool,
+    },
+    /// Puts a Counsel in the Consensus Group, or takes it out. It is told nothing of the rounds
+    /// before it joined. Taken out, it can still read the rounds it was in, and an active one that
+    /// awaits its reply goes on without it, as with [`BoardCall::ConsensusSkip`]. The person's alone.
+    MemberConsensusSet {
+        name: String,
+        in_consensus: bool,
     },
     /// Adds several members at once: all of them, or none where one is refused. One with a blank
     /// `name` is given a free one by its role (`w1`, `fe1`). The person's alone.
@@ -1650,6 +1689,10 @@ pub enum BoardCall {
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         #[ts(as = "Option<Vec<RoleRules>>", optional)]
         roles: Vec<RoleRules>,
+        /// The Consensus Coordinator's block: left out, it stays as it is; empty, it is cleared.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        consensus_coordinator: Option<String>,
     },
     /// Reads the person's Default Team on this host. Project-less. The person's alone.
     DefaultTeamGet,
@@ -1666,6 +1709,13 @@ pub enum BoardCall {
     TeamApplyDefault {
         #[serde(default)]
         slots: Option<Vec<TeamSlot>>,
+    },
+    /// Reads the person's Default Counsel on this host. Project-less. The person's alone.
+    DefaultCounselGet,
+    /// Saves the person's Default Counsel on this host. A new project's form starts with it, and
+    /// no project there is changes. Project-less. The person's alone.
+    DefaultCounselSet {
+        config: DefaultCounsel,
     },
     /// Marks one open question in the person's Inbox read without answering it. The person's alone.
     QuestionDismiss {
@@ -1899,6 +1949,108 @@ pub enum BoardCall {
     /// usage or credit block in this project that may be tried now. Skips everything else. The
     /// person's alone.
     ProjectRetryQuota,
+    /// Asks the Consensus Group, or some of it. A `first` ask starts a round; a `followup` or a
+    /// `verify` goes on with one that is open, and seals nothing again. The Consensus
+    /// Coordinator's alone, as every call of a round is where nothing else is said.
+    ConsensusAsk {
+        #[serde(default)]
+        #[ts(as = "Option<ConsensusCallKind>", optional)]
+        kind: ConsensusCallKind,
+        /// The noted topic a `first` ask starts, or the round a `followup` or `verify` goes on
+        /// with; left out, a new round or the active one.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        round: Option<u32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        title: Option<String>,
+        /// Left out only where a noted topic is asked as it was noted.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        question: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        context: Option<String>,
+        /// The participants who are to reply, by name. Where none is named: the whole group, or for
+        /// a follow-up or a check all who were asked before and owe no reply.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        #[ts(as = "Option<Vec<String>>", optional)]
+        to: Vec<String>,
+        /// The earlier round a new one takes up again: its saved synthesis goes along.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        parent: Option<u32>,
+        /// Leaves the round that is active for this one. Refused without it while one is.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        #[ts(as = "Option<bool>", optional)]
+        replace: bool,
+    },
+    /// Adds to what a round asked, as its next version, and tells only those who have not
+    /// answered.
+    ConsensusAmend {
+        /// The active round where none is named, here and in every call below.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        round: Option<u32>,
+        body: String,
+    },
+    /// Writes a topic down for later. It starts nothing, and nothing starts it by itself.
+    ConsensusNote {
+        title: String,
+        question: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        context: Option<String>,
+    },
+    /// Ends a round, keeping its synthesis where one is given.
+    ConsensusClose {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        round: Option<u32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        synthesis: Option<String>,
+    },
+    /// The rounds the caller may read: the person's and the Coordinator's are all of them, and a
+    /// participant's are those it was in.
+    ConsensusList,
+    /// One round, with what the caller may read of it.
+    ConsensusShow {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        round: Option<u32>,
+    },
+    /// A participant's reply to what it was last asked on a round: its position, follow-up or
+    /// verification. A participant's alone.
+    ConsensusReply {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        round: Option<u32>,
+        body: String,
+    },
+    /// A participant's question to the person before it can reply. It is not sealed, and opens
+    /// nothing. A participant's alone.
+    ConsensusClarify {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        round: Option<u32>,
+        body: String,
+    },
+    /// Goes on without one participant. Positions stay sealed while another's is awaited. The
+    /// person's alone.
+    ConsensusSkip {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        round: Option<u32>,
+        member: String,
+    },
+    /// Opens a round with the positions that are in, without waiting for the rest. The person's
+    /// alone.
+    ConsensusSummarizeNow {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        round: Option<u32>,
+    },
 }
 
 impl BoardCall {
@@ -1923,6 +2075,7 @@ impl BoardCall {
             | Self::GlobalRulesSet { .. }
             | Self::DefaultTeamSet { .. }
             | Self::TeamApplyDefault { .. }
+            | Self::DefaultCounselSet { .. }
             | Self::MemberAdd { .. }
             | Self::MembersAdd { .. }
             | Self::MemberChange { .. }
@@ -1932,6 +2085,7 @@ impl BoardCall {
             | Self::MemberRetrySchedule { .. }
             | Self::MemberRetryCancel { .. }
             | Self::MemberTier { .. }
+            | Self::MemberConsensusSet { .. }
             | Self::MemberRemove { .. }
             | Self::TaskNew { .. }
             | Self::TaskAssign { .. }
@@ -1960,7 +2114,15 @@ impl BoardCall {
             | Self::NativeSpecLinkTask { .. }
             | Self::NativeSpecUnlinkTask { .. }
             | Self::NativeSpecLinkMemory { .. }
-            | Self::NativeSpecUnlinkMemory { .. } => true,
+            | Self::NativeSpecUnlinkMemory { .. }
+            | Self::ConsensusAsk { .. }
+            | Self::ConsensusAmend { .. }
+            | Self::ConsensusNote { .. }
+            | Self::ConsensusClose { .. }
+            | Self::ConsensusReply { .. }
+            | Self::ConsensusClarify { .. }
+            | Self::ConsensusSkip { .. }
+            | Self::ConsensusSummarizeNow { .. } => true,
             // Repeating a stop, start or pending switch reports the current terminal state.
             // Replaying a receipt could report stale state. Browser and desktop calls are
             // live host actions and also keep no board receipts.
@@ -1990,12 +2152,15 @@ impl BoardCall {
             | Self::SpecsFile { .. }
             | Self::GlobalRulesGet
             | Self::DefaultTeamGet
+            | Self::DefaultCounselGet
             | Self::Screen { .. }
             | Self::MemorySearch { .. }
             | Self::DesktopStatus
             | Self::NativeSpecList { .. }
             | Self::NativeSpecGet { .. }
-            | Self::NativeSpecExport { .. } => false,
+            | Self::NativeSpecExport { .. }
+            | Self::ConsensusList
+            | Self::ConsensusShow { .. } => false,
         }
     }
 
@@ -2023,12 +2188,15 @@ impl BoardCall {
             | Self::SpecsFile { .. }
             | Self::GlobalRulesGet
             | Self::DefaultTeamGet
+            | Self::DefaultCounselGet
             | Self::Screen { .. }
             | Self::MemorySearch { .. }
             | Self::DesktopStatus
             | Self::NativeSpecList { .. }
             | Self::NativeSpecGet { .. }
-            | Self::NativeSpecExport { .. } => true,
+            | Self::NativeSpecExport { .. }
+            | Self::ConsensusList
+            | Self::ConsensusShow { .. } => true,
             Self::ProjectStart { .. }
             | Self::ProjectClose
             | Self::ProjectResume
@@ -2044,6 +2212,7 @@ impl BoardCall {
             | Self::GlobalRulesSet { .. }
             | Self::DefaultTeamSet { .. }
             | Self::TeamApplyDefault { .. }
+            | Self::DefaultCounselSet { .. }
             | Self::MemberAdd { .. }
             | Self::MembersAdd { .. }
             | Self::MemberChange { .. }
@@ -2054,6 +2223,7 @@ impl BoardCall {
             | Self::MemberRetrySchedule { .. }
             | Self::MemberRetryCancel { .. }
             | Self::MemberTier { .. }
+            | Self::MemberConsensusSet { .. }
             | Self::MemberRemove { .. }
             | Self::MemberStop { .. }
             | Self::MemberStart { .. }
@@ -2088,7 +2258,15 @@ impl BoardCall {
             | Self::NativeSpecLinkTask { .. }
             | Self::NativeSpecUnlinkTask { .. }
             | Self::NativeSpecLinkMemory { .. }
-            | Self::NativeSpecUnlinkMemory { .. } => false,
+            | Self::NativeSpecUnlinkMemory { .. }
+            | Self::ConsensusAsk { .. }
+            | Self::ConsensusAmend { .. }
+            | Self::ConsensusNote { .. }
+            | Self::ConsensusClose { .. }
+            | Self::ConsensusReply { .. }
+            | Self::ConsensusClarify { .. }
+            | Self::ConsensusSkip { .. }
+            | Self::ConsensusSummarizeNow { .. } => false,
         }
     }
 }
@@ -2341,6 +2519,10 @@ pub enum BoardReply {
         #[serde(default)]
         updated_projects: Vec<String>,
     },
+    /// The person's Default Counsel on this host; none where none was ever saved.
+    DefaultCounsel {
+        config: Option<DefaultCounsel>,
+    },
     /// The members a call added or changed.
     Members {
         members: Vec<MemberView>,
@@ -2406,6 +2588,21 @@ pub enum BoardReply {
     /// before any of them succeeded or failed.
     QuotaRetries {
         requested: u32,
+    },
+    /// The rounds [`BoardCall::ConsensusList`] found, each with what the caller may read of it.
+    ConsensusRounds {
+        rounds: Vec<ConsensusRoundView>,
+    },
+    /// One round, as a call read or left it, with what the caller may read of it.
+    ConsensusRound {
+        round: ConsensusRoundView,
+        /// Nothing was recorded, as the round asks something the caller had not read yet: `round`
+        /// holds the question and context as they are now. After an amendment that is the round's
+        /// question; for a follow-up or a check, `round.question` is the further question or the
+        /// claim.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        #[ts(as = "Option<bool>", optional)]
+        amended: bool,
     },
 }
 
@@ -2597,6 +2794,8 @@ mod tests {
                 effort: None,
                 read: None,
                 args: Vec::new(),
+                is_consensus_coordinator: false,
+                in_consensus: false,
             },
             BoardCall::MemberChange {
                 name: s(),
@@ -2681,10 +2880,32 @@ mod tests {
             BoardCall::SpecsTree,
             BoardCall::SpecsFile { path: s() },
             BoardCall::GlobalRulesGet,
-            BoardCall::GlobalRulesSet { all: Some(s()), roles: Vec::new() },
+            BoardCall::GlobalRulesSet { all: Some(s()), roles: Vec::new(), consensus_coordinator: None },
             BoardCall::DefaultTeamGet,
             BoardCall::DefaultTeamSet { expected_revision: None, members: Vec::new() },
             BoardCall::TeamApplyDefault { slots: None },
+            BoardCall::DefaultCounselGet,
+            BoardCall::DefaultCounselSet { config: DefaultCounsel::default() },
+            BoardCall::MemberConsensusSet { name: s(), in_consensus: true },
+            BoardCall::ConsensusAsk {
+                kind: ConsensusCallKind::First,
+                round: None,
+                title: None,
+                question: Some(s()),
+                context: None,
+                to: Vec::new(),
+                parent: None,
+                replace: false,
+            },
+            BoardCall::ConsensusAmend { round: None, body: s() },
+            BoardCall::ConsensusNote { title: s(), question: s(), context: None },
+            BoardCall::ConsensusClose { round: None, synthesis: None },
+            BoardCall::ConsensusList,
+            BoardCall::ConsensusShow { round: None },
+            BoardCall::ConsensusReply { round: None, body: s() },
+            BoardCall::ConsensusClarify { round: None, body: s() },
+            BoardCall::ConsensusSkip { round: None, member: s() },
+            BoardCall::ConsensusSummarizeNow { round: None },
             BoardCall::MembersAdd { members: Vec::new() },
             BoardCall::QuestionDismiss { message_id: s() },
             BoardCall::MessageApprove { message_id: s(), body: None, reviewed: None },
@@ -2794,6 +3015,135 @@ mod tests {
             BoardReply::DefaultTeamSaved { members: Vec::new(), revision: "r1".to_owned(), updated_projects: vec![] };
         let wire = json!({"reply": "defaultTeamSaved", "members": [], "revision": "r1", "updated_projects": []});
         assert_eq!(to_value(&saved).unwrap(), wire);
+    }
+
+    /// The words the window and the host say the Default Counsel in, and what may be left out.
+    #[test]
+    fn the_default_counsel_is_said_in_these_words() {
+        use serde_json::{from_value, json, to_value};
+
+        use crate::default_counsel::{DefaultCoordinatorSpec, DefaultCounselSpec};
+
+        let config = DefaultCounsel {
+            coordinator: Some(DefaultCoordinatorSpec {
+                harness: "claude".to_owned(),
+                model: Some("opus".to_owned()),
+                effort: Some("high".to_owned()),
+                model_name: Some("Opus".to_owned()),
+                args: vec!["--verbose".to_owned()],
+            }),
+            counsels: vec![DefaultCounselSpec {
+                name: "c1".to_owned(),
+                harness: "codex".to_owned(),
+                model: None,
+                effort: None,
+                model_name: None,
+                args: Vec::new(),
+                in_consensus: true,
+            }],
+        };
+        let wire = json!({
+            "coordinator": {
+                "harness": "claude", "model": "opus", "effort": "high", "modelName": "Opus", "args": ["--verbose"]
+            },
+            "counsels": [{
+                "name": "c1", "harness": "codex", "model": null, "effort": null, "modelName": null, "args": [],
+                "inConsensus": true
+            }]
+        });
+        let set = BoardCall::DefaultCounselSet { config: config.clone() };
+        assert_eq!(to_value(&set).unwrap(), json!({"call": "defaultCounselSet", "config": wire}));
+        let short = json!({"call": "defaultCounselSet", "config": {"counsels": [{"name": "c1", "harness": "codex"}]}});
+        let BoardCall::DefaultCounselSet { config: short } = from_value(short).unwrap() else { panic!("a set") };
+        assert_eq!(short.coordinator, None);
+        assert_eq!(short.counsels, [DefaultCounselSpec { in_consensus: false, ..config.counsels[0].clone() }]);
+
+        let saved = BoardReply::DefaultCounsel { config: Some(config) };
+        assert_eq!(to_value(&saved).unwrap(), json!({"reply": "defaultCounsel", "config": wire}));
+        let never = BoardReply::DefaultCounsel { config: None };
+        assert_eq!(to_value(&never).unwrap(), json!({"reply": "defaultCounsel", "config": null}));
+    }
+
+    /// The consensus marks are left off a call and a spec that has neither, so what was sent
+    /// before them reads as it did; a member's view always says both.
+    #[test]
+    fn consensus_marks_are_said_only_where_they_are_set() {
+        use serde_json::{from_value, json, to_value};
+
+        let mut add = json!({
+            "call": "memberAdd", "name": "c1", "role": "counsel", "tier": null, "harness": "claude", "model": null,
+            "effort": null, "read": null, "args": []
+        });
+        let plain: BoardCall = from_value(add.clone()).unwrap();
+        assert!(matches!(plain, BoardCall::MemberAdd { is_consensus_coordinator: false, in_consensus: false, .. }));
+        assert_eq!(to_value(&plain).unwrap(), add);
+        add["is_consensus_coordinator"] = json!(true);
+        let coordinator: BoardCall = from_value(add.clone()).unwrap();
+        assert!(matches!(
+            coordinator,
+            BoardCall::MemberAdd { is_consensus_coordinator: true, in_consensus: false, .. }
+        ));
+        assert_eq!(to_value(&coordinator).unwrap(), add);
+
+        let mut spec = json!({
+            "name": "c1", "role": "counsel", "harness": "claude", "model": null, "effort": null, "read": null,
+            "args": [], "tier": null
+        });
+        assert_eq!(to_value(from_value::<MemberSpec>(spec.clone()).unwrap()).unwrap(), spec);
+        spec["inConsensus"] = json!(true);
+        let opted_in: MemberSpec = from_value(spec.clone()).unwrap();
+        assert!(opted_in.in_consensus && !opted_in.is_consensus_coordinator);
+        assert_eq!(to_value(&opted_in).unwrap(), spec);
+        assert_eq!(
+            to_value(BoardCall::MemberConsensusSet { name: "c1".to_owned(), in_consensus: false }).unwrap(),
+            json!({"call": "memberConsensusSet", "name": "c1", "in_consensus": false})
+        );
+    }
+
+    /// The shortest form of each call of a round, and a reply's mark of an amendment not seen yet.
+    #[test]
+    fn consensus_calls_leave_out_what_has_a_default() {
+        use serde_json::{from_value, json, to_value};
+
+        for (wire, call) in [
+            (json!({"call": "consensusClose"}), BoardCall::ConsensusClose { round: None, synthesis: None }),
+            (json!({"call": "consensusShow", "round": 3}), BoardCall::ConsensusShow { round: Some(3) }),
+            (json!({"call": "consensusReply", "body": "Yes."}), {
+                BoardCall::ConsensusReply { round: None, body: "Yes.".to_owned() }
+            }),
+            (json!({"call": "consensusSummarizeNow"}), BoardCall::ConsensusSummarizeNow { round: None }),
+        ] {
+            assert_eq!(from_value::<BoardCall>(wire.clone()).unwrap(), call);
+            assert_eq!(to_value(&call).unwrap(), wire);
+        }
+        let ask: BoardCall = from_value(json!({"call": "consensusAsk", "question": "Which?"})).unwrap();
+        assert!(
+            matches!(&ask, BoardCall::ConsensusAsk { kind: ConsensusCallKind::First, to, replace: false, .. } if to.is_empty())
+        );
+        assert_eq!(to_value(&ask).unwrap(), json!({"call": "consensusAsk", "kind": "first", "question": "Which?"}));
+        assert!(from_value::<BoardCall>(json!({"call": "consensusSkip"})).is_err(), "a skip names its member");
+
+        let round = ConsensusRoundView {
+            number: 1,
+            title: "Store".to_owned(),
+            question: "Which?".to_owned(),
+            context: String::new(),
+            version: 2,
+            state: crate::ConsensusRoundState::Active,
+            followup_count: 0,
+            opened_at_ms: None,
+            synthesis: None,
+            parent: None,
+            created_at_ms: 1,
+            updated_at_ms: 2,
+            closed_at_ms: None,
+            participants: Vec::new(),
+            entries: Vec::new(),
+        };
+        let told = to_value(BoardReply::ConsensusRound { round: round.clone(), amended: true }).unwrap();
+        assert_eq!((&told["reply"], &told["amended"]), (&json!("consensusRound"), &json!(true)));
+        let plain = to_value(BoardReply::ConsensusRound { round, amended: false }).unwrap();
+        assert!(plain.get("amended").is_none());
     }
 
     /// `BCC-05`: a hook asks for its team news with no revision, and says it handed one on with
@@ -2948,7 +3298,7 @@ mod tests {
                 "desktopDone",
             ]
         );
-        assert_eq!(calls.iter().filter(|call| call.is_read_only()).count(), 24);
+        assert_eq!(calls.iter().filter(|call| call.is_read_only()).count(), 27);
     }
 
     #[test]
@@ -3146,7 +3496,7 @@ mod tests {
         assert!(get.is_read_only() && !get.is_durable_mutation());
 
         let bare: BoardCall = serde_json::from_str(r#"{"call":"globalRulesSet"}"#).unwrap();
-        assert_eq!(bare, BoardCall::GlobalRulesSet { all: None, roles: Vec::new() });
+        assert_eq!(bare, BoardCall::GlobalRulesSet { all: None, roles: Vec::new(), consensus_coordinator: None });
         assert!(bare.is_durable_mutation() && !bare.is_read_only());
         assert_eq!(serde_json::to_value(&bare).unwrap(), serde_json::json!({ "call": "globalRulesSet" }));
 
@@ -3156,15 +3506,16 @@ mod tests {
         let expected = BoardCall::GlobalRulesSet {
             all: Some(String::new()),
             roles: vec![RoleRules { role: MemberRole::Designer, text: "x".to_owned() }],
+            consensus_coordinator: None,
         };
         assert_eq!(clear, expected);
         let back: BoardCall = serde_json::from_value(serde_json::to_value(&clear).unwrap()).unwrap();
         assert_eq!(back, expected);
         let null_all: BoardCall = serde_json::from_str(r#"{"call":"globalRulesSet","all":null}"#).unwrap();
-        assert_eq!(null_all, BoardCall::GlobalRulesSet { all: None, roles: Vec::new() });
+        assert_eq!(null_all, BoardCall::GlobalRulesSet { all: None, roles: Vec::new(), consensus_coordinator: None });
 
         let settings = GlobalRulesView {
-            rules: GlobalRules { all: "Be brief.".to_owned(), roles: Vec::new() },
+            rules: GlobalRules { all: "Be brief.".to_owned(), ..Default::default() },
             block_max_bytes: GLOBAL_RULES_BLOCK_MAX_BYTES as u32,
             built_in: None,
             architect_archive: None,
@@ -3718,6 +4069,8 @@ mod tests {
             read: None,
             args: Vec::new(),
             tier: Some(Tier::Complex),
+            is_consensus_coordinator: false,
+            in_consensus: false,
         };
         let value = to_value(&spec).unwrap();
         assert!(value.get("backupOf").is_none(), "{value}");
@@ -3729,7 +4082,7 @@ mod tests {
     fn continue_session_id_is_optional_on_the_wire() {
         use serde_json::{from_value, json, to_value};
 
-        assert_eq!((crate::MIN_PROTOCOL_VERSION, crate::PROTOCOL_VERSION), (30, 30));
+        assert_eq!((crate::MIN_PROTOCOL_VERSION, crate::PROTOCOL_VERSION), (31, 31));
         assert_eq!(crate::CONTINUE_SESSION_ID_CAPABILITY, "continue-session-id");
         let start = json!({"call":"projectStart","dir":"/work","name":null,"members":[]});
         let hire = json!({"call":"memberAdd","name":"peer","role":"counsel","tier":null,

@@ -1,4 +1,5 @@
 use super::*;
+use cf_proto::{ConsensusEntryKind, ConsensusParticipantRole, ConsensusParticipantStatus, ConsensusRoundState};
 use rusqlite::Connection;
 
 fn member<'a>(project_id: i64, name: &'a str, role: MemberRole, pass: &'a str) -> NewMember<'a> {
@@ -390,7 +391,7 @@ fn a_row_written_after_its_terminal_was_marked_ended_by_a_host_is_marked_too() {
 fn fresh_database_uses_the_current_schema_and_reopens_without_rewriting_rows() {
     let tmp = tempfile::tempdir().unwrap();
     let path = tmp.path().join("board.sqlite3");
-    assert_eq!(SCHEMA_VERSION, 49);
+    assert_eq!(SCHEMA_VERSION, 50);
     assert!(inspect_readonly(&path).is_err());
     assert!(!path.exists());
     let store = Ledger::open(&path).unwrap();
@@ -399,7 +400,7 @@ fn fresh_database_uses_the_current_schema_and_reopens_without_rewriting_rows() {
     drop(store);
     for generation in 2..=3 {
         let health = inspect_readonly(&path).unwrap();
-        assert_eq!((health.schema_version, health.expected_schema_version), (49, 49));
+        assert_eq!((health.schema_version, health.expected_schema_version), (50, 50));
         assert!(health.integrity_ok, "{}", health.integrity_detail);
         let store = Ledger::open(&path).unwrap();
         assert_eq!(store.host_open(), generation);
@@ -413,7 +414,7 @@ fn fresh_database_uses_the_current_schema_and_reopens_without_rewriting_rows() {
 #[test]
 fn incompatible_database_versions_are_rejected_without_changing_the_file_or_its_wal() {
     let tmp = tempfile::tempdir().unwrap();
-    for version in [0, 21, 46, 47, 48, 50, 99] {
+    for version in [0, 21, 46, 47, 48, 49, 51, 99] {
         for wal in [false, true] {
             let path = tmp.path().join(format!("board-{version}-{wal}.sqlite3"));
             let conn = Connection::open(&path).unwrap();
@@ -434,10 +435,10 @@ fn incompatible_database_versions_are_rejected_without_changing_the_file_or_its_
             for open in [Ledger::open, Ledger::open_beside_its_host] {
                 let error = open(&path).err().expect("opened an incompatible database");
                 if version < SCHEMA_VERSION {
-                    assert!(matches!(error, LedgerError::Older { found, known: 49 } if found == version));
+                    assert!(matches!(error, LedgerError::Older { found, known: 50 } if found == version));
                     assert!(error.to_string().contains("board.sqlite3"), "{error}");
                 } else {
-                    assert!(matches!(error, LedgerError::Newer { found, known: 49 } if found == version));
+                    assert!(matches!(error, LedgerError::Newer { found, known: 50 } if found == version));
                 }
                 assert!(contents() == before, "changed schema {version} database or WAL (wal={wal})");
             }
@@ -446,42 +447,72 @@ fn incompatible_database_versions_are_rejected_without_changing_the_file_or_its_
 }
 
 #[test]
-fn layout_48_upgrades_once_and_preserves_every_existing_row() {
-    let tmp = tempfile::tempdir().unwrap();
-    let path = tmp.path().join("board.sqlite3");
-    let conn = Connection::open(&path).unwrap();
-    conn.execute_batch(include_str!("../tests/fixtures/layout-48.sql")).unwrap();
-    conn.execute_batch(
-        "INSERT INTO projects (id, slug, name, dir, created_at_ms) VALUES (1, 'one', 'One', '/one', 1);
-         INSERT INTO members (id, project_id, name, role, harness, args, pass, created_at_ms)
-             VALUES (1, 1, 'chief', 'chief', 'pi', '[]', 'p-1', 1);
-         INSERT INTO conversations (member_id, task_id, harness, name) VALUES (1, 0, 'pi', 'kept');
-         PRAGMA user_version = 48;",
-    )
-    .unwrap();
-    let before = rows_of(&conn);
-    drop(conn);
-    assert!(matches!(Ledger::open_beside_its_host(&path), Err(LedgerError::Older { found: 48, .. })));
-    for _ in 0..2 {
-        let ledger = Ledger::open(&path).unwrap();
-        let conn = ledger.conn();
-        assert_eq!(conn.query_row("PRAGMA user_version", [], |row| row.get::<_, i64>(0)).unwrap(), 49);
-        assert_eq!(layout_of(&conn), layout_of(&Ledger::in_memory().unwrap().conn()));
-        assert!(!conn.prepare("PRAGMA foreign_key_check").unwrap().exists([]).unwrap());
-        assert!(!conn.prepare("SELECT 1 FROM external_sessions").unwrap().exists([]).unwrap());
-        let mut after = rows_of(&conn);
-        assert!(!conn.prepare("SELECT 1 FROM retired_session_boundaries").unwrap().exists([]).unwrap());
-        after.retain(|(table, _)| !matches!(table.as_str(), "external_sessions" | "retired_session_boundaries"));
-        assert_eq!(after, before);
+fn layouts_48_and_49_upgrade_once_and_preserve_every_existing_row() {
+    let layouts = [
+        (48, include_str!("../tests/fixtures/layout-48.sql"), ""),
+        (
+            49,
+            include_str!("../tests/fixtures/layout-49.sql"),
+            "INSERT INTO external_sessions (member_id, harness, session_id, created_at) VALUES (2, 'pi', 'theirs', 1);",
+        ),
+    ];
+    for (from, layout, only_there) in layouts {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("board.sqlite3");
+        let conn = Connection::open(&path).unwrap();
+        conn.execute_batch(layout).unwrap();
+        conn.execute_batch(
+            "INSERT INTO projects (id, slug, name, dir, created_at_ms) VALUES (1, 'one', 'One', '/one', 1);
+             INSERT INTO members (id, project_id, name, role, harness, args, pass, created_at_ms, roles) VALUES
+                (1, 1, 'chief', 'chief', 'pi', '[]', 'p-1', 1, '[\"chief\"]'),
+                (2, 1, 'c1', 'counsel', 'pi', '[]', 'p-2', 1, '[\"counsel\"]');
+             INSERT INTO conversations (member_id, task_id, harness, name) VALUES (1, 0, 'pi', 'kept');",
+        )
+        .unwrap();
+        conn.execute_batch(only_there).unwrap();
+        conn.pragma_update(None, "user_version", from).unwrap();
+        let before = rows_of(&conn);
+        let tables: Vec<&String> = before.iter().map(|(table, _)| table).collect();
+        drop(conn);
+        assert!(matches!(Ledger::open_beside_its_host(&path), Err(LedgerError::Older { found, .. }) if found == from));
+        for _ in 0..2 {
+            let ledger = Ledger::open(&path).unwrap();
+            for member in ledger.members(1).unwrap() {
+                assert!(!member.is_consensus_coordinator && !member.in_consensus, "{member:?}");
+            }
+            // The marks are held to Counsels here as in a new store.
+            for (id, mark) in [
+                (1, "in_consensus"),
+                (1, "is_consensus_coordinator"),
+                (2, "in_consensus = 1, is_consensus_coordinator"),
+            ] {
+                let marked = ledger.exec(&format!("UPDATE members SET {mark} = 1 WHERE id = ?1"), [id]);
+                assert!(marked.is_err(), "{from}: {id} {mark}");
+            }
+            let conn = ledger.conn();
+            assert_eq!(conn.query_row("PRAGMA user_version", [], |row| row.get::<_, i64>(0)).unwrap(), 50);
+            assert_eq!(layout_of(&conn), layout_of(&Ledger::in_memory().unwrap().conn()), "{from} -> 50");
+            assert!(!conn.prepare("PRAGMA foreign_key_check").unwrap().exists([]).unwrap());
+            let mut after = rows_of(&conn);
+            // The tables added since hold nothing, and a member's two marks come after its columns.
+            after.retain(|(table, rows)| {
+                let was_there = tables.contains(&table);
+                assert!(was_there || rows.is_empty(), "{table}");
+                was_there
+            });
+            let (_, members) = after.iter_mut().find(|(table, _)| table == "members").unwrap();
+            members.iter_mut().for_each(|row| row.truncate(row.len() - 2));
+            assert_eq!(after, before, "{from} -> 50");
+        }
+        let backups: Vec<_> = std::fs::read_dir(tmp.path())
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .filter(|p| p.file_name().unwrap().to_string_lossy().starts_with("board.sqlite3.pre-50-"))
+            .collect();
+        assert_eq!(backups.len(), 1);
+        assert_eq!(inspect_readonly(&backups[0]).unwrap().schema_version, from);
+        assert_eq!(rows_of(&Connection::open(&backups[0]).unwrap()), before);
     }
-    let backups: Vec<_> = std::fs::read_dir(tmp.path())
-        .unwrap()
-        .map(|e| e.unwrap().path())
-        .filter(|p| p.file_name().unwrap().to_string_lossy().starts_with("board.sqlite3.pre-49-"))
-        .collect();
-    assert_eq!(backups.len(), 1);
-    assert_eq!(inspect_readonly(&backups[0]).unwrap().schema_version, 48);
-    assert_eq!(rows_of(&Connection::open(&backups[0]).unwrap()), before);
 }
 
 #[test]
@@ -613,10 +644,10 @@ fn a_layout_47_board_is_upgraded_with_its_leads_and_their_messages_deleted() {
 
     let store = Ledger::open(&path).unwrap();
     let conn = store.conn();
-    assert_eq!(conn.query_row("PRAGMA user_version", [], |row| row.get::<_, i64>(0)).unwrap(), 49);
+    assert_eq!(conn.query_row("PRAGMA user_version", [], |row| row.get::<_, i64>(0)).unwrap(), 50);
     assert!(!conn.prepare("PRAGMA foreign_key_check").unwrap().exists([]).unwrap());
     let fresh = Ledger::in_memory().unwrap();
-    assert_eq!(layout_of(&conn), layout_of(&fresh.conn()), "upgraded 47 -> 49 DDL must match fresh layout 49");
+    assert_eq!(layout_of(&conn), layout_of(&fresh.conn()), "upgraded 47 -> 50 DDL must match fresh layout 50");
     let count = |sql: &str| conn.query_row(sql, [], |row| row.get::<_, i64>(0)).unwrap();
     assert_eq!(count("SELECT COUNT(*) FROM members WHERE role = 'lead'"), 0);
     assert_eq!(count("SELECT COUNT(*) FROM messages"), 1);
@@ -642,7 +673,7 @@ fn a_layout_47_board_is_upgraded_with_its_leads_and_their_messages_deleted() {
     let backups: Vec<_> = std::fs::read_dir(tmp.path())
         .unwrap()
         .filter_map(|entry| entry.ok().map(|e| e.file_name().to_string_lossy().into_owned()))
-        .filter(|name| name.starts_with("board.sqlite3.pre-49-"))
+        .filter(|name| name.starts_with("board.sqlite3.pre-50-"))
         .collect();
     assert_eq!(backups.len(), 1, "{backups:?}");
     let backup = Connection::open(tmp.path().join(&backups[0])).unwrap();
@@ -653,7 +684,7 @@ fn a_layout_47_board_is_upgraded_with_its_leads_and_their_messages_deleted() {
 }
 
 #[test]
-fn a_layout_46_board_upgrades_through_47_and_48_to_49_with_backup_blocks_and_exact_schema_objects() {
+fn a_layout_46_board_upgrades_through_47_48_and_49_to_50_with_backup_blocks_and_exact_schema_objects() {
     let tmp = tempfile::tempdir().unwrap();
     let path = tmp.path().join("board.sqlite3");
     {
@@ -713,7 +744,7 @@ fn a_layout_46_board_upgrades_through_47_and_48_to_49_with_backup_blocks_and_exa
 
     let store = Ledger::open(&path).unwrap();
     let conn = store.conn();
-    assert_eq!(conn.query_row("PRAGMA user_version", [], |row| row.get::<_, i64>(0)).unwrap(), 49);
+    assert_eq!(conn.query_row("PRAGMA user_version", [], |row| row.get::<_, i64>(0)).unwrap(), 50);
     assert!(!conn.prepare("PRAGMA foreign_key_check").unwrap().exists([]).unwrap());
     assert_eq!(conn.query_row("PRAGMA integrity_check", [], |r| r.get::<_, String>(0)).unwrap(), "ok");
     let normalize_ddl = |ddl: Vec<String>| -> Vec<String> {
@@ -723,7 +754,7 @@ fn a_layout_46_board_upgrades_through_47_and_48_to_49_with_backup_blocks_and_exa
     assert_eq!(
         normalize_ddl(layout_of(&conn)),
         normalize_ddl(layout_of(&fresh.conn())),
-        "upgraded 46 -> 49 DDL must match fresh layout 49"
+        "upgraded 46 -> 50 DDL must match fresh layout 50"
     );
     let count = |sql: &str| conn.query_row(sql, [], |row| row.get::<_, i64>(0)).unwrap();
     assert_eq!(count("SELECT COUNT(*) FROM members WHERE role = 'lead'"), 0);
@@ -747,10 +778,10 @@ fn a_layout_46_board_upgrades_through_47_and_48_to_49_with_backup_blocks_and_exa
         ]
     );
     // Worker refusal and Chief standing refusal became active member_blocks incidents; backup's task was cancelled cleanly.
-    let block = store.member_block(4).unwrap().expect("worker block preserved across 46 -> 47 -> 48 -> 49");
+    let block = store.member_block(4).unwrap().expect("worker block preserved across 46 -> 47 -> 48 -> 49 -> 50");
     assert_eq!((block.task_id, block.provider_reset_ms), (Some(4), Some(9000)));
     let chief_block =
-        store.member_block(1).unwrap().expect("chief standing block preserved across 46 -> 47 -> 48 -> 49");
+        store.member_block(1).unwrap().expect("chief standing block preserved across 46 -> 47 -> 48 -> 49 -> 50");
     assert_eq!((chief_block.task_id, chief_block.told), (None, true));
     assert_eq!(store.task(1).unwrap().unwrap().state, TaskState::Finished);
     assert_eq!(store.task(2).unwrap().unwrap().state, TaskState::Finished);
@@ -759,18 +790,18 @@ fn a_layout_46_board_upgrades_through_47_and_48_to_49_with_backup_blocks_and_exa
     assert_eq!(store.specs_list(1, None).unwrap().len(), 1);
     assert_eq!(store.memory_current_for_project(1, 10).unwrap().len(), 1);
 
-    // Backup file captured pre-49 layout 46 intact.
+    // Backup file captured pre-50 layout 46 intact.
     let backups: Vec<_> = std::fs::read_dir(tmp.path())
         .unwrap()
         .filter_map(|entry| entry.ok().map(|e| e.file_name().to_string_lossy().into_owned()))
-        .filter(|name| name.starts_with("board.sqlite3.pre-49-"))
+        .filter(|name| name.starts_with("board.sqlite3.pre-50-"))
         .collect();
     assert_eq!(backups.len(), 1, "{backups:?}");
     let backup = Connection::open(tmp.path().join(&backups[0])).unwrap();
     assert_eq!(backup.query_row("PRAGMA user_version", [], |row| row.get::<_, i64>(0)).unwrap(), 46);
     assert_eq!(backup.query_row("SELECT COUNT(*) FROM members", [], |row| row.get::<_, i64>(0)).unwrap(), 8);
     drop(store);
-    assert!(Ledger::open(&path).is_ok(), "a second open of the upgraded 46 -> 49 board");
+    assert!(Ledger::open(&path).is_ok(), "a second open of the upgraded 46 -> 50 board");
 }
 
 #[test]
@@ -797,7 +828,7 @@ fn a_layout_46_board_with_backup_of_chief_fails_without_modifying_the_database_o
     let leftovers: Vec<_> = std::fs::read_dir(tmp.path())
         .unwrap()
         .filter_map(|e| e.ok().map(|e| e.file_name().to_string_lossy().into_owned()))
-        .filter(|name| name.starts_with("board.sqlite3.pre-49-"))
+        .filter(|name| name.starts_with("board.sqlite3.pre-50-"))
         .collect();
     assert!(leftovers.is_empty(), "failed upgrade must not leave backup behind: {leftovers:?}");
 }
@@ -932,6 +963,7 @@ fn corrupt_or_incomplete_layouts_and_vacuum_failure_leave_db_and_wal_untouched()
             46 => include_str!("../tests/fixtures/layout-46.sql"),
             47 => include_str!("../tests/fixtures/layout-47.sql"),
             48 => include_str!("../tests/fixtures/layout-48.sql"),
+            49 => include_str!("../tests/fixtures/layout-49.sql"),
             _ => unreachable!(),
         })
         .unwrap();
@@ -943,7 +975,7 @@ fn corrupt_or_incomplete_layouts_and_vacuum_failure_leave_db_and_wal_untouched()
         (std::fs::read(path).unwrap(), std::fs::read(&wal).ok())
     };
 
-    for from in [46_i64, 47_i64, 48_i64] {
+    for from in [46_i64, 47_i64, 48_i64, 49_i64] {
         // 1) Missing required table (`task_checks`)
         let tmp = tempfile::tempdir().unwrap();
         let path = tmp.path().join("board.sqlite3");
@@ -1041,7 +1073,7 @@ fn corrupt_or_incomplete_layouts_and_vacuum_failure_leave_db_and_wal_untouched()
         let stage_leftovers: Vec<_> = std::fs::read_dir(tmp.path())
             .unwrap()
             .filter_map(|e| e.ok().map(|e| e.file_name().to_string_lossy().into_owned()))
-            .filter(|name| name.contains(".cf4-pre49-stage-"))
+            .filter(|name| name.contains(".cf4-pre50-stage-"))
             .collect();
         assert!(stage_leftovers.is_empty(), "no staging leftovers: {stage_leftovers:?}");
     }
@@ -1184,6 +1216,7 @@ fn removing_one_project_preserves_the_other_board_in_the_same_folder() {
     store.task_add(first.id, "Original task", "", 1).unwrap();
     store.conversation_set(chief.id, None, "pi", "original", 1).unwrap();
     store.run_grant_issue("original", chief.id, None, 1, 1).unwrap();
+    a_consensus_round(&store, first.id, "p-first-c1");
     assert!(store.conn().execute("UPDATE projects SET specs_variant = 'bogus'", []).is_err());
     // The folder of a project now holds another, with its own short name and a Chief of the
     // same name; a short name is still its project's alone.
@@ -1205,9 +1238,12 @@ fn removing_one_project_preserves_the_other_board_in_the_same_folder() {
     let twin_note = store.message_add(&twin_note, 104).unwrap();
     store.conversation_set(twin_chief.id, None, "pi", "twin", 1).unwrap();
     store.run_grant_issue("twin", twin_chief.id, None, 1, 1).unwrap();
+    let (twin_round, twin_counsel) = a_consensus_round(&store, twin.id, "p-twin-c1");
     store.project_remove(first.id).unwrap();
     assert_eq!(store.projects().unwrap(), std::slice::from_ref(&twin));
-    assert_eq!(store.members(twin.id).unwrap(), std::slice::from_ref(&twin_chief));
+    assert_eq!(store.members(twin.id).unwrap(), [twin_chief.clone(), twin_counsel]);
+    assert_eq!(store.consensus_rounds(twin.id).unwrap().last(), Some(&twin_round));
+    assert_eq!(store.consensus_entries(twin_round.id).unwrap().len(), 1);
     assert_eq!(
         store.tasks(twin.id).unwrap().iter().map(|t| (t.id, t.title.as_str())).collect::<Vec<_>>(),
         [(twin_task.id, "Twin task")]
@@ -1218,7 +1254,7 @@ fn removing_one_project_preserves_the_other_board_in_the_same_folder() {
     let column = |sql: &str| -> Vec<String> {
         conn.prepare(sql).unwrap().query_map([], |row| row.get(0)).unwrap().map(Result::unwrap).collect()
     };
-    for table in ["members", "tasks", "messages"] {
+    for table in ["members", "tasks", "messages", "consensus_rounds"] {
         assert!(column(&format!("SELECT id FROM {table} WHERE project_id = 1")).is_empty(), "{table}");
     }
     // What hung off its members and tasks went with them.
@@ -1865,6 +1901,7 @@ fn removing_a_project_and_deleting_a_task_scan_no_table_and_build_no_autoindex()
     // Every statement `Ledger::project_remove` runs, verbatim, plus a single task delete.
     let statements = [
         "DELETE FROM project_specs WHERE project_id = ?1",
+        "DELETE FROM consensus_rounds WHERE project_id = ?1",
         "UPDATE project_memory SET supersedes_id = NULL WHERE project_id = ?1",
         "DELETE FROM project_memory WHERE project_id = ?1",
         "UPDATE messages SET reply_to = NULL WHERE project_id = ?1",
@@ -2131,7 +2168,7 @@ fn role_rules(role: MemberRole, text: &str) -> cf_proto::RoleRules {
 /// opened again, empty blocks left out of the row, and read back in canonical form.
 #[test]
 fn global_rules_read_empty_until_written_and_back_in_role_order() {
-    assert_eq!(crate::schema::SCHEMA_VERSION, 49);
+    assert_eq!(crate::schema::SCHEMA_VERSION, 50);
     let tmp = tempfile::tempdir().unwrap();
     let path = tmp.path().join("board.sqlite3");
     {
@@ -2166,6 +2203,7 @@ fn global_rules_read_empty_until_written_and_back_in_role_order() {
                 role_rules(MemberRole::Chief, "Plan first."),
                 role_rules(MemberRole::Designer, "Draw it flat.")
             ],
+            consensus_coordinator: String::new(),
         }
     );
     // Cleared, the row holds its version alone and reads empty.
@@ -2192,6 +2230,7 @@ fn global_rules_skip_what_this_build_does_not_know() {
                 role_rules(MemberRole::Worker, "Test it."),
                 role_rules(MemberRole::Designer, "Draw."),
             ],
+            consensus_coordinator: String::new(),
         }
     );
     ledger.exec("UPDATE app_settings SET value = '{\"v\":1}' WHERE key = 'global_rules'", []).unwrap();
@@ -2215,6 +2254,7 @@ fn a_global_rules_save_keeps_what_it_does_not_change_of_a_later_builds_row() {
         cf_proto::GlobalRules {
             all: "Answer in English.".to_owned(),
             roles: vec![role_rules(MemberRole::Worker, "Test it.")],
+            consensus_coordinator: String::new(),
         }
     );
     assert_eq!(
@@ -2240,6 +2280,17 @@ fn a_global_rules_save_keeps_what_it_does_not_change_of_a_later_builds_row() {
             "roles": { "chief": "Plan.", "wizard": "Cast." }
         })
     );
+    // The Consensus Coordinator's block is set and cleared alone, beside the rest.
+    let saved = ledger.global_rules_patch_state(None, &[], Some("Quote each position.")).unwrap().rules;
+    assert_eq!((saved.all.as_str(), saved.roles.len()), ("Answer in English.", 1));
+    assert_eq!(saved.consensus_coordinator, "Quote each position.");
+    assert_eq!(ledger.global_rules().unwrap(), saved);
+    assert_eq!(stored_global_rules(&ledger)["consensus_coordinator"], "Quote each position.");
+    let kept = ledger.global_rules_patch(Some("Be brief."), &[]).unwrap();
+    assert_eq!(kept.consensus_coordinator, "Quote each position.");
+    let cleared = ledger.global_rules_patch_state(None, &[], Some("")).unwrap().rules;
+    assert_eq!((cleared.all.as_str(), cleared.consensus_coordinator.as_str()), ("Be brief.", ""));
+    assert!(stored_global_rules(&ledger).get("consensus_coordinator").is_none());
     // A row this build cannot patch in place is refused, and left as it is.
     ledger.exec("UPDATE app_settings SET value = '[1]' WHERE key = 'global_rules'", []).unwrap();
     assert!(ledger.global_rules_patch(Some("x"), &[]).is_err());
@@ -3087,7 +3138,7 @@ fn legacy_advisor_rows_reopen_without_rewrite_and_pool_in_slots_and_holds() {
     let path = tmp.path().join("board.sqlite3");
     {
         let store = Ledger::open(&path).unwrap();
-        assert_eq!(SCHEMA_VERSION, 49);
+        assert_eq!(SCHEMA_VERSION, 50);
         let project = store.project_add("demo", "Demo", "/demo", 1).unwrap();
         store
             .member_add(
@@ -3256,7 +3307,7 @@ fn global_rules_oe09_one_time_transition_archive_and_idempotent_reopen() {
 
         // Save new unified architect rules (e.g. "Use recommended rules") and reopen -> preserved.
         let saved = ledger
-            .global_rules_patch_state(None, &[role_rules(MemberRole::Architect, "Recommended unified rules.")])
+            .global_rules_patch_state(None, &[role_rules(MemberRole::Architect, "Recommended unified rules.")], None)
             .unwrap();
         assert_eq!(saved.rules.for_role(MemberRole::Architect), ("Be concise.", "Recommended unified rules."));
         assert_eq!(saved.architect_archive, Some(archive.clone()));
@@ -3267,7 +3318,7 @@ fn global_rules_oe09_one_time_transition_archive_and_idempotent_reopen() {
         assert_eq!(after_save_reopen, saved);
 
         // Clear architect rules and reopen -> stays empty (no automatic reapplication), archive kept.
-        let cleared = reopened.global_rules_patch_state(None, &[role_rules(MemberRole::Architect, "")]).unwrap();
+        let cleared = reopened.global_rules_patch_state(None, &[role_rules(MemberRole::Architect, "")], None).unwrap();
         assert_eq!(cleared.rules.for_role(MemberRole::Architect), ("Be concise.", ""));
         assert_eq!(cleared.architect_archive, Some(archive));
         drop(reopened);
@@ -3419,9 +3470,9 @@ fn global_rules_oe09_one_time_transition_archive_and_idempotent_reopen() {
         drop(ledger);
         let reopened = Ledger::open(&path).unwrap();
         check_recoverable(&reopened, "reopened");
-        reopened.global_rules_patch_state(None, &[role_rules(MemberRole::Architect, "Fresh unified.")]).unwrap();
+        reopened.global_rules_patch_state(None, &[role_rules(MemberRole::Architect, "Fresh unified.")], None).unwrap();
         check_recoverable(&reopened, "after save");
-        reopened.global_rules_patch_state(None, &[role_rules(MemberRole::Architect, "")]).unwrap();
+        reopened.global_rules_patch_state(None, &[role_rules(MemberRole::Architect, "")], None).unwrap();
         drop(reopened);
         let final_store = Ledger::open(&path).unwrap();
         check_recoverable(&final_store, "after clear + reopen");
@@ -3478,8 +3529,8 @@ fn global_rules_oe09_one_time_transition_archive_and_idempotent_reopen() {
             "distinct standalone blocks must produce distinct stored backup records"
         );
         // Reopen, save, clear, and reopen: both stored blocks remain intact and readable.
-        ledger_a.global_rules_patch_state(None, &[role_rules(MemberRole::Architect, "New A.")]).unwrap();
-        ledger_a.global_rules_patch_state(None, &[role_rules(MemberRole::Architect, "")]).unwrap();
+        ledger_a.global_rules_patch_state(None, &[role_rules(MemberRole::Architect, "New A.")], None).unwrap();
+        ledger_a.global_rules_patch_state(None, &[role_rules(MemberRole::Architect, "")], None).unwrap();
         drop(ledger_a);
         let reopened_a = Ledger::open(&path_a).unwrap();
         let final_raw_a = stored_global_rules(&reopened_a);
@@ -3622,7 +3673,7 @@ fn mixed_architect_advisor_store_reopens_every_row_and_state_as_written() {
     };
 
     let store = Ledger::open(&path).unwrap();
-    assert_eq!(SCHEMA_VERSION, 49);
+    assert_eq!(SCHEMA_VERSION, 50);
     let members = store.all_members_in_project(project_id).unwrap();
     assert_eq!(members, written.0);
     for member in &members {
@@ -3737,7 +3788,7 @@ fn global_rules_unusual_and_malformed_shapes_open_cleanly_and_guard_writes() {
         let json = format!(r#"{{"v":1,"architect_merge_archive":{archive_json}}}"#);
         put_raw(&json);
         assert_eq!(ledger.global_rules_state().unwrap().architect_archive, None, "{archive_json}");
-        ledger.global_rules_patch_state(Some("Be brief."), &[]).unwrap();
+        ledger.global_rules_patch_state(Some("Be brief."), &[], None).unwrap();
         assert_eq!(
             stored_global_rules(&ledger)["architect_merge_archive"],
             serde_json::from_str::<serde_json::Value>(archive_json).unwrap(),
@@ -3747,21 +3798,28 @@ fn global_rules_unusual_and_malformed_shapes_open_cleanly_and_guard_writes() {
 
     // Non-string `roles.architect` or `all` is refused with `RulesRepairRequired` without mutation;
     // unrelated roles still save cleanly.
+    let bad_coordinator = r#"{"v":1,"consensus_coordinator":7}"#;
+    put_raw(bad_coordinator);
+    let err = ledger.global_rules_patch_state(None, &[], Some("Quote each position.")).unwrap_err();
+    assert!(matches!(&err, LedgerError::RulesRepairRequired(why) if why.contains("`consensus_coordinator`")), "{err}");
+    assert_eq!(raw_string(&ledger), bad_coordinator);
     let bad_arch = r#"{"v":1,"roles":{"architect":{"bad":1},"worker":"Run tests."}}"#;
     put_raw(bad_arch);
     for (all, arch_text) in [(None, "Unified."), (None, ""), (Some("Be brief."), "Unified.")] {
-        let err = ledger.global_rules_patch_state(all, &[role_rules(MemberRole::Architect, arch_text)]).unwrap_err();
+        let err =
+            ledger.global_rules_patch_state(all, &[role_rules(MemberRole::Architect, arch_text)], None).unwrap_err();
         assert!(matches!(err, LedgerError::RulesRepairRequired(_)), "{err:?}");
         assert_eq!(raw_string(&ledger), bad_arch);
     }
-    ledger.global_rules_patch_state(Some("Shared."), &[role_rules(MemberRole::Worker, "Check tests.")]).unwrap();
+    ledger.global_rules_patch_state(Some("Shared."), &[role_rules(MemberRole::Worker, "Check tests.")], None).unwrap();
     assert_eq!(stored_global_rules(&ledger)["roles"]["architect"], serde_json::json!({"bad": 1}));
 
     // Non-object `roles` or root refuses patch and leaves row untouched.
     for json in [r#"{"v":1,"roles":"architect"}"#, "[1,2]"] {
         put_raw(json);
-        let err =
-            ledger.global_rules_patch_state(Some("x"), &[role_rules(MemberRole::Worker, "Run tests.")]).unwrap_err();
+        let err = ledger
+            .global_rules_patch_state(Some("x"), &[role_rules(MemberRole::Worker, "Run tests.")], None)
+            .unwrap_err();
         assert!(err.to_string().contains("left as it is"), "{err}");
         assert_eq!(raw_string(&ledger), json);
     }
@@ -4502,7 +4560,7 @@ fn native_specs_crud_isolation_criteria_recheck_links_pause_wins_and_cleanup() {
 }
 
 #[test]
-fn quota_thresholds_are_sorted_independent_and_persistent_on_schema_49() {
+fn quota_thresholds_are_sorted_independent_and_persistent_on_schema_50() {
     use cf_proto::QuotaThresholdRule;
 
     let tmp = tempfile::tempdir().unwrap();
@@ -4529,8 +4587,8 @@ fn quota_thresholds_are_sorted_independent_and_persistent_on_schema_49() {
     }
     let store = Ledger::open(&path).unwrap();
     assert_eq!(store.quota_thresholds().unwrap(), [home, work]);
-    assert_eq!(SCHEMA_VERSION, 49);
-    assert_eq!(store.conn().query_row("PRAGMA user_version", [], |row| row.get::<_, i64>(0)).unwrap(), 49);
+    assert_eq!(SCHEMA_VERSION, 50);
+    assert_eq!(store.conn().query_row("PRAGMA user_version", [], |row| row.get::<_, i64>(0)).unwrap(), 50);
 }
 
 #[test]
@@ -6372,4 +6430,212 @@ mod member_retries {
         l.project_auto_quota_recovery(1, false).unwrap();
         assert_eq!(l.member_block(id).unwrap().unwrap().scheduled.unwrap().source, RetrySource::Provider);
     }
+}
+
+/// A Counsel of the project's, and a round it answered that takes up an earlier one.
+fn a_consensus_round(store: &Ledger, project_id: i64, pass: &str) -> (ConsensusRound, Member) {
+    let counsel = store.member_add(&member(project_id, "c1", MemberRole::Counsel, pass), 1).unwrap();
+    let first = store.consensus_round_add(&new_round(project_id, ConsensusRoundState::Closed), 1).unwrap();
+    let new =
+        NewConsensusRound { parent_round_id: Some(first.id), ..new_round(project_id, ConsensusRoundState::Active) };
+    let round = store.consensus_round_add(&new, 2).unwrap();
+    store.consensus_participant_set(&asked(round.id, counsel.id), 2).unwrap();
+    store.consensus_entry_add(round.id, counsel.id, 1, ConsensusEntryKind::Position, "SQLite.", 3).unwrap();
+    (round, counsel)
+}
+
+fn new_round<'a>(project_id: i64, state: ConsensusRoundState) -> NewConsensusRound<'a> {
+    NewConsensusRound {
+        project_id,
+        title: "Store",
+        question: "SQLite or files?",
+        context: "",
+        state,
+        parent_round_id: None,
+    }
+}
+
+/// A participant that owes a reply to what it was just asked.
+fn asked(round_id: i64, member_id: i64) -> ConsensusParticipant {
+    ConsensusParticipant {
+        round_id,
+        member_id,
+        role: ConsensusParticipantRole::Targeted,
+        status: ConsensusParticipantStatus::Pending,
+        seen_version: 0,
+        asked_kind: Some(ConsensusEntryKind::Position),
+        asked_prompt: None,
+        asked_message_id: Some(1),
+        prompt_read: false,
+        nudged: false,
+        skip_told: false,
+    }
+}
+
+#[test]
+fn only_a_counsel_has_a_consensus_mark_and_a_project_has_one_coordinator() {
+    let store = Ledger::in_memory().unwrap();
+    let project = store.project_add("one", "One", "/one", 1).unwrap().id;
+    let other = store.project_add("two", "Two", "/two", 1).unwrap().id;
+    let add = |project, name, role, pass| store.member_add(&member(project, name, role, pass), 1).unwrap();
+    let (co, c1) = (add(project, "co", MemberRole::Counsel, "p-1"), add(project, "c1", MemberRole::Counsel, "p-2"));
+    let chief = add(project, "chief", MemberRole::Chief, "p-3");
+    let worker = add(project, "w1", MemberRole::Worker, "p-4");
+    let marks = |id| {
+        let member = store.member(id).unwrap().unwrap();
+        (member.is_consensus_coordinator, member.in_consensus)
+    };
+    let refused = |id, coordinator, in_consensus| {
+        let before = marks(id);
+        let why = store.member_set_consensus(id, coordinator, in_consensus).unwrap_err();
+        assert!(matches!(why, LedgerError::ConsensusMember(_)), "{why:?}");
+        assert_eq!(marks(id), before);
+        why.to_string()
+    };
+    assert_eq!(marks(co.id), (false, false));
+    for id in [chief.id, worker.id] {
+        assert!(refused(id, true, false).contains("only a Counsel"));
+        assert!(refused(id, false, true).contains("only a Counsel"));
+        store.member_set_consensus(id, false, false).unwrap();
+    }
+    assert!(refused(co.id, true, true).contains("takes no part"));
+
+    store.member_set_consensus(co.id, true, false).unwrap();
+    store.member_set_consensus(co.id, true, false).unwrap();
+    store.member_set_consensus(c1.id, false, true).unwrap();
+    assert_eq!((marks(co.id), marks(c1.id)), ((true, false), (false, true)));
+    assert!(refused(c1.id, true, false).contains("already has a Consensus Coordinator"));
+    // The store itself holds a project to one, whoever writes the mark.
+    let by_hand =
+        |id: i64| store.exec("UPDATE members SET is_consensus_coordinator = 1, in_consensus = 0 WHERE id = ?1", [id]);
+    assert!(by_hand(c1.id).is_err());
+    // Nor does it take a mark that is no Counsel's, or both, or neither yes nor no.
+    for wrong in ["in_consensus = 2", "is_consensus_coordinator = 2", "role = 'worker'"] {
+        assert!(store.exec(&format!("UPDATE members SET {wrong} WHERE id = ?1"), [c1.id]).is_err(), "{wrong}");
+    }
+    assert!(store.exec("UPDATE members SET in_consensus = 1 WHERE id = ?1", [co.id]).is_err());
+    assert!(by_hand(add(other, "chief", MemberRole::Chief, "p-7").id).is_err());
+    assert!(store.exec("UPDATE members SET in_consensus = 1 WHERE id = ?1", [worker.id]).is_err());
+    // Another project has its own.
+    let theirs = add(other, "co", MemberRole::Counsel, "p-5");
+    store.member_set_consensus(theirs.id, true, false).unwrap();
+
+    // One that left holds the place no more, and comes back with neither mark.
+    store.member_leave(co.id, 5).unwrap();
+    assert!(store.member_set_consensus(co.id, true, false).is_err());
+    store.member_set_consensus(c1.id, true, false).unwrap();
+    assert_eq!(add(project, "co", MemberRole::Counsel, "p-6").id, co.id);
+    assert_eq!((marks(co.id), marks(c1.id)), ((false, false), (true, false)));
+}
+
+#[test]
+fn a_project_has_one_active_round_and_numbers_each_in_turn() {
+    use ConsensusRoundState::{Active, Closed, Noted, Superseded};
+
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("board.sqlite3");
+    let store = Ledger::open(&path).unwrap();
+    let project = store.project_add("one", "One", "/one", 1).unwrap().id;
+    let other = store.project_add("two", "Two", "/two", 1).unwrap().id;
+    let mut a = store.consensus_round_add(&new_round(project, Active), 10).unwrap();
+    assert_eq!((a.number, a.version, a.followup_count, a.state), (1, 1, 0, Active));
+    assert_eq!((a.opened_at_ms, &a.synthesis, a.closed_at_ms, a.created_at_ms), (None, &None, None, 10));
+
+    // Another topic is noted beside it, and cannot be active while it is.
+    let mut b = store.consensus_round_add(&new_round(project, Noted), 11).unwrap();
+    assert_eq!((b.number, b.state), (2, Noted));
+    let second = store.consensus_round_add(&new_round(project, Active), 12).unwrap_err();
+    assert!(matches!(second, LedgerError::ConsensusRoundActive), "{second:?}");
+    b.state = Active;
+    assert!(matches!(store.consensus_round_update(&b, 12), Err(LedgerError::ConsensusRoundActive)));
+    assert_eq!(store.consensus_round_active(project).unwrap(), Some(a.clone()));
+    // Each project has its own numbers and its own active round.
+    assert_eq!(store.consensus_round_add(&new_round(other, Active), 12).unwrap().number, 1);
+
+    // Leaving one for the other is one change.
+    a.state = Superseded;
+    a.closed_at_ms = Some(20);
+    b.parent_round_id = Some(a.id);
+    store
+        .atomic(|| {
+            store.consensus_round_update(&a, 20)?;
+            store.consensus_round_update(&b, 20)
+        })
+        .unwrap();
+    // An amendment, the opening and the close are kept over a restart.
+    b = ConsensusRound {
+        context: "It is one file.".to_owned(),
+        version: 2,
+        followup_count: 1,
+        opened_at_ms: Some(30),
+        last_delivered_entry_id: 7,
+        synthesis: Some("SQLite, 3 of 3.".to_owned()),
+        state: Closed,
+        closed_at_ms: Some(31),
+        ..b
+    };
+    store.consensus_round_update(&b, 31).unwrap();
+    drop(store);
+    let store = Ledger::open(&path).unwrap();
+    let (a, b) = (ConsensusRound { updated_at_ms: 20, ..a }, ConsensusRound { updated_at_ms: 31, ..b });
+    assert_eq!(store.consensus_rounds(project).unwrap(), [a, b.clone()]);
+    assert_eq!(store.consensus_round_numbered(project, 2).unwrap(), Some(b));
+    assert_eq!(store.consensus_round_numbered(project, 3).unwrap(), None);
+    assert_eq!(store.consensus_round_active(project).unwrap(), None);
+    assert_eq!(store.consensus_round_add(&new_round(project, Active), 40).unwrap().number, 3);
+    assert!(store.exec("UPDATE consensus_rounds SET state = 'open'", []).is_err());
+}
+
+#[test]
+fn a_round_keeps_who_took_part_as_it_started_and_what_they_wrote() {
+    let store = Ledger::in_memory().unwrap();
+    let project = store.project_add("one", "One", "/one", 1).unwrap().id;
+    let (round, c1) = a_consensus_round(&store, project, "p-1");
+    let c2 = store.member_add(&member(project, "c2", MemberRole::Counsel, "p-2"), 1).unwrap();
+    let watches = ConsensusParticipant {
+        role: ConsensusParticipantRole::Observer,
+        status: ConsensusParticipantStatus::Observer,
+        asked_kind: None,
+        asked_message_id: None,
+        ..asked(round.id, c2.id)
+    };
+    store.consensus_participant_set(&watches, 3).unwrap();
+    let answered = ConsensusParticipant {
+        status: ConsensusParticipantStatus::Answered,
+        seen_version: 1,
+        asked_kind: Some(ConsensusEntryKind::Verification),
+        asked_prompt: Some("Files lock.".to_owned()),
+        asked_message_id: Some(9),
+        prompt_read: true,
+        nudged: true,
+        skip_told: true,
+        ..asked(round.id, c1.id)
+    };
+    store.consensus_participant_set(&answered, 4).unwrap();
+    assert_eq!(store.consensus_participants(round.id).unwrap(), [answered.clone(), watches]);
+    assert_eq!(store.consensus_participant(round.id, c1.id).unwrap(), Some(answered));
+
+    // One that joins the group later takes no part in it, and can write nothing on it.
+    let late = store.member_add(&member(project, "c3", MemberRole::Counsel, "p-3"), 5).unwrap();
+    store.member_set_consensus(late.id, false, true).unwrap();
+    assert_eq!(store.consensus_participant(round.id, late.id).unwrap(), None);
+    let write = |member, version, kind, body| store.consensus_entry_add(round.id, member, version, kind, body, 6);
+    assert!(write(late.id, 1, ConsensusEntryKind::Position, "Me too.").is_err());
+    write(c1.id, 1, ConsensusEntryKind::Clarification, "How large?").unwrap();
+    let last = write(c1.id, 2, ConsensusEntryKind::Followup, "Still SQLite.").unwrap();
+    let entries = store.consensus_entries(round.id).unwrap();
+    assert_eq!(
+        entries.iter().map(|one| (one.version, one.kind, one.body.as_str())).collect::<Vec<_>>(),
+        [
+            (1, ConsensusEntryKind::Position, "SQLite."),
+            (1, ConsensusEntryKind::Clarification, "How large?"),
+            (2, ConsensusEntryKind::Followup, "Still SQLite."),
+        ]
+    );
+    assert_eq!(entries.last(), Some(&last));
+
+    // Leaving the team takes nothing off a round.
+    store.member_leave(c1.id, 7).unwrap();
+    assert_eq!(store.consensus_entries(round.id).unwrap(), entries);
+    assert_eq!(store.consensus_participants(round.id).unwrap().len(), 2);
 }

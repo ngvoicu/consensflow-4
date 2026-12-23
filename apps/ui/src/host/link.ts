@@ -81,6 +81,7 @@ const DURABLE_BOARD_MUTATIONS = new Set([
   "globalRulesSet",
   "defaultTeamSet",
   "teamApplyDefault",
+  "defaultCounselSet",
   "memberAdd",
   "membersAdd",
   "memberSwitch",
@@ -91,6 +92,7 @@ const DURABLE_BOARD_MUTATIONS = new Set([
   "memberRemove",
   "memberChange",
   "memberTier",
+  "memberConsensusSet",
   "taskNew",
   "taskAssign",
   "taskEdit",
@@ -119,6 +121,14 @@ const DURABLE_BOARD_MUTATIONS = new Set([
   "nativeSpecUnlinkTask",
   "nativeSpecLinkMemory",
   "nativeSpecUnlinkMemory",
+  "consensusAsk",
+  "consensusAmend",
+  "consensusNote",
+  "consensusClose",
+  "consensusReply",
+  "consensusClarify",
+  "consensusSkip",
+  "consensusSummarizeNow",
 ]);
 
 /**

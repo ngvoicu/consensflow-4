@@ -1,5 +1,7 @@
 pub mod board;
 pub mod capabilities;
+pub mod consensus;
+pub mod default_counsel;
 pub mod desktop;
 pub mod host;
 pub mod lease;
@@ -26,6 +28,11 @@ pub use capabilities::{
     HarnessNativeSource, HostCapabilitiesSettings, HostCapabilitiesView, NativeConfigSource, NativeSourceKind,
     NativeSwitchBehavior, PersistentBrowserKind,
 };
+pub use consensus::{
+    ConsensusCallKind, ConsensusEntryKind, ConsensusEntryView, ConsensusParticipantLiveState, ConsensusParticipantRole,
+    ConsensusParticipantStatus, ConsensusParticipantView, ConsensusRoundState, ConsensusRoundView, ConsensusView,
+};
+pub use default_counsel::{DefaultCoordinatorSpec, DefaultCounsel, DefaultCounselSpec};
 pub use desktop::{
     DesktopActionDisposition, DesktopAppView, DesktopAvailability, DesktopChord, DesktopErrorCode, DesktopFrame,
     DesktopGesture, DesktopImage, DesktopImageMime, DesktopKey, DesktopModifier, DesktopNodeView, DesktopOp,
@@ -38,9 +45,9 @@ pub use desktop::{
 pub use host::{
     negotiate_protocol, FsEntry, FsRoot, HostErrorCode, HostEvent, HostRequest, HostResponse, PaneSummary, SessionMode,
     UpdateBlocker, BROWSER_USE_CAPABILITY, COMPUTER_USE_CAPABILITY, COMPUTER_USE_EXTENDED_CAPABILITY,
-    CONTINUE_SESSION_ID_CAPABILITY, HOST_CAPABILITIES_CAPABILITY, MAX_FRAME_BYTES, MIN_PROTOCOL_VERSION,
-    NATIVE_SPECS_CAPABILITY, PROJECT_MEMORY_CAPABILITY, PROTOCOL_VERSION, QUOTA_THRESHOLDS_CAPABILITY,
-    REPLAY_CHUNK_BYTES, TASK_CHECKS_CAPABILITY, TASK_SPEC_LINKS_CAPABILITY,
+    CONSENSUS_GROUP_CAPABILITY, CONTINUE_SESSION_ID_CAPABILITY, HOST_CAPABILITIES_CAPABILITY, MAX_FRAME_BYTES,
+    MIN_PROTOCOL_VERSION, NATIVE_SPECS_CAPABILITY, PROJECT_MEMORY_CAPABILITY, PROTOCOL_VERSION,
+    QUOTA_THRESHOLDS_CAPABILITY, REPLAY_CHUNK_BYTES, TASK_CHECKS_CAPABILITY, TASK_SPEC_LINKS_CAPABILITY,
 };
 pub use lease::{DesktopLeaseHolder, DesktopLeaseSnapshot, DesktopLeaseState, DesktopLeaseWaiter};
 pub use memory::{
@@ -56,7 +63,8 @@ pub use quota::{
     QuotaStatusView, QuotaSupportKind, QuotaThresholdRule, QuotaWindowView,
 };
 pub use rules::{
-    check_rules_block, GlobalRules, GlobalRulesView, RoleRules, RoleRulesArchive, GLOBAL_RULES_BLOCK_MAX_BYTES,
+    check_rules_block, GlobalRules, GlobalRulesView, RoleRules, RoleRulesArchive, CONSENSUS_COORDINATOR,
+    GLOBAL_RULES_BLOCK_MAX_BYTES,
 };
 pub use specs::{
     check_native_spec_slug, check_specs_folder, AppSpecs, BundledSpecVariant, BundledSpecmint, EffectiveSpecs,

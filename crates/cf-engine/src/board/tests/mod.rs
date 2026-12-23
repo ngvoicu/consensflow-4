@@ -13,6 +13,8 @@ use super::*;
 
 mod architect_advisor_merge;
 mod blocks;
+mod consensus;
+mod consensus_rounds;
 mod default_team;
 mod delivery;
 mod inspection;
@@ -48,6 +50,8 @@ fn spec(name: &str, role: MemberRole) -> MemberSpec {
         read: None,
         args: Vec::new(),
         tier: None,
+        is_consensus_coordinator: false,
+        in_consensus: false,
     }
 }
 

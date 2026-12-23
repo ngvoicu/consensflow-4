@@ -3,11 +3,11 @@
 use std::path::{Path, PathBuf};
 
 use cf_proto::{
-    BoardCall, BoardTaskFilter, BrowserAction, BrowserTarget, DesktopOp, MemberRole, MemoryContribution, MemoryKind,
-    MemoryLimitation, MemoryTopic, MemoryVerdict, RetryKey, TaskOutcome, Tier,
+    BoardCall, BoardTaskFilter, BrowserAction, BrowserTarget, ConsensusCallKind, DesktopOp, MemberRole,
+    MemoryContribution, MemoryKind, MemoryLimitation, MemoryTopic, MemoryVerdict, RetryKey, TaskOutcome, Tier,
 };
 
-use crate::{browser_cmd, desktop_cmd, specs_cmd};
+use crate::{browser_cmd, consensus_cmd, desktop_cmd, specs_cmd};
 
 pub const USAGE: &str = "\
 cf4: the ConsensFlow board from the command line
@@ -250,7 +250,8 @@ You only, from a terminal of your own
   cf4 project remove                  remove the project from ConsensFlow (keeps folder on disk)
   cf4 specs tree                      list files inside this project's specs folder
   cf4 rules [show [<all|role>]]       your global rules for every project on this host: one block
-                                      for all roles and one for each role, each at most 2500 bytes;
+                                      for all roles, one for each role and one for the Consensus
+                                      Coordinator (consensus-coordinator), each at most 2500 bytes;
                                       each team member reads its two with its role brief
   cf4 rules set <all|role> (\"<text>\"|-|--file <path>)
                                       set one block; a running Chief or Counsel is told to
@@ -290,6 +291,12 @@ You only, from a terminal of your own
                                       handle implementation.
                                       All six task-taking roles use the same model, effort and
                                       tier options. The default work tier is standard
+                                      --in-consensus adds a Counsel that takes part in the
+                                      Consensus Group; --coordinator adds the group's one
+                                      Consensus Coordinator, beside your Counsels
+  cf4 team consensus <name> on|off    whether a Counsel takes part in the Consensus Group, from
+                                      the next round. What you discussed with it privately may
+                                      show in what it replies there
   cf4 team tier <name> <tier>         a member's work tier, from now; a role and tier holds up
                                       to 5 independent members
   cf4 team remove <name>              remove Counsel or a task-taking member with no active
@@ -301,6 +308,14 @@ You only, from a terminal of your own
                                       Chief's or a Counsel's terminal is started again on its
                                       conversation, on the new model, once it is at rest. Another
                                       harness for either is a Switch
+  cf4 consensus list                  the Consensus Group's rounds and noted topics
+  cf4 consensus show [<n>]            one round: its question, who replied, what is open of it and
+                                      its synthesis; the active one when no number is given
+  cf4 consensus skip <name> [--round <n>]
+                                      go on without one Counsel that has not replied; the others
+                                      are still awaited
+  cf4 consensus summarize-now [--round <n>]
+                                      go on with what came in: everybody still awaited is skipped
   cf4 history --message <m-n> [--of <name>]
                                       read one board message in full (Counsel and the user may
                                       omit --of for any permitted project log message)
@@ -478,12 +493,13 @@ impl Command {
     }
 }
 
-/// One block of the person's global rules, as `cf4 rules` names it: `all`, for every role, or a
-/// role's word.
+/// One block of the person's global rules, as `cf4 rules` names it: `all`, for every role, a role's
+/// word, or the Consensus Coordinator's.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RulesBlock {
     All,
     Role(MemberRole),
+    ConsensusCoordinator,
 }
 
 impl RulesBlock {
@@ -492,9 +508,16 @@ impl RulesBlock {
         if word == "all" {
             return Ok(Self::All);
         }
+        if word == cf_proto::CONSENSUS_COORDINATOR {
+            return Ok(Self::ConsensusCoordinator);
+        }
         selectable_role(word, || {
             let words: Vec<&str> = MemberRole::ALL.iter().map(|role| role.word()).collect();
-            format!("global rules are for all or one role: all, {}; not {word:?}", words.join(", "))
+            format!(
+                "global rules are for all or one role: all, {}, {}; not {word:?}",
+                words.join(", "),
+                cf_proto::CONSENSUS_COORDINATOR
+            )
         })
         .map(Self::Role)
     }
@@ -504,27 +527,28 @@ impl RulesBlock {
         match self {
             Self::All => "all",
             Self::Role(role) => role.word(),
+            Self::ConsensusCoordinator => cf_proto::CONSENSUS_COORDINATOR,
         }
     }
 
     /// The call that sets this block alone to `text` (empty clears it).
     pub fn set(self, text: String) -> BoardCall {
+        let (mut all, mut roles, mut consensus_coordinator) = (None, Vec::new(), None);
         match self {
-            Self::All => BoardCall::GlobalRulesSet { all: Some(text), roles: Vec::new() },
-            Self::Role(role) => {
-                BoardCall::GlobalRulesSet { all: None, roles: vec![cf_proto::RoleRules { role, text }] }
-            }
+            Self::All => all = Some(text),
+            Self::Role(role) => roles.push(cf_proto::RoleRules { role, text }),
+            Self::ConsensusCoordinator => consensus_coordinator = Some(text),
         }
+        BoardCall::GlobalRulesSet { all, roles, consensus_coordinator }
     }
 
     /// The one block `call` sets, when it sets one alone.
     pub fn set_by(call: &BoardCall) -> Option<Self> {
-        match call {
-            BoardCall::GlobalRulesSet { all: Some(_), roles } if roles.is_empty() => Some(Self::All),
-            BoardCall::GlobalRulesSet { all: None, roles } => match roles.as_slice() {
-                [one] => Some(Self::Role(one.role)),
-                _ => None,
-            },
+        let BoardCall::GlobalRulesSet { all, roles, consensus_coordinator } = call else { return None };
+        match (all, roles.as_slice(), consensus_coordinator) {
+            (Some(_), [], None) => Some(Self::All),
+            (None, [one], None) => Some(Self::Role(one.role)),
+            (None, [], Some(_)) => Some(Self::ConsensusCoordinator),
             _ => None,
         }
     }
@@ -534,6 +558,7 @@ impl RulesBlock {
         match self {
             Self::All => &rules.all,
             Self::Role(role) => rules.for_role(role).1,
+            Self::ConsensusCoordinator => &rules.consensus_coordinator,
         }
     }
 
@@ -544,7 +569,7 @@ impl RulesBlock {
     pub fn checked_text(self, raw: &str) -> Result<String, String> {
         let whose = match self {
             Self::All => "all roles",
-            Self::Role(role) => role.word(),
+            Self::Role(_) | Self::ConsensusCoordinator => self.word(),
         };
         let text = cf_proto::check_rules_block(raw).map_err(|why| format!("Rules for {whose}: {why}"))?;
         if text.is_empty() {
@@ -724,9 +749,22 @@ fn shape_of(verb: &[&str]) -> Shape {
             switches: &["--new"],
             ..Shape::default()
         },
-        ["team", "add"] => {
-            Shape { values: &["--role", "--tier", "--harness", "--model", "--effort"], ..Shape::default() }
+        ["team", "add"] => Shape {
+            values: &["--role", "--tier", "--harness", "--model", "--effort"],
+            switches: &["--coordinator", "--in-consensus"],
+            ..Shape::default()
+        },
+        ["consensus", "ask"] => Shape {
+            values: &["--title", "--context", "--to", "--round", "--parent", "--file"],
+            switches: &["--followup", "--verify", "--replace"],
+            text_from: Some(2),
+            ..Shape::default()
+        },
+        ["consensus", "note"] => Shape { values: &["--question", "--context"], ..Shape::default() },
+        ["consensus", "amend" | "close" | "reply" | "clarify"] => {
+            Shape { values: &["--round", "--file"], text_from: Some(2), ..Shape::default() }
         }
+        ["consensus", "skip" | "summarize-now"] => Shape { values: &["--round"], ..Shape::default() },
         ["team", "change"] => Shape { values: &["--harness", "--model", "--effort", "--name"], ..Shape::default() },
         ["team", "retry" | "retry-cancel" | "verify-access"] => {
             Shape { values: &["--incident", "--version"], ..Shape::default() }
@@ -1092,7 +1130,7 @@ impl Line {
     /// the command's name. Never run as the command with "--help" for its text.
     fn asks_for_help(&self) -> bool {
         let named = match self.words.first().map(String::as_str) {
-            Some("project" | "team" | "task" | "host" | "memory" | "spec" | "browser" | "desktop") => 2,
+            Some("project" | "team" | "task" | "host" | "memory" | "spec" | "consensus" | "browser" | "desktop") => 2,
             _ => 1,
         };
         self.help
@@ -1163,6 +1201,26 @@ fn parse_text_or_source(
     } else {
         Ok((combined.join(" "), None))
     }
+}
+
+/// The text of a `cf4 consensus` command: the words after its verb, `-` or `--file`.
+fn consensus_text(
+    line: &mut Line,
+    after: &[String],
+    what: &str,
+    required: bool,
+) -> Result<(String, Option<TextSource>), String> {
+    let file = line.option("--file");
+    parse_text_or_source(line.words.get(2..).unwrap_or(&[]), after, file, what, required)
+}
+
+/// The round an option of a `cf4 consensus` command names.
+fn consensus_round(line: &mut Line, option: &str) -> Result<Option<u32>, String> {
+    line.option(option).map(|raw| consensus_cmd::round_of(&raw)).transpose()
+}
+
+fn some_text(text: String) -> Option<String> {
+    (!text.trim().is_empty()).then_some(text)
 }
 
 /// A command's text given with `flag`: inline, from stdin (`flag -`), or from `--file <path>`;
@@ -1756,7 +1814,13 @@ pub(crate) fn parse_for(args: &[String], cwd: &Path, member: bool) -> Result<Inv
             Command::ProjectAdd { dir, name, new_project, harness, model, effort, chief_name, chief_args: after }
         }
         ["team", "add"] => {
-            let role = role_of(line.option("--role"))?;
+            let is_consensus_coordinator = line.switch("--coordinator");
+            let in_consensus = line.switch("--in-consensus");
+            let role = match line.option("--role") {
+                // Only a Counsel has a place in the Consensus Group.
+                None if is_consensus_coordinator || in_consensus => MemberRole::Counsel,
+                role => role_of(role)?,
+            };
             let tier = tier_of(line.option("--tier"))?;
             let harness =
                 line.option("--harness").ok_or("say which harness the team member runs: --harness <harness>")?;
@@ -1775,8 +1839,90 @@ pub(crate) fn parse_for(args: &[String], cwd: &Path, member: bool) -> Result<Inv
                 // Checked against a read of the harness's models the host makes for it.
                 read: None,
                 args: after,
+                is_consensus_coordinator,
+                in_consensus,
             })
         }
+        ["team", "consensus"] => {
+            no_more(&all, 4, &written)?;
+            let name = one(&all, 2, "the Counsel's name")?.to_owned();
+            let in_consensus = match one(&all, 3, "on or off")? {
+                "on" => true,
+                "off" => false,
+                other => return Err(format!("a Counsel's part in the Consensus Group is on or off, not {other}")),
+            };
+            Command::Call(BoardCall::MemberConsensusSet { name, in_consensus })
+        }
+        ["consensus", "ask"] => {
+            let kind = match (line.switch("--followup"), line.switch("--verify")) {
+                (false, false) => ConsensusCallKind::First,
+                (true, false) => ConsensusCallKind::Followup,
+                (false, true) => ConsensusCallKind::Verify,
+                (true, true) => return Err("choose one of --followup or --verify".to_owned()),
+            };
+            let (question, src) = consensus_text(&mut line, &after, "the question", false)?;
+            text_source = src;
+            Command::Call(BoardCall::ConsensusAsk {
+                kind,
+                round: consensus_round(&mut line, "--round")?,
+                title: line.option("--title"),
+                question: some_text(question),
+                context: line.option("--context"),
+                to: line
+                    .option("--to")
+                    .map(|names| names.split(',').map(|name| name.trim().to_owned()).collect())
+                    .unwrap_or_default(),
+                parent: consensus_round(&mut line, "--parent")?,
+                replace: line.switch("--replace"),
+            })
+        }
+        ["consensus", "amend"] => {
+            let (body, src) = consensus_text(&mut line, &after, "the amendment", true)?;
+            text_source = src;
+            Command::Call(BoardCall::ConsensusAmend { round: consensus_round(&mut line, "--round")?, body })
+        }
+        ["consensus", "note"] => {
+            let title = text_of(all.get(2..).unwrap_or(&[]), "the title")?;
+            let question = line.option("--question").ok_or("say what question to note: --question \"<question>\"")?;
+            Command::Call(BoardCall::ConsensusNote { title, question, context: line.option("--context") })
+        }
+        ["consensus", "close"] => {
+            let (synthesis, src) = consensus_text(&mut line, &after, "the synthesis", false)?;
+            text_source = src;
+            Command::Call(BoardCall::ConsensusClose {
+                round: consensus_round(&mut line, "--round")?,
+                synthesis: some_text(synthesis),
+            })
+        }
+        ["consensus", "list"] => {
+            no_more(&all, 2, &written)?;
+            Command::Call(BoardCall::ConsensusList)
+        }
+        ["consensus", "show"] => {
+            no_more(&all, 3, &written)?;
+            let round = all.get(2).map(|raw| consensus_cmd::round_of(raw)).transpose()?;
+            Command::Call(BoardCall::ConsensusShow { round })
+        }
+        ["consensus", "reply"] => {
+            let (body, src) = consensus_text(&mut line, &after, "the reply", true)?;
+            text_source = src;
+            Command::Call(BoardCall::ConsensusReply { round: consensus_round(&mut line, "--round")?, body })
+        }
+        ["consensus", "clarify"] => {
+            let (body, src) = consensus_text(&mut line, &after, "the question", true)?;
+            text_source = src;
+            Command::Call(BoardCall::ConsensusClarify { round: consensus_round(&mut line, "--round")?, body })
+        }
+        ["consensus", "skip"] => {
+            no_more(&all, 3, &written)?;
+            let member = one(&all, 2, "who to go on without")?.trim_start_matches('@').to_owned();
+            Command::Call(BoardCall::ConsensusSkip { round: consensus_round(&mut line, "--round")?, member })
+        }
+        ["consensus", "summarize-now"] => {
+            no_more(&all, 2, &written)?;
+            Command::Call(BoardCall::ConsensusSummarizeNow { round: consensus_round(&mut line, "--round")? })
+        }
+        ["consensus", ..] => return Err(format!("cf4 consensus takes one of: {}", consensus_cmd::COMMANDS)),
         ["project", "rename"] => {
             Command::Call(BoardCall::ProjectRename { name: text_of(all.get(2..).unwrap_or(&[]), "the name")? })
         }
@@ -3093,12 +3239,28 @@ mod tests {
                 effort: None,
                 read: None,
                 args: vec!["--no-session".to_owned(), "--thinking".to_owned(), "off".to_owned()],
+                is_consensus_coordinator: false,
+                in_consensus: false,
             }
         );
         assert!(matches!(
             call(&["team", "add", "chief", "--role", "chief", "--harness", "pi"]),
             BoardCall::MemberAdd { role: MemberRole::Chief, .. }
         ));
+        for (switch, coordinator, taking_part) in [("--coordinator", true, false), ("--in-consensus", false, true)] {
+            let BoardCall::MemberAdd { role, is_consensus_coordinator, in_consensus, .. } =
+                call(&["team", "add", "c1", "--harness", "pi", switch])
+            else {
+                panic!("{switch}")
+            };
+            assert_eq!((role, is_consensus_coordinator, in_consensus), (MemberRole::Counsel, coordinator, taking_part));
+        }
+        for (word, in_consensus) in [("on", true), ("off", false)] {
+            let set = BoardCall::MemberConsensusSet { name: "c1".to_owned(), in_consensus };
+            assert_eq!(call(&["team", "consensus", "c1", word]), set);
+        }
+        assert!(parsed(&["team", "consensus", "c1"]).is_err());
+        assert!(parsed(&["team", "consensus", "c1", "maybe"]).is_err());
         assert!(parsed(&["team", "add", "w1"]).is_err());
         assert!(parsed(&["team", "add", "w1", "--harness", "pi", "--role", "boss"]).is_err());
     }
@@ -3529,6 +3691,7 @@ mod tests {
         let one = |role, text: &str| BoardCall::GlobalRulesSet {
             all: None,
             roles: vec![RoleRules { role, text: text.to_owned() }],
+            consensus_coordinator: None,
         };
         assert_eq!(
             call(&["rules", "set", "worker", "Write", "tests", "first."]),
@@ -3536,12 +3699,20 @@ mod tests {
         );
         assert_eq!(
             call(&["rules", "set", "all", "Be brief."]),
-            BoardCall::GlobalRulesSet { all: Some("Be brief.".to_owned()), roles: Vec::new() }
+            BoardCall::GlobalRulesSet {
+                all: Some("Be brief.".to_owned()),
+                roles: Vec::new(),
+                consensus_coordinator: None,
+            }
         );
         // Text that holds an option's name goes after `--`.
         assert_eq!(
             call(&["rules", "set", "all", "--", "--json", "is", "a", "word"]),
-            BoardCall::GlobalRulesSet { all: Some("--json is a word".to_owned()), roles: Vec::new() }
+            BoardCall::GlobalRulesSet {
+                all: Some("--json is a word".to_owned()),
+                roles: Vec::new(),
+                consensus_coordinator: None,
+            }
         );
         // From stdin, or a file: read and put in its one block as the command runs.
         let stdin = parsed(&["rules", "set", "chief", "-"]).unwrap();
@@ -3555,14 +3726,16 @@ mod tests {
         assert!(parsed(&["rules", "clear", "lead"]).is_err());
         assert_eq!(
             call(&["rules", "clear", "all"]),
-            BoardCall::GlobalRulesSet { all: Some(String::new()), roles: Vec::new() }
+            BoardCall::GlobalRulesSet { all: Some(String::new()), roles: Vec::new(), consensus_coordinator: None }
         );
         // Each block names the one it sets, and what it is called.
-        for block in [RulesBlock::All].into_iter().chain(MemberRole::ALL.map(RulesBlock::Role)) {
+        let standalone = [RulesBlock::All, RulesBlock::ConsensusCoordinator];
+        for block in standalone.into_iter().chain(MemberRole::ALL.map(RulesBlock::Role)) {
             assert_eq!(RulesBlock::from_word(block.word()), Ok(block));
             assert_eq!(RulesBlock::set_by(&block.set("x".to_owned())), Some(block));
         }
-        let words = "all, chief, counsel, worker, frontend, architect, reviewer, tester, designer";
+        let words = "all, chief, counsel, worker, frontend, architect, reviewer, tester, designer, \
+                     consensus-coordinator";
         for (line, said) in [
             (
                 &["rules", "set", "workers", "x"][..],

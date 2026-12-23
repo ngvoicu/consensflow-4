@@ -6,7 +6,7 @@ use rusqlite::Row;
 use crate::{LedgerError, Member, Message, Party, Project, Route, Task};
 
 /// The store's layout as this code reads and writes it, made whole when the store is new.
-pub const SCHEMA_VERSION: i64 = 49;
+pub const SCHEMA_VERSION: i64 = 50;
 
 pub(crate) const SCHEMA: &str = concat!("
 -- A project: a folder the person added. Its short name names it to cf4 and never changes;
@@ -35,7 +35,8 @@ CREATE INDEX projects_dir ON projects (dir);
 -- three: the harness's own. roles: every role it holds, a JSON list, its first its role; a member
 -- that takes tasks holds each at its one tier. Every member is one of its own: several may share a
 -- role and tier. left_at_ms: when the person removed it from the team; its row stays for what it
--- did on the board, and the same name added again brings it back.
+-- did on the board, and the same name added again brings it back. The consensus marks are added
+-- after the rest (upgrades/50.sql).
 CREATE TABLE members (
     id            INTEGER PRIMARY KEY,
     project_id    INTEGER NOT NULL REFERENCES projects(id),
@@ -537,7 +538,7 @@ CREATE TABLE spec_memory_links (
     PRIMARY KEY (spec_id, memory_id)
 );
 CREATE INDEX spec_memory_links_by_memory ON spec_memory_links (memory_id);
-", include_str!("../upgrades/49.sql"));
+", include_str!("../upgrades/49.sql"), include_str!("../upgrades/50.sql"));
 
 /// In `conversations.task_id` and `reminders.task_id`: the member's own, not a task's. Tasks are
 /// numbered from 1.
@@ -549,7 +550,7 @@ pub(crate) const THE_PERSON: i64 = 0;
 pub(crate) const PROJECT_COLS: &str =
     "id, slug, name, dir, description, specs_on, specs_folder, specs_variant, archived_at_ms, created_at_ms, auto_quota_recovery";
 pub(crate) const MEMBER_COLS: &str = "id, project_id, name, role, harness, model, args, pass, stopped, tier, effort, \
-     model_name, roles, left_at_ms";
+     model_name, roles, left_at_ms, is_consensus_coordinator, in_consensus";
 pub(crate) const TASK_COLS: &str =
     "id, project_id, title, brief, state, assignee, result, nudged, told, said, given_by, updated_at_ms, \
      first_given_to, route_role, route_tier, route_asked, lined_seq, \
@@ -703,6 +704,7 @@ pub(crate) fn member_row(row: &Row<'_>) -> Raw<Member> {
     let (effort, model_name) = (row.get(10)?, row.get(11)?);
     let roles: String = row.get(12)?;
     let left_at: Option<i64> = row.get(13)?;
+    let (is_consensus_coordinator, in_consensus) = (row.get(14)?, row.get(15)?);
     Ok((|| {
         Ok(Member {
             id,
@@ -720,6 +722,8 @@ pub(crate) fn member_row(row: &Row<'_>) -> Raw<Member> {
             scope: None,
             roles: roles_from(&roles)?,
             left: left_at.is_some(),
+            is_consensus_coordinator,
+            in_consensus,
         })
     })())
 }
