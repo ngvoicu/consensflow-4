@@ -300,7 +300,7 @@ fn validate_candidate(
     if !verify.status.success() {
         return Err(format!("The update's signature is not valid: {}", output_text(&verify)));
     }
-    cf_host::desktop::agent_desktop::verify_macos_app_agent_desktop_manifest(candidate)?;
+    cf_host::desktop::agent_desktop::verify_macos_app_agent_desktop_manifest_for_update(candidate)?;
     let notices = candidate.join("Contents/Resources/THIRD_PARTY_NOTICES.md");
     if !is_regular_file(&notices) {
         return Err("The update is missing Contents/Resources/THIRD_PARTY_NOTICES.md.".to_owned());
@@ -670,11 +670,19 @@ mod tests {
         sign: bool,
         executables: &'a [&'a str],
         write_agent_desktop_manifest: bool,
+        agent_desktop_manifest_override: Option<serde_json::Value>,
     }
 
     impl<'a> BundleSpec<'a> {
         fn good(version: &'a str) -> Self {
-            Self { id: ID, version, sign: true, executables: &REQUIRED_EXECUTABLES, write_agent_desktop_manifest: true }
+            Self {
+                id: ID,
+                version,
+                sign: true,
+                executables: &REQUIRED_EXECUTABLES,
+                write_agent_desktop_manifest: true,
+                agent_desktop_manifest_override: None,
+            }
         }
     }
 
@@ -683,7 +691,7 @@ mod tests {
         assert!(out.success(), "{program} {args:?}: {}", String::from_utf8_lossy(&out.stderr));
     }
 
-    fn write_ad_manifest_for_bundle(at: &Path) {
+    fn write_ad_manifest_for_bundle(at: &Path, override_json: Option<&serde_json::Value>) {
         let ad = at.join("Contents/MacOS/agent-desktop");
         if !ad.is_file() {
             return;
@@ -691,10 +699,23 @@ mod tests {
         let out = cf_process::Program::new("/usr/bin/shasum").args(["-a", "256"]).arg(&ad).output().unwrap();
         assert!(out.success(), "shasum failed: {}", String::from_utf8_lossy(&out.stderr));
         let sha = String::from_utf8_lossy(&out.stdout).split_whitespace().next().unwrap().to_owned();
-        let manifest = format!(
-            "{{\n  \"schemaVersion\": 1,\n  \"cf4Reviewed\": true,\n  \"macLegacySweepRemoved\": true,\n  \"sha256\": \"{sha}\"\n}}\n"
-        );
-        fs::write(at.join("Contents/Resources/agent-desktop.manifest.json"), manifest).unwrap();
+        let mut manifest = override_json.cloned().unwrap_or_else(|| {
+            serde_json::json!({
+                "schemaVersion": 1,
+                "cf4Reviewed": true,
+                "macLegacySweepRemoved": true,
+                "cf4PatchRevision": cf_host::desktop::agent_desktop::REVIEWED_PATCH_REVISION,
+                "features": cf_host::desktop::agent_desktop::ALL_REVIEWED_FEATURES,
+            })
+        });
+        if manifest.get("sha256").is_none() {
+            manifest["sha256"] = serde_json::Value::String(sha);
+        }
+        fs::write(
+            at.join("Contents/Resources/agent-desktop.manifest.json"),
+            serde_json::to_vec_pretty(&manifest).unwrap(),
+        )
+        .unwrap();
     }
 
     /// A synthetic ad-hoc signed `.app` at `at`: four Mach-O programs (copies of /usr/bin/true),
@@ -737,7 +758,7 @@ mod tests {
                 run_ok(CODESIGN, &[OsStr::new("--remove-signature"), program.as_os_str()]);
             }
             if spec.write_agent_desktop_manifest {
-                write_ad_manifest_for_bundle(at);
+                write_ad_manifest_for_bundle(at, spec.agent_desktop_manifest_override.as_ref());
             }
         } else {
             for name in spec.executables.iter().filter(|n| **n != "cf-desktop") {
@@ -745,7 +766,7 @@ mod tests {
                 run_ok(CODESIGN, &[OsStr::new("--force"), OsStr::new("--sign"), OsStr::new("-"), program.as_os_str()]);
             }
             if spec.write_agent_desktop_manifest {
-                write_ad_manifest_for_bundle(at);
+                write_ad_manifest_for_bundle(at, spec.agent_desktop_manifest_override.as_ref());
             }
             run_ok(CODESIGN, &[OsStr::new("--force"), OsStr::new("--sign"), OsStr::new("-"), at.as_os_str()]);
         }
@@ -954,6 +975,53 @@ mod tests {
             |_| {},
             "Contents/Resources/agent-desktop.manifest.json",
         );
+    }
+
+    #[test]
+    fn an_update_with_a_newer_agent_desktop_patch_revision_and_features_is_accepted() {
+        let s = setup("newer-ad-rev");
+        let spec = BundleSpec {
+            agent_desktop_manifest_override: Some(serde_json::json!({
+                "schemaVersion": 2,
+                "cf4Reviewed": true,
+                "macLegacySweepRemoved": true,
+                "cf4PatchRevision": cf_host::desktop::agent_desktop::REVIEWED_PATCH_REVISION + 1,
+                "features": ["safe-find-stdin", "future-capability"],
+                "extraField": true,
+            })),
+            ..BundleSpec::good("4.0.0-alpha.7")
+        };
+        let archive = make_archive(&s.scratch.0, &spec, |_| {});
+        let swapped = Cell::new(false);
+        let outcome = install_macos_bundle(&request(&s, archive, "4.0.0-alpha.7"), || swapped.set(true)).unwrap();
+        assert!(swapped.get());
+        assert_eq!(outcome.bundle_path, s.installed);
+        assert_eq!(fs::read_to_string(s.installed.join("Contents/Resources/version.txt")).unwrap(), "4.0.0-alpha.7");
+    }
+
+    #[test]
+    fn an_update_with_an_older_agent_desktop_patch_revision_is_refused_before_the_swap() {
+        let downgrade = BundleSpec {
+            agent_desktop_manifest_override: Some(serde_json::json!({
+                "schemaVersion": 1,
+                "cf4Reviewed": true,
+                "macLegacySweepRemoved": true,
+                "cf4PatchRevision": cf_host::desktop::agent_desktop::REVIEWED_PATCH_REVISION - 1,
+                "features": cf_host::desktop::agent_desktop::ALL_REVIEWED_FEATURES,
+            })),
+            ..BundleSpec::good("4.0.0-alpha.7")
+        };
+        assert_refused("downgraded-ad-rev", downgrade, "4.0.0-alpha.7", |_| {}, "older than installed revision");
+
+        let unrevisioned = BundleSpec {
+            agent_desktop_manifest_override: Some(serde_json::json!({
+                "schemaVersion": 1,
+                "cf4Reviewed": true,
+                "macLegacySweepRemoved": true,
+            })),
+            ..BundleSpec::good("4.0.0-alpha.7")
+        };
+        assert_refused("unrevisioned-ad-manifest", unrevisioned, "4.0.0-alpha.7", |_| {}, "missing cf4PatchRevision");
     }
 
     #[test]

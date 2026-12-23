@@ -51,6 +51,7 @@ use super::handles::{
 };
 use super::image as desktop_image;
 use super::policy::{self, HelperFeatures};
+pub use super::policy::{ALL_REVIEWED_FEATURES, REVIEWED_PATCH_REVISION};
 use super::preflight::{probe_os_preflight, PreflightOverride};
 use super::process::{
     ensure_private_dir, spawn_desktop_worker_gated, DesktopSpawnError, DesktopWorkerSpawn, PreReleaseAbort,
@@ -1418,6 +1419,19 @@ fn verify_reviewed_binary(path: &Path, expected_os: &str, require_manifest: bool
     })
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ManifestPolicyMode {
+    /// Runtime helper launch and same-release CI archive verification: requires an exact match
+    /// against this build's `REVIEWED_PATCH_REVISION` and reviewed feature set.
+    SameRelease,
+    /// Forward-compatible check used by an older installed macOS app verifying a newer update
+    /// bundle: refuses patch-revision downgrades below this build's `REVIEWED_PATCH_REVISION`,
+    /// enforces exact features when the revision matches this build, and accepts newer patch
+    /// revisions and additive schema versions/features (validated strictly by the new release at
+    /// runtime).
+    UpdateCandidate,
+}
+
 /// Validates raw `agent-desktop.manifest.json` bytes against `expected_binary_sha256` and returns
 /// the lowercase hex SHA-256 of the manifest bytes on success.
 pub fn validate_agent_desktop_manifest_bytes(bytes: &[u8], expected_binary_sha256: &str) -> Result<String, String> {
@@ -1430,14 +1444,62 @@ pub fn validate_agent_desktop_manifest_bytes_for_os(
     bytes: &[u8],
     expected_binary_sha256: &str,
 ) -> Result<String, String> {
+    validate_agent_desktop_manifest_bytes_inner(
+        expected_os,
+        bytes,
+        expected_binary_sha256,
+        ManifestPolicyMode::SameRelease,
+    )
+}
+
+/// Forward-compatible variant of [`validate_agent_desktop_manifest_bytes_for_os`] for an older
+/// installed app verifying a newer update bundle before swapping it into place.
+pub fn validate_agent_desktop_manifest_bytes_for_update(
+    expected_os: &str,
+    bytes: &[u8],
+    expected_binary_sha256: &str,
+) -> Result<String, String> {
+    validate_agent_desktop_manifest_bytes_inner(
+        expected_os,
+        bytes,
+        expected_binary_sha256,
+        ManifestPolicyMode::UpdateCandidate,
+    )
+}
+
+fn valid_future_feature_list(features: &[String]) -> bool {
+    let mut seen = HashSet::with_capacity(features.len());
+    features.iter().all(|name| {
+        !name.is_empty() && name.trim() == name && !name.chars().any(char::is_control) && seen.insert(name.as_str())
+    })
+}
+
+fn validate_agent_desktop_manifest_bytes_inner(
+    expected_os: &str,
+    bytes: &[u8],
+    expected_binary_sha256: &str,
+    mode: ManifestPolicyMode,
+) -> Result<String, String> {
     if u64::try_from(bytes.len()).unwrap_or(u64::MAX) > MAX_HELPER_MANIFEST_BYTES {
         return Err(format!("agent-desktop manifest exceeds {MAX_HELPER_MANIFEST_BYTES} bytes"));
     }
     let manifest_sha256 = hex_lower(&Sha256::digest(bytes));
     let parsed: AgentDesktopManifest =
         serde_json::from_slice(bytes).map_err(|e| format!("agent-desktop manifest is not valid JSON: {e}"))?;
-    if parsed.schema_version != 1 {
-        return Err(format!("agent-desktop manifest schemaVersion is {}, expected 1", parsed.schema_version));
+    match mode {
+        ManifestPolicyMode::SameRelease => {
+            if parsed.schema_version != 1 {
+                return Err(format!("agent-desktop manifest schemaVersion is {}, expected 1", parsed.schema_version));
+            }
+        }
+        ManifestPolicyMode::UpdateCandidate => {
+            if parsed.schema_version < 1 {
+                return Err(format!(
+                    "agent-desktop manifest schemaVersion is {}, expected >= 1",
+                    parsed.schema_version
+                ));
+            }
+        }
     }
     if !parsed.cf4_reviewed {
         return Err("agent-desktop manifest cf4Reviewed must be true".to_owned());
@@ -1445,12 +1507,36 @@ pub fn validate_agent_desktop_manifest_bytes_for_os(
     if !parsed.mac_legacy_sweep_removed {
         return Err("agent-desktop manifest macLegacySweepRemoved must be true".to_owned());
     }
-    // Only older Unix installations predate revisioned manifests.
-    if (!matches!(expected_os, "macos" | "linux") || parsed.cf4_patch_revision.is_some() || !parsed.features.is_empty())
-        && (parsed.cf4_patch_revision != Some(policy::REVIEWED_PATCH_REVISION)
-            || !policy::reviewed_features_for_os(expected_os, &parsed.features))
-    {
-        return Err("agent-desktop manifest contains an unreviewed patch or feature set".to_owned());
+    match mode {
+        ManifestPolicyMode::SameRelease => {
+            // Only older Unix installations predate revisioned manifests.
+            if (!matches!(expected_os, "macos" | "linux")
+                || parsed.cf4_patch_revision.is_some()
+                || !parsed.features.is_empty())
+                && (parsed.cf4_patch_revision != Some(policy::REVIEWED_PATCH_REVISION)
+                    || !policy::reviewed_features_for_os(expected_os, &parsed.features))
+            {
+                return Err("agent-desktop manifest contains an unreviewed patch or feature set".to_owned());
+            }
+        }
+        ManifestPolicyMode::UpdateCandidate => {
+            let Some(rev) = parsed.cf4_patch_revision else {
+                return Err("agent-desktop manifest is missing cf4PatchRevision".to_owned());
+            };
+            if rev < policy::REVIEWED_PATCH_REVISION {
+                return Err(format!(
+                    "agent-desktop manifest patch revision {rev} is older than installed revision {}",
+                    policy::REVIEWED_PATCH_REVISION
+                ));
+            }
+            if rev == policy::REVIEWED_PATCH_REVISION {
+                if !policy::reviewed_features_for_os(expected_os, &parsed.features) {
+                    return Err("agent-desktop manifest contains an unreviewed patch or feature set".to_owned());
+                }
+            } else if !valid_future_feature_list(&parsed.features) {
+                return Err("agent-desktop manifest contains invalid feature entries".to_owned());
+            }
+        }
     }
     let declared = parsed.sha256.trim();
     if declared.len() != 64
@@ -1465,8 +1551,20 @@ pub fn validate_agent_desktop_manifest_bytes_for_os(
 
 /// Validates a macOS `.app` bundle's `Contents/Resources/agent-desktop.manifest.json` against its
 /// signed `Contents/MacOS/agent-desktop` executable and refuses any stray manifest under
-/// `Contents/MacOS/` (Apple TN2206).
+/// `Contents/MacOS/` (Apple TN2206). Requires exact same-release patch revision and feature set.
 pub fn verify_macos_app_agent_desktop_manifest(bundle: &Path) -> Result<(), String> {
+    verify_macos_app_agent_desktop_manifest_inner(bundle, ManifestPolicyMode::SameRelease)
+}
+
+/// Forward-compatible macOS `.app` bundle check for the in-app updater verifying a newer release
+/// candidate before swapping it into place: refuses stray `Contents/MacOS/` manifests, sha256
+/// mismatches, unreviewed flags, and patch-revision downgrades, while accepting newer patch
+/// revisions and additive schema versions/features.
+pub fn verify_macos_app_agent_desktop_manifest_for_update(bundle: &Path) -> Result<(), String> {
+    verify_macos_app_agent_desktop_manifest_inner(bundle, ManifestPolicyMode::UpdateCandidate)
+}
+
+fn verify_macos_app_agent_desktop_manifest_inner(bundle: &Path, mode: ManifestPolicyMode) -> Result<(), String> {
     let stray = bundle.join("Contents/MacOS/agent-desktop.manifest.json");
     if std::fs::symlink_metadata(&stray).is_ok() {
         return Err("Contents/MacOS/agent-desktop.manifest.json is forbidden in a macOS .app bundle".to_owned());
@@ -1492,7 +1590,7 @@ pub fn verify_macos_app_agent_desktop_manifest(bundle: &Path) -> Result<(), Stri
         sha256_file_hex(&binary).map_err(|e| format!("Contents/MacOS/agent-desktop could not be hashed: {e}"))?;
     let bytes = std::fs::read(&manifest)
         .map_err(|e| format!("Contents/Resources/agent-desktop.manifest.json could not be read: {e}"))?;
-    let _ = validate_agent_desktop_manifest_bytes(&bytes, &expected_sha)?;
+    let _ = validate_agent_desktop_manifest_bytes_inner("macos", &bytes, &expected_sha, mode)?;
     Ok(())
 }
 
@@ -3375,6 +3473,77 @@ mod tests {
         manifest.as_object_mut().unwrap().remove("features");
         manifest.as_object_mut().unwrap().remove("cf4PatchRevision");
         assert!(!accepts("windows", &manifest));
+    }
+
+    #[test]
+    fn update_manifest_validation_is_forward_compatible_without_allowing_downgrades() {
+        let sha = "b".repeat(64);
+        let check_update = |data: &Value| {
+            validate_agent_desktop_manifest_bytes_for_update("macos", &serde_json::to_vec(data).unwrap(), &sha)
+        };
+        let check_strict = |data: &Value| {
+            validate_agent_desktop_manifest_bytes_for_os("macos", &serde_json::to_vec(data).unwrap(), &sha)
+        };
+
+        // Same revision with exact reviewed features: accepted by both.
+        let same_rev = serde_json::json!({
+            "schemaVersion": 1, "cf4Reviewed": true, "macLegacySweepRemoved": true,
+            "cf4PatchRevision": policy::REVIEWED_PATCH_REVISION,
+            "features": policy::ALL_REVIEWED_FEATURES,
+            "sha256": sha,
+        });
+        assert!(check_update(&same_rev).is_ok());
+        assert!(check_strict(&same_rev).is_ok());
+
+        // Same revision with wrong features: refused by both.
+        let mut same_rev_bad_features = same_rev.clone();
+        same_rev_bad_features["features"] = serde_json::json!(["safe-find-stdin"]);
+        assert!(check_update(&same_rev_bad_features).is_err());
+
+        // Newer revision with new/renamed features, schemaVersion 2, and additive fields:
+        // accepted for update candidates, still rejected by strict same-release validation.
+        let future_rev = serde_json::json!({
+            "schemaVersion": 2, "cf4Reviewed": true, "macLegacySweepRemoved": true,
+            "cf4PatchRevision": policy::REVIEWED_PATCH_REVISION + 1,
+            "features": ["safe-find-stdin", "future-guard-v2"],
+            "extraFutureMetadata": { "channel": "alpha" },
+            "sha256": sha,
+        });
+        assert!(check_update(&future_rev).is_ok());
+        assert!(check_strict(&future_rev).is_err());
+
+        // Newer revision with malformed feature tokens (empty, padded, control char, duplicate): refused.
+        for bad_features in [
+            serde_json::json!([""]),
+            serde_json::json!([" padded"]),
+            serde_json::json!(["bad\nfeat"]),
+            serde_json::json!(["dup", "dup"]),
+        ] {
+            let mut m = future_rev.clone();
+            m["features"] = bad_features;
+            assert!(check_update(&m).is_err());
+        }
+
+        // Downgraded revision or missing revision: refused.
+        let mut downgrade = same_rev.clone();
+        downgrade["cf4PatchRevision"] = (policy::REVIEWED_PATCH_REVISION - 1).into();
+        assert!(check_update(&downgrade).unwrap_err().contains("older than installed revision"));
+
+        let mut missing_rev = same_rev.clone();
+        missing_rev.as_object_mut().unwrap().remove("cf4PatchRevision");
+        assert!(check_update(&missing_rev).unwrap_err().contains("missing cf4PatchRevision"));
+
+        // schemaVersion 0, cf4Reviewed false, macLegacySweepRemoved false, wrong sha256: refused.
+        for (field, val) in [
+            ("schemaVersion", serde_json::json!(0)),
+            ("cf4Reviewed", serde_json::json!(false)),
+            ("macLegacySweepRemoved", serde_json::json!(false)),
+            ("sha256", serde_json::json!("c".repeat(64))),
+        ] {
+            let mut m = future_rev.clone();
+            m[field] = val.clone();
+            assert!(check_update(&m).is_err(), "expected refusal when {field} is {val}");
+        }
     }
 
     #[test]

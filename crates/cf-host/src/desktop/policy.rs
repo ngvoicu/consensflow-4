@@ -14,7 +14,7 @@ use super::DesktopEngineError;
 
 /// The helper patch this host reviewed. Revision 4 added exact field verification after the keyboard
 /// guard acknowledges input; revision 5 added Ctrl+C/X/V to the Windows key map and release guard.
-pub(super) const REVIEWED_PATCH_REVISION: u32 = 5;
+pub const REVIEWED_PATCH_REVISION: u32 = 5;
 
 /// Reviewed helper feature token proving `find --name-stdin` is compiled into the helper.
 pub const FEATURE_SAFE_FIND_STDIN: &str = "safe-find-stdin";
