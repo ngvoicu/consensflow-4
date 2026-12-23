@@ -49,11 +49,13 @@ const FLAGS: &[Flag] = &[
               `cf4 session-role --turn`, which hands the turn what changed of the team since its \
               conversation was last told (the whole team, the first time), and a word to read its \
               role brief first where its session was not given it as it is now, whether the person \
-              typed or the board did, as a step injected the way agy 1.5.30's own hooks guide says \
-              (read there, not yet seen in a run). For whoever takes tasks, a `PreInvocation` hook \
-              runs `cf4 session-role --mid-turn`, which says at the turn's later model calls how \
-              many messages wait. Neither asks the board anything between turns, so an \
-              idle member stays idle. News past what a hook may print (16,000 bytes) is not \
+              typed or the board did, as a step injected the way agy 1.5.30's own hooks guide says. \
+              For whoever takes tasks, a `PreInvocation` hook runs `cf4 session-role --mid-turn`, \
+              which says at the turn's later model calls how many messages wait. agy 1.6.3 was \
+              seen to hand its model the role's rule, the team's news and that notice \
+              (`scripts/live/check-agy-hooks.py`, 2026-12-23). Neither hook asks the board \
+              anything between turns, so an idle member stays idle. News past what a hook may \
+              print (16,000 bytes) is not \
               printed, and on Windows no hooks are written where the cf4 command's path holds `\"` \
               or `%`: the team is then told with the next inbox read, and a 404 ends the turn",
     },
