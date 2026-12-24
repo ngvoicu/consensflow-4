@@ -118,9 +118,9 @@ export function liveWords(one: ConsensusParticipantView): string {
   return one.liveState === "blocked" && one.blockReason ? `${words}: ${one.blockReason}` : words;
 }
 
-/** Its last reply answers an earlier version of the question than the round is at. */
+/** Its standing answer is to an earlier version of the question than the round is at. */
 export function isStale(one: ConsensusParticipantView, round: ConsensusRoundView): boolean {
-  return one.answeredVersion !== undefined && one.answeredVersion < round.version;
+  return one.status === "answered" && one.answeredVersion !== undefined && one.answeredVersion < round.version;
 }
 
 /** A reply is still owed, so the round can go on without it. */

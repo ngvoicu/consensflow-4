@@ -342,7 +342,7 @@ describe("the active round's checklist", () => {
           round({
             participants: [
               participant("c1", { status: "answered", liveState: "answered", answeredVersion: 1 }),
-              participant("c2", { status: "skipped", liveState: "skipped" }),
+              participant("c2", { status: "skipped", liveState: "skipped", answeredVersion: 1 }),
               participant("c3", { role: "observer", status: "observer", liveState: "observer" }),
             ],
           }),
@@ -355,6 +355,25 @@ describe("the active round's checklist", () => {
     expect(page.querySelectorAll(".consensus-live .consensus-stale").length).toBe(1);
     // Answered, skipped, and asked nothing: no reply is owed, so none is skipped.
     expect(page.querySelectorAll('[aria-label^="Skip "]').length).toBe(0);
+  });
+
+  it("hides stale in the checklist while a Counsel is working on the newer version", async () => {
+    const { row } = await column({
+      consensus: {
+        rounds: [
+          round({
+            version: 2,
+            openedAtMs: 3,
+            participants: [
+              participant("c1", { status: "answered", liveState: "answered", answeredVersion: 1 }),
+              participant("c2", { status: "pending", liveState: "working", answeredVersion: 1 }),
+            ],
+          }),
+        ],
+      },
+    });
+    expect(row("c1").querySelector(".consensus-stale")?.textContent).toBe("stale");
+    expect(row("c2").querySelector(".consensus-stale")).toBeNull();
   });
 
   it("offers Skip for every reply still owed, and sends the round and the member", async () => {
