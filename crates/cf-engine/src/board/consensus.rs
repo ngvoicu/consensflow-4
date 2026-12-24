@@ -7,10 +7,11 @@
 
 use std::collections::HashMap;
 
-use cf_ledger::{ConsensusEntry, ConsensusParticipant, ConsensusRound, NewConsensusRound};
+use cf_ledger::{ConsensusEntry, ConsensusParticipant, ConsensusReader as Reader, ConsensusRound, NewConsensusRound};
 use cf_proto::{
     ConsensusCallKind, ConsensusEntryKind, ConsensusEntryView, ConsensusParticipantLiveState, ConsensusParticipantRole,
-    ConsensusParticipantStatus, ConsensusParticipantView, ConsensusRoundState, ConsensusRoundView,
+    ConsensusParticipantStatus, ConsensusParticipantView, ConsensusRoundState, ConsensusRoundSummary,
+    ConsensusRoundView,
 };
 
 use super::*;
@@ -35,12 +36,25 @@ const FOLLOWUPS_A_TURN: u32 = 1;
 /// Characters of a question that stand for its title where none is given.
 const TITLE_MOST: usize = 80;
 
-/// Who reads a round, which decides what they are shown of it.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Reader {
-    Person,
-    Coordinator,
-    Participant(i64),
+/// What `caller` reads the rounds as. A member that never took part in one finds none as a
+/// participant.
+fn reader_of(caller: &Caller) -> Reader {
+    match caller {
+        Caller::Person => Reader::Person,
+        Caller::Member(member) if member.is_consensus_coordinator => Reader::Coordinator,
+        Caller::Member(member) => Reader::Participant(member.id),
+    }
+}
+
+/// `read` for `caller`, who was in none of the rounds where `in_none`: one outside the group is then
+/// told that it has no part in it.
+fn read_by<T>(caller: &Caller, in_none: bool, read: T) -> Result<T, BoardError> {
+    match caller {
+        Caller::Member(member) if in_none && !member.is_consensus_coordinator && !member.in_consensus => {
+            Err(BoardError::NotAllowed("you take no part in the Consensus Group".to_owned()))
+        }
+        _ => Ok(read),
+    }
 }
 
 /// `text` where it says something.
@@ -789,18 +803,52 @@ impl Board {
     /// Every round the caller may read, by number: the person's and the Coordinator's are all of
     /// them, a participant's those it was in.
     pub fn consensus_list(&self, caller: &Caller, project: &Project) -> Result<Vec<ConsensusRoundView>, BoardError> {
+        let reader = reader_of(caller);
+        let names = self.consensus_names(project.id)?;
         let mut shown = Vec::new();
         for round in self.ledger.consensus_rounds(project.id)? {
-            if let Some(reader) = self.consensus_reader(caller, &round)? {
-                shown.push(self.consensus_view(&round, reader)?);
+            if self.consensus_reads(reader, round.id)? {
+                shown.push(self.consensus_view_named(&round, reader, &names)?);
             }
         }
-        match caller {
-            Caller::Member(member) if shown.is_empty() && !member.is_consensus_coordinator && !member.in_consensus => {
-                Err(BoardError::NotAllowed("you take no part in the Consensus Group".to_owned()))
-            }
-            _ => Ok(shown),
+        read_by(caller, shown.is_empty(), shown)
+    }
+
+    /// The last `limit` rounds by number, the active one always among them, with how many there are in
+    /// all. For the person and the Coordinator, who read every round.
+    pub fn consensus_recent(
+        &self,
+        caller: &Caller,
+        project: &Project,
+        limit: usize,
+    ) -> Result<(Vec<ConsensusRoundView>, u32), BoardError> {
+        let reader = reader_of(caller);
+        if matches!(reader, Reader::Participant(_)) {
+            return Err(BoardError::NotAllowed("only the user and the Coordinator read every round".to_owned()));
         }
+        let names = self.consensus_names(project.id)?;
+        let mut rounds = self.ledger.consensus_rounds_recent(project.id, limit)?;
+        rounds.sort_by_key(|round| round.number);
+        let shown = rounds.iter().map(|round| self.consensus_view_named(round, reader, &names));
+        Ok((shown.collect::<Result<_, _>>()?, self.ledger.consensus_rounds_count(project.id)?))
+    }
+
+    /// The rounds `query` finds among those the caller may read, how many match in all, and whether
+    /// more match below these ([`cf_proto::BoardCall::ConsensusSearch`]).
+    pub fn consensus_search(
+        &self,
+        caller: &Caller,
+        project: &Project,
+        query: Option<&str>,
+        before: Option<u32>,
+        limit: Option<u32>,
+    ) -> Result<(Vec<ConsensusRoundSummary>, u32, bool), BoardError> {
+        let search = |query, before, limit| {
+            self.ledger.consensus_rounds_search(project.id, reader_of(caller), query, before, limit)
+        };
+        let found = search(query, before, limit)?;
+        let in_none = found.1 == 0 && search(None, None, Some(1))?.1 == 0;
+        read_by(caller, in_none, found)
     }
 
     /// One round as the caller may read it; the active one where none is named. A participant has
@@ -825,21 +873,18 @@ impl Board {
                         Some(number) => self.consensus_numbered(project, number)?,
                         None => self.consensus_active(project, None)?,
                     };
-                    (round, if caller == &Caller::Person { Reader::Person } else { Reader::Coordinator })
+                    (round, reader_of(caller))
                 }
             };
             self.consensus_view(&round, reader)
         })
     }
 
-    /// What `caller` reads `round` as; none where it may not.
-    fn consensus_reader(&self, caller: &Caller, round: &ConsensusRound) -> Result<Option<Reader>, BoardError> {
-        Ok(match caller {
-            Caller::Person => Some(Reader::Person),
-            Caller::Member(member) if member.is_consensus_coordinator => Some(Reader::Coordinator),
-            Caller::Member(member) => {
-                self.ledger.consensus_participant(round.id, member.id)?.map(|_| Reader::Participant(member.id))
-            }
+    /// Whether `reader` may read a round at all.
+    fn consensus_reads(&self, reader: Reader, round_id: i64) -> Result<bool, BoardError> {
+        Ok(match reader {
+            Reader::Person | Reader::Coordinator => true,
+            Reader::Participant(member) => self.ledger.consensus_participant(round_id, member)?.is_some(),
         })
     }
 
@@ -849,11 +894,7 @@ impl Board {
         let Some(id) = round.parent_round_id else {
             return Ok(None);
         };
-        let reads = match reader {
-            Reader::Person | Reader::Coordinator => true,
-            Reader::Participant(member) => self.ledger.consensus_participant(id, member)?.is_some(),
-        };
-        Ok(if reads { self.ledger.consensus_round(id)? } else { None })
+        Ok(if self.consensus_reads(reader, id)? { self.ledger.consensus_round(id)? } else { None })
     }
 
     /// The context `reader` has `round`'s question with: that of the round, and what the earlier round
@@ -873,7 +914,16 @@ impl Board {
     /// alone, and a participant is told of no other. What a terminal says now is the host's to add
     /// for the person ([`ConsensusParticipantView::live_state`]).
     fn consensus_view(&self, round: &ConsensusRound, reader: Reader) -> Result<ConsensusRoundView, BoardError> {
-        let names = self.consensus_names(round.project_id)?;
+        self.consensus_view_named(round, reader, &self.consensus_names(round.project_id)?)
+    }
+
+    /// As [`Self::consensus_view`], with the names of the project's members read already.
+    fn consensus_view_named(
+        &self,
+        round: &ConsensusRound,
+        reader: Reader,
+        names: &HashMap<i64, String>,
+    ) -> Result<ConsensusRoundView, BoardError> {
         let name = |id: i64| names.get(&id).cloned().unwrap_or_default();
         let open = round.opened_at_ms.is_some();
         let own = |member: i64| match reader {

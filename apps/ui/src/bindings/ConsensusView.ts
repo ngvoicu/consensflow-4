@@ -2,10 +2,16 @@
 import type { ConsensusRoundView } from "./ConsensusRoundView";
 
 /**
- * A project's rounds, as the person is shown them.
+ * A project's last rounds, as the person is shown them.
  */
 export type ConsensusView = { 
 /**
- * Every round by number, the first first.
+ * The last rounds by number, the active one always among them, the lowest number first. A search
+ * (`consensusSearch`) finds the others.
  */
-rounds: Array<ConsensusRoundView>, };
+rounds: Array<ConsensusRoundView>, 
+/**
+ * How many rounds the project has in all. Left out by a host from before that search, whose
+ * `rounds` are every one.
+ */
+totalRounds?: number, };

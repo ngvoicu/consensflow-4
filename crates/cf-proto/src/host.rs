@@ -170,6 +170,9 @@ pub const COMPUTER_USE_EXTENDED_CAPABILITY: &str = "computer-use-v2";
 /// The host has the Counsel Consensus Group: `BoardCall::Consensus*`, `MemberConsensusSet`, the
 /// consensus marks of `MemberAdd` and `ProjectStart`, and the Default Counsel (Protocol 31).
 pub const CONSENSUS_GROUP_CAPABILITY: &str = "consensus-group";
+/// The host finds Consensus rounds (`BoardCall::ConsensusSearch`), and a board holds only the last
+/// of them (`ConsensusView::total_rounds`; additive on Protocol 31).
+pub const CONSENSUS_SEARCH_CAPABILITY: &str = "consensus-search";
 /// Hard ceiling on a single client request or chunked replay wire frame (1 MiB, `RM-01`/`RM-02`).
 pub const MAX_FRAME_BYTES: usize = 1024 * 1024;
 /// Maximum raw byte payload inside a single `PaneAttached` / `PaneReplayChunk` replay frame (256 KiB).
@@ -804,7 +807,8 @@ pub enum HostEvent {
 mod tests {
     use super::{
         negotiate_protocol, HostErrorCode, HostRequest, HostResponse, MemberRole, SessionMode, UpdateBlocker,
-        CONSENSUS_GROUP_CAPABILITY, MEMBER_MCP_CAPABILITY, MIN_PROTOCOL_VERSION, PROTOCOL_VERSION,
+        CONSENSUS_GROUP_CAPABILITY, CONSENSUS_SEARCH_CAPABILITY, MEMBER_MCP_CAPABILITY, MIN_PROTOCOL_VERSION,
+        PROTOCOL_VERSION,
     };
 
     /// The window's pages say the wire's version in one place of their own; it is this one.
@@ -1047,6 +1051,7 @@ mod tests {
         assert_eq!(COMPUTER_USE_CAPABILITY, "computer-use");
         assert_eq!(COMPUTER_USE_EXTENDED_CAPABILITY, "computer-use-v2");
         assert_eq!(CONSENSUS_GROUP_CAPABILITY, "consensus-group");
+        assert_eq!(CONSENSUS_SEARCH_CAPABILITY, "consensus-search");
 
         // Legacy unauthenticated DesktopLeaseAcquire / Renew / Release and DesktopLeaseGranted are retired.
         for retired in [

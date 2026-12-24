@@ -95,7 +95,9 @@ button.consensus-who:hover { text-decoration: underline; text-underline-offset: 
 .consensus-toggle > .consensus-version { margin-left: auto; }
 .consensus-toggle .icon, .consensus-entry > summary .icon { flex: none; width: 13px; height: 13px; transition: transform .14s; }
 .consensus-toggle[aria-expanded="true"] .icon, .consensus-entry[open] > summary .icon { transform: rotate(90deg); }
-.consensus-picker { display: flex; gap: 4px; overflow-x: auto; padding: 1px 1px 6px; scrollbar-width: thin; scrollbar-color: var(--line) transparent; }
+.consensus-picker-row { display: flex; align-items: flex-start; gap: 8px; }
+.consensus-picker-row > .quiet-button { flex: none; white-space: nowrap; }
+.consensus-picker { flex: 1 1 0; min-width: 0; display: flex; gap: 4px; overflow-x: auto; padding: 1px 1px 6px; scrollbar-width: thin; scrollbar-color: var(--line) transparent; }
 .consensus-picker > button {
   flex: none;
   padding: 2px 8px;
@@ -113,6 +115,45 @@ button.consensus-who:hover { text-decoration: underline; text-underline-offset: 
 [data-state="active"] > .consensus-pill { color: var(--violet); }
 [data-state="closed"] > .consensus-pill { color: var(--ok); }
 [data-state="noted"] > .consensus-pill { color: var(--sky); }
+
+/* The drawer that finds an older round: its list keeps to a few rows, and scrolls. */
+.consensus-search { margin-bottom: 8px; display: grid; grid-template-columns: minmax(0, 1fr); gap: 6px; padding: 8px; border: 1px solid var(--line-soft); border-radius: 8px; }
+.consensus-search > input {
+  box-sizing: border-box;
+  width: 100%;
+  height: 28px;
+  padding: 0 9px;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background: var(--ink);
+  color: var(--text);
+  font: 12px var(--ui);
+}
+.consensus-search > input:focus { border-color: var(--accent); outline: none; }
+.consensus-search .problem { margin: 0; }
+.consensus-found { max-height: 176px; overflow-y: auto; scrollbar-width: thin; scrollbar-color: var(--line) transparent; }
+.consensus-found > ul { list-style: none; margin: 0; padding: 0; }
+.consensus-found li > button {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr) auto;
+  align-items: baseline;
+  gap: 0 8px;
+  width: 100%;
+  padding: 4px 8px;
+  border: 0;
+  border-radius: 6px;
+  background: none;
+  color: var(--text);
+  font: 12px/1.45 var(--ui);
+  text-align: left;
+  cursor: pointer;
+}
+.consensus-found li > button:hover, .consensus-found li > button[aria-current="true"] { background: var(--panel-raised); }
+.consensus-found li > button:focus-visible { outline-offset: -2px; }
+.consensus-found-title { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.consensus-found-facts { grid-column: 2 / -1; color: var(--muted); font-size: 11px; }
+.consensus-found-synthesis { color: var(--ok); }
+.consensus-found > .quiet-button { margin: 4px 8px; }
 
 .consensus-record { display: grid; grid-template-columns: minmax(0, 1fr); gap: 12px; }
 .consensus-asked h4 { display: flex; flex-wrap: wrap; align-items: baseline; gap: 2px 8px; margin: 0 0 6px; font-size: 13px; }

@@ -25,6 +25,7 @@ import { InboxRead, type InboxShown } from "../state/inboxRead";
 import { BoardPage, BoardRailAttention, BoardRailLinks, useApprovalReviews } from "./Board";
 import { BrowserViewerModal, newerBrowserAuth } from "./browser";
 import { ChiefColumn } from "./ChiefColumn";
+import { CONSENSUS_SEARCH_CAPABILITY } from "./consensus";
 import { BoardRailReports } from "./Cooldowns";
 import {
   ComputerUseControl,
@@ -207,6 +208,7 @@ export function App({
   const canHostCapabilities = useHostCould(state, connection, "host-capabilities");
   const canQuotaThresholds = useHostCould(state, connection, QUOTA_THRESHOLDS_CAPABILITY);
   const canContinueSessionId = useHostCould(state, connection, CONTINUE_SESSION_ID_CAPABILITY);
+  const canSearchConsensus = useHostCould(state, connection, CONSENSUS_SEARCH_CAPABILITY);
   const since = state.kind === "connected" ? state.since : null;
   const quota = useQuotaStatus({
     bridge: link,
@@ -1287,6 +1289,7 @@ export function App({
                   archived={Boolean(board.project.archived)}
                   counsels={counsels}
                   consensus={board.consensus}
+                  canSearchConsensus={canSearchConsensus}
                   since={latched.since}
                   hostId={latched.hostId}
                   bootId={latched.bootId}

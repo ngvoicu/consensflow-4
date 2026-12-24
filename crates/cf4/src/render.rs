@@ -2039,6 +2039,9 @@ fn render(channel: Channel, reader: Reader, task_in_full: bool, reply: &BoardRep
         BoardReply::DefaultCounsel { config: None } => "No Default Counsel is saved on this host.\n".to_owned(),
         BoardReply::DefaultCounsel { config: Some(config) } => default_counsel(config),
         BoardReply::ConsensusRounds { rounds } => consensus_cmd::render_rounds(rounds),
+        BoardReply::ConsensusSearch { rounds, total_matches, has_more } => {
+            consensus_cmd::render_found(rounds, *total_matches, *has_more)
+        }
         BoardReply::ConsensusRound { round, .. } => consensus_cmd::render_round(round),
         BoardReply::Members { members } => {
             members.iter().map(|member| format!("{} runs on {}.\n", member.name, runs_on(member))).collect()

@@ -6639,3 +6639,141 @@ fn a_round_keeps_who_took_part_as_it_started_and_what_they_wrote() {
     assert_eq!(store.consensus_entries(round.id).unwrap(), entries);
     assert_eq!(store.consensus_participants(round.id).unwrap().len(), 2);
 }
+
+/// A project with `titles` as noted topics, in turn from number 1.
+fn noted_topics(store: &Ledger, titles: &[&str]) -> (i64, Vec<ConsensusRound>) {
+    let project = store.project_add("one", "One", "/one", 1).unwrap().id;
+    let note = |(at, &title): (usize, &&str)| {
+        let new = NewConsensusRound { title, ..new_round(project, ConsensusRoundState::Noted) };
+        store.consensus_round_add(&new, at as u64).unwrap()
+    };
+    (project, titles.iter().enumerate().map(note).collect())
+}
+
+#[test]
+fn the_last_rounds_have_the_active_one_among_them_however_old() {
+    let store = Ledger::in_memory().unwrap();
+    let (project, rounds) = noted_topics(&store, &["Topic"; 12]);
+    let recent = || -> Vec<u32> {
+        store.consensus_rounds_recent(project, 10).unwrap().into_iter().map(|round| round.number).collect()
+    };
+    assert_eq!(recent(), [12, 11, 10, 9, 8, 7, 6, 5, 4, 3]);
+    let started = ConsensusRound { state: ConsensusRoundState::Active, ..rounds[0].clone() };
+    store.consensus_round_update(&started, 20).unwrap();
+    assert_eq!(recent(), [1, 12, 11, 10, 9, 8, 7, 6, 5, 4]);
+    assert_eq!(store.consensus_rounds_count(project).unwrap(), 12);
+    assert_eq!(store.consensus_rounds_count(project + 1).unwrap(), 0);
+}
+
+#[test]
+fn a_search_brings_rounds_by_page_number_and_words() {
+    let store = Ledger::in_memory().unwrap();
+    let titles = ["Store", "Backups", "100% offline", "snake_case", r"C:\temp", "snakeXcase", "Round 2 again"];
+    let (project, mut rounds) = noted_topics(&store, &titles);
+    let other = store.project_add("two", "Two", "/two", 1).unwrap().id;
+    store.consensus_round_add(&new_round(other, ConsensusRoundState::Noted), 1).unwrap();
+    let find = |query: &str, before, limit| {
+        let person = ConsensusReader::Person;
+        let (found, total, more) = store.consensus_rounds_search(project, person, Some(query), before, limit).unwrap();
+        (found.into_iter().map(|round| round.number).collect::<Vec<_>>(), total, more)
+    };
+
+    // Nothing asked of it: every round, a page at a time. The total is that of all pages.
+    assert_eq!(find("  ", None, None), (vec![7, 6, 5, 4, 3, 2, 1], 7, false));
+    assert_eq!(find("", None, Some(3)), (vec![7, 6, 5], 7, true));
+    assert_eq!(find("", Some(5), Some(3)), (vec![4, 3, 2], 7, true));
+    assert_eq!(find("", Some(2), Some(3)), (vec![1], 7, false));
+    assert_eq!(find("", Some(1), Some(3)), (vec![], 7, false));
+    assert_eq!(find("", None, Some(0)).0.len(), 1);
+
+    // A number names its round, which comes before those that have it in their words.
+    assert_eq!(find("2", None, None), (vec![2, 7], 2, false));
+    assert_eq!(find("2", Some(2), None), (vec![], 2, false));
+    assert_eq!(find(" #2 ", None, None), (vec![2], 1, false));
+    assert_eq!(find("#99", None, None), (vec![], 0, false));
+
+    // What stands for anything in a pattern stands for itself here.
+    assert_eq!(find("100%", None, None).0, [3]);
+    assert_eq!(find("%", None, None).0, [3]);
+    assert_eq!(find("SNAKE_case", None, None).0, [4]);
+    assert_eq!(find(r"c:\t", None, None).0, [5]);
+    assert_eq!(find("' OR 1=1 --", None, None).0, Vec::<u32>::new());
+
+    // Each word is found somewhere in the round, whichever of its texts that is.
+    let counsel = store.member_add(&member(project, "c1", MemberRole::Counsel, "p-1"), 1).unwrap();
+    let round = ConsensusRound {
+        question: "Which engine?".to_owned(),
+        context: "It runs on Windows.".to_owned(),
+        synthesis: Some("Agreed by all.".to_owned()),
+        ..rounds.remove(0)
+    };
+    store.consensus_round_update(&round, 9).unwrap();
+    store.consensus_participant_set(&asked(round.id, counsel.id), 9).unwrap();
+    store.consensus_entry_add(round.id, counsel.id, 1, ConsensusEntryKind::Position, "WAL mode.", 9).unwrap();
+    assert_eq!(find("store ENGINE windows agreed wal", None, None), (vec![1], 1, false));
+    assert_eq!(find("store engine postgres", None, None), (vec![], 0, false));
+    // No more than eight words are looked for.
+    assert_eq!(find("wal wal wal wal wal wal wal wal postgres", None, None).0, [1]);
+    let (found, ..) = store.consensus_rounds_search(project, ConsensusReader::Person, Some("wal"), None, None).unwrap();
+    let found = &found[0];
+    assert_eq!((found.title.as_str(), found.state, found.version), ("Store", ConsensusRoundState::Noted, 1));
+    assert_eq!((found.targeted_count, found.answered_count, found.has_synthesis), (1, 0, true));
+    assert_eq!((found.created_at_ms, found.updated_at_ms), (0, 9));
+
+    for _ in 0..60 {
+        store.consensus_round_add(&new_round(project, ConsensusRoundState::Noted), 10).unwrap();
+    }
+    assert_eq!([None, Some(1_000)].map(|limit| find("", None, limit).0.len()), [20, 50]);
+}
+
+/// The round a search names by its number leads the first page alone. The pages after it give it no
+/// place of its own, and none leaves out a round.
+#[test]
+fn a_round_found_by_its_number_leads_the_first_page_alone() {
+    let store = Ledger::in_memory().unwrap();
+    let (project, _) = noted_topics(&store, &["Store", "Backups", "Part 2", "Take 2", "Phase 2", "Version 2"]);
+    // Every page, each asked for from the last round of the one before.
+    let pages = |limit| {
+        let (mut pages, mut before) = (Vec::new(), None);
+        loop {
+            let person = ConsensusReader::Person;
+            let (found, total, more) =
+                store.consensus_rounds_search(project, person, Some("2"), before, Some(limit)).unwrap();
+            assert_eq!(total, 5);
+            before = found.last().map(|round| round.number);
+            pages.push(found.into_iter().map(|round| round.number).collect::<Vec<_>>());
+            if !more {
+                return pages;
+            }
+        }
+    };
+    assert_eq!(pages(2), [[2, 6], [5, 4], [3, 2]], "it comes again in its place by number");
+    assert_eq!(pages(1), [[6], [5], [4], [3], [2]], "alone on a page, it would hide those above it");
+}
+
+/// Letters beyond A to Z are found in either case as well, in a store on disk as in one in memory.
+#[test]
+fn a_search_takes_upper_and_lower_case_as_the_same() {
+    let tmp = tempfile::tempdir().unwrap();
+    for store in [Ledger::in_memory().unwrap(), Ledger::open(&tmp.path().join("board.sqlite3")).unwrap()] {
+        let titles = ["Ședință", "ȘEDINȚĂ de luni", "Sedan", "ȚARĂ 50%_x"];
+        let (project, rounds) = noted_topics(&store, &titles);
+        let find = |query: &str| {
+            let person = ConsensusReader::Person;
+            let (found, ..) = store.consensus_rounds_search(project, person, Some(query), None, None).unwrap();
+            found.into_iter().map(|round| round.number).collect::<Vec<_>>()
+        };
+        for query in ["ședință", "ȘEDINȚĂ", "Ședință"] {
+            assert_eq!(find(query), [2, 1], "{query}");
+        }
+        assert_eq!(find("LUNI ședință"), [2]);
+        assert_eq!(find("țară 50%_X"), [4]);
+        assert_eq!(find("ț%ă"), Vec::<u32>::new());
+
+        // A round without a synthesis is passed over, not an error.
+        assert_eq!(find("închisă"), Vec::<u32>::new());
+        let closed = ConsensusRound { synthesis: Some("ÎNCHISĂ.".to_owned()), ..rounds[2].clone() };
+        store.consensus_round_update(&closed, 9).unwrap();
+        assert_eq!(find("închisă"), [3]);
+    }
+}

@@ -135,6 +135,7 @@ impl HostIdentity {
             COMPUTER_USE_EXTENDED_CAPABILITY.to_owned(),
             NATIVE_SPECS_CAPABILITY.to_owned(),
             cf_proto::CONSENSUS_GROUP_CAPABILITY.to_owned(),
+            cf_proto::CONSENSUS_SEARCH_CAPABILITY.to_owned(),
         ];
         Self {
             host_id,

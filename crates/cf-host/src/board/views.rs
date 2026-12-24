@@ -4,7 +4,7 @@ use cf_engine::text::{board_link_reason, start_waits_for_an_end};
 use cf_proto::{
     Availability, BlockAction, BoardLinkAction, BoardLinkState, BoardLinkView, ConsensusParticipantLiveState,
     ConsensusParticipantStatus, ConsensusParticipantView, ConsensusRoundState, ConsensusRoundView, ConsensusView,
-    LimitKind,
+    LimitKind, CONSENSUS_RECENT_ROUNDS_LIMIT,
 };
 
 const PRIVATE_START_ERROR: &str = "terminal could not be started";
@@ -585,7 +585,12 @@ impl BoardRuntime {
             },
             // The person's, sealed positions and all, and no member's.
             consensus: match caller {
-                Caller::Person => Some(ConsensusView { rounds: self.consensus_rounds(caller, project)? }),
+                Caller::Person => {
+                    let (mut rounds, total) =
+                        self.board.consensus_recent(caller, project, CONSENSUS_RECENT_ROUNDS_LIMIT)?;
+                    self.stamp_consensus_live(caller, project, &mut rounds)?;
+                    Some(ConsensusView { rounds, total_rounds: Some(total) })
+                }
                 Caller::Member(_) => None,
             },
         })
@@ -598,9 +603,7 @@ impl BoardRuntime {
         project: &Project,
     ) -> Result<Vec<ConsensusRoundView>, BoardError> {
         let mut rounds = self.board.consensus_list(caller, project)?;
-        for round in &mut rounds {
-            self.stamp_consensus_live(caller, project, round)?;
-        }
+        self.stamp_consensus_live(caller, project, &mut rounds)?;
         Ok(rounds)
     }
 
@@ -612,21 +615,22 @@ impl BoardRuntime {
         mut round: ConsensusRoundView,
         amended: bool,
     ) -> Result<BoardReply, BoardError> {
-        self.stamp_consensus_live(caller, project, &mut round)?;
+        self.stamp_consensus_live(caller, project, std::slice::from_mut(&mut round))?;
         Ok(BoardReply::ConsensusRound { round, amended })
     }
 
-    /// Adds, for the person alone, what the terminal of each participant whose reply the active
-    /// round awaits does now.
+    /// Adds, for the person alone, what the terminal of each participant whose reply is awaited does
+    /// now, where the active round is one of `rounds`.
     fn stamp_consensus_live(
         &self,
         caller: &Caller,
         project: &Project,
-        round: &mut ConsensusRoundView,
+        rounds: &mut [ConsensusRoundView],
     ) -> Result<(), BoardError> {
-        if *caller != Caller::Person || round.state != ConsensusRoundState::Active {
+        let active = rounds.iter_mut().find(|round| round.state == ConsensusRoundState::Active);
+        let Some(round) = active.filter(|_| *caller == Caller::Person) else {
             return Ok(());
-        }
+        };
         let awaited = |part: &&mut ConsensusParticipantView| part.status == ConsensusParticipantStatus::Pending;
         for part in round.participants.iter_mut().filter(awaited) {
             if let Some(member) = self.board.ledger().member_by_name(project.id, &part.member)? {
@@ -1014,6 +1018,9 @@ fn scope_reply_non_diagnostic(reply: BoardReply) -> BoardReply {
         BoardReply::NativeSpec { spec } => BoardReply::NativeSpec { spec },
         BoardReply::NativeSpecExport { bundle } => BoardReply::NativeSpecExport { bundle },
         BoardReply::ConsensusRounds { rounds } => BoardReply::ConsensusRounds { rounds },
+        BoardReply::ConsensusSearch { rounds, total_matches, has_more } => {
+            BoardReply::ConsensusSearch { rounds, total_matches, has_more }
+        }
         BoardReply::ConsensusRound { round, amended } => BoardReply::ConsensusRound { round, amended },
     }
 }

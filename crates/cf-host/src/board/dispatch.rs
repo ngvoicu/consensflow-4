@@ -574,6 +574,7 @@ impl BoardRuntime {
             | BoardCall::ConsensusNote { .. }
             | BoardCall::ConsensusClose { .. }
             | BoardCall::ConsensusList
+            | BoardCall::ConsensusSearch { .. }
             | BoardCall::ConsensusShow { .. }
             | BoardCall::ConsensusReply { .. }
             | BoardCall::ConsensusClarify { .. }
@@ -2061,6 +2062,11 @@ impl BoardRuntime {
             }
             BoardCall::ConsensusShow { round } => {
                 self.consensus_round(caller, project, board.consensus_show(caller, project, round)?, false)
+            }
+            BoardCall::ConsensusSearch { query, before, limit } => {
+                let (rounds, total_matches, has_more) =
+                    board.consensus_search(caller, project, query.as_deref(), before, limit)?;
+                Ok(BoardReply::ConsensusSearch { rounds, total_matches, has_more })
             }
             BoardCall::ConsensusList => {
                 Ok(BoardReply::ConsensusRounds { rounds: self.consensus_rounds(caller, project)? })

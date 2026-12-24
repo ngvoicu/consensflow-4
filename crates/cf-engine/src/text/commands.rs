@@ -253,7 +253,7 @@ fn consensus_commands(place: BriefRole) -> Vec<Command> {
             },
             Command {
                 op: "consensus_list",
-                cli: "cf4 consensus list",
+                cli: "cf4 consensus list [--find \"<words>\"] [--before <n>] [--limit <n>]",
                 what: "List rounds and noted topics.",
             },
             Command {

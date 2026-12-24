@@ -2080,6 +2080,13 @@ mod tests {
             ("consensus_close", coordinator, vec!["consensus", "close", "SQLite."], json!({ "synthesis": "SQLite." })),
             ("consensus_close", coordinator, vec!["consensus", "close"], json!({})),
             ("consensus_list", coordinator, vec!["consensus", "list"], json!({})),
+            ("consensus_list", coordinator, vec!["consensus", "list", "--before", "#7"], json!({ "before": 7 })),
+            (
+                "consensus_list",
+                coordinator,
+                vec!["consensus", "list", "--find", "which store", "--before", "7", "--limit", "5"],
+                json!({ "find": "which store", "before": 7, "limit": 5 }),
+            ),
             ("consensus_show", coordinator, vec!["consensus", "show"], json!({})),
             ("consensus_show", participant, vec!["consensus", "show", "2"], json!({ "round": 2 })),
             (

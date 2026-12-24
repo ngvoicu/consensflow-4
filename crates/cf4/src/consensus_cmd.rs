@@ -5,7 +5,8 @@ use std::fmt::Write as _;
 
 use cf_proto::{
     BoardCall, ConsensusCallKind, ConsensusEntryKind, ConsensusParticipantRole, ConsensusParticipantStatus,
-    ConsensusParticipantView, ConsensusRoundState, ConsensusRoundView,
+    ConsensusParticipantView, ConsensusRoundState, ConsensusRoundSummary, ConsensusRoundView,
+    CONSENSUS_SEARCH_DEFAULT_LIMIT, CONSENSUS_SEARCH_MAX_LIMIT,
 };
 use serde_json::{json, Value};
 
@@ -75,7 +76,20 @@ pub(crate) fn tool_schema(name: &str) -> Value {
             json!({ "synthesis": text("The synthesis as the user was given it"), "round": the_active() }),
             &[][..],
         ),
-        "consensus_list" => ("List every round and noted topic, with its state.", json!({}), &[][..]),
+        "consensus_list" => (
+            "List rounds and noted topics, with their state: every one, or with any field the last first.",
+            json!({
+                "find": text("Words that are each found in what a round asks, what was written on it or its synthesis; or a round's number"),
+                "before": round("Only rounds below this number: the last one listed, to go on from there"),
+                "limit": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": CONSENSUS_SEARCH_MAX_LIMIT,
+                    "description": format!("How many at most (default {CONSENSUS_SEARCH_DEFAULT_LIMIT})")
+                }
+            }),
+            &[][..],
+        ),
         "consensus_show" => (
             "Read one Consensus round: its question and context, who replied, and what is open of it. Sealed \
              positions are not shown.",
@@ -144,11 +158,19 @@ pub(crate) fn call_for(tool: &str, given: &Value) -> Result<BoardCall, CatalogEr
             context: args.text("context")?,
         },
         "consensus_close" => BoardCall::ConsensusClose { round: round()?, synthesis: args.text("synthesis")? },
-        "consensus_list" => BoardCall::ConsensusList,
+        "consensus_list" => list_call(args.text("find")?, args.seq("before")?, args.seq("limit")?),
         "consensus_show" => BoardCall::ConsensusShow { round: round()? },
         "consensus_reply" => BoardCall::ConsensusReply { round: round()?, body: needed("body")? },
         _ => BoardCall::ConsensusClarify { round: round()?, body: needed("body")? },
     })
+}
+
+/// The call that lists rounds: every one, or those a search finds where anything is asked of it.
+pub(crate) fn list_call(query: Option<String>, before: Option<u32>, limit: Option<u32>) -> BoardCall {
+    match (query, before, limit) {
+        (None, None, None) => BoardCall::ConsensusList,
+        (query, before, limit) => BoardCall::ConsensusSearch { query, before, limit },
+    }
 }
 
 fn kind_of(word: &str) -> Result<ConsensusCallKind, String> {
@@ -184,22 +206,53 @@ pub(crate) fn render_rounds(rounds: &[ConsensusRoundView]) -> String {
     if rounds.is_empty() {
         return "No Consensus rounds yet.\n".to_owned();
     }
-    let mut out = String::new();
-    for round in rounds {
-        let _ = write!(out, "#{} [{}] {}", round.number, round.state.word(), round.title);
-        let asked = |part: &&ConsensusParticipantView| part.role == ConsensusParticipantRole::Targeted;
-        let count = round.participants.iter().filter(asked).count();
-        if count > 0 {
-            let replied = round.participants.iter().filter(asked);
-            let replied = replied.filter(|part| part.status == ConsensusParticipantStatus::Answered).count();
-            let _ = write!(out, " · {replied} of {count} replied");
-        }
-        if round.synthesis.is_some() {
-            out.push_str(" · synthesis saved");
-        }
-        out.push('\n');
+    let line = |round: &ConsensusRoundView| {
+        let asked = round.participants.iter().filter(|part| part.role == ConsensusParticipantRole::Targeted);
+        let replied = asked.clone().filter(|part| part.status == ConsensusParticipantStatus::Answered);
+        let counts = (replied.count(), asked.count());
+        round_line(round.number, round.state, &round.title, counts, round.synthesis.is_some())
+    };
+    rounds.iter().map(line).collect()
+}
+
+/// What a search of the rounds found, a line for each, and where the next page begins.
+pub(crate) fn render_found(rounds: &[ConsensusRoundSummary], total: u32, has_more: bool) -> String {
+    let Some(last) = rounds.last() else {
+        return match total {
+            0 => "No Consensus round matches.\n".to_owned(),
+            total => format!("None of the {total} Consensus rounds that match is below that number.\n"),
+        };
+    };
+    let line = |round: &ConsensusRoundSummary| {
+        let counts = (round.answered_count as usize, round.targeted_count as usize);
+        round_line(round.number, round.state, &round.title, counts, round.has_synthesis)
+    };
+    let mut out: String = rounds.iter().map(line).collect();
+    let _ = write!(out, "{} of {total} that match.", rounds.len());
+    if has_more {
+        let _ = write!(out, " More available before #{}.", last.number);
     }
+    out.push('\n');
     out
+}
+
+/// A round in a line. `replied`: how many of how many that were asked.
+fn round_line(
+    number: u32,
+    state: ConsensusRoundState,
+    title: &str,
+    (replied, asked): (usize, usize),
+    has_synthesis: bool,
+) -> String {
+    let mut line = format!("#{number} [{}] {title}", state.word());
+    if asked > 0 {
+        let _ = write!(line, " · {replied} of {asked} replied");
+    }
+    if has_synthesis {
+        line.push_str(" · synthesis saved");
+    }
+    line.push('\n');
+    line
 }
 
 /// What `call` did to `round`; the round whole for one that only reads it. `amended`: nothing was
@@ -391,6 +444,27 @@ mod tests {
     }
 
     #[test]
+    fn what_a_search_found_is_a_line_for_each_and_where_the_next_page_begins() {
+        let round = |number, targeted_count, has_synthesis| ConsensusRoundSummary {
+            number,
+            title: format!("Topic {number}"),
+            state: if targeted_count == 0 { ConsensusRoundState::Noted } else { ConsensusRoundState::Closed },
+            version: 1,
+            targeted_count,
+            answered_count: targeted_count / 2,
+            has_synthesis,
+            created_at_ms: 1,
+            updated_at_ms: 1,
+        };
+        let found = [round(9, 0, false), round(4, 3, true)];
+        let lines = "#9 [noted] Topic 9\n#4 [closed] Topic 4 · 1 of 3 replied · synthesis saved\n";
+        assert_eq!(render_found(&found, 2, false), format!("{lines}2 of 2 that match.\n"));
+        assert_eq!(render_found(&found, 14, true), format!("{lines}2 of 14 that match. More available before #4.\n"));
+        assert_eq!(render_found(&[], 0, false), "No Consensus round matches.\n");
+        assert_eq!(render_found(&[], 14, false), "None of the 14 Consensus rounds that match is below that number.\n");
+    }
+
+    #[test]
     fn a_tools_fields_are_read_strictly() {
         let refused = |tool: &str, args: Value| call_for(tool, &args).unwrap_err().code;
         assert_eq!(refused("consensus_reply", json!({})), CatalogError::MISSING_ARGUMENT);
@@ -400,6 +474,9 @@ mod tests {
             json!({ "body": "x", "member": "c2" }),
         ] {
             assert_eq!(refused("consensus_reply", args.clone()), CatalogError::INVALID_ARGUMENT, "{args}");
+        }
+        for args in [json!({ "find": 3 }), json!({ "before": 0 }), json!({ "limit": 0 }), json!({ "query": "x" })] {
+            assert_eq!(refused("consensus_list", args.clone()), CatalogError::INVALID_ARGUMENT, "{args}");
         }
         for args in [json!({ "kind": "second" }), json!({ "to": "c1" }), json!({ "to": [1] })] {
             assert_eq!(refused("consensus_ask", args.clone()), CatalogError::INVALID_ARGUMENT, "{args}");

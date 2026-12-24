@@ -72,7 +72,7 @@ async fn the_person_sets_up_the_group_and_no_member_is_shown_it() {
     };
     let for_person = board(None);
     assert_eq!(marks(&for_person), [("lead".to_owned(), true, false), ("c2".to_owned(), false, true)]);
-    assert_eq!(for_person.consensus, Some(cf_proto::ConsensusView { rounds: Vec::new() }));
+    assert_eq!(for_person.consensus, Some(cf_proto::ConsensusView { rounds: Vec::new(), total_rounds: Some(0) }));
     for member in rt.board.ledger().members(p.id).unwrap() {
         let pass = at_its_terminal(&rt, &member);
         let view = board(Some(&pass));
@@ -340,6 +340,7 @@ async fn a_round_is_shown_to_nobody_it_is_not_for() {
     assert_eq!(["c1", "c2", "c3", "chief"].map(|name| g.waiting(name)), [1, 1, 0, 0]);
 
     let (show, list) = (|| BoardCall::ConsensusShow { round: Some(1) }, || BoardCall::ConsensusList);
+    let search = |query: &str| BoardCall::ConsensusSearch { query: Some(query.into()), before: None, limit: None };
     let skip = || BoardCall::ConsensusSkip { round: None, member: "c1".to_owned() };
     let now = || BoardCall::ConsensusSummarizeNow { round: None };
     let note = || BoardCall::ConsensusNote { title: "T".into(), question: "Q".into(), context: None };
@@ -358,6 +359,7 @@ async fn a_round_is_shown_to_nobody_it_is_not_for() {
         (now(), &[None]),
         (show(), &[None, Some("lead"), Some("c1")]),
         (list(), &[None, Some("lead"), Some("c1")]),
+        (search("store"), &[None, Some("lead"), Some("c1")]),
     ] {
         for who in everyone.iter().filter(|who| !may.contains(who)) {
             let refused = g.call(*who, call.clone());
@@ -370,7 +372,12 @@ async fn a_round_is_shown_to_nobody_it_is_not_for() {
         for call in [show(), list()] {
             assert!(!json(&g.call(Some(name), call).unwrap()).contains("POSITION"), "{name} reads a sealed position");
         }
+        let found = g.call(Some(name), search("POSITION")).unwrap();
+        let none = BoardReply::ConsensusSearch { rounds: Vec::new(), total_matches: 0, has_more: false };
+        assert_eq!(found, none, "{name} finds a sealed position");
     }
+    let found = json(&g.call(None, search("POSITION")).unwrap());
+    assert!(found.contains(r#""total_matches":1"#) && !found.contains("POSITION"), "{found}");
     assert_eq!(g.waiting("lead"), 0);
     let person = g.board(None).consensus.unwrap();
     assert!(json(&person).contains("POSITION-OF-c1"));
@@ -498,6 +505,58 @@ async fn the_persons_turn_with_the_coordinator_lets_it_follow_up_again() {
     assert!(spent());
     g.call(None, BoardCall::Say { to: "lead".to_owned(), body: "Once more.".to_owned(), task_id: None }).unwrap();
     follows_up();
+}
+
+/// The board holds the last rounds alone and says how many there are, with an old one that is active
+/// now among them, as it stands; a search finds the others.
+#[tokio::test]
+async fn the_board_holds_the_last_rounds_and_a_search_finds_the_others() {
+    use cf_proto::CONSENSUS_RECENT_ROUNDS_LIMIT;
+
+    let g = Group::new();
+    let note =
+        |at: u32| BoardCall::ConsensusNote { title: format!("Topic {at}"), question: "Q?".into(), context: None };
+    for at in 1..=12 {
+        g.call(Some("lead"), note(at)).unwrap();
+    }
+    let held = || {
+        let consensus = g.board(None).consensus.unwrap();
+        assert_eq!((consensus.rounds.len(), consensus.total_rounds), (CONSENSUS_RECENT_ROUNDS_LIMIT, Some(12)));
+        consensus.rounds
+    };
+    assert_eq!(held().iter().map(|round| round.number).collect::<Vec<_>>(), (3..=12).collect::<Vec<_>>());
+    let start = BoardCall::ConsensusAsk {
+        kind: cf_proto::ConsensusCallKind::First,
+        round: Some(1),
+        title: None,
+        question: None,
+        context: None,
+        to: Vec::new(),
+        parent: None,
+        replace: false,
+    };
+    g.call(Some("lead"), start).unwrap();
+    assert!(g.board(Some("lead")).consensus.is_none());
+    g.call(None, BoardCall::ProjectClose).unwrap();
+    let rounds = held();
+    assert_eq!((rounds[0].number, rounds[1].number), (1, 4));
+    assert_eq!(rounds[0].participants[0].block_reason.as_deref(), Some("the project is paused"));
+
+    // It only looks: the board goes on as it was, and a paused project is searched all the same.
+    let search = |query: Option<&str>, before, limit| {
+        let call = BoardCall::ConsensusSearch { query: query.map(str::to_owned), before, limit };
+        match g.call(None, call).unwrap() {
+            BoardReply::ConsensusSearch { rounds, total_matches, has_more } => {
+                (rounds.into_iter().map(|round| round.number).collect::<Vec<_>>(), total_matches, has_more)
+            }
+            other => panic!("expected what was found, got {other:?}"),
+        }
+    };
+    let change = g.board(None).change;
+    assert_eq!(search(None, Some(4), Some(2)), (vec![3, 2], 12, true));
+    assert_eq!(search(Some("#2"), None, None), (vec![2], 1, false));
+    assert_eq!(search(Some("topic 11"), None, None), (vec![11], 1, false));
+    assert_eq!(g.board(None).change, change);
 }
 
 /// Text the person left in a participant's prompt is shown to them as long as the reply is awaited,

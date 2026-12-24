@@ -200,4 +200,19 @@ replace?: boolean, } | { "call": "consensusAmend",
 /**
  * The active round where none is named, here and in every call below.
  */
-round?: number, body: string, } | { "call": "consensusNote", title: string, question: string, context?: string, } | { "call": "consensusClose", round?: number, synthesis?: string, } | { "call": "consensusList" } | { "call": "consensusShow", round?: number, } | { "call": "consensusReply", round?: number, body: string, } | { "call": "consensusClarify", round?: number, body: string, } | { "call": "consensusSkip", round?: number, member: string, } | { "call": "consensusSummarizeNow", round?: number, };
+round?: number, body: string, } | { "call": "consensusNote", title: string, question: string, context?: string, } | { "call": "consensusClose", round?: number, synthesis?: string, } | { "call": "consensusList" } | { "call": "consensusSearch", 
+/**
+ * Words that are each found in the round's title, question, context or synthesis, or in what
+ * was written on it. The number of a round (`12`, `#12`) finds that round as well, first of all
+ * where `before` is left out; a later page may bring it once more, in its place by number.
+ * Every round where left out.
+ */
+query?: string, 
+/**
+ * Only rounds numbered below this one: for the next page, the number of the last round given.
+ */
+before?: number, 
+/**
+ * How many rounds at most: 20 where left out, and never more than 50.
+ */
+limit?: number, } | { "call": "consensusShow", round?: number, } | { "call": "consensusReply", round?: number, body: string, } | { "call": "consensusClarify", round?: number, body: string, } | { "call": "consensusSkip", round?: number, member: string, } | { "call": "consensusSummarizeNow", round?: number, };

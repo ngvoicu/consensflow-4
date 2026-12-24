@@ -137,9 +137,15 @@ async fn a_round_runs_over_cf4_and_a_host_restart() {
     g.ok(None, &["project", "resume"], "").await;
     let listed = g.ok(None, &["consensus", "list"], "").await;
     assert_eq!(listed, "#1 [active] Store · 1 of 2 replied\n#2 [noted] Backups\n");
+    let found = g.ok(None, &["consensus", "list", "--find", "position-of-C1"], "").await;
+    assert_eq!(found, "#1 [active] Store · 1 of 2 replied\n1 of 1 that match.\n");
+    let last = g.ok(None, &["consensus", "list", "--limit", "1"], "").await;
+    assert_eq!(last, "#2 [noted] Backups\n1 of 2 that match. More available before #2.\n");
 
     // The other replies as the question in its inbox tells a terminal without the tools to.
     let (lead, c2) = (g.seat("lead", Some(&lead)).await, g.seat("c2", Some(&c2)).await);
+    let sealed = g.ok(Some(&lead), &["consensus", "list", "--find", "POSITION"], "").await;
+    assert_eq!(sealed, "No Consensus round matches.\n");
     let read = g.ok(Some(&c2), &["inbox"], "").await;
     assert!(read.contains("Which store?") && read.contains("cf4 consensus reply --round 1"), "{read}");
     let reply = ["consensus", "reply", "--round", "1", "-"];

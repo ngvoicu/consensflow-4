@@ -8,6 +8,13 @@
 use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 
+/// The rounds a board holds at most ([`ConsensusView::rounds`]).
+pub const CONSENSUS_RECENT_ROUNDS_LIMIT: usize = 10;
+/// The rounds one search brings where it does not say how many.
+pub const CONSENSUS_SEARCH_DEFAULT_LIMIT: u32 = 20;
+/// The rounds one search brings at most, whatever it asks for.
+pub const CONSENSUS_SEARCH_MAX_LIMIT: u32 = 50;
+
 /// Where a round stands. A project has at most one `active` round.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "snake_case")]
@@ -250,13 +257,41 @@ pub struct ConsensusRoundView {
     pub entries: Vec<ConsensusEntryView>,
 }
 
-/// A project's rounds, as the person is shown them.
+/// A round in a line, as a search brings it. It tells its reader no more of the round than
+/// [`ConsensusRoundView`] does.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct ConsensusRoundSummary {
+    pub number: u32,
+    pub title: String,
+    pub state: ConsensusRoundState,
+    pub version: u32,
+    /// The participants whose reply was asked for. A participant is told of itself alone until the
+    /// round opens.
+    pub targeted_count: u32,
+    /// Those of them who replied to what they were last asked.
+    pub answered_count: u32,
+    pub has_synthesis: bool,
+    #[ts(type = "number")]
+    pub created_at_ms: u64,
+    #[ts(type = "number")]
+    pub updated_at_ms: u64,
+}
+
+/// A project's last rounds, as the person is shown them.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
 #[ts(export)]
 pub struct ConsensusView {
-    /// Every round by number, the first first.
+    /// The last rounds by number, the active one always among them, the lowest number first. A search
+    /// (`consensusSearch`) finds the others.
     pub rounds: Vec<ConsensusRoundView>,
+    /// How many rounds the project has in all. Left out by a host from before that search, whose
+    /// `rounds` are every one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub total_rounds: Option<u32>,
 }
 
 #[cfg(test)]
@@ -326,5 +361,15 @@ mod tests {
         });
         assert_eq!(to_value(&round).unwrap(), wire);
         assert_eq!(from_value::<ConsensusRoundView>(wire).unwrap(), round);
+    }
+
+    /// A board of a host from before the search says nothing of how many rounds there are.
+    #[test]
+    fn a_board_says_how_many_rounds_there_are_where_it_knows() {
+        let of_before: ConsensusView = from_value(json!({ "rounds": [] })).unwrap();
+        assert_eq!(of_before, ConsensusView::default());
+        assert_eq!(to_value(of_before).unwrap(), json!({ "rounds": [] }));
+        let bounded = ConsensusView { rounds: Vec::new(), total_rounds: Some(12) };
+        assert_eq!(to_value(bounded).unwrap(), json!({ "rounds": [], "totalRounds": 12 }));
     }
 }

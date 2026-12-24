@@ -377,6 +377,13 @@ fn needs_of(call: &BoardCall) -> Vec<Need> {
             refused_again: "it was reached again, but no longer takes revised drafts: nothing was sent again, and \
                             whether the first try was done is not known (see cf4 board)",
         }),
+        BoardCall::ConsensusSearch { .. } => needs.push(Need {
+            capability: cf_proto::CONSENSUS_SEARCH_CAPABILITY,
+            refused: "this host does not search Consensus rounds (it is of a ConsensFlow from before that search): \
+                      nothing was sent. List every round instead, or update ConsensFlow and restart its host",
+            refused_again: "it was reached again, but no longer searches Consensus rounds: nothing was sent again. \
+                            Update ConsensFlow and restart its host before trying again",
+        }),
         BoardCall::MemorySearch { .. } | BoardCall::MemorySave { .. } | BoardCall::MemoryWithdraw { .. } => {
             needs.push(project_memory());
         }
@@ -2798,6 +2805,21 @@ mod tests {
         assert!(
             matches!(&all(&mut heard)[..], [HostRequest::Board { call, .. }] if *call == finish(Some(TaskOutcome::Success)))
         );
+    }
+
+    /// Rounds are searched only by a host that can: one from before is sent nothing, and lists them.
+    #[tokio::test]
+    async fn rounds_are_searched_only_by_a_host_that_can() {
+        let search = BoardCall::ConsensusSearch { query: Some("SQLite".to_owned()), before: None, limit: None };
+        let (line, _, mut heard) = line_advertising((Does::Answers, &["consensus-group"]), (Does::Answers, &[])).await;
+        let failed = within_typed(&line, search.clone()).await.unwrap_err();
+        assert_eq!(failed.code(), "HOST_UNSUPPORTED");
+        assert!(failed.message().contains("nothing was sent. List every round instead"), "{}", failed.message());
+        assert!(all(&mut heard).is_empty());
+        assert_eq!(within(&line, BoardCall::ConsensusList).await, Ok(BoardReply::Heard));
+
+        let (line, _, _) = line_advertising((Does::Answers, &["consensus-search"]), (Does::Answers, &[])).await;
+        assert_eq!(within(&line, search).await, Ok(BoardReply::Heard));
     }
 
     /// `m-4335`: a project is archived or restored only by a host advertising `project-archive`:

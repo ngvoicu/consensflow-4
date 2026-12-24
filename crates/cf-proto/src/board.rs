@@ -6,7 +6,7 @@ use ts_rs::TS;
 use crate::capabilities::{
     BrowserAction, BrowserActionResult, BrowserDiagnosticKind, BrowserDiagnosticResult, BrowserTarget,
 };
-use crate::consensus::{ConsensusCallKind, ConsensusRoundView, ConsensusView};
+use crate::consensus::{ConsensusCallKind, ConsensusRoundSummary, ConsensusRoundView, ConsensusView};
 use crate::default_counsel::DefaultCounsel;
 use crate::desktop::{DesktopOp, DesktopReply};
 use crate::lease::DesktopLeaseSnapshot;
@@ -2014,6 +2014,26 @@ pub enum BoardCall {
     /// The rounds the caller may read: the person's and the Coordinator's are all of them, and a
     /// participant's are those it was in.
     ConsensusList,
+    /// Finds rounds among those the caller may read ([`Self::ConsensusList`]), in what it may read of
+    /// them, the highest number first. Upper and lower case are the same. Where one round a page is
+    /// asked for, the round `query` numbers comes in its place by number, so that no page skips another.
+    ConsensusSearch {
+        /// Words that are each found in the round's title, question, context or synthesis, or in what
+        /// was written on it. The number of a round (`12`, `#12`) finds that round as well, first of all
+        /// where `before` is left out; a later page may bring it once more, in its place by number.
+        /// Every round where left out.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        query: Option<String>,
+        /// Only rounds numbered below this one: for the next page, the number of the last round given.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        before: Option<u32>,
+        /// How many rounds at most: 20 where left out, and never more than 50.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        limit: Option<u32>,
+    },
     /// One round, with what the caller may read of it.
     ConsensusShow {
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -2160,6 +2180,7 @@ impl BoardCall {
             | Self::NativeSpecGet { .. }
             | Self::NativeSpecExport { .. }
             | Self::ConsensusList
+            | Self::ConsensusSearch { .. }
             | Self::ConsensusShow { .. } => false,
         }
     }
@@ -2196,6 +2217,7 @@ impl BoardCall {
             | Self::NativeSpecGet { .. }
             | Self::NativeSpecExport { .. }
             | Self::ConsensusList
+            | Self::ConsensusSearch { .. }
             | Self::ConsensusShow { .. } => true,
             Self::ProjectStart { .. }
             | Self::ProjectClose
@@ -2593,6 +2615,14 @@ pub enum BoardReply {
     ConsensusRounds {
         rounds: Vec<ConsensusRoundView>,
     },
+    /// The rounds [`BoardCall::ConsensusSearch`] found.
+    ConsensusSearch {
+        rounds: Vec<ConsensusRoundSummary>,
+        /// How many match in all, on the pages before this one as well.
+        total_matches: u32,
+        /// More match below these.
+        has_more: bool,
+    },
     /// One round, as a call read or left it, with what the caller may read of it.
     ConsensusRound {
         round: ConsensusRoundView,
@@ -2901,6 +2931,7 @@ mod tests {
             BoardCall::ConsensusNote { title: s(), question: s(), context: None },
             BoardCall::ConsensusClose { round: None, synthesis: None },
             BoardCall::ConsensusList,
+            BoardCall::ConsensusSearch { query: None, before: None, limit: None },
             BoardCall::ConsensusShow { round: None },
             BoardCall::ConsensusReply { round: None, body: s() },
             BoardCall::ConsensusClarify { round: None, body: s() },
@@ -3112,6 +3143,12 @@ mod tests {
                 BoardCall::ConsensusReply { round: None, body: "Yes.".to_owned() }
             }),
             (json!({"call": "consensusSummarizeNow"}), BoardCall::ConsensusSummarizeNow { round: None }),
+            (json!({"call": "consensusSearch"}), {
+                BoardCall::ConsensusSearch { query: None, before: None, limit: None }
+            }),
+            (json!({"call": "consensusSearch", "query": "SQLite", "before": 7, "limit": 5}), {
+                BoardCall::ConsensusSearch { query: Some("SQLite".to_owned()), before: Some(7), limit: Some(5) }
+            }),
         ] {
             assert_eq!(from_value::<BoardCall>(wire.clone()).unwrap(), call);
             assert_eq!(to_value(&call).unwrap(), wire);
@@ -3144,6 +3181,31 @@ mod tests {
         assert_eq!((&told["reply"], &told["amended"]), (&json!("consensusRound"), &json!(true)));
         let plain = to_value(BoardReply::ConsensusRound { round, amended: false }).unwrap();
         assert!(plain.get("amended").is_none());
+
+        let summary = ConsensusRoundSummary {
+            number: 7,
+            title: "Store".to_owned(),
+            state: crate::ConsensusRoundState::Closed,
+            version: 2,
+            targeted_count: 3,
+            answered_count: 2,
+            has_synthesis: true,
+            created_at_ms: 1,
+            updated_at_ms: 2,
+        };
+        let found = BoardReply::ConsensusSearch { rounds: vec![summary], total_matches: 4, has_more: true };
+        let wire = json!({
+            "reply": "consensusSearch",
+            "rounds": [{
+                "number": 7, "title": "Store", "state": "closed", "version": 2, "targetedCount": 3,
+                "answeredCount": 2, "hasSynthesis": true, "createdAtMs": 1, "updatedAtMs": 2
+            }],
+            "total_matches": 4, "has_more": true
+        });
+        assert_eq!(to_value(&found).unwrap(), wire);
+        assert_eq!(from_value::<BoardReply>(wire).unwrap(), found);
+        let search = BoardCall::ConsensusSearch { query: None, before: None, limit: None };
+        assert!(search.is_read_only() && !search.is_durable_mutation());
     }
 
     /// `BCC-05`: a hook asks for its team news with no revision, and says it handed one on with
@@ -3298,7 +3360,7 @@ mod tests {
                 "desktopDone",
             ]
         );
-        assert_eq!(calls.iter().filter(|call| call.is_read_only()).count(), 27);
+        assert_eq!(calls.iter().filter(|call| call.is_read_only()).count(), 28);
     }
 
     #[test]

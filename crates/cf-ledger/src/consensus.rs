@@ -2,11 +2,28 @@
 //! (layout 50). What may happen to a round is `cf-engine`'s to say: it reads a row, changes it and
 //! writes it back inside one [`Ledger::atomic`].
 
-use cf_proto::{ConsensusEntryKind, ConsensusParticipantRole, ConsensusParticipantStatus, ConsensusRoundState};
-use rusqlite::{params, ErrorCode, Row};
+use cf_proto::{
+    ConsensusEntryKind, ConsensusParticipantRole, ConsensusParticipantStatus, ConsensusRoundState,
+    ConsensusRoundSummary, CONSENSUS_SEARCH_DEFAULT_LIMIT, CONSENSUS_SEARCH_MAX_LIMIT,
+};
+use rusqlite::functions::FunctionFlags;
+use rusqlite::types::Value;
+use rusqlite::{params, params_from_iter, Connection, ErrorCode, Row};
 
 use crate::schema::{from_ms, ms, Raw};
 use crate::{Ledger, LedgerError};
+
+/// The words of a search that are looked for; what comes after them is not.
+const SEARCH_WORDS_MOST: usize = 8;
+
+/// Who reads a project's rounds, which decides what they are shown and can find of them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConsensusReader {
+    Person,
+    Coordinator,
+    /// A member, by its id: it reads the rounds it takes part in.
+    Participant(i64),
+}
 
 /// One round of `consensus_rounds`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -120,6 +137,30 @@ fn round_row(row: &Row<'_>) -> Raw<ConsensusRound> {
         updated_at_ms: from_ms(row.get(14)?),
         closed_at_ms: row.get::<_, Option<i64>>(15)?.map(from_ms),
     }))
+}
+
+fn summary_row(row: &Row<'_>) -> Raw<ConsensusRoundSummary> {
+    Ok(Ok(ConsensusRoundSummary {
+        number: row.get(0)?,
+        title: row.get(1)?,
+        state: known!(ConsensusRoundState, row.get(2)?),
+        version: row.get(3)?,
+        targeted_count: row.get(4)?,
+        answered_count: row.get(5)?,
+        has_synthesis: row.get(6)?,
+        created_at_ms: from_ms(row.get(7)?),
+        updated_at_ms: from_ms(row.get(8)?),
+    }))
+}
+
+/// Gives `conn` the SQL function `cf_contains(text, word)`: whether `word`, which is in lowercase, is
+/// in `text` in any case. `LIKE` ignores the case of A to Z alone. Nothing is in a text that is null.
+pub(crate) fn add_contains(conn: &Connection) -> rusqlite::Result<()> {
+    let flags = FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC;
+    conn.create_scalar_function("cf_contains", 2, flags, |call| {
+        let (text, word) = (call.get_raw(0).as_str_or_null()?, call.get_raw(1).as_str()?);
+        Ok(text.is_some_and(|text| text.to_lowercase().contains(word)))
+    })
 }
 
 fn participant_row(row: &Row<'_>) -> Raw<ConsensusParticipant> {
@@ -259,6 +300,95 @@ impl Ledger {
             [project_id],
             round_row,
         )
+    }
+
+    /// The last `limit` rounds of a project: the active one first, whatever its number, then the
+    /// highest number first.
+    pub fn consensus_rounds_recent(&self, project_id: i64, limit: usize) -> Result<Vec<ConsensusRound>, LedgerError> {
+        self.many(
+            &format!(
+                "SELECT {ROUND_COLS} FROM consensus_rounds WHERE project_id = ?1
+                 ORDER BY (state = 'active') DESC, number DESC LIMIT ?2"
+            ),
+            params![project_id, i64::try_from(limit).unwrap_or(i64::MAX)],
+            round_row,
+        )
+    }
+
+    pub fn consensus_rounds_count(&self, project_id: i64) -> Result<u32, LedgerError> {
+        let count = "SELECT count(*) FROM consensus_rounds WHERE project_id = ?1";
+        Ok(self.one(count, [project_id], |row| Ok(Ok(row.get(0)?)))?.unwrap_or_default())
+    }
+
+    /// The rounds `reader` may read that `query` finds, below the number `before`, as
+    /// [`cf_proto::BoardCall::ConsensusSearch`] says; with them how many match in all, and whether
+    /// more match below these.
+    ///
+    /// No more is told of a round, by what is found or by a count, than its reader is shown of it: a
+    /// position that is still sealed is found by its writer and the person alone.
+    pub fn consensus_rounds_search(
+        &self,
+        project_id: i64,
+        reader: ConsensusReader,
+        query: Option<&str>,
+        before: Option<u32>,
+        limit: Option<u32>,
+    ) -> Result<(Vec<ConsensusRoundSummary>, u32, bool), LedgerError> {
+        let all = || "TRUE".to_owned();
+        let (reads_round, reads_part, reads_entry) = match reader {
+            ConsensusReader::Person => (all(), all(), all()),
+            ConsensusReader::Coordinator => {
+                (all(), all(), "(r.opened_at_ms IS NOT NULL OR e.kind = 'clarification')".to_owned())
+            }
+            ConsensusReader::Participant(id) => (
+                format!("r.id IN (SELECT round_id FROM consensus_participants WHERE member_id = {id})"),
+                format!("(r.opened_at_ms IS NOT NULL OR p.member_id = {id})"),
+                format!("(r.opened_at_ms IS NOT NULL OR e.member_id = {id})"),
+            ),
+        };
+
+        let query = query.unwrap_or_default().trim();
+        let number: Option<u32> = query.strip_prefix('#').unwrap_or(query).parse().ok();
+        let mut args: Vec<Value> = vec![project_id.into(), number.into()];
+        let mut has_every_word = all();
+        for word in query.split_whitespace().take(SEARCH_WORDS_MOST) {
+            args.push(word.to_lowercase().into());
+            let in_text = |text: &str| format!("cf_contains({text}, ?{})", args.len());
+            let in_round = ["r.title", "r.question", "r.context", "r.synthesis"].map(in_text).join(" OR ");
+            has_every_word.push_str(&format!(
+                " AND ({in_round} OR EXISTS (SELECT 1 FROM consensus_entries e
+                                             WHERE e.round_id = r.id AND {reads_entry} AND {}))",
+                in_text("e.body")
+            ));
+        }
+        let found = format!(
+            "consensus_rounds r WHERE r.project_id = ?1 AND {reads_round} AND (r.number = ?2 OR ({has_every_word}))"
+        );
+        let count = format!("SELECT count(*) FROM {found}");
+        let total: u32 = self.one(&count, params_from_iter(&args), |row| Ok(Ok(row.get(0)?)))?.unwrap_or_default();
+
+        let limit = limit.unwrap_or(CONSENSUS_SEARCH_DEFAULT_LIMIT).clamp(1, CONSENSUS_SEARCH_MAX_LIMIT);
+        args.extend([before.into(), (limit + 1).into()]);
+        let (below, most) = (args.len() - 1, args.len());
+        let asked = format!(
+            "SELECT count(*) FROM consensus_participants p
+             WHERE p.round_id = r.id AND p.role = 'targeted' AND {reads_part}"
+        );
+        // A page of one would be the round of that number alone, and the page below it leave out those above.
+        let leads = if before.is_none() && limit > 1 { "(r.number IS ?2) DESC," } else { "" };
+        let mut rounds = self.many(
+            &format!(
+                "SELECT r.number, r.title, r.state, r.version, ({asked}), ({asked} AND p.status = 'answered'),
+                     r.synthesis IS NOT NULL, r.created_at_ms, r.updated_at_ms
+                 FROM {found} AND (?{below} IS NULL OR r.number < ?{below})
+                 ORDER BY {leads} r.number DESC LIMIT ?{most}"
+            ),
+            params_from_iter(&args),
+            summary_row,
+        )?;
+        let has_more = rounds.len() > limit as usize;
+        rounds.truncate(limit as usize);
+        Ok((rounds, total, has_more))
     }
 
     /// Writes a participant of a round down, or writes back what changed of it.

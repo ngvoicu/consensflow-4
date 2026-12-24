@@ -4,9 +4,16 @@
 import type { ConsensusEntryKind } from "../bindings/ConsensusEntryKind";
 import type { ConsensusParticipantLiveState } from "../bindings/ConsensusParticipantLiveState";
 import type { ConsensusParticipantView } from "../bindings/ConsensusParticipantView";
+import type { ConsensusRoundSummary } from "../bindings/ConsensusRoundSummary";
 import type { ConsensusRoundView } from "../bindings/ConsensusRoundView";
 import type { ConsensusView } from "../bindings/ConsensusView";
 import type { MemberView } from "../bindings/MemberView";
+
+/** A host that finds a project's rounds by number or words, and brings only the last ones with the board. */
+export const CONSENSUS_SEARCH_CAPABILITY = "consensus-search";
+
+/** How many rounds the picker shows; the others are searched for. */
+const RECENT_ROUNDS = 10;
 
 /** What the person is told before a Counsel takes part: its private session is the one that answers the group. */
 export const CONSENSUS_PRIVACY =
@@ -24,10 +31,57 @@ export function activeRound(consensus: ConsensusView | null | undefined): Consen
   return consensus?.rounds.find((round) => round.state === "active") ?? null;
 }
 
-/** The round shown until the person picks another: the active one, else the last that was asked, else the last noted. */
-export function roundToShow(rounds: readonly ConsensusRoundView[], picked: number | null): ConsensusRoundView | null {
+/** Nothing on it changes any more: a noted round may still be asked, and an active one goes on. */
+export const isOver = (round: ConsensusRoundView): boolean => round.state === "closed" || round.state === "superseded";
+
+/** The rounds the picker shows: the active one first, whatever its number, then the newest first. */
+export function recentRounds(rounds: readonly ConsensusRoundView[]): ConsensusRoundView[] {
+  return [...rounds]
+    .sort((a, b) => Number(b.state === "active") - Number(a.state === "active") || b.number - a.number)
+    .slice(0, RECENT_ROUNDS);
+}
+
+/** One page of a search: `total` counts every match, on the other pages as well. */
+export interface FoundRounds {
+  rounds: ConsensusRoundSummary[];
+  total: number;
+  hasMore: boolean;
+}
+
+/** The host's `consensusSearch`, over rounds already here: for a host from before it. */
+export function findRounds(rounds: readonly ConsensusRoundView[], query: string, before: number | undefined, limit: number): FoundRounds {
+  const number = /^#?(\d+)$/.exec(query)?.[1];
+  const named = (round: ConsensusRoundView) => number !== undefined && round.number === Number(number);
+  const words = query.toLowerCase().split(/\s+/);
+  const matches = rounds.filter((round) => {
+    const text = [round.title, round.question, round.context, round.synthesis ?? "", ...round.entries.map((entry) => entry.body)].join("\n").toLowerCase();
+    return named(round) || words.every((word) => text.includes(word));
+  });
+  const below = matches
+    .filter((round) => before === undefined || round.number < before)
+    .sort((a, b) => (before === undefined ? Number(named(b)) - Number(named(a)) : 0) || b.number - a.number);
+  return { rounds: below.slice(0, limit).map(summaryOf), total: matches.length, hasMore: below.length > limit };
+}
+
+function summaryOf(round: ConsensusRoundView): ConsensusRoundSummary {
+  const { number, title, state, version, createdAtMs, updatedAtMs } = round;
+  return { number, title, state, version, createdAtMs, updatedAtMs, ...repliesOf(round), hasSynthesis: round.synthesis !== undefined };
+}
+
+/** How many were asked, and how many of them replied to what they were last asked. */
+export function repliesOf(round: ConsensusRoundView): { targetedCount: number; answeredCount: number } {
+  const targeted = round.participants.filter((one) => one.role === "targeted");
+  return { targetedCount: targeted.length, answeredCount: targeted.filter((one) => one.status === "answered").length };
+}
+
+/**
+ * The round shown: the one picked, as the board has it now or else as it was read; until one is
+ * picked the active one, else the last that was asked, else the last noted.
+ */
+export function roundToShow(rounds: readonly ConsensusRoundView[], picked: ConsensusRoundView | null): ConsensusRoundView | null {
   return (
-    rounds.find((round) => round.number === picked) ??
+    rounds.find((round) => round.number === picked?.number) ??
+    picked ??
     rounds.find((round) => round.state === "active") ??
     rounds.findLast((round) => round.state !== "noted") ??
     rounds.at(-1) ??

@@ -389,6 +389,96 @@ fn joining_the_group_later_opens_no_earlier_round() {
     assert_eq!(shown.iter().map(|round| round.number).collect::<Vec<_>>(), [2]);
 }
 
+/// The board holds the last rounds alone, in the order of their numbers, and an old one that is active
+/// now with them.
+#[test]
+fn the_last_rounds_are_given_by_number_with_the_active_one() {
+    let group = Group::new(&["c1"], &[]);
+    for at in 1..=12 {
+        group.notes(&format!("Topic {at}"), "What then?");
+    }
+    let recent = |caller: &Caller| {
+        let (rounds, total) = group.board.consensus_recent(caller, &group.project, 10).unwrap();
+        (rounds.iter().map(|round| round.number).collect::<Vec<_>>(), total)
+    };
+    assert_eq!(recent(&YOU), ((3..=12).collect(), 12));
+    group.ask(ConsensusAsk { round: Some(1), ..Default::default() }).unwrap();
+    group.all_reply(&["c1"]);
+    let shown = (vec![1, 4, 5, 6, 7, 8, 9, 10, 11, 12], 12);
+    assert_eq!((recent(&YOU), recent(&group.who("lead"))), (shown.clone(), shown));
+    for name in ["c1", "chief"] {
+        not_allowed(group.board.consensus_recent(&group.who(name), &group.project, 10));
+    }
+    let (rounds, _) = group.board.consensus_recent(&YOU, &group.project, 10).unwrap();
+    assert_eq!(rounds[0], group.shows("you", Some(1)).unwrap(), "each is given as it is shown");
+}
+
+/// A search tells its reader nothing that the round does not: neither by what it finds, nor by how
+/// many there are of anything.
+#[test]
+fn a_search_finds_no_sealed_position_but_ones_own() {
+    let group = Group::new(&["c1", "c2"], &["late"]);
+    // The numbers of the rounds found, and how many replied of how many asked.
+    let find = |name: &str, query: &str| {
+        let caller = if name == "you" { YOU } else { group.who(name) };
+        let (found, total, more) =
+            group.board.consensus_search(&caller, &group.project, Some(query), None, None).unwrap();
+        assert_eq!((found.len(), more), (total as usize, false));
+        found.iter().map(|one| (one.number, one.answered_count, one.targeted_count)).collect::<Vec<_>>()
+    };
+    group.notes("Later", "What about SQLite then?");
+    group.asks("SQLite or files?");
+    group.reads("c1");
+    group.reads("c2");
+    group.board.consensus_clarify(&group.who("c2"), &group.project, None, "CLARIFIED how?").unwrap();
+    group.replies("c1", None, "SECRET-c1 is what I think").unwrap();
+
+    // The question finds it for all who read it, and tells a participant of no other.
+    assert_eq!([find("you", "sqlite"), find("lead", "sqlite")], [[(2, 1, 2), (1, 0, 0)]; 2]);
+    assert_eq!([find("c1", "sqlite"), find("c2", "sqlite")], [[(2, 1, 1)], [(2, 0, 1)]]);
+    assert_eq!([find("c1", ""), find("c2", "1")], [vec![(2, 1, 1)], vec![]], "a noted topic is nobody's yet");
+    // What is sealed is its writer's and the person's, with a word that is not as without one.
+    for query in ["SECRET-c1", "files secret", "think"] {
+        assert_eq!([find("you", query).len(), find("c1", query).len()], [1, 1], "{query}");
+        assert_eq!([find("lead", query), find("c2", query)], [[], []], "{query}");
+    }
+    // A question to the person is the Coordinator's to read at once, and no other participant's.
+    assert_eq!(["you", "lead", "c2", "c1"].map(|name| find(name, "clarified").len()), [1, 1, 1, 0]);
+
+    group.replies("c2", None, "SECRET-c2").unwrap();
+    for name in ["you", "lead", "c1", "c2"] {
+        assert_eq!(find(name, "secret-c1 secret-c2"), [(2, 2, 2)], "{name}: open to all who took part");
+    }
+
+    // Who was in no round is told so, as by the list; one that joined since finds none.
+    let search = |name: &str| group.board.consensus_search(&group.who(name), &group.project, None, None, None);
+    for name in ["late", "chief"] {
+        not_allowed(search(name));
+    }
+    group.board.member_consensus_set(&YOU, &group.project, "late", true).unwrap();
+    assert_eq!(search("late").unwrap(), (Vec::new(), 0, false));
+    // One that left the group still reads its rounds, and one that is not found is no refusal.
+    group.board.member_consensus_set(&YOU, &group.project, "c1", false).unwrap();
+    assert_eq!((find("c1", "secret-c2").len(), find("c1", "postgres").len()), (1, 0));
+}
+
+/// What an earlier round concluded is found by those who took part in it alone, whatever takes it up
+/// again.
+#[test]
+fn a_search_finds_no_earlier_rounds_synthesis_for_who_joined_since() {
+    let group = Group::new(&["c1"], &["late"]);
+    group.asks("Topic A?");
+    group.all_reply(&["c1"]);
+    group.closes("A-CONCLUDED");
+    group.board.member_consensus_set(&YOU, &group.project, "late", true).unwrap();
+    group.ask(ConsensusAsk { question: Some("Again?".into()), parent: Some(1), ..Default::default() }).unwrap();
+    let find = |name: &str| {
+        let search = group.board.consensus_search(&group.who(name), &group.project, Some("a-concluded"), None, None);
+        search.unwrap().0.iter().map(|one| one.number).collect::<Vec<_>>()
+    };
+    assert_eq!([find("lead"), find("c1"), find("late")], [vec![1], vec![1], vec![]]);
+}
+
 /// Probe 3: a reply to a question that was amended meanwhile records nothing and brings the
 /// question as it is now, for the same turn.
 #[test]

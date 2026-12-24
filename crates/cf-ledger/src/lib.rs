@@ -39,7 +39,7 @@ pub use blocks::{
     BlockEvidence, BlockedTask, MemberBlock, RefusalKind, RefusalProvenance, Resolution, RetryAttempt, RetryKey,
     RetrySchedule, RetrySource, RetryTrigger, RetryWhen,
 };
-pub use consensus::{ConsensusEntry, ConsensusParticipant, ConsensusRound, NewConsensusRound};
+pub use consensus::{ConsensusEntry, ConsensusParticipant, ConsensusReader, ConsensusRound, NewConsensusRound};
 pub use default_team::{DefaultMember, DefaultTeam};
 pub use external_sessions::ExternalSession;
 pub use memory::{MemoryRecord, NewMemoryRecord};

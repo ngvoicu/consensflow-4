@@ -510,6 +510,7 @@ fn prepare_connection(conn: &mut Connection, allow_create: bool, backup_of: Opti
         tx.commit()?;
     }
     conn.set_db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, false)?;
+    crate::consensus::add_contains(conn)?;
     Ok(())
 }
 

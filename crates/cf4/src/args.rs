@@ -308,7 +308,12 @@ You only, from a terminal of your own
                                       Chief's or a Counsel's terminal is started again on its
                                       conversation, on the new model, once it is at rest. Another
                                       harness for either is a Switch
-  cf4 consensus list                  the Consensus Group's rounds and noted topics
+  cf4 consensus list [--find <words>] [--before <n>] [--limit <n>]
+                                      the Consensus Group's rounds and noted topics: every one, or
+                                      with an option the last first, 20 at a time (--limit: up to
+                                      50). --find takes a round's number, or words that are each
+                                      found in what it asks, what was written on it or its
+                                      synthesis; --before goes on below a round
   cf4 consensus show [<n>]            one round: its question, who replied, what is open of it and
                                       its synthesis; the active one when no number is given
   cf4 consensus skip <name> [--round <n>]
@@ -764,6 +769,7 @@ fn shape_of(verb: &[&str]) -> Shape {
         ["consensus", "amend" | "close" | "reply" | "clarify"] => {
             Shape { values: &["--round", "--file"], text_from: Some(2), ..Shape::default() }
         }
+        ["consensus", "list"] => Shape { values: &["--find", "--before", "--limit"], ..Shape::default() },
         ["consensus", "skip" | "summarize-now"] => Shape { values: &["--round"], ..Shape::default() },
         ["team", "change"] => Shape { values: &["--harness", "--model", "--effort", "--name"], ..Shape::default() },
         ["team", "retry" | "retry-cancel" | "verify-access"] => {
@@ -1214,6 +1220,12 @@ fn consensus_text(
     parse_text_or_source(line.words.get(2..).unwrap_or(&[]), after, file, what, required)
 }
 
+/// How many a command is to bring at most (`--limit`).
+fn limit_of(line: &mut Line) -> Result<Option<u32>, &'static str> {
+    let positive = |raw: String| raw.parse().ok().filter(|n| *n > 0).ok_or("--limit takes a positive integer");
+    line.option("--limit").map(positive).transpose()
+}
+
 /// The round an option of a `cf4 consensus` command names.
 fn consensus_round(line: &mut Line, option: &str) -> Result<Option<u32>, String> {
     line.option(option).map(|raw| consensus_cmd::round_of(&raw)).transpose()
@@ -1522,12 +1534,7 @@ pub(crate) fn parse_for(args: &[String], cwd: &Path, member: bool) -> Result<Inv
             let before_id = line.option("--before");
             let find = line.option("--find");
             let message_id = line.option("--message");
-            let limit = match line.option("--limit") {
-                Some(raw) => {
-                    Some(raw.parse::<u32>().ok().filter(|n| *n > 0).ok_or("--limit takes a positive integer")?)
-                }
-                None => None,
-            };
+            let limit = limit_of(&mut line)?;
             if !all_flag {
                 if full
                     || compact
@@ -1896,7 +1903,11 @@ pub(crate) fn parse_for(args: &[String], cwd: &Path, member: bool) -> Result<Inv
         }
         ["consensus", "list"] => {
             no_more(&all, 2, &written)?;
-            Command::Call(BoardCall::ConsensusList)
+            Command::Call(consensus_cmd::list_call(
+                line.option("--find"),
+                consensus_round(&mut line, "--before")?,
+                limit_of(&mut line)?,
+            ))
         }
         ["consensus", "show"] => {
             no_more(&all, 3, &written)?;
@@ -2203,12 +2214,7 @@ pub(crate) fn parse_for(args: &[String], cwd: &Path, member: bool) -> Result<Inv
             let topic = line.option("--topic").map(|w| memory_topic_of(&w)).transpose()?;
             let handle = line.option("--id");
             let history = line.switch("--history");
-            let limit = match line.option("--limit") {
-                Some(raw) => {
-                    Some(raw.parse::<u32>().ok().filter(|n| *n > 0).ok_or("--limit takes a positive integer")?)
-                }
-                None => None,
-            };
+            let limit = limit_of(&mut line)?;
             let query_text = all.get(2..).unwrap_or(&[]).join(" ");
             let query = (!query_text.trim().is_empty()).then_some(query_text);
             Command::Call(BoardCall::MemorySearch { query, task_id, kind, topic, handle, history, limit })

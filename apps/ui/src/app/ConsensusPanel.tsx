@@ -1,4 +1,5 @@
 import { type CSSProperties, memo, useEffect, useId, useRef, useState } from "react";
+import { flushSync } from "react-dom";
 import type { BoardCall } from "../bindings/BoardCall";
 import type { ConsensusEntryKind } from "../bindings/ConsensusEntryKind";
 import type { ConsensusRoundView } from "../bindings/ConsensusRoundView";
@@ -6,7 +7,8 @@ import type { ConsensusView } from "../bindings/ConsensusView";
 import type { MemberView } from "../bindings/MemberView";
 import { ask } from "../host/board";
 import type { Bridge } from "../host/bridge";
-import { accentOf, activeRound, canSkip, ENTRY_WORDS, isStale, liveWords, needsPerson, roundToShow } from "./consensus";
+import { accentOf, activeRound, canSkip, ENTRY_WORDS, isOver, isStale, liveWords, needsPerson, recentRounds, repliesOf, roundToShow } from "./consensus";
+import { ConsensusSearch } from "./ConsensusSearch";
 import { keep, kept } from "./layout";
 import { SafeMarkdown } from "./markdown";
 import { Icon, ICONS, Problem, type TabPanel } from "./parts";
@@ -75,8 +77,7 @@ function LiveRound({
   onCall: (call: RoundCall) => void;
 }) {
   const sealed = round.openedAtMs === undefined;
-  const targeted = round.participants.filter((one) => one.role === "targeted");
-  const answered = targeted.filter((one) => one.status === "answered").length;
+  const { targetedCount, answeredCount } = repliesOf(round);
   return (
     <section className="consensus-live" aria-label={`Active round ${round.number}`}>
       <header className="consensus-live-head">
@@ -86,7 +87,7 @@ function LiveRound({
         </h3>
         <span className="consensus-version">v{round.version}</span>
         <span className="consensus-progress" role="status">
-          {answered} of {targeted.length} answered · {sealed ? "sealed" : "opened"}
+          {answeredCount} of {targetedCount} answered · {sealed ? "sealed" : "opened"}
         </span>
         {sealed ? (
           <button
@@ -190,14 +191,23 @@ function RoundRecord({ round, regular }: { round: ConsensusRoundView; regular: r
   );
 }
 
+/** One round whole from the host, or why it could not be read. */
+async function readRound(bridge: Bridge, project: string, number: number): Promise<ConsensusRoundView | string> {
+  const answer = await ask(bridge, project, { call: "consensusShow", round: number });
+  if (!answer.ok) return answer.why;
+  return answer.reply.reply === "consensusRound" ? answer.reply.round : `the host answered ${answer.reply.reply}`;
+}
+
 /**
  * What the Consensus tab shows over the Coordinator's terminal: the active round's checklist,
- * always, and under it every round's record, folded until asked for so the terminal keeps the room.
+ * always, and under it the rounds' record, folded until asked for so the terminal keeps the room.
+ * The last rounds are a press away; an older one is searched for, and read from the host when picked.
  */
 export function ConsensusPanel({
   bridge,
   project,
   consensus,
+  canSearch,
   regular,
   panel,
   onOpen,
@@ -206,6 +216,8 @@ export function ConsensusPanel({
   bridge: Bridge;
   project: string;
   consensus: ConsensusView | null | undefined;
+  /** The host searches the rounds, and so may have more of them than `consensus` holds. */
+  canSearch: boolean;
   /** The Counsels beside the Coordinator, in the order of their tabs. */
   regular: readonly MemberView[];
   panel: TabPanel;
@@ -214,14 +226,27 @@ export function ConsensusPanel({
   onChanged: () => void;
 }) {
   const [open, setOpen] = useState(() => kept(openKey(project)) === "open");
-  const [picked, setPicked] = useState<number | null>(null);
+  /** Kept as it was last read, as the board brings only the last rounds. */
+  const [picked, setPicked] = useState<ConsensusRoundView | null>(null);
+  const [searching, setSearching] = useState(false);
+  /** The older round being read from the host, and why where it could not be. */
+  const [reading, setReading] = useState<{ round: number; why?: string } | null>(null);
+  /** Counts what was picked: an older round that arrives after another was picked is dropped. */
+  const showSeq = useRef(0);
   const [busy, setBusy] = useState(false);
   /** Why the host refused, and the round it was asked of: on another round it is not shown. */
   const [refused, setRefused] = useState<{ round: number; why: string } | null>(null);
   const recordId = useId();
+  const searchId = useId();
   const picker = useRef<HTMLElement>(null);
+  const searchToggle = useRef<HTMLButtonElement>(null);
+  const drawer = useRef<HTMLDivElement>(null);
+  const root = useRef<HTMLDivElement>(null);
 
   const rounds = consensus?.rounds ?? [];
+  const total = consensus?.totalRounds ?? rounds.length;
+  const recent = recentRounds(rounds);
+  const hasOlder = total > recent.length;
   const live = activeRound(consensus);
   const shown = roundToShow(rounds, picked);
 
@@ -231,6 +256,72 @@ export function ConsensusPanel({
       picker.current?.querySelector('[aria-current="true"]')?.scrollIntoView?.({ block: "nearest", inline: "nearest" });
     }
   }, [open, panel.hidden, shown?.number]);
+
+  // A picked round goes on changing until it is over: it is taken from the board while it is there,
+  // and read again on the board's news once it is not.
+  useEffect(() => {
+    if (!picked) return;
+    const { number } = picked;
+    const here = rounds.find((round) => round.number === number);
+    if (here || isOver(picked)) {
+      setReading((was) => (was && was.round === number ? null : was));
+      setPicked(here ?? picked);
+      return;
+    }
+    let latest = true;
+    const turn = showSeq.current;
+    void readRound(bridge, project, number).then((round) => {
+      if (!latest || turn !== showSeq.current) return;
+      const failed = typeof round === "string";
+      // What is said of another round, asked for meanwhile, stays.
+      setReading((was) => (was && was.round !== number ? was : failed ? { round: number, why: round } : null));
+      if (!failed) setPicked(round);
+    });
+    return () => {
+      latest = false;
+    };
+  }, [consensus]);
+
+  const pick = (round: ConsensusRoundView) => {
+    showSeq.current++;
+    setReading(null);
+    // The active round is followed, not picked: the next one opened is then shown in its place.
+    setPicked(round.state === "active" ? null : round);
+  };
+
+  /** Brings the row of rounds to the panel's top: what was asked for is under it, and the panel is short. */
+  const scrollToRow = () => {
+    const row = picker.current?.getBoundingClientRect();
+    if (root.current && row) root.current.scrollTop += row.top - root.current.getBoundingClientRect().top - 8;
+  };
+
+  /** Shows a round that was searched for in the drawer's place, and takes the keyboard to it. */
+  const showFound = (round: ConsensusRoundView) => {
+    const hadFocus = drawer.current?.contains(document.activeElement);
+    flushSync(() => {
+      pick(round);
+      setSearching(false);
+    });
+    scrollToRow();
+    if (hadFocus) picker.current?.querySelector<HTMLElement>('[aria-current="true"]')?.focus({ preventScroll: true });
+  };
+
+  const pickFound = async (number: number) => {
+    const here = rounds.find((round) => round.number === number);
+    if (here) {
+      showFound(here);
+      return;
+    }
+    const turn = ++showSeq.current;
+    setReading({ round: number });
+    const round = await readRound(bridge, project, number);
+    if (turn !== showSeq.current) return;
+    if (typeof round === "string") {
+      setReading({ round: number, why: round });
+    } else {
+      showFound(round);
+    }
+  };
 
   const act = async (call: RoundCall) => {
     setBusy(true);
@@ -245,7 +336,7 @@ export function ConsensusPanel({
   };
 
   return (
-    <div className="consensus-panel" role="tabpanel" id={panel.id} aria-labelledby={panel.labelledBy} hidden={panel.hidden}>
+    <div ref={root} className="consensus-panel" role="tabpanel" id={panel.id} aria-labelledby={panel.labelledBy} hidden={panel.hidden}>
       {live ? (
         <LiveRound round={live} regular={regular} busy={busy} onOpen={onOpen} onCall={(call) => void act(call)} />
       ) : (
@@ -265,33 +356,77 @@ export function ConsensusPanel({
             aria-controls={recordId}
             onClick={() => {
               setOpen(!open);
+              setSearching(false);
               keep(openKey(project), open ? "folded" : "open");
             }}
           >
             <Icon paths={ICONS.fold} />
             Question, positions and syntheses
             <span className="consensus-version">
-              {rounds.length} {rounds.length === 1 ? "round" : "rounds"}
+              {total} {total === 1 ? "round" : "rounds"}
             </span>
           </button>
           <div id={recordId} hidden={!open}>
             {open ? (
               <>
-                <nav className="consensus-picker" aria-label="Rounds" ref={picker}>
-                  {rounds.map((round) => (
+                <div className="consensus-picker-row">
+                  <nav className="consensus-picker" aria-label="Rounds" ref={picker}>
+                    {(recent.some((round) => round.number === shown.number) ? recent : [...recent, shown]).map((round) => (
+                      <button
+                        key={round.number}
+                        type="button"
+                        data-state={round.state}
+                        aria-current={round.number === shown.number ? "true" : undefined}
+                        title={round.title}
+                        onClick={() => pick(round)}
+                      >
+                        #{round.number} <span className="consensus-pill">{round.state}</span>
+                      </button>
+                    ))}
+                  </nav>
+                  {total > 1 ? (
                     <button
-                      key={round.number}
+                      ref={searchToggle}
                       type="button"
-                      data-state={round.state}
-                      aria-current={round.number === shown.number ? "true" : undefined}
-                      title={round.title}
-                      // The active round is followed, not picked: the next one opened is then shown in its place.
-                      onClick={() => setPicked(round.state === "active" ? null : round.number)}
+                      className="quiet-button"
+                      aria-expanded={searching}
+                      aria-controls={searchId}
+                      onClick={() => {
+                        flushSync(() => setSearching(!searching));
+                        if (!searching) scrollToRow();
+                      }}
                     >
-                      #{round.number} <span className="consensus-pill">{round.state}</span>
+                      {hasOlder ? "Search older…" : "Search"}
                     </button>
-                  ))}
-                </nav>
+                  ) : null}
+                </div>
+                <div id={searchId} ref={drawer} hidden={!searching}>
+                  {searching ? (
+                    <ConsensusSearch
+                      bridge={bridge}
+                      project={project}
+                      rounds={rounds}
+                      recent={recent}
+                      hasOlder={hasOlder}
+                      canSearchHost={canSearch}
+                      shown={shown.number}
+                      onPick={(number) => void pickFound(number)}
+                      onClose={() => {
+                        flushSync(() => setSearching(false));
+                        searchToggle.current?.focus();
+                      }}
+                    />
+                  ) : null}
+                </div>
+                {reading?.why ? (
+                  <Problem>
+                    Could not load #{reading.round}: {reading.why}
+                  </Problem>
+                ) : reading ? (
+                  <p className="consensus-empty" role="status">
+                    Loading #{reading.round}…
+                  </p>
+                ) : null}
                 <RoundRecord key={shown.number} round={shown} regular={regular} />
               </>
             ) : null}
