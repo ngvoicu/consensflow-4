@@ -960,6 +960,7 @@ impl Board {
             pending_approvals: None,
             default_team_differing: Vec::new(),
             consensus: None,
+            routines_attention: None,
         })
     }
 

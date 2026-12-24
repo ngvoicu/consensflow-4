@@ -384,6 +384,20 @@ fn needs_of(call: &BoardCall) -> Vec<Need> {
             refused_again: "it was reached again, but no longer searches Consensus rounds: nothing was sent again. \
                             Update ConsensFlow and restart its host before trying again",
         }),
+        BoardCall::RoutineList
+        | BoardCall::RoutineRuns { .. }
+        | BoardCall::RoutinePreview { .. }
+        | BoardCall::RoutineSave { .. }
+        | BoardCall::RoutineSetEnabled { .. }
+        | BoardCall::RoutineRemove { .. }
+        | BoardCall::RoutineRunNow { .. } => needs.push(Need {
+            capability: cf_proto::ROUTINES_CAPABILITY,
+            refused: "this host does not support routines (it is of a ConsensFlow from before them): nothing was \
+                      sent. Update ConsensFlow and restart its host, then try again",
+            refused_again: "it was reached again, but no longer supports routines: nothing was sent again, and \
+                            whether the first try was done is not known. Update ConsensFlow and restart its host \
+                            before trying again",
+        }),
         BoardCall::MemorySearch { .. } | BoardCall::MemorySave { .. } | BoardCall::MemoryWithdraw { .. } => {
             needs.push(project_memory());
         }
@@ -2822,6 +2836,28 @@ mod tests {
         assert_eq!(within(&line, search).await, Ok(BoardReply::Heard));
     }
 
+    /// A host from before routines is sent none of their calls.
+    #[tokio::test]
+    async fn routines_are_asked_only_of_a_host_that_has_them() {
+        let calls = [
+            BoardCall::RoutineList,
+            BoardCall::RoutineRunNow { id: 1 },
+            BoardCall::RoutineSetEnabled { id: 1, enabled: true },
+        ];
+        let (line, _, mut heard) = line_advertising((Does::Answers, &["consensus-group"]), (Does::Answers, &[])).await;
+        for call in calls.clone() {
+            let failed = within_typed(&line, call).await.unwrap_err();
+            assert_eq!(failed.code(), "HOST_UNSUPPORTED");
+            assert!(failed.message().contains("does not support routines"), "{}", failed.message());
+        }
+        assert!(all(&mut heard).is_empty());
+
+        let (line, _, _) = line_advertising((Does::Answers, &["routines"]), (Does::Answers, &[])).await;
+        for call in calls {
+            assert_eq!(within(&line, call).await, Ok(BoardReply::Heard));
+        }
+    }
+
     /// `m-4335`: a project is archived or restored only by a host advertising `project-archive`:
     /// one from before is sent nothing; and, closed under, the call goes again, with its `op_id`,
     /// only to a host that still advertises it, else the caller is told the first try's end is not
@@ -3827,6 +3863,7 @@ mod tests {
                     specs: None,
                     inbox_for_you: None,
                     archived: false,
+                    closed: false,
                 },
                 members: Vec::new(),
                 tasks: vec![task.clone()],
@@ -3835,6 +3872,7 @@ mod tests {
                 pending_approvals: None,
                 default_team_differing: Vec::new(),
                 consensus: None,
+                routines_attention: None,
             },
         };
         let json = json_of(&board);
@@ -4549,6 +4587,7 @@ mod tests {
             specs: None,
             inbox_for_you: None,
             archived: false,
+            closed: false,
         };
         let req = || ProjectAddArgs {
             dir: "/work/demo".to_owned(),

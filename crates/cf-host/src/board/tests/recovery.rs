@@ -337,7 +337,7 @@ fn errored_pane(pane_id: &str, due: bool) -> LivePane {
 }
 
 /// A note from the person that waits in `key`'s terminal.
-fn unread_in(rt: &BoardRuntime, p: &cf_ledger::Project, key: PaneKey) {
+pub(super) fn unread_in(rt: &BoardRuntime, p: &cf_ledger::Project, key: PaneKey) {
     let note = cf_ledger::NewMessage {
         project_id: p.id,
         to: cf_ledger::Party::Member(key.member),
@@ -2362,28 +2362,8 @@ fn disk_runtime(dir: &Path) -> Arc<BoardRuntime> {
     disk_runtime_with(dir, 10_000, Arc::new(MockHarness("mock")))
 }
 
-/// A host on the board store of `dir`, made where there is none yet.
 pub(super) fn disk_runtime_with(dir: &Path, now_ms: u64, harness: Arc<dyn Harness>) -> Arc<BoardRuntime> {
-    let path = dir.join("board.sqlite3");
-    let cfg = BoardConfig {
-        ledger_path: path.clone(),
-        launches_root: dir.join("launches"),
-        cf4: PathBuf::from("/usr/bin/true"),
-        env: Env::from_pairs([("HOME", dir.as_os_str().to_os_string())]),
-        harnesses: vec![harness],
-        leftovers: Leftovers::End,
-        #[cfg(feature = "fault-inject")]
-        crash_at: None,
-    };
-    BoardRuntime::open_with(
-        Ledger::open(&path).unwrap(),
-        Arc::new(ManualClock::at(now_ms)),
-        cfg,
-        &dir.join("host.sock"),
-        Arc::new(PaneRegistry::new()),
-        tokio::runtime::Handle::current(),
-    )
-    .unwrap()
+    file_runtime_with(dir, Arc::new(ManualClock::at(now_ms)), vec![harness]).0
 }
 
 #[tokio::test]

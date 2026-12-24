@@ -226,9 +226,18 @@ pub fn commands_for_capabilities(
     out
 }
 
-/// The Consensus Group's commands of a Counsel with a place in it.
+/// The commands of a Consensus round. A Counsel outside the group has those a routine's round takes.
 fn consensus_commands(place: BriefRole) -> Vec<Command> {
+    let asked = [
+        Command { op: "consensus_show", cli: "cf4 consensus show [<n>]", what: "Reread a round you were asked in." },
+        Command {
+            op: "consensus_reply",
+            cli: "cf4 consensus reply \"<text>\" [--round <n>]",
+            what: "Reply to what the board asked you in a round. A routine asks in one as well.",
+        },
+    ];
     match place {
+        BriefRole::Member(role) if role.is_counsel() => asked.into(),
         BriefRole::Member(_) => Vec::new(),
         BriefRole::ConsensusCoordinator => vec![
             Command {
@@ -262,23 +271,14 @@ fn consensus_commands(place: BriefRole) -> Vec<Command> {
                 what: "Read a round, its status and what is open of it.",
             },
         ],
-        BriefRole::ConsensusParticipant => vec![
-            Command {
-                op: "consensus_show",
-                cli: "cf4 consensus show [<n>]",
-                what: "Reread a Consensus round you are in.",
-            },
-            Command {
-                op: "consensus_reply",
-                cli: "cf4 consensus reply \"<text>\" [--round <n>]",
-                what: "Reply to what the board asked you for a Consensus round.",
-            },
-            Command {
+        BriefRole::ConsensusParticipant => {
+            let clarify = Command {
                 op: "consensus_clarify",
                 cli: "cf4 consensus clarify \"<question>\" [--round <n>]",
-                what: "Ask the user what you need to know before you can reply.",
-            },
-        ],
+                what: "Ask the user what you need to know before you can reply. Not in a routine round.",
+            };
+            asked.into_iter().chain([clarify]).collect()
+        }
     }
 }
 

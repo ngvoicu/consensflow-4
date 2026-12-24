@@ -67,13 +67,14 @@ describe("a member in a dialog", () => {
   });
 });
 
-/** A project as the host lists it: active, `closed` (paused), or `archived` (and so paused). */
-const listed = (slug: string, state: "active" | "closed" | "archived" = "active", dir = `/${slug}`): ProjectView => ({
+/** A project as the host lists it: active, `paused`, `closed` (and so paused), or `archived` (and so closed). */
+const listed = (slug: string, state: "active" | "paused" | "closed" | "archived" = "active", dir = `/${slug}`): ProjectView => ({
   slug,
   name: slug,
   dir,
   description: null,
   paused: state !== "active",
+  ...(state === "closed" || state === "archived" ? { closed: true } : {}),
   ...(state === "archived" ? { archived: true } : {}),
 });
 const slugs = (projects: readonly ProjectView[]) => projects.map((one) => one.slug);
@@ -91,12 +92,13 @@ describe("the project shown", () => {
     expect(projectToShow(null, null, null)).toBeNull();
   });
 
-  it("is an active one before a closed one before an archived one, whatever the host lists first", () => {
+  it("is an active one before a paused, a closed and an archived one, whatever the host lists first", () => {
     const all = [listed("old", "archived"), listed("shut", "closed"), listed("live"), listed("live2")];
     expect(projectToShow(all, null, null)).toBe("live");
     expect(projectToShow(all, "gone", null)).toBe("live");
-    // None active: the first closed, never the archived one the host lists first.
+    // None active: the first paused, then the first closed, never the archived one the host lists first.
     expect(projectToShow([listed("old", "archived"), listed("shut", "closed"), listed("shut2", "closed")], null, null)).toBe("shut");
+    expect(projectToShow([listed("shut", "closed"), listed("rests", "paused")], null, null)).toBe("rests");
     // Only archived ones are left: the first of them, so the window is not blank.
     expect(projectToShow([listed("old", "archived"), listed("older", "archived")], null, null)).toBe("old");
   });
@@ -110,25 +112,31 @@ describe("the project shown", () => {
 
 describe("the list of projects in its groups", () => {
   it("puts each project in one group and keeps the host's order within it", () => {
-    const all = [listed("c", "closed"), listed("a"), listed("z", "archived"), listed("b"), listed("d", "closed"), listed("y", "archived")];
+    const all = [listed("c", "closed"), listed("a"), listed("z", "archived"), listed("b"), listed("e", "paused"), listed("d", "closed"), listed("y", "archived")];
     const groups = groupProjects(all);
     expect(slugs(groups.active)).toEqual(["a", "b"]);
+    expect(slugs(groups.paused)).toEqual(["e"]);
     expect(slugs(groups.closed)).toEqual(["c", "d"]);
     expect(slugs(groups.archived)).toEqual(["z", "y"]);
-    expect(groupProjects([])).toEqual({ active: [], closed: [], archived: [] });
+    expect(groupProjects([])).toEqual({ active: [], paused: [], closed: [], archived: [] });
   });
 
-  it("takes a closed project for closed, never for archived: only the person archives", () => {
-    // The host opens every project paused: none of them becomes archived by that.
-    const groups = groupProjects([listed("a", "closed"), { ...listed("b", "closed"), archived: false }]);
-    expect(slugs(groups.closed)).toEqual(["a", "b"]);
-    expect(groups.archived).toEqual([]);
+  it("takes a project the host opened paused for neither closed nor archived: only the person does either", () => {
+    const groups = groupProjects([listed("a", "paused"), { ...listed("b", "paused"), closed: false, archived: false }]);
+    expect(slugs(groups.paused)).toEqual(["a", "b"]);
+    expect([groups.closed, groups.archived]).toEqual([[], []]);
   });
 
-  it("goes, when the project shown is archived, to the first still active, else the first closed", () => {
+  it("lists a paused project as closed where the host does not tell the two apart", () => {
+    const groups = groupProjects([listed("a", "paused"), listed("b"), listed("c", "archived")], false);
+    expect([groups.active, groups.paused, groups.closed, groups.archived].map(slugs)).toEqual([["b"], [], ["a"], ["c"]]);
+  });
+
+  it("goes, when the project shown is archived, to the first still active, else the first paused, else the first closed", () => {
     const all = [listed("shut", "closed"), listed("mine", "closed"), listed("live"), listed("old", "archived")];
     expect(nextProjectAfterArchive(all, "mine")).toBe("live");
     expect(nextProjectAfterArchive([listed("mine", "closed"), listed("shut", "closed"), listed("old", "archived")], "mine")).toBe("shut");
+    expect(nextProjectAfterArchive([listed("mine", "closed"), listed("shut", "closed"), listed("rests", "paused")], "mine")).toBe("rests");
     // The list has heard of the archiving already: the same.
     expect(nextProjectAfterArchive([listed("mine", "archived"), listed("shut", "closed")], "mine")).toBe("shut");
   });

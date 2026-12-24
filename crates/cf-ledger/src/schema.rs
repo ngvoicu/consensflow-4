@@ -6,7 +6,7 @@ use rusqlite::Row;
 use crate::{LedgerError, Member, Message, Party, Project, Route, Task};
 
 /// The store's layout as this code reads and writes it, made whole when the store is new.
-pub const SCHEMA_VERSION: i64 = 50;
+pub const SCHEMA_VERSION: i64 = 51;
 
 pub(crate) const SCHEMA: &str = concat!("
 -- A project: a folder the person added. Its short name names it to cf4 and never changes;
@@ -538,7 +538,7 @@ CREATE TABLE spec_memory_links (
     PRIMARY KEY (spec_id, memory_id)
 );
 CREATE INDEX spec_memory_links_by_memory ON spec_memory_links (memory_id);
-", include_str!("../upgrades/49.sql"), include_str!("../upgrades/50.sql"));
+", include_str!("../upgrades/49.sql"), include_str!("../upgrades/50.sql"), include_str!("../upgrades/51.sql"));
 
 /// In `conversations.task_id` and `reminders.task_id`: the member's own, not a task's. Tasks are
 /// numbered from 1.
@@ -548,7 +548,8 @@ pub(crate) const NO_TASK: i64 = 0;
 pub(crate) const THE_PERSON: i64 = 0;
 
 pub(crate) const PROJECT_COLS: &str =
-    "id, slug, name, dir, description, specs_on, specs_folder, specs_variant, archived_at_ms, created_at_ms, auto_quota_recovery";
+    "id, slug, name, dir, description, specs_on, specs_folder, specs_variant, archived_at_ms, created_at_ms, \
+     auto_quota_recovery, closed_at_ms";
 pub(crate) const MEMBER_COLS: &str = "id, project_id, name, role, harness, model, args, pass, stopped, tier, effort, \
      model_name, roles, left_at_ms, is_consensus_coordinator, in_consensus";
 pub(crate) const TASK_COLS: &str =
@@ -578,6 +579,19 @@ pub(crate) const CLOSED_WITH_ITS_TASK: i64 = 4;
 
 /// A row as SQLite hands it over, before the text in it is read as this code's own types.
 pub(crate) type Raw<T> = rusqlite::Result<Result<T, LedgerError>>;
+
+/// Reads the value a stored word names, or ends the row in the error of a word this build does not
+/// know.
+macro_rules! known {
+    ($kind:ty, $word:expr) => {{
+        let word: String = $word;
+        match <$kind>::from_word(&word) {
+            Some(value) => value,
+            None => return Ok(Err(LedgerError::Unknown(format!("{} {word:?}", stringify!($kind))))),
+        }
+    }};
+}
+pub(crate) use known;
 
 pub(crate) fn role_text(role: MemberRole) -> &'static str {
     role.word()
@@ -691,6 +705,7 @@ pub(crate) fn project_row(row: &Row<'_>) -> rusqlite::Result<Project> {
         archived: row.get::<_, Option<i64>>(8)?.is_some(),
         created_at_ms: from_ms(row.get(9)?),
         auto_quota_recovery: row.get(10)?,
+        closed_at_ms: row.get::<_, Option<i64>>(11)?.map(from_ms),
     })
 }
 

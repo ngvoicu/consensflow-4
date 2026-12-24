@@ -237,16 +237,49 @@ impl Board {
         })
     }
 
+    /// Closes a project: its routines rest until it is resumed, and a run of one under way ends. That
+    /// its terminals end is the host's to see to. The person's alone.
+    pub fn project_close(&self, caller: &Caller, project: &Project) -> Result<Project, BoardError> {
+        Self::may_resume_or_close(caller, "close a project")?;
+        self.ledger.atomic(|| {
+            self.close(project, "the project was closed")?;
+            self.project_again(project)
+        })
+    }
+
+    /// One closed already stays as of when it was.
+    fn close(&self, project: &Project, why: &str) -> Result<(), BoardError> {
+        if project.closed_at_ms.is_none() {
+            self.ledger.project_set_closed_at(project.id, Some(self.now()))?;
+        }
+        self.routines_cancel(project, why)
+    }
+
+    /// Opens a project the person closed: its routines go on from now. One that was not closed, though
+    /// its terminals ended with their host, stays as it is. The person's alone.
+    pub fn project_resume(&self, caller: &Caller, project: &Project) -> Result<Project, BoardError> {
+        Self::may_resume_or_close(caller, "resume a project")?;
+        if project.closed_at_ms.is_none() {
+            return Ok(project.clone());
+        }
+        self.ledger.atomic(|| {
+            self.ledger.project_set_closed_at(project.id, None)?;
+            self.routines_go_on(project.id)?;
+            self.project_again(project)
+        })
+    }
+
     /// Archives a project as of now: kept whole (its team, tasks, messages and history) and out
     /// of the way, and started by nothing until it is restored. One archived already stays as of
-    /// when it was. That it is closed, with none of its terminals running, is the host's to see
-    /// to before. The person's alone.
+    /// when it was. That none of its terminals runs is the host's to see to before. It is closed
+    /// from then on, also once restored. The person's alone.
     pub fn project_archive(&self, caller: &Caller, project: &Project) -> Result<Project, BoardError> {
         Self::person_only(caller, "archive a project")?;
         if project.archived {
             return Ok(project.clone());
         }
         self.ledger.atomic(|| {
+            self.close(project, "the project was archived")?;
             self.ledger.project_set_archived(project.id, Some(self.now()))?;
             self.project_again(project)
         })

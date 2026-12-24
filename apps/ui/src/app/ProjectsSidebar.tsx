@@ -1,5 +1,5 @@
-// The projects on the left, in three groups (`m-4335`): Active at work, Closed to be resumed, and
-// Archived, folded under its count until asked for. A project's card says what can be done with
+// The projects on the left, in groups (`m-4335`): Active at work, Paused since the host started,
+// Closed by the person, and Archived, folded under its count until asked for. A project's card says what can be done with
 // it there, each act an icon named by its tip and to a screen reader.
 
 import { type HTMLAttributes, type RefObject, useId } from "react";
@@ -9,6 +9,13 @@ import { PROJECT_ACTS, type ProjectAct } from "./projectActs";
 import { groupProjects, isMenuKey, type ProjectGroups, projectSaid, projectsInFolder } from "./projectForms";
 
 type Group = keyof ProjectGroups;
+
+/** The groups that are always open, in their order. */
+const OPEN_GROUPS = [
+  ["active", "Active"],
+  ["paused", "Paused"],
+  ["closed", "Closed"],
+] as const;
 
 /** The room a tip takes beyond its button: its own height, the gap between them, and a little air. */
 const TIP_ROOM = 32;
@@ -43,13 +50,16 @@ function placeTips(list: HTMLElement, within: Element | null = list) {
 const cardOf = (target: EventTarget) => (target as Element).closest(".project");
 
 /**
- * The acts on a card, by its project's group. An archived project is restored (to Closed) before
+ * The acts on a card, by its project's group. A paused project may still run routines, so it is
+ * closed first, which ends what they started, and archived or deleted from there. An archived project is restored (to Closed) before
  * it is resumed, so it has no Resume; a host that archives nothing offers neither Archive nor Restore.
  */
 function actsOf(group: Group, canArchive: boolean): ProjectAct[] {
   switch (group) {
     case "active":
       return ["close"];
+    case "paused":
+      return ["close", "resume"];
     case "closed":
       return canArchive ? ["archive", "resume"] : ["resume"];
     case "archived":
@@ -146,6 +156,7 @@ export function ProjectsSidebar({
   rail,
   pending,
   canArchive,
+  tellsClosed,
   archivedOpen,
   onArchivedOpen,
   onFold,
@@ -168,6 +179,8 @@ export function ProjectsSidebar({
   pending: ReadonlyMap<string, ProjectAct>;
   /** Whether the host archives projects (`project-archive`). */
   canArchive: boolean;
+  /** Whether the host tells a project the person closed from one that is only paused. */
+  tellsClosed: boolean;
   archivedOpen: boolean;
   onArchivedOpen: (open: boolean) => void;
   onFold: () => void;
@@ -178,7 +191,7 @@ export function ProjectsSidebar({
 }) {
   const archivedListId = useId();
   const all = projects ?? [];
-  const groups = groupProjects(all);
+  const groups = groupProjects(all, tellsClosed);
   const cards = (group: Group) =>
     groups[group].map((one) => (
       <ProjectCard
@@ -215,22 +228,16 @@ export function ProjectsSidebar({
         onFocus={(event) => placeTips(event.currentTarget, cardOf(event.target))}
         onScroll={(event) => placeTips(event.currentTarget)}
       >
-        {groups.active.length > 0 ? (
-          <section className="project-group" data-group="active">
-            <h3 className="project-group-name">Active</h3>
-            <ul className="project-group-list" aria-label="Active projects">
-              {cards("active")}
-            </ul>
-          </section>
-        ) : null}
-        {groups.closed.length > 0 ? (
-          <section className="project-group" data-group="closed">
-            <h3 className="project-group-name">Closed</h3>
-            <ul className="project-group-list" aria-label="Closed projects">
-              {cards("closed")}
-            </ul>
-          </section>
-        ) : null}
+        {OPEN_GROUPS.map(([group, name]) =>
+          groups[group].length > 0 ? (
+            <section key={group} className="project-group" data-group={group}>
+              <h3 className="project-group-name">{name}</h3>
+              <ul className="project-group-list" aria-label={`${name} projects`}>
+                {cards(group)}
+              </ul>
+            </section>
+          ) : null,
+        )}
         {groups.archived.length > 0 ? (
           <section className="project-group" data-group="archived">
             <h3 className="project-group-name">

@@ -47,6 +47,7 @@ fn test_project(id: i64, slug: &str) -> Project {
         specs_folder: None,
         specs_variant: None,
         archived: false,
+        closed_at_ms: None,
         created_at_ms: 1,
     }
 }

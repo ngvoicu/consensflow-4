@@ -180,12 +180,16 @@ button:disabled { opacity: .45; cursor: default; }
 /* The gear, last in the bar: the host's own settings, as tall as the buttons beside it. */
 .command-bar .bar-gear { flex: none; width: 29px; height: 29px; border-radius: 6px; }
 .command-bar .bar-gear:hover:not(:disabled) { background: var(--panel-raised); border-color: #52525b; }
+/* Its name gives way to its icon in a narrow bar (below): not all of the buttons fit one in words. */
+.bar-routines { display: inline-flex; align-items: center; gap: 4px; }
+.bar-routines .icon { display: none; width: 15px; height: 15px; }
 .quiet-button[data-waiting="true"] { border-color: var(--amber); color: var(--amber); }
 /* A narrow window keeps the bar's one row (the app's own is never under 960px wide): first what
    is in it draws closer and the name beside the mark goes, then a machine that is connected is
    told by its name and its lamp alone (and Computer Use by what a press does, see desktop.css),
-   then the bar's buttons draw closer still. A machine that is not connected keeps its words, and
-   the project's name is cut short for them. Under 760px the bar wraps instead (see dialogs.css). */
+   then Routines is told by its icon alone and the bar's buttons draw closer still, in two steps.
+   A machine that is not connected keeps its words, and the project's name is cut short for them.
+   Under 760px the bar wraps instead (see dialogs.css). */
 @media (min-width: 761px) and (max-width: 1500px) {
   .command-bar { gap: 8px; }
   .brand-name { display: none; }
@@ -196,6 +200,11 @@ button:disabled { opacity: .45; cursor: default; }
 @media (min-width: 761px) and (max-width: 1180px) {
   .command-bar { gap: 6px; padding-inline: 12px; }
   .command-bar > :is(.quiet-button, .primary-button) { padding-inline: 9px; }
+  .bar-routines .icon { display: block; }
+  .bar-routines-name { display: none; }
+}
+@media (min-width: 761px) and (max-width: 1040px) {
+  .command-bar > :is(.quiet-button, .primary-button) { padding-inline: 7px; }
 }
 /* Said of the window itself: that what it shows is a preview, or comes through a dev server.
    Cut short, as the project's folder is and as readily, where the bar has no room for all of it. */

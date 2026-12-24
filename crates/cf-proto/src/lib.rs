@@ -9,6 +9,7 @@ pub mod memory;
 pub mod models;
 pub mod osc7501;
 pub mod quota;
+pub mod routines;
 pub mod rules;
 pub mod specs;
 
@@ -49,7 +50,7 @@ pub use host::{
     UpdateBlocker, BROWSER_USE_CAPABILITY, COMPUTER_USE_CAPABILITY, COMPUTER_USE_EXTENDED_CAPABILITY,
     CONSENSUS_GROUP_CAPABILITY, CONSENSUS_SEARCH_CAPABILITY, CONTINUE_SESSION_ID_CAPABILITY,
     HOST_CAPABILITIES_CAPABILITY, MAX_FRAME_BYTES, MIN_PROTOCOL_VERSION, NATIVE_SPECS_CAPABILITY,
-    PROJECT_MEMORY_CAPABILITY, PROTOCOL_VERSION, QUOTA_THRESHOLDS_CAPABILITY, REPLAY_CHUNK_BYTES,
+    PROJECT_MEMORY_CAPABILITY, PROTOCOL_VERSION, QUOTA_THRESHOLDS_CAPABILITY, REPLAY_CHUNK_BYTES, ROUTINES_CAPABILITY,
     TASK_CHECKS_CAPABILITY, TASK_SPEC_LINKS_CAPABILITY,
 };
 pub use lease::{DesktopLeaseHolder, DesktopLeaseSnapshot, DesktopLeaseState, DesktopLeaseWaiter};
@@ -64,6 +65,10 @@ pub use osc7501::{BlockedKind, Osc7501Record, ProgramState};
 pub use quota::{
     validate_quota_threshold, QuotaCapabilityView, QuotaFreshness, QuotaReadingStatus, QuotaSourceView,
     QuotaStatusView, QuotaSupportKind, QuotaThresholdRule, QuotaWindowView,
+};
+pub use routines::{
+    RoutineRunState, RoutineRunView, RoutineSchedule, RoutineSpec, RoutineView, RoutineWeekday,
+    ROUTINE_RUNS_DEFAULT_LIMIT, ROUTINE_RUNS_MAX_LIMIT, ROUTINE_TIMEOUT_MAX_MINUTES, ROUTINE_TIMEOUT_MIN_MINUTES,
 };
 pub use rules::{
     check_rules_block, GlobalRules, GlobalRulesView, RoleRules, RoleRulesArchive, CONSENSUS_COORDINATOR,

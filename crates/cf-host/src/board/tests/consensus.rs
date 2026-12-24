@@ -318,6 +318,76 @@ fn replies(body: &str) -> BoardCall {
     BoardCall::ConsensusReply { round: None, body: body.to_owned() }
 }
 
+/// `c3`, which is outside the group, asked every day at 08:00.
+fn a_routine() -> cf_proto::RoutineSpec {
+    cf_proto::RoutineSpec {
+        name: "Morning".to_owned(),
+        prompt: "What changed overnight?".to_owned(),
+        members: vec!["c3".to_owned()],
+        coordinated: false,
+        schedule: cf_proto::RoutineSchedule {
+            days: cf_proto::RoutineWeekday::ALL.to_vec(),
+            times: vec!["08:00".to_owned()],
+            timezone: "Europe/Bucharest".to_owned(),
+        },
+        timeout_minutes: 45,
+        enabled: true,
+    }
+}
+
+/// A routine is saved once for its `op_id`, run by hand and answered, and its report comes to the
+/// Inbox. The board's Consensus rounds say nothing of it, and no member is told of it.
+#[tokio::test]
+async fn a_routine_runs_over_the_host_and_is_the_persons_alone() {
+    let group = Group::new();
+    let saves = || {
+        let call = BoardCall::RoutineSave { id: None, routine: a_routine() };
+        match group.rt.handle(None, Some("p"), None, Some("op-save"), call).unwrap() {
+            BoardReply::Routine { routine } => routine,
+            other => panic!("expected a routine, got {other:?}"),
+        }
+    };
+    let saved = saves();
+    assert_eq!((saves(), saved.routine.clone()), (saved.clone(), a_routine()));
+    let id = saved.id;
+    let previewed = group.call(None, BoardCall::RoutinePreview { schedule: a_routine().schedule }).unwrap();
+    let BoardReply::RoutinePreview { next_at_ms } = previewed else { panic!("expected times, got {previewed:?}") };
+    assert_eq!((next_at_ms.len(), next_at_ms.first().copied()), (3, saved.next_run_at_ms));
+
+    let calls = [
+        BoardCall::RoutineList,
+        BoardCall::RoutineRuns { id, before: None, limit: None },
+        BoardCall::RoutinePreview { schedule: a_routine().schedule },
+        BoardCall::RoutineSave { id: Some(id), routine: a_routine() },
+        BoardCall::RoutineSetEnabled { id, enabled: false },
+        BoardCall::RoutineRunNow { id },
+        BoardCall::RoutineRemove { id },
+    ];
+    for name in ["chief", "lead", "c3"] {
+        for call in &calls {
+            let refused = group.call(Some(name), call.clone());
+            assert!(matches!(refused, Err(BoardError::NotAllowed(_))), "{name}: {refused:?}");
+        }
+        assert_eq!(group.board(Some(name)).routines_attention, None);
+    }
+
+    group.call(None, BoardCall::RoutineRunNow { id }).unwrap();
+    assert!(group.turn("c3", Some(replies("Two pull requests wait."))).contains("What changed overnight?"));
+    let board = group.board(None);
+    assert_eq!((board.unread_for_you, board.routines_attention), (1, Some(0)));
+    assert_eq!(board.consensus.unwrap().total_rounds, Some(0));
+    let runs = group.call(None, BoardCall::RoutineRuns { id, before: None, limit: None }).unwrap();
+    let BoardReply::RoutineRuns { runs, has_more: false } = runs else { panic!("expected its runs, got {runs:?}") };
+    assert_eq!(runs.iter().map(|run| run.state).collect::<Vec<_>>(), [cf_proto::RoutineRunState::Done]);
+
+    assert!(!group.board(None).project.closed);
+    group.rt.board.ledger().project_set_closed_at(group.project.id, Some(NOW)).unwrap();
+    assert!(group.board(None).project.closed);
+    assert!(matches!(group.call(None, BoardCall::RoutineRunNow { id }), Err(BoardError::Refused(_))));
+    group.call(None, BoardCall::RoutineRemove { id }).unwrap();
+    assert_eq!(group.call(None, BoardCall::RoutineList).unwrap(), BoardReply::Routines { routines: Vec::new() });
+}
+
 fn json(of: &impl serde::Serialize) -> String {
     serde_json::to_string(of).unwrap()
 }

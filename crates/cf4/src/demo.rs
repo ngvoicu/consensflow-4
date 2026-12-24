@@ -155,6 +155,7 @@ mod tests {
                 specs: None,
                 inbox_for_you: None,
                 archived: false,
+                closed: false,
             },
             members: vec![member("boss", MemberRole::Chief), member("w1", MemberRole::Worker)],
             tasks: vec![TaskView {
@@ -184,6 +185,7 @@ mod tests {
             pending_approvals: None,
             default_team_differing: Vec::new(),
             consensus: None,
+            routines_attention: None,
         }
     }
 

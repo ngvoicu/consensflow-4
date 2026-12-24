@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-// The inbox line under the command bar (`T-156`): every active project whose inbox waits for
+// The inbox line under the command bar (`T-156`): every project that is not closed whose inbox waits for
 // the person, by name and count, each opening that project's Inbox over that project. The
 // window is drawn for real here, against a host that answers as the real one does.
 
@@ -15,7 +15,7 @@ import type { MessageView } from "../bindings/MessageView";
 import type { ProjectView } from "../bindings/ProjectView";
 import type { Link, LinkState } from "../host/link";
 import { App } from "./App";
-import { activeInboxItems, InboxBanner } from "./InboxBanner";
+import { InboxBanner, inboxItemsOf } from "./InboxBanner";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 HTMLDialogElement.prototype.showModal ??= function (this: HTMLDialogElement) {
@@ -71,24 +71,34 @@ const connectedWith = (...capabilities: string[]): Extract<LinkState, { kind: "c
 describe("which projects the inbox line names", () => {
   it("names none while every count is 0 or omitted", () => {
     const projects = [project("p", { inboxForYou: 0 }), project("q")];
-    expect(activeInboxItems(projects, null, true)).toEqual([]);
-    expect(activeInboxItems(projects, board(projects[0]!), true)).toEqual([]);
+    expect(inboxItemsOf(projects, null, true, false)).toEqual([]);
+    expect(inboxItemsOf(projects, board(projects[0]!), true, false)).toEqual([]);
   });
 
-  it("names no paused project, whatever waits in it", () => {
+  it("names no paused project on a host without routines, whatever waits in it", () => {
     const projects = [project("p", { paused: true, inboxForYou: 3 }), project("q", { inboxForYou: 1 })];
-    expect(activeInboxItems(projects, null, true)).toEqual([{ slug: "q", name: "q.dev", count: 1 }]);
-    expect(activeInboxItems([projects[0]!], null, true)).toEqual([]);
+    expect(inboxItemsOf(projects, null, true, false)).toEqual([{ slug: "q", name: "q.dev", count: 1 }]);
+    expect(inboxItemsOf([projects[0]!], null, true, false)).toEqual([]);
+  });
+
+  it("names a paused project on a host that keeps routines, and none that is closed or archived", () => {
+    const waits = { paused: true, inboxForYou: 2 };
+    const projects = [project("rests", waits), project("shut", { ...waits, closed: true }), project("old", { ...waits, closed: true, archived: true }), project("live", { inboxForYou: 1 })];
+    expect(inboxItemsOf(projects, null, true, true).map((one) => one.slug)).toEqual(["rests", "live"]);
+    expect(inboxItemsOf(projects, null, true, false).map((one) => one.slug)).toEqual(["live"]);
+    // Closed on its board already, though not yet in the list: gone at once.
+    expect(inboxItemsOf([projects[0]!], board(projects[0]!, 2), true, true)).toEqual([{ slug: "rests", name: "rests.dev", count: 2 }]);
+    expect(inboxItemsOf([projects[0]!], board(project("rests", { paused: true, closed: true }), 2), true, true)).toEqual([]);
   });
 
   it("names none while the host is not connected, or before the list is there", () => {
-    expect(activeInboxItems([project("p", { inboxForYou: 2 })], null, false)).toEqual([]);
-    expect(activeInboxItems(null, null, true)).toEqual([]);
+    expect(inboxItemsOf([project("p", { inboxForYou: 2 })], null, false, false)).toEqual([]);
+    expect(inboxItemsOf(null, null, true, false)).toEqual([]);
   });
 
   it("names the project shown and the others, in the order listed", () => {
     const projects = [project("p", { inboxForYou: 1 }), project("q", { inboxForYou: 2 }), project("r")];
-    expect(activeInboxItems(projects, board(projects[0]!, 1), true)).toEqual([
+    expect(inboxItemsOf(projects, board(projects[0]!, 1), true, false)).toEqual([
       { slug: "p", name: "p.dev", count: 1 },
       { slug: "q", name: "q.dev", count: 2 },
     ]);
@@ -96,14 +106,14 @@ describe("which projects the inbox line names", () => {
 
   it("counts the project whose board is loaded from that board: unread plus drafts held, up or down to 0", () => {
     const listed = project("p", { inboxForYou: 1 });
-    expect(activeInboxItems([listed], board(project("p"), 2, [draft("m-9")]), true)).toEqual([{ slug: "p", name: "p.dev", count: 3 }]);
+    expect(inboxItemsOf([listed], board(project("p"), 2, [draft("m-9")]), true, false)).toEqual([{ slug: "p", name: "p.dev", count: 3 }]);
     // Read on the board: gone at once, though the list still says 1.
-    expect(activeInboxItems([listed], board(project("p"), 0), true)).toEqual([]);
+    expect(inboxItemsOf([listed], board(project("p"), 0), true, false)).toEqual([]);
   });
 
   it("takes paused from the loaded board too: paused there goes, resumed there comes", () => {
-    expect(activeInboxItems([project("p", { inboxForYou: 2 })], board(project("p", { paused: true }), 2), true)).toEqual([]);
-    expect(activeInboxItems([project("p", { paused: true, inboxForYou: 2 })], board(project("p"), 2), true)).toEqual([{ slug: "p", name: "p.dev", count: 2 }]);
+    expect(inboxItemsOf([project("p", { inboxForYou: 2 })], board(project("p", { paused: true }), 2), true, false)).toEqual([]);
+    expect(inboxItemsOf([project("p", { paused: true, inboxForYou: 2 })], board(project("p"), 2), true, false)).toEqual([{ slug: "p", name: "p.dev", count: 2 }]);
   });
 });
 

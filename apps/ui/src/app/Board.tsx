@@ -143,6 +143,9 @@ export function BoardPage({ bridge, board, actions, sessionScope }: { bridge: Br
  * that no member is started until the person says so. Resume leaves stopped members and
  * terminals held for inspection alone. Say here which members could not start.
  *
+ * One that is paused and not closed still runs its routines, on a host that has them (only that
+ * one counts them for the board): Close, offered beside Resume, ends what they started.
+ *
  * An archived project is paused too, and is restored before it is resumed: its one act here is
  * Restore, which returns it to closed and starts no terminal. The host refuses its Resume. Where
  * the window knows of no host that archives (an older one, or none connected), Restore is not offered.
@@ -156,30 +159,32 @@ export function Paused({ bridge, board, acts, onChanged }: { bridge: Bridge; boa
   const { canArchive, pending, run } = acts ?? own;
   const { slug } = board.project;
   const archived = Boolean(board.project.archived);
+  const closed = Boolean(board.project.closed);
   const mine: ProjectAct = archived ? "restore" : "resume";
+  const runsRoutines = !archived && !closed && board.routinesAttention !== undefined;
   const underWay = pending.get(slug) ?? null;
   const hasHold = board.members.some((member) => restartPending(member) || member.boardLinks?.some(heldOnResume));
   const section = useRef<HTMLElement>(null);
-  // Restore takes its own button away: the keyboard stays here, on the line that now offers Resume.
-  const restoredHere = useRef(false);
+  // Restore and Close each take their own button away: the keyboard stays here, on the line that now offers Resume.
+  const movedHere = useRef(false);
   useEffect(() => {
-    if (!archived && restoredHere.current) {
-      restoredHere.current = false;
+    if (!archived && movedHere.current) {
+      movedHere.current = false;
       const focused = document.activeElement;
       if (focused === null || focused === document.body) section.current?.focus();
     }
-  }, [archived]);
-  const act = async () => {
-    const asked = run(slug, mine);
+  }, [archived, closed]);
+  const act = async (which: ProjectAct) => {
+    const asked = run(slug, which);
     if (!asked) {
       return;
     }
     setProblem(null);
-    // Said before the answer: the board may show it restored first.
-    restoredHere.current = archived;
+    // Said before the answer: the board may show it moved first.
+    movedHere.current = which !== "resume";
     const result = await asked;
     if (!result?.ok) {
-      restoredHere.current = false;
+      movedHere.current = false;
     }
     // Answered for a host the window has left: nothing here is that answer's to say.
     if (!result) {
@@ -188,7 +193,15 @@ export function Paused({ bridge, board, acts, onChanged }: { bridge: Bridge; boa
     setProblem(result.words);
     onChanged();
   };
-  const name = archived ? "Archived" : "Paused";
+  const name = archived ? "Archived" : closed ? "Closed" : "Paused";
+  const now = closed
+    ? "No terminals run while closed, and routines wait."
+    : runsRoutines
+      ? "No terminals run while paused, except those a routine starts. Close stops routines too."
+      : "No terminals run while paused.";
+  const resumed = hasHold
+    ? "Resume skips stopped members and terminals held for a board link check."
+    : "Resume restarts active team members; stopped ones stay stopped.";
   return (
     <section className="paused" ref={section} tabIndex={-1} data-archived={archived ? "true" : undefined} aria-label={name}>
       <div className="paused-line">
@@ -198,24 +211,22 @@ export function Paused({ bridge, board, acts, onChanged }: { bridge: Bridge; boa
             ? canArchive
               ? "Kept whole, and no terminals run. Restore returns it to Closed without starting any; resume it from there."
               : "Kept whole, and no terminals run. Restore is not available on this host now."
-            : hasHold
-              ? "No terminals run while paused. Resume skips stopped members and terminals held for a board link check."
-              : "No terminals run while paused. Resume restarts active seats; stopped members stay stopped."}
+            : `${now} ${resumed}`}
         </span>
         {/* Its own button for each act: a second press meant for Restore never lands on Resume. */}
-        {!archived || canArchive ? (
+        {[...(runsRoutines ? (["close"] as const) : []), ...(!archived || canArchive ? [mine] : [])].map((one) => (
           <button
-            key={mine}
+            key={one}
             type="button"
-            className="primary-button"
+            className={one === mine ? "primary-button" : "quiet-button"}
             disabled={underWay !== null}
-            aria-busy={underWay === mine || undefined}
-            title={`${PROJECT_ACTS[mine].name} this project`}
-            onClick={act}
+            aria-busy={underWay === one || undefined}
+            title={`${PROJECT_ACTS[one].name} this project`}
+            onClick={() => void act(one)}
           >
-            {underWay === mine ? PROJECT_ACTS[mine].doing : PROJECT_ACTS[mine].name}
+            {underWay === one ? PROJECT_ACTS[one].doing : PROJECT_ACTS[one].name}
           </button>
-        ) : null}
+        ))}
       </div>
       {problem ? <Problem>{problem}</Problem> : null}
     </section>

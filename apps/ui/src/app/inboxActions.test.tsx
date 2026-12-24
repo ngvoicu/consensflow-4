@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-// Direct action buttons on Inbox cards (Show terminal, Open T-<n>) for actionable board notes
+// Direct action buttons on Inbox cards (Show terminal, Open T-<n>, Open report) for actionable board notes
 // and member messages, strictly scoped to the open project's live board.
 
 import { act } from "react";
@@ -201,6 +201,32 @@ describe("InboxDialog direct action buttons", () => {
       ["w5", "T-1759"],
       ["chief", null],
     ]);
+  });
+
+  it("offers Open report on a routine's report from the board alone, where the host keeps routines", () => {
+    const body = 'Routine "Morning check", round 127: the report\n\n@c1:\nNothing urgent.';
+    const message = (id: string, from: string): MessageView => ({ id, from, fromRole: from === "board" ? null : "chief", to: "you", taskId: null, kind: "note", body, replyTo: null, createdAtMs: 0 });
+    const done: string[] = [];
+    const inbox = (onOpenReport?: (round: number) => void) => (
+      <InboxDialog
+        bridge={bridge}
+        shown={{ project: "demo", reading: false, messages: [message("m-1", "board"), message("m-2", "chief")], problem: null }}
+        board={makeBoard("demo", [makeMember("chief", { role: "chief" })], [])}
+        onShowTerminal={() => undefined}
+        onOpenTask={() => undefined}
+        onOpenReport={onOpenReport}
+        onChanged={() => undefined}
+        onClose={() => done.push("closed")}
+      />
+    );
+    const page = mount(inbox((round) => done.push(`report ${round}`)));
+    const buttons = () => [...page.querySelectorAll<HTMLButtonElement>("button")].filter((one) => one.textContent === "Open report");
+    expect(buttons()).toHaveLength(1);
+    expect(buttons()[0]?.getAttribute("aria-label")).toBe("Open report of round 127");
+    act(() => buttons()[0]?.click());
+    expect(done).toEqual(["closed", "report 127"]);
+    act(() => root?.render(inbox()));
+    expect(buttons()).toHaveLength(0);
   });
 
   it("never leaks Inbox action buttons from a different project's loaded board", () => {

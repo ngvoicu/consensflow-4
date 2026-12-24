@@ -11,11 +11,14 @@ import { useCardsNow } from "./hooks";
 import { LinkifiedText } from "./markdown";
 import { Dialog } from "./parts";
 import { outlivesTasks, takesTasks } from "./roles";
+import { reportedRound } from "./routines";
 import { restingCardWords, taskTerminals } from "./words";
 
 export interface InboxMessageActionTargets {
   terminal: { member: string; taskId: string | null; primary: boolean } | null;
   taskId: string | null;
+  /** The round of a routine whose report the board brings. */
+  reportRound: number | null;
 }
 
 const CF4_SCREEN_REF = /\bcf4\s+screen\s+([A-Za-z0-9][A-Za-z0-9._-]*)(?:\s+(T-\d+))?\b/i;
@@ -40,12 +43,12 @@ function resolveMemberTerminal(member: MemberView, preferredTaskId: string | nul
 }
 
 /**
- * Resolves direct Inbox card actions (`Show terminal`, `Open T-<n>`) strictly against the shown
+ * Resolves direct Inbox card actions (`Show terminal`, `Open T-<n>`, `Open report`) strictly against the shown
  * project's live board so buttons never point at stale/exited terminals or another project.
  */
 export function inboxMessageActions(message: MessageView, project: string, board?: BoardView | null): InboxMessageActionTargets {
   if (!board || board.project.slug !== project) {
-    return { terminal: null, taskId: null };
+    return { terminal: null, taskId: null, reportRound: null };
   }
   const screenMatch = CF4_SCREEN_REF.exec(message.body);
   const screenMember = screenMatch?.[1] ?? null;
@@ -78,7 +81,7 @@ export function inboxMessageActions(message: MessageView, project: string, board
     }
   }
 
-  return { terminal, taskId };
+  return { terminal, taskId, reportRound: message.from === "board" ? reportedRound(message.body) : null };
 }
 
 /**
@@ -95,6 +98,7 @@ export function InboxDialog({
   onSaid,
   onShowTerminal,
   onOpenTask,
+  onOpenReport,
   onClose,
   onChanged,
 }: {
@@ -107,6 +111,8 @@ export function InboxDialog({
   onSaid?: ((words: string) => void) | undefined;
   onShowTerminal?: ((member: string, taskId: string | null) => void) | undefined;
   onOpenTask?: ((taskId: string) => void) | undefined;
+  /** Shows the report of a routine's round; absent where the host keeps no routines. */
+  onOpenReport?: ((round: number) => void) | undefined;
   onClose: () => void;
   onChanged: () => void;
 }) {
@@ -155,6 +161,7 @@ export function InboxDialog({
             hasApprovals={pendingApprovals.length > 0}
             onShowTerminal={onShowTerminal}
             onOpenTask={onOpenTask}
+            onOpenReport={onOpenReport}
             onClose={onClose}
             onChanged={onChanged}
           />
@@ -184,6 +191,7 @@ function Messages({
   hasApprovals,
   onShowTerminal,
   onOpenTask,
+  onOpenReport,
   onClose,
   onChanged,
 }: {
@@ -195,6 +203,8 @@ function Messages({
   hasApprovals: boolean;
   onShowTerminal?: ((member: string, taskId: string | null) => void) | undefined;
   onOpenTask?: ((taskId: string) => void) | undefined;
+  /** Shows the report of a routine's round; absent where the host keeps no routines. */
+  onOpenReport?: ((round: number) => void) | undefined;
   onClose: () => void;
   onChanged: () => void;
 }) {
@@ -210,6 +220,7 @@ function Messages({
         const targets = inboxMessageActions(message, project, board);
         const showTerm = targets.terminal && onShowTerminal ? targets.terminal : null;
         const showTask = targets.taskId && onOpenTask ? targets.taskId : null;
+        const showReport = onOpenReport ? targets.reportRound : null;
         return (
           <li key={message.id} className="strip" data-kind={message.kind}>
             <div className="strip-line">
@@ -232,8 +243,21 @@ function Messages({
                 onChanged={onChanged}
               />
             ) : null}
-            {showTerm || showTask ? (
+            {showTerm || showTask || showReport !== null ? (
               <div className="strip-actions">
+                {showReport !== null ? (
+                  <button
+                    type="button"
+                    className="quiet-button"
+                    aria-label={`Open report of round ${showReport}`}
+                    onClick={() => {
+                      onClose();
+                      onOpenReport?.(showReport);
+                    }}
+                  >
+                    Open report
+                  </button>
+                ) : null}
                 {showTerm ? (
                   <button
                     type="button"

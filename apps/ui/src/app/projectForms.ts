@@ -150,37 +150,45 @@ export function projectSaid(projects: readonly ProjectView[], one: ProjectView):
   return projectsInFolder(projects, one.dir, one.slug).length > 0 ? `${one.name} (${one.slug})` : one.name;
 }
 
-/** The list on the left in its three groups, each in the order the host lists its projects. */
+/** The list on the left in its groups, each in the order the host lists its projects. */
 export interface ProjectGroups {
   /** At work: neither closed nor archived. */
   active: ProjectView[];
-  /** Closed, to be resumed. */
+  /** Not resumed since the host started: its routines run meanwhile. */
+  paused: ProjectView[];
+  /** Closed by the person, to be resumed. */
   closed: ProjectView[];
   /** Put away by the person: restored to closed before it is resumed. */
   archived: ProjectView[];
 }
 
-/** The group a project is listed in. Archived is told apart from closed: the host opens every project closed, and archives none. */
-export function projectGroup(one: ProjectView): keyof ProjectGroups {
-  return one.archived ? "archived" : one.paused ? "closed" : "active";
+/**
+ * The group a project is listed in. The host opens every project paused, and closes and archives
+ * none. `tellsClosed`: it says which of them the person closed; one from before that says only that
+ * a project is paused, and it is listed as closed.
+ */
+export function projectGroup(one: ProjectView, tellsClosed = true): keyof ProjectGroups {
+  if (one.archived) return "archived";
+  if (!one.paused) return "active";
+  return one.closed || !tellsClosed ? "closed" : "paused";
 }
 
-export function groupProjects(projects: readonly ProjectView[]): ProjectGroups {
-  const groups: ProjectGroups = { active: [], closed: [], archived: [] };
+export function groupProjects(projects: readonly ProjectView[], tellsClosed = true): ProjectGroups {
+  const groups: ProjectGroups = { active: [], paused: [], closed: [], archived: [] };
   for (const one of projects) {
-    groups[projectGroup(one)].push(one);
+    groups[projectGroup(one, tellsClosed)].push(one);
   }
   return groups;
 }
 
 /**
- * The project to show once `slug` is archived: the first still active, else the first closed.
+ * The project to show once `slug` is archived: the first still active, else paused, else closed.
  * With every other project archived too it stays on `slug`, which says how to restore it. `slug`
  * is left out by name: the list may not have heard of its archiving yet.
  */
 export function nextProjectAfterArchive(projects: readonly ProjectView[], slug: string): string {
-  const { active, closed } = groupProjects(projects.filter((one) => one.slug !== slug));
-  return (active[0] ?? closed[0])?.slug ?? slug;
+  const { active, paused, closed } = groupProjects(projects.filter((one) => one.slug !== slug));
+  return (active[0] ?? paused[0] ?? closed[0])?.slug ?? slug;
 }
 
 /** "Alpha (alpha)", "Alpha (alpha) and Beta (beta)": projects by name, told apart by their slugs. */
@@ -403,8 +411,7 @@ export function roleWords(member: Pick<MemberView, "role" | "tier">): string {
 /**
  * The project to show when the list of projects changes: the one shown, while it is in the
  * list, archived or not; the one just started, until the list has heard of it; otherwise the
- * first as the list on the left has them, an active one before a closed one before an archived
- * one. `null` keeps what is shown.
+ * first as the list on the left has them: active, paused, closed, then archived. `null` keeps what is shown.
  */
 export function projectToShow(projects: readonly ProjectView[] | null, shown: string | null, justStarted: string | null): string | null {
   if (!projects || projects.length === 0 || (shown !== null && projects.some((one) => one.slug === shown))) {
@@ -413,8 +420,8 @@ export function projectToShow(projects: readonly ProjectView[] | null, shown: st
   if (shown !== null && shown === justStarted) {
     return null;
   }
-  const { active, closed, archived } = groupProjects(projects);
-  return (active[0] ?? closed[0] ?? archived[0])?.slug ?? null;
+  const { active, paused, closed, archived } = groupProjects(projects);
+  return (active[0] ?? paused[0] ?? closed[0] ?? archived[0])?.slug ?? null;
 }
 
 /** Maximum parallel instances allowed inside one multi-instance slot. */

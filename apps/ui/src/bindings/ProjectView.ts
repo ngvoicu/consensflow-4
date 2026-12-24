@@ -38,4 +38,10 @@ inboxForYou?: number,
  * The person archived it: it is kept whole and closed, and none of its terminals is started
  * until the person restores it (to closed). Left out of the wire when it is not.
  */
-archived?: boolean, };
+archived?: boolean, 
+/**
+ * The person closed it: its routines wait as well, until the person resumes it. One that is
+ * only `paused`, as after a restart of the host, still runs them. Left out of the wire when it
+ * is not.
+ */
+closed?: boolean, };

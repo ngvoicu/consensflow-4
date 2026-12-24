@@ -24,7 +24,7 @@ import "../../styles/capabilities.css";
 export type SaveState = "idle" | "saving" | "refused";
 
 /** The two capabilities a host is set for: what each is called, its column in the table, and what each of its two choices means. */
-const CAPABILITIES: ReadonlyArray<{ kind: CapabilityKind; title: string; column: string; means: Record<CapabilityMode, string> }> = [
+export const CAPABILITIES: ReadonlyArray<{ kind: CapabilityKind; title: string; column: string; means: Record<CapabilityMode, string> }> = [
   {
     kind: "browserUse",
     title: "Browser Use",
@@ -45,7 +45,7 @@ const CAPABILITIES: ReadonlyArray<{ kind: CapabilityKind; title: string; column:
   },
 ];
 const MODES: readonly CapabilityMode[] = ["native", "consensflow"];
-const INTEGRATIONS: Record<HarnessEffectiveIntegration, string> = { native: "Native", consensflow: "ConsensFlow", none: "—" };
+export const INTEGRATIONS: Record<HarnessEffectiveIntegration, string> = { native: "Native", consensflow: "ConsensFlow", none: "—" };
 /** A word of a newer host, which this window has no name for, is shown as the host wrote it. */
 const integrationName = (word: HarnessEffectiveIntegration) => (INTEGRATIONS as Record<string, string | undefined>)[word] ?? word;
 const otherTitle = (kind: CapabilityKind) => CAPABILITIES.find((one) => one.kind !== kind)?.title ?? "";
@@ -58,7 +58,7 @@ const otherTitle = (kind: CapabilityKind) => CAPABILITIES.find((one) => one.kind
 const COUPLED_CHOICE = "nativeCoupled";
 const COUPLED_NOT_READY = "nativeCoupledReplacementNotReady";
 /** A harness that is not on this host: named in one line under the table, with no row of its own. */
-const NOT_INSTALLED = "harnessNotInstalled";
+export const NOT_INSTALLED = "harnessNotInstalled";
 /** A harness with no integration of its own for a capability left at Native: nothing is wrong, and nothing is there. */
 const NO_NATIVE = "noNativeIntegration";
 
@@ -89,7 +89,7 @@ const problemOf = (row: HarnessCapabilityRow) => (isCoupled(row) ? `Kept with it
 const HOST_REASONS: ReadonlySet<string> = new Set(["engineMissing", "permissionMissing", "browserMissing", "noDisplay", "session0"]);
 
 /** Whether a harness does not get what was chosen for it, or cannot use what it gets. */
-const needsAttention = (row: HarnessCapabilityRow) => row.state === "unavailable" || (row.chosen === "consensflow" && row.effectiveIntegration !== "consensflow");
+export const needsAttention = (row: HarnessCapabilityRow) => row.state === "unavailable" || (row.chosen === "consensflow" && row.effectiveIntegration !== "consensflow");
 /** What to do about a row, where the row itself says it: not what is said once for the host, or for a bundle over the table. */
 const fixOf = (row: HarnessCapabilityRow) => (needsAttention(row) && !isCoupled(row) && !HOST_REASONS.has(row.reason) ? row.remediation : undefined);
 
@@ -132,7 +132,7 @@ type Busy = { act: "save"; change: Partial<Record<CapabilityKind, CapabilityMode
 type CapabilitiesRequest = Extract<HostRequest, { op: "hostCapabilitiesGet" | "hostCapabilitiesSet" | "hostCapabilitiesVerify" | "hostBrowserProvision" }>;
 
 /** One capability request: the view the host answers all four with, or why there is none. */
-async function tell(bridge: Bridge, request: CapabilitiesRequest): Promise<{ ok: true; view: HostCapabilitiesView } | { ok: false; why: string }> {
+export async function tell(bridge: Bridge, request: CapabilitiesRequest): Promise<{ ok: true; view: HostCapabilitiesView } | { ok: false; why: string }> {
   try {
     const answer = await bridge.request(request);
     if (answer.kind === "hostCapabilities") {

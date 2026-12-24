@@ -12,6 +12,7 @@ fault-inject = []
 cf-base.workspace = true
 cf-ledger.workspace = true
 cf-proto.workspace = true
+jiff.workspace = true
 thiserror.workspace = true
 
 [dev-dependencies]

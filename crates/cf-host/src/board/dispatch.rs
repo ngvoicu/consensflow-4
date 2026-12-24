@@ -69,6 +69,10 @@ fn is_pure_ledger_mutation(call: &BoardCall) -> bool {
             | BoardCall::ConsensusClarify { .. }
             | BoardCall::ConsensusSkip { .. }
             | BoardCall::ConsensusSummarizeNow { .. }
+            | BoardCall::RoutineSave { .. }
+            | BoardCall::RoutineSetEnabled { .. }
+            | BoardCall::RoutineRemove { .. }
+            | BoardCall::RoutineRunNow { .. }
     )
 }
 
@@ -91,6 +95,10 @@ fn is_incarnation_scoped_receipt(call: &BoardCall) -> bool {
             | BoardCall::NativeSpecUnlinkTask { .. }
             | BoardCall::NativeSpecLinkMemory { .. }
             | BoardCall::NativeSpecUnlinkMemory { .. }
+            | BoardCall::RoutineSave { .. }
+            | BoardCall::RoutineSetEnabled { .. }
+            | BoardCall::RoutineRemove { .. }
+            | BoardCall::RoutineRunNow { .. }
     ) || matches!(call, BoardCall::TaskNew { specs: Some(specs), .. } if !specs.is_empty())
 }
 
@@ -579,7 +587,14 @@ impl BoardRuntime {
             | BoardCall::ConsensusReply { .. }
             | BoardCall::ConsensusClarify { .. }
             | BoardCall::ConsensusSkip { .. }
-            | BoardCall::ConsensusSummarizeNow { .. } => deny(),
+            | BoardCall::ConsensusSummarizeNow { .. }
+            | BoardCall::RoutineList
+            | BoardCall::RoutineRuns { .. }
+            | BoardCall::RoutinePreview { .. }
+            | BoardCall::RoutineSave { .. }
+            | BoardCall::RoutineSetEnabled { .. }
+            | BoardCall::RoutineRemove { .. }
+            | BoardCall::RoutineRunNow { .. } => deny(),
         }
     }
 
@@ -922,6 +937,9 @@ impl BoardRuntime {
                 BoardCall::NativeSpecExport { .. } => {
                     return Err(BoardError::NotAllowed("only the user may export project specs".into()));
                 }
+                BoardCall::RoutineList | BoardCall::RoutineRuns { .. } | BoardCall::RoutinePreview { .. } => {
+                    return Err(BoardError::NotAllowed("only the user may read a project's routines".into()));
+                }
                 _ => {}
             }
         }
@@ -976,6 +994,10 @@ impl BoardRuntime {
                         | BoardCall::DefaultCounselSet { .. }
                         | BoardCall::TeamApplyDefault { .. }
                         | BoardCall::ProjectStart { .. }
+                        | BoardCall::RoutineSave { .. }
+                        | BoardCall::RoutineSetEnabled { .. }
+                        | BoardCall::RoutineRemove { .. }
+                        | BoardCall::RoutineRunNow { .. }
                 )
             {
                 let reason = match call {
@@ -989,6 +1011,10 @@ impl BoardRuntime {
                     BoardCall::MemberConsensusSet { .. } => {
                         "only the person may change who takes part in the Consensus Group"
                     }
+                    BoardCall::RoutineSave { .. }
+                    | BoardCall::RoutineSetEnabled { .. }
+                    | BoardCall::RoutineRemove { .. }
+                    | BoardCall::RoutineRunNow { .. } => "only the person may change or run a routine",
                     _ => "only the person may change or retry a team member",
                 };
                 return Err(BoardError::NotAllowed(reason.into()));
@@ -1694,6 +1720,10 @@ impl BoardRuntime {
         // that raced with this mutation is guaranteed a fresh pass after `_turn` is free.
         // `MemorySave` and `MemoryWithdraw` NEVER wake terminals or the delivery loop.
         let wake = (_turn.is_some() && !mutating_memory) || woke_proof;
+        // A reply, a Stop or a run begun by hand changes whom a routine waits for.
+        if _turn.is_some() {
+            self.wake_awaited();
+        }
         drop(_turn);
         if wake {
             self.wake.notify_one();
@@ -1873,9 +1903,9 @@ impl BoardRuntime {
         Ok(member)
     }
 
-    /// The person's act lets these members' terminals that failed to start be tried again
-    /// (`ARCH-09`: only the project's own members).
-    fn rearm_failed_starts(&self, member_ids: &HashSet<i64>) {
+    /// The person's act, or a routine that waits for them now, lets these members' terminals that
+    /// failed to start be tried again (`ARCH-09`: only the project's own members).
+    pub(super) fn rearm_failed_starts(&self, member_ids: &HashSet<i64>) {
         for (key, slot) in self.slots().iter_mut() {
             if member_ids.contains(&key.member) {
                 slot.failed_starts = 0;
@@ -2070,6 +2100,27 @@ impl BoardRuntime {
             }
             BoardCall::ConsensusList => {
                 Ok(BoardReply::ConsensusRounds { rounds: self.consensus_rounds(caller, project)? })
+            }
+            BoardCall::RoutineList => Ok(BoardReply::Routines { routines: board.routine_list(caller, project)? }),
+            BoardCall::RoutineRuns { id, before, limit } => {
+                let (runs, has_more) = board.routine_runs(caller, project, id, before, limit)?;
+                Ok(BoardReply::RoutineRuns { runs, has_more })
+            }
+            BoardCall::RoutinePreview { schedule } => {
+                Ok(BoardReply::RoutinePreview { next_at_ms: board.routine_preview(caller, &schedule)? })
+            }
+            BoardCall::RoutineSave { id, routine } => {
+                Ok(BoardReply::Routine { routine: board.routine_save(caller, project, id, &routine)? })
+            }
+            BoardCall::RoutineSetEnabled { id, enabled } => {
+                Ok(BoardReply::Routine { routine: board.routine_set_enabled(caller, project, id, enabled)? })
+            }
+            BoardCall::RoutineRemove { id } => {
+                board.routine_remove(caller, project, id)?;
+                Ok(BoardReply::RoutineRemoved { id })
+            }
+            BoardCall::RoutineRunNow { id } => {
+                Ok(BoardReply::Routine { routine: board.routine_run_now(caller, project, id)? })
             }
             BoardCall::TeamApplyDefault { slots } => {
                 self.default_team_apply(caller, project, slots.as_deref(), prefetched, changes)
@@ -2679,10 +2730,9 @@ impl BoardRuntime {
                 // Routes freed while this project was closed (for instance after a cooldown
                 // expired) dispatch now so eligible slots start immediately on resume.
                 self.set_paused(project.id, false);
-                if let Err(why) = board.give_project_in_line(project.id) {
-                    self.set_paused(project.id, true);
-                    return Err(why);
-                }
+                let resumed =
+                    board.give_project_in_line(project.id).and_then(|_| board.project_resume(caller, project));
+                let project = &resumed.inspect_err(|_| self.set_paused(project.id, true))?;
                 let mut members = board.ledger().members(project.id)?;
                 members.sort_by_key(|member| member.role != MemberRole::Chief);
                 let (mut started, mut not_started) = (Vec::new(), Vec::new());
@@ -2711,9 +2761,10 @@ impl BoardRuntime {
                 Ok(BoardReply::ProjectResumed { project: self.project_shown(project, caller), started, not_started })
             }
             BoardCall::ProjectClose => {
-                Board::may_resume_or_close(caller, "close a project")?;
-                // Paused first: nothing is started again for what is unread while its
-                // terminals are being ended.
+                let project = &board.project_close(caller, project)?;
+                // Paused first, with nobody awake for a routine: nothing is started again for what is
+                // unread while its terminals are being ended.
+                self.wake_awaited();
                 self.set_paused(project.id, true);
                 changes.desktop_revocations.push(self.desktop.fence_project(project.id, "project closed"));
                 let now = self.board.now();

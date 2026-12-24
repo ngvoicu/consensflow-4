@@ -804,7 +804,7 @@ fn number(label: &str) -> i64 {
     label.split_once('-').and_then(|(_, n)| n.parse().ok()).unwrap_or_else(|| panic!("{label}"))
 }
 
-fn project_task(title: &str, assignee: Option<&str>) -> BoardCall {
+pub(super) fn project_task(title: &str, assignee: Option<&str>) -> BoardCall {
     BoardCall::TaskNew {
         title: title.into(),
         brief: "Build it.".into(),

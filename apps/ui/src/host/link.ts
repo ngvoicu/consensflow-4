@@ -129,6 +129,10 @@ const DURABLE_BOARD_MUTATIONS = new Set([
   "consensusClarify",
   "consensusSkip",
   "consensusSummarizeNow",
+  "routineSave",
+  "routineSetEnabled",
+  "routineRemove",
+  "routineRunNow",
 ]);
 
 /**
@@ -155,6 +159,10 @@ function requiresStrictHostId(call: BoardCall): boolean {
     case "nativeSpecUnlinkTask":
     case "nativeSpecLinkMemory":
     case "nativeSpecUnlinkMemory":
+    case "routineSave":
+    case "routineSetEnabled":
+    case "routineRemove":
+    case "routineRunNow":
       return true;
     case "projectStart":
       return !!call.sessions?.length;
@@ -268,6 +276,18 @@ const NATIVE_SPECS_WRITE: Need = {
     "The reconnected host does not support native specs. It was not sent again; we could not confirm whether the spec change was saved.",
 };
 
+const ROUTINES_READ: Need = {
+  capability: "routines",
+  refused: "This host does not support routines. Nothing was sent.",
+  refusedAgain: "The reconnected host does not support routines.",
+};
+
+const ROUTINES_WRITE: Need = {
+  ...ROUTINES_READ,
+  refusedAgain:
+    "The reconnected host does not support routines. It was not sent again; we could not confirm whether the routine was changed or run.",
+};
+
 const BROWSER_USE_NEED: Need = {
   capability: "browser-use",
   refused: "This host does not support CF4 browser use. Nothing was sent.",
@@ -377,6 +397,15 @@ function needsOf(call: BoardCall): Need[] {
     case "nativeSpecLinkMemory":
     case "nativeSpecUnlinkMemory":
       return [NATIVE_SPECS_WRITE];
+    case "routineList":
+    case "routineRuns":
+    case "routinePreview":
+      return [ROUTINES_READ];
+    case "routineSave":
+    case "routineSetEnabled":
+    case "routineRemove":
+    case "routineRunNow":
+      return [ROUTINES_WRITE];
     case "browserRun":
     case "browserDiagnose":
       return [BROWSER_USE_NEED];

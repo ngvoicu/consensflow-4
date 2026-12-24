@@ -542,6 +542,9 @@ describe("the rounds' record", () => {
     expect(page.querySelector(".consensus-live .consensus-number")?.textContent).toBe("#3");
     await press(picks[1]);
     expect(page.querySelector(".consensus-record")?.textContent).toContain("Noted for later. Not asked yet.");
+    // Over without a text on it, it no longer waits for one.
+    await press(picks[2]);
+    expect(page.querySelector(".consensus-empty")?.textContent).toBe("No replies were recorded.");
   });
 });
 

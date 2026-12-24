@@ -118,11 +118,13 @@ async fn a_round_runs_over_cf4_and_a_host_restart() {
     assert!(read.contains("Which store?") && read.contains("`consensus_reply`"), "{read}");
     assert!(text_of(&answers[1]).contains("is recorded. It stays sealed"), "{answers:?}");
 
-    // The Counsel beside the group is offered none of it, and one that claims a place has none.
+    // The Counsel beside the group is offered what a routine's round takes, and is told nothing of
+    // this one. One that claims a place has none.
     let mut c3 = g.seat("c3", None).await;
     let show = [("consensus_show", json!({ "round": 1 }))];
     let (tools, answers) = g.tools(&c3, &show).await;
-    assert!(tools.is_empty() && answers[0]["_meta"]["errorCode"] == "UNKNOWN_TOOL", "{tools:?} {answers:?}");
+    assert_eq!(tools, ["consensus_show", "consensus_reply"]);
+    assert!(answers[0]["isError"] == true && !text_of(&answers[0]).contains("store"), "{answers:?}");
     c3.place = Some("participant");
     let (_, answers) = g.tools(&c3, &show).await;
     assert_eq!(answers[0]["isError"], true, "{answers:?}");
@@ -156,7 +158,10 @@ async fn a_round_runs_over_cf4_and_a_host_restart() {
     let closed = g.ok(Some(&lead), &["consensus", "close", "SQLite, both agree."], "").await;
     assert_eq!(closed, "Round 1 is closed, with its synthesis.\n");
     let late = g.ok(Some(&c2), &["consensus", "reply", "--round", "1", "One thing more."], "").await;
-    assert!(late.contains("Round 1 is closed already") && late.contains("goes to no other round"), "{late}");
+    assert!(
+        late.contains("kept with round 1, which is closed now") && late.contains("goes to no other round"),
+        "{late}"
+    );
     let whole = g.ok(None, &["consensus", "show", "1"], "").await;
     for words in ["POSITION-OF-c1", "POSITION-OF-c2", "One thing more.", "Synthesis:\nSQLite, both agree."] {
         assert!(whole.contains(words), "{words}: {whole}");

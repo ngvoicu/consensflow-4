@@ -7,6 +7,8 @@ use cf_proto::{
 
 use super::*;
 
+mod routines;
+
 const YOU: Caller = Caller::Person;
 
 /// A project with the Coordinator `lead`, on a store that can be opened again.

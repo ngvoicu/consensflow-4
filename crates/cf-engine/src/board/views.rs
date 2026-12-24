@@ -32,7 +32,7 @@ fn refusal_heading(kind: RefusalKind, stored: &str) -> String {
 
 /// What a timed rest is, and its heading (`QM-07`), by the board's exact words for it. Its stored
 /// reason is never shown: one the board does not recognise is only `legacy`.
-fn rest_shown(reason: &str) -> (LimitKind, &'static str) {
+pub(super) fn rest_shown(reason: &str) -> (LimitKind, &'static str) {
     match reason {
         "model unavailable or moved" | "its model is unavailable or has been moved" => {
             (LimitKind::Model, "Model unavailable")
@@ -431,6 +431,7 @@ impl Board {
             // What waits for the person is the host's to count (`BoardRuntime::project_shown`).
             inbox_for_you: None,
             archived: project.archived,
+            closed: project.closed_at_ms.is_some(),
         }
     }
 

@@ -35,6 +35,7 @@ import claudeUrl from "../terminal/replays/claude.bin?url";
 import codexUrl from "../terminal/replays/codex.bin?url";
 import piUrl from "../terminal/replays/pi.bin?url";
 import { toBase64 } from "./bridge";
+import { FixtureRoutines } from "./fixtureRoutines";
 import type { Link, LinkState } from "./link";
 
 const RECORDINGS: Record<string, string> = {
@@ -165,14 +166,15 @@ export function fixtureMemorySearch(
 
 /**
  * The made-up projects, as the list on the left groups them: the board's own and one more at
- * work, one closed, one archived. Close, Resume, Archive and Restore in the preview move them
+ * work, one only paused, one closed, one archived. Close, Resume, Archive and Restore in the preview move them
  * between the groups as the host does, and change nothing else.
  */
 const PROJECTS: ProjectView[] = [
   BOARD.project,
   { slug: "ledger", name: "ledger", dir: "/Users/demo/projects/ledger", description: null, paused: false },
-  { slug: "cellar", name: "cellar", dir: "/Users/demo/projects/cellar", description: "what is kept downstairs", paused: true },
-  { slug: "attic", name: "attic", dir: "/Users/demo/projects/attic", description: null, paused: true, archived: true },
+  { slug: "cellar", name: "cellar", dir: "/Users/demo/projects/cellar", description: "what is kept downstairs", paused: true, closed: true },
+  { slug: "orchard", name: "orchard", dir: "/Users/demo/projects/orchard", description: null, paused: true },
+  { slug: "attic", name: "attic", dir: "/Users/demo/projects/attic", description: null, paused: true, closed: true, archived: true },
 ];
 
 /** The made-up global rules, as the host tells them: read in Settings, and never changed in the preview. */
@@ -541,12 +543,14 @@ class FixtureLink implements Link {
         "computer-use",
         "native-specs",
         "continue-session-id",
+        "routines",
       ],
     },
   };
   private nextMessageSeq = LOG.length;
   /** Each made-up project's memory: the board's own to start with, and what the preview saves and withdraws since. */
   private memories = new Map([[BOARD.project.slug, MEMORY.map((one) => ({ ...one }))]]);
+  private routines = new FixtureRoutines(BOARD.project.slug, () => this.changedOn(BOARD.project.slug));
   private projects = PROJECTS.map((one) => ({ ...one }));
   private boardMembers: MemberView[] = BOARD.members.map((one) => ({ ...one }));
   private defaultTeam: MemberSpec[] | null = null;
@@ -809,9 +813,10 @@ class FixtureLink implements Link {
     const members = atWork ? this.boardMembers : this.boardMembers.map((member) => atRest(member, project));
     const defaultTeamDiffering = this.differingSlotsFor(this.boardMembers);
     const consensus = fixtureConsensus(members);
+    const routinesAttention = this.routines.attention(project.slug);
     return atWork
-      ? { ...BOARD, project, change: this.change, members, defaultTeamDiffering, ...(consensus ? { consensus } : {}) }
-      : { ...BOARD, project, change: this.change, unreadForYou: 0, tasks: project.slug === BOARD.project.slug ? BOARD.tasks : [], members, defaultTeamDiffering };
+      ? { ...BOARD, project, change: this.change, members, defaultTeamDiffering, routinesAttention, ...(consensus ? { consensus } : {}) }
+      : { ...BOARD, project, change: this.change, unreadForYou: 0, tasks: project.slug === BOARD.project.slug ? BOARD.tasks : [], members, defaultTeamDiffering, routinesAttention };
   }
 
   /** Changes a made-up project and says so, as the host does: the list and its board are asked for again. */
@@ -821,15 +826,20 @@ class FixtureLink implements Link {
     if (!was) {
       return null;
     }
-    const { archived: _, ...rest } = was;
-    const now: ProjectView = { ...rest, paused: group !== "active", ...(group === "archived" ? { archived: true } : {}) };
+    const { archived: _, closed: __, ...rest } = was;
+    const now: ProjectView = { ...rest, paused: group !== "active", ...(group === "active" ? {} : { closed: true }), ...(group === "archived" ? { archived: true } : {}) };
     this.projects[at] = now;
+    this.changedOn(now.slug);
+    return now;
+  }
+
+  /** Says that a project's board changed. */
+  private changedOn(project: string): void {
     this.change += 1;
-    const event: HostEvent = { event: "boardChanged", project: now.slug, change: this.change, listed: true };
+    const event: HostEvent = { event: "boardChanged", project, change: this.change, listed: true };
     queueMicrotask(() => {
       for (const listener of this.listeners) listener(event);
     });
-    return now;
   }
   state(): LinkState {
     return this.connected;
@@ -1077,6 +1087,20 @@ class FixtureLink implements Link {
           case "memorySave":
           case "memoryWithdraw":
             return this.memoryChange(request.project, request.call);
+          case "routineList":
+          case "routinePreview":
+          case "routineRuns":
+          case "routineSave":
+          case "routineSetEnabled":
+          case "routineRemove":
+          case "routineRunNow": {
+            const project = this.projects.find((one) => one.slug === request.project);
+            return project ? this.routines.answer(request.call, project, this.boardMembers) : NO_PROJECT;
+          }
+          case "consensusShow": {
+            const round = this.routines.roundOf(request.project, request.call.round);
+            return round ? { kind: "board", reply: { reply: "consensusRound", round } } : { kind: "error", code: "refused", message: "no such round" };
+          }
           case "nativeSpecList":
             return { kind: "board", reply: { reply: "nativeSpecs", specs: [] } };
           case "nativeSpecExport":

@@ -15,7 +15,7 @@ import type { TaskView } from "../bindings/TaskView";
 import type { Link, LinkState } from "../host/link";
 import type { MachinesApi, MachinesState } from "../host/machines";
 import { App } from "./App";
-import { activeInboxItems } from "./InboxBanner";
+import { inboxItemsOf } from "./InboxBanner";
 import { tipSide } from "./ProjectsSidebar";
 import { setExportSaverForTests } from "./specs/exportBundle";
 import { notRunningWords } from "./words";
@@ -66,7 +66,7 @@ function host(initial: ProjectView[], capabilities: string[] = ["project-archive
   const become = (on: typeof machine, slug: string, group: Group): ProjectView => {
     const was = on.projects.find((one) => one.slug === slug)!;
     const { archived: _, ...rest } = was;
-    const now: ProjectView = { ...rest, paused: group !== "active", ...(group === "archived" ? { archived: true } : {}) };
+    const now: ProjectView = { ...rest, paused: group !== "active", closed: group !== "active", ...(group === "archived" ? { archived: true } : {}) };
     on.projects = on.projects.map((one) => (one.slug === slug ? now : one));
     change += 1;
     // Only the machine the link reaches is heard.
@@ -224,6 +224,30 @@ describe("the list of projects, in its groups", () => {
     // The first project in use is shown, not the archived one the host lists first.
     expect(shown()).toBe("live");
     expect(header()).toBe("live");
+  });
+
+  it("lists a paused project apart from those the person closed, on a host that tells them apart", async () => {
+    const projects = [listed("shut", "closed", { closed: true }), listed("rests", "closed"), listed("live")];
+    await mount(host(projects, ["project-archive", "routines"]));
+    expect(groups()).toEqual(["active: live", "paused: rests", "closed: shut"]);
+    expect(all(".sidebar .project-group-name").map((name) => name.textContent)).toEqual(["Active", "Paused", "Closed"]);
+    // Its routines may be running: it is closed before it is archived or deleted.
+    expect(labels("rests")).toEqual(["Close rests", "Resume rests"]);
+    expect(labels("shut")).toEqual(["Delete shut", "Archive shut", "Resume shut"]);
+    act(() => root?.unmount());
+    document.body.replaceChildren();
+    // One from before says only that they are paused.
+    await mount(host(projects));
+    expect(groups()).toEqual(["active: live", "closed: shut rests"]);
+    expect(labels("rests")).toEqual(["Delete rests", "Archive rests", "Resume rests"]);
+  });
+
+  it("closes a paused project from its card, which moves to Closed", async () => {
+    const at = host([listed("live"), listed("rests", "closed")], ["project-archive", "routines"]);
+    await mount(at);
+    await press(button("Close rests"));
+    expect(at.asked).toEqual(["projectClose rests"]);
+    expect(groups()).toEqual(["active: live", "closed: rests"]);
   });
 
   it("shows only the groups that hold a project", async () => {
@@ -672,8 +696,8 @@ describe("an archived project, shown", () => {
     expect(all(".chief-col .terminal-card button").map((one) => one.textContent)).not.toContain("Start");
     await press(banner()!.querySelector("button"));
     expect(at.asked).toEqual(["projectRestore old"]);
-    // Now closed: paused, with Resume a press of its own. The keyboard stays on that line.
-    expect(banner()?.getAttribute("aria-label")).toBe("Paused");
+    // Now closed, with Resume a press of its own. The keyboard stays on that line.
+    expect(banner()?.getAttribute("aria-label")).toBe("Closed");
     expect(all("button", banner()!).map((one) => one.textContent)).toEqual(["Resume"]);
     expect(document.activeElement).toBe(banner());
     expect(document.querySelector(".project-state")).toBeNull();
@@ -692,12 +716,12 @@ describe("an archived project, shown", () => {
   it("is never among the projects whose inbox waits", () => {
     const waits = { inboxForYou: 3 };
     const projects = [listed("live", "active", waits), listed("shut", "closed", waits), listed("old", "archived", waits)];
-    expect(activeInboxItems(projects, null, true).map((one) => one.slug)).toEqual(["live"]);
+    expect(inboxItemsOf(projects, null, true, false).map((one) => one.slug)).toEqual(["live"]);
     // Counted from its loaded board, and told archived by it before the list is.
     const board: BoardView = { project: listed("live", "archived"), change: 2, unreadForYou: 3, defaultTeamDiffering: [], tasks: [], members: [] };
-    expect(activeInboxItems(projects, board, true)).toEqual([]);
+    expect(inboxItemsOf(projects, board, true, false)).toEqual([]);
     // A host that said archived without paused is still not asked about.
-    expect(activeInboxItems([{ ...listed("odd", "active", waits), archived: true }], null, true)).toEqual([]);
+    expect(inboxItemsOf([{ ...listed("odd", "active", waits), archived: true }], null, true, false)).toEqual([]);
   });
 });
 

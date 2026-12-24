@@ -681,7 +681,7 @@ impl BoardRuntime {
         !self.closing.load(std::sync::atomic::Ordering::SeqCst)
             && !member.left
             && !member.stopped
-            && !self.is_paused(member.project_id)
+            && !self.is_member_paused(member)
             && self.has_place_for(member, key)
             && self.next_unread(key).is_some()
             && !self.task_awaits_recovery(key)
@@ -1722,7 +1722,7 @@ impl BoardRuntime {
             }
         }
         let linked = self.harnesses.get(switched.harness.as_str()).is_some_and(|h| board_channels(h.as_ref()).1);
-        let paused = self.is_paused(switched.project_id);
+        let paused = self.is_member_paused(&switched);
         let mut switch_after_loss = false;
         if let Some(slot) = self.slots().get_mut(&key) {
             slot.failed_starts = 0;
@@ -1963,7 +1963,7 @@ impl BoardRuntime {
             }
             live.pane_id.clone()
         };
-        if self.is_paused(member.project_id)
+        if self.is_member_paused(&member)
             || self.closing.load(std::sync::atomic::Ordering::SeqCst)
             || self.start_blocked(key).is_some()
             || !matches!(ledger.switch_of(member_id), Ok(None))
@@ -2066,7 +2066,7 @@ impl BoardRuntime {
             free && !member.stopped
                 && !member.left
                 && member.standing()
-                && !self.is_paused(member.project_id)
+                && !self.is_member_paused(member)
                 && !self.closing.load(std::sync::atomic::Ordering::SeqCst)
                 && conversation.is_some()
                 && conversation == change.conversation
@@ -2152,7 +2152,7 @@ impl BoardRuntime {
             let member = self.board.ledger().member(key.member).ok().flatten()?;
             (self.available_for_pane(&member, key)
                 && self.has_place_for(&member, key)
-                && !self.is_paused(member.project_id)
+                && !self.is_member_paused(&member)
                 && (recovery.is_none() || self.may_recover(&member, key)))
             .then(|| (self.member_at(&member, key), recovery))
         };
@@ -2344,7 +2344,7 @@ impl BoardRuntime {
         if self.start_blocked(key).is_some()
             || awaits
             || self.is_closing()
-            || self.is_paused(member.project_id)
+            || self.is_member_paused(member)
             || self.is_archived(member.project_id)
             || (key.task.is_none() && !matches!(self.board.ledger().switch_of(key.member), Ok(None)))
             || self.slots().get(&key).is_some_and(|slot| {

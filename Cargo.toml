@@ -32,6 +32,8 @@ cf-engine = { path = "crates/cf-engine" }
 cf-harness = { path = "crates/cf-harness" }
 cf-host = { path = "crates/cf-host" }
 base64 = "0.22"
+# When a routine runs. It reads the system's time zones, and its own copy where there are none.
+jiff = { version = "1", default-features = false, features = ["std", "tzdb-zoneinfo", "tzdb-bundle-always"] }
 parking_lot = "0.12"
 png = "0.18.1"
 portable-pty = "0.9"

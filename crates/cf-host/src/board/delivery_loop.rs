@@ -228,9 +228,9 @@ impl BoardRuntime {
     }
 
     /// Computes the earliest future instant at which a time-based delivery or process-recording
-    /// transition may become due without any external event (`ARCH-23`), or a cooldown that
-    /// holds work back in line ends (`A11-06`). Returns `None` when the host is idle so `run()`
-    /// sleeps indefinitely on `Notify`.
+    /// transition may become due without any external event (`ARCH-23`), a cooldown that
+    /// holds work back in line ends (`A11-06`), or the routines are to be looked at. Returns `None`
+    /// when the host is idle so `run()` sleeps indefinitely on `Notify`.
     pub(super) fn next_delivery_deadline(&self, pass_now: UptimeMs, pass_instant: Instant) -> Option<Instant> {
         let mut earliest: Option<Instant> = None;
         let mut consider = |at: Instant| {
@@ -326,6 +326,9 @@ impl BoardRuntime {
             {
                 consider(deadline);
             }
+        }
+        if let Some(wait) = self.next_routine_look() {
+            consider(Instant::now() + wait);
         }
         earliest
     }
@@ -535,7 +538,7 @@ impl BoardRuntime {
             let Ok(Some(member)) = self.board.ledger().member(key.member) else {
                 continue;
             };
-            if member.left || member.stopped || self.is_paused(member.project_id) || self.task_awaits_recovery(key) {
+            if member.left || member.stopped || self.is_member_paused(&member) || self.task_awaits_recovery(key) {
                 continue;
             }
             match self.board.active_cooldown(member.id) {
@@ -598,7 +601,7 @@ impl BoardRuntime {
         let may_start = |member: &Member| {
             !member.left
                 && !member.stopped
-                && !self.is_paused(member.project_id)
+                && !self.is_member_paused(member)
                 && !self.closing.load(std::sync::atomic::Ordering::SeqCst)
                 && self.start_blocked(key).is_none()
                 && !self.task_awaits_recovery(key)
@@ -697,7 +700,7 @@ impl BoardRuntime {
         };
         // Sweep only active (open, non-archived) projects: paused and archived projects stay
         // undispatched until the person explicitly resumes them (`ProjectResume`).
-        let paused: HashSet<i64> = self.paused.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
+        let paused = self.paused().projects.clone();
         let given = self.board.ledger().atomic(|| -> Result<Vec<Project>, BoardError> {
             let mut projects = Vec::new();
             for project in self.board.ledger().projects()? {
@@ -891,6 +894,7 @@ impl BoardRuntime {
         // Expired operation receipts: on the first pass, then once an hour of uptime.
         self.prune_receipts_when_due();
         self.give_after_rest();
+        self.run_routines();
         // A terminal left in its error that Try again asked for is ended off this pass and the
         // board's turn, and a later pass starts it again on its conversation. Not told anything
         // by this pass meanwhile. One that was not ended after all, with something to read, has
@@ -1013,14 +1017,15 @@ impl BoardRuntime {
         if !self.has_place_for(&member, key) {
             return;
         }
-        // In a paused project nothing was tried: nobody is told that a member was not reached
-        // while its terminal is not there. The project's own line says it is paused.
+        // In a paused project nothing was tried, unless a routine waits for the member: nobody is told
+        // that it was not reached while its terminal is not there. The project's own line says it is
+        // paused.
         let has_pane = self.slots().get(&key).is_some_and(|slot| slot.live.is_some());
         if has_pane && self.sibling_owns_turn(key).unwrap_or(true) {
             // A sibling's turn is a temporary hold, never failed delivery.
             return;
         }
-        if !has_pane && self.is_paused(member.project_id) {
+        if !has_pane && self.is_member_paused(&member) {
             return;
         }
         // A member the person stopped is never started by the board: what is written to it
@@ -1102,7 +1107,7 @@ impl BoardRuntime {
             return Launch::Invalid;
         }
         if member.stopped
-            || self.is_paused(member.project_id)
+            || self.is_member_paused(&member)
             || !matches!(ledger.project(member.project_id), Ok(Some(_)))
             || self.task_awaits_recovery(key)
             || ledger.stop_unproven(key.member, key.task).unwrap_or(true)

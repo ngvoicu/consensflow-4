@@ -3,7 +3,7 @@
 //! about what may happen are `cf-engine`'s.
 //!
 //! Organized into domain submodules (`schema`, `migrate`, `projects`, `members`, `consensus`,
-//! `default_team`, `default_counsel`, `blocks`, `tasks`, `stops`, `messages`, `reminders`, `said`, `processes`, `receipts`) with
+//! `default_team`, `default_counsel`, `blocks`, `tasks`, `stops`, `messages`, `reminders`, `routines`, `said`, `processes`, `receipts`) with
 //! `prepare_cached()` on hot queries (`ARCH-25`).
 
 use std::cell::Cell;
@@ -27,6 +27,7 @@ mod processes;
 mod projects;
 mod receipts;
 mod reminders;
+mod routines;
 mod said;
 mod schema;
 mod specs;
@@ -39,7 +40,9 @@ pub use blocks::{
     BlockEvidence, BlockedTask, MemberBlock, RefusalKind, RefusalProvenance, Resolution, RetryAttempt, RetryKey,
     RetrySchedule, RetrySource, RetryTrigger, RetryWhen,
 };
-pub use consensus::{ConsensusEntry, ConsensusParticipant, ConsensusReader, ConsensusRound, NewConsensusRound};
+pub use consensus::{
+    ConsensusEntry, ConsensusOrigin, ConsensusParticipant, ConsensusReader, ConsensusRound, NewConsensusRound,
+};
 pub use default_team::{DefaultMember, DefaultTeam};
 pub use external_sessions::ExternalSession;
 pub use memory::{MemoryRecord, NewMemoryRecord};
@@ -47,6 +50,7 @@ pub use migrate::{inspect_readonly, LedgerHealth};
 pub use projects::GlobalRulesState;
 pub use receipts::{project_incarnation_receipt_scope, Reservation};
 pub use reminders::{Reminder, ReminderSet};
+pub use routines::{NewRoutineRun, Routine, RoutineRun, RoutineSettings};
 pub use schema::SCHEMA_VERSION;
 pub use specs::{
     decode_spec_milestones, encode_spec_milestones, NeutralCriterion, NeutralSpec, NewProjectSpec, ProjectSpec,
@@ -179,6 +183,9 @@ pub struct Project {
     pub specs_variant: Option<cf_proto::SpecVariant>,
     /// Archived by the person: kept whole and out of the way, and never started, until restored.
     pub archived: bool,
+    /// When the person closed it; none while it is open, and none where only the host was started
+    /// again since.
+    pub closed_at_ms: Option<u64>,
     /// Wall-clock creation timestamp of this project row (binds incarnation-scoped receipts).
     pub created_at_ms: u64,
 }

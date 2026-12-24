@@ -21,12 +21,14 @@ mod brief;
 mod commands;
 mod consensus;
 mod handover;
+mod routines;
 
 pub use bodies::*;
 pub use brief::*;
 pub use commands::*;
 pub use consensus::*;
 pub use handover::*;
+pub use routines::*;
 
 use cf_proto::MemberRole;
 
@@ -487,7 +489,7 @@ mod tests {
             "desktop",
         ];
         let standing = ["board_show", "history"];
-        let counsel = ["messages_log", "message_revise"];
+        let counsel = ["messages_log", "message_revise", "consensus_show", "consensus_reply"];
         let chief = [
             "task_new",
             "task_edit",
@@ -526,7 +528,7 @@ mod tests {
             assert_eq!(ops, expected, "{role:?}");
             all.extend(ops);
         }
-        assert_eq!(all.len(), 28);
+        assert_eq!(all.len(), 30);
     }
 
     #[test]
@@ -1494,7 +1496,7 @@ mod tests {
         for channel in [Channel::Cli, Channel::Mcp] {
             let brief = coordinator_brief(channel);
             assert!(brief.starts_with("You are **@lead**, the Consensus Coordinator: "), "{brief}");
-            let own = ["## How you work", "## Synthesis", "## Boundaries", "## Commands"];
+            let own = ["## How you work", "## Synthesis", "## Routine rounds", "## Boundaries", "## Commands"];
             assert_eq!(headings(&brief), [&own[..], &["## Facts & evidence", "## Sub-agents"]].concat(), "{brief}");
             assert_eq!(with_consensus_commands_dropped(&brief), role_commands(MemberRole::Counsel, channel));
             assert_eq!(consensus_ops(&brief, channel), COORDINATOR_OPS);
@@ -1518,6 +1520,8 @@ mod tests {
 
     const COORDINATOR_OPS: [&str; 6] = ["ask", "amend", "note", "close", "list", "show"];
     const PARTICIPANT_OPS: [&str; 3] = ["show", "reply", "clarify"];
+    /// A routine may ask any Counsel.
+    const COUNSEL_OPS: [&str; 2] = ["show", "reply"];
 
     fn role_commands(role: MemberRole, channel: Channel) -> Vec<String> {
         with_consensus_commands_dropped(&role_brief("lead", role, channel))
@@ -1527,7 +1531,7 @@ mod tests {
         line.starts_with("- `consensus_") || line.starts_with("- `cf4 consensus ")
     }
 
-    /// The lines of a brief's commands but those of the Consensus Group.
+    /// The lines of a brief's commands but those of a Consensus round.
     fn with_consensus_commands_dropped(brief: &str) -> Vec<String> {
         let commands = section(brief, "## Commands").unwrap();
         commands.lines().filter(|line| !is_consensus_command(line)).map(str::to_owned).collect()
@@ -1543,15 +1547,17 @@ mod tests {
         named.map(|rest| rest.split([' ', '`']).next().unwrap().to_owned()).collect()
     }
 
-    /// A Counsel that takes part in the group has a Counsel's brief and rules, and three commands
-    /// more; what a round asks of it comes with the round.
+    /// A Counsel that takes part in the group has a Counsel's brief and rules, and may ask the user
+    /// for its round; what a round asks of it comes with the round.
     #[test]
     fn a_consensus_participants_brief_is_a_counsels_with_its_consensus_commands() {
         for channel in [Channel::Cli, Channel::Mcp] {
             let brief = task_role_brief("c1", BriefRole::ConsensusParticipant, channel, false, false, false);
             let counsel = role_brief("c1", MemberRole::Counsel, channel);
             assert_eq!(consensus_ops(&brief, channel), PARTICIPANT_OPS);
-            let rest: Vec<_> = brief.lines().filter(|line| !is_consensus_command(line)).collect();
+            assert_eq!(consensus_ops(&counsel, channel), COUNSEL_OPS);
+            let clarify = |line: &str| is_consensus_command(line) && line.contains("clarify");
+            let rest: Vec<_> = brief.lines().filter(|line| !clarify(line)).collect();
             assert_eq!(rest, counsel.lines().collect::<Vec<_>>());
         }
         assert_eq!(BriefRole::ConsensusParticipant.word(), "counsel");
@@ -1595,11 +1601,15 @@ mod tests {
         assert!(brief.contains(approval), "{brief}");
     }
 
-    /// The Coordinator's instructions and rules reach no other member, a regular Counsel least.
+    /// The Coordinator's instructions and rules reach no other member, a regular Counsel least: it has
+    /// the commands a routine's round takes, and no word of the group beside them.
     #[test]
     fn no_other_brief_or_preview_says_a_word_of_the_consensus_group() {
         for (role, channel, brief) in every_brief() {
-            assert!(!brief.to_lowercase().contains("consensus"), "{role:?}/{channel:?}:\n{brief}");
+            let ops: &[&str] = if role.is_counsel() { &COUNSEL_OPS } else { &[] };
+            assert_eq!(consensus_ops(&brief, channel), ops, "{role:?}/{channel:?}");
+            let mut rest = brief.lines().filter(|line| !is_consensus_command(line));
+            assert!(!rest.any(|line| line.to_lowercase().contains("consensus")), "{role:?}/{channel:?}:\n{brief}");
         }
         for rules in built_in_role_prompts().roles {
             assert!(!rules.text.to_lowercase().contains("consensus"), "{:?}:\n{}", rules.role, rules.text);

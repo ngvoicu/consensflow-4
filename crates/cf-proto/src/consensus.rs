@@ -2,8 +2,9 @@
 //! first positions stay sealed from each other until all have answered, then go to the project's
 //! Consensus Coordinator together.
 //!
-//! A project has at most one active round. A round names who takes part as it starts, so a
-//! Counsel that joins the group later is told nothing of the rounds before.
+//! A project has at most one active round of the Coordinator's own, and one of a routine
+//! ([`crate::RoutineRunView`]). A round names who takes part as it starts, so a Counsel that joins the
+//! group later is told nothing of the rounds before.
 
 use serde::{Deserialize, Serialize};
 use ts_rs::TS;
@@ -15,7 +16,8 @@ pub const CONSENSUS_SEARCH_DEFAULT_LIMIT: u32 = 20;
 /// The rounds one search brings at most, whatever it asks for.
 pub const CONSENSUS_SEARCH_MAX_LIMIT: u32 = 50;
 
-/// Where a round stands. A project has at most one `active` round.
+/// Where a round stands. A project has at most one `active` round of the Coordinator's own, and one of
+/// a routine.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "snake_case")]
 #[ts(export)]

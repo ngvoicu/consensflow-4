@@ -4,10 +4,15 @@
 //! What a member may read of a round goes by its part in it, written down as the round started, and
 //! never by whether it takes part in the group now. All that is told goes from the board itself: a
 //! round's questions and replies are no messages between its members.
+//!
+//! A run of a routine is a round as well ([`ConsensusOrigin::Routine`]), beside the Coordinator's own.
+//! What differs there, as nobody is at the terminals, is in `routines`.
 
 use std::collections::HashMap;
 
-use cf_ledger::{ConsensusEntry, ConsensusParticipant, ConsensusReader as Reader, ConsensusRound, NewConsensusRound};
+use cf_ledger::{
+    ConsensusEntry, ConsensusOrigin, ConsensusParticipant, ConsensusReader as Reader, ConsensusRound, NewConsensusRound,
+};
 use cf_proto::{
     ConsensusCallKind, ConsensusEntryKind, ConsensusEntryView, ConsensusParticipantLiveState, ConsensusParticipantRole,
     ConsensusParticipantStatus, ConsensusParticipantView, ConsensusRoundState, ConsensusRoundSummary,
@@ -15,7 +20,7 @@ use cf_proto::{
 };
 
 use super::*;
-use crate::text::{ConsensusHead, ConsensusNote, ConsensusReplyText};
+use crate::text::{ConsensusHead, ConsensusNote, ConsensusReplyText, RoundOf};
 
 /// What the Coordinator asks the group ([`cf_proto::BoardCall::ConsensusAsk`]).
 #[derive(Debug, Clone, Default)]
@@ -32,6 +37,9 @@ pub struct ConsensusAsk {
 
 /// Follow-ups the Coordinator may ask by itself between two turns of the person's.
 const FOLLOWUPS_A_TURN: u32 = 1;
+
+/// Why the person's own skip leaves a participant out.
+const LEFT_OUT: &str = "the user went on without it";
 
 /// Characters of a question that stand for its title where none is given.
 const TITLE_MOST: usize = 80;
@@ -63,8 +71,25 @@ fn given(text: Option<&str>) -> Option<&str> {
 }
 
 /// A participant whose reply the round waits for.
-fn awaited(part: &ConsensusParticipant) -> bool {
+pub(super) fn awaited(part: &ConsensusParticipant) -> bool {
     matches!(part.status, ConsensusParticipantStatus::Pending | ConsensusParticipantStatus::WaitingForOwner)
+}
+
+/// `member`'s part in a round that asks nothing of it.
+pub(super) fn observes(round: &ConsensusRound, member: &Member) -> ConsensusParticipant {
+    ConsensusParticipant {
+        round_id: round.id,
+        member_id: member.id,
+        role: ConsensusParticipantRole::Observer,
+        status: ConsensusParticipantStatus::Observer,
+        seen_version: 0,
+        asked_kind: None,
+        asked_prompt: None,
+        asked_message_id: None,
+        prompt_read: false,
+        nudged: false,
+        skip_told: false,
+    }
 }
 
 /// Has the round wait for `part`'s reply, to something it has not read yet.
@@ -83,6 +108,20 @@ fn reply_kind(kind: ConsensusCallKind) -> ConsensusEntryKind {
         ConsensusCallKind::Followup => ConsensusEntryKind::Followup,
         ConsensusCallKind::Verify => ConsensusEntryKind::Verification,
     }
+}
+
+/// The round a message is of, as its first line says it.
+fn round_of(round: &ConsensusRound) -> RoundOf {
+    RoundOf { routine: round.origin == ConsensusOrigin::Routine, number: round.number, version: round.version }
+}
+
+/// Why a call that names no round is refused while two it may mean are active.
+fn both_active(one: &ConsensusRound, other: &ConsensusRound) -> String {
+    let named = |round: &ConsensusRound| {
+        let whose = if round.origin == ConsensusOrigin::Routine { ", a routine's" } else { "" };
+        format!("round {} (\"{}\"{whose})", round.number, round.title)
+    };
+    format!("{} and {} are both active: say which one with --round <n>", named(one), named(other))
 }
 
 /// A title for `question` where none is given: its first line, cut.
@@ -150,7 +189,7 @@ impl Board {
         }
         let asked = named(&group, &ask.to)?;
 
-        if let Some(mut active) = self.ledger.consensus_round_active(project.id)? {
+        if let Some(mut active) = self.ledger.consensus_round_active_of(project.id, ConsensusOrigin::Manual)? {
             if !ask.replace {
                 return refused(format!(
                     "round {}, \"{}\", is active. Amend it, close it, note this question for later, or ask it with \
@@ -189,19 +228,7 @@ impl Board {
         self.ledger.consensus_round_update(&round, now)?;
 
         for member in group {
-            let part = ConsensusParticipant {
-                round_id: round.id,
-                member_id: member.id,
-                role: ConsensusParticipantRole::Observer,
-                status: ConsensusParticipantStatus::Observer,
-                seen_version: 0,
-                asked_kind: None,
-                asked_prompt: None,
-                asked_message_id: None,
-                prompt_read: false,
-                nudged: false,
-                skip_told: false,
-            };
+            let part = observes(&round, member);
             if asked.iter().any(|one| one.id == member.id) {
                 let context = self.consensus_context(&round, Reader::Participant(member.id))?;
                 self.consensus_ask_one(&round, member, part, ConsensusCallKind::First, &round.question, &context)?;
@@ -213,7 +240,7 @@ impl Board {
     }
 
     /// Puts `question` to `member`, whose reply the round then waits for.
-    fn consensus_ask_one(
+    pub(super) fn consensus_ask_one(
         &self,
         round: &ConsensusRound,
         member: &Member,
@@ -222,7 +249,7 @@ impl Board {
         question: &str,
         context: &str,
     ) -> Result<(), BoardError> {
-        let body = text::consensus_ask_body(round.number, round.version, kind, &round.title, question, context);
+        let body = text::consensus_ask_body(round_of(round), kind, &round.title, question, context);
         let message = self.consensus_tell(member, MessageKind::Note, &body)?;
         await_reply(&mut part);
         part.asked_kind = Some(reply_kind(kind));
@@ -245,12 +272,15 @@ impl Board {
         let Some(question) = given(ask.question.as_deref()) else {
             return refused("say what to ask");
         };
-        if ask.kind == ConsensusCallKind::Followup {
+        let of_a_routine = round.origin == ConsensusOrigin::Routine;
+        if of_a_routine || ask.kind == ConsensusCallKind::Followup {
             if round.followup_count >= FOLLOWUPS_A_TURN {
-                return refused(
+                return refused(if of_a_routine {
+                    "you already asked once more on this routine's round. Close it with your synthesis"
+                } else {
                     "you already followed up on your own since the user last wrote to you. Bring the user what you \
-                     have; after their next message you may follow up again. A check of a claim is always possible",
-                );
+                     have; after their next message you may follow up again. A check of a claim is always possible"
+                });
             }
             round.followup_count += 1;
         }
@@ -258,8 +288,10 @@ impl Board {
         let mut parts: HashMap<i64, ConsensusParticipant> =
             self.ledger.consensus_participants(round.id)?.into_iter().map(|part| (part.member_id, part)).collect();
         let members = self.ledger.members(project.id)?;
-        let may_be_asked: Vec<&Member> =
-            members.iter().filter(|member| member.in_consensus && parts.contains_key(&member.id)).collect();
+        let may_be_asked: Vec<&Member> = members
+            .iter()
+            .filter(|member| (of_a_routine || member.in_consensus) && parts.contains_key(&member.id))
+            .collect();
         let mut asked = named(&may_be_asked, &ask.to)?;
         let owes = |member: &&Member| awaited(&parts[&member.id]);
         if ask.to.is_empty() {
@@ -302,6 +334,9 @@ impl Board {
             };
             self.consensus_ask_one(&round, member, part, ask.kind, question, &context)?;
         }
+        if of_a_routine {
+            self.routine_waits_on(&round)?;
+        }
         Ok(round)
     }
 
@@ -321,6 +356,12 @@ impl Board {
         self.ledger.atomic(|| {
             let now = self.now();
             let mut round = self.consensus_active(project, number)?;
+            if round.origin == ConsensusOrigin::Routine {
+                return refused(format!(
+                    "round {} is a routine's: it asks what the user wrote down, and is not amended",
+                    round.number
+                ));
+            }
             round.version += 1;
             let label = format!("Amendment (version {})", round.version);
             round.context = text::consensus_context_with(&round.context, &label, body);
@@ -329,7 +370,7 @@ impl Board {
                 await_reply(&mut part);
                 self.ledger.consensus_participant_set(&part, now)?;
                 if let Some(member) = self.ledger.member(part.member_id)? {
-                    let body = text::consensus_amendment_body(round.number, round.version, body);
+                    let body = text::consensus_amendment_body(round_of(&round), body);
                     self.consensus_tell(&member, MessageKind::Note, &body)?;
                 }
             }
@@ -354,7 +395,8 @@ impl Board {
         })
     }
 
-    /// Ends the active round, and keeps the synthesis with it.
+    /// Ends the active round, and keeps the synthesis with it. A routine's round ends with one alone,
+    /// once its replies were given: it is what the person is brought.
     pub fn consensus_close(
         &self,
         caller: &Caller,
@@ -366,12 +408,26 @@ impl Board {
         self.ledger.atomic(|| {
             let mut round = self.consensus_active(project, number)?;
             round.synthesis = given(synthesis).map(str::to_owned);
-            self.consensus_end(&mut round)?;
+            if round.origin == ConsensusOrigin::Manual {
+                self.consensus_end(&mut round)?;
+            } else if round.opened_at_ms.is_none() {
+                return refused(format!(
+                    "round {} is a routine's, and its replies are still awaited: they come to you once they are in",
+                    round.number
+                ));
+            } else if round.synthesis.is_none() {
+                return refused(format!(
+                    "round {} is a routine's: close it with your synthesis, which goes to the user's Inbox",
+                    round.number
+                ));
+            } else {
+                self.routine_finish(&mut round)?;
+            }
             self.consensus_view(&round, Reader::Coordinator)
         })
     }
 
-    fn consensus_end(&self, round: &mut ConsensusRound) -> Result<(), BoardError> {
+    pub(super) fn consensus_end(&self, round: &mut ConsensusRound) -> Result<(), BoardError> {
         let now = self.now();
         round.state = ConsensusRoundState::Closed;
         round.closed_at_ms = Some(now);
@@ -397,6 +453,7 @@ impl Board {
             context: context.unwrap_or_default(),
             state: ConsensusRoundState::Noted,
             parent_round_id: None,
+            origin: ConsensusOrigin::Manual,
         };
         Ok(self.ledger.consensus_round_add(&noted, self.now())?)
     }
@@ -405,8 +462,8 @@ impl Board {
 // A participant's calls
 
 impl Board {
-    /// The round a participant's call names and its part in it. One who has none is told the same
-    /// whether there is such a round or not.
+    /// The round a participant's call names and its part in it; the active one it takes part in where
+    /// none is named. One who has none is told the same whether there is such a round or not.
     fn consensus_part(
         &self,
         caller: &Caller,
@@ -416,14 +473,22 @@ impl Board {
         let Caller::Member(member) = caller else {
             return Err(BoardError::NotAllowed("only a participant may reply in a consensus round".to_owned()));
         };
-        let round = match number {
-            Some(number) => self.ledger.consensus_round_numbered(project.id, number)?,
-            None => self.ledger.consensus_round_active(project.id)?,
+        let rounds = match number {
+            _ if member.is_consensus_coordinator => Vec::new(),
+            Some(number) => self.ledger.consensus_round_numbered(project.id, number)?.into_iter().collect(),
+            None => self.ledger.consensus_rounds_active(project.id)?,
         };
-        if let Some(round) = round.filter(|_| !member.is_consensus_coordinator) {
+        let mut takes_part = Vec::new();
+        for round in rounds {
             if let Some(part) = self.ledger.consensus_participant(round.id, member.id)? {
-                return Ok((round, part));
+                takes_part.push((round, part));
             }
+        }
+        if let [(one, _), (other, _), ..] = &takes_part[..] {
+            return refused(both_active(one, other));
+        }
+        if let Some(found) = takes_part.pop() {
+            return Ok(found);
         }
         Err(BoardError::NotAllowed(match number {
             Some(number) => format!("you take no part in a consensus round {number}"),
@@ -466,6 +531,9 @@ impl Board {
             part.status = ConsensusParticipantStatus::Answered;
             self.ledger.consensus_participant_set(&part, now)?;
             if active {
+                if round.origin == ConsensusOrigin::Routine {
+                    self.routine_replied(&round, part.member_id)?;
+                }
                 self.consensus_settle(&mut round)?;
             }
             Ok((self.consensus_view(&round, reader)?, false))
@@ -484,6 +552,13 @@ impl Board {
     ) -> Result<(ConsensusRoundView, bool), BoardError> {
         self.ledger.atomic(|| {
             let (round, mut part) = self.consensus_part(caller, project, number)?;
+            if round.origin == ConsensusOrigin::Routine {
+                return refused(format!(
+                    "round {} is a routine's, and the user is not there to ask: go on with what you have, and say in \
+                     your reply what you could not find out",
+                    round.number
+                ));
+            }
             let Some(body) = given(Some(body)) else {
                 return refused("say what to ask the user");
             };
@@ -501,7 +576,7 @@ impl Board {
             if let (Some(coordinator), Some(member)) =
                 (self.consensus_coordinator(round.project_id)?, self.ledger.member(id)?)
             {
-                let body = text::consensus_clarification_body(round.number, version, &member.name, body);
+                let body = text::consensus_clarification_body(round_of(&round), &member.name, body);
                 self.consensus_tell(&coordinator, MessageKind::Note, &body)?;
             }
             Ok((self.consensus_view(&round, Reader::Participant(id))?, false))
@@ -552,7 +627,7 @@ impl Board {
                 .ledger
                 .member_by_name(project.id, name)?
                 .ok_or_else(|| BoardError::NotFound(format!("no team member is named {name}")))?;
-            if !self.consensus_stop_waiting(&mut round, |part| part.member_id == member.id)? {
+            if !self.consensus_stop_waiting(&mut round, LEFT_OUT, |part| part.member_id == member.id)? {
                 return refused(format!("round {} awaits no reply of {name}'s", round.number));
             }
             self.consensus_view(&round, Reader::Person)
@@ -569,17 +644,19 @@ impl Board {
         Self::person_only(caller, "end the wait of a consensus round")?;
         self.ledger.atomic(|| {
             let mut round = self.consensus_active(project, number)?;
-            if !self.consensus_stop_waiting(&mut round, |_| true)? {
+            if !self.consensus_stop_waiting(&mut round, LEFT_OUT, |_| true)? {
                 return refused(format!("round {} awaits no reply", round.number));
             }
             self.consensus_view(&round, Reader::Person)
         })
     }
 
-    /// Skips each participant `skips` takes whose reply is awaited. Says whether there was one.
-    fn consensus_stop_waiting(
+    /// Skips each participant `skips` takes whose reply is awaited. Says whether there was one. `why`
+    /// is kept with the run of a routine, to be told with its reports.
+    pub(super) fn consensus_stop_waiting(
         &self,
         round: &mut ConsensusRound,
+        why: &str,
         skips: impl Fn(&ConsensusParticipant) -> bool,
     ) -> Result<bool, BoardError> {
         let mut skipped = false;
@@ -587,6 +664,9 @@ impl Board {
             if awaited(&part) && skips(&part) {
                 part.status = ConsensusParticipantStatus::Skipped;
                 self.ledger.consensus_participant_set(&part, self.now())?;
+                if round.origin == ConsensusOrigin::Routine {
+                    self.routine_no_reply(round, part.member_id, why)?;
+                }
                 skipped = true;
             }
         }
@@ -597,13 +677,15 @@ impl Board {
     }
 
     /// The person wrote to `member`: where it is the Coordinator, it may follow up by itself once
-    /// more. What it is told in its own terminal counts as well, which the host sees.
+    /// more on its own round; a routine's round goes on without the person. What it is told in its own
+    /// terminal counts as well, which the host sees.
     pub fn consensus_person_wrote(&self, member: i64) -> Result<(), BoardError> {
         self.ledger.atomic(|| {
             let Some(member) = self.ledger.member(member)?.filter(|member| member.is_consensus_coordinator) else {
                 return Ok(());
             };
-            if let Some(mut round) = self.ledger.consensus_round_active(member.project_id)? {
+            let own = self.ledger.consensus_round_active_of(member.project_id, ConsensusOrigin::Manual)?;
+            if let Some(mut round) = own {
                 if round.followup_count > 0 {
                     round.followup_count = 0;
                     self.ledger.consensus_round_update(&round, self.now())?;
@@ -617,16 +699,29 @@ impl Board {
 // What follows by itself
 
 impl Board {
-    /// Once no reply is awaited, opens the round and gives the Coordinator, in one message,
-    /// everything that came since it was last given any.
+    /// Once no reply is awaited, opens the round and gives the Coordinator what came in.
     fn consensus_settle(&self, round: &mut ConsensusRound) -> Result<(), BoardError> {
         let parts = self.ledger.consensus_participants(round.id)?;
         if parts.iter().any(awaited) {
             return Ok(());
         }
-        let Some(coordinator) = self.consensus_coordinator(round.project_id)? else {
-            return Ok(());
-        };
+        if round.origin == ConsensusOrigin::Routine {
+            return self.routine_settle(round, parts);
+        }
+        match self.consensus_coordinator(round.project_id)? {
+            Some(coordinator) => self.consensus_give_replies(round, parts, &coordinator),
+            None => Ok(()),
+        }
+    }
+
+    /// Gives the Coordinator, in one message, everything that came on a round since it was last given
+    /// any. The round is open from then on.
+    pub(super) fn consensus_give_replies(
+        &self,
+        round: &mut ConsensusRound,
+        parts: Vec<ConsensusParticipant>,
+        coordinator: &Member,
+    ) -> Result<(), BoardError> {
         let now = self.now();
         let opens = round.opened_at_ms.is_none();
         let mut replies: Vec<ConsensusEntry> = Vec::new();
@@ -667,31 +762,29 @@ impl Board {
                 body: &reply.body,
             })
             .collect();
-        let body = text::consensus_replies_body(round.number, round.version, &round.title, &replies, &skipped);
-        self.consensus_tell(&coordinator, MessageKind::Note, &body).map(drop)
+        let body = text::consensus_replies_body(round_of(round), &round.title, &replies, &skipped);
+        self.consensus_tell(coordinator, MessageKind::Note, &body).map(drop)
     }
 
     /// A Counsel's turn ended: where it read what a round asked and nothing waits for it to read,
-    /// it is reminded of the reply it owes, once. Not while it waits for the person.
+    /// it is reminded of the reply it owes, once. Not while it waits for the person. Where it owes two
+    /// rounds a reply, each has a turn of its own.
     pub(super) fn consensus_remind(&self, member: &Member) -> Result<bool, BoardError> {
-        let Some(round) = self.ledger.consensus_round_active(member.project_id)? else {
-            return Ok(false);
-        };
-        let Some(mut part) = self.ledger.consensus_participant(round.id, member.id)? else {
-            return Ok(false);
-        };
-        if part.status != ConsensusParticipantStatus::Pending
-            || !part.prompt_read
-            || part.nudged
-            || !self.unread_in(member)?.is_empty()
-        {
-            return Ok(false);
+        for round in self.ledger.consensus_rounds_active(member.project_id)? {
+            let owes = self
+                .ledger
+                .consensus_participant(round.id, member.id)?
+                .filter(|part| part.status == ConsensusParticipantStatus::Pending && part.prompt_read && !part.nudged);
+            let Some(mut part) = owes else { continue };
+            if !self.unread_in(member)?.is_empty() {
+                return Ok(false);
+            }
+            part.nudged = true;
+            self.ledger.consensus_participant_set(&part, self.now())?;
+            self.consensus_tell(member, MessageKind::Nudge, &text::consensus_reminder_body(round_of(&round)))?;
+            return Ok(true);
         }
-        part.nudged = true;
-        self.ledger.consensus_participant_set(&part, self.now())?;
-        let body = text::consensus_reminder_body(round.number, round.version);
-        self.consensus_tell(member, MessageKind::Nudge, &body)?;
-        Ok(true)
+        Ok(false)
     }
 
     /// `member` read `message`: where it is what a round asks of it, it has seen that version.
@@ -702,11 +795,11 @@ impl Board {
         if !matches!(head.note, ConsensusNote::Ask(_) | ConsensusNote::Amendment) {
             return Ok(());
         }
-        let Some(round) = self.ledger.consensus_round_numbered(message.project_id, head.round)? else {
+        let Some(round) = self.ledger.consensus_round_numbered(message.project_id, head.round.number)? else {
             return Ok(());
         };
         match self.ledger.consensus_participant(round.id, member.id)? {
-            Some(mut part) => self.consensus_seen(&mut part, head.version),
+            Some(mut part) => self.consensus_seen(&mut part, head.round.version),
             None => Ok(()),
         }
     }
@@ -714,7 +807,7 @@ impl Board {
     /// Whether what the board wrote of a round is still to be read: not once the round ended, nor
     /// by a participant whose reply is not awaited any more, or that was asked something else since.
     pub(super) fn consensus_note_waits(&self, message: &Message, head: ConsensusHead) -> Result<bool, BoardError> {
-        let round = self.ledger.consensus_round_numbered(message.project_id, head.round)?;
+        let round = self.ledger.consensus_round_numbered(message.project_id, head.round.number)?;
         let Some(round) = round.filter(|round| round.state == ConsensusRoundState::Active) else {
             return Ok(false);
         };
@@ -728,16 +821,18 @@ impl Board {
         }
     }
 
-    /// A Counsel leaves the group, or the team: the active round does not wait for its reply, and
-    /// ends where it was the Coordinator's.
+    /// A Counsel leaves the group, or the team: the Coordinator's active round does not wait for its
+    /// reply, and ends where it is the Coordinator that leaves. A routine asks Counsels outside the
+    /// group as well, and looks after its own round ([`Board::routines_tick`]).
     pub(super) fn consensus_member_leaves(&self, member: &Member) -> Result<(), BoardError> {
-        let Some(mut round) = self.ledger.consensus_round_active(member.project_id)? else {
+        let own = self.ledger.consensus_round_active_of(member.project_id, ConsensusOrigin::Manual)?;
+        let Some(mut round) = own else {
             return Ok(());
         };
         if member.is_consensus_coordinator {
             return self.consensus_end(&mut round);
         }
-        self.consensus_stop_waiting(&mut round, |part| part.member_id == member.id).map(drop)
+        self.consensus_stop_waiting(&mut round, "it left", |part| part.member_id == member.id).map(drop)
     }
 
     /// Writes a member a message of the board's about a round.
@@ -755,12 +850,12 @@ impl Board {
         self.send(&note, self.now())
     }
 
-    fn consensus_coordinator(&self, project_id: i64) -> Result<Option<Member>, BoardError> {
+    pub(super) fn consensus_coordinator(&self, project_id: i64) -> Result<Option<Member>, BoardError> {
         Ok(self.ledger.members(project_id)?.into_iter().find(|member| member.is_consensus_coordinator))
     }
 
     /// The names of a project's members by id, those who left included.
-    fn consensus_names(&self, project_id: i64) -> Result<HashMap<i64, String>, BoardError> {
+    pub(super) fn consensus_names(&self, project_id: i64) -> Result<HashMap<i64, String>, BoardError> {
         let members = self.ledger.all_members_in_project(project_id)?;
         Ok(members.into_iter().map(|member| (member.id, member.name)).collect())
     }
@@ -775,18 +870,20 @@ impl Board {
             .ok_or_else(|| BoardError::NotFound(format!("there is no consensus round {number}")))
     }
 
-    /// The active round, where it is the one `number` names.
+    /// The active round `number` names, or the only one where it names none.
     fn consensus_active(&self, project: &Project, number: Option<u32>) -> Result<ConsensusRound, BoardError> {
-        let active = self.ledger.consensus_round_active(project.id)?;
-        match (active, number) {
-            (Some(active), None) => Ok(active),
-            (Some(active), Some(number)) if active.number == number => Ok(active),
-            (None, None) => refused("no consensus round is active"),
-            (_, Some(number)) => {
-                let round = self.consensus_numbered(project, number)?;
-                refused(format!("round {number} is not active: it is {}", round.state.word()))
-            }
+        if let Some(number) = number {
+            let round = self.consensus_numbered(project, number)?;
+            return match round.state {
+                ConsensusRoundState::Active => Ok(round),
+                state => refused(format!("round {number} is not active: it is {}", state.word())),
+            };
         }
+        let mut active = self.ledger.consensus_rounds_active(project.id)?;
+        if let [one, other, ..] = &active[..] {
+            return refused(both_active(one, other));
+        }
+        active.pop().map_or_else(|| refused("no consensus round is active"), Ok)
     }
 
     fn consensus_noted(&self, project: &Project, number: u32) -> Result<ConsensusRound, BoardError> {
@@ -800,8 +897,8 @@ impl Board {
         Ok(round)
     }
 
-    /// Every round the caller may read, by number: the person's and the Coordinator's are all of
-    /// them, a participant's those it was in.
+    /// Every round the caller may read but those of routines, by number: the person's and the
+    /// Coordinator's are all of them, a participant's those it was in.
     pub fn consensus_list(&self, caller: &Caller, project: &Project) -> Result<Vec<ConsensusRoundView>, BoardError> {
         let reader = reader_of(caller);
         let names = self.consensus_names(project.id)?;
@@ -899,15 +996,38 @@ impl Board {
 
     /// The context `reader` has `round`'s question with: that of the round, and what the earlier round
     /// it takes up concluded. The latter is never written into the round, which others read as well.
-    fn consensus_context(&self, round: &ConsensusRound, reader: Reader) -> Result<String, BoardError> {
-        let parent = self.consensus_parent(round, reader)?;
-        Ok(match parent.as_ref().and_then(|parent| Some((parent, parent.synthesis.as_ref()?))) {
-            Some((parent, synthesis)) => {
-                let label = format!("Synthesis saved with round {}, \"{}\"", parent.number, parent.title);
-                text::consensus_context_with(&round.context, &label, synthesis)
+    ///
+    /// Counsels a routine asks apart from each other stay so from one run to the next: each is given its
+    /// own last report alone, as is one whose earlier round brought no synthesis.
+    pub(super) fn consensus_context(&self, round: &ConsensusRound, reader: Reader) -> Result<String, BoardError> {
+        let Some(parent) = self.consensus_parent(round, reader)? else {
+            return Ok(round.context.clone());
+        };
+        let apart = self.routine_asks_apart(round)?;
+        let told = match (&parent.synthesis, reader) {
+            (Some(synthesis), _) if !apart => Some(("Synthesis saved with", synthesis.clone())),
+            (_, Reader::Participant(member)) if round.origin == ConsensusOrigin::Routine => {
+                self.consensus_report(parent.id, member)?.map(|report| ("Your last report, of", report))
+            }
+            _ => None,
+        };
+        Ok(match told {
+            Some((what, said)) => {
+                let label = format!("{what} round {}, \"{}\"", parent.number, parent.title);
+                text::consensus_context_with(&round.context, &label, &said)
             }
             None => round.context.clone(),
         })
+    }
+
+    /// What `member` reported on a round: the last position it wrote. Only where it wrote none, its last
+    /// answer to a further question, which may be no more than a yes.
+    fn consensus_report(&self, round_id: i64, member: i64) -> Result<Option<String>, BoardError> {
+        let entries = self.ledger.consensus_entries(round_id)?.into_iter();
+        let report = entries
+            .filter(|entry| entry.member_id == member && entry.kind != ConsensusEntryKind::Clarification)
+            .max_by_key(|entry| (entry.kind == ConsensusEntryKind::Position, entry.id));
+        Ok(report.map(|entry| entry.body))
     }
 
     /// `round` as `reader` may read it. Until it opens, a position is its writer's and the person's

@@ -46,6 +46,7 @@ mod mid_turn;
 #[path = "../quota.rs"]
 pub mod quota;
 mod recovery;
+mod routines;
 mod shared_folder;
 mod specs;
 mod team;
@@ -65,6 +66,7 @@ pub(crate) use member_link::{BoundMember, LinkConn};
 use member_link::{FirstAttempt, MemberLink};
 pub(crate) use mid_turn::agent_reads_reply;
 use recovery::{said_line, Identities, LeftAlone, SeenTo};
+use routines::Paused;
 
 /// How long a harness's own command for handing a message in is waited for. One that hangs
 /// must not hold up the telling of anyone else.
@@ -111,7 +113,7 @@ macro_rules! clock_ms {
                 Self(self.0.saturating_add(delta_ms))
             }
 
-            #[allow(dead_code, reason = "beside `saturating_add_ms`: no board time is moved back yet")]
+            #[allow(dead_code, reason = "beside `saturating_add_ms`: no uptime is moved back yet")]
             pub(super) const fn saturating_sub_ms(self, delta_ms: u64) -> Self {
                 Self(self.0.saturating_sub(delta_ms))
             }
@@ -1399,7 +1401,7 @@ struct VerifiedCapabilities {
 struct BoardLoginNotifier {
     board: std::sync::Weak<Board>,
     turn: Arc<Mutex<()>>,
-    paused: Arc<Mutex<HashSet<i64>>>,
+    paused: Arc<Mutex<Paused>>,
     project_incarnations: Arc<Mutex<HashMap<i64, (u64, u64)>>>,
     closing: Arc<std::sync::atomic::AtomicBool>,
     wake: Arc<Notify>,
@@ -1461,15 +1463,17 @@ impl BoardLoginNotifier {
                     let Ok(Some(project)) = ledger.project(requester.project_id) else {
                         continue;
                     };
-                    let is_paused =
-                        self.paused.lock().unwrap_or_else(std::sync::PoisonError::into_inner).contains(&project.id);
-                    if project.archived || is_paused {
+                    if project.archived {
                         continue;
                     }
                     let Ok(Some(member)) = ledger.member(member_id) else {
                         continue;
                     };
-                    if member.project_id != project.id || member.left || member.stopped {
+                    if member.project_id != project.id
+                        || member.left
+                        || member.stopped
+                        || self.paused.lock().unwrap_or_else(std::sync::PoisonError::into_inner).holds(&member)
+                    {
                         continue;
                     }
                     if let Some(tid) = requester.task_id {
@@ -1557,11 +1561,8 @@ pub struct BoardRuntime {
     /// Each held task's assignment that waits, off the turn, for its hold's own stop (`QM-05`):
     /// its current stage, and the word of that stop's owner it hears. Never saved.
     held_joins: Mutex<HashMap<i64, held_assignment::Joined>>,
-    /// The projects whose members the board does not start: every project that was on the
-    /// board when this host opened it, until the person resumes it; and one the person
-    /// closed. Kept for this run of the host and nowhere else: a host that is started
-    /// again opens every project paused. A project added in this run is not in it.
-    paused: Arc<Mutex<HashSet<i64>>>,
+    /// Whom the board does not start by itself. Taken last: no other lock is taken while it is held.
+    paused: Arc<Mutex<Paused>>,
     wake: Arc<Notify>,
     /// Set whenever a delivery pass deferred a `try_lock()` on `self.turn` so `run()` schedules a
     /// short retry instead of sleeping indefinitely with pending starts/switches.
@@ -1570,6 +1571,9 @@ pub struct BoardRuntime {
     /// work back in line ends: the pass after it gives that work (`A11-06`). `Some(0)` at open,
     /// so a rest that ended while no host ran lets its work go on the first pass.
     rest_ends_at: Mutex<Option<EpochMs>>,
+    /// When the count of [`BoardRuntime::awake_ms`] began by the time of day, as it was when the routines
+    /// were last looked at: later than it was before where the computer slept.
+    seen_to_begin_ms: Mutex<EpochMs>,
     /// First future wall-clock deadline among resumed projects, rebuilt each pass.
     retry_at: Mutex<Option<u64>>,
     access_checks: Mutex<HashMap<i64, verify_access::ActiveCheck>>,
@@ -1881,7 +1885,8 @@ impl BoardRuntime {
         // Every project the store holds opens paused: its members come back on the person's
         // word, each in its own conversation, and not by themselves for what is unread.
         let existing_projects = board.ledger().projects().unwrap_or_default();
-        let paused: HashSet<i64> = existing_projects.iter().map(|project| project.id).collect();
+        let paused =
+            Paused { projects: existing_projects.iter().map(|project| project.id).collect(), ..Default::default() };
         let mut initial_incarnations = HashMap::with_capacity(existing_projects.len());
         let mut next_incarnation = 0u64;
         for project in &existing_projects {
@@ -1904,7 +1909,7 @@ impl BoardRuntime {
         let runtime_paused = Arc::clone(&paused);
         let runtime_terminals = Arc::downgrade(&terminals);
         let board = Arc::new(board.with_runtime_state(Arc::new(move |member| {
-            if runtime_paused.lock().unwrap_or_else(std::sync::PoisonError::into_inner).contains(&member.project_id) {
+            if runtime_paused.lock().unwrap_or_else(std::sync::PoisonError::into_inner).holds(member) {
                 return Some(cf_proto::Availability::Paused);
             }
             let terminals = runtime_terminals.upgrade()?;
@@ -1964,6 +1969,7 @@ impl BoardRuntime {
             computer_use_consensflow && board.ledger().desktop_control_enabled().unwrap_or(false);
         desktop.load_persisted_enabled(persisted_desktop_enabled);
 
+        let opened_at = EpochMs::from_raw(board.now());
         let runtime = Self {
             quota,
             board,
@@ -1989,6 +1995,7 @@ impl BoardRuntime {
             wake,
             turn_contended: std::sync::atomic::AtomicBool::new(false),
             rest_ends_at: Mutex::new(Some(EpochMs::from_raw(0))),
+            seen_to_begin_ms: Mutex::new(opened_at),
             retry_at: Mutex::new(None),
             access_checks: Mutex::new(HashMap::new()),
             began: Instant::now(),
@@ -2050,7 +2057,9 @@ impl BoardRuntime {
         }
         runtime.copy_scheduled(all, None);
         // What the host that ended had under way is kept: a Switch asked before the member is
-        // started again tells of the turn that was cut. A start uses it up.
+        // started again tells of the turn that was cut. A start uses it up, or a routine's run that
+        // waits for that member.
+        runtime.reopen_routines();
         Ok(runtime)
     }
 
@@ -2091,7 +2100,7 @@ impl BoardRuntime {
     }
 
     fn is_paused(&self, project_id: i64) -> bool {
-        self.paused.lock().unwrap_or_else(std::sync::PoisonError::into_inner).contains(&project_id)
+        self.paused().projects.contains(&project_id)
     }
 
     /// Whether a project is archived: none of its terminals is started, by any path, until the
@@ -2101,10 +2110,8 @@ impl BoardRuntime {
     }
 
     fn set_paused(&self, project_id: i64, paused: bool) {
-        let mut all = self.paused.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         if paused {
-            all.insert(project_id);
-            drop(all);
+            self.paused().projects.insert(project_id);
             // Its members' terminals; every terminal, where they cannot be read.
             let members: Option<HashSet<i64>> = self
                 .board
@@ -2120,7 +2127,7 @@ impl BoardRuntime {
             self.held_joins_paused(project_id);
             let _ = self.desktop.fence_project(project_id, "project paused");
         } else {
-            all.remove(&project_id);
+            self.paused().projects.remove(&project_id);
         }
     }
 
@@ -2423,10 +2430,6 @@ impl BoardRuntime {
         self.closing.load(std::sync::atomic::Ordering::SeqCst)
     }
 
-    pub(crate) fn is_project_paused(&self, project_id: i64) -> bool {
-        self.is_paused(project_id)
-    }
-
     pub(crate) fn is_project_archived(&self, project_id: i64) -> bool {
         self.is_archived(project_id)
     }
@@ -2618,11 +2621,6 @@ impl BoardRuntime {
         if !self.is_project_incarnation_live(project_id, project_incarnation) {
             return Err(BoardError::NotFound(format!("unknown project {project_slug:?}")));
         }
-        if self.is_project_paused(project_id) {
-            return Err(BoardError::Refused(format!(
-                "project {project_slug:?} is closed or paused: desktop call refused"
-            )));
-        }
         if self.is_project_archived(project_id) {
             return Err(BoardError::Refused(
                 "this project is archived: desktop tools cannot run on an archived project".to_owned(),
@@ -2634,6 +2632,11 @@ impl BoardRuntime {
         };
         if live_member.left || live_member.stopped || live_member.project_id != project_id {
             return Err(BoardError::Refused(format!("@{member_name} is stopped or removed: desktop call refused")));
+        }
+        if self.is_member_paused(&live_member) {
+            return Err(BoardError::Refused(format!(
+                "project {project_slug:?} is closed or paused: desktop call refused"
+            )));
         }
         if let Some(tid) = task_id {
             if !self.member_holds_open_task(member_id, project_id, tid)? {
@@ -2782,7 +2785,9 @@ impl BoardRuntime {
         });
         let mut open_projects: Vec<String> = projects
             .values()
-            .filter(|p| !self.is_paused(p.id) || with_live.contains(&p.id))
+            // Paused and not closed, it is a routine that woke whoever runs there: a handoff that
+            // closed the project and resumed it would start the rest of the team.
+            .filter(|p| !self.is_paused(p.id) || (p.closed_at_ms.is_some() && with_live.contains(&p.id)))
             .map(|p| p.slug.clone())
             .collect();
         open_projects.sort();

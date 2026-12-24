@@ -1,10 +1,11 @@
-// The line under the command bar that says the person's inbox waits in an active project
+// The line under the command bar that says the person's inbox waits in a project that is not closed
 // (`T-156`): one button per project, by its name and count, opening that project's Inbox.
 // It stacks with the host's line and the updates' in `.shell-banners`, and goes by itself
 // once nothing waits.
 
 import type { BoardView } from "../bindings/BoardView";
 import type { ProjectView } from "../bindings/ProjectView";
+import { projectGroup } from "./projectForms";
 
 /** A project whose inbox waits for the person. */
 export interface InboxItem {
@@ -15,21 +16,22 @@ export interface InboxItem {
 }
 
 /**
- * The active (neither paused nor archived) projects whose inbox waits for the person, in the order listed. The
- * project whose board is loaded is counted from that board, as the top bar's Inbox is, so
- * reading, approving, pausing or resuming shows here at once; the others from the list. None
- * while the host is not connected: the list kept through a drop is no longer the host's.
+ * The projects whose inbox waits for the person, in the order listed: the active ones, and the
+ * paused ones, whose routines still run and report. None that is closed or archived, and with
+ * `canRoutines` false none that is paused either: such a host runs no routines, and does not say
+ * which it closed. The project whose board is loaded is counted from that board, as the top bar's
+ * Inbox is, so reading, approving, closing or resuming shows here at once; the others from the
+ * list. None while the host is not connected: the list kept through a drop is no longer the host's.
  */
-export function activeInboxItems(projects: readonly ProjectView[] | null, board: BoardView | null, connected: boolean): InboxItem[] {
+export function inboxItemsOf(projects: readonly ProjectView[] | null, board: BoardView | null, connected: boolean, canRoutines: boolean): InboxItem[] {
   if (!connected || !projects) {
     return [];
   }
   return projects.flatMap((one): InboxItem[] => {
     const live = board !== null && board.project.slug === one.slug ? board : null;
-    // An archived project is paused by the host; said here as well, so it is never asked about.
-    const { paused, archived } = live ? live.project : one;
+    const group = projectGroup(live ? live.project : one, canRoutines);
     const count = live ? live.unreadForYou + (live.pendingApprovals ?? []).length : (one.inboxForYou ?? 0);
-    return !paused && !archived && count > 0 ? [{ slug: one.slug, name: live ? live.project.name : one.name, count }] : [];
+    return (group === "active" || group === "paused") && count > 0 ? [{ slug: one.slug, name: live ? live.project.name : one.name, count }] : [];
   });
 }
 

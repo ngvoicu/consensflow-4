@@ -219,6 +219,7 @@ impl Ledger {
             specs_folder: None,
             specs_variant: None,
             archived: false,
+            closed_at_ms: None,
             created_at_ms: now_ms,
         })
     }
@@ -232,6 +233,11 @@ impl Ledger {
     /// changes: its team, tasks, messages and history stay as they are.
     pub fn project_set_archived(&self, id: i64, archived_at_ms: Option<u64>) -> Result<(), LedgerError> {
         self.exec("UPDATE projects SET archived_at_ms = ?2 WHERE id = ?1", params![id, archived_at_ms.map(ms)])
+    }
+
+    /// Writes down that the person closed a project as of `closed_at_ms`, or opened it with none.
+    pub fn project_set_closed_at(&self, id: i64, closed_at_ms: Option<u64>) -> Result<(), LedgerError> {
+        self.exec("UPDATE projects SET closed_at_ms = ?2 WHERE id = ?1", params![id, closed_at_ms.map(ms)])
     }
 
     /// Writes down what the person says of a project, or takes it away.
@@ -443,6 +449,8 @@ impl Ledger {
             conn.prepare_cached("DELETE FROM app_settings WHERE key >= ?1 AND key < ?2")?
                 .execute(params![blind_low, blind_high])?;
             conn.prepare_cached("DELETE FROM project_specs WHERE project_id = ?1")?.execute([id])?;
+            // With their members and runs, which name the members and rounds deleted below.
+            conn.prepare_cached("DELETE FROM project_routines WHERE project_id = ?1")?.execute([id])?;
             // With their participants, who name the members deleted below.
             conn.prepare_cached("DELETE FROM consensus_rounds WHERE project_id = ?1")?.execute([id])?;
             conn.prepare_cached("UPDATE project_memory SET supersedes_id = NULL WHERE project_id = ?1")?

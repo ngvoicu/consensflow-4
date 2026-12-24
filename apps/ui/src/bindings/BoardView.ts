@@ -31,4 +31,9 @@ defaultTeamDiffering: Array<TeamSlot>,
  * The project's consensus rounds, sealed positions included. `Caller::Person`-only: left out
  * for every member, the Chief and the Consensus Coordinator among them.
  */
-consensus?: ConsensusView, };
+consensus?: ConsensusView, 
+/**
+ * How many of the project's routines ask for a look: those the board turned off, and those
+ * whose last run brought no reply or was skipped. `Caller::Person`-only.
+ */
+routinesAttention?: number, };

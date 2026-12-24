@@ -47,7 +47,7 @@ fn rest_of(rt: &BoardRuntime, member: &cf_ledger::Member) -> Option<(u64, String
 /// A spent quota with its record's reset `resets_at_ms`, refused at `now`. Only the Unix-only
 /// suites below use it.
 #[cfg(unix)]
-fn quota_at(now: u64, resets_at_ms: Option<u64>) -> cf_harness::record::Refusal {
+pub(super) fn quota_at(now: u64, resets_at_ms: Option<u64>) -> cf_harness::record::Refusal {
     cf_harness::record::Refusal { at_ms: Some(now), resets_at_ms, ..refusal(cf_harness::record::Refused::Usage) }
 }
 

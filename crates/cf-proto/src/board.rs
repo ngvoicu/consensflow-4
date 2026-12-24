@@ -16,6 +16,7 @@ pub use crate::memory::{
     MemoryWithdrawnAck,
 };
 use crate::osc7501::Osc7501Record;
+use crate::routines::{RoutineRunView, RoutineSchedule, RoutineSpec, RoutineView};
 use crate::rules::{GlobalRulesView, RoleRules};
 use crate::specs::{
     EffectiveSpecs, NativeSpecPriority, NativeSpecStatus, NativeSpecSummary, NativeSpecView, SpecCriterionInput,
@@ -464,6 +465,12 @@ pub struct ProjectView {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     #[ts(as = "Option<bool>", optional)]
     pub archived: bool,
+    /// The person closed it: its routines wait as well, until the person resumes it. One that is
+    /// only `paused`, as after a restart of the host, still runs them. Left out of the wire when it
+    /// is not.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    #[ts(as = "Option<bool>", optional)]
+    pub closed: bool,
 }
 
 /// An existing conversation to continue in place for one standing member.
@@ -1188,6 +1195,11 @@ pub struct BoardView {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub consensus: Option<ConsensusView>,
+    /// How many of the project's routines ask for a look: those the board turned off, and those
+    /// whose last run brought no reply or was skipped. `Caller::Person`-only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub routines_attention: Option<u32>,
 }
 
 /// A member that a Resume did not bring back, and why.
@@ -2071,6 +2083,50 @@ pub enum BoardCall {
         #[ts(optional)]
         round: Option<u32>,
     },
+    /// The project's routines, by number. The person's alone, as is every call on a routine; each is
+    /// served by a host that advertises `"routines"`.
+    RoutineList,
+    /// The runs of a routine, the last first.
+    RoutineRuns {
+        #[ts(type = "number")]
+        id: i64,
+        /// Only runs before this one: for the next page, the `id` of the last run given.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional, type = "number")]
+        before: Option<i64>,
+        /// How many runs at most: 20 where left out, and never more than 50.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        limit: Option<u32>,
+    },
+    /// When a schedule would run next, whether or not a routine has it. Refused as saving it would be.
+    RoutinePreview {
+        schedule: RoutineSchedule,
+    },
+    /// Writes a routine down, or changes the one `id` names. A run under way goes on as it was asked.
+    RoutineSave {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional, type = "number")]
+        id: Option<i64>,
+        routine: RoutineSpec,
+    },
+    /// Turns a routine on or off. A run under way goes on.
+    RoutineSetEnabled {
+        #[ts(type = "number")]
+        id: i64,
+        enabled: bool,
+    },
+    /// Deletes a routine and its runs. The rounds of its runs stay, by their numbers.
+    RoutineRemove {
+        #[ts(type = "number")]
+        id: i64,
+    },
+    /// Runs a routine at once, on or off. Refused while a routine of the project runs, and while the
+    /// project is closed.
+    RoutineRunNow {
+        #[ts(type = "number")]
+        id: i64,
+    },
 }
 
 impl BoardCall {
@@ -2142,7 +2198,11 @@ impl BoardCall {
             | Self::ConsensusReply { .. }
             | Self::ConsensusClarify { .. }
             | Self::ConsensusSkip { .. }
-            | Self::ConsensusSummarizeNow { .. } => true,
+            | Self::ConsensusSummarizeNow { .. }
+            | Self::RoutineSave { .. }
+            | Self::RoutineSetEnabled { .. }
+            | Self::RoutineRemove { .. }
+            | Self::RoutineRunNow { .. } => true,
             // Repeating a stop, start or pending switch reports the current terminal state.
             // Replaying a receipt could report stale state. Browser and desktop calls are
             // live host actions and also keep no board receipts.
@@ -2181,7 +2241,10 @@ impl BoardCall {
             | Self::NativeSpecExport { .. }
             | Self::ConsensusList
             | Self::ConsensusSearch { .. }
-            | Self::ConsensusShow { .. } => false,
+            | Self::ConsensusShow { .. }
+            | Self::RoutineList
+            | Self::RoutineRuns { .. }
+            | Self::RoutinePreview { .. } => false,
         }
     }
 
@@ -2218,7 +2281,10 @@ impl BoardCall {
             | Self::NativeSpecExport { .. }
             | Self::ConsensusList
             | Self::ConsensusSearch { .. }
-            | Self::ConsensusShow { .. } => true,
+            | Self::ConsensusShow { .. }
+            | Self::RoutineList
+            | Self::RoutineRuns { .. }
+            | Self::RoutinePreview { .. } => true,
             Self::ProjectStart { .. }
             | Self::ProjectClose
             | Self::ProjectResume
@@ -2288,7 +2354,11 @@ impl BoardCall {
             | Self::ConsensusReply { .. }
             | Self::ConsensusClarify { .. }
             | Self::ConsensusSkip { .. }
-            | Self::ConsensusSummarizeNow { .. } => false,
+            | Self::ConsensusSummarizeNow { .. }
+            | Self::RoutineSave { .. }
+            | Self::RoutineSetEnabled { .. }
+            | Self::RoutineRemove { .. }
+            | Self::RoutineRunNow { .. } => false,
         }
     }
 }
@@ -2634,6 +2704,29 @@ pub enum BoardReply {
         #[ts(as = "Option<bool>", optional)]
         amended: bool,
     },
+    /// Every routine of the project ([`BoardCall::RoutineList`]).
+    Routines {
+        routines: Vec<RoutineView>,
+    },
+    /// A page of a routine's runs ([`BoardCall::RoutineRuns`]).
+    RoutineRuns {
+        runs: Vec<RoutineRunView>,
+        /// More runs are before these.
+        has_more: bool,
+    },
+    /// The next three times a schedule runs at ([`BoardCall::RoutinePreview`]).
+    RoutinePreview {
+        #[ts(type = "Array<number>")]
+        next_at_ms: Vec<u64>,
+    },
+    /// One routine, as a call left it.
+    Routine {
+        routine: RoutineView,
+    },
+    RoutineRemoved {
+        #[ts(type = "number")]
+        id: i64,
+    },
 }
 
 /// `T-<n>` for a task's number.
@@ -2660,6 +2753,7 @@ pub fn parse_label(prefix: char, text: &str) -> Option<i64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::routines::{RoutineRunState, RoutineWeekday};
 
     #[test]
     fn labels_read_back_with_or_without_their_letter() {
@@ -2937,6 +3031,13 @@ mod tests {
             BoardCall::ConsensusClarify { round: None, body: s() },
             BoardCall::ConsensusSkip { round: None, member: s() },
             BoardCall::ConsensusSummarizeNow { round: None },
+            BoardCall::RoutineList,
+            BoardCall::RoutineRuns { id: 1, before: None, limit: None },
+            BoardCall::RoutinePreview { schedule: a_schedule() },
+            BoardCall::RoutineSave { id: None, routine: a_routine() },
+            BoardCall::RoutineSetEnabled { id: 1, enabled: true },
+            BoardCall::RoutineRemove { id: 1 },
+            BoardCall::RoutineRunNow { id: 1 },
             BoardCall::MembersAdd { members: Vec::new() },
             BoardCall::QuestionDismiss { message_id: s() },
             BoardCall::MessageApprove { message_id: s(), body: None, reviewed: None },
@@ -3208,6 +3309,88 @@ mod tests {
         assert!(search.is_read_only() && !search.is_durable_mutation());
     }
 
+    fn a_schedule() -> RoutineSchedule {
+        RoutineSchedule {
+            days: vec![RoutineWeekday::Monday, RoutineWeekday::Friday],
+            times: vec!["09:30".to_owned()],
+            timezone: "Europe/Bucharest".to_owned(),
+        }
+    }
+
+    fn a_routine() -> RoutineSpec {
+        RoutineSpec {
+            name: "Morning check".to_owned(),
+            prompt: "What changed?".to_owned(),
+            members: vec!["c1".to_owned()],
+            coordinated: false,
+            schedule: a_schedule(),
+            timeout_minutes: 45,
+            enabled: true,
+        }
+    }
+
+    /// What a routine is on the wire: what is not there is left out, and the replies read back.
+    #[test]
+    fn routine_calls_leave_out_what_has_a_default() {
+        use serde_json::{from_value, json, to_value};
+
+        let routine = json!({
+            "name": "Morning check", "prompt": "What changed?", "members": ["c1"], "coordinated": false,
+            "schedule": {"days": ["monday", "friday"], "times": ["09:30"], "timezone": "Europe/Bucharest"},
+            "timeoutMinutes": 45, "enabled": true
+        });
+        for (wire, call) in [
+            (json!({"call": "routineList"}), BoardCall::RoutineList),
+            (json!({"call": "routineRuns", "id": 4}), BoardCall::RoutineRuns { id: 4, before: None, limit: None }),
+            (json!({"call": "routineSave", "routine": routine}), {
+                BoardCall::RoutineSave { id: None, routine: a_routine() }
+            }),
+            (json!({"call": "routineSave", "id": 4, "routine": routine}), {
+                BoardCall::RoutineSave { id: Some(4), routine: a_routine() }
+            }),
+        ] {
+            assert_eq!(from_value::<BoardCall>(wire.clone()).unwrap(), call);
+            assert_eq!(to_value(&call).unwrap(), wire);
+        }
+
+        let ran = RoutineRunView {
+            id: 9,
+            slot_at_ms: None,
+            started_at_ms: 10,
+            ended_at_ms: Some(20),
+            state: RoutineRunState::NoReply,
+            round: Some(3),
+            asked: 1,
+            answered: 0,
+            note: None,
+        };
+        let shown = RoutineView {
+            id: 4,
+            routine: a_routine(),
+            problem: None,
+            auto_paused: false,
+            next_run_at_ms: None,
+            running: false,
+            last_run: Some(ran.clone()),
+        };
+        let run = json!({"id": 9, "startedAtMs": 10, "endedAtMs": 20, "state": "no_reply", "round": 3, "asked": 1, "answered": 0});
+        for (reply, wire) in [
+            (BoardReply::Routine { routine: shown }, {
+                let view = json!({"id": 4, "routine": routine, "autoPaused": false, "running": false, "lastRun": run});
+                json!({"reply": "routine", "routine": view})
+            }),
+            (BoardReply::RoutineRuns { runs: vec![ran], has_more: true }, {
+                json!({"reply": "routineRuns", "runs": [run], "has_more": true})
+            }),
+            (BoardReply::RoutinePreview { next_at_ms: vec![1, 2, 3] }, {
+                json!({"reply": "routinePreview", "next_at_ms": [1, 2, 3]})
+            }),
+        ] {
+            assert_eq!(to_value(&reply).unwrap(), wire);
+            assert_eq!(from_value::<BoardReply>(wire).unwrap(), reply);
+        }
+    }
+
     /// `BCC-05`: a hook asks for its team news with no revision, and says it handed one on with
     /// it; its revision is a word, so that no reader loses a digit of it. Only looks, either way.
     #[test]
@@ -3360,7 +3543,7 @@ mod tests {
                 "desktopDone",
             ]
         );
-        assert_eq!(calls.iter().filter(|call| call.is_read_only()).count(), 28);
+        assert_eq!(calls.iter().filter(|call| call.is_read_only()).count(), 31);
     }
 
     #[test]
@@ -3423,6 +3606,7 @@ mod tests {
             specs: None,
             inbox_for_you: None,
             archived: false,
+            closed: false,
         };
         let value = serde_json::to_value(&project).unwrap();
         assert_eq!(
@@ -3430,6 +3614,11 @@ mod tests {
             serde_json::json!({"slug": "alpha", "name": "Alpha", "dir": "/work/alpha", "description": null, "paused": true})
         );
         assert_eq!(serde_json::from_value::<ProjectView>(value).unwrap(), project, "one from an older host");
+
+        let closed = ProjectView { closed: true, ..project.clone() };
+        let value = serde_json::to_value(&closed).unwrap();
+        assert_eq!(value["closed"], serde_json::json!(true));
+        assert_eq!(serde_json::from_value::<ProjectView>(value).unwrap(), closed);
 
         let archived = ProjectView { archived: true, ..project };
         let value = serde_json::to_value(&archived).unwrap();

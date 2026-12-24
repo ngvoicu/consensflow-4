@@ -12,6 +12,7 @@ export { ProjectMemoryDialog } from "./dialogs/ProjectMemoryDialog";
 export { ProjectSettingsDialog } from "./dialogs/ProjectSettingsDialog";
 export { RemoveProjectDialog } from "./specs/RemoveProjectWithSpecsDialog";
 export { RenameDialog } from "./dialogs/RenameDialog";
+export { RoutinesDialog } from "./dialogs/RoutinesDialog";
 export { SlotMemberForm } from "./dialogs/SlotMemberForm";
 export { SpecsDialog } from "./dialogs/SpecsDialog";
 export { SwitchDialog } from "./dialogs/SwitchDialog";

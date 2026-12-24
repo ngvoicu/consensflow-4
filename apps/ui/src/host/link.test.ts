@@ -3,6 +3,7 @@ import type { BoardCall } from "../bindings/BoardCall";
 import type { HostEvent } from "../bindings/HostEvent";
 import type { HostRequest } from "../bindings/HostRequest";
 import type { HostResponse } from "../bindings/HostResponse";
+import type { RoutineSchedule } from "../bindings/RoutineSchedule";
 import { ShellLink, type ShellCalls } from "./link";
 import { MIN_PROTOCOL_VERSION, PROTOCOL_VERSION } from "./protocol";
 
@@ -1060,6 +1061,50 @@ describe("a board change cut off by a dropped connection", () => {
     expect(opIdOf(full.sent[4])).toMatch(/.+/);
     expect(full.sent).toHaveLength(5);
     link2.dispose();
+  });
+
+  it("sends routine calls only to a host with routines, and replays a change only to the same host", async () => {
+    const schedule = { days: ["monday"], times: ["09:00"], timezone: "Europe/Bucharest" } satisfies RoutineSchedule;
+    const routine = { name: "Check", prompt: "Look.", members: ["c1"], coordinated: false, schedule, timeoutMinutes: 45, enabled: true };
+    const reads: BoardCall[] = [{ call: "routineList" }, { call: "routineRuns", id: 1 }, { call: "routinePreview", schedule }];
+    const changes: BoardCall[] = [
+      { call: "routineSave", routine },
+      { call: "routineSetEnabled", id: 1, enabled: false },
+      { call: "routineRemove", id: 1 },
+      { call: "routineRunNow", id: 1 },
+    ];
+    const bare = machine(["mac-a"]);
+    const old = new ShellLink(bare.calls, 5);
+    await settle();
+    for (const call of [...reads, ...changes]) {
+      await expect(old.request(board(call))).rejects.toThrow(/does not support routines\. Nothing was sent/);
+    }
+    expect(bare.sent).toEqual([]);
+    old.dispose();
+
+    const drop = new Error("host connection closed");
+    for (const call of changes) {
+      for (const [hostIds, sent] of [
+        [["mac-a", "mac-a"], 2],
+        [["mac-a", ""], 1],
+      ] as const) {
+        const fake = machine([...hostIds]);
+        fake.advertise("routines");
+        const link = new ShellLink(fake.calls, 5);
+        await settle();
+        fake.answer(
+          () => {
+            fake.say({ kind: "gone" });
+            return Promise.reject(drop);
+          },
+          () => Promise.resolve({ kind: "ok" }),
+        );
+        await outcome(link.request(board(call)));
+        expect(fake.sent).toHaveLength(sent);
+        expect(opIdOf(fake.sent[0])).toMatch(/.+/);
+        link.dispose();
+      }
+    }
   });
 
   it("gates hostBrowserProvision on host-capabilities, and never sends it again on a reconnect", async () => {

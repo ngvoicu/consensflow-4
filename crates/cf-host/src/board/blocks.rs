@@ -109,7 +109,7 @@ impl BoardRuntime {
         if self.is_closing()
             || member.left
             || member.stopped
-            || self.is_paused(member.project_id)
+            || self.is_member_paused(&member)
             || !matches!(ledger.project(member.project_id), Ok(Some(p)) if !p.archived)
             || self.start_blocked(key).is_some()
             || key.task.is_some_and(|task| !matches!(ledger.pending_handoff_get(task), Ok(None)))

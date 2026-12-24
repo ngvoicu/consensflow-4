@@ -1,0 +1,111 @@
+/* A project's routines: the list, one routine's history and reports, and the form one is written
+   in. The head stays put and what is under it scrolls. This sheet comes before the window's own
+   (shell, dialogs), so what it changes of theirs it names more closely than they do. */
+dialog.dialog-wide:has(> .routines) { width: min(880px, calc(100vw - 40px)); height: min(88vh, 880px); overflow: hidden; }
+dialog.dialog-wide:has(> .routines)[open] { display: flex; flex-direction: column; }
+.routines { display: flex; flex-direction: column; flex: 1; min-height: 0; }
+.routines-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 16px; padding: 20px 24px 14px; border-bottom: 1px solid var(--line-soft); }
+.routines-head h2 { justify-self: start; margin: 0; font-size: 20px; font-weight: 600; letter-spacing: -.015em; line-height: 1.25; }
+.routines-head h2:focus { outline: none; }
+.routines-head h2:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; border-radius: 3px; }
+.routines-of { color: var(--muted); font: 11.5px var(--mono); overflow-wrap: anywhere; }
+.routines-head-actions { flex: none; display: flex; gap: 8px; }
+.routines-body, .dialog-form.routine-fields {
+  flex: 1;
+  min-height: 0;
+  overflow: auto;
+  align-content: start;
+  background: var(--deep);
+  scrollbar-width: thin;
+  scrollbar-color: var(--line) transparent;
+}
+.routines-body { display: grid; grid-template-columns: minmax(0, 1fr); gap: 12px; padding: 14px 24px 24px; }
+.routines-note { margin: 0; padding: 9px 12px; border: 1px solid var(--line); border-radius: 8px; background: var(--panel); font-size: 12.5px; }
+.routines-empty { margin: 0; padding: 36px 0; color: var(--muted); font-size: 13px; text-align: center; }
+
+.routine-list, .routine-runs { list-style: none; margin: 0; padding: 0; display: grid; grid-template-columns: minmax(0, 1fr); gap: 10px; }
+.routine { display: grid; grid-template-columns: minmax(0, 1fr); gap: 8px; padding: 12px 14px; border: 1px solid var(--line-soft); border-radius: 10px; background: var(--strip); }
+.routine-head { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 10px; }
+.routine-head h3 { margin: 0; font-size: 14px; font-weight: 600; overflow-wrap: anywhere; }
+.routine[data-on="false"] h3 { color: var(--muted); }
+.routine-member { color: var(--speaker); font: 600 12px var(--mono); }
+.routine-coordinated { padding: 0 7px; border: 1px solid rgba(232, 121, 249, .4); border-radius: 999px; color: #e879f9; font: 600 11px/1.6 var(--ui); }
+.routine-switch { margin-left: auto; display: inline-flex; align-items: center; gap: 7px; font-size: 12px; cursor: pointer; }
+.routine-switch > span { min-width: 2.2em; }
+.routine-switch > input {
+  appearance: none;
+  position: relative;
+  width: 32px;
+  height: 18px;
+  margin: 0;
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  background: var(--panel-raised);
+  cursor: pointer;
+  transition: background .14s;
+}
+.routine-switch > input::after { content: ""; position: absolute; top: 2px; left: 2px; width: 12px; height: 12px; border-radius: 50%; background: var(--muted); transition: transform .14s; }
+.routine-switch > input:checked { border-color: var(--violet); background: var(--violet-strong); }
+.routine-switch > input:checked::after { transform: translateX(14px); background: #fff; }
+.routine-switch > input:disabled { opacity: .5; cursor: default; }
+.routine-when { margin: 0; display: flex; flex-wrap: wrap; gap: 2px 18px; color: var(--muted); font-size: 12.5px; font-variant-numeric: tabular-nums; }
+.routine-when strong { color: var(--text); font-weight: 600; }
+.routine-problem { margin: 0; padding: 7px 10px; border: 1px solid rgba(252, 211, 77, .35); border-radius: 7px; background: rgba(252, 211, 77, .06); font-size: 12.5px; line-height: 1.5; overflow-wrap: anywhere; }
+.routine-problem > strong { color: var(--amber); font-weight: 600; }
+.routine-problem[data-off="true"] { border-color: rgba(248, 113, 113, .45); background: rgba(248, 113, 113, .08); }
+.routine-problem[data-off="true"] > strong { color: var(--danger); }
+
+/* One run in a line. Amber asks for a look, green went well, and grey is what did not run or was stopped. */
+.routine-run { margin: 0; display: flex; flex-wrap: wrap; align-items: baseline; gap: 2px 10px; color: var(--muted); font-size: 12.5px; }
+.routine-run > time { color: var(--text); font: 11.5px var(--mono); font-variant-numeric: tabular-nums; }
+.routine-run-state { font-weight: 600; }
+.routine-run[data-state="running"] .routine-run-state { color: var(--violet); }
+.routine-run[data-state="done"] .routine-run-state { color: var(--ok); }
+.routine-run:is([data-state="partial"], [data-state="no_reply"], [data-state="skipped"]) .routine-run-state { color: var(--amber); }
+.routine-run-words { min-width: 0; color: var(--text); overflow-wrap: anywhere; }
+.routine-run > .quiet-button { padding: 2px 9px; font-size: 12px; }
+.routine-runs { gap: 0; }
+.routine-runs > li { padding: 9px 2px; border-bottom: 1px solid var(--line-soft); }
+.routine-runs .routine-run > .quiet-button { margin-left: auto; }
+.routines-body > .routine-older { justify-self: start; }
+
+.routine-tools, .routine-confirm { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 8px; }
+.routine-tools > .quiet-button, .routine-confirm > button { padding: 3px 10px; font-size: 12px; }
+.routine-confirm { padding-top: 8px; border-top: 1px solid var(--line-soft); font-size: 12.5px; }
+.routine-confirm > span { flex: 1 1 260px; }
+
+/* The form: its fields scroll, with Save always in reach under them. */
+.routine-form { flex: 1; min-height: 0; display: flex; flex-direction: column; }
+.dialog-form.routine-fields { padding: 16px 24px 20px; }
+.routine-choices { display: flex; flex-wrap: wrap; gap: 8px 22px; }
+.routine-form .dialog-help > strong { color: var(--amber); font-weight: 600; }
+.routine-days { display: flex; flex-wrap: wrap; gap: 6px; }
+.routine-days > button { min-width: 48px; padding: 5px 9px; border: 1px solid var(--line); border-radius: 6px; background: none; color: var(--muted); font: 600 12px var(--ui); cursor: pointer; }
+.routine-days > button:hover { color: var(--text); }
+.routine-days > button[aria-pressed="true"] { border-color: var(--violet); background: rgba(124, 58, 237, .22); color: var(--text); }
+.routine-schedule { display: grid; grid-template-columns: minmax(0, 1fr) minmax(200px, 260px); gap: 12px 20px; align-items: start; }
+.routine-field { display: grid; gap: 6px; color: var(--muted); font-size: 12px; }
+.routine-times { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.routine-time { display: inline-flex; gap: 4px; }
+.dialog-form .routine-time > input { width: 112px; color-scheme: dark; font-variant-numeric: tabular-nums; }
+.routine-time > .quiet-button { padding: 0 9px; }
+.routine-preview { min-height: 112px; padding: 9px 12px; border-radius: 8px; background: var(--ink); color: var(--muted); font-size: 12.5px; }
+.routine-preview > p { margin: 0; }
+.routine-preview > table { border-collapse: collapse; font-variant-numeric: tabular-nums; }
+.routine-preview :is(th, td) { padding: 2px 28px 2px 0; text-align: left; }
+.routine-preview caption { padding-bottom: 3px; color: var(--text); font-weight: 600; text-align: left; }
+.routine-preview th { color: var(--muted); font-size: 11.5px; font-weight: 500; }
+.routine-preview td { color: var(--text); }
+.dialog-form .routine-timeout > input { width: 112px; }
+.routine-host { display: grid; gap: 8px; color: var(--muted); font-size: 12px; line-height: 1.5; }
+.routine-host > dl { margin: 0; display: flex; flex-wrap: wrap; gap: 4px 24px; }
+.routine-host > dl > div { display: flex; gap: 6px; }
+.routine-host dd { margin: 0; color: var(--text); overflow-wrap: anywhere; }
+.routine-host > ul { margin: 0; padding-left: 16px; }
+.routine-form > .dialog-actions { flex: none; padding: 12px 24px 14px; border-top: 1px solid var(--line-soft); background: var(--panel); }
+.routine-form > .dialog-actions > p { margin-right: auto; }
+
+@media (max-width: 760px) {
+  .routines-head { flex-direction: column; }
+  .routine-schedule { grid-template-columns: minmax(0, 1fr); }
+}

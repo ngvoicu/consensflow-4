@@ -24,6 +24,8 @@ import type { NativeSpecSummary } from "./NativeSpecSummary";
 import type { NativeSpecView } from "./NativeSpecView";
 import type { NotStarted } from "./NotStarted";
 import type { ProjectView } from "./ProjectView";
+import type { RoutineRunView } from "./RoutineRunView";
+import type { RoutineView } from "./RoutineView";
 import type { SpecExportBundle } from "./SpecExportBundle";
 import type { SpecsFileView } from "./SpecsFileView";
 import type { SpecsSettingsView } from "./SpecsSettingsView";
@@ -107,4 +109,8 @@ has_more: boolean, } | { "reply": "consensusRound", round: ConsensusRoundView,
  * question; for a follow-up or a check, `round.question` is the further question or the
  * claim.
  */
-amended?: boolean, };
+amended?: boolean, } | { "reply": "routines", routines: Array<RoutineView>, } | { "reply": "routineRuns", runs: Array<RoutineRunView>, 
+/**
+ * More runs are before these.
+ */
+has_more: boolean, } | { "reply": "routinePreview", next_at_ms: Array<number>, } | { "reply": "routine", routine: RoutineView, } | { "reply": "routineRemoved", id: number, };

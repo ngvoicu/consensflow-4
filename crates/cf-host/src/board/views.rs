@@ -254,7 +254,7 @@ impl BoardRuntime {
             Some(cf_proto::Off::Ended)
         } else if member.stopped {
             Some(cf_proto::Off::Stopped)
-        } else if self.is_paused(member.project_id) && has_place {
+        } else if self.is_member_paused(member) && has_place {
             Some(cf_proto::Off::Paused)
         } else if waiting_first_start {
             Some(cf_proto::Off::Starting)
@@ -406,7 +406,7 @@ impl BoardRuntime {
             status
         });
         let waits_for_resume =
-            !running && !held_on_close && !member.stopped && self.is_paused(member.project_id) && has_place;
+            !running && !held_on_close && !member.stopped && self.is_member_paused(member) && has_place;
         let held = if waits_for_resume && !stopping {
             // The project and availability already say paused. Keep the guidance on an unresolved stop.
             None
@@ -591,6 +591,10 @@ impl BoardRuntime {
                     self.stamp_consensus_live(caller, project, &mut rounds)?;
                     Some(ConsensusView { rounds, total_rounds: Some(total) })
                 }
+                Caller::Member(_) => None,
+            },
+            routines_attention: match caller {
+                Caller::Person => Some(self.board.routines_attention(project)?),
                 Caller::Member(_) => None,
             },
         })
@@ -901,6 +905,7 @@ fn scope_board(board: BoardView) -> BoardView {
         pending_approvals,
         default_team_differing,
         consensus: _,
+        routines_attention: _,
     } = board;
     BoardView {
         project,
@@ -911,6 +916,7 @@ fn scope_board(board: BoardView) -> BoardView {
         pending_approvals,
         default_team_differing,
         consensus: None,
+        routines_attention: None,
     }
 }
 
@@ -1022,6 +1028,11 @@ fn scope_reply_non_diagnostic(reply: BoardReply) -> BoardReply {
             BoardReply::ConsensusSearch { rounds, total_matches, has_more }
         }
         BoardReply::ConsensusRound { round, amended } => BoardReply::ConsensusRound { round, amended },
+        BoardReply::Routines { routines } => BoardReply::Routines { routines },
+        BoardReply::RoutineRuns { runs, has_more } => BoardReply::RoutineRuns { runs, has_more },
+        BoardReply::RoutinePreview { next_at_ms } => BoardReply::RoutinePreview { next_at_ms },
+        BoardReply::Routine { routine } => BoardReply::Routine { routine },
+        BoardReply::RoutineRemoved { id } => BoardReply::RoutineRemoved { id },
     }
 }
 

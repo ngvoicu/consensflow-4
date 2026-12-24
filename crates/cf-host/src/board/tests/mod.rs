@@ -47,6 +47,8 @@ mod projects;
 #[cfg(unix)]
 mod quota_records;
 mod recovery;
+#[cfg(unix)]
+mod routines;
 mod sessions;
 mod specmint_retired;
 mod team_news;
@@ -133,13 +135,22 @@ fn file_runtime(tmp: &Path) -> (Arc<BoardRuntime>, PathBuf) {
 
 /// As [`file_runtime`], on the board's clock `clock`.
 pub(super) fn file_runtime_at(tmp: &Path, clock: Arc<ManualClock>) -> (Arc<BoardRuntime>, PathBuf) {
+    file_runtime_with(tmp, clock, vec![Arc::new(MockHarness("mock"))])
+}
+
+/// A host on the board store of `tmp`, made where there is none yet.
+pub(super) fn file_runtime_with(
+    tmp: &Path,
+    clock: Arc<ManualClock>,
+    harnesses: Vec<Arc<dyn Harness>>,
+) -> (Arc<BoardRuntime>, PathBuf) {
     let db = tmp.join("board.sqlite3");
     let cfg = BoardConfig {
         ledger_path: db.clone(),
         launches_root: tmp.join("launches"),
         cf4: PathBuf::from("/usr/bin/true"),
         env: Env::from_pairs([("HOME", tmp.as_os_str().to_os_string())]),
-        harnesses: vec![Arc::new(MockHarness("mock"))],
+        harnesses,
         leftovers: Leftovers::End,
         #[cfg(feature = "fault-inject")]
         crash_at: None,

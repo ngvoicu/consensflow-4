@@ -41,13 +41,14 @@ const chiefMember = {
   terminals: [],
 };
 
-const board = (paused: boolean): BoardView => ({
+const board = (paused: boolean, more: Partial<BoardView> = {}): BoardView => ({
   project: { slug: "p", name: "p", dir: "/p", description: null, paused },
   members: [chiefMember],
   tasks: [],
   unreadForYou: 0,
   defaultTeamDiffering: [],
   change: 1,
+  ...more,
 });
 
 /** A host that resumes its project, and says which members it did not start. */
@@ -66,6 +67,9 @@ function host(notStarted: NotStarted[], refuses: string | null = null) {
         }
         return { kind: "board", reply: { reply: "projectResumed", project: board(false).project, started: ["chief"], not_started: notStarted } };
       }
+      if (request.call.call === "projectClose") {
+        return { kind: "board", reply: { reply: "projectClosed", project: { ...board(true).project, closed: true }, ended: [], all_ended: true } };
+      }
       return { kind: "ok" };
     },
   };
@@ -76,11 +80,11 @@ let root: Root | null = null;
 let changed = 0;
 const actions = (): BoardActions => ({ shown: [], onShowTerminal: () => undefined, onHideTerminal: () => undefined, onOpenTask: () => undefined, onOpenStack: () => undefined, onInbox: () => undefined, onChanged: () => (changed += 1) });
 
-function drawn(bridge: Bridge, paused: boolean): HTMLElement {
+function drawn(bridge: Bridge, paused: boolean, more: Partial<BoardView> = {}): HTMLElement {
   const page = document.createElement("div");
   document.body.append(page);
   root = createRoot(page);
-  act(() => root?.render(<BoardPage bridge={bridge} board={board(paused)} actions={actions()} />));
+  act(() => root?.render(<BoardPage bridge={bridge} board={board(paused, more)} actions={actions()} />));
   return page;
 }
 
@@ -100,6 +104,36 @@ describe("a paused project on the board", () => {
     act(() => root?.unmount());
     const open = drawn(host([]).bridge, false);
     expect(open.querySelector(".paused")).toBeNull();
+  });
+
+  describe("on a host that keeps routines", () => {
+    const project = board(true).project;
+    const said = (page: HTMLElement) => ({
+      name: page.querySelector(".paused")?.getAttribute("aria-label"),
+      line: page.querySelector(".paused")?.textContent,
+      buttons: [...page.querySelectorAll(".paused button")].map((one) => one.textContent),
+    });
+
+    it("says that routines still run while it is paused, and offers Close beside Resume", async () => {
+      const { calls, bridge } = host([]);
+      const page = drawn(bridge, true, { routinesAttention: 0 });
+      expect(said(page)).toMatchObject({ name: "Paused", buttons: ["Close", "Resume"] });
+      expect(said(page).line).toContain("No terminals run while paused, except those a routine starts. Close stops routines too.");
+      const close = page.querySelector<HTMLButtonElement>(".paused button")!;
+      close.focus();
+      await act(async () => close.click());
+      expect(calls.map((call) => call.call)).toEqual(["projectClose"]);
+      // The board shows it closed: Close is gone, and the keyboard is on the line that has Resume.
+      act(() => root?.render(<BoardPage bridge={bridge} board={board(true, { routinesAttention: 0, project: { ...project, closed: true } })} actions={actions()} />));
+      expect(said(page)).toMatchObject({ name: "Closed", buttons: ["Resume"] });
+      expect(page.querySelector(".paused")?.contains(document.activeElement)).toBe(true);
+    });
+
+    it("says that they wait while it is closed", () => {
+      const page = drawn(host([]).bridge, true, { routinesAttention: 0, project: { ...project, closed: true } });
+      expect(said(page)).toMatchObject({ name: "Closed", buttons: ["Resume"] });
+      expect(said(page).line).toContain("No terminals run while closed, and routines wait.");
+    });
   });
 
   it("resumes with one press, and the board is read again", async () => {

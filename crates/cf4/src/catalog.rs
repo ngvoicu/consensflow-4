@@ -228,8 +228,8 @@ pub enum Visibility {
     ConsensusCoordinator,
     /// A Counsel that takes part in the Consensus Group only.
     ConsensusParticipant,
-    /// The Consensus Coordinator, and each Counsel that takes part in the group.
-    ConsensusGroup,
+    /// Every Counsel but the Consensus Coordinator: a round, or a routine, may ask it.
+    AskedCounsel,
 }
 
 impl Visibility {
@@ -245,7 +245,7 @@ impl Visibility {
             Self::NotCounsel => !role.is_counsel(),
             Self::ConsensusCoordinator => seat == BriefRole::ConsensusCoordinator,
             Self::ConsensusParticipant => seat == BriefRole::ConsensusParticipant,
-            Self::ConsensusGroup => seat.consensus_word().is_some(),
+            Self::AskedCounsel => role.is_counsel() && seat != BriefRole::ConsensusCoordinator,
         }
     }
 }
@@ -276,7 +276,7 @@ pub const OPERATIONS: &[Operation] = &[
     Operation { mcp_name: "ask", cli_verb: &["ask"], visibility: Visibility::NotCounsel },
     Operation { mcp_name: "say", cli_verb: &["say"], visibility: Visibility::All },
     Operation { mcp_name: "message_revise", cli_verb: &["message", "revise"], visibility: Visibility::CounselOnly },
-    // The Consensus Group's: its Coordinator asks, its participants reply.
+    // Consensus rounds: the group's Coordinator asks, its participants reply. A routine asks any Counsel.
     Operation {
         mcp_name: "consensus_ask",
         cli_verb: &["consensus", "ask"],
@@ -302,12 +302,8 @@ pub const OPERATIONS: &[Operation] = &[
         cli_verb: &["consensus", "list"],
         visibility: Visibility::ConsensusCoordinator,
     },
-    Operation { mcp_name: "consensus_show", cli_verb: &["consensus", "show"], visibility: Visibility::ConsensusGroup },
-    Operation {
-        mcp_name: "consensus_reply",
-        cli_verb: &["consensus", "reply"],
-        visibility: Visibility::ConsensusParticipant,
-    },
+    Operation { mcp_name: "consensus_show", cli_verb: &["consensus", "show"], visibility: Visibility::CounselOnly },
+    Operation { mcp_name: "consensus_reply", cli_verb: &["consensus", "reply"], visibility: Visibility::AskedCounsel },
     Operation {
         mcp_name: "consensus_clarify",
         cli_verb: &["consensus", "clarify"],
@@ -2277,6 +2273,8 @@ mod tests {
                         "task_show",
                         "say",
                         "message_revise",
+                        "consensus_show",
+                        "consensus_reply",
                         "memory_search",
                         "spec_list",
                         "spec_get",
@@ -2598,10 +2596,11 @@ mod tests {
         }
     }
 
-    /// The Consensus Group's tools are its Coordinator's and its participants': any other team member,
-    /// another Counsel included, is neither offered one nor served it, on either channel.
+    /// The Consensus Group's tools are its Coordinator's and its participants'. A Counsel outside it is
+    /// offered what a routine's round takes, and any other team member none: what is not offered is not
+    /// served either, on neither channel.
     #[test]
-    fn consensus_tools_are_offered_to_the_group_alone() {
+    fn consensus_tools_are_offered_to_the_counsels_a_round_may_ask() {
         let of = |seat: BriefRole| {
             let names = tool_names_for_capabilities(seat, true, true);
             names.into_iter().filter(|name| name.starts_with("consensus_")).collect::<Vec<_>>()
@@ -2619,8 +2618,11 @@ mod tests {
         );
         assert_eq!(of(BriefRole::ConsensusParticipant), ["consensus_show", "consensus_reply", "consensus_clarify"]);
         for role in MemberRole::ALL {
-            assert!(of(role.into()).is_empty(), "{role:?}");
-            for op in OPERATIONS.iter().filter(|op| op.mcp_name.starts_with("consensus_")) {
+            let offered = of(role.into());
+            let expected: &[&str] = if role.is_counsel() { &["consensus_show", "consensus_reply"] } else { &[] };
+            assert_eq!(offered, expected, "{role:?}");
+            let rounds = OPERATIONS.iter().filter(|op| op.mcp_name.starts_with("consensus_"));
+            for op in rounds.filter(|op| !offered.contains(&op.mcp_name)) {
                 let refused = call_for(role, op.mcp_name, &json!({})).unwrap_err();
                 assert_eq!(refused.code, CatalogError::UNKNOWN_TOOL, "{role:?} {}", op.mcp_name);
             }

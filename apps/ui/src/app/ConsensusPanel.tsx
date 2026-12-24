@@ -1,66 +1,20 @@
-import { type CSSProperties, memo, useEffect, useId, useRef, useState } from "react";
+import { useEffect, useId, useRef, useState } from "react";
 import { flushSync } from "react-dom";
 import type { BoardCall } from "../bindings/BoardCall";
-import type { ConsensusEntryKind } from "../bindings/ConsensusEntryKind";
 import type { ConsensusRoundView } from "../bindings/ConsensusRoundView";
 import type { ConsensusView } from "../bindings/ConsensusView";
 import type { MemberView } from "../bindings/MemberView";
 import { ask } from "../host/board";
 import type { Bridge } from "../host/bridge";
-import { accentOf, activeRound, canSkip, ENTRY_WORDS, isOver, isStale, liveWords, needsPerson, recentRounds, repliesOf, roundToShow } from "./consensus";
+import { accentOf, activeRound, canSkip, isOver, isStale, liveWords, needsPerson, recentRounds, repliesOf, roundToShow } from "./consensus";
 import { ConsensusSearch } from "./ConsensusSearch";
 import { keep, kept } from "./layout";
-import { SafeMarkdown } from "./markdown";
 import { Icon, ICONS, Problem, type TabPanel } from "./parts";
+import { readRound, RoundRecord, speaker, Stale } from "./RoundRecord";
 
 const openKey = (project: string) => `counsel.consensus.open.${project}`;
 
-const speaker = (accent: string) => ({ "--speaker": accent }) as CSSProperties;
-
 type RoundCall = Extract<BoardCall, { call: "consensusSkip" | "consensusSummarizeNow" }> & { round: number };
-
-/** One text on a round, folded to its first words: who wrote it, in their colour, and for which version. */
-const Entry = memo(function Entry({
-  member,
-  kind,
-  version,
-  stale,
-  body,
-  accent,
-}: {
-  member: string;
-  kind: ConsensusEntryKind;
-  version: number;
-  stale: boolean;
-  body: string;
-  accent: string;
-}) {
-  return (
-    <li>
-      <details className="consensus-entry" data-member={member} data-kind={kind} style={speaker(accent)}>
-        <summary>
-          <Icon paths={ICONS.fold} />
-          <span className="consensus-who">@{member}</span>
-          <span className="consensus-kind">{ENTRY_WORDS[kind]}</span>
-          <span className="consensus-version">v{version}</span>
-          {stale ? <Stale /> : null}
-          <span className="consensus-preview" aria-hidden="true">{body.replace(/[*`]/g, "")}</span>
-        </summary>
-        <div className="thread-body">
-          <SafeMarkdown text={body} />
-        </div>
-      </details>
-    </li>
-  );
-});
-
-function Stale() {
-  return (
-    <span className="consensus-stale" title="Written before the question was last amended">
-      stale
-    </span>
-  );
-}
 
 /** The active round at a glance: its topic, who still owes a reply, and the two ways to go on without waiting. */
 function LiveRound({
@@ -137,65 +91,6 @@ function LiveRound({
       </ul>
     </section>
   );
-}
-
-/** One round whole: what the group was sent, what each wrote, and the synthesis where one was saved. */
-function RoundRecord({ round, regular }: { round: ConsensusRoundView; regular: readonly MemberView[] }) {
-  return (
-    <div className="consensus-record" data-round={round.number}>
-      <div className="consensus-asked">
-        <h4>
-          {round.title}
-          {round.parent !== undefined ? <span className="consensus-version">continues #{round.parent}</span> : null}
-        </h4>
-        <span className="consensus-label">Question</span>
-        <div className="thread-body" data-part="question">
-          <SafeMarkdown text={round.question} />
-        </div>
-        {round.context.trim() !== "" ? (
-          <>
-            <span className="consensus-label">Context</span>
-            <div className="thread-body" data-part="context">
-              <SafeMarkdown text={round.context} />
-            </div>
-          </>
-        ) : null}
-      </div>
-      {round.synthesis ? (
-        <section className="consensus-synthesis" aria-label={`Synthesis of round ${round.number}`}>
-          <span className="consensus-label">Synthesis</span>
-          <div className="thread-body">
-            <SafeMarkdown text={round.synthesis} />
-          </div>
-        </section>
-      ) : null}
-      {round.entries.length > 0 ? (
-        <ul className="consensus-entries" aria-label={`What the Counsels wrote on round ${round.number}`}>
-          {round.entries.map((entry, at) => (
-            <Entry
-              // Entries are only ever added at the end.
-              key={at}
-              member={entry.member}
-              kind={entry.kind}
-              version={entry.version}
-              stale={entry.version < round.version}
-              body={entry.body}
-              accent={accentOf(entry.member, regular)}
-            />
-          ))}
-        </ul>
-      ) : (
-        <p className="consensus-empty">{round.state === "noted" ? "Noted for later. Not asked yet." : "No replies yet."}</p>
-      )}
-    </div>
-  );
-}
-
-/** One round whole from the host, or why it could not be read. */
-async function readRound(bridge: Bridge, project: string, number: number): Promise<ConsensusRoundView | string> {
-  const answer = await ask(bridge, project, { call: "consensusShow", round: number });
-  if (!answer.ok) return answer.why;
-  return answer.reply.reply === "consensusRound" ? answer.reply.round : `the host answered ${answer.reply.reply}`;
 }
 
 /**

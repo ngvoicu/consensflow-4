@@ -43,7 +43,7 @@ import { MachineSettingsDialog } from "./dialogs/MachineSettingsDialog";
 import { StartupNoticesDialog } from "./dialogs/StartupNoticesDialog";
 import { UpdatesDialog } from "./dialogs/UpdatesDialog";
 import { useBoard, useLatchedConnection, useLinkState, useProjects } from "./hooks";
-import { activeInboxItems, InboxBanner } from "./InboxBanner";
+import { InboxBanner, inboxItemsOf } from "./InboxBanner";
 import { waitingForYou } from "./lanes";
 import { foldsTo, peekPlacement } from "./layout";
 import { CounselColumn } from "./CounselColumn";
@@ -58,10 +58,12 @@ import {
   ProjectSettingsDialog,
   RemoveProjectDialog,
   RenameDialog,
+  RoutinesDialog,
   type SettingsSection,
   SpecsDialog,
   TeamInboxDialog,
 } from "./ProjectDialogs";
+import { ROUTINES_CAPABILITY } from "./routines";
 import { PROJECT_ACTS, type ProjectAct, useProjectActs } from "./projectActs";
 import { CONTINUE_SESSION_ID_CAPABILITY, nextProjectAfterArchive, type ProjectGroups, projectGroup, projectSaid, projectsInFolder, projectsNamed, projectToShow, takesTasks } from "./projectForms";
 import { type Back, type ProjectAction, ProjectMenu } from "./ProjectMenu";
@@ -87,12 +89,14 @@ type WindowDialog =
   | { kind: "machineSettings" }
   | { kind: "updates" }
   | { kind: "teamInbox"; taskId?: string | undefined }
+  /** `initialRound`: straight to the report of that round. */
+  | { kind: "routines"; initialRound?: number }
   | { kind: "settings"; slug: string; fromMenu: boolean; editMember?: string }
   | { kind: "rename" | "describe" | "remove"; slug: string; fromMenu: boolean };
 
 /**
  * Whether a dialog is about the project `slug` while it is the one shown: its stack, specs,
- * memory and Team inbox, and what was opened for it by name. The window's own (machines, updates, a
+ * memory, routines and Team inbox, and what was opened for it by name. The window's own (machines, updates, a
  * new project, the app's settings) are not.
  */
 function dialogOfProject(dialog: WindowDialog, slug: string): boolean {
@@ -100,6 +104,7 @@ function dialogOfProject(dialog: WindowDialog, slug: string): boolean {
     case "stack":
     case "specs":
     case "memory":
+    case "routines":
     case "teamInbox":
       return true;
     case "rename":
@@ -209,6 +214,7 @@ export function App({
   const canQuotaThresholds = useHostCould(state, connection, QUOTA_THRESHOLDS_CAPABILITY);
   const canContinueSessionId = useHostCould(state, connection, CONTINUE_SESSION_ID_CAPABILITY);
   const canSearchConsensus = useHostCould(state, connection, CONSENSUS_SEARCH_CAPABILITY);
+  const canRoutines = useHostCould(state, connection, ROUTINES_CAPABILITY);
   const since = state.kind === "connected" ? state.since : null;
   const quota = useQuotaStatus({
     bridge: link,
@@ -698,7 +704,7 @@ export function App({
     }
   };
   const hostLine = state.kind === "noHost" || state.kind === "connecting" || Boolean(state.health && state.health.status !== "connected");
-  const inboxItems = activeInboxItems(projects, board, state.kind === "connected");
+  const inboxItems = inboxItemsOf(projects, board, state.kind === "connected", canRoutines);
   const hasBanners =
     computerUse.warnings.length > 0 || browserWarning !== null || hostLine || updateBanner !== null ||
     noticeWarnings.length > 0 || noticeBanners.length > 0 || inboxItems.length > 0;
@@ -909,7 +915,7 @@ export function App({
   useEffect(() => {
     const moved = focusAfterMove.current;
     const one = moved && projects?.find((each) => each.slug === moved.slug);
-    if (!moved || !one || projectGroup(one) !== moved.to) {
+    if (!moved || !one || projectGroup(one, canRoutines) !== moved.to) {
       return;
     }
     focusAfterMove.current = null;
@@ -956,6 +962,7 @@ export function App({
   const ofMenu = menu ? projects?.find((one) => one.slug === menu.slug) : undefined;
   const task: TaskView | undefined = board?.tasks.find((one) => one.id === openTask);
   const waiting = board ? waitingForYou(board).inboxCount : 0;
+  const routinesAttention = board?.routinesAttention ?? 0;
 
   const showTerminal = (member: string, taskId: string | null = null) => {
     if (!board) return;
@@ -1117,6 +1124,21 @@ export function App({
         <button type="button" className="quiet-button" disabled={!board} onClick={() => setDialog({ kind: "memory" })}>
           Project memory
         </button>
+        {canRoutines ? (
+          <button
+            type="button"
+            className="quiet-button bar-routines"
+            data-waiting={routinesAttention > 0 ? "true" : undefined}
+            aria-label={routinesAttention > 0 ? `Routines, ${routinesAttention} to look at` : "Routines"}
+            title={routinesAttention > 0 ? `${routinesAttention} ${routinesAttention === 1 ? "routine needs" : "routines need"} attention` : "Routines"}
+            disabled={!board}
+            onClick={() => setDialog({ kind: "routines" })}
+          >
+            <Icon paths={ICONS.routine} />
+            <span className="bar-routines-name">Routines</span>
+            {routinesAttention > 0 ? <span>({routinesAttention})</span> : null}
+          </button>
+        ) : null}
         <button type="button" className="quiet-button" disabled={!board || !project} onClick={() => project && setDialog({ kind: "settings", slug: project, fromMenu: false })}>
           Project settings
         </button>
@@ -1238,6 +1260,7 @@ export function App({
         rail={projectsPeek.rail}
         pending={projectActs.pending}
         canArchive={canArchive}
+        tellsClosed={canRoutines}
         archivedOpen={archivedOpen}
         onArchivedOpen={setArchivedOpen}
         onFold={() => foldPanel("projects")}
@@ -1585,6 +1608,7 @@ export function App({
           onSaid={setSaid}
           onShowTerminal={showTerminal}
           onOpenTask={(taskId) => setOpenTask(taskId)}
+          onOpenReport={canRoutines ? (round) => setDialog({ kind: "routines", initialRound: round }) : undefined}
           onClose={() => inboxRead.current?.shut()}
           onChanged={refresh}
         />
@@ -1620,6 +1644,18 @@ export function App({
           projectName={board.project.name}
           archived={Boolean(board.project.archived)}
           change={board.change}
+          onClose={closeDialog}
+        />
+      ) : null}
+      {board && canRoutines && dialog?.kind === "routines" ? (
+        <RoutinesDialog
+          key={`${board.project.slug}:${dialog.initialRound ?? ""}`}
+          bridge={link}
+          project={board.project}
+          members={board.members}
+          change={board.change}
+          canHostCapabilities={canHostCapabilities}
+          initialRound={dialog.initialRound}
           onClose={closeDialog}
         />
       ) : null}

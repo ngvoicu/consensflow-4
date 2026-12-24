@@ -2038,6 +2038,12 @@ fn render(channel: Channel, reader: Reader, task_in_full: bool, reply: &BoardRep
         }
         BoardReply::DefaultCounsel { config: None } => "No Default Counsel is saved on this host.\n".to_owned(),
         BoardReply::DefaultCounsel { config: Some(config) } => default_counsel(config),
+        // Routines are set and read in the app: no command asks for one.
+        BoardReply::Routines { .. }
+        | BoardReply::RoutineRuns { .. }
+        | BoardReply::RoutinePreview { .. }
+        | BoardReply::Routine { .. }
+        | BoardReply::RoutineRemoved { .. } => String::new(),
         BoardReply::ConsensusRounds { rounds } => consensus_cmd::render_rounds(rounds),
         BoardReply::ConsensusSearch { rounds, total_matches, has_more } => {
             consensus_cmd::render_found(rounds, *total_matches, *has_more)
@@ -2305,6 +2311,7 @@ mod tests {
             specs: None,
             inbox_for_you: None,
             archived: false,
+            closed: false,
         };
         let apart = reply(&BoardReply::Projects {
             projects: vec![project("alpha", "/work/a", Some("first")), project("beta", "/work/b", None)],
@@ -2381,7 +2388,8 @@ mod tests {
     #[test]
     fn a_consensus_round_in_the_inbox_says_how_to_reply() {
         let first = cf_proto::ConsensusCallKind::First;
-        let body = cf_engine::text::consensus_ask_body(2, 1, first, "Store", "Which store?", "");
+        let round = cf_engine::text::RoundOf { routine: false, number: 2, version: 1 };
+        let body = cf_engine::text::consensus_ask_body(round, first, "Store", "Which store?", "");
         let of = |from: &str| MessageView {
             from: from.to_owned(),
             from_role: None,
@@ -2456,6 +2464,7 @@ mod tests {
                 specs: None,
                 inbox_for_you: None,
                 archived: false,
+                closed: false,
             },
             members: Vec::new(),
             tasks: Vec::new(),
@@ -2464,6 +2473,7 @@ mod tests {
             pending_approvals: Some(pending),
             default_team_differing: Vec::new(),
             consensus: None,
+            routines_attention: None,
         };
         // All of a draft on its line: approved from there, as of the revision on the line.
         let one_line = |id: &str, revision: u32| MessageView {
@@ -2787,6 +2797,7 @@ mod tests {
                 specs: None,
                 inbox_for_you: None,
                 archived: false,
+                closed: false,
             },
             members: vec![
                 member("chief", MemberRole::Chief, None),
@@ -2819,6 +2830,7 @@ mod tests {
             pending_approvals: None,
             default_team_differing: Vec::new(),
             consensus: None,
+            routines_attention: None,
         });
         assert!(text.contains("  chief  chief  pi  not started\n"), "{text}");
         assert!(
@@ -2851,6 +2863,7 @@ mod tests {
                 specs: None,
                 inbox_for_you: None,
                 archived: false,
+                closed: false,
             },
             members: vec![free_w, paused_w, cool_w],
             tasks: Vec::new(),
@@ -2859,6 +2872,7 @@ mod tests {
             pending_approvals: None,
             default_team_differing: Vec::new(),
             consensus: None,
+            routines_attention: None,
         });
         assert!(statuses.contains("  w2  standard worker  pi  available\n"), "{statuses}");
         assert!(statuses.contains("  w3  standard worker  pi  paused by person\n"), "{statuses}");
@@ -2914,6 +2928,7 @@ mod tests {
                 specs: None,
                 inbox_for_you: None,
                 archived: false,
+                closed: false,
             },
             members: vec![w1],
             tasks: vec![task("T-1", TaskState::Working), task("T-2", TaskState::Done)],
@@ -2922,6 +2937,7 @@ mod tests {
             pending_approvals: None,
             default_team_differing: Vec::new(),
             consensus: None,
+            routines_attention: None,
         });
         assert!(
             text.contains("  w1  standard worker  pi  busy on T-1, T-2 (reports nothing; see: cf4 screen w1)\n"),
@@ -3206,6 +3222,7 @@ mod tests {
                 specs: None,
                 inbox_for_you: None,
                 archived: false,
+                closed: false,
             },
             members: vec![a_member("chief", MemberRole::Chief), a_member("w1", MemberRole::Worker)],
             tasks: vec![a_task()],
@@ -3214,6 +3231,7 @@ mod tests {
             pending_approvals: None,
             default_team_differing: Vec::new(),
             consensus: None,
+            routines_attention: None,
         }
     }
 

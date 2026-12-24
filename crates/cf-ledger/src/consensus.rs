@@ -1,5 +1,5 @@
 //! The Counsel Consensus Group's rounds, who takes part in each and what they wrote
-//! (layout 50). What may happen to a round is `cf-engine`'s to say: it reads a row, changes it and
+//! (layout 51). What may happen to a round is `cf-engine`'s to say: it reads a row, changes it and
 //! writes it back inside one [`Ledger::atomic`].
 
 use cf_proto::{
@@ -10,7 +10,7 @@ use rusqlite::functions::FunctionFlags;
 use rusqlite::types::Value;
 use rusqlite::{params, params_from_iter, Connection, ErrorCode, Row};
 
-use crate::schema::{from_ms, ms, Raw};
+use crate::schema::{from_ms, known, ms, Raw};
 use crate::{Ledger, LedgerError};
 
 /// The words of a search that are looked for; what comes after them is not.
@@ -23,6 +23,28 @@ pub enum ConsensusReader {
     Coordinator,
     /// A member, by its id: it reads the rounds it takes part in.
     Participant(i64),
+}
+
+/// Who a round is of. A project has at most one active round of each.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConsensusOrigin {
+    /// The Coordinator's own, asked for the person.
+    Manual,
+    /// A run of a routine ([`crate::RoutineRun`]).
+    Routine,
+}
+
+impl ConsensusOrigin {
+    pub const fn word(self) -> &'static str {
+        match self {
+            Self::Manual => "manual",
+            Self::Routine => "routine",
+        }
+    }
+
+    fn from_word(word: &str) -> Option<Self> {
+        [Self::Manual, Self::Routine].into_iter().find(|origin| origin.word() == word)
+    }
 }
 
 /// One round of `consensus_rounds`.
@@ -50,6 +72,7 @@ pub struct ConsensusRound {
     pub created_at_ms: u64,
     pub updated_at_ms: u64,
     pub closed_at_ms: Option<u64>,
+    pub origin: ConsensusOrigin,
 }
 
 /// A round as it is first written down.
@@ -61,6 +84,7 @@ pub struct NewConsensusRound<'a> {
     pub context: &'a str,
     pub state: ConsensusRoundState,
     pub parent_round_id: Option<i64>,
+    pub origin: ConsensusOrigin,
 }
 
 /// One participant of a round. Having a row is what lets a member read the round.
@@ -101,22 +125,13 @@ pub struct ConsensusEntry {
 }
 
 const ROUND_COLS: &str = "id, project_id, number, title, question, context, version, state, followup_count, \
-     opened_at_ms, synthesis, parent_round_id, last_delivered_entry_id, created_at_ms, updated_at_ms, closed_at_ms";
+     opened_at_ms, synthesis, parent_round_id, last_delivered_entry_id, created_at_ms, updated_at_ms, closed_at_ms, \
+     origin";
+/// The rounds of a project, its `?1`, that are no routine's: what its lists and searches are of.
+const MANUAL: &str = "project_id = ?1 AND origin = 'manual'";
 const PARTICIPANT_COLS: &str = "round_id, member_id, role, status, seen_version, asked_kind, asked_prompt, \
      asked_message_id, prompt_read, nudged, skip_told";
 const ENTRY_COLS: &str = "id, round_id, version, member_id, kind, body, created_at_ms";
-
-/// Reads the value a stored word names, or ends the row in the error of a word this build does not
-/// know.
-macro_rules! known {
-    ($kind:ty, $word:expr) => {{
-        let word: String = $word;
-        match <$kind>::from_word(&word) {
-            Some(value) => value,
-            None => return Ok(Err(LedgerError::Unknown(format!("{} {word:?}", stringify!($kind))))),
-        }
-    }};
-}
 
 fn round_row(row: &Row<'_>) -> Raw<ConsensusRound> {
     Ok(Ok(ConsensusRound {
@@ -136,6 +151,7 @@ fn round_row(row: &Row<'_>) -> Raw<ConsensusRound> {
         created_at_ms: from_ms(row.get(13)?),
         updated_at_ms: from_ms(row.get(14)?),
         closed_at_ms: row.get::<_, Option<i64>>(15)?.map(from_ms),
+        origin: known!(ConsensusOrigin, row.get(16)?),
     }))
 }
 
@@ -194,8 +210,8 @@ fn entry_row(row: &Row<'_>) -> Raw<ConsensusEntry> {
     }))
 }
 
-/// A write that would leave a project with two active rounds, told apart from a store that failed.
-/// `consensus_rounds_one_active` is the one unique index a round's write can meet: its number is
+/// A write that would leave a project with two active rounds of one origin, told apart from a store
+/// that failed. `consensus_rounds_one_active_of_origin` is the one unique index a round's write can meet: its number is
 /// the next one free.
 fn one_active(error: rusqlite::Error) -> LedgerError {
     match error {
@@ -211,7 +227,7 @@ fn one_active(error: rusqlite::Error) -> LedgerError {
 
 impl Ledger {
     /// Writes a round down under its project's next number. Refused when it is active and another
-    /// one is.
+    /// one of its origin is.
     pub fn consensus_round_add(
         &self,
         round: &NewConsensusRound<'_>,
@@ -221,8 +237,9 @@ impl Ledger {
             let conn = self.conn();
             conn.prepare_cached(
                 "INSERT INTO consensus_rounds
-                     (project_id, number, title, question, context, state, parent_round_id, created_at_ms, updated_at_ms)
-                 SELECT ?1, COALESCE(MAX(number), 0) + 1, ?2, ?3, ?4, ?5, ?6, ?7, ?7
+                     (project_id, number, title, question, context, state, parent_round_id, created_at_ms,
+                      updated_at_ms, origin)
+                 SELECT ?1, COALESCE(MAX(number), 0) + 1, ?2, ?3, ?4, ?5, ?6, ?7, ?7, ?8
                  FROM consensus_rounds WHERE project_id = ?1",
             )?
             .execute(params![
@@ -233,6 +250,7 @@ impl Ledger {
                 round.state.word(),
                 round.parent_round_id,
                 ms(now_ms),
+                round.origin.word(),
             ])
             .map_err(one_active)?;
             conn.last_insert_rowid()
@@ -240,7 +258,8 @@ impl Ledger {
         self.consensus_round(id)?.ok_or_else(|| LedgerError::Unknown(format!("consensus round {id}, just written")))
     }
 
-    /// Writes back all of a round that may change. Refused when it is active now and another one is.
+    /// Writes back all of a round that may change. Refused when it is active now and another one of
+    /// its origin is.
     pub fn consensus_round_update(&self, round: &ConsensusRound, now_ms: u64) -> Result<(), LedgerError> {
         self.conn()
             .prepare_cached(
@@ -285,29 +304,47 @@ impl Ledger {
         )
     }
 
-    pub fn consensus_round_active(&self, project_id: i64) -> Result<Option<ConsensusRound>, LedgerError> {
+    /// The active round of `origin`.
+    pub fn consensus_round_active_of(
+        &self,
+        project_id: i64,
+        origin: ConsensusOrigin,
+    ) -> Result<Option<ConsensusRound>, LedgerError> {
         self.one(
-            &format!("SELECT {ROUND_COLS} FROM consensus_rounds WHERE project_id = ?1 AND state = 'active'"),
+            &format!(
+                "SELECT {ROUND_COLS} FROM consensus_rounds WHERE project_id = ?1 AND state = 'active' AND origin = ?2"
+            ),
+            params![project_id, origin.word()],
+            round_row,
+        )
+    }
+
+    /// The active rounds of a project, at most one of each origin, by number.
+    pub fn consensus_rounds_active(&self, project_id: i64) -> Result<Vec<ConsensusRound>, LedgerError> {
+        self.many(
+            &format!(
+                "SELECT {ROUND_COLS} FROM consensus_rounds WHERE project_id = ?1 AND state = 'active' ORDER BY number"
+            ),
             [project_id],
             round_row,
         )
     }
 
-    /// Every round of a project, by number.
+    /// Every round of a project but those of its routines, by number.
     pub fn consensus_rounds(&self, project_id: i64) -> Result<Vec<ConsensusRound>, LedgerError> {
         self.many(
-            &format!("SELECT {ROUND_COLS} FROM consensus_rounds WHERE project_id = ?1 ORDER BY number"),
+            &format!("SELECT {ROUND_COLS} FROM consensus_rounds WHERE {MANUAL} ORDER BY number"),
             [project_id],
             round_row,
         )
     }
 
-    /// The last `limit` rounds of a project: the active one first, whatever its number, then the
+    /// The last `limit` of [`Ledger::consensus_rounds`]: the active one first, whatever its number, then the
     /// highest number first.
     pub fn consensus_rounds_recent(&self, project_id: i64, limit: usize) -> Result<Vec<ConsensusRound>, LedgerError> {
         self.many(
             &format!(
-                "SELECT {ROUND_COLS} FROM consensus_rounds WHERE project_id = ?1
+                "SELECT {ROUND_COLS} FROM consensus_rounds WHERE {MANUAL}
                  ORDER BY (state = 'active') DESC, number DESC LIMIT ?2"
             ),
             params![project_id, i64::try_from(limit).unwrap_or(i64::MAX)],
@@ -315,13 +352,14 @@ impl Ledger {
         )
     }
 
+    /// How many [`Ledger::consensus_rounds`] there are.
     pub fn consensus_rounds_count(&self, project_id: i64) -> Result<u32, LedgerError> {
-        let count = "SELECT count(*) FROM consensus_rounds WHERE project_id = ?1";
-        Ok(self.one(count, [project_id], |row| Ok(Ok(row.get(0)?)))?.unwrap_or_default())
+        let count = format!("SELECT count(*) FROM consensus_rounds WHERE {MANUAL}");
+        Ok(self.one(&count, [project_id], |row| Ok(Ok(row.get(0)?)))?.unwrap_or_default())
     }
 
-    /// The rounds `reader` may read that `query` finds, below the number `before`, as
-    /// [`cf_proto::BoardCall::ConsensusSearch`] says; with them how many match in all, and whether
+    /// Those of [`Ledger::consensus_rounds`] `reader` may read that `query` finds, below the number
+    /// `before`, as [`cf_proto::BoardCall::ConsensusSearch`] says; with them how many match in all, and whether
     /// more match below these.
     ///
     /// No more is told of a round, by what is found or by a count, than its reader is shown of it: a
@@ -361,9 +399,8 @@ impl Ledger {
                 in_text("e.body")
             ));
         }
-        let found = format!(
-            "consensus_rounds r WHERE r.project_id = ?1 AND {reads_round} AND (r.number = ?2 OR ({has_every_word}))"
-        );
+        let found =
+            format!("consensus_rounds r WHERE {MANUAL} AND {reads_round} AND (r.number = ?2 OR ({has_every_word}))");
         let count = format!("SELECT count(*) FROM {found}");
         let total: u32 = self.one(&count, params_from_iter(&args), |row| Ok(Ok(row.get(0)?)))?.unwrap_or_default();
 

@@ -27,7 +27,7 @@ const KINDS: [(&str, ConsensusCallKind); 3] = [
 pub(crate) fn tool_schema(name: &str) -> Value {
     let text = |description: &str| json!({ "type": "string", "description": description });
     let round = |description: &str| json!({ "type": "integer", "minimum": 1, "description": description });
-    let the_active = || round("The round's number; the active one when left out");
+    let the_active = || round("The round's number; the active one when left out. Needed while two are active");
     let (description, properties, required) = match name {
         "consensus_ask" => (
             "Ask the Consensus Group. `first` starts a round: every participant (or those in `to`) replies on its own, \
@@ -72,7 +72,7 @@ pub(crate) fn tool_schema(name: &str) -> Value {
             &["title", "question"][..],
         ),
         "consensus_close" => (
-            "End the active round and save its synthesis.",
+            "End the active round and save its synthesis. A routine's round takes one, which goes to the user's Inbox.",
             json!({ "synthesis": text("The synthesis as the user was given it"), "round": the_active() }),
             &[][..],
         ),
@@ -91,13 +91,13 @@ pub(crate) fn tool_schema(name: &str) -> Value {
             &[][..],
         ),
         "consensus_show" => (
-            "Read one Consensus round: its question and context, who replied, and what is open of it. Sealed \
+            "Read one Consensus or routine round: its question and context, who replied, and what is open of it. Sealed \
              positions are not shown.",
             json!({ "round": the_active() }),
             &[][..],
         ),
         "consensus_reply" => (
-            "Reply to what the board asked you for a Consensus round. If the round asks something you have not read \
+            "Reply to what the board asked you for a Consensus or routine round. If the round asks something you have not read \
              yet, nothing is recorded and what it asks now comes back: take it into account and reply again in the \
              same turn.",
             json!({ "body": text("Your whole reply"), "round": the_active() }),
@@ -271,8 +271,9 @@ pub(crate) fn render_round_change(call: &BoardCall, round: &ConsensusRoundView, 
                 "Your reply to round {number} is recorded. It stays sealed until all who were asked have replied.\n"
             ),
             ConsensusRoundState::Active => format!("Your reply to round {number} is recorded.\n"),
+            // Before this reply, or by it: a routine's round ends with its last one.
             ended => format!(
-                "Round {number} is {} already. Your reply is kept with it and goes to no other round. Nothing more is \
+                "Your reply is kept with round {number}, which is {} now, and goes to no other round. Nothing more is \
                  asked of you there.\n",
                 ended.word()
             ),
@@ -298,6 +299,11 @@ pub(crate) fn render_round_change(call: &BoardCall, round: &ConsensusRoundView, 
             Some(_) => format!("Round {number} is closed, with its synthesis.\n"),
             None => format!("Round {number} is closed. No synthesis was saved.\n"),
         },
+        BoardCall::ConsensusSkip { .. } | BoardCall::ConsensusSummarizeNow { .. }
+            if round.state != ConsensusRoundState::Active =>
+        {
+            format!("Nobody is awaited any more: round {number} ended with what came in.\n")
+        }
         BoardCall::ConsensusSkip { .. } if round.opened_at_ms.is_none() => {
             format!("Round {number} goes on. Still awaited: {}.\n", names(round, awaited))
         }
@@ -415,6 +421,21 @@ mod tests {
             round.state = state;
             let late = said(&round, false);
             assert!(late.contains(state.word()) && late.contains("goes to no other round"), "{late}");
+        }
+    }
+
+    #[test]
+    fn going_on_without_somebody_says_whether_the_round_goes_on() {
+        let mut round = round();
+        let skip = BoardCall::ConsensusSkip { round: None, member: "c2".to_owned() };
+        for call in [&skip, &BoardCall::ConsensusSummarizeNow { round: None }] {
+            assert_eq!(render_round_change(call, &round, false), "Round 2 goes on. Still awaited: @c2.\n");
+        }
+        // A routine's round ends with the last reply it waited for.
+        round.state = ConsensusRoundState::Closed;
+        let ended = "Nobody is awaited any more: round 2 ended with what came in.\n";
+        for call in [&skip, &BoardCall::ConsensusSummarizeNow { round: None }] {
+            assert_eq!(render_round_change(call, &round, false), ended);
         }
     }
 

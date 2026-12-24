@@ -20,6 +20,8 @@ import type { NativeSpecPriority } from "./NativeSpecPriority";
 import type { NativeSpecStatus } from "./NativeSpecStatus";
 import type { RetryKey } from "./RetryKey";
 import type { RoleRules } from "./RoleRules";
+import type { RoutineSchedule } from "./RoutineSchedule";
+import type { RoutineSpec } from "./RoutineSpec";
 import type { SpecCriterionInput } from "./SpecCriterionInput";
 import type { SpecMilestoneView } from "./SpecMilestoneView";
 import type { SpecVariant } from "./SpecVariant";
@@ -215,4 +217,12 @@ before?: number,
 /**
  * How many rounds at most: 20 where left out, and never more than 50.
  */
-limit?: number, } | { "call": "consensusShow", round?: number, } | { "call": "consensusReply", round?: number, body: string, } | { "call": "consensusClarify", round?: number, body: string, } | { "call": "consensusSkip", round?: number, member: string, } | { "call": "consensusSummarizeNow", round?: number, };
+limit?: number, } | { "call": "consensusShow", round?: number, } | { "call": "consensusReply", round?: number, body: string, } | { "call": "consensusClarify", round?: number, body: string, } | { "call": "consensusSkip", round?: number, member: string, } | { "call": "consensusSummarizeNow", round?: number, } | { "call": "routineList" } | { "call": "routineRuns", id: number, 
+/**
+ * Only runs before this one: for the next page, the `id` of the last run given.
+ */
+before?: number, 
+/**
+ * How many runs at most: 20 where left out, and never more than 50.
+ */
+limit?: number, } | { "call": "routinePreview", schedule: RoutineSchedule, } | { "call": "routineSave", id?: number, routine: RoutineSpec, } | { "call": "routineSetEnabled", id: number, enabled: boolean, } | { "call": "routineRemove", id: number, } | { "call": "routineRunNow", id: number, };

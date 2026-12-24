@@ -59,6 +59,9 @@ const UPGRADE_TO_48: &str = include_str!("../upgrades/48.sql");
 const UPGRADE_TO_49: &str = include_str!("../upgrades/49.sql");
 /// Layout 49 -> 50: adds the consensus marks of a member and the empty tables of its rounds.
 const UPGRADE_TO_50: &str = include_str!("../upgrades/50.sql");
+/// Layout 50 -> 51: adds when a project was closed, who a round is of, and the empty tables of the
+/// routines.
+const UPGRADE_TO_51: &str = include_str!("../upgrades/51.sql");
 
 /// Structural schema fingerprint (order-independent per-table column sets plus triggers and
 /// explicit indexes), derived from [`SCHEMA`] so historical `ALTER TABLE` column positions remain
@@ -92,6 +95,28 @@ fn expected_shape(layout: i64) -> Result<SchemaShape, LedgerError> {
     mem.execute_batch(SCHEMA)?;
     let mut shape = schema_shape(&mem)?;
     if layout == SCHEMA_VERSION {
+        return Ok(shape);
+    }
+    // Layout 50: layout 51 before Project Routines, with one active round to a project.
+    for table in ["project_routines", "project_routine_members", "project_routine_runs"] {
+        shape.tables.remove(table);
+    }
+    for index in [
+        "project_routines_by_project",
+        "project_routines_due",
+        "project_routine_members_by_member",
+        "project_routine_runs_open",
+        "consensus_rounds_one_active_of_origin",
+    ] {
+        shape.indexes.remove(index);
+    }
+    shape.indexes.insert("consensus_rounds_one_active".to_owned());
+    for (table, column) in [("projects", "closed_at_ms"), ("consensus_rounds", "origin")] {
+        if let Some(columns) = shape.tables.get_mut(table) {
+            columns.remove(column);
+        }
+    }
+    if layout == 50 {
         return Ok(shape);
     }
     // Layout 49: layout 50 before the Counsel Consensus Group.
@@ -398,7 +423,7 @@ fn create_pre_upgrade_backup(conn: &Connection, db_path: &Path) -> Result<PathBu
     Ok(final_path)
 }
 
-/// Brings a layout 46–49 store up to [`SCHEMA_VERSION`] in one transaction, after
+/// Brings a layout 46–50 store up to [`SCHEMA_VERSION`] in one transaction, after
 /// validating pre-existing integrity and copying the store whole beside itself
 /// (`<file>.pre-{SCHEMA_VERSION}-<ms>`) when it lives in a file. Caller holds `NO_CKPT_ON_CLOSE = true`
 /// across this call so any preflight, backup, or transaction error leaves the original DB and
@@ -440,7 +465,10 @@ fn upgrade_to_current(conn: &mut Connection, from: i64, backup_of: Option<&Path>
         if from < 49 {
             tx.execute_batch(UPGRADE_TO_49)?;
         }
-        tx.execute_batch(UPGRADE_TO_50)?;
+        if from < 50 {
+            tx.execute_batch(UPGRADE_TO_50)?;
+        }
+        tx.execute_batch(UPGRADE_TO_51)?;
         if tx.prepare("PRAGMA foreign_key_check")?.exists([])? {
             return Err(LedgerError::Unknown(format!(
                 "foreign key violation after upgrading the board from layout {from} to layout {SCHEMA_VERSION}"
