@@ -389,12 +389,13 @@ describe("a terminal's card", () => {
     expect(page.querySelector(".terminal-card")?.getAttribute("data-role")).toBe("designer");
   });
 
-  it("shows stacked Counsels in CounselColumn with a vertical divider", () => {
+  it("shows two Counsels in CounselColumn one at a time, by tab, with both terminals there", () => {
     const page = drawn(
       <CounselColumn bridge={bridge} project="p" counsels={[member("counsel", { role: "counsel", tier: null }), member("counsel2", { role: "counsel", tier: null })]} since={1} lit={null} collapsed={false} autoRailed={false} reveal={null} onToggle={nothing} onFocusColumn={nothing} onLit={nothing} onChanged={nothing} />,
     );
     expect([...page.querySelectorAll(".terminal-card")].map((one) => one.getAttribute("data-member"))).toEqual(["counsel", "counsel2"]);
-    expect(page.querySelectorAll(".counsel-divider")).toHaveLength(1);
+    expect([...page.querySelectorAll<HTMLElement>(".terminal-card")].map((one) => one.style.display)).toEqual(["", "none"]);
+    expect(texts(page, '.counsel-tabs [role="tab"]')).toEqual(["@counsel", "@counsel2"]);
   });
 
   it("renders only revealed task-taking terminals in TerminalsColumn", () => {

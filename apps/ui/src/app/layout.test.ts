@@ -1,17 +1,11 @@
 import { describe, expect, it } from "vitest";
 import {
   BOARD_LEAST,
-  COUNSEL_MIN_HEIGHT,
-  counselResizePair,
-  defaultCounselSplits,
   defaultShares,
   DIVIDER,
   dragAdjacentShares,
-  dragCounselSplit,
   type Folds,
   foldsTo,
-  keepCounselSplits,
-  keptCounselSplits,
   PEEK_GUTTER,
   PEEK_WIDTH,
   peekPlacement,
@@ -146,100 +140,15 @@ describe("collapsing panels and realistic minimum widths", () => {
   });
 });
 
-describe("stacked Counsel vertical splits and legacy key purge", () => {
-  it("defaults to equal shares: [1], [1/2, 1/2] and [1/3, 1/3, 1/3]", () => {
-    expect(defaultCounselSplits(0)).toEqual([]);
-    expect(defaultCounselSplits(1)).toEqual([1]);
-    expect(defaultCounselSplits(2)).toEqual([0.5, 0.5]);
-    expect(defaultCounselSplits(3)).toEqual([1 / 3, 1 / 3, 1 / 3]);
-  });
-
-  it("gives a divider the next open pane below its own, past folded ones, and none where a side has no open pane", () => {
-    const pairs = (folded: boolean[]) => folded.slice(0, -1).map((_, divider) => counselResizePair(folded, divider));
-    const [open, shut] = [false, true];
-    expect(pairs([open, open])).toEqual([{ upper: 0, lower: 1 }]);
-    expect(pairs([open, shut])).toEqual([null]);
-    expect(pairs([open, open, open])).toEqual([{ upper: 0, lower: 1 }, { upper: 1, lower: 2 }]);
-    // The middle of three folded: the first divider is the top and bottom panes'.
-    expect(pairs([open, shut, open])).toEqual([{ upper: 0, lower: 2 }, null]);
-    expect(pairs([shut, open, open])).toEqual([null, { upper: 1, lower: 2 }]);
-    expect(pairs([open, open, shut])).toEqual([{ upper: 0, lower: 1 }, null]);
-    for (const oneOpenOrNone of [[shut, shut, open], [shut, open, shut], [open, shut, shut], [shut, shut, shut]]) {
-      expect(pairs(oneOpenOrNone)).toEqual([null, null]);
-    }
-  });
-
-  it("enforces COUNSEL_MIN_HEIGHT (head + 10 rows) when dragging counsel vertical divider", () => {
-    const pairPx = 590;
-    const up = dragCounselSplit([0.5, 0.5], 0, 1, -400, pairPx);
-    expect(up[0]! * pairPx).toBeCloseTo(COUNSEL_MIN_HEIGHT, 1);
-    expect(up[0]! + up[1]!).toBeCloseTo(1, 5);
-    const down = dragCounselSplit([0.5, 0.5], 0, 1, 400, pairPx);
-    expect(down[1]! * pairPx).toBeCloseTo(COUNSEL_MIN_HEIGHT, 1);
-    // Two panes too short for that each keep a fifth of what they share.
-    const short = dragCounselSplit([0.5, 0.5], 0, 1, -400, 300);
-    expect(short[0]!).toBeCloseTo(0.2, 5);
-  });
-
-  it("moves share between the two panes named alone, by the pixels dragged of the height they fill", () => {
-    // The outer two of three, the middle folded between them: 850px between the two.
-    const thirds = [1 / 3, 1 / 3, 1 / 3];
-    const dragged = dragCounselSplit(thirds, 0, 2, 100, 850);
-    expect(dragged[1]).toBe(1 / 3);
-    expect(dragged[0]! + dragged[2]!).toBeCloseTo(2 / 3, 10);
-    expect(dragged[0]! / (dragged[0]! + dragged[2]!)).toBeCloseTo(525 / 850, 10);
-    // Neighbours with the third open: its share is not touched either.
-    const neighbours = dragCounselSplit(thirds, 1, 2, -50, 600);
-    expect(neighbours[0]).toBe(1 / 3);
-    expect(neighbours[1]! / (neighbours[1]! + neighbours[2]!)).toBeCloseTo(250 / 600, 10);
-    // A pair that is none, or has no height yet, moves nothing.
-    expect(dragCounselSplit(thirds, 2, 2, 50, 600)).toEqual(thirds);
-    expect(dragCounselSplit(thirds, 0, 3, 50, 600)).toEqual(thirds);
-    expect(dragCounselSplit(thirds, 0, 1, 50, 0)).toEqual(thirds);
-  });
-
-  it("keeps a project's splits by how many Counsels they divide, and reads a list kept before that as its own count's", () => {
-    const bag = new Map<string, string>();
-    const orig = Object.getOwnPropertyDescriptor(globalThis, "localStorage");
-    Object.defineProperty(globalThis, "localStorage", {
-      configurable: true,
-      value: { getItem: (k: string) => bag.get(k) ?? null, setItem: (k: string, v: string) => void bag.set(k, v) },
-    });
-    try {
-      expect(keptCounselSplits("demo", 3)).toEqual([1 / 3, 1 / 3, 1 / 3]);
-      // Kept as a bare list of two, before a third Counsel could be hired.
-      bag.set("cf4.layout.counsel.split.demo", "[0.7,0.3]");
-      expect(keptCounselSplits("demo", 2)).toEqual([0.7, 0.3]);
-      expect(keptCounselSplits("demo", 3)).toEqual([1 / 3, 1 / 3, 1 / 3]);
-      // A third is hired and its panes resized: the two's splits are there when it is fired again.
-      keepCounselSplits("demo", 3, [0.5, 0.25, 0.25]);
-      expect(JSON.parse(bag.get("cf4.layout.counsel.split.demo")!)).toEqual({ 2: [0.7, 0.3], 3: [0.5, 0.25, 0.25] });
-      expect(keptCounselSplits("demo", 3)).toEqual([0.5, 0.25, 0.25]);
-      expect(keptCounselSplits("demo", 2)).toEqual([0.7, 0.3]);
-      keepCounselSplits("demo", 2, [0.4, 0.6]);
-      expect(keptCounselSplits("demo", 2)).toEqual([0.4, 0.6]);
-      expect(keptCounselSplits("demo", 3)).toEqual([0.5, 0.25, 0.25]);
-      // What is not a usable list of that count is passed over for the equal shares.
-      bag.set("cf4.layout.counsel.split.demo", JSON.stringify({ 3: [0.5, 0.5], 2: [1, -1] }));
-      expect(keptCounselSplits("demo", 3)).toEqual([1 / 3, 1 / 3, 1 / 3]);
-      expect(keptCounselSplits("demo", 2)).toEqual([0.5, 0.5]);
-      bag.set("cf4.layout.counsel.split.demo", "not json");
-      expect(keptCounselSplits("demo", 2)).toEqual([0.5, 0.5]);
-      // One Counsel has nothing to split, and nothing is kept for it.
-      keepCounselSplits("demo", 1, [1]);
-      expect(bag.get("cf4.layout.counsel.split.demo")).toBe("not json");
-    } finally {
-      if (orig) Object.defineProperty(globalThis, "localStorage", orig);
-      else delete (globalThis as { localStorage?: Storage }).localStorage;
-    }
-  });
-
-  it("purges legacy alpha.9 workers localStorage keys while keeping current keys", () => {
+describe("keys no longer read", () => {
+  it("purges those of the alpha.9 workers column and of the stacked Counsel panes, keeping current keys", () => {
     const bag = new Map<string, string>([
       ["cf4.layout.col.workers", "1"],
       ["cf4.layout.shares.chief+board+workers", "{}"],
       ["cf4.layout.shares.chief+board", "{\"chief\":0.5,\"board\":0.5}"],
       ["cf4.layout.counsel.split.demo", "[0.5,0.5]"],
+      ["cf4.layout.counsel.folded.demo", "[\"counsel\"]"],
+      ["cf4.layout.col.counsel", "shown"],
       ["cf4.other", "keep"],
     ]);
     const orig = Object.getOwnPropertyDescriptor(globalThis, "localStorage");
@@ -264,7 +173,7 @@ describe("stacked Counsel vertical splits and legacy key purge", () => {
       else delete (globalThis as { localStorage?: Storage }).localStorage;
     }
     expect([...bag.keys()].sort()).toEqual([
-      "cf4.layout.counsel.split.demo",
+      "cf4.layout.col.counsel",
       "cf4.layout.shares.chief+board",
       "cf4.other",
     ]);

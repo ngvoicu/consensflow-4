@@ -643,36 +643,13 @@ button:disabled { opacity: .45; cursor: default; }
   overflow: hidden;
 }
 .counsel-stack {
-  display: grid;
-  grid-template-columns: minmax(0, 1fr);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
   padding: 8px;
   overflow: hidden;
 }
-.counsel-stack[data-all-collapsed="true"] { align-content: start; overflow-y: auto; }
-.counsel-col[data-resizing="true"] { cursor: row-resize; user-select: none; }
-.counsel-col[data-resizing="true"] .terminal-card { pointer-events: none; }
-.counsel-divider {
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  cursor: row-resize;
-  touch-action: none;
-}
-.counsel-divider[data-disabled="true"] { cursor: default; }
-.counsel-divider[data-disabled="true"]::after { display: none; }
-.counsel-divider::after {
-  content: "";
-  height: 2px;
-  width: 36px;
-  border-radius: 2px;
-  background: var(--line);
-}
-.counsel-divider:not([data-disabled="true"]):hover::after,
-.counsel-divider:not([data-disabled="true"]):focus-visible::after {
-  background: var(--violet);
-  box-shadow: 0 0 10px var(--glow);
-}
-.counsel-divider:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
+.counsel-stack > .terminal-card { flex: 1 1 0; min-height: 190px; }
 .terminals-stack {
   display: grid;
   grid-template-columns: minmax(0, 1fr);

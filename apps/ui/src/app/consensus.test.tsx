@@ -198,16 +198,82 @@ async function column(first: Shown = {}, answer: Answer = { kind: "ok" }) {
 }
 
 describe("the Counsel column's tabs", () => {
-  it("draws the plain stack while no Counsel is the Coordinator, whatever the board says of rounds", async () => {
-    for (const consensus of [undefined, null, { rounds: [CLOSED] }]) {
-      const { page, drawn } = await column({ counsels: REGULAR, consensus });
-      expect(page.querySelector('[role="tablist"], .consensus-panel')).toBeNull();
-      expect(drawn()).toEqual(["c1", "c2", "c3"]);
-      expect(page.querySelectorAll(".counsel-divider").length).toBe(2);
-      expect(page.querySelector<HTMLElement>(".counsel-stack")!.style.gridTemplateRows).not.toBe("");
-      act(() => root?.unmount());
-      document.body.replaceChildren();
+  it("has one for each of two or three Counsels while none is the Coordinator, whatever the board says of rounds, and none for one", async () => {
+    for (const count of [1, 2, 3]) {
+      for (const consensus of [undefined, null, { rounds: [CLOSED, round({ participants: [participant("c2", { liveState: "blocked" })] })] }]) {
+        const { page, drawn, tab } = await column({ counsels: REGULAR.slice(0, count), consensus });
+        const names = ALL.filter((name) => name !== "coordinator").slice(0, count);
+        expect([...page.querySelectorAll('[role="tab"]')].map((one) => one.textContent)).toEqual(count > 1 ? names.map((name) => `@${name}`) : []);
+        expect(page.querySelector(".consensus-panel, .counsel-tab-place, .counsel-tab-dot, [data-kind=\"consensus\"]")).toBeNull();
+        expect(page.querySelectorAll(".terminal-card").length).toBe(count);
+        expect(drawn()).toEqual(["c1"]);
+        if (count > 1) {
+          expect(page.querySelector('[role="tablist"]')?.getAttribute("aria-label")).toBe("Counsels");
+          expect(names.map((name) => [tab(name).getAttribute("aria-selected"), tab(name).tabIndex])).toEqual(names.map((_, at) => (at === 0 ? ["true", 0] : ["false", -1])));
+          // Each has a colour of its own.
+          expect(new Set(names.map((name) => tab(name).style.getPropertyValue("--speaker"))).size).toBe(count);
+        }
+        act(() => root?.unmount());
+        document.body.replaceChildren();
+      }
     }
+  });
+
+  it("says without a Coordinator too that a hidden Counsel's terminal needs the person, and ties each tab to its terminal", async () => {
+    const blocked = { status: { state: "blocked", kind: "permission", msg: "approve Read" } } as const;
+    const { page, tab, press, card } = await column({ counsels: REGULAR.map((one) => (one.name === "c2" ? { ...one, ...blocked } : one)) });
+    expect(tab("c2").title).toBe("@c2 needs you: Blocked: approve Read");
+    expect(page.querySelectorAll(".counsel-tab-dot").length).toBe(1);
+    await press(tab("c2"));
+    expect(page.querySelector(".counsel-tab-dot")).toBeNull();
+    for (const { name } of REGULAR) {
+      expect(card(name)?.getAttribute("role")).toBe("tabpanel");
+      expect(tab(name).getAttribute("aria-controls")).toBe(card(name)?.id);
+      expect(card(name)?.getAttribute("aria-labelledby")).toBe(tab(name).id);
+    }
+  });
+
+  it("keeps every terminal mounted and attached once as Counsels and a Coordinator join and leave", async () => {
+    const [c1, c2] = REGULAR as [MemberView, MemberView];
+    const { show, card, drawn, tab, press, attaches, detaches } = await column({ counsels: [c1] });
+    const mounted = { c1: card("c1"), screen: card("c1")!.querySelector(".xterm") };
+    expect(mounted.screen).not.toBeNull();
+    // A second one's coming leaves the first in view, and its terminal as it is.
+    await show({ counsels: [c1, c2] });
+    expect(drawn()).toEqual(["c1"]);
+    const second = card("c2");
+    await press(tab("c2"));
+    expect(drawn()).toEqual(["c2"]);
+    await show({ counsels: [...GROUP.filter((one) => one.isConsensusCoordinator), c1, c2] });
+    // The tab picked is kept beside the group's.
+    expect(drawn()).toEqual(["c2"]);
+    await press(tab("coordinator"));
+    expect(drawn()).toEqual(["coordinator"]);
+    // The group's tab goes with the Coordinator, and the picked one with its Counsel: the first is shown.
+    await show({ counsels: [c1, c2] });
+    expect(drawn()).toEqual(["c1"]);
+    expect(card("c2")).toBe(second);
+    await press(tab("c2"));
+    await show({ counsels: [c1] });
+    expect(drawn()).toEqual(["c1"]);
+    expect(card("c1")).toBe(mounted.c1);
+    expect(card("c1")!.querySelector(".xterm")).toBe(mounted.screen);
+    expect(attaches).toEqual(["pane-c1", "pane-c2", "pane-coordinator"]);
+    expect(detaches.sort()).toEqual(["pane-c2", "pane-coordinator"]);
+  });
+
+  it("opens the tab of a Counsel asked for, with the keyboard in its terminal, while none is the Coordinator", async () => {
+    const { show, card, drawn, tab, press } = await column({ counsels: REGULAR });
+    const nextFrame = () => act(async () => new Promise<void>((done) => requestAnimationFrame(() => done())));
+    const reveal = { member: "c3", task: null, n: 1 };
+    await show({ counsels: REGULAR, reveal });
+    await nextFrame();
+    expect(drawn()).toEqual(["c3"]);
+    expect(card("c3")!.contains(document.activeElement)).toBe(true);
+    await press(tab("c1"));
+    await show({ counsels: REGULAR, reveal });
+    await nextFrame();
+    expect(drawn()).toEqual(["c1"]);
   });
 
   it("is Consensus first, then each Counsel, saying who takes part and who is private", async () => {
@@ -216,7 +282,6 @@ describe("the Counsel column's tabs", () => {
       expect([...page.querySelectorAll('[role="tab"]')].map((one) => one.textContent)).toEqual(["Consensus", "@c1in group", "@c2in group", "@c3private"]);
       expect(drawn()).toEqual(["coordinator"]);
       expect(page.querySelector(".consensus-panel")?.textContent).toContain("No active round.");
-      expect(page.querySelector(".counsel-divider")).toBeNull();
       act(() => root?.unmount());
       document.body.replaceChildren();
     }
@@ -255,7 +320,7 @@ describe("the Counsel column's tabs", () => {
     expect(card("coordinator")).toBe(coordinator);
 
     await show({ counsels: REGULAR });
-    expect(drawn()).toEqual(["c1", "c2", "c3"]);
+    expect(drawn()).toEqual(["c1"]);
     expect(REGULAR.map((one) => card(one.name))).toEqual(before);
     expect(REGULAR.map((one) => card(one.name)!.querySelector(".xterm"))).toEqual(screens);
     expect([...attaches].sort()).toEqual(ALL.map((name) => `pane-${name}`).sort());
@@ -281,21 +346,19 @@ describe("the Counsel column's tabs", () => {
     expect(card("c1")?.querySelector('.terminal-chip[data-tone="counsel"]')?.getAttribute("title")).toMatch(/^Private advisor;/);
   });
 
-  it("moves between tabs by the arrow keys, Home and End", async () => {
-    const { page, drawn } = await column();
+  it.each([
+    ["with", GROUP, ["coordinator", "c1", "c2", "c3"]],
+    ["without", REGULAR, ["c1", "c2", "c3"]],
+  ] as const)("moves between tabs by the arrow keys, Home and End, %s a Coordinator", async (_, counsels, order) => {
+    const { page, drawn, tab } = await column({ counsels: [...counsels] });
     const key = (name: string) =>
       act(async () => page.querySelector('[role="tablist"]')!.dispatchEvent(new KeyboardEvent("keydown", { key: name, bubbles: true, cancelable: true })));
-    await key("ArrowRight");
-    expect(drawn()).toEqual(["c1"]);
-    expect(document.activeElement?.textContent).toBe("@c1in group");
-    await key("End");
-    expect(drawn()).toEqual(["c3"]);
-    await key("ArrowRight");
-    expect(drawn()).toEqual(["coordinator"]);
-    await key("ArrowLeft");
-    expect(drawn()).toEqual(["c3"]);
-    await key("Home");
-    expect(drawn()).toEqual(["coordinator"]);
+    for (const [press, at] of [["ArrowRight", 1], ["End", -1], ["ArrowRight", 0], ["ArrowLeft", -1], ["Home", 0]] as const) {
+      await key(press);
+      const name = order.at(at)!;
+      expect(drawn()).toEqual([name]);
+      expect(document.activeElement).toBe(tab(name));
+    }
   });
 
   it.each([

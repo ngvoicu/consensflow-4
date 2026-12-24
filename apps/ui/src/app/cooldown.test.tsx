@@ -609,12 +609,10 @@ describe("blocked members", () => {
     const c1Card = page.querySelector('.counsel-col .terminal-card[data-member="c1"]')!;
     expect(c1Card.querySelector(".terminal-status")?.getAttribute("data-state")).toBe("cooldown");
     expect(c1Card.querySelector(".terminal-status")?.getAttribute("data-blocked")).toBe("true");
-    expect(c1Card.querySelector(".terminal-collapsed-status")?.getAttribute("data-blocked")).toBe("true");
 
     const c2Card = page.querySelector('.counsel-col .terminal-card[data-member="c2"]')!;
     expect(c2Card.querySelector(".terminal-status")?.getAttribute("data-state")).toBe("cooldown");
     expect(c2Card.querySelector(".terminal-status")?.getAttribute("data-blocked")).toBeNull();
-    expect(c2Card.querySelector(".terminal-collapsed-status")?.getAttribute("data-blocked")).toBeNull();
 
     const t1Card = page.querySelector('.terminals-col .terminal-card[data-member="w1"][data-task="T-1"]')!;
     const t2Card = page.querySelector('.terminals-col .terminal-card[data-member="w1"][data-task="T-2"]')!;

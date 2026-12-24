@@ -16,10 +16,6 @@ export const RAIL_WIDTH = 34;
 export const BOARD_LEAST = 280;
 /** Minimum usable width of any terminal column (Counsel, Chief, Terminals; `#18`). */
 export const TERMINAL_LEAST = 320;
-/** Minimum usable height of each Counsel pane inside the Counsel column (`head + 10 rows`, `#18`). */
-export const COUNSEL_MIN_HEIGHT = 190;
-/** Height of the horizontal resize handle between stacked Counsel panes. */
-export const COUNSEL_DIVIDER = 10;
 
 export type WorkspaceColumn = "counsel" | "chief" | "board" | "terminals";
 export const COLUMN_ORDER: readonly WorkspaceColumn[] = ["counsel", "chief", "board", "terminals"];
@@ -322,45 +318,6 @@ export function dragAdjacentShares(
   return result;
 }
 
-/** Default vertical split ratios for stacked Counsel panes, equal shares: `1 -> [1]`, `2 -> [1/2, 1/2]`, `3 -> [1/3, 1/3, 1/3]`. */
-export function defaultCounselSplits(count: number): number[] {
-  if (count <= 0) return [];
-  return Array.from({ length: count }, () => 1 / count);
-}
-
-/**
- * The two stacked Counsel panes a divider resizes. Divider `divider` stands under pane
- * `divider`: it resizes that pane against the next open pane below it, past any folded between
- * them, so each two open panes that follow one another have one divider, however many are
- * folded. `null` where pane `divider` is folded or none below it is open: that divider only
- * spaces the panes.
- */
-export function counselResizePair(folded: readonly boolean[], divider: number): { upper: number; lower: number } | null {
-  if (folded[divider] !== false) return null;
-  const lower = folded.findIndex((isFolded, at) => at > divider && !isFolded);
-  return lower < 0 ? null : { upper: divider, lower };
-}
-
-/**
- * Moves the boundary between two open Counsel panes by `deltaPx`. `upper` and `lower` trade
- * share and keep their sum; every other pane's share stays as it was, a folded one between them
- * too. `pairPx` is the height the two fill together. Neither goes under `COUNSEL_MIN_HEIGHT`,
- * nor under a fifth of the pair where the two together are too short for that.
- */
-export function dragCounselSplit(splits: readonly number[], upper: number, lower: number, deltaPx: number, pairPx: number): number[] {
-  const upperShare = splits[upper] ?? 0;
-  const pair = upperShare + (splits[lower] ?? 0);
-  if (upper < 0 || lower <= upper || lower >= splits.length || pair <= 0 || pairPx <= 0) {
-    return [...splits];
-  }
-  const least = pairPx >= 2 * COUNSEL_MIN_HEIGHT ? COUNSEL_MIN_HEIGHT : pairPx * 0.2;
-  const upperPx = Math.max(least, Math.min(pairPx - least, (upperShare / pair) * pairPx + deltaPx));
-  const next = [...splits];
-  next[upper] = (upperPx / pairPx) * pair;
-  next[lower] = pair - next[upper];
-  return next;
-}
-
 // Local browser persistence (safe when storage is unavailable or refuses).
 
 const PREFIX = "cf4.layout.";
@@ -368,7 +325,10 @@ const key = (name: string) => `${PREFIX}${name}`;
 
 const LEGACY_KEYS = new Set(["col.workers"]);
 
-/** Removes obsolete alpha.9 `cf4.layout.*` keys (`workers`) once at app load (`CCB-20`). */
+/** What was kept of the stacked Counsel panes, by project, before they had tabs. */
+const LEGACY_PREFIXES = ["counsel.split.", "counsel.folded."];
+
+/** Removes `cf4.layout.*` keys nothing reads any more once at app load (`CCB-20`). */
 export function purgeLegacyLayoutKeys(): void {
   try {
     const storage = globalThis.localStorage;
@@ -380,6 +340,7 @@ export function purgeLegacyLayoutKeys(): void {
       const suffix = full.slice(PREFIX.length);
       if (
         LEGACY_KEYS.has(suffix) ||
+        LEGACY_PREFIXES.some((prefix) => suffix.startsWith(prefix)) ||
         (suffix.startsWith("shares.") && suffix.includes("workers"))
       ) {
         toRemove.push(full);
@@ -477,41 +438,4 @@ export function keepFolds(folds: Folds): void {
   for (const col of COLUMN_ORDER) {
     keep(`col.${col}`, folds[col] ? "hidden" : "shown");
   }
-}
-
-const counselSplitsKey = (project: string) => `counsel.split.${project}`;
-
-/**
- * A project's kept Counsel splits, by how many Counsels each divides: hiring or firing one
- * leaves the splits of every other count as they were. A bare list, as kept before they were
- * told apart by count, is its own count's.
- */
-function keptCounselSplitsByCount(project: string): Record<string, unknown> {
-  const raw = kept(counselSplitsKey(project));
-  if (!raw) return {};
-  try {
-    const parsed: unknown = JSON.parse(raw);
-    if (Array.isArray(parsed)) return { [parsed.length]: parsed };
-    return parsed !== null && typeof parsed === "object" ? { ...parsed } : {};
-  } catch {
-    return {};
-  }
-}
-
-export function keptCounselSplits(project: string, count: number): number[] {
-  const defaults = defaultCounselSplits(count);
-  if (count <= 1) return defaults;
-  const stored = keptCounselSplitsByCount(project)[count];
-  if (!Array.isArray(stored) || stored.length !== count) return defaults;
-  const nums = stored.map(Number);
-  if (nums.some((n) => !Number.isFinite(n) || n <= 0)) return defaults;
-  const sum = nums.reduce((a, b) => a + b, 0);
-  return nums.map((n) => n / sum);
-}
-
-export function keepCounselSplits(project: string, count: number, splits: readonly number[]): void {
-  if (count <= 1 || splits.length !== count) return;
-  const sum = splits.reduce((a, b) => a + b, 0);
-  if (sum <= 0) return;
-  keep(counselSplitsKey(project), JSON.stringify({ ...keptCounselSplitsByCount(project), [count]: splits.map((n) => n / sum) }));
 }

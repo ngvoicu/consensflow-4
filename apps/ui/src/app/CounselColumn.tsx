@@ -1,36 +1,13 @@
-import { type CSSProperties, Fragment, type KeyboardEvent, type PointerEvent, useEffect, useId, useRef, useState } from "react";
+import { type CSSProperties, type KeyboardEvent, useEffect, useId, useRef, useState } from "react";
 import { flushSync } from "react-dom";
 import type { ConsensusView } from "../bindings/ConsensusView";
 import type { MemberView } from "../bindings/MemberView";
 import type { Bridge } from "../host/bridge";
 import { accentOf, activeRound, hiddenTabNeeds, splitCounsels } from "./consensus";
 import { ConsensusPanel } from "./ConsensusPanel";
-import { COUNSEL_DIVIDER, counselResizePair, dragCounselSplit, keep, keepCounselSplits, kept, keptCounselSplits } from "./layout";
 import { FoldButton } from "./parts";
 import type { RecoveryContext } from "./RecoveryActions";
 import { TerminalCard } from "./TerminalCard";
-
-const foldedKey = (project: string) => `counsel.folded.${project}`;
-
-function readFoldedPanes(project: string): Set<string> {
-  const raw = kept(foldedKey(project));
-  if (!raw) return new Set();
-  try {
-    const parsed: unknown = JSON.parse(raw);
-    if (Array.isArray(parsed)) {
-      return new Set(parsed.filter((item): item is string => typeof item === "string"));
-    }
-  } catch {
-    // Ignore corrupt storage values.
-  }
-  return new Set();
-}
-
-/** The two panes a divider resizes, by their place in the stack. */
-type ResizePair = NonNullable<ReturnType<typeof counselResizePair>>;
-
-/** Height, in CSS pixels, a press of an arrow key moves a divider. */
-const KEY_STEP = 24;
 
 /** The Consensus tab's own key: no team member's name starts with an @. */
 const CONSENSUS_TAB = "@consensus";
@@ -41,8 +18,9 @@ const roundsId = (scope: string) => `${scope}-rounds`;
 const terminalId = (scope: string, member: string) => `${scope}-terminal-${member}`;
 
 /**
- * The tabs of a project with a Consensus Coordinator: the group's, then one for each Counsel with
- * whether it takes part or is private. A tab not looked at says when its terminal needs the person.
+ * One tab for each Counsel, and before them the group's where the project has a Consensus
+ * Coordinator: each then says whether it takes part or is private. A tab not looked at says when
+ * its terminal needs the person.
  */
 function CounselTabs({
   scope,
@@ -53,31 +31,33 @@ function CounselTabs({
   onTab,
 }: {
   scope: string;
-  coordinator: MemberView;
+  coordinator: MemberView | null;
   regular: readonly MemberView[];
   consensus: ConsensusView | null | undefined;
   tab: string;
   onTab: (tab: string) => void;
 }) {
-  const live = activeRound(consensus);
-  const tabs = [
-    {
+  const live = coordinator ? activeRound(consensus) : null;
+  const tabs = regular.map((one) => ({
+    key: one.name,
+    member: one.name,
+    label: `@${one.name}`,
+    place: coordinator ? (one.inConsensus ? "in group" : "private") : null,
+    needs: hiddenTabNeeds(one, live),
+    accent: { "--speaker": accentOf(one.name, regular) } as CSSProperties | undefined,
+    shows: terminalId(scope, one.name),
+  }));
+  if (coordinator) {
+    tabs.unshift({
       key: CONSENSUS_TAB,
+      member: coordinator.name,
       label: "Consensus",
       place: null,
       needs: hiddenTabNeeds(coordinator, null),
       accent: undefined,
       shows: `${roundsId(scope)} ${terminalId(scope, coordinator.name)}`,
-    },
-    ...regular.map((one) => ({
-      key: one.name,
-      label: `@${one.name}`,
-      place: one.inConsensus ? "in group" : "private",
-      needs: hiddenTabNeeds(one, live),
-      accent: { "--speaker": accentOf(one.name, regular) } as CSSProperties,
-      shows: terminalId(scope, one.name),
-    })),
-  ];
+    });
+  }
   const onKeyDown = (event: KeyboardEvent<HTMLDivElement>) => {
     const at = tabs.findIndex((one) => one.key === tab);
     const last = tabs.length - 1;
@@ -89,8 +69,8 @@ function CounselTabs({
     event.currentTarget.querySelectorAll<HTMLButtonElement>('[role="tab"]')[to]?.focus();
   };
   return (
-    <div className="counsel-tabs" role="tablist" aria-label="Consensus and Counsels" onKeyDown={onKeyDown}>
-      {tabs.map(({ key, label, place, needs, accent, shows }) => {
+    <div className="counsel-tabs" role="tablist" aria-label={coordinator ? "Consensus and Counsels" : "Counsels"} onKeyDown={onKeyDown}>
+      {tabs.map(({ key, member, label, place, needs, accent, shows }) => {
         const selected = key === tab;
         const attention = selected ? null : needs;
         return (
@@ -101,7 +81,8 @@ function CounselTabs({
             id={tabId(scope, key)}
             aria-controls={shows}
             className="counsel-tab"
-            data-member={place === null ? coordinator.name : key}
+            data-kind={key === CONSENSUS_TAB ? "consensus" : undefined}
+            data-member={member}
             data-attention={attention ? "true" : undefined}
             aria-selected={selected}
             tabIndex={selected ? 0 : -1}
@@ -128,16 +109,12 @@ function CounselTabs({
 }
 
 /**
- * Optional far-left stacked Counsel column (one to three independent private advisors; project
- * stays read-only) with per-pane collapse and a resize divider for each two open panes that
- * follow one another, whatever is folded between them (`counselResizePair`): with the middle of
- * three folded, the first divider resizes the top pane against the bottom one. Collapsing hides
- * `.col-body` via CSS `display: none`, and every pane and divider stays mounted under its
- * Counsel's name, so a Counsel PTY pane never unmounts or replays (`#17`, `#30`, `CCB-20`).
- *
- * With a Consensus Coordinator on the team the same panes are shown one at a time, by tab: the
- * others are hidden the same way, in the same place, so neither a tab nor the Coordinator's
- * coming and going unmounts a terminal.
+ * Optional far-left Counsel column: one to three independent private advisors (the project stays
+ * read-only), and the Consensus Coordinator where the team has one. A Counsel alone fills it; two
+ * or more, or a Coordinator, are shown one at a time by tab. Every terminal stays mounted under
+ * its Counsel's name, those not looked at and those of a collapsed column hidden by
+ * `display: none`: no tab, and no member's coming or going, unmounts or replays another's
+ * terminal (`#17`, `#30`, `CCB-20`).
  */
 export function CounselColumn({
   bridge,
@@ -186,15 +163,12 @@ export function CounselColumn({
   recovery?: RecoveryContext | undefined;
 }) {
   const stackRef = useRef<HTMLDivElement>(null);
-  const [splits, setSplits] = useState<number[]>(() => keptCounselSplits(project, counsels.length));
-  const [foldedPanes, setFoldedPanes] = useState<Set<string>>(() => readFoldedPanes(project));
-  const dragRef = useRef<(ResizePair & { startY: number; startSplits: number[]; pairPx: number }) | null>(null);
-  const [dragging, setDragging] = useState(false);
   const { coordinator, regular } = splitCounsels(counsels);
   const scope = useId();
-  const [pickedTab, setTab] = useState(CONSENSUS_TAB);
-  // A Counsel that left the team leaves the group's tab in its place.
-  const tab = regular.some((one) => one.name === pickedTab) ? pickedTab : CONSENSUS_TAB;
+  const [pickedTab, setTab] = useState<string | null>(null);
+  const tabbed = coordinator !== null || regular.length > 1;
+  // Until one is picked, and once the one picked left the team: the group's tab, else the first Counsel's.
+  const tab = regular.find((one) => one.name === pickedTab)?.name ?? (coordinator ? CONSENSUS_TAB : (regular[0]?.name ?? null));
   /** The last reveal answered: folding the column and opening it again does not bring its tab back. */
   const revealed = useRef<number | null>(null);
 
@@ -210,35 +184,10 @@ export function CounselColumn({
   };
 
   useEffect(() => {
-    setSplits(keptCounselSplits(project, counsels.length));
-  }, [project, counsels.length]);
-
-  useEffect(() => {
-    setFoldedPanes(readFoldedPanes(project));
-  }, [project]);
-
-  const togglePane = (name: string) => {
-    setFoldedPanes((was) => {
-      const next = new Set(was);
-      if (next.has(name)) next.delete(name);
-      else next.add(name);
-      keep(foldedKey(project), JSON.stringify([...next]));
-      return next;
-    });
-  };
-
-  useEffect(() => {
     if (!reveal || collapsed) return;
     if (!counsels.some((c) => c.name === reveal.member)) return;
-    setFoldedPanes((was) => {
-      if (!was.has(reveal.member)) return was;
-      const next = new Set(was);
-      next.delete(reveal.member);
-      keep(foldedKey(project), JSON.stringify([...next]));
-      return next;
-    });
     const frame = requestAnimationFrame(() => {
-      if (coordinator && revealed.current !== reveal.n) {
+      if (revealed.current !== reveal.n) {
         openTab(reveal.member);
       } else {
         focusTerminal(reveal.member);
@@ -249,67 +198,6 @@ export function CounselColumn({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [reveal?.n, collapsed]);
 
-  const effectiveSplits = splits.length === counsels.length ? splits : keptCounselSplits(project, counsels.length);
-  const folded = counsels.map((counsel) => foldedPanes.has(counsel.name));
-  const openCount = folded.filter((isFolded) => !isFolded).length;
-  const allCollapsed = counsels.length > 0 && openCount === 0;
-  const openSplitSum = effectiveSplits.reduce((sum, share, idx) => sum + (folded[idx] ? 0 : share), 0);
-  // A divider under each pane but the last: one that resizes a pair of open panes, or only space.
-  const pairs = counsels.slice(0, -1).map((_, idx) => counselResizePair(folded, idx));
-  const rowsTemplate = counsels
-    .flatMap((_, idx) => [
-      folded[idx] ? "max-content" : `minmax(0, ${(((effectiveSplits[idx] ?? 0) / openSplitSum) * 100).toFixed(4)}fr)`,
-      ...(idx < counsels.length - 1 ? [pairs[idx] ? `${COUNSEL_DIVIDER}px` : "6px"] : []),
-    ])
-    .join(" ");
-
-  /** The height two panes fill together now: the room the divider between them divides. */
-  const pairHeight = ({ upper, lower }: ResizePair) => {
-    const panes = [...(stackRef.current?.children ?? [])].filter((child) => child.classList.contains("terminal-card"));
-    return (panes[upper]?.getBoundingClientRect().height ?? 0) + (panes[lower]?.getBoundingClientRect().height ?? 0);
-  };
-
-  /** A divider's resizing of its pair: by drag, and by the arrow keys a step at a time. */
-  const resizing = (pair: ResizePair) => ({
-    onPointerDown: (event: PointerEvent<HTMLDivElement>) => {
-      event.preventDefault();
-      try {
-        event.currentTarget.setPointerCapture(event.pointerId);
-      } catch {
-        // Fallback when pointer capture is unavailable.
-      }
-      // The pair's height stays as it is while the two trade it: measured once, at the press.
-      dragRef.current = { ...pair, startY: event.clientY, startSplits: effectiveSplits, pairPx: pairHeight(pair) };
-      setDragging(true);
-    },
-    onPointerMove: (event: PointerEvent<HTMLDivElement>) => {
-      const drag = dragRef.current;
-      if (!drag || drag.upper !== pair.upper) return;
-      setSplits(dragCounselSplit(drag.startSplits, drag.upper, drag.lower, event.clientY - drag.startY, drag.pairPx));
-    },
-    onPointerUp: (event: PointerEvent<HTMLDivElement>) => {
-      const drag = dragRef.current;
-      if (!drag || drag.upper !== pair.upper) return;
-      dragRef.current = null;
-      setDragging(false);
-      const next = dragCounselSplit(drag.startSplits, drag.upper, drag.lower, event.clientY - drag.startY, drag.pairPx);
-      setSplits(next);
-      keepCounselSplits(project, counsels.length, next);
-    },
-    onPointerCancel: () => {
-      dragRef.current = null;
-      setDragging(false);
-    },
-    onKeyDown: (event: KeyboardEvent<HTMLDivElement>) => {
-      const step = event.key === "ArrowUp" ? -KEY_STEP : event.key === "ArrowDown" ? KEY_STEP : null;
-      if (step === null) return;
-      event.preventDefault();
-      const next = dragCounselSplit(effectiveSplits, pair.upper, pair.lower, step, pairHeight(pair));
-      setSplits(next);
-      keepCounselSplits(project, counsels.length, next);
-    },
-  });
-
   const heading = regular.length > 1 ? `Counsel (${regular.length})` : "Counsel";
 
   return (
@@ -318,7 +206,6 @@ export function CounselColumn({
       data-column="counsel"
       data-collapsed={collapsed ? "true" : undefined}
       data-autorailed={autoRailed ? "true" : undefined}
-      data-resizing={dragging ? "true" : undefined}
       aria-label={counsels.length > 1 ? "Counsel terminals" : "Counsel terminal"}
       onFocusCapture={onFocusColumn}
     >
@@ -331,77 +218,48 @@ export function CounselColumn({
           {heading}
         </button>
       ) : null}
-      <div
-        className="col-body counsel-stack"
-        data-tabbed={coordinator ? "true" : undefined}
-        data-all-collapsed={!coordinator && allCollapsed ? "true" : undefined}
-        ref={stackRef}
-        style={coordinator ? undefined : { gridTemplateRows: rowsTemplate }}
-      >
-        {coordinator ? (
-          <Fragment key="consensus">
-            <CounselTabs scope={scope} coordinator={coordinator} regular={regular} consensus={consensus} tab={tab} onTab={setTab} />
-            <ConsensusPanel
-              // Another project's rounds have the same numbers: nothing picked or found is kept for them.
-              key={project}
-              bridge={bridge}
-              project={project}
-              consensus={consensus}
-              canSearch={canSearchConsensus}
-              regular={regular}
-              panel={{ id: roundsId(scope), labelledBy: tabId(scope, CONSENSUS_TAB), hidden: tab !== CONSENSUS_TAB }}
-              onOpen={openTab}
-              onChanged={onChanged}
-            />
-          </Fragment>
+      <div className="col-body counsel-stack" ref={stackRef}>
+        {tabbed && tab !== null ? (
+          <CounselTabs scope={scope} coordinator={coordinator} regular={regular} consensus={consensus} tab={tab} onTab={setTab} />
         ) : null}
-        {counsels.map((counsel, idx) => {
-          const pair = pairs[idx] ?? null;
-          // The splitter's place, said as the upper pane's share of the two it divides (`P6`).
-          const upper = effectiveSplits[idx] ?? 0;
-          const lower = pair ? (effectiveSplits[pair.lower] ?? 0) : 0;
+        {coordinator ? (
+          <ConsensusPanel
+            // Another project's rounds have the same numbers: nothing picked or found is kept for them.
+            key={project}
+            bridge={bridge}
+            project={project}
+            consensus={consensus}
+            canSearch={canSearchConsensus}
+            regular={regular}
+            panel={{ id: roundsId(scope), labelledBy: tabId(scope, CONSENSUS_TAB), hidden: tab !== CONSENSUS_TAB }}
+            onOpen={openTab}
+            onChanged={onChanged}
+          />
+        ) : null}
+        {counsels.map((counsel) => {
           const itsTab = counsel === coordinator ? CONSENSUS_TAB : counsel.name;
           return (
-            <Fragment key={counsel.name}>
-              <TerminalCard
-                bridge={bridge}
-                project={project}
-                paused={paused}
-                archived={archived}
-                member={counsel}
-                counsels={counsels}
-                since={since}
-                hostId={hostId}
-                bootId={bootId}
-                isRemote={isRemote}
-                lit={lit === counsel.name}
-                collapsed={!coordinator && folded[idx]}
-                panel={coordinator ? { id: terminalId(scope, counsel.name), labelledBy: tabId(scope, itsTab), hidden: tab !== itsTab } : undefined}
-                onToggleCollapse={coordinator ? undefined : () => togglePane(counsel.name)}
-                onKeys={() => {
-                  onFocusColumn();
-                  onLit(counsel.name);
-                }}
-                onChanged={onChanged}
-                recovery={recovery}
-              />
-              {coordinator || idx === counsels.length - 1 ? null : pair ? (
-                <div
-                  className="counsel-divider"
-                  role="separator"
-                  aria-orientation="horizontal"
-                  aria-label={`Resize @${counsel.name} and @${counsels[pair.lower]?.name}`}
-                  aria-valuenow={Math.round((upper / (upper + lower)) * 100)}
-                  aria-valuemin={0}
-                  aria-valuemax={100}
-                  tabIndex={0}
-                  {...resizing(pair)}
-                />
-              ) : (
-                // The same element, kept in place: only space while it has no two open panes to resize.
-                <div className="counsel-divider" data-disabled="true" aria-hidden="true" />
-              )}
-            </Fragment>
+            <TerminalCard
+              key={counsel.name}
+              bridge={bridge}
+              project={project}
+              paused={paused}
+              archived={archived}
+              member={counsel}
+              counsels={counsels}
+              since={since}
+              hostId={hostId}
+              bootId={bootId}
+              isRemote={isRemote}
+              lit={lit === counsel.name}
+              panel={tabbed ? { id: terminalId(scope, counsel.name), labelledBy: tabId(scope, itsTab), hidden: tab !== itsTab } : undefined}
+              onKeys={() => {
+                onFocusColumn();
+                onLit(counsel.name);
+              }}
+              onChanged={onChanged}
+              recovery={recovery}
+            />
           );
         })}
       </div>
