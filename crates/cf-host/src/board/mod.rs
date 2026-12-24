@@ -37,6 +37,7 @@ mod dispatch;
 mod error_streak;
 mod exhausted_assignment;
 pub(crate) mod external_sessions;
+mod first_report;
 mod held_assignment;
 mod held_recovery;
 mod input_owner;
@@ -108,7 +109,6 @@ macro_rules! clock_ms {
                 self.0
             }
 
-            #[allow(dead_code, reason = "an uptime is moved on by tests alone since team notices went (`BFR-08`)")]
             pub(super) const fn saturating_add_ms(self, delta_ms: u64) -> Self {
                 Self(self.0.saturating_add(delta_ms))
             }
@@ -327,6 +327,9 @@ struct LivePane {
     /// Whether the person has typed real input into this pane (distinguishing active user
     /// conversation from harness startup blips when deciding whether to send a brief-change notice).
     had_person_input: bool,
+    /// Whether any call has come with this terminal's pass but those of a session's start
+    /// ([`BoardRuntime::note_call_from`]).
+    called_board: bool,
     /// What it was started on: the member's harness, and what that runs on, at that moment.
     /// A member changed since runs this until its next start.
     started_on: (String, RunsOn),
@@ -358,6 +361,9 @@ struct LivePane {
     /// The new conversation this terminal was started on, to be written down once its
     /// harness has reported idle: whose it is, the harness, and its name.
     to_keep: Option<(Option<i64>, String, String)>,
+    /// Whether its conversation was already seen to once because its first report was overdue
+    /// ([`BoardRuntime::judge_first_reports`]).
+    overdue_kept: bool,
     /// Its harness names its own session, and the board hears the name with the agent's
     /// calls: whose conversation it is, and the harness, for writing the name down then.
     named_by_the_agent: Option<(Option<i64>, String)>,
@@ -655,6 +661,14 @@ impl LivePane {
         }
     }
 
+    /// The new conversation it was started on, where it is still to be written down: once, and
+    /// with what this terminal runs on.
+    fn take_to_keep(&mut self) -> Option<NewConversation> {
+        let (of_task, harness, name) = self.to_keep.take()?;
+        let RunsOn { model, effort, .. } = self.started_on.1.clone();
+        Some(NewConversation { of_task, harness, name, model, effort })
+    }
+
     fn finish_session_heard(&mut self, session: &str, proved_at: Option<u64>) -> Option<SessionToKeep> {
         if matches!(self.first, FirstAttempt::LineAwaitingEnter { line } if !self.owns_first_line(line)) {
             self.cancel_first_line();
@@ -675,6 +689,18 @@ impl LivePane {
         }
         Some(SessionToKeep { named, runs: self.started_on.1.clone(), used: self.session_used, replaced_new })
     }
+}
+
+/// A new conversation a terminal was started on, to be written down as the one to come back to
+/// ([`BoardRuntime::write_down_conversation`]).
+struct NewConversation {
+    /// Whose it is, its harness, and its name.
+    of_task: Option<i64>,
+    harness: String,
+    name: String,
+    /// What the terminal was started on.
+    model: Option<String>,
+    effort: Option<String>,
 }
 
 /// The session a terminal's hooks name, where its harness's record names its conversation
@@ -1259,9 +1285,10 @@ struct TerminalSlot {
     /// shown with `stop_guard`, and cleared with it. None for a guard of any other stop.
     link_stop_since: Option<EpochMs>,
     /// When the member's cooldown ends, by the board's clock, if it alone held up the first
-    /// delivery (including its owed Enter) or recovery of a lost board link after its settle.
+    /// delivery (including its owed Enter), the recovery of a lost board link after its settle, or
+    /// the start again of a terminal whose harness never reported.
     /// The board looks again then. Each pass finds this time anew.
-    link_rest_until: Option<EpochMs>,
+    rest_until: Option<EpochMs>,
     /// That end is confirmed, and the one start it allows is still to be decided: by the next
     /// pass, under the turn, once, whatever it finds.
     link_start_owed: bool,
@@ -1278,6 +1305,10 @@ struct TerminalSlot {
     /// That change took its terminal: the run it ended, which alone, its end proven, lets it
     /// start again ([`BoardRuntime::change_at_rest`]).
     changing: Option<lifecycle::ChangeStop>,
+    /// The board started this terminal again by itself because its harness reported nothing
+    /// ([`BoardRuntime::judge_first_reports`]): once, until a harness here gets as far as its
+    /// prompt. The person's Stop and Start leave it spent.
+    unreported_restart_spent: bool,
     /// The member's last pane, kept so its last screen can still be read.
     ended_pane: Option<String>,
     /// The conversation a pane here was last in, by name, and the team as it was told it there
@@ -2467,6 +2498,7 @@ impl BoardRuntime {
             return Err(BoardError::NotAllowed("a team member calls with its terminal's pass".to_owned()));
         }
         let (caller, validated_run_gen) = self.board.caller_with_run_gen(Some(pass))?;
+        self.note_call_from(&caller, Some(pass), call);
         // Persisted `--blind` gate MUST run before any project/task/lease lookup.
         let _ = self.authorize_blind_call(&caller, call)?;
         let Caller::Member(member) = &caller else {
@@ -3678,7 +3710,13 @@ impl BoardRuntime {
     /// Milliseconds since this host began (monotonic): what the telling of panes counts its time
     /// by. Never a time of day: that is the board clock's ([`Board::now`]).
     fn uptime_ms(&self) -> UptimeMs {
-        UptimeMs::from_raw(u64::try_from(self.began.elapsed().as_millis()).unwrap_or(u64::MAX))
+        self.uptime_at(Instant::now())
+    }
+
+    /// `at` as milliseconds since this host began.
+    fn uptime_at(&self, at: Instant) -> UptimeMs {
+        let since = at.saturating_duration_since(self.began);
+        UptimeMs::from_raw(u64::try_from(since.as_millis()).unwrap_or(u64::MAX))
     }
 
     /// The time of day by the board's clock ([`Board::now`]). Never the host's uptime: that is

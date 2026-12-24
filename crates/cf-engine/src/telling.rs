@@ -161,6 +161,17 @@ enum ErrorRetry {
     CalledOff,
 }
 
+/// What a pane's harness has been heard to report since the pane started.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FirstReport {
+    /// Nothing yet, since this time: the pane's start.
+    Awaited { since_ms: u64 },
+    /// Nothing for longer than the host waits for it ([`Telling::give_up_on_first_report`]).
+    Overdue { since_ms: u64 },
+    /// Any status at all, for as long as the pane runs.
+    Heard,
+}
+
 /// Whether these keys close a screen the person opened in a harness: Esc alone, as a key or
 /// as a terminal that reports keys sends it, or Ctrl+C alone. Moving about in a list and
 /// picking from it with Enter do not: some screens stay open after it.
@@ -172,6 +183,7 @@ fn closes_a_screen(bytes: &[u8]) -> bool {
 pub struct Telling {
     way: Way,
     settle_ms: u64,
+    first_report: FirstReport,
     idle_seen: bool,
     /// A turn of the agent's is under way: it began when work was reported after idle,
     /// done or nothing, and goes on through a question the harness asks in the middle of it
@@ -243,6 +255,7 @@ impl Telling {
         Self {
             way,
             settle_ms,
+            first_report: FirstReport::Awaited { since_ms: now_ms },
             idle_seen: false,
             in_turn: false,
             turn_took_telling: false,
@@ -286,6 +299,7 @@ impl Telling {
     /// What the harness reports now; `None` when it took its report back. Says whether a
     /// turn of the agent's ended with this.
     pub fn status(&mut self, now_ms: u64, state: Option<ProgramState>) -> bool {
+        self.first_report = FirstReport::Heard;
         let before = self.state;
         if before != state {
             self.state = state;
@@ -408,7 +422,8 @@ impl Telling {
     /// Single source of truth: `self.at_rest(now_ms) == self.rest_blocker(now_ms).is_none()`.
     pub fn rest_blocker(&self, now_ms: u64) -> Option<RestBlocker> {
         if !self.idle_seen {
-            return Some(RestBlocker::Hold(Hold::Starting));
+            let never_reported = self.never_reported();
+            return Some(RestBlocker::Hold(if never_reported { Hold::NeverReported } else { Hold::Starting }));
         }
         if self.in_turn {
             return Some(RestBlocker::Hold(match self.state {
@@ -735,6 +750,28 @@ impl Telling {
         }
     }
 
+    /// Since when the pane's harness has reported no status at all: the pane's start. `None` once
+    /// it has reported any.
+    pub fn unreported_since(&self) -> Option<u64> {
+        match self.first_report {
+            FirstReport::Awaited { since_ms } | FirstReport::Overdue { since_ms } => Some(since_ms),
+            FirstReport::Heard => None,
+        }
+    }
+
+    /// The host has waited long enough for the harness's first report: the pane is held for that
+    /// ([`Hold::NeverReported`]) until its harness reports anything. Says whether that is news:
+    /// not where it was said before, nor where a report came meanwhile.
+    pub fn give_up_on_first_report(&mut self) -> bool {
+        let FirstReport::Awaited { since_ms } = self.first_report else { return false };
+        self.first_report = FirstReport::Overdue { since_ms };
+        true
+    }
+
+    pub fn never_reported(&self) -> bool {
+        matches!(self.first_report, FirstReport::Overdue { .. })
+    }
+
     /// Whether the harness has reported idle, or the end of a turn, since it started.
     pub fn idle_seen(&self) -> bool {
         self.idle_seen
@@ -752,6 +789,7 @@ impl Telling {
         PaneFacts {
             alive: true,
             idle_since_launch: self.idle_seen,
+            never_reported: self.never_reported(),
             state: self.state,
             unchanged_for_ms: now_ms.saturating_sub(self.changed_at_ms),
             settle_ms: self.settle_ms,
@@ -1059,8 +1097,12 @@ impl Telling {
         }
     }
 
-    /// Why the member's unread messages are not getting to it, when they are not.
+    /// Why the member's unread messages are not getting to it, when they are not. A harness that
+    /// never reported is said with nothing unread too: no message could get to it.
     pub fn held(&self, now_ms: u64, newest: Option<i64>) -> Option<Hold> {
+        if self.never_reported() {
+            return Some(Hold::NeverReported);
+        }
         newest?;
         let command_touched = matches!(self.way, Way::Command { .. }) && self.person_touched;
         match self.phase {
@@ -1292,6 +1334,37 @@ mod tests {
         let mut telling = Telling::new(way, SETTLE, 0);
         telling.status(0, Some(Idle));
         telling
+    }
+
+    #[test]
+    fn a_harness_that_never_reported_is_held_for_that_until_it_reports_anything() {
+        let command = Way::Command { enter_after_ms: 300, taken_within_ms: 20_000 };
+        for way in [TYPED, Way::File, command] {
+            for state in [Idle, Working, Blocked, Done, ProgramState::Error] {
+                let mut t = Telling::new(way, SETTLE, 100).with_first_turn_within_ms(180_000);
+                // Handed its role as it was launched, and silent for longer than a start takes.
+                t.role_boot_launched(100);
+                assert_eq!((t.unreported_since(), t.held(60_000, Some(4))), (Some(100), None));
+                assert!(t.give_up_on_first_report());
+                assert!(!t.give_up_on_first_report(), "news once");
+                for at in [60_000, 200_000, 10_000_000] {
+                    for newest in [None, Some(4)] {
+                        assert_eq!(t.held(at, newest), Some(Hold::NeverReported));
+                        assert_eq!(t.next(at, newest, false), Step::Nothing);
+                    }
+                    assert_eq!(t.rest_blocker(at), Some(RestBlocker::Hold(Hold::NeverReported)));
+                }
+                assert_eq!(t.next_deadline_ms(200_000), None);
+
+                // Any report at all ends it, for as long as this pane runs.
+                t.status(10_000_001, Some(state));
+                assert_eq!(t.unreported_since(), None);
+                assert!(!t.give_up_on_first_report() && !t.never_reported());
+                assert_ne!(t.held(10_001_000, Some(4)), Some(Hold::NeverReported), "{state:?}");
+                t.status(10_001_001, None);
+                assert!(!t.give_up_on_first_report());
+            }
+        }
     }
 
     #[test]

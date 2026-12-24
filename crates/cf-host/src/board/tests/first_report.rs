@@ -1,0 +1,944 @@
+//! A harness that has reported no status since its terminal started (`board::first_report`): when
+//! that is judged, what is done about it and what ends it. Its program is a real one in a real
+//! terminal, and the board's clock is the test's.
+
+use super::super::first_report::Judged;
+use super::*;
+use crate::log::logged;
+
+const NEVER_REPORTED: &str = "its harness has not reported its status since it started";
+/// How long a real program is waited for.
+const PATIENCE: Duration = Duration::from_secs(30);
+/// The conversation a resumed terminal is started on.
+const KEPT: &str = "kept";
+
+/// What a case does to a terminal.
+type Step = fn(&Silent);
+/// How a terminal is used before its harness reported anything, if it is.
+const USES: [(&str, Option<Step>); 3] = [
+    ("typed in", Some(|s| s.rt.write_person_input(s.pane().pane_id(), b"/exit").unwrap())),
+    ("its agent called", Some(|s| drop(s.calls(BoardCall::MidTurnCheck)))),
+    ("untouched", None),
+];
+
+/// A harness that asks for status reports or not, and reports a state only once that is typed to it
+/// ([`Silent::reports`]).
+#[derive(Default)]
+struct Mute {
+    never_asks: bool,
+    /// Its messages go in by a command of its own, and its board link is checked, as Codex's.
+    as_codex: bool,
+    /// It names its session itself, and writes it down where Codex does.
+    names_itself: bool,
+    /// The conversation each launch took up.
+    took_up: Mutex<Vec<Option<String>>>,
+}
+
+impl Harness for Mute {
+    fn id(&self) -> &'static str {
+        "mute"
+    }
+
+    fn meta(&self) -> cf_harness::HarnessMeta {
+        cf_harness::HarnessMeta {
+            capabilities: cf_harness::HarnessCapabilities { supports_mcp: true },
+            ..MockHarness("mute").meta()
+        }
+    }
+
+    fn flags(&self) -> &'static [Flag] {
+        &[]
+    }
+
+    fn board_link(&self) -> bool {
+        self.as_codex
+    }
+
+    fn session_scan(&self) -> Option<cf_harness::scan::SessionScan> {
+        self.names_itself.then(|| cf_harness::Codex.session_scan()).flatten()
+    }
+
+    fn launch(&self, member: &MemberLaunch<'_>) -> LaunchSpec {
+        self.took_up.lock().unwrap().push(match member.conversation {
+            Some(cf_harness::Conversation::TakeUp { name }) => Some(name.to_owned()),
+            _ => None,
+        });
+        let asks = if self.never_asks { "" } else { r"printf '\033]7501;?\007'" };
+        let script = format!(
+            r#"/bin/stty -echo
+            {asks}
+            while IFS= read -r state; do
+                case "$state" in
+                    idle | working | done | blocked | error | clear) printf '\033]7501;state=%s\007' "$state" ;;
+                esac
+            done"#
+        );
+        let mut spec = LaunchSpec {
+            program: "/bin/sh".to_owned(),
+            args: vec!["-c".to_owned(), script],
+            status: StatusSource { settle_ms: 0, first_turn_within_ms: 0, passive_permission_block: None },
+            conversation: if self.names_itself { Named::FromTheAgent } else { Named::AsAsked },
+            ..MockHarness("mute").launch(member)
+        };
+        if self.as_codex {
+            spec.door = DeliveryDoor::Command {
+                program: "cf4-test-not-installed".into(),
+                args: vec!["{session}".into(), "{line}".into()],
+                enter_after_ms: 300,
+                taken_within_ms: 30_000,
+            };
+        }
+        spec
+    }
+}
+
+/// One seat whose terminal the board started on a [`Mute`], and whoever answers for it.
+struct Silent {
+    rt: Arc<BoardRuntime>,
+    harness: Arc<Mute>,
+    project: cf_ledger::Project,
+    key: PaneKey,
+    _tmp: tempfile::TempDir,
+}
+
+impl Silent {
+    /// Started by the person, with nothing to read. A Chief, or a worker with its task under way.
+    async fn started(role: MemberRole, harness: Mute) -> Self {
+        Self::started_after(role, harness, |_, _| {}).await
+    }
+
+    /// The same, on the conversation it has.
+    async fn resumed(role: MemberRole) -> Self {
+        Self::started_after(role, Mute::default(), |rt, key| {
+            rt.board.ledger().conversation_set(key.member, key.task, "mute", KEPT, 1).unwrap();
+        })
+        .await
+    }
+
+    async fn started_after(role: MemberRole, harness: Mute, before: impl FnOnce(&BoardRuntime, PaneKey)) -> Self {
+        let tmp = tempfile::tempdir().unwrap();
+        let harness = Arc::new(harness);
+        let harnesses: Vec<Arc<dyn Harness>> = vec![Arc::new(MockHarness("mock")), harness.clone()];
+        let mut rt = make_runtime_with(tmp.path(), Arc::new(ManualClock::at(NOW)), harnesses);
+        // Room for a start that was long before now.
+        Arc::get_mut(&mut rt).unwrap().began = Instant::now() - Duration::from_secs(300);
+        let project = project_of(&rt, tmp.path(), "p");
+        let seat = member_on(&rt, &project, "seat", role, "mute", None);
+        let key = if seat.standing() {
+            PaneKey::own(seat.id)
+        } else {
+            let chief = member_on(&rt, &project, "chief", MemberRole::Chief, "mock", None);
+            let key = routed_task_on(&rt, &project, &seat);
+            rt.board.ledger().task_set_given_by(key.task.unwrap(), Some(chief.id)).unwrap();
+            key
+        };
+        before(&rt, key);
+        let silent = Self { rt, harness, project, key, _tmp: tmp };
+        silent.person(BoardCall::MemberStart { name: "seat".into() });
+        for waiting in silent.rt.board.ledger().unread_for_member(key.member).unwrap() {
+            silent.rt.board.ledger().mark_read(&[waiting.id], 1).unwrap();
+        }
+        silent.asks().await;
+        silent
+    }
+
+    async fn asks(&self) {
+        if !self.harness.never_asks {
+            self.until("it asked", |s| s.pane().snapshot().status_asked_at.is_some()).await;
+        }
+    }
+
+    /// The same, with a message waiting.
+    async fn with_mail(role: MemberRole, harness: Mute) -> Self {
+        let silent = Self::started(role, harness).await;
+        silent.mail();
+        silent
+    }
+
+    fn mail(&self) -> i64 {
+        let message = cf_ledger::NewMessage {
+            project_id: self.project.id,
+            to: Party::Member(self.key.member),
+            from: Party::Person,
+            task_id: self.key.task,
+            kind: cf_proto::MessageKind::Note,
+            body: "Look at this.",
+            reply_to: None,
+            subject_member_id: None,
+        };
+        self.rt.board.ledger().message_add(&message, 1).unwrap().id
+    }
+
+    async fn until(&self, what: &str, holds: impl Fn(&Self) -> bool) {
+        let deadline = Instant::now() + PATIENCE;
+        while !holds(self) {
+            if Instant::now() >= deadline {
+                let slots = self.rt.slots();
+                let slot = &slots[&self.key];
+                panic!("not seen: {what} (start blocked: {:?}, {:?})", slot.start_blocked(), slot.start_error);
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+
+    #[track_caller]
+    fn person(&self, call: BoardCall) -> BoardReply {
+        self.rt.handle(None, Some("p"), None, None, call).unwrap()
+    }
+
+    /// A call from its own terminal.
+    #[track_caller]
+    fn calls(&self, call: BoardCall) -> BoardReply {
+        self.rt.handle(Some(&self.live(|live| live.grant.clone())), None, None, None, call).unwrap()
+    }
+
+    #[track_caller]
+    fn live<T>(&self, look: impl FnOnce(&mut LivePane) -> T) -> T {
+        look(self.rt.slots().get_mut(&self.key).unwrap().live.as_mut().unwrap())
+    }
+
+    fn pane(&self) -> Arc<PaneHandle> {
+        self.rt.panes.get(&self.live(|live| live.pane_id.clone())).unwrap()
+    }
+
+    /// Its harness reports `state`, and its watcher heard it.
+    async fn reports(&self, state: &str) {
+        self.pane().write_input(format!("\n{state}\n").as_bytes()).unwrap();
+        self.until(state, |s| s.live(|live| live.telling.unreported_since().is_none())).await;
+    }
+
+    fn start(&self) -> u64 {
+        self.live(|live| live.telling.unreported_since()).unwrap()
+    }
+
+    fn asked(&self) -> u64 {
+        self.rt.uptime_at(self.pane().snapshot().status_asked_at.unwrap()).as_u64()
+    }
+
+    /// Judged at `at`, and not ended.
+    #[track_caller]
+    fn judged_at(&self, at: u64) {
+        self.with_the_turn(|| assert_eq!(self.rt.judge_first_reports(UptimeMs::from_raw(at)), []));
+    }
+
+    /// The one start again it may be given is spent.
+    fn restarted_before(self) -> Self {
+        self.rt.slots().get_mut(&self.key).unwrap().unreported_restart_spent = true;
+        self
+    }
+
+    /// A whole pass, made at `at`.
+    fn pass_at(&self, at: u64) {
+        self.with_the_turn(|| self.rt.deliver_at(UptimeMs::from_raw(at)));
+    }
+
+    /// Makes `pass` again, as the board does, for as long as another thread had the board's turn.
+    fn with_the_turn(&self, pass: impl Fn()) {
+        let contended = &self.rt.turn_contended;
+        loop {
+            contended.store(false, std::sync::atomic::Ordering::Release);
+            pass();
+            if !contended.load(std::sync::atomic::Ordering::Acquire) {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    /// The terminal that runs, if any.
+    fn running(&self) -> Option<String> {
+        self.rt.slots().get(&self.key)?.live.as_ref().map(|live| live.pane_id.clone())
+    }
+
+    /// Every pass that comes, until another terminal than `was` runs there and has asked.
+    async fn started_again(&self, was: &PaneHandle) {
+        self.until("another terminal", |s| {
+            s.rt.deliver();
+            s.running().is_some_and(|id| id != was.pane_id())
+        })
+        .await;
+        assert!(!was.snapshot().alive);
+        self.asks().await;
+    }
+
+    /// The conversation each start took up, the person's first.
+    fn starts(&self) -> Vec<Option<String>> {
+        self.harness.took_up.lock().unwrap().clone()
+    }
+
+    fn unread(&self) -> usize {
+        self.rt.board.ledger().unread_for_member(self.key.member).unwrap().len()
+    }
+
+    /// `pane` is left running and given up on, and whoever answers for it has been told so
+    /// `times` in all.
+    #[track_caller]
+    fn given_up(&self, pane: &PaneHandle, times: usize, why: &str) {
+        assert!(self.running().as_deref() == Some(pane.pane_id()) && pane.snapshot().alive, "{why}");
+        let told = self.told();
+        assert_eq!((self.held(), told.len()), (Some(Hold::NeverReported), times), "{why}: {told:?}");
+        assert!(told.iter().all(|told| told.contains(NEVER_REPORTED)), "{why}: {told:?}");
+    }
+
+    fn held(&self) -> Option<Hold> {
+        self.live(|live| live.telling.held(self.rt.uptime_ms().as_u64(), Some(1)))
+    }
+
+    /// How long a pass made at `at` lets the board sleep.
+    fn sleeps(&self, at: u64) -> Option<u64> {
+        let made = Instant::now();
+        let until = self.rt.next_delivery_deadline(UptimeMs::from_raw(at), made)?;
+        Some(u64::try_from(until.duration_since(made).as_millis()).unwrap())
+    }
+
+    /// What whoever answers for the seat was told by the board.
+    fn told(&self) -> Vec<String> {
+        let ledger = self.rt.board.ledger();
+        let unread = match self.key.task {
+            None => ledger.unread_for_person(self.project.id).unwrap(),
+            Some(_) => ledger.unread_for_member(ledger.chief(self.project.id).unwrap().unwrap().id).unwrap(),
+        };
+        unread.into_iter().map(|message| message.body).collect()
+    }
+
+    fn conversation(&self) -> Option<String> {
+        let kept = self.rt.board.ledger().conversation_of(self.key.member, self.key.task).unwrap();
+        kept.map(|(_, name)| name)
+    }
+
+    /// Why it is not getting on, as `viewer` is shown it: of the seat, and of each terminal of it.
+    fn shown_held(&self, viewer: Viewer) -> (Option<String>, Vec<Option<String>>) {
+        let seat = self.rt.board.ledger().member(self.key.member).unwrap().unwrap();
+        let view = self.rt.member_view(&seat, viewer).unwrap();
+        (view.held, view.terminals.into_iter().map(|one| one.held).collect())
+    }
+
+    /// Its harness ends by itself, and the board has looked at that.
+    async fn ends_by_itself(&self) {
+        let pane = self.pane();
+        // The end of its input ends the program.
+        pane.write_input(b"\n\x04").unwrap();
+        self.until("its end", |s| s.running().as_deref() != Some(pane.pane_id())).await;
+        for _ in 0..3 {
+            self.rt.deliver();
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
+
+    fn untouched(&self) -> bool {
+        self.live(|live| {
+            !live.used() && live.ends_with_nothing_cut(UptimeMs::from_raw(live.telling.unreported_since().unwrap()))
+        })
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn one_started_again_before_is_told_of_once_and_reads_after_a_late_idle() {
+    let s = Silent::with_mail(MemberRole::Chief, Mute::default()).await.restarted_before();
+    let due = s.asked() + 60_000;
+    assert_eq!(s.sleeps(due - 1), Some(1));
+    assert_eq!(logged(|| s.judged_at(due - 1)), Vec::<String>::new());
+    assert_eq!((s.held(), s.told(), s.conversation()), (Some(Hold::Starting), vec![], None));
+
+    let logged = logged(|| {
+        for at in [due, due + 1, due + HOUR_MS] {
+            s.judged_at(at);
+            s.rt.deliver();
+        }
+    });
+    let warned: Vec<_> = logged.iter().filter(|line| line.contains("harness has reported no status")).collect();
+    let [warned] = warned[..] else { panic!("{logged:?}") };
+    for part in ["WARN", "harness=mute", "asked_ms_ago=60000", "questions=1", "replies_dropped=0", "touched=false"] {
+        assert!(warned.contains(part), "{part}: {warned}");
+    }
+    assert_eq!(s.held(), Some(Hold::NeverReported));
+    let told = s.told();
+    assert_eq!(told.len(), 1, "{told:?}");
+    assert!(told[0].contains(NEVER_REPORTED) && told[0].contains("cf4 team stop seat"), "{told:?}");
+    // It is left running, nothing was typed into it, and no clock wakes the board for it.
+    assert!(s.pane().snapshot().alive);
+    assert_eq!(s.live(|live| live.telling.told()), (None, 0));
+    assert_eq!((s.sleeps(due), s.sleeps(due + HOUR_MS)), (None, None));
+    // The person is shown why, and where to look.
+    let member = s.rt.board.ledger().member(s.key.member).unwrap().unwrap();
+    let held = s.rt.member_view(&member, Viewer::Person).unwrap().held.unwrap();
+    assert!(held.contains(NEVER_REPORTED) && held.contains("cf4 screen seat"), "{held}");
+
+    // Its harness reports after all: it is told what waits, and its read resolves the alert.
+    s.reports("idle").await;
+    assert_ne!(s.held(), Some(Hold::NeverReported));
+    s.rt.deliver();
+    assert!(s.live(|live| live.telling.told().0.is_some()));
+    s.calls(BoardCall::Inbox);
+    let told = s.told();
+    assert_eq!(told.len(), 2, "{told:?}");
+    assert!(told[1].contains("The earlier alert is resolved."), "{told:?}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn one_that_never_asked_is_told_of_three_minutes_after_its_start() {
+    let s = Silent::with_mail(MemberRole::Chief, Mute { never_asks: true, ..Mute::default() }).await;
+    let start = s.start();
+    assert_eq!((s.sleeps(start), s.sleeps(start + 60_000)), (Some(60_000), Some(120_000)));
+    s.judged_at(start + 179_999);
+    assert_eq!((s.held(), s.told()), (Some(Hold::Starting), vec![]));
+    s.judged_at(start + 180_000);
+    assert_eq!((s.held(), s.told().len()), (Some(Hold::NeverReported), 1));
+    assert_eq!(s.sleeps(start + 180_000), None);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn with_nothing_unread_only_a_task_under_way_waits_for_it() {
+    let s = Silent::started(MemberRole::Worker, Mute::default()).await.restarted_before();
+    let due = s.asked() + 60_000;
+    for at in [due, due + 1, due + HOUR_MS] {
+        s.judged_at(at);
+    }
+    let told = s.told();
+    assert_eq!(told.len(), 1, "{told:?}");
+    assert!(told[0].contains(&format!("cannot be sent messages: {NEVER_REPORTED}")), "{told:?}");
+    let (held, terminals) = s.shown_held(Viewer::Person);
+    assert!(held.as_ref().is_some_and(|held| held.contains(NEVER_REPORTED)), "{held:?}");
+    assert_eq!(terminals, [held]);
+
+    // One not started again yet is, and is written a line that has it read its task.
+    let s = Silent::started(MemberRole::Worker, Mute::default()).await;
+    let first = s.pane();
+    s.pass_at(s.asked() + 60_000);
+    s.started_again(&first).await;
+    assert_eq!((s.starts().len(), s.unread(), s.told()), (2, 1, vec![]));
+
+    // Nothing waits for a Chief or a Counsel with nothing unread, until something is written to it.
+    for role in [MemberRole::Chief, MemberRole::Counsel] {
+        let s = Silent::resumed(role).await;
+        let (first, due) = (s.pane(), s.asked() + 60_000);
+        s.pass_at(due + HOUR_MS);
+        assert_eq!((s.running().as_deref(), s.told()), (Some(first.pane_id()), vec![]));
+        assert_eq!((s.held(), s.sleeps(due)), (Some(Hold::Starting), None));
+        s.mail();
+        s.pass_at(due + HOUR_MS);
+        s.started_again(&first).await;
+        assert_eq!((s.starts(), s.told()), (vec![Some(KEPT.to_owned()); 2], vec![]));
+    }
+}
+
+/// What the alert says is on the board as well for as long as it is so, whatever is unread.
+#[tokio::test(flavor = "multi_thread")]
+async fn one_given_up_on_is_shown_to_be_with_nothing_unread_until_it_reports() {
+    // A report that it has no state to show is one too.
+    for (role, report) in
+        [MemberRole::Worker, MemberRole::Chief].into_iter().flat_map(|role| [(role, "idle"), (role, "clear")])
+    {
+        let s = Silent::with_mail(role, Mute::default()).await.restarted_before();
+        assert_eq!(s.shown_held(Viewer::Person).0, Some(Hold::Starting.reason().to_owned()));
+        s.judged_at(s.asked() + 60_000);
+        for unread in [1, 0] {
+            assert_eq!(s.unread(), unread);
+            let screen = if role == MemberRole::Worker { "cf4 screen seat T-1" } else { "cf4 screen seat" };
+            for (viewer, look) in [
+                (Viewer::Person, format!("see: {screen}")),
+                (Viewer::Member, "only the user can inspect the terminal".to_owned()),
+            ] {
+                let held = Some(format!("{NEVER_REPORTED}; {look}"));
+                assert_eq!(s.shown_held(viewer), (held.clone(), vec![held]), "{role:?}, {unread} unread");
+            }
+            // Read by its agent all the same, in a turn of the person's.
+            s.calls(BoardCall::Inbox);
+        }
+        s.reports(report).await;
+        s.judged_at(s.asked() + HOUR_MS);
+        assert_eq!(s.shown_held(Viewer::Person), (None, vec![None]), "{role:?}, {report}");
+    }
+
+    // One nobody waits for is not given up on, and nothing is said of it.
+    let s = Silent::started(MemberRole::Chief, Mute::default()).await;
+    s.judged_at(s.asked() + HOUR_MS);
+    assert_eq!(s.shown_held(Viewer::Person), (None, vec![None]));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_board_link_still_pending_does_not_keep_the_alert_back() {
+    let s = Silent::with_mail(MemberRole::Chief, Mute { as_codex: true, ..Mute::default() }).await;
+    let (first, due) = (s.pane(), s.asked() + 60_000);
+    assert_eq!(s.sleeps(due - 1), Some(1));
+    s.pass_at(due);
+    s.started_again(&first).await;
+    let again = s.pane();
+    s.pass_at(s.asked() + 60_000);
+    s.live(|live| assert_eq!(live.link.as_ref().unwrap().state, member_link::LinkState::Pending));
+    s.given_up(&again, 1, "its link is pending");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn one_that_ever_reported_anything_is_never_judged() {
+    let mut runs = tokio::task::JoinSet::new();
+    for state in ["idle", "done", "working", "blocked", "error", "a fallback", "clear"] {
+        runs.spawn(async move {
+            let s = Silent::with_mail(MemberRole::Chief, Mute::default()).await.restarted_before();
+            let (start, asked) = (s.start(), s.asked());
+            if state == "a fallback" {
+                let record = cf_proto::Osc7501Record {
+                    state: ProgramState::Working,
+                    kind: None,
+                    app: None,
+                    id: None,
+                    progress: None,
+                    msg: None,
+                    blocked_seq: None,
+                };
+                assert!(s.pane().inject_fallback_status(record));
+            } else {
+                s.reports(state).await;
+            }
+            for at in [asked + 60_000, start + 180_000, start + HOUR_MS] {
+                s.judged_at(at);
+                assert_ne!(s.held(), Some(Hold::NeverReported), "{state}");
+                let told = s.told();
+                assert!(!told.iter().any(|body| body.contains(NEVER_REPORTED)), "{state}: {told:?}");
+            }
+            // Only one that got as far as its prompt may be started again for its next silence.
+            let spent = s.rt.slots()[&s.key].unreported_restart_spent;
+            assert_eq!(spent, !["idle", "done"].contains(&state), "{state}");
+        });
+    }
+    while let Some(run) = runs.join_next().await {
+        run.unwrap();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn one_that_starts_slowly_is_given_its_minute_from_when_it_asked() {
+    let s = Silent::with_mail(MemberRole::Chief, Mute::default()).await;
+    // It asked 100 s after its start: late, and well within what is waited for.
+    let asked = s.asked();
+    s.live(|live| live.telling = Telling::new(Way::Typed { enter_after_ms: 250 }, 0, asked - 100_000));
+    for at in [asked, asked + 59_999] {
+        s.judged_at(at);
+        assert_eq!((s.held(), s.told()), (Some(Hold::Starting), vec![]));
+    }
+    s.reports("idle").await;
+    s.judged_at(asked + HOUR_MS);
+    assert_ne!(s.held(), Some(Hold::NeverReported));
+    assert_eq!(s.told(), Vec::<String>::new());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_fresh_chief_the_person_wrote_in_keeps_its_conversation_over_a_stop_and_start() {
+    let s = Silent::started(MemberRole::Chief, Mute::default()).await;
+    let name = s.live(|live| live.to_keep.as_ref().unwrap().2.clone());
+    let due = s.asked() + 60_000;
+    s.rt.write_person_input(s.pane().pane_id(), b"hello\r").unwrap();
+    s.judged_at(due - 1);
+    assert_eq!(s.conversation(), None);
+    let logged = logged(|| {
+        s.judged_at(due);
+        s.judged_at(due + HOUR_MS);
+    });
+    assert_eq!(logged.len(), 1, "{logged:?}");
+    assert!(logged[0].contains("touched=true") && logged[0].contains("conversation kept"), "{logged:?}");
+    // Nothing waits for it: nobody is told, and it is not held.
+    assert_eq!((s.conversation(), s.told()), (Some(name.clone()), vec![]));
+    assert_eq!(s.held(), Some(Hold::Starting));
+
+    s.person(BoardCall::MemberStop { name: "seat".into() });
+    s.person(BoardCall::MemberStart { name: "seat".into() });
+    assert_eq!(s.starts(), [None, Some(name)]);
+}
+
+/// One used there came up on its conversation, whatever it reported: its own end leaves it that
+/// one. One nobody used may not have been able to take it up, and begins anew as ever.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_resumed_one_that_ends_by_itself_keeps_its_conversation_where_it_was_used() {
+    let blind = |rt: &BoardRuntime, key: PaneKey| {
+        let (ledger, task) = (rt.board.ledger(), key.task.unwrap());
+        ledger.task_set_blind(task, true).unwrap();
+        ledger.conversation_set(key.member, key.task, "mute", KEPT, 1).unwrap();
+        let project = ledger.member(key.member).unwrap().unwrap().project_id;
+        ledger.blind_session_mark(project, key.member, task, "mute", KEPT).unwrap();
+    };
+    let kept = || Some(KEPT.to_owned());
+    for (case, is_used) in USES {
+        // Ended before its first report was overdue, and after.
+        for overdue in [false, true] {
+            for (seat, s) in [
+                ("chief", Silent::resumed(MemberRole::Chief).await),
+                ("worker", Silent::resumed(MemberRole::Worker).await.restarted_before()),
+                ("blind", Silent::started_after(MemberRole::Worker, Mute::default(), blind).await.restarted_before()),
+            ] {
+                let why = format!("{seat}, {case}, overdue: {overdue}");
+                if let Some(used) = is_used {
+                    used(&s);
+                }
+                if overdue {
+                    s.judged_at(s.asked() + 60_000);
+                }
+                s.ends_by_itself().await;
+                if is_used.is_none() {
+                    assert_eq!(s.starts(), [kept(), None], "{why}");
+                    continue;
+                }
+                assert_eq!((s.conversation(), s.starts()), (kept(), vec![kept()]), "{why}");
+                let held = s.shown_held(Viewer::Person).0.unwrap_or_default();
+                assert!(!held.contains(ENDED_AS_IT_STARTED), "{why}: {held}");
+                s.person(BoardCall::MemberStart { name: "seat".into() });
+                assert_eq!(s.starts(), [kept(), kept()], "{why}");
+            }
+        }
+    }
+}
+
+/// A new conversation is one to come back to from its first use on, however soon after that its
+/// harness ends.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_fresh_one_used_and_over_before_its_report_is_due_keeps_its_conversation() {
+    let blind = |rt: &BoardRuntime, key: PaneKey| rt.board.ledger().task_set_blind(key.task.unwrap(), true).unwrap();
+    for (case, is_used) in USES {
+        for (seat, s) in [
+            ("chief", Silent::started(MemberRole::Chief, Mute::default()).await),
+            ("worker", Silent::started(MemberRole::Worker, Mute::default()).await),
+            ("blind", Silent::started_after(MemberRole::Worker, Mute::default(), blind).await),
+        ] {
+            let why = format!("{seat}, {case}");
+            let new = s.live(|live| live.to_keep.as_ref().unwrap().2.clone());
+            if let Some(used) = is_used {
+                used(&s);
+            }
+            assert_eq!(s.conversation(), None, "{why}");
+            s.ends_by_itself().await;
+            let kept = is_used.map(|_| new);
+            assert_eq!((s.conversation(), s.starts()), (kept.clone(), vec![None]), "{why}");
+            s.person(BoardCall::MemberStart { name: "seat".into() });
+            assert_eq!(s.starts(), [None, kept], "{why}");
+        }
+    }
+}
+
+/// A harness that names its session itself, and whose agent did not say the name yet: it is looked
+/// for on disk, as a report of its prompt would have had it.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_session_of_one_that_names_it_itself_is_looked_for_once() {
+    // The day before the session on disk was begun.
+    let launched = EpochMs::from_raw(1_797_292_800_000);
+    for waits in [false, true] {
+        let s = Silent::started(MemberRole::Chief, Mute { names_itself: true, ..Mute::default() }).await;
+        s.live(|live| {
+            assert!(live.to_keep.is_none() && live.named_by_the_agent.is_some());
+            live.launched_at_ms = launched;
+        });
+        s.rt.write_person_input(s.pane().pane_id(), b"hello\r").unwrap();
+        sessions::codex_thread_proof::write_rollout(s._tmp.path(), "scanned", &s.project.dir, r#","source":"cli""#);
+        if waits {
+            s.mail();
+        }
+        let due = s.asked() + 60_000;
+        let logged = logged(|| {
+            for at in [due - 1, due, due + 1, due + HOUR_MS] {
+                s.judged_at(at);
+            }
+        });
+        let action = if waits { "left running, alert" } else { "left running" };
+        let warned: Vec<_> = logged.iter().filter(|line| line.contains("harness has reported no status")).collect();
+        assert!(warned.len() == 1 && warned[0].contains(action), "{logged:?}");
+        assert_eq!(s.told().len(), usize::from(waits));
+        s.until("its session", |s| s.conversation().is_some()).await;
+        s.person(BoardCall::MemberStop { name: "seat".into() });
+        s.person(BoardCall::MemberStart { name: "seat".into() });
+        assert_eq!(s.starts(), [None, Some("scanned".to_owned())]);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_first_call_from_one_overdue_has_its_conversation_kept_at_once() {
+    let s = Silent::started(MemberRole::Chief, Mute { never_asks: true, ..Mute::default() }).await;
+    // It started when this host began, five minutes ago.
+    s.live(|live| live.telling = Telling::new(Way::Typed { enter_after_ms: 250 }, 0, 0));
+    let woken = || async { tokio::time::timeout(Duration::from_millis(20), s.rt.wake.notified()).await.is_ok() };
+    woken().await;
+    s.rt.deliver();
+    assert_eq!((woken().await, s.conversation()), (false, None));
+    s.calls(BoardCall::MidTurnCheck);
+    assert!(woken().await);
+    s.rt.deliver();
+    assert!(s.conversation().is_some());
+    s.calls(BoardCall::MidTurnCheck);
+    assert!(!woken().await);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn only_what_uses_a_terminal_keeps_it_from_being_ended_before_its_first_prompt() {
+    let news = || BoardCall::TeamNews { told: None, compacted: false, role_given: false };
+    for (role, used) in [(MemberRole::Chief, news()), (MemberRole::Worker, BoardCall::MidTurnCheck)] {
+        let s = Silent::started(role, Mute::default()).await;
+        assert!(s.untouched());
+        // What its harness does as a session starts, and what a window does by itself.
+        s.calls(BoardCall::Started);
+        s.calls(BoardCall::RoleBrief);
+        let pane = s.pane();
+        s.rt.write_person_input(pane.pane_id(), b"\x1b[I").unwrap();
+        s.rt.resize_pane(pane.pane_id(), 100, 30).unwrap();
+        assert!(s.untouched());
+        // It is started again for all that.
+        s.mail();
+        s.pass_at(s.asked() + 60_000);
+        s.started_again(&pane).await;
+        assert!(s.untouched());
+        s.calls(used);
+        assert!(!s.untouched());
+        // A desktop call comes in by a door of its own.
+        s.live(|live| live.called_board = false);
+        let pass = s.live(|live| live.grant.clone());
+        s.rt.resolve_desktop_call_init(&pass, None, &BoardCall::DesktopStatus).unwrap();
+        assert!(!s.untouched());
+
+        // Any key of the person's, a read, or a delivery under way.
+        for touch in [
+            (|live| live.had_person_input = true) as fn(&mut LivePane),
+            |live| live.has_read = true,
+            |live| live.set_command_running(true),
+        ] {
+            s.live(|live| live.called_board = false);
+            assert!(s.untouched());
+            s.live(touch);
+            assert!(!s.untouched());
+            s.live(|live| {
+                (live.had_person_input, live.has_read) = (false, false);
+                live.set_command_running(false);
+            });
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn one_nobody_used_is_started_again_once_on_its_conversation_and_reads_its_message() {
+    let s = Silent::resumed(MemberRole::Worker).await;
+    s.mail();
+    // What its first read is to tell, and its line said, is still to be told.
+    let its = cf_process::identity::Identity { pid: 7, unique: 7, starter: 1, version: 1, forker_version: 0 };
+    let left = LeftAlone::of(its);
+    let said = || s.rt.left_alone_said.lock().unwrap().get(&s.key.member).is_some_and(|said| said.contains(&(7, 1)));
+    s.rt.left_alone_said(s.key.member, &[left]);
+    assert!(said());
+    s.live(|live| {
+        live.ended_at_start = vec!["node (12)".into()];
+        live.cut_turn_at_start = Some("a turn was cut".into());
+        live.left_alone_newly = vec![left];
+    });
+    let (first, due) = (s.pane(), s.asked() + 60_000);
+    let logged = logged(|| {
+        s.pass_at(due - 100);
+        assert_eq!(s.running().as_deref(), Some(first.pane_id()));
+        s.pass_at(due);
+    });
+    let warned: Vec<_> = logged.iter().filter(|line| line.contains("harness has reported no status")).collect();
+    let [warned] = warned[..] else { panic!("{logged:?}") };
+    for part in ["WARN", "harness=mute", "asked_ms_ago=60000", "touched=false", "restarting once"] {
+        assert!(warned.contains(part), "{part}: {warned}");
+    }
+    // Before the next start, which forgets what runs no more.
+    assert!(!said());
+    s.started_again(&first).await;
+    assert_eq!((s.starts(), s.told()), (vec![Some(KEPT.to_owned()); 2], vec![]));
+
+    s.reports("idle").await;
+    s.rt.deliver();
+    let read = format!("{:?}", s.calls(BoardCall::Inbox));
+    for part in ["Look at this.", "node (12)", "a turn was cut"] {
+        assert!(read.contains(part), "{part}: {read}");
+    }
+    // It got as far as its prompt: the next loss may have it started again.
+    assert!(!s.rt.slots()[&s.key].unreported_restart_spent);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn one_that_stays_silent_again_is_left_running_and_no_stop_and_start_has_it_started_a_third_time() {
+    let s = Silent::resumed(MemberRole::Chief).await;
+    s.mail();
+    let first = s.pane();
+    s.pass_at(s.asked() + 60_000);
+    s.started_again(&first).await;
+    let second = s.pane();
+    let due = s.asked() + 60_000;
+    s.pass_at(due - 1);
+    assert_eq!((s.held(), s.told()), (Some(Hold::Starting), vec![]));
+    for at in [due, due + 1, due + HOUR_MS] {
+        s.pass_at(at);
+        s.given_up(&second, 1, "started again already");
+    }
+
+    // The person did as the alert says, and is told once that it came to nothing.
+    s.person(BoardCall::MemberStop { name: "seat".into() });
+    s.person(BoardCall::MemberStart { name: "seat".into() });
+    s.asks().await;
+    let third = s.pane();
+    let due = s.asked() + 60_000;
+    for at in [due, due + HOUR_MS] {
+        s.pass_at(at);
+        s.given_up(&third, 2, "the person's own start");
+    }
+    assert_eq!(s.starts(), vec![Some(KEPT.to_owned()); 3]);
+
+    s.reports("idle").await;
+    s.rt.deliver();
+    assert!(format!("{:?}", s.calls(BoardCall::Inbox)).contains("Look at this."));
+    let told = s.told();
+    assert_eq!(told.len(), 3, "{told:?}");
+    assert!(told[2].contains("The earlier alert is resolved."), "{told:?}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_fresh_task_starts_new_and_a_blind_one_goes_back_to_its_own_proven_session_alone() {
+    let blind = |proven: bool| {
+        move |rt: &BoardRuntime, key: PaneKey| {
+            let (ledger, task) = (rt.board.ledger(), key.task.unwrap());
+            ledger.task_set_blind(task, true).unwrap();
+            ledger.conversation_set(key.member, key.task, "mute", KEPT, 1).unwrap();
+            if proven {
+                let project = ledger.member(key.member).unwrap().unwrap().project_id;
+                ledger.blind_session_mark(project, key.member, task, "mute", KEPT).unwrap();
+            }
+        }
+    };
+    let role = MemberRole::Worker;
+    for (s, takes_up) in [
+        (Silent::started(role, Mute::default()).await, None),
+        (Silent::started_after(role, Mute::default(), blind(false)).await, None),
+        (Silent::started_after(role, Mute::default(), blind(true)).await, Some(KEPT.to_owned())),
+    ] {
+        s.mail();
+        let first = s.pane();
+        s.pass_at(s.asked() + 60_000);
+        s.started_again(&first).await;
+        assert_eq!(s.starts(), vec![takes_up; 2]);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn one_in_use_or_about_to_change_is_never_ended() {
+    let cases: [(&str, Step); 6] = [
+        ("the person typed", |s| s.rt.write_person_input(s.pane().pane_id(), b"h").unwrap()),
+        ("its hook asked in its turn", |s| drop(s.calls(BoardCall::MidTurnCheck))),
+        ("a turn began", |s| {
+            s.calls(BoardCall::TeamNews { told: None, compacted: false, role_given: false });
+        }),
+        ("it read, and more came", |s| {
+            s.calls(BoardCall::Inbox);
+            s.mail();
+        }),
+        ("a Switch waits", |s| {
+            s.person(BoardCall::MemberSwitch {
+                name: "seat".into(),
+                harness: "mock".into(),
+                model: None,
+                effort: None,
+                read: None,
+                now: false,
+                skip_history: true,
+            });
+        }),
+        ("a change waits", |s| s.rt.slots().get_mut(&s.key).unwrap().change_at_rest = true),
+    ];
+    for (case, happens) in cases {
+        let s = Silent::with_mail(MemberRole::Chief, Mute::default()).await;
+        let (first, due) = (s.pane(), s.asked() + 60_000);
+        happens(&s);
+        for at in [due, due + HOUR_MS] {
+            s.pass_at(at);
+            s.given_up(&first, 1, case);
+        }
+        assert_eq!(s.starts().len(), 1, "{case}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn one_whose_input_is_held_is_let_be_until_it_is_free() {
+    let s = Silent::with_mail(MemberRole::Chief, Mute::default()).await;
+    let (first, due) = (s.pane(), s.asked() + 60_000);
+    let gate = s.rt.input_owner.gate(first.pane_id());
+    {
+        let _held = gate.lock().unwrap();
+        s.rt.deliver_at(UptimeMs::from_raw(due));
+        assert_eq!((s.running().as_deref(), s.told()), (Some(first.pane_id()), vec![]));
+        // Looked at again in a moment.
+        assert!(s.sleeps(due).unwrap() <= 100);
+    }
+    s.pass_at(due);
+    s.started_again(&first).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_report_that_races_the_restart_wins() {
+    let s = Silent::with_mail(MemberRole::Chief, Mute::default()).await;
+    let (first, due) = (s.pane(), s.asked() + 60_000);
+    {
+        // Its terminal has the report, and its watcher waits for the board's turn to take it.
+        let _turn = s.rt.turn.lock().unwrap();
+        first.write_input(b"\nidle\n").unwrap();
+        let deadline = Instant::now() + PATIENCE;
+        while !first.snapshot().status_seen {
+            assert!(Instant::now() < deadline, "the report was not seen");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(s.live(|live| live.telling.unreported_since().is_some()));
+        assert!(matches!(s.rt.judge_first_report(s.key, first.pane_id(), UptimeMs::from_raw(due)), Judged::LetBe));
+    }
+    s.pass_at(due);
+    assert_eq!((s.running().as_deref(), s.told()), (Some(first.pane_id()), vec![]));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn one_of_a_member_kept_from_starting_is_left_alone_until_that_is_over() {
+    let cases: [(&str, Step, Step); 3] = [
+        ("paused", |s| s.rt.set_paused(s.project.id, true), |s| s.rt.set_paused(s.project.id, false)),
+        (
+            "stopped",
+            |s| s.rt.board.ledger().member_set_stopped(s.key.member, true).unwrap(),
+            |s| s.rt.board.ledger().member_set_stopped(s.key.member, false).unwrap(),
+        ),
+        (
+            "resting",
+            |s| s.rt.board.ledger().member_cooldown_set(s.key.member, NOW + 5_000, "errors").unwrap(),
+            |s| s.rt.board.ledger().member_cooldown_clear(s.key.member).unwrap(),
+        ),
+    ];
+    for (case, begins, ends) in cases {
+        let s = Silent::with_mail(MemberRole::Chief, Mute::default()).await;
+        let (first, due) = (s.pane(), s.asked() + 60_000);
+        begins(&s);
+        s.pass_at(due);
+        assert_eq!((s.running().as_deref(), s.told()), (Some(first.pane_id()), vec![]), "{case}");
+        // The end of a rest is waited for by the clock. What ends the others wakes the board.
+        assert_eq!(s.sleeps(due).is_some_and(|ms| ms <= 5_100), case == "resting", "{case}");
+        ends(&s);
+        s.pass_at(due);
+        s.started_again(&first).await;
+        assert_eq!(s.starts().len(), 2, "{case}");
+    }
+
+    let s = Silent::with_mail(MemberRole::Chief, Mute::default()).await;
+    s.rt.closing.store(true, std::sync::atomic::Ordering::SeqCst);
+    s.judged_at(s.asked() + 60_000);
+    assert!(s.pane().snapshot().alive);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn nothing_is_started_beside_one_whose_end_is_not_confirmed() {
+    let s = Silent::with_mail(MemberRole::Chief, Mute::default()).await;
+    let first = s.pane();
+    let taken = s.rt.judge_first_reports(UptimeMs::from_raw(s.asked() + 60_000));
+    let [run] = &taken[..] else { panic!("{taken:?}") };
+    // Taken and not ended yet, then looked at and not seen to be gone: its program runs on.
+    for looked_at in [false, true] {
+        if looked_at {
+            s.rt.stop_guard_end(s.key, &run.pane_id, run.run_gen, false);
+        }
+        for _ in 0..3 {
+            s.rt.deliver();
+        }
+        assert_eq!((s.running(), s.starts().len(), s.unread()), (None, 1, 1));
+        assert!(s.rt.start_blocked(s.key).is_some() && first.snapshot().alive);
+    }
+    // Only its end, confirmed, has it started again.
+    assert!(s.rt.end_to_start_again(run));
+    s.started_again(&first).await;
+    assert_eq!(s.starts().len(), 2);
+}

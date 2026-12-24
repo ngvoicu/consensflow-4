@@ -1425,6 +1425,7 @@ impl Board {
         let unread = match (task.state, &task.result) {
             (TaskState::Queued, None) => text::Unread::Given,
             (TaskState::Queued, Some(_)) => text::Unread::SentBack,
+            _ if self.queue_of(member)?.is_empty() => text::Unread::Nothing,
             _ => text::Unread::Later,
         };
         let body = |r| {

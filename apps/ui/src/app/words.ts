@@ -627,6 +627,7 @@ const GAVE_UP: readonly string[] = [
   "harness has not picked up the queued message",
   "notified once, and that notice is not confirmed; nothing more is sent until it reads its inbox, or after a stop and start",
   "its harness's own delivery command could not be started",
+  "its harness has not reported its status since it started",
 ];
 
 /** Why the board gave up getting a member's unread messages to one of its terminals, when it did. */

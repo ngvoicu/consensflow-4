@@ -348,12 +348,13 @@ impl BoardRuntime {
     ) -> Result<Shown, BoardError> {
         let for_the_person = viewer.for_the_person();
         let has_place = self.has_place_for(member, key);
-        let (named, started_on, start_error, ended_unread, stopping, spent, held_on_close) = {
+        let (named, started_on, never_reported, start_error, ended_unread, stopping, spent, held_on_close) = {
             let slots = self.slots();
             let slot = slots.get(&key);
             (
                 slot.and_then(|s| s.live.as_ref().map(|live| live.pane_id.clone()).or_else(|| s.ended_pane.clone())),
                 slot.and_then(|s| s.live.as_ref().map(|live| live.started_on.0.clone())),
+                slot.is_some_and(|s| s.live.as_ref().is_some_and(|live| live.telling.never_reported())),
                 slot.and_then(|s| s.start_error.clone()),
                 slot.is_some_and(|s| s.ended_unread),
                 slot.is_some_and(says_its_stop),
@@ -381,6 +382,13 @@ impl BoardRuntime {
             None => why.to_owned(),
             Some(screen) if for_the_person => format!("{why}; {at}: {screen}"),
             Some(_) => format!("{why}; only the user can inspect the terminal"),
+        };
+        let reason = |why: Hold| {
+            if for_the_person {
+                why.reason()
+            } else {
+                why.reason_for_a_member()
+            }
         };
         let start_error = start_error.map(|why| {
             if !for_the_person {
@@ -436,8 +444,11 @@ impl BoardRuntime {
                 .to_owned(),
             )
         } else if unread == 0 {
-            if running || member.stopped || !has_place {
+            if member.stopped || !has_place {
                 None
+            } else if running {
+                // Nothing waits, and nothing could be told it if it did.
+                never_reported.then(|| look(reason(Hold::NeverReported), "see"))
             } else if let Some(why) = start_error {
                 Some(why)
             } else if stopping {
@@ -493,16 +504,10 @@ impl BoardRuntime {
                 .get(&key)
                 .and_then(|slot| slot.live.as_ref())
                 .map(|live| live.telling.held(self.uptime_ms().as_u64(), newest));
-            let reason = |why: Hold| {
-                if for_the_person {
-                    why.reason()
-                } else {
-                    why.reason_for_a_member()
-                }
-            };
             match from_pane {
                 Some(Some(
-                    why @ (Hold::Silent
+                    why @ (Hold::NeverReported
+                    | Hold::Silent
                     | Hold::ToldNotStarted
                     | Hold::ToldNotRead
                     | Hold::ScreenOpen

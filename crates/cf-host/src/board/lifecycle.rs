@@ -201,8 +201,8 @@ impl TerminalSlot {
         self.stop_guard.as_ref().map(|guard| guard.state.start_refusal())
     }
 
-    /// Whether nothing else is being done with this terminal that its recovery from a lost
-    /// board link would cross.
+    /// Whether nothing else is being done with this terminal that the board, ending it to start
+    /// it again by itself, would cross.
     pub(super) fn free_to_recover(&self) -> bool {
         self.start_blocked().is_none()
             && !self.ends_unconfirmed
@@ -621,6 +621,18 @@ impl BoardRuntime {
             }
             _ => false,
         }
+    }
+
+    /// Whether the board may start `key`'s terminal by itself as things stand: the host stays, no
+    /// end is awaited there, and `member` is neither stopped, paused, blocked nor resting, and has
+    /// work there.
+    pub(super) fn free_to_start(&self, member: &Member, key: PaneKey) -> bool {
+        !self.is_closing()
+            && self.start_blocked(key).is_none()
+            && !self.task_awaits_recovery(key)
+            && self.available_for_pane(member, key)
+            && self.has_place_for(member, key)
+            && !self.is_member_paused(member)
     }
 
     /// Ordinary delivery never starts a blocked member or crosses a pending transfer.
@@ -2142,19 +2154,12 @@ impl BoardRuntime {
                 }
             };
             self.next_unread(key)?;
-            if self.closing.load(std::sync::atomic::Ordering::SeqCst)
-                || self.start_blocked(key).is_some()
-                || self.task_awaits_recovery(key)
-                || (key.task.is_none() && !matches!(self.board.ledger().switch_of(key.member), Ok(None)))
-            {
+            if key.task.is_none() && !matches!(self.board.ledger().switch_of(key.member), Ok(None)) {
                 return None;
             }
             let member = self.board.ledger().member(key.member).ok().flatten()?;
-            (self.available_for_pane(&member, key)
-                && self.has_place_for(&member, key)
-                && !self.is_member_paused(&member)
-                && (recovery.is_none() || self.may_recover(&member, key)))
-            .then(|| (self.member_at(&member, key), recovery))
+            (self.free_to_start(&member, key) && (recovery.is_none() || self.may_recover(&member, key)))
+                .then(|| (self.member_at(&member, key), recovery))
         };
         // Claim start eligibility under a quick `self.turn.try_lock()` first so we NEVER race
         // with `ProjectResume` / `MemberStart` (which hold `self.turn` while starting members),
@@ -3303,6 +3308,7 @@ impl BoardRuntime {
                 has_read: false,
                 healthy_turns: 0,
                 had_person_input: false,
+                called_board: false,
                 started_on: (member.harness.clone(), runs),
                 seat,
                 supports_mcp,
@@ -3312,6 +3318,7 @@ impl BoardRuntime {
                 early_read: None,
                 submitted_after: None,
                 to_keep,
+                overdue_kept: false,
                 named_by_the_agent: (!is_blind_task && spec.conversation == Named::FromTheAgent && named)
                     .then(|| (of_task, member.harness.clone())),
                 session_slot: (!is_blind_task

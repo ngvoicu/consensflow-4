@@ -50,7 +50,10 @@ pub(crate) fn delete_settings_copies<'a>(
     launches_root: &Path,
     harnesses: impl Iterator<Item = &'a dyn cf_harness::Harness> + Clone,
 ) {
-    let folders = |of: &Path| std::fs::read_dir(of).into_iter().flatten().flatten().map(|entry| entry.path());
+    // Files lie among them too: a launch's Devin conversation is kept beside its folder.
+    let folders = |of: &Path| {
+        std::fs::read_dir(of).into_iter().flatten().flatten().map(|entry| entry.path()).filter(|path| path.is_dir())
+    };
     for launch_dir in folders(launches_root).flat_map(|project| folders(&project)) {
         harnesses.clone().filter_map(|harness| harness.settings_copy(&launch_dir)).for_each(|copy| delete_copy(&copy));
     }
@@ -514,6 +517,25 @@ mod tests {
             }
         }
         eprintln!("the longest role's agy rule (of {AGY_RULE_MOST}): {longest} bytes");
+    }
+
+    #[test]
+    fn a_file_among_the_launch_folders_is_passed_over_and_each_settings_copy_is_deleted() {
+        let tmp = tempfile::tempdir().unwrap();
+        let project = tmp.path().join("demo");
+        let copies = ["w1", "w2"].map(|launch| project.join(launch).join("devin-config.json"));
+        for copy in &copies {
+            write_file(copy, "{}").unwrap();
+        }
+        let strays = [tmp.path().join("stray"), project.join("w1.devin-conversation.json")];
+        for stray in &strays {
+            std::fs::write(stray, "kept").unwrap();
+        }
+        let harnesses: [&dyn cf_harness::Harness; 2] = [&cf_harness::Devin, &cf_harness::Claude];
+        let logged = crate::log::logged(|| delete_settings_copies(tmp.path(), harnesses.into_iter()));
+        assert_eq!(logged, Vec::<String>::new());
+        assert!(copies.iter().all(|copy| !copy.exists()));
+        assert!(strays.iter().all(|stray| stray.exists()));
     }
 
     #[cfg(unix)]

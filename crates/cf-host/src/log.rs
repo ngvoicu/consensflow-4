@@ -202,6 +202,32 @@ pub fn init(home: &Path, filter_spec: Option<&str>) -> io::Result<PathBuf> {
     Ok(path)
 }
 
+/// What `run` logs on this thread, one line for each event.
+#[cfg(test)]
+pub(crate) fn logged(run: impl FnOnce()) -> Vec<String> {
+    #[derive(Clone, Default)]
+    struct Kept(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+    impl io::Write for Kept {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner).write(bytes)
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+    let kept = Kept::default();
+    let writer = kept.clone();
+    let lines =
+        tracing::Dispatch::new(tracing_subscriber::fmt().with_ansi(false).with_writer(move || writer.clone()).finish());
+    // Beside a single listener, a line first reached by another test's thread is taken for one
+    // that nobody listens to, on every thread.
+    let _second_listener = tracing::Dispatch::new(tracing_subscriber::registry());
+    tracing::dispatcher::with_default(&lines, run);
+    let kept = kept.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    String::from_utf8_lossy(&kept).lines().map(str::to_owned).collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

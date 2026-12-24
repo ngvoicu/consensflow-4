@@ -4,7 +4,7 @@ import type { Coverage } from "../bindings/Coverage";
 import type { MemberView } from "../bindings/MemberView";
 import type { TaskView } from "../bindings/TaskView";
 import {
-  acceptedAs, asTerminal, blockedTimingWords, boardLinkWords, changeStarts, COLUMNS, coverageWords, heldBesideLink, limitWords, memberLine, memberNow,
+  acceptedAs, asTerminal, blockedTimingWords, boardLinkWords, changeStarts, COLUMNS, coverageWords, gaveUpWhy, heldBesideLink, limitWords, memberLine, memberNow,
   notRunningWords, pauseEndsMs, pendingSwitchWords, plain, restingCardWords, restingSlotWords,
   runsNow,
   stateWords, stoppedOrStartedBut, switchOutcomeWords, taskAge, taskRefusalWords, taskTerminalSlots, unsaid,
@@ -225,6 +225,15 @@ describe("what the window says of an accept and of a member it was asked to chan
     expect(stoppedOrStartedBut({ reply: "memberStopped", member: shown, all_ended: false })).toBe(
       "stopped, but some child processes could not be confirmed closed",
     );
+  });
+});
+
+describe("why the board gave up on a live terminal", () => {
+  it("is said for a harness that never reported, and not for one that is still starting", () => {
+    const never = "its harness has not reported its status since it started";
+    expect(gaveUpWhy(member({ held: never }))).toBe(never);
+    expect(gaveUpWhy(member({ held: `${never}; see: cf4 screen w1` }))).toBe(never);
+    expect(gaveUpWhy(member({ held: "waiting for harness to become ready" }))).toBeNull();
   });
 });
 

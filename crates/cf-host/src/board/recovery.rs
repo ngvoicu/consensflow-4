@@ -135,6 +135,13 @@ pub(super) struct LeftAlone {
     task_id: Option<i64>,
 }
 
+#[cfg(test)]
+impl LeftAlone {
+    pub(super) fn of(its: cf_process::identity::Identity) -> Self {
+        Self { its, task_id: None }
+    }
+}
+
 /// The member's line, of what was asked to end and is gone and of the rest.
 pub(super) fn said_line(ended: &[String], others: &[String]) -> Option<String> {
     let mut parts: Vec<String> = Vec::new();
@@ -1031,7 +1038,7 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let clock = Arc::new(cf_base::time::ManualClock::at(1));
         let rt = super::super::tests::make_runtime_with(tmp.path(), clock, Vec::new());
-        let left_alone = |unique, version| LeftAlone { its: identity(unique, version), task_id: None };
+        let left_alone = |unique, version| LeftAlone::of(identity(unique, version));
         let live = [identity(7, 1), identity(9, 1)];
         let gradle = || by(&[(Left::CouldNotBeEnded, &[9]), (Left::ByAHostsEnding, &[7])]);
 

@@ -833,10 +833,8 @@ impl BoardRuntime {
             // Its harness is up: the conversation it was started on is one to come back to.
             // Kept in the store (after dropping `slots`), for a host that comes after this one.
             if live.telling.idle_seen() {
-                if let Some((of_task, harness, name)) = live.to_keep.take() {
-                    let runs = &live.started_on.1;
-                    to_keep_record = Some((of_task, harness, name, runs.model.clone(), runs.effort.clone()));
-                }
+                slot.unreported_restart_spent = false;
+                to_keep_record = live.take_to_keep();
                 if !was_idle_seen {
                     discover = self.to_discover(live);
                 }
@@ -966,33 +964,8 @@ impl BoardRuntime {
         let desktop_rev = (turn_ended_row || completed.is_some())
             .then(|| self.desktop.fence_member(key.member, key.task, "turn ended"));
         // All ledger / board mutations run strictly outside `self.slots()` (canonical lock order).
-        if let Some((of_task, harness, name, model, effort)) = to_keep_record {
-            let ledger = self.board.ledger();
-            let now = self.board.now();
-            warn_err(
-                "conversation_set",
-                ledger.atomic(|| -> Result<(), cf_ledger::LedgerError> {
-                    // A session begun anew in its terminal (`/clear`), heard and written down
-                    // while this one waited for its first idle, is the one it is in: the one it
-                    // was started on does not take its place.
-                    if matches!(
-                        ledger.conversation_of(member_id, of_task)?,
-                        Some((on, now_in)) if on == harness && now_in != name
-                    ) {
-                        return Ok(());
-                    }
-                    ledger.conversation_set(member_id, of_task, &harness, &name, now)?;
-                    // For persisted `--blind` tasks (`B2` / T-1500), record that this exact
-                    // `(project, member, task, harness, name)` was created fresh by the host so
-                    // `lifecycle.rs` never takes up an unrelated or client-forged session name.
-                    if let Some(tid) = of_task {
-                        if let Some(task) = ledger.task(tid)?.filter(|t| t.blind == Some(true)) {
-                            ledger.blind_session_mark(task.project_id, member_id, tid, &harness, &name)?;
-                        }
-                    }
-                    ledger.conversation_launched(member_id, of_task, model.as_deref(), effort.as_deref(), now)
-                }),
-            );
+        if let Some(new) = to_keep_record {
+            self.write_down_conversation(member_id, new);
         }
         if turn_ended_row && key.task.is_none() && named_in_record.is_none() {
             self.copy_standing_soon(member_id);
@@ -1044,12 +1017,47 @@ impl BoardRuntime {
         completed
     }
 
+    /// Writes down the new conversation a terminal of `member_id` was started on, for a host that
+    /// comes after this one.
+    pub(super) fn write_down_conversation(&self, member_id: i64, new: NewConversation) {
+        let NewConversation { of_task, harness, name, model, effort } = new;
+        let ledger = self.board.ledger();
+        let now = self.board.now();
+        warn_err(
+            "conversation_set",
+            ledger.atomic(|| -> Result<(), cf_ledger::LedgerError> {
+                // A session begun anew in its terminal (`/clear`), heard and written down while this
+                // one waited for its first idle, is the one it is in: the one it was started on does
+                // not take its place.
+                if matches!(
+                    ledger.conversation_of(member_id, of_task)?,
+                    Some((on, now_in)) if on == harness && now_in != name
+                ) {
+                    return Ok(());
+                }
+                ledger.conversation_set(member_id, of_task, &harness, &name, now)?;
+                // For persisted `--blind` tasks (`B2` / T-1500), record that this exact
+                // `(project, member, task, harness, name)` was created fresh by the host so
+                // `lifecycle.rs` never takes up an unrelated or client-forged session name.
+                if let Some(tid) = of_task {
+                    if let Some(task) = ledger.task(tid)?.filter(|t| t.blind == Some(true)) {
+                        ledger.blind_session_mark(task.project_id, member_id, tid, &harness, &name)?;
+                    }
+                }
+                ledger.conversation_launched(member_id, of_task, model.as_deref(), effort.as_deref(), now)
+            }),
+        );
+    }
+
     /// What to look for a session by, read-only on disk, for a live terminal whose harness names
     /// its own session (heard from the agent) in a way the host can find it
     /// ([`BoardRuntime::discover_session`]): whose conversation, its harness, when the terminal
     /// was launched, and the model and effort it was started on.
     #[allow(clippy::type_complexity, reason = "what one discovery is started with")]
-    fn to_discover(&self, live: &LivePane) -> Option<(Option<i64>, String, EpochMs, (Option<String>, Option<String>))> {
+    pub(super) fn to_discover(
+        &self,
+        live: &LivePane,
+    ) -> Option<(Option<i64>, String, EpochMs, (Option<String>, Option<String>))> {
         let (of_task, harness) = live.named_by_the_agent.as_ref()?;
         self.scans_sessions(harness).then(|| {
             (
@@ -1794,6 +1802,7 @@ impl BoardRuntime {
         let mut restart_as_new = None;
         let suppressed;
         let unsaid;
+        let kept;
         {
             let mut slots = self.slots();
             let Some(slot) = slots.get_mut(&key) else {
@@ -1854,11 +1863,16 @@ impl BoardRuntime {
             slot.reported_run = None;
             slot.dismissed = None;
             // A pane the board itself ended (its task was accepted) is no longer the member's.
-            let Some(live) = slot.live.take_if(|live| live.pane_id == pane_id) else {
+            let Some(mut live) = slot.live.take_if(|live| live.pane_id == pane_id) else {
                 return;
             };
             // Fence desktop control under `self.turn` before dropping live pane identity.
             let _ = self.desktop.fence_member(key.member, key.task, "pane exited");
+            // Whether its harness came up on the conversation it was started on. One used there did,
+            // whatever it reported: that conversation is still the one to come back to.
+            let came_up = live.telling.idle_seen() || live.used();
+            // A new one it was used on before anything had it written down is, now.
+            kept = if came_up { live.take_to_keep() } else { None };
             // Ended before it got as far as idle: what its line said first of what was left
             // alone is said again, once, by the start that follows.
             unsaid = if live.telling.idle_seen() { Vec::new() } else { live.left_alone_newly };
@@ -1890,7 +1904,7 @@ impl BoardRuntime {
                 slot.ended_before = live.ended_at_start;
                 slot.cut_turn_before = live.cut_turn_at_start.or(slot.cut_turn_before.take());
                 replaced_ended = slot.ended_pane.replace(live.pane_id);
-            } else if imported && live.took_up.is_some() && !live.telling.idle_seen() {
+            } else if imported && live.took_up.is_some() && !came_up {
                 slot.start_error=Some("The harness exited before resuming the imported session. Check its availability and retry or switch explicitly.".into());
                 slot.failed_starts = START_TRIES;
                 slot.note = None;
@@ -1898,9 +1912,9 @@ impl BoardRuntime {
                 slot.cut_turn_before = live.cut_turn_at_start.or(slot.cut_turn_before.take());
                 replaced_ended = slot.ended_pane.replace(live.pane_id);
             } else if let (Some(old), false, false) =
-                (live.took_up, live.telling.idle_seen(), slot.link_incident.is_some_and(|now| now.relaunched))
+                (live.took_up, came_up, slot.link_incident.is_some_and(|now| now.relaunched))
             {
-                // A genuine exit before idle means the harness could not resume. Retire
+                // A genuine exit before it came up means the harness could not resume. Retire
                 // the name and retry once on a new conversation without charging a failure.
                 // Not where the one start again for a lost board link is spent.
                 // What was done about what the terminals before it left is still to be
@@ -1916,16 +1930,16 @@ impl BoardRuntime {
                 // Whatever was said of the terminal that is gone is over.
                 slot.note = None;
                 // A pane is started for a member that has something to read. One that ended with
-                // nothing read is counted, whether it got as far as idle or not.
+                // nothing read is counted, whether it came up or not.
                 slot.failed_starts = if live.has_read { 0 } else { slot.failed_starts + 1 };
                 if slot.failed_starts >= START_TRIES {
-                    slot.ended_unread = live.telling.idle_seen();
+                    slot.ended_unread = came_up;
                     slot.start_error = Some(if slot.ended_unread {
                         format!("harness exited {START_TRIES} times in a row without reading its inbox")
                     } else {
                         format!("harness exited during startup {START_TRIES} times in a row")
                     });
-                } else if !live.has_read && !live.telling.idle_seen() {
+                } else if !live.has_read && !came_up {
                     slot.start_error = Some(ENDED_AS_IT_STARTED.to_owned());
                     slot.ended_unread = false;
                 }
@@ -1933,6 +1947,9 @@ impl BoardRuntime {
             }
         }
         // Ledger mutations run strictly after `slots` is dropped (canonical `ledger -> slots()` order).
+        if let Some(kept) = kept {
+            self.write_down_conversation(member_id, kept);
+        }
         self.left_alone_unsaid(member_id, &unsaid);
         if !self.closing.load(std::sync::atomic::Ordering::SeqCst) {
             warn_err("turn_ended_on_pane_end", self.update_turn(key, |ledger| ledger.turn_ended(member_id)));

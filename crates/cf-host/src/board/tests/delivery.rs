@@ -4183,7 +4183,7 @@ mod links {
         fn look(r: &Run) -> Option<EpochMs> {
             assert!(r.rt.lost_links_due(UptimeMs(1)).is_empty());
             r.step(LATER);
-            r.rt.slots()[&r.key].link_rest_until
+            r.rt.slots()[&r.key].rest_until
         }
 
         /// The first attempt's next step, as it was left before the rest began.
@@ -4287,7 +4287,7 @@ mod links {
                     let from = r.rt.uptime_ms().as_u64();
                     r.rt.deliver();
                     owes.assert_done(&r, from..=r.rt.uptime_ms().as_u64());
-                    assert_eq!(r.rt.slots()[&r.key].link_rest_until, None, "{case}");
+                    assert_eq!(r.rt.slots()[&r.key].rest_until, None, "{case}");
                     // That rest is over, and wakes nothing again: only the attempt's own times do.
                     let pass = r.rt.uptime_ms().as_u64();
                     let own = r.live(|live| match owes {
@@ -4627,7 +4627,7 @@ mod links {
             assert_eq!(look(&r), None, "not left alone for long enough");
             assert_eq!(r.live(|live| live.telling.next_deadline_ms(LATER)), Some(LATER + 1));
             r.rt.step_at(r.key, || UptimeMs(LATER + 1));
-            assert_eq!(r.rt.slots()[&r.key].link_rest_until, Some(until));
+            assert_eq!(r.rt.slots()[&r.key].rest_until, Some(until));
             assert!(r.actions().is_empty());
             r.clock.advance(REST);
             r.rt.step_at(r.key, || UptimeMs(LATER + 1));
@@ -4651,7 +4651,7 @@ mod links {
             let until = rests(&r, REST);
             r.rt.deliver();
             for key in [r.key, other] {
-                assert_eq!(r.rt.slots()[&key].link_rest_until, Some(until), "{key:?}");
+                assert_eq!(r.rt.slots()[&key].rest_until, Some(until), "{key:?}");
             }
             wakes_in_about(&r, REST, "both rest");
             assert_eq!((r.actions().len(), writes()), (1, vec![]));
@@ -4661,7 +4661,7 @@ mod links {
             Owes::Enter.assert_done(&r, from..=r.rt.uptime_ms().as_u64());
             assert_eq!(writes(), [Step::TypeLine { upto: head }]);
             r.rt.deliver();
-            assert!(r.rt.slots().values().all(|slot| slot.link_rest_until.is_none()));
+            assert!(r.rt.slots().values().all(|slot| slot.rest_until.is_none()));
             assert_eq!((r.actions().len(), writes().len()), (2, 1));
         }
     }

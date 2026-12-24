@@ -776,7 +776,7 @@ mod tests {
         {
             let reader = Reader::Chief;
             for role in MemberRole::TAKING {
-                for unread in [Unread::Given, Unread::SentBack, Unread::Later] {
+                for unread in [Unread::Given, Unread::SentBack, Unread::Later, Unread::Nothing] {
                     for trouble in &troubles {
                         let with =
                             TroubleWith { task: "T-1", worker: "w1", role, unread, reader, reported_before: false };

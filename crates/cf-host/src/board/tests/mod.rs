@@ -31,6 +31,8 @@ mod denied_prompts;
 mod diagnostics_scoping;
 mod error_streaks;
 mod external_sessions;
+#[cfg(unix)]
+mod first_report;
 mod global_rules;
 mod grouped_notes;
 mod held_assignment;
@@ -193,6 +195,7 @@ pub(super) fn dummy_live_pane(pane_id: &str, grant: &str, telling: Telling) -> L
         has_read: false,
         healthy_turns: 0,
         had_person_input: false,
+        called_board: false,
         started_on: ("mock".to_owned(), RunsOn { model: None, model_name: None, effort: None, args: Vec::new() }),
         seat: MemberRole::Worker.into(),
         supports_mcp: false,
@@ -203,6 +206,7 @@ pub(super) fn dummy_live_pane(pane_id: &str, grant: &str, telling: Telling) -> L
         submitted_after: None,
         took_up: None,
         to_keep: None,
+        overdue_kept: false,
         named_by_the_agent: None,
         session_slot: None,
         session_used: false,

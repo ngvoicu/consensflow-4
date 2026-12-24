@@ -5317,7 +5317,7 @@ mod lost_link {
                 if self.began.get().is_none() {
                     if let Some((rt, key)) = self.watch.get() {
                         // The clock may also be read under the slots lock. Never wait for it.
-                        let rest = rt.upgrade().and_then(|rt| rt.terminals.try_lock().ok()?.get(key)?.link_rest_until);
+                        let rest = rt.upgrade().and_then(|rt| rt.terminals.try_lock().ok()?.get(key)?.rest_until);
                         if rest.is_some() {
                             self.began.get_or_init(Instant::now);
                         }
@@ -5332,7 +5332,7 @@ mod lost_link {
         let until = NOW + 1_500;
         let pane = rests(&e, until);
         let before = Snapshot::of(rt, key);
-        assert_eq!(e.slot(key, |slot| slot.link_rest_until), None);
+        assert_eq!(e.slot(key, |slot| slot.rest_until), None);
         clock.watch.set((Arc::downgrade(rt), key)).unwrap();
         // Consume any permit left over from setup before running the loop.
         rt.wake.notify_one();

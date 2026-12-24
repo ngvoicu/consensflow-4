@@ -94,7 +94,7 @@ impl LivePane {
 
     /// Whether nothing of the board's is under way in it: no read, no command, no look at its
     /// record, and nothing submitted that waits for its turn to begin.
-    fn nothing_in_flight(&self) -> bool {
+    pub(super) fn nothing_in_flight(&self) -> bool {
         !self.command_running()
             && !self.refusal_check
             && !self.error_check
@@ -104,10 +104,11 @@ impl LivePane {
     }
 
     /// Whether this terminal may be ended now with nothing cut: nothing in flight, no turn, and at
-    /// rest ([`Self::is_at_rest`]) or not come as far as its first prompt, where it was told
-    /// nothing yet.
+    /// rest ([`Self::is_at_rest`]) or, where no first prompt of its was heard of, never used
+    /// ([`Self::used`]).
     pub(super) fn ends_with_nothing_cut(&self, now: UptimeMs) -> bool {
-        self.nothing_in_flight() && !self.telling.in_turn() && (!self.telling.idle_seen() || self.is_at_rest(now))
+        let rests = if self.telling.idle_seen() { self.is_at_rest(now) } else { !self.used() };
+        self.nothing_in_flight() && !self.telling.in_turn() && rests
     }
 
     /// Whether its board link is lost, and ending this terminal now would cut nothing: its
@@ -241,7 +242,7 @@ impl BoardRuntime {
         // The earliest end of a rest that alone keeps a terminal whose board link is lost from
         // being started again, or a first attempt from going (the same clock), by what the pass
         // that was just made found.
-        let mut link_rest_until: Option<EpochMs> = None;
+        let mut rest_until: Option<EpochMs> = None;
         // Read rest-gated ledger keys BEFORE taking `self.slots()` (strict ledger -> slots lock order).
         let mut pending_rest_keys = HashSet::new();
         for (member_id, _) in self.board.ledger().switches().unwrap_or_default() {
@@ -256,10 +257,13 @@ impl BoardRuntime {
                 if live.telling.in_turn() {
                     any_in_turn = true;
                 }
-                if let Some(at) = slot.link_rest_until {
-                    link_rest_until = Some(link_rest_until.map_or(at, |was| was.min(at)));
+                if let Some(at) = slot.rest_until {
+                    rest_until = Some(rest_until.map_or(at, |was| was.min(at)));
                 }
                 if let Some(at) = live.link_deadline().filter(|at| *at > pass_now) {
+                    consider(pass_instant + Duration::from_millis(at.saturating_sub(pass_now)));
+                }
+                if let Some(at) = self.next_first_report_look(live, pass_now) {
                     consider(pass_instant + Duration::from_millis(at.saturating_sub(pass_now)));
                 }
                 let held = may_step(live) == MayStep::Hold;
@@ -317,7 +321,7 @@ impl BoardRuntime {
         // Kept by the board's wall clock too. Each pass finds it anew ([`Self::lost_links_due`],
         // [`Self::step_at`]), so one in the past never wakes a pass again and again. One that
         // ended since the pass that found it wakes one at once.
-        if let Some(until_ms) = link_rest_until {
+        if let Some(until_ms) = rest_until {
             let wait_ms = until_ms.saturating_sub(self.wall_now());
             consider(Instant::now() + Duration::from_millis(wait_ms));
         }
@@ -416,7 +420,7 @@ impl BoardRuntime {
         slots
             .iter_mut()
             .filter_map(|(key, slot)| {
-                slot.link_rest_until = None;
+                slot.rest_until = None;
                 slot.lost_link_due(now).map(|(pane_id, run_gen)| (*key, pane_id.to_owned(), run_gen))
             })
             .collect()
@@ -462,7 +466,7 @@ impl BoardRuntime {
             // else would have the board look then, where no work waits in line for it.
             Ok(Some(rest)) => {
                 if let Some(slot) = self.slots().get_mut(&key).filter(|slot| due(slot)) {
-                    slot.link_rest_until = Some(EpochMs::from_raw(rest.until_ms));
+                    slot.rest_until = Some(EpochMs::from_raw(rest.until_ms));
                 }
                 return None;
             }
@@ -595,61 +599,93 @@ impl BoardRuntime {
     /// else as it was. A member on an operative hold is let be, and not armed again: no timer
     /// reaches here (`QM-11`). Says whether it was ended and may be started again.
     pub(super) fn recover_after_quota_rest(&self, key: PaneKey, pane_id: &str) -> bool {
-        let ledger = self.board.ledger();
-        // Whether `member` may be started again in `key`'s terminal: asked before its run is
-        // taken, and again once its end is confirmed.
-        let may_start = |member: &Member| {
-            !member.left
-                && !member.stopped
-                && !self.is_member_paused(member)
-                && !self.closing.load(std::sync::atomic::Ordering::SeqCst)
-                && self.start_blocked(key).is_none()
-                && !self.task_awaits_recovery(key)
-                && matches!(self.board.active_cooldown(member.id), Ok(None))
-                && (self.next_unread(key).is_some() || self.holds_working_task(member, key))
-        };
         let run = {
             let _turn = self.turn.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
             let still = self.slots().get(&key).and_then(|slot| slot.live.as_ref()).is_some_and(|live| {
                 live.pane_id == pane_id && !live.command_running() && live.telling.state() == Some(ProgramState::Error)
             });
-            let Ok(Some(member)) = ledger.member(key.member) else {
-                return false;
-            };
-            if !still || !may_start(&member) {
+            if !still || !self.may_start_again(key) {
                 return false;
             }
             let gate = self.input_owner.gate(pane_id);
             let Ok(_held) = gate.try_lock() else {
                 return false;
             };
-            match self.detach_protected(key, pane_id, |run| Ok(ledger.protect_stop(run)?)) {
-                Ok((run, _)) => run,
-                Err(error) => {
-                    tracing::warn!(member_id = key.member, task_id = key.task, %error, "quota recovery: run not taken");
-                    return false;
-                }
+            let Some(run) = self.take_to_start_again(key, pane_id) else {
+                return false;
+            };
+            run
+        };
+        self.end_to_start_again(&run)
+    }
+
+    /// Whether `key`'s terminal may be ended by the board now and be started again by its next
+    /// pass: nothing keeps its member's terminals from being started, and something waits for it
+    /// there. Asked before its run is taken, and again once its end is confirmed.
+    pub(super) fn may_start_again(&self, key: PaneKey) -> bool {
+        let Ok(Some(member)) = self.board.ledger().member(key.member) else {
+            return false;
+        };
+        self.free_to_start(&member, key) && (self.next_unread(key).is_some() || self.holds_working_task(&member, key))
+    }
+
+    /// Takes the run of `key`'s terminal, to be ended and started again
+    /// ([`Self::end_to_start_again`]): with the board's turn and its input's gate held, and only
+    /// while `pane_id` is still the pane there. What its line and its first read were to say, and
+    /// had not said yet, is left for the terminal that follows it.
+    pub(super) fn take_to_start_again(&self, key: PaneKey, pane_id: &str) -> Option<cf_ledger::StopRun> {
+        let (unread, unsaid) = {
+            let slots = self.slots();
+            let live = slots.get(&key)?.live.as_ref().filter(|live| live.pane_id == pane_id)?;
+            (
+                (!live.has_read).then(|| (live.ended_at_start.clone(), live.cut_turn_at_start.clone())),
+                if live.telling.idle_seen() { Vec::new() } else { live.left_alone_newly.clone() },
+            )
+        };
+        let run = match self.detach_protected(key, pane_id, |run| Ok(self.board.ledger().protect_stop(run)?)) {
+            Ok((run, _)) => run,
+            Err(error) => {
+                tracing::warn!(member_id = key.member, task_id = key.task, %error, "start again: run not taken");
+                return None;
             }
         };
-        let gone = self.end_protected_run(&run);
+        if let Some((ended, cut_turn)) = unread {
+            if let Some(slot) = self.slots().get_mut(&key) {
+                slot.ended_before = ended;
+                slot.cut_turn_before = cut_turn.or(slot.cut_turn_before.take());
+            }
+        }
+        self.left_alone_unsaid(key.member, &unsaid);
+        Some(run)
+    }
+
+    /// Ends the run [`Self::take_to_start_again`] took, with neither the board's turn nor the
+    /// person's input held meanwhile, and has the next pass start its terminal again
+    /// ([`Self::start_for`]): only where its own end is confirmed and proven, and it may still be
+    /// started. Says whether it is.
+    pub(super) fn end_to_start_again(&self, run: &cf_ledger::StopRun) -> bool {
+        let ledger = self.board.ledger();
+        let key = PaneKey { member: run.member_id, task: run.task_id };
+        let gone = self.end_protected_run(run);
         let _turn = self.turn.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         self.stop_guard_end(key, &run.pane_id, run.run_gen, gone);
         let proven = ledger
             .latest_stop(key.member, key.task)
             .ok()
             .flatten()
-            .is_some_and(|p| p.run == run && p.proven_at_ms.is_some());
-        let Ok(Some(member)) = ledger.member(key.member) else {
-            return false;
-        };
-        if !gone || !proven || self.slots().get(&key).is_some_and(|slot| slot.live.is_some()) || !may_start(&member) {
+            .is_some_and(|p| p.run == *run && p.proven_at_ms.is_some());
+        if !gone
+            || !proven
+            || self.slots().get(&key).is_some_and(|slot| slot.live.is_some())
+            || !self.may_start_again(key)
+        {
             return false;
         }
         tracing::info!(
             member_id = key.member,
             task_id = key.task,
-            pane_id,
-            "quota rest over: terminal ended to start again on its conversation"
+            pane_id = %run.pane_id,
+            "terminal ended to start again on its conversation"
         );
         if let Some(slot) = self.slots().get_mut(&key) {
             slot.failed_starts = 0;
@@ -884,7 +920,11 @@ impl BoardRuntime {
     pub(super) fn deliver(self: &Arc<Self>) {
         self.run_due_retries();
         self.write_down_those_in_a_turn();
-        let now = self.uptime_ms();
+        self.deliver_at(self.uptime_ms());
+    }
+
+    /// [`Self::deliver`], with everything judged as of `now`.
+    pub(super) fn deliver_at(self: &Arc<Self>, now: UptimeMs) {
         // A lost link can already be due when this wait expires. Both recovery and
         // deferred changes must see the pane at rest on this same pass.
         for live in self.slots().values_mut().filter_map(|slot| slot.live.as_mut()) {
@@ -897,20 +937,11 @@ impl BoardRuntime {
         self.run_routines();
         // A terminal left in its error that Try again asked for is ended off this pass and the
         // board's turn, and a later pass starts it again on its conversation. Not told anything
-        // by this pass meanwhile. One that was not ended after all, with something to read, has
-        // a pass of its own: what this one passed over is not left waiting. No timer brings one
-        // here (`QM-11`).
+        // by this pass meanwhile. No timer brings one here (`QM-11`).
         let mut recovering = HashSet::new();
         for (key, pane_id) in self.quota_recoveries_due() {
             recovering.insert(key);
-            let me = Arc::clone(self);
-            self.rt.spawn_blocking(move || {
-                let ended = me.recover_after_quota_rest(key, &pane_id);
-                let closing = me.closing.load(std::sync::atomic::Ordering::SeqCst);
-                if !ended && !closing && me.next_unread(key).is_some() {
-                    me.wake.notify_one();
-                }
-            });
+            self.end_off_the_pass(key, move |me| me.recover_after_quota_rest(key, &pane_id));
         }
         // A terminal whose lost board link has stood its time, with something to read and nothing
         // under way, is ended off this pass too, and a later one starts it again, once.
@@ -920,6 +951,13 @@ impl BoardRuntime {
                 let me = Arc::clone(self);
                 self.rt.spawn_blocking(move || me.end_lost_link(&taken));
             }
+        }
+        // One whose harness never reported, and that nobody used, is ended and started again too,
+        // once. After the lost links, which forget the rests the last pass found.
+        for run in self.judge_first_reports(now) {
+            let key = PaneKey { member: run.member_id, task: run.task_id };
+            recovering.insert(key);
+            self.end_off_the_pass(key, move |me| me.end_to_start_again(&run));
         }
         // One whose end was just confirmed: whether it is started is decided now, also where
         // nothing waits for it any more.
@@ -1000,6 +1038,17 @@ impl BoardRuntime {
         }
     }
 
+    /// Has `end` end `key`'s terminal off this pass and the board's turn. Where it was not ended to
+    /// start again after all, what the pass passed over there gets a pass of its own.
+    fn end_off_the_pass(self: &Arc<Self>, key: PaneKey, end: impl FnOnce(&Self) -> bool + Send + 'static) {
+        let me = Arc::clone(self);
+        self.rt.spawn_blocking(move || {
+            if !end(&me) && !me.is_closing() && me.next_unread(key).is_some() {
+                me.wake.notify_one();
+            }
+        });
+    }
+
     /// When the board has stopped trying to get what is unread to a worker's terminal, whoever
     /// decides on its task is told, once: it told the terminal as often as it does and nothing
     /// came of it, or the terminal could not be started. Reasons that wait on the person, on
@@ -1020,8 +1069,12 @@ impl BoardRuntime {
         // In a paused project nothing was tried, unless a routine waits for the member: nobody is told
         // that it was not reached while its terminal is not there. The project's own line says it is
         // paused.
-        let has_pane = self.slots().get(&key).is_some_and(|slot| slot.live.is_some());
-        if has_pane && self.sibling_owns_turn(key).unwrap_or(true) {
+        let (has_pane, never_reported) = self
+            .slots()
+            .get(&key)
+            .and_then(|slot| slot.live.as_ref())
+            .map_or((false, false), |live| (true, live.telling.never_reported()));
+        if has_pane && !never_reported && self.sibling_owns_turn(key).unwrap_or(true) {
             // A sibling's turn is a temporary hold, never failed delivery.
             return;
         }
@@ -1034,7 +1087,8 @@ impl BoardRuntime {
         let gave_up: Option<(String, GaveUp)> = {
             let mut slots = self.slots();
             let slot = slots.entry(key).or_default();
-            if slot.live.as_ref().is_some_and(|live| may_step(live) != MayStep::Ordinary) {
+            // One whose harness never reported is told of whatever its board link waits for.
+            if !never_reported && slot.live.as_ref().is_some_and(|live| may_step(live) != MayStep::Ordinary) {
                 return;
             }
             let gave_up = match &slot.live {
@@ -1309,7 +1363,7 @@ impl BoardRuntime {
                     // That alone is in the way: looked at again, all of it, as that rest ends.
                     // Nothing else would have the board look then, where no work waits in line.
                     if rests_until.is_some() {
-                        slot.link_rest_until = rests_until;
+                        slot.rest_until = rests_until;
                         return;
                     }
                     true

@@ -439,6 +439,8 @@ pub enum Unread {
     Given,
     SentBack,
     Later,
+    /// None at all: the next one could not reach it either.
+    Nothing,
 }
 
 /// Who reads a trouble or unread notice: the user, or the coordinator that owns the work.
@@ -702,6 +704,7 @@ pub(crate) fn trouble_body_with_hold(
                 Unread::Given => format!("{task} has not reached {obj}: {why}."),
                 Unread::SentBack => format!("{task}, sent back to {obj}, has not reached it: {why}."),
                 Unread::Later => format!("{subj}, working on {task}, has not read the last message: {why}."),
+                Unread::Nothing => format!("{subj}, working on {task}, cannot be sent messages: {why}."),
             };
             let gave_up_how = if stopped {
                 "The board does not start stopped members."

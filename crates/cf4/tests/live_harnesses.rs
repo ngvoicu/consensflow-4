@@ -439,6 +439,46 @@ fn live_silent_claude_with_a_chief() {
     );
 }
 
+/// Claude Code asks once, as it starts, whether its terminal takes its status, and reports none
+/// for as long as it runs where that is not answered. The answer to a Chief's first terminal is
+/// lost: a minute later the board starts it again, once, and it reads what waits for it.
+#[test]
+#[ignore = "real Claude Code turns on the owner's login; run by name"]
+fn live_claude_whose_status_question_is_not_answered_is_started_again_once_and_reads() {
+    let repo = std::fs::canonicalize(Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")).unwrap();
+    let model = live_model("CF4_LIVE_CLAUDE_MODEL", "claude-haiku-5-5");
+    let scene =
+        Scene::make(Some(&repo), |root| Host::start_with(root, Arc::new(cf_harness::Claude), Env::from_process()));
+    cf_host::lose_status_answers(1);
+    add_live_project_with_chief(&scene, "claude", Some(&model), &[], &[]);
+    scene.cf4(&["say", "chief", "This tests how the board brings you messages. Read this, then end your turn."]);
+    let mut terminals: Vec<String> = Vec::new();
+    let mut look = || {
+        let chief = member_shown(&scene, "chief");
+        if let Some(pane) = chief.pane_id.clone().filter(|pane| terminals.last() != Some(pane)) {
+            terminals.push(pane);
+        }
+        (chief, terminals.len())
+    };
+    let began = Instant::now();
+    wait(180, "the Chief's second terminal", || {
+        let (chief, terminals) = look();
+        assert!(terminals == 2 || chief.unread == 1, "read by a terminal that reports nothing: {chief:?}");
+        terminals == 2
+    });
+    let restarted = began.elapsed();
+    assert!(restarted >= Duration::from_secs(55), "started again after {restarted:?}");
+    wait(120, "the Chief to have read its message", || look().0.unread == 0);
+    wait(120, "the Chief's turn to end", || {
+        look().0.status.is_some_and(|status| status.state != cf_proto::ProgramState::Working)
+    });
+    assert_eq!(look().1, 2, "started again more than once");
+    // The Chief may have answered. The board itself has nothing to say of it.
+    let told = scene.cf4(&["inbox"]);
+    assert!(!told.contains("has not reported its status"), "{told}");
+    record_pane(&scene, "claude-status-lost");
+}
+
 /// One at a time, with a real Chief: three lines are written to it back to back, before its
 /// terminal is up. It is brought the first and told two more wait, answers it, and ends its
 /// turn; then the second; then the third. The person gets three answers, in order, and the

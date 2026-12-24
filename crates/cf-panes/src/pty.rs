@@ -1,8 +1,10 @@
 use std::ffi::OsString;
 use std::io::{Read, Write};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::mpsc::{Receiver, SyncSender};
 use std::sync::{Arc, Mutex};
 use std::thread;
+use std::time::Instant;
 
 use cf_base::env::Env;
 use cf_proto::Osc7501Record;
@@ -82,7 +84,7 @@ pub enum PaneLifecycleEvent {
     Exited { pane_id: String, exit_code: Option<i32> },
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct PaneSnapshot {
     pub pane_id: String,
     pub alive: bool,
@@ -95,6 +97,13 @@ pub struct PaneSnapshot {
     pub osc7501_queries_seen: u32,
     pub da1_queries_seen: u32,
     pub dsr_queries_seen: u32,
+    /// Whether any status was ever taken here: its program's own, or a fallback the host gave.
+    pub status_seen: bool,
+    /// When its program first asked whether the terminal takes status reports (OSC 7501).
+    pub status_asked_at: Option<Instant>,
+    /// The answers to its program's queries that were never written: more waited than are kept,
+    /// or the terminal took no more input.
+    pub replies_dropped: u32,
 }
 
 struct SharedState {
@@ -108,6 +117,76 @@ struct SharedState {
     osc7501_queries_seen: u32,
     da1_queries_seen: u32,
     dsr_queries_seen: u32,
+    status_asked_at: Option<Instant>,
+    replies_dropped: u32,
+}
+
+impl SharedState {
+    fn snapshot(&self, pane_id: &str) -> PaneSnapshot {
+        let root_status = self.status.root();
+        PaneSnapshot {
+            pane_id: pane_id.to_owned(),
+            alive: self.alive,
+            exit_code: self.exit_code,
+            cols: self.cols,
+            rows: self.rows,
+            seq: self.ring.seq(),
+            // A fallback is never taken back, so its report stands for as long as it is the only kind.
+            status_seen: self.native_osc7501_seen || root_status.is_some(),
+            root_status,
+            sub_statuses: self.status.subs(),
+            osc7501_queries_seen: self.osc7501_queries_seen,
+            da1_queries_seen: self.da1_queries_seen,
+            dsr_queries_seen: self.dsr_queries_seen,
+            status_asked_at: self.status_asked_at,
+            replies_dropped: self.replies_dropped,
+        }
+    }
+}
+
+/// Queues the answers to one read's queries as one write: in the order asked, with nothing between
+/// them, and all or none. A program that gets the answer to its DA1 without the one it asked for
+/// before it (OSC 7501) takes the terminal to have no status reports. How many were dropped.
+fn queue_replies(replies: &[Vec<u8>], queue: &SyncSender<Replies>) -> u32 {
+    let count = u32::try_from(replies.len()).unwrap_or(u32::MAX);
+    if count == 0 || queue.try_send(Replies { bytes: replies.concat(), count }).is_ok() {
+        return 0;
+    }
+    count
+}
+
+/// The answers to one read's queries.
+struct Replies {
+    bytes: Vec<u8>,
+    count: u32,
+}
+
+/// Writes each of `queued` to the program, until nothing more is queued for it. Once one does not
+/// go in whole, none after it does: `dropped` is told of it and of each that follows.
+fn write_replies(queued: &Receiver<Replies>, writer: &Mutex<Box<dyn Write + Send>>, dropped: impl Fn(u32)) {
+    let write = |bytes: &[u8]| writer.lock().is_ok_and(|mut w| w.write_all(bytes).and_then(|()| w.flush()).is_ok());
+    let mut goes_in = true;
+    for replies in queued {
+        goes_in = goes_in && write(&replies.bytes);
+        if !goes_in {
+            dropped(replies.count);
+        }
+    }
+}
+
+/// A program that was started in its terminal, for the thread that reads what it writes.
+struct Started {
+    reader: Box<dyn Read + Send>,
+    program: Option<cf_process::tree::Root>,
+    program_ended: crate::ending::ProgramEnded,
+}
+
+/// A thread of the terminal `pane_id`, named for what it `does`.
+fn terminal_thread(does: &str, pane_id: &str) -> thread::Builder {
+    let thread = thread::Builder::new().name(format!("cf-pty-{does}-{}", &pane_id[..8]));
+    #[cfg(all(test, unix))]
+    let thread = tests::or_one_that_cannot_start(does, thread);
+    thread
 }
 
 /// What is known of the end of everything a pane's program started.
@@ -175,27 +254,6 @@ impl PaneHandle {
             cmd.env(k, v);
         }
 
-        // The terminal is opened and its program started under cf-process's lock, like every
-        // other process start.
-        let (pair, child) = cf_process::while_starting(|| {
-            let pair = pty_system.openpty(size).map_err(|e| PaneError::OpenPty(e.to_string()))?;
-            let child = pair.slave.spawn_command(cmd).map_err(|e| PaneError::Spawn(e.to_string()))?;
-            Ok::<_, PaneError>((pair, child))
-        })?;
-        drop(pair.slave);
-
-        let killer = child.clone_killer();
-        let child_pid = child.process_id();
-        // What the program is, written down before anything here can collect it: a program
-        // that ends at once (a launcher that starts the real one and is done) is still
-        // known, and so is what it started.
-        let program = child_pid.and_then(cf_process::tree::known_session_leader);
-        let mut reader = pair.master.try_clone_reader().map_err(|e| PaneError::OpenPty(e.to_string()))?;
-        let writer = pair.master.take_writer().map_err(|e| PaneError::OpenPty(e.to_string()))?;
-        let master = Arc::new(Mutex::new(pair.master));
-        // How the end of the program is waited for, once the terminal has ended.
-        let program_ended = crate::ending::program_end(child, &master);
-
         let pane_id = Uuid::new_v4().to_string();
         let state = Arc::new(Mutex::new(SharedState {
             ring: ScrollbackRing::new(config.ring_capacity),
@@ -208,41 +266,43 @@ impl PaneHandle {
             osc7501_queries_seen: 0,
             da1_queries_seen: 0,
             dsr_queries_seen: 0,
+            status_asked_at: None,
+            replies_dropped: 0,
         }));
-        let writer = Arc::new(Mutex::new(writer));
-        let attached_clients = Arc::new(AtomicUsize::new(0));
-        let closed = Arc::new(AtomicBool::new(false));
         let initial_packed = (u32::from(size.cols) << 16) | u32::from(size.rows);
         let size_packed = Arc::new(std::sync::atomic::AtomicU32::new(initial_packed));
         let (events, _) = broadcast::channel(512);
         let (lifecycle_events, _) = broadcast::channel(256);
 
+        // Its two threads are there before its program is: where one cannot be started, there is no
+        // program to end and collect. Each is handed what it works on once the program runs, and is
+        // over where none does.
+        let (writer_tx, writer_rx) = std::sync::mpsc::channel::<Arc<Mutex<Box<dyn Write + Send>>>>();
+        let (started_tx, started_rx) = std::sync::mpsc::channel::<Started>();
+
         // Dedicated bounded PTY reply writer channel so the stdout reader thread never blocks
         // writing terminal query replies (DA1/DA2/DSR/OSC 7501) back to PTY stdin (`ARCH-26`).
-        let (reply_tx, reply_rx) = std::sync::mpsc::sync_channel::<Vec<u8>>(64);
-        let reply_writer = Arc::clone(&writer);
-        let _ = thread::Builder::new().name(format!("cf-pty-reply-{}", &pane_id[..8])).spawn(move || {
-            while let Ok(reply) = reply_rx.recv() {
-                if let Ok(mut w) = reply_writer.lock() {
-                    if w.write_all(&reply).is_err() || w.flush().is_err() {
-                        break;
+        let (reply_tx, reply_rx) = std::sync::mpsc::sync_channel(64);
+        let reply_state = Arc::clone(&state);
+        terminal_thread("reply", &pane_id)
+            .spawn(move || {
+                let Ok(writer) = writer_rx.recv() else { return };
+                write_replies(&reply_rx, &writer, |count| {
+                    if let Ok(mut guard) = reply_state.lock() {
+                        guard.replies_dropped = guard.replies_dropped.saturating_add(count);
                     }
-                } else {
-                    break;
-                }
-            }
-        });
+                });
+            })
+            .map_err(|e| PaneError::Spawn(e.to_string()))?;
 
         let reader_state = Arc::clone(&state);
         let reader_size = Arc::clone(&size_packed);
         let reader_events = events.clone();
         let reader_lifecycle = lifecycle_events.clone();
         let reader_pane_id = pane_id.clone();
-        let reader_program = program.clone();
-
-        thread::Builder::new()
-            .name(format!("cf-pty-read-{}", &pane_id[..8]))
+        terminal_thread("read", &pane_id)
             .spawn(move || {
+                let Ok(Started { mut reader, program, program_ended }) = started_rx.recv() else { return };
                 let mut scanner = QueryScanner::new();
                 let mut vt = vt100::Parser::new(size.rows, size.cols, 0);
                 let mut cur_packed = initial_packed;
@@ -272,28 +332,32 @@ impl PaneHandle {
                                 vt.process(&chunk[vt_pos..]);
                             }
 
+                            #[cfg(feature = "fault-inject")]
+                            let scan = crate::fault::with_answers_lost(scan);
                             // The host answers the terminal's queries (DA1, cursor position,
                             // colours, the OSC 7501 probe) itself, window or not: a window that is
                             // hidden, throttled or behind never leaves the program waiting, and
                             // answers none.
-                            for r in &scan.replies {
-                                let _ = reply_tx.try_send(r.clone());
-                            }
+                            let dropped = queue_replies(&scan.replies, &reply_tx);
 
                             let (seq, status_events) = {
                                 let Ok(mut guard) = reader_state.lock() else {
                                     break;
                                 };
+                                guard.replies_dropped = guard.replies_dropped.saturating_add(dropped);
+                                if scan.osc7501_queries_seen > 0 {
+                                    guard.status_asked_at.get_or_insert_with(Instant::now);
+                                }
                                 guard.osc7501_queries_seen += scan.osc7501_queries_seen;
                                 guard.da1_queries_seen += scan.da1_queries_seen;
                                 guard.dsr_queries_seen += scan.dsr_queries_seen;
                                 let seq = guard.ring.push(chunk);
                                 let mut emitted = Vec::new();
-                                if !scan.status_updates.is_empty() {
-                                    guard.native_osc7501_seen = true;
-                                }
                                 for upd in scan.status_updates {
-                                    if guard.status.apply(upd) {
+                                    // Its first report is news also where it changes nothing: that
+                                    // the program reports at all.
+                                    let first = !std::mem::replace(&mut guard.native_osc7501_seen, true);
+                                    if guard.status.apply(upd) || first {
                                         emitted.push((guard.status.root(), guard.status.subs()));
                                     }
                                 }
@@ -323,7 +387,7 @@ impl PaneHandle {
                 }
 
                 let exit_code = program_ended();
-                if let Some(ref root) = reader_program {
+                if let Some(ref root) = program {
                     cf_process::tree::forget_terminal(root);
                 }
                 if let Ok(mut guard) = reader_state.lock() {
@@ -336,6 +400,33 @@ impl PaneHandle {
             })
             .map_err(|e| PaneError::Spawn(e.to_string()))?;
 
+        // The terminal is opened and its program started under cf-process's lock, like every
+        // other process start. The program comes last: nothing after it can fail.
+        let (master, reader, writer, child) = cf_process::while_starting(|| {
+            let pair = pty_system.openpty(size).map_err(|e| PaneError::OpenPty(e.to_string()))?;
+            let reader = pair.master.try_clone_reader().map_err(|e| PaneError::OpenPty(e.to_string()))?;
+            let writer = pair.master.take_writer().map_err(|e| PaneError::OpenPty(e.to_string()))?;
+            let child = pair.slave.spawn_command(cmd);
+            // Closed before the writer is, whose last words nobody would read where no program
+            // started: macOS holds the closing of a terminal up for those.
+            drop(pair.slave);
+            let child = child.map_err(|e| PaneError::Spawn(e.to_string()))?;
+            Ok::<_, PaneError>((pair.master, reader, writer, child))
+        })?;
+
+        let killer = child.clone_killer();
+        let child_pid = child.process_id();
+        // What the program is, written down before anything here can collect it: a program
+        // that ends at once (a launcher that starts the real one and is done) is still
+        // known, and so is what it started.
+        let program = child_pid.and_then(cf_process::tree::known_session_leader);
+        let master = Arc::new(Mutex::new(master));
+        let writer = Arc::new(Mutex::new(writer));
+        // How the end of the program is waited for, once the terminal has ended.
+        let program_ended = crate::ending::program_end(child, &master);
+        let _ = writer_tx.send(Arc::clone(&writer));
+        let _ = started_tx.send(Started { reader, program: program.clone(), program_ended });
+
         Ok(Self {
             pane_id,
             state,
@@ -344,8 +435,8 @@ impl PaneHandle {
             killer: Arc::new(Mutex::new(Some(killer))),
             child: program,
             tree_end: Mutex::new(TreeEnd::NotAsked),
-            attached_clients,
-            closed,
+            attached_clients: Arc::new(AtomicUsize::new(0)),
+            closed: Arc::new(AtomicBool::new(false)),
             size_packed,
             events,
             lifecycle_events,
@@ -422,34 +513,15 @@ impl PaneHandle {
     }
 
     pub fn snapshot(&self) -> PaneSnapshot {
-        let Ok(guard) = self.state.lock() else {
-            return PaneSnapshot {
-                pane_id: self.pane_id.clone(),
-                alive: false,
-                exit_code: None,
-                cols: 0,
-                rows: 0,
-                seq: 0,
-                root_status: None,
-                sub_statuses: Vec::new(),
-                osc7501_queries_seen: 0,
-                da1_queries_seen: 0,
-                dsr_queries_seen: 0,
-            };
-        };
-        PaneSnapshot {
-            pane_id: self.pane_id.clone(),
-            alive: guard.alive,
-            exit_code: guard.exit_code,
-            cols: guard.cols,
-            rows: guard.rows,
-            seq: guard.ring.seq(),
-            root_status: guard.status.root(),
-            sub_statuses: guard.status.subs(),
-            osc7501_queries_seen: guard.osc7501_queries_seen,
-            da1_queries_seen: guard.da1_queries_seen,
-            dsr_queries_seen: guard.dsr_queries_seen,
+        match self.state.lock() {
+            Ok(guard) => guard.snapshot(&self.pane_id),
+            Err(_) => self.lost_snapshot(),
         }
+    }
+
+    /// What is said of a pane whose state a panic left unreadable: over, with nothing known of it.
+    fn lost_snapshot(&self) -> PaneSnapshot {
+        PaneSnapshot { pane_id: self.pane_id.clone(), ..PaneSnapshot::default() }
     }
 
     pub fn replay_since(&self, since_seq: Option<u64>) -> ReplayChunk {
@@ -462,39 +534,13 @@ impl PaneHandle {
     /// Reads both the pane snapshot and scrollback replay under a single state lock so
     /// `snapshot.seq == replay.seq` atomically and live chunks cannot slip between them.
     pub fn attach_snapshot(&self, since_seq: Option<u64>) -> (PaneSnapshot, ReplayChunk) {
-        let Ok(guard) = self.state.lock() else {
-            return (
-                PaneSnapshot {
-                    pane_id: self.pane_id.clone(),
-                    alive: false,
-                    exit_code: None,
-                    cols: 0,
-                    rows: 0,
-                    seq: 0,
-                    root_status: None,
-                    sub_statuses: Vec::new(),
-                    osc7501_queries_seen: 0,
-                    da1_queries_seen: 0,
-                    dsr_queries_seen: 0,
-                },
-                ReplayChunk { bytes: Vec::new(), seq: 0, truncated: false },
-            );
-        };
-        let replay = guard.ring.replay_since(since_seq);
-        let snapshot = PaneSnapshot {
-            pane_id: self.pane_id.clone(),
-            alive: guard.alive,
-            exit_code: guard.exit_code,
-            cols: guard.cols,
-            rows: guard.rows,
-            seq: replay.seq,
-            root_status: guard.status.root(),
-            sub_statuses: guard.status.subs(),
-            osc7501_queries_seen: guard.osc7501_queries_seen,
-            da1_queries_seen: guard.da1_queries_seen,
-            dsr_queries_seen: guard.dsr_queries_seen,
-        };
-        (snapshot, replay)
+        match self.state.lock() {
+            Ok(guard) => {
+                let replay = guard.ring.replay_since(since_seq);
+                (PaneSnapshot { seq: replay.seq, ..guard.snapshot(&self.pane_id) }, replay)
+            }
+            Err(_) => (self.lost_snapshot(), ReplayChunk { bytes: Vec::new(), seq: 0, truncated: false }),
+        }
     }
 
     pub fn write_input(&self, data: &[u8]) -> Result<(), PaneError> {
@@ -586,6 +632,7 @@ impl Drop for PaneHandle {
 
 #[cfg(all(test, unix))]
 mod tests {
+    use std::cell::Cell;
     use std::time::Duration;
 
     use cf_proto::ProgramState;
@@ -641,13 +688,9 @@ mod tests {
         assert!(text.contains("CLAUDE_CONFIG_DIR=/kept/config") && text.contains("CODEX_HOME=/kept/codex"), "{text:?}");
     }
 
-    #[tokio::test]
-    async fn answers_osc7501_probe_before_da1_on_real_pty_and_records_status() {
-        let tmp = tempfile::tempdir().unwrap();
-        let mut cfg = sh_cfg(tmp.path().to_string_lossy().to_string());
-        cfg.args = vec![
-            "-c".to_owned(),
-            r#"
+    /// Asks whether the terminal takes status reports and then for its DA1, as Claude Code does,
+    /// and reports only where the answers come in that order.
+    const PROBE: &str = r#"
 stty -echo raw
 printf '\033]7501;?\007\033[c'
 # Exact reply length: 79 bytes (OSC 7501 rev 0.4 BEL) + 7 bytes (DA1) = 86 bytes
@@ -662,9 +705,13 @@ case "$reply" in
     printf 'PROBE_ORDER_BAD:%s\n' "$reply"
     ;;
 esac
-"#
-            .to_owned(),
-        ];
+"#;
+
+    #[tokio::test]
+    async fn answers_osc7501_probe_before_da1_on_real_pty_and_records_status() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut cfg = sh_cfg(tmp.path().to_string_lossy().to_string());
+        cfg.args = vec!["-c".to_owned(), PROBE.to_owned()];
 
         let pane = PaneHandle::spawn(cfg).unwrap();
         let exited = ended_within(&pane, Duration::from_secs(5)).await;
@@ -681,6 +728,142 @@ esac
         assert_eq!(snap.osc7501_queries_seen, 1);
         assert_eq!(snap.da1_queries_seen, 1);
         assert_eq!(snap.root_status.unwrap().state, ProgramState::Idle);
+        assert!(snap.status_seen && snap.status_asked_at.is_some());
+        assert_eq!(snap.replies_dropped, 0);
+    }
+
+    /// As many terminals as a host starts at once when it is opened again: each is answered well
+    /// within the 2 s Claude Code waits, in the order it asked.
+    #[tokio::test]
+    async fn twenty_terminals_started_together_are_each_answered_within_two_seconds() {
+        const ANSWERED_WITHIN: Duration = Duration::from_secs(2);
+        let tmp = tempfile::tempdir().unwrap();
+        let mut waiting: Vec<PaneHandle> = (0..20)
+            .map(|_| {
+                let mut cfg = sh_cfg(tmp.path().to_string_lossy());
+                cfg.args = vec!["-c".to_owned(), PROBE.to_owned()];
+                PaneHandle::spawn(cfg).unwrap()
+            })
+            .collect();
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while !waiting.is_empty() {
+            waiting.retain(|pane| {
+                let snap = pane.snapshot();
+                let said = || String::from_utf8_lossy(&pane.replay_since(None).bytes).into_owned();
+                let late = snap.status_asked_at.is_some_and(|asked| asked.elapsed() > ANSWERED_WITHIN);
+                // It reports only once it has read both answers, in their order.
+                assert!(snap.status_seen || (snap.alive && !late), "not answered in time: {snap:?} {:?}", said());
+                assert_eq!(snap.replies_dropped, 0);
+                !snap.status_seen
+            });
+            assert!(Instant::now() < deadline, "{} terminals never asked", waiting.len());
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn when_a_program_first_asked_for_status_reports_is_kept_as_it_asks_again() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut cfg = sh_cfg(tmp.path().to_string_lossy());
+        cfg.args = vec![
+            "-c".to_owned(),
+            r"stty -echo; read -r _; printf '\033]7501;?\007'; read -r _; printf '\033]7501;?\007'; read -r _"
+                .to_owned(),
+        ];
+        let pane = PaneHandle::spawn(cfg).unwrap();
+        let asked = |times: u32| {
+            let pane = &pane;
+            async move {
+                let deadline = Instant::now() + Duration::from_secs(5);
+                while pane.snapshot().osc7501_queries_seen < times {
+                    assert!(Instant::now() < deadline, "it did not ask {times} times");
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+                pane.snapshot().status_asked_at
+            }
+        };
+        assert_eq!(asked(0).await, None);
+        pane.write_input(b"go\n").unwrap();
+        let first = asked(1).await;
+        assert!(first.is_some());
+        pane.write_input(b"go\n").unwrap();
+        assert_eq!(asked(2).await, first);
+        // It asked, and has reported nothing.
+        assert!(!pane.snapshot().status_seen);
+        pane.kill();
+    }
+
+    #[test]
+    fn answers_of_one_read_are_queued_whole_in_the_order_asked_or_counted_as_dropped() {
+        let scan = QueryScanner::new().feed(b"\x1b]7501;?\x07\x1b[c\x1b[6n");
+        let (queue, queued) = std::sync::mpsc::sync_channel(1);
+        assert_eq!(queue_replies(&[], &queue), 0);
+        assert_eq!(queue_replies(&scan.replies, &queue), 0);
+        // Full: none of the three goes in, so no answer to DA1 goes without the one before it.
+        assert_eq!(queue_replies(&scan.replies, &queue), 3);
+        let status = format!("\x1b]7501;{}\x07", crate::OSC_7501_QUERY_REPLY_BODY);
+        let replies = queued.recv().unwrap();
+        assert_eq!((replies.bytes, replies.count), (format!("{status}\x1b[?62;c\x1b[1;1R").into_bytes(), 3));
+        assert!(queued.try_recv().is_err());
+        // Closed: the terminal took no more input.
+        drop(queued);
+        assert_eq!(queue_replies(&scan.replies, &queue), 3);
+    }
+
+    /// Once an answer does not go in whole, it and every one queued after it count as dropped, and
+    /// none of those is written: an answer to DA1 may not go in without the one before it.
+    #[test]
+    fn answers_queued_behind_one_that_does_not_go_in_are_counted_and_not_written() {
+        /// Takes `takes` writes, then fails one, and would take the ones after it.
+        struct Fails {
+            takes: usize,
+            written: Arc<Mutex<Vec<Vec<u8>>>>,
+        }
+        impl Write for Fails {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                let mut written = self.written.lock().unwrap();
+                written.push(bytes.to_vec());
+                if written.len() == self.takes + 1 {
+                    return Err(std::io::ErrorKind::BrokenPipe.into());
+                }
+                Ok(bytes.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let written = Arc::new(Mutex::new(Vec::new()));
+        let writer: Mutex<Box<dyn Write + Send>> =
+            Mutex::new(Box::new(Fails { takes: 1, written: Arc::clone(&written) }));
+        let (queue, queued) = std::sync::mpsc::sync_channel(8);
+        for (bytes, count) in [(b"a", 1), (b"b", 2), (b"c", 3), (b"d", 1)] {
+            queue.send(Replies { bytes: bytes.to_vec(), count }).unwrap();
+        }
+        drop(queue);
+        let dropped = std::cell::Cell::new(0);
+        write_replies(&queued, &writer, |count| dropped.set(dropped.get() + count));
+        assert_eq!(dropped.get(), 2 + 3 + 1);
+        assert_eq!(*written.lock().unwrap(), [b"a", b"b"]);
+    }
+
+    #[tokio::test]
+    async fn answers_a_program_never_takes_are_counted_and_hold_up_nothing_it_says() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut cfg = sh_cfg(tmp.path().to_string_lossy());
+        // It asks on and on, and reads none of the answers.
+        cfg.args = vec!["-c".to_owned(), r"stty -echo raw; while :; do printf '\033[c'; done".to_owned()];
+        let pane = PaneHandle::spawn(cfg).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while pane.snapshot().replies_dropped == 0 {
+            assert!(Instant::now() < deadline, "nothing was dropped: {:?}", pane.snapshot());
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let read = pane.snapshot().seq;
+        while pane.snapshot().seq == read {
+            assert!(Instant::now() < deadline, "its output is no longer read");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        pane.kill();
     }
 
     #[tokio::test]
@@ -746,6 +929,67 @@ IFS= read -r go
                 }
             }
         }
+    }
+
+    thread_local! {
+        /// What the thread does that cannot be started for a terminal opened on this one.
+        static CANNOT_START: Cell<Option<&'static str>> = const { Cell::new(None) };
+    }
+
+    /// `thread`, or where the test says so, one with more stack than there is address space. It is
+    /// tried a moment later: a program started before it would be well under way by then.
+    pub(super) fn or_one_that_cannot_start(does: &str, thread: thread::Builder) -> thread::Builder {
+        if CANNOT_START.get() != Some(does) {
+            return thread;
+        }
+        thread::sleep(Duration::from_millis(300));
+        thread.stack_size(1 << 60)
+    }
+
+    /// A terminal one of whose threads cannot be started has no program: nobody would read it, end
+    /// it or collect it. On macOS one killed with its output unread is not over until its terminal is
+    /// closed, and waiting for it with the terminal open never ends.
+    #[test]
+    fn no_program_is_started_where_a_thread_of_its_terminal_cannot_be() {
+        for says in ["echo said;", ""] {
+            for cannot_start in [None, Some("reply"), Some("read")] {
+                let why = format!("{cannot_start:?} cannot start, it says {says:?}");
+                let tmp = tempfile::tempdir().unwrap();
+                let mut cfg = sh_cfg(tmp.path().to_string_lossy());
+                cfg.args = vec!["-c".to_owned(), format!("{says} echo $$ > began; exec sleep 30")];
+                let (tx, rx) = std::sync::mpsc::channel();
+                thread::spawn(move || {
+                    CANNOT_START.set(cannot_start);
+                    let _ = tx.send(PaneHandle::spawn(cfg));
+                });
+                let spawned = rx.recv_timeout(Duration::from_secs(5)).unwrap_or_else(|_| panic!("it hangs: {why}"));
+                let began = tmp.path().join("began");
+                match spawned {
+                    Ok(_pane) => {
+                        assert_eq!(cannot_start, None);
+                        let deadline = Instant::now() + Duration::from_secs(5);
+                        while !began.exists() {
+                            assert!(Instant::now() < deadline, "it never began: {why}");
+                            thread::sleep(Duration::from_millis(10));
+                        }
+                    }
+                    Err(PaneError::Spawn(_)) => assert!(cannot_start.is_some() && !began.exists(), "{why}"),
+                    Err(other) => panic!("{other}: {why}"),
+                }
+            }
+        }
+    }
+
+    /// Every other start waits for the one under way, so one that fails is over at once.
+    #[test]
+    fn a_program_that_is_not_there_is_said_not_to_be_at_once() {
+        let tmp = tempfile::tempdir().unwrap();
+        let began = Instant::now();
+        for _ in 0..5 {
+            let cfg = PaneConfig::new("/no/such/program", tmp.path().to_string_lossy()).with_env(&test_env());
+            assert!(matches!(PaneHandle::spawn(cfg), Err(PaneError::Spawn(_))));
+        }
+        assert!(began.elapsed() < Duration::from_secs(1), "{:?}", began.elapsed());
     }
 
     async fn ended_within(pane: &PaneHandle, limit: Duration) -> bool {
@@ -1130,6 +1374,46 @@ esac
         assert!(!pane.inject_fallback_status(done));
         assert_eq!(pane.snapshot().root_status.map(|r| r.state), Some(ProgramState::Working));
         pane.kill();
+    }
+
+    /// That a program reports at all is told, also where its first report changes nothing: one that
+    /// it has none to show, or one the host had taken already in its place.
+    #[tokio::test]
+    async fn the_first_report_is_told_of_whatever_it_changes() {
+        let tmp = tempfile::tempdir().unwrap();
+        for (fallback, reports, then) in
+            [(None, "clear", None), (Some(ProgramState::Idle), "idle", Some(ProgramState::Idle))]
+        {
+            let mut cfg = sh_cfg(tmp.path().to_string_lossy());
+            let report = format!("read -r _line; printf '\\033]7501;state={reports}\\007'");
+            cfg.args = vec!["-c".to_owned(), format!("{report}; {report}; echo; echo both; sleep 5")];
+            let pane = PaneHandle::spawn(cfg).unwrap();
+            if let Some(state) = fallback {
+                let record = Osc7501Record {
+                    state,
+                    kind: None,
+                    app: None,
+                    id: None,
+                    progress: None,
+                    msg: None,
+                    blocked_seq: None,
+                };
+                assert!(pane.inject_fallback_status(record));
+            }
+            let mut lifecycle = pane.subscribe_lifecycle();
+            pane.write_input(b"go\n").unwrap();
+            assert_eq!(next_root(&mut lifecycle).await.map(|root| root.state), then, "{reports}");
+            assert!(pane.has_native_status(), "{reports}");
+            // The same again is no news.
+            pane.write_input(b"go\n").unwrap();
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !String::from_utf8_lossy(&pane.replay_since(None).bytes).contains("both") {
+                assert!(Instant::now() < deadline, "{reports}");
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            assert!(lifecycle.try_recv().is_err(), "{reports}");
+            pane.kill();
+        }
     }
 
     /// The next status a terminal reports, within two seconds.

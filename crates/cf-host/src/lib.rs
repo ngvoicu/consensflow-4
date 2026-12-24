@@ -31,6 +31,8 @@ pub mod updater;
 pub mod wire;
 
 pub use board::{BoardConfig, BoardRuntime, Leftovers, UpdateReadiness};
+#[cfg(feature = "fault-inject")]
+pub use cf_panes::fault::lose_status_answers;
 pub use client::{ClientError, HostClient};
 pub use lease::{DesktopLeaseManager, LeaseError};
 pub use machines::{MachineProfile, MachineRegistry, MachineRunMode};

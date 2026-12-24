@@ -931,6 +931,7 @@ impl BoardRuntime {
             }
             self.board.caller_with_run_gen(pass)?
         };
+        self.note_call_from(&caller, pass, &call);
         // Refuse owner-only reads before inspecting or recording a member's session.
         if caller != Caller::Person {
             match call {

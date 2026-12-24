@@ -12,6 +12,9 @@ pub struct PaneFacts {
     pub alive: bool,
     /// Whether the program has reported idle, or the end of a turn, since it started.
     pub idle_since_launch: bool,
+    /// Whether the program's first report is overdue: it has reported nothing at all since it
+    /// started, for longer than the host waits for it.
+    pub never_reported: bool,
     /// What the program reports now.
     pub state: Option<ProgramState>,
     /// How long ago that report last changed.
@@ -27,6 +30,9 @@ pub struct PaneFacts {
 pub enum Hold {
     NoPane,
     Starting,
+    /// Its harness has reported nothing since it started, for longer than one that is starting
+    /// takes. The host says so ([`crate::Telling::give_up_on_first_report`]); any report ends it.
+    NeverReported,
     /// It reported, and has since taken its report back.
     Silent,
     Working,
@@ -79,6 +85,7 @@ impl Hold {
         match self {
             Hold::NoPane => "terminal has not started yet",
             Hold::Starting => "waiting for harness to become ready",
+            Hold::NeverReported => "its harness has not reported its status since it started",
             Hold::Silent => "harness stopped reporting status",
             Hold::Working => "working",
             Hold::Blocked => "waiting for input in its terminal",
@@ -113,8 +120,8 @@ pub enum GaveUp {
     /// Told, and no turn began; or handed to its harness and not taken. Nothing more is
     /// told until the person has had a hand in its terminal.
     Stuck,
-    /// A reminder was sent and not confirmed, or its delivery command could not be started;
-    /// nothing more is sent by the board (`CID-03`).
+    /// A reminder was sent and not confirmed, its delivery command could not be started
+    /// (`CID-03`), or its harness never reported its status: nothing more is sent by the board.
     Unconfirmed,
     /// Its terminal could not be started. The person starts it.
     NotStarted,
@@ -124,13 +131,14 @@ pub enum GaveUp {
 
 impl Hold {
     /// How the board stopped trying by itself, when it did: it told the pane, as often as
-    /// it does, and nothing came of it. The other reasons wait on the person, on work under
-    /// way or on a moment passing, and end by themselves.
+    /// it does, and nothing came of it, or its harness never reported that it may be told. The
+    /// other reasons wait on the person, on work under way or on a moment passing, and end by
+    /// themselves: `Starting` with the harness's first idle, or else as `NeverReported`.
     pub fn gave_up(self) -> Option<GaveUp> {
         match self {
             Hold::ToldNotRead => Some(GaveUp::NotRead),
             Hold::ToldNotStarted | Hold::DoorNotTaken => Some(GaveUp::Stuck),
-            Hold::ReminderUnresolved | Hold::DoorFailed => Some(GaveUp::Unconfirmed),
+            Hold::ReminderUnresolved | Hold::DoorFailed | Hold::NeverReported => Some(GaveUp::Unconfirmed),
             _ => None,
         }
     }
@@ -150,7 +158,7 @@ pub fn may_point(facts: &PaneFacts) -> Result<(), Hold> {
         return Err(Hold::NoPane);
     }
     if !facts.idle_since_launch {
-        return Err(Hold::Starting);
+        return Err(if facts.never_reported { Hold::NeverReported } else { Hold::Starting });
     }
     match facts.state {
         None => return Err(Hold::Silent),
@@ -176,6 +184,7 @@ mod tests {
         PaneFacts {
             alive: true,
             idle_since_launch: true,
+            never_reported: false,
             state: Some(ProgramState::Idle),
             unchanged_for_ms: 5_000,
             settle_ms: 1_500,
@@ -192,7 +201,7 @@ mod tests {
         for hold in [Hold::ToldNotStarted, Hold::DoorNotTaken] {
             assert_eq!(hold.gave_up(), Some(GaveUp::Stuck), "{hold:?}");
         }
-        for hold in [Hold::ReminderUnresolved, Hold::DoorFailed] {
+        for hold in [Hold::ReminderUnresolved, Hold::DoorFailed, Hold::NeverReported] {
             assert_eq!(hold.gave_up(), Some(GaveUp::Unconfirmed), "{hold:?}");
         }
         for hold in [
@@ -233,6 +242,8 @@ mod tests {
         // A startup screen that reports nothing (a trust or update chooser) looks like this.
         let silent = PaneFacts { idle_since_launch: false, state: None, ..idle() };
         assert_eq!(may_point(&silent), Err(Hold::Starting));
+        // Silent for longer than a start takes: said as that, and typed into no more than before.
+        assert_eq!(may_point(&PaneFacts { never_reported: true, ..silent }), Err(Hold::NeverReported));
         let asking = PaneFacts { idle_since_launch: false, state: Some(ProgramState::Blocked), ..idle() };
         assert_eq!(may_point(&asking), Err(Hold::Starting));
     }
@@ -259,6 +270,7 @@ mod tests {
         for hold in [
             Hold::NoPane,
             Hold::Starting,
+            Hold::NeverReported,
             Hold::Silent,
             Hold::Working,
             Hold::Blocked,

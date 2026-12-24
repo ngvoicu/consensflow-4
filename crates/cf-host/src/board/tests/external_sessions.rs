@@ -1049,3 +1049,89 @@ fi"#,
     assert!(matches!(started, BoardReply::MemberStarted { failed: None, .. }), "{started:?}");
     rt.handle(None, Some("slow"), None, None, BoardCall::MemberStop { name: "chief".into() }).unwrap();
 }
+
+/// One whose harness reported no status, ended to be started again: on the session it was
+/// imported on, or on none where its record is another's by then.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn an_import_that_reported_no_status_is_started_again_on_its_own_session_or_not_at_all() {
+    for changed in [false, true] {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = cf_base::paths::canonical(tmp.path()).unwrap();
+        let file = pi_record(&home, &home, "saved");
+        script(&home, "pi", "printf '%s\\n' \"$@\" >> \"$HOME/argv\"\nprintf '\\033]7501;?\\007'\nread -r line");
+        let rt = runtime(&home);
+        rt.handle(None, None, None, None, project_start(&home, "saved")).unwrap();
+        let ledger = rt.board.ledger();
+        let project = ledger.project(1).unwrap().unwrap();
+        let chief = ledger.member_by_name(1, "chief").unwrap().unwrap();
+        let key = PaneKey::own(chief.id);
+        rt.board.say(&Caller::Person, &project, "chief", "Please continue.").unwrap();
+        let running = || rt.slots()[&key].live.as_ref().map(|live| live.pane_id.clone());
+        let start_error = || rt.slots()[&key].start_error.clone();
+        let until = async |what: &str, holds: &dyn Fn() -> bool| {
+            let until = Instant::now() + Duration::from_secs(10);
+            while !holds() {
+                assert!(Instant::now() < until, "{what}: {:?}", start_error());
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        };
+
+        let first = rt.panes.get(&running().unwrap()).unwrap();
+        until("it asked", &|| first.snapshot().status_asked_at.is_some()).await;
+        if changed {
+            write(&file, "replacement");
+        }
+        let due = rt.uptime_at(first.snapshot().status_asked_at.unwrap()).saturating_add_ms(60_000);
+        until("what came of it", &|| {
+            rt.deliver_at(due);
+            start_error().is_some() || running().is_some_and(|id| id != first.pane_id())
+        })
+        .await;
+
+        assert!(!first.snapshot().alive);
+        assert_eq!((running().is_none(), start_error().is_some()), (changed, changed), "{:?}", start_error());
+        assert_eq!(ledger.conversation_of(chief.id, None).unwrap(), Some(("pi".into(), "saved".into())));
+        assert_eq!(rt.board.waiting_for(chief.id, None).unwrap(), 1);
+        let starts = if changed { 1 } else { 2 };
+        let argv = || fs::read_to_string(home.join("argv")).unwrap_or_default();
+        until("each start's arguments", &|| argv().matches("--session\n").count() >= starts).await;
+        assert_eq!(argv().matches(&format!("--session\n{}\n", file.display())).count(), starts);
+        assert!(!argv().contains("--session-id"));
+    }
+}
+
+/// An imported session that was used in its terminal was taken up there, whatever its harness
+/// reported: the end of that terminal is no failure to take it up.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn an_import_used_before_any_report_is_not_said_to_have_failed_as_it_ends() {
+    let tmp = tempfile::tempdir().unwrap();
+    let home = cf_base::paths::canonical(tmp.path()).unwrap();
+    pi_record(&home, &home, "saved");
+    script(&home, "pi", "read -r line");
+    let rt = runtime(&home);
+    rt.handle(None, None, None, None, project_start(&home, "saved")).unwrap();
+    let chief = rt.board.ledger().member_by_name(1, "chief").unwrap().unwrap();
+    let key = PaneKey::own(chief.id);
+    let taken_up = || {
+        let slots = rt.slots();
+        let live = slots[&key].live.as_ref()?;
+        Some((live.pane_id.clone(), live.took_up.as_ref().map(|taken| taken.name.clone())))
+    };
+    let (first, name) = taken_up().unwrap();
+    assert_eq!(name.as_deref(), Some("saved"));
+    rt.write_person_input(&first, b"/exit\r").unwrap();
+    let until = Instant::now() + Duration::from_secs(10);
+    while taken_up().is_some() {
+        assert!(Instant::now() < until, "it did not end");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    {
+        let slots = rt.slots();
+        assert_eq!((slots[&key].start_error.as_deref(), slots[&key].failed_starts), (None, 1));
+    }
+    rt.handle(None, Some("demo"), None, None, BoardCall::MemberStart { name: "chief".into() }).unwrap();
+    let (second, name) = taken_up().unwrap();
+    assert!(second != first && name.as_deref() == Some("saved"));
+}

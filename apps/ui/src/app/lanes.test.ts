@@ -287,18 +287,20 @@ describe("what a folded group says beside its name", () => {
 });
 
 // The host's own words (`cf_engine::delivery::Hold::reason`), as `cf-host`'s `terminal_shown` says
-// them to the person of a live terminal: the five it gave up on (`Hold::gave_up`), `Silent`,
+// them to the person of a live terminal: the six it gave up on (`Hold::gave_up`), `Silent`,
 // `ScreenOpen`, `DraftUnsure` and `ThreadUnconfirmed` end with where to look.
 describe("a delivery the board gave up on (BUC-A1)", () => {
-  // The two of `GaveUp::Unconfirmed` (CID-03); the first has a "; " of its own.
+  // The three of `GaveUp::Unconfirmed`; the first has a "; " of its own.
   const REMINDER_UNRESOLVED = "notified once, and that notice is not confirmed; nothing more is sent until it reads its inbox, or after a stop and start";
   const DOOR_FAILED = "its harness's own delivery command could not be started";
+  const NEVER_REPORTED = "its harness has not reported its status since it started";
   const GAVE_UP = [
     "notified twice without reading its inbox",
     "notified, but no turn started",
     "harness has not picked up the queued message",
     REMINDER_UNRESOLVED,
     DOOR_FAILED,
+    NEVER_REPORTED,
   ];
   const SCREEN = "see: cf4 screen w1 T-1";
   const QUIET = [

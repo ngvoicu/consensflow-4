@@ -1,5 +1,7 @@
 pub mod conpty;
 mod ending;
+#[cfg(feature = "fault-inject")]
+pub mod fault;
 pub mod modes;
 pub mod pty;
 pub mod ring;

@@ -6,7 +6,7 @@ rust-version.workspace = true
 license.workspace = true
 
 [features]
-fault-inject = ["cf-engine/fault-inject"]
+fault-inject = ["cf-engine/fault-inject", "cf-panes/fault-inject"]
 
 [dependencies]
 base64.workspace = true
