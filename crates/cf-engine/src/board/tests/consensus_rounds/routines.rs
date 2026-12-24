@@ -806,7 +806,99 @@ fn a_run_goes_on_after_a_restart() {
     assert_eq!(group.last_run(id).state, Ran::Done);
 }
 
-/// Routines are the person's alone, and what is wrong with one is said as it is saved.
+/// Every Counsel, the Coordinator too, lists the routines and drafts one: off and with no next time,
+/// whatever was asked, brought to the Inbox and to nobody's terminal. Nobody else does, the person
+/// neither, who writes their own.
+#[test]
+fn a_counsels_draft_is_off_until_the_person_turns_it_on() {
+    let group = Group::new(&["c1", "c2"], &["c3"]);
+    let (board, project) = (&group.board, &group.project);
+    for role in MemberRole::TAKING {
+        group.hire(&spec(role.word(), role));
+    }
+    let drafts = |name: &str, asked: &RoutineSpec| board.routine_draft(&group.who(name), project, asked);
+
+    let mut ids = Vec::new();
+    for (name, coordinated) in [("lead", true), ("c1", false), ("c3", false)] {
+        let asked = asks(&format!(" Of {name} "), &["@c1", "c2"], coordinated);
+        assert!(asked.enabled);
+        let drafted = drafts(name, &asked).unwrap();
+        assert_eq!((drafted.routine.enabled, drafted.next_run_at_ms), (false, None));
+        assert_eq!((drafted.auto_paused, drafted.problem.as_deref(), drafted.running), (false, None, false));
+        let kept = board.ledger().routine(drafted.id).unwrap().unwrap();
+        assert_eq!((kept.paused_reason, kept.next_run_at_ms, kept.settings.enabled), (None, None, false));
+        let brought = group.brought();
+        assert_eq!(brought.len(), 1);
+        let first = format!("Routine draft \"Of {name}\" (#{}) from @{name}: off until you turn it on.", drafted.id);
+        assert_eq!(brought[0].lines().next(), Some(first.as_str()));
+        assert!(brought[0].ends_with(&format!("Prompt:\nWhat of  Of {name} ?")), "{brought:?}");
+        assert_eq!(board.routine_list(&group.who(name), project).unwrap().last(), Some(&drafted));
+        ids.push(drafted.id);
+    }
+    assert_eq!(board.routines_attention(project).unwrap(), 0, "a draft is no error");
+    assert_eq!(board.routines_next_at().unwrap(), None);
+    group.comes_to(EIGHT + DAY);
+    assert_eq!(group.ticks(), crate::RoutineTick::default());
+    assert!(group.awaited().is_empty());
+    for name in ["lead", "c1", "c2", "c3"] {
+        assert_eq!(group.waiting(name), 0, "{name}");
+    }
+
+    let good = asks("Morning", &["c1"], false);
+    for name in ["chief"].into_iter().chain(MemberRole::TAKING.map(MemberRole::word)) {
+        not_allowed(board.routine_list(&group.who(name), project));
+        not_allowed(drafts(name, &good));
+    }
+    not_allowed(board.routine_draft(&YOU, project, &good));
+    assert_eq!(board.routine_list(&YOU, project).unwrap().len(), ids.len());
+    assert!(group.brought().is_empty());
+
+    let on = board.routine_set_enabled(&YOU, project, ids[1], true).unwrap();
+    assert_eq!(on.next_run_at_ms, Some(EIGHT + 2 * DAY));
+}
+
+/// A draft is checked as a routine the person saves is, and one that is refused leaves nothing behind.
+/// A project takes none beyond fifty routines, nor while it is archived.
+#[test]
+fn a_draft_is_checked_and_a_project_takes_only_so_many() {
+    let mut group = Group::new(&["c1", "c2"], &[]);
+    let drafts =
+        |group: &Group, asked: &RoutineSpec| group.board.routine_draft(&group.who("c1"), &group.project, asked);
+    let good = asks("Morning", &["c1"], false);
+    type Change = fn(&mut RoutineSpec);
+    let changes: [(Change, &str); 9] = [
+        (|one| one.name = "Two\nlines".into(), "name is one line"),
+        (|one| one.prompt = " ".into(), "say what the routine asks"),
+        (|one| one.members.clear(), "at least one Counsel"),
+        (|one| one.members.push("lead".into()), "@lead is none"),
+        (|one| one.coordinated = true, "at least two Counsels"),
+        (|one| one.timeout_minutes = 4, "5 to 240 minutes"),
+        (|one| one.schedule.days.clear(), "one day of the week"),
+        (|one| one.schedule.times = vec!["9:00".into()], "no time of the day"),
+        (|one| one.schedule.timezone = "Mars/Olympus".into(), "no time zone"),
+    ];
+    for (change, why) in changes {
+        let mut asked = good.clone();
+        change(&mut asked);
+        let refused = refusal(drafts(&group, &asked));
+        assert!(refused.contains(why), "{why:?}: {refused}");
+    }
+    assert!(group.brought().is_empty() && group.board.routine_list(&YOU, &group.project).unwrap().is_empty());
+
+    for _ in 0..50 {
+        drafts(&group, &good).unwrap();
+    }
+    assert!(refusal(drafts(&group, &good)).contains("has 50 routines"));
+    assert_eq!(group.brought().len(), 50);
+    let first = group.board.routine_list(&YOU, &group.project).unwrap()[0].id;
+    group.board.routine_remove(&YOU, &group.project, first).unwrap();
+    group.project = group.board.project_archive(&YOU, &group.project).unwrap();
+    assert!(refusal(drafts(&group, &good)).contains("archived"));
+    group.project = group.board.project_restore(&YOU, &group.project).unwrap();
+    drafts(&group, &good).unwrap();
+}
+
+/// Routines are changed by the person alone, and what is wrong with one is said as it is saved.
 #[test]
 fn a_routine_is_the_persons_and_checked_as_it_is_saved() {
     let group = Group::new(&["c1", "c2"], &["c3"]);
@@ -816,7 +908,6 @@ fn a_routine_is_the_persons_and_checked_as_it_is_saved() {
     let (board, project) = (&group.board, &group.project);
     for name in ["chief", "lead", "c1"] {
         let caller = group.who(name);
-        not_allowed(board.routine_list(&caller, project));
         not_allowed(board.routine_runs(&caller, project, saved.id, None, None));
         not_allowed(board.routine_preview(&caller, &good.schedule));
         not_allowed(board.routine_save(&caller, project, None, &good));

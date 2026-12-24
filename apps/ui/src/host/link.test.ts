@@ -1073,23 +1073,25 @@ describe("a board change cut off by a dropped connection", () => {
       { call: "routineRemove", id: 1 },
       { call: "routineRunNow", id: 1 },
     ];
+    const draft: BoardCall = { call: "routineDraft", routine };
     const bare = machine(["mac-a"]);
     const old = new ShellLink(bare.calls, 5);
     await settle();
     for (const call of [...reads, ...changes]) {
       await expect(old.request(board(call))).rejects.toThrow(/does not support routines\. Nothing was sent/);
     }
+    await expect(old.request(board(draft))).rejects.toThrow(/does not support routine drafts\. Nothing was sent/);
     expect(bare.sent).toEqual([]);
     old.dispose();
 
     const drop = new Error("host connection closed");
-    for (const call of changes) {
+    for (const call of [...changes, draft]) {
       for (const [hostIds, sent] of [
         [["mac-a", "mac-a"], 2],
         [["mac-a", ""], 1],
       ] as const) {
         const fake = machine([...hostIds]);
-        fake.advertise("routines");
+        fake.advertise("routines", "routine-draft");
         const link = new ShellLink(fake.calls, 5);
         await settle();
         fake.answer(

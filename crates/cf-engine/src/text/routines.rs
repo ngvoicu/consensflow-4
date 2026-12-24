@@ -1,7 +1,7 @@
 //! What the board writes for a routine: how its Counsels are to answer while nobody is there, and
-//! what the user is brought of a run.
+//! what the user is brought of a run and of a draft.
 
-use cf_proto::ConsensusEntryKind;
+use cf_proto::{ConsensusEntryKind, RoutineSchedule, RoutineSpec};
 
 use super::ConsensusReplyText;
 
@@ -57,6 +57,35 @@ pub fn routine_reports_body(name: &str, round: u32, reports: &[ConsensusReplyTex
     routine_message(name, round, what, note.into_iter().chain(said.iter().map(String::as_str)))
 }
 
+/// When a routine runs, in a line: "Mon, Thu 09:00, 17:30 (Europe/Bucharest)".
+pub fn routine_times(schedule: &RoutineSchedule) -> String {
+    let days: Vec<&str> = schedule.days.iter().map(|day| day.short()).collect();
+    format!("{} {} ({})", days.join(", "), schedule.times.join(", "), schedule.timezone)
+}
+
+/// Whom a routine asks: "@c1, @c2".
+pub fn routine_members(members: &[String]) -> String {
+    members.iter().map(|name| format!("@{name}")).collect::<Vec<_>>().join(", ")
+}
+
+/// A routine the Counsel `author` drafted, as the user is brought it. Its first line keeps one form, by
+/// which the app can tell a draft and its routine.
+pub fn routine_draft_body(id: i64, author: &str, routine: &RoutineSpec) -> String {
+    let together = if routine.coordinated { ", coordinated by the Consensus Coordinator" } else { "" };
+    format!(
+        "Routine draft \"{}\" (#{id}) from @{author}: off until you turn it on.\n\n\
+         - Runs: {}\n\
+         - Asks: {}{together}\n\
+         - Waits for replies: up to {} minutes\n\n\
+         Prompt:\n{}",
+        routine.name,
+        routine_times(&routine.schedule),
+        routine_members(&routine.members),
+        routine.timeout_minutes,
+        routine.prompt
+    )
+}
+
 /// Its first line names the routine and the round, by which the app opens the whole of it.
 fn routine_message<'a>(name: &str, round: u32, what: &str, parts: impl Iterator<Item = &'a str>) -> String {
     let mut body = format!("Routine \"{name}\", round {round}: {what}");
@@ -69,7 +98,36 @@ fn routine_message<'a>(name: &str, round: u32, what: &str, parts: impl Iterator<
 
 #[cfg(test)]
 mod tests {
+    use cf_proto::RoutineWeekday;
+
     use super::*;
+
+    #[test]
+    fn a_draft_is_told_whole_with_what_it_is_in_the_first_line() {
+        let mut routine = RoutineSpec {
+            name: "Morning".to_owned(),
+            prompt: "What changed?\n\nName the files.".to_owned(),
+            members: vec!["c1".to_owned(), "c2".to_owned()],
+            coordinated: true,
+            schedule: RoutineSchedule {
+                days: vec![RoutineWeekday::Monday, RoutineWeekday::Thursday],
+                times: vec!["09:00".to_owned(), "17:30".to_owned()],
+                timezone: "Europe/Bucharest".to_owned(),
+            },
+            timeout_minutes: 45,
+            enabled: false,
+        };
+        assert_eq!(
+            routine_draft_body(4, "lead", &routine),
+            "Routine draft \"Morning\" (#4) from @lead: off until you turn it on.\n\n\
+             - Runs: Mon, Thu 09:00, 17:30 (Europe/Bucharest)\n\
+             - Asks: @c1, @c2, coordinated by the Consensus Coordinator\n\
+             - Waits for replies: up to 45 minutes\n\n\
+             Prompt:\nWhat changed?\n\nName the files."
+        );
+        routine.coordinated = false;
+        assert!(routine_draft_body(4, "c1", &routine).contains("\n- Asks: @c1, @c2\n"));
+    }
 
     #[test]
     fn nothing_to_report_is_told_with_or_without_a_full_stop_and_alone() {

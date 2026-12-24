@@ -385,9 +385,9 @@ fn positive(value: &Value) -> Option<u32> {
     value.as_u64().and_then(|n| u32::try_from(n).ok()).filter(|n| *n > 0)
 }
 
-/// One `spec_*` or `consensus_*` tool's arguments, read strictly: a field the tool does not list, or a wrong type
-/// or value (`null` included: only a field left out takes its default) is refused in fixed words
-/// that name the field the tool lists, never what was given.
+/// One `spec_*`, `consensus_*` or `routine_*` tool's arguments, read strictly: a field the tool does
+/// not list, or a wrong type or value (`null` included: only a field left out takes its default) is
+/// refused in fixed words that name the field the tool lists, never what was given.
 pub(crate) struct ToolArgs<'a> {
     tool: &'a str,
     fields: Option<&'a Map<String, Value>>,
@@ -421,7 +421,7 @@ impl<'a> ToolArgs<'a> {
         self.fields?.get(key)
     }
 
-    fn invalid(&self, key: &str, why: &str) -> CatalogError {
+    pub(crate) fn invalid(&self, key: &str, why: &str) -> CatalogError {
         CatalogError::new(CatalogError::INVALID_ARGUMENT, format!("{}'s {key}: {why}. Nothing was done.", self.tool))
     }
 
@@ -488,6 +488,14 @@ impl<'a> ToolArgs<'a> {
                 .map(Some),
             Some(other) => Err(self.wrong_type(key, "an array", other)),
         }
+    }
+
+    pub(crate) fn need_list<T>(
+        &self,
+        key: &str,
+        item: impl Fn(&Value) -> Result<T, String>,
+    ) -> Result<Vec<T>, CatalogError> {
+        self.list(key, item)?.ok_or_else(|| self.missing(key))
     }
 
     fn milestones(&self) -> Result<Option<Vec<SpecMilestoneView>>, CatalogError> {
@@ -1775,20 +1783,25 @@ pub(crate) mod tests {
             BoardCall::NativeSpecLinkMemory { slug: s(), handle: "M-1".into() },
             BoardCall::NativeSpecUnlinkMemory { slug: s(), handle: "M-1".into() },
         ] {
-            let needs = crate::needs_of(&call);
+            let needs = crate::needs_of(&call, true);
             assert_eq!(needs.len(), 1, "{call:?}");
             assert_eq!(needs[0].capability, cf_proto::NATIVE_SPECS_CAPABILITY, "{call:?}");
         }
 
-        let browser_needs =
-            crate::needs_of(&BoardCall::BrowserRun { target: BrowserTarget::Isolated, action: BrowserAction::Inspect });
+        let browser_needs = crate::needs_of(
+            &BoardCall::BrowserRun { target: BrowserTarget::Isolated, action: BrowserAction::Inspect },
+            true,
+        );
         assert_eq!(browser_needs.len(), 1);
         assert_eq!(browser_needs[0].capability, cf_proto::BROWSER_USE_CAPABILITY);
-        let diag_needs = crate::needs_of(&BoardCall::BrowserDiagnose {
-            target: BrowserTarget::Isolated,
-            kind: BrowserDiagnosticKind::InternalTraceMetrics,
-            url: None,
-        });
+        let diag_needs = crate::needs_of(
+            &BoardCall::BrowserDiagnose {
+                target: BrowserTarget::Isolated,
+                kind: BrowserDiagnosticKind::InternalTraceMetrics,
+                url: None,
+            },
+            true,
+        );
         assert_eq!(diag_needs.len(), 1);
         assert_eq!(diag_needs[0].capability, cf_proto::BROWSER_USE_CAPABILITY);
     }

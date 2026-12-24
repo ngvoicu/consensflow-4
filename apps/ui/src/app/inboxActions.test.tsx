@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-// Direct action buttons on Inbox cards (Show terminal, Open T-<n>, Open report) for actionable board notes
+// Direct action buttons on Inbox cards (Show terminal, Open T-<n>, Open report, Open in Routines) for actionable board notes
 // and member messages, strictly scoped to the open project's live board.
 
 import { act } from "react";
@@ -10,7 +10,7 @@ import type { MemberView } from "../bindings/MemberView";
 import type { MessageView } from "../bindings/MessageView";
 import type { TaskView } from "../bindings/TaskView";
 import type { Bridge } from "../host/bridge";
-import { InboxDialog } from "./Dialogs";
+import { InboxDialog, inboxMessageActions } from "./Dialogs";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 if (!HTMLDialogElement.prototype.showModal) {
@@ -227,6 +227,53 @@ describe("InboxDialog direct action buttons", () => {
     expect(done).toEqual(["closed", "report 127"]);
     act(() => root?.render(inbox()));
     expect(buttons()).toHaveLength(0);
+  });
+
+  it("offers Open in Routines on a routine a Counsel drafted, from the board alone, where the host keeps routines", () => {
+    const body = 'Routine draft "Morning check" (#4) from @c1: off until you turn it on.\n\n- Runs: Mon 09:00 (UTC)';
+    const message = (id: string, from: string, words = body): MessageView => ({ id, from, fromRole: from === "board" ? null : "counsel", to: "you", taskId: null, kind: "note", body: words, replyTo: null, createdAtMs: 0 });
+    const done: string[] = [];
+    const inbox = (onOpenRoutine?: (id: number) => void, of = "demo") => (
+      <InboxDialog
+        bridge={bridge}
+        shown={{ project: "demo", reading: false, messages: [message("m-1", "board"), message("m-2", "c1"), message("m-3", "board", `See:\n${body}`)], problem: null }}
+        board={makeBoard(of, [makeMember("c1", { role: "counsel" })], [])}
+        onOpenRoutine={onOpenRoutine}
+        onChanged={() => undefined}
+        onClose={() => done.push("closed")}
+      />
+    );
+    const open = (id: number) => done.push(`routine ${id}`);
+    const page = mount(inbox(open));
+    const buttons = () => [...page.querySelectorAll<HTMLButtonElement>("button")].filter((one) => one.textContent === "Open in Routines");
+    expect(buttons().map((one) => [one.closest("li")?.querySelector(".strip-number")?.textContent, one.getAttribute("aria-label")])).toEqual([["m-1", "Open in Routines: draft #4"]]);
+    act(() => buttons()[0]?.click());
+    expect(done).toEqual(["closed", "routine 4"]);
+    act(() => root?.render(inbox()));
+    expect(buttons()).toHaveLength(0);
+    // Another project's board is loaded: its routines are not the ones the message is of.
+    act(() => root?.render(inbox(open, "other")));
+    expect(buttons()).toHaveLength(0);
+    // A draft whose prompt quotes `cf4 screen ...` must not gain spurious Show terminal / Open T-n buttons.
+    const promptWithScreen = `${body}\n\nPrompt:\nOpen terminal: cf4 screen w1 T-4`;
+    const boardWithLive = makeBoard(
+      "demo",
+      [
+        makeMember("w1", {
+          role: "worker",
+          running: true,
+          paneId: "pane-w1",
+          terminals: [{ task: "T-4", paneId: "pane-w1", running: true, status: null, held: null }],
+        }),
+      ],
+      [makeTask("T-4", "w1")],
+    );
+    expect(inboxMessageActions(message("m-4", "board", promptWithScreen), "demo", boardWithLive)).toEqual({
+      terminal: null,
+      taskId: null,
+      reportRound: null,
+      draftedRoutine: 4,
+    });
   });
 
   it("never leaks Inbox action buttons from a different project's loaded board", () => {

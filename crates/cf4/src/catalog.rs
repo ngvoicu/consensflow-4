@@ -218,7 +218,8 @@ pub enum Visibility {
     ChiefOnly,
     /// Standing persistent seats (Chief and Counsel).
     Standing,
-    /// Counsel only (read-only advisor: paged message history, its own drafts to the Chief).
+    /// Counsel only (read-only advisor: paged message history, its own drafts to the Chief, and
+    /// routines drafted for the user).
     CounselOnly,
     /// All task-taking roles.
     Holders,
@@ -309,6 +310,8 @@ pub const OPERATIONS: &[Operation] = &[
         cli_verb: &["consensus", "clarify"],
         visibility: Visibility::ConsensusParticipant,
     },
+    Operation { mcp_name: "routine_list", cli_verb: &["routine", "list"], visibility: Visibility::CounselOnly },
+    Operation { mcp_name: "routine_draft", cli_verb: &["routine", "draft"], visibility: Visibility::CounselOnly },
     Operation { mcp_name: "memory_search", cli_verb: &["memory", "search"], visibility: Visibility::All },
     Operation { mcp_name: "memory_save", cli_verb: &["memory", "save"], visibility: Visibility::NotCounsel },
     Operation { mcp_name: "memory_withdraw", cli_verb: &["memory", "withdraw"], visibility: Visibility::NotCounsel },
@@ -793,6 +796,7 @@ fn tool_schema(role: MemberRole, name: &str) -> Value {
             }
         }),
         consensus if consensus.starts_with("consensus_") => crate::consensus_cmd::tool_schema(consensus),
+        routine if routine.starts_with("routine_") => crate::routines_cmd::tool_schema(routine),
         spec if spec.starts_with("spec_") => crate::specs_cmd::tool_schema(spec),
         "browser" => crate::browser_cmd::tool_schema(),
         "desktop" => crate::desktop_cmd::tool_schema(),
@@ -1378,6 +1382,7 @@ pub(crate) fn tool_call_for(
             BoardCall::MemoryWithdraw { handle: need_memory_handle_no_echo("handle")? }
         }
         consensus if consensus.starts_with("consensus_") => crate::consensus_cmd::call_for(consensus, arguments)?,
+        routine if routine.starts_with("routine_") => crate::routines_cmd::call_for(routine, arguments)?,
         spec if spec.starts_with("spec_") => return crate::specs_cmd::call_for(spec, arguments),
         "browser" => crate::browser_cmd::call_for(arguments)?,
         "desktop" => crate::desktop_cmd::call_for(arguments)?,
@@ -2097,6 +2102,52 @@ mod tests {
                 vec!["consensus", "clarify", "How many users?"],
                 json!({ "body": "How many users?" }),
             ),
+            ("routine_list", participant, vec!["routine", "list"], json!({})),
+            (
+                "routine_draft",
+                participant,
+                vec![
+                    "routine",
+                    "draft",
+                    "--name",
+                    "Morning",
+                    "--prompt",
+                    "What changed?",
+                    "--members",
+                    "c1",
+                    "--days",
+                    "mon,Thu",
+                    "--times",
+                    "09:00",
+                    "--timezone",
+                    "UTC",
+                ],
+                json!({
+                    "name": "Morning", "prompt": "What changed?", "members": ["c1"], "days": ["mon", "thu"],
+                    "times": ["09:00"], "timezone": "UTC"
+                }),
+            ),
+            (
+                "routine_draft",
+                coordinator,
+                vec![
+                    "routine",
+                    "draft",
+                    "--coordinated",
+                    "--timeout=90",
+                    "--name=Evening",
+                    "--prompt=Which tests fail?",
+                    "--members=c1, c2",
+                    "--days=sat",
+                    "--times=18:00, 21:30",
+                    "--timezone=Europe/Bucharest",
+                ],
+                json!({
+                    "name": "Evening", "prompt": "Which tests fail?", "members": ["c1", "c2"], "days": ["sat"],
+                    "times": ["18:00", "21:30"], "timezone": "Europe/Bucharest", "coordinated": true,
+                    "timeout_minutes": 90
+                }),
+            ),
         ];
         let cases: Vec<_> = cases
             .into_iter()
@@ -2275,6 +2326,8 @@ mod tests {
                         "message_revise",
                         "consensus_show",
                         "consensus_reply",
+                        "routine_list",
+                        "routine_draft",
                         "memory_search",
                         "spec_list",
                         "spec_get",
@@ -2567,7 +2620,7 @@ mod tests {
 
     #[test]
     fn text_commands_match_catalog_operations_for_every_role() {
-        assert_eq!(OPERATIONS.len(), 36);
+        assert_eq!(OPERATIONS.len(), 38);
         let of_the_group = [BriefRole::ConsensusCoordinator, BriefRole::ConsensusParticipant];
         for role in MemberRole::ALL.into_iter().map(BriefRole::from).chain(of_the_group) {
             for computer_use in [false, true] {
@@ -2629,6 +2682,23 @@ mod tests {
         }
         // Whom to go on without is the person's to say: no tool does it.
         assert!(!OPERATIONS.iter().any(|op| op.mcp_name.contains("skip") || op.mcp_name.contains("summarize")));
+    }
+
+    /// Every Counsel, the Coordinator too, lists routines and drafts one; nobody else is offered either,
+    /// and nobody any other tool of a routine.
+    #[test]
+    fn routine_tools_are_the_counsels() {
+        const TOOLS: [&str; 2] = ["routine_list", "routine_draft"];
+        let group = [BriefRole::ConsensusCoordinator, BriefRole::ConsensusParticipant];
+        for seat in MemberRole::ALL.into_iter().map(BriefRole::from).chain(group) {
+            let mut offered = tool_names_for(seat);
+            offered.retain(|name| name.starts_with("routine_"));
+            assert_eq!(offered, if seat.role().is_counsel() { &TOOLS[..] } else { &[] }, "{seat:?}");
+            for name in TOOLS.into_iter().filter(|_| offered.is_empty()).chain(["routine_save", "routine_set_enabled"])
+            {
+                assert_eq!(call_for(seat, name, &json!({})).unwrap_err().code, CatalogError::UNKNOWN_TOOL, "{name}");
+            }
+        }
     }
 
     /// `BC-01`: each code the host may give a board call is served by its own code, matched

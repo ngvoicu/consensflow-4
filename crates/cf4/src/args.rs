@@ -7,7 +7,7 @@ use cf_proto::{
     MemoryContribution, MemoryKind, MemoryLimitation, MemoryTopic, MemoryVerdict, RetryKey, TaskOutcome, Tier,
 };
 
-use crate::{browser_cmd, consensus_cmd, desktop_cmd, specs_cmd};
+use crate::{browser_cmd, consensus_cmd, desktop_cmd, routines_cmd, specs_cmd};
 
 pub const USAGE: &str = "\
 cf4: the ConsensFlow board from the command line
@@ -125,6 +125,17 @@ For Counsel
                                       write your own draft to the Chief again, in place, while
                                       it waits for the person's approval: the same id, still
                                       waiting; nothing is delivered until the person approves
+  cf4 routine list                    the project's routines, on and off, a line for each; the
+                                      person may list them as well
+  cf4 routine draft --name <name> (--prompt <text>|--prompt -|--file <path>)
+                  --members <c1[,c2...]> --days <mon,thu...> --times <HH:MM[,...]>
+                  --timezone <IANA> [--coordinated] [--timeout <minutes>]
+                                      propose a routine that asks one to three Counsels. It is
+                                      always saved off and comes to the person's Inbox: only the
+                                      person turns it on. --coordinated has the Consensus
+                                      Coordinator bring the reports of at least two together;
+                                      --timeout is how long replies are waited for (default 45,
+                                      5 to 240)
 
 For the Chief and for you
   cf4 board [--watch] [--active | --waiting]
@@ -771,6 +782,11 @@ fn shape_of(verb: &[&str]) -> Shape {
         }
         ["consensus", "list"] => Shape { values: &["--find", "--before", "--limit"], ..Shape::default() },
         ["consensus", "skip" | "summarize-now"] => Shape { values: &["--round"], ..Shape::default() },
+        ["routine", "draft"] => Shape {
+            values: &["--name", "--prompt", "--file", "--members", "--days", "--times", "--timezone", "--timeout"],
+            switches: &["--coordinated"],
+            ..Shape::default()
+        },
         ["team", "change"] => Shape { values: &["--harness", "--model", "--effort", "--name"], ..Shape::default() },
         ["team", "retry" | "retry-cancel" | "verify-access"] => {
             Shape { values: &["--incident", "--version"], ..Shape::default() }
@@ -1136,7 +1152,10 @@ impl Line {
     /// the command's name. Never run as the command with "--help" for its text.
     fn asks_for_help(&self) -> bool {
         let named = match self.words.first().map(String::as_str) {
-            Some("project" | "team" | "task" | "host" | "memory" | "spec" | "consensus" | "browser" | "desktop") => 2,
+            Some(
+                "project" | "team" | "task" | "host" | "memory" | "spec" | "consensus" | "routine" | "browser"
+                | "desktop",
+            ) => 2,
             _ => 1,
         };
         self.help
@@ -1934,6 +1953,34 @@ pub(crate) fn parse_for(args: &[String], cwd: &Path, member: bool) -> Result<Inv
             Command::Call(BoardCall::ConsensusSummarizeNow { round: consensus_round(&mut line, "--round")? })
         }
         ["consensus", ..] => return Err(format!("cf4 consensus takes one of: {}", consensus_cmd::COMMANDS)),
+        ["routine", "list"] => {
+            no_more(&all, 2, &written)?;
+            Command::Call(BoardCall::RoutineList)
+        }
+        ["routine", "draft"] => {
+            no_more(&all, 2, &written)?;
+            let (prompt, src) = text_option_or_source("--prompt", line.option("--prompt"), line.option("--file"))?;
+            if prompt.is_none() && src.is_none() {
+                return Err(
+                    "say what the routine asks: --prompt \"<text>\" (or --prompt - or --file <path>)".to_owned()
+                );
+            }
+            text_source = src;
+            let mut need = |option: &str| {
+                line.option(option).ok_or_else(|| format!("cf4 {written} needs {option} (see cf4 --help)"))
+            };
+            let schedule = cf_proto::RoutineSchedule {
+                days: routines_cmd::days_of(&need("--days")?)?,
+                times: routines_cmd::listed(&need("--times")?),
+                timezone: need("--timezone")?,
+            };
+            let (name, members) = (need("--name")?, routines_cmd::listed(&need("--members")?));
+            let timeout =
+                line.option("--timeout").map(|raw| routines_cmd::timeout_of(raw.trim().parse().ok())).transpose()?;
+            let prompt = prompt.unwrap_or_default();
+            Command::Call(routines_cmd::draft(name, prompt, members, line.switch("--coordinated"), schedule, timeout))
+        }
+        ["routine", ..] => return Err("cf4 routine takes one of: list, draft".to_owned()),
         ["project", "rename"] => {
             Command::Call(BoardCall::ProjectRename { name: text_of(all.get(2..).unwrap_or(&[]), "the name")? })
         }
@@ -3269,6 +3316,33 @@ mod tests {
         assert!(parsed(&["team", "consensus", "c1", "maybe"]).is_err());
         assert!(parsed(&["team", "add", "w1"]).is_err());
         assert!(parsed(&["team", "add", "w1", "--harness", "pi", "--role", "boss"]).is_err());
+    }
+
+    #[test]
+    fn a_routine_draft_says_what_it_lacks() {
+        let whole =
+            "routine draft --name N --prompt What? --members @c1,c2 --days mon,fri --times 09:00 --timezone UTC";
+        let whole: Vec<&str> = whole.split(' ').collect();
+        let BoardCall::RoutineDraft { routine } = call(&whole) else { panic!("not a draft") };
+        assert_eq!((routine.members, routine.timeout_minutes), (vec!["@c1".to_owned(), "c2".to_owned()], 45));
+        assert!(!routine.enabled && !routine.coordinated);
+        for at in (2..whole.len()).step_by(2) {
+            let mut without = whole.clone();
+            without.drain(at..at + 2);
+            let why = parsed(&without).unwrap_err();
+            assert!(why.contains(whole[at]), "{why}");
+        }
+        let with = |more: &[&'static str]| parsed(&[whole.as_slice(), more].concat()).map(drop);
+        assert_eq!(with(&["--timeout", "240", "--coordinated"]), Ok(()));
+        for wrong in [&["--timeout", "4"][..], &["--timeout", "soon"], &["--file", "p.md"], &["--enabled"], &["now"]] {
+            assert!(with(wrong).is_err(), "{wrong:?}");
+        }
+        let monday = whole.iter().map(|word| if *word == "mon,fri" { "monday" } else { word }).collect::<Vec<_>>();
+        assert!(parsed(&monday).unwrap_err().contains("one of mon, tue"));
+        assert_eq!(call(&["routine", "list"]), BoardCall::RoutineList);
+        for wrong in [&["routine"][..], &["routine", "save"], &["routine", "list", "all"]] {
+            assert!(parsed(wrong).is_err(), "{wrong:?}");
+        }
     }
 
     #[test]

@@ -30,7 +30,7 @@ use cf_host::{wire, HostClient};
 use cf_process::Program;
 use cf_proto::{
     BoardCall, BoardReply, HostRequest, HostResponse, MemberRole, MemoryBasis, MemoryContribution, MemoryKind,
-    MemoryLimitation, MemoryTopic, Tier,
+    MemoryLimitation, MemoryTopic, RoutineSchedule, RoutineSpec, RoutineWeekday, Tier,
 };
 use serde_json::{json, Value};
 use tokio::sync::mpsc;
@@ -770,6 +770,7 @@ async fn oe07_mcp_counsel_and_blind_isolation_across_cli_mcp_remote_proxy_and_ra
         vec!["history", "--message", &real_msg_id],
         vec!["task", "show", "T-1"],
         vec!["say", "w1", "hi sibling"],
+        vec!["routine", "list"],
     ] {
         let (code, out, err) = host.run_cf4(&args, &rev1_env, "").await;
         assert_ne!(code, 0, "blind CLI {args:?} must fail; stdout={out} stderr={err}");
@@ -854,6 +855,22 @@ async fn oe07_mcp_counsel_and_blind_isolation_across_cli_mcp_remote_proxy_and_ra
         BoardCall::ForYou,
         BoardCall::TeamNews { told: None, compacted: false, role_given: false },
         BoardCall::ProjectList,
+        BoardCall::RoutineList,
+        BoardCall::RoutineDraft {
+            routine: RoutineSpec {
+                name: "Blind".to_owned(),
+                prompt: "What of it?".to_owned(),
+                members: vec!["counsel1".to_owned()],
+                coordinated: false,
+                schedule: RoutineSchedule {
+                    days: vec![RoutineWeekday::Monday],
+                    times: vec!["09:00".to_owned()],
+                    timezone: "UTC".to_owned(),
+                },
+                timeout_minutes: 45,
+                enabled: false,
+            },
+        },
     ] {
         let resp = remote_cli
             .request(HostRequest::Board {

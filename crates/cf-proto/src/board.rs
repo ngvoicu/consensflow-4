@@ -2083,8 +2083,9 @@ pub enum BoardCall {
         #[ts(optional)]
         round: Option<u32>,
     },
-    /// The project's routines, by number. The person's alone, as is every call on a routine; each is
-    /// served by a host that advertises `"routines"`.
+    /// The project's routines, by number. For the person and, on a host that advertises
+    /// `"routine-draft"`, its Counsels. Every other call on a routine but [`Self::RoutineDraft`] is the
+    /// person's alone; each is served by a host that advertises `"routines"`.
     RoutineList,
     /// The runs of a routine, the last first.
     RoutineRuns {
@@ -2108,6 +2109,12 @@ pub enum BoardCall {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         #[ts(optional, type = "number")]
         id: Option<i64>,
+        routine: RoutineSpec,
+    },
+    /// A Counsel writes a new routine down for the person, who is told of it in the Inbox. It is off,
+    /// whatever `routine` says, until the person turns it on. Served by a host that advertises
+    /// `"routine-draft"`.
+    RoutineDraft {
         routine: RoutineSpec,
     },
     /// Turns a routine on or off. A run under way goes on.
@@ -2200,6 +2207,7 @@ impl BoardCall {
             | Self::ConsensusSkip { .. }
             | Self::ConsensusSummarizeNow { .. }
             | Self::RoutineSave { .. }
+            | Self::RoutineDraft { .. }
             | Self::RoutineSetEnabled { .. }
             | Self::RoutineRemove { .. }
             | Self::RoutineRunNow { .. } => true,
@@ -2356,6 +2364,7 @@ impl BoardCall {
             | Self::ConsensusSkip { .. }
             | Self::ConsensusSummarizeNow { .. }
             | Self::RoutineSave { .. }
+            | Self::RoutineDraft { .. }
             | Self::RoutineSetEnabled { .. }
             | Self::RoutineRemove { .. }
             | Self::RoutineRunNow { .. } => false,
@@ -3035,6 +3044,7 @@ mod tests {
             BoardCall::RoutineRuns { id: 1, before: None, limit: None },
             BoardCall::RoutinePreview { schedule: a_schedule() },
             BoardCall::RoutineSave { id: None, routine: a_routine() },
+            BoardCall::RoutineDraft { routine: a_routine() },
             BoardCall::RoutineSetEnabled { id: 1, enabled: true },
             BoardCall::RoutineRemove { id: 1 },
             BoardCall::RoutineRunNow { id: 1 },
@@ -3348,6 +3358,7 @@ mod tests {
             (json!({"call": "routineSave", "id": 4, "routine": routine}), {
                 BoardCall::RoutineSave { id: Some(4), routine: a_routine() }
             }),
+            (json!({"call": "routineDraft", "routine": routine}), BoardCall::RoutineDraft { routine: a_routine() }),
         ] {
             assert_eq!(from_value::<BoardCall>(wire.clone()).unwrap(), call);
             assert_eq!(to_value(&call).unwrap(), wire);

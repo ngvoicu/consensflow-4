@@ -336,7 +336,7 @@ fn a_routine() -> cf_proto::RoutineSpec {
 }
 
 /// A routine is saved once for its `op_id`, run by hand and answered, and its report comes to the
-/// Inbox. The board's Consensus rounds say nothing of it, and no member is told of it.
+/// Inbox. The board's Consensus rounds say nothing of it, and no member changes it.
 #[tokio::test]
 async fn a_routine_runs_over_the_host_and_is_the_persons_alone() {
     let group = Group::new();
@@ -355,7 +355,6 @@ async fn a_routine_runs_over_the_host_and_is_the_persons_alone() {
     assert_eq!((next_at_ms.len(), next_at_ms.first().copied()), (3, saved.next_run_at_ms));
 
     let calls = [
-        BoardCall::RoutineList,
         BoardCall::RoutineRuns { id, before: None, limit: None },
         BoardCall::RoutinePreview { schedule: a_routine().schedule },
         BoardCall::RoutineSave { id: Some(id), routine: a_routine() },
@@ -363,6 +362,7 @@ async fn a_routine_runs_over_the_host_and_is_the_persons_alone() {
         BoardCall::RoutineRunNow { id },
         BoardCall::RoutineRemove { id },
     ];
+    assert!(matches!(group.call(Some("chief"), BoardCall::RoutineList), Err(BoardError::NotAllowed(_))));
     for name in ["chief", "lead", "c3"] {
         for call in &calls {
             let refused = group.call(Some(name), call.clone());
@@ -386,6 +386,54 @@ async fn a_routine_runs_over_the_host_and_is_the_persons_alone() {
     assert!(matches!(group.call(None, BoardCall::RoutineRunNow { id }), Err(BoardError::Refused(_))));
     group.call(None, BoardCall::RoutineRemove { id }).unwrap();
     assert_eq!(group.call(None, BoardCall::RoutineList).unwrap(), BoardReply::Routines { routines: Vec::new() });
+}
+
+/// A Counsel in the group, one beside it and the Coordinator each draft a routine once for its `op_id`,
+/// and list it off with the others. The person is brought it in the Inbox; it starts nothing, and the
+/// person and the rest of the team are refused.
+#[tokio::test]
+async fn a_counsel_drafts_a_routine_that_the_host_keeps_off() {
+    let group = Group::new();
+    let draft = || BoardCall::RoutineDraft { routine: a_routine() };
+    let routines = |name: Option<&str>| match group.call(name, BoardCall::RoutineList).unwrap() {
+        BoardReply::Routines { routines } => routines,
+        other => panic!("expected the routines, got {other:?}"),
+    };
+    for (at, name) in ["lead", "c1", "c3"].into_iter().enumerate() {
+        let sent = || {
+            let pass = format!("rg-{name}");
+            match group.rt.handle(Some(&pass), Some("p"), None, Some("op-draft"), draft()).unwrap() {
+                BoardReply::Routine { routine } => routine,
+                other => panic!("expected a routine, got {other:?}"),
+            }
+        };
+        let drafted = sent();
+        assert_eq!(sent(), drafted, "sent again, it is the same draft");
+        assert_eq!((drafted.routine.enabled, drafted.next_run_at_ms, drafted.auto_paused), (false, None, false));
+        assert_eq!((routines(Some(name)), routines(None).len()), (routines(None), at + 1));
+        let board = group.board(None);
+        assert_eq!((board.unread_for_you, board.routines_attention), (1, Some(0)), "{name}");
+        let BoardReply::Inbox { messages, .. } = group.call(None, BoardCall::Inbox).unwrap() else {
+            panic!("expected the inbox")
+        };
+        let first = format!("Routine draft \"Morning\" (#{}) from @{name}: off until you turn it on.", drafted.id);
+        assert_eq!(messages[0].body.lines().next(), Some(first.as_str()));
+    }
+    assert!(group.rt.paused().awake.is_empty());
+    assert_eq!(["chief", "lead", "c1", "c2", "c3"].map(|name| group.waiting(name)), [0; 5]);
+
+    for role in MemberRole::TAKING {
+        let taking = member_on(&group.rt, &group.project, role.word(), role, "mock", None);
+        at_its_terminal(&group.rt, &taking);
+    }
+    for name in ["chief"].into_iter().chain(MemberRole::TAKING.map(MemberRole::word)) {
+        for call in [BoardCall::RoutineList, draft()] {
+            let refused = group.call(Some(name), call);
+            assert!(matches!(refused, Err(BoardError::NotAllowed(_))), "{name}: {refused:?}");
+        }
+    }
+    assert!(matches!(group.call(None, draft()), Err(BoardError::NotAllowed(_))));
+    assert_eq!(routines(None).len(), 3);
 }
 
 fn json(of: &impl serde::Serialize) -> String {

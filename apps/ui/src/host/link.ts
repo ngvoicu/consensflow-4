@@ -130,6 +130,7 @@ const DURABLE_BOARD_MUTATIONS = new Set([
   "consensusSkip",
   "consensusSummarizeNow",
   "routineSave",
+  "routineDraft",
   "routineSetEnabled",
   "routineRemove",
   "routineRunNow",
@@ -160,6 +161,7 @@ function requiresStrictHostId(call: BoardCall): boolean {
     case "nativeSpecLinkMemory":
     case "nativeSpecUnlinkMemory":
     case "routineSave":
+    case "routineDraft":
     case "routineSetEnabled":
     case "routineRemove":
     case "routineRunNow":
@@ -288,6 +290,13 @@ const ROUTINES_WRITE: Need = {
     "The reconnected host does not support routines. It was not sent again; we could not confirm whether the routine was changed or run.",
 };
 
+const ROUTINE_DRAFTS: Need = {
+  capability: "routine-draft",
+  refused: "This host does not support routine drafts. Nothing was sent.",
+  refusedAgain:
+    "The reconnected host does not support routine drafts. It was not sent again; we could not confirm whether the draft was saved.",
+};
+
 const BROWSER_USE_NEED: Need = {
   capability: "browser-use",
   refused: "This host does not support CF4 browser use. Nothing was sent.",
@@ -406,6 +415,8 @@ function needsOf(call: BoardCall): Need[] {
     case "routineRemove":
     case "routineRunNow":
       return [ROUTINES_WRITE];
+    case "routineDraft":
+      return [ROUTINE_DRAFTS];
     case "browserRun":
     case "browserDiagnose":
       return [BROWSER_USE_NEED];

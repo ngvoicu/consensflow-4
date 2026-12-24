@@ -20,7 +20,7 @@ import type { RoutineView } from "../bindings/RoutineView";
 import type { Link, LinkState } from "../host/link";
 import { App } from "./App";
 import { RoutinesDialog } from "./ProjectDialogs";
-import { missingIn, nextRunWords, reportedRound, scheduleOf, scheduleWords, specOfRoutine, timeIn } from "./routines";
+import { missingIn, nextRunWords, reportedRound, routineDraftId, scheduleOf, scheduleWords, specOfRoutine, timeIn } from "./routines";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 HTMLDialogElement.prototype.showModal ??= function () {
@@ -149,7 +149,7 @@ async function mount(ui: ReactElement) {
 }
 const onClose = vi.fn();
 /** The dialog alone, on the first project of `at`. */
-const dialogOf = (at: ReturnType<typeof host>, more: { change?: number; initialRound?: number; canHostCapabilities?: boolean } = {}) => (
+const dialogOf = (at: ReturnType<typeof host>, more: { change?: number; initialRound?: number; initialRoutineId?: number; canHostCapabilities?: boolean } = {}) => (
   <RoutinesDialog bridge={at.link} project={at.now.projects[0]!} members={at.now.members} change={1} canHostCapabilities onClose={onClose} {...more} />
 );
 
@@ -211,6 +211,19 @@ describe("the words of a routine", () => {
     expect(reportedRound('Routine "a", round 4: nobody replied\n\nNo reply from @c1.')).toBe(4);
     expect(reportedRound('Routine "a" was turned off.')).toBeNull();
     expect(reportedRound('See:\nRoutine "a", round 4: the report')).toBeNull();
+  });
+
+  it("finds the routine of a draft only in the first line the board writes", () => {
+    const first = 'Routine draft "Morning "check"" (#12) from @c1: off until you turn it on.';
+    expect(routineDraftId(first)).toBe(12);
+    expect(routineDraftId(`${first}\n\n- Runs: Mon 09:00 (UTC)`)).toBe(12);
+    // A name may read like the rest of the line: the number is the one the board wrote after it.
+    expect(routineDraftId('Routine draft "a" (#1) from @b: off" (#2) from @c1: off until you turn it on.')).toBe(2);
+    expect(routineDraftId(`See:\n${first}`)).toBeNull();
+    expect(routineDraftId(`> ${first}`)).toBeNull();
+    expect(routineDraftId(`${first} Or not.`)).toBeNull();
+    expect(routineDraftId('Routine "Morning check", round 12: the report')).toBeNull();
+    expect(reportedRound(first)).toBeNull();
   });
 
   it("is saved in order, each time once, and coordinated only where that can be", () => {
@@ -675,5 +688,69 @@ describe("the history and the reports", () => {
     expect(all("dialog")).toHaveLength(1);
     expect(title()).toBe("Routine report");
     expect(one(".consensus-record")?.dataset.round).toBe("7");
+  });
+});
+
+describe("a routine a Counsel drafted", () => {
+  const BODY = 'Routine draft "Evening check" (#2) from @c1: off until you turn it on.\n\nPrompt:\nWhat is left?';
+  const message: MessageView = { id: "m-1", from: "board", fromRole: null, to: "you", taskId: null, kind: "note", body: BODY, replyTo: null, createdAtMs: 1 };
+  const drafted = routine(2, { routine: spec({ name: "Evening check", enabled: false }) });
+  const marked = () => all(".routine[data-highlighted]").map((each) => each.querySelector("h3")?.textContent);
+  const scrolled = vi.fn();
+  const before = Object.getOwnPropertyDescriptor(Element.prototype, "scrollIntoView");
+  beforeEach(() => {
+    scrolled.mockClear();
+    Element.prototype.scrollIntoView = function (how) {
+      scrolled(this.querySelector("h3")?.textContent, how);
+    };
+  });
+  afterEach(() => {
+    if (before) Object.defineProperty(Element.prototype, "scrollIntoView", before);
+    else delete (Element.prototype as { scrollIntoView?: unknown }).scrollIntoView;
+  });
+
+  it("is reached from the Inbox: Open in Routines closes it, brings the routine into view and marks it until it is turned on", async () => {
+    const at = host({ routines: [routine(1), drafted], inbox: [message] });
+    await mount(<App link={at.link} />);
+    await press(button("Inbox (1)"));
+    await press(button("Open in Routines: draft #2"));
+    expect(all("dialog")).toHaveLength(1);
+    expect(title()).toBe("Routines");
+    expect(marked()).toEqual(["Evening check"]);
+    expect(one("dialog [aria-current]")).toBe(one(".routine[data-highlighted=true]"));
+    expect(document.activeElement).toBe(one(".routine[data-highlighted=true]"));
+    // The board's news neither takes the mark nor scrolls again.
+    await at.changed();
+    expect(marked()).toEqual(["Evening check"]);
+    expect(scrolled.mock.calls).toEqual([["Evening check", { block: "nearest" }]]);
+    await press(checkbox("Run Evening check on its schedule"));
+    expect(at.asked("routineSetEnabled")).toEqual([{ call: "routineSetEnabled", id: 2, enabled: true }]);
+    expect(marked()).toEqual([]);
+  });
+
+  it("is no longer marked once the person deletes, edits or looks elsewhere", async () => {
+    for (const name of ["Delete Evening check", "Edit Evening check", "History of Evening check", "New routine"]) {
+      await mount(dialogOf(host({ routines: [routine(1), drafted] }), { initialRoutineId: 2 }));
+      expect(marked()).toEqual(["Evening check"]);
+      await press(button(name));
+      if (button("Cancel")) await press(button("Cancel"));
+      if (button("All routines")) await press(button("All routines"));
+      expect(all(".routine")).toHaveLength(2);
+      expect(marked()).toEqual([]);
+      act(() => root?.unmount());
+      root = null;
+      document.body.replaceChildren();
+    }
+  });
+
+  it("shows the others as they are where it was deleted meanwhile", async () => {
+    const at = host({ inbox: [message] });
+    await mount(<App link={at.link} />);
+    await press(button("Inbox (1)"));
+    await press(button("Open in Routines: draft #2"));
+    expect(all(".routine h3").map((each) => each.textContent)).toEqual(["Morning check"]);
+    expect(marked()).toEqual([]);
+    expect(scrolled).not.toHaveBeenCalled();
+    expect(one("dialog [role=alert]")).toBeNull();
   });
 });

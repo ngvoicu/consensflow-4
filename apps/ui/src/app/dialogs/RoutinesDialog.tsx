@@ -33,6 +33,8 @@ function RoutineItem({
   project,
   view,
   regular,
+  highlighted,
+  onTouched,
   onChanged,
   onRemoved,
   onEdit,
@@ -43,6 +45,10 @@ function RoutineItem({
   project: ProjectView;
   view: RoutineView;
   regular: readonly MemberView[];
+  /** Whether the dialog was opened for this routine: it is brought into view, and marked. */
+  highlighted: boolean;
+  /** The person acts on the routine here in the list. */
+  onTouched: () => void;
   onChanged: (told: RoutineView) => void;
   onRemoved: () => void;
   onEdit: () => void;
@@ -58,8 +64,17 @@ function RoutineItem({
   const confirmId = useId();
   const nameId = useId();
   const remove = useRef<HTMLButtonElement>(null);
+  const card = useRef<HTMLLIElement>(null);
+
+  useEffect(() => {
+    if (highlighted) {
+      card.current?.scrollIntoView?.({ block: "nearest" });
+      card.current?.focus?.({ preventScroll: true });
+    }
+  }, [highlighted]);
 
   const change = async (call: RoutineCall) => {
+    onTouched();
     setBusy(true);
     setRefused(null);
     const answer = await changeRoutine(bridge, project.slug, call);
@@ -78,7 +93,15 @@ function RoutineItem({
 
   const whyNotNow = archived ? "The project is archived" : closed ? "The project is closed: resume it first" : running ? "It is running now" : null;
   return (
-    <li className="routine" data-on={routine.enabled ? "true" : "false"} aria-labelledby={nameId}>
+    <li
+      className="routine"
+      data-on={routine.enabled ? "true" : "false"}
+      data-highlighted={highlighted ? "true" : undefined}
+      aria-current={highlighted ? "true" : undefined}
+      tabIndex={highlighted ? -1 : undefined}
+      aria-labelledby={nameId}
+      ref={card}
+    >
       <div className="routine-head">
         <h3 id={nameId}>{name}</h3>
         {routine.members.map((member) => (
@@ -148,7 +171,10 @@ function RoutineItem({
               aria-expanded={confirming}
               aria-controls={confirmId}
               disabled={busy}
-              onClick={() => setConfirming(!confirming)}
+              onClick={() => {
+                onTouched();
+                setConfirming(!confirming);
+              }}
               ref={remove}
             >
               Delete
@@ -188,7 +214,8 @@ function RoutineItem({
 
 /**
  * A project's routines: what its Counsels are asked at set times, how each last went, and every run
- * and report behind it. `initialRound` opens straight on the report of that round, as from the Inbox.
+ * and report behind it. From the Inbox, `initialRound` opens straight on the report of that round, and
+ * `initialRoutineId` on the list with that routine marked until the person acts on one or leaves the list.
  */
 export function RoutinesDialog({
   bridge,
@@ -197,6 +224,7 @@ export function RoutinesDialog({
   change,
   canHostCapabilities,
   initialRound,
+  initialRoutineId,
   onClose,
 }: {
   bridge: Bridge;
@@ -207,11 +235,13 @@ export function RoutinesDialog({
   /** Whether the host says what Browser Use and Computer Use are set to. */
   canHostCapabilities: boolean;
   initialRound?: number | undefined;
+  initialRoutineId?: number | undefined;
   onClose: () => void;
 }) {
   const { coordinator, regular } = splitCounsels(members.filter((one) => one.role === "counsel"));
   const { routines, problem, refresh } = useRoutines(bridge, project.slug, change);
   const [view, setView] = useState<View>(() => (initialRound === undefined ? LIST : { at: "report", report: { round: initialRound }, back: LIST }));
+  const [highlighted, setHighlighted] = useState(initialRoutineId);
   const heading = useRef<HTMLHeadingElement>(null);
 
   // Another view: the keyboard goes to its name, as what it was on is gone. A form takes it to its first field.
@@ -231,6 +261,7 @@ export function RoutinesDialog({
   const show = (next: View) => {
     unsaved.current = false;
     setLeaving(false);
+    setHighlighted(undefined);
     setView(next);
   };
 
@@ -340,6 +371,8 @@ export function RoutinesDialog({
                             project={project}
                             view={one}
                             regular={regular}
+                            highlighted={one.id === highlighted}
+                            onTouched={() => setHighlighted(undefined)}
                             onChanged={refresh}
                             onRemoved={() => {
                               refresh();

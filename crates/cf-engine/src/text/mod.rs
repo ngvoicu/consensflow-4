@@ -489,7 +489,8 @@ mod tests {
             "desktop",
         ];
         let standing = ["board_show", "history"];
-        let counsel = ["messages_log", "message_revise", "consensus_show", "consensus_reply"];
+        let counsel =
+            ["messages_log", "message_revise", "consensus_show", "consensus_reply", "routine_list", "routine_draft"];
         let chief = [
             "task_new",
             "task_edit",
@@ -528,7 +529,7 @@ mod tests {
             assert_eq!(ops, expected, "{role:?}");
             all.extend(ops);
         }
-        assert_eq!(all.len(), 30);
+        assert_eq!(all.len(), 32);
     }
 
     #[test]

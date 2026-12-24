@@ -70,6 +70,7 @@ fn is_pure_ledger_mutation(call: &BoardCall) -> bool {
             | BoardCall::ConsensusSkip { .. }
             | BoardCall::ConsensusSummarizeNow { .. }
             | BoardCall::RoutineSave { .. }
+            | BoardCall::RoutineDraft { .. }
             | BoardCall::RoutineSetEnabled { .. }
             | BoardCall::RoutineRemove { .. }
             | BoardCall::RoutineRunNow { .. }
@@ -96,6 +97,7 @@ fn is_incarnation_scoped_receipt(call: &BoardCall) -> bool {
             | BoardCall::NativeSpecLinkMemory { .. }
             | BoardCall::NativeSpecUnlinkMemory { .. }
             | BoardCall::RoutineSave { .. }
+            | BoardCall::RoutineDraft { .. }
             | BoardCall::RoutineSetEnabled { .. }
             | BoardCall::RoutineRemove { .. }
             | BoardCall::RoutineRunNow { .. }
@@ -592,6 +594,7 @@ impl BoardRuntime {
             | BoardCall::RoutineRuns { .. }
             | BoardCall::RoutinePreview { .. }
             | BoardCall::RoutineSave { .. }
+            | BoardCall::RoutineDraft { .. }
             | BoardCall::RoutineSetEnabled { .. }
             | BoardCall::RoutineRemove { .. }
             | BoardCall::RoutineRunNow { .. } => deny(),
@@ -937,8 +940,21 @@ impl BoardRuntime {
                 BoardCall::NativeSpecExport { .. } => {
                     return Err(BoardError::NotAllowed("only the user may export project specs".into()));
                 }
-                BoardCall::RoutineList | BoardCall::RoutineRuns { .. } | BoardCall::RoutinePreview { .. } => {
-                    return Err(BoardError::NotAllowed("only the user may read a project's routines".into()));
+                BoardCall::RoutineRuns { .. } | BoardCall::RoutinePreview { .. } => {
+                    return Err(BoardError::NotAllowed("only the user may read a routine's runs and times".into()));
+                }
+                _ => {}
+            }
+        }
+        // A Counsel lists the routines, as the user does, and drafts one for the user: refuse anyone
+        // else as early.
+        if !matches!(&caller, Caller::Member(member) if member.role.is_counsel()) {
+            match call {
+                BoardCall::RoutineList if caller != Caller::Person => {
+                    return Err(BoardError::NotAllowed("only the user and Counsels may list routines".into()));
+                }
+                BoardCall::RoutineDraft { .. } => {
+                    return Err(BoardError::NotAllowed("only a Counsel may draft a routine".into()));
                 }
                 _ => {}
             }
@@ -2111,6 +2127,9 @@ impl BoardRuntime {
             }
             BoardCall::RoutineSave { id, routine } => {
                 Ok(BoardReply::Routine { routine: board.routine_save(caller, project, id, &routine)? })
+            }
+            BoardCall::RoutineDraft { routine } => {
+                Ok(BoardReply::Routine { routine: board.routine_draft(caller, project, &routine)? })
             }
             BoardCall::RoutineSetEnabled { id, enabled } => {
                 Ok(BoardReply::Routine { routine: board.routine_set_enabled(caller, project, id, enabled)? })

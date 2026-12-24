@@ -25,6 +25,7 @@ pub mod doctor;
 pub mod mcp;
 mod member_mcp;
 pub mod render;
+mod routines_cmd;
 pub mod specs_cmd;
 
 use args::{Command, Invocation, RulesBlock, SessionRoleMode, TextSource};
@@ -100,6 +101,7 @@ fn apply_text_source(invocation: &mut Invocation, cwd: &Path, input: &mut dyn Bu
             BoardCall::ConsensusClose { synthesis, .. } => *synthesis = Some(require_non_empty("the synthesis")?),
             BoardCall::ConsensusReply { body, .. } => *body = require_non_empty("the reply")?,
             BoardCall::ConsensusClarify { body, .. } => *body = require_non_empty("the question")?,
+            BoardCall::RoutineDraft { routine } => routine.prompt = require_non_empty("the prompt")?,
             BoardCall::MemorySave { summary, .. } => {
                 *summary = Some(require_non_empty("the memory summary")?);
             }
@@ -301,8 +303,9 @@ struct Need {
 /// A call can require multiple capabilities. For example, a `TaskFinish` with both a non-success
 /// `outcome` and an attached `memory` contribution needs both
 /// `task-outcomes` and `project-memory`. Each required capability is verified before sending
-/// (for both read-only and durable calls) and again after reconnect before replay.
-fn needs_of(call: &BoardCall) -> Vec<Need> {
+/// (for both read-only and durable calls) and again after reconnect before replay. `by_member`: a team
+/// member calls, not the person.
+fn needs_of(call: &BoardCall, by_member: bool) -> Vec<Need> {
     let mut needs = Vec::new();
     let project_memory = || Need {
         capability: cf_proto::PROJECT_MEMORY_CAPABILITY,
@@ -383,6 +386,22 @@ fn needs_of(call: &BoardCall) -> Vec<Need> {
                       nothing was sent. List every round instead, or update ConsensFlow and restart its host",
             refused_again: "it was reached again, but no longer searches Consensus rounds: nothing was sent again. \
                             Update ConsensFlow and restart its host before trying again",
+        }),
+        // A host from before drafts lists the routines for the person alone.
+        BoardCall::RoutineList if by_member => needs.push(Need {
+            capability: cf_proto::ROUTINE_DRAFT_CAPABILITY,
+            refused: "this host does not list routines for a Counsel (it is of a ConsensFlow from before that): \
+                      nothing was sent. Update ConsensFlow and restart its host, then try again",
+            refused_again: "it was reached again, but no longer lists routines for a Counsel: nothing was sent again. \
+                            Update ConsensFlow and restart its host before trying again",
+        }),
+        BoardCall::RoutineDraft { .. } => needs.push(Need {
+            capability: cf_proto::ROUTINE_DRAFT_CAPABILITY,
+            refused: "this host does not take routine drafts (it is of a ConsensFlow from before them): nothing was \
+                      sent. Update ConsensFlow and restart its host, then try again",
+            refused_again: "it was reached again, but no longer takes routine drafts: nothing was sent again, and \
+                            whether the first try was done is not known. Update ConsensFlow and restart its host \
+                            before trying again",
         }),
         BoardCall::RoutineList
         | BoardCall::RoutineRuns { .. }
@@ -512,7 +531,8 @@ fn check_host_identity_retry(
         | BoardCall::TaskNew { checks: Some(_), .. }
         | BoardCall::TaskNew { specs: Some(_), .. }
         | BoardCall::TaskNew { blind: true, .. }
-        | BoardCall::TaskEdit { checks: Some(_), .. } => Kind::W2bWrite,
+        | BoardCall::TaskEdit { checks: Some(_), .. }
+        | BoardCall::RoutineDraft { .. } => Kind::W2bWrite,
         BoardCall::NativeSpecList { .. } | BoardCall::NativeSpecGet { .. } | BoardCall::NativeSpecExport { .. } => {
             Kind::NativeSpecRead
         }
@@ -704,7 +724,7 @@ impl Line {
             }
         }
         let needs = match &request {
-            HostRequest::Board { call, .. } => needs_of(call),
+            HostRequest::Board { call, member, .. } => needs_of(call, member.is_some()),
             _ => Vec::new(),
         };
         if let Some(need) = needs.iter().find(|need| !self.can(need.capability)) {
@@ -2208,6 +2228,14 @@ mod tests {
             assert_eq!(read(&with(&["--file", "edit.txt"]), "").unwrap(), call);
             assert!(read(&with(&["-"]), "\n").unwrap_err().contains("empty"), "{line:?}");
         }
+        let draft = "routine draft --name N --members c1 --days mon --times 09:00 --timezone UTC";
+        for (source, stdin) in [(["--prompt", "-"], "The person's edit.\n"), (["--file", "edit.txt"], "")] {
+            let line: Vec<&str> = draft.split(' ').chain(source).collect();
+            let BoardCall::RoutineDraft { routine } = read(&line, stdin).unwrap() else { panic!("not a draft") };
+            assert_eq!(routine.prompt, "The person's edit.");
+        }
+        let empty: Vec<&str> = draft.split(' ').chain(["--prompt", "-"]).collect();
+        assert!(read(&empty, "\n").unwrap_err().contains("the prompt is empty"));
         let BoardCall::ConsensusAsk { question, .. } = read(&["consensus", "ask", "-"], "Which store?\n").unwrap()
         else {
             panic!("not an ask")
@@ -2844,7 +2872,9 @@ mod tests {
             BoardCall::RoutineRunNow { id: 1 },
             BoardCall::RoutineSetEnabled { id: 1, enabled: true },
         ];
-        let (line, _, mut heard) = line_advertising((Does::Answers, &["consensus-group"]), (Does::Answers, &[])).await;
+        let (mut line, _, mut heard) =
+            line_advertising((Does::Answers, &["consensus-group"]), (Does::Answers, &[])).await;
+        line.member = None;
         for call in calls.clone() {
             let failed = within_typed(&line, call).await.unwrap_err();
             assert_eq!(failed.code(), "HOST_UNSUPPORTED");
@@ -2852,9 +2882,42 @@ mod tests {
         }
         assert!(all(&mut heard).is_empty());
 
-        let (line, _, _) = line_advertising((Does::Answers, &["routines"]), (Does::Answers, &[])).await;
+        let (mut line, _, _) = line_advertising((Does::Answers, &["routines"]), (Does::Answers, &[])).await;
+        line.member = None;
         for call in calls {
             assert_eq!(within(&line, call).await, Ok(BoardReply::Heard));
+        }
+    }
+
+    /// A host of routines from before drafts lists them for the person alone: a Counsel's call is not sent
+    /// to it. A draft goes again after a lost reply only to the same host, which still takes drafts.
+    #[tokio::test]
+    async fn a_counsels_routine_calls_go_only_to_a_host_that_takes_drafts() {
+        let schedule =
+            cf_proto::RoutineSchedule { days: Vec::new(), times: Vec::new(), timezone: "Europe/Bucharest".to_owned() };
+        let draft = routines_cmd::draft("Morning".to_owned(), "What?".to_owned(), Vec::new(), false, schedule, None);
+        // Each line is a member's.
+        let (line, _, mut heard) = line_advertising((Does::Answers, &["routines"]), (Does::Answers, &[])).await;
+        for (call, says) in
+            [(BoardCall::RoutineList, "does not list routines for a Counsel"), (draft.clone(), "take routine drafts")]
+        {
+            let failed = within_typed(&line, call).await.unwrap_err();
+            assert_eq!(failed.code(), "HOST_UNSUPPORTED");
+            assert!(failed.message().contains(says) && failed.message().contains("nothing was sent"), "{failed}");
+        }
+        assert!(all(&mut heard).is_empty());
+
+        let able: &[&str] = &["routines", "routine-draft"];
+        let (line, _, _) = line_advertising((Does::Answers, able), (Does::Answers, &[])).await;
+        for call in [BoardCall::RoutineList, draft.clone()] {
+            assert_eq!(within(&line, call).await, Ok(BoardReply::Heard));
+        }
+
+        for (host, again, sent) in [("h1", able, 2), ("h2", able, 1), ("h1", &["routines"][..], 1)] {
+            let (line, _, mut heard) =
+                line_between((Does::Drops, "h1", "b1", able), (Does::Answers, host, "b2", again)).await;
+            let answered = within(&line, draft.clone()).await;
+            assert_eq!((answered.is_ok(), all(&mut heard).len()), (sent == 2, sent), "{host} {again:?}: {answered:?}");
         }
     }
 

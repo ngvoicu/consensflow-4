@@ -146,6 +146,18 @@ pub fn commands_for_capabilities(
         });
     }
     out.extend(consensus_commands(place));
+    if role.is_counsel() {
+        out.push(Command {
+            op: "routine_list",
+            cli: "cf4 routine list",
+            what: "List the project's routines, on and off.",
+        });
+        out.push(Command {
+            op: "routine_draft",
+            cli: "cf4 routine draft --name \"<name>\" --prompt \"<text>\"|-|--file <path> --members <c1[,c2...]> --days <mon,thu...> --times <HH:MM[,...]> --timezone <IANA> [--coordinated] [--timeout <min>]",
+            what: "Draft a routine for the user. It is always saved off: the user reviews it and turns it on.",
+        });
+    }
     out.push(Command {
         op: "memory_search",
         cli: "cf4 memory search [query] [--task T-n] [--kind decision|finding|verification] \

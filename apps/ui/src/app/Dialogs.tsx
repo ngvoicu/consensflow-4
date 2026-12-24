@@ -11,7 +11,7 @@ import { useCardsNow } from "./hooks";
 import { LinkifiedText } from "./markdown";
 import { Dialog } from "./parts";
 import { outlivesTasks, takesTasks } from "./roles";
-import { reportedRound } from "./routines";
+import { reportedRound, routineDraftId } from "./routines";
 import { restingCardWords, taskTerminals } from "./words";
 
 export interface InboxMessageActionTargets {
@@ -19,6 +19,8 @@ export interface InboxMessageActionTargets {
   taskId: string | null;
   /** The round of a routine whose report the board brings. */
   reportRound: number | null;
+  /** The routine a Counsel drafted, as the board brings it. */
+  draftedRoutine: number | null;
 }
 
 const CF4_SCREEN_REF = /\bcf4\s+screen\s+([A-Za-z0-9][A-Za-z0-9._-]*)(?:\s+(T-\d+))?\b/i;
@@ -43,12 +45,17 @@ function resolveMemberTerminal(member: MemberView, preferredTaskId: string | nul
 }
 
 /**
- * Resolves direct Inbox card actions (`Show terminal`, `Open T-<n>`, `Open report`) strictly against the shown
+ * Resolves direct Inbox card actions (`Show terminal`, `Open T-<n>`, `Open report`, `Open in Routines`) strictly against the shown
  * project's live board so buttons never point at stale/exited terminals or another project.
  */
 export function inboxMessageActions(message: MessageView, project: string, board?: BoardView | null): InboxMessageActionTargets {
   if (!board || board.project.slug !== project) {
-    return { terminal: null, taskId: null, reportRound: null };
+    return { terminal: null, taskId: null, reportRound: null, draftedRoutine: null };
+  }
+  const fromBoard = message.from === "board";
+  const draftedRoutine = fromBoard ? routineDraftId(message.body) : null;
+  if (draftedRoutine !== null) {
+    return { terminal: null, taskId: null, reportRound: null, draftedRoutine };
   }
   const screenMatch = CF4_SCREEN_REF.exec(message.body);
   const screenMember = screenMatch?.[1] ?? null;
@@ -81,7 +88,12 @@ export function inboxMessageActions(message: MessageView, project: string, board
     }
   }
 
-  return { terminal, taskId, reportRound: message.from === "board" ? reportedRound(message.body) : null };
+  return {
+    terminal,
+    taskId,
+    reportRound: fromBoard ? reportedRound(message.body) : null,
+    draftedRoutine: null,
+  };
 }
 
 /**
@@ -99,6 +111,7 @@ export function InboxDialog({
   onShowTerminal,
   onOpenTask,
   onOpenReport,
+  onOpenRoutine,
   onClose,
   onChanged,
 }: {
@@ -113,6 +126,8 @@ export function InboxDialog({
   onOpenTask?: ((taskId: string) => void) | undefined;
   /** Shows the report of a routine's round; absent where the host keeps no routines. */
   onOpenReport?: ((round: number) => void) | undefined;
+  /** Shows a routine among the project's; absent where the host keeps no routines. */
+  onOpenRoutine?: ((id: number) => void) | undefined;
   onClose: () => void;
   onChanged: () => void;
 }) {
@@ -162,6 +177,7 @@ export function InboxDialog({
             onShowTerminal={onShowTerminal}
             onOpenTask={onOpenTask}
             onOpenReport={onOpenReport}
+            onOpenRoutine={onOpenRoutine}
             onClose={onClose}
             onChanged={onChanged}
           />
@@ -192,6 +208,7 @@ function Messages({
   onShowTerminal,
   onOpenTask,
   onOpenReport,
+  onOpenRoutine,
   onClose,
   onChanged,
 }: {
@@ -205,6 +222,8 @@ function Messages({
   onOpenTask?: ((taskId: string) => void) | undefined;
   /** Shows the report of a routine's round; absent where the host keeps no routines. */
   onOpenReport?: ((round: number) => void) | undefined;
+  /** Shows a routine among the project's; absent where the host keeps no routines. */
+  onOpenRoutine?: ((id: number) => void) | undefined;
   onClose: () => void;
   onChanged: () => void;
 }) {
@@ -221,6 +240,7 @@ function Messages({
         const showTerm = targets.terminal && onShowTerminal ? targets.terminal : null;
         const showTask = targets.taskId && onOpenTask ? targets.taskId : null;
         const showReport = onOpenReport ? targets.reportRound : null;
+        const showRoutine = onOpenRoutine ? targets.draftedRoutine : null;
         return (
           <li key={message.id} className="strip" data-kind={message.kind}>
             <div className="strip-line">
@@ -243,7 +263,7 @@ function Messages({
                 onChanged={onChanged}
               />
             ) : null}
-            {showTerm || showTask || showReport !== null ? (
+            {showTerm || showTask || showReport !== null || showRoutine !== null ? (
               <div className="strip-actions">
                 {showReport !== null ? (
                   <button
@@ -256,6 +276,19 @@ function Messages({
                     }}
                   >
                     Open report
+                  </button>
+                ) : null}
+                {showRoutine !== null ? (
+                  <button
+                    type="button"
+                    className="quiet-button"
+                    aria-label={`Open in Routines: draft #${showRoutine}`}
+                    onClick={() => {
+                      onClose();
+                      onOpenRoutine?.(showRoutine);
+                    }}
+                  >
+                    Open in Routines
                   </button>
                 ) : null}
                 {showTerm ? (

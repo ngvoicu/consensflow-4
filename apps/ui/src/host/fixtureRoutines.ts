@@ -12,7 +12,8 @@ import type { RoutineSpec } from "../bindings/RoutineSpec";
 import type { RoutineView } from "../bindings/RoutineView";
 import type { RoutineWeekday } from "../bindings/RoutineWeekday";
 
-type RoutineCall = Extract<BoardCall, { call: `routine${string}` }>;
+/** What the window asks of routines: only a Counsel drafts one. */
+type RoutineCall = Exclude<Extract<BoardCall, { call: `routine${string}` }>, { call: "routineDraft" }>;
 /** A routine as it is kept: what it is set to, why it was turned off if it was, and its runs, the last first. */
 interface Kept {
   id: number;

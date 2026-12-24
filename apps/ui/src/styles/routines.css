@@ -25,6 +25,7 @@ dialog.dialog-wide:has(> .routines)[open] { display: flex; flex-direction: colum
 
 .routine-list, .routine-runs { list-style: none; margin: 0; padding: 0; display: grid; grid-template-columns: minmax(0, 1fr); gap: 10px; }
 .routine { display: grid; grid-template-columns: minmax(0, 1fr); gap: 8px; padding: 12px 14px; border: 1px solid var(--line-soft); border-radius: 10px; background: var(--strip); }
+.routine[data-highlighted="true"] { scroll-margin: 14px; border-color: var(--accent); box-shadow: inset 3px 0 0 var(--accent); }
 .routine-head { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 10px; }
 .routine-head h3 { margin: 0; font-size: 14px; font-weight: 600; overflow-wrap: anywhere; }
 .routine[data-on="false"] h3 { color: var(--muted); }

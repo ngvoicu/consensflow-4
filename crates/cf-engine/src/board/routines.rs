@@ -26,6 +26,8 @@ const MINUTE_MS: u64 = 60_000;
 const STEP_MS: u64 = 15 * MINUTE_MS;
 /// How late a routine may still run at a time it was set for. After that it was missed.
 const GRACE_MS: u64 = 30 * MINUTE_MS;
+/// A project with this many routines takes no draft: a Counsel in a loop writes no more.
+const DRAFTED_UP_TO: usize = 50;
 
 /// What [`Board::routines_tick`] did.
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -96,14 +98,58 @@ fn all_nothing(reports: &[ConsensusEntry]) -> bool {
     reports.iter().all(|report| is_nothing_to_report(&report.body))
 }
 
-// The person's calls
+/// The Counsel that calls, the Consensus Coordinator among them; none where anybody else does.
+fn calling_counsel(caller: &Caller) -> Option<&Member> {
+    match caller {
+        Caller::Member(member) if member.role.is_counsel() => Some(member),
+        _ => None,
+    }
+}
+
+// What a Counsel may do
 
 impl Board {
+    /// The project's routines, for the person and for its Counsels.
     pub fn routine_list(&self, caller: &Caller, project: &Project) -> Result<Vec<RoutineView>, BoardError> {
-        Self::person_only(caller, "read the routines of a project")?;
+        if *caller != Caller::Person && calling_counsel(caller).is_none() {
+            return Err(BoardError::NotAllowed("only the user and Counsels may list routines".to_owned()));
+        }
         self.ledger.routines(project.id)?.iter().map(|routine| self.routine_view(routine)).collect()
     }
 
+    /// Writes down a routine a Counsel proposes, and brings it to the person's Inbox. It is off,
+    /// whatever `asked` says: only the person turns one on.
+    pub fn routine_draft(
+        &self,
+        caller: &Caller,
+        project: &Project,
+        asked: &RoutineSpec,
+    ) -> Result<RoutineView, BoardError> {
+        let Some(author) = calling_counsel(caller) else {
+            return Err(BoardError::NotAllowed("only a Counsel may draft a routine".to_owned()));
+        };
+        if project.archived {
+            return refused("the project is archived: no routine can be drafted in it");
+        }
+        self.ledger.atomic(|| {
+            if self.ledger.routines(project.id)?.len() >= DRAFTED_UP_TO {
+                return refused(format!(
+                    "the project has {DRAFTED_UP_TO} routines, the most it can have for another to be drafted: ask \
+                     the user to delete some"
+                ));
+            }
+            let settings = RoutineSettings { enabled: false, ..self.routine_settings(project, asked)? };
+            let now = self.now();
+            let drafted = self.routine_view(&self.ledger.routine_add(project.id, &settings, None, now)?)?;
+            self.routine_tell(project.id, &text::routine_draft_body(drafted.id, &author.name, &drafted.routine))?;
+            Ok(drafted)
+        })
+    }
+}
+
+// The person's calls
+
+impl Board {
     /// A page of a routine's runs, the last first, and whether more are before them.
     pub fn routine_runs(
         &self,
@@ -587,13 +633,18 @@ impl Board {
                 text::routine_reports_body(&round.title, round.number, &reports, note)
             }
         };
+        self.routine_tell(round.project_id, &body)
+    }
+
+    /// Brings `body` to the person's Inbox, from the board.
+    fn routine_tell(&self, project_id: i64, body: &str) -> Result<(), BoardError> {
         let told = NewMessage {
-            project_id: round.project_id,
+            project_id,
             to: Party::Person,
             from: Party::Board,
             task_id: None,
             kind: MessageKind::Note,
-            body: &body,
+            body,
             reply_to: None,
             subject_member_id: None,
         };

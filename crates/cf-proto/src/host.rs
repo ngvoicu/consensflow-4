@@ -177,6 +177,10 @@ pub const CONSENSUS_SEARCH_CAPABILITY: &str = "consensus-search";
 /// advertises this. With it come `ProjectView::closed` and `BoardView::routines_attention`
 /// (additive on Protocol 31).
 pub const ROUTINES_CAPABILITY: &str = "routines";
+/// A Counsel may list a project's routines and draft one for the person: only send
+/// `BoardCall::RoutineDraft`, or a member's `BoardCall::RoutineList`, to a host that advertises this
+/// (additive on Protocol 31).
+pub const ROUTINE_DRAFT_CAPABILITY: &str = "routine-draft";
 /// Hard ceiling on a single client request or chunked replay wire frame (1 MiB, `RM-01`/`RM-02`).
 pub const MAX_FRAME_BYTES: usize = 1024 * 1024;
 /// Maximum raw byte payload inside a single `PaneAttached` / `PaneReplayChunk` replay frame (256 KiB).
@@ -812,7 +816,7 @@ mod tests {
     use super::{
         negotiate_protocol, HostErrorCode, HostRequest, HostResponse, MemberRole, SessionMode, UpdateBlocker,
         CONSENSUS_GROUP_CAPABILITY, CONSENSUS_SEARCH_CAPABILITY, MEMBER_MCP_CAPABILITY, MIN_PROTOCOL_VERSION,
-        PROTOCOL_VERSION, ROUTINES_CAPABILITY,
+        PROTOCOL_VERSION, ROUTINES_CAPABILITY, ROUTINE_DRAFT_CAPABILITY,
     };
 
     /// The window's pages say the wire's version in one place of their own; it is this one.
@@ -1057,6 +1061,7 @@ mod tests {
         assert_eq!(CONSENSUS_GROUP_CAPABILITY, "consensus-group");
         assert_eq!(CONSENSUS_SEARCH_CAPABILITY, "consensus-search");
         assert_eq!(ROUTINES_CAPABILITY, "routines");
+        assert_eq!(ROUTINE_DRAFT_CAPABILITY, "routine-draft");
 
         // Legacy unauthenticated DesktopLeaseAcquire / Renew / Release and DesktopLeaseGranted are retired.
         for retired in [

@@ -16,7 +16,7 @@ use cf_proto::{
 };
 
 use crate::args::RulesBlock;
-use crate::consensus_cmd;
+use crate::{consensus_cmd, routines_cmd};
 
 /// Who reads a reply, for the hints it carries: only the person reads how to see a screen
 /// (`cf4 screen <member>`); any agent reads neither screen hint.
@@ -2038,12 +2038,13 @@ fn render(channel: Channel, reader: Reader, task_in_full: bool, reply: &BoardRep
         }
         BoardReply::DefaultCounsel { config: None } => "No Default Counsel is saved on this host.\n".to_owned(),
         BoardReply::DefaultCounsel { config: Some(config) } => default_counsel(config),
-        // Routines are set and read in the app: no command asks for one.
-        BoardReply::Routines { .. }
-        | BoardReply::RoutineRuns { .. }
-        | BoardReply::RoutinePreview { .. }
-        | BoardReply::Routine { .. }
-        | BoardReply::RoutineRemoved { .. } => String::new(),
+        BoardReply::Routines { routines } => routines_cmd::render_routines(routines),
+        // No command but a draft brings one routine back.
+        BoardReply::Routine { routine } => routines_cmd::render_draft(routine),
+        // Turned on, run, deleted and looked into in the app: no command asks for these.
+        BoardReply::RoutineRuns { .. } | BoardReply::RoutinePreview { .. } | BoardReply::RoutineRemoved { .. } => {
+            String::new()
+        }
         BoardReply::ConsensusRounds { rounds } => consensus_cmd::render_rounds(rounds),
         BoardReply::ConsensusSearch { rounds, total_matches, has_more } => {
             consensus_cmd::render_found(rounds, *total_matches, *has_more)

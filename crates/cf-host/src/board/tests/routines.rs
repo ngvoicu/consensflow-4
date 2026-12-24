@@ -446,6 +446,44 @@ async fn the_host_looks_again_within_a_minute_while_a_routine_is_on() {
     assert_eq!(office.sleeps(), None);
 }
 
+/// A draft wakes nobody: the project stays paused with nothing running but its author, and the host
+/// has nothing to look at until the person turns it on.
+#[tokio::test]
+async fn a_draft_starts_nothing_in_a_paused_project() {
+    let office = Office::new(&["lead", "c1", "c2"]);
+    let id = office.saves("Morning", &["c1"], false);
+    office.comes_to(EIGHT);
+    office.replies("c1");
+    assert_eq!(office.running(), ["c1"]);
+    office.person(BoardCall::RoutineSetEnabled { id, enabled: false });
+    let routine = RoutineSpec {
+        name: "Drafted".to_owned(),
+        prompt: "What of it?".to_owned(),
+        members: vec!["c1".to_owned(), "c2".to_owned()],
+        coordinated: true,
+        schedule: RoutineSchedule {
+            days: RoutineWeekday::ALL.to_vec(),
+            times: vec!["08:01".to_owned()],
+            timezone: "UTC".to_owned(),
+        },
+        timeout_minutes: 45,
+        enabled: true,
+    };
+    let BoardReply::Routine { routine: drafted } = office.call("c1", BoardCall::RoutineDraft { routine }) else {
+        panic!("not drafted")
+    };
+    assert!(!drafted.routine.enabled && office.brought().contains("Routine draft \"Drafted\""));
+    office.rt.deliver();
+    office.comes_to(EIGHT + 5 * MINUTE);
+    assert_eq!((office.running(), office.states(drafted.id)), (vec!["c1".to_owned()], Vec::new()));
+    assert!(office.rt.is_paused(office.project.id) && office.rt.paused().awake.is_empty());
+    assert_eq!(office.rt.next_routine_look(), None);
+
+    office.person(BoardCall::RoutineSetEnabled { id: drafted.id, enabled: true });
+    office.comes_to(EIGHT + DAY + MINUTE);
+    assert_eq!((office.running(), office.states(drafted.id)), (vec!["c1".into(), "c2".into()], vec![Ran::Running]));
+}
+
 /// A Counsel whose terminal does not start is tried twice and then not waited for; the person is told
 /// and shown why. The next routine that asks it tries again.
 #[tokio::test]

@@ -114,6 +114,15 @@ export function reportedRound(body: string): number | null {
   return round === undefined ? null : Number(round);
 }
 
+/** The first line of what the board brings of a draft (`routine_draft_body` in the engine) names its routine. */
+const DRAFT_LINE = /^Routine draft ".*" \(#(\d+)\) from @\S+: off until you turn it on\.(?:\n|$)/;
+
+/** The routine a message of the board says a Counsel drafted; `null` where it says none. */
+export function routineDraftId(body: string): number | null {
+  const id = DRAFT_LINE.exec(body)?.[1];
+  return id === undefined ? null : Number(id);
+}
+
 // The form
 
 /** A routine while it is written: the timeout as it is typed, and times not yet in order. */

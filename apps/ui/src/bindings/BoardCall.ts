@@ -225,4 +225,4 @@ before?: number,
 /**
  * How many runs at most: 20 where left out, and never more than 50.
  */
-limit?: number, } | { "call": "routinePreview", schedule: RoutineSchedule, } | { "call": "routineSave", id?: number, routine: RoutineSpec, } | { "call": "routineSetEnabled", id: number, enabled: boolean, } | { "call": "routineRemove", id: number, } | { "call": "routineRunNow", id: number, };
+limit?: number, } | { "call": "routinePreview", schedule: RoutineSchedule, } | { "call": "routineSave", id?: number, routine: RoutineSpec, } | { "call": "routineDraft", routine: RoutineSpec, } | { "call": "routineSetEnabled", id: number, enabled: boolean, } | { "call": "routineRemove", id: number, } | { "call": "routineRunNow", id: number, };

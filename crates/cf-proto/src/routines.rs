@@ -2,7 +2,8 @@
 //! weekdays at fixed times, whose reports go to the person's Inbox or through the project's
 //! Consensus Coordinator first.
 //!
-//! Routines are the person's alone. Every run that asks someone is a consensus round of its own
+//! Routines are the person's: a Counsel may list them and draft one, which stays off until the person
+//! turns it on. Every run that asks someone is a consensus round of its own
 //! ([`crate::ConsensusRoundView`]), read by its number and kept out of the Coordinator's rounds.
 
 use serde::{Deserialize, Serialize};
@@ -11,6 +12,8 @@ use ts_rs::TS;
 /// The least and the most minutes a routine may wait for its replies.
 pub const ROUTINE_TIMEOUT_MIN_MINUTES: u32 = 5;
 pub const ROUTINE_TIMEOUT_MAX_MINUTES: u32 = 240;
+/// The minutes a routine waits where its draft does not say.
+pub const ROUTINE_TIMEOUT_DEFAULT_MINUTES: u32 = 45;
 /// The runs one page of a routine's history holds: where it does not say how many, and at most.
 pub const ROUTINE_RUNS_DEFAULT_LIMIT: u32 = 20;
 pub const ROUTINE_RUNS_MAX_LIMIT: u32 = 50;
@@ -32,6 +35,23 @@ pub enum RoutineWeekday {
 impl RoutineWeekday {
     pub const ALL: [Self; 7] =
         [Self::Monday, Self::Tuesday, Self::Wednesday, Self::Thursday, Self::Friday, Self::Saturday, Self::Sunday];
+
+    /// The day in three letters, as it is shown and as a command takes it.
+    pub const fn short(self) -> &'static str {
+        match self {
+            Self::Monday => "Mon",
+            Self::Tuesday => "Tue",
+            Self::Wednesday => "Wed",
+            Self::Thursday => "Thu",
+            Self::Friday => "Fri",
+            Self::Saturday => "Sat",
+            Self::Sunday => "Sun",
+        }
+    }
+
+    pub fn from_short(word: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|day| day.short().eq_ignore_ascii_case(word))
+    }
 }
 
 /// Where a run of a routine stands, or how it ended.

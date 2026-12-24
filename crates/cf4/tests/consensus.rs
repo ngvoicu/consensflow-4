@@ -4,7 +4,7 @@
 //! A round of the Counsel Consensus Group through `cf4`: the person sets the group up, its
 //! Coordinator asks on the command line, one Counsel replies with the board's tools and one with
 //! commands, a host restart between them loses and repeats nothing, and a Counsel beside the group is
-//! offered none of it and told none of it.
+//! offered none of it and told none of it. And a routine that a Counsel drafts either way.
 
 use cf_host::HostClient;
 use cf_proto::MemberRole;
@@ -172,5 +172,46 @@ async fn a_round_runs_over_cf4_and_a_host_restart() {
     assert!(started.starts_with("Round 2 is asked of @c1, @c2."), "{started}");
     let now = g.ok(None, &["consensus", "summarize-now"], "").await;
     assert_eq!(now, "The Consensus Coordinator has what came in for round 2.\n");
+    g.host.stop().await;
+}
+
+#[tokio::test]
+async fn a_counsel_drafts_a_routine_over_cf4_and_the_person_finds_it_off() {
+    let g = Group::new().await;
+    let (lead, c3) = (g.seat("lead", None).await, g.seat("c3", None).await);
+    let draft = "routine draft --name Morning --members c1,c2 --days mon,thu --times 09:00,17:30 --timezone \
+                 Europe/Bucharest --coordinated --prompt -";
+    let draft: Vec<&str> = draft.split_whitespace().collect();
+    let drafted = g.ok(Some(&lead), &draft, "What changed?\nName the files.\n").await;
+    assert!(drafted.starts_with("Routine #1 is drafted, and off: Morning."), "{drafted}");
+
+    let evening = json!({
+        "name": "Evening", "prompt": "Which tests fail?", "members": ["c3"], "days": ["sat"], "times": ["18:00"],
+        "timezone": "UTC", "timeout_minutes": 90
+    });
+    let mut on = evening.clone();
+    on["enabled"] = json!(true);
+    let (_, answers) =
+        g.tools(&c3, &[("routine_draft", evening), ("routine_draft", on), ("routine_list", json!({}))]).await;
+    assert!(text_of(&answers[0]).starts_with("Routine #2 is drafted, and off: Evening."), "{answers:?}");
+    assert_eq!(answers[1]["isError"], true, "no tool turns one on: {answers:?}");
+    let lines = "#1 [off] Morning · Mon, Thu 09:00, 17:30 (Europe/Bucharest) · @c1, @c2 · coordinated\n\
+                 #2 [off] Evening · Sat 18:00 (UTC) · @c3\n";
+    assert_eq!(text_of(&answers[2]).trim_end(), lines.trim_end());
+    for seat in [None, Some(&lead)] {
+        assert_eq!(g.ok(seat, &["routine", "list"], "").await, lines);
+    }
+
+    let (code, _, err) = g.cf4(None, &draft, "Mine.\n").await;
+    assert!(code == 1 && err.contains("only a Counsel may draft a routine"), "{err}");
+    let inbox = g.ok(None, &["inbox"], "").await;
+    for words in [
+        "Routine draft \"Morning\" (#1) from @lead: off until you turn it on.",
+        "What changed?\nName the files.",
+        "Routine draft \"Evening\" (#2) from @c3: off until you turn it on.",
+        "up to 90 minutes",
+    ] {
+        assert!(inbox.contains(words), "{words}: {inbox}");
+    }
     g.host.stop().await;
 }

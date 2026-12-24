@@ -89,8 +89,8 @@ type WindowDialog =
   | { kind: "machineSettings" }
   | { kind: "updates" }
   | { kind: "teamInbox"; taskId?: string | undefined }
-  /** `initialRound`: straight to the report of that round. */
-  | { kind: "routines"; initialRound?: number }
+  /** `initialRound`: straight to the report of that round. `initialRoutineId`: the list, with that routine marked. */
+  | { kind: "routines"; initialRound?: number; initialRoutineId?: number }
   | { kind: "settings"; slug: string; fromMenu: boolean; editMember?: string }
   | { kind: "rename" | "describe" | "remove"; slug: string; fromMenu: boolean };
 
@@ -1609,6 +1609,7 @@ export function App({
           onShowTerminal={showTerminal}
           onOpenTask={(taskId) => setOpenTask(taskId)}
           onOpenReport={canRoutines ? (round) => setDialog({ kind: "routines", initialRound: round }) : undefined}
+          onOpenRoutine={canRoutines ? (id) => setDialog({ kind: "routines", initialRoutineId: id }) : undefined}
           onClose={() => inboxRead.current?.shut()}
           onChanged={refresh}
         />
@@ -1649,13 +1650,14 @@ export function App({
       ) : null}
       {board && canRoutines && dialog?.kind === "routines" ? (
         <RoutinesDialog
-          key={`${board.project.slug}:${dialog.initialRound ?? ""}`}
+          key={`${board.project.slug}:${dialog.initialRound ?? ""}:${dialog.initialRoutineId ?? ""}`}
           bridge={link}
           project={board.project}
           members={board.members}
           change={board.change}
           canHostCapabilities={canHostCapabilities}
           initialRound={dialog.initialRound}
+          initialRoutineId={dialog.initialRoutineId}
           onClose={closeDialog}
         />
       ) : null}
