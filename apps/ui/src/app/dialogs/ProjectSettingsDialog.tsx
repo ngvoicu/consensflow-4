@@ -53,6 +53,8 @@ interface OpenLeaderEditor {
   role: "chief" | "counsel";
   /** The Consensus Coordinator: a Counsel with that mark. */
   coordinator?: boolean;
+  /** Whether a newly hired Counsel starts included in Consensus (defaults on when a Coordinator exists). */
+  inConsensus?: boolean;
   draft: MemberDraft;
 }
 
@@ -373,6 +375,7 @@ export function ProjectSettingsDialog({
             ...spec,
             ...(sessionId !== undefined ? { session_id: sessionId } : {}),
             ...(openLeader.coordinator ? { is_consensus_coordinator: true } : {}),
+            ...(hiringCounsel && coordinator && (openLeader.inConsensus ?? true) ? { in_consensus: true } : {}),
           })
         : await ask(bridge, project.slug, {
             call: "memberChange",
@@ -384,11 +387,22 @@ export function ProjectSettingsDialog({
             read: spec.read,
             args: spec.args,
           });
-    setBusy(false);
     if (!answer.ok) {
+      setBusy(false);
       setRefusal(answer.why);
       return;
     }
+    let optInProblem: string | null = null;
+    if (openLeader.member === null && openLeader.coordinator && answer.reply.reply === "member") {
+      for (const one of counsels) {
+        if (one.inConsensus) continue;
+        const optIn = await ask(bridge, project.slug, { call: "memberConsensusSet", name: one.name, in_consensus: true });
+        if (!optIn.ok && optInProblem === null) {
+          optInProblem = `@${one.name}: ${optIn.why}`;
+        }
+      }
+    }
+    setBusy(false);
     if (answer.reply.reply === "memberChanged") {
       reportMemberChange("leadership", answer.reply.member, null);
     } else if (answer.reply.reply === "member") {
@@ -396,6 +410,8 @@ export function ProjectSettingsDialog({
       const done = openLeader.coordinator ? `Added @${now.name} as Consensus Coordinator` : `Hired @${now.name}`;
       if (now.role === "counsel" && !project.paused && !now.running && now.held) {
         setSaid({ where: "leadership", text: `${done}, but failed to start: ${now.held}`, tone: "bad" });
+      } else if (optInProblem) {
+        setSaid({ where: "leadership", text: `${done}, but could not include ${optInProblem}`, tone: "bad" });
       } else {
         setSaid({ where: "leadership", text: `${done}.` });
       }
@@ -657,6 +673,7 @@ export function ProjectSettingsDialog({
                     openLeaderForm({
                       member: null,
                       role: "counsel",
+                      inConsensus: coordinator !== undefined,
                       draft: emptyDraft(nextCounselName(members.map((m) => m.name))),
                     })
                   }
@@ -720,6 +737,14 @@ export function ProjectSettingsDialog({
                 <>
                   {isStandingEdit ? (
                     <p className="dialog-note">Changing the model restarts the session after the current turn.</p>
+                  ) : null}
+                  {openLeader.member === null && openLeader.role === "counsel" && !openLeader.coordinator && coordinator ? (
+                    <InConsensus
+                      about={openLeader.draft.name.trim() ? `@${openLeader.draft.name.trim()}` : "Counsel"}
+                      checked={openLeader.inConsensus ?? true}
+                      disabled={busy}
+                      onChange={(checked) => setOpenLeader((was) => (was ? { ...was, inConsensus: checked } : null))}
+                    />
                   ) : null}
                   {openLeader.role === "counsel" ? (
                     <p className="dialog-help">

@@ -262,8 +262,8 @@ describe("Settings → Default Counsel & Consensus", () => {
     await press(panel, "Add Consensus Coordinator");
     await set(field(panel, "Harness for the Consensus Coordinator"), "pi");
     expect(panel.querySelector('[role="note"]')?.textContent).toContain(CONSENSUS_PRIVACY);
-    expect(field(panel, "Include Counsel in Consensus").checked).toBe(false);
-    await act(async () => field(panel, "Include Counsel in Consensus").click());
+    // Adding a Coordinator automatically checks existing Counsels (the person can still uncheck).
+    expect(field(panel, "Include Counsel in Consensus").checked).toBe(true);
     expect(page.querySelector("#settings-tab-defaultCounsel .settings-tab-flag")?.textContent).toBe("2 unsaved");
     await press(panel, "Save");
 
@@ -338,7 +338,10 @@ describe("New project with Consensus", () => {
     await set(field(page, "Harness for the Consensus Coordinator"), "pi");
     await press(page, "Hire Counsel");
     await set(field(page, "Harness for Counsel"), "pi");
+    // A Counsel added while a Coordinator is present starts included, and can be unchecked.
+    expect(field(page, "Include Counsel in Consensus").checked).toBe(true);
     await act(async () => field(page, "Include Counsel in Consensus").click());
+    expect(field(page, "Include Counsel in Consensus").checked).toBe(false);
     await press(page, "Remove Consensus Coordinator");
     expect(page.querySelector('.in-consensus, [role="note"]')).toBeNull();
     await start(page);
@@ -368,7 +371,35 @@ describe("Project settings with Consensus", () => {
     expect(host.sent("memberAdd")).toEqual([
       expect.objectContaining({ call: "memberAdd", name: "coordinator", role: "counsel", harness: "pi", model: "openai/luna", is_consensus_coordinator: true }),
     ]);
+    // Adding a Coordinator automatically opts in every existing regular Counsel.
+    expect(host.sent("memberConsensusSet")).toEqual([
+      { call: "memberConsensusSet", name: "c1", in_consensus: true },
+      { call: "memberConsensusSet", name: "c2", in_consensus: true },
+      { call: "memberConsensusSet", name: "c3", in_consensus: true },
+    ]);
     expect(page.textContent).toContain("Added @coordinator as Consensus Coordinator.");
+  });
+
+  it("auto-checks a newly hired Counsel when a Coordinator exists, while allowing unchecking before hire", async () => {
+    const host = makeHost();
+    const page = await open(host, board(member("lead", { isConsensusCoordinator: true })));
+    await press(page, "Hire Counsel");
+    expect(field(page, "Include @counsel in Consensus").checked).toBe(true);
+    await set(page.querySelector<HTMLSelectElement>('select[aria-label^="Harness for"]')!, "pi");
+    await press(page, "Hire");
+    expect(host.sent("memberAdd")).toEqual([
+      expect.objectContaining({ call: "memberAdd", name: "counsel", role: "counsel", harness: "pi", in_consensus: true }),
+    ]);
+
+    await press(page, "Hire Counsel");
+    await act(async () => field(page, "Include @counsel in Consensus").click());
+    expect(field(page, "Include @counsel in Consensus").checked).toBe(false);
+    await set(page.querySelector<HTMLSelectElement>('select[aria-label^="Harness for"]')!, "pi");
+    await press(page, "Hire");
+    expect(host.sent("memberAdd")[1]).toEqual(
+      expect.objectContaining({ call: "memberAdd", name: "counsel", role: "counsel", harness: "pi" }),
+    );
+    expect(host.sent("memberAdd")[1]?.in_consensus).toBeUndefined();
   });
 
   it("says a Coordinator that did not start was added and why, never that a Counsel was hired", async () => {

@@ -142,6 +142,11 @@ export function CounselDraftsEditor({
   const setCounsel = (id: number, patch: Partial<CounselDraft>) =>
     onChange((was) => ({ ...was, counsels: was.counsels.map((one) => (one.id === id ? { ...one, ...patch } : one)) }));
   const setCoordinator = (draft: MemberDraft | null) => onChange((was) => ({ ...was, coordinator: draft }));
+  const addCoordinator = () =>
+    onChange((was) => ({
+      coordinator: emptyDraft(nextCoordinatorName(names)),
+      counsels: was.counsels.map((one) => ({ ...one, inConsensus: true })),
+    }));
   return (
     <>
       {counsels.map(({ id, draft, inConsensus }, at) => {
@@ -174,7 +179,11 @@ export function CounselDraftsEditor({
                 ...was,
                 counsels: [
                   ...was.counsels,
-                  { id: Math.max(0, ...was.counsels.map((one) => one.id)) + 1, draft: emptyDraft(nextCounselName(names)), inConsensus: false },
+                  {
+                    id: Math.max(0, ...was.counsels.map((one) => one.id)) + 1,
+                    draft: emptyDraft(nextCounselName(names)),
+                    inConsensus: was.coordinator !== null,
+                  },
                 ],
               }))
             }
@@ -199,7 +208,7 @@ export function CounselDraftsEditor({
       ) : (
         <div className="leader-empty" data-role="counsel" data-coordinator="true">
           <span className="leader-empty-label">Consensus (optional)</span>
-          <button type="button" className="quiet-button" onClick={() => setCoordinator(emptyDraft(nextCoordinatorName(names)))}>
+          <button type="button" className="quiet-button" onClick={addCoordinator}>
             Add Consensus Coordinator
           </button>
         </div>
