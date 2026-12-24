@@ -218,6 +218,7 @@ async fn a_project_starts_with_its_group() {
 struct Group {
     rt: Arc<BoardRuntime>,
     project: cf_ledger::Project,
+    #[cfg_attr(not(unix), allow(dead_code))]
     tmp: tempfile::TempDir,
 }
 
