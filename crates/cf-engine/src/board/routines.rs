@@ -424,6 +424,7 @@ impl Board {
     }
 
     /// Why a Counsel is not asked for now, though it could be later.
+    /// Preventive quota thresholds never hold back Counsels or the Consensus Coordinator.
     fn routine_held_back(&self, member: &Member) -> Result<Option<String>, BoardError> {
         if let Some(why) = self.routine_blocked(member)? {
             return Ok(Some(why.to_owned()));
@@ -431,7 +432,7 @@ impl Board {
         if let Some(rest) = self.ledger.member_cooldown_active(member.id, self.now())? {
             return Ok(Some(format!("it rests ({})", views::rest_shown(&rest.reason).1)));
         }
-        Ok(self.is_quota_reserved(member).then(|| "it is at its usage threshold".to_owned()))
+        Ok(None)
     }
 
     fn routine_blocked(&self, member: &Member) -> Result<Option<&'static str>, BoardError> {

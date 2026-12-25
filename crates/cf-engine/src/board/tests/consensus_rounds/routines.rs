@@ -518,42 +518,48 @@ fn a_routines_round_and_the_coordinators_own_go_on_together() {
     }
 }
 
-/// One held back by its account or an error is left out of the run alone, which says so; where too
-/// few are left, nobody is asked, and the routine stays on.
+/// One held back by a real block or cooldown is left out of the run alone, which says so; where too
+/// few are left, nobody is asked, and the routine stays on. Preventive quota thresholds never hold
+/// back Counsels or the Consensus Coordinator.
 #[test]
 fn who_cannot_be_asked_now_is_left_out_of_this_run() {
     let mut group = Group::new(&["c1", "c2", "c3"], &[]);
-    group.board = group.board.with_quota_reserved(Arc::new(|member| member.name == "c2"));
+    // Even with every Counsel and the Coordinator at a preventive quota threshold, all are asked.
+    group.board = group.board.with_quota_reserved(Arc::new(|_| true));
     let id = group.saves(&asks("Morning", &["c1", "c2", "c3"], true)).unwrap().id;
+    assert_eq!(group.routine(id).problem, None);
+
+    // One resting on a real cooldown is left out of this run, while the others proceed.
+    group.board.record_cooldown(group.id("c2"), EIGHT + 2 * DAY, "a temporary rate limit").unwrap();
     group.comes_to(EIGHT);
-    assert_eq!(group.routine(id).problem.as_deref(), Some("@c2 is not asked: it is at its usage threshold."));
+    let rests_note = group.routine(id).problem.unwrap();
+    assert!(rests_note.starts_with("@c2 is not asked: it rests ("), "{rests_note}");
     assert_eq!(group.ticks().asked, group.ids(&["c1", "c3"]));
     assert_eq!((group.last_run(id).asked, group.waiting("c2")), (2, 0));
     group.all_reply(&["c1", "c3"]);
     group.reads("lead");
     group.closes("So it is.");
     let brought = group.brought().concat();
-    assert!(brought.contains("@c2 is not asked: it is at its usage threshold.\n\nSo it is."), "{brought}");
+    assert!(brought.contains(&format!("{rests_note}\n\nSo it is.")), "{brought}");
 
+    // Adding a real account block leaves too few Counsels: the run is skipped and stays enabled.
     group.blocked("c1");
     group.comes_to(EIGHT + DAY);
     let tick = group.ticks();
     assert!(tick.asked.is_empty() && tick.projects.len() == 1, "{tick:?}");
     let (now, ran) = (group.routine(id), group.last_run(id));
     assert_eq!((ran.state, ran.round, ran.asked), (Ran::Skipped, None, 0));
-    let note = "@c1 is not asked: it is at a usage limit. @c2 is not asked: it is at its usage threshold.";
-    assert_eq!(ran.note.as_deref(), Some(note));
+    let note = format!("@c1 is not asked: it is at a usage limit. {rests_note}");
+    assert_eq!(ran.note.as_deref(), Some(note.as_str()));
     assert!(now.routine.enabled && !now.auto_paused && now.next_run_at_ms == Some(EIGHT + 2 * DAY), "{now:?}");
     assert_eq!(group.board.routines_attention(&group.project).unwrap(), 1);
     assert_eq!((group.waiting("c3"), group.brought().len()), (0, 0));
 
-    // One that rests is held back as long as it does.
-    let rests = group.saves(&asks("Rests", &["c3"], false)).unwrap().id;
-    group.board.record_cooldown(group.id("c3"), group.clock.now_ms() + HOUR, "a temporary rate limit").unwrap();
-    group.runs_now(rests).unwrap();
-    let ran = group.last_run(rests);
-    assert_eq!(ran.state, Ran::Skipped);
-    assert!(ran.note.unwrap().starts_with("@c3 is not asked: it rests ("));
+    // A solo routine with its sole Counsel at a preventive quota threshold still runs normally.
+    let solo = group.saves(&asks("Solo", &["c3"], false)).unwrap().id;
+    assert_eq!(group.routine(solo).problem, None);
+    group.runs_now(solo).unwrap();
+    assert_eq!((group.last_run(solo).state, group.waiting("c3")), (Ran::Running, 1));
 }
 
 /// A routine that cannot run until the person changes something is turned off as it is due, and says
