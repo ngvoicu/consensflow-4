@@ -18,3 +18,4 @@ export { SpecsDialog } from "./dialogs/SpecsDialog";
 export { SwitchDialog } from "./dialogs/SwitchDialog";
 export { BoardMessageEntry, TeamInboxDialog } from "./dialogs/TeamInboxDialog";
 export { TeamSlotsEditor } from "./dialogs/TeamSlotsEditor";
+export { ThreadDialog, type ThreadMode } from "./dialogs/ThreadDialog";

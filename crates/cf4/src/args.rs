@@ -259,6 +259,12 @@ You only, from a terminal of your own
                                       is started until it is restored
   cf4 project restore                 bring an archived project back, closed; resume it to
                                       start its team
+  cf4 project thread \"<name>\" [--fork] [--description \"<text>\"]
+                                      another thread of the project: a board, team and
+                                      conversations of its own in the same folder, on the same
+                                      settings. With --fork, it begins with this one's memory,
+                                      specs and routines too, and each Chief and Counsel is
+                                      told what was said here
   cf4 project rename \"<name>\"         another name to show it by; its short name stays
   cf4 project describe \"<text>\"       one line of your own about it; empty takes it away
   cf4 project remove                  remove the project from ConsensFlow (keeps folder on disk)
@@ -768,6 +774,7 @@ fn shape_of(verb: &[&str]) -> Shape {
             switches: &["--new"],
             ..Shape::default()
         },
+        ["project", "thread"] => Shape { values: &["--description"], switches: &["--fork"], ..Shape::default() },
         ["team", "add"] => Shape {
             values: &["--role", "--tier", "--harness", "--model", "--effort"],
             switches: &["--coordinator", "--in-consensus"],
@@ -1985,9 +1992,15 @@ pub(crate) fn parse_for(args: &[String], cwd: &Path, member: bool) -> Result<Inv
             Command::Call(routines_cmd::draft(name, prompt, members, line.switch("--coordinated"), schedule, timeout))
         }
         ["routine", ..] => return Err("cf4 routine takes one of: list, draft".to_owned()),
-        ["project", "rename"] => {
-            Command::Call(BoardCall::ProjectRename { name: text_of(all.get(2..).unwrap_or(&[]), "the name")? })
-        }
+        ["project", "thread"] => Command::Call(BoardCall::ProjectThreadStart {
+            name: text_of(all.get(2..).unwrap_or(&[]), "the thread's name")?,
+            description: line.option("--description"),
+            fork: line.switch("--fork"),
+        }),
+        ["project", "rename"] => Command::Call(BoardCall::ProjectRename {
+            name: text_of(all.get(2..).unwrap_or(&[]), "the name")?,
+            workspace: false,
+        }),
         // Empty takes the description away, so no text is not an error here.
         ["project", "describe"] => {
             Command::Call(BoardCall::ProjectDescribe { description: all.get(2..).unwrap_or(&[]).join(" ") })
@@ -2875,6 +2888,30 @@ mod tests {
         for line in [&["project", "archive", "now"][..], &["project", "restore", "--", "x"]] {
             assert!(parsed(line).unwrap_err().contains("takes nothing more"), "{line:?}");
         }
+    }
+
+    #[test]
+    fn a_thread_is_asked_for_by_name_and_forked_only_when_said() {
+        let thread = |name: &str, description: Option<&str>, fork| BoardCall::ProjectThreadStart {
+            name: name.to_owned(),
+            description: description.map(str::to_owned),
+            fork,
+        };
+        assert_eq!(call(&["project", "thread", "Billing"]), thread("Billing", None, false));
+        assert_eq!(call(&["project", "thread", "Billing", "page", "--fork"]), thread("Billing page", None, true));
+        let named = ["project", "thread", "Billing", "--project", "site", "--description", "Invoices first"];
+        let named = parsed(&named).unwrap();
+        assert_eq!(
+            (named.project.as_deref(), named.command),
+            (Some("site"), Command::Call(thread("Billing", Some("Invoices first"), false)))
+        );
+        assert_eq!(parsed(&["project", "thread", "--fork"]).unwrap_err(), "the thread's name is missing");
+        assert!(parsed(&["project", "thread", "Billing", "--workspace"]).is_err());
+        // A plain rename is the thread's own, and goes to an older host as it always did.
+        assert_eq!(
+            serde_json::to_value(call(&["project", "rename", "Site"])).unwrap(),
+            serde_json::json!({"call": "projectRename", "name": "Site"})
+        );
     }
 
     #[test]

@@ -323,6 +323,36 @@ impl Ledger {
         })
     }
 
+    /// Copies the whole memory of one project into another that has none, replaced and withdrawn entries
+    /// too, each under its own `M-<seq>`. The copy names no member or task of the source: authors stay as
+    /// text, and an entry of a cancelled task stays marked so.
+    pub fn memory_clone_project(&self, old_project_id: i64, new_project_id: i64) -> Result<(), LedgerError> {
+        self.atomic(|| {
+            self.exec(
+                "INSERT INTO project_memory (
+                     project_id, seq, author_name, author_role, created_at_ms, origin, scope, kind, topic,
+                     summary, limitation, basis, task_outcome, attempt, verdict, source_cancelled,
+                     withdrawn_at_ms, withdrawn_by_name, withdrawn_by_role
+                 )
+                 SELECT ?2, m.seq, m.author_name, m.author_role, m.created_at_ms, m.origin, m.scope, m.kind, m.topic,
+                     m.summary, m.limitation, m.basis, m.task_outcome, m.attempt, m.verdict,
+                     m.source_cancelled OR ifnull(src.state = 'cancelled', 0),
+                     m.withdrawn_at_ms, m.withdrawn_by_name, m.withdrawn_by_role
+                 FROM project_memory AS m LEFT JOIN tasks AS src ON src.id = m.source_task_id
+                 WHERE m.project_id = ?1 ORDER BY m.id",
+                [old_project_id, new_project_id],
+            )?;
+            self.exec(
+                "UPDATE project_memory AS copy SET supersedes_id = copy_prev.id
+                 FROM project_memory AS m
+                 JOIN project_memory AS prev ON prev.id = m.supersedes_id
+                 JOIN project_memory AS copy_prev ON copy_prev.project_id = ?2 AND copy_prev.seq = prev.seq
+                 WHERE m.project_id = ?1 AND copy.project_id = ?2 AND copy.seq = m.seq",
+                [old_project_id, new_project_id],
+            )
+        })
+    }
+
     /// Atomically withdraws one same-project memory record (`[OE-11]`), stamping
     /// `(withdrawn_at_ms, withdrawn_by_name, withdrawn_by_role)` while preserving the immutable
     /// original author and summary. Rejects cross-project targets, already-superseded targets, and

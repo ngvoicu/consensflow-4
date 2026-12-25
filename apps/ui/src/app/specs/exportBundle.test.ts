@@ -2,10 +2,12 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { SpecExportBundle } from "../../bindings/SpecExportBundle";
 import {
+  buildCombinedExportPayload,
   buildExportPayload,
   buildZip,
   crc32,
   defaultSaveExport,
+  saveCombinedExportBundles,
   saveExportBundle,
   setExportSaverForTests,
 } from "./exportBundle";
@@ -246,5 +248,62 @@ describe("exportBundle: deterministic CRC-32, STORE ZIP, and Markdown exports", 
       },
     });
     expect(failed).toEqual({ ok: false, error: "Permission denied" });
+  });
+
+  it("builds and saves a single combined STORE ZIP nesting each thread under <slug>/ and skipping empty bundles", async () => {
+    const b1: SpecExportBundle = {
+      projectSlug: "pantry",
+      exportedAtMs: Date.UTC(2026, 11, 17, 10, 0, 0),
+      specCount: 1,
+      files: [
+        { path: "INDEX.md", content: "# Pantry\n" },
+        { path: "auth/SPEC.md", content: "# Auth\n" },
+      ],
+    };
+    const bEmpty: SpecExportBundle = {
+      projectSlug: "pantry-docs",
+      exportedAtMs: Date.UTC(2026, 11, 17, 11, 0, 0),
+      specCount: 0,
+      files: [],
+    };
+    const b2: SpecExportBundle = {
+      projectSlug: "pantry-billing",
+      exportedAtMs: Date.UTC(2026, 11, 17, 12, 0, 0),
+      specCount: 1,
+      files: [{ path: "billing/SPEC.md", content: "# Billing\n" }],
+    };
+
+    const payload = buildCombinedExportPayload([b1, bEmpty, b2], "pantry");
+    expect(payload.kind).toBe("zip");
+    expect(payload.filename).toBe("pantry-specs.zip");
+    expect(payload.mimeType).toBe("application/zip");
+    const parsed = parseStoreZip(payload.bytes);
+    expect(parsed.map((e) => e.path)).toEqual([
+      "pantry/INDEX.md",
+      "pantry/auth/SPEC.md",
+      "pantry-billing/billing/SPEC.md",
+    ]);
+    expect(parsed[2]?.text).toBe("# Billing\n");
+
+    // Even a single 1-file bundle in combined mode emits a ZIP under <slug>/.
+    const singleCombined = buildCombinedExportPayload([b2], "pantry");
+    expect(singleCombined.kind).toBe("zip");
+    expect(parseStoreZip(singleCombined.bytes).map((e) => e.path)).toEqual(["pantry-billing/billing/SPEC.md"]);
+
+    // saveCombinedExportBundles writes once and enforces requireConfirmed.
+    const captured: string[] = [];
+    const saved = await saveCombinedExportBundles([b1, bEmpty, b2], "pantry", {
+      requireConfirmed: true,
+      saveExport: async (p, opts) => {
+        expect(opts?.requireConfirmed).toBe(true);
+        captured.push(p.filename);
+        return { ok: true, filename: p.filename, confirmed: true };
+      },
+    });
+    expect(saved).toEqual({ ok: true, filename: "pantry-specs.zip", confirmed: true });
+    expect(captured).toEqual(["pantry-specs.zip"]);
+
+    const emptyCombined = await saveCombinedExportBundles([bEmpty], "pantry", { requireConfirmed: true });
+    expect(emptyCombined.ok).toBe(false);
   });
 });

@@ -14,7 +14,9 @@ fn only_looks(call: &BoardCall) -> bool {
 fn is_pure_ledger_mutation(call: &BoardCall) -> bool {
     matches!(
         call,
-        BoardCall::ProjectRename { .. }
+        // The terminals of a new thread are started once it is committed.
+        BoardCall::ProjectThreadStart { .. }
+            | BoardCall::ProjectRename { .. }
             | BoardCall::ProjectDescribe { .. }
             | BoardCall::ProjectAutoQuotaRecovery { .. }
             | BoardCall::ProjectRetryQuota
@@ -82,6 +84,8 @@ fn is_incarnation_scoped_receipt(call: &BoardCall) -> bool {
         call,
         BoardCall::Inbox
             | BoardCall::MemorySave { .. }
+            // Asked of the thread it is made from: its receipt goes as that one is removed.
+            | BoardCall::ProjectThreadStart { .. }
             | BoardCall::ProjectRetryQuota
             | BoardCall::MemberRetry { .. }
             | BoardCall::MemberRetrySchedule { .. }
@@ -532,6 +536,7 @@ impl BoardRuntime {
             | BoardCall::DefaultCounselSet { .. }
             | BoardCall::TeamApplyDefault { .. }
             | BoardCall::ProjectStart { .. }
+            | BoardCall::ProjectThreadStart { .. }
             | BoardCall::ProjectRename { .. }
             | BoardCall::ProjectDescribe { .. }
             | BoardCall::ProjectAutoQuotaRecovery { .. }
@@ -1011,6 +1016,7 @@ impl BoardRuntime {
                         | BoardCall::DefaultCounselSet { .. }
                         | BoardCall::TeamApplyDefault { .. }
                         | BoardCall::ProjectStart { .. }
+                        | BoardCall::ProjectThreadStart { .. }
                         | BoardCall::RoutineSave { .. }
                         | BoardCall::RoutineSetEnabled { .. }
                         | BoardCall::RoutineRemove { .. }
@@ -1019,6 +1025,7 @@ impl BoardRuntime {
             {
                 let reason = match call {
                     BoardCall::ProjectStart { .. } => "only the person may start a project",
+                    BoardCall::ProjectThreadStart { .. } => "only the person may start a thread",
                     BoardCall::DefaultTeamGet
                     | BoardCall::DefaultTeamSet { .. }
                     | BoardCall::TeamApplyDefault { .. } => "only the person may use the Default Team",
@@ -1125,6 +1132,7 @@ impl BoardRuntime {
         let prefetched = self.prefetch_models(&caller, project, &call);
         let pre_convs = self.prefetch_conversations(&caller, project, &call);
         self.copy_before_leaving_harness(&caller, project, &call);
+        let specs_of_source = self.capture_for_fork(&caller, project, &call);
         let imports = self.prepare_imports(&caller, project, &call);
         // A pre-turn refusal of a call that carries an `op_id`, held until the receipt is looked
         // at again under `self.turn`: the first try of the same call may hold the turn still.
@@ -1320,6 +1328,7 @@ impl BoardRuntime {
                 | BoardCall::TaskNew { after: Some(_), .. }
         );
         let mut post_commit_start: Option<(Project, String)> = None;
+        let mut new_thread: Option<(Project, Vec<Member>)> = None;
         // An approval refused (of a draft revised since it was read, or one already sent) sends
         // nothing: its project's failed starts are rearmed only once it is saved (`T-669`).
         let approving = matches!(call, BoardCall::MessageApprove { .. });
@@ -1365,30 +1374,35 @@ impl BoardRuntime {
                     }
                     let _ = self.register_project_incarnation(&project);
                     self.touched_in_the_list(&project);
-                    // Start Chief and Counsel now so the person can brief them directly.
-                    let mut chief_failed = None;
-                    let mut not_started = Vec::new();
-                    for coordinator in added.iter().filter(|member| member.standing()) {
-                        self.start_added(coordinator, &imports);
-                        let failed =
-                            self.slots().get(&PaneKey::own(coordinator.id)).filter(|slot| slot.live.is_none()).map(
-                                |slot| {
-                                    slot.start_error.clone().unwrap_or_else(|| "terminal failed to start".to_owned())
-                                },
-                            );
-                        match (coordinator.role, failed) {
-                            (MemberRole::Chief, failed) => chief_failed = failed,
-                            (_, Some(why)) => {
-                                not_started.push(cf_proto::board::NotStarted { member: coordinator.name.clone(), why })
-                            }
-                            (_, None) => {}
-                        }
-                    }
+                    let (chief_failed, not_started) = self.start_standing(&added, &imports);
                     Ok(BoardReply::ProjectStarted {
                         project: self.project_shown(&project, &caller),
                         chief_failed,
                         not_started,
                     })
+                }
+                BoardCall::ProjectThreadStart { name, description, fork } => {
+                    let source = self.project_for(&caller, project)?;
+                    self.project_folder(&source.dir)?;
+                    let team = self.board.ledger().members(source.id)?;
+                    let passes: Vec<String> = team.iter().map(|_| team::fresh_pass()).collect();
+                    // Two threads never share a conversation.
+                    let args_of = |member: &Member| match self.harnesses.get(member.harness.as_str()) {
+                        Some(harness) => harness.args_without_conversation(&member.args),
+                        None => member.args.clone(),
+                    };
+                    let asked = cf_engine::ThreadStart {
+                        name: &name,
+                        description: description.as_deref(),
+                        fork,
+                        passes: &passes,
+                        args_of: &args_of,
+                        active_specs: specs_of_source.as_deref(),
+                    };
+                    let (thread, team) = self.board.project_thread_start(&caller, &source, &asked)?;
+                    let shown = self.project_shown(&thread, &caller);
+                    new_thread = Some((thread, team));
+                    Ok(BoardReply::ProjectStarted { project: shown, chief_failed: None, not_started: Vec::new() })
                 }
                 // A team member is shown its own board alone: not the host's others, those in
                 // its very folder included.
@@ -1722,6 +1736,15 @@ impl BoardRuntime {
                 }
             }
         }
+        if let Some((thread, team)) = new_thread {
+            let _ = self.register_project_incarnation(&thread);
+            self.touched_in_the_list(&thread);
+            let starts = self.start_standing(&team, &external_sessions::Imports::default());
+            if let BoardReply::ProjectStarted { chief_failed, not_started, .. } = &mut reply {
+                (*chief_failed, *not_started) = starts;
+            }
+            self.keep_reply_again(&reply, receipt_key.as_ref());
+        }
         if task_given_step {
             self.board.step("a task given, not yet answered");
         }
@@ -1749,6 +1772,39 @@ impl BoardRuntime {
         Ok((caller, reply))
     }
 
+    /// Starts the terminals of a new project's Chief and Counsels, so that the person can brief them at
+    /// once. Gives why the Chief's did not start, and which others did not.
+    fn start_standing(
+        self: &Arc<Self>,
+        team: &[Member],
+        imports: &external_sessions::Imports,
+    ) -> (Option<String>, Vec<cf_proto::board::NotStarted>) {
+        let mut chief_failed = None;
+        let mut not_started = Vec::new();
+        for member in team.iter().filter(|member| member.standing()) {
+            self.start_added(member, imports);
+            let failed = self
+                .slots()
+                .get(&PaneKey::own(member.id))
+                .filter(|slot| slot.live.is_none())
+                .map(|slot| slot.start_error.clone().unwrap_or_else(|| "terminal failed to start".to_owned()));
+            match (member.role, failed) {
+                (MemberRole::Chief, failed) => chief_failed = failed,
+                (_, Some(why)) => not_started.push(cf_proto::board::NotStarted { member: member.name.clone(), why }),
+                (_, None) => {}
+            }
+        }
+        (chief_failed, not_started)
+    }
+
+    /// Keeps a reply that says what followed its commit in the receipt, for a retry of its call.
+    fn keep_reply_again(&self, reply: &BoardReply, receipt: Option<&(String, String, String)>) {
+        if let (Some((scope, id, digest)), Ok(json)) = (receipt, serde_json::to_string(reply)) {
+            let kept = self.board.ledger().operation_receipt_update_reply(scope, id, digest, &json);
+            warn_err("receipt_reply_again", kept);
+        }
+    }
+
     /// Shows a member as it is once what its call's commit let be started is, in the reply to that
     /// call and in its receipt. The change stands: a view that fails leaves both as they were.
     fn show_member_again(&self, reply: &mut BoardReply, member_id: i64, receipt: Option<&(String, String, String)>) {
@@ -1768,9 +1824,7 @@ impl BoardRuntime {
         let Some(now) = now else { return };
         let Some(shown) = shown.iter_mut().find(|shown| shown.name == now.name) else { return };
         *shown = now;
-        if let (Some((scope, id, digest)), Ok(json)) = (receipt, serde_json::to_string(reply)) {
-            warn_err("receipt_member_again", ledger.operation_receipt_update_reply(scope, id, digest, &json));
-        }
+        self.keep_reply_again(reply, receipt);
     }
 
     /// Before `execute` checks `start_blocked` / `ends_unconfirmed` on explicit person recovery
@@ -2068,6 +2122,7 @@ impl BoardRuntime {
         match call {
             BoardCall::ProjectLookup { .. }
             | BoardCall::ProjectStart { .. }
+            | BoardCall::ProjectThreadStart { .. }
             | BoardCall::ProjectList
             | BoardCall::Harnesses
             | BoardCall::Models { .. }
@@ -2147,7 +2202,19 @@ impl BoardRuntime {
                 self.default_team_apply(caller, project, slots.as_deref(), prefetched, changes)
             }
             BoardCall::MembersAdd { members } => self.members_add(caller, project, members, prefetched),
-            BoardCall::ProjectRename { name } => Ok(BoardReply::ProjectRenamed {
+            BoardCall::ProjectRename { name, workspace: true } => {
+                // Every thread of it is shown under the name. The one named is announced with the call.
+                for thread in board.workspace_rename(caller, project, &name)? {
+                    if let Some(sibling) = board.ledger().project(thread)?.filter(|one| one.id != project.id) {
+                        self.touched_in_the_list(&sibling);
+                    }
+                }
+                Ok(BoardReply::ProjectRenamed {
+                    project: self.project_shown(&self.project_for(caller, Some(&project.slug))?, caller),
+                    was: project.workspace_name.clone(),
+                })
+            }
+            BoardCall::ProjectRename { name, workspace: false } => Ok(BoardReply::ProjectRenamed {
                 project: self.project_shown(&board.project_rename(caller, project, &name)?, caller),
                 was: project.name.clone(),
             }),
@@ -2702,7 +2769,7 @@ impl BoardRuntime {
                     in_consensus,
                 };
                 let (member, model_name) = self.checked_hire(&project.dir, Some(project.id), member, prefetched)?;
-                let pass = format!("s-{}", Uuid::new_v4());
+                let pass = team::fresh_pass();
                 let session = imports.seats.first().map(|(_, session)| session);
                 let member = board.member_hire(caller, project, &member, model_name.as_deref(), &pass, session)?;
                 Ok(BoardReply::Member { member: self.member_view(&member, Viewer::Person)? })
@@ -2749,7 +2816,7 @@ impl BoardRuntime {
                 if project.archived {
                     return Err(refused(format!(
                         "{} is archived; restore it first before resuming (cf4 project restore)",
-                        project.name
+                        project.said()
                     )));
                 }
                 // Routes freed while this project was closed (for instance after a cooldown
@@ -2830,7 +2897,7 @@ impl BoardRuntime {
                 if runs || !self.is_paused(project.id) {
                     return Err(refused(format!(
                         "{} is active; close it first before archiving (cf4 project close)",
-                        project.name
+                        project.said()
                     )));
                 }
                 let archived = board.project_archive(caller, project)?;
@@ -2861,13 +2928,15 @@ impl BoardRuntime {
                 if project.archived {
                     return Err(refused(format!(
                         "{} is archived; restore it first before starting {} (cf4 project restore)",
-                        project.name, member.name
+                        project.said(),
+                        member.name
                     )));
                 }
                 if self.is_paused(project.id) {
                     return Err(refused(format!(
                         "{} is paused; resume the project to start {} (cf4 project resume)",
-                        project.name, member.name
+                        project.said(),
+                        member.name
                     )));
                 }
                 // While the end of any of its terminals is awaited. A Start that is refused, for

@@ -493,7 +493,7 @@ fn note_for_person(rt: &BoardRuntime, p: &cf_ledger::Project, body: &str) -> cf_
 
 /// Whether each change of `slug`'s board announced since last asked was one the list of
 /// projects shows.
-fn listed_of(rx: &mut tokio::sync::broadcast::Receiver<(String, u64, bool)>, slug: &str) -> Vec<bool> {
+pub(super) fn listed_of(rx: &mut tokio::sync::broadcast::Receiver<(String, u64, bool)>, slug: &str) -> Vec<bool> {
     std::iter::from_fn(|| rx.try_recv().ok()).filter(|(of, _, _)| of == slug).map(|(_, _, listed)| listed).collect()
 }
 
@@ -794,7 +794,7 @@ fn start_board(
 
 /// `key`'s terminal at rest under `grant`, standing in for the one started: the run its
 /// member's calls come from.
-fn calls_from(rt: &BoardRuntime, key: PaneKey, grant: &str) {
+pub(super) fn calls_from(rt: &BoardRuntime, key: PaneKey, grant: &str) {
     let live = dummy_live_pane(grant, grant, Telling::new(Way::Typed { enter_after_ms: 100 }, 0, 0));
     rt.slots().insert(key, TerminalSlot { live: Some(live), ..Default::default() });
 }

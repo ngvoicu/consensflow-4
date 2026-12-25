@@ -439,3 +439,41 @@ export function keepFolds(folds: Folds): void {
     keep(`col.${col}`, folds[col] ? "hidden" : "shown");
   }
 }
+
+/** Storage suffix for folded multi-thread parent cards on one host (`latched.hostId`, never `sessionScope`). */
+export function parentFoldsKey(hostId: string): string {
+  return `parents.folded.${hostId}`;
+}
+
+/** Folded parent IDs kept for `hostId`. Default is open (empty set). */
+export function keptFoldedParents(hostId: string | undefined): Set<string> {
+  if (!hostId) {
+    return new Set();
+  }
+  const raw = kept(parentFoldsKey(hostId));
+  if (!raw) {
+    return new Set();
+  }
+  try {
+    const parsed = JSON.parse(raw);
+    if (!Array.isArray(parsed)) {
+      return new Set();
+    }
+    return new Set(parsed.filter((one): one is string => typeof one === "string" && one.length > 0));
+  } catch {
+    return new Set();
+  }
+}
+
+/** Persists folded parent IDs for `hostId`, pruning any IDs no longer in `knownParentIds` when given. */
+export function keepFoldedParents(
+  hostId: string | undefined,
+  folded: ReadonlySet<string>,
+  knownParentIds?: ReadonlySet<string>,
+): void {
+  if (!hostId) {
+    return;
+  }
+  const pruned = [...folded].filter((id) => !knownParentIds || knownParentIds.has(id));
+  keep(parentFoldsKey(hostId), JSON.stringify(pruned));
+}

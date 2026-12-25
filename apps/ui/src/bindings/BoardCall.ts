@@ -33,7 +33,7 @@ import type { Tier } from "./Tier";
 /**
  * One call on the board. Who may make it is the board's rule, not the caller's claim.
  */
-export type BoardCall = { "call": "projectLookup", dir: string, } | { "call": "projectList" } | { "call": "projectResume" } | { "call": "projectClose" } | { "call": "projectArchive" } | { "call": "projectRestore" } | { "call": "projectStart", dir: string, name: string | null, members: Array<MemberSpec>, sessions?: Array<MemberSessionSpec>, specs?: SpecsOverride, } | { "call": "projectRename", name: string, } | { "call": "projectDescribe", description: string, } | { "call": "projectAutoQuotaRecovery", enabled: boolean, } | { "call": "projectRemove" } | { "call": "harnesses" } | { "call": "models", harness: string, refresh: boolean, } | { "call": "memberAdd", name: string, role: MemberRole, 
+export type BoardCall = { "call": "projectLookup", dir: string, } | { "call": "projectList" } | { "call": "projectResume" } | { "call": "projectClose" } | { "call": "projectArchive" } | { "call": "projectRestore" } | { "call": "projectStart", dir: string, name: string | null, members: Array<MemberSpec>, sessions?: Array<MemberSessionSpec>, specs?: SpecsOverride, } | { "call": "projectThreadStart", name: string, description?: string, fork: boolean, } | { "call": "projectRename", name: string, workspace?: boolean, } | { "call": "projectDescribe", description: string, } | { "call": "projectAutoQuotaRecovery", enabled: boolean, } | { "call": "projectRemove" } | { "call": "harnesses" } | { "call": "models", harness: string, refresh: boolean, } | { "call": "memberAdd", name: string, role: MemberRole, 
 /**
  * For a member that takes tasks: its work tier; standard when none is named.
  */

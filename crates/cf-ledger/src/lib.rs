@@ -164,9 +164,16 @@ pub enum LedgerError {
     Older { found: i64, known: i64 },
 }
 
+/// One thread of a workspace: a board of its own. A workspace, the project the person sees it under, is
+/// only an id and a name, and most have one thread.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Project {
     pub id: i64,
+    pub workspace_id: i64,
+    pub workspace_name: String,
+    /// The short name of the thread it was forked from; none where it was not, or where that one was
+    /// removed since.
+    pub forked_from: Option<String>,
     /// The short name it was added under. It names the project to `cf4`, and its copies'
     /// and launches' folders: it never changes.
     pub slug: String,
@@ -191,6 +198,16 @@ pub struct Project {
 }
 
 impl Project {
+    /// The name to tell it by where it stands alone: "Workspace / Thread", or its name where that is its
+    /// workspace's too.
+    pub fn said(&self) -> String {
+        if self.name == self.workspace_name {
+            self.name.clone()
+        } else {
+            format!("{} / {}", self.workspace_name, self.name)
+        }
+    }
+
     /// Per-project Specmint override, or `None` when every field follows the app-wide setting.
     pub fn specs_override(&self) -> Option<cf_proto::SpecsOverride> {
         cf_proto::SpecsOverride { on: self.specs_on, folder: self.specs_folder.clone(), variant: self.specs_variant }

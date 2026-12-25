@@ -459,8 +459,13 @@ impl Harness for Codex {
 
     /// By `codex --help` (0.172): `resume` and `fork` are commands of its own that say which
     /// session it is to be in; a member whose own arguments hold one gets none added.
-    fn names_a_conversation(&self, own_args: &[String]) -> bool {
-        own_args.iter().take_while(|arg| arg.as_str() != "--").any(|arg| arg == "resume" || arg == "fork")
+    fn conversation_flags(&self) -> crate::pick::ConversationFlags {
+        crate::pick::ConversationFlags {
+            commands: &["resume", "fork"],
+            command_flags: &["--last", "--all", "--include-non-interactive"],
+            valued: TAKES_A_VALUE,
+            ..Default::default()
+        }
     }
 
     /// `resume <thread>` sends the developer instructions the thread began with; the launch's

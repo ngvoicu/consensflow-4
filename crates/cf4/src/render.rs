@@ -847,10 +847,18 @@ fn board_as(view: &BoardView, reader: Reader, now_ms: u64) -> String {
     board_filtered(view, reader, now_ms, None)
 }
 
+/// A project as it is named to the person: a thread by its project's name too, unless both are the same.
+fn project_said(project: &cf_proto::ProjectView) -> String {
+    match &project.workspace {
+        Some(workspace) if workspace.name != project.name => format!("{} / {}", workspace.name, project.name),
+        _ => project.name.clone(),
+    }
+}
+
 /// The board as `reader` reads it at `now_ms`, with an optional `task_filter` for explicit
 /// empty-filter messaging (`ITCS-02`).
 fn board_filtered(view: &BoardView, reader: Reader, now_ms: u64, task_filter: Option<BoardTaskFilter>) -> String {
-    let mut out = format!("{} ({})\n", view.project.name, view.project.dir);
+    let mut out = format!("{} ({})\n", project_said(&view.project), view.project.dir);
     if view.project.archived {
         // Archived, it is restored before it is resumed.
         out.push_str(if reader.person {
@@ -1704,9 +1712,12 @@ fn render(channel: Channel, reader: Reader, task_in_full: bool, reply: &BoardRep
         // folder names none of them, and the list says so once.
         BoardReply::Projects { projects } => {
             let mut out = projects.iter().fold(String::new(), |mut out, p| {
-                let _ = write!(out, "{}  {}  {}", p.slug, p.name, p.dir);
+                let _ = write!(out, "{}  {}  {}", p.slug, project_said(p), p.dir);
                 if let Some(description) = &p.description {
                     let _ = write!(out, "  {description}");
+                }
+                if let Some(source) = &p.forked_from {
+                    let _ = write!(out, "  [forked from {source}]");
                 }
                 if p.archived {
                     out.push_str("  [archived]");
@@ -1721,7 +1732,7 @@ fn render(channel: Channel, reader: Reader, task_in_full: bool, reply: &BoardRep
             out
         }
         BoardReply::Project { project } => {
-            format!("Project {} ({}) is at {}.\n", project.name, project.slug, project.dir)
+            format!("Project {} ({}) is at {}.\n", project_said(project), project.slug, project.dir)
         }
         BoardReply::ProjectRenamed { project, was } if *was == project.name => {
             format!("{} keeps its name.\n", project.name)
@@ -1730,13 +1741,15 @@ fn render(channel: Channel, reader: Reader, task_in_full: bool, reply: &BoardRep
             format!("{was} is now {}. Its short name for cf4 stays {}.\n", project.name, project.slug)
         }
         BoardReply::ProjectDescribed { project } => match &project.description {
-            Some(_) => format!("The description of {} is saved.\n", project.name),
-            None => format!("{} has no description.\n", project.name),
+            Some(_) => format!("The description of {} is saved.\n", project_said(project)),
+            None => format!("{} has no description.\n", project_said(project)),
         },
         BoardReply::ProjectRemoved { project, ended, all_ended } => {
             let mut out = format!(
                 "Removed {} ({}) from ConsensFlow. Its folder at {} was not touched.\n",
-                project.name, project.slug, project.dir
+                project_said(project),
+                project.slug,
+                project.dir
             );
             if !ended.is_empty() {
                 let _ = writeln!(out, "Ended terminals: {}.", ended.join(", "));
@@ -1748,10 +1761,12 @@ fn render(channel: Channel, reader: Reader, task_in_full: bool, reply: &BoardRep
         }
         BoardReply::ProjectStarted { project, chief_failed, not_started } => {
             let mut out = match chief_failed {
-                None => format!("Project {} ({}) is started at {}\n", project.name, project.slug, project.dir),
+                None => format!("Project {} ({}) is started at {}\n", project_said(project), project.slug, project.dir),
                 Some(why) => format!(
                     "Project {} ({}) is added at {}, and its Chief could not be started: {why}\n",
-                    project.name, project.slug, project.dir
+                    project_said(project),
+                    project.slug,
+                    project.dir
                 ),
             };
             for member in not_started {
@@ -1770,8 +1785,8 @@ fn render(channel: Channel, reader: Reader, task_in_full: bool, reply: &BoardRep
         ),
         BoardReply::ProjectResumed { project, started, not_started } => {
             let mut out = match started.as_slice() {
-                [] => format!("{} is resumed. No team member had anything to be started for.\n", project.name),
-                members => format!("{} is resumed. Started: {}.\n", project.name, members.join(", ")),
+                [] => format!("{} is resumed. No team member had anything to be started for.\n", project_said(project)),
+                members => format!("{} is resumed. Started: {}.\n", project_said(project), members.join(", ")),
             };
             for member in not_started {
                 let _ = writeln!(out, "{} was not started: {}", member.member, member.why);
@@ -1780,8 +1795,10 @@ fn render(channel: Channel, reader: Reader, task_in_full: bool, reply: &BoardRep
         }
         BoardReply::ProjectClosed { project, ended, all_ended } => {
             let mut out = match ended.as_slice() {
-                [] => format!("{} is closed. No terminal was running.", project.name),
-                members => format!("{} is closed. Its terminals are ended: {}.", project.name, members.join(", ")),
+                [] => format!("{} is closed. No terminal was running.", project_said(project)),
+                members => {
+                    format!("{} is closed. Its terminals are ended: {}.", project_said(project), members.join(", "))
+                }
             };
             if !all_ended {
                 out.push_str(" Something one of them started may still be running.");
@@ -1796,14 +1813,14 @@ fn render(channel: Channel, reader: Reader, task_in_full: bool, reply: &BoardRep
         BoardReply::ProjectArchived { project } => format!(
             "{} is archived: kept whole, and none of its terminals is started until it is restored. Restore it \
              with: cf4 project restore\n",
-            project.name
+            project_said(project)
         ),
         BoardReply::ProjectRestored { project } if project.paused => format!(
             "{} is restored, and stays closed: none of its terminals was started. Resume it with: cf4 project \
              resume\n",
-            project.name
+            project_said(project)
         ),
-        BoardReply::ProjectRestored { project } => format!("{} is not archived.\n", project.name),
+        BoardReply::ProjectRestored { project } => format!("{} is not archived.\n", project_said(project)),
         BoardReply::Harnesses { harnesses } => harnesses.iter().fold(String::new(), |mut out, h| {
             let _ = writeln!(out, "{}  {}", h.id, if h.installed { "installed" } else { "not found" });
             out
@@ -2313,6 +2330,8 @@ mod tests {
             inbox_for_you: None,
             archived: false,
             closed: false,
+            workspace: None,
+            forked_from: None,
         };
         let apart = reply(&BoardReply::Projects {
             projects: vec![project("alpha", "/work/a", Some("first")), project("beta", "/work/b", None)],
@@ -2329,6 +2348,34 @@ mod tests {
             shared,
             "alpha  ALPHA  /work/a\nbeta  BETA  /work/a\ngamma  GAMMA  /work/a/sub\n\
              Projects that share a folder are told apart by short name: pass --project <slug>.\n"
+        );
+    }
+
+    #[test]
+    fn a_thread_is_named_with_its_project_and_says_what_it_was_forked_from() {
+        let thread = |slug: &str, name: &str, forked_from: Option<&str>| ProjectView {
+            slug: slug.to_owned(),
+            name: name.to_owned(),
+            workspace: Some(cf_proto::WorkspaceRef { id: 1, name: "Site".to_owned() }),
+            forked_from: forked_from.map(str::to_owned),
+            ..a_board().project
+        };
+        let billing = thread("site-billing", "Billing", Some("site"));
+        assert_eq!(
+            reply(&BoardReply::Projects { projects: vec![thread("site", "Site", None), billing.clone()] }),
+            "site  Site  /work/demo\nsite-billing  Site / Billing  /work/demo  [forked from site]\n\
+             Projects that share a folder are told apart by short name: pass --project <slug>.\n"
+        );
+        assert_eq!(
+            reply(&BoardReply::ProjectStarted {
+                project: billing,
+                chief_failed: None,
+                not_started: vec![cf_proto::board::NotStarted {
+                    member: "c1".to_owned(),
+                    why: "no pi here".to_owned()
+                }],
+            }),
+            "Project Site / Billing (site-billing) is started at /work/demo\nc1 could not be started: no pi here\n"
         );
     }
 
@@ -2466,6 +2513,8 @@ mod tests {
                 inbox_for_you: None,
                 archived: false,
                 closed: false,
+                workspace: None,
+                forked_from: None,
             },
             members: Vec::new(),
             tasks: Vec::new(),
@@ -2799,6 +2848,8 @@ mod tests {
                 inbox_for_you: None,
                 archived: false,
                 closed: false,
+                workspace: None,
+                forked_from: None,
             },
             members: vec![
                 member("chief", MemberRole::Chief, None),
@@ -2865,6 +2916,8 @@ mod tests {
                 inbox_for_you: None,
                 archived: false,
                 closed: false,
+                workspace: None,
+                forked_from: None,
             },
             members: vec![free_w, paused_w, cool_w],
             tasks: Vec::new(),
@@ -2930,6 +2983,8 @@ mod tests {
                 inbox_for_you: None,
                 archived: false,
                 closed: false,
+                workspace: None,
+                forked_from: None,
             },
             members: vec![w1],
             tasks: vec![task("T-1", TaskState::Working), task("T-2", TaskState::Done)],
@@ -3224,6 +3279,8 @@ mod tests {
                 inbox_for_you: None,
                 archived: false,
                 closed: false,
+                workspace: None,
+                forked_from: None,
             },
             members: vec![a_member("chief", MemberRole::Chief), a_member("w1", MemberRole::Worker)],
             tasks: vec![a_task()],

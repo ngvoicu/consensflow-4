@@ -39,6 +39,9 @@ fn test_project(id: i64, slug: &str) -> Project {
     Project {
         auto_quota_recovery: true,
         id,
+        workspace_id: id,
+        workspace_name: slug.to_owned(),
+        forked_from: None,
         slug: slug.to_owned(),
         name: slug.to_owned(),
         dir: "/tmp/repo".to_owned(),

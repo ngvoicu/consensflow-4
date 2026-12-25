@@ -204,29 +204,65 @@ fn parse_global_rules_state(stored: &serde_json::Value) -> GlobalRulesState {
 }
 
 impl Ledger {
+    /// Writes down a project as the one thread of a new workspace of its name.
     pub fn project_add(&self, slug: &str, name: &str, dir: &str, now_ms: u64) -> Result<Project, LedgerError> {
-        let conn = self.conn();
-        conn.prepare_cached("INSERT INTO projects (slug, name, dir, created_at_ms) VALUES (?1, ?2, ?3, ?4)")?
-            .execute(params![slug, name, dir, ms(now_ms)])?;
-        Ok(Project {
-            id: conn.last_insert_rowid(),
-            slug: slug.to_owned(),
-            name: name.to_owned(),
-            dir: dir.to_owned(),
-            description: None,
-            specs_on: None,
-            auto_quota_recovery: true,
-            specs_folder: None,
-            specs_variant: None,
-            archived: false,
-            closed_at_ms: None,
-            created_at_ms: now_ms,
+        self.atomic(|| {
+            self.exec("INSERT INTO workspaces (name) VALUES (?1)", [name])?;
+            let workspace_id = self.conn().last_insert_rowid();
+            self.project_add_in_workspace(workspace_id, None, slug, name, dir, now_ms)
         })
     }
 
-    /// Gives a project another name to be shown by. Its short name and its folder stay.
+    /// Writes down another thread of a workspace: an empty board, which names the thread it is a fork of
+    /// where it is one.
+    pub fn project_add_in_workspace(
+        &self,
+        workspace_id: i64,
+        forked_from_id: Option<i64>,
+        slug: &str,
+        name: &str,
+        dir: &str,
+        now_ms: u64,
+    ) -> Result<Project, LedgerError> {
+        self.atomic(|| {
+            self.exec(
+                "INSERT INTO projects (workspace_id, forked_from_id, slug, name, dir, created_at_ms)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                params![workspace_id, forked_from_id, slug, name, dir, ms(now_ms)],
+            )?;
+            let id = self.conn().last_insert_rowid();
+            self.project(id)?.ok_or_else(|| LedgerError::Unknown(format!("project {id}, just written")))
+        })
+    }
+
+    /// Gives a project another name to be shown by, and its workspace with it where it is the one thread
+    /// there. Its short name and its folder stay.
     pub fn project_rename(&self, id: i64, name: &str) -> Result<(), LedgerError> {
-        self.exec("UPDATE projects SET name = ?2 WHERE id = ?1", params![id, name])
+        self.atomic(|| {
+            self.exec("UPDATE projects SET name = ?2 WHERE id = ?1", params![id, name])?;
+            self.exec(
+                "UPDATE workspaces SET name = ?2
+                 WHERE id = (SELECT workspace_id FROM projects WHERE id = ?1)
+                     AND (SELECT count(*) FROM projects WHERE workspace_id = workspaces.id) = 1",
+                params![id, name],
+            )
+        })
+    }
+
+    /// Gives a workspace another name, and each of its threads that still had the old one. Returns every
+    /// thread of it, by id: each shows the workspace's name.
+    pub fn workspace_rename(&self, workspace_id: i64, name: &str) -> Result<Vec<i64>, LedgerError> {
+        self.atomic(|| {
+            self.exec(
+                "UPDATE projects SET name = ?2
+                 WHERE workspace_id = ?1 AND name = (SELECT name FROM workspaces WHERE id = ?1)",
+                params![workspace_id, name],
+            )?;
+            self.exec("UPDATE workspaces SET name = ?2 WHERE id = ?1", params![workspace_id, name])?;
+            self.many("SELECT id FROM projects WHERE workspace_id = ?1 ORDER BY id", [workspace_id], |row| {
+                Ok(Ok(row.get(0)?))
+            })
+        })
     }
 
     /// Archives a project as of `archived_at_ms`, or restores it with none. Nothing else of it
@@ -430,20 +466,22 @@ impl Ledger {
     }
 
     /// Removes a project and all of its board rows (incarnation-scoped receipts, memory, messages,
-    /// earlier conversations, tasks, members, and cascading per-member/per-task tables) atomically.
+    /// earlier conversations, tasks, members, and cascading per-member/per-task tables) atomically,
+    /// and its workspace with the last thread of it. Its forks stay whole.
     /// Never touches disk folders.
     pub fn project_remove(&self, id: i64) -> Result<(), LedgerError> {
         self.atomic(|| {
             let conn = self.conn();
-            let created_at_ms: Option<i64> = conn
-                .prepare_cached("SELECT created_at_ms FROM projects WHERE id = ?1")?
-                .query_row([id], |row| row.get(0))
-                .optional()?;
-            if let Some(created_at_ms) = created_at_ms {
-                let (low, high) = project_incarnation_scope_range(id, from_ms(created_at_ms));
-                conn.prepare_cached("DELETE FROM operation_receipts WHERE caller_scope >= ?1 AND caller_scope < ?2")?
-                    .execute(params![low, high])?;
-            }
+            let Some((created_at_ms, workspace_id)) = conn
+                .prepare_cached("SELECT created_at_ms, workspace_id FROM projects WHERE id = ?1")?
+                .query_row([id], |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)))
+                .optional()?
+            else {
+                return Ok(());
+            };
+            let (low, high) = project_incarnation_scope_range(id, from_ms(created_at_ms));
+            conn.prepare_cached("DELETE FROM operation_receipts WHERE caller_scope >= ?1 AND caller_scope < ?2")?
+                .execute(params![low, high])?;
             let blind_low = format!("blind_session:{id}:");
             let blind_high = format!("blind_session:{id};");
             conn.prepare_cached("DELETE FROM app_settings WHERE key >= ?1 AND key < ?2")?
@@ -467,6 +505,10 @@ impl Ledger {
             conn.prepare_cached("DELETE FROM tasks WHERE project_id = ?1")?.execute([id])?;
             conn.prepare_cached("DELETE FROM members WHERE project_id = ?1")?.execute([id])?;
             conn.prepare_cached("DELETE FROM projects WHERE id = ?1")?.execute([id])?;
+            conn.prepare_cached(
+                "DELETE FROM workspaces WHERE id = ?1 AND NOT EXISTS (SELECT 1 FROM projects WHERE workspace_id = ?1)",
+            )?
+            .execute([workspace_id])?;
             Ok(())
         })
     }

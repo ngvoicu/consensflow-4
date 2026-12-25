@@ -405,8 +405,14 @@ impl Harness for Muse {
 
     /// By `muse --help`: its `resume` command says which session it is to be in, and
     /// `--no-session-log` keeps none.
-    fn names_a_conversation(&self, own_args: &[String]) -> bool {
-        own_args.iter().take_while(|arg| arg.as_str() != "--").any(|arg| arg == "resume" || arg == "--no-session-log")
+    fn conversation_flags(&self) -> crate::pick::ConversationFlags {
+        crate::pick::ConversationFlags {
+            flags: &["--no-session-log"],
+            commands: &["resume"],
+            command_flags: &["--last"],
+            valued: TAKES_A_VALUE,
+            ..Default::default()
+        }
     }
 
     /// `--model`; `--reasoning-effort` and its alias `--effort`, which save the effort in the

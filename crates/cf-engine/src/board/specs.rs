@@ -220,7 +220,7 @@ fn spec_bundle_path(slug: &str) -> String {
 /// `INDEX.md` of a whole-project bundle: each spec by relative link, its status, priority and
 /// criteria progress. Nothing of the Board or of CF4 Memory.
 fn render_portable_index_md(project: &Project, specs: &[(&ProjectSpec, SpecProgressView)]) -> String {
-    let mut out = format!("# Specs of {}\n\n", project.name);
+    let mut out = format!("# Specs of {}\n\n", project.said());
     for (spec, progress) in specs {
         let title = spec.title.replace('\\', "\\\\").replace('[', "\\[").replace(']', "\\]");
         let _ = write!(

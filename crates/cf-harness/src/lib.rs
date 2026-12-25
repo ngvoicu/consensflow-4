@@ -657,11 +657,20 @@ pub trait Harness: Send + Sync {
     fn global_settings(&self, _env: &HostEnv<'_>) -> Option<PathBuf> {
         None
     }
+    /// How the person's own arguments for a member say which conversation the harness is to be in
+    /// (a session to resume, to continue, or not to keep).
+    fn conversation_flags(&self) -> pick::ConversationFlags {
+        pick::ConversationFlags::default()
+    }
     /// Whether the person's own arguments for a member already say which conversation the
-    /// harness is to be in (a session to resume, to continue, or not to keep). The host
-    /// then adds none of its own.
-    fn names_a_conversation(&self, _own_args: &[String]) -> bool {
-        false
+    /// harness is to be in ([`Harness::conversation_flags`]). The host then adds none of its own.
+    fn names_a_conversation(&self, own_args: &[String]) -> bool {
+        pick::without_conversation(&self.conversation_flags(), own_args).is_some()
+    }
+    /// A member's own arguments as its copy in another thread keeps them: without those that say
+    /// which conversation ([`Harness::conversation_flags`]), as no two threads share one.
+    fn args_without_conversation(&self, own_args: &[String]) -> Vec<String> {
+        pick::without_conversation(&self.conversation_flags(), own_args).unwrap_or_else(|| own_args.to_vec())
     }
     /// Whether a conversation it takes up keeps the role text it began with, whatever the launch
     /// carries now: its agent is then given the role brief with its first inbox read. A session
@@ -1029,8 +1038,92 @@ mod tests {
         for own in [&["resume", "abc"][..], &["-a", "never", "resume", "--last"], &["fork"]] {
             assert!(codex.names_a_conversation(&args(own)), "{own:?}");
         }
-        for own in [&["-a", "never", "-s", "workspace-write"][..], &["-c", "model=\"resume\""], &[]] {
+        for own in [&["-a", "never", "-s", "workspace-write"][..], &["-c", "model=\"resume\""], &["-p", "fork"], &[]] {
             assert!(!codex.names_a_conversation(&args(own)), "{own:?}");
+        }
+    }
+
+    /// What a member's copy in another thread keeps of its own arguments, for each harness: all but
+    /// what says which conversation, with its value.
+    #[test]
+    fn a_members_own_arguments_are_kept_without_the_conversation_they_name() {
+        let args = |line: &str| line.split_whitespace().map(str::to_owned).collect::<Vec<String>>();
+        // Its own arguments, and what is kept of them.
+        type Line = (&'static str, &'static str);
+        let cases: &[(&dyn Harness, &[Line])] = &[
+            (
+                &claude::Claude,
+                &[
+                    ("--resume abc --verbose", "--verbose"),
+                    ("--verbose --resume=abc --add-dir /x", "--verbose --add-dir /x"),
+                    ("-r abc --fork-session --verbose", "--verbose"),
+                    ("-r --verbose", "--verbose"),
+                    ("--add-dir /x -c", "--add-dir /x"),
+                    ("--session-id abc --settings {} --no-session-persistence", "--settings {}"),
+                    ("--from-pr 12 --teleport abc --cloud --bg --chrome", "--chrome"),
+                ],
+            ),
+            (
+                &codex::Codex,
+                &[
+                    ("resume abc --search", "--search"),
+                    ("--search resume --model m abc -c a.b=1", "--search --model m -c a.b=1"),
+                    ("resume --last --all --search", "--search"),
+                    ("-p resume fork abc", "-p resume"),
+                    ("--add-dir /x fork", "--add-dir /x"),
+                    // Only the session goes: a startup prompt is no part of it.
+                    ("resume abc hello", "hello"),
+                    ("fork --last hello", "hello"),
+                ],
+            ),
+            (
+                &pi::Pi,
+                &[
+                    ("--session /s.jsonl --thinking low", "--thinking low"),
+                    ("--tools read --session-id=abc", "--tools read"),
+                    ("--fork abc -c -r --no-session --session-dir /s", "--session-dir /s"),
+                    // Its `--resume` takes no value: the word after it is the person's own.
+                    ("--resume hello", "hello"),
+                ],
+            ),
+            (
+                &agy::Agy,
+                &[
+                    ("--conversation abc --mode plan", "--mode plan"),
+                    ("--mode plan --resume=abc", "--mode plan"),
+                    ("-r abc -c --project p", "--project p"),
+                    ("--continue --mode plan", "--mode plan"),
+                ],
+            ),
+            (
+                &devin::Devin,
+                &[
+                    ("--resume four-fall --verbose", "--verbose"),
+                    ("--verbose --resume=four-fall", "--verbose"),
+                    ("-r four-fall --export /x", "--export /x"),
+                    ("-c --verbose --continue", "--verbose"),
+                ],
+            ),
+            (
+                &muse::Muse,
+                &[
+                    ("resume abc --provider p", "--provider p"),
+                    ("--provider p resume --image /i.png abc", "--provider p --image /i.png"),
+                    ("resume --last -c a.b=1", "-c a.b=1"),
+                    ("--no-session-log --provider p", "--provider p"),
+                ],
+            ),
+        ];
+        for (harness, lines) in cases {
+            for (own, kept) in *lines {
+                let left = harness.args_without_conversation(&args(own));
+                assert_eq!(left, args(kept), "{}: {own}", harness.id());
+                assert!(harness.names_a_conversation(&args(own)), "{}: {own}", harness.id());
+                assert!(!harness.names_a_conversation(&left), "{}: {own}", harness.id());
+                assert_eq!(harness.args_without_conversation(&left), left, "{}: {own}", harness.id());
+            }
+            let prompt = args("--other x -- --resume resume abc");
+            assert_eq!(harness.args_without_conversation(&prompt), prompt, "{}", harness.id());
         }
     }
 

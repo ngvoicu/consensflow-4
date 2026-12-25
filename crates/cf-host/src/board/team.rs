@@ -23,9 +23,14 @@ pub(super) struct Hires {
 impl Hires {
     fn push(&mut self, member: MemberSpec, model_name: Option<String>) {
         self.members.push(member);
-        self.passes.push(format!("s-{}", Uuid::new_v4()));
+        self.passes.push(fresh_pass());
         self.model_names.push(model_name);
     }
+}
+
+/// A pass no member has yet.
+pub(super) fn fresh_pass() -> String {
+    format!("s-{}", Uuid::new_v4())
 }
 
 /// `member` as a spec with no name, on `model`: as it is listed for the person, or as a launch
@@ -282,7 +287,7 @@ impl BoardRuntime {
             for &slot in slots {
                 let plan = board.plan_slot(project.id, slot, team.in_slot(slot))?;
                 let of = |member: &Member| {
-                    format!("- {}: @{} ({} {})", project.name, member.name, slot.tier.word(), slot.role.name())
+                    format!("- {}: @{} ({} {})", project.said(), member.name, slot.tier.word(), slot.role.name())
                 };
                 for (member, tasks) in &plan.holding {
                     let tasks: Vec<String> = tasks.iter().map(|task| task_label(*task)).collect();

@@ -239,6 +239,47 @@ export function buildExportPayload(bundle: SpecExportBundle, singleSlug?: string
   };
 }
 
+/**
+ * Combines one or more non-empty thread `SpecExportBundle`s into a single deterministic STORE ZIP
+ * where each thread's files live under its own top-level `<slug>/` folder.
+ */
+export function buildCombinedExportPayload(
+  bundles: readonly SpecExportBundle[],
+  archiveStem: string,
+): ExportPayload {
+  const usedPrefixes = new Set<string>();
+  const entries: ZipEntryInput[] = [];
+  let exportedAtMs = 0;
+
+  for (const bundle of bundles) {
+    if (bundle.files.length === 0) continue;
+    if (bundle.exportedAtMs > exportedAtMs) {
+      exportedAtMs = bundle.exportedAtMs;
+    }
+    const base = safeFileStem(bundle.projectSlug, "thread");
+    let prefix = base;
+    let suffix = 2;
+    while (usedPrefixes.has(prefix)) {
+      prefix = `${base}-${suffix}`;
+      suffix += 1;
+    }
+    usedPrefixes.add(prefix);
+    for (const file of bundle.files) {
+      entries.push({
+        path: `${prefix}/${normalizeArchivePath(file.path)}`,
+        content: file.content,
+      });
+    }
+  }
+
+  return {
+    filename: `${safeFileStem(archiveStem, "project")}-specs.zip`,
+    mimeType: "application/zip",
+    bytes: buildZip(entries, exportedAtMs),
+    kind: "zip",
+  };
+}
+
 interface FileSystemWritableLike {
   write(data: Blob | BufferSource | string): Promise<void>;
   close(): Promise<void>;
@@ -361,22 +402,13 @@ export function setExportSaverForTests(saver: SaveExportFn | null): void {
   activeSaver = saver ?? defaultSaveExport;
 }
 
-/**
- * Serializes a `SpecExportBundle` into a portable `.md` or deterministic `.zip` payload
- * and writes it via the active (or injected) saver. Never throws.
- */
-export async function saveExportBundle(
-  bundle: SpecExportBundle,
+async function writeExportPayload(
+  payload: ExportPayload,
   options?: {
-    singleSlug?: string | undefined;
     requireConfirmed?: boolean | undefined;
     saveExport?: SaveExportFn | undefined;
   },
 ): Promise<ExportSaveResult> {
-  if (bundle.files.length === 0) {
-    return { ok: false, error: "Export bundle contained no files." };
-  }
-  const payload = buildExportPayload(bundle, options?.singleSlug);
   const saver = options?.saveExport ?? activeSaver;
   const saveOpts: SaveExportOptions | undefined =
     options?.requireConfirmed !== undefined ? { requireConfirmed: options.requireConfirmed } : undefined;
@@ -396,4 +428,44 @@ export async function saveExportBundle(
     }
     return { ok: false, error: err instanceof Error ? err.message : String(err) };
   }
+}
+
+/**
+ * Serializes a `SpecExportBundle` into a portable `.md` or deterministic `.zip` payload
+ * and writes it via the active (or injected) saver. Never throws.
+ */
+export async function saveExportBundle(
+  bundle: SpecExportBundle,
+  options?: {
+    singleSlug?: string | undefined;
+    requireConfirmed?: boolean | undefined;
+    saveExport?: SaveExportFn | undefined;
+  },
+): Promise<ExportSaveResult> {
+  if (bundle.files.length === 0) {
+    return { ok: false, error: "Export bundle contained no files." };
+  }
+  const payload = buildExportPayload(bundle, options?.singleSlug);
+  return writeExportPayload(payload, options);
+}
+
+/**
+ * Serializes one or more non-empty thread `SpecExportBundle`s into a single combined STORE ZIP
+ * (`<archiveStem>-specs.zip`, with each thread nested under `<slug>/...`) and writes it once via
+ * the active (or injected) saver. Never throws.
+ */
+export async function saveCombinedExportBundles(
+  bundles: readonly SpecExportBundle[],
+  archiveStem: string,
+  options?: {
+    requireConfirmed?: boolean | undefined;
+    saveExport?: SaveExportFn | undefined;
+  },
+): Promise<ExportSaveResult> {
+  const nonEmpty = bundles.filter((bundle) => bundle.files.length > 0);
+  if (nonEmpty.length === 0) {
+    return { ok: false, error: "Export bundle contained no files." };
+  }
+  const payload = buildCombinedExportPayload(nonEmpty, archiveStem);
+  return writeExportPayload(payload, options);
 }

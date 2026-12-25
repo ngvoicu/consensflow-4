@@ -179,8 +179,12 @@ impl Harness for Agy {
 
     /// By `agy --help`: `--conversation`, its aliases `-r` and `--resume`, and `--continue`
     /// (`-c`) say which conversation it is to be in.
-    fn names_a_conversation(&self, own_args: &[String]) -> bool {
-        crate::any_option(own_args, &["--conversation", "-r", "--resume", "--continue", "-c"])
+    fn conversation_flags(&self) -> crate::pick::ConversationFlags {
+        crate::pick::ConversationFlags {
+            named: &["--conversation", "-r", "--resume"],
+            flags: &["-c", "--continue"],
+            ..Default::default()
+        }
     }
 
     /// `--model`, `--effort` (`agy --help`).

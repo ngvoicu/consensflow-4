@@ -14,6 +14,9 @@
 //! the person gave them (`m-3434`): it is dropped from a launch only ([`take_out`] of
 //! [`PickFlags::fixed`]). What the adapter merges with its own ([`PickFlags::merged`]) reaches
 //! the adapter, which takes it up in its launch (`m-3430`).
+//!
+//! What says which conversation the harness is to be in ([`ConversationFlags`]) stays in a member's
+//! arguments too: it goes only from those of its copy in another thread ([`without_conversation`]).
 
 /// Options of a harness's, by how each takes its value.
 #[derive(Debug, Clone, Copy, Default)]
@@ -58,6 +61,25 @@ pub struct PickFlags {
     /// harness (a Switch), it is dropped with [`PickFlags::fixed`], as the other harness
     /// reads it otherwise, or not at all.
     pub merged: Options,
+}
+
+/// How a harness is told on its command line which conversation it is to be in, or that it keeps
+/// none.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct ConversationFlags {
+    /// Options that take the conversation. The next word is the option's only where it is no option
+    /// itself: many offer a pick when they stand alone, and no conversation's name begins with a dash.
+    pub named: &'static [&'static str],
+    /// Options that take none.
+    pub flags: &'static [&'static str],
+    /// Commands (Codex's `resume`), before or after its options. The session is the first word after
+    /// one that is no option nor an option's value; with `--last` there is none.
+    pub commands: &'static [&'static str],
+    /// Options that only those commands take.
+    pub command_flags: &'static [&'static str],
+    /// The harness's other options that take a value, which is neither a command nor a session. Read
+    /// only for a harness with such commands.
+    pub valued: &'static [&'static str],
 }
 
 /// One option of a member's own, taken out of its arguments ([`take_out`]): the option, or a
@@ -144,6 +166,42 @@ pub fn take_out(flags: &PickFlags, options: &Options, args: &[String]) -> (Vec<T
 /// ([`PickFlags::fixed`]) is dropped.
 pub fn drop_fixed(flags: &PickFlags, args: &[String]) -> Vec<String> {
     take_out(flags, &flags.fixed, args).1
+}
+
+/// A member's own arguments without what says which conversation the harness is to be in, the rest
+/// as they were; none where nothing says so. What follows a bare `--` is no option, and stays.
+pub fn without_conversation(flags: &ConversationFlags, args: &[String]) -> Option<Vec<String>> {
+    let end = args.iter().position(|arg| arg == "--").unwrap_or(args.len());
+    let (args, after) = args.split_at(end);
+    let options = Options { optional: flags.named, flags: flags.flags, ..Default::default() };
+    let mut rest = Vec::new();
+    let mut found = false;
+    let mut in_command = false;
+    let mut session_next = false;
+    let mut at = 0;
+    while at < args.len() {
+        let arg = args[at].as_str();
+        if let Some((_, took)) = option_at(&PickFlags::default(), &options, args, at) {
+            found = true;
+            at += took;
+        } else if !in_command && flags.commands.contains(&arg) {
+            found = true;
+            in_command = true;
+            session_next = !args.iter().any(|arg| arg == "--last");
+            at += 1;
+        } else if in_command && flags.command_flags.contains(&arg) {
+            at += 1;
+        } else if session_next && !arg.starts_with('-') {
+            session_next = false;
+            at += 1;
+        } else {
+            let took = if flags.valued.contains(&arg) { 2 } else { 1 };
+            rest.extend(args[at..].iter().take(took).cloned());
+            at += took;
+        }
+    }
+    rest.extend_from_slice(after);
+    found.then_some(rest)
 }
 
 /// A setting's value as TOML writes a string, or as it is.

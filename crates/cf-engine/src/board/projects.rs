@@ -1,10 +1,42 @@
+use std::collections::HashMap;
 use std::path::Path;
 
-use cf_ledger::{GlobalRulesState, LedgerError, Member, Project};
+use cf_ledger::{GlobalRulesState, LedgerError, Member, NewMember, Project};
 use cf_proto::board::MemberSpec;
 use cf_proto::MemberRole;
 
-use super::{refused, require_selectable_role, slug_of, Board, BoardError, Caller, DESCRIPTION_MOST, NAME_MOST};
+use super::{
+    refused, require_selectable_role, slug_of, Board, BoardError, Caller, ThreadStart, DESCRIPTION_MOST, NAME_MOST,
+};
+
+/// The name of a `what` ("project", "thread") as it is written down: some text on one line, at most
+/// [`NAME_MOST`] characters.
+fn name_checked<'a>(what: &str, name: &'a str) -> Result<&'a str, BoardError> {
+    let name = name.trim();
+    if name.is_empty() {
+        return refused(format!("a {what}'s name is some text"));
+    }
+    if name.contains(['\n', '\r']) {
+        return refused(format!("a {what}'s name is one line"));
+    }
+    if name.chars().count() > NAME_MOST {
+        return refused(format!("a {what}'s name is at most {NAME_MOST} characters"));
+    }
+    Ok(name)
+}
+
+/// The description of a `what` as it is written down: one line, at most [`DESCRIPTION_MOST`]
+/// characters; none where it is empty.
+fn description_checked<'a>(what: &str, description: &'a str) -> Result<Option<&'a str>, BoardError> {
+    let description = description.trim();
+    if description.contains(['\n', '\r']) {
+        return refused(format!("a {what}'s description is one line"));
+    }
+    if description.chars().count() > DESCRIPTION_MOST {
+        return refused(format!("a {what}'s description is at most {DESCRIPTION_MOST} characters"));
+    }
+    Ok((!description.is_empty()).then_some(description))
+}
 
 impl Board {
     /// The project a call is about: a member's own; for the person, the one named by its short
@@ -97,14 +129,19 @@ impl Board {
     fn project_added(&self, dir: &str, name: Option<&str>) -> Result<Project, BoardError> {
         let folder = Path::new(dir).file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_default();
         let name = name.map_or(folder, str::to_owned);
-        let base = slug_of(&name);
+        Ok(self.ledger.project_add(&self.free_slug(&name)?, &name, dir, self.now())?)
+    }
+
+    /// The short name made from `name` that no project has yet.
+    fn free_slug(&self, name: &str) -> Result<String, BoardError> {
+        let base = slug_of(name);
         let mut slug = base.clone();
         let mut n = 2;
         while self.ledger.project_by_slug(&slug)?.is_some() {
             slug = format!("{base}-{n}");
             n += 1;
         }
-        Ok(self.ledger.project_add(&slug, &name, dir, self.now())?)
+        Ok(slug)
     }
 
     /// Adds a project with its staff, one Chief among them, all of it or nothing: the one way a
@@ -151,7 +188,7 @@ impl Board {
         sessions: &[(String, cf_ledger::ExternalSession)],
     ) -> Result<(Project, Vec<Member>), BoardError> {
         Self::person_only(caller, "start a project")?;
-        let mut imports = std::collections::HashMap::new();
+        let mut imports = HashMap::new();
         for (seat, session) in sessions {
             if imports.insert(seat.as_str(), session).is_some() {
                 return refused("a member may continue only one session");
@@ -181,24 +218,128 @@ impl Board {
         })
     }
 
+    /// Starts another thread beside `source`: a board of its own in the same workspace and folder, with
+    /// `source`'s settings and a copy of each member on its team, all of it or nothing. `source` stays
+    /// as it is, whether it is active, paused or closed; an archived one is restored first.
+    ///
+    /// A fork is given `source`'s memory, specs and routines too, as they are now, and its Chief and
+    /// Counsels are told where they are ([`Self::send_fork_handovers`]). What `source`'s members are in
+    /// the middle of stays theirs: their conversations, tasks, messages, stops and limits.
+    ///
+    /// The team is written down as it is, not hired: one above what a role may hold today is copied
+    /// whole. The person's alone.
+    pub fn project_thread_start(
+        &self,
+        caller: &Caller,
+        source: &Project,
+        asked: &ThreadStart<'_>,
+    ) -> Result<(Project, Vec<Member>), BoardError> {
+        Self::person_only(caller, "start a thread")?;
+        let name = name_checked("thread", asked.name)?;
+        let description = description_checked("thread", asked.description.unwrap_or_default())?;
+        self.ledger.atomic(|| {
+            let source = self.project_again(source)?;
+            if source.archived {
+                return refused(format!(
+                    "{} is archived; restore it first before starting a thread from it (cf4 project restore)",
+                    source.said()
+                ));
+            }
+            let team = self.ledger.members(source.id)?;
+            if asked.passes.len() != team.len() {
+                return refused("each team member is added with a pass of its own");
+            }
+            let now = self.now();
+            let slug = if name == source.workspace_name {
+                self.free_slug(name)?
+            } else {
+                self.free_slug(&format!("{} {name}", source.workspace_name))?
+            };
+            let forked_from = asked.fork.then_some(source.id);
+            let thread = self.ledger.project_add_in_workspace(
+                source.workspace_id,
+                forked_from,
+                &slug,
+                name,
+                &source.dir,
+                now,
+            )?;
+            self.ledger.project_describe(thread.id, description)?;
+            self.ledger.project_auto_quota_recovery(thread.id, source.auto_quota_recovery)?;
+            self.ledger.project_specs_set(
+                thread.id,
+                source.specs_on,
+                source.specs_folder.as_deref(),
+                source.specs_variant,
+            )?;
+            let copied = team
+                .into_iter()
+                .zip(asked.passes)
+                .map(|(member, pass)| {
+                    let copy = self.member_copied(&member, thread.id, &(asked.args_of)(&member), pass, now)?;
+                    Ok((member, copy))
+                })
+                .collect::<Result<Vec<_>, BoardError>>()?;
+            if asked.fork {
+                let copy_of: HashMap<i64, i64> = copied.iter().map(|(member, copy)| (member.id, copy.id)).collect();
+                self.ledger.memory_clone_project(source.id, thread.id)?;
+                self.ledger.specs_clone_project(source.id, thread.id)?;
+                self.ledger.routines_clone_project(source.id, thread.id, &copy_of, now)?;
+                self.send_fork_handovers(&source, &copied, asked.active_specs, now)?;
+            }
+            Ok((self.project_again(&thread)?, copied.into_iter().map(|(_, copy)| copy).collect()))
+        })
+    }
+
+    /// Writes `member` down again in the thread `thread_id`, on `args` and a pass of its own: who it is
+    /// and what it runs on, and nothing of what it did.
+    fn member_copied(
+        &self,
+        member: &Member,
+        thread_id: i64,
+        args: &[String],
+        pass: &str,
+        now: u64,
+    ) -> Result<Member, BoardError> {
+        let role = member.role.effective();
+        let copy = self.ledger.member_add(
+            &NewMember {
+                project_id: thread_id,
+                name: &member.name,
+                role,
+                harness: &member.harness,
+                model: member.model.as_deref(),
+                effort: member.effort.as_deref(),
+                model_name: member.model_name.as_deref(),
+                args,
+                pass,
+                tier: member.tier,
+                roles: &[role],
+            },
+            now,
+        )?;
+        self.ledger.member_set_consensus(copy.id, member.is_consensus_coordinator, member.in_consensus)?;
+        self.ledger.member(copy.id)?.ok_or_else(|| BoardError::NotFound("the team member is gone".to_owned()))
+    }
+
     /// Gives a project another name to be shown by: some text on one line, at most 100
-    /// characters. Its short name and its folder stay, so it is found as before.
+    /// characters. Its short name and its folder stay, so it is found as before. Where it is its
+    /// workspace's only thread, the workspace is named with it.
     pub fn project_rename(&self, caller: &Caller, project: &Project, name: &str) -> Result<Project, BoardError> {
         Self::person_only(caller, "rename a project")?;
-        let name = name.trim();
-        if name.is_empty() {
-            return refused("a project's name is some text");
-        }
-        if name.contains(['\n', '\r']) {
-            return refused("a project's name is one line");
-        }
-        if name.chars().count() > NAME_MOST {
-            return refused(format!("a project's name is at most {NAME_MOST} characters"));
-        }
+        let name = name_checked("project", name)?;
         self.ledger.atomic(|| {
             self.ledger.project_rename(project.id, name)?;
             self.project_again(project)
         })
+    }
+
+    /// Gives the workspace `project` is a thread of another name, and each of its threads that still
+    /// has the workspace's old one. Gives back every thread of the workspace: each is told by that name.
+    /// The person's alone.
+    pub fn workspace_rename(&self, caller: &Caller, project: &Project, name: &str) -> Result<Vec<i64>, BoardError> {
+        Self::person_only(caller, "rename a project")?;
+        Ok(self.ledger.workspace_rename(project.workspace_id, name_checked("project", name)?)?)
     }
 
     /// What the person writes of a project, for themselves: one line of at most 200
@@ -210,15 +351,9 @@ impl Board {
         description: &str,
     ) -> Result<Project, BoardError> {
         Self::person_only(caller, "describe a project")?;
-        let description = description.trim();
-        if description.contains(['\n', '\r']) {
-            return refused("a project's description is one line");
-        }
-        if description.chars().count() > DESCRIPTION_MOST {
-            return refused(format!("a project's description is at most {DESCRIPTION_MOST} characters"));
-        }
+        let description = description_checked("project", description)?;
         self.ledger.atomic(|| {
-            self.ledger.project_describe(project.id, (!description.is_empty()).then_some(description))?;
+            self.ledger.project_describe(project.id, description)?;
             self.project_again(project)
         })
     }

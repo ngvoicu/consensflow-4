@@ -9,11 +9,11 @@ use super::{refused, state_word, Attention, Board, BoardError, Caller, Cause, Re
 use crate::delivery::GaveUp;
 use crate::text;
 
-/// Maximum itemized open board items listed directly in a Switch handover (`SW-03`).
+/// Maximum itemized open board items listed directly in a hand-over (`SW-03`).
 const OPEN_WORK_MAX: usize = 12;
-/// Maximum characters for a question or task title in Switch handover summary lines.
+/// Maximum characters for a question or task title in a hand-over's summary lines.
 const HANDOVER_ITEM_MAX: usize = 200;
-/// Maximum characters for a quoted principal message or terminal excerpt in a Switch handover.
+/// Maximum characters for a quoted principal message or terminal excerpt in a hand-over.
 const HANDOVER_EXCERPT_MAX: usize = 300;
 /// Maximum characters for a quoted follow-up acknowledgment.
 const HANDOVER_ACK_MAX: usize = 80;
@@ -239,6 +239,29 @@ fn recent_terminal_from(said: &[SaidConversation]) -> Option<OwnedRecentTerminal
     Some(OwnedRecentTerminal { request, follow_up, last_reply, unanswered })
 }
 
+/// Whether anything `member` said or was told is recorded: lines copied from its conversations
+/// (`said`), or messages to or from it that were sent. A hand-over is only the board's own word of
+/// what was said before.
+fn has_recorded_history(member: &Member, messages: &[Message], said: &[SaidConversation]) -> bool {
+    let party = Party::Member(member.id);
+    said.iter().any(|conversation| !conversation.lines.is_empty())
+        || messages.iter().any(|message| {
+            message.kind != MessageKind::Handover
+                && message.withheld.is_none()
+                && (message.from == party || message.to == party)
+        })
+}
+
+/// The first [`OPEN_WORK_MAX`] of `items`, with how many more there are `elsewhere`.
+fn open_work_listed(mut items: Vec<String>, elsewhere: &str) -> Vec<String> {
+    if items.len() > OPEN_WORK_MAX {
+        let more = items.len() - OPEN_WORK_MAX;
+        items.truncate(OPEN_WORK_MAX);
+        items.push(format!("... and {more} more open item{} {elsewhere}", if more == 1 { "" } else { "s" }));
+    }
+    items
+}
+
 /// The latest held move of a task (QM-05), as the task's history records it
 /// ([`Board::held_move_of`]).
 pub(super) struct HeldMoveRecord {
@@ -327,15 +350,16 @@ impl Board {
             }
             self.ledger.conversations_forget_for_member(member.id)?;
             self.ledger.switch_clear(member.id)?;
-            // This Switch replaces even a hand-over read in the cut turn. Keep it in history,
-            // but leave it out of the cut marker too so host recovery cannot bring it back
-            // or attach a notice about it.
+            // This Switch replaces even a hand-over of an earlier one read in the cut turn. Keep it in
+            // history, but leave it out of the cut marker too so host recovery cannot bring it back
+            // or attach a notice about it. A fork's, which names no member, says where the member is:
+            // no Switch replaces it.
             let cut_read = switching
                 .read_in_cut_turn
                 .map(|id| self.ledger.message(id))
                 .transpose()?
                 .flatten()
-                .filter(|read| read.kind != MessageKind::Handover);
+                .filter(|read| read.kind != MessageKind::Handover || read.subject_member_id.is_none());
             // A cut turn stays known until the member starts on its new conversation: a later
             // Switch made before then (the project paused) tells it again, in the hand-over that
             // replaces this one.
@@ -418,13 +442,6 @@ impl Board {
         let began = switching.cut_began_ms.map(crate::history::utc);
         let messages = self.ledger.messages_of(member.project_id)?;
         let said_all = self.ledger.said_of(member.id)?;
-        // Base `has_history` strictly on ACTUAL recorded history (copied lines in `said_of` or
-        // non-withheld board messages to/from this seat), never masked by `EarlierConversation`.
-        let has_history = said_all.iter().any(|said| !said.lines.is_empty())
-            || messages.iter().any(|message| {
-                message.withheld.is_none()
-                    && (message.from == Party::Member(member.id) || message.to == Party::Member(member.id))
-            });
         // Detect when an outgoing session existed (had a named conversation, was live/used, or was
         // cut) yet zero transcript lines were captured in `said_of` for that outgoing session.
         let outgoing_has_said = match outgoing_conv {
@@ -437,6 +454,8 @@ impl Board {
         let outgoing_transcript_missing = outgoing_existed && !outgoing_has_said;
         let last_words = self.last_words_to(member, &messages)?;
         let recent_terminal = recent_terminal_from(&said_all);
+        let mut open = open_work_listed(self.open_work_of(member)?, "on the board (check the board to see all)");
+        open.extend(self.waiting_in_inbox(member)?);
         let body = text::handover_body(&text::Handover {
             role: member.role,
             name: &member.name,
@@ -450,8 +469,9 @@ impl Board {
             last_words: last_words.as_ref().map(OwnedBoardWords::as_ref),
             recent_terminal: recent_terminal.as_ref().map(OwnedRecentTerminal::as_ref),
             active_specs: switching.active_specs,
-            open: &self.open_work_of(member)?,
-            has_history,
+            open: &open,
+            // Strictly what is recorded, never masked by an `EarlierConversation`.
+            has_history: has_recorded_history(member, &messages, &said_all),
             outgoing_transcript_missing,
         });
         self.send(
@@ -467,6 +487,57 @@ impl Board {
             },
             now,
         )?;
+        Ok(())
+    }
+
+    /// Tells the standing members of a thread just forked from `source` where they are, and what the
+    /// member each was copied from last said there with the user: its Chief always, a Counsel and the
+    /// Consensus Coordinator where anything of that member is recorded. None is told what another
+    /// said. `copied`: each member of `source`'s team, and its copy.
+    ///
+    /// Each names no member, unlike a Switch's: no Switch replaces it.
+    pub(super) fn send_fork_handovers(
+        &self,
+        source: &Project,
+        copied: &[(Member, Member)],
+        active_specs: Option<&str>,
+        now: u64,
+    ) -> Result<(), BoardError> {
+        let messages = self.ledger.messages_of(source.id)?;
+        for (member, copy) in copied.iter().filter(|(_, copy)| copy.standing()) {
+            let is_chief = copy.role == MemberRole::Chief;
+            let said = self.ledger.said_of(member.id)?;
+            if !is_chief && !has_recorded_history(member, &messages, &said) {
+                continue;
+            }
+            let last_words = self.last_words_to(member, &messages)?;
+            let recent_terminal = recent_terminal_from(&said);
+            let open = if is_chief { open_work_listed(self.open_work_of(member)?, "there") } else { Vec::new() };
+            let body = text::fork_handover_body(&text::ForkHandover {
+                role: copy.role,
+                name: &copy.name,
+                is_consensus_coordinator: copy.is_consensus_coordinator,
+                source: &source.said(),
+                at: &crate::history::utc(now),
+                last_words: last_words.as_ref().map(OwnedBoardWords::as_ref),
+                recent_terminal: recent_terminal.as_ref().map(OwnedRecentTerminal::as_ref),
+                active_specs: active_specs.filter(|_| is_chief),
+                open: &open,
+            });
+            self.send(
+                &NewMessage {
+                    project_id: copy.project_id,
+                    to: Party::Member(copy.id),
+                    from: Party::Board,
+                    task_id: None,
+                    kind: MessageKind::Handover,
+                    body: &body,
+                    reply_to: None,
+                    subject_member_id: None,
+                },
+                now,
+            )?;
+        }
         Ok(())
     }
 
@@ -507,10 +578,10 @@ impl Board {
         }))
     }
 
-    /// What is open on the board for a standing seat, prioritized, deduplicated, and bounded (`SW-03`):
+    /// What is open on the board for a standing seat, prioritized and deduplicated (`SW-03`):
     /// (1) unanswered questions to `member`,
     /// (2) `Done` tasks waiting on `member`'s decision,
-    /// (3) other open work, then the unread inbox count.
+    /// (3) other open work.
     ///
     /// Counsel owns no tasks and never sees Chief work or sibling Counsels' messages (`BFR-08`).
     fn open_work_of(&self, member: &Member) -> Result<Vec<String>, BoardError> {
@@ -558,24 +629,19 @@ impl Board {
                 items.push(format!("{label} \"{title}\" is with {with}, {}", state_word(task.state)));
             }
         }
-        if items.len() > OPEN_WORK_MAX {
-            let more = items.len() - OPEN_WORK_MAX;
-            items.truncate(OPEN_WORK_MAX);
-            items.push(format!(
-                "... and {more} more open item{} on the board (check the board to see all)",
-                if more == 1 { "" } else { "s" }
-            ));
-        }
-        // Unread inbox count (strictly non-withheld messages addressed to `member`).
-        let waiting = self.unread_in(member)?.into_iter().filter(|m| m.withheld.is_none()).count();
-        if waiting > 0 {
-            items.push(format!(
+        Ok(items)
+    }
+
+    /// How many messages wait unread for `member`, as its hand-over lists them; none where none does.
+    fn waiting_in_inbox(&self, member: &Member) -> Result<Option<String>, BoardError> {
+        let waiting = self.unread_in(member)?.into_iter().filter(|message| message.withheld.is_none()).count();
+        Ok((waiting > 0).then(|| {
+            format!(
                 "{waiting} message{} wait{} for you in your board inbox",
                 if waiting == 1 { "" } else { "s" },
                 if waiting == 1 { "s" } else { "" }
-            ));
-        }
-        Ok(items)
+            )
+        }))
     }
 
     /// What a member's new pane is told of the task the member holds there ([`Board::held_task`]:

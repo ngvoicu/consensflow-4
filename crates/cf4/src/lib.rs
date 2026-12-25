@@ -373,6 +373,15 @@ fn needs_of(call: &BoardCall, by_member: bool) -> Vec<Need> {
                             whether the first try was done is not known (see cf4 project list). Update \
                             ConsensFlow and restart its host before trying again",
         }),
+        // Any host gives a thread a name of its own.
+        BoardCall::ProjectThreadStart { .. } | BoardCall::ProjectRename { workspace: true, .. } => needs.push(Need {
+            capability: cf_proto::PROJECT_THREADS_CAPABILITY,
+            refused: "this host does not support project threads (it is of a ConsensFlow from before them): nothing \
+                      was sent. Update ConsensFlow and restart its host, then try again",
+            refused_again: "it was reached again, but no longer supports project threads: nothing was sent again, \
+                            and whether the first try was done is not known (see cf4 project list). Update \
+                            ConsensFlow and restart its host before trying again",
+        }),
         BoardCall::MessageRevise { .. } | BoardCall::MessageApprove { reviewed: Some(_), .. } => needs.push(Need {
             capability: "message-revise",
             refused:
@@ -546,6 +555,7 @@ fn check_host_identity_retry(
         | BoardCall::TaskNew { specs: Some(_), .. }
         | BoardCall::TaskNew { blind: true, .. }
         | BoardCall::TaskEdit { checks: Some(_), .. }
+        | BoardCall::ProjectThreadStart { .. }
         | BoardCall::RoutineDraft { .. } => Kind::W2bWrite,
         BoardCall::NativeSpecList { .. } | BoardCall::NativeSpecGet { .. } | BoardCall::NativeSpecExport { .. } => {
             Kind::NativeSpecRead
@@ -2363,7 +2373,8 @@ mod tests {
     fn a_call_that_changes_the_board_carries_an_op_id_and_one_that_only_looks_does_not() {
         let name = || "w1".to_owned();
         let changes = [
-            BoardCall::ProjectRename { name: name() },
+            BoardCall::ProjectThreadStart { name: name(), description: None, fork: false },
+            BoardCall::ProjectRename { name: name(), workspace: false },
             BoardCall::ProjectDescribe { description: "Mine".to_owned() },
             BoardCall::ProjectRemove,
             BoardCall::SpecsSet { on: true, folder: None, variant: None },
@@ -3041,6 +3052,45 @@ mod tests {
             assert_eq!(made.get(), 1);
             assert_eq!(all(&mut heard).len(), 1, "{call:?}: not sent again");
         }
+    }
+
+    /// A thread is started, and a project renamed over its threads, only by a host with project threads:
+    /// one without is sent neither, at first or once it is reached again. A thread's own rename goes to any.
+    #[tokio::test]
+    async fn threads_are_asked_only_of_a_host_that_has_them() {
+        let thread = BoardCall::ProjectThreadStart { name: "Billing".to_owned(), description: None, fork: true };
+        let rename = |workspace| BoardCall::ProjectRename { name: "Site".to_owned(), workspace };
+        let able: &[&str] = &["project-archive", "project-threads"];
+        let older: &[&str] = &["project-archive"];
+        for call in [thread.clone(), rename(true)] {
+            let (line, _, mut heard) = line_advertising((Does::Answers, older), (Does::Answers, &[])).await;
+            let failed = within_typed(&line, call.clone()).await.unwrap_err();
+            assert_eq!(failed.code(), "HOST_UNSUPPORTED", "{call:?}");
+            assert!(
+                failed.message().contains("does not support project threads")
+                    && failed.message().contains("nothing was sent"),
+                "{failed}"
+            );
+            assert!(all(&mut heard).is_empty());
+            assert_eq!(within(&line, rename(false)).await, Ok(BoardReply::Heard));
+
+            for (again, sent) in [(able, 2), (older, 1)] {
+                let (line, _, mut heard) =
+                    line_between((Does::Drops, "h1", "b1", able), (Does::Answers, "h1", "b2", again)).await;
+                let answered = within_typed(&line, call.clone()).await;
+                assert_eq!((answered.is_ok(), all(&mut heard).len()), (sent == 2, sent), "{again:?}: {answered:?}");
+                if let Err(failed) = answered {
+                    assert_eq!(failed.code(), "HOST_UNSUPPORTED");
+                    assert!(failed.message().contains("no longer supports project threads"), "{failed}");
+                }
+            }
+        }
+        // Another host makes no second thread.
+        let (line, _, mut heard) =
+            line_between((Does::Drops, "h1", "b1", able), (Does::Answers, "h2", "b2", able)).await;
+        let failed = within(&line, thread).await.unwrap_err();
+        assert!(failed.contains("reached a different host") && failed.contains("was not repeated"), "{failed}");
+        assert_eq!(all(&mut heard).len(), 1);
     }
 
     /// Multi-capability gating (`OE-05`, `OE-06`): `project-memory` and `task-checks` are checked
@@ -3999,6 +4049,8 @@ mod tests {
                     inbox_for_you: None,
                     archived: false,
                     closed: false,
+                    workspace: None,
+                    forked_from: None,
                 },
                 members: Vec::new(),
                 tasks: vec![task.clone()],
@@ -4723,6 +4775,8 @@ mod tests {
             inbox_for_you: None,
             archived: false,
             closed: false,
+            workspace: None,
+            forked_from: None,
         };
         let req = || ProjectAddArgs {
             dir: "/work/demo".to_owned(),

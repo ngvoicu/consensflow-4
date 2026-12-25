@@ -1,13 +1,36 @@
 import { type KeyboardEvent, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { isMenuKey, menuItemAfter, placedWithin } from "./projectForms";
 
-/** What a project's menu offers. */
-export type ProjectAction = "rename" | "describe" | "settings" | "remove";
+/** What a project, thread, or parent menu can offer. */
+export type ProjectAction =
+  | "newThread"
+  | "fork"
+  | "rename"
+  | "renameParent"
+  | "describe"
+  | "settings"
+  | "close"
+  | "resume"
+  | "archive"
+  | "restore"
+  | "closeAll"
+  | "archiveParent"
+  | "restoreParent"
+  | "remove"
+  | "removeParent";
 
 /** Where the keyboard goes when the menu shuts: to the project at once, or unless the press that shut it put it somewhere. */
 export type Back = "now" | "unlessMoved";
 
-const ITEMS: Array<{ action: ProjectAction; label: string; danger?: boolean }> = [
+export interface ProjectMenuItem<A extends string = ProjectAction> {
+  action: A;
+  label: string;
+  danger?: boolean;
+  /** Draws a quiet divider above this item to separate groups of actions. */
+  separate?: boolean;
+}
+
+const DEFAULT_ITEMS: readonly ProjectMenuItem[] = [
   { action: "rename", label: "Rename…" },
   { action: "describe", label: "Description…" },
   { action: "settings", label: "Project settings…" },
@@ -15,11 +38,23 @@ const ITEMS: Array<{ action: ProjectAction; label: string; danger?: boolean }> =
 ];
 
 /**
- * The menu of a project in the list on the left. It opens on a right-click, and from the
- * keyboard on the project that has it (the context-menu key, or Shift+F10). Escape closes
- * it, and so does a press anywhere else, and the keyboard goes back to the project.
+ * The menu of a project, thread, or parent in the list on the left. It opens on a right-click,
+ * and from the keyboard on the item that has it (the context-menu key, or Shift+F10). Escape
+ * closes it, and so does a press anywhere else, and the keyboard goes back to the item.
  */
-export function ProjectMenu({ name, at, onChoose, onClose }: { name: string; at: { x: number; y: number }; onChoose: (action: ProjectAction) => void; onClose: (back: Back) => void }) {
+export function ProjectMenu<A extends string = ProjectAction>({
+  name,
+  at,
+  items = DEFAULT_ITEMS as readonly ProjectMenuItem<A>[],
+  onChoose,
+  onClose,
+}: {
+  name: string;
+  at: { x: number; y: number };
+  items?: readonly ProjectMenuItem<A>[];
+  onChoose: (action: A) => void;
+  onClose: (back: Back) => void;
+}) {
   const menu = useRef<HTMLUListElement>(null);
   const [place, setPlace] = useState(at);
 
@@ -30,7 +65,7 @@ export function ProjectMenu({ name, at, onChoose, onClose }: { name: string; at:
       setPlace({ x: placedWithin(at.x, box.width, window.innerWidth), y: placedWithin(at.y, box.height, window.innerHeight) });
     }
     menu.current?.querySelector<HTMLElement>("[role=menuitem]")?.focus();
-  }, [at.x, at.y]);
+  }, [at.x, at.y, items.length]);
 
   // Anywhere else shuts it: a press, Escape, the window moving on.
   const close = useRef(onClose);
@@ -62,11 +97,11 @@ export function ProjectMenu({ name, at, onChoose, onClose }: { name: string; at:
 
   // The arrow keys move between the items, and Tab leaves the menu, back to the project.
   const onKey = (event: KeyboardEvent<HTMLUListElement>) => {
-    const items = [...(menu.current?.querySelectorAll<HTMLElement>("[role=menuitem]") ?? [])];
-    const to = menuItemAfter(event.key, items.indexOf(document.activeElement as HTMLElement), items.length);
+    const nodes = [...(menu.current?.querySelectorAll<HTMLElement>("[role=menuitem]") ?? [])];
+    const to = menuItemAfter(event.key, nodes.indexOf(document.activeElement as HTMLElement), nodes.length);
     if (to !== null) {
       event.preventDefault();
-      items[to]?.focus();
+      nodes[to]?.focus();
     } else if (event.key === "Tab") {
       event.preventDefault();
       onClose("now");
@@ -86,13 +121,16 @@ export function ProjectMenu({ name, at, onChoose, onClose }: { name: string; at:
       // The menu is no place for the browser's own.
       onContextMenu={(event) => event.preventDefault()}
     >
-      {ITEMS.map((item) => (
-        <li key={item.action} role="none" className={item.danger ? "project-menu-danger" : undefined}>
-          <button type="button" role="menuitem" onClick={() => onChoose(item.action)}>
-            {item.label}
-          </button>
-        </li>
-      ))}
+      {items.map((item) => {
+        const className = item.danger ? "project-menu-danger" : item.separate ? "project-menu-sep" : undefined;
+        return (
+          <li key={item.action} role="none" className={className}>
+            <button type="button" role="menuitem" onClick={() => onChoose(item.action)}>
+              {item.label}
+            </button>
+          </li>
+        );
+      })}
     </ul>
   );
 }

@@ -6,6 +6,7 @@ import { ask } from "../../host/board";
 import type { Bridge } from "../../host/bridge";
 import { accentOf, splitCounsels } from "../consensus";
 import { Dialog } from "../parts";
+import { projectSaid } from "../projectForms";
 import { speaker } from "../RoundRecord";
 import { changeRoutine, isOnDemand, nextRunWords, type RoutineCall, scheduleWords, useRoutines } from "../routines";
 import { RoutineForm } from "./RoutineForm";
@@ -228,6 +229,7 @@ function RoutineItem({
 export function RoutinesDialog({
   bridge,
   project,
+  projects = [],
   members,
   change,
   canHostCapabilities,
@@ -238,6 +240,8 @@ export function RoutinesDialog({
 }: {
   bridge: Bridge;
   project: ProjectView;
+  /** Full project list so multi-thread projects read as "Project / Thread". */
+  projects?: readonly ProjectView[] | undefined;
   members: readonly MemberView[];
   /** The board's change count: what is shown is read again as the host changes it. */
   change: number;
@@ -280,6 +284,7 @@ export function RoutinesDialog({
   const back = view.at === "runs" ? LIST : view.at === "report" ? view.back : null;
   const history = view.at === "runs" ? view : back?.at === "runs" ? back : null;
   const says = projectSays(project);
+  const projectLabel = projectSaid(projects, project);
 
   return (
     <Dialog kind="wide" labelledBy="routines-title" onClose={onClose} mayClose={mayClose}>
@@ -291,7 +296,7 @@ export function RoutinesDialog({
             </h2>
             <span className="routines-of">
               {view.at === "runs" ? `${view.name} · ` : view.at === "report" ? `Round ${view.report.round} · ` : ""}
-              {project.name}
+              {projectLabel}
             </span>
           </div>
           <div className="routines-head-actions">

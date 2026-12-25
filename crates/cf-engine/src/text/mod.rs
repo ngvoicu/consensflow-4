@@ -752,6 +752,24 @@ mod tests {
                 }
             }
         }
+        for (role, is_consensus_coordinator) in
+            [(MemberRole::Chief, false), (MemberRole::Counsel, false), (MemberRole::Counsel, true)]
+        {
+            add(
+                "fork_handover_body",
+                fork_handover_body(&ForkHandover {
+                    role,
+                    name: "c1",
+                    is_consensus_coordinator,
+                    source: "Demo / Billing",
+                    at: "2026-12-02 10:01 UTC",
+                    last_words: Some(BoardWords { request: "Design it", follow_up: Some("OK"), answered: false }),
+                    recent_terminal: None,
+                    active_specs: Some("- auth (active, 1/3): Auth"),
+                    open: &["T-1 \"Title\" is with @w1, working".to_owned()],
+                }),
+            );
+        }
         let troubles = [
             Trouble::Silent { said_then: Some("then"), said_after: Some("after"), first_line: false },
             Trouble::Silent { said_then: None, said_after: None, first_line: true },

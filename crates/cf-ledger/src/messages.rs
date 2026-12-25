@@ -333,11 +333,13 @@ impl Ledger {
             .flatten())
     }
 
-    /// A member's hand-overs not yet read: replaced by the one a later Switch writes, kept, and
-    /// never brought.
+    /// A member's hand-overs of a Switch not yet read: replaced by the one a later Switch writes, kept,
+    /// and never brought. A Switch's names its member. A fork's names none, and still holds after one.
     pub fn handovers_supersede(&self, member_id: i64) -> Result<(), LedgerError> {
         self.exec(
-            "UPDATE messages SET withheld = 1 WHERE to_member = ?1 AND kind = 'handover' AND read_at_ms IS NULL AND withheld = 0",
+            "UPDATE messages SET withheld = 1
+             WHERE to_member = ?1 AND kind = 'handover' AND subject_member_id IS NOT NULL
+                 AND read_at_ms IS NULL AND withheld = 0",
             [member_id],
         )
     }

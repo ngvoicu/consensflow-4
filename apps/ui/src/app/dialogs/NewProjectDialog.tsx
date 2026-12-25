@@ -15,8 +15,9 @@ import {
   type MemberDraft,
   NAME_MOST,
   nameFromFolder,
+  parentsNamed,
+  parentsOf,
   projectsInFolder,
-  projectsNamed,
   sessionIdProblem,
   sessionSpecsOf,
   SLOT_INSTANCES_MOST,
@@ -74,7 +75,7 @@ export function NewProjectDialog({
   const formRef = useRef<HTMLFormElement>(null);
   const [dir, setDir] = useState("");
   const [name, setName] = useState("");
-  const sameFolderPeers = projectsInFolder(existingProjects, dir);
+  const sameFolderParents = parentsOf(projectsInFolder(existingProjects, dir));
   const [chief, setChief] = useState<MemberDraft>(emptyDraft("chief"));
   const [advisors, setAdvisors] = useState<CounselDrafts>(NO_COUNSELS);
   const { coordinator, counsels } = advisors;
@@ -292,12 +293,13 @@ export function NewProjectDialog({
             <input name="name" value={name} onChange={(event) => setName(event.target.value)} maxLength={NAME_MOST} placeholder={nameFromFolder(dir.trim()) || "defaults to folder name"} autoComplete="off" spellCheck={false} />
           </label>
         </div>
-        {sameFolderPeers.length > 0 ? (
+        {sameFolderParents.length > 0 ? (
           <p className="dialog-note shared-folder-note" role="status" data-tone="pending">
-            <strong>Shared folder.</strong> {projectsNamed(sameFolderPeers)} already{" "}
-            {sameFolderPeers.length === 1 ? "works" : "work"} in this folder. Starting another project here gives it a
-            board, slug, team, tasks and history of its own. Files and Git in the folder stay shared on disk by
-            design: ConsensFlow makes no copies, clones, merges or worktrees.
+            <strong>Shared folder.</strong> {parentsNamed(sameFolderParents)} already{" "}
+            {sameFolderParents.length === 1 ? "works" : "work"} in this folder. Starting another project here gives it a
+            board, slug, team, tasks and history of its own. For other work in the same project, start a thread instead.
+            Files and Git in the folder stay shared on disk by design: ConsensFlow makes no copies, clones, merges or
+            worktrees.
           </p>
         ) : null}
         <fieldset className="project-section">

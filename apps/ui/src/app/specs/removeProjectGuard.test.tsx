@@ -537,3 +537,330 @@ describe('Atomic "Export specs and delete" Permanent Project Removal Guard (`NS-
     expect(onClose).toHaveBeenCalledOnce();
   });
 });
+
+/** Extracts entry paths and UTF-8 contents from a STORE ZIP payload produced by `exportBundle.ts`. */
+function readZipEntries(bytes: Uint8Array): Array<{ path: string; text: string }> {
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  const decoder = new TextDecoder();
+  const eocdOffset = bytes.length - 22;
+  expect(view.getUint32(eocdOffset, true)).toBe(0x06054b50);
+  const totalEntries = view.getUint16(eocdOffset + 10, true);
+  const cdOffset = view.getUint32(eocdOffset + 16, true);
+  const out: Array<{ path: string; text: string }> = [];
+  let cursor = cdOffset;
+  for (let i = 0; i < totalEntries; i += 1) {
+    expect(view.getUint32(cursor, true)).toBe(0x02014b50);
+    const uncompSize = view.getUint32(cursor + 24, true);
+    const nameLen = view.getUint16(cursor + 28, true);
+    const extraLen = view.getUint16(cursor + 30, true);
+    const commentLen = view.getUint16(cursor + 32, true);
+    const localOffset = view.getUint32(cursor + 42, true);
+    const path = decoder.decode(bytes.subarray(cursor + 46, cursor + 46 + nameLen));
+    const localNameLen = view.getUint16(localOffset + 26, true);
+    const localExtraLen = view.getUint16(localOffset + 28, true);
+    const dataStart = localOffset + 30 + localNameLen + localExtraLen;
+    out.push({ path, text: decoder.decode(bytes.subarray(dataStart, dataStart + uncompSize)) });
+    cursor += 46 + nameLen + extraLen + commentLen;
+  }
+  return out;
+}
+
+describe("Multi-thread parent RemoveProjectDialog export-before-remove", () => {
+  const WS = { id: 7, name: "Pantry" };
+  const T1: ProjectView = { slug: "pantry", name: "Pantry", dir: "/work/pantry", description: null, paused: true, workspace: WS };
+  const T2: ProjectView = { slug: "pantry-billing", name: "Billing", dir: "/work/pantry", description: null, paused: true, workspace: WS };
+  const T3: ProjectView = { slug: "pantry-docs", name: "Docs", dir: "/work/pantry", description: null, paused: true, workspace: WS };
+
+  function makeMultiBridge(opts: { failRemoveSlug?: string } = {}) {
+    const events: string[] = [];
+    const extraFilesBySlug = new Map<string, Array<{ path: string; content: string }>>();
+    const bridge: Bridge = {
+      onEvent: () => () => undefined,
+      request: async (req): Promise<HostResponse> => {
+        if (req.op !== "board") return { kind: "ok" };
+        const slug = req.project ?? "";
+        events.push(`${req.call.call}:${slug}`);
+        if (req.call.call === "nativeSpecList") {
+          const hasExtra = (extraFilesBySlug.get(slug)?.length ?? 0) > 0;
+          const specs = slug === "pantry-docs" && !hasExtra ? [] : [TWO_SPECS[0]!];
+          return { kind: "board", reply: { reply: "nativeSpecs", specs } };
+        }
+        if (req.call.call === "nativeSpecExport") {
+          const extra = extraFilesBySlug.get(slug);
+          if (slug === "pantry-docs" && (!extra || extra.length === 0)) {
+            return {
+              kind: "board",
+              reply: {
+                reply: "nativeSpecExport",
+                bundle: {
+                  projectSlug: slug,
+                  exportedAtMs: 1_700_000_000_000,
+                  specCount: 0,
+                  files: [],
+                },
+              },
+            };
+          }
+          const files =
+            extra && extra.length > 0
+              ? extra
+              : [
+                  { path: "INDEX.md", content: `# ${slug}\n` },
+                  { path: "auth/SPEC.md", content: `# Auth (${slug})\n` },
+                ];
+          return {
+            kind: "board",
+            reply: {
+              reply: "nativeSpecExport",
+              bundle: {
+                projectSlug: slug,
+                exportedAtMs: 1_700_000_000_000,
+                specCount: 1,
+                files,
+              },
+            },
+          };
+        }
+        if (req.call.call === "projectRemove") {
+          if (opts.failRemoveSlug === slug) {
+            return { kind: "error", code: "refused", message: "terminal busy" };
+          }
+          const target = [T1, T2, T3].find((one) => one.slug === slug) ?? T1;
+          return { kind: "board", reply: { reply: "projectRemoved", project: target, ended: [], all_ended: true } };
+        }
+        return { kind: "ok" };
+      },
+    };
+    return {
+      bridge,
+      events,
+      addExportFiles(slug: string, files: Array<{ path: string; content: string }>) {
+        extraFilesBySlug.set(slug, files);
+      },
+    };
+  }
+
+  it("saves ONCE with a combined ZIP containing each thread's <slug>/... entries BEFORE removing the first thread", async () => {
+    const host = makeMultiBridge();
+    const onRemoved = vi.fn();
+    const onClose = vi.fn();
+    const savedPayloads: ExportPayload[] = [];
+    const saveExport = vi.fn(async (payload: ExportPayload, opts?: SaveExportOptions): Promise<ExportSaveResult> => {
+      // No projectRemove may happen until the single combined export is confirmed saved.
+      expect(opts?.requireConfirmed).toBe(true);
+      expect(host.events.some((e) => e.startsWith("projectRemove:"))).toBe(false);
+      savedPayloads.push(payload);
+      host.events.push(`save:${payload.filename}`);
+      return { ok: true, filename: payload.filename, confirmed: true };
+    });
+
+    const page = await mount(
+      <RemoveProjectDialog
+        bridge={host.bridge}
+        targets={[T1, T2, T3]}
+        parentName="Pantry"
+        projects={[T1, T2, T3]}
+        canNativeSpecs
+        onRemoved={onRemoved}
+        onClose={onClose}
+        saveExport={saveExport}
+      />,
+    );
+
+    expect(page.querySelector(".remove-specs-warning")?.textContent).toContain("2 host-stored native specs across 3 threads");
+    expect(page.querySelector(".shared-folder-note")).toBeNull();
+
+    await act(async () => {
+      buttonNamed(page, "Export specs and delete").click();
+    });
+    await flush();
+
+    // ONE save call for the entire parent project, combining non-empty threads under <slug>/...
+    expect(saveExport).toHaveBeenCalledOnce();
+    expect(savedPayloads).toHaveLength(1);
+    expect(savedPayloads[0]?.kind).toBe("zip");
+    expect(savedPayloads[0]?.filename).toBe("pantry-specs.zip");
+    const entries = readZipEntries(savedPayloads[0]!.bytes);
+    expect(entries.map((one) => one.path)).toEqual([
+      "pantry/INDEX.md",
+      "pantry/auth/SPEC.md",
+      "pantry-billing/INDEX.md",
+      "pantry-billing/auth/SPEC.md",
+    ]);
+    expect(entries.find((one) => one.path === "pantry-billing/auth/SPEC.md")?.text).toBe("# Auth (pantry-billing)\n");
+
+    expect(host.events).toEqual([
+      "nativeSpecList:pantry",
+      "nativeSpecList:pantry-billing",
+      "nativeSpecList:pantry-docs",
+      "nativeSpecExport:pantry",
+      "nativeSpecExport:pantry-billing",
+      "nativeSpecExport:pantry-docs",
+      "save:pantry-specs.zip",
+      "projectRemove:pantry",
+      "projectRemove:pantry-billing",
+      "projectRemove:pantry-docs",
+    ]);
+    expect(onRemoved).toHaveBeenCalledWith(
+      "Exported specs to pantry-specs.zip and removed Pantry (3 threads) from ConsensFlow. Its folder on disk was not touched.",
+      ["pantry", "pantry-billing", "pantry-docs"],
+    );
+    expect(onClose).toHaveBeenCalledOnce();
+  });
+
+  it("exports a spec added to a previously 0-spec thread AFTER the dialog opened before deleting", async () => {
+    const host = makeMultiBridge();
+    const onRemoved = vi.fn();
+    const onClose = vi.fn();
+    const savedPayloads: ExportPayload[] = [];
+    const saveExport = vi.fn(async (payload: ExportPayload): Promise<ExportSaveResult> => {
+      expect(host.events.some((e) => e.startsWith("projectRemove:"))).toBe(false);
+      savedPayloads.push(payload);
+      return { ok: true, filename: payload.filename, confirmed: true };
+    });
+
+    const page = await mount(
+      <RemoveProjectDialog
+        bridge={host.bridge}
+        targets={[T1, T2, T3]}
+        parentName="Pantry"
+        projects={[T1, T2, T3]}
+        canNativeSpecs
+        onRemoved={onRemoved}
+        onClose={onClose}
+        saveExport={saveExport}
+      />,
+    );
+
+    // At open time pantry-docs had 0 specs; now a spec is added while the dialog stays open!
+    expect(page.querySelector(".remove-specs-warning")?.textContent).toContain("2 host-stored native specs across 3 threads");
+    host.addExportFiles("pantry-docs", [
+      { path: "INDEX.md", content: "# Docs\n" },
+      { path: "fresh/SPEC.md", content: "# Fresh Spec\n" },
+    ]);
+
+    await act(async () => {
+      buttonNamed(page, "Export specs and delete").click();
+    });
+    await flush();
+
+    expect(saveExport).toHaveBeenCalledOnce();
+    const entries = readZipEntries(savedPayloads[0]!.bytes);
+    expect(entries.map((one) => one.path)).toEqual([
+      "pantry/INDEX.md",
+      "pantry/auth/SPEC.md",
+      "pantry-billing/INDEX.md",
+      "pantry-billing/auth/SPEC.md",
+      "pantry-docs/INDEX.md",
+      "pantry-docs/fresh/SPEC.md",
+    ]);
+    expect(entries.find((one) => one.path === "pantry-docs/fresh/SPEC.md")?.text).toBe("# Fresh Spec\n");
+    expect(onRemoved).toHaveBeenCalledOnce();
+    expect(onClose).toHaveBeenCalledOnce();
+  });
+
+  it("removes ZERO threads if the combined export save is cancelled", async () => {
+    const host = makeMultiBridge();
+    const onRemoved = vi.fn();
+    const onClose = vi.fn();
+    const saveExport = vi.fn(async (): Promise<ExportSaveResult> => ({ ok: false, cancelled: true }));
+
+    const page = await mount(
+      <RemoveProjectDialog
+        bridge={host.bridge}
+        targets={[T1, T2, T3]}
+        parentName="Pantry"
+        projects={[T1, T2, T3]}
+        canNativeSpecs
+        onRemoved={onRemoved}
+        onClose={onClose}
+        saveExport={saveExport}
+      />,
+    );
+
+    await act(async () => {
+      buttonNamed(page, "Export specs and delete").click();
+    });
+    await flush();
+
+    expect(saveExport).toHaveBeenCalledOnce();
+    expect(host.events.some((e) => e.startsWith("projectRemove:"))).toBe(false);
+    expect(onRemoved).not.toHaveBeenCalled();
+    expect(onClose).not.toHaveBeenCalled();
+    expect(page.querySelector('[role="status"]')?.textContent).toContain("Export was cancelled");
+  });
+
+  it("freezes its target snapshot so shrinking live props mid-removal never changes counts or skips threads", async () => {
+    const host = makeMultiBridge();
+    const onRemoved = vi.fn();
+    const onClose = vi.fn();
+    const page = await mount(
+      <RemoveProjectDialog
+        bridge={host.bridge}
+        targets={[T1, T2, T3]}
+        parentName="Pantry"
+        projects={[T1, T2, T3]}
+        canNativeSpecs={false}
+        onRemoved={onRemoved}
+        onClose={onClose}
+      />,
+    );
+
+    expect(page.textContent).toContain("all 3 of its threads");
+    // Simulate parent re-rendering with shrunk targets/projects after T1 disappears externally/mid-flight.
+    await act(async () => {
+      root?.render(
+        <RemoveProjectDialog
+          bridge={host.bridge}
+          targets={[T2, T3]}
+          parentName="Pantry"
+          projects={[T2, T3]}
+          canNativeSpecs={false}
+          onRemoved={onRemoved}
+          onClose={onClose}
+        />,
+      );
+    });
+    expect(page.textContent).toContain("all 3 of its threads");
+
+    await act(async () => {
+      buttonNamed(page, "Remove project").click();
+    });
+    await flush();
+    expect(host.events).toEqual(["projectRemove:pantry", "projectRemove:pantry-billing", "projectRemove:pantry-docs"]);
+    expect(onRemoved).toHaveBeenCalledWith(
+      "Removed Pantry (3 threads) from ConsensFlow. Its folder on disk was not touched.",
+      ["pantry", "pantry-billing", "pantry-docs"],
+    );
+  });
+
+  it("stops sequential removal on first error and reports partial completion clearly", async () => {
+    const host = makeMultiBridge({ failRemoveSlug: "pantry-billing" });
+    const onRemoved = vi.fn();
+    const onClose = vi.fn();
+
+    const page = await mount(
+      <RemoveProjectDialog
+        bridge={host.bridge}
+        targets={[T1, T2, T3]}
+        parentName="Pantry"
+        projects={[T1, T2, T3]}
+        canNativeSpecs={false}
+        onRemoved={onRemoved}
+        onClose={onClose}
+      />,
+    );
+
+    await act(async () => {
+      buttonNamed(page, "Remove project").click();
+    });
+    await flush();
+
+    expect(host.events).toEqual(["projectRemove:pantry", "projectRemove:pantry-billing"]);
+    expect(onRemoved).toHaveBeenCalledWith(
+      "Removed 1 of 3 threads. Billing was not removed: terminal busy",
+      ["pantry"],
+    );
+    expect(onClose).toHaveBeenCalledOnce();
+  });
+});

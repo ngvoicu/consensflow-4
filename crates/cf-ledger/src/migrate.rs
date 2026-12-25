@@ -52,7 +52,7 @@ pub fn inspect_readonly(path: &Path) -> Result<LedgerHealth, LedgerError> {
 }
 
 /// What brings a store up to each layout from the one before it, the oldest first.
-const UPGRADES: [(i64, &str); 6] = [
+const UPGRADES: [(i64, &str); 7] = [
     // Retires backup seats and converts unresolved quota refusals to `member_blocks`.
     (47, include_str!("../upgrades/47.sql")),
     // Deletes every Lead with its messages and drops the feature-check columns.
@@ -65,6 +65,8 @@ const UPGRADES: [(i64, &str); 6] = [
     (51, include_str!("../upgrades/51.sql")),
     // Lets a routine have no schedule: one that runs only by hand.
     (52, include_str!("../upgrades/52.sql")),
+    // Puts every project in a workspace of its own, which it may later share with other threads.
+    (53, include_str!("../upgrades/53.sql")),
 ];
 
 /// Structural schema fingerprint (order-independent per-table column sets plus triggers and
@@ -98,7 +100,19 @@ fn expected_shape(layout: i64) -> Result<SchemaShape, LedgerError> {
     let mem = Connection::open_in_memory()?;
     mem.execute_batch(SCHEMA)?;
     let mut shape = schema_shape(&mem)?;
-    // Layout 51 differs in a check of `project_routines` alone, which is no part of the shape.
+    if layout == SCHEMA_VERSION {
+        return Ok(shape);
+    }
+    // Layouts 52 and 51: layout 53 before workspaces. They differ in a check of `project_routines` alone,
+    // which is no part of the shape.
+    shape.tables.remove("workspaces");
+    for index in ["projects_by_workspace", "projects_by_fork"] {
+        shape.indexes.remove(index);
+    }
+    if let Some(projects) = shape.tables.get_mut("projects") {
+        projects.remove("workspace_id");
+        projects.remove("forked_from_id");
+    }
     if layout >= 51 {
         return Ok(shape);
     }
@@ -428,7 +442,7 @@ fn create_pre_upgrade_backup(conn: &Connection, db_path: &Path) -> Result<PathBu
     Ok(final_path)
 }
 
-/// Brings a layout 46–51 store up to [`SCHEMA_VERSION`] in one transaction, after
+/// Brings a layout 46–52 store up to [`SCHEMA_VERSION`] in one transaction, after
 /// validating pre-existing integrity and copying the store whole beside itself
 /// (`<file>.pre-{SCHEMA_VERSION}-<ms>`) when it lives in a file. Caller holds `NO_CKPT_ON_CLOSE = true`
 /// across this call so any preflight, backup, or transaction error leaves the original DB and

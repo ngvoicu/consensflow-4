@@ -6,6 +6,9 @@ import {
   dragAdjacentShares,
   type Folds,
   foldsTo,
+  keepFoldedParents,
+  keptFoldedParents,
+  parentFoldsKey,
   PEEK_GUTTER,
   PEEK_WIDTH,
   peekPlacement,
@@ -317,5 +320,40 @@ describe("where a folded Board floats while it is peeked at (T-1071)", () => {
       }
     }
     expect(seen).toBeGreaterThan(0);
+  });
+});
+
+describe("per-host folded parent persistence", () => {
+  it("stores folded parent IDs under parents.folded.<hostId>, defaults open, and prunes removed parents on write", () => {
+    const bag = new Map<string, string>();
+    const orig = Object.getOwnPropertyDescriptor(globalThis, "localStorage");
+    Object.defineProperty(globalThis, "localStorage", {
+      configurable: true,
+      value: {
+        getItem: (k: string) => bag.get(k) ?? null,
+        setItem: (k: string, v: string) => {
+          bag.set(k, v);
+        },
+        removeItem: (k: string) => bag.delete(k),
+      },
+    });
+    try {
+      expect(parentFoldsKey("host-a")).toBe("parents.folded.host-a");
+      expect([...keptFoldedParents("host-a")]).toEqual([]);
+      expect([...keptFoldedParents(undefined)]).toEqual([]);
+
+      keepFoldedParents("host-a", new Set(["1", "2", "99"]), new Set(["1", "2"]));
+      expect(bag.get("cf4.layout.parents.folded.host-a")).toBe('["1","2"]');
+      expect([...keptFoldedParents("host-a")]).toEqual(["1", "2"]);
+      // Another host is independent.
+      expect([...keptFoldedParents("host-b")]).toEqual([]);
+
+      // Corrupt storage falls back cleanly to default open.
+      bag.set("cf4.layout.parents.folded.host-a", "{not-json");
+      expect([...keptFoldedParents("host-a")]).toEqual([]);
+    } finally {
+      if (orig) Object.defineProperty(globalThis, "localStorage", orig);
+      else delete (globalThis as { localStorage?: Storage }).localStorage;
+    }
   });
 });

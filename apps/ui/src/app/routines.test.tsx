@@ -41,7 +41,7 @@ const spec = (more: Partial<RoutineSpec> = {}): RoutineSpec => ({
 const onDemand = (more: Partial<RoutineSpec> = {}) => spec({ schedule: ON_DEMAND_SCHEDULE, enabled: false, ...more });
 const run = (id: number, more: Partial<RoutineRunView> = {}): RoutineRunView => ({ id, slotAtMs: id * 60_000, startedAtMs: id * 60_000, state: "done", asked: 1, answered: 1, round: id, ...more });
 const routine = (id: number, more: Partial<RoutineView> = {}): RoutineView => ({ id, routine: spec(), autoPaused: false, running: false, ...more });
-const project = (more: Partial<ProjectView> = {}): ProjectView => ({ slug: "p", name: "Proj", dir: "/p", description: null, paused: false, ...more });
+const project = (more: Partial<ProjectView> = {}): ProjectView => ({ slug: "p", name: "Proj", dir: `/${more.slug ?? "p"}`, description: null, paused: false, ...more });
 const member = (name: string, more: Partial<MemberView> = {}): MemberView => ({
   name, role: "counsel", harness: "claude", model: null, effort: null, modelName: null, args: [], paneId: null, running: false, status: null,
   unread: 0, held: null, stopped: false, startedOn: null, restartsAtRest: false, isConsensusCoordinator: false, inConsensus: false, switchingTo: null, atRest: false, note: null,

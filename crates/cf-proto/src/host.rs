@@ -185,6 +185,9 @@ pub const ROUTINE_DRAFT_CAPABILITY: &str = "routine-draft";
 /// (`RoutineSchedule::is_on_demand`): only send a `BoardCall::RoutineSave` or `BoardCall::RoutineDraft`
 /// of one to a host that advertises this (additive on Protocol 31).
 pub const ROUTINE_ON_DEMAND_CAPABILITY: &str = "routine-on-demand";
+/// The host has project threads (`ProjectView::workspace`): only send `BoardCall::ProjectThreadStart`,
+/// or a `BoardCall::ProjectRename` of a workspace, to one that advertises this (additive on Protocol 31).
+pub const PROJECT_THREADS_CAPABILITY: &str = "project-threads";
 /// Hard ceiling on a single client request or chunked replay wire frame (1 MiB, `RM-01`/`RM-02`).
 pub const MAX_FRAME_BYTES: usize = 1024 * 1024;
 /// Maximum raw byte payload inside a single `PaneAttached` / `PaneReplayChunk` replay frame (256 KiB).
@@ -820,7 +823,8 @@ mod tests {
     use super::{
         negotiate_protocol, HostErrorCode, HostRequest, HostResponse, MemberRole, SessionMode, UpdateBlocker,
         CONSENSUS_GROUP_CAPABILITY, CONSENSUS_SEARCH_CAPABILITY, MEMBER_MCP_CAPABILITY, MIN_PROTOCOL_VERSION,
-        PROTOCOL_VERSION, ROUTINES_CAPABILITY, ROUTINE_DRAFT_CAPABILITY, ROUTINE_ON_DEMAND_CAPABILITY,
+        PROJECT_THREADS_CAPABILITY, PROTOCOL_VERSION, ROUTINES_CAPABILITY, ROUTINE_DRAFT_CAPABILITY,
+        ROUTINE_ON_DEMAND_CAPABILITY,
     };
 
     /// The window's pages say the wire's version in one place of their own; it is this one.
@@ -1067,6 +1071,7 @@ mod tests {
         assert_eq!(ROUTINES_CAPABILITY, "routines");
         assert_eq!(ROUTINE_DRAFT_CAPABILITY, "routine-draft");
         assert_eq!(ROUTINE_ON_DEMAND_CAPABILITY, "routine-on-demand");
+        assert_eq!(PROJECT_THREADS_CAPABILITY, "project-threads");
 
         // Legacy unauthenticated DesktopLeaseAcquire / Renew / Release and DesktopLeaseGranted are retired.
         for retired in [

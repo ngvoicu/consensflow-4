@@ -9,7 +9,7 @@ import type { BoardReply } from "../bindings/BoardReply";
 import type { HostResponse } from "../bindings/HostResponse";
 import type { ProjectView } from "../bindings/ProjectView";
 import type { Bridge } from "../host/bridge";
-import { type ProjectActs, useProjectActs } from "./projectActs";
+import { type ProjectActs, runParentAct, useProjectActs } from "./projectActs";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -176,5 +176,57 @@ describe("the acts on projects, one at a time on each", () => {
     const again = run("p", "close");
     await at.says("projectClose p", { reply: "projectClosed", project, ended: [], all_ended: true });
     expect(await again).toEqual({ ok: true, words: null });
+  });
+
+  it("runs sequential parent loops one thread at a time, stopping on first error with partial progress", async () => {
+    const at = host();
+    drawn(at.bridge, true);
+    let loop!: ReturnType<typeof runParentAct>;
+    act(() => {
+      loop = runParentAct(
+        acts,
+        [
+          { slug: "t1", label: "Main" },
+          { slug: "t2", label: "Docs" },
+          { slug: "t3", label: "Billing" },
+        ],
+        "close",
+      );
+    });
+    // Only the first thread is in flight until it settles.
+    expect(at.asked).toEqual(["projectClose t1"]);
+    expect(pending()).toEqual(["t1 close"]);
+    await at.says("projectClose t1", { reply: "projectClosed", project: { ...project, slug: "t1" }, ended: [], all_ended: true });
+    expect(at.asked).toEqual(["projectClose t1", "projectClose t2"]);
+    await at.says("projectClose t2", { reply: "projectClosed", project: { ...project, slug: "t2" }, ended: [], all_ended: true });
+    expect(at.asked).toEqual(["projectClose t1", "projectClose t2", "projectClose t3"]);
+    await at.refuses("projectClose t3", "permission denied");
+    expect(await loop).toEqual({
+      succeeded: ["t1", "t2"],
+      words: "Closed 2 of 3 threads. Billing was not closed: permission denied",
+      leftHost: false,
+    });
+    expect(pending()).toEqual([]);
+  });
+
+  it("aborts a sequential parent loop silently if the host changes mid-loop", async () => {
+    const at = host();
+    drawn(at.bridge, true);
+    let loop!: ReturnType<typeof runParentAct>;
+    act(() => {
+      loop = runParentAct(
+        acts,
+        [
+          { slug: "t1", label: "Main" },
+          { slug: "t2", label: "Billing" },
+        ],
+        "archive",
+      );
+    });
+    expect(at.asked).toEqual(["projectArchive t1"]);
+    drawn(at.bridge, true, undefined, "far:2:h2");
+    await at.says("projectArchive t1", { reply: "projectArchived", project: { ...project, slug: "t1", archived: true } });
+    expect(await loop).toEqual({ succeeded: [], words: null, leftHost: true });
+    expect(at.asked).toEqual(["projectArchive t1"]);
   });
 });

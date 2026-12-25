@@ -106,10 +106,12 @@ impl Harness for Pi {
 
     /// By `pi --help`: the options that say which session it is to be in, or that none is
     /// kept.
-    fn names_a_conversation(&self, own_args: &[String]) -> bool {
-        const NAMING: &[&str] =
-            &["-c", "--continue", "-r", "--resume", "--session", "--session-id", "--fork", "--no-session"];
-        crate::any_option(own_args, NAMING)
+    fn conversation_flags(&self) -> crate::pick::ConversationFlags {
+        crate::pick::ConversationFlags {
+            named: &["--session", "--session-id", "--fork"],
+            flags: &["-c", "--continue", "-r", "--resume", "--no-session"],
+            ..Default::default()
+        }
     }
 
     /// `--model` (with `--provider`, or `provider/id`, and a thinking level after a colon),

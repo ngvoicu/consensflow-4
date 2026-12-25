@@ -4,6 +4,7 @@ use cf_proto::{
     RoutineSchedule, RoutineWeekday,
 };
 use rusqlite::Connection;
+use std::collections::{BTreeMap, HashMap};
 
 fn member<'a>(project_id: i64, name: &'a str, role: MemberRole, pass: &'a str) -> NewMember<'a> {
     NewMember {
@@ -312,7 +313,12 @@ fn a_project_keeps_its_short_name_and_folder_when_it_is_renamed_and_described() 
     let now = ledger.project(project.id).unwrap().unwrap();
     assert_eq!(
         now,
-        Project { name: "The demo".to_owned(), description: Some("what it is for".to_owned()), ..project.clone() }
+        Project {
+            name: "The demo".to_owned(),
+            workspace_name: "The demo".to_owned(),
+            description: Some("what it is for".to_owned()),
+            ..project.clone()
+        }
     );
     // Found by its short name as before, and listed with what it has now.
     assert_eq!(ledger.project_by_slug("demo").unwrap(), Some(now.clone()));
@@ -394,7 +400,7 @@ fn a_row_written_after_its_terminal_was_marked_ended_by_a_host_is_marked_too() {
 fn fresh_database_uses_the_current_schema_and_reopens_without_rewriting_rows() {
     let tmp = tempfile::tempdir().unwrap();
     let path = tmp.path().join("board.sqlite3");
-    assert_eq!(SCHEMA_VERSION, 52);
+    assert_eq!(SCHEMA_VERSION, 53);
     assert!(inspect_readonly(&path).is_err());
     assert!(!path.exists());
     let store = Ledger::open(&path).unwrap();
@@ -403,7 +409,7 @@ fn fresh_database_uses_the_current_schema_and_reopens_without_rewriting_rows() {
     drop(store);
     for generation in 2..=3 {
         let health = inspect_readonly(&path).unwrap();
-        assert_eq!((health.schema_version, health.expected_schema_version), (52, 52));
+        assert_eq!((health.schema_version, health.expected_schema_version), (SCHEMA_VERSION, SCHEMA_VERSION));
         assert!(health.integrity_ok, "{}", health.integrity_detail);
         let store = Ledger::open(&path).unwrap();
         assert_eq!(store.host_open(), generation);
@@ -417,7 +423,7 @@ fn fresh_database_uses_the_current_schema_and_reopens_without_rewriting_rows() {
 #[test]
 fn incompatible_database_versions_are_rejected_without_changing_the_file_or_its_wal() {
     let tmp = tempfile::tempdir().unwrap();
-    for version in [0, 21, 46, 47, 48, 49, 50, 51, 53, 99] {
+    for version in [0, 21, 46, 47, 48, 49, 50, 51, 52, 54, 99] {
         for wal in [false, true] {
             let path = tmp.path().join(format!("board-{version}-{wal}.sqlite3"));
             let conn = Connection::open(&path).unwrap();
@@ -438,10 +444,10 @@ fn incompatible_database_versions_are_rejected_without_changing_the_file_or_its_
             for open in [Ledger::open, Ledger::open_beside_its_host] {
                 let error = open(&path).err().expect("opened an incompatible database");
                 if version < SCHEMA_VERSION {
-                    assert!(matches!(error, LedgerError::Older { found, known: 52 } if found == version));
+                    assert!(matches!(error, LedgerError::Older { found, known: SCHEMA_VERSION } if found == version));
                     assert!(error.to_string().contains("board.sqlite3"), "{error}");
                 } else {
-                    assert!(matches!(error, LedgerError::Newer { found, known: 52 } if found == version));
+                    assert!(matches!(error, LedgerError::Newer { found, known: SCHEMA_VERSION } if found == version));
                 }
                 assert!(contents() == before, "changed schema {version} database or WAL (wal={wal})");
             }
@@ -450,44 +456,90 @@ fn incompatible_database_versions_are_rejected_without_changing_the_file_or_its_
 }
 
 #[test]
-fn layouts_48_to_50_upgrade_once_and_preserve_every_existing_row() {
-    let external =
-        "INSERT INTO external_sessions (member_id, harness, session_id, created_at) VALUES (2, 'pi', 'theirs', 1);";
-    let round =
-        "INSERT INTO consensus_rounds (id, project_id, number, title, question, state, created_at_ms, updated_at_ms)
-                    VALUES (7, 1, 1, 'Store', 'Which?', 'active', 1, 1);
-                 INSERT INTO consensus_participants (round_id, member_id, role, status, updated_at_ms)
-                    VALUES (7, 2, 'targeted', 'answered', 1);
-                 INSERT INTO consensus_entries (round_id, version, member_id, kind, body, created_at_ms)
-                    VALUES (7, 1, 2, 'position', 'SQLite.', 1);";
-    let layouts = [
-        (48, include_str!("../tests/fixtures/layout-48.sql"), String::new()),
-        (49, include_str!("../tests/fixtures/layout-49.sql"), external.to_owned()),
-        (50, include_str!("../tests/fixtures/layout-50.sql"), format!("{external}{round}")),
+fn every_layout_from_46_upgrades_once_and_keeps_every_row() {
+    // What each layout was the first to hold.
+    let added_in = [
+        (49, "INSERT INTO external_sessions (member_id, harness, session_id, created_at) VALUES (2, 'pi', 'theirs', 1);"),
+        (
+            50,
+            "INSERT INTO consensus_rounds (id, project_id, number, title, question, state, created_at_ms, updated_at_ms)
+                VALUES (7, 1, 1, 'Store', 'Which?', 'active', 1, 1);
+             INSERT INTO consensus_participants (round_id, member_id, role, status, updated_at_ms)
+                VALUES (7, 2, 'targeted', 'answered', 1);
+             INSERT INTO consensus_entries (round_id, version, member_id, kind, body, created_at_ms)
+                VALUES (7, 1, 2, 'position', 'SQLite.', 1);",
+        ),
+        (
+            51,
+            "INSERT INTO project_routines
+                (id, project_id, name, prompt, weekdays, times, timezone, timeout_min, next_run_at_ms, created_at_ms,
+                 updated_at_ms) VALUES (3, 1, 'Morning', 'What?', 1, '[\"08:00\"]', 'UTC', 45, 900, 5, 6);
+             INSERT INTO project_routine_members VALUES (3, 2);
+             INSERT INTO project_routine_runs (id, routine_id, slot_at_ms, state, coordinated, started_at_ms, ended_at_ms)
+                VALUES (1, 3, 50, 'missed', 0, 60, 60);",
+        ),
+        (
+            52,
+            "INSERT INTO project_routines
+                (id, project_id, name, prompt, weekdays, times, timezone, timeout_min, enabled, created_at_ms,
+                 updated_at_ms) VALUES (4, 1, 'By hand', 'And?', 0, '[]', '', 45, 0, 7, 8);
+             INSERT INTO project_routine_members VALUES (4, 2);",
+        ),
     ];
-    for (from, layout, only_there) in layouts {
+    for from in 46..SCHEMA_VERSION {
         let tmp = tempfile::tempdir().unwrap();
         let path = tmp.path().join("board.sqlite3");
         let conn = Connection::open(&path).unwrap();
-        conn.execute_batch(layout).unwrap();
+        conn.execute_batch(layout_sql(from)).unwrap();
+        // The ids of the projects leave a gap, and two share a folder and a name.
         conn.execute_batch(
-            "INSERT INTO projects (id, slug, name, dir, created_at_ms) VALUES (1, 'one', 'One', '/one', 1);
-             INSERT INTO members (id, project_id, name, role, harness, args, pass, created_at_ms, roles) VALUES
-                (1, 1, 'chief', 'chief', 'pi', '[]', 'p-1', 1, '[\"chief\"]'),
-                (2, 1, 'c1', 'counsel', 'pi', '[]', 'p-2', 1, '[\"counsel\"]');
+            "INSERT INTO projects (id, slug, name, dir, created_at_ms) VALUES
+                (1, 'one', 'One', '/one', 1), (5, 'one-2', 'One', '/one', 2);
+             INSERT INTO members (id, project_id, name, role, harness, args, pass, created_at_ms, roles, tier) VALUES
+                (1, 1, 'chief', 'chief', 'pi', '[]', 'p-1', 1, '[\"chief\"]', NULL),
+                (2, 1, 'c1', 'counsel', 'pi', '[]', 'p-2', 1, '[\"counsel\"]', NULL),
+                (3, 1, 'w1', 'worker', 'pi', '[]', 'p-3', 1, '[\"worker\"]', 'standard'),
+                (4, 5, 'chief', 'chief', 'pi', '[]', 'p-4', 1, '[\"chief\"]', NULL);
              INSERT INTO conversations (member_id, task_id, harness, name) VALUES (1, 0, 'pi', 'kept');
+             INSERT INTO tasks (id, project_id, title, brief, state, assignee, created_at_ms, updated_at_ms, given_by)
+                VALUES (1, 1, 'Done', 'b', 'finished', 3, 1, 1, 1), (2, 1, 'Dropped', 'b', 'cancelled', NULL, 1, 1, 0);
+             INSERT INTO messages (id, project_id, to_member, from_member, task_id, kind, body, created_at_ms) VALUES
+                (1, 1, 3, 1, 1, 'task', 'T-1: Done', 1), (2, 5, 4, NULL, NULL, 'note', 'For the other', 2);
+             INSERT INTO project_memory (id, project_id, seq, author_id, author_name, author_role, created_at_ms, origin,
+                scope, source_task_id, kind, topic, summary, supersedes_id) VALUES
+                (1, 1, 1, 3, 'w1', 'worker', 1, 'finish', 'task', 1, 'finding', 'change', 'Old', NULL),
+                (2, 1, 2, 1, 'chief', 'chief', 2, 'save', 'project', NULL, 'decision', 'choice', 'New', 1),
+                (3, 5, 1, 4, 'chief', 'chief', 3, 'save', 'project', NULL, 'decision', 'choice', 'Theirs', NULL);
+             INSERT INTO project_specs (id, project_id, slug, title, created_at_ms, updated_at_ms)
+                VALUES (1, 1, 'store', 'Store', 1, 1);
+             INSERT INTO spec_criteria (spec_id, seq, text, updated_at_ms) VALUES (1, 1, 'It holds', 1);
+             INSERT INTO spec_task_links (spec_id, task_id) VALUES (1, 1);
+             INSERT INTO spec_memory_links (spec_id, memory_id) VALUES (1, 2);
              INSERT INTO projects (id, slug, name, dir, created_at_ms, archived_at_ms)
-                VALUES (2, 'two', 'Two', '/two', 1, 9);",
+                VALUES (6, 'two', 'Two', '/two', 1, 9);",
         )
         .unwrap();
-        conn.execute_batch(&only_there).unwrap();
+        for (_, rows) in added_in.iter().filter(|(layout, _)| *layout <= from) {
+            conn.execute_batch(rows).unwrap();
+        }
         conn.pragma_update(None, "user_version", from).unwrap();
         let before = rows_of(&conn);
-        let tables: Vec<&String> = before.iter().map(|(table, _)| table).collect();
         drop(conn);
         assert!(matches!(Ledger::open_beside_its_host(&path), Err(LedgerError::Older { found, .. }) if found == from));
         for _ in 0..2 {
             let ledger = Ledger::open(&path).unwrap();
+            if from < 51 {
+                // An archived project was closed as it was archived; of an open one nothing is known.
+                let closed: Vec<_> = ledger.projects().unwrap().iter().map(|project| project.closed_at_ms).collect();
+                assert_eq!(closed, [None, None, Some(9)], "{from}");
+            }
+            // Projects of one folder and name stay apart: each has a workspace of its own.
+            let said: Vec<_> = ledger.projects().unwrap().iter().map(|p| (p.workspace_id, p.said())).collect();
+            assert_eq!(said, [(1, "One".to_owned()), (5, "One".to_owned()), (6, "Two".to_owned())], "{from}");
+            // Every round there was is the Coordinator's.
+            let active = ledger.consensus_round_active_of(1, ConsensusOrigin::Manual).unwrap();
+            assert_eq!(active.map(|round| round.id), (from >= 50).then_some(7));
+            assert_upgraded_whole(&ledger.conn(), &before, from);
             for member in ledger.members(1).unwrap() {
                 assert!(!member.is_consensus_coordinator && !member.in_consensus, "{member:?}");
             }
@@ -500,33 +552,8 @@ fn layouts_48_to_50_upgrade_once_and_preserve_every_existing_row() {
                 let marked = ledger.exec(&format!("UPDATE members SET {mark} = 1 WHERE id = ?1"), [id]);
                 assert!(marked.is_err(), "{from}: {id} {mark}");
             }
-            // An archived project was closed as it was archived; of an open one nothing is known.
-            let closed: Vec<_> = ledger.projects().unwrap().iter().map(|project| project.closed_at_ms).collect();
-            assert_eq!(closed, [None, Some(9)]);
-            // Every round there was is the Coordinator's.
-            let active = ledger.consensus_round_active_of(1, ConsensusOrigin::Manual).unwrap();
-            assert_eq!(active.map(|round| round.id), (from == 50).then_some(7));
-            let conn = ledger.conn();
-            assert_eq!(conn.query_row("PRAGMA user_version", [], |row| row.get::<_, i64>(0)).unwrap(), 52);
-            assert_eq!(layout_of(&conn), layout_of(&Ledger::in_memory().unwrap().conn()), "{from} -> 52");
-            assert!(!conn.prepare("PRAGMA foreign_key_check").unwrap().exists([]).unwrap());
-            let mut after = rows_of(&conn);
-            // The tables added since hold nothing, and the columns added since come after the others.
-            after.retain(|(table, rows)| {
-                let was_there = tables.contains(&table);
-                assert!(was_there || rows.is_empty(), "{table}");
-                was_there
-            });
-            for ((_, rows), (_, were)) in after.iter_mut().zip(&before) {
-                rows.iter_mut().zip(were).for_each(|(row, was)| row.truncate(was.len()));
-            }
-            assert_eq!(after, before, "{from} -> 52");
         }
-        let backups: Vec<_> = std::fs::read_dir(tmp.path())
-            .unwrap()
-            .map(|e| e.unwrap().path())
-            .filter(|p| p.file_name().unwrap().to_string_lossy().starts_with("board.sqlite3.pre-52-"))
-            .collect();
+        let backups = backups_in(tmp.path());
         assert_eq!(backups.len(), 1);
         assert_eq!(inspect_readonly(&backups[0]).unwrap().schema_version, from);
         assert_eq!(rows_of(&Connection::open(&backups[0]).unwrap()), before);
@@ -541,7 +568,7 @@ fn layout_51_upgrades_with_its_routines_and_takes_one_on_demand() {
     let tmp = tempfile::tempdir().unwrap();
     let path = tmp.path().join("board.sqlite3");
     let conn = Connection::open(&path).unwrap();
-    conn.execute_batch(include_str!("../tests/fixtures/layout-51.sql")).unwrap();
+    conn.execute_batch(layout_sql(51)).unwrap();
     conn.execute_batch(
         "INSERT INTO projects (id, slug, name, dir, created_at_ms) VALUES (1, 'one', 'One', '/one', 1);
          INSERT INTO members (id, project_id, name, role, harness, args, pass, created_at_ms, roles) VALUES
@@ -573,12 +600,7 @@ fn layout_51_upgrades_with_its_routines_and_takes_one_on_demand() {
     drop(conn);
 
     let store = Ledger::open(&path).unwrap();
-    {
-        let conn = store.conn();
-        assert_eq!(rows_of(&conn), before);
-        assert_eq!(layout_of(&conn), layout_of(&Ledger::in_memory().unwrap().conn()));
-        assert!(!conn.prepare("PRAGMA foreign_key_check").unwrap().exists([]).unwrap());
-    }
+    assert_upgraded_whole(&store.conn(), &before, 51);
     let [morning, evening]: [Routine; 2] = store.routines(1).unwrap().try_into().unwrap();
     assert_eq!((morning.id, &morning.settings.members, morning.next_run_at_ms), (3, &vec![1, 2], Some(900)));
     assert_eq!(morning.settings.schedule.days, [RoutineWeekday::Monday, RoutineWeekday::Sunday]);
@@ -704,7 +726,7 @@ fn a_layout_47_board_is_upgraded_with_its_leads_and_their_messages_deleted() {
     {
         let conn = Connection::open(&path).unwrap();
         conn.pragma_update(None, "journal_mode", "WAL").unwrap();
-        conn.execute_batch(include_str!("../tests/fixtures/layout-47.sql")).unwrap();
+        conn.execute_batch(layout_sql(47)).unwrap();
         conn.execute_batch(
             "INSERT INTO projects (id, slug, name, dir, created_at_ms) VALUES (1, 'one', 'One', '/one', 1);
              INSERT INTO members (id, project_id, name, role, harness, args, pass, created_at_ms, tier, roles) VALUES
@@ -733,10 +755,10 @@ fn a_layout_47_board_is_upgraded_with_its_leads_and_their_messages_deleted() {
 
     let store = Ledger::open(&path).unwrap();
     let conn = store.conn();
-    assert_eq!(conn.query_row("PRAGMA user_version", [], |row| row.get::<_, i64>(0)).unwrap(), 52);
+    assert_eq!(conn.query_row("PRAGMA user_version", [], |row| row.get::<_, i64>(0)).unwrap(), SCHEMA_VERSION);
     assert!(!conn.prepare("PRAGMA foreign_key_check").unwrap().exists([]).unwrap());
     let fresh = Ledger::in_memory().unwrap();
-    assert_eq!(layout_of(&conn), layout_of(&fresh.conn()), "upgraded 47 -> 52 DDL must match fresh layout 52");
+    assert_eq!(layout_of(&conn), layout_of(&fresh.conn()), "upgraded 47 DDL must match a fresh store's");
     let count = |sql: &str| conn.query_row(sql, [], |row| row.get::<_, i64>(0)).unwrap();
     assert_eq!(count("SELECT COUNT(*) FROM members WHERE role = 'lead'"), 0);
     assert_eq!(count("SELECT COUNT(*) FROM messages"), 1);
@@ -759,13 +781,9 @@ fn a_layout_47_board_is_upgraded_with_its_leads_and_their_messages_deleted() {
     assert_eq!((held.state, held.assignee), (TaskState::Backlog, None));
     assert_eq!(store.messages_of(1).unwrap().len(), 1);
 
-    let backups: Vec<_> = std::fs::read_dir(tmp.path())
-        .unwrap()
-        .filter_map(|entry| entry.ok().map(|e| e.file_name().to_string_lossy().into_owned()))
-        .filter(|name| name.starts_with("board.sqlite3.pre-52-"))
-        .collect();
+    let backups = backups_in(tmp.path());
     assert_eq!(backups.len(), 1, "{backups:?}");
-    let backup = Connection::open(tmp.path().join(&backups[0])).unwrap();
+    let backup = Connection::open(&backups[0]).unwrap();
     assert_eq!(backup.query_row("PRAGMA user_version", [], |row| row.get::<_, i64>(0)).unwrap(), 47);
     assert_eq!(backup.query_row("SELECT COUNT(*) FROM members", [], |row| row.get::<_, i64>(0)).unwrap(), 4);
     drop(store);
@@ -773,13 +791,13 @@ fn a_layout_47_board_is_upgraded_with_its_leads_and_their_messages_deleted() {
 }
 
 #[test]
-fn a_layout_46_board_upgrades_through_every_layout_to_52_with_backup_blocks_and_exact_schema_objects() {
+fn a_layout_46_board_upgrades_through_every_layout_with_backup_blocks_and_exact_schema_objects() {
     let tmp = tempfile::tempdir().unwrap();
     let path = tmp.path().join("board.sqlite3");
     {
         let conn = Connection::open(&path).unwrap();
         conn.pragma_update(None, "journal_mode", "WAL").unwrap();
-        conn.execute_batch(include_str!("../tests/fixtures/layout-46.sql")).unwrap();
+        conn.execute_batch(layout_sql(46)).unwrap();
         conn.execute_batch(
             "INSERT INTO projects (id, slug, name, dir, created_at_ms) VALUES (1, 'one', 'One', '/one', 1);
              INSERT INTO members (id, project_id, name, role, harness, args, pass, created_at_ms, tier, roles, backup_of) VALUES
@@ -833,18 +851,11 @@ fn a_layout_46_board_upgrades_through_every_layout_to_52_with_backup_blocks_and_
 
     let store = Ledger::open(&path).unwrap();
     let conn = store.conn();
-    assert_eq!(conn.query_row("PRAGMA user_version", [], |row| row.get::<_, i64>(0)).unwrap(), 52);
+    assert_eq!(conn.query_row("PRAGMA user_version", [], |row| row.get::<_, i64>(0)).unwrap(), SCHEMA_VERSION);
     assert!(!conn.prepare("PRAGMA foreign_key_check").unwrap().exists([]).unwrap());
     assert_eq!(conn.query_row("PRAGMA integrity_check", [], |r| r.get::<_, String>(0)).unwrap(), "ok");
-    let normalize_ddl = |ddl: Vec<String>| -> Vec<String> {
-        ddl.into_iter().map(|s| s.replace(" ,", ",").replace(" )", ")").replace("( ", "(")).collect()
-    };
     let fresh = Ledger::in_memory().unwrap();
-    assert_eq!(
-        normalize_ddl(layout_of(&conn)),
-        normalize_ddl(layout_of(&fresh.conn())),
-        "upgraded 46 -> 52 DDL must match fresh layout 52"
-    );
+    assert_eq!(layout_of(&conn), layout_of(&fresh.conn()), "upgraded 46 DDL must match a fresh store's");
     let count = |sql: &str| conn.query_row(sql, [], |row| row.get::<_, i64>(0)).unwrap();
     assert_eq!(count("SELECT COUNT(*) FROM members WHERE role = 'lead'"), 0);
     assert_eq!(count("SELECT COUNT(*) FROM members WHERE name IN ('w1-b', 'ad1-b') AND left_at_ms IS NOT NULL"), 2);
@@ -867,9 +878,9 @@ fn a_layout_46_board_upgrades_through_every_layout_to_52_with_backup_blocks_and_
         ]
     );
     // Worker refusal and Chief standing refusal became active member_blocks incidents; backup's task was cancelled cleanly.
-    let block = store.member_block(4).unwrap().expect("worker block preserved across 46 -> 52");
+    let block = store.member_block(4).unwrap().expect("worker block preserved across the upgrade");
     assert_eq!((block.task_id, block.provider_reset_ms), (Some(4), Some(9000)));
-    let chief_block = store.member_block(1).unwrap().expect("chief standing block preserved across 46 -> 52");
+    let chief_block = store.member_block(1).unwrap().expect("chief standing block preserved across the upgrade");
     assert_eq!((chief_block.task_id, chief_block.told), (None, true));
     assert_eq!(store.task(1).unwrap().unwrap().state, TaskState::Finished);
     assert_eq!(store.task(2).unwrap().unwrap().state, TaskState::Finished);
@@ -878,18 +889,14 @@ fn a_layout_46_board_upgrades_through_every_layout_to_52_with_backup_blocks_and_
     assert_eq!(store.specs_list(1, None).unwrap().len(), 1);
     assert_eq!(store.memory_current_for_project(1, 10).unwrap().len(), 1);
 
-    // Backup file captured pre-52 layout 46 intact.
-    let backups: Vec<_> = std::fs::read_dir(tmp.path())
-        .unwrap()
-        .filter_map(|entry| entry.ok().map(|e| e.file_name().to_string_lossy().into_owned()))
-        .filter(|name| name.starts_with("board.sqlite3.pre-52-"))
-        .collect();
+    // The copy made before the upgrade holds layout 46 intact.
+    let backups = backups_in(tmp.path());
     assert_eq!(backups.len(), 1, "{backups:?}");
-    let backup = Connection::open(tmp.path().join(&backups[0])).unwrap();
+    let backup = Connection::open(&backups[0]).unwrap();
     assert_eq!(backup.query_row("PRAGMA user_version", [], |row| row.get::<_, i64>(0)).unwrap(), 46);
     assert_eq!(backup.query_row("SELECT COUNT(*) FROM members", [], |row| row.get::<_, i64>(0)).unwrap(), 8);
     drop(store);
-    assert!(Ledger::open(&path).is_ok(), "a second open of the upgraded 46 -> 52 board");
+    assert!(Ledger::open(&path).is_ok(), "a second open of the upgraded 46 board");
 }
 
 #[test]
@@ -899,7 +906,7 @@ fn a_layout_46_board_with_backup_of_chief_fails_without_modifying_the_database_o
     {
         let conn = Connection::open(&path).unwrap();
         conn.pragma_update(None, "journal_mode", "WAL").unwrap();
-        conn.execute_batch(include_str!("../tests/fixtures/layout-46.sql")).unwrap();
+        conn.execute_batch(layout_sql(46)).unwrap();
         conn.execute_batch(
             "INSERT INTO projects (id, slug, name, dir, created_at_ms) VALUES (1, 'one', 'One', '/one', 1);
              INSERT INTO members (id, project_id, name, role, harness, args, pass, created_at_ms, tier, roles, backup_of) VALUES
@@ -913,11 +920,7 @@ fn a_layout_46_board_with_backup_of_chief_fails_without_modifying_the_database_o
     let err = Ledger::open(&path).err().expect("backup of chief must fail upgrade");
     assert!(err.to_string().contains("chief"), "{err}");
     assert_eq!(std::fs::read(&path).unwrap(), before, "failed upgrade must leave database file untouched");
-    let leftovers: Vec<_> = std::fs::read_dir(tmp.path())
-        .unwrap()
-        .filter_map(|e| e.ok().map(|e| e.file_name().to_string_lossy().into_owned()))
-        .filter(|name| name.starts_with("board.sqlite3.pre-52-"))
-        .collect();
+    let leftovers = backups_in(tmp.path());
     assert!(leftovers.is_empty(), "failed upgrade must not leave backup behind: {leftovers:?}");
 }
 
@@ -929,7 +932,7 @@ fn departed_backup_keeps_its_own_role_when_primary_is_rehired_as_lead_counsel_or
         {
             let conn = Connection::open(&path).unwrap();
             conn.pragma_update(None, "journal_mode", "WAL").unwrap();
-            conn.execute_batch(include_str!("../tests/fixtures/layout-46.sql")).unwrap();
+            conn.execute_batch(layout_sql(46)).unwrap();
             conn.execute_batch(
                 "INSERT INTO projects (id, slug, name, dir, created_at_ms) VALUES (1, 'one', 'One', '/one', 1);
                  INSERT INTO members (id, project_id, name, role, harness, args, pass, created_at_ms, tier, roles, backup_of, left_at_ms) VALUES
@@ -974,11 +977,7 @@ fn upgrade_to_48_repairs_stranded_queued_and_waiting_worker_tasks_and_finalizes_
         {
             let conn = Connection::open(&path).unwrap();
             conn.pragma_update(None, "journal_mode", "WAL").unwrap();
-            if from_version == 46 {
-                conn.execute_batch(include_str!("../tests/fixtures/layout-46.sql")).unwrap();
-            } else {
-                conn.execute_batch(include_str!("../tests/fixtures/layout-47.sql")).unwrap();
-            }
+            conn.execute_batch(layout_sql(from_version)).unwrap();
             conn.execute_batch(
                 "INSERT INTO projects (id, slug, name, dir, created_at_ms) VALUES (1, 'one', 'One', '/one', 1);
                  INSERT INTO members (id, project_id, name, role, harness, args, pass, created_at_ms, tier, roles) VALUES
@@ -1047,16 +1046,7 @@ fn corrupt_or_incomplete_layouts_and_vacuum_failure_leave_db_and_wal_untouched()
         let conn = Connection::open(path).unwrap();
         conn.pragma_update(None, "journal_mode", "WAL").unwrap();
         conn.set_db_config(rusqlite::config::DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, true).unwrap();
-        conn.execute_batch(match from {
-            46 => include_str!("../tests/fixtures/layout-46.sql"),
-            47 => include_str!("../tests/fixtures/layout-47.sql"),
-            48 => include_str!("../tests/fixtures/layout-48.sql"),
-            49 => include_str!("../tests/fixtures/layout-49.sql"),
-            50 => include_str!("../tests/fixtures/layout-50.sql"),
-            51 => include_str!("../tests/fixtures/layout-51.sql"),
-            _ => unreachable!(),
-        })
-        .unwrap();
+        conn.execute_batch(layout_sql(from)).unwrap();
         conn.execute_batch(extra_sql).unwrap();
         conn.pragma_update(None, "user_version", from).unwrap();
     };
@@ -1265,19 +1255,26 @@ fn quota_holds_mixed_wakes_expiry_and_exact_durations() {
 
 /// Compare the complete schema, including constraints, across reopens.
 fn layout_of(conn: &Connection) -> Vec<String> {
+    let said = |sql: String| {
+        let line = sql.split_whitespace().collect::<Vec<_>>().join(" ");
+        line.replace(" ,", ",").replace(" )", ")").replace("( ", "(")
+    };
     conn.prepare("SELECT sql FROM sqlite_schema WHERE sql IS NOT NULL ORDER BY type, name")
         .unwrap()
-        .query_map([], |row| row.get::<_, String>(0))
+        .query_map([], |row| row.get(0).map(said))
         .unwrap()
-        .map(|sql| sql.unwrap().split_whitespace().collect::<Vec<_>>().join(" "))
+        .map(Result::unwrap)
         .collect()
 }
 
+/// The rows of each table, each by the names of its columns.
+type Rows = BTreeMap<String, Vec<BTreeMap<String, rusqlite::types::Value>>>;
+
 /// Every row of every table, the store's counters (`sqlite_sequence`) with them, in rowid order:
 /// all but `host_generation`, which each open moves on.
-fn rows_of(conn: &Connection) -> Vec<(String, Vec<Vec<rusqlite::types::Value>>)> {
+fn rows_of(conn: &Connection) -> Rows {
     let tables: Vec<String> = conn
-        .prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name != 'host_generation' ORDER BY name")
+        .prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name != 'host_generation'")
         .unwrap()
         .query_map([], |row| row.get(0))
         .unwrap()
@@ -1287,15 +1284,67 @@ fn rows_of(conn: &Connection) -> Vec<(String, Vec<Vec<rusqlite::types::Value>>)>
         .into_iter()
         .map(|table| {
             let mut rows = conn.prepare(&format!("SELECT * FROM {table} ORDER BY rowid")).unwrap();
-            let width = rows.column_count();
+            let columns: Vec<String> = rows.column_names().into_iter().map(str::to_owned).collect();
             let rows = rows
-                .query_map([], |row| (0..width).map(|at| row.get(at)).collect())
+                .query_map([], |row| columns.iter().map(|name| Ok((name.clone(), row.get(name.as_str())?))).collect())
                 .unwrap()
                 .map(Result::unwrap)
                 .collect();
             (table, rows)
         })
         .collect()
+}
+
+/// The schema of a store as the build of that layout made it.
+fn layout_sql(layout: i64) -> &'static str {
+    match layout {
+        46 => include_str!("../tests/fixtures/layout-46.sql"),
+        47 => include_str!("../tests/fixtures/layout-47.sql"),
+        48 => include_str!("../tests/fixtures/layout-48.sql"),
+        49 => include_str!("../tests/fixtures/layout-49.sql"),
+        50 => include_str!("../tests/fixtures/layout-50.sql"),
+        51 => include_str!("../tests/fixtures/layout-51.sql"),
+        52 => include_str!("../tests/fixtures/layout-52.sql"),
+        _ => unreachable!("no fixture of layout {layout}"),
+    }
+}
+
+/// The copies an upgrade to the current layout made beside `board.sqlite3` in `dir`.
+fn backups_in(dir: &std::path::Path) -> Vec<std::path::PathBuf> {
+    let named = format!("board.sqlite3.pre-{SCHEMA_VERSION}-");
+    let files = std::fs::read_dir(dir).unwrap().map(|entry| entry.unwrap().path());
+    files.filter(|path| path.file_name().unwrap().to_string_lossy().starts_with(&named)).collect()
+}
+
+/// Holds an upgraded store to a new one's schema and to the rows it had: every one is there with its
+/// values, and beside them is only a workspace for each project, of its id and name.
+fn assert_upgraded_whole(conn: &Connection, before: &Rows, from: i64) {
+    assert_eq!(conn.query_row("PRAGMA user_version", [], |row| row.get::<_, i64>(0)).unwrap(), SCHEMA_VERSION);
+    assert_eq!(layout_of(conn), layout_of(&Ledger::in_memory().unwrap().conn()), "from {from}");
+    assert!(!conn.prepare("PRAGMA foreign_key_check").unwrap().exists([]).unwrap(), "from {from}");
+    let mut after = rows_of(conn);
+    let workspaces = after.remove("workspaces").unwrap();
+    assert_eq!(workspaces.len(), after["projects"].len(), "from {from}");
+    for (workspace, project) in workspaces.iter().zip(&after["projects"]) {
+        assert_eq!((&workspace["id"], &workspace["name"]), (&project["id"], &project["name"]), "from {from}");
+        assert_eq!(project["workspace_id"], project["id"], "from {from}");
+        assert_eq!(project["forked_from_id"], rusqlite::types::Value::Null, "from {from}");
+    }
+    // Copying nothing into a new table gives it a counter at 0: no id was given out.
+    let counters = after.get_mut("sqlite_sequence").unwrap();
+    counters.retain(|counter| counter["seq"] != rusqlite::types::Value::Integer(0));
+    for (table, rows) in &mut after {
+        let were = before.get(table).map(Vec::as_slice).unwrap_or_default();
+        assert_eq!(rows.len(), were.len(), "from {from}: {table}");
+        for (row, was) in rows.iter_mut().zip(were) {
+            row.retain(|column, _| was.contains_key(column));
+            let kept: BTreeMap<_, _> = was.clone().into_iter().filter(|(column, _)| row.contains_key(column)).collect();
+            assert_eq!(*row, kept, "from {from}: {table}");
+        }
+    }
+    for (table, were) in before {
+        assert!(after.contains_key(table) || were.is_empty(), "from {from}: {table} went with its rows");
+    }
 }
 
 #[test]
@@ -1996,6 +2045,7 @@ fn removing_a_project_and_deleting_a_task_scan_no_table_and_build_no_autoindex()
     // Every statement `Ledger::project_remove` runs, verbatim, plus a single task delete.
     let statements = [
         "DELETE FROM project_specs WHERE project_id = ?1",
+        "DELETE FROM project_routines WHERE project_id = ?1",
         "DELETE FROM consensus_rounds WHERE project_id = ?1",
         "UPDATE project_memory SET supersedes_id = NULL WHERE project_id = ?1",
         "DELETE FROM project_memory WHERE project_id = ?1",
@@ -2006,6 +2056,7 @@ fn removing_a_project_and_deleting_a_task_scan_no_table_and_build_no_autoindex()
         "DELETE FROM tasks WHERE project_id = ?1",
         "DELETE FROM members WHERE project_id = ?1",
         "DELETE FROM projects WHERE id = ?1",
+        "DELETE FROM workspaces WHERE id = ?1 AND NOT EXISTS (SELECT 1 FROM projects WHERE workspace_id = ?1)",
         "DELETE FROM tasks WHERE id = ?1",
     ];
     for statement in statements {
@@ -2263,7 +2314,6 @@ fn role_rules(role: MemberRole, text: &str) -> cf_proto::RoleRules {
 /// opened again, empty blocks left out of the row, and read back in canonical form.
 #[test]
 fn global_rules_read_empty_until_written_and_back_in_role_order() {
-    assert_eq!(crate::schema::SCHEMA_VERSION, 52);
     let tmp = tempfile::tempdir().unwrap();
     let path = tmp.path().join("board.sqlite3");
     {
@@ -3233,7 +3283,6 @@ fn legacy_advisor_rows_reopen_without_rewrite_and_pool_in_slots_and_holds() {
     let path = tmp.path().join("board.sqlite3");
     {
         let store = Ledger::open(&path).unwrap();
-        assert_eq!(SCHEMA_VERSION, 52);
         let project = store.project_add("demo", "Demo", "/demo", 1).unwrap();
         store
             .member_add(
@@ -3768,7 +3817,6 @@ fn mixed_architect_advisor_store_reopens_every_row_and_state_as_written() {
     };
 
     let store = Ledger::open(&path).unwrap();
-    assert_eq!(SCHEMA_VERSION, 52);
     let members = store.all_members_in_project(project_id).unwrap();
     assert_eq!(members, written.0);
     for member in &members {
@@ -4682,8 +4730,6 @@ fn quota_thresholds_are_sorted_independent_and_persistent_on_schema_50() {
     }
     let store = Ledger::open(&path).unwrap();
     assert_eq!(store.quota_thresholds().unwrap(), [home, work]);
-    assert_eq!(SCHEMA_VERSION, 52);
-    assert_eq!(store.conn().query_row("PRAGMA user_version", [], |row| row.get::<_, i64>(0)).unwrap(), 52);
 }
 
 #[test]
@@ -5356,11 +5402,10 @@ fn project_memory_ids_are_never_reused_after_project_deletion_and_reopen() {
 
     let seed_two_projects = |path: &std::path::Path| {
         let store = Ledger::open(path).unwrap();
+        store.project_add("p1", "P1", "/tmp/p1", 100).unwrap();
+        store.project_add("p2", "P2", "/tmp/p2", 101).unwrap();
         store.conn().execute_batch(
-            "INSERT INTO projects (id, slug, name, dir, created_at_ms) VALUES
-               (1, 'p1', 'P1', '/tmp/p1', 100),
-               (2, 'p2', 'P2', '/tmp/p2', 101);
-             INSERT INTO project_memory (
+            "INSERT INTO project_memory (
                project_id, seq, author_id, author_name, author_role, created_at_ms,
                origin, scope, source_task_id, kind, topic, summary, limitation, basis
              ) VALUES
@@ -7123,4 +7168,306 @@ fn a_search_takes_upper_and_lower_case_as_the_same() {
         store.consensus_round_update(&closed, 9).unwrap();
         assert_eq!(find("închisă"), [3]);
     }
+}
+
+#[test]
+fn a_project_has_a_workspace_of_its_name_which_threads_join_and_the_last_one_takes_with_it() {
+    let store = Ledger::in_memory().unwrap();
+    let workspaces = || -> Vec<(i64, String)> {
+        store.many("SELECT id, name FROM workspaces ORDER BY id", [], |row| Ok(Ok((row.get(0)?, row.get(1)?)))).unwrap()
+    };
+    let said = |id: i64| store.project(id).unwrap().unwrap().said();
+    store.project_add("other", "Other", "/work", 1).unwrap();
+    let main = store.project_add("app", "App", "/work", 2).unwrap();
+    assert_eq!((main.workspace_name.as_str(), &main.forked_from), ("App", &None));
+    // A project of one thread has one name.
+    store.project_rename(main.id, "Site").unwrap();
+    assert_eq!((workspaces()[1].1.as_str(), said(main.id).as_str()), ("Site", "Site"));
+
+    let thread =
+        |slug, name, source| store.project_add_in_workspace(main.workspace_id, source, slug, name, "/work", 3).unwrap();
+    let billing = thread("site-billing", "Billing", None);
+    let fork = thread("site-fork", "Fork", Some(billing.id));
+    assert_eq!((billing.forked_from.as_deref(), fork.forked_from.as_deref()), (None, Some("site-billing")));
+    assert_eq!((billing.workspace_id, billing.said().as_str()), (main.workspace_id, "Site / Billing"));
+    assert_eq!(store.project(fork.id).unwrap(), Some(fork.clone()));
+    assert_eq!(workspaces().len(), 2, "a thread makes no workspace");
+
+    // With threads beside it, a thread is renamed alone; the workspace takes along those of its name.
+    store.project_rename(billing.id, "Money").unwrap();
+    assert_eq!(said(billing.id), "Site / Money");
+    assert_eq!(store.workspace_rename(main.workspace_id, "Shop").unwrap(), [main.id, billing.id, fork.id]);
+    assert_eq!([main.id, billing.id, fork.id].map(said), ["Shop", "Shop / Money", "Shop / Fork"]);
+    assert_eq!(said(1), "Other");
+    assert_eq!(store.workspace_rename(99, "Nobody's").unwrap(), Vec::<i64>::new());
+
+    // Any thread can go, the first and a fork's source too. The last takes the workspace with it.
+    store.project_remove(main.id).unwrap();
+    store.project_remove(billing.id).unwrap();
+    assert_eq!(store.project(fork.id).unwrap().unwrap().forked_from, None);
+    assert_eq!(said(fork.id), "Shop / Fork");
+    store.project_rename(fork.id, "Alone").unwrap();
+    assert_eq!(workspaces(), [(1, "Other".to_owned()), (main.workspace_id, "Alone".to_owned())]);
+    store.project_remove(fork.id).unwrap();
+    assert_eq!(workspaces(), [(1, "Other".to_owned())]);
+    assert!(store.project_add_in_workspace(main.workspace_id, None, "late", "Late", "/work", 4).is_err());
+}
+
+/// Two threads of one workspace: a source with a history in its memory, specs and routines, and the
+/// fork made of it. Another project comes first, so that no id is the same as a number.
+fn a_forked_thread(store: &Ledger) -> (Project, Project) {
+    use cf_proto::{
+        MemoryBasis, MemoryKind, MemoryLimitation, MemoryOrigin, MemoryScope, MemoryTopic, NativeSpecPriority,
+        NativeSpecStatus,
+    };
+    let remember = |project_id: i64, author: Option<i64>, task: Option<i64>, supersedes_id: Option<i64>| {
+        let summary = format!("by {author:?} on {task:?} for {supersedes_id:?}");
+        store
+            .memory_add(&NewMemoryRecord {
+                project_id,
+                author_id: author,
+                author_name: "w1",
+                author_role: "worker",
+                created_at_ms: 20,
+                origin: MemoryOrigin::Save,
+                scope: if task.is_some() { MemoryScope::Task } else { MemoryScope::Project },
+                source_task_id: task,
+                kind: MemoryKind::Finding,
+                topic: MemoryTopic::Risk,
+                summary: Some(&summary),
+                limitation: MemoryLimitation::Partial,
+                basis: MemoryBasis::Observed,
+                task_outcome: task.map(|_| TaskOutcome::Success),
+                attempt: None,
+                verdict: None,
+                supersedes_id,
+            })
+            .unwrap()
+    };
+    let spec = |project_id: i64, slug: &str, status| {
+        store
+            .spec_create(&NewProjectSpec {
+                project_id,
+                slug,
+                title: slug,
+                status,
+                priority: NativeSpecPriority::High,
+                objective: "It holds",
+                body_md: "# Body",
+                milestones_json: "[]",
+                criteria: &["First", "Second"].map(|text| SpecCriterionInputRow { seq: None, text: text.to_owned() }),
+                now_ms: 25,
+            })
+            .unwrap()
+            .id
+    };
+    let other = store.project_add("other", "Other", "/work", 1).unwrap().id;
+    remember(other, None, None, None);
+    spec(other, "store", NativeSpecStatus::Active);
+
+    let source = store.project_add("app", "App", "/work", 2).unwrap();
+    let hire = |project_id: i64, name: &str, role| {
+        store.member_add(&member(project_id, name, role, &format!("p-{project_id}-{name}")), 3).unwrap().id
+    };
+    let [w1, c1, c2] = [("w1", MemberRole::Worker), ("c1", MemberRole::Counsel), ("c2", MemberRole::Counsel)]
+        .map(|(name, role)| hire(source.id, name, role));
+    let [linked, cancelled, deleted, loose] =
+        ["Linked", "Cancelled", "Deleted", "Loose"].map(|title| store.task_add(source.id, title, "", 4).unwrap().id);
+    let gone = remember(source.id, Some(w1), None, None);
+    let old = remember(source.id, Some(w1), Some(linked), None);
+    remember(source.id, Some(w1), Some(linked), Some(old.id));
+    let by_hand = remember(source.id, None, None, None);
+    remember(source.id, Some(w1), Some(cancelled), None);
+    let of_deleted = remember(source.id, Some(w1), Some(deleted), None);
+    let withdrawn = remember(source.id, Some(w1), Some(linked), None);
+    let both = remember(source.id, Some(w1), Some(linked), None);
+    remember(source.id, Some(w1), Some(loose), None);
+    store.memory_withdraw(source.id, withdrawn.id, 30, "chief", "chief").unwrap();
+    // The numbers have a gap.
+    store.exec("DELETE FROM project_memory WHERE id = ?1", [gone.id]).unwrap();
+
+    let active = spec(source.id, "store", NativeSpecStatus::Active);
+    spec(source.id, "resting", NativeSpecStatus::Paused);
+    store.spec_criterion_set_accepted(source.id, active, 1, true, Some("chief"), 31).unwrap();
+    for task in [linked, cancelled, deleted] {
+        store.spec_link_task(source.id, active, task).unwrap();
+    }
+    for record in [&by_hand, &of_deleted, &both] {
+        store.spec_link_memory(source.id, active, record.seq).unwrap();
+    }
+    for task in [cancelled, deleted] {
+        store.task_set_state(task, TaskState::Cancelled, 32).unwrap();
+    }
+    store.task_delete(deleted, 33).unwrap();
+
+    store.routine_add(source.id, &a_routine(&[c1, c2]), Some(100), 5).unwrap();
+    let mut paused = store.routine_add(source.id, &a_routine(&[c2]), Some(100), 5).unwrap();
+    paused.settings.enabled = false;
+    paused.next_run_at_ms = None;
+    paused.paused_reason = Some("@c2 left".to_owned());
+    store.routine_update(&paused, 6).unwrap();
+    let by_hand = RoutineSettings {
+        schedule: RoutineSchedule::on_demand(),
+        enabled: false,
+        coordinated: true,
+        ..a_routine(&[c1])
+    };
+    let by_hand = store.routine_add(source.id, &by_hand, None, 5).unwrap();
+    store.routine_run_add(&a_run(by_hand.id, None, None), 7).unwrap();
+    store.member_leave(c2, 8).unwrap();
+
+    let fork =
+        store.project_add_in_workspace(source.workspace_id, Some(source.id), "app-fork", "Fork", "/work", 40).unwrap();
+    let members =
+        HashMap::from([(w1, hire(fork.id, "w1", MemberRole::Worker)), (c1, hire(fork.id, "c1", MemberRole::Counsel))]);
+    store.memory_clone_project(source.id, fork.id).unwrap();
+    store.specs_clone_project(source.id, fork.id).unwrap();
+    store.routines_clone_project(source.id, fork.id, &members, 41).unwrap();
+    (source, fork)
+}
+
+/// The memory of a project as it reads, without the ids, authors and tasks that are the thread's own.
+fn memory_read(store: &Ledger, project_id: i64) -> Vec<MemoryRecord> {
+    let own = |record: MemoryRecord| MemoryRecord {
+        id: 0,
+        project_id: 0,
+        author_id: None,
+        source_task_id: None,
+        supersedes_id: None,
+        ..record
+    };
+    store.memory_list_project(project_id).unwrap().into_iter().map(own).collect()
+}
+
+/// Its specs as they read: each with its criteria and the numbers of the memory it shows.
+fn specs_read(store: &Ledger, project_id: i64) -> Vec<(ProjectSpec, Vec<SpecCriterion>, Vec<i64>)> {
+    let specs = store.specs_list(project_id, None).unwrap().into_iter();
+    specs
+        .map(|spec| {
+            let criteria = store.spec_criteria_list(project_id, spec.id).unwrap().into_iter();
+            let shown = store.spec_current_memory(project_id, spec.id).unwrap();
+            (
+                ProjectSpec { id: 0, project_id: 0, ..spec },
+                criteria.map(|criterion| SpecCriterion { id: 0, spec_id: 0, ..criterion }).collect(),
+                shown.iter().map(|entry| entry.record.seq).collect(),
+            )
+        })
+        .collect()
+}
+
+#[test]
+fn a_fork_reads_the_memory_and_specs_its_source_does_under_the_same_numbers() {
+    let store = Ledger::in_memory().unwrap();
+    let (source, fork) = a_forked_thread(&store);
+    let memory = memory_read(&store, fork.id);
+    assert_eq!(memory, memory_read(&store, source.id));
+    let mut numbers: Vec<_> = memory.iter().map(|record| record.seq).collect();
+    numbers.sort_unstable();
+    assert_eq!(numbers, [2, 3, 4, 5, 6, 7, 8, 9]);
+    let entry = |seq| store.memory_get_by_seq(fork.id, seq).unwrap().unwrap();
+    assert_eq!((entry(2).superseded_by_seq, entry(3).supersedes_seq), (Some(3), Some(2)));
+    assert_eq!(entry(3).supersedes_id, Some(entry(2).id), "the fork's own M-2");
+    assert_eq!([5, 6, 8].map(|seq| entry(seq).source_task_cancelled), [true, true, false]);
+    assert_eq!(entry(7).withdrawn_by_name.as_deref(), Some("chief"));
+    let current = |id| store.memory_current_for_project(id, 20).unwrap().iter().map(|m| m.seq).collect::<Vec<_>>();
+    assert_eq!(current(fork.id), current(source.id));
+
+    let specs = specs_read(&store, fork.id);
+    assert_eq!(specs, specs_read(&store, source.id));
+    let (store_spec, criteria, shown) = specs.iter().find(|(spec, ..)| spec.slug == "store").unwrap();
+    assert_eq!((store_spec.body_md.as_str(), criteria[0].accepted, criteria[1].accepted), ("# Body", true, false));
+    // What its tasks' memory was is linked by hand, once; that of a cancelled task never shows.
+    assert_eq!(*shown, [3, 4, 8]);
+    let id = store.spec_get_by_slug(fork.id, "store").unwrap().unwrap().id;
+    let links = store.spec_current_memory(fork.id, id).unwrap();
+    assert!(links.iter().all(|entry| entry.explicit_link && entry.via_task_id.is_none()), "{links:?}");
+    assert!(store.spec_task_ids(fork.id, id).unwrap().is_empty());
+    assert!(!store.spec_memory_seqs(fork.id, id).unwrap().contains(&5));
+
+    // A second copy into it is refused whole.
+    let rows = rows_of(&store.conn());
+    assert!(store.memory_clone_project(source.id, fork.id).is_err());
+    assert!(store.specs_clone_project(source.id, fork.id).is_err());
+    assert_eq!(rows_of(&store.conn()), rows);
+}
+
+#[test]
+fn a_forks_routines_are_off_and_ask_the_members_it_has() {
+    let store = Ledger::in_memory().unwrap();
+    let (source, fork) = a_forked_thread(&store);
+    let c1 = store.member_by_name(fork.id, "c1").unwrap().unwrap().id;
+    let [morning, paused, by_hand]: [Routine; 3] = store.routines(fork.id).unwrap().try_into().unwrap();
+    let off = |members: &[i64]| RoutineSettings { enabled: false, ..a_routine(members) };
+    assert_eq!(morning.settings, off(&[c1]), "the one that left is not asked");
+    assert_eq!(paused.settings, off(&[]));
+    let on_demand = RoutineSettings { schedule: RoutineSchedule::on_demand(), coordinated: true, ..off(&[c1]) };
+    assert_eq!(by_hand.settings, on_demand);
+    for routine in [&morning, &paused, &by_hand] {
+        assert_eq!((routine.next_run_at_ms, &routine.paused_reason), (None, &None));
+        assert_eq!(store.routine_last_run(routine.id).unwrap(), None);
+    }
+    // Only the source's runs by itself, as before.
+    let scheduled = store.routines_scheduled().unwrap();
+    assert_eq!(scheduled.iter().map(|routine| routine.project_id).collect::<Vec<_>>(), [source.id]);
+}
+
+/// No row of a thread names one of another, but for what it was forked from: so its source can be
+/// removed, and nothing of the fork goes with it.
+#[test]
+fn removing_the_source_leaves_its_fork_whole() {
+    let store = Ledger::in_memory().unwrap();
+    let (source, fork) = a_forked_thread(&store);
+    let read = || (memory_read(&store, fork.id), specs_read(&store, fork.id), store.routines(fork.id).unwrap());
+    let before = read();
+    assert_eq!((before.0.len(), before.1.len(), before.2.len()), (8, 2, 3));
+    for crossing in [
+        "SELECT 1 FROM project_memory AS m JOIN members AS other ON other.id = m.author_id
+         WHERE other.project_id != m.project_id",
+        "SELECT 1 FROM project_memory AS m JOIN tasks AS other ON other.id = m.source_task_id
+         WHERE other.project_id != m.project_id",
+        "SELECT 1 FROM project_memory AS m JOIN project_memory AS other ON other.id = m.supersedes_id
+         WHERE other.project_id != m.project_id",
+        "SELECT 1 FROM spec_memory_links AS l JOIN project_specs AS s ON s.id = l.spec_id
+         JOIN project_memory AS other ON other.id = l.memory_id WHERE other.project_id != s.project_id",
+        "SELECT 1 FROM spec_task_links AS l JOIN project_specs AS s ON s.id = l.spec_id
+         JOIN tasks AS other ON other.id = l.task_id WHERE other.project_id != s.project_id",
+        "SELECT 1 FROM project_routine_members AS asked JOIN project_routines AS r ON r.id = asked.routine_id
+         JOIN members AS other ON other.id = asked.member_id WHERE other.project_id != r.project_id",
+    ] {
+        assert!(!store.conn().prepare(crossing).unwrap().exists([]).unwrap(), "{crossing}");
+    }
+
+    store.project_remove(source.id).unwrap();
+    assert_eq!(read(), before);
+    assert_eq!(store.project(fork.id).unwrap(), Some(Project { forked_from: None, ..fork.clone() }));
+    assert!(!store.conn().prepare("PRAGMA foreign_key_check").unwrap().exists([]).unwrap());
+
+    store.project_remove(fork.id).unwrap();
+    let left = rows_of(&store.conn());
+    assert_eq!(["projects", "workspaces", "project_memory", "project_specs"].map(|table| left[table].len()), [1; 4]);
+    assert!(left["project_routines"].is_empty() && left["members"].is_empty());
+}
+
+#[test]
+fn a_switch_replaces_the_unread_hand_over_of_a_switch_and_leaves_that_of_a_fork() {
+    let store = Ledger::in_memory().unwrap();
+    let project = store.project_add("demo", "Demo", "/work", 1).unwrap().id;
+    let chief = store.member_add(&member(project, "chief", MemberRole::Chief, "p-1"), 1).unwrap().id;
+    let hand_over = |subject_member_id| {
+        let new = NewMessage {
+            project_id: project,
+            to: Party::Member(chief),
+            from: Party::Board,
+            task_id: None,
+            kind: MessageKind::Handover,
+            body: "Where it stands",
+            reply_to: None,
+            subject_member_id,
+        };
+        store.message_add(&new, 2).unwrap().id
+    };
+    let (of_a_fork, of_a_switch) = (hand_over(None), hand_over(Some(chief)));
+    store.handovers_supersede(chief).unwrap();
+    assert_eq!(store.unread_for_member(chief).unwrap().iter().map(|m| m.id).collect::<Vec<_>>(), [of_a_fork]);
+    assert!(store.message(of_a_switch).unwrap().unwrap().withheld.is_some());
 }

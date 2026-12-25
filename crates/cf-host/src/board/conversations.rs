@@ -113,6 +113,22 @@ impl BoardRuntime {
         self.copy_said(&left);
     }
 
+    /// Before a fork, copies what was just said in its source's standing terminals, off the turn, so
+    /// that the hand-overs of the new thread hold it. Gives what its Chief is told of the source's
+    /// specs. Any other call copies nothing.
+    pub(super) fn capture_for_fork(&self, caller: &Caller, project: Option<&str>, call: &BoardCall) -> Option<String> {
+        if !matches!(call, BoardCall::ProjectThreadStart { fork: true, .. }) {
+            return None;
+        }
+        let source = self.project_for(caller, project).ok().filter(|source| !source.archived)?;
+        let mut standing = self.board.ledger().members(source.id).ok()?;
+        standing.retain(Member::standing);
+        let said: Vec<_> = standing.iter().filter_map(|member| self.active_copy(PaneKey::own(member.id))).collect();
+        self.copy_said(&said);
+        let chief = standing.iter().find(|member| member.role == MemberRole::Chief)?;
+        self.active_specs_for_handover(chief.id)
+    }
+
     pub(super) fn copy_standing_soon(self: &Arc<Self>, member_id: i64) {
         if let Some(copy) = self.active_copy(PaneKey::own(member_id)) {
             self.copy_scheduled(vec![copy], None);

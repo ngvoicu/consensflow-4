@@ -6,7 +6,7 @@ use rusqlite::Row;
 use crate::{LedgerError, Member, Message, Party, Project, Route, Task};
 
 /// The store's layout as this code reads and writes it, made whole when the store is new.
-pub const SCHEMA_VERSION: i64 = 52;
+pub const SCHEMA_VERSION: i64 = 53;
 
 pub(crate) const SCHEMA: &str = concat!("
 -- A project: a folder the person added. Its short name names it to cf4 and never changes;
@@ -539,7 +539,7 @@ CREATE TABLE spec_memory_links (
 );
 CREATE INDEX spec_memory_links_by_memory ON spec_memory_links (memory_id);
 ", include_str!("../upgrades/49.sql"), include_str!("../upgrades/50.sql"), include_str!("../upgrades/51.sql"),
-    include_str!("../upgrades/52.sql"));
+    include_str!("../upgrades/52.sql"), include_str!("../upgrades/53.sql"));
 
 /// In `conversations.task_id` and `reminders.task_id`: the member's own, not a task's. Tasks are
 /// numbered from 1.
@@ -548,9 +548,12 @@ pub(crate) const NO_TASK: i64 = 0;
 /// In `tasks.given_by`: the person, who is not a member. Members are numbered from 1.
 pub(crate) const THE_PERSON: i64 = 0;
 
+/// Read `FROM projects`, by that name: the last two look up its workspace and the thread it was forked from.
 pub(crate) const PROJECT_COLS: &str =
     "id, slug, name, dir, description, specs_on, specs_folder, specs_variant, archived_at_ms, created_at_ms, \
-     auto_quota_recovery, closed_at_ms";
+     auto_quota_recovery, closed_at_ms, workspace_id, \
+     (SELECT workspace.name FROM workspaces AS workspace WHERE workspace.id = projects.workspace_id), \
+     (SELECT source.slug FROM projects AS source WHERE source.id = projects.forked_from_id)";
 pub(crate) const MEMBER_COLS: &str = "id, project_id, name, role, harness, model, args, pass, stopped, tier, effort, \
      model_name, roles, left_at_ms, is_consensus_coordinator, in_consensus";
 pub(crate) const TASK_COLS: &str =
@@ -707,6 +710,9 @@ pub(crate) fn project_row(row: &Row<'_>) -> rusqlite::Result<Project> {
         created_at_ms: from_ms(row.get(9)?),
         auto_quota_recovery: row.get(10)?,
         closed_at_ms: row.get::<_, Option<i64>>(11)?.map(from_ms),
+        workspace_id: row.get(12)?,
+        workspace_name: row.get(13)?,
+        forked_from: row.get(14)?,
     })
 }
 

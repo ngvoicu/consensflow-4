@@ -23,8 +23,9 @@ import {
   formatRunsOn,
   type MemberDraft,
   nextCounselName,
-  projectsInFolder,
+  parentPeersInFolder,
   projectsNamed,
+  projectTitle,
   sessionIdProblem,
   SLOT_INSTANCES_MOST,
   SLOT_ROLES,
@@ -100,7 +101,8 @@ export function ProjectSettingsDialog({
   const { harnesses, problem: harnessProblem } = useHarnesses(bridge);
   const models = useModels(bridge, harnesses);
   const project = board.project;
-  const sameFolderPeers = projectsInFolder(projects, project.dir, project.slug);
+  const sameFolderPeers = parentPeersInFolder(projects, project);
+  const projectHeading = projectTitle(projects, project);
   const order = (member: MemberView) =>
     member.role === "chief"
       ? 0
@@ -604,7 +606,7 @@ export function ProjectSettingsDialog({
         <div className="dialog-header">
           <h2 id="project-settings-title">Project settings</h2>
           <p className="dialog-help">
-            {project.name} · {project.dir} (right-click the project in the sidebar to rename or describe).
+            {projectHeading} · {project.dir} (right-click the project in the sidebar to rename or describe).
           </p>
           {sameFolderPeers.length > 0 ? (
             <p className="dialog-help shared-folder-note" role="note">

@@ -41,8 +41,8 @@ impl Harness for Seen {
         self.real.global_settings(env)
     }
 
-    fn names_a_conversation(&self, own_args: &[String]) -> bool {
-        self.real.names_a_conversation(own_args)
+    fn conversation_flags(&self) -> cf_harness::pick::ConversationFlags {
+        self.real.conversation_flags()
     }
 
     fn working_line_is_title(&self) -> bool {

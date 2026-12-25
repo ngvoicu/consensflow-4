@@ -258,8 +258,12 @@ impl Harness for Devin {
     }
 
     /// By `devin --help` (3000.16.11): the options that say which conversation it is to be in.
-    fn names_a_conversation(&self, own_args: &[String]) -> bool {
-        crate::any_option(own_args, &["-r", "--resume", "-c", "--continue"])
+    fn conversation_flags(&self) -> crate::pick::ConversationFlags {
+        crate::pick::ConversationFlags {
+            named: &["-r", "--resume"],
+            flags: &["-c", "--continue"],
+            ..Default::default()
+        }
     }
 
     fn id(&self) -> &'static str {

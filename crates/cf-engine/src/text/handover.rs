@@ -80,6 +80,14 @@ pub struct Handover<'a> {
     pub outgoing_transcript_missing: bool,
 }
 
+/// What the user asked, as a hand-over quotes it, with the short acknowledgment that came after it.
+fn quoted(request: &str, follow_up: Option<&str>) -> String {
+    match follow_up {
+        Some(ack) => format!("\"{request}\" (followed by \"{ack}\")"),
+        None => format!("\"{request}\""),
+    }
+}
+
 /// First message of a Chief's or Counsel's new session after the user's Switch.
 pub fn handover_body(h: &Handover<'_>) -> String {
     let (who, whose, earlier) = match h.role {
@@ -150,17 +158,11 @@ pub fn handover_body(h: &Handover<'_>) -> String {
     }
     if let Some(words) = &h.last_words {
         let not_yet = if words.answered { "" } else { ", not answered on the board" };
-        let principal = "The user's";
-        match words.follow_up {
-            Some(ack) => out.push_str(&format!(
-                "\n{principal} last substantive message to {earlier} on the board{not_yet}: \"{}\" (followed by \"{ack}\")\n",
-                words.request
-            )),
-            None => out.push_str(&format!(
-                "\n{principal} last message to {earlier} on the board{not_yet}: \"{}\"\n",
-                words.request
-            )),
-        }
+        let substantive = if words.follow_up.is_some() { "substantive " } else { "" };
+        out.push_str(&format!(
+            "\nThe user's last {substantive}message to {earlier} on the board{not_yet}: {}\n",
+            quoted(words.request, words.follow_up)
+        ));
     }
     if let Some(term) = &h.recent_terminal {
         if term.request.is_some() || term.last_reply.is_some() {
@@ -169,12 +171,8 @@ pub fn handover_body(h: &Handover<'_>) -> String {
             );
             if let Some(req) = term.request {
                 let status = if term.unanswered { " (no reply recorded after this)" } else { "" };
-                match term.follow_up {
-                    Some(ack) => out.push_str(&format!(
-                        "- Last substantive user message{status}: \"{req}\" (followed by \"{ack}\")\n"
-                    )),
-                    None => out.push_str(&format!("- Last user message{status}: \"{req}\"\n")),
-                }
+                let substantive = if term.follow_up.is_some() { "substantive " } else { "" };
+                out.push_str(&format!("- Last {substantive}user message{status}: {}\n", quoted(req, term.follow_up)));
             }
             if let Some(reply) = term.last_reply {
                 out.push_str(&format!("- Last reply from earlier session: \"{reply}\"\n"));
@@ -204,5 +202,78 @@ pub fn handover_body(h: &Handover<'_>) -> String {
     out.push_str(
         "\nReview the current board state and recent context above. Consult earlier history and relevant specifications as needed to understand the current objectives, previous decisions and ongoing work, then continue from where the previous session left off.",
     );
+    out
+}
+
+/// What a member of a forked thread is told of the thread its own was forked from.
+pub struct ForkHandover<'a> {
+    pub role: MemberRole,
+    pub name: &'a str,
+    pub is_consensus_coordinator: bool,
+    /// The thread it was forked from, by project and thread.
+    pub source: &'a str,
+    /// When it was forked.
+    pub at: &'a str,
+    /// What the user and the member it was copied from said last there: never another member's words.
+    pub last_words: Option<BoardWords<'a>>,
+    pub recent_terminal: Option<RecentTerminal<'a>>,
+    /// The specs active there, for the Chief.
+    pub active_specs: Option<&'a str>,
+    /// What was open on the board there, for the Chief.
+    pub open: &'a [String],
+}
+
+/// First message of a Chief, Counsel or Consensus Coordinator in a forked thread: where it is, and what
+/// was said and open in the thread it was forked from, as past record. Nothing in it is work to begin.
+pub fn fork_handover_body(h: &ForkHandover<'_>) -> String {
+    let (who, waits) = match h.role {
+        MemberRole::Chief => ("the Chief".to_owned(), "Wait for what the user asks of this thread."),
+        MemberRole::Counsel if h.is_consensus_coordinator => {
+            (format!("the Consensus Coordinator @{}", h.name), "Wait until you are asked.")
+        }
+        MemberRole::Counsel => (format!("Counsel @{}", h.name), "Wait until you are asked."),
+        _ => unreachable!("only standing members are handed a fork"),
+    };
+    let mut out = format!(
+        "You are {who} of a new thread, forked from \"{}\" at {}. It is a board of its own in the same folder. The team, \
+         project memory, specs and routines (turned off) were copied as they were then; tasks and messages were not.\n\n\
+         The other thread goes on with its own Chief and tasks and may change files in this folder at any time. Do not \
+         start, continue or report its work here unless the user asks for it. T-<n> and m-<n> named below, or in copied \
+         specs and memory, are that thread's and cannot be opened here.\n\n\
+         Past record from that thread, for reference only:\n",
+        h.source, h.at
+    );
+    if let Some(words) = &h.last_words {
+        let not_yet = if words.answered { "" } else { " (not answered there)" };
+        out.push_str(&format!(
+            "- The user's last message to you on its board{not_yet}: {}\n",
+            quoted(words.request, words.follow_up)
+        ));
+    }
+    if let Some(term) = &h.recent_terminal {
+        if let Some(request) = term.request {
+            let not_yet = if term.unanswered { " (no reply recorded yet)" } else { "" };
+            out.push_str(&format!(
+                "- The user's last request in your terminal there{not_yet}: {}\n",
+                quoted(request, term.follow_up)
+            ));
+        }
+        if let Some(reply) = term.last_reply {
+            out.push_str(&format!("- Your last reply there: \"{reply}\"\n"));
+        }
+    }
+    if h.last_words.is_none() && h.recent_terminal.is_none() {
+        out.push_str("- Nothing the user and you said there is recorded.\n");
+    }
+    if let Some(specs) = h.active_specs.map(str::trim).filter(|specs| !specs.is_empty()) {
+        out.push_str(&format!("\nActive specs when it was forked:\n{specs}\n"));
+    }
+    if !h.open.is_empty() {
+        out.push_str("\nOpen there when it was forked:\n");
+        for line in h.open {
+            out.push_str(&format!("- {line}\n"));
+        }
+    }
+    out.push_str(&format!("\n{waits}"));
     out
 }

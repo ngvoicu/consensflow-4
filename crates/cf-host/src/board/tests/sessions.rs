@@ -107,7 +107,8 @@ async fn a_fresh_switch_writes_no_handover_and_starts_its_running_pane_again_at_
                     kind,
                     body,
                     reply_to: None,
-                    subject_member_id: None,
+                    // As a Switch writes one: about its member.
+                    subject_member_id: (kind == cf_proto::MessageKind::Handover).then_some(chief.id),
                 },
                 2_000,
             )

@@ -426,6 +426,237 @@ button:disabled { opacity: .45; cursor: default; }
   text-transform: uppercase;
   color: var(--muted);
 }
+/* Multi-thread parent project card and indented thread rows on a 1px vertical rail.
+   Uses `.project-threads` and `.project-thread` (never `.thread*`, which belongs to task discussion). */
+.project-parent {
+  flex: none;
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  border: 1px solid var(--line-soft);
+  border-radius: 9px;
+  background: rgba(255, 255, 255, .02);
+}
+.project-parent:hover, .project-parent:focus-within { position: relative; z-index: 2; }
+/* Folded over the thread currently shown: lights the parent head, like Archived fold. */
+.project-parent[data-current="true"] {
+  border-color: rgba(167, 139, 250, .45);
+  background: linear-gradient(90deg, rgba(124, 58, 237, .18), transparent 80%), var(--panel);
+}
+.project-parent-head {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  min-width: 0;
+  padding: 5px 5px 5px 6px;
+  border-radius: 8px;
+}
+.project-parent-head:hover { background: rgba(255, 255, 255, .03); }
+.project-parent-toggle {
+  flex: 1 1 auto;
+  min-width: 0;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  min-height: 24px;
+  padding: 2px 4px;
+  border: 0;
+  border-radius: 5px;
+  background: transparent;
+  color: var(--text);
+  text-align: left;
+  cursor: pointer;
+}
+.project-parent-toggle .icon {
+  flex: none;
+  width: 12px;
+  height: 12px;
+  color: var(--muted);
+  transition: transform .15s;
+}
+.project-parent-toggle[aria-expanded="true"] .icon { transform: rotate(90deg); }
+.project-parent-toggle:hover .icon { color: var(--text); }
+.project-parent[data-current="true"] .project-parent-toggle { color: var(--text); }
+.project-parent[data-current="true"] .project-parent-toggle .icon { color: var(--violet); }
+.project-group[data-group="archived"] .project-parent:not([data-current="true"], :hover, :focus-within) .project-parent-name {
+  color: var(--muted);
+}
+.project-parent-name {
+  flex: 1 1 auto;
+  min-width: 0;
+  font-size: 13px;
+  font-weight: 600;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.project-parent-badge,
+.project-thread-count {
+  flex: none;
+  min-width: 17px;
+  padding: 0 5px;
+  border-radius: 999px;
+  background: var(--amber);
+  color: var(--ink);
+  font: 600 10.5px/16px var(--mono);
+  font-variant-numeric: tabular-nums;
+  text-align: center;
+}
+.project-parent-head .project-parent-add {
+  flex: none;
+  width: 24px;
+  height: 24px;
+  border-radius: 6px;
+  border-color: transparent;
+}
+.project-parent-head .project-parent-add .icon { width: 13px; height: 13px; }
+.project-parent-head .project-parent-add:hover:not(:disabled) { background: var(--panel-raised); border-color: var(--line); }
+@media (hover: hover) and (pointer: fine) {
+  .project-parent-head { padding-right: 11px; }
+  .project-parent-head:hover,
+  .project-parent-head:focus-within { padding-right: 5px; }
+  .project-parent-head .project-parent-add {
+    width: 0;
+    min-width: 0;
+    margin-left: -4px;
+    border-width: 0;
+    opacity: 0;
+    overflow: hidden;
+    transition: opacity .12s ease;
+  }
+  .project-parent-head:hover .project-parent-add,
+  .project-parent-head:focus-within .project-parent-add,
+  .project-parent-head .project-parent-add:focus-visible {
+    width: 24px;
+    margin-left: 0;
+    border-width: 1px;
+    opacity: 1;
+    overflow: visible;
+  }
+}
+.project-parent-head .icon-button[data-tip]:is(:hover, :focus-visible)::after {
+  top: auto;
+  bottom: calc(100% + 6px);
+  left: auto;
+  right: 0;
+  z-index: 10;
+}
+.project-parent-head[data-tip-side="below"] .icon-button[data-tip]:is(:hover, :focus-visible)::after {
+  top: calc(100% + 6px);
+  bottom: auto;
+}
+
+/* Nested thread list on a 1px vertical rail (indented <= 14px for the 224px panel). */
+.project-threads {
+  list-style: none;
+  margin: 0 0 6px 13px;
+  padding: 0 4px 0 8px;
+  border-left: 1px solid var(--line-soft);
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+.project.project-thread {
+  position: relative;
+  flex-direction: row;
+  align-items: center;
+  min-width: 0;
+  border: 1px solid transparent;
+  border-radius: 6px;
+  background: transparent;
+  box-shadow: none;
+}
+.project.project-thread:hover { background: var(--panel); }
+.project.project-thread[data-current="true"] {
+  border-color: rgba(167, 139, 250, .4);
+  background: rgba(124, 58, 237, .16);
+  box-shadow: none;
+}
+.project-thread-select {
+  flex: 1 1 auto;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 5px 6px;
+  text-align: left;
+}
+.project-thread-line {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+.project-thread-dot {
+  flex: none;
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+}
+.project-thread-dot[data-state="waiting"] { background: var(--amber); box-shadow: 0 0 6px rgba(252, 211, 77, .45); }
+.project-thread-dot[data-state="active"] { background: var(--violet); box-shadow: 0 0 6px var(--glow); }
+.project-thread-dot[data-state="paused"] { background: transparent; border: 1.5px solid var(--violet); }
+.project-thread-dot[data-state="closed"] { background: #52525b; }
+.project-thread-dot[data-state="archived"] { background: transparent; border: 1.5px solid #52525b; }
+.project-thread-name {
+  flex: 1 1 auto;
+  min-width: 0;
+  font-size: 12.5px;
+  font-weight: 500;
+  color: var(--text);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.project.project-thread[data-current="true"] .project-thread-name { font-weight: 600; }
+.project.project-thread[data-state="closed"]:not([data-current="true"], :hover, :focus-within) .project-thread-name,
+.project.project-thread[data-state="archived"]:not([data-current="true"], :hover, :focus-within) .project-thread-name {
+  color: var(--muted);
+}
+.project-thread-sub {
+  display: block;
+  padding-left: 13px;
+  font-size: 11px;
+  line-height: 1.3;
+  color: var(--muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.project-tools.project-thread-tools {
+  flex: none;
+  gap: 3px;
+  padding: 2px;
+  border-top: 0;
+  border-radius: 6px;
+}
+.project-tools.project-thread-tools .icon-button { width: 24px; height: 24px; border-radius: 5px; }
+.project-tools.project-thread-tools .icon { width: 13px; height: 13px; }
+@media (hover: hover) and (pointer: fine) {
+  .project-tools.project-thread-tools {
+    position: absolute;
+    right: 3px;
+    top: 50%;
+    transform: translateY(-50%);
+    background: var(--panel);
+    box-shadow: -8px 0 10px var(--panel);
+    opacity: 0;
+    pointer-events: none;
+    transition: opacity .12s ease;
+  }
+  .project.project-thread[data-current="true"] .project-tools.project-thread-tools {
+    background: #231b35;
+    box-shadow: -8px 0 10px #231b35;
+  }
+  .project.project-thread:hover .project-tools.project-thread-tools,
+  .project.project-thread:focus-within .project-tools.project-thread-tools,
+  .project-tools.project-thread-tools[data-busy="true"] {
+    opacity: 1;
+    pointer-events: auto;
+  }
+}
+
 /* A card's foot: what is done with its project, each act an icon with its name in a tip. Close
    on an active one; on a closed one Delete apart on the left, Archive and Resume together on the
    right; Restore on an archived one. */
@@ -478,6 +709,7 @@ button:disabled { opacity: .45; cursor: default; }
 }
 .project-menu button:hover, .project-menu button:focus-visible { background: var(--panel); }
 .project-menu button:focus-visible { outline-offset: -2px; }
+.project-menu-sep { margin-top: 4px; padding-top: 4px; border-top: 1px solid var(--line-soft); }
 .project-menu-danger { margin-top: 4px; padding-top: 4px; border-top: 1px solid var(--line); }
 .project-menu-danger button { color: var(--danger); }
 .projects-empty { margin: 0; color: var(--muted); padding: 6px 9px; overflow-wrap: anywhere; }

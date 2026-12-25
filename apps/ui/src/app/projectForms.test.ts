@@ -2,9 +2,9 @@ import { describe, expect, it } from "vitest";
 import type { MemberView } from "../bindings/MemberView";
 import type { ProjectView } from "../bindings/ProjectView";
 import {
-  CONTINUE_SESSION_ID_CAPABILITY, COUNSEL_CAP, draftOf, groupProjects, HIRED_AS_ADVISOR_TIP, hireCountFor, hiredAs, isMenuKey, menuItemAfter,
-  nameFromFolder, nextCounselName, nextProjectAfterArchive, placedWithin, projectSaid, projectToShow, roleGroupName, roleName, ROUTED_AS_ADVISOR_TIP,
-  routedAs, SESSION_ID_HINT, sessionIdPlaceholder, sessionIdProblem, sessionSpecsOf, SLOT_ROLES, slotRoleOf, specOf, TAKING_ROLES, TIERS,
+  CONTINUE_SESSION_ID_CAPABILITY, COUNSEL_CAP, draftOf, groupOfParent, groupProjects, hasSiblingThreads, HIRED_AS_ADVISOR_TIP, hireCountFor, hiredAs, isMenuKey, menuItemAfter,
+  nameFromFolder, nextCounselName, nextProjectAfterArchive, parentPeersInFolder, parentsNamed, parentsOf, placedWithin, PROJECT_THREADS_CAPABILITY, projectSaid, projectTitle, projectToShow, roleGroupName, roleName, ROUTED_AS_ADVISOR_TIP,
+  routedAs, SESSION_ID_HINT, sessionIdPlaceholder, sessionIdProblem, sessionSpecsOf, SLOT_ROLES, slotRoleOf, specOf, TAKING_ROLES, threadName, TIERS,
   trimmedSessionId,
 } from "./projectForms";
 import { fixtureLink } from "../host/fixture";
@@ -340,11 +340,125 @@ describe("optional Session ID helpers across all 6 harnesses", () => {
     expect(SESSION_ID_HINT).toMatch(/pre-CF4 history/i);
   });
 
-  it("advertises continue-session-id in fixtureLink", () => {
+  it("advertises continue-session-id and project-threads in fixtureLink", () => {
     const state = fixtureLink().state();
     expect(state.kind).toBe("connected");
     if (state.kind === "connected") {
       expect(state.host?.capabilities).toContain(CONTINUE_SESSION_ID_CAPABILITY);
+      expect(state.host?.capabilities).toContain(PROJECT_THREADS_CAPABILITY);
     }
+  });
+});
+
+describe("parent projects and threads helpers", () => {
+  const thread = (
+    slug: string,
+    name: string,
+    state: "active" | "paused" | "closed" | "archived",
+    dir: string,
+    workspace?: { id: number; name: string },
+  ): ProjectView => ({
+    ...listed(slug, state, dir),
+    name,
+    ...(workspace ? { workspace } : {}),
+  });
+
+  const wsPantry = { id: 1, name: "Pantry" };
+  const wsLedger = { id: 2, name: "Ledger" };
+  const pantryMain = thread("pantry", "Pantry", "active", "/work/pantry", wsPantry);
+  const pantryBilling = thread("pantry-billing", "Billing", "closed", "/work/pantry", wsPantry);
+  const pantryOld = thread("pantry-old", "Old", "archived", "/work/pantry", wsPantry);
+  const ledgerSolo = thread("ledger", "Ledger", "paused", "/work/ledger", wsLedger);
+  const kitchenOtherParent = thread("kitchen", "Kitchen", "active", "/work/pantry", { id: 3, name: "Kitchen" });
+  const legacyA = thread("legacy-a", "Legacy A", "active", "/work/legacy");
+  const legacyB = thread("legacy-b", "Legacy B", "closed", "/work/legacy");
+
+  it("groups by workspace.id in host order and keeps legacy projects without workspace as separate parents", () => {
+    const parents = parentsOf([pantryMain, ledgerSolo, pantryBilling, legacyA, legacyB]);
+    expect(parents.map((one) => ({ key: one.key, foldId: one.foldId, name: one.name, slugs: one.threads.map((t) => t.slug) }))).toEqual([
+      { key: "ws:1", foldId: "1", name: "Pantry", slugs: ["pantry", "pantry-billing"] },
+      { key: "ws:2", foldId: "2", name: "Ledger", slugs: ["ledger"] },
+      { key: "slug:legacy-a", foldId: null, name: "Legacy A", slugs: ["legacy-a"] },
+      { key: "slug:legacy-b", foldId: null, name: "Legacy B", slugs: ["legacy-b"] },
+    ]);
+  });
+
+  it("picks the liveliest non-archived thread group for a parent (Active > Paused > Closed > Archived)", () => {
+    expect(groupOfParent([pantryOld, pantryBilling, pantryMain])).toBe("active");
+    expect(groupOfParent([pantryOld, pantryBilling, ledgerSolo])).toBe("paused");
+    expect(groupOfParent([pantryOld, pantryBilling])).toBe("closed");
+    expect(groupOfParent([pantryOld])).toBe("archived");
+    // Older host that does not tell closed from paused lists paused as closed.
+    expect(groupOfParent([ledgerSolo], false)).toBe("closed");
+  });
+
+  it("labels a thread matching its workspace name as Main, and keeps distinct thread names as-is", () => {
+    expect(threadName(pantryMain)).toBe("Main");
+    expect(threadName(pantryBilling)).toBe("Billing");
+    expect(threadName(legacyA)).toBe("Legacy A");
+  });
+
+  it("formats Project / Thread for multi-thread parents and appends slug only when another parent shares the folder", () => {
+    const soloFolder = [pantryMain, pantryBilling, ledgerSolo];
+    expect(hasSiblingThreads(soloFolder, pantryMain)).toBe(true);
+    expect(hasSiblingThreads(soloFolder, ledgerSolo)).toBe(false);
+    expect(parentPeersInFolder(soloFolder, pantryMain)).toEqual([]);
+    expect(projectTitle(soloFolder, pantryMain)).toBe("Pantry / Main");
+    expect(projectTitle(soloFolder, pantryBilling)).toBe("Pantry / Billing");
+    expect(projectTitle(soloFolder, ledgerSolo)).toBe("Ledger");
+    expect(projectSaid(soloFolder, pantryMain)).toBe("Pantry / Main");
+    expect(projectSaid(soloFolder, pantryBilling)).toBe("Pantry / Billing");
+    expect(projectSaid(soloFolder, ledgerSolo)).toBe("Ledger");
+
+    // Another parent sharing /work/pantry triggers the slug suffix, while sibling threads alone never do.
+    const withOtherParent = [...soloFolder, kitchenOtherParent];
+    expect(parentPeersInFolder(withOtherParent, pantryMain).map((one) => one.slug)).toEqual(["kitchen"]);
+    expect(projectSaid(withOtherParent, pantryMain)).toBe("Pantry / Main (pantry)");
+    expect(projectSaid(withOtherParent, pantryBilling)).toBe("Pantry / Billing (pantry-billing)");
+    expect(projectSaid(withOtherParent, kitchenOtherParent)).toBe("Kitchen (kitchen)");
+
+    expect(parentsNamed(parentsOf(withOtherParent))).toBe("Pantry (2 threads), Ledger (ledger) and Kitchen (kitchen)");
+  });
+
+  it("prefers a sibling thread of the same parent when archiving one thread", () => {
+    const pantryClosed = thread("pantry-closed", "Docs", "closed", "/work/pantry", wsPantry);
+    const pantryPaused = thread("pantry-paused", "Ops", "paused", "/work/pantry", wsPantry);
+    const otherActive = thread("other", "Other", "active", "/work/other", { id: 9, name: "Other" });
+
+    // Even when another parent has an active thread, archiving one thread prefers its closed/paused sibling first.
+    expect(nextProjectAfterArchive([otherActive, pantryBilling, pantryClosed], "pantry-billing")).toBe("pantry-closed");
+    expect(nextProjectAfterArchive([otherActive, pantryBilling, pantryClosed, pantryPaused], "pantry-billing")).toBe("pantry-paused");
+    expect(nextProjectAfterArchive([otherActive, pantryMain, pantryBilling, pantryClosed], "pantry-billing")).toBe("pantry");
+    // When all siblings are archived (or archiving the whole parent), falls back to another parent's liveliest thread.
+    expect(nextProjectAfterArchive([otherActive, pantryBilling, pantryOld], "pantry-billing")).toBe("other");
+    expect(nextProjectAfterArchive([otherActive, pantryMain, pantryBilling], "pantry", ["pantry-billing"])).toBe("other");
+  });
+
+  it("preserves parent workspace name when a sole remaining thread has a different name from its workspace", () => {
+    const soleDiff = [pantryBilling, ledgerSolo];
+    expect(hasSiblingThreads(soleDiff, pantryBilling)).toBe(false);
+    expect(projectTitle(soleDiff, pantryBilling)).toBe("Pantry / Billing");
+    expect(projectSaid(soleDiff, pantryBilling)).toBe("Pantry / Billing");
+    // Sole thread matching its workspace name stays plain.
+    expect(projectTitle(soleDiff, ledgerSolo)).toBe("Ledger");
+    expect(projectSaid(soleDiff, ledgerSolo)).toBe("Ledger");
+    // Slug suffix still appears when another parent shares the folder.
+    expect(projectSaid([...soleDiff, kitchenOtherParent], pantryBilling)).toBe("Pantry / Billing (pantry-billing)");
+  });
+
+  it("prefers a remaining non-archived sibling thread in projectToShow when preferredWorkspaceId is provided", () => {
+    const otherActive = thread("other", "Other", "active", "/work/other", { id: 9, name: "Other" });
+    const pantryPaused = thread("pantry-paused", "Ops", "paused", "/work/pantry", wsPantry);
+
+    // Closed sibling wins over unrelated active project.
+    expect(projectToShow([otherActive, pantryBilling], "pantry-gone", null, wsPantry.id)).toBe("pantry-billing");
+    // Paused sibling wins over closed sibling.
+    expect(projectToShow([otherActive, pantryBilling, pantryPaused], "pantry-gone", null, wsPantry.id)).toBe("pantry-paused");
+    // Active sibling wins over paused & closed siblings.
+    expect(projectToShow([otherActive, pantryBilling, pantryPaused, pantryMain], "pantry-gone", null, wsPantry.id)).toBe("pantry");
+    // Only archived sibling left -> falls back to unrelated active project.
+    expect(projectToShow([otherActive, pantryOld], "pantry-gone", null, wsPantry.id)).toBe("other");
+    // Only archived projects left anywhere -> falls back to archived.
+    expect(projectToShow([pantryOld], "pantry-gone", null, wsPantry.id)).toBe("pantry-old");
   });
 });

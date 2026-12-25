@@ -1,6 +1,8 @@
-//! Project Routines and their runs (layout 52). When one runs, whom it asks and what comes of it are
+//! Project Routines and their runs (layouts 51 and 52). When one runs, whom it asks and what comes of it are
 //! `cf-engine`'s to say: it reads a row, changes it and writes it back inside one
 //! [`Ledger::atomic`].
+
+use std::collections::HashMap;
 
 use cf_proto::{RoutineRunState, RoutineSchedule, RoutineWeekday};
 use rusqlite::{params, Row};
@@ -174,6 +176,29 @@ impl Ledger {
             let id = self.conn().last_insert_rowid();
             self.routine_members_set(id, &settings.members)?;
             self.routine(id)?.ok_or_else(|| LedgerError::Unknown(format!("routine {id}, just written")))
+        })
+    }
+
+    /// Copies the routines of one project into another, all of them off and with no runs, so that none runs
+    /// twice. `members` holds the copy of each member by the id of its original: one with no copy is left
+    /// out of whom a routine asks.
+    pub fn routines_clone_project(
+        &self,
+        old_project_id: i64,
+        new_project_id: i64,
+        members: &HashMap<i64, i64>,
+        now_ms: u64,
+    ) -> Result<(), LedgerError> {
+        self.atomic(|| {
+            for Routine { settings, .. } in self.routines(old_project_id)? {
+                let copy = RoutineSettings {
+                    members: settings.members.iter().filter_map(|member| members.get(member).copied()).collect(),
+                    enabled: false,
+                    ..settings
+                };
+                self.routine_add(new_project_id, &copy, None, now_ms)?;
+            }
+            Ok(())
         })
     }
 

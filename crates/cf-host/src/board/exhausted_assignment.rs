@@ -189,7 +189,8 @@ impl BoardRuntime {
         if self.is_paused(project.id) {
             return Err(refused(format!(
                 "{} is paused and @{} has no live terminal; resume the project first",
-                project.name, holder.name
+                project.said(),
+                holder.name
             )));
         }
         let (proof, proven_retry) = {

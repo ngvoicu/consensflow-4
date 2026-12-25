@@ -156,6 +156,8 @@ mod tests {
                 inbox_for_you: None,
                 archived: false,
                 closed: false,
+                workspace: None,
+                forked_from: None,
             },
             members: vec![member("boss", MemberRole::Chief), member("w1", MemberRole::Worker)],
             tasks: vec![TaskView {

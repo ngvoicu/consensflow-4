@@ -417,6 +417,24 @@ pub struct Switching<'a> {
     pub had_outgoing_session: bool,
 }
 
+/// A thread the person starts beside another ([`Board::project_thread_start`]).
+#[derive(Clone, Copy)]
+pub struct ThreadStart<'a> {
+    pub name: &'a str,
+    /// What the person writes of it. The source's own is not copied.
+    pub description: Option<&'a str>,
+    /// It goes on from what the source knows: its memory, specs and routines are copied, and its Chief
+    /// and Counsels are handed over to. Otherwise it begins with the team alone.
+    pub fork: bool,
+    /// A fresh pass for each member on the source's team, in the team's order.
+    pub passes: &'a [String],
+    /// The arguments a copy of a member of the source runs with: the member's own without those that
+    /// name a conversation, as no two threads share one. Which do is the host's to tell.
+    pub args_of: &'a dyn Fn(&Member) -> Vec<String>,
+    /// The source's active specs, as [`Switching::active_specs`], for a fork's Chief.
+    pub active_specs: Option<&'a str>,
+}
+
 /// What a team member runs on: its harness, the model its launch passes, the effort and the
 /// model's listed name where they were picked from the harness's list, and the person's own
 /// arguments.

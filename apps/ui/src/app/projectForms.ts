@@ -140,14 +140,115 @@ export function sameProjectDir(a: string, b: string): boolean {
   return a.trim() !== "" && b.trim() !== "" && comparedDir(a) === comparedDir(b);
 }
 
+/** Host capability required for multi-thread projects, forking, and parent renames. */
+export const PROJECT_THREADS_CAPABILITY = "project-threads";
+
+/** A parent project grouping one or more threads under one workspace (or one legacy project). */
+export interface ParentProject {
+  /** Stable key across renders: `ws:<id>` when `workspace` is set, else `slug:<slug>`. */
+  key: string;
+  /** Persisted fold ID (`String(workspace.id)` when `workspace` is set, else `null`). */
+  foldId: string | null;
+  /** Parent project name (`workspace.name`, else the sole project's `name`). */
+  name: string;
+  /** Threads belonging to this parent, in the order the host lists them. */
+  threads: ProjectView[];
+}
+
+/** Whether two projects are threads of the same parent project. */
+export function sameParent(a: ProjectView, b: ProjectView): boolean {
+  return a.workspace !== undefined && b.workspace !== undefined ? a.workspace.id === b.workspace.id : a.slug === b.slug;
+}
+
+/**
+ * Groups projects into their parent projects by `workspace.id`, keeping the host's order of first
+ * appearance and thread order inside each parent. Without `workspace` (older hosts), each project
+ * is its own single-thread parent.
+ */
+export function parentsOf(projects: readonly ProjectView[]): ParentProject[] {
+  const byWorkspace = new Map<number, ParentProject>();
+  const out: ParentProject[] = [];
+  for (const one of projects) {
+    if (one.workspace !== undefined) {
+      const existing = byWorkspace.get(one.workspace.id);
+      if (existing) {
+        existing.threads.push(one);
+      } else {
+        const parent: ParentProject = {
+          key: `ws:${one.workspace.id}`,
+          foldId: String(one.workspace.id),
+          name: one.workspace.name,
+          threads: [one],
+        };
+        byWorkspace.set(one.workspace.id, parent);
+        out.push(parent);
+      }
+    } else {
+      out.push({
+        key: `slug:${one.slug}`,
+        foldId: null,
+        name: one.name,
+        threads: [one],
+      });
+    }
+  }
+  return out;
+}
+
+/** The thread's own label under its parent: `"Main"` when it still carries the parent's name. */
+export function threadName(one: Pick<ProjectView, "name" | "workspace">): string {
+  return one.workspace !== undefined && one.name === one.workspace.name ? "Main" : one.name;
+}
+
 /** The projects whose folder is `dir`, but for the one named `except`. */
 export function projectsInFolder(projects: readonly ProjectView[], dir: string, except?: string): ProjectView[] {
   return projects.filter((one) => one.slug !== except && sameProjectDir(one.dir, dir));
 }
 
-/** A project as it is said where one is acted on: by its name, and its slug too where it shares its folder. */
+/**
+ * Projects belonging to *other* parent projects that work in `one`'s folder: sibling threads of the
+ * same parent share a folder by design and are never counted here.
+ */
+export function parentPeersInFolder(projects: readonly ProjectView[], one: ProjectView): ProjectView[] {
+  return projects.filter((other) => !sameParent(other, one) && sameProjectDir(other.dir, one.dir));
+}
+
+/** Whether `one`'s parent project has multiple threads in `projects`. */
+export function hasSiblingThreads(projects: readonly ProjectView[], one: ProjectView): boolean {
+  return one.workspace !== undefined && projects.some((other) => other.slug !== one.slug && other.workspace?.id === one.workspace!.id);
+}
+
+/**
+ * `"Project / Thread"` when its parent has multiple threads or when a sole remaining thread's
+ * own name differs from its workspace name (matching host `Project::said()`), else `one.name`.
+ */
+export function projectTitle(projects: readonly ProjectView[], one: ProjectView): string {
+  return one.workspace !== undefined && (hasSiblingThreads(projects, one) || one.name !== one.workspace.name)
+    ? `${one.workspace.name} / ${threadName(one)}`
+    : one.name;
+}
+
+/**
+ * A project as it is said where one is acted on: `"Project / Thread"` when its parent has several
+ * threads, with its slug suffix only where another parent project shares the same folder.
+ */
 export function projectSaid(projects: readonly ProjectView[], one: ProjectView): string {
-  return projectsInFolder(projects, one.dir, one.slug).length > 0 ? `${one.name} (${one.slug})` : one.name;
+  const base = projectTitle(projects, one);
+  return parentPeersInFolder(projects, one).length > 0 ? `${base} (${one.slug})` : base;
+}
+
+/**
+ * Parent projects named in running text: single-thread parents include their slug to tell apart
+ * two separate projects of one name; multi-thread parents name the parent once with its thread count.
+ */
+export function parentsNamed(parents: readonly ParentProject[]): string {
+  return listed(
+    parents.map((parent) =>
+      parent.threads.length === 1 && parent.threads[0]
+        ? `${parent.name} (${parent.threads[0].slug})`
+        : `${parent.name} (${parent.threads.length} threads)`,
+    ),
+  );
 }
 
 /** The list on the left in its groups, each in the order the host lists its projects. */
@@ -182,12 +283,39 @@ export function groupProjects(projects: readonly ProjectView[], tellsClosed = tr
 }
 
 /**
- * The project to show once `slug` is archived: the first still active, else paused, else closed.
- * With every other project archived too it stays on `slug`, which says how to restore it. `slug`
- * is left out by name: the list may not have heard of its archiving yet.
+ * The group a parent project's card sits in: its liveliest non-archived thread's group
+ * (Active > Paused > Closed), or `"archived"` when every thread passed is archived.
  */
-export function nextProjectAfterArchive(projects: readonly ProjectView[], slug: string): string {
-  const { active, paused, closed } = groupProjects(projects.filter((one) => one.slug !== slug));
+export function groupOfParent(threads: readonly ProjectView[], tellsClosed = true): keyof ProjectGroups {
+  let best: keyof ProjectGroups = "archived";
+  for (const one of threads) {
+    const group = projectGroup(one, tellsClosed);
+    if (group === "active") return "active";
+    if (group === "paused") best = "paused";
+    else if (group === "closed" && best === "archived") best = "closed";
+  }
+  return best;
+}
+
+/**
+ * The project to show once `slug` (and any `alsoArchived` slugs) is archived: prefer a sibling
+ * thread of the same parent (active, then paused, then closed), else the first still active,
+ * paused, or closed project overall. With every other project archived too it stays on `slug`,
+ * which says how to restore it.
+ */
+export function nextProjectAfterArchive(projects: readonly ProjectView[], slug: string, alsoArchived: readonly string[] = []): string {
+  const excluded = new Set([slug, ...alsoArchived]);
+  const target = projects.find((one) => one.slug === slug);
+  const rest = projects.filter((one) => !excluded.has(one.slug));
+  if (target?.workspace !== undefined) {
+    const siblings = rest.filter((one) => one.workspace?.id === target.workspace!.id);
+    if (siblings.length > 0) {
+      const { active, paused, closed } = groupProjects(siblings);
+      const sibling = active[0] ?? paused[0] ?? closed[0];
+      if (sibling) return sibling.slug;
+    }
+  }
+  const { active, paused, closed } = groupProjects(rest);
   return (active[0] ?? paused[0] ?? closed[0])?.slug ?? slug;
 }
 
@@ -410,15 +538,30 @@ export function roleWords(member: Pick<MemberView, "role" | "tier">): string {
 
 /**
  * The project to show when the list of projects changes: the one shown, while it is in the
- * list, archived or not; the one just started, until the list has heard of it; otherwise the
- * first as the list on the left has them: active, paused, closed, then archived. `null` keeps what is shown.
+ * list, archived or not; the one just started, until the list has heard of it; otherwise, when
+ * `preferredWorkspaceId` is given, a remaining non-archived sibling thread of that parent
+ * (active, paused, then closed); otherwise the first as the list on the left has them: active,
+ * paused, closed, then archived. `null` keeps what is shown.
  */
-export function projectToShow(projects: readonly ProjectView[] | null, shown: string | null, justStarted: string | null): string | null {
+export function projectToShow(
+  projects: readonly ProjectView[] | null,
+  shown: string | null,
+  justStarted: string | null,
+  preferredWorkspaceId?: number | null,
+): string | null {
   if (!projects || projects.length === 0 || (shown !== null && projects.some((one) => one.slug === shown))) {
     return null;
   }
   if (shown !== null && shown === justStarted) {
     return null;
+  }
+  if (preferredWorkspaceId !== undefined && preferredWorkspaceId !== null) {
+    const siblings = projects.filter((one) => one.workspace?.id === preferredWorkspaceId);
+    if (siblings.length > 0) {
+      const { active, paused, closed } = groupProjects(siblings);
+      const sibling = active[0] ?? paused[0] ?? closed[0];
+      if (sibling) return sibling.slug;
+    }
   }
   const { active, paused, closed, archived } = groupProjects(projects);
   return (active[0] ?? paused[0] ?? closed[0] ?? archived[0])?.slug ?? null;

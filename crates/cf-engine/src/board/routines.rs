@@ -382,6 +382,7 @@ impl Board {
 }
 
 const NO_COORDINATOR: &str = "The project has no Consensus Coordinator to bring the reports together.";
+const TOO_FEW_COUNSELS: &str = "It asks too few Counsels: choose them again.";
 
 /// How a note begins that says why a reply is not waited for: to what the routine asked, and to a
 /// further question.
@@ -432,7 +433,8 @@ impl Board {
             }
         }
         if there < fewest(settings.coordinated) {
-            targets.broken = Some(targets.left_out.join(" "));
+            // A fork's routine leaves out those that had left, and has nobody to name.
+            targets.broken = Some(targets.note().unwrap_or_else(|| TOO_FEW_COUNSELS.to_owned()));
         } else if settings.coordinated && self.consensus_coordinator(project_id)?.is_none() {
             targets.broken = Some(NO_COORDINATOR.to_owned());
         }

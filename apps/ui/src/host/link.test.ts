@@ -642,6 +642,68 @@ describe("a board change cut off by a dropped connection", () => {
     link.dispose();
   });
 
+  // A thread, or a new name for the project over its threads, goes only to a host that advertises
+  // project-threads. A thread's own rename goes to any host, and leaves `workspace` out.
+  const THREAD: BoardCall = { call: "projectThreadStart", name: "Billing", fork: true };
+  const WORKSPACE_RENAME: BoardCall = { call: "projectRename", name: "Site", workspace: true };
+
+  it.each([THREAD, WORKSPACE_RENAME])("sends $call for threads only to a host with project-threads", async (call) => {
+    const older = machine(["mac-a"]);
+    older.advertise("project-archive", "routine-on-demand");
+    const link = new ShellLink(older.calls, 5);
+    await settle();
+    await expect(link.request(board(call))).rejects.toThrow(/does not support project threads\. Nothing was sent/);
+    expect(older.sent).toEqual([]);
+    const plain = board({ call: "projectRename", name: "Site" });
+    await expect(link.request(plain)).resolves.toEqual({ kind: "ok" });
+    expect(older.sent).toEqual([{ ...plain, op_id: expect.any(String) }]);
+    link.dispose();
+  });
+
+  it.each([
+    { call: THREAD, done: "thread was started" },
+    { call: WORKSPACE_RENAME, done: "project was renamed" },
+  ])("sends $call.call for threads once more with its op_id only where the host still has project-threads", async ({ call, done }) => {
+    for (const [again, sends] of [["project-threads", 2], ["project-archive", 1]] as const) {
+      const fake = machine(["mac-a"]);
+      fake.advertise("project-threads");
+      const link = new ShellLink(fake.calls, 5);
+      await settle();
+      fake.answer(() => {
+        fake.advertise(again);
+        fake.say({ kind: "gone" });
+        return Promise.reject(new Error("host connection closed"));
+      });
+      const { answer, error } = await outcome(link.request(board(call)));
+      if (sends === 2) {
+        expect(answer).toEqual({ kind: "ok" });
+        expect(opIdOf(fake.sent[1])).toBe(opIdOf(fake.sent[0]));
+      } else {
+        expect(String(error)).toMatch(new RegExp(`could not confirm whether the ${done}`));
+      }
+      expect(fake.sent).toHaveLength(sends);
+      expect(opIdOf(fake.sent[0])).toMatch(/.+/);
+      link.dispose();
+    }
+  });
+
+  it("never starts a thread again on another host, or on one that does not say which it is", async () => {
+    for (const next of ["mac-b", ""]) {
+      const fake = machine(["mac-a", next]);
+      fake.advertise("project-threads");
+      const link = new ShellLink(fake.calls, 5);
+      await settle();
+      const drop = new Error("host connection closed");
+      fake.answer(() => {
+        fake.say({ kind: "gone" });
+        return Promise.reject(drop);
+      });
+      expect(await outcome(link.request(board(THREAD)))).toEqual({ answer: undefined, error: drop });
+      expect(fake.sent).toHaveLength(1);
+      link.dispose();
+    }
+  });
+
   it("is not sent again when the host answered, even with an error", async () => {
     const fake = machine(["mac-a"]);
     const link = new ShellLink(fake.calls, 5);

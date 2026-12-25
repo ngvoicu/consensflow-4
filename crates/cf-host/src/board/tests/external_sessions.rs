@@ -23,7 +23,7 @@ fn script(home: &Path, program: &str, body: &str) {
     fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
 }
 
-fn runtime(home: &Path) -> Arc<BoardRuntime> {
+pub(super) fn runtime(home: &Path) -> Arc<BoardRuntime> {
     let bin = home.join("bin");
     let cfg = BoardConfig {
         ledger_path: home.join("ledger.sqlite3"),
@@ -51,7 +51,7 @@ fn runtime(home: &Path) -> Arc<BoardRuntime> {
     .unwrap()
 }
 
-fn pi_record(home: &Path, cwd: &Path, id: &str) -> PathBuf {
+pub(super) fn pi_record(home: &Path, cwd: &Path, id: &str) -> PathBuf {
     let encoded = cwd.to_str().unwrap().trim_start_matches('/').replace(['/', '\\', ':'], "-");
     let file = home.join(format!(".pi/agent/sessions/--{encoded}--/2026-01-02T03-04-05-000Z_{id}.jsonl"));
     let header = json!({"type":"session","id":id,"cwd":cwd});

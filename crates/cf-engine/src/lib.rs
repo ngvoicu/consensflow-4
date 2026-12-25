@@ -15,8 +15,8 @@ pub use board::{
     require_selectable_role, retry_key_shown, task_matches_filter, tokenize_query, validate_memory_summary, Attention,
     Board, BoardError, Caller, Cause, ConsensusAsk, ExhaustedDispatch, ExhaustedStage, MemorySaveInput,
     MemorySearchQuery, MemorySearchResult, NamesConversation, NativeSpecCreateInput, NativeSpecUpdateInput, ReadsRuns,
-    RefusalCause, RoutineTick, Runs, RunsAs, RuntimeState, Said, SlotPlan, Switching, TaskNewOptions, Trouble,
-    BLIND_MEMORY_HANDLE, COMPACT_PREVIEW_CHARS, COUNSEL_COPY_MAX_BYTES, TASK_SPECS_MAX,
+    RefusalCause, RoutineTick, Runs, RunsAs, RuntimeState, Said, SlotPlan, Switching, TaskNewOptions, ThreadStart,
+    Trouble, BLIND_MEMORY_HANDLE, COMPACT_PREVIEW_CHARS, COUNSEL_COPY_MAX_BYTES, TASK_SPECS_MAX,
 };
 pub use delivery::{may_point, turn_ended, GaveUp, Hold, PaneFacts};
 pub use telling::{Outcome, Proof, RestBlocker, Step, Telling, Way};

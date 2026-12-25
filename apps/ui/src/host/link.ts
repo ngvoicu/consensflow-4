@@ -68,6 +68,7 @@ const MAX_BACKOFF_MS = 15_000;
 
 const DURABLE_BOARD_MUTATIONS = new Set([
   "projectStart",
+  "projectThreadStart",
   "projectClose",
   "projectResume",
   "projectRetryQuota",
@@ -151,6 +152,7 @@ const NON_REPLAYABLE_BOARD_CALLS = new Set(["browserRun", "browserDiagnose", "de
  */
 function requiresStrictHostId(call: BoardCall): boolean {
   switch (call.call) {
+    case "projectThreadStart":
     case "memorySave":
     case "memoryWithdraw":
     case "nativeSpecCreate":
@@ -211,6 +213,12 @@ const archivingProjects = (done: "archived" | "restored"): Need => ({
   capability: "project-archive",
   refused: "This host does not support archiving projects. Nothing was sent.",
   refusedAgain: `The reconnected host does not support archiving projects. It was not sent again; we could not confirm whether the project was ${done}.`,
+});
+
+const projectThreadsNeed = (done: "thread was started" | "project was renamed"): Need => ({
+  capability: "project-threads",
+  refused: "This host does not support project threads. Nothing was sent.",
+  refusedAgain: `The reconnected host does not support project threads. It was not sent again; we could not confirm whether the ${done}.`,
 });
 
 const TASK_OUTCOMES: Need = {
@@ -370,6 +378,11 @@ function needsOf(call: BoardCall): Need[] {
       return call.reviewed === undefined ? [] : [REVISED_DRAFTS];
     case "projectStart":
       return call.sessions?.length ? [continueSessionIdNeed("project was started")] : [];
+    case "projectThreadStart":
+      return [projectThreadsNeed("thread was started")];
+    case "projectRename":
+      // Any host gives a thread a name of its own.
+      return call.workspace === true ? [projectThreadsNeed("project was renamed")] : [];
     case "memberAdd":
       return call.session_id !== undefined ? [continueSessionIdNeed("member was hired")] : [];
     case "projectArchive":

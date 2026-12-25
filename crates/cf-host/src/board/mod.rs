@@ -2270,7 +2270,7 @@ impl BoardRuntime {
     }
 
     /// Allocates and registers a fresh monotonic in-memory incarnation token for a newly created
-    /// `project` (called strictly on project creation in `ProjectStart`).
+    /// `project` (called strictly as a project or a thread of one is made).
     pub(crate) fn register_project_incarnation(&self, project: &Project) -> u64 {
         self.quota.project_profile(&self.cfg.env, project);
         let mut map = self.project_incarnations.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -2806,7 +2806,7 @@ impl BoardRuntime {
             };
             blockers.push(cf_proto::UpdateBlocker {
                 project_slug: project.map(|p| p.slug.clone()).unwrap_or_default(),
-                project_name: project.map(|p| p.name.clone()).unwrap_or_default(),
+                project_name: project.map(Project::said).unwrap_or_default(),
                 member: member.map_or_else(|| format!("member {}", key.member), |m| m.name),
                 task: key.task.map(cf_proto::board::task_label),
                 reason: reason.to_owned(),

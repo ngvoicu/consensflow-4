@@ -6,7 +6,7 @@ use cf_ledger::{RefusalKind, RefusalProvenance, Resolution};
 use cf_proto::board::{message_label, task_label, BOARD, PERSON};
 use cf_proto::{
     Availability, Coverage, LimitKind, LimitView, MessageKind, MessageView, OutcomeNeed, ProjectView, RetryKey,
-    RouteView, SlotWait, TaskOutcome, TaskRefusalView, TaskState, TaskView,
+    RouteView, SlotWait, TaskOutcome, TaskRefusalView, TaskState, TaskView, WorkspaceRef,
 };
 
 use super::{Board, BoardError, Caller};
@@ -432,6 +432,12 @@ impl Board {
             inbox_for_you: None,
             archived: project.archived,
             closed: project.closed_at_ms.is_some(),
+            workspace: matches!(caller, Caller::Person)
+                .then(|| WorkspaceRef { id: project.workspace_id, name: project.workspace_name.clone() }),
+            forked_from: match caller {
+                Caller::Person => project.forked_from.clone(),
+                Caller::Member(_) => None,
+            },
         }
     }
 

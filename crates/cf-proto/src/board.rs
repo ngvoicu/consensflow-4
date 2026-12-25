@@ -471,6 +471,25 @@ pub struct ProjectView {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     #[ts(as = "Option<bool>", optional)]
     pub closed: bool,
+    /// The project this is one thread of: every thread of it is a project here, in one folder. Given
+    /// to the person only: a member is told nothing of the other threads.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub workspace: Option<WorkspaceRef>,
+    /// The short name of the thread this one was forked from. Given to the person only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub forked_from: Option<String>,
+}
+
+/// What the threads of one project are shown under: a name, and nothing they share.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct WorkspaceRef {
+    #[ts(type = "number")]
+    pub id: i64,
+    pub name: String,
 }
 
 /// An existing conversation to continue in place for one standing member.
@@ -1256,10 +1275,26 @@ pub enum BoardCall {
         #[ts(optional)]
         specs: Option<SpecsOverride>,
     },
+    /// Makes another thread of the project the named thread is of, in its folder, with its team and
+    /// settings, and starts its Chief and Counsels. `fork`: with its memory, specs and routines too.
+    /// Answered as a [`BoardCall::ProjectStart`] is. The person's alone, served by a host that
+    /// advertises `"project-threads"`.
+    ProjectThreadStart {
+        name: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        description: Option<String>,
+        fork: bool,
+    },
     /// Another name for the project to be shown by. Its short name and its folder stay.
-    /// The person's alone.
+    /// `workspace`: for the project its threads are shown under instead, named by any one of them;
+    /// a thread that still has its name takes the new one too. That one is served by a host that
+    /// advertises `"project-threads"`. The person's alone.
     ProjectRename {
         name: String,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        #[ts(as = "Option<bool>", optional)]
+        workspace: bool,
     },
     /// One line the person writes of the project, for themselves; empty takes it away. No
     /// member is told it. The person's alone.
@@ -2153,6 +2188,7 @@ impl BoardCall {
             | Self::ProjectRetryQuota
             | Self::ProjectArchive
             | Self::ProjectRestore
+            | Self::ProjectThreadStart { .. }
             | Self::ProjectRename { .. }
             | Self::ProjectDescribe { .. }
             | Self::ProjectAutoQuotaRecovery { .. }
@@ -2303,6 +2339,7 @@ impl BoardCall {
             | Self::ProjectRetryQuota
             | Self::ProjectArchive
             | Self::ProjectRestore
+            | Self::ProjectThreadStart { .. }
             | Self::ProjectRename { .. }
             | Self::ProjectDescribe { .. }
             | Self::ProjectAutoQuotaRecovery { .. }
@@ -2390,7 +2427,8 @@ pub enum BoardReply {
     Project {
         project: ProjectView,
     },
-    /// A project has another name. `was` is the name it had; its short name is as it was.
+    /// A project has another name. `was` is the name it had; its short name is as it was. Where its
+    /// workspace was renamed, `was` is the workspace's.
     ProjectRenamed {
         project: ProjectView,
         was: String,
@@ -2915,7 +2953,8 @@ mod tests {
             BoardCall::ProjectArchive,
             BoardCall::ProjectRestore,
             BoardCall::ProjectStart { sessions: Vec::new(), dir: s(), name: None, members: Vec::new(), specs: None },
-            BoardCall::ProjectRename { name: s() },
+            BoardCall::ProjectThreadStart { name: s(), description: None, fork: true },
+            BoardCall::ProjectRename { name: s(), workspace: false },
             BoardCall::ProjectDescribe { description: s() },
             BoardCall::ProjectAutoQuotaRecovery { enabled: true },
             BoardCall::ProjectRemove,
@@ -3645,6 +3684,8 @@ mod tests {
             inbox_for_you: None,
             archived: false,
             closed: false,
+            workspace: None,
+            forked_from: None,
         };
         let value = serde_json::to_value(&project).unwrap();
         assert_eq!(
@@ -3657,6 +3698,16 @@ mod tests {
         let value = serde_json::to_value(&closed).unwrap();
         assert_eq!(value["closed"], serde_json::json!(true));
         assert_eq!(serde_json::from_value::<ProjectView>(value).unwrap(), closed);
+
+        let thread = ProjectView {
+            workspace: Some(WorkspaceRef { id: 3, name: "Site".to_owned() }),
+            forked_from: Some("site".to_owned()),
+            ..project.clone()
+        };
+        let value = serde_json::to_value(&thread).unwrap();
+        assert_eq!(value["workspace"], serde_json::json!({"id": 3, "name": "Site"}));
+        assert_eq!(value["forkedFrom"], serde_json::json!("site"));
+        assert_eq!(serde_json::from_value::<ProjectView>(value).unwrap(), thread);
 
         let archived = ProjectView { archived: true, ..project };
         let value = serde_json::to_value(&archived).unwrap();
@@ -3675,6 +3726,30 @@ mod tests {
         assert_eq!(serde_json::from_value::<BoardReply>(value).unwrap(), reply);
         let value = serde_json::to_value(BoardReply::ProjectRestored { project: archived }).unwrap();
         assert_eq!(value["reply"], serde_json::json!("projectRestored"));
+    }
+
+    /// A thread is started by a call of its own, and a plain rename is sent byte for byte as before
+    /// threads: an older host, which refuses a field it does not know, still takes it.
+    #[test]
+    fn a_plain_rename_reads_as_before_threads() {
+        for (call, wire) in [
+            (
+                BoardCall::ProjectRename { name: "Site".to_owned(), workspace: false },
+                serde_json::json!({"call": "projectRename", "name": "Site"}),
+            ),
+            (
+                BoardCall::ProjectRename { name: "Site".to_owned(), workspace: true },
+                serde_json::json!({"call": "projectRename", "name": "Site", "workspace": true}),
+            ),
+            (
+                BoardCall::ProjectThreadStart { name: "Billing".to_owned(), description: None, fork: false },
+                serde_json::json!({"call": "projectThreadStart", "name": "Billing", "fork": false}),
+            ),
+        ] {
+            assert_eq!(serde_json::to_value(&call).unwrap(), wire);
+            assert_eq!(serde_json::from_value::<BoardCall>(wire).unwrap(), call);
+            assert!(call.is_durable_mutation() && !call.is_read_only(), "{call:?}");
+        }
     }
 
     /// `T-606`: a draft's revision, the revision an approval reviewed, and a Counsel's revise are

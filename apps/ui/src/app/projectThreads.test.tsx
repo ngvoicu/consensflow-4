@@ -1,0 +1,1037 @@
+// @vitest-environment jsdom
+// Wave 4 (project-threads): Vercel-style two-level sidebar ParentCard/ThreadRow, per-host fold
+// persistence over reconnect, keyboard & a11y, ThreadDialog (New & Fork), parent Rename (`workspace: true`),
+// sequential parent loops, multi-thread top bar/InboxBanner/RoutinesDialog/NewProjectDialog, and older-host flat fallback.
+
+import { act } from "react";
+import { createRoot, type Root } from "react-dom/client";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import type { BoardCall } from "../bindings/BoardCall";
+import type { BoardView } from "../bindings/BoardView";
+import type { HostEvent } from "../bindings/HostEvent";
+import type { HostResponse } from "../bindings/HostResponse";
+import type { MemberView } from "../bindings/MemberView";
+import type { ProjectView } from "../bindings/ProjectView";
+import type { Link, LinkState } from "../host/link";
+import type { UpdatesApi, UpdateSnapshot } from "../host/updates";
+import { App } from "./App";
+import { NewProjectDialog, RenameDialog, ThreadDialog } from "./ProjectDialogs";
+import { PROJECT_THREADS_CAPABILITY } from "./projectForms";
+
+(globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
+HTMLDialogElement.prototype.showModal ??= function (this: HTMLDialogElement) {
+  this.open = true;
+};
+HTMLDialogElement.prototype.close ??= function (this: HTMLDialogElement) {
+  this.open = false;
+};
+
+const chief: MemberView = {
+  name: "chief",
+  role: "chief",
+  harness: "claude",
+  model: null,
+  effort: null,
+  modelName: null,
+  args: [],
+  paneId: null,
+  running: false,
+  status: null,
+  unread: 0,
+  held: null,
+  off: "ready",
+  stopped: false,
+  startedOn: null,
+  restartsAtRest: false,
+  isConsensusCoordinator: false,
+  inConsensus: false,
+  switchingTo: null,
+  atRest: false,
+  note: null,
+  availability: { state: "available" },
+  tier: null,
+  terminals: [],
+};
+
+const WS_PANTRY = { id: 1, name: "Pantry" };
+const WS_LEDGER = { id: 2, name: "Ledger" };
+
+const mkProject = (slug: string, name: string, over: Partial<ProjectView> = {}): ProjectView => ({
+  slug,
+  name,
+  dir: `/work/${(over.workspace?.name ?? name).toLowerCase()}`,
+  description: null,
+  paused: false,
+  ...over,
+});
+
+function makeThreadHost(
+  initial: ProjectView[],
+  opts: {
+    hostId?: string;
+    capabilities?: string[];
+    failCalls?: Partial<Record<string, string>>;
+    holdRemove?: boolean;
+  } = {},
+) {
+  let projects = initial.map((one) => ({ ...one }));
+  let since = 1;
+  let change = 1;
+  let hostId = opts.hostId ?? "host-1";
+  const capabilities = opts.capabilities ?? ["project-archive", "routines", "native-specs", PROJECT_THREADS_CAPABILITY];
+  const calls: Array<{ project: string | null; call: BoardCall }> = [];
+  const stateListeners = new Set<() => void>();
+  const eventListeners = new Set<(event: HostEvent) => void>();
+  const pendingRemoves: Array<{ slug: string; finish: () => void }> = [];
+
+  let state: LinkState = {
+    kind: "connected",
+    hostVersion: "test",
+    since,
+    host: {
+      hostId,
+      bootId: "boot-1",
+      os: "macos",
+      arch: "aarch64",
+      hostname: "demo",
+      homeDir: "/Users/demo",
+      pathSep: "/",
+      capabilities,
+    },
+  };
+
+  const emitChanged = (slug: string) => {
+    change += 1;
+    for (const listener of eventListeners) {
+      listener({ event: "boardChanged", project: slug, change, listed: true });
+    }
+  };
+
+  const link: Link = {
+    state: () => state,
+    onState: (fn) => {
+      stateListeners.add(fn);
+      return () => stateListeners.delete(fn);
+    },
+    onEvent: (fn) => {
+      eventListeners.add(fn);
+      return () => eventListeners.delete(fn);
+    },
+    async request(req): Promise<HostResponse> {
+      if (req.op !== "board") return { kind: "ok" };
+      calls.push({ project: req.project, call: req.call });
+      const { call } = req;
+      const failKey = `${call.call}:${req.project ?? ""}`;
+      if (opts.failCalls?.[failKey]) {
+        return { kind: "error", code: "refused", message: opts.failCalls[failKey]! };
+      }
+      const of = projects.find((one) => one.slug === req.project);
+      switch (call.call) {
+        case "projectList":
+          return { kind: "board", reply: { reply: "projects", projects: [...projects] } };
+        case "show": {
+          if (!of) return { kind: "error", code: "refused", message: "no such project" };
+          const board: BoardView = {
+            project: of,
+            change,
+            unreadForYou: of.inboxForYou ?? 0,
+            defaultTeamDiffering: [],
+            tasks: [],
+            members: [chief],
+          };
+          return { kind: "board", reply: { reply: "board", board } };
+        }
+        case "routineList":
+          return { kind: "board", reply: { reply: "routines", routines: [] } };
+        case "inbox":
+          return {
+            kind: "board",
+            reply: { reply: "inbox", brief: null, standing: null, more: 0, again: false, messages: [] },
+          };
+        case "projectThreadStart": {
+          if (!of) return { kind: "error", code: "refused", message: "no such project" };
+          const slug = `${(of.workspace?.name ?? of.name).toLowerCase()}-${call.name.toLowerCase().replace(/[^a-z0-9]+/g, "-")}`;
+          const created: ProjectView = {
+            slug,
+            name: call.name,
+            dir: of.dir,
+            description: call.description ?? null,
+            paused: false,
+            ...(of.workspace ? { workspace: of.workspace } : {}),
+            ...(call.fork ? { forkedFrom: of.slug } : {}),
+          };
+          projects = [...projects, created];
+          emitChanged(created.slug);
+          return { kind: "board", reply: { reply: "projectStarted", project: created, chief_failed: null, not_started: [] } };
+        }
+        case "projectRename": {
+          if (!of) return { kind: "error", code: "refused", message: "no such project" };
+          if (call.workspace) {
+            const ws = of.workspace;
+            const was = ws?.name ?? of.name;
+            projects = projects.map((one) =>
+              ws && one.workspace?.id === ws.id
+                ? { ...one, name: one.name === was ? call.name : one.name, workspace: { ...ws, name: call.name } }
+                : one,
+            );
+            const updated = projects.find((one) => one.slug === of.slug)!;
+            emitChanged(of.slug);
+            return { kind: "board", reply: { reply: "projectRenamed", project: updated, was } };
+          }
+          const was = of.name;
+          const sole = of.workspace !== undefined && projects.filter((one) => one.workspace?.id === of.workspace!.id).length === 1;
+          projects = projects.map((one) =>
+            one.slug === of.slug
+              ? { ...one, name: call.name, ...(sole && one.workspace ? { workspace: { ...one.workspace, name: call.name } } : {}) }
+              : one,
+          );
+          const updated = projects.find((one) => one.slug === of.slug)!;
+          emitChanged(of.slug);
+          return { kind: "board", reply: { reply: "projectRenamed", project: updated, was } };
+        }
+        case "projectClose": {
+          if (!of) return { kind: "error", code: "refused", message: "no such project" };
+          const now: ProjectView = { ...of, paused: true, closed: true };
+          projects = projects.map((one) => (one.slug === of.slug ? now : one));
+          emitChanged(of.slug);
+          return { kind: "board", reply: { reply: "projectClosed", project: now, ended: [], all_ended: true } };
+        }
+        case "projectArchive": {
+          if (!of) return { kind: "error", code: "refused", message: "no such project" };
+          const now: ProjectView = { ...of, paused: true, closed: true, archived: true };
+          projects = projects.map((one) => (one.slug === of.slug ? now : one));
+          emitChanged(of.slug);
+          return { kind: "board", reply: { reply: "projectArchived", project: now } };
+        }
+        case "projectRestore": {
+          if (!of) return { kind: "error", code: "refused", message: "no such project" };
+          const { archived: _, ...rest } = of;
+          const now: ProjectView = { ...rest, paused: true, closed: true };
+          projects = projects.map((one) => (one.slug === of.slug ? now : one));
+          emitChanged(of.slug);
+          return { kind: "board", reply: { reply: "projectRestored", project: now } };
+        }
+        case "nativeSpecList":
+          return { kind: "board", reply: { reply: "nativeSpecs", specs: [] } };
+        case "projectRemove": {
+          if (!of) return { kind: "error", code: "refused", message: "no such project" };
+          if (opts.holdRemove) {
+            return new Promise<HostResponse>((resolve) => {
+              pendingRemoves.push({
+                slug: of.slug,
+                finish: () => {
+                  projects = projects.filter((one) => one.slug !== of.slug);
+                  emitChanged(of.slug);
+                  resolve({ kind: "board", reply: { reply: "projectRemoved", project: of, ended: [], all_ended: true } });
+                },
+              });
+            });
+          }
+          projects = projects.filter((one) => one.slug !== of.slug);
+          emitChanged(of.slug);
+          return { kind: "board", reply: { reply: "projectRemoved", project: of, ended: [], all_ended: true } };
+        }
+        default:
+          return { kind: "ok" };
+      }
+    },
+  };
+
+  return {
+    link,
+    calls,
+    pendingRemoves,
+    addProject(next: ProjectView) {
+      projects = [...projects, next];
+      emitChanged(next.slug);
+    },
+    setProjects(next: ProjectView[]) {
+      projects = next.map((one) => ({ ...one }));
+      emitChanged(next[0]?.slug ?? "pantry");
+    },
+    reconnect(newBootId = "boot-2") {
+      state = { kind: "noHost", why: "dropped", reason: "error" };
+      for (const fn of stateListeners) fn();
+      since += 1;
+      state = {
+        kind: "connected",
+        hostVersion: "test",
+        since,
+        host: {
+          hostId,
+          bootId: newBootId,
+          os: "macos",
+          arch: "aarch64",
+          hostname: "demo",
+          homeDir: "/Users/demo",
+          pathSep: "/",
+          capabilities,
+        },
+      };
+      for (const fn of stateListeners) fn();
+    },
+    switchHost(nextHostId: string, nextProjects: ProjectView[]) {
+      hostId = nextHostId;
+      projects = nextProjects.map((one) => ({ ...one }));
+      since += 1;
+      state = {
+        kind: "connected",
+        hostVersion: "test",
+        since,
+        host: {
+          hostId,
+          bootId: `boot-${nextHostId}`,
+          os: "macos",
+          arch: "aarch64",
+          hostname: nextHostId,
+          homeDir: "/Users/demo",
+          pathSep: "/",
+          capabilities,
+        },
+      };
+      for (const fn of stateListeners) fn();
+    },
+  };
+}
+
+let root: Root | null = null;
+const flush = async () => {
+  await act(async () => {
+    await new Promise((resolve) => setTimeout(resolve, 0));
+  });
+};
+async function mount(element: React.ReactElement): Promise<HTMLElement> {
+  const page = document.body.appendChild(document.createElement("div"));
+  root = createRoot(page);
+  await act(async () => root?.render(element));
+  await flush();
+  return page;
+}
+afterEach(() => {
+  act(() => root?.unmount());
+  root = null;
+  document.body.replaceChildren();
+  localStorage.clear();
+  sessionStorage.clear();
+  vi.restoreAllMocks();
+});
+
+const all = <T extends Element = HTMLElement>(selector: string, within: ParentNode = document) => [...within.querySelectorAll<T>(selector)];
+const press = async (el: HTMLElement | null) => {
+  if (!el) throw new Error("missing element");
+  await act(async () => el.click());
+  await flush();
+};
+const typeIn = (el: HTMLInputElement | HTMLSelectElement, value: string) => {
+  const proto = el instanceof HTMLSelectElement ? HTMLSelectElement.prototype : HTMLInputElement.prototype;
+  act(() => {
+    Object.getOwnPropertyDescriptor(proto, "value")?.set?.call(el, value);
+    el.dispatchEvent(new Event(el instanceof HTMLSelectElement ? "change" : "input", { bubbles: true }));
+  });
+};
+const buttonText = (within: ParentNode, label: string) => {
+  const found = all<HTMLButtonElement>("button", within).find((one) => one.textContent === label);
+  if (!found) throw new Error(`no button "${label}"`);
+  return found;
+};
+
+describe("Vercel-style sidebar hierarchy: single-thread vs multi-thread ParentCard & ThreadRow", () => {
+  const pantryMain = mkProject("pantry", "Pantry", { workspace: WS_PANTRY, description: "release work on the new sidebar", inboxForYou: 1 });
+  const pantryReminders = mkProject("pantry-reminders", "reminders", { workspace: WS_PANTRY, forkedFrom: "pantry", inboxForYou: 2 });
+  const pantryDocs = mkProject("pantry-docs", "Docs", { workspace: WS_PANTRY, paused: true, closed: true, inboxForYou: 5 });
+  const pantryOld = mkProject("pantry-old", "Legacy", { workspace: WS_PANTRY, paused: true, closed: true, archived: true, inboxForYou: 4 });
+  const ledger = mkProject("ledger", "Ledger", { workspace: WS_LEDGER, description: "single-thread wrapping description" });
+
+  it("renders single-thread projects unchanged (with New thread/Fork) and multi-thread parents with rail, dots, badges, and archived separation", async () => {
+    const at = makeThreadHost([pantryMain, pantryReminders, pantryDocs, pantryOld, ledger]);
+    await mount(<App link={at.link} />);
+
+    // Single-thread Ledger keeps today's ProjectCard (not ParentCard) and wrapping description.
+    const ledgerCard = document.querySelector<HTMLElement>('.project[data-slug="ledger"]')!;
+    expect(ledgerCard.classList.contains("project-thread")).toBe(false);
+    expect(ledgerCard.querySelector(".project-description")?.textContent).toBe("single-thread wrapping description");
+    expect(ledgerCard.querySelector('button[aria-label="New thread in Ledger"]')).not.toBeNull();
+
+    // Multi-thread Pantry renders one ParentCard in Active with its 3 non-archived threads; archived thread leaves into Archived fold.
+    const activeParent = document.querySelector<HTMLElement>('.project-group[data-group="active"] .project-parent[data-parent="ws:1"]')!;
+    expect(activeParent).not.toBeNull();
+    expect(activeParent.querySelector(".project-parent-name")?.textContent).toBe("Pantry");
+    // Aggregate unread sums ONLY active & paused threads (1 + 2 = 3; closed Docs=5 and archived Legacy=4 excluded!).
+    expect(activeParent.querySelector(".project-parent-badge")?.textContent).toContain("3");
+    // No role="tree", and no .thread* CSS class collision anywhere in the sidebar.
+    expect(document.querySelector('.sidebar [role="tree"]')).toBeNull();
+    expect(document.querySelector(".sidebar .thread, .sidebar .thread-body, .sidebar .thread-head")).toBeNull();
+
+    const rows = all<HTMLElement>(".project-threads > li.project.project-thread", activeParent);
+    expect(rows.map((row) => row.dataset.slug)).toEqual(["pantry", "pantry-reminders", "pantry-docs"]);
+    expect(rows.map((row) => row.querySelector(".project-thread-name")?.textContent)).toEqual(["Main", "reminders", "Docs"]);
+    // Second line: description on Main, "Forked from Main" on reminders, nothing on Docs.
+    expect(rows.map((row) => row.querySelector(".project-thread-sub")?.textContent ?? null)).toEqual([
+      "release work on the new sidebar",
+      "Forked from Main",
+      null,
+    ]);
+    // Status dots carry screen-reader text (colour never alone).
+    expect(rows.map((row) => row.querySelector(".project-thread-dot")?.getAttribute("data-state"))).toEqual(["waiting", "waiting", "closed"]);
+    expect(rows.map((row) => row.querySelector(".project-thread-dot .visually-hidden")?.textContent)).toEqual([
+      "1 waiting for you",
+      "2 waiting for you",
+      "closed",
+    ]);
+    // Active thread marked with aria-current.
+    expect(rows[0]?.querySelector(".project-select")?.getAttribute("aria-current")).toBe("true");
+
+    // Archived fold holds Pantry's archived thread under its parent's name.
+    const archiveToggle = document.querySelector<HTMLButtonElement>(".projects-archive-toggle")!;
+    expect(archiveToggle.textContent).toBe("Archived (1)");
+    await press(archiveToggle);
+    const archivedParent = document.querySelector<HTMLElement>('.project-group[data-group="archived"] .project-parent[data-parent="ws:1"]')!;
+    expect(archivedParent.querySelector(".project-parent-name")?.textContent).toBe("Pantry");
+    expect(all<HTMLElement>(".project-thread", archivedParent).map((row) => row.dataset.slug)).toEqual(["pantry-old"]);
+
+    // Top bar shows "Pantry / Main" and NO "Shared folder" badge for sibling threads!
+    expect(document.querySelector(".session-id h1")?.textContent).toBe("Pantry / Main");
+    expect(document.querySelector(".session-id .project-shared")).toBeNull();
+
+    // InboxBanner shows "Pantry / Main" and "Pantry / reminders".
+    expect(all(".inbox-banner-name").map((el) => el.textContent)).toEqual(["Pantry / Main", "Pantry / reminders"]);
+
+    // RoutinesDialog displays projectSaid ("Pantry / Main").
+    await press(buttonText(document.querySelector(".command-bar")!, "Routines"));
+    expect(document.querySelector(".routines-of")?.textContent).toBe("Pantry / Main");
+  });
+
+  it("shows Shared folder indicator in top bar ONLY when another parent shares the folder", async () => {
+    const otherParent = mkProject("kitchen", "Kitchen", {
+      dir: "/work/pantry",
+      workspace: { id: 9, name: "Kitchen" },
+    });
+    const at = makeThreadHost([pantryMain, pantryReminders, otherParent]);
+    await mount(<App link={at.link} />);
+    expect(document.querySelector(".session-id h1")?.textContent).toBe("Pantry / Main");
+    expect(document.querySelector(".session-id .project-shared")?.textContent).toBe("pantry · shared folder");
+  });
+
+  it("persists parent folds under latched.hostId across reconnect and remount, lights folded head over active thread, and auto-unfolds on navigation or new thread", async () => {
+    const at = makeThreadHost([pantryMain, pantryReminders, ledger], { hostId: "host-persist" });
+    await mount(<App link={at.link} />);
+
+    const parent = () => document.querySelector<HTMLElement>('.project-parent[data-parent="ws:1"]')!;
+    const toggle = () => parent().querySelector<HTMLButtonElement>(".project-parent-toggle")!;
+    const list = () => document.getElementById(toggle().getAttribute("aria-controls")!)!;
+
+    // Default open.
+    expect(toggle().getAttribute("aria-expanded")).toBe("true");
+    expect(list().hidden).toBe(false);
+    expect(list().querySelectorAll("button").length).toBeGreaterThan(0);
+
+    // Fold Pantry while Pantry / Main is active: head lights up, dot + badge show, NO child rows rendered (keyboard unreachable).
+    await press(toggle());
+    expect(toggle().getAttribute("aria-expanded")).toBe("false");
+    expect(parent().dataset.current).toBe("true");
+    expect(parent().querySelector(".project-parent-toggle .project-thread-dot")?.getAttribute("data-state")).toBe("waiting");
+    expect(parent().querySelector(".project-parent-toggle .project-thread-dot .visually-hidden")?.textContent).toBe("3 waiting for you");
+    expect(list().hidden).toBe(true);
+    expect(list().querySelectorAll("button, [tabindex]")).toHaveLength(0);
+
+    // Stored under parents.folded.<latched.hostId> (NOT sessionScope).
+    expect(localStorage.getItem("cf4.layout.parents.folded.host-persist")).toBe('["1"]');
+    expect(Object.keys(localStorage).some((k) => k.includes("local:1:"))).toBe(false);
+
+    // Reconnect (drop + new since & bootId): fold stays intact!
+    await act(async () => at.reconnect("boot-2"));
+    await flush();
+    expect(toggle().getAttribute("aria-expanded")).toBe("false");
+    expect(parent().dataset.current).toBe("true");
+
+    // Full unmount + remount on same hostId: fold still restored!
+    act(() => root?.unmount());
+    root = null;
+    document.body.replaceChildren();
+    await mount(<App link={at.link} />);
+    expect(toggle().getAttribute("aria-expanded")).toBe("false");
+    expect(parent().dataset.current).toBe("true");
+
+    // Switch to Ledger, then navigate back to Pantry / reminders via InboxBanner -> auto-unfolds Pantry!
+    await press(document.querySelector<HTMLElement>('.project[data-slug="ledger"] .project-select'));
+    expect(toggle().getAttribute("aria-expanded")).toBe("false");
+    expect(parent().dataset.current).toBeUndefined();
+    await press(document.querySelector<HTMLElement>('button[aria-label="Open Pantry / reminders inbox (2)"]'));
+    expect(toggle().getAttribute("aria-expanded")).toBe("true");
+    expect(localStorage.getItem("cf4.layout.parents.folded.host-persist")).toBe("[]");
+
+    // Fold again, then add a thread externally -> auto-unfolds Pantry!
+    await press(toggle());
+    expect(toggle().getAttribute("aria-expanded")).toBe("false");
+    await act(async () => {
+      at.addProject(mkProject("pantry-sync", "Sync", { workspace: WS_PANTRY }));
+    });
+    await flush();
+    expect(toggle().getAttribute("aria-expanded")).toBe("true");
+
+    // Prunes removed parent IDs on write.
+    localStorage.setItem("cf4.layout.parents.folded.host-persist", JSON.stringify(["999"]));
+    act(() => root?.unmount());
+    root = null;
+    document.body.replaceChildren();
+    await mount(<App link={at.link} />);
+    await press(toggle());
+    expect(localStorage.getItem("cf4.layout.parents.folded.host-persist")).toBe('["1"]');
+  });
+
+  it("supports keyboard context menus on rows and parent heads, and keeps focus when closing a thread inside an active parent", async () => {
+    const at = makeThreadHost([pantryMain, pantryReminders]);
+    await mount(<App link={at.link} />);
+
+    // Context menu key on ThreadRow opens Thread menu with New thread, Fork, Rename, Description, Settings, Close, Remove thread.
+    const remindersSelect = document.querySelector<HTMLButtonElement>('.project[data-slug="pantry-reminders"] .project-select')!;
+    remindersSelect.focus();
+    act(() => {
+      remindersSelect.dispatchEvent(new KeyboardEvent("keydown", { key: "F10", shiftKey: true, bubbles: true }));
+    });
+    const menuItems = all<HTMLElement>("[role='menuitem']").map((el) => el.textContent);
+    expect(menuItems).toEqual([
+      "New thread…",
+      "Fork…",
+      "Rename…",
+      "Description…",
+      "Project settings…",
+      "Close",
+      "Remove thread…",
+    ]);
+    // Escape closes menu and returns focus to row button.
+    act(() => {
+      document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+    });
+    expect(document.querySelector("[role='menu']")).toBeNull();
+    expect(document.activeElement).toBe(remindersSelect);
+
+    // Closing reminders while Main stays active keeps reminders in Pantry's Active card and restores focus to remindersSelect.
+    const closeReminders = document.querySelector<HTMLButtonElement>('button[aria-label="Close Pantry / reminders"]')!;
+    closeReminders.focus();
+    await press(closeReminders);
+    expect(document.querySelector('.project-group[data-group="active"] .project[data-slug="pantry-reminders"]')).not.toBeNull();
+    expect(document.activeElement).toBe(document.querySelector('.project[data-slug="pantry-reminders"] .project-select'));
+
+    // Context menu key on ParentCard toggle opens Parent menu and Escape returns focus to toggle.
+    const parentToggle = document.querySelector<HTMLButtonElement>('.project-parent[data-parent="ws:1"] .project-parent-toggle')!;
+    parentToggle.focus();
+    act(() => {
+      parentToggle.dispatchEvent(new KeyboardEvent("keydown", { key: "ContextMenu", bubbles: true }));
+    });
+    expect(all<HTMLElement>("[role='menuitem']").map((el) => el.textContent)).toEqual([
+      "New thread…",
+      "Rename project…",
+      "Close all",
+      "Remove project…",
+    ]);
+    act(() => {
+      document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+    });
+    expect(document.activeElement).toBe(parentToggle);
+  });
+
+  it("runs Close all, Archive, and Restore sequentially from Parent menu and reports partial failure cleanly", async () => {
+    const at = makeThreadHost([pantryMain, pantryReminders, ledger], {
+      failCalls: { "projectClose:pantry-reminders": "hook blocked" },
+    });
+    await mount(<App link={at.link} />);
+
+    // Open Parent menu -> Close all: closes pantry, fails on pantry-reminders, stops and reports clearly.
+    const parentHead = document.querySelector<HTMLElement>('.project-parent[data-parent="ws:1"] .project-parent-head')!;
+    act(() => {
+      parentHead.dispatchEvent(new MouseEvent("contextmenu", { bubbles: true, cancelable: true }));
+    });
+    await press(all<HTMLElement>("[role='menuitem']").find((el) => el.textContent === "Close all")!);
+    expect(at.calls.filter((c) => c.call.call === "projectClose").map((c) => c.project)).toEqual(["pantry", "pantry-reminders"]);
+    expect(document.querySelector(".status-text")?.textContent).toBe("Closed 1 of 2 threads. reminders was not closed: hook blocked");
+
+    // Once all threads in Pantry are closed, Parent menu offers Archive (not Close all).
+    const allClosed = makeThreadHost([
+      mkProject("pantry", "Pantry", { workspace: WS_PANTRY, paused: true, closed: true }),
+      mkProject("pantry-reminders", "reminders", { workspace: WS_PANTRY, paused: true, closed: true }),
+      ledger,
+    ]);
+    act(() => root?.unmount());
+    root = null;
+    document.body.replaceChildren();
+    await mount(<App link={allClosed.link} />);
+    act(() => {
+      document
+        .querySelector<HTMLElement>('.project-parent[data-parent="ws:1"] .project-parent-head')!
+        .dispatchEvent(new MouseEvent("contextmenu", { bubbles: true, cancelable: true }));
+    });
+    expect(all<HTMLElement>("[role='menuitem']").map((el) => el.textContent)).toEqual([
+      "New thread…",
+      "Rename project…",
+      "Archive",
+      "Remove project…",
+    ]);
+    await press(all<HTMLElement>("[role='menuitem']").find((el) => el.textContent === "Archive")!);
+    expect(allClosed.calls.filter((c) => c.call.call === "projectArchive").map((c) => c.project)).toEqual(["pantry", "pantry-reminders"]);
+
+    // Unfold Archived -> archived Parent menu offers Restore.
+    await press(document.querySelector<HTMLElement>(".projects-archive-toggle"));
+    act(() => {
+      document
+        .querySelector<HTMLElement>('.project-group[data-group="archived"] .project-parent[data-parent="ws:1"] .project-parent-head')!
+        .dispatchEvent(new MouseEvent("contextmenu", { bubbles: true, cancelable: true }));
+    });
+    expect(all<HTMLElement>("[role='menuitem']").map((el) => el.textContent)).toEqual([
+      "Rename project…",
+      "Restore",
+      "Remove project…",
+    ]);
+    await press(all<HTMLElement>("[role='menuitem']").find((el) => el.textContent === "Restore")!);
+    expect(allClosed.calls.filter((c) => c.call.call === "projectRestore").map((c) => c.project)).toEqual(["pantry", "pantry-reminders"]);
+  });
+
+  it("renders a flat list and hides New thread, Fork, +, and parent rename on an older host without project-threads", async () => {
+    const at = makeThreadHost([pantryMain, pantryReminders, ledger], {
+      capabilities: ["project-archive", "routines"],
+    });
+    await mount(<App link={at.link} />);
+
+    // Flat cards only, zero ParentCards or ThreadRows, zero + buttons.
+    expect(document.querySelector(".project-parent")).toBeNull();
+    expect(document.querySelector(".project-thread")).toBeNull();
+    expect(document.querySelector(".project-parent-add")).toBeNull();
+    expect(all<HTMLElement>(".project").map((el) => el.dataset.slug)).toEqual(["pantry", "pantry-reminders", "ledger"]);
+
+    // Context menu hides New thread and Fork.
+    act(() => {
+      document.querySelector<HTMLElement>('.project[data-slug="pantry"]')!.dispatchEvent(new MouseEvent("contextmenu", { bubbles: true, cancelable: true }));
+    });
+    expect(all<HTMLElement>("[role='menuitem']").map((el) => el.textContent)).toEqual([
+      "Rename…",
+      "Description…",
+      "Project settings…",
+      "Remove project…",
+    ]);
+  });
+});
+
+describe("ThreadDialog (New & Fork), Parent Rename, and NewProjectDialog parent note", () => {
+  const pantryMain = mkProject("pantry", "Pantry", { workspace: WS_PANTRY });
+  const pantryReminders = mkProject("pantry-reminders", "reminders", { workspace: WS_PANTRY, forkedFrom: "pantry" });
+
+  it("creates a New thread from + copying the currently viewed thread, switches source, auto-unfolds, and selects the new thread", async () => {
+    const at = makeThreadHost([pantryMain, pantryReminders]);
+    await mount(<App link={at.link} />);
+
+    // Switch to reminders, fold Pantry, click + -> default source is currently viewed reminders!
+    await press(document.querySelector<HTMLElement>('.project[data-slug="pantry-reminders"] .project-select'));
+    await press(document.querySelector<HTMLElement>('.project-parent[data-parent="ws:1"] .project-parent-toggle'));
+    expect(document.querySelector('.project-parent[data-parent="ws:1"] .project-parent-toggle')?.getAttribute("aria-expanded")).toBe("false");
+
+    await press(document.querySelector<HTMLElement>('button[aria-label="New thread in Pantry"]'));
+    const dialog = document.querySelector<HTMLElement>("dialog")!;
+    expect(dialog.querySelector("h2")?.textContent).toBe("New thread");
+    const sourceSelect = dialog.querySelector<HTMLSelectElement>('select[name="source"]')!;
+    expect(sourceSelect.value).toBe("pantry-reminders");
+    expect(dialog.textContent).toContain("Copies only team composition and project settings");
+    expect(dialog.textContent).toContain("Shared folder.");
+    expect(dialog.textContent).toContain("no copies, clones, or git worktrees");
+
+    // Switch source to Main, enter name & description, submit.
+    typeIn(sourceSelect, "pantry");
+    typeIn(dialog.querySelector<HTMLInputElement>('input[name="name"]')!, "Billing");
+    typeIn(dialog.querySelector<HTMLInputElement>('input[name="description"]')!, "Invoice pipeline");
+    await press(buttonText(dialog, "Start thread"));
+
+    expect(at.calls.filter((c) => c.call.call === "projectThreadStart")).toEqual([
+      { project: "pantry", call: { call: "projectThreadStart", name: "Billing", description: "Invoice pipeline", fork: false } },
+    ]);
+    // Parent auto-unfolded, switched to the new thread, and announced with workspace context!
+    expect(document.querySelector('.project-parent[data-parent="ws:1"] .project-parent-toggle')?.getAttribute("aria-expanded")).toBe("true");
+    expect(document.querySelector('.project[data-slug="pantry-billing"]')?.getAttribute("data-current")).toBe("true");
+    expect(document.querySelector(".session-id h1")?.textContent).toBe("Pantry / Billing");
+    expect(document.querySelector(".status-text")?.textContent).toBe("Pantry / Billing started.");
+  });
+
+  it("prefills Fork name, warns that routines arrive off and tasks stay in source, and sends fork: true", async () => {
+    const at = makeThreadHost([pantryMain, pantryReminders]);
+    const onStarted = vi.fn();
+    const onClose = vi.fn();
+    const page = await mount(
+      <ThreadDialog
+        bridge={at.link}
+        mode="fork"
+        source={pantryMain}
+        sources={[pantryMain, pantryReminders]}
+        onStarted={onStarted}
+        onClose={onClose}
+      />,
+    );
+
+    expect(page.querySelector("h2")?.textContent).toBe("Fork thread");
+    const nameInput = page.querySelector<HTMLInputElement>('input[name="name"]')!;
+    expect(nameInput.value).toBe("Fork of Main");
+    expect(nameInput.maxLength).toBe(100);
+    expect(page.querySelector<HTMLInputElement>('input[name="description"]')?.maxLength).toBe(200);
+    expect(page.textContent).toContain("Routines arrive switched off. Tasks and messages stay in Main.");
+    expect(page.textContent).toContain("Shared folder.");
+
+    // Switching source updates unedited Fork default name and copy summary.
+    typeIn(page.querySelector<HTMLSelectElement>('select[name="source"]')!, "pantry-reminders");
+    expect(nameInput.value).toBe("Fork of reminders");
+    expect(page.textContent).toContain("Routines arrive switched off. Tasks and messages stay in reminders.");
+
+    await press(buttonText(page, "Fork thread"));
+    expect(at.calls.filter((c) => c.call.call === "projectThreadStart")).toEqual([
+      { project: "pantry-reminders", call: { call: "projectThreadStart", name: "Fork of reminders", fork: true } },
+    ]);
+    expect(onStarted).toHaveBeenCalledOnce();
+    expect(onStarted.mock.calls[0]?.[1]).toBe("Pantry / Fork of reminders started.");
+    expect(onClose).toHaveBeenCalledOnce();
+  });
+
+  it("supports workspace: true in RenameDialog, prefilling workspace.name and comparing reply.was against workspace.name", async () => {
+    const at = makeThreadHost([pantryMain, pantryReminders]);
+    const said: string[] = [];
+    const onClose = vi.fn();
+
+    // Parent rename invoked via pantryReminders (whose project.name is "reminders", NOT "Pantry"!).
+    const page = await mount(
+      <RenameDialog
+        bridge={at.link}
+        project={pantryReminders}
+        workspace
+        onSaid={(words) => said.push(words)}
+        onClose={onClose}
+      />,
+    );
+    const input = page.querySelector<HTMLInputElement>("input")!;
+    expect(input.value).toBe("Pantry");
+    typeIn(input, "Larder");
+    await press(buttonText(page, "Rename"));
+
+    expect(at.calls.filter((c) => c.call.call === "projectRename")).toEqual([
+      { project: "pantry-reminders", call: { call: "projectRename", name: "Larder", workspace: true } },
+    ]);
+    // Compared reply.was ("Pantry") against reply.project.workspace.name ("Larder"), NOT reply.project.name ("reminders")!
+    expect(said).toEqual(["Pantry is now Larder."]);
+
+    // Same-name parent rename reports keeps its name (even though project.name is "reminders").
+    act(() => root?.unmount());
+    root = null;
+    document.body.replaceChildren();
+    const sameHost = makeThreadHost([pantryMain, pantryReminders]);
+    const sameSaid: string[] = [];
+    const page2 = await mount(
+      <RenameDialog
+        bridge={sameHost.link}
+        project={pantryReminders}
+        workspace
+        onSaid={(words) => sameSaid.push(words)}
+        onClose={vi.fn()}
+      />,
+    );
+    await press(buttonText(page2, "Rename"));
+    expect(sameSaid).toEqual(["Pantry keeps its name."]);
+
+    // Plain thread rename omits `workspace` so older hosts stay compatible.
+    act(() => root?.unmount());
+    root = null;
+    document.body.replaceChildren();
+    const threadHost = makeThreadHost([pantryMain, pantryReminders]);
+    const threadSaid: string[] = [];
+    const page3 = await mount(
+      <RenameDialog
+        bridge={threadHost.link}
+        project={pantryReminders}
+        isThread
+        onSaid={(words) => threadSaid.push(words)}
+        onClose={vi.fn()}
+      />,
+    );
+    expect(page3.querySelector("h2")?.textContent).toBe("Rename thread");
+    const tInput = page3.querySelector<HTMLInputElement>("input")!;
+    expect(tInput.value).toBe("reminders");
+    typeIn(tInput, "nudges");
+    await press(buttonText(page3, "Rename"));
+    expect(threadHost.calls.filter((c) => c.call.call === "projectRename")).toEqual([
+      { project: "pantry-reminders", call: { call: "projectRename", name: "nudges" } },
+    ]);
+    expect(threadSaid).toEqual(["reminders is now nudges."]);
+  });
+
+  it("references parent projects in NewProjectDialog shared-folder note and suggests starting a thread instead", async () => {
+    const at = makeThreadHost([pantryMain, pantryReminders]);
+    const page = await mount(
+      <NewProjectDialog
+        bridge={at.link}
+        existingProjects={[pantryMain, pantryReminders]}
+        onStarted={vi.fn()}
+        onClose={vi.fn()}
+      />,
+    );
+    typeIn(page.querySelector<HTMLInputElement>('input[name="directory"]')!, "/work/pantry");
+    const note = page.querySelector(".shared-folder-note")?.textContent?.replace(/\s+/g, " ") ?? "";
+    expect(note).toContain("Pantry (2 threads) already works in this folder.");
+    expect(note).toContain("For other work in the same project, start a thread instead.");
+  });
+});
+
+describe("Blind-review UI hardening (P2-2, P2-3, P2-4, P3-3, P3-4, P3-5)", () => {
+  const pantryMain = mkProject("pantry", "Pantry", { workspace: WS_PANTRY });
+  const pantryReminders = mkProject("pantry-reminders", "reminders", { workspace: WS_PANTRY });
+  const pantryDocs = mkProject("pantry-docs", "Docs", { workspace: WS_PANTRY, paused: true, closed: true });
+  const pantryOld = mkProject("pantry-old", "Legacy", { workspace: WS_PANTRY, paused: true, closed: true, archived: true });
+  const ledger = mkProject("ledger", "Ledger", { workspace: WS_LEDGER });
+
+  it("P2-2: freezes multi-thread Remove targets, keeps dialog open when shown thread removes first, and uses identity-safe closeDialog", async () => {
+    const at = makeThreadHost([pantryMain, pantryReminders, pantryDocs, ledger], { holdRemove: true });
+    let openUpdatesDialog: (() => void) | undefined;
+    const idleSnapshot: UpdateSnapshot = {
+      installKind: { kind: "devOrCandidate", reason: "test" },
+      currentVersion: "1.0.0",
+      channel: "stable",
+      preferenceProblem: null,
+      pollingEnabled: false,
+      autoPoll: false,
+      inAppSupported: false,
+      lastCheckedMs: null,
+      backoffUntilMs: null,
+      swapped: false,
+      phase: { kind: "idle", upToDateVersion: null },
+    };
+    const updates: UpdatesApi = {
+      snapshot: async () => idleSnapshot,
+      check: async () => idleSnapshot,
+      setChannel: async () => idleSnapshot,
+      keepChannel: async () => idleSnapshot,
+      download: async () => idleSnapshot,
+      install: async () => idleSnapshot,
+      pauseAndInstall: async () => idleSnapshot,
+      readiness: async () => ({
+        running: true,
+        hostVersion: "1.0.0",
+        minProtocol: 1,
+        maxProtocol: 1,
+        wantedVersion: "1.0.0",
+        plan: null,
+        readiness: { supported: false, error: null, activeTurns: 0, blockers: [], openProjects: [] },
+      }),
+      takeResumeNotice: async () => null,
+      openPage: async () => undefined,
+      onChanged: () => () => undefined,
+      onOpenDialog: (fn) => {
+        openUpdatesDialog = fn;
+        return () => undefined;
+      },
+      onResumeNotice: () => () => undefined,
+    };
+
+    await mount(<App link={at.link} updates={updates} />);
+    expect(document.querySelector(".session-id h1")?.textContent).toBe("Pantry / Main");
+
+    // Open multi-thread Remove dialog from Parent menu while Main is the shown thread.
+    act(() => {
+      document
+        .querySelector<HTMLElement>('.project-parent[data-parent="ws:1"] .project-parent-head')!
+        .dispatchEvent(new MouseEvent("contextmenu", { bubbles: true, cancelable: true }));
+    });
+    await press(all<HTMLElement>("[role='menuitem']").find((el) => el.textContent === "Remove project…")!);
+    expect(document.querySelector("dialog")?.textContent).toContain("all 3 of its threads (Main, reminders and Docs)");
+
+    // Start removing -> first projectRemove ("pantry", the shown thread) is in flight.
+    await press(buttonText(document.querySelector("dialog")!, "Remove project"));
+    expect(at.pendingRemoves.map((one) => one.slug)).toEqual(["pantry"]);
+
+    // Complete removal of the shown thread "pantry" -> projects refreshes to 2 Pantry threads!
+    await act(async () => at.pendingRemoves.shift()!.finish());
+    await flush();
+
+    // Dialog MUST stay open (not auto-closed) AND keep frozen "all 3 of its threads" text!
+    const dialogDuring = document.querySelector("dialog");
+    expect(dialogDuring).not.toBeNull();
+    expect(dialogDuring?.textContent).toContain("all 3 of its threads (Main, reminders and Docs)");
+    expect(at.pendingRemoves.map((one) => one.slug)).toEqual(["pantry-reminders"]);
+
+    // Complete thread 2, then thread 3 -> all 3 removed cleanly.
+    await act(async () => at.pendingRemoves.shift()!.finish());
+    await flush();
+    expect(at.pendingRemoves.map((one) => one.slug)).toEqual(["pantry-docs"]);
+
+    // Simulate another dialog opening meanwhile (identity-safe closeDialog must NOT clobber it).
+    await act(async () => openUpdatesDialog?.());
+    await flush();
+    expect(document.querySelector("dialog h2")?.textContent).toContain("Update");
+
+    await act(async () => at.pendingRemoves.shift()!.finish());
+    await flush();
+    // Updates dialog stays open!
+    expect(document.querySelector("dialog h2")?.textContent).toContain("Update");
+  });
+
+  it("P2-3: preserves keyboard focus on the card/parent head after Close, Close all, Archive, and Restore from menus", async () => {
+    const at = makeThreadHost([pantryMain, pantryReminders, ledger]);
+    await mount(<App link={at.link} />);
+
+    // 1. Thread menu -> Close on reminders (stays inside active Pantry) keeps focus on reminders row, NOT body.
+    const remindersSelect = document.querySelector<HTMLButtonElement>('.project[data-slug="pantry-reminders"] .project-select')!;
+    remindersSelect.focus();
+    act(() => {
+      remindersSelect.dispatchEvent(new KeyboardEvent("keydown", { key: "ContextMenu", bubbles: true }));
+    });
+    await press(all<HTMLElement>("[role='menuitem']").find((el) => el.textContent === "Close")!);
+    expect(document.activeElement).not.toBe(document.body);
+    expect(document.activeElement).toBe(document.querySelector('.project[data-slug="pantry-reminders"] .project-select'));
+
+    // 2. Thread menu -> Close on Main (moves Pantry Active -> Closed) keeps focus on Main row in Closed, NOT body.
+    const mainSelect = document.querySelector<HTMLButtonElement>('.project[data-slug="pantry"] .project-select')!;
+    mainSelect.focus();
+    act(() => {
+      mainSelect.dispatchEvent(new KeyboardEvent("keydown", { key: "ContextMenu", bubbles: true }));
+    });
+    await press(all<HTMLElement>("[role='menuitem']").find((el) => el.textContent === "Close")!);
+    expect(document.activeElement).not.toBe(document.body);
+    expect(document.activeElement).toBe(
+      document.querySelector('.project-group[data-group="closed"] .project[data-slug="pantry"] .project-select'),
+    );
+
+    // 3. Parent menu -> Close all on an Active parent (moves ParentCard Active -> Closed) keeps focus on parent toggle!
+    act(() => root?.unmount());
+    root = null;
+    document.body.replaceChildren();
+    const activeBoth = makeThreadHost([pantryMain, pantryReminders, ledger]);
+    await mount(<App link={activeBoth.link} />);
+    const parentToggle = document.querySelector<HTMLButtonElement>('.project-parent[data-parent="ws:1"] .project-parent-toggle')!;
+    parentToggle.focus();
+    act(() => {
+      parentToggle.dispatchEvent(new KeyboardEvent("keydown", { key: "ContextMenu", bubbles: true }));
+    });
+    await press(all<HTMLElement>("[role='menuitem']").find((el) => el.textContent === "Close all")!);
+    expect(document.activeElement).not.toBe(document.body);
+    expect(document.activeElement).toBe(
+      document.querySelector('.project-group[data-group="closed"] .project-parent[data-parent="ws:1"] .project-parent-toggle'),
+    );
+
+    // 4. Parent menu -> Archive while Archived fold is collapsed moves focus to Archived toggle (not body).
+    const closedToggle = document.querySelector<HTMLButtonElement>(
+      '.project-group[data-group="closed"] .project-parent[data-parent="ws:1"] .project-parent-toggle',
+    )!;
+    act(() => {
+      closedToggle.dispatchEvent(new KeyboardEvent("keydown", { key: "ContextMenu", bubbles: true }));
+    });
+    await press(all<HTMLElement>("[role='menuitem']").find((el) => el.textContent === "Archive")!);
+    expect(document.activeElement).not.toBe(document.body);
+    expect(document.activeElement).toBe(document.querySelector(".projects-archive-toggle"));
+
+    // 5. Unfold Archived, Parent menu -> Restore moves focus to restored parent toggle in Closed (not body).
+    await press(document.querySelector<HTMLElement>(".projects-archive-toggle"));
+    const archivedToggle = document.querySelector<HTMLButtonElement>(
+      '.project-group[data-group="archived"] .project-parent[data-parent="ws:1"] .project-parent-toggle',
+    )!;
+    archivedToggle.focus();
+    act(() => {
+      archivedToggle.dispatchEvent(new KeyboardEvent("keydown", { key: "ContextMenu", bubbles: true }));
+    });
+    await press(all<HTMLElement>("[role='menuitem']").find((el) => el.textContent === "Restore")!);
+    expect(document.activeElement).not.toBe(document.body);
+    expect(document.activeElement).toBe(
+      document.querySelector('.project-group[data-group="closed"] .project-parent[data-parent="ws:1"] .project-parent-toggle'),
+    );
+  });
+
+  it("P2-4: shows 'Parent / Thread' on single-thread sidebar card and top bar when sole remaining thread differs from workspace name", async () => {
+    const at = makeThreadHost([pantryReminders, ledger]);
+    await mount(<App link={at.link} />);
+
+    // pantryReminders is the sole remaining thread of workspace Pantry, so it renders as a single-thread card with "Pantry / reminders".
+    const card = document.querySelector<HTMLElement>('.project[data-slug="pantry-reminders"]')!;
+    expect(card.classList.contains("project-thread")).toBe(false);
+    expect(card.querySelector(".project-name")?.textContent).toBe("Pantry / reminders");
+    expect(document.querySelector(".session-id h1")?.textContent).toBe("Pantry / reminders");
+    // Ledger's name matches its workspace name -> stays plain "Ledger".
+    expect(document.querySelector('.project[data-slug="ledger"] .project-name')?.textContent).toBe("Ledger");
+  });
+
+  it("P3-3: Escape from archived parent menu returns focus specifically to the archived parent head", async () => {
+    const at = makeThreadHost([pantryMain, pantryReminders, pantryOld]);
+    await mount(<App link={at.link} />);
+
+    await press(document.querySelector<HTMLElement>(".projects-archive-toggle"));
+    const activeToggle = document.querySelector<HTMLButtonElement>(
+      '.project-group[data-group="active"] .project-parent[data-parent="ws:1"] .project-parent-toggle',
+    )!;
+    const archivedToggle = document.querySelector<HTMLButtonElement>(
+      '.project-group[data-group="archived"] .project-parent[data-parent="ws:1"] .project-parent-toggle',
+    )!;
+    expect(activeToggle).not.toBe(archivedToggle);
+
+    archivedToggle.focus();
+    act(() => {
+      archivedToggle.dispatchEvent(new KeyboardEvent("keydown", { key: "ContextMenu", bubbles: true }));
+    });
+    expect(document.querySelector("[role='menu']")).not.toBeNull();
+    act(() => {
+      document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+    });
+    expect(document.querySelector("[role='menu']")).toBeNull();
+    expect(document.activeElement).toBe(archivedToggle);
+  });
+
+  it("P3-4: removing the currently shown thread opens a remaining sibling thread first before another project", async () => {
+    const closedMain = mkProject("pantry", "Pantry", { workspace: WS_PANTRY, paused: true, closed: true });
+    const closedReminders = mkProject("pantry-reminders", "reminders", { workspace: WS_PANTRY, paused: true, closed: true });
+    const at = makeThreadHost([ledger, closedMain, closedReminders]);
+    await mount(<App link={at.link} />);
+
+    // Select Pantry / reminders (closed), while Ledger is active.
+    await press(document.querySelector<HTMLElement>('.project[data-slug="pantry-reminders"] .project-select'));
+    expect(document.querySelector(".session-id h1")?.textContent).toBe("Pantry / reminders");
+
+    // Remove Pantry / reminders via thread menu -> must switch to sibling Pantry, NOT unrelated active Ledger!
+    act(() => {
+      document
+        .querySelector<HTMLElement>('.project[data-slug="pantry-reminders"]')!
+        .dispatchEvent(new MouseEvent("contextmenu", { bubbles: true, cancelable: true }));
+    });
+    await press(all<HTMLElement>("[role='menuitem']").find((el) => el.textContent === "Remove thread…")!);
+    await press(buttonText(document.querySelector("dialog")!, "Remove thread"));
+
+    expect(document.querySelector(".session-id h1")?.textContent).toBe("Pantry");
+    expect(document.querySelector('.project[data-slug="pantry"]')?.getAttribute("data-current")).toBe("true");
+
+    // External disappearance of the shown thread also switches to a remaining sibling before an unrelated active project.
+    const pausedDocs = mkProject("pantry-docs", "Docs", { workspace: WS_PANTRY, paused: true });
+    await act(async () => {
+      at.setProjects([ledger, closedMain, pausedDocs]);
+    });
+    await flush();
+    await press(document.querySelector<HTMLElement>('.project[data-slug="pantry"] .project-select'));
+    await act(async () => {
+      at.setProjects([ledger, pausedDocs]);
+    });
+    await flush();
+    expect(document.querySelector(".session-id h1")?.textContent).toBe("Pantry / Docs");
+    expect(document.querySelector('.project[data-slug="pantry-docs"]')?.getAttribute("data-current")).toBe("true");
+  });
+
+  it("P3-5: direct host switch preserves the new host's stored folds without old host slugs overwriting them", async () => {
+    const wsBeta = { id: 1, name: "Beta" };
+    const betaMain = mkProject("beta", "Beta", { workspace: wsBeta });
+    const betaApi = mkProject("beta-api", "API", { workspace: wsBeta });
+
+    // Host B already has parent "1" folded in localStorage.
+    localStorage.setItem("cf4.layout.parents.folded.host-b", JSON.stringify(["1"]));
+
+    const at = makeThreadHost([pantryMain, pantryReminders], { hostId: "host-a" });
+    await mount(<App link={at.link} />);
+    expect(document.querySelector(".session-id h1")?.textContent).toBe("Pantry / Main");
+
+    // Switch directly from host-a to host-b (same link, no intermediate disconnect).
+    await act(async () => {
+      at.switchHost("host-b", [betaMain, betaApi]);
+    });
+    await flush();
+    await flush();
+
+    const betaToggle = document.querySelector<HTMLButtonElement>('.project-parent[data-parent="ws:1"] .project-parent-toggle')!;
+    expect(betaToggle.textContent).toContain("Beta");
+    expect(betaToggle.getAttribute("aria-expanded")).toBe("false");
+    expect(localStorage.getItem("cf4.layout.parents.folded.host-b")).toBe('["1"]');
+  });
+});

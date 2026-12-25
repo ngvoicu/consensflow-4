@@ -422,22 +422,12 @@ impl Harness for Claude {
 
     /// By `claude --help` (2.1): the options that say which conversation it is to be in, or
     /// that it is none to come back to.
-    fn names_a_conversation(&self, own_args: &[String]) -> bool {
-        const NAMING: &[&str] = &[
-            "-c",
-            "--continue",
-            "-r",
-            "--resume",
-            "--session-id",
-            "--fork-session",
-            "--from-pr",
-            "--teleport",
-            "--cloud",
-            "--bg",
-            "--background",
-            "--no-session-persistence",
-        ];
-        crate::any_option(own_args, NAMING)
+    fn conversation_flags(&self) -> crate::pick::ConversationFlags {
+        crate::pick::ConversationFlags {
+            named: &["-r", "--resume", "--session-id", "--from-pr", "--teleport", "--cloud"],
+            flags: &["-c", "--continue", "--fork-session", "--bg", "--background", "--no-session-persistence"],
+            ..Default::default()
+        }
     }
 
     /// `--model`, `--effort` (`claude --help`).

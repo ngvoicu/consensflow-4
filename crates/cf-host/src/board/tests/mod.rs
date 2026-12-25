@@ -61,6 +61,7 @@ mod team_news;
 #[cfg(unix)]
 mod teardown;
 mod terminals;
+mod threads;
 
 fn noop_program() -> String {
     if cfg!(windows) {

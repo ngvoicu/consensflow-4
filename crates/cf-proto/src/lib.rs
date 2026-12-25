@@ -18,7 +18,7 @@ pub use board::{
     BoardView, Coverage, HarnessReadiness, HistoryItemKind, HistoryItemMeta, HistoryItemView, KeptTask, LimitKind,
     LimitView, MemberRole, MemberSessionSpec, MemberView, MessageKind, MessageView, Off, OutcomeNeed,
     PendingSwitchView, ProjectView, RetryKey, RouteView, SlotWait, SwitchStart, TaskOutcome, TaskRefusalView,
-    TaskState, TaskView, TeamSlot, TerminalView, Tier, Withheld,
+    TaskState, TaskView, TeamSlot, TerminalView, Tier, Withheld, WorkspaceRef,
 };
 pub use capabilities::{
     BrowserAction, BrowserActionResult, BrowserAuthSessionView, BrowserAuthState, BrowserDiagnosticKind,
@@ -50,8 +50,9 @@ pub use host::{
     UpdateBlocker, BROWSER_USE_CAPABILITY, COMPUTER_USE_CAPABILITY, COMPUTER_USE_EXTENDED_CAPABILITY,
     CONSENSUS_GROUP_CAPABILITY, CONSENSUS_SEARCH_CAPABILITY, CONTINUE_SESSION_ID_CAPABILITY,
     HOST_CAPABILITIES_CAPABILITY, MAX_FRAME_BYTES, MIN_PROTOCOL_VERSION, NATIVE_SPECS_CAPABILITY,
-    PROJECT_MEMORY_CAPABILITY, PROTOCOL_VERSION, QUOTA_THRESHOLDS_CAPABILITY, REPLAY_CHUNK_BYTES, ROUTINES_CAPABILITY,
-    ROUTINE_DRAFT_CAPABILITY, ROUTINE_ON_DEMAND_CAPABILITY, TASK_CHECKS_CAPABILITY, TASK_SPEC_LINKS_CAPABILITY,
+    PROJECT_MEMORY_CAPABILITY, PROJECT_THREADS_CAPABILITY, PROTOCOL_VERSION, QUOTA_THRESHOLDS_CAPABILITY,
+    REPLAY_CHUNK_BYTES, ROUTINES_CAPABILITY, ROUTINE_DRAFT_CAPABILITY, ROUTINE_ON_DEMAND_CAPABILITY,
+    TASK_CHECKS_CAPABILITY, TASK_SPEC_LINKS_CAPABILITY,
 };
 pub use lease::{DesktopLeaseHolder, DesktopLeaseSnapshot, DesktopLeaseState, DesktopLeaseWaiter};
 pub use memory::{

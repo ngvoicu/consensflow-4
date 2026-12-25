@@ -45,7 +45,7 @@ import { UpdatesDialog } from "./dialogs/UpdatesDialog";
 import { useBoard, useLatchedConnection, useLinkState, useProjects } from "./hooks";
 import { InboxBanner, inboxItemsOf } from "./InboxBanner";
 import { waitingForYou } from "./lanes";
-import { foldsTo, peekPlacement } from "./layout";
+import { foldsTo, keepFoldedParents, keptFoldedParents, peekPlacement } from "./layout";
 import { CounselColumn } from "./CounselColumn";
 import { MachineSwitcher } from "./MachineSwitcher";
 import { type NoticeActionHandler, NoticesBanner } from "./NoticesBanner";
@@ -62,11 +62,30 @@ import {
   type SettingsSection,
   SpecsDialog,
   TeamInboxDialog,
+  ThreadDialog,
+  type ThreadMode,
 } from "./ProjectDialogs";
 import { ROUTINE_ON_DEMAND_CAPABILITY, ROUTINES_CAPABILITY } from "./routines";
-import { PROJECT_ACTS, type ProjectAct, useProjectActs } from "./projectActs";
-import { CONTINUE_SESSION_ID_CAPABILITY, nextProjectAfterArchive, type ProjectGroups, projectGroup, projectSaid, projectsInFolder, projectsNamed, projectToShow, takesTasks } from "./projectForms";
-import { type Back, type ProjectAction, ProjectMenu } from "./ProjectMenu";
+import { PROJECT_ACTS, type ProjectAct, runParentAct, useProjectActs } from "./projectActs";
+import {
+  CONTINUE_SESSION_ID_CAPABILITY,
+  groupOfParent,
+  hasSiblingThreads,
+  nextProjectAfterArchive,
+  parentPeersInFolder,
+  type ParentProject,
+  parentsOf,
+  PROJECT_THREADS_CAPABILITY,
+  type ProjectGroups,
+  projectGroup,
+  projectSaid,
+  projectsNamed,
+  projectTitle,
+  projectToShow,
+  takesTasks,
+  threadName,
+} from "./projectForms";
+import { type Back, type ProjectAction, ProjectMenu, type ProjectMenuItem } from "./ProjectMenu";
 import { ProjectsSidebar } from "./ProjectsSidebar";
 import { QuotaRail } from "./QuotaRail";
 import type { RecoveryContext } from "./RecoveryActions";
@@ -92,7 +111,28 @@ type WindowDialog =
   /** `initialRound`: straight to the report of that round. `initialRoutineId`: the list, with that routine marked. */
   | { kind: "routines"; initialRound?: number; initialRoutineId?: number }
   | { kind: "settings"; slug: string; fromMenu: boolean; editMember?: string }
-  | { kind: "rename" | "describe" | "remove"; slug: string; fromMenu: boolean };
+  | { kind: "rename"; slug: string; fromMenu: boolean; workspace?: boolean; parentKey?: string; parentSection?: "open" | "archived" }
+  | { kind: "describe"; slug: string; fromMenu: boolean }
+  | {
+      kind: "remove";
+      slug: string;
+      fromMenu: boolean;
+      parentKey?: string;
+      parentSection?: "open" | "archived";
+      parentName?: string;
+      targets: ProjectView[];
+    }
+  | { kind: "thread"; mode: ThreadMode; sourceSlug: string; fromMenu: boolean; parentKey?: string; parentSection?: "open" | "archived" };
+
+/** Open context menu on either a project/thread row or a multi-thread parent head. */
+type OpenMenu =
+  | { kind: "thread"; slug: string; x: number; y: number }
+  | { kind: "parent"; parentKey: string; section: "open" | "archived"; x: number; y: number };
+
+/** Pending keyboard focus target after a project or parent move settles in the sidebar. */
+type PendingFocusMove =
+  | { kind: "project"; slug: string; to: keyof ProjectGroups }
+  | { kind: "parent"; parentKey: string; slugs: string[]; to: keyof ProjectGroups };
 
 /**
  * Whether a dialog is about the project `slug` while it is the one shown: its stack, specs,
@@ -110,8 +150,11 @@ function dialogOfProject(dialog: WindowDialog, slug: string): boolean {
     case "rename":
     case "describe":
     case "settings":
-    case "remove":
       return dialog.slug === slug;
+    case "remove":
+      return dialog.targets.some((one) => one.slug === slug);
+    case "thread":
+      return dialog.sourceSlug === slug;
     default:
       return false;
   }
@@ -216,6 +259,7 @@ export function App({
   const canSearchConsensus = useHostCould(state, connection, CONSENSUS_SEARCH_CAPABILITY);
   const canRoutines = useHostCould(state, connection, ROUTINES_CAPABILITY);
   const canOnDemandRoutines = useHostCould(state, connection, ROUTINE_ON_DEMAND_CAPABILITY);
+  const canThreads = useHostCould(state, connection, PROJECT_THREADS_CAPABILITY);
   const since = state.kind === "connected" ? state.since : null;
   const quota = useQuotaStatus({
     bridge: link,
@@ -538,8 +582,21 @@ export function App({
   }, [project]);
   const [openTask, setOpenTask] = useState<string | null>(null);
   const [dialog, setDialog] = useState<WindowDialog | null>(null);
-  const [menu, setMenu] = useState<{ slug: string; x: number; y: number } | null>(null);
+  const dialogNow = useRef(dialog);
+  dialogNow.current = dialog;
+  // Tracks whether RemoveProjectDialog is actively exporting or removing so live list refreshes do not auto-close it.
+  const removeBusyRef = useRef(false);
+  const [menu, setMenu] = useState<OpenMenu | null>(null);
   const [said, setSaid] = useState<string | null>(null);
+  // Folded multi-thread parent IDs persisted per `latched.hostId` (never `sessionScope`, so reconnects keep folds).
+  const [foldedParentsState, setFoldedParentsState] = useState<{ hostId: string | undefined; ids: Set<string> }>(() => ({
+    hostId: latched.hostId,
+    ids: keptFoldedParents(latched.hostId),
+  }));
+  if (foldedParentsState.hostId !== latched.hostId) {
+    setFoldedParentsState({ hostId: latched.hostId, ids: keptFoldedParents(latched.hostId) });
+  }
+  const foldedParents = foldedParentsState.ids;
   useEffect(() => {
     if (said === null) {
       return;
@@ -711,9 +768,9 @@ export function App({
     noticeWarnings.length > 0 || noticeBanners.length > 0 || inboxItems.length > 0;
   // Archived projects stay folded under their count until asked for, anew on each host.
   const [archivedOpen, setArchivedOpen] = useState(false);
-  // An act on a project moves its card to another group. Where the keyboard was on that card:
-  // the group it follows the card to, once the list shows the move.
-  const focusAfterMove = useRef<{ slug: string; to: keyof ProjectGroups } | null>(null);
+  // An act on a project or parent moves its card to another group. Where the keyboard was on that
+  // card/head: the group it follows it to, once the list shows the move.
+  const focusAfterMove = useRef<PendingFocusMove | null>(null);
 
   const [inboxShown, setInboxShown] = useState<InboxShown>(null);
   const refreshNow = useRef(refresh);
@@ -748,6 +805,10 @@ export function App({
   const openInboxOf = (slug: string) => {
     inboxRead.current?.open(slug);
     const to = inboxShownNow.current?.project ?? slug;
+    const target = projectsNow.current?.find((one) => one.slug === to);
+    if (target?.workspace !== undefined) {
+      unfoldParentOf(String(target.workspace.id));
+    }
     if (to !== project) {
       setProject(to);
       setOpenTask(null);
@@ -773,6 +834,8 @@ export function App({
 
   const resetSessionView = () => {
     justStarted.current = null;
+    removeBusyRef.current = false;
+    shownWorkspaceRef.current = { scope: sessionScope, slug: null, workspaceId: null };
     setProject(null);
     setOpenTask(null);
     setShownIn({});
@@ -833,6 +896,13 @@ export function App({
   };
 
   const justStarted = useRef<string | null>(null);
+  // Last known workspace ID of the shown project on the current host scope, so removing the shown
+  // thread prefers a remaining sibling thread before falling back to another project.
+  const shownWorkspaceRef = useRef<{ scope: string; slug: string | null; workspaceId: number | null }>({
+    scope: sessionScope,
+    slug: null,
+    workspaceId: null,
+  });
   useEffect(() => {
     const listed = projects?.map((one) => one.slug) ?? null;
     if (project !== null && listed?.includes(project) && justStarted.current === project) {
@@ -840,24 +910,36 @@ export function App({
     }
     // The shown project is gone from the list (removed elsewhere), unless it was only just
     // started and the list has yet to name it: what was open on it goes too, and the window's
-    // own dialogs (machines, updates, a new project, the app's settings) stay.
+    // own dialogs (machines, updates, a new project, the app's settings) stay — as does a busy
+    // Remove dialog actively deleting multiple threads.
     const gone = project !== null && listed !== null && !listed.includes(project) && project !== justStarted.current ? project : null;
     if (gone !== null) {
       setOpenTask(null);
-      setDialog((was) => (was && dialogOfProject(was, gone) ? null : was));
+      setDialog((was) => (was && dialogOfProject(was, gone) && !(was.kind === "remove" && removeBusyRef.current) ? null : was));
     }
     // A project's menu goes with its project, shown or not, unless it was only just started.
     if (listed !== null) {
-      setMenu((was) => (was !== null && !listed.includes(was.slug) && was.slug !== justStarted.current ? null : was));
+      setMenu((was) => {
+        if (was === null) return null;
+        if (was.kind === "thread") {
+          return !listed.includes(was.slug) && was.slug !== justStarted.current ? null : was;
+        }
+        const parentStillExists = parentsOf(projects ?? []).some((one) => one.key === was.parentKey);
+        return parentStillExists ? was : null;
+      });
     }
-    const next = projectToShow(projects, project, justStarted.current);
+    const preferredWorkspaceId =
+      gone !== null && shownWorkspaceRef.current.scope === sessionScope && shownWorkspaceRef.current.slug === gone
+        ? shownWorkspaceRef.current.workspaceId
+        : null;
+    const next = projectToShow(projects, project, justStarted.current, preferredWorkspaceId);
     if (next !== null) {
       setProject(next);
     } else if (gone !== null) {
       // It was the last one: no project is shown.
       setProject(null);
     }
-  }, [projects, project]);
+  }, [projects, project, sessionScope]);
 
   const chief = useMemo(() => board?.members.find((m) => m.role === "chief") ?? null, [board]);
   const counsels = useMemo(
@@ -896,9 +978,10 @@ export function App({
   }, [openTask, dismissBoardPeek]);
 
   const current = projects?.find((one) => one.slug === project);
-  // Projects in one folder may go by one name: where a folder is shared, the slug is said too.
+  // Projects in one folder may go by one name: where another parent shares the folder, the slug is said too.
   const saidOf = (one: ProjectView) => projectSaid(projects ?? [], one);
-  const currentPeers = current ? projectsInFolder(projects ?? [], current.dir, current.slug) : [];
+  const currentTitle = current ? projectTitle(projects ?? [], current) : "No project";
+  const currentPeers = current ? parentPeersInFolder(projects ?? [], current) : [];
   const canArchive = state.kind === "connected" && state.host?.capabilities?.includes("project-archive") === true;
   const canNativeSpecs =
     state.kind === "connected" && state.host?.capabilities !== undefined
@@ -907,60 +990,419 @@ export function App({
   // One act at a time on each project of this host, from its card here or from the line over its board.
   const projectActs = useProjectActs(link, sessionScope, canArchive, () => hostCanNow("project-archive"));
   const cardOf = (slug: string) => `.project[data-slug="${CSS.escape(slug)}"]`;
+  const parentHeadOf = (parentKey: string, section?: "open" | "archived") => {
+    const base = `.project-parent[data-parent="${CSS.escape(parentKey)}"] .project-parent-toggle`;
+    if (section === "archived") return `.project-group[data-group="archived"] ${base}`;
+    if (section === "open") return `.project-group:not([data-group="archived"]) ${base}`;
+    return base;
+  };
   /** The keyboard, to `selector` in the list of projects: to the rail's arrow while the list is folded away. */
   const focusInProjects = (selector: string) =>
     document.querySelector<HTMLElement>(folds.projects && !projectsPeek.open ? ".sidebar .fold-icon" : selector)?.focus();
   const focusProject = (slug: string) => focusInProjects(`${cardOf(slug)} .project-select`);
-  // Once the list shows a card moved to its new group, the keyboard that was on it follows: to
-  // the card, or to the fold it went under. Not when it was put somewhere else meanwhile.
+  const focusParent = (parentKey: string, section?: "open" | "archived") => focusInProjects(parentHeadOf(parentKey, section));
+
+  const knownParentIdsOf = (list: readonly ProjectView[] | null): Set<string> | undefined => {
+    if (!list) return undefined;
+    const ids = new Set<string>();
+    for (const one of list) {
+      if (one.workspace !== undefined) ids.add(String(one.workspace.id));
+    }
+    return ids;
+  };
+  const toggleParentFold = useCallback((foldId: string) => {
+    setFoldedParentsState((was) => {
+      const next = new Set(was.ids);
+      if (next.has(foldId)) next.delete(foldId);
+      else next.add(foldId);
+      keepFoldedParents(was.hostId, next, knownParentIdsOf(projectsNow.current));
+      return { hostId: was.hostId, ids: next };
+    });
+  }, []);
+  const unfoldParentOf = useCallback((foldId: string | null | undefined) => {
+    if (!foldId) return;
+    setFoldedParentsState((was) => {
+      if (!was.ids.has(foldId)) return was;
+      const next = new Set(was.ids);
+      next.delete(foldId);
+      keepFoldedParents(was.hostId, next, knownParentIdsOf(projectsNow.current));
+      return { hostId: was.hostId, ids: next };
+    });
+  }, []);
+
+  // Auto-unfold a folded parent when navigating to a thread inside it (never on initial load or
+  // direct host switch, so persisted folds survive reload, reconnect, and switching hosts).
+  const prevProjectRef = useRef<{ scope: string; slug: string | null }>({ scope: sessionScope, slug: null });
+  useEffect(() => {
+    const prev = prevProjectRef.current;
+    if (prev.scope !== sessionScope || !projects) {
+      prevProjectRef.current = { scope: sessionScope, slug: null };
+      return;
+    }
+    const target = project !== null ? projects.find((one) => one.slug === project) : undefined;
+    if (!target) {
+      prevProjectRef.current = { scope: sessionScope, slug: null };
+      return;
+    }
+    shownWorkspaceRef.current = { scope: sessionScope, slug: target.slug, workspaceId: target.workspace?.id ?? null };
+    prevProjectRef.current = { scope: sessionScope, slug: target.slug };
+    if (prev.slug === null || prev.slug === target.slug) {
+      return;
+    }
+    if (target.workspace !== undefined) {
+      unfoldParentOf(String(target.workspace.id));
+    }
+  }, [project, projects, sessionScope, unfoldParentOf]);
+
+  // Auto-unfold a folded parent when a new thread is added to it (whether from this window or cf4 CLI).
+  const prevSlugsRef = useRef<{ scope: string; hostId: string | undefined; slugs: Set<string> | null }>({
+    scope: sessionScope,
+    hostId: latched.hostId,
+    slugs: null,
+  });
+  useEffect(() => {
+    if (prevSlugsRef.current.hostId !== latched.hostId || prevSlugsRef.current.scope !== sessionScope) {
+      // Never seed from `projects` on the render that switches host/scope: `useProjects` still holds
+      // the previous host's list until its own reset effect commits `null`.
+      prevSlugsRef.current = { scope: sessionScope, hostId: latched.hostId, slugs: null };
+      return;
+    }
+    if (!projects) {
+      prevSlugsRef.current = { scope: sessionScope, hostId: latched.hostId, slugs: null };
+      return;
+    }
+    const prev = prevSlugsRef.current.slugs;
+    const nextSlugs = new Set(projects.map((one) => one.slug));
+    prevSlugsRef.current = { scope: sessionScope, hostId: latched.hostId, slugs: nextSlugs };
+    if (!prev) {
+      return;
+    }
+    for (const one of projects) {
+      if (!prev.has(one.slug) && one.workspace !== undefined) {
+        unfoldParentOf(String(one.workspace.id));
+      }
+    }
+  }, [projects, latched.hostId, sessionScope, unfoldParentOf]);
+
+  // Once the list shows a card or parent moved to its new group, the keyboard that was on it follows:
+  // to the card/head, or to the fold it went under. A closed thread may remain visible inside its
+  // active parent card, so locate it within its parent's effective group as well.
   useEffect(() => {
     const moved = focusAfterMove.current;
-    const one = moved && projects?.find((each) => each.slug === moved.slug);
-    if (!moved || !one || projectGroup(one, canRoutines) !== moved.to) {
+    if (!moved || !projects) {
+      return;
+    }
+    if (moved.kind === "parent") {
+      const parent = parentsOf(projects).find((each) => each.key === moved.parentKey);
+      const allMoved =
+        parent !== undefined &&
+        moved.slugs.length > 0 &&
+        moved.slugs.every((slug) => {
+          const thread = parent.threads.find((each) => each.slug === slug);
+          return thread !== undefined && projectGroup(thread, canRoutines) === moved.to;
+        });
+      if (!allMoved) {
+        return;
+      }
+      focusAfterMove.current = null;
+      const focused = document.activeElement;
+      if (focused === null || focused === document.body) {
+        if (moved.to === "archived" && !archivedOpen) {
+          focusInProjects(".projects-archive-toggle");
+          return;
+        }
+        focusParent(moved.parentKey, moved.to === "archived" ? "archived" : "open");
+      }
+      return;
+    }
+    const one = projects.find((each) => each.slug === moved.slug);
+    if (!one || projectGroup(one, canRoutines) !== moved.to) {
       return;
     }
     focusAfterMove.current = null;
     const focused = document.activeElement;
     if (focused === null || focused === document.body) {
-      focusInProjects(moved.to === "archived" && !archivedOpen ? ".projects-archive-toggle" : `${cardOf(moved.slug)} .project-select`);
+      if (moved.to === "archived" && !archivedOpen) {
+        focusInProjects(".projects-archive-toggle");
+        return;
+      }
+      const multi = canThreads && hasSiblingThreads(projects, one);
+      if (multi && one.workspace !== undefined) {
+        const foldId = String(one.workspace.id);
+        const targetGroup =
+          moved.to === "archived"
+            ? "archived"
+            : groupOfParent(
+                projects.filter((each) => !each.archived && each.workspace?.id === one.workspace!.id),
+                canRoutines,
+              );
+        if (foldedParents.has(foldId)) {
+          focusInProjects(`.project-group[data-group="${targetGroup}"] ${parentHeadOf(`ws:${one.workspace.id}`)}`);
+          return;
+        }
+      }
+      focusInProjects(`${cardOf(moved.slug)} .project-select`);
     }
     // Only a change of the list moves a card.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [projects]);
+
+  const allParents = useMemo(() => parentsOf(projects ?? []), [projects]);
+  const openThreadDialog = (
+    mode: ThreadMode,
+    sourceSlug: string,
+    fromMenu: boolean,
+    parentKey?: string,
+    parentSection?: "open" | "archived",
+  ) => {
+    setDialog({
+      kind: "thread",
+      mode,
+      sourceSlug,
+      fromMenu,
+      ...(parentKey ? { parentKey } : {}),
+      ...(parentSection ? { parentSection } : {}),
+    });
+  };
+  const openRemoveSingle = (slug: string, fromMenu: boolean, fallback?: ProjectView) => {
+    const target = projects?.find((one) => one.slug === slug) ?? fallback;
+    if (!target) return;
+    setDialog({ kind: "remove", slug, fromMenu, targets: [{ ...target }] });
+  };
   const closeMenu = (back: Back) => {
-    const slug = menu?.slug;
+    const was = menu;
     setMenu(null);
-    if (!slug) return;
+    if (!was) return;
+    const restore = () => {
+      if (was.kind === "parent") focusParent(was.parentKey, was.section);
+      else focusProject(was.slug);
+    };
     if (back === "now") {
-      focusProject(slug);
+      restore();
     } else {
       setTimeout(() => {
         const focused = document.activeElement;
         if (focused === null || focused === document.body) {
-          focusProject(slug);
+          restore();
         }
       });
     }
   };
-  const chosen = (action: ProjectAction) => {
-    const slug = menu?.slug;
-    setMenu(null);
-    if (!slug) return;
-    if (action === "settings") {
-      setProject(slug);
-      setOpenTask(null);
+  const actOnParent = async (parent: ParentProject, section: "open" | "archived", act: ProjectAct) => {
+    const targets =
+      act === "close"
+        ? parent.threads.filter((one) => {
+            const g = projectGroup(one, canRoutines);
+            return g === "active" || g === "paused";
+          })
+        : act === "archive"
+          ? parent.threads.filter((one) => !one.archived)
+          : act === "restore"
+            ? parent.threads.filter((one) => Boolean(one.archived))
+            : section === "open"
+              ? parent.threads.filter((one) => !one.archived)
+              : parent.threads;
+    if (targets.length === 0) return;
+    const parentEl = document.querySelector(parentHeadOf(parent.key, section))?.closest(".project-parent");
+    const follow: PendingFocusMove | null = parentEl?.contains(document.activeElement)
+      ? { kind: "parent", parentKey: parent.key, slugs: targets.map((one) => one.slug), to: PROJECT_ACTS[act].to }
+      : null;
+    if (follow) {
+      focusAfterMove.current = follow;
     }
-    setDialog({ kind: action, slug, fromMenu: true });
+    const outcome = await runParentAct(
+      projectActs,
+      targets.map((one) => ({ slug: one.slug, label: threadName(one) })),
+      act,
+    );
+    if ((outcome.leftHost || outcome.succeeded.length < targets.length) && focusAfterMove.current === follow) {
+      focusAfterMove.current = null;
+    }
+    if (outcome.leftHost) {
+      return;
+    }
+    if (outcome.words !== null) {
+      setSaid(outcome.words);
+    }
+    if (act === "archive" && outcome.succeeded.length > 0 && shownNow.current !== null && outcome.succeeded.includes(shownNow.current)) {
+      const archivedCurrent = shownNow.current;
+      setProject(nextProjectAfterArchive(projectsNow.current ?? [], archivedCurrent, outcome.succeeded));
+      setOpenTask(null);
+      setDialog((was) => (was && outcome.succeeded.some((slug) => dialogOfProject(was, slug)) ? null : was));
+      setMenu((was) => (was?.kind === "thread" && outcome.succeeded.includes(was.slug) ? null : was));
+    }
+    refresh();
   };
-  const closeDialog = () => {
-    const was = dialog;
-    setDialog(null);
-    if (was && "fromMenu" in was && was.fromMenu) {
-      setTimeout(() => focusProject(was.slug));
+  const chosen = (action: ProjectAction) => {
+    const was = menu;
+    setMenu(null);
+    if (!was) return;
+    if (was.kind === "parent") {
+      const parent = allParents.find((one) => one.key === was.parentKey);
+      if (!parent) return;
+      const nonArchived = parent.threads.filter((one) => !one.archived);
+      const source = nonArchived.find((one) => one.slug === project) ?? nonArchived[0] ?? parent.threads[0];
+      if (!source) return;
+      switch (action) {
+        case "newThread":
+          openThreadDialog("new", source.slug, true, parent.key, was.section);
+          return;
+        case "renameParent":
+          setDialog({
+            kind: "rename",
+            slug: source.slug,
+            fromMenu: true,
+            workspace: true,
+            parentKey: parent.key,
+            parentSection: was.section,
+          });
+          return;
+        case "closeAll":
+          focusParent(parent.key, was.section);
+          void actOnParent(parent, was.section, "close");
+          return;
+        case "archiveParent":
+          focusParent(parent.key, was.section);
+          void actOnParent(parent, was.section, "archive");
+          return;
+        case "restoreParent":
+          focusParent(parent.key, was.section);
+          void actOnParent(parent, was.section, "restore");
+          return;
+        case "removeParent":
+          setDialog({
+            kind: "remove",
+            slug: source.slug,
+            fromMenu: true,
+            parentKey: parent.key,
+            parentSection: was.section,
+            parentName: parent.name,
+            targets: parent.threads.map((one) => ({ ...one })),
+          });
+          return;
+        default:
+          return;
+      }
+    }
+    const slug = was.slug;
+    switch (action) {
+      case "newThread":
+        openThreadDialog("new", slug, true);
+        return;
+      case "fork":
+        openThreadDialog("fork", slug, true);
+        return;
+      case "close":
+      case "resume":
+      case "archive":
+      case "restore":
+        focusProject(slug);
+        void actOnProject(slug, action);
+        return;
+      case "settings":
+        setProject(slug);
+        setOpenTask(null);
+        setDialog({ kind: "settings", slug, fromMenu: true });
+        return;
+      case "rename":
+      case "describe":
+        setDialog({ kind: action, slug, fromMenu: true });
+        return;
+      case "remove":
+        openRemoveSingle(slug, true);
+        return;
+      default:
+        return;
+    }
+  };
+  const closeDialog = (opened: WindowDialog) => {
+    if (dialogNow.current !== opened) {
+      return;
+    }
+    setDialog((now) => (now === opened ? null : now));
+    if ("fromMenu" in opened && opened.fromMenu) {
+      const parentKey = "parentKey" in opened ? opened.parentKey : undefined;
+      const parentSection = "parentSection" in opened ? opened.parentSection : undefined;
+      const slug = "slug" in opened ? opened.slug : "sourceSlug" in opened ? opened.sourceSlug : undefined;
+      setTimeout(() => {
+        if (dialogNow.current !== null) return;
+        if (parentKey) focusParent(parentKey, parentSection);
+        else if (slug) focusProject(slug);
+      });
     }
   };
   const ofDialog = dialog && "slug" in dialog ? projects?.find((one) => one.slug === dialog.slug) : undefined;
-  const ofMenu = menu ? projects?.find((one) => one.slug === menu.slug) : undefined;
+  const ofThreadDialog = dialog?.kind === "thread" ? projects?.find((one) => one.slug === dialog.sourceSlug) : undefined;
+  const threadDialogSources = useMemo(() => {
+    if (!ofThreadDialog || !projects) return ofThreadDialog ? [ofThreadDialog] : [];
+    if (ofThreadDialog.workspace === undefined) return [ofThreadDialog];
+    return projects.filter((one) => !one.archived && one.workspace?.id === ofThreadDialog.workspace!.id);
+  }, [ofThreadDialog, projects]);
+
+  const menuProps = useMemo((): { name: string; items: ProjectMenuItem[] } | null => {
+    if (!menu) return null;
+    if (menu.kind === "parent") {
+      const parent = allParents.find((one) => one.key === menu.parentKey);
+      if (!parent) return null;
+      const cardThreads = menu.section === "archived"
+        ? parent.threads.filter((one) => Boolean(one.archived))
+        : parent.threads.filter((one) => !one.archived);
+      const items: ProjectMenuItem[] = [];
+      if (canThreads && menu.section === "open" && cardThreads.length > 0) {
+        items.push({ action: "newThread", label: "New thread…" });
+      }
+      if (canThreads) {
+        items.push({ action: "renameParent", label: "Rename project…" });
+      }
+      if (menu.section === "open") {
+        const anyRunningOrPaused = cardThreads.some((one) => {
+          const g = projectGroup(one, canRoutines);
+          return g === "active" || g === "paused";
+        });
+        if (anyRunningOrPaused) {
+          items.push({ action: "closeAll", label: "Close all", separate: items.length > 0 });
+        } else if (canArchive) {
+          items.push({ action: "archiveParent", label: "Archive", separate: items.length > 0 });
+        }
+      } else if (canArchive) {
+        items.push({ action: "restoreParent", label: "Restore", separate: items.length > 0 });
+      }
+      items.push({ action: "removeParent", label: "Remove project…", danger: true });
+      return { name: parent.name, items };
+    }
+    const one = projects?.find((candidate) => candidate.slug === menu.slug);
+    const isMulti = Boolean(canThreads && one && hasSiblingThreads(projects ?? [], one));
+    const items: ProjectMenuItem[] = [];
+    const offerThreadStart = Boolean(canThreads && one && !one.archived);
+    if (offerThreadStart) {
+      items.push({ action: "newThread", label: "New thread…" });
+      items.push({ action: "fork", label: "Fork…" });
+    }
+    items.push({ action: "rename", label: "Rename…", ...(offerThreadStart ? { separate: true } : {}) });
+    items.push({ action: "describe", label: "Description…" });
+    items.push({ action: "settings", label: "Project settings…" });
+    if (isMulti && one) {
+      const g = projectGroup(one, canRoutines);
+      let firstAct = true;
+      const addAct = (action: "close" | "resume" | "archive" | "restore", label: string) => {
+        items.push({ action, label, ...(firstAct ? { separate: true } : {}) });
+        firstAct = false;
+      };
+      if (g === "active") {
+        addAct("close", "Close");
+      } else if (g === "paused") {
+        addAct("close", "Close");
+        addAct("resume", "Resume");
+      } else if (g === "closed") {
+        addAct("resume", "Resume");
+        if (canArchive) addAct("archive", "Archive");
+      } else if (g === "archived" && canArchive) {
+        addAct("restore", "Restore");
+      }
+    }
+    items.push({ action: "remove", label: isMulti ? "Remove thread…" : "Remove project…", danger: true });
+    return { name: one ? saidOf(one) : menu.slug, items };
+  }, [menu, allParents, projects, canThreads, canRoutines, canArchive]);
   const task: TaskView | undefined = board?.tasks.find((one) => one.id === openTask);
   const waiting = board ? waitingForYou(board).inboxCount : 0;
   const routinesAttention = board?.routinesAttention ?? 0;
@@ -1007,7 +1449,9 @@ export function App({
    * archived one is shut. An answer that comes after the window went to another host changes nothing here.
    */
   const actOnProject = async (slug: string, act: ProjectAct) => {
-    const follow = document.querySelector(cardOf(slug))?.contains(document.activeElement) ? { slug, to: PROJECT_ACTS[act].to } : null;
+    const follow: PendingFocusMove | null = document.querySelector(cardOf(slug))?.contains(document.activeElement)
+      ? { kind: "project", slug, to: PROJECT_ACTS[act].to }
+      : null;
     const asked = projectActs.run(slug, act);
     if (!asked) {
       return;
@@ -1031,7 +1475,7 @@ export function App({
       setProject(nextProjectAfterArchive(projectsNow.current ?? [], slug));
       setOpenTask(null);
       setDialog((was) => (was && dialogOfProject(was, slug) ? null : was));
-      setMenu((was) => (was?.slug === slug ? null : was));
+      setMenu((was) => (was?.kind === "thread" && was.slug === slug ? null : was));
     }
     refresh();
   };
@@ -1102,7 +1546,7 @@ export function App({
         <ComputerUseControl use={computerUse} isRemote={isRemote} />
         <div className="session-id">
           {/* In full on hover: the name is cut short where the bar has no room for it. */}
-          <h1 title={current?.name}>{current ? current.name : "No project"}</h1>
+          <h1 title={current ? currentTitle : undefined}>{currentTitle}</h1>
           {current?.archived ? <span className="project-state">archived</span> : null}
           {current && currentPeers.length > 0 ? (
             <span className="project-shared" title={`Shares this folder with ${projectsNamed(currentPeers)}: files and Git are shared, each board is its own`}>
@@ -1254,6 +1698,7 @@ export function App({
 
       <ProjectsSidebar
         projects={projects}
+        board={board}
         problem={projectsProblem}
         shown={project}
         folded={folds.projects}
@@ -1261,9 +1706,12 @@ export function App({
         rail={projectsPeek.rail}
         pending={projectActs.pending}
         canArchive={canArchive}
+        canThreads={canThreads}
         tellsClosed={canRoutines}
         archivedOpen={archivedOpen}
+        foldedParents={foldedParents}
         onArchivedOpen={setArchivedOpen}
+        onToggleParentFold={toggleParentFold}
         onFold={() => foldPanel("projects")}
         onSelect={(slug) => {
           if (folds.projects) projectsPeek.dismiss();
@@ -1271,9 +1719,11 @@ export function App({
           setOpenTask(null);
           setDialog(null);
         }}
-        onMenu={(slug, x, y) => setMenu({ slug, x, y })}
+        onMenu={(slug, x, y) => setMenu({ kind: "thread", slug, x, y })}
+        onParentMenu={(parent, section, x, y) => setMenu({ kind: "parent", parentKey: parent.key, section, x, y })}
         onAct={(slug, act) => void actOnProject(slug, act)}
-        onRemove={(slug) => setDialog({ kind: "remove", slug, fromMenu: false })}
+        onRemove={(slug) => openRemoveSingle(slug, false)}
+        onNewThread={(sourceSlug) => openThreadDialog("new", sourceSlug, false)}
       />
 
       <main
@@ -1480,9 +1930,38 @@ export function App({
         ) : null}
       </main>
 
-      {menu ? <ProjectMenu name={ofMenu ? saidOf(ofMenu) : menu.slug} at={menu} onChoose={chosen} onClose={closeMenu} /> : null}
-      {dialog?.kind === "rename" && ofDialog ? <RenameDialog bridge={link} project={ofDialog} onSaid={setSaid} onClose={closeDialog} /> : null}
-      {dialog?.kind === "describe" && ofDialog ? <DescribeDialog bridge={link} project={ofDialog} onSaid={setSaid} onClose={closeDialog} /> : null}
+      {menu && menuProps ? (
+        <ProjectMenu name={menuProps.name} at={menu} items={menuProps.items} onChoose={chosen} onClose={closeMenu} />
+      ) : null}
+      {dialog?.kind === "rename" && ofDialog ? (
+        <RenameDialog
+          bridge={link}
+          project={ofDialog}
+          workspace={Boolean(dialog.workspace)}
+          isThread={!dialog.workspace && canThreads && hasSiblingThreads(projects ?? [], ofDialog)}
+          onSaid={setSaid}
+          onClose={() => closeDialog(dialog)}
+        />
+      ) : null}
+      {dialog?.kind === "describe" && ofDialog ? <DescribeDialog bridge={link} project={ofDialog} onSaid={setSaid} onClose={() => closeDialog(dialog)} /> : null}
+      {dialog?.kind === "thread" && ofThreadDialog ? (
+        <ThreadDialog
+          bridge={link}
+          mode={dialog.mode}
+          source={ofThreadDialog}
+          sources={threadDialogSources}
+          onStarted={(started, words) => {
+            if (started.workspace !== undefined) {
+              unfoldParentOf(String(started.workspace.id));
+            }
+            justStarted.current = started.slug;
+            setProject(started.slug);
+            setOpenTask(null);
+            setSaid(words);
+          }}
+          onClose={() => closeDialog(dialog)}
+        />
+      ) : null}
       {dialog?.kind === "settings" && board && board.project.slug === dialog.slug ? (
         <ProjectSettingsDialog
           initialMember={dialog.editMember}
@@ -1493,7 +1972,7 @@ export function App({
           hostLabel={activeMachineLabel}
           canContinueSessionId={canContinueSessionId}
           onChanged={refresh}
-          onRemove={() => setDialog({ kind: "remove", slug: board.project.slug, fromMenu: false })}
+          onRemove={() => openRemoveSingle(board.project.slug, false, board.project)}
           onRenamed={(from, to) => {
             const slug = board.project.slug;
             setShownIn((was) => {
@@ -1502,31 +1981,43 @@ export function App({
               return { ...was, [slug]: list.map((item) => (item === from ? to : item)) };
             });
           }}
-          onClose={closeDialog}
+          onClose={() => closeDialog(dialog)}
         />
       ) : null}
-      {dialog?.kind === "remove" && ofDialog ? (
+      {dialog?.kind === "remove" && dialog.targets.length > 0 ? (
         <RemoveProjectDialog
+          key={dialog.targets.map((one) => one.slug).join("\0")}
           bridge={link}
-          project={ofDialog}
+          targets={dialog.targets}
+          parentName={dialog.parentName}
           projects={projects ?? []}
           canNativeSpecs={canNativeSpecs}
-          onRemoved={(words) => {
-            const removedSlug = ofDialog.slug;
+          onBusyChange={(busy) => {
+            removeBusyRef.current = busy;
+          }}
+          onRemoved={(words, removedSlugs) => {
+            const removed = removedSlugs ?? dialog.targets.map((one) => one.slug);
             setShownIn((was) => {
-              if (!(removedSlug in was)) return was;
+              if (!removed.some((slug) => slug in was)) return was;
               const next = { ...was };
-              delete next[removedSlug];
+              for (const slug of removed) delete next[slug];
               return next;
             });
-            if (project === removedSlug) {
-              setProject(null);
+            if (shownNow.current !== null && removed.includes(shownNow.current)) {
+              const removedView =
+                projectsNow.current?.find((one) => one.slug === shownNow.current) ??
+                dialog.targets.find((one) => one.slug === shownNow.current);
+              const preferredWsId =
+                removedView?.workspace?.id ??
+                (shownWorkspaceRef.current.scope === sessionScope ? shownWorkspaceRef.current.workspaceId : null);
+              const remaining = (projectsNow.current ?? []).filter((one) => !removed.includes(one.slug));
+              setProject(projectToShow(remaining, null, null, preferredWsId));
               setOpenTask(null);
             }
             setSaid(words);
             refresh();
           }}
-          onClose={closeDialog}
+          onClose={() => closeDialog(dialog)}
         />
       ) : null}
       {dialog?.kind === "newProject" ? (
@@ -1544,7 +2035,7 @@ export function App({
             setOpenTask(null);
             setSaid(words);
           }}
-          onClose={closeDialog}
+          onClose={() => closeDialog(dialog)}
         />
       ) : null}
       {machines && dialog?.kind === "addMachine" ? (
@@ -1557,7 +2048,7 @@ export function App({
               }
             });
           }}
-          onClose={closeDialog}
+          onClose={() => closeDialog(dialog)}
         />
       ) : null}
       {machines && dialog?.kind === "machineSettings" ? (
@@ -1583,11 +2074,11 @@ export function App({
           onRemove={(machineId) => leaveMachine(() => machines.remove(machineId))}
           onPauseReconnect={() => link.pauseReconnect?.()}
           onResumeReconnect={() => link.resumeReconnect?.()}
-          onClose={closeDialog}
+          onClose={() => closeDialog(dialog)}
         />
       ) : null}
       {updates && dialog?.kind === "updates" ? (
-        <UpdatesDialog updates={updates} snapshot={updateSnapshot} link={link} onSnapshot={setUpdateSnapshot} onClose={closeDialog} />
+        <UpdatesDialog updates={updates} snapshot={updateSnapshot} link={link} onSnapshot={setUpdateSnapshot} onClose={() => closeDialog(dialog)} />
       ) : null}
       {notices && modalNotices.length > 0 && !noticesClosed && !dialog && !inboxShown && !browserViewerOpen ? (
         <StartupNoticesDialog
@@ -1622,20 +2113,20 @@ export function App({
           board={board}
           initialTaskId={dialog.taskId}
           onOpenTask={(taskId) => {
-            setDialog(null);
+            closeDialog(dialog);
             setOpenTask(taskId);
           }}
-          onClose={closeDialog}
+          onClose={() => closeDialog(dialog)}
         />
       ) : null}
       {board && dialog?.kind === "specs" ? (
         <SpecsDialog
           bridge={link}
           projectSlug={board.project.slug}
-          projectName={board.project.name}
+          projectName={saidOf(board.project)}
           archived={Boolean(board.project.archived)}
           onChanged={refresh}
-          onClose={() => setDialog(null)}
+          onClose={() => closeDialog(dialog)}
         />
       ) : null}
       {board && dialog?.kind === "memory" ? (
@@ -1643,10 +2134,10 @@ export function App({
           key={board.project.slug}
           bridge={link}
           projectSlug={board.project.slug}
-          projectName={board.project.name}
+          projectName={saidOf(board.project)}
           archived={Boolean(board.project.archived)}
           change={board.change}
-          onClose={closeDialog}
+          onClose={() => closeDialog(dialog)}
         />
       ) : null}
       {board && canRoutines && dialog?.kind === "routines" ? (
@@ -1654,13 +2145,14 @@ export function App({
           key={`${board.project.slug}:${dialog.initialRound ?? ""}:${dialog.initialRoutineId ?? ""}`}
           bridge={link}
           project={board.project}
+          projects={projects ?? []}
           members={board.members}
           change={board.change}
           canHostCapabilities={canHostCapabilities}
           canOnDemand={canOnDemandRoutines}
           initialRound={dialog.initialRound}
           initialRoutineId={dialog.initialRoutineId}
-          onClose={closeDialog}
+          onClose={() => closeDialog(dialog)}
         />
       ) : null}
       {browserViewerOpen && browserReach !== null && browserAuth?.state === "awaitingLogin" && browserAuth.interactiveViewerAvailable ? (
@@ -1696,7 +2188,7 @@ export function App({
           // A save here may be of Computer Use: its control in the command bar goes by what the host answered, at once.
           onCapabilitiesView={(view) => setComputerUseMode(view.settings.computerUse)}
           onClose={() => {
-            setDialog(null);
+            closeDialog(dialog);
             refresh();
           }}
         />
@@ -1707,10 +2199,10 @@ export function App({
           tasks={openStack}
           members={board.members}
           onOpen={(one) => {
-            setDialog(null);
+            closeDialog(dialog);
             setOpenTask(one.id);
           }}
-          onClose={() => setDialog(null)}
+          onClose={() => closeDialog(dialog)}
         />
       ) : null}
     </div>

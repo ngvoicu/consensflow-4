@@ -214,7 +214,7 @@ describe("folders, compared", () => {
 
 describe("a new project in a folder another works in", () => {
   const SHARED_FOLDER =
-    "Shared folder. Alpha (alpha) already works in this folder. Starting another project here gives it a board, slug, team, tasks and history of its own. Files and Git in the folder stay shared on disk by design: ConsensFlow makes no copies, clones, merges or worktrees.";
+    "Shared folder. Alpha (alpha) already works in this folder. Starting another project here gives it a board, slug, team, tasks and history of its own. For other work in the same project, start a thread instead. Files and Git in the folder stay shared on disk by design: ConsensFlow makes no copies, clones, merges or worktrees.";
   const dialog = (at: ReturnType<typeof host>, existing: ProjectView[]) =>
     mount(<NewProjectDialog bridge={at.link} existingProjects={existing} onStarted={() => undefined} onClose={() => undefined} />);
   const started = (at: ReturnType<typeof host>) => at.made("projectStart").map(({ call }) => (call.call === "projectStart" ? { dir: call.dir, specs: call.specs } : null));

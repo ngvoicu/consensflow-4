@@ -23,6 +23,7 @@ mod messages;
 mod projects;
 mod routing;
 mod tasks;
+mod threads;
 mod views;
 
 struct Demo {

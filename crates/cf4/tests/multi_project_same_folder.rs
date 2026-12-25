@@ -354,3 +354,30 @@ async fn two_projects_in_one_folder_with_the_same_team_never_reach_each_other() 
     let (board, failed) = text_of(&results[0]);
     assert!(!failed && board.contains("Beta work"), "{board}");
 }
+
+/// A thread is started from the folder of its project alone, forked with what is asked, and listed under
+/// that project. From then on the folder names neither of the two.
+#[tokio::test]
+async fn a_thread_is_started_from_its_projects_folder_and_listed_under_the_project() {
+    let shared = Shared::new().await;
+    let (dir, at) = (shared.dir.as_path(), shared.at());
+    shared.ok(dir, &["project", "add", "--name", "Site", "--harness", "mcp-idle"]).await;
+    assert_eq!(
+        shared.ok(dir, &["project", "thread", "Billing", "--fork", "--description", "Invoices first"]).await,
+        format!("Project Site / Billing (site-billing) is started at {at}\n")
+    );
+    assert_eq!(
+        shared.ok(dir, &["project", "list"]).await,
+        format!(
+            "site  Site  {at}\nsite-billing  Site / Billing  {at}  Invoices first  [forked from site]\n\
+             Projects that share a folder are told apart by short name: pass --project <slug>.\n"
+        )
+    );
+    let thread = shared.board("site-billing").await;
+    assert_eq!(
+        thread.members.iter().map(|one| (one.name.as_str(), one.running)).collect::<Vec<_>>(),
+        [("chief", true)]
+    );
+    let why = shared.refused(dir, &["project", "thread", "Search"]).await;
+    assert!(why.contains(&tie(at, "site, site-billing")), "{why}");
+}

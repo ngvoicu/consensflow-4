@@ -107,3 +107,68 @@ export function useProjectActs(bridge: Bridge, scope: string, canArchive = false
   };
   return { canArchive, pending: drawn.of === session.current ? drawn.pending : NONE, run, leave };
 }
+
+const PAST_TENSE: Record<ProjectAct, { done: string; participle: string }> = {
+  close: { done: "Closed", participle: "closed" },
+  resume: { done: "Resumed", participle: "resumed" },
+  archive: { done: "Archived", participle: "archived" },
+  restore: { done: "Restored", participle: "restored" },
+};
+
+/** Outcome of a sequential parent-level loop (`Close all`, `Archive`, `Restore`). */
+export interface ParentActOutcome {
+  /** Thread slugs that succeeded before stopping (or all targets on full success). */
+  succeeded: string[];
+  /** Human-readable status when an error stopped the loop or a thread reported a warning. */
+  words: string | null;
+  /** True when the window left the host mid-loop and nothing further should change here. */
+  leftHost: boolean;
+}
+
+/**
+ * Runs `act` thread-by-thread via `acts.run`, stopping on the first refusal or error (or host
+ * departure) so each row reflects its own progress and partial completions are reported clearly.
+ */
+export async function runParentAct(
+  acts: Pick<ProjectActs, "run">,
+  targets: readonly { slug: string; label: string }[],
+  act: ProjectAct,
+): Promise<ParentActOutcome> {
+  const succeeded: string[] = [];
+  const notes: string[] = [];
+  const total = targets.length;
+  const { done, participle } = PAST_TENSE[act];
+  for (const target of targets) {
+    const asked = acts.run(target.slug, act);
+    if (!asked) {
+      const prefix = succeeded.length > 0 ? `${done} ${succeeded.length} of ${total} threads. ` : "";
+      return {
+        succeeded,
+        words: `${prefix}${target.label} was not ${participle}: another action is already under way on it.`,
+        leftHost: false,
+      };
+    }
+    const result = await asked;
+    if (result === null) {
+      return { succeeded, words: null, leftHost: true };
+    }
+    if (!result.ok) {
+      const why = result.words ?? "the host refused";
+      const prefix = succeeded.length > 0 ? `${done} ${succeeded.length} of ${total} threads. ` : "";
+      return {
+        succeeded,
+        words: `${prefix}${target.label} was not ${participle}: ${why}`,
+        leftHost: false,
+      };
+    }
+    succeeded.push(target.slug);
+    if (result.words) {
+      notes.push(`${target.label}: ${result.words}`);
+    }
+  }
+  return {
+    succeeded,
+    words: notes.length > 0 ? notes.join(" ") : null,
+    leftHost: false,
+  };
+}

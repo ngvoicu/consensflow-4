@@ -57,7 +57,7 @@ const counsel = (name: string, harness: string, model: string): MemberView => {
 const minutesAgo = (minutes: number) => Date.now() - minutes * 60_000;
 
 const BOARD: BoardView = {
-  project: { slug: "pantry", name: "pantry", dir: "/Users/demo/projects/pantry", description: "the household app", paused: false },
+  project: { slug: "pantry", name: "pantry", dir: "/Users/demo/projects/pantry", description: "the household app", paused: false, workspace: { id: 1, name: "pantry" } },
   change: 1,
   unreadForYou: 1,
   defaultTeamDiffering: [],
@@ -165,16 +165,17 @@ export function fixtureMemorySearch(
 }
 
 /**
- * The made-up projects, as the list on the left groups them: the board's own and one more at
- * work, one only paused, one closed, one archived. Close, Resume, Archive and Restore in the preview move them
- * between the groups as the host does, and change nothing else.
+ * The made-up projects, as the list on the left groups them: the board's own, a fork of it and one
+ * more at work, one only paused, one closed, one archived. Close, Resume, Archive and Restore in the
+ * preview move them between the groups as the host does, and change nothing else.
  */
 const PROJECTS: ProjectView[] = [
   BOARD.project,
-  { slug: "ledger", name: "ledger", dir: "/Users/demo/projects/ledger", description: null, paused: false },
-  { slug: "cellar", name: "cellar", dir: "/Users/demo/projects/cellar", description: "what is kept downstairs", paused: true, closed: true },
-  { slug: "orchard", name: "orchard", dir: "/Users/demo/projects/orchard", description: null, paused: true },
-  { slug: "attic", name: "attic", dir: "/Users/demo/projects/attic", description: null, paused: true, closed: true, archived: true },
+  { slug: "pantry-reminders", name: "reminders", dir: "/Users/demo/projects/pantry", description: null, paused: false, workspace: { id: 1, name: "pantry" }, forkedFrom: "pantry" },
+  { slug: "ledger", name: "ledger", dir: "/Users/demo/projects/ledger", description: null, paused: false, workspace: { id: 2, name: "ledger" } },
+  { slug: "cellar", name: "cellar", dir: "/Users/demo/projects/cellar", description: "what is kept downstairs", paused: true, closed: true, workspace: { id: 3, name: "cellar" } },
+  { slug: "orchard", name: "orchard", dir: "/Users/demo/projects/orchard", description: null, paused: true, workspace: { id: 4, name: "orchard" } },
+  { slug: "attic", name: "attic", dir: "/Users/demo/projects/attic", description: null, paused: true, closed: true, archived: true, workspace: { id: 5, name: "attic" } },
 ];
 
 /** The made-up global rules, as the host tells them: read in Settings, and never changed in the preview. */
@@ -545,6 +546,7 @@ class FixtureLink implements Link {
         "continue-session-id",
         "routines",
         "routine-on-demand",
+        "project-threads",
       ],
     },
   };
@@ -834,6 +836,51 @@ class FixtureLink implements Link {
     return now;
   }
 
+  /** Starts another thread of the project `source` is one of, as the host does: beside it, and at work. */
+  private startThread(source: string | null, call: Extract<BoardCall, { call: "projectThreadStart" }>): HostResponse {
+    const from = this.projects.find((one) => one.slug === source);
+    if (!from) return NO_PROJECT;
+    if (from.archived) {
+      return { kind: "error", code: "refused", message: `${from.name} is archived; restore it first before starting a thread from it (cf4 project restore)` };
+    }
+    const wanted = `${from.workspace?.name ?? from.name} ${call.name}`.toLowerCase().replace(/[^a-z0-9]+/g, "-");
+    let slug = wanted;
+    for (let again = 2; this.projects.some((one) => one.slug === slug); again += 1) slug = `${wanted}-${again}`;
+    const project: ProjectView = {
+      slug,
+      name: call.name,
+      dir: from.dir,
+      description: call.description || null,
+      paused: false,
+      ...(from.workspace ? { workspace: from.workspace } : {}),
+      ...(call.fork ? { forkedFrom: from.slug } : {}),
+    };
+    this.projects.push(project);
+    this.changedOn(slug);
+    return { kind: "board", reply: { reply: "projectStarted", project, chief_failed: null, not_started: [] } };
+  }
+
+  /** Renames a made-up thread, or its project over all its threads: a sole thread renames its workspace too, matching the real host. */
+  private rename(slug: string | null, call: Extract<BoardCall, { call: "projectRename" }>): HostResponse {
+    const named = this.projects.find((one) => one.slug === slug);
+    if (!named) return NO_PROJECT;
+    const soleInWorkspace =
+      !call.workspace &&
+      named.workspace !== undefined &&
+      this.projects.filter((one) => one.workspace?.id === named.workspace!.id).length === 1;
+    const workspace = call.workspace || soleInWorkspace ? named.workspace : undefined;
+    const was = call.workspace ? (named.workspace?.name ?? named.name) : named.name;
+    const renamed = this.projects.filter((one) => (call.workspace && workspace ? one.workspace?.id === workspace.id : one === named));
+    const now = renamed.map((one) => ({
+      ...one,
+      name: !call.workspace || one.name === was ? call.name : one.name,
+      ...(workspace ? { workspace: { ...workspace, name: call.name } } : {}),
+    }));
+    this.projects = this.projects.map((one) => now[renamed.indexOf(one)] ?? one);
+    for (const one of now) this.changedOn(one.slug);
+    return { kind: "board", reply: { reply: "projectRenamed", project: now[renamed.indexOf(named)] ?? named, was } };
+  }
+
   /** Says that a project's board changed. */
   private changedOn(project: string): void {
     this.change += 1;
@@ -898,6 +945,10 @@ class FixtureLink implements Link {
               ? { kind: "board", reply: { reply: "projectResumed", project, started: BOARD.members.map((member) => member.name), not_started: [] } }
               : NO_PROJECT;
           }
+          case "projectThreadStart":
+            return this.startThread(request.project, request.call);
+          case "projectRename":
+            return this.rename(request.project, request.call);
           case "projectArchive": {
             const was = this.projects.find((one) => one.slug === request.project);
             if (was && !was.paused) {

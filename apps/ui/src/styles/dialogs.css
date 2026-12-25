@@ -622,6 +622,15 @@ dialog.dialog-wide > .dialog-form > .dialog-actions {
   line-height: 1.5;
 }
 .shared-folder-note code { font: 11.5px var(--mono); }
+.project-thread-summary {
+  display: grid;
+  gap: 4px;
+  padding: 10px 12px;
+  border: 1px solid var(--line-soft);
+  border-radius: 8px;
+  background: rgba(255, 255, 255, .02);
+}
+.project-thread-summary strong { color: var(--text); font-weight: 600; }
 
 .icon-button { display: inline-flex; align-items: center; justify-content: center; width: 34px; height: 34px; padding: 0; border-radius: 8px; border: 1px solid var(--line); background: transparent; color: var(--muted); cursor: pointer; }
 .icon-button:hover:not(:disabled) { color: var(--text); border-color: var(--muted); }

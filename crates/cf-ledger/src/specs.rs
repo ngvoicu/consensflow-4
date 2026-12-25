@@ -823,6 +823,55 @@ impl Ledger {
         )
     }
 
+    /// Copies the specs of one project, with their criteria, into another that has none and holds the copy
+    /// of its memory ([`Ledger::memory_clone_project`]). The tasks stay behind, and links to them with it:
+    /// what a spec shows of its tasks' memory is linked to its copy by hand.
+    pub fn specs_clone_project(&self, old_project_id: i64, new_project_id: i64) -> Result<(), LedgerError> {
+        self.atomic(|| {
+            self.exec(
+                "INSERT INTO project_specs (
+                     project_id, slug, title, status, priority, objective, body_md, milestones_json,
+                     created_at_ms, updated_at_ms
+                 )
+                 SELECT ?2, slug, title, status, priority, objective, body_md, milestones_json,
+                     created_at_ms, updated_at_ms
+                 FROM project_specs WHERE project_id = ?1 ORDER BY id",
+                [old_project_id, new_project_id],
+            )?;
+            self.exec(
+                "INSERT INTO spec_criteria (
+                     spec_id, seq, text, accepted, accepted_by, accepted_at_ms, needs_recheck, updated_at_ms
+                 )
+                 SELECT copy.id, c.seq, c.text, c.accepted, c.accepted_by, c.accepted_at_ms, c.needs_recheck,
+                     c.updated_at_ms
+                 FROM project_specs AS s
+                 JOIN project_specs AS copy ON copy.project_id = ?2 AND copy.slug = s.slug
+                 JOIN spec_criteria AS c ON c.spec_id = s.id
+                 WHERE s.project_id = ?1 ORDER BY c.id",
+                [old_project_id, new_project_id],
+            )?;
+            self.exec(
+                "INSERT INTO spec_memory_links (spec_id, memory_id)
+                 SELECT copy.id, copy_m.id
+                 FROM project_specs AS s
+                 JOIN project_specs AS copy ON copy.project_id = ?2 AND copy.slug = s.slug
+                 JOIN spec_memory_links AS l ON l.spec_id = s.id
+                 JOIN project_memory AS m ON m.id = l.memory_id
+                 JOIN project_memory AS copy_m ON copy_m.project_id = ?2 AND copy_m.seq = m.seq
+                 WHERE s.project_id = ?1
+                 UNION
+                 SELECT copy.id, copy_m.id
+                 FROM project_specs AS s
+                 JOIN project_specs AS copy ON copy.project_id = ?2 AND copy.slug = s.slug
+                 JOIN spec_task_links AS l ON l.spec_id = s.id
+                 JOIN project_memory AS m ON m.source_task_id = l.task_id AND m.project_id = ?1
+                 JOIN project_memory AS copy_m ON copy_m.project_id = ?2 AND copy_m.seq = m.seq
+                 WHERE s.project_id = ?1 AND copy_m.source_cancelled = 0",
+                [old_project_id, new_project_id],
+            )
+        })
+    }
+
     /// Returns the sorted slugs of any `paused` specs linked to `task_id` within `project_id`.
     /// Enforces locked trade-off #1 (`m-4662`): "Pause wins if any linked spec is paused."
     pub fn project_task_blocked_by_paused_spec(

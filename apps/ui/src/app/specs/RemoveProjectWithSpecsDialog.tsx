@@ -1,17 +1,31 @@
-// Permanent project removal dialog with atomic Native Specs export guard (`[NS-04]`).
-// Preserves all existing RemoveProjectDialog behavior (folder untouched, same-folder peer notice)
-// while gating removal on host-stored spec inventory, surfacing export warnings for explicit review
-// BEFORE saving/deleting, and requiring a confirmed write to disk before EVER calling `projectRemove`.
+// Permanent project or thread removal dialog with atomic Native Specs export guard (`[NS-04]`).
+// Accepts either a single project/thread (`project`) or a list of threads (`targets`, e.g. all
+// threads of a parent project). Freezes the target snapshot on open, fetches fresh exports across
+// every target at confirm time, saves ONE confirmed export BEFORE calling `projectRemove` on the
+// first thread, and removes threads sequentially (stopping on first error with clear reporting).
 
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { ProjectView } from "../../bindings/ProjectView";
 import type { SpecExportBundle } from "../../bindings/SpecExportBundle";
 import { ask } from "../../host/board";
 import type { Bridge } from "../../host/bridge";
 import "../../styles/specs.css";
 import { Dialog } from "../parts";
-import { projectsInFolder, projectsNamed } from "../projectForms";
 import {
+  hasSiblingThreads,
+  listed,
+  parentPeersInFolder,
+  parentsNamed,
+  parentsOf,
+  projectsInFolder,
+  projectsNamed,
+  projectTitle,
+  sameProjectDir,
+  threadName,
+} from "../projectForms";
+import {
+  safeFileStem,
+  saveCombinedExportBundles,
   saveExportBundle,
   UNCONFIRMED_EXPORT_ERROR,
   type ExportSaveResult,
@@ -26,6 +40,11 @@ type SpecInventory =
   | { kind: "ready"; count: number }
   | { kind: "unsupported" }
   | { kind: "error"; reason: string };
+
+interface FetchedExport {
+  target: ProjectView;
+  bundle: SpecExportBundle;
+}
 
 /**
  * Distinguishes genuinely unsupported legacy hosts (or minimal mock bridges returning `{ kind: "ok" }`
@@ -46,66 +65,123 @@ function isUnsupportedNativeSpecsError(reason: string, canNativeSpecs: boolean |
 }
 
 /**
- * Confirmation dialog for removing a project from ConsensFlow.
+ * Confirmation dialog for removing a project, a thread, or a multi-thread parent project from ConsensFlow.
  * Ends any running terminals and deletes board/ledger state, host-stored specs, and host launch files;
  * never touches the project's folder or files on disk, nor another project in that folder.
  */
 export function RemoveProjectDialog({
   bridge,
   project,
+  targets,
+  parentName,
   projects = [],
   canNativeSpecs,
+  onBusyChange,
   onRemoved,
   onClose,
   saveExport,
 }: {
   bridge: Bridge;
-  project: ProjectView;
-  /** Every project listed: those in this one's folder are named as left alone. */
+  /** Single project/thread to remove (shorthand for a 1-element `targets`). */
+  project?: ProjectView | undefined;
+  /** One or more threads to remove sequentially (e.g. every thread of a parent project). */
+  targets?: readonly ProjectView[] | undefined;
+  /** Parent project name when removing a multi-thread parent. */
+  parentName?: string | undefined;
+  /** Every project listed: those left alone in the same folder are named. */
   projects?: readonly ProjectView[] | undefined;
   /** Host `"native-specs"` capability when known (`false` skips probing older hosts). */
   canNativeSpecs?: boolean | undefined;
-  onRemoved: (words: string) => void;
+  /** Notified synchronously when exporting or removing starts/ends so callers do not auto-close mid-removal. */
+  onBusyChange?: ((busy: boolean) => void) | undefined;
+  onRemoved: (words: string, removedSlugs?: string[]) => void;
   onClose: () => void;
   /** Optional export saver override (used by tests for deterministic cancel/error/success coverage). */
   saveExport?: SaveExportFn | undefined;
 }) {
+  // Freeze target snapshot on mount so live project list refreshes mid-removal never shrink counts or labels.
+  const [list] = useState<ProjectView[]>(() =>
+    targets && targets.length > 0 ? targets.map((one) => ({ ...one })) : project ? [{ ...project }] : [],
+  );
+
+  const only = list[0];
+  const isMulti = list.length > 1;
+  const [isSingleThreadOfMulti] = useState(
+    () => !isMulti && only !== undefined && hasSiblingThreads(projects, only),
+  );
+  const [singleLabel] = useState(() => (only ? projectTitle(projects, only) : "this project"));
+  const subjectName = isMulti
+    ? (parentName ?? only?.workspace?.name ?? only?.name ?? "this project")
+    : isSingleThreadOfMulti && only
+      ? threadName(only)
+      : singleLabel;
+  const primaryDir = only?.dir ?? "";
+
   const [busyMode, setBusyMode] = useState<BusyMode>(null);
+  const onBusyChangeRef = useRef(onBusyChange);
+  onBusyChangeRef.current = onBusyChange;
+  const setBusy = useCallback((mode: BusyMode) => {
+    setBusyMode(mode);
+    onBusyChangeRef.current?.(mode !== null);
+  }, []);
+  useEffect(() => () => onBusyChangeRef.current?.(false), []);
+
   const [inventory, setInventory] = useState<SpecInventory>(() =>
     canNativeSpecs === false ? { kind: "unsupported" } : { kind: "loading" },
   );
   const [feedback, setFeedback] = useState<DialogFeedback>(null);
-  const [pendingWarningBundle, setPendingWarningBundle] = useState<SpecExportBundle | null>(null);
+  const [pendingWarningExports, setPendingWarningExports] = useState<FetchedExport[] | null>(null);
   const probeSeq = useRef(0);
-  const sameFolderPeers = projectsInFolder(projects, project.dir, project.slug);
   const busy = busyMode !== null;
+
+  const targetSlugs = useMemo(() => new Set(list.map((one) => one.slug)), [list]);
+  const sameFolderPeers = useMemo(() => {
+    if (!only) return [];
+    if (isMulti) {
+      return projects.filter((one) => !targetSlugs.has(one.slug) && list.some((t) => sameProjectDir(one.dir, t.dir)));
+    }
+    if (isSingleThreadOfMulti) {
+      return parentPeersInFolder(projects, only);
+    }
+    return projectsInFolder(projects, only.dir, only.slug);
+  }, [only, isMulti, isSingleThreadOfMulti, projects, targetSlugs, list]);
+  const sameFolderPeerParents = useMemo(() => parentsOf(sameFolderPeers), [sameFolderPeers]);
 
   const probeInventory = useCallback(async () => {
     const seq = ++probeSeq.current;
-    if (canNativeSpecs === false) {
+    if (canNativeSpecs === false || list.length === 0) {
       setInventory({ kind: "unsupported" });
       return;
     }
     setInventory({ kind: "loading" });
-    const answer = await ask(bridge, project.slug, { call: "nativeSpecList" });
-    if (seq !== probeSeq.current) {
-      return;
+    let totalCount = 0;
+    let allUnsupported = true;
+    for (const item of list) {
+      const answer = await ask(bridge, item.slug, { call: "nativeSpecList" });
+      if (seq !== probeSeq.current) {
+        return;
+      }
+      if (answer.ok && answer.reply.reply === "nativeSpecs") {
+        allUnsupported = false;
+        totalCount += answer.reply.specs.length;
+        continue;
+      }
+      const reason = !answer.ok ? answer.why : "the host returned an unexpected specs list reply";
+      if (!isUnsupportedNativeSpecsError(reason, canNativeSpecs)) {
+        setInventory({ kind: "error", reason });
+        return;
+      }
     }
-    if (answer.ok && answer.reply.reply === "nativeSpecs") {
-      setInventory({ kind: "ready", count: answer.reply.specs.length });
-      return;
-    }
-    const reason = !answer.ok ? answer.why : "the host returned an unexpected specs list reply";
-    if (isUnsupportedNativeSpecsError(reason, canNativeSpecs)) {
+    if (allUnsupported) {
       setInventory({ kind: "unsupported" });
     } else {
-      setInventory({ kind: "error", reason });
+      setInventory({ kind: "ready", count: totalCount });
     }
-  }, [bridge, project.slug, canNativeSpecs]);
+  }, [bridge, list, canNativeSpecs]);
 
   useEffect(() => {
     setFeedback(null);
-    setPendingWarningBundle(null);
+    setPendingWarningExports(null);
     void probeInventory();
     return () => {
       probeSeq.current += 1;
@@ -117,149 +193,265 @@ export function RemoveProjectDialog({
   const showExportAction =
     (inventory.kind === "ready" && inventory.count > 0) ||
     inventory.kind === "error" ||
-    pendingWarningBundle !== null;
-  const pendingWarnings = pendingWarningBundle?.warnings ?? [];
+    pendingWarningExports !== null;
+  const pendingWarnings = useMemo(() => {
+    if (!pendingWarningExports) return [];
+    return pendingWarningExports.flatMap(({ target, bundle }) =>
+      (bundle.warnings ?? []).map((warning) => (isMulti ? `${threadName(target)}: ${warning}` : warning)),
+    );
+  }, [pendingWarningExports, isMulti]);
 
-  const confirmDeleteOnly = async () => {
-    if (busy || !canDirectRemove) {
+  const removeSequentially = async (exported?: { filename: string; warningCount: number }) => {
+    setBusy("removing");
+    const removedSlugs: string[] = [];
+    let allEnded = true;
+    let sawRemovedReply = false;
+
+    for (const item of list) {
+      const answer = await ask(bridge, item.slug, { call: "projectRemove" });
+      if (!answer.ok) {
+        setBusy(null);
+        const itemLabel = isMulti ? threadName(item) : singleLabel;
+        if (removedSlugs.length === 0) {
+          if (exported) {
+            setFeedback({
+              tone: "error",
+              text: `Exported specs to ${exported.filename}, but removing ${itemLabel} failed: ${answer.why}`,
+            });
+          } else {
+            setFeedback({ tone: "error", text: answer.why });
+          }
+          return;
+        }
+        const prefix = exported
+          ? `Exported specs to ${exported.filename} and removed ${removedSlugs.length} of ${list.length} threads.`
+          : `Removed ${removedSlugs.length} of ${list.length} threads.`;
+        onRemoved(`${prefix} ${itemLabel} was not removed: ${answer.why}`, removedSlugs);
+        onClose();
+        return;
+      }
+      removedSlugs.push(item.slug);
+      if (answer.reply.reply === "projectRemoved") {
+        sawRemovedReply = true;
+        if (!answer.reply.all_ended) {
+          allEnded = false;
+        }
+      }
+    }
+
+    setBusy(null);
+    setPendingWarningExports(null);
+
+    const warningNote =
+      exported && exported.warningCount > 0
+        ? ` (${exported.warningCount} export ${exported.warningCount === 1 ? "warning" : "warnings"})`
+        : "";
+    const ending = sawRemovedReply
+      ? allEnded
+        ? " Its folder on disk was not touched."
+        : ", though some terminal processes could not be confirmed ended."
+      : "";
+
+    if (!isMulti && only) {
+      if (exported) {
+        const suffix = sawRemovedReply
+          ? allEnded
+            ? ". Its folder on disk was not touched."
+            : ", though some terminal processes could not be confirmed ended."
+          : ".";
+        onRemoved(
+          `Exported specs to ${exported.filename}${warningNote} and removed ${singleLabel} from ConsensFlow${suffix}`,
+        );
+      } else {
+        const suffix = sawRemovedReply
+          ? allEnded
+            ? ". Its folder on disk was not touched."
+            : ", though some terminal processes could not be confirmed ended."
+          : ".";
+        onRemoved(`Removed ${singleLabel} from ConsensFlow${suffix}`);
+      }
+      onClose();
       return;
     }
-    setBusyMode("removing");
-    setFeedback(null);
-    setPendingWarningBundle(null);
-    const answer = await ask(bridge, project.slug, { call: "projectRemove" });
-    setBusyMode(null);
-    if (!answer.ok) {
-      setFeedback({ tone: "error", text: answer.why });
-      return;
-    }
-    if (answer.reply.reply === "projectRemoved") {
-      const note = answer.reply.all_ended
-        ? `Removed ${project.name} from ConsensFlow. Its folder on disk was not touched.`
-        : `Removed ${project.name} from ConsensFlow, though some terminal processes could not be confirmed ended.`;
-      onRemoved(note);
+
+    const targetDesc = `${subjectName} (${list.length} threads)`;
+    if (exported) {
+      const suffix = sawRemovedReply && !allEnded ? ending : `.${ending}`;
+      onRemoved(
+        `Exported specs to ${exported.filename}${warningNote} and removed ${targetDesc} from ConsensFlow${suffix}`,
+        removedSlugs,
+      );
     } else {
-      onRemoved(`Removed ${project.name} from ConsensFlow.`);
+      const suffix = sawRemovedReply && !allEnded ? ending : `.${ending}`;
+      onRemoved(`Removed ${targetDesc} from ConsensFlow${suffix}`, removedSlugs);
     }
     onClose();
   };
 
-  /**
-   * Step 2 & 3 of atomic export-and-delete: requires a confirmed write to disk before EVER calling
-   * `projectRemove`. If save is cancelled, unconfirmed, or fails/throws, the project stays intact.
-   */
-  const saveAndRemove = async (bundle: SpecExportBundle) => {
-    setBusyMode("exporting");
+  const confirmDeleteOnly = async () => {
+    if (busy || !canDirectRemove || list.length === 0) {
+      return;
+    }
     setFeedback(null);
+    setPendingWarningExports(null);
+    await removeSequentially();
+  };
+
+  /**
+   * Step 2 & 3 of atomic export-and-delete: saves ONE confirmed export (single-thread bundle or
+   * combined multi-thread ZIP with `<slug>/...` folders) BEFORE calling `projectRemove` on the
+   * first thread. If saving is cancelled, unconfirmed, or fails/throws, EVERY thread stays intact.
+   */
+  const saveAllAndRemove = async (fetched: readonly FetchedExport[]) => {
+    setBusy("exporting");
+    setFeedback(null);
+
+    const nonEmpty = fetched.filter(({ bundle }) => bundle.files.length > 0);
+    const warningCount = fetched.reduce((sum, one) => sum + (one.bundle.warnings?.length ?? 0), 0);
+
+    if (isMulti && nonEmpty.length === 0) {
+      await removeSequentially();
+      return;
+    }
 
     let saved: ExportSaveResult;
     try {
-      saved = await saveExportBundle(bundle, {
-        requireConfirmed: true,
-        ...(saveExport ? { saveExport } : {}),
-      });
+      if (isMulti) {
+        const rawStem = (parentName ?? only?.workspace?.name ?? only?.slug ?? "project").toLowerCase();
+        const archiveStem = safeFileStem(rawStem, safeFileStem(only?.slug ?? "project", "project"));
+        saved = await saveCombinedExportBundles(
+          nonEmpty.map(({ bundle }) => bundle),
+          archiveStem,
+          {
+            requireConfirmed: true,
+            ...(saveExport ? { saveExport } : {}),
+          },
+        );
+      } else {
+        saved = await saveExportBundle(fetched[0]!.bundle, {
+          requireConfirmed: true,
+          ...(saveExport ? { saveExport } : {}),
+        });
+      }
     } catch (err) {
       saved = { ok: false, error: err instanceof Error ? err.message : String(err) };
     }
 
     if (!saved.ok || saved.confirmed !== true) {
-      setBusyMode(null);
+      setBusy(null);
+      const keptSubject = isMulti ? `${subjectName} and its specs` : `${singleLabel} and its specs`;
       if (!saved.ok && saved.cancelled) {
         setFeedback({
           tone: "info",
-          text: `Export was cancelled. ${project.name} and its specs were kept intact.`,
+          text: `Export was cancelled. ${keptSubject} were kept intact.`,
         });
       } else if (!saved.ok && saved.unconfirmed) {
         setFeedback({
           tone: "error",
-          text: `${saved.error ?? UNCONFIRMED_EXPORT_ERROR} ${project.name} and its specs were kept intact.`,
+          text: `${saved.error ?? UNCONFIRMED_EXPORT_ERROR} ${keptSubject} were kept intact.`,
         });
       } else {
         const reason = !saved.ok ? (saved.error ?? "unknown error") : UNCONFIRMED_EXPORT_ERROR;
         setFeedback({
           tone: "error",
-          text: `Could not save exported specs (${reason}). ${project.name} and its specs were kept intact.`,
+          text: `Could not save exported specs (${reason}). ${keptSubject} were kept intact.`,
         });
       }
       return;
     }
 
-    // Confirmed write succeeded -> now permanently delete the project.
-    setBusyMode("removing");
-    const removed = await ask(bridge, project.slug, { call: "projectRemove" });
-    setBusyMode(null);
-    if (!removed.ok) {
-      setFeedback({
-        tone: "error",
-        text: `Exported specs to ${saved.filename}, but removing ${project.name} failed: ${removed.why}`,
-      });
-      return;
-    }
-    setPendingWarningBundle(null);
-    const warnings = bundle.warnings ?? [];
-    const warningNote =
-      warnings.length > 0 ? ` (${warnings.length} export ${warnings.length === 1 ? "warning" : "warnings"})` : "";
-    if (removed.reply.reply === "projectRemoved") {
-      const note = removed.reply.all_ended
-        ? `Exported specs to ${saved.filename}${warningNote} and removed ${project.name} from ConsensFlow. Its folder on disk was not touched.`
-        : `Exported specs to ${saved.filename}${warningNote} and removed ${project.name} from ConsensFlow, though some terminal processes could not be confirmed ended.`;
-      onRemoved(note);
-    } else {
-      onRemoved(`Exported specs to ${saved.filename}${warningNote} and removed ${project.name} from ConsensFlow.`);
-    }
-    onClose();
+    await removeSequentially({ filename: saved.filename, warningCount });
   };
 
   /**
-   * Step 1 of atomic export-and-delete: fetches the export bundle from the host.
-   * If the bundle contains any warnings, STOPS before saving or deleting so the owner can review
-   * warnings and explicitly choose "Continue export and delete" or Cancel.
+   * Step 1 of atomic export-and-delete: fetches fresh `nativeSpecExport` bundles for EVERY target
+   * thread at confirm time (so specs added while the dialog was open are never missed), skipping
+   * empty bundles in multi-thread mode. If any bundle contains warnings, STOPS before saving or
+   * deleting so the owner can review warnings and explicitly choose "Continue export and delete".
    */
   const confirmExportAndDelete = async () => {
-    if (busy || inventory.kind === "loading") {
+    if (busy || inventory.kind === "loading" || list.length === 0) {
       return;
     }
-    if (pendingWarningBundle !== null) {
-      await saveAndRemove(pendingWarningBundle);
+    if (pendingWarningExports !== null) {
+      await saveAllAndRemove(pendingWarningExports);
       return;
     }
 
-    setBusyMode("exporting");
+    setBusy("exporting");
     setFeedback(null);
-    setPendingWarningBundle(null);
+    setPendingWarningExports(null);
 
-    const exported = await ask(bridge, project.slug, { call: "nativeSpecExport" });
-    if (!exported.ok || exported.reply.reply !== "nativeSpecExport") {
-      setBusyMode(null);
-      const reason = !exported.ok ? exported.why : "the host returned an unexpected export reply";
-      setFeedback({
-        tone: "error",
-        text: `Could not export specs (${reason}). ${project.name} and its specs were kept intact.`,
-      });
+    const fetched: FetchedExport[] = [];
+    for (const target of list) {
+      const exported = await ask(bridge, target.slug, { call: "nativeSpecExport" });
+      if (!exported.ok || exported.reply.reply !== "nativeSpecExport") {
+        setBusy(null);
+        const reason = !exported.ok ? exported.why : "the host returned an unexpected export reply";
+        const keptSubject = isMulti ? `${subjectName} and its specs` : `${singleLabel} and its specs`;
+        setFeedback({
+          tone: "error",
+          text: `Could not export specs (${reason}). ${keptSubject} were kept intact.`,
+        });
+        return;
+      }
+      const bundle = exported.reply.bundle;
+      if (isMulti && bundle.files.length === 0 && (bundle.warnings?.length ?? 0) === 0) {
+        if (bundle.specCount > 0) {
+          setBusy(null);
+          setFeedback({
+            tone: "error",
+            text: `Could not export specs (${threadName(target)} returned no files for ${bundle.specCount} specs). ${subjectName} and its specs were kept intact.`,
+          });
+          return;
+        }
+        continue;
+      }
+      fetched.push({ target, bundle });
+    }
+
+    const hasWarnings = fetched.some(({ bundle }) => (bundle.warnings?.length ?? 0) > 0);
+    if (hasWarnings) {
+      setBusy(null);
+      setPendingWarningExports(fetched);
       return;
     }
 
-    const bundle = exported.reply.bundle;
-    const warnings = bundle.warnings ?? [];
-    if (warnings.length > 0) {
-      setBusyMode(null);
-      setPendingWarningBundle(bundle);
+    if (fetched.length === 0) {
+      await removeSequentially();
       return;
     }
 
-    await saveAndRemove(bundle);
+    await saveAllAndRemove(fetched);
   };
+
+  const heading = isSingleThreadOfMulti ? "Remove thread" : "Remove project";
+  const removeButtonLabel = busyMode === "removing" ? "Removing…" : heading;
 
   return (
     <Dialog kind="settings" labelledBy="remove-project-title" onClose={onClose} mayClose={() => !busy}>
       <div className="dialog-form">
-        <h2 id="remove-project-title">Remove project</h2>
+        <h2 id="remove-project-title">{heading}</h2>
+        {isMulti ? (
+          <p className="dialog-help">
+            Remove <strong>{subjectName}</strong> and all {list.length} of its threads (
+            {listed(list.map((one) => threadName(one)))}) from ConsensFlow? Running terminals for these threads will be
+            ended and their boards, teams, tasks, and message history deleted.
+          </p>
+        ) : isSingleThreadOfMulti && only ? (
+          <p className="dialog-help">
+            Remove thread <strong>{threadName(only)}</strong> from <strong>{only.workspace?.name}</strong>? Running
+            terminals for this thread will be ended and its board, team, tasks, and message history deleted. Other
+            threads in {only.workspace?.name} are left untouched.
+          </p>
+        ) : (
+          <p className="dialog-help">
+            Remove <strong>{singleLabel}</strong> from ConsensFlow? Running terminals for this project will be ended and
+            its board, team, tasks, and message history deleted.
+          </p>
+        )}
         <p className="dialog-help">
-          Remove <strong>{project.name}</strong> from ConsensFlow? Running terminals for this project will be ended and
-          its board, team, tasks, and message history deleted.
-        </p>
-        <p className="dialog-help">
-          Your folder on disk (<code>{project.dir}</code>) and all files inside it will <strong>not</strong> be touched.
+          Your folder on disk (<code>{primaryDir}</code>) and all files inside it will <strong>not</strong> be touched.
         </p>
         {inventory.kind === "loading" ? (
           <p className="dialog-help remove-specs-feedback" role="status">
@@ -279,7 +471,7 @@ export function RemoveProjectDialog({
                 disabled={busy}
                 onClick={() => {
                   setFeedback(null);
-                  setPendingWarningBundle(null);
+                  setPendingWarningExports(null);
                   void probeInventory();
                 }}
               >
@@ -291,21 +483,33 @@ export function RemoveProjectDialog({
         {specCount > 0 ? (
           <div className="remove-specs-warning" role="note">
             <strong>
-              Permanently deletes {specCount} host-stored native {specCount === 1 ? "spec" : "specs"}.
+              Permanently deletes {specCount} host-stored native {specCount === 1 ? "spec" : "specs"}
+              {isMulti ? ` across ${list.length} threads` : ""}.
             </strong>
             <span>
-              Removing {project.name} permanently deletes {specCount === 1 ? "its native spec" : `all ${specCount} native specs`}{" "}
-              stored on the host while leaving files on disk untouched. Export a portable Markdown copy first, or delete
-              without exporting.
+              Removing {subjectName} permanently deletes{" "}
+              {specCount === 1 ? "its native spec" : `all ${specCount} native specs`} stored on the host while leaving
+              files on disk untouched. Export a portable Markdown copy first, or delete without exporting.
             </span>
           </div>
         ) : null}
-        {sameFolderPeers.length > 0 ? (
+        {sameFolderPeers.length > 0 && only ? (
           <p className="dialog-help shared-folder-note" role="note">
-            {projectsNamed(sameFolderPeers)} {sameFolderPeers.length === 1 ? "works" : "work"} in this folder too.
-            Removing {project.name} ({project.slug}) ends only its own terminals and deletes only its own board rows.
-            The folder and {projectsNamed(sameFolderPeers)} are left untouched, and whatever{" "}
-            {sameFolderPeers.length === 1 ? "it has" : "they have"} running keeps running.
+            {isMulti ? (
+              <>
+                {parentsNamed(sameFolderPeerParents)} {sameFolderPeerParents.length === 1 ? "works" : "work"} in this
+                folder too. Removing {subjectName} ends only its own terminals and deletes only its own board rows. The
+                folder and {parentsNamed(sameFolderPeerParents)} are left untouched, and whatever{" "}
+                {sameFolderPeerParents.length === 1 ? "it has" : "they have"} running keeps running.
+              </>
+            ) : (
+              <>
+                {projectsNamed(sameFolderPeers)} {sameFolderPeers.length === 1 ? "works" : "work"} in this folder too.
+                Removing {singleLabel} ({only.slug}) ends only its own terminals and deletes only its own board rows.
+                The folder and {projectsNamed(sameFolderPeers)} are left untouched, and whatever{" "}
+                {sameFolderPeers.length === 1 ? "it has" : "they have"} running keeps running.
+              </>
+            )}
           </p>
         ) : null}
         {pendingWarnings.length > 0 ? (
@@ -320,8 +524,8 @@ export function RemoveProjectDialog({
               ))}
             </ul>
             <p className="dialog-help">
-              No file has been saved and {project.name} has not been deleted yet. Confirm below to save the export and
-              delete the project, or cancel to keep everything intact.
+              No file has been saved and {subjectName} has not been deleted yet. Confirm below to save the export and
+              delete {isSingleThreadOfMulti ? "the thread" : "the project"}, or cancel to keep everything intact.
             </p>
           </div>
         ) : null}
@@ -347,7 +551,7 @@ export function RemoveProjectDialog({
             >
               {busyMode === "exporting"
                 ? "Exporting specs…"
-                : pendingWarningBundle !== null
+                : pendingWarningExports !== null
                   ? "Continue export and delete"
                   : "Export specs and delete"}
             </button>
@@ -359,7 +563,7 @@ export function RemoveProjectDialog({
             aria-busy={busyMode === "removing" || undefined}
             onClick={() => void confirmDeleteOnly()}
           >
-            {busyMode === "removing" ? "Removing…" : "Remove project"}
+            {removeButtonLabel}
           </button>
         </div>
       </div>

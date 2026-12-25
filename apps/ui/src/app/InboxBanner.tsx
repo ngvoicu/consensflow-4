@@ -5,7 +5,7 @@
 
 import type { BoardView } from "../bindings/BoardView";
 import type { ProjectView } from "../bindings/ProjectView";
-import { projectGroup } from "./projectForms";
+import { projectGroup, projectSaid } from "./projectForms";
 
 /** A project whose inbox waits for the person. */
 export interface InboxItem {
@@ -29,9 +29,10 @@ export function inboxItemsOf(projects: readonly ProjectView[] | null, board: Boa
   }
   return projects.flatMap((one): InboxItem[] => {
     const live = board !== null && board.project.slug === one.slug ? board : null;
-    const group = projectGroup(live ? live.project : one, canRoutines);
+    const view = live ? live.project : one;
+    const group = projectGroup(view, canRoutines);
     const count = live ? live.unreadForYou + (live.pendingApprovals ?? []).length : (one.inboxForYou ?? 0);
-    return (group === "active" || group === "paused") && count > 0 ? [{ slug: one.slug, name: live ? live.project.name : one.name, count }] : [];
+    return (group === "active" || group === "paused") && count > 0 ? [{ slug: one.slug, name: projectSaid(projects, view), count }] : [];
   });
 }
 
