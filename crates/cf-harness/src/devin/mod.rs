@@ -271,7 +271,7 @@ impl Harness for Devin {
             id: "devin",
             display_name: "Devin",
             program: "devin",
-            capabilities: HarnessCapabilities { supports_mcp: false },
+            capabilities: HarnessCapabilities { can_generate_images: false, supports_mcp: false },
             install: InstallPaths {
                 home_dirs: &[&[".local", "bin"]],
                 windows_local_dir: Some(&["devin", "cli", "bin"]),

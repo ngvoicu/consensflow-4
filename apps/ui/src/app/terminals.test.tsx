@@ -498,7 +498,7 @@ describe("which terminals can be stopped from their card", () => {
 });
 
 describe("notes in a terminal card's head (T-173)", () => {
-  const PI: HarnessView = { id: "pi", displayName: "Pi", installed: true, supportsMcp: true };
+  const PI: HarnessView = { id: "pi", displayName: "Pi", installed: true, supportsMcp: true, canGenerateImages: false };
   const fable: ModelChoice = { id: "fable", provider: "anthropic", label: "Fable", efforts: [] };
   const luna: ModelChoice = { id: "luna", provider: "openai", label: "Luna", efforts: [] };
   const settled = async () => {
@@ -1883,7 +1883,7 @@ describe("names and words that agree", () => {
 });
 
 describe("Switch handover, inline Switch now, and Off::Starting (SW-02, SW-04)", () => {
-  const PI: HarnessView = { id: "pi", displayName: "Pi", installed: true, supportsMcp: true };
+  const PI: HarnessView = { id: "pi", displayName: "Pi", installed: true, supportsMcp: true, canGenerateImages: false };
   const fable: ModelChoice = { id: "fable", provider: "anthropic", label: "Fable", efforts: [] };
   const luna: ModelChoice = { id: "luna", provider: "openai", label: "Luna", efforts: [] };
   const settled = async () => {

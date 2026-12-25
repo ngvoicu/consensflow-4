@@ -449,7 +449,7 @@ impl Harness for McpKept {
 
     fn meta(&self) -> cf_harness::HarnessMeta {
         cf_harness::HarnessMeta {
-            capabilities: cf_harness::HarnessCapabilities { supports_mcp: self.supports_mcp },
+            capabilities: cf_harness::HarnessCapabilities { supports_mcp: self.supports_mcp, ..Default::default() },
             ..MockHarness(self.id).meta()
         }
     }

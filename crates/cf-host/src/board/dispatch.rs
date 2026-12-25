@@ -1417,6 +1417,7 @@ impl BoardRuntime {
                                 display_name: meta.display_name.to_owned(),
                                 installed: probe.installed,
                                 supports_mcp: meta.capabilities.supports_mcp,
+                                can_generate_images: meta.capabilities.can_generate_images,
                                 version: probe.version,
                                 readiness: Some(probe.readiness),
                                 detail: probe.detail,
@@ -2206,6 +2207,10 @@ impl BoardRuntime {
                     .map_err(|why| refused(format!("{name}: {why}")))?;
                 let was = board.ledger().member_by_name(project.id, &name)?;
                 if let Some(was) = &was {
+                    // Kept on the harness it was given before, whatever that has.
+                    if was.harness != harness {
+                        self.harness_fits_role(&harness, was.role)?;
+                    }
                     let seat = was.id;
                     if let Some(import) = board.ledger().external_session_get(seat)? {
                         if import.harness != harness {

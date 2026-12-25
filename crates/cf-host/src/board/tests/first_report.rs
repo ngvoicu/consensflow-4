@@ -41,7 +41,7 @@ impl Harness for Mute {
 
     fn meta(&self) -> cf_harness::HarnessMeta {
         cf_harness::HarnessMeta {
-            capabilities: cf_harness::HarnessCapabilities { supports_mcp: true },
+            capabilities: cf_harness::HarnessCapabilities { supports_mcp: true, ..Default::default() },
             ..MockHarness("mute").meta()
         }
     }

@@ -117,8 +117,8 @@ function createDefaultTeamHost(options?: {
           reply: {
             reply: "harnesses",
             harnesses: [
-              { id: "pi", displayName: "Pi", installed: true, supportsMcp: true },
-              { id: "codex", displayName: "Codex", installed: true, supportsMcp: true },
+              { id: "pi", displayName: "Pi", installed: true, supportsMcp: true, canGenerateImages: false },
+              { id: "codex", displayName: "Codex", installed: true, supportsMcp: true, canGenerateImages: true },
             ],
           },
         };
@@ -456,6 +456,42 @@ describe("Settings → Default team", () => {
     await press(panel, "Reload saved team");
     expect(words(cell(panel, "complex reviewer").querySelector(".slot-card .member-name"))).toBe("Codex");
     expect(page.querySelector("#settings-tab-defaultTeam .settings-tab-flag")).toBeNull();
+  });
+});
+
+describe("Image designers in the Default team", () => {
+  const harnesses = (panel: HTMLElement) => [...field(panel, "Harness for image designer 1").querySelectorAll("option")].map((one) => one.textContent);
+
+  it("offers only harnesses that generate images, and every harness to the other roles", async () => {
+    const host = createDefaultTeamHost();
+    const page = await mount(<AppSettingsDialog bridge={host.bridge} hostLabel="Local" host={HOST} initialSection="defaultTeam" onClose={() => undefined} />);
+    const panel = page.querySelector<HTMLElement>("#settings-panel-defaultTeam")!;
+
+    await press(panel, "Add standard worker");
+    expect([...field(panel, "Harness for worker 1").querySelectorAll("option")].map((one) => one.textContent)).toEqual(["choose one", "Pi", "Codex"]);
+    await press(panel, "Remove");
+
+    await press(panel, "Add light image designer");
+    expect(harnesses(panel)).toEqual(["choose one", "Codex"]);
+    await set(field(panel, "Harness for image designer 1"), "codex");
+    await set(field(panel, "Effort for image designer 1"), "medium");
+    await press(panel, "Save");
+    expect(host.calls.find((call) => call.call === "defaultTeamSet")).toMatchObject({
+      members: [{ role: "designer", tier: "light", harness: "codex", model: "gpt-5", effort: "medium" }],
+    });
+  });
+
+  it("shows a saved designer on a harness without image generation as it is, until another is picked", async () => {
+    const host = createDefaultTeamHost({ initialMembers: [spec({ role: "designer" })] });
+    const page = await mount(<AppSettingsDialog bridge={host.bridge} hostLabel="Local" host={HOST} initialSection="defaultTeam" onClose={() => undefined} />);
+    const panel = page.querySelector<HTMLElement>("#settings-panel-defaultTeam")!;
+
+    await press(panel, "Edit standard image designer 1");
+    expect(harnesses(panel)).toEqual(["Codex", "Pi (cannot generate images here)"]);
+    expect(words(panel)).toContain("An image designer needs a harness that generates images itself: choose Codex.");
+    await set(field(panel, "Harness for image designer 1"), "codex");
+    expect(harnesses(panel)).toEqual(["Codex"]);
+    expect(words(panel)).not.toContain("An image designer needs");
   });
 });
 

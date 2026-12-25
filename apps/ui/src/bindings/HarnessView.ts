@@ -22,6 +22,10 @@ installed: boolean,
  */
 supportsMcp: boolean, 
 /**
+ * Whether it draws with an image generation of its own: an Image Designer runs on no other.
+ */
+canGenerateImages: boolean, 
+/**
  * Detected harness CLI version string, when quickly available (`RM-08`).
  */
 version?: string, 

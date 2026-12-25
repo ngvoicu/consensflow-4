@@ -266,6 +266,19 @@ pub fn scripted_models(text: &str, at: i64) -> Result<cf_proto::ModelListing, St
     Ok(cf_proto::ModelListing::read(models, at, "sh -c printf"))
 }
 
+/// What a stand-in says of itself: a team member in any role may run on it, an Image Designer too.
+fn standin_meta(id: &'static str, program: &'static str) -> cf_harness::HarnessMeta {
+    cf_harness::HarnessMeta {
+        id,
+        display_name: id,
+        program,
+        capabilities: cf_harness::HarnessCapabilities { can_generate_images: true, ..Default::default() },
+        install: cf_harness::InstallPaths::default(),
+        asks_folder_trust: false,
+        login_args: &[],
+    }
+}
+
 impl Harness for Scripted {
     fn id(&self) -> &'static str {
         "scripted"
@@ -273,6 +286,10 @@ impl Harness for Scripted {
 
     fn program(&self) -> &'static str {
         "sh"
+    }
+
+    fn meta(&self) -> cf_harness::HarnessMeta {
+        standin_meta(self.id(), self.program())
     }
 
     /// As Muse Code's: a file in the person's config folder, carried along.
@@ -560,6 +577,10 @@ impl Harness for Other {
 
     fn program(&self) -> &'static str {
         self.1.program()
+    }
+
+    fn meta(&self) -> cf_harness::HarnessMeta {
+        standin_meta(self.id(), self.program())
     }
 
     fn model_read(&self, place: &cf_harness::models::ReadPlace<'_>) -> Option<cf_harness::models::ModelRead> {

@@ -89,7 +89,7 @@ impl Harness for Pi {
             id: "pi",
             display_name: "Pi",
             program: "pi",
-            capabilities: HarnessCapabilities { supports_mcp: true },
+            capabilities: HarnessCapabilities { can_generate_images: false, supports_mcp: true },
             install: InstallPaths {
                 home_dirs: &[&[".pi", "bin"], &[".local", "bin"]],
                 windows_local_dir: None,

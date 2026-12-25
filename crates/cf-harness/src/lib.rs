@@ -145,6 +145,8 @@ impl<'a> HostEnv<'a> {
 /// Static capabilities owned by each harness adapter (`ARCH-13`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct HarnessCapabilities {
+    /// Whether it draws with an image generation of its own: what an Image Designer needs.
+    pub can_generate_images: bool,
     pub supports_mcp: bool,
 }
 
@@ -1319,6 +1321,7 @@ mod tests {
             assert_eq!(meta.program, harness.program());
             assert!(!meta.display_name.is_empty());
             assert!(by_id(meta.id).is_some(), "by_id lookup failed for {}", meta.id);
+            assert_eq!(meta.capabilities.can_generate_images, matches!(meta.id, "codex" | "agy"), "{}", meta.id);
             assert_eq!(
                 meta.capabilities.supports_mcp,
                 matches!(meta.id, "claude" | "codex" | "muse" | "pi"),

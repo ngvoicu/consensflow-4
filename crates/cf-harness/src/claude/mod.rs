@@ -395,7 +395,7 @@ impl Harness for Claude {
             id: "claude",
             display_name: "Claude Code",
             program: "claude",
-            capabilities: HarnessCapabilities { supports_mcp: true },
+            capabilities: HarnessCapabilities { can_generate_images: false, supports_mcp: true },
             install: InstallPaths {
                 home_dirs: &[&[".local", "bin"], &[".claude", "local"]],
                 windows_local_dir: None,

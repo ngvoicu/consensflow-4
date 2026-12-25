@@ -36,9 +36,10 @@ const bridge: Bridge = {
         reply: {
           reply: "harnesses",
           harnesses: [
-            { id: "pi", displayName: "Pi", installed: true, supportsMcp: true },
-            { id: "agy", displayName: "Antigravity", installed: true, supportsMcp: false },
-            { id: "devin", displayName: "Devin", installed: false, supportsMcp: false },
+            { id: "pi", displayName: "Pi", installed: true, supportsMcp: true, canGenerateImages: false },
+            { id: "agy", displayName: "Antigravity", installed: true, supportsMcp: false, canGenerateImages: true },
+            { id: "codex", displayName: "Codex", installed: true, supportsMcp: true, canGenerateImages: true },
+            { id: "devin", displayName: "Devin", installed: false, supportsMcp: false, canGenerateImages: false },
           ],
         },
       };
@@ -52,7 +53,7 @@ const bridge: Bridge = {
         kind: "board",
         reply: {
           reply: "models",
-          harness: "pi",
+          harness: request.call.harness,
           listing: {
             models: [
               { id: "gpt-5.6-luna", provider: "openai", label: "GPT-5.6 Luna", efforts: ["off", "low", "high"], defaultEffort: "low", markedDefault: true },
@@ -167,7 +168,7 @@ describe("the New project form and hiring from a slot", () => {
 
     // Image designer uses the same tier table, model picker, and multi-instance count as any other taking role.
     act(() => page.querySelector<HTMLButtonElement>("button[aria-label='Hire complex image designer']")!.click());
-    set(field(page, "Harness for image designer 1"), "pi");
+    set(field(page, "Harness for image designer 1"), "codex");
     const countBtns = page.querySelectorAll<HTMLButtonElement>('[aria-label="Instances for image designer 1"] .slot-count-btn');
     act(() => countBtns[1]!.click());
     expect(page.textContent).not.toMatch(/backup/i);
@@ -218,7 +219,7 @@ describe("independent groups of members", () => {
   it("removes one instance and keeps the remaining Image designers configured", async () => {
     const page = await opened();
     byLabel(page, "Hire standard image designer");
-    set(field(page, "Harness for image designer 1"), "pi");
+    set(field(page, "Harness for image designer 1"), "codex");
     instances(page, "image designer 1", 3);
     byLabel(page, "Remove d2");
     expect([...page.querySelectorAll(".slot-card .member-name")].map((one) => one.textContent)).toEqual(["@d1", "@d2"]);
@@ -228,7 +229,7 @@ describe("independent groups of members", () => {
   it("regenerates unique member names when a group is renamed", async () => {
     const page = await opened();
     byLabel(page, "Hire standard image designer");
-    set(field(page, "Harness for image designer 1"), "pi");
+    set(field(page, "Harness for image designer 1"), "codex");
     instances(page, "image designer 1", 2);
     byLabel(page, "Edit d1");
     set(field(page, "Name of image designer 1"), "art1");
@@ -238,9 +239,9 @@ describe("independent groups of members", () => {
   it("keeps the second group distinct when an earlier group grows", async () => {
     const page = await opened();
     byLabel(page, "Hire standard image designer");
-    set(field(page, "Harness for image designer 1"), "pi");
+    set(field(page, "Harness for image designer 1"), "codex");
     byLabel(page, "Hire another standard image designer");
-    set(field(page, "Harness for image designer 2"), "pi");
+    set(field(page, "Harness for image designer 2"), "codex");
     instances(page, "image designer 2", 2);
     byLabel(page, "Edit d1");
     instances(page, "image designer 1", 3);
@@ -263,7 +264,7 @@ describe("independent groups of members", () => {
   it("closes the open hire panel on another hire or the top-right × button without removing the draft", async () => {
     const page = await opened();
     byLabel(page, "Hire standard image designer");
-    set(field(page, "Harness for image designer 1"), "pi");
+    set(field(page, "Harness for image designer 1"), "codex");
     expect(page.querySelectorAll(".slot-open-row").length).toBe(1);
 
     byLabel(page, "Hire critical worker");
@@ -328,6 +329,7 @@ describe("the New project form and each harness's models", () => {
     expect(calls.filter((call) => call.call === "models").map((call) => call.call === "models" && [call.harness, call.refresh])).toEqual([
       ["pi", false],
       ["agy", false],
+      ["codex", false],
     ]);
     set(field(page, "directory"), "/work/p");
     // No field for the harness's own arguments.
@@ -373,6 +375,7 @@ describe("the New project form and each harness's models", () => {
     expect(calls.filter((call) => call.call === "models").map((call) => call.call === "models" && [call.harness, call.refresh])).toEqual([
       ["pi", false],
       ["agy", false],
+      ["codex", false],
       ["pi", true],
     ]);
   });
@@ -436,7 +439,7 @@ describe("optional Session ID on New Project across all 6 harnesses", () => {
             kind: "board",
             reply: {
               reply: "harnesses",
-              harnesses: ALL_SIX.map((h) => ({ id: h.id, displayName: h.displayName, installed: true, supportsMcp: true })),
+              harnesses: ALL_SIX.map((h) => ({ id: h.id, displayName: h.displayName, installed: true, supportsMcp: true, canGenerateImages: h.id === "codex" || h.id === "agy" })),
             },
           };
         }

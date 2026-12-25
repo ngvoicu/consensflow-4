@@ -1150,7 +1150,7 @@ describe("the last project removed from elsewhere", () => {
         }
         if (call.call === "logPage") return answerPage(LOG, call);
         if (call.call === "harnesses") {
-          return { kind: "board", reply: { reply: "harnesses", harnesses: [{ id: "pi", displayName: "Pi", installed: true, supportsMcp: true }] } };
+          return { kind: "board", reply: { reply: "harnesses", harnesses: [{ id: "pi", displayName: "Pi", installed: true, supportsMcp: true, canGenerateImages: false }] } };
         }
         if (call.call === "models") {
           return {

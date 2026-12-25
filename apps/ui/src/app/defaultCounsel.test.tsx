@@ -92,7 +92,7 @@ function makeHost(start: { counsel?: DefaultCounsel | null; team?: MemberSpec[] 
   const reply = (call: BoardCall): Extract<HostResponse, { kind: "board" }>["reply"] | null => {
     switch (call.call) {
       case "harnesses":
-        return { reply: "harnesses", harnesses: [{ id: "pi", displayName: "Pi", installed: true, supportsMcp: true }] };
+        return { reply: "harnesses", harnesses: [{ id: "pi", displayName: "Pi", installed: true, supportsMcp: true, canGenerateImages: false }] };
       case "models":
         return {
           reply: "models",

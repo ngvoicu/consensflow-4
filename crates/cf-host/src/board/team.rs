@@ -98,8 +98,8 @@ impl BoardRuntime {
     ) -> Result<(MemberSpec, Option<String>), BoardError> {
         cf_engine::require_selectable_role(member.role)?;
         let (model, effort, model_name) = self
-            .check_latest_in_shared_folder(dir, own, &member.harness, &member.args)
-            .map_err(refused)
+            .harness_fits_role(&member.harness, member.role)
+            .and_then(|()| self.check_latest_in_shared_folder(dir, own, &member.harness, &member.args).map_err(refused))
             .and_then(|()| self.checked_member(&member, prefetched))
             .map_err(|why| refusal_of(&member.name, why))?;
         Ok((MemberSpec { model, effort, ..member }, model_name))
@@ -172,7 +172,7 @@ impl BoardRuntime {
         let counsels = config.counsels.iter().map(|one| (one.name.as_str(), &one.harness, &one.args));
         for (whom, harness, args) in coordinator.chain(counsels) {
             self.known_harness(harness)
-                .and_then(|()| self.refuse_a_conversation(harness, args, "Default Counsel"))
+                .and_then(|_| self.refuse_a_conversation(harness, args, "Default Counsel"))
                 .map_err(|why| refusal_of(whom, why))?;
         }
         self.board.default_counsel_set(caller, &config)?;
@@ -190,7 +190,8 @@ impl BoardRuntime {
         for member in members {
             let tier = member.tier.unwrap_or_default();
             let slot = format!("{} {}", tier.word(), member.role.name());
-            self.refuse_a_conversation(&member.harness, &member.args, "Default Team")
+            self.harness_fits_role(&member.harness, member.role)
+                .and_then(|()| self.refuse_a_conversation(&member.harness, &member.args, "Default Team"))
                 .map_err(|why| refusal_of(&slot, why))?;
             let (model, effort, model_name) =
                 kept_runs(saved, member).map_or_else(|| check(member), Ok).map_err(|why| refusal_of(&slot, why))?;

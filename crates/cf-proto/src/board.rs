@@ -550,6 +550,9 @@ pub struct HarnessView {
     /// Whether this harness receives the `cf-board` MCP server at launch.
     #[serde(default)]
     pub supports_mcp: bool,
+    /// Whether it draws with an image generation of its own: an Image Designer runs on no other.
+    #[serde(default)]
+    pub can_generate_images: bool,
     /// Detected harness CLI version string, when quickly available (`RM-08`).
     #[serde(default)]
     #[ts(optional)]
@@ -3599,6 +3602,29 @@ mod tests {
         assert!(!back.unreached);
         assert_eq!(back.withheld, None);
         assert_eq!(back.revision, None);
+    }
+
+    /// Whether a harness generates images goes over the wire; an older host says nothing of it, and none
+    /// is taken to.
+    #[test]
+    fn a_harness_that_generates_images_says_so_and_one_from_an_older_host_does_not() {
+        let codex = HarnessView {
+            id: "codex".to_owned(),
+            display_name: "Codex".to_owned(),
+            installed: true,
+            supports_mcp: true,
+            can_generate_images: true,
+            version: None,
+            readiness: None,
+            detail: None,
+        };
+        let mut value = serde_json::to_value(&codex).unwrap();
+        assert_eq!(value["canGenerateImages"], serde_json::json!(true));
+        assert_eq!(serde_json::from_value::<HarnessView>(value.clone()).unwrap(), codex);
+
+        value.as_object_mut().unwrap().remove("canGenerateImages");
+        let older = serde_json::from_value::<HarnessView>(value).unwrap();
+        assert_eq!(older, HarnessView { can_generate_images: false, ..codex });
     }
 
     /// A project's being archived is additive under protocol 22: left off the wire when it is not,

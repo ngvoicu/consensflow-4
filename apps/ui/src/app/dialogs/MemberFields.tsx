@@ -41,6 +41,15 @@ export function useHarnesses(bridge: Bridge): { harnesses: HarnessView[] | null;
   return { harnesses, problem };
 }
 
+/**
+ * The harnesses an Image Designer can run on: those that generate images themselves. An older
+ * host marks none, so the two known to are offered there.
+ */
+function imageHarnesses(known: HarnessView[]): HarnessView[] {
+  const marked = known.filter((one) => one.canGenerateImages);
+  return marked.length > 0 ? marked : known.filter((one) => one.id === "codex" || one.id === "agy");
+}
+
 /** Calls `onReset` whenever the dialog's target host changes (ignoring brief disconnects on the same host). */
 export function useResetOnHostChange(
   bridge: Bridge,
@@ -87,6 +96,7 @@ export function MemberFields({
   about,
   fresh = true,
   harnessLocked = false,
+  imageOnly = false,
   allowSessionId = false,
   sessionSubmitCount = 0,
   onSwitch,
@@ -100,6 +110,8 @@ export function MemberFields({
   fresh?: boolean;
   /** A Chief or Counsel being changed: another harness is a Switch, not a change. */
   harnessLocked?: boolean;
+  /** An Image Designer: offered only the harnesses that generate images. */
+  imageOnly?: boolean;
   /** Shows the optional Session ID input for continuing an existing session in place (New Project Chief/Counsel and Hire Counsel only). */
   allowSessionId?: boolean;
   /** Incremented by the parent form when a submit attempt hits a Session ID syntax error. */
@@ -118,10 +130,11 @@ export function MemberFields({
   const ownKept = own !== null && own.model === "" && own.harness === draft.harness && draft.model === "";
   // What checking the pick against a list read again changed, said beside it.
   const [changed, setChanged] = useState<string | null>(null);
-  // A member on a harness this host does not list is still shown as it is.
-  const listed = known.some((one) => one.id === draft.harness) || draft.harness === ""
-    ? known
-    : [...known, { id: draft.harness, displayName: harnessName(draft.harness), installed: false, supportsMcp: false }];
+  const offered = imageOnly ? imageHarnesses(known) : known;
+  // A member on a harness not offered is still shown as it is.
+  const unoffered = draft.harness !== "" && !offered.some((one) => one.id === draft.harness);
+  const cannotDraw = unoffered && known.some((one) => one.id === draft.harness);
+  const needsImages = imageOnly && unoffered && offered.length > 0;
   const read = draft.harness === "" ? undefined : models.reads[draft.harness];
   const reading = draft.harness !== "" && (!read || read.state === "reading");
   const listing = read?.state === "read" ? read.listing : null;
@@ -225,6 +238,7 @@ export function MemberFields({
           Harness
           <select
             aria-label={`Harness for ${about}`}
+            aria-describedby={needsImages ? `${idPrefix}-needs-images` : undefined}
             value={draft.harness}
             onChange={(event) => {
               setChanged(null);
@@ -244,15 +258,25 @@ export function MemberFields({
             required
           >
             {draft.harness === "" ? <option value="">choose one</option> : null}
-            {listed.map((one) => (
+            {offered.map((one) => (
               <option key={one.id} value={one.id}>
                 {harnessName(one.id, known)}
                 {one.installed ? "" : " (not found on this computer)"}
               </option>
             ))}
+            {unoffered ? (
+              <option value={draft.harness}>
+                {harnessName(draft.harness, known)} ({cannotDraw ? "cannot generate images here" : "not found on this computer"})
+              </option>
+            ) : null}
           </select>
         </label>
       )}
+      {needsImages ? (
+        <p id={`${idPrefix}-needs-images`} className="dialog-note model-read">
+          An image designer needs a harness that generates images itself: choose {offered.map((one) => harnessName(one.id, known)).join(" or ")}.
+        </p>
+      ) : null}
       {filterable ? (
         <label className="model-filter">
           <span className="model-filter-label">

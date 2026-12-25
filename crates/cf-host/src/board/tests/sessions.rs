@@ -927,6 +927,10 @@ impl Harness for ListedHarness {
         "listed"
     }
 
+    fn meta(&self) -> HarnessMeta {
+        MockHarness("listed").meta()
+    }
+
     fn flags(&self) -> &'static [Flag] {
         &[]
     }

@@ -111,8 +111,8 @@ describe("ARCH-27 UI hardening", () => {
             reply: {
               reply: "harnesses",
               harnesses: [
-                { id: "pi", displayName: "Pi", installed: true, supportsMcp: false },
-                { id: "codex", displayName: "Codex", installed: true, supportsMcp: true },
+                { id: "pi", displayName: "Pi", installed: true, supportsMcp: false, canGenerateImages: false },
+                { id: "codex", displayName: "Codex", installed: true, supportsMcp: true, canGenerateImages: true },
               ],
             },
           };

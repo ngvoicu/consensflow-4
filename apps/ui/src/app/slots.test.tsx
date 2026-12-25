@@ -47,8 +47,8 @@ const bridge: Bridge = {
         reply: {
           reply: "harnesses",
           harnesses: [
-            { id: "pi", displayName: "Pi", installed: true, supportsMcp: true },
-            { id: "codex", displayName: "Codex", installed: true, supportsMcp: true },
+            { id: "pi", displayName: "Pi", installed: true, supportsMcp: true, canGenerateImages: false },
+            { id: "codex", displayName: "Codex", installed: true, supportsMcp: true, canGenerateImages: true },
           ],
         },
       };
@@ -264,10 +264,10 @@ describe("Project settings: Leadership & team slots", () => {
     expect(words(hireForm.querySelector(".slot-badge"))).toBe("Slot: standard image designer");
     expect([...hireForm.querySelectorAll(".slot-count-btn")].map(words)).toEqual(["1×", "2×", "3×"]);
     expect(page.querySelector("select[aria-label='Tier of the new team member']")).toBeNull();
-    set(field(page, "Harness for the new team member"), "pi");
+    set(field(page, "Harness for the new team member"), "codex");
     await press(hireForm, "Hire");
     expect(calls.filter((call) => call.call === "memberAdd")).toMatchObject([
-      { name: "d4", role: "designer", tier: "standard", harness: "pi", model: "openai/luna", effort: "low", read: "r.1" },
+      { name: "d4", role: "designer", tier: "standard", harness: "codex", model: "openai/luna", effort: "low", read: "r.1" },
     ]);
 
     // Inline confirmation on Fire, one at a time, with zero handover UI.
@@ -677,7 +677,7 @@ describe("New project: the team's slots", () => {
     expect(page.querySelector("tr[data-role='designer'] + tr.slot-open-row fieldset")).not.toBeNull();
     expect(words(page.querySelector(".slot-open-row .slot-badge"))).toBe("Slot: standard image designer");
     expect(page.querySelector("select[aria-label='Tier of image designer 1']")).toBeNull();
-    set(field(page, "Harness for image designer 1"), "pi");
+    set(field(page, "Harness for image designer 1"), "codex");
     const counts = page.querySelectorAll<HTMLButtonElement>('[aria-label="Instances for image designer 1"] .slot-count-btn');
     expect([...counts].map(words)).toEqual(["1×", "2×", "3×", "4×", "5×"]);
     await act(async () => counts[1]!.click());
@@ -690,8 +690,8 @@ describe("New project: the team's slots", () => {
     const started = calls.find((call) => call.call === "projectStart");
     expect(started && started.call === "projectStart" ? started.members.map((one) => [one.name, one.role, one.tier, one.harness, one.model, one.effort]) : null).toEqual([
       ["chief", "chief", null, "pi", "openai/luna", "low"],
-      ["d1", "designer", "standard", "pi", "openai/luna", "low"],
-      ["d2", "designer", "standard", "pi", "openai/luna", "low"],
+      ["d1", "designer", "standard", "codex", "openai/luna", "low"],
+      ["d2", "designer", "standard", "codex", "openai/luna", "low"],
       ["d3", "designer", "critical", "codex", "openai/luna", "low"],
     ]);
   });
@@ -1017,7 +1017,7 @@ describe("shared SlotGrid hooks, TeamSlotsEditor draft mode, and formatRunsOn", 
           mode="draft"
           slots={slots}
           onSlotsChange={setSlots}
-          harnesses={[{ id: "pi", displayName: "Pi", installed: true, supportsMcp: true }]}
+          harnesses={[{ id: "pi", displayName: "Pi", installed: true, supportsMcp: true, canGenerateImages: false }]}
           models={{
             reads: {
               pi: {

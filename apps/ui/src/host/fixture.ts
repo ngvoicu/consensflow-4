@@ -921,6 +921,7 @@ class FixtureLink implements Link {
                   displayName: h.name,
                   installed: h.installed,
                   supportsMcp: h.id !== "agy" && h.id !== "devin",
+                  canGenerateImages: h.id === "codex" || h.id === "agy",
                 })),
               },
             };

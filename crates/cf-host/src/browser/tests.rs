@@ -12439,7 +12439,7 @@ mod login_handover_tests {
                     id: "claude",
                     display_name: "Claude Code",
                     program: "",
-                    capabilities: HarnessCapabilities { supports_mcp: true },
+                    capabilities: HarnessCapabilities { supports_mcp: true, ..Default::default() },
                     install: InstallPaths::default(),
                     asks_folder_trust: false,
                     login_args: &[],

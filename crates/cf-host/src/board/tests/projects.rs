@@ -1394,7 +1394,7 @@ async fn the_latest_conversation_in_a_shared_folder_is_refused_and_one_named_by_
     in_alpha(change(&["--session-id", "4f1c2d3e"])).unwrap();
     assert_eq!(ledger.member_by_name(alpha.id, "w1").unwrap().unwrap().args, ["--session-id", "4f1c2d3e"]);
     in_alpha(add_worker(&["resume", "4f1c2d3e"])).unwrap();
-    in_alpha(hired("designer", MemberRole::Designer, "claude", &["--no-session-persistence"])).unwrap();
+    in_alpha(hired("tester", MemberRole::Tester, "claude", &["--no-session-persistence"])).unwrap();
 }
 
 /// `m-3505`: arguments set while a board was alone in its folder are kept, and its terminal

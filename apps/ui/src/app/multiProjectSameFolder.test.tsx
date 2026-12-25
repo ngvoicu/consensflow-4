@@ -107,7 +107,7 @@ function host(listed: ProjectView[]) {
         case "show":
           return of ? board({ reply: "board", board: boardOf(of) }) : { kind: "error", code: "refused", message: "no such project" };
         case "harnesses":
-          return board({ reply: "harnesses", harnesses: [{ id: "pi", displayName: "Pi", installed: true, supportsMcp: true }] });
+          return board({ reply: "harnesses", harnesses: [{ id: "pi", displayName: "Pi", installed: true, supportsMcp: true, canGenerateImages: false }] });
         case "models":
           return board({
             reply: "models",

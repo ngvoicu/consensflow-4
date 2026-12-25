@@ -125,7 +125,7 @@ impl Harness for Stand {
 
     fn meta(&self) -> cf_harness::HarnessMeta {
         cf_harness::HarnessMeta {
-            capabilities: cf_harness::HarnessCapabilities { supports_mcp: true },
+            capabilities: cf_harness::HarnessCapabilities { supports_mcp: true, ..Default::default() },
             ..MockHarness(self.id()).meta()
         }
     }

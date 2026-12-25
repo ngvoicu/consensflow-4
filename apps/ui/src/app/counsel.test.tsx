@@ -94,7 +94,7 @@ function makeHost() {
           kind: "board",
           reply: {
             reply: "harnesses",
-            harnesses: [{ id: "claude", displayName: "Claude Code", installed: true, supportsMcp: true, version: "2.1" }],
+            harnesses: [{ id: "claude", displayName: "Claude Code", installed: true, supportsMcp: true, canGenerateImages: false, version: "2.1" }],
           },
         };
       }
@@ -402,7 +402,7 @@ describe("optional Session ID on Hire Counsel, and hidden on workers, edits, and
             kind: "board",
             reply: {
               reply: "harnesses",
-              harnesses: ALL_SIX.map((h) => ({ id: h.id, displayName: h.displayName, installed: true, supportsMcp: true })),
+              harnesses: ALL_SIX.map((h) => ({ id: h.id, displayName: h.displayName, installed: true, supportsMcp: true, canGenerateImages: h.id === "codex" || h.id === "agy" })),
             },
           };
         }

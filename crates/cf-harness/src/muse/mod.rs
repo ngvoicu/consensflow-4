@@ -388,7 +388,7 @@ impl Harness for Muse {
             id: "muse",
             display_name: "Muse Code",
             program: "muse",
-            capabilities: HarnessCapabilities { supports_mcp: true },
+            capabilities: HarnessCapabilities { can_generate_images: false, supports_mcp: true },
             install: InstallPaths {
                 home_dirs: &[&[".local", "bin"]],
                 windows_local_dir: Some(&["Programs", "muse"]),

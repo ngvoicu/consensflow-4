@@ -288,8 +288,8 @@ describe("Neutral member names on harness/model change", () => {
             reply: {
               reply: "harnesses",
               harnesses: [
-                { id: "codex", displayName: "Codex", installed: true, supportsMcp: true, version: "1.0" },
-                { id: "claude", displayName: "Claude Code", installed: true, supportsMcp: true, version: "2.1" },
+                { id: "codex", displayName: "Codex", installed: true, supportsMcp: true, canGenerateImages: true, version: "1.0" },
+                { id: "claude", displayName: "Claude Code", installed: true, supportsMcp: true, canGenerateImages: false, version: "2.1" },
               ],
             },
           };

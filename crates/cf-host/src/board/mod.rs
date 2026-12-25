@@ -3627,13 +3627,34 @@ impl BoardRuntime {
     }
 
     /// Refuses a harness this host does not know, naming the ones it does.
-    fn known_harness(&self, harness: &str) -> Result<(), BoardError> {
-        if self.harnesses.contains_key(harness) {
-            return Ok(());
+    fn known_harness(&self, harness: &str) -> Result<&Arc<dyn Harness>, BoardError> {
+        if let Some(known) = self.harnesses.get(harness) {
+            return Ok(known);
         }
         let mut known: Vec<&str> = self.harnesses.keys().copied().collect();
         known.sort_unstable();
         Err(refused(format!("no harness is named {harness:?}; this host knows: {}", known.join(", "))))
+    }
+
+    /// Refuses a harness that `role` cannot work on, naming the ones it can: an Image Designer
+    /// draws with its harness's own image generation, and not every harness has one.
+    fn harness_fits_role(&self, harness: &str, role: MemberRole) -> Result<(), BoardError> {
+        if role != MemberRole::Designer {
+            return Ok(());
+        }
+        let asked = self.known_harness(harness)?.meta();
+        if asked.capabilities.can_generate_images {
+            return Ok(());
+        }
+        let metas = self.harnesses.values().map(|one| one.meta());
+        let mut fit: Vec<&str> =
+            metas.filter(|meta| meta.capabilities.can_generate_images).map(|meta| meta.display_name).collect();
+        fit.sort_unstable();
+        Err(refused(format!(
+            "an image designer runs only on a harness that generates images itself, and {} does not: choose {}",
+            asked.display_name,
+            fit.join(" or ")
+        )))
     }
 
     /// Resolves a project by caller, slug, or canonicalized directory path (keeping filesystem

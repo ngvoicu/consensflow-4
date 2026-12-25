@@ -142,6 +142,7 @@ export function SlotMemberForm({
         about={about}
         fresh={fresh}
         harnessLocked={harnessLocked}
+        imageOnly={draft.role === "designer"}
         allowSessionId={allowSessionId}
         sessionSubmitCount={sessionSubmitCount}
         onSwitch={onSwitch}

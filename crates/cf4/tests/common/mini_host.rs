@@ -39,13 +39,13 @@ impl IdleHarness {
     }
 }
 
-/// What a stand-in that `sh` runs says of itself.
+/// What a stand-in that `sh` runs says of itself: a team member in any role may run on it.
 pub fn sh_meta(id: &'static str, supports_mcp: bool) -> HarnessMeta {
     HarnessMeta {
         id,
         display_name: id,
         program: "sh",
-        capabilities: HarnessCapabilities { supports_mcp },
+        capabilities: HarnessCapabilities { can_generate_images: true, supports_mcp },
         install: InstallPaths::default(),
         asks_folder_trust: false,
         login_args: &[],

@@ -8,7 +8,10 @@ use std::time::{Duration, Instant};
 use cf_base::env::Env;
 use cf_base::time::ManualClock;
 use cf_engine::{Step, Telling, Way};
-use cf_harness::{DeliveryDoor, Flag, Harness, LaunchSpec, MemberLaunch, Named, StatusSource};
+use cf_harness::{
+    DeliveryDoor, Flag, Harness, HarnessCapabilities, HarnessMeta, InstallPaths, LaunchSpec, MemberLaunch, Named,
+    StatusSource,
+};
 use cf_ledger::Ledger;
 use cf_proto::{BoardCall, BoardReply, MemberRole, ProgramState, Tier};
 
@@ -37,6 +40,7 @@ mod global_rules;
 mod grouped_notes;
 mod held_assignment;
 mod history;
+mod image_designer;
 mod inspection;
 mod member_retries;
 mod memory_checks_blind;
@@ -79,6 +83,19 @@ struct MockHarness(&'static str);
 impl Harness for MockHarness {
     fn id(&self) -> &'static str {
         self.0
+    }
+
+    /// A member in any role may run on it, an Image Designer too.
+    fn meta(&self) -> HarnessMeta {
+        HarnessMeta {
+            id: self.0,
+            display_name: self.0,
+            program: self.0,
+            capabilities: HarnessCapabilities { can_generate_images: true, ..Default::default() },
+            install: InstallPaths::default(),
+            asks_folder_trust: false,
+            login_args: &[],
+        }
     }
 
     fn flags(&self) -> &'static [Flag] {

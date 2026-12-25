@@ -30,15 +30,16 @@ const nova: ModelChoice = { id: "nova", provider: "openai", label: "Nova", effor
 /** A read of Pi's models: what it lists, or why it could not be read. */
 type Listed = ModelChoice[] | { failed: string };
 
-const PI: HarnessView = { id: "pi", displayName: "Pi", installed: true, supportsMcp: true };
+const PI: HarnessView = { id: "pi", displayName: "Pi", installed: true, supportsMcp: true, canGenerateImages: false };
 
 /**
  * A host whose Pi lists `lists[n]` on its n-th read (the last again after them), each read
  * answered when the test lets it go, or at once; its harnesses likewise, when `harnessesHeld`.
+ * A harness in `own` lists its own models instead.
  */
 function host(
   lists: Listed[],
-  { held = false, harnesses = [PI], harnessesHeld = false }: { held?: boolean; harnesses?: HarnessView[]; harnessesHeld?: boolean } = {},
+  { held = false, harnesses = [PI], harnessesHeld = false, own = {} }: { held?: boolean; harnesses?: HarnessView[]; harnessesHeld?: boolean; own?: Record<string, ModelChoice[]> } = {},
 ) {
   const calls: BoardCall[] = [];
   const waiting: Array<() => void> = [];
@@ -60,7 +61,7 @@ function host(
       if (request.call.call === "models") {
         reads += 1;
         const n = reads;
-        const listed = lists[Math.min(n, lists.length) - 1] ?? [];
+        const listed = own[request.call.harness] ?? lists[Math.min(n, lists.length) - 1] ?? [];
         if (held) {
           await new Promise<void>((go) => waiting.push(go));
         }
@@ -415,7 +416,7 @@ describe("Switch: the Chief or Counsel, to another harness or model", () => {
   const switches = (calls: BoardCall[]) => sent(calls, "memberSwitch");
 
   it("keeps the harness's own model valid while filtering, and clears the filter when changing harness", async () => {
-    const codex: HarnessView = { ...PI, id: "codex", displayName: "Codex" };
+    const codex: HarnessView = { ...PI, id: "codex", displayName: "Codex", canGenerateImages: true };
     const pi = host([catalog, catalog], { harnesses: [PI, codex] });
     const bare = { ...counsel, model: null, modelName: null, effort: null };
     const at = await page(() => <SwitchDialog bridge={pi.bridge} project="p" member={bare} onSaid={() => undefined} onClose={() => undefined} />);
@@ -494,7 +495,7 @@ describe("Switch: the Chief or Counsel, to another harness or model", () => {
   });
 
   it("is a switch onto another harness, given that harness's default model", async () => {
-    const other: HarnessView = { id: "codex", displayName: "Codex", installed: true, supportsMcp: true };
+    const other: HarnessView = { id: "codex", displayName: "Codex", installed: true, supportsMcp: true, canGenerateImages: true };
     const pi = host([[luna, fable]], { harnesses: [PI, other] });
     const at = await page(() => <SwitchDialog bridge={pi.bridge} project="p" member={counsel} onSaid={() => undefined} onClose={() => undefined} />);
     expect(submit(at)?.textContent).toBe("New session");
@@ -565,7 +566,7 @@ describe("Switch: the Chief or Counsel, to another harness or model", () => {
   });
 
   it("offers a blocked Counsel an authorized configuration change without starting a retry", async () => {
-    const codex: HarnessView = { ...PI, id: "codex", displayName: "Codex" };
+    const codex: HarnessView = { ...PI, id: "codex", displayName: "Codex", canGenerateImages: true };
     const pi = host([catalog, catalog], { harnesses: [PI, codex] });
     const blocked: MemberView = {
       ...counsel,
@@ -771,9 +772,17 @@ describe("Switch: the Chief or Counsel, to another harness or model", () => {
   });
 });
 
-describe("the image designer uses the exact same harness, model, effort and tier pickers as every other taking role", () => {
-  const harness = (id: string, displayName: string, installed = true): HarnessView => ({ id, displayName, installed, supportsMcp: true });
-  const allHarnesses = [PI, harness("claude", "Claude Code"), harness("codex", "Codex"), harness("agy", "Antigravity")];
+describe("the image designer is offered the harnesses that generate images, with the model, effort and tier pickers of every other taking role", () => {
+  const harness = (id: string, displayName: string, installed = true): HarnessView => ({ id, displayName, installed, supportsMcp: true, canGenerateImages: id === "codex" || id === "agy" });
+  const allHarnesses = [
+    PI,
+    harness("claude", "Claude Code"),
+    harness("codex", "Codex"),
+    harness("devin", "Devin"),
+    harness("muse", "Muse Code"),
+    harness("agy", "Antigravity"),
+  ];
+  const NEEDS_IMAGES = "An image designer needs a harness that generates images itself: choose Codex or Antigravity.";
   const options = (at: HTMLElement, label: string) => [...(field(at, label) as HTMLSelectElement).options].map((one) => [one.value, one.textContent]);
   const card = (at: HTMLElement, name: string) => at.querySelector(`.slot-card[data-member='${name}'] .member-meta`)?.textContent;
   const board = (members: MemberView[]): BoardView => ({ project: { slug: "p", name: "P", dir: "/work/p", description: null, paused: false }, members, tasks: [], unreadForYou: 0, defaultTeamDiffering: [], change: 0 });
@@ -803,7 +812,7 @@ describe("the image designer uses the exact same harness, model, effort and tier
     tier: "standard",
   };
 
-  it("offers every installed harness, model, effort, filter, refresh and tier in New project, waiting on model reads like Worker", async () => {
+  it("offers only image harnesses in New project, with model, effort, refresh and tier, waiting on model reads like Worker", async () => {
     const pi = host([[luna, fable]], { held: true, harnesses: allHarnesses });
     const at = await page(() => <NewProjectDialog bridge={pi.bridge} onStarted={() => undefined} onClose={() => undefined} />);
     set(field(at, "directory"), "/work/p");
@@ -812,13 +821,11 @@ describe("the image designer uses the exact same harness, model, effort and tier
     await act(async () => button(at, "Hire standard image designer").click());
     expect(options(at, "Harness for image designer 1")).toEqual([
       ["", "choose one"],
-      ["pi", "Pi"],
-      ["claude", "Claude Code"],
       ["codex", "Codex"],
       ["agy", "Antigravity"],
     ]);
     // Unpicked harness waits just like Worker; picking Codex waits on Codex's model read.
-    expect(at.textContent).not.toContain("draws with its own image model");
+    expect(at.textContent).not.toContain(NEEDS_IMAGES);
     set(field(at, "Harness for image designer 1"), "codex");
     expect(said(at).join(" ")).toContain("Reading Codex's models…");
     expect(button(at, "Start project").disabled).toBe(true);
@@ -850,18 +857,16 @@ describe("the image designer uses the exact same harness, model, effort and tier
     await act(async () => button(at, "Hire complex image designer").click());
     expect(options(at, "Harness for the new team member")).toEqual([
       ["", "choose one"],
-      ["pi", "Pi"],
-      ["claude", "Claude Code"],
       ["codex", "Codex"],
       ["agy", "Antigravity"],
     ]);
-    set(field(at, "Harness for the new team member"), "pi");
+    set(field(at, "Harness for the new team member"), "codex");
     await act(async () => undefined);
     set(field(at, "Model for the new team member"), "anthropic/fable");
     set(field(at, "Effort for the new team member"), "high");
     await send(at);
     expect(sent(pi.calls, "memberAdd")).toMatchObject([
-      { name: "d1", role: "designer", harness: "pi", model: "anthropic/fable", effort: "high", read: "r.1", tier: "complex" },
+      { name: "d1", role: "designer", harness: "codex", model: "anthropic/fable", effort: "high", read: "r.3", tier: "complex" },
     ]);
   });
 
@@ -899,5 +904,64 @@ describe("the image designer uses the exact same harness, model, effort and tier
     expect(value(at, "Tier of d-old")).toBe("standard");
     await send(at);
     expect(sent(pi.calls, "memberChange").at(-1)).toMatchObject({ name: "d-old", harness: "codex", model: null, effort: null, read: null, args: [] });
+  });
+
+  it("picks an Antigravity model, which has no effort to pick", async () => {
+    const pi = host([[luna, fable]], { harnesses: allHarnesses, own: { agy: [{ ...nova, markedDefault: true }, { ...nova, id: "nova-pro" }] } });
+    const at = await page(() => <ProjectSettingsDialog bridge={pi.bridge} board={board([])} onChanged={() => undefined} onClose={() => undefined} />);
+    await act(async () => button(at, "Hire light image designer").click());
+    set(field(at, "Harness for the new team member"), "agy");
+    set(field(at, "Model for the new team member"), "openai/nova-pro");
+    expect(field(at, "Effort for the new team member").disabled).toBe(true);
+    expect(options(at, "Effort for the new team member")).toEqual([["", "no effort to pick"]]);
+    await send(at);
+    expect(sent(pi.calls, "memberAdd")).toMatchObject([{ role: "designer", harness: "agy", model: "openai/nova-pro", effort: null, tier: "light" }]);
+  });
+
+  it("still offers every harness to the other roles", async () => {
+    const pi = host([[luna]], { harnesses: allHarnesses });
+    const at = await page(() => <ProjectSettingsDialog bridge={pi.bridge} board={board([])} onChanged={() => undefined} onClose={() => undefined} />);
+    await act(async () => button(at, "Hire standard frontend designer").click());
+    expect(options(at, "Harness for the new team member").map(([id]) => id)).toEqual(["", "pi", "claude", "codex", "devin", "muse", "agy"]);
+  });
+
+  it("offers Codex and Antigravity where an older host marks no harness", async () => {
+    // As an older host answers: the field is not there at all.
+    const older = allHarnesses.map(({ canGenerateImages: _, ...one }) => one as HarnessView);
+    const at = await page(() => <ProjectSettingsDialog bridge={host([[luna]], { harnesses: older }).bridge} board={board([])} onChanged={() => undefined} onClose={() => undefined} />);
+    await act(async () => button(at, "Hire standard image designer").click());
+    expect(options(at, "Harness for the new team member").map(([id]) => id)).toEqual(["", "codex", "agy"]);
+  });
+
+  it("shows a designer on Claude Code as it is, says why it needs another harness, and moves it to Codex", async () => {
+    const onClaude: MemberView = { ...d1, harness: "claude", args: [] };
+    const pi = host([[luna, fable]], { harnesses: allHarnesses });
+    const at = await page(() => <ProjectSettingsDialog bridge={pi.bridge} board={board([onClaude])} onChanged={() => undefined} onClose={() => undefined} />);
+    await act(async () => button(at, "Edit d1").click());
+    const select = field(at, "Harness for d1");
+    expect(select.value).toBe("claude");
+    expect(options(at, "Harness for d1")).toEqual([
+      ["codex", "Codex"],
+      ["agy", "Antigravity"],
+      ["claude", "Claude Code (cannot generate images here)"],
+    ]);
+    expect(document.getElementById(select.getAttribute("aria-describedby") ?? "")?.textContent).toBe(NEEDS_IMAGES);
+
+    set(select, "codex");
+    expect(options(at, "Harness for d1").map(([id]) => id)).toEqual(["codex", "agy"]);
+    expect(at.textContent).not.toContain(NEEDS_IMAGES);
+    expect(select.hasAttribute("aria-describedby")).toBe(false);
+    await send(at);
+    expect(sent(pi.calls, "memberChange")).toMatchObject([{ name: "d1", harness: "codex", model: "openai/gpt-5.6-luna", effort: "low" }]);
+  });
+
+  it("says a designer's harness is not found where the host does not know it, and waits for the harnesses before saying anything", async () => {
+    const pi = host([[luna]], { harnesses: allHarnesses, harnessesHeld: true });
+    const at = await page(() => <ProjectSettingsDialog bridge={pi.bridge} board={board([{ ...d1, harness: "gone" }])} onChanged={() => undefined} onClose={() => undefined} />);
+    await act(async () => button(at, "Edit d1").click());
+    expect(at.textContent).not.toContain("An image designer needs");
+    await pi.answerHarnesses();
+    expect(options(at, "Harness for d1").at(-1)).toEqual(["gone", "gone (not found on this computer)"]);
+    expect(at.textContent).toContain(NEEDS_IMAGES);
   });
 });
