@@ -154,8 +154,8 @@ pub fn commands_for_capabilities(
         });
         out.push(Command {
             op: "routine_draft",
-            cli: "cf4 routine draft --name \"<name>\" --prompt \"<text>\"|-|--file <path> --members <c1[,c2...]> --days <mon,thu...> --times <HH:MM[,...]> --timezone <IANA> [--coordinated] [--timeout <min>]",
-            what: "Draft a routine for the user. It is always saved off: the user reviews it and turns it on.",
+            cli: "cf4 routine draft --name \"<name>\" --prompt \"<text>\"|-|--file <path> --members <c1[,c2...]> [--days <mon,thu...> --times <HH:MM[,...]> --timezone <IANA>] [--coordinated] [--timeout <min>]",
+            what: "Draft a routine for the user. It is always saved off: the user reviews it and turns it on. Without days, times and timezone it is on demand: it runs only when the user presses Run now.",
         });
     }
     out.push(Command {

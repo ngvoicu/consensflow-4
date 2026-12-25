@@ -31,6 +31,7 @@ dialog.dialog-wide:has(> .routines)[open] { display: flex; flex-direction: colum
 .routine[data-on="false"] h3 { color: var(--muted); }
 .routine-member { color: var(--speaker); font: 600 12px var(--mono); }
 .routine-coordinated { padding: 0 7px; border: 1px solid rgba(232, 121, 249, .4); border-radius: 999px; color: #e879f9; font: 600 11px/1.6 var(--ui); }
+.routine-on-demand { margin-left: auto; padding: 0 8px; border: 1px solid var(--line); border-radius: 999px; color: var(--muted); font: 600 11px/1.6 var(--ui); }
 .routine-switch { margin-left: auto; display: inline-flex; align-items: center; gap: 7px; font-size: 12px; cursor: pointer; }
 .routine-switch > span { min-width: 2.2em; }
 .routine-switch > input {

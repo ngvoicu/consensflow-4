@@ -544,6 +544,7 @@ class FixtureLink implements Link {
         "native-specs",
         "continue-session-id",
         "routines",
+        "routine-on-demand",
       ],
     },
   };

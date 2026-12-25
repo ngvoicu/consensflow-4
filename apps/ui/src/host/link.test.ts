@@ -1109,6 +1109,53 @@ describe("a board change cut off by a dropped connection", () => {
     }
   });
 
+  it("sends an on-demand routine only to a host that takes one", async () => {
+    const onDemand = { days: [], times: [], timezone: " " } satisfies RoutineSchedule;
+    const routine = { name: "Audit", prompt: "Look.", members: ["c1"], coordinated: false, schedule: onDemand, timeoutMinutes: 45, enabled: false };
+    const older = machine(["mac-a"]);
+    older.advertise("routines", "routine-draft");
+    const old = new ShellLink(older.calls, 5);
+    await settle();
+    for (const call of ["routineSave", "routineDraft"] as const) {
+      await expect(old.request(board({ call, routine }))).rejects.toThrow(/does not support on-demand routines\. Nothing was sent/);
+    }
+    expect(older.sent).toEqual([]);
+    // A routine with any part of a schedule is the host's to check.
+    for (const part of [{ days: ["monday"] }, { times: ["09:00"] }, { timezone: "UTC" }] satisfies Partial<RoutineSchedule>[]) {
+      await outcome(old.request(board({ call: "routineSave", routine: { ...routine, schedule: { ...onDemand, ...part } } })));
+    }
+    expect(older.sent).toHaveLength(3);
+    old.dispose();
+
+    const newer = machine(["mac-a"]);
+    newer.advertise("routines", "routine-draft", "routine-on-demand");
+    const link = new ShellLink(newer.calls, 5);
+    await settle();
+    for (const call of ["routineSave", "routineDraft"] as const) await outcome(link.request(board({ call, routine })));
+    expect(newer.sent).toHaveLength(2);
+    link.dispose();
+
+    // Dropped mid-call and reconnected to a host without routine-on-demand: never resent.
+    const drop = new Error("host connection closed");
+    const downgrade = machine(["mac-a", "mac-a"]);
+    downgrade.advertise("routines", "routine-draft", "routine-on-demand");
+    const droppedLink = new ShellLink(downgrade.calls, 5);
+    await settle();
+    downgrade.answer(
+      () => {
+        downgrade.advertise("routines", "routine-draft");
+        downgrade.say({ kind: "gone" });
+        return Promise.reject(drop);
+      },
+      () => Promise.resolve({ kind: "ok" }),
+    );
+    await expect(droppedLink.request(board({ call: "routineSave", routine }))).rejects.toThrow(
+      /The reconnected host does not support on-demand routines\. It was not sent again/,
+    );
+    expect(downgrade.sent).toHaveLength(1);
+    droppedLink.dispose();
+  });
+
   it("gates hostBrowserProvision on host-capabilities, and never sends it again on a reconnect", async () => {
     const provision: HostRequest = { op: "hostBrowserProvision" };
     const bare = machine(["mac-a"]);

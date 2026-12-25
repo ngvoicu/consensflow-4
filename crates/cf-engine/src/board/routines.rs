@@ -171,6 +171,9 @@ impl Board {
     /// When `schedule` would run next.
     pub fn routine_preview(&self, caller: &Caller, schedule: &RoutineSchedule) -> Result<Vec<u64>, BoardError> {
         Self::person_only(caller, "plan a routine")?;
+        if schedule.is_on_demand() {
+            return refused("an on-demand routine has no scheduled runs");
+        }
         Ok(Schedule::of(schedule).map_err(BoardError::Refused)?.preview_next_3(self.now()))
     }
 
@@ -186,6 +189,12 @@ impl Board {
         Self::person_only(caller, "change a routine")?;
         self.ledger.atomic(|| {
             let settings = self.routine_settings(project, asked)?;
+            if settings.enabled && settings.schedule.is_on_demand() {
+                return refused(
+                    "an on-demand routine has no schedule to turn on: add days and times, or save it as on-demand and \
+                     use Run now",
+                );
+            }
             let next_run_at_ms = self.routine_next(project.id, &settings)?;
             let now = self.now();
             let routine = match id {
@@ -211,6 +220,9 @@ impl Board {
         Self::person_only(caller, "turn a routine on or off")?;
         self.ledger.atomic(|| {
             let mut routine = self.routine_in(project, id)?;
+            if enabled && routine.settings.schedule.is_on_demand() {
+                return refused("an on-demand routine has no schedule: add days and times first, or press Run now");
+            }
             if routine.settings.enabled != enabled {
                 routine.settings.enabled = enabled;
                 routine.next_run_at_ms = self.routine_next(project.id, &routine.settings)?;
@@ -285,7 +297,11 @@ impl Board {
                 "a routine waits {ROUTINE_TIMEOUT_MIN_MINUTES} to {ROUTINE_TIMEOUT_MAX_MINUTES} minutes for its replies"
             ));
         }
-        let schedule = Schedule::of(&asked.schedule).map_err(BoardError::Refused)?.settings();
+        let schedule = if asked.schedule.is_on_demand() {
+            RoutineSchedule::on_demand()
+        } else {
+            Schedule::of(&asked.schedule).map_err(BoardError::Refused)?.settings()
+        };
 
         let mut members = Vec::new();
         for name in asked.members.iter().map(|name| name.trim().trim_start_matches('@')) {

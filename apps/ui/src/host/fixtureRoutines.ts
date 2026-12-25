@@ -11,6 +11,7 @@ import type { RoutineSchedule } from "../bindings/RoutineSchedule";
 import type { RoutineSpec } from "../bindings/RoutineSpec";
 import type { RoutineView } from "../bindings/RoutineView";
 import type { RoutineWeekday } from "../bindings/RoutineWeekday";
+import { isOnDemand } from "./link";
 
 /** What the window asks of routines: only a Counsel drafts one. */
 type RoutineCall = Exclude<Extract<BoardCall, { call: `routine${string}` }>, { call: "routineDraft" }>;
@@ -126,8 +127,12 @@ export class FixtureRoutines {
       return { kind: "board", reply: { reply: "routine", routine: this.viewOf(one) } };
     };
     if (call.call === "routineList") return { kind: "board", reply: { reply: "routines", routines: this.of(project.slug).map((one) => this.viewOf(one)) } };
+    if (call.call === "routinePreview" && isOnDemand(call.schedule)) return refused("an on-demand routine has no scheduled runs");
     if (call.call === "routinePreview") return { kind: "board", reply: { reply: "routinePreview", next_at_ms: nextOf(call.schedule) } };
     const hasCoordinator = members.some((one) => one.isConsensusCoordinator);
+    if (call.call === "routineSave" && call.routine.enabled && isOnDemand(call.routine.schedule)) {
+      return refused("an on-demand routine has no schedule to turn on: add days and times, or save it as on-demand and use Run now");
+    }
     if (call.call === "routineSave" && call.id === undefined) {
       if (project.slug !== this.project) return refused("this is a preview with made-up data: nothing is changed");
       const one: Kept = { id: this.nextId++, spec: call.routine, runs: [] };
@@ -147,6 +152,7 @@ export class FixtureRoutines {
         delete one.paused;
         return told(one);
       case "routineSetEnabled":
+        if (call.enabled && isOnDemand(one.spec.schedule)) return refused("an on-demand routine has no schedule: add days and times first, or press Run now");
         if (call.enabled && one.spec.coordinated && !hasCoordinator) return refused(`the routine cannot be on. ${NO_COORDINATOR}`);
         one.spec = { ...one.spec, enabled: call.enabled };
         delete one.paused;

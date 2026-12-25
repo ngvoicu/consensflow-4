@@ -57,8 +57,11 @@ pub fn routine_reports_body(name: &str, round: u32, reports: &[ConsensusReplyTex
     routine_message(name, round, what, note.into_iter().chain(said.iter().map(String::as_str)))
 }
 
-/// When a routine runs, in a line: "Mon, Thu 09:00, 17:30 (Europe/Bucharest)".
+/// When a routine runs, in a line: "Mon, Thu 09:00, 17:30 (Europe/Bucharest)", or "On demand".
 pub fn routine_times(schedule: &RoutineSchedule) -> String {
+    if schedule.is_on_demand() {
+        return "On demand".to_owned();
+    }
     let days: Vec<&str> = schedule.days.iter().map(|day| day.short()).collect();
     format!("{} {} ({})", days.join(", "), schedule.times.join(", "), schedule.timezone)
 }
@@ -68,13 +71,19 @@ pub fn routine_members(members: &[String]) -> String {
     members.iter().map(|name| format!("@{name}")).collect::<Vec<_>>().join(", ")
 }
 
-/// A routine the Counsel `author` drafted, as the user is brought it. Its first line keeps one form, by
-/// which the app can tell a draft and its routine.
+/// A routine the Counsel `author` drafted, as the user is brought it. Its first line keeps one form for a
+/// routine with a schedule and one for a routine on demand, by which the app can tell a draft and its
+/// routine.
 pub fn routine_draft_body(id: i64, author: &str, routine: &RoutineSpec) -> String {
     let together = if routine.coordinated { ", coordinated by the Consensus Coordinator" } else { "" };
+    let (stands, by_hand) = if routine.schedule.is_on_demand() {
+        ("on demand, runs only when you press Run now", " (runs only when you press Run now)")
+    } else {
+        ("off until you turn it on", "")
+    };
     format!(
-        "Routine draft \"{}\" (#{id}) from @{author}: off until you turn it on.\n\n\
-         - Runs: {}\n\
+        "Routine draft \"{}\" (#{id}) from @{author}: {stands}.\n\n\
+         - Runs: {}{by_hand}\n\
          - Asks: {}{together}\n\
          - Waits for replies: up to {} minutes\n\n\
          Prompt:\n{}",
@@ -127,6 +136,15 @@ mod tests {
         );
         routine.coordinated = false;
         assert!(routine_draft_body(4, "c1", &routine).contains("\n- Asks: @c1, @c2\n"));
+        routine.schedule = RoutineSchedule::on_demand();
+        assert_eq!(
+            routine_draft_body(4, "c1", &routine),
+            "Routine draft \"Morning\" (#4) from @c1: on demand, runs only when you press Run now.\n\n\
+             - Runs: On demand (runs only when you press Run now)\n\
+             - Asks: @c1, @c2\n\
+             - Waits for replies: up to 45 minutes\n\n\
+             Prompt:\nWhat changed?\n\nName the files."
+        );
     }
 
     #[test]

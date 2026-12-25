@@ -17,21 +17,31 @@ pub(crate) fn tool_schema(name: &str) -> Value {
     let text = |description: &str| json!({ "type": "string", "description": description });
     let list = |items: Value, description: &str| json!({ "type": "array", "items": items, "description": description });
     let (description, properties, required) = match name {
-        "routine_list" => {
-            ("List the project's routines: whether each is on, when it runs and whom it asks.", json!({}), &[][..])
-        }
+        "routine_list" => (
+            "List the project's routines: whether each is on, off or on demand, when it runs and whom it asks.",
+            json!({}),
+            &[][..],
+        ),
         "routine_draft" => (
             "Draft a routine: a prompt that one to three Counsels are sent on chosen weekdays at fixed times. It is \
-             always saved off and comes to the user's Inbox: only the user turns it on.",
+             always saved off and comes to the user's Inbox: only the user turns it on. Leave out days, times and \
+             timezone, all three, for one on demand: it runs only when the user presses Run now.",
             json!({
                 "name": text("A short name, in one line"),
                 "prompt": text("What the Counsels are asked each time, complete in itself"),
                 "members": list(json!({ "type": "string" }), "Names of the one to three Counsels it asks, never the Consensus Coordinator"),
-                "days": list(
-                    json!({ "type": "string", "enum": RoutineWeekday::ALL.map(|day| day.short().to_lowercase()) }),
-                    "The weekdays it runs on"
-                ),
-                "times": list(json!({ "type": "string" }), "The times it runs at on each of them: HH:MM, from 00:00 to 23:59"),
+                "days": {
+                    "type": "array",
+                    "minItems": 1,
+                    "items": { "type": "string", "enum": RoutineWeekday::ALL.map(|day| day.short().to_lowercase()) },
+                    "description": "The weekdays it runs on"
+                },
+                "times": {
+                    "type": "array",
+                    "minItems": 1,
+                    "items": { "type": "string" },
+                    "description": "The times it runs at on each of them: HH:MM, from 00:00 to 23:59"
+                },
                 "timezone": text("The IANA time zone of its times, as Europe/Bucharest"),
                 "coordinated": {
                     "type": "boolean",
@@ -44,7 +54,7 @@ pub(crate) fn tool_schema(name: &str) -> Value {
                     "description": format!("How long replies are waited for (default {ROUTINE_TIMEOUT_DEFAULT_MINUTES})")
                 }
             }),
-            &["name", "prompt", "members", "days", "times", "timezone"][..],
+            &["name", "prompt", "members"][..],
         ),
         _ => return Value::Null,
     };
@@ -77,11 +87,14 @@ pub(crate) fn call_for(tool: &str, given: &Value) -> Result<BoardCall, CatalogEr
     let needed = |key: &str| args.need(key, |text| Ok(text.to_owned()));
     let word = |item: &Value| item.as_str().map(str::to_owned).ok_or_else(|| "each item must be a string".to_owned());
     let in_range = |minutes| timeout_of(Some(minutes)).map_err(|why| args.invalid("timeout_minutes", &why));
-    let schedule = RoutineSchedule {
-        days: args.need_list("days", |item| day_of(&word(item)?))?,
-        times: args.need_list("times", word)?,
-        timezone: needed("timezone")?,
-    };
+    let schedule =
+        schedule_of(args.list("days", |item| day_of(&word(item)?))?, args.list("times", word)?, args.text("timezone")?)
+            .map_err(|err| match err {
+                ScheduleError::Missing(why) => {
+                    CatalogError::new(CatalogError::MISSING_ARGUMENT, format!("{tool}: {why}. Nothing was done."))
+                }
+                ScheduleError::Invalid(field, why) => args.invalid(field, &why),
+            })?;
     Ok(draft(
         needed("name")?,
         needed("prompt")?,
@@ -90,6 +103,46 @@ pub(crate) fn call_for(tool: &str, given: &Value) -> Result<BoardCall, CatalogEr
         schedule,
         args.seq("timeout_minutes")?.map(in_range).transpose()?,
     ))
+}
+
+pub(crate) enum ScheduleError {
+    Missing(String),
+    Invalid(&'static str, String),
+}
+
+impl ScheduleError {
+    pub(crate) fn into_message(self) -> String {
+        match self {
+            Self::Missing(why) | Self::Invalid(_, why) => why,
+        }
+    }
+}
+
+/// When a drafted routine runs: on demand where it says nothing of it. A part of a schedule, or
+/// explicitly empty schedule values, are refused.
+pub(crate) fn schedule_of(
+    days: Option<Vec<RoutineWeekday>>,
+    times: Option<Vec<String>>,
+    timezone: Option<String>,
+) -> Result<RoutineSchedule, ScheduleError> {
+    match (days, times, timezone) {
+        (None, None, None) => Ok(RoutineSchedule::on_demand()),
+        (Some(days), Some(times), Some(timezone)) => {
+            if days.is_empty() {
+                return Err(ScheduleError::Invalid("days", "pick at least one day of the week".to_owned()));
+            }
+            if times.is_empty() {
+                return Err(ScheduleError::Invalid("times", "add at least one time".to_owned()));
+            }
+            if timezone.trim().is_empty() {
+                return Err(ScheduleError::Invalid("timezone", "name a time zone".to_owned()));
+            }
+            Ok(RoutineSchedule { days, times, timezone })
+        }
+        _ => Err(ScheduleError::Missing(
+            "give days, times and timezone, all three, or leave all three out for a routine on demand".to_owned(),
+        )),
+    }
 }
 
 /// The call that drafts a routine. It is off, as the host keeps any draft.
@@ -133,24 +186,25 @@ pub(crate) fn render_routines(routines: &[RoutineView]) -> String {
         return "No routines yet.\n".to_owned();
     }
     let line = |RoutineView { id, routine, .. }: &RoutineView| {
-        format!(
-            "#{id} [{}] {} · {} · {}{}\n",
-            if routine.enabled { "on" } else { "off" },
-            routine.name,
-            routine_times(&routine.schedule),
-            routine_members(&routine.members),
-            if routine.coordinated { " · coordinated" } else { "" }
-        )
+        let (state, times) = if routine.schedule.is_on_demand() {
+            ("on-demand", String::new())
+        } else {
+            (if routine.enabled { "on" } else { "off" }, format!(" · {}", routine_times(&routine.schedule)))
+        };
+        let coordinated = if routine.coordinated { " · coordinated" } else { "" };
+        format!("#{id} [{state}] {}{times} · {}{coordinated}\n", routine.name, routine_members(&routine.members))
     };
     routines.iter().map(line).collect()
 }
 
 /// A routine as it was drafted.
-pub(crate) fn render_draft(drafted: &RoutineView) -> String {
-    format!(
-        "Routine #{} is drafted, and off: {}. It is in the user's Inbox, and runs only once the user turns it on.\n",
-        drafted.id, drafted.routine.name
-    )
+pub(crate) fn render_draft(RoutineView { id, routine, .. }: &RoutineView) -> String {
+    let (stands, runs) = if routine.schedule.is_on_demand() {
+        ("on demand", "runs only when the user presses Run now")
+    } else {
+        ("and off", "runs only once the user turns it on")
+    };
+    format!("Routine #{id} is drafted, {stands}: {}. It is in the user's Inbox, and {runs}.\n", routine.name)
 }
 
 #[cfg(test)]
@@ -185,10 +239,46 @@ mod tests {
         }
     }
 
+    /// Without a schedule it is on demand; a part of one is refused, and says what to do.
+    #[test]
+    fn a_draft_takes_a_whole_schedule_or_none() {
+        const SCHEDULE: [&str; 3] = ["days", "times", "timezone"];
+        let without = |left_out: &[&str]| {
+            let mut args = a_draft();
+            args.as_object_mut().unwrap().retain(|key, _| !left_out.contains(&key.as_str()));
+            args
+        };
+        let on_demand = drafted(&without(&SCHEDULE));
+        assert!(on_demand.schedule == RoutineSchedule::on_demand() && !on_demand.enabled, "{on_demand:?}");
+        for given in SCHEDULE {
+            let others: Vec<&str> = SCHEDULE.into_iter().filter(|key| *key != given).collect();
+            for args in [without(&[given]), without(&others)] {
+                let refused = call_for("routine_draft", &args).unwrap_err();
+                assert_eq!(refused.code, CatalogError::MISSING_ARGUMENT, "{args}");
+                assert!(refused.message.contains("days, times and timezone, all three"), "{}", refused.message);
+            }
+        }
+        // Explicitly empty schedule values are refused, never silently turned into on-demand.
+        let mut all_empty = a_draft();
+        all_empty["days"] = json!([]);
+        all_empty["times"] = json!([]);
+        all_empty["timezone"] = json!(" ");
+        assert_eq!(call_for("routine_draft", &all_empty).unwrap_err().code, CatalogError::INVALID_ARGUMENT);
+        for (field, empty) in [("days", json!([])), ("times", json!([])), ("timezone", json!("  "))] {
+            let mut one_empty = a_draft();
+            one_empty[field] = empty;
+            assert_eq!(
+                call_for("routine_draft", &one_empty).unwrap_err().code,
+                CatalogError::INVALID_ARGUMENT,
+                "{field}"
+            );
+        }
+    }
+
     #[test]
     fn a_tools_fields_are_read_strictly() {
         let refused = |tool: &str, args: &Value| call_for(tool, args).unwrap_err().code;
-        for needed in ["name", "prompt", "members", "days", "times", "timezone"] {
+        for needed in ["name", "prompt", "members"] {
             let mut args = a_draft();
             args.as_object_mut().unwrap().remove(needed);
             assert_eq!(refused("routine_draft", &args), CatalogError::MISSING_ARGUMENT, "{needed}");
@@ -221,7 +311,7 @@ mod tests {
     }
 
     #[test]
-    fn routines_are_a_line_each_and_a_draft_is_said_to_be_off() {
+    fn routines_are_a_line_each_and_a_draft_says_when_it_runs() {
         let view = |id, enabled, coordinated| {
             let routine = RoutineSpec { enabled, coordinated, ..drafted(&a_draft()) };
             RoutineView {
@@ -240,7 +330,25 @@ mod tests {
             "#1 [on] Morning · Mon, Thu 09:00, 17:30 (Europe/Bucharest) · @c1, @c2 · coordinated\n\
              #4 [off] Morning · Mon, Thu 09:00, 17:30 (Europe/Bucharest) · @c1, @c2\n"
         );
-        let said = render_draft(&view(4, false, false));
-        assert!(said.starts_with("Routine #4 is drafted, and off: Morning."), "{said}");
+        assert_eq!(
+            render_draft(&view(4, false, false)),
+            "Routine #4 is drafted, and off: Morning. It is in the user's Inbox, and runs only once the user turns it \
+             on.\n"
+        );
+
+        let on_demand = |id, coordinated| {
+            let mut view = view(id, false, coordinated);
+            view.routine.schedule = RoutineSchedule::on_demand();
+            view
+        };
+        assert_eq!(
+            render_routines(&[on_demand(3, true), on_demand(5, false)]),
+            "#3 [on-demand] Morning · @c1, @c2 · coordinated\n#5 [on-demand] Morning · @c1, @c2\n"
+        );
+        assert_eq!(
+            render_draft(&on_demand(3, true)),
+            "Routine #3 is drafted, on demand: Morning. It is in the user's Inbox, and runs only when the user \
+             presses Run now.\n"
+        );
     }
 }

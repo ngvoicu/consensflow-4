@@ -198,6 +198,22 @@ async fn a_counsel_drafts_a_routine_over_cf4_and_the_person_finds_it_off() {
     let lines = "#1 [off] Morning · Mon, Thu 09:00, 17:30 (Europe/Bucharest) · @c1, @c2 · coordinated\n\
                  #2 [off] Evening · Sat 18:00 (UTC) · @c3\n";
     assert_eq!(text_of(&answers[2]).trim_end(), lines.trim_end());
+
+    // With no schedule it is on demand, over the command line and over a tool; a part of one is refused.
+    let audit = ["routine", "draft", "--name", "Audit", "--members", "c1,c2", "--coordinated", "--prompt", "Safe?"];
+    let said = g.ok(Some(&lead), &audit, "").await;
+    assert_eq!(
+        said,
+        "Routine #3 is drafted, on demand: Audit. It is in the user's Inbox, and runs only when the user presses Run \
+         now.\n"
+    );
+    let probe = json!({ "name": "Probe", "prompt": "Up?", "members": ["c3"] });
+    let mut part = probe.clone();
+    part["days"] = json!(["mon"]);
+    let (_, answers) = g.tools(&c3, &[("routine_draft", probe), ("routine_draft", part)]).await;
+    assert!(text_of(&answers[0]).starts_with("Routine #4 is drafted, on demand: Probe."), "{answers:?}");
+    assert_eq!(answers[1]["isError"], true, "{answers:?}");
+    let lines = format!("{lines}#3 [on-demand] Audit · @c1, @c2 · coordinated\n#4 [on-demand] Probe · @c3\n");
     for seat in [None, Some(&lead)] {
         assert_eq!(g.ok(seat, &["routine", "list"], "").await, lines);
     }
@@ -210,6 +226,8 @@ async fn a_counsel_drafts_a_routine_over_cf4_and_the_person_finds_it_off() {
         "What changed?\nName the files.",
         "Routine draft \"Evening\" (#2) from @c3: off until you turn it on.",
         "up to 90 minutes",
+        "Routine draft \"Audit\" (#3) from @lead: on demand, runs only when you press Run now.",
+        "- Runs: On demand (runs only when you press Run now)",
     ] {
         assert!(inbox.contains(words), "{words}: {inbox}");
     }

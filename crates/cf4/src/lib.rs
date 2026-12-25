@@ -474,6 +474,20 @@ fn needs_of(call: &BoardCall, by_member: bool) -> Vec<Need> {
         }
         _ => {}
     }
+    // An older host refuses it as a routine with no day to run on.
+    if let BoardCall::RoutineDraft { routine } | BoardCall::RoutineSave { routine, .. } = call {
+        if routine.schedule.is_on_demand() {
+            needs.push(Need {
+                capability: cf_proto::ROUTINE_ON_DEMAND_CAPABILITY,
+                refused: "this host does not take routines on demand (it is of a ConsensFlow from before them): \
+                          nothing was sent. Give it days, times and a timezone, or update ConsensFlow and restart \
+                          its host, then try again",
+                refused_again: "it was reached again, but no longer takes routines on demand: nothing was sent again, \
+                                and whether the first try was done is not known. Update ConsensFlow and restart its \
+                                host before trying again",
+            });
+        }
+    }
     needs
 }
 
@@ -2918,6 +2932,64 @@ mod tests {
                 line_between((Does::Drops, "h1", "b1", able), (Does::Answers, host, "b2", again)).await;
             let answered = within(&line, draft.clone()).await;
             assert_eq!((answered.is_ok(), all(&mut heard).len()), (sent == 2, sent), "{host} {again:?}: {answered:?}");
+        }
+    }
+
+    /// A routine on demand is drafted and saved only on a host that takes one, which an older host with
+    /// routines and drafts is not; there, one with a schedule is.
+    #[tokio::test]
+    async fn a_routine_on_demand_goes_only_to_a_host_that_takes_one() {
+        use cf_proto::{RoutineSchedule, RoutineWeekday};
+        let drafts = |schedule| {
+            routines_cmd::draft("Audit".to_owned(), "What?".to_owned(), vec!["c1".to_owned()], false, schedule, None)
+        };
+        let saves = |schedule| {
+            let BoardCall::RoutineDraft { routine } = drafts(schedule) else { panic!("not a draft") };
+            BoardCall::RoutineSave { id: None, routine }
+        };
+        let monday = RoutineSchedule {
+            days: vec![RoutineWeekday::Monday],
+            times: vec!["09:00".to_owned()],
+            timezone: "UTC".to_owned(),
+        };
+        let older: &[&str] = &["routines", "routine-draft"];
+        let able: &[&str] = &["routines", "routine-draft", "routine-on-demand"];
+        // A draft is a member's, and a save the person's.
+        for (call, by_member) in
+            [(drafts(RoutineSchedule::on_demand()), true), (saves(RoutineSchedule::on_demand()), false)]
+        {
+            let lines = |able| async move {
+                let (mut line, _, heard) = line_advertising((Does::Answers, able), (Does::Answers, &[])).await;
+                if !by_member {
+                    line.member = None;
+                }
+                (line, heard)
+            };
+            let (line, mut heard) = lines(older).await;
+            let failed = within_typed(&line, call.clone()).await.unwrap_err();
+            assert_eq!(failed.code(), "HOST_UNSUPPORTED");
+            assert!(failed.message().contains("does not take routines on demand"), "{failed}");
+            assert!(all(&mut heard).is_empty());
+            let scheduled = if by_member { drafts(monday.clone()) } else { saves(monday.clone()) };
+            assert_eq!(within(&line, scheduled).await, Ok(BoardReply::Heard));
+            assert_eq!(within(&lines(able).await.0, call).await, Ok(BoardReply::Heard));
+        }
+        // One from before routines says so first.
+        let (line, _, _) = line_advertising((Does::Answers, &[]), (Does::Answers, &[])).await;
+        let failed = within_typed(&line, drafts(RoutineSchedule::on_demand())).await.unwrap_err();
+        assert!(failed.message().contains("does not take routine drafts"), "{failed}");
+        // Reconnecting to a host that lost routine-on-demand refuses to replay and says so.
+        let on_demand_draft = drafts(RoutineSchedule::on_demand());
+        for (again, sent) in [(able, 2), (older, 1)] {
+            let (line, _, mut heard) =
+                line_between((Does::Drops, "h1", "b1", able), (Does::Answers, "h1", "b2", again)).await;
+            let answered = within_typed(&line, on_demand_draft.clone()).await;
+            assert_eq!((answered.is_ok(), all(&mut heard).len()), (sent == 2, sent), "{again:?}: {answered:?}");
+            if sent == 1 {
+                let err = answered.unwrap_err();
+                assert_eq!(err.code(), "HOST_UNSUPPORTED");
+                assert!(err.message().contains("no longer takes routines on demand"), "{err}");
+            }
         }
     }
 

@@ -138,6 +138,7 @@ impl HostIdentity {
             cf_proto::CONSENSUS_SEARCH_CAPABILITY.to_owned(),
             cf_proto::ROUTINES_CAPABILITY.to_owned(),
             cf_proto::ROUTINE_DRAFT_CAPABILITY.to_owned(),
+            cf_proto::ROUTINE_ON_DEMAND_CAPABILITY.to_owned(),
         ];
         Self {
             host_id,

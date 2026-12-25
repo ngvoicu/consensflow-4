@@ -20,7 +20,7 @@ import type { RoutineView } from "../bindings/RoutineView";
 import type { Link, LinkState } from "../host/link";
 import { App } from "./App";
 import { RoutinesDialog } from "./ProjectDialogs";
-import { missingIn, nextRunWords, reportedRound, routineDraftId, scheduleOf, scheduleWords, specOfRoutine, timeIn } from "./routines";
+import { draftOfRoutine, isOnDemand, missingIn, newDraft, nextRunWords, ON_DEMAND_SCHEDULE, reportedRound, routineDraftId, scheduleOf, scheduleWords, specOfRoutine, timeIn } from "./routines";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 HTMLDialogElement.prototype.showModal ??= function () {
@@ -38,6 +38,7 @@ const spec = (more: Partial<RoutineSpec> = {}): RoutineSpec => ({
   enabled: true,
   ...more,
 });
+const onDemand = (more: Partial<RoutineSpec> = {}) => spec({ schedule: ON_DEMAND_SCHEDULE, enabled: false, ...more });
 const run = (id: number, more: Partial<RoutineRunView> = {}): RoutineRunView => ({ id, slotAtMs: id * 60_000, startedAtMs: id * 60_000, state: "done", asked: 1, answered: 1, round: id, ...more });
 const routine = (id: number, more: Partial<RoutineView> = {}): RoutineView => ({ id, routine: spec(), autoPaused: false, running: false, ...more });
 const project = (more: Partial<ProjectView> = {}): ProjectView => ({ slug: "p", name: "Proj", dir: "/p", description: null, paused: false, ...more });
@@ -149,7 +150,7 @@ async function mount(ui: ReactElement) {
 }
 const onClose = vi.fn();
 /** The dialog alone, on the first project of `at`. */
-const dialogOf = (at: ReturnType<typeof host>, more: { change?: number; initialRound?: number; initialRoutineId?: number; canHostCapabilities?: boolean } = {}) => (
+const dialogOf = (at: ReturnType<typeof host>, more: { change?: number; initialRound?: number; initialRoutineId?: number; canHostCapabilities?: boolean; canOnDemand?: boolean } = {}) => (
   <RoutinesDialog bridge={at.link} project={at.now.projects[0]!} members={at.now.members} change={1} canHostCapabilities onClose={onClose} {...more} />
 );
 
@@ -196,6 +197,7 @@ describe("the words of a routine", () => {
     expect(at(["friday", "monday", "tuesday", "wednesday", "thursday"], ["09:00", "17:30"])).toBe("Weekdays at 09:00 and 17:30, UTC");
     expect(at(["sunday", "saturday"])).toBe("Weekends at 09:00, UTC");
     expect(at(["wednesday", "monday"])).toBe("Mon and Wed at 09:00, UTC");
+    expect(scheduleWords(ON_DEMAND_SCHEDULE)).toBe("On demand");
   });
 
   it("tells an instant by a zone's clock, and by this computer's too where that reads otherwise", () => {
@@ -213,12 +215,15 @@ describe("the words of a routine", () => {
     expect(reportedRound('See:\nRoutine "a", round 4: the report')).toBeNull();
   });
 
-  it("finds the routine of a draft only in the first line the board writes", () => {
-    const first = 'Routine draft "Morning "check"" (#12) from @c1: off until you turn it on.';
+  it.each([
+    { kind: "scheduled", stands: "off until you turn it on" },
+    { kind: "on-demand", stands: "on demand, runs only when you press Run now" },
+  ])("finds the routine of a draft of a $kind one only in the first line the board writes", ({ stands }) => {
+    const first = `Routine draft "Morning "check"" (#12) from @c1: ${stands}.`;
     expect(routineDraftId(first)).toBe(12);
     expect(routineDraftId(`${first}\n\n- Runs: Mon 09:00 (UTC)`)).toBe(12);
     // A name may read like the rest of the line: the number is the one the board wrote after it.
-    expect(routineDraftId('Routine draft "a" (#1) from @b: off" (#2) from @c1: off until you turn it on.')).toBe(2);
+    expect(routineDraftId(`Routine draft "a" (#1) from @b: off" (#2) from @c1: ${stands}.`)).toBe(2);
     expect(routineDraftId(`See:\n${first}`)).toBeNull();
     expect(routineDraftId(`> ${first}`)).toBeNull();
     expect(routineDraftId(`${first} Or not.`)).toBeNull();
@@ -229,9 +234,24 @@ describe("the words of a routine", () => {
   it("is saved in order, each time once, and coordinated only where that can be", () => {
     expect(scheduleOf({ days: ["sunday", "monday"], times: ["17:00", "", "09:00", "17:00"], timezone: "UTC" })).toEqual({ days: ["monday", "sunday"], times: ["09:00", "17:00"], timezone: "UTC" });
     const { timeoutMinutes: _, ...draft } = spec({ members: ["c1", "c2"], coordinated: true });
-    expect(specOfRoutine({ ...draft, timeout: "45" }, true).coordinated).toBe(true);
-    expect(specOfRoutine({ ...draft, timeout: "45" }, false).coordinated).toBe(false);
-    expect(specOfRoutine({ ...draft, members: ["c1"], timeout: "45" }, true).coordinated).toBe(false);
+    const written = { ...draft, timeout: "45", onDemand: false };
+    expect(specOfRoutine(written, true).coordinated).toBe(true);
+    expect(specOfRoutine(written, false).coordinated).toBe(false);
+    expect(specOfRoutine({ ...written, members: ["c1"] }, true).coordinated).toBe(false);
+  });
+
+  it("is on demand only with no part of a schedule, and is then saved off, whatever is set for later", () => {
+    expect(isOnDemand({ days: [], times: [], timezone: " " })).toBe(true);
+    for (const part of [{ days: ["monday"] }, { times: ["09:00"] }, { timezone: "UTC" }] satisfies Partial<RoutineSpec["schedule"]>[]) {
+      expect(isOnDemand({ ...ON_DEMAND_SCHEDULE, ...part })).toBe(false);
+    }
+    expect(specOfRoutine({ ...newDraft(["c1"]), onDemand: true }, false)).toMatchObject({ schedule: ON_DEMAND_SCHEDULE, enabled: false });
+    const draft = draftOfRoutine(onDemand(), ["c1"]);
+    expect(specOfRoutine(draft, false)).toEqual(onDemand());
+    expect(specOfRoutine({ ...draft, onDemand: false }, false)).toMatchObject({
+      schedule: { days: ["monday", "tuesday", "wednesday", "thursday", "friday"], times: ["09:00"], timezone: HERE },
+      enabled: true,
+    });
   });
 
   it("says the first thing that is missing", () => {
@@ -239,6 +259,11 @@ describe("the words of a routine", () => {
     expect(missingIn(spec({ name: "", prompt: "" }))).toBe("Give the routine a name.");
     expect(missingIn(spec({ members: [] }))).toBe("Choose at least one Counsel.");
     expect(missingIn(spec({ schedule: { days: [], times: [], timezone: "UTC" } }))).toBe("Choose at least one day.");
+    expect(missingIn(onDemand())).toBeNull();
+    expect(missingIn(onDemand({ name: "" }))).toBe("Give the routine a name.");
+    expect(missingIn(onDemand({ prompt: "" }))).toBe("Say what the routine asks.");
+    expect(missingIn(onDemand({ members: [] }))).toBe("Choose at least one Counsel.");
+    expect(missingIn(onDemand({ timeoutMinutes: 4 }))).toBe("Set a timeout of 5 to 240 whole minutes.");
     for (const timeoutMinutes of [4, 241, 5.5]) expect(missingIn(spec({ timeoutMinutes }))).toBe("Set a timeout of 5 to 240 whole minutes.");
   });
 });
@@ -508,6 +533,101 @@ describe("the form of a routine", () => {
   });
 });
 
+describe("a routine on demand", () => {
+  const radio = (words: string) => all<HTMLInputElement>("input[type=radio]").find((each) => each.closest("label")?.textContent === words);
+  const pressedDays = () => all(".routine-days > button[aria-pressed=true]").map((each) => each.textContent);
+  const scheduleFields = () => all(".routine-days, .routine-schedule, .routine-preview").length;
+  const NOTE = "Runs only when you press Run now.";
+
+  it("is written without a schedule, and stands in the list ready to run", async () => {
+    const at = host({ routines: [], capabilities: ["routines", "host-capabilities", "routine-on-demand"] });
+    await mount(<App link={at.link} />);
+    await press(button("Routines"));
+    await press(button("New routine"));
+    expect([radio("Scheduled")?.checked, radio("On demand")?.checked, scheduleFields()]).toEqual([true, false, 3]);
+    await press(radio("On demand"));
+    expect(scheduleFields()).toBe(0);
+    expect(checkbox("runs by itself on this schedule")).toBeUndefined();
+    expect(document.getElementById(radio("On demand")!.getAttribute("aria-describedby")!)?.textContent).toBe(NOTE);
+    await type(one<HTMLInputElement>("input[placeholder='Morning check']")!, "Audit");
+    await type(one<HTMLTextAreaElement>(".routine-form textarea")!, "Look.");
+    await settle();
+    // Chosen before the first preview was due: the host is asked for none.
+    expect(at.asked("routinePreview")).toEqual([]);
+    await press(button("Save routine"));
+    expect(at.asked("routineSave")).toEqual([{ call: "routineSave", routine: onDemand({ name: "Audit", prompt: "Look." }) }]);
+
+    const card = one(".routine")!;
+    expect(card.querySelector(".routine-on-demand")?.textContent).toBe("On demand");
+    expect(card.querySelector("[role=switch]")).toBeNull();
+    // Not muted as one that is off.
+    expect(card.dataset.on).toBeUndefined();
+    expect([...card.querySelectorAll(".routine-when > span")].map((each) => each.textContent)).toEqual(["On demand", "Runs only when you press Run now"]);
+    for (const name of ["History of Audit", "Edit Audit", "Delete Audit"]) expect(button(name)?.disabled).toBe(false);
+    await press(button("Run Audit now"));
+    expect(at.asked("routineRunNow")).toEqual([{ call: "routineRunNow", id: 9 }]);
+  });
+
+  it("keeps what was set of the schedule while the person looks at the other choice", async () => {
+    const at = host({ routines: [routine(1, { routine: spec({ enabled: false }) })] });
+    await mount(dialogOf(at, { canOnDemand: true }));
+    await press(button("Edit Morning check"));
+    await press(button("Friday"));
+    await type(one<HTMLInputElement>("[aria-label='Time 1']")!, "08:15");
+    await type(one<HTMLSelectElement>("select")!, "America/New_York");
+    await press(radio("On demand"));
+    await press(radio("Scheduled"));
+    expect(pressedDays()).toEqual(["Mon", "Fri"]);
+    expect(checkbox("runs by itself on this schedule").checked).toBe(false);
+    await settle();
+    expect(at.asked("routinePreview")).toHaveLength(1);
+    await press(button("Save routine"));
+    expect(at.asked("routineSave").map((each) => each.routine)).toEqual([spec({ schedule: { days: ["monday", "friday"], times: ["08:15"], timezone: "America/New_York" }, enabled: false })]);
+  });
+
+  it("can be given a schedule, which starts from weekdays at nine and is on", async () => {
+    const at = host({ routines: [routine(1, { routine: onDemand() })] });
+    // Even where the host's word for it is not there: this one is on demand already.
+    await mount(dialogOf(at));
+    await press(button("Edit Morning check"));
+    expect([radio("On demand")?.checked, scheduleFields()]).toEqual([true, 0]);
+    await press(radio("Scheduled"));
+    expect(pressedDays()).toEqual(["Mon", "Tue", "Wed", "Thu", "Fri"]);
+    expect(one<HTMLInputElement>("[aria-label='Time 1']")?.value).toBe("09:00");
+    expect(one<HTMLSelectElement>("select")?.value).toBe(HERE);
+    expect(checkbox("runs by itself on this schedule").checked).toBe(true);
+    await settle();
+    expect(at.asked("routinePreview")).toHaveLength(1);
+    await press(button("Save routine"));
+    expect(at.asked("routineSave").map((each) => each.routine)).toEqual([
+      spec({ schedule: { days: ["monday", "tuesday", "wednesday", "thursday", "friday"], times: ["09:00"], timezone: HERE }, enabled: true }),
+    ]);
+    expect(one(".routine [role=switch]")).not.toBeNull();
+  });
+
+  it("is not offered by a host that takes none", async () => {
+    const at = host();
+    await mount(<App link={at.link} />);
+    await press(button("Routines"));
+    await press(button("New routine"));
+    expect(all("input[type=radio]")).toEqual([]);
+    expect(scheduleFields()).toBe(3);
+  });
+
+  it("does not report unsaved changes when an on-demand routine returns to On demand after editing hidden schedule fields", async () => {
+    const at = host({ routines: [routine(1, { routine: onDemand() })] });
+    await mount(dialogOf(at, { canOnDemand: true }));
+    await press(button("Edit Morning check"));
+    await press(radio("Scheduled"));
+    await press(button("Friday"));
+    await press(checkbox("runs by itself on this schedule"));
+    await press(radio("On demand"));
+    await press(button("Close"));
+    expect(onClose).toHaveBeenCalledTimes(1);
+    expect(text()).not.toContain("changes that are not saved");
+  });
+});
+
 describe("the history and the reports", () => {
   const ids = () => all(".routine-runs .routine-run button").length;
 
@@ -725,6 +845,22 @@ describe("a routine a Counsel drafted", () => {
     expect(scrolled.mock.calls).toEqual([["Evening check", { block: "nearest" }]]);
     await press(checkbox("Run Evening check on its schedule"));
     expect(at.asked("routineSetEnabled")).toEqual([{ call: "routineSetEnabled", id: 2, enabled: true }]);
+    expect(marked()).toEqual([]);
+  });
+
+  it("is reached and marked the same way on demand, until it is run", async () => {
+    const body = 'Routine draft "Evening check" (#2) from @c1: on demand, runs only when you press Run now.\n\nPrompt:\nWhat is left?';
+    const at = host({ routines: [routine(1), routine(2, { routine: onDemand({ name: "Evening check" }) })], inbox: [{ ...message, body }] });
+    at.answers.routineRunNow = () => at.set(2, { running: true });
+    await mount(<App link={at.link} />);
+    await press(button("Inbox (1)"));
+    await press(button("Open in Routines: draft #2"));
+    expect(all("dialog")).toHaveLength(1);
+    expect(marked()).toEqual(["Evening check"]);
+    expect(document.activeElement).toBe(one(".routine[data-highlighted=true]"));
+    expect(one(".routine[data-highlighted=true] .routine-on-demand")?.textContent).toBe("On demand");
+    await press(button("Run Evening check now"));
+    expect(at.asked("routineRunNow")).toEqual([{ call: "routineRunNow", id: 2 }]);
     expect(marked()).toEqual([]);
   });
 

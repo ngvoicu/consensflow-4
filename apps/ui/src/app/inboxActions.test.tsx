@@ -229,8 +229,10 @@ describe("InboxDialog direct action buttons", () => {
     expect(buttons()).toHaveLength(0);
   });
 
-  it("offers Open in Routines on a routine a Counsel drafted, from the board alone, where the host keeps routines", () => {
-    const body = 'Routine draft "Morning check" (#4) from @c1: off until you turn it on.\n\n- Runs: Mon 09:00 (UTC)';
+  it.each([
+    { kind: "scheduled", body: 'Routine draft "Morning check" (#4) from @c1: off until you turn it on.\n\n- Runs: Mon 09:00 (UTC)' },
+    { kind: "on-demand", body: 'Routine draft "Morning check" (#4) from @c1: on demand, runs only when you press Run now.\n\n- Runs: On demand (runs only when you press Run now)' },
+  ])("offers Open in Routines on a $kind routine a Counsel drafted, from the board alone, where the host keeps routines", ({ body }) => {
     const message = (id: string, from: string, words = body): MessageView => ({ id, from, fromRole: from === "board" ? null : "counsel", to: "you", taskId: null, kind: "note", body: words, replyTo: null, createdAtMs: 0 });
     const done: string[] = [];
     const inbox = (onOpenRoutine?: (id: number) => void, of = "demo") => (

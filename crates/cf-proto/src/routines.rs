@@ -1,6 +1,6 @@
 //! Project Routines on the wire: a prompt one to three Counsels are sent by themselves, on chosen
-//! weekdays at fixed times, whose reports go to the person's Inbox or through the project's
-//! Consensus Coordinator first.
+//! weekdays at fixed times, or on demand alone, whose reports go to the person's Inbox or through the
+//! project's Consensus Coordinator first.
 //!
 //! Routines are the person's: a Counsel may list them and draft one, which stays off until the person
 //! turns it on. Every run that asks someone is a consensus round of its own
@@ -97,7 +97,8 @@ impl RoutineRunState {
     }
 }
 
-/// When a routine runs: at each of `times` on each of `days`, by the clock of `timezone`.
+/// When a routine runs: at each of `times` on each of `days`, by the clock of `timezone`. With all
+/// three empty it is on demand: only the person runs it, and it is never on.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
 #[ts(export)]
@@ -107,6 +108,17 @@ pub struct RoutineSchedule {
     pub times: Vec<String>,
     /// An IANA name, such as "Europe/Bucharest".
     pub timezone: String,
+}
+
+impl RoutineSchedule {
+    /// No schedule: the person alone runs the routine.
+    pub fn on_demand() -> Self {
+        Self { days: Vec::new(), times: Vec::new(), timezone: String::new() }
+    }
+
+    pub fn is_on_demand(&self) -> bool {
+        self.days.is_empty() && self.times.is_empty() && self.timezone.trim().is_empty()
+    }
 }
 
 /// A routine as the person writes it.
@@ -185,6 +197,22 @@ pub struct RoutineRunView {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A schedule is on demand with nothing in it, and not with a part of it left out.
+    #[test]
+    fn a_schedule_is_on_demand_where_all_of_it_is_empty() {
+        let empty = RoutineSchedule::on_demand();
+        assert!(empty.is_on_demand());
+        assert_eq!(serde_json::to_value(&empty).unwrap(), serde_json::json!({"days": [], "times": [], "timezone": ""}));
+        assert!(RoutineSchedule { timezone: " ".to_owned(), ..empty.clone() }.is_on_demand());
+        for part in [
+            RoutineSchedule { days: vec![RoutineWeekday::Monday], ..empty.clone() },
+            RoutineSchedule { times: vec!["09:00".to_owned()], ..empty.clone() },
+            RoutineSchedule { timezone: "UTC".to_owned(), ..empty },
+        ] {
+            assert!(!part.is_on_demand(), "{part:?}");
+        }
+    }
 
     /// The stored word of a state is the one on the wire.
     #[test]

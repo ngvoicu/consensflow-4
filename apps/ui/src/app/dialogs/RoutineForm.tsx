@@ -16,6 +16,7 @@ import {
   MEMBERS_MOST,
   missingIn,
   newDraft,
+  ON_DEMAND_SCHEDULE,
   type RoutineDraft,
   scheduleOf,
   shortDay,
@@ -114,6 +115,7 @@ export function RoutineForm({
   regular,
   hasCoordinator,
   canHostCapabilities,
+  canOnDemand = false,
   onUnsaved,
   onSaved,
   onCancel,
@@ -125,6 +127,8 @@ export function RoutineForm({
   regular: readonly MemberView[];
   hasCoordinator: boolean;
   canHostCapabilities: boolean;
+  /** Whether the host takes a routine without a schedule. One that is on demand already can always be changed. */
+  canOnDemand?: boolean | undefined;
   /** Told whether something is written here that is not saved. */
   onUnsaved: (unsaved: boolean) => void;
   onSaved: (told: RoutineView) => void;
@@ -142,6 +146,7 @@ export function RoutineForm({
   const set = (more: Partial<RoutineDraft>) => setDraft((was) => ({ ...was, ...more }));
   const setSchedule = (more: Partial<RoutineSchedule>) => setDraft((was) => ({ ...was, schedule: { ...was.schedule, ...more } }));
   const { schedule } = draft;
+  const choosesMode = canOnDemand || first.onDemand || draft.onDemand;
 
   // A Counsel may leave while the form is open: whoever is asked is always one of those shown.
   const spec = specOfRoutine({ ...draft, members: draft.members.filter((name) => names.includes(name)) }, hasCoordinator);
@@ -150,7 +155,8 @@ export function RoutineForm({
   const losesCoordination = notCoordinated !== null && draft.coordinated && routine?.routine.coordinated === true;
   const missing = missingIn(spec);
 
-  const unsaved = JSON.stringify(draft) !== JSON.stringify(first);
+  const comparable = (one: RoutineDraft) => (one.onDemand ? { ...one, schedule: ON_DEMAND_SCHEDULE, enabled: false } : one);
+  const unsaved = JSON.stringify(comparable(draft)) !== JSON.stringify(comparable(first));
   const tellUnsaved = useRef(onUnsaved);
   tellUnsaved.current = onUnsaved;
   useEffect(() => tellUnsaved.current(unsaved), [unsaved]);
@@ -227,72 +233,98 @@ export function RoutineForm({
 
         <fieldset className="project-section">
           <legend>Schedule</legend>
-          <div className="routine-days" role="group" aria-label="Days">
-            {WEEKDAYS.map((day) => {
-              const on = schedule.days.includes(day);
-              return (
-                <button
-                  key={day}
-                  type="button"
-                  aria-pressed={on}
-                  aria-label={dayName(day)}
-                  onClick={() => setSchedule({ days: WEEKDAYS.filter((one) => (one === day ? !on : schedule.days.includes(one))) })}
-                >
-                  {shortDay(day)}
-                </button>
-              );
-            })}
-          </div>
-          <div className="routine-schedule">
-            <div className="routine-field">
-              <span id={`${ids}-times`}>Times</span>
-              <div
-                className="routine-times"
-                role="group"
-                aria-labelledby={`${ids}-times`}
-                // Put in order once the keyboard leaves them, never under the one being typed.
-                onBlur={(event) => {
-                  if (!event.currentTarget.contains(event.relatedTarget)) setSchedule({ times: [...schedule.times].sort((a, b) => Number(a === "") - Number(b === "") || a.localeCompare(b)) });
-                }}
-              >
-                {schedule.times.map((time, at) => (
-                  <span key={at} className="routine-time">
-                    <input
-                      type="time"
-                      aria-label={`Time ${at + 1}`}
-                      value={time}
-                      onChange={(event) => setSchedule({ times: schedule.times.map((one, i) => (i === at ? event.target.value : one)) })}
-                    />
-                    {schedule.times.length > 1 ? (
-                      <button
-                        type="button"
-                        className="quiet-button"
-                        aria-label={`Remove ${time || `time ${at + 1}`}`}
-                        onClick={() => {
-                          setSchedule({ times: schedule.times.filter((_, i) => i !== at) });
-                          addTime.current?.focus();
-                        }}
-                      >
-                        ×
-                      </button>
-                    ) : null}
-                  </span>
-                ))}
-                <button type="button" className="quiet-button" ref={addTime} onClick={() => setSchedule({ times: [...schedule.times, ""] })}>
-                  Add time
-                </button>
-              </div>
+          {choosesMode ? (
+            <div className="routine-choices" role="radiogroup" aria-label="When it runs">
+              <label className="choice-row">
+                <input type="radio" name={`${ids}-mode`} checked={!draft.onDemand} onChange={() => set({ onDemand: false })} />
+                Scheduled
+              </label>
+              <label className="choice-row">
+                <input
+                  type="radio"
+                  name={`${ids}-mode`}
+                  aria-describedby={draft.onDemand ? `${ids}-on-demand` : undefined}
+                  checked={draft.onDemand}
+                  onChange={() => set({ onDemand: true })}
+                />
+                On demand
+              </label>
             </div>
-            <label>
-              Time zone
-              <select value={schedule.timezone} onChange={(event) => setSchedule({ timezone: event.target.value })}>
-                {zones.map((zone) => (
-                  <option key={zone}>{zone}</option>
-                ))}
-              </select>
-            </label>
-          </div>
-          <Preview bridge={bridge} project={project.slug} schedule={scheduleOf(schedule)} />
+          ) : null}
+          {draft.onDemand ? (
+            <p className="dialog-help" id={`${ids}-on-demand`}>
+              Runs only when you press Run now.
+            </p>
+          ) : (
+            <>
+              <div className="routine-days" role="group" aria-label="Days">
+                {WEEKDAYS.map((day) => {
+                  const on = schedule.days.includes(day);
+                  return (
+                    <button
+                      key={day}
+                      type="button"
+                      aria-pressed={on}
+                      aria-label={dayName(day)}
+                      onClick={() => setSchedule({ days: WEEKDAYS.filter((one) => (one === day ? !on : schedule.days.includes(one))) })}
+                    >
+                      {shortDay(day)}
+                    </button>
+                  );
+                })}
+              </div>
+              <div className="routine-schedule">
+                <div className="routine-field">
+                  <span id={`${ids}-times`}>Times</span>
+                  <div
+                    className="routine-times"
+                    role="group"
+                    aria-labelledby={`${ids}-times`}
+                    // Put in order once the keyboard leaves them, never under the one being typed.
+                    onBlur={(event) => {
+                      if (!event.currentTarget.contains(event.relatedTarget)) setSchedule({ times: [...schedule.times].sort((a, b) => Number(a === "") - Number(b === "") || a.localeCompare(b)) });
+                    }}
+                  >
+                    {schedule.times.map((time, at) => (
+                      <span key={at} className="routine-time">
+                        <input
+                          type="time"
+                          aria-label={`Time ${at + 1}`}
+                          value={time}
+                          onChange={(event) => setSchedule({ times: schedule.times.map((one, i) => (i === at ? event.target.value : one)) })}
+                        />
+                        {schedule.times.length > 1 ? (
+                          <button
+                            type="button"
+                            className="quiet-button"
+                            aria-label={`Remove ${time || `time ${at + 1}`}`}
+                            onClick={() => {
+                              setSchedule({ times: schedule.times.filter((_, i) => i !== at) });
+                              addTime.current?.focus();
+                            }}
+                          >
+                            ×
+                          </button>
+                        ) : null}
+                      </span>
+                    ))}
+                    <button type="button" className="quiet-button" ref={addTime} onClick={() => setSchedule({ times: [...schedule.times, ""] })}>
+                      Add time
+                    </button>
+                  </div>
+                </div>
+                <label>
+                  Time zone
+                  <select value={schedule.timezone} onChange={(event) => setSchedule({ timezone: event.target.value })}>
+                    {zones.map((zone) => (
+                      <option key={zone}>{zone}</option>
+                    ))}
+                  </select>
+                </label>
+              </div>
+              <Preview bridge={bridge} project={project.slug} schedule={scheduleOf(schedule)} />
+            </>
+          )}
         </fieldset>
 
         <fieldset className="project-section">
@@ -312,11 +344,13 @@ export function RoutineForm({
               How long a run waits for replies, {TIMEOUT.least} to {TIMEOUT.most}. It then goes on with those it has.
             </span>
           </label>
-          <label className="choice-row">
-            <input type="checkbox" checked={draft.enabled} onChange={(event) => set({ enabled: event.target.checked })} />
-            <span>On: runs by itself on this schedule</span>
-            <span className="dialog-help">Off, it runs only when you press Run now.</span>
-          </label>
+          {draft.onDemand ? null : (
+            <label className="choice-row">
+              <input type="checkbox" checked={draft.enabled} onChange={(event) => set({ enabled: event.target.checked })} />
+              <span>On: runs by itself on this schedule</span>
+              <span className="dialog-help">Off, it runs only when you press Run now.</span>
+            </label>
+          )}
         </fieldset>
 
         <HostNotes bridge={bridge} canHostCapabilities={canHostCapabilities} />

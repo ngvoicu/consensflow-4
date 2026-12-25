@@ -436,6 +436,45 @@ async fn a_counsel_drafts_a_routine_that_the_host_keeps_off() {
     assert_eq!(routines(None).len(), 3);
 }
 
+/// A Counsel's draft on demand is kept off and told so in the Inbox. The person runs it and changes it
+/// over the host, and cannot turn it on.
+#[tokio::test]
+async fn a_routine_drafted_on_demand_is_the_persons_to_run() {
+    let group = Group::new();
+    let on_demand = cf_proto::RoutineSpec { schedule: cf_proto::RoutineSchedule::on_demand(), ..a_routine() };
+    let kept = |reply: BoardReply| match reply {
+        BoardReply::Routine { routine } => routine,
+        other => panic!("expected a routine, got {other:?}"),
+    };
+    let drafted = kept(group.call(Some("c1"), BoardCall::RoutineDraft { routine: on_demand.clone() }).unwrap());
+    let off = cf_proto::RoutineSpec { enabled: false, ..on_demand.clone() };
+    assert_eq!((&drafted.routine, drafted.next_run_at_ms), (&off, None));
+    let BoardReply::Inbox { messages, .. } = group.call(None, BoardCall::Inbox).unwrap() else {
+        panic!("expected the inbox")
+    };
+    let id = drafted.id;
+    let first = format!("Routine draft \"Morning\" (#{id}) from @c1: on demand, runs only when you press Run now.");
+    assert_eq!(messages[0].body.lines().next(), Some(first.as_str()));
+
+    for call in [
+        BoardCall::RoutineSetEnabled { id, enabled: true },
+        BoardCall::RoutineSave { id: Some(id), routine: on_demand.clone() },
+        BoardCall::RoutinePreview { schedule: on_demand.schedule },
+    ] {
+        let refused = group.call(None, call);
+        assert!(matches!(&refused, Err(BoardError::Refused(why)) if why.contains("on-demand")), "{refused:?}");
+    }
+    assert!(kept(group.call(None, BoardCall::RoutineRunNow { id }).unwrap()).running);
+    assert!(group.turn("c3", Some(replies("Nothing broke."))).contains("What changed overnight?"));
+    assert_eq!(group.board(None).unread_for_you, 1);
+    let scheduled = kept(group.call(None, BoardCall::RoutineSave { id: Some(id), routine: a_routine() }).unwrap());
+    assert!(scheduled.next_run_at_ms.is_some());
+    assert_eq!(
+        kept(group.call(None, BoardCall::RoutineSave { id: Some(id), routine: off.clone() }).unwrap()).routine,
+        off
+    );
+}
+
 fn json(of: &impl serde::Serialize) -> String {
     serde_json::to_string(of).unwrap()
 }

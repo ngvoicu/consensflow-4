@@ -702,6 +702,56 @@ fn a_routine_is_run_by_hand_on_or_off() {
     assert_eq!(on.next_run_at_ms, Some(EIGHT));
 }
 
+/// One on demand has no schedule: no clock runs it, over a sleep and a closed project too, and nothing
+/// turns it on. By hand it runs as any other. It may be given a schedule, and lose it again.
+#[test]
+fn a_routine_on_demand_runs_by_hand_alone() {
+    let mut group = Group::new(&["c1", "c2"], &[]);
+    let blank = RoutineSchedule { timezone: " ".to_owned(), ..RoutineSchedule::on_demand() };
+    let asked = RoutineSpec { schedule: blank, enabled: false, ..asks("Audit", &["c1", "c2"], true) };
+    let saved = group.saves(&asked).unwrap();
+    let id = saved.id;
+    assert_eq!(saved.routine, RoutineSpec { schedule: RoutineSchedule::on_demand(), ..asked.clone() });
+    assert_eq!((saved.next_run_at_ms, saved.problem, saved.auto_paused), (None, None, false));
+
+    let on = RoutineSpec { enabled: true, ..asked.clone() };
+    for changed in [None, Some(id)] {
+        let refused = refusal(group.board.routine_save(&YOU, &group.project, changed, &on));
+        assert!(refused.contains("an on-demand routine has no schedule to turn on"), "{refused}");
+    }
+    let enable = |group: &Group, on| group.board.routine_set_enabled(&YOU, &group.project, id, on);
+    assert!(refusal(enable(&group, true)).contains("an on-demand routine has no schedule: add days and times first"));
+    assert_eq!(enable(&group, false).unwrap(), group.routine(id));
+    assert!(refusal(group.board.routine_preview(&YOU, &asked.schedule)).contains("has no scheduled runs"));
+
+    group.comes_to(EIGHT + DAY);
+    group.board.routines_slept(HOUR).unwrap();
+    group.closes_project();
+    group.comes_to(EIGHT + 3 * DAY);
+    group.resumes_project();
+    assert_eq!((group.ticks(), group.board.routines_next_at().unwrap()), (crate::RoutineTick::default(), None));
+    assert_eq!(group.routine(id).last_run, None);
+
+    assert!(group.runs_now(id).unwrap().running);
+    group.all_reply(&["c1", "c2"]);
+    group.reads("lead");
+    group.closes("So it is.");
+    let ran = group.last_run(id);
+    assert_eq!((ran.state, ran.slot_at_ms, ran.answered), (Ran::Done, None, 2));
+    assert!(group.brought().concat().contains("Routine \"Audit\", round 1: the synthesis\n\nSo it is."));
+    assert_eq!((group.routine(id).next_run_at_ms, group.board.routines_next_at().unwrap()), (None, None));
+    group.stops("c1");
+    assert_eq!(group.routine(id).problem.as_deref(), Some("@c1 is not asked: it is stopped."));
+    assert!(refusal(group.runs_now(id)).contains("@c1 is not asked: it is stopped."));
+
+    group.board.ledger().member_set_stopped(group.id("c1"), false).unwrap();
+    let saves = |asked: &RoutineSpec| group.board.routine_save(&YOU, &group.project, Some(id), asked).unwrap();
+    assert_eq!(saves(&asks("Audit", &["c1", "c2"], true)).next_run_at_ms, Some(EIGHT + 4 * DAY));
+    let again = saves(&asked);
+    assert_eq!((again.routine.enabled, again.next_run_at_ms), (false, None));
+    assert_eq!(again.routine.schedule, RoutineSchedule::on_demand());
+}
+
 /// A closed project's routines rest: none is due, run by hand or missed. Its run under way is
 /// cancelled, as is one whose routine is deleted.
 #[test]
@@ -863,6 +913,24 @@ fn a_counsels_draft_is_off_until_the_person_turns_it_on() {
     assert_eq!(on.next_run_at_ms, Some(EIGHT + 2 * DAY));
 }
 
+/// A Counsel's draft may be on demand: it is off as any draft, and the Inbox says how it runs.
+#[test]
+fn a_draft_on_demand_waits_for_the_person_to_run_it() {
+    let group = Group::new(&[], &["c1"]);
+    let asked = RoutineSpec { schedule: RoutineSchedule::on_demand(), ..asks("Audit", &["c1"], false) };
+    assert!(asked.enabled);
+    let drafted = group.board.routine_draft(&group.who("c1"), &group.project, &asked).unwrap();
+    assert_eq!(drafted.routine, RoutineSpec { enabled: false, ..asked });
+    assert_eq!((drafted.next_run_at_ms, drafted.auto_paused), (None, false));
+    let brought = group.brought().concat();
+    let first =
+        format!("Routine draft \"Audit\" (#{}) from @c1: on demand, runs only when you press Run now.", drafted.id);
+    assert_eq!(brought.lines().next(), Some(first.as_str()));
+    group.comes_to(EIGHT + DAY);
+    assert_eq!((group.ticks(), group.waiting("c1")), (crate::RoutineTick::default(), 0));
+    assert!(group.runs_now(drafted.id).unwrap().running);
+}
+
 /// A draft is checked as a routine the person saves is, and one that is refused leaves nothing behind.
 /// A project takes none beyond fifty routines, nor while it is archived.
 #[test]
@@ -872,7 +940,7 @@ fn a_draft_is_checked_and_a_project_takes_only_so_many() {
         |group: &Group, asked: &RoutineSpec| group.board.routine_draft(&group.who("c1"), &group.project, asked);
     let good = asks("Morning", &["c1"], false);
     type Change = fn(&mut RoutineSpec);
-    let changes: [(Change, &str); 9] = [
+    let changes: [(Change, &str); 12] = [
         (|one| one.name = "Two\nlines".into(), "name is one line"),
         (|one| one.prompt = " ".into(), "say what the routine asks"),
         (|one| one.members.clear(), "at least one Counsel"),
@@ -882,6 +950,10 @@ fn a_draft_is_checked_and_a_project_takes_only_so_many() {
         (|one| one.schedule.days.clear(), "one day of the week"),
         (|one| one.schedule.times = vec!["9:00".into()], "no time of the day"),
         (|one| one.schedule.timezone = "Mars/Olympus".into(), "no time zone"),
+        // A part of a schedule is none, and not one on demand.
+        (|one| one.schedule.times.clear(), "one time of the day"),
+        (|one| one.schedule.timezone.clear(), "no time zone"),
+        (|one| one.schedule = RoutineSchedule { timezone: "UTC".into(), ..RoutineSchedule::on_demand() }, "one day"),
     ];
     for (change, why) in changes {
         let mut asked = good.clone();

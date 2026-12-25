@@ -33,6 +33,23 @@ impl Harness for Waits {
     }
 }
 
+/// Every day at 08:00, waiting 45 minutes.
+fn daily(name: &str, members: &[&str], coordinated: bool) -> RoutineSpec {
+    RoutineSpec {
+        name: name.to_owned(),
+        prompt: format!("What of {name}?"),
+        members: members.iter().map(|&name| name.to_owned()).collect(),
+        coordinated,
+        schedule: RoutineSchedule {
+            days: RoutineWeekday::ALL.to_vec(),
+            times: vec!["08:00".to_owned()],
+            timezone: "UTC".to_owned(),
+        },
+        timeout_minutes: 45,
+        enabled: true,
+    }
+}
+
 fn opened(dir: &Path, clock: &Arc<ManualClock>) -> Arc<BoardRuntime> {
     let harnesses: Vec<Arc<dyn Harness>> =
         vec![Arc::new(Waits("waits")), Arc::new(Waits("gone")), Arc::new(Stand::default())];
@@ -100,19 +117,10 @@ impl Office {
 
     /// A routine for every day at 08:00, waiting 45 minutes.
     fn saves(&self, name: &str, members: &[&str], coordinated: bool) -> i64 {
-        let routine = RoutineSpec {
-            name: name.to_owned(),
-            prompt: format!("What of {name}?"),
-            members: members.iter().map(|&name| name.to_owned()).collect(),
-            coordinated,
-            schedule: RoutineSchedule {
-                days: RoutineWeekday::ALL.to_vec(),
-                times: vec!["08:00".to_owned()],
-                timezone: "UTC".to_owned(),
-            },
-            timeout_minutes: 45,
-            enabled: true,
-        };
+        self.saves_as(daily(name, members, coordinated))
+    }
+
+    fn saves_as(&self, routine: RoutineSpec) -> i64 {
         match self.person(BoardCall::RoutineSave { id: None, routine }) {
             BoardReply::Routine { routine } => routine.id,
             other => panic!("expected a routine, got {other:?}"),
@@ -456,19 +464,8 @@ async fn a_draft_starts_nothing_in_a_paused_project() {
     office.replies("c1");
     assert_eq!(office.running(), ["c1"]);
     office.person(BoardCall::RoutineSetEnabled { id, enabled: false });
-    let routine = RoutineSpec {
-        name: "Drafted".to_owned(),
-        prompt: "What of it?".to_owned(),
-        members: vec!["c1".to_owned(), "c2".to_owned()],
-        coordinated: true,
-        schedule: RoutineSchedule {
-            days: RoutineWeekday::ALL.to_vec(),
-            times: vec!["08:01".to_owned()],
-            timezone: "UTC".to_owned(),
-        },
-        timeout_minutes: 45,
-        enabled: true,
-    };
+    let mut routine = daily("Drafted", &["c1", "c2"], true);
+    routine.schedule.times = vec!["08:01".to_owned()];
     let BoardReply::Routine { routine: drafted } = office.call("c1", BoardCall::RoutineDraft { routine }) else {
         panic!("not drafted")
     };
@@ -482,6 +479,41 @@ async fn a_draft_starts_nothing_in_a_paused_project() {
     office.person(BoardCall::RoutineSetEnabled { id: drafted.id, enabled: true });
     office.comes_to(EIGHT + DAY + MINUTE);
     assert_eq!((office.running(), office.states(drafted.id)), (vec!["c1".into(), "c2".into()], vec![Ran::Running]));
+}
+
+/// One on demand wakes nobody by the clock, and gives the host nothing to look at. Run by hand, it wakes
+/// whom it asks in a paused project as any other does. It cannot be turned on.
+#[tokio::test]
+async fn a_routine_on_demand_wakes_its_counsels_only_as_it_is_run_by_hand() {
+    let office = Office::new(&["lead", "c1", "c2", "c3"]);
+    let on_demand =
+        RoutineSpec { schedule: RoutineSchedule::on_demand(), enabled: false, ..daily("Audit", &["c1", "c2"], true) };
+    let id = office.saves_as(on_demand);
+    for day in 0..2 {
+        office.comes_to(EIGHT + day * DAY);
+        assert_eq!((office.running(), office.states(id), office.sleeps()), (Vec::new(), Vec::new(), None));
+    }
+    let turned_on =
+        office.rt.handle(None, Some("p"), None, None, BoardCall::RoutineSetEnabled { id, enabled: true }).unwrap_err();
+    assert!(turned_on.to_string().contains("an on-demand routine has no schedule"), "{turned_on}");
+
+    assert!(office.rt.is_paused(office.project.id));
+    office.person(BoardCall::RoutineRunNow { id });
+    office.rt.deliver();
+    assert_eq!(office.running(), ["c1", "c2"]);
+    office.replies("c1");
+    office.replies("c2");
+    assert_eq!(office.running(), ["c1", "c2", "lead"]);
+    office.reads("lead");
+    office.reports("lead", ProgramState::Done);
+    office.answers("lead", BoardCall::ConsensusClose { round: None, synthesis: Some("So it is.".to_owned()) });
+    let run = &office.runs(id)[0];
+    assert_eq!((run.state, run.slot_at_ms, run.answered), (Ran::Done, None, 2));
+    assert!(office.brought().contains("So it is."));
+
+    office.comes_to(EIGHT + 2 * DAY);
+    assert_eq!((office.states(id), office.rt.next_routine_look()), (vec![Ran::Done], None));
+    assert!(office.rt.is_paused(office.project.id));
 }
 
 /// A Counsel whose terminal does not start is tried twice and then not waited for; the person is told

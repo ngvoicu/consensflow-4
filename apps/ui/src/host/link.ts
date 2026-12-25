@@ -5,6 +5,7 @@ import type { BoardCall } from "../bindings/BoardCall";
 import type { HostEvent } from "../bindings/HostEvent";
 import type { HostRequest } from "../bindings/HostRequest";
 import type { HostResponse } from "../bindings/HostResponse";
+import type { RoutineSchedule } from "../bindings/RoutineSchedule";
 import type { Bridge } from "./bridge";
 
 export interface HostIdentityInfo {
@@ -297,6 +298,18 @@ const ROUTINE_DRAFTS: Need = {
     "The reconnected host does not support routine drafts. It was not sent again; we could not confirm whether the draft was saved.",
 };
 
+const ROUTINE_ON_DEMAND: Need = {
+  capability: "routine-on-demand",
+  refused: "This host does not support on-demand routines. Nothing was sent.",
+  refusedAgain:
+    "The reconnected host does not support on-demand routines. It was not sent again; we could not confirm whether the routine was saved.",
+};
+
+/** Whether a routine has no schedule and runs only by hand (`RoutineSchedule::is_on_demand` in cf-proto). */
+export function isOnDemand({ days, times, timezone }: RoutineSchedule): boolean {
+  return days.length === 0 && times.length === 0 && timezone.trim() === "";
+}
+
 const BROWSER_USE_NEED: Need = {
   capability: "browser-use",
   refused: "This host does not support CF4 browser use. Nothing was sent.",
@@ -410,13 +423,16 @@ function needsOf(call: BoardCall): Need[] {
     case "routineRuns":
     case "routinePreview":
       return [ROUTINES_READ];
-    case "routineSave":
     case "routineSetEnabled":
     case "routineRemove":
     case "routineRunNow":
       return [ROUTINES_WRITE];
-    case "routineDraft":
-      return [ROUTINE_DRAFTS];
+    case "routineSave":
+    case "routineDraft": {
+      const needs = [call.call === "routineSave" ? ROUTINES_WRITE : ROUTINE_DRAFTS];
+      if (isOnDemand(call.routine.schedule)) needs.push(ROUTINE_ON_DEMAND);
+      return needs;
+    }
     case "browserRun":
     case "browserDiagnose":
       return [BROWSER_USE_NEED];

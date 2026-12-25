@@ -63,7 +63,7 @@ import {
   SpecsDialog,
   TeamInboxDialog,
 } from "./ProjectDialogs";
-import { ROUTINES_CAPABILITY } from "./routines";
+import { ROUTINE_ON_DEMAND_CAPABILITY, ROUTINES_CAPABILITY } from "./routines";
 import { PROJECT_ACTS, type ProjectAct, useProjectActs } from "./projectActs";
 import { CONTINUE_SESSION_ID_CAPABILITY, nextProjectAfterArchive, type ProjectGroups, projectGroup, projectSaid, projectsInFolder, projectsNamed, projectToShow, takesTasks } from "./projectForms";
 import { type Back, type ProjectAction, ProjectMenu } from "./ProjectMenu";
@@ -215,6 +215,7 @@ export function App({
   const canContinueSessionId = useHostCould(state, connection, CONTINUE_SESSION_ID_CAPABILITY);
   const canSearchConsensus = useHostCould(state, connection, CONSENSUS_SEARCH_CAPABILITY);
   const canRoutines = useHostCould(state, connection, ROUTINES_CAPABILITY);
+  const canOnDemandRoutines = useHostCould(state, connection, ROUTINE_ON_DEMAND_CAPABILITY);
   const since = state.kind === "connected" ? state.since : null;
   const quota = useQuotaStatus({
     bridge: link,
@@ -1656,6 +1657,7 @@ export function App({
           members={board.members}
           change={board.change}
           canHostCapabilities={canHostCapabilities}
+          canOnDemand={canOnDemandRoutines}
           initialRound={dialog.initialRound}
           initialRoutineId={dialog.initialRoutineId}
           onClose={closeDialog}

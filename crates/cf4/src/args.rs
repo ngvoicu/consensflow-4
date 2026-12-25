@@ -128,11 +128,14 @@ For Counsel
   cf4 routine list                    the project's routines, on and off, a line for each; the
                                       person may list them as well
   cf4 routine draft --name <name> (--prompt <text>|--prompt -|--file <path>)
-                  --members <c1[,c2...]> --days <mon,thu...> --times <HH:MM[,...]>
-                  --timezone <IANA> [--coordinated] [--timeout <minutes>]
+                  --members <c1[,c2...]>
+                  [--days <mon,thu...> --times <HH:MM[,...]> --timezone <IANA>]
+                  [--coordinated] [--timeout <minutes>]
                                       propose a routine that asks one to three Counsels. It is
                                       always saved off and comes to the person's Inbox: only the
-                                      person turns it on. --coordinated has the Consensus
+                                      person turns it on. Without --days, --times and --timezone,
+                                      all three, it is on demand and runs only when the person
+                                      presses Run now. --coordinated has the Consensus
                                       Coordinator bring the reports of at least two together;
                                       --timeout is how long replies are waited for (default 45,
                                       5 to 240)
@@ -1969,12 +1972,13 @@ pub(crate) fn parse_for(args: &[String], cwd: &Path, member: bool) -> Result<Inv
             let mut need = |option: &str| {
                 line.option(option).ok_or_else(|| format!("cf4 {written} needs {option} (see cf4 --help)"))
             };
-            let schedule = cf_proto::RoutineSchedule {
-                days: routines_cmd::days_of(&need("--days")?)?,
-                times: routines_cmd::listed(&need("--times")?),
-                timezone: need("--timezone")?,
-            };
             let (name, members) = (need("--name")?, routines_cmd::listed(&need("--members")?));
+            let schedule = routines_cmd::schedule_of(
+                line.option("--days").map(|raw| routines_cmd::days_of(&raw)).transpose()?,
+                line.option("--times").map(|raw| routines_cmd::listed(&raw)),
+                line.option("--timezone"),
+            )
+            .map_err(routines_cmd::ScheduleError::into_message)?;
             let timeout =
                 line.option("--timeout").map(|raw| routines_cmd::timeout_of(raw.trim().parse().ok())).transpose()?;
             let prompt = prompt.unwrap_or_default();
@@ -3330,8 +3334,20 @@ mod tests {
             let mut without = whole.clone();
             without.drain(at..at + 2);
             let why = parsed(&without).unwrap_err();
-            assert!(why.contains(whole[at]), "{why}");
+            assert!(why.contains(whole[at].trim_start_matches("--")), "{why}");
         }
+        // Each option with its value: --days, --times and --timezone are the last three.
+        let (rest, schedule) = whole.split_at(8);
+        let BoardCall::RoutineDraft { routine } = call(rest) else { panic!("not a draft") };
+        assert_eq!(routine.schedule, cf_proto::RoutineSchedule::on_demand());
+        for alone in schedule.chunks(2) {
+            let why = parsed(&[rest, alone].concat()).unwrap_err();
+            assert!(why.contains("days, times and timezone, all three"), "{why}");
+        }
+        // Explicitly empty schedule flags are refused, never silently turned into on-demand.
+        assert!(parsed(&[rest, &["--days", "", "--times", "", "--timezone", ""]].concat()).is_err());
+        assert!(parsed(&[rest, &["--days", "mon", "--times", "", "--timezone", "UTC"]].concat()).is_err());
+        assert!(parsed(&[rest, &["--days", "mon", "--times", "09:00", "--timezone", "  "]].concat()).is_err());
         let with = |more: &[&'static str]| parsed(&[whole.as_slice(), more].concat()).map(drop);
         assert_eq!(with(&["--timeout", "240", "--coordinated"]), Ok(()));
         for wrong in [&["--timeout", "4"][..], &["--timeout", "soon"], &["--file", "p.md"], &["--enabled"], &["now"]] {

@@ -2103,7 +2103,8 @@ pub enum BoardCall {
         #[ts(optional)]
         limit: Option<u32>,
     },
-    /// When a schedule would run next, whether or not a routine has it. Refused as saving it would be.
+    /// When a schedule would run next, whether or not a routine has it. Refused as saving it would be,
+    /// and for one on demand, which has no next time.
     RoutinePreview {
         schedule: RoutineSchedule,
     },

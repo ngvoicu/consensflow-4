@@ -2,7 +2,8 @@
 import type { RoutineWeekday } from "./RoutineWeekday";
 
 /**
- * When a routine runs: at each of `times` on each of `days`, by the clock of `timezone`.
+ * When a routine runs: at each of `times` on each of `days`, by the clock of `timezone`. With all
+ * three empty it is on demand: only the person runs it, and it is never on.
  */
 export type RoutineSchedule = { days: Array<RoutineWeekday>, 
 /**

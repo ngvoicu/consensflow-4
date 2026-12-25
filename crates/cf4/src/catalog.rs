@@ -2148,6 +2148,12 @@ mod tests {
                     "timeout_minutes": 90
                 }),
             ),
+            (
+                "routine_draft",
+                participant,
+                vec!["routine", "draft", "--name", "Audit", "--prompt", "What is unsafe?", "--members", "c1"],
+                json!({ "name": "Audit", "prompt": "What is unsafe?", "members": ["c1"] }),
+            ),
         ];
         let cases: Vec<_> = cases
             .into_iter()

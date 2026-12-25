@@ -7,7 +7,7 @@ import type { Bridge } from "../../host/bridge";
 import { accentOf, splitCounsels } from "../consensus";
 import { Dialog } from "../parts";
 import { speaker } from "../RoundRecord";
-import { changeRoutine, nextRunWords, type RoutineCall, scheduleWords, useRoutines } from "../routines";
+import { changeRoutine, isOnDemand, nextRunWords, type RoutineCall, scheduleWords, useRoutines } from "../routines";
 import { RoutineForm } from "./RoutineForm";
 import { type ReportAsked, RoutineReport, RoutineRuns, RunLine } from "./RoutineRuns";
 import "../../styles/routines.css";
@@ -57,6 +57,7 @@ function RoutineItem({
 }) {
   const { id, routine, problem, autoPaused, nextRunAtMs, running, lastRun } = view;
   const { name } = routine;
+  const onDemand = isOnDemand(routine.schedule);
   const { archived, closed } = project;
   const [busy, setBusy] = useState(false);
   const [confirming, setConfirming] = useState(false);
@@ -95,7 +96,8 @@ function RoutineItem({
   return (
     <li
       className="routine"
-      data-on={routine.enabled ? "true" : "false"}
+      // On demand it is neither on nor off: it is ready to run.
+      data-on={onDemand ? undefined : routine.enabled ? "true" : "false"}
       data-highlighted={highlighted ? "true" : undefined}
       aria-current={highlighted ? "true" : undefined}
       tabIndex={highlighted ? -1 : undefined}
@@ -114,21 +116,27 @@ function RoutineItem({
             Coordinated
           </span>
         ) : null}
-        <label className="routine-switch">
-          <input
-            type="checkbox"
-            role="switch"
-            aria-label={`Run ${name} on its schedule`}
-            checked={routine.enabled}
-            disabled={busy || archived}
-            onChange={(event) => void change({ call: "routineSetEnabled", id, enabled: event.target.checked })}
-          />
-          <span aria-hidden="true">{routine.enabled ? "On" : "Off"}</span>
-        </label>
+        {onDemand ? (
+          <span className="routine-on-demand">On demand</span>
+        ) : (
+          <label className="routine-switch">
+            <input
+              type="checkbox"
+              role="switch"
+              aria-label={`Run ${name} on its schedule`}
+              checked={routine.enabled}
+              disabled={busy || archived}
+              onChange={(event) => void change({ call: "routineSetEnabled", id, enabled: event.target.checked })}
+            />
+            <span aria-hidden="true">{routine.enabled ? "On" : "Off"}</span>
+          </label>
+        )}
       </div>
       <p className="routine-when">
         <span>{scheduleWords(routine.schedule)}</span>
-        {!routine.enabled ? (
+        {onDemand ? (
+          <span>Runs only when you press Run now</span>
+        ) : !routine.enabled ? (
           <span>Off: runs only when you press Run now</span>
         ) : archived || closed ? (
           <span>Waits for the project</span>
@@ -150,7 +158,7 @@ function RoutineItem({
           type="button"
           className="quiet-button"
           aria-label={`Run ${name} now`}
-          title={whyNotNow ?? "Ask its Counsels now, whether it is on or off"}
+          title={whyNotNow ?? (onDemand ? "Ask its Counsels now" : "Ask its Counsels now, whether it is on or off")}
           disabled={busy || whyNotNow !== null}
           onClick={() => void change({ call: "routineRunNow", id })}
         >
@@ -213,7 +221,7 @@ function RoutineItem({
 }
 
 /**
- * A project's routines: what its Counsels are asked at set times, how each last went, and every run
+ * A project's routines: what its Counsels are asked at set times or on demand, how each last went, and every run
  * and report behind it. From the Inbox, `initialRound` opens straight on the report of that round, and
  * `initialRoutineId` on the list with that routine marked until the person acts on one or leaves the list.
  */
@@ -223,6 +231,7 @@ export function RoutinesDialog({
   members,
   change,
   canHostCapabilities,
+  canOnDemand,
   initialRound,
   initialRoutineId,
   onClose,
@@ -234,6 +243,8 @@ export function RoutinesDialog({
   change: number;
   /** Whether the host says what Browser Use and Computer Use are set to. */
   canHostCapabilities: boolean;
+  /** Whether the host takes a routine without a schedule. */
+  canOnDemand?: boolean | undefined;
   initialRound?: number | undefined;
   initialRoutineId?: number | undefined;
   onClose: () => void;
@@ -319,6 +330,7 @@ export function RoutinesDialog({
             regular={regular}
             hasCoordinator={coordinator !== null}
             canHostCapabilities={canHostCapabilities}
+            canOnDemand={canOnDemand}
             onUnsaved={(is) => {
               unsaved.current = is;
               if (!is) setLeaving(false);
@@ -344,7 +356,7 @@ export function RoutinesDialog({
                 ) : (
                   <>
                     <p className="dialog-help">
-                      A routine asks your Counsels the same question at set times, with nobody at their terminals. What they report comes to your Inbox.
+                      A routine asks your Counsels the same question at set times or on demand, with nobody at their terminals. What they report comes to your Inbox.
                     </p>
                     {says ? (
                       <p className="routines-note" role="note">

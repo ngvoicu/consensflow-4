@@ -11,11 +11,17 @@ import type { RoutineView } from "../bindings/RoutineView";
 import type { RoutineWeekday } from "../bindings/RoutineWeekday";
 import { ask } from "../host/board";
 import type { Bridge } from "../host/bridge";
+import { isOnDemand } from "../host/link";
 import { UNKNOWN_TIME } from "./boardMessages";
 import { listed, NAME_MOST } from "./projectForms";
 
 /** A host that keeps routines, and tells a project the person closed from one that is only paused. */
 export const ROUTINES_CAPABILITY = "routines";
+/** A host that keeps routines without a schedule, which only the person runs. */
+export const ROUTINE_ON_DEMAND_CAPABILITY = "routine-on-demand";
+
+export { isOnDemand };
+export const ON_DEMAND_SCHEDULE: RoutineSchedule = { days: [], times: [], timezone: "" };
 
 export const MEMBERS_MOST = 3;
 /** The Consensus Coordinator brings the reports of at least two Counsels together. */
@@ -92,8 +98,10 @@ function dayWords(days: readonly RoutineWeekday[]): string {
   }
 }
 
-/** "Weekdays at 09:00 and 17:30, Europe/Bucharest". */
-export function scheduleWords({ days, times, timezone }: RoutineSchedule): string {
+/** "Weekdays at 09:00 and 17:30, Europe/Bucharest", or "On demand". */
+export function scheduleWords(schedule: RoutineSchedule): string {
+  if (isOnDemand(schedule)) return "On demand";
+  const { days, times, timezone } = schedule;
   return `${dayWords(days)} at ${listed(times)}, ${timezone}`;
 }
 
@@ -115,7 +123,7 @@ export function reportedRound(body: string): number | null {
 }
 
 /** The first line of what the board brings of a draft (`routine_draft_body` in the engine) names its routine. */
-const DRAFT_LINE = /^Routine draft ".*" \(#(\d+)\) from @\S+: off until you turn it on\.(?:\n|$)/;
+const DRAFT_LINE = /^Routine draft ".*" \(#(\d+)\) from @\S+: (?:off until you turn it on|on demand, runs only when you press Run now)\.(?:\n|$)/;
 
 /** The routine a message of the board says a Counsel drafted; `null` where it says none. */
 export function routineDraftId(body: string): number | null {
@@ -125,8 +133,14 @@ export function routineDraftId(body: string): number | null {
 
 // The form
 
-/** A routine while it is written: the timeout as it is typed, and times not yet in order. */
-export type RoutineDraft = Omit<RoutineSpec, "timeoutMinutes"> & { timeout: string };
+/**
+ * A routine while it is written: the timeout as it is typed, and times not yet in order. What is set of
+ * its schedule, and whether it is on, are kept while it is `onDemand`, for when it is scheduled again.
+ */
+export type RoutineDraft = Omit<RoutineSpec, "timeoutMinutes"> & { timeout: string; onDemand: boolean };
+
+/** The schedule a routine starts from. */
+const usualSchedule = (): RoutineSchedule => ({ days: WEEKDAYS.slice(0, 5), times: ["09:00"], timezone: localTimeZone() });
 
 export function newDraft(counsels: readonly string[]): RoutineDraft {
   return {
@@ -135,7 +149,8 @@ export function newDraft(counsels: readonly string[]): RoutineDraft {
     // The only one there is needs no choosing.
     members: counsels.length === 1 ? [...counsels] : [],
     coordinated: false,
-    schedule: { days: WEEKDAYS.slice(0, 5), times: ["09:00"], timezone: localTimeZone() },
+    onDemand: false,
+    schedule: usualSchedule(),
     timeout: String(TIMEOUT.usual),
     enabled: true,
   };
@@ -143,7 +158,15 @@ export function newDraft(counsels: readonly string[]): RoutineDraft {
 
 /** A routine as it is changed. Whoever is no longer among the project's `counsels` is left out: the host takes no other. */
 export function draftOfRoutine({ timeoutMinutes, ...routine }: RoutineSpec, counsels: readonly string[]): RoutineDraft {
-  return { ...routine, members: routine.members.filter((name) => counsels.includes(name)), timeout: String(timeoutMinutes) };
+  const onDemand = isOnDemand(routine.schedule);
+  return {
+    ...routine,
+    members: routine.members.filter((name) => counsels.includes(name)),
+    timeout: String(timeoutMinutes),
+    onDemand,
+    // One given a schedule is meant to run on it.
+    ...(onDemand ? { schedule: usualSchedule(), enabled: true } : {}),
+  };
 }
 
 /** Why the Consensus Coordinator cannot bring a run's reports together; `null` where it can. */
@@ -157,13 +180,14 @@ export function scheduleOf({ days, times, timezone }: RoutineSchedule): RoutineS
   return { days: WEEKDAYS.filter((day) => days.includes(day)), times: [...new Set(times.filter(Boolean))].sort(), timezone };
 }
 
-export function specOfRoutine({ timeout, ...draft }: RoutineDraft, hasCoordinator: boolean): RoutineSpec {
+export function specOfRoutine({ timeout, onDemand, ...draft }: RoutineDraft, hasCoordinator: boolean): RoutineSpec {
   return {
     ...draft,
     name: draft.name.trim(),
     prompt: draft.prompt.trim(),
     coordinated: draft.coordinated && whyNotCoordinated(draft.members, hasCoordinator) === null,
-    schedule: scheduleOf(draft.schedule),
+    schedule: onDemand ? ON_DEMAND_SCHEDULE : scheduleOf(draft.schedule),
+    enabled: draft.enabled && !onDemand,
     timeoutMinutes: Number(timeout),
   };
 }
@@ -175,8 +199,10 @@ export function missingIn(spec: RoutineSpec): string | null {
   if (name.length > NAME_MOST) return `Keep the name within ${NAME_MOST} characters.`;
   if (prompt === "") return "Say what the routine asks.";
   if (members.length === 0) return "Choose at least one Counsel.";
-  if (schedule.days.length === 0) return "Choose at least one day.";
-  if (schedule.times.length === 0) return "Set at least one time.";
+  if (!isOnDemand(schedule)) {
+    if (schedule.days.length === 0) return "Choose at least one day.";
+    if (schedule.times.length === 0) return "Set at least one time.";
+  }
   if (!Number.isInteger(timeoutMinutes) || timeoutMinutes < TIMEOUT.least || timeoutMinutes > TIMEOUT.most) {
     return `Set a timeout of ${TIMEOUT.least} to ${TIMEOUT.most} whole minutes.`;
   }
