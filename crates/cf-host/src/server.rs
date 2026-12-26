@@ -263,6 +263,9 @@ pub struct HostServer {
     /// Kept alive from construction so `shutdown_handle().send(true)` never fails or drops the
     /// signal if called before or during `HostServer::run` startup.
     shutdown_rx: watch::Receiver<bool>,
+    /// Taken by [`Self::run`], so that it closes however that ends.
+    bound_tx: std::sync::Mutex<Option<watch::Sender<bool>>>,
+    bound_rx: watch::Receiver<bool>,
     board: std::sync::Mutex<Option<BoardConfig>>,
     /// Empty, and nothing noted, until a test asks for it.
     #[cfg(all(unix, feature = "fault-inject"))]
@@ -272,6 +275,7 @@ pub struct HostServer {
 impl HostServer {
     pub fn new(socket_path: impl AsRef<Path>) -> Self {
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let (bound_tx, bound_rx) = watch::channel(false);
         let desktop = Arc::new(DesktopService::new());
         let browser = Arc::new(crate::browser::BrowserService::new());
         desktop.set_browser(&browser);
@@ -282,6 +286,8 @@ impl HostServer {
             browser,
             shutdown_tx,
             shutdown_rx,
+            bound_tx: std::sync::Mutex::new(Some(bound_tx)),
+            bound_rx,
             board: std::sync::Mutex::new(None),
             #[cfg(all(unix, feature = "fault-inject"))]
             open_lines: std::sync::OnceLock::new(),
@@ -304,6 +310,12 @@ impl HostServer {
 
     pub fn shutdown_handle(&self) -> watch::Sender<bool> {
         self.shutdown_tx.clone()
+    }
+
+    /// Becomes true once [`Self::run`] has bound the socket and opened its board: a client that
+    /// connects from then on is answered. Closes without that where the host ends first.
+    pub fn bound(&self) -> watch::Receiver<bool> {
+        self.bound_rx.clone()
     }
 
     /// Gives this host an explicit shared [`crate::browser::BrowserService`] (otherwise a default
@@ -408,6 +420,7 @@ impl HostServer {
     }
 
     pub async fn run(&self) -> Result<(), ServerError> {
+        let bound_tx = self.bound_tx.lock().ok().and_then(|mut slot| slot.take());
         // Subscribe before startup (cloning the receiver kept from `new`) so a shutdown sent
         // before or during startup is never dropped or missed.
         let mut shutdown_rx = self.shutdown_rx.clone();
@@ -508,6 +521,9 @@ impl HostServer {
             shutdown_tx: self.shutdown_tx.clone(),
         });
 
+        if let Some(bound_tx) = bound_tx.filter(|_| !*shutdown_rx.borrow()) {
+            bound_tx.send_replace(true);
+        }
         while !*shutdown_rx.borrow() {
             tokio::select! {
                 biased;
@@ -1923,6 +1939,19 @@ mod tests;
 mod shutdown_tests {
     use super::*;
 
+    fn board_at(store: &Path) -> BoardConfig {
+        BoardConfig {
+            ledger_path: store.to_path_buf(),
+            launches_root: store.with_file_name("launches"),
+            cf4: PathBuf::from("cf4"),
+            env: cf_base::env::Env::default(),
+            harnesses: Vec::new(),
+            leftovers: crate::Leftovers::default(),
+            #[cfg(feature = "fault-inject")]
+            crash_at: None,
+        }
+    }
+
     #[tokio::test]
     async fn run_exits_promptly_when_shutdown_arrives_before_or_during_startup() {
         // Case 1: shutdown sent before `HostServer::run` starts.
@@ -1948,17 +1977,7 @@ mod shutdown_tests {
         let during_sock = tmp.path().join("during.sock");
         let mut sock_lock_path = during_sock.clone().into_os_string();
         sock_lock_path.push(".lock");
-        let config = BoardConfig {
-            ledger_path: store,
-            launches_root: home.join("launches"),
-            cf4: PathBuf::from("cf4"),
-            env: cf_base::env::Env::default(),
-            harnesses: Vec::new(),
-            leftovers: crate::Leftovers::default(),
-            #[cfg(feature = "fault-inject")]
-            crash_at: None,
-        };
-        let server = Arc::new(HostServer::new(&during_sock).with_board(config));
+        let server = Arc::new(HostServer::new(&during_sock).with_board(board_at(&store)));
         let shutdown = server.shutdown_handle();
         let run_task = {
             let srv = Arc::clone(&server);
@@ -1975,5 +1994,58 @@ mod shutdown_tests {
         let done = tokio::time::timeout(Duration::from_secs(2), run_task).await;
         assert!(matches!(done, Ok(Ok(Ok(())))), "shutdown during startup must return cleanly: {done:?}");
         assert!(!during_sock.exists());
+    }
+
+    #[tokio::test]
+    async fn a_client_is_taken_from_when_the_socket_is_said_to_be_bound() {
+        let tmp = tempfile::tempdir().unwrap();
+        let socket = tmp.path().join("host.sock");
+        let server = Arc::new(HostServer::new(&socket));
+        // Left held a moment by a host that has just ended.
+        let held = server.try_instance_lock().unwrap();
+        let (shutdown, mut bound) = (server.shutdown_handle(), server.bound());
+        let run = tokio::spawn(async move { server.run().await });
+        // On this one thread the host goes as far as it can now: it waits for the lock.
+        tokio::task::yield_now().await;
+        assert!(!*bound.borrow(), "bound without the lock");
+        drop(held);
+        assert!(matches!(
+            tokio::time::timeout(Duration::from_secs(10), bound.wait_for(|&bound| bound)).await,
+            Ok(Ok(_))
+        ));
+        crate::HostClient::connect(&socket, "at once").await.unwrap();
+        shutdown.send(true).unwrap();
+        run.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn whoever_waits_for_a_host_that_ends_as_it_starts_is_told_while_it_is_still_held() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ends = |server: Arc<HostServer>| async move {
+            let mut bound = server.bound();
+            let (ended, waited) = tokio::time::timeout(Duration::from_secs(10), async {
+                tokio::join!(server.run(), async { bound.wait_for(|&bound| bound).await.is_err() })
+            })
+            .await
+            .expect("whoever waits is told");
+            assert!(waited, "said to be bound: {ended:?}");
+            ended
+        };
+
+        // Before its socket is bound: another host has it.
+        let server = Arc::new(HostServer::new(tmp.path().join("taken.sock")));
+        let _held = server.try_instance_lock().unwrap();
+        assert!(matches!(ends(Arc::clone(&server)).await, Err(ServerError::AlreadyRunning { .. })));
+
+        // After it: its board does not open.
+        let store = tmp.path().join("board.sqlite3");
+        std::fs::write(&store, "no database".repeat(100)).unwrap();
+        let server = Arc::new(HostServer::new(tmp.path().join("host.sock")).with_board(board_at(&store)));
+        assert!(matches!(ends(Arc::clone(&server)).await, Err(ServerError::Board(_))));
+
+        // Told to stop first.
+        let server = Arc::new(HostServer::new(tmp.path().join("stopped.sock")));
+        server.shutdown_handle().send(true).unwrap();
+        assert!(ends(Arc::clone(&server)).await.is_ok());
     }
 }

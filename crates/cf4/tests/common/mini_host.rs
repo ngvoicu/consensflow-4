@@ -5,11 +5,9 @@
 
 #![allow(dead_code, clippy::unwrap_used, clippy::expect_used)]
 
-use std::future::{poll_fn, Future as _};
 use std::io::Cursor;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::task::Poll;
 use std::time::Duration;
 
 use cf_base::env::Env;
@@ -144,8 +142,7 @@ impl MiniHost {
     }
 
     /// Runs a server on this home, and comes back once it answers. `doing` names it in a failure.
-    /// Nothing is tried again here: the host is driven until its socket is bound, going on only as
-    /// the host itself does, and then greeted once.
+    /// Nothing is tried again here: the host says when its socket is bound, and is greeted once.
     async fn serve(&mut self, doing: &str) {
         let env = Env::from_pairs([
             ("HOME", self.home.to_string_lossy().as_ref()),
@@ -166,18 +163,10 @@ impl MiniHost {
         if self.lines.is_some() {
             self.lines = Some(server.open_lines());
         }
-        // It begins to listen for its shutdown only once its socket is bound.
-        let listening = self.shutdown.receiver_count();
-        let mut run = Box::pin(async move {
-            let _ = server.run().await;
-        });
-        let bound = poll_fn(|cx| match run.as_mut().poll(cx) {
-            Poll::Ready(()) => Poll::Ready(false),
-            Poll::Pending if self.shutdown.receiver_count() > listening => Poll::Ready(true),
-            Poll::Pending => Poll::Pending,
-        });
-        assert_eq!(timeout(UP_WITHIN, bound).await, Ok(true), "MiniHost failed to {doing}");
-        self.task = tokio::spawn(run);
+        let mut bound = server.bound();
+        self.task = tokio::spawn(async move { server.run().await.expect("the host runs until it is stopped") });
+        let is_bound = matches!(timeout(UP_WITHIN, bound.wait_for(|&bound| bound)).await, Ok(Ok(_)));
+        assert!(is_bound, "MiniHost failed to {doing}");
         let greeted = timeout(UP_WITHIN, HostClient::connect(&self.socket, "ready")).await;
         assert!(matches!(greeted, Ok(Ok(_))), "MiniHost failed to {doing}");
     }

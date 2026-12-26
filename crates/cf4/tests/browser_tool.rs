@@ -23,13 +23,11 @@
 //!    blind task is `not-allowed` (and, in 1 and 2, a non-ConsensFlow session `refused`, Counsel
 //!    `not-allowed`), never reaching the engine.
 
-use std::future::{poll_fn, Future as _};
 use std::io::{BufRead as _, BufReader, Cursor, Write as _};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
-use std::task::Poll;
 use std::time::Duration;
 
 use cf_base::env::Env;
@@ -522,17 +520,10 @@ impl BrowserHost {
             crash_at: None,
         });
         let shutdown = server.shutdown_handle();
-        let listening = shutdown.receiver_count();
-        let mut run = Box::pin(async move {
-            let _ = server.run().await;
-        });
-        let bound = poll_fn(|cx| match run.as_mut().poll(cx) {
-            Poll::Ready(()) => Poll::Ready(false),
-            Poll::Pending if shutdown.receiver_count() > listening => Poll::Ready(true),
-            Poll::Pending => Poll::Pending,
-        });
-        assert_eq!(timeout(UP_WITHIN, bound).await, Ok(true), "HostServer failed to bind");
-        let task = tokio::spawn(run);
+        let mut bound = server.bound();
+        let task = tokio::spawn(async move { server.run().await.expect("the host runs until it is stopped") });
+        let is_bound = matches!(timeout(UP_WITHIN, bound.wait_for(|&bound| bound)).await, Ok(Ok(_)));
+        assert!(is_bound, "HostServer failed to bind");
         let (client, _) = timeout(UP_WITHIN, HostClient::connect(&socket, "browser-test")).await.unwrap().unwrap();
 
         if browser_mode != CapabilityMode::Native {

@@ -116,6 +116,15 @@ impl Silent {
     }
 
     async fn started_after(role: MemberRole, harness: Mute, before: impl FnOnce(&BoardRuntime, PaneKey)) -> Self {
+        let silent = Self::seated(role, harness);
+        before(&silent.rt, silent.key);
+        silent.start_with_nothing_to_read();
+        silent.asks().await;
+        silent
+    }
+
+    /// Its seat, with nothing started in it.
+    fn seated(role: MemberRole, harness: Mute) -> Self {
         let tmp = tempfile::tempdir().unwrap();
         let harness = Arc::new(harness);
         let harnesses: Vec<Arc<dyn Harness>> = vec![Arc::new(MockHarness("mock")), harness.clone()];
@@ -132,14 +141,14 @@ impl Silent {
             rt.board.ledger().task_set_given_by(key.task.unwrap(), Some(chief.id)).unwrap();
             key
         };
-        before(&rt, key);
-        let silent = Self { rt, harness, project, key, _tmp: tmp };
-        silent.person(BoardCall::MemberStart { name: "seat".into() });
-        for waiting in silent.rt.board.ledger().unread_for_member(key.member).unwrap() {
-            silent.rt.board.ledger().mark_read(&[waiting.id], 1).unwrap();
+        Self { rt, harness, project, key, _tmp: tmp }
+    }
+
+    fn start_with_nothing_to_read(&self) {
+        self.person(BoardCall::MemberStart { name: "seat".into() });
+        for waiting in self.rt.board.ledger().unread_for_member(self.key.member).unwrap() {
+            self.rt.board.ledger().mark_read(&[waiting.id], 1).unwrap();
         }
-        silent.asks().await;
-        silent
     }
 
     async fn asks(&self) {
@@ -504,6 +513,24 @@ async fn one_that_ever_reported_anything_is_never_judged() {
     while let Some(run) = runs.join_next().await {
         run.unwrap();
     }
+}
+
+/// The terminal's watcher may begin to listen only after its harness has reported, and a report that
+/// it has no state to show leaves none behind to be found then.
+#[tokio::test]
+async fn a_report_of_no_state_made_before_its_watcher_listens_is_heard() {
+    let s = Silent::seated(MemberRole::Chief, Mute::default());
+    s.start_with_nothing_to_read();
+    // The watcher runs on this one thread too, so not before the test first awaits.
+    let pane = s.pane();
+    pane.write_input(b"\nclear\n").unwrap();
+    let deadline = Instant::now() + PATIENCE;
+    while !pane.snapshot().status_seen {
+        assert!(Instant::now() < deadline, "it never reported");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(s.live(|live| live.telling.unreported_since().is_some()));
+    s.until("its report", |s| s.live(|live| live.telling.unreported_since().is_none())).await;
 }
 
 #[tokio::test(flavor = "multi_thread")]

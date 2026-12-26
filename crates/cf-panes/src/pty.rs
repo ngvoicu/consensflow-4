@@ -124,6 +124,7 @@ struct SharedState {
 impl SharedState {
     fn snapshot(&self, pane_id: &str) -> PaneSnapshot {
         let root_status = self.status.root();
+        let sub_statuses = self.status.subs();
         PaneSnapshot {
             pane_id: pane_id.to_owned(),
             alive: self.alive,
@@ -132,9 +133,9 @@ impl SharedState {
             rows: self.rows,
             seq: self.ring.seq(),
             // A fallback is never taken back, so its report stands for as long as it is the only kind.
-            status_seen: self.native_osc7501_seen || root_status.is_some(),
+            status_seen: self.native_osc7501_seen || root_status.is_some() || !sub_statuses.is_empty(),
             root_status,
-            sub_statuses: self.status.subs(),
+            sub_statuses,
             osc7501_queries_seen: self.osc7501_queries_seen,
             da1_queries_seen: self.da1_queries_seen,
             dsr_queries_seen: self.dsr_queries_seen,
@@ -1373,6 +1374,27 @@ esac
         };
         assert!(!pane.inject_fallback_status(done));
         assert_eq!(pane.snapshot().root_status.map(|r| r.state), Some(ProgramState::Working));
+        pane.kill();
+    }
+
+    #[tokio::test]
+    async fn a_fallback_given_for_a_sub_agent_alone_is_a_status_seen() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut cfg = sh_cfg(tmp.path().to_string_lossy());
+        cfg.args = vec!["-c".to_owned(), "read -r _line".to_owned()];
+        let pane = PaneHandle::spawn(cfg).unwrap();
+        assert!(!pane.snapshot().status_seen);
+        assert!(pane.inject_fallback_status(Osc7501Record {
+            state: cf_proto::ProgramState::Working,
+            kind: None,
+            app: None,
+            id: Some("sub".to_owned()),
+            progress: None,
+            msg: None,
+            blocked_seq: None,
+        }));
+        let snap = pane.snapshot();
+        assert!(snap.status_seen && snap.root_status.is_none() && !pane.has_native_status());
         pane.kill();
     }
 

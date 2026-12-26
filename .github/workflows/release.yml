@@ -484,9 +484,10 @@ jobs:
     name: Verify, sign & publish GitHub Release
     needs: [verify-tag, macos, windows, linux-hosts]
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: 60
     permissions:
       contents: write
+      actions: read # whether CI passed on this commit
     # One writer of the `feeds` branch at a time, shared with feeds.yml (`UPD-08`). Dry runs never
     # write it, so they get their own group and cannot queue (or, as a newer pending run, cancel) a
     # waiting tag publish.
@@ -681,6 +682,23 @@ jobs:
             echo "max_protocol=$MAX_P"
           } >> "$GITHUB_OUTPUT"
           echo "feed: $CHANNEL.json, version $VERSION, protocol $MIN_P..=$MAX_P, pubDate $PUB_DATE, notes $NOTES_BYTES bytes"
+      - name: Fetch the publishing scripts from this exact commit (tag pushes only)
+        if: github.event_name == 'push'
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ github.sha }}
+          path: publishing
+          persist-credentials: false
+          sparse-checkout: |
+            scripts/require-green-ci.sh
+            scripts/publish-feed.sh
+            scripts/dispatch-site-pin.sh
+          sparse-checkout-cone-mode: false
+      - name: Require that CI passed on this commit (tag pushes only)
+        if: github.event_name == 'push'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: bash "$GITHUB_WORKSPACE/publishing/scripts/require-green-ci.sh" "$GITHUB_SHA"
       - name: Sign the five host manifests and the desktop feed (tag pushes only)
         if: github.event_name == 'push'
         env:
@@ -911,17 +929,6 @@ jobs:
 
           gh release edit "$TAG" --draft=false
           echo "published $TAG"
-      - name: Fetch the feed publisher and site dispatcher from this exact commit (tag pushes only)
-        if: github.event_name == 'push'
-        uses: actions/checkout@v7
-        with:
-          ref: ${{ github.sha }}
-          path: feed-publisher
-          persist-credentials: false
-          sparse-checkout: |
-            scripts/publish-feed.sh
-            scripts/dispatch-site-pin.sh
-          sparse-checkout-cone-mode: false
       - name: Publish the signed feed to the feeds branch and prove the public copy (tag pushes only)
         if: github.event_name == 'push'
         env:
@@ -929,7 +936,7 @@ jobs:
           CHANNEL: ${{ steps.feedmeta.outputs.channel }}
         run: |
           set -eu
-          bash "$GITHUB_WORKSPACE/feed-publisher/scripts/publish-feed.sh" --repo "$GH_REPO" --prove \
+          bash "$GITHUB_WORKSPACE/publishing/scripts/publish-feed.sh" --repo "$GH_REPO" --prove \
             --message "feeds: $CHANNEL.json $VERSION (release $TAG, run $GITHUB_RUN_ID)" \
             "$CHANNEL.json=$RUNNER_TEMP/$CHANNEL.json"
       # A stable tag publishes only canary.json, which the site never reads; feeds.yml syncs it on promotion.
@@ -937,4 +944,4 @@ jobs:
         if: github.event_name == 'push' && steps.feedmeta.outputs.channel == 'alpha'
         env:
           SITE_DISPATCH_TOKEN: ${{ secrets.SITE_DISPATCH_TOKEN }}
-        run: bash "$GITHUB_WORKSPACE/feed-publisher/scripts/dispatch-site-pin.sh"
+        run: bash "$GITHUB_WORKSPACE/publishing/scripts/dispatch-site-pin.sh"

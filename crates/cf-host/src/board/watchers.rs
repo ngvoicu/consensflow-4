@@ -80,12 +80,11 @@ impl BoardRuntime {
     pub(super) async fn watch(self: Arc<Self>, key: PaneKey, pane: Arc<PaneHandle>) {
         let pane_id = pane.pane_id().to_owned();
         let mut events = pane.subscribe_lifecycle();
-        // What was reported before this began to listen.
+        // What was reported before this began to listen: also that there is no state to show, which
+        // leaves no root report.
         let now = pane.snapshot();
-        if now.root_status.is_some() {
+        if now.status_seen {
             self.heard(key, &pane_id, &pane, now.root_status, &now.sub_statuses).await;
-        } else {
-            self.notice_status(key, &pane_id, &pane, None, &now.sub_statuses);
         }
         let mut alive = now.alive;
         while alive {
