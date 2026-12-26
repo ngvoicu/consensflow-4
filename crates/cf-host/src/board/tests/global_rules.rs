@@ -1419,43 +1419,4 @@ async fn closed_archived_resume_and_historical_global_rules_receipt() {
 
     let fresh_err = rt.handle(None, None, None, Some("op-fresh-advisor-rules"), legacy_set).unwrap_err().to_string();
     assert!(fresh_err.contains("advisor") && fresh_err.contains("architect"), "{fresh_err}");
-
-    // 5. Historical `alpha.34` `TaskEdit` receipt whose stored `task.slotWait` held the removed
-    //    `rulesConflict` reason replays cleanly via receipt-only normalization (stripping the
-    //    obsolete `slotWait` without reviving `SlotWait::RulesConflict` on the wire).
-    let edit_call = BoardCall::TaskEdit {
-        task_id: "T-99".to_owned(),
-        brief: Some("Updated brief.".to_owned()),
-        needs: None,
-        checks: None,
-    };
-    let legacy_edit_json = serde_json::json!({
-        "reply": "task",
-        "task": {
-            "id": "T-99",
-            "title": "Design review",
-            "brief": "Updated brief.",
-            "state": "lined",
-            "assignee": null,
-            "result": null,
-            "changedAtMs": 1_000,
-            "checked": null,
-            "routed": { "role": "architect", "tier": "complex", "asked": null },
-            "slotWait": { "reason": "rulesConflict" }
-        }
-    })
-    .to_string();
-    let edit_digest = dispatch::request_digest(Some("paused"), &edit_call);
-    rt.board
-        .ledger()
-        .operation_receipt_put("person", "op-legacy-rules-conflict-receipt", &edit_digest, &legacy_edit_json, 9_600)
-        .unwrap();
-    let replayed_edit =
-        rt.handle(None, Some("paused"), None, Some("op-legacy-rules-conflict-receipt"), edit_call).unwrap();
-    let BoardReply::Task { task: replayed_task } = replayed_edit else {
-        panic!("expected BoardReply::Task, got {replayed_edit:?}");
-    };
-    assert_eq!(replayed_task.id, "T-99");
-    assert_eq!(replayed_task.brief, "Updated brief.");
-    assert_eq!(replayed_task.slot_wait, None, "obsolete rulesConflict wait must normalize to None on receipt replay");
 }

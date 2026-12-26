@@ -2641,14 +2641,9 @@ impl MemberArgsConflicts {
 }
 
 /// Inspects a member's custom launch arguments (strictly before any bare `--` separator) for
-/// competing browser or desktop MCP servers / flags (`T-1639` #4) across all supported harnesses.
-pub fn inspect_member_launch_args(harness_id: &str, member_args: &[String], cwd: Option<&Path>) -> MemberArgsConflicts {
-    inspect_member_launch_args_with_scan(harness_id, None, member_args, cwd)
-}
-
-/// Like [`inspect_member_launch_args`], also merging Codex base `[mcp_servers.*]` definitions
-/// (including `enabled = false` entries from `config.toml`) before classifying member `-c`/`--config`
-/// overrides (`T-1660` #4).
+/// competing browser or desktop MCP servers / flags (`T-1639` #4) across all supported harnesses,
+/// first merging Codex base `[mcp_servers.*]` definitions (including `enabled = false` entries from
+/// `config.toml`) before classifying member `-c`/`--config` overrides (`T-1660` #4).
 pub fn inspect_member_launch_args_with_scan(
     harness_id: &str,
     scan: Option<&HarnessConfigScan>,

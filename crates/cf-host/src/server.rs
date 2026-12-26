@@ -110,6 +110,8 @@ impl HostIdentity {
         let hostname = detect_hostname(env);
         let home_dir = env.user_home().map(|p| p.to_string_lossy().into_owned()).unwrap_or_default();
         let path_sep = if cfg!(windows) { "\\" } else { "/" }.to_owned();
+        // Every host of Protocol 31 has those up to `consensus-group`. They stay advertised until the
+        // next protocol for the clients of `alpha.52`-`alpha.57`, which still look for them.
         let capabilities = vec![
             "range-negotiation".to_owned(),
             "chunked-replay".to_owned(),

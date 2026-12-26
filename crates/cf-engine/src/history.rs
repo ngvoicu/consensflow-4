@@ -5,8 +5,8 @@
 //! page oldest first, an entry too long for one page cut into parts said to go on.
 
 /// The most a page holds, its frame of words around it included.
-pub const PAGE_BYTES: usize = 8_000;
-pub const PAGE_LINES: usize = 200;
+pub(crate) const PAGE_BYTES: usize = 8_000;
+pub(crate) const PAGE_LINES: usize = 200;
 /// What a page's frame takes of that.
 const FRAME_BYTES: usize = 600;
 const FRAME_LINES: usize = 6;
@@ -45,7 +45,7 @@ pub fn utc_ymd(ms: u64) -> (i64, i64, i64) {
 
 /// "2026-12-02T10:01:09Z", with its milliseconds (".250") only where it has some: how a portable
 /// spec writes its times.
-pub fn utc_iso(ms: u64) -> String {
+pub(crate) fn utc_iso(ms: u64) -> String {
     let secs = ms / 1000;
     let (hour, minute, second) = ((secs % 86_400) / 3600, (secs % 3600) / 60, secs % 60);
     let (year, month, day) = utc_ymd(ms);

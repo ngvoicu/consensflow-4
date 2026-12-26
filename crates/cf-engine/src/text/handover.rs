@@ -89,7 +89,7 @@ fn quoted(request: &str, follow_up: Option<&str>) -> String {
 }
 
 /// First message of a Chief's or Counsel's new session after the user's Switch.
-pub fn handover_body(h: &Handover<'_>) -> String {
+pub(crate) fn handover_body(h: &Handover<'_>) -> String {
     let (who, whose, earlier) = match h.role {
         MemberRole::Chief => ("the Chief".to_owned(), "this project's Chief".to_owned(), "the earlier Chief"),
         MemberRole::Counsel => (format!("Counsel @{}", h.name), format!("Counsel @{}", h.name), "the earlier Counsel"),
@@ -225,7 +225,7 @@ pub struct ForkHandover<'a> {
 
 /// First message of a Chief, Counsel or Consensus Coordinator in a forked thread: where it is, and what
 /// was said and open in the thread it was forked from, as past record. Nothing in it is work to begin.
-pub fn fork_handover_body(h: &ForkHandover<'_>) -> String {
+pub(crate) fn fork_handover_body(h: &ForkHandover<'_>) -> String {
     let (who, waits) = match h.role {
         MemberRole::Chief => ("the Chief".to_owned(), "Wait for what the user asks of this thread."),
         MemberRole::Counsel if h.is_consensus_coordinator => {

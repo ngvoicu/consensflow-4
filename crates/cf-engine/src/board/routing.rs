@@ -78,15 +78,10 @@ impl Board {
         Ok(!self.ledger.project_task_blocked_by_paused_spec(task.project_id, task.id)?.is_empty())
     }
 
-    #[cfg(test)]
-    #[allow(dead_code)]
-    pub(super) fn free_member_for(&self, project_id: i64, route: &Route) -> Result<Option<Member>, BoardError> {
-        self.free_member_for_blind(project_id, route, false).map(|(runner, _)| runner)
-    }
-
-    /// As [`Self::free_member_for`], and when `blind == true` skips any free runner whose harness
-    /// arguments explicitly name/resume a conversation, returning `(runner, saw_resume_blocked)`
-    /// so callers can refuse rather than strand a routed blind task (`B2` / T-1500).
+    /// The first member that holds `route` and can take work now. When `blind == true`, skips any
+    /// free runner whose harness arguments explicitly name/resume a conversation, returning
+    /// `(runner, saw_resume_blocked)` so callers can refuse rather than strand a routed blind task
+    /// (`B2` / T-1500).
     pub(super) fn free_member_for_blind(
         &self,
         project_id: i64,

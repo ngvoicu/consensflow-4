@@ -300,17 +300,6 @@ impl Ledger {
         Ok(usize::try_from(count).unwrap_or(0))
     }
 
-    /// IDs of questions in a project that already have an answer (`ARCH-24`),
-    /// avoiding a full project message scan on every person inbox read.
-    pub fn answered_question_ids_for_person(&self, project_id: i64) -> Result<Vec<i64>, LedgerError> {
-        self.many(
-            "SELECT DISTINCT reply_to FROM messages
-             WHERE project_id = ?1 AND kind = 'answer' AND reply_to IS NOT NULL",
-            [project_id],
-            |row| row.get(0).map(Ok),
-        )
-    }
-
     /// Every member that has something it has not read.
     pub fn members_with_unread(&self) -> Result<Vec<i64>, LedgerError> {
         self.many(
@@ -359,20 +348,6 @@ impl Ledger {
             Some(cf_proto::Withheld::Pending) => 3,
         };
         self.exec("UPDATE messages SET withheld = ?2 WHERE id = ?1", params![id, code])
-    }
-
-    /// Board-authored notes about this standing seat during its current interruption.
-    /// Include read notes so an update preserves the receipt.
-    pub fn seat_notes_since(&self, member: i64, since: u64) -> Result<Vec<Message>, LedgerError> {
-        self.many(
-            &format!(
-                "SELECT {MESSAGE_COLS} FROM messages
-                WHERE subject_member_id = ?1 AND created_at_ms >= ?2 AND from_board = 1
-                  AND kind = ?3 AND task_id IS NULL ORDER BY id DESC"
-            ),
-            params![member, ms(since), kind_text(cf_proto::MessageKind::Note)],
-            message_row,
-        )
     }
 
     /// Rewrites a message's body: a task's, told more before its member reads it.

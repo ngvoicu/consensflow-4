@@ -340,8 +340,8 @@ async fn member_mcp_desktop_call_reaches_real_host_desktop_dispatch() {
     assert!(said.contains("ConsensFlow Computer Use is not enabled for this terminal session"), "{status}");
     let inbox = &by_id(&answers, 4)["result"];
     assert_ne!(inbox["isError"], json!(true), "the bound line's call was refused: {inbox}");
-    // `T-1929` §4.1: an extended action goes too, its own connection having heard the host
-    // advertise `computer-use-v2`: it is the host that refuses it, for the same reason.
+    // `T-1929` §4.1: an extended action goes too: it is the host that refuses it, for the same
+    // reason.
     let extended = &by_id(&answers, 5)["result"];
     assert_ne!(extended["_meta"]["errorCode"], "HOST_UNSUPPORTED", "{extended}");
     let said = extended["content"][0]["text"].as_str().unwrap_or_default();

@@ -15,16 +15,13 @@
 //!    (`lighthousePerformanceSeo` & `internalTraceMetrics`) end-to-end via MCP and CLI.
 //! 4. Schema & no-echo security: unknown keys, explicit `null` optionals, cross-action mismatched
 //!    fields, and invalid `fill` / error paths NEVER echo canary secrets and NEVER reach the engine.
-//! 5. Capability gate: older host without `"browser-use"` capability is refused locally with
-//!    `HOST_UNSUPPORTED` before sending any board frame over CLI, `cf4 mcp`, or `cf4 mcp member`.
-//! 6. `requestLogin` (`m-5611`): answered at once over `cf4 mcp`, in-pane `cf4 mcp member`, and
+//! 5. `requestLogin` (`m-5611`): answered at once over `cf4 mcp`, in-pane `cf4 mcp member`, and
 //!    CLI, merged into one pending request the owner sees, cleared by the owner's
 //!    `BrowserAuthOpen` + `BrowserAuthResume`, after which the requester gets a board note; a
 //!    blind task is `not-allowed` (and, in 1 and 2, a non-ConsensFlow session `refused`, Counsel
 //!    `not-allowed`), never reaching the engine.
 
-use std::io::{BufRead as _, BufReader, Cursor, Write as _};
-use std::os::unix::net::{UnixListener, UnixStream};
+use std::io::{Cursor, Write as _};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -40,11 +37,9 @@ use cf_host::browser::{
     OwnedBrowserSession,
 };
 use cf_host::desktop::session_lock::DESKTOP_LOCK_PATH_ENV;
-use cf_host::server::WireFrame;
 use cf_host::{BoardConfig, HostClient, HostServer, Leftovers};
 use cf_process::Program;
 use cf_proto::board::MemberSpec;
-use cf_proto::host::MEMBER_MCP_CAPABILITY;
 use cf_proto::{
     BoardCall, BoardReply, BrowserAction, BrowserActionResult, BrowserAuthSessionView, BrowserAuthState,
     BrowserDiagnosticKind, BrowserDiagnosticResult, BrowserDownload, BrowserFailureDiagnostics, BrowserFillField,
@@ -1547,132 +1542,7 @@ async fn schema_validation_and_no_echo_security_hold_over_real_mcp_and_cli() {
 }
 
 // ---------------------------------------------------------------------------------------------
-// 5. Capability gate: older host without `"browser-use"` is refused locally before sending.
-// ---------------------------------------------------------------------------------------------
-
-#[test]
-fn older_host_without_browser_use_capability_is_refused_locally_before_sending() {
-    let tmp = tempfile::tempdir().unwrap();
-    let socket = tmp.path().join("older.sock");
-    let listener = UnixListener::bind(&socket).unwrap();
-    let serving = std::thread::spawn(move || {
-        let mut heard = Vec::new();
-        loop {
-            let Ok((stream, _)) = listener.accept() else { break };
-            let mut write = stream.try_clone().unwrap();
-            for line in BufReader::new(stream).lines() {
-                let Ok(line) = line else { break };
-                if line == "END" {
-                    return heard;
-                }
-                let Ok(WireFrame::Request { id, req }) = serde_json::from_str(&line) else { break };
-                heard.push(req.clone());
-                let res = match req {
-                    HostRequest::Hello { .. } => serde_json::from_value(json!({
-                        "kind": "hello",
-                        "protocol_version": cf_proto::PROTOCOL_VERSION,
-                        "min_protocol": cf_proto::PROTOCOL_VERSION,
-                        "max_protocol": cf_proto::PROTOCOL_VERSION,
-                        "host_id": "older-host",
-                        "boot_id": "b1",
-                        "host_version": "4.0.0",
-                        "host_pid": 1,
-                        // Deliberately omits `"browser-use"`!
-                        "capabilities": [MEMBER_MCP_CAPABILITY],
-                    }))
-                    .unwrap(),
-                    HostRequest::MemberMcpBind { .. } => HostResponse::MemberMcpBound { link: 1 },
-                    HostRequest::MemberMcpReady => HostResponse::Ok,
-                    other => panic!("older host must never receive board call: {other:?}"),
-                };
-                let frame = serde_json::to_string(&WireFrame::Response { id, res }).unwrap();
-                if write.write_all(format!("{frame}\n").as_bytes()).is_err() {
-                    break;
-                }
-            }
-        }
-        heard
-    });
-
-    let env_for = |extra: &[(&str, &str)]| {
-        let mut pairs = vec![
-            ("HOME", tmp.path().to_string_lossy().into_owned()),
-            ("CONSENSFLOW4_HOME", tmp.path().to_string_lossy().into_owned()),
-            ("CF4_SOCKET", socket.to_string_lossy().into_owned()),
-        ];
-        for (k, v) in extra {
-            pairs.push((k, (*v).to_owned()));
-        }
-        let borrowed: Vec<(&str, &str)> = pairs.iter().map(|(k, v)| (*k, v.as_str())).collect();
-        Env::from_pairs(borrowed)
-    };
-
-    let run = |args: &[&str], extra: &[(&str, &str)], stdin_text: &str| -> (u8, String, String) {
-        let env = env_for(extra);
-        let args: Vec<String> = args.iter().map(|s| (*s).to_owned()).collect();
-        let mut input = Cursor::new(stdin_text.as_bytes());
-        let (mut out, mut err) = (Vec::new(), Vec::new());
-        let code = cf4::run(&args, &env, tmp.path(), &mut input, &mut out, &mut err);
-        (code, String::from_utf8(out).unwrap(), String::from_utf8(err).unwrap())
-    };
-
-    // 5a. CLI `browser open` & `browser diagnose` refused locally with HOST_UNSUPPORTED.
-    for args in [
-        &["browser", "open", "http://127.0.0.1:3000", "--json"][..],
-        &["browser", "diagnose", "lighthouse", "--url", "http://127.0.0.1:3000", "--json"],
-    ] {
-        let (code, _, err) = run(args, &[], "");
-        assert_eq!(code, 1, "{args:?}: {err}");
-        let parsed: Value = serde_json::from_str(&err).unwrap();
-        assert_eq!(parsed["error"]["code"], "HOST_UNSUPPORTED", "{parsed}");
-    }
-
-    // 5b. `cf4 mcp` with `CF4_BROWSER_USE=consensflow` refused locally with HOST_UNSUPPORTED.
-    let mcp_in = format!(
-        "{}\n{}\n",
-        tool_call(1, "browser", json!({ "action": "inspect" })),
-        tool_call(2, "browser", json!({ "action": "diagnose", "diagnosticKind": "internalTraceMetrics" })),
-    );
-    let (code, out, err) = run(
-        &["mcp"],
-        &[("CF4_MEMBER", "rg-test"), ("CF4_ROLE", "worker"), ("CF4_BROWSER_USE", "consensflow")],
-        &mcp_in,
-    );
-    assert_eq!(code, 0, "{err}");
-    let answers: Vec<Value> = out.lines().map(|l| serde_json::from_str(l).unwrap()).collect();
-    assert_eq!(answers.len(), 2);
-    for a in &answers {
-        assert_eq!(a["result"]["isError"], true, "{a}");
-        assert_eq!(a["result"]["_meta"]["errorCode"], "HOST_UNSUPPORTED", "{a}");
-    }
-
-    // 5c. `cf4 mcp member` with `CF4_BROWSER_USE=consensflow` refused locally with HOST_UNSUPPORTED.
-    let member_in =
-        format!("{}\n{}\n{}\n", initialize(1), initialized(), tool_call(2, "browser", json!({ "action": "inspect" })),);
-    let (code, out, err) = run(
-        &["mcp", "member"],
-        &[("CF4_MEMBER", "rg-test"), ("CF4_ROLE", "worker"), ("CF4_BROWSER_USE", "consensflow")],
-        &member_in,
-    );
-    assert_eq!(code, 0, "{err}");
-    let member_answers: Vec<Value> = out.lines().map(|l| serde_json::from_str(l).unwrap()).collect();
-    let call_res = member_answers.iter().find(|a| a["id"] == 2).unwrap();
-    assert_eq!(call_res["result"]["isError"], true, "{call_res}");
-    assert_eq!(call_res["result"]["_meta"]["errorCode"], "HOST_UNSUPPORTED", "{call_res}");
-
-    // Shut down older host and verify ZERO Board requests were ever transmitted!
-    let mut end = UnixStream::connect(&socket).unwrap();
-    end.write_all(b"END\n").unwrap();
-    drop(end);
-    let heard = serving.join().unwrap();
-    assert!(
-        !heard.iter().any(|req| matches!(req, HostRequest::Board { .. })),
-        "older host received unexpected Board frame: {heard:?}"
-    );
-}
-
-// ---------------------------------------------------------------------------------------------
-// 6. requestLogin: an immediate answer, one pending request the owner sees and resolves by
+// 5. requestLogin: an immediate answer, one pending request the owner sees and resolves by
 //    signing in, and a board note to the requester; a blind task is refused by the host.
 // ---------------------------------------------------------------------------------------------
 

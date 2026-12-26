@@ -26,7 +26,7 @@ pub fn commands(role: MemberRole) -> Vec<Command> {
 
 /// Canonical ordered command list visible to `role`, appending the `browser` command strictly when
 /// `browser_enabled` is `true`.
-pub fn commands_for(role: MemberRole, browser_enabled: bool) -> Vec<Command> {
+pub(crate) fn commands_for(role: MemberRole, browser_enabled: bool) -> Vec<Command> {
     commands_for_capabilities(role, browser_enabled, false)
 }
 
@@ -295,13 +295,15 @@ fn consensus_commands(place: BriefRole) -> Vec<Command> {
 }
 
 /// Renders `{commands}` strictly for `channel` (never mixing CLI and MCP in the same brief).
-pub fn render_commands(role: MemberRole, channel: Channel) -> String {
+#[cfg(test)]
+pub(crate) fn render_commands(role: MemberRole, channel: Channel) -> String {
     render_commands_for_capabilities(role, channel, false, false)
 }
 
 /// Renders `{commands}` strictly for `channel`, appending the `browser` command strictly when
 /// `browser_enabled` is `true`.
-pub fn render_commands_for(role: MemberRole, channel: Channel, browser_enabled: bool) -> String {
+#[cfg(test)]
+pub(crate) fn render_commands_for(role: MemberRole, channel: Channel, browser_enabled: bool) -> String {
     render_commands_for_capabilities(role, channel, browser_enabled, false)
 }
 
@@ -350,7 +352,7 @@ pub(super) fn render_task_commands(
 }
 
 /// Footer under a message written by the user (CLI default).
-pub const FROM_THE_PERSON: &str =
+pub(crate) const FROM_THE_PERSON: &str =
     "The user sent this message directly. Act on it now. Reply with: cf4 say person \"<text>\".";
 
 /// Channel-aware footer under a note from the user (`ARCH-18`).

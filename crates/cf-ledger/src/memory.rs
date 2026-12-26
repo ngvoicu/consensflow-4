@@ -413,7 +413,7 @@ impl Ledger {
     /// Stamps `source_cancelled = 1` on every `project_memory` row citing `task_id` so deleting a
     /// cancelled task (`ON DELETE SET NULL`) can never resurrect its memory entries into default
     /// search (`[OE-10]`).
-    pub fn memory_mark_source_cancelled(&self, task_id: i64) -> Result<(), LedgerError> {
+    pub(crate) fn memory_mark_source_cancelled(&self, task_id: i64) -> Result<(), LedgerError> {
         self.exec("UPDATE project_memory SET source_cancelled = 1 WHERE source_task_id = ?1", [task_id])
     }
 

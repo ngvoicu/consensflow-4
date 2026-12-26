@@ -3,12 +3,6 @@ use crate::desktop::board_bridge::desktop_needs_peer_pid;
 use cf_proto::HostErrorCode as Code;
 use member_link::route;
 
-/// Whether a call only looks. A call that only looks changes nothing on the board and announces
-/// nothing (a history told copies what was said first: `crate::said`).
-fn only_looks(call: &BoardCall) -> bool {
-    call.is_read_only()
-}
-
 /// Whether a call is a pure SQLite board mutation (no pane spawn/kill I/O) so its
 /// `operation_receipts` row can commit inside the exact same SQLite transaction (`ARCH-08`).
 fn is_pure_ledger_mutation(call: &BoardCall) -> bool {
@@ -423,7 +417,7 @@ impl BoardRuntime {
         op_id: Option<&str>,
         call: &BoardCall,
     ) -> Option<(String, String, String)> {
-        if only_looks(call) || matches!(call, BoardCall::BrowserRun { .. } | BoardCall::BrowserDiagnose { .. }) {
+        if call.is_read_only() || matches!(call, BoardCall::BrowserRun { .. } | BoardCall::BrowserDiagnose { .. }) {
             return None;
         }
         let id = op_id.filter(|id| !id.is_empty())?;
@@ -608,59 +602,6 @@ impl BoardRuntime {
 
     // Calls
 
-    /// Decodes a persisted `operation_receipts.reply_json` into [`BoardReply`].
-    ///
-    /// For backward compatibility with pre-`[OE-09]` (`alpha.34`) receipts whose nested `task`
-    /// recorded the now-removed `slotWait: { "reason": "rulesConflict" }`, strips only that
-    /// obsolete `slotWait` marker during receipt replay without reviving `SlotWait::RulesConflict`
-    /// on the live wire protocol.
-    fn decode_receipt_reply(raw: &str) -> Result<BoardReply, serde_json::Error> {
-        let first_err = match serde_json::from_str::<BoardReply>(raw) {
-            Ok(reply) => return Ok(reply),
-            Err(err) => err,
-        };
-        let Ok(mut val) = serde_json::from_str::<serde_json::Value>(raw) else {
-            return Err(first_err);
-        };
-        let strip_obsolete_wait = |task: &mut serde_json::Map<String, serde_json::Value>| -> bool {
-            let is_rules_conflict = task
-                .get("slotWait")
-                .and_then(serde_json::Value::as_object)
-                .and_then(|w| w.get("reason"))
-                .and_then(serde_json::Value::as_str)
-                == Some("rulesConflict");
-            if is_rules_conflict {
-                task.remove("slotWait");
-                true
-            } else {
-                false
-            }
-        };
-        let mut normalized = false;
-        if let Some(obj) = val.as_object_mut() {
-            if let Some(task) = obj.get_mut("task").and_then(serde_json::Value::as_object_mut) {
-                normalized |= strip_obsolete_wait(task);
-            }
-            if let Some(tasks) = obj
-                .get_mut("board")
-                .and_then(serde_json::Value::as_object_mut)
-                .and_then(|b| b.get_mut("tasks"))
-                .and_then(serde_json::Value::as_array_mut)
-            {
-                for entry in tasks {
-                    if let Some(task) = entry.as_object_mut() {
-                        normalized |= strip_obsolete_wait(task);
-                    }
-                }
-            }
-        }
-        if normalized {
-            serde_json::from_value(val).map_err(|_| first_err)
-        } else {
-            Err(first_err)
-        }
-    }
-
     pub(super) fn replay_receipt(
         &self,
         scope: &str,
@@ -678,7 +619,7 @@ impl BoardRuntime {
         if receipt.pending_stage.is_some() {
             return Err(still_under_way(op_id));
         }
-        let reply = Self::decode_receipt_reply(&receipt.reply_json)
+        let reply = serde_json::from_str(&receipt.reply_json)
             .map_err(|e| BoardError::Refused(format!("corrupt operation receipt for {op_id:?}: {e}")))?;
         Ok(Some(reply))
     }
@@ -1099,7 +1040,7 @@ impl BoardRuntime {
             // OS-verified peer PID. No call on this path has one (`BCU-09`).
             return Err(desktop_needs_peer_pid());
         }
-        let looks = only_looks(&call);
+        let looks = call.is_read_only();
         let is_explicit_task_read = matches!(call, BoardCall::Show { .. } | BoardCall::TaskShow { .. });
         let mutating_memory = matches!(call, BoardCall::MemorySave { .. } | BoardCall::MemoryWithdraw { .. });
         let is_memory_call = matches!(

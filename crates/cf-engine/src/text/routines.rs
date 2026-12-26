@@ -7,7 +7,7 @@ use super::ConsensusReplyText;
 
 /// What a Counsel, or the Coordinator, answers where a run found nothing worth telling. Kept with the
 /// run, and not brought to the user.
-pub const NOTHING_TO_REPORT: &str = "Nothing to report";
+pub(crate) const NOTHING_TO_REPORT: &str = "Nothing to report";
 
 /// What holds for every question of a routine's round.
 pub(super) const UNATTENDED: &str = "- Nobody is at your terminal. Ask the user nothing, and use no question tool \
@@ -26,19 +26,24 @@ pub(super) fn routine_instructions() -> String {
 }
 
 /// Whether `reply` says there is nothing to tell, and nothing beside it.
-pub fn is_nothing_to_report(reply: &str) -> bool {
+pub(crate) fn is_nothing_to_report(reply: &str) -> bool {
     let reply = reply.trim();
     reply.strip_suffix('.').unwrap_or(reply).trim_end().eq_ignore_ascii_case(NOTHING_TO_REPORT)
 }
 
 /// The Coordinator's synthesis of a run, as the user is brought it. `note`: what went otherwise.
-pub fn routine_synthesis_body(name: &str, round: u32, synthesis: &str, note: Option<&str>) -> String {
+pub(crate) fn routine_synthesis_body(name: &str, round: u32, synthesis: &str, note: Option<&str>) -> String {
     let all = format!("Every report: cf4 consensus show {round}");
     routine_message(name, round, "the synthesis", [note, Some(synthesis), Some(&all)].into_iter().flatten())
 }
 
 /// What the Counsels of a run reported, as the user is brought it: as they wrote it, in one message.
-pub fn routine_reports_body(name: &str, round: u32, reports: &[ConsensusReplyText<'_>], note: Option<&str>) -> String {
+pub(crate) fn routine_reports_body(
+    name: &str,
+    round: u32,
+    reports: &[ConsensusReplyText<'_>],
+    note: Option<&str>,
+) -> String {
     let what = match reports.len() {
         0 => "nobody replied",
         1 => "the report",
@@ -74,7 +79,7 @@ pub fn routine_members(members: &[String]) -> String {
 /// A routine the Counsel `author` drafted, as the user is brought it. Its first line keeps one form for a
 /// routine with a schedule and one for a routine on demand, by which the app can tell a draft and its
 /// routine.
-pub fn routine_draft_body(id: i64, author: &str, routine: &RoutineSpec) -> String {
+pub(crate) fn routine_draft_body(id: i64, author: &str, routine: &RoutineSpec) -> String {
     let together = if routine.coordinated { ", coordinated by the Consensus Coordinator" } else { "" };
     let (stands, by_hand) = if routine.schedule.is_on_demand() {
         ("on demand, runs only when you press Run now", " (runs only when you press Run now)")

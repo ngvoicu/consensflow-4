@@ -140,7 +140,7 @@ impl UnsentInput {
     /// asked: nothing of them is text in the draft, and no Enter among them sends it. Where
     /// a sequence or a paste begins and ends is followed all the same, since the next keys
     /// for the prompt are read by it.
-    pub fn feed_elsewhere(&mut self, bytes: &[u8]) {
+    pub(crate) fn feed_elsewhere(&mut self, bytes: &[u8]) {
         self.take(bytes, false);
     }
 
@@ -409,20 +409,20 @@ impl UnsentInput {
     /// sent since this was last asked. Every harness takes such a line for a command of its
     /// own, and some of those open a screen (a list of sessions or models, its settings) that
     /// reports nothing. A path (`/Users/a/shot.png`) is a message.
-    pub fn take_command_sent(&mut self) -> bool {
+    pub(crate) fn take_command_sent(&mut self) -> bool {
         std::mem::take(&mut self.command_sent)
     }
 
     /// Whether a genuine Enter key (plain `\r` or Kitty `\x1b[13u` / `\x1b[13;1u`, outside
     /// bracketed paste and not embedded in a multi-byte paste) was sent since last checked (`ARCH-26`).
-    pub fn take_enter_sent(&mut self) -> bool {
+    pub(crate) fn take_enter_sent(&mut self) -> bool {
         std::mem::take(&mut self.enter_sent)
     }
 
     /// Whether an Enter sent something the person wrote, or an earlier line of theirs, since this was
     /// last asked. One in an empty prompt sends nothing, and one on a line of the board's nothing of
     /// theirs.
-    pub fn take_text_sent(&mut self) -> bool {
+    pub(crate) fn take_text_sent(&mut self) -> bool {
         std::mem::take(&mut self.text_sent)
     }
 }

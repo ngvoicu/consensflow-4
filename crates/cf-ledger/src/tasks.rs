@@ -211,18 +211,6 @@ impl Ledger {
         )
     }
 
-    /// The first task in a member's own line, kept from a store of the time a member held one
-    /// task at a time.
-    pub fn next_in_line(&self, member_id: i64) -> Result<Option<Task>, LedgerError> {
-        self.one(
-            &format!(
-                "SELECT {TASK_COLS} FROM tasks WHERE state = 'lined' AND assignee = ?1 ORDER BY lined_seq, id LIMIT 1"
-            ),
-            [member_id],
-            task_row,
-        )
-    }
-
     /// All tasks waiting in a member's own line, in FIFO order (`lined_seq, id`).
     pub fn lined_for(&self, member_id: i64) -> Result<Vec<Task>, LedgerError> {
         self.many(
@@ -257,28 +245,6 @@ impl Ledger {
                 route.map(|route| route.tier.word()),
                 route.and_then(|route| route.asked).map(Tier::word)
             ],
-        )
-    }
-
-    /// How many tasks a member was given, ever: those it holds or held, and those first given to
-    /// it.
-    pub fn tasks_taken_by(&self, member_id: i64) -> Result<i64, LedgerError> {
-        Ok(self
-            .conn()
-            .prepare_cached("SELECT COUNT(*) FROM tasks WHERE assignee = ?1 OR first_given_to = ?1")?
-            .query_row([member_id], |row| row.get(0))?)
-    }
-
-    /// The tasks a member gave that are open: given out, and not accepted.
-    pub fn open_tasks_given_by(&self, member_id: i64) -> Result<Vec<Task>, LedgerError> {
-        self.many(
-            &format!(
-                "SELECT {TASK_COLS} FROM tasks
-                 WHERE given_by = ?1 AND assignee IS NOT NULL AND assignee != ?1
-                   AND state NOT IN ('backlog', 'finished', 'cancelled') ORDER BY id"
-            ),
-            [member_id],
-            task_row,
         )
     }
 
@@ -477,7 +443,8 @@ impl Ledger {
 
     /// Every move a pass still has to settle, oldest first (`QM-05`): each "After turn" request,
     /// and each stage whose stop is bound and neither moved nor blocked yet.
-    pub fn manual_moves_unsettled(&self) -> Result<Vec<PendingHandoff>, LedgerError> {
+    #[cfg(test)]
+    pub(crate) fn manual_moves_unsettled(&self) -> Result<Vec<PendingHandoff>, LedgerError> {
         self.many(
             &format!(
                 "SELECT {HANDOFF_COLS} FROM pending_handoffs WHERE NOT blocked
@@ -491,7 +458,8 @@ impl Ledger {
 
     /// A manual "After turn" request whose bound run's end is proven (a host's orderly close
     /// ended it): it becomes that stop's stage, to be finished with that proof (`QM-05`).
-    pub fn pending_after_turn_begin(&self, task: i64, stage: i64) -> Result<(), LedgerError> {
+    #[cfg(test)]
+    pub(crate) fn pending_after_turn_begin(&self, task: i64, stage: i64) -> Result<(), LedgerError> {
         if self.conn().execute(
             "UPDATE pending_handoffs SET after_turn = 0
              WHERE task_id = ?1 AND stage_id = ?2 AND after_turn AND NOT blocked AND EXISTS (

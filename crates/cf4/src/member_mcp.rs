@@ -948,11 +948,8 @@ mod tests {
     }
 
     #[test]
-    fn member_mcp_sends_only_plain_tasks_to_a_host_without_task_spec_links() {
-        let host = FakeHost::new(vec![Conn {
-            advertises: &[MEMBER_MCP_CAPABILITY, cf_proto::NATIVE_SPECS_CAPABILITY],
-            ..YES_TO_ALL
-        }]);
+    fn member_mcp_sends_a_task_with_the_specs_it_names_and_an_empty_list_as_none() {
+        let host = FakeHost::new(vec![YES_TO_ALL]);
         let env = launch(&host, &[("CF4_ROLE", Some("chief".into()))]);
         let (code, answers, err) = member_mcp(
             &env,
@@ -964,7 +961,7 @@ mod tests {
             ],
         );
         assert_eq!((code, err.as_str()), (0, ""));
-        assert_eq!(failed(&answers, 2).0, CatalogError::HOST_UNSUPPORTED);
+        went(&answers, 2);
         went(&answers, 3);
         let calls: Vec<_> = host
             .heard()
@@ -974,16 +971,19 @@ mod tests {
                 _ => None,
             })
             .collect();
-        assert!(matches!(&calls[..], [BoardCall::TaskNew { title, specs: None, .. }] if title == "Plain"), "{calls:?}");
+        assert!(
+            matches!(
+                &calls[..],
+                [BoardCall::TaskNew { specs: Some(named), .. }, BoardCall::TaskNew { specs: None, .. }]
+                    if named == &["release"]
+            ),
+            "{calls:?}"
+        );
     }
 
     #[test]
     fn member_spec_get_keeps_each_view_local_to_its_call() {
-        let host = FakeHost::new(vec![Conn {
-            advertises: &[MEMBER_MCP_CAPABILITY, cf_proto::NATIVE_SPECS_CAPABILITY],
-            board: Answer::Spec,
-            ..YES_TO_ALL
-        }]);
+        let host = FakeHost::new(vec![Conn { board: Answer::Spec, ..YES_TO_ALL }]);
         let (code, answers, err) = member_mcp(
             &launch(&host, &[]),
             &[
@@ -1725,14 +1725,13 @@ mod tests {
     }
 
     #[test]
-    fn browser_use_env_controls_single_browser_tool_and_capability_gate_in_member_mcp() {
-        const MEMBER_AND_BROWSER: &[&str] = &[MEMBER_MCP_CAPABILITY, cf_proto::BROWSER_USE_CAPABILITY];
+    fn browser_use_env_controls_a_single_browser_tool_in_member_mcp() {
         let inspect = tool(3, "browser", json!({ "action": "inspect" }));
         let lines = [initialize(1), initialized(), list(2), inspect];
 
         // 1. Default (`CF4_BROWSER_USE` unset) & explicit `native`: hidden and refused unsent.
         for val in [None, Some(OsString::from("native"))] {
-            let host = FakeHost::new(vec![Conn { advertises: MEMBER_AND_BROWSER, ..YES_TO_ALL }]);
+            let host = FakeHost::new(vec![YES_TO_ALL]);
             let env = launch(&host, &[("CF4_BROWSER_USE", val.clone())]);
             let (code, answers, err) = member_mcp(&env, &lines);
             assert_eq!((code, err.as_str()), (0, ""));
@@ -1747,25 +1746,9 @@ mod tests {
             no_board_frame(&host.heard());
         }
 
-        // 2. Worker with `CF4_BROWSER_USE=consensflow` on older host lacking `browser-use`:
-        //    listed, then refused locally with HOST_UNSUPPORTED before sending any board frame.
-        let host = FakeHost::new(vec![YES_TO_ALL]);
-        let env = launch(&host, &[("CF4_BROWSER_USE", Some("consensflow".into()))]);
-        let (code, answers, err) = member_mcp(&env, &lines);
-        assert_eq!((code, err.as_str()), (0, ""));
-        let names: Vec<&str> = by_id(&answers, 2)["result"]["tools"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|t| t["name"].as_str().unwrap())
-            .collect();
-        assert_eq!(names.iter().filter(|n| n.contains("browser")).count(), 1, "{names:?}");
-        assert_eq!(failed(&answers, 3).0, CatalogError::HOST_UNSUPPORTED);
-        no_board_frame(&host.heard());
-
-        // 3. `CF4_BROWSER_USE=consensflow` on host advertising `browser-use`: sent, for Counsel too.
+        // 2. `CF4_BROWSER_USE=consensflow`: one tool, sent, for Counsel too.
         for role in ["worker", "counsel"] {
-            let host = FakeHost::new(vec![Conn { advertises: MEMBER_AND_BROWSER, ..YES_TO_ALL }]);
+            let host = FakeHost::new(vec![YES_TO_ALL]);
             let env =
                 launch(&host, &[("CF4_ROLE", Some(role.into())), ("CF4_BROWSER_USE", Some("consensflow".into()))]);
             let (code, answers, err) = member_mcp(&env, &lines);
@@ -1790,9 +1773,8 @@ mod tests {
         tools.iter().map(|tool| tool["name"].as_str().unwrap().to_owned()).collect()
     }
 
-    const MEMBER_AND_DESKTOP: &[&str] = &[MEMBER_MCP_CAPABILITY, cf_proto::COMPUTER_USE_CAPABILITY];
-    /// A desktop call's own connection: a host that advertises Computer Use and answers its call.
-    const DESKTOP: Conn = Conn { advertises: MEMBER_AND_DESKTOP, ..YES_TO_ALL };
+    /// A desktop call's own connection: a host that answers its call.
+    const DESKTOP: Conn = YES_TO_ALL;
 
     fn desktop(id: i64, op: &str) -> Value {
         tool(id, "desktop", json!({ "op": op }))
@@ -1807,7 +1789,7 @@ mod tests {
         for (role, value) in
             [("worker", None), ("worker", Some("0")), ("worker", Some("1")), ("worker", Some("native"))]
         {
-            let host = FakeHost::new(vec![Conn { advertises: MEMBER_AND_DESKTOP, ..YES_TO_ALL }]);
+            let host = FakeHost::new(vec![YES_TO_ALL]);
             let env =
                 launch(&host, &[("CF4_ROLE", Some(role.into())), ("CF4_COMPUTER_USE", value.map(OsString::from))]);
             let (code, answers, err) = member_mcp(&env, &lines);
@@ -1833,16 +1815,15 @@ mod tests {
 
     /// `eval-bcu-05`: a desktop call never goes on the member's bound connection, whose host
     /// refuses it there. Each goes on an unbound connection of its own, greeted by a name of its
-    /// own (never the one the host keeps for the bound line), with the pass and no `op_id`, on a
-    /// host that advertises Computer Use; the bound connection carries on with every other call.
-    /// A desktop action not done is an error to the member.
+    /// own (never the one the host keeps for the bound line), with the pass and no `op_id`; the
+    /// bound connection carries on with every other call. A desktop action not done is an error to
+    /// the member.
     #[test]
     fn desktop_calls_go_on_an_unbound_connection_of_their_own() {
         let env_on = |host: &FakeHost| launch(host, &[("CF4_COMPUTER_USE", Some("consensflow".into()))]);
         let list_apps = || BoardCall::DesktopRun { op: cf_proto::DesktopOp::ListApps };
         let unsent = |call: BoardCall| Frame::Board { call, session: None, op_id: false };
 
-        // The bound host advertises no Computer Use: each desktop connection's own hello decides.
         let host = FakeHost::new(vec![healthy(7), DESKTOP, DESKTOP, DESKTOP]);
         let lines =
             [initialize(1), initialized(), desktop(2, "status"), inbox(3), desktop(4, "listApps"), desktop(5, "done")];
@@ -1880,14 +1861,6 @@ mod tests {
         let (code, text) = failed(&answers, 2);
         assert_eq!(code, CatalogError::BOARD_REFUSED, "{text}");
         assert!(text.contains("Desktop · Studio") && text.contains("busy"), "{text}");
-
-        // A desktop connection whose host does not advertise Computer Use is asked nothing.
-        let host = FakeHost::new(vec![healthy(7), YES_TO_ALL]);
-        let (_, answers, _) = member_mcp(&env_on(&host), &[initialize(1), initialized(), desktop(2, "status")]);
-        assert_eq!(failed(&answers, 2).0, CatalogError::HOST_UNSUPPORTED);
-        let heard = host.heard();
-        no_board_frame(&heard);
-        assert_eq!(greeted_as(&heard), [(0, CLIENT_NAME.to_owned()), (1, DESKTOP_CLIENT_NAME.to_owned())]);
     }
 
     /// `m-8191`: what the host says waits stands after a tool's own words, on the bound connection

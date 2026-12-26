@@ -76,7 +76,7 @@ pub const SAID_MOST: usize = 1000;
 
 /// Strips terminal control/escape sequences from `text`, caps length at [`SAID_MOST`], and
 /// returns `None` if nothing remains.
-pub fn said_clean(text: &str) -> Option<String> {
+pub(crate) fn said_clean(text: &str) -> Option<String> {
     let mut plain = String::with_capacity(text.len().min(4 * SAID_MOST));
     let mut chars = text.chars().peekable();
     while let Some(c) = chars.next() {

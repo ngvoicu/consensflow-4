@@ -2530,91 +2530,12 @@ async fn oe11_memory_maintenance_lifecycle_permission_matrix_cli_and_mcp_e2e() {
     host.stop().await;
 }
 
-/// Older hosts accept plain task creation. Memory withdrawal and task spec links require
-/// their own capabilities before any Board request goes over the wire.
-#[tokio::test]
-async fn oe11_capability_gate_refuses_memory_withdraw_and_task_spec_links_locally() {
+/// `cf4 memory withdraw` CLI parse errors MUST NEVER echo canary words on stderr (`T-1636` #1).
+#[test]
+fn oe11_memory_withdraw_parse_errors_never_echo_what_was_typed() {
     use std::io::Cursor;
-    use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader as TokioBufReader};
-    use tokio::net::UnixListener;
 
     let tmp = tempfile::tempdir().unwrap();
-    let home = tmp.path().join("home");
-    let proj = tmp.path().join("proj");
-    std::fs::create_dir_all(&home).unwrap();
-    std::fs::create_dir_all(&proj).unwrap();
-    let sock = home.join("no-memory-host.sock");
-
-    let listener = UnixListener::bind(&sock).unwrap();
-    let server = tokio::spawn(async move {
-        let mut calls = Vec::new();
-        for _ in 0..3 {
-            let (stream, _) = listener.accept().await.unwrap();
-            let (rd, mut wr) = stream.into_split();
-            let mut lines = TokioBufReader::new(rd).lines();
-            while let Ok(Some(line)) = lines.next_line().await {
-                let Ok(cf_host::server::WireFrame::Request { id, req }) = serde_json::from_str(&line) else {
-                    break;
-                };
-                let res = match req {
-                    HostRequest::Hello { .. } => serde_json::from_value(json!({
-                        "kind": "hello",
-                        "protocol_version": cf_proto::PROTOCOL_VERSION,
-                        "min_protocol": cf_proto::PROTOCOL_VERSION,
-                        "max_protocol": cf_proto::PROTOCOL_VERSION,
-                        "host_id": "legacy-host",
-                        "boot_id": "legacy-boot",
-                        "host_version": "4.0.0",
-                        "host_pid": 1,
-                        "capabilities": ["task-outcomes", "task-checks", "native-specs"],
-                    }))
-                    .unwrap(),
-                    HostRequest::Board { call, .. } => {
-                        calls.push(call);
-                        HostResponse::Board { reply: Box::new(BoardReply::Heard), waiting: 0 }
-                    }
-                    other => HostResponse::Error { code: "unknown".to_owned(), message: format!("{other:?}") },
-                };
-                let out = serde_json::to_string(&cf_host::server::WireFrame::Response { id, res }).unwrap() + "\n";
-                if wr.write_all(out.as_bytes()).await.is_err() {
-                    break;
-                }
-            }
-        }
-        calls
-    });
-
-    let env = cf_base::env::Env::from_pairs([
-        ("HOME", home.to_string_lossy().as_ref()),
-        ("CONSENSFLOW4_HOME", home.to_string_lossy().as_ref()),
-        ("CF4_SOCKET", sock.to_string_lossy().as_ref()),
-        ("CF4_PROJECT", "demo"),
-        ("PATH", "/usr/bin:/bin"),
-    ]);
-    tokio::task::spawn_blocking(move || {
-        let run = |args: &[&str]| {
-            let args = args.iter().map(|arg| (*arg).to_owned()).collect::<Vec<_>>();
-            let mut err = Vec::new();
-            let code = cf4::run(&args, &env, &proj, &mut Cursor::new(Vec::new()), &mut Vec::new(), &mut err);
-            (code, String::from_utf8(err).unwrap())
-        };
-        for (args, reason) in [
-            (&["memory", "withdraw", "M-1"][..], "project memory"),
-            (&["task", "new", "Linked", "--spec", "evidence"], "task spec links"),
-        ] {
-            let (code, err) = run(args);
-            assert_eq!(code, 1, "{err}");
-            assert!(err.contains(reason) && err.contains("nothing was sent"), "{err}");
-        }
-        let (code, err) = run(&["task", "new", "Plain"]);
-        assert_eq!(code, 0, "{err}");
-    })
-    .await
-    .unwrap();
-    let calls = within("legacy host requests", server).await.unwrap();
-    assert!(matches!(&calls[..], [BoardCall::TaskNew { title, specs: None, .. }] if title == "Plain"), "{calls:?}");
-
-    // `cf4 memory withdraw` CLI parse errors MUST NEVER echo canary words on stderr (`T-1636` #1).
     const CANARY: &str = "VALUE_CANARY";
     for bad in [
         vec!["memory".to_owned(), "withdraw".to_owned(), "M-7".to_owned(), CANARY.to_owned()],

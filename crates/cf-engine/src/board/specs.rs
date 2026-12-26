@@ -55,43 +55,6 @@ pub struct NativeSpecUpdateInput<'a> {
     pub recheck_seqs: &'a [u32],
 }
 
-/// Produces a strictly allowlisted neutral `--blind` projection of a [`NativeSpecView`]:
-/// preserves ONLY `slug`, `title`, `objective`, neutral criteria `(seq, text)` (with all
-/// acceptance/recheck/timestamp metadata zeroed), and `blind_projected: true`, while clearing
-/// `body_md`, `milestones`, `linked_tasks`, `linked_memory`, lifecycle `status`/`priority`,
-/// timestamps, and all `progress` counters (`m-4662` #3).
-pub fn project_spec_blind(spec: NativeSpecView) -> NativeSpecView {
-    let criteria = spec
-        .criteria
-        .into_iter()
-        .map(|c| SpecCriterionView {
-            seq: c.seq,
-            text: c.text,
-            accepted: false,
-            accepted_by: None,
-            accepted_at_ms: None,
-            needs_recheck: false,
-            updated_at_ms: 0,
-        })
-        .collect();
-    NativeSpecView {
-        slug: spec.slug,
-        title: spec.title,
-        status: NativeSpecStatus::Active,
-        priority: NativeSpecPriority::Medium,
-        objective: spec.objective,
-        body_md: String::new(),
-        milestones: Vec::new(),
-        criteria,
-        linked_tasks: Vec::new(),
-        linked_memory: Vec::new(),
-        progress: SpecProgressView::default(),
-        created_at_ms: 0,
-        updated_at_ms: 0,
-        blind_projected: true,
-    }
-}
-
 fn require_spec_writer(caller: &Caller) -> Result<(), BoardError> {
     match caller {
         Caller::Person => Ok(()),
@@ -462,7 +425,7 @@ fn add_portable_warnings(
 }
 
 /// UTF-8 byte budget for the entire context attached to one task delivery.
-pub const TASK_SPEC_CONTEXT_MAX_BYTES: usize = 2_560;
+pub(crate) const TASK_SPEC_CONTEXT_MAX_BYTES: usize = 2_560;
 const PROJECT_MEMORY_CONTEXT_MAX_ENTRIES: usize = 8;
 const PROJECT_MEMORY_CONTEXT_MAX_BYTES: usize = 1_536;
 

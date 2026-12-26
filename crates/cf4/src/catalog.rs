@@ -259,6 +259,19 @@ pub struct Operation {
     pub visibility: Visibility,
 }
 
+impl Operation {
+    /// Whether `seat` is offered it: by its role, and `browser` and `desktop` only where the
+    /// session has them.
+    fn is_offered(&self, seat: BriefRole, browser_use: bool, computer_use: bool) -> bool {
+        self.visibility.allows(seat)
+            && match self.mcp_name {
+                "browser" => browser_use,
+                "desktop" => computer_use,
+                _ => true,
+            }
+    }
+}
+
 /// All member-facing board operations, in canonical display order.
 pub const OPERATIONS: &[Operation] = &[
     Operation { mcp_name: "inbox_read", cli_verb: &["inbox"], visibility: Visibility::All },
@@ -332,12 +345,6 @@ pub const OPERATIONS: &[Operation] = &[
     Operation { mcp_name: "desktop", cli_verb: &["desktop"], visibility: Visibility::All },
 ];
 
-/// Returns every operation visible to `role`, including the single `browser` tool ONLY when
-/// `browser_use` is `true` (with `desktop` disabled).
-pub fn operations_for_with(role: impl Into<BriefRole>, browser_use: bool) -> Vec<Operation> {
-    operations_for_capabilities(role, browser_use, false)
-}
-
 /// Returns every operation visible to `role`, including `browser` and/or `desktop` ONLY when
 /// enabled.
 pub fn operations_for_capabilities(
@@ -346,15 +353,7 @@ pub fn operations_for_capabilities(
     computer_use: bool,
 ) -> Vec<Operation> {
     let role = role.into();
-    OPERATIONS
-        .iter()
-        .copied()
-        .filter(|op| {
-            op.visibility.allows(role)
-                && (op.mcp_name != "browser" || browser_use)
-                && (op.mcp_name != "desktop" || computer_use)
-        })
-        .collect()
+    OPERATIONS.iter().copied().filter(|op| op.is_offered(role, browser_use, computer_use)).collect()
 }
 
 /// Returns the MCP tool names visible to `role`, in canonical order (excluding conditional
@@ -835,6 +834,41 @@ pub fn call_for_capabilities(
     tool_call_for(role, browser_use, computer_use, name, arguments).map(|request| request.call)
 }
 
+/// Reads the field `key` of `fields` with `read`; `null` is as left out. A value it cannot read is
+/// refused in the words `wrong` has for it.
+fn read_field<T>(
+    fields: &Value,
+    key: &str,
+    read: impl Fn(&Value) -> Option<T>,
+    wrong: impl Fn(&Value) -> String,
+) -> Result<Option<T>, CatalogError> {
+    match fields.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(value) => {
+            read(value).map(Some).ok_or_else(|| CatalogError::new(CatalogError::INVALID_ARGUMENT, wrong(value)))
+        }
+    }
+}
+
+fn text_of(value: &Value) -> Option<String> {
+    value.as_str().map(str::to_owned)
+}
+
+fn positive_of(value: &Value) -> Option<u32> {
+    value.as_u64().and_then(|n| u32::try_from(n).ok()).filter(|n| *n > 0)
+}
+
+fn json_type_name(value: &Value) -> &'static str {
+    match value {
+        Value::Null => "null",
+        Value::Bool(_) => "boolean",
+        Value::Number(_) => "number",
+        Value::String(_) => "string",
+        Value::Array(_) => "array",
+        Value::Object(_) => "object",
+    }
+}
+
 /// Only `call` travels to the board. The client keeps the requested view for its reply.
 pub struct ToolCall {
     pub call: BoardCall,
@@ -850,12 +884,7 @@ pub(crate) fn tool_call_for(
 ) -> Result<ToolCall, CatalogError> {
     let seat = role.into();
     let role = seat.role();
-    let offered = OPERATIONS.iter().any(|op| {
-        op.mcp_name == name
-            && op.visibility.allows(seat)
-            && (op.mcp_name != "browser" || browser_use)
-            && (op.mcp_name != "desktop" || computer_use)
-    });
+    let offered = OPERATIONS.iter().any(|op| op.mcp_name == name && op.is_offered(seat, browser_use, computer_use));
     if !offered {
         if name == "browser" {
             return Err(CatalogError::new(
@@ -874,45 +903,25 @@ pub(crate) fn tool_call_for(
             format!("the board has no tool named {name} for this team member"),
         ));
     }
-    let need = |key: &str| match arguments.get(key) {
-        None | Some(Value::Null) => {
-            Err(CatalogError::new(CatalogError::MISSING_ARGUMENT, format!("{name} needs {key}")))
-        }
-        Some(Value::String(text)) => Ok(text.clone()),
-        Some(other) => Err(CatalogError::new(
-            CatalogError::INVALID_ARGUMENT,
-            format!("{name}'s {key} must be a string; got {other}. Nothing was done."),
-        )),
+    let missing = |key: &str| CatalogError::new(CatalogError::MISSING_ARGUMENT, format!("{name} needs {key}"));
+    let need = |key: &str| {
+        let not_text = |other: &Value| format!("{name}'s {key} must be a string; got {other}. Nothing was done.");
+        read_field(arguments, key, text_of, not_text)?.ok_or_else(|| missing(key))
     };
-    let may = |key: &str| match arguments.get(key) {
-        None | Some(Value::Null) => Ok(None),
-        Some(Value::String(text)) => Ok(Some(text.clone())),
-        Some(other) => Err(CatalogError::new(
-            CatalogError::INVALID_ARGUMENT,
-            format!("{name}'s {key} is given as text, in quotes; it was given as {other}. Nothing was done."),
-        )),
+    let may = |key: &str| {
+        read_field(arguments, key, text_of, |other| {
+            format!("{name}'s {key} is given as text, in quotes; it was given as {other}. Nothing was done.")
+        })
     };
-    let may_bool = |key: &str| match arguments.get(key) {
-        None | Some(Value::Null) => Ok(false),
-        Some(Value::Bool(flag)) => Ok(*flag),
-        Some(other) => Err(CatalogError::new(
-            CatalogError::INVALID_ARGUMENT,
-            format!("{name}'s {key} must be a boolean; got {other}. Nothing was done."),
-        )),
+    let may_bool = |key: &str| {
+        let not_bool = |other: &Value| format!("{name}'s {key} must be a boolean; got {other}. Nothing was done.");
+        read_field(arguments, key, Value::as_bool, not_bool).map(Option::unwrap_or_default)
     };
-    let may_positive = |key: &str, suffix: &str| match arguments.get(key) {
-        None | Some(Value::Null) => Ok(None),
-        Some(Value::Number(num)) => match num.as_u64().and_then(|n| u32::try_from(n).ok()).filter(|n| *n > 0) {
-            Some(n) => Ok(Some(n)),
-            None => Err(CatalogError::new(
-                CatalogError::INVALID_ARGUMENT,
-                format!("{name}'s {key} must be a positive integer{suffix}; got {num}."),
-            )),
-        },
-        Some(other) => Err(CatalogError::new(
-            CatalogError::INVALID_ARGUMENT,
-            format!("{name}'s {key} must be a positive integer; got {other}."),
-        )),
+    let may_positive = |key: &str, hint: &str| {
+        read_field(arguments, key, positive_of, |other| {
+            let hint = if other.is_number() { hint } else { "" };
+            format!("{name}'s {key} must be a positive integer{hint}; got {other}.")
+        })
     };
     let may_page = |key: &str| may_positive(key, " (1 is the most recent)");
     let may_pos_u32 = |key: &str| may_positive(key, "");
@@ -976,53 +985,24 @@ pub(crate) fn tool_call_for(
             })
             .transpose()
     };
-    let json_type_name = |val: &Value| match val {
-        Value::Null => "null",
-        Value::Bool(_) => "boolean",
-        Value::Number(_) => "number",
-        Value::String(_) => "string",
-        Value::Array(_) => "array",
-        Value::Object(_) => "object",
+    // The `_no_echo` readers name a wrong value's type alone, never the value.
+    let may_no_echo = |key: &str| {
+        read_field(arguments, key, text_of, |other| {
+            format!("{name}'s {key} must be a string; got {}. Nothing was done.", json_type_name(other))
+        })
     };
-    let need_no_echo = |key: &str| match arguments.get(key) {
-        None | Some(Value::Null) => {
-            Err(CatalogError::new(CatalogError::MISSING_ARGUMENT, format!("{name} needs {key}")))
-        }
-        Some(Value::String(text)) => Ok(text.clone()),
-        Some(other) => Err(CatalogError::new(
-            CatalogError::INVALID_ARGUMENT,
-            format!("{name}'s {key} must be a string; got {}. Nothing was done.", json_type_name(other)),
-        )),
+    let need_no_echo = |key: &str| may_no_echo(key)?.ok_or_else(|| missing(key));
+    let may_bool_no_echo = |key: &str| {
+        read_field(arguments, key, Value::as_bool, |other| {
+            format!("{name}'s {key} must be a boolean; got {}. Nothing was done.", json_type_name(other))
+        })
+        .map(Option::unwrap_or_default)
     };
-    let may_no_echo = |key: &str| match arguments.get(key) {
-        None | Some(Value::Null) => Ok(None),
-        Some(Value::String(text)) => Ok(Some(text.clone())),
-        Some(other) => Err(CatalogError::new(
-            CatalogError::INVALID_ARGUMENT,
-            format!("{name}'s {key} must be a string; got {}. Nothing was done.", json_type_name(other)),
-        )),
-    };
-    let may_bool_no_echo = |key: &str| match arguments.get(key) {
-        None | Some(Value::Null) => Ok(false),
-        Some(Value::Bool(flag)) => Ok(*flag),
-        Some(other) => Err(CatalogError::new(
-            CatalogError::INVALID_ARGUMENT,
-            format!("{name}'s {key} must be a boolean; got {}. Nothing was done.", json_type_name(other)),
-        )),
-    };
-    let may_positive_no_echo = |key: &str| match arguments.get(key) {
-        None | Some(Value::Null) => Ok(None),
-        Some(Value::Number(num)) => match num.as_u64().and_then(|n| u32::try_from(n).ok()).filter(|n| *n > 0) {
-            Some(n) => Ok(Some(n)),
-            None => Err(CatalogError::new(
-                CatalogError::INVALID_ARGUMENT,
-                format!("{name}'s {key} must be a positive integer. Nothing was done."),
-            )),
-        },
-        Some(other) => Err(CatalogError::new(
-            CatalogError::INVALID_ARGUMENT,
-            format!("{name}'s {key} must be a positive integer; got {}. Nothing was done.", json_type_name(other)),
-        )),
+    let may_positive_no_echo = |key: &str| {
+        read_field(arguments, key, positive_of, |other| match other {
+            Value::Number(_) => format!("{name}'s {key} must be a positive integer. Nothing was done."),
+            _ => format!("{name}'s {key} must be a positive integer; got {}. Nothing was done.", json_type_name(other)),
+        })
     };
     let may_string_list_keep_empty_no_echo = |key: &str| match arguments.get(key) {
         None | Some(Value::Null) => Ok(None),
@@ -1120,9 +1100,9 @@ pub(crate) fn tool_call_for(
         })
     };
     let may_memory_contribution = || -> Result<Option<MemoryContribution>, CatalogError> {
-        let obj = match arguments.get("memory") {
+        let memory = match arguments.get("memory") {
             None | Some(Value::Null) => return Ok(None),
-            Some(Value::Object(map)) => map,
+            Some(memory @ Value::Object(_)) => memory,
             Some(other) => {
                 return Err(CatalogError::new(
                     CatalogError::INVALID_ARGUMENT,
@@ -1130,19 +1110,16 @@ pub(crate) fn tool_call_for(
                 ));
             }
         };
-        let field_str = |key: &str| match obj.get(key) {
-            None | Some(Value::Null) => Ok(None),
-            Some(Value::String(text)) => Ok(Some(text.clone())),
-            Some(other) => Err(CatalogError::new(
-                CatalogError::INVALID_ARGUMENT,
-                format!("{name}'s memory.{key} must be a string; got {}. Nothing was done.", json_type_name(other)),
-            )),
+        let field_str = |key: &str| {
+            read_field(memory, key, text_of, |other| {
+                format!("{name}'s memory.{key} must be a string; got {}. Nothing was done.", json_type_name(other))
+            })
         };
         let kind_word = field_str("kind")?
             .ok_or_else(|| CatalogError::new(CatalogError::MISSING_ARGUMENT, format!("{name}'s memory needs kind")))?;
         let topic_word = field_str("topic")?
             .ok_or_else(|| CatalogError::new(CatalogError::MISSING_ARGUMENT, format!("{name}'s memory needs topic")))?;
-        let supersedes = match obj.get("supersedes") {
+        let supersedes = match memory.get("supersedes") {
             None => None,
             Some(Value::String(text)) if cf_proto::parse_memory_label(text.trim()).is_some() => {
                 Some(text.trim().to_owned())

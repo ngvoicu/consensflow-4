@@ -162,7 +162,7 @@ impl Board {
 
     /// As [`Board::project_start`], with each member's model as its harness's list names it,
     /// where it was checked against one (`model_names`, one for each member).
-    pub fn project_start_named(
+    pub(crate) fn project_start_named(
         &self,
         caller: &Caller,
         dir: &str,

@@ -7,7 +7,6 @@
 use std::io::{BufRead, Write};
 
 use cf_engine::text::BriefRole;
-use cf_proto::{BoardCall, MemberRole};
 use serde_json::{json, Value};
 
 use crate::catalog::{self, CatalogError, ToolCall};
@@ -90,34 +89,9 @@ impl ToolOutput {
     }
 }
 
-/// Serves until stdin ends. `role` says whose tools are offered. `board` makes one call and
-/// gives back its reply as text, or why it was refused.
-pub fn serve(
-    input: &mut dyn BufRead,
-    out: &mut dyn Write,
-    role: MemberRole,
-    board: &mut dyn FnMut(BoardCall) -> Result<String, String>,
-) -> u8 {
-    let served = Served { role: role.into(), ..Served::default() };
-    serve_as(input, out, &served, &mut |call, _session| board(call))
-}
-
-/// As [`serve`], with everything a harness may need of the server.
-pub fn serve_as(
-    input: &mut dyn BufRead,
-    out: &mut dyn Write,
-    served: &Served<'_>,
-    board: &mut dyn FnMut(BoardCall, Option<String>) -> Result<String, String>,
-) -> u8 {
-    serve_typed(input, out, served, &mut |request, session| {
-        board(request.call, session)
-            .map(ToolOutput::from)
-            .map_err(|why| CatalogError::new(CatalogError::BOARD_REFUSED, why))
-    })
-}
-
-/// As [`serve_as`], with `board`'s failure typed: its code goes as `_meta.errorCode`, and a
-/// genuine board refusal's own code from the host as `_meta.hostCode` (`crate::CallError::tool_error`).
+/// Serves until stdin ends. `served` says whose tools are offered. `board` makes one call and gives
+/// back its reply, or its failure typed: its code goes as `_meta.errorCode`, and a genuine board
+/// refusal's own code from the host as `_meta.hostCode` (`crate::CallError::tool_error`).
 pub fn serve_typed(
     input: &mut dyn BufRead,
     out: &mut dyn Write,
@@ -187,30 +161,7 @@ fn params_are_structured(message: &Value) -> bool {
 /// Serves until stdin ends, with `board`. `role` says whose tools are offered and read; with
 /// none, `inbox_read` alone is offered, and a call that `board` does not refuse is refused as
 /// from no known team member. A sub-agent's call is refused, and `board` hears nothing of it.
-pub fn serve_board(
-    input: &mut dyn BufRead,
-    out: &mut dyn Write,
-    role: Option<MemberRole>,
-    session_keys: SessionKeys<'_>,
-    board: &mut dyn Board,
-) -> u8 {
-    serve_board_with(input, out, role, session_keys, false, board)
-}
-
-/// As [`serve_board`], with per-session ConsensFlow Browser Use gating (`browser_use`).
-pub fn serve_board_with(
-    input: &mut dyn BufRead,
-    out: &mut dyn Write,
-    role: Option<MemberRole>,
-    session_keys: SessionKeys<'_>,
-    browser_use: bool,
-    board: &mut dyn Board,
-) -> u8 {
-    serve_board_with_capabilities(input, out, role.map(BriefRole::from), session_keys, browser_use, false, board)
-}
-
-/// As [`serve_board`], with per-session ConsensFlow Browser Use (`browser_use`) and Computer Use
-/// (`computer_use`) gating.
+/// `browser_use` and `computer_use` say whether the session has ConsensFlow's own.
 pub fn serve_board_with_capabilities(
     input: &mut dyn BufRead,
     out: &mut dyn Write,
@@ -383,7 +334,45 @@ pub fn serve_board_with_capabilities(
 
 #[cfg(test)]
 mod tests {
+    use cf_proto::{BoardCall, MemberRole};
+
     use super::*;
+
+    /// As [`serve_as`], with `role`'s tools and nothing else a harness may need.
+    fn serve(
+        input: &mut dyn BufRead,
+        out: &mut dyn Write,
+        role: MemberRole,
+        board: &mut dyn FnMut(BoardCall) -> Result<String, String>,
+    ) -> u8 {
+        let served = Served { role: role.into(), ..Served::default() };
+        serve_as(input, out, &served, &mut |call, _session| board(call))
+    }
+
+    /// As [`serve_typed`], with every failure the board's refusal.
+    fn serve_as(
+        input: &mut dyn BufRead,
+        out: &mut dyn Write,
+        served: &Served<'_>,
+        board: &mut dyn FnMut(BoardCall, Option<String>) -> Result<String, String>,
+    ) -> u8 {
+        serve_typed(input, out, served, &mut |request, session| {
+            board(request.call, session)
+                .map(ToolOutput::from)
+                .map_err(|why| CatalogError::new(CatalogError::BOARD_REFUSED, why))
+        })
+    }
+
+    /// As [`serve_board_with_capabilities`], with neither browser nor computer use.
+    fn serve_board(
+        input: &mut dyn BufRead,
+        out: &mut dyn Write,
+        role: Option<MemberRole>,
+        session_keys: SessionKeys<'_>,
+        board: &mut dyn Board,
+    ) -> u8 {
+        serve_board_with_capabilities(input, out, role.map(BriefRole::from), session_keys, false, false, board)
+    }
 
     fn talk(lines: &[Value], board: &mut dyn FnMut(BoardCall) -> Result<String, String>) -> Vec<Value> {
         talk_as(MemberRole::Worker, lines, board)

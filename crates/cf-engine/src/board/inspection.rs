@@ -16,7 +16,7 @@ use super::{refused, Board, BoardError, Caller};
 pub const COMPACT_PREVIEW_CHARS: usize = 120;
 
 /// Maximum byte size of a formatted copy sent via [`Board::counsel_copy`].
-pub const COUNSEL_COPY_MAX_BYTES: usize = BATCH_BODY_LIMIT;
+pub(crate) const COUNSEL_COPY_MAX_BYTES: usize = BATCH_BODY_LIMIT;
 
 /// Collapses runs of whitespace and newlines to single spaces, trims outer whitespace,
 /// and truncates cleanly to at most `max_chars` Unicode scalar values (appending `"…"`
@@ -119,7 +119,7 @@ impl Board {
     /// Member IDs of all other Counsels ever recorded in `project_id` (active, stopped,
     /// renamed, or removed/former via `all_members_in_project`) when `caller` is a Counsel.
     /// Empty for the person and for non-Counsel members.
-    pub fn sibling_counsel_ids(&self, caller: &Caller, project_id: i64) -> Result<Vec<i64>, BoardError> {
+    pub(crate) fn sibling_counsel_ids(&self, caller: &Caller, project_id: i64) -> Result<Vec<i64>, BoardError> {
         let Caller::Member(c) = caller else {
             return Ok(Vec::new());
         };
@@ -241,7 +241,7 @@ impl Board {
 
     /// Whether `msg` is visible to `caller` in `project`'s message log given `other_counsels`
     /// (from [`Board::sibling_counsel_ids`]).
-    pub fn is_message_visible_in_log(
+    pub(crate) fn is_message_visible_in_log(
         caller: &Caller,
         project: &Project,
         msg: &Message,

@@ -2717,56 +2717,6 @@ fn sweep_stale_ad_homes(state_root: &Path, protected: &[PathBuf]) {
     }
 }
 
-/// Atomically writes `bytes` to `path` with `0o600` permissions on Unix via temp file + sync +
-/// rename (+ best-effort parent directory sync on Unix).
-fn write_private_file_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
-    if let Some(parent) = path.parent() {
-        ensure_private_dir(parent)?;
-    }
-    let file_name = path.file_name().and_then(std::ffi::OsStr::to_str).unwrap_or("desktop-owned-processes.json");
-    let tmp_name = format!(".{file_name}.{}.{}.tmp", std::process::id(), uuid::Uuid::new_v4().simple());
-    let tmp_path = path.with_file_name(tmp_name);
-
-    let mut opts = std::fs::OpenOptions::new();
-    opts.create_new(true).write(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt as _;
-        opts.mode(0o600);
-    }
-    let mut file = opts.open(&tmp_path)?;
-    if let Err(err) = file.write_all(bytes).and_then(|()| file.sync_all()) {
-        let _ = std::fs::remove_file(&tmp_path);
-        return Err(err);
-    }
-    drop(file);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt as _;
-        let _ = std::fs::set_permissions(&tmp_path, std::fs::Permissions::from_mode(0o600));
-    }
-    if let Err(err) = std::fs::rename(&tmp_path, path) {
-        #[cfg(windows)]
-        {
-            if path.exists() {
-                let _ = std::fs::remove_file(path);
-                if std::fs::rename(&tmp_path, path).is_ok() {
-                    return Ok(());
-                }
-            }
-        }
-        let _ = std::fs::remove_file(&tmp_path);
-        return Err(err);
-    }
-    #[cfg(unix)]
-    if let Some(parent) = path.parent() {
-        if let Ok(dir_file) = std::fs::File::open(parent) {
-            let _ = dir_file.sync_all();
-        }
-    }
-    Ok(())
-}
-
 /// Strictly reads & validates `desktop-owned-processes.json`.
 ///
 /// - `Ok(None)`: manifest does not exist (`NotFound`).
@@ -2808,7 +2758,10 @@ fn read_manifest_strict(path: &Path) -> Result<Option<OwnedDesktopManifest>, Str
 fn write_manifest(path: &Path, manifest: &OwnedDesktopManifest) -> std::io::Result<()> {
     let encoded = serde_json::to_vec_pretty(manifest)
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e.to_string()))?;
-    write_private_file_atomic(path, &encoded)
+    if let Some(parent) = path.parent() {
+        ensure_private_dir(parent)?;
+    }
+    crate::private_file::write_atomic(path, &encoded)
 }
 
 #[derive(Debug, PartialEq, Eq)]

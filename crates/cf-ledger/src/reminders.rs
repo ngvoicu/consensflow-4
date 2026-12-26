@@ -84,7 +84,8 @@ impl Ledger {
     }
 
     /// Forgets every reminder standing for `member_id`, own terminal and tasks alike.
-    pub fn reminder_clear_for_member(&self, member_id: i64) -> Result<(), LedgerError> {
+    #[cfg(test)]
+    pub(crate) fn reminder_clear_for_member(&self, member_id: i64) -> Result<(), LedgerError> {
         self.conn().prepare_cached("DELETE FROM reminders WHERE member_id = ?1")?.execute([member_id])?;
         Ok(())
     }

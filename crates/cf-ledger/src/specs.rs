@@ -506,7 +506,8 @@ impl Ledger {
     }
 
     /// Deletes one Native Spec belonging to `project_id` (cascading its criteria and link rows).
-    pub fn spec_delete(&self, project_id: i64, spec_id: i64) -> Result<bool, LedgerError> {
+    #[cfg(test)]
+    pub(crate) fn spec_delete(&self, project_id: i64, spec_id: i64) -> Result<bool, LedgerError> {
         let deleted = self
             .conn()
             .prepare_cached("DELETE FROM project_specs WHERE project_id = ?1 AND id = ?2")?
@@ -617,7 +618,8 @@ impl Ledger {
 
     /// Flags specific criteria `seqs` of `(project_id, spec_id)` with `needs_recheck = 1` without
     /// altering their existing acceptance state or other criteria.
-    pub fn spec_criterion_mark_recheck(
+    #[cfg(test)]
+    pub(crate) fn spec_criterion_mark_recheck(
         &self,
         project_id: i64,
         spec_id: i64,
@@ -775,7 +777,8 @@ impl Ledger {
 
     /// Returns project-local memory `seq` handles linked to `spec_id` strictly within `project_id`,
     /// ascending.
-    pub fn spec_memory_seqs(&self, project_id: i64, spec_id: i64) -> Result<Vec<i64>, LedgerError> {
+    #[cfg(test)]
+    pub(crate) fn spec_memory_seqs(&self, project_id: i64, spec_id: i64) -> Result<Vec<i64>, LedgerError> {
         self.many(
             "SELECT m.seq
              FROM spec_memory_links AS l

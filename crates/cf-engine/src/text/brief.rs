@@ -131,7 +131,7 @@ pub fn role_brief_for(name: &str, role: MemberRole, channel: Channel, browser_en
 
 /// Builds a member's standing role brief for its exact transport (`Channel::Cli` or `Channel::Mcp`),
 /// including the `browser` and/or `desktop` commands strictly when enabled.
-pub fn role_brief_for_capabilities(
+pub(crate) fn role_brief_for_capabilities(
     name: &str,
     role: MemberRole,
     channel: Channel,
@@ -260,7 +260,7 @@ fn role_description(role: MemberRole) -> &'static str {
 }
 
 /// What stands for the member's handle in [`built_in_role_prompts`].
-pub const BUILT_IN_NAME: &str = "<name>";
+pub(crate) const BUILT_IN_NAME: &str = "<name>";
 
 /// ConsensFlow's own instructions for all roles and for each role, for Settings to show read-only
 /// beside the user's global rules. `all` holds the shared built-in rule (`roles/shared-all.md`)

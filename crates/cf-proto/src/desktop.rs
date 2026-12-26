@@ -172,11 +172,6 @@ impl DesktopGesture {
     pub const fn requires_destination(self) -> bool {
         matches!(self, Self::Drag)
     }
-
-    /// Whether this gesture posts button-down events requiring the independent held-input guard.
-    pub const fn holds_button(self) -> bool {
-        matches!(self, Self::Click | Self::RightClick | Self::DoubleClick | Self::Drag)
-    }
 }
 
 /// Closed allowlisted key tokens accepted by [`DesktopOp::PressKey`] and [`DesktopOp::Hotkey`]

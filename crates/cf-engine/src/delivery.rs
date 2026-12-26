@@ -153,7 +153,7 @@ pub fn turn_ended(in_turn: bool, now: ProgramState) -> bool {
     in_turn && now == ProgramState::Done
 }
 
-pub fn may_point(facts: &PaneFacts) -> Result<(), Hold> {
+pub(crate) fn may_point(facts: &PaneFacts) -> Result<(), Hold> {
     if !facts.alive {
         return Err(Hold::NoPane);
     }

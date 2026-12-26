@@ -152,13 +152,13 @@ pub fn consensus_ask_body(
 }
 
 /// What a participant that has not replied is told of an amendment.
-pub fn consensus_amendment_body(round: RoundOf, amendment: &str) -> String {
+pub(crate) fn consensus_amendment_body(round: RoundOf, amendment: &str) -> String {
     let changes = "This adds to what you were asked. Take it into account, then reply.";
     message(round, ConsensusNote::Amendment, &[amendment, changes])
 }
 
 /// The one reminder of a participant whose turn ended without the reply it owes.
-pub fn consensus_reminder_body(round: RoundOf) -> String {
+pub(crate) fn consensus_reminder_body(round: RoundOf) -> String {
     let whom = if round.routine { "the user" } else { "the Consensus Coordinator" };
     let owed = format!(
         "Your turn ended and your reply to this round is not recorded. What you write in your terminal does not reach \
@@ -168,7 +168,7 @@ pub fn consensus_reminder_body(round: RoundOf) -> String {
 }
 
 /// What the Coordinator is told as a participant asks the user something.
-pub fn consensus_clarification_body(round: RoundOf, member: &str, question: &str) -> String {
+pub(crate) fn consensus_clarification_body(round: RoundOf, member: &str, question: &str) -> String {
     let asks = format!("@{member} asks the user before it replies:\n{}", question.trim());
     let next = "Positions stay sealed. Ask the user, together with the group's other questions, unless they already \
                 answered it. Then amend the round with their answer: that also asks the participant for its reply \
@@ -186,7 +186,7 @@ pub struct ConsensusReplyText<'a> {
 
 /// Everything that came back on a round since the Coordinator was last given any, in one message.
 /// `skipped`: who was asked and is not waited for.
-pub fn consensus_replies_body(
+pub(crate) fn consensus_replies_body(
     round: RoundOf,
     title: &str,
     replies: &[ConsensusReplyText<'_>],
@@ -218,7 +218,7 @@ pub(crate) fn at_names(names: &[&str]) -> String {
 }
 
 /// `context` with `text` added under a `label` of its own, so that what came later is told apart.
-pub fn consensus_context_with(context: &str, label: &str, text: &str) -> String {
+pub(crate) fn consensus_context_with(context: &str, label: &str, text: &str) -> String {
     let added = format!("{label}:\n{}", text.trim());
     match context.trim() {
         "" => added,

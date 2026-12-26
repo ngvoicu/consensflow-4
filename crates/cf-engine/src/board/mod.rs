@@ -7,15 +7,10 @@ mod default_team;
 pub use default_team::SlotPlan;
 mod handover;
 pub mod inspection;
-pub use inspection::{
-    compact_preview, reads_diagnostics, task_matches_filter, COMPACT_PREVIEW_CHARS, COUNSEL_COPY_MAX_BYTES,
-};
+pub use inspection::{compact_preview, reads_diagnostics, task_matches_filter, COMPACT_PREVIEW_CHARS};
 mod members;
 pub mod memory;
-pub use memory::{
-    memory_record_view, normalize_search_text, tokenize_query, validate_memory_summary, MemorySaveInput,
-    MemorySearchQuery, MemorySearchResult, BLIND_MEMORY_HANDLE,
-};
+pub use memory::{MemorySaveInput, MemorySearchQuery, MemorySearchResult, BLIND_MEMORY_HANDLE};
 mod messages;
 mod projects;
 mod quota;
@@ -23,7 +18,7 @@ mod routines;
 pub use routines::RoutineTick;
 mod routing;
 pub mod specs;
-pub use specs::{project_spec_blind, NativeSpecCreateInput, NativeSpecUpdateInput};
+pub use specs::{NativeSpecCreateInput, NativeSpecUpdateInput};
 mod tasks;
 pub use tasks::{ExhaustedDispatch, ExhaustedStage, TaskNewOptions, TASK_SPECS_MAX};
 mod views;
@@ -205,14 +200,6 @@ pub enum RefusalCause {
 }
 
 impl RefusalCause {
-    /// Converts a durable ledger refusal kind (`Usage` or `Credit`) into a [`RefusalCause`].
-    pub const fn from_ledger(kind: cf_ledger::RefusalKind) -> Self {
-        match kind {
-            cf_ledger::RefusalKind::Usage => Self::Usage,
-            cf_ledger::RefusalKind::Credit => Self::Credit,
-        }
-    }
-
     /// Whether a confirmed refusal of this kind blocks its member (`QM-02`): a usage or credit
     /// exhaustion, which only an attempt the person allowed ends. A message never retries it.
     pub const fn blocks(self) -> bool {
@@ -252,30 +239,6 @@ pub enum Cause<'a> {
     TerminalFailure { why: &'a str },
     /// Fixed board-authored operational reason (e.g. delivery exhaustion).
     Board(&'a str),
-}
-
-impl Cause<'_> {
-    /// Diagnostic string stored in ledger columns (`pending_handoffs.why`, `member_cooldowns.reason`)
-    /// — visible only to diagnostic readers via host-exit projection.
-    pub fn stored_reason(&self) -> String {
-        match *self {
-            Cause::ProviderRefusal { detail, said, .. } => {
-                let mut out = detail.to_owned();
-                if let Some(said) = said.map(str::trim).filter(|s| !s.is_empty() && *s != detail) {
-                    out.push_str(": ");
-                    out.push_str(said);
-                }
-                out
-            }
-            Cause::HarnessError { said, .. } => match said.map(str::trim).filter(|s| !s.is_empty()) {
-                Some(said) => format!("harness reported an error: {said}"),
-                None => "harness reported an error".to_owned(),
-            },
-            Cause::SignIn => "harness is waiting to be signed in".to_owned(),
-            Cause::TerminalFailure { why } => why.to_owned(),
-            Cause::Board(why) => why.to_owned(),
-        }
-    }
 }
 
 /// Why a worker is not getting on with its task, as whoever decides on the task is told.
@@ -384,7 +347,7 @@ fn state_word(state: TaskState) -> &'static str {
 }
 
 /// Whether `name` addresses the person (`person` is canonical; `you` and `human` are aliases, `ARCH-19`).
-pub fn is_person_target(name: &str) -> bool {
+pub(crate) fn is_person_target(name: &str) -> bool {
     name.eq_ignore_ascii_case(PERSON) || name.eq_ignore_ascii_case("person") || name.eq_ignore_ascii_case("human")
 }
 
@@ -449,7 +412,7 @@ pub struct Runs<'a> {
 
 impl<'a> Runs<'a> {
     /// What `member` is to run on, with its model's listed name.
-    pub fn of_spec(member: &'a cf_proto::board::MemberSpec, model_name: Option<&'a str>) -> Self {
+    pub(crate) fn of_spec(member: &'a cf_proto::board::MemberSpec, model_name: Option<&'a str>) -> Self {
         Self {
             harness: &member.harness,
             model: member.model.as_deref(),
@@ -553,7 +516,7 @@ impl Board {
 
     /// Returns `true` when `member`'s persisted harness arguments explicitly name or resume a
     /// conversation, disqualifying `member` from running a persisted `--blind` task.
-    pub fn member_blocks_blind(&self, member: &Member) -> bool {
+    pub(crate) fn member_blocks_blind(&self, member: &Member) -> bool {
         self.names_conversation.as_ref().is_some_and(|check| check(&member.harness, &member.args))
     }
 

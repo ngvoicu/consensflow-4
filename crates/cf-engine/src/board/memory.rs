@@ -155,7 +155,7 @@ const fn fold_precomposed_lower(ch: char) -> Option<&'static str> {
 /// Lowercases Unicode text, strips combining diacritical marks, folds common precomposed
 /// Latin/European accented letters, preserves non-Latin scripts, and collapses whitespace to single
 /// ASCII spaces.
-pub fn normalize_search_text(input: &str) -> String {
+pub(crate) fn normalize_search_text(input: &str) -> String {
     let mut out = String::with_capacity(input.len());
     let mut pending_space = false;
     for ch in input.chars() {
@@ -188,7 +188,7 @@ pub fn normalize_search_text(input: &str) -> String {
 
 /// Tokenizes a free-text memory search query into deduplicated diacritic/case-normalized terms,
 /// preserving internal hyphens/underscores (e.g., `t-17`, `m-3`, `not_run`, `model-free`).
-pub fn tokenize_query(query: &str) -> Vec<String> {
+pub(crate) fn tokenize_query(query: &str) -> Vec<String> {
     let normalized = normalize_search_text(query);
     let mut terms = Vec::new();
     let mut seen = HashSet::new();
@@ -282,7 +282,7 @@ fn contains_bounded_substring(haystack: &str, needle: &str) -> bool {
 /// - Enforces `<= MEMORY_SUMMARY_MAX_BYTES` (1,024 UTF-8 bytes).
 /// - Rejects obvious credential/secret patterns and provider quota/diagnostics dumps without
 ///   ever echoing the rejected content in error messages.
-pub fn validate_memory_summary(raw: &str) -> Result<String, BoardError> {
+pub(crate) fn validate_memory_summary(raw: &str) -> Result<String, BoardError> {
     if raw.chars().any(|ch| ch.is_control() && !matches!(ch, '\n' | '\r' | '\t')) {
         return refused("memory summary cannot contain control characters");
     }
@@ -789,7 +789,7 @@ fn validate_kind_fields(
 }
 
 /// Maps a persisted [`MemoryRecord`] to its wire [`MemoryRecordView`].
-pub fn memory_record_view(rec: &MemoryRecord) -> MemoryRecordView {
+pub(crate) fn memory_record_view(rec: &MemoryRecord) -> MemoryRecordView {
     MemoryRecordView {
         handle: memory_label(rec.seq),
         author: rec.author_name.clone(),
@@ -881,7 +881,7 @@ impl Board {
     /// - Any task-taking caller that does not currently hold a live classified open task.
     ///
     /// Standing seats (`Chief`, `Counsel`) and `Caller::Person` return `false`.
-    pub fn memory_reads_blocked(&self, caller: &Caller) -> Result<bool, BoardError> {
+    pub(crate) fn memory_reads_blocked(&self, caller: &Caller) -> Result<bool, BoardError> {
         let Caller::Member(member) = caller else {
             return Ok(false);
         };
@@ -969,7 +969,8 @@ impl Board {
     ///   any other task ID is refused with `BoardError::NotAllowed`.
     /// - Non-blind non-coordinator members do not receive `checks` links (kept coordinator/person-only).
     /// - Person and coordinators receive the full [`Board::task_view_for_party`].
-    pub fn task_view_for_caller(
+    #[cfg(test)]
+    pub(crate) fn task_view_for_caller(
         &self,
         caller: &Caller,
         project: &Project,

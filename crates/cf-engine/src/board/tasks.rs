@@ -106,7 +106,7 @@ impl Board {
     }
 
     /// Creates a backlog task with validated prerequisites.
-    pub fn task_new_with_needs(
+    pub(crate) fn task_new_with_needs(
         &self,
         caller: &Caller,
         project: &Project,
@@ -396,7 +396,7 @@ impl Board {
     /// multi-role member (`--to <name> --role <role>`) and optional prerequisite tasks (`--needs`,
     /// `ARCH-21`). If any prerequisite is unfinished, the task waits in `Lined` until unblocked.
     #[allow(clippy::too_many_arguments, reason = "task creation parameters for named assignment with role & deps")]
-    pub fn task_new_given_as(
+    pub(crate) fn task_new_given_as(
         &self,
         caller: &Caller,
         project: &Project,
@@ -520,7 +520,8 @@ impl Board {
     /// One after a task nobody holds yet waits, nobody's, until that task is accepted: it then
     /// follows whoever ran it ([`Board::accepted`]).
     #[allow(clippy::too_many_arguments, reason = "follow-up task creation parameters")]
-    pub fn task_new_after(
+    #[cfg(test)]
+    pub(crate) fn task_new_after(
         &self,
         caller: &Caller,
         project: &Project,
@@ -860,7 +861,7 @@ impl Board {
         Ok(from == Party::Person || from == self.answers_to(member)?)
     }
 
-    pub fn answers_to(&self, member: &Member) -> Result<Party, BoardError> {
+    pub(crate) fn answers_to(&self, member: &Member) -> Result<Party, BoardError> {
         if matches!(member.role, MemberRole::Chief | MemberRole::Counsel) {
             return Ok(Party::Person);
         }
@@ -1606,7 +1607,7 @@ impl Board {
 
     /// [`Board::task_finish`], recording an explicit structured execution outcome (`TO-02`;
     /// defaults to [`TaskOutcome::Success`] when `None`). Never infers outcome from `result`.
-    pub fn task_finish_with_outcome(
+    pub(crate) fn task_finish_with_outcome(
         &self,
         caller: &Caller,
         task_id: Option<i64>,

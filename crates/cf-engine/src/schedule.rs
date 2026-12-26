@@ -55,7 +55,7 @@ impl Schedule {
 
     /// The first time it runs after `after_ms`. As clocks go forward, a time that is skipped runs as
     /// much later as they went; as they go back, one that comes twice runs the first time alone.
-    pub fn next_slot_after(&self, after_ms: u64) -> Option<u64> {
+    pub(crate) fn next_slot_after(&self, after_ms: u64) -> Option<u64> {
         let after = Timestamp::from_millisecond(i64::try_from(after_ms).ok()?).ok()?;
         let mut day = self.zone.to_datetime(after).date();
         // A week on, the same weekday comes round once more.
@@ -78,7 +78,7 @@ impl Schedule {
     }
 
     /// The next three times it runs after `after_ms`.
-    pub fn preview_next_3(&self, after_ms: u64) -> Vec<u64> {
+    pub(crate) fn preview_next_3(&self, after_ms: u64) -> Vec<u64> {
         std::iter::successors(self.next_slot_after(after_ms), |slot| self.next_slot_after(*slot))
             .take(PREVIEWED)
             .collect()
@@ -86,7 +86,7 @@ impl Schedule {
 
     /// The last time it was to run up to `now_ms`, of those from `slot_ms` on, and how many there were
     /// before that one.
-    pub fn last_passed(&self, slot_ms: u64, now_ms: u64) -> (u64, usize) {
+    pub(crate) fn last_passed(&self, slot_ms: u64, now_ms: u64) -> (u64, usize) {
         let passed = std::iter::successors(Some(slot_ms), |slot| self.next_slot_after(*slot));
         passed.take_while(|slot| *slot <= now_ms).zip(0..).last().unwrap_or((slot_ms, 0))
     }

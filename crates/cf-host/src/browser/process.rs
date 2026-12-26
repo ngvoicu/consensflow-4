@@ -74,49 +74,12 @@ pub fn ensure_private_dir(path: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
-/// Atomically writes `bytes` to `path` with `0600` permissions on Unix via temp file + rename.
-pub fn write_private_file_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
-    use std::io::Write as _;
-
+/// Atomically writes `bytes` to `path`, a private file in a private folder of the browser's.
+pub(super) fn write_private_file_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     if let Some(parent) = path.parent() {
         ensure_private_dir(parent)?;
     }
-    let file_name = path.file_name().and_then(std::ffi::OsStr::to_str).unwrap_or("file");
-    let tmp_name = format!(".{file_name}.{}.{}.tmp", std::process::id(), uuid::Uuid::new_v4().simple());
-    let tmp_path = path.with_file_name(tmp_name);
-
-    let mut opts = std::fs::OpenOptions::new();
-    opts.create_new(true).write(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt as _;
-        opts.mode(0o600);
-    }
-    let mut file = opts.open(&tmp_path)?;
-    if let Err(err) = file.write_all(bytes).and_then(|()| file.sync_all()) {
-        let _ = std::fs::remove_file(&tmp_path);
-        return Err(err);
-    }
-    drop(file);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt as _;
-        let _ = std::fs::set_permissions(&tmp_path, std::fs::Permissions::from_mode(0o600));
-    }
-    if let Err(err) = std::fs::rename(&tmp_path, path) {
-        #[cfg(windows)]
-        {
-            if path.exists() {
-                let _ = std::fs::remove_file(path);
-                if std::fs::rename(&tmp_path, path).is_ok() {
-                    return Ok(());
-                }
-            }
-        }
-        let _ = std::fs::remove_file(&tmp_path);
-        return Err(err);
-    }
-    Ok(())
+    crate::private_file::write_atomic(path, bytes)
 }
 
 /// Classification of a host-owned browser/viewer subprocess.

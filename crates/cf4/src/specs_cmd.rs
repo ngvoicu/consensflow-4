@@ -1101,8 +1101,8 @@ pub fn write_export(bundle: &SpecExportBundle, dir: &Path) -> Result<(), String>
 #[cfg(test)]
 pub(crate) mod tests {
     use cf_proto::{
-        BrowserAction, BrowserDiagnosticKind, BrowserTarget, MemoryBasis, MemoryKind, MemoryLimitation, MemoryTopic,
-        MemoryVerdict, SpecExportFile, SpecLinkedMemoryView, SpecLinkedTaskView, TaskOutcome, TaskState,
+        MemoryBasis, MemoryKind, MemoryLimitation, MemoryTopic, MemoryVerdict, SpecExportFile, SpecLinkedMemoryView,
+        SpecLinkedTaskView, TaskOutcome, TaskState,
     };
 
     use super::*;
@@ -1748,61 +1748,5 @@ pub(crate) mod tests {
             assert_eq!(std::fs::read_to_string(&target).unwrap(), "target stays");
             untouched("a dangling link");
         }
-    }
-
-    #[test]
-    fn every_spec_call_needs_the_native_specs_capability() {
-        let s = || "native-specs".to_owned();
-        for call in [
-            BoardCall::NativeSpecList { status: None },
-            BoardCall::NativeSpecGet { slug: s() },
-            BoardCall::NativeSpecExport { slug: None },
-            BoardCall::NativeSpecCreate {
-                slug: s(),
-                title: s(),
-                priority: NativeSpecPriority::Medium,
-                objective: String::new(),
-                body_md: String::new(),
-                milestones: Vec::new(),
-                criteria: Vec::new(),
-            },
-            BoardCall::NativeSpecUpdate {
-                slug: s(),
-                title: Some(s()),
-                priority: None,
-                objective: None,
-                body_md: None,
-                milestones: None,
-                criteria: None,
-                recheck_seqs: Vec::new(),
-            },
-            BoardCall::NativeSpecSetStatus { slug: s(), status: NativeSpecStatus::Paused },
-            BoardCall::NativeSpecCriterionAccept { slug: s(), seq: 1, accepted: true },
-            BoardCall::NativeSpecLinkTask { slug: s(), task_id: "T-1".into() },
-            BoardCall::NativeSpecUnlinkTask { slug: s(), task_id: "T-1".into() },
-            BoardCall::NativeSpecLinkMemory { slug: s(), handle: "M-1".into() },
-            BoardCall::NativeSpecUnlinkMemory { slug: s(), handle: "M-1".into() },
-        ] {
-            let needs = crate::needs_of(&call, true);
-            assert_eq!(needs.len(), 1, "{call:?}");
-            assert_eq!(needs[0].capability, cf_proto::NATIVE_SPECS_CAPABILITY, "{call:?}");
-        }
-
-        let browser_needs = crate::needs_of(
-            &BoardCall::BrowserRun { target: BrowserTarget::Isolated, action: BrowserAction::Inspect },
-            true,
-        );
-        assert_eq!(browser_needs.len(), 1);
-        assert_eq!(browser_needs[0].capability, cf_proto::BROWSER_USE_CAPABILITY);
-        let diag_needs = crate::needs_of(
-            &BoardCall::BrowserDiagnose {
-                target: BrowserTarget::Isolated,
-                kind: BrowserDiagnosticKind::InternalTraceMetrics,
-                url: None,
-            },
-            true,
-        );
-        assert_eq!(diag_needs.len(), 1);
-        assert_eq!(diag_needs[0].capability, cf_proto::BROWSER_USE_CAPABILITY);
     }
 }

@@ -1,4 +1,5 @@
 use super::*;
+use crate::board::memory::{normalize_search_text, tokenize_query, validate_memory_summary};
 use cf_base::time::Clock as _;
 use cf_proto::memory::{
     MemoryBasis, MemoryContribution, MemoryKind, MemoryLimitation, MemoryOrigin, MemoryScope, MemoryTopic,

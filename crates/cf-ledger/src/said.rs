@@ -275,7 +275,7 @@ impl Ledger {
 
     /// Forgets every conversation of a task, whoever held it: it is accepted, and its
     /// conversation is over.
-    pub fn conversations_forget_for_task(&self, task_id: i64) -> Result<(), LedgerError> {
+    pub(crate) fn conversations_forget_for_task(&self, task_id: i64) -> Result<(), LedgerError> {
         self.exec("DELETE FROM conversations WHERE task_id = ?1", [task_id])
     }
 

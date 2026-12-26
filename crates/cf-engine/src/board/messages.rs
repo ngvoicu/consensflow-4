@@ -1052,7 +1052,7 @@ impl Board {
     /// `messages` of a project as a Counsel caller may read them: none to, from, or about another
     /// Counsel of the project, no draft of one (`CCB-10` / §5), and no legacy pre-45 unscoped
     /// `Board -> Person` alert (`T-1512`). Whole for anyone else.
-    pub fn without_sibling_counsels(
+    pub(crate) fn without_sibling_counsels(
         &self,
         caller: &Caller,
         project_id: i64,

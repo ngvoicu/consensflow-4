@@ -1361,7 +1361,8 @@ impl Board {
     /// seats and the Chief is told about workers. One note each time it is called: whoever calls keeps it to once for
     /// each message that did not arrive. Nothing for a member with work under way there,
     /// which is told of by its task.
-    pub fn tell_of_member(
+    #[cfg(test)]
+    pub(crate) fn tell_of_member(
         &self,
         member_id: i64,
         task: Option<i64>,

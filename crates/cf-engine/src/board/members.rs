@@ -59,7 +59,7 @@ impl Board {
     }
 
     /// As [`Board::member_change`], with the model's effort and listed name.
-    pub fn member_change_runs(
+    pub(crate) fn member_change_runs(
         &self,
         caller: &Caller,
         project: &Project,
@@ -70,7 +70,7 @@ impl Board {
     }
 
     /// As [`Board::member_change_with_stuck`], where no host says which tasks are stuck.
-    pub fn member_change_runs_named(
+    pub(crate) fn member_change_runs_named(
         &self,
         caller: &Caller,
         project: &Project,
@@ -225,7 +225,7 @@ impl Board {
     /// Chief or Counsel none. A task that waits in the line of its role and tier goes to it at
     /// once.
     #[allow(clippy::too_many_arguments)]
-    pub fn member_add_tiered(
+    pub(crate) fn member_add_tiered(
         &self,
         caller: &Caller,
         project: &Project,
@@ -243,7 +243,7 @@ impl Board {
 
     /// As [`Board::member_add_tiered`], with the model's effort and listed name.
     #[allow(clippy::too_many_arguments)]
-    pub fn member_add_runs(
+    pub(crate) fn member_add_runs(
         &self,
         caller: &Caller,
         project: &Project,

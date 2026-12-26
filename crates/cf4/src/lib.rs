@@ -13,16 +13,16 @@ use std::rc::Rc;
 use cf_base::env::Env;
 use cf_engine::text::BriefRole;
 use cf_host::{HelloOptions, HostClient, HostSession, LocalCliProxy, MachineRegistry, SshConfig};
-use cf_proto::{BoardCall, BoardReply, HostEvent, HostRequest, HostResponse, TaskOutcome};
+use cf_proto::{BoardCall, BoardReply, HostEvent, HostRequest, HostResponse};
 
-pub mod args;
-pub mod browser_cmd;
+mod args;
+mod browser_cmd;
 pub mod catalog;
 mod consensus_cmd;
 pub mod demo;
-pub mod desktop_cmd;
-pub mod doctor;
-pub mod mcp;
+mod desktop_cmd;
+mod doctor;
+mod mcp;
 mod member_mcp;
 pub mod render;
 mod routines_cmd;
@@ -298,81 +298,15 @@ struct Need {
     refused_again: &'static str,
 }
 
-/// What capabilities a call needs a host to advertise beyond its protocol.
+/// What capabilities a call needs a host to advertise beyond its protocol: only what was added
+/// under Protocol 31, as every host of it has all that came before.
 ///
-/// A call can require multiple capabilities. For example, a `TaskFinish` with both a non-success
-/// `outcome` and an attached `memory` contribution needs both
-/// `task-outcomes` and `project-memory`. Each required capability is verified before sending
-/// (for both read-only and durable calls) and again after reconnect before replay. `by_member`: a team
-/// member calls, not the person.
+/// A call can require several: a routine drafted on demand needs `routine-draft` and
+/// `routine-on-demand`. Each is verified before sending (for both read-only and durable calls)
+/// and again after reconnect before replay. `by_member`: a team member calls, not the person.
 fn needs_of(call: &BoardCall, by_member: bool) -> Vec<Need> {
     let mut needs = Vec::new();
-    let project_memory = || Need {
-        capability: cf_proto::PROJECT_MEMORY_CAPABILITY,
-        refused: "this host does not support project memory (it is of a ConsensFlow from before project memory): \
-                  nothing was sent. Update ConsensFlow and restart its host, then try again",
-        refused_again: "it was reached again, but no longer supports project memory: nothing was sent again, and \
-                        whether the first try was done is not known (see cf4 memory search). Update ConsensFlow \
-                        and restart its host before trying again",
-    };
-    let task_outcomes = || Need {
-        capability: "task-outcomes",
-        refused: "this host does not record partial or blocked task outcomes (it is of a ConsensFlow from \
-                  before task outcomes): nothing was sent. Update ConsensFlow and restart its host, then \
-                  try again",
-        refused_again: "it was reached again, but no longer records partial or blocked task outcomes: nothing \
-                        was sent again, and whether the first try was done is not known (see cf4 board). \
-                        Update ConsensFlow and restart its host before trying again",
-    };
-    let task_checks = || Need {
-        capability: cf_proto::TASK_CHECKS_CAPABILITY,
-        refused: "this host does not support task checks or blind tasks (it is of a ConsensFlow from before \
-                  them): nothing was sent. Update ConsensFlow and restart its host, then try again",
-        refused_again: "it was reached again, but no longer supports task checks or blind tasks: nothing was \
-                        sent again, and whether the first try was done is not known (see cf4 board). Update \
-                        ConsensFlow and restart its host before trying again",
-    };
-    let native_specs = || Need {
-        capability: cf_proto::NATIVE_SPECS_CAPABILITY,
-        refused: "this host does not support native specs (it is of a ConsensFlow from before native specs): \
-                  nothing was sent. Update ConsensFlow and restart its host, then try again",
-        refused_again: "it was reached again, but no longer supports native specs: nothing was sent again, and \
-                        whether the first try was done is not known. Update ConsensFlow and restart its host \
-                        before trying again",
-    };
-    let browser_use = || Need {
-        capability: cf_proto::BROWSER_USE_CAPABILITY,
-        refused: "this host does not support CF4 browser use (it is of a ConsensFlow from before browser use): \
-                  nothing was sent. Update ConsensFlow and restart its host, then try again",
-        refused_again: "it was reached again, but no longer supports CF4 browser use: nothing was sent again. \
-                        Update ConsensFlow and restart its host before trying again",
-    };
-    let computer_use = || Need {
-        capability: cf_proto::COMPUTER_USE_CAPABILITY,
-        refused: "this host does not support CF4 computer use (it is of a ConsensFlow from before computer use): \
-                  nothing was sent. Update ConsensFlow and restart its host, then try again",
-        refused_again: "it was reached again, but no longer supports CF4 computer use: nothing was sent again. \
-                        Update ConsensFlow and restart its host before trying again",
-    };
-    // An older host would refuse an action it does not know, or read an inspection without its
-    // root or surface and inspect the wrong scope: neither is sent to it (`T-1929` §4.1).
-    let computer_use_v2 = || Need {
-        capability: cf_proto::COMPUTER_USE_EXTENDED_CAPABILITY,
-        refused: "this host's computer use does not take this desktop action (it is of a ConsensFlow from before \
-                  Computer Use v2): nothing was sent. Update ConsensFlow and restart its host, then try again",
-        refused_again: "it was reached again, but its computer use no longer takes this desktop action (Computer \
-                        Use v2): nothing was sent again. Update ConsensFlow and restart its host before trying \
-                        again",
-    };
     match call {
-        BoardCall::ProjectArchive | BoardCall::ProjectRestore => needs.push(Need {
-            capability: cf_proto::host::PROJECT_ARCHIVE_CAPABILITY,
-            refused: "this host does not archive projects (it is of a ConsensFlow from before archiving): nothing \
-                      was sent. Update ConsensFlow and restart its host, then try again",
-            refused_again: "it was reached again, but no longer archives projects: nothing was sent again, and \
-                            whether the first try was done is not known (see cf4 project list). Update \
-                            ConsensFlow and restart its host before trying again",
-        }),
         // Any host gives a thread a name of its own.
         BoardCall::ProjectThreadStart { .. } | BoardCall::ProjectRename { workspace: true, .. } => needs.push(Need {
             capability: cf_proto::PROJECT_THREADS_CAPABILITY,
@@ -381,13 +315,6 @@ fn needs_of(call: &BoardCall, by_member: bool) -> Vec<Need> {
             refused_again: "it was reached again, but no longer supports project threads: nothing was sent again, \
                             and whether the first try was done is not known (see cf4 project list). Update \
                             ConsensFlow and restart its host before trying again",
-        }),
-        BoardCall::MessageRevise { .. } | BoardCall::MessageApprove { reviewed: Some(_), .. } => needs.push(Need {
-            capability: "message-revise",
-            refused:
-                "this host does not take revised drafts (it is of a ConsensFlow from before them): nothing was sent",
-            refused_again: "it was reached again, but no longer takes revised drafts: nothing was sent again, and \
-                            whether the first try was done is not known (see cf4 board)",
         }),
         BoardCall::ConsensusSearch { .. } => needs.push(Need {
             capability: cf_proto::CONSENSUS_SEARCH_CAPABILITY,
@@ -426,61 +353,6 @@ fn needs_of(call: &BoardCall, by_member: bool) -> Vec<Need> {
                             whether the first try was done is not known. Update ConsensFlow and restart its host \
                             before trying again",
         }),
-        BoardCall::MemorySearch { .. } | BoardCall::MemorySave { .. } | BoardCall::MemoryWithdraw { .. } => {
-            needs.push(project_memory());
-        }
-        BoardCall::TaskFinish { outcome, memory, .. } => {
-            if matches!(outcome, Some(TaskOutcome::Partial | TaskOutcome::Blocked)) {
-                needs.push(task_outcomes());
-            }
-            if memory.is_some() {
-                needs.push(project_memory());
-            }
-        }
-        BoardCall::TaskAccept { outcome: Some(TaskOutcome::Partial | TaskOutcome::Blocked), .. } => {
-            needs.push(task_outcomes());
-        }
-        BoardCall::TaskNew { checks, specs, blind, .. } => {
-            if checks.is_some() || *blind {
-                needs.push(task_checks());
-            }
-            if specs.is_some() {
-                needs.push(Need {
-                    capability: cf_proto::TASK_SPEC_LINKS_CAPABILITY,
-                    refused: "this host does not support task spec links at creation: nothing was sent. \
-                              Update ConsensFlow and restart its host, then try again",
-                    refused_again: "the host no longer supports task spec links at creation: nothing was sent again, \
-                                    and whether the first try was done is not known (see cf4 board). Update \
-                                    ConsensFlow and restart its host before trying again",
-                });
-            }
-        }
-        BoardCall::TaskEdit { checks: Some(_), .. } => {
-            needs.push(task_checks());
-        }
-        BoardCall::NativeSpecList { .. }
-        | BoardCall::NativeSpecGet { .. }
-        | BoardCall::NativeSpecExport { .. }
-        | BoardCall::NativeSpecCreate { .. }
-        | BoardCall::NativeSpecUpdate { .. }
-        | BoardCall::NativeSpecSetStatus { .. }
-        | BoardCall::NativeSpecCriterionAccept { .. }
-        | BoardCall::NativeSpecLinkTask { .. }
-        | BoardCall::NativeSpecUnlinkTask { .. }
-        | BoardCall::NativeSpecLinkMemory { .. }
-        | BoardCall::NativeSpecUnlinkMemory { .. } => {
-            needs.push(native_specs());
-        }
-        BoardCall::BrowserRun { .. } | BoardCall::BrowserDiagnose { .. } => {
-            needs.push(browser_use());
-        }
-        BoardCall::DesktopRun { op } if op.needs_extended_capability() => {
-            needs.push(computer_use());
-            needs.push(computer_use_v2());
-        }
-        BoardCall::DesktopRun { .. } | BoardCall::DesktopStatus | BoardCall::DesktopDone => {
-            needs.push(computer_use());
-        }
         _ => {}
     }
     // An older host refuses it as a routine with no day to run on.
@@ -2133,7 +2005,7 @@ fn carry_out(
 
 #[cfg(test)]
 mod tests {
-    use cf_proto::{BoardView, MemberRole, ProjectView, TaskState, TaskView, Tier};
+    use cf_proto::{BoardView, MemberRole, ProjectView, TaskOutcome, TaskState, TaskView, Tier};
 
     use super::*;
 
@@ -2707,35 +2579,35 @@ mod tests {
         }
     }
 
-    /// `T-606`: a Counsel's draft revised, or approved as of the revision reviewed, goes only to a
-    /// host that advertises `message-revise`: one from before would drop `reviewed`, and could send
-    /// what the person did not review. An approval that names no revision goes to any host.
+    /// Every host of this protocol has all that came before it: a call of an earlier feature goes to
+    /// one that advertises nothing.
     #[tokio::test]
-    async fn a_call_bound_to_a_drafts_revision_goes_only_to_a_host_that_takes_revised_drafts() {
-        let (line, _, mut heard) = line_advertising((Does::Answers, &["question-dismiss"]), (Does::Answers, &[])).await;
-        let revise = BoardCall::MessageRevise { message_id: "m-7".to_owned(), body: "New.".to_owned() };
-        for call in [approve(Some(0)), approve(Some(1)), revise] {
-            let refused = within(&line, call.clone()).await.unwrap_err();
-            assert!(
-                refused.contains("does not take revised drafts") && refused.contains("nothing was sent"),
-                "{refused}"
-            );
+    async fn a_call_from_before_this_protocol_goes_to_any_host_of_it() {
+        let (line, _, mut heard) = line_on(Does::Answers, Does::Answers).await;
+        let inspect = cf_proto::BrowserAction::Inspect;
+        let calls = [
+            approve(Some(1)),
+            BoardCall::ProjectArchive,
+            BoardCall::TaskFinish {
+                task_id: None,
+                result: "Partial".to_owned(),
+                outcome: Some(TaskOutcome::Partial),
+                memory: None,
+            },
+            BoardCall::MemoryWithdraw { handle: "M-1".to_owned() },
+            BoardCall::NativeSpecList { status: None },
+            BoardCall::BrowserRun { target: cf_proto::BrowserTarget::Isolated, action: inspect },
+            BoardCall::DesktopRun { op: cf_proto::DesktopOp::Screenshot { window_handle: "win-1".to_owned() } },
+        ];
+        for call in calls {
+            assert_eq!(within(&line, call.clone()).await, Ok(BoardReply::Heard), "{call:?}");
+            assert!(matches!(&all(&mut heard)[..], [HostRequest::Board { call: sent, .. }] if *sent == call));
         }
-        assert!(all(&mut heard).is_empty());
-        assert_eq!(within(&line, approve(None)).await, Ok(BoardReply::Heard));
-        assert!(
-            matches!(&all(&mut heard)[..], [HostRequest::Board { call, op_id: Some(_), .. }] if *call == approve(None))
-        );
-        let (line, _, mut heard) = line_advertising((Does::Answers, &["message-revise"]), (Does::Answers, &[])).await;
-        assert_eq!(within(&line, approve(Some(1))).await, Ok(BoardReply::Heard));
-        assert!(matches!(&all(&mut heard)[..], [HostRequest::Board { call, .. }] if *call == approve(Some(1))));
     }
 
-    /// Closed under, it is sent once more, as it was, only to a host that still takes revised
-    /// drafts: reached again on one from before, it is not, and the person is told it is not known
-    /// whether the first try was done.
+    /// Closed under, it is sent once more, as it was, to the same host started anew.
     #[tokio::test]
-    async fn draft_retry_after_a_reboot_keeps_the_op_id_and_checks_capabilities_again() {
+    async fn draft_retry_after_a_reboot_keeps_the_op_id() {
         let (mut line, made, mut heard) = line_between(
             (Does::Drops, "h1", "b1", &["message-revise"]),
             (Does::Answers, "h1", "b2", &["message-revise"]),
@@ -2747,131 +2619,6 @@ mod tests {
         let asked = all(&mut heard);
         assert!(matches!(&asked[..], [HostRequest::Board { op_id: Some(_), .. }, _]), "{asked:?}");
         assert_eq!(asked[0], asked[1]);
-        let (mut line, made, mut heard) =
-            line_between((Does::Drops, "h1", "b1", &["message-revise"]), (Does::Answers, "h1", "b2", &[])).await;
-        line.member = None;
-        let failed = within(&line, approve(Some(2))).await.unwrap_err();
-        assert!(failed.contains("no longer takes revised drafts") && failed.contains("is not known"), "{failed}");
-        assert_eq!(made.get(), 1);
-        assert_eq!(all(&mut heard).len(), 1);
-        // A later revision-bound call on that line is refused there, sent to no one.
-        assert!(within(&line, approve(Some(2))).await.unwrap_err().contains("nothing was sent"));
-        assert!(all(&mut heard).is_empty());
-    }
-
-    /// The draft refusals keep their words, word for word, beside the other capabilities'.
-    #[tokio::test]
-    async fn a_host_from_before_revised_drafts_is_told_of_in_the_same_words() {
-        let (mut line, _, _) = line_advertising((Does::Answers, &[]), (Does::Answers, &[])).await;
-        line.member = None;
-        assert_eq!(
-            within(&line, approve(Some(1))).await.unwrap_err(),
-            "this host does not take revised drafts (it is of a ConsensFlow from before them): nothing was sent"
-        );
-        let (mut line, _, _) =
-            line_between((Does::Drops, "h1", "b1", &["message-revise"]), (Does::Answers, "h1", "b2", &[])).await;
-        line.member = None;
-        assert_eq!(
-            within(&line, approve(Some(1))).await.unwrap_err(),
-            format!(
-                "the host did not answer: {}; it was reached again, but no longer takes revised drafts: nothing was \
-                 sent again, and whether the first try was done is not known (see cf4 board)",
-                cf_host::ClientError::Closed
-            )
-        );
-    }
-
-    fn finish(outcome: Option<TaskOutcome>) -> BoardCall {
-        BoardCall::TaskFinish { task_id: Some("T-1".to_owned()), result: "Summary.".to_owned(), outcome, memory: None }
-    }
-
-    fn accept(outcome: Option<TaskOutcome>) -> BoardCall {
-        BoardCall::TaskAccept { task_id: "T-1".to_owned(), outcome }
-    }
-
-    /// `T-1155`: partial/blocked outcomes on `TaskFinish` and `TaskAccept` go only
-    /// to a host advertising `task-outcomes`: an `alpha.31` host would silently drop `outcome` and
-    /// record a success. Plain (omitted) and explicit `success` outcomes stay compatible with
-    /// older hosts.
-    #[tokio::test]
-    async fn a_non_success_task_outcome_goes_only_to_a_host_that_records_them() {
-        let (line, _, mut heard) = line_advertising((Does::Answers, &["message-revise"]), (Does::Answers, &[])).await;
-        for call in [
-            finish(Some(TaskOutcome::Partial)),
-            finish(Some(TaskOutcome::Blocked)),
-            accept(Some(TaskOutcome::Partial)),
-            accept(Some(TaskOutcome::Blocked)),
-        ] {
-            let failed = within_typed(&line, call.clone()).await.unwrap_err();
-            assert_eq!(failed.code(), "HOST_UNSUPPORTED", "{call:?}");
-            let msg = failed.message();
-            assert!(
-                msg.contains("does not record partial or blocked task outcomes")
-                    && msg.contains("nothing was sent")
-                    && msg.contains("Update ConsensFlow and restart its host"),
-                "{call:?}: {msg}"
-            );
-        }
-        assert!(all(&mut heard).is_empty(), "old host must receive no frame for partial/blocked outcomes");
-
-        // Plain (omitted) and explicit `success` still go through to an older host.
-        for call in [finish(None), finish(Some(TaskOutcome::Success)), accept(None), accept(Some(TaskOutcome::Success))]
-        {
-            assert_eq!(within(&line, call.clone()).await, Ok(BoardReply::Heard), "{call:?}");
-            assert!(
-                matches!(&all(&mut heard)[..], [HostRequest::Board { call: sent, op_id: Some(_), .. }] if *sent == call)
-            );
-        }
-
-        // Supporting host accepts all non-success outcome calls.
-        let (line, _, mut heard) = line_advertising((Does::Answers, &["task-outcomes"]), (Does::Answers, &[])).await;
-        for call in [finish(Some(TaskOutcome::Blocked)), accept(Some(TaskOutcome::Partial))] {
-            assert_eq!(within(&line, call.clone()).await, Ok(BoardReply::Heard), "{call:?}");
-            assert!(
-                matches!(&all(&mut heard)[..], [HostRequest::Board { call: sent, op_id: Some(_), .. }] if *sent == call)
-            );
-        }
-    }
-
-    /// Closed under, a partial/blocked outcome call is sent once more, keeping its `op_id`, only
-    /// when the reconnected host still advertises `task-outcomes`: if it no longer does, nothing
-    /// is sent again and the caller is told the first try's outcome is not known, while plain and
-    /// `success` calls still go through.
-    #[tokio::test]
-    async fn a_non_success_task_outcome_after_a_lost_reply_goes_again_only_to_a_host_that_records_them() {
-        let (line, made, mut heard) = line_between(
-            (Does::Drops, "h1", "b1", &["task-outcomes"]),
-            (Does::Answers, "h1", "b2", &["task-outcomes"]),
-        )
-        .await;
-        assert_eq!(within(&line, finish(Some(TaskOutcome::Blocked))).await, Ok(BoardReply::Heard));
-        assert_eq!(made.get(), 1);
-        let asked = all(&mut heard);
-        assert!(matches!(&asked[..], [HostRequest::Board { op_id: Some(_), .. }, _]), "{asked:?}");
-        assert_eq!(asked[0], asked[1]);
-
-        let (line, made, mut heard) =
-            line_between((Does::Drops, "h1", "b1", &["task-outcomes"]), (Does::Answers, "h1", "b2", &[])).await;
-        let failed = within_typed(&line, accept(Some(TaskOutcome::Partial))).await.unwrap_err();
-        assert_eq!(failed.code(), "HOST_UNSUPPORTED");
-        let msg = failed.message();
-        assert!(
-            msg.contains("no longer records partial or blocked task outcomes")
-                && msg.contains("is not known (see cf4 board)")
-                && msg.contains("Update ConsensFlow and restart its host"),
-            "{msg}"
-        );
-        assert_eq!(made.get(), 1);
-        assert_eq!(all(&mut heard).len(), 1);
-        // Subsequent non-success call on that downgraded line is refused locally; plain/success still goes.
-        assert!(within(&line, accept(Some(TaskOutcome::Blocked))).await.unwrap_err().contains("nothing was sent"));
-        assert!(all(&mut heard).is_empty());
-        assert_eq!(within(&line, finish(None)).await, Ok(BoardReply::Heard));
-        assert!(matches!(&all(&mut heard)[..], [HostRequest::Board { call, .. }] if *call == finish(None)));
-        assert_eq!(within(&line, finish(Some(TaskOutcome::Success))).await, Ok(BoardReply::Heard));
-        assert!(
-            matches!(&all(&mut heard)[..], [HostRequest::Board { call, .. }] if *call == finish(Some(TaskOutcome::Success)))
-        );
     }
 
     /// Rounds are searched only by a host that can: one from before is sent nothing, and lists them.
@@ -3004,53 +2751,18 @@ mod tests {
         }
     }
 
-    /// `m-4335`: a project is archived or restored only by a host advertising `project-archive`:
-    /// one from before is sent nothing; and, closed under, the call goes again, with its `op_id`,
-    /// only to a host that still advertises it, else the caller is told the first try's end is not
-    /// known.
+    /// `m-4335`: a project's archiving or restoring, closed under, goes again with its `op_id`.
     #[tokio::test]
-    async fn a_project_is_archived_or_restored_only_by_a_host_that_archives() {
+    async fn a_project_archived_or_restored_goes_again_with_its_op_id() {
         let archiving = [BoardCall::ProjectArchive, BoardCall::ProjectRestore];
-        let (line, _, mut heard) = line_advertising((Does::Answers, &["task-outcomes"]), (Does::Answers, &[])).await;
-        for call in archiving.clone() {
-            let failed = within_typed(&line, call.clone()).await.unwrap_err();
-            assert_eq!(failed.code(), "HOST_UNSUPPORTED", "{call:?}");
-            let msg = failed.message();
-            assert!(msg.contains("does not archive projects") && msg.contains("nothing was sent"), "{call:?}: {msg}");
-        }
-        assert!(all(&mut heard).is_empty(), "an older host is sent nothing");
-
-        let (line, _, mut heard) = line_advertising((Does::Answers, &["project-archive"]), (Does::Answers, &[])).await;
-        for call in archiving.clone() {
-            assert_eq!(within(&line, call.clone()).await, Ok(BoardReply::Heard), "{call:?}");
-            assert!(
-                matches!(&all(&mut heard)[..], [HostRequest::Board { call: sent, op_id: Some(_), .. }] if *sent == call)
-            );
-        }
-
         for call in archiving {
-            let (line, made, mut heard) = line_between(
-                (Does::Drops, "h1", "b1", &["project-archive"]),
-                (Does::Answers, "h1", "b2", &["project-archive"]),
-            )
-            .await;
+            let (line, made, mut heard) =
+                line_between((Does::Drops, "h1", "b1", &[]), (Does::Answers, "h1", "b2", &[])).await;
             assert_eq!(within(&line, call.clone()).await, Ok(BoardReply::Heard), "{call:?}");
             assert_eq!(made.get(), 1);
             let asked = all(&mut heard);
             assert!(matches!(&asked[..], [HostRequest::Board { op_id: Some(_), .. }, _]), "{asked:?}");
             assert_eq!(asked[0], asked[1], "the same call, the same op_id");
-
-            let (line, made, mut heard) =
-                line_between((Does::Drops, "h1", "b1", &["project-archive"]), (Does::Answers, "h1", "b2", &[])).await;
-            let failed = within_typed(&line, call.clone()).await.unwrap_err();
-            assert_eq!(failed.code(), "HOST_UNSUPPORTED", "{call:?}");
-            let msg = failed.message();
-            assert!(
-                msg.contains("no longer archives projects") && msg.contains("is not known (see cf4 project list)"),
-                "{call:?}: {msg}"
-            );
-            assert_eq!(made.get(), 1);
-            assert_eq!(all(&mut heard).len(), 1, "{call:?}: not sent again");
         }
     }
 
@@ -3091,164 +2803,6 @@ mod tests {
         let failed = within(&line, thread).await.unwrap_err();
         assert!(failed.contains("reached a different host") && failed.contains("was not repeated"), "{failed}");
         assert_eq!(all(&mut heard).len(), 1);
-    }
-
-    /// Multi-capability gating (`OE-05`, `OE-06`): `project-memory` and `task-checks` are checked
-    /// before initial send (including read-only `MemorySearch`) AND after reconnect downgrade, and
-    /// combined `TaskFinish` calls with both non-success `outcome` and `memory`
-    /// require BOTH `task-outcomes` and `project-memory`.
-    #[tokio::test]
-    async fn project_memory_task_checks_and_combined_capabilities_are_gated_before_send_and_replay() {
-        use cf_proto::{MemoryContribution, MemoryKind, MemoryTopic};
-
-        let contrib = MemoryContribution {
-            kind: MemoryKind::Finding,
-            topic: MemoryTopic::Gap,
-            summary: Some("Found edge case".to_owned()),
-            basis: None,
-            limitation: None,
-            attempt: None,
-            verdict: None,
-            supersedes: None,
-        };
-        let mem_search = BoardCall::MemorySearch {
-            query: Some("edge".to_owned()),
-            task_id: None,
-            kind: None,
-            topic: None,
-            handle: None,
-            history: false,
-            limit: None,
-        };
-        let mem_save = BoardCall::MemorySave {
-            kind: MemoryKind::Finding,
-            topic: MemoryTopic::Gap,
-            summary: Some("Note".to_owned()),
-            basis: None,
-            limitation: None,
-            attempt: None,
-            verdict: None,
-            task_id: None,
-            supersedes: None,
-        };
-        let mem_withdraw = BoardCall::MemoryWithdraw { handle: "M-1".to_owned() };
-        let task_new_checks = BoardCall::TaskNew {
-            title: "Review".to_owned(),
-            brief: "Check".to_owned(),
-            assignee: None,
-            tier: None,
-            role: None,
-            needs: None,
-            after: None,
-            checks: Some(vec!["T-1".to_owned()]),
-            specs: None,
-            blind: false,
-        };
-        let task_new_blind = BoardCall::TaskNew {
-            title: "Blind".to_owned(),
-            brief: "Criteria".to_owned(),
-            assignee: None,
-            tier: None,
-            role: None,
-            needs: None,
-            after: None,
-            checks: None,
-            specs: None,
-            blind: true,
-        };
-        let task_edit_checks = BoardCall::TaskEdit {
-            task_id: "T-2".to_owned(),
-            brief: None,
-            needs: None,
-            checks: Some(vec!["T-1".to_owned()]),
-        };
-        let finish_both = BoardCall::TaskFinish {
-            task_id: None,
-            result: "Partial".to_owned(),
-            outcome: Some(TaskOutcome::Partial),
-            memory: Some(contrib.clone()),
-        };
-
-        // 1. Host lacking `project-memory` refuses `MemorySearch`, `MemorySave`, `MemoryWithdraw`, and combined calls.
-        let (line, _, mut heard) =
-            line_advertising((Does::Answers, &["task-outcomes", "task-checks"]), (Does::Answers, &[])).await;
-        for call in [&mem_search, &mem_save, &mem_withdraw, &finish_both] {
-            let err = within_typed(&line, call.clone()).await.unwrap_err();
-            assert_eq!(err.code(), "HOST_UNSUPPORTED", "{call:?}");
-            assert!(err.message().contains("project memory") && err.message().contains("nothing was sent"));
-        }
-        assert!(all(&mut heard).is_empty());
-        // `task-checks` calls succeed on this host.
-        for call in [&task_new_checks, &task_new_blind, &task_edit_checks] {
-            assert_eq!(within(&line, call.clone()).await, Ok(BoardReply::Heard), "{call:?}");
-        }
-        assert_eq!(all(&mut heard).len(), 3);
-
-        // 2. Host with `project-memory` alone refuses `task-checks` calls AND combined calls (missing `task-outcomes`).
-        let (line, _, mut heard) = line_advertising((Does::Answers, &["project-memory"]), (Does::Answers, &[])).await;
-        for call in [&task_new_checks, &task_new_blind, &task_edit_checks] {
-            let err = within_typed(&line, call.clone()).await.unwrap_err();
-            assert_eq!(err.code(), "HOST_UNSUPPORTED", "{call:?}");
-            assert!(err.message().contains("task checks or blind tasks"));
-        }
-        let err = within_typed(&line, finish_both.clone()).await.unwrap_err();
-        assert_eq!(err.code(), "HOST_UNSUPPORTED");
-        assert!(err.message().contains("partial or blocked task outcomes"));
-        assert!(all(&mut heard).is_empty());
-        // Standalone memory calls succeed on this host (`MemorySearch` has no op_id; `MemorySave` & `MemoryWithdraw` have op_id).
-        assert_eq!(within(&line, mem_search.clone()).await, Ok(BoardReply::Heard));
-        assert_eq!(within(&line, mem_save.clone()).await, Ok(BoardReply::Heard));
-        assert_eq!(within(&line, mem_withdraw.clone()).await, Ok(BoardReply::Heard));
-        let sent = all(&mut heard);
-        assert!(matches!(
-            &sent[..],
-            [
-                HostRequest::Board { op_id: None, .. },
-                HostRequest::Board { op_id: Some(_), .. },
-                HostRequest::Board { op_id: Some(_), .. },
-            ]
-        ));
-
-        let mut linked_blind = task_new_blind.clone();
-        let BoardCall::TaskNew { specs, .. } = &mut linked_blind else { unreachable!() };
-        *specs = Some(vec!["release".into()]);
-        // 3. Reconnect downgrade dropping either `project-memory` OR `task-outcomes` blocks replay
-        //    of combined `TaskFinish`, and dropping `project-memory` blocks `MemorySearch`/`MemorySave`/`MemoryWithdraw`,
-        //    and dropping `task-checks` blocks `TaskNew(blind)`/`TaskEdit(checks)`.
-        for (call, after_caps, expect_substr) in [
-            (finish_both.clone(), &["task-outcomes"][..], "no longer supports project memory"),
-            (finish_both.clone(), &["project-memory"][..], "no longer records partial or blocked task outcomes"),
-            (mem_save.clone(), &[][..], "no longer supports project memory"),
-            (mem_withdraw.clone(), &[][..], "no longer supports project memory"),
-            (mem_search.clone(), &[][..], "no longer supports project memory"),
-            (linked_blind.clone(), &["task-checks"][..], "no longer supports task spec links"),
-            (linked_blind, &["task-spec-links"][..], "no longer supports task checks or blind tasks"),
-            (task_new_blind.clone(), &["project-memory"][..], "no longer supports task checks or blind tasks"),
-            (task_edit_checks.clone(), &["project-memory"][..], "no longer supports task checks or blind tasks"),
-        ] {
-            let (line, made, mut heard) = line_between(
-                (Does::Drops, "h1", "b1", &["task-outcomes", "project-memory", "task-checks", "task-spec-links"]),
-                (Does::Answers, "h1", "b2", after_caps),
-            )
-            .await;
-            let err = within_typed(&line, call.clone()).await.unwrap_err();
-            assert_eq!(err.code(), "HOST_UNSUPPORTED", "{call:?}");
-            assert!(err.message().contains(expect_substr), "{call:?}: {}", err.message());
-            assert_eq!(made.get(), 1);
-            assert_eq!(all(&mut heard).len(), 1, "{call:?}: must not replay on downgraded host");
-        }
-
-        // 4. Reconnect with all required capabilities replays cleanly with same `op_id`.
-        let (line, made, mut heard) = line_between(
-            (Does::Drops, "h1", "b1", &["task-outcomes", "project-memory"]),
-            (Does::Answers, "h1", "b2", &["task-outcomes", "project-memory"]),
-        )
-        .await;
-        assert_eq!(within(&line, finish_both).await, Ok(BoardReply::Heard));
-        assert_eq!(made.get(), 1);
-        let asked = all(&mut heard);
-        assert!(matches!(&asked[..], [HostRequest::Board { op_id: Some(_), .. }, _]));
-        assert_eq!(asked[0], asked[1]);
     }
 
     /// Blocker 4 (`T-1500`): ALL W2B reads (`MemorySearch`) and writes (`MemorySave`,
@@ -3400,25 +2954,13 @@ mod tests {
         (reads, writes)
     }
 
-    /// `[NS-02]`: a Native Spec call goes only to a host that has native specs, checked before it
-    /// is sent and again before a call closed under is sent once more. The eight that change specs
-    /// carry an `op_id`, the same when sent again; the three that only look carry none.
+    /// `[NS-02]`: the eight Native Spec calls that change specs carry an `op_id`, the same when sent
+    /// again after the line closed; the three that only look carry none.
     #[tokio::test]
-    async fn native_spec_calls_need_the_capability_and_only_their_writes_carry_an_op_id() {
-        const SPECS: &[&str] = &[cf_proto::NATIVE_SPECS_CAPABILITY];
+    async fn only_native_spec_writes_carry_an_op_id() {
         let (reads, writes) = native_spec_calls();
         let every = || reads.iter().chain(&writes);
-        // A host from before native specs is sent nothing.
-        let (mut line, _, mut heard) = line_advertising((Does::Answers, &[]), (Does::Answers, &[])).await;
-        line.member = None;
-        for call in every() {
-            let err = within_typed(&line, call.clone()).await.unwrap_err();
-            assert_eq!(err.code(), "HOST_UNSUPPORTED", "{call:?}");
-            assert!(err.message().contains("native specs") && err.message().contains("nothing was sent"), "{err:?}");
-        }
-        assert!(all(&mut heard).is_empty());
-        // A host that has them: a write with an `op_id`, a read with none.
-        let (mut line, _, mut heard) = line_advertising((Does::Answers, SPECS), (Does::Answers, SPECS)).await;
+        let (mut line, _, mut heard) = line_on(Does::Answers, Does::Answers).await;
         line.member = None;
         for call in every() {
             assert_eq!(within(&line, call.clone()).await, Ok(BoardReply::Heard), "{call:?}");
@@ -3427,18 +2969,9 @@ mod tests {
             assert_eq!(sent, call);
             assert_eq!(op_id.is_some(), writes.contains(call), "{call:?}");
         }
-        // Closed under, and reached again on a host that no longer has them: not sent again.
+        // Closed under, on the same host: sent once more, as it was.
         for call in every() {
-            let (mut line, made, mut heard) = line_advertising((Does::Drops, SPECS), (Does::Answers, &[])).await;
-            line.member = None;
-            let err = within_typed(&line, call.clone()).await.unwrap_err();
-            assert_eq!(err.code(), "HOST_UNSUPPORTED", "{call:?}");
-            assert!(err.message().contains("no longer supports native specs"), "{err:?}");
-            assert_eq!((made.get(), all(&mut heard).len()), (1, 1), "{call:?}");
-        }
-        // Closed under, on the same host with them: sent once more, as it was.
-        for call in every() {
-            let (mut line, _, mut heard) = line_advertising((Does::Drops, SPECS), (Does::Answers, SPECS)).await;
+            let (mut line, _, mut heard) = line_on(Does::Drops, Does::Answers).await;
             line.member = None;
             assert_eq!(within(&line, call.clone()).await, Ok(BoardReply::Heard), "{call:?}");
             let sent = all(&mut heard);
@@ -4147,7 +3680,7 @@ mod tests {
         assert_eq!(failed.kind, CallErrorKind::Transport(TransportKind::Unavailable));
         assert!(failed.message().contains("could not be reached again"), "{failed}");
         assert_no_secret(&format!("{failed:?}"));
-        // The draft guard, and a host that does not take revised drafts.
+        // The draft guard, and a host that does not take the call.
         let (mut line, _, _) = line_between(
             (Does::Drops, "h1", "b1", &["message-revise"]),
             (Does::Answers, "h2", "b2", &["message-revise"]),
@@ -4158,7 +3691,10 @@ mod tests {
         assert_eq!(failed.code(), "HOST_CLOSED");
         assert!(failed.message().contains("cf4 history --message m-7"), "{failed}");
         let (line, _, _) = line_advertising((Does::Answers, &[]), (Does::Answers, &[])).await;
-        assert_eq!(within_typed(&line, approve(Some(1))).await.unwrap_err().code(), "HOST_UNSUPPORTED");
+        let search = BoardCall::ConsensusSearch { query: Some(SECRET.to_owned()), before: None, limit: None };
+        let failed = within_typed(&line, search).await.unwrap_err();
+        assert_eq!(failed.code(), "HOST_UNSUPPORTED");
+        assert_no_secret(&format!("{failed:?}"));
         // Each failure of a connection, in fixed words.
         let json = serde_json::from_str::<serde_json::Value>("{\"rg-SECRET\": ").unwrap_err();
         for (e, kind) in [
@@ -4914,24 +4450,14 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn alpha36_desktop_capability_gate_and_op_id_policy() {
-        const CU: &[&str] = &[cf_proto::COMPUTER_USE_CAPABILITY];
-
+    async fn desktop_calls_carry_no_op_id_and_are_never_replayed_after_a_drop() {
         let desktop_calls = [
             BoardCall::DesktopRun { op: cf_proto::DesktopOp::ListApps },
             BoardCall::DesktopStatus,
             BoardCall::DesktopDone,
         ];
-        // Without `computer-use`, nothing is sent.
-        let (line, _, mut heard) = line_advertising((Does::Answers, &[]), (Does::Answers, &[])).await;
-        for call in &desktop_calls {
-            let err = within_typed(&line, call.clone()).await.unwrap_err();
-            assert_eq!(err.code(), "HOST_UNSUPPORTED", "{call:?}");
-        }
-        assert!(all(&mut heard).is_empty());
-
-        // With `computer-use`: sent with no `op_id`; `DesktopRun`/`DesktopDone` never replay on drop.
-        let (line, _, mut heard) = line_advertising((Does::Answers, CU), (Does::Answers, CU)).await;
+        // Sent with no `op_id`; `DesktopRun`/`DesktopDone` never replay on drop.
+        let (line, _, mut heard) = line_on(Does::Answers, Does::Answers).await;
         for call in &desktop_calls {
             assert_eq!(within(&line, call.clone()).await, Ok(BoardReply::Heard), "{call:?}");
             let sent = all(&mut heard);
@@ -4940,113 +4466,9 @@ mod tests {
             assert!(op_id.is_none(), "{call:?} must not carry op_id");
         }
         for call in [BoardCall::DesktopRun { op: cf_proto::DesktopOp::ListApps }, BoardCall::DesktopDone] {
-            let (line, _, mut heard) = line_advertising((Does::Drops, CU), (Does::Answers, CU)).await;
+            let (line, _, mut heard) = line_on(Does::Drops, Does::Answers).await;
             assert!(within_typed(&line, call.clone()).await.is_err(), "{call:?} must not replay after drop");
             assert_eq!(all(&mut heard).len(), 1, "{call:?} must only be sent once");
-        }
-    }
-
-    /// `T-1929` §4.1: an extended desktop action, or an inspection with a root or a surface, goes
-    /// only to a host advertising both `computer-use` and `computer-use-v2`: an older host is sent
-    /// nothing (it could read an inspection without its scope, and inspect the wrong one), and the
-    /// caller is told it needs updating. The original actions, a plain inspection, `status` and
-    /// `done` need `computer-use` alone, as ever.
-    #[tokio::test]
-    async fn extended_desktop_actions_go_only_to_a_host_with_computer_use_v2() {
-        use cf_proto::{DesktopGesture, DesktopKey, DesktopModifier, DesktopOp, DesktopSurface};
-        const CU: &[&str] = &[cf_proto::COMPUTER_USE_CAPABILITY];
-        const V2_ALONE: &[&str] = &[cf_proto::COMPUTER_USE_EXTENDED_CAPABILITY];
-        const BOTH: &[&str] = &[cf_proto::COMPUTER_USE_CAPABILITY, cf_proto::COMPUTER_USE_EXTENDED_CAPABILITY];
-        let window = || "win-1".to_owned();
-        let element = || "el-1".to_owned();
-        let inspect = |root_handle: Option<String>, surface: Option<DesktopSurface>| DesktopOp::InspectWindow {
-            window_handle: window(),
-            max_depth: Some(8),
-            max_nodes: None,
-            root_handle,
-            surface,
-        };
-        let run = |op| BoardCall::DesktopRun { op };
-        let legacy = [
-            run(DesktopOp::ListApps),
-            run(DesktopOp::ListWindows { app: None }),
-            run(inspect(None, None)),
-            run(DesktopOp::InvokeControl { element_handle: element() }),
-            run(DesktopOp::SetText { element_handle: element(), text: "x".into(), mode: Default::default() }),
-            run(DesktopOp::Scroll {
-                element_handle: element(),
-                direction: cf_proto::DesktopScrollDirection::Up,
-                amount: None,
-            }),
-            BoardCall::DesktopStatus,
-            BoardCall::DesktopDone,
-        ];
-        let extended = [
-            run(inspect(Some(element()), None)),
-            run(inspect(None, Some(DesktopSurface::Window))),
-            run(DesktopOp::Find {
-                window_handle: window(),
-                root_handle: None,
-                surface: None,
-                role: Some("button".into()),
-                name: None,
-                exact: None,
-                limit: None,
-            }),
-            run(DesktopOp::FocusControl { element_handle: element() }),
-            run(DesktopOp::FocusWindow { window_handle: window() }),
-            run(DesktopOp::PressKey { window_handle: window(), key: DesktopKey::Tab }),
-            run(DesktopOp::Hotkey {
-                window_handle: window(),
-                modifiers: vec![DesktopModifier::Cmd],
-                key: DesktopKey::Comma,
-            }),
-            run(DesktopOp::Screenshot { window_handle: window() }),
-            run(DesktopOp::Pointer {
-                window_handle: window(),
-                frame_handle: "f-1".into(),
-                gesture: DesktopGesture::Click,
-                x: 1,
-                y: 2,
-                to_x: None,
-                to_y: None,
-            }),
-        ];
-        for call in &extended {
-            let BoardCall::DesktopRun { op } = call else { unreachable!() };
-            assert!(op.needs_extended_capability(), "{call:?}");
-        }
-
-        // A host of Computer Use v1: the original calls go; no extended one is sent.
-        let (line, _, mut heard) = line_advertising((Does::Answers, CU), (Does::Answers, CU)).await;
-        for call in &extended {
-            let err = within_typed(&line, call.clone()).await.unwrap_err();
-            assert_eq!(err.code(), "HOST_UNSUPPORTED", "{call:?}");
-            assert!(err.message().contains("before Computer Use v2"), "{err}");
-            assert!(err.message().contains("Update ConsensFlow and restart its host"), "{err}");
-            assert!(err.message().contains("nothing was sent"), "{err}");
-        }
-        assert!(all(&mut heard).is_empty());
-        for call in &legacy {
-            assert_eq!(within(&line, call.clone()).await, Ok(BoardReply::Heard), "{call:?}");
-            assert_eq!(all(&mut heard).len(), 1, "{call:?}");
-        }
-
-        // `computer-use-v2` alone is no Computer Use: nothing desktop goes.
-        let (line, _, mut heard) = line_advertising((Does::Answers, V2_ALONE), (Does::Answers, V2_ALONE)).await;
-        for call in legacy.iter().chain(&extended) {
-            let err = within_typed(&line, call.clone()).await.unwrap_err();
-            assert!(err.message().contains("does not support CF4 computer use"), "{call:?}: {err}");
-        }
-        assert!(all(&mut heard).is_empty());
-
-        // Both: every call goes, as it is, with no `op_id`.
-        let (line, _, mut heard) = line_advertising((Does::Answers, BOTH), (Does::Answers, BOTH)).await;
-        for call in legacy.iter().chain(&extended) {
-            assert_eq!(within(&line, call.clone()).await, Ok(BoardReply::Heard), "{call:?}");
-            let sent = all(&mut heard);
-            let [HostRequest::Board { call: sent, op_id: None, .. }] = &sent[..] else { panic!("{sent:?}") };
-            assert_eq!(sent, call);
         }
     }
 

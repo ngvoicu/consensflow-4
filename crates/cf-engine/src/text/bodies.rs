@@ -11,7 +11,7 @@ pub enum BoardLinkNotice {
     Lost,
 }
 
-pub fn board_link_body(
+pub(crate) fn board_link_body(
     name: &str,
     task: Option<&str>,
     kind: BoardLinkNotice,
@@ -40,7 +40,7 @@ pub fn board_link_body(
     }
 }
 
-pub fn task_body(task: &str, title: &str, brief: &str) -> String {
+pub(crate) fn task_body(task: &str, title: &str, brief: &str) -> String {
     if brief.trim().is_empty() {
         format!("{task}: {title}")
     } else {
@@ -50,12 +50,12 @@ pub fn task_body(task: &str, title: &str, brief: &str) -> String {
 
 /// Added to a task given afresh that was sent back to whoever held it before: the latest note
 /// that sent it back, as it was written (`T-125 F-06`).
-pub fn sent_back_before(note: &str) -> String {
+pub(crate) fn sent_back_before(note: &str) -> String {
     format!("\n\nIt was sent back to whoever held it before; the latest note that sent it back:\n{}", note.trim())
 }
 
 /// One line of what a task was told since, the latest last: `- <who> <how>: <what>`.
-pub fn told_line(who: &str, how: &str, what: &str) -> String {
+pub(crate) fn told_line(who: &str, how: &str, what: &str) -> String {
     format!("\n- {who} {how}: {}", what.trim())
 }
 
@@ -64,7 +64,7 @@ const TOLD_SINCE: &str = "Since it was written, it was told, the latest last:";
 
 /// A task's brief, told `what` by `who` before its member reads it: under one heading, each
 /// line told since it was written, the latest last.
-pub fn brief_told(brief: &str, who: &str, what: &str) -> String {
+pub(crate) fn brief_told(brief: &str, who: &str, what: &str) -> String {
     let mut told = brief.trim_end().to_owned();
     if !told.contains(TOLD_SINCE) {
         if !told.is_empty() {
@@ -77,7 +77,7 @@ pub fn brief_told(brief: &str, who: &str, what: &str) -> String {
 
 /// A task's brief as it was written, before what [`brief_told`] added to it since; all of it,
 /// told nothing.
-pub fn original_brief(brief: &str) -> &str {
+pub(crate) fn original_brief(brief: &str) -> &str {
     let told = format!("{TOLD_SINCE}\n- ");
     if brief.starts_with(&told) {
         return "";
@@ -87,7 +87,7 @@ pub fn original_brief(brief: &str) -> &str {
 
 /// Whether a task whose brief is `stored` now was written with `brief`, told nothing or more
 /// since ([`brief_told`]): what tells one task given twice from another.
-pub fn written_with(stored: &str, brief: &str) -> bool {
+pub(crate) fn written_with(stored: &str, brief: &str) -> bool {
     stored == brief
         || original_brief(stored) == brief
         // Written with the heading in it already: what it was told since follows it, line by line.
@@ -98,7 +98,7 @@ pub fn result_body(task: &str, result: &str) -> String {
     result_body_with_outcome(task, result, TaskOutcome::Success)
 }
 
-pub fn result_body_with_outcome(task: &str, result: &str, outcome: TaskOutcome) -> String {
+pub(crate) fn result_body_with_outcome(task: &str, result: &str, outcome: TaskOutcome) -> String {
     match outcome {
         TaskOutcome::Success => format!("{task} is done: {result}"),
         TaskOutcome::Partial | TaskOutcome::Blocked => format!("{task} is done ({}): {result}", outcome.word()),
@@ -134,11 +134,11 @@ fn is_task_label_list(label: &str, list: &str) -> bool {
         }
 }
 
-pub fn cancelled_still_needed_body(cancelled_label: &str, waiting_deps: &[String]) -> String {
+pub(crate) fn cancelled_still_needed_body(cancelled_label: &str, waiting_deps: &[String]) -> String {
     format!("{cancelled_label}{CANCELLED_BUT}{}{STILL_NEEDED}", and_list(waiting_deps))
 }
 
-pub fn is_cancelled_still_needed_body(body: &str) -> bool {
+pub(crate) fn is_cancelled_still_needed_body(body: &str) -> bool {
     let Some((label, list)) = body
         .strip_suffix(STILL_NEEDED)
         .or_else(|| body.strip_suffix(LEGACY_STILL_NEEDED))
@@ -151,7 +151,7 @@ pub fn is_cancelled_still_needed_body(body: &str) -> bool {
 
 /// Durable board notice telling the owner of unfinished `--needs` dependents that a prerequisite
 /// finished with a non-success outcome (`partial` or `blocked`) and holds them in line (`TO-02`).
-pub fn outcome_still_needed_body(prereq_label: &str, outcome: TaskOutcome, waiting_deps: &[String]) -> String {
+pub(crate) fn outcome_still_needed_body(prereq_label: &str, outcome: TaskOutcome, waiting_deps: &[String]) -> String {
     let sep = match outcome {
         TaskOutcome::Partial => FINISHED_PARTIAL_BUT,
         TaskOutcome::Blocked => FINISHED_BLOCKED_BUT,
@@ -160,7 +160,7 @@ pub fn outcome_still_needed_body(prereq_label: &str, outcome: TaskOutcome, waiti
     format!("{prereq_label}{sep}{}{STILL_NEEDED}", and_list(waiting_deps))
 }
 
-pub fn is_outcome_still_needed_body(body: &str) -> bool {
+pub(crate) fn is_outcome_still_needed_body(body: &str) -> bool {
     let Some(rest) = body.strip_suffix(STILL_NEEDED) else {
         return false;
     };
@@ -171,7 +171,7 @@ pub fn is_outcome_still_needed_body(body: &str) -> bool {
     is_task_label_list(label, list)
 }
 
-pub fn cancelled_body(label: &str, why: Option<&str>) -> String {
+pub(crate) fn cancelled_body(label: &str, why: Option<&str>) -> String {
     let why = why.map(|why| format!(" ({why})")).unwrap_or_default();
     format!("{label} was cancelled{why}.")
 }
@@ -263,7 +263,7 @@ fn detail_line(detail: Option<&str>) -> Option<String> {
 }
 
 /// One-time notice sent to the user when Claude Code waits on folder trust via OSC 7501 (`TEAM-35`).
-pub fn folder_trust_body(role: MemberRole, name: &str, dir: &str, task: Option<&str>) -> String {
+pub(crate) fn folder_trust_body(role: MemberRole, name: &str, dir: &str, task: Option<&str>) -> String {
     let who = role_subject(role, name);
     let screen = screen_command(role, name, task);
     format!(
@@ -274,7 +274,7 @@ pub fn folder_trust_body(role: MemberRole, name: &str, dir: &str, task: Option<&
 
 /// Told to the user once when the board answered a prompt of a member's harness for it and the
 /// prompt is still open: nothing is typed again.
-pub fn auto_answer_stuck_body(role: MemberRole, name: &str, summary: &str, task: Option<&str>) -> String {
+pub(crate) fn auto_answer_stuck_body(role: MemberRole, name: &str, summary: &str, task: Option<&str>) -> String {
     let who = role_subject(role, name);
     let (on, screen) = (on_task(task), screen_command(role, name, task));
     let summary = ended(summary);
@@ -286,7 +286,7 @@ pub fn auto_answer_stuck_body(role: MemberRole, name: &str, summary: &str, task:
 
 /// Told to the user once when a member's harness waits on a prompt the board knows of but not in
 /// the shape it knows: nothing was typed.
-pub fn auto_answer_unrecognized_body(
+pub(crate) fn auto_answer_unrecognized_body(
     role: MemberRole,
     name: &str,
     summary: &str,
@@ -304,7 +304,7 @@ pub fn auto_answer_unrecognized_body(
 
 /// Told to the user once when a member's harness waits on a prompt the board could answer, but
 /// input or an unsent draft in its terminal kept the board from typing past its wait limit.
-pub fn auto_answer_deferred_body(role: MemberRole, name: &str, summary: &str, task: Option<&str>) -> String {
+pub(crate) fn auto_answer_deferred_body(role: MemberRole, name: &str, summary: &str, task: Option<&str>) -> String {
     let who = role_subject(role, name);
     let (on, screen) = (on_task(task), screen_command(role, name, task));
     let summary = ended(summary);
@@ -341,7 +341,7 @@ fn child_label(child_id: &str) -> Option<String> {
 
 /// Told to the user once when a member's harness has waited a while on a permission, a
 /// question, or input of another kind in its own terminal, which nobody answers there.
-pub fn member_blocked_body(
+pub(crate) fn member_blocked_body(
     role: MemberRole,
     name: &str,
     kind: Option<cf_proto::BlockedKind>,
@@ -362,7 +362,7 @@ pub fn member_blocked_body(
 
 /// Told to the user once when a sub-agent inside a member's terminal has waited a while on a
 /// permission, a question, or input of another kind (`Osc7501Record` with `id: Some(_)`).
-pub fn member_child_blocked_body(
+pub(crate) fn member_child_blocked_body(
     role: MemberRole,
     name: &str,
     child_id: &str,
@@ -390,11 +390,11 @@ pub fn member_child_blocked_body(
 
 /// Answer forwarded to the member a held task moved to, when a question an earlier holder asked on
 /// it was answered after the move.
-pub fn moved_question_answer(question: &str, asker: &str, task: &str, asked: &str, answer: &str) -> String {
+pub(crate) fn moved_question_answer(question: &str, asker: &str, task: &str, asked: &str, answer: &str) -> String {
     format!("The answer to {question}, which @{asker} asked on {task} before it moved to you (\"{asked}\"): {answer}")
 }
 
-pub fn rework_body(task: &str, note: &str) -> String {
+pub(crate) fn rework_body(task: &str, note: &str) -> String {
     format!("{task} needs more work: {note}")
 }
 
@@ -489,7 +489,7 @@ impl StartHold {
 }
 
 impl Reader {
-    pub fn is_person(self) -> bool {
+    pub(crate) fn is_person(self) -> bool {
         self == Reader::Person
     }
 
@@ -538,7 +538,7 @@ fn cause_diagnostic(cause: &crate::board::Cause<'_>) -> (String, Option<String>)
 /// Note body when a task is held by its member's usage or credit block (`QM-03`): the task, its
 /// progress and its instructions stay with the member, and nothing moves or retries it by itself.
 /// `not_moved_to`: a reassignment to that member was asked for and not made.
-pub fn task_held_body(
+pub(crate) fn task_held_body(
     task: &str,
     worker: &str,
     not_moved_to: Option<&str>,
@@ -569,7 +569,7 @@ pub fn task_held_body(
 
 /// Note body when reassigning an exhausted unread task was blocked because its stop was not
 /// confirmed (`BCC-01`).
-pub fn reassignment_blocked_body(
+pub(crate) fn reassignment_blocked_body(
     task: &str,
     holder: &str,
     target: &str,
@@ -647,7 +647,8 @@ fn reported(with: &TroubleWith<'_>) -> &'static str {
 }
 
 /// Notice delivered to a task's owner when its assignee stalls, errors, or loses its terminal.
-pub fn trouble_body(with: &TroubleWith<'_>, trouble: &crate::board::Trouble<'_>) -> String {
+#[cfg(test)]
+pub(crate) fn trouble_body(with: &TroubleWith<'_>, trouble: &crate::board::Trouble<'_>) -> String {
     trouble_body_with_hold(with, trouble, None)
 }
 
@@ -820,7 +821,7 @@ fn what_would_help(
     }
 }
 
-pub fn read_after_all_body(member: &str, role: MemberRole, task: Option<&str>) -> String {
+pub(crate) fn read_after_all_body(member: &str, role: MemberRole, task: Option<&str>) -> String {
     let who = role_subject(role, member);
     match task {
         Some(task) => format!("{who} has now read the pending message for {task}. The earlier alert is resolved."),
@@ -828,7 +829,8 @@ pub fn read_after_all_body(member: &str, role: MemberRole, task: Option<&str>) -
     }
 }
 
-pub fn unread_body(
+#[cfg(test)]
+pub(crate) fn unread_body(
     member: &str,
     role: MemberRole,
     why: &str,
@@ -867,7 +869,7 @@ pub(crate) fn unread_body_with_hold(
 
 /// Reminder (`MessageKind::Nudge`) to a worker whose turn ended with its task open. How to finish
 /// or ask is added on read in the reader's channel ([`super::guidance_for`]).
-pub fn nudge_body(task: &str) -> String {
+pub(crate) fn nudge_body(task: &str) -> String {
     format!(
         "Your turn ended and {task} is not finished. Reading the brief is not the work: complete it now \
          in this project folder, then finish {task} with your result, or ask if you are blocked."
@@ -875,7 +877,7 @@ pub fn nudge_body(task: &str) -> String {
 }
 
 /// Reminder (`MessageKind::Nudge`) to a worker whose terminal restarted mid-task.
-pub fn started_again_body(task: &str) -> String {
+pub(crate) fn started_again_body(task: &str) -> String {
     format!(
         "Your terminal restarted while {task} was in progress. Continue now, then finish {task} with \
          your result, or ask if you are blocked."
