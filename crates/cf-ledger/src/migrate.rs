@@ -442,9 +442,76 @@ fn create_pre_upgrade_backup(conn: &Connection, db_path: &Path) -> Result<PathBu
     Ok(final_path)
 }
 
+/// How many of the copies upgrades made are kept beside the store.
+const PRE_UPGRADE_BACKUPS_KEPT: usize = 2;
+
+/// Once an upgrade that made the copy `made` is committed, deletes the copies older than the
+/// [`PRE_UPGRADE_BACKUPS_KEPT`] newest sound ones; while there are fewer sound ones, none. The
+/// upgrade stands whatever comes of this: what cannot be done is logged.
+fn prune_pre_upgrade_backups(db_path: &Path, made: &Path) {
+    // An older copy goes only once the new one is on the disk.
+    if let Err(err) = std::fs::OpenOptions::new().write(true).open(made).and_then(|file| file.sync_all()) {
+        tracing::warn!(backup = %made.display(), error = %err, "older pre-upgrade backups kept: the new one is not synced");
+        return;
+    }
+    let older = match earlier_pre_upgrade_backups(db_path, made) {
+        Ok(older) => older,
+        Err(err) => {
+            tracing::warn!(error = %err, "older pre-upgrade backups kept: their folder could not be read");
+            return;
+        }
+    };
+    let mut sound = usize::from(is_sound_backup(made, SCHEMA_VERSION));
+    for (_, layout, backup) in older {
+        if sound < PRE_UPGRADE_BACKUPS_KEPT {
+            sound += usize::from(is_sound_backup(&backup, layout));
+        } else if let Err(err) = std::fs::remove_file(&backup) {
+            tracing::warn!(backup = %backup.display(), error = %err, "an old pre-upgrade backup could not be deleted");
+        }
+    }
+}
+
+/// The copies of `db_path` earlier upgrades made, all but `made`, the newest first: when each was
+/// made, the layout it was made for, and its path. Only a file named just as
+/// [`create_pre_upgrade_backup`] names one is among them.
+fn earlier_pre_upgrade_backups(db_path: &Path, made: &Path) -> std::io::Result<Vec<(i64, i64, PathBuf)>> {
+    let (Some(folder), Some(db_name)) = (made.parent(), db_path.file_name().and_then(|name| name.to_str())) else {
+        return Ok(Vec::new());
+    };
+    let prefix = format!("{db_name}.pre-");
+    let mut backups = Vec::new();
+    for entry in std::fs::read_dir(if folder.as_os_str().is_empty() { Path::new(".") } else { folder })? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let Some((layout, stamp)) =
+            name.to_str().and_then(|name| name.strip_prefix(&prefix)).and_then(|rest| rest.split_once('-'))
+        else {
+            continue;
+        };
+        let (Some(layout), Some(stamp)) = (plain_number(layout), plain_number(stamp)) else { continue };
+        if layout > 1 && entry.file_type()?.is_file() && made.file_name() != Some(name.as_os_str()) {
+            backups.push((stamp, layout, entry.path()));
+        }
+    }
+    backups.sort_unstable_by(|a, b| b.cmp(a));
+    Ok(backups)
+}
+
+/// The positive number `digits` writes, if just as the board writes one: no sign, no leading zero.
+fn plain_number(digits: &str) -> Option<i64> {
+    let plain = !digits.is_empty() && !digits.starts_with('0') && digits.bytes().all(|byte| byte.is_ascii_digit());
+    plain.then(|| digits.parse().ok()).flatten()
+}
+
+/// Whether `backup`, made before an upgrade to `layout`, reads back whole as a store of an earlier one.
+fn is_sound_backup(backup: &Path, layout: i64) -> bool {
+    inspect_readonly(backup).is_ok_and(|health| health.integrity_ok && (1..layout).contains(&health.schema_version))
+}
+
 /// Brings a layout 46–52 store up to [`SCHEMA_VERSION`] in one transaction, after
 /// validating pre-existing integrity and copying the store whole beside itself
-/// (`<file>.pre-{SCHEMA_VERSION}-<ms>`) when it lives in a file. Caller holds `NO_CKPT_ON_CLOSE = true`
+/// (`<file>.pre-{SCHEMA_VERSION}-<ms>`) when it lives in a file; once upgraded, only the newest
+/// such copies are kept ([`prune_pre_upgrade_backups`]). Caller holds `NO_CKPT_ON_CLOSE = true`
 /// across this call so any preflight, backup, or transaction error leaves the original DB and
 /// WAL untouched.
 fn upgrade_to_current(conn: &mut Connection, from: i64, backup_of: Option<&Path>) -> Result<(), LedgerError> {
@@ -505,6 +572,9 @@ fn upgrade_to_current(conn: &mut Connection, from: i64, backup_of: Option<&Path>
             let _ = std::fs::remove_file(backup);
         }
         return Err(err);
+    }
+    if let (Some(db_path), Some(made)) = (backup_of, &owned_backup) {
+        prune_pre_upgrade_backups(db_path, made);
     }
     Ok(())
 }

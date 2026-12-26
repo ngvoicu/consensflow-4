@@ -4,7 +4,8 @@ use cf_proto::{
     RoutineSchedule, RoutineWeekday,
 };
 use rusqlite::Connection;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::time::Duration;
 
 fn member<'a>(project_id: i64, name: &'a str, role: MemberRole, pass: &'a str) -> NewMember<'a> {
     NewMember {
@@ -557,6 +558,78 @@ fn every_layout_from_46_upgrades_once_and_keeps_every_row() {
         assert_eq!(backups.len(), 1);
         assert_eq!(inspect_readonly(&backups[0]).unwrap().schema_version, from);
         assert_eq!(rows_of(&Connection::open(&backups[0]).unwrap()), before);
+    }
+}
+
+/// Only the two newest sound copies stay beside a store upgraded again and again; nothing else in its
+/// folder is touched, however like a copy it is named.
+#[test]
+fn upgrades_keep_the_two_newest_sound_backups_and_touch_no_other_file() {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("board.sqlite3");
+    let store_at = |path: &std::path::Path, layout: i64| {
+        let conn = Connection::open(path).unwrap();
+        conn.execute_batch(layout_sql(layout)).unwrap();
+        conn.pragma_update(None, "user_version", layout).unwrap();
+    };
+    let names = || -> BTreeSet<String> {
+        let files = std::fs::read_dir(tmp.path()).unwrap().map(|entry| entry.unwrap().file_name());
+        files.map(|name| name.into_string().unwrap()).filter(|name| !name.starts_with("board.sqlite3-")).collect()
+    };
+    // A copy is named after the millisecond, by SQLite's clock, it is made in: the next one waits that out.
+    let clock = Connection::open_in_memory().unwrap();
+    let wait_out = |copy: &str| {
+        let stamp: i64 = copy.rsplit_once('-').unwrap().1.parse().unwrap();
+        let now = "SELECT CAST(unixepoch('subsec') * 1000 AS INTEGER)";
+        while clock.query_row(now, [], |row| row.get::<_, i64>(0)).unwrap() <= stamp {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    };
+    let unrelated = [
+        "board.sqlite3.bak",
+        "board.sqlite3.pre-notes",
+        "board.sqlite3.pre-48-mine",
+        "board.sqlite3.pre-48-5-wal",
+        "board.sqlite3.pre-48-0001",
+        "board.sqlite3.pre-0-1",
+        "other.sqlite3.pre-48-5",
+    ];
+    for name in unrelated {
+        std::fs::write(tmp.path().join(name), name).unwrap();
+    }
+    std::fs::create_dir(tmp.path().join("board.sqlite3.pre-48-6")).unwrap();
+    // The copy an older build made for its own layout is one of them.
+    store_at(&tmp.path().join("board.sqlite3.pre-48-1000"), 47);
+    let mut others: BTreeSet<String> = names();
+    assert!(others.remove("board.sqlite3.pre-48-1000"));
+
+    let mut made: Vec<String> = vec!["board.sqlite3.pre-48-1000".to_owned()];
+    for layout in [46, 50, 52, 51] {
+        let _ = std::fs::remove_file(&path);
+        store_at(&path, layout);
+        let before = names();
+        wait_out(&made[made.len() - 1]);
+        drop(Ledger::open(&path).unwrap());
+        made.extend(names().difference(&before).cloned());
+        let kept = &made[made.len() - 2..];
+        let copies: BTreeSet<String> =
+            names().difference(&others).filter(|name| *name != "board.sqlite3").cloned().collect();
+        assert_eq!(copies, kept.iter().cloned().collect(), "from {layout}");
+        assert_eq!(inspect_readonly(&tmp.path().join(&kept[1])).unwrap().schema_version, layout);
+    }
+    assert_eq!(made.len(), 5);
+
+    // One that does not read back counts for nothing: the second newest sound one stays with it.
+    let broken = &made[4];
+    std::fs::write(tmp.path().join(broken), "not a store").unwrap();
+    std::fs::remove_file(&path).unwrap();
+    store_at(&path, 49);
+    wait_out(broken);
+    drop(Ledger::open(&path).unwrap());
+    assert!(names().contains(broken) && names().contains(&made[3]), "{:?}", names());
+    assert!(names().is_superset(&others));
+    for name in unrelated {
+        assert_eq!(std::fs::read_to_string(tmp.path().join(name)).unwrap(), name);
     }
 }
 
