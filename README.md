@@ -17,12 +17,12 @@ Orchestrate a team of AI coding agents inside their real terminals. ConsensFlow 
 ## Workspace & Team Model
 
 From left to right, the resizable, collapsible workspace contains:
-**Projects sidebar** | **Counsel (`0–3`, hidden when `0`)** | **Chief** | **Board** | **Terminals (opens on demand)**
+**Projects sidebar** | **Counsel (`0–5`, hidden when `0`)** | **Chief** | **Board** | **Terminals (opens on demand)**
 
 | Role | Count | Tiered | Responsibilities |
 |---|---|---|---|
 | **Chief** | 1 | No | Coordinates delivery, works directly and delegates tasks. |
-| **Counsel** | 0–3 | No | Advises you privately. Messages to the Chief wait for your approval. |
+| **Counsel** | 0–5 | No | Advises you privately. Messages to the Chief wait for your approval. |
 | **Worker, Frontend, Architect / Advisor, Reviewer, Tester, Image designer** | Up to 5 new members per role and tier | Yes | Each runs a task in its own terminal. Architect / Advisor research and advice are read-only by default. Design work can include documents, schemas, contracts and module skeletons. Image designer generates and iterates on images and visual assets. It runs on Codex or Antigravity, which generate images natively, with the same model, effort and tier controls. |
 
 ### Routing and recovery

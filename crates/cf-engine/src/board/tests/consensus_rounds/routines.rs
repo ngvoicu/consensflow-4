@@ -196,6 +196,26 @@ fn the_coordinator_brings_the_reports_together() {
     assert!(asked.contains("Synthesis saved with round 1, \"Morning\":\nMerge both."), "{asked}");
 }
 
+/// A routine may ask every Counsel a project has room for, in the group or not.
+#[test]
+fn a_coordinated_routine_asks_five_counsels() {
+    let five = ["c1", "c2", "c3", "c4", "c5"];
+    let group = Group::new(&five[..3], &five[3..]);
+    let id = group.runs(&five, true);
+    group.all_reply(&five);
+    assert_eq!(group.awaited(), HashSet::from([group.id("lead")]));
+    let given = group.reads("lead");
+    assert!(five.iter().all(|name| given.contains(&format!("{name}'s view"))), "{given}");
+    group.closes("Merge all.");
+    let ran = group.last_run(id);
+    assert_eq!((ran.state, ran.asked, ran.answered, ran.note), (Ran::Done, 5, 5, None));
+    assert_eq!(
+        group.brought(),
+        ["Routine \"Morning\", round 1: the synthesis\n\nMerge all.\n\nEvery report: cf4 consensus show 1"]
+    );
+    assert!(group.awaited().is_empty() && !group.routine(id).running);
+}
+
 /// The Coordinator may ask once more, a follow-up or a check. One that lets it lapse replied all the
 /// same.
 #[test]

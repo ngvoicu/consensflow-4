@@ -139,7 +139,7 @@ impl MemberRole {
     pub const fn slot_cap(self) -> usize {
         match self {
             Self::Chief => 1,
-            Self::Counsel => 3,
+            Self::Counsel => 5,
             Self::Worker
             | Self::Frontend
             | Self::Architect
@@ -2874,7 +2874,7 @@ mod tests {
             assert_eq!(MemberRole::from_stored_word(role.word()), Some(role));
         }
         assert_eq!(MemberRole::Chief.slot_cap(), 1);
-        assert_eq!(MemberRole::Counsel.slot_cap(), 3);
+        assert_eq!(MemberRole::Counsel.slot_cap(), 5);
         for role in MemberRole::STORED_ALL {
             let taking = MemberRole::TAKING.contains(&role.effective());
             assert_eq!(role.coordinates(), role == MemberRole::Chief);

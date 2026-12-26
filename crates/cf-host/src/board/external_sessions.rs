@@ -238,9 +238,10 @@ impl BoardRuntime {
                     return Err(BoardError::NotAllowed("only the owner can import a session".into()));
                 }
                 let dir = self.project_folder(dir)?;
-                if sessions.len() > 5 {
+                // The Consensus Coordinator takes no place of the Counsels'.
+                if sessions.len() > MemberRole::Chief.slot_cap() + MemberRole::Counsel.slot_cap() + 1 {
                     return Err(refused(
-                        "a project supports a session for its Chief, up to three Counsels and the Consensus Coordinator",
+                        "a project supports a session for its Chief, up to five Counsels and the Consensus Coordinator",
                     ));
                 }
                 for spec in sessions {

@@ -183,6 +183,31 @@ fn first_positions_stay_sealed_until_all_are_in_and_go_to_the_coordinator_in_one
     assert!(refusal(group.replies("c1", None, "And one more thing")).contains("already replied"));
 }
 
+/// The largest group a project may have: sealed until the fifth reply, then one bundle, one synthesis.
+#[test]
+fn five_counsels_reply_and_the_round_closes_on_one_synthesis() {
+    let five = ["c1", "c2", "c3", "c4", "c5"];
+    let group = Group::new(&five, &[]);
+    let round = group.asks("SQLite or files?");
+    assert_eq!(round.participants.len(), 5);
+    group.all_reply(&five[..4]);
+    assert_eq!((group.waiting("lead"), group.status(1, "c5")), (0, Status::Pending));
+    assert_eq!(bodies(&group.shows("lead", None).unwrap()), []);
+
+    group.all_reply(&five[4..]);
+    assert_eq!(group.waiting("lead"), 1);
+    let bundle = group.reads("lead");
+    assert!(bundle.contains("Replied: 5 of 5."), "{bundle}");
+    for name in five {
+        assert!(bundle.contains(&format!("@{name} (position):\n{name}'s view")), "{bundle}");
+        assert_eq!(group.shows(name, None).unwrap().entries.len(), 5, "open to all who took part");
+    }
+
+    let closed = group.closes("SQLite.");
+    assert_eq!((closed.state, closed.synthesis.as_deref()), (State::Closed, Some("SQLite.")));
+    assert!(five.iter().all(|name| status_in(&closed, name) == Status::Answered), "{closed:?}");
+}
+
 /// Better thought of before the round opens, a reply is written again: the last one counts.
 #[test]
 fn a_position_may_be_written_again_while_it_is_sealed() {

@@ -51,10 +51,10 @@ async fn the_person_sets_up_the_group_and_no_member_is_shown_it() {
     let lead = shown(call(counsel("lead", true, false)).unwrap());
     assert!(lead.is_consensus_coordinator && !lead.in_consensus);
     assert!(shown(call(counsel("c1", false, true)).unwrap()).in_consensus);
-    for name in ["c2", "c3"] {
+    for name in ["c2", "c3", "c4", "c5"] {
         assert!(!shown(call(counsel(name, false, false)).unwrap()).in_consensus);
     }
-    assert_eq!(call(counsel("c4", false, false)).unwrap_err().code(), "slot-taken");
+    assert_eq!(call(counsel("c6", false, false)).unwrap_err().code(), "slot-taken");
     assert!(matches!(call(counsel("second", true, false)), Err(BoardError::Refused(_))));
 
     let set = |name: &str, in_consensus| BoardCall::MemberConsensusSet { name: name.to_owned(), in_consensus };

@@ -109,8 +109,8 @@ function CounselTabs({
 }
 
 /**
- * Optional far-left Counsel column: one to three independent private advisors (the project stays
- * read-only), and the Consensus Coordinator where the team has one. A Counsel alone fills it; two
+ * Optional far-left Counsel column: up to `COUNSEL_CAP` independent private advisors (the project
+ * stays read-only), and the Consensus Coordinator where the team has one. A Counsel alone fills it; two
  * or more, or a Coordinator, are shown one at a time by tab. Every terminal stays mounted under
  * its Counsel's name, those not looked at and those of a collapsed column hidden by
  * `display: none`: no tab, and no member's coming or going, unmounts or replays another's

@@ -201,11 +201,13 @@ describe("a hire into a slot, shared by New project and Project settings", () =>
     expect(hireCountFor("chief", 3, 0)).toEqual({ count: 1, most: 1 });
   });
 
-  it("offers a new Counsel a name not taken, up to the cap of three: counsel, counsel2, counsel3", () => {
-    expect(COUNSEL_CAP).toBe(3);
+  it("offers a new Counsel a name not taken, up to the cap of five: counsel, counsel2 … counsel5", () => {
+    expect(COUNSEL_CAP).toBe(5);
     expect(nextCounselName([])).toBe("counsel");
     expect(nextCounselName(["chief", "counsel"])).toBe("counsel2");
     expect(nextCounselName(["counsel", "counsel2"])).toBe("counsel3");
+    expect(nextCounselName(["counsel", "counsel2", "counsel3"])).toBe("counsel4");
+    expect(nextCounselName(["counsel", "counsel2", "counsel3", "counsel4"])).toBe("counsel5");
     // The first name free, where one in the middle was fired.
     expect(nextCounselName(["counsel", "counsel3"])).toBe("counsel2");
   });

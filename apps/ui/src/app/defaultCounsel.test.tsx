@@ -45,6 +45,11 @@ const SAVED: DefaultCounsel = {
     { name: "bob", ...LUNA, effort: "low", inConsensus: false },
   ],
 };
+/** One for every Counsel place a project has. */
+const FULL: DefaultCounsel = {
+  ...SAVED,
+  counsels: [...SAVED.counsels, ...["cyd", "dov", "eve"].map((name) => ({ name, ...LUNA, inConsensus: true }))],
+};
 const WORKER: MemberSpec = { name: "", role: "worker", harness: "pi", model: "openai/luna", effort: "low", read: null, args: [], tier: "standard" };
 
 const member = (name: string, over: Partial<MemberView> = {}): MemberView => ({
@@ -210,9 +215,9 @@ describe("a form's Counsels and what is saved of them", () => {
 });
 
 describe("the seats of the Default Counsel a project lacks", () => {
-  const ALL: DefaultCounsel = { ...SAVED, counsels: [...SAVED.counsels, { name: "cyd", ...LUNA, inConsensus: true }] };
   const chief = member("chief", { role: "chief" });
   const lead = member("lead", { isConsensusCoordinator: true });
+  const some = (...names: string[]) => names.map((name) => member(name));
   const lacks = (saved: DefaultCounsel | null, ...members: MemberView[]) => {
     const { coordinator, joining, optIn, counsels, noRoom, total } = missingFromDefaultCounsel(saved, [chief, ...members]);
     return { coordinator: coordinator?.name ?? null, joining, optIn, counsels: counsels.map(({ draft, inConsensus }) => [draft.name, inConsensus]), noRoom, total };
@@ -220,8 +225,9 @@ describe("the seats of the Default Counsel a project lacks", () => {
   const NOTHING = { coordinator: null, joining: [], optIn: [], counsels: [], noRoom: [], total: 0 };
 
   it("is all of them in a project with a Chief alone, as they are saved", () => {
-    expect(lacks(ALL)).toEqual({ coordinator: "coordinator", joining: [], optIn: [], counsels: [["ada", true], ["bob", false], ["cyd", true]], noRoom: [], total: 4 });
-    const { coordinator, counsels } = missingFromDefaultCounsel(ALL, [chief]);
+    const five = [["ada", true], ["bob", false], ["cyd", true], ["dov", true], ["eve", true]];
+    expect(lacks(FULL)).toEqual({ coordinator: "coordinator", joining: [], optIn: [], counsels: five, noRoom: [], total: 6 });
+    const { coordinator, counsels } = missingFromDefaultCounsel(FULL, [chief]);
     expect(coordinator).toMatchObject({ harness: "pi", model: "openai/luna", effort: "high", args: ["--calm"] });
     expect(counsels[1]!.draft).toMatchObject({ harness: "pi", model: "openai/luna", effort: "low", args: [] });
   });
@@ -229,18 +235,19 @@ describe("the seats of the Default Counsel a project lacks", () => {
   it("is nothing with no default, an empty one, or every place taken, naming who has none", () => {
     expect(lacks(null)).toEqual(NOTHING);
     expect(lacks({ coordinator: null, counsels: [] })).toEqual(NOTHING);
-    expect(lacks(ALL, member("x"), member("y"), member("z"), lead)).toEqual({ ...NOTHING, noRoom: ["ada", "bob", "cyd"] });
-    expect(lacks(ALL, member("ada"), member("bob"), member("cyd"), lead)).toEqual(NOTHING);
+    expect(lacks(FULL, ...some("v", "w", "x", "y", "z"), lead)).toEqual({ ...NOTHING, noRoom: ["ada", "bob", "cyd", "dov", "eve"] });
+    expect(lacks(FULL, ...some("ada", "bob", "cyd", "dov", "eve"), lead)).toEqual(NOTHING);
   });
 
-  it("leaves out a Counsel there by name, whatever its case, and stops at three", () => {
-    expect(lacks(ALL, member("Ada"), lead).counsels).toEqual([["bob", false], ["cyd", true]]);
-    expect(lacks(ALL, member("own"), member("BOB"), lead)).toMatchObject({ counsels: [["ada", true]], noRoom: ["cyd"], total: 1 });
+  it("leaves out a Counsel there by name, whatever its case, and stops at five", () => {
+    expect(lacks(FULL, member("Ada"), lead).counsels).toEqual([["bob", false], ["cyd", true], ["dov", true], ["eve", true]]);
+    expect(lacks(FULL, ...some("own", "BOB"), lead)).toMatchObject({ counsels: [["ada", true], ["cyd", true], ["dov", true]], noRoom: ["eve"], total: 3 });
   });
 
-  it("is the Coordinator alone beside three Counsels, under a name no one has", () => {
-    expect(lacks(ALL, member("ada"), member("bob"), member("cyd"))).toEqual({ ...NOTHING, coordinator: "coordinator", joining: ["ada", "cyd"], optIn: ["ada", "cyd"], total: 1 });
-    expect(lacks(ALL, member("ada"), member("bob"), member("Coordinator")).coordinator).toBe("coordinator2");
+  it("is the Coordinator alone beside five Counsels, under a name no one has", () => {
+    const joining = ["ada", "cyd", "dov", "eve"];
+    expect(lacks(FULL, ...some("ada", "bob", "cyd", "dov", "eve"))).toEqual({ ...NOTHING, coordinator: "coordinator", joining, optIn: joining, total: 1 });
+    expect(lacks(FULL, ...some("ada", "bob", "cyd", "dov", "Coordinator")).coordinator).toBe("coordinator2");
     // A Counsel saved under that name keeps it, as in New project.
     const named: DefaultCounsel = { ...SAVED, counsels: [{ name: "coordinator", ...LUNA, inConsensus: true }] };
     expect(lacks(named)).toMatchObject({ coordinator: "coordinator2", counsels: [["coordinator", true]] });
@@ -342,6 +349,18 @@ describe("Settings → Default Counsel & Consensus", () => {
     expect(page.querySelector(".settings-tab-flag")).toBeNull();
   });
 
+  it("holds five Counsels beside the Coordinator, then offers no more, and saves them all", async () => {
+    const host = makeHost({ counsel: { ...FULL, counsels: FULL.counsels.slice(0, 4) } });
+    const panel = (await settings(host, "defaultCounsel")).querySelector<HTMLElement>("#settings-panel-defaultCounsel")!;
+    expect(panel.querySelector(".leader-empty-label")?.textContent).toBe("Counsel (4/5)");
+    await press(panel, "Hire Counsel");
+    expect(panel.querySelector(".leader-empty")).toBeNull();
+    await set(field(panel, "Harness for Counsel 5"), "pi");
+    await press(panel, "Save");
+    expect(host.saved()?.coordinator).not.toBeNull();
+    expect(host.saved()?.counsels.map((one) => [one.name, one.inConsensus])).toEqual([["ada", true], ["bob", false], ["cyd", true], ["dov", true], ["counsel", true]]);
+  });
+
   it("opens on what is saved, asks before losing an edit, and keeps it through a refusal", async () => {
     const host = makeHost({ counsel: SAVED });
     const onClose = vi.fn();
@@ -423,9 +442,10 @@ describe("Project settings with Consensus", () => {
   const open = (host: ReturnType<typeof makeHost>, view: BoardView, onChanged = () => undefined) =>
     mount(<ProjectSettingsDialog bridge={host.bridge} board={view} onChanged={onChanged} onClose={() => undefined} />);
 
-  it("adds a Coordinator beside three Counsels, by its mark, and discloses the shared session as it does", async () => {
+  it("adds a Coordinator beside five Counsels, by its mark, and discloses the shared session as it does", async () => {
+    const five = ["c1", "c2", "c3", "c4", "c5"];
     const host = makeHost();
-    const page = await open(host, board(member("c1"), member("c2"), member("c3")));
+    const page = await open(host, board(...five.map((name) => member(name))));
     expect(page.querySelector('.in-consensus, [role="note"]')).toBeNull();
     await press(page, "Add Consensus Coordinator");
     expect(page.querySelector('[role="note"]')?.textContent).toContain(CONSENSUS_PRIVACY);
@@ -438,11 +458,7 @@ describe("Project settings with Consensus", () => {
       expect.objectContaining({ call: "memberAdd", name: "coordinator", role: "counsel", harness: "pi", model: "openai/luna", is_consensus_coordinator: true }),
     ]);
     // Adding a Coordinator automatically opts in every existing regular Counsel.
-    expect(host.sent("memberConsensusSet")).toEqual([
-      { call: "memberConsensusSet", name: "c1", in_consensus: true },
-      { call: "memberConsensusSet", name: "c2", in_consensus: true },
-      { call: "memberConsensusSet", name: "c3", in_consensus: true },
-    ]);
+    expect(host.sent("memberConsensusSet")).toEqual(five.map((name) => ({ call: "memberConsensusSet", name, in_consensus: true })));
     expect(page.textContent).toContain("Added @coordinator as Consensus Coordinator.");
   });
 
@@ -484,7 +500,7 @@ describe("Project settings with Consensus", () => {
     const onChanged = vi.fn();
     const page = await open(host, board(member("c1", { inConsensus: true }), member("c2"), member("lead", { isConsensusCoordinator: true })), onChanged as () => undefined);
     expect(page.querySelector('[role="note"]')?.textContent).toContain(CONSENSUS_PRIVACY);
-    expect(page.querySelector(".leader-empty-label")?.textContent).toBe("Counsel (2/3)");
+    expect(page.querySelector(".leader-empty-label")?.textContent).toBe("Counsel (2/5)");
     expect([...page.querySelectorAll<HTMLInputElement>(".in-consensus input")].map((one) => one.checked)).toEqual([true, false]);
     await act(async () => field(page, "Include @c2 in Consensus").click());
     await act(async () => field(page, "Include @c1 in Consensus").click());
@@ -544,6 +560,22 @@ describe("Project settings → Leadership → Apply default", () => {
     expect(onChanged).toHaveBeenCalledTimes(1);
     expect(leadership(page).querySelector('[role="status"]')?.textContent).toBe("Added @coordinator, @ada and @bob.");
     expect(page.querySelector(".staff-add")).toBeNull();
+  });
+
+  it("adds a whole default of five Counsels and their Coordinator, each once", async () => {
+    const host = makeHost({ counsel: FULL });
+    const page = await show(host, board());
+    expect(summary(page)).toBe("This project lacks 5 Counsels and the Consensus Coordinator of this host's default Counsel & Consensus.");
+    await press(page, APPLY);
+    expect(host.sent("memberAdd").map((one) => [one.name, one.in_consensus ?? false])).toEqual([
+      ["coordinator", false],
+      ["ada", true],
+      ["bob", false],
+      ["cyd", true],
+      ["dov", true],
+      ["eve", true],
+    ]);
+    expect(leadership(page).querySelector('[role="status"]')?.textContent).toBe("Added @coordinator, @ada, @bob, @cyd, @dov and @eve.");
   });
 
   it("adds only what is missing, includes the Counsels there once the group is, and discloses that before", async () => {
@@ -621,7 +653,7 @@ describe("Project settings → Leadership → Apply default", () => {
     const whole = await show(makeHost({ counsel: SAVED }), board(member("ada"), member("bob"), member("lead", { isConsensusCoordinator: true })));
     expect(summary(whole)).toBe("All seats from this host's default Counsel & Consensus are present.");
     expect(button(whole, APPLY).disabled).toBe(true);
-    const taken = await show(makeHost({ counsel: SAVED }), board(member("x"), member("y"), member("z"), member("lead", { isConsensusCoordinator: true })));
+    const taken = await show(makeHost({ counsel: SAVED }), board(...["v", "w", "x", "y", "z"].map((name) => member(name)), member("lead", { isConsensusCoordinator: true })));
     expect(summary(taken)).toBe("No Counsel place is free for @ada and @bob from this host's default Counsel & Consensus.");
     expect(button(taken, APPLY).disabled).toBe(true);
     for (const counsel of [null, { coordinator: null, counsels: [] }]) {

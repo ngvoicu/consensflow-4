@@ -1,7 +1,7 @@
 // Multi-column resizable and collapsible workspace layout (`A2-14`, `#18`, `#30`, `CCB-20`).
 //
 // Left-to-right columns (to the right of the Projects sidebar):
-//   [Counsel (0..3, hidden when 0)] | [Chief (always)] | [Board (always)] | [Terminals (closed until clicked)]
+//   [Counsel (0..5, hidden when 0)] | [Chief (always)] | [Board (always)] | [Terminals (closed until clicked)]
 //
 // Horizontal shares persist per visible column set (`shares.<cols>`) only on explicit user drags.
 // Minimum widths (320px per terminal column, 280px for board) are always enforced; when minimums

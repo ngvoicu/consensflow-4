@@ -1,4 +1,4 @@
-//! Project Routines on the wire: a prompt one to three Counsels are sent by themselves, on chosen
+//! Project Routines on the wire: a prompt one to five Counsels are sent by themselves, on chosen
 //! weekdays at fixed times, or on demand alone, whose reports go to the person's Inbox or through the
 //! project's Consensus Coordinator first.
 //!
@@ -128,7 +128,7 @@ impl RoutineSchedule {
 pub struct RoutineSpec {
     pub name: String,
     pub prompt: String,
-    /// The Counsels asked, by name: one to three.
+    /// The Counsels asked, by name: one to five.
     pub members: Vec<String>,
     /// The Consensus Coordinator brings their reports back as one. Takes at least two Counsels.
     pub coordinated: bool,

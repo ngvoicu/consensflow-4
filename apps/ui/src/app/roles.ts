@@ -25,7 +25,7 @@ export const SELECTABLE_ROLES: readonly SelectableMemberRole[] = [
 
 export const ROLE_CAPABILITIES: Record<MemberRole, RoleCapabilities> = {
   chief: { coordinates: true, outlivesTasks: true, takesTasks: false, slotCap: 1 },
-  counsel: { coordinates: false, outlivesTasks: true, takesTasks: false, slotCap: 3 },
+  counsel: { coordinates: false, outlivesTasks: true, takesTasks: false, slotCap: 5 },
   worker: { coordinates: false, outlivesTasks: false, takesTasks: true, slotCap: 5 },
   frontend: { coordinates: false, outlivesTasks: false, takesTasks: true, slotCap: 5 },
   architect: { coordinates: false, outlivesTasks: false, takesTasks: true, slotCap: 5 },

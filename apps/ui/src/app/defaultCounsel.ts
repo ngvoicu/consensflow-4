@@ -15,7 +15,7 @@ export interface CounselDraft {
   inConsensus: boolean;
 }
 
-/** The private advisors a form holds: up to three Counsels, and the Coordinator beside them. */
+/** The private advisors a form holds: up to `COUNSEL_CAP` Counsels, and the Coordinator beside them. */
 export interface CounselDrafts {
   coordinator: MemberDraft | null;
   counsels: CounselDraft[];

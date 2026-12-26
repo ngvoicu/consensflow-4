@@ -125,7 +125,7 @@ describe("the New project form and hiring from a slot", () => {
     ]);
   });
 
-  it("supports up to 3 Counsels with model-wait gating and multi-instance tiered Image designers", async () => {
+  it("supports up to 5 Counsels with model-wait gating and multi-instance tiered Image designers", async () => {
     const page = document.createElement("div");
     document.body.append(page);
     root = createRoot(page);
@@ -133,34 +133,34 @@ describe("the New project form and hiring from a slot", () => {
     set(field(page, "directory"), "/work/p");
     set(field(page, "Harness for the Chief"), "pi");
 
-    // None to start with; each Hire adds one under the next name, and the empty well goes at the cap (3/3).
+    // None to start with; each Hire adds one under the next name, and the empty well goes at the cap (5/5).
     const well = () => page.querySelector(".leader-empty .leader-empty-label")?.textContent ?? null;
     const counselNames = () => [...page.querySelectorAll<HTMLInputElement>('.leader-card[data-role="counsel"] input[aria-label^="Name of"]')].map((one) => one.value);
-    expect(well()).toBe("Counsel (0/3)");
-    expect(counselNames()).toEqual([]);
-    press(page, "Hire Counsel");
-    expect(well()).toBe("Counsel (1/3)");
-    expect(counselNames()).toEqual(["counsel"]);
-    press(page, "Hire Counsel");
-    expect(well()).toBe("Counsel (2/3)");
-    expect(counselNames()).toEqual(["counsel", "counsel2"]);
-    press(page, "Hire Counsel");
-    expect(counselNames()).toEqual(["counsel", "counsel2", "counsel3"]);
+    const five = ["counsel", "counsel2", "counsel3", "counsel4", "counsel5"];
+    for (const at of five.keys()) {
+      expect(well()).toBe(`Counsel (${at}/5)`);
+      expect(counselNames()).toEqual(five.slice(0, at));
+      press(page, "Hire Counsel");
+    }
+    expect(counselNames()).toEqual(five);
     expect([...page.querySelectorAll(".leader-empty button")].map((one) => one.textContent)).toEqual(["Add Consensus Coordinator"]);
     // Each says what stays read-only: the project, not all the Counsel may keep.
     const counselCards = [...page.querySelectorAll('.leader-card[data-role="counsel"]')];
-    expect(counselCards.map((one) => one.querySelector(".leader-badge")?.textContent)).toEqual(Array(3).fill("project read-only"));
+    expect(counselCards.map((one) => one.querySelector(".leader-badge")?.textContent)).toEqual(Array(5).fill("project read-only"));
     expect(counselCards.map((one) => one.querySelector(":scope > .leader-fields > .dialog-help")?.textContent)).toEqual(
-      Array(3).fill("Private advisor; project stays read-only. Drafts to Chief wait for your approval."),
+      Array(5).fill("Private advisor; project stays read-only. Drafts to Chief wait for your approval."),
     );
     expect([...page.querySelectorAll(".dialog-help")].map((one) => one.textContent)).toContain(
-      "Every project has one Chief of Staff and up to 3 optional Counsels (private advisors; project stays read-only; drafts to Chief wait for your approval).",
+      "Every project has one Chief of Staff and up to 5 optional Counsels (private advisors; project stays read-only; drafts to Chief wait for your approval).",
     );
     expect(page.textContent).not.toMatch(/read-only (advisor|counsel)/i);
     // Counsel on agy (stale/unusable models) must block submission until fixed.
     set(field(page, "Harness for Counsel 1"), "agy");
-    set(field(page, "Harness for Counsel 2"), "pi");
-    set(field(page, "Harness for Counsel 3"), "pi");
+    for (const at of [2, 3, 4, 5]) set(field(page, `Harness for Counsel ${at}`), "pi");
+    // The Coordinator is beside the five, not one of them.
+    press(page, "Add Consensus Coordinator");
+    expect(page.querySelector(".leader-empty")).toBeNull();
+    set(field(page, "Harness for the Consensus Coordinator"), "pi");
     const startBtn = [...page.querySelectorAll<HTMLButtonElement>("button")].find((b) => b.textContent === "Start project")!;
     expect(startBtn.disabled).toBe(true);
     set(field(page, "Harness for Counsel 1"), "pi");
@@ -178,9 +178,8 @@ describe("the New project form and hiring from a slot", () => {
     const started = calls.find((call) => call.call === "projectStart");
     expect(started && started.call === "projectStart" ? started.members.map((m) => [m.name, m.role, m.tier]) : null).toEqual([
       ["chief", "chief", null],
-      ["counsel", "counsel", null],
-      ["counsel2", "counsel", null],
-      ["counsel3", "counsel", null],
+      ...five.map((name) => [name, "counsel", null]),
+      ["coordinator", "counsel", null],
       ["d1", "designer", "complex"],
       ["d2", "designer", "complex"],
     ]);

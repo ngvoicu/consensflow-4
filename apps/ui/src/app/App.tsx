@@ -215,7 +215,7 @@ function useHostReach(state: LinkState, connection: string, live = true): number
 
 /**
  * The window: projects sidebar on the left and a resizable, collapsible workspace:
- *   [Counsel (0..3)] | [Chief (always)] | [Board (always)] | [Terminals (closed until clicked)]
+ *   [Counsel (0..5)] | [Chief (always)] | [Board (always)] | [Terminals (closed until clicked)]
  * Columns collapse via CSS `display: none` so mounted terminals never unmount or replay (`#17`).
  */
 export function App({

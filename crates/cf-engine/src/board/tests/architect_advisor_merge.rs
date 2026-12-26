@@ -1,6 +1,6 @@
 //! Tests for single Architect / Advisor (A1 runtime pooling & grandfathering, `[OE-09]` one-time
 //! legacy global rules transition & immediate unblocked dispatch, retired `advisor` rejection) and
-//! 3-Counsel cap + isolation.
+//! 5-Counsel cap + isolation.
 
 use super::*;
 use cf_proto::{RoleRules, SlotWait};
@@ -300,39 +300,30 @@ fn oe09_upgraded_store_with_legacy_rules_dispatches_architect_work_immediately_a
 }
 
 #[test]
-fn three_counsels_cap_and_full_sibling_isolation() {
+fn five_counsels_cap_and_full_sibling_isolation() {
     let demo = demo();
     let you = Caller::Person;
-    let c1 = demo.board.member_add(&you, &demo.project, "c1", MemberRole::Counsel, "pi", None, &[], "p-c1").unwrap();
-    let c2 = demo.board.member_add(&you, &demo.project, "c2", MemberRole::Counsel, "pi", None, &[], "p-c2").unwrap();
-    let c3 = demo.board.member_add(&you, &demo.project, "c3", MemberRole::Counsel, "pi", None, &[], "p-c3").unwrap();
-    assert_eq!(
-        demo.board
-            .member_add(&you, &demo.project, "c4", MemberRole::Counsel, "pi", None, &[], "p-c4")
-            .unwrap_err()
-            .code(),
-        "slot-taken"
-    );
+    let add = |n: usize| {
+        let (name, pass) = (format!("c{n}"), format!("p-c{n}"));
+        demo.board.member_add(&you, &demo.project, &name, MemberRole::Counsel, "pi", None, &[], &pass)
+    };
+    let counsels: Vec<Member> = (1..=5).map(|n| add(n).unwrap()).collect();
+    assert_eq!(add(6).unwrap_err().code(), "slot-taken");
 
-    let (call1, call2, call3) = (Caller::Member(c1.clone()), Caller::Member(c2.clone()), Caller::Member(c3.clone()));
-    // Each Counsel sees BOTH other Counsels in `sibling_counsel_ids`.
-    assert_eq!(demo.board.sibling_counsel_ids(&call1, demo.project.id).unwrap(), vec![c2.id, c3.id]);
-    assert_eq!(demo.board.sibling_counsel_ids(&call2, demo.project.id).unwrap(), vec![c1.id, c3.id]);
-    assert_eq!(demo.board.sibling_counsel_ids(&call3, demo.project.id).unwrap(), vec![c1.id, c2.id]);
-
-    // Private messages to c2 and c3 are completely invisible to c1.
-    let m2 = demo.board.say(&you, &demo.project, "c2", "Secret for c2").unwrap();
-    let m3 = demo.board.say(&you, &demo.project, "c3", "Secret for c3").unwrap();
-    let m1 = demo.board.say(&you, &demo.project, "c1", "Secret for c1").unwrap();
-    assert!(demo.board.authorize_message_by_id(&call1, &demo.project, None, m1.id, "project").is_ok());
-    assert!(matches!(
-        demo.board.authorize_message_by_id(&call1, &demo.project, None, m2.id, "project"),
-        Err(BoardError::NotFound(_))
-    ));
-    assert!(matches!(
-        demo.board.authorize_message_by_id(&call1, &demo.project, None, m3.id, "project"),
-        Err(BoardError::NotFound(_))
-    ));
-    assert!(demo.board.can_inspect_member_history(&call1, &demo.project, &c2).is_err());
-    assert!(demo.board.can_inspect_member_history(&call1, &demo.project, &c3).is_err());
+    let notes: Vec<_> =
+        counsels.iter().map(|counsel| demo.board.say(&you, &demo.project, &counsel.name, "Secret").unwrap()).collect();
+    for counsel in &counsels {
+        let caller = Caller::Member(counsel.clone());
+        let siblings: Vec<i64> = counsels.iter().map(|other| other.id).filter(|&id| id != counsel.id).collect();
+        assert_eq!(demo.board.sibling_counsel_ids(&caller, demo.project.id).unwrap(), siblings);
+        for (other, note) in counsels.iter().zip(&notes) {
+            let read = demo.board.authorize_message_by_id(&caller, &demo.project, None, note.id, "project");
+            if other.id == counsel.id {
+                assert!(read.is_ok(), "{} reads its own", counsel.name);
+            } else {
+                assert!(matches!(read, Err(BoardError::NotFound(_))), "{} of {}", counsel.name, other.name);
+                assert!(demo.board.can_inspect_member_history(&caller, &demo.project, other).is_err());
+            }
+        }
+    }
 }

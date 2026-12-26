@@ -3,6 +3,7 @@ use std::io::Write;
 #[cfg(unix)]
 use std::os::unix::fs::{symlink, PermissionsExt};
 
+use cf_proto::board::MemberSpec;
 use cf_proto::MemberSessionSpec;
 use serde_json::json;
 
@@ -636,6 +637,45 @@ async fn invalid_or_conflicting_imports_never_create_a_partial_team() {
         custom.to_str()
     );
     assert!(rt.board.ledger().projects().unwrap().is_empty());
+}
+
+/// The Chief, five Counsels and the Coordinator may each continue a session; an eighth is refused
+/// with nothing made.
+#[tokio::test]
+async fn every_standing_member_may_continue_a_session_and_no_eighth() {
+    let tmp = tempfile::tempdir().unwrap();
+    let home = cf_base::paths::canonical(tmp.path()).unwrap();
+    let rt = runtime(&home);
+    let names = ["chief", "lead", "c1", "c2", "c3", "c4", "c5"];
+    let mut call = project_start(&home, "unused");
+    let BoardCall::ProjectStart { members, sessions, .. } = &mut call else { unreachable!() };
+    members.extend(
+        names[1..].iter().map(|&name| MemberSpec {
+            is_consensus_coordinator: name == "lead",
+            ..spec(name, MemberRole::Counsel, "pi")
+        }),
+    );
+    *sessions = names
+        .iter()
+        .map(|name| {
+            pi_record(&home, &home, &format!("saved-{name}"));
+            MemberSessionSpec { member: (*name).into(), session_id: format!("saved-{name}") }
+        })
+        .collect();
+    let mut eight = call.clone();
+    let BoardCall::ProjectStart { sessions, .. } = &mut eight else { unreachable!() };
+    sessions.push(MemberSessionSpec { member: "helper".into(), session_id: "saved-helper".into() });
+    let refused = rt.handle(None, None, None, None, eight).unwrap_err().to_string();
+    assert!(refused.contains("up to five Counsels"), "{refused}");
+    assert!(rt.board.ledger().projects().unwrap().is_empty());
+
+    rt.handle(None, None, None, None, call).unwrap();
+    let ledger = rt.board.ledger();
+    for name in names {
+        let member = ledger.member_by_name(1, name).unwrap().unwrap();
+        let claimed = ledger.external_session_find_claim("pi", &format!("saved-{name}")).unwrap();
+        assert_eq!(claimed, Some(member.id), "{name}");
+    }
 }
 
 #[cfg(unix)]

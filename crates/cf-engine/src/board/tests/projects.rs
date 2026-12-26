@@ -58,14 +58,15 @@ fn a_project_starts_with_one_chief_whoever_else_is_on_its_team() {
         )
         .unwrap();
     assert_eq!(board.ledger().chief(project.id).unwrap().as_ref(), members.first());
-    // Up to 3 Counsels total; 4th returns SlotTaken.
-    board.member_add(&you, &project, "counsel1", MemberRole::Counsel, "pi", None, &[], "p-c1").unwrap();
-    board.member_add(&you, &project, "counsel2", MemberRole::Counsel, "pi", None, &[], "p-c2").unwrap();
-    board.member_add(&you, &project, "counsel3", MemberRole::Counsel, "pi", None, &[], "p-c3").unwrap();
-    assert_eq!(
-        board.member_add(&you, &project, "counsel4", MemberRole::Counsel, "pi", None, &[], "p-c4").unwrap_err().code(),
-        "slot-taken"
-    );
+    // Up to 5 Counsels total; the 6th returns SlotTaken.
+    let add_counsel = |n: usize| {
+        let (name, pass) = (format!("counsel{n}"), format!("p-c{n}"));
+        board.member_add(&you, &project, &name, MemberRole::Counsel, "pi", None, &[], &pass)
+    };
+    for n in 1..=5 {
+        add_counsel(n).unwrap();
+    }
+    assert_eq!(add_counsel(6).unwrap_err().code(), "slot-taken");
 }
 
 #[test]

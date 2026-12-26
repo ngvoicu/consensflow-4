@@ -66,6 +66,8 @@ const counsel = (name: string, over: Partial<MemberView> = {}): MemberView => ({
 const REGULAR = [counsel("c1", { inConsensus: true }), counsel("c2", { inConsensus: true }), counsel("c3")];
 const GROUP = [...REGULAR, counsel("coordinator", { isConsensusCoordinator: true })];
 const ALL = GROUP.map((one) => one.name);
+/** Every Counsel a project may have, all taking part. */
+const FIVE = ["c1", "c2", "c3", "c4", "c5"].map((name) => counsel(name, { inConsensus: true }));
 
 const participant = (member: string, over: Partial<ConsensusParticipantView> = {}): ConsensusParticipantView => ({
   member,
@@ -198,11 +200,11 @@ async function column(first: Shown = {}, answer: Answer = { kind: "ok" }) {
 }
 
 describe("the Counsel column's tabs", () => {
-  it("has one for each of two or three Counsels while none is the Coordinator, whatever the board says of rounds, and none for one", async () => {
-    for (const count of [1, 2, 3]) {
+  it("has one for each of two to five Counsels while none is the Coordinator, whatever the board says of rounds, and none for one", async () => {
+    for (const count of [1, 2, 3, 4, 5]) {
       for (const consensus of [undefined, null, { rounds: [CLOSED, round({ participants: [participant("c2", { liveState: "blocked" })] })] }]) {
-        const { page, drawn, tab } = await column({ counsels: REGULAR.slice(0, count), consensus });
-        const names = ALL.filter((name) => name !== "coordinator").slice(0, count);
+        const { page, drawn, tab } = await column({ counsels: FIVE.slice(0, count), consensus });
+        const names = FIVE.slice(0, count).map((one) => one.name);
         expect([...page.querySelectorAll('[role="tab"]')].map((one) => one.textContent)).toEqual(count > 1 ? names.map((name) => `@${name}`) : []);
         expect(page.querySelector(".consensus-panel, .counsel-tab-place, .counsel-tab-dot, [data-kind=\"consensus\"]")).toBeNull();
         expect(page.querySelectorAll(".terminal-card").length).toBe(count);
@@ -511,6 +513,30 @@ describe("the rounds' record", () => {
     const colour = (el: HTMLElement) => el.style.getPropertyValue("--speaker");
     expect(colour(entries[0]!)).not.toBe(colour(entries[1]!));
     expect([colour(row("c1")), colour(tab("c1"))]).toEqual([colour(entries[0]!), colour(entries[0]!)]);
+  });
+
+  it("tells five Counsels apart by colour beside the Coordinator, on tab, row and entry, and never by a state's", async () => {
+    const names = FIVE.map((one) => one.name);
+    const asked = round({
+      participants: names.map((name) => participant(name, { status: "answered", liveState: "answered", answeredVersion: 2 })),
+      entries: names.map((member, at) => ({ member, kind: "position", version: 2, body: `Position of ${member}.`, createdAtMs: 3 + at })),
+    });
+    const { page, openRecord, row, tab, press, drawn } = await column({
+      counsels: [...FIVE, counsel("coordinator", { isConsensusCoordinator: true })],
+      consensus: { rounds: [asked] },
+    });
+    expect([...page.querySelectorAll('[role="tab"]')].map((one) => one.textContent)).toEqual(["Consensus", ...names.map((name) => `@${name}in group`)]);
+    expect(page.querySelector(".consensus-progress")?.textContent).toContain("5 of 5");
+    await openRecord();
+    const colour = (el: HTMLElement) => el.style.getPropertyValue("--speaker");
+    const colours = names.map((name) => colour(tab(name)));
+    expect(new Set(colours).size).toBe(5);
+    // Amber needs the person, violet works, green answered, fuchsia is the group's, and grey has left the team.
+    for (const taken of ["", "#fcd34d", "#a78bfa", "#6ee7b7", "#e879f9", "#d4d4d8"]) expect(colours).not.toContain(taken);
+    expect(names.map((name) => colour(row(name)))).toEqual(colours);
+    expect([...page.querySelectorAll<HTMLElement>(".consensus-entry")].map((one) => [one.dataset.member, colour(one)])).toEqual(names.map((name, at) => [name, colours[at]]));
+    await press(tab("c5"));
+    expect(drawn()).toEqual(["c5"]);
   });
 
   it("follows the active round again once it is pressed, and keeps an earlier round that was picked", async () => {
