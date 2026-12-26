@@ -1,9 +1,12 @@
 // The Default Counsel of a host, between what the host keeps and what a form holds. It fills in
-// the New project form and nothing else: no project already there follows it.
+// the New project form, and a project already there is given the seats it lacks only when the
+// person asks: no project follows it by itself.
 
 import type { DefaultCoordinatorSpec } from "../bindings/DefaultCoordinatorSpec";
 import type { DefaultCounsel } from "../bindings/DefaultCounsel";
-import { emptyDraft, type MemberDraft, nextName } from "./projectForms";
+import type { MemberView } from "../bindings/MemberView";
+import { splitCounsels } from "./consensus";
+import { COUNSEL_CAP, emptyDraft, type MemberDraft, nextName } from "./projectForms";
 
 /** One Counsel in a form: `id` keeps its card when another is removed. */
 export interface CounselDraft {
@@ -51,6 +54,74 @@ export function draftsFromDefault(saved: DefaultCounsel | null): CounselDrafts {
   return {
     coordinator: saved.coordinator && drafted(nextCoordinatorName(saved.counsels.map((one) => one.name)), saved.coordinator),
     counsels: saved.counsels.map((one, at) => ({ id: at + 1, draft: drafted(one.name, one), inConsensus: one.inConsensus })),
+  };
+}
+
+/** What a project lacks of its host's Default Counsel, in the order it is added. */
+export interface MissingCounsel {
+  coordinator: MemberDraft | null;
+  /**
+   * Counsels already there that take part once a Coordinator is added now. One that did before the
+   * last Coordinator was removed still has its mark, and takes part again unasked.
+   */
+  joining: string[];
+  /** Those of `joining` without the mark: each is to be given it. */
+  optIn: string[];
+  counsels: Array<{ draft: MemberDraft; inConsensus: boolean }>;
+  /** Saved Counsels left out because every Counsel place is taken. */
+  noRoom: string[];
+  /** How many seats are added. */
+  total: number;
+}
+
+const nameKey = (name: string): string => name.trim().toLowerCase();
+
+/**
+ * The seats of `saved` that `members` has no one in, up to the Counsels a project may have.
+ * Whoever is there stays as they are, but for joining the group a first Coordinator starts.
+ */
+export function missingFromDefaultCounsel(saved: DefaultCounsel | null, members: readonly MemberView[]): MissingCounsel {
+  const { coordinator, regular } = splitCounsels(members.filter((one) => one.role === "counsel"));
+  const wanted = saved?.counsels ?? [];
+  const present = new Set(regular.map((one) => nameKey(one.name)));
+  // Names a Counsel cannot have here: everyone's but the Counsels' own, and each one planned below.
+  const others = members.map((one) => nameKey(one.name)).filter((name) => !present.has(name));
+
+  let addCoordinator: MemberDraft | null = null;
+  if (saved?.coordinator && !coordinator) {
+    // As in New project, the Counsels keep their saved names and the Coordinator's gives way.
+    const name = nextCoordinatorName([...others, ...present, ...wanted.map((one) => nameKey(one.name))]);
+    addCoordinator = drafted(name, saved.coordinator);
+    others.push(name);
+  }
+  const hasGroup = coordinator !== null || addCoordinator !== null;
+
+  const counsels: MissingCounsel["counsels"] = [];
+  const noRoom: string[] = [];
+  const keptPrivate = new Set<string>();
+  for (const one of wanted) {
+    const own = one.name.trim();
+    // Where another member has its name, it is hired, or was by an earlier apply, under the next one free.
+    const name = others.includes(nameKey(own)) ? nextName(nameKey(own), others) : own;
+    if (!one.inConsensus) keptPrivate.add(nameKey(name));
+    if (present.has(nameKey(name))) continue;
+    if (regular.length + counsels.length >= COUNSEL_CAP) {
+      noRoom.push(own);
+      continue;
+    }
+    counsels.push({ draft: drafted(name, one), inConsensus: hasGroup && one.inConsensus });
+    others.push(nameKey(name));
+  }
+
+  const joining = addCoordinator ? regular.filter((one) => one.inConsensus || !keptPrivate.has(nameKey(one.name))) : [];
+  const names = (some: readonly MemberView[]) => some.map((one) => one.name);
+  return {
+    coordinator: addCoordinator,
+    joining: names(joining),
+    optIn: names(joining.filter((one) => !one.inConsensus)),
+    counsels,
+    noRoom,
+    total: counsels.length + (addCoordinator ? 1 : 0),
   };
 }
 

@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import type { BoardCall } from "../../bindings/BoardCall";
 import type { BoardView } from "../../bindings/BoardView";
+import type { DefaultCounsel } from "../../bindings/DefaultCounsel";
 import type { MemberSpec } from "../../bindings/MemberSpec";
 import type { MemberView } from "../../bindings/MemberView";
 import type { ProjectView } from "../../bindings/ProjectView";
@@ -10,7 +11,7 @@ import { ask } from "../../host/board";
 import type { Bridge } from "../../host/bridge";
 import type { HostIdentityInfo } from "../../host/link";
 import { splitCounsels } from "../consensus";
-import { nextCoordinatorName } from "../defaultCounsel";
+import { type MissingCounsel, missingFromDefaultCounsel, nextCoordinatorName } from "../defaultCounsel";
 import { defaultSlotPreview, differingSlotSet, slotKey } from "../defaultTeam";
 import { type Own, pickWaits, useModels } from "../models";
 import { Dialog } from "../parts";
@@ -21,6 +22,7 @@ import {
   draftOf,
   emptyDraft,
   formatRunsOn,
+  listed,
   type MemberDraft,
   nextCounselName,
   parentPeersInFolder,
@@ -62,6 +64,26 @@ interface OpenLeaderEditor {
 type ApplyDefaultConfirm =
   | { kind: "team" }
   | { kind: "slot"; role: SlotRole; tier: Tier; occupiedCount: number; clearsSlot: boolean };
+
+/** What the Leadership section says of the host's Default Counsel. */
+function defaultCounselWords(saved: DefaultCounsel | null, missing: MissingCounsel): string {
+  if (!saved || (saved.coordinator === null && saved.counsels.length === 0)) {
+    return "No default Counsel & Consensus saved in Settings yet.";
+  }
+  const at = (names: readonly string[]) => listed(names.map((name) => `@${name}`));
+  const noRoom = missing.noRoom.length > 0 ? `No Counsel place is free for ${at(missing.noRoom)} from this host's default Counsel & Consensus.` : "";
+  if (missing.total === 0) {
+    return noRoom || "All seats from this host's default Counsel & Consensus are present.";
+  }
+  const count = missing.counsels.length;
+  const seats = [
+    ...(count > 0 ? [`${count} ${count === 1 ? "Counsel" : "Counsels"}`] : []),
+    ...(missing.coordinator ? ["the Consensus Coordinator"] : []),
+  ];
+  // Whose private session the first Coordinator would ask is said before it is added.
+  const joining = missing.joining.length > 0 ? ` Applying it also includes ${at(missing.joining)} in Consensus.` : "";
+  return `This project lacks ${listed(seats)} of this host's default Counsel & Consensus.${joining}${noRoom && ` ${noRoom}`}`;
+}
 
 /**
  * Project settings dialog: Leadership (mandatory Chief, up to `COUNSEL_CAP` Counsels and an
@@ -146,6 +168,36 @@ export function ProjectSettingsDialog({
     };
   }, [bridge]);
 
+  /** Undefined until the host says what it is: one that never does is offered no default. */
+  const [defaultCounsel, setDefaultCounsel] = useState<DefaultCounsel | null | undefined>(undefined);
+  useEffect(() => {
+    let alive = true;
+    setDefaultCounsel(undefined);
+    void ask(bridge, null, { call: "defaultCounselGet" }).then((answer) => {
+      if (!alive) return;
+      if (answer.ok && answer.reply.reply === "defaultCounsel") {
+        setDefaultCounsel(answer.reply.config);
+      }
+    });
+    return () => {
+      alive = false;
+    };
+  }, [bridge]);
+  const missing = useMemo(() => missingFromDefaultCounsel(defaultCounsel ?? null, board.members), [defaultCounsel, board.members]);
+
+  const missingSeats = [...(missing.coordinator ? [missing.coordinator] : []), ...missing.counsels.map((one) => one.draft)]
+    .map((one) => `@${one.name} (${formatRunsOn(one, { harnesses: harnesses ?? undefined, showDefaultModel: true })})`)
+    .join(", ");
+
+  // The host a run of several calls is for: null once the dialog is gone.
+  const bridgeRef = useRef<Bridge | null>(bridge);
+  useEffect(() => {
+    bridgeRef.current = bridge;
+    return () => {
+      bridgeRef.current = null;
+    };
+  }, [bridge]);
+
   const differingSlots = board.defaultTeamDiffering ?? [];
   const differingKeys = useMemo(() => differingSlotSet(differingSlots), [differingSlots]);
   const differingOccupiedCount = useMemo(
@@ -203,6 +255,11 @@ export function ProjectSettingsDialog({
     slotsRefusal.current?.scrollIntoView?.({ block: "center" });
   }, [refusal]);
   const [said, setSaid] = useState<{ where: "leadership" | "slots"; text: string; tone?: MoveWords["tone"] } | null>(null);
+  // What went wrong is said below the cards, which a run of additions pushes further down.
+  const saidBad = useRef<HTMLParagraphElement>(null);
+  useEffect(() => {
+    saidBad.current?.scrollIntoView?.({ block: "center" });
+  }, [said]);
 
   const [pendingRetry, setPendingRetry] = useState<string | null>(null);
   const retryFor = (member: MemberView, where: "leadership" | "slots") => {
@@ -354,6 +411,19 @@ export function ProjectSettingsDialog({
   const rawLeaderWaits = openLeader ? pickWaits(openLeader.draft, models.reads[openLeader.draft.harness], leaderOwn) : null;
   const leaderWaits = rawLeaderWaits ? capitalize(rawLeaderWaits) : null;
 
+  /** Why a member just added has no terminal, where it was to have one. */
+  const notStarted = (now: MemberView): string | null => (!project.paused && !now.running ? now.held : null);
+
+  /** Brings Counsels already there into Consensus, one after another; answers what was refused. */
+  const includeCounsels = async (names: readonly string[]): Promise<string[]> => {
+    const refused: string[] = [];
+    for (const name of names) {
+      const answer = await ask(bridge, project.slug, { call: "memberConsensusSet", name, in_consensus: true });
+      if (!answer.ok) refused.push(`could not include @${name}: ${answer.why}`);
+    }
+    return refused;
+  };
+
   const saveLeader = async () => {
     if (!openLeader || leaderWaits) {
       return;
@@ -394,26 +464,21 @@ export function ProjectSettingsDialog({
       setRefusal(answer.why);
       return;
     }
-    let optInProblem: string | null = null;
-    if (openLeader.member === null && openLeader.coordinator && answer.reply.reply === "member") {
-      for (const one of counsels) {
-        if (one.inConsensus) continue;
-        const optIn = await ask(bridge, project.slug, { call: "memberConsensusSet", name: one.name, in_consensus: true });
-        if (!optIn.ok && optInProblem === null) {
-          optInProblem = `@${one.name}: ${optIn.why}`;
-        }
-      }
-    }
+    const notIncluded =
+      openLeader.member === null && openLeader.coordinator && answer.reply.reply === "member"
+        ? await includeCounsels(counsels.filter((one) => !one.inConsensus).map((one) => one.name))
+        : [];
     setBusy(false);
     if (answer.reply.reply === "memberChanged") {
       reportMemberChange("leadership", answer.reply.member, null);
     } else if (answer.reply.reply === "member") {
       const now = answer.reply.member;
       const done = openLeader.coordinator ? `Added @${now.name} as Consensus Coordinator` : `Hired @${now.name}`;
-      if (now.role === "counsel" && !project.paused && !now.running && now.held) {
-        setSaid({ where: "leadership", text: `${done}, but failed to start: ${now.held}`, tone: "bad" });
-      } else if (optInProblem) {
-        setSaid({ where: "leadership", text: `${done}, but could not include ${optInProblem}`, tone: "bad" });
+      const why = now.role === "counsel" ? notStarted(now) : null;
+      if (why) {
+        setSaid({ where: "leadership", text: `${done}, but failed to start: ${why}`, tone: "bad" });
+      } else if (notIncluded[0]) {
+        setSaid({ where: "leadership", text: `${done}, but ${notIncluded[0]}`, tone: "bad" });
       } else {
         setSaid({ where: "leadership", text: `${done}.` });
       }
@@ -434,6 +499,49 @@ export function ProjectSettingsDialog({
     }
     setSaid({ where: "leadership", text: inConsensus ? `@${name} takes part in Consensus.` : `@${name} is private again.` });
     onChanged();
+  };
+
+  /**
+   * Adds the seats of the Default Counsel this project lacks, one after another, up to the first
+   * refused. The Coordinator goes first: a Counsel can take part only in a group that is there.
+   */
+  const applyDefaultLeadership = async () => {
+    const seats = [
+      ...(missing.coordinator ? [{ draft: missing.coordinator, marks: { is_consensus_coordinator: true } }] : []),
+      ...missing.counsels.map(({ draft, inConsensus }) => ({ draft, marks: inConsensus ? { in_consensus: true } : {} })),
+    ];
+    setApplyingDefault("leadership");
+    openSlotForm(null);
+    setOpenLeader(null);
+    const added: string[] = [];
+    const problems: string[] = [];
+    let refused: string | null = null;
+    for (const { draft, marks } of seats) {
+      const listing = models.reads[draft.harness];
+      const read = draft.model !== "" && listing?.state === "read" ? listing.read : null;
+      const answer = await ask(bridge, project.slug, { call: "memberAdd", ...specOf({ ...draft, read }, "counsel"), ...marks });
+      if (!answer.ok || answer.reply.reply !== "member") {
+        refused = `Could not add @${draft.name}: ${answer.ok ? `the host answered ${answer.reply.reply}` : answer.why}`;
+        break;
+      }
+      const now = answer.reply.member;
+      added.push(`@${now.name}`);
+      const why = notStarted(now);
+      if (why) problems.push(`@${now.name} failed to start: ${why}`);
+      if (draft === missing.coordinator) problems.push(...(await includeCounsels(missing.optIn)));
+      if (bridgeRef.current !== bridge) break;
+    }
+    if (added.length > 0) onChanged();
+    // Closed, or on another host now: there is no one here to tell.
+    if (bridgeRef.current === null) return;
+    setApplyingDefault(null);
+    if (bridgeRef.current !== bridge) return;
+    const done = added.length > 0 ? `Added ${listed(added)}${problems.length > 0 ? `, but ${problems.join("; ")}` : ""}` : null;
+    setSaid({
+      where: "leadership",
+      text: refused === null ? `${done}.` : [done, refused].filter(Boolean).join(". "),
+      ...(refused !== null || problems.length > 0 ? { tone: "bad" as const } : {}),
+    });
   };
 
   const applyDefaultSlots = async (slots: TeamSlot[] | null) => {
@@ -511,7 +619,7 @@ export function ProjectSettingsDialog({
   const coordStatus = (member: MemberView) => <span className="member-meta">{memberStatusText(member, board.tasks)}</span>;
   const saidAt = (where: "leadership" | "slots") =>
     said?.where !== where ? null : said.tone === "bad" ? (
-      <p className="dialog-refusal" role="alert">{said.text}</p>
+      <p ref={saidBad} className="dialog-refusal" role="alert">{said.text}</p>
     ) : (
       <p className="dialog-note" role="status" data-tone={said.tone}>{said.text}</p>
     );
@@ -629,11 +737,28 @@ export function ProjectSettingsDialog({
           </span>
         </label>
         {recoveryProblem && <p className="dialog-refusal" role="alert">{recoveryProblem}</p>}
-        <fieldset className="project-section">
+        <fieldset className="project-section" disabled={applyingDefault !== null}>
           <legend>Leadership</legend>
-          <p className="dialog-help">
-            One mandatory Chief of Staff and up to {COUNSEL_CAP} optional Counsels (private advisors; project stays read-only; drafts to Chief wait for your approval).
-          </p>
+          <div className="team-section-head">
+            <div className="team-section-copy">
+              <p className="dialog-help">
+                One mandatory Chief of Staff and up to {COUNSEL_CAP} optional Counsels (private advisors; project stays read-only; drafts to Chief wait for your approval).
+              </p>
+              {defaultCounsel !== undefined ? <p className="dialog-note">{defaultCounselWords(defaultCounsel, missing)}</p> : null}
+            </div>
+            {defaultCounsel !== undefined ? (
+              <button
+                type="button"
+                className="quiet-button team-apply-default-btn"
+                aria-label="Apply default Counsel & Consensus"
+                title={missingSeats ? `Adds ${missingSeats}` : undefined}
+                disabled={busy || applyingDefault !== null || missing.total === 0}
+                onClick={() => void applyDefaultLeadership()}
+              >
+                {applyingDefault === "leadership" ? "Applying…" : "Apply default"}
+              </button>
+            ) : null}
+          </div>
           <div className="leadership-grid">
             {chief ? (
               <div className="leader-card" data-role="chief" data-member={chief.name}>
@@ -706,7 +831,7 @@ export function ProjectSettingsDialog({
               </div>
             )}
           </div>
-          {coordinator || openLeader?.coordinator ? <ConsensusPrivacyNote /> : null}
+          {coordinator || openLeader?.coordinator || missing.joining.length > 0 ? <ConsensusPrivacyNote /> : null}
           {openLeader ? (
             <SlotMemberForm
               as="form"

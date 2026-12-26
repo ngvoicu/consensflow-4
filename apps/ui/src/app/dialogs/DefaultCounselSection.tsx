@@ -11,8 +11,8 @@ import { useHarnesses } from "./MemberFields";
 
 /**
  * Settings → Default Counsel & Consensus: the Counsels and the Consensus Coordinator the New
- * project form starts with on this host. It fills in that form and nothing else: unlike the
- * Default Team, no project already there ever changes with it.
+ * project form starts with on this host. Saving it changes no project already there: Project
+ * settings adds the seats one lacks, when the person asks.
  */
 export function DefaultCounselSection({
   bridge,
@@ -141,7 +141,8 @@ export function DefaultCounselSection({
             <h3 className="settings-panel-title">Default Counsel & Consensus</h3>
             <p className="dialog-help">
               Up to {COUNSEL_CAP} Counsels and an optional Consensus Coordinator for new projects on {hostLabel}.{" "}
-              <strong>Only pre-fills the New project dialog.</strong> Saving never changes existing projects.
+              Pre-fills New project, and can be applied to missing seats in Project settings.{" "}
+              <strong>Saving never changes existing projects.</strong>
             </p>
           </header>
           <fieldset className="default-team-fieldset" disabled={busy}>

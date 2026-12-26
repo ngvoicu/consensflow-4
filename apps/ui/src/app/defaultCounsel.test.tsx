@@ -15,7 +15,7 @@ import type { MemberView } from "../bindings/MemberView";
 import type { Bridge } from "../host/bridge";
 import type { HostIdentityInfo } from "../host/link";
 import { CONSENSUS_PRIVACY } from "./consensus";
-import { countDirtyCounsels, defaultFromDrafts, draftsFromDefault, NO_COUNSELS, nextCoordinatorName } from "./defaultCounsel";
+import { countDirtyCounsels, defaultFromDrafts, draftsFromDefault, missingFromDefaultCounsel, NO_COUNSELS, nextCoordinatorName } from "./defaultCounsel";
 import { AppSettingsDialog, NewProjectDialog, ProjectSettingsDialog, type SettingsSection } from "./ProjectDialogs";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
@@ -83,11 +83,12 @@ const board = (...members: MemberView[]): BoardView => ({
   defaultTeamDiffering: [],
 });
 
-function makeHost(start: { counsel?: DefaultCounsel | null; team?: MemberSpec[] | null; rules?: GlobalRules } = {}) {
+function makeHost(start: { counsel?: DefaultCounsel | null; noDefaultCounsel?: boolean; team?: MemberSpec[] | null; rules?: GlobalRules } = {}) {
   let counsel = start.counsel ?? null;
   let rules: GlobalRules = start.rules ?? { all: "", roles: [] };
   let refusal: string | null = null;
   let held: string | null = null;
+  const refusedNames = new Map<string, string>();
   const calls: BoardCall[] = [];
   const reply = (call: BoardCall): Extract<HostResponse, { kind: "board" }>["reply"] | null => {
     switch (call.call) {
@@ -106,7 +107,7 @@ function makeHost(start: { counsel?: DefaultCounsel | null; team?: MemberSpec[] 
           read: "tok.pi",
         };
       case "defaultCounselGet":
-        return { reply: "defaultCounsel", config: counsel };
+        return start.noDefaultCounsel ? null : { reply: "defaultCounsel", config: counsel };
       case "defaultCounselSet":
         counsel = call.config;
         return { reply: "defaultCounsel", config: counsel };
@@ -142,12 +143,14 @@ function makeHost(start: { counsel?: DefaultCounsel | null; team?: MemberSpec[] 
         refusal = null;
         return { kind: "error", code: "refused", message };
       }
+      const notThisOne = "name" in req.call && typeof req.call.name === "string" ? refusedNames.get(req.call.name) : undefined;
+      if (notThisOne) return { kind: "error", code: "refused", message: notThisOne };
       const said = reply(req.call);
       return said ? { kind: "board", reply: said } : { kind: "ok" };
     },
   };
   const sent = <C extends BoardCall["call"]>(call: C) => calls.filter((one): one is Extract<BoardCall, { call: C }> => one.call === call);
-  return { bridge, calls, sent, saved: () => counsel, refuseNext: (why: string) => (refusal = why), holdHired: (why: string) => (held = why) };
+  return { bridge, calls, sent, saved: () => counsel, refuseNext: (why: string) => (refusal = why), refuseFor: (name: string, why: string) => refusedNames.set(name, why), holdHired: (why: string) => (held = why) };
 }
 
 let root: Root | null = null;
@@ -206,6 +209,69 @@ describe("a form's Counsels and what is saved of them", () => {
   });
 });
 
+describe("the seats of the Default Counsel a project lacks", () => {
+  const ALL: DefaultCounsel = { ...SAVED, counsels: [...SAVED.counsels, { name: "cyd", ...LUNA, inConsensus: true }] };
+  const chief = member("chief", { role: "chief" });
+  const lead = member("lead", { isConsensusCoordinator: true });
+  const lacks = (saved: DefaultCounsel | null, ...members: MemberView[]) => {
+    const { coordinator, joining, optIn, counsels, noRoom, total } = missingFromDefaultCounsel(saved, [chief, ...members]);
+    return { coordinator: coordinator?.name ?? null, joining, optIn, counsels: counsels.map(({ draft, inConsensus }) => [draft.name, inConsensus]), noRoom, total };
+  };
+  const NOTHING = { coordinator: null, joining: [], optIn: [], counsels: [], noRoom: [], total: 0 };
+
+  it("is all of them in a project with a Chief alone, as they are saved", () => {
+    expect(lacks(ALL)).toEqual({ coordinator: "coordinator", joining: [], optIn: [], counsels: [["ada", true], ["bob", false], ["cyd", true]], noRoom: [], total: 4 });
+    const { coordinator, counsels } = missingFromDefaultCounsel(ALL, [chief]);
+    expect(coordinator).toMatchObject({ harness: "pi", model: "openai/luna", effort: "high", args: ["--calm"] });
+    expect(counsels[1]!.draft).toMatchObject({ harness: "pi", model: "openai/luna", effort: "low", args: [] });
+  });
+
+  it("is nothing with no default, an empty one, or every place taken, naming who has none", () => {
+    expect(lacks(null)).toEqual(NOTHING);
+    expect(lacks({ coordinator: null, counsels: [] })).toEqual(NOTHING);
+    expect(lacks(ALL, member("x"), member("y"), member("z"), lead)).toEqual({ ...NOTHING, noRoom: ["ada", "bob", "cyd"] });
+    expect(lacks(ALL, member("ada"), member("bob"), member("cyd"), lead)).toEqual(NOTHING);
+  });
+
+  it("leaves out a Counsel there by name, whatever its case, and stops at three", () => {
+    expect(lacks(ALL, member("Ada"), lead).counsels).toEqual([["bob", false], ["cyd", true]]);
+    expect(lacks(ALL, member("own"), member("BOB"), lead)).toMatchObject({ counsels: [["ada", true]], noRoom: ["cyd"], total: 1 });
+  });
+
+  it("is the Coordinator alone beside three Counsels, under a name no one has", () => {
+    expect(lacks(ALL, member("ada"), member("bob"), member("cyd"))).toEqual({ ...NOTHING, coordinator: "coordinator", joining: ["ada", "cyd"], optIn: ["ada", "cyd"], total: 1 });
+    expect(lacks(ALL, member("ada"), member("bob"), member("Coordinator")).coordinator).toBe("coordinator2");
+    // A Counsel saved under that name keeps it, as in New project.
+    const named: DefaultCounsel = { ...SAVED, counsels: [{ name: "coordinator", ...LUNA, inConsensus: true }] };
+    expect(lacks(named)).toMatchObject({ coordinator: "coordinator2", counsels: [["coordinator", true]] });
+  });
+
+  it("gives a Counsel another name where a worker has its own, and knows it by that name after", () => {
+    const worker = member("Ada", { role: "worker", tier: "standard" });
+    expect(lacks(SAVED, worker, lead).counsels).toEqual([["ada1", true], ["bob", false]]);
+    expect(lacks(SAVED, worker, lead, member("ada1"), member("bob"))).toEqual(NOTHING);
+  });
+
+  it("names each Counsel that takes part again by the mark a removed Coordinator left, and gives it none", () => {
+    const marked = { inConsensus: true };
+    // Even one saved as private: its mark, not the default, decides.
+    expect(lacks(SAVED, member("ada", marked), member("bob", marked), member("own"))).toMatchObject({ joining: ["ada", "bob", "own"], optIn: ["own"] });
+    expect(lacks(SAVED, member("ada", marked), lead)).toMatchObject({ joining: [], optIn: [] });
+  });
+
+  it("keeps a Counsel saved as private so under the other name a worker's made it take", () => {
+    const worker = member("bob", { role: "worker", tier: "standard" });
+    expect(lacks(SAVED, worker, member("ada"), member("bob1"))).toMatchObject({ coordinator: "coordinator", counsels: [], joining: ["ada"], optIn: ["ada"] });
+  });
+
+  it("brings Counsels into Consensus with a first Coordinator only, and none saved as private", () => {
+    expect(lacks(SAVED, member("ada"), member("bob"), member("own")).optIn).toEqual(["ada", "own"]);
+    expect(lacks(SAVED, member("own"), lead)).toMatchObject({ joining: [], optIn: [] });
+    // With no Coordinator, saved or there, there is no group to take part in.
+    expect(lacks({ ...SAVED, coordinator: null })).toMatchObject({ coordinator: null, counsels: [["ada", false], ["bob", false]] });
+  });
+});
+
 describe("Settings with several sections edited", () => {
   it("names them as a sentence lists them before anything is discarded", async () => {
     const host = makeHost({ team: [WORKER] });
@@ -247,11 +313,11 @@ describe("Global rules → Consensus Coordinator", () => {
 });
 
 describe("Settings → Default Counsel & Consensus", () => {
-  it("says it only fills in New project, and saves apart from the Default Team", async () => {
+  it("says what it is for, and saves apart from the Default Team", async () => {
     const host = makeHost();
     const page = await settings(host, "defaultCounsel");
     const panel = page.querySelector<HTMLElement>("#settings-panel-defaultCounsel")!;
-    expect(panel.textContent).toContain("Only pre-fills the New project dialog. Saving never changes existing projects.");
+    expect(panel.textContent).toContain("Pre-fills New project, and can be applied to missing seats in Project settings. Saving never changes existing projects.");
     expect(button(panel, "Save").disabled).toBe(true);
 
     await press(panel, "Hire Counsel");
@@ -445,5 +511,129 @@ describe("Project settings with Consensus", () => {
     const after = await open(host, board(member("c1", { inConsensus: true })));
     expect(after.querySelector('.in-consensus, [role="note"]')).toBeNull();
     expect(button(after, "Add Consensus Coordinator").disabled).toBe(false);
+  });
+});
+
+describe("Project settings → Leadership → Apply default", () => {
+  const APPLY = "Apply default Counsel & Consensus";
+  const show = (host: ReturnType<typeof makeHost>, view: BoardView, onChanged: () => void = () => undefined) =>
+    mount(<ProjectSettingsDialog bridge={host.bridge} board={view} onChanged={onChanged} onClose={() => undefined} />);
+  const leadership = (page: HTMLElement) => page.querySelector<HTMLElement>("fieldset.project-section")!;
+  const summary = (page: HTMLElement) => leadership(page).querySelector(".team-section-copy .dialog-note")?.textContent;
+  const changes = (host: ReturnType<typeof makeHost>) =>
+    host.calls.flatMap((one) => (one.call === "memberAdd" || one.call === "memberConsensusSet" ? [[one.call, one.name]] : []));
+
+  it("adds the Coordinator first, then each Counsel, and says so", async () => {
+    const host = makeHost({ counsel: SAVED });
+    const onChanged = vi.fn();
+    const page = await show(host, board(), onChanged);
+    expect(summary(page)).toBe("This project lacks 2 Counsels and the Consensus Coordinator of this host's default Counsel & Consensus.");
+    expect(button(page, APPLY).title).toContain("@coordinator (Pi · openai/luna · high · args: --calm), @ada (Pi · openai/luna · high), @bob");
+    // No one's private session is brought into a group by it, so there is nothing to disclose yet.
+    expect(page.querySelector('[role="note"]')).toBeNull();
+    await press(page, "Hire Counsel");
+    await press(page, APPLY);
+
+    const luna = { call: "memberAdd", role: "counsel", harness: "pi", model: "openai/luna", read: "tok.pi", tier: null };
+    expect(host.sent("memberAdd")).toEqual([
+      { ...luna, name: "coordinator", effort: "high", args: ["--calm"], is_consensus_coordinator: true },
+      { ...luna, name: "ada", effort: "high", args: [], in_consensus: true },
+      { ...luna, name: "bob", effort: "low", args: [] },
+    ]);
+    expect(host.sent("memberConsensusSet")).toEqual([]);
+    expect(onChanged).toHaveBeenCalledTimes(1);
+    expect(leadership(page).querySelector('[role="status"]')?.textContent).toBe("Added @coordinator, @ada and @bob.");
+    expect(page.querySelector(".staff-add")).toBeNull();
+  });
+
+  it("adds only what is missing, includes the Counsels there once the group is, and discloses that before", async () => {
+    const host = makeHost({ counsel: SAVED });
+    const page = await show(host, board(member("own"), member("bob")));
+    expect(summary(page)).toBe("This project lacks 1 Counsel and the Consensus Coordinator of this host's default Counsel & Consensus. Applying it also includes @own in Consensus.");
+    expect(page.querySelector('[role="note"]')?.textContent).toContain(CONSENSUS_PRIVACY);
+    await press(page, APPLY);
+    // bob is saved as private, and stays so.
+    expect(changes(host)).toEqual([["memberAdd", "coordinator"], ["memberConsensusSet", "own"], ["memberAdd", "ada"]]);
+    expect(host.calls.some((one) => one.call === "memberChange" || one.call === "memberRemove")).toBe(false);
+  });
+
+  it("discloses Counsels still marked from a Coordinator removed before, and does not mark them again", async () => {
+    const host = makeHost({ counsel: SAVED });
+    const page = await show(host, board(member("ada", { inConsensus: true }), member("bob")));
+    expect(summary(page)).toBe("This project lacks the Consensus Coordinator of this host's default Counsel & Consensus. Applying it also includes @ada in Consensus.");
+    expect(page.querySelector('[role="note"]')?.textContent).toContain(CONSENSUS_PRIVACY);
+    await press(page, APPLY);
+    expect(changes(host)).toEqual([["memberAdd", "coordinator"]]);
+  });
+
+  it("stops at the first seat refused, and says what was added and why the rest was not", async () => {
+    const host = makeHost({ counsel: SAVED });
+    host.refuseFor("ada", "pi is not signed in");
+    const onChanged = vi.fn();
+    const page = await show(host, board(), onChanged);
+    await press(page, APPLY);
+    expect(changes(host)).toEqual([["memberAdd", "coordinator"], ["memberAdd", "ada"]]);
+    expect(onChanged).toHaveBeenCalledTimes(1);
+    expect(leadership(page).querySelector('[role="alert"]')?.textContent).toBe("Added @coordinator. Could not add @ada: pi is not signed in");
+    expect(button(page, APPLY).disabled).toBe(false);
+
+    host.refuseFor("coordinator", "the board is busy");
+    await press(page, APPLY);
+    expect(onChanged).toHaveBeenCalledTimes(1);
+    expect(leadership(page).querySelector('[role="alert"]')?.textContent).toBe("Could not add @coordinator: the board is busy");
+  });
+
+  it("goes on past a seat that does not start or a Counsel not included, and says both", async () => {
+    const host = makeHost({ counsel: { ...SAVED, counsels: SAVED.counsels.slice(0, 1) } });
+    host.holdHired("no terminal");
+    host.refuseFor("own", "a round is active");
+    const page = await show(host, board(member("own")));
+    await press(page, APPLY);
+    expect(leadership(page).querySelector('[role="alert"]')?.textContent).toBe(
+      "Added @coordinator and @ada, but @coordinator failed to start: no terminal; could not include @own: a round is active; @ada failed to start: no terminal.",
+    );
+  });
+
+  it("holds the section while it runs, and adds no more once the dialog is closed", async () => {
+    const host = makeHost({ counsel: SAVED });
+    let answer = () => {};
+    const bridge: Bridge = {
+      ...host.bridge,
+      request: async (req) => {
+        const said = await host.bridge.request(req);
+        if (req.op === "board" && req.call.call === "memberAdd") await new Promise<void>((done) => (answer = done));
+        return said;
+      },
+    };
+    const onChanged = vi.fn();
+    const page = await mount(<ProjectSettingsDialog bridge={bridge} board={board()} onChanged={onChanged} onClose={() => undefined} />);
+    await press(page, APPLY);
+    expect(button(page, APPLY).textContent).toBe("Applying…");
+    expect(button(page, "Hire Counsel").matches(":disabled")).toBe(true);
+    act(() => root?.unmount());
+    root = null;
+    await act(async () => answer());
+    expect(changes(host)).toEqual([["memberAdd", "coordinator"]]);
+    expect(onChanged).toHaveBeenCalledTimes(1);
+  });
+
+  it("has nothing to apply with every seat there, or with no default saved", async () => {
+    const whole = await show(makeHost({ counsel: SAVED }), board(member("ada"), member("bob"), member("lead", { isConsensusCoordinator: true })));
+    expect(summary(whole)).toBe("All seats from this host's default Counsel & Consensus are present.");
+    expect(button(whole, APPLY).disabled).toBe(true);
+    const taken = await show(makeHost({ counsel: SAVED }), board(member("x"), member("y"), member("z"), member("lead", { isConsensusCoordinator: true })));
+    expect(summary(taken)).toBe("No Counsel place is free for @ada and @bob from this host's default Counsel & Consensus.");
+    expect(button(taken, APPLY).disabled).toBe(true);
+    for (const counsel of [null, { coordinator: null, counsels: [] }]) {
+      const none = await show(makeHost({ counsel }), board());
+      expect(summary(none)).toBe("No default Counsel & Consensus saved in Settings yet.");
+      expect(button(none, APPLY).disabled).toBe(true);
+    }
+  });
+
+  it("is not offered by a host that keeps no Default Counsel", async () => {
+    const page = await show(makeHost({ noDefaultCounsel: true }), board());
+    expect(summary(page)).toBeUndefined();
+    expect(page.querySelector(`[aria-label="${APPLY}"]`)).toBeNull();
   });
 });
