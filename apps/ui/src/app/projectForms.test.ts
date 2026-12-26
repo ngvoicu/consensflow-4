@@ -4,7 +4,7 @@ import type { ProjectView } from "../bindings/ProjectView";
 import {
   CONTINUE_SESSION_ID_CAPABILITY, COUNSEL_CAP, draftOf, groupOfParent, groupProjects, hasSiblingThreads, HIRED_AS_ADVISOR_TIP, hireCountFor, hiredAs, isMenuKey, menuItemAfter,
   nameFromFolder, nextCounselName, nextProjectAfterArchive, parentPeersInFolder, parentsNamed, parentsOf, placedWithin, PROJECT_THREADS_CAPABILITY, projectSaid, projectTitle, projectToShow, roleGroupName, roleName, ROUTED_AS_ADVISOR_TIP,
-  routedAs, SESSION_ID_HINT, sessionIdPlaceholder, sessionIdProblem, sessionSpecsOf, SLOT_ROLES, slotRoleOf, specOf, TAKING_ROLES, threadName, TIERS,
+  routedAs, selectParentThreads, SESSION_ID_HINT, sessionIdPlaceholder, sessionIdProblem, sessionSpecsOf, SLOT_ROLES, slotRoleOf, specOf, TAKING_ROLES, threadName, TIERS,
   trimmedSessionId,
 } from "./projectForms";
 import { fixtureLink } from "../host/fixture";
@@ -462,5 +462,59 @@ describe("parent projects and threads helpers", () => {
     expect(projectToShow([otherActive, pantryOld], "pantry-gone", null, wsPantry.id)).toBe("other");
     // Only archived projects left anywhere -> falls back to archived.
     expect(projectToShow([pantryOld], "pantry-gone", null, wsPantry.id)).toBe("pantry-old");
+  });
+
+  it("partitions parent threads into open, archived, closable, liveliestOpen, and openGroup in host order", () => {
+    const pantryPaused = thread("pantry-paused", "Ops", "paused", "/work/pantry", wsPantry);
+    const pantryClosed2 = thread("pantry-docs", "Docs", "closed", "/work/pantry", wsPantry);
+    const pantryOld2 = thread("pantry-older", "Older", "archived", "/work/pantry", wsPantry);
+    const mixed = [pantryOld, pantryBilling, pantryPaused, pantryOld2, pantryMain, pantryClosed2];
+
+    const full = selectParentThreads(mixed);
+    expect(slugs(full.open)).toEqual(["pantry-billing", "pantry-paused", "pantry", "pantry-docs"]);
+    expect(slugs(full.archived)).toEqual(["pantry-old", "pantry-older"]);
+    expect(slugs(full.closable)).toEqual(["pantry-paused", "pantry"]);
+    expect(full.liveliestOpen?.slug).toBe("pantry");
+    expect(full.openGroup).toBe("active");
+
+    // Without active threads, paused leads liveliestOpen and stays closable when tellsClosed is true.
+    const pausedAndClosed = selectParentThreads([pantryOld, pantryBilling, pantryPaused]);
+    expect(slugs(pausedAndClosed.open)).toEqual(["pantry-billing", "pantry-paused"]);
+    expect(slugs(pausedAndClosed.closable)).toEqual(["pantry-paused"]);
+    expect(pausedAndClosed.liveliestOpen?.slug).toBe("pantry-paused");
+    expect(pausedAndClosed.openGroup).toBe("paused");
+
+    // On hosts that do not tell closed from paused (tellsClosed: false), paused is treated as closed and not closable.
+    const legacyHost = selectParentThreads([pantryOld, pantryBilling, pantryPaused], { tellsClosed: false });
+    expect(slugs(legacyHost.open)).toEqual(["pantry-billing", "pantry-paused"]);
+    expect(slugs(legacyHost.closable)).toEqual([]);
+    expect(legacyHost.liveliestOpen?.slug).toBe("pantry-billing");
+    expect(legacyHost.openGroup).toBe("closed");
+
+    // workspaceId scopes selection to matching workspace threads and ignores other workspaces and legacy projects.
+    const scoped = selectParentThreads([ledgerSolo, legacyA, pantryOld, pantryBilling, kitchenOtherParent, pantryPaused], {
+      workspaceId: wsPantry.id,
+    });
+    expect(slugs(scoped.open)).toEqual(["pantry-billing", "pantry-paused"]);
+    expect(slugs(scoped.archived)).toEqual(["pantry-old"]);
+    expect(slugs(scoped.closable)).toEqual(["pantry-paused"]);
+    expect(scoped.liveliestOpen?.slug).toBe("pantry-paused");
+    expect(scoped.openGroup).toBe("paused");
+
+    // Empty or all-archived inputs yield empty open/closable, null liveliestOpen, and archived openGroup.
+    const onlyArchived = selectParentThreads([pantryOld, pantryOld2]);
+    expect(onlyArchived.open).toEqual([]);
+    expect(slugs(onlyArchived.archived)).toEqual(["pantry-old", "pantry-older"]);
+    expect(onlyArchived.closable).toEqual([]);
+    expect(onlyArchived.liveliestOpen).toBeNull();
+    expect(onlyArchived.openGroup).toBe("archived");
+
+    expect(selectParentThreads([])).toEqual({
+      open: [],
+      archived: [],
+      closable: [],
+      liveliestOpen: null,
+      openGroup: "archived",
+    });
   });
 });

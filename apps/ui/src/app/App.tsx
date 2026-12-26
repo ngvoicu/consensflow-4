@@ -69,7 +69,6 @@ import { ROUTINE_ON_DEMAND_CAPABILITY, ROUTINES_CAPABILITY } from "./routines";
 import { PROJECT_ACTS, type ProjectAct, runParentAct, useProjectActs } from "./projectActs";
 import {
   CONTINUE_SESSION_ID_CAPABILITY,
-  groupOfParent,
   hasSiblingThreads,
   nextProjectAfterArchive,
   parentPeersInFolder,
@@ -82,6 +81,7 @@ import {
   projectsNamed,
   projectTitle,
   projectToShow,
+  selectParentThreads,
   takesTasks,
   threadName,
 } from "./projectForms";
@@ -1132,10 +1132,7 @@ export function App({
         const targetGroup =
           moved.to === "archived"
             ? "archived"
-            : groupOfParent(
-                projects.filter((each) => !each.archived && each.workspace?.id === one.workspace!.id),
-                canRoutines,
-              );
+            : selectParentThreads(projects, { tellsClosed: canRoutines, workspaceId: one.workspace.id }).openGroup;
         if (foldedParents.has(foldId)) {
           focusInProjects(`.project-group[data-group="${targetGroup}"] ${parentHeadOf(`ws:${one.workspace.id}`)}`);
           return;
@@ -1188,20 +1185,9 @@ export function App({
       });
     }
   };
-  const actOnParent = async (parent: ParentProject, section: "open" | "archived", act: ProjectAct) => {
-    const targets =
-      act === "close"
-        ? parent.threads.filter((one) => {
-            const g = projectGroup(one, canRoutines);
-            return g === "active" || g === "paused";
-          })
-        : act === "archive"
-          ? parent.threads.filter((one) => !one.archived)
-          : act === "restore"
-            ? parent.threads.filter((one) => Boolean(one.archived))
-            : section === "open"
-              ? parent.threads.filter((one) => !one.archived)
-              : parent.threads;
+  const actOnParent = async (parent: ParentProject, section: "open" | "archived", act: "close" | "archive" | "restore") => {
+    const { closable, open, archived } = selectParentThreads(parent.threads, { tellsClosed: canRoutines });
+    const targets = act === "close" ? closable : act === "archive" ? open : archived;
     if (targets.length === 0) return;
     const parentEl = document.querySelector(parentHeadOf(parent.key, section))?.closest(".project-parent");
     const follow: PendingFocusMove | null = parentEl?.contains(document.activeElement)
@@ -1240,7 +1226,7 @@ export function App({
     if (was.kind === "parent") {
       const parent = allParents.find((one) => one.key === was.parentKey);
       if (!parent) return;
-      const nonArchived = parent.threads.filter((one) => !one.archived);
+      const { open: nonArchived } = selectParentThreads(parent.threads);
       const source = nonArchived.find((one) => one.slug === project) ?? nonArchived[0] ?? parent.threads[0];
       if (!source) return;
       switch (action) {
@@ -1336,7 +1322,7 @@ export function App({
   const threadDialogSources = useMemo(() => {
     if (!ofThreadDialog || !projects) return ofThreadDialog ? [ofThreadDialog] : [];
     if (ofThreadDialog.workspace === undefined) return [ofThreadDialog];
-    return projects.filter((one) => !one.archived && one.workspace?.id === ofThreadDialog.workspace!.id);
+    return selectParentThreads(projects, { workspaceId: ofThreadDialog.workspace.id }).open;
   }, [ofThreadDialog, projects]);
 
   const menuProps = useMemo((): { name: string; items: ProjectMenuItem[] } | null => {
@@ -1344,22 +1330,16 @@ export function App({
     if (menu.kind === "parent") {
       const parent = allParents.find((one) => one.key === menu.parentKey);
       if (!parent) return null;
-      const cardThreads = menu.section === "archived"
-        ? parent.threads.filter((one) => Boolean(one.archived))
-        : parent.threads.filter((one) => !one.archived);
+      const { open, closable } = selectParentThreads(parent.threads, { tellsClosed: canRoutines });
       const items: ProjectMenuItem[] = [];
-      if (canThreads && menu.section === "open" && cardThreads.length > 0) {
+      if (canThreads && menu.section === "open" && open.length > 0) {
         items.push({ action: "newThread", label: "New thread…" });
       }
       if (canThreads) {
         items.push({ action: "renameParent", label: "Rename project…" });
       }
       if (menu.section === "open") {
-        const anyRunningOrPaused = cardThreads.some((one) => {
-          const g = projectGroup(one, canRoutines);
-          return g === "active" || g === "paused";
-        });
-        if (anyRunningOrPaused) {
+        if (closable.length > 0) {
           items.push({ action: "closeAll", label: "Close all", separate: items.length > 0 });
         } else if (canArchive) {
           items.push({ action: "archiveParent", label: "Archive", separate: items.length > 0 });

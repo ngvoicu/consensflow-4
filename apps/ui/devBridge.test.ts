@@ -252,31 +252,31 @@ describe("a page that reaches the host through the dev server", () => {
   });
 
   it("gives the link only the current socket's capabilities", async () => {
-    host.hello["capabilities"] = ["global-rules", "question-dismiss"];
+    host.hello["capabilities"] = ["global-rules", "routines"];
     const link = new ShellLink({
       connect: async () => (await call("/__host/connect", { method: "POST" })).json(),
       request: async (request) => (await call("/__host/request", { method: "POST", body: JSON.stringify(request) })).json(),
     });
-    const dismiss = () =>
+    const listRoutines = () =>
       link.request({
         op: "board",
         project: "demo",
         member: null,
         session: null,
-        call: { call: "questionDismiss", message_id: "m-2" },
+        call: { call: "routineList" },
       });
     try {
       expect(await until(() => link.state().kind === "connected")).toBe(true);
       expect(link.state()).toMatchObject({
-        host: { hostId: "", bootId: "", capabilities: ["global-rules", "question-dismiss"] },
+        host: { hostId: "", bootId: "", capabilities: ["global-rules", "routines"] },
       });
-      await expect(dismiss()).resolves.toEqual({ kind: "ok" });
+      await expect(listRoutines()).resolves.toEqual({ kind: "ok" });
 
       host.hello["capabilities"] = ["global-rules"];
       link.retryNow();
       expect(await until(() => link.state().kind === "connected")).toBe(true);
       expect(link.state()).toMatchObject({ host: { capabilities: ["global-rules"] } });
-      await expect(dismiss()).rejects.toThrow(/does not support dismissing questions/);
+      await expect(listRoutines()).rejects.toThrow(/does not support routines/);
       expect(host.heard).toEqual(["hello", "board", "hello"]);
     } finally {
       link.dispose();

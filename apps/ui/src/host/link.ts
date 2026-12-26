@@ -139,9 +139,8 @@ const DURABLE_BOARD_MUTATIONS = new Set([
 ]);
 
 /**
- * Non-idempotent live browser and desktop side-effect calls: gated on capability before send,
- * never auto-keyed, and never routed through `requestKeyed` / reconnect replay even when a caller
- * manually passes `op_id`.
+ * Non-idempotent live browser and desktop side-effect calls: never auto-keyed, and never routed
+ * through `requestKeyed` / reconnect replay even when a caller manually passes `op_id`.
  */
 const NON_REPLAYABLE_BOARD_CALLS = new Set(["browserRun", "browserDiagnose", "desktopRun", "desktopDone"]);
 
@@ -185,7 +184,8 @@ function requiresStrictHostId(call: BoardCall): boolean {
 }
 
 /**
- * What a board change needs its host to advertise beyond its protocol, as cf4's `needs_of` says:
+ * What a request needs its host to advertise beyond its protocol (`needsOf` keeps only additive
+ * Protocol 31 board capabilities, as every Protocol 31 host guarantees all pre-31 capabilities):
  * what the person is told when the host does not (`refused`, nothing sent), and when the same host
  * reconnected without it after the change may have reached it (`refusedAgain`).
  */
@@ -195,96 +195,16 @@ interface Need {
   refusedAgain: string;
 }
 
-const DISMISSING_QUESTIONS: Need = {
-  capability: "question-dismiss",
-  refused: "This host does not support dismissing questions.",
-  refusedAgain: "The reconnected host does not support dismissing questions. We could not confirm whether the question was dismissed.",
-};
-
-// A Counsel's draft revised, or approved as of the revision reviewed (`T-606`): a host without
-// "message-revise" would drop `reviewed` and could send what was not reviewed.
-const REVISED_DRAFTS: Need = {
-  capability: "message-revise",
-  refused: "This host does not support revised drafts. Nothing was sent.",
-  refusedAgain: "The reconnected host does not support revised drafts. It was not sent again; we could not confirm whether the draft was approved.",
-};
-
-const archivingProjects = (done: "archived" | "restored"): Need => ({
-  capability: "project-archive",
-  refused: "This host does not support archiving projects. Nothing was sent.",
-  refusedAgain: `The reconnected host does not support archiving projects. It was not sent again; we could not confirm whether the project was ${done}.`,
-});
-
 const projectThreadsNeed = (done: "thread was started" | "project was renamed"): Need => ({
   capability: "project-threads",
   refused: "This host does not support project threads. Nothing was sent.",
   refusedAgain: `The reconnected host does not support project threads. It was not sent again; we could not confirm whether the ${done}.`,
 });
 
-const TASK_OUTCOMES: Need = {
-  capability: "task-outcomes",
-  refused: "This host does not support partial or blocked task outcomes. Nothing was sent.",
-  refusedAgain:
-    "The reconnected host does not support partial or blocked task outcomes. It was not sent again; we could not confirm whether the first try was applied.",
-};
-
-const PROJECT_MEMORY_SEARCH: Need = {
-  capability: "project-memory",
-  refused: "This host does not support project memory. Nothing was sent.",
-  refusedAgain: "The reconnected host does not support project memory.",
-};
-
-const PROJECT_MEMORY_SAVE: Need = {
-  capability: "project-memory",
-  refused: "This host does not support project memory. Nothing was sent.",
-  refusedAgain:
-    "The reconnected host does not support project memory. It was not sent again; we could not confirm whether the memory entry was saved.",
-};
-
-const PROJECT_MEMORY_WITHDRAW: Need = {
-  capability: "project-memory",
-  refused: "This host does not support project memory. Nothing was sent.",
-  refusedAgain:
-    "The reconnected host does not support project memory. It was not sent again; we could not confirm whether the memory entry was withdrawn.",
-};
-
-const PROJECT_MEMORY_ATTACHED: Need = {
-  capability: "project-memory",
-  refused: "This host does not support project memory. Nothing was sent.",
-  refusedAgain:
-    "The reconnected host does not support project memory. It was not sent again. We could not confirm whether the task was finished or its memory saved.",
-};
-
-const taskChecksNeed = (done: "created" | "updated"): Need => ({
-  capability: "task-checks",
-  refused: "This host does not support check references or blind tasks. Nothing was sent.",
-  refusedAgain: `The reconnected host does not support check references or blind tasks. It was not sent again; we could not confirm whether the task was ${done}.`,
-});
-
-const TASK_SPEC_LINKS: Need = {
-  capability: "task-spec-links",
-  refused: "This host does not support linking specs at task creation. Nothing was sent.",
-  refusedAgain:
-    "The reconnected host does not support linking specs at task creation. It was not sent again. We could not confirm whether the task was created.",
-};
-
-const continueSessionIdNeed = (done: "project was started" | "member was hired"): Need => ({
-  capability: "continue-session-id",
-  refused: "This host does not support continuing an existing session ID. Nothing was sent.",
-  refusedAgain: `The reconnected host does not support continuing an existing session ID. It was not sent again; we could not confirm whether the ${done}.`,
-});
-
-const NATIVE_SPECS_READ: Need = {
-  capability: "native-specs",
-  refused: "This host does not support native specs. Nothing was sent.",
-  refusedAgain: "The reconnected host does not support native specs.",
-};
-
-const NATIVE_SPECS_WRITE: Need = {
-  capability: "native-specs",
-  refused: "This host does not support native specs. Nothing was sent.",
-  refusedAgain:
-    "The reconnected host does not support native specs. It was not sent again; we could not confirm whether the spec change was saved.",
+const CONSENSUS_SEARCH: Need = {
+  capability: "consensus-search",
+  refused: "This host does not support searching Consensus rounds. Nothing was sent.",
+  refusedAgain: "The reconnected host does not support searching Consensus rounds.",
 };
 
 const ROUTINES_READ: Need = {
@@ -370,68 +290,13 @@ function hostNeedsOf(request: HostRequest): Need[] {
 
 function needsOf(call: BoardCall): Need[] {
   switch (call.call) {
-    case "questionDismiss":
-      return [DISMISSING_QUESTIONS];
-    case "messageRevise":
-      return [REVISED_DRAFTS];
-    case "messageApprove":
-      return call.reviewed === undefined ? [] : [REVISED_DRAFTS];
-    case "projectStart":
-      return call.sessions?.length ? [continueSessionIdNeed("project was started")] : [];
     case "projectThreadStart":
       return [projectThreadsNeed("thread was started")];
     case "projectRename":
       // Any host gives a thread a name of its own.
       return call.workspace === true ? [projectThreadsNeed("project was renamed")] : [];
-    case "memberAdd":
-      return call.session_id !== undefined ? [continueSessionIdNeed("member was hired")] : [];
-    case "projectArchive":
-      return [archivingProjects("archived")];
-    case "projectRestore":
-      return [archivingProjects("restored")];
-    case "memorySearch":
-      return [PROJECT_MEMORY_SEARCH];
-    case "memorySave":
-      return [PROJECT_MEMORY_SAVE];
-    case "memoryWithdraw":
-      return [PROJECT_MEMORY_WITHDRAW];
-    case "taskNew": {
-      const needs: Need[] = [];
-      if (call.checks !== undefined || call.blind === true) {
-        needs.push(taskChecksNeed("created"));
-      }
-      if (call.specs?.length) {
-        needs.push(TASK_SPEC_LINKS);
-      }
-      return needs;
-    }
-    case "taskEdit":
-      return call.checks !== undefined ? [taskChecksNeed("updated")] : [];
-    case "taskAccept":
-      return call.outcome === "partial" || call.outcome === "blocked" ? [TASK_OUTCOMES] : [];
-    case "taskFinish": {
-      const needs: Need[] = [];
-      if (call.outcome === "partial" || call.outcome === "blocked") {
-        needs.push(TASK_OUTCOMES);
-      }
-      if (call.memory !== undefined) {
-        needs.push(PROJECT_MEMORY_ATTACHED);
-      }
-      return needs;
-    }
-    case "nativeSpecList":
-    case "nativeSpecGet":
-    case "nativeSpecExport":
-      return [NATIVE_SPECS_READ];
-    case "nativeSpecCreate":
-    case "nativeSpecUpdate":
-    case "nativeSpecSetStatus":
-    case "nativeSpecCriterionAccept":
-    case "nativeSpecLinkTask":
-    case "nativeSpecUnlinkTask":
-    case "nativeSpecLinkMemory":
-    case "nativeSpecUnlinkMemory":
-      return [NATIVE_SPECS_WRITE];
+    case "consensusSearch":
+      return [CONSENSUS_SEARCH];
     case "routineList":
     case "routineRuns":
     case "routinePreview":
@@ -446,13 +311,6 @@ function needsOf(call: BoardCall): Need[] {
       if (isOnDemand(call.routine.schedule)) needs.push(ROUTINE_ON_DEMAND);
       return needs;
     }
-    case "browserRun":
-    case "browserDiagnose":
-      return [BROWSER_USE_NEED];
-    case "desktopRun":
-    case "desktopStatus":
-    case "desktopDone":
-      return [COMPUTER_USE_NEED];
     default:
       return [];
   }

@@ -282,19 +282,74 @@ export function groupProjects(projects: readonly ProjectView[], tellsClosed = tr
   return groups;
 }
 
+/** Partitioned view of a parent project's threads (or a project list), preserving host order. */
+export interface ParentThreadSelection {
+  /** Non-archived threads (`active`, `paused`, `closed`) in host order. */
+  open: ProjectView[];
+  /** Archived threads in host order. */
+  archived: ProjectView[];
+  /** Active or paused threads in host order (targets of parent `"close"` / `"Close all"`). */
+  closable: ProjectView[];
+  /** First liveliest non-archived thread (`active` > `paused` > `closed`), or `null` when none is open. */
+  liveliestOpen: ProjectView | null;
+  /** Group of `liveliestOpen` (`active` > `paused` > `closed`), or `"archived"` when none is open. */
+  openGroup: keyof ProjectGroups;
+}
+
+/**
+ * Selects and partitions threads in host order (optionally scoped to one `workspaceId`):
+ * `open` (non-archived), `archived`, `closable` (`active` or `paused`), `liveliestOpen`
+ * (first `active`, else first `paused`, else first `closed`), and `openGroup`.
+ */
+export function selectParentThreads(
+  threads: readonly ProjectView[],
+  options?: { tellsClosed?: boolean; workspaceId?: number },
+): ParentThreadSelection {
+  const tellsClosed = options?.tellsClosed ?? true;
+  const workspaceId = options?.workspaceId;
+  const open: ProjectView[] = [];
+  const archived: ProjectView[] = [];
+  const closable: ProjectView[] = [];
+  let firstActive: ProjectView | null = null;
+  let firstPaused: ProjectView | null = null;
+  let firstClosed: ProjectView | null = null;
+  for (const one of threads) {
+    if (workspaceId !== undefined && one.workspace?.id !== workspaceId) {
+      continue;
+    }
+    const group = projectGroup(one, tellsClosed);
+    if (group === "archived") {
+      archived.push(one);
+    } else {
+      open.push(one);
+      if (group === "active") {
+        closable.push(one);
+        firstActive ??= one;
+      } else if (group === "paused") {
+        closable.push(one);
+        firstPaused ??= one;
+      } else {
+        firstClosed ??= one;
+      }
+    }
+  }
+  const liveliestOpen = firstActive ?? firstPaused ?? firstClosed;
+  const openGroup: keyof ProjectGroups = firstActive
+    ? "active"
+    : firstPaused
+      ? "paused"
+      : firstClosed
+        ? "closed"
+        : "archived";
+  return { open, archived, closable, liveliestOpen, openGroup };
+}
+
 /**
  * The group a parent project's card sits in: its liveliest non-archived thread's group
  * (Active > Paused > Closed), or `"archived"` when every thread passed is archived.
  */
 export function groupOfParent(threads: readonly ProjectView[], tellsClosed = true): keyof ProjectGroups {
-  let best: keyof ProjectGroups = "archived";
-  for (const one of threads) {
-    const group = projectGroup(one, tellsClosed);
-    if (group === "active") return "active";
-    if (group === "paused") best = "paused";
-    else if (group === "closed" && best === "archived") best = "closed";
-  }
-  return best;
+  return selectParentThreads(threads, { tellsClosed }).openGroup;
 }
 
 /**
@@ -308,15 +363,10 @@ export function nextProjectAfterArchive(projects: readonly ProjectView[], slug: 
   const target = projects.find((one) => one.slug === slug);
   const rest = projects.filter((one) => !excluded.has(one.slug));
   if (target?.workspace !== undefined) {
-    const siblings = rest.filter((one) => one.workspace?.id === target.workspace!.id);
-    if (siblings.length > 0) {
-      const { active, paused, closed } = groupProjects(siblings);
-      const sibling = active[0] ?? paused[0] ?? closed[0];
-      if (sibling) return sibling.slug;
-    }
+    const sibling = selectParentThreads(rest, { workspaceId: target.workspace.id }).liveliestOpen;
+    if (sibling) return sibling.slug;
   }
-  const { active, paused, closed } = groupProjects(rest);
-  return (active[0] ?? paused[0] ?? closed[0])?.slug ?? slug;
+  return selectParentThreads(rest).liveliestOpen?.slug ?? slug;
 }
 
 /** "Alpha (alpha)", "Alpha (alpha) and Beta (beta)": projects by name, told apart by their slugs. */
@@ -556,15 +606,11 @@ export function projectToShow(
     return null;
   }
   if (preferredWorkspaceId !== undefined && preferredWorkspaceId !== null) {
-    const siblings = projects.filter((one) => one.workspace?.id === preferredWorkspaceId);
-    if (siblings.length > 0) {
-      const { active, paused, closed } = groupProjects(siblings);
-      const sibling = active[0] ?? paused[0] ?? closed[0];
-      if (sibling) return sibling.slug;
-    }
+    const sibling = selectParentThreads(projects, { workspaceId: preferredWorkspaceId }).liveliestOpen;
+    if (sibling) return sibling.slug;
   }
-  const { active, paused, closed, archived } = groupProjects(projects);
-  return (active[0] ?? paused[0] ?? closed[0] ?? archived[0])?.slug ?? null;
+  const all = selectParentThreads(projects);
+  return (all.liveliestOpen ?? all.archived[0])?.slug ?? null;
 }
 
 /** Maximum parallel instances allowed inside one multi-instance slot. */

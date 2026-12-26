@@ -19,6 +19,7 @@ import {
   type ProjectGroups,
   projectSaid,
   projectTitle,
+  selectParentThreads,
   threadName,
 } from "./projectForms";
 
@@ -340,7 +341,7 @@ function ParentCard({
   onNewThread: (sourceSlug: string) => void;
 }) {
   const listId = useId();
-  const nonArchived = parent.threads.filter((one) => !one.archived);
+  const { open: nonArchived } = selectParentThreads(parent.threads, { tellsClosed });
   const defaultSource = nonArchived.find((one) => one.slug === shown) ?? nonArchived[0] ?? null;
   const offerPlus = section === "open" && defaultSource !== null;
   const unreadTotal =
@@ -514,10 +515,9 @@ export function ProjectsSidebar({
         buckets[projectGroup(only, tellsClosed)].push({ kind: "single", project: only });
         continue;
       }
-      const live = parent.threads.filter((one) => !one.archived);
-      const archived = parent.threads.filter((one) => one.archived);
-      if (live.length > 0) {
-        buckets[groupOfParent(live, tellsClosed)].push({ kind: "parent", parent, threads: live, section: "open" });
+      const { open, archived, openGroup } = selectParentThreads(parent.threads, { tellsClosed });
+      if (open.length > 0) {
+        buckets[openGroup].push({ kind: "parent", parent, threads: open, section: "open" });
       }
       if (archived.length > 0) {
         buckets.archived.push({ kind: "parent", parent, threads: archived, section: "archived" });
