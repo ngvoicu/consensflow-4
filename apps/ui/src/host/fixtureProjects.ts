@@ -4,6 +4,7 @@ import type { BoardCall } from "../bindings/BoardCall";
 import type { HostResponse } from "../bindings/HostResponse";
 import type { ProjectView } from "../bindings/ProjectView";
 import { FIXTURE_BOARD, refused } from "./fixtureBoard";
+import type { FixtureRules } from "./fixtureRules";
 
 export const NO_PROJECT = refused("no such project");
 
@@ -21,6 +22,8 @@ const PROJECTS: ProjectView[] = [
   { slug: "attic", name: "attic", dir: "/Users/demo/projects/attic", description: null, paused: true, closed: true, archived: true, workspace: { id: 5, name: "attic" } },
 ];
 
+export const FIXTURE_SLUGS = PROJECTS.map((one) => one.slug);
+
 /** Whose terminals Close ends and Resume starts: the whole made-up team's. */
 const EVERYONE = FIXTURE_BOARD.members.map((member) => member.name);
 
@@ -35,6 +38,8 @@ export class FixtureProjects {
   constructor(
     /** Says that a project's board changed, as the host does: the list and its board are asked for again. */
     private readonly changed: (slug: string) => void,
+    /** Where a thread started here gets its rules. */
+    private readonly rules: FixtureRules,
   ) {}
 
   /** A list of its own each time, as the host's is: the window tells a new list by that. */
@@ -89,9 +94,11 @@ export class FixtureProjects {
     if (from.archived) {
       return refused(`${from.name} is archived; restore it first before starting a thread from it (cf4 project restore)`);
     }
-    const wanted = `${from.workspace?.name ?? from.name} ${call.name}`.toLowerCase().replace(/[^a-z0-9]+/g, "-");
-    let slug = wanted;
-    for (let again = 2; this.projects.some((one) => one.slug === slug); again += 1) slug = `${wanted}-${again}`;
+    if (call.fork && call.rules) {
+      return refused("a fork has the rules of the thread it is made from: change them once it is there");
+    }
+    const slug = this.freeSlug(`${from.workspace?.name ?? from.name} ${call.name}`);
+    this.rules.begin(slug, call.fork ? this.rules.of(from.slug) : call.rules);
     const project: ProjectView = {
       slug,
       name: call.name,
@@ -101,8 +108,28 @@ export class FixtureProjects {
       ...(from.workspace ? { workspace: from.workspace } : {}),
       ...(call.fork ? { forkedFrom: from.slug } : {}),
     };
+    return this.started(project);
+  }
+
+  /** Starts a project of its own in a folder, with its Main thread at work. */
+  start(call: Extract<BoardCall, { call: "projectStart" }>): HostResponse {
+    const name = call.name ?? call.dir.split("/").filter(Boolean).at(-1) ?? "project";
+    const slug = this.freeSlug(name);
+    this.rules.begin(slug, call.rules);
+    const id = 1 + Math.max(...this.projects.map((one) => one.workspace?.id ?? 0));
+    return this.started({ slug, name, dir: call.dir, description: null, paused: false, workspace: { id, name } });
+  }
+
+  private freeSlug(name: string): string {
+    const wanted = name.toLowerCase().replace(/[^a-z0-9]+/g, "-");
+    let slug = wanted;
+    for (let again = 2; this.projects.some((one) => one.slug === slug); again += 1) slug = `${wanted}-${again}`;
+    return slug;
+  }
+
+  private started(project: ProjectView): HostResponse {
     this.projects.push(project);
-    this.changed(slug);
+    this.changed(project.slug);
     return { kind: "board", reply: { reply: "projectStarted", project, chief_failed: null, not_started: [] } };
   }
 

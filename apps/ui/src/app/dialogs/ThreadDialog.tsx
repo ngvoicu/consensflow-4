@@ -4,6 +4,8 @@ import { ask } from "../../host/board";
 import type { Bridge } from "../../host/bridge";
 import { Dialog } from "../parts";
 import { DESCRIPTION_MOST, NAME_MOST, projectTitle, threadLabel, threadName } from "../projectForms";
+import { useRulesChoice } from "../useRules";
+import { RulesPicker } from "./RulesPicker";
 
 export type ThreadMode = "new" | "fork";
 
@@ -13,14 +15,16 @@ function defaultForkName(one: ProjectView): string {
 
 /**
  * Starts a new thread or forks an existing thread inside the same parent project.
- * New thread copies only team composition and thread settings; Fork atomically copies team,
- * memory, native specs, and routines (switched off) with fresh sessions and a written handover.
+ * New thread copies team composition and thread settings, and begins with the rules picked:
+ * the source's own unless others are. Fork atomically copies team, memory, native specs, routines
+ * (switched off), and rules, with fresh sessions and a written handover.
  */
 export function ThreadDialog({
   bridge,
   mode,
   source,
   sources,
+  connected = true,
   onStarted,
   onClose,
 }: {
@@ -30,6 +34,8 @@ export function ThreadDialog({
   source: ProjectView;
   /** Non-archived threads of this parent: when more than one exists, the user can switch source. */
   sources: readonly ProjectView[];
+  /** Whether the host is reached right now. */
+  connected?: boolean | undefined;
   onStarted: (project: ProjectView, said: string) => void;
   onClose: () => void;
 }) {
@@ -42,6 +48,8 @@ export function ThreadDialog({
   const [selectedSlug, setSelectedSlug] = useState(source.slug);
   const currentSource = availableSources.find((one) => one.slug === selectedSlug) ?? source;
   const sourceLabel = threadLabel(availableSources, currentSource);
+  // A fork takes the source's rules as they are: the host copies them.
+  const rules = useRulesChoice(bridge, mode === "new" ? { slug: currentSource.slug, label: sourceLabel } : null, connected);
   const parentName = currentSource.workspace?.name ?? currentSource.name;
 
   const [name, setName] = useState(() => (mode === "fork" ? defaultForkName(source) : ""));
@@ -68,7 +76,7 @@ export function ThreadDialog({
 
   const submit = async () => {
     const trimmedName = name.trim();
-    if (busy || trimmedName === "") {
+    if (busy || trimmedName === "" || !rules.ready) {
       return;
     }
     const trimmedDesc = description.trim();
@@ -79,6 +87,7 @@ export function ThreadDialog({
       name: trimmedName,
       ...(trimmedDesc ? { description: trimmedDesc } : {}),
       fork: mode === "fork",
+      ...(mode === "new" ? rules.send : {}),
     });
     setBusy(false);
     if (!answer.ok) {
@@ -103,7 +112,8 @@ export function ThreadDialog({
   };
 
   return (
-    <Dialog kind="settings" labelledBy={titleId} onClose={onClose} mayClose={() => !busy}>
+    // Wide while the rules are open to be read and edited: they need the room.
+    <Dialog kind={rules.open ? "wide" : "settings"} labelledBy={titleId} onClose={onClose} mayClose={() => !busy}>
       <form
         className="dialog-form"
         onSubmit={(event) => {
@@ -172,11 +182,13 @@ export function ThreadDialog({
           />
         </label>
 
+        {mode === "new" ? <RulesPicker rules={rules} disabled={busy} /> : null}
+
         <div className="project-thread-summary" role="note">
           {mode === "fork" ? (
             <>
               <p className="dialog-help">
-                Copies team, memory, native specs, and routines from <strong>{sourceLabel}</strong> into a new
+                Copies team, memory, native specs, routines, and rules from <strong>{sourceLabel}</strong> into a new
                 thread with fresh agent sessions.
               </p>
               <p className="dialog-help">Routines arrive switched off. Tasks and messages stay in {sourceLabel}.</p>
@@ -184,7 +196,8 @@ export function ThreadDialog({
           ) : (
             <>
               <p className="dialog-help">
-                Copies only team composition and thread settings from <strong>{sourceLabel}</strong>.
+                Copies team composition and thread settings from <strong>{sourceLabel}</strong>, with the rules picked
+                above.
               </p>
               <p className="dialog-help">
                 Starts with fresh sessions and empty tasks, messages, memory, specs, and routines.
@@ -208,7 +221,7 @@ export function ThreadDialog({
           <button type="button" className="quiet-button" disabled={busy} onClick={onClose}>
             Cancel
           </button>
-          <button type="submit" className="primary-button" disabled={busy || name.trim() === ""}>
+          <button type="submit" className="primary-button" disabled={busy || name.trim() === "" || !rules.ready}>
             {mode === "fork" ? (busy ? "Forking…" : "Fork thread") : busy ? "Starting…" : "Start thread"}
           </button>
         </div>

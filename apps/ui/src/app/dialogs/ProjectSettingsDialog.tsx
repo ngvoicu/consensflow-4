@@ -39,7 +39,10 @@ import {
 import { slotWords } from "../SlotGrid";
 import { changeStarts, type MoveWords, restartPending, stoppedOrStartedBut, tryAgainWords } from "../words";
 import { ConsensusPrivacyNote, COORDINATOR_HELP, InConsensus } from "./CounselDraftsEditor";
+import type { SaveState } from "./CapabilitiesSection";
 import { useHarnesses, useResetOnHostChange } from "./MemberFields";
+import { RulesSection } from "./RulesSection";
+import { LeaveStrip, SettingsTabs, useLeaving } from "./settingsParts";
 import { SlotMemberForm } from "./SlotMemberForm";
 import { canSwitchMember, SwitchDialog } from "./SwitchDialog";
 import {
@@ -85,10 +88,11 @@ function defaultCounselWords(saved: DefaultCounsel | null, missing: MissingCouns
 }
 
 /**
- * Thread settings dialog: Leadership (mandatory Chief, up to `COUNSEL_CAP` Counsels and an
- * optional Consensus Coordinator) and Team slots (`1×–5×` per role and tier across all seven
- * task-taking roles). Which Counsels take part in Consensus is asked only while there is a
- * Coordinator: without one they are independent, as ever.
+ * Thread settings dialog, in two sections. Team: Leadership (mandatory Chief, up to `COUNSEL_CAP`
+ * Counsels and an optional Consensus Coordinator) and Team slots (`1×–5×` per role and tier across
+ * all seven task-taking roles). Which Counsels take part in Consensus is asked only while there is a
+ * Coordinator: without one they are independent, as ever. Rules: the thread's own, read once first
+ * shown; edits not saved are asked about before the dialog closes.
  */
 export function ProjectSettingsDialog({
   bridge,
@@ -97,6 +101,7 @@ export function ProjectSettingsDialog({
   projects = [],
   host,
   hostLabel,
+  connected = true,
   onChanged,
   onRemove,
   onRenamed,
@@ -109,6 +114,8 @@ export function ProjectSettingsDialog({
   projects?: readonly ProjectView[] | undefined;
   host?: HostIdentityInfo | undefined;
   hostLabel?: string | undefined;
+  /** Whether the host is reached right now. */
+  connected?: boolean | undefined;
   onChanged: () => void;
   onRemove?: (() => void) | undefined;
   onRenamed?: ((from: string, to: string) => void) | undefined;
@@ -692,10 +699,20 @@ export function ProjectSettingsDialog({
     );
   };
 
+  const [section, setSection] = useState<"team" | "rules">("team");
+  const [rulesShown, setRulesShown] = useState(false);
+  const [rulesUnsaved, setRulesUnsaved] = useState(0);
+  const [rulesSave, setRulesSave] = useState<SaveState>("idle");
+  const showSection = (next: "team" | "rules") => {
+    setSection(next);
+    if (next === "rules") setRulesShown(true);
+  };
+  const leave = useLeaving<"rules">({ unsaved: rulesUnsaved, saves: { rules: rulesSave }, onRefused: showSection, onClose });
+
   const isStandingEdit = openLeader !== null && openLeader.member !== null;
 
   return (
-    <Dialog kind="wide" labelledBy="project-settings-title" onClose={onClose}>
+    <Dialog kind="wide" labelledBy="project-settings-title" onClose={onClose} mayClose={leave.mayClose}>
       <div className="dialog-form">
         <div className="dialog-header">
           <h2 id="project-settings-title">Thread settings</h2>
@@ -710,347 +727,379 @@ export function ProjectSettingsDialog({
             </p>
           ) : null}
         </div>
-        <label className="choice-row">
-          <input
-            type="checkbox"
-            checked={project.autoQuotaRecovery ?? true}
-            disabled={busy}
-            onChange={(event) => void changeRecovery(event.currentTarget.checked)}
-          />
-          <strong>Automatic quota recovery</strong>
-          <span className="dialog-help">
-            Retry once at a confirmed reset. Unstarted work may move to a lower tier if quota blocks the entire tier.
-          </span>
-        </label>
-        {recoveryProblem && <p className="dialog-refusal" role="alert">{recoveryProblem}</p>}
-        <fieldset className="project-section" disabled={applyingDefault !== null}>
-          <legend>Leadership</legend>
-          <div className="team-section-head">
-            <div className="team-section-copy">
-              <p className="dialog-help">
-                One mandatory Chief of Staff and up to {COUNSEL_CAP} optional Counsels (private advisors; project stays read-only; drafts to Chief wait for your approval).
-              </p>
-              {defaultCounsel !== undefined ? <p className="dialog-note">{defaultCounselWords(defaultCounsel, missing)}</p> : null}
+        <LeaveStrip
+          leave={leave}
+          waits="Saving this thread's rules… Thread settings closes as soon as the host has answered."
+          asks={`${rulesUnsaved} rules ${rulesUnsaved === 1 ? "block is" : "blocks are"} edited and not saved.`}
+          onStay={() => setSection("rules")}
+        />
+        <SettingsTabs
+          prefix="thread-settings"
+          label="Thread settings sections"
+          tabs={[
+            { id: "team", title: "Team" },
+            { id: "rules", title: "Rules", unsaved: rulesUnsaved },
+          ]}
+          current={section}
+          onPick={showSection}
+        />
+        <div className="thread-settings-team" role="tabpanel" id="thread-settings-panel-team" aria-labelledby="thread-settings-tab-team" hidden={section !== "team"}>
+          <label className="choice-row">
+            <input
+              type="checkbox"
+              checked={project.autoQuotaRecovery ?? true}
+              disabled={busy}
+              onChange={(event) => void changeRecovery(event.currentTarget.checked)}
+            />
+            <strong>Automatic quota recovery</strong>
+            <span className="dialog-help">
+              Retry once at a confirmed reset. Unstarted work may move to a lower tier if quota blocks the entire tier.
+            </span>
+          </label>
+          {recoveryProblem && <p className="dialog-refusal" role="alert">{recoveryProblem}</p>}
+          <fieldset className="project-section" disabled={applyingDefault !== null}>
+            <legend>Leadership</legend>
+            <div className="team-section-head">
+              <div className="team-section-copy">
+                <p className="dialog-help">
+                  One mandatory Chief of Staff and up to {COUNSEL_CAP} optional Counsels (private advisors; project stays read-only; drafts to Chief wait for your approval).
+                </p>
+                {defaultCounsel !== undefined ? <p className="dialog-note">{defaultCounselWords(defaultCounsel, missing)}</p> : null}
+              </div>
+              {defaultCounsel !== undefined ? (
+                <button
+                  type="button"
+                  className="quiet-button team-apply-default-btn"
+                  aria-label="Apply default Counsel & Consensus"
+                  title={missingSeats ? `Adds ${missingSeats}` : undefined}
+                  disabled={busy || applyingDefault !== null || missing.total === 0}
+                  onClick={() => void applyDefaultLeadership()}
+                >
+                  {applyingDefault === "leadership" ? "Applying…" : "Apply default"}
+                </button>
+              ) : null}
             </div>
-            {defaultCounsel !== undefined ? (
-              <button
-                type="button"
-                className="quiet-button team-apply-default-btn"
-                aria-label="Apply default Counsel & Consensus"
-                title={missingSeats ? `Adds ${missingSeats}` : undefined}
-                disabled={busy || applyingDefault !== null || missing.total === 0}
-                onClick={() => void applyDefaultLeadership()}
-              >
-                {applyingDefault === "leadership" ? "Applying…" : "Apply default"}
-              </button>
-            ) : null}
-          </div>
-          <div className="leadership-grid">
-            {chief ? (
-              <div className="leader-card" data-role="chief" data-member={chief.name}>
-                <div className="leader-card-head">
-                  <div className="leader-card-title">
-                    <span className="member-name">Chief of Staff</span>
-                    <span className="leader-badge">required</span>
+            <div className="leadership-grid">
+              {chief ? (
+                <div className="leader-card" data-role="chief" data-member={chief.name}>
+                  <div className="leader-card-head">
+                    <div className="leader-card-title">
+                      <span className="member-name">Chief of Staff</span>
+                      <span className="leader-badge">required</span>
+                    </div>
                   </div>
+                  <span className="member-meta">@{chief.name}</span>
+                  <span className="member-meta">{formatRunsOn(chief, { showDefaultModel: true })}</span>
+                  {coordStatus(chief)}
+                  <span className="slot-tools">
+                    {retryFor(chief, "leadership")}
+                    <button
+                      type="button"
+                      className="quiet-button"
+                      aria-label={`Edit ${chief.name}`}
+                      onClick={() => openLeaderForm({ member: chief.name, role: "chief", draft: draftOf(chief) })}
+                    >
+                      Edit
+                    </button>
+                    {canSwitchMember(chief) ? (
+                      <button type="button" className="primary-button" aria-label={`Switch ${chief.name}`} onClick={() => setSwitching(chief.name)}>
+                        Switch harness
+                      </button>
+                    ) : null}
+                  </span>
                 </div>
-                <span className="member-meta">@{chief.name}</span>
-                <span className="member-meta">{formatRunsOn(chief, { showDefaultModel: true })}</span>
-                {coordStatus(chief)}
-                <span className="slot-tools">
-                  {retryFor(chief, "leadership")}
+              ) : null}
+              {counsels.map(counselCard)}
+              {counsels.length < COUNSEL_CAP ? (
+                <div className="leader-empty" data-role="counsel">
+                  <span className="leader-empty-label">Counsel ({counsels.length}/{COUNSEL_CAP})</span>
                   <button
                     type="button"
                     className="quiet-button"
-                    aria-label={`Edit ${chief.name}`}
-                    onClick={() => openLeaderForm({ member: chief.name, role: "chief", draft: draftOf(chief) })}
-                  >
-                    Edit
-                  </button>
-                  {canSwitchMember(chief) ? (
-                    <button type="button" className="primary-button" aria-label={`Switch ${chief.name}`} onClick={() => setSwitching(chief.name)}>
-                      Switch harness
-                    </button>
-                  ) : null}
-                </span>
-              </div>
-            ) : null}
-            {counsels.map(counselCard)}
-            {counsels.length < COUNSEL_CAP ? (
-              <div className="leader-empty" data-role="counsel">
-                <span className="leader-empty-label">Counsel ({counsels.length}/{COUNSEL_CAP})</span>
-                <button
-                  type="button"
-                  className="quiet-button"
-                  onClick={() =>
-                    openLeaderForm({
-                      member: null,
-                      role: "counsel",
-                      inConsensus: coordinator !== undefined,
-                      draft: emptyDraft(nextCounselName(members.map((m) => m.name))),
-                    })
-                  }
-                >
-                  Hire Counsel
-                </button>
-              </div>
-            ) : null}
-            {coordinator ? (
-              counselCard(coordinator)
-            ) : (
-              <div className="leader-empty" data-role="counsel" data-coordinator="true">
-                <span className="leader-empty-label">Consensus (optional)</span>
-                <button
-                  type="button"
-                  className="quiet-button"
-                  onClick={() =>
-                    openLeaderForm({
-                      member: null,
-                      role: "counsel",
-                      coordinator: true,
-                      draft: emptyDraft(nextCoordinatorName(members.map((m) => m.name))),
-                    })
-                  }
-                >
-                  Add Consensus Coordinator
-                </button>
-              </div>
-            )}
-          </div>
-          {coordinator || openLeader?.coordinator || missing.joining.length > 0 ? <ConsensusPrivacyNote /> : null}
-          {openLeader ? (
-            <SlotMemberForm
-              as="form"
-              formRef={leaderFormRef}
-              onSubmit={() => void saveLeader()}
-              title={openLeader.member === null ? (openLeader.coordinator ? "Add Consensus Coordinator" : "Hire Counsel") : `Edit @${openLeader.member}`}
-              closeLabel="Close panel"
-              onClose={() => openLeaderForm(null)}
-              draft={openLeader.draft}
-              onDraftChange={(draft) => setOpenLeader((was) => (was ? { ...was, draft } : null))}
-              harnesses={harnesses}
-              models={models}
-              about={openLeader.member ?? "the new team member"}
-              fieldsKey={openLeader.member ?? `${openLeader.coordinator ? "coordinator" : openLeader.role}:`}
-              fresh={openLeader.member === null}
-              harnessLocked={isStandingEdit}
-              allowSessionId={openLeader.member === null && openLeader.role === "counsel" && !openLeader.coordinator}
-              sessionSubmitCount={sessionSubmitCount}
-              onSwitch={isStandingEdit && editedLeader && canSwitchMember(editedLeader) ? () => setSwitching(editedLeader.name) : undefined}
-              nameField={
-                openLeader.member === null
-                  ? {
-                      label: "Name of the team member",
-                      autoFocus: true,
-                      onChange: (name) => setOpenLeader((was) => (was ? { ...was, draft: { ...was.draft, name } } : null)),
+                    onClick={() =>
+                      openLeaderForm({
+                        member: null,
+                        role: "counsel",
+                        inConsensus: coordinator !== undefined,
+                        draft: emptyDraft(nextCounselName(members.map((m) => m.name))),
+                      })
                     }
-                  : null
-              }
-              notes={
-                <>
-                  {isStandingEdit ? (
-                    <p className="dialog-note">Changing the model restarts the session after the current turn.</p>
-                  ) : null}
-                  {openLeader.member === null && openLeader.role === "counsel" && !openLeader.coordinator && coordinator ? (
-                    <InConsensus
-                      about={openLeader.draft.name.trim() ? `@${openLeader.draft.name.trim()}` : "Counsel"}
-                      checked={openLeader.inConsensus ?? true}
-                      disabled={busy}
-                      onChange={(checked) => setOpenLeader((was) => (was ? { ...was, inConsensus: checked } : null))}
-                    />
-                  ) : null}
-                  {openLeader.role === "counsel" ? (
-                    <p className="dialog-help">
-                      {openLeader.coordinator
-                        ? COORDINATOR_HELP
-                        : "Private advisor: inspects board, history, and live terminals; project stays read-only. Drafts to Chief wait for your approval."}
-                    </p>
-                  ) : null}
-                </>
-              }
-              waits={leaderWaits}
-              refusal={refusal}
-              actions={
-                <>
-                  <button type="submit" className="primary-button" disabled={busy || leaderWaits !== null}>
-                    {openLeader.member !== null ? (busy ? "Saving…" : "Save") : openLeader.coordinator ? (busy ? "Adding…" : "Add") : busy ? "Hiring…" : "Hire"}
+                  >
+                    Hire Counsel
                   </button>
-                  <button type="button" className="quiet-button" onClick={() => openLeaderForm(null)}>
+                </div>
+              ) : null}
+              {coordinator ? (
+                counselCard(coordinator)
+              ) : (
+                <div className="leader-empty" data-role="counsel" data-coordinator="true">
+                  <span className="leader-empty-label">Consensus (optional)</span>
+                  <button
+                    type="button"
+                    className="quiet-button"
+                    onClick={() =>
+                      openLeaderForm({
+                        member: null,
+                        role: "counsel",
+                        coordinator: true,
+                        draft: emptyDraft(nextCoordinatorName(members.map((m) => m.name))),
+                      })
+                    }
+                  >
+                    Add Consensus Coordinator
+                  </button>
+                </div>
+              )}
+            </div>
+            {coordinator || openLeader?.coordinator || missing.joining.length > 0 ? <ConsensusPrivacyNote /> : null}
+            {openLeader ? (
+              <SlotMemberForm
+                as="form"
+                formRef={leaderFormRef}
+                onSubmit={() => void saveLeader()}
+                title={openLeader.member === null ? (openLeader.coordinator ? "Add Consensus Coordinator" : "Hire Counsel") : `Edit @${openLeader.member}`}
+                closeLabel="Close panel"
+                onClose={() => openLeaderForm(null)}
+                draft={openLeader.draft}
+                onDraftChange={(draft) => setOpenLeader((was) => (was ? { ...was, draft } : null))}
+                harnesses={harnesses}
+                models={models}
+                about={openLeader.member ?? "the new team member"}
+                fieldsKey={openLeader.member ?? `${openLeader.coordinator ? "coordinator" : openLeader.role}:`}
+                fresh={openLeader.member === null}
+                harnessLocked={isStandingEdit}
+                allowSessionId={openLeader.member === null && openLeader.role === "counsel" && !openLeader.coordinator}
+                sessionSubmitCount={sessionSubmitCount}
+                onSwitch={isStandingEdit && editedLeader && canSwitchMember(editedLeader) ? () => setSwitching(editedLeader.name) : undefined}
+                nameField={
+                  openLeader.member === null
+                    ? {
+                        label: "Name of the team member",
+                        autoFocus: true,
+                        onChange: (name) => setOpenLeader((was) => (was ? { ...was, draft: { ...was.draft, name } } : null)),
+                      }
+                    : null
+                }
+                notes={
+                  <>
+                    {isStandingEdit ? (
+                      <p className="dialog-note">Changing the model restarts the session after the current turn.</p>
+                    ) : null}
+                    {openLeader.member === null && openLeader.role === "counsel" && !openLeader.coordinator && coordinator ? (
+                      <InConsensus
+                        about={openLeader.draft.name.trim() ? `@${openLeader.draft.name.trim()}` : "Counsel"}
+                        checked={openLeader.inConsensus ?? true}
+                        disabled={busy}
+                        onChange={(checked) => setOpenLeader((was) => (was ? { ...was, inConsensus: checked } : null))}
+                      />
+                    ) : null}
+                    {openLeader.role === "counsel" ? (
+                      <p className="dialog-help">
+                        {openLeader.coordinator
+                          ? COORDINATOR_HELP
+                          : "Private advisor: inspects board, history, and live terminals; project stays read-only. Drafts to Chief wait for your approval."}
+                      </p>
+                    ) : null}
+                  </>
+                }
+                waits={leaderWaits}
+                refusal={refusal}
+                actions={
+                  <>
+                    <button type="submit" className="primary-button" disabled={busy || leaderWaits !== null}>
+                      {openLeader.member !== null ? (busy ? "Saving…" : "Save") : openLeader.coordinator ? (busy ? "Adding…" : "Add") : busy ? "Hiring…" : "Hire"}
+                    </button>
+                    <button type="button" className="quiet-button" onClick={() => openLeaderForm(null)}>
+                      Cancel
+                    </button>
+                  </>
+                }
+              />
+            ) : null}
+            {saidAt("leadership")}
+          </fieldset>
+          <fieldset className="project-section">
+            <legend>Team slots</legend>
+            <div className="team-section-head">
+              <div className="team-section-copy">
+                <p className="dialog-help">
+                  Each slot holds up to {SLOT_INSTANCES_MOST} instances per tier. Each assigned task opens its own terminal.
+                </p>
+                {showDefaultTeamControls ? (
+                  <p className="dialog-note">
+                    {differingSlots.length > 0
+                      ? `${differingSlots.length} ${differingSlots.length === 1 ? "slot differs" : "slots differ"} from this host's default team.`
+                      : defaultTeamState === "saved"
+                        ? "Matches this host's default team."
+                        : "No default team saved in App settings yet."}
+                  </p>
+                ) : null}
+              </div>
+              {showDefaultTeamControls ? (
+                <button
+                  ref={applyTeamButtonRef}
+                  type="button"
+                  className="quiet-button team-apply-default-btn"
+                  disabled={busy || applyingDefault !== null || differingSlots.length === 0}
+                  onClick={() => {
+                    if (differingOccupiedCount > 0) {
+                      setConfirmApply({ kind: "team" });
+                    } else {
+                      void applyDefaultSlots(null);
+                    }
+                  }}
+                >
+                  {applyingDefault === "all" ? "Applying…" : "Apply default to team"}
+                </button>
+              ) : null}
+              {confirmApply?.kind === "team" ? (
+                <div
+                  className="team-apply-confirm"
+                  role="alert"
+                  onKeyDown={(event) => {
+                    if (event.key === "Escape") {
+                      event.preventDefault();
+                      event.stopPropagation();
+                      setConfirmApply(null);
+                      applyTeamButtonRef.current?.focus();
+                    }
+                  }}
+                >
+                  <span>
+                    Update {differingSlots.length} {differingSlots.length === 1 ? "slot" : "slots"} to match this host's default team? Existing members
+                    in {differingOccupiedCount === 1 ? "1 occupied slot" : `${differingOccupiedCount} occupied slots`} will be updated or removed to
+                    match.
+                  </span>
+                  <button
+                    type="button"
+                    className="quiet-button"
+                    autoFocus
+                    onClick={() => {
+                      setConfirmApply(null);
+                      applyTeamButtonRef.current?.focus();
+                    }}
+                  >
                     Cancel
                   </button>
-                </>
-              }
-            />
-          ) : null}
-          {saidAt("leadership")}
-        </fieldset>
-        <fieldset className="project-section">
-          <legend>Team slots</legend>
-          <div className="team-section-head">
-            <div className="team-section-copy">
-              <p className="dialog-help">
-                Each slot holds up to {SLOT_INSTANCES_MOST} instances per tier. Each assigned task opens its own terminal.
-              </p>
-              {showDefaultTeamControls ? (
-                <p className="dialog-note">
-                  {differingSlots.length > 0
-                    ? `${differingSlots.length} ${differingSlots.length === 1 ? "slot differs" : "slots differ"} from this host's default team.`
-                    : defaultTeamState === "saved"
-                      ? "Matches this host's default team."
-                      : "No default team saved in App settings yet."}
-                </p>
+                  <button
+                    type="button"
+                    className="danger-button"
+                    onClick={() => {
+                      setConfirmApply(null);
+                      void applyDefaultSlots(null);
+                    }}
+                  >
+                    Apply default
+                  </button>
+                </div>
               ) : null}
             </div>
-            {showDefaultTeamControls ? (
-              <button
-                ref={applyTeamButtonRef}
-                type="button"
-                className="quiet-button team-apply-default-btn"
-                disabled={busy || applyingDefault !== null || differingSlots.length === 0}
-                onClick={() => {
-                  if (differingOccupiedCount > 0) {
-                    setConfirmApply({ kind: "team" });
-                  } else {
-                    void applyDefaultSlots(null);
-                  }
-                }}
-              >
-                {applyingDefault === "all" ? "Applying…" : "Apply default to team"}
-              </button>
-            ) : null}
-            {confirmApply?.kind === "team" ? (
-              <div
-                className="team-apply-confirm"
-                role="alert"
-                onKeyDown={(event) => {
-                  if (event.key === "Escape") {
-                    event.preventDefault();
-                    event.stopPropagation();
-                    setConfirmApply(null);
-                    applyTeamButtonRef.current?.focus();
-                  }
-                }}
-              >
-                <span>
-                  Update {differingSlots.length} {differingSlots.length === 1 ? "slot" : "slots"} to match this host's default team? Existing members
-                  in {differingOccupiedCount === 1 ? "1 occupied slot" : `${differingOccupiedCount} occupied slots`} will be updated or removed to
-                  match.
-                </span>
-                <button
-                  type="button"
-                  className="quiet-button"
-                  autoFocus
-                  onClick={() => {
-                    setConfirmApply(null);
-                    applyTeamButtonRef.current?.focus();
-                  }}
-                >
-                  Cancel
-                </button>
-                <button
-                  type="button"
-                  className="danger-button"
-                  onClick={() => {
-                    setConfirmApply(null);
-                    void applyDefaultSlots(null);
-                  }}
-                >
-                  Apply default
-                </button>
-              </div>
-            ) : null}
-          </div>
-          <TeamSlotsEditor
-            mode="live"
-            board={board}
-            members={members}
-            harnesses={harnesses}
-            models={models}
-            openSlot={openSlot}
-            onOpenSlot={openSlotForm}
-            onUpdateSlot={setOpenSlot}
-            busy={busy || applyingDefault !== null}
-            refusal={refusal}
-            editorFormRef={slotFormRef}
-            onSubmitSlot={(submit) => void saveSlot(submit)}
-            onFire={(card) => void removeMember(card.name, "slots")}
-            retryFor={(member) => retryFor(member, "slots")}
-            emptyAction={(role, tier) => (differingKeys.has(slotKey(role, tier)) ? defaultButtonFor(role, tier, 0) : null)}
-            slotFooter={(role, tier) => {
-              const key = slotKey(role, tier);
-              if (!differingKeys.has(key)) return null;
-              const occupiedCount = members.filter((m) => slotRoleOf(m.role) === role && (m.tier ?? "standard") === tier).length;
-              if (occupiedCount === 0) return null;
-              const confirmingThis = confirmApply?.kind === "slot" && confirmApply.role === role && confirmApply.tier === tier;
-              const slotLabel = slotWords(role, tier);
-              const preview = defaultSlotPreview(savedDefaultMembers, role, tier, harnesses ?? undefined);
-              return (
-                <div className="slot-default-footer">
-                  {defaultButtonFor(role, tier, occupiedCount)}
-                  {confirmingThis ? (
-                    <div
-                      className="slot-apply-confirm"
-                      role="alert"
-                      onKeyDown={(event) => {
-                        if (event.key === "Escape") {
-                          event.preventDefault();
-                          event.stopPropagation();
-                          setConfirmApply(null);
-                          slotApplyButtonRefs.current.get(key)?.focus();
-                        }
-                      }}
-                    >
-                      <span>
-                        {confirmApply.clearsSlot
-                          ? `Clear ${slotLabel} (${occupiedCount === 1 ? "removes 1 member" : `removes ${occupiedCount} members`}) to match default?`
-                          : `Replace ${slotLabel} (${occupiedCount === 1 ? "1 member" : `${occupiedCount} members`}) with default${preview ? ` (${preview})` : ""}?`}
-                      </span>
-                      <button
-                        type="button"
-                        className="quiet-button"
-                        autoFocus
-                        onClick={() => {
-                          setConfirmApply(null);
-                          slotApplyButtonRefs.current.get(key)?.focus();
+            <TeamSlotsEditor
+              mode="live"
+              board={board}
+              members={members}
+              harnesses={harnesses}
+              models={models}
+              openSlot={openSlot}
+              onOpenSlot={openSlotForm}
+              onUpdateSlot={setOpenSlot}
+              busy={busy || applyingDefault !== null}
+              refusal={refusal}
+              editorFormRef={slotFormRef}
+              onSubmitSlot={(submit) => void saveSlot(submit)}
+              onFire={(card) => void removeMember(card.name, "slots")}
+              retryFor={(member) => retryFor(member, "slots")}
+              emptyAction={(role, tier) => (differingKeys.has(slotKey(role, tier)) ? defaultButtonFor(role, tier, 0) : null)}
+              slotFooter={(role, tier) => {
+                const key = slotKey(role, tier);
+                if (!differingKeys.has(key)) return null;
+                const occupiedCount = members.filter((m) => slotRoleOf(m.role) === role && (m.tier ?? "standard") === tier).length;
+                if (occupiedCount === 0) return null;
+                const confirmingThis = confirmApply?.kind === "slot" && confirmApply.role === role && confirmApply.tier === tier;
+                const slotLabel = slotWords(role, tier);
+                const preview = defaultSlotPreview(savedDefaultMembers, role, tier, harnesses ?? undefined);
+                return (
+                  <div className="slot-default-footer">
+                    {defaultButtonFor(role, tier, occupiedCount)}
+                    {confirmingThis ? (
+                      <div
+                        className="slot-apply-confirm"
+                        role="alert"
+                        onKeyDown={(event) => {
+                          if (event.key === "Escape") {
+                            event.preventDefault();
+                            event.stopPropagation();
+                            setConfirmApply(null);
+                            slotApplyButtonRefs.current.get(key)?.focus();
+                          }
                         }}
                       >
-                        Cancel
-                      </button>
-                      <button
-                        type="button"
-                        className="danger-button"
-                        onClick={() => {
-                          setConfirmApply(null);
-                          void applyDefaultSlots([{ role, tier }]);
-                        }}
-                      >
-                        Apply default
-                      </button>
-                    </div>
-                  ) : null}
-                </div>
-              );
-            }}
-          />
-          {saidAt("slots")}
-          {refusal && !openSlot && !openLeader ? (
-            <p ref={slotsRefusal} className="dialog-refusal default-team-refusal" role="alert">
-              {refusal}
-            </p>
+                        <span>
+                          {confirmApply.clearsSlot
+                            ? `Clear ${slotLabel} (${occupiedCount === 1 ? "removes 1 member" : `removes ${occupiedCount} members`}) to match default?`
+                            : `Replace ${slotLabel} (${occupiedCount === 1 ? "1 member" : `${occupiedCount} members`}) with default${preview ? ` (${preview})` : ""}?`}
+                        </span>
+                        <button
+                          type="button"
+                          className="quiet-button"
+                          autoFocus
+                          onClick={() => {
+                            setConfirmApply(null);
+                            slotApplyButtonRefs.current.get(key)?.focus();
+                          }}
+                        >
+                          Cancel
+                        </button>
+                        <button
+                          type="button"
+                          className="danger-button"
+                          onClick={() => {
+                            setConfirmApply(null);
+                            void applyDefaultSlots([{ role, tier }]);
+                          }}
+                        >
+                          Apply default
+                        </button>
+                      </div>
+                    ) : null}
+                  </div>
+                );
+              }}
+            />
+            {saidAt("slots")}
+            {refusal && !openSlot && !openLeader ? (
+              <p ref={slotsRefusal} className="dialog-refusal default-team-refusal" role="alert">
+                {refusal}
+              </p>
+            ) : null}
+            {harnessProblem ? (
+              <p className="dialog-refusal" role="alert">
+                {harnessProblem}
+              </p>
+            ) : null}
+          </fieldset>
+        </div>
+        <div className="thread-settings-rules" role="tabpanel" id="thread-settings-panel-rules" aria-labelledby="thread-settings-tab-rules" hidden={section !== "rules"}>
+          {rulesShown ? (
+            <RulesSection key={project.slug} bridge={bridge} thread={project.slug} connected={connected} onDirtyCount={setRulesUnsaved} onSaveState={setRulesSave} />
           ) : null}
-          {harnessProblem ? (
-            <p className="dialog-refusal" role="alert">
-              {harnessProblem}
-            </p>
-          ) : null}
-        </fieldset>
+        </div>
         <div className="dialog-actions">
           {onRemove ? (
-            <button type="button" className="danger-button" onClick={onRemove}>
+            <button
+              type="button"
+              className="danger-button"
+              onClick={() => {
+                // Another dialog takes this one's place: what is typed here would go with it.
+                if (leave.mayClose()) {
+                  onRemove();
+                }
+              }}
+            >
               Remove thread…
             </button>
           ) : null}
-          <button type="button" className="quiet-button" onClick={onClose}>
+          <button type="button" className="quiet-button" onClick={leave.close}>
             Close
           </button>
         </div>

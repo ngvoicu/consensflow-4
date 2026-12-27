@@ -1,4 +1,4 @@
-/* Settings (the gear): what is set once for a whole host. A head that says which host, two
+/* Settings (the gear): what is set once for a whole host. A head that says which host, its
    sections as tabs, and each section's own foot with its one Save. The dialog keeps its size
    whichever section or block is shown, and only what is inside scrolls. */
 dialog.app-settings { width: min(1000px, calc(100vw - 48px)); height: min(86vh, 780px); overflow: hidden; }
@@ -116,46 +116,71 @@ dialog.app-settings[open] { display: flex; flex-direction: column; }
 .settings-foot-actions { display: flex; gap: 8px; margin-left: auto; }
 .settings-foot-actions > button { min-width: 84px; padding: 6px 14px; }
 
-/* Global rules: the eleven blocks on the left, the one picked on the right. */
-.rules-body { flex: 1; min-height: 0; display: grid; grid-template-columns: 284px minmax(0, 1fr); }
-/* Software Engineering Best Practices: one offer for the whole page, above the blocks. What it
-   is and what a press does on the left, the press on the right; under the words, what a press
-   would fill now, or has just filled. That line keeps its room, so the blocks never jump. */
-.rules-recommend {
+/* Rules, wherever they are edited: the eleven blocks on the left, the one picked on the right. */
+.rules-body { flex: 1; min-height: 0; display: grid; grid-template-columns: 300px minmax(0, 1fr); }
+/* Above the blocks: which preset the rules are on, and what may be put over them. The line under
+   it says what a press would do, or has just done, and keeps its room, so the blocks never jump. */
+.rules-presets {
   flex: none;
   display: grid;
   grid-template-columns: minmax(0, 1fr) auto;
-  grid-template-areas: "title use" "help use" "state use";
   align-items: center;
-  gap: 2px 24px;
-  padding: 10px 24px;
+  gap: 4px 24px;
+  padding: 11px 24px;
   border-bottom: 1px solid var(--line-soft);
 }
-.rules-recommend h3 { grid-area: title; margin: 0; font-size: 13px; font-weight: 600; letter-spacing: -.005em; line-height: 1.45; }
-.rules-recommend > .dialog-help { grid-area: help; max-width: 96ch; }
-.rules-recommend-state { grid-area: state; min-height: 18px; }
-.rules-recommend-state > .dialog-note { line-height: 1.5; }
-.rules-recommend-state > .dialog-note[role="status"]:not(:empty) { animation: rules-builtin-in 160ms ease-out; }
-/* The offer's own press: outlined in violet, a step under Save, which stays the one lit act. */
-.rules-recommend > .quiet-button { grid-area: use; padding: 6px 13px; border-color: rgba(167, 139, 250, .5); }
-.rules-recommend > .quiet-button:hover:not(:disabled) { border-color: var(--violet); background: rgba(124, 58, 237, .14); }
-.rules-recommend > .quiet-button:disabled { border-color: var(--line); }
-/* Asked inline before replacing existing rules text with recommended drafts. */
-.rules-recommend-confirm {
-  grid-column: 1 / -1;
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 8px;
-  margin-top: 8px;
-  padding: 8px 12px;
-  border: 1px solid rgba(252, 211, 77, .3);
-  border-radius: 7px;
-  background: rgba(252, 211, 77, .07);
-  font-size: 12.5px;
-  color: var(--amber);
+.rules-presets-now { margin: 0; font-size: 12.5px; color: var(--muted); }
+.rules-presets-now strong { margin-left: 6px; font-size: 13.5px; font-weight: 600; letter-spacing: -.005em; color: var(--text); }
+.rules-presets-offer { display: flex; flex-wrap: wrap; gap: 8px; }
+.rules-presets-offer > select { width: 180px; height: 31px; padding: 0 8px; border: 1px solid var(--line); border-radius: 6px; background: var(--ink); color: var(--text); }
+.rules-presets-offer > .quiet-button { padding: 5px 12px; }
+.rules-presets-state { grid-column: 1 / -1; min-height: 18px; }
+.rules-presets-state > p { line-height: 1.5; }
+.rules-presets-state > [role="status"]:not(:empty) { animation: rules-builtin-in 160ms ease-out; }
+/* Asked before any text is written over: each block now, beside as it would be. */
+.rules-review { flex: 1; min-height: 0; display: flex; flex-direction: column; }
+.rules-review-head { flex: none; display: grid; gap: 3px; padding: 14px 24px 12px; border-bottom: 1px solid var(--line-soft); }
+.rules-review-head h3 { margin: 0; font-size: 16px; font-weight: 600; letter-spacing: -.01em; line-height: 1.3; }
+.rules-review-list {
+  flex: 1;
+  min-height: 0;
+  overflow: auto;
+  display: grid;
+  align-content: start;
+  gap: 18px;
+  padding: 16px 24px 18px;
+  scrollbar-width: thin;
+  scrollbar-color: var(--line) transparent;
 }
-.rules-recommend-confirm > span { flex: 1 1 240px; min-width: 0; }
+.rules-review-list:focus-visible { outline-offset: -2px; }
+.rules-change { display: grid; gap: 7px; min-width: 0; }
+.rules-change h4 { display: flex; align-items: baseline; gap: 9px; margin: 0; font-size: 13px; font-weight: 600; }
+.rules-change-kind { font: 600 9.5px/1.4 var(--mono); letter-spacing: .06em; text-transform: uppercase; color: var(--amber); }
+.rules-change[data-kind="clear"] .rules-change-kind { color: var(--danger); }
+.rules-change-sides { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); border: 1px solid var(--line-soft); border-radius: 8px; background: var(--ink); overflow: hidden; }
+.rules-change-side { min-width: 0; padding: 9px 12px 11px; }
+.rules-change-side + .rules-change-side { border-left: 1px solid var(--line-soft); }
+.rules-change-side h5 { margin: 0 0 6px; font-size: 11.5px; font-weight: 500; color: var(--muted); }
+.rules-change-text { display: grid; gap: 2px; font: 12px/1.55 var(--mono); color: var(--muted); white-space: pre-wrap; overflow-wrap: anywhere; }
+.rules-change-text > div { min-height: 1.55em; padding: 0 6px; margin: 0 -6px; border-radius: 4px; }
+.rules-change-text > [data-changed] { color: var(--text); }
+.rules-change-text > [data-changed]:has(del) { background: rgba(248, 113, 113, .1); }
+.rules-change-text > [data-changed]:has(ins) { background: rgba(110, 231, 183, .09); }
+.rules-change-text :is(del, ins) { text-decoration: none; }
+/* A thread's rules, in Thread settings: a frame of their own, which scrolls inside. */
+.thread-settings-team { display: grid; grid-template-columns: minmax(0, 1fr); gap: 18px; min-width: 0; }
+.dialog-form > .settings-tabs { margin: 0 -28px; padding: 0 18px; }
+.dialog-form > .settings-leave { margin: 0 -28px; padding-left: 28px; padding-right: 28px; border-bottom: 1px solid rgba(252, 211, 77, .3); }
+.thread-settings-rules { display: flex; height: clamp(400px, calc(100vh - 286px), 700px); margin: -18px -28px -22px; }
+.thread-settings-rules :is(.rules-presets, .rules-editor, .rules-review-head, .rules-review-list, .settings-foot) { padding-left: 28px; padding-right: 28px; }
+.thread-settings-rules .rules-rail { padding-left: 18px; }
+/* Rules picked for a thread about to be started, and all of them under the pick where asked for. */
+.rules-picker { display: grid; grid-template-columns: minmax(0, 1fr); gap: 6px; min-width: 0; }
+.rules-picker-row { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.dialog-form .rules-picker-row > select { flex: 1 1 190px; width: auto; max-width: 320px; }
+.rules-picker-row > .quiet-button { flex: none; min-height: 33px; }
+.rules-picker-row > .dialog-help { flex: 1 1 340px; }
+.rules-picker-editor { display: flex; height: 440px; margin-top: 4px; border: 1px solid var(--line-soft); border-radius: 10px; overflow: hidden; }
 .rules-rail {
   min-height: 0;
   overflow: auto;
@@ -309,7 +334,7 @@ dialog.app-settings[open] { display: flex; flex-direction: column; }
    give way first, down to a few lines of their own, then the editor gives up one of its five;
    past that the column scrolls. */
 .rules-builtin:not([hidden]) ~ .rules-text { flex-basis: 120px; min-height: 96px; }
-.rules-text {
+textarea.rules-text {
   flex: 1;
   width: 100%;
   min-height: 140px;
@@ -333,7 +358,8 @@ dialog.app-settings[open] { display: flex; flex-direction: column; }
 .rules-editor-foot { flex: none; display: flex; flex-wrap: wrap; align-items: center; gap: 8px 10px; min-height: 29px; }
 .rules-editor-foot > p { flex: 1 1 240px; min-width: 0; }
 .rules-reach { flex: none; }
-/* After a save: who was told to read their brief again, each as the board names it. */
+.rules-refusal { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 12px; }
+/* After a save: what it changed, each project or team member as the board names it. */
 .rules-saved { font-size: 12px; line-height: 1.7; color: var(--muted); }
 .rules-saved strong { color: var(--ok); font-weight: 600; }
 .rules-seats { display: inline-flex; flex-wrap: wrap; gap: 4px; vertical-align: middle; }
@@ -342,8 +368,14 @@ dialog.app-settings[open] { display: flex; flex-direction: column; }
   dialog.app-settings { width: calc(100vw - 24px); height: calc(100vh - 24px); }
   .settings-head, .settings-foot, .settings-leave { padding-left: 16px; padding-right: 16px; }
   .settings-tabs { padding: 0 8px; }
-  /* The press beside the heading, the words under both at the window's full width. */
-  .rules-recommend { grid-template-areas: "title use" "help help" "state state"; gap: 4px 12px; padding: 9px 16px; }
+  .rules-presets { grid-template-columns: minmax(0, 1fr); gap: 7px; padding: 9px 16px; }
+  .rules-review-head, .rules-review-list { padding-left: 16px; padding-right: 16px; }
+  .rules-change-sides { grid-template-columns: minmax(0, 1fr); }
+  .rules-change-side + .rules-change-side { border-left: 0; border-top: 1px solid var(--line-soft); }
+  .dialog-form > :is(.settings-tabs, .settings-leave) { margin: 0 -16px; }
+  .dialog-form > .settings-tabs { padding: 0 6px; }
+  .thread-settings-rules { margin: -14px -16px -16px; }
+  .thread-settings-rules :is(.rules-presets, .rules-editor, .rules-review-head, .rules-review-list, .settings-foot) { padding-left: 16px; padding-right: 16px; }
   .rules-body { grid-template-columns: minmax(0, 1fr); grid-template-rows: auto minmax(0, 1fr); }
   .rules-rail { max-height: 168px; border-right: 0; border-bottom: 1px solid var(--line-soft); }
   .rules-editor { padding: 14px 16px 12px; }

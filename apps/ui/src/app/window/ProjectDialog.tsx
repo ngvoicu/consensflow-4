@@ -92,6 +92,7 @@ export function ProjectDialog({
           mode={dialog.mode}
           source={of}
           sources={sources}
+          connected={host.connected}
           onStarted={onStarted}
           onClose={onClose}
         />
@@ -130,6 +131,7 @@ export function ProjectDialog({
           host={host.info}
           isRemote={host.isRemote}
           hostLabel={host.label}
+          connected={host.connected}
           onStarted={onStarted}
           onClose={onClose}
         />
@@ -151,6 +153,7 @@ export function ProjectDialog({
           projects={projects}
           host={host.info}
           hostLabel={host.label}
+          connected={host.connected}
           onChanged={onChanged}
           onRemove={() => overlays.openRemove(project.slug, { fromMenu: dialog.fromMenu }, { boardProject: project })}
           onRenamed={(from, to) => workspace.renamed(project.slug, from, to)}

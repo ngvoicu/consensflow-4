@@ -330,7 +330,7 @@ describe("Settings → Default team", () => {
     const host = createDefaultTeamHost({ initialMembers: null, initialRevision: null });
     const page = await mount(<AppSettingsDialog bridge={host.bridge} hostLabel="Local" onClose={() => undefined} />);
 
-    // Not mounted or fetched while on Global rules.
+    // Not mounted or fetched while on Default rules.
     expect(host.calls.some((c) => c.call === "defaultTeamGet")).toBe(false);
     await press(page, "Default team");
     expect(host.calls.filter((c) => c.call === "defaultTeamGet")).toHaveLength(1);

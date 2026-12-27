@@ -7,7 +7,6 @@
 
 import type { BoardCall } from "../bindings/BoardCall";
 import type { BoardView } from "../bindings/BoardView";
-import type { GlobalRulesView } from "../bindings/GlobalRulesView";
 import type { HostEvent } from "../bindings/HostEvent";
 import type { HostRequest } from "../bindings/HostRequest";
 import type { HostResponse } from "../bindings/HostResponse";
@@ -22,9 +21,10 @@ import { type CapabilitiesSeed, FIXTURE_PROVISION_MS, FixtureCapabilities, HARNE
 import { BOOT_ID, DESKTOP_HOLDER, type DesktopSeed, FixtureDesktop, HOST_ID } from "./fixtureDesktop";
 import { FixtureMemory } from "./fixtureMemory";
 import { FixtureMessages } from "./fixtureMessages";
-import { FixtureProjects, NO_PROJECT } from "./fixtureProjects";
+import { FIXTURE_SLUGS, FixtureProjects, NO_PROJECT } from "./fixtureProjects";
 import { FixtureQuota } from "./fixtureQuota";
 import { FixtureRoutines } from "./fixtureRoutines";
+import { FixtureRules } from "./fixtureRules";
 import { FixtureTeam } from "./fixtureTeam";
 import type { Link, LinkState } from "./link";
 
@@ -40,18 +40,6 @@ const RECORDINGS: Record<string, string> = {
   "pane-counsel": claudeUrl,
   "pane-counsel2": codexUrl,
   "pane-counsel3": piUrl,
-};
-
-/** The made-up global rules, as the host tells them: read in Settings, and never changed in the preview. */
-const RULES_VIEW: GlobalRulesView = {
-  rules: {
-    all: "- Favor simplicity, clarity and maintainability.",
-    roles: [
-      { role: "worker", text: "Use meaningful names and straightforward control flow." },
-      { role: "architect", text: "Compare at least two options, and say what each costs.\nDesign cohesive modules with clear boundaries." },
-    ],
-  },
-  blockMaxBytes: 2500,
 };
 
 /** How the made-up host starts where a test or a preview wants it otherwise than at rest. */
@@ -121,7 +109,8 @@ class FixtureLink implements Link {
     },
   };
   private change = FIXTURE_BOARD.change;
-  private readonly projects = new FixtureProjects((slug) => this.changedOn(slug));
+  private readonly rules = new FixtureRules(FIXTURE_SLUGS);
+  private readonly projects = new FixtureProjects((slug) => this.changedOn(slug), this.rules);
   private readonly team = new FixtureTeam(() => {
     this.change += 1;
   });
@@ -244,6 +233,8 @@ class FixtureLink implements Link {
         return { kind: "board", reply: { reply: "projects", projects: this.projects.list() } };
       case "show":
         return project ? { kind: "board", reply: { reply: "board", board: this.boardOf(project) } } : refused(`no project ${slug ?? ""}`);
+      case "projectStart":
+        return this.projects.start(call);
       case "projectClose":
       case "projectResume":
       case "projectArchive":
@@ -291,7 +282,10 @@ class FixtureLink implements Link {
           },
         };
       case "globalRulesGet":
-        return { kind: "board", reply: { reply: "globalRules", settings: RULES_VIEW } };
+      case "globalRulesSet":
+      case "threadRulesGet":
+      case "threadRulesSet":
+        return this.rules.answer(call, slug);
       case "defaultTeamGet":
       case "defaultTeamSet":
       case "defaultCounselGet":

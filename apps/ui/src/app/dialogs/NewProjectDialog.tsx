@@ -22,13 +22,16 @@ import {
   SLOT_INSTANCES_MOST,
   specOf,
 } from "../projectForms";
+import { useRulesChoice } from "../useRules";
 import { ConsensusPrivacyNote, CounselDraftsEditor, labelledDrafts } from "./CounselDraftsEditor";
 import { FolderPickerDialog } from "./FolderPickerDialog";
 import { MemberFields, useHarnesses, useResetOnHostChange } from "./MemberFields";
+import { RulesPicker } from "./RulesPicker";
 import { type DraftSlot, expandDraftSlots, TeamSlotsEditor } from "./TeamSlotsEditor";
 
 /**
- * New project dialog: folder, name, Leadership (mandatory Chief, up to `COUNSEL_CAP` Counsels and
+ * New project dialog: folder, name, the rules its Main begins with (the Default rules, unless
+ * others are picked), Leadership (mandatory Chief, up to `COUNSEL_CAP` Counsels and
  * an optional Consensus Coordinator), and Team slots (`1×–5×` per role and tier across all seven
  * task-taking roles). It starts filled in from the host's Default Team and Default Counsel, each on
  * its own: what the person touched first stays as they left it.
@@ -43,6 +46,7 @@ export function NewProjectDialog({
   host,
   isRemote,
   hostLabel,
+  connected = true,
   onStarted,
   onClose,
 }: {
@@ -53,6 +57,8 @@ export function NewProjectDialog({
   host?: HostIdentityInfo | undefined;
   isRemote?: boolean | undefined;
   hostLabel?: string | undefined;
+  /** Whether the host is reached right now. */
+  connected?: boolean | undefined;
   onStarted: (project: ProjectView, said: string) => void;
   onClose: () => void;
 }) {
@@ -74,6 +80,7 @@ export function NewProjectDialog({
   const { coordinator, counsels } = advisors;
   const advisorsTouchedRef = useRef(false);
   const [advisorsPrefilled, setAdvisorsPrefilled] = useState(false);
+  const rules = useRulesChoice(bridge, null, connected);
   const [slots, setSlots] = useState<DraftSlot[]>([]);
   const slotsRef = useRef(slots);
   slotsRef.current = slots;
@@ -176,7 +183,7 @@ export function NewProjectDialog({
       .find((why) => why !== null) ?? null;
 
   const start = async () => {
-    if (waits) {
+    if (waits || !rules.ready) {
       return;
     }
     const invalidSeat = [
@@ -209,6 +216,7 @@ export function NewProjectDialog({
         ),
       ],
       ...(sessions.length > 0 ? { sessions } : {}),
+      ...rules.send,
     });
     setBusy(false);
     if (!answer.ok) {
@@ -283,6 +291,7 @@ export function NewProjectDialog({
             worktrees.
           </p>
         ) : null}
+        <RulesPicker rules={rules} disabled={busy} />
         <fieldset className="project-section">
           <legend>Leadership</legend>
           <p className="dialog-help">
@@ -362,7 +371,7 @@ export function NewProjectDialog({
           <button type="button" className="quiet-button" onClick={onClose}>
             Cancel
           </button>
-          <button type="submit" className="primary-button" disabled={busy || waits !== null}>
+          <button type="submit" className="primary-button" disabled={busy || waits !== null || !rules.ready}>
             Start project
           </button>
         </div>

@@ -131,7 +131,7 @@ const SETTINGS: Case[] = [
   {
     section: "rules",
     read: "globalRulesGet",
-    failed: "The global rules could not be read",
+    failed: "The Default rules could not be read",
     change: () => type(".rules-text", "Typed, and not saved."),
     changed: () => [find<HTMLTextAreaElement>(".rules-text").value, flag("rules")],
   },

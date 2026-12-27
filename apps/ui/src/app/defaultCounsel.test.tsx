@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-// Setting up Consensus: the Coordinator's global rules, Settings → Default Counsel & Consensus,
+// Setting up Consensus: the Coordinator's Default rules, Settings → Default Counsel & Consensus,
 // the New project form it fills in, and a project's own Coordinator and Counsels.
 
 import { act } from "react";
@@ -287,21 +287,21 @@ describe("Settings with several sections edited", () => {
     await press(page, "Default Counsel & Consensus");
     await press(page, "Hire Counsel");
     await press(page, "Close");
-    expect(page.querySelector(".settings-leave")?.textContent).toContain("Global rules (1) and Default Counsel & Consensus (1) have unsaved changes.");
+    expect(page.querySelector(".settings-leave")?.textContent).toContain("Default rules (1) and Default Counsel & Consensus (1) have unsaved changes.");
     await press(page, "Keep editing");
     await press(page, "Default team");
     await press(page, "Add light tester");
     await press(page, "Close");
-    expect(page.querySelector(".settings-leave")?.textContent).toContain("Global rules (1), Default team (1) and Default Counsel & Consensus (1) have unsaved changes.");
+    expect(page.querySelector(".settings-leave")?.textContent).toContain("Default rules (1), Default team (1) and Default Counsel & Consensus (1) have unsaved changes.");
   });
 });
 
-describe("Global rules → Consensus Coordinator", () => {
+describe("Default rules → Consensus Coordinator", () => {
   it("shows its built-in rules read-only, and saves its own block with no other", async () => {
     const host = makeHost({ rules: { all: "", roles: [{ role: "counsel", text: "Counsel rules." }] } });
     const page = await settings(host, "rules");
     await act(async () => page.querySelector<HTMLElement>('.rules-entry[data-key="consensusCoordinator"]')!.click());
-    expect(page.querySelector("#rules-editor-title")?.textContent).toBe("Consensus Coordinator");
+    expect(page.querySelector(".rules-editor h3")?.textContent).toBe("Consensus Coordinator");
     await press(page, "Built-in instructions for Consensus Coordinator");
     expect(page.querySelector(".rules-builtin-text")?.textContent).toBe("Compare, never vote.");
     const text = () => page.querySelector<HTMLTextAreaElement>("textarea.rules-text")!;

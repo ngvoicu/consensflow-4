@@ -47,6 +47,55 @@ describe("the preview's threads", () => {
   });
 });
 
+describe("the preview's rules", () => {
+  /** A thread's rules, or the Default rules where none is named. */
+  async function rulesOf(link: ReturnType<typeof fixtureLink>, thread: string | null) {
+    const reply = await asked(link, thread, { call: thread === null ? "globalRulesGet" : "threadRulesGet" });
+    if (reply.reply !== "globalRules") throw new Error(reply.reply);
+    return reply.settings;
+  }
+  const save = (all: string, expected_revision: string | null): BoardCall => ({ call: "threadRulesSet", expected_revision, all, roles: [], consensus_coordinator: "" });
+
+  it("are each thread's own: a save changes one thread, and neither its sibling nor the Default rules", async () => {
+    const link = fixtureLink();
+    const before = await rulesOf(link, null);
+    const { revision } = await rulesOf(link, "pantry");
+    expect(await asked(link, "pantry", save("Mine.", revision ?? null))).toMatchObject({ reply: "globalRules", settings: { rules: { all: "Mine.", roles: [] } }, notified: [] });
+    expect((await rulesOf(link, "pantry")).rules).toEqual({ all: "Mine.", roles: [] });
+    expect((await rulesOf(link, "pantry-reminders")).rules).toEqual(before.rules);
+    expect(await rulesOf(link, null)).toEqual(before);
+  });
+
+  it("are saved only over the rules they were read as, none of them read as no revision", async () => {
+    const link = fixtureLink();
+    const { revision } = await rulesOf(link, "pantry");
+    await asked(link, "pantry", save("", revision ?? null));
+    expect((await rulesOf(link, "pantry")).revision).toBeUndefined();
+    await expect(asked(link, "pantry", save("Late.", revision ?? null))).rejects.toThrow(/changed since you opened them/);
+    expect((await rulesOf(link, "pantry")).rules.all).toBe("");
+    await asked(link, "pantry", save("In time.", null));
+    expect((await rulesOf(link, "pantry")).rules.all).toBe("In time.");
+  });
+
+  it("begin a thread as given, else as the Default rules then are, and a fork as its source's", async () => {
+    const link = fixtureLink();
+    await asked(link, null, { call: "globalRulesSet", all: "New default.", roles: [{ role: "worker", text: "" }] });
+    const defaults = (await rulesOf(link, null)).rules;
+    expect(defaults).toMatchObject({ all: "New default.", roles: [{ role: "architect" }] });
+    // A template: the threads there keep theirs.
+    expect((await rulesOf(link, "ledger")).rules.all).toBe("- Favor simplicity, clarity and maintainability.");
+
+    await asked(link, "ledger", { call: "projectThreadStart", name: "plain", fork: false });
+    expect((await rulesOf(link, "ledger-plain")).rules).toEqual(defaults);
+    const none = { all: "", roles: [] };
+    await asked(link, "ledger", { call: "projectThreadStart", name: "bare", fork: false, rules: none });
+    expect((await rulesOf(link, "ledger-bare")).rules).toEqual(none);
+    await asked(link, "ledger-bare", { call: "projectThreadStart", name: "copy", fork: true });
+    expect((await rulesOf(link, "ledger-copy")).rules).toEqual(none);
+    await expect(asked(link, "ledger", { call: "projectThreadStart", name: "both", fork: true, rules: none })).rejects.toThrow(/a fork has the rules/);
+  });
+});
+
 describe("the preview's usage", () => {
   it("measures its accounts, and stops new work at a threshold the person sets, telling every listener", async () => {
     const link = fixtureLink();

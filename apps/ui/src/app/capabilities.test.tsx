@@ -332,7 +332,7 @@ const ticks = (page: ParentNode) => [...(panel(page)?.querySelectorAll<HTMLEleme
 /** What the last run of checks came to, harness by harness, as Details says it. */
 const coverage = (page: ParentNode) => [...(diagnostic(page, "checks")?.querySelectorAll<HTMLElement>("[data-check]") ?? [])].map((one) => one.textContent);
 
-/** Settings, opened on Global rules, then brought to Capabilities. */
+/** Settings, opened on Default rules, then brought to Capabilities. */
 async function openCapabilities(host: ReturnType<typeof capabilitiesHost>, props: Partial<React.ComponentProps<typeof AppSettingsDialog>> = {}): Promise<HTMLElement> {
   const page = await mount(<AppSettingsDialog bridge={host.bridge} hostLabel="Local" onClose={() => undefined} {...props} />);
   await press(tab(page));
@@ -350,7 +350,7 @@ describe("Settings → Capabilities", () => {
     const host = capabilitiesHost();
     const page = await mount(<AppSettingsDialog bridge={host.bridge} hostLabel="Local" onClose={() => undefined} />);
     expect([...page.querySelectorAll('[role="tab"]')].map((one) => one.textContent)).toEqual([
-      "Global rules",
+      "Default rules",
       "Default team",
       "Default Counsel & Consensus",
       "Capabilities",

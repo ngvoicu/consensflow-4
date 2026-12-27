@@ -65,6 +65,9 @@ const mkProject = (slug: string, name: string, over: Partial<ProjectView> = {}):
   ...over,
 });
 
+/** The rules each made-up thread has: its own. */
+const rulesOf = (slug: string) => ({ all: `Rules of ${slug}.`, roles: [] });
+
 function makeThreadHost(
   initial: ProjectView[],
   opts: {
@@ -147,6 +150,8 @@ function makeThreadHost(
             kind: "board",
             reply: { reply: "inbox", brief: null, standing: null, more: 0, again: false, messages: [] },
           };
+        case "threadRulesGet":
+          return { kind: "board", reply: { reply: "globalRules", settings: { rules: rulesOf(req.project ?? ""), blockMaxBytes: 2500, revision: "r1" }, notified: [] } };
         case "projectThreadStart": {
           if (!of) return { kind: "error", code: "refused", message: "no such project" };
           const slug = `${(of.workspace?.name ?? of.name).toLowerCase()}-${call.name.toLowerCase().replace(/[^a-z0-9]+/g, "-")}`;
@@ -968,18 +973,24 @@ describe("ThreadDialog (New & Fork), Parent Rename, and NewProjectDialog parent 
     expect(dialog.querySelector("h2")?.textContent).toBe("New thread");
     const sourceSelect = dialog.querySelector<HTMLSelectElement>('select[name="source"]')!;
     expect(sourceSelect.value).toBe("pantry-reminders");
-    expect(dialog.textContent).toContain("Copies only team composition and thread settings");
+    expect(dialog.textContent).toContain("Copies team composition and thread settings from reminders, with the rules picked above.");
     expect(dialog.textContent).toContain("Shared folder.");
     expect(dialog.textContent).toContain("no copies, clones, or git worktrees");
 
-    // Switch source to Main, enter name & description, submit.
+    const rulesPick = dialog.querySelector<HTMLSelectElement>('select[name="rules"]')!;
+    expect(rulesPick.selectedOptions[0]?.textContent).toBe("Same as reminders");
+
+    // Switch source to Main, enter name & description, submit: the rules are Main's with it.
     typeIn(sourceSelect, "pantry");
+    expect(rulesPick.selectedOptions[0]?.textContent).toBe("Same as Main");
+    expect(buttonText(dialog, "Start thread").disabled).toBe(true);
+    await flush();
     typeIn(dialog.querySelector<HTMLInputElement>('input[name="name"]')!, "Billing");
     typeIn(dialog.querySelector<HTMLInputElement>('input[name="description"]')!, "Invoice pipeline");
     await press(buttonText(dialog, "Start thread"));
 
     expect(at.calls.filter((c) => c.call.call === "projectThreadStart")).toEqual([
-      { project: "pantry", call: { call: "projectThreadStart", name: "Billing", description: "Invoice pipeline", fork: false } },
+      { project: "pantry", call: { call: "projectThreadStart", name: "Billing", description: "Invoice pipeline", fork: false, rules: rulesOf("pantry") } },
     ]);
     // Parent auto-unfolded, switched to the new thread, and announced with workspace context!
     expect(document.querySelector('.project-parent[data-parent="ws:1"] .project-parent-toggle')?.getAttribute("aria-expanded")).toBe("true");
@@ -1008,7 +1019,10 @@ describe("ThreadDialog (New & Fork), Parent Rename, and NewProjectDialog parent 
     expect(nameInput.value).toBe("Fork of Main");
     expect(nameInput.maxLength).toBe(100);
     expect(page.querySelector<HTMLInputElement>('input[name="description"]')?.maxLength).toBe(200);
+    expect(page.textContent).toContain("Copies team, memory, native specs, routines, and rules from Main into a new thread");
     expect(page.textContent).toContain("Routines arrive switched off. Tasks and messages stay in Main.");
+    // A fork has its source's rules: none are picked, and none are sent below.
+    expect(page.querySelector('select[name="rules"]')).toBeNull();
     expect(page.textContent).toContain("Shared folder.");
 
     // Switching source updates unedited Fork default name and copy summary.

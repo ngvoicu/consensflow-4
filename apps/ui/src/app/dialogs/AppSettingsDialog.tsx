@@ -1,4 +1,4 @@
-import { type KeyboardEvent, useEffect, useRef, useState } from "react";
+import { useEffect, useState } from "react";
 import type { BrowserAuthSessionView } from "../../bindings/BrowserAuthSessionView";
 import type { HostCapabilitiesView } from "../../bindings/HostCapabilitiesView";
 import type { Bridge } from "../../host/bridge";
@@ -8,14 +8,15 @@ import type { QuotaStatusState } from "../useQuotaStatus";
 import { CapabilitiesSection, type SaveState } from "./CapabilitiesSection";
 import { DefaultCounselSection } from "./DefaultCounselSection";
 import { DefaultTeamSection } from "./DefaultTeamSection";
-import { GlobalRulesSection, useGlobalRules } from "./GlobalRulesSection";
 import { QuotaSection } from "./QuotaSection";
+import { RulesSection } from "./RulesSection";
+import { LeaveStrip, SettingsTabs, useLeaving } from "./settingsParts";
 
 /** A section of the app's settings. */
 export type SettingsSection = "rules" | "defaultTeam" | "defaultCounsel" | "capabilities" | "quota";
 
 const SECTIONS: ReadonlyArray<{ id: SettingsSection; title: string }> = [
-  { id: "rules", title: "Global rules" },
+  { id: "rules", title: "Default rules" },
   { id: "defaultTeam", title: "Default team" },
   { id: "defaultCounsel", title: "Default Counsel & Consensus" },
   { id: "capabilities", title: "Capabilities" },
@@ -27,13 +28,8 @@ const SECTIONS: ReadonlyArray<{ id: SettingsSection; title: string }> = [
  * or none. Each section is kept on the host named in the head.
  * The window keys it by machine and connection, so another host starts it afresh.
  *
- * A section stays mounted once it has been shown, and the rules' drafts are held here, so
- * nothing typed is lost by looking at another. Capabilities is not drawn, and so not read,
- * before it is first shown.
- *
- * Closing asks first, in the dialog itself. A save already sent is waited for, never offered
- * for discarding: it closes when the host has saved, and stays, on that section with the
- * host's words, when the host refused. Rules edited and not sent are asked about once.
+ * A section is drawn, and so read, when it is first shown, and stays mounted from then on:
+ * nothing typed is lost by looking at another. Closing asks about it first (`useLeaving`).
  */
 export function AppSettingsDialog({
   bridge,
@@ -75,99 +71,33 @@ export function AppSettingsDialog({
     setShown(new Set(shown).add(section));
   }
 
-  const rules = useGlobalRules(bridge, connected);
-  const rulesUnsaved = rules.dirty.length;
+  const [rulesUnsaved, setRulesUnsaved] = useState(0);
   const [defaultTeamUnsaved, setDefaultTeamUnsaved] = useState(0);
   const [defaultCounselUnsaved, setDefaultCounselUnsaved] = useState(0);
   const unsaved = rulesUnsaved + defaultTeamUnsaved + defaultCounselUnsaved;
   /** How much each section holds typed and not sent. */
   const unsent: Partial<Record<SettingsSection, number>> = { rules: rulesUnsaved, defaultTeam: defaultTeamUnsaved, defaultCounsel: defaultCounselUnsaved };
   const edited = SECTIONS.filter((one) => unsent[one.id]);
+  const [rulesSave, setRulesSave] = useState<SaveState>("idle");
   const [defaultTeamSave, setDefaultTeamSave] = useState<SaveState>("idle");
   const [defaultCounselSave, setDefaultCounselSave] = useState<SaveState>("idle");
   const [capabilitiesSave, setCapabilitiesSave] = useState<SaveState>("idle");
   const [quotaSave, setQuotaSave] = useState<SaveState>("idle");
-  const saves: Record<SettingsSection, SaveState> = {
-    rules: rules.busy ? "saving" : rules.refusal !== null ? "refused" : "idle",
-    defaultTeam: defaultTeamSave,
-    defaultCounsel: defaultCounselSave,
-    capabilities: capabilitiesSave,
-    quota: quotaSave,
-  };
-  const saveOf = (id: SettingsSection) => saves[id];
-  const saving = SECTIONS.filter((one) => saveOf(one.id) === "saving");
-  const pending = saving.length > 0;
-
-  // "ask": rules are edited and not sent, discard them? "wait": a save is sent, close after it.
-  const [leaving, setLeaving] = useState<"ask" | "wait" | null>(null);
-  /** The sections whose saves the close is waiting for. */
-  const waited = useRef(new Set<SettingsSection>());
-  const now = useRef({ unsaved, pending, onClose });
-  now.current = { unsaved, pending, onClose };
-  const mayClose = () => {
-    if (now.current.pending) {
-      // Sent already: not to be discarded, and not left before the host has answered.
-      setLeaving("wait");
-      return false;
-    }
-    if (now.current.unsaved > 0) {
-      setLeaving("ask");
-      return false;
-    }
-    return true;
-  };
-  useEffect(() => {
-    if (leaving === "ask" && (pending || unsaved === 0)) {
-      // Being saved, or saved: nothing is left to ask about until Close is pressed again.
-      setLeaving(null);
-      return;
-    }
-    if (leaving !== "wait") {
-      return;
-    }
-    for (const one of saving) {
-      waited.current.add(one.id);
-    }
-    if (pending) {
-      return;
-    }
-    // Answered. Refused: back to editing it, with what was typed and the host's words. Saved:
-    // the close goes on as any close does, so rules still only typed are asked about first.
-    const refused = SECTIONS.find((one) => waited.current.has(one.id) && saveOf(one.id) === "refused");
-    waited.current.clear();
-    setLeaving(!refused && unsaved > 0 ? "ask" : null);
-    if (refused) {
-      setSection(refused.id);
-    } else if (unsaved === 0) {
-      now.current.onClose();
-    }
+  const leave = useLeaving<SettingsSection>({
+    unsaved,
+    saves: { rules: rulesSave, defaultTeam: defaultTeamSave, defaultCounsel: defaultCounselSave, capabilities: capabilitiesSave, quota: quotaSave },
+    onRefused: setSection,
+    onClose,
   });
 
-  const tabs = useRef<HTMLDivElement>(null);
   // Opened on its section's tab, not on Close: the keyboard goes on from there into the section.
+  // Done here and not by the tabs: the dialog moves the focus as it is shown, after they are drawn.
   useEffect(() => {
-    tabs.current?.querySelector<HTMLButtonElement>('[aria-selected="true"]')?.focus();
+    document.getElementById(`settings-tab-${initialSection}`)?.focus();
   }, []);
-  const tabKey = (event: KeyboardEvent<HTMLDivElement>) => {
-    if (event.key !== "ArrowLeft" && event.key !== "ArrowRight" && event.key !== "Home" && event.key !== "End") {
-      return;
-    }
-    event.preventDefault();
-    const at = SECTIONS.findIndex((one) => one.id === section);
-    const to =
-      event.key === "Home"
-        ? SECTIONS[0]
-        : event.key === "End"
-          ? SECTIONS[SECTIONS.length - 1]
-          : SECTIONS[(at + (event.key === "ArrowRight" ? 1 : SECTIONS.length - 1)) % SECTIONS.length];
-    if (to) {
-      setSection(to.id);
-      tabs.current?.querySelector<HTMLButtonElement>(`#settings-tab-${to.id}`)?.focus();
-    }
-  };
 
   return (
-    <Dialog kind="app-settings" labelledBy="app-settings-title" onClose={onClose} mayClose={mayClose}>
+    <Dialog kind="app-settings" labelledBy="app-settings-title" onClose={onClose} mayClose={leave.mayClose}>
       <header className="settings-head">
         <div className="settings-head-title">
           <h2 id="app-settings-title">App settings</h2>
@@ -175,91 +105,46 @@ export function AppSettingsDialog({
             Host: {hostLabel}
           </span>
         </div>
-        <button
-          type="button"
-          className="quiet-button"
-          onClick={() => {
-            if (mayClose()) {
-              onClose();
-            }
-          }}
-        >
+        <button type="button" className="quiet-button" onClick={leave.close}>
           Close
         </button>
         <p className="dialog-help">
-          Kept on this host, for every project on it. <strong className="settings-no-secrets">Do not store secrets or tokens here</strong>: what you
+          Kept on this host. <strong className="settings-no-secrets">Do not store secrets or tokens here</strong>: what you
           write is kept as plain text and handed to agents.
         </p>
       </header>
 
-      {leaving === "wait" && pending ? (
-        <div className="settings-leave" data-saving="true" role="status">
-          <span>
-            Saving the {listed(saving.map((one) => one.title.toLowerCase()))}… App settings closes as soon as the host has answered.
-          </span>
-        </div>
-      ) : leaving === "ask" && unsaved > 0 && !pending ? (
-        <div className="settings-leave" role="alert">
-          <span>
-            {edited.length > 1
-              ? `${listed(edited.map(({ id, title }) => `${title} (${unsent[id]})`))} have unsaved changes.`
-              : rulesUnsaved > 0
-                ? `${rulesUnsaved} global rules ${rulesUnsaved === 1 ? "block is" : "blocks are"} edited and not saved.`
-                : defaultTeamUnsaved > 0
-                  ? `Default team has ${defaultTeamUnsaved} unsaved ${defaultTeamUnsaved === 1 ? "slot change" : "slot changes"}.`
-                  : `Default Counsel & Consensus has ${defaultCounselUnsaved} unsaved ${defaultCounselUnsaved === 1 ? "change" : "changes"}.`}
-          </span>
-          <button
-            type="button"
-            className="quiet-button"
-            autoFocus
-            onClick={() => {
-              setLeaving(null);
-              if (edited[0] && !edited.some((one) => one.id === section)) {
-                setSection(edited[0].id);
-              }
-            }}
-          >
-            Keep editing
-          </button>
-          <button
-            type="button"
-            className="danger-button"
-            onClick={() => {
-              // Only what was not sent can be discarded: a save on its way is waited for.
-              if (now.current.pending) {
-                setLeaving("wait");
-              } else {
-                onClose();
-              }
-            }}
-          >
-            Discard and close
-          </button>
-        </div>
-      ) : null}
+      <LeaveStrip
+        leave={leave}
+        waits={`Saving the ${listed(SECTIONS.filter(({ id }) => leave.saving.includes(id)).map(({ title }) => title.toLowerCase()))}… App settings closes as soon as the host has answered.`}
+        asks={
+          edited.length > 1
+            ? `${listed(edited.map(({ id, title }) => `${title} (${unsent[id]})`))} have unsaved changes.`
+            : rulesUnsaved > 0
+              ? `${rulesUnsaved} Default rules ${rulesUnsaved === 1 ? "block is" : "blocks are"} edited and not saved.`
+              : defaultTeamUnsaved > 0
+                ? `Default team has ${defaultTeamUnsaved} unsaved ${defaultTeamUnsaved === 1 ? "slot change" : "slot changes"}.`
+                : `Default Counsel & Consensus has ${defaultCounselUnsaved} unsaved ${defaultCounselUnsaved === 1 ? "change" : "changes"}.`
+        }
+        onStay={() => {
+          if (edited[0] && !edited.some((one) => one.id === section)) {
+            setSection(edited[0].id);
+          }
+        }}
+      />
 
-      <div className="settings-tabs" role="tablist" aria-label="App settings sections" ref={tabs} onKeyDown={tabKey}>
-        {SECTIONS.map((one) => (
-          <button
-            key={one.id}
-            type="button"
-            role="tab"
-            id={`settings-tab-${one.id}`}
-            className="settings-tab"
-            aria-selected={section === one.id}
-            aria-controls={`settings-panel-${one.id}`}
-            tabIndex={section === one.id ? 0 : -1}
-            onClick={() => setSection(one.id)}
-          >
-            {one.title}
-            {unsent[one.id] ? <span className="settings-tab-flag">{unsent[one.id]} unsaved</span> : null}
-          </button>
-        ))}
-      </div>
+      <SettingsTabs
+        prefix="settings"
+        label="App settings sections"
+        tabs={SECTIONS.map((one) => ({ ...one, unsaved: unsent[one.id] }))}
+        current={section}
+        onPick={setSection}
+      />
 
       <div className="settings-tabpanel" role="tabpanel" id="settings-panel-rules" aria-labelledby="settings-tab-rules" hidden={section !== "rules"}>
-        <GlobalRulesSection model={rules} connected={connected} hostLabel={hostLabel} />
+        {shown.has("rules") ? (
+          <RulesSection bridge={bridge} thread={null} connected={connected} onDirtyCount={setRulesUnsaved} onSaveState={setRulesSave} />
+        ) : null}
       </div>
       <div
         className="settings-tabpanel"
