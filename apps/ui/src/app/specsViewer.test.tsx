@@ -193,7 +193,8 @@ describe("CF3-style Specs viewer & helpers", () => {
     const actions = [...page.querySelectorAll<HTMLButtonElement>(".specs-viewer-actions button")].map((b) => b.textContent);
     expect(actions).toEqual(["Refresh", "Close"]);
     expect(page.querySelector(".specs-status-badge")?.textContent).toBe("Read-only");
-    expect(page.querySelector("h2")?.textContent).toBe("Project specs of IYM");
+    expect(page.querySelector("h2")?.textContent).toBe("Specs");
+    expect(page.querySelector(".specs-of")?.textContent).toBe("IYM");
     // The retired call to action of that name (with its ellipsis) stays gone: only the title says it.
     expect(page.textContent).not.toContain("Project specs…");
     expect(page.textContent).not.toContain("Specs settings");

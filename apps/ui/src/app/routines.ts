@@ -171,7 +171,7 @@ export function draftOfRoutine({ timeoutMinutes, ...routine }: RoutineSpec, coun
 
 /** Why the Consensus Coordinator cannot bring a run's reports together; `null` where it can. */
 export function whyNotCoordinated(members: readonly string[], hasCoordinator: boolean): string | null {
-  if (!hasCoordinator) return "This project has no Consensus Coordinator. Add one in Project settings.";
+  if (!hasCoordinator) return "This thread has no Consensus Coordinator. Add one in Thread settings.";
   return members.length < COORDINATED_LEAST ? "Choose at least two Counsels to have their reports brought together." : null;
 }
 

@@ -1209,7 +1209,7 @@ describe("a task's refused attempt in its drawer", () => {
     act(() => root?.render(drawer(host.bridge, heldTask(), [member("chief", { role: "chief" }), member("w3", { availability: { state: "blocked", kind: "usage", key: { incident: 1, version: 1 }, sinceMs: 1, task: "T-9", actions: ["reassign"] } }), member("w3-b", { availability: { state: "stopped" }, stopped: true })])));
     await settle();
     expect(give(page)?.querySelector("select, button")).toBeNull();
-    expect(give(page)?.textContent).toBe("No other member can take T-9. Hire one in Project settings, or try @w3 again.");
+    expect(give(page)?.textContent).toBe("No other member can take T-9. Hire one in Thread settings, or try @w3 again.");
   });
 
   it("keeps whose attempt was refused apart from who has the task now, once the Chief or the person gave it on (QM-A32)", async () => {

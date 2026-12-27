@@ -68,12 +68,16 @@ export function useLatchedConnection(state: LinkState, scope: string): LatchedCo
  * open).
  */
 export function useProjects(link: Link, since: number | null, scopeKey = "local") {
+  const [scope, setScope] = useState(scopeKey);
   const [projects, setProjects] = useState<ProjectView[] | null>(null);
   const [problem, setProblem] = useState<string | null>(null);
-  useEffect(() => {
+  // Hide the previous host's list before starting any watches in the new session.
+  // A fast reply can otherwise batch with the reset, even reusing the same list.
+  if (scope !== scopeKey) {
+    setScope(scopeKey);
     setProjects(null);
     setProblem(null);
-  }, [scopeKey]);
+  }
   useEffect(() => {
     if (since === null) {
       return;

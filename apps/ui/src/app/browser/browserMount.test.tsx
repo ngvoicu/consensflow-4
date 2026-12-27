@@ -455,7 +455,7 @@ describe("the window's top bar", () => {
       const page = await mount(<App link={windowHost(capabilities).link} />);
       const words = barWords(page);
       expect(words).not.toContain("Browser");
-      expect(words.slice(words.indexOf("Project specs"), words.indexOf("Project specs") + 3)).toEqual(["Project specs", "Project memory", "Project settings"]);
+      expect(words.slice(words.indexOf("Specs"), words.indexOf("Specs") + 3)).toEqual(["Specs", "Memory", "Settings"]);
       expect(page.querySelector(".command-bar")?.textContent).not.toMatch(/browser/i);
       act(() => root?.unmount());
       document.body.replaceChildren();
@@ -1016,7 +1016,7 @@ describe("Settings manual CF4 browser maintenance", () => {
   it("keeps discreet Settings -> Capabilities -> Open CF4 browser and Clear saved profile intact", async () => {
     const host = windowHost(BROWSER_HOST, "desktop", WAITING_IDLE);
     const page = await mount(<App link={host.link} />);
-    await press(page.querySelector<HTMLButtonElement>('button[aria-label="Settings"], .command-bar button[title="Settings"]') ?? button(page.querySelector(".command-bar"), "Settings"));
+    await press(page.querySelector<HTMLButtonElement>('button[aria-label="App settings"], .command-bar button[title="App settings"]'));
     const capTab = [...page.querySelectorAll<HTMLButtonElement>('[role="tab"]')].find((one) => one.textContent?.trim() === "Capabilities");
     await press(capTab);
     await press(button(page, "Open CF4 browser"));
@@ -1044,11 +1044,11 @@ describe("Settings manual CF4 browser maintenance", () => {
     for (const id of ["login-1", "login-2"]) {
       const strip = stripOf(page, id);
       expect(button(strip, "Done")?.disabled).toBe(true);
-      expect(strip?.querySelector(".login-queued")?.textContent).toContain("manual CF4 browser session is open from Settings");
+      expect(strip?.querySelector(".login-queued")?.textContent).toContain("manual CF4 browser session is open from App settings");
     }
 
     // Explicit Settings -> Capabilities -> Open CF4 browser -> Resume agent STILL works cleanly!
-    await press(page.querySelector<HTMLButtonElement>('button[aria-label="Settings"], .command-bar button[title="Settings"]') ?? button(page.querySelector(".command-bar"), "Settings"));
+    await press(page.querySelector<HTMLButtonElement>('button[aria-label="App settings"], .command-bar button[title="App settings"]'));
     const capTab = [...page.querySelectorAll<HTMLButtonElement>('[role="tab"]')].find((one) => one.textContent?.trim() === "Capabilities");
     await press(capTab);
     await press(button(page, "Open CF4 browser"));

@@ -36,7 +36,12 @@ export function inboxItemsOf(projects: readonly ProjectView[] | null, board: Boa
   });
 }
 
-export function InboxBanner({ items, current, onOpen }: { items: readonly InboxItem[]; current: string | null; onOpen: (slug: string) => void }) {
+export function InboxBanner({ items, current, canThreads = false, onOpen }: {
+  items: readonly InboxItem[];
+  current: string | null;
+  canThreads?: boolean;
+  onOpen: (slug: string) => void;
+}) {
   if (items.length === 0) {
     return null;
   }
@@ -47,7 +52,7 @@ export function InboxBanner({ items, current, onOpen }: { items: readonly InboxI
         <strong>Waiting for you</strong>
         <span className="inbox-banner-detail" role="status">
           {total === 1 ? "1 inbox item" : `${total} inbox items`}
-          {items.length > 1 ? ` in ${items.length} projects` : ""}
+          {items.length > 1 ? ` in ${items.length} ${canThreads ? "threads" : "projects"}` : ""}
         </span>
       </span>
       <span className="inbox-banner-projects">

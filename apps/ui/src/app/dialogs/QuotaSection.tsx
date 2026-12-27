@@ -467,7 +467,7 @@ export function QuotaSection({
         <div className="settings-state">
           <h3>This host is too old for quota thresholds</h3>
           <p className="dialog-help">
-            The host on {hostLabel} does not support quota thresholds yet. Update it, then open Settings again.
+            The host on {hostLabel} does not support quota thresholds yet. Update it, then open App settings again.
           </p>
           {onOpenMachineSettings ? (
             <button type="button" className="quiet-button" onClick={onOpenMachineSettings}>

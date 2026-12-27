@@ -1,15 +1,15 @@
 import type { ProjectView } from "../../bindings/ProjectView";
 import { ask } from "../../host/board";
 import type { Bridge } from "../../host/bridge";
-import { DESCRIPTION_MOST } from "../projectForms";
+import { DESCRIPTION_MOST, projectTitle } from "../projectForms";
 import { FieldDialog } from "./FieldDialog";
 
-/** One line under a project's name in the list, the person's alone. */
+/** One line under a thread's name in the list, the person's alone. */
 export function DescribeDialog({ bridge, project, onSaid, onClose }: { bridge: Bridge; project: ProjectView; onSaid: (words: string) => void; onClose: () => void }) {
   return (
     <FieldDialog
-      title="Project description"
-      help="One line under the project's name in the list, for you alone: no agent is told it. Leave it empty to take it away."
+      title="Thread description"
+      help="One line under the thread name in the sidebar. Only you see it and no agent is told it. Leave it empty to remove it."
       label="Description"
       start={project.description ?? ""}
       most={DESCRIPTION_MOST}
@@ -22,7 +22,7 @@ export function DescribeDialog({ bridge, project, onSaid, onClose }: { bridge: B
         }
         if (answer.reply.reply === "projectDescribed") {
           const now = answer.reply.project;
-          onSaid(now.description === null ? `${now.name} has no description.` : `The description of ${now.name} is saved.`);
+          onSaid(now.description === null ? `${projectTitle(now)} has no description.` : `The description of ${projectTitle(now)} is saved.`);
         }
         return null;
       }}

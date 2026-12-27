@@ -325,7 +325,7 @@ export function NativeSpecsView({
   if (loading && specs.length === 0) {
     return (
       <div className="ns-empty-state">
-        <p className="specs-note">Loading project specs…</p>
+        <p className="specs-note">Loading specs…</p>
       </div>
     );
   }
@@ -335,7 +335,7 @@ export function NativeSpecsView({
       <div className="ns-empty-state">
         <h3 className="ns-empty-title">No specs yet</h3>
         <p className="ns-empty-body">
-          Specs are always available on every project — no setup or toggle required. Ask your Chief in
+          Specs are always available in every thread — no setup or toggle required. Ask your Chief in
           conversation to create one whenever structured tracking helps; simple tasks run directly without a spec.
         </p>
         {hasLegacySpecs ? (

@@ -32,6 +32,7 @@
 }
 .specs-viewer-title-group { display: flex; flex-wrap: wrap; align-items: baseline; gap: 10px; min-width: 0; }
 .specs-title { margin: 0; font-size: 17px; font-weight: 650; }
+.specs-of { color: var(--muted); font-size: 13px; overflow-wrap: anywhere; }
 .specs-folder { font: 11px var(--mono); color: var(--muted); }
 .specs-status-badge {
   padding: 2px 8px;

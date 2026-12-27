@@ -68,7 +68,7 @@ type ApplyDefaultConfirm =
 /** What the Leadership section says of the host's Default Counsel. */
 function defaultCounselWords(saved: DefaultCounsel | null, missing: MissingCounsel): string {
   if (!saved || (saved.coordinator === null && saved.counsels.length === 0)) {
-    return "No default Counsel & Consensus saved in Settings yet.";
+    return "No default Counsel & Consensus saved in App settings yet.";
   }
   const at = (names: readonly string[]) => listed(names.map((name) => `@${name}`));
   const noRoom = missing.noRoom.length > 0 ? `No Counsel place is free for ${at(missing.noRoom)} from this host's default Counsel & Consensus.` : "";
@@ -82,11 +82,11 @@ function defaultCounselWords(saved: DefaultCounsel | null, missing: MissingCouns
   ];
   // Whose private session the first Coordinator would ask is said before it is added.
   const joining = missing.joining.length > 0 ? ` Applying it also includes ${at(missing.joining)} in Consensus.` : "";
-  return `This project lacks ${listed(seats)} of this host's default Counsel & Consensus.${joining}${noRoom && ` ${noRoom}`}`;
+  return `This thread lacks ${listed(seats)} of this host's default Counsel & Consensus.${joining}${noRoom && ` ${noRoom}`}`;
 }
 
 /**
- * Project settings dialog: Leadership (mandatory Chief, up to `COUNSEL_CAP` Counsels and an
+ * Thread settings dialog: Leadership (mandatory Chief, up to `COUNSEL_CAP` Counsels and an
  * optional Consensus Coordinator) and Team slots (`1×–5×` per role and tier across all seven
  * task-taking roles). Which Counsels take part in Consensus is asked only while there is a
  * Coordinator: without one they are independent, as ever.
@@ -96,6 +96,7 @@ export function ProjectSettingsDialog({
   board,
   initialMember,
   projects = [],
+  canThreads = board.project.workspace !== undefined,
   host,
   hostLabel,
   canContinueSessionId,
@@ -109,6 +110,7 @@ export function ProjectSettingsDialog({
   initialMember?: string | undefined;
   /** Every project listed: those in this one's folder are named. */
   projects?: readonly ProjectView[] | undefined;
+  canThreads?: boolean;
   host?: HostIdentityInfo | undefined;
   hostLabel?: string | undefined;
   /** Host `"continue-session-id"` capability when already tracked by the parent window. */
@@ -124,7 +126,7 @@ export function ProjectSettingsDialog({
   const models = useModels(bridge, harnesses);
   const project = board.project;
   const sameFolderPeers = parentPeersInFolder(projects, project);
-  const projectHeading = projectTitle(projects, project);
+  const projectHeading = projectTitle(project, projects);
   const order = (member: MemberView) =>
     member.role === "chief"
       ? 0
@@ -712,9 +714,9 @@ export function ProjectSettingsDialog({
     <Dialog kind="wide" labelledBy="project-settings-title" onClose={onClose}>
       <div className="dialog-form">
         <div className="dialog-header">
-          <h2 id="project-settings-title">Project settings</h2>
+          <h2 id="project-settings-title">Thread settings</h2>
           <p className="dialog-help">
-            {projectHeading} · {project.dir} (right-click the project in the sidebar to rename or describe).
+            {projectHeading} · {project.dir} (right-click the thread in the sidebar to rename it or edit its description).
           </p>
           {sameFolderPeers.length > 0 ? (
             <p className="dialog-help shared-folder-note" role="note">
@@ -911,7 +913,7 @@ export function ProjectSettingsDialog({
                     ? `${differingSlots.length} ${differingSlots.length === 1 ? "slot differs" : "slots differ"} from this host's default team.`
                     : defaultTeamState === "saved"
                       ? "Matches this host's default team."
-                      : "No default team saved in Settings yet."}
+                      : "No default team saved in App settings yet."}
                 </p>
               ) : null}
             </div>
@@ -1061,7 +1063,7 @@ export function ProjectSettingsDialog({
         <div className="dialog-actions">
           {onRemove ? (
             <button type="button" className="danger-button" onClick={onRemove}>
-              Remove project…
+              {canThreads ? "Remove thread…" : "Remove project…"}
             </button>
           ) : null}
           <button type="button" className="quiet-button" onClick={onClose}>

@@ -70,6 +70,9 @@ export class BoardWatch {
   private async ask(): Promise<void> {
     this.asking = true;
     this.askAgain = false;
+    // A removed board answers with an error. Retry only for something newer than this
+    // request, or the same announcement would keep asking for that board without end.
+    let readThrough = this.announced;
     try {
       const reply = await this.options.bridge.request({
         op: "board",
@@ -82,7 +85,8 @@ export class BoardWatch {
         return;
       }
       if (reply.kind === "board" && reply.reply.reply === "board") {
-        this.shown = reply.reply.board.change;
+        readThrough = reply.reply.board.change;
+        this.shown = readThrough;
         this.options.onBoard(reply.reply.board);
       } else if (reply.kind === "error") {
         this.options.onProblem?.(reply.message);
@@ -100,7 +104,7 @@ export class BoardWatch {
       return;
     }
     // Announced, or asked for, while that asking was under way.
-    if (this.askAgain || (this.shown !== null && this.announced > this.shown)) {
+    if (this.askAgain || this.announced > readThrough) {
       void this.ask();
     }
   }

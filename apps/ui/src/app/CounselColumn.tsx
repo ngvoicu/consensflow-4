@@ -120,6 +120,7 @@ export function CounselColumn({
   bridge,
   project,
   paused = false,
+  closed = false,
   archived = false,
   counsels,
   consensus,
@@ -141,6 +142,7 @@ export function CounselColumn({
   bridge: Bridge;
   project: string;
   paused?: boolean | undefined;
+  closed?: boolean | undefined;
   /** Archived, and so paused: its terminals say to restore it first. */
   archived?: boolean | undefined;
   counsels: MemberView[];
@@ -244,6 +246,7 @@ export function CounselColumn({
               bridge={bridge}
               project={project}
               paused={paused}
+              closed={closed}
               archived={archived}
               member={counsel}
               counsels={counsels}

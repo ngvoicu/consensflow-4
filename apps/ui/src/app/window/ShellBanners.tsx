@@ -79,7 +79,7 @@ export function ShellBanners({
         </p>
       ))}
       <NoticesBanner items={notices.banners} onAction={notices.run} />
-      <InboxBanner items={inboxItems} current={project} onOpen={onInboxOf} />
+      <InboxBanner items={inboxItems} current={project} canThreads={host.can.threads} onOpen={onInboxOf} />
     </div>
   );
 }

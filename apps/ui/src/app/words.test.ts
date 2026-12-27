@@ -88,11 +88,11 @@ describe("board link words", () => {
     const who = member({ running: false, off: "paused", terminals: [first], boardLinks: [entry] });
     const detail = "could not start the terminal; no such file";
     const closed = asTerminal(who, { task: "T-9", paneId: null, running: false, status: null, held: detail });
-    expect(notRunningWords(closed, false, who)).toEqual(["Project paused.", detail]);
-    expect(notRunningWords({ ...closed, off: "ended" }, true, who)).toEqual(["Project paused.", detail]);
-    expect(notRunningWords(asTerminal(who, first), true, who)).toEqual(["Project paused.", "Resume the project to start this terminal."]);
+    expect(notRunningWords(closed, false, who)).toEqual(["Thread paused.", detail]);
+    expect(notRunningWords({ ...closed, off: "ended" }, true, who)).toEqual(["Thread paused.", detail]);
+    expect(notRunningWords(asTerminal(who, first), true, who)).toEqual(["Thread paused.", "Resume the thread to start this terminal."]);
     expect(notRunningWords(member({ running: false, paneId: null, off: "paused", held: "board link lost" }))).toEqual([
-      "Project paused.", "Resume the project to start this terminal.",
+      "Thread paused.", "Resume the thread to start this terminal.",
     ]);
     const active = { ...closed, off: "ended" as const };
     expect(notRunningWords(active)).toEqual(["No terminal to show.", detail]);
@@ -210,7 +210,7 @@ describe("what the window says of an accept and of a member it was asked to chan
     expect(off({ role: "designer", off: "ready" })).toEqual(["No active task.", "Starts automatically when assigned a task."]);
     expect(off({ role: "chief", off: "ready" })[0]).toBe("Terminal closed.");
     expect(off({ role: "counsel", off: "ready" })[0]).toBe("Terminal closed.");
-    expect(off({ role: "counsel", off: "paused" }, true)[0]).toBe("Project paused.");
+    expect(off({ role: "counsel", off: "paused" }, true)[0]).toBe("Thread paused.");
     expect(off({ role: "designer", off: "ready" }, true)[0]).toBe("No active task.");
     expect(off({ stopped: true, off: "stopped" }, true)[0]).toBe("Stopped.");
   });

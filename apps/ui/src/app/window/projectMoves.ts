@@ -1,5 +1,5 @@
 import { PROJECT_ACTS, type ProjectAct, type ProjectActs, runParentAct } from "../projectActs";
-import { type ParentProject, selectParentThreads, threadName } from "../projectForms";
+import { type ParentProject, selectParentThreads, threadLabel } from "../projectForms";
 import type { ParentSection } from "./useOverlays";
 import type { ProjectsList } from "./useProjectsList";
 import type { ShownProject } from "./useShownProject";
@@ -61,7 +61,7 @@ export function projectMoves({
       list.follow(move);
       const outcome = await runParentAct(
         acts,
-        targets.map((one) => ({ slug: one.slug, label: threadName(one) })),
+        targets.map((one) => ({ slug: one.slug, label: threadLabel(parent.threads, one) })),
         act,
       );
       if (outcome.leftHost || outcome.succeeded.length < targets.length) {

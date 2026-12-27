@@ -7,9 +7,9 @@ import type { Bridge } from "./bridge";
 /** The board's answer, or why there is none. */
 export type Asked = { ok: true; reply: BoardReply } | { ok: false; why: string };
 
-export async function ask(bridge: Bridge, project: string | null, call: BoardCall): Promise<Asked> {
+export async function ask(bridge: Bridge, project: string | null, call: BoardCall, expectedConnectionGen?: number): Promise<Asked> {
   try {
-    const answer = await bridge.request({ op: "board", member: null, project, call, session: null });
+    const answer = await bridge.request({ op: "board", member: null, project, call, session: null }, expectedConnectionGen);
     if (answer.kind === "board") {
       return { ok: true, reply: answer.reply };
     }

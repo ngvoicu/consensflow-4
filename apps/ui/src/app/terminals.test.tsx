@@ -1046,10 +1046,10 @@ describe("board link displays", () => {
     const onHold = [`${message} Resume leaves this terminal on hold.`];
     expect(labels(page.querySelector(row))).toEqual(onHold);
     expect(labels(page.querySelector(`${card} .terminal-about`))).toEqual(onHold);
-    expect(text(page.querySelector(row))).toContain(pause); // T-1 still starts on Resume.
-    expect(text(page.querySelector(card))).not.toMatch(/cf4 project resume|Resume the project|automatically|cf4 screen/);
+    expect(text(page.querySelector(row))).toContain("Resume this thread with cf4 project resume."); // T-1 still starts on Resume.
+    expect(text(page.querySelector(card))).not.toMatch(/cf4 project resume|Resume the thread|automatically|cf4 screen/);
     expect(text(page.querySelector(".paused-words"))).toBe("No terminals run while paused. Resume skips stopped members and terminals held for a board link check.");
-    expect(text(page.querySelector(".terminal-card:not([data-task]) .terminal-off-why"))).toBe("Resume the project to start this terminal.");
+    expect(text(page.querySelector(".terminal-card:not([data-task]) .terminal-off-why"))).toBe("Resume the thread to start this terminal.");
     expect(page.querySelector(".terminal-off button, .row-tools .quiet-button")).toBeNull();
     fold(page);
     await act(async () => root?.render(screen(paused, true, true)));
@@ -1131,7 +1131,7 @@ describe("board link displays", () => {
       for (const [index, panel] of panels.entries()) {
         expect(labels(page.querySelector(`${panel} .terminal-about`))).toEqual([messages[index]]);
         expect(text(page.querySelector(`${panel} .terminal-off-why`))).toBe(paused || index ? "" : detail);
-        expect(text(page.querySelector(panel))).not.toMatch(/Resume the project|automatically|cf4 screen|cf4 project resume/);
+        expect(text(page.querySelector(panel))).not.toMatch(/Resume the thread|automatically|cf4 screen|cf4 project resume/);
         expect(page.querySelector(`${panel} .terminal-host`)).toBeNull();
       }
       if (later) fold(page);
@@ -1333,7 +1333,7 @@ describe("board link displays", () => {
       expect(labels(page.querySelector(line))).toEqual(onHold);
       expect(labels(page.querySelector(`${panel} .terminal-head`))).toEqual(onHold);
       expect(text(page.querySelector(line))).not.toContain("cf4 project resume");
-      expect(text(page.querySelector(panel))).not.toMatch(/cf4 project resume|Resume the project|automatically|cf4 screen/);
+      expect(text(page.querySelector(panel))).not.toMatch(/cf4 project resume|Resume the thread|automatically|cf4 screen/);
       // The first task or seat gets its own hold again after Resume, even with no pane.
       const resumed = { ...removed, terminals: taskId ? [terminal("T-2", "resumed-2")] : [] };
       for (const unread of [0, 1]) {

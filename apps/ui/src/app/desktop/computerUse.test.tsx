@@ -2731,7 +2731,7 @@ describe("Computer Use in the window", () => {
     expect(control(page)).toBeNull();
     // Read once, when the host was reached.
     expect(capabilityOps()).toEqual(["hostCapabilitiesGet"]);
-    await press(page.querySelector<HTMLButtonElement>('button[aria-label="Settings"]'));
+    await press(page.querySelector<HTMLButtonElement>('button[aria-label="App settings"]'));
     await press(page.querySelector<HTMLButtonElement>("#settings-tab-capabilities"));
     await press(page.querySelector<HTMLInputElement>('.capability-choice[data-capability="computerUse"] input[value="consensflow"]'));
     // Settings is still open over it.

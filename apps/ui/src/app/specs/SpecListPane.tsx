@@ -56,7 +56,7 @@ export function SpecListPane({
   };
 
   return (
-    <aside className="ns-sidebar" aria-label="Project specs">
+    <aside className="ns-sidebar" aria-label="Specs">
       <div className="ns-filters" role="group" aria-label="Filter specs by status">
         {STATUS_FILTERS.map((filter) => {
           const active = statusFilter === filter.id;

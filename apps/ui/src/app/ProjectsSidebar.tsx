@@ -1,9 +1,7 @@
-// The projects on the left, in groups (`m-4335`): Active at work, Paused since the host started,
-// Closed by the person, and Archived, folded under its count until asked for. Single-thread
-// projects keep their card as ever; multi-thread parent projects group their threads on a vertical
-// rail under a collapsible parent heading (`project-threads`).
+// Group projects by activity, splitting archived threads into the Archived section.
+// Hosts without project-threads keep the flat list.
 
-import { type HTMLAttributes, type RefObject, useId } from "react";
+import { type HTMLAttributes, type ReactNode, type RefObject, useId } from "react";
 import type { BoardView } from "../bindings/BoardView";
 import type { ProjectView } from "../bindings/ProjectView";
 import { FoldButton, Icon, ICONS, IconButton, Problem } from "./parts";
@@ -12,19 +10,28 @@ import {
   groupOfParent,
   groupProjects,
   isMenuKey,
+  parentLabel,
   parentPeersInFolder,
   type ParentProject,
   parentsOf,
   projectGroup,
   type ProjectGroups,
   projectSaid,
-  projectTitle,
   selectParentThreads,
+  threadLabel,
   threadName,
 } from "./projectForms";
 
 type Group = keyof ProjectGroups;
 type ThreadDotState = "waiting" | "active" | "paused" | "closed" | "archived";
+export type ParentButton = "toggle" | "select" | "add";
+
+function parentButton(target: EventTarget): ParentButton {
+  const button = (target as Element).closest("button");
+  if (button?.classList.contains("project-parent-toggle")) return "toggle";
+  if (button?.classList.contains("project-parent-add")) return "add";
+  return "select";
+}
 
 /** The groups that are always open, in their order. */
 const OPEN_GROUPS = [
@@ -109,26 +116,9 @@ function StatusDot({ state, count = 0 }: { state: ThreadDotState; count?: number
   );
 }
 
-function ProjectCard({
-  one,
-  group,
-  label,
-  said,
-  shared,
-  current,
-  busy,
-  canArchive,
-  canThreads,
-  onSelect,
-  onMenu,
-  onAct,
-  onRemove,
-  onNewThread,
-}: {
+interface RowProps {
   one: ProjectView;
   group: Group;
-  /** Displayed title (`"Project / Thread"` when sole remaining thread differs from workspace name, else `one.name`). */
-  label: string;
   /** Its name where it is acted on: with its slug where it shares its folder. */
   said: string;
   shared: boolean;
@@ -136,119 +126,43 @@ function ProjectCard({
   /** The act under way on its project, if any, asked for here or over its board: none of its acts can be pressed meanwhile. */
   busy: ProjectAct | null;
   canArchive: boolean;
-  canThreads: boolean;
   onSelect: () => void;
   onMenu: (x: number, y: number) => void;
   onAct: (act: ProjectAct) => void;
   onRemove: () => void;
-  onNewThread: () => void;
-}) {
-  const acts = actsOf(group, canArchive);
-  const offerNewThread = canThreads && group !== "archived";
-  return (
-    <li
-      className="project"
-      data-slug={one.slug}
-      data-current={current ? "true" : undefined}
-      onContextMenu={(event) => {
-        event.preventDefault();
-        onMenu(event.clientX, event.clientY);
-      }}
-    >
-      <button
-        type="button"
-        className="project-select"
-        title={shared ? `${one.slug} · ${one.dir}` : one.dir}
-        aria-current={current ? "true" : undefined}
-        aria-haspopup="menu"
-        onClick={onSelect}
-        onKeyDown={(event) => {
-          if (isMenuKey(event)) {
-            event.preventDefault();
-            const box = event.currentTarget.getBoundingClientRect();
-            onMenu(box.left, box.bottom);
-          }
-        }}
-      >
-        <span className="project-name">{label}</span>
-        {one.description ? <span className="project-description">{one.description}</span> : null}
-        {shared ? <span className="project-shared">{one.slug} · shared folder</span> : null}
-      </button>
-      {group === "closed" || acts.length > 0 || offerNewThread ? (
-        <div className="project-tools">
-          {/* Apart on the left, away from the acts that undo themselves: what it does cannot be undone. */}
-          {group === "closed" ? (
-            <IconButton className="project-action-delete" paths={ICONS.remove} tip="Delete" label={`Delete ${said}`} disabled={busy !== null} onClick={onRemove} />
-          ) : null}
-          {offerNewThread ? (
-            <IconButton paths={ICONS.plus} tip="New thread" label={`New thread in ${said}`} disabled={busy !== null} onClick={onNewThread} />
-          ) : null}
-          {acts.map((act) => (
-            <IconButton
-              key={act}
-              paths={ICONS[act]}
-              tip={busy === act ? PROJECT_ACTS[act].doing : PROJECT_ACTS[act].name}
-              label={`${PROJECT_ACTS[act].name} ${said}`}
-              busy={busy === act}
-              disabled={busy !== null}
-              onClick={() => onAct(act)}
-            />
-          ))}
-        </div>
-      ) : null}
-    </li>
-  );
 }
 
-function ThreadRow({
+/** Both legacy cards and thread rows use the same keyboard, selection and action controls. */
+function ProjectRow({
   one,
-  all,
   group,
   said,
   shared,
   current,
   busy,
-  inboxCount,
   canArchive,
   onSelect,
   onMenu,
   onAct,
   onRemove,
-}: {
-  one: ProjectView;
-  all: readonly ProjectView[];
-  group: Group;
-  said: string;
-  shared: boolean;
-  current: boolean;
-  busy: ProjectAct | null;
-  inboxCount: number;
-  canArchive: boolean;
-  onSelect: () => void;
-  onMenu: (x: number, y: number) => void;
-  onAct: (act: ProjectAct) => void;
-  onRemove: () => void;
-}) {
+  state,
+  children,
+}: RowProps & { state?: ThreadDotState; children?: ReactNode }) {
   const acts = actsOf(group, canArchive);
-  const label = threadName(one);
-  const dotState: ThreadDotState = inboxCount > 0 ? "waiting" : group;
-  const source = one.forkedFrom ? all.find((candidate) => candidate.slug === one.forkedFrom) : undefined;
-  const subline = one.description || (one.forkedFrom ? `Forked from ${source ? threadName(source) : one.forkedFrom}` : null);
   return (
     <li
-      className="project project-thread"
+      className={state ? "project project-thread" : "project"}
+      data-state={state}
       data-slug={one.slug}
       data-current={current ? "true" : undefined}
-      data-state={dotState}
       onContextMenu={(event) => {
         event.preventDefault();
-        event.stopPropagation();
         onMenu(event.clientX, event.clientY);
       }}
     >
       <button
         type="button"
-        className="project-select project-thread-select"
+        className={state ? "project-select project-thread-select" : "project-select"}
         title={shared ? `${one.slug} · ${one.dir}` : one.dir}
         aria-current={current ? "true" : undefined}
         aria-haspopup="menu"
@@ -256,25 +170,21 @@ function ThreadRow({
         onKeyDown={(event) => {
           if (isMenuKey(event)) {
             event.preventDefault();
-            event.stopPropagation();
             const box = event.currentTarget.getBoundingClientRect();
             onMenu(box.left, box.bottom);
           }
         }}
       >
-        <span className="project-thread-line">
-          <StatusDot state={dotState} count={inboxCount} />
-          <span className="project-thread-name">{label}</span>
-          {inboxCount > 0 ? (
-            <span className="project-thread-count" aria-hidden="true">
-              {inboxCount}
-            </span>
-          ) : null}
-        </span>
-        {subline ? <span className="project-thread-sub">{subline}</span> : null}
+        {children ?? (
+          <>
+            <span className="project-name">{one.name}</span>
+            {one.description ? <span className="project-description">{one.description}</span> : null}
+            {shared ? <span className="project-shared">{one.slug} · shared folder</span> : null}
+          </>
+        )}
       </button>
       {group === "closed" || acts.length > 0 ? (
-        <div className="project-tools project-thread-tools" data-busy={busy !== null ? "true" : undefined}>
+        <div className={state ? "project-tools project-thread-tools" : "project-tools"} data-busy={busy !== null ? "true" : undefined}>
           {group === "closed" ? (
             <IconButton
               className="project-action-delete"
@@ -302,9 +212,31 @@ function ThreadRow({
   );
 }
 
+function ThreadRow({ all, inboxCount, ...row }: RowProps & { all: readonly ProjectView[]; inboxCount: number }) {
+  const { one, group } = row;
+  const state = inboxCount > 0 ? "waiting" : group;
+  const source = one.forkedFrom ? all.find((candidate) => candidate.slug === one.forkedFrom) : undefined;
+  const label = threadLabel(all, one);
+  const duplicate = label !== threadName(one);
+  const subline = one.description || (one.forkedFrom ? `Forked from ${source ? threadLabel(all, source) : one.forkedFrom}` : null);
+  return (
+    <ProjectRow {...row} state={state}>
+      <span className="project-thread-line">
+        <StatusDot state={state} count={inboxCount} />
+        {one.workspace ? <span className="visually-hidden">{one.workspace.name} / </span> : null}
+        <span className="project-thread-name" data-duplicate={duplicate || undefined}>{label}</span>
+        {row.shared && !duplicate ? <span className="visually-hidden"> ({one.slug})</span> : null}
+        {inboxCount > 0 ? <span className="project-thread-count" aria-hidden="true">{inboxCount}</span> : null}
+      </span>
+      {subline ? <span className="project-thread-sub" title={subline}>{subline}</span> : null}
+    </ProjectRow>
+  );
+}
+
 function ParentCard({
   parent,
   visibleThreads,
+  preferredThread,
   section,
   all,
   board,
@@ -324,6 +256,7 @@ function ParentCard({
   parent: ParentProject;
   /** Threads shown in this section (either non-archived or archived). */
   visibleThreads: readonly ProjectView[];
+  preferredThread: (threads: readonly ProjectView[]) => ProjectView | undefined;
   section: "open" | "archived";
   all: readonly ProjectView[];
   board: BoardView | null;
@@ -335,15 +268,16 @@ function ParentCard({
   onToggleFold: () => void;
   onSelect: (slug: string) => void;
   onThreadMenu: (slug: string, x: number, y: number) => void;
-  onParentMenu: (x: number, y: number) => void;
+  onParentMenu: (x: number, y: number, button: ParentButton) => void;
   onAct: (slug: string, act: ProjectAct) => void;
   onRemove: (slug: string) => void;
   onNewThread: (sourceSlug: string) => void;
 }) {
   const listId = useId();
-  const { open: nonArchived } = selectParentThreads(parent.threads, { tellsClosed });
-  const defaultSource = nonArchived.find((one) => one.slug === shown) ?? nonArchived[0] ?? null;
-  const offerPlus = section === "open" && defaultSource !== null;
+  const selectThread = (open: (slug: string) => void) => {
+    const target = preferredThread(visibleThreads);
+    if (target) open(target.slug);
+  };
   const unreadTotal =
     section === "open"
       ? visibleThreads.reduce((sum, one) => sum + liveInboxCount(one, board, tellsClosed), 0)
@@ -351,8 +285,9 @@ function ParentCard({
   const foldedOverCurrent = folded && visibleThreads.some((one) => one.slug === shown);
   const headDotState: ThreadDotState =
     unreadTotal > 0 ? "waiting" : groupOfParent(visibleThreads, tellsClosed);
-  const first = visibleThreads[0] ?? parent.threads[0];
-  const parentShared = first ? parentPeersInFolder(all, first).length > 0 : false;
+  const first = parent.threads[0];
+  const name = parentLabel(all, parent);
+  const parentShared = name !== parent.name;
   const parentDir = first?.dir ?? "";
 
   return (
@@ -366,28 +301,43 @@ function ParentCard({
         className="project-parent-head"
         onContextMenu={(event) => {
           event.preventDefault();
-          onParentMenu(event.clientX, event.clientY);
+          onParentMenu(event.clientX, event.clientY, parentButton(event.target));
+        }}
+        onKeyDown={(event) => {
+          if (isMenuKey(event)) {
+            event.preventDefault();
+            const button = event.target as HTMLElement;
+            const box = button.getBoundingClientRect();
+            onParentMenu(box.left, box.bottom, parentButton(button));
+          }
         }}
       >
         <button
           type="button"
           className="project-parent-toggle"
+          aria-label={`${folded ? "Expand" : "Collapse"} ${name} threads`}
           aria-expanded={!folded}
           aria-controls={listId}
           aria-haspopup="menu"
-          title={parentShared ? `${parent.name} · shared folder · ${parentDir}` : parentDir}
           onClick={onToggleFold}
-          onKeyDown={(event) => {
-            if (isMenuKey(event)) {
-              event.preventDefault();
-              const box = event.currentTarget.getBoundingClientRect();
-              onParentMenu(box.left, box.bottom);
-            }
-          }}
         >
           <Icon paths={ICONS.fold} />
+        </button>
+        <button
+          type="button"
+          className="project-parent-select"
+          aria-haspopup="menu"
+          aria-current={foldedOverCurrent ? "true" : undefined}
+          title={parentShared ? `${name} · shared folder · ${parentDir}` : parentDir}
+          onClick={() => selectThread(onSelect)}
+        >
           {folded ? <StatusDot state={headDotState} count={unreadTotal} /> : null}
-          <span className="project-parent-name">{parent.name}</span>
+          <span className="project-parent-title">
+            <span className="project-parent-name">{parent.name}</span>
+            {parentShared ? (
+              <span className="project-shared">{first?.slug}<span className="visually-hidden"> · shared folder</span></span>
+            ) : null}
+          </span>
         </button>
         {unreadTotal > 0 ? (
           <span className="project-parent-badge" title={`${unreadTotal} waiting for you`}>
@@ -395,18 +345,18 @@ function ParentCard({
             {!folded ? <span className="visually-hidden">{unreadTotal} waiting for you</span> : null}
           </span>
         ) : null}
-        {offerPlus ? (
+        {section === "open" ? (
           <IconButton
             className="project-parent-add"
             paths={ICONS.plus}
             tip="New thread"
-            label={`New thread in ${parent.name}`}
-            onClick={() => onNewThread(defaultSource.slug)}
+            label={`New thread in ${name}`}
+            onClick={() => selectThread(onNewThread)}
           />
         ) : null}
       </div>
       {/* Folded, it holds no rows: the keyboard never reaches hidden threads. */}
-      <ul id={listId} className="project-threads" aria-label={`${parent.name} threads`} hidden={folded}>
+      <ul id={listId} className="project-threads" aria-label={`${name} threads`} hidden={folded}>
         {!folded
           ? visibleThreads.map((one) => {
               const rowGroup = projectGroup(one, tellsClosed);
@@ -418,7 +368,7 @@ function ParentCard({
                   all={all}
                   group={rowGroup}
                   said={projectSaid(all, one)}
-                  shared={parentPeersInFolder(all, one).length > 0}
+                  shared={parentShared}
                   current={one.slug === shown}
                   busy={pending.get(one.slug) ?? null}
                   inboxCount={inboxCount}
@@ -437,7 +387,7 @@ function ParentCard({
 }
 
 type SidebarEntry =
-  | { kind: "single"; project: ProjectView }
+  | { kind: "legacy"; project: ProjectView }
   | { kind: "parent"; parent: ParentProject; threads: ProjectView[]; section: "open" | "archived" };
 
 export function ProjectsSidebar({
@@ -454,6 +404,7 @@ export function ProjectsSidebar({
   tellsClosed,
   archivedOpen,
   foldedParents = new Set(),
+  preferredThread,
   onArchivedOpen,
   onToggleParentFold,
   onFold,
@@ -487,15 +438,16 @@ export function ProjectsSidebar({
   archivedOpen: boolean;
   /** Folded parent IDs (`workspace.id` as string) persisted per `latched.hostId`. */
   foldedParents?: ReadonlySet<string>;
+  preferredThread: (threads: readonly ProjectView[]) => ProjectView | undefined;
   onArchivedOpen: (open: boolean) => void;
   onToggleParentFold?: (foldId: string) => void;
   onFold: () => void;
   onSelect: (slug: string) => void;
   onMenu: (slug: string, x: number, y: number) => void;
-  onParentMenu?: (parent: ParentProject, section: "open" | "archived", x: number, y: number) => void;
+  onParentMenu?: (parent: ParentProject, section: "open" | "archived", x: number, y: number, button: ParentButton) => void;
   onAct: (slug: string, act: ProjectAct) => void;
   onRemove: (slug: string) => void;
-  onNewThread?: (sourceSlug: string) => void;
+  onNewThread?: (sourceSlug: string, parentKey: string) => void;
 }) {
   const archivedListId = useId();
   const all = projects ?? [];
@@ -505,16 +457,11 @@ export function ProjectsSidebar({
     const flat = groupProjects(all, tellsClosed);
     for (const g of ["active", "paused", "closed", "archived"] as const) {
       for (const one of flat[g]) {
-        buckets[g].push({ kind: "single", project: one });
+        buckets[g].push({ kind: "legacy", project: one });
       }
     }
   } else {
     for (const parent of parentsOf(all)) {
-      if (parent.threads.length === 1) {
-        const only = parent.threads[0]!;
-        buckets[projectGroup(only, tellsClosed)].push({ kind: "single", project: only });
-        continue;
-      }
       const { open, archived, openGroup } = selectParentThreads(parent.threads, { tellsClosed });
       if (open.length > 0) {
         buckets[openGroup].push({ kind: "parent", parent, threads: open, section: "open" });
@@ -529,25 +476,22 @@ export function ProjectsSidebar({
 
   const renderEntries = (group: Group) =>
     buckets[group].map((entry) => {
-      if (entry.kind === "single") {
+      if (entry.kind === "legacy") {
         const one = entry.project;
         return (
-          <ProjectCard
+          <ProjectRow
             key={one.slug}
             one={one}
             group={group}
-            label={canThreads ? projectTitle(all, one) : one.name}
             said={projectSaid(all, one)}
             shared={parentPeersInFolder(all, one).length > 0}
             current={one.slug === shown}
             busy={pending.get(one.slug) ?? null}
             canArchive={canArchive}
-            canThreads={canThreads}
             onSelect={() => onSelect(one.slug)}
             onMenu={(x, y) => onMenu(one.slug, x, y)}
             onAct={(act) => onAct(one.slug, act)}
             onRemove={() => onRemove(one.slug)}
-            onNewThread={() => onNewThread?.(one.slug)}
           />
         );
       }
@@ -558,6 +502,7 @@ export function ProjectsSidebar({
           key={`${parent.key}:${section}`}
           parent={parent}
           visibleThreads={threads}
+          preferredThread={preferredThread}
           section={section}
           all={all}
           board={board}
@@ -569,10 +514,10 @@ export function ProjectsSidebar({
           onToggleFold={() => parent.foldId !== null && onToggleParentFold?.(parent.foldId)}
           onSelect={onSelect}
           onThreadMenu={onMenu}
-          onParentMenu={(x, y) => onParentMenu?.(parent, section, x, y)}
+          onParentMenu={(x, y, button) => onParentMenu?.(parent, section, x, y, button)}
           onAct={onAct}
           onRemove={onRemove}
-          onNewThread={(sourceSlug) => onNewThread?.(sourceSlug)}
+          onNewThread={(sourceSlug) => onNewThread?.(sourceSlug, parent.key)}
         />
       );
     });

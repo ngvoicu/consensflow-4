@@ -141,7 +141,7 @@ export function DefaultCounselSection({
             <h3 className="settings-panel-title">Default Counsel & Consensus</h3>
             <p className="dialog-help">
               Up to {COUNSEL_CAP} Counsels and an optional Consensus Coordinator for new projects on {hostLabel}.{" "}
-              Pre-fills New project, and can be applied to missing seats in Project settings.{" "}
+              Pre-fills New project, and can be applied to missing seats in Thread settings.{" "}
               <strong>Saving never changes existing projects.</strong>
             </p>
           </header>

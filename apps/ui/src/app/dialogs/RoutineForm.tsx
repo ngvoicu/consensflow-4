@@ -87,7 +87,7 @@ function HostNotes({ bridge, canHostCapabilities }: { bridge: Bridge; canHostCap
     if (capabilities === null) return "reading…";
     if (typeof capabilities === "string") return `could not be read: ${capabilities}`;
     const short = capabilities.rows.some((row) => row.capability === kind && row.reason !== NOT_INSTALLED && needsAttention(row));
-    return `${INTEGRATIONS[capabilities.settings[kind]]}${short ? ", not ready for every harness (see Settings)" : ""}`;
+    return `${INTEGRATIONS[capabilities.settings[kind]]}${short ? ", not ready for every harness (see App settings)" : ""}`;
   };
   return (
     <section className="routine-host" aria-label="What a run can use">

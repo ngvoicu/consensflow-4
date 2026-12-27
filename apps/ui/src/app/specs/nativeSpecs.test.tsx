@@ -484,7 +484,7 @@ describe("Owner Read-First Native Specs UI (`NS-03`)", () => {
     expect(page.querySelector('.ns-card[data-spec-slug="auth-flow"]')?.textContent).toContain("1/2 criteria");
   });
 
-  it("gates Pause/Resume and criterion acceptance as read-only when project is archived", async () => {
+  it("gates Pause/Resume and criterion acceptance as read-only when thread is archived", async () => {
     const host = makeNativeHost({ initialSpecs: [makeAuthSpec()] });
 
     const page = await mount(
@@ -497,7 +497,7 @@ describe("Owner Read-First Native Specs UI (`NS-03`)", () => {
       />,
     );
 
-    expect(page.querySelector(".ns-archived-banner")?.textContent).toContain("project is archived");
+    expect(page.querySelector(".ns-archived-banner")?.textContent).toContain("thread is archived");
     const pauseBtn = page.querySelector<HTMLButtonElement>("button.ns-pause-btn")!;
     expect(pauseBtn.disabled).toBe(true);
     const criterionButtons = [...page.querySelectorAll<HTMLButtonElement>("button.ns-criterion-btn")];
@@ -623,7 +623,7 @@ describe("Owner Read-First Native Specs UI (`NS-03`)", () => {
 
     // Defaults to Native Specs empty state explaining specs are always available
     expect(page.querySelector(".ns-empty-title")?.textContent).toBe("No specs yet");
-    expect(page.textContent).toContain("always available on every project");
+    expect(page.textContent).toContain("always available in every thread");
     expect(page.textContent).toContain("Ask your Chief in");
 
     // Source toggle tablist present with Specs selected by default

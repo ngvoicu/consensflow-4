@@ -373,7 +373,7 @@ export function TaskDrawer({
                   </span>
                 </>
               ) : (
-                <span className="drawer-hint">No other member can take {task.id}. Hire one in Project settings, or try @{task.assignee} again.</span>
+                <span className="drawer-hint">No other member can take {task.id}. Hire one in Thread settings, or try @{task.assignee} again.</span>
               )}
             </div>
           ) : null}

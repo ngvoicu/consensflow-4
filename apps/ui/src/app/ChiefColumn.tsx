@@ -14,6 +14,7 @@ export function ChiefColumn({
   bridge,
   project,
   paused = false,
+  closed = false,
   archived = false,
   chief,
   counsels,
@@ -35,6 +36,7 @@ export function ChiefColumn({
   bridge: Bridge;
   project: string;
   paused?: boolean | undefined;
+  closed?: boolean | undefined;
   /** Archived, and so paused: its terminals say to restore it first. */
   archived?: boolean | undefined;
   chief: MemberView | null;
@@ -90,6 +92,7 @@ export function ChiefColumn({
             bridge={bridge}
             project={project}
             paused={paused}
+            closed={closed}
             archived={archived}
             member={chief}
             counsels={counsels}

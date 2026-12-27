@@ -64,10 +64,10 @@ export function TopBar({
         Team inbox
       </button>
       <button type="button" className="quiet-button" disabled={!board} onClick={() => onOpen({ kind: "specs" })}>
-        Project specs
+        Specs
       </button>
       <button type="button" className="quiet-button" disabled={!board} onClick={() => onOpen({ kind: "memory" })}>
-        Project memory
+        Memory
       </button>
       {host.can.routines ? (
         <RoutinesButton attention={board?.routinesAttention ?? 0} disabled={!board} onClick={() => onOpen({ kind: "routines" })} />
@@ -78,7 +78,7 @@ export function TopBar({
         disabled={!board}
         onClick={() => board && onOpen({ kind: "settings", slug: board.project.slug, fromMenu: false })}
       >
-        Project settings
+        Settings
       </button>
       <button type="button" className="primary-button" disabled={!host.connected} onClick={() => onOpen({ kind: "newProject" })}>
         New project
@@ -87,8 +87,8 @@ export function TopBar({
       <button
         type="button"
         className="icon-button bar-gear"
-        aria-label="Settings"
-        title="Settings"
+        aria-label="App settings"
+        title="App settings"
         disabled={!host.connected}
         onClick={() => onOpen({ kind: "appSettings", section: "rules" })}
       >
@@ -100,7 +100,7 @@ export function TopBar({
 
 /** The project shown, by name and folder, and whether other projects share that folder. */
 function CurrentProject({ projects, current }: { projects: readonly ProjectView[]; current: ProjectView | undefined }) {
-  const title = current ? projectTitle(projects, current) : "No project";
+  const title = current ? projectTitle(current, projects) : "No project";
   const peers = current ? parentPeersInFolder(projects, current) : [];
   return (
     <div className="session-id">

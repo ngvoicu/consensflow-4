@@ -87,7 +87,13 @@ function host(listed: ProjectView[]) {
   let projects = [...listed];
   const calls: Array<{ project: string | null; call: BoardCall }> = [];
   const hearing = new Set<(event: HostEvent) => void>();
-  const connected: LinkState = { kind: "connected", hostVersion: "test", since: 1 };
+  const connected: LinkState = {
+    kind: "connected", hostVersion: "test", since: 1,
+    host: {
+      hostId: "test", bootId: "boot", os: "macos", arch: "aarch64", hostname: "demo", homeDir: "/Users/demo", pathSep: "/",
+      capabilities: listed.some((one) => one.workspace) ? ["project-threads"] : [],
+    },
+  };
   const board = (reply: Extract<HostResponse, { kind: "board" }>["reply"]): HostResponse => ({ kind: "board", reply });
   const link: Link = {
     state: () => connected,
@@ -372,6 +378,28 @@ describe("two projects in one folder, in the window", () => {
     );
     await show("solo");
     expect(header()).toEqual({ name: "Solo", shared: null, dir: "/work/solo" });
+  });
+
+  it("identifies each shared Report workspace by its slug with Main visible and folded", async () => {
+    const reports = ["report", "report-2"].map((slug, index) =>
+      project(slug, { name: "Report", dir: "/work/report", workspace: { id: index + 1, name: "Report" } }),
+    );
+    await window(reports);
+    for (const { slug } of reports) {
+      const card = item(slug)!.closest<HTMLElement>(".project-parent")!;
+      const toggle = card.querySelector<HTMLButtonElement>(".project-parent-toggle")!;
+      const name = card.querySelector<HTMLButtonElement>(".project-parent-select")!;
+      expect(words(name, ".project-shared")).toBe(`${slug} · shared folder`);
+      expect(toggle.getAttribute("aria-label")).toBe(`Collapse Report (${slug}) threads`);
+      expect(card.querySelector(".project-parent-add")?.getAttribute("aria-label")).toBe(`New thread in Report (${slug})`);
+      await act(async () => toggle.click());
+      expect(item(slug)).toBeNull();
+      expect(words(name, ".project-shared")).toBe(`${slug} · shared folder`);
+      expect(toggle.getAttribute("aria-label")).toBe(`Expand Report (${slug}) threads`);
+      act(() => name.dispatchEvent(new MouseEvent("contextmenu", { bubbles: true, cancelable: true })));
+      expect(document.querySelector("[role=menu]")?.getAttribute("aria-label")).toBe(`Report (${slug})`);
+      act(() => document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true })));
+    }
   });
 
   it("tells apart two that go by one name", async () => {

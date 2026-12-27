@@ -410,7 +410,7 @@ describe("AppSettingsDialog", () => {
     const host = rulesHost({ all: "", roles: [] });
     const page = await mount(<AppSettingsDialog key="local:1" bridge={host.bridge} hostLabel="Local" host={NEW_HOST} onClose={() => undefined} />);
     expect(page.querySelector("dialog.app-settings")).not.toBeNull();
-    expect(page.querySelector("#app-settings-title")?.textContent).toBe("Settings");
+    expect(page.querySelector("#app-settings-title")?.textContent).toBe("App settings");
     expect(page.querySelector(".settings-host")?.textContent).toBe("Host: Local");
     expect(page.querySelector(".settings-host")?.getAttribute("data-remote")).toBeNull();
     expect(page.querySelector(".settings-head")?.textContent).toContain("Do not store secrets or tokens here");
@@ -1946,14 +1946,14 @@ function linkIn(state: LinkState, request: (req: HostRequest) => Promise<HostRes
 }
 
 const connected = (host: HostIdentityInfo | undefined = NEW_HOST): LinkState => ({ kind: "connected", hostVersion: "4.0.0-alpha.27", since: 1, ...(host ? { host } : {}) });
-const gear = (page: ParentNode) => page.querySelector<HTMLButtonElement>('button[aria-label="Settings"]');
+const gear = (page: ParentNode) => page.querySelector<HTMLButtonElement>('button[aria-label="App settings"]');
 
-describe("the Settings gear in the top bar", () => {
-  it("is enabled with no project open while a host is connected, and opens Settings on that host", async () => {
+describe("the App settings gear in the top bar", () => {
+  it("is enabled with no project open while a host is connected, and opens App settings on that host", async () => {
     const host = rulesHost({ all: "A", roles: [] });
     const page = await mount(<App link={linkIn(connected(), host.request)} />);
     expect(page.textContent).toContain("None yet. Start one with New project.");
-    expect(gear(page)?.getAttribute("title")).toBe("Settings");
+    expect(gear(page)?.getAttribute("title")).toBe("App settings");
     expect(gear(page)?.closest(".command-bar")).not.toBeNull();
     expect(gear(page)?.disabled).toBe(false);
     expect(page.querySelector("dialog.app-settings")).toBeNull();
@@ -1993,7 +1993,7 @@ describe("the Settings gear in the top bar", () => {
     expect(host.reads()).toBe(0);
   });
 
-  it("keys Settings by the machine's connection: a new connection reads the host afresh and drops drafts", async () => {
+  it("closes App settings on a new connection and reads the host afresh without the previous draft", async () => {
     const host = rulesHost({ all: "A", roles: [] });
     const link = linkIn(connected(), host.request);
     const page = await mount(<App link={link} machines={machinesAt({ activeMachineId: "local", connectionGen: 1 })} />);
@@ -2007,6 +2007,9 @@ describe("the Settings gear in the top bar", () => {
 
     // The registry now tells of a new connection to the same machine.
     await show(<App link={link} machines={machinesAt({ activeMachineId: "local", connectionGen: 2 })} />);
+    expect(page.querySelector("dialog.app-settings")).toBeNull();
+    expect(host.reads()).toBe(reads);
+    await press(gear(page));
     expect(page.querySelector("dialog.app-settings")).not.toBeNull();
     expect(host.reads()).toBe(reads + 1);
     expect(editor(page)?.value).toBe("A");
@@ -2029,7 +2032,7 @@ describe("the Settings gear in the top bar", () => {
     await act(async () => {
       await Promise.resolve();
     });
-    await press(button(page, "Project settings"));
+    await press(button(page, "Settings"));
     await act(async () => {
       await Promise.resolve();
     });

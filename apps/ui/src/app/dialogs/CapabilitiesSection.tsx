@@ -1271,7 +1271,7 @@ export function CapabilitiesSection({
         <div className="settings-state">
           <h3>This host is too old for capability settings</h3>
           <p className="dialog-help">
-            The host on {hostLabel} does not know Browser Use and Computer Use settings yet. Update it, then open Settings again. Until then each
+            The host on {hostLabel} does not know Browser Use and Computer Use settings yet. Update it, then open App settings again. Until then each
             harness keeps its own integrations.
           </p>
           {onOpenMachineSettings ? (

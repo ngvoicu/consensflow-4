@@ -699,6 +699,45 @@ describe("open questions in the personal Inbox", () => {
     expect(host.asked.some(({ call }) => call.call === "questionDismiss")).toBe(false);
   });
 
+  it("clears the draft and refuses even a last-moment Answer when another host reuses the slug and question ID", async () => {
+    const p = project("p", { inboxForYou: 1 });
+    const host = makeHost([p], { p: board(p, 1) });
+    const page = await mountApp(host.link);
+    await press(bannerButton(page, "p"));
+    await host.answerRead([message("m-1", { kind: "question", body: "First host" })]);
+    const input = answerField(page, "m-1");
+    typeDraft(input, "Private draft");
+    const other = connectedWith("question-dismiss");
+    other.host!.hostId = "other";
+    await host.setState(other, () => input.form?.requestSubmit());
+    expect(inboxDialog(page)).toBeNull();
+    expect(host.asked.some(({ call }) => call.call === "answer")).toBe(false);
+    await press(bannerButton(page, "p"));
+    await host.answerRead([message("m-1", { kind: "question", body: "Second host" })]);
+    expect(answerField(page, "m-1").value).toBe("");
+    expect(inboxDialog(page)?.textContent).toContain("Second host");
+  });
+
+  it("ignores an earlier session's late nonempty read while opening another Inbox", async () => {
+    const p = project("p", { inboxForYou: 1 });
+    const host = makeHost([p], { p: board(p, 1) });
+    const page = await mountApp(host.link);
+    await press(bannerButton(page, "p"));
+    const other = connectedWith();
+    other.host!.hostId = "other";
+    await host.setState(other);
+    expect(inboxDialog(page)).toBeNull();
+    await press(bannerButton(page, "p"));
+    expect(host.inboxAsked()).toEqual(["p", "p"]);
+    const before = host.asked.length;
+    await host.answerRead([message("m-1", { body: "Private note" })]);
+    expect(host.asked).toHaveLength(before);
+    expect(inboxDialog(page)?.textContent).toContain("Reading…");
+    expect(page.textContent).not.toContain("Private note");
+    await host.answerRead([message("m-2")]);
+    expect(inboxDialog(page)?.textContent).toContain("body of m-2");
+  });
+
   it("rechecks the live capability at the press and keeps the draft across capability loss and a disconnect", async () => {
     const p = project("p", { inboxForYou: 1 });
     const host = makeHost([p], { p: board(p, 1) });

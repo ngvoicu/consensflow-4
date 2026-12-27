@@ -106,15 +106,11 @@ export class FixtureProjects {
     return { kind: "board", reply: { reply: "projectStarted", project, chief_failed: null, not_started: [] } };
   }
 
-  /** Renames a made-up thread, or its project over all its threads: a sole thread renames its workspace too, matching the real host. */
+  /** Only a project rename changes the workspace and threads that still carry its name. */
   private rename(named: ProjectView, call: Extract<BoardCall, { call: "projectRename" }>): HostResponse {
-    const soleInWorkspace =
-      !call.workspace &&
-      named.workspace !== undefined &&
-      this.projects.filter((one) => one.workspace?.id === named.workspace!.id).length === 1;
-    const workspace = call.workspace || soleInWorkspace ? named.workspace : undefined;
-    const was = call.workspace ? (named.workspace?.name ?? named.name) : named.name;
-    const renamed = this.projects.filter((one) => (call.workspace && workspace ? one.workspace?.id === workspace.id : one === named));
+    const workspace = call.workspace ? named.workspace : undefined;
+    const was = workspace?.name ?? named.name;
+    const renamed = this.projects.filter((one) => (workspace ? one.workspace?.id === workspace.id : one === named));
     const now = renamed.map((one) => ({
       ...one,
       name: !call.workspace || one.name === was ? call.name : one.name,

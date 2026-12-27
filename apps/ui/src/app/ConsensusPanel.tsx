@@ -238,7 +238,7 @@ export function ConsensusPanel({
         <p className="consensus-empty">
           {regular.some((one) => one.inConsensus)
             ? "No active round. Bring the Coordinator a question below."
-            : "No Counsel takes part yet. Choose who does in Project settings."}
+            : "No Counsel takes part yet. Choose who does in Thread settings."}
         </p>
       )}
       {refused && refused.round === live?.number ? <Problem>{refused.why}</Problem> : null}

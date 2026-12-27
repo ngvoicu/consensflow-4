@@ -33,8 +33,15 @@ describe("the preview's threads", () => {
     expect(await shown(link)).toMatchObject({ pantry: "pantry / pantry", "pantry-reminders": "pantry / nudges" });
     expect(await asked(link, "pantry-reminders", { call: "projectRename", name: "larder", workspace: true })).toMatchObject({ was: "pantry" });
     expect(await shown(link)).toMatchObject({ pantry: "larder / larder", "pantry-reminders": "larder / nudges", ledger: "ledger / ledger" });
-    // Sole-thread plain rename also updates workspace.name, matching the real host.
-    expect(await asked(link, "ledger", { call: "projectRename", name: "accounts" })).toMatchObject({ was: "ledger" });
-    expect(await shown(link)).toMatchObject({ ledger: "accounts / accounts" });
+  });
+
+  it("keeps a sole thread and its project independently named", async () => {
+    const link = fixtureLink();
+    expect(await asked(link, "ledger", { call: "projectRename", name: "accounts", workspace: false })).toMatchObject({ was: "ledger" });
+    expect(await shown(link)).toMatchObject({ ledger: "ledger / accounts" });
+    await asked(link, "ledger", { call: "projectRename", name: "reports" });
+    expect(await shown(link)).toMatchObject({ ledger: "ledger / reports" });
+    await asked(link, "ledger", { call: "projectRename", workspace: true, name: "finance" });
+    expect(await shown(link)).toMatchObject({ ledger: "finance / reports" });
   });
 });

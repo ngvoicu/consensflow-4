@@ -26,7 +26,7 @@ import { Dialog, Icon, ICONS, IconButton, Lamp, OutcomeBadge, Problem } from "./
 import { PROJECT_ACTS, type ProjectAct, type ProjectActs, useProjectActs } from "./projectActs";
 import { effectiveRole } from "./roles";
 import {
-  asTerminal, blockedTimingWords, boardLinkLabels, cardNeeds, columnOf, COLUMNS, heldBesideLink, heldOnResume, inHand, limitPlain, limitWords,
+  asTerminal, blockedTimingWords, boardLinkLabels, cardNeeds, columnOf, COLUMNS, heldBesideLink, heldOnResume, holdWords, inHand, limitPlain, limitWords,
   linkNeedsAttention, memberLine, memberNow, restartPending, restingCardWords, runsNow, satisfiesNeed, shortfall, stateWords, taskAge,
   taskRefusalWords, taskTerminals, taskTerminalSlots, type TerminalSlot, terminalTitle, unsaid,
 } from "./words";
@@ -193,7 +193,7 @@ export function Paused({ bridge, board, acts, onChanged }: { bridge: Bridge; boa
     setProblem(result.words);
     onChanged();
   };
-  const name = archived ? "Archived" : closed ? "Closed" : "Paused";
+  const name = `This thread is ${archived ? "archived" : closed ? "closed" : "paused"}`;
   const now = closed
     ? "No terminals run while closed, and routines wait."
     : runsRoutines
@@ -221,7 +221,7 @@ export function Paused({ bridge, board, acts, onChanged }: { bridge: Bridge; boa
             className={one === mine ? "primary-button" : "quiet-button"}
             disabled={underWay !== null}
             aria-busy={underWay === one || undefined}
-            title={`${PROJECT_ACTS[one].name} this project`}
+            title={`${PROJECT_ACTS[one].name} this thread`}
             onClick={() => void act(one)}
           >
             {underWay === one ? PROJECT_ACTS[one].doing : PROJECT_ACTS[one].name}
@@ -531,7 +531,7 @@ function LoginRequestStrip({ request, logins }: { request: BrowserLoginRequestVi
         </p>
       ) : manualSettingsOpen ? (
         <p className="login-queued">
-          A manual CF4 browser session is open from Settings. Resume or stop it in Settings first.
+          A manual CF4 browser session is open from App settings. Resume or stop it in App settings first.
         </p>
       ) : null}
       <div className="strip-actions">
@@ -553,7 +553,7 @@ function LoginRequestStrip({ request, logins }: { request: BrowserLoginRequestVi
             anotherOriginActive
               ? `Finish or dismiss ${activeOrigin} first`
               : manualSettingsOpen
-                ? "Resume or stop the manual Settings session first"
+                ? "Resume or stop the manual App settings session first"
                 : !activeForThisOrigin
                   ? "Open the browser for this sign-in first"
                   : "Finish sign-in and resume waiting agents"
@@ -1189,7 +1189,7 @@ function WorkerRow({
             </span>
           ) : null}
         </div>
-        {/* The role it works as. What it was hired as, where that differs, is a tip: Project settings shows it. */}
+        {/* The role it works as. What it was hired as, where that differs, is a tip: Thread settings shows it. */}
         <span className="row-meta" title={hiredAs(member) ? HIRED_AS_ADVISOR_TIP : undefined}>
           {member.tier ? `${member.tier} ${label}` : label} · {memberLine(member)}
         </span>
@@ -1236,7 +1236,7 @@ export function MemberHeld({ member, whole = member }: { member: MemberView; who
   if (!held) {
     return null;
   }
-  return <span className="row-held">{member.running ? `Held: ${held}` : held}</span>;
+  return <span className="row-held">{member.running ? "Held: " : ""}{holdWords(held)}</span>;
 }
 
 /** Show each listed task's activity and holds. Pressing its line reveals its card in the dock. */

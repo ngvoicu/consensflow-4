@@ -187,7 +187,7 @@ button:disabled { opacity: .45; cursor: default; }
 /* A narrow window keeps the bar's one row (the app's own is never under 960px wide): first what
    is in it draws closer and the name beside the mark goes, then a machine that is connected is
    told by its name and its lamp alone (and Computer Use by what a press does, see desktop.css),
-   then Routines is told by its icon alone and the bar's buttons draw closer still, in two steps.
+   then the buttons draw closer. Below the desktop minimum, Routines uses its icon.
    A machine that is not connected keeps its words, and the project's name is cut short for them.
    Under 760px the bar wraps instead (see narrow.css). */
 @media (min-width: 761px) and (max-width: 1500px) {
@@ -200,6 +200,8 @@ button:disabled { opacity: .45; cursor: default; }
 @media (min-width: 761px) and (max-width: 1180px) {
   .command-bar { gap: 6px; padding-inline: 12px; }
   .command-bar > :is(.quiet-button, .primary-button) { padding-inline: 9px; }
+}
+@media (min-width: 761px) and (max-width: 959px) {
   .bar-routines .icon { display: block; }
   .bar-routines-name { display: none; }
 }
@@ -342,7 +344,7 @@ button:disabled { opacity: .45; cursor: default; }
   padding: 0;
   display: flex;
   flex-direction: column;
-  gap: 10px;
+  gap: 5px;
 }
 /* Archived's name is its fold: the arrow turns down as its cards are shown. */
 .projects-archive-toggle {
@@ -426,7 +428,7 @@ button:disabled { opacity: .45; cursor: default; }
   text-transform: uppercase;
   color: var(--muted);
 }
-/* Multi-thread parent project card and indented thread rows on a 1px vertical rail.
+/* Parent project card and indented thread rows on a 1px vertical rail.
    Uses `.project-threads` and `.project-thread` (never `.thread*`, which belongs to task discussion). */
 .project-parent {
   flex: none;
@@ -448,13 +450,12 @@ button:disabled { opacity: .45; cursor: default; }
   align-items: center;
   gap: 4px;
   min-width: 0;
-  padding: 5px 5px 5px 6px;
+  padding: 2px 5px 1px 3px;
   border-radius: 8px;
 }
 .project-parent-head:hover { background: rgba(255, 255, 255, .03); }
-.project-parent-toggle {
-  flex: 1 1 auto;
-  min-width: 0;
+.project-parent-toggle,
+.project-parent-select {
   display: inline-flex;
   align-items: center;
   gap: 5px;
@@ -467,6 +468,17 @@ button:disabled { opacity: .45; cursor: default; }
   text-align: left;
   cursor: pointer;
 }
+.project-parent-toggle {
+  flex: none;
+  width: 24px;
+  justify-content: center;
+}
+.project-parent-toggle:hover { background: var(--panel-raised); }
+.project-parent-select {
+  flex: 1 1 auto;
+  min-width: 0;
+  padding-inline: 0;
+}
 .project-parent-toggle .icon {
   flex: none;
   width: 12px;
@@ -476,13 +488,21 @@ button:disabled { opacity: .45; cursor: default; }
 }
 .project-parent-toggle[aria-expanded="true"] .icon { transform: rotate(90deg); }
 .project-parent-toggle:hover .icon { color: var(--text); }
-.project-parent[data-current="true"] .project-parent-toggle { color: var(--text); }
 .project-parent[data-current="true"] .project-parent-toggle .icon { color: var(--violet); }
 .project-group[data-group="archived"] .project-parent:not([data-current="true"], :hover, :focus-within) .project-parent-name {
   color: var(--muted);
 }
-.project-parent-name {
+.project-parent-title {
+  display: grid;
   flex: 1 1 auto;
+  min-width: 0;
+}
+.project-parent-title .project-shared,
+.project-thread-name[data-duplicate] {
+  overflow-wrap: anywhere;
+  white-space: normal;
+}
+.project-parent-name {
   min-width: 0;
   font-size: 13px;
   font-weight: 600;
@@ -512,26 +532,15 @@ button:disabled { opacity: .45; cursor: default; }
 .project-parent-head .project-parent-add .icon { width: 13px; height: 13px; }
 .project-parent-head .project-parent-add:hover:not(:disabled) { background: var(--panel-raised); border-color: var(--line); }
 @media (hover: hover) and (pointer: fine) {
-  .project-parent-head { padding-right: 11px; }
-  .project-parent-head:hover,
-  .project-parent-head:focus-within { padding-right: 5px; }
+  /* Reserve the button's space so entering the heading never shifts its click targets. */
   .project-parent-head .project-parent-add {
-    width: 0;
-    min-width: 0;
-    margin-left: -4px;
-    border-width: 0;
     opacity: 0;
-    overflow: hidden;
+    pointer-events: none;
     transition: opacity .12s ease;
   }
-  .project-parent-head:hover .project-parent-add,
-  .project-parent-head:focus-within .project-parent-add,
-  .project-parent-head .project-parent-add:focus-visible {
-    width: 24px;
-    margin-left: 0;
-    border-width: 1px;
+  .project-parent-head:is(:hover, :focus-within) .project-parent-add {
     opacity: 1;
-    overflow: visible;
+    pointer-events: auto;
   }
 }
 .project-parent-head .icon-button[data-tip]:is(:hover, :focus-visible)::after {
@@ -549,7 +558,7 @@ button:disabled { opacity: .45; cursor: default; }
 /* Nested thread list on a 1px vertical rail (indented <= 14px for the 224px panel). */
 .project-threads {
   list-style: none;
-  margin: 0 0 6px 13px;
+  margin: 0 0 3px 14px;
   padding: 0 4px 0 8px;
   border-left: 1px solid var(--line-soft);
   display: flex;
@@ -579,7 +588,8 @@ button:disabled { opacity: .45; cursor: default; }
   display: flex;
   flex-direction: column;
   gap: 2px;
-  padding: 5px 6px;
+  padding: 3px 6px;
+  min-height: 24px;
   text-align: left;
 }
 .project-thread-line {
@@ -627,13 +637,20 @@ button:disabled { opacity: .45; cursor: default; }
 .project-tools.project-thread-tools {
   flex: none;
   gap: 3px;
-  padding: 2px;
+  padding: 0 2px;
   border-top: 0;
   border-radius: 6px;
 }
 .project-tools.project-thread-tools .icon-button { width: 24px; height: 24px; border-radius: 5px; }
 .project-tools.project-thread-tools .icon { width: 13px; height: 13px; }
 @media (hover: hover) and (pointer: fine) {
+  /* Leave the selection target in place and shorten its text before the visible tools. */
+  .project-thread:has(.project-thread-tools) { --tools-space: 34px; }
+  .project-thread:has(.project-thread-tools > :nth-child(2)) { --tools-space: 61px; }
+  .project-thread:has(.project-thread-tools > :nth-child(3)) { --tools-space: 88px; }
+  .project-thread:is(:hover, :focus-within, :has([data-busy="true"], [data-duplicate])) .project-thread-select {
+    padding-right: var(--tools-space, 6px);
+  }
   .project-tools.project-thread-tools {
     position: absolute;
     right: 3px;

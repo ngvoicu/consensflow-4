@@ -125,6 +125,19 @@ describe("a board kept as the host has it", () => {
     expect(shown).toEqual([1, 2]);
   });
 
+  it("does not keep requesting a removed board for the same announcement", async () => {
+    const { host, problems } = watching();
+    host.answer(boardAsOf(1));
+    await settle();
+    host.changed(2);
+    host.answer({ kind: "error", code: "refused", message: "no such project" });
+    await settle();
+    expect(problems).toEqual(["no such project"]);
+    expect(host.asked).toHaveLength(2);
+    host.changed(3);
+    expect(host.asked).toHaveLength(3);
+  });
+
   it("says when the board cannot be read, and stops when told to", async () => {
     const { host, shown, problems, watch } = watching();
     host.answer({ kind: "error", code: "refused", message: "demo is not a project here" });

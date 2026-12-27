@@ -442,7 +442,7 @@ describe("acts under way, by project", () => {
     expect([bannerButton()?.textContent, bannerButton()?.disabled]).toEqual(["Resume", false]);
     // Something of it is open, and the keyboard is somewhere.
     await press(document.querySelector<HTMLElement>(".kanban .card"), false);
-    await press(all<HTMLButtonElement>(".command-bar button").find((one) => one.textContent === "Project specs") ?? null, false);
+    await press(all<HTMLButtonElement>(".command-bar button").find((one) => one.textContent === "Specs") ?? null, false);
     act(() => {
       card("common")!.dispatchEvent(new MouseEvent("contextmenu", { bubbles: true, cancelable: true }));
     });
@@ -625,7 +625,7 @@ describe("archiving and restoring", () => {
     expect(document.querySelector("dialog")).toBeNull();
     const release = at.hold();
     await press(button("Archive shut"));
-    await press(all<HTMLButtonElement>(".command-bar button").find((one) => one.textContent === "Project specs") ?? null, false);
+    await press(all<HTMLButtonElement>(".command-bar button").find((one) => one.textContent === "Specs") ?? null, false);
     expect(document.querySelector("dialog")).not.toBeNull();
     await act(async () => release());
     await flush();
@@ -643,9 +643,9 @@ describe("archiving and restoring", () => {
     expect(document.querySelector(".project-state")?.textContent).toBe("archived");
     // Folded over the project shown: the fold is lit.
     expect(toggle()?.dataset.current).toBe("true");
-    const banner = document.querySelector("section[aria-label='Archived']")!;
+    const banner = document.querySelector("section[aria-label='This thread is archived']")!;
     expect(all("button", banner).map((one) => one.textContent)).toEqual(["Restore"]);
-    expect(document.querySelector("section[aria-label='Paused']")).toBeNull();
+    expect(document.querySelector("section[aria-label='This thread is paused']")).toBeNull();
   });
 
   it("restores an archived project to Closed, starting nothing, the keyboard going with its card", async () => {
@@ -687,30 +687,31 @@ describe("an archived project, shown", () => {
     expect(shown()).toBe("old");
     expect(document.querySelector(".project-state")?.textContent).toBe("archived");
     const banner = () => document.querySelector<HTMLElement>(".board .paused");
-    expect(banner()?.getAttribute("aria-label")).toBe("Archived");
-    expect(banner()?.querySelector(".paused-name")?.textContent).toBe("Archived");
+    expect(banner()?.getAttribute("aria-label")).toBe("This thread is archived");
+    expect(banner()?.querySelector(".paused-name")?.textContent).toBe("This thread is archived");
     expect(all("button", banner()!).map((one) => one.textContent)).toEqual(["Restore"]);
     // Its terminals say to restore it first, and offer no Start.
-    expect(document.querySelector(".chief-col .terminal-off-what")?.textContent).toBe("Project archived.");
-    expect(document.querySelector(".chief-col .terminal-off-why")?.textContent).toBe("Restore this project to Closed before resuming.");
+    expect(document.querySelector(".chief-col .terminal-off-what")?.textContent).toBe("Thread archived.");
+    expect(document.querySelector(".chief-col .terminal-off-why")?.textContent).toBe("Restore this thread to Closed before resuming.");
     expect(all(".chief-col .terminal-card button").map((one) => one.textContent)).not.toContain("Start");
     await press(banner()!.querySelector("button"));
     expect(at.asked).toEqual(["projectRestore old"]);
     // Now closed, with Resume a press of its own. The keyboard stays on that line.
-    expect(banner()?.getAttribute("aria-label")).toBe("Closed");
+    expect(banner()?.getAttribute("aria-label")).toBe("This thread is closed");
+    expect(document.querySelector(".chief-col .terminal-off-what")?.textContent).toBe("Thread closed.");
     expect(all("button", banner()!).map((one) => one.textContent)).toEqual(["Resume"]);
     expect(document.activeElement).toBe(banner());
     expect(document.querySelector(".project-state")).toBeNull();
     expect(groups()).toEqual(["active: live", "closed: old"]);
   });
 
-  it("has its terminals say Project archived, whatever else holds its member", () => {
-    const words = ["Project archived.", "Restore this project to Closed before resuming."];
-    expect(notRunningWords(chief, true, chief, true)).toEqual(words);
-    expect(notRunningWords({ ...chief, stopped: true, off: "stopped" }, true, chief, true)).toEqual(words);
-    expect(notRunningWords({ ...chief, role: "worker", tier: "standard", off: "ready" }, true, chief, true)).toEqual(words);
+  it("has its terminals say Thread archived, whatever else holds its member", () => {
+    const words = ["Thread archived.", "Restore this thread to Closed before resuming."];
+    expect(notRunningWords(chief, true, chief, { archived: true })).toEqual(words);
+    expect(notRunningWords({ ...chief, stopped: true, off: "stopped" }, true, chief, { archived: true })).toEqual(words);
+    expect(notRunningWords({ ...chief, role: "worker", tier: "standard", off: "ready" }, true, chief, { archived: true })).toEqual(words);
     // Closed and not archived: as it was.
-    expect(notRunningWords(chief, true, chief)).toEqual(["Project paused.", "Resume the project to start this terminal."]);
+    expect(notRunningWords(chief, true, chief)).toEqual(["Thread paused.", "Resume the thread to start this terminal."]);
   });
 
   it("is never among the projects whose inbox waits", () => {
@@ -747,7 +748,7 @@ describe("a host that archives nothing", () => {
     expect(shown()).toBe("old");
     expect(card("old")?.querySelector(".project-tools")).toBeNull();
     // Said archived, with no act the host would not take, and no promise of one.
-    expect(banner()?.getAttribute("aria-label")).toBe("Archived");
+    expect(banner()?.getAttribute("aria-label")).toBe("This thread is archived");
     expect(banner()?.querySelectorAll("button")).toHaveLength(0);
     expect(banner()?.querySelector(".paused-words")?.textContent).toBe(
       "Kept whole, and no terminals run. Restore is not available on this host now.",
@@ -783,7 +784,7 @@ describe("a host that archives nothing", () => {
     expect(at.asked).toEqual([]);
     expect(banner()?.querySelector(".problem")?.textContent).toBe("This host does not support archiving projects. Nothing was sent.");
     // Nothing was left under way: still archived, on its card and over its board.
-    expect(banner()?.getAttribute("aria-label")).toBe("Archived");
+    expect(banner()?.getAttribute("aria-label")).toBe("This thread is archived");
     expect(groups()).toEqual(["active: live", "archived: old"]);
     expect(said()).toBeNull();
   });
@@ -962,7 +963,7 @@ describe("Native Specs guard and archived Specs wiring in App", () => {
     };
 
     await mount(at);
-    const specsBtn = all<HTMLButtonElement>(".command-bar button").find((b) => b.textContent === "Project specs")!;
+    const specsBtn = all<HTMLButtonElement>(".command-bar button").find((b) => b.textContent === "Specs")!;
     await press(specsBtn, false);
     const dialog = document.querySelector<HTMLElement>("dialog")!;
     expect(dialog.querySelector(".ns-archived-banner")?.textContent).toContain("read-only");

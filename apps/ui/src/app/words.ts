@@ -594,6 +594,17 @@ function linkPrefixes(name: string, link: BoardLinkView): string[] {
   }
 }
 
+// Match the host's generic holds exactly. Show the CLI command unchanged, leaving any
+// task-specific reason or additional instructions in the host's own words.
+const THREAD_ADVICE = new Map([
+  ["project is paused; resume with: cf4 project resume", "Resume this thread with cf4 project resume."],
+  ["project is paused; only the user can resume it", "Only the user can resume this thread."],
+  ["project is archived; restore with: cf4 project restore", "Restore this thread with cf4 project restore."],
+  ["project is archived; only the user can restore it", "Only the user can restore this thread."],
+]);
+
+export const holdWords = (held: string): string => THREAD_ADVICE.get(held) ?? held;
+
 /** Strip the exact fallback only on the matching key. Keep the rest, including any semicolons. */
 function withoutLinkFallback({ name, paneId, terminals, boardLinks, held, off }: MemberView): string | null {
   if (!held || !boardLinks?.length) return held;
@@ -606,11 +617,7 @@ function withoutLinkFallback({ name, paneId, terminals, boardLinks, held, off }:
         const own = held.slice(prefix.length + 2);
         // Only this key's generic Resume advice conflicts with its typed hold; an archived
         // project's is to restore it first.
-        const genericResume = own === "project is paused; resume with: cf4 project resume" ||
-          own === "project is paused; only the user can resume it" ||
-          own === "project is archived; restore with: cf4 project restore" ||
-          own === "project is archived; only the user can restore it";
-        if (off === "paused" && genericResume && (heldOnResume(link) || restartPendingFor(link))) return null;
+        if (off === "paused" && THREAD_ADVICE.has(own) && (heldOnResume(link) || restartPendingFor(link))) return null;
         return own;
       }
     }
@@ -715,27 +722,33 @@ function memberActivity(member: MemberView, nowMs: number): { text: string; lamp
  * `archived` project is paused as well, and is restored before anything of it is resumed: every
  * card of it says so, whatever else holds its member.
  */
-export function notRunningWords(member: MemberView, paused = false, whole = member, archived = false): [string, string] {
+export function notRunningWords(
+  member: MemberView,
+  paused = false,
+  whole = member,
+  { archived, closed }: { archived?: boolean; closed?: boolean } = {},
+): [string, string] {
+  const pausedLabel = closed ? "Thread closed." : "Thread paused.";
   if (restartPending(whole)) {
     // Every card already shows this key's status in its header.
-    const why = heldBesideLink(member, whole, true) ?? (archived ? "Project archived." : paused || member.off === "paused" ? "Project paused." : "");
+    const why = heldBesideLink(member, whole, true) ?? (archived ? "Thread archived." : paused || member.off === "paused" ? pausedLabel : "");
     return ["No terminal to show.", why];
   }
   if (archived) {
-    return ["Project archived.", "Restore this project to Closed before resuming."];
+    return ["Thread archived.", "Restore this thread to Closed before resuming."];
   }
   if (paused || member.off === "paused") {
     if (member.stopped || member.off === "stopped") {
-      return ["Stopped.", "Resume the project first; stopped members stay stopped until you start them."];
+      return ["Stopped.", "Resume the thread first. Stopped members stay stopped until you start them."];
     }
     // The card is scoped to one key. A different task's incident does not block this one.
     if (member.boardLinks?.some(heldOnResume)) {
-      return ["Project paused.", heldBesideLink(member, whole) ?? ""];
+      return [pausedLabel, heldBesideLink(member, whole) ?? ""];
     }
     if (member.off === "ready") {
-      return ["No active task.", "Resume the project; a terminal opens automatically when assigned a task."];
+      return ["No active task.", "Resume the thread. A terminal opens automatically when assigned a task."];
     }
-    return ["Project paused.", "Resume the project to start this terminal."];
+    return [pausedLabel, "Resume the thread to start this terminal."];
   }
   if (member.stopped || member.off === "stopped") {
     return ["Stopped.", "Start it to resume delivery."];

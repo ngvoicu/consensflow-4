@@ -98,7 +98,7 @@ afterEach(() => {
 describe("a paused project on the board", () => {
   it("says that it is paused and offers Resume; a project that is not paused has neither", () => {
     const paused = drawn(host([]).bridge, true);
-    expect(paused.querySelector("section[aria-label=Paused]")?.textContent).toContain("No terminals run while paused.");
+    expect(paused.querySelector("section[aria-label='This thread is paused']")?.textContent).toContain("No terminals run while paused.");
     expect(paused.querySelector<HTMLButtonElement>(".paused button")?.textContent).toBe("Resume");
     expect(paused.querySelector<HTMLButtonElement>(".paused button")?.disabled).toBe(false);
     act(() => root?.unmount());
@@ -117,7 +117,7 @@ describe("a paused project on the board", () => {
     it("says that routines still run while it is paused, and offers Close beside Resume", async () => {
       const { calls, bridge } = host([]);
       const page = drawn(bridge, true, { routinesAttention: 0 });
-      expect(said(page)).toMatchObject({ name: "Paused", buttons: ["Close", "Resume"] });
+      expect(said(page)).toMatchObject({ name: "This thread is paused", buttons: ["Close", "Resume"] });
       expect(said(page).line).toContain("No terminals run while paused, except those a routine starts. Close stops routines too.");
       const close = page.querySelector<HTMLButtonElement>(".paused button")!;
       close.focus();
@@ -125,13 +125,13 @@ describe("a paused project on the board", () => {
       expect(calls.map((call) => call.call)).toEqual(["projectClose"]);
       // The board shows it closed: Close is gone, and the keyboard is on the line that has Resume.
       act(() => root?.render(<BoardPage bridge={bridge} board={board(true, { routinesAttention: 0, project: { ...project, closed: true } })} actions={actions()} />));
-      expect(said(page)).toMatchObject({ name: "Closed", buttons: ["Resume"] });
+      expect(said(page)).toMatchObject({ name: "This thread is closed", buttons: ["Resume"] });
       expect(page.querySelector(".paused")?.contains(document.activeElement)).toBe(true);
     });
 
     it("says that they wait while it is closed", () => {
       const page = drawn(host([]).bridge, true, { routinesAttention: 0, project: { ...project, closed: true } });
-      expect(said(page)).toMatchObject({ name: "Closed", buttons: ["Resume"] });
+      expect(said(page)).toMatchObject({ name: "This thread is closed", buttons: ["Resume"] });
       expect(said(page).line).toContain("No terminals run while closed, and routines wait.");
     });
   });
@@ -178,7 +178,7 @@ describe("a paused project on the board", () => {
           running: false,
           status: null,
           unread: 0,
-          held: "the project is paused; resume it with: cf4 project resume",
+          held: "project is paused; resume with: cf4 project resume",
           stopped: false,
           startedOn: null,
           restartsAtRest: false,
@@ -222,5 +222,6 @@ describe("a paused project on the board", () => {
     act(() => root?.render(<BoardPage bridge={host([]).bridge} board={withTeam} actions={actions()} />));
     const startButtons = [...page.querySelectorAll(".row-tools button")].filter((b) => b.textContent === "Start");
     expect(startButtons).toEqual([]);
+    expect(page.querySelector(".row-held")?.textContent).toBe("Resume this thread with cf4 project resume.");
   });
 });

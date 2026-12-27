@@ -53,8 +53,7 @@ export function useFoldedParents({
   const seen = useRef<{ scope: string; hostId: string | undefined; slugs: Set<string> | null }>({ scope: sessionScope, hostId, slugs: null });
   useEffect(() => {
     const was = seen.current;
-    // Never seed from `projects` on the render that switches host/scope: `useProjects` still holds
-    // the previous host's list until its own reset effect commits `null`.
+    // On a change of host, wait for that host's first list before looking for newly added threads.
     if (was.hostId !== hostId || was.scope !== sessionScope || !projects) {
       seen.current = { scope: sessionScope, hostId, slugs: null };
       return;

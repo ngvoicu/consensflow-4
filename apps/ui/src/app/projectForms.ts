@@ -201,6 +201,13 @@ export function threadName(one: Pick<ProjectView, "name" | "workspace">): string
   return one.workspace !== undefined && one.name === one.workspace.name ? "Main" : one.name;
 }
 
+/** A workspace rename can make two sibling names display as Main, including archived siblings. */
+export function threadLabel(projects: readonly ProjectView[], one: ProjectView): string {
+  const name = threadName(one);
+  const duplicate = projects.some((other) => other.slug !== one.slug && sameParent(other, one) && threadName(other) === name);
+  return duplicate ? `${name} (${one.slug})` : name;
+}
+
 /** The projects whose folder is `dir`, but for the one named `except`. */
 export function projectsInFolder(projects: readonly ProjectView[], dir: string, except?: string): ProjectView[] {
   return projects.filter((one) => one.slug !== except && sameProjectDir(one.dir, dir));
@@ -214,28 +221,25 @@ export function parentPeersInFolder(projects: readonly ProjectView[], one: Proje
   return projects.filter((other) => !sameParent(other, one) && sameProjectDir(other.dir, one.dir));
 }
 
+/** Both sections of a shared project use the first thread in host order as its identifier. */
+export function parentLabel(projects: readonly ProjectView[], parent: ParentProject): string {
+  const first = parent.threads[0];
+  return first && parentPeersInFolder(projects, first).length ? `${parent.name} (${first.slug})` : parent.name;
+}
+
 /** Whether `one`'s parent project has multiple threads in `projects`. */
 export function hasSiblingThreads(projects: readonly ProjectView[], one: ProjectView): boolean {
   return one.workspace !== undefined && projects.some((other) => other.slug !== one.slug && other.workspace?.id === one.workspace!.id);
 }
 
-/**
- * `"Project / Thread"` when its parent has multiple threads or when a sole remaining thread's
- * own name differs from its workspace name (matching host `Project::said()`), else `one.name`.
- */
-export function projectTitle(projects: readonly ProjectView[], one: ProjectView): string {
-  return one.workspace !== undefined && (hasSiblingThreads(projects, one) || one.name !== one.workspace.name)
-    ? `${one.workspace.name} / ${threadName(one)}`
-    : one.name;
+/** The project and thread shown together, including Main. Older hosts supply only a project. */
+export function projectTitle(one: ProjectView, projects: readonly ProjectView[] = []): string {
+  return one.workspace ? `${one.workspace.name} / ${threadLabel(projects, one)}` : one.name;
 }
 
-/**
- * A project as it is said where one is acted on: `"Project / Thread"` when its parent has several
- * threads, with its slug suffix only where another parent project shares the same folder.
- */
+/** Include a slug once for shared folders or ambiguous sibling names. */
 export function projectSaid(projects: readonly ProjectView[], one: ProjectView): string {
-  const base = projectTitle(projects, one);
-  return parentPeersInFolder(projects, one).length > 0 ? `${base} (${one.slug})` : base;
+  return parentPeersInFolder(projects, one).length > 0 ? `${projectTitle(one)} (${one.slug})` : projectTitle(one, projects);
 }
 
 /**

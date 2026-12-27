@@ -227,14 +227,14 @@ export function ProjectMemoryDialog({
         <header className="project-memory-head">
           <div className="dialog-header">
             <div className="project-memory-title">
-              <h2 id="project-memory-title">Project memory</h2>
+              <h2 id="project-memory-title">Memory</h2>
               <span className="project-memory-of" aria-live="polite">
                 {projectName}
                 {count ? ` · ${count}` : ""}
               </span>
             </div>
             <p className="dialog-help">
-              What the team chose to remember about this project: decisions, findings, attempts and verifications, each in its author's own words.
+              The team records decisions, findings, attempts and verifications for this thread in their own words.
             </p>
           </div>
           <div className="project-memory-head-actions">
@@ -293,7 +293,7 @@ export function ProjectMemoryDialog({
         <div className="project-memory-list" role="region" aria-label="Memory entries" aria-busy={memory.loading} tabIndex={0}>
           {archived ? (
             <p className="project-memory-archived" role="note">
-              This project is archived. Its memory is read-only until the project is restored.
+              This thread is archived. Its memory is read-only until the thread is restored.
             </p>
           ) : null}
           {saving && !archived ? (
@@ -315,7 +315,7 @@ export function ProjectMemoryDialog({
           ) : null}
           {memory.problem ? (
             <p className="dialog-refusal" role="alert">
-              Could not read this project's memory: {memory.problem}
+              Could not read this thread's memory: {memory.problem}
             </p>
           ) : !found ? (
             <p className="project-memory-empty">Reading…</p>

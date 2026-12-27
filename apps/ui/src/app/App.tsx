@@ -69,7 +69,7 @@ export function App({
 
   // Its projects, the one shown, and that one's board.
   const { projects, problem: projectsProblem } = useProjects(link, host.since, sessionScope);
-  const overlays = useOverlays(projects);
+  const overlays = useOverlays(projects, sessionScope, setSaid);
   const { dialog, setDialog, menu, setMenu } = overlays;
   const folds = useFoldedParents({ projects, hostId: latched.hostId, sessionScope });
   const shown = useShownProject({ projects, sessionScope, overlays, unfoldFor: folds.unfoldFor });
@@ -79,7 +79,7 @@ export function App({
   const board = loaded?.project.slug === project ? loaded : null;
   const task = board?.tasks.find((one) => one.id === openTask);
   const approvals = useApprovalReviews(link, sessionScope, host.state, board, host.leaving || boardProblem !== null);
-  const inbox = useInbox(link, refresh);
+  const inbox = useInbox(link, host, refresh);
   const workspace = useWorkspace({ board, project, openTask });
   const { folds: panels, foldPanel } = workspace.layout;
 
@@ -194,6 +194,7 @@ export function App({
         tellsClosed={can.routines}
         archivedOpen={list.archivedOpen}
         foldedParents={folds.ids}
+        preferredThread={shown.preferredThread}
         onArchivedOpen={list.setArchivedOpen}
         onToggleParentFold={folds.toggle}
         onFold={() => foldPanel("projects")}
@@ -203,10 +204,16 @@ export function App({
           setDialog(null);
         }}
         onMenu={(slug, x, y) => setMenu({ kind: "thread", slug, x, y })}
-        onParentMenu={(parent, section, x, y) => setMenu({ kind: "parent", parentKey: parent.key, section, x, y })}
+        onParentMenu={(parent, section, x, y, button) => {
+          list.rememberParentButton(button);
+          setMenu({ kind: "parent", parentKey: parent.key, section, x, y });
+        }}
         onAct={(slug, act) => void moves.moveProject(slug, act)}
-        onRemove={(slug) => overlays.openRemove(slug, false)}
-        onNewThread={(sourceSlug) => setDialog({ kind: "thread", mode: "new", sourceSlug, fromMenu: false })}
+        onRemove={(slug) => overlays.openRemove(slug, { fromMenu: false })}
+        onNewThread={(sourceSlug, parentKey) => {
+          list.rememberParentButton("add");
+          setDialog({ kind: "thread", mode: "new", sourceSlug, fromMenu: true, parentKey, parentSection: "open" });
+        }}
       />
 
       <WorkspaceColumns
@@ -302,7 +309,8 @@ export function App({
       ) : null}
       {inbox.shown ? (
         <InboxDialog
-          bridge={link}
+          key={sessionScope}
+          bridge={inbox.actions}
           shown={inbox.shown}
           // Only the shown inbox's project's: another project's board may be loaded meanwhile.
           board={board?.project.slug === inbox.shown.project ? board : null}
@@ -315,7 +323,7 @@ export function App({
           onOpenReport={can.routines ? (round) => setDialog({ kind: "routines", initialRound: round }) : undefined}
           onOpenRoutine={can.routines ? (id) => setDialog({ kind: "routines", initialRoutineId: id }) : undefined}
           onClose={inbox.shut}
-          onChanged={refresh}
+          onChanged={inbox.onChanged}
         />
       ) : null}
       {browser.viewerShown ? (

@@ -131,7 +131,7 @@ function RegistryView({
 }
 
 /**
- * Project Specs viewer dialog:
+ * Specs viewer dialog:
  * - On hosts supporting Native Specs (`nativeSpecList`), defaults to the Owner Read-First Native Specs UI
  *   (`NS-03`) with Pause/Resume, derived Board/Memory links, offline Mermaid diagrams, explicit criteria
  *   acceptance, portable export, and a clean `Specs` | `Legacy .specs/` toggle whenever legacy `.specs/`
@@ -526,8 +526,9 @@ export function SpecsDialog({
         <header className="specs-head">
           <div className="specs-viewer-title-group">
             <h2 className="specs-title" id="specs-viewer-title">
-              Project specs of {projectName}
+              Specs
             </h2>
+            <span className="specs-of">{projectName}</span>
             {nativeSupported && hasLegacyFiles ? (
               <div
                 className="ns-source-tabs"
@@ -651,8 +652,8 @@ export function SpecsDialog({
                 <p className="dialog-help">
                   {nativeSupported
                     ? archived
-                      ? "Native Specs are always available on every project with no setup required."
-                      : "Native Specs are always available on every project with no setup required. Ask your Chief to create one."
+                      ? "Native Specs are always available in every thread with no setup required."
+                      : "Native Specs are always available in every thread with no setup required. Ask your Chief to create one."
                     : "Native Specs are always available with no setup required on hosts that support them. Update this host to browse Native Specs."}
                 </p>
               </div>

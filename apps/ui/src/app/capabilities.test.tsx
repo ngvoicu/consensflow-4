@@ -567,7 +567,7 @@ describe("Settings → Capabilities", () => {
     await press(option(page, "browserUse", "consensflow"));
     await press(button(page, "Close"));
     expect(closed).toBe(0);
-    expect(page.querySelector('.settings-leave[data-saving="true"]')?.textContent).toContain("Saving the capabilities… Settings closes as soon as the host has answered.");
+    expect(page.querySelector('.settings-leave[data-saving="true"]')?.textContent).toContain("Saving the capabilities… App settings closes as soon as the host has answered.");
     letGo();
     await settle();
     expect(closed).toBe(1);

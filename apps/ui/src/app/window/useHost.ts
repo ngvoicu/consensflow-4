@@ -4,7 +4,7 @@ import type { MachinesApi, MachinesState } from "../../host/machines";
 import { PROTOCOL_VERSION } from "../../host/protocol";
 import { CONSENSUS_SEARCH_CAPABILITY } from "../consensus";
 import { desktopReached } from "../desktop/desktopLease";
-import { useLatchedConnection, useLinkState } from "../hooks";
+import { useLatchedConnection, useLatest, useLinkState } from "../hooks";
 import { CONTINUE_SESSION_ID_CAPABILITY, PROJECT_THREADS_CAPABILITY } from "../projectForms";
 import { ROUTINE_ON_DEMAND_CAPABILITY, ROUTINES_CAPABILITY } from "../routines";
 import { QUOTA_THRESHOLDS_CAPABILITY } from "../useQuotaStatus";
@@ -77,6 +77,8 @@ export function useHost(link: Link, api: MachinesApi | undefined) {
   const connection = `${machineId}:${machines.connectionGen}`;
   // Kept through a brief drop, so terminals shown through it stay mounted and resume (`R1`).
   const latched = useLatchedConnection(state, connection);
+  const sessionScope = `${connection}:${latched.hostId ?? ""}`;
+  const latest = useLatest({ sessionScope, leaving });
   const capabilities = state.kind === "connected" ? state.host?.capabilities : undefined;
   const can = {
     // A host that keeps a shared CF4 browser profile, one that supports Computer Use, one that can say whether it has a screen, and one with quota thresholds.
@@ -116,7 +118,13 @@ export function useHost(link: Link, api: MachinesApi | undefined) {
     latched,
     connection,
     /** One host on one connection: what is kept of it goes when this changes. */
-    sessionScope: `${connection}:${latched.hostId ?? ""}`,
+    sessionScope,
+    /** A press or a delayed reply may precede the redraw for a different host. */
+    isSessionCurrent: () => {
+      const live = link.state();
+      return latest.current.sessionScope === sessionScope && !latest.current.leaving &&
+        live.kind === "connected" && live.host?.hostId === latched.hostId;
+    },
     can,
     /** Asks the live link again, at a press: the host can change after what is pressed was drawn. */
     canNow: (capability: string) => {

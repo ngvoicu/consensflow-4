@@ -128,7 +128,7 @@ export function SpecDetailPane({
                 aria-describedby={archived ? archivedNoteId : undefined}
                 title={
                   archived
-                    ? "Restore this project before changing spec status."
+                    ? "Restore this thread before changing spec status."
                     : isPaused
                       ? "Resume this spec so eligible linked tasks can start."
                       : "Pause this spec to hold new and queued linked tasks."
@@ -152,7 +152,7 @@ export function SpecDetailPane({
 
         {archived ? (
           <p id={archivedNoteId} className="ns-archived-banner" role="note">
-            This project is archived. Specs are read-only until the project is restored.
+            This thread is archived. Specs are read-only until the thread is restored.
           </p>
         ) : null}
 
@@ -446,7 +446,7 @@ export function SpecDetailPane({
         <section className="ns-section" aria-labelledby="ns-sec-memory">
           <div className="ns-section-head">
             <h4 id="ns-sec-memory" className="ns-section-title">
-              Project memory
+              Memory
             </h4>
             <span className="ns-section-count">{spec.linkedMemory.length}</span>
           </div>

@@ -949,7 +949,8 @@
   color: var(--text);
 }
 
-/* Permanent project deletion warning for host-stored Native Specs (`[NS-04]`) */
+/* Permanent deletion warnings in the removal dialog. */
+.remove-last-thread,
 .remove-specs-warning {
   display: grid;
   gap: 5px;
@@ -963,7 +964,9 @@
   line-height: 1.5;
 }
 
+.remove-last-thread strong,
 .remove-specs-warning strong {
+  overflow-wrap: anywhere;
   color: var(--amber);
 }
 

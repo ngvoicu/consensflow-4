@@ -3,21 +3,17 @@ import type { ProjectView } from "../../bindings/ProjectView";
 import { ask } from "../../host/board";
 import type { Bridge } from "../../host/bridge";
 import { Dialog } from "../parts";
-import { DESCRIPTION_MOST, NAME_MOST, threadName } from "../projectForms";
+import { DESCRIPTION_MOST, NAME_MOST, projectTitle, threadLabel, threadName } from "../projectForms";
 
 export type ThreadMode = "new" | "fork";
 
-function sourceDisplay(one: ProjectView, multiSource: boolean): string {
-  return multiSource ? threadName(one) : one.name;
-}
-
-function defaultForkName(one: ProjectView, multiSource: boolean): string {
-  return `Fork of ${sourceDisplay(one, multiSource)}`.slice(0, NAME_MOST);
+function defaultForkName(one: ProjectView): string {
+  return `Fork of ${threadName(one)}`.slice(0, NAME_MOST);
 }
 
 /**
  * Starts a new thread or forks an existing thread inside the same parent project.
- * New thread copies only team composition and project settings; Fork atomically copies team,
+ * New thread copies only team composition and thread settings; Fork atomically copies team,
  * memory, native specs, and routines (switched off) with fresh sessions and a written handover.
  */
 export function ThreadDialog({
@@ -45,10 +41,10 @@ export function ThreadDialog({
   const multiSource = availableSources.length > 1;
   const [selectedSlug, setSelectedSlug] = useState(source.slug);
   const currentSource = availableSources.find((one) => one.slug === selectedSlug) ?? source;
-  const sourceLabel = sourceDisplay(currentSource, multiSource);
+  const sourceLabel = threadLabel(availableSources, currentSource);
   const parentName = currentSource.workspace?.name ?? currentSource.name;
 
-  const [name, setName] = useState(() => (mode === "fork" ? defaultForkName(source, multiSource) : ""));
+  const [name, setName] = useState(() => (mode === "fork" ? defaultForkName(source) : ""));
   const [description, setDescription] = useState("");
   const [busy, setBusy] = useState(false);
   const [refusal, setRefusal] = useState<string | null>(null);
@@ -62,11 +58,11 @@ export function ThreadDialog({
   }, [mode]);
 
   const changeSource = (nextSlug: string) => {
-    const prevDefault = defaultForkName(currentSource, multiSource);
+    const prevDefault = defaultForkName(currentSource);
     const nextSource = availableSources.find((one) => one.slug === nextSlug) ?? currentSource;
     setSelectedSlug(nextSlug);
     if (mode === "fork" && name === prevDefault) {
-      setName(defaultForkName(nextSource, multiSource));
+      setName(defaultForkName(nextSource));
     }
   };
 
@@ -95,7 +91,7 @@ export function ThreadDialog({
         ...(chief_failed === null ? [] : [`Chief: ${chief_failed}`]),
         ...not_started.map((one) => `${one.member}: ${one.why}`),
       ];
-      const label = project.workspace ? `${project.workspace.name} / ${threadName(project)}` : project.name;
+      const label = projectTitle(project, availableSources);
       onStarted(
         project,
         failed.length === 0
@@ -134,7 +130,7 @@ export function ThreadDialog({
             >
               {availableSources.map((one) => (
                 <option key={one.slug} value={one.slug}>
-                  {threadName(one)}
+                  {threadLabel(availableSources, one)}
                 </option>
               ))}
             </select>
@@ -180,7 +176,7 @@ export function ThreadDialog({
           {mode === "fork" ? (
             <>
               <p className="dialog-help">
-                Copies team, project memory, native specs, and routines from <strong>{sourceLabel}</strong> into a new
+                Copies team, memory, native specs, and routines from <strong>{sourceLabel}</strong> into a new
                 thread with fresh agent sessions.
               </p>
               <p className="dialog-help">Routines arrive switched off. Tasks and messages stay in {sourceLabel}.</p>
@@ -188,7 +184,7 @@ export function ThreadDialog({
           ) : (
             <>
               <p className="dialog-help">
-                Copies only team composition and project settings from <strong>{sourceLabel}</strong>.
+                Copies only team composition and thread settings from <strong>{sourceLabel}</strong>.
               </p>
               <p className="dialog-help">
                 Starts with fresh sessions and empty tasks, messages, memory, specs, and routines.

@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-// Project memory: the top bar's way in beside Project specs, and the dialog that reads, searches,
+// Memory: the top bar's way in beside Specs, and the dialog that reads, searches,
 // saves and withdraws entries with the board's `memorySearch`, `memorySave` and `memoryWithdraw`.
 
 import { readFileSync } from "node:fs";
@@ -286,43 +286,45 @@ describe("how project memory is worded and measured", () => {
 
 // --- The top bar -------------------------------------------------------------------------------
 
-describe("Project specs and Project memory on the top bar", () => {
+describe("Specs and Memory on the top bar", () => {
   const bar = (page: ParentNode) => page.querySelector(".command-bar")!;
 
-  it("sit side by side between Team inbox and Project settings, and each opens its dialog", async () => {
+  it("sit side by side between Team inbox and Settings, and each opens its dialog", async () => {
     const host = makeHost();
     const page = await mount(<App link={host.link} />);
     const words = [...bar(page).querySelectorAll("button")].map((one) => one.textContent?.trim());
-    expect(words.slice(words.indexOf("Team inbox"))).toEqual(["Team inbox", "Project specs", "Project memory", "Project settings", "New project", ""]);
-    expect(words).not.toContain("Specs");
-    for (const name of ["Project specs", "Project memory"]) {
+    expect(words.slice(words.indexOf("Team inbox"))).toEqual(["Team inbox", "Specs", "Memory", "Settings", "New project", ""]);
+    expect(words).not.toContain("Project specs");
+    for (const name of ["Specs", "Memory"]) {
       expect(button(bar(page), name)?.className).toBe("quiet-button");
       expect(button(bar(page), name)?.disabled).toBe(false);
     }
 
-    await press(button(bar(page), "Project specs"));
-    expect(page.querySelector("dialog h2")?.textContent).toBe("Project specs of Proj");
+    await press(button(bar(page), "Specs"));
+    expect(page.querySelector("dialog h2")?.textContent).toBe("Specs");
+    expect(page.querySelector(".specs-of")?.textContent).toBe("Proj");
     await press(button(page.querySelector("dialog")!, "Close"));
     expect(page.querySelector("dialog")).toBeNull();
 
     expect(host.searches()).toHaveLength(0);
-    await press(button(bar(page), "Project memory"));
+    await press(button(bar(page), "Memory"));
     const dialog = page.querySelector("dialog")!;
     expect(dialog.getAttribute("aria-labelledby")).toBe("project-memory-title");
-    expect(dialog.querySelector("h2")?.textContent).toBe("Project memory");
+    expect(dialog.querySelector("h2")?.textContent).toBe("Memory");
     expect(heading(dialog)).toBe("Proj · 4 entries");
     expect(handles(dialog)).toEqual(["M-6", "M-4", "M-3", "M-2"]);
     await press(button(dialog, "Close"));
     expect(page.querySelector("dialog")).toBeNull();
   });
 
-  it("keep the bar to one row in a narrow window: the wordmark goes, then a connected machine's words, then Routines' name and its buttons draw closer in two steps, and the project's name is cut short before anything is drawn over", async () => {
+  it("keep the bar on one row with Routines visible down to the desktop minimum of 960px", async () => {
     const page = await mount(<App link={makeHost().link} />);
     expect(bar(page).querySelector(".brand .brand-name")?.textContent).toBe("ConsensFlow");
     const sheet = readFileSync(resolve(dirname(fileURLToPath(import.meta.url)), "../styles/shell.css"), "utf8").replace(/\s+/g, " ");
     expect(sheet).toContain("@media (min-width: 761px) and (max-width: 1500px) { .command-bar { gap: 8px; } .brand-name { display: none; } }");
     expect(sheet).toContain('@media (min-width: 761px) and (max-width: 1320px) { .machine-os, .machine-status[data-tone="ok"] { display: none; } }');
-    expect(sheet).toContain("@media (min-width: 761px) and (max-width: 1180px) { .command-bar { gap: 6px; padding-inline: 12px; } .command-bar > :is(.quiet-button, .primary-button) { padding-inline: 9px; } .bar-routines .icon { display: block; } .bar-routines-name { display: none; } }");
+    expect(sheet).toContain("@media (min-width: 761px) and (max-width: 1180px) { .command-bar { gap: 6px; padding-inline: 12px; } .command-bar > :is(.quiet-button, .primary-button) { padding-inline: 9px; } }");
+    expect(sheet).toContain("@media (min-width: 761px) and (max-width: 959px) { .bar-routines .icon { display: block; } .bar-routines-name { display: none; } }");
     expect(sheet).toContain("@media (min-width: 761px) and (max-width: 1040px) { .command-bar > :is(.quiet-button, .primary-button) { padding-inline: 7px; } }");
     // Cut short, and never to nothing.
     expect(sheet).toMatch(/\.session-id h1 \{[^}]*min-width: 4ch;[^}]*overflow: hidden; text-overflow: ellipsis; \}/);
@@ -331,16 +333,16 @@ describe("Project specs and Project memory on the top bar", () => {
   it("are not to be pressed while no project is shown", async () => {
     const page = await mount(<App link={makeHost({ projects: [] }).link} />);
     expect(page.querySelector(".command-bar h1")?.textContent).toBe("No project");
-    expect(button(bar(page), "Project specs")?.disabled).toBe(true);
-    expect(button(bar(page), "Project memory")?.disabled).toBe(true);
+    expect(button(bar(page), "Specs")?.disabled).toBe(true);
+    expect(button(bar(page), "Memory")?.disabled).toBe(true);
   });
 
   it("open an archived project's memory to be read only", async () => {
     const host = makeHost({ projects: [{ slug: "p", name: "Proj", dir: "/p", description: null, paused: true, archived: true }] });
     const page = await mount(<App link={host.link} />);
-    await press(button(bar(page), "Project memory"));
+    await press(button(bar(page), "Memory"));
     const dialog = page.querySelector("dialog")!;
-    expect(dialog.querySelector("[role='note']")?.textContent).toContain("This project is archived");
+    expect(dialog.querySelector("[role='note']")?.textContent).toContain("This thread is archived");
     expect(handles(dialog)).toHaveLength(4);
     expect(button(dialog, "+ Save entry")).toBeUndefined();
   });
@@ -348,7 +350,7 @@ describe("Project specs and Project memory on the top bar", () => {
 
 // --- Reading -----------------------------------------------------------------------------------
 
-describe("the Project memory dialog, read", () => {
+describe("the Memory dialog, read", () => {
   it("asks for the current entries, as many as the host gives at once, and marks nothing", async () => {
     const host = makeHost();
     const page = await open(host);
@@ -436,7 +438,7 @@ describe("the Project memory dialog, read", () => {
     const host = makeHost();
     host.refuse("memorySearch", "the board is busy");
     const page = await open(host);
-    expect(alerts(page)).toEqual(["Could not read this project's memory: the board is busy"]);
+    expect(alerts(page)).toEqual(["Could not read this thread's memory: the board is busy"]);
     expect(handles(page)).toEqual([]);
     expect(page.querySelector(".project-memory-empty")).toBeNull();
     expect(heading(page)).toBe("Proj");
@@ -469,7 +471,7 @@ describe("the Project memory dialog, read", () => {
 
 // --- Narrowing ---------------------------------------------------------------------------------
 
-describe("the Project memory dialog, narrowed", () => {
+describe("the Memory dialog, narrowed", () => {
   it("searches at Enter at once, and by itself once the typing rests", async () => {
     const host = makeHost();
     const page = await open(host);
@@ -561,7 +563,7 @@ describe("the Project memory dialog, narrowed", () => {
 
 // --- Saving ------------------------------------------------------------------------------------
 
-describe("the Project memory dialog, saving an entry", () => {
+describe("the Memory dialog, saving an entry", () => {
   const openForm = async (host = makeHost()) => {
     const page = await open(host);
     await press(button(page, "+ Save entry"));
@@ -725,7 +727,7 @@ describe("the Project memory dialog, saving an entry", () => {
 
 // --- Withdrawing -------------------------------------------------------------------------------
 
-describe("the Project memory dialog, withdrawing an entry", () => {
+describe("the Memory dialog, withdrawing an entry", () => {
   const withdrawOf = (page: ParentNode, handle: string) => entry(page, handle)!.querySelector<HTMLButtonElement>("button.memory-entry-withdraw");
   const confirmOf = (page: ParentNode, handle: string) => entry(page, handle)!.querySelector<HTMLElement>(".memory-entry-confirm");
 
@@ -808,7 +810,7 @@ describe("an archived project's memory", () => {
   it("is read and searched, with nothing to save or withdraw", async () => {
     const host = makeHost();
     const page = await open(host, { archived: true });
-    expect(page.querySelector("[role='note']")?.textContent).toBe("This project is archived. Its memory is read-only until the project is restored.");
+    expect(page.querySelector("[role='note']")?.textContent).toBe("This thread is archived. Its memory is read-only until the thread is restored.");
     expect(handles(page)).toHaveLength(4);
     expect(button(page, "+ Save entry")).toBeUndefined();
     expect(form(page)).toBeNull();

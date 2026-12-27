@@ -489,7 +489,7 @@ describe("a terminal's card", () => {
         onChanged={nothing}
       />,
     );
-    expect(text(pausedTerm.querySelector(".terminal-off-what"))).toBe("Project paused.");
+    expect(text(pausedTerm.querySelector(".terminal-off-what"))).toBe("Thread paused.");
     expect(texts(pausedTerm, ".terminal-off button")).toEqual([]);
 
     const pausedChief = drawn(
@@ -504,7 +504,7 @@ describe("a terminal's card", () => {
         onChanged={nothing}
       />,
     );
-    expect(text(pausedChief.querySelector(".terminal-off-what"))).toBe("Project paused.");
+    expect(text(pausedChief.querySelector(".terminal-off-what"))).toBe("Thread paused.");
     expect(texts(pausedChief, ".terminal-off button")).toEqual([]);
 
     // Unpaused coordinator without stop or error does not show a stray Start button either.
@@ -632,11 +632,11 @@ describe("what was written to the person", () => {
 describe("a project's menu and its dialogs", () => {
   const project = { slug: "demo", name: "The demo", dir: "/work/demo", description: "what it is for", paused: false };
 
-  it("offers Rename, Description and Project settings, as a menu named for the project", () => {
+  it("offers Rename, Description and Settings, as a menu named for the project", () => {
     const page = drawn(<ProjectMenu name="The demo" at={{ x: 10, y: 20 }} onChoose={nothing} onClose={nothing} />);
     const menu = page.querySelector("[role='menu']");
     expect(menu?.getAttribute("aria-label")).toBe("The demo");
-    expect(texts(page, "[role='menuitem']")).toEqual(["Rename…", "Description…", "Project settings…", "Remove project…"]);
+    expect(texts(page, "[role='menuitem']")).toEqual(["Rename…", "Description…", "Settings…", "Remove project…"]);
   });
 
   it("opens Rename on the name the project has, which may not be left empty", () => {
@@ -666,7 +666,7 @@ describe("a project's menu and its dialogs", () => {
     const members = [member("w1", { args: ["-a", "never"] }), chief(), member("d1", { role: "designer", tier: "standard" }), member("w2", { harness: "pi", model: null, tier: "complex" })];
     const page = drawn(<ProjectSettingsDialog bridge={bridge} board={board(members)} onChanged={nothing} onClose={nothing} />);
     expect(page.querySelector("dialog.dialog-wide")).not.toBeNull();
-    expect(text(page.querySelector("h2"))).toBe("Project settings");
+    expect(text(page.querySelector("h2"))).toBe("Thread settings");
     expect(texts(page, "legend")).toEqual(["Leadership", "Team slots"]);
     // Only Chief and Counsels live in Leadership; all seven taking roles live in the one tier table.
     expect([...page.querySelectorAll(".leader-card")].map((one) => one.getAttribute("data-member"))).toEqual(["chief"]);

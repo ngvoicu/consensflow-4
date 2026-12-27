@@ -30,10 +30,10 @@ export interface ProjectMenuItem<A extends string = ProjectAction> {
   separate?: boolean;
 }
 
-const DEFAULT_ITEMS: readonly ProjectMenuItem[] = [
+export const LEGACY_PROJECT_ITEMS: readonly ProjectMenuItem[] = [
   { action: "rename", label: "Rename…" },
   { action: "describe", label: "Description…" },
-  { action: "settings", label: "Project settings…" },
+  { action: "settings", label: "Settings…" },
   { action: "remove", label: "Remove project…", danger: true },
 ];
 
@@ -45,7 +45,7 @@ const DEFAULT_ITEMS: readonly ProjectMenuItem[] = [
 export function ProjectMenu<A extends string = ProjectAction>({
   name,
   at,
-  items = DEFAULT_ITEMS as readonly ProjectMenuItem<A>[],
+  items = LEGACY_PROJECT_ITEMS as readonly ProjectMenuItem<A>[],
   onChoose,
   onClose,
 }: {

@@ -33,12 +33,12 @@ export function useProjectMenu({
     if (!menu) return null;
     if (menu.kind === "thread") return threadMenu(projects ?? [], menu.slug, can);
     const parent = parentOf(menu.parentKey);
-    return parent ? parentMenu(parent, menu.section, can) : null;
+    return parent ? parentMenu(projects ?? [], parent, menu.section, can) : null;
   };
 
   const chooseOnParent = (parent: ParentProject, section: ParentSection, action: ProjectAction) => {
     const { open } = selectParentThreads(parent.threads);
-    const source = open.find((one) => one.slug === shown.project) ?? open[0] ?? parent.threads[0];
+    const source = shown.preferredThread(open) ?? parent.threads[0];
     if (!source) return;
     const from = { fromMenu: true, parentKey: parent.key, parentSection: section };
     const move = (act: "close" | "archive" | "restore") => {
@@ -57,7 +57,7 @@ export function useProjectMenu({
       case "restoreParent":
         return move("restore");
       case "removeParent":
-        return setDialog({ kind: "remove", slug: source.slug, parentName: parent.name, targets: parent.threads.map((one) => ({ ...one })), ...from });
+        return overlays.openRemove(source.slug, from, { parent });
       default:
         return;
     }
@@ -65,8 +65,6 @@ export function useProjectMenu({
 
   const chooseOnThread = (slug: string, action: ProjectAction) => {
     switch (action) {
-      case "newThread":
-        return setDialog({ kind: "thread", mode: "new", sourceSlug: slug, fromMenu: true });
       case "fork":
         return setDialog({ kind: "thread", mode: "fork", sourceSlug: slug, fromMenu: true });
       case "close":
@@ -83,7 +81,7 @@ export function useProjectMenu({
       case "describe":
         return setDialog({ kind: action, slug, fromMenu: true });
       case "remove":
-        return overlays.openRemove(slug, true);
+        return overlays.openRemove(slug, { fromMenu: true });
       default:
         return;
     }

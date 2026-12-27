@@ -324,7 +324,7 @@ describe("Settings → Default Counsel & Consensus", () => {
     const host = makeHost();
     const page = await settings(host, "defaultCounsel");
     const panel = page.querySelector<HTMLElement>("#settings-panel-defaultCounsel")!;
-    expect(panel.textContent).toContain("Pre-fills New project, and can be applied to missing seats in Project settings. Saving never changes existing projects.");
+    expect(panel.textContent).toContain("Pre-fills New project, and can be applied to missing seats in Thread settings. Saving never changes existing projects.");
     expect(button(panel, "Save").disabled).toBe(true);
 
     await press(panel, "Hire Counsel");
@@ -438,7 +438,7 @@ describe("New project with Consensus", () => {
   });
 });
 
-describe("Project settings with Consensus", () => {
+describe("Thread settings with Consensus", () => {
   const open = (host: ReturnType<typeof makeHost>, view: BoardView, onChanged = () => undefined) =>
     mount(<ProjectSettingsDialog bridge={host.bridge} board={view} onChanged={onChanged} onClose={() => undefined} />);
 
@@ -530,7 +530,7 @@ describe("Project settings with Consensus", () => {
   });
 });
 
-describe("Project settings → Leadership → Apply default", () => {
+describe("Thread settings → Leadership → Apply default", () => {
   const APPLY = "Apply default Counsel & Consensus";
   const show = (host: ReturnType<typeof makeHost>, view: BoardView, onChanged: () => void = () => undefined) =>
     mount(<ProjectSettingsDialog bridge={host.bridge} board={view} onChanged={onChanged} onClose={() => undefined} />);
@@ -543,7 +543,7 @@ describe("Project settings → Leadership → Apply default", () => {
     const host = makeHost({ counsel: SAVED });
     const onChanged = vi.fn();
     const page = await show(host, board(), onChanged);
-    expect(summary(page)).toBe("This project lacks 2 Counsels and the Consensus Coordinator of this host's default Counsel & Consensus.");
+    expect(summary(page)).toBe("This thread lacks 2 Counsels and the Consensus Coordinator of this host's default Counsel & Consensus.");
     expect(button(page, APPLY).title).toContain("@coordinator (Pi · openai/luna · high · args: --calm), @ada (Pi · openai/luna · high), @bob");
     // No one's private session is brought into a group by it, so there is nothing to disclose yet.
     expect(page.querySelector('[role="note"]')).toBeNull();
@@ -565,7 +565,7 @@ describe("Project settings → Leadership → Apply default", () => {
   it("adds a whole default of five Counsels and their Coordinator, each once", async () => {
     const host = makeHost({ counsel: FULL });
     const page = await show(host, board());
-    expect(summary(page)).toBe("This project lacks 5 Counsels and the Consensus Coordinator of this host's default Counsel & Consensus.");
+    expect(summary(page)).toBe("This thread lacks 5 Counsels and the Consensus Coordinator of this host's default Counsel & Consensus.");
     await press(page, APPLY);
     expect(host.sent("memberAdd").map((one) => [one.name, one.in_consensus ?? false])).toEqual([
       ["coordinator", false],
@@ -581,7 +581,7 @@ describe("Project settings → Leadership → Apply default", () => {
   it("adds only what is missing, includes the Counsels there once the group is, and discloses that before", async () => {
     const host = makeHost({ counsel: SAVED });
     const page = await show(host, board(member("own"), member("bob")));
-    expect(summary(page)).toBe("This project lacks 1 Counsel and the Consensus Coordinator of this host's default Counsel & Consensus. Applying it also includes @own in Consensus.");
+    expect(summary(page)).toBe("This thread lacks 1 Counsel and the Consensus Coordinator of this host's default Counsel & Consensus. Applying it also includes @own in Consensus.");
     expect(page.querySelector('[role="note"]')?.textContent).toContain(CONSENSUS_PRIVACY);
     await press(page, APPLY);
     // bob is saved as private, and stays so.
@@ -592,7 +592,7 @@ describe("Project settings → Leadership → Apply default", () => {
   it("discloses Counsels still marked from a Coordinator removed before, and does not mark them again", async () => {
     const host = makeHost({ counsel: SAVED });
     const page = await show(host, board(member("ada", { inConsensus: true }), member("bob")));
-    expect(summary(page)).toBe("This project lacks the Consensus Coordinator of this host's default Counsel & Consensus. Applying it also includes @ada in Consensus.");
+    expect(summary(page)).toBe("This thread lacks the Consensus Coordinator of this host's default Counsel & Consensus. Applying it also includes @ada in Consensus.");
     expect(page.querySelector('[role="note"]')?.textContent).toContain(CONSENSUS_PRIVACY);
     await press(page, APPLY);
     expect(changes(host)).toEqual([["memberAdd", "coordinator"]]);
@@ -658,7 +658,7 @@ describe("Project settings → Leadership → Apply default", () => {
     expect(button(taken, APPLY).disabled).toBe(true);
     for (const counsel of [null, { coordinator: null, counsels: [] }]) {
       const none = await show(makeHost({ counsel }), board());
-      expect(summary(none)).toBe("No default Counsel & Consensus saved in Settings yet.");
+      expect(summary(none)).toBe("No default Counsel & Consensus saved in App settings yet.");
       expect(button(none, APPLY).disabled).toBe(true);
     }
   });

@@ -16,7 +16,7 @@ import {
   TeamInboxDialog,
   ThreadDialog,
 } from "../ProjectDialogs";
-import { hasSiblingThreads, projectSaid, selectParentThreads } from "../projectForms";
+import { projectSaid, selectParentThreads } from "../projectForms";
 import type { Host } from "./useHost";
 import type { Overlays, WindowDialog } from "./useOverlays";
 import type { ShownProject } from "./useShownProject";
@@ -62,6 +62,14 @@ export function ProjectDialog({
     return of.workspace === undefined ? [of] : selectParentThreads(list ?? [], { workspaceId: of.workspace.id }).open;
   }, [of, list]);
 
+  const active = () => overlays.dialogNow.current === dialog && host.isSessionCurrent();
+  const onStarted = (started: ProjectView, words: string) => {
+    if (!active()) return;
+    if (dialog.kind === "thread") unfoldFor(started);
+    shown.started(started.slug);
+    onSaid(words);
+  };
+
   // On a project of the list, or to start one.
   switch (dialog.kind) {
     case "rename":
@@ -69,8 +77,9 @@ export function ProjectDialog({
         <RenameDialog
           bridge={bridge}
           project={of}
+          projects={projects}
           workspace={Boolean(dialog.workspace)}
-          isThread={!dialog.workspace && host.can.threads && hasSiblingThreads(projects, of)}
+          isThread={!dialog.workspace && host.can.threads}
           onSaid={onSaid}
           onClose={onClose}
         />
@@ -84,22 +93,25 @@ export function ProjectDialog({
           mode={dialog.mode}
           source={of}
           sources={sources}
-          onStarted={(started, words) => {
-            unfoldFor(started);
-            shown.started(started.slug);
-            onSaid(words);
-          }}
+          onStarted={onStarted}
           onClose={onClose}
         />
       ) : null;
     case "remove":
       return dialog.targets.length > 0 ? (
         <RemoveProjectDialog
-          key={dialog.targets.map((one) => one.slug).join("\0")}
+          key={[dialog.sessionScope, ...dialog.targets.map((one) => `${one.workspace?.id}:${one.slug}`)].join("\0")}
           bridge={bridge}
+          session={{
+            scope: host.sessionScope,
+            hasShell: host.hasShell,
+            connectionGen: host.connectionGen,
+            active: () => host.sessionScope === dialog.sessionScope && active(),
+          }}
           targets={dialog.targets}
           parentName={dialog.parentName}
           projects={projects}
+          canThreads={host.can.threads}
           canNativeSpecs={host.can.nativeSpecs}
           onBusyChange={overlays.setRemoving}
           onRemoved={(words, removedSlugs) => {
@@ -122,10 +134,7 @@ export function ProjectDialog({
           isRemote={host.isRemote}
           hostLabel={host.label}
           canContinueSessionId={host.can.continueSessionId}
-          onStarted={(started, words) => {
-            shown.started(started.slug);
-            onSaid(words);
-          }}
+          onStarted={onStarted}
           onClose={onClose}
         />
       );
@@ -144,11 +153,12 @@ export function ProjectDialog({
           bridge={bridge}
           board={board}
           projects={projects}
+          canThreads={host.can.threads}
           host={host.info}
           hostLabel={host.label}
           canContinueSessionId={host.can.continueSessionId}
           onChanged={onChanged}
-          onRemove={() => overlays.openRemove(project.slug, false, project)}
+          onRemove={() => overlays.openRemove(project.slug, { fromMenu: dialog.fromMenu }, { boardProject: project })}
           onRenamed={(from, to) => workspace.renamed(project.slug, from, to)}
           onClose={onClose}
         />

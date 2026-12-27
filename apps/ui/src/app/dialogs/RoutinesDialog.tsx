@@ -23,10 +23,10 @@ type View =
 const LIST: View = { at: "list" };
 
 /** The project's routines may run by themselves, be run now, and be changed, or not; and why, for the person. */
-function projectSays({ archived, closed, paused }: ProjectView): string | null {
-  if (archived) return "This project is archived. Its routines wait and are only shown until the project is restored.";
-  if (closed) return "This project is closed. Its routines wait until you resume it.";
-  return paused ? "This project is paused. Its routines still run, and start only the Counsels they need." : null;
+function threadSays({ archived, closed, paused }: ProjectView): string | null {
+  if (archived) return "This thread is archived. Its routines are on hold and read-only until you restore the thread.";
+  if (closed) return "This thread is closed. Its routines wait until you resume it.";
+  return paused ? "This thread is paused. Its routines still run, and start only the Counsels they need." : null;
 }
 
 function RoutineItem({
@@ -93,7 +93,7 @@ function RoutineItem({
     else setRefused(answer.why);
   };
 
-  const whyNotNow = archived ? "The project is archived" : closed ? "The project is closed: resume it first" : running ? "It is running now" : null;
+  const whyNotNow = archived ? "The thread is archived" : closed ? "The thread is closed. Resume it first." : running ? "It is running now" : null;
   return (
     <li
       className="routine"
@@ -140,7 +140,7 @@ function RoutineItem({
         ) : !routine.enabled ? (
           <span>Off: runs only when you press Run now</span>
         ) : archived || closed ? (
-          <span>Waits for the project</span>
+          <span>Waits for the thread</span>
         ) : nextRunAtMs !== undefined ? (
           <span>
             Next: <strong>{nextRunWords(nextRunAtMs, routine.schedule.timezone)}</strong>
@@ -240,7 +240,7 @@ export function RoutinesDialog({
 }: {
   bridge: Bridge;
   project: ProjectView;
-  /** Full project list so multi-thread projects read as "Project / Thread". */
+  /** Full project list to distinguish projects that share a folder. */
   projects?: readonly ProjectView[] | undefined;
   members: readonly MemberView[];
   /** The board's change count: what is shown is read again as the host changes it. */
@@ -283,7 +283,7 @@ export function RoutinesDialog({
   const titles = { list: "Routines", form: view.at === "form" && view.routine ? "Edit routine" : "New routine", runs: "Routine history", report: "Routine report" };
   const back = view.at === "runs" ? LIST : view.at === "report" ? view.back : null;
   const history = view.at === "runs" ? view : back?.at === "runs" ? back : null;
-  const says = projectSays(project);
+  const says = threadSays(project);
   const projectLabel = projectSaid(projects, project);
 
   return (
@@ -370,14 +370,14 @@ export function RoutinesDialog({
                     ) : null}
                     {problem ? (
                       <p className="dialog-refusal" role="alert">
-                        Could not read this project's routines: {problem}
+                        Could not read this thread's routines: {problem}
                       </p>
                     ) : null}
                     {routines === null ? (
                       problem ? null : <p className="routines-empty">Reading…</p>
                     ) : routines.length === 0 ? (
                       <p className="routines-empty">
-                        {regular.length > 0 ? "No routines yet." : "A routine asks a Counsel, and this project has none. Add one in Project settings."}
+                        {regular.length > 0 ? "No routines yet." : "A routine asks a Counsel, and this thread has none. Add one in Thread settings."}
                       </p>
                     ) : (
                       <ul className="routine-list" aria-label="Routines">

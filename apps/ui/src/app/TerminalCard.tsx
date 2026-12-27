@@ -11,7 +11,7 @@ import { HistoryDialog, SwitchDialog } from "./ProjectDialogs";
 import { RecoveryActions, type RecoveryContext } from "./RecoveryActions";
 import { effectiveRole, outlivesTasks, takesTasks } from "./roles";
 import {
-  asTerminal, blockedTimingWords, heldBesideLink, limitPlain, limitWords, linkNeedsAttention, memberLine, memberNow, type MoveWords,
+  asTerminal, blockedTimingWords, heldBesideLink, holdWords, limitPlain, limitWords, linkNeedsAttention, memberLine, memberNow, type MoveWords,
   notRunningWords, pendingSwitchWords, restartPending, runsNow, SWITCH_NOW_CONSEQUENCES, switchOutcomeWords, taskTerminalSlots,
   type TerminalSlot, terminalTitle, unsaid,
 } from "./words";
@@ -64,6 +64,7 @@ export function TerminalCard({
   bridge,
   project,
   paused = false,
+  closed = false,
   archived = false,
   member: whole,
   counsels,
@@ -84,6 +85,7 @@ export function TerminalCard({
   bridge: Bridge;
   project: string;
   paused?: boolean | undefined;
+  closed?: boolean | undefined;
   /** Archived, and so paused: restored (to closed) before it is resumed. */
   archived?: boolean | undefined;
   member: MemberView;
@@ -144,7 +146,7 @@ export function TerminalCard({
     </span>
   ));
   // A card shows one task, but Start acts on all of the member's tasks.
-  const [what, why] = notRunningWords(member, paused, whole, archived);
+  const [what, why] = notRunningWords(member, paused, whole, { archived, closed });
   const canStart =
     !memberBlocked && whole.availability.state !== "stopping" && !paused &&
     !member.running &&
@@ -361,7 +363,7 @@ export function TerminalCard({
           {runsNow(member) ? <span className="terminal-meta">{memberLine(member)}</span> : null}
           {collapsed ? null : links}
           {limit?.kind === "rate" ? <LimitLines words={limit} className="terminal-limit" /> : null}
-          {held && (member.running || (now.links && member.paneId)) ? <span className="terminal-note">Held: {held}</span> : null}
+          {held && (member.running || (now.links && member.paneId)) ? <span className="terminal-note">Held: {holdWords(held)}</span> : null}
           <MemberNote member={member} />
           {notSentNow ? (
             <span className="terminal-note" data-tone="bad">

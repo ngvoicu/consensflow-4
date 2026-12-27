@@ -401,24 +401,24 @@ describe("parent projects and threads helpers", () => {
     expect(threadName(legacyA)).toBe("Legacy A");
   });
 
-  it("formats Project / Thread for multi-thread parents and appends slug only when another parent shares the folder", () => {
+  it("formats Project / Thread for every workspace and appends slug only when another parent shares the folder", () => {
     const soloFolder = [pantryMain, pantryBilling, ledgerSolo];
     expect(hasSiblingThreads(soloFolder, pantryMain)).toBe(true);
     expect(hasSiblingThreads(soloFolder, ledgerSolo)).toBe(false);
     expect(parentPeersInFolder(soloFolder, pantryMain)).toEqual([]);
-    expect(projectTitle(soloFolder, pantryMain)).toBe("Pantry / Main");
-    expect(projectTitle(soloFolder, pantryBilling)).toBe("Pantry / Billing");
-    expect(projectTitle(soloFolder, ledgerSolo)).toBe("Ledger");
+    expect(projectTitle(pantryMain)).toBe("Pantry / Main");
+    expect(projectTitle(pantryBilling)).toBe("Pantry / Billing");
+    expect(projectTitle(ledgerSolo)).toBe("Ledger / Main");
     expect(projectSaid(soloFolder, pantryMain)).toBe("Pantry / Main");
     expect(projectSaid(soloFolder, pantryBilling)).toBe("Pantry / Billing");
-    expect(projectSaid(soloFolder, ledgerSolo)).toBe("Ledger");
+    expect(projectSaid(soloFolder, ledgerSolo)).toBe("Ledger / Main");
 
     // Another parent sharing /work/pantry triggers the slug suffix, while sibling threads alone never do.
     const withOtherParent = [...soloFolder, kitchenOtherParent];
     expect(parentPeersInFolder(withOtherParent, pantryMain).map((one) => one.slug)).toEqual(["kitchen"]);
     expect(projectSaid(withOtherParent, pantryMain)).toBe("Pantry / Main (pantry)");
     expect(projectSaid(withOtherParent, pantryBilling)).toBe("Pantry / Billing (pantry-billing)");
-    expect(projectSaid(withOtherParent, kitchenOtherParent)).toBe("Kitchen (kitchen)");
+    expect(projectSaid(withOtherParent, kitchenOtherParent)).toBe("Kitchen / Main (kitchen)");
 
     expect(parentsNamed(parentsOf(withOtherParent))).toBe("Pantry (2 threads), Ledger (ledger) and Kitchen (kitchen)");
   });
@@ -440,11 +440,11 @@ describe("parent projects and threads helpers", () => {
   it("preserves parent workspace name when a sole remaining thread has a different name from its workspace", () => {
     const soleDiff = [pantryBilling, ledgerSolo];
     expect(hasSiblingThreads(soleDiff, pantryBilling)).toBe(false);
-    expect(projectTitle(soleDiff, pantryBilling)).toBe("Pantry / Billing");
+    expect(projectTitle(pantryBilling)).toBe("Pantry / Billing");
     expect(projectSaid(soleDiff, pantryBilling)).toBe("Pantry / Billing");
-    // Sole thread matching its workspace name stays plain.
-    expect(projectTitle(soleDiff, ledgerSolo)).toBe("Ledger");
-    expect(projectSaid(soleDiff, ledgerSolo)).toBe("Ledger");
+    // The default thread keeps its Main label.
+    expect(projectTitle(ledgerSolo)).toBe("Ledger / Main");
+    expect(projectSaid(soleDiff, ledgerSolo)).toBe("Ledger / Main");
     // Slug suffix still appears when another parent shares the folder.
     expect(projectSaid([...soleDiff, kitchenOtherParent], pantryBilling)).toBe("Pantry / Billing (pantry-billing)");
   });

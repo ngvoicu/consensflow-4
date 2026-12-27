@@ -206,7 +206,7 @@ export function AppSettingsDialog({
     <Dialog kind="app-settings" labelledBy="app-settings-title" onClose={onClose} mayClose={mayClose}>
       <header className="settings-head">
         <div className="settings-head-title">
-          <h2 id="app-settings-title">Settings</h2>
+          <h2 id="app-settings-title">App settings</h2>
           <span className="settings-host" data-remote={isRemote ? "true" : undefined} title="These settings are kept on this host">
             Host: {hostLabel}
           </span>
@@ -231,7 +231,7 @@ export function AppSettingsDialog({
       {leaving === "wait" && pending ? (
         <div className="settings-leave" data-saving="true" role="status">
           <span>
-            Saving the {listed(saving.map((one) => one.title.toLowerCase()))}… Settings closes as soon as the host has answered.
+            Saving the {listed(saving.map((one) => one.title.toLowerCase()))}… App settings closes as soon as the host has answered.
           </span>
         </div>
       ) : leaving === "ask" && unsaved > 0 && !pending ? (
@@ -275,7 +275,7 @@ export function AppSettingsDialog({
         </div>
       ) : null}
 
-      <div className="settings-tabs" role="tablist" aria-label="Settings sections" ref={tabs} onKeyDown={tabKey}>
+      <div className="settings-tabs" role="tablist" aria-label="App settings sections" ref={tabs} onKeyDown={tabKey}>
         {SECTIONS.map((one) => (
           <button
             key={one.id}

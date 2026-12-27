@@ -271,16 +271,16 @@ describe("the words of a routine", () => {
 describe("the bar's Routines button", () => {
   const names = () => all<HTMLButtonElement>(".command-bar > button").map((each) => each.getAttribute("aria-label") ?? each.textContent);
 
-  it("stands between Project memory and Project settings, only where the host keeps routines", async () => {
+  it("stands between Memory and Settings, only where the host keeps routines", async () => {
     await mount(<App link={host().link} />);
     const at = names().indexOf("Routines");
-    expect(names().slice(at - 1, at + 2)).toEqual(["Project memory", "Routines", "Project settings"]);
+    expect(names().slice(at - 1, at + 2)).toEqual(["Memory", "Routines", "Settings"]);
     expect(button("Routines")?.title).toBe("Routines");
     act(() => root?.unmount());
     root = null;
     document.body.replaceChildren();
     await mount(<App link={host({ capabilities: [] }).link} />);
-    expect(names()).toContain("Project memory");
+    expect(names()).toContain("Memory");
     expect(one(".bar-routines")).toBeNull();
   });
 
@@ -380,9 +380,9 @@ describe("the list of routines", () => {
       document.body.replaceChildren();
       return drawn;
     };
-    expect(await seen({})).toEqual({ note: "This project is paused. Its routines still run, and start only the Counsels they need.", run: false, edit: true, add: true });
-    expect(await seen({ closed: true })).toEqual({ note: "This project is closed. Its routines wait until you resume it.", run: true, edit: true, add: true });
-    expect(await seen({ closed: true, archived: true })).toEqual({ note: "This project is archived. Its routines wait and are only shown until the project is restored.", run: true, edit: false, add: false });
+    expect(await seen({})).toEqual({ note: "This thread is paused. Its routines still run, and start only the Counsels they need.", run: false, edit: true, add: true });
+    expect(await seen({ closed: true })).toEqual({ note: "This thread is closed. Its routines wait until you resume it.", run: true, edit: true, add: true });
+    expect(await seen({ closed: true, archived: true })).toEqual({ note: "This thread is archived. Its routines are on hold and read-only until you restore the thread.", run: true, edit: false, add: false });
   });
 });
 
@@ -415,7 +415,7 @@ describe("the form of a routine", () => {
     await press(checkbox("@c1"));
     await press(checkbox("@c2"));
     expect(checkbox(COORDINATE).disabled).toBe(true);
-    expect(text()).toContain("This project has no Consensus Coordinator. Add one in Project settings.");
+    expect(text()).toContain("This thread has no Consensus Coordinator. Add one in Thread settings.");
   });
 
   it("is saved once nothing is missing, and shown in the list", async () => {
@@ -490,7 +490,7 @@ describe("the form of a routine", () => {
   });
 
   it.each([
-    { left: "whose Coordinator is gone", members: [member("c1"), member("c2")], why: "This project has no Consensus Coordinator. Add one in Project settings." },
+    { left: "whose Coordinator is gone", members: [member("c1"), member("c2")], why: "This thread has no Consensus Coordinator. Add one in Thread settings." },
     { left: "with one Counsel left", members: [COORDINATOR, member("c1")], why: "Choose at least two Counsels to have their reports brought together." },
   ])("warns that saving a coordinated routine $left turns coordination off", async ({ members, why }) => {
     const at = host({ members, routines: [routine(1, { routine: spec({ members: ["c1", "c2"], coordinated: true }) })] });

@@ -57,6 +57,7 @@ export function WorkspaceColumns({
       ...terminals,
       project: board.project.slug,
       paused: board.project.paused,
+      closed: board.project.closed,
       archived: Boolean(board.project.archived),
       counsels,
       collapsed: col.collapsed,

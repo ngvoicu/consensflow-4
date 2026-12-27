@@ -100,6 +100,7 @@ export function TerminalsColumn({
             bridge={bridge}
             project={board.project.slug}
             paused={board.project.paused}
+            closed={board.project.closed}
             archived={Boolean(board.project.archived)}
             member={member}
             counsels={counsels}

@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import type { ProjectView } from "../../bindings/ProjectView";
-import { hasSiblingThreads, parentsOf, type ProjectGroups, projectGroup, selectParentThreads } from "../projectForms";
+import { parentsOf, type ProjectGroups, projectGroup, selectParentThreads } from "../projectForms";
+import type { ParentButton } from "../ProjectsSidebar";
 import { useRailPeek } from "../useRailPeek";
 import type { Host } from "./useHost";
 import type { ParentSection } from "./useOverlays";
@@ -13,7 +14,7 @@ type FocusMove =
 const cardOf = (slug: string) => `.project[data-slug="${CSS.escape(slug)}"]`;
 
 function parentHeadOf(parentKey: string, section?: ParentSection): string {
-  const base = `.project-parent[data-parent="${CSS.escape(parentKey)}"] .project-parent-toggle`;
+  const base = `.project-parent[data-parent="${CSS.escape(parentKey)}"] .project-parent-head`;
   if (section === "archived") return `.project-group[data-group="archived"] ${base}`;
   if (section === "open") return `.project-group:not([data-group="archived"]) ${base}`;
   return base;
@@ -49,7 +50,12 @@ export function useProjectsList({
   /** The keyboard, to `selector` in the list of projects: to the rail's arrow while the list is folded away. */
   const focus = (selector: string) => document.querySelector<HTMLElement>(folded && !peek.open ? ".sidebar .fold-icon" : selector)?.focus();
   const focusProject = (slug: string) => focus(`${cardOf(slug)} .project-select`);
-  const focusParent = (parentKey: string, section?: ParentSection) => focus(parentHeadOf(parentKey, section));
+  // Restore the invoking control after a move. An archived parent has no New thread button.
+  const parentButton = useRef<ParentButton>("select");
+  const focusParent = (parentKey: string, section?: ParentSection) => {
+    const button = section === "archived" && parentButton.current === "add" ? "select" : parentButton.current;
+    focus(`${parentHeadOf(parentKey, section)} .project-parent-${button}`);
+  };
 
   // Once the list shows a card or parent moved to its new group, the keyboard that was on it follows:
   // to the card/head, or to the fold it went under. A closed thread may remain visible inside its
@@ -86,10 +92,10 @@ export function useProjectsList({
     }
     if (toArchiveFold) {
       focus(".projects-archive-toggle");
-    } else if (can.threads && hasSiblingThreads(projects, one) && one.workspace !== undefined && foldedParents.has(String(one.workspace.id))) {
+    } else if (can.threads && one.workspace !== undefined && foldedParents.has(String(one.workspace.id))) {
       const { id } = one.workspace;
       const group = moved.to === "archived" ? "archived" : selectParentThreads(projects, { tellsClosed: can.routines, workspaceId: id }).openGroup;
-      focus(`.project-group[data-group="${group}"] ${parentHeadOf(`ws:${id}`)}`);
+      focus(`.project-group[data-group="${group}"] ${parentHeadOf(`ws:${id}`)} .project-parent-select`);
     } else {
       focusProject(moved.slug);
     }
@@ -103,6 +109,9 @@ export function useProjectsList({
     setArchivedOpen,
     focusProject,
     focusParent,
+    rememberParentButton: (button: ParentButton) => {
+      parentButton.current = button;
+    },
     /** The move of a project's card, where the keyboard is on it: `null` where there is none to follow. */
     moveOfProject: (slug: string, to: keyof ProjectGroups): FocusMove | null =>
       document.querySelector(cardOf(slug))?.contains(document.activeElement) ? { kind: "project", slug, to } : null,
@@ -120,6 +129,7 @@ export function useProjectsList({
     },
     reset: () => {
       setArchivedOpen(false);
+      parentButton.current = "select";
       following.current = null;
     },
   };

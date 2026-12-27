@@ -2,12 +2,12 @@ import { useRef, useState } from "react";
 import type { ProjectView } from "../../bindings/ProjectView";
 import { useLatest } from "../hooks";
 import type { SettingsSection, ThreadMode } from "../ProjectDialogs";
-import { parentsOf } from "../projectForms";
+import { type ParentProject, parentsOf } from "../projectForms";
 
 /** Where a parent project's head is in the list: a parent with threads open and archived has one in each. */
 export type ParentSection = "open" | "archived";
 
-/** What a dialog was opened from, for the keyboard to go back to: a menu of the list, of a thread or of a parent project. */
+/** Return the keyboard to the invoking sidebar control after a menu action or the New thread shortcut. */
 interface FromMenu {
   fromMenu: boolean;
   parentKey?: string;
@@ -31,7 +31,7 @@ export type WindowDialog =
   | ({ kind: "rename"; slug: string; workspace?: boolean } & FromMenu)
   | { kind: "describe"; slug: string; fromMenu: boolean }
   /** `targets` are kept as they were when it opened: the live list shrinks as each thread is removed. */
-  | ({ kind: "remove"; slug: string; parentName?: string; targets: ProjectView[] } & FromMenu)
+  | ({ kind: "remove"; sessionScope: string; slug: string; parentName?: string; targets: ProjectView[] } & FromMenu)
   | ({ kind: "thread"; mode: ThreadMode; sourceSlug: string } & FromMenu);
 
 /** Open context menu on either a project/thread row or a multi-thread parent head. */
@@ -68,12 +68,26 @@ function dialogOfProject(dialog: WindowDialog, slug: string): boolean {
 export type Overlays = ReturnType<typeof useOverlays>;
 
 /** What is open over the window: one dialog, and the menu of the list on the left. */
-export function useOverlays(projects: readonly ProjectView[] | null) {
+export function useOverlays(projects: readonly ProjectView[] | null, sessionScope: string, onSaid: (words: string) => void) {
+  const [scope, setScope] = useState(sessionScope);
   const [dialog, setDialog] = useState<WindowDialog | null>(null);
   const dialogNow = useLatest(dialog);
   // Whether the Remove dialog is exporting or removing: it stays through what the live list tells meanwhile.
   const removing = useRef(false);
   const [menu, setMenu] = useState<OpenMenu | null>(null);
+
+  const reset = () => {
+    removing.current = false;
+    setDialog(null);
+    setMenu(null);
+  };
+  // A direct change of host identity bypasses machineSwitch. Drop its overlays before rendering
+  // any children on the new host, even if a slug or workspace ID is reused there.
+  if (scope !== sessionScope) {
+    setScope(sessionScope);
+    if (dialog?.kind === "remove") onSaid("Removal stopped because the host changed. Check the original host before trying again.");
+    reset();
+  }
 
   return {
     dialog,
@@ -84,10 +98,16 @@ export function useOverlays(projects: readonly ProjectView[] | null) {
     setRemoving: (busy: boolean) => {
       removing.current = busy;
     },
-    /** Opens the Remove dialog on one thread, or project, as it now is. `fallback`: where the list does not name it. */
-    openRemove: (slug: string, fromMenu: boolean, fallback?: ProjectView) => {
-      const target = projects?.find((one) => one.slug === slug) ?? fallback;
-      if (target) setDialog({ kind: "remove", slug, fromMenu, targets: [{ ...target }] });
+    /** Keep the originating workspace with each slug, including when opened from the shown board. */
+    openRemove: (slug: string, from: FromMenu, source?: { parent?: ParentProject; boardProject?: ProjectView }) => {
+      const target = source?.boardProject ?? projects?.find((one) => one.slug === slug);
+      if (!target) return;
+      const parent = source?.parent;
+      const targets = (parent?.threads ?? [target]).map((one) => ({
+        ...one,
+        ...(one.workspace && { workspace: { ...one.workspace } }),
+      }));
+      setDialog({ kind: "remove", sessionScope, slug, targets, ...(parent && { parentName: parent.name }), ...from });
     },
     /** Shuts `opened`, and answers whether it was still the one open: what it says late shuts no other. */
     shut: (opened: WindowDialog): boolean => {
@@ -119,10 +139,6 @@ export function useOverlays(projects: readonly ProjectView[] | null) {
             : parentsOf(list).some((one) => one.key === was.parentKey);
         return there ? was : null;
       }),
-    reset: () => {
-      removing.current = false;
-      setDialog(null);
-      setMenu(null);
-    },
+    reset,
   };
 }
