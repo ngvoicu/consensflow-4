@@ -3,7 +3,7 @@
 //!
 //! `server.rs` shares ONE `Arc<BrowserService>` with `BoardRuntime`, delegates
 //! `HostRequest::BrowserAuth*` and `HostRequest::BrowserViewer*` (with owner-scoped
-//! [`ViewerOwner`] frame delivery and disconnect cleanup) directly here, and `board/dispatch.rs`
+//! [`ViewerOwner`] frame delivery and disconnect cleanup) directly here, and `board/dispatch`
 //! delegates `BoardCall::BrowserRun` and `BoardCall::BrowserDiagnose` (completely off `self.turn`)
 //! to [`BoardRuntime::handle_browser_call`].
 

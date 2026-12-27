@@ -1,7 +1,7 @@
 //! Native Specs `BoardCall::NativeSpec*` handler seam (`[NS-01]..[NS-04]` — Stream B seam).
 //!
-//! `board/dispatch.rs` delegates every `BoardCall::NativeSpec*` variant here so Stream B owns
-//! all Native Specs host logic without touching `dispatch.rs` or Stream A files.
+//! `board/dispatch` delegates every `BoardCall::NativeSpec*` variant here so Stream B owns
+//! all Native Specs host logic without touching `dispatch` or Stream A files.
 
 use cf_engine::{BoardError, Caller, NativeSpecCreateInput, NativeSpecUpdateInput};
 use cf_ledger::Project;
@@ -11,7 +11,7 @@ use cf_proto::{BoardCall, BoardReply};
 use super::BoardRuntime;
 
 impl BoardRuntime {
-    /// Handles all `BoardCall::NativeSpec*` calls delegated from `board/dispatch.rs`.
+    /// Handles all `BoardCall::NativeSpec*` calls delegated from `board/dispatch`.
     pub(crate) fn handle_native_spec(
         &self,
         caller: &Caller,
