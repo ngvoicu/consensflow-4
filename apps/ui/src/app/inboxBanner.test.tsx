@@ -48,7 +48,7 @@ const message = (id: string, over: Partial<MessageView> = {}): MessageView => ({
 });
 
 /** A Counsel draft to the Chief, held for the person's approval. */
-const draft = (id: string): MessageView => message(id, { from: "counsel", fromRole: "counsel", to: "chief", taskId: null, withheld: "pending" });
+const draft = (id: string): MessageView => message(id, { from: "counsel", fromRole: "counsel", to: "chief", taskId: null, withheld: "pending", revision: 0 });
 
 const board = (of: ProjectView, unreadForYou = 0, pendingApprovals: MessageView[] = [], change = 1): BoardView => ({
   project: of,
@@ -60,45 +60,40 @@ const board = (of: ProjectView, unreadForYou = 0, pendingApprovals: MessageView[
   change,
 });
 
-const CONNECTED: LinkState = { kind: "connected", hostVersion: "4.0.0-alpha.23", since: 1 };
-const connectedWith = (...capabilities: string[]): Extract<LinkState, { kind: "connected" }> => ({
-  ...CONNECTED,
-  host: { hostId: "h1", bootId: "b1", os: "macos", arch: "aarch64", hostname: "mac", homeDir: "/Users/demo", pathSep: "/", capabilities },
+const connectedTo = (hostId: string): Extract<LinkState, { kind: "connected" }> => ({
+  kind: "connected",
+  hostVersion: "4.0.0-alpha.23",
+  since: 1,
+  host: { hostId, bootId: "b1", os: "macos", arch: "aarch64", hostname: "mac", homeDir: "/Users/demo", pathSep: "/", capabilities: ["update-readiness", "member-mcp"] },
 });
+const CONNECTED = connectedTo("h1");
 
 // --- The helper ---------------------------------------------------------------------------------
 
 describe("which projects the inbox line names", () => {
   it("names none while every count is 0 or omitted", () => {
     const projects = [project("p", { inboxForYou: 0 }), project("q")];
-    expect(inboxItemsOf(projects, null, true, false)).toEqual([]);
-    expect(inboxItemsOf(projects, board(projects[0]!), true, false)).toEqual([]);
+    expect(inboxItemsOf(projects, null, true)).toEqual([]);
+    expect(inboxItemsOf(projects, board(projects[0]!), true)).toEqual([]);
   });
 
-  it("names no paused project on a host without routines, whatever waits in it", () => {
-    const projects = [project("p", { paused: true, inboxForYou: 3 }), project("q", { inboxForYou: 1 })];
-    expect(inboxItemsOf(projects, null, true, false)).toEqual([{ slug: "q", name: "q.dev", count: 1 }]);
-    expect(inboxItemsOf([projects[0]!], null, true, false)).toEqual([]);
-  });
-
-  it("names a paused project on a host that keeps routines, and none that is closed or archived", () => {
+  it("names a paused project, whose routines still report, and none that is closed or archived", () => {
     const waits = { paused: true, inboxForYou: 2 };
     const projects = [project("rests", waits), project("shut", { ...waits, closed: true }), project("old", { ...waits, closed: true, archived: true }), project("live", { inboxForYou: 1 })];
-    expect(inboxItemsOf(projects, null, true, true).map((one) => one.slug)).toEqual(["rests", "live"]);
-    expect(inboxItemsOf(projects, null, true, false).map((one) => one.slug)).toEqual(["live"]);
+    expect(inboxItemsOf(projects, null, true).map((one) => one.slug)).toEqual(["rests", "live"]);
     // Closed on its board already, though not yet in the list: gone at once.
-    expect(inboxItemsOf([projects[0]!], board(projects[0]!, 2), true, true)).toEqual([{ slug: "rests", name: "rests.dev", count: 2 }]);
-    expect(inboxItemsOf([projects[0]!], board(project("rests", { paused: true, closed: true }), 2), true, true)).toEqual([]);
+    expect(inboxItemsOf([projects[0]!], board(projects[0]!, 2), true)).toEqual([{ slug: "rests", name: "rests.dev", count: 2 }]);
+    expect(inboxItemsOf([projects[0]!], board(project("rests", { paused: true, closed: true }), 2), true)).toEqual([]);
   });
 
   it("names none while the host is not connected, or before the list is there", () => {
-    expect(inboxItemsOf([project("p", { inboxForYou: 2 })], null, false, false)).toEqual([]);
-    expect(inboxItemsOf(null, null, true, false)).toEqual([]);
+    expect(inboxItemsOf([project("p", { inboxForYou: 2 })], null, false)).toEqual([]);
+    expect(inboxItemsOf(null, null, true)).toEqual([]);
   });
 
   it("names the project shown and the others, in the order listed", () => {
     const projects = [project("p", { inboxForYou: 1 }), project("q", { inboxForYou: 2 }), project("r")];
-    expect(inboxItemsOf(projects, board(projects[0]!, 1), true, false)).toEqual([
+    expect(inboxItemsOf(projects, board(projects[0]!, 1), true)).toEqual([
       { slug: "p", name: "p.dev", count: 1 },
       { slug: "q", name: "q.dev", count: 2 },
     ]);
@@ -106,14 +101,15 @@ describe("which projects the inbox line names", () => {
 
   it("counts the project whose board is loaded from that board: unread plus drafts held, up or down to 0", () => {
     const listed = project("p", { inboxForYou: 1 });
-    expect(inboxItemsOf([listed], board(project("p"), 2, [draft("m-9")]), true, false)).toEqual([{ slug: "p", name: "p.dev", count: 3 }]);
+    expect(inboxItemsOf([listed], board(project("p"), 2, [draft("m-9")]), true)).toEqual([{ slug: "p", name: "p.dev", count: 3 }]);
     // Read on the board: gone at once, though the list still says 1.
-    expect(inboxItemsOf([listed], board(project("p"), 0), true, false)).toEqual([]);
+    expect(inboxItemsOf([listed], board(project("p"), 0), true)).toEqual([]);
   });
 
-  it("takes paused from the loaded board too: paused there goes, resumed there comes", () => {
-    expect(inboxItemsOf([project("p", { inboxForYou: 2 })], board(project("p", { paused: true }), 2), true, false)).toEqual([]);
-    expect(inboxItemsOf([project("p", { paused: true, inboxForYou: 2 })], board(project("p"), 2), true, false)).toEqual([{ slug: "p", name: "p.dev", count: 2 }]);
+  it("takes closed from the loaded board too: closed there goes, resumed there comes", () => {
+    const closed = { paused: true, closed: true };
+    expect(inboxItemsOf([project("p", { inboxForYou: 2 })], board(project("p", closed), 2), true)).toEqual([]);
+    expect(inboxItemsOf([project("p", { ...closed, inboxForYou: 2 })], board(project("p"), 2), true)).toEqual([{ slug: "p", name: "p.dev", count: 2 }]);
   });
 });
 
@@ -167,7 +163,7 @@ describe("the inbox line", () => {
       />,
     );
     expect(page.querySelector("section.inbox-banner")?.getAttribute("aria-label")).toBe("Inbox waiting for you");
-    expect(page.querySelector(".inbox-banner [role='status']")?.textContent).toBe("3 inbox items in 2 projects");
+    expect(page.querySelector(".inbox-banner [role='status']")?.textContent).toBe("3 inbox items in 2 threads");
     expect(labels(page)).toEqual(["Open p.dev inbox (1)", "Open q.dev inbox (2)"]);
     expect(projectButtons(page).map((one) => one.textContent)).toEqual(["p.dev1", "q.dev2"]);
     expect(projectButtons(page).map((one) => one.dataset.current ?? null)).toEqual(["true", null]);
@@ -181,7 +177,7 @@ describe("the inbox line", () => {
 type Asked = { project: string | null; call: BoardCall };
 
 /** A host with the projects and boards the test sets. The test completes reads and decisions. */
-function makeHost(listed: ProjectView[], boards: Record<string, BoardView>, initial: LinkState = connectedWith("question-dismiss")) {
+function makeHost(listed: ProjectView[], boards: Record<string, BoardView>, initial: LinkState = CONNECTED) {
   let projects = listed;
   let state = initial;
   const asked: Asked[] = [];
@@ -301,7 +297,6 @@ describe("reviewing Counsel drafts on the Board and in the Inbox", () => {
     return { kind: "board", reply: { reply: "message", message } };
   };
   const p = project("p", { inboxForYou: 1 });
-  const connected = connectedWith("question-dismiss", "message-revise");
   const editor = (page: HTMLElement, where: "Board" | "Inbox") => {
     const row = page.querySelector<HTMLElement>(`${where === "Board" ? ".foryou" : "dialog"} .strip[data-message="m-8"]`)!;
     return {
@@ -314,7 +309,7 @@ describe("reviewing Counsel drafts on the Board and in the Inbox", () => {
     };
   };
   async function openBoth() {
-    const host = makeHost([p], { p: board(p, 0, [pending(0)]) }, connected);
+    const host = makeHost([p], { p: board(p, 0, [pending(0)]) });
     const page = await mountApp(host.link);
     await press(barButton(page, "Inbox"));
     await host.answerRead([]);
@@ -568,7 +563,8 @@ describe("reviewing Counsel drafts on the Board and in the Inbox", () => {
   it("never downgrades a versioned approval to a bare ID when the refreshed response lacks a revision", async () => {
     const { host, decisions, inbox, strip } = await openBoth();
     await press(inbox.approve);
-    host.setBoard("p", board(p, 0, [draft("m-8")], 2));
+    const { revision: _, ...bare } = draft("m-8");
+    host.setBoard("p", board(p, 0, [bare], 2));
     await host.finishAction({ kind: "error", code: "refused", message: "E-43" });
     expect(strip.approve.disabled).toBe(true);
     expect(inbox.approve.disabled).toBe(true);
@@ -589,7 +585,7 @@ describe("reviewing Counsel drafts on the Board and in the Inbox", () => {
     expect(strip.approve.disabled).toBe(true);
     expect(inbox.decline.disabled).toBe(true);
     host.setBoard("p", board(p, 0, [pending(2)], 3));
-    await host.setState({ ...connected, since: 2 });
+    await host.setState({ ...CONNECTED, since: 2 });
     expect(inbox.text().value).toBe("Still deciding");
     expect(strip.row.textContent).toContain(pending(2).body);
     expect(inbox.approve.disabled).toBe(true);
@@ -601,14 +597,13 @@ describe("reviewing Counsel drafts on the Board and in the Inbox", () => {
     expect(page.querySelector(".status-text")?.textContent).toBe("Declined m-8 to @chief.");
   });
 
-  it("uses the original approval call on an older host and keeps the editor on a failed decision", async () => {
+  it("keeps the editor on a failed decision", async () => {
     const original = draft("m-8");
-    const host = makeHost([p], { p: board(p, 0, [original]) }, CONNECTED);
+    const host = makeHost([p], { p: board(p, 0, [original]) });
     const page = await mountApp(host.link);
     const strip = editor(page, "Board");
     await press(strip.edit);
     await press(strip.approve);
-    expect(host.asked.at(-1)).toEqual({ project: "p", call: { call: "messageApprove", message_id: "m-8" } });
     await host.finishAction({ kind: "error", code: "io", message: "Could not confirm the approval." });
     expect(strip.text().value).toBe(original.body);
     expect(strip.row.querySelector("[role=alert]")?.textContent).toBe("Could not confirm the approval.");
@@ -617,7 +612,7 @@ describe("reviewing Counsel drafts on the Board and in the Inbox", () => {
     typeDraft(strip.text(), "My edit");
     await press(strip.choices()[1]);
     await press(strip.approve);
-    expect(host.asked.at(-1)).toEqual({ project: "p", call: { call: "messageApprove", message_id: "m-8", body: "My edit" } });
+    expect(host.asked.at(-1)).toEqual({ project: "p", call: { call: "messageApprove", message_id: "m-8", reviewed: 0, body: "My edit" } });
     host.setBoard("p", board(p));
     await host.finishAction(sent({ ...original, body: "My edit" }));
     expect(strip.row.isConnected).toBe(false);
@@ -625,7 +620,7 @@ describe("reviewing Counsel drafts on the Board and in the Inbox", () => {
 
   it("keeps local edits on a return to the project but never reuses them on another host", async () => {
     const q = project("q");
-    const host = makeHost([p, q], { p: board(p, 0, [pending(0)]), q: board(q) }, connected);
+    const host = makeHost([p, q], { p: board(p, 0, [pending(0)]), q: board(q) });
     const page = await mountApp(host.link);
     const original = editor(page, "Board");
     await press(original.edit);
@@ -639,7 +634,7 @@ describe("reviewing Counsel drafts on the Board and in the Inbox", () => {
     await press(returned.choices()[1]);
     expect(returned.approve.disabled).toBe(false);
     host.setBoard("p", board(p, 0, [pending(1, "Another host")]));
-    const replacement = { ...connected, host: { ...connected.host!, hostId: "h2" } };
+    const replacement = connectedTo("h2");
     await host.setState(replacement, () => returned.approve.click());
     expect(host.asked.filter(({ call }) => call.call === "messageApprove")).toEqual([]);
     const current = editor(page, "Board");
@@ -651,7 +646,7 @@ describe("reviewing Counsel drafts on the Board and in the Inbox", () => {
 
   it("isolates matching IDs across project switches and a delayed result", async () => {
     const q = project("q", { inboxForYou: 1 });
-    const host = makeHost([p, q], { p: board(p, 0, [pending(1)]), q: board(q, 0, [pending(1, "Other project")]) }, connected);
+    const host = makeHost([p, q], { p: board(p, 0, [pending(1)]), q: board(q, 0, [pending(1, "Other project")]) });
     const page = await mountApp(host.link);
     const strip = editor(page, "Board");
     await press(strip.edit);
@@ -676,18 +671,15 @@ describe("reviewing Counsel drafts on the Board and in the Inbox", () => {
 });
 
 describe("open questions in the personal Inbox", () => {
-  it.each([
-    { name: "an older host", initial: connectedWith("global-rules", "question-dismiss-v2", "questionDismiss") },
-    { name: "a host without identity information", initial: CONNECTED },
-  ])("keeps Answer and Close without offering dismissal on $name", async ({ initial }) => {
+  it("offers Answer, Dismiss and Close, and sends an answer as typed", async () => {
     const p = project("p", { inboxForYou: 1 });
-    const host = makeHost([p], { p: board(p, 1) }, initial);
+    const host = makeHost([p], { p: board(p, 1) });
     const page = await mountApp(host.link);
     await press(bannerButton(page, "p"));
     await host.answerRead([message("m-1", { kind: "question" })]);
     const dialog = inboxDialog(page)!;
-    expect(dialog.textContent).not.toMatch(/dismiss/i);
-    expect([...dialog.querySelectorAll("button")].map((button) => button.textContent)).toEqual(["Answer", "Close"]);
+    expect(dialog.textContent).toContain("until you answer or dismiss them");
+    expect([...dialog.querySelectorAll("button")].map((button) => button.textContent)).toEqual(["Answer", "Dismiss", "Close"]);
     const before = host.asked.length;
     const field = answerField(page, "m-1");
     typeDraft(field, "Green");
@@ -707,9 +699,7 @@ describe("open questions in the personal Inbox", () => {
     await host.answerRead([message("m-1", { kind: "question", body: "First host" })]);
     const input = answerField(page, "m-1");
     typeDraft(input, "Private draft");
-    const other = connectedWith("question-dismiss");
-    other.host!.hostId = "other";
-    await host.setState(other, () => input.form?.requestSubmit());
+    await host.setState(connectedTo("other"), () => input.form?.requestSubmit());
     expect(inboxDialog(page)).toBeNull();
     expect(host.asked.some(({ call }) => call.call === "answer")).toBe(false);
     await press(bannerButton(page, "p"));
@@ -723,9 +713,7 @@ describe("open questions in the personal Inbox", () => {
     const host = makeHost([p], { p: board(p, 1) });
     const page = await mountApp(host.link);
     await press(bannerButton(page, "p"));
-    const other = connectedWith();
-    other.host!.hostId = "other";
-    await host.setState(other);
+    await host.setState(connectedTo("other"));
     expect(inboxDialog(page)).toBeNull();
     await press(bannerButton(page, "p"));
     expect(host.inboxAsked()).toEqual(["p", "p"]);
@@ -738,23 +726,18 @@ describe("open questions in the personal Inbox", () => {
     expect(inboxDialog(page)?.textContent).toContain("body of m-2");
   });
 
-  it("rechecks the live capability at the press and keeps the draft across capability loss and a disconnect", async () => {
+  it("keeps the typed answer and the way to dismiss through a dropped connection", async () => {
     const p = project("p", { inboxForYou: 1 });
     const host = makeHost([p], { p: board(p, 1) });
     const page = await mountApp(host.link);
     await press(bannerButton(page, "p"));
     await host.answerRead([message("m-1", { kind: "question" })]);
     typeDraft(answerField(page, "m-1"), "Not sent");
-    const stale = dismiss(page, "m-1");
-    // The host changed just before React had a chance to remove the old button.
-    await host.setState(connectedWith("global-rules"), () => stale.click());
-    expect(inboxDialog(page)?.textContent).not.toMatch(/dismiss/i);
-    expect(answerField(page, "m-1").value).toBe("Not sent");
-    await host.setState(connectedWith("global-rules", "question-dismiss"));
-    expect(dismiss(page, "m-1").disabled).toBe(false);
-    await host.setState({ kind: "noHost", why: "Connection lost", reason: "error" });
-    expect(inboxDialog(page)?.textContent).not.toMatch(/dismiss/i);
-    expect(answerField(page, "m-1").value).toBe("Not sent");
+    for (const state of [{ kind: "noHost", why: "Connection lost", reason: "error" }, { ...CONNECTED, since: 2 }] satisfies LinkState[]) {
+      await host.setState(state);
+      expect(answerField(page, "m-1").value).toBe("Not sent");
+      expect(dismiss(page, "m-1").disabled).toBe(false);
+    }
     expect(host.asked.some(({ call }) => call.call === "questionDismiss" || call.call === "answer")).toBe(false);
   });
 
@@ -873,7 +856,7 @@ describe("open questions in the personal Inbox", () => {
 describe("the inbox line in the window", () => {
   it("is not drawn while nothing waits in an active project, and no banner track is drawn for it", async () => {
     const p = project("p", { inboxForYou: 0 });
-    const q = project("q", { paused: true, inboxForYou: 4 });
+    const q = project("q", { paused: true, closed: true, inboxForYou: 4 });
     const host = makeHost([p, q], { p: board(p), q: board(q, 4) });
     const page = await mountApp(host.link);
     expect(heading(page)).toBe("p.dev");
@@ -914,8 +897,8 @@ describe("the inbox line in the window", () => {
     await host.announce("p", 3, false);
     expect(labels(page)).toEqual(["Open q.dev inbox (2)"]);
 
-    // q is paused elsewhere: the host says the list changed, and its button goes.
-    host.setProjects([p, { ...q, paused: true }]);
+    // q is closed elsewhere: the host says the list changed, and its button goes.
+    host.setProjects([p, { ...q, paused: true, closed: true }]);
     await host.announce("q", 4, true);
     expect(page.querySelector(".inbox-banner")).toBeNull();
   });

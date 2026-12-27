@@ -40,7 +40,7 @@ export function ShellBanners({
   onInboxOf: (slug: string) => void;
   onOpen: (dialog: WindowDialog) => void;
 }) {
-  const inboxItems = inboxItemsOf(projects, board, host.connected, host.can.routines);
+  const inboxItems = inboxItemsOf(projects, board, host.connected);
   const hasBanners =
     computerUse.warnings.length > 0 || browser.warning !== null || !inTouch(host) || updates.banner !== null ||
     notices.warnings.length > 0 || notices.banners.length > 0 || inboxItems.length > 0;
@@ -79,7 +79,7 @@ export function ShellBanners({
         </p>
       ))}
       <NoticesBanner items={notices.banners} onAction={notices.run} />
-      <InboxBanner items={inboxItems} current={project} canThreads={host.can.threads} onOpen={onInboxOf} />
+      <InboxBanner items={inboxItems} current={project} onOpen={onInboxOf} />
     </div>
   );
 }

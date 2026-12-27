@@ -104,7 +104,6 @@ export function InboxDialog({
   bridge,
   shown,
   board = null,
-  canDismiss = () => false,
   pendingApprovals = [],
   approvals,
   onSaid,
@@ -118,15 +117,14 @@ export function InboxDialog({
   bridge: Bridge;
   shown: NonNullable<InboxShown>;
   board?: BoardView | null | undefined;
-  canDismiss?: () => boolean;
   pendingApprovals?: MessageView[] | undefined;
   approvals?: ApprovalReviews | undefined;
   onSaid?: ((words: string) => void) | undefined;
   onShowTerminal?: ((member: string, taskId: string | null) => void) | undefined;
   onOpenTask?: ((taskId: string) => void) | undefined;
-  /** Shows the report of a routine's round; absent where the host keeps no routines. */
+  /** Shows the report of a routine's round. */
   onOpenReport?: ((round: number) => void) | undefined;
-  /** Shows a routine among the project's; absent where the host keeps no routines. */
+  /** Shows a routine among the project's. */
   onOpenRoutine?: ((id: number) => void) | undefined;
   onClose: () => void;
   onChanged: () => void;
@@ -141,7 +139,7 @@ export function InboxDialog({
         <div className="dialog-header">
           <h2 id="inbox-title">Inbox</h2>
           <p className="dialog-help">
-            Open questions stay here until you answer{canDismiss() ? " or dismiss" : ""} them. Other messages are marked as read.
+            Open questions stay here until you answer or dismiss them. Other messages are marked as read.
           </p>
         </div>
         {pendingApprovals.length > 0 ? (
@@ -172,7 +170,6 @@ export function InboxDialog({
             project={project}
             board={board}
             messages={messages}
-            canDismiss={canDismiss}
             hasApprovals={pendingApprovals.length > 0}
             onShowTerminal={onShowTerminal}
             onOpenTask={onOpenTask}
@@ -203,7 +200,6 @@ function Messages({
   project,
   board,
   messages,
-  canDismiss,
   hasApprovals,
   onShowTerminal,
   onOpenTask,
@@ -216,13 +212,12 @@ function Messages({
   project: string;
   board?: BoardView | null | undefined;
   messages: MessageView[];
-  canDismiss: () => boolean;
   hasApprovals: boolean;
   onShowTerminal?: ((member: string, taskId: string | null) => void) | undefined;
   onOpenTask?: ((taskId: string) => void) | undefined;
-  /** Shows the report of a routine's round; absent where the host keeps no routines. */
+  /** Shows the report of a routine's round. */
   onOpenReport?: ((round: number) => void) | undefined;
-  /** Shows a routine among the project's; absent where the host keeps no routines. */
+  /** Shows a routine among the project's. */
   onOpenRoutine?: ((id: number) => void) | undefined;
   onClose: () => void;
   onChanged: () => void;
@@ -258,7 +253,6 @@ function Messages({
                 bridge={bridge}
                 project={project}
                 message={message}
-                canDismiss={canDismiss}
                 onDismiss={() => setDismissed((was) => new Set(was).add(message.id))}
                 onChanged={onChanged}
               />
@@ -335,14 +329,12 @@ function QuestionActions({
   bridge,
   project,
   message,
-  canDismiss,
   onDismiss,
   onChanged,
 }: {
   bridge: Bridge;
   project: string;
   message: MessageView;
-  canDismiss: () => boolean;
   onDismiss: () => void;
   onChanged: () => void;
 }) {
@@ -354,7 +346,7 @@ function QuestionActions({
   const body = draft.trim();
 
   const submit = async (action: QuestionAction) => {
-    if (submitting.current || (action === "answer" ? !body : !canDismiss())) return;
+    if (submitting.current || (action === "answer" && !body)) return;
     submitting.current = true;
     // Keep focus in this question while its buttons are disabled, including on failure.
     const field = input.current;
@@ -405,21 +397,17 @@ function QuestionActions({
       <button type="submit" className="primary-button" disabled={busy || !body}>
         {state === "answer" ? "Sending…" : "Answer"}
       </button>
-      {canDismiss() ? (
-        <>
-          <button
-            type="button"
-            className="quiet-button"
-            aria-label={`Dismiss question ${message.id}`}
-            aria-describedby={hint}
-            disabled={busy}
-            onClick={() => void submit("questionDismiss")}
-          >
-            {state === "questionDismiss" ? "Dismissing…" : "Dismiss"}
-          </button>
-          <p className="dialog-help" id={hint}>Dismiss sends no reply{message.taskId ? ` and won’t resume ${message.taskId}` : ""}.</p>
-        </>
-      ) : null}
+      <button
+        type="button"
+        className="quiet-button"
+        aria-label={`Dismiss question ${message.id}`}
+        aria-describedby={hint}
+        disabled={busy}
+        onClick={() => void submit("questionDismiss")}
+      >
+        {state === "questionDismiss" ? "Dismissing…" : "Dismiss"}
+      </button>
+      <p className="dialog-help" id={hint}>Dismiss sends no reply{message.taskId ? ` and won’t resume ${message.taskId}` : ""}.</p>
       {problem ? <p className="dialog-refusal" role="alert">{problem}</p> : null}
     </form>
   );

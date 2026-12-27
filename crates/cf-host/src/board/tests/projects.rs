@@ -766,12 +766,7 @@ async fn a_task_edit_retried_with_its_op_id_is_done_once_and_task_show_names_its
 const TEAM: [&str; 5] = ["chief", "reviewer", "w1", "w2", "counsel"];
 
 /// Starts a board named `slug` in `dir` with [`TEAM`] on the mock harness, as New Project does.
-fn start_board(
-    rt: &Arc<BoardRuntime>,
-    dir: &Path,
-    slug: &str,
-    specs: Option<cf_proto::SpecsOverride>,
-) -> cf_ledger::Project {
+fn start_board(rt: &Arc<BoardRuntime>, dir: &Path, slug: &str) -> cf_ledger::Project {
     let members = vec![
         spec("chief", MemberRole::Chief, "mock"),
         spec("reviewer", MemberRole::Reviewer, "mock"),
@@ -784,7 +779,6 @@ fn start_board(
         dir: dir.to_string_lossy().into_owned(),
         name: Some(slug.into()),
         members,
-        specs,
     };
     let reply = rt.handle(None, None, None, None, call).unwrap();
     let BoardReply::ProjectStarted { project, chief_failed, not_started } = reply else { panic!("{reply:?}") };
@@ -868,8 +862,8 @@ async fn two_boards_in_one_folder_with_the_same_team_names_share_nothing() {
     let ledger = rt.board.ledger();
     let dir = tmp.path().join("shared");
     std::fs::create_dir_all(dir.join("sub").join("deep")).unwrap();
-    let alpha = start_board(&rt, &dir, "alpha", None);
-    let beta = start_board(&rt, &dir, "beta", None);
+    let alpha = start_board(&rt, &dir, "alpha");
+    let beta = start_board(&rt, &dir, "beta");
     let call =
         |grant: Option<&str>, project: Option<&str>, call: BoardCall| rt.handle(grant, project, None, None, call);
     let of = |p: &cf_ledger::Project, name: &str| ledger.member_by_name(p.id, name).unwrap().unwrap();
@@ -1069,7 +1063,7 @@ async fn two_boards_in_one_folder_with_the_same_team_names_share_nothing() {
 
     // A board in a folder inside the shared one is the innermost: found by its folder alone.
     let sub = dir.join("sub");
-    start_board(&rt, &sub, "gamma", None);
+    start_board(&rt, &sub, "gamma");
     for named in [sub.clone(), sub.join("deep")] {
         assert_eq!(shown(None, &named.to_string_lossy()).unwrap(), "gamma");
     }
@@ -1159,8 +1153,6 @@ async fn a_board_closed_resumed_reopened_and_removed_leaves_the_other_in_its_fol
     let kept = dir.join("keep.txt");
     std::fs::write(&kept, "shared work").unwrap();
     let launches = tmp.path().join("launches");
-    let specs_of_its_own =
-        cf_proto::SpecsOverride { on: Some(true), folder: Some("specs-alpha".into()), variant: None };
     let of = |rt: &BoardRuntime, p: &cf_ledger::Project, name: &str| {
         rt.board.ledger().member_by_name(p.id, name).unwrap().unwrap()
     };
@@ -1170,8 +1162,9 @@ async fn a_board_closed_resumed_reopened_and_removed_leaves_the_other_in_its_fol
     };
 
     let (rt, _) = file_runtime(tmp.path());
-    let alpha = start_board(&rt, &dir, "alpha", Some(specs_of_its_own.clone()));
-    let beta = start_board(&rt, &dir, "beta", None);
+    let alpha = start_board(&rt, &dir, "alpha");
+    rt.board.ledger().project_specs_set(alpha.id, Some(true), Some("specs-alpha")).unwrap();
+    let beta = start_board(&rt, &dir, "beta");
     // Each Chief in a real terminal of its own, under a grant of its own.
     let sleeping_chief = |p: &cf_ledger::Project| {
         let grant = format!("rg-{}-chief", p.slug);
@@ -1227,7 +1220,8 @@ async fn a_board_closed_resumed_reopened_and_removed_leaves_the_other_in_its_fol
     assert_eq!(boards, [("alpha".to_owned(), alpha.dir.clone()), ("beta".to_owned(), alpha.dir.clone())]);
     let (alpha, beta) =
         (ledger.project_by_slug("alpha").unwrap().unwrap(), ledger.project_by_slug("beta").unwrap().unwrap());
-    assert_eq!((alpha.specs_override(), beta.specs_override()), (Some(specs_of_its_own), None));
+    let specs_of = |p: &cf_ledger::Project| (p.specs_on, p.specs_folder.clone());
+    assert_eq!((specs_of(&alpha), specs_of(&beta)), ((Some(true), Some("specs-alpha".to_owned())), (None, None)));
     assert_eq!([&alpha, &beta].map(|p| members_of(&rt, p).collect::<Vec<_>>()).to_vec(), before);
     let titles = |p: &cf_ledger::Project| -> Vec<String> {
         ledger.tasks(p.id).unwrap().into_iter().map(|task| task.title).collect()
@@ -1270,9 +1264,9 @@ async fn a_team_member_is_shown_its_own_board_alone_in_the_list_of_projects() {
     let (dir, elsewhere) = (tmp.path().join("shared"), tmp.path().join("elsewhere"));
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::create_dir_all(&elsewhere).unwrap();
-    let alpha = start_board(&rt, &dir, "alpha", None);
-    let beta = start_board(&rt, &dir, "beta", None);
-    start_board(&rt, &elsewhere, "gamma", None);
+    let alpha = start_board(&rt, &dir, "alpha");
+    let beta = start_board(&rt, &dir, "beta");
+    start_board(&rt, &elsewhere, "gamma");
     let listed = |grant: Option<&str>| match rt.handle(grant, None, None, None, BoardCall::ProjectList).unwrap() {
         BoardReply::Projects { projects } => projects.into_iter().map(|shown| shown.slug).collect::<Vec<_>>(),
         other => panic!("{other:?}"),
@@ -1334,7 +1328,7 @@ async fn the_latest_conversation_in_a_shared_folder_is_refused_and_one_named_by_
     };
 
     // Alone in its folder, a board keeps them.
-    let alpha = start_board(&rt, &dir, "alpha", None);
+    let alpha = start_board(&rt, &dir, "alpha");
     in_alpha(hired("guide2", MemberRole::Counsel, "claude", &["--continue"])).unwrap();
 
     // A second board started in the folder with them is refused whole.
@@ -1344,12 +1338,11 @@ async fn the_latest_conversation_in_a_shared_folder_is_refused_and_one_named_by_
         dir: dir.to_string_lossy().into_owned(),
         name: Some("beta".into()),
         members: vec![chief],
-        specs: None,
     };
     let why = refused(rt.handle(None, None, None, None, call), "alpha", "--resume <id>");
     assert!(why.starts_with("chief: "), "{why}");
     assert!(ledger.project_by_slug("beta").unwrap().is_none());
-    let beta = start_board(&rt, &dir, "beta", None);
+    let beta = start_board(&rt, &dir, "beta");
 
     // Wherever they are set on either board: a hire, a change, a Switch that reads the
     // arguments kept under the harness it goes to.
@@ -1407,7 +1400,7 @@ async fn a_terminal_set_to_take_up_the_latest_is_not_started_once_another_board_
     let ledger = rt.board.ledger();
     let dir = tmp.path().join("shared");
     std::fs::create_dir_all(&dir).unwrap();
-    let alpha = start_board(&rt, &dir, "alpha", None);
+    let alpha = start_board(&rt, &dir, "alpha");
     rt.set_paused(alpha.id, true);
     rt.handle(None, Some("alpha"), None, None, BoardCall::MemberRemove { name: "counsel".into() }).unwrap();
     for (name, args) in [("guide2", &["--continue"][..]), ("guide3", &["-c"]), ("guide4", &["--resume", "4f1c2d3e"])] {
@@ -1425,7 +1418,7 @@ async fn a_terminal_set_to_take_up_the_latest_is_not_started_once_another_board_
     // Alone in its folder: it starts.
     assert_eq!(started("guide2"), (true, None));
 
-    start_board(&rt, &dir, "beta", None);
+    start_board(&rt, &dir, "beta");
     let (live, why) = started("guide3");
     assert!(!live, "{why:?}");
     let why = why.unwrap();

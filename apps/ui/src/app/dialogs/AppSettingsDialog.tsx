@@ -2,10 +2,9 @@ import { type KeyboardEvent, useEffect, useRef, useState } from "react";
 import type { BrowserAuthSessionView } from "../../bindings/BrowserAuthSessionView";
 import type { HostCapabilitiesView } from "../../bindings/HostCapabilitiesView";
 import type { Bridge } from "../../host/bridge";
-import type { HostIdentityInfo } from "../../host/link";
 import { Dialog } from "../parts";
 import { listed } from "../projectForms";
-import { QUOTA_THRESHOLDS_CAPABILITY, type QuotaStatusState } from "../useQuotaStatus";
+import type { QuotaStatusState } from "../useQuotaStatus";
 import { CapabilitiesSection, type SaveState } from "./CapabilitiesSection";
 import { DefaultCounselSection } from "./DefaultCounselSection";
 import { DefaultTeamSection } from "./DefaultTeamSection";
@@ -22,23 +21,6 @@ const SECTIONS: ReadonlyArray<{ id: SettingsSection; title: string }> = [
   { id: "capabilities", title: "Capabilities" },
   { id: "quota", title: "Quota" },
 ];
-
-/** What a host says it can do when it keeps global rules, capability settings, a CF4 browser, and quota thresholds. */
-const GLOBAL_RULES = "global-rules";
-const HOST_CAPABILITIES = "host-capabilities";
-const BROWSER_USE = "browser-use";
-
-/** Whether the host could do this when it was last reached: a brief drop does not make it "too old". */
-function useHostCan(host: HostIdentityInfo | undefined, connected: boolean, capability: string): boolean {
-  const can = Boolean(host?.capabilities.includes(capability));
-  const [could, setCould] = useState(can);
-  useEffect(() => {
-    if (connected) {
-      setCould(can);
-    }
-  }, [connected, can]);
-  return could;
-}
 
 /**
  * Settings (the gear): what the person sets once for a whole host, whatever project is open
@@ -58,14 +40,12 @@ export function AppSettingsDialog({
   hostLabel,
   isRemote = false,
   connected = true,
-  host,
   browserReach,
   browserAuth,
   onBrowserAuth,
   quota,
   initialQuotaScope,
   initialSection = "rules",
-  onOpenMachineSettings,
   onSaid,
   onCapabilitiesView,
   onClose,
@@ -76,25 +56,18 @@ export function AppSettingsDialog({
   isRemote?: boolean | undefined;
   /** Whether the host is reached right now. */
   connected?: boolean | undefined;
-  /** The connected host, for what it can do. */
-  host?: HostIdentityInfo | undefined;
   browserReach?: number | null | undefined;
   browserAuth?: BrowserAuthSessionView | null | undefined;
   onBrowserAuth?: ((reach: number, session: BrowserAuthSessionView) => void) | undefined;
   quota?: QuotaStatusState | undefined;
   initialQuotaScope?: string | undefined;
   initialSection?: SettingsSection | undefined;
-  onOpenMachineSettings?: (() => void) | undefined;
   onSaid?: ((words: string) => void) | undefined;
   /** Told of the host's capabilities each time it answers with them in Capabilities: read, saved, checked or installed. */
   onCapabilitiesView?: ((view: HostCapabilitiesView) => void) | undefined;
   onClose: () => void;
 }) {
   const [section, setSection] = useState<SettingsSection>(initialSection);
-  const supported = useHostCan(host, connected, GLOBAL_RULES);
-  const capabilitiesSupported = useHostCan(host, connected, HOST_CAPABILITIES);
-  const canBrowserUse = useHostCan(host, connected, BROWSER_USE);
-  const quotaSupported = useHostCan(host, connected, QUOTA_THRESHOLDS_CAPABILITY);
 
   // Read when first shown, not while another section is looked at: an old read would be saved back.
   const [shown, setShown] = useState<ReadonlySet<SettingsSection>>(() => new Set([initialSection]));
@@ -102,7 +75,7 @@ export function AppSettingsDialog({
     setShown(new Set(shown).add(section));
   }
 
-  const rules = useGlobalRules(bridge, supported);
+  const rules = useGlobalRules(bridge, connected);
   const rulesUnsaved = rules.dirty.length;
   const [defaultTeamUnsaved, setDefaultTeamUnsaved] = useState(0);
   const [defaultCounselUnsaved, setDefaultCounselUnsaved] = useState(0);
@@ -169,15 +142,6 @@ export function AppSettingsDialog({
       now.current.onClose();
     }
   });
-
-  // Leaves Settings too: not while a save is sent and not answered.
-  const openMachineSettings = onOpenMachineSettings
-    ? () => {
-        if (!now.current.pending) {
-          onOpenMachineSettings();
-        }
-      }
-    : undefined;
 
   const tabs = useRef<HTMLDivElement>(null);
   // Opened on its section's tab, not on Close: the keyboard goes on from there into the section.
@@ -295,7 +259,7 @@ export function AppSettingsDialog({
       </div>
 
       <div className="settings-tabpanel" role="tabpanel" id="settings-panel-rules" aria-labelledby="settings-tab-rules" hidden={section !== "rules"}>
-        <GlobalRulesSection model={rules} supported={supported} connected={connected} hostLabel={hostLabel} onOpenMachineSettings={openMachineSettings} />
+        <GlobalRulesSection model={rules} connected={connected} hostLabel={hostLabel} />
       </div>
       <div
         className="settings-tabpanel"
@@ -343,15 +307,12 @@ export function AppSettingsDialog({
         {shown.has("capabilities") ? (
           <CapabilitiesSection
             bridge={bridge}
-            supported={capabilitiesSupported}
             connected={connected}
-            canBrowserUse={canBrowserUse}
             browserReach={browserReach}
             browserAuth={browserAuth}
             onBrowserAuth={onBrowserAuth}
             hostLabel={hostLabel}
             isRemote={isRemote}
-            onOpenMachineSettings={openMachineSettings}
             onSaid={onSaid}
             onSaveState={setCapabilitiesSave}
             onCapabilitiesView={onCapabilitiesView}
@@ -368,12 +329,10 @@ export function AppSettingsDialog({
         {shown.has("quota") ? (
           <QuotaSection
             bridge={bridge}
-            supported={quotaSupported}
             connected={connected}
             hostLabel={hostLabel}
             quota={quota}
             focusScope={initialQuotaScope}
-            onOpenMachineSettings={openMachineSettings}
             onSaid={onSaid}
             onSaveState={setQuotaSave}
           />

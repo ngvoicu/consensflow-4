@@ -30,13 +30,6 @@ export interface ProjectMenuItem<A extends string = ProjectAction> {
   separate?: boolean;
 }
 
-export const LEGACY_PROJECT_ITEMS: readonly ProjectMenuItem[] = [
-  { action: "rename", label: "Rename…" },
-  { action: "describe", label: "Description…" },
-  { action: "settings", label: "Settings…" },
-  { action: "remove", label: "Remove project…", danger: true },
-];
-
 /**
  * The menu of a project, thread, or parent in the list on the left. It opens on a right-click,
  * and from the keyboard on the item that has it (the context-menu key, or Shift+F10). Escape
@@ -45,13 +38,13 @@ export const LEGACY_PROJECT_ITEMS: readonly ProjectMenuItem[] = [
 export function ProjectMenu<A extends string = ProjectAction>({
   name,
   at,
-  items = LEGACY_PROJECT_ITEMS as readonly ProjectMenuItem<A>[],
+  items,
   onChoose,
   onClose,
 }: {
   name: string;
   at: { x: number; y: number };
-  items?: readonly ProjectMenuItem<A>[];
+  items: readonly ProjectMenuItem<A>[];
   onChoose: (action: A) => void;
   onClose: (back: Back) => void;
 }) {

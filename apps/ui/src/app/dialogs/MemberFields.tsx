@@ -3,6 +3,7 @@ import type { HarnessView } from "../../bindings/HarnessView";
 import type { Tier } from "../../bindings/Tier";
 import { ask } from "../../host/board";
 import type { Bridge } from "../../host/bridge";
+import { useReadOnReconnect } from "../hooks";
 import { CONTRIBUTOR_WARNING, defaultModel, modelOf, optionText, type Own, readWords, revalidated, useModels } from "../models";
 import {
   type MemberDraft,
@@ -18,12 +19,14 @@ import { harnessName } from "../words";
 /** Each harness's models as the dialog read them, and a Refresh of one. */
 export type Models = ReturnType<typeof useModels>;
 
-/** The harnesses this host runs, asked for as a dialog opens. */
-export function useHarnesses(bridge: Bridge): { harnesses: HarnessView[] | null; problem: string | null } {
+/** The harnesses this host runs, asked for as a dialog opens, and again once a host not reached then is back. */
+export function useHarnesses(bridge: Bridge, connected = true): { harnesses: HarnessView[] | null; problem: string | null } {
   const [harnesses, setHarnesses] = useState<HarnessView[] | null>(null);
   const [problem, setProblem] = useState<string | null>(null);
+  const [asked, setAsked] = useState(0);
   useEffect(() => {
     let current = true;
+    setProblem(null);
     void ask(bridge, null, { call: "harnesses" }).then((answer) => {
       if (!current) {
         return;
@@ -37,17 +40,15 @@ export function useHarnesses(bridge: Bridge): { harnesses: HarnessView[] | null;
     return () => {
       current = false;
     };
-  }, [bridge]);
+  }, [bridge, asked]);
+  useReadOnReconnect(connected, harnesses !== null, () => setAsked((n) => n + 1));
   return { harnesses, problem };
 }
 
 type Media = "image" | "video";
 
 function mediaHarnesses(known: HarnessView[], media: Media): HarnessView[] {
-  if (media === "video") return known.filter((one) => one.canGenerateVideos === true);
-  // Only images have a legacy fallback. The desktop bridge defaults missing alpha.54 flags to false.
-  const marked = known.filter((one) => one.canGenerateImages);
-  return marked.length > 0 ? marked : known.filter((one) => one.id === "codex" || one.id === "agy");
+  return known.filter((one) => (media === "image" ? one.canGenerateImages : one.canGenerateVideos) === true);
 }
 
 function mediaHarnessNote(media: Media, offered: HarnessView[]): string {

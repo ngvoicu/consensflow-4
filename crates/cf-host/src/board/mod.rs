@@ -3140,15 +3140,6 @@ impl BoardRuntime {
         self.cfg.launches_root.parent().map_or_else(|| self.cfg.launches_root.clone(), Path::to_path_buf)
     }
 
-    pub(super) fn specs_settings_view(&self, app: cf_proto::AppSpecs) -> cf_proto::SpecsSettingsView {
-        let applied = app.effective();
-        cf_proto::SpecsSettingsView {
-            app,
-            applied,
-            specmint: cf_proto::BundledSpecmint { version: None, variants: Vec::new() },
-        }
-    }
-
     /// What a Switch handover to `member_id` names of its project's specs (`SW-03`): the active
     /// and paused Native Specs, or, with no Native Specs at all, the legacy
     /// `<specs-folder>/registry.md` summary while legacy specs are on. Nothing for a member on a
@@ -3162,7 +3153,7 @@ impl BoardRuntime {
         }
         let specs = self.board.native_specs_list(&Caller::Person, &project, None).ok()?;
         if specs.is_empty() {
-            let effective = project.effective_specs(&ledger.app_specs().ok()?);
+            let effective = ledger.effective_specs(&project).ok()?;
             return crate::specs::read_active_specs_summary(Path::new(&project.dir), &effective);
         }
         crate::specs::native_specs_summary(&specs)

@@ -40,7 +40,6 @@ async fn a2_04_a_switch_onto_the_same_runs_is_a_new_session_that_preserves_histo
         dir: tmp.path().to_string_lossy().into_owned(),
         name: Some("p".into()),
         members: vec![spec("chief", MemberRole::Chief, "mock")],
-        specs: None,
     };
     rt.handle(None, None, None, None, start).unwrap();
     let chief = rt.board.ledger().member_by_name(1, "chief").unwrap().unwrap();
@@ -994,7 +993,6 @@ async fn designer_model_validation_and_prefetch_match_other_task_takers() {
         dir: tmp.path().to_string_lossy().into_owned(),
         name: None,
         members: vec![spec("chief", MemberRole::Chief, "mock"), designer],
-        specs: None,
     };
     let err = rt.handle(None, None, None, None, start).unwrap_err();
     assert!(err.to_string().contains("lists no model unknown"), "{err}");
@@ -2467,7 +2465,6 @@ pub(super) mod standing_resume {
                 sessions: Vec::new(),
                 dir: dir.to_string_lossy().into_owned(),
                 name: None,
-                specs: None,
                 members: vec![cf_proto::board::MemberSpec {
                     name: "chief".into(),
                     role: MemberRole::Chief,
@@ -3329,8 +3326,8 @@ async fn sw03_synchronous_copy_said_and_active_specs_populate_handover_before_me
     let chief = member_on(&rt, &p, "chief", MemberRole::Chief, "txmock", None);
     let ledger = rt.board.ledger();
     ledger.conversation_set(chief.id, None, "txmock", "sess-tx", 1_000).unwrap();
-    // Enable specs at the app level.
-    rt.handle(None, None, None, None, BoardCall::SpecsSet { on: true, folder: None, variant: None }).unwrap();
+    // Specs on, as an earlier build saved it.
+    ledger.project_specs_set(p.id, Some(true), None).unwrap();
     // Nothing in `said_of` before the Switch — synchronous off-turn `copy_said` must populate it!
     assert!(ledger.said_of(chief.id).unwrap().is_empty());
 
@@ -3368,8 +3365,8 @@ async fn sw03_synchronous_copy_said_and_active_specs_populate_handover_before_me
     assert!(body.contains("This handover is reference context only"), "{body}");
     assert!(!body.contains("Then tell "), "{body}");
 
-    // Disable specs and switch again -> active specs pointer must be absent.
-    rt.handle(None, None, None, None, BoardCall::SpecsSet { on: false, folder: None, variant: None }).unwrap();
+    // With specs off, another switch names no active specs.
+    ledger.project_specs_set(p.id, Some(false), None).unwrap();
     let reply = rt
         .handle(
             None,
@@ -3417,7 +3414,7 @@ fn native_spec(
     }
 }
 
-/// `SW-03`: a Switch handover names the project's Native Specs with the legacy specs setting left
+/// `SW-03`: a Switch handover names the project's Native Specs with the saved specs setting left
 /// as it starts (off) and no specs folder on disk: active before paused, completed and archived
 /// left out, each with its criteria and task progress.
 #[tokio::test]
@@ -3436,7 +3433,7 @@ async fn sw03_native_specs_populate_handover_without_a_specs_folder() {
     native_spec(&rt, &p, "paused-spec", Priority::High, Status::Paused);
     native_spec(&rt, &p, "done-spec", Priority::High, Status::Completed);
     native_spec(&rt, &p, "gone-spec", Priority::High, Status::Archived);
-    assert!(!rt.board.ledger().app_specs().unwrap().on);
+    assert!(!rt.board.ledger().effective_specs(&p).unwrap().on);
     assert!(!Path::new(&p.dir).join(".specs").exists());
 
     let reply = rt.handle(None, Some("p"), None, None, same_runs("chief", true, false)).unwrap();
@@ -3477,7 +3474,7 @@ async fn sw03_handover_specs_fall_back_to_the_legacy_registry_only_without_nativ
         "| ID | Title | Status | Progress |\n|---|---|---|---|\n| legacy-spec | Legacy work | active | 1/3 |\n",
     )
     .unwrap();
-    rt.board.ledger().app_specs_set(&cf_proto::AppSpecs { on: true, ..Default::default() }).unwrap();
+    rt.board.ledger().project_specs_set(p.id, Some(true), None).unwrap();
 
     assert_eq!(
         rt.active_specs_for_handover(chief.id).as_deref(),

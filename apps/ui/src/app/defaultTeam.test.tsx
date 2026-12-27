@@ -14,7 +14,6 @@ import type { TeamSlot } from "../bindings/TeamSlot";
 import type { Bridge } from "../host/bridge";
 import { ask } from "../host/board";
 import { fixtureLink } from "../host/fixture";
-import type { HostIdentityInfo } from "../host/link";
 import { AppSettingsDialog, NewProjectDialog, ProjectSettingsDialog } from "./ProjectDialogs";
 import { expandInstanceNames } from "./projectForms";
 
@@ -24,17 +23,6 @@ HTMLDialogElement.prototype.showModal ??= function (this: HTMLDialogElement) {
 };
 HTMLDialogElement.prototype.close ??= function (this: HTMLDialogElement) {
   this.open = false;
-};
-
-const HOST: HostIdentityInfo = {
-  hostId: "h1",
-  bootId: "b1",
-  os: "macos",
-  arch: "aarch64",
-  hostname: "mac",
-  homeDir: "/Users/demo",
-  pathSep: "/",
-  capabilities: ["global-rules", "host-capabilities", "quota-thresholds"],
 };
 
 const spec = (over: Partial<MemberSpec> = {}): MemberSpec => ({
@@ -319,7 +307,7 @@ const cell = (page: HTMLElement, slot: string) => {
 describe("Settings → Default team", () => {
   it("saves the chosen model, effort and count for a video designer slot on Muse Code", async () => {
     const host = createDefaultTeamHost();
-    const page = await mount(<AppSettingsDialog bridge={host.bridge} hostLabel="Local" host={HOST} initialSection="defaultTeam" onClose={() => undefined} />);
+    const page = await mount(<AppSettingsDialog bridge={host.bridge} hostLabel="Local" initialSection="defaultTeam" onClose={() => undefined} />);
     const panel = page.querySelector<HTMLElement>("#settings-panel-defaultTeam")!;
     await press(panel, "Add complex video designer");
     const harness = field(panel, "Harness for video designer 1");
@@ -340,7 +328,7 @@ describe("Settings → Default team", () => {
 
   it("lazy-loads on first visit, handles first save vs subsequent update, Discard, and atomic blocker refusal without skip-busy copy", async () => {
     const host = createDefaultTeamHost({ initialMembers: null, initialRevision: null });
-    const page = await mount(<AppSettingsDialog bridge={host.bridge} hostLabel="Local" host={HOST} onClose={() => undefined} />);
+    const page = await mount(<AppSettingsDialog bridge={host.bridge} hostLabel="Local" onClose={() => undefined} />);
 
     // Not mounted or fetched while on Global rules.
     expect(host.calls.some((c) => c.call === "defaultTeamGet")).toBe(false);
@@ -416,7 +404,7 @@ describe("Settings → Default team", () => {
     const host = createDefaultTeamHost({ initialMembers: [spec()], initialRevision: "r1", holdSet: true });
     const onClose = vi.fn();
     const page = await mount(
-      <AppSettingsDialog bridge={host.bridge} hostLabel="Local" host={HOST} initialSection="defaultTeam" onClose={onClose} />,
+      <AppSettingsDialog bridge={host.bridge} hostLabel="Local" initialSection="defaultTeam" onClose={onClose} />,
     );
     const panel = page.querySelector<HTMLElement>("#settings-panel-defaultTeam")!;
 
@@ -458,7 +446,7 @@ describe("Settings → Default team", () => {
       initialRevision: "r1",
     });
     const page = await mount(
-      <AppSettingsDialog bridge={host.bridge} hostLabel="Local" host={HOST} initialSection="defaultTeam" onClose={() => undefined} />,
+      <AppSettingsDialog bridge={host.bridge} hostLabel="Local" initialSection="defaultTeam" onClose={() => undefined} />,
     );
     const panel = page.querySelector<HTMLElement>("#settings-panel-defaultTeam")!;
     // Unlisted saved effort surfaces a quiet explanation instead of dropping silently.
@@ -489,7 +477,7 @@ describe("Image designers in the Default team", () => {
 
   it("offers only harnesses that generate images, and every harness to the other roles", async () => {
     const host = createDefaultTeamHost();
-    const page = await mount(<AppSettingsDialog bridge={host.bridge} hostLabel="Local" host={HOST} initialSection="defaultTeam" onClose={() => undefined} />);
+    const page = await mount(<AppSettingsDialog bridge={host.bridge} hostLabel="Local" initialSection="defaultTeam" onClose={() => undefined} />);
     const panel = page.querySelector<HTMLElement>("#settings-panel-defaultTeam")!;
 
     await press(panel, "Add standard worker");
@@ -508,7 +496,7 @@ describe("Image designers in the Default team", () => {
 
   it("shows a saved designer on a harness without image generation as it is, until another is picked", async () => {
     const host = createDefaultTeamHost({ initialMembers: [spec({ role: "designer" })] });
-    const page = await mount(<AppSettingsDialog bridge={host.bridge} hostLabel="Local" host={HOST} initialSection="defaultTeam" onClose={() => undefined} />);
+    const page = await mount(<AppSettingsDialog bridge={host.bridge} hostLabel="Local" initialSection="defaultTeam" onClose={() => undefined} />);
     const panel = page.querySelector<HTMLElement>("#settings-panel-defaultTeam")!;
 
     await press(panel, "Edit standard image designer 1");

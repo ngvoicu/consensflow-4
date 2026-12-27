@@ -476,7 +476,7 @@ impl DesktopOpKind {
         !matches!(self, Self::ListApps | Self::ListWindows | Self::InspectWindow | Self::Find | Self::Screenshot)
     }
 
-    /// Whether this operation variant requires [`crate::COMPUTER_USE_EXTENDED_CAPABILITY`] (`"computer-use-v2"`).
+    /// Whether the operation is of the second version of Computer Use (`T-1929`).
     pub const fn is_extended(self) -> bool {
         matches!(
             self,
@@ -730,10 +730,9 @@ impl DesktopOp {
         self.kind().is_mutating()
     }
 
-    /// Returns `true` when sending this operation requires
-    /// [`crate::COMPUTER_USE_EXTENDED_CAPABILITY`] (`"computer-use-v2"`) alongside
-    /// [`crate::COMPUTER_USE_CAPABILITY`] (`T-1929` §4.1).
-    pub fn needs_extended_capability(&self) -> bool {
+    /// Whether the operation, or what it asks of one, is of the second version of Computer Use
+    /// (`T-1929` §4.1).
+    pub fn is_extended(&self) -> bool {
         self.kind().is_extended()
             || matches!(
                 self,
@@ -1023,7 +1022,7 @@ mod tests {
         for (op, expected_tag, expected_mutating, expected_v2) in ops {
             assert_eq!(op.action_name(), expected_tag);
             assert_eq!(op.is_mutating(), expected_mutating);
-            assert_eq!(op.needs_extended_capability(), expected_v2);
+            assert_eq!(op.is_extended(), expected_v2);
             let val = serde_json::to_value(&op).unwrap();
             assert_eq!(val["op"], expected_tag);
             assert_eq!(serde_json::from_value::<DesktopOp>(val).unwrap(), op);

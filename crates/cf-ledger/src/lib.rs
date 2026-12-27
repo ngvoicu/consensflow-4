@@ -182,12 +182,12 @@ pub struct Project {
     pub dir: String,
     /// What the person wrote of it, for themselves. No member is told it.
     pub description: Option<String>,
-    /// Per-project Specmint override (`None` when all three columns are NULL / follow app defaults).
+    /// The project's own specs setting, as an earlier build saved it; none where it has the host's
+    /// ([`Ledger::effective_specs`]).
     pub specs_on: Option<bool>,
+    pub specs_folder: Option<String>,
     /// Whether new quota incidents can schedule one recovery at a reported reset.
     pub auto_quota_recovery: bool,
-    pub specs_folder: Option<String>,
-    pub specs_variant: Option<cf_proto::SpecVariant>,
     /// Archived by the person: kept whole and out of the way, and never started, until restored.
     pub archived: bool,
     /// When the person closed it; none while it is open, and none where only the host was started
@@ -206,18 +206,6 @@ impl Project {
         } else {
             format!("{} / {}", self.workspace_name, self.name)
         }
-    }
-
-    /// Per-project Specmint override, or `None` when every field follows the app-wide setting.
-    pub fn specs_override(&self) -> Option<cf_proto::SpecsOverride> {
-        cf_proto::SpecsOverride { on: self.specs_on, folder: self.specs_folder.clone(), variant: self.specs_variant }
-            .into_option()
-    }
-
-    /// Effective Specmint setting resolved against `app`.
-    pub fn effective_specs(&self, app: &cf_proto::AppSpecs) -> cf_proto::EffectiveSpecs {
-        cf_proto::SpecsOverride { on: self.specs_on, folder: self.specs_folder.clone(), variant: self.specs_variant }
-            .resolve(app)
     }
 }
 

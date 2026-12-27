@@ -11,17 +11,15 @@ import type { RoutineView } from "../bindings/RoutineView";
 import type { RoutineWeekday } from "../bindings/RoutineWeekday";
 import { ask } from "../host/board";
 import type { Bridge } from "../host/bridge";
-import { isOnDemand } from "../host/link";
 import { UNKNOWN_TIME } from "./boardMessages";
 import { listed, NAME_MOST } from "./projectForms";
 
-/** A host that keeps routines, and tells a project the person closed from one that is only paused. */
-export const ROUTINES_CAPABILITY = "routines";
-/** A host that keeps routines without a schedule, which only the person runs. */
-export const ROUTINE_ON_DEMAND_CAPABILITY = "routine-on-demand";
-
-export { isOnDemand };
 export const ON_DEMAND_SCHEDULE: RoutineSchedule = { days: [], times: [], timezone: "" };
+
+/** Whether a routine has no schedule and runs only by hand (`RoutineSchedule::is_on_demand` in cf-proto). */
+export function isOnDemand({ days, times, timezone }: RoutineSchedule): boolean {
+  return days.length === 0 && times.length === 0 && timezone.trim() === "";
+}
 
 export const MEMBERS_MOST = 3;
 /** The Consensus Coordinator brings the reports of at least two Counsels together. */

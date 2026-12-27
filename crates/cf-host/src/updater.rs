@@ -308,7 +308,7 @@ mod tests {
     #[tokio::test]
     async fn local_assessment_asks_a_capable_host_and_plans_with_its_blockers() {
         let mut hello = sample_hello("4.0.0-alpha.6", MIN_PROTOCOL_VERSION, PROTOCOL_VERSION);
-        hello.capabilities = vec!["range-negotiation".into(), UPDATE_READINESS_CAPABILITY.into()];
+        hello.capabilities = vec![UPDATE_READINESS_CAPABILITY.into(), "member-mcp".into()];
         let busy = HostResponse::UpdateReadiness {
             active_turns: 1,
             blockers: vec![blocker("w1", "turn in progress")],

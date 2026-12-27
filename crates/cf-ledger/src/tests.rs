@@ -1416,6 +1416,29 @@ fn assert_upgraded_whole(conn: &Connection, before: &Rows, from: i64) {
     }
 }
 
+/// The specs settings an earlier build saved are still read, each field the project's own before the
+/// host's, and the variant they carry is passed over.
+#[test]
+fn saved_specs_settings_are_read_the_projects_own_before_the_hosts() {
+    let store = Ledger::in_memory().unwrap();
+    let project = store.project_add("alpha", "Alpha", "/work/alpha", 1).unwrap();
+    let specs = || {
+        let project = store.project(project.id).unwrap().unwrap();
+        let effective = store.effective_specs(&project).unwrap();
+        (effective.on, effective.folder)
+    };
+    assert_eq!(specs(), (false, ".specs".to_owned()), "none saved");
+
+    let host = r#"{"on":true,"folder":"docs/specs","variant":"tdd-html"}"#;
+    store.conn().execute("INSERT INTO app_settings (key, value) VALUES ('specs', ?1)", [host]).unwrap();
+    assert_eq!(specs(), (true, "docs/specs".to_owned()), "the host's");
+
+    store.conn().execute("UPDATE projects SET specs_on = 0, specs_variant = 'core-html'", []).unwrap();
+    assert_eq!(specs(), (false, "docs/specs".to_owned()));
+    store.project_specs_set(project.id, None, Some("notes")).unwrap();
+    assert_eq!(specs(), (true, "notes".to_owned()));
+}
+
 #[test]
 fn removing_one_project_preserves_the_other_board_in_the_same_folder() {
     let store = Ledger::in_memory().unwrap();
@@ -2388,8 +2411,6 @@ fn global_rules_read_empty_until_written_and_back_in_role_order() {
     {
         let ledger = Ledger::open(&path).unwrap();
         assert_eq!(ledger.global_rules().unwrap(), cf_proto::GlobalRules::default());
-        let specs = cf_proto::AppSpecs { on: true, folder: None, variant: None };
-        ledger.app_specs_set(&specs).unwrap();
         let roles = [
             role_rules(MemberRole::Designer, "Draw it flat."),
             role_rules(MemberRole::Worker, ""),
@@ -2405,7 +2426,6 @@ fn global_rules_read_empty_until_written_and_back_in_role_order() {
                 "roles": { "chief": "Plan first.", "designer": "Draw it flat." }
             })
         );
-        assert_eq!(ledger.app_specs().unwrap(), specs, "the specs row is its own");
     }
     let ledger = Ledger::open(&path).unwrap();
     let read = ledger.global_rules().unwrap();

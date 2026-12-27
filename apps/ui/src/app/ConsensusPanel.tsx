@@ -102,7 +102,6 @@ export function ConsensusPanel({
   bridge,
   project,
   consensus,
-  canSearch,
   regular,
   panel,
   onOpen,
@@ -111,8 +110,6 @@ export function ConsensusPanel({
   bridge: Bridge;
   project: string;
   consensus: ConsensusView | null | undefined;
-  /** The host searches the rounds, and so may have more of them than `consensus` holds. */
-  canSearch: boolean;
   /** The Counsels beside the Coordinator, in the order of their tabs. */
   regular: readonly MemberView[];
   panel: TabPanel;
@@ -300,10 +297,8 @@ export function ConsensusPanel({
                     <ConsensusSearch
                       bridge={bridge}
                       project={project}
-                      rounds={rounds}
                       recent={recent}
                       hasOlder={hasOlder}
-                      canSearchHost={canSearch}
                       shown={shown.number}
                       onPick={(number) => void pickFound(number)}
                       onClose={() => {

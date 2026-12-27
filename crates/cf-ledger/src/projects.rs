@@ -275,42 +275,33 @@ impl Ledger {
         self.exec("UPDATE projects SET description = ?2 WHERE id = ?1", params![id, description])
     }
 
-    /// Sets a project's Specmint overrides (`None` means follow the host's app-wide setting).
-    pub fn project_specs_set(
-        &self,
-        id: i64,
-        on: Option<bool>,
-        folder: Option<&str>,
-        variant: Option<cf_proto::SpecVariant>,
-    ) -> Result<(), LedgerError> {
-        let on_int = on.map(i64::from);
-        let variant_str = variant.map(cf_proto::SpecVariant::as_str);
-        self.exec(
-            "UPDATE projects SET specs_on = ?2, specs_folder = ?3, specs_variant = ?4 WHERE id = ?1",
-            params![id, on_int, folder, variant_str],
-        )
+    /// Writes down a project's own specs setting: a new thread's, as its source's is. With none, it has
+    /// the host's.
+    pub fn project_specs_set(&self, id: i64, on: Option<bool>, folder: Option<&str>) -> Result<(), LedgerError> {
+        self.exec("UPDATE projects SET specs_on = ?2, specs_folder = ?3 WHERE id = ?1", params![id, on, folder])
     }
 
-    /// Reads the host-wide default Specmint settings from `app_settings`.
-    pub fn app_specs(&self) -> Result<cf_proto::AppSpecs, LedgerError> {
-        let raw: Option<String> =
-            self.one("SELECT value FROM app_settings WHERE key = 'specs'", [], |row| Ok(Ok(row.get(0)?)))?;
-        match raw {
-            None => Ok(cf_proto::AppSpecs::default()),
-            Some(json) => serde_json::from_str(&json)
-                .map_err(|why| LedgerError::Unknown(format!("app_settings.specs invalid JSON: {why}"))),
+    /// The specs setting an earlier build saved for `project`, else the one it saved for the whole host
+    /// in `app_settings['specs']`, else off and in [`cf_proto::DEFAULT_SPECS_FOLDER`].
+    pub fn effective_specs(&self, project: &Project) -> Result<cf_proto::EffectiveSpecs, LedgerError> {
+        #[derive(Default, serde::Deserialize)]
+        #[serde(default)]
+        struct HostSpecs {
+            on: bool,
+            folder: Option<String>,
         }
-    }
-
-    /// Persists the host-wide default Specmint settings in `app_settings`.
-    pub fn app_specs_set(&self, specs: &cf_proto::AppSpecs) -> Result<(), LedgerError> {
-        let json = serde_json::to_string(specs)
-            .map_err(|why| LedgerError::Unknown(format!("app_settings.specs encode: {why}")))?;
-        self.exec(
-            "INSERT INTO app_settings (key, value) VALUES ('specs', ?1)
-             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-            params![json],
-        )
+        let saved: Option<String> =
+            self.one("SELECT value FROM app_settings WHERE key = 'specs'", [], |row| Ok(Ok(row.get(0)?)))?;
+        let host: HostSpecs = match saved {
+            None => HostSpecs::default(),
+            Some(json) => serde_json::from_str(&json)
+                .map_err(|why| LedgerError::Unknown(format!("app_settings.specs invalid JSON: {why}")))?,
+        };
+        let folder = project.specs_folder.clone().or(host.folder);
+        Ok(cf_proto::EffectiveSpecs {
+            on: project.specs_on.unwrap_or(host.on),
+            folder: folder.unwrap_or_else(|| cf_proto::DEFAULT_SPECS_FOLDER.to_owned()),
+        })
     }
 
     /// Reads the structured state of the person's host-wide global rules from

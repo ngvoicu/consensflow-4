@@ -18,6 +18,7 @@ import {
   rulesByKey,
   rulesSetCall,
 } from "../globalRules";
+import { useReadOnReconnect } from "../hooks";
 import { Icon, ICONS } from "../parts";
 
 /** What the last save did: how many blocks it changed, and who was told to read their brief again. */
@@ -39,7 +40,7 @@ interface AppliedRecommended {
  * its sections, so a look at another section loses nothing typed.
  */
 export interface RulesModel {
-  phase: "off" | "loading" | "ready" | "failed";
+  phase: "loading" | "ready" | "failed";
   /** Why the rules could not be read. */
   problem: string | null;
   /** The most one block may hold, as the host says. */
@@ -71,9 +72,9 @@ export interface RulesModel {
   reload: () => void;
 }
 
-/** Reads the host's global rules (only from a host that has them) and keeps the person's drafts. */
-export function useGlobalRules(bridge: Bridge, supported: boolean): RulesModel {
-  const [phase, setPhase] = useState<RulesModel["phase"]>(supported ? "loading" : "off");
+/** Reads the host's global rules and keeps the person's drafts. */
+export function useGlobalRules(bridge: Bridge, connected: boolean): RulesModel {
+  const [phase, setPhase] = useState<RulesModel["phase"]>("loading");
   const [problem, setProblem] = useState<string | null>(null);
   const [kept, setKept] = useState<RulesByKey>(noRules);
   const [maxBytes, setMaxBytes] = useState(Number.POSITIVE_INFINITY);
@@ -101,10 +102,6 @@ export function useGlobalRules(bridge: Bridge, supported: boolean): RulesModel {
   }, []);
 
   useEffect(() => {
-    if (!supported) {
-      setPhase("off");
-      return;
-    }
     let alive = true;
     setPhase("loading");
     setProblem(null);
@@ -123,7 +120,9 @@ export function useGlobalRules(bridge: Bridge, supported: boolean): RulesModel {
     return () => {
       alive = false;
     };
-  }, [bridge, supported, asked, hold]);
+  }, [bridge, asked, hold]);
+  const reload = () => setAsked((n) => n + 1);
+  useReadOnReconnect(connected, phase === "ready", reload);
 
   const states = useMemo(() => {
     const out = {} as Record<RuleKey, BlockState>;
@@ -227,7 +226,7 @@ export function useGlobalRules(bridge: Bridge, supported: boolean): RulesModel {
     revert,
     recommend,
     save,
-    reload: () => setAsked((n) => n + 1),
+    reload,
   };
 }
 
@@ -330,16 +329,12 @@ function BuiltInLines({ text }: { text: string }) {
  */
 export function GlobalRulesSection({
   model,
-  supported,
   connected,
   hostLabel,
-  onOpenMachineSettings,
 }: {
   model: RulesModel;
-  supported: boolean;
   connected: boolean;
   hostLabel: string;
-  onOpenMachineSettings?: (() => void) | undefined;
 }) {
   const [picked, setPicked] = useState<RuleKey>("all");
   // Stays as the person left it from block to block: open on one, it shows the next one's.
@@ -352,24 +347,6 @@ export function GlobalRulesSection({
   useEffect(() => {
     setConfirmRecommend(false);
   }, [model.states, model.busy, model.phase]);
-
-  if (!supported) {
-    return (
-      <div className="settings-panel">
-        <div className="settings-state">
-          <h3>This host is too old for global rules</h3>
-          <p className="dialog-help">
-            The host on {hostLabel} does not know global rules yet. Update it, then open App settings again.
-          </p>
-          {onOpenMachineSettings ? (
-            <button type="button" className="quiet-button" onClick={onOpenMachineSettings}>
-              Machine settings…
-            </button>
-          ) : null}
-        </div>
-      </div>
-    );
-  }
 
   const ready = model.phase === "ready";
   const state = model.states[picked];

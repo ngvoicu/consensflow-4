@@ -429,7 +429,6 @@ impl BoardRuntime {
             | BoardCall::DefaultTeamSet { .. }
             | BoardCall::DefaultCounselGet
             | BoardCall::DefaultCounselSet { .. } => self.settings_call(running, call, changes),
-            BoardCall::SpecsGet | BoardCall::SpecsSet { .. } => self.host_specs_call(&running.caller, call),
             _ => self.execute_on_project(running, call, changes),
         }
     }
@@ -483,8 +482,6 @@ impl BoardRuntime {
             | BoardCall::ProjectList
             | BoardCall::Harnesses
             | BoardCall::Models { .. }
-            | BoardCall::SpecsGet
-            | BoardCall::SpecsSet { .. }
             | BoardCall::GlobalRulesGet
             | BoardCall::GlobalRulesSet { .. }
             | BoardCall::DefaultTeamGet
@@ -541,9 +538,7 @@ impl BoardRuntime {
             BoardCall::History { .. } | BoardCall::Screen { .. } | BoardCall::RoleBrief | BoardCall::Started => {
                 self.history_call(on, call, changes)
             }
-            BoardCall::ProjectSpecsSet { .. } | BoardCall::SpecsTree | BoardCall::SpecsFile { .. } => {
-                self.specs_call(on, call)
-            }
+            BoardCall::SpecsTree | BoardCall::SpecsFile { .. } => self.specs_call(on, call),
             BoardCall::MemorySearch { .. } | BoardCall::MemorySave { .. } | BoardCall::MemoryWithdraw { .. } => {
                 self.memory_call(on, call)
             }

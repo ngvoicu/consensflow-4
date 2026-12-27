@@ -23,7 +23,6 @@ import type { Bridge } from "../host/bridge";
 import type { HostIdentityInfo, Link, LinkState } from "../host/link";
 import type { MachineProfile, MachinesApi, MachinesState } from "../host/machines";
 import { App } from "./App";
-import { AppSettingsDialog } from "./dialogs/AppSettingsDialog";
 import { QuotaSection } from "./dialogs/QuotaSection";
 import { PASSIVE_CHECK_TOOLTIP, QuotaRail, RING_CIRCUMFERENCE, ringStrokeDashoffset, thresholdTickLine } from "./QuotaRail";
 import { TaskDrawer } from "./TaskDrawer";
@@ -145,7 +144,7 @@ function makeStatus(sources: QuotaSourceView[], updatedAtMs = NOW): QuotaStatusV
   };
 }
 
-const hostWith = (...capabilities: string[]): HostIdentityInfo => ({
+const HOST: HostIdentityInfo = {
   hostId: "h1",
   bootId: "b1",
   os: "macos",
@@ -153,11 +152,8 @@ const hostWith = (...capabilities: string[]): HostIdentityInfo => ({
   hostname: "mac",
   homeDir: "/Users/demo",
   pathSep: "/",
-  capabilities,
-});
-
-const QUOTA_HOST = hostWith("fs-browse", "global-rules", "host-capabilities", "quota-thresholds");
-const OLD_HOST = hostWith("fs-browse", "global-rules", "host-capabilities");
+  capabilities: ["update-readiness", "member-mcp"],
+};
 
 let root: Root | null = null;
 
@@ -531,7 +527,7 @@ describe("QuotaSection & AppSettingsDialog Quota tab", () => {
 
     const host = quotaHost(makeStatus([codex79, codex80, codex81, claude89, claude90, claude91, apiKeyCodex]));
     const page = await mount(
-      <QuotaSection bridge={host.bridge} supported connected hostLabel="Local" />,
+      <QuotaSection bridge={host.bridge} connected hostLabel="Local" />,
     );
     await settle();
 
@@ -617,31 +613,6 @@ describe("QuotaSection & AppSettingsDialog Quota tab", () => {
     ]);
   });
 
-  it("disables Quota tab gracefully on hosts without quota-thresholds capability", async () => {
-    const requests: HostRequest[] = [];
-    const bridge: Bridge = {
-      onEvent: () => () => undefined,
-      request: async (req) => {
-        requests.push(req);
-        return { kind: "ok" };
-      },
-    };
-    const page = await mount(
-      <AppSettingsDialog
-        bridge={bridge}
-        hostLabel="Legacy Host"
-        isRemote
-        host={OLD_HOST}
-        initialSection="quota"
-        onClose={() => undefined}
-      />,
-    );
-    await settle();
-    expect(page.querySelector("#settings-tab-quota")?.getAttribute("aria-selected")).toBe("true");
-    expect(page.querySelector("#settings-panel-quota")?.textContent).toContain("This host is too old for quota thresholds");
-    expect(page.querySelector("#settings-panel-quota input")).toBeNull();
-    expect(requests.filter((r) => r.op === "quotaStatusGet")).toHaveLength(0);
-  });
 });
 
 describe("App live sync, host switching, sidebar layout, and TaskDrawer SlotWait", () => {
@@ -679,7 +650,7 @@ describe("App live sync, host switching, sidebar layout, and TaskDrawer SlotWait
     let active = "local";
     const listeners = new Set<(event: HostEvent) => void>();
     const stateListeners = new Set<() => void>();
-    let linkState: LinkState = { kind: "connected", hostVersion: "4.0.0-alpha.42", since: 1, host: QUOTA_HOST };
+    let linkState: LinkState = { kind: "connected", hostVersion: "4.0.0-alpha.42", since: 1, host: HOST };
 
     const localStatus = makeStatus([makeSource({ scopeKey: "codex:local", label: "Codex Local", usedPct: 45 })]);
     const remoteStatus = makeStatus([makeSource({ scopeKey: "claude:remote", harness: "claude", provider: "claude", label: "Claude Remote", usedPct: 92, atThreshold: true, threshold: { scopeKey: "claude:remote", enabled: true, thresholdPct: 90 }, canRefresh: false })]);
@@ -714,7 +685,7 @@ describe("App live sync, host switching, sidebar layout, and TaskDrawer SlotWait
             kind: "connected",
             hostVersion: "4.0.0-alpha.42",
             since: linkState.kind === "connected" ? linkState.since + 1 : 2,
-            host: id === "local" ? QUOTA_HOST : { ...QUOTA_HOST, hostId: "h-remote" },
+            host: id === "local" ? HOST : { ...HOST, hostId: "h-remote" },
           };
           for (const fn of stateListeners) fn();
         })}
@@ -769,28 +740,6 @@ describe("App live sync, host switching, sidebar layout, and TaskDrawer SlotWait
     });
     expect(page.querySelector(".quota-rail")).toBeNull();
     expect(page.querySelector(".shell")?.getAttribute("data-quota-rail")).toBeNull();
-  });
-
-  it("hides QuotaRail completely when connected to a host lacking quota-thresholds capability", async () => {
-    const requests: HostRequest[] = [];
-    const oldState: LinkState = { kind: "connected", hostVersion: "4.0.0-alpha.41", since: 1, host: OLD_HOST };
-    const link: Link = {
-      state: () => oldState,
-      onState: () => () => undefined,
-      onEvent: () => () => undefined,
-      request: async (req) => {
-        requests.push(req);
-        if (req.op === "board" && req.call.call === "projectList") {
-          return { kind: "board", reply: { reply: "projects", projects: [] } };
-        }
-        return { kind: "ok" };
-      },
-    };
-    const page = await mount(<App link={link} />);
-    await settle();
-    expect(page.querySelector(".quota-rail")).toBeNull();
-    expect(page.querySelector(".shell")?.getAttribute("data-quota-rail")).toBeNull();
-    expect(requests.filter((r) => r.op === "quotaStatusGet")).toHaveLength(0);
   });
 
   it("renders SlotWait::QuotaThreshold cleanly inside TaskDrawer", async () => {
@@ -909,7 +858,7 @@ describe("T-2051 review regressions (placeholder scope, monotonic snapshots, key
       },
     };
 
-    const page = await mount(<QuotaSection bridge={bridge} supported connected hostLabel="Local" />);
+    const page = await mount(<QuotaSection bridge={bridge} connected hostLabel="Local" />);
     await settle();
 
     // Placeholder scope codex:unknown has no editable threshold form and explains why.
@@ -1001,7 +950,7 @@ describe("T-2051 review regressions (placeholder scope, monotonic snapshots, key
     } as Bridge;
 
     function Meter() {
-      const quota = useQuotaStatus({ bridge, supported: true, since: 1, scope: "host" });
+      const quota = useQuotaStatus({ bridge, enabled: true, since: 1, scope: "host" });
       return (
         <div>
           <span data-testid="pct">{quota.status?.sources[0]?.usedPct}</span>
@@ -1056,7 +1005,7 @@ describe("T-2051 review regressions (placeholder scope, monotonic snapshots, key
       },
     } as Bridge;
 
-    const page = await mount(<QuotaSection bridge={bridge} supported connected hostLabel="Local" onSaid={onSaid} />);
+    const page = await mount(<QuotaSection bridge={bridge} connected hostLabel="Local" onSaid={onSaid} />);
     const input = page.querySelector<HTMLInputElement>("input[type=number]")!;
     await act(async () => setInputValue(input, "82"));
     expect(input.value).toBe("82");
@@ -1091,7 +1040,7 @@ describe("T-2051 review regressions (placeholder scope, monotonic snapshots, key
       },
     } as Bridge;
 
-    const page = await mount(<QuotaSection bridge={bridge} supported connected hostLabel="Local" />);
+    const page = await mount(<QuotaSection bridge={bridge} connected hostLabel="Local" />);
     const input = page.querySelector<HTMLInputElement>("input[type=number]")!;
     await act(async () => setInputValue(input, "82"));
     await act(async () => page.querySelector<HTMLButtonElement>("button[type=submit]")!.click());
@@ -1133,7 +1082,7 @@ describe("T-2051 review regressions (placeholder scope, monotonic snapshots, key
       },
     } as Bridge;
 
-    const page = await mount(<QuotaSection bridge={bridge} supported connected hostLabel="Local" />);
+    const page = await mount(<QuotaSection bridge={bridge} connected hostLabel="Local" />);
     const input = page.querySelector<HTMLInputElement>("input[type=number]")!;
     await act(async () => setInputValue(input, "82"));
     await act(async () => page.querySelector<HTMLButtonElement>("button[type=submit]")!.click());
@@ -1290,7 +1239,7 @@ describe("T-2134 passiveLive on-demand Check usage and activePoll Refresh all sc
       },
     };
 
-    const page = await mount(<QuotaSection bridge={bridge} supported connected hostLabel="Local" />);
+    const page = await mount(<QuotaSection bridge={bridge} connected hostLabel="Local" />);
     await settle();
 
     // No activePoll sources -> header must NOT render a "Refresh all" button.
@@ -1351,7 +1300,7 @@ describe("T-2134 passiveLive on-demand Check usage and activePoll Refresh all sc
       },
     };
 
-    const page = await mount(<QuotaSection bridge={bridge} supported connected hostLabel="Local" />);
+    const page = await mount(<QuotaSection bridge={bridge} connected hostLabel="Local" />);
     await settle();
 
     const refreshAllBtn = page.querySelector<HTMLButtonElement>(".quota-section-head button")!;
@@ -1429,9 +1378,9 @@ describe("T-2134 passiveLive on-demand Check usage and activePoll Refresh all sc
 
     let exposedRefresh!: (scopeKey?: string) => Promise<{ ok: boolean; view?: QuotaStatusView; error?: string }>;
     function Harness() {
-      const quota = useQuotaStatus({ bridge, supported: true, since: 1, scope: "local:1" });
+      const quota = useQuotaStatus({ bridge, enabled: true, since: 1, scope: "local:1" });
       exposedRefresh = quota.refresh;
-      return <QuotaSection bridge={bridge} supported connected hostLabel="Local" quota={quota} />;
+      return <QuotaSection bridge={bridge} connected hostLabel="Local" quota={quota} />;
     }
 
     const page = await mount(<Harness />);
@@ -1562,7 +1511,7 @@ describe("T-2134 passiveLive on-demand Check usage and activePoll Refresh all sc
 
     let quotaState!: ReturnType<typeof useQuotaStatus>;
     function Probe() {
-      quotaState = useQuotaStatus({ bridge, supported: true, since: 1, scope: "local:1" });
+      quotaState = useQuotaStatus({ bridge, enabled: true, since: 1, scope: "local:1" });
       return <span data-testid="scopes">{[...quotaState.refreshingScopes].join(",")}</span>;
     }
 
@@ -1605,7 +1554,7 @@ describe("T-2134 passiveLive on-demand Check usage and activePoll Refresh all sc
     expect(page.querySelector('[data-testid="scopes"]')?.textContent).toBe("");
   });
 
-  it("T-2144 rejects stale refresh responses after support off/on or A->B->A scope toggle without clobbering newer state", async () => {
+  it("T-2144 rejects stale refresh responses after being turned off and on, or A->B->A scope toggle without clobbering newer state", async () => {
     const codex = makeSource({ scopeKey: "codex:sub:work", support: "activePoll", canRefresh: true, usedPct: 10 });
     const resolvers: Array<(res: HostResponse) => void> = [];
     const bridge: Bridge = {
@@ -1624,8 +1573,8 @@ describe("T-2134 passiveLive on-demand Check usage and activePoll Refresh all sc
     };
 
     let quotaState!: ReturnType<typeof useQuotaStatus>;
-    function Probe({ supported, scope }: { supported: boolean; scope: string }) {
-      quotaState = useQuotaStatus({ bridge, supported, since: 1, scope });
+    function Probe({ enabled, scope }: { enabled: boolean; scope: string }) {
+      quotaState = useQuotaStatus({ bridge, enabled, since: 1, scope });
       return (
         <div>
           <span data-testid="pct">{quotaState.status?.sources[0]?.usedPct ?? ""}</span>
@@ -1634,7 +1583,7 @@ describe("T-2134 passiveLive on-demand Check usage and activePoll Refresh all sc
       );
     }
 
-    const page = await mount(<Probe supported scope="A" />);
+    const page = await mount(<Probe enabled scope="A" />);
     await settle();
     expect(page.querySelector('[data-testid="pct"]')?.textContent).toBe("10");
 
@@ -1645,10 +1594,10 @@ describe("T-2134 passiveLive on-demand Check usage and activePoll Refresh all sc
 
     // Toggle A -> B -> A while the first refresh is still in flight, then start a fresh refresh on A.
     await act(async () => {
-      root?.render(<Probe supported scope="B" />);
+      root?.render(<Probe enabled scope="B" />);
     });
     await act(async () => {
-      root?.render(<Probe supported scope="A" />);
+      root?.render(<Probe enabled scope="A" />);
     });
     await settle();
 

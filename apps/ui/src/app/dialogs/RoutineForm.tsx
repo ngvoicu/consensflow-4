@@ -70,10 +70,9 @@ function Preview({ bridge, project, schedule }: { bridge: Bridge; project: strin
 }
 
 /** What a run has to work with on this host, and when it cannot run at all: only told here, and set in Settings. */
-function HostNotes({ bridge, canHostCapabilities }: { bridge: Bridge; canHostCapabilities: boolean }) {
+function HostNotes({ bridge }: { bridge: Bridge }) {
   const [capabilities, setCapabilities] = useState<HostCapabilitiesView | string | null>(null);
   useEffect(() => {
-    if (!canHostCapabilities) return;
     let latest = true;
     void tell(bridge, { op: "hostCapabilitiesGet" }).then((answer) => {
       if (latest) setCapabilities(answer.ok ? answer.view : answer.why);
@@ -81,9 +80,8 @@ function HostNotes({ bridge, canHostCapabilities }: { bridge: Bridge; canHostCap
     return () => {
       latest = false;
     };
-  }, [bridge, canHostCapabilities]);
+  }, [bridge]);
   const statusOf = (kind: (typeof CAPABILITIES)[number]["kind"]) => {
-    if (!canHostCapabilities) return "not told by this host";
     if (capabilities === null) return "reading…";
     if (typeof capabilities === "string") return `could not be read: ${capabilities}`;
     const short = capabilities.rows.some((row) => row.capability === kind && row.reason !== NOT_INSTALLED && needsAttention(row));
@@ -114,8 +112,6 @@ export function RoutineForm({
   routine,
   regular,
   hasCoordinator,
-  canHostCapabilities,
-  canOnDemand = false,
   onUnsaved,
   onSaved,
   onCancel,
@@ -126,9 +122,6 @@ export function RoutineForm({
   /** The Counsels a routine may ask. */
   regular: readonly MemberView[];
   hasCoordinator: boolean;
-  canHostCapabilities: boolean;
-  /** Whether the host takes a routine without a schedule. One that is on demand already can always be changed. */
-  canOnDemand?: boolean | undefined;
   /** Told whether something is written here that is not saved. */
   onUnsaved: (unsaved: boolean) => void;
   onSaved: (told: RoutineView) => void;
@@ -146,7 +139,6 @@ export function RoutineForm({
   const set = (more: Partial<RoutineDraft>) => setDraft((was) => ({ ...was, ...more }));
   const setSchedule = (more: Partial<RoutineSchedule>) => setDraft((was) => ({ ...was, schedule: { ...was.schedule, ...more } }));
   const { schedule } = draft;
-  const choosesMode = canOnDemand || first.onDemand || draft.onDemand;
 
   // A Counsel may leave while the form is open: whoever is asked is always one of those shown.
   const spec = specOfRoutine({ ...draft, members: draft.members.filter((name) => names.includes(name)) }, hasCoordinator);
@@ -233,24 +225,22 @@ export function RoutineForm({
 
         <fieldset className="project-section">
           <legend>Schedule</legend>
-          {choosesMode ? (
-            <div className="routine-choices" role="radiogroup" aria-label="When it runs">
-              <label className="choice-row">
-                <input type="radio" name={`${ids}-mode`} checked={!draft.onDemand} onChange={() => set({ onDemand: false })} />
-                Scheduled
-              </label>
-              <label className="choice-row">
-                <input
-                  type="radio"
-                  name={`${ids}-mode`}
-                  aria-describedby={draft.onDemand ? `${ids}-on-demand` : undefined}
-                  checked={draft.onDemand}
-                  onChange={() => set({ onDemand: true })}
-                />
-                On demand
-              </label>
-            </div>
-          ) : null}
+          <div className="routine-choices" role="radiogroup" aria-label="When it runs">
+            <label className="choice-row">
+              <input type="radio" name={`${ids}-mode`} checked={!draft.onDemand} onChange={() => set({ onDemand: false })} />
+              Scheduled
+            </label>
+            <label className="choice-row">
+              <input
+                type="radio"
+                name={`${ids}-mode`}
+                aria-describedby={draft.onDemand ? `${ids}-on-demand` : undefined}
+                checked={draft.onDemand}
+                onChange={() => set({ onDemand: true })}
+              />
+              On demand
+            </label>
+          </div>
           {draft.onDemand ? (
             <p className="dialog-help" id={`${ids}-on-demand`}>
               Runs only when you press Run now.
@@ -353,7 +343,7 @@ export function RoutineForm({
           )}
         </fieldset>
 
-        <HostNotes bridge={bridge} canHostCapabilities={canHostCapabilities} />
+        <HostNotes bridge={bridge} />
       </div>
 
       <div className="dialog-actions">

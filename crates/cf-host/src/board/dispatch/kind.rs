@@ -65,7 +65,6 @@ impl Announces {
             BoardCall::ProjectRename { .. }
             | BoardCall::ProjectDescribe { .. }
             | BoardCall::ProjectAutoQuotaRecovery { .. }
-            | BoardCall::ProjectSpecsSet { .. }
             | BoardCall::ProjectRemove
             | BoardCall::ProjectResume
             | BoardCall::ProjectClose

@@ -61,9 +61,9 @@ export function App({
 
   // The host the window is on, and what is supervised on it.
   const host = useHost(link, machines);
-  const { can, latched, sessionScope } = host;
-  const quota = useQuotaStatus({ bridge: link, supported: can.quotaThresholds && !host.leaving, since: host.since, scope: sessionScope });
-  const quotaSources = can.quotaThresholds ? quota.status?.sources ?? [] : [];
+  const { latched, sessionScope } = host;
+  const quota = useQuotaStatus({ bridge: link, enabled: !host.leaving, since: host.since, scope: sessionScope });
+  const quotaSources = quota.status?.sources ?? [];
   const desktop = useDesktopControl({ link, host, onSaid: setSaid });
   const browser = useBrowserSignIn({ link, host, onSaid: setSaid });
 
@@ -84,11 +84,11 @@ export function App({
   const { folds: panels, foldPanel } = workspace.layout;
 
   // The list of projects on the left, its menu, and the acts on what is in it.
-  const list = useProjectsList({ projects, folded: panels.projects, foldedParents: folds.ids, can });
+  const list = useProjectsList({ projects, folded: panels.projects, foldedParents: folds.ids });
   // One act at a time on each project of this host, from its card here or from the line over its board.
-  const acts = useProjectActs(link, sessionScope, can.archive, () => host.canNow("project-archive"));
-  const moves = projectMoves({ acts, list, shown, tellsClosed: can.routines, onChanged: refresh, onSaid: setSaid });
-  const projectMenu = useProjectMenu({ projects, can, overlays, shown, list, moves });
+  const acts = useProjectActs(link, sessionScope);
+  const moves = projectMoves({ acts, list, shown, onChanged: refresh, onSaid: setSaid });
+  const projectMenu = useProjectMenu({ projects, overlays, shown, list, moves });
 
   // What the shell tells of the app itself.
   const updates = useUpdates({ updates: updater, onOpen: () => setDialog({ kind: "updates" }), onSaid: setSaid });
@@ -189,9 +189,6 @@ export function App({
         listHidden={panels.projects && !list.peek.open && !menu}
         rail={list.peek.rail}
         pending={acts.pending}
-        canArchive={can.archive}
-        canThreads={can.threads}
-        tellsClosed={can.routines}
         archivedOpen={list.archivedOpen}
         foldedParents={folds.ids}
         preferredThread={shown.preferredThread}
@@ -297,7 +294,6 @@ export function App({
             desktop={desktop}
             quota={quota}
             hasActiveAgents={Boolean(board?.members.some((m) => m.running))}
-            onOpen={setDialog}
             onChanged={refresh}
             onSaid={setSaid}
             onClose={() => closeDialog(dialog)}
@@ -315,13 +311,12 @@ export function App({
           // Only the shown inbox's project's: another project's board may be loaded meanwhile.
           board={board?.project.slug === inbox.shown.project ? board : null}
           pendingApprovals={(board?.project.slug === inbox.shown.project && board.pendingApprovals) || []}
-          canDismiss={() => host.canNow("question-dismiss")}
           approvals={approvals}
           onSaid={setSaid}
           onShowTerminal={workspace.showTerminal}
           onOpenTask={setOpenTask}
-          onOpenReport={can.routines ? (round) => setDialog({ kind: "routines", initialRound: round }) : undefined}
-          onOpenRoutine={can.routines ? (id) => setDialog({ kind: "routines", initialRoutineId: id }) : undefined}
+          onOpenReport={(round) => setDialog({ kind: "routines", initialRound: round })}
+          onOpenRoutine={(id) => setDialog({ kind: "routines", initialRoutineId: id })}
           onClose={inbox.shut}
           onChanged={inbox.onChanged}
         />

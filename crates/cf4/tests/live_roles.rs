@@ -719,7 +719,6 @@ fn live_devin_imported_chief_knows_its_role_and_its_earlier_conversation() {
     let start = cf_proto::BoardCall::ProjectStart {
         dir: scene.project.to_string_lossy().into_owned(),
         name: None,
-        specs: None,
         members: vec![cf_proto::board::MemberSpec {
             name: "chief".to_owned(),
             role: MemberRole::Chief,

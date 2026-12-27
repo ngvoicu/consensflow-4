@@ -3,13 +3,7 @@
 //! `rules_of` is the one table. The host and `cf4` ask it through [`BoardCall::policy`], and the
 //! window reads `apps/ui/src/bindings/BoardCallPolicy.ts`, which the tests write from the same rules.
 
-use ts_rs::TS;
-
 use crate::board::BoardCall;
-use crate::host::{
-    CONSENSUS_SEARCH_CAPABILITY, PROJECT_THREADS_CAPABILITY, ROUTINES_CAPABILITY, ROUTINE_DRAFT_CAPABILITY,
-    ROUTINE_ON_DEMAND_CAPABILITY,
-};
 
 /// What carrying a call out changes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -92,49 +86,6 @@ impl HostIdRetry {
     }
 }
 
-/// What was added to the board under the protocol spoken now: a host of it may be from before, so
-/// each is asked only of one that advertises it at hello.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, TS)]
-#[ts(export, rename_all = "kebab-case")]
-pub enum BoardCapability {
-    ProjectThreads,
-    ConsensusSearch,
-    Routines,
-    RoutineDraft,
-    RoutineOnDemand,
-}
-
-impl BoardCapability {
-    /// The word a host advertises it with.
-    pub const fn word(self) -> &'static str {
-        match self {
-            Self::ProjectThreads => PROJECT_THREADS_CAPABILITY,
-            Self::ConsensusSearch => CONSENSUS_SEARCH_CAPABILITY,
-            Self::Routines => ROUTINES_CAPABILITY,
-            Self::RoutineDraft => ROUTINE_DRAFT_CAPABILITY,
-            Self::RoutineOnDemand => ROUTINE_ON_DEMAND_CAPABILITY,
-        }
-    }
-}
-
-/// What a call needs its host to advertise, in the order it is looked at.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct CallCapabilities {
-    from_person: &'static [BoardCapability],
-    from_member: &'static [BoardCapability],
-}
-
-impl CallCapabilities {
-    /// `by_member`: a team member calls, not the person.
-    pub const fn of(self, by_member: bool) -> &'static [BoardCapability] {
-        if by_member {
-            self.from_member
-        } else {
-            self.from_person
-        }
-    }
-}
-
 /// What a call is to those that carry it, its payload looked at.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct BoardCallPolicy {
@@ -142,7 +93,6 @@ pub struct BoardCallPolicy {
     pub receipt_scope: ReceiptScope,
     pub audience: CallAudience,
     pub host_id_retry: HostIdRetry,
-    pub capabilities: CallCapabilities,
 }
 
 impl BoardCallPolicy {
@@ -153,7 +103,6 @@ impl BoardCallPolicy {
             }
             PolicyChange::Receipt(scope) => self.receipt_scope = scope,
             PolicyChange::Retry(retry) => self.host_id_retry = retry,
-            PolicyChange::Needs(all) => self.capabilities = CallCapabilities { from_person: all, from_member: all },
         }
         self
     }
@@ -172,11 +121,9 @@ pub enum PayloadCase {
     Blind,
     Checks,
     Memory,
-    OnDemand,
     SessionId,
     Sessions,
     Specs,
-    Workspace,
 }
 
 /// How a [`PayloadCase`] is read of a call that is not yet a [`BoardCall`], as the window holds it. A
@@ -188,24 +135,20 @@ pub enum CaseReading {
     IsGiven,
     /// It is a list with something in it: an empty one says no more than none.
     HasItems,
-    /// The routine has no schedule ([`crate::RoutineSchedule::is_on_demand`]).
-    IsOnDemand,
 }
 
 impl PayloadCase {
-    /// The name the window knows the case by, which is its field's but for `onDemand`, and how it is
-    /// read there: as [`BoardCall::matches_case`] reads it here.
+    /// The field the window reads the case of, and how it is read there: as
+    /// [`BoardCall::matches_case`] reads it here.
     pub const fn on_the_wire(self) -> (&'static str, CaseReading) {
         match self {
             Self::Assignee => ("assignee", CaseReading::IsGiven),
             Self::Blind => ("blind", CaseReading::IsTrue),
             Self::Checks => ("checks", CaseReading::IsGiven),
             Self::Memory => ("memory", CaseReading::IsGiven),
-            Self::OnDemand => ("onDemand", CaseReading::IsOnDemand),
             Self::SessionId => ("session_id", CaseReading::IsGiven),
             Self::Sessions => ("sessions", CaseReading::HasItems),
             Self::Specs => ("specs", CaseReading::HasItems),
-            Self::Workspace => ("workspace", CaseReading::IsTrue),
         }
     }
 }
@@ -217,8 +160,6 @@ enum PolicyChange {
     Only(Callers, &'static str),
     Receipt(ReceiptScope),
     Retry(HostIdRetry),
-    /// It needs all of these: what it needs in any case, and then more.
-    Needs(&'static [BoardCapability]),
 }
 
 /// The policy of one kind of call, and what its payload changes in it, in this order.
@@ -229,7 +170,7 @@ struct CallRules {
 }
 
 /// Each starts from [`CallRules::new`]: what a call of the table says nothing more of is decided by
-/// the board's own rules, may go again to any host, and needs no capability.
+/// the board's own rules, and may go again to any host.
 impl CallRules {
     const LOOKS: Self = Self::new(BoardCallEffect::ReadOnly, ReceiptScope::None);
     const LEDGER: Self = Self::new(BoardCallEffect::PureLedger, ReceiptScope::Global);
@@ -240,15 +181,14 @@ impl CallRules {
     const LIVE_TERMINAL: Self = Self::new(BoardCallEffect::LiveSideEffect, ReceiptScope::Global);
     const LIVE_TOOL: Self = Self::new(BoardCallEffect::LiveSideEffect, ReceiptScope::None);
 
-    /// The defaults of the other three: [`CallAudience::BoardDecides`], [`HostIdRetry::AnyHost`] and
-    /// no capabilities. A call that is to be narrower must say so: nothing asks for it.
+    /// The defaults of the other two: [`CallAudience::BoardDecides`] and [`HostIdRetry::AnyHost`]. A
+    /// call that is to be narrower must say so: nothing asks for it.
     const fn new(effect: BoardCallEffect, receipt_scope: ReceiptScope) -> Self {
         let always = BoardCallPolicy {
             effect,
             receipt_scope,
             audience: CallAudience::BoardDecides,
             host_id_retry: HostIdRetry::AnyHost,
-            capabilities: CallCapabilities { from_person: &[], from_member: &[] },
         };
         Self { always, when: &[] }
     }
@@ -269,20 +209,6 @@ impl CallRules {
         self
     }
 
-    const fn needs(mut self, all: &'static [BoardCapability]) -> Self {
-        self.always = self.always.with(PolicyChange::Needs(all));
-        self
-    }
-
-    const fn needs_by_caller(
-        mut self,
-        from_person: &'static [BoardCapability],
-        from_member: &'static [BoardCapability],
-    ) -> Self {
-        self.always.capabilities = CallCapabilities { from_person, from_member };
-        self
-    }
-
     const fn when(mut self, when: &'static [(PayloadCase, PolicyChange)]) -> Self {
         self.when = when;
         self
@@ -296,12 +222,11 @@ impl CallRules {
 macro_rules! rules_by_kind {
     ($($($kind:ident)|+ => $rules:expr,)+) => {
         fn rules_of(call: &BoardCall) -> CallRules {
-            use BoardCapability::{ConsensusSearch, ProjectThreads, RoutineDraft, RoutineOnDemand, Routines};
             use CallRules as R;
             use Callers::{Counsel, Person, PersonAndCounsel};
             use HostIdRetry::{Draft, MemoryRead, NativeSpecRead, NativeSpecWrite, SameHostFromWindow, W2bWrite};
-            use PayloadCase::{Assignee, Blind, Checks, Memory, OnDemand, SessionId, Sessions, Specs, Workspace};
-            use PolicyChange::{Needs, Only, Receipt, Retry};
+            use PayloadCase::{Assignee, Blind, Checks, Memory, SessionId, Sessions, Specs};
+            use PolicyChange::{Only, Receipt, Retry};
 
             match call {
                 $($(BoardCall::$kind { .. })|+ => {
@@ -322,20 +247,17 @@ const CHANGES_A_ROUTINE: &str = "only the person may change or run a routine";
 
 rules_by_kind! {
     // Projects and the settings of the app.
-    ProjectLookup | ProjectList | SpecsGet | SpecsTree | SpecsFile | GlobalRulesGet => R::LOOKS,
+    ProjectLookup | ProjectList | SpecsTree | SpecsFile | GlobalRulesGet => R::LOOKS,
     ProjectStart => R::PANES
         .only(Person, "only the person may start a project")
         .when(&[(Sessions, Retry(SameHostFromWindow))]),
     // Asked of the thread it is made from: its receipt goes as that one is removed.
     ProjectThreadStart => R::LEDGER_OF_PROJECT
         .only(Person, "only the person may start a thread")
-        .retry(W2bWrite)
-        .needs(&[ProjectThreads]),
+        .retry(W2bWrite),
     ProjectResume | ProjectClose | ProjectRemove => R::PANES,
-    // Any host gives a thread a name of its own.
-    ProjectRename => R::LEDGER.when(&[(Workspace, Needs(&[ProjectThreads]))]),
-    ProjectArchive | ProjectRestore | ProjectDescribe | ProjectAutoQuotaRecovery => R::LEDGER,
-    SpecsSet | ProjectSpecsSet | GlobalRulesSet => R::LEDGER,
+    ProjectRename | ProjectArchive | ProjectRestore | ProjectDescribe | ProjectAutoQuotaRecovery => R::LEDGER,
+    GlobalRulesSet => R::LEDGER,
     DefaultTeamGet => R::LOOKS.only(Person, DEFAULT_TEAM),
     DefaultTeamSet | TeamApplyDefault => R::LEDGER.only(Person, DEFAULT_TEAM),
     DefaultCounselGet => R::LOOKS.only(Person, DEFAULT_COUNSEL),
@@ -398,33 +320,20 @@ rules_by_kind! {
     DesktopStatus => R::LOOKS,
 
     // Consensus rounds.
-    ConsensusList | ConsensusShow => R::LOOKS,
-    ConsensusSearch => R::LOOKS.needs(&[ConsensusSearch]),
+    ConsensusList | ConsensusShow | ConsensusSearch => R::LOOKS,
     ConsensusAsk | ConsensusAmend | ConsensusNote | ConsensusClose => R::LEDGER,
     ConsensusReply | ConsensusClarify | ConsensusSkip | ConsensusSummarizeNow => R::LEDGER,
 
-    // Routines. A host from before drafts lists them for the person alone, and one from before
-    // routines on demand refuses those as having no day to run on.
-    RoutineList => R::LOOKS
-        .only_before_session(PersonAndCounsel, "only the user and Counsels may list routines")
-        .needs_by_caller(&[Routines], &[RoutineDraft]),
-    RoutineRuns | RoutinePreview => R::LOOKS
-        .only_before_session(Person, READS_ROUTINE_RUNS)
-        .needs(&[Routines]),
-    RoutineSave => R::LEDGER_OF_PROJECT
+    // Routines.
+    RoutineList =>
+        R::LOOKS.only_before_session(PersonAndCounsel, "only the user and Counsels may list routines"),
+    RoutineRuns | RoutinePreview => R::LOOKS.only_before_session(Person, READS_ROUTINE_RUNS),
+    RoutineSave | RoutineSetEnabled | RoutineRemove | RoutineRunNow => R::LEDGER_OF_PROJECT
         .only(Person, CHANGES_A_ROUTINE)
-        .retry(SameHostFromWindow)
-        .needs(&[Routines])
-        .when(&[(OnDemand, Needs(&[Routines, RoutineOnDemand]))]),
+        .retry(SameHostFromWindow),
     RoutineDraft => R::LEDGER_OF_PROJECT
         .only_before_session(Counsel, "only a Counsel may draft a routine")
-        .retry(W2bWrite)
-        .needs(&[RoutineDraft])
-        .when(&[(OnDemand, Needs(&[RoutineDraft, RoutineOnDemand]))]),
-    RoutineSetEnabled | RoutineRemove | RoutineRunNow => R::LEDGER_OF_PROJECT
-        .only(Person, CHANGES_A_ROUTINE)
-        .retry(SameHostFromWindow)
-        .needs(&[Routines]),
+        .retry(W2bWrite),
 }
 
 impl BoardCall {
@@ -445,14 +354,9 @@ impl BoardCall {
                 matches!(self, Self::TaskNew { checks: Some(_), .. } | Self::TaskEdit { checks: Some(_), .. })
             }
             PayloadCase::Memory => matches!(self, Self::TaskFinish { memory: Some(_), .. }),
-            PayloadCase::OnDemand => {
-                matches!(self, Self::RoutineSave { routine, .. } | Self::RoutineDraft { routine }
-                    if routine.schedule.is_on_demand())
-            }
             PayloadCase::SessionId => matches!(self, Self::MemberAdd { session_id: Some(_), .. }),
             PayloadCase::Sessions => matches!(self, Self::ProjectStart { sessions, .. } if !sessions.is_empty()),
             PayloadCase::Specs => matches!(self, Self::TaskNew { specs: Some(specs), .. } if !specs.is_empty()),
-            PayloadCase::Workspace => matches!(self, Self::ProjectRename { workspace: true, .. }),
         }
     }
 }

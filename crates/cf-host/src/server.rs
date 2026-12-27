@@ -6,11 +6,7 @@ use std::time::Duration;
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine;
 use cf_panes::{PaneConfig, PaneEvent, PaneHandle};
-use cf_proto::host::{
-    BROWSER_USE_CAPABILITY, COMPUTER_USE_CAPABILITY, COMPUTER_USE_EXTENDED_CAPABILITY, HOST_CAPABILITIES_CAPABILITY,
-    MEMBER_MCP_CAPABILITY, NATIVE_SPECS_CAPABILITY, PROJECT_ARCHIVE_CAPABILITY, PROJECT_MEMORY_CAPABILITY,
-    TASK_CHECKS_CAPABILITY, TASK_SPEC_LINKS_CAPABILITY,
-};
+use cf_proto::host::MEMBER_MCP_CAPABILITY;
 use cf_proto::{
     negotiate_protocol, BoardCall, HostErrorCode, HostEvent, HostRequest, HostResponse, SessionMode, MAX_FRAME_BYTES,
     MIN_PROTOCOL_VERSION, PROTOCOL_VERSION, REPLAY_CHUNK_BYTES,
@@ -24,6 +20,7 @@ use crate::board::{agent_reads_reply, BoardConfig, BoardRuntime, LinkConn};
 use crate::desktop::{DesktopCallOutcome, DesktopService};
 use crate::lease::LEASE_REAP_INTERVAL;
 use crate::registry::PaneRegistry;
+use crate::updater::UPDATE_READINESS_CAPABILITY;
 use crate::wire::{self, Accepted, LineRead, Listener};
 
 mod member;
@@ -110,39 +107,8 @@ impl HostIdentity {
         let hostname = detect_hostname(env);
         let home_dir = env.user_home().map(|p| p.to_string_lossy().into_owned()).unwrap_or_default();
         let path_sep = if cfg!(windows) { "\\" } else { "/" }.to_owned();
-        // Every host of Protocol 31 has those up to `consensus-group`. They stay advertised until the
-        // next protocol for the clients of `alpha.52`-`alpha.57`, which still look for them.
-        let capabilities = vec![
-            "range-negotiation".to_owned(),
-            "chunked-replay".to_owned(),
-            "control-priority".to_owned(),
-            "op-id".to_owned(),
-            "fs-browse".to_owned(),
-            "login-pane".to_owned(),
-            "update-readiness".to_owned(),
-            "global-rules".to_owned(),
-            "question-dismiss".to_owned(),
-            "message-revise".to_owned(),
-            "task-outcomes".to_owned(),
-            PROJECT_ARCHIVE_CAPABILITY.to_owned(),
-            cf_proto::CONTINUE_SESSION_ID_CAPABILITY.to_owned(),
-            MEMBER_MCP_CAPABILITY.to_owned(),
-            PROJECT_MEMORY_CAPABILITY.to_owned(),
-            TASK_CHECKS_CAPABILITY.to_owned(),
-            TASK_SPEC_LINKS_CAPABILITY.to_owned(),
-            HOST_CAPABILITIES_CAPABILITY.to_owned(),
-            cf_proto::QUOTA_THRESHOLDS_CAPABILITY.to_owned(),
-            BROWSER_USE_CAPABILITY.to_owned(),
-            COMPUTER_USE_CAPABILITY.to_owned(),
-            COMPUTER_USE_EXTENDED_CAPABILITY.to_owned(),
-            NATIVE_SPECS_CAPABILITY.to_owned(),
-            cf_proto::CONSENSUS_GROUP_CAPABILITY.to_owned(),
-            cf_proto::CONSENSUS_SEARCH_CAPABILITY.to_owned(),
-            cf_proto::ROUTINES_CAPABILITY.to_owned(),
-            cf_proto::ROUTINE_DRAFT_CAPABILITY.to_owned(),
-            cf_proto::ROUTINE_ON_DEMAND_CAPABILITY.to_owned(),
-            cf_proto::PROJECT_THREADS_CAPABILITY.to_owned(),
-        ];
+        // Whatever else a host of this protocol does, every one of it does.
+        let capabilities = vec![UPDATE_READINESS_CAPABILITY.to_owned(), MEMBER_MCP_CAPABILITY.to_owned()];
         Self {
             host_id,
             boot_id,

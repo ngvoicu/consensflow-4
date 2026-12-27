@@ -115,9 +115,9 @@ describe("the dev bridge's connection to the host", () => {
   });
 
   it.each([
-    { kind: "hello", capabilities: "question-dismiss" },
-    { kind: "hello", capabilities: ["question-dismiss", null] },
-    { kind: "ok", capabilities: ["question-dismiss"] },
+    { kind: "hello", capabilities: "update-readiness" },
+    { kind: "hello", capabilities: ["update-readiness", null] },
+    { kind: "ok", capabilities: ["update-readiness"] },
   ])("ignores invalid capability reports in %j", async (hello) => {
     host.hello = hello;
     const bridge = new HostSocket(host.path);
@@ -153,9 +153,9 @@ describe("the dev bridge's connection to the host", () => {
     expect(await bridge.hello()).toMatchObject({ capabilities: [] });
     await host.stop();
     await expect(bridge.hello()).rejects.toThrow();
-    host.hello["capabilities"] = ["question-dismiss"];
+    host.hello["capabilities"] = ["update-readiness"];
     await host.start();
-    expect(await bridge.hello()).toMatchObject({ capabilities: ["question-dismiss"] });
+    expect(await bridge.hello()).toMatchObject({ capabilities: ["update-readiness"] });
     expect(await bridge.request({ op: "ping" })).toEqual({ kind: "ok" });
     bridge.end();
   });
@@ -247,37 +247,27 @@ describe("a page that reaches the host through the dev server", () => {
       max_frame_bytes: 1_048_576,
     };
     expect(await connect()).toStrictEqual({ ...anonymous, capabilities: [] });
-    host.hello["capabilities"] = ["question-dismiss"];
-    expect(await connect()).toStrictEqual({ ...anonymous, capabilities: ["question-dismiss"] });
+    host.hello["capabilities"] = ["update-readiness"];
+    expect(await connect()).toStrictEqual({ ...anonymous, capabilities: ["update-readiness"] });
   });
 
   it("gives the link only the current socket's capabilities", async () => {
-    host.hello["capabilities"] = ["global-rules", "routines"];
+    host.hello["capabilities"] = ["update-readiness", "member-mcp"];
     const link = new ShellLink({
       connect: async () => (await call("/__host/connect", { method: "POST" })).json(),
       request: async (request) => (await call("/__host/request", { method: "POST", body: JSON.stringify(request) })).json(),
     });
-    const listRoutines = () =>
-      link.request({
-        op: "board",
-        project: "demo",
-        member: null,
-        session: null,
-        call: { call: "routineList" },
-      });
     try {
       expect(await until(() => link.state().kind === "connected")).toBe(true);
       expect(link.state()).toMatchObject({
-        host: { hostId: "", bootId: "", capabilities: ["global-rules", "routines"] },
+        host: { hostId: "", bootId: "", capabilities: ["update-readiness", "member-mcp"] },
       });
-      await expect(listRoutines()).resolves.toEqual({ kind: "ok" });
 
-      host.hello["capabilities"] = ["global-rules"];
+      host.hello["capabilities"] = ["member-mcp"];
       link.retryNow();
       expect(await until(() => link.state().kind === "connected")).toBe(true);
-      expect(link.state()).toMatchObject({ host: { capabilities: ["global-rules"] } });
-      await expect(listRoutines()).rejects.toThrow(/does not support routines/);
-      expect(host.heard).toEqual(["hello", "board", "hello"]);
+      expect(link.state()).toMatchObject({ host: { capabilities: ["member-mcp"] } });
+      expect(host.heard).toEqual(["hello", "hello"]);
     } finally {
       link.dispose();
     }

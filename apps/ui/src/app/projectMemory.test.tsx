@@ -289,11 +289,11 @@ describe("how project memory is worded and measured", () => {
 describe("Specs and Memory on the top bar", () => {
   const bar = (page: ParentNode) => page.querySelector(".command-bar")!;
 
-  it("sit side by side between Team inbox and Settings, and each opens its dialog", async () => {
+  it("sit side by side between Team inbox and Routines, and each opens its dialog", async () => {
     const host = makeHost();
     const page = await mount(<App link={host.link} />);
     const words = [...bar(page).querySelectorAll("button")].map((one) => one.textContent?.trim());
-    expect(words.slice(words.indexOf("Team inbox"))).toEqual(["Team inbox", "Specs", "Memory", "Settings", "New project", ""]);
+    expect(words.slice(words.indexOf("Team inbox"))).toEqual(["Team inbox", "Specs", "Memory", "Routines", "Settings", "New project", ""]);
     expect(words).not.toContain("Project specs");
     for (const name of ["Specs", "Memory"]) {
       expect(button(bar(page), name)?.className).toBe("quiet-button");

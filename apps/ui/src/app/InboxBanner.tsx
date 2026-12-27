@@ -17,29 +17,27 @@ export interface InboxItem {
 
 /**
  * The projects whose inbox waits for the person, in the order listed: the active ones, and the
- * paused ones, whose routines still run and report. None that is closed or archived, and with
- * `canRoutines` false none that is paused either: such a host runs no routines, and does not say
- * which it closed. The project whose board is loaded is counted from that board, as the top bar's
- * Inbox is, so reading, approving, closing or resuming shows here at once; the others from the
- * list. None while the host is not connected: the list kept through a drop is no longer the host's.
+ * paused ones, whose routines still run and report. None that is closed or archived. The project
+ * whose board is loaded is counted from that board, as the top bar's Inbox is, so reading,
+ * approving, closing or resuming shows here at once; the others from the list. None while the host
+ * is not connected: the list kept through a drop is no longer the host's.
  */
-export function inboxItemsOf(projects: readonly ProjectView[] | null, board: BoardView | null, connected: boolean, canRoutines: boolean): InboxItem[] {
+export function inboxItemsOf(projects: readonly ProjectView[] | null, board: BoardView | null, connected: boolean): InboxItem[] {
   if (!connected || !projects) {
     return [];
   }
   return projects.flatMap((one): InboxItem[] => {
     const live = board !== null && board.project.slug === one.slug ? board : null;
     const view = live ? live.project : one;
-    const group = projectGroup(view, canRoutines);
+    const group = projectGroup(view);
     const count = live ? live.unreadForYou + (live.pendingApprovals ?? []).length : (one.inboxForYou ?? 0);
     return (group === "active" || group === "paused") && count > 0 ? [{ slug: one.slug, name: projectSaid(projects, view), count }] : [];
   });
 }
 
-export function InboxBanner({ items, current, canThreads = false, onOpen }: {
+export function InboxBanner({ items, current, onOpen }: {
   items: readonly InboxItem[];
   current: string | null;
-  canThreads?: boolean;
   onOpen: (slug: string) => void;
 }) {
   if (items.length === 0) {
@@ -52,7 +50,7 @@ export function InboxBanner({ items, current, canThreads = false, onOpen }: {
         <strong>Waiting for you</strong>
         <span className="inbox-banner-detail" role="status">
           {total === 1 ? "1 inbox item" : `${total} inbox items`}
-          {items.length > 1 ? ` in ${items.length} ${canThreads ? "threads" : "projects"}` : ""}
+          {items.length > 1 ? ` in ${items.length} threads` : ""}
         </span>
       </span>
       <span className="inbox-banner-projects">

@@ -39,14 +39,14 @@ function host() {
 
 let root: Root | null = null;
 let acts: ProjectActs;
-function Window({ bridge, scope, canArchive, canArchiveNow }: { bridge: Bridge; scope: string; canArchive?: boolean; canArchiveNow?: () => boolean }) {
-  acts = useProjectActs(bridge, scope, canArchive, canArchiveNow);
+function Window({ bridge, scope }: { bridge: Bridge; scope: string }) {
+  acts = useProjectActs(bridge, scope);
   return null;
 }
 /** Draws the window, or draws it again: on the host `scope`, another machine's where it changes. */
-function drawn(bridge: Bridge, canArchive?: boolean, canArchiveNow?: () => boolean, scope = "local:1:h1") {
+function drawn(bridge: Bridge, scope = "local:1:h1") {
   root ??= createRoot(document.createElement("div"));
-  act(() => root?.render(<Window bridge={bridge} scope={scope} {...(canArchive === undefined ? {} : { canArchive })} {...(canArchiveNow ? { canArchiveNow } : {})} />));
+  act(() => root?.render(<Window bridge={bridge} scope={scope} />));
 }
 /** A press: what it was told at once, and the window drawn again after it. */
 function run(...press: Parameters<ProjectActs["run"]>) {
@@ -66,7 +66,7 @@ afterEach(() => {
 describe("the acts on projects, one at a time on each", () => {
   it("asks nothing of a project that has an act under way, and leaves other projects their own", async () => {
     const at = host();
-    drawn(at.bridge, true);
+    drawn(at.bridge);
     const archiveA = run("a", "archive");
     expect(archiveA).not.toBeNull();
     // A second act on the same project, even another one, even before the window is drawn again.
@@ -94,11 +94,11 @@ describe("the acts on projects, one at a time on each", () => {
   it("holds nothing of one host on another, and gives a late answer of the host it left to no one", async () => {
     const at = host();
     const archived: BoardReply = { reply: "projectArchived", project: { ...project, slug: "common", archived: true } };
-    drawn(at.bridge, true);
+    drawn(at.bridge);
     const onLocal = run("common", "archive");
     expect(pending()).toEqual(["common archive"]);
     // The window goes to another machine, with a project of the same slug: nothing is under way there.
-    drawn(at.bridge, true, undefined, "far:2:h1");
+    drawn(at.bridge, "far:2:h1");
     expect(pending()).toEqual([]);
     // Its own act on that slug is asked, and is its own.
     const onFar = run("common", "archive");
@@ -116,7 +116,7 @@ describe("the acts on projects, one at a time on each", () => {
     expect(pending()).toEqual([]);
     // A refusal that comes late is no more said than a success.
     const closing = run("common", "close");
-    drawn(at.bridge, true, undefined, "local:3:h1");
+    drawn(at.bridge, "local:3:h1");
     await at.refuses("projectClose common", "the host is gone");
     expect(await closing).toBeNull();
     expect(pending()).toEqual([]);
@@ -124,7 +124,7 @@ describe("the acts on projects, one at a time on each", () => {
 
   it("gives no one an answer that comes after the window said it was leaving, before it is drawn anywhere else", async () => {
     const at = host();
-    drawn(at.bridge, true);
+    drawn(at.bridge);
     const before = run("common", "archive");
     act(() => acts.leave());
     // Still the same host by its name here: it is the leaving that counts.
@@ -139,34 +139,9 @@ describe("the acts on projects, one at a time on each", () => {
     expect(pending()).toEqual([]);
   });
 
-  it("asks a host to archive or restore only where it says, at the press, that it can", async () => {
-    const at = host();
-    let can = true;
-    drawn(at.bridge, true, () => can);
-    expect(acts.canArchive).toBe(true);
-    can = false;
-    for (const act of ["archive", "restore"] as const) {
-      expect(await run("p", act)).toEqual({ ok: false, words: "This host does not support archiving projects. Nothing was sent." });
-    }
-    // Nothing was sent, and nothing left under way; Close and Resume need no such word.
-    expect(at.asked).toEqual([]);
-    expect(pending()).toEqual([]);
-    expect(run("p", "close")).not.toBeNull();
-    expect(at.asked).toEqual(["projectClose p"]);
-  });
-
-  it("knows of no host that archives where it is drawn without its window", async () => {
-    const at = host();
-    drawn(at.bridge);
-    expect(acts.canArchive).toBe(false);
-    expect((await run("p", "restore"))?.ok).toBe(false);
-    expect(run("p", "resume")).not.toBeNull();
-    expect(at.asked).toEqual(["projectResume p"]);
-  });
-
   it("says what the host did not finish, and nothing of what it did", async () => {
     const at = host();
-    drawn(at.bridge, true);
+    drawn(at.bridge);
     const closed = run("p", "close");
     await at.says("projectClose p", { reply: "projectClosed", project, ended: ["w1"], all_ended: false });
     expect(await closed).toEqual({ ok: true, words: "Closed, and something a terminal started could not be ended: look at that team member's line." });
@@ -180,7 +155,7 @@ describe("the acts on projects, one at a time on each", () => {
 
   it("runs sequential parent loops one thread at a time, stopping on first error with partial progress", async () => {
     const at = host();
-    drawn(at.bridge, true);
+    drawn(at.bridge);
     let loop!: ReturnType<typeof runParentAct>;
     act(() => {
       loop = runParentAct(
@@ -211,7 +186,7 @@ describe("the acts on projects, one at a time on each", () => {
 
   it("aborts a sequential parent loop silently if the host changes mid-loop", async () => {
     const at = host();
-    drawn(at.bridge, true);
+    drawn(at.bridge);
     let loop!: ReturnType<typeof runParentAct>;
     act(() => {
       loop = runParentAct(
@@ -224,7 +199,7 @@ describe("the acts on projects, one at a time on each", () => {
       );
     });
     expect(at.asked).toEqual(["projectArchive t1"]);
-    drawn(at.bridge, true, undefined, "far:2:h2");
+    drawn(at.bridge, "far:2:h2");
     await at.says("projectArchive t1", { reply: "projectArchived", project: { ...project, slug: "t1", archived: true } });
     expect(await loop).toEqual({ succeeded: [], words: null, leftHost: true });
     expect(at.asked).toEqual(["projectArchive t1"]);

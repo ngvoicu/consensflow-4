@@ -4,9 +4,6 @@ import type { QuotaStatusView } from "../bindings/QuotaStatusView";
 import type { QuotaSupportKind } from "../bindings/QuotaSupportKind";
 import type { Bridge } from "../host/bridge";
 
-/** Capability advertised by a host that supports per-host quota readings and thresholds. */
-export const QUOTA_THRESHOLDS_CAPABILITY = "quota-thresholds";
-
 export interface QuotaMutationResult {
   ok: boolean;
   view?: QuotaStatusView;
@@ -16,7 +13,6 @@ export interface QuotaMutationResult {
 const EMPTY_REFRESHING_SCOPES: ReadonlySet<string> = new Set();
 
 export interface QuotaStatusState {
-  supported: boolean;
   status: QuotaStatusView | null;
   loading: boolean;
   refreshingScopes: ReadonlySet<string>;
@@ -101,17 +97,18 @@ export function defaultThresholdPct(source: Pick<QuotaSourceView, "harness" | "p
 /**
  * Live host synchronization for per-host quota readings and owner thresholds.
  *
- * Fetches `quotaStatusGet` on connect/reconnect when the host advertises `"quota-thresholds"`,
- * subscribes to `quotaChanged` events, and clears stale state immediately when switching hosts.
+ * Fetches `quotaStatusGet` on connect/reconnect, subscribes to `quotaChanged` events, and clears
+ * stale state immediately when switching hosts.
  */
 export function useQuotaStatus({
   bridge,
-  supported,
+  enabled,
   since,
   scope,
 }: {
   bridge: Bridge;
-  supported: boolean;
+  /** False where nothing is read, and nothing is shown: another reads it already, or the host is being left. */
+  enabled: boolean;
   /** Monotonic connection counter (`null` while disconnected). */
   since: number | null;
   /** Unique scope for the current machine and connection generation. */
@@ -129,8 +126,8 @@ export function useQuotaStatus({
 
   const scopeRef = useRef(scope);
   scopeRef.current = scope;
-  const supportedRef = useRef(supported);
-  supportedRef.current = supported;
+  const enabledRef = useRef(enabled);
+  enabledRef.current = enabled;
   const epochRef = useRef(0);
   const mountedRef = useRef(true);
   const inFlightRefreshesRef = useRef(new Map<string, Promise<QuotaMutationResult>>());
@@ -142,7 +139,7 @@ export function useQuotaStatus({
     };
   }, []);
 
-  // Reset transient mutation and cached snapshot state whenever host scope or support changes.
+  // Reset transient mutation and cached snapshot state whenever host scope changes, or it is turned on or off.
   useEffect(() => {
     epochRef.current += 1;
     inFlightRefreshesRef.current.clear();
@@ -151,15 +148,15 @@ export function useQuotaStatus({
     setSnapshot({
       scope,
       status: null,
-      loading: supported && since !== null,
+      loading: enabled && since !== null,
       error: null,
     });
-    // Only reset on host scope or capability loss — reconnects on the same scope keep last reading until refreshed.
+    // Only reset then: reconnects on the same scope keep last reading until refreshed.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [scope, supported]);
+  }, [scope, enabled]);
 
   const applyView = useCallback((targetScope: string, view: QuotaStatusView) => {
-    if (!mountedRef.current || scopeRef.current !== targetScope || !supportedRef.current) {
+    if (!mountedRef.current || scopeRef.current !== targetScope || !enabledRef.current) {
       return;
     }
     setSnapshot((prev) => {
@@ -175,7 +172,7 @@ export function useQuotaStatus({
 
   // Subscribe to host pushes and fetch initial / reconnected status.
   useEffect(() => {
-    if (!supported) {
+    if (!enabled) {
       return;
     }
     const targetScope = scope;
@@ -231,12 +228,12 @@ export function useQuotaStatus({
       alive = false;
       off();
     };
-  }, [bridge, supported, since, scope, reloadSeq, applyView]);
+  }, [bridge, enabled, since, scope, reloadSeq, applyView]);
 
   const refresh = useCallback(
     (scopeKey?: string): Promise<QuotaMutationResult> => {
-      if (!supportedRef.current) {
-        return Promise.resolve({ ok: false, error: "Quota thresholds are not supported on this host." });
+      if (!enabledRef.current) {
+        return Promise.resolve({ ok: false, error: "This host is being left." });
       }
       const targetScope = scopeRef.current;
       const epoch = epochRef.current;
@@ -261,7 +258,7 @@ export function useQuotaStatus({
         mountedRef.current &&
         epochRef.current === epoch &&
         scopeRef.current === targetScope &&
-        supportedRef.current &&
+        enabledRef.current &&
         (!registered || (pending !== undefined && inFlightRefreshesRef.current.get(mapKey) === pending));
       const run = async (): Promise<QuotaMutationResult> => {
         try {
@@ -294,7 +291,7 @@ export function useQuotaStatus({
             (!registered || matchesSlot) &&
             mountedRef.current &&
             scopeRef.current === targetScope &&
-            supportedRef.current
+            enabledRef.current
           ) {
             setRefreshingScopes((prev) => {
               if (!prev.has(key)) return prev;
@@ -318,8 +315,8 @@ export function useQuotaStatus({
 
   const setThreshold = useCallback(
     async (scopeKey: string, enabled: boolean, thresholdPct: number): Promise<QuotaMutationResult> => {
-      if (!supportedRef.current) {
-        return { ok: false, error: "Quota thresholds are not supported on this host." };
+      if (!enabledRef.current) {
+        return { ok: false, error: "This host is being left." };
       }
       if (!Number.isInteger(thresholdPct) || thresholdPct < 1 || thresholdPct > 99) {
         return { ok: false, error: "Enter a whole number between 1 and 99." };
@@ -360,14 +357,13 @@ export function useQuotaStatus({
     setReloadSeq((n) => n + 1);
   }, []);
 
-  const current = supported && snapshot.scope === scope ? snapshot : null;
+  const current = enabled && snapshot.scope === scope ? snapshot : null;
 
   return {
-    supported,
     status: current?.status ?? null,
     loading: current?.loading ?? false,
-    refreshingScopes: supported && snapshot.scope === scope ? refreshingScopes : EMPTY_REFRESHING_SCOPES,
-    savingScope: supported && snapshot.scope === scope ? savingScope : null,
+    refreshingScopes: enabled && snapshot.scope === scope ? refreshingScopes : EMPTY_REFRESHING_SCOPES,
+    savingScope: enabled && snapshot.scope === scope ? savingScope : null,
     error: current?.error ?? null,
     refresh,
     setThreshold,

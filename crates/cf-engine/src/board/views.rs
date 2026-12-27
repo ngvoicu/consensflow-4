@@ -424,10 +424,6 @@ impl Board {
             },
             // Whether it is paused is the host's to say: it is so for one run of the host.
             paused: false,
-            specs: match caller {
-                Caller::Person => project.specs_override(),
-                Caller::Member(_) => None,
-            },
             // What waits for the person is the host's to count (`BoardRuntime::project_shown`).
             inbox_for_you: None,
             archived: project.archived,

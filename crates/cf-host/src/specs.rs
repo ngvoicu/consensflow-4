@@ -465,7 +465,7 @@ fn inline_local_spec_assets(root: &Path, file_dir: &Path, html: &str) -> String 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use cf_proto::{SpecProgressView, SpecVariant};
+    use cf_proto::SpecProgressView;
 
     #[test]
     fn lists_tree_reads_markdown_and_inlines_html_assets_safely() {
@@ -483,7 +483,7 @@ mod tests {
         )
         .unwrap();
 
-        let eff = EffectiveSpecs { on: true, folder: ".specs".to_owned(), variant: SpecVariant::CoreHtml };
+        let eff = EffectiveSpecs { on: true, folder: ".specs".to_owned() };
         let tree = read_specs_tree(&proj, eff).unwrap();
         assert!(tree.exists);
         assert_eq!(tree.entries[0].name, "registry.md");
@@ -523,10 +523,10 @@ mod tests {
         }
         fs::write(specs.join("registry.md"), &table).unwrap();
 
-        let off = EffectiveSpecs { on: false, folder: ".specs".to_owned(), variant: SpecVariant::Core };
+        let off = EffectiveSpecs { on: false, folder: ".specs".to_owned() };
         assert_eq!(read_active_specs_summary(&proj, &off), None);
 
-        let on = EffectiveSpecs { on: true, folder: ".specs".to_owned(), variant: SpecVariant::Core };
+        let on = EffectiveSpecs { on: true, folder: ".specs".to_owned() };
         let summary = read_active_specs_summary(&proj, &on).expect("summary");
         assert!(summary.starts_with("Registry: .specs/registry.md\n"), "{summary}");
         assert!(!summary.contains("old-done"), "completed specs must be omitted: {summary}");

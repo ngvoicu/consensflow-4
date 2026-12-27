@@ -16,13 +16,14 @@ import claudeUrl from "../terminal/replays/claude.bin?url";
 import codexUrl from "../terminal/replays/codex.bin?url";
 import piUrl from "../terminal/replays/pi.bin?url";
 import { toBase64 } from "./bridge";
-import { atRest, FIXTURE_BOARD, fixtureConsensus, refused } from "./fixtureBoard";
+import { atRest, FIXTURE_BOARD, findFixtureRounds, fixtureConsensus, refused } from "./fixtureBoard";
 import { type BrowserSeed, FixtureBrowser, LOGIN_REQUEST } from "./fixtureBrowser";
 import { type CapabilitiesSeed, FIXTURE_PROVISION_MS, FixtureCapabilities, HARNESSES } from "./fixtureCapabilities";
 import { BOOT_ID, DESKTOP_HOLDER, type DesktopSeed, FixtureDesktop, HOST_ID } from "./fixtureDesktop";
 import { FixtureMemory } from "./fixtureMemory";
 import { FixtureMessages } from "./fixtureMessages";
 import { FixtureProjects, NO_PROJECT } from "./fixtureProjects";
+import { FixtureQuota } from "./fixtureQuota";
 import { FixtureRoutines } from "./fixtureRoutines";
 import { FixtureTeam } from "./fixtureTeam";
 import type { Link, LinkState } from "./link";
@@ -116,18 +117,7 @@ class FixtureLink implements Link {
       hostname: "demo",
       homeDir: "/Users/demo",
       pathSep: "/",
-      capabilities: [
-        "project-archive",
-        "global-rules",
-        "host-capabilities",
-        "browser-use",
-        "computer-use",
-        "native-specs",
-        "continue-session-id",
-        "routines",
-        "routine-on-demand",
-        "project-threads",
-      ],
+      capabilities: ["update-readiness", "member-mcp"],
     },
   };
   private change = FIXTURE_BOARD.change;
@@ -141,12 +131,14 @@ class FixtureLink implements Link {
   private readonly capabilities: FixtureCapabilities;
   private readonly browser: FixtureBrowser;
   private readonly desktop: FixtureDesktop;
+  private readonly quota: FixtureQuota;
 
   constructor(seed: FixtureSeed) {
     const tell = (event: HostEvent) => this.tell(event);
     this.capabilities = new FixtureCapabilities(seed);
     this.browser = new FixtureBrowser(seed, tell);
     this.desktop = new FixtureDesktop(seed, tell);
+    this.quota = new FixtureQuota(tell);
   }
 
   /** Says something to every listener, as the host says it: after what brought it about is answered. */
@@ -235,6 +227,10 @@ class FixtureLink implements Link {
       case "desktopSuperviseRenew":
       case "desktopLeaseForceStop":
         return this.desktop.answer(request);
+      case "quotaStatusGet":
+      case "quotaRefresh":
+      case "quotaThresholdSet":
+        return this.quota.answer(request);
       default:
         return { kind: "ok" };
     }
@@ -325,6 +321,10 @@ class FixtureLink implements Link {
       case "consensusShow": {
         const round = this.routines.roundOf(slug, call.round);
         return round ? { kind: "board", reply: { reply: "consensusRound", round } } : refused("no such round");
+      }
+      case "consensusSearch": {
+        const rounds = project?.slug === FIXTURE_BOARD.project.slug ? findFixtureRounds(this.team.members, call.query) : [];
+        return { kind: "board", reply: { reply: "consensusSearch", rounds, total_matches: rounds.length, has_more: false } };
       }
       case "nativeSpecList":
         return { kind: "board", reply: { reply: "nativeSpecs", specs: [] } };

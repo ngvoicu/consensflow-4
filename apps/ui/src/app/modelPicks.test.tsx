@@ -984,18 +984,6 @@ describe("media designers choose a capable harness and use the same model, effor
     expect(options(at, "Harness for the new team member").map(([id]) => id)).toEqual(["", "pi", "claude", "codex", "devin", "muse", "agy"]);
   });
 
-  it.each([
-    { source: "an older host", harnesses: allHarnesses.map(({ canGenerateImages: _, ...one }) => one as HarnessView) },
-    // The Rust desktop bridge defaults the missing field to false on every alpha.54 harness.
-    { source: "alpha.54 through the desktop bridge", harnesses: allHarnesses.map((one) => ({ ...one, canGenerateImages: false })) },
-  ])("offers only Codex and Antigravity for $source", async ({ harnesses }) => {
-    const pi = host([[luna]], { harnesses });
-    const at = await page(() => <ProjectSettingsDialog bridge={pi.bridge} board={board([])} onChanged={() => undefined} onClose={() => undefined} />);
-    await act(async () => button(at, "Hire standard image designer").click());
-    expect(options(at, "Harness for the new team member").map(([id]) => id)).toEqual(["", "codex", "agy"]);
-    expect(at.textContent).not.toContain("No harness on this host generates images.");
-  });
-
   it("explains an empty image designer picker on a host with only Pi", async () => {
     const pi = host([[luna]], { harnesses: [PI], harnessesHeld: true });
     const at = await page(() => <ProjectSettingsDialog bridge={pi.bridge} board={board([])} onChanged={() => undefined} onClose={() => undefined} />);

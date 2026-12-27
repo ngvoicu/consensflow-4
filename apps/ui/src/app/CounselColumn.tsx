@@ -124,7 +124,6 @@ export function CounselColumn({
   archived = false,
   counsels,
   consensus,
-  canSearchConsensus = true,
   since,
   hostId,
   bootId,
@@ -148,8 +147,6 @@ export function CounselColumn({
   counsels: MemberView[];
   /** The project's rounds; none on a project that asked the group nothing. */
   consensus?: ConsensusView | null | undefined;
-  /** False on a host from before it could search them, which brings every round. */
-  canSearchConsensus?: boolean | undefined;
   since: number;
   hostId?: string | undefined;
   bootId?: string | undefined;
@@ -231,7 +228,6 @@ export function CounselColumn({
             bridge={bridge}
             project={project}
             consensus={consensus}
-            canSearch={canSearchConsensus}
             regular={regular}
             panel={{ id: roundsId(scope), labelledBy: tabId(scope, CONSENSUS_TAB), hidden: tab !== CONSENSUS_TAB }}
             onOpen={openTab}

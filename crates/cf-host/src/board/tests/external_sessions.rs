@@ -64,7 +64,6 @@ fn project_start(dir: &Path, id: &str) -> BoardCall {
     BoardCall::ProjectStart {
         dir: dir.to_string_lossy().into_owned(),
         name: Some("demo".into()),
-        specs: None,
         members: vec![spec("chief", MemberRole::Chief, "pi"), spec("helper", MemberRole::Worker, "pi")],
         sessions: vec![MemberSessionSpec { member: "chief".into(), session_id: id.into() }],
     }

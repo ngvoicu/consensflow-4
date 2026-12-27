@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import type { BoardCall } from "../bindings/BoardCall";
 import type { BoardReply } from "../bindings/BoardReply";
+import type { HostRequest } from "../bindings/HostRequest";
 import { fixtureLink } from "./fixture";
 
 /** The preview's projects as its list tells them: each thread's own name under its project's. */
@@ -43,5 +44,44 @@ describe("the preview's threads", () => {
     expect(await shown(link)).toMatchObject({ ledger: "ledger / reports" });
     await asked(link, "ledger", { call: "projectRename", workspace: true, name: "finance" });
     expect(await shown(link)).toMatchObject({ ledger: "finance / reports" });
+  });
+});
+
+describe("the preview's usage", () => {
+  it("measures its accounts, and stops new work at a threshold the person sets, telling every listener", async () => {
+    const link = fixtureLink();
+    const told: string[] = [];
+    link.onEvent((event) => told.push(event.event));
+    const read = async (request: HostRequest) => {
+      const answer = await link.request(request);
+      if (answer.kind !== "quotaStatus") throw new Error(JSON.stringify(answer));
+      return answer.view;
+    };
+    const before = await read({ op: "quotaStatusGet" });
+    expect(before.sources.map(({ harness, atThreshold }) => [harness, atThreshold])).toEqual([["claude", false], ["codex", false]]);
+    expect(before.capabilities).toHaveLength(6);
+
+    const scope_key = before.sources[0]!.scopeKey;
+    const set = await read({ op: "quotaThresholdSet", scope_key, enabled: true, threshold_pct: 80 });
+    expect(set.sources.map((one) => one.atThreshold)).toEqual([true, false]);
+    expect((await read({ op: "quotaRefresh", scope_key })).sources[0]?.threshold).toEqual({ scopeKey: scope_key, enabled: true, thresholdPct: 80 });
+    expect(told).toEqual(["quotaChanged"]);
+  });
+});
+
+describe("the preview's Consensus search", () => {
+  it("finds its Group's rounds by word or number, the last first, and none in another project", async () => {
+    const link = fixtureLink();
+    await asked(link, "pantry", { call: "memberAdd", name: "coordinator", role: "counsel", tier: null, harness: "claude", model: null, effort: null, read: null, args: [], is_consensus_coordinator: true });
+    await asked(link, "pantry", { call: "memberConsensusSet", name: "counsel", in_consensus: true });
+    const found = async (project: string, query?: string) => {
+      const reply = await asked(link, project, { call: "consensusSearch", limit: 20, ...(query === undefined ? {} : { query }) });
+      if (reply.reply !== "consensusSearch") throw new Error(reply.reply);
+      return reply.rounds.map((round) => round.number);
+    };
+    expect(await found("pantry")).toEqual([3, 2, 1]);
+    expect(await found("pantry", "Local QUEUE")).toEqual([1]);
+    expect(await found("pantry", "#2")).toEqual([2]);
+    expect(await found("ledger")).toEqual([]);
   });
 });

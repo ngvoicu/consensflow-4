@@ -83,7 +83,6 @@ fn a_project_list_says_how_projects_that_share_a_folder_are_told_apart() {
         dir: dir.to_owned(),
         description: description.map(str::to_owned),
         paused: false,
-        specs: None,
         inbox_for_you: None,
         archived: false,
         closed: false,
@@ -353,7 +352,6 @@ fn a_counsels_draft_says_how_it_is_revised_and_the_board_how_it_is_approved() {
             dir: "/work/demo".to_owned(),
             description: None,
             paused: false,
-            specs: None,
             inbox_for_you: None,
             archived: false,
             closed: false,
@@ -680,7 +678,6 @@ fn the_board_shows_each_members_status_what_it_holds_and_why_it_is_held() {
             dir: "/work/demo".to_owned(),
             description: None,
             paused: false,
-            specs: None,
             inbox_for_you: None,
             archived: false,
             closed: false,
@@ -746,7 +743,6 @@ fn the_board_shows_each_members_status_what_it_holds_and_why_it_is_held() {
             dir: "/work/demo".to_owned(),
             description: None,
             paused: false,
-            specs: None,
             inbox_for_you: None,
             archived: false,
             closed: false,
@@ -812,7 +808,6 @@ fn the_board_shows_each_members_status_what_it_holds_and_why_it_is_held() {
             dir: "/work/demo".to_owned(),
             description: None,
             paused: false,
-            specs: None,
             inbox_for_you: None,
             archived: false,
             closed: false,
@@ -1098,7 +1093,6 @@ fn a_board() -> BoardView {
             dir: "/work/demo".to_owned(),
             description: None,
             paused: true,
-            specs: None,
             inbox_for_you: None,
             archived: false,
             closed: false,
@@ -4796,4 +4790,26 @@ fn memory_search_saved_ack_and_task_checks_blind_render_honestly() {
     assert!(task_out.contains("Needs: T-1\n"), "{task_out}");
     assert!(task_out.contains("Checks: T-1, T-2\n"), "{task_out}");
     assert!(task_out.contains("Blind: yes (CF4 host/board/memory isolated)\n"), "{task_out}");
+}
+
+#[test]
+fn the_specs_folder_is_shown_as_a_tree() {
+    let entry = |name: &str, kind: &str, entries| cf_proto::SpecEntry {
+        name: name.to_owned(),
+        path: name.to_owned(),
+        kind: kind.to_owned(),
+        size: None,
+        entries,
+    };
+    let tree = cf_proto::SpecsTreeView {
+        folder: ".specs".to_owned(),
+        effective: cf_proto::EffectiveSpecs { on: false, folder: ".specs".to_owned() },
+        exists: true,
+        entries: vec![
+            entry("registry.md", "file", vec![]),
+            entry("auth", "dir", vec![entry("SPEC.md", "file", vec![])]),
+        ],
+        truncated: false,
+    };
+    assert_eq!(reply(&BoardReply::SpecsTree { tree }), ".specs/ (off)\n  registry.md\n  auth/\n    SPEC.md\n");
 }

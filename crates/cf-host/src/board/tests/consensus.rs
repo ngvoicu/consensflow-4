@@ -194,7 +194,6 @@ async fn a_project_starts_with_its_group() {
     let start = |lead_takes_part| BoardCall::ProjectStart {
         dir: tmp.path().to_string_lossy().into_owned(),
         name: Some("Group".to_owned()),
-        specs: None,
         members: vec![
             member("chief", MemberRole::Chief, false, false),
             member("lead", MemberRole::Counsel, true, lead_takes_part),

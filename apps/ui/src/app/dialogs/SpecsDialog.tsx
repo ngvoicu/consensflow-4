@@ -130,14 +130,17 @@ function RegistryView({
   );
 }
 
+/** The project's Native Specs as the host listed them, or why there are none to show. */
+function nativeListOf(answer: Asked): { specs: NativeSpecSummary[] | null; problem: string | null } {
+  if (!answer.ok) return { specs: null, problem: answer.why };
+  if (answer.reply.reply !== "nativeSpecs") return { specs: null, problem: "The host returned an unexpected specs list reply." };
+  return { specs: answer.reply.specs, problem: null };
+}
+
 /**
- * Specs viewer dialog:
- * - On hosts supporting Native Specs (`nativeSpecList`), defaults to the Owner Read-First Native Specs UI
- *   (`NS-03`) with Pause/Resume, derived Board/Memory links, offline Mermaid diagrams, explicit criteria
- *   acceptance, portable export, and a clean `Specs` | `Legacy .specs/` toggle whenever legacy `.specs/`
- *   files exist on disk (`m-4662` #5).
- * - On older hosts without Native Specs support (or legacy mock bridges), degrades transparently to the
- *   existing `.specs/` folder viewer so legacy workflows keep working untouched.
+ * Specs viewer dialog: the Owner Read-First Native Specs UI (`NS-03`) with Pause/Resume, derived
+ * Board/Memory links, offline Mermaid diagrams, explicit criteria acceptance and portable export, and a
+ * clean `Specs` | `Legacy .specs/` toggle whenever legacy `.specs/` files exist on disk (`m-4662` #5).
  */
 export function SpecsDialog({
   bridge,
@@ -163,7 +166,6 @@ export function SpecsDialog({
 
   // Native Specs state
   const [probing, setProbing] = useState(true);
-  const [nativeSupported, setNativeSupported] = useState(false);
   const [source, setSource] = useState<SpecsSource>("native");
   const [nativeSpecs, setNativeSpecs] = useState<NativeSpecSummary[]>([]);
   const [nativeLoading, setNativeLoading] = useState(false);
@@ -191,7 +193,7 @@ export function SpecsDialog({
   const arranged = useMemo(() => (tree ? arrange(tree.entries, registryRows) : []), [tree, registryRows]);
   const allFiles = useMemo(() => new Set(filesOf(arranged)), [arranged]);
   const hasLegacyFiles = Boolean(tree?.exists && tree.entries.length > 0);
-  const showingNative = nativeSupported && source === "native";
+  const showingNative = source === "native";
 
   const unfoldAncestors = useCallback((relPath: string) => {
     const parents = ancestorFolders(relPath);
@@ -245,28 +247,26 @@ export function SpecsDialog({
     [bridge, projectSlug, unfoldAncestors],
   );
 
-  const hydrateLegacyTree = useCallback(
-    async (treeAnswer: Asked, keepPath: string | null, seq: number, preloadFiles: boolean) => {
-      if (!treeAnswer.ok) {
+  const loadTree = useCallback(
+    async (keepPath: string | null) => {
+      const seq = ++probeSeq.current;
+      setTreeLoading(true);
+      setTreeProblem(null);
+      const answer = await ask(bridge, projectSlug, { call: "specsTree" });
+      if (seq !== probeSeq.current) {
+        return;
+      }
+      if (!answer.ok) {
         setTreeLoading(false);
-        setTree(null);
-        setRegistryRows([]);
-        setTreeProblem(treeAnswer.why);
+        setTreeProblem(answer.why);
         legacyHydratedRef.current = false;
         return;
       }
-      if (treeAnswer.reply.reply !== "specsTree") {
+      if (answer.reply.reply !== "specsTree") {
         setTreeLoading(false);
         return;
       }
-      const next = treeAnswer.reply.tree;
-      if (!preloadFiles) {
-        setTreeLoading(false);
-        setTree(next);
-        setTreeProblem(null);
-        legacyHydratedRef.current = false;
-        return;
-      }
+      const next = answer.reply.tree;
       const registryEntry = next.entries.find((entry) => entry.kind === "file" && entry.name.toLowerCase() === REGISTRY);
       let preloadedRegistry: SpecsFileView | null = null;
       if (registryEntry) {
@@ -285,9 +285,11 @@ export function SpecsDialog({
       const parsedReg = preloadedRegistry ? readRegistry(preloadedRegistry.content) : null;
       const rows = parsedReg?.rows ?? [];
       setRegistryRows(rows);
+      // Its files are gone, and their tab with them: the Native Specs are shown again.
       if (!next.exists || next.entries.length === 0) {
         setSelected(null);
         setFile(null);
+        setSource("native");
         return;
       }
       const nextArranged = arrange(next.entries, rows);
@@ -304,21 +306,7 @@ export function SpecsDialog({
     [bridge, projectSlug, chooseFile],
   );
 
-  const loadTree = useCallback(
-    async (keepPath: string | null) => {
-      const seq = ++probeSeq.current;
-      setTreeLoading(true);
-      setTreeProblem(null);
-      const answer = await ask(bridge, projectSlug, { call: "specsTree" });
-      if (seq !== probeSeq.current) {
-        return;
-      }
-      await hydrateLegacyTree(answer, keepPath, seq, true);
-    },
-    [bridge, projectSlug, hydrateLegacyTree],
-  );
-
-  // Initial dual probe: check Native Specs AND legacy `.specs/` in parallel.
+  // Initial dual read: Native Specs, and whether legacy `.specs/` files are there to offer beside them.
   useEffect(() => {
     const seq = ++probeSeq.current;
     setProbing(true);
@@ -338,27 +326,20 @@ export function SpecsDialog({
         return;
       }
       setNativeLoading(false);
-      if (nativeAns.ok && nativeAns.reply.reply === "nativeSpecs") {
-        setNativeSupported(true);
-        setNativeSpecs(nativeAns.reply.specs);
-        setSource("native");
-        await hydrateLegacyTree(treeAns, null, seq, false);
-      } else {
-        setNativeSupported(false);
-        setNativeSpecs([]);
-        setSource("legacy");
-        await hydrateLegacyTree(treeAns, null, seq, true);
-      }
-      if (seq === probeSeq.current) {
-        setProbing(false);
-      }
+      const answered = nativeListOf(nativeAns);
+      setNativeSpecs(answered.specs ?? []);
+      setNativeProblem(answered.problem);
+      setSource("native");
+      setTreeLoading(false);
+      setTree(treeAns.ok && treeAns.reply.reply === "specsTree" ? treeAns.reply.tree : null);
+      setProbing(false);
     })();
 
     return () => {
       probeSeq.current += 1;
       fileSeq.current += 1;
     };
-  }, [bridge, projectSlug, hydrateLegacyTree]);
+  }, [bridge, projectSlug]);
 
   const switchSource = useCallback(
     (next: SpecsSource) => {
@@ -399,13 +380,11 @@ export function SpecsDialog({
       return;
     }
     setNativeLoading(false);
-    if (nativeAns.ok && nativeAns.reply.reply === "nativeSpecs") {
-      setNativeSpecs(nativeAns.reply.specs);
+    const answered = nativeListOf(nativeAns);
+    setNativeProblem(answered.problem);
+    if (answered.specs) {
+      setNativeSpecs(answered.specs);
       setNativeRefreshNonce((n) => n + 1);
-    } else if (!nativeAns.ok) {
-      setNativeProblem(nativeAns.why);
-    } else {
-      setNativeProblem("The host returned an unexpected specs list reply.");
     }
     if (treeAns.ok && treeAns.reply.reply === "specsTree") {
       setTree(treeAns.reply.tree);
@@ -529,7 +508,7 @@ export function SpecsDialog({
               Specs
             </h2>
             <span className="specs-of">{projectName}</span>
-            {nativeSupported && hasLegacyFiles ? (
+            {hasLegacyFiles ? (
               <div
                 className="ns-source-tabs"
                 role="tablist"
@@ -642,26 +621,11 @@ export function SpecsDialog({
               </div>
             ) : treeLoading && !tree ? (
               <p className="specs-empty">Reading the specs folder…</p>
-            ) : tree && (!tree.exists || arranged.length === 0) ? (
-              <div className="specs-empty">
-                <p className="specs-note">
-                  {tree.exists
-                    ? `The legacy ${tree.folder} folder holds no files.`
-                    : `No legacy ${tree.folder} folder found in this project's folder.`}
-                </p>
-                <p className="dialog-help">
-                  {nativeSupported
-                    ? archived
-                      ? "Native Specs are always available in every thread with no setup required."
-                      : "Native Specs are always available in every thread with no setup required. Ask your Chief to create one."
-                    : "Native Specs are always available with no setup required on hosts that support them. Update this host to browse Native Specs."}
-                </p>
-              </div>
             ) : tree ? (
               <div
                 className="specs-body"
-                role={nativeSupported && hasLegacyFiles ? "tabpanel" : undefined}
-                aria-labelledby={nativeSupported && hasLegacyFiles ? legacyTabId : undefined}
+                role={hasLegacyFiles ? "tabpanel" : undefined}
+                aria-labelledby={hasLegacyFiles ? legacyTabId : undefined}
               >
                 <nav className="specs-tree" aria-label="Spec files">
                   {renderTree(arranged)}

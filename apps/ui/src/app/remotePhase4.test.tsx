@@ -336,7 +336,7 @@ describe("Remote Machines Phase 4 UI (RM-14)", () => {
             kind: "connected",
             hostVersion: "4.0.0-alpha.1",
             since: 1,
-            host: { hostId: "host-win-1", bootId: "b1", os: "windows", arch: "x86_64", hostname: "ZEEWIN2", homeDir: "C:\\Users\\gab", pathSep: "\\", capabilities: ["fs-browse", "login-pane"] },
+            host: { hostId: "host-win-1", bootId: "b1", os: "windows", arch: "x86_64", hostname: "ZEEWIN2", homeDir: "C:\\Users\\gab", pathSep: "\\", capabilities: ["update-readiness", "member-mcp"] },
           }}
           appVersion="4.0.0-alpha.2"
           hasActiveAgents={true}
@@ -517,7 +517,7 @@ describe("Remote Machines Phase 4 UI (RM-14)", () => {
       kind: "connected",
       hostVersion: "4.0.0-alpha.2",
       since,
-      host: { hostId: "host-local", bootId: "b-loc", os: "macos", arch: "aarch64", hostname: "mac", homeDir: "/Users/g", pathSep: "/", capabilities: ["fs-browse"] },
+      host: { hostId: "host-local", bootId: "b-loc", os: "macos", arch: "aarch64", hostname: "mac", homeDir: "/Users/g", pathSep: "/", capabilities: ["update-readiness", "member-mcp"] },
     };
     const link: Link = {
       state: () => linkState,
@@ -534,8 +534,8 @@ describe("Remote Machines Phase 4 UI (RM-14)", () => {
           since,
           host:
             activeTarget === "local"
-              ? { hostId: "host-local", bootId: "b-loc", os: "macos", arch: "aarch64", hostname: "mac", homeDir: "/Users/g", pathSep: "/", capabilities: ["fs-browse"] }
-              : { hostId: "host-win-1", bootId: "b-win", os: "windows", arch: "x86_64", hostname: "ZEEWIN2", homeDir: "C:\\Users\\gab", pathSep: "\\", capabilities: ["fs-browse"] },
+              ? { hostId: "host-local", bootId: "b-loc", os: "macos", arch: "aarch64", hostname: "mac", homeDir: "/Users/g", pathSep: "/", capabilities: ["update-readiness", "member-mcp"] }
+              : { hostId: "host-win-1", bootId: "b-win", os: "windows", arch: "x86_64", hostname: "ZEEWIN2", homeDir: "C:\\Users\\gab", pathSep: "\\", capabilities: ["update-readiness", "member-mcp"] },
         };
         emitState();
       },

@@ -193,26 +193,8 @@ async fn rm15_mandatory_hello_gate_protocol_negotiation_and_persisted_host_id() 
         (info1.min_protocol, info1.protocol_version, info1.max_protocol),
         (MIN_PROTOCOL_VERSION, PROTOCOL_VERSION, PROTOCOL_VERSION)
     );
-    for capability in [
-        "range-negotiation",
-        "chunked-replay",
-        "control-priority",
-        "op-id",
-        "fs-browse",
-        "login-pane",
-        "update-readiness",
-        "global-rules",
-        "question-dismiss",
-        "message-revise",
-        "task-outcomes",
-        "project-memory",
-        "task-checks",
-        "task-spec-links",
-        "computer-use",
-    ] {
-        assert!(info1.capabilities.iter().any(|c| c == capability), "missing {capability} in {:?}", info1.capabilities);
-    }
-    assert!(!info1.capabilities.iter().any(|c| c == "project-retry-quota"));
+    // All that a host of this protocol may lack, or an older one may.
+    assert_eq!(info1.capabilities, ["update-readiness", "member-mcp"]);
     assert!(!info1.host_id.is_empty());
     assert!(!info1.boot_id.is_empty());
     s1.close();
@@ -391,7 +373,6 @@ async fn rm15_durable_op_id_deduplicates_across_abrupt_transport_disconnect() {
                 is_consensus_coordinator: false,
                 in_consensus: false,
             }],
-            specs: None,
         },
         session: None,
         op_id: Some("op-rm15-dedup-1".into()),
@@ -626,11 +607,8 @@ async fn rm15_local_cli_proxy_multiplexes_concurrent_clients_and_fs_browse_rpcs(
             let (cli, info) =
                 HostSession::connect_local(&p, HelloOptions::remote_cli(format!("cli-{idx}"))).await.unwrap();
             assert_eq!(info.protocol_version, PROTOCOL_VERSION);
-            // The remote host's capabilities reach a CLI through the proxy: `cf4` sends a
-            // revision-bound approval only to a host that advertises them (`T-606`).
-            assert!(info.capabilities.iter().any(|c| c == "message-revise"), "{:?}", info.capabilities);
-            assert!(info.capabilities.iter().any(|c| c == "project-memory"), "{:?}", info.capabilities);
-            assert!(info.capabilities.iter().any(|c| c == "task-checks"), "{:?}", info.capabilities);
+            // The remote host's capabilities reach a CLI through the proxy, but for `member-mcp`.
+            assert_eq!(info.capabilities, ["update-readiness"]);
             assert!(matches!(cli.request(HostRequest::Ping).await.unwrap(), HostResponse::Pong));
             let HostResponse::FsRoots { roots, .. } = cli.request(HostRequest::FsRoots).await.unwrap() else {
                 panic!("expected FsRoots");

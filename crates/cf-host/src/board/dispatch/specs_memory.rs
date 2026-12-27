@@ -1,52 +1,21 @@
-//! The project's memory, and the legacy specs settings and files (its Native Specs are in
+//! The project's memory, and the files of its specs folder (its Native Specs are in
 //! `board/specs.rs`).
 
 use super::*;
 
 impl BoardRuntime {
-    /// `SpecsGet` and `SpecsSet`: the specs settings of every project on this host.
-    pub(super) fn host_specs_call(&self, caller: &Caller, call: BoardCall) -> Result<BoardReply, BoardError> {
-        match call {
-            BoardCall::SpecsGet => {
-                let app = self.board.app_specs(caller)?;
-                Ok(BoardReply::SpecsSettings { settings: self.specs_settings_view(app) })
-            }
-            // Kept for legacy callers: the saved setting names the folder the specs viewer reads
-            // legacy specs from. No role brief or launch reads it (`[NS-05]`).
-            BoardCall::SpecsSet { on, folder, variant } => {
-                let before_app = self.board.app_specs(caller)?;
-                let projects = self.board.ledger().projects()?;
-                let next_app = self.board.app_specs_set(caller, on, folder.as_deref(), variant)?;
-                for proj in projects.iter().filter(|p| p.effective_specs(&before_app) != p.effective_specs(&next_app)) {
-                    self.touched(proj);
-                }
-                Ok(BoardReply::SpecsSettings { settings: self.specs_settings_view(next_app) })
-            }
-            _ => Err(misrouted("host specs")),
-        }
-    }
-
-    /// `ProjectSpecsSet`, `SpecsTree` and `SpecsFile`.
+    /// `SpecsTree` and `SpecsFile`.
     pub(super) fn specs_call(&self, on: &OnProject<'_>, call: BoardCall) -> Result<BoardReply, BoardError> {
         let &OnProject { caller, project, .. } = on;
-        let board = &self.board;
+        let dir = Path::new(&project.dir);
+        let specs = self.board.project_specs(caller, project)?;
         match call {
-            // Kept for legacy callers, as `SpecsSet` is: no role brief or launch reads it.
-            BoardCall::ProjectSpecsSet { on, folder, variant } => {
-                let (updated, effective) = board.project_specs_set(caller, project, on, folder.as_deref(), variant)?;
-                Ok(BoardReply::ProjectSpecs { project: self.project_shown(&updated, caller), effective })
-            }
             BoardCall::SpecsTree => {
-                let app = board.app_specs(caller)?;
-                let effective = project.effective_specs(&app);
-                let tree = crate::specs::read_specs_tree(Path::new(&project.dir), effective).map_err(refused)?;
+                let tree = crate::specs::read_specs_tree(dir, specs).map_err(refused)?;
                 Ok(BoardReply::SpecsTree { tree })
             }
             BoardCall::SpecsFile { path } => {
-                let app = board.app_specs(caller)?;
-                let effective = project.effective_specs(&app);
-                let file = crate::specs::read_specs_file(Path::new(&project.dir), &effective.folder, &path)
-                    .map_err(refused)?;
+                let file = crate::specs::read_specs_file(dir, &specs.folder, &path).map_err(refused)?;
                 Ok(BoardReply::SpecsFile { file })
             }
             _ => Err(misrouted("specs")),

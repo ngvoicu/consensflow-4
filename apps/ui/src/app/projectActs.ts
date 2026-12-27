@@ -6,7 +6,7 @@
 import { useRef, useState } from "react";
 import { type Asked, ask } from "../host/board";
 import type { Bridge } from "../host/bridge";
-import type { ProjectGroups } from "./projectForms";
+import type { ProjectGroup } from "./projectForms";
 
 /** What is done with a project at one press. Delete is not one: it asks first, in its own dialog. */
 export type ProjectAct = "close" | "resume" | "archive" | "restore";
@@ -14,7 +14,7 @@ export type ProjectAct = "close" | "resume" | "archive" | "restore";
 /** Each act: its name, what it is called while under way, what it asks of the host, and the group its project is listed in after. */
 export const PROJECT_ACTS: Record<
   ProjectAct,
-  { name: string; doing: string; call: "projectClose" | "projectResume" | "projectArchive" | "projectRestore"; to: keyof ProjectGroups }
+  { name: string; doing: string; call: "projectClose" | "projectResume" | "projectArchive" | "projectRestore"; to: ProjectGroup }
 > = {
   close: { name: "Close", doing: "Closing…", call: "projectClose", to: "closed" },
   resume: { name: "Resume", doing: "Resuming…", call: "projectResume", to: "active" },
@@ -29,8 +29,6 @@ export interface ProjectActResult {
 }
 
 export interface ProjectActs {
-  /** Whether the host archives projects (`project-archive`), as the window last drew it: Archive and Restore are offered only then. */
-  canArchive: boolean;
   /** The act under way, by the slug of each project that has one. */
   pending: ReadonlyMap<string, ProjectAct>;
   /**
@@ -69,12 +67,8 @@ function wordsOf(answer: Asked): string | null {
  * `scope` is the host connected to: what is under way is that host's alone, so another machine's
  * project of the same slug is neither held by it nor changed by its answer. A window that knows
  * the moment it turns to another host says so (`leave`), ahead of being drawn on the new one.
- *
- * `canArchive` is what the host said when the window was last drawn, and `canArchiveNow` asks the
- * live link again at a press: the host can change in between. Drawn with neither, as a board is
- * without its window, nothing is known to archive.
  */
-export function useProjectActs(bridge: Bridge, scope: string, canArchive = false, canArchiveNow: () => boolean = () => canArchive): ProjectActs {
+export function useProjectActs(bridge: Bridge, scope: string): ProjectActs {
   // What is under way with the host of `scope`, told at the press itself, before the window is
   // drawn again: a second press finds it here. Another host starts with nothing under way.
   const session = useRef({ scope, underWay: new Map<string, ProjectAct>() });
@@ -86,9 +80,6 @@ export function useProjectActs(bridge: Bridge, scope: string, canArchive = false
     const asked = session.current;
     if (asked.underWay.has(slug)) {
       return null;
-    }
-    if ((act === "archive" || act === "restore") && !canArchiveNow()) {
-      return Promise.resolve({ ok: false, words: "This host does not support archiving projects. Nothing was sent." });
     }
     asked.underWay.set(slug, act);
     setDrawn({ of: asked, pending: new Map(asked.underWay) });
@@ -105,7 +96,7 @@ export function useProjectActs(bridge: Bridge, scope: string, canArchive = false
     session.current = { scope, underWay: new Map() };
     setDrawn({ of: session.current, pending: NONE });
   };
-  return { canArchive, pending: drawn.of === session.current ? drawn.pending : NONE, run, leave };
+  return { pending: drawn.of === session.current ? drawn.pending : NONE, run, leave };
 }
 
 const PAST_TENSE: Record<ProjectAct, { done: string; participle: string }> = {

@@ -91,7 +91,7 @@ function host(listed: ProjectView[]) {
     kind: "connected", hostVersion: "test", since: 1,
     host: {
       hostId: "test", bootId: "boot", os: "macos", arch: "aarch64", hostname: "demo", homeDir: "/Users/demo", pathSep: "/",
-      capabilities: listed.some((one) => one.workspace) ? ["project-threads"] : [],
+      capabilities: [],
     },
   };
   const board = (reply: Extract<HostResponse, { kind: "board" }>["reply"]): HostResponse => ({ kind: "board", reply });
@@ -128,6 +128,8 @@ function host(listed: ProjectView[]) {
           });
         case "projectStart":
           return board({ reply: "projectStarted", project: project("started", { dir: call.dir }), chief_failed: null, not_started: [] });
+        case "nativeSpecList":
+          return board({ reply: "nativeSpecs", specs: [] });
         case "projectRemove": {
           if (!of) return { kind: "error", code: "refused", message: "no such project" };
           projects = projects.filter((one) => one !== of);
@@ -223,7 +225,7 @@ describe("a new project in a folder another works in", () => {
     "Shared folder. Alpha (alpha) already works in this folder. Starting another project here gives it a board, slug, team, tasks and history of its own. For other work in the same project, start a thread instead. Files and Git in the folder stay shared on disk by design: ConsensFlow makes no copies, clones, merges or worktrees.";
   const dialog = (at: ReturnType<typeof host>, existing: ProjectView[]) =>
     mount(<NewProjectDialog bridge={at.link} existingProjects={existing} onStarted={() => undefined} onClose={() => undefined} />);
-  const started = (at: ReturnType<typeof host>) => at.made("projectStart").map(({ call }) => (call.call === "projectStart" ? { dir: call.dir, specs: call.specs } : null));
+  const started = (at: ReturnType<typeof host>) => at.made("projectStart").map(({ call }) => (call.call === "projectStart" ? call.dir : null));
   const ready = async (page: HTMLElement, dir: string) => {
     set(field(page, "directory"), dir);
     set(field(page, "Harness for the Chief"), "pi");
@@ -237,10 +239,10 @@ describe("a new project in a folder another works in", () => {
     await ready(page, "/work/another");
     expect(folderNote(page)).toBeNull();
     await press(page, "Start project");
-    expect(started(at)).toEqual([{ dir: "/work/another", specs: undefined }]);
+    expect(started(at)).toEqual(["/work/another"]);
   });
 
-  it("names the project already there and says what is shared, without refusing or rendering Specmint controls", async () => {
+  it("names the project already there and says what is shared, without refusing", async () => {
     const at = host([alpha, elsewhere]);
     const page = await dialog(at, [alpha, elsewhere]);
     // The folder as the person may write it: a slash at its end is the same folder.
@@ -248,20 +250,13 @@ describe("a new project in a folder another works in", () => {
     expect(page.querySelector(".project-basics + .shared-folder-note")).not.toBeNull();
     expect(folderNote(page)).toBe(SHARED_FOLDER);
     expect(folderNote(page)).not.toContain("Solo");
-    expect(folderNote(page)).not.toContain("specs folder");
-    // No Specmint controls or shared specs folder warnings exist.
-    expect(page.querySelector(".specs-shared-warning")).toBeNull();
-    expect(page.querySelector('select[name="specsMode"]')).toBeNull();
-    expect(page.querySelector('input[name="specsFolder"]')).toBeNull();
-    expect(page.querySelector('select[name="specsVariant"]')).toBeNull();
-    expect(at.made("specsGet")).toEqual([]);
     // Said plainly, never in the colour of a success.
     const note = page.querySelector(".shared-folder-note");
     expect([note?.getAttribute("role"), note?.getAttribute("data-tone")]).toEqual(["status", "pending"]);
-    // Sharing it is the person's to choose: the project starts as written, with no specs override sent.
+    // Sharing it is the person's to choose: the project starts as written.
     expect(button(page, "Start project").disabled).toBe(false);
     await press(page, "Start project");
-    expect(started(at)).toEqual([{ dir: "/work/shared/", specs: undefined }]);
+    expect(started(at)).toEqual(["/work/shared/"]);
     expect(page.querySelector("[role='alert']")).toBeNull();
   });
 
@@ -292,20 +287,13 @@ describe("the settings of a project that shares its folder", () => {
     expect(folderNote(page)).toBeNull();
   });
 
-  it("names its peers under its folder with no Specmint controls", async () => {
+  it("names its peers under its folder", async () => {
     const all = [alpha, beta, elsewhere];
     const at = host(all);
     const page = await settings(at, beta, all);
     expect(words(page, ".dialog-header .shared-folder-note")).toBe(
       "Shared folder. Alpha (alpha) works in this folder too: files and Git are shared by design, and each project keeps its own board, team and history.",
     );
-    expect(page.querySelector(".specs-shared-warning")).toBeNull();
-    expect(page.querySelector('select[name="specsMode"]')).toBeNull();
-    expect(page.querySelector('input[name="specsFolder"]')).toBeNull();
-    expect(page.querySelector('select[name="specsVariant"]')).toBeNull();
-    expect(page.textContent).not.toContain("Specmint");
-    expect(at.made("specsGet")).toEqual([]);
-    expect(at.made("projectSpecsSet")).toEqual([]);
   });
 });
 
@@ -326,9 +314,9 @@ describe("removing a project that shares its folder", () => {
     expect(folderNote(page)).toBe(
       "Beta (beta) works in this folder too. Removing Alpha (alpha) ends only its own terminals and deletes only its own board rows. The folder and Beta (beta) are left untouched, and whatever it has running keeps running.",
     );
-    await press(page, "Remove project");
+    await press(page, "Remove thread");
     expect(at.made("projectRemove")).toEqual([{ project: "alpha", call: { call: "projectRemove" } }]);
-    expect(said).toBe("Removed Alpha from ConsensFlow. Its folder on disk was not touched.");
+    expect(said).toBe("Removed Alpha (alpha) from ConsensFlow. Its folder on disk was not touched.");
   });
 
   it("names several peers", async () => {
@@ -342,6 +330,8 @@ describe("removing a project that shares its folder", () => {
 describe("two projects in one folder, in the window", () => {
   const item = (slug: string) => document.querySelector<HTMLElement>(`.project[data-slug="${slug}"]`);
   const select = (slug: string) => item(slug)?.querySelector<HTMLButtonElement>(".project-select") ?? null;
+  /** The project it is listed under, which says what folder it shares. */
+  const parent = (slug: string) => item(slug)!.closest<HTMLElement>(".project-parent")!;
   const show = async (slug: string) => {
     await act(async () => select(slug)!.click());
     await act(async () => undefined);
@@ -362,13 +352,13 @@ describe("two projects in one folder, in the window", () => {
   it("tells them apart by their slugs, in the list and over the board", async () => {
     await window([alpha, beta, elsewhere]);
     for (const slug of ["alpha", "beta"]) {
-      expect(words(item(slug)!, ".project-shared")).toBe(`${slug} · shared folder`);
+      expect(words(parent(slug), ".project-shared")).toBe(`${slug} · shared folder`);
       expect(select(slug)?.title).toBe(`${slug} · ${SHARED}`);
     }
     expect(item("alpha")?.querySelector(".project-tools button")?.getAttribute("aria-label")).toBe("Close Alpha (alpha)");
     expect(item("beta")?.querySelector(".project-tools button")?.getAttribute("aria-label")).toBe("Close Beta (beta)");
     // A project alone in its folder is drawn as it always was.
-    expect(item("solo")?.querySelector(".project-shared")).toBeNull();
+    expect(parent("solo").querySelector(".project-shared")).toBeNull();
     expect(select("solo")?.title).toBe("/work/solo");
     expect(item("solo")?.querySelector(".project-tools button")?.getAttribute("aria-label")).toBe("Close Solo");
     // The first is shown: its name and folder as ever, and its slug since the folder is shared.
@@ -386,7 +376,7 @@ describe("two projects in one folder, in the window", () => {
     );
     await window(reports);
     for (const { slug } of reports) {
-      const card = item(slug)!.closest<HTMLElement>(".project-parent")!;
+      const card = parent(slug);
       const toggle = card.querySelector<HTMLButtonElement>(".project-parent-toggle")!;
       const name = card.querySelector<HTMLButtonElement>(".project-parent-select")!;
       expect(words(name, ".project-shared")).toBe(`${slug} · shared folder`);
@@ -406,8 +396,8 @@ describe("two projects in one folder, in the window", () => {
     const first = project("shared");
     const second = project("shared-2", { name: "Shared" });
     await window([first, second]);
-    expect([...document.querySelectorAll(".project .project-name")].map((one) => one.textContent)).toEqual(["Shared", "Shared"]);
-    expect([...document.querySelectorAll(".project .project-shared")].map((one) => one.textContent)).toEqual([
+    expect([...document.querySelectorAll(".project-parent-name")].map((one) => one.textContent)).toEqual(["Shared", "Shared"]);
+    expect([...document.querySelectorAll(".sidebar .project-shared")].map((one) => one.textContent)).toEqual([
       "shared · shared folder",
       "shared-2 · shared folder",
     ]);
@@ -481,10 +471,10 @@ describe("two projects in one folder, in the window", () => {
     act(() => {
       item("alpha")!.dispatchEvent(new MouseEvent("contextmenu", { bubbles: true, cancelable: true }));
     });
-    await act(async () => [...document.querySelectorAll<HTMLElement>("[role='menuitem']")].find((one) => one.textContent === "Remove project…")!.click());
+    await act(async () => [...document.querySelectorAll<HTMLElement>("[role='menuitem']")].find((one) => one.textContent === "Remove thread…")!.click());
     const dialog = document.querySelector<HTMLElement>("dialog")!;
     expect(folderNote(dialog)).toContain("Beta (beta) works in this folder too. Removing Alpha (alpha) ends only its own terminals");
-    await press(dialog, "Remove project");
+    await press(dialog, "Remove thread");
     await act(async () => undefined);
     // Alpha alone was asked of the host, and by its slug.
     expect(at.made("projectRemove")).toEqual([{ project: "alpha", call: { call: "projectRemove" } }]);
@@ -492,10 +482,10 @@ describe("two projects in one folder, in the window", () => {
     // Beta is listed, shown, and alone in its folder now: drawn as a project alone is.
     expect([...document.querySelectorAll(".project")].map((one) => one.getAttribute("data-slug"))).toEqual(["beta"]);
     expect(item("beta")?.dataset.current).toBe("true");
-    expect(item("beta")?.querySelector(".project-shared")).toBeNull();
+    expect(parent("beta").querySelector(".project-shared")).toBeNull();
     expect(select("beta")?.title).toBe(SHARED);
     expect(header()).toEqual({ name: "Beta", shared: null, dir: SHARED });
-    expect(words(document, ".status-text")).toBe("Removed Alpha from ConsensFlow. Its folder on disk was not touched.");
+    expect(words(document, ".status-text")).toBe("Removed Alpha (alpha) from ConsensFlow. Its folder on disk was not touched.");
     // Its board and its own fold are as they were.
     expect(document.querySelector('.chief-col .terminal-card[data-member="chief"]')).not.toBeNull();
     expect(workers()?.dataset.open).toBe("false");

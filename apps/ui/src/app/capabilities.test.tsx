@@ -11,7 +11,7 @@
 // together is said once over the table, with Switch both where that is all it takes. Everything
 // else the host found is under Details, and Run checks brings it all up to date: what the checks
 // test, when they last ran, and what that run came to for each harness. Not drawn, and the host
-// not asked, before the section is first shown, and never on a host too old for it.
+// not asked, before the section is first shown.
 
 import { readFileSync } from "node:fs";
 import { dirname, resolve } from "node:path";
@@ -30,7 +30,6 @@ import type { HostRequest } from "../bindings/HostRequest";
 import type { HostResponse } from "../bindings/HostResponse";
 import type { Bridge } from "../host/bridge";
 import { FIXTURE_PROVISION_MS, fixtureLink } from "../host/fixture";
-import type { HostIdentityInfo } from "../host/link";
 import { AppSettingsDialog } from "./dialogs/AppSettingsDialog";
 import { CapabilitiesSection } from "./dialogs/CapabilitiesSection";
 
@@ -79,21 +78,6 @@ async function press(target: HTMLElement | null | undefined): Promise<void> {
   });
   await settle();
 }
-
-const hostWith = (...capabilities: string[]): HostIdentityInfo => ({
-  hostId: "h1",
-  bootId: "b1",
-  os: "macos",
-  arch: "aarch64",
-  hostname: "mac",
-  homeDir: "/Users/demo",
-  pathSep: "/",
-  capabilities,
-});
-const NEW_HOST = hostWith("global-rules", "host-capabilities");
-/** One that keeps a CF4 browser too. */
-const BROWSER_HOST = hostWith("global-rules", "host-capabilities", "browser-use");
-const OLD_HOST = hostWith("global-rules");
 
 const HARNESSES = ["claude", "codex", "pi", "devin", "muse", "agy"] as const;
 const KINDS: readonly CapabilityKind[] = ["browserUse", "computerUse"];
@@ -350,7 +334,7 @@ const coverage = (page: ParentNode) => [...(diagnostic(page, "checks")?.querySel
 
 /** Settings, opened on Global rules, then brought to Capabilities. */
 async function openCapabilities(host: ReturnType<typeof capabilitiesHost>, props: Partial<React.ComponentProps<typeof AppSettingsDialog>> = {}): Promise<HTMLElement> {
-  const page = await mount(<AppSettingsDialog bridge={host.bridge} hostLabel="Local" host={NEW_HOST} onClose={() => undefined} {...props} />);
+  const page = await mount(<AppSettingsDialog bridge={host.bridge} hostLabel="Local" onClose={() => undefined} {...props} />);
   await press(tab(page));
   return page;
 }
@@ -364,7 +348,7 @@ function clear(): void {
 describe("Settings → Capabilities", () => {
   it("is not drawn, and the host not asked, before it is first shown", async () => {
     const host = capabilitiesHost();
-    const page = await mount(<AppSettingsDialog bridge={host.bridge} hostLabel="Local" host={NEW_HOST} onClose={() => undefined} />);
+    const page = await mount(<AppSettingsDialog bridge={host.bridge} hostLabel="Local" onClose={() => undefined} />);
     expect([...page.querySelectorAll('[role="tab"]')].map((one) => one.textContent)).toEqual([
       "Global rules",
       "Default team",
@@ -390,34 +374,16 @@ describe("Settings → Capabilities", () => {
 
   it("opens on Capabilities when asked to, reading them at once", async () => {
     const host = capabilitiesHost();
-    const page = await mount(<AppSettingsDialog bridge={host.bridge} hostLabel="Local" host={NEW_HOST} initialSection="capabilities" onClose={() => undefined} />);
+    const page = await mount(<AppSettingsDialog bridge={host.bridge} hostLabel="Local" initialSection="capabilities" onClose={() => undefined} />);
     expect(tab(page)?.getAttribute("aria-selected")).toBe("true");
     expect(host.sent).toEqual([{ op: "hostCapabilitiesGet" }]);
     expect(cellOf(page, "claude", "browserUse")).not.toBeNull();
   });
 
-  it("on a host too old for capability settings, says so and asks it nothing", async () => {
-    const host = capabilitiesHost();
-    let opened = 0;
-    const page = await mount(<AppSettingsDialog bridge={host.bridge} hostLabel="Old Box" isRemote host={OLD_HOST} onOpenMachineSettings={() => (opened += 1)} onClose={() => undefined} />);
-    // Said in its own section, when that is shown: not over the others.
-    expect(page.textContent).not.toContain("too old");
-    await press(tab(page));
-    expect(panel(page)?.textContent).toContain("This host is too old for capability settings");
-    expect(panel(page)?.textContent).toContain("The host on Old Box does not know Browser Use and Computer Use settings yet. Update it");
-    expect(panel(page)?.querySelector("input")).toBeNull();
-    expect(button(panel(page) as HTMLElement, "Run checks")).toBeUndefined();
-    await press(button(panel(page) as HTMLElement, "Machine settings…"));
-    expect(opened).toBe(1);
-    expect(host.sent).toEqual([]);
-  });
-
-  it("does not call a host too old because the connection dropped for a moment", async () => {
+  it("keeps what it read when the connection drops for a moment, and takes no change meanwhile", async () => {
     const host = capabilitiesHost();
     const page = await openCapabilities(host);
-    // Not connected: the window knows no host, so nothing it can do either.
     await show(<AppSettingsDialog bridge={host.bridge} hostLabel="Local" connected={false} onClose={() => undefined} />);
-    expect(panel(page)?.textContent).not.toContain("too old");
     expect(cellOf(page, "claude", "browserUse")).not.toBeNull();
     expect(locked(option(page, "browserUse", "consensflow"))).toBe(true);
     expect(button(page, "Run checks")?.disabled).toBe(true);
@@ -425,7 +391,7 @@ describe("Settings → Capabilities", () => {
     // A pick made all the same is not sent to a host that is not there, and is not shown as made.
     await press(option(page, "browserUse", "consensflow"));
     expect(option(page, "browserUse", "native")?.checked).toBe(true);
-    await show(<AppSettingsDialog bridge={host.bridge} hostLabel="Local" connected host={NEW_HOST} onClose={() => undefined} />);
+    await show(<AppSettingsDialog bridge={host.bridge} hostLabel="Local" connected onClose={() => undefined} />);
     expect(locked(option(page, "browserUse", "consensflow"))).toBe(false);
     expect(button(page, "Run checks")?.disabled).toBe(false);
     expect(host.sent).toEqual([{ op: "hostCapabilitiesGet" }]);
@@ -549,7 +515,6 @@ describe("Settings → Capabilities", () => {
     const page = await openCapabilities(host);
     expect(panel(page)?.textContent).toContain("The capabilities could not be read");
     expect(alertOf(page)).toBe("capability settings are not wired on this host yet");
-    expect(panel(page)?.textContent).not.toContain("too old");
     expect(panel(page)?.querySelector("input")).toBeNull();
     expect(button(panel(page) as HTMLElement, "Run checks")).toBeUndefined();
 
@@ -920,7 +885,7 @@ describe("Settings → Capabilities: a harness that keeps its two integrations t
     expect(saidIn(cellOf(page, "codex", "browserUse"))).toEqual({ integration: "Native", problem: "Kept with its Computer Use", fix: null });
     expect(saidIn(cellOf(page, "codex", "computerUse"))).toEqual({ integration: "Native", problem: null, fix: null });
     expect(panel(page)?.textContent).not.toContain("or both to Native");
-    expect(buttonsOf(page)).toEqual(["Switch both", "Run checks"]);
+    expect(buttonsOf(page)).toEqual(["Open CF4 browser", "Switch both", "Run checks"]);
     expect(button(page, "Switch both")?.className).toBe("quiet-button");
 
     const letGo = host.hold("hostCapabilitiesSet");
@@ -962,7 +927,7 @@ describe("Settings → Capabilities: a harness that keeps its two integrations t
     expect(notices[0]?.textContent).toBe("Codex bundles Browser Use and Computer Use together and stays Native until both ConsensFlow replacements are ready and selected.");
     expect(notices[0]?.querySelector("button")).toBeNull();
     expect(button(page, "Switch both")).toBeUndefined();
-    expect(buttonsOf(page)).toEqual(["Run checks"]);
+    expect(buttonsOf(page)).toEqual(["Open CF4 browser", "Run checks"]);
     // The row that waits is named for what it is kept with; the one that failed keeps its own reason.
     expect(saidIn(cellOf(page, "codex", "browserUse"))).toEqual({ integration: "Native", problem: "Kept with its Computer Use", fix: null });
     expect(saidIn(cellOf(page, "codex", "computerUse"))).toEqual({ integration: "Native", problem: "Engine not installed", fix: null });
@@ -986,7 +951,7 @@ describe("Settings → Capabilities: ConsensFlow's browser runtime", () => {
   it("says nothing of a runtime for a host that tells of none", async () => {
     const host = capabilitiesHost({ settings: { browserUse: "consensflow" } });
     const page = await openCapabilities(host);
-    expect(readiness(page, "browserUse")).toBeNull();
+    expect(chipOf(page, "browserUse")).toBeNull();
     expect(page.querySelector(".persistent-browser")).toBeNull();
     expect(diagnostic(page, "browser")).toBeNull();
     await press(option(page, "browserUse", "native"));
@@ -995,12 +960,11 @@ describe("Settings → Capabilities: ConsensFlow's browser runtime", () => {
     expect(opsOf(host)).toEqual(["hostCapabilitiesGet", "hostCapabilitiesSet", "hostCapabilitiesSet"]);
   });
 
-  it("says Ready in a word where it is, with nothing to press", async () => {
+  it("says Ready in a word where it is, with nothing to install", async () => {
     const page = await openCapabilities(capabilitiesHost({ runtime: READY_RUNTIME, settings: { browserUse: "consensflow" } }));
     expect(chipOf(page, "browserUse")?.textContent).toBe("Ready");
     expect(chipOf(page, "browserUse")?.dataset.tone).toBe("ok");
-    expect(readiness(page, "browserUse")?.textContent).toBe("Ready");
-    expect(buttonsOf(page)).toEqual(["Run checks"]);
+    expect(buttonsOf(page)).toEqual(["Open CF4 browser", "Run checks"]);
   });
 
   it("has the host install the runtime the moment ConsensFlow is picked for Browser Use, says so while it runs, and shows it ready", async () => {
@@ -1028,7 +992,7 @@ describe("Settings → Capabilities: ConsensFlow's browser runtime", () => {
     // The host's "run setup" is this window's to do: it is not said beside the window doing it.
     expect(panel(page)?.textContent).not.toContain("Run setup");
     // One thing at a time: nothing is there to press for a second install, and nothing else is asked of the host meanwhile.
-    expect([...(panel(page)?.querySelectorAll("button") ?? [])].map((one) => [one.textContent, one.disabled])).toEqual([["Run checks", true]]);
+    expect([...(panel(page)?.querySelectorAll("button") ?? [])].map((one) => [one.textContent, one.disabled])).toEqual([["Open CF4 browser", false], ["Run checks", true]]);
     expect([...page.querySelectorAll<HTMLInputElement>(".capability-option input")].every(locked)).toBe(true);
     await press(option(page, "computerUse", "consensflow"));
     expect(opsOf(host)).toEqual(["hostCapabilitiesGet", "hostCapabilitiesSet", "hostBrowserProvision"]);
@@ -1042,7 +1006,7 @@ describe("Settings → Capabilities: ConsensFlow's browser runtime", () => {
     expect(chipOf(page, "browserUse")?.dataset.tone).toBe("ok");
     expect(readiness(page, "browserUse")?.querySelector(".capability-progress")).toBeNull();
     expect(diagnostic(page, "browser")?.textContent).toContain("Disposable sessions, which Run checks tests: passed.");
-    expect([...(panel(page)?.querySelectorAll("button") ?? [])].map((one) => [one.textContent, one.disabled])).toEqual([["Run checks", false]]);
+    expect([...(panel(page)?.querySelectorAll("button") ?? [])].map((one) => [one.textContent, one.disabled])).toEqual([["Open CF4 browser", false], ["Run checks", false]]);
     expect(said).toEqual(["Browser Use on Local is now ConsensFlow.", "ConsensFlow browser runtime is ready on Local."]);
     expect(opsOf(host)).toEqual(["hostCapabilitiesGet", "hostCapabilitiesSet", "hostBrowserProvision"]);
   });
@@ -1053,7 +1017,7 @@ describe("Settings → Capabilities: ConsensFlow's browser runtime", () => {
     await press(option(page, "browserUse", "consensflow"));
     expect(statusOf(page)).toBe("Saved. Browser Use on Local is now ConsensFlow.");
     expect(opsOf(ready)).toEqual(["hostCapabilitiesGet", "hostCapabilitiesSet"]);
-    expect(buttonsOf(page)).toEqual(["Run checks"]);
+    expect(buttonsOf(page)).toEqual(["Open CF4 browser", "Run checks"]);
 
     clear();
     // Computer Use needs no browser runtime, and neither does Native.
@@ -1082,7 +1046,7 @@ describe("Settings → Capabilities: ConsensFlow's browser runtime", () => {
     expect(hostSaid(page, "browserUse")).toBe(state === "failed" ? "npm exited with code 1" : null);
     // It stands in the way of what was chosen: said in the colour of that.
     expect(chipOf(page, "browserUse")?.dataset.tone).toBe(state === "failed" ? "danger" : "warn");
-    expect(buttonsOf(page)).toEqual([act, "Run checks"]);
+    expect(buttonsOf(page)).toEqual([act, "Open CF4 browser", "Run checks"]);
     expect(button(page, act)?.className).toBe("quiet-button");
 
     const letGo = host.hold("hostBrowserProvision");
@@ -1095,7 +1059,7 @@ describe("Settings → Capabilities: ConsensFlow's browser runtime", () => {
     await settle();
     expect(statusOf(page)).toBe("ConsensFlow browser runtime is ready on Local.");
     expect(chipOf(page, "browserUse")?.textContent).toBe("Ready");
-    expect(buttonsOf(page)).toEqual(["Run checks"]);
+    expect(buttonsOf(page)).toEqual(["Open CF4 browser", "Run checks"]);
     expect(opsOf(host)).toEqual(["hostCapabilitiesGet", "hostBrowserProvision"]);
   });
 
@@ -1114,7 +1078,7 @@ describe("Settings → Capabilities: ConsensFlow's browser runtime", () => {
     // Why, as the host found it (a Node.js that is there and too old is not called missing), and what to do, in its words.
     expect(hostSaid(page, "browserUse")).toBe(HOST_NO_NODE);
     expect(fixesOf(page, "browserUse")).toEqual([NEEDS_NODE]);
-    expect(buttonsOf(page)).toEqual(["Run checks"]);
+    expect(buttonsOf(page)).toEqual(["Open CF4 browser", "Run checks"]);
     // What to do is said in words, not as a command to paste into a terminal.
     expect(panel(page)?.textContent).not.toMatch(/npm (--prefix|install)|playwright-core/);
   });
@@ -1128,12 +1092,12 @@ describe("Settings → Capabilities: ConsensFlow's browser runtime", () => {
     expect(fixesOf(page, "browserUse")).toEqual([NEEDS_NODE]);
   });
 
-  it("offers nothing to press where the host cannot install the runtime by itself, and says why in the host's words", async () => {
+  it("offers no install where the host cannot install the runtime by itself, and says why in the host's words", async () => {
     const host = capabilitiesHost({ runtime: { ...MISSING_RUNTIME, canAutoProvision: false, detail: "This host is reached through a local proxy." } });
     const page = await openCapabilities(host);
     await press(option(page, "browserUse", "consensflow"));
     expect(opsOf(host)).toEqual(["hostCapabilitiesGet", "hostCapabilitiesSet"]);
-    expect(buttonsOf(page)).toEqual(["Run checks"]);
+    expect(buttonsOf(page)).toEqual(["Open CF4 browser", "Run checks"]);
     expect(chipOf(page, "browserUse")?.textContent).toBe("Not installed");
     expect(hostSaid(page, "browserUse")).toBe("This host is reached through a local proxy.");
   });
@@ -1219,7 +1183,7 @@ describe("Settings → Capabilities: ConsensFlow's browser runtime", () => {
         return req.op === "hostBrowserProvision" ? Promise.reject(new Error("host connection closed")) : host.bridge.request(req);
       },
     };
-    const page = await mount(<CapabilitiesSection bridge={bridge} supported hostLabel="Local" />);
+    const page = await mount(<CapabilitiesSection bridge={bridge} hostLabel="Local" />);
     await press(button(page, "Install runtime"));
     expect(page.querySelector('[role="alert"]')?.textContent).toBe("Not installed: host connection closed");
     expect(asked).toEqual(["hostCapabilitiesGet", "hostBrowserProvision", "hostCapabilitiesGet"]);
@@ -1238,7 +1202,7 @@ describe("Settings → Capabilities: ConsensFlow's browser runtime", () => {
       },
     };
     const said: string[] = [];
-    const page = await mount(<CapabilitiesSection bridge={bridge} supported hostLabel="Local" onSaid={(words) => said.push(words)} />);
+    const page = await mount(<CapabilitiesSection bridge={bridge} hostLabel="Local" onSaid={(words) => said.push(words)} />);
     await press(button(page, "Install runtime"));
     expect(page.querySelector('[role="alert"]')?.textContent).toBe("Not installed: the browser runtime on Local is not ready.");
     expect(chipOf(page, "browserUse")?.textContent).toBe("Install failed");
@@ -1258,7 +1222,7 @@ describe("Settings → Capabilities: ConsensFlow's browser runtime", () => {
     expect(hostSaid(page, "browserUse")).toBe(HOST_INSTALLING);
     expect(readiness(page, "browserUse")?.querySelector(".capability-progress")).not.toBeNull();
     // Nothing to press for it, and no checks to run against a half-installed runtime.
-    expect([...(panel(page)?.querySelectorAll("button") ?? [])].map((one) => [one.textContent, one.disabled])).toEqual([["Run checks", true]]);
+    expect([...(panel(page)?.querySelectorAll("button") ?? [])].map((one) => [one.textContent, one.disabled])).toEqual([["Open CF4 browser", false], ["Run checks", true]]);
     // The choices are the host's to take all the same, and picking ConsensFlow again asks for no install.
     await press(option(page, "browserUse", "native"));
     await press(option(page, "browserUse", "consensflow"));
@@ -1390,7 +1354,7 @@ describe("Settings → Capabilities: ConsensFlow's browser runtime", () => {
         },
       };
 
-      const page = await mount(<CapabilitiesSection bridge={bridge} supported hostLabel="Local" onCapabilitiesView={(v) => views.push(v.browserRuntime?.state)} />);
+      const page = await mount(<CapabilitiesSection bridge={bridge} hostLabel="Local" onCapabilitiesView={(v) => views.push(v.browserRuntime?.state)} />);
       await press(button(page, "Install runtime"));
       expect(hostSaid(page, "browserUse")).toBeNull();
 
@@ -1460,7 +1424,7 @@ describe("Settings → Capabilities: ConsensFlow's browser runtime", () => {
         return failedHost.bridge.request(req);
       },
     };
-    const failedPage = await mount(<CapabilitiesSection bridge={failedBridge} supported hostLabel="Local" />);
+    const failedPage = await mount(<CapabilitiesSection bridge={failedBridge} hostLabel="Local" />);
     await press(button(failedPage, "Install runtime"));
     expect(hostSaid(failedPage, "browserUse")).toBeNull();
 
@@ -1511,7 +1475,7 @@ describe("Settings → Capabilities: the way to the host's CF4 browser", () => {
 
   it("is offered beside the runtime's state while Browser Use is ConsensFlow, and not while it is Native", async () => {
     const host = capabilitiesHost(chosen);
-    const page = await openCapabilities(host, { host: BROWSER_HOST });
+    const page = await openCapabilities(host);
     expect(buttonsOf(page)).toEqual(["Open CF4 browser", "Run checks"]);
     // Discreet: a link in the line of the state, not a button beside Run checks.
     expect(open(page)?.className).toBe("link-button");
@@ -1524,19 +1488,15 @@ describe("Settings → Capabilities: the way to the host's CF4 browser", () => {
     expect(open(page)).toBeDefined();
   });
 
-  it("is not offered on a host that keeps no CF4 browser, or cannot keep a signed-in one", async () => {
-    const old = await openCapabilities(capabilitiesHost(chosen), { host: NEW_HOST });
-    expect(open(old)).toBeUndefined();
-    expect(chipOf(old, "browserUse")?.textContent).toBe("Ready");
-    clear();
-    const headless = await openCapabilities(capabilitiesHost({ ...chosen, facts: { authBrowserSupported: false } }), { host: BROWSER_HOST });
+  it("is not offered on a host that cannot keep a signed-in browser", async () => {
+    const headless = await openCapabilities(capabilitiesHost({ ...chosen, facts: { authBrowserSupported: false } }));
     expect(open(headless)).toBeUndefined();
     expect(diagnostic(headless, "host")?.textContent).toContain("Signed-in browsing in a CF4 browser is not supported on this host.");
   });
 
   it("is offered on a host that tells of no runtime too", async () => {
     const { runtime: _, ...bare } = chosen;
-    const page = await openCapabilities(capabilitiesHost(bare), { host: BROWSER_HOST });
+    const page = await openCapabilities(capabilitiesHost(bare));
     expect(readiness(page, "browserUse")?.querySelector(".capability-chip")).toBeNull();
     expect(open(page)).toBeDefined();
   });
@@ -1544,7 +1504,7 @@ describe("Settings → Capabilities: the way to the host's CF4 browser", () => {
   it("opens this host's CF4 browser over Settings, asks the host nothing it was already told, and gives the keyboard back when it closes", async () => {
     const host = capabilitiesHost({ ...chosen, facts: { isHeadless: true } });
     const said: string[] = [];
-    const page = await openCapabilities(host, { host: BROWSER_HOST, onSaid: (words) => said.push(words) });
+    const page = await openCapabilities(host, { onSaid: (words) => said.push(words) });
     expect(page.querySelector(".browser-dialog")).toBeNull();
     expect(host.others).not.toContain("browserAuthStatus");
 
@@ -1610,7 +1570,7 @@ describe("Settings → Capabilities: Details", () => {
     // Still two choices and one Run checks: no engine or browser to pick.
     expect(panel(page)?.querySelectorAll("select, textarea")).toHaveLength(0);
     expect(panel(page)?.querySelectorAll("input")).toHaveLength(4);
-    expect(buttonsOf(page)).toEqual(["Run checks"]);
+    expect(buttonsOf(page)).toEqual(["Open CF4 browser", "Run checks"]);
   });
 
   it("is where the runtime is told of while Browser Use is Native, and nowhere else", async () => {
@@ -1759,7 +1719,6 @@ describe("Settings → Capabilities: ConsensFlow's desktop control", () => {
     const localPage = await mount(
       <CapabilitiesSection
         bridge={localHost.bridge}
-        supported
         hostLabel="Local"
         isRemote={false}
         onOpenScreenRecordingSettings={async () => {
@@ -1777,7 +1736,6 @@ describe("Settings → Capabilities: ConsensFlow's desktop control", () => {
     const remotePage = await mount(
       <CapabilitiesSection
         bridge={remoteHost.bridge}
-        supported
         hostLabel="Build Mac"
         isRemote
         onOpenScreenRecordingSettings={async () => {
@@ -1823,7 +1781,6 @@ describe("Settings → Capabilities: ConsensFlow's desktop control", () => {
     const localPage = await mount(
       <CapabilitiesSection
         bridge={localHost.bridge}
-        supported
         hostLabel="Local"
         isRemote={false}
         onOpenDesktopPermissionSettings={async () => {
@@ -1848,7 +1805,6 @@ describe("Settings → Capabilities: ConsensFlow's desktop control", () => {
     const remotePage = await mount(
       <CapabilitiesSection
         bridge={remoteHost.bridge}
-        supported
         hostLabel="Build Mac"
         isRemote
         onOpenDesktopPermissionSettings={async () => {
@@ -1998,7 +1954,7 @@ describe("the preview's made-up host", () => {
       kind: "hostCapabilities",
       view: { computerRuntime: { sessionClass: "macos-aqua", engineAvailable: true, semanticSupported: true, accessibilityGranted: true, screenRecordingGranted: false, relaunchRequired: false } },
     });
-    const page = await mount(<CapabilitiesSection bridge={link} supported hostLabel="Local" />);
+    const page = await mount(<CapabilitiesSection bridge={link} hostLabel="Local" />);
     expect(linesOf(diagnostic(page, "desktop"))[2]).toBe("Accessibility granted · Screen Recording not granted (optional) · granted to ConsensFlow.app");
   });
 
@@ -2028,7 +1984,7 @@ describe("the preview's made-up host", () => {
     expect(view.browserRuntime?.state).toBe("ready");
     expect(view.rows.filter((one) => one.reason !== "harnessNotInstalled").every((one) => one.effectiveIntegration === "consensflow" && one.state === "working")).toBe(true);
 
-    const page = await mount(<CapabilitiesSection bridge={link} supported canBrowserUse hostLabel="Local" />);
+    const page = await mount(<CapabilitiesSection bridge={link} hostLabel="Local" />);
     expect(harnessesOf(page)).toEqual(["claude", "codex", "pi", "devin"]);
     expect(ticks(page)).toEqual([]);
     expect(coverage(page)).toEqual(["Claude Code", "Codex", "Pi", "Devin"].map((name) => `${name}: Browser passed · Computer passed`));
@@ -2053,7 +2009,7 @@ describe("the preview's made-up host", () => {
       "pi:computerUse": "none engineMissing",
     });
 
-    const page = await mount(<CapabilitiesSection bridge={link} supported canBrowserUse hostLabel="Local" />);
+    const page = await mount(<CapabilitiesSection bridge={link} hostLabel="Local" />);
     expect(coupledOf(page).map((one) => one.dataset.reason)).toEqual(["nativeCoupledReplacementNotReady"]);
     expect(button(page, "Switch both")).toBeUndefined();
     expect(chipOf(page, "computerUse")?.textContent).toBe("Desktop engine not installed");
@@ -2067,7 +2023,7 @@ describe("the preview's made-up host", () => {
     expect(view.settings).toMatchObject({ browserUse: "consensflow", computerUse: "native" });
     expect(got(view)).toMatchObject({ "codex:browserUse": "native nativeCoupled", "codex:computerUse": "native nativeNotProbed", "claude:browserUse": "consensflow verified" });
 
-    const page = await mount(<CapabilitiesSection bridge={link} supported hostLabel="Local" />);
+    const page = await mount(<CapabilitiesSection bridge={link} hostLabel="Local" />);
     expect(coupledOf(page).map((one) => one.dataset.reason)).toEqual(["nativeCoupled"]);
     await press(button(page, "Switch both"));
     expect(coupledOf(page)).toEqual([]);
@@ -2149,20 +2105,11 @@ describe("the preview's made-up host", () => {
 });
 
 describe("CapabilitiesSection, by itself", () => {
-  it("asks a host that does not know capability settings nothing", async () => {
-    const host = capabilitiesHost();
-    const page = await mount(<CapabilitiesSection bridge={host.bridge} supported={false} hostLabel="Old Box" />);
-    expect(page.textContent).toContain("This host is too old for capability settings");
-    // No way to the machine's settings was given: none is offered.
-    expect(page.querySelector("button")).toBeNull();
-    expect(host.sent).toEqual([]);
-  });
-
   it("tells whoever drew it of the capabilities each time the host answers with them", async () => {
     const host = capabilitiesHost({ computer: MAC_READY });
     const told: Array<[computerUse: string, revision: number, desktop: boolean]> = [];
     const page = await mount(
-      <CapabilitiesSection bridge={host.bridge} supported hostLabel="Local" onCapabilitiesView={(view) => told.push([view.settings.computerUse, view.settings.revision, view.computerRuntime !== undefined])} />,
+      <CapabilitiesSection bridge={host.bridge} hostLabel="Local" onCapabilitiesView={(view) => told.push([view.settings.computerUse, view.settings.revision, view.computerRuntime !== undefined])} />,
     );
     // Read, saved, checked: each as the host then holds it.
     expect(told).toEqual([["native", 0, true]]);
@@ -2179,7 +2126,7 @@ describe("CapabilitiesSection, by itself", () => {
   it("tells whoever drew it of each save: sent, refused, or over", async () => {
     const host = capabilitiesHost();
     const states: string[] = [];
-    const page = await mount(<CapabilitiesSection bridge={host.bridge} supported hostLabel="Local" onSaveState={(state) => states.push(state)} />);
+    const page = await mount(<CapabilitiesSection bridge={host.bridge} hostLabel="Local" onSaveState={(state) => states.push(state)} />);
     await press(option(page, "browserUse", "consensflow"));
     expect(states).toEqual(["saving", "idle"]);
     host.refuseNext("hostCapabilitiesSet", "no");
@@ -2193,7 +2140,7 @@ describe("CapabilitiesSection, by itself", () => {
   it("tells whoever drew it that a save is over before the install it starts, and nothing of the install", async () => {
     const host = capabilitiesHost({ runtime: MISSING_RUNTIME });
     const states: string[] = [];
-    const page = await mount(<CapabilitiesSection bridge={host.bridge} supported hostLabel="Local" onSaveState={(state) => states.push(state)} />);
+    const page = await mount(<CapabilitiesSection bridge={host.bridge} hostLabel="Local" onSaveState={(state) => states.push(state)} />);
     const letGo = host.hold("hostBrowserProvision");
     await press(option(page, "browserUse", "consensflow"));
     expect(host.sent.at(-1)).toEqual({ op: "hostBrowserProvision" });
@@ -2604,7 +2551,7 @@ describe("Settings → Capabilities: Native source tooltips", () => {
 
   it("populates display-safe nativeSources examples in fixtureLink without changing existing table semantics", async () => {
     const link = fixtureLink();
-    const page = await mount(<CapabilitiesSection bridge={link} supported hostLabel="Local" />);
+    const page = await mount(<CapabilitiesSection bridge={link} hostLabel="Local" />);
     const claudeBrowser = triggerOf(page, "claude", "browserUse");
     const claudeComputer = triggerOf(page, "claude", "computerUse");
     const codexBrowser = triggerOf(page, "codex", "browserUse");

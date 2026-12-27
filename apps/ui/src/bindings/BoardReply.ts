@@ -8,7 +8,6 @@ import type { DefaultCounsel } from "./DefaultCounsel";
 import type { DesktopAvailability } from "./DesktopAvailability";
 import type { DesktopLeaseSnapshot } from "./DesktopLeaseSnapshot";
 import type { DesktopReply } from "./DesktopReply";
-import type { EffectiveSpecs } from "./EffectiveSpecs";
 import type { GlobalRulesView } from "./GlobalRulesView";
 import type { HarnessView } from "./HarnessView";
 import type { HistoryItemView } from "./HistoryItemView";
@@ -28,7 +27,6 @@ import type { RoutineRunView } from "./RoutineRunView";
 import type { RoutineView } from "./RoutineView";
 import type { SpecExportBundle } from "./SpecExportBundle";
 import type { SpecsFileView } from "./SpecsFileView";
-import type { SpecsSettingsView } from "./SpecsSettingsView";
 import type { SpecsTreeView } from "./SpecsTreeView";
 import type { SwitchStart } from "./SwitchStart";
 import type { TaskView } from "./TaskView";
@@ -90,7 +88,7 @@ more: number,
  * again because it asked again: an answer that was lost on its way is not a
  * message lost. Nothing new is among them.
  */
-again: boolean, } | { "reply": "accept", task: TaskView, } | { "reply": "taskCancelled", task: TaskView, } | { "reply": "roleBrief", brief: string, revision: number, } | { "reply": "tasksDeleted", deleted: Array<string>, kept: Array<KeptTask>, } | { "reply": "specsSettings", settings: SpecsSettingsView, } | { "reply": "projectSpecs", project: ProjectView, effective: EffectiveSpecs, } | { "reply": "specsTree", tree: SpecsTreeView, } | { "reply": "specsFile", file: SpecsFileView, } | { "reply": "globalRules", settings: GlobalRulesView, 
+again: boolean, } | { "reply": "accept", task: TaskView, } | { "reply": "taskCancelled", task: TaskView, } | { "reply": "roleBrief", brief: string, revision: number, } | { "reply": "tasksDeleted", deleted: Array<string>, kept: Array<KeptTask>, } | { "reply": "specsTree", tree: SpecsTreeView, } | { "reply": "specsFile", file: SpecsFileView, } | { "reply": "globalRules", settings: GlobalRulesView, 
 /**
  * Each standing member told to read its role brief again (`<project-slug>/@<member>`).
  */

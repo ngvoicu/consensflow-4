@@ -69,9 +69,7 @@ export function TopBar({
       <button type="button" className="quiet-button" disabled={!board} onClick={() => onOpen({ kind: "memory" })}>
         Memory
       </button>
-      {host.can.routines ? (
-        <RoutinesButton attention={board?.routinesAttention ?? 0} disabled={!board} onClick={() => onOpen({ kind: "routines" })} />
-      ) : null}
+      <RoutinesButton attention={board?.routinesAttention ?? 0} disabled={!board} onClick={() => onOpen({ kind: "routines" })} />
       <button
         type="button"
         className="quiet-button"

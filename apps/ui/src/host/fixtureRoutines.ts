@@ -11,8 +11,8 @@ import type { RoutineSchedule } from "../bindings/RoutineSchedule";
 import type { RoutineSpec } from "../bindings/RoutineSpec";
 import type { RoutineView } from "../bindings/RoutineView";
 import type { RoutineWeekday } from "../bindings/RoutineWeekday";
+import { isOnDemand } from "../app/routines";
 import { refused } from "./fixtureBoard";
-import { isOnDemand } from "./link";
 
 /** What the window asks of routines: only a Counsel drafts one. */
 type RoutineCall = Exclude<Extract<BoardCall, { call: `routine${string}` }>, { call: "routineDraft" }>;

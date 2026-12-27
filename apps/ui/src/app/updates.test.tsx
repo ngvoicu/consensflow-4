@@ -239,7 +239,7 @@ const LOCAL_HOST = {
   hostname: "mac",
   homeDir: "/Users/test",
   pathSep: "/",
-  capabilities: ["fs-browse"],
+  capabilities: ["update-readiness", "member-mcp"],
 };
 
 type StubLink = Link & {

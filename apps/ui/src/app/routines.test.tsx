@@ -55,7 +55,7 @@ const round = (number: number, more: Partial<ConsensusRoundView> = {}): Consensu
 });
 
 /** A host with one project's routines. `answers` replaces what it says to a call. */
-function host(given: { routines?: RoutineView[]; runs?: RoutineRunView[]; rounds?: ConsensusRoundView[]; members?: MemberView[]; projects?: ProjectView[]; attention?: number; capabilities?: string[]; inbox?: MessageView[] } = {}) {
+function host(given: { routines?: RoutineView[]; runs?: RoutineRunView[]; rounds?: ConsensusRoundView[]; members?: MemberView[]; projects?: ProjectView[]; attention?: number; inbox?: MessageView[] } = {}) {
   const now = { routines: [routine(1)], runs: [] as RoutineRunView[], rounds: [] as ConsensusRoundView[], members: [member("c1")], projects: [project()], attention: 0, inbox: [] as MessageView[], ...given };
   const calls: BoardCall[] = [];
   const answers: Partial<Record<BoardCall["call"], (call: BoardCall) => HostResponse | Promise<HostResponse>>> = {};
@@ -68,7 +68,7 @@ function host(given: { routines?: RoutineView[]; runs?: RoutineRunView[]; rounds
   };
   const state: LinkState = {
     kind: "connected", hostVersion: "test", since: 1,
-    host: { hostId: "h1", bootId: "b1", os: "macos", arch: "aarch64", hostname: "h", homeDir: "/", pathSep: "/", capabilities: given.capabilities ?? ["routines", "host-capabilities"] },
+    host: { hostId: "h1", bootId: "b1", os: "macos", arch: "aarch64", hostname: "h", homeDir: "/", pathSep: "/", capabilities: ["update-readiness", "member-mcp"] },
   };
   const link: Link = {
     state: () => state,
@@ -150,8 +150,8 @@ async function mount(ui: ReactElement) {
 }
 const onClose = vi.fn();
 /** The dialog alone, on the first project of `at`. */
-const dialogOf = (at: ReturnType<typeof host>, more: { change?: number; initialRound?: number; initialRoutineId?: number; canHostCapabilities?: boolean; canOnDemand?: boolean } = {}) => (
-  <RoutinesDialog bridge={at.link} project={at.now.projects[0]!} members={at.now.members} change={1} canHostCapabilities onClose={onClose} {...more} />
+const dialogOf = (at: ReturnType<typeof host>, more: { change?: number; initialRound?: number; initialRoutineId?: number } = {}) => (
+  <RoutinesDialog bridge={at.link} project={at.now.projects[0]!} members={at.now.members} change={1} onClose={onClose} {...more} />
 );
 
 const HERE_ZONE = Intl.DateTimeFormat.prototype.resolvedOptions;
@@ -271,17 +271,11 @@ describe("the words of a routine", () => {
 describe("the bar's Routines button", () => {
   const names = () => all<HTMLButtonElement>(".command-bar > button").map((each) => each.getAttribute("aria-label") ?? each.textContent);
 
-  it("stands between Memory and Settings, only where the host keeps routines", async () => {
+  it("stands between Memory and Settings", async () => {
     await mount(<App link={host().link} />);
     const at = names().indexOf("Routines");
     expect(names().slice(at - 1, at + 2)).toEqual(["Memory", "Routines", "Settings"]);
     expect(button("Routines")?.title).toBe("Routines");
-    act(() => root?.unmount());
-    root = null;
-    document.body.replaceChildren();
-    await mount(<App link={host({ capabilities: [] }).link} />);
-    expect(names()).toContain("Memory");
-    expect(one(".bar-routines")).toBeNull();
   });
 
   it("counts those to look at, and shows no count for none", async () => {
@@ -395,7 +389,7 @@ describe("the form of a routine", () => {
     await mount(dialogOf(at));
     await press(button("New routine"));
     // The Coordinator is not one of those a routine asks.
-    expect(all(".routine-choices label").map((each) => each.textContent)).toEqual(["@c1", "@c2"]);
+    expect(all(".routine-choices .routine-member").map((each) => each.textContent)).toEqual(["@c1", "@c2"]);
     expect(checkbox(COORDINATE).disabled).toBe(true);
     await press(checkbox("@c1"));
     expect(checkbox(COORDINATE).disabled).toBe(true);
@@ -540,7 +534,7 @@ describe("a routine on demand", () => {
   const NOTE = "Runs only when you press Run now.";
 
   it("is written without a schedule, and stands in the list ready to run", async () => {
-    const at = host({ routines: [], capabilities: ["routines", "host-capabilities", "routine-on-demand"] });
+    const at = host({ routines: [] });
     await mount(<App link={at.link} />);
     await press(button("Routines"));
     await press(button("New routine"));
@@ -570,7 +564,7 @@ describe("a routine on demand", () => {
 
   it("keeps what was set of the schedule while the person looks at the other choice", async () => {
     const at = host({ routines: [routine(1, { routine: spec({ enabled: false }) })] });
-    await mount(dialogOf(at, { canOnDemand: true }));
+    await mount(dialogOf(at));
     await press(button("Edit Morning check"));
     await press(button("Friday"));
     await type(one<HTMLInputElement>("[aria-label='Time 1']")!, "08:15");
@@ -587,7 +581,6 @@ describe("a routine on demand", () => {
 
   it("can be given a schedule, which starts from weekdays at nine and is on", async () => {
     const at = host({ routines: [routine(1, { routine: onDemand() })] });
-    // Even where the host's word for it is not there: this one is on demand already.
     await mount(dialogOf(at));
     await press(button("Edit Morning check"));
     expect([radio("On demand")?.checked, scheduleFields()]).toEqual([true, 0]);
@@ -605,18 +598,9 @@ describe("a routine on demand", () => {
     expect(one(".routine [role=switch]")).not.toBeNull();
   });
 
-  it("is not offered by a host that takes none", async () => {
-    const at = host();
-    await mount(<App link={at.link} />);
-    await press(button("Routines"));
-    await press(button("New routine"));
-    expect(all("input[type=radio]")).toEqual([]);
-    expect(scheduleFields()).toBe(3);
-  });
-
   it("does not report unsaved changes when an on-demand routine returns to On demand after editing hidden schedule fields", async () => {
     const at = host({ routines: [routine(1, { routine: onDemand() })] });
-    await mount(dialogOf(at, { canOnDemand: true }));
+    await mount(dialogOf(at));
     await press(button("Edit Morning check"));
     await press(radio("Scheduled"));
     await press(button("Friday"));

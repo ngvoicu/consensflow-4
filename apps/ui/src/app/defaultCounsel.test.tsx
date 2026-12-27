@@ -34,7 +34,7 @@ const HOST: HostIdentityInfo = {
   hostname: "mac",
   homeDir: "/Users/demo",
   pathSep: "/",
-  capabilities: ["global-rules", "host-capabilities", "quota-thresholds", "continue-session-id"],
+  capabilities: ["update-readiness", "member-mcp"],
 };
 
 const LUNA = { harness: "pi", model: "openai/luna", effort: "high", modelName: "openai/luna", args: [] };
@@ -175,7 +175,7 @@ async function mount(element: React.ReactElement) {
   return page;
 }
 const settings = (host: ReturnType<typeof makeHost>, section: SettingsSection, onClose = () => undefined) =>
-  mount(<AppSettingsDialog bridge={host.bridge} hostLabel="Local" host={HOST} initialSection={section} onClose={onClose} />);
+  mount(<AppSettingsDialog bridge={host.bridge} hostLabel="Local" initialSection={section} onClose={onClose} />);
 
 const button = (page: Element, words: string) => {
   const found = [...page.querySelectorAll<HTMLButtonElement>("button")].find((one) => one.textContent?.trim() === words || one.getAttribute("aria-label") === words);

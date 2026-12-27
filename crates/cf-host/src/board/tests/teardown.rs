@@ -1131,7 +1131,7 @@ mod sw01_person_switch {
             "| ID | Title | Status | Progress |\n|---|---|---|---|\n| db-pool | DB Pool Audit | active | 1/2 |\n",
         )
         .unwrap();
-        e.rt.handle(None, None, None, None, BoardCall::SpecsSet { on: true, folder: None, variant: None }).unwrap();
+        ledger.project_specs_set(e.project.id, Some(true), None).unwrap();
 
         let (pane, child) = e.tree(e.key).await;
         assert!(ledger.said_of(e.seat).unwrap().is_empty());

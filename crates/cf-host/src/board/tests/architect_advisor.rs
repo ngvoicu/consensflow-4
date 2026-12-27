@@ -114,7 +114,6 @@ async fn architect_advisor_retired_word_is_refused_on_every_frame_while_saved_re
             MemberSpec { tier: Some(Tier::Standard), ..spec("ar1", MemberRole::Architect, "mock") },
             MemberSpec { tier: Some(Tier::Standard), ..spec("ar1-b", MemberRole::Architect, "mock") },
         ],
-        specs: None,
     };
     let hire = |name: &str, tier| BoardCall::MemberAdd {
         session_id: None,

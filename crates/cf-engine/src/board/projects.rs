@@ -266,12 +266,7 @@ impl Board {
             )?;
             self.ledger.project_describe(thread.id, description)?;
             self.ledger.project_auto_quota_recovery(thread.id, source.auto_quota_recovery)?;
-            self.ledger.project_specs_set(
-                thread.id,
-                source.specs_on,
-                source.specs_folder.as_deref(),
-                source.specs_variant,
-            )?;
+            self.ledger.project_specs_set(thread.id, source.specs_on, source.specs_folder.as_deref())?;
             let copied = team
                 .into_iter()
                 .zip(asked.passes)
@@ -441,53 +436,10 @@ impl Board {
         Ok(())
     }
 
-    /// Reads the host-wide default Specmint settings. The person's alone.
-    pub fn app_specs(&self, caller: &Caller) -> Result<cf_proto::AppSpecs, BoardError> {
-        Self::person_only(caller, "read app specs settings")?;
-        Ok(self.ledger.app_specs()?)
-    }
-
-    /// Updates the host-wide default Specmint settings after validating any custom folder.
-    /// The person's alone.
-    pub fn app_specs_set(
-        &self,
-        caller: &Caller,
-        on: bool,
-        folder: Option<&str>,
-        variant: Option<cf_proto::SpecVariant>,
-    ) -> Result<cf_proto::AppSpecs, BoardError> {
-        Self::person_only(caller, "change app specs settings")?;
-        let folder = match folder.map(str::trim).filter(|s| !s.is_empty()) {
-            None => None,
-            Some(raw) => Some(cf_proto::check_specs_folder(raw).map_err(BoardError::Refused)?),
-        };
-        let next = cf_proto::AppSpecs { on, folder, variant };
-        self.ledger.app_specs_set(&next)?;
-        Ok(next)
-    }
-
-    /// Updates one project's Specmint overrides (`None` inherits the app-wide setting) after
-    /// validating any custom folder. The person's alone.
-    pub fn project_specs_set(
-        &self,
-        caller: &Caller,
-        project: &Project,
-        on: Option<bool>,
-        folder: Option<&str>,
-        variant: Option<cf_proto::SpecVariant>,
-    ) -> Result<(Project, cf_proto::EffectiveSpecs), BoardError> {
-        Self::person_only(caller, "change project specs settings")?;
-        let folder = match folder.map(str::trim).filter(|s| !s.is_empty()) {
-            None => None,
-            Some(raw) => Some(cf_proto::check_specs_folder(raw).map_err(BoardError::Refused)?),
-        };
-        self.ledger.atomic(|| {
-            self.ledger.project_specs_set(project.id, on, folder.as_deref(), variant)?;
-            let updated = self.project_again(project)?;
-            let app = self.ledger.app_specs()?;
-            let effective = updated.effective_specs(&app);
-            Ok((updated, effective))
-        })
+    /// The folder of specs that a project's viewer reads, as it was saved. The person's alone.
+    pub fn project_specs(&self, caller: &Caller, project: &Project) -> Result<cf_proto::EffectiveSpecs, BoardError> {
+        Self::person_only(caller, "read the project's specs folder")?;
+        Ok(self.ledger.effective_specs(project)?)
     }
 
     /// Reads the person's host-wide global rules. The person's alone.

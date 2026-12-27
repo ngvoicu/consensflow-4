@@ -1,10 +1,12 @@
 // The made-up board of the preview: its project, team and tasks, and what its Consensus Group asked.
 
 import type { BoardView } from "../bindings/BoardView";
+import type { ConsensusRoundSummary } from "../bindings/ConsensusRoundSummary";
 import type { ConsensusView } from "../bindings/ConsensusView";
 import type { HostResponse } from "../bindings/HostResponse";
 import type { MemberView } from "../bindings/MemberView";
 import type { ProjectView } from "../bindings/ProjectView";
+import { repliesOf } from "../app/consensus";
 
 /** What the made-up host refuses, as the host itself says it. */
 export const refused = (message: string): HostResponse => ({ kind: "error", code: "refused", message });
@@ -137,4 +139,19 @@ export function fixtureConsensus(members: readonly MemberView[]): ConsensusView 
       },
     ],
   };
+}
+
+/** The rounds of the made-up Consensus Group with every word of `query` in them, or of that number: the last first. */
+export function findFixtureRounds(members: readonly MemberView[], query = ""): ConsensusRoundSummary[] {
+  const words = query.toLowerCase().split(/\s+/);
+  return (fixtureConsensus(members)?.rounds ?? [])
+    .filter((round) => {
+      const text = [round.title, round.question, round.context, round.synthesis, ...round.entries.map((entry) => entry.body)].join("\n").toLowerCase();
+      return query.replace("#", "") === String(round.number) || words.every((word) => text.includes(word));
+    })
+    .map((round) => {
+      const { number, title, state, version, createdAtMs, updatedAtMs } = round;
+      return { number, title, state, version, createdAtMs, updatedAtMs, ...repliesOf(round), hasSynthesis: round.synthesis !== undefined };
+    })
+    .reverse();
 }

@@ -79,7 +79,6 @@ export function ProjectDialog({
           project={of}
           projects={projects}
           workspace={Boolean(dialog.workspace)}
-          isThread={!dialog.workspace && host.can.threads}
           onSaid={onSaid}
           onClose={onClose}
         />
@@ -111,8 +110,6 @@ export function ProjectDialog({
           targets={dialog.targets}
           parentName={dialog.parentName}
           projects={projects}
-          canThreads={host.can.threads}
-          canNativeSpecs={host.can.nativeSpecs}
           onBusyChange={overlays.setRemoving}
           onRemoved={(words, removedSlugs) => {
             const removed = removedSlugs ?? dialog.targets.map((one) => one.slug);
@@ -133,7 +130,6 @@ export function ProjectDialog({
           host={host.info}
           isRemote={host.isRemote}
           hostLabel={host.label}
-          canContinueSessionId={host.can.continueSessionId}
           onStarted={onStarted}
           onClose={onClose}
         />
@@ -153,10 +149,8 @@ export function ProjectDialog({
           bridge={bridge}
           board={board}
           projects={projects}
-          canThreads={host.can.threads}
           host={host.info}
           hostLabel={host.label}
-          canContinueSessionId={host.can.continueSessionId}
           onChanged={onChanged}
           onRemove={() => overlays.openRemove(project.slug, { fromMenu: dialog.fromMenu }, { boardProject: project })}
           onRenamed={(from, to) => workspace.renamed(project.slug, from, to)}
@@ -201,7 +195,7 @@ export function ProjectDialog({
         />
       );
     case "routines":
-      return host.can.routines ? (
+      return (
         <RoutinesDialog
           key={`${project.slug}:${dialog.initialRound ?? ""}:${dialog.initialRoutineId ?? ""}`}
           bridge={bridge}
@@ -209,13 +203,11 @@ export function ProjectDialog({
           projects={projects}
           members={board.members}
           change={board.change}
-          canHostCapabilities={host.can.hostCapabilities}
-          canOnDemand={host.can.onDemandRoutines}
           initialRound={dialog.initialRound}
           initialRoutineId={dialog.initialRoutineId}
           onClose={onClose}
         />
-      ) : null;
+      );
     case "stack":
       return (
         <StackDialog

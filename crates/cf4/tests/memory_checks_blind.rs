@@ -2,8 +2,6 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 //! Offline `[OE-07]` end-to-end integration proof suite for Alpha.34 W2B:
-//! - `Hello` capability advertisement (`"project-memory"`, `"task-checks"`) both direct and
-//!   through `LocalCliProxy`.
 //! - Real `cf4` CLI flows (`memory save` inline/`-`/`--file`, `memory search` plain & `--json`
 //!   with diacritics and partial-term ranking, `task new --checks --blind`, `task edit --checks`,
 //!   `task finish --memory`, `task show` visibility, honest blind-boundary
@@ -308,14 +306,8 @@ fn assert_board_not_allowed(resp: HostResponse, context: &str) {
 }
 
 #[tokio::test]
-async fn oe07_hello_capabilities_cli_memory_and_non_blocking_checks_end_to_end() {
+async fn oe07_cli_memory_and_non_blocking_checks_end_to_end() {
     let host = MiniHost::start().await;
-
-    // 1. Hello advertises `"project-memory"` and `"task-checks"`.
-    let (session, info) = HostSession::connect_local(&host.socket, HelloOptions::local("oe07-cap")).await.unwrap();
-    assert!(info.capabilities.iter().any(|c| c == "project-memory"), "{:?}", info.capabilities);
-    assert!(info.capabilities.iter().any(|c| c == "task-checks"), "{:?}", info.capabilities);
-    session.close();
 
     // 2. Honest blind-boundary documentation appears in `--help`.
     let (code, help_out, _) = host.run_cf4(&["--help"], &[], "").await;
@@ -829,10 +821,8 @@ async fn oe07_mcp_counsel_and_blind_isolation_across_cli_mcp_remote_proxy_and_ra
         }
         sleep(Duration::from_millis(20)).await;
     }
-    let (remote_cli, remote_info) =
+    let (remote_cli, _) =
         HostSession::connect_local(&proxy_sock, HelloOptions::remote_cli("oe07-remote-cli")).await.unwrap();
-    assert!(remote_info.capabilities.iter().any(|c| c == "project-memory"), "{:?}", remote_info.capabilities);
-    assert!(remote_info.capabilities.iter().any(|c| c == "task-checks"), "{:?}", remote_info.capabilities);
     for denied in [
         BoardCall::MemorySearch {
             query: Some("CANARY".to_owned()),

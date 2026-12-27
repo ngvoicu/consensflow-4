@@ -209,9 +209,8 @@ fn handshake_says(code: &'static str) -> Option<&'static str> {
     }
 }
 
-/// The host on `socket`, greeted as `client_name`, within `bounds`: its connection, and what it
-/// advertised at hello.
-async fn connect(socket: &Path, client_name: &str, bounds: Bounds) -> Result<(HostClient, Vec<String>), CallError> {
+/// The host on `socket`, greeted as `client_name`, within `bounds`: its connection.
+async fn connect(socket: &Path, client_name: &str, bounds: Bounds) -> Result<HostClient, CallError> {
     match tokio::time::timeout(
         bounds.connect,
         HostClient::connect_with(socket, cf_host::HelloOptions::local(client_name)),
@@ -223,8 +222,13 @@ async fn connect(socket: &Path, client_name: &str, bounds: Bounds) -> Result<(Ho
             let (kind, what) = TransportKind::of(&e);
             Err(CallError::transport(kind, format!("the host could not be reached: {what}")))
         }
-        Ok(Ok((client, hello))) => Ok((client, crate::capabilities_of(&hello))),
+        Ok(Ok((client, _))) => Ok(client),
     }
+}
+
+/// Whether the host greeted advertised `member-mcp`: only then may a member's line be bound to it.
+fn takes_members(client: &HostClient) -> bool {
+    client.hello_info().is_some_and(|info| info.capabilities.iter().any(|one| one == MEMBER_MCP_CAPABILITY))
 }
 
 /// Why a host that did not advertise `member-mcp` is not bound to.
@@ -283,14 +287,14 @@ fn reconnect_member(socket: PathBuf, member: String, role: MemberRole, bound: Bo
                     "this terminal's board connection was never ready, so it is not made anew",
                 ));
             };
-            let (client, capabilities) = connect(&socket, CLIENT_NAME, bounds).await?;
-            if !capabilities.iter().any(|advertised| advertised == MEMBER_MCP_CAPABILITY) {
+            let client = connect(&socket, CLIENT_NAME, bounds).await?;
+            if !takes_members(&client) {
                 return Err(unsupported());
             }
             let link = bind_on(&client, Some(member), Some(role), Some(prior), bounds.handshake).await?;
             ready_on(&client, bounds.handshake).await?;
             bound.set(Some(link));
-            Ok((client, capabilities))
+            Ok(client)
         })
     })
 }
@@ -329,8 +333,8 @@ impl Member<'_> {
             let member = self.context.member.clone().ok();
             let role = self.context.role.ok();
             runtime.block_on(async move {
-                if let Ok((client, capabilities)) = connect(socket, CLIENT_NAME, bounds).await {
-                    if capabilities.iter().any(|advertised| advertised == MEMBER_MCP_CAPABILITY) {
+                if let Ok(client) = connect(socket, CLIENT_NAME, bounds).await {
+                    if takes_members(&client) {
                         let _ = bind_on(&client, member, role, None, bounds.handshake).await;
                     }
                 }
@@ -341,22 +345,21 @@ impl Member<'_> {
             return Stage::Unbound(not_sent(&unsupported()));
         };
         let bound = runtime.block_on(async {
-            let (client, capabilities) = connect(socket, CLIENT_NAME, bounds).await?;
-            if !capabilities.iter().any(|advertised| advertised == MEMBER_MCP_CAPABILITY) {
+            let client = connect(socket, CLIENT_NAME, bounds).await?;
+            if !takes_members(&client) {
                 return Err(unsupported());
             }
             let link = bind_on(&client, Some(member.clone()), Some(role), None, bounds.handshake).await?;
-            Ok((client, capabilities, link))
+            Ok((client, link))
         });
         match bound {
-            Ok((client, capabilities, link)) => {
+            Ok((client, link)) => {
                 let reconnect = reconnect_member(socket.clone(), member.clone(), role, Rc::clone(&self.bound), bounds);
                 self.line = Some(Line {
                     member: Some(member.clone()),
                     // The pass names the project: none is named for it.
                     project: None,
                     session: crate::session_from_env(self.env),
-                    capabilities: std::cell::RefCell::new(capabilities),
                     bound: Some(Rc::clone(&self.bound)),
                     ..Line::new(client, Some(reconnect))
                 });
@@ -398,9 +401,7 @@ const fn is_desktop(call: &BoardCall) -> bool {
 
 /// A desktop call on a connection made for it alone, as `cf4 desktop` makes one: unbound, greeted
 /// as [`DESKTOP_CLIENT_NAME`], with the member line's pass and session, let go once answered. It is
-/// never made anew, so the call is never sent twice, and a host that does not advertise what the
-/// call needs on this very connection (`computer-use`, and `computer-use-v2` for an extended
-/// action) is asked nothing.
+/// never made anew, so the call is never sent twice.
 async fn desktop_call(
     socket: &Path,
     bound_line: &Line,
@@ -408,12 +409,11 @@ async fn desktop_call(
     call: BoardCall,
     session: Option<String>,
 ) -> Result<cf_proto::BoardReply, CallError> {
-    let (client, capabilities) = connect(socket, DESKTOP_CLIENT_NAME, bounds).await?;
+    let client = connect(socket, DESKTOP_CLIENT_NAME, bounds).await?;
     let line = Line {
         member: bound_line.member.clone(),
         project: None,
         session: bound_line.session.clone(),
-        capabilities: std::cell::RefCell::new(capabilities),
         waiting: Rc::clone(&bound_line.waiting),
         ..Line::new(client, None)
     };
@@ -1336,7 +1336,7 @@ mod tests {
         }
 
         // No `member-mcp`, as every host before BC-05: nothing asked.
-        let host = FakeHost::new(vec![Conn { advertises: &["message-revise"], ..YES_TO_ALL }]);
+        let host = FakeHost::new(vec![Conn { advertises: &["update-readiness"], ..YES_TO_ALL }]);
         let (_, answers, _) = member_mcp(&launch(&host, &[]), &lines);
         let (code, text) = failed(&answers, 2);
         assert_eq!(code, CatalogError::HOST_UNSUPPORTED);

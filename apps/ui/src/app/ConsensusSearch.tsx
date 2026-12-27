@@ -4,11 +4,17 @@ import type { ConsensusRoundSummary } from "../bindings/ConsensusRoundSummary";
 import type { ConsensusRoundView } from "../bindings/ConsensusRoundView";
 import { ask } from "../host/board";
 import type { Bridge } from "../host/bridge";
-import { type FoundRounds, findRounds } from "./consensus";
 import { Problem } from "./parts";
 
 const SEARCH_DEBOUNCE_MS = 200;
 const PAGE = 20;
+
+/** One page of a search: `total` counts every match, on the other pages as well. */
+interface FoundRounds {
+  rounds: ConsensusRoundSummary[];
+  total: number;
+  hasMore: boolean;
+}
 
 /** What was found so far, page by page, and the number the next page is asked below. */
 type Found = FoundRounds & { query: string; last: number | undefined };
@@ -20,23 +26,18 @@ type Found = FoundRounds & { query: string; last: number | undefined };
 export function ConsensusSearch({
   bridge,
   project,
-  rounds,
   recent,
   hasOlder,
-  canSearchHost,
   shown,
   onPick,
   onClose,
 }: {
   bridge: Bridge;
   project: string;
-  /** The rounds the board brought: all there are, on a host that cannot search them. */
-  rounds: readonly ConsensusRoundView[];
-  /** Those the picker shows already. */
+  /** The rounds the picker shows already. */
   recent: readonly ConsensusRoundView[];
   /** Whether the project has rounds outside the picker row. */
   hasOlder: boolean;
-  canSearchHost: boolean;
   /** The number of the round being read. */
   shown: number;
   onPick: (round: number) => void;
@@ -71,7 +72,7 @@ export function ConsensusSearch({
     setBusy(true);
     setRefused(null);
     const before = after ? after.last : undefined;
-    const page = await (canSearchHost ? searchHost(bridge, project, query, before) : findRounds(rounds, query, before, PAGE));
+    const page = await searchHost(bridge, project, query, before);
     if (turn !== requestSeq.current) return;
     setBusy(false);
     if (typeof page === "string") {
@@ -108,7 +109,7 @@ export function ConsensusSearch({
     return () => {
       requestSeq.current++;
     };
-  }, [bridge, project, canSearchHost, asked, nothingToAsk]);
+  }, [bridge, project, asked, nothingToAsk]);
 
   const inPicker = new Set(recent.map((one) => one.number));
   const listed = found?.query === "" ? found.rounds.filter((one) => !inPicker.has(one.number)) : (found?.rounds ?? []);

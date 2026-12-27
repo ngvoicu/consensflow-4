@@ -253,7 +253,7 @@ pub fn validate_op_against_availability(avail: &DesktopAvailability, op: &Deskto
             check_scope(avail, root_handle.as_deref(), *surface)?;
             if *max_depth == Some(0)
                 || *max_nodes == Some(0)
-                || op.needs_extended_capability()
+                || op.is_extended()
                     && (max_depth.is_some_and(|d| d > DESKTOP_HARD_MAX_DEPTH)
                         || max_nodes.is_some_and(|n| n > DESKTOP_HARD_MAX_NODES))
             {

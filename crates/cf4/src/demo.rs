@@ -152,7 +152,6 @@ mod tests {
                 dir: "/demo".to_owned(),
                 description: None,
                 paused: false,
-                specs: None,
                 inbox_for_you: None,
                 archived: false,
                 closed: false,

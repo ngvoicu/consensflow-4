@@ -4,7 +4,6 @@ import type { Back, ProjectAction } from "../ProjectMenu";
 import { type ParentProject, parentsOf, selectParentThreads } from "../projectForms";
 import { parentMenu, threadMenu } from "./projectMenuItems";
 import type { ProjectMoves } from "./projectMoves";
-import type { Host } from "./useHost";
 import type { Overlays, ParentSection } from "./useOverlays";
 import type { ProjectsList } from "./useProjectsList";
 import type { ShownProject } from "./useShownProject";
@@ -12,14 +11,12 @@ import type { ShownProject } from "./useShownProject";
 /** The menu open in the list on the left: what it offers, and what each choice does. */
 export function useProjectMenu({
   projects,
-  can,
   overlays,
   shown,
   list,
   moves,
 }: {
   projects: readonly ProjectView[] | null;
-  can: Host["can"];
   overlays: Overlays;
   shown: ShownProject;
   list: ProjectsList;
@@ -31,9 +28,9 @@ export function useProjectMenu({
 
   const contents = () => {
     if (!menu) return null;
-    if (menu.kind === "thread") return threadMenu(projects ?? [], menu.slug, can);
+    if (menu.kind === "thread") return threadMenu(projects ?? [], menu.slug);
     const parent = parentOf(menu.parentKey);
-    return parent ? parentMenu(projects ?? [], parent, menu.section, can) : null;
+    return parent ? parentMenu(projects ?? [], parent, menu.section) : null;
   };
 
   const chooseOnParent = (parent: ParentProject, section: ParentSection, action: ProjectAction) => {

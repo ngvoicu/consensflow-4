@@ -32,7 +32,6 @@ pub(super) fn start(dir: &Path, name: &str, designer: MemberSpec) -> BoardCall {
         dir: dir.to_string_lossy().into_owned(),
         name: Some(name.into()),
         members: vec![spec("chief", MemberRole::Chief, "mock"), designer],
-        specs: None,
     }
 }
 

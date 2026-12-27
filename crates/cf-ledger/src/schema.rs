@@ -550,7 +550,7 @@ pub(crate) const THE_PERSON: i64 = 0;
 
 /// Read `FROM projects`, by that name: the last two look up its workspace and the thread it was forked from.
 pub(crate) const PROJECT_COLS: &str =
-    "id, slug, name, dir, description, specs_on, specs_folder, specs_variant, archived_at_ms, created_at_ms, \
+    "id, slug, name, dir, description, specs_on, specs_folder, archived_at_ms, created_at_ms, \
      auto_quota_recovery, closed_at_ms, workspace_id, \
      (SELECT workspace.name FROM workspaces AS workspace WHERE workspace.id = projects.workspace_id), \
      (SELECT source.slug FROM projects AS source WHERE source.id = projects.forked_from_id)";
@@ -696,7 +696,6 @@ pub(crate) fn list_text(items: &[String]) -> String {
 pub(crate) fn project_row(row: &Row<'_>) -> rusqlite::Result<Project> {
     let specs_on = row.get::<_, Option<i64>>(5)?.map(|v| v != 0);
     let specs_folder: Option<String> = row.get(6)?;
-    let specs_variant = row.get::<_, Option<String>>(7)?.and_then(|s| cf_proto::SpecVariant::from_name(&s));
     Ok(Project {
         id: row.get(0)?,
         slug: row.get(1)?,
@@ -705,14 +704,13 @@ pub(crate) fn project_row(row: &Row<'_>) -> rusqlite::Result<Project> {
         description: row.get(4)?,
         specs_on,
         specs_folder,
-        specs_variant,
-        archived: row.get::<_, Option<i64>>(8)?.is_some(),
-        created_at_ms: from_ms(row.get(9)?),
-        auto_quota_recovery: row.get(10)?,
-        closed_at_ms: row.get::<_, Option<i64>>(11)?.map(from_ms),
-        workspace_id: row.get(12)?,
-        workspace_name: row.get(13)?,
-        forked_from: row.get(14)?,
+        archived: row.get::<_, Option<i64>>(7)?.is_some(),
+        created_at_ms: from_ms(row.get(8)?),
+        auto_quota_recovery: row.get(9)?,
+        closed_at_ms: row.get::<_, Option<i64>>(10)?.map(from_ms),
+        workspace_id: row.get(11)?,
+        workspace_name: row.get(12)?,
+        forked_from: row.get(13)?,
     })
 }
 

@@ -1,15 +1,14 @@
 import { useEffect, useRef, useState } from "react";
 import type { ProjectView } from "../../bindings/ProjectView";
-import { parentsOf, type ProjectGroups, projectGroup, selectParentThreads } from "../projectForms";
+import { parentsOf, type ProjectGroup, projectGroup, selectParentThreads } from "../projectForms";
 import type { ParentButton } from "../ProjectsSidebar";
 import { useRailPeek } from "../useRailPeek";
-import type { Host } from "./useHost";
 import type { ParentSection } from "./useOverlays";
 
 /** Pending keyboard focus target after a project or parent move settles in the sidebar. */
 type FocusMove =
-  | { kind: "project"; slug: string; to: keyof ProjectGroups }
-  | { kind: "parent"; parentKey: string; slugs: string[]; to: keyof ProjectGroups };
+  | { kind: "project"; slug: string; to: ProjectGroup }
+  | { kind: "parent"; parentKey: string; slugs: string[]; to: ProjectGroup };
 
 const cardOf = (slug: string) => `.project[data-slug="${CSS.escape(slug)}"]`;
 
@@ -30,12 +29,10 @@ export function useProjectsList({
   projects,
   folded,
   foldedParents,
-  can,
 }: {
   projects: readonly ProjectView[] | null;
   folded: boolean;
   foldedParents: ReadonlySet<string>;
-  can: Host["can"];
 }) {
   // A folded panel is peeked at from its rail (`useRailPeek`), by a pointer that stays there: one
   // that crosses the window's edge, or a rail between open columns, opens nothing. ProjectMenu
@@ -65,7 +62,7 @@ export function useProjectsList({
     if (!moved || !projects) {
       return;
     }
-    const inGroup = (one: ProjectView | undefined) => one !== undefined && projectGroup(one, can.routines) === moved.to;
+    const inGroup = (one: ProjectView | undefined) => one !== undefined && projectGroup(one) === moved.to;
     const toArchiveFold = moved.to === "archived" && !archivedOpen;
     if (moved.kind === "parent") {
       const parent = parentsOf(projects).find((each) => each.key === moved.parentKey);
@@ -92,9 +89,9 @@ export function useProjectsList({
     }
     if (toArchiveFold) {
       focus(".projects-archive-toggle");
-    } else if (can.threads && one.workspace !== undefined && foldedParents.has(String(one.workspace.id))) {
+    } else if (one.workspace !== undefined && foldedParents.has(String(one.workspace.id))) {
       const { id } = one.workspace;
-      const group = moved.to === "archived" ? "archived" : selectParentThreads(projects, { tellsClosed: can.routines, workspaceId: id }).openGroup;
+      const group = moved.to === "archived" ? "archived" : selectParentThreads(projects, { workspaceId: id }).openGroup;
       focus(`.project-group[data-group="${group}"] ${parentHeadOf(`ws:${id}`)} .project-parent-select`);
     } else {
       focusProject(moved.slug);
@@ -113,10 +110,10 @@ export function useProjectsList({
       parentButton.current = button;
     },
     /** The move of a project's card, where the keyboard is on it: `null` where there is none to follow. */
-    moveOfProject: (slug: string, to: keyof ProjectGroups): FocusMove | null =>
+    moveOfProject: (slug: string, to: ProjectGroup): FocusMove | null =>
       document.querySelector(cardOf(slug))?.contains(document.activeElement) ? { kind: "project", slug, to } : null,
     /** The move of a parent project's threads `slugs`, where the keyboard is on that parent. */
-    moveOfParent: (parentKey: string, section: ParentSection, slugs: string[], to: keyof ProjectGroups): FocusMove | null =>
+    moveOfParent: (parentKey: string, section: ParentSection, slugs: string[], to: ProjectGroup): FocusMove | null =>
       document.querySelector(parentHeadOf(parentKey, section))?.closest(".project-parent")?.contains(document.activeElement)
         ? { kind: "parent", parentKey, slugs, to }
         : null,

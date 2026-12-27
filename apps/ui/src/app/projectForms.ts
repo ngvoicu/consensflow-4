@@ -141,10 +141,7 @@ export function sameProjectDir(a: string, b: string): boolean {
   return a.trim() !== "" && b.trim() !== "" && comparedDir(a) === comparedDir(b);
 }
 
-/** Host capability required for multi-thread projects, forking, and parent renames. */
-export const PROJECT_THREADS_CAPABILITY = "project-threads";
-
-/** A parent project grouping one or more threads under one workspace (or one legacy project). */
+/** A parent project grouping one or more threads under one workspace (or one project the host names no workspace of). */
 export interface ParentProject {
   /** Stable key across renders: `ws:<id>` when `workspace` is set, else `slug:<slug>`. */
   key: string;
@@ -163,8 +160,8 @@ export function sameParent(a: ProjectView, b: ProjectView): boolean {
 
 /**
  * Groups projects into their parent projects by `workspace.id`, keeping the host's order of first
- * appearance and thread order inside each parent. Without `workspace` (older hosts), each project
- * is its own single-thread parent.
+ * appearance and thread order inside each parent. A project without `workspace` is its own
+ * single-thread parent.
  */
 export function parentsOf(projects: readonly ProjectView[]): ParentProject[] {
   const byWorkspace = new Map<number, ParentProject>();
@@ -232,7 +229,7 @@ export function hasSiblingThreads(projects: readonly ProjectView[], one: Project
   return one.workspace !== undefined && projects.some((other) => other.slug !== one.slug && other.workspace?.id === one.workspace!.id);
 }
 
-/** The project and thread shown together, including Main. Older hosts supply only a project. */
+/** The project and thread shown together, including Main. */
 export function projectTitle(one: ProjectView, projects: readonly ProjectView[] = []): string {
   return one.workspace ? `${one.workspace.name} / ${threadLabel(projects, one)}` : one.name;
 }
@@ -256,35 +253,21 @@ export function parentsNamed(parents: readonly ParentProject[]): string {
   );
 }
 
-/** The list on the left in its groups, each in the order the host lists its projects. */
-export interface ProjectGroups {
-  /** At work: neither closed nor archived. */
-  active: ProjectView[];
-  /** Not resumed since the host started: its routines run meanwhile. */
-  paused: ProjectView[];
-  /** Closed by the person, to be resumed. */
-  closed: ProjectView[];
-  /** Put away by the person: restored to closed before it is resumed. */
-  archived: ProjectView[];
-}
+/**
+ * The groups of the list on the left. Active: at work, neither closed nor archived. Paused: not
+ * resumed since the host started, and its routines run meanwhile. Closed: by the person, to be
+ * resumed. Archived: put away by the person, and restored to closed before it is resumed.
+ */
+export type ProjectGroup = "active" | "paused" | "closed" | "archived";
 
 /**
  * The group a project is listed in. The host opens every project paused, and closes and archives
- * none. `tellsClosed`: it says which of them the person closed; one from before that says only that
- * a project is paused, and it is listed as closed.
+ * none.
  */
-export function projectGroup(one: ProjectView, tellsClosed = true): keyof ProjectGroups {
+export function projectGroup(one: ProjectView): ProjectGroup {
   if (one.archived) return "archived";
   if (!one.paused) return "active";
-  return one.closed || !tellsClosed ? "closed" : "paused";
-}
-
-export function groupProjects(projects: readonly ProjectView[], tellsClosed = true): ProjectGroups {
-  const groups: ProjectGroups = { active: [], paused: [], closed: [], archived: [] };
-  for (const one of projects) {
-    groups[projectGroup(one, tellsClosed)].push(one);
-  }
-  return groups;
+  return one.closed ? "closed" : "paused";
 }
 
 /** Partitioned view of a parent project's threads (or a project list), preserving host order. */
@@ -298,7 +281,7 @@ export interface ParentThreadSelection {
   /** First liveliest non-archived thread (`active` > `paused` > `closed`), or `null` when none is open. */
   liveliestOpen: ProjectView | null;
   /** Group of `liveliestOpen` (`active` > `paused` > `closed`), or `"archived"` when none is open. */
-  openGroup: keyof ProjectGroups;
+  openGroup: ProjectGroup;
 }
 
 /**
@@ -308,9 +291,8 @@ export interface ParentThreadSelection {
  */
 export function selectParentThreads(
   threads: readonly ProjectView[],
-  options?: { tellsClosed?: boolean; workspaceId?: number },
+  options?: { workspaceId?: number },
 ): ParentThreadSelection {
-  const tellsClosed = options?.tellsClosed ?? true;
   const workspaceId = options?.workspaceId;
   const open: ProjectView[] = [];
   const archived: ProjectView[] = [];
@@ -322,7 +304,7 @@ export function selectParentThreads(
     if (workspaceId !== undefined && one.workspace?.id !== workspaceId) {
       continue;
     }
-    const group = projectGroup(one, tellsClosed);
+    const group = projectGroup(one);
     if (group === "archived") {
       archived.push(one);
     } else {
@@ -339,7 +321,7 @@ export function selectParentThreads(
     }
   }
   const liveliestOpen = firstActive ?? firstPaused ?? firstClosed;
-  const openGroup: keyof ProjectGroups = firstActive
+  const openGroup: ProjectGroup = firstActive
     ? "active"
     : firstPaused
       ? "paused"
@@ -353,8 +335,8 @@ export function selectParentThreads(
  * The group a parent project's card sits in: its liveliest non-archived thread's group
  * (Active > Paused > Closed), or `"archived"` when every thread passed is archived.
  */
-export function groupOfParent(threads: readonly ProjectView[], tellsClosed = true): keyof ProjectGroups {
-  return selectParentThreads(threads, { tellsClosed }).openGroup;
+export function groupOfParent(threads: readonly ProjectView[]): ProjectGroup {
+  return selectParentThreads(threads).openGroup;
 }
 
 /**
@@ -443,9 +425,6 @@ export function specOf(draft: MemberDraft, kind: "chief" | "counsel" | "taking")
     tier: takesTasks(role) && draft.tier !== "" ? draft.tier : null,
   };
 }
-
-/** Host capability required to continue an existing CLI session ID on ProjectStart and MemberAdd. */
-export const CONTINUE_SESSION_ID_CAPABILITY = "continue-session-id";
 
 /** Maximum Session ID length enforced by `cf_harness::external_session::validate_external_session_id`. */
 export const SESSION_ID_MAX = 200;

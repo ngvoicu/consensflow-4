@@ -24,7 +24,7 @@ export type BrowserSignIn = ReturnType<typeof useBrowserSignIn>;
  */
 export function useBrowserSignIn({ link, host, onSaid }: { link: Link; host: Host; onSaid: (words: string) => void }) {
   const { machineId, label } = host;
-  const reach = useHostReach(host, host.can.browserUse && !host.leaving);
+  const reach = useHostReach(host, !host.leaving);
   const reachNow = useLatest(reach);
   const [told, setTold] = useState<Told | null>(null);
   const session = told?.reach === reach ? told.session : null;

@@ -20,8 +20,8 @@ use crate::policy::BoardCallEffect;
 use crate::routines::{RoutineRunView, RoutineSchedule, RoutineSpec, RoutineView};
 use crate::rules::{GlobalRulesView, RoleRules};
 use crate::specs::{
-    EffectiveSpecs, NativeSpecPriority, NativeSpecStatus, NativeSpecSummary, NativeSpecView, SpecCriterionInput,
-    SpecExportBundle, SpecMilestoneView, SpecVariant, SpecsFileView, SpecsOverride, SpecsSettingsView, SpecsTreeView,
+    NativeSpecPriority, NativeSpecStatus, NativeSpecSummary, NativeSpecView, SpecCriterionInput, SpecExportBundle,
+    SpecMilestoneView, SpecsFileView, SpecsTreeView,
 };
 
 /// The name a message carries when it comes from, or goes to, the person.
@@ -459,10 +459,6 @@ pub struct ProjectView {
     /// last at work, or the person closed it. One Resume brings them back.
     #[serde(default)]
     pub paused: bool,
-    /// Per-project Specmint override; `None` when the project follows the app-wide setting.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
-    pub specs: Option<SpecsOverride>,
     /// Count of unread messages for the user plus pending Counsel draft approvals in this
     /// project. Populated for the person only, and omitted when zero.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1268,10 +1264,10 @@ pub enum BoardCall {
     ProjectClose,
     /// Archives a closed project: it is kept whole (team, tasks, messages, history, files) and no
     /// terminal of it is started until it is restored. Refused while any of it runs. The person's
-    /// alone, served by a host that advertises `"project-archive"`.
+    /// alone.
     ProjectArchive,
     /// Restores an archived project to closed: it starts no terminal, and Resume stays the
-    /// person's to give. The person's alone, served by a host that advertises `"project-archive"`.
+    /// person's to give. The person's alone.
     ProjectRestore,
     /// Creates the project and its team together, then starts the Chief and any Counsel.
     /// The person's alone.
@@ -1282,14 +1278,10 @@ pub enum BoardCall {
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         #[ts(as = "Option<Vec<MemberSessionSpec>>", optional)]
         sessions: Vec<MemberSessionSpec>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        #[ts(optional)]
-        specs: Option<SpecsOverride>,
     },
     /// Makes another thread of the project the named thread is of, in its folder, with its team and
     /// settings, and starts its Chief and Counsels. `fork`: with its memory, specs and routines too.
-    /// Answered as a [`BoardCall::ProjectStart`] is. The person's alone, served by a host that
-    /// advertises `"project-threads"`.
+    /// Answered as a [`BoardCall::ProjectStart`] is. The person's alone.
     ProjectThreadStart {
         name: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1299,8 +1291,7 @@ pub enum BoardCall {
     },
     /// Another name for the project to be shown by. Its short name and its folder stay.
     /// `workspace`: for the project its threads are shown under instead, named by any one of them;
-    /// a thread that still has its name takes the new one too. That one is served by a host that
-    /// advertises `"project-threads"`. The person's alone.
+    /// a thread that still has its name takes the new one too. The person's alone.
     ProjectRename {
         name: String,
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -1553,7 +1544,7 @@ pub enum BoardCall {
         #[ts(optional)]
         checks: Option<Vec<String>>,
         /// Optional Native Spec slugs (`--spec`) to link atomically when creating the task
-        /// before routing/dispatch (additive under Protocol 29, gated by `"task-spec-links"`).
+        /// before routing/dispatch.
         #[serde(default, skip_serializing_if = "option_vec_empty")]
         #[ts(optional)]
         specs: Option<Vec<String>>,
@@ -1707,28 +1698,6 @@ pub enum BoardCall {
     /// task still referenced by an unfinished task (cancelled `--needs` or pending `--after`).
     /// Does not touch files on disk or archived conversation transcripts. The person's alone.
     TasksDeleteFinished,
-    /// Reads the host-wide default Specmint settings and embedded bundle metadata. Project-less.
-    /// The person's alone.
-    SpecsGet,
-    /// Updates the host-wide default Specmint settings and notifies the running Chief of each
-    /// project whose effective setting changed. Project-less. The person's alone.
-    SpecsSet {
-        on: bool,
-        #[serde(default)]
-        folder: Option<String>,
-        #[serde(default)]
-        variant: Option<SpecVariant>,
-    },
-    /// Updates this project's Specmint overrides (`None` inherits the app-wide setting) and
-    /// notifies the running Chief if the effective setting changed. The person's alone.
-    ProjectSpecsSet {
-        #[serde(default)]
-        on: Option<bool>,
-        #[serde(default)]
-        folder: Option<String>,
-        #[serde(default)]
-        variant: Option<SpecVariant>,
-    },
     /// Lists files inside this project's effective specs folder on the host. The person's alone.
     SpecsTree,
     /// Reads one UTF-8 file inside this project's effective specs folder on the host. The person's alone.
@@ -2132,9 +2101,8 @@ pub enum BoardCall {
         #[ts(optional)]
         round: Option<u32>,
     },
-    /// The project's routines, by number. For the person and, on a host that advertises
-    /// `"routine-draft"`, its Counsels. Every other call on a routine but [`Self::RoutineDraft`] is the
-    /// person's alone; each is served by a host that advertises `"routines"`.
+    /// The project's routines, by number. For the person and its Counsels. Every other call on a
+    /// routine but [`Self::RoutineDraft`] is the person's alone.
     RoutineList,
     /// The runs of a routine, the last first.
     RoutineRuns {
@@ -2162,8 +2130,7 @@ pub enum BoardCall {
         routine: RoutineSpec,
     },
     /// A Counsel writes a new routine down for the person, who is told of it in the Inbox. It is off,
-    /// whatever `routine` says, until the person turns it on. Served by a host that advertises
-    /// `"routine-draft"`.
+    /// whatever `routine` says, until the person turns it on.
     RoutineDraft {
         routine: RoutineSpec,
     },
@@ -2408,15 +2375,6 @@ pub enum BoardReply {
         deleted: Vec<String>,
         #[serde(default)]
         kept: Vec<KeptTask>,
-    },
-    /// Host-wide Specmint settings and embedded Specmint bundle metadata.
-    SpecsSettings {
-        settings: SpecsSettingsView,
-    },
-    /// Updated project record and its effective resolved Specmint setting.
-    ProjectSpecs {
-        project: ProjectView,
-        effective: EffectiveSpecs,
     },
     /// Directory listing of a project's effective specs folder.
     SpecsTree {
@@ -2739,7 +2697,7 @@ pub(crate) mod tests {
             BoardCall::ProjectClose,
             BoardCall::ProjectArchive,
             BoardCall::ProjectRestore,
-            BoardCall::ProjectStart { sessions: Vec::new(), dir: s(), name: None, members: Vec::new(), specs: None },
+            BoardCall::ProjectStart { sessions: Vec::new(), dir: s(), name: None, members: Vec::new() },
             BoardCall::ProjectThreadStart { name: s(), description: None, fork: true },
             BoardCall::ProjectRename { name: s(), workspace: false },
             BoardCall::ProjectDescribe { description: s() },
@@ -2837,9 +2795,6 @@ pub(crate) mod tests {
             BoardCall::RoleBrief,
             BoardCall::TaskDelete { task_id: s() },
             BoardCall::TasksDeleteFinished,
-            BoardCall::SpecsGet,
-            BoardCall::SpecsSet { on: true, folder: None, variant: None },
-            BoardCall::ProjectSpecsSet { on: None, folder: None, variant: None },
             BoardCall::SpecsTree,
             BoardCall::SpecsFile { path: s() },
             BoardCall::GlobalRulesGet,
@@ -3430,7 +3385,6 @@ pub(crate) mod tests {
             dir: "/work/alpha".to_owned(),
             description: None,
             paused: true,
-            specs: None,
             inbox_for_you: None,
             archived: false,
             closed: false,
@@ -3478,10 +3432,9 @@ pub(crate) mod tests {
         assert_eq!(value["reply"], serde_json::json!("projectRestored"));
     }
 
-    /// A thread is started by a call of its own, and a plain rename is sent byte for byte as before
-    /// threads: an older host, which refuses a field it does not know, still takes it.
+    /// A thread is started by a call of its own, and a plain rename says nothing of a workspace.
     #[test]
-    fn a_plain_rename_reads_as_before_threads() {
+    fn a_threads_start_and_renames_read_as_on_the_wire() {
         for (call, wire) in [
             (
                 BoardCall::ProjectRename { name: "Site".to_owned(), workspace: false },
@@ -4197,7 +4150,6 @@ pub(crate) mod tests {
         use serde_json::{from_value, json, to_value};
 
         assert_eq!((crate::MIN_PROTOCOL_VERSION, crate::PROTOCOL_VERSION), (32, 32));
-        assert_eq!(crate::CONTINUE_SESSION_ID_CAPABILITY, "continue-session-id");
         let start = json!({"call":"projectStart","dir":"/work","name":null,"members":[]});
         let hire = json!({"call":"memberAdd","name":"peer","role":"counsel","tier":null,
                           "harness":"pi","model":null,"effort":null,"read":null,"args":[]});
@@ -4443,10 +4395,6 @@ pub(crate) mod tests {
     fn memory_checks_and_blind_wire_fields_are_additive_and_round_trip() {
         use serde_json::{from_value, json, to_value};
         let config = ts_rs::Config::default();
-
-        assert_eq!(crate::host::PROJECT_MEMORY_CAPABILITY, "project-memory");
-        assert_eq!(crate::host::TASK_CHECKS_CAPABILITY, "task-checks");
-        assert_eq!(crate::TASK_SPEC_LINKS_CAPABILITY, "task-spec-links");
 
         // Legacy TaskNew/TaskEdit/TaskFinish/TaskView omit new fields and parse cleanly.
         let old_new = json!({

@@ -8,6 +8,7 @@ import {
   revalidateDraftSlots,
   specsFromDraftSlots,
 } from "../defaultTeam";
+import { useReadOnReconnect } from "../hooks";
 import { type Own, pickWaits, useModels } from "../models";
 import { capitalize, slotRoleOf } from "../projectForms";
 import { slotWords } from "../SlotGrid";
@@ -43,7 +44,7 @@ export function DefaultTeamSection({
   onSaveState?: ((state: SaveState) => void) | undefined;
   onSaid?: ((words: string) => void) | undefined;
 }) {
-  const { harnesses, problem: harnessProblem } = useHarnesses(bridge);
+  const { harnesses, problem: harnessProblem } = useHarnesses(bridge, connected);
   const models = useModels(bridge, harnesses);
   const [phase, setPhase] = useState<"loading" | "ready" | "failed">("loading");
   const [problem, setProblem] = useState<string | null>(null);
@@ -101,6 +102,8 @@ export function DefaultTeamSection({
       alive = false;
     };
   }, [bridge, asked]);
+  const readAgain = () => setAsked((n) => n + 1);
+  useReadOnReconnect(connected, phase === "ready", readAgain);
 
   // Stamp fresh model-list `read` tokens onto loaded/unchanged slots when model listings arrive.
   useEffect(() => {
@@ -244,7 +247,7 @@ export function DefaultTeamSection({
           <p className="dialog-refusal" role="alert">
             {problem}
           </p>
-          <button type="button" className="quiet-button" onClick={() => setAsked((n) => n + 1)}>
+          <button type="button" className="quiet-button" onClick={readAgain}>
             Try again
           </button>
         </div>
@@ -296,7 +299,7 @@ export function DefaultTeamSection({
                 type="button"
                 className="link-button"
                 disabled={busy}
-                onClick={() => setAsked((n) => n + 1)}
+                onClick={readAgain}
               >
                 Reload saved team
               </button>

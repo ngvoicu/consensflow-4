@@ -1001,8 +1001,6 @@ fn scope_reply_non_diagnostic(reply: BoardReply) -> BoardReply {
         BoardReply::TaskCancelled { task } => BoardReply::TaskCancelled { task: scope_task(task) },
         BoardReply::RoleBrief { brief, revision } => BoardReply::RoleBrief { brief, revision },
         BoardReply::TasksDeleted { deleted, kept } => BoardReply::TasksDeleted { deleted, kept },
-        BoardReply::SpecsSettings { settings } => BoardReply::SpecsSettings { settings },
-        BoardReply::ProjectSpecs { project, effective } => BoardReply::ProjectSpecs { project, effective },
         BoardReply::SpecsTree { tree } => BoardReply::SpecsTree { tree },
         BoardReply::SpecsFile { file } => BoardReply::SpecsFile { file },
         BoardReply::GlobalRules { settings, notified } => BoardReply::GlobalRules { settings, notified },

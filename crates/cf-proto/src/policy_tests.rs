@@ -2,10 +2,10 @@ use std::collections::BTreeMap;
 
 use serde::Serialize;
 use serde_json::{from_value, json, to_value, Value};
+use ts_rs::TS as _;
 
 use super::*;
 use crate::board::tests::{one_call_of_each_kind, wire_tag};
-use crate::RoutineSchedule;
 
 /// Each kind of call `is` holds of, by its tag, and the cases it holds of only then as `tag.case`.
 fn where_it_is(is: impl Fn(&BoardCallPolicy) -> bool) -> Vec<String> {
@@ -36,7 +36,7 @@ fn a_call_only_looks_or_changes_the_board_never_both() {
         neither,
         ["memberSwitchNow", "memberStop", "memberStart", "browserRun", "browserDiagnose", "desktopRun", "desktopDone",]
     );
-    assert_eq!(calls.iter().filter(|call| call.is_read_only()).count(), 31);
+    assert_eq!(calls.iter().filter(|call| call.is_read_only()).count(), 30);
 }
 
 /// Every other change to the board saves its receipt in the transaction that makes it.
@@ -106,21 +106,12 @@ fn a_task_that_links_no_spec_is_as_any_other() {
     assert_eq!(with(json!(["x"])).receipt_scope, ReceiptScope::ProjectIncarnation);
 }
 
-#[test]
-fn only_the_list_of_routines_needs_another_capability_from_a_member() {
-    assert_eq!(where_it_is(|policy| policy.capabilities.of(true) != policy.capabilities.of(false)), ["routineList"]);
-    let needs = BoardCall::RoutineList.policy().capabilities;
-    assert_eq!(needs.of(false), [BoardCapability::Routines]);
-    assert_eq!(needs.of(true), [BoardCapability::RoutineDraft]);
-}
-
 /// What the window's table says of one kind of call.
 struct WindowRow {
     tag: String,
     durable: bool,
     replayable: bool,
     same_host: SameHost,
-    needs: Vec<WindowNeed>,
 }
 
 #[derive(Serialize)]
@@ -128,13 +119,6 @@ struct WindowRow {
 enum SameHost {
     Always(&'static str),
     In(Vec<&'static str>),
-}
-
-#[derive(Serialize)]
-struct WindowNeed {
-    capability: &'static str,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    when: Option<&'static str>,
 }
 
 /// The window's table, from the rules [`BoardCall::policy`] goes by.
@@ -147,15 +131,7 @@ fn window_table() -> Vec<WindowRow> {
             let strict = when.iter().filter(|(_, change)| always.with(*change).host_id_retry.same_host_from_window());
             SameHost::In(strict.map(|(case, _)| case.on_the_wire().0).collect())
         };
-        let need = |when| move |capability: &BoardCapability| WindowNeed { capability: capability.word(), when };
-        let at_first = always.capabilities.of(false);
-        let mut needs: Vec<WindowNeed> = at_first.iter().map(need(None)).collect();
-        for (case, change) in when {
-            let more = always.with(*change).capabilities.of(false).strip_prefix(at_first);
-            let more = more.unwrap_or_else(|| panic!("{tag}: a case only adds to what a call needs"));
-            needs.extend(more.iter().map(need(Some(case.on_the_wire().0))));
-        }
-        WindowRow { durable: call.is_durable_mutation(), replayable: always.replayable(), tag, same_host, needs }
+        WindowRow { durable: call.is_durable_mutation(), replayable: always.replayable(), tag, same_host }
     };
     one_call_of_each_kind().into_iter().map(row).collect()
 }
@@ -169,22 +145,15 @@ fn is_case(wire: &Value, case: PayloadCase) -> bool {
         CaseReading::IsTrue => *given == json!(true),
         CaseReading::IsGiven => !given.is_null(),
         CaseReading::HasItems => given.as_array().is_some_and(|items| !items.is_empty()),
-        CaseReading::IsOnDemand => {
-            from_value::<RoutineSchedule>(wire["routine"]["schedule"].clone()).is_ok_and(|s| s.is_on_demand())
-        }
     }
 }
 
 /// Values to give the fields of a call: each field takes those that fit it.
 fn values() -> Vec<Value> {
-    let words = "light heavy worker counsel success partial blocked active paused high low core tdd finding decision \
+    let words = "light heavy worker counsel success partial blocked active paused high low finding decision \
                  gap risk reported observed unknown sample tried failed pass fail first followup verify isolated \
                  authenticated lighthouse_performance_seo";
-    let routine = |days: Value, times: Value, timezone: &str| {
-        let schedule = json!({"days": days, "times": times, "timezone": timezone});
-        json!({"name": "x", "prompt": "x", "members": ["c1"], "coordinated": false, "schedule": schedule,
-               "timeoutMinutes": 45, "enabled": false})
-    };
+    let schedule = json!({"days": ["monday"], "times": ["09:00"], "timezone": "UTC"});
     let mut values = vec![
         json!(null),
         json!(true),
@@ -196,7 +165,6 @@ fn values() -> Vec<Value> {
         json!([]),
         json!([1]),
         json!(["x"]),
-        json!({"on": true, "folder": null, "variant": null}),
         json!({"kind": "finding", "topic": "gap"}),
         json!({"incident": 2, "version": 2}),
         json!([{"member": "chief", "sessionId": "x"}]),
@@ -206,11 +174,9 @@ fn values() -> Vec<Value> {
         json!([{"text": "x"}]),
         json!([{"name": "x", "role": "worker", "tier": "light", "harness": "x", "model": null, "effort": null,
                 "read": null, "args": []}]),
-        json!({"days": [], "times": [], "timezone": ""}),
-        json!({"days": ["monday"], "times": ["09:00"], "timezone": "UTC"}),
-        routine(json!([]), json!([]), " "),
-        routine(json!([]), json!([]), "UTC"),
-        routine(json!(["monday"]), json!(["09:00"]), "UTC"),
+        json!({"name": "x", "prompt": "x", "members": ["c1"], "coordinated": false, "schedule": schedule,
+               "timeoutMinutes": 45, "enabled": false}),
+        schedule,
     ];
     values.extend(words.split_whitespace().map(Value::from));
     values
@@ -273,11 +239,7 @@ fn the_windows_table_says_what_the_policy_does() {
                 SameHost::Always(_) => true,
                 SameHost::In(cases) => cases.iter().any(|case| is(case)),
             };
-            let needs: Vec<&str> =
-                row.needs.iter().filter(|need| need.when.is_none_or(is)).map(|need| need.capability).collect();
-            let policy_needs: Vec<&str> = policy.capabilities.of(false).iter().map(|need| need.word()).collect();
             assert_eq!(same_host, policy.host_id_retry.same_host_from_window(), "{wire}");
-            assert_eq!(needs, policy_needs, "{wire}");
             assert_eq!((row.durable, row.replayable), (given.is_durable_mutation(), policy.replayable()), "{wire}");
             looked_at += 1;
         }
@@ -298,14 +260,9 @@ fn export_bindings_board_call_policy() {
     };
     let line = |tag: &str, value: Value| format!("  {tag}: {value},\n");
     let same_host = table.iter().filter(|row| !matches!(&row.same_host, SameHost::In(cases) if cases.is_empty()));
-    let needs = table.iter().filter(|row| !row.needs.is_empty());
     // Those of the cases the window reads, as it reads them.
-    let named = |name: &str| {
-        table.iter().any(|row| {
-            matches!(&row.same_host, SameHost::In(cases) if cases.contains(&name))
-                || row.needs.iter().any(|need| need.when == Some(name))
-        })
-    };
+    let named =
+        |name: &str| table.iter().any(|row| matches!(&row.same_host, SameHost::In(cases) if cases.contains(&name)));
     let mut cases: Vec<_> = one_call_of_each_kind()
         .iter()
         .flat_map(|call| rules_of(call).when)
@@ -317,7 +274,6 @@ fn export_bindings_board_call_policy() {
     let written = format!(
         r#"// This file was generated from `BoardCall::policy` (crates/cf-proto/src/policy.rs). Do not edit this file manually.
 import type {{ BoardCall }} from "./BoardCall";
-import type {{ BoardCapability }} from "./BoardCapability";
 
 type Call = BoardCall["call"];
 
@@ -340,18 +296,11 @@ export const NON_REPLAYABLE_BOARD_CALLS: ReadonlySet<Call> = new Set<Call>([
 /** The calls sent again only to the very host they were first sent to: always, or in any of these cases. */
 export const SAME_HOST_BOARD_CALLS: {{ readonly [C in Call]?: "always" | readonly PayloadCase[] }} = {{
 {same_host}}};
-
-/** What the person's call needs its host to advertise, in this order: always, or in this case. */
-export const BOARD_CALL_NEEDS: {{
-  readonly [C in Call]?: readonly {{ capability: BoardCapability; when?: PayloadCase }}[];
-}} = {{
-{needs}}};
 "#,
         cases = cases.map(|(name, reading)| line(name, json!(format!("{reading:?}")))).collect::<String>(),
         durable = tags(|row| row.durable),
         never_again = tags(|row| !row.replayable),
         same_host = same_host.map(|row| line(&row.tag, json!(row.same_host))).collect::<String>(),
-        needs = needs.map(|row| line(&row.tag, json!(row.needs))).collect::<String>(),
     );
     let dir = ts_rs::Config::from_env().out_dir().to_owned();
     std::fs::create_dir_all(&dir).unwrap();

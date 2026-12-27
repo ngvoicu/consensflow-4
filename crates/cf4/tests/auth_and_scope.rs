@@ -437,7 +437,6 @@ fn a_projects_folder_is_never_read_from_where_the_host_runs() {
                     is_consensus_coordinator: false,
                     in_consensus: false,
                 }],
-                specs: None,
             },
         )
     };

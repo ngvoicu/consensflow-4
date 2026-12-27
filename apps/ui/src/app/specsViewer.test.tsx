@@ -101,7 +101,7 @@ function makeSpecsBridge(): { bridge: Bridge; calls: BoardCall[] } {
             reply: "specsTree",
             tree: {
               folder: ".specs",
-              effective: { on: true, folder: ".specs", variant: "core" },
+              effective: { on: true, folder: ".specs" },
               exists: true,
               truncated: false,
               entries: [
@@ -145,10 +145,17 @@ function makeSpecsBridge(): { bridge: Bridge; calls: BoardCall[] } {
           };
         }
       }
-      return { kind: "ok" };
+      return req.call.call === "nativeSpecList" ? { kind: "board", reply: { reply: "nativeSpecs", specs: [] } } : { kind: "ok" };
     },
   };
   return { bridge, calls };
+}
+
+/** The legacy files are a tab beside the Native Specs, which the dialog opens on. */
+async function openLegacyTab(page: ParentNode): Promise<void> {
+  await act(async () => {
+    [...page.querySelectorAll<HTMLButtonElement>('[role="tab"]')].find((one) => one.textContent === "Legacy .specs/")?.click();
+  });
 }
 
 describe("CF3-style Specs viewer & helpers", () => {
@@ -188,6 +195,7 @@ describe("CF3-style Specs viewer & helpers", () => {
       />,
     );
 
+    await openLegacyTab(page);
     const authRow = page.querySelector<HTMLButtonElement>('button.registry-row[data-spec="auth-flow"]');
     expect(authRow).not.toBeNull();
     const actions = [...page.querySelectorAll<HTMLButtonElement>(".specs-viewer-actions button")].map((b) => b.textContent);
@@ -372,7 +380,6 @@ describe("Neutral member names on harness/model change", () => {
     });
     expect(changeCall && "new_name" in changeCall).toBe(false);
     expect(onRenamed).not.toHaveBeenCalled();
-    expect(calls.some((c) => c.call === "specsGet")).toBe(false);
   });
 });
 
@@ -473,7 +480,7 @@ describe("Offline Mermaid rendering & SVG sanitization", () => {
               reply: "specsTree",
               tree: {
                 folder: ".specs",
-                effective: { on: true, folder: ".specs", variant: "core" },
+                effective: { on: true, folder: ".specs" },
                 exists: true,
                 truncated: false,
                 entries: [{ name: "arch.md", path: "arch.md", kind: "file", size: mdDoc.length, entries: [] }],
@@ -490,7 +497,7 @@ describe("Offline Mermaid rendering & SVG sanitization", () => {
             },
           };
         }
-        return { kind: "ok" };
+        return req.call.call === "nativeSpecList" ? { kind: "board", reply: { reply: "nativeSpecs", specs: [] } } : { kind: "ok" };
       },
     };
 
@@ -502,6 +509,7 @@ describe("Offline Mermaid rendering & SVG sanitization", () => {
         onClose={() => undefined}
       />,
     );
+    await openLegacyTab(page);
     await flushMacrotasks(MAX_SPEC_DIAGRAMS + 6);
 
     const figures = [...page.querySelectorAll<HTMLElement>("figure.spec-diagram")];
@@ -527,7 +535,7 @@ describe("Offline Mermaid rendering & SVG sanitization", () => {
 });
 
 describe("Native Specs & Legacy .specs/ transition coexistence", () => {
-  it("defaults to Native Specs when supported while keeping Legacy .specs/ readable via source toggle", async () => {
+  it("defaults to Native Specs while keeping Legacy .specs/ readable via source toggle", async () => {
     const legacy = makeSpecsBridge();
     const bridge: Bridge = {
       onEvent: () => () => undefined,

@@ -1,9 +1,8 @@
-//! Specmint settings, variant metadata, folder validation, and specs viewer wire types.
+//! A project's specs folder and its viewer, and its Native Specs, on the wire.
 //!
-//! A project may turn specs on or off on its own, and pick its own specs folder and Specmint
-//! variant ([`SpecsOverride`]); anything left `None` follows the host's app-wide defaults
-//! ([`AppSpecs`]), which in turn fall back to [`DEFAULT_SPECS_FOLDER`] (`.specs`) and
-//! [`SpecVariant::DEFAULT`] (`core`). Never more than one variant is given to a coordinator.
+//! The folder and whether it is on are what an earlier build saved for the project or for the whole
+//! host ([`EffectiveSpecs`]): nothing changes them now, and a project with none has
+//! [`DEFAULT_SPECS_FOLDER`].
 
 use serde::{Deserialize, Serialize};
 use ts_rs::TS;
@@ -13,40 +12,6 @@ pub const DEFAULT_SPECS_FOLDER: &str = ".specs";
 
 /// Maximum length of a project's relative specs folder path in Unicode scalar values.
 pub const MAX_SPECS_FOLDER_CHARS: usize = 200;
-
-/// One of the four vendored Specmint skill variants.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, TS)]
-#[serde(rename_all = "kebab-case")]
-#[ts(export)]
-pub enum SpecVariant {
-    Core,
-    CoreHtml,
-    Tdd,
-    TddHtml,
-}
-
-impl SpecVariant {
-    /// All four variants in UI display order.
-    pub const ALL: [Self; 4] = [Self::Core, Self::CoreHtml, Self::Tdd, Self::TddHtml];
-
-    /// Default variant used when neither project nor app picks one.
-    pub const DEFAULT: Self = Self::Core;
-
-    /// Kebab-case wire & storage identifier (`core`, `core-html`, `tdd`, `tdd-html`).
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Core => "core",
-            Self::CoreHtml => "core-html",
-            Self::Tdd => "tdd",
-            Self::TddHtml => "tdd-html",
-        }
-    }
-
-    /// Parses a variant name (case-sensitive kebab-case).
-    pub fn from_name(name: &str) -> Option<Self> {
-        Self::ALL.into_iter().find(|variant| variant.as_str() == name)
-    }
-}
 
 /// Validates and normalizes a relative specs folder path inside a project (`/` separators,
 /// no absolute paths, no `~`, no drive letters, no backslashes, no `.` or `..` segments).
@@ -89,112 +54,15 @@ pub fn check_specs_folder(raw: &str) -> Result<String, String> {
     Ok(parts.join("/"))
 }
 
-/// Per-project specs overrides. Any `None` field inherits the host's [`AppSpecs`].
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
-#[serde(rename_all = "camelCase")]
-#[ts(export)]
-pub struct SpecsOverride {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
-    pub on: Option<bool>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
-    pub folder: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
-    pub variant: Option<SpecVariant>,
-}
-
-impl SpecsOverride {
-    /// True when the project overrides nothing (fully follows the app setting).
-    pub fn is_empty(&self) -> bool {
-        self.on.is_none() && self.folder.is_none() && self.variant.is_none()
-    }
-
-    /// Returns `Some(self)` when at least one field overrides the app setting.
-    pub fn into_option(self) -> Option<Self> {
-        (!self.is_empty()).then_some(self)
-    }
-
-    /// Resolves effective specs settings by layering this project override over `app`.
-    pub fn resolve(&self, app: &AppSpecs) -> EffectiveSpecs {
-        EffectiveSpecs {
-            on: self.on.unwrap_or(app.on),
-            folder: self.folder.clone().unwrap_or_else(|| app.folder_or_default().to_owned()),
-            variant: self.variant.unwrap_or_else(|| app.variant_or_default()),
-        }
-    }
-}
-
-/// Host-wide default specs settings applied to any project that does not override a field.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
-#[serde(rename_all = "camelCase")]
-#[ts(export)]
-pub struct AppSpecs {
-    #[serde(default)]
-    pub on: bool,
-    #[serde(default)]
-    pub folder: Option<String>,
-    #[serde(default)]
-    pub variant: Option<SpecVariant>,
-}
-
-impl AppSpecs {
-    pub fn folder_or_default(&self) -> &str {
-        self.folder.as_deref().unwrap_or(DEFAULT_SPECS_FOLDER)
-    }
-
-    pub fn variant_or_default(&self) -> SpecVariant {
-        self.variant.unwrap_or(SpecVariant::DEFAULT)
-    }
-
-    pub fn effective(&self) -> EffectiveSpecs {
-        EffectiveSpecs { on: self.on, folder: self.folder_or_default().to_owned(), variant: self.variant_or_default() }
-    }
-}
-
-/// Fully resolved specs setting for a project (or for the app when no project overrides apply).
+/// A project's saved specs setting: its own, else the host's, else off and [`DEFAULT_SPECS_FOLDER`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
 #[ts(export)]
 pub struct EffectiveSpecs {
+    /// Whether a handover names the active specs of the folder's `registry.md`, where the project has
+    /// no Native Specs.
     pub on: bool,
     pub folder: String,
-    pub variant: SpecVariant,
-}
-
-/// Metadata for one bundled Specmint variant read directly from the embedded files & manifest.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
-#[serde(rename_all = "camelCase")]
-#[ts(export)]
-pub struct BundledSpecVariant {
-    pub name: SpecVariant,
-    pub skill: String,
-    pub version: Option<String>,
-    pub commit: Option<String>,
-    pub about: String,
-    pub details: String,
-    pub is_html: bool,
-    pub is_tdd: bool,
-}
-
-/// The Specmint bundle embedded in this build of `cf-host`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
-#[serde(rename_all = "camelCase")]
-#[ts(export)]
-pub struct BundledSpecmint {
-    pub version: Option<String>,
-    pub variants: Vec<BundledSpecVariant>,
-}
-
-/// Complete app-level specs snapshot returned by `SpecsGet` and `SpecsSet`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
-#[serde(rename_all = "camelCase")]
-#[ts(export)]
-pub struct SpecsSettingsView {
-    pub app: AppSpecs,
-    pub applied: EffectiveSpecs,
-    pub specmint: BundledSpecmint,
 }
 
 /// One file or folder inside a project's specs directory.
@@ -721,21 +589,5 @@ mod tests {
         assert_eq!(json["explicitLink"], true);
         assert_eq!(json["viaTaskId"], "T-1807");
         assert_eq!(serde_json::from_value::<SpecLinkedMemoryView>(json).unwrap(), both);
-    }
-
-    #[test]
-    fn resolves_project_override_over_app_defaults() {
-        let app = AppSpecs { on: true, folder: Some("docs/specs".to_owned()), variant: Some(SpecVariant::Tdd) };
-        let empty = SpecsOverride::default();
-        assert_eq!(
-            empty.resolve(&app),
-            EffectiveSpecs { on: true, folder: "docs/specs".to_owned(), variant: SpecVariant::Tdd }
-        );
-
-        let custom = SpecsOverride { on: Some(false), folder: None, variant: Some(SpecVariant::CoreHtml) };
-        assert_eq!(
-            custom.resolve(&app),
-            EffectiveSpecs { on: false, folder: "docs/specs".to_owned(), variant: SpecVariant::CoreHtml }
-        );
     }
 }

@@ -367,43 +367,6 @@ button:disabled { opacity: .45; cursor: default; }
 .projects-archive-toggle[aria-expanded="true"] .icon { transform: rotate(90deg); }
 /* Folded over the project shown. */
 .projects-archive-toggle[data-current="true"] { color: var(--violet); }
-/* A project is a card: its name on top, and what the person wrote of it under. Nothing of it
-   is clipped: its name and slug cut themselves short, and its tools' tips show over its edge. */
-.project {
-  flex: none;
-  display: flex;
-  flex-direction: column;
-  border: 1px solid var(--line-soft);
-  border-radius: 9px;
-  background: rgba(255, 255, 255, .02);
-}
-.project:hover { background: var(--panel); }
-/* The card in use is over its neighbours, and so is the tip of one of its tools. */
-.project:hover, .project:focus-within { position: relative; z-index: 2; }
-/* Archived cards are put away: quieter until they are the one shown or under the pointer. */
-.project-group[data-group="archived"] .project:not([data-current="true"], :hover, :focus-within) .project-name { color: var(--muted); }
-/* The project shown: lit from its left edge. */
-.project[data-current="true"] {
-  border-color: rgba(167, 139, 250, .45);
-  background: linear-gradient(90deg, rgba(124, 58, 237, .2), transparent 75%), var(--panel);
-  box-shadow: inset 3px 0 0 var(--violet), 0 0 20px -8px var(--glow);
-}
-.project-select {
-  display: grid;
-  gap: 5px;
-  width: 100%;
-  min-width: 0;
-  text-align: left;
-  padding: 10px 12px 9px;
-  border: 0;
-  background: transparent;
-  cursor: pointer;
-}
-.project-name { font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-/* What the person wrote under a project's name, quieter than the name, whole: on as many rows
-   as it takes, a word too long for the list broken where it must be rather than widening it. */
-.project-description { overflow-wrap: anywhere; font-size: 11px; color: var(--muted); }
-.project-name + .project-description { margin-top: -3px; }
 /* A project that shares its folder: its slug, quieter than its name, in the list and over the board. */
 .project-shared {
   font: 11px var(--mono);
@@ -412,7 +375,6 @@ button:disabled { opacity: .45; cursor: default; }
   text-overflow: ellipsis;
   white-space: nowrap;
 }
-.project-name + .project-shared { margin-top: -3px; }
 /* Over the board it sits between the name and the folder: lit, to be read apart from the folder,
    and where the bar is narrow the folder is cut short before it, and it before the name. */
 .session-id .project-shared { flex-shrink: 1e18; color: var(--text); }
@@ -429,7 +391,7 @@ button:disabled { opacity: .45; cursor: default; }
   color: var(--muted);
 }
 /* Parent project card and indented thread rows on a 1px vertical rail.
-   Uses `.project-threads` and `.project-thread` (never `.thread*`, which belongs to task discussion). */
+   Uses `.project-threads` and `.project-thread-*` (never `.thread*`, which belongs to task discussion). */
 .project-parent {
   flex: none;
   display: flex;
@@ -566,31 +528,34 @@ button:disabled { opacity: .45; cursor: default; }
   gap: 2px;
   min-width: 0;
 }
-.project.project-thread {
+.project {
+  flex: none;
   position: relative;
-  flex-direction: row;
+  display: flex;
   align-items: center;
   min-width: 0;
   border: 1px solid transparent;
   border-radius: 6px;
-  background: transparent;
-  box-shadow: none;
 }
-.project.project-thread:hover { background: var(--panel); }
-.project.project-thread[data-current="true"] {
+.project:hover { background: var(--panel); }
+/* The row in use is over its neighbours, and so is the tip of one of its tools. */
+.project:hover, .project:focus-within { z-index: 2; }
+.project[data-current="true"] {
   border-color: rgba(167, 139, 250, .4);
   background: rgba(124, 58, 237, .16);
-  box-shadow: none;
 }
-.project-thread-select {
+.project-select {
   flex: 1 1 auto;
   min-width: 0;
   display: flex;
   flex-direction: column;
   gap: 2px;
-  padding: 3px 6px;
   min-height: 24px;
+  padding: 3px 6px;
+  border: 0;
+  background: transparent;
   text-align: left;
+  cursor: pointer;
 }
 .project-thread-line {
   display: flex;
@@ -619,9 +584,9 @@ button:disabled { opacity: .45; cursor: default; }
   text-overflow: ellipsis;
   white-space: nowrap;
 }
-.project.project-thread[data-current="true"] .project-thread-name { font-weight: 600; }
-.project.project-thread[data-state="closed"]:not([data-current="true"], :hover, :focus-within) .project-thread-name,
-.project.project-thread[data-state="archived"]:not([data-current="true"], :hover, :focus-within) .project-thread-name {
+.project[data-current="true"] .project-thread-name { font-weight: 600; }
+.project[data-state="closed"]:not([data-current="true"], :hover, :focus-within) .project-thread-name,
+.project[data-state="archived"]:not([data-current="true"], :hover, :focus-within) .project-thread-name {
   color: var(--muted);
 }
 .project-thread-sub {
@@ -634,24 +599,33 @@ button:disabled { opacity: .45; cursor: default; }
   text-overflow: ellipsis;
   white-space: nowrap;
 }
-.project-tools.project-thread-tools {
+/* What is done with a thread, each act an icon with its name in a tip: Close on an active one;
+   Delete, Archive and Resume on a closed one; Restore on an archived one. */
+.project-tools {
   flex: none;
+  display: flex;
+  align-items: center;
   gap: 3px;
   padding: 0 2px;
-  border-top: 0;
   border-radius: 6px;
 }
-.project-tools.project-thread-tools .icon-button { width: 24px; height: 24px; border-radius: 5px; }
-.project-tools.project-thread-tools .icon { width: 13px; height: 13px; }
+.project-tools .icon-button { width: 24px; height: 24px; border-radius: 5px; }
+.project-tools .icon { width: 13px; height: 13px; }
+.project-tools .icon-button:hover:not(:disabled) { background: var(--panel-raised); }
+.project-tools .project-action-delete:hover:not(:disabled) {
+  color: var(--danger);
+  border-color: rgba(248, 113, 113, .45);
+  background: rgba(248, 113, 113, .08);
+}
 @media (hover: hover) and (pointer: fine) {
   /* Leave the selection target in place and shorten its text before the visible tools. */
-  .project-thread:has(.project-thread-tools) { --tools-space: 34px; }
-  .project-thread:has(.project-thread-tools > :nth-child(2)) { --tools-space: 61px; }
-  .project-thread:has(.project-thread-tools > :nth-child(3)) { --tools-space: 88px; }
-  .project-thread:is(:hover, :focus-within, :has([data-busy="true"], [data-duplicate])) .project-thread-select {
+  .project:has(.project-tools) { --tools-space: 34px; }
+  .project:has(.project-tools > :nth-child(2)) { --tools-space: 61px; }
+  .project:has(.project-tools > :nth-child(3)) { --tools-space: 88px; }
+  .project:is(:hover, :focus-within, :has([data-busy="true"], [data-duplicate])) .project-select {
     padding-right: var(--tools-space, 6px);
   }
-  .project-tools.project-thread-tools {
+  .project-tools {
     position: absolute;
     right: 3px;
     top: 50%;
@@ -662,41 +636,20 @@ button:disabled { opacity: .45; cursor: default; }
     pointer-events: none;
     transition: opacity .12s ease;
   }
-  .project.project-thread[data-current="true"] .project-tools.project-thread-tools {
+  .project[data-current="true"] .project-tools {
     background: #231b35;
     box-shadow: -8px 0 10px #231b35;
   }
-  .project.project-thread:hover .project-tools.project-thread-tools,
-  .project.project-thread:focus-within .project-tools.project-thread-tools,
-  .project-tools.project-thread-tools[data-busy="true"] {
+  .project:hover .project-tools,
+  .project:focus-within .project-tools,
+  .project-tools[data-busy="true"] {
     opacity: 1;
     pointer-events: auto;
   }
 }
-
-/* A card's foot: what is done with its project, each act an icon with its name in a tip. Close
-   on an active one; on a closed one Delete apart on the left, Archive and Resume together on the
-   right; Restore on an archived one. */
-.project-tools {
-  display: flex;
-  align-items: center;
-  justify-content: flex-end;
-  gap: 6px;
-  padding: 6px 8px;
-  border-top: 1px solid var(--line-soft);
-}
-.project-tools .icon-button { width: 26px; height: 24px; border-radius: 6px; }
-.project-tools .icon { width: 14px; height: 14px; }
-.project-tools .icon-button:hover:not(:disabled) { background: var(--panel-raised); }
-.project-action-delete { margin-right: auto; }
-.project-tools .project-action-delete:hover:not(:disabled) {
-  color: var(--danger);
-  border-color: rgba(248, 113, 113, .45);
-  background: rgba(248, 113, 113, .08);
-}
 /* Tips stay inside the list, whose edges would cut them. Sideways, they open from the right edge
    of the tools on the right and from the left edge of Delete, never past the panel's edge. They
-   open over the card, and under it where the list's top is too near above (`tipSide`). */
+   open over the row, and under it where the list's top is too near above (`tipSide`). */
 .project-tools .icon-button[data-tip]:is(:hover, :focus-visible)::after { top: auto; bottom: calc(100% + 6px); left: auto; right: 0; z-index: 10; }
 .project-tools[data-tip-side="below"] .icon-button[data-tip]:is(:hover, :focus-visible)::after { top: calc(100% + 6px); bottom: auto; }
 .project-tools .project-action-delete[data-tip]:is(:hover, :focus-visible)::after { left: 0; right: auto; }

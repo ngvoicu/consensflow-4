@@ -232,8 +232,6 @@ export function RoutinesDialog({
   projects = [],
   members,
   change,
-  canHostCapabilities,
-  canOnDemand,
   initialRound,
   initialRoutineId,
   onClose,
@@ -245,10 +243,6 @@ export function RoutinesDialog({
   members: readonly MemberView[];
   /** The board's change count: what is shown is read again as the host changes it. */
   change: number;
-  /** Whether the host says what Browser Use and Computer Use are set to. */
-  canHostCapabilities: boolean;
-  /** Whether the host takes a routine without a schedule. */
-  canOnDemand?: boolean | undefined;
   initialRound?: number | undefined;
   initialRoutineId?: number | undefined;
   onClose: () => void;
@@ -334,8 +328,6 @@ export function RoutinesDialog({
             routine={view.routine}
             regular={regular}
             hasCoordinator={coordinator !== null}
-            canHostCapabilities={canHostCapabilities}
-            canOnDemand={canOnDemand}
             onUnsaved={(is) => {
               unsaved.current = is;
               if (!is) setLeaving(false);

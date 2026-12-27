@@ -16,6 +16,7 @@ import type { Bridge } from "../../host/bridge";
 import { insideTheShell, openDesktopControlSettings, openScreenRecordingSettings } from "../../host/tauriShell";
 import { BrowserAuthDialog } from "../browser/BrowserAuthDialog";
 import { PersistentBrowserNotice } from "../browser/BrowserAuthPanel";
+import { useReadOnReconnect } from "../hooks";
 import { listed } from "../projectForms";
 import { harnessName } from "../words";
 import "../../styles/capabilities.css";
@@ -1098,20 +1099,16 @@ function Diagnostics({ view, harnesses, hostLabel, probesId }: { view: HostCapab
  * brings it all up to date; what they covered, which differs by harness, is said there too and
  * never as a mark on the table.
  *
- * Read when it is first shown (the dialog draws it then, not before). A host too old for it is
- * told so and asked nothing.
+ * Read when it is first shown (the dialog draws it then, not before).
  */
 export function CapabilitiesSection({
   bridge,
-  supported,
   connected = true,
-  canBrowserUse = false,
   browserReach,
   browserAuth,
   onBrowserAuth,
   hostLabel,
   isRemote = false,
-  onOpenMachineSettings,
   onOpenDesktopPermissionSettings,
   onOpenScreenRecordingSettings,
   onSaid,
@@ -1119,19 +1116,14 @@ export function CapabilitiesSection({
   onCapabilitiesView,
 }: {
   bridge: Bridge;
-  /** Whether the host knows capability settings. */
-  supported: boolean;
   /** Whether the host is reached right now. */
   connected?: boolean | undefined;
-  /** Whether the host keeps a CF4 browser to open. */
-  canBrowserUse?: boolean | undefined;
   browserReach?: number | null | undefined;
   browserAuth?: BrowserAuthSessionView | null | undefined;
   onBrowserAuth?: ((reach: number, session: BrowserAuthSessionView) => void) | undefined;
   hostLabel: string;
   /** Whether this host is a remote machine (local OS settings buttons must never appear for remote hosts). */
   isRemote?: boolean | undefined;
-  onOpenMachineSettings?: (() => void) | undefined;
   /** Override for opening local macOS Privacy & Security settings (defaults to Tauri shell command when local). */
   onOpenDesktopPermissionSettings?: (() => Promise<void>) | undefined;
   /** Override for opening local macOS Screen Recording settings (defaults to Tauri shell command when local). */
@@ -1160,7 +1152,7 @@ export function CapabilitiesSection({
   const browserButton = useRef<HTMLButtonElement>(null);
   const probesId = useId();
   const nativeTipPrefix = useId();
-  const harnesses = useMemo(() => (supported && view !== null ? byHarness(view.rows) : []), [supported, view]);
+  const harnesses = useMemo(() => (view !== null ? byHarness(view.rows) : []), [view]);
   const installed = useMemo(() => harnesses.filter(([, rows]) => rows.some((row) => row.reason !== NOT_INSTALLED)), [harnesses]);
   const nativeTips = useMemo<NativeTipEntry[]>(() => {
     const tips: NativeTipEntry[] = [];
@@ -1195,9 +1187,6 @@ export function CapabilitiesSection({
   }, []);
 
   useEffect(() => {
-    if (!supported) {
-      return;
-    }
     let alive = true;
     setProblem(null);
     void tell(bridge, { op: "hostCapabilitiesGet" }).then((answer) => {
@@ -1213,7 +1202,9 @@ export function CapabilitiesSection({
     return () => {
       alive = false;
     };
-  }, [bridge, supported, asked]);
+  }, [bridge, asked]);
+  const readAgain = () => setAsked((n) => n + 1);
+  useReadOnReconnect(connected, view !== null, readAgain);
 
   // An install this window is not waiting for: read again until the host says what it came to.
   const hostInstalling = view?.browserRuntime?.state === "provisioning";
@@ -1229,7 +1220,7 @@ export function CapabilitiesSection({
   // While this window waits for an install it started, poll for live step progress every second.
   const activeInstalling = busy?.act === "install";
   useEffect(() => {
-    if (!supported || !activeInstalling || !connected) {
+    if (!activeInstalling || !connected) {
       return;
     }
     const token = installTokenRef.current;
@@ -1254,7 +1245,7 @@ export function CapabilitiesSection({
       alive = false;
       clearInterval(timer);
     };
-  }, [supported, activeInstalling, connected, bridge]);
+  }, [activeInstalling, connected, bridge]);
 
   // The keyboard goes back to what opened the CF4 browser, once its dialog is gone.
   const browserWasOpen = useRef(false);
@@ -1264,25 +1255,6 @@ export function CapabilitiesSection({
     }
     browserWasOpen.current = browserOpen;
   }, [browserOpen]);
-
-  if (!supported) {
-    return (
-      <div className="settings-panel">
-        <div className="settings-state">
-          <h3>This host is too old for capability settings</h3>
-          <p className="dialog-help">
-            The host on {hostLabel} does not know Browser Use and Computer Use settings yet. Update it, then open App settings again. Until then each
-            harness keeps its own integrations.
-          </p>
-          {onOpenMachineSettings ? (
-            <button type="button" className="quiet-button" onClick={onOpenMachineSettings}>
-              Machine settings…
-            </button>
-          ) : null}
-        </div>
-      </div>
-    );
-  }
 
   if (view === null) {
     return (
@@ -1297,7 +1269,7 @@ export function CapabilitiesSection({
             <p className="dialog-refusal" role="alert">
               {problem}
             </p>
-            <button type="button" className="quiet-button" onClick={() => setAsked((n) => n + 1)}>
+            <button type="button" className="quiet-button" onClick={readAgain}>
               Try again
             </button>
           </div>
@@ -1446,7 +1418,7 @@ export function CapabilitiesSection({
                       idle={idle}
                       onInstall={() => void install()}
                       openBrowser={
-                        canBrowserUse && view.authBrowserSupported ? (
+                        view.authBrowserSupported ? (
                           <button ref={browserButton} type="button" className="link-button" onClick={() => setBrowserOpen(true)}>
                             Open CF4 browser
                           </button>
@@ -1500,7 +1472,6 @@ export function CapabilitiesSection({
         <BrowserAuthDialog
           bridge={bridge}
           hostLabel={hostLabel}
-          supported={canBrowserUse}
           isHeadless={view.isHeadless}
           reach={browserReach}
           session={browserAuth}

@@ -3,6 +3,7 @@ import type { DefaultCounsel } from "../../bindings/DefaultCounsel";
 import { ask } from "../../host/board";
 import type { Bridge } from "../../host/bridge";
 import { type CounselDrafts, countDirtyCounsels, defaultFromDrafts, draftsFromDefault, NO_COUNSELS } from "../defaultCounsel";
+import { useReadOnReconnect } from "../hooks";
 import { type Own, pickWaits, useModels } from "../models";
 import { capitalize, COUNSEL_CAP } from "../projectForms";
 import type { SaveState } from "./CapabilitiesSection";
@@ -29,7 +30,7 @@ export function DefaultCounselSection({
   onSaveState: (state: SaveState) => void;
   onSaid?: ((words: string) => void) | undefined;
 }) {
-  const { harnesses, problem: harnessProblem } = useHarnesses(bridge);
+  const { harnesses, problem: harnessProblem } = useHarnesses(bridge, connected);
   const models = useModels(bridge, harnesses);
   const [phase, setPhase] = useState<"loading" | "ready" | "failed">("loading");
   const [problem, setProblem] = useState<string | null>(null);
@@ -73,6 +74,8 @@ export function DefaultCounselSection({
       alive = false;
     };
   }, [bridge, asked]);
+  const readAgain = () => setAsked((n) => n + 1);
+  useReadOnReconnect(connected, phase === "ready", readAgain);
 
   const ready = phase === "ready";
   const dirty = useMemo(() => (ready ? countDirtyCounsels(saved, drafts) : 0), [ready, saved, drafts]);
@@ -131,7 +134,7 @@ export function DefaultCounselSection({
           <p className="dialog-refusal" role="alert">
             {problem}
           </p>
-          <button type="button" className="quiet-button" onClick={() => setAsked((n) => n + 1)}>
+          <button type="button" className="quiet-button" onClick={readAgain}>
             Try again
           </button>
         </div>

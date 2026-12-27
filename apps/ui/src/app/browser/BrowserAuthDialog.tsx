@@ -7,12 +7,13 @@ import "../../styles/capabilities.css";
 
 /**
  * Whether the host has no screen of its own, in the host's own word for it: asked for once,
- * and `false` until the host has said so, as on a host that cannot say or does not answer.
+ * and `false` until the host has said so, as on one that does not answer. `known`: whoever draws
+ * this was told already, and the host is not asked.
  */
-function useHeadless(bridge: Bridge, canSay: boolean): boolean {
+function useHeadless(bridge: Bridge, known: boolean | undefined): boolean {
   const [headless, setHeadless] = useState(false);
   useEffect(() => {
-    if (!canSay) {
+    if (known !== undefined) {
       return;
     }
     let shown = true;
@@ -27,8 +28,8 @@ function useHeadless(bridge: Bridge, canSay: boolean): boolean {
     return () => {
       shown = false;
     };
-  }, [bridge, canSay]);
-  return headless;
+  }, [bridge, known]);
+  return known ?? headless;
 }
 
 /**
@@ -38,8 +39,6 @@ function useHeadless(bridge: Bridge, canSay: boolean): boolean {
 export function BrowserAuthDialog({
   bridge,
   hostLabel,
-  supported,
-  canCapabilities = false,
   isHeadless,
   reach,
   session,
@@ -50,10 +49,6 @@ export function BrowserAuthDialog({
   bridge: Bridge;
   /** "Local", or the remote machine's name. */
   hostLabel: string;
-  /** Whether the host knows the CF4 browser. */
-  supported: boolean;
-  /** Whether the host can say what it is: here, whether it has a screen. */
-  canCapabilities?: boolean | undefined;
   /** Whether the host has no screen, where whoever draws this has been told: the host is then not asked. */
   isHeadless?: boolean | undefined;
   /** The host reach this dialog belongs to (`null` while disconnected); omitted when mounted standalone. */
@@ -66,7 +61,7 @@ export function BrowserAuthDialog({
   onClose: () => void;
 }) {
   const titleId = useId();
-  const asked = useHeadless(bridge, supported && canCapabilities && isHeadless === undefined);
+  const headless = useHeadless(bridge, isHeadless);
   return (
     <Dialog labelledBy={titleId} onClose={onClose}>
       <div className="browser-dialog">
@@ -79,8 +74,7 @@ export function BrowserAuthDialog({
         <BrowserAuthPanel
           bridge={bridge}
           hostLabel={hostLabel}
-          isHeadless={isHeadless ?? asked}
-          supported={supported}
+          isHeadless={headless}
           reach={reach}
           session={session}
           onSession={onSession}

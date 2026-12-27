@@ -9,7 +9,6 @@ import { pickWaits, useModels } from "../models";
 import { Dialog } from "../parts";
 import {
   capitalize,
-  CONTINUE_SESSION_ID_CAPABILITY,
   COUNSEL_CAP,
   emptyDraft,
   type MemberDraft,
@@ -44,7 +43,6 @@ export function NewProjectDialog({
   host,
   isRemote,
   hostLabel,
-  canContinueSessionId,
   onStarted,
   onClose,
 }: {
@@ -55,8 +53,6 @@ export function NewProjectDialog({
   host?: HostIdentityInfo | undefined;
   isRemote?: boolean | undefined;
   hostLabel?: string | undefined;
-  /** Host `"continue-session-id"` capability when already tracked by the parent window. */
-  canContinueSessionId?: boolean | undefined;
   onStarted: (project: ProjectView, said: string) => void;
   onClose: () => void;
 }) {
@@ -67,9 +63,6 @@ export function NewProjectDialog({
       : host?.os === "linux"
         ? "/home/you/work/project"
         : "/Users/you/work/project";
-  const canBrowseRemote = Boolean(isRemote && host?.capabilities.includes("fs-browse"));
-  const canContinueSession =
-    canContinueSessionId ?? (host ? host.capabilities.includes(CONTINUE_SESSION_ID_CAPABILITY) : true);
   const { harnesses, problem: harnessProblem } = useHarnesses(bridge);
   const models = useModels(bridge, harnesses);
   const formRef = useRef<HTMLFormElement>(null);
@@ -156,8 +149,8 @@ export function NewProjectDialog({
     }
   }, [models.reads, prefilledFromDefault]);
 
-  // Reset every seat's Session ID if the target host changes or loses continue-session-id support.
-  const clearSessionIds = () => {
+  // Reset every seat's Session ID if the target host changes.
+  useResetOnHostChange(bridge, host?.hostId, hostLabel, () => {
     setChief((was) => (was.sessionId ? { ...was, sessionId: "" } : was));
     setAdvisors((was) =>
       was.counsels.some((one) => Boolean(one.draft.sessionId))
@@ -165,16 +158,8 @@ export function NewProjectDialog({
         : was,
     );
     setSessionSubmitCount(0);
-  };
-  useResetOnHostChange(bridge, host?.hostId, hostLabel, () => {
-    clearSessionIds();
     setRefusal(null);
   });
-  useEffect(() => {
-    if (!canContinueSession) {
-      clearSessionIds();
-    }
-  }, [canContinueSession]);
 
   const expandedSlots = expandDraftSlots(slots, leaderNames);
 
@@ -194,27 +179,23 @@ export function NewProjectDialog({
     if (waits) {
       return;
     }
-    if (canContinueSession) {
-      const invalidSeat = [
-        { about: "the Chief", draft: chief },
-        ...labelledDrafts(advisors),
-      ].find(({ draft }) => sessionIdProblem(draft.harness, draft.sessionId) !== null);
-      if (invalidSeat) {
-        setSessionSubmitCount((count) => count + 1);
-        setRefusal(null);
-        const inputs = formRef.current?.querySelectorAll<HTMLInputElement>("input[data-session-id-for]");
-        const invalidInput = inputs
-          ? [...inputs].find((el) => el.dataset.sessionIdFor === invalidSeat.about)
-          : undefined;
-        invalidInput?.focus();
-        return;
-      }
+    const invalidSeat = [
+      { about: "the Chief", draft: chief },
+      ...labelledDrafts(advisors),
+    ].find(({ draft }) => sessionIdProblem(draft.harness, draft.sessionId) !== null);
+    if (invalidSeat) {
+      setSessionSubmitCount((count) => count + 1);
+      setRefusal(null);
+      const inputs = formRef.current?.querySelectorAll<HTMLInputElement>("input[data-session-id-for]");
+      const invalidInput = inputs
+        ? [...inputs].find((el) => el.dataset.sessionIdFor === invalidSeat.about)
+        : undefined;
+      invalidInput?.focus();
+      return;
     }
     setBusy(true);
     setRefusal(null);
-    const sessions = canContinueSession
-      ? sessionSpecsOf([chief, ...counsels.map(({ draft }) => draft)])
-      : [];
+    const sessions = sessionSpecsOf([chief, ...counsels.map(({ draft }) => draft)]);
     const answer = await ask(bridge, null, {
       call: "projectStart",
       dir: dir.trim(),
@@ -267,7 +248,7 @@ export function NewProjectDialog({
             Project folder
             <span className="folder-pick">
               <input name="directory" value={dir} onChange={(event) => setDir(event.target.value)} required placeholder={folderPlaceholder} autoComplete="off" spellCheck={false} autoFocus />
-              {canBrowseRemote ? (
+              {isRemote ? (
                 <button type="button" className="quiet-button" onClick={() => setBrowsingRemote(true)}>
                   Browse host…
                 </button>
@@ -323,7 +304,7 @@ export function NewProjectDialog({
                   models={models}
                   onChange={setChief}
                   about="the Chief"
-                  allowSessionId={canContinueSession}
+                  allowSessionId
                   sessionSubmitCount={sessionSubmitCount}
                 />
               </div>
@@ -334,7 +315,7 @@ export function NewProjectDialog({
               harnesses={harnesses}
               models={models}
               takenNames={[chief.name]}
-              allowSessionId={canContinueSession}
+              allowSessionId
               sessionSubmitCount={sessionSubmitCount}
             />
           </div>

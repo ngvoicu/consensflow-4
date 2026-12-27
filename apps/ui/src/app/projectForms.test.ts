@@ -2,12 +2,11 @@ import { describe, expect, it } from "vitest";
 import type { MemberView } from "../bindings/MemberView";
 import type { ProjectView } from "../bindings/ProjectView";
 import {
-  CONTINUE_SESSION_ID_CAPABILITY, COUNSEL_CAP, draftOf, groupOfParent, groupProjects, hasSiblingThreads, HIRED_AS_ADVISOR_TIP, hireCountFor, hiredAs, isMenuKey, menuItemAfter,
-  nameFromFolder, nextCounselName, nextProjectAfterArchive, parentPeersInFolder, parentsNamed, parentsOf, placedWithin, PROJECT_THREADS_CAPABILITY, projectSaid, projectTitle, projectToShow, roleGroupName, roleName, ROUTED_AS_ADVISOR_TIP,
+  COUNSEL_CAP, draftOf, groupOfParent, hasSiblingThreads, HIRED_AS_ADVISOR_TIP, hireCountFor, hiredAs, isMenuKey, menuItemAfter,
+  nameFromFolder, nextCounselName, nextProjectAfterArchive, parentPeersInFolder, parentsNamed, parentsOf, placedWithin, projectGroup, projectSaid, projectTitle, projectToShow, roleGroupName, roleName, ROUTED_AS_ADVISOR_TIP,
   routedAs, selectParentThreads, SESSION_ID_HINT, sessionIdPlaceholder, sessionIdProblem, sessionSpecsOf, SLOT_ROLES, slotRoleOf, specOf, TAKING_ROLES, threadName, TIERS,
   trimmedSessionId,
 } from "./projectForms";
-import { fixtureLink } from "../host/fixture";
 
 describe("a member in a dialog", () => {
   const member: MemberView = { name: "w1", role: "worker", harness: "codex", model: null, effort: null, modelName: null, args: ["-a", "never"], paneId: null, running: false, status: null, unread: 0, held: null, stopped: false, startedOn: null, restartsAtRest: false, isConsensusCoordinator: false, inConsensus: false, switchingTo: null, atRest: false, note: null, availability: { state: "available" }, terminals: [], tier: "complex" };
@@ -111,25 +110,12 @@ describe("the project shown", () => {
 });
 
 describe("the list of projects in its groups", () => {
-  it("puts each project in one group and keeps the host's order within it", () => {
-    const all = [listed("c", "closed"), listed("a"), listed("z", "archived"), listed("b"), listed("e", "paused"), listed("d", "closed"), listed("y", "archived")];
-    const groups = groupProjects(all);
-    expect(slugs(groups.active)).toEqual(["a", "b"]);
-    expect(slugs(groups.paused)).toEqual(["e"]);
-    expect(slugs(groups.closed)).toEqual(["c", "d"]);
-    expect(slugs(groups.archived)).toEqual(["z", "y"]);
-    expect(groupProjects([])).toEqual({ active: [], paused: [], closed: [], archived: [] });
+  it("puts each project in one group", () => {
+    expect((["active", "paused", "closed", "archived"] as const).map((state) => projectGroup(listed("p", state)))).toEqual(["active", "paused", "closed", "archived"]);
   });
 
   it("takes a project the host opened paused for neither closed nor archived: only the person does either", () => {
-    const groups = groupProjects([listed("a", "paused"), { ...listed("b", "paused"), closed: false, archived: false }]);
-    expect(slugs(groups.paused)).toEqual(["a", "b"]);
-    expect([groups.closed, groups.archived]).toEqual([[], []]);
-  });
-
-  it("lists a paused project as closed where the host does not tell the two apart", () => {
-    const groups = groupProjects([listed("a", "paused"), listed("b"), listed("c", "archived")], false);
-    expect([groups.active, groups.paused, groups.closed, groups.archived].map(slugs)).toEqual([["b"], [], ["a"], ["c"]]);
+    expect(projectGroup({ ...listed("b", "paused"), closed: false, archived: false })).toBe("paused");
   });
 
   it("goes, when the project shown is archived, to the first still active, else the first paused, else the first closed", () => {
@@ -342,15 +328,6 @@ describe("optional Session ID helpers across all 6 harnesses", () => {
     expect(SESSION_ID_HINT).toMatch(/project folder/i);
     expect(SESSION_ID_HINT).toMatch(/pre-CF4 history/i);
   });
-
-  it("advertises continue-session-id and project-threads in fixtureLink", () => {
-    const state = fixtureLink().state();
-    expect(state.kind).toBe("connected");
-    if (state.kind === "connected") {
-      expect(state.host?.capabilities).toContain(CONTINUE_SESSION_ID_CAPABILITY);
-      expect(state.host?.capabilities).toContain(PROJECT_THREADS_CAPABILITY);
-    }
-  });
 });
 
 describe("parent projects and threads helpers", () => {
@@ -391,8 +368,6 @@ describe("parent projects and threads helpers", () => {
     expect(groupOfParent([pantryOld, pantryBilling, ledgerSolo])).toBe("paused");
     expect(groupOfParent([pantryOld, pantryBilling])).toBe("closed");
     expect(groupOfParent([pantryOld])).toBe("archived");
-    // Older host that does not tell closed from paused lists paused as closed.
-    expect(groupOfParent([ledgerSolo], false)).toBe("closed");
   });
 
   it("labels a thread matching its workspace name as Main, and keeps distinct thread names as-is", () => {
@@ -478,19 +453,12 @@ describe("parent projects and threads helpers", () => {
     expect(full.liveliestOpen?.slug).toBe("pantry");
     expect(full.openGroup).toBe("active");
 
-    // Without active threads, paused leads liveliestOpen and stays closable when tellsClosed is true.
+    // Without active threads, paused leads liveliestOpen and stays closable.
     const pausedAndClosed = selectParentThreads([pantryOld, pantryBilling, pantryPaused]);
     expect(slugs(pausedAndClosed.open)).toEqual(["pantry-billing", "pantry-paused"]);
     expect(slugs(pausedAndClosed.closable)).toEqual(["pantry-paused"]);
     expect(pausedAndClosed.liveliestOpen?.slug).toBe("pantry-paused");
     expect(pausedAndClosed.openGroup).toBe("paused");
-
-    // On hosts that do not tell closed from paused (tellsClosed: false), paused is treated as closed and not closable.
-    const legacyHost = selectParentThreads([pantryOld, pantryBilling, pantryPaused], { tellsClosed: false });
-    expect(slugs(legacyHost.open)).toEqual(["pantry-billing", "pantry-paused"]);
-    expect(slugs(legacyHost.closable)).toEqual([]);
-    expect(legacyHost.liveliestOpen?.slug).toBe("pantry-billing");
-    expect(legacyHost.openGroup).toBe("closed");
 
     // workspaceId scopes selection to matching workspace threads and ignores other workspaces and legacy projects.
     const scoped = selectParentThreads([ledgerSolo, legacyA, pantryOld, pantryBilling, kitchenOtherParent, pantryPaused], {

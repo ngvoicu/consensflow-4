@@ -10,6 +10,7 @@ import type { SpecExportBundle } from "../../bindings/SpecExportBundle";
 import { ask } from "../../host/board";
 import type { Bridge } from "../../host/bridge";
 import "../../styles/specs.css";
+import { useReadOnReconnect } from "../hooks";
 import { Dialog } from "../parts";
 import {
   hasSiblingThreads,
@@ -39,30 +40,11 @@ type DialogFeedback = { tone: "error" | "info"; text: string } | null;
 type SpecInventory =
   | { kind: "loading" }
   | { kind: "ready"; count: number }
-  | { kind: "unsupported" }
   | { kind: "error"; reason: string };
 
 interface FetchedExport {
   target: ProjectView;
   bundle: SpecExportBundle;
-}
-
-/**
- * Distinguishes genuinely unsupported legacy hosts (or minimal mock bridges returning `{ kind: "ok" }`
- * when capability state is unknown) from host/data/timeout errors that must keep deletion gated.
- * When the host explicitly advertised `"native-specs"` (`canNativeSpecs === true`), NO `nativeSpecList`
- * failure may be downgraded to `"unsupported"`.
- */
-function isUnsupportedNativeSpecsError(reason: string, canNativeSpecs: boolean | undefined): boolean {
-  if (canNativeSpecs === true) {
-    return false;
-  }
-  if (/^the host answered ok$/i.test(reason.trim())) {
-    return true;
-  }
-  return /(?:does not support native[- ]specs|native[- ]specs[^.]*not supported|unknown variant [`'"]?nativeSpecList[`'"]?|unknown board call|unrecognized board call)/i.test(
-    reason,
-  );
 }
 
 /**
@@ -77,8 +59,6 @@ export function RemoveProjectDialog({
   targets,
   parentName,
   projects: liveProjects,
-  canThreads,
-  canNativeSpecs,
   onBusyChange,
   onRemoved,
   onClose,
@@ -95,10 +75,6 @@ export function RemoveProjectDialog({
   parentName?: string | undefined;
   /** Every project listed: those left alone in the same folder are named. */
   projects?: readonly ProjectView[] | undefined;
-  /** Only thread-aware hosts distinguish thread removal from project removal. */
-  canThreads?: boolean;
-  /** Host `"native-specs"` capability when known (`false` skips probing older hosts). */
-  canNativeSpecs?: boolean | undefined;
   /** Notified synchronously when exporting or removing starts/ends so callers do not auto-close mid-removal. */
   onBusyChange?: ((busy: boolean) => void) | undefined;
   onRemoved: (words: string, removedSlugs?: string[]) => void;
@@ -122,7 +98,7 @@ export function RemoveProjectDialog({
 
   const only = list[0];
   const isMulti = list.length > 1;
-  const isThread = !isMulti && parentName === undefined && only !== undefined && (canThreads ?? only.workspace !== undefined);
+  const isThread = !isMulti && parentName === undefined && only !== undefined;
   const lastThread = isThread && !hasSiblingThreads(context, only);
   const keepSiblings = isThread && !lastThread;
   const projectName = parentName !== undefined || isMulti ? workspaceName : only?.name;
@@ -139,9 +115,7 @@ export function RemoveProjectDialog({
   }, []);
   useEffect(() => () => onBusyChangeRef.current?.(false), []);
 
-  const [inventory, setInventory] = useState<SpecInventory>(() =>
-    canNativeSpecs === false ? { kind: "unsupported" } : { kind: "loading" },
-  );
+  const [inventory, setInventory] = useState<SpecInventory>({ kind: "loading" });
   const [feedback, setFeedback] = useState<DialogFeedback>(null);
   const [pendingWarningExports, setPendingWarningExports] = useState<FetchedExport[] | null>(null);
   const probeSeq = useRef(0);
@@ -173,13 +147,8 @@ export function RemoveProjectDialog({
 
   const probeInventory = useCallback(async () => {
     const seq = ++probeSeq.current;
-    if (canNativeSpecs === false || list.length === 0) {
-      setInventory({ kind: "unsupported" });
-      return;
-    }
     setInventory({ kind: "loading" });
-    let totalCount = 0;
-    let allUnsupported = true;
+    let count = 0;
     for (const item of list) {
       const problem = check();
       if (problem) {
@@ -195,23 +164,14 @@ export function RemoveProjectDialog({
         setInventory({ kind: "error", reason: changed });
         return;
       }
-      if (answer.ok && answer.reply.reply === "nativeSpecs") {
-        allUnsupported = false;
-        totalCount += answer.reply.specs.length;
-        continue;
-      }
-      const reason = !answer.ok ? answer.why : "the host returned an unexpected specs list reply";
-      if (!isUnsupportedNativeSpecsError(reason, canNativeSpecs)) {
-        setInventory({ kind: "error", reason });
+      if (!answer.ok || answer.reply.reply !== "nativeSpecs") {
+        setInventory({ kind: "error", reason: !answer.ok ? answer.why : "the host returned an unexpected specs list reply" });
         return;
       }
+      count += answer.reply.specs.length;
     }
-    if (allUnsupported) {
-      setInventory({ kind: "unsupported" });
-    } else {
-      setInventory({ kind: "ready", count: totalCount });
-    }
-  }, [bridge, list, canNativeSpecs, check, connectionGen]);
+    setInventory({ kind: "ready", count });
+  }, [bridge, list, check, connectionGen]);
 
   useEffect(() => {
     setFeedback(null);
@@ -221,9 +181,10 @@ export function RemoveProjectDialog({
       probeSeq.current += 1;
     };
   }, [probeInventory]);
+  useReadOnReconnect(sessionProblem() === null, busy || inventory.kind === "ready", () => void probeInventory());
 
   const specCount = inventory.kind === "ready" ? inventory.count : 0;
-  const canDirectRemove = inventory.kind === "unsupported" || inventory.kind === "ready";
+  const canDirectRemove = inventory.kind === "ready";
   const showExportAction =
     (inventory.kind === "ready" && inventory.count > 0) ||
     inventory.kind === "error" ||
@@ -500,7 +461,7 @@ export function RemoveProjectDialog({
         {sameFolderPeers.length > 0 && only ? (
           <p className="dialog-help shared-folder-note" role="note">
             {peerNames} {onePeer ? "works" : "work"} in this folder too.
-            Removing {only.workspace ? singleLabel : `${singleLabel} (${only.slug})`} ends only its own terminals and deletes only its own board rows.
+            Removing {singleLabel} ends only its own terminals and deletes only its own board rows.
             The folder and {peerNames} are left untouched, and whatever {onePeer ? "it has" : "they have"} running keeps running.
           </p>
         ) : null}

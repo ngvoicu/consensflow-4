@@ -25,13 +25,14 @@ HTMLDialogElement.prototype.showModal ??= function () {
   this.open = true;
 };
 
-type Group = "active" | "closed" | "archived";
+type Group = "active" | "paused" | "closed" | "archived";
 const listed = (slug: string, group: Group = "active", more: Partial<ProjectView> = {}): ProjectView => ({
   slug,
   name: slug,
   dir: `/work/${slug}`,
   description: null,
   paused: group !== "active",
+  closed: group === "closed" || group === "archived",
   ...(group === "archived" ? { archived: true } : {}),
   ...more,
 });
@@ -48,21 +49,19 @@ const task: TaskView = { id: "T-1", title: "a task", brief: "", state: "backlog"
  * The link can go to another machine (`goTo`): each has its own projects and its own record of
  * what was asked of it, and an answer held on the one left is still that one's.
  */
-function host(initial: ProjectView[], capabilities: string[] = ["project-archive"]) {
+function host(initial: ProjectView[]) {
   let machine = { projects: initial, asked: [] as string[] };
   let change = 1;
-  let can = capabilities;
   /** While holding, each change waits here, by its project, until it is let go. */
   let holding = false;
   let held: { slug: string; go: () => void }[] = [];
   const listeners = new Set<(event: HostEvent) => void>();
-  const connected = (): LinkState => ({
+  const state: LinkState = {
     kind: "connected",
     hostVersion: "test",
     since: 1,
-    host: { hostId: "h1", bootId: "b1", os: "macos", arch: "aarch64", hostname: "h", homeDir: "/", pathSep: "/", capabilities: can },
-  });
-  let state = connected();
+    host: { hostId: "h1", bootId: "b1", os: "macos", arch: "aarch64", hostname: "h", homeDir: "/", pathSep: "/", capabilities: ["update-readiness", "member-mcp"] },
+  };
   const become = (on: typeof machine, slug: string, group: Group): ProjectView => {
     const was = on.projects.find((one) => one.slug === slug)!;
     const { archived: _, ...rest } = was;
@@ -129,11 +128,6 @@ function host(initial: ProjectView[], capabilities: string[] = ["project-archive
     /** The link reaches another machine, with `projects` of its own and nothing yet asked of it. */
     goTo(projects: ProjectView[]) {
       machine = { projects, asked: [] };
-    },
-    /** The host connected to stops, or starts, saying it archives: the window is not told. */
-    advertise(next: string[]) {
-      can = next;
-      state = connected();
     },
     /**
      * Holds the next changes. The returned function lets go those of the project `slug`, in
@@ -226,24 +220,17 @@ describe("the list of projects, in its groups", () => {
     expect(header()).toBe("live");
   });
 
-  it("lists a paused project apart from those the person closed, on a host that tells them apart", async () => {
-    const projects = [listed("shut", "closed", { closed: true }), listed("rests", "closed"), listed("live")];
-    await mount(host(projects, ["project-archive", "routines"]));
+  it("lists a paused project apart from those the person closed", async () => {
+    await mount(host([listed("shut", "closed"), listed("rests", "paused"), listed("live")]));
     expect(groups()).toEqual(["active: live", "paused: rests", "closed: shut"]);
     expect(all(".sidebar .project-group-name").map((name) => name.textContent)).toEqual(["Active", "Paused", "Closed"]);
     // Its routines may be running: it is closed before it is archived or deleted.
     expect(labels("rests")).toEqual(["Close rests", "Resume rests"]);
     expect(labels("shut")).toEqual(["Delete shut", "Archive shut", "Resume shut"]);
-    act(() => root?.unmount());
-    document.body.replaceChildren();
-    // One from before says only that they are paused.
-    await mount(host(projects));
-    expect(groups()).toEqual(["active: live", "closed: shut rests"]);
-    expect(labels("rests")).toEqual(["Delete rests", "Archive rests", "Resume rests"]);
   });
 
   it("closes a paused project from its card, which moves to Closed", async () => {
-    const at = host([listed("live"), listed("rests", "closed")], ["project-archive", "routines"]);
+    const at = host([listed("live"), listed("rests", "paused")]);
     await mount(at);
     await press(button("Close rests"));
     expect(at.asked).toEqual(["projectClose rests"]);
@@ -324,7 +311,7 @@ describe("a project card's acts", () => {
     expect(labels("solo")).toEqual(["Close Solo"]);
     expect(labels("alpha")).toEqual(["Delete Alpha (alpha)", "Archive Alpha (alpha)", "Resume Alpha (alpha)"]);
     expect(labels("beta")).toEqual(["Restore Beta (beta)"]);
-    expect(card("beta")?.querySelector(".project-shared")?.textContent).toBe("beta · shared folder");
+    expect(card("beta")?.closest(".project-parent")?.querySelector(".project-shared")?.textContent).toBe("beta · shared folder");
   });
 
   it("asks before Delete, in its dialog, and sends nothing until then", async () => {
@@ -717,76 +704,12 @@ describe("an archived project, shown", () => {
   it("is never among the projects whose inbox waits", () => {
     const waits = { inboxForYou: 3 };
     const projects = [listed("live", "active", waits), listed("shut", "closed", waits), listed("old", "archived", waits)];
-    expect(inboxItemsOf(projects, null, true, false).map((one) => one.slug)).toEqual(["live"]);
+    expect(inboxItemsOf(projects, null, true).map((one) => one.slug)).toEqual(["live"]);
     // Counted from its loaded board, and told archived by it before the list is.
     const board: BoardView = { project: listed("live", "archived"), change: 2, unreadForYou: 3, defaultTeamDiffering: [], tasks: [], members: [] };
-    expect(inboxItemsOf(projects, board, true, false)).toEqual([]);
+    expect(inboxItemsOf(projects, board, true)).toEqual([]);
     // A host that said archived without paused is still not asked about.
-    expect(inboxItemsOf([{ ...listed("odd", "active", waits), archived: true }], null, true, false)).toEqual([]);
-  });
-});
-
-describe("a host that archives nothing", () => {
-  const banner = () => document.querySelector<HTMLElement>(".board .paused");
-
-  it("offers neither Archive nor Restore, and the rest as ever", async () => {
-    const at = host([listed("live"), listed("shut", "closed")], []);
-    await mount(at);
-    expect(labels("live")).toEqual(["Close live"]);
-    expect(labels("shut")).toEqual(["Delete shut", "Resume shut"]);
-    expect(toggle()).toBeNull();
-    await press(button("Resume shut"));
-    expect(at.asked).toEqual(["projectResume shut"]);
-    expect(groups()).toEqual(["active: live shut"]);
-  });
-
-  it("offers no Restore of a project it shows archived, on its card or over its board", async () => {
-    const at = host([listed("old", "archived")], []);
-    await mount(at);
-    expect(header()).toBe("old");
-    await press(toggle());
-    expect(shown()).toBe("old");
-    expect(card("old")?.querySelector(".project-tools")).toBeNull();
-    // Said archived, with no act the host would not take, and no promise of one.
-    expect(banner()?.getAttribute("aria-label")).toBe("This thread is archived");
-    expect(banner()?.querySelectorAll("button")).toHaveLength(0);
-    expect(banner()?.querySelector(".paused-words")?.textContent).toBe(
-      "Kept whole, and no terminals run. Restore is not available on this host now.",
-    );
-    expect(document.body.textContent).not.toContain("Restore returns it");
-    expect(at.asked).toEqual([]);
-  });
-
-  it("sends nothing when the host stopped archiving after the card was drawn", async () => {
-    const at = host([listed("live"), listed("shut", "closed"), listed("old", "archived")]);
-    await mount(at);
-    await press(toggle());
-    expect(labels("old")).toEqual(["Restore old"]);
-    // The host connected to is asked at the press, not as it was when the card was drawn.
-    at.advertise([]);
-    await press(button("Archive shut"));
-    expect(said()).toBe("This host does not support archiving projects. Nothing was sent.");
-    expect(at.asked).toEqual([]);
-    expect(groups()).toEqual(["active: live", "closed: shut", "archived: old"]);
-    // Drawn again, its cards offer neither.
-    expect(labels("shut")).toEqual(["Delete shut", "Resume shut"]);
-    expect(card("old")?.querySelector(".project-tools")).toBeNull();
-  });
-
-  it("sends nothing from over the board either, and says so there", async () => {
-    const at = host([listed("live"), listed("old", "archived")]);
-    await mount(at);
-    await press(toggle());
-    await press(card("old")!.querySelector<HTMLElement>(".project-select"), false);
-    expect(banner()?.querySelector("button")?.textContent).toBe("Restore");
-    at.advertise([]);
-    await press(banner()!.querySelector("button"));
-    expect(at.asked).toEqual([]);
-    expect(banner()?.querySelector(".problem")?.textContent).toBe("This host does not support archiving projects. Nothing was sent.");
-    // Nothing was left under way: still archived, on its card and over its board.
-    expect(banner()?.getAttribute("aria-label")).toBe("This thread is archived");
-    expect(groups()).toEqual(["active: live", "archived: old"]);
-    expect(said()).toBeNull();
+    expect(inboxItemsOf([{ ...listed("odd", "active", waits), archived: true }], null, true)).toEqual([]);
   });
 });
 
@@ -823,7 +746,7 @@ describe("a tool's tip, in the list that scrolls", () => {
     expect([side("live"), side("shut")]).toEqual([undefined, undefined]);
     // The pointer comes to the card at the list's top: its tips open under their buttons.
     act(() => {
-      card("live")!.querySelector(".project-name")!.dispatchEvent(new MouseEvent("pointerover", { bubbles: true }));
+      card("live")!.querySelector(".project-thread-name")!.dispatchEvent(new MouseEvent("pointerover", { bubbles: true }));
     });
     expect([side("live"), side("shut")]).toEqual(["below", undefined]);
     // The keyboard comes to a tool lower down: over it.
@@ -847,7 +770,7 @@ describe("a tool's tip, in the list that scrolls", () => {
 
 describe("Native Specs guard and archived Specs wiring in App", () => {
   it("guards Delete of a closed project with native specs via Export specs and delete, keeping it intact on cancel", async () => {
-    const at = host([listed("live"), listed("shut", "closed")], ["project-archive", "native-specs"]);
+    const at = host([listed("live"), listed("shut", "closed")]);
     const baseRequest = at.link.request;
     let exportCalls = 0;
     let removeCalls = 0;
@@ -913,7 +836,7 @@ describe("Native Specs guard and archived Specs wiring in App", () => {
   });
 
   it("opens Specs dialog in read-only archived mode when viewing an archived project", async () => {
-    const at = host([listed("old", "archived")], ["project-archive", "native-specs"]);
+    const at = host([listed("old", "archived")]);
     const baseRequest = at.link.request;
     at.link.request = async (req) => {
       if (req.op === "board" && req.call.call === "nativeSpecList") {

@@ -17,7 +17,6 @@ import { type Own, pickWaits, useModels } from "../models";
 import { Dialog } from "../parts";
 import {
   capitalize,
-  CONTINUE_SESSION_ID_CAPABILITY,
   COUNSEL_CAP,
   draftOf,
   emptyDraft,
@@ -96,10 +95,8 @@ export function ProjectSettingsDialog({
   board,
   initialMember,
   projects = [],
-  canThreads = board.project.workspace !== undefined,
   host,
   hostLabel,
-  canContinueSessionId,
   onChanged,
   onRemove,
   onRenamed,
@@ -110,18 +107,13 @@ export function ProjectSettingsDialog({
   initialMember?: string | undefined;
   /** Every project listed: those in this one's folder are named. */
   projects?: readonly ProjectView[] | undefined;
-  canThreads?: boolean;
   host?: HostIdentityInfo | undefined;
   hostLabel?: string | undefined;
-  /** Host `"continue-session-id"` capability when already tracked by the parent window. */
-  canContinueSessionId?: boolean | undefined;
   onChanged: () => void;
   onRemove?: (() => void) | undefined;
   onRenamed?: ((from: string, to: string) => void) | undefined;
   onClose: () => void;
 }) {
-  const canContinueSession =
-    canContinueSessionId ?? (host ? host.capabilities.includes(CONTINUE_SESSION_ID_CAPABILITY) : true);
   const { harnesses, problem: harnessProblem } = useHarnesses(bridge);
   const models = useModels(bridge, harnesses);
   const project = board.project;
@@ -235,20 +227,12 @@ export function ProjectSettingsDialog({
   const [refusal, setRefusal] = useState<string | null>(null);
   const [sessionSubmitCount, setSessionSubmitCount] = useState(0);
 
-  // Reset any in-progress Hire Counsel Session ID if the host changes or loses support.
-  const clearSessionId = () => {
+  // Reset any in-progress Hire Counsel Session ID if the host changes.
+  useResetOnHostChange(bridge, host?.hostId, hostLabel, () => {
     setOpenLeader((was) => (was?.draft.sessionId ? { ...was, draft: { ...was.draft, sessionId: "" } } : was));
     setSessionSubmitCount(0);
-  };
-  useResetOnHostChange(bridge, host?.hostId, hostLabel, () => {
-    clearSessionId();
     setRefusal(null);
   });
-  useEffect(() => {
-    if (!canContinueSession) {
-      clearSessionId();
-    }
-  }, [canContinueSession]);
 
   // A refusal in Team slots lands below the whole grid, far from the card that was pressed, and
   // nothing else changes: it is brought into view. (A plain test page has nothing to scroll.)
@@ -431,7 +415,7 @@ export function ProjectSettingsDialog({
       return;
     }
     const hiringCounsel = openLeader.member === null && openLeader.role === "counsel" && !openLeader.coordinator;
-    if (canContinueSession && hiringCounsel && sessionIdProblem(openLeader.draft.harness, openLeader.draft.sessionId) !== null) {
+    if (hiringCounsel && sessionIdProblem(openLeader.draft.harness, openLeader.draft.sessionId) !== null) {
       setSessionSubmitCount((count) => count + 1);
       setRefusal(null);
       leaderFormRef.current?.querySelector<HTMLInputElement>("input[data-session-id-for]")?.focus();
@@ -441,7 +425,7 @@ export function ProjectSettingsDialog({
     setRefusal(null);
     setSaid(null);
     const spec = specOf(openLeader.draft, openLeader.role);
-    const sessionId = canContinueSession && hiringCounsel ? trimmedSessionId(openLeader.draft.sessionId) : undefined;
+    const sessionId = hiringCounsel ? trimmedSessionId(openLeader.draft.sessionId) : undefined;
     const answer =
       openLeader.member === null
         ? await ask(bridge, project.slug, {
@@ -850,7 +834,7 @@ export function ProjectSettingsDialog({
               fieldsKey={openLeader.member ?? `${openLeader.coordinator ? "coordinator" : openLeader.role}:`}
               fresh={openLeader.member === null}
               harnessLocked={isStandingEdit}
-              allowSessionId={canContinueSession && openLeader.member === null && openLeader.role === "counsel" && !openLeader.coordinator}
+              allowSessionId={openLeader.member === null && openLeader.role === "counsel" && !openLeader.coordinator}
               sessionSubmitCount={sessionSubmitCount}
               onSwitch={isStandingEdit && editedLeader && canSwitchMember(editedLeader) ? () => setSwitching(editedLeader.name) : undefined}
               nameField={
@@ -1063,7 +1047,7 @@ export function ProjectSettingsDialog({
         <div className="dialog-actions">
           {onRemove ? (
             <button type="button" className="danger-button" onClick={onRemove}>
-              {canThreads ? "Remove thread…" : "Remove project…"}
+              Remove thread…
             </button>
           ) : null}
           <button type="button" className="quiet-button" onClick={onClose}>

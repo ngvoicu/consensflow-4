@@ -86,13 +86,13 @@ fn brief_asked(rt: &Arc<BoardRuntime>, grant: &str, session: Option<&str>) -> (S
 
 /// With no global rules (none ever saved, or all cleared since), every role's brief on either
 /// channel is byte for byte the role's brief alone: an upgrade changes no running member's
-/// `brief_revision`. A legacy specs setting left on adds nothing to it (`[NS-05]`).
+/// `brief_revision`. A saved specs setting left on adds nothing to it (`[NS-05]`).
 #[tokio::test]
 async fn with_no_global_rules_every_brief_is_byte_for_byte_as_before() {
     let tmp = tempfile::tempdir().unwrap();
     let rt = make_runtime(tmp.path(), Arc::new(ManualClock::at(10_000)));
     let p = project_of(&rt, tmp.path(), "p");
-    rt.board.ledger().app_specs_set(&cf_proto::AppSpecs { on: true, folder: None, variant: None }).unwrap();
+    rt.board.ledger().project_specs_set(p.id, Some(true), None).unwrap();
     let chief = member_on(&rt, &p, "chief", MemberRole::Chief, "claude", None);
     let w1 = member_on(&rt, &p, "w1", MemberRole::Worker, "mock", None);
     let check = |case: &str| {
@@ -629,19 +629,6 @@ async fn a_new_session_in_a_terminal_briefed_at_launch_is_given_the_brief_as_it_
     // And each session after it, its harness still bringing the launch's.
     rt.on_session_switched(PaneKey::own(chief.id), "chief-d");
     assert_eq!(brief_with_read(&rt, &chief, "rg-chief"), Some(brief));
-
-    // A legacy specs setting turned on changes no brief (`[NS-05]`): no note, the same brief and
-    // revision, and a new session's brief names no specs skill.
-    let (second_notes, second_brief) = (notes_to(&rt, &second), brief_now(&rt, &second));
-    let second_revision = live(&rt, PaneKey::own(second.id), |pane| pane.brief_revision);
-    let specs_on = BoardCall::ProjectSpecsSet { on: Some(true), folder: Some("docs/specs".into()), variant: None };
-    rt.handle(None, Some("p"), None, None, specs_on).unwrap();
-    assert_eq!(notes_to(&rt, &second), second_notes);
-    assert_eq!(brief_now(&rt, &second), second_brief);
-    assert_eq!(live(&rt, PaneKey::own(second.id), |pane| pane.brief_revision), second_revision);
-    rt.on_session_switched(PaneKey::own(second.id), "second-b");
-    let given = brief_with_read(&rt, &second, "rg-second").unwrap_or_default();
-    assert!(!given.contains("## Project specifications") && !given.contains("Specmint"), "{given}");
 }
 
 /// A save that fails as it is committed (its receipt, or a note, not written) is undone whole:

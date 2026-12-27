@@ -3,18 +3,15 @@
 
 import type { BoardCall } from "../bindings/BoardCall";
 import {
-  BOARD_CALL_NEEDS,
   DURABLE_BOARD_MUTATIONS,
   NON_REPLAYABLE_BOARD_CALLS,
   PAYLOAD_CASES,
   SAME_HOST_BOARD_CALLS,
   type PayloadCase,
 } from "../bindings/BoardCallPolicy";
-import type { BoardCapability } from "../bindings/BoardCapability";
 import type { HostEvent } from "../bindings/HostEvent";
 import type { HostRequest } from "../bindings/HostRequest";
 import type { HostResponse } from "../bindings/HostResponse";
-import type { RoutineSchedule } from "../bindings/RoutineSchedule";
 import type { Bridge } from "./bridge";
 
 export interface HostIdentityInfo {
@@ -75,11 +72,6 @@ export interface ShellCalls {
 const BACKOFF_STEPS_MS = [500, 1000, 2000, 5000, 15_000] as const;
 const MAX_BACKOFF_MS = 15_000;
 
-/** Whether a routine has no schedule and runs only by hand (`RoutineSchedule::is_on_demand` in cf-proto). */
-export function isOnDemand({ days, times, timezone }: RoutineSchedule): boolean {
-  return days.length === 0 && times.length === 0 && timezone.trim() === "";
-}
-
 /**
  * Whether `call` is of this case of its payload (`BoardCall::matches_case` in cf-proto). A field that
  * is null is as one left out, and so is an empty list but where it says something: an empty `checks`
@@ -94,140 +86,17 @@ export function isCase(call: BoardCall, payload: PayloadCase): boolean {
       return given !== undefined && given !== null;
     case "HasItems":
       return Array.isArray(given) && given.length > 0;
-    case "IsOnDemand":
-      return "routine" in call && isOnDemand(call.routine.schedule);
   }
 }
 
 /**
  * Durable calls whose reconnect replay requires a strictly matching non-empty `hostId` on both
  * the original and reconnected Hello (`A -> A`), refusing replay on `A -> ""`, `"" -> B`, `"" -> ""`,
- * and `A -> B` even when capabilities match.
+ * and `A -> B`.
  */
 function requiresStrictHostId(call: BoardCall): boolean {
   const cases = SAME_HOST_BOARD_CALLS[call.call] ?? [];
   return cases === "always" || cases.some((payload) => isCase(call, payload));
-}
-
-/**
- * What a request needs its host to advertise beyond its protocol, and what the person is told: when
- * the host does not (`refused`, nothing sent), and when the same host reconnected without it after
- * the change may have reached it (`refusedAgain`).
- */
-interface Need {
-  capability: string;
-  refused: string;
-  refusedAgain: string;
-}
-
-const projectThreadsNeed = (done: "thread was started" | "project was renamed"): Need => ({
-  capability: "project-threads",
-  refused: "This host does not support project threads. Nothing was sent.",
-  refusedAgain: `The reconnected host does not support project threads. It was not sent again; we could not confirm whether the ${done}.`,
-});
-
-const CONSENSUS_SEARCH: Need = {
-  capability: "consensus-search",
-  refused: "This host does not support searching Consensus rounds. Nothing was sent.",
-  refusedAgain: "The reconnected host does not support searching Consensus rounds.",
-};
-
-const ROUTINES_READ: Need = {
-  capability: "routines",
-  refused: "This host does not support routines. Nothing was sent.",
-  refusedAgain: "The reconnected host does not support routines.",
-};
-
-const ROUTINES_WRITE: Need = {
-  ...ROUTINES_READ,
-  refusedAgain:
-    "The reconnected host does not support routines. It was not sent again; we could not confirm whether the routine was changed or run.",
-};
-
-const ROUTINE_DRAFTS: Need = {
-  capability: "routine-draft",
-  refused: "This host does not support routine drafts. Nothing was sent.",
-  refusedAgain:
-    "The reconnected host does not support routine drafts. It was not sent again; we could not confirm whether the draft was saved.",
-};
-
-const ROUTINE_ON_DEMAND: Need = {
-  capability: "routine-on-demand",
-  refused: "This host does not support on-demand routines. Nothing was sent.",
-  refusedAgain:
-    "The reconnected host does not support on-demand routines. It was not sent again; we could not confirm whether the routine was saved.",
-};
-
-const BROWSER_USE_NEED: Need = {
-  capability: "browser-use",
-  refused: "This host does not support CF4 browser use. Nothing was sent.",
-  refusedAgain: "The reconnected host does not support CF4 browser use.",
-};
-
-const COMPUTER_USE_NEED: Need = {
-  capability: "computer-use",
-  refused: "This host does not support CF4 computer use. Nothing was sent.",
-  refusedAgain: "The reconnected host does not support CF4 computer use.",
-};
-
-const HOST_CAPABILITIES_NEED: Need = {
-  capability: "host-capabilities",
-  refused: "This host does not support host capability settings. Nothing was sent.",
-  refusedAgain: "The reconnected host does not support host capability settings.",
-};
-
-/**
- * What a request to the host itself needs it to advertise. None of these is a board change: each
- * is sent once, on the connection it was asked on, and never again on a reconnect. That holds for
- * `hostBrowserProvision` too, whose install the host goes on with by itself when the window drops.
- */
-function hostNeedsOf(request: HostRequest): Need[] {
-  switch (request.op) {
-    case "hostCapabilitiesGet":
-    case "hostCapabilitiesSet":
-    case "hostCapabilitiesVerify":
-    case "hostBrowserProvision":
-      return [HOST_CAPABILITIES_NEED];
-    case "browserAuthStatus":
-    case "browserAuthOpen":
-    case "browserAuthResume":
-    case "browserAuthStop":
-    case "browserAuthClear":
-    case "browserLoginDismiss":
-    case "browserViewerStart":
-    case "browserViewerInput":
-    case "browserViewerStop":
-      return [BROWSER_USE_NEED];
-    case "desktopLeaseStatus":
-    case "desktopLeaseForceStop":
-    case "desktopSuperviseArm":
-    case "desktopSuperviseRenew":
-      return [COMPUTER_USE_NEED];
-    default:
-      return [];
-  }
-}
-
-/** What a board call needs its host to advertise (`BoardCall::policy` in cf-proto). */
-function needsOf(call: BoardCall): Need[] {
-  return (BOARD_CALL_NEEDS[call.call] ?? [])
-    .filter(({ when }) => when === undefined || isCase(call, when))
-    .map(({ capability }) => needFor(capability, call));
-}
-
-function needFor(capability: BoardCapability, call: BoardCall): Need {
-  switch (capability) {
-    case "project-threads":
-      return projectThreadsNeed(call.call === "projectRename" ? "project was renamed" : "thread was started");
-    case "consensus-search":
-      return CONSENSUS_SEARCH;
-    case "routines":
-      return DURABLE_BOARD_MUTATIONS.has(call.call) ? ROUTINES_WRITE : ROUTINES_READ;
-    case "routine-draft":
-      return ROUTINE_DRAFTS;
-    case "routine-on-demand":
-      return ROUTINE_ON_DEMAND;
-  }
 }
 
 function classifyTerminalError(why: string): TerminalLinkCode | null {
@@ -338,47 +207,19 @@ export class ShellLink implements Link {
       normalized.op === "board" && !normalized.op_id && DURABLE_BOARD_MUTATIONS.has(normalized.call.call)
         ? { ...normalized, op_id: nextOpId() }
         : normalized;
-    const missingHost = this.missingHostNeed(outgoing);
-    if (missingHost) {
-      return Promise.reject(new Error(missingHost.refused));
-    }
-    if (outgoing.op === "board") {
-      const missing = this.missingNeed(outgoing.call);
-      if (missing) {
-        return Promise.reject(new Error(missing.refused));
-      }
-    }
     if (outgoing.op !== "board" || !outgoing.op_id || isNonReplayableBoard) {
       return this.shell.request(outgoing, expectedConnectionGen);
     }
     return this.requestKeyed(outgoing, expectedConnectionGen);
   }
 
-  private hostCan(capability: string): boolean {
-    return !this.disposed && this.current.kind === "connected" && this.current.host?.capabilities?.includes(capability) === true;
-  }
-
-  private missingHostNeed(request: HostRequest): Need | undefined {
-    return hostNeedsOf(request).find((need) => !this.hostCan(need.capability));
-  }
-
-  private missingNeed(call: BoardCall): Need | undefined {
-    return needsOf(call).find((need) => !this.hostCan(need.capability));
-  }
-
   /**
    * Sends a board change keyed by its `op_id`. When the connection drops before it is answered, it
    * is sent once more, with the same `op_id` (which the host applies only once), as soon as the link
-   * reconnects to the same host if it still supports the change. A request answered by the host,
-   * even with an error, is never sent again.
+   * reconnects to the same host. A request answered by the host, even with an error, is never sent
+   * again.
    */
   private async requestKeyed(outgoing: HostRequest, expectedConnectionGen?: number): Promise<HostResponse> {
-    if (outgoing.op === "board") {
-      const missing = this.missingNeed(outgoing.call);
-      if (missing) {
-        throw new Error(missing.refused);
-      }
-    }
     const connectionBefore = this.connections;
     const hostIdBefore = this.hostId;
     const strictHostId = outgoing.op === "board" && requiresStrictHostId(outgoing.call);
@@ -389,13 +230,6 @@ export class ShellLink implements Link {
         throw error;
       }
       await this.connectedAgain(connectionBefore, hostIdBefore, strictHostId, error);
-      // The same machine can reconnect on an older build. The first request may have reached it.
-      if (outgoing.op === "board") {
-        const missing = this.missingNeed(outgoing.call);
-        if (missing) {
-          throw new Error(missing.refusedAgain);
-        }
-      }
       return this.shell.request(outgoing, expectedConnectionGen);
     }
   }

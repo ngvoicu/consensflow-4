@@ -2,7 +2,7 @@
 
 use std::path::Path;
 
-use cf_proto::{BoardCall, SpecVariant};
+use cf_proto::BoardCall;
 
 use crate::args::Command;
 use crate::command_line::{no_more, text_of, unknown_command, Line, Shape};
@@ -17,19 +17,8 @@ pub(crate) fn shape(verb: &[&str]) -> Shape {
         },
         ["project", "thread"] => Shape { values: &["--description"], switches: &["--fork"], ..Shape::default() },
         ["project", "rename" | "describe"] => Shape { text_from: Some(2), ..Shape::default() },
-        ["specs", "set"] => {
-            Shape { values: &["--folder", "--variant"], switches: &["--on", "--off"], ..Shape::default() }
-        }
-        ["project", "specs"] => {
-            Shape { values: &["--folder", "--variant"], switches: &["--on", "--off", "--follow"], ..Shape::default() }
-        }
         _ => Shape::default(),
     }
-}
-
-fn variant_of(name: &str) -> Result<SpecVariant, String> {
-    SpecVariant::from_name(name)
-        .ok_or_else(|| format!("spec variant must be core, core-html, tdd, or tdd-html, not {name}"))
 }
 
 /// `cf4 project …` and `cf4 specs …`, given in the folder `cwd`; `remote` on a saved machine.
@@ -59,43 +48,9 @@ pub(crate) fn parse(line: &mut Line, verb: &[&str], cwd: &Path, remote: bool) ->
             no_more(&line.all, 2, &line.written)?;
             Command::Call(BoardCall::ProjectRemove)
         }
-        ["project", "specs"] => {
-            no_more(&line.all, 2, &line.written)?;
-            let on_flag = line.switch("--on");
-            let off_flag = line.switch("--off");
-            let follow_flag = line.switch("--follow");
-            if [on_flag, off_flag, follow_flag].into_iter().filter(|b| *b).count() > 1 {
-                return Err("choose at most one of --on, --off, or --follow".to_owned());
-            }
-            let on = if on_flag {
-                Some(true)
-            } else if off_flag {
-                Some(false)
-            } else {
-                None
-            };
-            let folder = line.option("--folder").filter(|s| !s.trim().is_empty());
-            let variant = line.option_as("--variant", variant_of)?;
-            Command::Call(BoardCall::ProjectSpecsSet { on, folder, variant })
-        }
-        ["specs", "set"] => {
-            no_more(&line.all, 2, &line.written)?;
-            let on_flag = line.switch("--on");
-            let off_flag = line.switch("--off");
-            if on_flag == off_flag {
-                return Err("pass either --on or --off to `cf4 specs set`".to_owned());
-            }
-            let folder = line.option("--folder").filter(|s| !s.trim().is_empty());
-            let variant = line.option_as("--variant", variant_of)?;
-            Command::Call(BoardCall::SpecsSet { on: on_flag, folder, variant })
-        }
         ["specs", "tree"] => {
             no_more(&line.all, 2, &line.written)?;
             Command::Call(BoardCall::SpecsTree)
-        }
-        ["specs"] => {
-            no_more(&line.all, 1, "specs")?;
-            Command::Call(BoardCall::SpecsGet)
         }
         ["project", "add"] => {
             // One optional folder before `--`; what comes after `--` are the Chief harness's own

@@ -2359,11 +2359,8 @@ esac
 
     #[cfg(unix)]
     #[tokio::test]
-    async fn owner_only_requests_advertised_and_capabilities_round_trip_over_ipc() {
-        use cf_proto::{
-            BrowserViewerInputEvent, BROWSER_USE_CAPABILITY, COMPUTER_USE_CAPABILITY, HOST_CAPABILITIES_CAPABILITY,
-            NATIVE_SPECS_CAPABILITY,
-        };
+    async fn owner_only_requests_and_capabilities_round_trip_over_ipc() {
+        use cf_proto::BrowserViewerInputEvent;
 
         use crate::client::HostClient;
         use crate::server::{persons_alone, HostServer};
@@ -2424,13 +2421,7 @@ esac
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
 
-        let (client, hello) = HostClient::connect(&sock, "desktop").await.unwrap();
-        let HostResponse::Hello { capabilities, .. } = hello else { panic!("expected Hello") };
-        for cap in
-            [HOST_CAPABILITIES_CAPABILITY, BROWSER_USE_CAPABILITY, COMPUTER_USE_CAPABILITY, NATIVE_SPECS_CAPABILITY]
-        {
-            assert!(capabilities.iter().any(|c| c == cap), "missing capability {cap}: {capabilities:?}");
-        }
+        let (client, _) = HostClient::connect(&sock, "desktop").await.unwrap();
 
         // Get defaults -> Set -> Verify.
         let HostResponse::HostCapabilities { view } = client.request(HostRequest::HostCapabilitiesGet).await.unwrap()

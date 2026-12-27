@@ -4,10 +4,9 @@
 //! Native Specs through `cf4` (`[NS-02]`, `[NS-04]`): every `cf4 spec` subcommand against a real
 //! host, `export --out` writing a bundle safely, the seven `spec_*` MCP tools over a real `cf4 mcp`
 //! (each role offered its own, each call read strictly and never echoed), a blind view that shows
-//! nothing but the neutral objective and criteria, and which calls need `native-specs` and carry
-//! an `op_id`.
+//! nothing but the neutral objective and criteria, and which calls carry an
+//! `op_id`.
 
-use cf_host::session::{HelloOptions, HostSession};
 use cf_host::HostClient;
 use cf_proto::{
     BoardCall, MemberRole, NativeSpecPriority, NativeSpecStatus, NativeSpecView, SpecCriterionView,
@@ -52,11 +51,6 @@ async fn ok(host: &MiniHost, slug: &str, env: &[(&str, &str)], args: &[&str], st
 async fn every_spec_subcommand_runs_against_a_real_host() {
     let (host, slug) = host_with_project().await;
     let person: &[(&str, &str)] = &[];
-
-    // The host says it has native specs.
-    let (session, info) = HostSession::connect_local(&host.socket, HelloOptions::local("specs")).await.unwrap();
-    assert!(info.capabilities.iter().any(|c| c == cf_proto::NATIVE_SPECS_CAPABILITY), "{:?}", info.capabilities);
-    session.close();
 
     assert_eq!(ok(&host, &slug, person, &["spec", "list"], "").await, "No specs in this project.\n");
 

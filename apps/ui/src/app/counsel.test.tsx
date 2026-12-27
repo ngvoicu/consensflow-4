@@ -83,6 +83,7 @@ const pendingMsg = (id: string, to: string, body: string): MessageView => ({
   replyTo: null,
   createdAtMs: 1,
   withheld: "pending",
+  revision: 0,
 });
 
 function makeHost() {
@@ -237,7 +238,7 @@ describe("Counsel approval gate in ForYou", () => {
     });
     const approveBtn = strip10?.querySelector<HTMLButtonElement>(".primary-button");
     await act(async () => approveBtn?.click());
-    expect(calls).toContainEqual({ call: "messageApprove", message_id: "m-10", body: "Please double-check auth.rs." });
+    expect(calls).toContainEqual({ call: "messageApprove", message_id: "m-10", reviewed: 0, body: "Please double-check auth.rs." });
 
     const strip11 = page.querySelector('.strip[data-message="m-11"]');
     const declineBtn = strip11?.querySelector<HTMLButtonElement>(".danger-button");
@@ -445,7 +446,7 @@ describe("optional Session ID on Hire Counsel, and hidden on workers, edits, and
     return { calls, bridge };
   }
 
-  const hostWith = (hostId: string, capabilities: string[]) => ({
+  const hostNamed = (hostId: string) => ({
     hostId,
     bootId: "boot-1",
     os: "macos",
@@ -453,7 +454,7 @@ describe("optional Session ID on Hire Counsel, and hidden on workers, edits, and
     hostname: hostId,
     homeDir: "/Users/me",
     pathSep: "/",
-    capabilities,
+    capabilities: ["update-readiness", "member-mcp"],
   });
 
   const setField = (el: HTMLInputElement | HTMLSelectElement, value: string) => {
@@ -474,8 +475,8 @@ describe("optional Session ID on Hire Counsel, and hidden on workers, edits, and
       defaultTeamDiffering: [],
       change: 1,
     };
-    const hostA = hostWith("host-a", ["continue-session-id"]);
-    const hostB = hostWith("host-b", ["continue-session-id"]);
+    const hostA = hostNamed("host-a");
+    const hostB = hostNamed("host-b");
     const page = await mount(
       <ProjectSettingsDialog bridge={bridge} board={board} host={hostA} onChanged={() => undefined} onClose={() => undefined} />,
     );
@@ -532,7 +533,7 @@ describe("optional Session ID on Hire Counsel, and hidden on workers, edits, and
     expect(secondHire && "session_id" in secondHire).toBe(false);
   });
 
-  it("never shows Session ID on worker hire, member edits, SwitchDialog, or older hosts", async () => {
+  it("never shows Session ID on worker hire, member edits, or SwitchDialog", async () => {
     const { bridge } = makeSixHost();
     const chief = makeMember("chief", "chief");
     const counsel = makeMember("counsel", "counsel");
@@ -549,7 +550,7 @@ describe("optional Session ID on Hire Counsel, and hidden on workers, edits, and
       <ProjectSettingsDialog
         bridge={bridge}
         board={board}
-        host={hostWith("host-a", ["continue-session-id"])}
+        host={hostNamed("host-a")}
         onChanged={() => undefined}
         onClose={() => undefined}
       />,
@@ -569,22 +570,6 @@ describe("optional Session ID on Hire Counsel, and hidden on workers, edits, and
 
     // Hire Worker -> no Session ID.
     await act(async () => page.querySelector<HTMLButtonElement>('button[aria-label="Hire complex worker"]')?.click());
-    expect(page.querySelector('input[aria-label^="Session ID"]')).toBeNull();
-
-    // Older host without continue-session-id -> hidden even on Hire Counsel.
-    await act(async () =>
-      root?.render(
-        <ProjectSettingsDialog
-          bridge={bridge}
-          board={board}
-          host={hostWith("host-old", [])}
-          onChanged={() => undefined}
-          onClose={() => undefined}
-        />,
-      ),
-    );
-    const hireCounsel = [...page.querySelectorAll<HTMLButtonElement>(".leader-empty button")].find((b) => b.textContent === "Hire Counsel")!;
-    await act(async () => hireCounsel.click());
     expect(page.querySelector('input[aria-label^="Session ID"]')).toBeNull();
 
     // SwitchDialog -> never shows Session ID (for Chief or Counsel).

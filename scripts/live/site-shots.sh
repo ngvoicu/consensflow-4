@@ -1168,7 +1168,6 @@ add_project_with_chief() {
   cf "$@"
 }
 add_project_with_chief "$PROJECT" pantry > "$OUT/project.txt" 2>&1 || fail "the project could not be added: $(cat "$OUT/project.txt")"
-cf project specs --on --folder .specs --variant core >> "$OUT/project.txt" 2>&1 || fail "Specmint could not be turned on: $(tail -2 "$OUT/project.txt")"
 if [ -n "${PANORAMA:-}" ]; then
   cf project describe "A small CLI for a home pantry: stock, use-by dates" >> "$OUT/project.txt" 2>&1 || fail "pantry could not be described"
   printf '%s\n' "$DEMO_PROJECTS" | while IFS='|' read -r name about; do

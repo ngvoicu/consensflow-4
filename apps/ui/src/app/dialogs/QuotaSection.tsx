@@ -401,29 +401,25 @@ function SourceThresholdCard({
  */
 export function QuotaSection({
   bridge,
-  supported,
   connected = true,
   hostLabel,
   quota: sharedQuota,
   focusScope,
-  onOpenMachineSettings,
   onSaid,
   onSaveState,
 }: {
   bridge: Bridge;
-  supported: boolean;
   connected?: boolean | undefined;
   hostLabel: string;
   /** Shared live host hook from App.tsx when mounted inside the main shell. */
   quota?: QuotaStatusState | undefined;
   focusScope?: string | undefined;
-  onOpenMachineSettings?: (() => void) | undefined;
   onSaid?: ((words: string) => void) | undefined;
   onSaveState?: ((state: SaveState) => void) | undefined;
 }) {
   const ownQuota = useQuotaStatus({
     bridge,
-    supported: sharedQuota === undefined && supported,
+    enabled: sharedQuota === undefined,
     since: connected ? 1 : null,
     scope: `settings:${hostLabel}`,
   });
@@ -461,30 +457,14 @@ export function QuotaSection({
     return result;
   };
 
-  if (!supported) {
-    return (
-      <div className="settings-panel">
-        <div className="settings-state">
-          <h3>This host is too old for quota thresholds</h3>
-          <p className="dialog-help">
-            The host on {hostLabel} does not support quota thresholds yet. Update it, then open App settings again.
-          </p>
-          {onOpenMachineSettings ? (
-            <button type="button" className="quiet-button" onClick={onOpenMachineSettings}>
-              Machine settings…
-            </button>
-          ) : null}
-        </div>
-      </div>
-    );
-  }
-
   if (quota.status === null) {
     return (
       <div className="settings-panel">
-        {quota.error === null ? (
+        {!connected || quota.error === null ? (
           <div className="settings-state" role="status">
-            <p className="dialog-help">Reading quota status from {hostLabel}…</p>
+            <p className="dialog-help">
+              {connected ? `Reading quota status from ${hostLabel}…` : "Not connected to the host. Its quota status is read once it is back."}
+            </p>
           </div>
         ) : (
           <div className="settings-state">

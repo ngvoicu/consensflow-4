@@ -148,26 +148,14 @@ function buttonNamed(page: ParentNode, label: string): HTMLButtonElement {
 }
 
 describe('Atomic "Export specs and delete" Permanent Project Removal Guard (`NS-04`)', () => {
-  it("hides the native-specs warning and export button when the project has 0 specs or an older unsupported host", async () => {
+  it("hides the native-specs warning and export button when the project has 0 specs", async () => {
     const zeroHost = makeDeleteBridge({ specs: [] });
     const pageZero = await mount(
       <RemoveProjectDialog bridge={zeroHost.bridge} project={PROJECT} onRemoved={vi.fn()} onClose={vi.fn()} />,
     );
     expect(pageZero.querySelector(".remove-specs-warning")).toBeNull();
-    expect(actionLabels(pageZero)).toEqual(["Cancel", "Remove project"]);
-    expect(buttonNamed(pageZero, "Remove project").disabled).toBe(false);
-
-    act(() => root?.unmount());
-    root = null;
-    document.body.replaceChildren();
-
-    const legacyHost = makeDeleteBridge({ listError: "This host does not support native specs. Nothing was sent." });
-    const pageLegacy = await mount(
-      <RemoveProjectDialog bridge={legacyHost.bridge} project={PROJECT} onRemoved={vi.fn()} onClose={vi.fn()} />,
-    );
-    expect(pageLegacy.querySelector(".remove-specs-warning")).toBeNull();
-    expect(actionLabels(pageLegacy)).toEqual(["Cancel", "Remove project"]);
-    expect(buttonNamed(pageLegacy, "Remove project").disabled).toBe(false);
+    expect(actionLabels(pageZero)).toEqual(["Cancel", "Remove thread"]);
+    expect(buttonNamed(pageZero, "Remove thread").disabled).toBe(false);
   });
 
   it("refuses deletion with real default fallback (no showSaveFilePicker, no saveExport mock) — ZERO projectRemove calls", async () => {
@@ -198,7 +186,7 @@ describe('Atomic "Export specs and delete" Permanent Project Removal Guard (`NS-
     expect(alertText).toContain("kept intact");
   });
 
-  it("keeps Remove project disabled while nativeSpecList is pending and on timeout error, recovering cleanly on Retry", async () => {
+  it("keeps Remove thread disabled while nativeSpecList is pending and on timeout error, recovering cleanly on Retry", async () => {
     const calls: BoardCall[] = [];
     let attempt = 0;
     let releaseFirst!: (res: HostResponse) => void;
@@ -224,28 +212,28 @@ describe('Atomic "Export specs and delete" Permanent Project Removal Guard (`NS-
     document.body.append(page);
     root = createRoot(page);
     await act(async () => {
-      root?.render(<RemoveProjectDialog bridge={bridge} project={PROJECT} canNativeSpecs onRemoved={vi.fn()} onClose={vi.fn()} />);
+      root?.render(<RemoveProjectDialog bridge={bridge} project={PROJECT} onRemoved={vi.fn()} onClose={vi.fn()} />);
     });
 
-    // 1. Pending state: checking notice shown and Remove project disabled
+    // 1. Pending state: checking notice shown and Remove thread disabled
     expect(page.textContent).toContain("Checking for host-stored specs…");
-    const removeBtnPending = buttonNamed(page, "Remove project");
+    const removeBtnPending = buttonNamed(page, "Remove thread");
     expect(removeBtnPending.disabled).toBe(true);
     await act(async () => {
       removeBtnPending.click();
     });
     expect(calls.some((c) => c.call === "projectRemove")).toBe(false);
 
-    // 2. Timeout error: alert + Retry + Export specs and delete; Remove project stays disabled!
+    // 2. Timeout error: alert + Retry + Export specs and delete; Remove thread stays disabled!
     await act(async () => {
       releaseFirst({ kind: "error", code: "timeout", message: "Request timed out" });
     });
     await flush();
     expect(page.querySelector('[role="alert"]')?.textContent).toContain("Request timed out");
-    expect(buttonNamed(page, "Remove project").disabled).toBe(true);
+    expect(buttonNamed(page, "Remove thread").disabled).toBe(true);
     expect(buttonNamed(page, "Export specs and delete").disabled).toBe(false);
     await act(async () => {
-      buttonNamed(page, "Remove project").click();
+      buttonNamed(page, "Remove thread").click();
     });
     expect(calls.some((c) => c.call === "projectRemove")).toBe(false);
 
@@ -255,54 +243,30 @@ describe('Atomic "Export specs and delete" Permanent Project Removal Guard (`NS-
     });
     await flush();
     expect(page.querySelector(".remove-specs-warning")?.textContent).toContain("2 host-stored native specs");
-    expect(buttonNamed(page, "Remove project").disabled).toBe(false);
+    expect(buttonNamed(page, "Remove thread").disabled).toBe(false);
     expect(buttonNamed(page, "Export specs and delete").disabled).toBe(false);
   });
 
-  it("never downgrades host/data errors containing 'Unsupported' to unsupported-host when canNativeSpecs is true or unknown", async () => {
+  it("keeps removal gated on any specs list error, and removes nothing", async () => {
     const storedErr = "Unsupported spec status in stored record";
 
-    // When canNativeSpecs === true: even an error mentioning "unsupported" keeps Remove project disabled.
-    const supportedHost = makeDeleteBridge({ listError: storedErr });
-    const pageSupported = await mount(
+    const host = makeDeleteBridge({ listError: storedErr });
+    const page = await mount(
       <RemoveProjectDialog
-        bridge={supportedHost.bridge}
-        project={PROJECT}
-        canNativeSpecs
-        onRemoved={vi.fn()}
-        onClose={vi.fn()}
-      />,
-    );
-    expect(pageSupported.querySelector('[role="alert"]')?.textContent).toContain(storedErr);
-    expect(buttonNamed(pageSupported, "Remove project").disabled).toBe(true);
-    expect(buttonNamed(pageSupported, "Retry").disabled).toBe(false);
-    expect(buttonNamed(pageSupported, "Export specs and delete").disabled).toBe(false);
-    await act(async () => {
-      buttonNamed(pageSupported, "Remove project").click();
-    });
-    expect(supportedHost.calls.some((c) => c.call === "projectRemove")).toBe(false);
-
-    // Even when canNativeSpecs is omitted/unknown, generic "Unsupported ..." data errors still gate deletion.
-    act(() => root?.unmount());
-    root = null;
-    document.body.replaceChildren();
-
-    const unknownHost = makeDeleteBridge({ listError: storedErr });
-    const pageUnknown = await mount(
-      <RemoveProjectDialog
-        bridge={unknownHost.bridge}
+        bridge={host.bridge}
         project={PROJECT}
         onRemoved={vi.fn()}
         onClose={vi.fn()}
       />,
     );
-    expect(pageUnknown.querySelector('[role="alert"]')?.textContent).toContain(storedErr);
-    expect(buttonNamed(pageUnknown, "Remove project").disabled).toBe(true);
-    expect(buttonNamed(pageUnknown, "Retry").disabled).toBe(false);
+    expect(page.querySelector('[role="alert"]')?.textContent).toContain(storedErr);
+    expect(buttonNamed(page, "Remove thread").disabled).toBe(true);
+    expect(buttonNamed(page, "Retry").disabled).toBe(false);
+    expect(buttonNamed(page, "Export specs and delete").disabled).toBe(false);
     await act(async () => {
-      buttonNamed(pageUnknown, "Remove project").click();
+      buttonNamed(page, "Remove thread").click();
     });
-    expect(unknownHost.calls.some((c) => c.call === "projectRemove")).toBe(false);
+    expect(host.calls.some((c) => c.call === "projectRemove")).toBe(false);
   });
 
   it("stops for explicit owner review when export returns warnings, saving and deleting ONLY after Continue export and delete", async () => {
@@ -340,7 +304,7 @@ describe('Atomic "Export specs and delete" Permanent Project Removal Guard (`NS-
     expect(onRemoved).not.toHaveBeenCalled();
     expect(onClose).not.toHaveBeenCalled();
     expect(page.querySelector(".remove-specs-warnings-list")?.textContent).toContain("wireframe.psd");
-    expect(actionLabels(page)).toEqual(["Cancel", "Continue export and delete", "Remove project"]);
+    expect(actionLabels(page)).toEqual(["Cancel", "Continue export and delete", "Remove thread"]);
 
     // Step 2: Owner reviews warnings and clicks "Continue export and delete" -> saves & deletes
     await act(async () => {
@@ -373,7 +337,7 @@ describe('Atomic "Export specs and delete" Permanent Project Removal Guard (`NS-
     );
 
     expect(page.querySelector(".remove-specs-warning")?.textContent).toContain("2 host-stored native specs");
-    expect(actionLabels(page)).toEqual(["Cancel", "Export specs and delete", "Remove project"]);
+    expect(actionLabels(page)).toEqual(["Cancel", "Export specs and delete", "Remove thread"]);
 
     await act(async () => {
       buttonNamed(page, "Export specs and delete").click();
@@ -518,7 +482,7 @@ describe('Atomic "Export specs and delete" Permanent Project Removal Guard (`NS-
     expect(onClose).toHaveBeenCalledOnce();
   });
 
-  it("still allows direct deletion without export when clicking Remove project", async () => {
+  it("still allows direct deletion without export when clicking Remove thread", async () => {
     const host = makeDeleteBridge();
     const onRemoved = vi.fn();
     const onClose = vi.fn();
@@ -528,7 +492,7 @@ describe('Atomic "Export specs and delete" Permanent Project Removal Guard (`NS-
     );
 
     await act(async () => {
-      buttonNamed(page, "Remove project").click();
+      buttonNamed(page, "Remove thread").click();
     });
     await flush();
 
@@ -660,7 +624,6 @@ describe("Multi-thread parent RemoveProjectDialog export-before-remove", () => {
         targets={[T1, T2, T3]}
         parentName="Pantry"
         projects={[T1, T2, T3]}
-        canNativeSpecs
         onRemoved={onRemoved}
         onClose={onClose}
         saveExport={saveExport}
@@ -725,7 +688,6 @@ describe("Multi-thread parent RemoveProjectDialog export-before-remove", () => {
         targets={[T1, T2, T3]}
         parentName="Pantry"
         projects={[T1, T2, T3]}
-        canNativeSpecs
         onRemoved={onRemoved}
         onClose={onClose}
         saveExport={saveExport}
@@ -771,7 +733,6 @@ describe("Multi-thread parent RemoveProjectDialog export-before-remove", () => {
         targets={[T1, T2, T3]}
         parentName="Pantry"
         projects={[T1, T2, T3]}
-        canNativeSpecs
         onRemoved={onRemoved}
         onClose={onClose}
         saveExport={saveExport}
@@ -814,21 +775,23 @@ describe("Multi-thread parent RemoveProjectDialog export-before-remove", () => {
     expect(host.events.some((event) => event.startsWith("projectRemove"))).toBe(false);
   });
 
+  const removals = (host: ReturnType<typeof makeMultiBridge>) => host.events.filter((event) => event.startsWith("projectRemove"));
+
   it("counts only confirmed removals when a later reply is the wrong kind", async () => {
     const host = makeMultiBridge();
     const request = host.bridge.request;
     host.bridge.request = async (req) => {
       const answer = await request(req);
-      return req.op === "board" && req.project === T2.slug
+      return req.op === "board" && req.call.call === "projectRemove" && req.project === T2.slug
         ? { kind: "board", reply: { reply: "projects", projects: [T2, T3] } }
         : answer;
     };
     const onRemoved = vi.fn();
     const page = await mount(
-      <RemoveProjectDialog bridge={host.bridge} targets={[T1, T2, T3]} parentName="Pantry" canNativeSpecs={false} onRemoved={onRemoved} onClose={vi.fn()} />,
+      <RemoveProjectDialog bridge={host.bridge} targets={[T1, T2, T3]} parentName="Pantry" onRemoved={onRemoved} onClose={vi.fn()} />,
     );
     await act(async () => buttonNamed(page, "Remove project").click());
-    expect(host.events).toEqual(["projectRemove:pantry", "projectRemove:pantry-billing"]);
+    expect(removals(host)).toEqual(["projectRemove:pantry", "projectRemove:pantry-billing"]);
     expect(onRemoved).toHaveBeenCalledWith(expect.stringContaining("Removed 1 of 3 threads"), ["pantry"]);
   });
 
@@ -893,7 +856,6 @@ describe("Multi-thread parent RemoveProjectDialog export-before-remove", () => {
         targets={[T1, T2]}
         parentName="Pantry"
         projects={[T1, T2]}
-        canNativeSpecs
         onRemoved={vi.fn()}
         onClose={vi.fn()}
         saveExport={saveExport}
@@ -913,7 +875,7 @@ describe("Multi-thread parent RemoveProjectDialog export-before-remove", () => {
     const first = new Promise<void>((resolve) => { finish = resolve; });
     host.bridge.request = async (req) => {
       const response = await request(req);
-      if (req.op === "board" && req.project === T1.slug) await first;
+      if (req.op === "board" && req.call.call === "projectRemove" && req.project === T1.slug) await first;
       return response;
     };
     const onRemoved = vi.fn();
@@ -924,7 +886,6 @@ describe("Multi-thread parent RemoveProjectDialog export-before-remove", () => {
         targets={[T1, T2, T3]}
         parentName="Pantry"
         projects={[T1, T2, T3]}
-        canNativeSpecs={false}
         onRemoved={onRemoved}
         onClose={onClose}
       />,
@@ -932,7 +893,7 @@ describe("Multi-thread parent RemoveProjectDialog export-before-remove", () => {
 
     expect(page.textContent).toContain("all 3 of its threads");
     await act(async () => buttonNamed(page, "Remove project").click());
-    expect(host.events).toEqual(["projectRemove:pantry"]);
+    expect(removals(host)).toEqual(["projectRemove:pantry"]);
     // The host's list update can arrive before the first removal reply.
     await act(async () => {
       root?.render(
@@ -941,7 +902,6 @@ describe("Multi-thread parent RemoveProjectDialog export-before-remove", () => {
           targets={[T2, T3]}
           parentName="Pantry"
           projects={[T2, T3]}
-          canNativeSpecs={false}
           onRemoved={onRemoved}
           onClose={onClose}
         />,
@@ -951,7 +911,7 @@ describe("Multi-thread parent RemoveProjectDialog export-before-remove", () => {
 
     await act(async () => finish());
     await flush();
-    expect(host.events).toEqual(["projectRemove:pantry", "projectRemove:pantry-billing", "projectRemove:pantry-docs"]);
+    expect(removals(host)).toEqual(["projectRemove:pantry", "projectRemove:pantry-billing", "projectRemove:pantry-docs"]);
     expect(onRemoved).toHaveBeenCalledWith(
       "Removed Pantry (3 threads) from ConsensFlow. Its folder on disk was not touched.",
       ["pantry", "pantry-billing", "pantry-docs"],
@@ -969,7 +929,6 @@ describe("Multi-thread parent RemoveProjectDialog export-before-remove", () => {
         targets={[T1, T2, T3]}
         parentName="Pantry"
         projects={[T1, T2, T3]}
-        canNativeSpecs={false}
         onRemoved={onRemoved}
         onClose={onClose}
       />,
@@ -980,7 +939,7 @@ describe("Multi-thread parent RemoveProjectDialog export-before-remove", () => {
     });
     await flush();
 
-    expect(host.events).toEqual(["projectRemove:pantry", "projectRemove:pantry-billing"]);
+    expect(removals(host)).toEqual(["projectRemove:pantry", "projectRemove:pantry-billing"]);
     expect(onRemoved).toHaveBeenCalledWith(
       "Removed 1 of 3 threads. Billing was not removed: terminal busy",
       ["pantry"],

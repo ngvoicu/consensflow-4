@@ -18,8 +18,8 @@ impl BoardRuntime {
                 let project = self.board.project_lookup(caller, &self.project_folder(&dir)?)?;
                 Ok(BoardReply::Project { project: self.project_shown(&project, caller) })
             }
-            BoardCall::ProjectStart { dir, name, members, specs, sessions: _ } => {
-                self.project_start(running, &dir, name.as_deref(), members, specs)
+            BoardCall::ProjectStart { dir, name, members, sessions: _ } => {
+                self.project_start(running, &dir, name.as_deref(), members)
             }
             BoardCall::ProjectThreadStart { name, description, fork } => {
                 self.thread_start(running, &name, description.as_deref(), fork, changes)
@@ -50,19 +50,14 @@ impl BoardRuntime {
         dir: &str,
         name: Option<&str>,
         members: Vec<cf_proto::board::MemberSpec>,
-        specs: Option<cf_proto::SpecsOverride>,
     ) -> Result<BoardReply, BoardError> {
         let caller = &running.caller;
         let Prepared { prefetched, imports, .. } = &running.prepared;
-        if let Some(folder) = specs.as_ref().and_then(|s| s.folder.as_deref()).map(str::trim).filter(|s| !s.is_empty())
-        {
-            cf_proto::check_specs_folder(folder).map_err(refused)?;
-        }
         let dir = self.project_folder(dir)?;
         imports.check_dir(&dir)?;
         // Any board already in the folder is another one.
         let hires = self.checked_hires(&dir, None, members, prefetched)?;
-        let (mut project, added) = self.board.project_start_with_sessions(
+        let (project, added) = self.board.project_start_with_sessions(
             caller,
             &dir,
             name,
@@ -71,16 +66,6 @@ impl BoardRuntime {
             &hires.model_names,
             &imports.seats,
         )?;
-        if let Some(override_specs) = specs.filter(|s| !s.is_empty()) {
-            let (updated, _) = self.board.project_specs_set(
-                caller,
-                &project,
-                override_specs.on,
-                override_specs.folder.as_deref(),
-                override_specs.variant,
-            )?;
-            project = updated;
-        }
         let _ = self.register_project_incarnation(&project);
         self.touched_in_the_list(&project);
         let (chief_failed, not_started) = self.start_standing(&added, imports);

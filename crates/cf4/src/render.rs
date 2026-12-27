@@ -2039,14 +2039,6 @@ fn render(channel: Channel, reader: Reader, task_in_full: bool, reply: &BoardRep
             ),
         },
         BoardReply::RoleBrief { brief, .. } => format!("{}\n", brief.trim_end()),
-        BoardReply::SpecsSettings { settings } => {
-            let state = if settings.app.on { "on" } else { "off" };
-            format!(
-                "App default specs: {state} (folder: {}, variant: {})\n",
-                settings.applied.folder,
-                settings.applied.variant.as_str()
-            )
-        }
         // Every block; who was told, where a save told anyone. `cf4 rules set|clear` names its
         // block ([`reply_at`]) and `cf4 rules show <block>` shows one ([`global_rules`]).
         BoardReply::GlobalRules { settings, notified } => {
@@ -2082,25 +2074,11 @@ fn render(channel: Channel, reader: Reader, task_in_full: bool, reply: &BoardRep
         BoardReply::Members { members } => {
             members.iter().map(|member| format!("{} runs on {}.\n", member.name, runs_on(member))).collect()
         }
-        BoardReply::ProjectSpecs { project, effective } => {
-            let state = if effective.on { "on" } else { "off" };
-            format!(
-                "{}: specs {state} (folder: {}, variant: {}).\n",
-                project.slug,
-                effective.folder,
-                effective.variant.as_str()
-            )
-        }
         BoardReply::SpecsTree { tree } => {
             if !tree.exists {
                 return format!("Specs folder `{}` does not exist yet.\n", tree.folder);
             }
-            let mut out = format!(
-                "{}/ ({}, {})\n",
-                tree.folder,
-                if tree.effective.on { "on" } else { "off" },
-                tree.effective.variant.as_str()
-            );
+            let mut out = format!("{}/ ({})\n", tree.folder, if tree.effective.on { "on" } else { "off" });
             fn walk(out: &mut String, entries: &[cf_proto::SpecEntry], indent: usize) {
                 for entry in entries {
                     let pad = "  ".repeat(indent);

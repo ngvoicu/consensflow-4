@@ -43,8 +43,6 @@ export interface ComputerUseProps extends DesktopConnection {
   hostLabel: string;
   /** Whether the host is reached: connected, and its heartbeat not lost (`desktopReached`). */
   connected: boolean;
-  /** Whether the host knows Computer Use. */
-  supported: boolean;
   /** Whether the window is leaving this machine, and stops its desktop first: nothing is renewed on it meanwhile. */
   leaving?: boolean | undefined;
   /** Whether Computer Use is set to ConsensFlow on this host: its control is then there to enable it from. */
@@ -167,7 +165,6 @@ export function useComputerUse({
   requireConnectionGen,
   hostLabel,
   connected,
-  supported,
   leaving = false,
   computerUseConsensFlow,
   snapshot,
@@ -629,7 +626,7 @@ export function useComputerUse({
     }
   };
 
-  const shown = showsComputerUse({ supported, computerUseConsensFlow, snapshot });
+  const shown = showsComputerUse({ computerUseConsensFlow, snapshot });
   const state: ComputerUseState = ending ? "stopping" : computerUseState(snapshot, connected, confirmed);
   const recoveryNoteNow = recoveryNote !== null && recoveryNote.at === snapshotMark ? recoveryNote : null;
   const blocker: ComputerUseBlocker | null =

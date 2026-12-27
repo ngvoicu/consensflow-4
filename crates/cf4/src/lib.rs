@@ -13,7 +13,7 @@ use std::rc::Rc;
 use cf_base::env::Env;
 use cf_engine::text::BriefRole;
 use cf_host::{HelloOptions, HostClient, HostSession, LocalCliProxy, MachineRegistry, SshConfig};
-use cf_proto::{BoardCall, BoardCapability, BoardReply, HostEvent, HostIdRetry, HostRequest, HostResponse};
+use cf_proto::{BoardCall, BoardReply, HostEvent, HostIdRetry, HostRequest, HostResponse};
 
 mod args;
 mod browser_cmd;
@@ -286,83 +286,8 @@ impl std::fmt::Display for CallError {
 }
 
 /// Makes the line to the host anew, as it was first made: the local socket, or the saved remote
-/// machine, with what that host advertises at hello. Asked when the line closes under a durable
-/// call ([`Line::send`]).
-type Reconnect = Box<dyn Fn() -> Pin<Box<dyn Future<Output = Result<(HostClient, Vec<String>), CallError>>>>>;
-
-/// What a host advertises at hello, beyond its protocol; nothing from any other answer.
-fn capabilities_of(hello: &HostResponse) -> Vec<String> {
-    match hello {
-        HostResponse::Hello { capabilities, .. } => capabilities.clone(),
-        _ => Vec::new(),
-    }
-}
-
-/// A capability a call needs a host to advertise beyond its protocol, and what the person is
-/// told where the host on the line does not.
-struct Need {
-    capability: &'static str,
-    /// Before the call is sent: nothing was.
-    refused: &'static str,
-    /// When the host reached again, after a reply was lost, no longer advertises it: said after
-    /// what became of the first try.
-    refused_again: &'static str,
-}
-
-/// What capabilities a call needs a host to advertise beyond its protocol ([`BoardCall::policy`]).
-/// Each is verified before sending (for both read-only and durable calls) and again after reconnect
-/// before replay. `by_member`: a team member calls, not the person.
-fn needs_of(call: &BoardCall, by_member: bool) -> Vec<Need> {
-    call.policy().capabilities.of(by_member).iter().map(|capability| need_for(call, *capability)).collect()
-}
-
-/// What is said where the host on the line has not the `capability` that `call` needs.
-fn need_for(call: &BoardCall, capability: BoardCapability) -> Need {
-    let (refused, refused_again) = match capability {
-        BoardCapability::ProjectThreads => (
-            "this host does not support project threads (it is of a ConsensFlow from before them): nothing \
-             was sent. Update ConsensFlow and restart its host, then try again",
-            "it was reached again, but no longer supports project threads: nothing was sent again, \
-             and whether the first try was done is not known (see cf4 project list). Update \
-             ConsensFlow and restart its host before trying again",
-        ),
-        BoardCapability::ConsensusSearch => (
-            "this host does not search Consensus rounds (it is of a ConsensFlow from before that search): \
-             nothing was sent. List every round instead, or update ConsensFlow and restart its host",
-            "it was reached again, but no longer searches Consensus rounds: nothing was sent again. \
-             Update ConsensFlow and restart its host before trying again",
-        ),
-        BoardCapability::RoutineDraft if call.is_read_only() => (
-            "this host does not list routines for a Counsel (it is of a ConsensFlow from before that): \
-             nothing was sent. Update ConsensFlow and restart its host, then try again",
-            "it was reached again, but no longer lists routines for a Counsel: nothing was sent again. \
-             Update ConsensFlow and restart its host before trying again",
-        ),
-        BoardCapability::RoutineDraft => (
-            "this host does not take routine drafts (it is of a ConsensFlow from before them): nothing was \
-             sent. Update ConsensFlow and restart its host, then try again",
-            "it was reached again, but no longer takes routine drafts: nothing was sent again, and \
-             whether the first try was done is not known. Update ConsensFlow and restart its host \
-             before trying again",
-        ),
-        BoardCapability::Routines => (
-            "this host does not support routines (it is of a ConsensFlow from before them): nothing was \
-             sent. Update ConsensFlow and restart its host, then try again",
-            "it was reached again, but no longer supports routines: nothing was sent again, and \
-             whether the first try was done is not known. Update ConsensFlow and restart its host \
-             before trying again",
-        ),
-        BoardCapability::RoutineOnDemand => (
-            "this host does not take routines on demand (it is of a ConsensFlow from before them): \
-             nothing was sent. Give it days, times and a timezone, or update ConsensFlow and restart \
-             its host, then try again",
-            "it was reached again, but no longer takes routines on demand: nothing was sent again, \
-             and whether the first try was done is not known. Update ConsensFlow and restart its \
-             host before trying again",
-        ),
-    };
-    Need { capability: capability.word(), refused, refused_again }
-}
+/// machine. Asked when the line closes under a durable call ([`Line::send`]).
+type Reconnect = Box<dyn Fn() -> Pin<Box<dyn Future<Output = Result<HostClient, CallError>>>>>;
 
 /// Refuse owner-only operations before sending them to the host on either channel.
 fn persons_alone(call: &BoardCall) -> Option<&'static str> {
@@ -459,7 +384,7 @@ fn reconnect_local(socket: &Path, any: bool, subscribe_events: bool) -> Reconnec
             } else {
                 HostClient::connect_with(&socket, HelloOptions::local("cf4").with_events(subscribe_events)).await
             };
-            connected.map(|(client, hello)| (client, capabilities_of(&hello))).map_err(|e| {
+            connected.map(|(client, _)| client).map_err(|e| {
                 let (kind, what) = TransportKind::of(&e);
                 CallError::transport(kind, what)
             })
@@ -477,7 +402,7 @@ fn reconnect_remote(machine: RemoteMachine, subscribe_events: bool) -> Reconnect
             machine
                 .connect(subscribe_events)
                 .await
-                .map(|(client, hello)| (client, capabilities_of(&hello)))
+                .map(|(client, _)| client)
                 .map_err(|_| CallError::transport(TransportKind::Unavailable, "the saved machine could not be reached"))
         })
     })
@@ -494,9 +419,6 @@ struct Line {
     project: Option<String>,
     /// What the harness calls the agent's session, when this command was told where to look.
     session: Option<String>,
-    /// What the host on the line advertised at hello: as the line was made, then as it was made
-    /// anew. None where it was not looked at.
-    capabilities: RefCell<Vec<String>>,
     /// A team member's own MCP line's binding (`BC-04`): the link its connection was Ready as,
     /// none before; nothing goes to the board without it. `None` for every other line.
     bound: Option<member_mcp::Bound>,
@@ -512,15 +434,9 @@ impl Line {
             member: None,
             project: None,
             session: None,
-            capabilities: RefCell::new(Vec::new()),
             bound: None,
             waiting: Rc::default(),
         }
-    }
-
-    /// Whether the host on the line advertised `capability`.
-    fn can(&self, capability: &str) -> bool {
-        self.capabilities.borrow().iter().any(|advertised| advertised == capability)
     }
 
     /// The host's connection as it is now.
@@ -587,13 +503,6 @@ impl Line {
                 ));
             }
         }
-        let needs = match &request {
-            HostRequest::Board { call, member, .. } => needs_of(call, member.is_some()),
-            _ => Vec::new(),
-        };
-        if let Some(need) = needs.iter().find(|need| !self.can(need.capability)) {
-            return Err(CallError::transport(TransportKind::Unsupported, need.refused));
-        }
         // A durable call's first try may have been done with its reply lost: what the try after it
         // meets says nothing of that, so it is said to be not known.
         let durable = matches!(&request, HostRequest::Board { op_id: Some(_), .. });
@@ -609,9 +518,8 @@ impl Line {
         match (client.request(request).await, again) {
             (Err(cf_host::ClientError::Closed), Some((request, reconnect))) => {
                 let fresh = match reconnect().await {
-                    Ok((fresh, capabilities)) => {
+                    Ok(fresh) => {
                         check_host_identity_retry(&request, &client, &fresh)?;
-                        *self.capabilities.borrow_mut() = capabilities;
                         Rc::new(fresh)
                     }
                     // Of the kind it could not be reached again with, in fixed words.
@@ -637,13 +545,6 @@ impl Line {
                 };
                 if let Ok(mut kept) = self.client.try_borrow_mut() {
                     *kept = Rc::clone(&fresh);
-                }
-                // Reached again on a host that no longer takes it: not sent to it again.
-                if let Some(need) = needs.iter().find(|need| !self.can(need.capability)) {
-                    return Err(CallError::transport(
-                        TransportKind::Unsupported,
-                        format!("the host did not answer: {}; {}", cf_host::ClientError::Closed, need.refused_again),
-                    ));
                 }
                 match fresh.request(request).await {
                     // The board's genuine refusal answers this very call, of its `op_id` (`RM-04`):
@@ -757,7 +658,6 @@ fn run_project_add(
             is_consensus_coordinator: false,
             in_consensus: false,
         }],
-        specs: None,
     };
     if new_project {
         let Some(harness) = harness else {
@@ -1606,8 +1506,7 @@ pub fn run(
             );
             return 2;
         }
-        Ok((client, hello)) => Line {
-            capabilities: RefCell::new(capabilities_of(&hello)),
+        Ok((client, _)) => Line {
             member: env.text("CF4_MEMBER").map(str::to_owned),
             // A harness that names the agent's session in a variable of its own says which.
             session: session_from_env(env),

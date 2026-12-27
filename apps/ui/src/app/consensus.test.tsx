@@ -118,7 +118,7 @@ afterEach(() => {
   localStorage.clear();
 });
 
-type Shown = { counsels?: MemberView[]; consensus?: ConsensusView | null | undefined; project?: string; canSearch?: boolean };
+type Shown = { counsels?: MemberView[]; consensus?: ConsensusView | null | undefined; project?: string };
 type Answer = HostResponse | ((call: BoardCall) => HostResponse | Promise<HostResponse>);
 
 /** The column on a host that counts each terminal's attaches and detaches, and answers `answer` to a round's call. */
@@ -157,7 +157,6 @@ async function column(first: Shown = {}, answer: Answer = { kind: "ok" }) {
     counsels = GROUP,
     consensus,
     project = "p",
-    canSearch,
     reveal = null,
   }: Shown & {
     reveal?: { member: string; task: null; n: number } | null;
@@ -169,7 +168,6 @@ async function column(first: Shown = {}, answer: Answer = { kind: "ok" }) {
           project={project}
           counsels={counsels}
           consensus={consensus}
-          canSearchConsensus={canSearch}
           since={1}
           lit={null}
           collapsed={false}
@@ -642,14 +640,6 @@ describe("a project of many rounds", () => {
     const { page: drawn, pills } = await opened();
     expect(drawn.querySelector(".consensus-toggle")?.textContent).toContain("1000 rounds");
     expect(pills().map((one) => one.textContent)).toEqual(["#1000 active", ...[999, 998, 997, 996, 995, 994, 993, 992, 991].map((one) => `#${one} closed`)]);
-    act(() => root?.unmount());
-    document.body.replaceChildren();
-    localStorage.clear();
-
-    // A host from before the search brings every round, and no count.
-    const old = await opened({ consensus: { rounds: [closed(1), round({ number: 2 }), ...run(3, 30)] }, canSearch: false });
-    expect(old.page.querySelector(".consensus-toggle")?.textContent).toContain("30 rounds");
-    expect(old.pills().map((one) => Number.parseInt(one.textContent!.slice(1), 10))).toEqual([2, 30, 29, 28, 27, 26, 25, 24, 23, 22]);
   });
 
   it("offers no search for one round, and asks nothing where the row has every round until words are typed", async () => {
@@ -961,41 +951,14 @@ describe("a project of many rounds", () => {
     expect(pills().length).toBe(2);
   });
 
-  it("looks through the rounds it has on a host that cannot search: by number, and by every word of a round's texts", async () => {
-    const rounds = [
-      closed(1, { title: "Photos" }),
-      closed(2, { question: "Which ZONE counts?" }),
-      closed(3, { context: "zone of the household" }),
-      closed(4, { synthesis: "One zone each." }),
-      closed(5, { entries: [{ member: "c1", kind: "position", version: 1, body: "The zone of 1 phone.", createdAtMs: 1 }] }),
-      ...run(6, 40),
-    ];
-    const { openSearch, search, found, press, button, row, record, calls, panel } = await opened({ consensus: { rounds }, canSearch: false });
-    await openSearch();
-    expect(found()).toEqual(Array.from({ length: 10 }, (_, at) => 30 - at));
-    await press(button("Load older"));
-    expect(found().length).toBe(30);
-    await search("zone");
-    expect(found()).toEqual([5, 4, 3, 2]);
-    await search("zone household");
-    expect(found()).toEqual([3]);
-    await search("#4");
-    expect(found()).toEqual([4]);
-    await search("nothing says this");
-    expect(panel()).toContain("No round matches");
-    await search("photos");
-    await press(row(1));
-    expect(record()).toBe("1");
-    expect(calls).toEqual([]);
-  });
 });
 
 describe("the app", () => {
-  it.each([true, false])("gives the Counsel column the rounds of the board it shows, and has the host search them where it can (%s)", async (can) => {
+  it("gives the Counsel column the rounds of the board it shows, and has the host search them", async () => {
     const searched: BoardCall[] = [];
     localStorage.setItem("cf4.layout.col.counsel", "shown");
     const project = { slug: "p", name: "p", dir: "/p", description: null, paused: false };
-    const host = { hostId: "h", bootId: "b", os: "macos", arch: "aarch64", hostname: "box", homeDir: "/home/a", pathSep: "/", capabilities: can ? ["consensus-search"] : [] };
+    const host = { hostId: "h", bootId: "b", os: "macos", arch: "aarch64", hostname: "box", homeDir: "/home/a", pathSep: "/", capabilities: [] };
     const connected: LinkState = { kind: "connected", hostVersion: "test", since: 1, host };
     const link: Link = {
       state: () => connected,
@@ -1031,7 +994,6 @@ describe("the app", () => {
       input.dispatchEvent(new Event("input", { bubbles: true }));
     });
     await act(async () => input.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true })));
-    expect(searched).toEqual(can ? [{ call: "consensusSearch", query: "sync", limit: 20 }] : []);
-    expect(page.querySelectorAll(".consensus-found li").length).toBe(can ? 0 : 1);
+    expect(searched).toEqual([{ call: "consensusSearch", query: "sync", limit: 20 }]);
   });
 });

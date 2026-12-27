@@ -17,7 +17,7 @@ import { InboxDialog, StackDialog } from "./Dialogs";
 import { DescribeDialog, NewProjectDialog, ProjectSettingsDialog, RemoveProjectDialog, RenameDialog, MemberFields, RoleAndTier } from "./ProjectDialogs";
 import { HIRED_AS_ADVISOR_TIP } from "./projectForms";
 import { CounselColumn } from "./CounselColumn";
-import { ProjectMenu } from "./ProjectMenu";
+import { ProjectMenu, type ProjectMenuItem } from "./ProjectMenu";
 import { TerminalCard } from "./TerminalCard";
 import { TerminalsColumn } from "./TerminalsColumn";
 import { TaskDrawer } from "./TaskDrawer";
@@ -610,7 +610,7 @@ describe("what was written to the person", () => {
       { ...message("m-4", "question", "whose?"), to: "chief" },
     ];
     const page = drawn(
-      <InboxDialog bridge={bridge} shown={{ project: "p", reading: false, messages, problem: null }} canDismiss={() => true} onChanged={nothing} onClose={nothing} />,
+      <InboxDialog bridge={bridge} shown={{ project: "p", reading: false, messages, problem: null }} onChanged={nothing} onClose={nothing} />,
     );
     const strips = [...page.querySelectorAll(".strip")];
     expect(strips.map((strip) => strip.getAttribute("data-kind"))).toEqual(["question", "question", "note", "question"]);
@@ -632,16 +632,21 @@ describe("what was written to the person", () => {
 describe("a project's menu and its dialogs", () => {
   const project = { slug: "demo", name: "The demo", dir: "/work/demo", description: "what it is for", paused: false };
 
-  it("offers Rename, Description and Settings, as a menu named for the project", () => {
-    const page = drawn(<ProjectMenu name="The demo" at={{ x: 10, y: 20 }} onChoose={nothing} onClose={nothing} />);
+  it("offers the acts it is given, as a menu named for the project", () => {
+    const items: ProjectMenuItem[] = [
+      { action: "settings", label: "Thread settings…" },
+      { action: "close", label: "Close", separate: true },
+      { action: "remove", label: "Remove thread…", danger: true },
+    ];
+    const page = drawn(<ProjectMenu name="The demo" items={items} at={{ x: 10, y: 20 }} onChoose={nothing} onClose={nothing} />);
     const menu = page.querySelector("[role='menu']");
     expect(menu?.getAttribute("aria-label")).toBe("The demo");
-    expect(texts(page, "[role='menuitem']")).toEqual(["Rename…", "Description…", "Settings…", "Remove project…"]);
+    expect(texts(page, "[role='menuitem']")).toEqual(["Thread settings…", "Close", "Remove thread…"]);
   });
 
   it("opens Rename on the name the project has, which may not be left empty", () => {
     const page = drawn(<RenameDialog bridge={bridge} project={project} onSaid={nothing} onClose={nothing} />);
-    expect(text(page.querySelector("h2"))).toBe("Rename project");
+    expect(text(page.querySelector("h2"))).toBe("Rename thread");
     const field = page.querySelector("input");
     expect(field?.getAttribute("value")).toBe("The demo");
     expect(field?.hasAttribute("required")).toBe(true);
@@ -768,7 +773,7 @@ describe("a project's menu and its dialogs", () => {
     expect(page.querySelector("textarea")).toBeNull();
   });
 
-  it("confirms removing a project without touching its folder on disk and offers Remove project in settings", () => {
+  it("confirms removing a thread without touching its folder on disk and offers Remove thread in settings", () => {
     const page = drawn(
       <RemoveProjectDialog
         bridge={bridge}
@@ -777,14 +782,14 @@ describe("a project's menu and its dialogs", () => {
         onClose={nothing}
       />,
     );
-    expect(text(page.querySelector("h2"))).toBe("Remove project");
+    expect(text(page.querySelector("h2"))).toBe("Remove thread");
     expect(text(page.querySelector(".dialog-form"))).toContain("/work/demo");
     expect(text(page.querySelector(".dialog-form"))).toContain("will not be touched");
-    expect(texts(page, ".dialog-actions button")).toEqual(["Cancel", "Remove project"]);
+    expect(texts(page, ".dialog-actions button")).toEqual(["Cancel", "Remove thread"]);
 
     const settings = drawn(
       <ProjectSettingsDialog bridge={bridge} board={board([chief()])} onChanged={nothing} onRemove={nothing} onClose={nothing} />,
     );
-    expect(texts(settings, ".dialog-actions button")).toEqual(["Remove project…", "Close"]);
+    expect(texts(settings, ".dialog-actions button")).toEqual(["Remove thread…", "Close"]);
   });
 });

@@ -1733,7 +1733,6 @@ async fn oe07_host_enforced_blind_isolation_persistence_fresh_session_and_rechec
         BoardCall::TeamNews { told: None, compacted: false, role_given: false },
         BoardCall::ProjectLookup { dir: tmp.path().to_string_lossy().into_owned() },
         BoardCall::ProjectList,
-        BoardCall::SpecsGet,
         BoardCall::SpecsTree,
         BoardCall::SpecsFile { path: "README.md".to_owned() },
         BoardCall::GlobalRulesGet,

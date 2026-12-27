@@ -71,7 +71,6 @@ export function WorkspaceColumns({
           key={key}
           {...of}
           consensus={board.consensus}
-          canSearchConsensus={host.can.searchConsensus}
           lit={lit}
           onFocusColumn={() => layout.setFocusedColumn("counsel")}
           onLit={setLit}

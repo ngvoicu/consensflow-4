@@ -132,64 +132,16 @@ use crate::quota::QuotaStatusView;
 // `consensus_coordinator` block of `GlobalRules`; and the Default Counsel a new project's form
 // starts with (`BoardCall::DefaultCounselGet` / `DefaultCounselSet`).
 // 32: adds the Video Designer role (`MemberRole::Video`) and `HarnessView::can_generate_videos`.
-// Both peers must agree on the closed `MemberRole` enum.
+// Both peers must agree on the closed `MemberRole` enum. What was additive under the versions before,
+// each behind a capability of its own, is part of 32, and none of those capabilities is advertised: a
+// host says only what one of 32 may lack (`"member-mcp"`, off a local connection) and what is asked of
+// an older one (`"update-readiness"`). Removed the settings of the retired bundled Specmint:
+// `BoardCall::SpecsGet` / `SpecsSet` / `ProjectSpecsSet`, `BoardReply::SpecsSettings` / `ProjectSpecs`,
+// `specs` of `ProjectStart` and `ProjectView`, and `EffectiveSpecs::variant`.
 pub const PROTOCOL_VERSION: u32 = 32;
 pub const MIN_PROTOCOL_VERSION: u32 = 32;
-/// Only send quota requests to a host advertising this capability.
-pub const QUOTA_THRESHOLDS_CAPABILITY: &str = "quota-thresholds";
 /// Only send `MemberMcpBind` and `MemberMcpReady` to a host advertising this capability.
 pub const MEMBER_MCP_CAPABILITY: &str = "member-mcp";
-/// Only send `BoardCall::ProjectArchive` and `BoardCall::ProjectRestore` to a host advertising
-/// this capability: one from before does not know them.
-pub const PROJECT_ARCHIVE_CAPABILITY: &str = "project-archive";
-/// ProjectStart and MemberAdd accept existing session IDs for standing seats.
-pub const CONTINUE_SESSION_ID_CAPABILITY: &str = "continue-session-id";
-/// Only send `BoardCall::MemorySearch`, `BoardCall::MemorySave`, or optional `memory` on
-/// `TaskFinish` to a host advertising this capability.
-pub const PROJECT_MEMORY_CAPABILITY: &str = "project-memory";
-/// Only send non-blocking `checks` on `TaskNew` / `TaskEdit` or `blind: true` on `TaskNew`
-/// to a host advertising this capability.
-pub const TASK_CHECKS_CAPABILITY: &str = "task-checks";
-/// Only send non-empty `TaskNew::specs` to a host advertising this capability.
-pub const TASK_SPEC_LINKS_CAPABILITY: &str = "task-spec-links";
-/// Only send `HostCapabilitiesGet` / `HostCapabilitiesSet` / `HostCapabilitiesVerify` to a host
-/// advertising this capability (`BCU-07`, additive on Protocol 24).
-pub const HOST_CAPABILITIES_CAPABILITY: &str = "host-capabilities";
-/// Only send `BoardCall::BrowserRun` / `BrowserDiagnose` or `HostRequest::BrowserAuth*` /
-/// `BrowserViewer*` to a host advertising this capability (`BCU-08`, additive on Protocol 24).
-pub const BROWSER_USE_CAPABILITY: &str = "browser-use";
-/// Only send `BoardCall::NativeSpec*` calls to a host advertising this capability (`NS-01..04`,
-/// additive on Protocol 24).
-pub const NATIVE_SPECS_CAPABILITY: &str = "native-specs";
-/// Only send `BoardCall::DesktopRun` / `DesktopStatus` / `DesktopDone` or person-only desktop
-/// supervision/control requests to a host advertising this capability (`BCU-09`, Protocol 25).
-pub const COMPUTER_USE_CAPABILITY: &str = "computer-use";
-/// Only send extended `DesktopOp` variants (`Find`, `FocusWindow`, `FocusControl`, `PressKey`,
-/// `Hotkey`, `Screenshot`, `Pointer`) or extended `InspectWindow` fields (`root_handle`,
-/// `surface`) to a host advertising this capability alongside [`COMPUTER_USE_CAPABILITY`]
-/// (`T-1929`, additive on Protocol 26).
-pub const COMPUTER_USE_EXTENDED_CAPABILITY: &str = "computer-use-v2";
-/// The host has the Counsel Consensus Group: `BoardCall::Consensus*`, `MemberConsensusSet`, the
-/// consensus marks of `MemberAdd` and `ProjectStart`, and the Default Counsel (Protocol 31).
-pub const CONSENSUS_GROUP_CAPABILITY: &str = "consensus-group";
-/// The host finds Consensus rounds (`BoardCall::ConsensusSearch`), and a board holds only the last
-/// of them (`ConsensusView::total_rounds`; additive on Protocol 31).
-pub const CONSENSUS_SEARCH_CAPABILITY: &str = "consensus-search";
-/// The host has Project Routines (`crate::routines`): only send `BoardCall::Routine*` to one that
-/// advertises this. With it come `ProjectView::closed` and `BoardView::routines_attention`
-/// (additive on Protocol 31).
-pub const ROUTINES_CAPABILITY: &str = "routines";
-/// A Counsel may list a project's routines and draft one for the person: only send
-/// `BoardCall::RoutineDraft`, or a member's `BoardCall::RoutineList`, to a host that advertises this
-/// (additive on Protocol 31).
-pub const ROUTINE_DRAFT_CAPABILITY: &str = "routine-draft";
-/// The host takes a routine with no schedule, which only the person runs
-/// (`RoutineSchedule::is_on_demand`): only send a `BoardCall::RoutineSave` or `BoardCall::RoutineDraft`
-/// of one to a host that advertises this (additive on Protocol 31).
-pub const ROUTINE_ON_DEMAND_CAPABILITY: &str = "routine-on-demand";
-/// The host has project threads (`ProjectView::workspace`): only send `BoardCall::ProjectThreadStart`,
-/// or a `BoardCall::ProjectRename` of a workspace, to one that advertises this (additive on Protocol 31).
-pub const PROJECT_THREADS_CAPABILITY: &str = "project-threads";
 /// Hard ceiling on a single client request or chunked replay wire frame (1 MiB, `RM-01`/`RM-02`).
 pub const MAX_FRAME_BYTES: usize = 1024 * 1024;
 /// Maximum raw byte payload inside a single `PaneAttached` / `PaneReplayChunk` replay frame (256 KiB).
@@ -527,10 +479,10 @@ pub enum HostRequest {
         scope_key: Option<String>,
     },
     /// Reads per-host Browser Use / Computer Use settings and 6-harness status rows (`BCU-07`).
-    /// Person-only, additive on Protocol 24 (`"host-capabilities"`).
+    /// Person-only.
     HostCapabilitiesGet,
     /// Updates per-host Browser Use / Computer Use settings (`BCU-07`).
-    /// Person-only, additive on Protocol 24 (`"host-capabilities"`).
+    /// Person-only.
     HostCapabilitiesSet {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         #[ts(optional)]
@@ -540,21 +492,21 @@ pub enum HostRequest {
         computer_use: Option<CapabilityMode>,
     },
     /// Runs local zero-cost per-host capability verification probes (`BCU-07`).
-    /// Person-only, additive on Protocol 24 (`"host-capabilities"`).
+    /// Person-only.
     HostCapabilitiesVerify,
     /// Provisions ConsensFlow's pinned host-private `playwright-core` runtime and revision-matched
     /// Chrome for Testing binary on this host, invalidates cached capability probes, runs a
     /// disposable self-test, and returns the refreshed [`HostCapabilitiesView`] (`m-5361`).
-    /// Person-only, refused on `LocalCliProxy`, additive on Protocol 24 (`"host-capabilities"`).
+    /// Person-only, refused on `LocalCliProxy`.
     HostBrowserProvision,
     /// Reads the host-shared authenticated CF4 browser handover session state (`BCU-08`).
-    /// Person-only, additive on Protocol 24 (`"browser-use"`).
+    /// Person-only.
     BrowserAuthStatus,
     /// Opens the host-shared CF4-managed persistent browser for manual owner sign-in (`BCU-08`,
     /// `m-6131`). When `focus_if_open` is `true` (`Show browser`), brings an already-open manual
     /// sign-in browser for the same sign-in to the front without restarting or discarding
     /// in-progress input, and refuses to interrupt an active sign-in for a different origin.
-    /// Person-only, additive on Protocol 24 (`"browser-use"`).
+    /// Person-only.
     BrowserAuthOpen {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         #[ts(optional)]
@@ -564,13 +516,13 @@ pub enum HostRequest {
         focus_if_open: bool,
     },
     /// Confirms owner sign-in completion and resumes agent access to the host-shared session (`BCU-08`).
-    /// Person-only, additive on Protocol 24 (`"browser-use"`).
+    /// Person-only.
     BrowserAuthResume,
     /// Immediately fences and stops active authenticated browser sessions on this host (`BCU-08`).
-    /// Person-only, additive on Protocol 24 (`"browser-use"`).
+    /// Person-only.
     BrowserAuthStop,
     /// Stops active sessions and wipes the host-shared local persistent browser profile (`BCU-08`).
-    /// Person-only, additive on Protocol 24 (`"browser-use"`).
+    /// Person-only.
     BrowserAuthClear,
     /// Dismisses a pending agent-requested sign-in handover on this host (`m-5611`), returning
     /// `HostResponse::BrowserAuth { session }`. Person-only and refused on `LocalCliProxy`.
@@ -578,7 +530,7 @@ pub enum HostRequest {
         request_id: String,
     },
     /// Starts an authenticated interactive viewer of a headless host's CF4 browser (`BCU-08`).
-    /// Person-only, additive on Protocol 24 (`"browser-use"`).
+    /// Person-only.
     BrowserViewerStart {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         #[ts(optional)]
@@ -588,13 +540,13 @@ pub enum HostRequest {
         rows: Option<u16>,
     },
     /// Delivers owner input to an active interactive remote browser viewer (`BCU-08`).
-    /// Person-only, additive on Protocol 24 (`"browser-use"`).
+    /// Person-only.
     BrowserViewerInput {
         viewer_id: String,
         event: BrowserViewerInputEvent,
     },
     /// Stops an active interactive remote browser viewer (`BCU-08`).
-    /// Person-only, additive on Protocol 24 (`"browser-use"`).
+    /// Person-only.
     BrowserViewerStop {
         viewer_id: String,
     },
@@ -824,9 +776,7 @@ pub enum HostEvent {
 mod tests {
     use super::{
         negotiate_protocol, HostErrorCode, HostRequest, HostResponse, MemberRole, SessionMode, UpdateBlocker,
-        CONSENSUS_GROUP_CAPABILITY, CONSENSUS_SEARCH_CAPABILITY, MEMBER_MCP_CAPABILITY, MIN_PROTOCOL_VERSION,
-        PROJECT_THREADS_CAPABILITY, PROTOCOL_VERSION, ROUTINES_CAPABILITY, ROUTINE_DRAFT_CAPABILITY,
-        ROUTINE_ON_DEMAND_CAPABILITY,
+        MEMBER_MCP_CAPABILITY, MIN_PROTOCOL_VERSION, PROTOCOL_VERSION,
     };
 
     /// The window's pages say the wire's version in one place of their own; it is this one.
@@ -902,10 +852,9 @@ mod tests {
 
     #[test]
     fn quota_frames_round_trip_with_percent_used_and_optional_fields() {
-        use super::{HostEvent, QuotaStatusView, QUOTA_THRESHOLDS_CAPABILITY};
+        use super::{HostEvent, QuotaStatusView};
         use serde_json::{from_value, json, to_value};
 
-        assert_eq!(QUOTA_THRESHOLDS_CAPABILITY, "quota-thresholds");
         for (request, wire) in [
             (HostRequest::QuotaStatusGet, json!({"op":"quotaStatusGet"})),
             (
@@ -1050,10 +999,7 @@ mod tests {
 
     #[test]
     fn alpha35_capabilities_browser_and_native_specs_wire_round_trips() {
-        use super::{
-            HostEvent, BROWSER_USE_CAPABILITY, COMPUTER_USE_CAPABILITY, COMPUTER_USE_EXTENDED_CAPABILITY,
-            HOST_CAPABILITIES_CAPABILITY, NATIVE_SPECS_CAPABILITY,
-        };
+        use super::HostEvent;
         use crate::capabilities::{
             BrowserAuthSessionView, BrowserAuthState, BrowserRuntimeState, BrowserRuntimeStatusView,
             BrowserViewerInputEvent, BrowserViewerView, CapabilityMode, HostCapabilitiesSettings, HostCapabilitiesView,
@@ -1063,17 +1009,6 @@ mod tests {
         use crate::lease::{DesktopLeaseSnapshot, DesktopLeaseState};
 
         assert_eq!((MIN_PROTOCOL_VERSION, PROTOCOL_VERSION), (32, 32));
-        assert_eq!(HOST_CAPABILITIES_CAPABILITY, "host-capabilities");
-        assert_eq!(BROWSER_USE_CAPABILITY, "browser-use");
-        assert_eq!(NATIVE_SPECS_CAPABILITY, "native-specs");
-        assert_eq!(COMPUTER_USE_CAPABILITY, "computer-use");
-        assert_eq!(COMPUTER_USE_EXTENDED_CAPABILITY, "computer-use-v2");
-        assert_eq!(CONSENSUS_GROUP_CAPABILITY, "consensus-group");
-        assert_eq!(CONSENSUS_SEARCH_CAPABILITY, "consensus-search");
-        assert_eq!(ROUTINES_CAPABILITY, "routines");
-        assert_eq!(ROUTINE_DRAFT_CAPABILITY, "routine-draft");
-        assert_eq!(ROUTINE_ON_DEMAND_CAPABILITY, "routine-on-demand");
-        assert_eq!(PROJECT_THREADS_CAPABILITY, "project-threads");
 
         // Legacy unauthenticated DesktopLeaseAcquire / Renew / Release and DesktopLeaseGranted are retired.
         for retired in [

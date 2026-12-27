@@ -561,15 +561,6 @@ describe("BrowserAuthPanel", () => {
     expect(page.querySelector('[role="alert"]')?.textContent).toBe("the host is not connected");
   });
 
-  it("asks a host too old for the CF4 browser nothing, and says why", async () => {
-    const host = browserHost();
-    const page = await mount(<BrowserAuthPanel bridge={host.bridge} hostLabel="Old Box" supported={false} />);
-    expect(page.textContent).toContain("The host on Old Box is too old for the CF4 browser. Update it, then open this again.");
-    expect(page.querySelector(".browser-host")?.textContent).toBe("Host: Old Box");
-    expect(page.querySelectorAll("button, input")).toHaveLength(0);
-    expect(host.sent).toEqual([]);
-  });
-
   it("reads another host bridge's browser when swapped, and drops what was said of the first", async () => {
     const host1 = browserHost({ state: "authenticated" });
     const host2 = browserHost({ state: "stopped" });
@@ -765,31 +756,25 @@ describe("BrowserAuthDialog", () => {
   };
   const hostSaid = (page: ParentNode) => page.querySelector(".browser-auth .browser-host")?.textContent;
 
-  it("asks the host whether it has a screen, where it can say and whoever drew it was not told", async () => {
+  it("asks the host whether it has a screen, where whoever drew it was not told", async () => {
     const host = screenHost(true);
-    const page = await mount(<BrowserAuthDialog bridge={host.bridge} hostLabel="Linux Box" supported canCapabilities onClose={() => undefined} />);
+    const page = await mount(<BrowserAuthDialog bridge={host.bridge} hostLabel="Linux Box" onClose={() => undefined} />);
     expect(page.querySelector("dialog h2")?.textContent).toBe("CF4 browser");
     expect(host.asked()).toBe(1);
     expect(hostSaid(page)).toBe("Host: Linux Box (no screen)");
   });
 
-  it("does not ask where it was told, or where the host cannot say: a screen is then taken for granted", async () => {
+  it("does not ask where it was told", async () => {
     const told = screenHost(false);
-    const page = await mount(<BrowserAuthDialog bridge={told.bridge} hostLabel="Linux Box" supported canCapabilities isHeadless onClose={() => undefined} />);
+    const page = await mount(<BrowserAuthDialog bridge={told.bridge} hostLabel="Linux Box" isHeadless onClose={() => undefined} />);
     expect(told.asked()).toBe(0);
     expect(hostSaid(page)).toBe("Host: Linux Box (no screen)");
-    act(() => root?.unmount());
-    document.body.replaceChildren();
-    const mute = screenHost(true);
-    const other = await mount(<BrowserAuthDialog bridge={mute.bridge} hostLabel="Linux Box" supported onClose={() => undefined} />);
-    expect(mute.asked()).toBe(0);
-    expect(hostSaid(other)).toBe("Host: Linux Box");
   });
 
   it("closes cleanly when Close is pressed and reads status for manual profile maintenance", async () => {
     const host = screenHost(false);
     let closed = 0;
-    const page = await mount(<BrowserAuthDialog bridge={host.bridge} hostLabel="Local" supported isHeadless={false} onClose={() => (closed += 1)} />);
+    const page = await mount(<BrowserAuthDialog bridge={host.bridge} hostLabel="Local" isHeadless={false} onClose={() => (closed += 1)} />);
     expect(host.sent).toEqual([{ op: "browserAuthStatus" }]);
     expect(urlOf(page)?.value).toBe("");
     await press(button(page.querySelector(".browser-dialog-head") as HTMLElement, "Close"));

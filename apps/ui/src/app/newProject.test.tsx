@@ -325,7 +325,7 @@ describe("the folder picker over the New project form (B2)", () => {
     const page = document.createElement("div");
     document.body.append(page);
     root = createRoot(page);
-    const host = { hostId: "h", bootId: "b", os: "linux", arch: "x86_64", hostname: "box", homeDir: "/home/a", pathSep: "/", capabilities: ["fs-browse"] };
+    const host = { hostId: "h", bootId: "b", os: "linux", arch: "x86_64", hostname: "box", homeDir: "/home/a", pathSep: "/", capabilities: [] };
     await act(async () => root?.render(<NewProjectDialog bridge={browsing} host={host} isRemote onStarted={() => undefined} onClose={() => undefined} />));
     set(field(page, "directory"), "/work/p");
     set(field(page, "Harness for the Chief"), "pi");
@@ -497,7 +497,7 @@ describe("optional Session ID on New Project across all 6 harnesses", () => {
     return { recorded, sixBridge };
   }
 
-  const hostWith = (hostId: string, capabilities: string[]) => ({
+  const hostNamed = (hostId: string) => ({
     hostId,
     bootId: "boot-1",
     os: "macos",
@@ -505,7 +505,7 @@ describe("optional Session ID on New Project across all 6 harnesses", () => {
     hostname: hostId,
     homeDir: "/Users/me",
     pathSep: "/",
-    capabilities,
+    capabilities: ["update-readiness", "member-mcp"],
   });
 
   const blur = (el: HTMLElement) => {
@@ -524,7 +524,7 @@ describe("optional Session ID on New Project across all 6 harnesses", () => {
       root?.render(
         <NewProjectDialog
           bridge={sixBridge}
-          host={hostWith("host-a", ["continue-session-id"])}
+          host={hostNamed("host-a")}
           onStarted={() => undefined}
           onClose={() => undefined}
         />,
@@ -592,11 +592,10 @@ describe("optional Session ID on New Project across all 6 harnesses", () => {
     expect(started && "sessions" in started).toBe(false);
   });
 
-  it("resets Session IDs on Counsel removal and host switch, preserves across same-host reconnect, and hides on older hosts", async () => {
+  it("resets Session IDs on Counsel removal and host switch, and preserves them across a same-host reconnect", async () => {
     const { sixBridge } = makeSixHarnessHost();
-    const hostA = hostWith("host-a", ["continue-session-id"]);
-    const hostB = hostWith("host-b", ["continue-session-id"]);
-    const olderHost = hostWith("host-old", ["fs-browse"]);
+    const hostA = hostNamed("host-a");
+    const hostB = hostNamed("host-b");
     const page = document.createElement("div");
     document.body.append(page);
     root = createRoot(page);
@@ -635,12 +634,6 @@ describe("optional Session ID on New Project across all 6 harnesses", () => {
     );
     expect((field(page, "Session ID for the Chief") as HTMLInputElement).value).toBe("");
     expect((field(page, "Session ID for Counsel 1") as HTMLInputElement).value).toBe("");
-
-    // Older host without continue-session-id hides the Session ID input.
-    await act(async () =>
-      root?.render(<NewProjectDialog bridge={sixBridge} host={olderHost} onStarted={() => undefined} onClose={() => undefined} />),
-    );
-    expect(page.querySelector('[aria-label^="Session ID for"]')).toBeNull();
   });
 
   it("defers syntax feedback until blur/submit and surfaces host validation refusals cleanly without clearing the form", async () => {

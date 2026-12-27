@@ -2631,8 +2631,7 @@ exit 1
             "host",
             "boot",
         ));
-        let (client, hello) = client.await.unwrap().unwrap();
-        assert!(hello.capabilities.iter().any(|s| s == cf_proto::QUOTA_THRESHOLDS_CAPABILITY));
+        let (client, _) = client.await.unwrap().unwrap();
         let get = HostRequest::QuotaStatusGet;
         let set = HostRequest::QuotaThresholdSet { scope_key: DEFAULT.into(), enabled: true, threshold_pct: 90 };
         let refresh = HostRequest::QuotaRefresh { scope_key: None };

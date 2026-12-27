@@ -143,12 +143,11 @@ export function BoardPage({ bridge, board, actions, sessionScope }: { bridge: Br
  * that no member is started until the person says so. Resume leaves stopped members and
  * terminals held for inspection alone. Say here which members could not start.
  *
- * One that is paused and not closed still runs its routines, on a host that has them (only that
- * one counts them for the board): Close, offered beside Resume, ends what they started.
+ * One that is paused and not closed still runs its routines: Close, offered beside Resume, ends
+ * what they started.
  *
  * An archived project is paused too, and is restored before it is resumed: its one act here is
- * Restore, which returns it to closed and starts no terminal. The host refuses its Resume. Where
- * the window knows of no host that archives (an older one, or none connected), Restore is not offered.
+ * Restore, which returns it to closed and starts no terminal. The host refuses its Resume.
  *
  * `acts` are the window's, shared with the project's card: an act under way from either is under
  * way here, and is not asked for twice. Drawn alone, the board has its own, of the one host it knows.
@@ -156,7 +155,7 @@ export function BoardPage({ bridge, board, actions, sessionScope }: { bridge: Br
 export function Paused({ bridge, board, acts, onChanged }: { bridge: Bridge; board: BoardView; acts?: ProjectActs | undefined; onChanged: () => void }) {
   const [problem, setProblem] = useState<string | null>(null);
   const own = useProjectActs(bridge, "");
-  const { canArchive, pending, run } = acts ?? own;
+  const { pending, run } = acts ?? own;
   const { slug } = board.project;
   const archived = Boolean(board.project.archived);
   const closed = Boolean(board.project.closed);
@@ -208,13 +207,11 @@ export function Paused({ bridge, board, acts, onChanged }: { bridge: Bridge; boa
         <h2 className="paused-name">{name}</h2>
         <span className="paused-words">
           {archived
-            ? canArchive
-              ? "Kept whole, and no terminals run. Restore returns it to Closed without starting any; resume it from there."
-              : "Kept whole, and no terminals run. Restore is not available on this host now."
+            ? "Kept whole, and no terminals run. Restore returns it to Closed without starting any; resume it from there."
             : `${now} ${resumed}`}
         </span>
         {/* Its own button for each act: a second press meant for Restore never lands on Resume. */}
-        {[...(runsRoutines ? (["close"] as const) : []), ...(!archived || canArchive ? [mine] : [])].map((one) => (
+        {[...(runsRoutines ? (["close"] as const) : []), mine].map((one) => (
           <button
             key={one}
             type="button"
@@ -266,7 +263,6 @@ type Reviews = Map<string, ReturnType<typeof newReview>>;
 export interface ApprovalReviews {
   drafts: Reviews;
   connected: () => boolean;
-  expectsRevision: boolean;
 }
 
 /** Retain unsent edits in this window only, across dialog closes, project visits and
@@ -297,7 +293,6 @@ export function useApprovalReviews(link: Link, scope: string, connection: LinkSt
   }
   return {
     drafts: next.projects.get(board?.project.slug ?? "") ?? new Map(),
-    expectsRevision: connection.kind === "connected" && connection.host?.capabilities?.includes("message-revise") === true,
     connected: () => {
       const live = link.state();
       return !blocked && !next.stale && connection.kind === "connected" && live.kind === "connected" &&
@@ -333,7 +328,8 @@ export function PendingApprovalStrip({
   // A refusal or an uncertain result needs a fresh review even if the host still
   // reports the same revision. Never infer the outcome from the wording of an error.
   const needsReview = revised || problem !== null;
-  const missingRevision = message.revision === undefined && (review.first.revision !== undefined || approvals?.expectsRevision);
+  // Every draft held for the person has one; without it there is nothing to bind an approval to.
+  const missingRevision = message.revision === undefined;
   const dirty = edit !== null;
   const draft = edit ?? message.body;
   const chosen = choice && sameVersion(choice.version, message) ? choice.use : null;
@@ -341,13 +337,13 @@ export function PendingApprovalStrip({
   const busy = action !== null;
   const connected = () => !approvals || approvals.connected();
   const canSend = !missingRevision && selected !== null && (selected !== "edit" || draft.trim() !== "");
-  const revision = message.revision === undefined ? "the draft" : `revision ${message.revision}`;
+  const revision = `revision ${message.revision}`;
 
   const decide = async (decision: "approve" | "decline") => {
     if (!bridge || busy || review.snapshot() !== state || !connected() || (decision === "approve" && !canSend)) return;
     review.update({ action: decision });
-    // Bind both approval paths to the snapshot shown here, including revision zero. Only
-    // pre-revision hosts omit the field. Never retry a refusal with a newer version.
+    // Bind both approval paths to the snapshot shown here, including revision zero. Never
+    // retry a refusal with a newer version.
     const answer = await ask(bridge, project, decision === "decline"
       ? { call: "messageDecline", message_id: message.id }
       : {

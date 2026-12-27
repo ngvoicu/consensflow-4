@@ -137,7 +137,7 @@ fn a_thread_is_asked_for_by_name_and_forked_only_when_said() {
     );
     assert_eq!(parsed(&["project", "thread", "--fork"]).unwrap_err(), "the thread's name is missing");
     assert!(parsed(&["project", "thread", "Billing", "--workspace"]).is_err());
-    // A plain rename is the thread's own, and goes to an older host as it always did.
+    // A plain rename is the thread's own.
     assert_eq!(parsed(&["project", "rename"]).unwrap_err(), "the thread's name is missing");
     assert_eq!(
         serde_json::to_value(call(&["project", "rename", "Site"])).unwrap(),
@@ -2498,5 +2498,14 @@ fn desktop_commands_and_their_aliases_parse_alike_and_never_echo_inputs() {
     }
     for word in ["pointer", "hotkey", "press-key", "set-text", "--to-x", "--surface"] {
         assert!(!usage.contains(word), "USAGE says {word}");
+    }
+}
+
+/// The files of the specs folder are listed; its settings have no command.
+#[test]
+fn the_specs_folder_is_listed_and_not_set() {
+    assert_eq!(call(&["specs", "tree"]), BoardCall::SpecsTree);
+    for gone in [&["specs"][..], &["specs", "set", "--on"], &["project", "specs", "--on"]] {
+        assert!(parsed(gone).is_err(), "{gone:?}");
     }
 }

@@ -1,28 +1,24 @@
 // Group projects by activity, splitting archived threads into the Archived section.
-// Hosts without project-threads keep the flat list.
 
-import { type HTMLAttributes, type ReactNode, type RefObject, useId } from "react";
+import { type HTMLAttributes, type RefObject, useId } from "react";
 import type { BoardView } from "../bindings/BoardView";
 import type { ProjectView } from "../bindings/ProjectView";
 import { FoldButton, Icon, ICONS, IconButton, Problem } from "./parts";
 import { PROJECT_ACTS, type ProjectAct } from "./projectActs";
 import {
   groupOfParent,
-  groupProjects,
   isMenuKey,
   parentLabel,
-  parentPeersInFolder,
   type ParentProject,
   parentsOf,
   projectGroup,
-  type ProjectGroups,
+  type ProjectGroup,
   projectSaid,
   selectParentThreads,
   threadLabel,
   threadName,
 } from "./projectForms";
 
-type Group = keyof ProjectGroups;
 type ThreadDotState = "waiting" | "active" | "paused" | "closed" | "archived";
 export type ParentButton = "toggle" | "select" | "add";
 
@@ -54,7 +50,7 @@ export function tipSide(button: { top: number; bottom: number }, list: { top: nu
 }
 
 /**
- * Says on a card's tools (and parent head `+`) which side their tips open on (`tipSide`), for the
+ * Says on a row's tools (and parent head `+`) which side their tips open on (`tipSide`), for the
  * items of `list` in `within`: one item, or the whole list. The tips themselves are the style
  * sheet's, on hover and keyboard focus.
  */
@@ -73,33 +69,32 @@ function placeTips(list: HTMLElement, within: Element | null = list) {
   }
 }
 
-/** The card or parent head an event in the list came from, if it came from one. */
+/** The thread row or parent head an event in the list came from, if it came from one. */
 const cardOf = (target: EventTarget) => (target as Element).closest(".project, .project-parent-head");
 
 /**
- * The acts on a card or thread row, by its project's group. A paused project may still run
- * routines, so it is closed first, which ends what they started, and archived or deleted from
- * there. An archived project is restored (to Closed) before it is resumed, so it has no Resume; a
- * host that archives nothing offers neither Archive nor Restore.
+ * The acts on a thread row, by its thread's group. A paused thread may still run routines, so it
+ * is closed first, which ends what they started, and archived or deleted from there. An archived
+ * thread is restored (to Closed) before it is resumed, so it has no Resume.
  */
-function actsOf(group: Group, canArchive: boolean): ProjectAct[] {
+function actsOf(group: ProjectGroup): ProjectAct[] {
   switch (group) {
     case "active":
       return ["close"];
     case "paused":
       return ["close", "resume"];
     case "closed":
-      return canArchive ? ["archive", "resume"] : ["resume"];
+      return ["archive", "resume"];
     case "archived":
-      return canArchive ? ["restore"] : [];
+      return ["restore"];
   }
 }
 
 /** Unread inbox count for a project, reading live from `board` when that project's board is loaded. */
-function liveInboxCount(one: ProjectView, board: BoardView | null, tellsClosed: boolean): number {
+function liveInboxCount(one: ProjectView, board: BoardView | null): number {
   const live = board !== null && board.project.slug === one.slug ? board : null;
   const view = live ? live.project : one;
-  const group = projectGroup(view, tellsClosed);
+  const group = projectGroup(view);
   if (group !== "active" && group !== "paused") {
     return 0;
   }
@@ -116,42 +111,43 @@ function StatusDot({ state, count = 0 }: { state: ThreadDotState; count?: number
   );
 }
 
-interface RowProps {
-  one: ProjectView;
-  group: Group;
-  /** Its name where it is acted on: with its slug where it shares its folder. */
-  said: string;
-  shared: boolean;
-  current: boolean;
-  /** The act under way on its project, if any, asked for here or over its board: none of its acts can be pressed meanwhile. */
-  busy: ProjectAct | null;
-  canArchive: boolean;
-  onSelect: () => void;
-  onMenu: (x: number, y: number) => void;
-  onAct: (act: ProjectAct) => void;
-  onRemove: () => void;
-}
-
-/** Both legacy cards and thread rows use the same keyboard, selection and action controls. */
-function ProjectRow({
+/** One thread under its parent project: chosen, acted on, and opened to its menu, by pointer or keyboard. */
+function ThreadRow({
   one,
+  all,
   group,
-  said,
   shared,
   current,
   busy,
-  canArchive,
+  inboxCount,
   onSelect,
   onMenu,
   onAct,
   onRemove,
-  state,
-  children,
-}: RowProps & { state?: ThreadDotState; children?: ReactNode }) {
-  const acts = actsOf(group, canArchive);
+}: {
+  one: ProjectView;
+  all: readonly ProjectView[];
+  group: ProjectGroup;
+  shared: boolean;
+  current: boolean;
+  /** The act under way on its thread, if any, asked for here or over its board: none of its acts can be pressed meanwhile. */
+  busy: ProjectAct | null;
+  inboxCount: number;
+  onSelect: () => void;
+  onMenu: (x: number, y: number) => void;
+  onAct: (act: ProjectAct) => void;
+  onRemove: () => void;
+}) {
+  const state: ThreadDotState = inboxCount > 0 ? "waiting" : group;
+  const source = one.forkedFrom ? all.find((candidate) => candidate.slug === one.forkedFrom) : undefined;
+  const label = threadLabel(all, one);
+  const duplicate = label !== threadName(one);
+  const subline = one.description || (one.forkedFrom ? `Forked from ${source ? threadLabel(all, source) : one.forkedFrom}` : null);
+  // Its name where it is acted on: with its slug where it shares its folder.
+  const said = projectSaid(all, one);
   return (
     <li
-      className={state ? "project project-thread" : "project"}
+      className="project"
       data-state={state}
       data-slug={one.slug}
       data-current={current ? "true" : undefined}
@@ -162,7 +158,7 @@ function ProjectRow({
     >
       <button
         type="button"
-        className={state ? "project-select project-thread-select" : "project-select"}
+        className="project-select"
         title={shared ? `${one.slug} · ${one.dir}` : one.dir}
         aria-current={current ? "true" : undefined}
         aria-haspopup="menu"
@@ -175,61 +171,39 @@ function ProjectRow({
           }
         }}
       >
-        {children ?? (
-          <>
-            <span className="project-name">{one.name}</span>
-            {one.description ? <span className="project-description">{one.description}</span> : null}
-            {shared ? <span className="project-shared">{one.slug} · shared folder</span> : null}
-          </>
-        )}
+        <span className="project-thread-line">
+          <StatusDot state={state} count={inboxCount} />
+          {one.workspace ? <span className="visually-hidden">{one.workspace.name} / </span> : null}
+          <span className="project-thread-name" data-duplicate={duplicate || undefined}>{label}</span>
+          {shared && !duplicate ? <span className="visually-hidden"> ({one.slug})</span> : null}
+          {inboxCount > 0 ? <span className="project-thread-count" aria-hidden="true">{inboxCount}</span> : null}
+        </span>
+        {subline ? <span className="project-thread-sub" title={subline}>{subline}</span> : null}
       </button>
-      {group === "closed" || acts.length > 0 ? (
-        <div className={state ? "project-tools project-thread-tools" : "project-tools"} data-busy={busy !== null ? "true" : undefined}>
-          {group === "closed" ? (
-            <IconButton
-              className="project-action-delete"
-              paths={ICONS.remove}
-              tip="Delete"
-              label={`Delete ${said}`}
-              disabled={busy !== null}
-              onClick={onRemove}
-            />
-          ) : null}
-          {acts.map((act) => (
-            <IconButton
-              key={act}
-              paths={ICONS[act]}
-              tip={busy === act ? PROJECT_ACTS[act].doing : PROJECT_ACTS[act].name}
-              label={`${PROJECT_ACTS[act].name} ${said}`}
-              busy={busy === act}
-              disabled={busy !== null}
-              onClick={() => onAct(act)}
-            />
-          ))}
-        </div>
-      ) : null}
+      <div className="project-tools" data-busy={busy !== null ? "true" : undefined}>
+        {group === "closed" ? (
+          <IconButton
+            className="project-action-delete"
+            paths={ICONS.remove}
+            tip="Delete"
+            label={`Delete ${said}`}
+            disabled={busy !== null}
+            onClick={onRemove}
+          />
+        ) : null}
+        {actsOf(group).map((act) => (
+          <IconButton
+            key={act}
+            paths={ICONS[act]}
+            tip={busy === act ? PROJECT_ACTS[act].doing : PROJECT_ACTS[act].name}
+            label={`${PROJECT_ACTS[act].name} ${said}`}
+            busy={busy === act}
+            disabled={busy !== null}
+            onClick={() => onAct(act)}
+          />
+        ))}
+      </div>
     </li>
-  );
-}
-
-function ThreadRow({ all, inboxCount, ...row }: RowProps & { all: readonly ProjectView[]; inboxCount: number }) {
-  const { one, group } = row;
-  const state = inboxCount > 0 ? "waiting" : group;
-  const source = one.forkedFrom ? all.find((candidate) => candidate.slug === one.forkedFrom) : undefined;
-  const label = threadLabel(all, one);
-  const duplicate = label !== threadName(one);
-  const subline = one.description || (one.forkedFrom ? `Forked from ${source ? threadLabel(all, source) : one.forkedFrom}` : null);
-  return (
-    <ProjectRow {...row} state={state}>
-      <span className="project-thread-line">
-        <StatusDot state={state} count={inboxCount} />
-        {one.workspace ? <span className="visually-hidden">{one.workspace.name} / </span> : null}
-        <span className="project-thread-name" data-duplicate={duplicate || undefined}>{label}</span>
-        {row.shared && !duplicate ? <span className="visually-hidden"> ({one.slug})</span> : null}
-        {inboxCount > 0 ? <span className="project-thread-count" aria-hidden="true">{inboxCount}</span> : null}
-      </span>
-      {subline ? <span className="project-thread-sub" title={subline}>{subline}</span> : null}
-    </ProjectRow>
   );
 }
 
@@ -243,8 +217,6 @@ function ParentCard({
   shown,
   folded,
   pending,
-  canArchive,
-  tellsClosed,
   onToggleFold,
   onSelect,
   onThreadMenu,
@@ -263,8 +235,6 @@ function ParentCard({
   shown: string | null;
   folded: boolean;
   pending: ReadonlyMap<string, ProjectAct>;
-  canArchive: boolean;
-  tellsClosed: boolean;
   onToggleFold: () => void;
   onSelect: (slug: string) => void;
   onThreadMenu: (slug: string, x: number, y: number) => void;
@@ -280,11 +250,11 @@ function ParentCard({
   };
   const unreadTotal =
     section === "open"
-      ? visibleThreads.reduce((sum, one) => sum + liveInboxCount(one, board, tellsClosed), 0)
+      ? visibleThreads.reduce((sum, one) => sum + liveInboxCount(one, board), 0)
       : 0;
   const foldedOverCurrent = folded && visibleThreads.some((one) => one.slug === shown);
   const headDotState: ThreadDotState =
-    unreadTotal > 0 ? "waiting" : groupOfParent(visibleThreads, tellsClosed);
+    unreadTotal > 0 ? "waiting" : groupOfParent(visibleThreads);
   const first = parent.threads[0];
   const name = parentLabel(all, parent);
   const parentShared = name !== parent.name;
@@ -359,20 +329,18 @@ function ParentCard({
       <ul id={listId} className="project-threads" aria-label={`${name} threads`} hidden={folded}>
         {!folded
           ? visibleThreads.map((one) => {
-              const rowGroup = projectGroup(one, tellsClosed);
-              const inboxCount = liveInboxCount(one, board, tellsClosed);
+              const rowGroup = projectGroup(one);
+              const inboxCount = liveInboxCount(one, board);
               return (
                 <ThreadRow
                   key={one.slug}
                   one={one}
                   all={all}
                   group={rowGroup}
-                  said={projectSaid(all, one)}
                   shared={parentShared}
                   current={one.slug === shown}
                   busy={pending.get(one.slug) ?? null}
                   inboxCount={inboxCount}
-                  canArchive={canArchive}
                   onSelect={() => onSelect(one.slug)}
                   onMenu={(x, y) => onThreadMenu(one.slug, x, y)}
                   onAct={(act) => onAct(one.slug, act)}
@@ -386,9 +354,11 @@ function ParentCard({
   );
 }
 
-type SidebarEntry =
-  | { kind: "legacy"; project: ProjectView }
-  | { kind: "parent"; parent: ParentProject; threads: ProjectView[]; section: "open" | "archived" };
+interface SidebarEntry {
+  parent: ParentProject;
+  threads: ProjectView[];
+  section: "open" | "archived";
+}
 
 export function ProjectsSidebar({
   projects,
@@ -399,9 +369,6 @@ export function ProjectsSidebar({
   listHidden,
   rail,
   pending,
-  canArchive,
-  canThreads = false,
-  tellsClosed,
   archivedOpen,
   foldedParents = new Set(),
   preferredThread,
@@ -429,12 +396,6 @@ export function ProjectsSidebar({
   rail: { ref: RefObject<HTMLElement | null> } & Pick<HTMLAttributes<HTMLElement>, "onPointerMove" | "onPointerLeave">;
   /** The act under way on each project that has one (`useProjectActs`). */
   pending: ReadonlyMap<string, ProjectAct>;
-  /** Whether the host archives projects (`project-archive`). */
-  canArchive: boolean;
-  /** Whether the host advertises `"project-threads"` (older hosts render a flat list). */
-  canThreads?: boolean;
-  /** Whether the host tells a project the person closed from one that is only paused. */
-  tellsClosed: boolean;
   archivedOpen: boolean;
   /** Folded parent IDs (`workspace.id` as string) persisted per `latched.hostId`. */
   foldedParents?: ReadonlySet<string>;
@@ -452,50 +413,21 @@ export function ProjectsSidebar({
   const archivedListId = useId();
   const all = projects ?? [];
 
-  const buckets: Record<Group, SidebarEntry[]> = { active: [], paused: [], closed: [], archived: [] };
-  if (!canThreads) {
-    const flat = groupProjects(all, tellsClosed);
-    for (const g of ["active", "paused", "closed", "archived"] as const) {
-      for (const one of flat[g]) {
-        buckets[g].push({ kind: "legacy", project: one });
-      }
+  const buckets: Record<ProjectGroup, SidebarEntry[]> = { active: [], paused: [], closed: [], archived: [] };
+  for (const parent of parentsOf(all)) {
+    const { open, archived, openGroup } = selectParentThreads(parent.threads);
+    if (open.length > 0) {
+      buckets[openGroup].push({ parent, threads: open, section: "open" });
     }
-  } else {
-    for (const parent of parentsOf(all)) {
-      const { open, archived, openGroup } = selectParentThreads(parent.threads, { tellsClosed });
-      if (open.length > 0) {
-        buckets[openGroup].push({ kind: "parent", parent, threads: open, section: "open" });
-      }
-      if (archived.length > 0) {
-        buckets.archived.push({ kind: "parent", parent, threads: archived, section: "archived" });
-      }
+    if (archived.length > 0) {
+      buckets.archived.push({ parent, threads: archived, section: "archived" });
     }
   }
 
   const archivedThreadCount = all.filter((one) => one.archived).length;
 
-  const renderEntries = (group: Group) =>
-    buckets[group].map((entry) => {
-      if (entry.kind === "legacy") {
-        const one = entry.project;
-        return (
-          <ProjectRow
-            key={one.slug}
-            one={one}
-            group={group}
-            said={projectSaid(all, one)}
-            shared={parentPeersInFolder(all, one).length > 0}
-            current={one.slug === shown}
-            busy={pending.get(one.slug) ?? null}
-            canArchive={canArchive}
-            onSelect={() => onSelect(one.slug)}
-            onMenu={(x, y) => onMenu(one.slug, x, y)}
-            onAct={(act) => onAct(one.slug, act)}
-            onRemove={() => onRemove(one.slug)}
-          />
-        );
-      }
-      const { parent, threads, section } = entry;
+  const renderEntries = (group: ProjectGroup) =>
+    buckets[group].map(({ parent, threads, section }) => {
       const isFolded = parent.foldId !== null && foldedParents.has(parent.foldId);
       return (
         <ParentCard
@@ -509,8 +441,6 @@ export function ProjectsSidebar({
           shown={shown}
           folded={isFolded}
           pending={pending}
-          canArchive={canArchive}
-          tellsClosed={tellsClosed}
           onToggleFold={() => parent.foldId !== null && onToggleParentFold?.(parent.foldId)}
           onSelect={onSelect}
           onThreadMenu={onMenu}
@@ -533,7 +463,7 @@ export function ProjectsSidebar({
           Projects
         </button>
       ) : null}
-      {/* The list scrolls, and would cut a tip at its edge: each is placed as its card is come to, and as the list moves. */}
+      {/* The list scrolls, and would cut a tip at its edge: each is placed as its row is come to, and as the list moves. */}
       <div
         className="projects"
         hidden={listHidden}
@@ -567,7 +497,7 @@ export function ProjectsSidebar({
                 Archived ({archivedThreadCount})
               </button>
             </h3>
-            {/* Folded, it holds no card: nothing in it is reached by the keyboard. */}
+            {/* Folded, it holds no rows: nothing in it is reached by the keyboard. */}
             <ul id={archivedListId} className="project-group-list" aria-label="Archived projects" hidden={!archivedOpen}>
               {archivedOpen ? renderEntries("archived") : null}
             </ul>

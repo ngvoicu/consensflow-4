@@ -160,7 +160,6 @@ describe("InboxDialog direct action buttons", () => {
         bridge={bridge}
         shown={{ project: "providers-dev", reading: false, messages, problem: null }}
         board={liveBoard}
-        canDismiss={() => true}
         onShowTerminal={(who, tid) => shownTerms.push([who, tid])}
         onOpenTask={(tid) => openedTasks.push(tid)}
         onChanged={() => undefined}

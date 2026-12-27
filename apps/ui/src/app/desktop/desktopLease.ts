@@ -362,10 +362,10 @@ export async function departDesktop(
 }
 
 /**
- * Whether the host's Computer Use control is in the command bar: the host knows Computer Use, and
- * it is set to ConsensFlow there or something of its lease is under way. Left at Native with
- * nothing under way there is nothing to enable, and nothing is drawn.
+ * Whether the host's Computer Use control is in the command bar: Computer Use is set to ConsensFlow
+ * there, or something of its lease is under way. Left at Native with nothing under way there is
+ * nothing to enable, and nothing is drawn.
  */
-export function showsComputerUse(of: { supported: boolean; computerUseConsensFlow: boolean; snapshot: DesktopLeaseSnapshot | null }): boolean {
-  return of.supported && (of.computerUseConsensFlow || desktopLeaseActive(of.snapshot));
+export function showsComputerUse(of: { computerUseConsensFlow: boolean; snapshot: DesktopLeaseSnapshot | null }): boolean {
+  return of.computerUseConsensFlow || desktopLeaseActive(of.snapshot);
 }

@@ -4,13 +4,9 @@
 import type { ConsensusEntryKind } from "../bindings/ConsensusEntryKind";
 import type { ConsensusParticipantLiveState } from "../bindings/ConsensusParticipantLiveState";
 import type { ConsensusParticipantView } from "../bindings/ConsensusParticipantView";
-import type { ConsensusRoundSummary } from "../bindings/ConsensusRoundSummary";
 import type { ConsensusRoundView } from "../bindings/ConsensusRoundView";
 import type { ConsensusView } from "../bindings/ConsensusView";
 import type { MemberView } from "../bindings/MemberView";
-
-/** A host that finds a project's rounds by number or words, and brings only the last ones with the board. */
-export const CONSENSUS_SEARCH_CAPABILITY = "consensus-search";
 
 /** How many rounds the picker shows; the others are searched for. */
 const RECENT_ROUNDS = 10;
@@ -39,33 +35,6 @@ export function recentRounds(rounds: readonly ConsensusRoundView[]): ConsensusRo
   return [...rounds]
     .sort((a, b) => Number(b.state === "active") - Number(a.state === "active") || b.number - a.number)
     .slice(0, RECENT_ROUNDS);
-}
-
-/** One page of a search: `total` counts every match, on the other pages as well. */
-export interface FoundRounds {
-  rounds: ConsensusRoundSummary[];
-  total: number;
-  hasMore: boolean;
-}
-
-/** The host's `consensusSearch`, over rounds already here: for a host from before it. */
-export function findRounds(rounds: readonly ConsensusRoundView[], query: string, before: number | undefined, limit: number): FoundRounds {
-  const number = /^#?(\d+)$/.exec(query)?.[1];
-  const named = (round: ConsensusRoundView) => number !== undefined && round.number === Number(number);
-  const words = query.toLowerCase().split(/\s+/);
-  const matches = rounds.filter((round) => {
-    const text = [round.title, round.question, round.context, round.synthesis ?? "", ...round.entries.map((entry) => entry.body)].join("\n").toLowerCase();
-    return named(round) || words.every((word) => text.includes(word));
-  });
-  const below = matches
-    .filter((round) => before === undefined || round.number < before)
-    .sort((a, b) => (before === undefined ? Number(named(b)) - Number(named(a)) : 0) || b.number - a.number);
-  return { rounds: below.slice(0, limit).map(summaryOf), total: matches.length, hasMore: below.length > limit };
-}
-
-function summaryOf(round: ConsensusRoundView): ConsensusRoundSummary {
-  const { number, title, state, version, createdAtMs, updatedAtMs } = round;
-  return { number, title, state, version, createdAtMs, updatedAtMs, ...repliesOf(round), hasSynthesis: round.synthesis !== undefined };
 }
 
 /** How many were asked, and how many of them replied to what they were last asked. */

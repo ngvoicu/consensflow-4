@@ -224,7 +224,7 @@ describe("the window's connection to the host", () => {
     const seen: HostRequest[] = [];
     const link = new ShellLink(
       {
-        connect: async () => ({ ...hello, host_id: "mac-a", capabilities: ["question-dismiss"] }),
+        connect: async () => ({ ...hello, host_id: "mac-a" }),
         request: async (req) => {
           seen.push(req);
           return { kind: "ok" };
@@ -355,7 +355,6 @@ describe("the window's connection to the host", () => {
  */
 function machine(hostIds: string[], refuse?: () => string | null) {
   let say: ((message: Message) => void) | null = null;
-  let capabilities: string[] = [];
   let connects = 0;
   const sent: HostRequest[] = [];
   const answers: Array<() => Promise<HostResponse>> = [];
@@ -366,7 +365,7 @@ function machine(hostIds: string[], refuse?: () => string | null) {
       const why = refuse?.();
       if (why) throw new Error(why);
       say = onMessage;
-      return { ...hello, host_id: hostId, boot_id: `boot-${connects}`, capabilities };
+      return { ...hello, host_id: hostId, boot_id: `boot-${connects}` };
     },
     request(request) {
       sent.push(request);
@@ -376,9 +375,6 @@ function machine(hostIds: string[], refuse?: () => string | null) {
   return {
     calls,
     sent,
-    advertise: (...next: string[]) => {
-      capabilities = next;
-    },
     answer: (...next: Array<() => Promise<HostResponse>>) => answers.push(...next),
     say: (message: Message) => say?.(message),
   };
@@ -398,7 +394,7 @@ describe("a request made for one connection of the shell's", () => {
     const asked: Array<[HostRequest, number | undefined]> = [];
     const calls: ShellCalls = {
       async connect() {
-        return { ...hello, host_id: "h-1", boot_id: "b-1", capabilities: ["computer-use"] };
+        return { ...hello, host_id: "h-1", boot_id: "b-1" };
       },
       async request(request, expectedConnectionGen) {
         asked.push([request, expectedConnectionGen]);
@@ -453,7 +449,6 @@ describe("a board change cut off by a dropped connection", () => {
     { call: "questionDismiss", message_id: "m-2" },
   ] as const)("resends $call once with the same op_id on reconnect to the same host", async (call) => {
     const fake = machine(["mac-a"]);
-    if (call.call === "questionDismiss") fake.advertise("question-dismiss");
     const link = new ShellLink(fake.calls, 5);
     await settle();
     const drop = new Error("host connection closed");
@@ -538,7 +533,7 @@ describe("a board change cut off by a dropped connection", () => {
     { call: "desktopRun", op: { op: "listApps" } },
     { call: "desktopStatus" },
     { call: "desktopDone" },
-  ] satisfies BoardCall[])("sends $call on protocol 31 without a legacy capability", async (call) => {
+  ] satisfies BoardCall[])("sends $call to a host that advertises nothing", async (call) => {
     const fake = machine(["mac-a"]);
     const link = new ShellLink(fake.calls, 5);
     await settle();
@@ -569,55 +564,27 @@ describe("a board change cut off by a dropped connection", () => {
     },
   );
 
-  // A thread, or a new name for the project over its threads, goes only to a host that advertises
-  // project-threads. A thread's own rename goes to any host, and leaves `workspace` out.
   const THREAD: BoardCall = { call: "projectThreadStart", name: "Billing", fork: true };
   const WORKSPACE_RENAME: BoardCall = { call: "projectRename", name: "Site", workspace: true };
 
-  it.each([THREAD, WORKSPACE_RENAME])("sends $call for threads only to a host with project-threads", async (call) => {
-    const older = machine(["mac-a"]);
-    older.advertise("project-archive", "routine-on-demand");
-    const link = new ShellLink(older.calls, 5);
+  it.each([THREAD, WORKSPACE_RENAME])("sends $call for threads once more with its op_id on reconnect to the same host", async (call) => {
+    const fake = machine(["mac-a"]);
+    const link = new ShellLink(fake.calls, 5);
     await settle();
-    await expect(link.request(board(call))).rejects.toThrow(/does not support project threads\. Nothing was sent/);
-    expect(older.sent).toEqual([]);
-    const plain = board({ call: "projectRename", name: "Site" });
-    await expect(link.request(plain)).resolves.toEqual({ kind: "ok" });
-    expect(older.sent).toEqual([{ ...plain, op_id: expect.any(String) }]);
+    fake.answer(() => {
+      fake.say({ kind: "gone" });
+      return Promise.reject(new Error("host connection closed"));
+    });
+    expect(await link.request(board(call))).toEqual({ kind: "ok" });
+    expect(fake.sent).toHaveLength(2);
+    expect(opIdOf(fake.sent[0])).toMatch(/.+/);
+    expect(opIdOf(fake.sent[1])).toBe(opIdOf(fake.sent[0]));
     link.dispose();
-  });
-
-  it.each([
-    { call: THREAD, done: "thread was started" },
-    { call: WORKSPACE_RENAME, done: "project was renamed" },
-  ])("sends $call.call for threads once more with its op_id only where the host still has project-threads", async ({ call, done }) => {
-    for (const [again, sends] of [["project-threads", 2], ["project-archive", 1]] as const) {
-      const fake = machine(["mac-a"]);
-      fake.advertise("project-threads");
-      const link = new ShellLink(fake.calls, 5);
-      await settle();
-      fake.answer(() => {
-        fake.advertise(again);
-        fake.say({ kind: "gone" });
-        return Promise.reject(new Error("host connection closed"));
-      });
-      const { answer, error } = await outcome(link.request(board(call)));
-      if (sends === 2) {
-        expect(answer).toEqual({ kind: "ok" });
-        expect(opIdOf(fake.sent[1])).toBe(opIdOf(fake.sent[0]));
-      } else {
-        expect(String(error)).toMatch(new RegExp(`could not confirm whether the ${done}`));
-      }
-      expect(fake.sent).toHaveLength(sends);
-      expect(opIdOf(fake.sent[0])).toMatch(/.+/);
-      link.dispose();
-    }
   });
 
   it("never starts a thread again on another host, or on one that does not say which it is", async () => {
     for (const next of ["mac-b", ""]) {
       const fake = machine(["mac-a", next]);
-      fake.advertise("project-threads");
       const link = new ShellLink(fake.calls, 5);
       await settle();
       const drop = new Error("host connection closed");
@@ -631,36 +598,14 @@ describe("a board change cut off by a dropped connection", () => {
     }
   });
 
-  it("sends consensusSearch only to a host with consensus-search, without an op_id", async () => {
+  it("sends consensusSearch as a read, without an op_id", async () => {
     const call: BoardCall = { call: "consensusSearch", query: "queue", limit: 20 };
-    const older = machine(["mac-a"]);
-    older.advertise("routines", "project-threads");
-    const oldLink = new ShellLink(older.calls, 5);
+    const fake = machine(["mac-a"]);
+    const link = new ShellLink(fake.calls, 5);
     await settle();
-    await expect(oldLink.request(board(call))).rejects.toThrow(
-      /does not support searching Consensus rounds\. Nothing was sent/,
-    );
-    expect(older.sent).toEqual([]);
-    oldLink.dispose();
-
-    const newer = machine(["mac-a"]);
-    newer.advertise("consensus-search");
-    const newLink = new ShellLink(newer.calls, 5);
-    await settle();
-    await expect(newLink.request(board(call))).resolves.toEqual({ kind: "ok" });
-    expect(newer.sent).toEqual([board(call)]);
-    expect(opIdOf(newer.sent[0])).toBeUndefined();
-
-    // After reconnect without consensus-search, subsequent consensusSearch calls are refused locally.
-    newer.advertise("routines");
-    newer.say({ kind: "gone" });
-    await settle(30);
-    expect(newLink.state()).toMatchObject({ kind: "connected", host: { capabilities: ["routines"] } });
-    await expect(newLink.request(board(call))).rejects.toThrow(
-      /does not support searching Consensus rounds\. Nothing was sent/,
-    );
-    expect(newer.sent).toHaveLength(1);
-    newLink.dispose();
+    await expect(link.request(board(call))).resolves.toEqual({ kind: "ok" });
+    expect(fake.sent).toEqual([board(call)]);
+    link.dispose();
   });
 
   it("is not sent again when the host answered, even with an error", async () => {
@@ -867,88 +812,61 @@ describe("a board change cut off by a dropped connection", () => {
     }
   });
 
-  it("gates hostCapabilities* and browserAuth*/browserViewer* on host capabilities and assigns op_id to durable nativeSpec writes", async () => {
-    const bare = machine(["mac-a"]);
-    const link = new ShellLink(bare.calls, 5);
+  it("sends every host request as it was asked, to a host that advertises nothing", async () => {
+    const fake = machine(["mac-a"]);
+    const link = new ShellLink(fake.calls, 5);
     await settle();
-
-    // HostRequest::HostCapabilities* gated on host-capabilities
-    for (const req of [
-      { op: "hostCapabilitiesGet" } as HostRequest,
-      { op: "hostCapabilitiesSet", browser_use: "consensflow" } as HostRequest,
-      { op: "hostCapabilitiesVerify" } as HostRequest,
-    ]) {
-      await expect(link.request(req)).rejects.toThrow(/does not support host capability settings\. Nothing was sent/);
-    }
-
-    // HostRequest::BrowserAuth* & BrowserViewer* gated on browser-use
-    for (const req of [
-      { op: "browserAuthStatus" } as HostRequest,
-      { op: "browserAuthOpen" } as HostRequest,
-      { op: "browserAuthResume" } as HostRequest,
-      { op: "browserAuthStop" } as HostRequest,
-      { op: "browserAuthClear" } as HostRequest,
-      { op: "browserLoginDismiss", request_id: "login-1" } as HostRequest,
-      { op: "browserViewerStart" } as HostRequest,
-      { op: "browserViewerInput", viewer_id: "v-1", event: { kind: "mouseMove", x: 1, y: 2 } } as HostRequest,
-      { op: "browserViewerStop", viewer_id: "v-1" } as HostRequest,
-    ]) {
-      await expect(link.request(req)).rejects.toThrow(/does not support CF4 browser use\. Nothing was sent/);
-    }
-    expect(bare.sent).toEqual([]);
+    const requests: HostRequest[] = [
+      { op: "hostCapabilitiesGet" },
+      { op: "hostCapabilitiesSet", browser_use: "consensflow" },
+      { op: "hostCapabilitiesVerify" },
+      { op: "browserAuthStatus" },
+      { op: "browserAuthOpen" },
+      { op: "browserAuthResume" },
+      { op: "browserAuthStop" },
+      { op: "browserAuthClear" },
+      { op: "browserLoginDismiss", request_id: "login-1" },
+      { op: "browserViewerStart" },
+      { op: "browserViewerInput", viewer_id: "v-1", event: { kind: "mouseMove", x: 1, y: 2 } },
+      { op: "browserViewerStop", viewer_id: "v-1" },
+      { op: "desktopLeaseStatus" },
+      { op: "desktopSuperviseArm", expected_host_id: "mac-a", expected_boot_id: "boot-1" },
+    ] as HostRequest[];
+    for (const request of requests) await expect(link.request(request)).resolves.toEqual({ kind: "ok" });
+    expect(fake.sent).toEqual(requests);
     link.dispose();
-
-    // When host-capabilities and browser-use are advertised: host requests pass through; durable NativeSpec writes get op_id; reads/browser do not.
-    const full = machine(["mac-a"]);
-    full.advertise("host-capabilities", "browser-use");
-    const link2 = new ShellLink(full.calls, 5);
-    await settle();
-
-    await expect(link2.request({ op: "hostCapabilitiesGet" })).resolves.toEqual({ kind: "ok" });
-    await expect(link2.request({ op: "browserAuthStatus" })).resolves.toEqual({ kind: "ok" });
-    await expect(
-      link2.request(board({ call: "browserRun", target: "isolated", action: { action: "inspect" } })),
-    ).resolves.toEqual({ kind: "ok" });
-    await expect(link2.request(board({ call: "nativeSpecList" }))).resolves.toEqual({ kind: "ok" });
-    await expect(
-      link2.request(board({ call: "nativeSpecSetStatus", slug: "auth", status: "paused" })),
-    ).resolves.toEqual({ kind: "ok" });
-    expect(opIdOf(full.sent[2])).toBeUndefined();
-    expect(opIdOf(full.sent[3])).toBeUndefined();
-    expect(opIdOf(full.sent[4])).toMatch(/.+/);
-    expect(full.sent).toHaveLength(5);
-    link2.dispose();
   });
 
-  it("sends routine calls only to a host with routines, and replays a change only to the same host", async () => {
+  it("gives a native spec change an op_id, and a spec read or a browser action none", async () => {
+    const fake = machine(["mac-a"]);
+    const link = new ShellLink(fake.calls, 5);
+    await settle();
+    for (const call of [
+      { call: "browserRun", target: "isolated", action: { action: "inspect" } },
+      { call: "nativeSpecList" },
+      { call: "nativeSpecSetStatus", slug: "auth", status: "paused" },
+    ] as BoardCall[]) await link.request(board(call));
+    expect(fake.sent.map(opIdOf)).toEqual([undefined, undefined, expect.any(String)]);
+    link.dispose();
+  });
+
+  it("replays a routine change only to the same host", async () => {
     const schedule = { days: ["monday"], times: ["09:00"], timezone: "Europe/Bucharest" } satisfies RoutineSchedule;
     const routine = { name: "Check", prompt: "Look.", members: ["c1"], coordinated: false, schedule, timeoutMinutes: 45, enabled: true };
-    const reads: BoardCall[] = [{ call: "routineList" }, { call: "routineRuns", id: 1 }, { call: "routinePreview", schedule }];
     const changes: BoardCall[] = [
       { call: "routineSave", routine },
       { call: "routineSetEnabled", id: 1, enabled: false },
       { call: "routineRemove", id: 1 },
       { call: "routineRunNow", id: 1 },
+      { call: "routineDraft", routine },
     ];
-    const draft: BoardCall = { call: "routineDraft", routine };
-    const bare = machine(["mac-a"]);
-    const old = new ShellLink(bare.calls, 5);
-    await settle();
-    for (const call of [...reads, ...changes]) {
-      await expect(old.request(board(call))).rejects.toThrow(/does not support routines\. Nothing was sent/);
-    }
-    await expect(old.request(board(draft))).rejects.toThrow(/does not support routine drafts\. Nothing was sent/);
-    expect(bare.sent).toEqual([]);
-    old.dispose();
-
     const drop = new Error("host connection closed");
-    for (const call of [...changes, draft]) {
+    for (const call of changes) {
       for (const [hostIds, sent] of [
         [["mac-a", "mac-a"], 2],
         [["mac-a", ""], 1],
       ] as const) {
         const fake = machine([...hostIds]);
-        fake.advertise("routines", "routine-draft");
         const link = new ShellLink(fake.calls, 5);
         await settle();
         fake.answer(
@@ -966,73 +884,9 @@ describe("a board change cut off by a dropped connection", () => {
     }
   });
 
-  it("sends an on-demand routine only to a host that takes one", async () => {
-    const onDemand = { days: [], times: [], timezone: " " } satisfies RoutineSchedule;
-    const routine = { name: "Audit", prompt: "Look.", members: ["c1"], coordinated: false, schedule: onDemand, timeoutMinutes: 45, enabled: false };
-    const older = machine(["mac-a"]);
-    older.advertise("routines", "routine-draft");
-    const old = new ShellLink(older.calls, 5);
-    await settle();
-    for (const call of ["routineSave", "routineDraft"] as const) {
-      await expect(old.request(board({ call, routine }))).rejects.toThrow(/does not support on-demand routines\. Nothing was sent/);
-    }
-    expect(older.sent).toEqual([]);
-    // A routine with any part of a schedule is the host's to check.
-    for (const part of [{ days: ["monday"] }, { times: ["09:00"] }, { timezone: "UTC" }] satisfies Partial<RoutineSchedule>[]) {
-      await outcome(old.request(board({ call: "routineSave", routine: { ...routine, schedule: { ...onDemand, ...part } } })));
-    }
-    expect(older.sent).toHaveLength(3);
-    old.dispose();
-
-    const newer = machine(["mac-a"]);
-    newer.advertise("routines", "routine-draft", "routine-on-demand");
-    const link = new ShellLink(newer.calls, 5);
-    await settle();
-    for (const call of ["routineSave", "routineDraft"] as const) await outcome(link.request(board({ call, routine })));
-    expect(newer.sent).toHaveLength(2);
-    link.dispose();
-
-    // Dropped mid-call and reconnected to a host without routine-on-demand: never resent.
-    const drop = new Error("host connection closed");
-    const downgrade = machine(["mac-a", "mac-a"]);
-    downgrade.advertise("routines", "routine-draft", "routine-on-demand");
-    const droppedLink = new ShellLink(downgrade.calls, 5);
-    await settle();
-    downgrade.answer(
-      () => {
-        downgrade.advertise("routines", "routine-draft");
-        downgrade.say({ kind: "gone" });
-        return Promise.reject(drop);
-      },
-      () => Promise.resolve({ kind: "ok" }),
-    );
-    await expect(droppedLink.request(board({ call: "routineSave", routine }))).rejects.toThrow(
-      /The reconnected host does not support on-demand routines\. It was not sent again/,
-    );
-    expect(downgrade.sent).toHaveLength(1);
-    droppedLink.dispose();
-  });
-
-  it("gates hostBrowserProvision on host-capabilities, and never sends it again on a reconnect", async () => {
+  it("never sends hostBrowserProvision again on a reconnect", async () => {
     const provision: HostRequest = { op: "hostBrowserProvision" };
-    const bare = machine(["mac-a"]);
-    const old = new ShellLink(bare.calls, 5);
-    await settle();
-    await expect(old.request(provision)).rejects.toThrow(/does not support host capability settings\. Nothing was sent/);
-    expect(bare.sent).toEqual([]);
-    old.dispose();
-
-    // A host that keeps a CF4 browser, and no capability settings, is not asked either.
-    const browserOnly = machine(["mac-a"]);
-    browserOnly.advertise("browser-use");
-    const other = new ShellLink(browserOnly.calls, 5);
-    await settle();
-    await expect(other.request(provision)).rejects.toThrow(/does not support host capability settings\. Nothing was sent/);
-    expect(browserOnly.sent).toEqual([]);
-    other.dispose();
-
     const fake = machine(["mac-a", "mac-a"]);
-    fake.advertise("host-capabilities");
     const link = new ShellLink(fake.calls, 5);
     await settle();
     await expect(link.request(provision)).resolves.toEqual({ kind: "ok" });
@@ -1052,29 +906,8 @@ describe("a board change cut off by a dropped connection", () => {
     link.dispose();
   });
 
-  it("gates browserLoginDismiss on browser-use, and sends it as asked to a host that keeps a CF4 browser", async () => {
-    const dismiss: HostRequest = { op: "browserLoginDismiss", request_id: "login-1" };
-    // A host with capability settings and no CF4 browser has no login request to dismiss.
-    const settingsOnly = machine(["mac-a"]);
-    settingsOnly.advertise("host-capabilities");
-    const old = new ShellLink(settingsOnly.calls, 5);
-    await settle();
-    await expect(old.request(dismiss)).rejects.toThrow(/does not support CF4 browser use\. Nothing was sent/);
-    expect(settingsOnly.sent).toEqual([]);
-    old.dispose();
-
-    const fake = machine(["mac-a"]);
-    fake.advertise("browser-use");
-    const link = new ShellLink(fake.calls, 5);
-    await settle();
-    await expect(link.request(dismiss)).resolves.toEqual({ kind: "ok" });
-    expect(fake.sent).toEqual([dismiss]);
-    link.dispose();
-  });
-
   it("never replays browserRun or browserDiagnose on disconnect even when caller supplies a manual op_id", async () => {
     const fake = machine(["mac-a", "mac-a"]);
-    fake.advertise("browser-use");
     const link = new ShellLink(fake.calls, 5);
     await settle();
 
@@ -1110,14 +943,13 @@ describe("a board change cut off by a dropped connection", () => {
     const drop = new Error("host connection closed");
     const setStatus: BoardCall = { call: "nativeSpecSetStatus", slug: "auth", status: "paused" };
 
-    // A -> "", "" -> B, A -> B: ALL MUST refuse replay even when native-specs capability matches.
+    // A -> "", "" -> B, A -> B: ALL MUST refuse replay.
     for (const hostIds of [
       ["mac-a", ""],
       ["", "mac-b"],
       ["mac-a", "mac-b"],
     ]) {
       const fake = machine(hostIds);
-      fake.advertise("native-specs");
       const link = new ShellLink(fake.calls, 5);
       await settle();
       fake.answer(
@@ -1135,7 +967,6 @@ describe("a board change cut off by a dropped connection", () => {
 
     // A -> A: replays once with the exact same op_id.
     const same = machine(["mac-a", "mac-a"]);
-    same.advertise("native-specs");
     const okLink = new ShellLink(same.calls, 5);
     await settle();
     same.answer(
@@ -1153,7 +984,6 @@ describe("a board change cut off by a dropped connection", () => {
 
     // W2B memorySave also refuses replay on A -> "".
     const w2b = machine(["mac-a", ""]);
-    w2b.advertise("project-memory");
     const w2bLink = new ShellLink(w2b.calls, 5);
     await settle();
     w2b.answer(
@@ -1173,36 +1003,22 @@ describe("a board change cut off by a dropped connection", () => {
     w2bLink.dispose();
   });
 
-  it("gates computer-use capability and never replays desktop calls", async () => {
+  it("never replays desktopRun or desktopDone on a disconnect", async () => {
+    const drop = new Error("host connection closed");
     const fake = machine(["mac-a", "mac-a"]);
     const link = new ShellLink(fake.calls, 5);
     await settle();
-
-    // Without the capability, desktop host requests are rejected locally.
-    await expect(link.request({ op: "desktopLeaseStatus" })).rejects.toThrow(/does not support CF4 computer use/i);
-    await expect(
-      link.request({ op: "desktopSuperviseArm", expected_host_id: "mac-a", expected_boot_id: "boot-1" }),
-    ).rejects.toThrow(/does not support CF4 computer use/i);
-    expect(fake.sent).toEqual([]);
-    link.dispose();
-
-    const drop = new Error("host connection closed");
-    // Desktop non-replayable calls (`desktopRun`, `desktopDone`) never replay on disconnect.
-    const cu = machine(["mac-a", "mac-a"]);
-    cu.advertise("computer-use");
-    const cuLink = new ShellLink(cu.calls, 5);
-    await settle();
     for (const call of [{ call: "desktopRun", op: { op: "listApps" } }, { call: "desktopDone" }] as const) {
-      const before = cu.sent.length;
-      cu.answer(() => {
-        cu.say({ kind: "gone" });
+      const before = fake.sent.length;
+      fake.answer(() => {
+        fake.say({ kind: "gone" });
         return Promise.reject(drop);
       });
-      expect(await outcome(cuLink.request(board(call)))).toEqual({ answer: undefined, error: drop });
+      expect(await outcome(link.request(board(call)))).toEqual({ answer: undefined, error: drop });
       await settle(30);
-      expect(cu.sent).toHaveLength(before + 1);
+      expect(fake.sent).toHaveLength(before + 1);
     }
-    cuLink.dispose();
+    link.dispose();
   });
 
   it("normalizes empty projectStart sessions and memberAdd session_id and enforces strict hostId replay", async () => {
@@ -1229,7 +1045,7 @@ describe("a board change cut off by a dropped connection", () => {
     };
     const resumedHire: BoardCall = { ...plainHire, session_id: "sess-1" };
 
-    // Plain calls and empty/undefined session fields pass through normalized without wire fields; resumed calls pass on protocol 31 without legacy capabilities.
+    // Plain calls and empty/undefined session fields pass through normalized without wire fields; resumed calls carry them.
     const bare = machine(["mac-a"]);
     const link = new ShellLink(bare.calls, 5);
     await settle();

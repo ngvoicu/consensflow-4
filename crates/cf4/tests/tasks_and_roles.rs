@@ -229,7 +229,6 @@ fn a_project_is_started_with_its_staff_and_its_chief_at_once_or_not_at_all() {
                 dir: dir.to_string_lossy().into_owned(),
                 name: Some("Fresh start".to_owned()),
                 members,
-                specs: None,
             },
         )
     };
@@ -594,7 +593,6 @@ fn a_project_starts_its_mandatory_chief_and_counsel() {
             dir: folder.to_string_lossy().into_owned(),
             name: Some("Solo".to_owned()),
             members: vec![spec("counsel1", cf_proto::MemberRole::Counsel, &counsel_steps)],
-            specs: None,
         },
     );
     assert!(
@@ -612,7 +610,6 @@ fn a_project_starts_its_mandatory_chief_and_counsel() {
                 spec("counsel1", cf_proto::MemberRole::Counsel, &counsel_steps),
                 spec("w1", cf_proto::MemberRole::Worker, &worker_steps),
             ],
-            specs: None,
         },
     );
     let HostResponse::Board { reply, .. } = started else { panic!("{started:?}") };

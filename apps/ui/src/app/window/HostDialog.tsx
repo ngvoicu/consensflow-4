@@ -26,7 +26,6 @@ export function HostDialog({
   desktop,
   quota,
   hasActiveAgents,
-  onOpen,
   onChanged,
   onSaid,
   onClose,
@@ -42,7 +41,6 @@ export function HostDialog({
   desktop: DesktopControl;
   quota: QuotaStatusState;
   hasActiveAgents: boolean;
-  onOpen: (dialog: WindowDialog) => void;
   onChanged: () => void;
   onSaid: (words: string) => void;
   onClose: () => void;
@@ -102,14 +100,12 @@ export function HostDialog({
           hostLabel={host.label}
           isRemote={host.isRemote}
           connected={host.connected}
-          host={host.info}
           browserReach={browser.reach}
           browserAuth={browser.session}
           onBrowserAuth={browser.tell}
           quota={quota}
           initialQuotaScope={dialog.quotaScope}
           initialSection={dialog.section}
-          onOpenMachineSettings={host.hasShell ? () => onOpen({ kind: "machineSettings" }) : undefined}
           onSaid={onSaid}
           // A save here may be of Computer Use: its control in the command bar goes by what the host answered, at once.
           onCapabilitiesView={(view) => desktop.setMode(view.settings.computerUse)}

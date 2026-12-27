@@ -108,7 +108,6 @@ export function BrowserAuthPanel({
   bridge,
   hostLabel,
   isHeadless = false,
-  supported = true,
   reach,
   session: hostSession,
   onSession,
@@ -119,8 +118,6 @@ export function BrowserAuthPanel({
   hostLabel: string;
   /** The host has no screen of its own. */
   isHeadless?: boolean | undefined;
-  /** Whether the host knows the CF4 browser. One that does not is asked nothing. */
-  supported?: boolean | undefined;
   /** The host reach this panel belongs to (`null` while disconnected); omitted when mounted standalone. */
   reach?: number | null | undefined;
   /** Latest host-level session snapshot for `reach`, when managed by the window. */
@@ -240,7 +237,7 @@ export function BrowserAuthPanel({
       const seeded = hostSession ?? null;
       latestSession.current = seeded;
       setLocalSession(seeded);
-      if (supported && !managed) {
+      if (!managed) {
         void read();
       }
     }
@@ -248,7 +245,7 @@ export function BrowserAuthPanel({
       activeContext.current = { bridge: null, reach: null };
     };
     // Reach transitions reset stale session/viewer while preserving typed URL.
-  }, [bridge, supported, liveReach, managed]);
+  }, [bridge, liveReach, managed]);
 
   // Reflect fresh host-level snapshots fed from the window on the active reach.
   useEffect(() => {
@@ -292,20 +289,6 @@ export function BrowserAuthPanel({
     }
     viewed.current = viewing;
   }, [viewing]);
-
-  if (!supported) {
-    return (
-      <section className="browser-auth" aria-labelledby={titleId}>
-        <header className="browser-auth-head">
-          <h3 id={titleId}>CF4 browser</h3>
-          <span className="browser-host">Host: {hostLabel}</span>
-        </header>
-        <p className="browser-auth-line" data-tone="warn">
-          The host on {hostLabel} is too old for the CF4 browser. Update it, then open this again.
-        </p>
-      </section>
-    );
-  }
 
   return (
     <section className="browser-auth" aria-labelledby={titleId} aria-busy={busy !== null ? "true" : undefined}>

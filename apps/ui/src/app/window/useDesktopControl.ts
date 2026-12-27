@@ -11,8 +11,6 @@ export type DesktopControl = ReturnType<typeof useDesktopControl>;
 /** Desktop control of the host the window is on: its Desktop Lease, its Computer Use, and the Stop sent as it is left. */
 export function useDesktopControl({ link, host, onSaid }: { link: Link; host: Host; onSaid: (words: string) => void }) {
   const { sessionScope, since, info } = host;
-  const canComputerUse = host.can.computerUse;
-  const canHostCapabilities = host.can.hostCapabilities;
   // The host's Desktop Lease, and the reach it was told on: one from before a drop or a lost heartbeat is unconfirmed.
   const reach = useHostReach(host);
   const reachNow = useLatest(reach);
@@ -47,7 +45,7 @@ export function useDesktopControl({ link, host, onSaid }: { link: Link; host: Ho
       }
     });
     let live = true;
-    if (reach !== null && canComputerUse) {
+    if (reach !== null) {
       void link
         .request({ op: "desktopLeaseStatus" })
         .then((answer) => {
@@ -61,7 +59,7 @@ export function useDesktopControl({ link, host, onSaid }: { link: Link; host: Ho
       live = false;
       off();
     };
-  }, [link, sessionScope, reach, canComputerUse, tell]);
+  }, [link, sessionScope, reach, tell]);
 
   // What Computer Use is set to on this host: ConsensFlow puts its control in the command bar, to enable it from.
   // Read once the host is reached. Settings tells of each answer the host gives it there after.
@@ -70,7 +68,7 @@ export function useDesktopControl({ link, host, onSaid }: { link: Link; host: Ho
     setMode(null);
   }, [sessionScope]);
   useEffect(() => {
-    if (since === null || !canComputerUse || !canHostCapabilities) {
+    if (since === null) {
       return;
     }
     let live = true;
@@ -85,7 +83,7 @@ export function useDesktopControl({ link, host, onSaid }: { link: Link; host: Ho
     return () => {
       live = false;
     };
-  }, [link, sessionScope, since, canComputerUse, canHostCapabilities]);
+  }, [link, sessionScope, since]);
 
   // Machines left with Computer Use live on them. Kept on the machine come to, until dismissed.
   const [priorTargets, setPriorTargets] = useState<PriorTargetWarning[]>([]);
@@ -99,7 +97,6 @@ export function useDesktopControl({ link, host, onSaid }: { link: Link; host: Ho
     ...connection,
     hostLabel: host.label,
     connected: reach !== null,
-    supported: canComputerUse,
     leaving: host.leaving,
     computerUseConsensFlow: mode === "consensflow",
     snapshot,

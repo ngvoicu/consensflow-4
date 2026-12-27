@@ -186,9 +186,6 @@ impl BoardRuntime {
             | BoardCall::ProjectList
             | BoardCall::Harnesses
             | BoardCall::Models { .. }
-            | BoardCall::SpecsGet
-            | BoardCall::SpecsSet { .. }
-            | BoardCall::ProjectSpecsSet { .. }
             | BoardCall::SpecsTree
             | BoardCall::SpecsFile { .. }
             | BoardCall::GlobalRulesGet

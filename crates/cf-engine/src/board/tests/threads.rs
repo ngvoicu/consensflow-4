@@ -2,7 +2,7 @@
 
 use cf_ledger::{BlockEvidence, NewMemoryRecord, RefusalKind, SaidCopy, SaidLine, Sayer, Switch};
 use cf_proto::memory::{MemoryBasis, MemoryKind, MemoryLimitation, MemoryOrigin, MemoryScope, MemoryTopic};
-use cf_proto::{NativeSpecPriority, RoutineSchedule, RoutineSpec, SpecVariant};
+use cf_proto::{NativeSpecPriority, RoutineSchedule, RoutineSpec};
 
 use super::*;
 
@@ -184,7 +184,7 @@ fn a_thread_copies_the_team_and_the_settings_and_only_a_fork_what_the_source_kno
 
     board.project_describe(&YOU, &project, "the source's own").unwrap();
     ledger.project_auto_quota_recovery(project.id, !project.auto_quota_recovery).unwrap();
-    ledger.project_specs_set(project.id, Some(true), Some(".plans"), Some(SpecVariant::Tdd)).unwrap();
+    ledger.project_specs_set(project.id, Some(true), Some(".plans")).unwrap();
     let source = ledger.project(project.id).unwrap().unwrap();
     let team = ledger.members(source.id).unwrap();
     let before = kept(&board, &source);

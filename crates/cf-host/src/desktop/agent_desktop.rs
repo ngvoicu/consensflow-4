@@ -602,7 +602,7 @@ impl Desktop for AgentDesktopEngine {
 
             // Preserve legacy stale-handle precedence before binary/preflight lookup for the
             // original v1 ops without consuming single-use frames.
-            if !op.needs_extended_capability() {
+            if !op.is_extended() {
                 validate_legacy_op_handles(&self.handles, &scope, &op)?;
             }
 

@@ -1008,7 +1008,6 @@ mod tests {
         assert!(!info1.boot_id.is_empty());
         assert!(!info1.os.is_empty());
         assert!(!info1.arch.is_empty());
-        assert!(info1.capabilities.contains(&"chunked-replay".to_owned()));
 
         // Raw client sending Ping without Hello first is rejected with `handshake-required`.
         let raw = UnixStream::connect(&sock).await.unwrap();

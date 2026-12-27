@@ -199,7 +199,7 @@ function Shown({ isRemote = false, ...props }: ComputerUseProps & { isRemote?: b
 
 type ShownProps = Partial<ComputerUseProps> & { bridge: Bridge; isRemote?: boolean };
 /** Computer Use on the local machine, set to ConsensFlow, connected to the host the lease is of. */
-const shown = (props: ShownProps) => <Shown hostId={HOST} bootId={BOOT} hostLabel="Local" connected supported computerUseConsensFlow snapshot={IDLE} onSnapshot={() => undefined} {...props} />;
+const shown = (props: ShownProps) => <Shown hostId={HOST} bootId={BOOT} hostLabel="Local" connected computerUseConsensFlow snapshot={IDLE} onSnapshot={() => undefined} {...props} />;
 
 /** The same with its snapshot kept as `App` keeps it: the newest the host answered with. */
 function Kept({ first, told, ...props }: ShownProps & { first: DesktopLeaseSnapshot; told?: (next: DesktopLeaseSnapshot) => void }) {
@@ -424,7 +424,7 @@ describe("what the control explains", () => {
 });
 
 describe("when the Computer Use control shows", () => {
-  const shows = (of: Partial<Parameters<typeof showsComputerUse>[0]>) => showsComputerUse({ supported: true, computerUseConsensFlow: false, snapshot: IDLE, ...of });
+  const shows = (of: Partial<Parameters<typeof showsComputerUse>[0]>) => showsComputerUse({ computerUseConsensFlow: false, snapshot: IDLE, ...of });
   const LEFT: PriorTargetWarning = { id: 1, host: "Windows Box", result: { stop: "confirmed" } };
 
   it("draws nothing while Computer Use is Native and nothing of the lease is under way", async () => {
@@ -463,16 +463,9 @@ describe("when the Computer Use control shows", () => {
     }
   });
 
-  it("is never there where the host does not know Computer Use", async () => {
-    expect(shows({ supported: false, computerUseConsensFlow: true, snapshot: ARMED })).toBe(false);
+  it("leaves a warning of a machine left whatever the machine now selected is set to", async () => {
     const { bridge } = hostThat();
-    const page = await mount(shown({ bridge, supported: false, snapshot: ARMED }));
-    expect(page.innerHTML).toBe("");
-  });
-
-  it("leaves a warning of a machine left whatever the machine now selected can do", async () => {
-    const { bridge } = hostThat();
-    const page = await mount(shown({ bridge, supported: false, computerUseConsensFlow: false, connected: false, snapshot: null, priorTargets: [LEFT] }));
+    const page = await mount(shown({ bridge, computerUseConsensFlow: false, connected: false, snapshot: null, priorTargets: [LEFT] }));
     expect(alerts(page)).toEqual(["You left Windows Box. Computer Use was on there, and was stopped before you left.Dismiss"]);
     // Nothing of the machine now selected: it has no control, and no button but Dismiss.
     expect(control(page)).toBeNull();
@@ -1934,8 +1927,7 @@ describe("persistent enable, recovering supervision, blockers and bounded backof
 // ---------------------------------------------------------------------------------------------
 
 const windowsBox: MachineProfile = { id: "win", label: "Windows Box", sshTarget: "gab@win", runMode: "user", lastHostId: "host-win", lastOs: "windows", lastArch: "x86_64", lastSeenMs: 1 };
-const identity = (hostId: string, bootId: string, capabilities: string[]): HostIdentityInfo => ({ hostId, bootId, os: "macos", arch: "aarch64", hostname: hostId, homeDir: "/home/demo", pathSep: "/", capabilities });
-const CAN = ["computer-use", "host-capabilities"];
+const identity = (hostId: string, bootId: string): HostIdentityInfo => ({ hostId, bootId, os: "macos", arch: "aarch64", hostname: hostId, homeDir: "/home/demo", pathSep: "/", capabilities: ["update-readiness", "member-mcp"] });
 type Control = Extract<HostRequest, { op: "desktopSuperviseArm" | "desktopSuperviseRenew" | "desktopLeaseForceStop" }>;
 const isControl = (request: HostRequest): request is Control =>
   request.op === "desktopSuperviseArm" || request.op === "desktopSuperviseRenew" || request.op === "desktopLeaseForceStop";
@@ -1948,7 +1940,6 @@ const isControl = (request: HostRequest): request is Control =>
  */
 function twoMachines(
   opts: {
-    winCapabilities?: string[];
     winComputerUse?: "native" | "consensflow";
     persistent?: boolean;
     arm?: Partial<Record<"local" | "win", () => Promise<HostResponse>>>;
@@ -1960,8 +1951,8 @@ function twoMachines(
   } = {},
 ) {
   const hosts = {
-    local: { identity: identity("host-local", "b-loc", CAN), computerUse: "consensflow" as const, lease: snap({ hostId: "host-local", bootId: "b-loc" }) },
-    win: { identity: identity("host-win", "b-win", opts.winCapabilities ?? CAN), computerUse: opts.winComputerUse ?? "native", lease: snap({ hostId: "host-win", bootId: "b-win" }) },
+    local: { identity: identity("host-local", "b-loc"), computerUse: "consensflow" as const, lease: snap({ hostId: "host-local", bootId: "b-loc" }) },
+    win: { identity: identity("host-win", "b-win"), computerUse: opts.winComputerUse ?? "native", lease: snap({ hostId: "host-win", bootId: "b-win" }) },
   };
   type Name = keyof typeof hosts;
   let selected: Name = opts.start ?? "local";
@@ -2226,14 +2217,13 @@ describe("Computer Use in the window", () => {
     expect(page.querySelector(".shell-banners")).toBeNull();
   });
 
-  it("keeps the warning where the machine now selected does not know Computer Use at all", async () => {
-    const world = twoMachines({ winCapabilities: [] });
+  it("keeps the warning on the way there and back, until it is dismissed", async () => {
+    const world = twoMachines();
     const page = await mount(<App link={world.link} machines={world.machines} />);
     await press(button(page, ENABLE));
     await switchTo(page, "Windows Box");
     expect(alerts(page)).toEqual([LEFT_LOCAL]);
     expect(control(page)).toBeNull();
-    // Kept on the way back too, until it is dismissed.
     await switchTo(page, "Local");
     expect(alerts(page)).toHaveLength(1);
     expect(stateOf(page)).toBe("stopped");

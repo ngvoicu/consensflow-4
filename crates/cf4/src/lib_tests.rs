@@ -234,8 +234,6 @@ fn a_call_that_changes_the_board_carries_an_op_id_and_one_that_only_looks_does_n
         BoardCall::ProjectRename { name: name(), workspace: false },
         BoardCall::ProjectDescribe { description: "Mine".to_owned() },
         BoardCall::ProjectRemove,
-        BoardCall::SpecsSet { on: true, folder: None, variant: None },
-        BoardCall::ProjectSpecsSet { on: None, folder: None, variant: None },
         BoardCall::GlobalRulesSet { all: Some(String::new()), roles: Vec::new(), consensus_coordinator: None },
         BoardCall::MemberChange {
             name: name(),
@@ -335,22 +333,21 @@ async fn made_up_host(
     does: Does,
     heard: tokio::sync::mpsc::UnboundedSender<HostRequest>,
 ) -> Result<HostClient, String> {
-    made_up_host_advertising(does, "h1", "b1", &[], heard).await.map(|(client, _)| client)
+    made_up_host_named(does, "h1", "b1", heard).await
 }
 
-/// As [`made_up_host`], advertising `advertises` at hello; with what the line read of it.
-async fn made_up_host_advertising(
+/// As [`made_up_host`], of this host and boot id.
+async fn made_up_host_named(
     does: Does,
     host_id: &'static str,
     boot_id: &'static str,
-    advertises: &'static [&'static str],
     heard: tokio::sync::mpsc::UnboundedSender<HostRequest>,
-) -> Result<(HostClient, Vec<String>), String> {
+) -> Result<HostClient, String> {
     let (ours, theirs) = tokio::io::duplex(64 * 1024);
-    tokio::spawn(serve_made_up(theirs, does, host_id, boot_id, advertises, heard));
-    let (session, hello) =
+    tokio::spawn(serve_made_up(theirs, does, host_id, boot_id, heard));
+    let (session, _) =
         HostSession::from_stream(ours, HelloOptions::local("cf4-test")).await.map_err(|e| e.to_string())?;
-    Ok((HostClient::from_session(session), capabilities_of(&hello.to_response())))
+    Ok(HostClient::from_session(session))
 }
 
 /// A made-up host's side of one connection `theirs`.
@@ -359,14 +356,13 @@ async fn serve_made_up<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Send + 
     does: Does,
     host_id: &'static str,
     boot_id: &'static str,
-    advertises: &'static [&'static str],
     heard: tokio::sync::mpsc::UnboundedSender<HostRequest>,
 ) {
     use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _};
     let (read, mut write) = tokio::io::split(theirs);
     let mut lines = tokio::io::BufReader::new(read).lines();
     while let Ok(Some(line)) = lines.next_line().await {
-        let Some(frame) = made_up_answer(&line, does, host_id, boot_id, advertises, &heard) else {
+        let Some(frame) = made_up_answer(&line, does, host_id, boot_id, &heard) else {
             return;
         };
         if write.write_all(frame.as_bytes()).await.is_err() {
@@ -382,7 +378,6 @@ fn made_up_answer(
     does: Does,
     host_id: &'static str,
     boot_id: &'static str,
-    advertises: &'static [&'static str],
     heard: &tokio::sync::mpsc::UnboundedSender<HostRequest>,
 ) -> Option<String> {
     let Ok(cf_host::server::WireFrame::Request { id, req }) = serde_json::from_str(line) else {
@@ -398,7 +393,6 @@ fn made_up_answer(
             "boot_id": boot_id,
             "host_version": "4.0.0",
             "host_pid": 1,
-            "capabilities": advertises,
         }))
         .unwrap(),
         req @ HostRequest::Board { .. } => {
@@ -475,39 +469,27 @@ async fn line_on(
     first: Does,
     then: Does,
 ) -> (Line, Rc<std::cell::Cell<u32>>, tokio::sync::mpsc::UnboundedReceiver<HostRequest>) {
-    line_advertising((first, &[]), (then, &[])).await
+    line_between((first, "h1", "b1"), (then, "h1", "b1")).await
 }
 
-/// As [`line_on`], each host advertising what it is paired with.
-async fn line_advertising(
-    (first, first_advertises): (Does, &'static [&'static str]),
-    (then, then_advertises): (Does, &'static [&'static str]),
-) -> (Line, Rc<std::cell::Cell<u32>>, tokio::sync::mpsc::UnboundedReceiver<HostRequest>) {
-    line_between((first, "h1", "b1", first_advertises), (then, "h1", "b1", then_advertises)).await
-}
-
+/// As [`line_on`], each host with its host and boot id.
 async fn line_between(
-    (first, host, boot, first_advertises): (Does, &'static str, &'static str, &'static [&'static str]),
-    (then, next_host, next_boot, then_advertises): (Does, &'static str, &'static str, &'static [&'static str]),
+    (first, host, boot): (Does, &'static str, &'static str),
+    (then, next_host, next_boot): (Does, &'static str, &'static str),
 ) -> (Line, Rc<std::cell::Cell<u32>>, tokio::sync::mpsc::UnboundedReceiver<HostRequest>) {
     let (tell, heard) = tokio::sync::mpsc::unbounded_channel();
     let made = Rc::new(std::cell::Cell::new(0));
     let counted = Rc::clone(&made);
-    let (client, capabilities) =
-        made_up_host_advertising(first, host, boot, first_advertises, tell.clone()).await.unwrap();
+    let client = made_up_host_named(first, host, boot, tell.clone()).await.unwrap();
     let reconnect: Reconnect = Box::new(move || {
         counted.set(counted.get() + 1);
-        let made = made_up_host_advertising(then, next_host, next_boot, then_advertises, tell.clone());
+        let made = made_up_host_named(then, next_host, next_boot, tell.clone());
         Box::pin(
             async move { made.await.map_err(|_| CallError::transport(TransportKind::Unavailable, "no made-up host")) },
         )
     });
-    let line = Line {
-        member: Some("w1".to_owned()),
-        project: Some("demo".to_owned()),
-        capabilities: RefCell::new(capabilities),
-        ..Line::new(client, Some(reconnect))
-    };
+    let line =
+        Line { member: Some("w1".to_owned()), project: Some("demo".to_owned()), ..Line::new(client, Some(reconnect)) };
     (line, made, heard)
 }
 
@@ -516,7 +498,7 @@ fn approve(reviewed: Option<u32>) -> BoardCall {
 }
 
 #[tokio::test]
-async fn draft_retry_refuses_a_replacement_host_even_with_the_same_capabilities() {
+async fn draft_retry_refuses_a_replacement_host() {
     for call in [
         approve(Some(1)),
         approve(None),
@@ -524,11 +506,7 @@ async fn draft_retry_refuses_a_replacement_host_even_with_the_same_capabilities(
         BoardCall::MessageDecline { message_id: "m-7".to_owned(), reason: None },
         BoardCall::MessageRevise { message_id: "m-7".to_owned(), body: "New.".to_owned() },
     ] {
-        let (mut line, made, mut heard) = line_between(
-            (Does::Drops, "h1", "b1", &["message-revise"]),
-            (Does::Answers, "h2", "b2", &["message-revise"]),
-        )
-        .await;
+        let (mut line, made, mut heard) = line_between((Does::Drops, "h1", "b1"), (Does::Answers, "h2", "b2")).await;
         line.member = matches!(call, BoardCall::MessageRevise { .. }).then(|| "counsel".to_owned());
         let original = line.client();
         let reply = within(&line, call.clone()).await;
@@ -546,25 +524,22 @@ async fn draft_retry_refuses_a_replacement_host_even_with_the_same_capabilities(
 #[tokio::test]
 async fn draft_retry_needs_a_known_host_id_on_both_connections() {
     for (host, next_host) in [("", "h2"), ("h1", ""), ("", ""), (" ", " ")] {
-        let (mut line, _, mut heard) =
-            line_between((Does::Drops, host, "b1", &[]), (Does::Answers, next_host, "b2", &["message-revise"])).await;
+        let (mut line, _, mut heard) = line_between((Does::Drops, host, "b1"), (Does::Answers, next_host, "b2")).await;
         line.member = None;
         let original = line.client();
         let reply = within(&line, approve(None)).await;
         let asked = all(&mut heard);
         assert_eq!(asked.len(), 1, "{reply:?}: {asked:?}");
         assert!(Rc::ptr_eq(&original, &line.client()));
-        assert!(!line.can("message-revise"));
         let failed = reply.unwrap_err();
         assert!(failed.contains("identity") && failed.contains("is not known"), "{failed}");
         assert!(failed.contains("original host") && failed.contains("cf4 history --message m-7"), "{failed}");
     }
 }
 
-/// Every host of this protocol has all that came before it: a call of an earlier feature goes to
-/// one that advertises nothing.
+/// Every host of this protocol takes every call of it: each goes to one that advertises nothing.
 #[tokio::test]
-async fn a_call_from_before_this_protocol_goes_to_any_host_of_it() {
+async fn a_call_goes_to_any_host_of_this_protocol() {
     let (line, _, mut heard) = line_on(Does::Answers, Does::Answers).await;
     let inspect = cf_proto::BrowserAction::Inspect;
     let calls = [
@@ -578,6 +553,11 @@ async fn a_call_from_before_this_protocol_goes_to_any_host_of_it() {
         },
         BoardCall::MemoryWithdraw { handle: "M-1".to_owned() },
         BoardCall::NativeSpecList { status: None },
+        BoardCall::ProjectThreadStart { name: "Billing".to_owned(), description: None, fork: true },
+        BoardCall::ProjectRename { name: "Site".to_owned(), workspace: true },
+        BoardCall::ConsensusSearch { query: Some("SQLite".to_owned()), before: None, limit: None },
+        BoardCall::RoutineList,
+        routine_on_demand_drafted(),
         BoardCall::BrowserRun { target: cf_proto::BrowserTarget::Isolated, action: inspect },
         BoardCall::DesktopRun { op: cf_proto::DesktopOp::Screenshot { window_handle: "win-1".to_owned() } },
     ];
@@ -590,9 +570,7 @@ async fn a_call_from_before_this_protocol_goes_to_any_host_of_it() {
 /// Closed under, it is sent once more, as it was, to the same host started anew.
 #[tokio::test]
 async fn draft_retry_after_a_reboot_keeps_the_op_id() {
-    let (mut line, made, mut heard) =
-        line_between((Does::Drops, "h1", "b1", &["message-revise"]), (Does::Answers, "h1", "b2", &["message-revise"]))
-            .await;
+    let (mut line, made, mut heard) = line_between((Does::Drops, "h1", "b1"), (Does::Answers, "h1", "b2")).await;
     line.member = None;
     assert_eq!(within(&line, approve(Some(2))).await, Ok(BoardReply::Heard));
     assert_eq!(made.get(), 1);
@@ -601,133 +579,10 @@ async fn draft_retry_after_a_reboot_keeps_the_op_id() {
     assert_eq!(asked[0], asked[1]);
 }
 
-/// Rounds are searched only by a host that can: one from before is sent nothing, and lists them.
-#[tokio::test]
-async fn rounds_are_searched_only_by_a_host_that_can() {
-    let search = BoardCall::ConsensusSearch { query: Some("SQLite".to_owned()), before: None, limit: None };
-    let (line, _, mut heard) = line_advertising((Does::Answers, &["consensus-group"]), (Does::Answers, &[])).await;
-    let failed = within_typed(&line, search.clone()).await.unwrap_err();
-    assert_eq!(failed.code(), "HOST_UNSUPPORTED");
-    assert!(failed.message().contains("nothing was sent. List every round instead"), "{}", failed.message());
-    assert!(all(&mut heard).is_empty());
-    assert_eq!(within(&line, BoardCall::ConsensusList).await, Ok(BoardReply::Heard));
-
-    let (line, _, _) = line_advertising((Does::Answers, &["consensus-search"]), (Does::Answers, &[])).await;
-    assert_eq!(within(&line, search).await, Ok(BoardReply::Heard));
-}
-
-/// A host from before routines is sent none of their calls.
-#[tokio::test]
-async fn routines_are_asked_only_of_a_host_that_has_them() {
-    let calls = [
-        BoardCall::RoutineList,
-        BoardCall::RoutineRunNow { id: 1 },
-        BoardCall::RoutineSetEnabled { id: 1, enabled: true },
-    ];
-    let (mut line, _, mut heard) = line_advertising((Does::Answers, &["consensus-group"]), (Does::Answers, &[])).await;
-    line.member = None;
-    for call in calls.clone() {
-        let failed = within_typed(&line, call).await.unwrap_err();
-        assert_eq!(failed.code(), "HOST_UNSUPPORTED");
-        assert!(failed.message().contains("does not support routines"), "{}", failed.message());
-    }
-    assert!(all(&mut heard).is_empty());
-
-    let (mut line, _, _) = line_advertising((Does::Answers, &["routines"]), (Does::Answers, &[])).await;
-    line.member = None;
-    for call in calls {
-        assert_eq!(within(&line, call).await, Ok(BoardReply::Heard));
-    }
-}
-
-/// A host of routines from before drafts lists them for the person alone: a Counsel's call is not sent
-/// to it. A draft goes again after a lost reply only to the same host, which still takes drafts.
-#[tokio::test]
-async fn a_counsels_routine_calls_go_only_to_a_host_that_takes_drafts() {
-    let schedule =
-        cf_proto::RoutineSchedule { days: Vec::new(), times: Vec::new(), timezone: "Europe/Bucharest".to_owned() };
-    let draft = routines_cmd::draft("Morning".to_owned(), "What?".to_owned(), Vec::new(), false, schedule, None);
-    // Each line is a member's.
-    let (line, _, mut heard) = line_advertising((Does::Answers, &["routines"]), (Does::Answers, &[])).await;
-    for (call, says) in
-        [(BoardCall::RoutineList, "does not list routines for a Counsel"), (draft.clone(), "take routine drafts")]
-    {
-        let failed = within_typed(&line, call).await.unwrap_err();
-        assert_eq!(failed.code(), "HOST_UNSUPPORTED");
-        assert!(failed.message().contains(says) && failed.message().contains("nothing was sent"), "{failed}");
-    }
-    assert!(all(&mut heard).is_empty());
-
-    let able: &[&str] = &["routines", "routine-draft"];
-    let (line, _, _) = line_advertising((Does::Answers, able), (Does::Answers, &[])).await;
-    for call in [BoardCall::RoutineList, draft.clone()] {
-        assert_eq!(within(&line, call).await, Ok(BoardReply::Heard));
-    }
-
-    for (host, again, sent) in [("h1", able, 2), ("h2", able, 1), ("h1", &["routines"][..], 1)] {
-        let (line, _, mut heard) =
-            line_between((Does::Drops, "h1", "b1", able), (Does::Answers, host, "b2", again)).await;
-        let answered = within(&line, draft.clone()).await;
-        assert_eq!((answered.is_ok(), all(&mut heard).len()), (sent == 2, sent), "{host} {again:?}: {answered:?}");
-    }
-}
-
-/// A routine on demand is drafted and saved only on a host that takes one, which an older host with
-/// routines and drafts is not; there, one with a schedule is.
-#[tokio::test]
-async fn a_routine_on_demand_goes_only_to_a_host_that_takes_one() {
-    use cf_proto::{RoutineSchedule, RoutineWeekday};
-    let drafts = |schedule| {
-        routines_cmd::draft("Audit".to_owned(), "What?".to_owned(), vec!["c1".to_owned()], false, schedule, None)
-    };
-    let saves = |schedule| {
-        let BoardCall::RoutineDraft { routine } = drafts(schedule) else { panic!("not a draft") };
-        BoardCall::RoutineSave { id: None, routine }
-    };
-    let monday = RoutineSchedule {
-        days: vec![RoutineWeekday::Monday],
-        times: vec!["09:00".to_owned()],
-        timezone: "UTC".to_owned(),
-    };
-    let older: &[&str] = &["routines", "routine-draft"];
-    let able: &[&str] = &["routines", "routine-draft", "routine-on-demand"];
-    // A draft is a member's, and a save the person's.
-    for (call, by_member) in
-        [(drafts(RoutineSchedule::on_demand()), true), (saves(RoutineSchedule::on_demand()), false)]
-    {
-        let lines = |able| async move {
-            let (mut line, _, heard) = line_advertising((Does::Answers, able), (Does::Answers, &[])).await;
-            if !by_member {
-                line.member = None;
-            }
-            (line, heard)
-        };
-        let (line, mut heard) = lines(older).await;
-        let failed = within_typed(&line, call.clone()).await.unwrap_err();
-        assert_eq!(failed.code(), "HOST_UNSUPPORTED");
-        assert!(failed.message().contains("does not take routines on demand"), "{failed}");
-        assert!(all(&mut heard).is_empty());
-        let scheduled = if by_member { drafts(monday.clone()) } else { saves(monday.clone()) };
-        assert_eq!(within(&line, scheduled).await, Ok(BoardReply::Heard));
-        assert_eq!(within(&lines(able).await.0, call).await, Ok(BoardReply::Heard));
-    }
-    // One from before routines says so first.
-    let (line, _, _) = line_advertising((Does::Answers, &[]), (Does::Answers, &[])).await;
-    let failed = within_typed(&line, drafts(RoutineSchedule::on_demand())).await.unwrap_err();
-    assert!(failed.message().contains("does not take routine drafts"), "{failed}");
-    // Reconnecting to a host that lost routine-on-demand refuses to replay and says so.
-    let on_demand_draft = drafts(RoutineSchedule::on_demand());
-    for (again, sent) in [(able, 2), (older, 1)] {
-        let (line, _, mut heard) =
-            line_between((Does::Drops, "h1", "b1", able), (Does::Answers, "h1", "b2", again)).await;
-        let answered = within_typed(&line, on_demand_draft.clone()).await;
-        assert_eq!((answered.is_ok(), all(&mut heard).len()), (sent == 2, sent), "{again:?}: {answered:?}");
-        if sent == 1 {
-            let err = answered.unwrap_err();
-            assert_eq!(err.code(), "HOST_UNSUPPORTED");
-            assert!(err.message().contains("no longer takes routines on demand"), "{err}");
-        }
-    }
+/// A Counsel's draft of a routine that only the person runs.
+fn routine_on_demand_drafted() -> BoardCall {
+    let schedule = cf_proto::RoutineSchedule::on_demand();
+    routines_cmd::draft("Audit".to_owned(), "What?".to_owned(), vec!["c1".to_owned()], false, schedule, None)
 }
 
 /// `m-4335`: a project's archiving or restoring, closed under, goes again with its `op_id`.
@@ -735,8 +590,7 @@ async fn a_routine_on_demand_goes_only_to_a_host_that_takes_one() {
 async fn a_project_archived_or_restored_goes_again_with_its_op_id() {
     let archiving = [BoardCall::ProjectArchive, BoardCall::ProjectRestore];
     for call in archiving {
-        let (line, made, mut heard) =
-            line_between((Does::Drops, "h1", "b1", &[]), (Does::Answers, "h1", "b2", &[])).await;
+        let (line, made, mut heard) = line_between((Does::Drops, "h1", "b1"), (Does::Answers, "h1", "b2")).await;
         assert_eq!(within(&line, call.clone()).await, Ok(BoardReply::Heard), "{call:?}");
         assert_eq!(made.get(), 1);
         let asked = all(&mut heard);
@@ -745,54 +599,15 @@ async fn a_project_archived_or_restored_goes_again_with_its_op_id() {
     }
 }
 
-/// A thread is started, and a project renamed over its threads, only by a host with project threads:
-/// one without is sent neither, at first or once it is reached again. A thread's own rename goes to any.
-#[tokio::test]
-async fn threads_are_asked_only_of_a_host_that_has_them() {
-    let thread = BoardCall::ProjectThreadStart { name: "Billing".to_owned(), description: None, fork: true };
-    let rename = |workspace| BoardCall::ProjectRename { name: "Site".to_owned(), workspace };
-    let able: &[&str] = &["project-archive", "project-threads"];
-    let older: &[&str] = &["project-archive"];
-    for call in [thread.clone(), rename(true)] {
-        let (line, _, mut heard) = line_advertising((Does::Answers, older), (Does::Answers, &[])).await;
-        let failed = within_typed(&line, call.clone()).await.unwrap_err();
-        assert_eq!(failed.code(), "HOST_UNSUPPORTED", "{call:?}");
-        assert!(
-            failed.message().contains("does not support project threads")
-                && failed.message().contains("nothing was sent"),
-            "{failed}"
-        );
-        assert!(all(&mut heard).is_empty());
-        assert_eq!(within(&line, rename(false)).await, Ok(BoardReply::Heard));
-
-        for (again, sent) in [(able, 2), (older, 1)] {
-            let (line, _, mut heard) =
-                line_between((Does::Drops, "h1", "b1", able), (Does::Answers, "h1", "b2", again)).await;
-            let answered = within_typed(&line, call.clone()).await;
-            assert_eq!((answered.is_ok(), all(&mut heard).len()), (sent == 2, sent), "{again:?}: {answered:?}");
-            if let Err(failed) = answered {
-                assert_eq!(failed.code(), "HOST_UNSUPPORTED");
-                assert!(failed.message().contains("no longer supports project threads"), "{failed}");
-            }
-        }
-    }
-    // Another host makes no second thread.
-    let (line, _, mut heard) = line_between((Does::Drops, "h1", "b1", able), (Does::Answers, "h2", "b2", able)).await;
-    let failed = within(&line, thread).await.unwrap_err();
-    assert!(failed.contains("reached a different host") && failed.contains("was not repeated"), "{failed}");
-    assert_eq!(all(&mut heard).len(), 1);
-}
-
 /// Blocker 4 (`T-1500`): ALL W2B reads (`MemorySearch`) and writes (`MemorySave`,
 /// `TaskFinish` with `memory`, `TaskNew` with `checks`/`blind`, `TaskEdit` with
-/// `checks`) require matching non-empty `host_id` across reconnect even when capabilities are
-/// identical; different `host_id` OR absent/empty `host_id` on either connection refuses retry
+/// `checks`, a thread started, a routine drafted) require matching non-empty `host_id` across
+/// reconnect; different `host_id` OR absent/empty `host_id` on either connection refuses retry
 /// cleanly without sending a second request.
 #[tokio::test]
 async fn t1500_b4_w2b_reads_and_writes_require_matching_non_empty_host_id_on_retry() {
     use cf_proto::{MemoryContribution, MemoryKind, MemoryTopic};
 
-    let all_caps = &["task-outcomes", "project-memory", "task-checks"];
     let contrib = MemoryContribution {
         kind: MemoryKind::Finding,
         topic: MemoryTopic::Gap,
@@ -861,12 +676,14 @@ async fn t1500_b4_w2b_reads_and_writes_require_matching_non_empty_host_id_on_ret
             needs: None,
             checks: Some(vec!["T-1".to_owned()]),
         },
+        BoardCall::ProjectThreadStart { name: "Billing".to_owned(), description: None, fork: true },
+        routine_on_demand_drafted(),
     ];
 
     for call in &w2b_calls {
-        // Different host_id with identical capabilities -> MUST refuse retry.
+        // Different host_id -> MUST refuse retry.
         let (line, made, mut heard) =
-            line_between((Does::Drops, "host-a", "b1", all_caps), (Does::Answers, "host-b", "b2", all_caps)).await;
+            line_between((Does::Drops, "host-a", "b1"), (Does::Answers, "host-b", "b2")).await;
         let err = within_typed(&line, call.clone()).await.unwrap_err();
         assert_eq!(err.code(), "HOST_CLOSED", "{call:?}: {err:?}");
         assert!(err.message().contains("different host"), "{call:?}: {}", err.message());
@@ -876,7 +693,7 @@ async fn t1500_b4_w2b_reads_and_writes_require_matching_non_empty_host_id_on_ret
         // Absent/empty host_id on fresh OR original connection -> MUST refuse retry.
         for (h_orig, h_fresh) in [("host-a", ""), ("", "host-a")] {
             let (line, made, mut heard) =
-                line_between((Does::Drops, h_orig, "b1", all_caps), (Does::Answers, h_fresh, "b2", all_caps)).await;
+                line_between((Does::Drops, h_orig, "b1"), (Does::Answers, h_fresh, "b2")).await;
             let err = within_typed(&line, call.clone()).await.unwrap_err();
             assert_eq!(err.code(), "HOST_CLOSED", "{call:?} ({h_orig:?}->{h_fresh:?}): {err:?}");
             assert!(err.message().contains("host identity could not be verified"), "{call:?}: {}", err.message());
@@ -886,7 +703,7 @@ async fn t1500_b4_w2b_reads_and_writes_require_matching_non_empty_host_id_on_ret
 
         // Same non-empty host_id across reboot (different boot_id) -> retries cleanly!
         let (line, made, mut heard) =
-            line_between((Does::Drops, "host-a", "b1", all_caps), (Does::Answers, "host-a", "b2", all_caps)).await;
+            line_between((Does::Drops, "host-a", "b1"), (Does::Answers, "host-a", "b2")).await;
         assert_eq!(within(&line, call.clone()).await, Ok(BoardReply::Heard), "{call:?}");
         assert_eq!(made.get(), 1);
         assert_eq!(all(&mut heard).len(), 2, "{call:?}: same host_id should retry cleanly");
@@ -1118,7 +935,7 @@ async fn a_durable_call_closed_under_twice_is_not_sent_a_third_time() {
 #[tokio::test]
 async fn a_call_that_only_looks_closed_under_is_sent_once_more_with_no_op_id() {
     // A read keeps its usual retry behavior even if a different host answers.
-    let (line, made, mut heard) = line_between((Does::Drops, "h1", "b1", &[]), (Does::Answers, "h2", "b2", &[])).await;
+    let (line, made, mut heard) = line_between((Does::Drops, "h1", "b1"), (Does::Answers, "h2", "b2")).await;
     assert_eq!(within(&line, BoardCall::Show { tasks: None }).await, Ok(BoardReply::Heard));
     assert_eq!(made.get(), 1);
     let asked = all(&mut heard);
@@ -1554,7 +1371,6 @@ fn the_boards_json_leaves_out_briefs_and_results_and_still_reads_as_a_reply() {
                 dir: "/work/demo".to_owned(),
                 description: None,
                 paused: false,
-                specs: None,
                 inbox_for_you: None,
                 archived: false,
                 closed: false,
@@ -1656,19 +1472,12 @@ async fn a_connection_that_fails_is_typed_and_said_in_fixed_words() {
     assert_eq!(failed.kind, CallErrorKind::Transport(TransportKind::Unavailable));
     assert!(failed.message().contains("could not be reached again"), "{failed}");
     assert_no_secret(&format!("{failed:?}"));
-    // The draft guard, and a host that does not take the call.
-    let (mut line, _, _) =
-        line_between((Does::Drops, "h1", "b1", &["message-revise"]), (Does::Answers, "h2", "b2", &["message-revise"]))
-            .await;
+    // The draft guard.
+    let (mut line, _, _) = line_between((Does::Drops, "h1", "b1"), (Does::Answers, "h2", "b2")).await;
     line.member = None;
     let failed = within_typed(&line, approve(None)).await.unwrap_err();
     assert_eq!(failed.code(), "HOST_CLOSED");
     assert!(failed.message().contains("cf4 history --message m-7"), "{failed}");
-    let (line, _, _) = line_advertising((Does::Answers, &[]), (Does::Answers, &[])).await;
-    let search = BoardCall::ConsensusSearch { query: Some(SECRET.to_owned()), before: None, limit: None };
-    let failed = within_typed(&line, search).await.unwrap_err();
-    assert_eq!(failed.code(), "HOST_UNSUPPORTED");
-    assert_no_secret(&format!("{failed:?}"));
     // Each failure of a connection, in fixed words.
     let json = serde_json::from_str::<serde_json::Value>("{\"rg-SECRET\": ").unwrap_err();
     for (e, kind) in [
@@ -1756,8 +1565,7 @@ fn socket_host_telling(
             let mut write = stream.try_clone().unwrap();
             for line in std::io::BufReader::new(stream).lines() {
                 let Ok(line) = line else { break };
-                let Some(frame) = made_up_answer(&line, does, "h1", "b1", &[cf_proto::BROWSER_USE_CAPABILITY], &heard)
-                else {
+                let Some(frame) = made_up_answer(&line, does, "h1", "b1", &heard) else {
                     break;
                 };
                 if write.write_all(frame.as_bytes()).is_err() {
@@ -2270,7 +2078,6 @@ fn project_add_matrix_routes_lookup_refusals_and_atomic_start_without_writes() {
         dir: "/work/demo".to_owned(),
         description: None,
         paused: false,
-        specs: None,
         inbox_for_you: None,
         archived: false,
         closed: false,
@@ -2383,7 +2190,6 @@ fn project_add_matrix_routes_lookup_refusals_and_atomic_start_without_writes() {
             ref dir,
             ref name,
             ref members,
-            specs: None,
         } if sessions.is_empty() && dir == "/work/demo"
             && name.as_deref() == Some("App")
             && members.len() == 1

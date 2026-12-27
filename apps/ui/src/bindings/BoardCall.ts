@@ -24,8 +24,6 @@ import type { RoutineSchedule } from "./RoutineSchedule";
 import type { RoutineSpec } from "./RoutineSpec";
 import type { SpecCriterionInput } from "./SpecCriterionInput";
 import type { SpecMilestoneView } from "./SpecMilestoneView";
-import type { SpecVariant } from "./SpecVariant";
-import type { SpecsOverride } from "./SpecsOverride";
 import type { TaskOutcome } from "./TaskOutcome";
 import type { TeamSlot } from "./TeamSlot";
 import type { Tier } from "./Tier";
@@ -33,7 +31,7 @@ import type { Tier } from "./Tier";
 /**
  * One call on the board. Who may make it is the board's rule, not the caller's claim.
  */
-export type BoardCall = { "call": "projectLookup", dir: string, } | { "call": "projectList" } | { "call": "projectResume" } | { "call": "projectClose" } | { "call": "projectArchive" } | { "call": "projectRestore" } | { "call": "projectStart", dir: string, name: string | null, members: Array<MemberSpec>, sessions?: Array<MemberSessionSpec>, specs?: SpecsOverride, } | { "call": "projectThreadStart", name: string, description?: string, fork: boolean, } | { "call": "projectRename", name: string, workspace?: boolean, } | { "call": "projectDescribe", description: string, } | { "call": "projectAutoQuotaRecovery", enabled: boolean, } | { "call": "projectRemove" } | { "call": "harnesses" } | { "call": "models", harness: string, refresh: boolean, } | { "call": "memberAdd", name: string, role: MemberRole, 
+export type BoardCall = { "call": "projectLookup", dir: string, } | { "call": "projectList" } | { "call": "projectResume" } | { "call": "projectClose" } | { "call": "projectArchive" } | { "call": "projectRestore" } | { "call": "projectStart", dir: string, name: string | null, members: Array<MemberSpec>, sessions?: Array<MemberSessionSpec>, } | { "call": "projectThreadStart", name: string, description?: string, fork: boolean, } | { "call": "projectRename", name: string, workspace?: boolean, } | { "call": "projectDescribe", description: string, } | { "call": "projectAutoQuotaRecovery", enabled: boolean, } | { "call": "projectRemove" } | { "call": "harnesses" } | { "call": "models", harness: string, refresh: boolean, } | { "call": "memberAdd", name: string, role: MemberRole, 
 /**
  * For a member that takes tasks: its work tier; standard when none is named.
  */
@@ -131,7 +129,7 @@ after?: string,
 checks?: Array<string>, 
 /**
  * Optional Native Spec slugs (`--spec`) to link atomically when creating the task
- * before routing/dispatch (additive under Protocol 29, gated by `"task-spec-links"`).
+ * before routing/dispatch.
  */
 specs?: Array<string>, 
 /**
@@ -158,7 +156,7 @@ compact?: boolean,
 /**
  * Fetch one specific message in full under the same log authorization scope (`ITCS-01`).
  */
-message_id?: string, } | { "call": "ask", question: string, task_id: string | null, } | { "call": "answer", message_id: string, body: string, } | { "call": "roleBrief" } | { "call": "taskDelete", task_id: string, } | { "call": "tasksDeleteFinished" } | { "call": "specsGet" } | { "call": "specsSet", on: boolean, folder: string | null, variant: SpecVariant | null, } | { "call": "projectSpecsSet", on: boolean | null, folder: string | null, variant: SpecVariant | null, } | { "call": "specsTree" } | { "call": "specsFile", path: string, } | { "call": "globalRulesGet" } | { "call": "globalRulesSet", 
+message_id?: string, } | { "call": "ask", question: string, task_id: string | null, } | { "call": "answer", message_id: string, body: string, } | { "call": "roleBrief" } | { "call": "taskDelete", task_id: string, } | { "call": "tasksDeleteFinished" } | { "call": "specsTree" } | { "call": "specsFile", path: string, } | { "call": "globalRulesGet" } | { "call": "globalRulesSet", 
 /**
  * The block for all roles: left out, it stays as it is; empty, it is cleared.
  */

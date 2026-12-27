@@ -17,6 +17,22 @@ export function useLatest<T>(value: T): { readonly current: T } {
   return latest;
 }
 
+/**
+ * Reads again each time the host is reached after it was not, while nothing is `loaded`: a dialog
+ * that found no host reads it once it is back. What is loaded, and what is typed over it, stays.
+ */
+export function useReadOnReconnect(connected: boolean, loaded: boolean, read: () => void): void {
+  const latest = useLatest({ loaded, read });
+  const was = useRef(connected);
+  useEffect(() => {
+    const back = connected && !was.current;
+    was.current = connected;
+    if (back && !latest.current.loaded) {
+      latest.current.read();
+    }
+  }, [connected, latest]);
+}
+
 /** The connection as it stands, followed as it changes. */
 export function useLinkState(link: Link): LinkState {
   return useSyncExternalStore(

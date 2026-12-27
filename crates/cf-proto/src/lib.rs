@@ -48,12 +48,7 @@ pub use desktop::{
 };
 pub use host::{
     negotiate_protocol, FsEntry, FsRoot, HostErrorCode, HostEvent, HostRequest, HostResponse, PaneSummary, SessionMode,
-    UpdateBlocker, BROWSER_USE_CAPABILITY, COMPUTER_USE_CAPABILITY, COMPUTER_USE_EXTENDED_CAPABILITY,
-    CONSENSUS_GROUP_CAPABILITY, CONSENSUS_SEARCH_CAPABILITY, CONTINUE_SESSION_ID_CAPABILITY,
-    HOST_CAPABILITIES_CAPABILITY, MAX_FRAME_BYTES, MIN_PROTOCOL_VERSION, NATIVE_SPECS_CAPABILITY,
-    PROJECT_MEMORY_CAPABILITY, PROJECT_THREADS_CAPABILITY, PROTOCOL_VERSION, QUOTA_THRESHOLDS_CAPABILITY,
-    REPLAY_CHUNK_BYTES, ROUTINES_CAPABILITY, ROUTINE_DRAFT_CAPABILITY, ROUTINE_ON_DEMAND_CAPABILITY,
-    TASK_CHECKS_CAPABILITY, TASK_SPEC_LINKS_CAPABILITY,
+    UpdateBlocker, MAX_FRAME_BYTES, MIN_PROTOCOL_VERSION, PROTOCOL_VERSION, REPLAY_CHUNK_BYTES,
 };
 pub use lease::{DesktopLeaseHolder, DesktopLeaseSnapshot, DesktopLeaseState, DesktopLeaseWaiter};
 pub use memory::{
@@ -65,8 +60,8 @@ pub use memory::{
 pub use models::{Freshness, ModelChoice, ModelListing};
 pub use osc7501::{BlockedKind, Osc7501Record, ProgramState};
 pub use policy::{
-    AudienceCheck, BoardCallEffect, BoardCallPolicy, BoardCapability, CallAudience, CallCapabilities, Callers,
-    CaseReading, HostIdRetry, PayloadCase, ReceiptScope,
+    AudienceCheck, BoardCallEffect, BoardCallPolicy, CallAudience, Callers, CaseReading, HostIdRetry, PayloadCase,
+    ReceiptScope,
 };
 pub use quota::{
     validate_quota_threshold, QuotaCapabilityView, QuotaFreshness, QuotaReadingStatus, QuotaSourceView,
@@ -82,9 +77,8 @@ pub use rules::{
     GLOBAL_RULES_BLOCK_MAX_BYTES,
 };
 pub use specs::{
-    check_native_spec_slug, check_specs_folder, AppSpecs, BundledSpecVariant, BundledSpecmint, EffectiveSpecs,
-    NativeSpecPriority, NativeSpecStatus, NativeSpecSummary, NativeSpecView, SpecCriterionInput, SpecCriterionView,
-    SpecEntry, SpecExportBundle, SpecExportFile, SpecLinkedMemoryView, SpecLinkedTaskView, SpecMilestoneView,
-    SpecProgressView, SpecVariant, SpecsFileView, SpecsOverride, SpecsSettingsView, SpecsTreeView,
-    DEFAULT_SPECS_FOLDER, MAX_NATIVE_SPEC_SLUG_LEN,
+    check_native_spec_slug, check_specs_folder, EffectiveSpecs, NativeSpecPriority, NativeSpecStatus,
+    NativeSpecSummary, NativeSpecView, SpecCriterionInput, SpecCriterionView, SpecEntry, SpecExportBundle,
+    SpecExportFile, SpecLinkedMemoryView, SpecLinkedTaskView, SpecMilestoneView, SpecProgressView, SpecsFileView,
+    SpecsTreeView, DEFAULT_SPECS_FOLDER, MAX_NATIVE_SPEC_SLUG_LEN,
 };

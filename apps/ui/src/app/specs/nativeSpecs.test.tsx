@@ -292,7 +292,7 @@ function makeNativeHost({
                 reply: "specsTree",
                 tree: {
                   folder: ".specs",
-                  effective: { on: false, folder: ".specs", variant: "core" },
+                  effective: { on: false, folder: ".specs" },
                   exists: false,
                   truncated: false,
                   entries: [],
@@ -605,7 +605,7 @@ describe("Owner Read-First Native Specs UI (`NS-03`)", () => {
   it("renders crisp empty state and preserves Legacy .specs/ tab access when legacy files exist on disk", async () => {
     const legacyTree: SpecsTreeView = {
       folder: ".specs",
-      effective: { on: true, folder: ".specs", variant: "core" },
+      effective: { on: true, folder: ".specs" },
       exists: true,
       truncated: false,
       entries: [{ name: "legacy.md", path: "legacy.md", kind: "file", size: 40, entries: [] }],

@@ -16,15 +16,12 @@ export function projectMoves({
   acts,
   list,
   shown,
-  tellsClosed,
   onChanged,
   onSaid,
 }: {
   acts: ProjectActs;
   list: ProjectsList;
   shown: ShownProject;
-  /** Whether the host tells a closed project from a paused one. */
-  tellsClosed: boolean;
   onChanged: () => void;
   onSaid: (words: string) => void;
 }) {
@@ -54,7 +51,7 @@ export function projectMoves({
     },
     /** The same, of the threads of a parent project that the act is for, one after another. */
     moveParent: async (parent: ParentProject, section: ParentSection, act: Exclude<ProjectAct, "resume">) => {
-      const { closable, open, archived } = selectParentThreads(parent.threads, { tellsClosed });
+      const { closable, open, archived } = selectParentThreads(parent.threads);
       const targets = { close: closable, archive: open, restore: archived }[act];
       if (targets.length === 0) return;
       const move = list.moveOfParent(parent.key, section, targets.map((one) => one.slug), PROJECT_ACTS[act].to);

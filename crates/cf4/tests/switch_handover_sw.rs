@@ -416,8 +416,8 @@ fn sw_a7_3_already_gone_outgoing_terminal_switches_cleanly_without_stranding() {
 }
 
 /// SW-A7 #4 (offline fixture/host proof): cross-harness Chief switch preserves `cf4 history`,
-/// carries substantive user request surviving trailing `"OK"`, active `.specs/registry.md` pointer
-/// (when specs enabled, excluding completed specs), open board items, and neutral reference-only
+/// carries substantive user request surviving trailing `"OK"`, its active
+/// specs (completed ones left out), open board items, and neutral reference-only
 /// framing (no `"Then tell..."` closing).
 #[test]
 fn sw_a7_4_cross_harness_chief_switch_preserves_history_substantive_request_specs_and_open_work() {
@@ -441,20 +441,13 @@ fn sw_a7_4_cross_harness_chief_switch_preserves_history_substantive_request_spec
     );
     scene.cf4(&["project", "add", "--harness", "scripted", "--model", "m-1", "--effort", "low", "--", &chief_steps]);
 
-    // Turn the legacy specs setting on and write `.specs/registry.md` with one active spec and one
-    // completed spec.
-    scene.cf4(&["specs", "set", "--on"]);
-    let specs_dir = scene.project.join(".specs");
-    std::fs::create_dir_all(&specs_dir).unwrap();
-    std::fs::write(
-        specs_dir.join("registry.md"),
-        "# Spec Registry\n\n\
-         | ID | Title | Status | Priority | Progress | Updated |\n\
-         |---|---|---|---|---|---|\n\
-         | legacy-v1 | Legacy auth | completed | low | 3/3 | 2026-12-01 |\n\
-         | auth-flow | OAuth token refresh | active | high | 2/4 | 2026-12-16 |\n",
-    )
-    .unwrap();
+    // One active spec, with one of its two criteria accepted, and one completed spec.
+    let refresh =
+        ["--title", "OAuth token refresh", "--priority", "high", "--criterion", "Rotates", "--criterion", "Expires"];
+    scene.cf4(&[&["spec", "create", "auth-flow"][..], &refresh].concat());
+    scene.cf4(&["spec", "accept", "auth-flow", "1"]);
+    scene.cf4(&["spec", "create", "legacy-v1", "--title", "Legacy auth"]);
+    scene.cf4(&["spec", "status", "legacy-v1", "completed"]);
 
     // Add a worker that finishes T-1 so T-1 sits `Done`, awaiting Chief's decision (open board item).
     scene.member("w1", "worker", &["cf4 inbox > /dev/null && cf4 task finish Implemented refresh endpoint"]);
@@ -500,8 +493,7 @@ fn sw_a7_4_cross_harness_chief_switch_preserves_history_substantive_request_spec
         "Design the OAuth token refresh flow with sliding expiration.",
         "Drafted token refresh plan with 15m access tokens. Ready to proceed?",
         "Active project specifications (reference):",
-        "Registry: .specs/registry.md",
-        "auth-flow (active, 2/4): OAuth token refresh",
+        "- auth-flow [active · high] (1/2 criteria, 0/0 tasks): OAuth token refresh",
         "What is open on the board now:",
         "T-1 \"Implement refresh endpoint\": @w1's result waits for your decision",
         "Review the current board state and recent context above.",

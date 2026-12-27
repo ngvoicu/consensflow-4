@@ -57,7 +57,7 @@ mod recovery;
 #[cfg(unix)]
 mod routines;
 mod sessions;
-mod specmint_retired;
+mod specs_folder;
 #[cfg(unix)]
 mod start_hold;
 mod team_news;
