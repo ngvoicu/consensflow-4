@@ -189,7 +189,7 @@ button:disabled { opacity: .45; cursor: default; }
    told by its name and its lamp alone (and Computer Use by what a press does, see desktop.css),
    then Routines is told by its icon alone and the bar's buttons draw closer still, in two steps.
    A machine that is not connected keeps its words, and the project's name is cut short for them.
-   Under 760px the bar wraps instead (see dialogs.css). */
+   Under 760px the bar wraps instead (see narrow.css). */
 @media (min-width: 761px) and (max-width: 1500px) {
   .command-bar { gap: 8px; }
   .brand-name { display: none; }

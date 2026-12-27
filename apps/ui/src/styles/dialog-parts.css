@@ -1,0 +1,63 @@
+/* What every dialog shares under its form: notes, refusals and the row of buttons, and the icon buttons. */
+.dialog-note[role="status"] { color: var(--ok); }
+/* Not done yet, or nothing to do: said plainly, and never in the colour of a success. */
+.dialog-note[role="status"][data-tone="pending"] { color: var(--text); }
+.dialog-actions { display: flex; flex-wrap: wrap; gap: 8px; justify-content: flex-end; align-items: center; }
+.dialog-actions > .danger-button:first-child { margin-right: auto; }
+dialog.dialog-wide > .dialog-form > .dialog-actions {
+  position: sticky;
+  bottom: 0;
+  z-index: 2;
+  margin: 4px -28px -26px;
+  padding: 14px 28px 18px;
+  border-top: 1px solid var(--line-soft);
+  background: var(--panel);
+}
+/* What the board refused, said under what the person typed. */
+.dialog-refusal { margin: 0; font-size: 12px; color: var(--danger); overflow-wrap: anywhere; }
+.dialog-note { margin: 0; font-size: 12px; color: var(--muted); }
+/* Projects in one folder: said where the folder is named. */
+.dialog-note.shared-folder-note {
+  max-width: 96ch;
+  padding: 8px 12px;
+  border: 1px solid var(--line-soft);
+  border-left: 2px solid var(--violet);
+  border-radius: 8px;
+  background: var(--ink);
+  line-height: 1.5;
+}
+.shared-folder-note code { font: 11.5px var(--mono); }
+.project-thread-summary {
+  display: grid;
+  gap: 4px;
+  padding: 10px 12px;
+  border: 1px solid var(--line-soft);
+  border-radius: 8px;
+  background: rgba(255, 255, 255, .02);
+}
+.project-thread-summary strong { color: var(--text); font-weight: 600; }
+
+.icon-button { display: inline-flex; align-items: center; justify-content: center; width: 34px; height: 34px; padding: 0; border-radius: 8px; border: 1px solid var(--line); background: transparent; color: var(--muted); cursor: pointer; }
+.icon-button:hover:not(:disabled) { color: var(--text); border-color: var(--muted); }
+.icon { flex: none; width: 16px; height: 16px; fill: none; stroke: currentColor; stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round; }
+/* A tip names an icon button on hover and keyboard focus. */
+.icon-button[data-tip] { position: relative; }
+.icon-button[data-tip]:is(:hover, :focus-visible)::after {
+  content: attr(data-tip);
+  position: absolute;
+  top: calc(100% + 6px);
+  left: 0;
+  z-index: 5;
+  padding: 3px 8px;
+  border: 1px solid var(--line);
+  border-radius: 5px;
+  background: var(--panel-raised);
+  color: var(--text);
+  font: 400 11px/1.3 var(--ui);
+  letter-spacing: normal;
+  text-transform: none;
+  white-space: nowrap;
+  pointer-events: none;
+  box-shadow: 0 4px 12px var(--shadow);
+}
+.row-tools .icon-button { width: 30px; height: 28px; border-radius: 6px; }

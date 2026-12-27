@@ -11,6 +11,7 @@ import type { RoutineSchedule } from "../bindings/RoutineSchedule";
 import type { RoutineSpec } from "../bindings/RoutineSpec";
 import type { RoutineView } from "../bindings/RoutineView";
 import type { RoutineWeekday } from "../bindings/RoutineWeekday";
+import { refused } from "./fixtureBoard";
 import { isOnDemand } from "./link";
 
 /** What the window asks of routines: only a Counsel drafts one. */
@@ -121,7 +122,6 @@ export class FixtureRoutines {
   }
 
   answer(call: RoutineCall, project: ProjectView, members: readonly MemberView[]): HostResponse {
-    const refused = (message: string): HostResponse => ({ kind: "error", code: "refused", message });
     const told = (one: Kept): HostResponse => {
       this.changed();
       return { kind: "board", reply: { reply: "routine", routine: this.viewOf(one) } };

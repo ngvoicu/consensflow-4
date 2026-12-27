@@ -1,0 +1,167 @@
+/* What waits for the person: a strip with what they may do with it. The list is what a
+   strip measures itself against, as a card's does. */
+.strips { list-style: none; margin: 10px 0 0; padding: 0; display: grid; gap: 6px; container-type: inline-size; }
+.strip {
+  --state: var(--slate);
+  --state-ink: var(--text);
+  min-height: 38px;
+  background: var(--strip);
+  border: 1px solid var(--line-soft);
+  border-radius: 5px;
+  overflow: hidden;
+}
+.strip-line {
+  display: grid;
+  grid-template-columns: 66px minmax(0, 1fr) fit-content(40%);
+  min-height: 38px;
+}
+.strip-line > span {
+  display: flex;
+  align-items: center;
+  padding: 0 12px;
+  min-width: 0;
+  border-left: 1px solid var(--line-soft);
+}
+.strip-number {
+  justify-content: center;
+  border-left: 0 !important;
+  background: var(--state);
+  color: var(--state-ink);
+  font: 700 12px var(--mono);
+  letter-spacing: .03em;
+}
+.strip-title {
+  display: block !important;
+  padding: 10px 12px !important;
+  font-size: 13px;
+  line-height: 1.5;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  max-height: 220px;
+  overflow: auto;
+}
+.strip-line > .strip-number, .strip-line > .strip-route { align-items: flex-start; padding-top: 10px; }
+.strip-route { font: 11px var(--mono); color: var(--muted); }
+.strip[data-kind="question"] { --state: var(--amber); --state-ink: var(--ink); }
+.strip[data-kind="approval"] {
+  --state: #e879f9;
+  --state-ink: var(--ink);
+  border-color: rgba(232, 121, 249, .42);
+  background: linear-gradient(90deg, rgba(232, 121, 249, .09), transparent 55%), var(--strip);
+}
+.approval-body { color: var(--text); white-space: pre-wrap; overflow-wrap: anywhere; }
+.approval-editor, .approval-review { padding: 6px 12px 0 78px; font-size: 12px; }
+.approval-review { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 16px; }
+.approval-review p { flex-basis: 100%; margin: 0; color: var(--amber); line-height: 1.5; overflow-wrap: anywhere; }
+.strip .approval-review > label {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-height: 26px;
+  color: var(--text);
+  cursor: pointer;
+}
+.approval-review label input { margin: 0; width: 15px; height: 15px; accent-color: var(--violet); }
+.approval-edit {
+  display: block;
+  width: 100%;
+  box-sizing: border-box;
+  margin-top: 6px;
+  padding: 7px 9px;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background: var(--ink);
+  color: var(--text);
+  font: 12px/1.5 var(--ui);
+  resize: vertical;
+}
+.inbox-approvals { display: grid; gap: 8px; }
+.strip[data-kind="result"] { --state: var(--ok); --state-ink: var(--ink); }
+.strip[data-kind="answer"] { --state: var(--accent-dim); }
+/* A member waits for the person in its terminal: the way there, in a question's amber. */
+.strip[data-kind="terminal"] { --state: var(--amber); --state-ink: var(--ink); }
+.strip[data-kind="terminal"] .strip-route { color: var(--amber); }
+/* Agents wait for the person to sign in to a site in the host's CF4 browser: the site first,
+   then who asks and why, each on a line of its own. */
+.strip[data-kind="login-request"] { --state: var(--amber); --state-ink: var(--ink); }
+.strip[data-kind="login-request"] .strip-number { padding-inline: 4px; }
+.strip[data-kind="login-request"] .strip-title { white-space: normal; }
+.strip[data-kind="login-request"] .strip-route { color: var(--amber); }
+.login-site, .login-who { display: block; }
+.login-site { overflow-wrap: break-word; }
+.login-site > strong { font-weight: 600; }
+.login-page { display: inline-block; max-width: 100%; font: 12px var(--mono); color: var(--muted); overflow-wrap: anywhere; vertical-align: baseline; }
+.login-who { margin-top: 2px; font-size: 12px; color: var(--muted); }
+.login-who > b { font-weight: 600; color: var(--text); }
+.login-queued {
+  margin: 4px 12px 0 78px;
+  font-size: 12px;
+  line-height: 1.45;
+  color: var(--amber);
+  overflow-wrap: anywhere;
+}
+.login-queued > strong { font-weight: 600; }
+.login-notice {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  align-items: start;
+  gap: 6px;
+  margin: 0 12px 10px 78px;
+  padding-top: 7px;
+  border-top: 1px solid var(--line-soft);
+  font-size: 11.5px;
+  line-height: 1.45;
+  color: var(--muted);
+  overflow-wrap: anywhere;
+}
+.login-notice > .icon { width: 13px; height: 13px; margin-top: 2px; color: var(--muted); opacity: .85; }
+.strip[data-kind="login-request"] > .problem {
+  margin: 0 12px 10px 78px;
+  padding: 8px 10px;
+  font-size: 12px;
+  line-height: 1.45;
+}
+/* Hides a terminal's notice from this list only: discreet beside the way to the terminal, and
+   as tall as it, to be pressed as surely. */
+.strip-hide {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 26px;
+  height: 26px;
+  padding: 0;
+  border-radius: 6px;
+  font-size: 16px;
+}
+.strip-hide:hover { background: var(--panel-raised); }
+.strip-actions { display: flex; gap: 8px; padding: 8px 12px 10px 78px; align-items: flex-start; flex-wrap: wrap; }
+.strip-actions input {
+  flex: 1;
+  min-width: 160px;
+  padding: 5px 9px;
+  border-radius: 6px;
+  border: 1px solid var(--line);
+  background: var(--ink);
+  color: var(--text);
+}
+.inbox-messages .strip-number { padding-inline: 3px; }
+.inbox-messages .strip-actions { align-items: center; }
+.inbox-messages .strip-actions input { flex-basis: 160px; }
+.inbox-messages .strip-actions :is(.dialog-help, .dialog-refusal) { flex-basis: 100%; }
+.strip-answered { padding: 0 12px 10px 78px; font-size: 12px; color: var(--ok); }
+/* A list too narrow for the text beside who sent it: the number and who head the strip, and
+   the text has its whole width under them. */
+@container (max-width: 600px) {
+  .strip-line {
+    grid-template-columns: 58px minmax(0, 1fr);
+    grid-template-areas: "number route" "title title";
+  }
+  .strip-number { grid-area: number; }
+  .strip-line > .strip-route { grid-area: route; padding-bottom: 8px; }
+  .strip-line > .strip-title { grid-area: title; border-left: 0; border-top: 1px solid var(--line-soft); }
+  .strip-actions, .strip-answered, .approval-editor, .approval-review { padding-left: 12px; }
+  .login-queued, .login-notice, .strip[data-kind="login-request"] > .problem { margin-left: 12px; }
+}
+@container (max-width: 380px) {
+  .inbox-messages .strip-actions input { flex-basis: 100%; }
+}

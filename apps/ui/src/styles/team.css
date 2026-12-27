@@ -1,0 +1,353 @@
+/* Top Leadership section (the Chief + optional Counsel). */
+.leadership-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 236px), 1fr));
+  gap: 12px;
+  min-width: 0;
+}
+.leadership-grid-edit {
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 305px), 1fr));
+}
+.leader-card {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+  overflow: clip;
+  padding: 12px 14px;
+  border: 1px solid var(--line);
+  border-left: 3px solid var(--violet);
+  border-radius: 8px;
+  background: rgba(255, 255, 255, .028);
+}
+.leader-card[data-role="chief"] { border-left-color: var(--violet); }
+.leader-card[data-role="counsel"] { border-left-color: #e879f9; }
+.leader-card[data-role="counsel"] .leader-badge { color: #e879f9; border-color: rgba(232, 121, 249, .45); }
+.leader-card-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 8px;
+  min-width: 0;
+  min-height: 22px;
+}
+.leader-card-title {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 6px;
+  min-width: 0;
+}
+.leader-card-head .slot-fire,
+.slot-card-head .slot-fire {
+  position: static;
+  margin: -1px -5px 0 auto;
+  padding: 1px 6px;
+  flex: none;
+  white-space: nowrap;
+}
+.leader-card .member-name { font: 600 13px/1.3 var(--mono); min-width: 0; overflow-wrap: anywhere; }
+.leader-card .member-meta { color: var(--muted); font: 11px/1.5 var(--mono); overflow-wrap: anywhere; }
+.leader-card > .slot-tools { margin-top: auto; padding-top: 6px; }
+.leader-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 6px;
+  border-radius: 999px;
+  border: 1px solid rgba(167, 139, 250, .4);
+  color: var(--violet);
+  font: 600 10px/1.3 var(--mono);
+  text-transform: uppercase;
+  letter-spacing: .06em;
+  white-space: nowrap;
+}
+.leader-empty {
+  display: grid;
+  place-items: center;
+  align-content: center;
+  gap: 8px;
+  min-height: 112px;
+  padding: 16px 14px;
+  border: 1px dashed var(--line);
+  border-radius: 8px;
+  background: rgba(255, 255, 255, .01);
+  text-align: center;
+  transition: border-color 120ms ease, background 120ms ease;
+}
+.leader-empty:hover { border-color: rgba(167, 139, 250, .55); background: rgba(124, 58, 237, .04); }
+.leader-empty-label { font: 600 11px var(--mono); color: var(--muted); letter-spacing: .06em; text-transform: uppercase; }
+.leader-fields { display: grid; grid-template-columns: minmax(0, 1fr); gap: 10px; min-width: 0; margin-top: 4px; }
+/* The team's slots: a single table with a row for each taking role and a column for each tier.
+   A held slot is a raised card. */
+.slot-grid {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 14px;
+  min-width: 0;
+}
+.slots-scroll {
+  overflow-x: auto;
+  overscroll-behavior-x: contain;
+  scrollbar-width: thin;
+  scrollbar-color: var(--line) transparent;
+}
+.slots {
+  --slots-role-col: 156px;
+  width: 100%;
+  min-width: 820px;
+  border-collapse: collapse;
+  table-layout: fixed;
+  font-size: 12px;
+}
+.slots th {
+  text-align: left;
+  font: 700 10px/1.2 var(--mono);
+  letter-spacing: .14em;
+  text-transform: uppercase;
+  color: var(--muted);
+  padding: 4px 8px 8px;
+}
+.slots thead th:first-child,
+.slots tbody th { width: var(--slots-role-col); padding-left: 4px; padding-right: 12px; }
+.slots tbody th { letter-spacing: .06em; vertical-align: top; padding-top: 14px; line-height: 1.35; }
+.slots td { padding: 7px 6px; border-top: 1px solid var(--line-soft); vertical-align: top; }
+.slots tbody tr:not(.slot-open-row):hover > td,
+.slots tbody tr:not(.slot-open-row):hover > th { background: rgba(255, 255, 255, .012); }
+.slots .slot-open-row td { border-top: 0; padding: 2px 6px 14px; }
+.slot-open-panel {
+  position: relative;
+  display: grid;
+  gap: 10px;
+  margin-top: 6px;
+}
+.slot-open-panel::before {
+  content: "";
+  position: absolute;
+  top: -5px;
+  left: var(--caret-x, 50%);
+  width: 10px;
+  height: 10px;
+  transform: translateX(-50%) rotate(45deg);
+  background: color-mix(in srgb, var(--panel) 94%, var(--violet-strong));
+  border-top: 1px solid rgba(167, 139, 250, .45);
+  border-left: 1px solid rgba(167, 139, 250, .45);
+  z-index: 1;
+}
+.slot-open-panel:has(> fieldset.staff-add)::before { top: 0; }
+.slot-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 3px 9px;
+  border-radius: 999px;
+  border: 1px solid rgba(167, 139, 250, .45);
+  background: rgba(124, 58, 237, .12);
+  color: var(--text);
+  font: 600 10.5px/1.3 var(--mono);
+  white-space: nowrap;
+}
+.slot-empty {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  min-height: 60px;
+  padding: 8px;
+  border: 1px dashed var(--line);
+  border-radius: 8px;
+  background: rgba(255, 255, 255, .01);
+  transition: border-color 120ms ease, background 120ms ease;
+}
+.slot-empty:hover { border-color: rgba(167, 139, 250, .55); background: rgba(124, 58, 237, .04); }
+.slot-card, .slot-holder {
+  position: relative;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 4px;
+  min-width: 0;
+  overflow: clip;
+  padding: 9px 11px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: rgba(255, 255, 255, .028);
+  margin-bottom: 6px;
+}
+.slot-card:last-child, .slot-holder:last-child { margin-bottom: 0; }
+.slot-card-head {
+  display: flex;
+  align-items: flex-start;
+  gap: 6px;
+  min-width: 0;
+}
+.slot-card .member-name { font: 600 12px/1.35 var(--mono); min-width: 0; overflow-wrap: anywhere; }
+.slot-card .member-meta { color: var(--muted); font: 11px/1.45 var(--mono); overflow-wrap: anywhere; }
+/* What a member was hired as, where its role is called otherwise now: read, never a choice. */
+.slot-card .slot-hired-as { font-style: italic; cursor: help; }
+/* A slot over its limit keeps every member: said once under them, where Hire would be. */
+.slot-over { padding: 5px 8px; border: 1px dashed var(--line); border-radius: 6px; line-height: 1.45; }
+.slot-count {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 2px 8px;
+  margin-bottom: 5px;
+  border-radius: 5px;
+  border: 1px solid rgba(167, 139, 250, .35);
+  background: rgba(124, 58, 237, .12);
+  color: var(--violet);
+  font: 700 10.5px/1.2 var(--mono);
+  font-variant-numeric: tabular-nums;
+  letter-spacing: .04em;
+}
+.slot-count-cap { color: var(--muted); font-weight: 500; }
+.slot-add-more {
+  width: 100%;
+  justify-content: center;
+  margin-top: 6px;
+  padding: 4px 8px;
+  border-style: dashed;
+  font: 500 11px/1.3 var(--mono);
+  font-variant-numeric: tabular-nums;
+  color: var(--muted);
+}
+.slot-add-more:hover {
+  border-color: rgba(167, 139, 250, .55);
+  color: var(--text);
+  background: rgba(124, 58, 237, .06);
+}
+.slot-count-field {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  font-size: 12px;
+  color: var(--muted);
+  flex: 0 0 auto;
+}
+.slot-count-picker {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex-wrap: wrap;
+}
+.slot-count-btn {
+  min-width: 34px;
+  min-height: 33px;
+  padding: 4px 8px;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background: var(--deep);
+  color: var(--muted);
+  font: 600 11.5px/1.2 var(--mono);
+  font-variant-numeric: tabular-nums;
+  cursor: pointer;
+}
+.slot-count-btn:hover { border-color: rgba(167, 139, 250, .55); color: var(--text); }
+.slot-count-btn[aria-pressed="true"] {
+  border-color: var(--violet);
+  background: rgba(124, 58, 237, .24);
+  color: var(--text);
+}
+.slot-names-preview {
+  margin: 0;
+  font: 11px/1.4 var(--mono);
+  color: var(--muted);
+  overflow-wrap: anywhere;
+}
+.slot-fire {
+  position: absolute;
+  top: 6px;
+  right: 6px;
+  padding: 1px 7px;
+  border: 1px solid transparent;
+  border-radius: 5px;
+  background: transparent;
+  color: var(--muted);
+  font: 500 11px/1.4 var(--ui);
+  cursor: pointer;
+}
+.slot-fire:hover:not(:disabled) {
+  color: var(--danger);
+  border-color: rgba(248, 113, 113, .45);
+  background: rgba(248, 113, 113, .08);
+}
+.slot-fire:disabled {
+  opacity: .42;
+  cursor: not-allowed;
+}
+.slot-fire-confirm {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  margin-top: 4px;
+  padding-top: 6px;
+  border-top: 1px solid var(--line-soft);
+  font-size: 11px;
+  color: var(--muted);
+}
+.slot-tools { display: flex; flex-wrap: wrap; gap: 5px; margin-top: 4px; }
+.slot-tools .quiet-button, .slot-empty .quiet-button, .slot-fire-confirm .quiet-button, .slot-fire-confirm .danger-button, .slot-default-footer .quiet-button { padding: 3px 9px; font-size: 11px; }
+.slot-default-footer { display: grid; gap: 6px; margin-top: 6px; }
+.slot-default-footer > .slot-apply-default { width: 100%; justify-content: center; }
+.slot-apply-confirm {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 8px;
+  border: 1px solid rgba(252, 211, 77, .3);
+  border-radius: 6px;
+  background: rgba(252, 211, 77, .07);
+  font-size: 11px;
+  line-height: 1.4;
+  color: var(--amber);
+}
+.slot-apply-confirm > span { flex: 1 1 100%; min-width: 0; }
+.slot-apply-confirm .quiet-button, .slot-apply-confirm .danger-button { padding: 3px 9px; font-size: 11px; }
+.slot-apply-default { border-color: rgba(167, 139, 250, .42); color: var(--violet); }
+.slot-apply-default:hover:not(:disabled) { border-color: var(--violet); background: rgba(124, 58, 237, .12); color: var(--text); }
+.team-section-head {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: start;
+  gap: 8px 16px;
+}
+.team-section-copy { display: grid; gap: 4px; min-width: 0; }
+.team-apply-default-btn { padding: 6px 13px; border-color: rgba(167, 139, 250, .5); }
+.team-apply-default-btn:hover:not(:disabled) { border-color: var(--violet); background: rgba(124, 58, 237, .14); }
+.team-apply-default-btn:disabled { border-color: var(--line); }
+.team-apply-confirm {
+  grid-column: 1 / -1;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 12px;
+  border: 1px solid rgba(252, 211, 77, .3);
+  border-radius: 7px;
+  background: rgba(252, 211, 77, .07);
+  font-size: 12.5px;
+  color: var(--amber);
+}
+.team-apply-confirm > span { flex: 1 1 240px; min-width: 0; }
+/* Settings → Default team tab body and multi-line refusal list. */
+.default-team-body { display: grid; align-content: start; gap: 14px; padding: 16px 24px 20px; }
+.default-team-head { display: grid; gap: 4px; }
+.default-team-head > .dialog-help { max-width: 96ch; }
+.default-team-fieldset { border: 0; margin: 0; padding: 0; min-width: 0; }
+.default-team-fieldset:disabled { opacity: .72; }
+.default-team-refusal { white-space: pre-line; }
+.default-team-refusal-row { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 10px; }
+.member-cooldown {
+  display: grid;
+  gap: 1px;
+  color: var(--muted);
+  font: 500 12px/1.45 var(--ui);
+  font-variant-numeric: tabular-nums;
+  overflow-wrap: anywhere;
+}
+.member-cooldown .limit-heading { color: var(--text); font-weight: 600; }
+.member-cooldown .limit-coverage { color: var(--text); }
+.member-cooldown[data-tone="hold"] :is(.limit-heading, .limit-coverage) { color: var(--amber); font-weight: 600; }

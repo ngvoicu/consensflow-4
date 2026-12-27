@@ -1,0 +1,30 @@
+/* A narrow window: dialogs take its whole width, and the columns stack under the command bar.
+   Read after what it changes, and before the Team inbox and Settings, which have their own. */
+@media (max-width: 760px) {
+  dialog.dialog-wide { width: calc(100vw - 24px); max-height: calc(100vh - 24px); }
+  dialog.dialog-wide > .dialog-form { padding: 18px 16px 20px; gap: 14px; }
+  dialog.dialog-wide .project-section { padding: 12px; }
+  dialog.dialog-wide > .dialog-form > .dialog-actions { margin: 2px -16px -20px; padding: 12px 16px 16px; }
+  .project-basics { grid-template-columns: 1fr; }
+  .staff-add-actions { margin-left: 0; width: 100%; justify-content: flex-end; }
+  .specs-body { grid-template-columns: 1fr; }
+  .specs-tree { max-height: 180px; border-right: 0; border-bottom: 1px solid var(--line-soft); }
+  .registry-row { grid-template-columns: minmax(0, 1fr) auto; gap: 6px 10px; }
+  .registry-head { display: none; }
+}
+
+/* Words for a screen reader only: what a mark says to the eye by where it is. */
+.visually-hidden { position: absolute; width: 1px; height: 1px; margin: -1px; padding: 0; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; border: 0; }
+
+@media (max-width: 760px) {
+  .main { grid-template-columns: 1fr !important; grid-auto-rows: minmax(220px, 1fr); overflow: auto; }
+  .col-divider { display: none; }
+  .shell {
+    grid-template-columns: 1fr;
+    grid-template-rows: auto auto minmax(0, auto) minmax(0, 1fr);
+    grid-template-areas: "bar" "down" "side" "main";
+  }
+  .command-bar { flex-wrap: wrap; padding: 8px 12px; gap: 8px; }
+  .sidebar { border-right: 0; border-bottom: 1px solid var(--line); max-height: 30vh; }
+  .board { padding: 12px 12px 48px; }
+}

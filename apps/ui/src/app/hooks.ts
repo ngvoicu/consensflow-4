@@ -10,6 +10,13 @@ import { BoardWatch } from "../state/boardWatch";
 import { ProjectsWatch } from "../state/projectsWatch";
 import { pauseEndsMs, stoppedOrStartedBut, taskAge } from "./words";
 
+/** A value as last drawn, for what runs later than the drawing: an answer that comes back, a timer, a press. */
+export function useLatest<T>(value: T): { readonly current: T } {
+  const latest = useRef(value);
+  latest.current = value;
+  return latest;
+}
+
 /** The connection as it stands, followed as it changes. */
 export function useLinkState(link: Link): LinkState {
   return useSyncExternalStore(
@@ -214,4 +221,20 @@ export function useStopStart(bridge: Bridge, project: string, member: string, on
     onChanged();
   };
   return { problem, busy, stopOrStart };
+}
+
+/** How long a word on what was done stays before it goes by itself. */
+const STATUS_MS = 6000;
+
+/** The one line said at the foot of the window of what was just done, until it is dismissed or its time is up. */
+export function useStatus() {
+  const [said, setSaid] = useState<string | null>(null);
+  useEffect(() => {
+    if (said === null) {
+      return;
+    }
+    const timer = window.setTimeout(() => setSaid(null), STATUS_MS);
+    return () => window.clearTimeout(timer);
+  }, [said]);
+  return [said, setSaid] as const;
 }

@@ -1,0 +1,99 @@
+/* Remote host folder picker & private login terminal dialogs (`RM-07`, `RM-08`). */
+.folder-picker-dialog { min-width: min(560px, 84vw); }
+.folder-picker-roots { display: flex; flex-wrap: wrap; gap: 6px; }
+.folder-picker-list {
+  list-style: none;
+  margin: 0;
+  padding: 4px;
+  max-height: 280px;
+  overflow: auto;
+  border: 1px solid var(--line-soft);
+  border-radius: 6px;
+  background: var(--deep);
+}
+.folder-picker-entry {
+  width: 100%;
+  text-align: left;
+  padding: 5px 8px;
+  border: 0;
+  border-radius: 4px;
+  background: transparent;
+  color: var(--text);
+  font: 13px var(--mono);
+  cursor: pointer;
+}
+.folder-picker-entry:hover { background: var(--panel-raised); }
+.folder-picker-empty { padding: 10px 8px; color: var(--muted); font-size: 12px; }
+.login-terminal-dialog {
+  flex: 1;
+  width: 100%;
+  min-width: 0;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+.login-terminal-dialog > :not(.login-terminal-box) { flex: none; }
+.login-terminal-head {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  min-width: 0;
+}
+.login-terminal-head h2 { min-width: 0; overflow-wrap: anywhere; }
+.login-terminal-box {
+  flex: 1;
+  min-width: 0;
+  min-height: 200px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--term-background);
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  grid-template-rows: minmax(0, 1fr);
+  overflow: hidden;
+}
+.login-terminal-dialog > .dialog-actions { margin-top: auto; }
+/* Add Machine wizard & Machine Settings diagnostics (`RM-14`). */
+.machine-probe-box {
+  padding: 8px 10px;
+  border: 1px solid var(--line-soft);
+  border-radius: 6px;
+  background: var(--deep);
+  font-size: 12px;
+}
+.machine-stage-list { display: grid; gap: 6px; }
+.machine-stage {
+  display: flex;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 6px 10px;
+  border: 1px solid var(--line-soft);
+  border-radius: 6px;
+  font-size: 12px;
+  color: var(--muted);
+}
+.machine-stage[data-done="true"] { border-color: rgba(74, 222, 128, .35); color: var(--text); }
+.machine-stage[data-done="true"] strong { color: var(--ok); }
+.machine-harness-list { list-style: none; margin: 0; padding: 0; display: grid; gap: 6px; }
+.machine-harness-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 6px 8px;
+  border: 1px solid var(--line-soft);
+  border-radius: 6px;
+  font-size: 12px;
+}
+.machine-harness-name { font-weight: 600; }
+.machine-harness-detail { color: var(--muted); font-size: 11px; }
+.machine-harness-state { font: 11px var(--mono); color: var(--muted); }
+.machine-harness-state[data-tone="ok"] { color: var(--ok); }
+.machine-harness-state[data-tone="warn"] { color: var(--amber); }
+/* Installed, sign-in not known from outside: said plainly, not as a warning. */
+.machine-harness-state[data-tone="neutral"] { color: var(--text); }
+.machine-facts { margin: 0; display: grid; gap: 6px; font-size: 12px; }
+.machine-facts > div { display: grid; grid-template-columns: 96px minmax(0, 1fr); gap: 8px; }
+.machine-facts dt { color: var(--muted); }
+.machine-facts dd { margin: 0; overflow-wrap: anywhere; }

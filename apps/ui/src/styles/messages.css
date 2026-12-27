@@ -1,0 +1,256 @@
+/* A task's messages: a conversation, oldest first, in runs of the same day. */
+.drawer-section-bar { display: flex; align-items: center; flex-wrap: wrap; gap: 6px 10px; margin-bottom: 8px; }
+.drawer-section-bar .drawer-section-head { margin: 0; }
+.drawer-section-link { margin-left: auto; padding: 3px 9px; font-size: 11.5px; }
+.drawer-thread { margin: 18px 0; }
+.thread-bar-hint { font-size: 11.5px; color: var(--muted); }
+.thread-bar-hint [data-tone="pending"] { color: #e879f9; }
+.thread-bar-hint [data-tone="unread"] { color: var(--sky); }
+.thread-bar-hint [data-tone="unreached"] { color: var(--danger); }
+.drawer-thread .board-messages-more { margin: 0 0 14px; }
+.drawer-thread-problem {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  margin: 0 0 12px;
+  padding: 7px 10px;
+  border: 1px solid rgba(248, 113, 113, .35);
+  border-radius: 6px;
+  background: rgba(248, 113, 113, .06);
+  font-size: 12px;
+  color: var(--danger);
+  overflow-wrap: anywhere;
+}
+.drawer-thread-problem .quiet-button { flex: none; padding: 3px 9px; font-size: 11.5px; color: var(--text); }
+.thread-day + .thread-day { margin-top: 18px; }
+.thread-day-head {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin: 0 0 12px;
+  font: 600 10.5px/1.2 var(--mono);
+  letter-spacing: .1em;
+  text-transform: uppercase;
+  color: var(--muted);
+}
+.thread-day-head::before,
+.thread-day-head::after { content: ""; flex: 1; border-top: 1px solid var(--line-soft); }
+.thread { list-style: none; margin: 0; padding: 0; display: grid; gap: 12px; }
+
+/* One message: a round mark in its speaker's colour beside a bubble with who wrote to whom,
+   what kind of message (when more than a note), when, and how it stands on its way; its words;
+   and, small at the foot, its number and what it answers. The task's holder is violet, as work
+   under way is on the board; the Chief lavender, a counsel green, the person amber,
+   the board itself a dashed grey. */
+.thread-message {
+  --speaker: #d4d4d8;
+  --speaker-ink: var(--ink);
+  --kind: var(--muted);
+  --kind-wash: rgba(161, 161, 170, .08);
+  --delivery: var(--muted);
+  --delivery-edge: var(--line-soft);
+  --delivery-wash: transparent;
+  display: grid;
+  grid-template-columns: 28px minmax(0, 1fr);
+  gap: 10px;
+  align-items: start;
+}
+.thread-message[data-speaker="assignee"] { --speaker: var(--violet); }
+.thread-message[data-speaker="chief"] { --speaker: var(--accent); }
+.thread-message[data-speaker="counsel"] { --speaker: var(--ok); }
+.thread-message[data-speaker="you"] { --speaker: var(--amber); }
+.thread-message[data-kind="task"] { --kind: var(--violet); --kind-wash: rgba(167, 139, 250, .1); }
+.thread-message[data-kind="result"] { --kind: var(--ok); --kind-wash: rgba(110, 231, 183, .08); }
+.thread-message[data-kind="question"] { --kind: var(--amber); --kind-wash: rgba(252, 211, 77, .08); }
+.thread-message[data-kind="answer"] { --kind: var(--accent); --kind-wash: rgba(165, 180, 252, .08); }
+.thread-message[data-kind="handover"] { --kind: var(--sky); --kind-wash: rgba(147, 197, 253, .08); }
+.thread-mark {
+  display: grid;
+  place-items: center;
+  width: 28px;
+  height: 28px;
+  margin-top: 3px;
+  border-radius: 50%;
+  background: var(--speaker);
+  color: var(--speaker-ink);
+  font: 700 10.5px/1 var(--mono);
+  letter-spacing: -.02em;
+}
+.thread-message[data-speaker="you"] .thread-mark { font-size: 8.5px; letter-spacing: 0; }
+.thread-message[data-speaker="assignee"] .thread-mark { box-shadow: 0 0 0 3px rgba(167, 139, 250, .18); }
+.thread-message[data-speaker="board"] .thread-mark { background: var(--panel-raised); border: 1px dashed var(--line); color: var(--muted); }
+.thread-bubble {
+  min-width: 0;
+  padding: 8px 12px 6px;
+  border: 1px solid var(--line-soft);
+  border-radius: 4px 10px 10px 10px;
+  background: var(--strip);
+}
+.thread-message[data-speaker="assignee"] .thread-bubble { border-color: rgba(167, 139, 250, .26); background: linear-gradient(rgba(167, 139, 250, .06), rgba(167, 139, 250, .06)), var(--strip); }
+.thread-message[data-speaker="board"] .thread-bubble { border-style: dashed; background: transparent; }
+.thread-head { display: flex; flex-wrap: wrap; align-items: baseline; gap: 2px 8px; font-size: 11.5px; color: var(--muted); }
+.thread-author { font-size: 12.5px; font-weight: 650; color: var(--text); }
+.thread-message[data-speaker="assignee"] .thread-author { color: #c4b5fd; }
+.thread-role { font-size: 11px; }
+.thread-kind {
+  align-self: center;
+  padding: 1px 6px;
+  border-radius: 4px;
+  border: 1px solid color-mix(in srgb, var(--kind) 40%, transparent);
+  background: var(--kind-wash);
+  color: var(--kind);
+  font: 700 9.5px/1.4 var(--mono);
+  letter-spacing: .08em;
+  text-transform: uppercase;
+}
+.thread-end { margin-left: auto; display: inline-flex; align-items: baseline; gap: 8px; }
+.thread-time { font: 11px var(--mono); white-space: nowrap; cursor: default; }
+.thread-status {
+  padding: 0 7px;
+  border-radius: 999px;
+  border: 1px solid var(--delivery-edge);
+  background: var(--delivery-wash);
+  font: 600 10.5px/1.6 var(--ui);
+  color: var(--delivery);
+  white-space: nowrap;
+}
+/* How it stands: read is a quiet tick; unread waits, sky; unreached failed to arrive, red;
+   pending waits for the person's yes, fuchsia; declined and replaced were never delivered. */
+.thread-message[data-delivery="read"] .thread-status { padding: 0; border: 0; font-weight: 500; }
+.thread-message[data-delivery="read"] .thread-status::before { content: "✓ "; color: var(--ok); }
+.thread-message[data-delivery="unread"] { --delivery: var(--sky); --delivery-edge: rgba(147, 197, 253, .45); --delivery-wash: rgba(147, 197, 253, .08); }
+.thread-message[data-delivery="unreached"] { --delivery: var(--danger); --delivery-edge: rgba(248, 113, 113, .55); --delivery-wash: rgba(248, 113, 113, .12); }
+.thread-message[data-delivery="pending"] { --delivery: #e879f9; --delivery-edge: rgba(232, 121, 249, .5); --delivery-wash: rgba(232, 121, 249, .1); }
+.thread-message:is([data-delivery="unreached"], [data-delivery="pending"]) .thread-bubble { border-color: var(--delivery-edge); box-shadow: inset 3px 0 0 var(--delivery); }
+.thread-message:is([data-delivery="declined"], [data-delivery="replaced"]) { --delivery-edge: var(--line); }
+.thread-message:is([data-delivery="declined"], [data-delivery="replaced"]) .thread-status { border-style: dashed; }
+.thread-message:is([data-delivery="declined"], [data-delivery="replaced"]) .thread-body { color: var(--muted); }
+.thread-body { min-width: 0; margin-top: 5px; font-size: 13.5px; line-height: 1.6; color: var(--text); overflow-wrap: anywhere; }
+/* A long message, folded: its first lines, fading out over the way to the rest. */
+.thread-body[data-folded="true"] {
+  max-height: 15em;
+  overflow: hidden;
+  -webkit-mask-image: linear-gradient(#000 62%, transparent);
+  mask-image: linear-gradient(#000 62%, transparent);
+}
+.thread-foot { display: flex; align-items: center; gap: 10px; min-height: 18px; margin-top: 4px; }
+.thread-fold {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 2px 8px;
+  border: 1px solid var(--line-soft);
+  border-radius: 999px;
+  background: var(--deep);
+  color: var(--accent);
+  font: 600 11px/1.4 var(--ui);
+  cursor: pointer;
+}
+.thread-fold::after { content: "▾"; font-size: 10px; }
+.thread-fold[aria-expanded="true"]::after { content: "▴"; }
+.thread-fold:hover { color: var(--text); border-color: var(--accent); }
+.thread-ref { margin-left: auto; display: inline-flex; gap: 8px; font: 10.5px/1.4 var(--mono); color: var(--muted); opacity: .75; }
+.thread-message:hover .thread-ref { opacity: 1; }
+
+/* One board message in the Team inbox, as a dense audit row: a rail in its kind's colour, a head
+   saying who wrote to whom and how it stands on its way, and its words under the head. A task's
+   drawer tells its thread as a conversation instead (`.thread-message`, above). */
+.board-messages { list-style: none; margin: 0; padding: 0; display: grid; gap: 6px; }
+/* The way to older messages than those loaded: a quiet button on a dashed rule, where they would
+   come in the list; a read of them that failed is said under it. */
+.board-messages-more { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 10px; }
+.board-messages-more::before,
+.board-messages-more::after { content: ""; flex: 1; min-width: 16px; border-top: 1px dashed var(--line); }
+.board-messages-more::after { order: 1; }
+.board-messages-more > .quiet-button { flex: none; padding: 3px 11px; font-size: 11.5px; }
+.board-messages-more-problem { order: 2; flex-basis: 100%; text-align: center; font-size: 12px; color: var(--danger); overflow-wrap: anywhere; }
+.board-message {
+  --kind: var(--line);
+  --delivery: var(--muted);
+  --delivery-edge: var(--line-soft);
+  --delivery-wash: transparent;
+  min-width: 0;
+  border: 1px solid var(--line-soft);
+  border-left: 3px solid var(--kind);
+  border-radius: 6px;
+  background: var(--strip);
+}
+.board-message[data-kind="task"] { --kind: var(--violet); }
+.board-message[data-kind="result"] { --kind: var(--ok); }
+.board-message[data-kind="question"] { --kind: var(--amber); }
+.board-message[data-kind="answer"] { --kind: var(--accent); }
+.board-message[data-kind="note"] { --kind: var(--line); }
+.board-message[data-kind="nudge"] { --kind: var(--muted); }
+.board-message[data-kind="handover"] { --kind: var(--sky); }
+.board-message-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 10px;
+  padding: 7px 10px 0;
+  font: 11px/1.5 var(--mono);
+  color: var(--muted);
+}
+.board-message-id {
+  padding: 0 6px;
+  border-radius: 4px;
+  background: var(--ink);
+  border: 1px solid var(--line-soft);
+  font-weight: 700;
+  color: var(--text);
+}
+.board-message-kind { font-weight: 700; letter-spacing: .08em; text-transform: uppercase; font-size: 10px; color: var(--kind); }
+.board-message[data-kind="note"] .board-message-kind { color: var(--muted); }
+.board-message-route { color: var(--text); overflow-wrap: anywhere; }
+.board-message-reply { color: var(--muted); }
+.board-message-task {
+  padding: 0 6px;
+  border-radius: 4px;
+  border: 1px solid var(--line);
+  background: transparent;
+  font: 700 11px/1.5 var(--mono);
+  color: var(--accent);
+}
+button.board-message-task { cursor: pointer; }
+button.board-message-task:hover { border-color: var(--accent); background: rgba(165, 180, 252, .08); }
+.board-message-task[data-gone="true"] { color: var(--muted); border-style: dashed; }
+.board-message-end { margin-left: auto; display: inline-flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.board-message-copy { padding: 1px 8px; font: 500 10.5px/1.6 var(--ui); }
+.board-message-time { color: var(--muted); white-space: nowrap; }
+.board-message-status {
+  padding: 0 7px;
+  border-radius: 999px;
+  border: 1px solid var(--delivery-edge);
+  background: var(--delivery-wash);
+  font: 600 10.5px/1.6 var(--ui);
+  color: var(--delivery);
+  white-space: nowrap;
+}
+/* How it stands: read is quiet; unread waits; unreached failed to arrive; pending waits for the
+   person's yes; declined and replaced were never delivered. */
+.board-message[data-delivery="unread"] { --delivery: var(--sky); --delivery-edge: rgba(147, 197, 253, .45); --delivery-wash: rgba(147, 197, 253, .08); }
+.board-message[data-delivery="unreached"] {
+  --delivery: var(--danger);
+  --delivery-edge: rgba(248, 113, 113, .55);
+  --delivery-wash: rgba(248, 113, 113, .12);
+  background: linear-gradient(90deg, rgba(248, 113, 113, .06), transparent 45%), var(--strip);
+}
+.board-message[data-delivery="pending"] {
+  --delivery: #e879f9;
+  --delivery-edge: rgba(232, 121, 249, .5);
+  --delivery-wash: rgba(232, 121, 249, .1);
+  background: linear-gradient(90deg, rgba(232, 121, 249, .06), transparent 45%), var(--strip);
+}
+.board-message:is([data-delivery="declined"], [data-delivery="replaced"]) { --delivery-edge: var(--line); }
+.board-message:is([data-delivery="declined"], [data-delivery="replaced"]) .board-message-status { border-style: dashed; }
+.board-message:is([data-delivery="declined"], [data-delivery="replaced"]) .board-message-body { color: var(--muted); }
+.board-message-body {
+  padding: 5px 10px 9px;
+  font-size: 13px;
+  line-height: 1.5;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  max-height: 260px;
+  overflow: auto;
+}
