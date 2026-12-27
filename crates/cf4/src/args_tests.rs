@@ -138,9 +138,17 @@ fn a_thread_is_asked_for_by_name_and_forked_only_when_said() {
     assert_eq!(parsed(&["project", "thread", "--fork"]).unwrap_err(), "the thread's name is missing");
     assert!(parsed(&["project", "thread", "Billing", "--workspace"]).is_err());
     // A plain rename is the thread's own, and goes to an older host as it always did.
+    assert_eq!(parsed(&["project", "rename"]).unwrap_err(), "the thread's name is missing");
     assert_eq!(
         serde_json::to_value(call(&["project", "rename", "Site"])).unwrap(),
         serde_json::json!({"call": "projectRename", "name": "Site"})
+    );
+    let usage = USAGE.split_whitespace().collect::<Vec<_>>().join(" ");
+    assert!(
+        usage.contains(
+            "cf4 project rename \"<name>\" rename this thread; its short name and the parent project's name stay"
+        ),
+        "help clarifies that cf4 project rename renames only the thread"
     );
 }
 

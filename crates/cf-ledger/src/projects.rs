@@ -235,22 +235,16 @@ impl Ledger {
         })
     }
 
-    /// Gives a project another name to be shown by, and its workspace with it where it is the one thread
-    /// there. Its short name and its folder stay.
+    /// Gives a thread (`projects` row) another name to be shown by, without changing its
+    /// workspace's name (even when it is the workspace's only thread). Its short name and its
+    /// folder stay.
     pub fn project_rename(&self, id: i64, name: &str) -> Result<(), LedgerError> {
-        self.atomic(|| {
-            self.exec("UPDATE projects SET name = ?2 WHERE id = ?1", params![id, name])?;
-            self.exec(
-                "UPDATE workspaces SET name = ?2
-                 WHERE id = (SELECT workspace_id FROM projects WHERE id = ?1)
-                     AND (SELECT count(*) FROM projects WHERE workspace_id = workspaces.id) = 1",
-                params![id, name],
-            )
-        })
+        self.exec("UPDATE projects SET name = ?2 WHERE id = ?1", params![id, name])
     }
 
-    /// Gives a workspace another name, and each of its threads that still had the old one. Returns every
-    /// thread of it, by id: each shows the workspace's name.
+    /// Gives a workspace (the project grouping its threads) another name, and updates each of its
+    /// threads whose name still matched the old workspace name so custom thread names are kept.
+    /// Returns every thread of the workspace by id, since each is shown under the workspace's name.
     pub fn workspace_rename(&self, workspace_id: i64, name: &str) -> Result<Vec<i64>, LedgerError> {
         self.atomic(|| {
             self.exec(

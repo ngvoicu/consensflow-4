@@ -82,12 +82,13 @@ fn a_project_is_renamed_and_described_and_is_still_found_by_its_short_name() {
 
     assert_eq!(
         scene.cf4(&["project", "rename", "The", "demo"]),
-        "demo is now The demo. Its short name for cf4 stays demo.\n"
+        "Thread demo is now The demo. Its short name for cf4 stays demo, and project demo keeps its name.\n"
     );
-    assert_eq!(scene.cf4(&["project", "describe", "what it is for"]), "The description of The demo is saved.\n");
-    // Shown by its new name, and found by its short name from anywhere.
+    assert_eq!(scene.cf4(&["project", "describe", "what it is for"]), "The description of demo / The demo is saved.\n");
+    // Shown by its project and thread name, and found by its short name from anywhere.
     let board = scene.board();
     assert_eq!((board.project.slug.as_str(), board.project.name.as_str()), ("demo", "The demo"));
+    assert_eq!(board.project.workspace.as_ref().map(|workspace| workspace.name.as_str()), Some("demo"));
     assert_eq!(board.project.description.as_deref(), Some("what it is for"));
     let elsewhere = without_inherited_cf4(Program::new(env!("CARGO_BIN_EXE_cf4")))
         .args(["--project", "demo", "board"])
@@ -96,13 +97,12 @@ fn a_project_is_renamed_and_described_and_is_still_found_by_its_short_name() {
         .output()
         .unwrap();
     assert!(elsewhere.success());
-    assert!(String::from_utf8_lossy(&elsewhere.stdout).starts_with("The demo ("));
+    assert!(String::from_utf8_lossy(&elsewhere.stdout).starts_with("demo / The demo ("));
     // The list has the short name, the name, the folder and what was written of it.
     let list = scene.cf4(&["project", "list"]);
-    assert_eq!(list, format!("demo  The demo  {}  what it is for\n", scene.project.display()));
+    assert_eq!(list, format!("demo  demo / The demo  {}  what it is for\n", scene.project.display()));
 
-    // No member is told what the person wrote of the project: not on its board, and not in
-    // the list of projects.
+    // No member is told what the person wrote of the project, nor its workspace grouping.
     scene.cf4(&["say", "chief", "Look at the board."]);
     wait(10, "the Chief to have looked at its board", || {
         std::fs::read_to_string(&seen).is_ok_and(|text| text.contains("\"reply\""))
@@ -110,10 +110,11 @@ fn a_project_is_renamed_and_described_and_is_still_found_by_its_short_name() {
     let theirs: BoardReply = serde_json::from_str(&std::fs::read_to_string(&seen).unwrap()).unwrap();
     let BoardReply::Board { board: theirs } = theirs else { panic!("{theirs:?}") };
     assert_eq!(theirs.project.name, "The demo");
+    assert_eq!(theirs.project.workspace, None);
     assert_eq!(theirs.project.description, None);
 
     // Left empty, the description is taken away; a name is refused when it is not one.
-    assert_eq!(scene.cf4(&["project", "describe", ""]), "The demo has no description.\n");
+    assert_eq!(scene.cf4(&["project", "describe", ""]), "demo / The demo has no description.\n");
     assert_eq!(scene.board().project.description, None);
     let (ok, _, why) = scene.cf4_raw(&["project", "rename", &"n".repeat(101)]);
     assert!(!ok && why.contains("at most 100 characters"), "{why}");

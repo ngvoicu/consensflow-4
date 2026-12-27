@@ -147,8 +147,9 @@ pub(crate) fn parse(line: &mut Line, verb: &[&str], cwd: &Path, remote: bool) ->
             description: line.option("--description"),
             fork: line.switch("--fork"),
         }),
+        // Renames this thread only (workspace/project rename stays in the app).
         ["project", "rename"] => Command::Call(BoardCall::ProjectRename {
-            name: text_of(line.all.get(2..).unwrap_or(&[]), "the name")?,
+            name: text_of(line.all.get(2..).unwrap_or(&[]), "the thread's name")?,
             workspace: false,
         }),
         // Empty takes the description away, so no text is not an error here.

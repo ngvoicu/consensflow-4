@@ -312,14 +312,10 @@ fn a_project_keeps_its_short_name_and_folder_when_it_is_renamed_and_described() 
     ledger.project_rename(project.id, "The demo").unwrap();
     ledger.project_describe(project.id, Some("what it is for")).unwrap();
     let now = ledger.project(project.id).unwrap().unwrap();
+    // Renaming the thread leaves its workspace's name ("demo") unchanged.
     assert_eq!(
         now,
-        Project {
-            name: "The demo".to_owned(),
-            workspace_name: "The demo".to_owned(),
-            description: Some("what it is for".to_owned()),
-            ..project.clone()
-        }
+        Project { name: "The demo".to_owned(), description: Some("what it is for".to_owned()), ..project.clone() }
     );
     // Found by its short name as before, and listed with what it has now.
     assert_eq!(ledger.project_by_slug("demo").unwrap(), Some(now.clone()));
@@ -7250,15 +7246,25 @@ fn a_project_has_a_workspace_of_its_name_which_threads_join_and_the_last_one_tak
         store.many("SELECT id, name FROM workspaces ORDER BY id", [], |row| Ok(Ok((row.get(0)?, row.get(1)?)))).unwrap()
     };
     let said = |id: i64| store.project(id).unwrap().unwrap().said();
-    store.project_add("other", "Other", "/work", 1).unwrap();
+    let other = store.project_add("other", "Other", "/work", 1).unwrap();
     let main = store.project_add("app", "App", "/work", 2).unwrap();
     assert_eq!((main.workspace_name.as_str(), &main.forked_from), ("App", &None));
-    // A project of one thread has one name.
-    store.project_rename(main.id, "Site").unwrap();
-    assert_eq!((workspaces()[1].1.as_str(), said(main.id).as_str()), ("Site", "Site"));
+
+    // Renaming the sole thread changes only the thread's name, leaving its workspace untouched.
+    store.project_rename(main.id, "Custom").unwrap();
+    let main_after = store.project(main.id).unwrap().unwrap();
+    assert_eq!((main_after.workspace_name.as_str(), main_after.name.as_str()), ("App", "Custom"));
+    assert_eq!((workspaces()[1].1.as_str(), said(main.id).as_str()), ("App", "App / Custom"));
+
+    // Renaming the workspace updates the workspace name without overwriting the custom thread name.
+    assert_eq!(store.workspace_rename(main.workspace_id, "Site").unwrap(), [main.id]);
+    let main_after_ws = store.project(main.id).unwrap().unwrap();
+    assert_eq!((main_after_ws.workspace_name.as_str(), main_after_ws.name.as_str()), ("Site", "Custom"));
+    assert_eq!((workspaces()[1].1.as_str(), said(main.id).as_str()), ("Site", "Site / Custom"));
 
     let thread =
         |slug, name, source| store.project_add_in_workspace(main.workspace_id, source, slug, name, "/work", 3).unwrap();
+    let untouched = thread("site-main", "Site", None);
     let billing = thread("site-billing", "Billing", None);
     let fork = thread("site-fork", "Fork", Some(billing.id));
     assert_eq!((billing.forked_from.as_deref(), fork.forked_from.as_deref()), (None, Some("site-billing")));
@@ -7266,24 +7272,37 @@ fn a_project_has_a_workspace_of_its_name_which_threads_join_and_the_last_one_tak
     assert_eq!(store.project(fork.id).unwrap(), Some(fork.clone()));
     assert_eq!(workspaces().len(), 2, "a thread makes no workspace");
 
-    // With threads beside it, a thread is renamed alone; the workspace takes along those of its name.
+    // A thread is renamed alone; renaming the workspace updates only threads that still matched the old workspace name.
     store.project_rename(billing.id, "Money").unwrap();
     assert_eq!(said(billing.id), "Site / Money");
-    assert_eq!(store.workspace_rename(main.workspace_id, "Shop").unwrap(), [main.id, billing.id, fork.id]);
-    assert_eq!([main.id, billing.id, fork.id].map(said), ["Shop", "Shop / Money", "Shop / Fork"]);
-    assert_eq!(said(1), "Other");
+    assert_eq!(
+        store.workspace_rename(main.workspace_id, "Shop").unwrap(),
+        [main.id, untouched.id, billing.id, fork.id]
+    );
+    assert_eq!(
+        [main.id, untouched.id, billing.id, fork.id].map(said),
+        ["Shop / Custom", "Shop", "Shop / Money", "Shop / Fork"]
+    );
+    assert_eq!(said(other.id), "Other");
     assert_eq!(store.workspace_rename(99, "Nobody's").unwrap(), Vec::<i64>::new());
 
-    // Any thread can go, the first and a fork's source too. The last takes the workspace with it.
+    // Any thread can go, the first and a fork's source too. Even once alone again, renaming the thread keeps the
+    // workspace name; the last thread removed takes the workspace with it.
     store.project_remove(main.id).unwrap();
+    store.project_remove(untouched.id).unwrap();
     store.project_remove(billing.id).unwrap();
     assert_eq!(store.project(fork.id).unwrap().unwrap().forked_from, None);
     assert_eq!(said(fork.id), "Shop / Fork");
     store.project_rename(fork.id, "Alone").unwrap();
-    assert_eq!(workspaces(), [(1, "Other".to_owned()), (main.workspace_id, "Alone".to_owned())]);
+    assert_eq!(workspaces(), [(other.workspace_id, "Other".to_owned()), (main.workspace_id, "Shop".to_owned())]);
+    assert_eq!(said(fork.id), "Shop / Alone");
     store.project_remove(fork.id).unwrap();
-    assert_eq!(workspaces(), [(1, "Other".to_owned())]);
+    assert_eq!(workspaces(), [(other.workspace_id, "Other".to_owned())]);
     assert!(store.project_add_in_workspace(main.workspace_id, None, "late", "Late", "/work", 4).is_err());
+
+    // A sole untouched thread whose name still matches its workspace name updates with workspace_rename.
+    assert_eq!(store.workspace_rename(other.workspace_id, "Renamed").unwrap(), [other.id]);
+    assert_eq!((workspaces()[0].1.as_str(), said(other.id).as_str()), ("Renamed", "Renamed"));
 }
 
 /// Two threads of one workspace: a source with a history in its memory, specs and routines, and the

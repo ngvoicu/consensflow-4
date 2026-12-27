@@ -1462,6 +1462,14 @@ fn reply_at(
         (call, BoardReply::NativeSpec { spec }) if !matches!(call, BoardCall::NativeSpecGet { .. }) => {
             crate::specs_cmd::render_spec_change(std::slice::from_ref(call), spec)
         }
+        (BoardCall::ProjectRename { workspace: true, .. }, BoardReply::ProjectRenamed { project, was }) => {
+            let now = project.workspace.as_ref().map_or(project.name.as_str(), |workspace| workspace.name.as_str());
+            if *was == now {
+                format!("Project {now} keeps its name.\n")
+            } else {
+                format!("Project {was} is now {now}.\n")
+            }
+        }
         _ => render(channel, Reader::of(caller_role, channel), !changes_a_task(call), reply, now_ms),
     };
     // A Counsel's draft, first written or written again: how it is changed while it waits.
@@ -1735,11 +1743,15 @@ fn render(channel: Channel, reader: Reader, task_in_full: bool, reply: &BoardRep
             format!("Project {} ({}) is at {}.\n", project_said(project), project.slug, project.dir)
         }
         BoardReply::ProjectRenamed { project, was } if *was == project.name => {
-            format!("{} keeps its name.\n", project.name)
+            format!("Thread {} keeps its name.\n", project_said(project))
         }
-        BoardReply::ProjectRenamed { project, was } => {
-            format!("{was} is now {}. Its short name for cf4 stays {}.\n", project.name, project.slug)
-        }
+        BoardReply::ProjectRenamed { project, was } => match &project.workspace {
+            Some(workspace) => format!(
+                "Thread {was} is now {}. Its short name for cf4 stays {}, and project {} keeps its name.\n",
+                project.name, project.slug, workspace.name
+            ),
+            None => format!("Thread {was} is now {}. Its short name for cf4 stays {}.\n", project.name, project.slug),
+        },
         BoardReply::ProjectDescribed { project } => match &project.description {
             Some(_) => format!("The description of {} is saved.\n", project_said(project)),
             None => format!("{} has no description.\n", project_said(project)),

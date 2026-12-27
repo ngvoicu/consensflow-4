@@ -315,7 +315,7 @@ fn a_threads_short_name_is_its_projects_and_its_own() {
 }
 
 #[test]
-fn a_workspace_is_renamed_with_its_only_thread_or_by_itself() {
+fn a_thread_and_its_workspace_are_renamed_independently() {
     let (board, project) = staffed();
     let ledger = board.ledger();
     let names = |id: i64| {
@@ -323,27 +323,39 @@ fn a_workspace_is_renamed_with_its_only_thread_or_by_itself() {
         (project.workspace_name, project.name)
     };
     let pair = |workspace: &str, thread: &str| (workspace.to_owned(), thread.to_owned());
-    // Its only thread: one name for both.
-    board.project_rename(&YOU, &project, "Shop").unwrap();
-    assert_eq!(names(project.id), pair("Shop", "Shop"));
 
-    // One of several: the workspace keeps its name.
+    // Renaming the sole thread changes only the thread's name, leaving its workspace unchanged.
+    board.project_rename(&YOU, &project, "Feature").unwrap();
+    assert_eq!(names(project.id), pair("Demo", "Feature"));
+
+    // Renaming the workspace updates the workspace name without overwriting the custom thread name.
+    let project = ledger.project(project.id).unwrap().unwrap();
+    assert_eq!(board.workspace_rename(&YOU, &project, "Shop").unwrap(), [project.id]);
+    assert_eq!(names(project.id), pair("Shop", "Feature"));
+
+    // With sibling threads: renaming a thread leaves the workspace name alone.
     let project = ledger.project(project.id).unwrap().unwrap();
     let billing = thread_of(&board, &project, "Billing", false).unwrap().0;
     let same = thread_of(&board, &project, "Shop", false).unwrap().0;
     board.project_rename(&YOU, &billing, "Refunds").unwrap();
     assert_eq!(names(billing.id), pair("Shop", "Refunds"));
-    assert_eq!(names(project.id), pair("Shop", "Shop"));
+    assert_eq!(names(project.id), pair("Shop", "Feature"));
+    assert_eq!(names(same.id), pair("Shop", "Shop"));
 
-    // The workspace itself, from any of its threads: those named like it go with it, and each is told.
+    // Renaming the workspace from any of its threads updates only threads still matching the old workspace name,
+    // keeping custom thread names intact, and returns every thread id.
     let other = started(&board, "/work/other", Some("Shop"), "p-other");
     let renamed = board.workspace_rename(&YOU, &billing, "  Store ").unwrap();
     assert_eq!(renamed.len(), 3);
     assert!([project.id, billing.id, same.id].iter().all(|id| renamed.contains(id)), "{renamed:?}");
-    assert_eq!(names(project.id), pair("Store", "Store"));
+    assert_eq!(names(project.id), pair("Store", "Feature"));
     assert_eq!(names(same.id), pair("Store", "Store"));
     assert_eq!(names(billing.id), pair("Store", "Refunds"));
     assert_eq!(names(other.id), pair("Shop", "Shop"), "another workspace of that name");
+
+    // A sole untouched thread whose name still matches the old workspace name updates with the workspace.
+    assert_eq!(board.workspace_rename(&YOU, &other, "Market").unwrap(), [other.id]);
+    assert_eq!(names(other.id), pair("Market", "Market"));
 
     // By the rules of a project's name, and the person's alone.
     for name in ["", "two\nlines", &"n".repeat(NAME_MOST + 1)] {
@@ -351,7 +363,7 @@ fn a_workspace_is_renamed_with_its_only_thread_or_by_itself() {
     }
     let member = board.caller(Some("p-chief")).unwrap();
     assert!(matches!(board.workspace_rename(&member, &project, "Theirs"), Err(BoardError::NotAllowed(_))));
-    assert_eq!(names(project.id), pair("Store", "Store"));
+    assert_eq!(names(project.id), pair("Store", "Feature"));
 }
 
 /// Each standing member is told its own past and nobody else's; those that take tasks are told nothing.

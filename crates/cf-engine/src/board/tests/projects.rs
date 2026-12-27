@@ -75,6 +75,16 @@ fn a_project_is_renamed_and_described_by_the_person_alone_and_keeps_its_short_na
     let you = Caller::Person;
     let renamed = demo.board.project_rename(&you, &demo.project, "  The demo  ").unwrap();
     assert_eq!(renamed.name, "The demo");
+    assert_eq!(renamed.workspace_name, demo.project.workspace_name);
+    assert_eq!(
+        Board::project_view(&renamed, &you).workspace,
+        Some(cf_proto::WorkspaceRef { id: renamed.workspace_id, name: demo.project.workspace_name.clone() })
+    );
+    for member in [&demo.chief, &demo.worker] {
+        let shown = Board::project_view(&renamed, member);
+        assert_eq!(shown.name, "The demo");
+        assert_eq!(shown.workspace, None);
+    }
     // Its short name and its folder are what they were, and it is found by them as before.
     assert_eq!((renamed.slug.as_str(), renamed.dir.as_str()), ("demo", "/work/demo"));
     assert_eq!(demo.board.project_for(&you, Some("demo"), None).unwrap(), renamed);

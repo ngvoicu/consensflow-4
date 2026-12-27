@@ -133,6 +133,107 @@ fn a_thread_is_named_with_its_project_and_says_what_it_was_forked_from() {
     );
 }
 
+#[test]
+fn project_renamed_reply_clarifies_thread_scope_and_preserved_project_name() {
+    let renamed_thread = ProjectView {
+        slug: "site".to_owned(),
+        name: "Feature".to_owned(),
+        workspace: Some(cf_proto::WorkspaceRef { id: 1, name: "Site".to_owned() }),
+        ..a_board().project
+    };
+    assert_eq!(
+        reply(&BoardReply::ProjectRenamed { project: renamed_thread.clone(), was: "Site".to_owned() }),
+        "Thread Site is now Feature. Its short name for cf4 stays site, and project Site keeps its name.\n"
+    );
+    assert_eq!(
+        reply(&BoardReply::ProjectRenamed { project: renamed_thread, was: "Feature".to_owned() }),
+        "Thread Site / Feature keeps its name.\n"
+    );
+
+    let same_name = ProjectView {
+        slug: "site".to_owned(),
+        name: "Site".to_owned(),
+        workspace: Some(cf_proto::WorkspaceRef { id: 1, name: "Site".to_owned() }),
+        ..a_board().project
+    };
+    assert_eq!(
+        reply(&BoardReply::ProjectRenamed { project: same_name, was: "Site".to_owned() }),
+        "Thread Site keeps its name.\n"
+    );
+
+    let older_host =
+        ProjectView { slug: "demo".to_owned(), name: "The demo".to_owned(), workspace: None, ..a_board().project };
+    assert_eq!(
+        reply(&BoardReply::ProjectRenamed { project: older_host.clone(), was: "demo".to_owned() }),
+        "Thread demo is now The demo. Its short name for cf4 stays demo.\n"
+    );
+    assert_eq!(
+        reply(&BoardReply::ProjectRenamed { project: older_host, was: "The demo".to_owned() }),
+        "Thread The demo keeps its name.\n"
+    );
+}
+
+#[test]
+fn workspace_rename_reply_for_call_names_project_scope() {
+    let call = |name: &str, workspace: bool| BoardCall::ProjectRename { name: name.to_owned(), workspace };
+    let view = |name: &str, workspace: &str| ProjectView {
+        slug: "site".to_owned(),
+        name: name.to_owned(),
+        workspace: Some(cf_proto::WorkspaceRef { id: 1, name: workspace.to_owned() }),
+        ..a_board().project
+    };
+
+    // Workspace rename on a custom-named thread reports the project rename without claiming the thread was renamed.
+    assert_eq!(
+        reply_for_call(
+            Channel::Cli,
+            None,
+            &call("Shop", true),
+            &BoardReply::ProjectRenamed { project: view("Feature", "Shop"), was: "Site".to_owned() },
+        ),
+        "Project Site is now Shop.\n"
+    );
+    // Workspace rename on a thread whose name matches the workspace reports the project rename.
+    assert_eq!(
+        reply_for_call(
+            Channel::Cli,
+            None,
+            &call("Shop", true),
+            &BoardReply::ProjectRenamed { project: view("Shop", "Shop"), was: "Site".to_owned() },
+        ),
+        "Project Site is now Shop.\n"
+    );
+    // No-op workspace rename reports that the project kept its name, even on a custom-named thread.
+    assert_eq!(
+        reply_for_call(
+            Channel::Cli,
+            None,
+            &call("Shop", true),
+            &BoardReply::ProjectRenamed { project: view("Feature", "Shop"), was: "Shop".to_owned() },
+        ),
+        "Project Shop keeps its name.\n"
+    );
+    assert_eq!(
+        reply_for_call(
+            Channel::Cli,
+            None,
+            &call("Shop", true),
+            &BoardReply::ProjectRenamed { project: view("Shop", "Shop"), was: "Shop".to_owned() },
+        ),
+        "Project Shop keeps its name.\n"
+    );
+    // Thread rename (`workspace: false`) continues to render thread-scoped wording.
+    assert_eq!(
+        reply_for_call(
+            Channel::Cli,
+            None,
+            &call("Feature", false),
+            &BoardReply::ProjectRenamed { project: view("Feature", "Site"), was: "Site".to_owned() },
+        ),
+        "Thread Site is now Feature. Its short name for cf4 stays site, and project Site keeps its name.\n"
+    );
+}
+
 /// `m-4335`: an archived project is said to be so in the list, and nothing more is said of one
 /// that is not; archived, closed again, restored or found not archived, each says what the
 /// person does next; its board says it is restored before it is resumed.

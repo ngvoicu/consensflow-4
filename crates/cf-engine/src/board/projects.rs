@@ -322,9 +322,9 @@ impl Board {
         self.ledger.member(copy.id)?.ok_or_else(|| BoardError::NotFound("the team member is gone".to_owned()))
     }
 
-    /// Gives a project another name to be shown by: some text on one line, at most 100
-    /// characters. Its short name and its folder stay, so it is found as before. Where it is its
-    /// workspace's only thread, the workspace is named with it.
+    /// Gives a thread (`project` row) another name to be shown by: some text on one line, at most
+    /// 100 characters. Its short name, its folder, and its workspace's name stay as they are (even
+    /// when it is the workspace's only thread).
     pub fn project_rename(&self, caller: &Caller, project: &Project, name: &str) -> Result<Project, BoardError> {
         Self::person_only(caller, "rename a project")?;
         let name = name_checked("project", name)?;
@@ -334,8 +334,9 @@ impl Board {
         })
     }
 
-    /// Gives the workspace `project` is a thread of another name, and each of its threads that still
-    /// has the workspace's old one. Gives back every thread of the workspace: each is told by that name.
+    /// Gives the workspace `project` is a thread of another name, and updates each of its threads
+    /// whose name still matched the old workspace name (leaving custom thread names untouched).
+    /// Gives back every thread of the workspace: each is shown under that workspace name.
     /// The person's alone.
     pub fn workspace_rename(&self, caller: &Caller, project: &Project, name: &str) -> Result<Vec<i64>, BoardError> {
         Self::person_only(caller, "rename a project")?;

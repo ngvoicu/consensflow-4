@@ -256,7 +256,8 @@ You only, from a terminal of your own
                                       settings. With --fork, it begins with this one's memory,
                                       specs and routines too, and each Chief and Counsel is
                                       told what was said here
-  cf4 project rename \"<name>\"         another name to show it by; its short name stays
+  cf4 project rename \"<name>\"         rename this thread; its short name and the parent
+                                      project's name stay (rename the project in the app)
   cf4 project describe \"<text>\"       one line of your own about it; empty takes it away
   cf4 project remove                  remove the project from ConsensFlow (keeps folder on disk)
   cf4 specs tree                      list files inside this project's specs folder
