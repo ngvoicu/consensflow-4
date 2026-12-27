@@ -1,7 +1,8 @@
 //! What `cf4 session-role` answers a harness's hook, and how a launch carries the person's own
 //! settings where its hooks would stand in for them. The hooks themselves are [`crate::hook`]'s.
 //!
-//! As a session starts it answers with the member's role, for the harnesses that take no
+//! As a session starts it answers with what the session is not known to hold of the member's role and
+//! rules, as the host gives it (the launch's own copy of the role where no host answers), for the harnesses that take no
 //! instructions for a run any other way (Devin, Muse Code) or resume with the old ones (Codex).
 //! They read the answer Claude Code's hooks give (`hookSpecificOutput.additionalContext`): a word
 //! only such a hook held was answered by Devin 3000.16.11, and Muse Code 1.4.25 kept the text alone
@@ -11,11 +12,13 @@
 //! same hook, `--quiet` too, then hands the Chief and Counsel the whole team again (Muse Code 1.5.1
 //! gave it to its model, seen live 2026-12-22; Codex says it does, by its hooks docs). Devin runs none
 //! as it compacts, and gives its model nothing its `PostCompaction` hook prints (3000.18.2, seen
-//! live 2026-12-22): that one only tells the board, and the next turn's hands them their team.
+//! live 2026-12-22): that one only tells the board, and the hook of its turns has the member read its
+//! role again.
 //!
-//! In a turn it answers with the board's word. For the Chief and Counsel, `--turn` tells what
-//! changed of the team, and to read an updated role brief, as the turn starts (`BCC-05`). For
-//! whoever takes tasks, `--mid-turn` tells how many messages wait, after a tool call. Each is a
+//! In a turn it answers with the board's word. For the Chief and Counsel, `--turn` gives the user's
+//! rules where they changed, says to read a role brief the session does not hold, and tells what
+//! changed of the team, as the turn starts (`BCC-05`). For whoever takes tasks, `--mid-turn` tells how
+//! many messages wait, and to read a role brief the session lost, after a tool call. Each is a
 //! `UserPromptSubmit` or `PostToolUse` hook, agy's `PreInvocation` or the Pi extension's own event.
 //! None asks the board anything between turns.
 //!
@@ -225,11 +228,11 @@ pub fn mid_turn_text(count: u64) -> Option<String> {
     }
 }
 
-/// What `cf4 session-role --mid-turn` prints where `count` messages wait: nothing for none, or for
-/// an event of no such step ([`is_mid_turn`]).
-pub fn mid_turn_answer(event: &[u8], count: u64) -> Option<String> {
+/// What `cf4 session-role --mid-turn` prints to add `said` to what an agent at work reads: nothing for
+/// no words, or for an event of no such step ([`is_mid_turn`]).
+pub fn mid_turn_answer(event: &[u8], said: &str) -> Option<String> {
     let event = own_event(event).filter(within_a_turn)?;
-    Some(adding(&event, "PostToolUse", &mid_turn_text(count)?))
+    (!said.is_empty()).then(|| adding(&event, "PostToolUse", said))
 }
 
 /// What `cf4 session-role --guard` prints before a call of one of the board's tools: that it is
@@ -336,6 +339,11 @@ pub fn start_answer(event: &[u8], text: &str) -> Option<String> {
         return None;
     }
     Some(answer(text)).filter(|said| said.len() <= ANSWER_MOST)
+}
+
+/// Whether an answer can give `text`, whichever event it is for: what the host gives a hook to hand on.
+pub fn fits_a_hook(text: &str) -> bool {
+    adding(&Value::Null, "UserPromptSubmit", text).len() <= ANSWER_MOST
 }
 
 fn starts_a_session(event: &Value) -> bool {
@@ -591,6 +599,21 @@ mod tests {
         assert_eq!(start_answer(br#"{"hookEventName":"SessionStart","conversationId":"c1"}"#, "news"), None);
     }
 
+    /// What the host takes to fit a hook fits it whichever event it answers: nothing the host offers is
+    /// then left unsaid for its length.
+    #[test]
+    fn what_fits_a_hook_is_answered_to_every_event() {
+        let most = (0..ANSWER_MOST).rev().find(|&most| fits_a_hook(&"a".repeat(most))).unwrap();
+        let text = "a".repeat(most);
+        let start = json!({ "hook_event_name": "SessionStart", "source": "startup" }).to_string();
+        let turn = json!({ "hook_event_name": "UserPromptSubmit" }).to_string();
+        let agys = json!({ "hookEventName": "PreInvocation", "invocationNum": 0 }).to_string();
+        assert!(start_answer(start.as_bytes(), &text).is_some());
+        assert!(turn_answer(turn.as_bytes(), &text).is_some());
+        assert!(turn_answer(agys.as_bytes(), &text).is_some());
+        assert_eq!(turn_answer(turn.as_bytes(), &(text + "a")), None);
+    }
+
     /// The hooks of the person's settings, with the board's `groups` in them, as a launch carries
     /// them.
     fn hooks_only_with(
@@ -701,15 +724,15 @@ mod tests {
     }
 
     #[test]
-    fn a_word_within_a_turn_says_how_many_messages_wait_and_nothing_of_them() {
+    fn a_word_within_a_turn_is_added_as_each_harness_reads_it() {
         const ONE: &str = "1 new message waits for you. End your turn at the next safe step to read it.";
         const THREE: &str = "3 new messages wait for you. End your turn at the next safe step to read them.";
         assert_eq!([0, 1, 3].map(mid_turn_text), [None, Some(ONE.to_owned()), Some(THREE.to_owned())]);
 
-        let said = |event: &Value, count| {
+        let said = |event: &Value, text| {
             let event = event.to_string();
             assert!(is_mid_turn(event.as_bytes()), "{event}");
-            let said = mid_turn_answer(event.as_bytes(), count).unwrap();
+            let said = mid_turn_answer(event.as_bytes(), text).unwrap();
             serde_json::from_str::<Value>(&said).unwrap()
         };
         // After a tool call, and as Pi's door asks: with its session alone, or with nothing.
@@ -719,16 +742,16 @@ mod tests {
             json!({}),
         ] {
             assert_eq!(
-                said(&event, 1),
+                said(&event, ONE),
                 json!({ "hookSpecificOutput": { "hookEventName": "PostToolUse", "additionalContext": ONE } }),
                 "{event}"
             );
-            assert_eq!(mid_turn_answer(event.to_string().as_bytes(), 0), None);
+            assert_eq!(mid_turn_answer(event.to_string().as_bytes(), ""), None);
         }
         // agy says it before a later model call of the turn, and leaves the first to the turn's own.
         let agy = |number: Value| json!({ "hookEventName": "PreInvocation", "conversationId": "c1", "invocationNum": number });
         assert_eq!(
-            said(&agy(json!(2)), 3),
+            said(&agy(json!(2)), THREE),
             json!({ "injectSteps": [{ "systemMessage": { "systemMessage": THREE } }] })
         );
         // Nothing for a turn's start, a helper agent's step, or what is no JSON.
@@ -743,7 +766,7 @@ mod tests {
             String::new(),
         ] {
             assert!(!is_mid_turn(event.as_bytes()), "{event}");
-            assert_eq!(mid_turn_answer(event.as_bytes(), 1), None, "{event}");
+            assert_eq!(mid_turn_answer(event.as_bytes(), ONE), None, "{event}");
         }
     }
 

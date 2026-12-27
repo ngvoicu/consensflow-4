@@ -518,9 +518,9 @@ fn stored_agent_facing_bodies_are_channel_neutral() {
     add("started_again_body", started_again_body("T-1"));
     add("ended_at_start_body", ended_at_start_body("npm test"));
     let lines = ["+ @w2: worker (standard) on pi".to_owned(), "- @r1: reviewer (light) on codex".to_owned()];
-    add("team_changed_body", team_changed_body(&lines, Some(&[MemberRole::Worker]), true));
+    add("team_changed_body", team_changed_body(&lines, Some(&[MemberRole::Worker])));
     let team = ["@chief: chief on claude".to_owned(), "@w2: worker (standard) on pi".to_owned()];
-    add("team_now_body", team_now_body(&team, Some(&[]), false));
+    add("team_now_body", team_now_body(&team, Some(&[])));
     for role in [MemberRole::Chief, MemberRole::Counsel] {
         for (by, brief) in
             [(CutBy::Host, None), (CutBy::Person, Some(("m-1", "the user", "do it"))), (CutBy::Switch, None)]
@@ -628,14 +628,12 @@ fn stored_agent_facing_bodies_are_channel_neutral() {
             }
         }
     }
-    add("rules_changed_body", rules_changed_body().to_owned());
+    add("rules_now_body", rules_now_body(""));
+    add("rules_now_body", rules_now_body(&user_rules_section(MemberRole::Chief, "Be brief.", "")));
     for (what, body) in &bodies {
         assert_eq!(leaks_how(body), None, "{what} says how, not what:\n{body}");
         assert!(!body.contains("the person"), "{what} says 'the person':\n{body}");
     }
-    // How to re-read is said on read, in the reader's channel.
-    let changed = rules_changed_body();
-    assert!(!changed.contains("cf4 ") && !changed.contains("role_read"), "{changed}");
 }
 
 /// What a brief says of the user's rules before giving them.
@@ -775,16 +773,27 @@ fn built_in_prompts_cover_every_role_with_no_placeholder_left() {
     assert_eq!(built_in_role_prompts(), built);
 }
 
+/// Rules given apart from the brief are the section the brief ends with, said to replace earlier ones;
+/// rules that are gone are said to be.
 #[test]
-fn rereading_the_role_brief_is_said_in_the_readers_channel() {
-    assert_eq!(reread_role_brief(Channel::Cli), "Re-read your role brief with: cf4 role.");
-    assert_eq!(reread_role_brief(Channel::Mcp), "Re-read your role brief by calling `role_read`.");
-    // The command each names is the one `role_read` is in that channel.
+fn rules_that_changed_are_given_as_the_briefs_own_section() {
+    let section = user_rules_section(MemberRole::Chief, "Use British spelling.", "Keep it short.");
+    let ruled = with_user_rules("Brief.\n".to_owned(), MemberRole::Chief, "Use British spelling.", "Keep it short.");
+    assert_eq!(ruled, format!("Brief.\n\n{section}"));
+    assert_eq!(with_rules_section("Brief.\n".to_owned(), &section), ruled);
+    let now = rules_now_body(&section);
+    assert!(now.contains("replace any user's rules you were given before"), "{now}");
+    assert!(now.ends_with(section.trim_end()), "{now}");
+    assert_eq!(user_rules_section(MemberRole::Chief, " \n", ""), "");
+    let gone = rules_now_body("");
+    assert!(gone.contains("no longer apply") && !gone.contains("<user_rules>"), "{gone}");
+}
+
+#[test]
+fn where_to_read_the_role_brief_is_said_in_the_readers_channel() {
+    // The command each names is the one `role_read` is in that channel. Neither says anything of
+    // rules that are gone: only the brief's own first line does, in no channel's words.
     let role_read = commands(MemberRole::Worker).into_iter().find(|cmd| cmd.op == "role_read").unwrap();
-    assert!(reread_role_brief(Channel::Cli).contains(role_read.cli));
-    assert!(reread_role_brief(Channel::Mcp).contains(&format!("`{}`", role_read.op)));
-    // So is where to read it before a turn. Neither says anything of rules that are gone: only
-    // the brief's own first line does, in no channel's words.
     assert!(read_role_brief_first(Channel::Cli).ends_with(&format!("with: {}.", role_read.cli)));
     assert!(read_role_brief_first(Channel::Mcp).ends_with(&format!("by calling `{}`.", role_read.op)));
     assert!(!read_role_brief_first(Channel::Mcp).contains("cf4"));
@@ -1133,24 +1142,21 @@ fn approved_available_roles_are_every_role_and_where_to_see_who_is_staffed() {
     }
 }
 
-/// The team news names the roles staffed where it is given them, says so where there are none,
-/// and tells of the brief only where it changed.
+/// The team news names the roles staffed where it is given them, and says so where there are none.
 #[test]
-fn approved_team_news_names_the_staffed_roles_and_a_changed_brief_apart() {
+fn approved_team_news_names_the_staffed_roles() {
     let lines = ["+ @w1: worker (standard)".to_owned()];
     let changed = "The team changed since you last saw it:\n+ @w1: worker (standard)";
     let staffed = "Staffed delegatable roles now: architect, worker.";
     let none = "No delegatable roles are staffed right now — handle work directly.";
-    let brief = "Your role brief changed: read it again.";
     let two = [MemberRole::Architect, MemberRole::Worker];
-    assert_eq!(team_changed_body(&lines, None, false), changed);
-    assert_eq!(team_changed_body(&lines, Some(&two), false), format!("{changed}\n{staffed}"));
-    assert_eq!(team_changed_body(&lines, Some(&[]), false), format!("{changed}\n{none}"));
-    assert_eq!(team_changed_body(&lines, None, true), format!("{changed}\n{brief}"));
+    assert_eq!(team_changed_body(&lines, None), changed);
+    assert_eq!(team_changed_body(&lines, Some(&two)), format!("{changed}\n{staffed}"));
+    assert_eq!(team_changed_body(&lines, Some(&[])), format!("{changed}\n{none}"));
     let now = "Your team as it stands:\n@chief: chief";
     let team = ["@chief: chief".to_owned()];
-    assert_eq!(team_now_body(&team, Some(&[]), true), format!("{now}\n{none}\n{brief}"));
-    assert_eq!(team_now_body(&team, Some(&two), false), format!("{now}\n{staffed}"));
+    assert_eq!(team_now_body(&team, Some(&[])), format!("{now}\n{none}"));
+    assert_eq!(team_now_body(&team, Some(&two)), format!("{now}\n{staffed}"));
 }
 
 #[test]

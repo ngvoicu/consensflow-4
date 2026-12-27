@@ -20,4 +20,8 @@ status: Osc7501Record | null,
 /**
  * Why it is not getting on, when it is not: as `MemberView::held` says it of a member.
  */
-held: string | null, };
+held: string | null, 
+/**
+ * As [`MemberView::launch_warning`], of this terminal.
+ */
+launchWarning?: string, };

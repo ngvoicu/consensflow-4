@@ -478,6 +478,15 @@ impl Harness for Codex {
         true
     }
 
+    fn launch_warning(&self, member: &MemberLaunch<'_>) -> Option<String> {
+        member.via_batch_shim.then(|| {
+            crate::without_hooks(
+                "Codex starts here through a batch file, which cannot be given them. Install Codex so that codex.exe \
+                 is found first, then restart this terminal.",
+            )
+        })
+    }
+
     /// A Codex thread id is a UUIDv7 whose first 48 bits are the time the thread began.
     fn session_began_ms(&self, name: &str) -> Option<u64> {
         crate::record::uuidv7_ms(name)

@@ -847,9 +847,9 @@ fn sub_agent_refused() -> catalog::CatalogError {
 }
 
 /// What a harness's own hook is handed as a session starts (or completes a turn via Codex
-/// `--notify`), recording the root session ID on the host and, unless `quiet`, answering with the
-/// member's live role brief from the host socket when reachable (falling back to the cached `role`
-/// file if offline, `ARCH-16`) for a session of the terminal's own (`cf_harness::session_role`).
+/// `--notify`), recording the root session ID on the host and, unless `quiet`, answering with what a
+/// session of the terminal's own lacks of its member's role brief, as the host says (the launch's
+/// `role` file where none answers, `ARCH-16`; `cf_harness::session_role`).
 /// Never fails or writes to stderr so a hook never blocks its harness.
 fn say_the_role(input: &mut dyn BufRead, out: &mut dyn Write, env: &Env, invocation: &Invocation, cwd: &Path) {
     let Command::SessionRole { role, mode, payload } = &invocation.command else {
@@ -907,10 +907,12 @@ fn say_the_role(input: &mut dyn BufRead, out: &mut dyn Write, env: &Env, invocat
         SessionRoleMode::MidTurn => {
             if cf_harness::session_role::is_mid_turn(&event) && !of_a_sub_agent(env, &event) {
                 let said = on_the_hooks_line(env, invocation, cwd, None, async |line| {
-                    let BoardReply::MidTurn { count } = line.call(BoardCall::MidTurnCheck).await.ok()? else {
+                    let BoardReply::MidTurn { count, read_role } = line.call(BoardCall::MidTurnCheck).await.ok()?
+                    else {
                         return None;
                     };
-                    cf_harness::session_role::mid_turn_answer(&event, count.into())
+                    let said = render::mid_turn(channel_told(env), count, read_role);
+                    cf_harness::session_role::mid_turn_answer(&event, &said)
                 });
                 print_answer(out, said.as_deref());
             }
@@ -945,29 +947,24 @@ fn say_the_role(input: &mut dyn BufRead, out: &mut dyn Write, env: &Env, invocat
         // given again, by the next turn's hook or with the next read.
         SessionRoleMode::Turn => {
             on_the_hooks_line(env, invocation, cwd, session, async |line| {
-                let asks = BoardCall::TeamNews { told: None, compacted, role_given: false };
+                let news = news_for(line, compacted, false).await??;
                 let answer = |news: &str| cf_harness::session_role::turn_answer(&event, news);
-                team_news_handed(line, asks, answer, out).await
+                hand_on(line, news, false, answer, out).await
             });
             return;
         }
-        // The host is told the session, where the harness names it, and nothing is printed but to a
-        // Chief or a Counsel whose session was compacted, named or not: the team it was told is
-        // handed to it again.
+        // The host is told the session, where the harness names it, and nothing is printed but to
+        // one just compacted, named or not, that lacks something: the team a Chief or a Counsel was
+        // told, rules that changed.
         SessionRoleMode::Quiet | SessionRoleMode::Notify => {
-            let named = session.is_some();
-            if named || compacted {
+            if compacted {
                 on_the_hooks_line(env, invocation, cwd, session, async |line| {
-                    if named {
-                        hook_asks(line, true).await;
-                    }
-                    if compacted {
-                        let asks = BoardCall::TeamNews { told: None, compacted, role_given: false };
-                        let answer = |news: &str| cf_harness::session_role::start_answer(&event, news);
-                        team_news_handed(line, asks, answer, out).await?;
-                    }
-                    Some(())
+                    let news = news_for(line, compacted, false).await??;
+                    let answer = |news: &str| cf_harness::session_role::start_answer(&event, news);
+                    hand_on(line, news, false, answer, out).await
                 });
+            } else if session.is_some() {
+                on_the_hooks_line(env, invocation, cwd, session, async |line| line.call(BoardCall::Started).await.ok());
             }
             return;
         }
@@ -979,50 +976,37 @@ fn say_the_role(input: &mut dyn BufRead, out: &mut dyn Write, env: &Env, invocat
         | SessionRoleMode::StopFailure
         | SessionRoleMode::PermissionTimeout => {}
     }
-    // A compacted session is handed the team with its role, in the one answer its harness reads.
-    // Where the two are too long together it is given the role alone, and the team, not said to have
-    // been handed on, with its next turn; as its role is, where that alone is too long. Kept out
-    // here, what the host said and what was printed of it stand, however late the rest is.
-    let (mut live, mut handed) = (None, false);
+    // A session that starts is given what the host knows it to lack, or nothing. Only where no host
+    // answers is it given the role as the launch wrote it down, which nobody then knows it has: its
+    // first inbox read brings it again. Kept out here, that the host answered stands however late the
+    // rest is, so that the role is never printed twice.
+    let mut answered = false;
     on_the_hooks_line(env, invocation, cwd, session, async |line| {
-        let brief = live.insert(hook_asks(line, false).await?);
-        let answer = |news: &str| {
-            let said = cf_harness::session_role::start_answer(&event, &format!("{brief}\n\n{news}"));
-            handed = said.is_some();
-            said
-        };
-        if compacted {
-            let role_given = cf_harness::session_role::start_answer(&event, brief).is_some();
-            let asks = BoardCall::TeamNews { told: None, compacted, role_given };
-            team_news_handed(line, asks, answer, out).await?;
-        }
-        Some(())
+        let news = news_for(line, compacted, true).await?;
+        answered = true;
+        let answer = |news: &str| cf_harness::session_role::start_answer(&event, news);
+        hand_on(line, news?, true, answer, out).await
     });
-    if handed {
+    if answered {
         return;
     }
-    let text = match live {
-        Some(brief) => brief,
-        None => {
-            let Some(path) = role else {
-                return;
-            };
-            let Ok(bytes) = std::fs::read(path) else {
-                return;
-            };
-            String::from_utf8_lossy(&bytes).into_owned()
-        }
+    let Some(kept) = role.and_then(|path| std::fs::read(path).ok()) else {
+        return;
     };
-    // A brief past what the harness takes of a hook is pointed to instead, in the terminal's own
-    // channel, as `cf4` reads it everywhere: the board's tools unless it was given the command line
-    // alone (`CF4_CHANNEL=cli`).
-    let channel = if env.text("CF4_CHANNEL") == Some("cli") {
+    // One past what the harness takes of a hook is pointed to instead.
+    let instead = cf_engine::text::role_brief_too_long_for_a_hook(channel_told(env));
+    let said = cf_harness::session_role::answer_to(&event, &String::from_utf8_lossy(&kept), instead);
+    print_answer(out, said.as_deref());
+}
+
+/// The channel the board told this terminal to use: its tools, unless it was given the command line
+/// alone (`CF4_CHANNEL=cli`).
+fn channel_told(env: &Env) -> cf_engine::text::Channel {
+    if env.text("CF4_CHANNEL") == Some("cli") {
         cf_engine::text::Channel::Cli
     } else {
         cf_engine::text::Channel::Mcp
-    };
-    let instead = cf_engine::text::role_brief_too_long_for_a_hook(channel);
-    print_answer(out, cf_harness::session_role::answer_to(&event, &text, instead).as_deref());
+    }
 }
 
 /// Prints a hook's answer, where it has one.
@@ -1064,33 +1048,37 @@ fn on_the_hooks_line<T>(
     })
 }
 
-/// `asks` `line`'s host for the news its terminal has not been told, writes it to `out` as `answer`
-/// words it for the harness, and says it was handed on (`BCC-05`). None where any of it was not done.
-async fn team_news_handed(
+/// What a hook is to hand to its session, and the revision that says it did.
+struct News {
+    text: String,
+    revision: String,
+}
+
+/// Asks `line`'s host what its session is not known to have been told ([`BoardCall::TeamNews`]). None
+/// where the host did not answer; an answer may be that there is nothing.
+async fn news_for(line: &Line, compacted: bool, starts: bool) -> Option<Option<News>> {
+    match line.call(BoardCall::TeamNews { told: None, compacted, starts }).await.ok()? {
+        BoardReply::TeamNews { news, revision } => {
+            Some(news.zip(revision).map(|(text, revision)| News { text, revision }))
+        }
+        _ => None,
+    }
+}
+
+/// Writes `news` to `out` as `answer` words it for the harness, and only then says it was handed on
+/// (`BCC-05`). None where any of it was not done.
+async fn hand_on(
     line: &Line,
-    asks: BoardCall,
+    news: News,
+    starts: bool,
     answer: impl FnOnce(&str) -> Option<String>,
     out: &mut dyn Write,
 ) -> Option<()> {
-    let BoardReply::TeamNews { news: Some(news), revision: Some(revision) } = line.call(asks).await.ok()? else {
-        return None;
-    };
-    let said = answer(&news)?;
+    let said = answer(&news.text)?;
     out.write_all(said.as_bytes()).ok()?;
     out.flush().ok()?;
-    line.call(BoardCall::TeamNews { told: Some(revision), compacted: false, role_given: false }).await.ok().map(drop)
-}
-
-/// What a hook asks the host on `line`, which carries its session. A quiet one (`--quiet`,
-/// `--notify`) only tells the host the session, with `Started`, which only looks: it neither
-/// stamps the pane's brief revision with a brief nobody reads nor builds one. Another asks for
-/// the live role brief it prints.
-async fn hook_asks(line: &Line, quiet: bool) -> Option<String> {
-    let call = if quiet { BoardCall::Started } else { BoardCall::RoleBrief };
-    match line.call(call).await.ok()? {
-        BoardReply::RoleBrief { brief, .. } if !brief.trim().is_empty() => Some(brief),
-        _ => None,
-    }
+    let told = BoardCall::TeamNews { told: Some(news.revision), compacted: false, starts };
+    line.call(told).await.ok().map(drop)
 }
 
 /// `cf4 spec export --out <dir> --json`: the export's reply as `--json` prints it, with the folder

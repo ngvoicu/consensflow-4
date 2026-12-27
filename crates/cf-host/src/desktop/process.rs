@@ -28,6 +28,7 @@
 use std::ffi::OsString;
 #[cfg(any(unix, windows))]
 use std::io::Read as _;
+#[cfg(any(unix, test))]
 use std::io::Write as _;
 use std::path::{Component, Path, PathBuf};
 use std::process::{Child, Stdio};

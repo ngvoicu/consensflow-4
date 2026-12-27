@@ -248,6 +248,8 @@ pub struct Telling {
     first_turn_within_ms: u64,
     /// The harness has reported work since the pane started: its first turn has begun.
     turn_seen: bool,
+    /// The pane is still to be asked, once, to read its role ([`Self::ask_for_role_boot`]).
+    role_boot_due: bool,
 }
 
 impl Telling {
@@ -283,6 +285,7 @@ impl Telling {
             error_retry: None,
             first_turn_within_ms: 0,
             turn_seen: false,
+            role_boot_due: false,
         }
     }
 
@@ -725,6 +728,16 @@ impl Telling {
         matches!(self.phase, DeliveryPhase::LineInPrompt { person_entered: false, .. })
     }
 
+    /// Its launch gave the pane no role: it is to be asked once to read it, until a line of the
+    /// board's goes in, whichever it is.
+    pub fn ask_for_role_boot(&mut self) {
+        self.role_boot_due = true;
+    }
+
+    pub fn role_boot_due(&self) -> bool {
+        self.role_boot_due
+    }
+
     /// The line itself survives mail arriving and cancelling the need for a new role request.
     pub fn role_boot_in_prompt(&self) -> bool {
         matches!(self.phase, DeliveryPhase::LineInPrompt { upto: ROLE_BOOT_HEAD, person_entered: false, .. })
@@ -1003,6 +1016,7 @@ impl Telling {
     }
 
     pub fn enter_pressed(&mut self, now_ms: u64) {
+        self.role_boot_due = false;
         self.phase = match self.phase {
             DeliveryPhase::LineInPrompt { upto: ROLE_BOOT_HEAD, .. } => {
                 let grace = if self.turn_seen { TYPED_GRACE_MS } else { TYPED_GRACE_MS.max(self.first_turn_within_ms) };
@@ -1020,6 +1034,7 @@ impl Telling {
 
     /// The pane's input gate serializes file writes. Keep the reservation time for pickup grace.
     pub fn file_write_started(&mut self, now_ms: u64, upto: i64) {
+        self.role_boot_due = false;
         self.phase = DeliveryPhase::WritingFile { upto, at_ms: now_ms };
     }
 
@@ -1037,6 +1052,7 @@ impl Telling {
 
     /// The host runs at most one command for this pane at a time; returns its dispatch token.
     pub fn command_started(&mut self, upto: i64) -> u64 {
+        self.role_boot_due = false;
         self.dispatch = self.dispatch.wrapping_add(1);
         let token = self.dispatch;
         self.pending_command = Some((token, upto));

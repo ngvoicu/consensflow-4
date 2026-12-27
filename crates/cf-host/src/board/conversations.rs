@@ -482,7 +482,7 @@ impl BoardRuntime {
         } else {
             // Written down after its pane was told the team: a start on it again has seen that
             // team (`BCC-05`).
-            self.team_told_kept(key);
+            self.told_kept(key);
         }
         drop(turn);
         if let Some(copy) = old.filter(|_| archived) {
@@ -651,7 +651,7 @@ impl BoardRuntime {
             // Found after its pane was told the team: a start on it again has seen that team
             // (`BCC-05`).
             if still_running {
-                self.team_told_kept(key);
+                self.told_kept(key);
             }
             return true;
         }

@@ -183,6 +183,8 @@ pub enum Start {
     /// step can begin another, as `/new` typed in Devin's terminal does, by writing its name
     /// to `<steps>.own-session`.
     NamesInItsRecord,
+    /// Is told its role by its start hook alone, as Devin and Muse Code are: a step runs the hook.
+    ToldByItsHook,
 }
 
 pub struct Scripted {
@@ -222,6 +224,7 @@ impl Scripted {
                 "CannotTakeUp" => Start::CannotTakeUp,
                 "ServesTheBoard" => Start::ServesTheBoard,
                 "NamesInItsRecord" => Start::NamesInItsRecord,
+                "ToldByItsHook" => Start::ToldByItsHook,
                 other => panic!("no such start: {other}"),
             },
             briefed: briefed == "true",
@@ -294,6 +297,10 @@ impl Harness for Scripted {
 
     fn meta(&self) -> cf_harness::HarnessMeta {
         standin_meta(self.id(), self.program())
+    }
+
+    fn tells_role_by_hook(&self) -> bool {
+        self.start == Start::ToldByItsHook
     }
 
     /// As Muse Code's: a file in the person's config folder, carried along.
@@ -450,7 +457,7 @@ impl Harness for Scripted {
         env.push(("STANDIN_OWN_SETTINGS".to_owned(), own));
         match self.start {
             // Its record is set below, with the conversation.
-            Start::Normal | Start::NamesInItsRecord => {}
+            Start::Normal | Start::NamesInItsRecord | Start::ToldByItsHook => {}
             Start::Silent => env.push(("STANDIN_SILENT".to_owned(), "1".to_owned())),
             Start::Dies => env.push(("STANDIN_DIES".to_owned(), "1".to_owned())),
             Start::Blips => env.push(("STANDIN_BLIPS".to_owned(), "1".to_owned())),
@@ -815,12 +822,13 @@ impl Host {
         let socket = root.join("host.sock");
         let server = HostServer::new(&socket).with_board(board_config(root, harnesses, env));
         let shutdown = server.shutdown_handle();
+        let bound = server.bound();
         let thread = std::thread::spawn(move || {
             tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap().block_on(async move {
                 server.run().await.unwrap();
             });
         });
-        wait(5, "the host's socket", || socket.exists());
+        wait(5, "the host to listen", || *bound.borrow());
         Self { socket, here: Some((shutdown, thread)), apart: None }
     }
 
@@ -927,6 +935,11 @@ impl Scene {
     /// A bare scene (host running, project folder ready, no project added yet) on `door`.
     pub fn bare_new(door: Door) -> Self {
         Self::bare_with(Scripted { door, start: Start::Normal, briefed: true, says: Says::Nothing })
+    }
+
+    /// A bare scene on `door` whose stand-in is told its role by its start hook alone.
+    pub fn bare_told_by_its_hook(door: Door) -> Self {
+        Self::bare_with(Scripted { door, start: Start::ToldByItsHook, briefed: true, says: Says::Nothing })
     }
 
     /// A bare scene (host running, project folder ready, no project added yet) on `harness`.
@@ -1046,7 +1059,7 @@ impl Scene {
     pub fn with_no_git(chief_steps: &[&str]) -> Self {
         use std::os::unix::fs::PermissionsExt;
         let tmp = tempfile::tempdir().unwrap();
-        let root = std::fs::canonicalize(tmp.path()).unwrap();
+        let root = cf_base::paths::canonical(tmp.path()).unwrap();
         let (project, out, first) = (root.join("demo"), root.join("out"), root.join("found-first"));
         for folder in [&project, &out, &first] {
             std::fs::create_dir_all(folder).unwrap();
@@ -1072,7 +1085,7 @@ impl Scene {
     /// Does not register a project on the board yet; callers run `cf4 project add --harness ...`.
     pub fn make(worktree_of: Option<&Path>, host: impl FnOnce(&Path) -> Host) -> Self {
         let tmp = tempfile::tempdir().unwrap();
-        let root = std::fs::canonicalize(tmp.path()).unwrap();
+        let root = cf_base::paths::canonical(tmp.path()).unwrap();
         let project = root.join("demo");
         let out = root.join("out");
         std::fs::create_dir_all(&out).unwrap();

@@ -149,10 +149,11 @@ pub(super) struct Changes {
     /// `EndUnconfirmed` protected runs (standing seats and blocked `BCC-01` stages) collected by
     /// `MemberStop` or `ProjectClose` to be re-probed off-turn (`BLKR-1`, `BCC-01`).
     unconfirmed_recheck: Option<lifecycle::UnconfirmedRecheck>,
-    briefs: BriefChanges,
-    /// The role brief this call answers was built without its thread's rules, which could not be
-    /// read ([`LivePane::rules_owed`]).
-    rules_owed: bool,
+    /// The files that hold the role brief of each standing member whose rules this call changed, as
+    /// they are to be.
+    role_files: Vec<cf_harness::LaunchFile>,
+    /// What the session that called holds of its role brief with this reply.
+    acked: Option<AckedRevisions>,
     inbox: Option<InboxRead>,
     /// The Chief, Counsel or Coordinator hired into this project, whose terminal starts once that is
     /// committed.
@@ -206,6 +207,18 @@ impl BoardRuntime {
         Ok(reply)
     }
 
+    /// The hook that gives a session its role can run while its terminal is still being launched, with
+    /// the board's turn held, before its pane is in its slot: it waits for that, or what it hands on
+    /// would be taken for nobody's.
+    fn wait_for_its_pane(&self, caller: &Caller, request: &Request<'_>, call: &BoardCall) {
+        let (Caller::Member(member), BoardCall::TeamNews { starts: true, .. }) = (caller, call) else { return };
+        let key = self.key_of_caller(member);
+        let installed = |live: &LivePane| Some(live.grant.as_str()) == request.pass;
+        if !self.slots().get(&key).and_then(|slot| slot.live.as_ref()).is_some_and(installed) {
+            drop(self.lock_turn());
+        }
+    }
+
     fn lock_turn(&self) -> std::sync::MutexGuard<'_, ()> {
         self.turn.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
     }
@@ -230,6 +243,9 @@ impl BoardRuntime {
             .then(|| self.lock_turn());
         let (mut caller, run_gen) = self.authenticate(&request)?;
         self.note_call_from(&caller, request.pass, &call);
+        if auth.is_none() {
+            self.wait_for_its_pane(&caller, &request, &call);
+        }
         // Refuse owner-only reads before inspecting or recording a member's session.
         check_audience(policy.audience, &caller, AudienceCheck::BeforeSession)?;
         self.check_imported_session(&caller, request.session)?;

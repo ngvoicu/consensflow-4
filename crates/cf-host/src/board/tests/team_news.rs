@@ -25,11 +25,9 @@ fn standing_seat(
     told: bool,
 ) -> PaneKey {
     rt.board.ledger().run_grant_issue(grant, member.id, None, 1, 10_000).unwrap();
-    let brief = rt.role_brief_for(member, member.role, text::Channel::Cli);
     let mut live = dummy_live_pane(grant, grant, Telling::new(Way::Typed { enter_after_ms: 100 }, 0, 0));
     live.has_read = true;
-    live.brief_revision = fnv1a_64(brief.as_bytes());
-    live.launch_revision = live.brief_revision;
+    launched_with_its_brief(rt, member, &mut live);
     live.team_told = told.then(|| rt.roster_of(p.id, member));
     let key = PaneKey::own(member.id);
     rt.slots().insert(key, TerminalSlot { live: Some(live), ..Default::default() });
@@ -40,13 +38,7 @@ fn standing_seat(
 /// it was handed on by.
 fn asked(rt: &Arc<BoardRuntime>, grant: &str) -> (Option<String>, Option<String>) {
     match rt
-        .handle(
-            Some(grant),
-            Some("p"),
-            None,
-            None,
-            BoardCall::TeamNews { told: None, compacted: false, role_given: false },
-        )
+        .handle(Some(grant), Some("p"), None, None, BoardCall::TeamNews { told: None, compacted: false, starts: false })
         .unwrap()
     {
         BoardReply::TeamNews { news, revision } => (news, revision),
@@ -56,7 +48,7 @@ fn asked(rt: &Arc<BoardRuntime>, grant: &str) -> (Option<String>, Option<String>
 
 /// The turn's hook saying it handed on the news of `revision`: nothing is answered.
 fn handed_on(rt: &Arc<BoardRuntime>, grant: &str, revision: &str) {
-    let told = BoardCall::TeamNews { told: Some(revision.to_owned()), compacted: false, role_given: false };
+    let told = BoardCall::TeamNews { told: Some(revision.to_owned()), compacted: false, starts: false };
     let reply = rt.handle(Some(grant), Some("p"), None, None, told).unwrap();
     assert_eq!(reply, BoardReply::TeamNews { news: None, revision: None });
 }
@@ -303,7 +295,7 @@ async fn the_team_is_told_once_whether_the_hook_or_the_read_comes_first() {
     // Asked again before either: the same news, under the same revision.
     assert_eq!(asked(&rt, "rg-chief"), (Some(news.clone()), late.clone()));
     assert_eq!(read(&rt, key, "rg-chief").0, Some(news));
-    assert!(live_of(&rt, key, |live| live.team_offered.is_none()));
+    assert!(live_of(&rt, key, |live| live.offered.is_none()));
     // Said late, after another change was asked for: the other is still to be handed on.
     let w5 = hire("w5");
     let (next, revision) = asked(&rt, "rg-chief");
@@ -351,7 +343,7 @@ async fn a_conversation_told_no_team_yet_is_told_it_whole_once() {
 
     // A `/clear` in it (its session switched): the next turn is told the team whole again.
     rt.on_session_switched(key, "s-2");
-    assert!(live_of(&rt, key, |live| live.team_told.is_none() && live.team_offered.is_none()));
+    assert!(live_of(&rt, key, |live| live.team_told.is_none() && live.offered.is_none()));
     assert_eq!(turn_starts(&rt, "rg-chief-2").as_deref(), Some(whole));
 }
 
@@ -388,7 +380,7 @@ async fn the_team_a_conversation_was_told_is_kept_with_its_name() {
     assert_eq!(kept(), Some(("c-9".to_owned(), roster.clone())));
     // Named by its record as the turn ends, after it was told.
     rt.board.ledger().conversation_set(chief.id, None, "mock", "d-1", 1_000).unwrap();
-    rt.team_told_kept(key);
+    rt.told_kept(key);
     assert_eq!(kept(), Some(("d-1".to_owned(), roster)));
     // Switched: forgotten.
     rt.on_session_switched(key, "s-2");
@@ -396,25 +388,20 @@ async fn the_team_a_conversation_was_told_is_kept_with_its_name() {
 }
 
 /// The person types in a new terminal before its first read, the team having changed since its
-/// launch: the turn's hook hands it the team whole, and says its brief is to be read again only
-/// where that changed; its first read then gives neither again. A terminal launched with no brief is
-/// told by the hook to read it first, before the team: its first read brings it all the same.
+/// launch: the turn's hook hands it the team whole, and its first read then gives nothing again. A
+/// terminal that does not hold its brief as it is now, launched with an older one or with none, is told
+/// by the hook to read it first, before the team: its first read brings it all the same.
 #[tokio::test]
-async fn a_turn_before_the_first_read_is_told_the_team_whole_and_whether_its_brief_changed() {
+async fn a_turn_before_the_first_read_is_told_the_team_whole_and_where_its_missing_brief_is() {
     let tmp = tempfile::tempdir().unwrap();
     let rt = make_runtime(tmp.path(), Arc::new(ManualClock::at(10_000)));
     let p = project_of(&rt, tmp.path(), "p");
     let chief = member_on(&rt, &p, "chief", MemberRole::Chief, "mock", None);
     member_on(&rt, &p, "w1", MemberRole::Worker, "mock", None);
     let key = PaneKey::own(chief.id);
-    let launched = |grant: &str, briefed: bool, brief_revision: Option<u64>| {
+    let launched = |grant: &str| {
         standing_seat(&rt, &p, &chief, grant, false);
-        live_of(&rt, key, |live| {
-            live.has_read = false;
-            live.briefed = briefed;
-            live.role_in_harness = briefed;
-            live.brief_revision = brief_revision.unwrap_or(live.brief_revision);
-        });
+        live_of(&rt, key, |live| live.has_read = false);
     };
     let first_read = |key, grant: &str| {
         let BoardReply::Inbox { brief, standing, .. } =
@@ -425,23 +412,24 @@ async fn a_turn_before_the_first_read_is_told_the_team_whole_and_whether_its_bri
         live_of(&rt, key, |live| live.read_this_turn = None);
         (brief.is_some(), standing)
     };
-    launched("rg-chief", true, None);
+    launched("rg-chief");
     rt.handle(None, Some("p"), None, None, add("t1", MemberRole::Tester)).unwrap();
     let whole = "Your team as it stands:\n@chief: chief\n@t1: tester (standard)\n\
                  @w1: worker (standard)\nStaffed delegatable roles now: tester, worker.";
     assert_eq!(turn_starts(&rt, "rg-chief").as_deref(), Some(whole));
     assert_eq!(first_read(key, "rg-chief"), (false, None));
 
-    // Launched with a brief that is not the one it has now.
-    launched("rg-chief-1", true, Some(1));
-    assert_eq!(turn_starts(&rt, "rg-chief-1"), Some(format!("{whole}\nYour role brief changed: read it again.")));
-    assert_eq!(first_read(key, "rg-chief-1"), (false, None));
-
-    // Launched with no brief.
-    launched("rg-chief-2", false, None);
+    // Launched with a brief that is not the one it has now, or with none.
     let read_first = text::read_role_brief_first(text::Channel::Cli);
-    assert_eq!(turn_starts(&rt, "rg-chief-2"), Some(format!("{read_first}\n\n{whole}")));
-    assert_eq!(first_read(key, "rg-chief-2"), (true, None));
+    for (grant, role) in [("rg-chief-1", Some(1)), ("rg-chief-2", None)] {
+        launched(grant);
+        live_of(&rt, key, |live| {
+            live.carried = AckedRevisions { role, rules: None };
+            live.acked = live.carried;
+        });
+        assert_eq!(turn_starts(&rt, grant), Some(format!("{read_first}\n\n{whole}")));
+        assert_eq!(first_read(key, grant), (true, None));
+    }
 }
 
 /// The turn's hook names the session it runs in, as the quiet hook did before it (agy's
@@ -459,7 +447,7 @@ async fn the_turns_hook_names_its_session_and_one_begun_anew_is_told_the_team_wh
             Some("p"),
             Some(session),
             None,
-            BoardCall::TeamNews { told, compacted: false, role_given: false },
+            BoardCall::TeamNews { told, compacted: false, starts: false },
         )
         .unwrap()
     {
@@ -587,7 +575,7 @@ async fn a_counsels_turn_is_handed_nothing_of_a_sibling_counsel() {
 
     // The person: not for it. A worker, and a seat with no terminal: no news.
     let person =
-        rt.handle(None, Some("p"), None, None, BoardCall::TeamNews { told: None, compacted: false, role_given: false });
+        rt.handle(None, Some("p"), None, None, BoardCall::TeamNews { told: None, compacted: false, starts: false });
     assert!(matches!(person, Err(BoardError::NotAllowed(_))), "{person:?}");
     let w1 = rt.board.ledger().member_by_name(p.id, "w1").unwrap().unwrap();
     standing_seat(&rt, &p, &w1, "rg-w1", false);
@@ -607,7 +595,7 @@ async fn the_turns_news_is_of_the_members_own_project_wherever_its_hook_runs() {
     let (_p, _chief, _) = told_chief(&rt, tmp.path());
     rt.handle(None, Some("p"), None, None, add("w2", MemberRole::Worker)).unwrap();
     let launch_folder = tmp.path().join("launches/chief/role");
-    let call = BoardCall::TeamNews { told: None, compacted: false, role_given: false };
+    let call = BoardCall::TeamNews { told: None, compacted: false, starts: false };
     let reply = rt.handle(Some("rg-chief"), Some(&launch_folder.to_string_lossy()), Some("c-1"), None, call).unwrap();
     let BoardReply::TeamNews { news: Some(news), revision: Some(_) } = reply else {
         panic!("expected news, got {reply:?}");
@@ -789,7 +777,7 @@ async fn a_session_begun_anew_before_the_first_idle_is_told_the_team_whole() {
             Some("p"),
             Some(session),
             None,
-            BoardCall::TeamNews { told, compacted: false, role_given: false },
+            BoardCall::TeamNews { told, compacted: false, starts: false },
         )
         .unwrap()
     {
@@ -826,7 +814,7 @@ async fn an_offer_never_handed_on_is_old_once_the_team_is_back_to_what_was_told(
     let rt = make_runtime(tmp.path(), Arc::new(ManualClock::at(10_000)));
     let (p, chief, key) = told_chief(&rt, tmp.path());
     let told = rt.roster_of(p.id, &chief);
-    let offered = || live_of(&rt, key, |live| live.team_offered.as_ref().map(|offer| offer.revision.clone()));
+    let offered = || live_of(&rt, key, |live| live.offered.as_ref().map(|offer| offer.revision.clone()));
     let remove = |name: &str| {
         rt.handle(None, Some("p"), None, None, BoardCall::MemberRemove { name: name.into() }).unwrap();
     };
@@ -877,9 +865,9 @@ async fn a_compacted_session_is_told_the_team_whole_again_though_nothing_changed
     let rt = make_runtime(tmp.path(), Arc::new(ManualClock::at(10_000)));
     let (p, chief, key) = told_chief(&rt, tmp.path());
     rt.board.ledger().conversation_set(chief.id, None, "mock", "c-1", 1_000).unwrap();
-    rt.team_told_kept(key);
+    rt.told_kept(key);
     let compacted = |grant: &str| {
-        let call = BoardCall::TeamNews { told: None, compacted: true, role_given: false };
+        let call = BoardCall::TeamNews { told: None, compacted: true, starts: false };
         match rt.handle(Some(grant), Some("p"), None, None, call).unwrap() {
             BoardReply::TeamNews { news, revision } => (news, revision),
             other => panic!("expected TeamNews, got {other:?}"),
@@ -931,12 +919,12 @@ async fn a_compacted_devin_session_is_told_to_read_its_role_with_the_team_whole(
     standing_seat(&rt, &p, &chief, "rg-chief", true);
     live_of(&rt, key, |live| {
         live.started_on.0 = "devin".to_owned();
-        live.role_in_harness = true;
+        live.carried = AckedRevisions::default();
     });
     assert_eq!(asked(&rt, "rg-chief"), (None, None));
 
     // Its hook prints nothing of the answer, and so says nothing was handed on.
-    let compacted = BoardCall::TeamNews { told: None, compacted: true, role_given: false };
+    let compacted = BoardCall::TeamNews { told: None, compacted: true, starts: false };
     rt.handle(Some("rg-chief"), Some("p"), None, None, compacted).unwrap();
     let read_first = text::read_role_brief_first(text::Channel::Cli);
     let team = "Your team as it stands:\n@chief: chief\n\

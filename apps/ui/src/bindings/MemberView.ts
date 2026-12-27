@@ -101,6 +101,13 @@ pendingSwitch?: PendingSwitchView,
  */
 note: string | null, 
 /**
+ * That its own terminal was launched without what its harness needs to be told its role, its
+ * rules and what changes as it runs, and what the person can do about it. For a member that
+ * takes tasks, each terminal's ([`TerminalView::launch_warning`]). Left off the wire where the
+ * launch lacked nothing.
+ */
+launchWarning?: string, 
+/**
  * A standing member's own terminal or one per open task, oldest first. Includes running
  * panes and panes with a retained last screen. The first terminal supplies the member's
  * `pane_id`, `running`, `status` and `held` fields.

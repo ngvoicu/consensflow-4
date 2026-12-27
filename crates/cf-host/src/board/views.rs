@@ -223,6 +223,8 @@ impl BoardRuntime {
                 })
             })
             .collect();
+        let launch_warning = |key: PaneKey| self.slots().get(&key)?.live.as_ref()?.launch_warning.clone();
+        let own_warning = launch_warning(own_key);
         let (pane_id, running, status, held) = shown
             .first()
             .map(|(_, shown)| (shown.pane_id.clone(), shown.running, shown.status.clone(), shown.held.clone()))
@@ -233,7 +235,14 @@ impl BoardRuntime {
                 let task = key.task.map(cf_proto::board::task_label);
                 let pane_id = shown.pane_id?;
                 let held = link_first(task.as_deref(), shown.held, true);
-                Some(TerminalView { task, pane_id, running: shown.running, status: shown.status, held })
+                Some(TerminalView {
+                    task,
+                    pane_id,
+                    running: shown.running,
+                    status: shown.status,
+                    held,
+                    launch_warning: launch_warning(key),
+                })
             })
             .collect();
         // A task terminal whose live error is a rate limit now: this host's own indication, which
@@ -288,6 +297,7 @@ impl BoardRuntime {
             at_rest,
             pending_switch,
             note: (!note.is_empty()).then(|| note.join("; ")),
+            launch_warning: own_warning,
             terminals,
             off,
             availability,
@@ -756,8 +766,8 @@ fn scope_status(status: cf_proto::Osc7501Record) -> cf_proto::Osc7501Record {
 }
 
 fn scope_terminal(terminal: TerminalView) -> TerminalView {
-    let TerminalView { task, pane_id, running, status, held } = terminal;
-    TerminalView { task, pane_id, running, status: status.map(scope_status), held }
+    let TerminalView { task, pane_id, running, status, held, launch_warning: _ } = terminal;
+    TerminalView { task, pane_id, running, status: status.map(scope_status), held, launch_warning: None }
 }
 
 fn scope_member(member: MemberView) -> MemberView {
@@ -783,6 +793,7 @@ fn scope_member(member: MemberView) -> MemberView {
         at_rest,
         pending_switch: _,
         note: _,
+        launch_warning: _,
         terminals,
         off,
         mut availability,
@@ -816,6 +827,7 @@ fn scope_member(member: MemberView) -> MemberView {
         at_rest,
         pending_switch: None,
         note: None,
+        launch_warning: None,
         terminals: terminals.into_iter().map(scope_terminal).collect(),
         off,
         availability,
@@ -990,7 +1002,7 @@ fn scope_reply_non_diagnostic(reply: BoardReply) -> BoardReply {
         BoardReply::ForYou { messages } => BoardReply::ForYou { messages },
         BoardReply::Heard => BoardReply::Heard,
         BoardReply::TeamNews { news, revision } => BoardReply::TeamNews { news, revision },
-        BoardReply::MidTurn { count } => BoardReply::MidTurn { count },
+        BoardReply::MidTurn { count, read_role } => BoardReply::MidTurn { count, read_role },
         BoardReply::LogPage { messages, has_more } => {
             BoardReply::LogPage { messages: scope_messages(messages), has_more }
         }
@@ -1625,6 +1637,7 @@ mod tests {
         shown.model_name = Some(secret.into());
         shown.args = vec![secret.into()];
         shown.note = Some(secret.into());
+        shown.launch_warning = Some(secret.into());
         shown.started_on = Some(secret.into());
         shown.status = Some(cf_proto::Osc7501Record {
             state: ProgramState::Working,
@@ -1641,6 +1654,7 @@ mod tests {
             running: true,
             status: shown.status.clone(),
             held: None,
+            launch_warning: Some(secret.into()),
         });
         board.tasks[0].slot_wait = Some(cf_proto::SlotWait::QuotaThreshold { member: worker.name.clone() });
         let reply = BoardReply::Board { board };

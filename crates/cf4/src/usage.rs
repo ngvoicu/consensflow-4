@@ -253,8 +253,9 @@ You only, from a terminal of your own
   cf4 project thread \"<name>\" [--fork] [--description \"<text>\"]
                                       another thread of the project: a board, team and
                                       conversations of its own in the same folder, on the same
-                                      settings. With --fork, it begins with this one's memory,
-                                      specs and routines too, and each Chief and Counsel is
+                                      settings, with a copy of the Default rules. With --fork, it
+                                      begins with a copy of this one's rules instead, and with its
+                                      memory, specs and routines, and each Chief and Counsel is
                                       told what was said here
   cf4 project rename \"<name>\"         rename this thread; its short name and the parent
                                       project's name stay (rename the project in the app)
@@ -268,8 +269,9 @@ You only, from a terminal of your own
                                       (consensus-coordinator), each at most 2500 bytes; each team
                                       member reads its two with its role brief
   cf4 rules (--project <slug>|--default) set <all|role> (\"<text>\"|-|--file <path>)
-                                      set one block. In a thread, its running Chief or Counsel is
-                                      told to read its brief again; the Default rules change no
+                                      set one block. In a thread, its running Chief and Counsel
+                                      are given it with their next turn, and a task under way goes
+                                      on with the rules it began with; the Default rules change no
                                       thread there is. Keep secrets and tokens out of it
   cf4 rules (--project <slug>|--default) clear <all|role>
                                       take one block away

@@ -8,13 +8,17 @@
 //! It is told how many wait and never what they say, once for each new message, whichever way
 //! comes first. Nothing on the board changes by it: the messages stay unread, and the terminal is
 //! brought them as its turn ends, as ever. The Chief and Counsel are told nothing.
+//!
+//! The same hook has an agent whose session lost its role as it was compacted read it again
+//! ([`super::brief`]): it says so after each tool call until it did.
 
 use cf_proto::HostResponse;
 
 use super::*;
 
 /// Whether an agent reads the reply to `call` as the answer to what it did. Not its inbox, which
-/// says itself what more waits, nor what a hook, or its board server as it starts, asks for it.
+/// says itself what more waits, nor its role brief, nor what a hook, or its board server as it
+/// starts, asks for it.
 pub(crate) const fn agent_reads_reply(call: &BoardCall) -> bool {
     !matches!(
         call,
@@ -29,10 +33,17 @@ pub(crate) const fn agent_reads_reply(call: &BoardCall) -> bool {
 impl BoardRuntime {
     /// What [`BoardCall::MidTurnCheck`] gives the hook of `member`'s terminal, run with `pass`.
     pub(super) fn waits_mid_turn(&self, member: &Member, pass: Option<&str>) -> Result<BoardReply, BoardError> {
-        if let Some(live) = self.slots().get_mut(&self.key_of_caller(member)).and_then(|slot| slot.live.as_mut()) {
-            live.mid_turn_hook_seen |= Some(live.grant.as_str()) == pass;
+        let mut read_role = false;
+        if let Some(live) = self
+            .slots()
+            .get_mut(&self.key_of_caller(member))
+            .and_then(|slot| slot.live.as_mut())
+            .filter(|live| Some(live.grant.as_str()) == pass)
+        {
+            live.mid_turn_hook_seen = true;
+            read_role = !member.standing() && live.acked.role.is_none();
         }
-        Ok(BoardReply::MidTurn { count: self.newly_waiting(member, pass, |_| true)? })
+        Ok(BoardReply::MidTurn { count: self.newly_waiting(member, pass, |_| true)?, read_role })
     }
 
     /// `reply` as the host answers it, with what waits said beside it where the agent of `pass`'s

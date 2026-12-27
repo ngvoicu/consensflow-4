@@ -293,15 +293,23 @@ pub struct MemberLaunch<'a> {
     /// path alone is on the command line, and is briefed either way.
     pub via_batch_shim: bool,
     /// Whether the terminal is a standing one of the Chief's or Counsel's: the hook of its turns then
-    /// tells them what changed of the team as each starts, and to read an updated role brief (`cf4
-    /// session-role --turn`, `BCC-05`). Any other terminal takes tasks: the hook of its turns says
-    /// after a tool call how many messages wait (`--mid-turn`). Neither asks the board anything
-    /// between turns.
+    /// tells them what changed of the team and of the user's rules as each starts (`cf4 session-role
+    /// --turn`, `BCC-05`). Any other terminal takes tasks: the hook of its turns says after a tool
+    /// call how many messages wait (`--mid-turn`). Neither asks the board anything between turns.
     pub pre_turn: bool,
     /// The line that has the Chief or Counsel read its role, where nothing in the launch's
     /// conversation told it yet. A launch that is not briefed gives it to the harness as its
     /// initial prompt, which runs ahead of whatever the person types ([`LaunchSpec::starts_on`]).
     pub role_boot: Option<&'a str>,
+}
+
+/// What the person is told of a launch that cannot have the board's hooks ([`Harness::launch_warning`]):
+/// `why`, a sentence with what to do about it, and what the terminal goes without.
+pub(crate) fn without_hooks(why: &str) -> String {
+    format!(
+        "This terminal runs without ConsensFlow's hooks, so changes to its rules and its team reach it only when it \
+         reads its board inbox. {why}"
+    )
 }
 
 /// The most bytes a launch's command line may take with a role brief on it. Windows'
@@ -449,10 +457,10 @@ pub struct LaunchSpec {
     pub files: Vec<LaunchFile>,
     pub door: DeliveryDoor,
     pub status: StatusSource,
-    /// Whether this launch put the member's role text into the harness's own instructions, for
-    /// each session it begins. An agent that was not told so reads it with its first inbox, as
-    /// does one in a conversation that keeps its older text
-    /// ([`Harness::keeps_first_role_when_taken_up`]).
+    /// Whether this launch brings the member's role text into each session it begins: in the
+    /// harness's own instructions, or by a hook ([`Harness::tells_role_by_hook`]). An agent that was
+    /// not told so reads it with its first inbox, as does one in a conversation that keeps its older
+    /// text ([`Harness::keeps_first_role_when_taken_up`]).
     pub briefed: bool,
     /// How the host knows what this launch's conversation is called.
     pub conversation: Named,
@@ -680,10 +688,16 @@ pub trait Harness: Send + Sync {
     fn keeps_first_role_when_taken_up(&self) -> bool {
         false
     }
-    /// Whether a session it compacts loses the role text its launch gave it, and no hook gives it
-    /// again: its agent is then told to read the role brief as its next turn starts.
-    fn drops_role_when_compacted(&self) -> bool {
+    /// Whether the role text a launch brings into each session comes from a hook alone, not from the
+    /// harness's own instructions. A hook may never run, and what it gave is gone as the session is
+    /// compacted: the host takes the session as told only by a hook that says it was.
+    fn tells_role_by_hook(&self) -> bool {
         false
+    }
+    /// Why a launch of `member` cannot have the board's hooks, in words for the person
+    /// ([`without_hooks`]); none where it has them.
+    fn launch_warning(&self, _member: &MemberLaunch<'_>) -> Option<String> {
+        None
     }
     /// When the session `name` began, in epoch milliseconds, where its name alone says so. A
     /// session that began before its terminal did was taken up in it, not begun in it.

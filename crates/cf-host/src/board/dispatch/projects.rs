@@ -190,10 +190,10 @@ impl BoardRuntime {
         }
     }
 
-    /// Saves the rules of one thread, and tells the standing members of its own team whose role brief
-    /// they changed: a seat counts when the two blocks its brief holds (`all` and its own) are not what
-    /// they were. The reply names each a note was written to, `<project-slug>/@<member>`. A task's
-    /// terminal is left as it runs; the next one started is briefed with the rules.
+    /// Saves the rules of one thread. A running standing member of its team whose own rules changed
+    /// (the two blocks its brief holds, `all` and its own) is given them with its next turn or inbox
+    /// read, and the reply names it, `<project-slug>/@<member>`: nobody is written to or woken. A
+    /// task's terminal keeps the rules it was started with; the next one is started with these.
     fn thread_rules_save(
         &self,
         on: &OnProject<'_>,
@@ -204,8 +204,8 @@ impl BoardRuntime {
         let &OnProject { caller, project, .. } = on;
         let (was, now) = self.board.thread_rules_set(caller, project, expected, rules)?;
         let changed = |role: text::BriefRole| role.rules(&was.rules) != role.rules(&now.rules);
-        let told = self.notify_brief_changed(project, changed, text::rules_changed_body(), &mut changes.briefs)?;
-        let notified = told.into_iter().map(|name| format!("{}/@{name}", project.slug)).collect();
+        let owed = self.owed_new_rules(project, changed, &mut changes.role_files)?;
+        let notified = owed.into_iter().map(|name| format!("{}/@{name}", project.slug)).collect();
         Ok(BoardReply::GlobalRules { settings: rules_view(now), notified })
     }
 

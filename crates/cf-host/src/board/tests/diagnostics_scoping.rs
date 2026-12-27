@@ -57,6 +57,7 @@ fn member_with_diagnostics(role: MemberRole) -> MemberView {
                 running: true,
                 status: Some(err_status),
                 held: None,
+                launch_warning: Some(format!("no hooks · {MARKER}")),
             },
             TerminalView {
                 task: Some("T-2".to_owned()),
@@ -64,6 +65,7 @@ fn member_with_diagnostics(role: MemberRole) -> MemberView {
                 running: true,
                 status: Some(work_status),
                 held: None,
+                launch_warning: None,
             },
         ],
         off: None,
@@ -87,6 +89,7 @@ fn member_with_diagnostics(role: MemberRole) -> MemberView {
         }),
         is_consensus_coordinator: false,
         in_consensus: false,
+        launch_warning: Some(format!("no hooks · {MARKER}")),
     }
 }
 

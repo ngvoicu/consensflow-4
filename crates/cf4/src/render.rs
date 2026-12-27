@@ -5,7 +5,7 @@ use std::fmt::Write as _;
 use cf_base::time::{Clock as _, SystemClock};
 use cf_engine::text::{
     and_list, board_link_action, board_link_reason, board_link_state, consensus_guidance, from_the_person,
-    guidance_for, older_board_link_reason, reread_role_brief, rules_changed_body, start_waits_for_an_end, Channel,
+    guidance_for, older_board_link_reason, read_role_brief_first, start_waits_for_an_end, Channel,
 };
 use cf_proto::board::{BOARD, PERSON};
 use cf_proto::{
@@ -972,6 +972,11 @@ fn board_filtered(view: &BoardView, reader: Reader, now_ms: u64, task_filter: Op
         if let Some(note) = member.note.as_ref().filter(|_| reader.person) {
             let _ = write!(out, "  note: {note}");
         }
+        // Its harness's, and so the same for each of its terminals: said once.
+        let of_a_task = || member.terminals.iter().find_map(|terminal| terminal.launch_warning.as_ref());
+        if let Some(warning) = member.launch_warning.as_ref().or_else(of_a_task).filter(|_| reader.person) {
+            let _ = write!(out, "  warning: {warning}");
+        }
         out.push('\n');
         if own_lines {
             for terminal in &task_terminals {
@@ -1059,9 +1064,6 @@ fn message_for(channel: Channel, message: &MessageView) -> String {
             let _ = write!(out, "\n{next}\n");
         } else if message.from == PERSON && message.kind == MessageKind::Note {
             let _ = write!(out, "\n{}\n", from_the_person(channel));
-        } else if message.from == BOARD && message.kind == MessageKind::Note && message.body == rules_changed_body() {
-            // The note is stored as it reads on either channel; how to re-read is said here.
-            let _ = write!(out, "\n{}\n", reread_role_brief(channel));
         }
     } else if message.kind == MessageKind::Question && message.read_at_ms.is_none() {
         // A question to the person is kept unread while it waits for their answer; once read, it
@@ -1195,10 +1197,9 @@ pub fn rules_set(view: &GlobalRulesView, of: RulesOf, block: RulesBlock, notifie
     let told = match of {
         RulesOf::Default => "Only a project or thread started from now on begins with them.".to_owned(),
         RulesOf::Thread if notified.is_empty() => {
-            "No running Chief or Counsel was sent a note now; each team member reads the rules with its role brief."
-                .to_owned()
+            "No running Chief or Counsel is affected; each team member reads the rules with its role brief.".to_owned()
         }
-        RulesOf::Thread => format!("Told to read their role brief again: {}.", notified.join(", ")),
+        RulesOf::Thread => format!("Given with their next turn: {}.", notified.join(", ")),
     };
     format!("{done}\n{told}\n")
 }
@@ -1381,6 +1382,14 @@ pub fn reply_for_call(
     reply: &BoardReply,
 ) -> String {
     reply_at(channel, caller_role, call, reply, SystemClock.now_ms())
+}
+
+/// What an agent at work is told between its tool calls: to read its role brief where its session lost
+/// it, and that `count` messages wait. Empty for neither.
+pub(crate) fn mid_turn(channel: Channel, count: u32, read_role: bool) -> String {
+    let read_first = read_role.then(|| read_role_brief_first(channel).to_owned());
+    let said = read_first.into_iter().chain(cf_harness::session_role::mid_turn_text(count.into()));
+    said.collect::<Vec<_>>().join("\n\n")
 }
 
 /// What stands after a reply's own words where the host said beside it that `waiting` messages
@@ -1706,9 +1715,7 @@ fn render(channel: Channel, reader: Reader, task_in_full: bool, reply: &BoardRep
     match reply {
         BoardReply::Heard => String::new(),
         BoardReply::TeamNews { news, .. } => news.clone().unwrap_or_default(),
-        BoardReply::MidTurn { count } => {
-            cf_harness::session_role::mid_turn_text((*count).into()).map_or_else(String::new, |said| said + "\n")
-        }
+        BoardReply::MidTurn { count, read_role } => mid_turn(channel, *count, *read_role),
         BoardReply::ForYou { messages } if messages.is_empty() => "Nothing was written to you here.\n".to_owned(),
         BoardReply::ForYou { messages } => {
             messages.iter().map(|m| message_for(channel, m)).collect::<Vec<_>>().join("\n---\n")

@@ -1803,7 +1803,7 @@ async fn try_again_after_an_ordinary_error_whose_end_is_not_confirmed_starts_not
 }
 
 /// A message from `from`, about `about`, that waits in `key`'s terminal.
-fn message_in(
+pub(super) fn message_in(
     rt: &BoardRuntime,
     p: &cf_ledger::Project,
     key: PaneKey,
@@ -2107,7 +2107,6 @@ async fn notes_and_a_result_read_together_are_given_again_together_and_after_a_c
     telling.status(0, Some(ProgramState::Working));
     let mut live = dummy_live_pane("chief-pane", "rg-chief", telling);
     live.has_read = true;
-    live.briefed = true;
     live.turn_began_ms = Some(EpochMs::from_raw(5));
     rt.slots().insert(PaneKey::own(chief.id), TerminalSlot { live: Some(live), ..Default::default() });
     ledger.turn_began(chief.id, 5).unwrap();
@@ -2382,8 +2381,7 @@ async fn a_stale_inbox_run_rolls_back_the_message_task_and_receipt() {
     for token in ["rg-old", "rg-new"] {
         ledger.run_grant_issue(token, w.id, key.task, 1, 10_000).unwrap();
     }
-    let mut live = dummy_live_pane("next", "rg-new", Telling::new(Way::Typed { enter_after_ms: 0 }, 0, 0));
-    live.briefed = false;
+    let live = dummy_live_pane("next", "rg-new", Telling::new(Way::Typed { enter_after_ms: 0 }, 0, 0));
     rt.slots().insert(key, TerminalSlot { live: Some(live), ..Default::default() });
     let read = |pass| rt.handle(Some(pass), Some("p"), None, Some("read"), BoardCall::Inbox);
     assert!(matches!(read("rg-old"), Err(BoardError::Refused(_))));
@@ -2403,7 +2401,7 @@ async fn a_stale_inbox_run_rolls_back_the_message_task_and_receipt() {
     {
         let slots = rt.slots();
         let live = slots[&key].live.as_ref().unwrap();
-        assert!(!live.has_read && !live.briefed && !live.session_used);
+        assert!(!live.has_read && !live.session_used && live.acked == AckedRevisions::default());
         assert!(live.read_this_turn.is_none() && live.early_read.is_none());
     }
     conn.execute_batch("DROP TRIGGER lose_grant").unwrap();

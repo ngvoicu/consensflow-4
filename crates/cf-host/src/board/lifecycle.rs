@@ -3026,9 +3026,9 @@ impl BoardRuntime {
             args: mcp_args.iter().map(|&arg| arg.to_owned()).collect(),
             env: mcp_env,
         };
-        let (mut brief, rules_read) = self.role_brief_read_with(
+        let brief = self.brief(
             member,
-            BriefOptions {
+            brief::BriefOptions {
                 role: role_in,
                 channel: channel_of(supports_mcp),
                 browser_enabled,
@@ -3036,11 +3036,11 @@ impl BoardRuntime {
                 blind_task,
             },
         );
-        let brief_revision = fnv1a_64(brief.as_bytes());
+        let mut role_brief = brief.whole();
         if imported.is_some() {
-            brief.push_str("\n\nCurrent team");
+            role_brief.push_str("\n\nCurrent team");
             for (name, role) in self.roster_of(project.id, member) {
-                brief.push_str(&format!("\n@{name} ({role})"));
+                role_brief.push_str(&format!("\n@{name} ({role})"));
             }
         }
         // A Chief or Counsel is started on its role where the launch cannot tell it otherwise. A
@@ -3053,30 +3053,28 @@ impl BoardRuntime {
             let program = pre_resolved.as_ref()?.as_ref().ok()?;
             crate::readiness::version_said(&self.cfg.env, program)
         };
-        let mut spec = harness.launch_on_installed(
-            &MemberLaunch {
-                conversation,
-                model: runs.model.as_deref(),
-                effort: runs.effort.as_deref(),
-                args: &own_args,
-                cwd: &cwd,
-                launch_dir: &launch_dir,
-                cf4: &self.cfg.cf4,
-                agent_env: &agent_env,
-                mcp: Some(&mcp),
-                role_brief: &brief,
-                board_only_ask: role_in.asks_on_board_only(),
-                own_settings: own.as_own(),
-                global_settings: claude.as_ref().map_or(&global, |layers| &layers.status).as_own(),
-                via_batch_shim,
-                // A Chief's or a Counsel's own terminal is told what changed of its team
-                // before each turn, where its harness has a hook for it (`BCC-05`).
-                pre_turn: standing_terminal,
-                role_boot,
-            },
-            &cap_plan.launch,
-            &version,
-        );
+        let launch = MemberLaunch {
+            conversation,
+            model: runs.model.as_deref(),
+            effort: runs.effort.as_deref(),
+            args: &own_args,
+            cwd: &cwd,
+            launch_dir: &launch_dir,
+            cf4: &self.cfg.cf4,
+            agent_env: &agent_env,
+            mcp: Some(&mcp),
+            role_brief: &role_brief,
+            board_only_ask: role_in.asks_on_board_only(),
+            own_settings: own.as_own(),
+            global_settings: claude.as_ref().map_or(&global, |layers| &layers.status).as_own(),
+            via_batch_shim,
+            // A Chief's or a Counsel's own terminal is told what changed of its team
+            // before each turn, where its harness has a hook for it (`BCC-05`).
+            pre_turn: standing_terminal,
+            role_boot,
+        };
+        let mut spec = harness.launch_on_installed(&launch, &cap_plan.launch, &version);
+        let launch_warning = harness.launch_warning(&launch);
         if imported.is_some() && spec.conversation == Named::NotKept {
             warn_err("revoke_unresumable_import", ledger.run_grant_revoke_token(&grant, self.board.now()));
             return Err("this harness cannot resume the imported session with these arguments".into());
@@ -3252,6 +3250,21 @@ impl BoardRuntime {
                 ),
             );
         }
+        // What its session holds of the brief as it starts (`brief::held_at_start`).
+        let told_by_the_launch = spec.briefed && !harness.tells_role_by_hook();
+        let carried = if told_by_the_launch { brief.revisions() } else { AckedRevisions::default() };
+        // Nothing is known of what a session brought in from outside the board was given.
+        let was = match (&took_up, &imported) {
+            (None, _) => None,
+            (Some(_), Some(_)) => Some(AckedRevisions::default()),
+            (Some(_), None) => Some(ledger.conversation_acked(member.id, of_task).unwrap_or_else(|err| {
+                warn_err("conversation_acked", Err::<(), _>(err));
+                AckedRevisions::default()
+            })),
+        };
+        if let Some(warning) = &launch_warning {
+            tracing::warn!(op = "launch_without_hooks", harness = %member.harness, warning, "degraded launch");
+        }
         // Said on this terminal's line, which is shown from now: what of it was left alone is
         // not said again at the member's next starts while it runs.
         self.left_alone_said(member.id, &seen_to.left_alone_newly);
@@ -3269,6 +3282,8 @@ impl BoardRuntime {
         telling.reminder_unresolved(reminder_standing);
         if boot_launched {
             telling.role_boot_launched(self.uptime_ms().as_u64());
+        } else if !spec.briefed && (took_up.is_none() || imported.is_some()) {
+            telling.ask_for_role_boot();
         }
         let launched_at_ms = self.wall_now();
         Ok((
@@ -3283,15 +3298,12 @@ impl BoardRuntime {
                 refusal_seq: 0,
                 error_check: false,
                 error_seq: 0,
-                briefed: spec.briefed && !(took_up.is_some() && harness.keeps_first_role_when_taken_up()),
-                needs_role_boot: !spec.briefed && !boot_launched && (took_up.is_none() || imported.is_some()),
-                role_in_harness: spec.briefed,
-                brief_revision,
-                launch_revision: brief_revision,
-                rules_owed: !rules_read,
-                began_elsewhere: took_up.is_some(),
+                acked: brief::held_at_start(harness.as_ref(), carried, was),
+                carried,
+                rules_of_its_task: brief.rules().filter(|_| !standing_terminal).map(str::to_owned),
+                launch_warning,
                 team_told,
-                team_offered: None,
+                offered: None,
                 mid_turn_hook_seen: false,
                 announced: None,
                 has_read: false,

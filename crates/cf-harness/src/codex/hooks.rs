@@ -89,6 +89,7 @@ mod tests {
             assert_eq!(settings.len(), 3);
             assert!(settings[0].contains("'/app/cf4' session-role '/launch/role.md'"));
             assert!(settings[1].contains("'/app/cf4' session-role --turn"));
+            assert_eq!(Codex.launch_warning(&member), None);
             // Observed with a scratch HOME, no credentials or model turn. An unrelated Stop
             // hook remained untrusted and a changed SessionStart command was marked modified.
             assert_eq!(
@@ -126,7 +127,9 @@ mod tests {
         assert!(Codex.launch(&member).files.is_empty());
         let member = MemberLaunch { conversation: Some(Conversation::TakeUp { name: "existing" }), ..member };
         assert_eq!(events(&member), ["SessionStart", "PostToolUse", "state"]);
-        let shim = Codex.launch(&MemberLaunch { via_batch_shim: true, pre_turn: true, ..member });
+        let through_a_shim = MemberLaunch { via_batch_shim: true, pre_turn: true, ..member };
+        assert!(Codex.launch_warning(&through_a_shim).unwrap().contains("batch file"));
+        let shim = Codex.launch(&through_a_shim);
         assert!(!shim.args.iter().any(|arg| arg.starts_with("hooks.")));
         assert!(shim.files.is_empty());
     }

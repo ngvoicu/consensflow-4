@@ -118,9 +118,15 @@ impl BoardRuntime {
             BoardCall::Screen { member, task_id } => self.screen(on, &member, task_id.as_deref()),
             BoardCall::RoleBrief => match caller {
                 Caller::Member(member) => {
-                    let (brief, revision, rules_read) = self.brief_given(member, self.key_of_caller(member));
-                    changes.rules_owed = !rules_read;
-                    Ok(BoardReply::RoleBrief { brief, revision })
+                    let key = self.key_of_caller(member);
+                    let brief = self.brief_of(member, key);
+                    changes.acked = Some(brief.revisions());
+                    let given = self
+                        .slots()
+                        .get(&key)
+                        .and_then(|slot| slot.live.as_ref())
+                        .map_or_else(|| brief.whole(), |live| brief.given_to(live));
+                    Ok(BoardReply::RoleBrief { brief: given, revision: fnv1a_64(brief.whole().as_bytes()) })
                 }
                 Caller::Person => Err(refused("role brief is for a team member")),
             },

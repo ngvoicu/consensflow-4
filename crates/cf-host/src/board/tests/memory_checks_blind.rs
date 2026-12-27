@@ -18,7 +18,9 @@ use cf_proto::{
     MemoryTopic, MemoryVerdict, TaskOutcome, TaskState,
 };
 
+use super::global_rules::TakesUp;
 use super::lifecycle::ConvCheck;
+use super::team_news::KeptHarness;
 use super::*;
 
 fn memory_save_call(
@@ -1431,6 +1433,63 @@ async fn role_read_limits_blind_task_hints_with_browser_and_computer_enabled() {
     }
 }
 
+/// The hooks of a blind task's session, at every step of it, are given its own brief alone, where it is
+/// owed one: who else is on the team, what they are at and what changes of it are never told them.
+#[tokio::test]
+async fn a_blind_tasks_hooks_are_given_its_own_brief_and_nothing_of_the_team() {
+    let tmp = tempfile::tempdir().unwrap();
+    // Its launch carries no role, so its session is owed one.
+    let harness = TakesUp { kept: KeptHarness(Arc::default()), carries_role: false, keeps_first_role: false };
+    let harnesses: Vec<Arc<dyn Harness>> = vec![Arc::new(harness), Arc::new(MockHarness("mock"))];
+    let rt = make_runtime_with(tmp.path(), Arc::new(ManualClock::at(NOW)), harnesses);
+    let p = project_with_chief(&rt, tmp.path(), "p");
+    let rules = |all: &str| {
+        let rules = cf_proto::GlobalRules { all: all.to_owned(), ..Default::default() };
+        rt.board.ledger().project_rules_set(p.id, &rules).unwrap();
+    };
+    rules("BLUE");
+    member_on(&rt, &p, "canary-counsel", MemberRole::Counsel, "mock", None);
+    let sibling = member_on(&rt, &p, "canary-worker", MemberRole::Worker, "mock", None);
+    routed_task_on(&rt, &p, &sibling);
+    let reviewer = member_on(&rt, &p, "r1", MemberRole::Reviewer, "kept", None);
+    let key = routed_task_on(&rt, &p, &reviewer);
+    rt.board.ledger().task_set_blind(key.task.unwrap(), true).unwrap();
+
+    let (live, _pane) = rt.try_start(&reviewer, key, None, &ConvCheck::Unchecked).unwrap();
+    let (grant, channel) = (live.grant.clone(), channel_of(live.supports_mcp));
+    // Its program ends at once: the pane stands for one still running.
+    let live = LivePane { pane_id: "p-stands-for-it".to_owned(), ..live };
+    rt.slots().insert(key, TerminalSlot { live: Some(live), ..Default::default() });
+    let hook = |told: Option<String>, compacted: bool, starts: bool| {
+        let call = BoardCall::TeamNews { told, compacted, starts };
+        match rt.handle(Some(&grant), None, Some("s-1"), None, call).unwrap() {
+            BoardReply::TeamNews { news, revision } => (news, revision),
+            other => panic!("expected TeamNews, got {other:?}"),
+        }
+    };
+
+    let brief = rt.brief_of(&reviewer, key).whole();
+    assert!(brief.contains("You are **@r1**") && brief.contains("<user_rules>\nBLUE\n</user_rules>"), "{brief}");
+    assert!(!brief.contains("canary") && !brief.contains("our team as it stands"), "{brief}");
+    // Owed at a start and at a compaction, and pointed to in a turn: with not a word beside it.
+    let pointer = text::read_role_brief_first(channel).to_owned();
+    for (compacted, starts, given) in
+        [(false, true, &brief), (true, true, &brief), (false, false, &pointer), (true, false, &pointer)]
+    {
+        let (news, _) = hook(None, compacted, starts);
+        assert_eq!(news.as_ref(), Some(given), "compacted: {compacted}, starts: {starts}");
+    }
+
+    // Handed on, it is owed nothing: not the team, nor its changes, nor rules saved since.
+    let (_, revision) = hook(None, false, true);
+    hook(revision, false, false);
+    member_on(&rt, &p, "canary-designer", MemberRole::Designer, "mock", None);
+    rules("GREEN");
+    for starts in [false, true] {
+        assert_eq!(hook(None, false, starts), (None, None), "starts: {starts}");
+    }
+}
+
 #[tokio::test]
 async fn oe07_host_enforced_blind_isolation_persistence_fresh_session_and_rechecks() {
     let tmp = tempfile::tempdir().unwrap();
@@ -1730,7 +1789,6 @@ async fn oe07_host_enforced_blind_isolation_persistence_fresh_session_and_rechec
         },
         BoardCall::Screen { member: "w1".to_owned(), task_id: None },
         BoardCall::ForYou,
-        BoardCall::TeamNews { told: None, compacted: false, role_given: false },
         BoardCall::ProjectLookup { dir: tmp.path().to_string_lossy().into_owned() },
         BoardCall::ProjectList,
         BoardCall::SpecsTree,

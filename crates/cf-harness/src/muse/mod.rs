@@ -482,6 +482,20 @@ impl Harness for Muse {
         Some(env.config_home().join("muse").join("settings.json"))
     }
 
+    fn tells_role_by_hook(&self) -> bool {
+        true
+    }
+
+    fn launch_warning(&self, member: &MemberLaunch<'_>) -> Option<String> {
+        (!may_name_a_hooks_file(member)).then(|| {
+            crate::without_hooks(
+                "Muse Code runs one file of hooks for a session, and its settings.json or this member's own arguments \
+                 name another (managed_hooks_path), or that file cannot be read. Correct it, then restart this \
+                 terminal.",
+            )
+        })
+    }
+
     fn launch(&self, member: &MemberLaunch<'_>) -> LaunchSpec {
         self.launch_with_capabilities(member, &crate::capabilities::LaunchCapabilities::default())
     }
@@ -1106,7 +1120,10 @@ mod tests {
             let spec = launch_own(own, "You are a worker.");
             assert_eq!(but_hooks(&spec.args), spec.args, "{own:?}");
             assert!(spec.files.is_empty() && !spec.briefed, "{own:?}");
+            let member = MemberLaunch { own_settings: own, ..crate::tests::member_launch(&[], false) };
+            assert!(Muse.launch_warning(&member).unwrap().contains("managed_hooks_path"), "{own:?}");
         }
+        assert_eq!(Muse.launch_warning(&crate::tests::member_launch(&[], false)), None);
         let own = ["-c", "managed_hooks_path=\"/their/hooks.json\"", "--verbose"].map(str::to_owned);
         assert_eq!(Muse.drop_fixed(&own), own);
         assert_eq!(Muse.args_elsewhere(&own), ["--verbose"]);

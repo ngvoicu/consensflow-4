@@ -303,23 +303,51 @@ const RULES_PRECEDENCE: &str =
 ///
 /// A block with no text is left out; with neither, `brief` is returned byte for byte, so a thread
 /// without rules gives every member the brief alone.
-pub fn with_user_rules(mut brief: String, role: impl Into<BriefRole>, all: &str, role_text: &str) -> String {
+pub fn with_user_rules(brief: String, role: impl Into<BriefRole>, all: &str, role_text: &str) -> String {
+    with_rules_section(brief, &user_rules_section(role, all, role_text))
+}
+
+/// The `## User's rules` section of `role` ([`with_user_rules`]): empty where neither block has text.
+pub fn user_rules_section(role: impl Into<BriefRole>, all: &str, role_text: &str) -> String {
     let (all, role_text) = (all.trim(), role_text.trim());
     if all.is_empty() && role_text.is_empty() {
+        return String::new();
+    }
+    let mut section = format!("## User's rules\n{RULES_PRECEDENCE}\n");
+    if !all.is_empty() {
+        section.push_str(&format!("\n### For all roles\n<user_rules>\n{all}\n</user_rules>\n"));
+    }
+    if !role_text.is_empty() {
+        let word = role.into().word();
+        section.push_str(&format!("\n### For your role ({word})\n<user_rules>\n{role_text}\n</user_rules>\n"));
+    }
+    section
+}
+
+/// `brief` with its rules' `section` last ([`user_rules_section`]); as it is where that is empty.
+pub fn with_rules_section(mut brief: String, section: &str) -> String {
+    if section.is_empty() {
         return brief;
     }
     if !brief.ends_with('\n') {
         brief.push('\n');
     }
-    brief.push_str(&format!("\n## User's rules\n{RULES_PRECEDENCE}\n"));
-    if !all.is_empty() {
-        brief.push_str(&format!("\n### For all roles\n<user_rules>\n{all}\n</user_rules>\n"));
-    }
-    if !role_text.is_empty() {
-        let word = role.into().word();
-        brief.push_str(&format!("\n### For your role ({word})\n<user_rules>\n{role_text}\n</user_rules>\n"));
-    }
+    brief.push('\n');
+    brief.push_str(section);
     brief
+}
+
+/// What a session that has its role is told when the user's rules for it changed: their `section` as it
+/// is now ([`user_rules_section`]), in place of any it was given before.
+pub fn rules_now_body(section: &str) -> String {
+    if section.is_empty() {
+        return "No user's rules apply to you now. Any you were given before no longer apply.".to_owned();
+    }
+    format!(
+        "The user changed the rules that apply to you. These replace any user's rules you were given before. Follow \
+         them from here on.\n\n{}",
+        section.trim_end()
+    )
 }
 
 #[cfg(test)]

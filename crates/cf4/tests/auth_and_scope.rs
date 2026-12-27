@@ -1,4 +1,7 @@
 //! Integration suite: caller authorization, scope, project paths, hooks, relay, and demo verdicts.
+//!
+//! A test whose member runs in a terminal is for Unix: the stand-in that plays it is a script of
+//! `/bin/sh`. The others run on Windows too.
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
@@ -15,12 +18,14 @@ fn the_host_as_a_process_of_its_own() {
 /// The unattended demo's verdict (`cf4-demo-verdict`) on a scene whose worker and
 /// Chief run `worker` and `chief` on their turns: whether it passed, and what it said. The
 /// person gives T-1 to the worker, as the demo's Chief does; its result goes to the Chief.
+#[cfg(unix)]
 fn demo_verdict(worker: &str, chief: &str, secs: u32) -> (bool, String) {
     demo_verdict_after(None, worker, &[chief], secs)
 }
 
 /// As [`demo_verdict`], with the Chief's turns given one by one, and with a line of the
 /// person's to the Chief first when `first` names one.
+#[cfg(unix)]
 fn demo_verdict_after(first: Option<&str>, worker: &str, chief: &[&str], secs: u32) -> (bool, String) {
     let scene = Scene::new_chief(Door::TypedLine, chief);
     scene.member("w1", "worker", &[worker]);
@@ -38,16 +43,20 @@ fn demo_verdict_after(first: Option<&str>, worker: &str, chief: &[&str], secs: u
     (done.success(), String::from_utf8_lossy(&done.stdout).into_owned())
 }
 
+#[cfg(unix)]
 const DEMO_WORKER: &str = "cf4 inbox > /dev/null && echo hi > hello.txt && cf4 task finish 'hello.txt holds hi'";
 
+#[cfg(unix)]
 const DEMO_CHIEF: &str = "cf4 inbox > /dev/null && cf4 task accept T-1 > /dev/null && cf4 say you 'T-1 is in: I read hello.txt myself and it holds hi.' > /dev/null";
 
+#[cfg(unix)]
 #[test]
 fn the_demo_passes_when_the_task_is_finished_the_file_is_right_and_the_chief_has_written() {
     let (passed, said) = demo_verdict(DEMO_WORKER, DEMO_CHIEF, 60);
     assert!(passed && said.starts_with("DEMO PASSED"), "{said}");
 }
 
+#[cfg(unix)]
 #[test]
 fn the_demo_fails_in_time_when_the_worker_never_reports() {
     let (passed, said) = demo_verdict("cf4 inbox > /dev/null", DEMO_CHIEF, 12);
@@ -55,6 +64,7 @@ fn the_demo_fails_in_time_when_the_worker_never_reports() {
     assert!(said.starts_with("DEMO FAILED: after 12 s, T-1 is working."), "{said}");
 }
 
+#[cfg(unix)]
 #[test]
 fn the_demo_fails_at_once_when_the_task_was_accepted_with_the_wrong_file() {
     let wrong = "cf4 inbox > /dev/null && echo hello > hello.txt && cf4 task finish 'hello.txt holds hi'";
@@ -66,6 +76,7 @@ fn the_demo_fails_at_once_when_the_task_was_accepted_with_the_wrong_file() {
     );
 }
 
+#[cfg(unix)]
 #[test]
 fn the_demo_fails_at_once_when_the_task_was_accepted_with_no_file() {
     let (passed, said) = demo_verdict("cf4 inbox > /dev/null && cf4 task finish 'hello.txt holds hi'", DEMO_CHIEF, 60);
@@ -75,6 +86,7 @@ fn the_demo_fails_at_once_when_the_task_was_accepted_with_no_file() {
 
 /// A line the Chief wrote before the task was accepted ("the worker is starting") is not its
 /// result, though it waits unread for the person.
+#[cfg(unix)]
 #[test]
 fn the_demo_does_not_take_an_earlier_line_of_the_chiefs_for_its_result() {
     let chief = [
@@ -93,6 +105,7 @@ fn the_demo_does_not_take_an_earlier_line_of_the_chiefs_for_its_result() {
 }
 
 /// The file's own bytes are compared: "h", a NUL and "i" is not "hi".
+#[cfg(unix)]
 #[test]
 fn the_demo_fails_when_the_file_holds_other_bytes_that_print_alike() {
     let worker = "cf4 inbox > /dev/null && printf 'h\\000i' > hello.txt && cf4 task finish 'hello.txt holds hi'";
@@ -104,6 +117,7 @@ fn the_demo_fails_when_the_file_holds_other_bytes_that_print_alike() {
     );
 }
 
+#[cfg(unix)]
 #[test]
 fn the_demo_fails_in_time_when_the_chief_never_writes_to_the_person() {
     let silent_chief = "cf4 inbox > /dev/null && cf4 task accept T-1 > /dev/null";
@@ -122,6 +136,7 @@ fn the_demo_fails_in_time_when_the_chief_never_writes_to_the_person() {
 /// is there (Homebrew's on a Mac; a test names its own with `CF4_MACHINE_FOLDERS`, and an
 /// environment a test makes has none otherwise). The owner, 2026-12-03: "Fix Mac harness
 /// discovery with the standard GUI path".
+#[cfg(unix)]
 #[test]
 fn a_members_path_has_the_systems_folders_of_programs_after_the_finders() {
     let scene = Scene::make(None, |root| {
@@ -407,7 +422,7 @@ fn a_folder_under_the_persons_home_is_under_their_home_however_it_is_written() {
         .unwrap();
     assert!(added.success(), "{}", String::from_utf8_lossy(&added.stderr));
     let listed = scene.cf4(&["project", "list"]);
-    let fresh = std::fs::canonicalize(&fresh).unwrap();
+    let fresh = cf_base::paths::canonical(&fresh).unwrap();
     assert!(listed.contains(&*fresh.to_string_lossy()), "{listed}");
 }
 
@@ -466,7 +481,7 @@ fn a_projects_folder_is_never_read_from_where_the_host_runs() {
     let started = start("~//fresh");
     let HostResponse::Board { reply, .. } = started else { panic!("{started:?}") };
     let BoardReply::ProjectStarted { project, .. } = *reply else { panic!("{reply:?}") };
-    assert_eq!(Path::new(&project.dir), std::fs::canonicalize(home.join("fresh")).unwrap());
+    assert_eq!(Path::new(&project.dir), cf_base::paths::canonical(home.join("fresh")).unwrap());
     let looked_up = asked(&scene, cf_proto::BoardCall::ProjectLookup { dir: "~/fresh".to_owned() });
     let HostResponse::Board { reply, .. } = looked_up else { panic!("{looked_up:?}") };
     let BoardReply::Project { project: found } = *reply else { panic!("{reply:?}") };
@@ -515,6 +530,24 @@ fn the_persons_own_settings_are_handed_to_the_launch_and_its_folder_and_files_ar
     assert_eq!(mode(program.parent().unwrap().parent().unwrap()), 0o700);
 }
 
+/// How `program`, given `input` on its input, ended and what it wrote.
+fn with_input(program: Program, input: &[u8]) -> cf_process::Finished {
+    let mut child = program.spawn_piped_all().unwrap();
+    // One that needs none of it may end before it is all written.
+    let _ = child.stdin.take().unwrap().write_all(input);
+    let done = child.wait_with_output().unwrap();
+    cf_process::Finished { code: done.status.code(), stdout: done.stdout, stderr: done.stderr }
+}
+
+/// What `hook`, handed `event`, printed. Never an error, and nothing on its error output: a hook that
+/// fails can hold a session's start up.
+fn hook_says(hook: Program, event: &str) -> String {
+    let done = with_input(hook, event.as_bytes());
+    assert_eq!(done.code, Some(0), "{event:?}: {done:?}");
+    assert!(done.stderr.is_empty(), "{event:?}: {done:?}");
+    String::from_utf8(done.stdout).unwrap()
+}
+
 #[test]
 fn the_session_start_hook_answers_with_the_role_for_a_session_of_the_terminals_own_and_is_never_an_error() {
     // What Devin's and Muse Code's own hook runs as a session starts. It asks no host and needs
@@ -523,21 +556,11 @@ fn the_session_start_hook_answers_with_the_role_for_a_session_of_the_terminals_o
     let role = tmp.path().join("a launch folder").join("role.md");
     std::fs::create_dir_all(role.parent().unwrap()).unwrap();
     std::fs::write(&role, "You are a worker on a ConsensFlow board.\nSay \"hi\".").unwrap();
-    let handed_in = tmp.path().join("handed.json");
     let hook = |args: &[&str], handed: &str| -> String {
-        std::fs::write(&handed_in, handed).unwrap();
-        let done = without_inherited_cf4(Program::new("/bin/sh"))
-            .args(["-c", "\"$0\" \"$@\" < \"$HANDED\"", env!("CARGO_BIN_EXE_cf4")])
+        let hook = without_inherited_cf4(Program::new(env!("CARGO_BIN_EXE_cf4")))
             .args(args.iter().copied())
-            .env("HANDED", &handed_in)
-            .env("CF4_SOCKET", tmp.path().join("no-host.sock"))
-            .output()
-            .unwrap();
-        // Never an error, and nothing on its error output: a hook that fails can hold a
-        // session's start up.
-        assert_eq!(done.code, Some(0), "{args:?} {handed:?}");
-        assert!(done.stderr.is_empty(), "{args:?} {handed:?}: {done:?}");
-        String::from_utf8(done.stdout).unwrap()
+            .env("CF4_SOCKET", tmp.path().join("no-host.sock"));
+        hook_says(hook, handed)
     };
     let file = role.to_string_lossy().into_owned();
     let said =
@@ -573,21 +596,14 @@ fn a_role_too_long_for_the_session_start_hook_is_pointed_to_in_the_terminals_own
     let tmp = tempfile::tempdir().unwrap();
     let role = tmp.path().join("role.md");
     std::fs::write(&role, format!("You are a worker.\n{}", "Rule with \"quotes\".\n".repeat(900))).unwrap();
-    let handed_in = tmp.path().join("handed.json");
-    std::fs::write(&handed_in, r#"{"hook_event_name":"SessionStart","session_id":"s-1"}"#).unwrap();
     let hook = |channel: Option<&str>| -> String {
-        let mut program = without_inherited_cf4(Program::new("/bin/sh"))
-            .args(["-c", "\"$0\" \"$@\" < \"$HANDED\"", env!("CARGO_BIN_EXE_cf4")])
+        let mut hook = without_inherited_cf4(Program::new(env!("CARGO_BIN_EXE_cf4")))
             .args(["session-role", &role.to_string_lossy()])
-            .env("HANDED", &handed_in)
             .env("CF4_SOCKET", tmp.path().join("no-host.sock"));
         if let Some(channel) = channel {
-            program = program.env("CF4_CHANNEL", channel);
+            hook = hook.env("CF4_CHANNEL", channel);
         }
-        let done = program.output().unwrap();
-        assert_eq!(done.code, Some(0), "{channel:?}");
-        assert!(done.stderr.is_empty(), "{channel:?}: {done:?}");
-        String::from_utf8(done.stdout).unwrap()
+        hook_says(hook, r#"{"hook_event_name":"SessionStart","session_id":"s-1"}"#)
     };
     use cf_engine::text::{role_brief_too_long_for_a_hook, Channel};
     let cli = hook(Some("cli"));
@@ -602,6 +618,7 @@ fn a_role_too_long_for_the_session_start_hook_is_pointed_to_in_the_terminals_own
     assert!(cli.len() < 1_000);
 }
 
+#[cfg(unix)]
 #[test]
 fn a_threads_rules_are_the_persons_alone_and_reach_its_members_role_briefs() {
     // `cf4 rules --project` (`GR-07`): the person sets and clears a thread's rules; a team member may
@@ -639,16 +656,11 @@ fn a_threads_rules_are_the_persons_alone_and_reach_its_members_role_briefs() {
     let file = scene.root.join("all-rules.md");
     std::fs::write(&file, "Use British spelling.\r\n\r\n").unwrap();
     rules(&["set", "all", "--file", &file.to_string_lossy()]);
-    let piped = without_inherited_cf4(Program::new("/bin/sh"))
-        .args([
-            "-c",
-            "printf 'Delegate first.\\n' | \"$0\" --project demo rules set chief -",
-            env!("CARGO_BIN_EXE_cf4"),
-        ])
+    let from_stdin = without_inherited_cf4(Program::new(env!("CARGO_BIN_EXE_cf4")))
+        .args(["--project", "demo", "rules", "set", "chief", "-"])
         .env("CF4_SOCKET", &scene.host.socket)
-        .cwd(&scene.project)
-        .output()
-        .unwrap();
+        .cwd(&scene.project);
+    let piped = with_input(from_stdin, b"Delegate first.\n");
     assert!(piped.success(), "{piped:?}");
     let json: serde_json::Value = serde_json::from_str(&rules(&["--json"])).unwrap();
     assert_eq!(json["reply"], "globalRules");
@@ -797,10 +809,9 @@ fn shared_built_in_rule_reaches_every_role_via_cli_and_mcp_with_no_rules() {
     }
 }
 
+#[cfg(unix)]
 #[test]
-fn a_chief_that_has_read_is_told_to_read_its_brief_again_when_its_rules_change() {
-    // The board's note is stored as it reads on any channel; `cf4 inbox` adds how to read the
-    // brief again, on the command line (`GR-04`, `GR-07`).
+fn a_running_chief_is_given_its_new_rules_with_its_next_read_and_is_not_written_to() {
     let scene = Scene::bare_new(Door::TypedLine);
     let read = scene.o("chief-inbox.txt");
     let step = format!("cf4 inbox >> {read}");
@@ -808,25 +819,27 @@ fn a_chief_that_has_read_is_told_to_read_its_brief_again_when_its_rules_change()
     scene.cf4(&["say", "chief", "Hello there."]);
     wait(20, "the Chief to have read", || scene.out("chief-inbox.txt").contains("Hello there."));
     let set = scene.cf4(&["--project", "demo", "rules", "set", "chief", "Answer in one paragraph."]);
-    assert!(set.contains("\nTold to read their role brief again: ") && set.ends_with("/@chief.\n"), "{set}");
-    wait(20, "the Chief to have read the note", || scene.out("chief-inbox.txt").contains("cf4 role."));
+    assert!(set.contains("\nGiven with their next turn: ") && set.ends_with("/@chief.\n"), "{set}");
+    let section = cf_engine::text::user_rules_section(cf_proto::MemberRole::Chief, "", "Answer in one paragraph.");
+    let given = cf_engine::text::rules_now_body(&section);
+    assert!(!scene.out("chief-inbox.txt").contains(&given));
+    scene.cf4(&["say", "chief", "And again."]);
+    wait(20, "the Chief to have read again", || scene.out("chief-inbox.txt").contains("And again."));
     let read = scene.out("chief-inbox.txt");
-    let told = format!("{}\n\nRe-read your role brief with: cf4 role.\n", cf_engine::text::rules_changed_body());
-    assert!(read.contains(&told), "{read}");
+    assert!(read.contains(&given), "{read}");
 }
 
 #[test]
 fn rules_text_is_checked_before_it_is_sent_and_one_block_is_shown_alone_as_json() {
     let scene = Scene::new(Door::TypedLine);
     let cf4 = env!("CARGO_BIN_EXE_cf4");
-    // `cf4 rules --default set <block> -` with stdin from `file`, through a shell, to `socket`.
+    // `cf4 rules --default set <block> -` with stdin from `file`, to `socket`.
     let piped = |block: &str, file: &std::path::Path, socket: &std::path::Path| {
-        without_inherited_cf4(Program::new("/bin/sh"))
-            .args(["-c", "\"$0\" rules --default set \"$1\" - < \"$2\"", cf4, block, &file.to_string_lossy()])
+        let from_stdin = without_inherited_cf4(Program::new(cf4))
+            .args(["rules", "--default", "set", block, "-"])
             .env("CF4_SOCKET", socket)
-            .cwd(&scene.project)
-            .output()
-            .unwrap()
+            .cwd(&scene.project);
+        with_input(from_stdin, &std::fs::read(file).unwrap())
     };
     let refused_with = |done: &cf_process::Finished, said: &str| {
         let err = String::from_utf8_lossy(&done.stderr);
@@ -903,12 +916,13 @@ fn rules_text_is_checked_before_it_is_sent_and_one_block_is_shown_alone_as_json(
     );
 }
 
+#[cfg(unix)]
 #[test]
 fn session_role_hook_fetches_live_role_brief_from_host_when_reachable() {
     // Live session-role refresh (`ARCH-16`, `SC-04`): `cf4 session-role` returns the role text as it
     // is now, even when the cached `role.md` on disk still contains stale text; and that text stays
     // the same when the team is staffed under it.
-    let scene = Scene::bare_new(Door::TypedLine);
+    let scene = Scene::bare_told_by_its_hook(Door::TypedLine);
     let out_file = scene.o("session-role-live.txt");
     let stale_role = scene.o("stale-role.md");
     std::fs::write(&stale_role, "STALE CACHED ROLE").unwrap();
@@ -943,8 +957,9 @@ fn session_role_hook_fetches_live_role_brief_from_host_when_reachable() {
 }
 
 /// The start hook of a session just compacted, on a real host, its rules changed since the
-/// launch: its one answer is the brief with the rules as they are now and the team whole, and does
-/// not send the agent to read that brief again.
+/// launch: its one answer is the rules as they are now and the team whole, though the session was
+/// given both before, and does not send the agent to read its brief again.
+#[cfg(unix)]
 #[test]
 fn a_compacted_sessions_hook_gives_the_new_rules_and_the_team_and_never_says_to_read_them_again() {
     let scene = Scene::bare_new(Door::TypedLine);
@@ -956,12 +971,14 @@ fn a_compacted_sessions_hook_gives_the_new_rules_and_the_team_and_never_says_to_
     };
     scene.start_chief(&[
         &format!("cf4 inbox > '{}'", scene.o("read.txt")),
-        &format!("cf4 inbox > /dev/null; {}", hook("compacted.out")),
+        &format!("cf4 inbox > '{}'; {}", scene.o("rules.txt"), hook("compacted.out")),
     ]);
     scene.cf4(&["say", "chief", "Read your brief."]);
     wait(20, "the Chief's first read", || !scene.out("read.txt").is_empty());
     scene.cf4(&["--project", "demo", "rules", "set", "all", "Answer in GREEN."]);
+    scene.cf4(&["say", "chief", "Go on."]);
     wait(20, "the hook's answer", || !scene.out("compacted.out").is_empty());
+    assert!(scene.out("rules.txt").contains("Answer in GREEN."), "{}", scene.out("rules.txt"));
 
     let said: serde_json::Value = serde_json::from_str(&scene.out("compacted.out")).unwrap();
     let said = said["hookSpecificOutput"]["additionalContext"].as_str().unwrap();
@@ -976,6 +993,7 @@ fn a_compacted_sessions_hook_gives_the_new_rules_and_the_team_and_never_says_to_
 /// `notify`, its `cf4` and its call on the MCP server it shares with its parent leave the team
 /// member's conversation and unread mail as they were. The parent goes on, on that same server too,
 /// and in a thread begun anew (`/new`), whose name is then kept.
+#[cfg(unix)]
 #[test]
 fn a_sub_agent_reaches_neither_its_team_members_inbox_nor_its_conversation() {
     let scene = Scene::new(Door::Command);
@@ -1046,9 +1064,10 @@ fn a_sub_agent_reaches_neither_its_team_members_inbox_nor_its_conversation() {
     assert_eq!(kept().as_deref(), Some("new-2"));
 }
 
+#[cfg(unix)]
 #[test]
 fn session_role_hooks_capture_and_resume_conversations_before_any_inbox_call() {
-    let scene = Scene::bare_new(Door::Command);
+    let scene = Scene::bare_told_by_its_hook(Door::Command);
     let agy_event = scene.o("agy-start.json");
     let agy_child = scene.o("agy-child.json");
     let muse_event = scene.o("muse-start.json");
@@ -1157,6 +1176,7 @@ fn session_role_hooks_capture_and_resume_conversations_before_any_inbox_call() {
     }
 }
 
+#[cfg(unix)]
 #[test]
 fn what_a_members_agent_reads_of_another_member_names_nothing_it_may_not_run() {
     let scene = Scene::bare_new(Door::TypedLine);
@@ -1225,6 +1245,7 @@ fn cf4_relay_carries_a_hello_to_the_host_and_its_answer_back_as_they_come() {
     assert!(ended, "the relay did not end when its input ended");
 }
 
+#[cfg(unix)]
 #[test]
 fn the_chief_coordinates_and_other_members_cannot_give_or_accept_work() {
     let scene = Scene::new_chief(Door::TypedLine, &["cf4 inbox"]);
@@ -1246,6 +1267,7 @@ fn the_chief_coordinates_and_other_members_cannot_give_or_accept_work() {
     assert_eq!(scene.task_state("T-1"), Some(TaskState::Finished));
 }
 
+#[cfg(unix)]
 #[test]
 fn a_chief_is_never_started_anywhere_but_in_its_projects_folder() {
     let scene = Scene::bare_new(Door::TypedLine);
@@ -1328,6 +1350,7 @@ fn a_project_with_no_git_runs_a_task_to_its_end_and_git_is_never_called() {
     assert_eq!(called, "", "the board called git");
 }
 
+#[cfg(unix)]
 #[test]
 fn what_is_the_persons_alone_is_refused_from_inside_a_members_terminal() {
     let scene = Scene::new(Door::TypedLine);
@@ -1387,11 +1410,9 @@ fn cf4_served(dir: &Path, socket: &Path, env: &[(&str, &str)], args: &[&str], in
     for (name, value) in env {
         run = run.env(*name, *value);
     }
-    let mut child = run.spawn_piped_all().unwrap();
-    child.stdin.take().unwrap().write_all(input.as_bytes()).unwrap();
-    let done = child.wait_with_output().unwrap();
+    let done = with_input(run, input.as_bytes());
     (
-        done.status.code().unwrap_or(-1),
+        done.code.unwrap_or(-1),
         String::from_utf8_lossy(&done.stdout).into_owned(),
         String::from_utf8_lossy(&done.stderr).into_owned(),
     )

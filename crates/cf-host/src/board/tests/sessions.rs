@@ -1159,7 +1159,7 @@ async fn a_new_session_now_begins_at_once_while_a_command_of_its_harness_runs() 
     assert_eq!(earlier.iter().filter_map(|one| one.name.as_deref()).collect::<Vec<_>>(), ["sess-old"]);
 }
 
-fn taken_up(name: &str) -> TakeUp {
+pub(super) fn taken_up(name: &str) -> TakeUp {
     TakeUp { name: name.into(), began_at_ms: Some(1_000), model: None, effort: None }
 }
 
@@ -1599,14 +1599,20 @@ async fn the_session_a_terminal_was_started_on_does_not_replace_one_begun_anew_a
 /// A session begun anew in a terminal whose session was used (`/clear`, `/new`): the one it left
 /// is kept for its history and copied, the new one is written down, and what the terminal knew of
 /// the one it left is forgotten: its reply cursor, its turn's start unless a turn is under way,
-/// and its role text where its harness does not carry it into each new session (a terminal not
-/// briefed yet is never taken for briefed).
+/// and what it held of its role brief, but what its harness carries into each new session.
 #[tokio::test]
 async fn a_session_begun_anew_in_a_used_terminal_keeps_the_one_left_and_forgets_what_was_known_of_it() {
-    // (its harness carries the role, briefed before, a turn under way)
-    for (role_in_harness, briefed, in_turn) in
-        [(true, true, false), (false, true, false), (false, false, false), (true, false, false), (false, true, true)]
-    {
+    let (none, launchs) = (AckedRevisions::default(), AckedRevisions { role: Some(1), rules: Some(1) });
+    let given_later = AckedRevisions { rules: Some(2), ..launchs };
+    // (what its harness carries, what it held before, a turn under way)
+    for (carried, held, in_turn) in [
+        (launchs, launchs, false),
+        (launchs, given_later, false),
+        (none, launchs, false),
+        (none, none, false),
+        (launchs, none, false),
+        (none, launchs, true),
+    ] {
         let tmp = tempfile::tempdir().unwrap();
         let rt = make_runtime(tmp.path(), Arc::new(ManualClock::at(10_000)));
         let mut telling = Telling::new(Way::Typed { enter_after_ms: 100 }, 0, 0);
@@ -1618,8 +1624,8 @@ async fn a_session_begun_anew_in_a_used_terminal_keeps_the_one_left_and_forgets_
         let chief = chief_in_a_kept_session(&rt, tmp.path(), "claude", Some("sess-a"), telling);
         let key = PaneKey::own(chief.id);
         live_mut(&rt, key, |live| {
-            live.role_in_harness = role_in_harness;
-            live.briefed = briefed;
+            live.carried = carried;
+            live.acked = held;
             live.has_read = true;
             live.session_used = true;
             live.took_up = Some(taken_up("sess-a"));
@@ -1631,7 +1637,7 @@ async fn a_session_begun_anew_in_a_used_terminal_keeps_the_one_left_and_forgets_
             live.telling.keys(2, b"\r");
             assert!(!live.telling.at_rest(60_000), "held by the screen its command was taken for");
         });
-        let case = format!("role_in_harness={role_in_harness} briefed={briefed} in_turn={in_turn}");
+        let case = format!("carried={carried:?} held={held:?} in_turn={in_turn}");
 
         hook_heard(&rt, "sess-b");
 
@@ -1649,8 +1655,8 @@ async fn a_session_begun_anew_in_a_used_terminal_keeps_the_one_left_and_forgets_
             "{case}"
         );
         live_mut(&rt, key, |live| {
-            assert_eq!(live.briefed, briefed && role_in_harness, "{case}");
-            assert_eq!(live.role_in_harness, role_in_harness, "{case}: kept while it runs");
+            assert_eq!(live.acked, carried, "{case}");
+            assert_eq!(live.carried, carried, "{case}: kept while it runs");
             assert_eq!(live.last_seen_reply, None, "{case}");
             assert!(!live.said_with_its_report, "{case}");
             // A turn under way is the new session's use.

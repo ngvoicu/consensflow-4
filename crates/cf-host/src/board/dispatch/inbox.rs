@@ -1,15 +1,17 @@
 //! What a terminal is brought: its Inbox, with its brief and what stands beside it, the news of its
 //! team, and how much waits for it in the middle of a turn.
 
+use cf_harness::session_role;
+
+use super::super::brief::Owed;
 use super::*;
 
 /// An Inbox as it is read, published to its terminal only once it is committed.
 pub(super) struct InboxRead {
     pub(super) key: PaneKey,
     pub(super) pane_id: String,
-    pub(super) brief_revision: u64,
-    /// [`LivePane::rules_owed`], as this read leaves it.
-    pub(super) rules_owed: bool,
+    /// What its session holds of its role brief with this read, where it brings any of it.
+    pub(super) acked: Option<AckedRevisions>,
     pub(super) roster: Option<BTreeMap<String, String>>,
     pub(super) brought: Option<Brought>,
     pub(super) early_read: Option<EarlyRead>,
@@ -39,19 +41,18 @@ impl InboxRead {
             }
             slot.told_unread = false;
             live.telling.read();
-            // What it is told of the team now, or that there is nothing to tell: news its hook
-            // was offered before and did not hand on is old.
-            live.team_offered = None;
+            // What it is told now, or that there is nothing to tell: what its hook was offered
+            // before and did not hand on is old.
+            live.offered = None;
             live.announced = None;
         } else {
             live.telling.read_again();
         }
         live.session_used = true;
         live.has_read = true;
-        live.briefed = true;
-        live.needs_role_boot = false;
-        live.brief_revision = self.brief_revision;
-        live.rules_owed = self.rules_owed;
+        if let Some(acked) = self.acked {
+            live.acked = acked;
+        }
         if self.brought.as_ref().and_then(Brought::kept).is_some() {
             live.submitted_after = None;
         }
@@ -59,6 +60,10 @@ impl InboxRead {
         live.early_read = self.early_read;
         if let Some(roster) = self.roster {
             slot.team_told(roster, written);
+        }
+        drop(slots);
+        if self.acked.is_some() {
+            rt.acked_kept(self.key);
         }
     }
 }
@@ -74,9 +79,7 @@ impl BoardRuntime {
         let &OnProject { caller, pass, .. } = on;
         match call {
             BoardCall::Inbox => self.inbox(on, changes),
-            BoardCall::TeamNews { told, compacted, role_given } => {
-                self.offer_team_news(on, told.as_deref(), compacted, role_given)
-            }
+            BoardCall::TeamNews { told, compacted, starts } => self.hook_news(on, told.as_deref(), compacted, starts),
             // Between the tool calls of a turn: how many messages wait, and no more (`m-8191`).
             BoardCall::MidTurnCheck => match caller {
                 Caller::Member(member) => self.waits_mid_turn(member, pass),
@@ -159,9 +162,9 @@ impl BoardRuntime {
         again: bool,
     ) -> Result<(Option<String>, Option<String>), BoardError> {
         let board = &self.board;
-        let mut brief = None;
         let key = receipt.key;
-        let (supports_mcp, briefed, first, began, grace_ms) = {
+        let desired = self.brief_of(member, key);
+        let (supports_mcp, owed, first, began, grace_ms) = {
             let slots = self.slots();
             let live = slots
                 .get(&key)
@@ -170,26 +173,17 @@ impl BoardRuntime {
                 .ok_or_else(|| refused("the terminal that asked for its inbox is gone"))?;
             let first = (!live.has_read).then(|| (live.ended_at_start.clone(), live.cut_turn_at_start.clone()));
             let began = live.telling.in_turn().then(|| live.turn_began_ms.unwrap_or_else(|| self.wall_now()));
-            (live.supports_mcp, live.briefed, first, began, live.telling.turn_start_grace_ms())
+            (live.supports_mcp, desired.owed(live), first, began, live.telling.turn_start_grace_ms())
         };
-        if !briefed || receipt.rules_owed || first.is_some() {
-            let (body, revision, rules_read) = self.brief_given(member, key);
-            // One that has a brief is given none built without the rules: it is
-            // looked at again with its next read.
-            if !briefed || (rules_read && receipt.brief_revision != revision) {
-                receipt.brief_revision = revision;
-                brief = Some(body);
-            }
-            receipt.rules_owed = !rules_read;
-        }
+        let brief = owed.map(|(Owed::Whole(text) | Owed::Rules(text))| text);
+        receipt.acked = brief.is_some().then(|| desired.revisions());
         // What a Chief or a Counsel has not been told of its team in the
         // conversation it is in, told beside what it reads; once read, it has seen
         // it (`BFR-08`, `BCC-05`). Asked again in the same turn, it is given what it
         // was given.
-        let team = if again { None } else { self.team_news(project, member, key, Some(receipt.brief_revision)) };
+        let team = if again { None } else { self.team_news(project, member, key) };
         let team = team.map(|news| {
             receipt.roster = Some(news.roster);
-            receipt.brief_revision = news.brief_revision;
             news.text
         });
         let channel = channel_of(supports_mcp);
@@ -252,76 +246,97 @@ impl BoardRuntime {
         Ok((brief, standing))
     }
 
-    /// A Chief's or a Counsel's hook, as a turn starts in its terminal: what of its
-    /// team that terminal has not been told, given and kept as offered; then, once its hook
-    /// handed it to the turn, told (`BCC-05`). A team change wakes nobody: an idle seat is
-    /// told with its next turn, whatever changed meanwhile, at once. The session it names
-    /// was heard before it, with the call ([`BoardRuntime::hear_session`]): a `/clear` or `/new` first (`on_session_switched`). A
-    /// session just compacted is told anew as one begun anew is ([`TerminalSlot::compacted`]).
-    fn offer_team_news(
+    /// What a hook of a member's terminal asks for the session it is in: what that is not known to
+    /// hold of its role brief ([`brief::Brief::owed`]), then, for a standing member, of the team it may
+    /// see, given and kept as offered; once the hook says it handed that on, told (`BCC-05`). A change
+    /// of either wakes nobody: an idle seat is told with its next turn, whatever changed meanwhile, at
+    /// once. The session it names was heard before it, with the call
+    /// ([`BoardRuntime::hear_session`]): a `/clear` or `/new` first (`on_session_switched`).
+    ///
+    /// A session that `starts` is given its role brief itself. In a turn, where a brief would take the
+    /// place of what the person asked, it is told where to read it, at each turn until it has. The
+    /// rules alone are given as they are, either way. A session just `compacted` is told anew as one
+    /// begun anew is ([`TerminalSlot::compacted`]).
+    fn hook_news(
         &self,
         on: &OnProject<'_>,
         told: Option<&str>,
         compacted: bool,
-        role_given: bool,
+        starts: bool,
     ) -> Result<BoardReply, BoardError> {
         let &OnProject { caller, pass, project, .. } = on;
         let Caller::Member(member) = caller else {
             return Err(BoardError::NotAllowed("team news is for a team member's own terminal".to_owned()));
         };
         let nothing = BoardReply::TeamNews { news: None, revision: None };
-        let key = PaneKey::own(member.id);
-        if !member.standing() {
+        let key = self.key_of_caller(member);
+        if let Some(revision) = told {
+            self.handed_on(key, pass, revision);
             return Ok(nothing);
         }
-        // Its own terminal's, by the grant it runs with: an ended one's hook, still
-        // running, neither asks for nor says it handed on its successor's news.
+        // Its own terminal's, by the grant it runs with: an ended one's hook, still running, neither
+        // asks for nor says it handed on its successor's news.
         let own = |slot: &TerminalSlot| slot.live.as_ref().is_some_and(|live| Some(live.grant.as_str()) == pass);
-        let Some(revision) = told else {
-            // The brief its session was given, if any. One not given it as it is now is told
-            // to read it before it acts on the turn, at each turn until it has it, with
-            // news of its team or with none.
-            let state = self.slots().get_mut(&key).filter(|slot| own(slot)).and_then(|slot| {
-                if compacted {
-                    slot.compacted(role_given, |harness| self.drops_role_when_compacted(harness));
+        if let Some(slot) = self.slots().get_mut(&key).filter(|slot| own(slot)) {
+            if compacted {
+                slot.compacted();
+            }
+            // Where only this hook brings the role into a session, one that starts holds none of it.
+            if let Some(live) = slot.live.as_mut().filter(|_| starts) {
+                let harness = self.harnesses.get(live.started_on.0.as_str());
+                if harness.is_some_and(|harness| harness.tells_role_by_hook()) {
+                    live.acked = AckedRevisions::default();
                 }
-                let live = slot.live.as_ref()?;
-                Some((live.briefed.then_some(live.brief_revision), live.supports_mcp))
-            });
-            let Some((given, supports_mcp)) = state else { return Ok(nothing) };
-            let read_first = given.is_none().then(|| text::read_role_brief_first(channel_of(supports_mcp)));
-            let news = self.team_news(project, member, key, given);
-            let parts = read_first.into_iter().chain(news.as_ref().map(|news| news.text.as_str()));
-            let said = parts.collect::<Vec<_>>().join("\n\n");
-            let revision = format!("{:016x}", fnv1a_64(said.as_bytes()));
-            let mut slots = self.slots();
-            let Some(live) = slots.get_mut(&key).filter(|slot| own(slot)).and_then(|slot| slot.live.as_mut()) else {
-                return Ok(nothing);
-            };
-            // What it is offered now, alone: news offered before and not handed on is old,
-            // even with nothing to tell now (the team back to what it was told).
-            live.team_offered = news.map(|TeamNews { roster, brief_revision, .. }| TeamOffer {
-                revision: revision.clone(),
-                roster,
-                brief_revision,
-            });
-            if said.is_empty() {
-                return Ok(nothing);
             }
-            return Ok(BoardReply::TeamNews { news: Some(said), revision: Some(revision) });
-        };
-        let written = self.written_conversation(key);
-        let mut slots = self.slots();
-        let Some(slot) = slots.get_mut(&key).filter(|slot| own(slot)) else { return Ok(nothing) };
-        // Only what it was offered last, and was not told since: an older revision, or
-        // one a read told the team over, is passed over.
-        let offered = slot.live.as_mut().and_then(|live| live.team_offered.take_if(|o| o.revision == revision));
-        if let Some(offer) = offered {
-            if let Some(live) = slot.live.as_mut() {
-                live.brief_revision = offer.brief_revision;
-            }
-            slot.team_told(offer.roster, written);
         }
-        Ok(nothing)
+        if compacted {
+            self.acked_kept(key);
+        }
+        let brief = self.brief_of(member, key);
+        let team = if starts && !compacted { None } else { self.team_news(project, member, key) };
+        let mut slots = self.slots();
+        let Some(live) = slots.get_mut(&key).filter(|slot| own(slot)).and_then(|slot| slot.live.as_mut()) else {
+            return Ok(nothing);
+        };
+        let channel = channel_of(live.supports_mcp);
+        let (lacks, acked) = match brief.owed(live) {
+            None => (None, None),
+            Some(Owed::Whole(_)) if !starts => (Some(text::read_role_brief_first(channel).to_owned()), None),
+            Some(Owed::Whole(text) | Owed::Rules(text)) if session_role::fits_a_hook(&text) => {
+                (Some(text), Some(brief.revisions()))
+            }
+            Some(_) => (Some(text::role_brief_too_long_for_a_hook(channel).to_owned()), None),
+        };
+        // Where the two are too long together, the team is told with the next turn.
+        let together = |news: &TeamNews| lacks.iter().chain([&news.text]).cloned().collect::<Vec<_>>().join("\n\n");
+        let team = team.map(|news| (together(&news), news.roster)).filter(|(said, _)| session_role::fits_a_hook(said));
+        let (said, roster) = team.map_or((lacks, None), |(said, roster)| (Some(said), Some(roster)));
+        // What it is offered now, alone: what was offered before and not handed on is old, even
+        // with nothing to tell now (the team back to what it was told).
+        let revision = said.as_ref().map(|said| format!("{:016x}", fnv1a_64(said.as_bytes())));
+        live.offered = revision.clone().map(|revision| HookOffer { revision, roster, acked });
+        Ok(BoardReply::TeamNews { news: said, revision })
+    }
+
+    /// The hook of `key`'s terminal, run with `pass`, handed on what it was given as `revision`: its
+    /// session holds it from now. Only what it was offered last, and nothing came between since.
+    fn handed_on(&self, key: PaneKey, pass: Option<&str>, revision: &str) {
+        let written = self.written_conversation(key);
+        let moved = {
+            let mut slots = self.slots();
+            let Some(slot) = slots.get_mut(&key) else { return };
+            let Some(live) = slot.live.as_mut().filter(|live| Some(live.grant.as_str()) == pass) else { return };
+            let Some(offer) = live.offered.take_if(|offer| offer.revision == revision) else { return };
+            if let Some(acked) = offer.acked {
+                live.acked = acked;
+            }
+            if let Some(roster) = offer.roster {
+                slot.team_told(roster, written);
+            }
+            offer.acked.is_some()
+        };
+        if moved {
+            self.acked_kept(key);
+        }
     }
 }

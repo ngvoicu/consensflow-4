@@ -203,6 +203,10 @@ impl Harness for Agy {
         crate::own_settings_file(&self.pick_flags(), own_args)
     }
 
+    fn launch_warning(&self, member: &MemberLaunch<'_>) -> Option<String> {
+        unwritable_hooks(member.cf4, cfg!(windows))
+    }
+
     /// Its `settings.json`, under the profile folder on Windows and the home elsewhere: where
     /// agy 1.5.32 reads it, `ANTIGRAVITY_APP_DATA_DIR` or not (its log, 2026-12-16). What it says
     /// of the artifact review is not said over ([`review_policy`]).
@@ -458,6 +462,16 @@ pub const DENY_BROWSER_HOOK_FAIL_CLOSED_REASON: &str =
 /// (`cmd.exe` expands `%VAR%` and double quotes break `-File "<path>"`).
 pub fn hook_path_unsupported(dir: &std::path::Path, windows: bool) -> bool {
     windows && dir.to_string_lossy().contains(['"', '%'])
+}
+
+/// Why no hook of a launch can run the `cf4` at `cf4` ([`hook_path_unsupported`]).
+fn unwritable_hooks(cf4: &std::path::Path, windows: bool) -> Option<String> {
+    hook_path_unsupported(cf4, windows).then(|| {
+        crate::without_hooks(
+            "ConsensFlow is installed in a folder with a % or a \" in its name, which Windows does not let a hook \
+             name. Install it in another folder.",
+        )
+    })
 }
 
 /// Filename of the launch-scoped Antigravity browser-subagent deny hook script inside `launch_dir`.
@@ -1550,6 +1564,9 @@ gemini-3.6-flash-medium        Gemini 3.6 Flash (Medium)\n\
         // What `cmd.exe` would read otherwise than meant: no hooks at all.
         let odd = MemberLaunch { cf4: Path::new(r"C:\bad%dir\cf4.exe"), ..crate::tests::member_launch(&[], false) };
         assert_eq!(hooks_json(&odd, true, None), None);
+        assert!(unwritable_hooks(odd.cf4, true).unwrap().contains("without ConsensFlow's hooks"));
+        assert_eq!(unwritable_hooks(odd.cf4, false), None);
+        assert_eq!(unwritable_hooks(Path::new(r"C:\a b\cf4.exe"), true), None);
     }
 
     /// `ITR-04`: a 404 of the model service can end a turn in any agy terminal, so each launch

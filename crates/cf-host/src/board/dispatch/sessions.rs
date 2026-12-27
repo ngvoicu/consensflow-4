@@ -122,7 +122,7 @@ impl BoardRuntime {
     /// The session its agent's own call (or its harness's hook) named for `key`'s terminal, as
     /// its pane heard it ([`SessionToKeep`]). Where that is the name its conversation is taken up
     /// by (Codex), it is written down as it is heard: kept in the store, for a host that comes
-    /// after this one, with the team its pane was told ([`BoardRuntime::team_told_kept`]). One
+    /// after this one, with the team its pane was told ([`BoardRuntime::told_kept`]). One
     /// that replaces another of the same harness (`/clear`, `/new` in its terminal: the one
     /// written down, or the new one it was started on, before its first idle) keeps the one left
     /// for its history and copies what was said in it, unless it held nothing (`session_used`,
@@ -222,7 +222,7 @@ impl BoardRuntime {
         } else {
             // Written down after its pane was told the team: a start on it again has seen that
             // team (`BCC-05`).
-            self.team_told_kept(key);
+            self.told_kept(key);
         }
     }
 

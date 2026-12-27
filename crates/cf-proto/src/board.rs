@@ -669,6 +669,13 @@ pub struct MemberView {
     /// one.
     #[serde(default)]
     pub note: Option<String>,
+    /// That its own terminal was launched without what its harness needs to be told its role, its
+    /// rules and what changes as it runs, and what the person can do about it. For a member that
+    /// takes tasks, each terminal's ([`TerminalView::launch_warning`]). Left off the wire where the
+    /// launch lacked nothing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub launch_warning: Option<String>,
     /// A standing member's own terminal or one per open task, oldest first. Includes running
     /// panes and panes with a retained last screen. The first terminal supplies the member's
     /// `pane_id`, `running`, `status` and `held` fields.
@@ -819,6 +826,10 @@ pub struct TerminalView {
     pub status: Option<Osc7501Record>,
     /// Why it is not getting on, when it is not: as `MemberView::held` says it of a member.
     pub held: Option<String>,
+    /// As [`MemberView::launch_warning`], of this terminal.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub launch_warning: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
@@ -1640,14 +1651,14 @@ pub enum BoardCall {
     /// board hears the session before the agent calls it at all (Muse Code starts its servers
     /// as it starts). Nothing else is done. Only looks.
     Started,
-    /// A standing member's harness asks, by its own hook as a turn starts, what of
-    /// the team it may see its terminal has not been told (`BCC-05`). Without `told`, the news is
-    /// given with its revision and is told nobody yet; with `told`, that revision is said to have
-    /// been handed to the turn, and the terminal has seen it from then on. `compacted`: the session
-    /// was just compacted, and what it was told is gone with it: the whole team is given again, and
-    /// where to read its role brief if its harness does not bring that as it is now, but where the
-    /// hook that asks gives the session the brief itself (`role_given`). Marks nothing read and
-    /// changes nothing on the board: only looks.
+    /// A member's harness asks, by its own hook, what its terminal's session is not known to have been
+    /// told: of its role brief and the user's rules, and, for a standing member, of the team it may see
+    /// (`BCC-05`). Without `told`, the news is given with its revision and is told nobody yet; with
+    /// `told`, that revision is said to have been handed on, and the session has it from then on.
+    /// `starts`: a session starts, and is given its role brief itself; as a turn starts it is told
+    /// where to read that. `compacted`: the session was just compacted, and holds only what its harness
+    /// brings into it: the whole team is given again. Marks nothing read and changes nothing on the
+    /// board: only looks.
     TeamNews {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         #[ts(optional)]
@@ -1657,10 +1668,11 @@ pub enum BoardCall {
         compacted: bool,
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         #[ts(as = "Option<bool>", optional)]
-        role_given: bool,
+        starts: bool,
     },
     /// The harness of a member that takes tasks asks, by its own hook between the tool calls of a
-    /// turn, how many messages wait for it (`m-8191`). Only looks: nothing is marked read.
+    /// turn, how many messages wait for it (`m-8191`), and whether it is to read its role brief. Only
+    /// looks: nothing is marked read.
     MidTurnCheck,
     /// One page of project messages, oldest first within the page, reading backwards from
     /// `before_id` (exclusive) and optionally restricted to `task_id` and to messages whose
@@ -1739,9 +1751,10 @@ pub enum BoardCall {
     ThreadRulesGet,
     /// Saves the thread's own rules, every block of them: an empty (or only whitespace) block and a
     /// role left out are cleared. Each block is checked as [`BoardCall::GlobalRulesSet`]'s. Refused where
-    /// `expected_revision` is not [`GlobalRulesView::revision`] of the rules it has now. Its standing
-    /// members whose role brief changed are told to read it again; no other thread's are. The person's
-    /// alone.
+    /// `expected_revision` is not [`GlobalRulesView::revision`] of the rules it has now. Its running
+    /// standing members whose rules changed are given them with their next turn or inbox read, and none
+    /// is woken for it; a task under way keeps the rules it began with, and no other thread is touched.
+    /// The person's alone.
     ThreadRulesSet {
         expected_revision: Option<String>,
         all: String,
@@ -2335,8 +2348,8 @@ pub enum BoardReply {
     },
     /// What [`BoardCall::Started`] says: the board heard the session. Nothing else is done.
     Heard,
-    /// What [`BoardCall::TeamNews`] gives: a word to read its role brief first, where the terminal's
-    /// session was not given it as it is now, then the news of the team it has not been told, with
+    /// What [`BoardCall::TeamNews`] gives: what the terminal's session lacks of its role brief and
+    /// rules, then the news of the team it has not been told, never more than a hook may print, with
     /// the revision that says it was handed on (`BCC-05`); neither where there is none, and for a
     /// revision said to have been handed on.
     TeamNews {
@@ -2349,8 +2362,13 @@ pub enum BoardReply {
     },
     /// What [`BoardCall::MidTurnCheck`] gives: how many messages wait, once for each new one. 0
     /// where the terminal was told of the newest already, and always for the Chief and Counsel.
+    /// `read_role`: its session is not known to have its role as it is now (one compacted, where its
+    /// harness does not bring that back), and is to read it.
     MidTurn {
         count: u32,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        #[ts(as = "Option<bool>", optional)]
+        read_role: bool,
     },
     /// What [`BoardCall::LogPage`] lists: messages in chronological (oldest-first) order, and
     /// whether older matching messages exist before the first item returned.
@@ -2412,7 +2430,8 @@ pub enum BoardReply {
     /// left them; or a thread's, of [`BoardCall::ThreadRulesGet`] or [`BoardCall::ThreadRulesSet`].
     GlobalRules {
         settings: GlobalRulesView,
-        /// Each standing member told to read its role brief again (`<project-slug>/@<member>`).
+        /// Each standing member running now whose session is given the changed rules with its next
+        /// turn or inbox read (`<project-slug>/@<member>`).
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         #[ts(as = "Option<Vec<String>>", optional)]
         notified: Vec<String>,
@@ -2804,7 +2823,7 @@ pub(crate) mod tests {
             BoardCall::Inbox,
             BoardCall::ForYou,
             BoardCall::Started,
-            BoardCall::TeamNews { told: None, compacted: false, role_given: false },
+            BoardCall::TeamNews { told: None, compacted: false, starts: false },
             BoardCall::MidTurnCheck,
             BoardCall::LogPage {
                 task_id: None,
@@ -3222,23 +3241,23 @@ pub(crate) mod tests {
     /// it; its revision is a word, so that no reader loses a digit of it. Only looks, either way.
     #[test]
     fn team_news_is_asked_and_told_by_its_revision_and_only_looks() {
-        let asked = BoardCall::TeamNews { told: None, compacted: false, role_given: false };
+        let asked = BoardCall::TeamNews { told: None, compacted: false, starts: false };
         let wire = serde_json::json!({"call": "teamNews"});
         assert_eq!(serde_json::to_value(&asked).unwrap(), wire);
         assert_eq!(serde_json::from_value::<BoardCall>(wire).unwrap(), asked);
-        let compacted = BoardCall::TeamNews { told: None, compacted: true, role_given: false };
+        let compacted = BoardCall::TeamNews { told: None, compacted: true, starts: false };
         let wire = serde_json::json!({"call": "teamNews", "compacted": true});
         assert_eq!(serde_json::to_value(&compacted).unwrap(), wire);
         assert_eq!(serde_json::from_value::<BoardCall>(wire).unwrap(), compacted);
-        let with_role = BoardCall::TeamNews { told: None, compacted: true, role_given: true };
-        let wire = serde_json::json!({"call": "teamNews", "compacted": true, "role_given": true});
-        assert_eq!(serde_json::to_value(&with_role).unwrap(), wire);
-        assert_eq!(serde_json::from_value::<BoardCall>(wire).unwrap(), with_role);
-        let told = BoardCall::TeamNews { told: Some("00ab".to_owned()), compacted: false, role_given: false };
+        let starting = BoardCall::TeamNews { told: None, compacted: true, starts: true };
+        let wire = serde_json::json!({"call": "teamNews", "compacted": true, "starts": true});
+        assert_eq!(serde_json::to_value(&starting).unwrap(), wire);
+        assert_eq!(serde_json::from_value::<BoardCall>(wire).unwrap(), starting);
+        let told = BoardCall::TeamNews { told: Some("00ab".to_owned()), compacted: false, starts: false };
         let wire = serde_json::json!({"call": "teamNews", "told": "00ab"});
         assert_eq!(serde_json::to_value(&told).unwrap(), wire);
         assert_eq!(serde_json::from_value::<BoardCall>(wire).unwrap(), told);
-        for call in [asked, compacted, with_role, told] {
+        for call in [asked, compacted, starting, told] {
             assert!(call.is_read_only() && !call.is_durable_mutation(), "{call:?}");
         }
         let news = BoardReply::TeamNews { news: Some("Your team".to_owned()), revision: Some("00ab".to_owned()) };
@@ -3249,7 +3268,8 @@ pub(crate) mod tests {
         assert_eq!(serde_json::to_value(&none).unwrap(), serde_json::json!({"reply": "teamNews"}));
     }
 
-    /// `m-8191`: a hook asks how many messages wait and is given the number alone. Only looks.
+    /// `m-8191`: a hook asks how many messages wait and is given the number, and that the role is to be
+    /// read only where it is. Only looks.
     #[test]
     fn what_waits_in_a_turn_is_asked_and_told_as_a_number_and_only_looks() {
         let wire = serde_json::json!({"call": "midTurnCheck"});
@@ -3257,8 +3277,13 @@ pub(crate) mod tests {
         assert_eq!(serde_json::from_value::<BoardCall>(wire).unwrap(), BoardCall::MidTurnCheck);
         assert!(BoardCall::MidTurnCheck.is_read_only() && !BoardCall::MidTurnCheck.is_durable_mutation());
         let wire = serde_json::json!({"reply": "midTurn", "count": 2});
-        assert_eq!(serde_json::to_value(BoardReply::MidTurn { count: 2 }).unwrap(), wire);
-        assert_eq!(serde_json::from_value::<BoardReply>(wire).unwrap(), BoardReply::MidTurn { count: 2 });
+        let waits = BoardReply::MidTurn { count: 2, read_role: false };
+        assert_eq!(serde_json::to_value(&waits).unwrap(), wire);
+        assert_eq!(serde_json::from_value::<BoardReply>(wire).unwrap(), waits);
+        let wire = serde_json::json!({"reply": "midTurn", "count": 0, "read_role": true});
+        let read_role = BoardReply::MidTurn { count: 0, read_role: true };
+        assert_eq!(serde_json::to_value(&read_role).unwrap(), wire);
+        assert_eq!(serde_json::from_value::<BoardReply>(wire).unwrap(), read_role);
     }
 
     /// `BCC-03`: an edit's `needs` absent leaves them as they are, and empty clears them: the two
@@ -4037,11 +4062,15 @@ pub(crate) mod tests {
             running: true,
             status: None,
             held: None,
+            launch_warning: None,
         };
-        assert_eq!(
-            to_value(&terminal).unwrap(),
-            json!({"task": "T-9", "paneId": "pane-9", "running": true, "status": null, "held": null})
-        );
+        let mut wire = json!({"task": "T-9", "paneId": "pane-9", "running": true, "status": null, "held": null});
+        assert_eq!(to_value(&terminal).unwrap(), wire);
+        // A launch that lacked something says so, and only then.
+        wire["launchWarning"] = json!("No hooks.");
+        let warned = TerminalView { launch_warning: Some("No hooks.".to_owned()), ..terminal };
+        assert_eq!(to_value(&warned).unwrap(), wire);
+        assert_eq!(from_value::<TerminalView>(wire).unwrap(), warned);
         assert!(!TerminalView::decl(&config).contains("movingTo"));
         assert!(!PendingSwitchView::decl(&config).contains("swap"));
     }

@@ -843,7 +843,6 @@ async fn oe07_mcp_counsel_and_blind_isolation_across_cli_mcp_remote_proxy_and_ra
         },
         BoardCall::TaskShow { task_id: Some("T-1".to_owned()) },
         BoardCall::ForYou,
-        BoardCall::TeamNews { told: None, compacted: false, role_given: false },
         BoardCall::ProjectList,
         BoardCall::RoutineList,
         BoardCall::RoutineDraft {

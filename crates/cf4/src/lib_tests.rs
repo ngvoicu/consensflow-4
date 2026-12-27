@@ -306,15 +306,9 @@ enum Does {
     },
     /// Answers with something that is not the board's reply.
     Pongs,
-    /// Answers an ask for team news with this news, under the revision `r-1`; any other call
-    /// with no news.
+    /// Answers an ask for team news with this news, under the revision `r-1`, or with none where it
+    /// is empty; any other call with no news.
     News {
-        news: &'static str,
-    },
-    /// As `News`, and gives this role brief to whoever asks for it.
-    #[cfg(unix)]
-    Briefs {
-        brief: &'static str,
         news: &'static str,
     },
     /// Answers the hook between tool calls that this many messages wait, and says it beside any
@@ -323,6 +317,9 @@ enum Does {
     Waits {
         count: u32,
     },
+    /// Answers the hook between tool calls that one message waits and that the session lost its role.
+    #[cfg(unix)]
+    LostItsRole,
     /// Greets, and answers no call.
     #[cfg(unix)]
     Hangs,
@@ -404,8 +401,7 @@ fn made_up_answer(
         .unwrap(),
         req @ HostRequest::Board { .. } => {
             let asks_news = matches!(&req, HostRequest::Board { call: BoardCall::TeamNews { told: None, .. }, .. });
-            #[cfg(unix)]
-            let asks_role = matches!(&req, HostRequest::Board { call: BoardCall::RoleBrief, .. });
+            let gives_news = asks_news && !matches!(does, Does::News { news: "" });
             #[cfg(unix)]
             let mid_turn = matches!(&req, HostRequest::Board { call: BoardCall::MidTurnCheck, .. });
             #[cfg(unix)]
@@ -421,28 +417,24 @@ fn made_up_answer(
                 Does::Pongs => HostResponse::Pong,
                 Does::News { news } => HostResponse::Board {
                     reply: Box::new(BoardReply::TeamNews {
-                        news: asks_news.then(|| news.to_owned()),
-                        revision: asks_news.then(|| "r-1".to_owned()),
-                    }),
-                    waiting: 0,
-                },
-                #[cfg(unix)]
-                Does::Briefs { brief, .. } if asks_role => HostResponse::Board {
-                    reply: Box::new(BoardReply::RoleBrief { brief: brief.to_owned(), revision: 1 }),
-                    waiting: 0,
-                },
-                #[cfg(unix)]
-                Does::Briefs { news, .. } => HostResponse::Board {
-                    reply: Box::new(BoardReply::TeamNews {
-                        news: asks_news.then(|| news.to_owned()),
-                        revision: asks_news.then(|| "r-1".to_owned()),
+                        news: gives_news.then(|| news.to_owned()),
+                        revision: gives_news.then(|| "r-1".to_owned()),
                     }),
                     waiting: 0,
                 },
                 #[cfg(unix)]
                 Does::Waits { count } if mid_turn => {
-                    HostResponse::Board { reply: Box::new(BoardReply::MidTurn { count }), waiting: 0 }
+                    HostResponse::Board { reply: Box::new(BoardReply::MidTurn { count, read_role: false }), waiting: 0 }
                 }
+                #[cfg(unix)]
+                Does::LostItsRole => HostResponse::Board {
+                    reply: Box::new(if mid_turn {
+                        BoardReply::MidTurn { count: 1, read_role: true }
+                    } else {
+                        BoardReply::Heard
+                    }),
+                    waiting: 0,
+                },
                 #[cfg(unix)]
                 Does::Waits { count } => {
                     let reply = if browses {
@@ -984,31 +976,6 @@ async fn a_call_that_changes_the_board_with_no_op_id_or_is_refused_is_never_sent
     assert!(matches!(&all(&mut heard)[..], [HostRequest::Board { op_id: Some(_), .. }]));
 }
 
-/// A quiet hook (`cf4 session-role --quiet`, `--notify`) with a session tells the host only
-/// the session, with `Started` (which only looks), never `RoleBrief`; a hook that prints the
-/// role asks for it, with its session.
-#[tokio::test]
-async fn a_quiet_hook_tells_the_session_with_started_and_never_asks_for_the_role() {
-    for (quiet, asked) in [(true, BoardCall::Started), (false, BoardCall::RoleBrief)] {
-        let (tell, mut heard) = tokio::sync::mpsc::unbounded_channel();
-        let client = made_up_host(Does::Answers, tell).await.unwrap();
-        let line = Line {
-            member: Some("rg-w1".to_owned()),
-            project: Some("demo".to_owned()),
-            session: Some("s-new".to_owned()),
-            ..Line::new(client, None)
-        };
-        let said = tokio::time::timeout(std::time::Duration::from_secs(5), hook_asks(&line, quiet)).await.unwrap();
-        assert_eq!(said, None, "the made-up host answers `Heard`");
-        match &all(&mut heard)[..] {
-            [HostRequest::Board { call, session: Some(session), member: Some(member), op_id: None, .. }] => {
-                assert_eq!((call, session.as_str(), member.as_str()), (&asked, "s-new", "rg-w1"), "{quiet}");
-            }
-            other => panic!("{quiet}: {other:?}"),
-        }
-    }
-}
-
 const TEAM_NEWS: &str = "The team changed since you last saw it:\n+ @w2: worker";
 
 /// `BCC-05`: a turn's hook asks for its team news with its session, prints it as its harness
@@ -1026,8 +993,8 @@ async fn a_turns_hook_prints_its_team_news_and_then_says_it_was_handed_on() {
     let event = br#"{"hook_event_name":"UserPromptSubmit","session_id":"s-1","prompt":"hi"}"#;
     let mut out = Vec::new();
     let answer = |news: &str| cf_harness::session_role::turn_answer(event, news);
-    let asks = BoardCall::TeamNews { told: None, compacted: false, role_given: false };
-    let handed = team_news_handed(&line, asks.clone(), answer, &mut out);
+    let handed =
+        async { hand_on(&line, news_for(&line, false, false).await.unwrap().unwrap(), false, answer, &mut out).await };
     let handed = tokio::time::timeout(std::time::Duration::from_secs(5), handed);
     assert_eq!(handed.await.unwrap(), Some(()));
     assert_eq!(String::from_utf8(out).unwrap(), cf_harness::session_role::turn_answer(event, TEAM_NEWS).unwrap());
@@ -1042,18 +1009,24 @@ async fn a_turns_hook_prints_its_team_news_and_then_says_it_was_handed_on() {
     assert_eq!(
         asked,
         [
-            (BoardCall::TeamNews { told: None, compacted: false, role_given: false }, session.clone()),
-            (BoardCall::TeamNews { told: Some("r-1".to_owned()), compacted: false, role_given: false }, session)
+            (BoardCall::TeamNews { told: None, compacted: false, starts: false }, session.clone()),
+            (BoardCall::TeamNews { told: Some("r-1".to_owned()), compacted: false, starts: false }, session)
         ]
     );
-    // No news: nothing printed, and nothing said back.
-    let (tell, mut heard) = tokio::sync::mpsc::unbounded_channel();
-    let client = made_up_host(Does::Answers, tell).await.unwrap();
-    let line = Line { member: Some("rg-chief".to_owned()), ..Line::new(client, None) };
-    let mut out = Vec::new();
-    assert_eq!(team_news_handed(&line, asks, answer, &mut out).await, None);
-    assert!(out.is_empty());
-    assert_eq!(all(&mut heard).len(), 1);
+    // What could not be printed, or not written out whole, is not said to have been handed on.
+    struct Full;
+    impl Write for Full {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Err(std::io::ErrorKind::BrokenPipe.into())
+        }
+    }
+    let news = || News { text: TEAM_NEWS.to_owned(), revision: "r-1".to_owned() };
+    assert!(hand_on(&line, news(), false, answer, &mut Full).await.is_none());
+    assert!(hand_on(&line, news(), true, |_| None, &mut Vec::new()).await.is_none());
+    assert!(all(&mut heard).is_empty());
 }
 
 /// `BCC-05`, as each harness runs it: `cf4 session-role --turn` prints Claude Code's (and
@@ -1079,8 +1052,8 @@ fn session_role_turn_prints_each_harnesses_answer_and_nothing_where_there_is_non
     };
     let news = Does::News { news: TEAM_NEWS };
     let asked_and_told = [
-        BoardCall::TeamNews { told: None, compacted: false, role_given: false },
-        BoardCall::TeamNews { told: Some("r-1".to_owned()), compacted: false, role_given: false },
+        BoardCall::TeamNews { told: None, compacted: false, starts: false },
+        BoardCall::TeamNews { told: Some("r-1".to_owned()), compacted: false, starts: false },
     ];
     let claude = r#"{"hook_event_name":"UserPromptSubmit","session_id":"s-1","prompt":"hi"}"#;
     let ((code, out, err), calls) = turn(news, claude);
@@ -1104,10 +1077,7 @@ fn session_role_turn_prints_each_harnesses_answer_and_nothing_where_there_is_non
     // No news: asked, nothing printed, nothing said back.
     assert_eq!(
         turn(Does::Answers, claude),
-        (
-            (0, String::new(), String::new()),
-            vec![BoardCall::TeamNews { told: None, compacted: false, role_given: false }]
-        )
+        ((0, String::new(), String::new()), vec![BoardCall::TeamNews { told: None, compacted: false, starts: false }])
     );
     // No host there: nothing, at once.
     let home = tempfile::tempdir().unwrap();
@@ -1124,21 +1094,20 @@ fn session_role_turn_prints_each_harnesses_answer_and_nothing_where_there_is_non
     assert!(started.elapsed() < std::time::Duration::from_secs(2));
 }
 
-/// A `SessionStart` hook after a compaction hands the whole team again, and only then says it was
-/// handed on: a quiet hook (Claude Code's) the team alone, its event naming a session or not, one
-/// that tells the role (Codex's, Muse Code's) both in its one answer, the host told that it
-/// gives the role. Where they are too long together the role goes alone and the team is not said
-/// to have been handed on, for the next turn to give; where the role alone is too long, the host
-/// is told it was not given; without a host, the role kept on disk. Any other start asks for no team, and a quiet hook then prints
-/// nothing, as it does for a helper agent's compaction, asking nothing at all.
+/// What each `SessionStart` hook asks the host, and what it prints: one ask, whose answer it prints
+/// whole and only then says was handed on. One that tells the role (Codex's, Muse Code's, Devin's)
+/// asks as each session starts, and prints nothing where the host says the session lacks nothing; the
+/// role kept on disk where no host answers, or where to read it if that is too long for a hook, which
+/// it says to nobody. A quiet one (Claude Code's) asks only once compacted, its event naming a session
+/// or not, and else tells the session alone. Neither asks anything for a helper agent's.
 #[cfg(unix)]
 #[test]
-fn a_compacted_sessions_start_hook_hands_the_team_again_with_the_role_where_it_tells_it() {
-    const BRIEF: &str = "You are **@chief**.";
+fn a_start_hook_prints_what_the_host_says_its_session_lacks_and_then_says_so() {
+    const KEPT: &str = "The role kept on disk.";
     let folder = tempfile::tempdir().unwrap();
     let role = folder.path().join("role.md");
-    std::fs::write(&role, "The role kept on disk.").unwrap();
-    let role = role.to_string_lossy().into_owned();
+    std::fs::write(&role, KEPT).unwrap();
+    let role_file = role.to_string_lossy().into_owned();
     let start =
         |source: &str| format!(r#"{{"hook_event_name":"SessionStart","source":"{source}","session_id":"s-1"}}"#);
     let ran = |does: Does, hook: &str, event: &str| {
@@ -1150,7 +1119,7 @@ fn a_compacted_sessions_start_hook_hands_the_team_again_with_the_role_where_it_t
         let calls: Vec<BoardCall> = all(&mut heard)
             .into_iter()
             .map(|request| match request {
-                HostRequest::Board { call, session, .. } => {
+                HostRequest::Board { call, session, op_id: None, .. } => {
                     assert_eq!(session.as_deref(), named);
                     call
                 }
@@ -1164,50 +1133,54 @@ fn a_compacted_sessions_start_hook_hands_the_team_again_with_the_role_where_it_t
         assert_eq!(said["hookSpecificOutput"]["hookEventName"], "SessionStart");
         said["hookSpecificOutput"]["additionalContext"].as_str().unwrap().to_owned()
     };
-    let asks = BoardCall::TeamNews { told: None, compacted: true, role_given: false };
-    let with_role = BoardCall::TeamNews { told: None, compacted: true, role_given: true };
-    let handed_on = BoardCall::TeamNews { told: Some("r-1".to_owned()), compacted: false, role_given: false };
-    let host = Does::Briefs { brief: BRIEF, news: TEAM_NEWS };
-
-    let (out, calls) = ran(host, "--quiet", &start("compact"));
-    assert_eq!(added(&out), TEAM_NEWS);
-    assert_eq!(calls, [BoardCall::Started, asks.clone(), handed_on.clone()]);
-    for source in ["startup", "resume", "clear"] {
-        assert_eq!(ran(host, "--quiet", &start(source)), (String::new(), vec![BoardCall::Started]), "{source}");
-    }
-    let helper = start("compact").replace('}', r#","agent_id":"a-1"}"#);
-    assert_eq!(ran(host, "--quiet", &helper), (String::new(), Vec::new()));
-    // Devin gives its model nothing this hook prints: the board is told, and the team is not said
-    // to have been handed on, for the next turn to give.
-    let devin = r#"{"hook_event_name":"PostCompaction","summary":"So far.","session_id":"s-1"}"#;
-    assert_eq!(ran(host, "--quiet", devin), (String::new(), vec![BoardCall::Started, asks.clone()]));
-    // An event that names no session: the board is told of the compaction all the same, and of
-    // no session; and nothing at all of another start.
+    let asks = |compacted: bool, starts: bool| BoardCall::TeamNews { told: None, compacted, starts };
+    let handed_on = |starts: bool| BoardCall::TeamNews { told: Some("r-1".to_owned()), compacted: false, starts };
+    let host = Does::News { news: TEAM_NEWS };
+    let helper = |event: &str| event.replace('}', r#","agent_id":"a-1"}"#);
     let unnamed = |event: &str| event.replace(r#","session_id":"s-1""#, "");
+    let nothing = || (String::new(), Vec::new());
+
+    for source in ["startup", "resume", "clear", "compact"] {
+        let compacted = source == "compact";
+        let (out, calls) = ran(host, &role_file, &start(source));
+        assert_eq!(added(&out), TEAM_NEWS, "{source}");
+        assert_eq!(calls, [asks(compacted, true), handed_on(true)], "{source}");
+        // It holds all it is to hold: nothing printed, the kept file neither.
+        let none = ran(Does::News { news: "" }, &role_file, &start(source));
+        assert_eq!(none, (String::new(), vec![asks(compacted, true)]), "{source}");
+        assert_eq!(ran(host, &role_file, &helper(&start(source))), nothing(), "{source}");
+
+        let (out, calls) = ran(host, "--quiet", &start(source));
+        if compacted {
+            assert_eq!(added(&out), TEAM_NEWS);
+            assert_eq!(calls, [asks(true, false), handed_on(false)]);
+        } else {
+            assert_eq!((out.as_str(), calls), ("", vec![BoardCall::Started]), "{source}");
+        }
+        assert_eq!(ran(host, "--quiet", &helper(&start(source))), nothing(), "{source}");
+    }
+    // An event that names no session: the board is told of a compaction all the same, and of no
+    // session; and nothing at all of another start.
     let (out, calls) = ran(host, "--quiet", &unnamed(&start("compact")));
-    assert_eq!((added(&out).as_str(), calls), (TEAM_NEWS, vec![asks.clone(), handed_on.clone()]));
-    assert_eq!(ran(host, "--quiet", &unnamed(devin)), (String::new(), vec![asks.clone()]));
-    assert_eq!(ran(host, "--quiet", &unnamed(&start("startup"))), (String::new(), Vec::new()));
-    // A member that takes tasks is given no news: nothing is printed.
-    let (out, calls) = ran(Does::Answers, "--quiet", &start("compact"));
-    assert_eq!((out.as_str(), calls), ("", vec![BoardCall::Started, asks.clone()]));
+    assert_eq!((added(&out).as_str(), calls), (TEAM_NEWS, vec![asks(true, false), handed_on(false)]));
+    assert_eq!(ran(host, "--quiet", &unnamed(&start("startup"))), nothing());
+    // Devin gives its model nothing this hook prints: the board is told, and nothing is said to have
+    // been handed on, for the next turn to give.
+    let devin = r#"{"hook_event_name":"PostCompaction","summary":"So far.","session_id":"s-1"}"#;
+    for event in [devin.to_owned(), unnamed(devin)] {
+        assert_eq!(ran(host, "--quiet", &event), (String::new(), vec![asks(true, false)]), "{event}");
+    }
 
-    let (out, calls) = ran(host, &role, &start("compact"));
-    assert_eq!(added(&out), format!("{BRIEF}\n\n{TEAM_NEWS}"));
-    assert_eq!(calls, [BoardCall::RoleBrief, with_role.clone(), handed_on]);
-    let (out, calls) = ran(host, &role, &start("startup"));
-    assert_eq!((added(&out).as_str(), calls), (BRIEF, vec![BoardCall::RoleBrief]));
-
-    let long: &'static str = "x".repeat(cf_harness::session_role::ANSWER_MOST - 200).leak();
-    let (out, calls) = ran(Does::Briefs { brief: long, news: long }, &role, &start("compact"));
-    assert_eq!(added(&out), long, "the role alone");
-    assert_eq!(calls, [BoardCall::RoleBrief, with_role], "not said to have been handed on");
-    let past: &'static str = "x".repeat(cf_harness::session_role::ANSWER_MOST).leak();
-    let (out, calls) = ran(Does::Briefs { brief: past, news: TEAM_NEWS }, &role, &start("compact"));
+    // No host answers: the role as the launch wrote it, and nobody is told that it was given.
+    for does in [Does::Refuses, Does::Drops] {
+        let (out, calls) = ran(does, &role_file, &start("startup"));
+        assert_eq!(added(&out), KEPT);
+        assert!(calls.iter().all(|call| *call == asks(false, true)), "{calls:?}");
+    }
+    std::fs::write(&role, "x".repeat(cf_harness::session_role::ANSWER_MOST)).unwrap();
+    let (out, _) = ran(Does::Refuses, &role_file, &start("startup"));
     let instead = cf_engine::text::role_brief_too_long_for_a_hook(cf_engine::text::Channel::Mcp);
-    assert_eq!((added(&out).as_str(), calls), (instead, vec![BoardCall::RoleBrief, asks]));
-    let (out, _) = ran(Does::Refuses, &role, &start("compact"));
-    assert_eq!(added(&out), "The role kept on disk.");
+    assert_eq!(added(&out), instead);
 }
 
 /// `m-8191`: `cf4 session-role --mid-turn` prints how many messages wait as its harness adds it
@@ -1232,7 +1205,7 @@ fn session_role_mid_turn_says_what_waits_and_is_silent_whatever_else_happens() {
     for event in [after_a_call, &agy(3)] {
         let ((code, out, err), asked) = ran(Does::Waits { count: 2 }, event);
         assert_eq!((code, err.as_str()), (0, ""), "{event}");
-        assert_eq!(out, cf_harness::session_role::mid_turn_answer(event.as_bytes(), 2).unwrap());
+        assert_eq!(out, cf_harness::session_role::mid_turn_answer(event.as_bytes(), TWO).unwrap());
         assert!(out.contains(TWO), "{out}");
         // It tells no session: that is for the hooks of a turn's start.
         assert!(
@@ -1241,6 +1214,12 @@ fn session_role_mid_turn_says_what_waits_and_is_silent_whatever_else_happens() {
         );
     }
     let helper = r#"{"hook_event_name":"PostToolUse","session_id":"s-1","agent_id":"a-1"}"#;
+    // A session that lost its role is told to read it first.
+    let ((_, out, _), _) = ran(Does::LostItsRole, after_a_call);
+    let read_first = cf_engine::text::read_role_brief_first(cf_engine::text::Channel::Mcp);
+    let one = cf_harness::session_role::mid_turn_text(1).unwrap();
+    let said = cf_harness::session_role::mid_turn_answer(after_a_call.as_bytes(), &format!("{read_first}\n\n{one}"));
+    assert_eq!(Some(out), said);
     for event in [agy(0).as_str(), helper, "", "not json"] {
         assert_eq!(ran(Does::Waits { count: 2 }, event), (SILENT, Vec::new()), "{event}");
     }

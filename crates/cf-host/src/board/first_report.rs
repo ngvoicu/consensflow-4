@@ -149,7 +149,7 @@ impl BoardRuntime {
     /// board. Not what a harness asks as its session starts, which it does with nobody at it.
     pub(super) fn note_call_from(&self, caller: &Caller, pass: Option<&str>, call: &BoardCall) {
         let Caller::Member(member) = caller else { return };
-        if matches!(call, BoardCall::Started | BoardCall::RoleBrief) {
+        if matches!(call, BoardCall::Started | BoardCall::TeamNews { starts: true, .. }) {
             return;
         }
         let key = self.key_of_caller(member);

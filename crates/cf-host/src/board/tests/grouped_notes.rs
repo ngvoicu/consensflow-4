@@ -43,6 +43,8 @@ impl AtWork {
         telling.status(0, Some(ProgramState::Working));
         let mut live = dummy_live_pane("w1-pane", grant, telling);
         live.has_read = true;
+        let member = ledger.member(self.key.member).unwrap().unwrap();
+        live.acked = self.rt.brief_of(&member, self.key).revisions();
         live.turn_began_ms = Some(EpochMs::from_raw(self.rt.board.now()));
         self.rt.slots().insert(self.key, TerminalSlot { live: Some(live), ..Default::default() });
         ledger.turn_began(self.key.member, self.rt.board.now()).unwrap();

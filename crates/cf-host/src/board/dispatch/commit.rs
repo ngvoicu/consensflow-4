@@ -86,18 +86,20 @@ impl BoardRuntime {
             changes.woke_proof = self.hear_session(request, caller, &prepared.session);
         }
         let reply = result?;
-        if let (Caller::Member(member), BoardReply::RoleBrief { revision, .. }) = (caller, &reply) {
+        if let (Caller::Member(member), Some(acked)) = (caller, changes.acked.take()) {
             // Given to its own terminal, by the grant it runs with: the session it is in has the
             // brief now, and its next read does not bring it again.
             let key = self.key_of_caller(member);
-            let mut slots = self.slots();
-            let live = slots.get_mut(&key).and_then(|slot| slot.live.as_mut());
-            if let Some(live) = live.filter(|live| Some(live.grant.as_str()) == request.pass) {
-                live.brief_revision = *revision;
-                live.briefed = true;
-                live.needs_role_boot = false;
-                live.rules_owed = changes.rules_owed;
+            if let Some(live) = self
+                .slots()
+                .get_mut(&key)
+                .and_then(|slot| slot.live.as_mut())
+                .filter(|live| Some(live.grant.as_str()) == request.pass)
+            {
+                live.acked = acked;
+                live.offered = None;
             }
+            self.acked_kept(key);
         }
         let reply = shown_to(caller, reply, kind.explicit_task_read);
         if let Some((scope, id, digest)) = receipt {
@@ -188,7 +190,7 @@ impl BoardRuntime {
         for project in &changes.touched_after_commit {
             self.touched(project);
         }
-        self.briefs_changed(changes.briefs);
+        brief::write_role_files(&changes.role_files);
         // A process may only start after the entire claim and its receipt commit.
         for attempt in changes.quota_retries {
             let key = PaneKey { member: attempt.member_id, task: attempt.task_id };

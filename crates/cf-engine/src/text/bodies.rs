@@ -892,20 +892,20 @@ pub fn ended_at_start_body(ended: &str) -> String {
 }
 
 /// Told a standing seat beside what it reads, when the team changed since it saw it (`BFR-08`):
-/// a line a member (`+` joined, `~` changed, `-` left), the roles staffed now where the change
-/// was one of them (`staffed`), and that its role brief changed, where it did.
-pub fn team_changed_body(lines: &[String], staffed: Option<&[MemberRole]>, brief_changed: bool) -> String {
-    team_body("The team changed since you last saw it:", lines, staffed, brief_changed)
+/// a line a member (`+` joined, `~` changed, `-` left), and the roles staffed now where the change
+/// was one of them (`staffed`).
+pub fn team_changed_body(lines: &[String], staffed: Option<&[MemberRole]>) -> String {
+    team_body("The team changed since you last saw it:", lines, staffed)
 }
 
 /// Told a standing seat that has not seen its team in the conversation it is in (`BCC-05`): the
-/// team as it may see it now, a line a member (`@name: what it is`), the roles staffed now where it
-/// delegates to them (`staffed`), and that its role brief changed, where it did.
-pub fn team_now_body(lines: &[String], staffed: Option<&[MemberRole]>, brief_changed: bool) -> String {
-    team_body("Your team as it stands:", lines, staffed, brief_changed)
+/// team as it may see it now, a line a member (`@name: what it is`), and the roles staffed now where
+/// it delegates to them (`staffed`).
+pub fn team_now_body(lines: &[String], staffed: Option<&[MemberRole]>) -> String {
+    team_body("Your team as it stands:", lines, staffed)
 }
 
-fn team_body(heading: &str, lines: &[String], staffed: Option<&[MemberRole]>, brief_changed: bool) -> String {
+fn team_body(heading: &str, lines: &[String], staffed: Option<&[MemberRole]>) -> String {
     let mut body = format!("{heading}\n{}", lines.join("\n"));
     match staffed {
         None => {}
@@ -915,17 +915,5 @@ fn team_body(heading: &str, lines: &[String], staffed: Option<&[MemberRole]>, br
             body.push_str(&format!("\nStaffed delegatable roles now: {}.", words.join(", ")));
         }
     }
-    if brief_changed {
-        body.push_str("\nYour role brief changed: read it again.");
-    }
     body
-}
-
-/// Board note to a standing seat whose role brief changed with its thread's rules. One constant
-/// body: a second save while it is unread adds no second note, and how to re-read the brief is said
-/// on read in the reader's own channel ([`super::reread_role_brief`]).
-pub fn rules_changed_body() -> &'static str {
-    "The user changed the rules that apply to you. Re-read your role brief now and follow its \
-     \"User's rules\" section from here on: it replaces the rules you started with. If the section \
-     is gone, those rules no longer apply."
 }

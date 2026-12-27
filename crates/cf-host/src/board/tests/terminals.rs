@@ -128,10 +128,9 @@ async fn a_team_change_is_told_with_a_coordinators_next_read_and_writes_no_messa
     member_on(&rt, &p, "w1", MemberRole::Worker, "mock", None);
     member_on(&rt, &p, "r1", MemberRole::Reviewer, "mock", None);
     rt.board.ledger().run_grant_issue("rg-chief", chief.id, None, 1, 10_000).unwrap();
-    let brief = rt.role_brief_for(&chief, MemberRole::Chief, text::Channel::Cli);
     let mut live = dummy_live_pane("p-chief", "rg-chief", Telling::new(Way::Typed { enter_after_ms: 100 }, 0, 0));
     live.has_read = true;
-    live.brief_revision = fnv1a_64(brief.as_bytes());
+    launched_with_its_brief(&rt, &chief, &mut live);
     live.team_told = Some(rt.roster_of(p.id, &chief));
     rt.slots().insert(PaneKey::own(chief.id), TerminalSlot { live: Some(live), ..Default::default() });
     let messages = || rt.board.ledger().messages_of(p.id).unwrap().len();
@@ -189,7 +188,7 @@ async fn a_team_change_is_told_with_a_coordinators_next_read_and_writes_no_messa
     // the brief, without the roles.
     rt.handle(None, Some("p"), None, None, BoardCall::MemberTier { name: "t1".into(), tier: Tier::Light }).unwrap();
     turn_ends();
-    live(&|pane| pane.briefed = false);
+    live(&|pane| pane.acked = AckedRevisions::default());
     let tier_moved = "The team changed since you last saw it:\n~ @t1: tester (standard) → tester (light)";
     let BoardReply::Inbox { brief, standing, .. } =
         rt.handle(Some("rg-chief"), Some("p"), None, None, BoardCall::Inbox).unwrap()
@@ -210,10 +209,9 @@ async fn a_team_change_is_told_with_a_coordinators_next_read_and_writes_no_messa
 /// it is now.
 fn read_once(rt: &BoardRuntime, p: &cf_ledger::Project, member: &cf_ledger::Member, grant: &str) {
     rt.board.ledger().run_grant_issue(grant, member.id, None, 1, 10_000).unwrap();
-    let brief = rt.role_brief_for(member, member.role, text::Channel::Cli);
     let mut live = dummy_live_pane(grant, grant, Telling::new(Way::Typed { enter_after_ms: 100 }, 0, 0));
     live.has_read = true;
-    live.brief_revision = fnv1a_64(brief.as_bytes());
+    launched_with_its_brief(rt, member, &mut live);
     live.team_told = Some(rt.roster_of(p.id, member));
     rt.slots().insert(PaneKey::own(member.id), TerminalSlot { live: Some(live), ..Default::default() });
 }
@@ -299,10 +297,10 @@ async fn a_counsel_is_told_nothing_of_a_sibling_counsel_when_the_team_changes() 
 
 /// A terminal handed its role brief at launch, whose team changed before its first read, is told
 /// what changed of it with that read, once, and not given its brief again: no brief says who is on
-/// the team. One whose brief changed meanwhile is given it as it is now, said to replace the
-/// launch's, which its harness still carries. With nothing changed, its first read gives neither.
+/// the team. One whose rules changed meanwhile is given those as they are now. With nothing changed,
+/// its first read gives neither.
 #[tokio::test]
-async fn a_first_read_gives_the_brief_anew_only_where_the_launch_brief_has_gone_stale() {
+async fn a_first_read_gives_only_what_changed_since_the_launch() {
     let tmp = tempfile::tempdir().unwrap();
     let rt = make_runtime(tmp.path(), Arc::new(ManualClock::at(10_000)));
     let p = project_of(&rt, tmp.path(), "p");
@@ -314,9 +312,8 @@ async fn a_first_read_gives_the_brief_anew_only_where_the_launch_brief_has_gone_
     let launch = || {
         let brief = brief_now();
         let mut live = dummy_live_pane("p-chief", "rg-chief", Telling::new(Way::Typed { enter_after_ms: 100 }, 0, 0));
-        assert!(live.briefed && !live.has_read);
-        live.brief_revision = fnv1a_64(brief.as_bytes());
-        live.launch_revision = live.brief_revision;
+        assert!(!live.has_read);
+        launched_with_its_brief(&rt, &chief, &mut live);
         live.team_told = Some(rt.roster_of(p.id, &chief));
         rt.slots().insert(PaneKey::own(chief.id), TerminalSlot { live: Some(live), ..Default::default() });
         brief
@@ -344,7 +341,9 @@ async fn a_first_read_gives_the_brief_anew_only_where_the_launch_brief_has_gone_
         consensus_coordinator: String::new(),
     };
     rt.handle(None, Some("p"), None, None, rules).unwrap();
-    assert_eq!(read(), (Some(format!("{}\n\n{}", text::BRIEF_REPLACES_EARLIER, brief_now())), None));
+    let rules = text::user_rules_section(MemberRole::Chief, "Answer in English.", "");
+    assert!(brief_now().ends_with(&rules), "{}", brief_now());
+    assert_eq!(read(), (Some(text::rules_now_body(&rules)), None));
     assert_eq!(read(), (None, None));
 }
 

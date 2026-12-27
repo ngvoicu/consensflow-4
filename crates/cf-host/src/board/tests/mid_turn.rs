@@ -15,7 +15,7 @@ impl AtWork {
     /// What the hook of the terminal that acts with `grant` is told.
     fn check(&self, grant: &str) -> u32 {
         match self.call(grant, BoardCall::MidTurnCheck).unwrap() {
-            BoardReply::MidTurn { count } => count,
+            BoardReply::MidTurn { count, read_role: false } => count,
             other => panic!("expected MidTurn, got {other:?}"),
         }
     }
@@ -114,7 +114,7 @@ async fn the_chief_and_counsel_are_told_nothing_and_the_person_may_not_ask() {
             .unwrap();
         assert_eq!(rt.board.waiting_for(member.id, None).unwrap(), 1);
         let told = rt.handle(Some(&grant), Some("p"), None, None, BoardCall::MidTurnCheck).unwrap();
-        assert_eq!(told, BoardReply::MidTurn { count: 0 }, "{name}");
+        assert_eq!(told, BoardReply::MidTurn { count: 0, read_role: false }, "{name}");
         let shown = rt.handle(Some(&grant), Some("p"), None, None, BoardCall::Show { tasks: None }).unwrap();
         assert!(matches!(rt.answered(Some(&grant), true, shown), HostResponse::Board { waiting: 0, .. }), "{name}");
     }
@@ -127,11 +127,9 @@ async fn until_its_hook_asks_the_next_reply_the_agent_reads_says_it_once_for_eac
     let w = at_work();
     let first = w.note("Use tabs.");
     // Read by a hook, or by the board's server as it starts: not by the agent.
-    for call in [
-        BoardCall::RoleBrief,
-        BoardCall::Started,
-        BoardCall::TeamNews { told: None, compacted: false, role_given: false },
-    ] {
+    for call in
+        [BoardCall::RoleBrief, BoardCall::Started, BoardCall::TeamNews { told: None, compacted: false, starts: false }]
+    {
         assert_eq!(w.beside("rg-first", call.clone()), 0, "{call:?}");
     }
     assert_eq!([w.beside("rg-first", LOOK), w.beside("rg-first", LOOK)], [1, 0]);

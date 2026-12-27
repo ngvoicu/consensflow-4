@@ -11,7 +11,6 @@ use cf_proto::{MemberRole, MessageKind, MessageView, ProgramState};
 use common::*;
 
 const QUESTION: &str = "What is the codeword? Read this board message via your normal inbox.     Send only the codeword as the message body using the board's say command or tool, addressed to you.     Then end your turn.";
-const NOTE: &str = "The user changed the rules that apply to you. Re-read your role brief now";
 
 fn rule(word: &str) -> String {
     format!("When asked for the codeword, answer exactly {word}.")
@@ -99,18 +98,7 @@ fn live_rules(harness: Arc<dyn Harness>) {
         panic!("unexpected rules receipt: {saved}");
     };
     assert_eq!(notified, [format!("{slug}/@chief")]);
-    let note = wait_for_chief(&scene, id, "re-read note", &mut turns, |log| {
-        log.iter()
-            .find(|entry| entry.kind == MessageKind::Note && entry.body.starts_with(NOTE) && entry.read_at_ms.is_some())
-            .cloned()
-    });
-    let _ = writeln!(
-        std::io::stdout(),
-        "{id}: read {} for {} — {} ({turns} observed Working transitions)",
-        note.id,
-        note.to,
-        note.body
-    );
+    // Nothing is written to it: the rules come with the turn that asks.
     ask_codeword(&scene, id, "KIWI-17", &mut turns);
     assert_eq!(member_shown(&scene, "chief").pane_id.as_deref(), Some(pane.as_str()));
     scene.cf4(&["team", "stop", "chief"]);

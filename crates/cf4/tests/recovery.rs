@@ -2306,7 +2306,7 @@ async fn imported_counsel_keeps_its_exact_pi_file_brief_and_team_across_host_res
             &client,
             Some(&grant),
             Some(&slug),
-            BoardCall::TeamNews { told: None, compacted: false, role_given: false },
+            BoardCall::TeamNews { told: None, compacted: false, starts: false },
         )
         .await;
         let HostResponse::Board { reply, .. } = reply else { panic!("{reply:?}") };

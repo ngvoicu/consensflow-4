@@ -693,13 +693,13 @@ async fn the_first_call_from_one_overdue_has_its_conversation_kept_at_once() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn only_what_uses_a_terminal_keeps_it_from_being_ended_before_its_first_prompt() {
-    let news = || BoardCall::TeamNews { told: None, compacted: false, role_given: false };
+    let news = || BoardCall::TeamNews { told: None, compacted: false, starts: false };
     for (role, used) in [(MemberRole::Chief, news()), (MemberRole::Worker, BoardCall::MidTurnCheck)] {
         let s = Silent::started(role, Mute::default()).await;
         assert!(s.untouched());
         // What its harness does as a session starts, and what a window does by itself.
         s.calls(BoardCall::Started);
-        s.calls(BoardCall::RoleBrief);
+        s.calls(BoardCall::TeamNews { told: None, compacted: false, starts: true });
         let pane = s.pane();
         s.rt.write_person_input(pane.pane_id(), b"\x1b[I").unwrap();
         s.rt.resize_pane(pane.pane_id(), 100, 30).unwrap();
@@ -845,7 +845,7 @@ async fn one_in_use_or_about_to_change_is_never_ended() {
         ("the person typed", |s| s.rt.write_person_input(s.pane().pane_id(), b"h").unwrap()),
         ("its hook asked in its turn", |s| drop(s.calls(BoardCall::MidTurnCheck))),
         ("a turn began", |s| {
-            s.calls(BoardCall::TeamNews { told: None, compacted: false, role_given: false });
+            s.calls(BoardCall::TeamNews { told: None, compacted: false, starts: false });
         }),
         ("it read, and more came", |s| {
             s.calls(BoardCall::Inbox);

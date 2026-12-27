@@ -19,7 +19,7 @@ use cf_engine::{
     Trouble, Way,
 };
 use cf_harness::{Conversation, DeliveryDoor, Harness, McpServer, MemberLaunch, Named, QuotaScope};
-use cf_ledger::{Ledger, Member, Party, Project};
+use cf_ledger::{AckedRevisions, Ledger, Member, Party, Project};
 use cf_panes::{PaneConfig, PaneHandle, PaneLifecycleEvent};
 use cf_proto::board::{parse_label, HarnessView};
 use cf_proto::{BoardCall, BoardReply, BoardView, MemberRole, MemberView, ProgramState, TerminalView};
@@ -31,6 +31,7 @@ use crate::said;
 
 mod auto_answer;
 mod blocks;
+mod brief;
 mod conversations;
 mod delivery_loop;
 mod dispatch;
@@ -192,27 +193,6 @@ impl Brought {
     }
 }
 
-/// What a change of role briefs (its thread's rules) does to the running standing seats
-/// it reached, planned as the change is made and done only once it is committed
-/// ([`BoardRuntime::briefs_changed`]): a change rolled back leaves their terminals as they were.
-#[derive(Default)]
-pub(super) struct BriefChanges {
-    panes: Vec<BriefChange>,
-    /// The projects a note was written in.
-    noted: Vec<Project>,
-}
-
-/// A standing seat's terminal whose role brief changed.
-struct BriefChange {
-    key: PaneKey,
-    /// The brief's revision now.
-    revision: u64,
-    /// Whether it is given the brief with its next read: it has neither read nor been typed to.
-    with_next_read: bool,
-    /// The file its launch wrote its role in, with the brief as it is now.
-    role_file: Option<cf_harness::LaunchFile>,
-}
-
 /// A receipt that outran Working. Only the board time goes into the ledger.
 /// The monotonic deadline releases delivery, never the receipt itself.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -232,16 +212,17 @@ struct TeamNews {
     text: String,
     /// The team it has seen once told it.
     roster: BTreeMap<String, String>,
-    /// The revision of its role brief as it stands, of which the news says it changed where it did.
-    brief_revision: u64,
 }
 
-/// Team news given to a pane's hook ([`BoardCall::TeamNews`]), told once said to be handed on.
-struct TeamOffer {
-    /// What the hook says back once it handed the news on.
+/// What a pane's hook was given for its session ([`BoardCall::TeamNews`]): held to be told once the
+/// hook says it handed it on.
+struct HookOffer {
+    /// What the hook says back then.
     revision: String,
-    roster: BTreeMap<String, String>,
-    brief_revision: u64,
+    /// The team, where it was given that.
+    roster: Option<BTreeMap<String, String>>,
+    /// What the session holds of its role brief then, where it was given any of it.
+    acked: Option<AckedRevisions>,
 }
 
 /// One in-flight command-door invocation owned by a live pane (`CID-07`).
@@ -280,39 +261,27 @@ struct LivePane {
     /// Counts each error spell on this pane so a standing-error check that wakes after the
     /// pane moved on (or after a newer error spell began) does nothing.
     error_seq: u64,
-    /// Whether the session it is in has been given the member's role text.
-    briefed: bool,
-    /// Ask for one inbox read if this new or imported session starts without a role or mail.
-    needs_role_boot: bool,
-    /// Whether its harness carries the role text itself, from its launch, into every session it
-    /// begins in this terminal (`LaunchSpec::briefed`): set as it starts, and kept while it runs.
-    /// A terminal whose harness does not is briefed again with its first read after a session
-    /// begun anew in it ([`BoardRuntime::on_session_switched`]).
-    role_in_harness: bool,
-    /// FNV-1a revision of the last role brief delivered or synced for this pane (`A2-03`).
-    brief_revision: u64,
-    /// FNV-1a revision of the role brief it was launched with: the one a harness that carries
-    /// its role (`role_in_harness`) brings into each session it begins here, current only while
-    /// it is `brief_revision` still ([`BoardRuntime::on_session_switched`]).
-    launch_revision: u64,
-    /// Its brief was built while its thread's rules could not be read, and so without
-    /// them: looked at again with each read until they can be, and given anew then where they
-    /// change it.
-    rules_owed: bool,
-    /// The session it is in was begun before this terminal was: taken up as it started, or by a
-    /// command of its harness's own in it (Codex's `/resume`). It may hold a role brief from
-    /// before, until it is given this one.
-    began_elsewhere: bool,
+    /// What the session it is in is confirmed to hold of its role brief ([`brief`]): moved only as it
+    /// is given, never as something is planned, written or queued for it.
+    acked: AckedRevisions,
+    /// What its harness's own instructions, set as it was launched, bring into each session begun in
+    /// this terminal: nothing where the role comes by a hook ([`Harness::tells_role_by_hook`]) or the
+    /// launch carries none.
+    carried: AckedRevisions,
+    /// The rules a task's terminal was started with, which it keeps to its end. None for the Chief's
+    /// and Counsel's, which follow each change, and where they could not be read.
+    rules_of_its_task: Option<String>,
+    /// Why its launch could not have the board's hooks ([`Harness::launch_warning`]).
+    launch_warning: Option<String>,
     /// The team as the conversation this pane is in was last told it, by name: what each member
     /// is, compactly ([`BoardRuntime::roster_of`]). None where it has not been told it yet: a
     /// launch on a new conversation, a host started anew, a session begun anew in it. What it was
     /// not told is given before its next turn or with its next read
     /// ([`BoardRuntime::team_news`], `BFR-08`, `BCC-05`).
     team_told: Option<BTreeMap<String, String>>,
-    /// What its harness's hook was given to hand to a turn as it starts, not yet said to have been
-    /// handed on (`BCC-05`): told once it is, by this pane's grant. Old once a read tells the team,
-    /// or the next turn's hook or a read finds nothing to tell (the team back to what it was told).
-    team_offered: Option<TeamOffer>,
+    /// What its harness's hook was given last, not yet said to have been handed on (`BCC-05`): told
+    /// once it is, by this pane's grant. Old once a read or another session comes between.
+    offered: Option<HookOffer>,
     /// Whether its harness's hook has asked, between tool calls, how many messages wait: until it
     /// does, the board's replies say so.
     mid_turn_hook_seen: bool,
@@ -545,15 +514,6 @@ impl LivePane {
         taken
     }
 
-    /// Whether its session may hold an older role brief than the one of `revision`: the launch's,
-    /// which its harness brings into each session it begins here, or, in a conversation taken up
-    /// and not given the brief since, one from before this launch.
-    fn may_hold_an_older_brief(&self, revision: u64) -> bool {
-        let from_launch = self.role_in_harness && self.launch_revision != revision;
-        let from_before = self.began_elsewhere && (!self.briefed || self.rules_owed);
-        from_launch || from_before
-    }
-
     /// Whether this pane has an in-flight command-door invocation (`CID-07`).
     pub(super) fn command_running(&self) -> bool {
         self.dispatch.is_some()
@@ -651,24 +611,12 @@ impl LivePane {
         to_keep
     }
 
-    /// The session it is in from now, or just compacted, holds nothing it was told. It is told the
-    /// team as it stands before its next turn, or with its next read (`BCC-05`). The role its harness
-    /// brings into it is the one this terminal was launched with: where that is not the brief as it is
-    /// now (its thread's rules changed since), it is given the brief with its first read.
-    fn begin_untold(&mut self) {
-        self.team_told = None;
-        self.team_offered = None;
-        if self.began_elsewhere || !self.role_in_harness || self.launch_revision != self.brief_revision {
-            self.briefed = false;
-        }
-    }
-
     /// The new conversation it was started on, where it is still to be written down: once, and
     /// with what this terminal runs on.
     fn take_to_keep(&mut self) -> Option<NewConversation> {
         let (of_task, harness, name) = self.to_keep.take()?;
         let RunsOn { model, effort, .. } = self.started_on.1.clone();
-        Some(NewConversation { of_task, harness, name, model, effort })
+        Some(NewConversation { of_task, harness, name, model, effort, acked: self.acked })
     }
 
     fn finish_session_heard(&mut self, session: &str, proved_at: Option<u64>) -> Option<SessionToKeep> {
@@ -703,6 +651,8 @@ struct NewConversation {
     /// What the terminal was started on.
     model: Option<String>,
     effort: Option<String>,
+    /// What it is confirmed to hold of its member's role brief ([`LivePane::acked`]).
+    acked: AckedRevisions,
 }
 
 /// The session a terminal's hooks name, where its harness's record names its conversation
@@ -1397,16 +1347,6 @@ pub(crate) struct LaunchedCapabilities {
     pub custom_args_computer_fallback: bool,
 }
 
-/// Options controlling how a member's standing role brief is built for a launch or live pane.
-#[derive(Debug, Clone, Copy)]
-pub(super) struct BriefOptions {
-    pub(super) blind_task: bool,
-    pub(super) role: MemberRole,
-    pub(super) channel: text::Channel,
-    pub(super) browser_enabled: bool,
-    pub(super) computer_enabled: bool,
-}
-
 /// What a restart of this host would cut now ([`BoardRuntime::update_readiness`], `UPD-17`).
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct UpdateReadiness {
@@ -1759,32 +1699,25 @@ impl TerminalSlot {
     }
 
     /// The session its pane is in was compacted: it is told anew as one begun anew is
-    /// ([`LivePane::begin_untold`]), its role too where its harness `drops_role`, but where the hook
-    /// that says so gives it the role brief itself (`role_given`). Kept, and not only answered with:
-    /// what that hook does not hand on is told with the next turn, or the next read.
-    fn compacted(&mut self, role_given: bool, drops_role: impl FnOnce(&str) -> bool) {
+    /// ([`LivePane::begin_untold`]). Kept, and not only answered with: what the hook that says so does
+    /// not hand on is told with the next turn, or the next read.
+    fn compacted(&mut self) {
         self.last_team_told = None;
-        let Some(live) = self.live.as_mut() else { return };
-        live.begin_untold();
-        if role_given {
-            live.briefed = true;
-        } else if drops_role(&live.started_on.0) {
-            live.briefed = false;
+        if let Some(live) = self.live.as_mut() {
+            live.begin_untold();
         }
     }
 
     /// Its pane was told the team as `roster` (`BCC-05`): what it has seen from now, kept with the
     /// conversation it is in for a start on the same conversation. That is the new one it was
     /// started on, not written down yet, else `written`, the one written down for it (read before
-    /// `slots()`), but where a hook said it has moved to another since. Team news its hook was given
-    /// and has not handed on is now old.
+    /// `slots()`), but where a hook said it has moved to another since.
     fn team_told(&mut self, roster: BTreeMap<String, String>, written: Option<String>) {
         let Some(live) = self.live.as_mut() else { return };
         let written = written.filter(|_| !live.hook_session.not_in_record);
         let conversation = live.to_keep.as_ref().map(|(_, _, name)| name.clone()).or(written);
         self.last_team_told = conversation.map(|name| (name, roster.clone()));
         live.team_told = Some(roster);
-        live.team_offered = None;
     }
 }
 
@@ -3060,55 +2993,29 @@ impl BoardRuntime {
     /// ([`Self::roster_of`]), as it would be told it now, before its next turn or with its next
     /// read (`BFR-08`, `BCC-05`): the team as it stands where the conversation it is in was told
     /// none yet, else what changed since, a line a member. A coordinator is told the roles staffed
-    /// now with it, but for a change that leaves them as they were. Last, that its role brief changed
-    /// since `brief_revision`, the one it was given (none where it was given none yet: its first
-    /// read brings it). None where nothing is to be told, for a member that is no standing seat, or
-    /// with no pane. Changes nothing: it is what the pane has seen once it is told. The ledger is
-    /// read before `slots()`.
-    fn team_news(
-        &self,
-        project: &Project,
-        member: &Member,
-        key: PaneKey,
-        brief_revision: Option<u64>,
-    ) -> Option<TeamNews> {
+    /// now with it, but for a change that leaves them as they were. None where nothing is to be told,
+    /// for a member that is no standing seat, or with no pane. Changes nothing: it is what the pane has
+    /// seen once it is told. The ledger is read before `slots()`.
+    fn team_news(&self, project: &Project, member: &Member, key: PaneKey) -> Option<TeamNews> {
         if !member.standing() {
             return None;
         }
         let roster = self.roster_of(project.id, member);
-        let (lines, staffed_before, supports_mcp) = {
+        let (lines, staffed_before) = {
             let slots = self.slots();
-            let live = slots.get(&key)?.live.as_ref()?;
-            let (lines, staffed_before) = match &live.team_told {
+            match &slots.get(&key)?.live.as_ref()?.team_told {
                 Some(was) => (roster_diff(was, &roster), Some(staffed_in(was))),
                 None => (roster.iter().map(|(name, line)| format!("@{name}: {line}")).collect(), None),
-            };
-            (lines, staffed_before, live.supports_mcp)
+            }
         };
         if lines.is_empty() {
             return None;
         }
-        let role = self.role_in(member, Some(key));
-        let browser_enabled = self.pane_browser_enabled(key);
-        let computer_enabled = self.pane_computer_enabled(key);
-        let (brief, _) = self.role_brief_read_with(
-            member,
-            BriefOptions {
-                role,
-                channel: channel_of(supports_mcp),
-                browser_enabled,
-                computer_enabled,
-                blind_task: false,
-            },
-        );
-        let now = fnv1a_64(brief.as_bytes());
-        let brief_changed = brief_revision.is_some_and(|given| given != now);
         let staffed = staffed_in(&roster);
-        let restaffed = role.coordinates() && staffed_before.as_ref() != Some(&staffed);
+        let restaffed = self.role_in(member, Some(key)).coordinates() && staffed_before.as_ref() != Some(&staffed);
         let staffed = restaffed.then_some(staffed.as_slice());
         let body = if staffed_before.is_some() { text::team_changed_body } else { text::team_now_body };
-        let text = body(&lines, staffed, brief_changed);
-        Some(TeamNews { text, roster, brief_revision: now })
+        Some(TeamNews { text: body(&lines, staffed), roster })
     }
 
     /// The conversation written down for `key`'s terminal, by name ([`TerminalSlot::team_told`]).
@@ -3117,20 +3024,24 @@ impl BoardRuntime {
         self.board.ledger().conversation_of(key.member, key.task).ok().flatten().map(|(_, name)| name)
     }
 
-    /// The conversation of `key`'s terminal was written down after its pane was told the team
-    /// (its harness's record names it as a turn ends, its agent's call or hook names it, or it is
-    /// found on disk): the team it was told is kept with it ([`TerminalSlot::team_told`],
-    /// `BCC-05`). Where the session it is in was told nothing yet, the name may be a late one of the
-    /// session it left ([`HookSession`]). Never with `slots()` held.
-    fn team_told_kept(&self, key: PaneKey) {
+    /// The conversation of `key`'s terminal was written down after its pane was told things (its
+    /// harness's record names it as a turn ends, its agent's call or hook names it, or it is found on
+    /// disk): the team it was told ([`TerminalSlot::team_told`], `BCC-05`) and what it holds of its
+    /// role brief ([`Self::acked_kept`]) are kept with it. Where the session it is in was told nothing
+    /// yet, the name may be a late one of the session it left ([`HookSession`]). Never with `slots()`
+    /// held.
+    fn told_kept(&self, key: PaneKey) {
         let written = self.written_conversation(key);
-        let mut slots = self.slots();
-        let Some(slot) = slots.get_mut(&key) else { return };
-        let Some(live) = slot.live.as_mut() else { return };
-        if let Some(roster) = live.team_told.clone() {
-            live.hook_session.not_in_record = false;
-            slot.team_told(roster, written);
+        {
+            let mut slots = self.slots();
+            let Some(slot) = slots.get_mut(&key) else { return };
+            let Some(live) = slot.live.as_mut() else { return };
+            if let Some(roster) = live.team_told.clone() {
+                live.hook_session.not_in_record = false;
+                slot.team_told(roster, written);
+            }
         }
+        self.acked_kept(key);
     }
 
     /// ConsensFlow's own home folder: the parent of `launches_root` (which is `<cf_home>` in
@@ -3174,204 +3085,6 @@ impl BoardRuntime {
     /// `slots()` held.
     fn pane_computer_enabled(&self, key: PaneKey) -> bool {
         self.caller_effective_computer(key.member, key.task) == Some(cf_proto::HarnessEffectiveIntegration::ConsensFlow)
-    }
-
-    /// Builds a member's full standing role brief for its terminal's `channel`, with the
-    /// rules of `member`'s own thread for `role` last (`## User's rules`). With no rules for `role`, it is
-    /// the role's brief alone, byte for byte.
-    ///
-    /// The caller says the channel (from the running terminal's `supports_mcp`, or the launch's):
-    /// this never locks `self.slots()`, which several callers hold already.
-    #[cfg(test)]
-    pub(super) fn role_brief_for(&self, member: &Member, role: MemberRole, channel: text::Channel) -> String {
-        self.role_brief_read(member, role, channel).0
-    }
-
-    /// [`Self::role_brief_for`], and whether its thread's rules could be read for it.
-    #[cfg(test)]
-    fn role_brief_read(&self, member: &Member, role: MemberRole, channel: text::Channel) -> (String, bool) {
-        self.role_brief_read_with(
-            member,
-            BriefOptions { role, channel, browser_enabled: false, computer_enabled: false, blind_task: false },
-        )
-    }
-
-    /// [`Self::role_brief_read`] with explicit launch/pane options (including whether CF4-managed
-    /// Browser Use / Computer Use are enabled for this terminal).
-    pub(super) fn role_brief_read_with(&self, member: &Member, opts: BriefOptions) -> (String, bool) {
-        let role = text::BriefRole::of(member, opts.role);
-        let base = text::task_role_brief(
-            &member.name,
-            role,
-            opts.channel,
-            opts.browser_enabled,
-            opts.computer_enabled,
-            opts.blind_task,
-        );
-        // A row that cannot be read leaves the rules out: a member is never kept from starting.
-        let (rules, rules_read) = match self.board.ledger().project_rules(member.project_id) {
-            Ok(rules) => (rules, true),
-            Err(why) => {
-                warn_err("thread_rules", Err::<(), _>(why));
-                (cf_proto::GlobalRules::default(), false)
-            }
-        };
-        let (all, own) = role.rules(&rules);
-        (text::with_user_rules(base, role, all, own), rules_read)
-    }
-
-    /// The role brief given to `member`'s terminal `key`, with its read or as it asks for it, in that
-    /// terminal's channel (one not up reads as its harness would), and the brief's revision. Where
-    /// its session may hold an older one, the brief is said first to replace it, which the revision
-    /// leaves out; never where its thread's rules could not be read, or rules that still stand would
-    /// be taken for removed. Last, whether the rules could be read. Never with `slots()` held.
-    fn brief_given(&self, member: &Member, key: PaneKey) -> (String, u64, bool) {
-        let supports_mcp = self
-            .slots()
-            .get(&key)
-            .and_then(|slot| slot.live.as_ref())
-            .map(|live| live.supports_mcp)
-            .unwrap_or_else(|| self.harness_supports_mcp(&member.harness));
-        let role = self.role_in(member, Some(key));
-        let browser_enabled = self.pane_browser_enabled(key);
-        let computer_enabled = self.pane_computer_enabled(key);
-        let (brief, rules_read) = self.role_brief_read_with(
-            member,
-            BriefOptions {
-                role,
-                channel: channel_of(supports_mcp),
-                browser_enabled,
-                computer_enabled,
-                blind_task: self.key_is_blind_task(key.task),
-            },
-        );
-        let revision = fnv1a_64(brief.as_bytes());
-        let replaces = rules_read
-            && self
-                .slots()
-                .get(&key)
-                .and_then(|slot| slot.live.as_ref())
-                .is_some_and(|live| live.may_hold_an_older_brief(revision));
-        let given = if replaces { format!("{}\n\n{brief}", text::BRIEF_REPLACES_EARLIER) } else { brief };
-        (given, revision, rules_read)
-    }
-
-    /// Tells each running standing seat of `project` that `seat_filter` takes (by whose brief it has)
-    /// that its role brief changed, once its brief really did (`brief_revision`): with a board note
-    /// whose body is `body`, when it has read or the person typed to it, and not again while one
-    /// the same waits unread; else it is given its brief anew with its first read. Gives the name
-    /// of each seat a note was written to now. The notes are written in the caller's change, and fail
-    /// it; what this does to the terminals is only written to `changes`, done by
-    /// [`Self::briefs_changed`] once the change is committed: one rolled back leaves them as
-    /// they were, for it to be made again whole.
-    pub(super) fn notify_brief_changed(
-        &self,
-        project: &Project,
-        seat_filter: impl Fn(text::BriefRole) -> bool,
-        body: &str,
-        changes: &mut BriefChanges,
-    ) -> Result<Vec<String>, BoardError> {
-        let members = self.board.ledger().members(project.id)?;
-        let cwd = cf_base::paths::canonical(Path::new(&project.dir)).unwrap_or_else(|_| PathBuf::from(&project.dir));
-        let mut to_notify: Vec<(i64, String)> = Vec::new();
-        let briefed = |m: &&Member| m.standing() && !m.stopped && seat_filter(text::BriefRole::of(m, m.role));
-        for coord in members.iter().filter(briefed) {
-            let key = PaneKey::own(coord.id);
-            // Its running terminal as it stands, read and let go before its brief is built.
-            let Some((supports_mcp, revision, noted, harness, launch_dir)) =
-                self.slots().get(&key).and_then(|s| s.live.as_ref()).map(|live| {
-                    let noted = live.has_read || live.had_person_input;
-                    let harness = self.harnesses.get(live.started_on.0.as_str());
-                    (live.supports_mcp, live.brief_revision, noted, harness, live.launch_dir.clone())
-                })
-            else {
-                continue;
-            };
-            let browser_enabled = self.pane_browser_enabled(key);
-            let computer_enabled = self.pane_computer_enabled(key);
-            let (brief, _) = self.role_brief_read_with(
-                coord,
-                BriefOptions {
-                    role: coord.role,
-                    channel: channel_of(supports_mcp),
-                    browser_enabled,
-                    computer_enabled,
-                    blind_task: false,
-                },
-            );
-            let brief_rev = fnv1a_64(brief.as_bytes());
-            if revision == brief_rev {
-                continue;
-            }
-            changes.panes.push(BriefChange {
-                key,
-                revision: brief_rev,
-                with_next_read: !noted,
-                role_file: harness.map(|harness| harness.role_file(&launch_dir, &cwd, &brief)),
-            });
-            if noted {
-                to_notify.push((coord.id, coord.name.clone()));
-            }
-        }
-        let now = self.board.now();
-        let mut notified = Vec::new();
-        for (coord_id, coord_name) in to_notify {
-            let already_waiting = self
-                .board
-                .ledger()
-                .unread_for_member(coord_id)?
-                .iter()
-                .any(|m| m.from == Party::Board && m.kind == cf_proto::MessageKind::Note && m.body == body);
-            if already_waiting {
-                continue;
-            }
-            let note = cf_ledger::NewMessage {
-                project_id: project.id,
-                to: Party::Member(coord_id),
-                from: Party::Board,
-                task_id: None,
-                kind: cf_proto::MessageKind::Note,
-                body,
-                reply_to: None,
-                subject_member_id: Some(coord_id),
-            };
-            self.board.ledger().message_add(&note, now)?;
-            notified.push(coord_name);
-        }
-        if !notified.is_empty() {
-            changes.noted.push(project.clone());
-        }
-        Ok(notified)
-    }
-
-    /// Does to the running standing seats what a committed change of their role briefs planned
-    /// ([`Self::notify_brief_changed`]): each terminal's `brief_revision` is the brief's now, and
-    /// one that has neither read nor been typed to is given it with its next read. The file its
-    /// launch wrote its role in, where it did, holds the brief as it is now, for a harness that
-    /// reads it again. Then the notes written are delivered and their projects shown.
-    pub(super) fn briefs_changed(&self, changes: BriefChanges) {
-        let mut role_files = Vec::new();
-        {
-            let mut slots = self.slots();
-            for change in changes.panes {
-                if let Some(live) = slots.get_mut(&change.key).and_then(|slot| slot.live.as_mut()) {
-                    live.brief_revision = change.revision;
-                    if change.with_next_read {
-                        live.briefed = false;
-                    }
-                    role_files.extend(change.role_file);
-                }
-            }
-        }
-        for file in role_files.iter().filter(|file| file.path.is_file()) {
-            warn_err("rewrite_role_file", crate::launch_files::write_file(&file.path, &file.contents));
-        }
-        if !changes.noted.is_empty() {
-            self.wake.notify_one();
-            for project in &changes.noted {
-                self.touched(project);
-            }
-        }
     }
 
     /// A task may only use an effective role that its member holds.
@@ -3892,19 +3605,14 @@ impl BoardRuntime {
 
     /// The live terminal of `key` left the session written down for it for `session`, another
     /// of the same harness (`/clear`, `/new`, `/resume`, `/fork` in it): what the board knew of
-    /// the session it left is forgotten. Its harness's own role text comes with every session it
-    /// begins; where it does not, or where the brief it was launched with is no longer the brief
-    /// as it is now, the new session is briefed with its next read (and one not briefed yet
-    /// stays so). Its reply cursor is of the session left: the new one's record is read from its
+    /// the session it left is forgotten. The new one holds what its harness brings into each session it
+    /// begins, and is given what is missing of its brief ([`LivePane::begin_untold`]). Its reply cursor
+    /// is of the session left: the new one's record is read from its
     /// start. What it was told in the session left is forgotten, and the screen
     /// the command that began the new one was taken for is closed ([`Telling::session_switched`]):
     /// the caller wakes the delivery loop. A turn under way (a harness that names the session as
     /// a turn begins, or a call in the middle of one) keeps its start, and is the new session's
     /// use. Never with the ledger in use.
-    fn drops_role_when_compacted(&self, harness: &str) -> bool {
-        self.harnesses.get(harness).is_some_and(|harness| harness.drops_role_when_compacted())
-    }
-
     fn on_session_switched(&self, key: PaneKey, session: &str) {
         self.on_session_switched_keeping(key, session, None);
     }
@@ -3934,18 +3642,20 @@ impl BoardRuntime {
                 live.proof_conn = None;
             }
         }
-        // One that began before this terminal did was not begun in it (Codex's `/resume`): where
-        // its harness sends a conversation the role text it began with, it is taken up as one a
-        // launch takes up is, and given the brief with its first read.
-        live.began_elsewhere = self.harnesses.get(live.started_on.0.as_str()).is_some_and(|harness| {
-            harness.keeps_first_role_when_taken_up()
-                && harness.session_began_ms(session).is_some_and(|began| began < live.launched_at_ms.as_u64())
-        });
         if std::mem::take(&mut live.hook_session.not_in_record) {
             // A hook said so as it began: what it was told since stands, now with its name.
             slot.last_team_told = live.team_told.clone().map(|roster| (session.to_owned(), roster));
         } else {
             live.begin_untold();
+            // One that began before this terminal did was not begun in it (Codex's `/resume`): where
+            // its harness sends a conversation the role text it began with, nothing is known of it.
+            let began_elsewhere = self.harnesses.get(live.started_on.0.as_str()).is_some_and(|harness| {
+                harness.keeps_first_role_when_taken_up()
+                    && harness.session_began_ms(session).is_some_and(|began| began < live.launched_at_ms.as_u64())
+            });
+            if began_elsewhere {
+                live.acked = AckedRevisions::default();
+            }
             slot.last_team_told = None;
         }
         live.last_seen_reply = None;
@@ -3957,5 +3667,7 @@ impl BoardRuntime {
         if !live.telling.in_turn() {
             live.turn_began_ms = None;
         }
+        drop(slots);
+        self.acked_kept(key);
     }
 }

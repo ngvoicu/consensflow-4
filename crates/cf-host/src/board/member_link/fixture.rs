@@ -96,7 +96,6 @@ impl Team {
             dummy_live_pane(pane.handle.pane_id(), &pane.pass, Telling::new(Way::Typed { enter_after_ms: 100 }, 0, 0));
         live.supports_mcp = true;
         live.session_slot = Some((pane.key.task, "mock".to_owned()));
-        live.briefed = false;
         live.link = Some(MemberLink::pending(pane.gen, pane.role, self.rt.wall_now()));
         self.rt.slots().entry(pane.key).or_default().live = Some(live);
     }
@@ -162,8 +161,8 @@ impl Team {
         assert!(ledger.conversation_of(key.member, key.task).unwrap().is_none());
         let slots = self.rt.slots();
         let live = slots[&pane.key].live.as_ref().unwrap();
-        assert!(!live.has_read && !live.session_used && !live.briefed);
-        assert!(live.submitted_after.is_none() && live.to_keep.is_none() && live.brief_revision == 0);
+        assert!(!live.has_read && !live.session_used && live.acked == AckedRevisions::default());
+        assert!(live.submitted_after.is_none() && live.to_keep.is_none());
         assert!(live.read_this_turn.is_none() && live.early_read.is_none() && live.took_up.is_none());
         assert!(live.turn_began_ms.is_none() && !live.quota_recover_now);
         assert!(!live.quota_recover_on_unread && live.healthy_turns == 0);
@@ -181,7 +180,7 @@ impl Team {
         assert_eq!(ledger.conversation_of(key.member, key.task).unwrap().unwrap().1, "fixture-session");
         let slots = self.rt.slots();
         let live = slots[&key].live.as_ref().unwrap();
-        assert!(live.has_read && live.session_used && live.briefed);
+        assert!(live.has_read && live.session_used && live.acked.role.is_some());
     }
 
     /// The shell itself stands in for its child in dispatch tests. IPC tests

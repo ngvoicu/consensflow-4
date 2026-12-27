@@ -622,6 +622,7 @@ fn what_became_of_a_stop_a_start_and_a_copy_is_said_as_it_was() {
         limit: None,
         is_consensus_coordinator: false,
         in_consensus: false,
+        launch_warning: None,
     };
     // A stop that could not end everything does not say the terminal is ended.
     let stopped = |all_ended| reply(&BoardReply::MemberStopped { member: member(false), all_ended });
@@ -669,6 +670,7 @@ fn the_board_shows_each_members_status_what_it_holds_and_why_it_is_held() {
         limit: None,
         is_consensus_coordinator: false,
         in_consensus: false,
+        launch_warning: None,
     };
     let text = board(&BoardView {
         project: ProjectView {
@@ -796,6 +798,7 @@ fn the_board_shows_each_members_status_what_it_holds_and_why_it_is_held() {
         running,
         status: None,
         held: held.map(str::to_owned),
+        launch_warning: None,
     };
     let mut w1 = member("w1", MemberRole::Worker, None);
     w1.running = true;
@@ -1056,6 +1059,7 @@ fn a_member(name: &str, role: MemberRole) -> MemberView {
         limit: None,
         is_consensus_coordinator: false,
         in_consensus: false,
+        launch_warning: None,
     }
 }
 
@@ -1460,6 +1464,7 @@ fn a_member_is_shown_on_its_model_as_its_list_names_it_and_its_effort() {
         limit: None,
         is_consensus_coordinator: false,
         in_consensus: false,
+        launch_warning: None,
     };
     // Devin's launch id holds the effort: the model is shown as Devin lists it.
     assert_eq!(runs_on(&member(Some("swe-2-1-low"), Some("swe-2-1"), Some("low"))), "devin (swe-2-1 · low)");
@@ -1499,6 +1504,7 @@ fn only_the_person_sees_launch_details_and_switch_targets_on_the_board() {
             waiting_on: Some("finishing a turn".into()),
         }),
         note: Some("Kept model picked via /model: note-model".into()),
+        launch_warning: Some("Codex runs without the board's hooks.".into()),
         status: Some(osc(ProgramState::Working, Some("status-model"))),
         ..a_member("chief", MemberRole::Chief)
     };
@@ -1506,6 +1512,13 @@ fn only_the_person_sees_launch_details_and_switch_targets_on_the_board() {
         switching_to: Some("legacy-target".into()),
         model: Some("worker-id".into()),
         status: Some(osc(ProgramState::Working, Some("worker-model"))),
+        // Of a member that takes tasks, each terminal's: said once for them all.
+        terminals: ["T-1", "T-2"]
+            .map(|task| cf_proto::TerminalView {
+                launch_warning: Some("Pi runs without the board's hooks.".into()),
+                ..a_terminal(Some(task), false, None)
+            })
+            .into(),
         ..worker_member()
     };
     let view = BoardView {
@@ -1517,11 +1530,22 @@ fn only_the_person_sees_launch_details_and_switch_targets_on_the_board() {
     assert!(owner.contains("codex (listed-model · high), from its next start; its terminal runs old-model; changes to new-model after this turn (finishing a turn)"), "{owner}");
     assert!(owner.contains("pi (worker-id); changes to legacy-target after this turn"), "{owner}");
     assert!(owner.contains("note-model") && owner.contains("status-model") && owner.contains("worker-model"));
+    for harness in ["Codex", "Pi"] {
+        assert_eq!(
+            owner.matches(&format!("  warning: {harness} runs without the board's hooks.")).count(),
+            1,
+            "{owner}"
+        );
+    }
     for role in [MemberRole::Chief, MemberRole::Counsel] {
         for channel in [Channel::Cli, Channel::Mcp] {
             let agent = board_filtered(&view, Reader::of(Some(role), channel), NOW, None);
             let team = agent.split_once("Team\n").unwrap().1.split_once("Tasks\n").unwrap().0;
-            assert_eq!(team, "  chief  chief  working\n  w1  standard worker  busy on T-1 (working)\n");
+            assert_eq!(
+                team,
+                "  chief  chief  working\n  w1  standard worker  busy on T-1 (working)\n    \
+                 T-1's terminal: ended\n    T-2's terminal: ended\n"
+            );
         }
     }
 }
@@ -1938,7 +1962,7 @@ fn rules_are_shown_block_by_block_with_their_size_and_whose_they_are() {
     assert_eq!(
         rules_set(&some, RulesOf::Thread, worker, &told),
         "Rules for worker set · 18 of 2500 bytes\nWrite tests first.\n\
-         Told to read their role brief again: shop/@chief, shop/@counsel.\n"
+         Given with their next turn: shop/@chief, shop/@counsel.\n"
     );
     assert_eq!(
         rules_set(&some, RulesOf::Default, worker, &[]),
@@ -1948,7 +1972,7 @@ fn rules_are_shown_block_by_block_with_their_size_and_whose_they_are() {
     // Cleared, and nobody running to tell.
     assert_eq!(
         rules_set(&none, RulesOf::Thread, RulesBlock::All, &[]),
-        "Rules for all (every role) cleared.\nNo running Chief or Counsel was sent a note now; \
+        "Rules for all (every role) cleared.\nNo running Chief or Counsel is affected; \
          each team member reads the rules with its role brief.\n"
     );
 }
@@ -2048,33 +2072,6 @@ fn a_seat_and_a_task_given_as_advisor_read_as_architect_with_provenance() {
     );
 }
 
-/// The board's note that its rules changed is stored as it reads on either channel;
-/// an agent reading it is told how to read its brief again in its own (`GR-04`, `GR-07`).
-#[test]
-fn the_rules_note_says_how_to_read_the_brief_again_in_the_readers_channel() {
-    let changed = MessageView {
-        from: BOARD.to_owned(),
-        from_role: None,
-        to: "chief".to_owned(),
-        body: rules_changed_body().to_owned(),
-        ..note(MessageKind::Note, "chief", None)
-    };
-    let cli = message_for(Channel::Cli, &changed);
-    assert!(cli.ends_with(&format!("{}\n\nRe-read your role brief with: cf4 role.\n", changed.body)), "{cli}");
-    let mcp = message_for(Channel::Mcp, &changed);
-    assert!(mcp.ends_with("\n\nRe-read your role brief by calling `role_read`.\n"), "{mcp}");
-    assert!(!mcp.contains("cf4 "), "{mcp}");
-    // Another note of the board's, or those words from anyone else: no such line.
-    let other = MessageView { body: "The team changed since you last saw it.".to_owned(), ..changed.clone() };
-    let from_chief = MessageView { from: "chief".to_owned(), from_role: Some(MemberRole::Chief), ..changed.clone() };
-    for message in [other, from_chief] {
-        for channel in [Channel::Cli, Channel::Mcp] {
-            let read = message_for(channel, &message);
-            assert!(!read.contains("cf4 role") && !read.contains("`role_read`"), "{read}");
-        }
-    }
-}
-
 /// `cf4 --json rules show <block>`: that block alone, named by the parts of the host's reply.
 #[test]
 fn one_block_of_rules_is_given_as_json_alone() {
@@ -2151,6 +2148,7 @@ fn a_terminal(task: Option<&str>, running: bool, held: Option<String>) -> cf_pro
         running,
         status: None,
         held,
+        launch_warning: None,
     }
 }
 
@@ -3343,6 +3341,7 @@ fn the_board_says_each_members_own_availability_once_and_each_tasks_refusal() {
         running: true,
         status: None,
         held: None,
+        launch_warning: None,
     };
     let fable = LimitView {
         heading: "Fable limit reached".to_owned(),
@@ -3543,6 +3542,7 @@ fn a_paused_projects_board_offers_no_try_again_and_once_resumed_offers_it_again(
         running: true,
         status: None,
         held: None,
+        launch_warning: None,
     };
     let members = vec![
         // A paused project's blocked member: the host offers it nothing.

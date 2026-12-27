@@ -140,6 +140,7 @@ mod tests {
             limit: None,
             is_consensus_coordinator: false,
             in_consensus: false,
+            launch_warning: None,
         }
     }
 

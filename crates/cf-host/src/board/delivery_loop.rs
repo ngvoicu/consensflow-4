@@ -89,7 +89,7 @@ impl LivePane {
     }
 
     fn role_boot_ready(&self, now: UptimeMs) -> bool {
-        self.needs_role_boot && !self.had_person_input && self.idle_before_first_read() && self.is_at_rest(now)
+        self.wants_role_boot() && self.idle_before_first_read() && self.is_at_rest(now)
     }
 
     /// Whether nothing of the board's is under way in it: no read, no command, no look at its
@@ -142,7 +142,6 @@ impl LivePane {
             // The person now owns the partially edited line, even after the quiet period.
             self.telling.hold_prompt();
         }
-        self.needs_role_boot = false;
         let early = self.early_read.filter(|read| read.next_line && waiting);
         let prompt = self.telling.state() != Some(ProgramState::Blocked);
         let first = match self.first {
@@ -872,9 +871,6 @@ impl BoardRuntime {
         let run = {
             let mut slots = self.slots();
             let slot = slots.entry(key).or_default();
-            if let Some(live) = slot.live.as_mut().filter(|_| newest.is_some()) {
-                live.needs_role_boot = false;
-            }
             if newest <= slot.newest_seen || waiting(slot) {
                 return;
             }
@@ -1031,7 +1027,7 @@ impl BoardRuntime {
             .iter()
             .filter_map(|(&key, slot)| {
                 let live = slot.live.as_ref()?;
-                (live.needs_role_boot || live.telling.role_boot_in_prompt()).then_some(key)
+                (live.wants_role_boot() || live.telling.role_boot_in_prompt()).then_some(key)
             })
             .collect();
         for key in boots {
@@ -1336,15 +1332,12 @@ impl BoardRuntime {
                 || slot.start_as_new
                 || (slot.change_at_rest && !boot_in_prompt)
                 || sibling;
-            if head.is_some() {
-                live.needs_role_boot = false;
-            }
             if boot_in_prompt {
                 if first_held || live.had_person_input || live.telling.reminder() {
                     return;
                 }
                 newest = Some(ROLE_BOOT_HEAD);
-            } else if live.needs_role_boot {
+            } else if head.is_none() && live.wants_role_boot() {
                 if first_held || !live.role_boot_ready(now) || live.telling.reminder() {
                     return;
                 }
@@ -1461,7 +1454,6 @@ impl BoardRuntime {
                     }
                     Step::PressEnter => {
                         live.telling.enter_pressed(now.as_u64());
-                        live.needs_role_boot = false;
                         Write::Enter(self.panes.get(&live.pane_id))
                     }
                     Step::HandIn { upto } => {
@@ -1470,7 +1462,6 @@ impl BoardRuntime {
                         };
                         let path = path.clone();
                         live.telling.file_write_started(now.as_u64(), upto);
-                        live.needs_role_boot = false;
                         if early_before.is_none() {
                             live.read_this_turn = None;
                         }
@@ -1569,7 +1560,6 @@ impl BoardRuntime {
                         !writes.fail
                     });
                     let token = live.telling.command_started(pending.upto);
-                    live.needs_role_boot = false;
                     live.telling.reminder_unresolved(true);
                     live.dispatch = Some(Dispatch {
                         token,

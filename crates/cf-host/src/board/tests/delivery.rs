@@ -975,8 +975,8 @@ mod member_calls {
             }
             let slots = rt.slots();
             let live = slots[&key].live.as_ref().unwrap();
-            assert!(!live.has_read && !live.session_used && !live.briefed);
-            assert_eq!(live.brief_revision, 0);
+            assert!(!live.has_read && !live.session_used);
+            assert_eq!(live.acked, AckedRevisions::default());
             assert_eq!(live.telling, Telling::new(Way::Typed { enter_after_ms: 100 }, 0, 0));
         }
     }
@@ -1092,9 +1092,8 @@ mod links {
 
         fn unbriefed(&self) {
             self.live(|live| {
-                live.briefed = false;
-                live.role_in_harness = false;
-                live.needs_role_boot = true;
+                live.acked = AckedRevisions::default();
+                live.telling.ask_for_role_boot();
             });
         }
 
@@ -1344,7 +1343,7 @@ mod links {
             r.rt.deliver();
             let boot = text::role_boot(true);
             assert_eq!(r.writes(), [(Step::TypeLine { upto: 0 }, boot), (Step::PressEnter, boot)]);
-            assert!(!r.live(|live| live.needs_role_boot));
+            assert!(!r.live(|live| live.wants_role_boot()));
             let conn = r.ready();
             r.status(Working);
             let BoardReply::Inbox { messages, brief: Some(brief), standing: Some(team), more: 0, .. } =
@@ -1357,10 +1356,9 @@ mod links {
             assert_eq!(brief, r.rt.role_brief_for(&member, role, text::Channel::Mcp));
             assert!(brief.contains("Follow project conventions.") && team.contains("@w1: worker"));
             r.live(|live| {
-                assert!(live.briefed && live.has_read && !live.needs_role_boot);
-                assert_eq!(live.brief_revision, fnv1a_64(brief.as_bytes()));
-                assert!(live.team_told.is_some());
+                assert!(live.has_read && live.team_told.is_some() && !live.wants_role_boot());
             });
+            assert_eq!(r.live(|live| live.acked), r.rt.brief_of(&member, r.key).revisions());
             let end = r.done();
             r.callback(end, None);
             r.rt.deliver();
@@ -1374,9 +1372,8 @@ mod links {
     async fn role_boot_at_launch_types_no_second_line_for_waiting_mail() {
         for turn_begins in [true, false] {
             let r = Run::new(MemberRole::Chief);
-            r.unbriefed();
             r.live(|live| {
-                live.needs_role_boot = false;
+                live.acked = AckedRevisions::default();
                 live.telling.role_boot_launched(1_000);
             });
             let mail = r.note(r.key, Party::Person, "waiting since before the launch");
@@ -1534,7 +1531,7 @@ mod links {
             assert!(!r.live(|live| live.is_at_rest(UptimeMs(until - 1))));
             r.rt.deliver();
             r.rt.deliver();
-            assert!(r.live(|live| live.is_at_rest(r.rt.uptime_ms()) && !live.has_read && !live.needs_role_boot));
+            assert!(r.live(|live| live.is_at_rest(r.rt.uptime_ms()) && !live.has_read && !live.wants_role_boot()));
             assert_eq!(r.writes().len(), 2);
         }
     }
@@ -1544,7 +1541,7 @@ mod links {
         let worker = Run::worker();
         worker.unbriefed();
         worker.submitted();
-        assert!(!worker.live(|live| live.needs_role_boot));
+        assert!(!worker.live(|live| live.wants_role_boot()));
         worker.attempts_frozen(1_300);
 
         let native = Run::new(MemberRole::Chief);
@@ -1559,7 +1556,7 @@ mod links {
         });
         r.step(499);
         r.keys(499, b"\x1b[B");
-        assert!(!r.live(|live| live.needs_role_boot));
+        assert!(!r.live(|live| live.wants_role_boot()));
         r.step(60_000);
         assert!(r.writes().is_empty());
 
@@ -1567,7 +1564,7 @@ mod links {
         r.unbriefed();
         let conn = r.ready();
         r.call(&conn.0, "early", BoardCall::Inbox).unwrap();
-        assert!(!r.live(|live| live.needs_role_boot));
+        assert!(!r.live(|live| live.wants_role_boot()));
         r.rt.deliver();
         assert!(r.writes().is_empty());
     }
@@ -1596,7 +1593,7 @@ mod links {
         r.step(1_000);
         assert!(r.telling().line_waits_for_enter());
         r.keys(1_100, b"\x1b[D");
-        assert!(!r.live(|live| live.needs_role_boot));
+        assert!(!r.live(|live| live.wants_role_boot()));
         assert!(!r.telling().role_boot_submitted());
         assert!(r.telling().prompt_held());
         // Even a new message after the quiet period cannot enter the person's line.
@@ -1611,8 +1608,8 @@ mod links {
     #[tokio::test]
     async fn role_boot_respects_command_reminders_and_uses_a_proven_thread_once() {
         let r = Run::new(MemberRole::Chief);
-        r.unbriefed();
         r.unproven_command(2_000);
+        r.unbriefed();
         let ledger = r.rt.board.ledger();
         let result = ledger
             .reminder_set(&cf_ledger::Reminder {
@@ -1629,8 +1626,8 @@ mod links {
         assert!(r.writes().is_empty());
 
         let run = Run::new(MemberRole::Chief);
-        run.unbriefed();
         run.command();
+        run.unbriefed();
         run.rt.deliver();
         run.rt.deliver();
         assert_eq!(
@@ -1640,7 +1637,7 @@ mod links {
                 text::role_boot(true)
             )]
         );
-        assert!(!run.live(|live| live.needs_role_boot));
+        assert!(!run.live(|live| live.wants_role_boot()));
         run.command_ended(cf_engine::Outcome::Exit(true));
         let conn = run.ready();
         run.call(&conn.0, "boot", BoardCall::Inbox).unwrap();
@@ -3596,10 +3593,10 @@ mod links {
             assert!(ledger.conversation_of(r.key.member, r.key.task).unwrap().is_none());
             assert!(r.rt.board.active_cooldown(r.key.member).unwrap().is_none());
             r.live(|live| {
-                assert!(!live.has_read && !live.session_used && live.briefed);
+                assert!(!live.has_read && !live.session_used);
                 assert!(live.read_this_turn.is_none() && live.early_read.is_none());
                 assert!(!live.quota_recover_now && !live.quota_recover_on_unread);
-                assert_eq!((live.brief_revision, live.healthy_turns), (0, 0));
+                assert_eq!((live.acked, live.healthy_turns), (AckedRevisions::default(), 0));
             });
         };
         let bound = r.bind(None);

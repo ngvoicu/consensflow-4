@@ -97,14 +97,18 @@ read -r line
     let project = ledger.projects().unwrap().into_iter().find(|p| p.name == harness).unwrap();
     let chief = ledger.member_by_name(project.id, "chief").unwrap().unwrap();
     let key = PaneKey::own(chief.id);
-    let (grant, briefed) = {
+    let grant = {
         let slots = rt.slots();
         let slot = &slots[&key];
         let live = slot.live.as_ref().unwrap_or_else(|| panic!("{harness} {:?}", slot.start_error));
         assert_eq!(live.took_up.as_ref().unwrap().name, id);
-        assert!(!live.needs_role_boot, "{harness}");
-        assert_eq!(live.telling.role_boot_submitted(), !live.role_in_harness, "{harness}");
-        (live.grant.clone(), live.role_in_harness)
+        assert!(!live.wants_role_boot() && !live.telling.role_boot_submitted(), "{harness}");
+        // An imported conversation holds the role where the launch's own instructions reach it.
+        let own = rt.harnesses[harness].as_ref();
+        let carried = !own.tells_role_by_hook();
+        let reached = carried && !own.keeps_first_role_when_taken_up();
+        assert_eq!((live.carried.role.is_some(), live.acked.role.is_some()), (carried, reached), "{harness}");
+        live.grant.clone()
     };
     let until = Instant::now() + Duration::from_secs(5);
     while !ready.exists() && Instant::now() < until {
@@ -118,14 +122,13 @@ read -r line
         assert!(args.contains("trusted_hash") && args.contains("@helper"));
     }
     assert!(rt.handle(Some(&grant), Some(&project.slug), Some("different"), None, BoardCall::Inbox).is_err());
-    assert!(briefed, "{harness}");
     let reply = rt
         .handle(
             Some(&grant),
             Some(&project.slug),
             None,
             None,
-            BoardCall::TeamNews { told: None, compacted: false, role_given: false },
+            BoardCall::TeamNews { told: None, compacted: false, starts: false },
         )
         .unwrap();
     assert!(matches!(reply,BoardReply::TeamNews{news:Some(ref text),..} if text.contains("@helper")));
@@ -299,7 +302,7 @@ async fn a_new_devin_chief_and_counsel_start_on_their_role_and_no_worker_or_resu
     assert!(args.contains("--resume\nquiet-heron\n") && !args.contains("inbox"), "{args}");
     let slots = rt.slots();
     let live = slots[&PaneKey::own(chief.id)].live.as_ref().unwrap();
-    assert!(!live.needs_role_boot && !live.telling.role_boot_submitted());
+    assert!(!live.wants_role_boot() && !live.telling.role_boot_submitted());
 }
 
 /// Devin's Chief runs on a copy of the person's config that only its owner may read, there while
@@ -331,7 +334,8 @@ async fn a_devin_chief_runs_on_a_private_copy_of_the_config_deleted_with_its_ter
     let grant = {
         let slots = rt.slots();
         let live = slots[&key].live.as_ref().unwrap();
-        assert!(live.briefed && !live.needs_role_boot && !live.telling.role_boot_submitted());
+        assert_eq!(live.acked, AckedRevisions::default(), "its hook has not run yet");
+        assert!(!live.wants_role_boot() && !live.telling.role_boot_submitted());
         assert!(live.named_by_its_record.is_some());
         live.grant.clone()
     };
@@ -349,7 +353,7 @@ async fn a_devin_chief_runs_on_a_private_copy_of_the_config_deleted_with_its_ter
             Some("demo"),
             Some(hooked),
             None,
-            BoardCall::TeamNews { told: None, compacted: false, role_given: false },
+            BoardCall::TeamNews { told: None, compacted: false, starts: false },
         )
         .unwrap();
         assert_eq!(selection(), before);
@@ -508,17 +512,22 @@ async fn new_sessions_in_devin(late: bool) {
     let key = PaneKey::own(chief.id);
     let grant = rt.slots()[&key].live.as_ref().unwrap().grant.clone();
     let hook = |session: &str, call| rt.handle(Some(&grant), Some("demo"), Some(session), None, call).unwrap();
-    let begins = |session: &str| drop(hook(session, BoardCall::RoleBrief));
-    let turn = |session: &str| {
+    let asked = |session: &str, starts| {
         let BoardReply::TeamNews { news, revision } =
-            hook(session, BoardCall::TeamNews { told: None, compacted: false, role_given: false })
+            hook(session, BoardCall::TeamNews { told: None, compacted: false, starts })
         else {
             panic!("no team news");
         };
         (news, revision)
     };
+    let turn = |session: &str| asked(session, false);
     let handed_on = |session: &str, revision| {
-        drop(hook(session, BoardCall::TeamNews { told: revision, compacted: false, role_given: false }))
+        drop(hook(session, BoardCall::TeamNews { told: revision, compacted: false, starts: false }))
+    };
+    let begins = |session: &str| {
+        let (brief, revision) = asked(session, true);
+        assert!(brief.is_some_and(|brief| brief.starts_with("You are **@chief**")), "{session}");
+        handed_on(session, revision);
     };
     let export = home.join("launches/demo/chief.devin-conversation.json");
     let recorded = async |name: &str| {
@@ -584,7 +593,7 @@ async fn new_sessions_in_devin(late: bool) {
         }
         assert_eq!(turn(session), (None, None), "{session}");
         let slots = rt.slots();
-        assert!(slots[&key].live.as_ref().unwrap().briefed, "{session}");
+        assert!(slots[&key].live.as_ref().unwrap().acked.role.is_some(), "{session}");
         assert_eq!(
             slots[&key].last_team_told,
             Some((name.to_owned(), slots[&key].live.as_ref().unwrap().team_told.clone().unwrap()))

@@ -82,8 +82,8 @@ pub(super) fn of_launch(member: &MemberLaunch<'_>, windows: bool, tools_off: &[&
     let (event, asked) = hook::of_turns(member);
     let turns = syntax.group("", member.cf4, asked).map(|group| (event, group));
     // Devin runs no `SessionStart` as it compacts, and gives the model nothing this one prints: the
-    // board is told, for the next turn's hook to tell the Chief or Counsel its role and team again.
-    let compacted = member.pre_turn.then(|| syntax.group("", member.cf4, Asked::Quiet)).flatten();
+    // board is told, for the hook of its turns to have it read its role again.
+    let compacted = syntax.group("", member.cf4, Asked::Quiet);
     let groups: Vec<_> = start
         .map(|group| ("SessionStart", group))
         .into_iter()
@@ -152,6 +152,7 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+    use crate::{Devin, Harness as _};
 
     fn member<'a>(own_settings: OwnSettings<'a>, role_brief: &'a str, pre_turn: bool) -> MemberLaunch<'a> {
         MemberLaunch {
@@ -223,7 +224,11 @@ mod tests {
         assert!(own.briefed);
         assert_eq!(
             config(&own),
-            json!({ "hooks": { "SessionStart": [start_hook()], "PostToolUse": [hook("--mid-turn")] } })
+            json!({ "hooks": {
+                "SessionStart": [start_hook()],
+                "PostToolUse": [hook("--mid-turn")],
+                "PostCompaction": [hook("--quiet")],
+            }})
         );
     }
 
@@ -248,7 +253,10 @@ mod tests {
                 "{theirs:?}"
             );
             assert!(!can_be_carried(theirs), "{theirs:?}");
+            let warned = Devin.launch_warning(&member(theirs, "You are the Chief.", true)).unwrap();
+            assert!(warned.contains("without ConsensFlow's hooks") && warned.contains("config.json"), "{warned}");
         }
+        assert_eq!(Devin.launch_warning(&member(OwnSettings::None, "You are the Chief.", true)), None);
     }
 
     #[test]

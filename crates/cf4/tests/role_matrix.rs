@@ -1,10 +1,10 @@
 //! Tier 1 (`A2-23`): Zero-token, always-on Harness × Role × Batch-Shim test matrix.
 //!
 //! 1. Verifies every `(harness, role, via_batch_shim)` combination across all 6 built-in
-//!    harnesses and every role except Counsel (checked separately): exact member handle, zero worktree mentions, expected delivery
-//!    channel (`-c developer_instructions`, `--append-system-prompt-file`, rule file, hook, or
-//!    `briefed: false`), the whole Windows command line (program, quoting and all) well under
-//!    `CreateProcess`'s 32,767 characters, and role-appropriate MCP tools.
+//!    harnesses, every role and a Counsel's two places in the Consensus Group: exact member handle,
+//!    zero worktree mentions, the one way its brief is given ([`BriefPath`]), the whole Windows command
+//!    line (program, quoting and all) well under `CreateProcess`'s 32,767 characters, and
+//!    role-appropriate MCP tools.
 //! 2. Exercises the Chief and all taking roles on a live stand-in board (`chief`, `worker`,
 //!    `frontend`, `architect` — the Architect / Advisor, one of them named `@advisor` —,
 //!    `reviewer`, `tester`, `designer`, `video`) including
@@ -15,6 +15,7 @@
 
 mod common;
 
+use cf_engine::text::{BriefRole, Channel};
 use cf_harness::{Conversation, McpServer, OwnSettings};
 use cf_proto::MemberRole;
 use common::*;
@@ -85,6 +86,94 @@ fn the_windows_command_line_is_counted_with_its_program_and_its_quotes() {
     assert_eq!(windows_command_line_units("x", &args(&["\u{1F600}"])), program + 1 + 2);
 }
 
+/// How a new session of a member's terminal comes to its role brief.
+#[derive(Debug, PartialEq)]
+enum BriefPath {
+    /// Its harness's own instructions, given on the command line after this setting.
+    Setting(&'static str),
+    /// Its harness's own instructions, read from the role file this option names.
+    FileOption(&'static str),
+    /// A rule its harness reads in each session, in the folder `--add-dir` names.
+    Rule,
+    /// The start hook in this file of the launch's, which gives it from the role file.
+    StartHook(&'static str),
+    /// Nothing of the launch's: its first board inbox read.
+    FirstInbox,
+}
+
+/// The way of each harness, started natively or through a Windows batch file.
+fn brief_path(harness: &str, via_batch_shim: bool) -> BriefPath {
+    match harness {
+        "claude" => BriefPath::FileOption("--append-system-prompt-file"),
+        "pi" => BriefPath::FileOption("--append-system-prompt"),
+        // `cmd.exe` would read a long text of its own on a batch file's command line.
+        "codex" if via_batch_shim => BriefPath::FirstInbox,
+        "codex" => BriefPath::Setting("developer_instructions="),
+        "agy" => BriefPath::Rule,
+        "devin" => BriefPath::StartHook("devin-config.json"),
+        "muse" => BriefPath::StartHook("muse-hooks.json"),
+        other => panic!("unexpected harness {other}"),
+    }
+}
+
+/// Every member there can be: each role a member holds, and a Counsel's two places in the Consensus
+/// Group.
+fn members() -> Vec<BriefRole> {
+    let places = [BriefRole::ConsensusCoordinator, BriefRole::ConsensusParticipant];
+    MemberRole::ALL.into_iter().map(BriefRole::from).chain(places).collect()
+}
+
+/// Checks that `spec`, launched as `req`, gives a new session `req.role_brief` whole by `path`, and
+/// that its harness says so to the board.
+fn assert_gives_the_brief(harness: &dyn Harness, req: &MemberLaunch<'_>, spec: &LaunchSpec, path: &BriefPath) {
+    let brief = req.role_brief;
+    let role_file = req.launch_dir.join("role.md");
+    let writes = |path: &Path, contents: &str| spec.files.iter().any(|f| f.path == path && f.contents == contents);
+    let follows = |option: &str| {
+        let at = spec.args.iter().position(|arg| arg == option);
+        Path::new(&spec.args[at.unwrap_or_else(|| panic!("no {option}: {:?}", spec.args)) + 1]).to_owned()
+    };
+    match path {
+        BriefPath::Setting(name) => {
+            let given = spec.args.iter().find_map(|arg| arg.strip_prefix(name)).expect(name);
+            assert_eq!(serde_json::from_str::<String>(given).unwrap(), brief);
+        }
+        BriefPath::FileOption(option) => {
+            assert_eq!(follows(option), role_file);
+            assert!(writes(&role_file, brief));
+        }
+        BriefPath::Rule => {
+            let rule = follows("--add-dir").join(".agents").join("rules").join("consensflow-role.md");
+            let rule = spec.files.iter().find(|f| f.path == rule).expect("a rule");
+            assert!(rule.contents.starts_with("---\ntrigger: always_on\n"), "{}", rule.contents);
+            assert!(rule.contents.contains(brief), "{}", rule.contents);
+        }
+        BriefPath::StartHook(file) => {
+            assert!(writes(&role_file, brief));
+            let hooks = spec.files.iter().find(|f| f.path == req.launch_dir.join(file)).expect(file);
+            assert!(spec.args.iter().any(|arg| arg.contains(file)), "{:?}", spec.args);
+            let hooks: serde_json::Value = serde_json::from_str(&hooks.contents).unwrap();
+            let command = hooks["hooks"]["SessionStart"][0]["hooks"][0]["command"].as_str().unwrap();
+            // Muse Code on Windows runs no command with a quote in it: a variable holds the path there.
+            let in_a_variable =
+                |(name, value): &(String, String)| command.contains(&format!("%{name}%")) && value.contains("role.md");
+            assert!(command.contains(" session-role "), "{command}");
+            assert!(command.contains("role.md") || spec.env.iter().any(in_a_variable), "{command}");
+        }
+        BriefPath::FirstInbox => {
+            let holds_it = spec.files.iter().map(|f| &f.contents).chain(&spec.args).any(|text| text.contains(brief));
+            assert!(!holds_it, "{:?}", spec.args);
+        }
+    }
+    // On the command line only where that is its way: it is long, and there is a most.
+    let on_the_command_line = spec.args.iter().any(|arg| arg.contains("You are **@"));
+    assert_eq!(on_the_command_line, matches!(path, BriefPath::Setting(_)));
+    assert_eq!(spec.briefed, *path != BriefPath::FirstInbox);
+    assert_eq!(harness.tells_role_by_hook(), matches!(path, BriefPath::StartHook(_)));
+    let warned = harness.launch_warning(req);
+    assert_eq!(warned.is_some(), *path == BriefPath::FirstInbox, "{warned:?}");
+}
+
 #[test]
 fn harness_role_launch_matrix_with_and_without_batch_shim() {
     let tmp = tempfile::tempdir().unwrap();
@@ -101,63 +190,53 @@ fn harness_role_launch_matrix_with_and_without_batch_shim() {
     let harnesses = cf_harness::all();
     assert_eq!(harnesses.len(), 6, "expected all 6 built-in harnesses");
 
-    let roles: Vec<_> = MemberRole::ALL.into_iter().filter(|role| !role.is_counsel()).collect();
+    let members = members();
+    for held in [MemberRole::Counsel.into(), MemberRole::Video.into(), BriefRole::ConsensusCoordinator] {
+        assert!(members.contains(&held), "{held:?}");
+    }
     let shared_rule = "Distinguish verified facts from assumptions and inferences. Check claims about causes, \
                        behavior, progress and results against available evidence. State what remains uncertain and \
                        correct mistakes explicitly.";
-    let mut total_launches = 0usize;
     for harness in &harnesses {
         let id = harness.id();
-        let channel = if harness.meta().capabilities.supports_mcp {
-            cf_engine::text::Channel::Mcp
-        } else {
-            cf_engine::text::Channel::Cli
-        };
-        let counsel = cf_engine::text::role_brief("counsel", MemberRole::Counsel, channel);
-        assert_eq!(counsel.matches(shared_rule).count(), 1, "{id}/counsel:\n{counsel}");
-        for &role in &roles {
-            let name = if role == MemberRole::Chief { "chief".to_owned() } else { format!("{}-m1", role.word()) };
-            let brief = cf_engine::text::role_brief(&name, role, channel);
+        let supports_mcp = harness.meta().capabilities.supports_mcp;
+        let channel = if supports_mcp { Channel::Mcp } else { Channel::Cli };
+        for &member in &members {
+            let role = member.role();
+            let place = member.consensus_word();
+            let name = [Some(role.word()), place].into_iter().flatten().collect::<Vec<_>>().join("-");
+            let case = format!("{id}/{name}");
+            let brief = cf_engine::text::task_role_brief(&name, member, channel, false, false, false);
 
             // 1. Prompt invariants: exact identity, single shared built-in rule once, and no
             //    shared-folder or Git rule.
-            assert!(
-                brief.starts_with(&format!("You are **@{name}**, ")),
-                "{id}/{role:?}: brief must open with handle @{name}:\n{brief}"
-            );
-            assert_eq!(
-                brief.matches(shared_rule).count(),
-                1,
-                "{id}/{role:?}: brief must include the shared built-in rule once:\n{brief}"
-            );
+            assert!(brief.starts_with(&format!("You are **@{name}**, ")), "{case}:\n{brief}");
+            assert_eq!(brief.matches(shared_rule).count(), 1, "{case}:\n{brief}");
             for gone in ["## Shared folder", "worktree", "switch branches", "When committing", "OPERATING RULE"] {
-                assert!(!brief.contains(gone), "{id}/{role:?}: brief holds {gone:?}");
+                assert!(!brief.contains(gone), "{case}: brief holds {gone:?}");
             }
-            assert!(!brief.to_ascii_lowercase().contains("git"), "{id}/{role:?}: brief must give no Git instructions");
+            assert!(!brief.to_ascii_lowercase().contains("git"), "{case}: brief must give no Git instructions");
             if role == MemberRole::Chief {
                 assert!(brief.contains("Route by role and the lowest tier"));
                 assert!(!brief.contains("spec_export") && !brief.contains("cf4 spec export"));
-                assert!(brief.contains("the Chief"), "{id}/chief: brief must name the Chief");
+                assert!(brief.contains("the Chief"), "{case}: brief must name the Chief");
             }
 
             // 2. Role-appropriate MCP tool catalog invariants.
-            let tools = cf4::catalog::tool_names_for(role);
-            if role.coordinates() {
-                for required in ["task_new", "task_accept", "task_rework", "task_cancel", "board_show"] {
-                    assert!(tools.contains(&required), "{role:?} missing coordinator tool {required}");
-                }
-            } else {
-                for required in ["task_finish", "ask", "say", "task_show"] {
-                    assert!(tools.contains(&required), "{role:?} missing taking tool {required}");
-                }
-                for forbidden in ["task_new", "task_accept"] {
-                    assert!(!tools.contains(&forbidden), "{role:?} must NOT expose coordinator tool {forbidden}");
-                }
+            let tools = cf4::catalog::tool_names_for(member);
+            for tool in ["task_new", "task_accept", "task_rework", "task_cancel"] {
+                assert_eq!(tools.contains(&tool), role.coordinates(), "{case}: {tool}");
             }
-            assert!(!tools.contains(&"task_assign"), "{role:?} must not move tasks");
+            assert_eq!(tools.contains(&"task_finish"), role.takes_tasks(), "{case}");
+            for tool in ["inbox_read", "role_read", "say", "task_show"] {
+                assert!(tools.contains(&tool), "{case}: {tool}");
+            }
+            assert!(!tools.contains(&"task_assign"), "{case} must not move tasks");
+            assert_eq!(tools.contains(&"consensus_close"), member == BriefRole::ConsensusCoordinator, "{case}");
+
             // 3. Launch invariants for native executable vs Windows `.cmd`/`.bat` batch shim.
             for via_batch_shim in [false, true] {
-                let launch_dir = tmp.path().join(format!("{id}-{}-{via_batch_shim}", role.word()));
+                let launch_dir = tmp.path().join(format!("{id}-{name}-{via_batch_shim}"));
                 let agent_env = vec![
                     ("CF4_MEMBER".to_owned(), format!("pass-{name}")),
                     ("CF4_ROLE".to_owned(), role.word().to_owned()),
@@ -171,82 +250,40 @@ fn harness_role_launch_matrix_with_and_without_batch_shim() {
                     launch_dir: &launch_dir,
                     cf4: &cf4,
                     agent_env: &agent_env,
-                    mcp: harness.meta().capabilities.supports_mcp.then_some(&mcp),
+                    mcp: supports_mcp.then_some(&mcp),
                     role_brief: &brief,
                     board_only_ask: role.asks_on_board_only(),
                     own_settings: OwnSettings::None,
                     global_settings: OwnSettings::None,
                     conversation: Some(Conversation::New { name: "conv-1" }),
                     via_batch_shim,
-                    pre_turn: false,
+                    pre_turn: role.outlives_tasks(),
                     role_boot: None,
                 };
                 let spec = harness.launch(&req);
-                total_launches += 1;
-
-                // Dead `CF4_BRIEF` must never be emitted anywhere.
-                assert!(
-                    !spec.env.iter().any(|(k, _)| k == "CF4_BRIEF"),
-                    "{id}/{role:?}: dead CF4_BRIEF env var must not be set"
-                );
+                assert!(!spec.env.iter().any(|(k, _)| k == "CF4_BRIEF"), "{case}: dead CF4_BRIEF is set");
 
                 // The whole Windows command line, its program and quotes counted, well under
                 // `CreateProcess`'s 32,767; under a batch shim, compact for `cmd.exe` too.
                 let units = windows_command_line_units(&spec.program, &spec.args);
                 assert!(
                     units < WINDOWS_COMMAND_LINE_MOST,
-                    "{id}/{role:?}: its Windows command line is {units} units, past {WINDOWS_COMMAND_LINE_MOST}"
+                    "{case}: its Windows command line is {units} units, past {WINDOWS_COMMAND_LINE_MOST}"
                 );
                 if via_batch_shim {
                     let argv_bytes: usize = spec.args.iter().map(String::len).sum();
                     assert!(
                         argv_bytes < 4_000,
-                        "{id}/{role:?} under Windows batch shim must keep argv compact (<4 KB), got {argv_bytes}"
+                        "{case} under Windows batch shim must keep argv compact (<4 KB), got {argv_bytes}"
                     );
                 }
-
-                match id {
-                    "codex" => {
-                        let has_dev_instr = spec.args.iter().any(|a| a.starts_with("developer_instructions="));
-                        if via_batch_shim {
-                            assert!(!spec.briefed, "codex batch shim must fall back to briefed=false");
-                            assert!(!has_dev_instr, "codex batch shim must omit CLI developer_instructions");
-                        } else {
-                            assert!(spec.briefed, "native codex must deliver brief at launch");
-                            assert!(has_dev_instr, "native codex must pass -c developer_instructions=...");
-                            let dev_arg = spec.args.iter().find(|a| a.starts_with("developer_instructions=")).unwrap();
-                            assert!(dev_arg.contains(&name) || role == MemberRole::Chief);
-                        }
-                    }
-                    "claude" => {
-                        // In a file of the launch's own, its path alone on the command line:
-                        // a batch shim's `cmd.exe` is handed no long text either.
-                        assert!(spec.briefed, "claude must deliver the brief at launch");
-                        let at = spec.args.iter().position(|a| a == "--append-system-prompt-file").unwrap();
-                        let role_file = launch_dir.join("role.md");
-                        assert_eq!(Path::new(&spec.args[at + 1]), role_file);
-                        assert!(spec.files.iter().any(|f| f.path == role_file && f.contents == brief));
-                        assert!(!spec.args.iter().any(|a| a == "--append-system-prompt" || a.contains(&brief)));
-                    }
-                    "pi" | "devin" | "muse" | "agy" => {
-                        // File/hook/rule based harnesses write the whole brief inside a launch file
-                        // (pi and muse as the file itself, agy after its rule's front matter), or
-                        // fall back cleanly to first-inbox delivery without bloating argv.
-                        if spec.briefed {
-                            assert!(
-                                spec.files.iter().any(|f| f.contents.contains(&brief)),
-                                "{id}/{role:?}: briefed=true harness must place its whole brief in a launch file"
-                            );
-                        }
-                    }
-                    other => panic!("unexpected harness id {other}"),
-                }
+                assert_gives_the_brief(harness.as_ref(), &req, &spec, &brief_path(id, via_batch_shim));
             }
         }
     }
-    assert_eq!(total_launches, harnesses.len() * roles.len() * 2);
 }
 
+#[cfg(unix)]
 #[test]
 fn chief_and_taking_roles_exercise_fifo_after_ask_rework_and_worker_history() {
     let scene = Scene::new_chief(Door::TypedLine, &["cf4 inbox"; 12]);

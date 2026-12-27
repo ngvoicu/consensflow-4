@@ -234,10 +234,19 @@ impl Harness for Devin {
     fn record_turn_error(&self, text: &str) -> Option<crate::record::TurnError> {
         record::turn_error(text)
     }
-    /// Its role is told by a `SessionStart` hook, which Devin 3000.18.2 does not run as it compacts;
-    /// what a hook it does run then prints is not given to the model.
-    fn drops_role_when_compacted(&self) -> bool {
+    /// By its `SessionStart` hook, which Devin 3000.18.2 does not run as it compacts; what a hook it
+    /// does run then prints is not given to the model.
+    fn tells_role_by_hook(&self) -> bool {
         true
+    }
+
+    fn launch_warning(&self, member: &MemberLaunch<'_>) -> Option<String> {
+        (!config::can_be_carried(member.own_settings)).then(|| {
+            crate::without_hooks(
+                "Devin's config.json could not be copied for it: it cannot be read, or still holds MCP servers. Start \
+                 Devin once by itself, which moves them, or correct the file. Then restart this terminal.",
+            )
+        })
     }
     fn session_log(&self, launch_dir: &Path) -> Option<PathBuf> {
         Some(launch_dir.join(record::WIRE_LOG))

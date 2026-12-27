@@ -115,6 +115,7 @@ jobs:
           set -eu
           cargo test --workspace --lib
           cargo test -p cf-host --test remote_transport
+          cargo test -p cf4 --test role_matrix --test auth_and_scope
 
   check-macos:
     name: macOS (full check, desktop tests & ring-only)
@@ -233,6 +234,7 @@ jobs:
           echo "Staging pinned ConPTY into $panes_dir"
           cargo run -p cf-conpty -- --cache .cache/conpty --into "$panes_dir"
           cargo test --workspace --lib --no-fail-fast
+          cargo test -p cf4 --test role_matrix --test auth_and_scope --no-fail-fast
           (cd apps/desktop && cargo test --features pages-inside)
           (cd apps/desktop && cargo test --features pages-inside,test-door -- test_door test_override)
       - name: Check cf-host sibling discovery and supervised Windows helper self-test

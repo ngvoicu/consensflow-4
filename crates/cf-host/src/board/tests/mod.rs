@@ -25,6 +25,7 @@ mod bcc;
 #[cfg(unix)]
 mod begun_tasks;
 mod blocks;
+mod brief_delivery;
 mod consensus;
 mod counsel;
 mod default_team;
@@ -195,6 +196,19 @@ pub(super) fn file_runtime_with(
     (rt, db)
 }
 
+/// `live` as launched with `member`'s brief as it is now, in its harness's own instructions.
+pub(super) fn launched_with_its_brief(rt: &BoardRuntime, member: &cf_ledger::Member, live: &mut LivePane) {
+    let opts = brief::BriefOptions {
+        role: member.role,
+        channel: channel_of(live.supports_mcp),
+        browser_enabled: false,
+        computer_enabled: false,
+        blind_task: false,
+    };
+    live.carried = rt.brief(member, opts).revisions();
+    live.acked = live.carried;
+}
+
 pub(super) fn dummy_live_pane(pane_id: &str, grant: &str, telling: Telling) -> LivePane {
     LivePane {
         pane_id: pane_id.to_owned(),
@@ -207,15 +221,12 @@ pub(super) fn dummy_live_pane(pane_id: &str, grant: &str, telling: Telling) -> L
         refusal_seq: 0,
         error_check: false,
         error_seq: 0,
-        briefed: true,
-        needs_role_boot: false,
-        role_in_harness: true,
-        rules_owed: false,
-        began_elsewhere: false,
-        brief_revision: 0,
-        launch_revision: 0,
+        acked: AckedRevisions::default(),
+        carried: AckedRevisions::default(),
+        rules_of_its_task: None,
+        launch_warning: None,
         team_told: None,
-        team_offered: None,
+        offered: None,
         mid_turn_hook_seen: false,
         announced: None,
         has_read: false,

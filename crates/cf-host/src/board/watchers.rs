@@ -1019,7 +1019,7 @@ impl BoardRuntime {
     /// Writes down the new conversation a terminal of `member_id` was started on, for a host that
     /// comes after this one.
     pub(super) fn write_down_conversation(&self, member_id: i64, new: NewConversation) {
-        let NewConversation { of_task, harness, name, model, effort } = new;
+        let NewConversation { of_task, harness, name, model, effort, acked } = new;
         let ledger = self.board.ledger();
         let now = self.board.now();
         warn_err(
@@ -1035,6 +1035,7 @@ impl BoardRuntime {
                     return Ok(());
                 }
                 ledger.conversation_set(member_id, of_task, &harness, &name, now)?;
+                ledger.conversation_acked_set(member_id, of_task, acked)?;
                 // For persisted `--blind` tasks (`B2` / T-1500), record that this exact
                 // `(project, member, task, harness, name)` was created fresh by the host so
                 // `lifecycle.rs` never takes up an unrelated or client-forged session name.

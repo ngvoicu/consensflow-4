@@ -99,18 +99,9 @@ pub fn from_the_person(channel: Channel) -> &'static str {
     }
 }
 
-/// How a member re-reads its role brief, in its own `channel`: said on read under the board's note
-/// that its thread's rules changed ([`super::rules_changed_body`]), never stored.
-pub fn reread_role_brief(channel: Channel) -> &'static str {
-    match channel {
-        Channel::Cli => "Re-read your role brief with: cf4 role.",
-        Channel::Mcp => "Re-read your role brief by calling `role_read`.",
-    }
-}
-
-/// What a turn's hook tells a terminal whose session was not given its role brief as it is now (one
-/// begun anew after the brief changed, a seat that has not read yet), in its own `channel`: where to
-/// read it, before anything else. What the brief replaces is said with the brief itself
+/// What a hook tells, as a turn starts or between its tool calls, a terminal whose session is not
+/// known to have its role as it is now (one no hook gave it to, one compacted), in its own `channel`:
+/// where to read it, before anything else. What the brief replaces is said with the brief itself
 /// ([`BRIEF_REPLACES_EARLIER`]).
 pub fn read_role_brief_first(channel: Channel) -> &'static str {
     match channel {

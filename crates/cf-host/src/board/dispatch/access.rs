@@ -123,6 +123,8 @@ impl BoardRuntime {
             | BoardCall::Started
             | BoardCall::MidTurnCheck
             | BoardCall::RoleBrief
+            // Its own role brief, and never a team: that is a standing member's.
+            | BoardCall::TeamNews { .. }
             | BoardCall::Show { .. }
             | BoardCall::NativeSpecGet { .. }
             | BoardCall::BrowserRun { .. }
@@ -173,7 +175,7 @@ impl BoardRuntime {
                 Ok(Some(own_blind))
             }
             // Hard-deny every other board call (memory search, history, log page, screen,
-            // for_you, team_news, project lookup/list, specs, rules, coordinator/person
+            // for_you, project lookup/list, specs, rules, coordinator/person
             // mutations) with a uniform content-free error before any lookup or receipt replay.
             BoardCall::MemorySearch { .. }
             | BoardCall::MemoryWithdraw { .. }
@@ -181,7 +183,6 @@ impl BoardRuntime {
             | BoardCall::LogPage { .. }
             | BoardCall::Screen { .. }
             | BoardCall::ForYou
-            | BoardCall::TeamNews { .. }
             | BoardCall::ProjectLookup { .. }
             | BoardCall::ProjectList
             | BoardCall::Harnesses
@@ -290,8 +291,7 @@ impl BoardRuntime {
         Ok(matches!(call, BoardCall::Inbox).then(|| InboxRead {
             key,
             pane_id: live.pane_id.clone(),
-            brief_revision: live.brief_revision,
-            rules_owed: live.rules_owed,
+            acked: None,
             roster: None,
             brought: live.read_this_turn.clone(),
             early_read: live.early_read,
