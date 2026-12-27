@@ -442,7 +442,11 @@ impl Harness for Codex {
             id: "codex",
             display_name: "Codex",
             program: "codex",
-            capabilities: HarnessCapabilities { can_generate_images: true, supports_mcp: true },
+            capabilities: HarnessCapabilities {
+                can_generate_images: true,
+                can_generate_videos: false,
+                supports_mcp: true,
+            },
             install: InstallPaths {
                 home_dirs: &[&[".codex", "bin"], &[".local", "bin"]],
                 windows_local_dir: None,

@@ -149,7 +149,7 @@ For the Chief and for you
                [--needs <T-12,T-19>] [--checks <T-1,T-2>] [--spec <slug[,slug...]>]
                [--blind] [--after <T-n>]
                                       route by role (worker, frontend, architect for the Architect /
-                                      Advisor, reviewer, tester, designer) and tier (critical,
+                                      Advisor, reviewer, tester, designer, video) and tier (critical,
                                       complex, standard, light). Choose the lowest tier that can
                                       do the work well. Use critical when a mistake would be costly
                                       or the work is unusually hard. A tier alone means worker.
@@ -305,11 +305,11 @@ You only, from a terminal of your own
                [--effort <effort>] [-- <your own arguments for the harness>]
                                       role: chief, counsel (your read-only advisor; up to 5), worker (the default),
                                       frontend, architect (Architect / Advisor), reviewer,
-                                      tester, designer (the image designer).
+                                      tester, designer (image designer), video (video designer).
                                       The Architect / Advisor is read-only by default and
                                       writes design files only when asked. Worker and Frontend
                                       handle implementation.
-                                      All six task-taking roles use the same model, effort and
+                                      All task-taking roles use the same model, effort and
                                       tier options. The default work tier is standard
                                       --in-consensus adds a Counsel that takes part in the
                                       Consensus Group; --coordinator adds the group's one

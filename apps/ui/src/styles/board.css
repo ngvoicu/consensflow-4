@@ -194,6 +194,7 @@
 .kanban tbody.role-group[data-group="reviewer"] { --group-accent: #fbbf24; }
 .kanban tbody.role-group[data-group="tester"] { --group-accent: #4ade80; }
 .kanban tbody.role-group[data-group="designer"] { --group-accent: #fb923c; }
+.kanban tbody.role-group[data-group="video"] { --group-accent: #2dd4bf; }
 .kanban tr.group-head > th {
   padding: 0;
   border-top: 1px solid var(--line-soft);

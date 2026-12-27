@@ -87,7 +87,7 @@ function defaultCounselWords(saved: DefaultCounsel | null, missing: MissingCouns
 
 /**
  * Project settings dialog: Leadership (mandatory Chief, up to `COUNSEL_CAP` Counsels and an
- * optional Consensus Coordinator) and Team slots (`1×–5×` per role and tier across all six
+ * optional Consensus Coordinator) and Team slots (`1×–5×` per role and tier across all seven
  * task-taking roles). Which Counsels take part in Consensus is asked only while there is a
  * Coordinator: without one they are independent, as ever.
  */

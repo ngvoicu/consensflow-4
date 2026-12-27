@@ -1071,7 +1071,7 @@ fn rules_name_one_block_and_take_its_text_inline_from_stdin_or_a_file() {
         assert_eq!(RulesBlock::from_word(block.word()), Ok(block));
         assert_eq!(RulesBlock::set_by(&block.set("x".to_owned())), Some(block));
     }
-    let words = "all, chief, counsel, worker, frontend, architect, reviewer, tester, designer, \
+    let words = "all, chief, counsel, worker, frontend, architect, reviewer, tester, designer, video, \
                      consensus-coordinator";
     for (line, said) in [
         (
@@ -1117,7 +1117,7 @@ fn the_advisor_role_is_refused_everywhere_with_where_its_work_went_and_stays_a_n
     let unknown = parsed(&["team", "add", "x", "--harness", "pi", "--role", "painter"]).unwrap_err();
     assert_eq!(
         unknown,
-        "a team member's role is chief, counsel, worker, frontend, architect, reviewer, tester or designer, \
+        "a team member's role is chief, counsel, worker, frontend, architect, reviewer, tester, designer or video, \
              not painter"
     );
     // `architect` is how it is asked for; `@advisor` is a name like any other, a Counsel's too.

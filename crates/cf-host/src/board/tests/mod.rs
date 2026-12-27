@@ -31,6 +31,7 @@ mod default_team;
 mod delivery;
 #[cfg(unix)]
 mod denied_prompts;
+mod designers;
 mod diagnostics_scoping;
 mod error_streaks;
 mod external_sessions;
@@ -62,6 +63,7 @@ mod team_news;
 mod teardown;
 mod terminals;
 mod threads;
+mod video_designer;
 
 fn noop_program() -> String {
     if cfg!(windows) {
@@ -86,13 +88,17 @@ impl Harness for MockHarness {
         self.0
     }
 
-    /// A member in any role may run on it, an Image Designer too.
+    /// A member in any role may run on it, including both designers.
     fn meta(&self) -> HarnessMeta {
         HarnessMeta {
             id: self.0,
             display_name: self.0,
             program: self.0,
-            capabilities: HarnessCapabilities { can_generate_images: true, ..Default::default() },
+            capabilities: HarnessCapabilities {
+                can_generate_images: true,
+                can_generate_videos: true,
+                ..Default::default()
+            },
             install: InstallPaths::default(),
             asks_folder_trust: false,
             login_args: &[],

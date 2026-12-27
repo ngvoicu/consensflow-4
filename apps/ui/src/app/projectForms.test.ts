@@ -191,7 +191,7 @@ describe("the project's menu", () => {
 });
 
 describe("a hire into a slot, shared by New project and Project settings", () => {
-  it("makes 1× to 5×, never more than the slot has room for, uniformly across all six taking roles including designer", () => {
+  it("makes 1× to 5×, never more than the slot has room for, uniformly across all seven taking roles", () => {
     for (const { role } of TAKING_ROLES) {
       expect(hireCountFor(role, undefined, 0)).toEqual({ count: 1, most: 5 });
       expect(hireCountFor(role, 4, 0)).toEqual({ count: 4, most: 5 });
@@ -217,7 +217,7 @@ describe("Architect / Advisor, one role under either word", () => {
   const hired = (role: MemberView["role"], storedRole?: MemberView["role"]): Pick<MemberView, "role" | "storedRole"> => (storedRole ? { role, storedRole } : { role });
 
   it("is offered once, named in full, with no Advisor or Lead to pick", () => {
-    expect(TAKING_ROLES.map((one) => one.role)).toEqual(["worker", "frontend", "architect", "reviewer", "tester", "designer"]);
+    expect(TAKING_ROLES.map((one) => one.role)).toEqual(["worker", "frontend", "architect", "reviewer", "tester", "designer", "video"]);
     expect(SLOT_ROLES).toEqual(TAKING_ROLES);
     expect(TAKING_ROLES.some((one) => /^advisors?$/i.test(one.name) || /^advisors?$/i.test(one.group))).toBe(false);
   });
@@ -233,6 +233,7 @@ describe("Architect / Advisor, one role under either word", () => {
       "Reviewers",
       "Testers",
       "Image designers",
+      "Video designers",
     ]);
   });
 

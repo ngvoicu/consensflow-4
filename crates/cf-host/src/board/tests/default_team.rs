@@ -75,7 +75,7 @@ fn team(rt: &BoardRuntime, project: &cf_ledger::Project) -> Vec<String> {
     members.map(|one| format!("{} {}", one.name, one.harness)).collect()
 }
 
-fn differing(rt: &Arc<BoardRuntime>, pass: Option<&str>, project: &str) -> Vec<TeamSlot> {
+pub(super) fn differing(rt: &Arc<BoardRuntime>, pass: Option<&str>, project: &str) -> Vec<TeamSlot> {
     match rt.handle(pass, Some(project), None, None, BoardCall::Show { tasks: None }).unwrap() {
         BoardReply::Board { board } => board.default_team_differing,
         reply => panic!("{reply:?}"),

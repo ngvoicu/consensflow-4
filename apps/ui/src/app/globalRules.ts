@@ -1,4 +1,4 @@
-// The person's global rules as the Settings dialog holds them: ten blocks (one for all roles, one
+// The person's global rules as the Settings dialog holds them: eleven blocks (one for all roles, one
 // for each role a person can pick, and the Consensus Coordinator's, a Counsel with rules of its
 // own), what the host keeps of each, and what the person has typed since. Architect / Advisor is one role with one block, kept under `architect`.
 
@@ -39,7 +39,13 @@ export const RULE_GROUPS: ReadonlyArray<{ title: string; entries: readonly RuleE
       { key: "tester", label: "Tester" },
     ],
   },
-  { title: "Media", entries: [{ key: "designer", label: "Image designer" }] },
+  {
+    title: "Media",
+    entries: [
+      { key: "designer", label: "Image designer" },
+      { key: "video", label: "Video designer" },
+    ],
+  },
 ];
 
 export const RULE_ENTRIES: readonly RuleEntry[] = RULE_GROUPS.flatMap((group) => group.entries);
@@ -201,6 +207,7 @@ export const RECOMMENDED_RULES: Readonly<Omit<RulesByKey, "consensusCoordinator"
   reviewer: "Flag unnecessary complexity and duplication. Separate real problems from personal preferences.",
   tester: "Write tests that verify observable behavior and survive refactoring.",
   designer: "Keep related assets visually consistent.",
+  video: "Keep video pacing, framing, and aspect ratio consistent.",
 };
 
 /**

@@ -1,104 +1,25 @@
 //! An Image Designer runs only on a harness that generates images itself. It is given a model and
 //! an effort as any other member is.
 
-use cf_ledger::DefaultMember;
 use cf_proto::board::MemberSpec;
-use cf_proto::{ModelChoice, ModelListing, TeamSlot};
+use cf_proto::TeamSlot;
 
+use super::designers::{
+    change, check_switch_refused, every_harness, hire, in_role, on, refused, save, save_as_before, start, team,
+    with_model,
+};
 use super::*;
 
 const DESIGNERS: TeamSlot = TeamSlot { role: MemberRole::Designer, tier: Tier::Standard };
 const DRAW: [&str; 3] = ["agy", "codex", "muse"];
 const DRAW_NOT: [(&str, &str); 3] = [("claude", "Claude Code"), ("devin", "Devin"), ("pi", "Pi")];
 
-/// A runtime with each harness a host has, and the Chief's, `mock`, which generates no images.
-fn every_harness(tmp: &Path) -> Arc<BoardRuntime> {
-    let mut harnesses = cf_harness::all();
-    harnesses.push(Arc::new(NamedHarness("mock")));
-    make_runtime_with(tmp, Arc::new(ManualClock::at(NOW)), harnesses)
-}
-
-fn in_role(name: &str, role: MemberRole, harness: &str) -> MemberSpec {
-    MemberSpec { tier: Some(Tier::Standard), ..spec(name, role, harness) }
-}
-
 fn designer(name: &str, harness: &str) -> MemberSpec {
     in_role(name, MemberRole::Designer, harness)
 }
 
-/// `designer` with the model `m-1` and the effort `high`, picked from a list of `harness` that has them.
 fn designer_with_model(rt: &BoardRuntime, name: &str, harness: &str) -> MemberSpec {
-    let mut model = ModelChoice::new("m-1", "m-1");
-    model.efforts.push("high".into());
-    let (_, read) = rt.models.read(harness, true, || ModelListing::read(vec![model], NOW as i64, "test"));
-    MemberSpec { model: Some("m-1".into()), effort: Some("high".into()), read, ..designer(name, harness) }
-}
-
-fn start(dir: &Path, name: &str, designer: MemberSpec) -> BoardCall {
-    std::fs::create_dir_all(dir).unwrap();
-    BoardCall::ProjectStart {
-        sessions: Vec::new(),
-        dir: dir.to_string_lossy().into_owned(),
-        name: Some(name.into()),
-        members: vec![spec("chief", MemberRole::Chief, "mock"), designer],
-        specs: None,
-    }
-}
-
-fn hire(member: MemberSpec) -> BoardCall {
-    BoardCall::MemberAdd {
-        session_id: None,
-        name: member.name,
-        role: member.role,
-        tier: member.tier,
-        harness: member.harness,
-        model: member.model,
-        effort: member.effort,
-        read: member.read,
-        args: member.args,
-        is_consensus_coordinator: false,
-        in_consensus: false,
-    }
-}
-
-fn change(member: MemberSpec) -> BoardCall {
-    BoardCall::MemberChange {
-        name: member.name,
-        new_name: None,
-        harness: member.harness,
-        model: member.model,
-        effort: member.effort,
-        read: member.read,
-        args: member.args,
-    }
-}
-
-fn save(rt: &BoardRuntime, members: Vec<MemberSpec>) -> BoardCall {
-    let saved = rt.board.ledger().default_team().unwrap();
-    BoardCall::DefaultTeamSet { expected_revision: saved.map(|team| team.revision()), members }
-}
-
-/// The Default Team as a version that let an Image Designer on any harness saved it.
-fn save_as_before(rt: &BoardRuntime, slots: &[(TeamSlot, &str)]) {
-    let member = |&(slot, harness): &(TeamSlot, &str)| DefaultMember {
-        role: slot.role,
-        tier: slot.tier,
-        harness: harness.into(),
-        model: None,
-        model_name: None,
-        effort: None,
-        args: Vec::new(),
-    };
-    let team = cf_ledger::DefaultTeam::new(slots.iter().map(member).collect()).unwrap();
-    rt.board.ledger().default_team_set(&team).unwrap();
-}
-
-/// What `call` in the project `p` is refused with.
-fn refused(rt: &Arc<BoardRuntime>, call: BoardCall) -> String {
-    match rt.handle(None, Some("p"), None, None, call) {
-        Err(BoardError::Refused(why)) => why,
-        other => panic!("{other:?}"),
-    }
+    with_model(rt, designer(name, harness))
 }
 
 fn why_not(display_name: &str) -> String {
@@ -106,17 +27,6 @@ fn why_not(display_name: &str) -> String {
         "an image designer runs only on a harness that generates images itself, and {display_name} does not: \
          choose Antigravity, Codex or Muse Code"
     )
-}
-
-/// The team of the project `project`, its Chief left out: each its name, harness, model and effort.
-fn team(rt: &BoardRuntime, project: i64) -> Vec<(String, String, Option<String>, Option<String>)> {
-    let members = rt.board.ledger().members(project).unwrap().into_iter().filter(|one| !one.standing());
-    members.map(|one| (one.name, one.harness, one.model, one.effort)).collect()
-}
-
-fn on(name: &str, harness: &str, runs: Option<(&str, &str)>) -> (String, String, Option<String>, Option<String>) {
-    let (model, effort) = runs.unzip();
-    (name.into(), harness.into(), model.map(str::to_owned), effort.map(str::to_owned))
 }
 
 #[tokio::test]
@@ -163,28 +73,9 @@ async fn an_image_designer_is_refused_on_a_harness_that_generates_no_images() {
     assert_eq!(rt.board.ledger().default_team().unwrap(), saved);
 }
 
-/// Only the Chief and a Counsel are switched, so a Switch takes no Image Designer anywhere.
 #[tokio::test]
 async fn an_image_designer_is_not_switched_to_any_harness() {
-    let tmp = tempfile::tempdir().unwrap();
-    let rt = every_harness(tmp.path());
-    let p = project_with_chief(&rt, tmp.path(), "p");
-    member_on(&rt, &p, "d1", MemberRole::Designer, "codex", None);
-    let switch = |harness: &str| BoardCall::MemberSwitch {
-        name: "d1".into(),
-        harness: harness.into(),
-        model: None,
-        effort: None,
-        read: None,
-        now: true,
-        skip_history: false,
-    };
-    let calls = DRAW_NOT.map(|(harness, _)| harness).into_iter().chain(DRAW).map(switch);
-    for call in calls.chain([BoardCall::MemberSwitchNow { name: "d1".into() }]) {
-        let why = refused(&rt, call);
-        assert!(why.starts_with("only the Chief or Counsel is switched"), "{why}");
-    }
-    assert_eq!(team(&rt, p.id), [on("d1", "codex", None)]);
+    check_switch_refused("d1", MemberRole::Designer, "codex");
 }
 
 #[tokio::test]

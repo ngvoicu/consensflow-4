@@ -3,7 +3,7 @@ import type { Tier } from "../bindings/Tier";
 import { HIRED_AS_ADVISOR_TIP, roleName, SLOT_ROLES, type SlotRole, TIERS } from "./projectForms";
 import { slotCap } from "./roles";
 
-/** One member card inside `SlotGrid` (all six task-taking roles). */
+/** One member card inside `SlotGrid` (all seven task-taking roles). */
 export interface SlotCard {
   /** Stable unique key for React rendering and draft-group disambiguation (defaults to `name`). */
   cardKey?: string | undefined;
@@ -64,7 +64,7 @@ function caretPosition(tier?: Tier | null): string {
 }
 
 /**
- * Team slots: a single 6-row × 4-column tier table for all six task-taking roles (`1×–5×` per
+ * Team slots: a single 7-row × 4-column tier table for all seven task-taking roles (`1×–5×` per
  * role and tier).
  */
 export function SlotGrid({

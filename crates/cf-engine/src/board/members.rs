@@ -15,6 +15,7 @@ fn name_stem(role: MemberRole) -> Option<&'static str> {
         MemberRole::Reviewer => Some("r"),
         MemberRole::Tester => Some("t"),
         MemberRole::Designer => Some("d"),
+        MemberRole::Video => Some("v"),
         MemberRole::Chief | MemberRole::Counsel => None,
     }
 }

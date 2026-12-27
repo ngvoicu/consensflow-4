@@ -26,6 +26,10 @@ supportsMcp: boolean,
  */
 canGenerateImages: boolean, 
 /**
+ * Whether this harness supports native video generation for the Video Designer.
+ */
+canGenerateVideos: boolean, 
+/**
  * Detected harness CLI version string, when quickly available (`RM-08`).
  */
 version?: string, 

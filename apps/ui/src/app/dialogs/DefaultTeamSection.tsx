@@ -21,7 +21,7 @@ interface SavedNotice {
 }
 
 /**
- * Settings → Default team: host-wide 6-role × 4-tier team blueprint using the same `1..=5` per-slot
+ * Settings → Default team: host-wide 7-role × 4-tier team blueprint using the same `1..=5` per-slot
  * `TeamSlotsEditor` as New Project and Project Settings.
  *
  * First save sets this host's baseline without modifying existing projects. Later saves atomically

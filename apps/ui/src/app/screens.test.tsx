@@ -111,6 +111,19 @@ describe("the board", () => {
     expect(foldedPage.querySelector("tbody[data-group='reviewer'] .fold-group")?.getAttribute("aria-expanded")).toBe("true");
   });
 
+  it("groups Video designers after Image designers and queues a shared tier's video task above its holders", () => {
+    const team = [
+      member("v1", { role: "video", harness: "muse" }),
+      member("d1", { role: "designer" }),
+      member("v2", { role: "video", harness: "muse" }),
+    ];
+    const queued = task(1, "lined", null, { routed: { role: "video", tier: "standard", asked: null } });
+    const page = drawn(<BoardPage bridge={bridge} board={board(team, [queued])} actions={actions()} />);
+    expect(texts(page, ".group-name")).toEqual(["Image designers", "Video designers"]);
+    expect(texts(page, "tbody[data-group='video'] .row-name")).toEqual(["Standard video designers queue", "@v1", "@v2"]);
+    expect(texts(page, "tbody[data-group='video'] tr.shared-queue .card-number")).toEqual(["T-1"]);
+  });
+
   it("holds Architects and members hired as Advisors in one Architects / Advisors band, with tasks routed by either word in its lines", () => {
     const team = [
       chief(),
@@ -381,12 +394,14 @@ describe("a terminal's card", () => {
     expect(text(page.querySelector(".terminal-meta"))).toBe("Claude Code · opus");
   });
 
-  it("gives an image designer direct input with no switch on it and a Hide button when revealed", () => {
-    const page = card(member("d1", { role: "designer", tier: "standard" }));
-    expect(text(page.querySelector(".terminal-name"))).toBe("@d1");
+  it.each([
+    ["designer", "d1", "codex"],
+    ["video", "v1", "muse"],
+  ] as const)("gives a %s terminal direct input with no switch and a Hide button when revealed", (role, name, harness) => {
+    const page = card(member(name, { role, harness, tier: "standard" }));
+    expect(text(page.querySelector(`.terminal-card[data-role='${role}'] .terminal-name`))).toBe(`@${name}`);
     expect(page.querySelector("[role='switch']")).toBeNull();
-    expect(page.querySelector(".terminal-head .icon-button")?.getAttribute("aria-label")).toBe("Hide @d1's terminal");
-    expect(page.querySelector(".terminal-card")?.getAttribute("data-role")).toBe("designer");
+    expect(page.querySelector(".terminal-head .icon-button")?.getAttribute("aria-label")).toBe(`Hide @${name}'s terminal`);
   });
 
   it("shows two Counsels in CounselColumn one at a time, by tab, with both terminals there", () => {
@@ -647,13 +662,13 @@ describe("a project's menu and its dialogs", () => {
     expect(empty.querySelector("input")?.getAttribute("value")).toBe("");
   });
 
-  it("shows Chief + Counsels in Leadership and all six taking roles in one Team slots table in Project settings", () => {
+  it("shows Chief + Counsels in Leadership and all seven taking roles in one Team slots table in Project settings", () => {
     const members = [member("w1", { args: ["-a", "never"] }), chief(), member("d1", { role: "designer", tier: "standard" }), member("w2", { harness: "pi", model: null, tier: "complex" })];
     const page = drawn(<ProjectSettingsDialog bridge={bridge} board={board(members)} onChanged={nothing} onClose={nothing} />);
     expect(page.querySelector("dialog.dialog-wide")).not.toBeNull();
     expect(text(page.querySelector("h2"))).toBe("Project settings");
     expect(texts(page, "legend")).toEqual(["Leadership", "Team slots"]);
-    // Only Chief and Counsels live in Leadership; all six taking roles live in the one tier table.
+    // Only Chief and Counsels live in Leadership; all seven taking roles live in the one tier table.
     expect([...page.querySelectorAll(".leader-card")].map((one) => one.getAttribute("data-member"))).toEqual(["chief"]);
     expect(page.querySelector(".leader-card[data-role='chief'] .slot-fire")).toBeNull();
     expect(page.querySelector(".slot-band, [data-role='lead'], table.slots [colspan='4']")).toBeNull();
@@ -666,6 +681,7 @@ describe("a project's menu and its dialogs", () => {
       "reviewer",
       "tester",
       "designer",
+      "video",
     ]);
     expect(page.querySelector("td[aria-label='the standard image designer slot'] .slot-card[data-member='d1']")).not.toBeNull();
     expect(texts(page, "td[aria-label='the standard worker slot'] .slot-card .member-meta")).toEqual(["Codex · small · args: -a never", "ready"]);
@@ -687,7 +703,7 @@ describe("a project's menu and its dialogs", () => {
     expect(texts(counsels(5), ".leader-empty button")).toEqual(["Add Consensus Coordinator"]);
   });
 
-  it("asks for a new project's folder, mandatory Chief + optional Counsels, and all six taking roles below", () => {
+  it("asks for a new project's folder, mandatory Chief + optional Counsels, and all seven taking roles below", () => {
     const page = drawn(<NewProjectDialog bridge={bridge} onStarted={nothing} onClose={nothing} />);
     expect(page.querySelector("dialog.dialog-wide")).not.toBeNull();
     expect(text(page.querySelector("h2"))).toBe("New project");
@@ -698,7 +714,7 @@ describe("a project's menu and its dialogs", () => {
     // Mandatory Chief cannot be removed; Counsel empty well offers Hire Counsel (0/5).
     expect(page.querySelector(".leader-card[data-role='chief'] .slot-fire")).toBeNull();
     expect(texts(page, ".leader-empty button")).toEqual(["Hire Counsel", "Add Consensus Coordinator"]);
-    // Team slots open in one uniform 6-role × 4-tier table, with zero tier-less bands.
+    // Team slots open in one uniform 7-role × 4-tier table, with zero tier-less bands.
     expect(page.querySelector(".slot-band, [data-role='lead'], table.slots [colspan='4']")).toBeNull();
     expect([...page.querySelectorAll(".slot-grid > *")].map((one) => one.getAttribute("data-role") ?? one.className)).toEqual(["slots-scroll"]);
     expect(texts(page, "table.slots thead th")).toEqual(["Role", "critical", "complex", "standard", "light"]);
@@ -709,6 +725,7 @@ describe("a project's menu and its dialogs", () => {
       "reviewer",
       "tester",
       "designer",
+      "video",
     ]);
     expect(texts(page, "td[aria-label='the standard image designer slot'] button")).toEqual(["Hire"]);
     expect([...page.querySelectorAll("button")].some((one) => one.textContent === "Add a worker" || one.textContent === "Suggest a team")).toBe(false);
@@ -727,6 +744,7 @@ describe("a project's menu and its dialogs", () => {
       "reviewer: reviews finished work and reports numbered findings",
       "tester: runs checks and writes requested tests",
       "image designer: generates and iterates on images and visual assets",
+      "video designer: generates and iterates on videos and motion assets",
     ]);
     const tier = page.querySelector<HTMLSelectElement>("select[aria-label='Tier of worker 1']");
     expect(tier?.hasAttribute("required")).toBe(true);
@@ -741,8 +759,8 @@ describe("a project's menu and its dialogs", () => {
 
   it("marks a harness that is not found on this computer, and shows one the host does not list as it is", () => {
     const harnesses = [
-      { id: "claude", displayName: "Claude Code", installed: true, supportsMcp: true, canGenerateImages: false },
-      { id: "devin", displayName: "Devin", installed: false, supportsMcp: false, canGenerateImages: false },
+      { id: "claude", displayName: "Claude Code", installed: true, supportsMcp: true, canGenerateImages: false, canGenerateVideos: false },
+      { id: "devin", displayName: "Devin", installed: false, supportsMcp: false, canGenerateImages: false, canGenerateVideos: false },
     ];
     const page = drawn(<MemberFields draft={{ name: "w1", harness: "gone", model: "", effort: "", read: null, args: [], role: "worker", tier: "" }} harnesses={harnesses} models={{ reads: {}, refresh: nothing }} onChange={nothing} about="w1" />);
     expect(texts(page, "select[aria-label='Harness for w1'] option")).toEqual(["Claude Code", "Devin (not found on this computer)", "gone (not found on this computer)"]);

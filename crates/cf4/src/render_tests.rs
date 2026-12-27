@@ -1797,15 +1797,22 @@ fn the_global_rules_are_shown_block_by_block_with_their_size() {
         "No global rules set on this host (a block holds at most 2500 bytes).\n\
              Set one with: cf4 rules set <all|role> \"<text>\"\n"
     );
-    let some =
-        rules_view("Be brief.", &[(MemberRole::Worker, "Write tests first."), (MemberRole::Designer, "PNG only — é")]);
+    let some = rules_view(
+        "Be brief.",
+        &[
+            (MemberRole::Worker, "Write tests first."),
+            (MemberRole::Designer, "PNG only — é"),
+            (MemberRole::Video, "MP4 only."),
+        ],
+    );
     let every = global_rules(&some, None);
     assert_eq!(
         every,
         "Global rules on this host: each team member of every project reads the block for all roles and its \
              role's with its role brief (a block holds at most 2500 bytes; keep secrets and tokens out).\n\
              \nall (every role) · 9 bytes\nBe brief.\n\nworker · 18 bytes\nWrite tests first.\n\n\
-             designer (image designer) · 15 bytes\nPNG only — é\n"
+             designer (image designer) · 15 bytes\nPNG only — é\n\n\
+             video (video designer) · 9 bytes\nMP4 only.\n"
     );
     // The host's reply to a read is shown so too.
     let read = BoardReply::GlobalRules { settings: some.clone(), notified: Vec::new() };

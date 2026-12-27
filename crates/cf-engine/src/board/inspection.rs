@@ -78,7 +78,8 @@ pub const fn reads_diagnostics(role: Option<MemberRole>) -> bool {
             | MemberRole::Advisor
             | MemberRole::Reviewer
             | MemberRole::Tester
-            | MemberRole::Designer,
+            | MemberRole::Designer
+            | MemberRole::Video,
         ) => false,
     }
 }

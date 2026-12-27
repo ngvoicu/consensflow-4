@@ -41,17 +41,21 @@ export function useHarnesses(bridge: Bridge): { harnesses: HarnessView[] | null;
   return { harnesses, problem };
 }
 
-/** The desktop bridge defaults missing alpha.54 capability flags to false. */
-function imageHarnesses(known: HarnessView[]): HarnessView[] {
+type Media = "image" | "video";
+
+function mediaHarnesses(known: HarnessView[], media: Media): HarnessView[] {
+  if (media === "video") return known.filter((one) => one.canGenerateVideos === true);
+  // Only images have a legacy fallback. The desktop bridge defaults missing alpha.54 flags to false.
   const marked = known.filter((one) => one.canGenerateImages);
   return marked.length > 0 ? marked : known.filter((one) => one.id === "codex" || one.id === "agy");
 }
 
-function imageHarnessNote(offered: HarnessView[]): string {
-  if (offered.length === 0) return "No harness on this host generates images.";
+function mediaHarnessNote(media: Media, offered: HarnessView[]): string {
+  if (offered.length === 0) return `No harness on this host generates ${media}s.`;
   const names = offered.map((one) => harnessName(one.id, offered));
   const choices = new Intl.ListFormat("en-GB", { type: "disjunction" }).format(names);
-  return `An image designer needs a harness that generates images itself: choose ${choices}.`;
+  const role = media === "image" ? "An image designer" : "A video designer";
+  return `${role} needs a harness that generates ${media}s itself: choose ${choices}.`;
 }
 
 /** Calls `onReset` whenever the dialog's target host changes (ignoring brief disconnects on the same host). */
@@ -100,7 +104,7 @@ export function MemberFields({
   about,
   fresh = true,
   harnessLocked = false,
-  imageOnly = false,
+  mediaOnly,
   allowSessionId = false,
   sessionSubmitCount = 0,
   onSwitch,
@@ -114,8 +118,8 @@ export function MemberFields({
   fresh?: boolean;
   /** A Chief or Counsel being changed: another harness is a Switch, not a change. */
   harnessLocked?: boolean;
-  /** An Image Designer: offered only the harnesses that generate images. */
-  imageOnly?: boolean;
+  /** Media designers need a harness that generates their medium itself. */
+  mediaOnly?: Media | undefined;
   /** Shows the optional Session ID input for continuing an existing session in place (New Project Chief/Counsel and Hire Counsel only). */
   allowSessionId?: boolean;
   /** Incremented by the parent form when a submit attempt hits a Session ID syntax error. */
@@ -134,11 +138,13 @@ export function MemberFields({
   const ownKept = own !== null && own.model === "" && own.harness === draft.harness && draft.model === "";
   // What checking the pick against a list read again changed, said beside it.
   const [changed, setChanged] = useState<string | null>(null);
-  const offered = imageOnly ? imageHarnesses(known) : known;
+  const offered = mediaOnly ? mediaHarnesses(known, mediaOnly) : known;
   // A member on a harness not offered is still shown as it is.
   const unoffered = draft.harness !== "" && !offered.some((one) => one.id === draft.harness);
-  const cannotDraw = unoffered && known.some((one) => one.id === draft.harness);
-  const needsImages = imageOnly && harnesses !== null && (unoffered || offered.length === 0);
+  const cannotGenerate = unoffered && mediaOnly && known.some((one) => one.id === draft.harness);
+  const mediaNote = mediaOnly && harnesses !== null && (unoffered || offered.length === 0)
+    ? mediaHarnessNote(mediaOnly, offered)
+    : null;
   const read = draft.harness === "" ? undefined : models.reads[draft.harness];
   const reading = draft.harness !== "" && (!read || read.state === "reading");
   const listing = read?.state === "read" ? read.listing : null;
@@ -149,6 +155,7 @@ export function MemberFields({
   const [filter, setFilter] = useState("");
   const modelSelect = useRef<HTMLSelectElement>(null);
   const idPrefix = useId();
+  const mediaNoteId = mediaNote ? `${idPrefix}-needs-${mediaOnly}s` : undefined;
   const [showSessionError, setShowSessionError] = useState(false);
   const [dismissedSubmitCount, setDismissedSubmitCount] = useState(0);
   const submitCountRef = useRef(sessionSubmitCount);
@@ -242,7 +249,7 @@ export function MemberFields({
           Harness
           <select
             aria-label={`Harness for ${about}`}
-            aria-describedby={needsImages ? `${idPrefix}-needs-images` : undefined}
+            aria-describedby={mediaNoteId}
             value={draft.harness}
             onChange={(event) => {
               setChanged(null);
@@ -270,15 +277,15 @@ export function MemberFields({
             ))}
             {unoffered ? (
               <option value={draft.harness}>
-                {harnessName(draft.harness, known)} ({cannotDraw ? "cannot generate images here" : "not found on this computer"})
+                {harnessName(draft.harness, known)} ({cannotGenerate ? `cannot generate ${mediaOnly}s here` : "not found on this computer"})
               </option>
             ) : null}
           </select>
         </label>
       )}
-      {needsImages ? (
-        <p id={`${idPrefix}-needs-images`} className="dialog-note model-read">
-          {imageHarnessNote(offered)}
+      {mediaNote ? (
+        <p id={mediaNoteId} className="dialog-note model-read">
+          {mediaNote}
         </p>
       ) : null}
       {filterable ? (

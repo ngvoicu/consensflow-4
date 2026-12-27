@@ -7,7 +7,7 @@
 //!    `CreateProcess`'s 32,767 characters, and role-appropriate MCP tools.
 //! 2. Exercises the Chief and all taking roles on a live stand-in board (`chief`, `worker`,
 //!    `frontend`, `architect` — the Architect / Advisor, one of them named `@advisor` —,
-//!    `reviewer`, `tester`, `designer`) including
+//!    `reviewer`, `tester`, `designer`, `video`) including
 //!    1-session-per-slot FIFO queuing, `--after`, `ask`/`answer`, `rework`, `task_finish`,
 //!    and worker `cf4 history`.
 
@@ -269,6 +269,7 @@ fn chief_and_taking_roles_exercise_fifo_after_ask_rework_and_worker_history() {
         ("rev1", "reviewer", "standard"),
         ("tst1", "tester", "standard"),
         ("des1", "designer", "complex"),
+        ("v1", "video", "standard"),
     ];
     for (handle, role, tier) in &other_roles {
         let step = format!("cf4 inbox && cf4 task finish '{handle} verified'");

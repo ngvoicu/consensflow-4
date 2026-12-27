@@ -43,7 +43,7 @@ pub fn sh_meta(id: &'static str, supports_mcp: bool) -> HarnessMeta {
         id,
         display_name: id,
         program: "sh",
-        capabilities: HarnessCapabilities { can_generate_images: true, supports_mcp },
+        capabilities: HarnessCapabilities { can_generate_images: true, can_generate_videos: true, supports_mcp },
         install: InstallPaths::default(),
         asks_folder_trust: false,
         login_args: &[],

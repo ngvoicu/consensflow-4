@@ -266,13 +266,17 @@ pub fn scripted_models(text: &str, at: i64) -> Result<cf_proto::ModelListing, St
     Ok(cf_proto::ModelListing::read(models, at, "sh -c printf"))
 }
 
-/// What a stand-in says of itself: a team member in any role may run on it, an Image Designer too.
+/// All stand-ins can draw images. Only `scripted` can also take video tasks.
 fn standin_meta(id: &'static str, program: &'static str) -> cf_harness::HarnessMeta {
     cf_harness::HarnessMeta {
         id,
         display_name: id,
         program,
-        capabilities: cf_harness::HarnessCapabilities { can_generate_images: true, ..Default::default() },
+        capabilities: cf_harness::HarnessCapabilities {
+            can_generate_images: true,
+            can_generate_videos: id == "scripted",
+            ..Default::default()
+        },
         install: cf_harness::InstallPaths::default(),
         asks_folder_trust: false,
         login_args: &[],

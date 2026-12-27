@@ -104,6 +104,7 @@ impl BriefRole {
                 MemberRole::Reviewer => include_str!("../../roles/reviewer.md"),
                 MemberRole::Tester => include_str!("../../roles/tester.md"),
                 MemberRole::Designer => include_str!("../../roles/designer.md"),
+                MemberRole::Video => include_str!("../../roles/video.md"),
             },
         }
     }
@@ -255,6 +256,7 @@ fn role_description(role: MemberRole) -> &'static str {
         MemberRole::Reviewer => "Reviewer — Independent code and spec review.",
         MemberRole::Tester => "Tester — Integration, regression and verification.",
         MemberRole::Designer => "Image Designer — Native image generation from briefs and references.",
+        MemberRole::Video => "Video Designer — Native video generation from briefs and references.",
         MemberRole::Chief | MemberRole::Counsel => "",
     }
 }

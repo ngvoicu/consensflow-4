@@ -30,7 +30,7 @@ const nova: ModelChoice = { id: "nova", provider: "openai", label: "Nova", effor
 /** A read of Pi's models: what it lists, or why it could not be read. */
 type Listed = ModelChoice[] | { failed: string };
 
-const PI: HarnessView = { id: "pi", displayName: "Pi", installed: true, supportsMcp: true, canGenerateImages: false };
+const PI: HarnessView = { id: "pi", displayName: "Pi", installed: true, supportsMcp: true, canGenerateImages: false, canGenerateVideos: false };
 
 /**
  * A host whose Pi lists `lists[n]` on its n-th read (the last again after them), each read
@@ -495,7 +495,7 @@ describe("Switch: the Chief or Counsel, to another harness or model", () => {
   });
 
   it("is a switch onto another harness, given that harness's default model", async () => {
-    const other: HarnessView = { id: "codex", displayName: "Codex", installed: true, supportsMcp: true, canGenerateImages: true };
+    const other: HarnessView = { id: "codex", displayName: "Codex", installed: true, supportsMcp: true, canGenerateImages: true, canGenerateVideos: false };
     const pi = host([[luna, fable]], { harnesses: [PI, other] });
     const at = await page(() => <SwitchDialog bridge={pi.bridge} project="p" member={counsel} onSaid={() => undefined} onClose={() => undefined} />);
     expect(submit(at)?.textContent).toBe("New session");
@@ -772,8 +772,12 @@ describe("Switch: the Chief or Counsel, to another harness or model", () => {
   });
 });
 
-describe("the image designer is offered the harnesses that generate images, with the model, effort and tier pickers of every other taking role", () => {
-  const harness = (id: string, displayName: string, installed = true): HarnessView => ({ id, displayName, installed, supportsMcp: true, canGenerateImages: id === "codex" || id === "agy" || id === "muse" });
+describe("media designers choose a capable harness and use the same model, effort and tier pickers as other taking roles", () => {
+  const harness = (id: string, displayName: string, installed = true): HarnessView => ({
+    id, displayName, installed, supportsMcp: true,
+    canGenerateImages: id === "codex" || id === "agy" || id === "muse",
+    canGenerateVideos: id === "muse",
+  });
   const allHarnesses = [
     PI,
     harness("claude", "Claude Code"),
@@ -811,6 +815,56 @@ describe("the image designer is offered the harnesses that generate images, with
     terminals: [],
     tier: "standard",
   };
+
+  it.each([
+    { source: "missing flags", harnesses: allHarnesses.map(({ canGenerateVideos: _, ...one }) => one as HarnessView) },
+    { source: "all false flags", harnesses: allHarnesses.map((one) => ({ ...one, canGenerateVideos: false })) },
+  ])("explains the empty video picker after loading $source, even with Codex, Muse and Antigravity present", async ({ harnesses }) => {
+    const { bridge, answerHarnesses } = host([[luna]], { harnesses, harnessesHeld: true });
+    const at = await page(() => <ProjectSettingsDialog bridge={bridge} board={board([])} onChanged={() => undefined} onClose={() => undefined} />);
+    await act(async () => button(at, "Hire standard video designer").click());
+    const note = "No harness on this host generates videos.";
+    const label = "Harness for the new team member";
+    expect(at.textContent).not.toContain(note);
+    expect(field(at, label).hasAttribute("aria-describedby")).toBe(false);
+    await answerHarnesses();
+    expect(options(at, label)).toEqual([["", "choose one"]]);
+    expect(document.getElementById(field(at, label).getAttribute("aria-describedby") ?? "")?.textContent).toBe(note);
+  });
+
+  it("keeps an existing video designer on Codex visible and editable until moved to Muse Code", async () => {
+    const v1: MemberView = { ...d1, name: "v1", role: "video", args: [] };
+    const { bridge, calls } = host([[luna, fable]], { harnesses: allHarnesses });
+    const at = await page(() => <ProjectSettingsDialog bridge={bridge} board={board([v1])} onChanged={() => undefined} onClose={() => undefined} />);
+    await act(async () => button(at, "Edit v1").click());
+    const select = field(at, "Harness for v1");
+    expect(select.value).toBe("codex");
+    expect(options(at, "Harness for v1")).toEqual([
+      ["muse", "Muse Code"],
+      ["codex", "Codex (cannot generate videos here)"],
+    ]);
+    expect(document.getElementById(select.getAttribute("aria-describedby") ?? "")?.textContent).toBe(
+      "A video designer needs a harness that generates videos itself: choose Muse Code.",
+    );
+    expect(value(at, "Tier of v1")).toBe("standard");
+    set(select, "muse");
+    expect(options(at, "Harness for v1")).toEqual([["muse", "Muse Code"]]);
+    expect(select.hasAttribute("aria-describedby")).toBe(false);
+    set(field(at, "Model for v1"), "anthropic/fable");
+    set(field(at, "Effort for v1"), "high");
+    await send(at);
+    expect(sent(calls, "memberChange")).toMatchObject([{ name: "v1", harness: "muse", model: "anthropic/fable", effort: "high" }]);
+  });
+
+  it("lists every video-capable harness by its host display name, independent of image support", async () => {
+    const another = { ...harness("studio", "Studio"), canGenerateVideos: true };
+    const { bridge } = host([[luna]], { harnesses: [...allHarnesses, another] });
+    const v1: MemberView = { ...d1, name: "v1", role: "video", args: [] };
+    const at = await page(() => <ProjectSettingsDialog bridge={bridge} board={board([v1])} onChanged={() => undefined} onClose={() => undefined} />);
+    await act(async () => button(at, "Edit v1").click());
+    expect(options(at, "Harness for v1").map(([id]) => id)).toEqual(["muse", "studio", "codex"]);
+    expect(at.textContent).toContain("A video designer needs a harness that generates videos itself: choose Muse Code or Studio.");
+  });
 
   it("offers only image harnesses in New project, with model, effort, refresh and tier, waiting on model reads like Worker", async () => {
     const pi = host([[luna, fable]], { held: true, harnesses: allHarnesses });

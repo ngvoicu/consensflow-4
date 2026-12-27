@@ -20,7 +20,7 @@ export { COUNSEL_CAP, isCoordinator, outlivesTasks, slotCap, takesTasks } from "
  * (`effectiveRole`), shown under its name and never offered by its own.
  */
 export type TakingRole = Exclude<SelectableMemberRole, "chief" | "counsel">;
-/** Every role configured inside `SlotGrid` (all six taking roles). */
+/** Every role configured inside `SlotGrid` (all seven taking roles). */
 export type SlotRole = TakingRole;
 
 /** A role as it is said: one member in running words, its members as a heading, and what it does. */
@@ -44,6 +44,7 @@ export const TAKING_ROLES: Array<RoleWords<TakingRole>> = [
   { role: "reviewer", name: "reviewer", group: "Reviewers", does: "reviews finished work and reports numbered findings" },
   { role: "tester", name: "tester", group: "Testers", does: "runs checks and writes requested tests" },
   { role: "designer", name: "image designer", group: "Image designers", does: "generates and iterates on images and visual assets" },
+  { role: "video", name: "video designer", group: "Video designers", does: "generates and iterates on videos and motion assets" },
 ];
 export const SLOT_ROLES: Array<RoleWords<SlotRole>> = TAKING_ROLES;
 
@@ -543,6 +544,7 @@ export const NAME_PREFIX: Record<SlotRole, string> = {
   reviewer: "r",
   tester: "t",
   designer: "d",
+  video: "v",
 };
 
 const MEMBER_NAME_MAX = 32;

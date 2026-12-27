@@ -61,12 +61,14 @@ pub enum MemberRole {
     Tester,
     /// The image designer uses native image generation to draw the requested image.
     Designer,
+    /// The video designer uses native video generation to create the requested video.
+    Video,
 }
 
 impl MemberRole {
-    /// The eight currently selectable member roles, in canonical display order (`Advisor` is
+    /// The currently selectable member roles, in canonical display order (`Advisor` is
     /// retired as a selectable input and projected onto `Architect`).
-    pub const ALL: [MemberRole; 8] = [
+    pub const ALL: [MemberRole; 9] = [
         Self::Chief,
         Self::Counsel,
         Self::Worker,
@@ -75,11 +77,12 @@ impl MemberRole {
         Self::Reviewer,
         Self::Tester,
         Self::Designer,
+        Self::Video,
     ];
 
-    /// All nine known stored role words (including legacy [`MemberRole::Advisor`]) for ledger
+    /// All known stored role words (including legacy [`MemberRole::Advisor`]) for ledger
     /// decoding, historical receipts, raw global rules, and authenticated launch contexts.
-    pub const STORED_ALL: [MemberRole; 9] = [
+    pub const STORED_ALL: [MemberRole; 10] = [
         Self::Chief,
         Self::Counsel,
         Self::Worker,
@@ -89,11 +92,12 @@ impl MemberRole {
         Self::Reviewer,
         Self::Tester,
         Self::Designer,
+        Self::Video,
     ];
 
-    /// The six selectable roles that take tasks from the Chief, in the team's order.
-    pub const TAKING: [MemberRole; 6] =
-        [Self::Worker, Self::Frontend, Self::Architect, Self::Reviewer, Self::Tester, Self::Designer];
+    /// The selectable roles that take tasks from the Chief, in the team's order.
+    pub const TAKING: [MemberRole; 7] =
+        [Self::Worker, Self::Frontend, Self::Architect, Self::Reviewer, Self::Tester, Self::Designer, Self::Video];
 
     /// Only the Chief coordinates tasks.
     pub const fn coordinates(self) -> bool {
@@ -121,7 +125,7 @@ impl MemberRole {
     }
 
     /// The role as it is written: `chief`, `counsel`, `worker`, `frontend`, `architect`,
-    /// `advisor`, `reviewer`, `tester`, `designer`.
+    /// `advisor`, `reviewer`, `tester`, `designer`, `video`.
     pub const fn word(self) -> &'static str {
         match self {
             Self::Chief => "chief",
@@ -133,6 +137,7 @@ impl MemberRole {
             Self::Reviewer => "reviewer",
             Self::Tester => "tester",
             Self::Designer => "designer",
+            Self::Video => "video",
         }
     }
 
@@ -147,7 +152,8 @@ impl MemberRole {
             | Self::Advisor
             | Self::Reviewer
             | Self::Tester
-            | Self::Designer => 5,
+            | Self::Designer
+            | Self::Video => 5,
         }
     }
 
@@ -170,12 +176,13 @@ impl MemberRole {
         match self {
             Self::Frontend => "frontend designer",
             Self::Designer => "image designer",
+            Self::Video => "video designer",
             other => other.word(),
         }
     }
 
     /// The words of the roles that take tasks, as a list a refusal says: "worker, frontend,
-    /// …, tester or designer".
+    /// …, designer or video".
     pub fn taking_words() -> String {
         let words: Vec<&str> = Self::TAKING.iter().map(|role| role.word()).collect();
         match words.split_last() {
@@ -184,13 +191,13 @@ impl MemberRole {
         }
     }
 
-    /// The selectable role a word names (the eight roles in [`MemberRole::ALL`]; excludes legacy
+    /// The selectable role a word names (the roles in [`MemberRole::ALL`]; excludes legacy
     /// `advisor`).
     pub fn from_word(word: &str) -> Option<Self> {
         Self::ALL.into_iter().find(|role| role.word() == word)
     }
 
-    /// Any known stored role word (all nine roles in [`MemberRole::STORED_ALL`], including legacy
+    /// Any known stored role word (all roles in [`MemberRole::STORED_ALL`], including legacy
     /// `advisor`) for ledger decoding, historical receipts, raw global rules, and authenticated
     /// launch contexts.
     pub fn from_stored_word(word: &str) -> Option<Self> {
@@ -573,6 +580,9 @@ pub struct HarnessView {
     /// Whether it draws with an image generation of its own: an Image Designer runs on no other.
     #[serde(default)]
     pub can_generate_images: bool,
+    /// Whether this harness supports native video generation for the Video Designer.
+    #[serde(default)]
+    pub can_generate_videos: bool,
     /// Detected harness CLI version string, when quickly available (`RM-08`).
     #[serde(default)]
     #[ts(optional)]
@@ -2595,7 +2605,7 @@ pub(crate) mod tests {
     }
 
     /// `apps/ui/src/app/roles.ts` mirrors `MemberRole`'s capability methods line-for-line for all
-    /// stored roles, and lists the exact eight selectable roles in `SELECTABLE_ROLES`.
+    /// stored roles, and lists the exact selectable roles in `SELECTABLE_ROLES`.
     #[test]
     fn windows_role_table_matches_rust_capabilities() {
         let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../apps/ui/src/app/roles.ts");
@@ -2633,9 +2643,9 @@ pub(crate) mod tests {
 
     #[test]
     fn member_role_parsing_projection_and_capabilities() {
-        assert_eq!(MemberRole::ALL.len(), 8);
-        assert_eq!(MemberRole::STORED_ALL.len(), 9);
-        assert_eq!(MemberRole::TAKING.len(), 6);
+        assert_eq!(MemberRole::ALL.len(), 9);
+        assert_eq!(MemberRole::STORED_ALL.len(), 10);
+        assert_eq!(MemberRole::TAKING.len(), 7);
         assert!(!MemberRole::ALL.contains(&MemberRole::Advisor));
         assert!(!MemberRole::TAKING.contains(&MemberRole::Advisor));
         assert!(MemberRole::STORED_ALL.contains(&MemberRole::Advisor));
@@ -3381,27 +3391,30 @@ pub(crate) mod tests {
         assert_eq!(back.revision, None);
     }
 
-    /// Whether a harness generates images goes over the wire; an older host says nothing of it, and none
-    /// is taken to.
     #[test]
-    fn a_harness_that_generates_images_says_so_and_one_from_an_older_host_does_not() {
-        let codex = HarnessView {
-            id: "codex".to_owned(),
-            display_name: "Codex".to_owned(),
+    fn native_generation_capabilities_default_to_false_for_older_hosts() {
+        let muse = HarnessView {
+            id: "muse".to_owned(),
+            display_name: "Muse Code".to_owned(),
             installed: true,
             supports_mcp: true,
             can_generate_images: true,
+            can_generate_videos: true,
             version: None,
             readiness: None,
             detail: None,
         };
-        let mut value = serde_json::to_value(&codex).unwrap();
+        let mut value = serde_json::to_value(&muse).unwrap();
         assert_eq!(value["canGenerateImages"], serde_json::json!(true));
-        assert_eq!(serde_json::from_value::<HarnessView>(value.clone()).unwrap(), codex);
+        assert_eq!(value["canGenerateVideos"], serde_json::json!(true));
+        assert_eq!(serde_json::from_value::<HarnessView>(value.clone()).unwrap(), muse);
 
+        value.as_object_mut().unwrap().remove("canGenerateVideos");
+        let older = serde_json::from_value::<HarnessView>(value.clone()).unwrap();
+        assert_eq!(older, HarnessView { can_generate_videos: false, ..muse });
         value.as_object_mut().unwrap().remove("canGenerateImages");
-        let older = serde_json::from_value::<HarnessView>(value).unwrap();
-        assert_eq!(older, HarnessView { can_generate_images: false, ..codex });
+        let oldest = serde_json::from_value::<HarnessView>(value).unwrap();
+        assert_eq!(oldest, HarnessView { can_generate_images: false, ..older });
     }
 
     /// A project's being archived is additive under protocol 22: left off the wire when it is not,
@@ -4183,7 +4196,7 @@ pub(crate) mod tests {
     fn continue_session_id_is_optional_on_the_wire() {
         use serde_json::{from_value, json, to_value};
 
-        assert_eq!((crate::MIN_PROTOCOL_VERSION, crate::PROTOCOL_VERSION), (31, 31));
+        assert_eq!((crate::MIN_PROTOCOL_VERSION, crate::PROTOCOL_VERSION), (32, 32));
         assert_eq!(crate::CONTINUE_SESSION_ID_CAPABILITY, "continue-session-id");
         let start = json!({"call":"projectStart","dir":"/work","name":null,"members":[]});
         let hire = json!({"call":"memberAdd","name":"peer","role":"counsel","tier":null,

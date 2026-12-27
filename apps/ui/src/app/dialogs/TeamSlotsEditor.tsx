@@ -161,7 +161,7 @@ export type TeamSlotsEditorProps =
     } & SharedGridExtras);
 
 /**
- * Unified 6-role × 4-tier team slot editor composing `SlotGrid` and `SlotMemberForm`.
+ * Unified 7-role × 4-tier team slot editor composing `SlotGrid` and `SlotMemberForm`.
  * Supports both local-draft editing (New Project, Default Team) and live-board mutations
  * (Project Settings) using the same `1..=5` per `(role, tier)` slot model.
  */

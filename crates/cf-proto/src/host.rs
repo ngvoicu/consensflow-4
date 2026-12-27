@@ -131,8 +131,10 @@ use crate::quota::QuotaStatusView;
 // the `BoardCall::Consensus*` calls and `BoardView::consensus`, the person's alone; the
 // `consensus_coordinator` block of `GlobalRules`; and the Default Counsel a new project's form
 // starts with (`BoardCall::DefaultCounselGet` / `DefaultCounselSet`).
-pub const PROTOCOL_VERSION: u32 = 31;
-pub const MIN_PROTOCOL_VERSION: u32 = 31;
+// 32: adds the Video Designer role (`MemberRole::Video`) and `HarnessView::can_generate_videos`.
+// Both peers must agree on the closed `MemberRole` enum.
+pub const PROTOCOL_VERSION: u32 = 32;
+pub const MIN_PROTOCOL_VERSION: u32 = 32;
 /// Only send quota requests to a host advertising this capability.
 pub const QUOTA_THRESHOLDS_CAPABILITY: &str = "quota-thresholds";
 /// Only send `MemberMcpBind` and `MemberMcpReady` to a host advertising this capability.
@@ -847,13 +849,13 @@ mod tests {
     }
 
     #[test]
-    fn protocol_31_refuses_a_30_peer_either_way() {
-        assert_eq!((MIN_PROTOCOL_VERSION, PROTOCOL_VERSION), (31, 31));
-        assert_eq!(negotiate_protocol(30, 30, MIN_PROTOCOL_VERSION, PROTOCOL_VERSION), None, "30 client, 31 host");
-        assert_eq!(negotiate_protocol(MIN_PROTOCOL_VERSION, PROTOCOL_VERSION, 30, 30), None, "31 client, 30 host");
+    fn protocol_32_refuses_a_31_peer_either_way() {
+        assert_eq!((MIN_PROTOCOL_VERSION, PROTOCOL_VERSION), (32, 32));
+        assert_eq!(negotiate_protocol(31, 31, MIN_PROTOCOL_VERSION, PROTOCOL_VERSION), None, "31 client, 32 host");
+        assert_eq!(negotiate_protocol(MIN_PROTOCOL_VERSION, PROTOCOL_VERSION, 31, 31), None, "32 client, 31 host");
         assert_eq!(
             negotiate_protocol(MIN_PROTOCOL_VERSION, PROTOCOL_VERSION, MIN_PROTOCOL_VERSION, PROTOCOL_VERSION),
-            Some(31)
+            Some(32)
         );
         assert_eq!(HostErrorCode::ProtocolMismatch.as_str(), "protocol-mismatch");
         assert_eq!(serde_json::to_value(HostErrorCode::ProtocolMismatch).unwrap(), "protocol-mismatch");
@@ -956,15 +958,15 @@ mod tests {
     fn member_mcp_wire_round_trips() {
         use serde_json::{from_value, json, to_value};
 
-        // A v31 Hello that names no capabilities negotiates, but grants no member MCP capability.
-        assert_eq!((MIN_PROTOCOL_VERSION, PROTOCOL_VERSION), (31, 31));
+        // A v32 Hello that names no capabilities negotiates, but grants no member MCP capability.
+        assert_eq!((MIN_PROTOCOL_VERSION, PROTOCOL_VERSION), (32, 32));
         assert_eq!(MEMBER_MCP_CAPABILITY, "member-mcp");
-        let hello = json!({"kind":"hello", "protocol_version":31, "host_version":"4", "host_pid":1});
+        let hello = json!({"kind":"hello", "protocol_version":32, "host_version":"4", "host_pid":1});
         assert!(matches!(
             from_value::<HostResponse>(hello).unwrap(),
             HostResponse::Hello { min_protocol, max_protocol, capabilities, .. }
                 if capabilities.is_empty()
-                    && negotiate_protocol(MIN_PROTOCOL_VERSION, PROTOCOL_VERSION, min_protocol, max_protocol) == Some(31)
+                    && negotiate_protocol(MIN_PROTOCOL_VERSION, PROTOCOL_VERSION, min_protocol, max_protocol) == Some(32)
         ));
 
         let empty = HostRequest::MemberMcpBind { member: None, role: None, prior: None };
@@ -1060,7 +1062,7 @@ mod tests {
         use crate::desktop::DesktopReadinessView;
         use crate::lease::{DesktopLeaseSnapshot, DesktopLeaseState};
 
-        assert_eq!((MIN_PROTOCOL_VERSION, PROTOCOL_VERSION), (31, 31));
+        assert_eq!((MIN_PROTOCOL_VERSION, PROTOCOL_VERSION), (32, 32));
         assert_eq!(HOST_CAPABILITIES_CAPABILITY, "host-capabilities");
         assert_eq!(BROWSER_USE_CAPABILITY, "browser-use");
         assert_eq!(NATIVE_SPECS_CAPABILITY, "native-specs");

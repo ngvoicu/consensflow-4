@@ -30,7 +30,7 @@ import { type DraftSlot, expandDraftSlots, TeamSlotsEditor } from "./TeamSlotsEd
 
 /**
  * New project dialog: folder, name, Leadership (mandatory Chief, up to `COUNSEL_CAP` Counsels and
- * an optional Consensus Coordinator), and Team slots (`1×–5×` per role and tier across all six
+ * an optional Consensus Coordinator), and Team slots (`1×–5×` per role and tier across all seven
  * task-taking roles). It starts filled in from the host's Default Team and Default Counsel, each on
  * its own: what the person touched first stays as they left it.
  *

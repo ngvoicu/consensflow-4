@@ -108,6 +108,12 @@ fn cli_and_mcp_catalog_have_full_parity_for_every_operation() {
             vec!["task", "finish", "T-2", "--outcome", "partial", "Core done"],
             json!({ "task_id": "T-2", "result": "Core done", "outcome": "partial" }),
         ),
+        (
+            "task_finish",
+            MemberRole::Video,
+            vec!["task", "finish", "Saved videos/demo.mp4"],
+            json!({ "result": "Saved videos/demo.mp4" }),
+        ),
         ("task_accept", MemberRole::Chief, vec!["task", "accept", "T-1"], json!({ "task_id": "T-1" })),
         (
             "task_accept",
@@ -1499,11 +1505,12 @@ fn task_new_offers_the_selectable_roles_and_refuses_advisor_with_where_it_went()
         let words = task_new["inputSchema"]["properties"]["role"]["enum"].as_array().unwrap().clone();
         let description = task_new["inputSchema"]["properties"]["role"]["description"].as_str().unwrap().to_owned();
         assert!(description.contains("Architect / Advisor is read-only by default"), "{description}");
+        assert!(description.contains("Video generates videos."), "{description}");
         assert!(!description.contains("advisor researches"), "{description}");
         words.iter().map(|word| word.as_str().unwrap().to_owned()).collect()
     };
     let taking: Vec<String> = MemberRole::TAKING.iter().map(|role| role.word().to_owned()).collect();
-    assert_eq!(taking, ["worker", "frontend", "architect", "reviewer", "tester", "designer"]);
+    assert_eq!(taking, ["worker", "frontend", "architect", "reviewer", "tester", "designer", "video"]);
     assert_eq!(offered(MemberRole::Chief), taking);
 
     let asked =

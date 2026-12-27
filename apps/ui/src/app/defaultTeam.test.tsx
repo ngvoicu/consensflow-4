@@ -117,8 +117,9 @@ function createDefaultTeamHost(options?: {
           reply: {
             reply: "harnesses",
             harnesses: [
-              { id: "pi", displayName: "Pi", installed: true, supportsMcp: true, canGenerateImages: false },
-              { id: "codex", displayName: "Codex", installed: true, supportsMcp: true, canGenerateImages: true },
+              { id: "pi", displayName: "Pi", installed: true, supportsMcp: true, canGenerateImages: false, canGenerateVideos: false },
+              { id: "codex", displayName: "Codex", installed: true, supportsMcp: true, canGenerateImages: true, canGenerateVideos: false },
+              { id: "muse", displayName: "Muse Code", installed: true, supportsMcp: true, canGenerateImages: true, canGenerateVideos: true },
             ],
           },
         };
@@ -133,7 +134,10 @@ function createDefaultTeamHost(options?: {
               models:
                 call.harness === "codex"
                   ? [{ id: "gpt-5", label: "GPT-5", efforts: ["medium", "high"], defaultEffort: "high", markedDefault: true }]
-                  : [{ id: "luna", provider: "openai", label: "Luna", efforts: ["low", "high"], defaultEffort: "low", markedDefault: true }],
+                  : [
+                      { id: "luna", provider: "openai", label: "Luna", efforts: ["low", "high"], defaultEffort: "low", markedDefault: true },
+                      { id: "nova", label: "Nova", efforts: ["low", "high"], defaultEffort: "low" },
+                    ],
               readAt: 1,
               freshness: { state: "fresh" },
               how: "mock",
@@ -313,6 +317,27 @@ const cell = (page: HTMLElement, slot: string) => {
 };
 
 describe("Settings → Default team", () => {
+  it("saves the chosen model, effort and count for a video designer slot on Muse Code", async () => {
+    const host = createDefaultTeamHost();
+    const page = await mount(<AppSettingsDialog bridge={host.bridge} hostLabel="Local" host={HOST} initialSection="defaultTeam" onClose={() => undefined} />);
+    const panel = page.querySelector<HTMLElement>("#settings-panel-defaultTeam")!;
+    await press(panel, "Add complex video designer");
+    const harness = field(panel, "Harness for video designer 1");
+    expect([...harness.querySelectorAll("option")].map((one) => one.value)).toEqual(["", "muse"]);
+    await set(harness, "muse");
+    await set(field(panel, "Model for video designer 1"), "nova");
+    await set(field(panel, "Effort for video designer 1"), "high");
+    const counts = panel.querySelectorAll<HTMLButtonElement>('[aria-label="Instances for video designer 1"] .slot-count-btn');
+    await act(async () => counts[1]!.click());
+    expect(page.querySelector("#settings-tab-defaultTeam .settings-tab-flag")?.textContent).toBe("1 unsaved");
+    await press(panel, "Save");
+    const saved = spec({ role: "video", tier: "complex", harness: "muse", model: "nova", effort: "high", read: "tok.muse" });
+    expect(host.calls.filter((call) => call.call === "defaultTeamSet")).toEqual([
+      { call: "defaultTeamSet", expected_revision: null, members: [saved, saved] },
+    ]);
+    expect(page.querySelector("#settings-tab-defaultTeam .settings-tab-flag")).toBeNull();
+  });
+
   it("lazy-loads on first visit, handles first save vs subsequent update, Discard, and atomic blocker refusal without skip-busy copy", async () => {
     const host = createDefaultTeamHost({ initialMembers: null, initialRevision: null });
     const page = await mount(<AppSettingsDialog bridge={host.bridge} hostLabel="Local" host={HOST} onClose={() => undefined} />);
@@ -468,11 +493,11 @@ describe("Image designers in the Default team", () => {
     const panel = page.querySelector<HTMLElement>("#settings-panel-defaultTeam")!;
 
     await press(panel, "Add standard worker");
-    expect([...field(panel, "Harness for worker 1").querySelectorAll("option")].map((one) => one.textContent)).toEqual(["choose one", "Pi", "Codex"]);
+    expect([...field(panel, "Harness for worker 1").querySelectorAll("option")].map((one) => one.textContent)).toEqual(["choose one", "Pi", "Codex", "Muse Code"]);
     await press(panel, "Remove");
 
     await press(panel, "Add light image designer");
-    expect(harnesses(panel)).toEqual(["choose one", "Codex"]);
+    expect(harnesses(panel)).toEqual(["choose one", "Codex", "Muse Code"]);
     await set(field(panel, "Harness for image designer 1"), "codex");
     await set(field(panel, "Effort for image designer 1"), "medium");
     await press(panel, "Save");
@@ -487,10 +512,10 @@ describe("Image designers in the Default team", () => {
     const panel = page.querySelector<HTMLElement>("#settings-panel-defaultTeam")!;
 
     await press(panel, "Edit standard image designer 1");
-    expect(harnesses(panel)).toEqual(["Codex", "Pi (cannot generate images here)"]);
-    expect(words(panel)).toContain("An image designer needs a harness that generates images itself: choose Codex.");
+    expect(harnesses(panel)).toEqual(["Codex", "Muse Code", "Pi (cannot generate images here)"]);
+    expect(words(panel)).toContain("An image designer needs a harness that generates images itself: choose Codex or Muse Code.");
     await set(field(panel, "Harness for image designer 1"), "codex");
-    expect(harnesses(panel)).toEqual(["Codex"]);
+    expect(harnesses(panel)).toEqual(["Codex", "Muse Code"]);
     expect(words(panel)).not.toContain("An image designer needs");
   });
 });
@@ -779,6 +804,28 @@ describe("ProjectSettingsDialog Apply default & atomic membersAdd", () => {
 });
 
 describe("fixtureLink preview support for Default team & atomic membersAdd", () => {
+  it("detects a differing video slot and applies its default without changing other slots", async () => {
+    const link = fixtureLink();
+    const projectBoard = async () => {
+      const result = await ask(link, "pantry", { call: "show" });
+      if (!result.ok || result.reply.reply !== "board") throw new Error("Missing fixture board");
+      return result.reply.board;
+    };
+    const slot = { role: "video", tier: "complex" } as const;
+    const config = { ...slot, harness: "muse", model: "default", effort: "high" };
+    await ask(link, null, { call: "defaultTeamSet", expected_revision: null, members: [spec(config), spec(config)] });
+    const before = await projectBoard();
+    expect(before.defaultTeamDiffering).toContainEqual(slot);
+    const page = await mount(<ProjectSettingsDialog bridge={link} board={before} onChanged={() => undefined} onClose={() => undefined} />);
+    const target = cell(page, "complex video designer");
+    expect(button(target, "Apply default to complex video designer").title).toContain("2× Muse Code · default · high");
+    expect(cell(page, "standard video designer").querySelector(".slot-apply-default")).toBeNull();
+    await press(target, "Apply default to complex video designer");
+    const after = await projectBoard();
+    expect(after.defaultTeamDiffering).toEqual(before.defaultTeamDiffering.filter((one) => one.role !== "video"));
+    expect(after.members.filter((one) => one.role === "video")).toMatchObject([{ ...config, name: "v1" }, { ...config, name: "v2" }]);
+  });
+
   it("handles defaultTeamGet, defaultTeamSet, teamApplyDefault, and membersAdd coherently", async () => {
     const link = fixtureLink();
     const initial = await ask(link, null, { call: "defaultTeamGet" });

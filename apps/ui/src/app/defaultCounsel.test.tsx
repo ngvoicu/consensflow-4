@@ -98,7 +98,7 @@ function makeHost(start: { counsel?: DefaultCounsel | null; noDefaultCounsel?: b
   const reply = (call: BoardCall): Extract<HostResponse, { kind: "board" }>["reply"] | null => {
     switch (call.call) {
       case "harnesses":
-        return { reply: "harnesses", harnesses: [{ id: "pi", displayName: "Pi", installed: true, supportsMcp: true, canGenerateImages: false }] };
+        return { reply: "harnesses", harnesses: [{ id: "pi", displayName: "Pi", installed: true, supportsMcp: true, canGenerateImages: false, canGenerateVideos: false }] };
       case "models":
         return {
           reply: "models",

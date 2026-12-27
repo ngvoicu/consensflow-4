@@ -147,6 +147,8 @@ impl<'a> HostEnv<'a> {
 pub struct HarnessCapabilities {
     /// Whether it draws with an image generation of its own: what an Image Designer needs.
     pub can_generate_images: bool,
+    /// Whether this harness supports native video generation for the Video Designer.
+    pub can_generate_videos: bool,
     pub supports_mcp: bool,
 }
 
@@ -1420,6 +1422,7 @@ mod tests {
                 "{}",
                 meta.id
             );
+            assert_eq!(meta.capabilities.can_generate_videos, meta.id == "muse", "{}", meta.id);
             assert_eq!(
                 meta.capabilities.supports_mcp,
                 matches!(meta.id, "claude" | "codex" | "muse" | "pi"),

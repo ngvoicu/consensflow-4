@@ -21,6 +21,7 @@ export const SELECTABLE_ROLES: readonly SelectableMemberRole[] = [
   "reviewer",
   "tester",
   "designer",
+  "video",
 ];
 
 export const ROLE_CAPABILITIES: Record<MemberRole, RoleCapabilities> = {
@@ -33,6 +34,7 @@ export const ROLE_CAPABILITIES: Record<MemberRole, RoleCapabilities> = {
   reviewer: { coordinates: false, outlivesTasks: false, takesTasks: true, slotCap: 5 },
   tester: { coordinates: false, outlivesTasks: false, takesTasks: true, slotCap: 5 },
   designer: { coordinates: false, outlivesTasks: false, takesTasks: true, slotCap: 5 },
+  video: { coordinates: false, outlivesTasks: false, takesTasks: true, slotCap: 5 },
 };
 
 export const COUNSEL_CAP = ROLE_CAPABILITIES.counsel.slotCap;

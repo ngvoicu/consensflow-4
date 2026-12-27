@@ -41,6 +41,7 @@ impl BoardRuntime {
                             installed: probe.installed,
                             supports_mcp: meta.capabilities.supports_mcp,
                             can_generate_images: meta.capabilities.can_generate_images,
+                            can_generate_videos: meta.capabilities.can_generate_videos,
                             version: probe.version,
                             readiness: Some(probe.readiness),
                             detail: probe.detail,

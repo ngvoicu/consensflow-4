@@ -36,11 +36,11 @@ const bridge: Bridge = {
         reply: {
           reply: "harnesses",
           harnesses: [
-            { id: "pi", displayName: "Pi", installed: true, supportsMcp: true, canGenerateImages: false },
-            { id: "agy", displayName: "Antigravity", installed: true, supportsMcp: false, canGenerateImages: true },
-            { id: "codex", displayName: "Codex", installed: true, supportsMcp: true, canGenerateImages: true },
-            { id: "muse", displayName: "Muse Code", installed: true, supportsMcp: true, canGenerateImages: true },
-            { id: "devin", displayName: "Devin", installed: false, supportsMcp: false, canGenerateImages: false },
+            { id: "pi", displayName: "Pi", installed: true, supportsMcp: true, canGenerateImages: false, canGenerateVideos: false },
+            { id: "agy", displayName: "Antigravity", installed: true, supportsMcp: false, canGenerateImages: true, canGenerateVideos: false },
+            { id: "codex", displayName: "Codex", installed: true, supportsMcp: true, canGenerateImages: true, canGenerateVideos: false },
+            { id: "muse", displayName: "Muse Code", installed: true, supportsMcp: true, canGenerateImages: true, canGenerateVideos: true },
+            { id: "devin", displayName: "Devin", installed: false, supportsMcp: false, canGenerateImages: false, canGenerateVideos: false },
           ],
         },
       };
@@ -124,6 +124,32 @@ describe("the New project form and hiring from a slot", () => {
       ["chief", "chief", null],
       ["t1", "tester", "complex"],
     ]);
+  });
+
+  it("offers only Muse Code for video and starts five named video designers with the chosen tier, model and effort", async () => {
+    const page = document.createElement("div");
+    document.body.append(page);
+    root = createRoot(page);
+    await act(async () => root?.render(<NewProjectDialog bridge={bridge} onStarted={() => undefined} onClose={() => undefined} />));
+    set(field(page, "directory"), "/work/p");
+    set(field(page, "Harness for the Chief"), "pi");
+    act(() => page.querySelector<HTMLButtonElement>("button[aria-label='Hire complex video designer']")!.click());
+    const harness = field(page, "Harness for video designer 1");
+    expect([...harness.querySelectorAll("option")].map((one) => one.textContent)).toEqual(["choose one", "Muse Code"]);
+    set(harness, "muse");
+    set(field(page, "Model for video designer 1"), "anthropic/fable");
+    set(field(page, "Effort for video designer 1"), "high");
+    const counts = page.querySelectorAll<HTMLButtonElement>('[aria-label="Instances for video designer 1"] .slot-count-btn');
+    expect(counts).toHaveLength(5);
+    act(() => counts[4]!.click());
+    press(page, "Start project");
+    await act(async () => undefined);
+    const started = calls.find((call) => call.call === "projectStart");
+    expect(started?.members.slice(1)).toMatchObject(
+      ["v1", "v2", "v3", "v4", "v5"].map((name) => ({
+        name, role: "video", tier: "complex", harness: "muse", model: "anthropic/fable", effort: "high",
+      })),
+    );
   });
 
   it("supports up to 5 Counsels with model-wait gating and multi-instance tiered Image designers", async () => {
@@ -442,7 +468,7 @@ describe("optional Session ID on New Project across all 6 harnesses", () => {
             kind: "board",
             reply: {
               reply: "harnesses",
-              harnesses: ALL_SIX.map((h) => ({ id: h.id, displayName: h.displayName, installed: true, supportsMcp: true, canGenerateImages: h.id === "codex" || h.id === "agy" || h.id === "muse" })),
+              harnesses: ALL_SIX.map((h) => ({ id: h.id, displayName: h.displayName, installed: true, supportsMcp: true, canGenerateImages: h.id === "codex" || h.id === "agy" || h.id === "muse", canGenerateVideos: h.id === "muse" })),
             },
           };
         }

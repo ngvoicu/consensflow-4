@@ -316,7 +316,7 @@ function BuiltInLines({ text }: { text: string }) {
 }
 
 /**
- * Settings → Global rules: ten blocks in a grouped list (which hold text, how large each
+ * Settings → Global rules: eleven blocks in a grouped list (which hold text, how large each
  * is, which are edited or too large), one editor for the block picked, and one Save for all
  * that changed. Drafts live in the model, so picking another block loses none of them. Above
  * the editor, folded until asked for, ConsensFlow's own instructions for the block picked:

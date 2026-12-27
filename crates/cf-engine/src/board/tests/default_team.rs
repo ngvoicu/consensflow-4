@@ -245,7 +245,7 @@ fn members_hired_without_a_name_are_named_by_their_role() {
     wanted.extend(MemberRole::TAKING[1..].iter().map(|&role| light("", role)));
     let hired = hire(&wanted).unwrap();
     let names: Vec<_> = hired.iter().map(|one| one.name.as_str()).collect();
-    assert_eq!(names, ["w4", "w3", "w5", "fe1", "ar1", "r1", "t1", "d1"]);
+    assert_eq!(names, ["w4", "w3", "w5", "fe1", "ar1", "r1", "t1", "d1", "v1"]);
     assert!(board.ledger().member(left.id).unwrap().unwrap().left);
 
     // One that cannot be hired leaves none of them hired.

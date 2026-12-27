@@ -3636,27 +3636,29 @@ impl BoardRuntime {
         Err(refused(format!("no harness is named {harness:?}; this host knows: {}", known.join(", "))))
     }
 
-    /// Refuses a harness that `role` cannot work on, naming the ones it can: an Image Designer
-    /// draws with its harness's own image generation, and not every harness has one.
+    /// Designers need native generation on their harness. Name the choices on this host.
     fn harness_fits_role(&self, harness: &str, role: MemberRole) -> Result<(), BoardError> {
-        if role != MemberRole::Designer {
-            return Ok(());
-        }
+        let (article, output, generates): (_, _, fn(cf_harness::HarnessCapabilities) -> bool) = match role {
+            MemberRole::Designer => ("an", "images", |cap| cap.can_generate_images),
+            MemberRole::Video => ("a", "videos", |cap| cap.can_generate_videos),
+            _ => return Ok(()),
+        };
         let asked = self.known_harness(harness)?.meta();
-        if asked.capabilities.can_generate_images {
+        if generates(asked.capabilities) {
             return Ok(());
         }
         let metas = self.harnesses.values().map(|one| one.meta());
         let mut fit: Vec<&str> =
-            metas.filter(|meta| meta.capabilities.can_generate_images).map(|meta| meta.display_name).collect();
+            metas.filter(|meta| generates(meta.capabilities)).map(|meta| meta.display_name).collect();
         fit.sort_unstable();
         let choices = match fit.as_slice() {
-            [] => "no harness on this host generates images".to_owned(),
+            [] => format!("no harness on this host generates {output}"),
             [only] => format!("choose {only}"),
             [others @ .., last] => format!("choose {} or {last}", others.join(", ")),
         };
         Err(refused(format!(
-            "an image designer runs only on a harness that generates images itself, and {} does not: {choices}",
+            "{article} {} runs only on a harness that generates {output} itself, and {} does not: {choices}",
+            role.name(),
             asked.display_name
         )))
     }

@@ -47,8 +47,8 @@ const bridge: Bridge = {
         reply: {
           reply: "harnesses",
           harnesses: [
-            { id: "pi", displayName: "Pi", installed: true, supportsMcp: true, canGenerateImages: false },
-            { id: "codex", displayName: "Codex", installed: true, supportsMcp: true, canGenerateImages: true },
+            { id: "pi", displayName: "Pi", installed: true, supportsMcp: true, canGenerateImages: false, canGenerateVideos: false },
+            { id: "codex", displayName: "Codex", installed: true, supportsMcp: true, canGenerateImages: true, canGenerateVideos: false },
           ],
         },
       };
@@ -160,19 +160,19 @@ const cell = (page: HTMLElement, slot: string) => {
   if (!found) throw new Error(`no slot ${slot}`);
   return found;
 };
-const SLOT_TABLE_ROWS = ["worker", "frontend", "architect", "reviewer", "tester", "designer"];
+const SLOT_TABLE_ROWS = ["worker", "frontend", "architect", "reviewer", "tester", "designer", "video"];
 /**
- * Uniform Team slots structure in both dialogs: one 6-row × 4-column tier table covering all six
- * task-taking roles (including Image Designer), with zero tier-less bands or Lead slots.
+ * Uniform Team slots structure in both dialogs: one 7-row × 4-column tier table covering all seven
+ * task-taking roles, with zero tier-less bands or Lead slots.
  */
-const expectUniformSixRoleTable = (page: HTMLElement) => {
+const expectUniformRoleTable = (page: HTMLElement) => {
   const table = page.querySelector<HTMLTableElement>("table.slots")!;
   expect(table).not.toBeNull();
   expect([...page.querySelectorAll("table.slots thead th")].map(words)).toEqual(["Role", "critical", "complex", "standard", "light"]);
   expect([...table.querySelectorAll("tbody tr[data-role]")].map((tr) => tr.getAttribute("data-role"))).toEqual(SLOT_TABLE_ROWS);
   expect(table.tHead?.nextElementSibling).toBe(table.tBodies[0]);
   expect(table.tBodies[0]?.firstElementChild?.getAttribute("data-role")).toBe("worker");
-  expect(table.tBodies[0]?.lastElementChild?.getAttribute("data-role")).toBe("designer");
+  expect(table.tBodies[0]?.lastElementChild?.getAttribute("data-role")).toBe("video");
   expect(page.querySelectorAll(".slot-band")).toHaveLength(0);
   expect(page.querySelector(".slot-role-hint, [data-role='lead'], [colspan='4']")).toBeNull();
   return table;
@@ -212,10 +212,10 @@ describe("Project settings: Leadership & team slots", () => {
     member("d1", { role: "designer", tier: "standard", harness: "codex", model: "openai/luna", effort: "low" }),
   ];
 
-  it("shows Leadership at the top and one uniform 6-role × 4-tier table including image designer", async () => {
+  it("shows Leadership at the top and one uniform 7-role × 4-tier table", async () => {
     const page = await drawn(<ProjectSettingsDialog bridge={bridge} board={board(team)} onChanged={() => undefined} onClose={() => undefined} />);
     expect(page.querySelector("dialog.dialog-wide")).not.toBeNull();
-    expectUniformSixRoleTable(page);
+    expectUniformRoleTable(page);
     const stdDesigner = cell(page, "standard image designer");
     expect([...stdDesigner.querySelectorAll(".slot-card .member-name")].map(words)).toEqual(["@d1"]);
     expect(words(button(stdDesigner, "Hire another standard image designer"))).toBe("+ Hire (1/5)");
@@ -237,7 +237,7 @@ describe("Project settings: Leadership & team slots", () => {
     const page = await drawn(
       <ProjectSettingsDialog bridge={bridge} board={board(designers, [task("T-9", "d3", "working")])} onChanged={() => undefined} onClose={() => undefined} />,
     );
-    const table = expectUniformSixRoleTable(page);
+    const table = expectUniformRoleTable(page);
     const stdCell = cell(page, "standard image designer");
     expect(words(stdCell.querySelector(".slot-count"))).toBe("2× 2/5");
     const cards = [...stdCell.querySelectorAll(".slot-holder")];
@@ -287,7 +287,7 @@ describe("Project settings: Leadership & team slots", () => {
       member("d6", { role: "designer", tier: "complex" }),
     ];
     const page = await drawn(<ProjectSettingsDialog bridge={bridge} board={board(fullStandard)} onChanged={() => undefined} onClose={() => undefined} />);
-    expectUniformSixRoleTable(page);
+    expectUniformRoleTable(page);
     const stdCell = cell(page, "standard image designer");
     expect(words(stdCell.querySelector(".slot-count"))).toBe("5× 5/5");
     expect(stdCell.querySelectorAll(".slot-holder")).toHaveLength(5);
@@ -659,11 +659,12 @@ describe("New project: the team's slots", () => {
     ]);
   });
 
-  it("starts with all six taking roles including image designer in one 4-tier table and zero tier-less bands", async () => {
+  it("starts with all seven taking roles in one 4-tier table and zero tier-less bands", async () => {
     const page = await drawn(<NewProjectDialog bridge={bridge} onStarted={() => undefined} onClose={() => undefined} />);
-    expectUniformSixRoleTable(page);
+    expectUniformRoleTable(page);
     for (const tier of ["critical", "complex", "standard", "light"] as const) {
       expect(button(cell(page, `${tier} image designer`), `Hire ${tier} image designer`)).toBeTruthy();
+      expect(button(cell(page, `${tier} video designer`), `Hire ${tier} video designer`)).toBeTruthy();
     }
     expect(page.querySelector(".slot-open-row")).toBeNull();
   });
@@ -720,6 +721,7 @@ describe("Architect / Advisor: one role, one row of slots", () => {
         "reviewer",
         "tester",
         "image designer",
+        "video designer",
       ]);
       expect(page.querySelector("[data-role='advisor'], [aria-label$='advisor slot']:not([aria-label*='architect'])")).toBeNull();
       expect(button(page, "Hire critical architect / advisor")).toBeTruthy();
@@ -1017,7 +1019,7 @@ describe("shared SlotGrid hooks, TeamSlotsEditor draft mode, and formatRunsOn", 
           mode="draft"
           slots={slots}
           onSlotsChange={setSlots}
-          harnesses={[{ id: "pi", displayName: "Pi", installed: true, supportsMcp: true, canGenerateImages: false }]}
+          harnesses={[{ id: "pi", displayName: "Pi", installed: true, supportsMcp: true, canGenerateImages: false, canGenerateVideos: false }]}
           models={{
             reads: {
               pi: {

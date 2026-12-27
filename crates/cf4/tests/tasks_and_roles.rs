@@ -317,6 +317,7 @@ fn the_harnesses_a_host_runs_are_listed_with_whether_each_is_installed() {
                     installed: true,
                     supports_mcp: false,
                     can_generate_images: true,
+                    can_generate_videos: false,
                     version: None,
                     readiness: Some(cf_proto::HarnessReadiness::Unknown),
                     detail: None,
@@ -327,6 +328,7 @@ fn the_harnesses_a_host_runs_are_listed_with_whether_each_is_installed() {
                     installed: true,
                     supports_mcp: false,
                     can_generate_images: true,
+                    can_generate_videos: false,
                     version: None,
                     // Installed: whether it is signed in is not guessed from what is on disk.
                     readiness: Some(cf_proto::HarnessReadiness::Unknown),
@@ -338,6 +340,7 @@ fn the_harnesses_a_host_runs_are_listed_with_whether_each_is_installed() {
                     installed: true,
                     supports_mcp: false,
                     can_generate_images: true,
+                    can_generate_videos: false,
                     version: None,
                     readiness: Some(cf_proto::HarnessReadiness::Unknown),
                     detail: None,
@@ -348,6 +351,7 @@ fn the_harnesses_a_host_runs_are_listed_with_whether_each_is_installed() {
                     installed: true,
                     supports_mcp: false,
                     can_generate_images: true,
+                    can_generate_videos: true,
                     version: None,
                     readiness: Some(cf_proto::HarnessReadiness::Unknown),
                     detail: None,
@@ -748,7 +752,7 @@ fn work_is_given_by_role_and_tier_to_the_member_of_each_slot() {
         wait(20, &format!("{name} to read its task"), || scene.out(&format!("{name}.txt")).contains(title));
     }
     let refused = scene.cf4_fails(&["task", "new", "X", "--brief", "x", "--tier", "standard", "--role", "painter"]);
-    assert!(refused.contains("worker, frontend, architect, reviewer, tester or designer"), "{refused}");
+    assert!(refused.contains("worker, frontend, architect, reviewer, tester, designer or video"), "{refused}");
     // The retired role is refused with where its work went, on each way a task or a seat is asked
     // for, and nothing is made.
     let tasks_before = scene.board().tasks.len();
@@ -767,6 +771,25 @@ fn work_is_given_by_role_and_tier_to_the_member_of_each_slot() {
     let after = scene.board();
     assert_eq!(after.tasks.len(), tasks_before);
     assert!(!after.members.iter().any(|member| member.name == "ad2"));
+}
+
+#[test]
+fn video_designers_require_video_generation_and_read_their_own_rules() {
+    let scene = Scene::new(Door::TypedLine);
+    let refused = scene.cf4_fails(&["team", "add", "v1", "--role", "video", "--harness", "codex"]);
+    assert!(refused.contains("generates videos itself, and codex does not: choose scripted"), "{refused}");
+    scene.cf4(&["rules", "set", "designer", "Use PNG."]);
+    scene.cf4(&["rules", "set", "video", "Use MP4."]);
+    let step = format!("cf4 inbox && cf4 role > '{}' && cf4 task finish 'Read the brief.'", scene.o("v1-role.txt"));
+    scene.member_tiered("v1", "video", "complex", &[&step]);
+    scene.cf4_as_chief(&["task", "new", "Clip", "--brief", "Read your brief.", "--role", "video", "--tier", "complex"]);
+    scene.wait_task("T-1", TaskState::Done);
+    let brief = scene.out("v1-role.txt");
+    assert!(brief.starts_with("You are **@v1**, the Video Designer"), "{brief}");
+    assert!(brief.contains("Use only native video generation."), "{brief}");
+    assert!(brief.contains("### For your role (video)\n<user_rules>\nUse MP4."), "{brief}");
+    assert!(!brief.contains("Use PNG."), "{brief}");
+    scene.accept("T-1");
 }
 
 /// What the image designer reports of its tasks, in order: a PNG that is there, WebPs that are

@@ -6,7 +6,7 @@ use cf_proto::MessageKind;
 #[test]
 fn standard_cli_briefs_stay_compact() {
     // Keep CLI briefs within their byte budgets.
-    for (name, role, limit) in [("chief", MemberRole::Chief, 5_792), ("w1", MemberRole::Worker, 2_959)] {
+    for (name, role, limit) in [("chief", MemberRole::Chief, 5_865), ("w1", MemberRole::Worker, 2_959)] {
         let brief = role_brief(name, role, Channel::Cli);
         assert!(brief.len() <= limit, "{name} brief is {} bytes", brief.len());
         println!("{name} brief is {} bytes", brief.len());
@@ -684,8 +684,8 @@ fn global_rules_with_no_text_leave_the_brief_byte_for_byte_unchanged() {
     assert_eq!(with_global_rules("no newline".to_owned(), MemberRole::Worker, "", ""), "no newline");
 }
 
-/// Each role's heading names it by its word (the one `cf4 rules set <role>` takes), the image
-/// designer included; both blocks come last, each in its own tags, with no preamble before them.
+/// Each role's heading names it by its word (the one `cf4 rules set <role>` takes), including both
+/// designers. Both blocks come last, each in its own tags, with no preamble before them.
 #[test]
 fn global_rules_come_last_in_their_tags_for_every_role() {
     let words = [
@@ -697,6 +697,7 @@ fn global_rules_come_last_in_their_tags_for_every_role() {
         (MemberRole::Reviewer, "reviewer"),
         (MemberRole::Tester, "tester"),
         (MemberRole::Designer, "designer"),
+        (MemberRole::Video, "video"),
     ];
     assert_eq!(words.map(|(role, _)| role), MemberRole::ALL);
     for (role, channel, brief) in every_brief() {
@@ -1115,7 +1116,8 @@ fn approved_available_roles_are_every_role_and_where_to_see_who_is_staffed() {
                  asked.\n\
                  - Reviewer — Independent code and spec review.\n\
                  - Tester — Integration, regression and verification.\n\
-                 - Image Designer — Native image generation from briefs and references."
+                 - Image Designer — Native image generation from briefs and references.\n\
+                 - Video Designer — Native video generation from briefs and references."
         )
     };
     let preview = built_in_role_prompts().roles.into_iter().find(|rules| rules.role == MemberRole::Chief);
@@ -1204,6 +1206,29 @@ fn approved_image_designer_prompt_requires_the_harness_own_image_generation() {
         for gone in ["Codex", "Antigravity", "drawing order", "appends file type"] {
             assert!(!prompt.contains(gone), "{gone:?}:\n{prompt}");
         }
+    }
+}
+
+#[test]
+fn approved_video_designer_prompt_requires_native_video_generation() {
+    let role = MemberRole::Video;
+    let preview = built_in_role_prompts().roles.into_iter().find(|rules| rules.role == role).unwrap();
+    for (name, prompt) in [
+        (BUILT_IN_NAME, preview.text),
+        ("v1", role_brief("v1", role, Channel::Cli)),
+        ("v1", role_brief("v1", role, Channel::Mcp)),
+    ] {
+        assert!(prompt.starts_with(&format!("You are **@{name}**, the Video Designer")), "{prompt}");
+        for required in [
+            "Use only native video generation",
+            "stop, report why and ask your delegator",
+            "Never claim success or substitute code, SVG, canvas, browser recording or synthetic frame rendering on failure",
+            "Save or copy results to the requested paths (default `videos/`)",
+            "trim or transcode native output to requested formats or durations. Report saved paths",
+        ] {
+            assert!(prompt.contains(required), "missing {required:?}: {prompt}");
+        }
+        assert!(!prompt.contains("Muse"), "{prompt}");
     }
 }
 
@@ -1810,18 +1835,7 @@ fn memory_when_to_use_cues_and_browser_command_scoping_across_roles_and_channels
     const BROWSER_WHAT: &str =
             "Control the CF4 browser (isolated by default) or run diagnostics. Use it instead of your harness's own browser tools. For sign-in, request login, await the board note, then verify access with open and inspect.";
 
-    let roles = [
-        MemberRole::Chief,
-        MemberRole::Worker,
-        MemberRole::Architect,
-        MemberRole::Reviewer,
-        MemberRole::Counsel,
-        MemberRole::Frontend,
-        MemberRole::Tester,
-        MemberRole::Designer,
-        MemberRole::Advisor,
-    ];
-    for role in roles {
+    for role in MemberRole::STORED_ALL {
         let is_counsel = role.is_counsel();
         {
             assert_eq!(commands(role), commands_for(role, false));

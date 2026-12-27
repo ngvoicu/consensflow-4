@@ -238,6 +238,7 @@ mod tests {
             (MemberRole::Worker, Some(false), false),
             (MemberRole::Worker, Some(false), true),
             (MemberRole::Designer, Some(false), true),
+            (MemberRole::Video, Some(false), true),
             (MemberRole::Worker, Some(true), false),
             (MemberRole::Worker, None, false),
         ] {
