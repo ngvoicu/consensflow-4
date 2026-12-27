@@ -457,23 +457,24 @@ impl BoardRuntime {
         // One that ended by itself just now is that, and not the board's to end.
         let pane = self.panes.get(pane_id).filter(|pane| pane.snapshot().alive)?;
         let Ok(Some(member)) = self.board.ledger().member(key.member) else { return None };
-        if !self.may_recover_once_rested(&member, key) {
+        if !self.has_use_for_its_link(&member, key) {
             return None;
         }
-        match self.board.active_cooldown(member.id) {
-            Ok(None) => {}
+        let facts = self
+            .start_facts(&member, key)
+            .inspect_err(|error| tracing::warn!(member_id = member.id, %error, "lost board link: board unread"))
+            .ok()?;
+        match facts.bar(For::LostLink) {
+            None => {}
             // That alone is in the way: looked at again, all of it, as that rest ends. Nothing
             // else would have the board look then, where no work waits in line for it.
-            Ok(Some(rest)) => {
+            Some(StartBar::Rests(until_ms)) => {
                 if let Some(slot) = self.slots().get_mut(&key).filter(|slot| due(slot)) {
-                    slot.rest_until = Some(EpochMs::from_raw(rest.until_ms));
+                    slot.rest_until = Some(EpochMs::from_raw(until_ms));
                 }
                 return None;
             }
-            Err(err) => {
-                tracing::warn!(member_id = member.id, error = %err, "lost board link: cooldown unread");
-                return None;
-            }
+            Some(_) => return None,
         }
         let incident = self.slots().get(&key).filter(|slot| due(slot))?.link_incident?;
         // Once it is ended nobody could be told of the loss any more.
@@ -626,7 +627,9 @@ impl BoardRuntime {
         let Ok(Some(member)) = self.board.ledger().member(key.member) else {
             return false;
         };
-        self.free_to_start(&member, key) && (self.next_unread(key).is_some() || self.holds_working_task(&member, key))
+        self.has_place_for(&member, key)
+            && self.may_start(&member, key, For::EndErrored)
+            && (self.next_unread(key).is_some() || self.holds_working_task(&member, key))
     }
 
     /// Takes the run of `key`'s terminal, to be ended and started again

@@ -50,6 +50,7 @@ mod recovery;
 mod routines;
 mod shared_folder;
 mod specs;
+mod start_bar;
 mod team;
 mod verify_access;
 mod views;
@@ -68,6 +69,7 @@ use member_link::{FirstAttempt, MemberLink};
 pub(crate) use mid_turn::agent_reads_reply;
 use recovery::{said_line, Identities, LeftAlone, SeenTo};
 use routines::Paused;
+use start_bar::{For, StartBar, StartFacts};
 
 /// How long a harness's own command for handing a message in is waited for. One that hangs
 /// must not hold up the telling of anyone else.
@@ -1000,7 +1002,7 @@ impl BoardRuntime {
         if slot.ends_unconfirmed {
             return Some(lifecycle::STOP_NOT_CONFIRMED.to_owned());
         }
-        if slot.person_switch.as_ref().is_some_and(|ps| ps.waiting) {
+        if slot.switching() {
             return Some("waiting for previous terminal to finish stopping".to_owned());
         }
         slot.live.as_ref().and_then(|live| live.rest_blocker(uptime, for_the_person)).map(str::to_owned)
@@ -2134,12 +2136,6 @@ impl BoardRuntime {
         self.paused().projects.contains(&project_id)
     }
 
-    /// Whether a project is archived: none of its terminals is started, by any path, until the
-    /// person restores it and then resumes it.
-    fn is_archived(&self, project_id: i64) -> bool {
-        matches!(self.board.ledger().project(project_id), Ok(Some(project)) if project.archived)
-    }
-
     fn set_paused(&self, project_id: i64, paused: bool) {
         if paused {
             self.paused().projects.insert(project_id);
@@ -2462,7 +2458,7 @@ impl BoardRuntime {
     }
 
     pub(crate) fn is_project_archived(&self, project_id: i64) -> bool {
-        self.is_archived(project_id)
+        matches!(self.board.ledger().project(project_id), Ok(Some(project)) if project.archived)
     }
 
     pub(crate) fn ledger_member(&self, member_id: i64) -> Result<Option<Member>, BoardError> {

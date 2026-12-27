@@ -201,12 +201,17 @@ impl TerminalSlot {
         self.stop_guard.as_ref().map(|guard| guard.state.start_refusal())
     }
 
+    /// Whether the terminal before it is being ended for a Switch.
+    pub(super) fn switching(&self) -> bool {
+        self.person_switch.as_ref().is_some_and(|switch| switch.waiting)
+    }
+
     /// Whether nothing else is being done with this terminal that the board, ending it to start
     /// it again by itself, would cross.
     pub(super) fn free_to_recover(&self) -> bool {
         self.start_blocked().is_none()
             && !self.ends_unconfirmed
-            && self.person_switch.as_ref().is_none_or(|ps| !ps.waiting)
+            && !self.switching()
             && self.retry_attempt.is_none()
             && !self.start_as_new
             && !self.change_at_rest
@@ -610,29 +615,53 @@ impl BoardRuntime {
         })
     }
 
-    /// A stop on another task bars new assignments, but must not strand this member's
-    /// already assigned work. The pane's own stop and handoff guards still apply.
-    fn available_for_pane(&self, member: &Member, key: PaneKey) -> bool {
-        match self.board.availability(member) {
-            Ok(cf_proto::Availability::Available) => true,
-            Ok(cf_proto::Availability::Stopping { task: Some(other), to: None }) => {
-                key.task.is_some_and(|id| cf_proto::board::task_label(id) != other)
-                    && matches!(self.board.active_cooldown(member.id), Ok(None))
+    /// What may hold `key`'s terminal back as things stand. The ledger is read first, then the
+    /// slot: never with `slots()` held.
+    pub(super) fn start_facts(&self, member: &Member, key: PaneKey) -> Result<StartFacts, BoardError> {
+        let ledger = self.board.ledger();
+        let member_ending = match self.board.availability(member)? {
+            // A stop on another task bars new assignments, but must not strand this member's
+            // already assigned work.
+            cf_proto::Availability::Stopping { task: Some(ending), to: None } => {
+                key.task.is_none_or(|task| cf_proto::board::task_label(task) == ending)
             }
+            cf_proto::Availability::Stopping { .. } => true,
             _ => false,
+        };
+        let (project_paused, woken) = {
+            let paused = self.paused();
+            (paused.projects.contains(&member.project_id), paused.awake.contains(&member.id))
+        };
+        let mut facts = StartFacts {
+            closing: self.is_closing(),
+            stopped: member.stopped || member.left,
+            archived: ledger.project(member.project_id)?.is_none_or(|project| project.archived),
+            project_paused,
+            woken,
+            ending: self.start_blocked(key).map(str::to_owned),
+            blocked: ledger.member_block(member.id)?.is_some(),
+            switch_waits: ledger.switch_of(member.id)?.is_some(),
+            handoff: match key.task {
+                Some(task) => ledger.pending_handoff_get(task)?.is_some(),
+                None => false,
+            },
+            member_ending,
+            rests_until: self.board.active_cooldown(member.id)?.map(|rest| rest.until_ms),
+            of_a_task: key.task.is_some(),
+            ..StartFacts::default()
+        };
+        if let Some(slot) = self.slots().get(&key) {
+            facts.switching = member.standing() && slot.switching();
+            facts.unconfirmed = slot.ends_unconfirmed;
+            facts.starts_spent = slot.failed_starts >= START_TRIES;
+            facts.running = slot.live.is_some();
         }
+        Ok(facts)
     }
 
-    /// Whether the board may start `key`'s terminal by itself as things stand: the host stays, no
-    /// end is awaited there, and `member` is neither stopped, paused, blocked nor resting, and has
-    /// work there.
-    pub(super) fn free_to_start(&self, member: &Member, key: PaneKey) -> bool {
-        !self.is_closing()
-            && self.start_blocked(key).is_none()
-            && !self.task_awaits_recovery(key)
-            && self.available_for_pane(member, key)
-            && self.has_place_for(member, key)
-            && !self.is_member_paused(member)
+    /// Whether nothing holds `key`'s terminal back from `asker`. What cannot be read does.
+    pub(super) fn may_start(&self, member: &Member, key: PaneKey, asker: For) -> bool {
+        self.start_facts(member, key).is_ok_and(|facts| facts.bar(asker).is_none())
     }
 
     /// Ordinary delivery never starts a blocked member or crosses a pending transfer.
@@ -679,27 +708,19 @@ impl BoardRuntime {
     }
 
     /// Whether the board's own record lets it end and start `key`'s terminal again by itself for
-    /// a lost board link: there is something to read there, and nobody stopped, paused, moved or
-    /// rests that member or its task, nor is a turn of that terminal's noted as under way (a
-    /// sibling's is, and is left alone). Anything that cannot be told says no. Never with
-    /// `slots()` held.
+    /// a lost board link. Never with `slots()` held.
     pub(super) fn may_recover(&self, member: &Member, key: PaneKey) -> bool {
-        self.may_recover_once_rested(member, key) && matches!(self.board.active_cooldown(member.id), Ok(None))
+        self.has_use_for_its_link(member, key) && self.may_start(member, key, For::LostLink)
     }
 
-    /// The same, whether or not the member rests: the one of these that is over by itself.
-    pub(super) fn may_recover_once_rested(&self, member: &Member, key: PaneKey) -> bool {
-        let ledger = self.board.ledger();
-        !self.closing.load(std::sync::atomic::Ordering::SeqCst)
-            && !member.left
-            && !member.stopped
-            && !self.is_member_paused(member)
-            && self.has_place_for(member, key)
+    /// Whether `key`'s terminal has a use for its board link that starting it again would serve:
+    /// there is something to read there, and no turn of that terminal's is noted as under way (a
+    /// sibling's is, and is left alone). Anything that cannot be told says no.
+    pub(super) fn has_use_for_its_link(&self, member: &Member, key: PaneKey) -> bool {
+        self.has_place_for(member, key)
             && self.next_unread(key).is_some()
-            && !self.task_awaits_recovery(key)
-            && !ledger.stop_unproven(key.member, key.task).unwrap_or(true)
-            && matches!(ledger.switch_of(member.id), Ok(None))
-            && (matches!(ledger.turn_under_way(member.id), Ok(None)) || matches!(self.sibling_owns_turn(key), Ok(true)))
+            && (matches!(self.board.ledger().turn_under_way(member.id), Ok(None))
+                || matches!(self.sibling_owns_turn(key), Ok(true)))
     }
 
     /// The person's start of one terminal of a member's (Start, or a project resumed): what was
@@ -719,27 +740,16 @@ impl BoardRuntime {
             Some(task) => format!("{}'s terminal: {why}", cf_proto::board::task_label(task)),
             None => why,
         };
-        if let Some(why) = self.start_blocked(key) {
-            return Ok(Some(failure(why.to_owned())));
-        }
-        if self.slots().get(&key).is_some_and(|slot| slot.person_switch.as_ref().is_some_and(|ps| ps.waiting)) {
-            return Ok(Some(failure(STILL_ENDING.to_owned())));
-        }
-        if self.board.ledger().member_block(member.id)?.is_some() {
-            return Ok(Some(failure("member is blocked. Use Try again for the held work".into())));
-        }
-        if self.slots().get(&key).is_some_and(|slot| slot.ends_unconfirmed) {
-            let unconfirmed_msg = if key.task.is_some() { "task awaits recovery" } else { STOP_NOT_CONFIRMED };
-            return Ok(Some(failure(unconfirmed_msg.to_owned())));
-        }
-        if member.standing()
-            && self.board.ledger().switch_of(member.id)?.is_some()
-            && self.slots().get(&key).is_none_or(|slot| slot.live.is_none())
-        {
-            return Ok(Some("waiting for its pending switch".into()));
-        }
-        if self.task_awaits_recovery(key) {
-            return Ok(Some(failure("task awaits recovery".to_owned())));
+        if let Some(bar) = self.start_facts(member, key)?.bar(For::Resume) {
+            return Ok(Some(failure(match bar {
+                StartBar::Ending(why) => why,
+                StartBar::Switching => STILL_ENDING.to_owned(),
+                StartBar::Blocked => "member is blocked. Use Try again for the held work".to_owned(),
+                StartBar::Unconfirmed if key.task.is_none() => STOP_NOT_CONFIRMED.to_owned(),
+                StartBar::SwitchWaits => "waiting for its pending switch".to_owned(),
+                // Its task is being moved, or what ran for it may run still.
+                _ => "task awaits recovery".to_owned(),
+            })));
         }
         let (has_pane, unread_start, command_running) = {
             let mut slots = self.slots();
@@ -1257,7 +1267,7 @@ impl BoardRuntime {
             let slot = slots.get(&key)?;
             let guard = slot.stop_guard.as_ref().filter(|g| g.state == StopState::EndUnconfirmed)?;
             slot.guarded_tree.as_ref()?;
-            if slot.person_switch.as_ref().is_some_and(|ps| ps.waiting) {
+            if slot.switching() {
                 return None;
             }
             if require_person_switch && slot.person_switch.is_none() && !pending_switch {
@@ -1283,7 +1293,7 @@ impl BoardRuntime {
             .filter_map(|(key, slot)| {
                 let guard = slot.stop_guard.as_ref().filter(|g| g.state == StopState::EndUnconfirmed)?;
                 slot.guarded_tree.as_ref()?;
-                if key.task.is_none() && slot.person_switch.as_ref().is_some_and(|ps| ps.waiting) {
+                if key.task.is_none() && slot.switching() {
                     return None;
                 }
                 let run = slot
@@ -1402,7 +1412,7 @@ impl BoardRuntime {
         {
             let slots = self.slots();
             if let Some(slot) = slots.get(&key) {
-                if slot.person_switch.as_ref().is_some_and(|ps| ps.waiting) {
+                if slot.switching() {
                     return Err(refused(format!("{}: {STILL_ENDING}", member.name)));
                 }
             }
@@ -2105,7 +2115,7 @@ impl BoardRuntime {
             .filter(|slot| {
                 slot.start_blocked().is_none()
                     && !slot.ends_unconfirmed
-                    && slot.person_switch.as_ref().is_none_or(|ps| !ps.waiting)
+                    && !slot.switching()
                     && slot.link_restart.is_none()
                     && !slot.link_incident.is_some_and(|incident| incident.relaunched)
             })
@@ -2134,14 +2144,8 @@ impl BoardRuntime {
             let recovery = {
                 let slots = self.slots();
                 let slot = slots.get(&key);
-                if slot.is_some_and(|slot| {
-                    slot.live.is_some()
-                        || slot.failed_starts >= START_TRIES
-                        || slot.start_blocked().is_some()
-                        || slot.ends_unconfirmed
-                        || slot.person_switch.as_ref().is_some_and(|ps| ps.waiting)
-                        || matches!(slot.link_restart, Some(LinkRestart::Held))
-                }) {
+                if slot.is_some_and(|slot| slot.live.is_some() || matches!(slot.link_restart, Some(LinkRestart::Held)))
+                {
                     return None;
                 }
                 let recovers = slot.filter(|slot| {
@@ -2154,12 +2158,11 @@ impl BoardRuntime {
                 }
             };
             self.next_unread(key)?;
-            if key.task.is_none() && !matches!(self.board.ledger().switch_of(key.member), Ok(None)) {
-                return None;
-            }
             let member = self.board.ledger().member(key.member).ok().flatten()?;
-            (self.free_to_start(&member, key) && (recovery.is_none() || self.may_recover(&member, key)))
-                .then(|| (self.member_at(&member, key), recovery))
+            (self.has_place_for(&member, key)
+                && self.may_start(&member, key, For::Board)
+                && (recovery.is_none() || self.may_recover(&member, key)))
+            .then(|| (self.member_at(&member, key), recovery))
         };
         // Claim start eligibility under a quick `self.turn.try_lock()` first so we NEVER race
         // with `ProjectResume` / `MemberStart` (which hold `self.turn` while starting members),
@@ -2332,7 +2335,7 @@ impl BoardRuntime {
 
     /// [`Self::start_pane_with`]; with `held`, the start of a held task's explicit relaunch
     /// ([`Self::held_start_allowed`]), let past that task's hold only while it is still the one read
-    /// for it (`QM-06`). Every other check is the same.
+    /// for it (`QM-06`).
     pub(super) fn start_pane_as(
         self: &Arc<Self>,
         member: &Member,
@@ -2342,31 +2345,17 @@ impl BoardRuntime {
         held: Option<&cf_ledger::RetryAttempt>,
     ) {
         let member = &self.member_at(member, key);
-        let awaits = match held {
-            Some(hold) => !self.held_start_allowed(key, hold),
-            None => self.task_awaits_recovery(key) || !self.available_for_pane(member, key),
+        let may_start = match held {
+            Some(hold) => self.held_start_allowed(key, hold),
+            None => self.may_start(member, key, For::Board),
         };
-        if self.start_blocked(key).is_some()
-            || awaits
-            || self.is_closing()
-            || self.is_member_paused(member)
-            || self.is_archived(member.project_id)
-            || (key.task.is_none() && !matches!(self.board.ledger().switch_of(key.member), Ok(None)))
-            || self.slots().get(&key).is_some_and(|slot| {
-                slot.link_restart.is_some()
-                    || slot.ends_unconfirmed
-                    || slot.person_switch.as_ref().is_some_and(|ps| ps.waiting)
-            })
-        {
+        if !may_start || self.slots().get(&key).is_some_and(|slot| slot.link_restart.is_some()) {
             return;
         }
         // A Chief or a Counsel taking its conversation up keeps the model the person picked in its
         // terminal (the harness's own /model), as ConsensFlow 3 does.
         let own = held.is_none().then(|| self.own_model_at_reopen(member, &pre_conv)).flatten();
         let member = own.as_ref().unwrap_or(member);
-        if self.slots().get(&key).is_some_and(|slot| slot.failed_starts >= START_TRIES) {
-            return;
-        }
         // Taken before the start, so that what its record held before is never replayed.
         let record_status_seed = self.record_status_seed(member, key);
         let started = self.try_start(member, key, pre_seen, &pre_conv);

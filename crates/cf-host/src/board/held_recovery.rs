@@ -3,7 +3,7 @@
 
 use super::*;
 use cf_ledger::{LedgerError, MemberBlock, RetryAttempt, RetryTrigger, RetryWhen};
-use cf_proto::{Availability, TaskState};
+use cf_proto::TaskState;
 
 fn retry_error(error: LedgerError) -> BoardError {
     match error {
@@ -31,17 +31,15 @@ impl BoardRuntime {
     /// just one terminal. An idle task taker can only verify access, never resume a task.
     fn retry_ready(&self, member: &Member, block: &MemberBlock, verify: bool) -> Result<bool, BoardError> {
         let ledger = self.board.ledger();
-        if self.is_closing()
-            || member.id != block.member_id
+        let key = retry_pane(member, block.task_id);
+        let facts = self.start_facts(member, key)?;
+        if member.id != block.member_id
             || member.project_id != block.project_id
-            || member.left
-            || !matches!(self.board.availability(member)?, Availability::Blocked { .. })
-            || ledger.switch_of(member.id)?.is_some()
-            || self.board.active_cooldown(member.id)?.is_some()
+            || !facts.blocked
+            || facts.bar(For::Retry).is_some()
         {
             return Ok(false);
         }
-        let key = retry_pane(member, block.task_id);
         if verify {
             return Ok(member.role.takes_tasks()
                 && block.task_id.is_none()
@@ -57,13 +55,9 @@ impl BoardRuntime {
         if !member.standing() && key.task.is_none() {
             return Ok(false);
         }
-        // A refusal may predate stop tracking. start_blocked checks the in-memory guard
-        // and every unproven stop, including older runs on this pane.
         if ledger.latest_stop(member.id, key.task)?.is_some_and(|stop| stop.proven_at_ms.is_none())
-            || self.start_blocked(key).is_some()
             || self.slots().get(&key).is_some_and(|slot| {
                 slot.live.is_some()
-                    || slot.ends_unconfirmed
                     || slot.link_restart.is_some()
                     || slot.person_switch.is_some()
                     || slot.launching_dir.is_some()

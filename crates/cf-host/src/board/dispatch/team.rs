@@ -118,9 +118,8 @@ impl BoardRuntime {
                 if let Some(why) = self.start_blocked(key) {
                     return Err(refused(format!("{}: {why}", was.name)));
                 }
-                let (unconfirmed_leftovers, switch_stopping) = self.slots().get(&key).map_or((false, false), |s| {
-                    (s.ends_unconfirmed, s.person_switch.as_ref().is_some_and(|ps| ps.waiting))
-                });
+                let (unconfirmed_leftovers, switch_stopping) =
+                    self.slots().get(&key).map_or((false, false), |s| (s.ends_unconfirmed, s.switching()));
                 if unconfirmed_leftovers {
                     return Err(refused(format!("{}: {}", was.name, lifecycle::STOP_NOT_CONFIRMED)));
                 }
@@ -226,10 +225,8 @@ impl BoardRuntime {
         self.check_latest_in_shared_folder(&project.dir, Some(project.id), &harness, &kept)
             .map_err(|why| refused(format!("{name}: {why}")))?;
         let key = PaneKey::own(member.id);
-        let (unconfirmed_leftovers, switch_stopping) = self
-            .slots()
-            .get(&key)
-            .map_or((false, false), |s| (s.ends_unconfirmed, s.person_switch.as_ref().is_some_and(|ps| ps.waiting)));
+        let (unconfirmed_leftovers, switch_stopping) =
+            self.slots().get(&key).map_or((false, false), |s| (s.ends_unconfirmed, s.switching()));
         // An immediate request cannot replace a queued Switch while
         // the earlier terminal's end is still outstanding.
         if now || board.ledger().stop_unproven(key.member, key.task)? || unconfirmed_leftovers || switch_stopping {
@@ -319,7 +316,7 @@ impl BoardRuntime {
         if let Some(why) = self.start_blocked(key) {
             return Err(refused(format!("{}: {why}", member.name)));
         }
-        if self.slots().get(&key).is_some_and(|s| s.person_switch.as_ref().is_some_and(|ps| ps.waiting)) {
+        if self.slots().get(&key).is_some_and(TerminalSlot::switching) {
             return Err(refused(format!("{}: {}", member.name, lifecycle::STILL_ENDING)));
         }
         let pre_conv = pre_convs.get(&key).cloned().unwrap_or_default();
@@ -374,41 +371,44 @@ impl BoardRuntime {
         let board = &self.board;
         let pre_convs = &on.prepared.pre_convs;
         let member = board.member_to_stop_or_start(caller, project, name, "start a team member")?;
-        // Archived, none of its terminals is started, whatever the member's role.
-        if project.archived {
-            return Err(refused(format!(
-                "{} is archived; restore it first before starting {} (cf4 project restore)",
-                project.said(),
-                member.name
-            )));
-        }
-        if self.is_paused(project.id) {
-            return Err(refused(format!(
-                "{} is paused; resume the project to start {} (cf4 project resume)",
-                project.said(),
-                member.name
-            )));
-        }
-        // While the end of any of its terminals is awaited. A Start that is refused, for
-        // this or for what is above, changes nothing: what follows is its first effect.
-        if let Some(why) = self.member_start_blocked(&member) {
-            return Err(refused(why));
-        }
-        if member.standing()
-            && self
-                .slots()
-                .get(&PaneKey::own(member.id))
-                .is_some_and(|s| s.person_switch.as_ref().is_some_and(|ps| ps.waiting))
-        {
-            return Err(refused(format!("{}: {}", member.name, lifecycle::STILL_ENDING)));
-        }
-        if board.ledger().member_block(member.id)?.is_some() {
-            if !member.stopped {
+        // It is of all the member's terminals: the end of any of them holds it back. A Start that is
+        // refused changes nothing: what follows is its first effect.
+        let facts = StartFacts {
+            ending: self.member_start_blocked(&member),
+            ..self.start_facts(&member, PaneKey::own(member.id))?
+        };
+        match facts.bar(For::Start) {
+            // None of its terminals is started, whatever the member's role.
+            Some(StartBar::Archived) => {
+                return Err(refused(format!(
+                    "{} is archived; restore it first before starting {} (cf4 project restore)",
+                    project.said(),
+                    member.name
+                )));
+            }
+            Some(StartBar::Paused) => {
+                return Err(refused(format!(
+                    "{} is paused; resume the project to start {} (cf4 project resume)",
+                    project.said(),
+                    member.name
+                )));
+            }
+            Some(StartBar::Ending(why)) => return Err(refused(why)),
+            Some(StartBar::Switching) => {
+                return Err(refused(format!("{}: {}", member.name, lifecycle::STILL_ENDING)));
+            }
+            Some(StartBar::Blocked) if !member.stopped => {
                 return Err(refused("member is blocked. Use an explicit recovery action"));
             }
-            board.ledger().member_set_stopped(member.id, false)?;
-            let current = board.member_to_stop_or_start(caller, project, name, "start a team member")?;
-            return Ok(BoardReply::MemberStarted { member: self.member_view(&current, Viewer::Person)?, failed: None });
+            Some(StartBar::Blocked) => {
+                board.ledger().member_set_stopped(member.id, false)?;
+                let member = board.member_to_stop_or_start(caller, project, name, "start a team member")?;
+                return Ok(BoardReply::MemberStarted {
+                    member: self.member_view(&member, Viewer::Person)?,
+                    failed: None,
+                });
+            }
+            _ => {}
         }
         // Retry ordinary startup errors only.
         let members: HashSet<i64> = board.ledger().members(project.id)?.iter().map(|one| one.id).collect();
@@ -516,10 +516,7 @@ impl BoardRuntime {
         };
         let has_unconfirmed_leftovers = |key: PaneKey| {
             self.slots().get(&key).is_some_and(|slot| {
-                slot.ends_unconfirmed
-                    && slot.live.is_none()
-                    && slot.stop_guard.is_none()
-                    && slot.person_switch.as_ref().is_none_or(|ps| !ps.waiting)
+                slot.ends_unconfirmed && slot.live.is_none() && slot.stop_guard.is_none() && !slot.switching()
             })
         };
         match call {
